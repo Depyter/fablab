@@ -559,7 +559,6 @@ Current functions:
 - `addService`
 - `updateService`
 - `deleteService`
-- `deleteOrphanedFiles`
 - `cleanOrphanedFiles`
 
 Important behavior:

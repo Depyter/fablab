@@ -27,17 +27,6 @@ function normalizeFabricationCategory<
   };
 }
 
-// called when user discards current service
-export const deleteOrphanedFiles = authMutation({
-  role: ["admin", "maker"],
-  args: {
-    storageIds: v.array(v.id("_storage")),
-  },
-  handler: async (ctx, args) => {
-    deleteFiles(ctx, args.storageIds);
-  },
-});
-
 export const cleanOrphanedFiles = internalMutation({
   args: {},
   handler: async (ctx) => {
@@ -301,15 +290,33 @@ export const deleteService = authMutation({
 
     if (!service) throw new ConvexError("Service not found!");
 
-    // Prevent deletion if any active projects reference this service.
-    const activeProject = await ctx.db
+    // Prevent deletion if any projects reference this service.
+    const project = await ctx.db
       .query("projects")
       .filter((q) => q.eq(q.field("service"), args.service))
       .first();
-    if (activeProject) {
+    if (project) {
       throw new ConvexError(
-        "Cannot delete a service that has active projects. Archive or reassign them first.",
+        "Cannot delete a service that has projects. Archive or reassign them first.",
       );
+    }
+
+    if (service.serviceCategory.type === "WORKSHOP") {
+      const sessions = await ctx.db
+        .query("workshopSessions")
+        .withIndex("by_serviceId", (q) => q.eq("serviceId", args.service))
+        .collect();
+
+      const sessionWithBookings = sessions.find(
+        (session) => session.usedUpSlots > 0,
+      );
+      if (sessionWithBookings) {
+        throw new ConvexError(
+          "Cannot delete a workshop that has session bookings. Cancel those sessions first.",
+        );
+      }
+
+      await Promise.all(sessions.map((session) => ctx.db.delete(session._id)));
     }
 
     await deleteFiles(ctx, service.images);

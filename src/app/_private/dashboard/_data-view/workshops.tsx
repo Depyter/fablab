@@ -1,7 +1,9 @@
 import { api } from "@convex/_generated/api";
 import type { Id } from "@convex/_generated/dataModel";
+import { convexQuery } from "@convex-dev/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { useQuery } from "convex/react";
+import type { FunctionReturnType } from "convex/server";
 import {
   Calendar,
   ChevronDown,
@@ -35,7 +37,522 @@ export const Route = createFileRoute(
   "/_private/dashboard/_data-view/workshops",
 )({
   component: RouteComponent,
+  loader: (opts) => {
+    opts.context.queryClient.prefetchQuery(
+      convexQuery(api.workshopSessions.query.listUpcoming, {}),
+    );
+    opts.context.queryClient.prefetchQuery(
+      convexQuery(api.projects.query.getWorkshopEvents, {
+        status: "all",
+      }),
+    );
+    opts.context.queryClient.prefetchQuery(
+      convexQuery(api.services.query.getServices),
+    );
+  },
 });
+
+function RouteComponent() {
+  const { profile } = useProfile();
+  const isClient = profile?.role === "client";
+
+  const [activeTab, setActiveTab] = useState<Tab>("upcoming");
+  const [addDialogOpen, setAddDialogOpen] = useState(false);
+  const [preselectedServiceId, setPreselectedServiceId] = useState<
+    string | undefined
+  >(undefined);
+  const [selectedProjectId, setSelectedProjectId] =
+    useState<Id<"projects"> | null>(null);
+  const [editSessionOpen, setEditSessionOpen] = useState(false);
+  const [selectedSession, setSelectedSession] = useState<{
+    _id: string;
+    serviceId: string;
+    date: number;
+    startTime: number;
+    endTime: number;
+    maxSlots: number;
+    usedUpSlots: number;
+    resources?: string[];
+    availableMaterials?: string[];
+  } | null>(null);
+
+  // ── Data ──────────────────────────────────────────────────────────────
+  const { data: upcomingSessions, isPending: isUpcomingSessionsPending } =
+    useQuery(convexQuery(api.workshopSessions.query.listUpcoming, {}));
+
+  const { data: workshopEvents, isPending: isWorkshopEventsPending } = useQuery(
+    convexQuery(api.projects.query.getWorkshopEvents, {
+      status: "all",
+    }),
+  );
+
+  const { data: services, isPending: isServicesPending } = useQuery(
+    convexQuery(api.services.query.getServices),
+  );
+
+  const workshopServices = useMemo(
+    () => services?.filter((s) => s.serviceCategory.type === "WORKSHOP") ?? [],
+    [services],
+  );
+
+  const upcomingEvents = useMemo(
+    () => workshopEvents?.upcoming ?? [],
+    [workshopEvents],
+  );
+  const pastEvents = useMemo(
+    () => workshopEvents?.past ?? [],
+    [workshopEvents],
+  );
+
+  // Build a map of serviceId → upcoming sessions for the "All workshops" tab
+  const sessionsByService = useMemo(() => {
+    const map = new Map<string, SessionWithService[]>();
+    if (upcomingSessions) {
+      for (const s of upcomingSessions) {
+        const list = map.get(s.serviceId) ?? [];
+        list.push(s);
+        map.set(s.serviceId, list);
+      }
+    }
+    return map;
+  }, [upcomingSessions]);
+
+  // ── Loading state ─────────────────────────────────────────────────────
+  const isLoading =
+    isUpcomingSessionsPending || isWorkshopEventsPending || isServicesPending;
+
+  // ── Handlers ──────────────────────────────────────────────────────────
+  const openAddSession = useCallback((serviceId?: string) => {
+    setPreselectedServiceId(serviceId);
+    setAddDialogOpen(true);
+  }, []);
+
+  const handleDialogOpenChange = useCallback((open: boolean) => {
+    setAddDialogOpen(open);
+    if (!open) {
+      setPreselectedServiceId(undefined);
+    }
+  }, []);
+
+  // ── Render ────────────────────────────────────────────────────────────
+  return (
+    <div className="relative flex h-full min-h-0 w-full min-w-0 flex-1 flex-col bg-background">
+      <GridBackground />
+
+      <div className="relative z-10 flex flex-1 flex-col overflow-hidden">
+        {/* ── Header / Topbar ─────────────────────────────────────────── */}
+        <DataViewPageHeader hideBorder>
+          {/* Tabs */}
+          <div className="flex shrink-0 gap-1 border-2 border-black bg-white p-0.5 shadow-[2px_2px_0_0_#000]">
+            <TabButton
+              active={activeTab === "upcoming"}
+              onClick={() => setActiveTab("upcoming")}
+              count={upcomingSessions?.length ?? 0}
+            >
+              Upcoming
+            </TabButton>
+            <TabButton
+              active={activeTab === "all"}
+              onClick={() => setActiveTab("all")}
+              count={workshopServices.length}
+            >
+              All Workshops
+            </TabButton>
+          </div>
+
+          {/* Spacer */}
+          <div className="flex-1" />
+
+          {/* Action buttons */}
+          {!isClient && (
+            <div className="flex shrink-0 items-center gap-2">
+              <Link to="/dashboard/workshops/add">
+                <Button className="inline-flex h-8 items-center gap-1.5 border-2 border-black bg-fab-teal px-3 text-[10px] font-black uppercase tracking-wider text-white shadow-[2px_2px_0_0_#000] transition-all hover:translate-x-1 hover:translate-y-1 hover:shadow-none">
+                  <Plus className="h-3.5 w-3.5" strokeWidth={3} />
+                  Add Workshop
+                </Button>
+              </Link>
+              <Button
+                onClick={() => openAddSession()}
+                className="inline-flex h-8 items-center gap-1.5 border-2 border-black bg-white px-3 text-[10px] font-black uppercase tracking-wider text-black shadow-[2px_2px_0_0_#000] transition-all hover:translate-x-1 hover:translate-y-1 hover:shadow-none"
+              >
+                <Plus className="h-3.5 w-3.5" strokeWidth={3} />
+                Add Session
+              </Button>
+            </div>
+          )}
+        </DataViewPageHeader>
+
+        {/* ── Content area ────────────────────────────────────────────── */}
+        <div className="flex-1 overflow-y-auto">
+          <div className="mx-auto max-w-5xl px-4 py-8 sm:px-6 lg:px-8">
+            {isLoading ? (
+              <div className="space-y-4">
+                {LOADING_SKELETON_KEYS.map((key) => (
+                  <BrandSkeleton key={key} className="h-20" />
+                ))}
+              </div>
+            ) : activeTab === "upcoming" ? (
+              <UpcomingTab
+                upcomingEvents={upcomingEvents}
+                pastEvents={pastEvents}
+                readOnly={isClient}
+                onOpenProjectDetails={(projectId) =>
+                  setSelectedProjectId(projectId as Id<"projects">)
+                }
+                onEditSession={(raw) => {
+                  const event = raw as WorkshopEvent & {
+                    sessionId: string;
+                    resources?: Array<{ _id: string; name: string }>;
+                    availableMaterials?: Array<{ _id: string; name: string }>;
+                  };
+                  setSelectedSession({
+                    _id: event.sessionId,
+                    serviceId: event.serviceId,
+                    date: event.date,
+                    startTime: event.startTime,
+                    endTime: event.endTime,
+                    maxSlots: event.maxSlots,
+                    usedUpSlots: event.usedSlots,
+                    resources: event.resources?.map((r) => r._id) ?? [],
+                    availableMaterials:
+                      event.availableMaterials?.map((m) => m._id) ?? [],
+                  });
+                  setEditSessionOpen(true);
+                }}
+              />
+            ) : (
+              <AllWorkshopsTab
+                services={workshopServices}
+                sessionsByService={sessionsByService}
+                readOnly={isClient}
+                onAddSession={openAddSession}
+              />
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Project Details Dialog */}
+      <ProjectDetails
+        projectId={selectedProjectId as Id<"projects"> | undefined}
+        open={selectedProjectId !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelectedProjectId(null);
+        }}
+        hideTrigger
+      />
+
+      {/* Edit Session Dialog */}
+      {selectedSession && (
+        <EditSessionDialog
+          open={editSessionOpen}
+          onOpenChange={(open) => {
+            setEditSessionOpen(open);
+            if (!open) setSelectedSession(null);
+          }}
+          session={selectedSession}
+        />
+      )}
+
+      {/* Add Session Dialog */}
+      <AddSessionDialog
+        open={addDialogOpen}
+        onOpenChange={handleDialogOpenChange}
+        preselectedServiceId={preselectedServiceId}
+      />
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Workshop event type (from getWorkshopEvents)
+// ---------------------------------------------------------------------------
+
+type WorkshopEvent = NonNullable<
+  FunctionReturnType<typeof api.projects.query.getWorkshopEvents>
+>["upcoming"][number];
+
+// ---------------------------------------------------------------------------
+// Expandable Session Card
+// ---------------------------------------------------------------------------
+
+function ExpandableSessionCard({
+  event,
+  readOnly,
+  variant = "upcoming",
+  onOpenProjectDetails,
+  onEditSession,
+}: {
+  event: WorkshopEvent;
+  readOnly: boolean;
+  variant?: "upcoming" | "past";
+  onOpenProjectDetails?: (projectId: string) => void;
+  onEditSession?: () => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <div
+      className={cn(
+        "group border-4 border-black bg-white shadow-[6px_6px_0_0_#000] transition-all",
+        variant === "past" ? "opacity-60" : "",
+      )}
+    >
+      {/* Header — clickable to expand */}
+      <button
+        type="button"
+        className="flex w-full items-center gap-4 px-5 py-4 sm:px-6 text-left"
+        onClick={() => setExpanded((v) => !v)}
+      >
+        <ServiceChip
+          serviceId={event.serviceId}
+          serviceName={event.serviceName}
+        />
+
+        <div className="min-w-0 flex-1">
+          <h3 className="truncate text-lg font-black uppercase tracking-tighter text-black">
+            {event.serviceName}
+          </h3>
+          <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-bold text-black/60">
+            <span className="inline-flex items-center gap-1">
+              <Calendar
+                className="h-3.5 w-3.5 text-fab-amber"
+                strokeWidth={2.5}
+              />
+              {formatLabDate(event.date, {
+                weekday: "short",
+                month: "short",
+                day: "numeric",
+                year: "numeric",
+              })}
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <Clock className="h-3.5 w-3.5 text-fab-teal" strokeWidth={2.5} />
+              {formatLabTime(event.startTime)} – {formatLabTime(event.endTime)}
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <Users
+                className="h-3.5 w-3.5 text-fab-magenta"
+                strokeWidth={2.5}
+              />
+              {event.registrationCount}/{event.maxSlots} attendees
+            </span>
+          </div>
+        </div>
+
+        {/* Capacity bar / Past indicator */}
+        {variant === "past" ? (
+          <span className="hidden shrink-0 sm:inline-flex items-center gap-1 text-xs font-black uppercase tracking-wider text-black/40">
+            Completed
+          </span>
+        ) : (
+          <div className="hidden w-36 shrink-0 sm:block">
+            <CapacityBar
+              usedSlots={event.registrationCount}
+              maxSlots={event.maxSlots}
+            />
+          </div>
+        )}
+
+        {/* Edit button */}
+        {!readOnly && onEditSession && (
+          <Button
+            tabIndex={0}
+            onClick={(e) => {
+              e.stopPropagation();
+              onEditSession();
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.stopPropagation();
+                onEditSession();
+              }
+            }}
+            className="inline-flex shrink-0 cursor-pointer items-center rounded border-2 border-black bg-fab-amber/10 px-2 py-1 text-[9px] font-black uppercase tracking-wider text-black transition-all hover:bg-fab-amber/20 hover:-translate-x-0.5 hover:-translate-y-0.5 hover:shadow-[2px_2px_0_0_#000] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-black"
+          >
+            <Edit className="h-3 w-3 inline mr-0.5" strokeWidth={3} />
+            Edit
+          </Button>
+        )}
+
+        {/* Expand toggle */}
+        <div className="shrink-0 text-black/30 transition-transform">
+          {expanded ? (
+            <ChevronUp className="h-5 w-5" strokeWidth={3} />
+          ) : (
+            <ChevronDown className="h-5 w-5" strokeWidth={3} />
+          )}
+        </div>
+      </button>
+
+      {/* Attendee list — visible when expanded */}
+      {expanded && (
+        <div className="border-t-4 border-black">
+          {event.attendees.length === 0 ? (
+            <div className="px-5 py-6 text-center sm:px-6">
+              <p className="text-xs font-bold text-black/40">
+                No attendees registered yet.
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y-2 divide-black/10">
+              {event.attendees.map((attendee) => (
+                <WorkshopAttendeeRow
+                  key={attendee.projectId}
+                  attendee={attendee}
+                  readOnly={readOnly}
+                  onOpenProjectDetails={onOpenProjectDetails}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Tab: Upcoming
+// ---------------------------------------------------------------------------
+
+function UpcomingTab({
+  upcomingEvents,
+  pastEvents,
+  readOnly,
+  onOpenProjectDetails,
+  onEditSession,
+}: {
+  upcomingEvents: WorkshopEvent[];
+  pastEvents: WorkshopEvent[];
+  readOnly: boolean;
+  onOpenProjectDetails?: (projectId: string) => void;
+  onEditSession?: (event: WorkshopEvent) => void;
+}) {
+  if (upcomingEvents.length === 0 && pastEvents.length === 0) {
+    return (
+      <BrandCard className="px-6 py-16 text-center shadow-[8px_8px_0_0_#000]">
+        <div className="flex flex-col items-center justify-center">
+          <Calendar
+            className="mb-4 h-14 w-14 text-black/20"
+            strokeWidth={1.5}
+          />
+          <h3 className="text-2xl font-black uppercase tracking-tighter text-black">
+            No upcoming sessions
+          </h3>
+          <p className="mt-2 max-w-md text-sm font-bold text-black/50">
+            There are no upcoming workshop sessions scheduled. Add a session to
+            get started.
+          </p>
+        </div>
+      </BrandCard>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Upcoming sessions */}
+      {upcomingEvents.length > 0 && (
+        <div className="space-y-4">
+          {upcomingEvents.map((event) => (
+            <ExpandableSessionCard
+              key={`${event.serviceId}-${event.startTime}`}
+              event={event}
+              readOnly={readOnly}
+              onOpenProjectDetails={onOpenProjectDetails}
+              onEditSession={
+                onEditSession ? () => onEditSession(event) : undefined
+              }
+            />
+          ))}
+        </div>
+      )}
+
+      {/* Past sessions divider */}
+      {pastEvents.length > 0 && (
+        <>
+          <div className="flex items-center gap-3">
+            <div className="h-0.5 flex-1 bg-black/20" />
+            <span className="shrink-0 text-[10px] font-black uppercase tracking-[0.15em] text-black/40">
+              Past sessions
+            </span>
+            <div className="h-0.5 flex-1 bg-black/20" />
+          </div>
+
+          {/* Past sessions at reduced opacity */}
+          <div className="space-y-3">
+            {pastEvents.map((event) => (
+              <ExpandableSessionCard
+                key={`${event.serviceId}-${event.startTime}`}
+                event={event}
+                readOnly
+                variant="past"
+                onOpenProjectDetails={onOpenProjectDetails}
+              />
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Tab: All Workshops (grid of service cards with session strips)
+// ---------------------------------------------------------------------------
+
+function AllWorkshopsTab({
+  services,
+  sessionsByService,
+  readOnly,
+  onAddSession,
+}: {
+  services: Array<{
+    _id: string;
+    name: string;
+    slug: string;
+    description: string;
+    imageUrls: string[];
+  }>;
+  sessionsByService: Map<string, SessionWithService[]>;
+  readOnly: boolean;
+  onAddSession: (serviceId: string) => void;
+}) {
+  if (services.length === 0) {
+    return (
+      <BrandCard className="px-6 py-16 text-center shadow-[8px_8px_0_0_#000]">
+        <div className="flex flex-col items-center justify-center">
+          <FolderOpen
+            className="mb-4 h-14 w-14 text-black/20"
+            strokeWidth={1.5}
+          />
+          <h3 className="text-2xl font-black uppercase tracking-tighter text-black">
+            No workshops yet
+          </h3>
+          <p className="mt-2 max-w-md text-sm font-bold text-black/50">
+            Create your first workshop service to make it available for clients
+            to book.
+          </p>
+        </div>
+      </BrandCard>
+    );
+  }
+
+  return (
+    <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+      {services.map((service) => (
+        <WorkshopCard
+          key={service._id}
+          service={service}
+          sessions={sessionsByService.get(service._id) ?? []}
+          readOnly={readOnly}
+          onAddSession={onAddSession}
+        />
+      ))}
+    </div>
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -345,509 +862,5 @@ function TabButton({
         </span>
       )}
     </button>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// WorkshopsPage — two-tab layout
-// ---------------------------------------------------------------------------
-
-function RouteComponent() {
-  const { profile } = useProfile();
-  const isClient = profile?.role === "client";
-
-  const [activeTab, setActiveTab] = useState<Tab>("upcoming");
-  const [addDialogOpen, setAddDialogOpen] = useState(false);
-  const [preselectedServiceId, setPreselectedServiceId] = useState<
-    string | undefined
-  >(undefined);
-  const [selectedProjectId, setSelectedProjectId] =
-    useState<Id<"projects"> | null>(null);
-  const [editSessionOpen, setEditSessionOpen] = useState(false);
-  const [selectedSession, setSelectedSession] = useState<{
-    _id: string;
-    serviceId: string;
-    date: number;
-    startTime: number;
-    endTime: number;
-    maxSlots: number;
-    usedUpSlots: number;
-    resources?: string[];
-    availableMaterials?: string[];
-  } | null>(null);
-
-  // ── Data ──────────────────────────────────────────────────────────────
-  const upcomingSessions = useQuery(
-    api.workshopSessions.query.listUpcoming,
-    {},
-  );
-  const workshopEvents = useQuery(api.projects.query.getWorkshopEvents, {
-    status: "all",
-  });
-  const services = useQuery(api.services.query.getServices);
-
-  const workshopServices = useMemo(
-    () => services?.filter((s) => s.serviceCategory.type === "WORKSHOP") ?? [],
-    [services],
-  );
-
-  const upcomingEvents = useMemo(
-    () => workshopEvents?.upcoming ?? [],
-    [workshopEvents],
-  );
-  const pastEvents = useMemo(
-    () => workshopEvents?.past ?? [],
-    [workshopEvents],
-  );
-
-  // Build a map of serviceId → upcoming sessions for the "All workshops" tab
-  const sessionsByService = useMemo(() => {
-    const map = new Map<string, SessionWithService[]>();
-    if (upcomingSessions) {
-      for (const s of upcomingSessions) {
-        const list = map.get(s.serviceId) ?? [];
-        list.push(s);
-        map.set(s.serviceId, list);
-      }
-    }
-    return map;
-  }, [upcomingSessions]);
-
-  // ── Loading state ─────────────────────────────────────────────────────
-  const isLoading =
-    upcomingSessions === undefined ||
-    workshopEvents === undefined ||
-    services === undefined;
-
-  // ── Handlers ──────────────────────────────────────────────────────────
-  const openAddSession = useCallback((serviceId?: string) => {
-    setPreselectedServiceId(serviceId);
-    setAddDialogOpen(true);
-  }, []);
-
-  const handleDialogOpenChange = useCallback((open: boolean) => {
-    setAddDialogOpen(open);
-    if (!open) {
-      setPreselectedServiceId(undefined);
-    }
-  }, []);
-
-  // ── Render ────────────────────────────────────────────────────────────
-  return (
-    <div className="relative flex h-full min-h-0 w-full min-w-0 flex-1 flex-col bg-background">
-      <GridBackground />
-
-      <div className="relative z-10 flex flex-1 flex-col overflow-hidden">
-        {/* ── Header / Topbar ─────────────────────────────────────────── */}
-        <DataViewPageHeader hideBorder>
-          {/* Tabs */}
-          <div className="flex shrink-0 gap-1 border-2 border-black bg-white p-0.5 shadow-[2px_2px_0_0_#000]">
-            <TabButton
-              active={activeTab === "upcoming"}
-              onClick={() => setActiveTab("upcoming")}
-              count={upcomingSessions?.length ?? 0}
-            >
-              Upcoming
-            </TabButton>
-            <TabButton
-              active={activeTab === "all"}
-              onClick={() => setActiveTab("all")}
-              count={workshopServices.length}
-            >
-              All Workshops
-            </TabButton>
-          </div>
-
-          {/* Spacer */}
-          <div className="flex-1" />
-
-          {/* Action buttons */}
-          {!isClient && (
-            <div className="flex shrink-0 items-center gap-2">
-              <Link to="/dashboard/workshops/add">
-                <Button className="inline-flex h-8 items-center gap-1.5 border-2 border-black bg-fab-teal px-3 text-[10px] font-black uppercase tracking-wider text-white shadow-[2px_2px_0_0_#000] transition-all hover:translate-x-1 hover:translate-y-1 hover:shadow-none">
-                  <Plus className="h-3.5 w-3.5" strokeWidth={3} />
-                  Add Workshop
-                </Button>
-              </Link>
-              <Button
-                onClick={() => openAddSession()}
-                className="inline-flex h-8 items-center gap-1.5 border-2 border-black bg-white px-3 text-[10px] font-black uppercase tracking-wider text-black shadow-[2px_2px_0_0_#000] transition-all hover:translate-x-1 hover:translate-y-1 hover:shadow-none"
-              >
-                <Plus className="h-3.5 w-3.5" strokeWidth={3} />
-                Add Session
-              </Button>
-            </div>
-          )}
-        </DataViewPageHeader>
-
-        {/* ── Content area ────────────────────────────────────────────── */}
-        <div className="flex-1 overflow-y-auto">
-          <div className="mx-auto max-w-5xl px-4 py-8 sm:px-6 lg:px-8">
-            {isLoading ? (
-              <div className="space-y-4">
-                {LOADING_SKELETON_KEYS.map((key) => (
-                  <BrandSkeleton key={key} className="h-20" />
-                ))}
-              </div>
-            ) : activeTab === "upcoming" ? (
-              <UpcomingTab
-                upcomingEvents={upcomingEvents}
-                pastEvents={pastEvents}
-                readOnly={isClient}
-                onOpenProjectDetails={(projectId) =>
-                  setSelectedProjectId(projectId as Id<"projects">)
-                }
-                onEditSession={(raw) => {
-                  const event = raw as WorkshopEvent & {
-                    sessionId: string;
-                    resources?: Array<{ _id: string; name: string }>;
-                    availableMaterials?: Array<{ _id: string; name: string }>;
-                  };
-                  setSelectedSession({
-                    _id: event.sessionId,
-                    serviceId: event.serviceId,
-                    date: event.date,
-                    startTime: event.startTime,
-                    endTime: event.endTime,
-                    maxSlots: event.maxSlots,
-                    usedUpSlots: event.usedSlots,
-                    resources: event.resources?.map((r) => r._id) ?? [],
-                    availableMaterials:
-                      event.availableMaterials?.map((m) => m._id) ?? [],
-                  });
-                  setEditSessionOpen(true);
-                }}
-              />
-            ) : (
-              <AllWorkshopsTab
-                services={workshopServices}
-                sessionsByService={sessionsByService}
-                readOnly={isClient}
-                onAddSession={openAddSession}
-              />
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* Project Details Dialog */}
-      <ProjectDetails
-        projectId={selectedProjectId as Id<"projects"> | undefined}
-        open={selectedProjectId !== null}
-        onOpenChange={(open) => {
-          if (!open) setSelectedProjectId(null);
-        }}
-        hideTrigger
-      />
-
-      {/* Edit Session Dialog */}
-      {selectedSession && (
-        <EditSessionDialog
-          open={editSessionOpen}
-          onOpenChange={(open) => {
-            setEditSessionOpen(open);
-            if (!open) setSelectedSession(null);
-          }}
-          session={selectedSession}
-        />
-      )}
-
-      {/* Add Session Dialog */}
-      <AddSessionDialog
-        open={addDialogOpen}
-        onOpenChange={handleDialogOpenChange}
-        preselectedServiceId={preselectedServiceId}
-      />
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Workshop event type (from getWorkshopEvents)
-// ---------------------------------------------------------------------------
-
-type WorkshopEvent = NonNullable<
-  ReturnType<typeof useQuery<typeof api.projects.query.getWorkshopEvents>>
->["upcoming"][number];
-
-// ---------------------------------------------------------------------------
-// Expandable Session Card
-// ---------------------------------------------------------------------------
-
-function ExpandableSessionCard({
-  event,
-  readOnly,
-  variant = "upcoming",
-  onOpenProjectDetails,
-  onEditSession,
-}: {
-  event: WorkshopEvent;
-  readOnly: boolean;
-  variant?: "upcoming" | "past";
-  onOpenProjectDetails?: (projectId: string) => void;
-  onEditSession?: () => void;
-}) {
-  const [expanded, setExpanded] = useState(false);
-
-  return (
-    <div
-      className={cn(
-        "group border-4 border-black bg-white shadow-[6px_6px_0_0_#000] transition-all",
-        variant === "past" ? "opacity-60" : "",
-      )}
-    >
-      {/* Header — clickable to expand */}
-      <button
-        type="button"
-        className="flex w-full items-center gap-4 px-5 py-4 sm:px-6 text-left"
-        onClick={() => setExpanded((v) => !v)}
-      >
-        <ServiceChip
-          serviceId={event.serviceId}
-          serviceName={event.serviceName}
-        />
-
-        <div className="min-w-0 flex-1">
-          <h3 className="truncate text-lg font-black uppercase tracking-tighter text-black">
-            {event.serviceName}
-          </h3>
-          <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-bold text-black/60">
-            <span className="inline-flex items-center gap-1">
-              <Calendar
-                className="h-3.5 w-3.5 text-fab-amber"
-                strokeWidth={2.5}
-              />
-              {formatLabDate(event.date, {
-                weekday: "short",
-                month: "short",
-                day: "numeric",
-                year: "numeric",
-              })}
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <Clock className="h-3.5 w-3.5 text-fab-teal" strokeWidth={2.5} />
-              {formatLabTime(event.startTime)} – {formatLabTime(event.endTime)}
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <Users
-                className="h-3.5 w-3.5 text-fab-magenta"
-                strokeWidth={2.5}
-              />
-              {event.registrationCount}/{event.maxSlots} attendees
-            </span>
-          </div>
-        </div>
-
-        {/* Capacity bar / Past indicator */}
-        {variant === "past" ? (
-          <span className="hidden shrink-0 sm:inline-flex items-center gap-1 text-xs font-black uppercase tracking-wider text-black/40">
-            Completed
-          </span>
-        ) : (
-          <div className="hidden w-36 shrink-0 sm:block">
-            <CapacityBar
-              usedSlots={event.registrationCount}
-              maxSlots={event.maxSlots}
-            />
-          </div>
-        )}
-
-        {/* Edit button */}
-        {!readOnly && onEditSession && (
-          <Button
-            tabIndex={0}
-            onClick={(e) => {
-              e.stopPropagation();
-              onEditSession();
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.stopPropagation();
-                onEditSession();
-              }
-            }}
-            className="inline-flex shrink-0 cursor-pointer items-center rounded border-2 border-black bg-fab-amber/10 px-2 py-1 text-[9px] font-black uppercase tracking-wider text-black transition-all hover:bg-fab-amber/20 hover:-translate-x-0.5 hover:-translate-y-0.5 hover:shadow-[2px_2px_0_0_#000] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-black"
-          >
-            <Edit className="h-3 w-3 inline mr-0.5" strokeWidth={3} />
-            Edit
-          </Button>
-        )}
-
-        {/* Expand toggle */}
-        <div className="shrink-0 text-black/30 transition-transform">
-          {expanded ? (
-            <ChevronUp className="h-5 w-5" strokeWidth={3} />
-          ) : (
-            <ChevronDown className="h-5 w-5" strokeWidth={3} />
-          )}
-        </div>
-      </button>
-
-      {/* Attendee list — visible when expanded */}
-      {expanded && (
-        <div className="border-t-4 border-black">
-          {event.attendees.length === 0 ? (
-            <div className="px-5 py-6 text-center sm:px-6">
-              <p className="text-xs font-bold text-black/40">
-                No attendees registered yet.
-              </p>
-            </div>
-          ) : (
-            <div className="divide-y-2 divide-black/10">
-              {event.attendees.map((attendee) => (
-                <WorkshopAttendeeRow
-                  key={attendee.projectId}
-                  attendee={attendee}
-                  readOnly={readOnly}
-                  onOpenProjectDetails={onOpenProjectDetails}
-                />
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Tab: Upcoming
-// ---------------------------------------------------------------------------
-
-function UpcomingTab({
-  upcomingEvents,
-  pastEvents,
-  readOnly,
-  onOpenProjectDetails,
-  onEditSession,
-}: {
-  upcomingEvents: WorkshopEvent[];
-  pastEvents: WorkshopEvent[];
-  readOnly: boolean;
-  onOpenProjectDetails?: (projectId: string) => void;
-  onEditSession?: (event: WorkshopEvent) => void;
-}) {
-  if (upcomingEvents.length === 0 && pastEvents.length === 0) {
-    return (
-      <BrandCard className="px-6 py-16 text-center shadow-[8px_8px_0_0_#000]">
-        <div className="flex flex-col items-center justify-center">
-          <Calendar
-            className="mb-4 h-14 w-14 text-black/20"
-            strokeWidth={1.5}
-          />
-          <h3 className="text-2xl font-black uppercase tracking-tighter text-black">
-            No upcoming sessions
-          </h3>
-          <p className="mt-2 max-w-md text-sm font-bold text-black/50">
-            There are no upcoming workshop sessions scheduled. Add a session to
-            get started.
-          </p>
-        </div>
-      </BrandCard>
-    );
-  }
-
-  return (
-    <div className="space-y-6">
-      {/* Upcoming sessions */}
-      {upcomingEvents.length > 0 && (
-        <div className="space-y-4">
-          {upcomingEvents.map((event) => (
-            <ExpandableSessionCard
-              key={`${event.serviceId}-${event.startTime}`}
-              event={event}
-              readOnly={readOnly}
-              onOpenProjectDetails={onOpenProjectDetails}
-              onEditSession={
-                onEditSession ? () => onEditSession(event) : undefined
-              }
-            />
-          ))}
-        </div>
-      )}
-
-      {/* Past sessions divider */}
-      {pastEvents.length > 0 && (
-        <>
-          <div className="flex items-center gap-3">
-            <div className="h-0.5 flex-1 bg-black/20" />
-            <span className="shrink-0 text-[10px] font-black uppercase tracking-[0.15em] text-black/40">
-              Past sessions
-            </span>
-            <div className="h-0.5 flex-1 bg-black/20" />
-          </div>
-
-          {/* Past sessions at reduced opacity */}
-          <div className="space-y-3">
-            {pastEvents.map((event) => (
-              <ExpandableSessionCard
-                key={`${event.serviceId}-${event.startTime}`}
-                event={event}
-                readOnly
-                variant="past"
-                onOpenProjectDetails={onOpenProjectDetails}
-              />
-            ))}
-          </div>
-        </>
-      )}
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Tab: All Workshops (grid of service cards with session strips)
-// ---------------------------------------------------------------------------
-
-function AllWorkshopsTab({
-  services,
-  sessionsByService,
-  readOnly,
-  onAddSession,
-}: {
-  services: Array<{
-    _id: string;
-    name: string;
-    slug: string;
-    description: string;
-    imageUrls: string[];
-  }>;
-  sessionsByService: Map<string, SessionWithService[]>;
-  readOnly: boolean;
-  onAddSession: (serviceId: string) => void;
-}) {
-  if (services.length === 0) {
-    return (
-      <BrandCard className="px-6 py-16 text-center shadow-[8px_8px_0_0_#000]">
-        <div className="flex flex-col items-center justify-center">
-          <FolderOpen
-            className="mb-4 h-14 w-14 text-black/20"
-            strokeWidth={1.5}
-          />
-          <h3 className="text-2xl font-black uppercase tracking-tighter text-black">
-            No workshops yet
-          </h3>
-          <p className="mt-2 max-w-md text-sm font-bold text-black/50">
-            Create your first workshop service to make it available for clients
-            to book.
-          </p>
-        </div>
-      </BrandCard>
-    );
-  }
-
-  return (
-    <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
-      {services.map((service) => (
-        <WorkshopCard
-          key={service._id}
-          service={service}
-          sessions={sessionsByService.get(service._id) ?? []}
-          readOnly={readOnly}
-          onAddSession={onAddSession}
-        />
-      ))}
-    </div>
   );
 }
