@@ -3,9 +3,11 @@
 // paid through the lifecycle engine (actor "system").
 import { ConvexError, v } from "convex/values";
 import { assertCents } from "../../shared/money";
+import { assertPaymentAmountWithinRemaining } from "../../shared/paymentProvider";
 import { hasPlatformPrivilege } from "../../shared/policy";
 import { evaluateTransition } from "../../shared/workflowEngine";
 import type { Doc, Id } from "../_generated/dataModel";
+import type { MutationCtx } from "../_generated/server";
 import { claimGatewayFiles } from "../filesGateway/files";
 import { writeAudit } from "../lib/audit";
 import {
@@ -76,6 +78,200 @@ async function maybeTransitionPaid(
   return booking.status;
 }
 
+export interface RecordPaymentRecordInput {
+  organizationId: Id<"organizations">;
+  booking: Doc<"bookings">;
+  amountCents: number;
+  mode: Doc<"payments">["mode"];
+  reference: string;
+  status: "recorded" | "unverified";
+  recordedBy: Id<"userProfile">;
+  proofFileIds?: Array<Id<"_storage">>;
+  proofClaim?: {
+    uploaderProfileId: Id<"userProfile">;
+    actorIsPlatformAdmin: boolean;
+  };
+  auditActorProfileId?: Id<"userProfile">;
+  transitionActorProfileId: Id<"userProfile">;
+  /** Exclude this open payment intent from reservations (its own settlement). */
+  excludePaymentIntentId?: Id<"paymentIntents">;
+}
+
+/**
+ * Core payment creation shared by direct `recordPayment` and provider
+ * settlement. Enforces replay/remaining-balance caps (including open
+ * payment-intent reservations), claims proof files, emits the outbox event,
+ * audits, and drives the system "paid" transition.
+ */
+export async function recordPaymentRecord(
+  ctx: MutationCtx,
+  input: RecordPaymentRecordInput,
+): Promise<{
+  paymentId: Id<"payments">;
+  totalPaidCents: number;
+  bookingStatus: string;
+  paymentStatus: Doc<"payments">["status"];
+  deduplicated: boolean;
+}> {
+  const { booking } = input;
+  assertCents(input.amountCents, "amountCents");
+  if (input.amountCents <= 0) {
+    throw new ConvexError("amountCents must be positive");
+  }
+  const reference = input.reference.trim();
+  if (!reference) throw new ConvexError("reference must not be empty");
+
+  // Replay lookup happens BEFORE booking-status and remaining-balance checks
+  // so retrying the same request is idempotent even after staff confirmation
+  // (unverified -> recorded) or after the booking auto-transitions to paid.
+  const duplicates = await ctx.db
+    .query("payments")
+    .withIndex("by_org_mode_reference", (q) =>
+      q
+        .eq("organizationId", input.organizationId)
+        .eq("mode", input.mode)
+        .eq("reference", reference),
+    )
+    .collect();
+  const duplicate = duplicates.find(
+    (p) => p.kind === "payment" && p.status !== "void",
+  );
+  if (duplicate) {
+    if (
+      duplicate.bookingId === booking._id &&
+      duplicate.amountCents === input.amountCents
+    ) {
+      const totalPaidCents = await recomputeTotalPaid(ctx, booking);
+      const currentBooking = await ctx.db.get("bookings", booking._id);
+      return {
+        paymentId: duplicate._id,
+        totalPaidCents,
+        bookingStatus: currentBooking?.status ?? booking.status,
+        paymentStatus: duplicate.status,
+        deduplicated: true,
+      };
+    }
+    throw new ConvexError(`Duplicate payment reference: ${reference}`);
+  }
+
+  // Deposits may be recorded while pending/approved; the transition to
+  // paid (when fully covered) still follows the kind's workflow graph.
+  if (!["pending", "approved", "completed"].includes(booking.status)) {
+    throw new ConvexError(
+      `Booking in status ${booking.status} cannot receive payments`,
+    );
+  }
+
+  // Remaining-balance caps (recorded + pending-unverified count toward the
+  // cap so a payment cannot be double-submitted past the total; unexpired
+  // open payment intents also reserve balance).
+  const siblings = await ctx.db
+    .query("payments")
+    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+    .collect();
+  const committedCents = siblings.reduce((sum, p) => {
+    if (p.status === "void") return sum;
+    return sum + (p.kind === "payment" ? p.amountCents : -p.amountCents);
+  }, 0);
+  const now = Date.now();
+  const intents = await ctx.db
+    .query("paymentIntents")
+    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+    .collect();
+  let reservedIntentsCents = 0;
+  for (const intent of intents) {
+    if (intent.organizationId !== input.organizationId) continue;
+    if (intent.status !== "requiresAction") continue;
+    if (intent.expiresAt <= now) continue;
+    if (intent._id === input.excludePaymentIntentId) continue;
+    reservedIntentsCents += intent.amountCents;
+  }
+  try {
+    assertPaymentAmountWithinRemaining({
+      amountCents: input.amountCents,
+      totalCents: booking.totalCents,
+      committedCents,
+      reservedCents: reservedIntentsCents,
+    });
+  } catch (e) {
+    throw new ConvexError(
+      e instanceof Error
+        ? e.message
+        : "Payment exceeds the remaining booking balance",
+    );
+  }
+
+  const paymentId = await ctx.db.insert("payments", {
+    organizationId: input.organizationId,
+    bookingId: booking._id,
+    kind: "payment",
+    amountCents: input.amountCents,
+    mode: input.mode,
+    reference,
+    status: input.status,
+    proofFileIds: input.proofFileIds ?? [],
+    recordedBy: input.recordedBy,
+  });
+
+  if (input.proofFileIds && input.proofFileIds.length > 0) {
+    if (!input.proofClaim) {
+      throw new ConvexError("Proof files require a proof uploader identity");
+    }
+    await claimGatewayFiles(ctx, {
+      storageIds: input.proofFileIds,
+      claimedByType: "payment",
+      claimedById: paymentId,
+      // Proof is uploaded by the participant; staff recording on their
+      // behalf claims with the participant as uploader identity.
+      actorProfileId: input.proofClaim.uploaderProfileId,
+      actorIsPlatformAdmin: input.proofClaim.actorIsPlatformAdmin,
+      organizationId: input.organizationId,
+    });
+  }
+
+  const totalPaidCents = await recomputeTotalPaid(ctx, booking);
+  await emitDomainEvent(ctx, {
+    organizationId: input.organizationId,
+    aggregateType: "booking",
+    aggregateId: booking._id,
+    eventType: "payment.recorded",
+    payload: {
+      bookingId: booking._id,
+      paymentId,
+      amountCents: input.amountCents,
+      reference,
+      verified: input.status === "recorded",
+    },
+  });
+  await writeAudit(ctx, {
+    organizationId: input.organizationId,
+    ...(input.auditActorProfileId !== undefined
+      ? { actorProfileId: input.auditActorProfileId }
+      : {}),
+    action: "payment.recorded",
+    targetType: "payment",
+    targetId: paymentId,
+    details: `${input.amountCents} ${input.mode} ref=${reference} status=${input.status}`,
+  });
+
+  const bookingStatus =
+    input.status === "recorded"
+      ? await maybeTransitionPaid(
+          ctx,
+          booking,
+          totalPaidCents,
+          input.transitionActorProfileId,
+        )
+      : booking.status;
+  return {
+    paymentId,
+    totalPaidCents,
+    bookingStatus,
+    paymentStatus: input.status,
+    deduplicated: false,
+  };
+}
+
 export const recordPayment = authzMutation({
   args: {
     bookingId: v.id("bookings"),
@@ -95,61 +291,6 @@ export const recordPayment = authzMutation({
     if (!isSelf) {
       requirePolicy(ctx.actor, "payment.record");
     }
-    assertCents(args.amountCents, "amountCents");
-    if (args.amountCents <= 0) {
-      throw new ConvexError("amountCents must be positive");
-    }
-    const reference = args.reference.trim();
-    if (!reference) throw new ConvexError("reference must not be empty");
-    // Deposits may be recorded while pending/approved; the transition to
-    // paid (when fully covered) still follows the kind's workflow graph.
-    if (!["pending", "approved", "completed"].includes(booking.status)) {
-      throw new ConvexError(
-        `Booking in status ${booking.status} cannot receive payments`,
-      );
-    }
-
-    // Replay + remaining-balance caps (recorded + pending-unverified count
-    // toward the cap so a payment cannot be double-submitted past the total).
-    const siblings = await ctx.db
-      .query("payments")
-      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-      .collect();
-    const orgPayments = await ctx.db
-      .query("payments")
-      .withIndex("by_org", (q) => q.eq("organizationId", org._id))
-      .collect();
-    const duplicate = orgPayments.find(
-      (p) =>
-        p.mode === args.mode &&
-        p.reference === reference &&
-        p.status !== "void",
-    );
-    if (duplicate) {
-      // Idempotent retry: same booking + amount + reference returns the
-      // original payment instead of double-counting.
-      if (
-        duplicate.bookingId === booking._id &&
-        duplicate.amountCents === args.amountCents &&
-        duplicate.kind === "payment"
-      ) {
-        return {
-          paymentId: duplicate._id,
-          totalPaidCents: await recomputeTotalPaid(ctx, booking),
-          bookingStatus: booking.status,
-          paymentStatus: duplicate.status,
-          deduplicated: true,
-        };
-      }
-      throw new ConvexError(`Duplicate payment reference: ${reference}`);
-    }
-    const committedCents = siblings.reduce((sum, p) => {
-      if (p.status === "void") return sum;
-      return sum + (p.kind === "payment" ? p.amountCents : -p.amountCents);
-    }, 0);
-    if (args.amountCents > booking.totalCents - committedCents) {
-      throw new ConvexError("Payment exceeds the remaining booking balance");
-    }
 
     // Self-recorded participant payments are UNVERIFIED and do not count
     // toward paid until staff confirms (see confirmPayment).
@@ -158,67 +299,40 @@ export const recordPayment = authzMutation({
       hasPlatformPrivilege(ctx.actor.profile.privileges, "platform.admin");
     const status = trustedRecorder ? "recorded" : "unverified";
 
-    const paymentId = await ctx.db.insert("payments", {
+    const result = await recordPaymentRecord(ctx, {
       organizationId: org._id,
-      bookingId: booking._id,
-      kind: "payment",
+      booking,
       amountCents: args.amountCents,
       mode: args.mode,
-      reference,
-      status: status as "recorded" | "unverified",
-      proofFileIds: args.proofFileIds ?? [],
+      reference: args.reference,
+      status,
       recordedBy: ctx.actor.profile._id,
-    });
-
-    if (args.proofFileIds && args.proofFileIds.length > 0) {
-      await claimGatewayFiles(ctx, {
-        storageIds: args.proofFileIds,
-        claimedByType: "payment",
-        claimedById: paymentId,
-        // Proof is uploaded by the participant; staff recording on their
-        // behalf claims with the participant as uploader identity.
-        actorProfileId: booking.participantProfileId,
+      proofFileIds: args.proofFileIds,
+      proofClaim: {
+        uploaderProfileId: booking.participantProfileId,
         actorIsPlatformAdmin: hasPlatformPrivilege(
           ctx.actor.profile.privileges,
           "platform.admin",
         ),
-        organizationId: org._id,
-      });
-    }
-
-    const totalPaidCents = await recomputeTotalPaid(ctx, booking);
-    await emitDomainEvent(ctx, {
-      organizationId: org._id,
-      aggregateType: "booking",
-      aggregateId: booking._id,
-      eventType: "payment.recorded",
-      payload: {
-        bookingId: booking._id,
-        paymentId,
-        amountCents: args.amountCents,
-        reference,
-        verified: status === "recorded",
       },
+      auditActorProfileId: ctx.actor.profile._id,
+      transitionActorProfileId: ctx.actor.profile._id,
     });
-    await writeAudit(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
-      action: "payment.recorded",
-      targetType: "payment",
-      targetId: paymentId,
-      details: `${args.amountCents} ${args.mode} ref=${reference} status=${status}`,
-    });
-
-    const bookingStatus =
-      status === "recorded"
-        ? await maybeTransitionPaid(
-            ctx,
-            booking,
-            totalPaidCents,
-            ctx.actor.profile._id,
-          )
-        : booking.status;
-    return { paymentId, totalPaidCents, bookingStatus, paymentStatus: status };
+    if (result.deduplicated) {
+      return {
+        paymentId: result.paymentId,
+        totalPaidCents: result.totalPaidCents,
+        bookingStatus: result.bookingStatus,
+        paymentStatus: result.paymentStatus,
+        deduplicated: true,
+      };
+    }
+    return {
+      paymentId: result.paymentId,
+      totalPaidCents: result.totalPaidCents,
+      bookingStatus: result.bookingStatus,
+      paymentStatus: result.paymentStatus,
+    };
   },
 });
 

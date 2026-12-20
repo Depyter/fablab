@@ -46,6 +46,10 @@ export const DEFAULT_NOTIFICATION_TEMPLATES: Record<
     bodyTemplate:
       'Hello {{participantName}}, this is a reminder for "{{bookingTitle}}" scheduled at {{startsAt}}.',
   },
+  "announcement.generic": {
+    subjectTemplate: "Announcement: {{title}}",
+    bodyTemplate: "{{message}}",
+  },
 };
 
 /** Variables each template key is allowed to reference from custom overrides. */
@@ -69,6 +73,7 @@ export const TEMPLATE_VARIABLES: Record<string, readonly string[]> = {
   ],
   "payment.refunded": ["bookingTitle", "participantName", "amountCents"],
   "reminder.upcoming": ["bookingTitle", "participantName", "startsAt"],
+  "announcement.generic": ["title", "message"],
 };
 
 export function escapeHtml(value: string): string {

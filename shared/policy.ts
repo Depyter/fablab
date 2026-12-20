@@ -1,7 +1,7 @@
 // Pure authorization policy engine for organizations.
 // evaluatePolicy is a total function over a finite abstraction
 // (actor status x org role x relationship x action), so its behaviour is
-// exhaustively testable — see shared/policy.test.ts (900 combinations).
+// exhaustively testable — see shared/policy.test.ts (all combinations).
 // Handlers supply the relationship (owner/assignee/member/none) computed
 // from the actual resource; this module owns the role rules.
 
@@ -63,6 +63,7 @@ export type PolicyAction =
   | "booking.read"
   | "booking.manage"
   | "payment.record"
+  | "webhooks.manage"
   | "chat.participate"
   | "profile.readSelf";
 
@@ -79,6 +80,7 @@ export const POLICY_ACTIONS: ReadonlyArray<PolicyAction> = [
   "booking.read",
   "booking.manage",
   "payment.record",
+  "webhooks.manage",
   "chat.participate",
   "profile.readSelf",
 ];
@@ -127,6 +129,7 @@ export function evaluatePolicy(
     case "member.invite":
     case "member.role":
     case "member.remove":
+    case "webhooks.manage":
       return role === "owner" || role === "admin"
         ? allow
         : deny("insufficient-role");

@@ -490,6 +490,52 @@ export const countDueDomainEvents = internalQuery({
   },
 });
 
+async function enqueueWebhookDeliveriesForEvent(
+  ctx: Pick<MutationCtx, "db">,
+  event: Pick<
+    Doc<"domainEvents">,
+    "_id" | "organizationId" | "eventType" | "payload"
+  >,
+  now: number,
+): Promise<number> {
+  const organizationId = event.organizationId;
+  if (!organizationId) return 0;
+  const endpoints = await ctx.db
+    .query("webhookEndpoints")
+    .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
+    .take(200);
+  const eventId = String(event._id);
+  let enqueued = 0;
+  for (const endpoint of endpoints) {
+    if (!endpoint.active) continue;
+    if (
+      !endpoint.events.includes("*") &&
+      !endpoint.events.includes(event.eventType)
+    ) {
+      continue;
+    }
+    const existing = await ctx.db
+      .query("webhookDeliveries")
+      .withIndex("by_event_endpoint", (q) =>
+        q.eq("eventId", eventId).eq("endpointId", endpoint._id),
+      )
+      .first();
+    if (existing) continue;
+    await ctx.db.insert("webhookDeliveries", {
+      organizationId,
+      endpointId: endpoint._id,
+      eventId,
+      eventType: event.eventType,
+      payload: event.payload,
+      status: "pending",
+      attempts: 0,
+      nextAttemptAt: now,
+    });
+    enqueued++;
+  }
+  return enqueued;
+}
+
 export const applyDomainEventInternal = internalMutation({
   args: {
     eventId: v.id("domainEvents"),
@@ -529,6 +575,7 @@ export const applyDomainEventInternal = internalMutation({
     // Handler runs inside this single mutation transaction: any throw rolls
     // back every write the handler performed before failing.
     await handler(parsed as Record<string, unknown>, ctx, event);
+    await enqueueWebhookDeliveriesForEvent(ctx, event, now);
     await ctx.db.patch("domainEvents", event._id, {
       consumedAt: now,
       attempts: (event.attempts ?? 0) + 1,
@@ -574,7 +621,7 @@ export const recordDomainEventFailure = internalMutation({
       attempts,
       nextAttemptAt: dead
         ? args.now
-        : args.now + retryBackoffSeconds(attempts) * 1000,
+        : args.now + retryBackoffSeconds(attempts - 1) * 1000,
       lastError,
     });
     if (dead) {

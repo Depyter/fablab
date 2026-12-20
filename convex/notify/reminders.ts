@@ -14,6 +14,7 @@ import { internalMutation, type MutationCtx } from "../_generated/server";
 import { isSuspendedProfile } from "../helper";
 import { writeAudit } from "../lib/audit";
 import { authzQuery, requireOrganization, requirePolicy } from "../lib/authz";
+import { getPreferencesFor } from "./preferences";
 import {
   cancelNotificationsForAggregate,
   enqueueNotification,
@@ -252,6 +253,15 @@ export const dispatchDueReminders = internalMutation({
         } else if (membership?.status !== "active") {
           cancelReason =
             "Recipient is not an active member of this organization";
+        } else {
+          const preferences = await getPreferencesFor(
+            ctx,
+            reminder.organizationId,
+            reminder.recipientProfileId,
+          );
+          if (preferences.remindersOptOut) {
+            cancelReason = "Recipient opted out";
+          }
         }
         if (cancelReason !== null) {
           await ctx.db.patch("reminders", reminder._id, {

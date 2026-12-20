@@ -18,6 +18,7 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../lib/authz";
+import { cancelNotificationsForAggregate } from "../notify/queue";
 import { loadEventType } from "./eventTypes";
 
 const DAY_MS = 86_400_000;
@@ -427,6 +428,11 @@ export const cancelOccurrence = authzMutation({
     await ctx.db.patch("occurrences", occurrence._id, {
       status: "cancelled",
       registeredCount: attendedCount,
+    });
+    await cancelNotificationsForAggregate(ctx, {
+      organizationId: org._id,
+      aggregateType: "occurrence",
+      aggregateId: occurrence._id,
     });
     await writeAudit(ctx, {
       organizationId: org._id,

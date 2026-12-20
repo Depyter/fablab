@@ -9,6 +9,7 @@ import { internalMutation, type MutationCtx } from "../_generated/server";
 import { isSuspendedProfile } from "../helper";
 import { writeAudit } from "../lib/audit";
 import { authzQuery, requireOrganization, requirePolicy } from "../lib/authz";
+import { getPreferencesFor } from "./preferences";
 import { getSettingsOrDefaults } from "./settings";
 import { renderTemplate } from "./templateData";
 import { type NotificationChannel, resolveTemplate } from "./templates";
@@ -271,6 +272,41 @@ export const deliverDueNotifications = internalMutation({
           status: "cancelled",
           nextAttemptAt: now,
           lastError: cancelReason,
+        });
+        cancelled++;
+        bump(notification.organizationId, "cancelled");
+        continue;
+      }
+
+      // Opt-out center: cancel reminder/announcement notifications for
+      // recipients who opted out (checked before quiet-hours deferral so an
+      // opted-out row terminates immediately).
+      const preferences = await getPreferencesFor(
+        ctx,
+        notification.organizationId,
+        notification.recipientProfileId,
+      );
+      const isReminderNotification =
+        notification.templateKey === "reminder.upcoming" ||
+        notification.eventType === "reminder.due";
+      const isAnnouncementNotification =
+        notification.templateKey === "announcement.generic" ||
+        notification.eventType === "announcement";
+      if (
+        (isReminderNotification && preferences.remindersOptOut) ||
+        (isAnnouncementNotification && preferences.announcementsOptOut)
+      ) {
+        await ctx.db.patch("notifications", notification._id, {
+          status: "cancelled",
+          nextAttemptAt: now,
+          lastError: "Recipient opted out",
+        });
+        await writeAudit(ctx, {
+          organizationId: notification.organizationId,
+          action: "notification.cancelledOptOut",
+          targetType: "notification",
+          targetId: notification._id,
+          details: `${notification.templateKey} (${notification.eventType})`,
         });
         cancelled++;
         bump(notification.organizationId, "cancelled");

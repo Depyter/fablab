@@ -12,6 +12,7 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../lib/authz";
+import { cancelNotificationsForAggregate } from "../notify/queue";
 import { recountAndPromote } from "./registrations";
 
 export const formFieldArg = v.object({
@@ -477,6 +478,11 @@ export const archiveEventType = authzMutation({
       await ctx.db.patch("occurrences", occ._id, {
         status: "cancelled",
         registeredCount: attendedCount,
+      });
+      await cancelNotificationsForAggregate(ctx, {
+        organizationId: org._id,
+        aggregateType: "occurrence",
+        aggregateId: occ._id,
       });
     }
     await writeAudit(ctx, {

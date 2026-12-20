@@ -70,6 +70,31 @@ const RATE_LIMITS = {
     period: MINUTE,
     capacity: 5,
   },
+  // Phase 6 comms product + provider payments.
+  sendAnnouncement: {
+    kind: "token bucket" as const,
+    rate: 30,
+    period: MINUTE,
+    capacity: 20,
+  },
+  createPaymentIntent: {
+    kind: "token bucket" as const,
+    rate: 60,
+    period: MINUTE,
+    capacity: 20,
+  },
+  setMyNotificationPreferences: {
+    kind: "token bucket" as const,
+    rate: 30,
+    period: MINUTE,
+    capacity: 10,
+  },
+  rotateWebhookSecret: {
+    kind: "token bucket" as const,
+    rate: 10,
+    period: MINUTE,
+    capacity: 5,
+  },
   // 5 project bookings/min per user (fixed window — no burst allowance)
   validateText: {
     kind: "token bucket" as const,

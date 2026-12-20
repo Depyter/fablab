@@ -489,7 +489,8 @@ export default defineSchema({
     .index("by_occurrence_participant", [
       "occurrenceId",
       "participantProfileId",
-    ]),
+    ])
+    .index("by_org", ["organizationId"]),
 
   eventTypeResources: defineTable({
     eventTypeId: v.id("eventTypes"),
@@ -689,7 +690,10 @@ export default defineSchema({
     recordedBy: v.id("userProfile"),
   })
     .index("by_booking", ["bookingId"])
-    .index("by_org", ["organizationId"]),
+    // Needed for org-wide creation-time ordering (exports/staff listing).
+    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
+    .index("by_org", ["organizationId"])
+    .index("by_org_mode_reference", ["organizationId", "mode", "reference"]),
 
   domainEvents: defineTable({
     organizationId: v.optional(v.id("organizations")),
@@ -950,4 +954,73 @@ export default defineSchema({
     // eslint-disable-next-line @convex-dev/no-duplicate-indexes
     .index("by_org_created", ["organizationId"])
     .index("by_aggregate", ["organizationId", "aggregateType", "aggregateId"]),
+
+  // --------------------------------------------------------
+  // PHASE 6 — COMMS PRODUCT + MONEY/PLATFORM SURFACES
+  // --------------------------------------------------------
+  commsAnnouncements: defineTable({
+    organizationId: v.id("organizations"),
+    occurrenceId: v.id("occurrences"),
+    sentBy: v.id("userProfile"),
+    title: v.string(),
+    message: v.string(),
+  }),
+
+  notificationPreferences: defineTable({
+    organizationId: v.id("organizations"),
+    userProfileId: v.id("userProfile"),
+    remindersOptOut: v.boolean(),
+    announcementsOptOut: v.boolean(),
+  }).index("by_org_user", ["organizationId", "userProfileId"]),
+
+  webhookEndpoints: defineTable({
+    organizationId: v.id("organizations"),
+    url: v.string(),
+    description: v.optional(v.string()),
+    secret: v.string(),
+    active: v.boolean(),
+    events: v.array(v.string()),
+  }).index("by_org", ["organizationId"]),
+
+  webhookDeliveries: defineTable({
+    organizationId: v.id("organizations"),
+    endpointId: v.id("webhookEndpoints"),
+    eventId: v.string(),
+    eventType: v.string(),
+    payload: v.string(),
+    status: v.union(
+      v.literal("pending"),
+      v.literal("delivered"),
+      v.literal("failed"),
+      v.literal("deadLetter"),
+    ),
+    attempts: v.number(),
+    lastError: v.optional(v.string()),
+    nextAttemptAt: v.number(),
+    leaseUntil: v.optional(v.number()),
+  })
+    .index("by_status_next", ["status", "nextAttemptAt"])
+    .index("by_org", ["organizationId"])
+    .index("by_endpoint", ["endpointId"])
+    .index("by_event_endpoint", ["eventId", "endpointId"]),
+
+  paymentIntents: defineTable({
+    organizationId: v.id("organizations"),
+    bookingId: v.id("bookings"),
+    provider: v.union(v.literal("manual"), v.literal("stub")),
+    amountCents: v.number(),
+    status: v.union(
+      v.literal("requiresAction"),
+      v.literal("succeeded"),
+      v.literal("failed"),
+      v.literal("cancelled"),
+    ),
+    externalRef: v.optional(v.string()),
+    createdBy: v.id("userProfile"),
+    expiresAt: v.number(),
+    settledPaymentId: v.optional(v.id("payments")),
+    lastError: v.optional(v.string()),
+  })
+    .index("by_booking", ["bookingId"])
+    .index("by_org_status", ["organizationId", "status"]),
 });

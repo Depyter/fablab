@@ -21,7 +21,7 @@ describe("policy engine (exhaustive finite space)", () => {
     expect(legacyToOrgRole("client")).toBe("member");
   });
 
-  it("invariants hold over all 900 combinations", () => {
+  it("invariants hold over all combinations", () => {
     let checked = 0;
     for (const actorStatus of STATUSES) {
       for (const orgRole of ROLES) {
@@ -74,6 +74,7 @@ describe("policy engine (exhaustive finite space)", () => {
                 "member.invite",
                 "member.role",
                 "member.remove",
+                "webhooks.manage",
               ] as PolicyAction[]) {
                 expect(isAllowed(input, a), label).toBe(false);
               }
@@ -83,6 +84,7 @@ describe("policy engine (exhaustive finite space)", () => {
               expect(isAllowed(input, "org.archive"), label).toBe(false);
               expect(isAllowed(input, "member.role"), label).toBe(true);
               expect(isAllowed(input, "catalog.manage"), label).toBe(true);
+              expect(isAllowed(input, "webhooks.manage"), label).toBe(true);
             }
             if (orgRole === "member") {
               expect(isAllowed(input, "booking.manage"), label).toBe(
@@ -99,6 +101,7 @@ describe("policy engine (exhaustive finite space)", () => {
                 "catalog.manage",
                 "session.manage",
                 "payment.record",
+                "webhooks.manage",
                 "member.invite",
               ] as PolicyAction[]) {
                 expect(isAllowed(input, a), label).toBe(false);
@@ -140,5 +143,14 @@ describe("policy engine (exhaustive finite space)", () => {
       evaluatePolicy({ actorStatus: "active", orgRole: "staff" }, "org.archive")
         .reason,
     ).toBe("insufficient-role");
+    expect(
+      evaluatePolicy(
+        { actorStatus: "active", orgRole: "staff" },
+        "webhooks.manage",
+      ),
+    ).toEqual({ allowed: false, reason: "insufficient-role" });
+    expect(
+      isAllowed({ actorStatus: "active", orgRole: "owner" }, "webhooks.manage"),
+    ).toBe(true);
   });
 });

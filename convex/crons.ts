@@ -39,4 +39,12 @@ crons.interval(
   {},
 );
 
+// Phase 6 webhook delivery worker.
+crons.interval(
+  "dispatch due webhook deliveries",
+  { minutes: 1 },
+  internal.webhooks.delivery.dispatchDueWebhookDeliveries,
+  {},
+);
+
 export default crons;

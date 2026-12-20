@@ -550,5 +550,35 @@ export async function transitionBooking(
     targetId: booking._id,
     details: `${from}->${to}`,
   });
+  // A booking might have been fully prepaid while pending (where the workflow
+  // graph denies pending->paid). Once staff approves it, re-evaluate the
+  // system paid transition so it does not stay indefinitely unpaid.
+  if (to === "approved") {
+    const freshApproved = await ctx.db.get("bookings", booking._id);
+    if (freshApproved && freshApproved.totalCents > 0) {
+      const paid = await totalPaidCents(ctx, booking._id);
+      if (paid >= freshApproved.totalCents) {
+        const paidEvaluation = evaluateTransition(def, {
+          from: "approved",
+          to: "paid",
+          actor: "system",
+        });
+        if (paidEvaluation.allowed) {
+          const paidResult = await transitionBooking(ctx, {
+            booking: freshApproved,
+            to: "paid",
+            actorKind: "system",
+            actorProfileId: args.actorProfileId,
+          });
+          return {
+            from,
+            to: paidResult.to,
+            changed: true,
+            registrationStatus: paidResult.registrationStatus,
+          };
+        }
+      }
+    }
+  }
   return { from, to, changed: true, registrationStatus };
 }
