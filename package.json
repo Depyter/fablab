@@ -26,10 +26,10 @@
     "test:once": "vitest run",
     "test:debug": "vitest --inspect-brk --no-file-parallelism",
     "test:coverage": "vitest run --coverage --coverage.reporter=text",
-    "verify:kernel": "vitest run shared/kernel.test.ts shared/schedule.test.ts shared/engines.test.ts shared/verification.test.ts shared/eventKernel.test.ts shared/policy.test.ts",
+    "verify:kernel": "vitest run shared/kernel.test.ts shared/schedule.test.ts shared/engines.test.ts shared/verification.test.ts shared/eventKernel.test.ts shared/policy.test.ts shared/ical.test.ts shared/csv.test.ts shared/checkin.test.ts shared/feedback.test.ts",
     "verify:z3": "node verification/z3-proofs.mjs",
     "verify:lemma": "lsc check --backend=dafny",
-    "verify:quint": "bunx -p @informalsystems/quint quint verify --backend tlc --main=phase1_protocol spec/phase1-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase2_protocol spec/phase2-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase3_bookings spec/phase3-bookings.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase4_protocol spec/phase4-protocol.qnt",
+    "verify:quint": "bunx -p @informalsystems/quint quint verify --backend tlc --main=phase1_protocol spec/phase1-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase2_protocol spec/phase2-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase3_bookings spec/phase3-bookings.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase4_protocol spec/phase4-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase5_protocol spec/phase5-protocol.qnt",
     "cf-typegen": "cf workers types"
   },
   "dependencies": {

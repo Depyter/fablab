@@ -5,7 +5,11 @@
 // NOT exported here.
 
 export * from "./availability";
+export * from "./checkin";
+export * from "./csv";
+export * from "./feedback";
 export * from "./forms";
+export * from "./ical";
 export * from "./ledger";
 export * from "./media";
 export * from "./money";

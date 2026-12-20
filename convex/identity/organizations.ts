@@ -27,6 +27,45 @@ function validateCurrency(currency: string): string {
   return currency;
 }
 
+const MAX_ORG_DESCRIPTION_LENGTH = 2000;
+const MAX_ORG_WEBSITE_URL_LENGTH = 500;
+
+function normalizeDescription(description: string): string | undefined {
+  const trimmed = description.trim();
+  if (trimmed.length > MAX_ORG_DESCRIPTION_LENGTH) {
+    throw new ConvexError(
+      `description must be at most ${MAX_ORG_DESCRIPTION_LENGTH} characters`,
+    );
+  }
+  return trimmed === "" ? undefined : trimmed;
+}
+
+function normalizeWebsiteUrl(websiteUrl: string): string | undefined {
+  const trimmed = websiteUrl.trim();
+  if (trimmed === "") return undefined;
+  if (trimmed.length > MAX_ORG_WEBSITE_URL_LENGTH) {
+    throw new ConvexError(
+      `websiteUrl must be at most ${MAX_ORG_WEBSITE_URL_LENGTH} characters`,
+    );
+  }
+  if (/[\p{Cc}]/u.test(websiteUrl)) {
+    throw new ConvexError("websiteUrl must not contain control characters");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new ConvexError("websiteUrl must be a valid http(s) URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ConvexError("websiteUrl must use http or https");
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new ConvexError("websiteUrl must not contain credentials");
+  }
+  return parsed.toString();
+}
+
 export const createOrganization = authzMutation({
   args: {
     name: v.string(),
@@ -98,6 +137,8 @@ export const listMyOrganizations = authzQuery({
         _id: org._id,
         name: org.name,
         slug: org.slug,
+        description: org.description ?? null,
+        websiteUrl: org.websiteUrl ?? null,
         timeZone: org.timeZone,
         currency: org.currency,
         status: org.status,
@@ -121,11 +162,19 @@ export const updateOrganization = authzMutation({
     name: v.optional(v.string()),
     timeZone: v.optional(v.string()),
     currency: v.optional(v.string()),
+    description: v.optional(v.string()),
+    websiteUrl: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.update");
-    const patch: { name?: string; timeZone?: string; currency?: string } = {};
+    const patch: {
+      name?: string;
+      timeZone?: string;
+      currency?: string;
+      description?: string | undefined;
+      websiteUrl?: string | undefined;
+    } = {};
     if (args.name !== undefined) {
       const name = args.name.trim();
       if (!name) throw new ConvexError("Organization name must not be empty");
@@ -136,6 +185,12 @@ export const updateOrganization = authzMutation({
     }
     if (args.currency !== undefined) {
       patch.currency = validateCurrency(args.currency);
+    }
+    if (args.description !== undefined) {
+      patch.description = normalizeDescription(args.description);
+    }
+    if (args.websiteUrl !== undefined) {
+      patch.websiteUrl = normalizeWebsiteUrl(args.websiteUrl);
     }
     if (Object.keys(patch).length === 0) return;
     await ctx.db.patch("organizations", org._id, patch);

@@ -12,6 +12,7 @@ import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { applyStockDelta } from "../catalog/materials";
 import {
+  approvePendingRegistrationRecord,
   cancelRegistrationRecord,
   createRegistrationRecord,
 } from "../events/registrations";
@@ -347,7 +348,6 @@ async function syncOccurrenceSeat(
     return null;
   }
   // reserve
-  if (active) return active.status;
   const occurrence = await ctx.db.get("occurrences", booking.occurrenceId);
   if (!occurrence || occurrence.organizationId !== booking.organizationId) {
     throw new ConvexError("Linked occurrence not found");
@@ -356,6 +356,18 @@ async function syncOccurrenceSeat(
     throw new ConvexError(
       "Linked occurrence is no longer scheduled in the future",
     );
+  }
+  if (active) {
+    if (active.status === "pendingApproval") {
+      const approved = await approvePendingRegistrationRecord(
+        ctx,
+        active,
+        occurrence,
+        actorProfileId,
+      );
+      return approved.status;
+    }
+    return active.status;
   }
   const eventType = await ctx.db.get("eventTypes", occurrence.eventTypeId);
   if (
@@ -372,6 +384,22 @@ async function syncOccurrenceSeat(
     formResponses: booking.formResponses,
     actorProfileId,
   });
+  if (created.status === "pendingApproval") {
+    const createdRegistration = await ctx.db.get(
+      "registrations",
+      created.registrationId,
+    );
+    if (!createdRegistration) {
+      throw new ConvexError("Registration not found");
+    }
+    const approved = await approvePendingRegistrationRecord(
+      ctx,
+      createdRegistration,
+      occurrence,
+      actorProfileId,
+    );
+    return approved.status;
+  }
   return created.status;
 }
 
@@ -430,11 +458,9 @@ export async function transitionBooking(
   // Stock is allocated at APPROVAL for service jobs only (their workflow
   // declares it; event/resource workflows do not). Reactivation to pending
   // does not allocate — the guard is re-evaluated at approval.
+  const approving = from === "pending" && to === "approved";
   const allocating =
-    booking.kind === "service_job" &&
-    from === "pending" &&
-    to === "approved" &&
-    !booking.stockConsumed;
+    booking.kind === "service_job" && approving && !booking.stockConsumed;
   // Seat release applies to every kind; stock release is separately gated
   // on stockAllocated (only service jobs ever allocate).
   const releasing = to === "cancelled" || to === "rejected";
@@ -451,7 +477,10 @@ export async function transitionBooking(
   let registrationStatus: string | null = null;
   if (booking.occurrenceId && releasing) {
     await syncOccurrenceSeat(ctx, booking, "release", args.actorProfileId);
-  } else if (booking.occurrenceId && allocating) {
+  } else if (
+    booking.occurrenceId &&
+    (allocating || (approving && booking.kind === "event"))
+  ) {
     registrationStatus = await syncOccurrenceSeat(
       ctx,
       booking,

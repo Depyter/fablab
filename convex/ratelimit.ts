@@ -50,6 +50,26 @@ const RATE_LIMITS = {
     period: MINUTE,
     capacity: 30,
   },
+  // Phase 5 registration ops: per-user token buckets for staff check-in
+  // scans, registration transfers, and post-event feedback submissions.
+  transferRegistration: {
+    kind: "token bucket" as const,
+    rate: 20,
+    period: MINUTE,
+    capacity: 5,
+  },
+  checkInByCode: {
+    kind: "token bucket" as const,
+    rate: 60,
+    period: MINUTE,
+    capacity: 20,
+  },
+  submitFeedback: {
+    kind: "token bucket" as const,
+    rate: 20,
+    period: MINUTE,
+    capacity: 5,
+  },
   // 5 project bookings/min per user (fixed window — no burst allowance)
   validateText: {
     kind: "token bucket" as const,

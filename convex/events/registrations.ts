@@ -2,13 +2,17 @@
 // check-in and attendance. Seat holding is enforced in the same mutation
 // as the insert (capacity check + registeredCount cache update).
 import { ConvexError, v } from "convex/values";
+import { checkInCodeFor } from "../../shared/checkin";
+import { toCsv } from "../../shared/csv";
 import { validateForm } from "../../shared/forms";
 import type { Doc, Id } from "../_generated/dataModel";
+import { isSuspendedProfile } from "../helper";
 import { writeAudit } from "../lib/audit";
 import {
   type Actor,
   authzMutation,
   authzQuery,
+  getMembership,
   requireOrganization,
   requirePolicy,
 } from "../lib/authz";
@@ -72,7 +76,13 @@ export async function recountAndPromote(
 ): Promise<Array<Id<"registrations">>> {
   let seatCount = await countSeatHolding(ctx, occurrence._id);
   const promoted: Array<Id<"registrations">> = [];
-  if (occurrence.status === "scheduled" && occurrence.startsAt > Date.now()) {
+  const eventType = await ctx.db.get("eventTypes", occurrence.eventTypeId);
+  const approvalMode = eventType?.registrationMode === "approval";
+  if (
+    !approvalMode &&
+    occurrence.status === "scheduled" &&
+    occurrence.startsAt > Date.now()
+  ) {
     while (seatCount < occurrence.capacity) {
       const next = await ctx.db
         .query("registrations")
@@ -167,8 +177,15 @@ export async function createRegistrationRecord(
     storedResponses = args.formResponses;
   }
 
-  const seatCount = await countSeatHolding(ctx, occurrence._id);
-  const status = seatCount < occurrence.capacity ? "registered" : "waitlisted";
+  const requiresApproval = eventType.registrationMode === "approval";
+  const seatCount = requiresApproval
+    ? 0
+    : await countSeatHolding(ctx, occurrence._id);
+  const status = requiresApproval
+    ? "pendingApproval"
+    : seatCount < occurrence.capacity
+      ? "registered"
+      : "waitlisted";
   const registrationId = await ctx.db.insert("registrations", {
     organizationId: occurrence.organizationId,
     occurrenceId: occurrence._id,
@@ -176,6 +193,9 @@ export async function createRegistrationRecord(
     participantProfileId: args.participantProfileId,
     status,
     formResponses: storedResponses,
+  });
+  await ctx.db.patch("registrations", registrationId, {
+    checkInCode: checkInCodeFor(registrationId, args.participantProfileId),
   });
   if (status === "registered") {
     await ctx.db.patch("occurrences", occurrence._id, {
@@ -188,7 +208,9 @@ export async function createRegistrationRecord(
     action:
       status === "waitlisted"
         ? "registration.waitlisted"
-        : "registration.created",
+        : status === "pendingApproval"
+          ? "registration.pendingApproval"
+          : "registration.created",
     targetType: "registration",
     targetId: registrationId,
     details: occurrence._id,
@@ -244,6 +266,40 @@ export async function cancelRegistrationRecord(
     details: promoted.length > 0 ? `promoted=${promoted.join(",")}` : undefined,
   });
   return { promoted };
+}
+
+/**
+ * Approves a pendingApproval registration into a live seat (or waitlist if
+ * the occurrence is full), updating the cached registeredCount and writing an
+ * audit row. Shared by the public approval endpoint and the bookings lifecycle
+ * so approval-mode event bookings and direct registrations follow one path.
+ */
+export async function approvePendingRegistrationRecord(
+  ctx: { db: import("../_generated/server").MutationCtx["db"] },
+  registration: Doc<"registrations">,
+  occurrence: Doc<"occurrences">,
+  actorProfileId: Id<"userProfile">,
+): Promise<{ status: "registered" | "waitlisted" }> {
+  if (registration.status !== "pendingApproval") {
+    throw new ConvexError(
+      `Cannot approve a registration in status ${registration.status}`,
+    );
+  }
+  const seatCount = await countSeatHolding(ctx, occurrence._id);
+  const status = seatCount < occurrence.capacity ? "registered" : "waitlisted";
+  await ctx.db.patch("registrations", registration._id, { status });
+  await ctx.db.patch("occurrences", occurrence._id, {
+    registeredCount: seatCount + (status === "registered" ? 1 : 0),
+  });
+  await writeAudit(ctx, {
+    organizationId: registration.organizationId,
+    actorProfileId,
+    action: "registration.approved",
+    targetType: "registration",
+    targetId: registration._id,
+    details: `status=${status}`,
+  });
+  return { status };
 }
 
 export const registerForOccurrence = authzMutation({
@@ -308,6 +364,221 @@ export const cancelRegistration = authzMutation({
   },
 });
 
+export const approveRegistration = authzMutation({
+  args: { registrationId: v.id("registrations") },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "session.manage");
+    const registration = await loadRegistration(
+      ctx,
+      args.registrationId,
+      org._id,
+    );
+    if (registration.status !== "pendingApproval") {
+      throw new ConvexError(
+        `Cannot approve a registration in status ${registration.status}`,
+      );
+    }
+    if (registration.participantProfileId === ctx.actor.profile._id) {
+      throw new ConvexError("You cannot approve your own registration");
+    }
+    const occurrence = await loadOccurrence(
+      ctx,
+      registration.occurrenceId,
+      org._id,
+    );
+    if (occurrence.status === "cancelled") {
+      throw new ConvexError("Occurrence is cancelled");
+    }
+    if (occurrence.status !== "scheduled") {
+      throw new ConvexError("Occurrence is not scheduled");
+    }
+    if (occurrence.startsAt <= Date.now()) {
+      throw new ConvexError("Occurrence has already started");
+    }
+    const eventType = await ctx.db.get("eventTypes", occurrence.eventTypeId);
+    if (!eventType || eventType.organizationId !== org._id) {
+      throw new ConvexError("Event type not found in this organization");
+    }
+    if (eventType.status !== "active") {
+      throw new ConvexError("Event type is archived");
+    }
+    return approvePendingRegistrationRecord(
+      ctx,
+      registration,
+      occurrence,
+      ctx.actor.profile._id,
+    );
+  },
+});
+
+export const rejectRegistration = authzMutation({
+  args: { registrationId: v.id("registrations") },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "session.manage");
+    const registration = await loadRegistration(
+      ctx,
+      args.registrationId,
+      org._id,
+    );
+    if (registration.status !== "pendingApproval") {
+      throw new ConvexError(
+        `Cannot reject a registration in status ${registration.status}`,
+      );
+    }
+    await ctx.db.patch("registrations", registration._id, {
+      status: "cancelled",
+    });
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: ctx.actor.profile._id,
+      action: "registration.rejected",
+      targetType: "registration",
+      targetId: registration._id,
+    });
+    return { status: "cancelled" as const };
+  },
+});
+
+export const transferRegistration = authzMutation({
+  rateLimit: "transferRegistration",
+  args: {
+    registrationId: v.id("registrations"),
+    targetProfileId: v.id("userProfile"),
+  },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    const registration = await loadRegistration(
+      ctx,
+      args.registrationId,
+      org._id,
+    );
+    const relationship =
+      registration.participantProfileId === ctx.actor.profile._id
+        ? "owner"
+        : "none";
+    requirePolicy(ctx.actor, "booking.manage", relationship);
+    if (args.targetProfileId === registration.participantProfileId) {
+      throw new ConvexError("Target is already the participant");
+    }
+    const occurrence = await ctx.db.get(
+      "occurrences",
+      registration.occurrenceId,
+    );
+    if (!occurrence || occurrence.organizationId !== org._id) {
+      throw new ConvexError("Occurrence not found in this organization");
+    }
+    if (occurrence.status !== "scheduled") {
+      throw new ConvexError("Occurrence is not open for transfer");
+    }
+    const eventType = await ctx.db.get("eventTypes", occurrence.eventTypeId);
+    if (!eventType || eventType.organizationId !== org._id) {
+      throw new ConvexError("Event type not found in this organization");
+    }
+    if (eventType.status !== "active") {
+      throw new ConvexError("Event type is archived");
+    }
+    const isStaffTier =
+      ctx.actor.orgRole === "owner" ||
+      ctx.actor.orgRole === "admin" ||
+      ctx.actor.orgRole === "staff";
+    if (eventType.visibility === "private" && !isStaffTier) {
+      throw new ConvexError(
+        "Forbidden: only staff can transfer a private event registration",
+      );
+    }
+    const transferable = [
+      "registered",
+      "confirmed",
+      "waitlisted",
+      "pendingApproval",
+    ];
+    if (!transferable.includes(registration.status)) {
+      throw new ConvexError(
+        `Cannot transfer a registration in status ${registration.status}`,
+      );
+    }
+    const ineligible = new ConvexError(
+      "Target is not eligible for this transfer",
+    );
+    const target = await ctx.db.get("userProfile", args.targetProfileId);
+    if (!target) {
+      throw ineligible;
+    }
+    if (isSuspendedProfile(target)) {
+      throw ineligible;
+    }
+    const membership = await getMembership(ctx, org._id, args.targetProfileId);
+    if (membership?.status !== "active") {
+      throw ineligible;
+    }
+    const targetRegistrations = await ctx.db
+      .query("registrations")
+      .withIndex("by_occurrence_participant", (q) =>
+        q
+          .eq("occurrenceId", registration.occurrenceId)
+          .eq("participantProfileId", args.targetProfileId),
+      )
+      .collect();
+    if (targetRegistrations.some((r) => r.status !== "cancelled")) {
+      throw ineligible;
+    }
+    const checkInCode = checkInCodeFor(registration._id, args.targetProfileId);
+    await ctx.db.patch("registrations", registration._id, {
+      participantProfileId: args.targetProfileId,
+      checkInCode,
+    });
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: ctx.actor.profile._id,
+      action: "registration.transferred",
+      targetType: "registration",
+      targetId: registration._id,
+      details: `from=${registration.participantProfileId} to=${args.targetProfileId}`,
+    });
+    return { status: registration.status };
+  },
+});
+
+async function transitionLoadedRegistration(
+  ctx: {
+    db: import("../_generated/server").MutationCtx["db"];
+    actor: Actor;
+  },
+  args: {
+    organizationId: Id<"organizations">;
+    registration: Doc<"registrations">;
+    from: ReadonlyArray<string>;
+    to: Doc<"registrations">["status"];
+    action: string;
+    details?: string;
+  },
+) {
+  const { registration, from, to } = args;
+  if (!from.includes(registration.status)) {
+    throw new ConvexError(
+      `Cannot move registration from ${registration.status} to ${to}`,
+    );
+  }
+  const occurrence = await ctx.db.get("occurrences", registration.occurrenceId);
+  if (occurrence?.status === "cancelled") {
+    throw new ConvexError("Occurrence is cancelled");
+  }
+  await ctx.db.patch("registrations", registration._id, { status: to });
+  if (to === "noShow" && occurrence) {
+    await recountAndPromote(ctx, occurrence);
+  }
+  await writeAudit(ctx, {
+    organizationId: args.organizationId,
+    actorProfileId: ctx.actor.profile._id,
+    action: args.action,
+    targetType: "registration",
+    targetId: registration._id,
+    details: args.details,
+  });
+}
+
 async function transitionRegistration(
   ctx: {
     db: import("../_generated/server").MutationCtx["db"];
@@ -325,27 +596,55 @@ async function transitionRegistration(
     args.registrationId,
     org._id,
   );
-  if (!from.includes(registration.status)) {
-    throw new ConvexError(
-      `Cannot move registration from ${registration.status} to ${to}`,
-    );
-  }
-  const occurrence = await ctx.db.get("occurrences", registration.occurrenceId);
-  if (occurrence?.status === "cancelled") {
-    throw new ConvexError("Occurrence is cancelled");
-  }
-  await ctx.db.patch("registrations", registration._id, { status: to });
-  if (to === "noShow" && occurrence) {
-    await recountAndPromote(ctx, occurrence);
-  }
-  await writeAudit(ctx, {
+  await transitionLoadedRegistration(ctx, {
     organizationId: org._id,
-    actorProfileId: ctx.actor.profile._id,
+    registration,
+    from,
+    to,
     action,
-    targetType: "registration",
-    targetId: registration._id,
   });
 }
+
+export const checkInByCode = authzMutation({
+  rateLimit: "checkInByCode",
+  args: { code: v.string() },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "session.manage");
+    const code = args.code.trim();
+    if (!code) {
+      throw new ConvexError("Check-in code is required");
+    }
+    const matches = await ctx.db
+      .query("registrations")
+      .withIndex("by_org_code", (q) =>
+        q.eq("organizationId", org._id).eq("checkInCode", code),
+      )
+      .collect();
+    if (matches.length === 0) {
+      throw new ConvexError("Check-in code not found");
+    }
+    if (matches.length > 1) {
+      throw new ConvexError("Check-in code is ambiguous");
+    }
+    const registration = matches[0];
+    if (!registration) {
+      throw new ConvexError("Check-in code not found");
+    }
+    await transitionLoadedRegistration(ctx, {
+      organizationId: org._id,
+      registration,
+      from: ["registered", "confirmed"],
+      to: "checkedIn",
+      action: "registration.checkedIn",
+      details: "viaCode",
+    });
+    return {
+      registrationId: registration._id,
+      occurrenceId: registration.occurrenceId,
+    };
+  },
+});
 
 export const confirmRegistration = authzMutation({
   args: { registrationId: v.id("registrations") },
@@ -457,5 +756,52 @@ export const getMyRegistrations = authzQuery({
       });
     }
     return out;
+  },
+});
+
+const ATTENDEE_CSV_COLUMNS = [
+  "registrationId",
+  "participantName",
+  "participantEmail",
+  "status",
+  "checkInCode",
+  "registrationCreatedAt",
+];
+
+export const exportOccurrenceCsv = authzQuery({
+  args: { occurrenceId: v.id("occurrences") },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "session.manage");
+    const occurrence = await loadOccurrence(ctx, args.occurrenceId, org._id);
+    const regs = await ctx.db
+      .query("registrations")
+      .withIndex("by_occurrence_status", (q) =>
+        q.eq("occurrenceId", occurrence._id),
+      )
+      .collect();
+    const sorted = [...regs].sort((a, b) => {
+      if (a._creationTime !== b._creationTime) {
+        return a._creationTime - b._creationTime;
+      }
+      if (a._id < b._id) return -1;
+      if (a._id > b._id) return 1;
+      return 0;
+    });
+    const rows: Array<Record<string, string>> = [];
+    for (const r of sorted) {
+      const profile = await ctx.db.get("userProfile", r.participantProfileId);
+      rows.push({
+        registrationId: r._id,
+        participantName: profile?.name ?? "Unknown",
+        participantEmail: profile?.email ?? "",
+        status: r.status,
+        checkInCode:
+          r.checkInCode ?? checkInCodeFor(r._id, r.participantProfileId),
+        registrationCreatedAt: new Date(r._creationTime).toISOString(),
+      });
+    }
+    const csv = toCsv(rows, ATTENDEE_CSV_COLUMNS);
+    return { filename: `occurrence-${occurrence._id}.csv`, csv };
   },
 });

@@ -418,7 +418,8 @@ export const cancelOccurrence = authzMutation({
         r.status === "registered" ||
         r.status === "waitlisted" ||
         r.status === "confirmed" ||
-        r.status === "checkedIn"
+        r.status === "checkedIn" ||
+        r.status === "pendingApproval"
       ) {
         await ctx.db.patch("registrations", r._id, { status: "cancelled" });
       }
@@ -459,7 +460,7 @@ export const completeOccurrence = authzMutation({
     for (const r of regs) {
       if (r.status === "registered" || r.status === "confirmed") {
         await ctx.db.patch("registrations", r._id, { status: "noShow" });
-      } else if (r.status === "waitlisted") {
+      } else if (r.status === "waitlisted" || r.status === "pendingApproval") {
         await ctx.db.patch("registrations", r._id, { status: "cancelled" });
       } else if (r.status === "checkedIn" || r.status === "attended") {
         stillSeated++;

@@ -302,6 +302,8 @@ export default defineSchema({
     timeZone: v.string(),
     currency: v.string(),
     status: v.union(v.literal("active"), v.literal("archived")),
+    description: v.optional(v.string()),
+    websiteUrl: v.optional(v.string()),
   })
     .index("by_slug", ["slug"])
     .index("by_status", ["status"]),
@@ -380,6 +382,11 @@ export default defineSchema({
       v.literal("unlisted"),
       v.literal("private"),
     ),
+    category: v.optional(v.string()),
+    tags: v.optional(v.array(v.string())),
+    registrationMode: v.optional(
+      v.union(v.literal("open"), v.literal("approval")),
+    ),
     status: v.union(v.literal("active"), v.literal("archived")),
     formFields: v.optional(
       v.array(
@@ -453,8 +460,10 @@ export default defineSchema({
       v.literal("attended"),
       v.literal("cancelled"),
       v.literal("noShow"),
+      v.literal("pendingApproval"),
     ),
     formResponses: v.optional(v.string()),
+    checkInCode: v.optional(v.string()),
   })
     .index("by_occurrence_status", ["occurrenceId", "status"])
     .index("by_occurrence_participant", [
@@ -462,7 +471,25 @@ export default defineSchema({
       "participantProfileId",
     ])
     .index("by_participant", ["participantProfileId"])
-    .index("by_org_status", ["organizationId", "status"]),
+    .index("by_org_status", ["organizationId", "status"])
+    .index("by_org_code", ["organizationId", "checkInCode"]),
+
+  eventFeedback: defineTable({
+    organizationId: v.id("organizations"),
+    occurrenceId: v.id("occurrences"),
+    registrationId: v.id("registrations"),
+    participantProfileId: v.id("userProfile"),
+    rating: v.number(),
+    comment: v.string(),
+  })
+    // Needed for occurrence-wide creation-time ordering; the compound index
+    // below sorts by participantProfileId instead.
+    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
+    .index("by_occurrence", ["occurrenceId"])
+    .index("by_occurrence_participant", [
+      "occurrenceId",
+      "participantProfileId",
+    ]),
 
   eventTypeResources: defineTable({
     eventTypeId: v.id("eventTypes"),

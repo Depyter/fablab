@@ -48,6 +48,49 @@ function assertFormDefinition(fields: FieldDef[] | undefined): void {
 }
 
 const MAX_EVENT_DURATION_MINUTES = 31 * 24 * 60;
+const MAX_EVENT_CATEGORY_LENGTH = 80;
+const MAX_EVENT_TAG_LENGTH = 40;
+const MAX_EVENT_TAGS = 20;
+
+const registrationModeArg = v.optional(
+  v.union(v.literal("open"), v.literal("approval")),
+);
+
+function normalizeCategory(category: string): string | undefined {
+  const trimmed = category.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > MAX_EVENT_CATEGORY_LENGTH) {
+    throw new ConvexError(
+      `category must be at most ${MAX_EVENT_CATEGORY_LENGTH} characters`,
+    );
+  }
+  return trimmed;
+}
+
+function normalizeTags(tags: string[]): string[] {
+  if (tags.length > MAX_EVENT_TAGS) {
+    throw new ConvexError(`tags must contain at most ${MAX_EVENT_TAGS} values`);
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of tags) {
+    const tag = raw.trim();
+    if (!tag) {
+      throw new ConvexError("tags must not contain empty values");
+    }
+    if (tag.length > MAX_EVENT_TAG_LENGTH) {
+      throw new ConvexError(
+        `each tag must be at most ${MAX_EVENT_TAG_LENGTH} characters`,
+      );
+    }
+    if (seen.has(tag)) {
+      throw new ConvexError(`Duplicate tag: ${tag}`);
+    }
+    seen.add(tag);
+    out.push(tag);
+  }
+  return out;
+}
 
 function assertRecurrenceFields(args: {
   recurrenceFreq?: string;
@@ -152,12 +195,20 @@ export const createEventType = authzMutation({
     visibility: v.optional(
       v.union(v.literal("public"), v.literal("unlisted"), v.literal("private")),
     ),
+    category: v.optional(v.string()),
+    tags: v.optional(v.array(v.string())),
+    registrationMode: registrationModeArg,
     formFields: v.optional(v.array(formFieldArg)),
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "session.manage");
     assertValidTimeZone(args.timeZone);
+    const category =
+      args.category !== undefined
+        ? normalizeCategory(args.category)
+        : undefined;
+    const tags = args.tags !== undefined ? normalizeTags(args.tags) : undefined;
     if (
       !Number.isSafeInteger(args.durationMinutes) ||
       args.durationMinutes < 1
@@ -210,6 +261,9 @@ export const createEventType = authzMutation({
       recurrenceUntil: args.recurrenceUntil,
       priceBookId: args.priceBookId,
       visibility: args.visibility ?? "public",
+      category,
+      tags,
+      registrationMode: args.registrationMode,
       status: "active",
       formFields: args.formFields,
     });
@@ -272,6 +326,9 @@ export const updateEventType = authzMutation({
     visibility: v.optional(
       v.union(v.literal("public"), v.literal("unlisted"), v.literal("private")),
     ),
+    category: v.optional(v.string()),
+    tags: v.optional(v.array(v.string())),
+    registrationMode: registrationModeArg,
     formFields: v.optional(v.array(formFieldArg)),
   },
   handler: async (ctx, args) => {
@@ -339,6 +396,15 @@ export const updateEventType = authzMutation({
       }
     }
     if (args.visibility !== undefined) patch.visibility = args.visibility;
+    if (args.category !== undefined) {
+      patch.category = normalizeCategory(args.category);
+    }
+    if (args.tags !== undefined) {
+      patch.tags = normalizeTags(args.tags);
+    }
+    if (args.registrationMode !== undefined) {
+      patch.registrationMode = args.registrationMode;
+    }
     if (args.formFields !== undefined) {
       assertFormDefinition(args.formFields);
       patch.formFields = args.formFields;
@@ -390,24 +456,28 @@ export const archiveEventType = authzMutation({
       .collect();
     for (const occ of futureOccurrences) {
       if (occ.status !== "scheduled") continue;
-      await ctx.db.patch("occurrences", occ._id, {
-        status: "cancelled",
-        registeredCount: 0,
-      });
       const regs = await ctx.db
         .query("registrations")
         .withIndex("by_occurrence_status", (q) => q.eq("occurrenceId", occ._id))
         .collect();
+      let attendedCount = 0;
       for (const r of regs) {
-        if (
+        if (r.status === "attended") {
+          attendedCount++;
+        } else if (
           r.status === "registered" ||
           r.status === "waitlisted" ||
           r.status === "confirmed" ||
-          r.status === "checkedIn"
+          r.status === "checkedIn" ||
+          r.status === "pendingApproval"
         ) {
           await ctx.db.patch("registrations", r._id, { status: "cancelled" });
         }
       }
+      await ctx.db.patch("occurrences", occ._id, {
+        status: "cancelled",
+        registeredCount: attendedCount,
+      });
     }
     await writeAudit(ctx, {
       organizationId: org._id,
