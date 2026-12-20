@@ -383,14 +383,14 @@ describe("Phase 3 bookings core", () => {
       lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR }],
     });
 
-    const first = await ctx.t.mutation(
+    const first = await ctx.t.action(
       internal.bookings.outbox.processDomainEvents,
       {},
     );
     expect(first.processed).toBeGreaterThanOrEqual(1);
     expect(first.failed).toBe(0);
 
-    const second = await ctx.t.mutation(
+    const second = await ctx.t.action(
       internal.bookings.outbox.processDomainEvents,
       {},
     );

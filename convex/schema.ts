@@ -672,9 +672,11 @@ export default defineSchema({
     payload: v.string(),
     consumedAt: v.number(),
     attempts: v.number(),
+    /** Earliest time this event may be retried after a failure (0 = now). */
+    nextAttemptAt: v.optional(v.number()),
     lastError: v.optional(v.string()),
   })
-    .index("by_consumed", ["consumedAt"])
+    .index("by_due", ["consumedAt", "nextAttemptAt"])
     .index("by_org", ["organizationId"])
     .index("by_event_type", ["eventType"])
     .index("by_aggregate", ["aggregateType", "aggregateId"]),
@@ -755,4 +757,170 @@ export default defineSchema({
     .searchIndex("search_email", {
       searchField: "email",
     }),
+
+  // --------------------------------------------------------
+  // PHASE 4 — COMMS + NOTIFY (generic)
+  // --------------------------------------------------------
+  commsConversations: defineTable({
+    organizationId: v.id("organizations"),
+    title: v.string(),
+    kind: v.union(
+      v.literal("linked"),
+      v.literal("channel"),
+      v.literal("direct"),
+    ),
+    visibility: v.union(v.literal("private"), v.literal("org")),
+    linkedType: v.optional(v.string()),
+    linkedId: v.optional(v.string()),
+    createdBy: v.optional(v.id("userProfile")),
+    archived: v.boolean(),
+    lastMessageAt: v.optional(v.number()),
+  })
+    .index("by_org_linked", ["organizationId", "linkedType", "linkedId"])
+    .index("by_org_activity", ["organizationId", "lastMessageAt"])
+    .index("by_org_visibility", ["organizationId", "visibility"]),
+
+  commsMembers: defineTable({
+    organizationId: v.id("organizations"),
+    conversationId: v.id("commsConversations"),
+    userProfileId: v.id("userProfile"),
+  })
+    .index("by_conversation_user", ["conversationId", "userProfileId"])
+    .index("by_org_user", ["organizationId", "userProfileId"]),
+
+  commsThreads: defineTable({
+    organizationId: v.id("organizations"),
+    conversationId: v.id("commsConversations"),
+    title: v.string(),
+    createdBy: v.optional(v.id("userProfile")),
+    archived: v.boolean(),
+    lastMessageAt: v.optional(v.number()),
+    messageCount: v.number(),
+  }).index("by_conversation", ["conversationId"]),
+
+  commsMessages: defineTable({
+    organizationId: v.id("organizations"),
+    conversationId: v.id("commsConversations"),
+    threadId: v.id("commsThreads"),
+    senderKind: v.union(v.literal("user"), v.literal("system")),
+    senderProfileId: v.optional(v.id("userProfile")),
+    content: v.string(),
+    idempotencyKey: v.optional(v.string()),
+  })
+    .index("by_thread", ["threadId"])
+    .index("by_org_idempotency", ["organizationId", "idempotencyKey"]),
+
+  commsReads: defineTable({
+    organizationId: v.id("organizations"),
+    threadId: v.id("commsThreads"),
+    userProfileId: v.id("userProfile"),
+    lastReadMessageCount: v.number(),
+    lastReadAt: v.number(),
+  }).index("by_thread_user", ["threadId", "userProfileId"]),
+
+  commsPresence: defineTable({
+    organizationId: v.id("organizations"),
+    conversationId: v.id("commsConversations"),
+    userProfileId: v.id("userProfile"),
+    lastSeenAt: v.number(),
+    expiresAt: v.number(),
+  }).index("by_conversation_user", ["conversationId", "userProfileId"]),
+
+  notificationTemplates: defineTable({
+    organizationId: v.id("organizations"),
+    key: v.string(),
+    channel: v.union(v.literal("email"), v.literal("inApp")),
+    subjectTemplate: v.string(),
+    bodyTemplate: v.string(),
+    status: v.union(v.literal("active"), v.literal("archived")),
+    updatedBy: v.optional(v.id("userProfile")),
+  })
+    .index("by_org_key_channel", ["organizationId", "key", "channel"])
+    // Needed for org-wide creation-time ordering (not key ordering).
+    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
+    .index("by_org_created", ["organizationId"]),
+
+  notificationSettings: defineTable({
+    organizationId: v.id("organizations"),
+    quietHoursEnabled: v.boolean(),
+    quietHoursStartMinute: v.number(),
+    quietHoursEndMinute: v.number(),
+    reminderOffsetsMinutes: v.array(v.number()),
+    updatedBy: v.optional(v.id("userProfile")),
+  }).index("by_org", ["organizationId"]),
+
+  notifications: defineTable({
+    organizationId: v.id("organizations"),
+    recipientProfileId: v.id("userProfile"),
+    channel: v.union(v.literal("email"), v.literal("inApp")),
+    templateKey: v.string(),
+    eventType: v.string(),
+    aggregateType: v.optional(v.string()),
+    aggregateId: v.optional(v.string()),
+    subject: v.string(),
+    body: v.string(),
+    payload: v.string(),
+    status: v.union(
+      v.literal("pending"),
+      v.literal("sent"),
+      v.literal("deadLetter"),
+      v.literal("cancelled"),
+    ),
+    idempotencyKey: v.string(),
+    fireAt: v.number(),
+    nextAttemptAt: v.number(),
+    attempts: v.number(),
+    lastError: v.optional(v.string()),
+    sentAt: v.optional(v.number()),
+  })
+    .index("by_org_idempotency", ["organizationId", "idempotencyKey"])
+    .index("by_status_next", ["status", "nextAttemptAt"])
+    .index("by_org_status", ["organizationId", "status"])
+    // Needed for org-wide newest-first pagination across all statuses.
+    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
+    .index("by_org_created", ["organizationId"])
+    .index("by_org_aggregate", [
+      "organizationId",
+      "aggregateType",
+      "aggregateId",
+    ])
+    .index("by_org_recipient", ["organizationId", "recipientProfileId"]),
+
+  notificationDeliveries: defineTable({
+    organizationId: v.id("organizations"),
+    notificationId: v.id("notifications"),
+    attempt: v.number(),
+    provider: v.string(),
+    status: v.union(v.literal("sent"), v.literal("failed")),
+    error: v.optional(v.string()),
+  }).index("by_notification", ["notificationId"]),
+
+  reminders: defineTable({
+    organizationId: v.id("organizations"),
+    recipientProfileId: v.id("userProfile"),
+    aggregateType: v.string(),
+    aggregateId: v.string(),
+    reminderKey: v.string(),
+    referenceTime: v.number(),
+    offsetMinutesBefore: v.number(),
+    fireAt: v.number(),
+    channel: v.union(v.literal("email"), v.literal("inApp")),
+    status: v.union(
+      v.literal("scheduled"),
+      v.literal("dispatched"),
+      v.literal("cancelled"),
+      v.literal("failed"),
+    ),
+    idempotencyKey: v.string(),
+    context: v.string(),
+    attempts: v.optional(v.number()),
+    lastError: v.optional(v.string()),
+    dispatchedAt: v.optional(v.number()),
+  })
+    .index("by_org_idempotency", ["organizationId", "idempotencyKey"])
+    .index("by_status_fire", ["status", "fireAt"])
+    // Needed for org-wide newest-first reminder listing.
+    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
+    .index("by_org_created", ["organizationId"])
+    .index("by_aggregate", ["organizationId", "aggregateType", "aggregateId"]),
 });

@@ -155,6 +155,53 @@ describe("zonedTime (IANA/DST)", () => {
       hour: 7,
     });
   });
+
+  it("zoned quiet hours across DST fall-back overlap never returns a past instant", () => {
+    // 2026-11-01 America/New_York: 01:00-02:00 occurs twice. Quiet hours
+    // 22:00-01:30. A timestamp at the second 01:10 (EST) is still inside the
+    // quiet window by wall clock, and the "earlier" 01:30 end (EDT) is in the
+    // past; the next valid end is the second (EST) 01:30.
+    const secondOneTen = wallTimeToEpoch(
+      { year: 2026, month: 11, day: 1, hour: 1, minute: 10, second: 0 },
+      "America/New_York",
+      { onAmbiguous: "later" },
+    ).epochMs;
+    const secondOneThirty = wallTimeToEpoch(
+      { year: 2026, month: 11, day: 1, hour: 1, minute: 30, second: 0 },
+      "America/New_York",
+      { onAmbiguous: "later" },
+    ).epochMs;
+    expect(secondOneTen).toBeGreaterThan(
+      wallTimeToEpoch(
+        { year: 2026, month: 11, day: 1, hour: 1, minute: 30, second: 0 },
+        "America/New_York",
+        { onAmbiguous: "earlier" },
+      ).epochMs,
+    );
+    const result = applyQuietHoursZoned(secondOneTen, {
+      startMinuteOfDay: 22 * 60,
+      endMinuteOfDay: 1 * 60 + 30,
+      timeZone: "America/New_York",
+    });
+    expect(result).toBe(secondOneThirty);
+    expect(result).toBeGreaterThan(secondOneTen);
+    // Property-style sweep around the overlap: if a timestamp is inside quiet
+    // hours, the returned instant must always be strictly in the future.
+    const quiet = {
+      startMinuteOfDay: 22 * 60,
+      endMinuteOfDay: 1 * 60 + 30,
+      timeZone: "America/New_York",
+    };
+    const base = wallTimeToEpoch(
+      { year: 2026, month: 11, day: 1, hour: 0, minute: 42, second: 0 },
+      "America/New_York",
+    ).epochMs;
+    for (let i = 0; i < 90; i++) {
+      const ts = base + i * 60_000;
+      const out = applyQuietHoursZoned(ts, quiet);
+      if (out !== ts) expect(out).toBeGreaterThan(ts);
+    }
+  });
 });
 
 describe("schedule extensions", () => {
@@ -906,6 +953,10 @@ describe("notifications / platform / media / ledger", () => {
     expect(retryBackoffSeconds(99)).toBe(3600);
     expect(idempotencyKey(["ab", "c"])).not.toBe(idempotencyKey(["a", "bc"]));
     expect(idempotencyKey(["x", "1"])).toBe(idempotencyKey(["x", "1"]));
+    // Regression: high byte of UTF-16 code units used to be dropped.
+    expect(idempotencyKey(["\u0100"])).not.toBe(idempotencyKey(["\u0000"]));
+    expect(idempotencyKey(["\u0100"])).not.toBe(idempotencyKey(["a"]));
+    expect(idempotencyKey(["😀"])).not.toBe(idempotencyKey(["\u3d00"]));
   });
 
   it("config layering, flags, quota, slug, cron", () => {

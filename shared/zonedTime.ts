@@ -188,18 +188,40 @@ export function applyQuietHoursZoned(
   const endDate = new Date(Date.UTC(w.year, w.month - 1, w.day));
   if (!(e > s) && minuteOfDay >= s)
     endDate.setUTCDate(endDate.getUTCDate() + 1);
-  return wallTimeToEpoch(
-    {
-      year: endDate.getUTCFullYear(),
-      month: endDate.getUTCMonth() + 1,
-      day: endDate.getUTCDate(),
+
+  // Resolve the quiet-hours end wall-clock time. During a DST fall-back
+  // overlap the end wall time occurs twice; "earlier" may already be in the
+  // past when `ts` lies in the second occurrence. Always pick the smallest
+  // valid instant strictly after `ts` (and never return a past timestamp).
+  for (let dayOffset = 0; dayOffset <= 3; dayOffset++) {
+    const date = new Date(endDate);
+    date.setUTCDate(date.getUTCDate() + dayOffset);
+    const wall = {
+      year: date.getUTCFullYear(),
+      month: date.getUTCMonth() + 1,
+      day: date.getUTCDate(),
       hour: Math.floor(e / 60),
       minute: e % 60,
       second: 0,
-    },
-    quiet.timeZone,
-    { onGap: "shift-forward", onAmbiguous: "earlier" },
-  ).epochMs;
+    };
+    const candidates: number[] = [];
+    for (const onAmbiguous of ["earlier", "later"] as const) {
+      try {
+        candidates.push(
+          wallTimeToEpoch(wall, quiet.timeZone, {
+            onGap: "shift-forward",
+            onAmbiguous,
+          }).epochMs,
+        );
+      } catch {
+        // Ignore unresolvable candidate; the other resolution may work.
+      }
+    }
+    const future = candidates.filter((c) => c > ts).sort((a, b) => a - b);
+    if (future.length > 0) return future[0] as number;
+  }
+  // Defensive fallback for pathological tzdata: never go backwards.
+  return ts + 1;
 }
 
 /**

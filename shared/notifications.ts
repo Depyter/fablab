@@ -99,7 +99,9 @@ export function idempotencyKey(parts: string[]): string {
   for (let r = 0; r < 4; r++) {
     let hash = seeds[r] as number;
     const mix = (n: number) => {
-      hash ^= n & 0xff;
+      // Mix the entire UTF-16 code unit (not just the low byte) so distinct
+      // characters sharing a low byte do not collide.
+      hash ^= n & 0xffff;
       hash = Math.imul(hash, multipliers[r] as number) >>> 0;
     };
     for (const part of parts) {

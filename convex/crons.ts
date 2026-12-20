@@ -17,4 +17,26 @@ crons.daily(
   {},
 );
 
+// Phase 4 workers: interval schedules are immune to the top-of-hour spike.
+crons.interval(
+  "process domain events",
+  { seconds: 30 },
+  internal.bookings.outbox.processDomainEvents,
+  {},
+);
+
+crons.interval(
+  "deliver due notifications",
+  { minutes: 1 },
+  internal.notify.queue.deliverDueNotifications,
+  {},
+);
+
+crons.interval(
+  "dispatch due reminders",
+  { minutes: 1 },
+  internal.notify.reminders.dispatchDueReminders,
+  {},
+);
+
 export default crons;
