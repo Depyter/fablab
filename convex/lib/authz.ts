@@ -17,6 +17,7 @@ import {
   query,
 } from "../_generated/server";
 import { isSuspendedProfile } from "../helper";
+import { type RateLimitName, rateLimiter } from "../ratelimit";
 
 export interface Actor {
   user: UserIdentity;
@@ -132,8 +133,14 @@ export const authzQuery = customQuery(query, {
 
 export const authzMutation = customMutation(mutation, {
   args: orgIdArg,
-  input: async (ctx, args) => ({
-    ctx: { actor: await loadActor(ctx, args.organizationId) },
-    args,
-  }),
+  input: async (ctx, args, opts: { rateLimit?: RateLimitName } = {}) => {
+    const actor = await loadActor(ctx, args.organizationId);
+    if (opts.rateLimit) {
+      await rateLimiter.limit(ctx, opts.rateLimit, {
+        key: actor.profile._id,
+        throws: true,
+      });
+    }
+    return { ctx: { actor }, args };
+  },
 });

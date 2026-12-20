@@ -19,6 +19,12 @@ const RATE_LIMITS = {
     capacity: 10,
   },
   // 5 project bookings/min per user (fixed window — no burst allowance)
+  validateText: {
+    kind: "token bucket" as const,
+    rate: 30,
+    period: MINUTE,
+    capacity: 10,
+  },
   createProject: { kind: "fixed window" as const, rate: 5, period: MINUTE },
   // Note: Email/password rate limiting is handled by Better Auth's built-in
   // rate limiter configured in auth.ts (customRules for "/sign-in/email"

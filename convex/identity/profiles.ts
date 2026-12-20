@@ -8,7 +8,9 @@ import type { Id } from "../_generated/dataModel";
 import {
   internalAction,
   internalMutation,
+  internalQuery,
   type MutationCtx,
+  type QueryCtx,
 } from "../_generated/server";
 import { authComponent, createAuth } from "../auth";
 import { claimFiles } from "../helper";
@@ -16,7 +18,7 @@ import { writeAudit } from "../lib/audit";
 import { authzMutation, authzQuery } from "../lib/authz";
 
 async function findProfileByAuthSubject(
-  ctx: Pick<MutationCtx, "db">,
+  ctx: Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">,
   authUserId: string,
 ) {
   return ctx.db
@@ -299,5 +301,13 @@ export const requestUnbanUser = authzMutation({
         suspended: false,
       },
     );
+  },
+});
+
+/** Internal profile-by-subject loader (used by authAction via function reference). */
+export const getProfileByAuthSubjectInternal = internalQuery({
+  args: { subject: v.string() },
+  handler: async (ctx, args) => {
+    return findProfileByAuthSubject(ctx, args.subject);
   },
 });

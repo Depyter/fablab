@@ -39,3 +39,6 @@ jobs:
 
       - name: LemmaScript proofs (TS -> Dafny)
         run: bun run verify:lemma
+
+      - name: Quint protocol model checking (TLC, exhaustive small instance)
+        run: bun run verify:quint

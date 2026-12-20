@@ -1,0 +1,175 @@
+# FabLab Rebuild — Rules for Writing, Reviewing, Testing & Formal Verification
+
+> Canonical rulebook for the backend rebuild on `rebuild/backend-v2`.
+> Referenced from `AGENTS.md` and `docs/rebuild-progress.md`. When a rule here
+> conflicts with an older doc, this file wins for process (the code + tests win
+> for facts). Update this file whenever a rule changes; record why in the commit.
+
+---
+
+## 1. Architecture rules (generic-first)
+
+1. **Generic kernel, swappable presets.** Everything reusable lives in
+   `shared/` (pure) or generic Convex modules (`convex/lib`, `convex/identity`,
+   `convex/events`, `convex/catalog`, …). FabLab-specific concepts live ONLY in
+   `shared/presets/fablab/` (and preset-named Convex equivalents). A new
+   deployment = new preset pack + different config data, never kernel forks.
+2. **Kernel purity.** `shared/` functions: plain data in/out, no `ctx.db`, no
+   clocks (`Date.now()` must be a parameter), no env, no network, no React.
+   Environment-dependent helpers (Intl tzdata) are isolated in `zonedTime.ts`
+   and flagged as runtime-dependent.
+3. **Thin handlers.** Convex mutations/queries: authz → validate → kernel call →
+   transactional writes → audit/outbox event. Business rules buried in handlers
+   must be extracted to the kernel or a domain service function.
+4. **Definitions are data.** Workflows, prices, recurrence, form fields,
+   notification rules, and policies are stored/parameterized as data wherever
+   feasible, so other deployments configure rather than code.
+5. **No cross-domain imports.** A module may import: shared kernel, `lib/`
+   utilities, and its own domain. Cross-domain effects go through the
+   domain-event outbox / scheduler, not direct writes into another domain's tables.
+6. **Schema changes are forward migrations.** Additive first (new tables,
+   optional fields), backfill on the deployment, then drop (see Phase 1 role
+   migration). Verify index usage before dropping/adding indexes; every index
+   must have a querying call site or be removed.
+7. **New Convex code uses explicit table ids** (`db.get("table", id)`,
+   `db.patch("table", id, …)`) and the `authz*` wrappers. Legacy `convex/`
+   files are exempt until retired (lint warns, §8).
+8. **Storage only through the files gateway** for new code: claim checks
+   ownership + moderation-clean in the same transaction; no direct
+   `storage.getUrl` on user uploads in new modules (public catalog imagery
+   claimed by staff is the documented exception).
+9. **Money is integer minor units** (centavos for PHP). No float money anywhere
+   in new code. Rounding is round-half-up via the verified basis-point helpers;
+   any new rounding site needs a stated policy + test.
+10. **Time:** store epoch ms. Day/week boundaries use the kernel
+    (`schedule.ts` fixed-offset or `zonedTime.ts` IANA — pick one per domain
+    entity and never mix). No ad-hoc `Date` weekday/day math in handlers.
+
+## 2. Kernel coding rules
+
+- Validate aggressively: throw on invalid money (non-integer/unsafe/negative
+  where disallowed), unknown enums/units, invalid windows, duplicate keys.
+  Never silently fall back (the old `getWorkflow` FABRICATION fallback and
+  `unitToMinutes` default-to-minute are anti-patterns not to repeat).
+- Safe-integer guards on every multiplication of money/quantities.
+- Deterministic output ordering (sort by explicit keys); no `Math.random`,
+  no locale-dependent formatting inside kernel logic (formatting is UI layer).
+- Every exported kernel function has unit tests; every invariant below (§4)
+  has a property or exhaustive test; non-trivial arithmetic gets a proof (§5).
+- Keep functions small enough to be specifiable in one or two sentences;
+  if a function needs a paragraph to explain, split it.
+
+## 3. Convex-specific rules
+
+- **Check the installed docs first** (`node_modules/convex/docs/`, esp.
+  `what-to-use-when.md` and the relevant guide) before using any Convex API
+  that isn't already used in this codebase. This version differs from training
+  data — e.g. explicit-table db APIs, typed `env`, component changes per release.
+- **Runtime-verify uncertain behaviour** with a temporary probe deployed to the
+  real deployment (deploy → `convex run` → delete probe → re-sync), not by
+  assumption. Record probe results in `docs/rebuild-progress.md`.
+- Auth: all new endpoints go through `convex/lib/authz.ts` wrappers
+  (suspension + membership enforced pre-handler) and call `requirePolicy`
+  from `shared/policy.ts` for fine-grained decisions. Domain handlers must
+  additionally check ownership/relationship from the actual resource.
+- Capacity/stock/ledger mutations must check-and-write in the **same**
+  transaction (rely on OCC; re-read the authoritative count inside the handler).
+- Side effects (chat messages, emails, archival) are emitted via scheduler /
+  outbox consumers, never fire-and-forget promises inside handlers. All
+  `claimFiles`-style helpers must be **awaited**.
+- Crons must not run at minute 0 (top-of-hour ban); migrations/backfills are
+  internal mutations run deliberately via CLI, then deleted in the next sync.
+- Component/generated code (`_generated/`, `betterAuth/_generated/`) is never
+  hand-edited; regenerate via `bunx convex dev --once`.
+
+## 4. Testing requirements
+
+Every phase, without exception:
+
+1. **Kernel unit tests** for each new/changed pure function (happy path +
+   boundary + invalid inputs throw).
+2. **Property tests** (fast-check, fixed seeds in `shared/verification.test.ts`
+   style) for every stated invariant: money sums/bounds, allocation exactness,
+   overlap symmetry, day-bound containment, recurrence spacing, refund bounds.
+3. **Exhaustive finite checks** where the input space is finite (workflow
+   transition matrix 7×7×types, policy matrix 900 combos, weekday gates).
+4. **Convex integration tests** (`convex-test`, `test/*.test.ts`) for every new
+   endpoint: happy path, auth failures (anon/other-user/suspended/non-member),
+   guard rejections (last-owner, insufficient stock, capacity), and audit rows
+   where applicable. Auth-matrix cases are enumerated, not sampled.
+5. **Invariant tests at the protocol level:** capacity never exceeded incl.
+   promotion, stock never negative, invoice = Σ frozen lines, flagged files
+   never claimable/servable, suspended actors denied by wrappers.
+6. **Regression tests** for every bug found during review (name the bug in the
+   test title or a comment).
+7. **No time-bomb fixtures:** dates relative to `Date.now()`, never hard-coded
+   calendar dates. Flush scheduled functions
+   (`flushScheduledFunctions`) in tests that schedule jobs.
+8. Before marking done: `bun run verify:kernel`, `verify:z3`, `verify:lemma`
+   (where applicable), `bun run test:once`, `bun run check`, `bun run build`,
+   `bunx convex dev --once` — all green, output quoted in the phase summary.
+
+## 5. Formal verification requirements
+
+Label every claim honestly: **proved** (machine-checked for all inputs) vs
+**exhaustively checked** (finite domain fully enumerated) vs **property-tested**
+(sampled). Never call the latter two "proof".
+
+Per phase:
+
+1. **Pure arithmetic** (money, tax, discount, allocation, time bounds):
+   add/extend Z3 spec proofs in `verification/z3-proofs.mjs` (T-numbered,
+   unsat = proved) and/or LemmaScript-verified functions in
+   `shared/verified/` (generated `.dfy` + `.dfy.gen` committed, additions-only
+   proof edits, `LemmaScript-files.txt` updated). CI greps must fail on
+   `assume {:axiom}` / `//@ assume` escape hatches.
+2. **Stateful protocols** (registrations, lifecycles, ledgers, file states,
+   payments): write/extend a Quint spec in `spec/` modeling the phase's
+   actions and invariants; typecheck + simulate (`quint run`), model-check
+   (`quint verify`, TLC small instances and/or Apalache bounds) as far as the
+   tooling allows in the environment. Record commands + results (including
+   honest tooling blockers) in the phase commit/PR description. Counterexamples
+   found are bugs: fix code or spec intentionally, never weaken an invariant
+   silently.
+3. **Finite decision spaces** (policy, workflow): exhaustive enumeration tests
+   count as proof over that abstraction — state the abstraction explicitly.
+4. **Trust assumptions** are listed per phase in the progress log (platform,
+   components, externals, translators/compilers, spec correctness).
+5. CI (`.github/workflows/verify.yml`) runs kernel tests, Z3, and LemmaScript
+   (installs Dafny) on every push/PR — a red verify workflow blocks merges.
+
+## 6. Review rules
+
+1. **Two sub-agent reviews per phase** (parallel): logic/correctness and
+   security/policy. Findings are fixed, or explicitly accepted with rationale
+   recorded in the progress log. The implementing agent does not grade its
+   own work alone.
+2. **Self-review the diff** before committing: `git diff --cached --stat` +
+   skim every hunk; check for stray debug code, TODOs, generated-file noise,
+   and scope creep.
+3. **Runtime probes** for any behaviour the team is unsure about (see §3);
+   unverified API assumptions are treated as bugs waiting to happen.
+4. Reviewers check: org isolation on every query/mutation, DTO privacy
+   (no secret/internal fields leak to members/public), guard completeness,
+   audit writes on mutations, and whether invariants (§4.5) can be violated
+   by any interleaving the handlers allow.
+
+## 7. Commit & progress rules
+
+- One logical commit per completed phase (smaller commits for fixes within a
+  phase when they are independently meaningful). Message: `feat(<area>): …`
+  with a body listing invariants/proofs evidenced.
+- A phase is done only when §4.8 gates are green **and** §5/§6 artifacts exist.
+- Update `docs/rebuild-progress.md` in the same commit: status checkbox,
+  evidence (test counts, proof results, probe results), decisions made,
+  questions for the user.
+- Intermediary files (`docs/*`, `spec/*`) are committable artifacts, not scratch.
+
+## 8. Current lint posture (deliberate, review at cutover)
+
+- Legacy `convex/` (pre-rebuild files): `@convex-dev/explicit-table-ids` and
+  `@convex-dev/no-process-env` are **warn**, not error — the replacement code
+  adopts both natively; retire the warnings by retiring the files.
+- `convex/betterAuth/schema.ts` (vendor-generated): duplicate-index rule off.
+- Generated outputs (`routeTree.gen.ts`, `_generated/`, `.cloudflare/`,
+  `docs/**/*.svg`) are lint-excluded; fix generators, not outputs.

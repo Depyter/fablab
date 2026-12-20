@@ -17,7 +17,6 @@ import {
   type MaterialStatusType,
   PROJECT_ARCHIVE_STATUSES,
   type ProjectStatusType,
-  UserRole,
 } from "../constants";
 import { getEffectiveLegacyRole } from "../helper";
 

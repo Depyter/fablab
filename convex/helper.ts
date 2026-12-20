@@ -1,11 +1,13 @@
-import type { UserIdentity } from "convex/server";
-import { ConvexError } from "convex/values";
+import { makeFunctionReference, type UserIdentity } from "convex/server";
+import { ConvexError, v } from "convex/values";
 import {
+  customAction,
   customMutation,
   customQuery,
 } from "convex-helpers/server/customFunctions";
-import type { Id } from "./_generated/dataModel";
+import type { Doc, Id } from "./_generated/dataModel";
 import {
+  action,
   type MutationCtx,
   mutation,
   type QueryCtx,
@@ -180,7 +182,7 @@ export function slugify(str: string): string {
   return str.trim().toLowerCase().replace(/\s+/g, "-");
 }
 
-export async function ensureAuthentication(ctx: QueryCtx | MutationCtx) {
+export async function ensureAuthentication(ctx: { auth: QueryCtx["auth"] }) {
   const user = await ctx.auth.getUserIdentity();
   if (!user) {
     throw new ConvexError("Unauthenticated call");
@@ -255,3 +257,28 @@ export const authMutation = customMutation(mutation, {
 
 export const publicQuery = query;
 export const publicMutation = mutation;
+
+const profileBySubjectRef = makeFunctionReference<
+  "query",
+  { subject: string },
+  Doc<"userProfile"> | null
+>("identity/profiles:getProfileByAuthSubjectInternal");
+
+export const authAction = customAction(action, {
+  args: {},
+  input: async (ctx, _args, opts: { rateLimit?: RateLimitName } = {}) => {
+    const user = await ensureAuthentication(ctx);
+    const profile = await ctx.runQuery(profileBySubjectRef, {
+      subject: user.subject,
+    });
+    if (!profile) throw new ConvexError("User profile not found");
+    assertNotSuspended(profile);
+    if (opts.rateLimit) {
+      await rateLimiter.limit(ctx, opts.rateLimit, {
+        key: profile._id,
+        throws: true,
+      });
+    }
+    return { ctx: { user, profile }, args: {} };
+  },
+});

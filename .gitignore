@@ -52,3 +52,6 @@ skills/*
 !.dev.vars.example
 .cloudflare/
 node_modules/
+
+# Quint/Apalache verification artifacts
+_apalache-out/

@@ -225,6 +225,61 @@ export function expandRecurrenceZoned(args: {
   if (!Number.isInteger(rule.interval) || rule.interval < 1) {
     throw new Error("interval must be a positive integer");
   }
+  // Mirror schedule.ts validateRule (expandRecurrenceZoned is the public
+  // zoned entry point, so it must reject malformed rules itself).
+  if (
+    rule.count !== undefined &&
+    (!Number.isInteger(rule.count) || rule.count < 1)
+  ) {
+    throw new Error("count must be a positive integer");
+  }
+  if (rule.freq === "weekly") {
+    if (rule.byWeekday.length === 0)
+      throw new Error("byWeekday must not be empty");
+    for (const d of rule.byWeekday) {
+      if (!Number.isInteger(d) || d < 0 || d > 6)
+        throw new Error(`byWeekday values must be 0..6, got ${d}`);
+    }
+    if (new Set(rule.byWeekday).size !== rule.byWeekday.length)
+      throw new Error("byWeekday has duplicates");
+  }
+  if (rule.freq === "monthly" || rule.freq === "yearly") {
+    if (rule.byMonthDay.length === 0 && !rule.byWeekdayOrdinal?.length) {
+      throw new Error(
+        "byMonthDay must not be empty (unless byWeekdayOrdinal is used)",
+      );
+    }
+    for (const d of rule.byMonthDay) {
+      if (!Number.isInteger(d) || d === 0 || d < -31 || d > 31) {
+        throw new Error(
+          `byMonthDay values must be in [-31..-1] or [1..31], got ${d}`,
+        );
+      }
+    }
+    for (const o of rule.byWeekdayOrdinal ?? []) {
+      if (!Number.isInteger(o.weekday) || o.weekday < 0 || o.weekday > 6) {
+        throw new Error(
+          `byWeekdayOrdinal weekday must be 0..6, got ${o.weekday}`,
+        );
+      }
+      if (
+        !Number.isInteger(o.ordinal) ||
+        o.ordinal === 0 ||
+        o.ordinal < -5 ||
+        o.ordinal > 5
+      ) {
+        throw new Error(
+          `byWeekdayOrdinal ordinal must be in [-5..-1] or [1..5], got ${o.ordinal}`,
+        );
+      }
+    }
+  }
+  if (rule.freq === "yearly" && rule.byMonth) {
+    for (const m of rule.byMonth) {
+      if (!Number.isInteger(m) || m < 1 || m > 12)
+        throw new Error(`byMonth values must be 1..12, got ${m}`);
+    }
+  }
   const maxOccurrences = args.maxOccurrences ?? 1000;
   const duration = firstEndTime - firstStartTime;
   const DAY = 86_400_000;

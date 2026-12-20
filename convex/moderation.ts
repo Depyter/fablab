@@ -1,7 +1,8 @@
 import { v } from "convex/values";
 import OpenAI from "openai";
-import { action, internalAction, internalMutation } from "./_generated/server";
+import { internalAction, internalMutation } from "./_generated/server";
 import { FileStatus, MODERATION_CATEGORY_LABELS } from "./constants";
+import { authAction } from "./helper";
 
 // ---------------------------------------------------------------------------
 // OpenAI client — instantiated lazily so the module doesn't fail at import
@@ -63,32 +64,32 @@ export const moderateContent = internalAction({
         input: args.items as OpenAI.ModerationCreateParams["input"],
       });
 
-      const result = response.results[0];
-      if (!result) {
-        return { flagged: false, categories: "" };
-      }
-
-      if (!result.flagged) {
-        return { flagged: false, categories: "" };
-      }
-
-      // Collect the names of every category that was flagged.
+      // Aggregate across ALL items (previously only results[0] was checked,
+      // so a flagged image/second text with a clean first item passed).
       const flaggedCategories: string[] = [];
-      const cats = result.categories as unknown as Record<string, boolean>;
-      for (const [key, val] of Object.entries(cats)) {
-        if (val) {
-          flaggedCategories.push(MODERATION_CATEGORY_LABELS[key] ?? key);
+      let flagged = false;
+      for (const result of response.results) {
+        if (!result.flagged) continue;
+        flagged = true;
+        const cats = result.categories as unknown as Record<string, boolean>;
+        for (const [key, val] of Object.entries(cats)) {
+          if (val) {
+            const label = MODERATION_CATEGORY_LABELS[key] ?? key;
+            if (!flaggedCategories.includes(label))
+              flaggedCategories.push(label);
+          }
         }
       }
 
       return {
-        flagged: true,
+        flagged,
         categories: flaggedCategories.join(", "),
       };
     } catch (error) {
+      // Fail closed: propagate so callers leave content unmoderated/pending
+      // rather than silently marking it clean.
       console.error("OpenAI moderation request failed:", error);
-      // Fail open — don't block uploads/messages when the API is down.
-      return { flagged: false, categories: "" };
+      throw error;
     }
   },
 });
@@ -161,7 +162,8 @@ export const handleMessageModerationResult = internalMutation({
 // or updating an entity so flagged content is caught before any side effects.
 // ---------------------------------------------------------------------------
 
-export const validateTextContent = action({
+export const validateTextContent = authAction({
+  rateLimit: "validateText",
   args: {
     texts: v.array(v.string()),
   },
@@ -184,23 +186,21 @@ export const validateTextContent = action({
         input: items,
       });
 
-      const result = response.results[0];
-      if (!result?.flagged) {
-        return { flagged: false, categories: "" };
-      }
-
       const flaggedCategories: string[] = [];
-      const cats = result.categories as unknown as Record<string, boolean>;
-      for (const [key, val] of Object.entries(cats)) {
-        if (val) {
-          flaggedCategories.push(MODERATION_CATEGORY_LABELS[key] ?? key);
+      let flagged = false;
+      for (const result of response.results) {
+        if (!result.flagged) continue;
+        flagged = true;
+        const cats = result.categories as unknown as Record<string, boolean>;
+        for (const [key, val] of Object.entries(cats)) {
+          if (val) {
+            const label = MODERATION_CATEGORY_LABELS[key] ?? key;
+            if (!flaggedCategories.includes(label))
+              flaggedCategories.push(label);
+          }
         }
       }
-
-      return {
-        flagged: true,
-        categories: flaggedCategories.join(", "),
-      };
+      return { flagged, categories: flaggedCategories.join(", ") };
     } catch (error) {
       console.error("Text content validation failed:", error);
       // Fail open — don't block when the API is down.

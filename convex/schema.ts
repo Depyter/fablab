@@ -350,6 +350,224 @@ export default defineSchema({
     .index("by_org", ["organizationId"])
     .index("by_actor", ["actorProfileId"]),
 
+  // --------------------------------------------------------
+  // PHASE 2: GENERIC DOMAIN SERVICES (events, catalog, files)
+  // --------------------------------------------------------
+  eventTypes: defineTable({
+    organizationId: v.id("organizations"),
+    name: v.string(),
+    slug: v.string(),
+    description: v.string(),
+    timeZone: v.string(),
+    durationMinutes: v.number(),
+    capacity: v.number(),
+    recurrenceFreq: v.optional(
+      v.union(
+        v.literal("daily"),
+        v.literal("weekly"),
+        v.literal("monthly"),
+        v.literal("yearly"),
+      ),
+    ),
+    recurrenceInterval: v.optional(v.number()),
+    byWeekday: v.optional(v.array(v.number())),
+    byMonthDay: v.optional(v.array(v.number())),
+    recurrenceCount: v.optional(v.number()),
+    recurrenceUntil: v.optional(v.number()),
+    priceBookId: v.optional(v.id("priceBooks")),
+    visibility: v.union(
+      v.literal("public"),
+      v.literal("unlisted"),
+      v.literal("private"),
+    ),
+    status: v.union(v.literal("active"), v.literal("archived")),
+    formFields: v.optional(
+      v.array(
+        v.object({
+          key: v.string(),
+          label: v.string(),
+          type: v.union(
+            v.literal("text"),
+            v.literal("integer"),
+            v.literal("boolean"),
+            v.literal("select"),
+            v.literal("multiSelect"),
+            v.literal("date"),
+            v.literal("email"),
+            v.literal("phone"),
+            v.literal("textList"),
+          ),
+          required: v.optional(v.boolean()),
+          options: v.optional(v.array(v.string())),
+        }),
+      ),
+    ),
+  })
+    .index("by_org_slug", ["organizationId", "slug"])
+    .index("by_org_status", ["organizationId", "status"]),
+
+  eventSeries: defineTable({
+    organizationId: v.id("organizations"),
+    eventTypeId: v.id("eventTypes"),
+    firstStartTime: v.number(),
+    firstEndTime: v.number(),
+    status: v.union(
+      v.literal("active"),
+      v.literal("completed"),
+      v.literal("cancelled"),
+    ),
+  })
+    .index("by_type", ["eventTypeId"])
+    .index("by_org_status", ["organizationId", "status"]),
+
+  occurrences: defineTable({
+    organizationId: v.id("organizations"),
+    eventSeriesId: v.id("eventSeries"),
+    eventTypeId: v.id("eventTypes"),
+    startsAt: v.number(),
+    endsAt: v.number(),
+    capacity: v.number(),
+    registeredCount: v.number(),
+    status: v.union(
+      v.literal("scheduled"),
+      v.literal("cancelled"),
+      v.literal("completed"),
+    ),
+    resourceIds: v.array(v.id("catalogResources")),
+    materialIds: v.array(v.id("catalogMaterials")),
+  })
+    .index("by_series_start", ["eventSeriesId", "startsAt"])
+    .index("by_org_start", ["organizationId", "startsAt"])
+    .index("by_type_start", ["eventTypeId", "startsAt"]),
+
+  registrations: defineTable({
+    organizationId: v.id("organizations"),
+    occurrenceId: v.id("occurrences"),
+    eventTypeId: v.id("eventTypes"),
+    participantProfileId: v.id("userProfile"),
+    status: v.union(
+      v.literal("registered"),
+      v.literal("waitlisted"),
+      v.literal("confirmed"),
+      v.literal("checkedIn"),
+      v.literal("attended"),
+      v.literal("cancelled"),
+      v.literal("noShow"),
+    ),
+    formResponses: v.optional(v.string()),
+  })
+    .index("by_occurrence_status", ["occurrenceId", "status"])
+    .index("by_occurrence_participant", [
+      "occurrenceId",
+      "participantProfileId",
+    ])
+    .index("by_participant", ["participantProfileId"])
+    .index("by_org_status", ["organizationId", "status"]),
+
+  eventTypeResources: defineTable({
+    eventTypeId: v.id("eventTypes"),
+    resourceId: v.id("catalogResources"),
+  }).index("by_type", ["eventTypeId"]),
+
+  eventTypeMaterials: defineTable({
+    eventTypeId: v.id("eventTypes"),
+    materialId: v.id("catalogMaterials"),
+  }).index("by_type", ["eventTypeId"]),
+
+  catalogResources: defineTable({
+    organizationId: v.id("organizations"),
+    name: v.string(),
+    category: v.string(),
+    type: v.string(),
+    description: v.string(),
+    status: v.union(
+      v.literal("available"),
+      v.literal("unavailable"),
+      v.literal("maintenance"),
+    ),
+    quantityTotal: v.number(),
+    imageFileIds: v.array(v.id("_storage")),
+  })
+    .index("by_org_status", ["organizationId", "status"])
+    .index("by_org_category", ["organizationId", "category"]),
+
+  catalogMaterials: defineTable({
+    organizationId: v.id("organizations"),
+    name: v.string(),
+    category: v.string(),
+    unit: v.string(),
+    currentStockMilli: v.number(),
+    reorderThresholdMilli: v.optional(v.number()),
+    unitPriceCents: v.optional(v.number()),
+    costPerUnitCents: v.optional(v.number()),
+    color: v.optional(v.string()),
+    imageFileId: v.optional(v.id("_storage")),
+  }).index("by_org_category", ["organizationId", "category"]),
+
+  stockMovements: defineTable({
+    organizationId: v.id("organizations"),
+    materialId: v.id("catalogMaterials"),
+    deltaMilli: v.number(),
+    reason: v.union(
+      v.literal("initial"),
+      v.literal("usage"),
+      v.literal("restore"),
+      v.literal("adjustment"),
+    ),
+    actorProfileId: v.optional(v.id("userProfile")),
+    referenceId: v.optional(v.string()),
+  })
+    .index("by_material", ["materialId"])
+    .index("by_org", ["organizationId"]),
+
+  priceBooks: defineTable({
+    organizationId: v.id("organizations"),
+    name: v.string(),
+    currency: v.string(),
+    version: v.number(),
+    status: v.union(v.literal("active"), v.literal("archived")),
+  }).index("by_org_status", ["organizationId", "status"]),
+
+  priceItems: defineTable({
+    priceBookId: v.id("priceBooks"),
+    itemId: v.string(),
+    variantName: v.optional(v.string()),
+    kind: v.union(v.literal("flat"), v.literal("time")),
+    amountCents: v.optional(v.number()),
+    setupFeeCents: v.optional(v.number()),
+    timeRateCents: v.optional(v.number()),
+    unitName: v.optional(
+      v.union(v.literal("minute"), v.literal("hour"), v.literal("day")),
+    ),
+  }).index("by_book", ["priceBookId"]),
+
+  fileRecords: defineTable({
+    organizationId: v.optional(v.id("organizations")),
+    storageId: v.id("_storage"),
+    originalName: v.string(),
+    mimeType: v.string(),
+    status: v.union(
+      v.literal("pending"),
+      v.literal("claimed"),
+      v.literal("flagged"),
+    ),
+    moderationStatus: v.union(
+      v.literal("pending"),
+      v.literal("clean"),
+      v.literal("flagged"),
+      v.literal("skipped"),
+    ),
+    moderationCategories: v.optional(v.string()),
+    moderatedAt: v.optional(v.number()),
+    uploadedBy: v.id("userProfile"),
+    claimedByType: v.optional(v.string()),
+    claimedById: v.optional(v.string()),
+  })
+    .index("by_storage", ["storageId"])
+    .index("by_owner", ["uploadedBy"])
+    .index("by_status", ["status"])
+    .index("by_org", ["organizationId"]),
+
   rooms: defineTable({
     name: v.string(),
     color: v.string(),

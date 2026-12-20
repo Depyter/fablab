@@ -9,4 +9,12 @@ crons.hourly(
   internal.services.mutate.cleanOrphanedFiles,
 );
 
+// Phase 2 gateway purge: daily at 03:05 UTC, 24h grace for pending uploads.
+crons.daily(
+  "gateway purge orphaned files",
+  { hourUTC: 3, minuteUTC: 5 },
+  internal.filesGateway.files.purgeOrphanedFiles,
+  {},
+);
+
 export default crons;

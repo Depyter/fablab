@@ -1,0 +1,492 @@
+// Phase 2 events: generic event types (the template every occurrence and
+// registration hangs off). FabLab "WORKSHOP/FABRICATION services" become
+// event types in the generalized model.
+import { ConvexError, v } from "convex/values";
+import { type FieldDef, validateForm } from "../../shared/forms";
+import { slugifyGeneric } from "../../shared/platformConfig";
+import type { Doc, Id } from "../_generated/dataModel";
+import { writeAudit } from "../lib/audit";
+import {
+  authzMutation,
+  authzQuery,
+  requireOrganization,
+  requirePolicy,
+} from "../lib/authz";
+
+export const formFieldArg = v.object({
+  key: v.string(),
+  label: v.string(),
+  type: v.union(
+    v.literal("text"),
+    v.literal("integer"),
+    v.literal("boolean"),
+    v.literal("select"),
+    v.literal("multiSelect"),
+    v.literal("date"),
+    v.literal("email"),
+    v.literal("phone"),
+    v.literal("textList"),
+  ),
+  required: v.optional(v.boolean()),
+  options: v.optional(v.array(v.string())),
+});
+
+function assertValidTimeZone(timeZone: string): void {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone });
+  } catch {
+    throw new ConvexError(`Invalid IANA time zone: ${timeZone}`);
+  }
+}
+
+function assertFormDefinition(fields: FieldDef[] | undefined): void {
+  if (!fields || fields.length === 0) return;
+  // validateForm throws on malformed definitions (duplicate keys, select
+  // without options); field-level value errors are ignored here.
+  validateForm(fields, {});
+}
+
+const MAX_EVENT_DURATION_MINUTES = 31 * 24 * 60;
+
+function assertRecurrenceFields(args: {
+  recurrenceFreq?: string;
+  recurrenceInterval?: number;
+  byWeekday?: number[];
+  byMonthDay?: number[];
+  recurrenceCount?: number;
+  recurrenceUntil?: number;
+}): void {
+  if (!args.recurrenceFreq) return;
+  if (
+    args.recurrenceInterval !== undefined &&
+    (!Number.isInteger(args.recurrenceInterval) || args.recurrenceInterval < 1)
+  ) {
+    throw new ConvexError("recurrenceInterval must be a positive integer");
+  }
+  if (
+    args.recurrenceCount !== undefined &&
+    (!Number.isInteger(args.recurrenceCount) || args.recurrenceCount < 1)
+  ) {
+    throw new ConvexError("recurrenceCount must be a positive integer");
+  }
+  if (
+    args.recurrenceUntil !== undefined &&
+    !Number.isFinite(args.recurrenceUntil)
+  ) {
+    throw new ConvexError("recurrenceUntil must be a finite timestamp");
+  }
+  if (args.recurrenceFreq === "weekly") {
+    if (!args.byWeekday?.length) {
+      throw new ConvexError("weekly recurrence requires byWeekday");
+    }
+    for (const d of args.byWeekday) {
+      if (!Number.isInteger(d) || d < 0 || d > 6) {
+        throw new ConvexError(`byWeekday values must be 0..6, got ${d}`);
+      }
+    }
+    if (new Set(args.byWeekday).size !== args.byWeekday.length) {
+      throw new ConvexError("byWeekday has duplicates");
+    }
+  }
+  if (args.recurrenceFreq === "monthly" || args.recurrenceFreq === "yearly") {
+    if (!args.byMonthDay?.length) {
+      throw new ConvexError(
+        `${args.recurrenceFreq} recurrence requires byMonthDay`,
+      );
+    }
+    for (const d of args.byMonthDay) {
+      if (!Number.isInteger(d) || d === 0 || d < -31 || d > 31) {
+        throw new ConvexError(
+          `byMonthDay values must be in [-31..-1] or [1..31], got ${d}`,
+        );
+      }
+    }
+    if (new Set(args.byMonthDay).size !== args.byMonthDay.length) {
+      throw new ConvexError("byMonthDay has duplicates");
+    }
+  }
+}
+
+export async function loadEventType(
+  ctx: {
+    db: {
+      get: (
+        table: "eventTypes",
+        id: Id<"eventTypes">,
+      ) => Promise<Doc<"eventTypes"> | null>;
+    };
+  },
+  eventTypeId: Id<"eventTypes">,
+  organizationId: Id<"organizations">,
+): Promise<Doc<"eventTypes">> {
+  const eventType = await ctx.db.get("eventTypes", eventTypeId);
+  if (!eventType || eventType.organizationId !== organizationId) {
+    throw new ConvexError("Event type not found in this organization");
+  }
+  return eventType;
+}
+
+export const createEventType = authzMutation({
+  args: {
+    name: v.string(),
+    slug: v.optional(v.string()),
+    description: v.string(),
+    timeZone: v.string(),
+    durationMinutes: v.number(),
+    capacity: v.number(),
+    recurrenceFreq: v.optional(
+      v.union(
+        v.literal("daily"),
+        v.literal("weekly"),
+        v.literal("monthly"),
+        v.literal("yearly"),
+      ),
+    ),
+    recurrenceInterval: v.optional(v.number()),
+    byWeekday: v.optional(v.array(v.number())),
+    byMonthDay: v.optional(v.array(v.number())),
+    recurrenceCount: v.optional(v.number()),
+    recurrenceUntil: v.optional(v.number()),
+    priceBookId: v.optional(v.id("priceBooks")),
+    visibility: v.optional(
+      v.union(v.literal("public"), v.literal("unlisted"), v.literal("private")),
+    ),
+    formFields: v.optional(v.array(formFieldArg)),
+  },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "session.manage");
+    assertValidTimeZone(args.timeZone);
+    if (
+      !Number.isSafeInteger(args.durationMinutes) ||
+      args.durationMinutes < 1
+    ) {
+      throw new ConvexError("durationMinutes must be a positive integer");
+    }
+    if (!Number.isSafeInteger(args.capacity) || args.capacity < 1) {
+      throw new ConvexError("capacity must be a positive integer");
+    }
+    if (args.durationMinutes > MAX_EVENT_DURATION_MINUTES) {
+      throw new ConvexError("durationMinutes must not exceed 31 days");
+    }
+    assertRecurrenceFields(args);
+    if (args.priceBookId) {
+      const book = await ctx.db.get("priceBooks", args.priceBookId);
+      if (!book || book.organizationId !== org._id) {
+        throw new ConvexError("Price book not found in this organization");
+      }
+      if (book.status !== "active") {
+        throw new ConvexError("Price book is archived");
+      }
+    }
+    assertFormDefinition(args.formFields);
+    const name = args.name.trim();
+    if (!name) throw new ConvexError("Event type name must not be empty");
+    const slug =
+      slugifyGeneric(args.slug ?? name) || `event-${Date.now().toString(36)}`;
+    const existing = await ctx.db
+      .query("eventTypes")
+      .withIndex("by_org_slug", (q) =>
+        q.eq("organizationId", org._id).eq("slug", slug),
+      )
+      .first();
+    if (existing)
+      throw new ConvexError(`Event type slug already taken: ${slug}`);
+
+    const eventTypeId = await ctx.db.insert("eventTypes", {
+      organizationId: org._id,
+      name,
+      slug,
+      description: args.description,
+      timeZone: args.timeZone,
+      durationMinutes: args.durationMinutes,
+      capacity: args.capacity,
+      recurrenceFreq: args.recurrenceFreq,
+      recurrenceInterval: args.recurrenceInterval,
+      byWeekday: args.byWeekday,
+      byMonthDay: args.byMonthDay,
+      recurrenceCount: args.recurrenceCount,
+      recurrenceUntil: args.recurrenceUntil,
+      priceBookId: args.priceBookId,
+      visibility: args.visibility ?? "public",
+      status: "active",
+      formFields: args.formFields,
+    });
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: ctx.actor.profile._id,
+      action: "eventType.created",
+      targetType: "eventType",
+      targetId: eventTypeId,
+      details: name,
+    });
+    return { eventTypeId };
+  },
+});
+
+export const listEventTypes = authzQuery({
+  args: {},
+  handler: async (ctx) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "org.read");
+    const rows = await ctx.db
+      .query("eventTypes")
+      .withIndex("by_org_status", (q) =>
+        q.eq("organizationId", org._id).eq("status", "active"),
+      )
+      .collect();
+    const isStaffTier =
+      ctx.actor.orgRole === "owner" ||
+      ctx.actor.orgRole === "admin" ||
+      ctx.actor.orgRole === "staff";
+    return isStaffTier ? rows : rows.filter((r) => r.visibility !== "private");
+  },
+});
+
+export const getEventType = authzQuery({
+  args: { eventTypeId: v.id("eventTypes") },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "org.read");
+    const eventType = await loadEventType(ctx, args.eventTypeId, org._id);
+    const isStaffTier =
+      ctx.actor.orgRole === "owner" ||
+      ctx.actor.orgRole === "admin" ||
+      ctx.actor.orgRole === "staff";
+    if (eventType.visibility === "private" && !isStaffTier) {
+      throw new ConvexError("Forbidden: this event type is private");
+    }
+    return eventType;
+  },
+});
+
+export const updateEventType = authzMutation({
+  args: {
+    eventTypeId: v.id("eventTypes"),
+    name: v.optional(v.string()),
+    description: v.optional(v.string()),
+    timeZone: v.optional(v.string()),
+    durationMinutes: v.optional(v.number()),
+    capacity: v.optional(v.number()),
+    visibility: v.optional(
+      v.union(v.literal("public"), v.literal("unlisted"), v.literal("private")),
+    ),
+    formFields: v.optional(v.array(formFieldArg)),
+  },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "session.manage");
+    const eventType = await loadEventType(ctx, args.eventTypeId, org._id);
+    const patch: Partial<Doc<"eventTypes">> = {};
+    if (args.name !== undefined) {
+      const name = args.name.trim();
+      if (!name) throw new ConvexError("Event type name must not be empty");
+      patch.name = name;
+    }
+    if (args.description !== undefined) patch.description = args.description;
+    if (args.timeZone !== undefined) {
+      assertValidTimeZone(args.timeZone);
+      if (args.timeZone !== eventType.timeZone) {
+        const existingSeries = await ctx.db
+          .query("eventSeries")
+          .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
+          .first();
+        if (existingSeries) {
+          throw new ConvexError(
+            "timeZone cannot be changed after series have been created",
+          );
+        }
+      }
+      patch.timeZone = args.timeZone;
+    }
+    if (args.durationMinutes !== undefined) {
+      if (
+        !Number.isSafeInteger(args.durationMinutes) ||
+        args.durationMinutes < 1 ||
+        args.durationMinutes > MAX_EVENT_DURATION_MINUTES
+      ) {
+        throw new ConvexError(
+          "durationMinutes must be a positive integer up to 31 days",
+        );
+      }
+      // Applies to future series only; existing series keep their anchor duration.
+      patch.durationMinutes = args.durationMinutes;
+    }
+    let capacityTargetOccurrences: Array<Doc<"occurrences">> = [];
+    if (args.capacity !== undefined) {
+      if (!Number.isSafeInteger(args.capacity) || args.capacity < 1) {
+        throw new ConvexError("capacity must be a positive integer");
+      }
+      patch.capacity = args.capacity;
+      const future = await ctx.db
+        .query("occurrences")
+        .withIndex("by_type_start", (q) =>
+          q.eq("eventTypeId", eventType._id).gte("startsAt", Date.now()),
+        )
+        .collect();
+      capacityTargetOccurrences = future.filter(
+        (o) => o.status === "scheduled",
+      );
+      const maxSeated = Math.max(
+        0,
+        ...capacityTargetOccurrences.map((o) => o.registeredCount),
+      );
+      if (args.capacity < maxSeated) {
+        throw new ConvexError(
+          `capacity cannot be below current registrations (${maxSeated} seated)`,
+        );
+      }
+    }
+    if (args.visibility !== undefined) patch.visibility = args.visibility;
+    if (args.formFields !== undefined) {
+      assertFormDefinition(args.formFields);
+      patch.formFields = args.formFields;
+    }
+    if (Object.keys(patch).length === 0) return;
+    await ctx.db.patch("eventTypes", eventType._id, patch);
+    if (args.capacity !== undefined) {
+      for (const occ of capacityTargetOccurrences) {
+        await ctx.db.patch("occurrences", occ._id, { capacity: args.capacity });
+      }
+    }
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: ctx.actor.profile._id,
+      action: "eventType.updated",
+      targetType: "eventType",
+      targetId: eventType._id,
+      details: Object.keys(patch).join(","),
+    });
+  },
+});
+
+export const archiveEventType = authzMutation({
+  args: { eventTypeId: v.id("eventTypes") },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "session.manage");
+    const eventType = await loadEventType(ctx, args.eventTypeId, org._id);
+    await ctx.db.patch("eventTypes", eventType._id, { status: "archived" });
+    const seriesRows = await ctx.db
+      .query("eventSeries")
+      .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
+      .collect();
+    for (const series of seriesRows) {
+      if (series.status === "active") {
+        await ctx.db.patch("eventSeries", series._id, { status: "cancelled" });
+      }
+    }
+    const futureOccurrences = await ctx.db
+      .query("occurrences")
+      .withIndex("by_type_start", (q) =>
+        q.eq("eventTypeId", eventType._id).gte("startsAt", Date.now()),
+      )
+      .collect();
+    for (const occ of futureOccurrences) {
+      if (occ.status !== "scheduled") continue;
+      await ctx.db.patch("occurrences", occ._id, {
+        status: "cancelled",
+        registeredCount: 0,
+      });
+      const regs = await ctx.db
+        .query("registrations")
+        .withIndex("by_occurrence_status", (q) => q.eq("occurrenceId", occ._id))
+        .collect();
+      for (const r of regs) {
+        if (
+          r.status === "registered" ||
+          r.status === "waitlisted" ||
+          r.status === "confirmed" ||
+          r.status === "checkedIn"
+        ) {
+          await ctx.db.patch("registrations", r._id, { status: "cancelled" });
+        }
+      }
+    }
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: ctx.actor.profile._id,
+      action: "eventType.archived",
+      targetType: "eventType",
+      targetId: eventType._id,
+    });
+  },
+});
+
+export const setEventTypeResources = authzMutation({
+  args: {
+    eventTypeId: v.id("eventTypes"),
+    resourceIds: v.array(v.id("catalogResources")),
+  },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "catalog.manage");
+    const eventType = await loadEventType(ctx, args.eventTypeId, org._id);
+    for (const resourceId of args.resourceIds) {
+      const resource = await ctx.db.get("catalogResources", resourceId);
+      if (!resource || resource.organizationId !== org._id) {
+        throw new ConvexError("Resource not found in this organization");
+      }
+    }
+    const existing = await ctx.db
+      .query("eventTypeResources")
+      .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
+      .collect();
+    for (const row of existing) {
+      await ctx.db.delete("eventTypeResources", row._id);
+    }
+    for (const resourceId of [...new Set(args.resourceIds)]) {
+      await ctx.db.insert("eventTypeResources", {
+        eventTypeId: eventType._id,
+        resourceId,
+      });
+    }
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: ctx.actor.profile._id,
+      action: "eventType.resourcesUpdated",
+      targetType: "eventType",
+      targetId: eventType._id,
+      details: `resources=${args.resourceIds.length}`,
+    });
+  },
+});
+
+export const setEventTypeMaterials = authzMutation({
+  args: {
+    eventTypeId: v.id("eventTypes"),
+    materialIds: v.array(v.id("catalogMaterials")),
+  },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "catalog.manage");
+    const eventType = await loadEventType(ctx, args.eventTypeId, org._id);
+    for (const materialId of args.materialIds) {
+      const material = await ctx.db.get("catalogMaterials", materialId);
+      if (!material || material.organizationId !== org._id) {
+        throw new ConvexError("Material not found in this organization");
+      }
+    }
+    const existing = await ctx.db
+      .query("eventTypeMaterials")
+      .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
+      .collect();
+    for (const row of existing) {
+      await ctx.db.delete("eventTypeMaterials", row._id);
+    }
+    for (const materialId of [...new Set(args.materialIds)]) {
+      await ctx.db.insert("eventTypeMaterials", {
+        eventTypeId: eventType._id,
+        materialId,
+      });
+    }
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: ctx.actor.profile._id,
+      action: "eventType.materialsUpdated",
+      targetType: "eventType",
+      targetId: eventType._id,
+      details: `materials=${args.materialIds.length}`,
+    });
+  },
+});

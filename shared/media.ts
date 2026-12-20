@@ -76,6 +76,7 @@ export function sniffMimeType(bytes: Uint8Array): string | null {
           )
         ) {
           const trimmed = text.replace(/^\uFEFF/, "").trimStart();
+          if (trimmed.includes("<svg")) return "image/svg+xml";
           if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
             return "application/json";
           }
@@ -118,7 +119,9 @@ export function aggregateModerationResults(
     const relevant = only
       ? r.categories.filter((c) => only.has(c))
       : r.categories;
-    if (r.flagged && relevant.length > 0) flagged = true;
+    // Trust the API's flagged bit even with no category labels, unless an
+    // onlyCategories allowlist filter applies.
+    if (r.flagged && (!only || relevant.length > 0)) flagged = true;
     if (r.flagged) for (const c of relevant) categories.add(c);
   }
   return { flagged, categories: [...categories].sort() };

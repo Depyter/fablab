@@ -11,7 +11,7 @@ Maintained by the agent across sessions. Read `convex/backend.md` (as-is map),
 - [x] **Phase 0.5 — Generalized Event Kernel** — generic engines in `shared/`; FabLab rules isolated to `shared/presets/fablab/` (swappable)
 - [x] **Dependency upgrade** — latest compatible (commit `f3c63e5`); TS pinned to 6.x (typescript-eslint has no TS7 parser yet)
 - [x] **Phase 1 — Tenancy, Identity, AuthZ** — orgs/memberships/invites/audit, privilege-gated org creation, org-scoped + global suspension, Better Auth trigger sync (create/update/delete), legacy `role` dropped after live backfill
-- [ ] Phase 2 — Domain services (events/scheduling, catalog/inventory, files/moderation)
+- [x] Phase 2 — Domain services (events/scheduling, catalog/inventory, files/moderation) — generic eventTypes/series/occurrences with zoned recurrence and resource-capacity checks, registrations with waitlist/check-in, catalog resources/materials (stock ledger)/price books quoted through the kernel, files gateway (magic-byte MIME sniffing, fail-closed all-results moderation, org-bound claims, grace purge). Two sub-agent reviews (logic + security); all P1/P2 findings fixed with regression tests. Formal: `spec/phase2-protocol.qnt` — TLC exhaustive pass (792k states, depth 17), Apalache depth 6, 1000-trace simulation, mutant-kill check.
 - [ ] Phase 3 — Bookings core (projects/lines/payments/lifecycle/outbox)
 - [ ] Phase 4 — Comms + Notify
 - [ ] Phase 5+ — Publishing, registration ops, comms product, money/platform (see system-diagram.md)
@@ -49,7 +49,22 @@ Maintained by the agent across sessions. Read `convex/backend.md` (as-is map),
 
 ## Working agreements
 
+> Canonical rulebook: [`docs/rules.md`](rules.md) (architecture, testing,
+> formal-verification, review, and commit rules). The summary below is kept
+> in sync with it.
+
 - Generic kernel first; FabLab specifics only in `shared/presets/fablab/` (and later `convex/presets` equivalents if any).
 - Every kernel primitive ships with tests; money/time/workflow invariants get property/exhaustive/Z3/Lemma treatment per `docs/formal-verification.md`.
 - Review (tests + lint + build) before marking a phase done; commit per completed phase.
 - Check `node_modules/convex/docs/` (installed version) before using unfamiliar Convex APIs; probe the real deployment for runtime questions when a definitive answer matters.
+
+## Standing rule: formal verification + sub-agent review for EVERY phase
+
+No phase is "done" until all of these are recorded in the phase commit:
+
+1. **Sub-agent reviews (parallel):** at least one logic/correctness review and one security/policy review of the new code, findings fixed or explicitly accepted with rationale.
+2. **Formal spec for stateful protocols:** a Quint spec (`spec/`) modeling the phase's cross-entity invariants (capacity, lifecycle, ledger balances, file states, payment states…), typechecked and simulation/model-checked as far as tooling allows; violations found are fixed in code/spec or documented.
+3. **Pure-logic verification:** kernel functions get property/exhaustive tests; money/time/workflow arithmetic gets Z3 and/or LemmaScript-Dafny proofs where feasible (new verified functions go through `shared/verified/` + `lemmascript`).
+4. **Runtime verification:** unfamiliar Convex/runtime APIs are checked against installed docs and, where behaviour is uncertain, probed on the real deployment (temporary probe, removed after use).
+5. **Gates:** `verify:kernel`, `verify:z3`, `verify:lemma` (where applicable), full `test:once`, `check`, `build`, Convex sync — all green before the phase commit.
+6. **Progress log:** this file updated (status, decisions, evidence) in the same commit.

@@ -29,6 +29,7 @@
     "verify:kernel": "vitest run shared/kernel.test.ts shared/schedule.test.ts shared/engines.test.ts shared/verification.test.ts shared/eventKernel.test.ts shared/policy.test.ts",
     "verify:z3": "node verification/z3-proofs.mjs",
     "verify:lemma": "lsc check --backend=dafny",
+    "verify:quint": "bunx -p @informalsystems/quint quint verify --backend tlc --main=phase2_protocol spec/phase2-protocol.qnt",
     "cf-typegen": "cf workers types"
   },
   "dependencies": {
