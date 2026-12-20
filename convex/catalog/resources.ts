@@ -2,7 +2,11 @@
 import { ConvexError, v } from "convex/values";
 import { hasPlatformPrivilege } from "../../shared/policy";
 import type { Doc, Id } from "../_generated/dataModel";
-import { claimGatewayFiles } from "../filesGateway/files";
+import type { QueryCtx } from "../_generated/server";
+import {
+  claimGatewayFileIds,
+  resolveFileRefForStorageId,
+} from "../filesGateway/claims";
 import { writeAudit } from "../lib/audit";
 import {
   authzMutation,
@@ -12,15 +16,31 @@ import {
 } from "../lib/authz";
 
 async function withImageUrls(
-  ctx: { storage: { getUrl: (id: Id<"_storage">) => Promise<string | null> } },
+  ctx: Pick<QueryCtx, "db" | "storage">,
   resource: Doc<"catalogResources">,
 ) {
-  const urls = await Promise.all(
-    resource.imageFileIds.map((id) => ctx.storage.getUrl(id)),
-  );
+  const images: Array<{
+    fileId: Id<"fileRecords">;
+    storageId: Id<"_storage">;
+    url: string;
+    originalName: string;
+    mimeType: string;
+  }> = [];
+  for (const storageId of resource.imageFileIds) {
+    const ref = await resolveFileRefForStorageId(ctx, storageId);
+    if (!ref || ref.url === null) continue;
+    images.push({
+      fileId: ref.fileId,
+      storageId: ref.storageId,
+      url: ref.url,
+      originalName: ref.originalName,
+      mimeType: ref.mimeType,
+    });
+  }
   return {
     ...resource,
-    imageUrls: urls.filter((u): u is string => u !== null),
+    images,
+    imageUrls: images.map((image) => image.url),
   };
 }
 
@@ -38,7 +58,7 @@ export const createResource = authzMutation({
         v.literal("maintenance"),
       ),
     ),
-    imageFileIds: v.optional(v.array(v.id("_storage"))),
+    imageFileIds: v.optional(v.array(v.id("fileRecords"))),
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -54,11 +74,12 @@ export const createResource = authzMutation({
       description: args.description,
       status: args.status ?? "available",
       quantityTotal: args.quantityTotal,
-      imageFileIds: args.imageFileIds ?? [],
+      imageFileIds: [],
     });
+    let storageIds: Id<"_storage">[] = [];
     if (args.imageFileIds && args.imageFileIds.length > 0) {
-      await claimGatewayFiles(ctx, {
-        storageIds: args.imageFileIds,
+      const claimed = await claimGatewayFileIds(ctx, {
+        fileIds: args.imageFileIds,
         claimedByType: "catalogResource",
         claimedById: resourceId,
         actorProfileId: ctx.actor.profile._id,
@@ -68,6 +89,10 @@ export const createResource = authzMutation({
         ),
         organizationId: org._id,
       });
+      storageIds = claimed.map((file) => file.storageId);
+      await ctx.db.patch("catalogResources", resourceId, {
+        imageFileIds: storageIds,
+      });
     }
     await writeAudit(ctx, {
       organizationId: org._id,
@@ -75,7 +100,7 @@ export const createResource = authzMutation({
       action: "resource.created",
       targetType: "catalogResource",
       targetId: resourceId,
-      details: `${args.name} files=${args.imageFileIds?.length ?? 0}`,
+      details: `${args.name} files=${storageIds.length}`,
     });
     return { resourceId };
   },
@@ -134,7 +159,7 @@ export const updateResource = authzMutation({
 export const setResourceImages = authzMutation({
   args: {
     resourceId: v.id("catalogResources"),
-    imageFileIds: v.array(v.id("_storage")),
+    imageFileIds: v.array(v.id("fileRecords")),
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -143,8 +168,8 @@ export const setResourceImages = authzMutation({
     if (!resource || resource.organizationId !== org._id) {
       throw new ConvexError("Resource not found in this organization");
     }
-    await claimGatewayFiles(ctx, {
-      storageIds: args.imageFileIds,
+    const claimed = await claimGatewayFileIds(ctx, {
+      fileIds: args.imageFileIds,
       claimedByType: "catalogResource",
       claimedById: resource._id,
       actorProfileId: ctx.actor.profile._id,
@@ -152,9 +177,11 @@ export const setResourceImages = authzMutation({
         ctx.actor.profile.privileges,
         "platform.admin",
       ),
+      organizationId: org._id,
     });
+    const storageIds = claimed.map((file) => file.storageId);
     await ctx.db.patch("catalogResources", resource._id, {
-      imageFileIds: args.imageFileIds,
+      imageFileIds: storageIds,
     });
     await writeAudit(ctx, {
       organizationId: org._id,
@@ -162,10 +189,29 @@ export const setResourceImages = authzMutation({
       action: "resource.imagesUpdated",
       targetType: "catalogResource",
       targetId: resource._id,
-      details: `files=${args.imageFileIds.length}`,
+      details: `files=${storageIds.length}`,
     });
   },
 });
+
+async function orgEventTypeIds(
+  ctx: { db: QueryCtx["db"] },
+  organizationId: Id<"organizations">,
+): Promise<Array<Id<"eventTypes">>> {
+  const active = await ctx.db
+    .query("eventTypes")
+    .withIndex("by_org_status", (q) =>
+      q.eq("organizationId", organizationId).eq("status", "active"),
+    )
+    .collect();
+  const archived = await ctx.db
+    .query("eventTypes")
+    .withIndex("by_org_status", (q) =>
+      q.eq("organizationId", organizationId).eq("status", "archived"),
+    )
+    .collect();
+  return [...active, ...archived].map((row) => row._id);
+}
 
 export const deleteResource = authzMutation({
   args: { resourceId: v.id("catalogResources") },
@@ -176,13 +222,38 @@ export const deleteResource = authzMutation({
     if (!resource || resource.organizationId !== org._id) {
       throw new ConvexError("Resource not found in this organization");
     }
+    const typeIds = await orgEventTypeIds(ctx, org._id);
+    for (const eventTypeId of typeIds) {
+      const joins = await ctx.db
+        .query("eventTypeResources")
+        .withIndex("by_type", (q) => q.eq("eventTypeId", eventTypeId))
+        .collect();
+      if (joins.some((join) => join.resourceId === resource._id)) {
+        throw new ConvexError(
+          "Resource is referenced by an event type; remove the reference first.",
+        );
+      }
+    }
+    const bookingLineRows = await ctx.db
+      .query("bookingLines")
+      .withIndex("by_resource_start", (q) => q.eq("resourceId", resource._id))
+      .collect();
+    if (bookingLineRows.some((line) => line.organizationId === org._id)) {
+      throw new ConvexError(
+        "Resource is referenced by booking lines; remove those references first.",
+      );
+    }
     const future = await ctx.db
       .query("occurrences")
       .withIndex("by_org_start", (q) =>
         q.eq("organizationId", org._id).gte("startsAt", Date.now()),
       )
       .collect();
-    if (future.some((o) => o.resourceIds.includes(resource._id))) {
+    if (
+      future.some(
+        (o) => o.status !== "cancelled" && o.resourceIds.includes(resource._id),
+      )
+    ) {
       throw new ConvexError(
         "Resource is used by upcoming occurrences; cancel those first.",
       );

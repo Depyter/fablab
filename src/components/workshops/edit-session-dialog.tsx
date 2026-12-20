@@ -19,7 +19,6 @@ import {
 import { Input } from "@/components/ui/input";
 import {
   getLabDayKey,
-  getLabDayStartTimestamp,
   getLabTimeTimestamp,
   parseLabDayKey,
 } from "@/lib/lab-time";
@@ -45,9 +44,7 @@ export function EditSessionDialog({
   onOpenChange,
   session,
 }: EditSessionDialogProps) {
-  const updateAndNotify = useMutation(
-    api.workshopSessions.mutate.updateAndNotify,
-  );
+  const updateOccurrence = useMutation(api.events.occurrences.updateOccurrence);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Convert timestamps to input-friendly values (in lab timezone)
@@ -82,7 +79,6 @@ export function EditSessionDialog({
       toast.error("Invalid date");
       return;
     }
-    const dateTimestamp = getLabDayStartTimestamp(parsedDay);
     const startTimestamp = getLabTimeTimestamp(parsedDay, startTime);
     const endTimestamp = getLabTimeTimestamp(parsedDay, endTime);
 
@@ -101,18 +97,13 @@ export function EditSessionDialog({
 
     setIsSubmitting(true);
     try {
-      await updateAndNotify({
-        sessionId: session._id as Id<"workshopSessions">,
-        date: dateTimestamp,
-        startTime: startTimestamp,
-        endTime: endTimestamp,
-        maxSlots: slotsNum,
-        ...(selectedResources.length > 0
-          ? { resources: selectedResources as Array<Id<"resources">> }
-          : {}),
-        ...(selectedMaterials.length > 0
-          ? { availableMaterials: selectedMaterials as Array<Id<"materials">> }
-          : {}),
+      await updateOccurrence({
+        occurrenceId: session._id as Id<"occurrences">,
+        startsAt: startTimestamp,
+        endsAt: endTimestamp,
+        capacity: slotsNum,
+        resourceIds: selectedResources as Array<Id<"catalogResources">>,
+        materialIds: selectedMaterials as Array<Id<"catalogMaterials">>,
       });
       toast.success("Session updated!");
       onOpenChange(false);

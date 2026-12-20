@@ -45,7 +45,7 @@ export function InlineResourceSelect({
   title = "Resources",
   placeholder = "Select resources…",
 }: InlineSelectProps) {
-  const resources = useQuery(api.resource.query.getResources) ?? [];
+  const resources = useQuery(api.catalog.resources.listResources, {}) ?? [];
   const [dialogOpen, setDialogOpen] = useState(false);
   const [resourceType, setResourceType] = useState<InventoryItemType | null>(
     null,
@@ -124,7 +124,7 @@ export function InlineMaterialSelect({
   title = "Allowed Materials",
   placeholder = "Select materials…",
 }: InlineSelectProps) {
-  const materials = useQuery(api.materials.query.getMaterials) ?? [];
+  const materials = useQuery(api.catalog.materials.listMaterials, {}) ?? [];
   const [dialogOpen, setDialogOpen] = useState(false);
 
   const options = materials.map((m) => ({ label: m.name, value: m._id }));

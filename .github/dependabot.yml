@@ -17,7 +17,7 @@ updates:
           - "*"
 
   # --------------------------------------------------
-  # 2. Next.js / Application Dependencies (Bun Native)
+  # 2. Application Dependencies (Bun Native)
   # --------------------------------------------------
   - package-ecosystem: "bun" # Natively targets your bun.lock / bun.lockb
     directory: "/"
@@ -31,14 +31,13 @@ updates:
         update-types: [ "version-update:semver-major" ]
 
     # --------------------------------------------------
-    # Grouping Strategy for Next.js
+    # Grouping Strategy for TanStack Start / React
     # --------------------------------------------------
     groups:
-      # 1. Next & React Core: Group these together!
-      # Next.js App Router relies heavily on specific React versions.
-      next-and-react:
+      # 1. React Core: Group these together!
+      # TanStack Start and React Router rely on aligned React versions.
+      react-core:
         patterns:
-          - "next"
           - "react"
           - "react-dom"
           - "@types/react*"
@@ -48,7 +47,6 @@ updates:
           - "*"
         # Exclude the ones already handled by the groups above
         exclude-patterns:
-          - "next"
           - "react"
           - "react-dom"
           - "@types/react*"

@@ -1,29 +1,16 @@
-import type { Doc, Id } from "@convex/_generated/dataModel";
+import type { api } from "@convex/_generated/api";
+import type { Id } from "@convex/_generated/dataModel";
+import type { FunctionReturnType } from "convex/server";
 import * as React from "react";
 
-export interface ChatThreadSummary {
-  _id: string;
-  title: string;
-  lastMessageText?: string;
-  unreadCount?: number;
-  archived?: "Archived" | "Active";
-  projectId?: string;
-}
-
-export interface ChatRoomSummary {
-  _id?: string;
-  _creationTime?: number;
-  name?: string;
-  members?: string;
-  color?: string;
-  lastMessageText?: string;
-  lastMessageAt?: number;
-  unreadCount?: number;
-  threads?: Array<ChatThreadSummary>;
-}
+export type ChatRoomsData = FunctionReturnType<
+  typeof api.comms.chat.listConversations
+>;
+export type ChatRoomSummary = ChatRoomsData[number];
+export type ChatThreadSummary = ChatRoomSummary["threads"][number];
 
 interface ChatRoomsContextValue {
-  roomList: Array<ChatRoomSummary>;
+  roomList: ChatRoomsData;
   isPending: boolean;
 }
 
@@ -36,13 +23,10 @@ export function ChatRoomsProvider({
   isPending,
   rooms,
 }: React.PropsWithChildren<{
-  rooms: Array<Doc<"rooms">> | undefined;
+  rooms: ChatRoomsData | undefined;
   isPending: boolean;
 }>) {
-  const roomList = React.useMemo(
-    () => (rooms?.filter(Boolean) as Array<ChatRoomSummary>) ?? [],
-    [rooms],
-  );
+  const roomList = React.useMemo(() => rooms?.filter(Boolean) ?? [], [rooms]);
 
   return (
     <ChatRoomsContext.Provider value={{ roomList, isPending }}>
@@ -62,13 +46,13 @@ export function useChatRooms() {
 }
 
 export function useChatThreadTitle(
-  roomId: Id<"rooms">,
-  threadId: Id<"threads">,
+  conversationId: Id<"commsConversations">,
+  threadId: Id<"commsThreads">,
 ) {
   const { roomList } = useChatRooms();
 
   return React.useMemo(() => {
-    const room = roomList.find((entry) => entry._id === roomId);
+    const room = roomList.find((entry) => entry._id === conversationId);
     return room?.threads?.find((thread) => thread._id === threadId)?.title;
-  }, [roomId, roomList, threadId]);
+  }, [conversationId, roomList, threadId]);
 }

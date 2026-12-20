@@ -24,11 +24,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import {
-  getLabDayStartTimestamp,
-  getLabTimeTimestamp,
-  parseLabDayKey,
-} from "@/lib/lab-time";
+import { getLabTimeTimestamp, parseLabDayKey } from "@/lib/lab-time";
 
 type AddSessionDialogProps = {
   open: boolean;
@@ -41,14 +37,25 @@ export function AddSessionDialog({
   onOpenChange,
   preselectedServiceId,
 }: AddSessionDialogProps) {
-  const services = useQuery(api.services.query.getServices);
-  const createSession = useMutation(api.workshopSessions.mutate.create);
+  const eventTypes = useQuery(api.events.eventTypes.listEventTypes, {});
+  const priceBooks = useQuery(api.catalog.priceBooks.listPriceBooks, {});
+  const createOccurrence = useMutation(api.events.occurrences.createOccurrence);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const workshopServices = React.useMemo(
-    () => services?.filter((s) => s.serviceCategory.type === "WORKSHOP") ?? [],
-    [services],
-  );
+  const workshopServices = React.useMemo(() => {
+    const booksById = new Map(
+      (priceBooks ?? []).map((book) => [book._id, book]),
+    );
+    return (eventTypes ?? []).filter((eventType) => {
+      if (!eventType.priceBookId) return true;
+      const book = booksById.get(eventType.priceBookId);
+      if (!book) return false;
+      const baseItem =
+        book.items.find((item) => item.variantName === undefined) ??
+        book.items[0];
+      return !baseItem || baseItem.kind === "flat";
+    });
+  }, [eventTypes, priceBooks]);
 
   const [serviceId, setServiceId] = useState(preselectedServiceId ?? "");
   const [date, setDate] = useState("");
@@ -80,7 +87,6 @@ export function AddSessionDialog({
       toast.error("Invalid date");
       return;
     }
-    const dateTimestamp = getLabDayStartTimestamp(parsedDay);
     const startTimestamp = getLabTimeTimestamp(parsedDay, startTime);
     const endTimestamp = getLabTimeTimestamp(parsedDay, endTime);
 
@@ -91,17 +97,20 @@ export function AddSessionDialog({
 
     setIsSubmitting(true);
     try {
-      await createSession({
-        serviceId: serviceId as Id<"services">,
-        date: dateTimestamp,
-        startTime: startTimestamp,
-        endTime: endTimestamp,
-        maxSlots: parseInt(maxSlots, 10),
+      await createOccurrence({
+        eventTypeId: serviceId as Id<"eventTypes">,
+        startsAt: startTimestamp,
+        endsAt: endTimestamp,
+        capacity: parseInt(maxSlots, 10),
         ...(selectedResources.length > 0
-          ? { resources: selectedResources as Array<Id<"resources">> }
+          ? {
+              resourceIds: selectedResources as Array<Id<"catalogResources">>,
+            }
           : {}),
         ...(selectedMaterials.length > 0
-          ? { availableMaterials: selectedMaterials as Array<Id<"materials">> }
+          ? {
+              materialIds: selectedMaterials as Array<Id<"catalogMaterials">>,
+            }
           : {}),
       });
       toast.success("Session created!");
@@ -116,7 +125,7 @@ export function AddSessionDialog({
     }
   };
 
-  const servicesLoading = services === undefined;
+  const servicesLoading = eventTypes === undefined || priceBooks === undefined;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

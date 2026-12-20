@@ -78,9 +78,9 @@ describe("calendar shared domain", () => {
   });
 
   test("builds calendar view models from one transformer pipeline", () => {
-    const fabricationServiceId = "service-fab" as Id<"services">;
-    const workshopServiceId = "service-workshop" as Id<"services">;
-    const resourceId = "resource-laser" as Id<"resources">;
+    const fabricationServiceId = "service-fab" as Id<"eventTypes">;
+    const workshopServiceId = "service-workshop" as Id<"eventTypes">;
+    const resourceId = "resource-laser" as Id<"catalogResources">;
 
     const viewModels = buildBookingCalendarViewModels({
       frame: {
@@ -112,10 +112,10 @@ describe("calendar shared domain", () => {
       },
       bookings: [
         {
-          _id: "usage-fab" as Id<"resourceUsage">,
+          _id: "usage-fab",
           startTime: Date.parse("2026-05-06T01:00:00.000Z"),
           endTime: Date.parse("2026-05-06T02:00:00.000Z"),
-          projectId: "project-fab" as Id<"projects">,
+          projectId: "project-fab" as Id<"bookings">,
           projectAlias: "Fabrication Job",
           projectStatus: "approved",
           clientName: "Aera",
@@ -123,10 +123,10 @@ describe("calendar shared domain", () => {
           resourceId,
         },
         {
-          _id: "usage-workshop" as Id<"resourceUsage">,
+          _id: "usage-workshop",
           startTime: Date.parse("2026-05-06T03:00:00.000Z"),
           endTime: Date.parse("2026-05-06T04:00:00.000Z"),
-          projectId: "project-workshop" as Id<"projects">,
+          projectId: "project-workshop" as Id<"bookings">,
           projectAlias: "Workshop Slot",
           projectStatus: "approved",
           clientName: "Aera",
@@ -170,10 +170,10 @@ describe("calendar shared domain", () => {
       },
       bookings: [
         {
-          _id: "usage-pending" as Id<"resourceUsage">,
+          _id: "usage-pending",
           startTime: Date.parse("2026-05-06T01:00:00.000Z"),
           endTime: Date.parse("2026-05-06T02:00:00.000Z"),
-          projectId: "project-pending" as Id<"projects">,
+          projectId: "project-pending" as Id<"bookings">,
           projectAlias: "Pending Review",
           projectStatus: "pending",
           clientName: "Aera",
@@ -213,7 +213,7 @@ describe("calendar shared domain", () => {
         {
           id: "usage-1",
           machineId: "service-workshop",
-          projectId: "project-1" as Id<"projects">,
+          projectId: "project-1" as Id<"bookings">,
           projectAlias: "Workshop Slot",
           projectStatus: "approved",
           clientName: "Aera",
@@ -228,7 +228,7 @@ describe("calendar shared domain", () => {
         {
           id: "usage-2",
           machineId: "service-workshop",
-          projectId: "project-2" as Id<"projects">,
+          projectId: "project-2" as Id<"bookings">,
           projectAlias: "Workshop Slot",
           projectStatus: "pending",
           clientName: "Bea",

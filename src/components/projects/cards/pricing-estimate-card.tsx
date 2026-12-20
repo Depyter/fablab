@@ -80,7 +80,7 @@ interface AssignedMaker {
 }
 
 interface PricingEstimateCardProps {
-  projectId: Id<"projects">;
+  projectId: Id<"bookings">;
   material: string;
   totalInvoice?: TotalInvoice;
   pricingSnapshot?: PricingSnapshot;
@@ -99,8 +99,8 @@ const NO_MAKER_VALUE = "__no_maker__";
 export function PricingEstimateCard({
   projectId,
   material,
-  totalInvoice,
-  pricingSnapshot,
+  totalInvoice: totalInvoiceCents,
+  pricingSnapshot: pricingSnapshotCents,
   service,
   serviceType,
   projectPricing = "Default",
@@ -110,26 +110,47 @@ export function PricingEstimateCard({
   headlineBookingEndTime,
   readOnly = false,
 }: PricingEstimateCardProps) {
-  const updateProject = useMutation(api.projects.mutate.updateProject);
-  const createUsage = useMutation(api.projects.mutate.createUsage);
-  const updateUsage = useMutation(api.projects.mutate.updateUsage);
-  const updateUsagePricing = useMutation(
-    api.projects.mutate.updateUsagePricing,
+  const updateBookingStatus = useMutation(
+    api.bookings.bookings.updateBookingStatus,
   );
-  const updateProjectSchedule = useMutation(
-    api.projects.mutate.updateProjectSchedule,
+  const addBookingLine = useMutation(api.bookings.lines.addBookingLine);
+  const updateBookingLine = useMutation(api.bookings.lines.updateBookingLine);
+  const updateBookingLinePricing = useMutation(
+    api.bookings.lines.updateBookingLinePricing,
   );
-  const deleteUsage = useMutation(api.projects.mutate.deleteUsage);
+  const deleteBookingLine = useMutation(api.bookings.lines.deleteBookingLine);
 
-  const makers = useQuery(api.users.getMakers, readOnly ? "skip" : {});
+  const makers = useQuery(
+    api.identity.memberships.listAssignableStaff,
+    readOnly ? "skip" : {},
+  );
   const resources = useQuery(
-    api.resource.query.getResources,
+    api.catalog.resources.listResources,
     readOnly ? "skip" : {},
   );
   const materials = useQuery(
-    api.materials.query.getMaterials,
+    api.catalog.materials.listMaterials,
     readOnly ? "skip" : {},
   );
+
+  const totalInvoice = totalInvoiceCents
+    ? {
+        subtotal: totalInvoiceCents.subtotal / 100,
+        tax: totalInvoiceCents.tax / 100,
+        total: totalInvoiceCents.total / 100,
+      }
+    : undefined;
+  const pricingSnapshot = pricingSnapshotCents
+    ? {
+        setupFee: pricingSnapshotCents.setupFee / 100,
+        timeCost: pricingSnapshotCents.timeCost / 100,
+        materialCost: pricingSnapshotCents.materialCost / 100,
+        total: pricingSnapshotCents.total / 100,
+        duration: pricingSnapshotCents.duration,
+        rate: pricingSnapshotCents.rate / 100,
+        unitName: pricingSnapshotCents.unitName,
+      }
+    : undefined;
 
   const servicePricing = useMemo<ServicePricing | undefined>(() => {
     if (!service) {
@@ -139,15 +160,22 @@ export function PricingEstimateCard({
     return service.serviceCategory.type === "WORKSHOP"
       ? {
           type: "WORKSHOP",
-          amount: service.serviceCategory.amount,
-          variants: service.serviceCategory.variants,
+          amount: service.serviceCategory.amount / 100,
+          variants: service.serviceCategory.variants?.map((variant) => ({
+            name: variant.name,
+            amount: variant.amount / 100,
+          })),
         }
       : {
           type: "FABRICATION",
-          setupFee: service.serviceCategory.setupFee,
+          setupFee: service.serviceCategory.setupFee / 100,
           unitName: service.serviceCategory.unitName,
-          timeRate: service.serviceCategory.timeRate,
-          variants: service.serviceCategory.variants,
+          timeRate: service.serviceCategory.timeRate / 100,
+          variants: service.serviceCategory.variants?.map((variant) => ({
+            name: variant.name,
+            setupFee: variant.setupFee / 100,
+            timeRate: variant.timeRate / 100,
+          })),
         };
   }, [service]);
 
@@ -159,7 +187,25 @@ export function PricingEstimateCard({
     });
   }, [projectPricing, servicePricing, serviceType]);
 
-  const orderedUsages = sortUsages(resourceUsages ?? []);
+  const orderedUsages = sortUsages(
+    (resourceUsages ?? []).map((usage) => ({
+      ...usage,
+      snapshot: {
+        ...usage.snapshot,
+        costAtTime: usage.snapshot.costAtTime / 100,
+      },
+      pricingSnapshot: usage.pricingSnapshot
+        ? {
+            ...usage.pricingSnapshot,
+            rate: usage.pricingSnapshot.rate / 100,
+            timeCost: usage.pricingSnapshot.timeCost / 100,
+            materialCost: usage.pricingSnapshot.materialCost / 100,
+            setupFeePortion: usage.pricingSnapshot.setupFeePortion / 100,
+            subtotal: usage.pricingSnapshot.subtotal / 100,
+          }
+        : undefined,
+    })),
+  );
   const isBuyFromLab = material === ProjectMaterial.BUY_FROM_LAB;
   const pricingType = servicePricing?.type ?? "WORKSHOP";
   const persistedUnitName = pricingSnapshot?.unitName ?? derived.unitName;
@@ -196,7 +242,13 @@ export function PricingEstimateCard({
         .filter(
           (materialDoc): materialDoc is NonNullable<typeof materialDoc> =>
             !!materialDoc,
-        ),
+        )
+        .map((materialDoc) => ({
+          _id: materialDoc._id,
+          name: materialDoc.name,
+          unit: materialDoc.unit,
+          pricePerUnit: (materialDoc.unitPriceCents ?? 0) / 100,
+        })),
     [editableMaterialIds, materials],
   );
   const editableMaterialLookup = useMemo(
@@ -204,7 +256,7 @@ export function PricingEstimateCard({
       new Map<string, RequestedMaterial>(
         editableMaterialDocs.map((materialDoc) => [
           materialDoc._id,
-          materialDoc as RequestedMaterial,
+          materialDoc,
         ]),
       ),
     [editableMaterialDocs],
@@ -400,8 +452,8 @@ export function PricingEstimateCard({
       }
 
       if (makerChanged) {
-        await updateProject({
-          projectId,
+        await updateBookingStatus({
+          bookingId: projectId,
           makerId: selectedMakerId
             ? (selectedMakerId as Id<"userProfile">)
             : null,
@@ -412,16 +464,16 @@ export function PricingEstimateCard({
 
       for (const usage of orderedUsages) {
         if (!retainedUsageIds.has(usage._id)) {
-          await deleteUsage({
-            projectId,
-            usageId: usage._id as Id<"resourceUsage">,
+          await deleteBookingLine({
+            bookingId: projectId,
+            lineId: usage._id as Id<"bookingLines">,
           });
         }
       }
 
       const syncedDrafts: Array<
         UsageDraft & {
-          usageId: Id<"resourceUsage">;
+          usageId: Id<"bookingLines">;
         }
       > = [];
 
@@ -435,16 +487,16 @@ export function PricingEstimateCard({
         }
 
         if (!draft.usageId) {
-          const { usageId } = await createUsage({
-            projectId,
-            startTime: booking.startTime,
-            endTime: booking.endTime,
+          const { lineId } = await addBookingLine({
+            bookingId: projectId,
+            startsAt: booking.startTime,
+            endsAt: booking.endTime,
             resourceId: booking.resourceId ?? undefined,
             allowPastBooking,
           });
           syncedDrafts.push({
             ...draft,
-            usageId,
+            usageId: lineId,
           });
           continue;
         }
@@ -461,11 +513,11 @@ export function PricingEstimateCard({
             "") !== (draft.resourceId || "");
 
         if (scheduleChanged || resourceChanged) {
-          await updateUsage({
-            projectId,
-            usageId: draft.usageId as Id<"resourceUsage">,
-            startTime: booking.startTime,
-            endTime: booking.endTime,
+          await updateBookingLine({
+            bookingId: projectId,
+            lineId: draft.usageId as Id<"bookingLines">,
+            startsAt: booking.startTime,
+            endsAt: booking.endTime,
             resourceId: booking.resourceId,
             allowPastBooking,
           });
@@ -473,7 +525,7 @@ export function PricingEstimateCard({
 
         syncedDrafts.push({
           ...draft,
-          usageId: draft.usageId as Id<"resourceUsage">,
+          usageId: draft.usageId as Id<"bookingLines">,
         });
       }
 
@@ -499,29 +551,21 @@ export function PricingEstimateCard({
           continue;
         }
 
-        await updateUsagePricing({
-          projectId,
-          usageId: draft.usageId,
-          duration: preview.duration,
-          rate: draft.rate,
-          timeCost: preview.timeCost,
-          materialCost: preview.materialCost,
-          setupFeePortion: draft.setupFeePortion,
+        const syncedMaterials = buildSyncMaterials(draft, isBuyFromLab);
+        await updateBookingLinePricing({
+          bookingId: projectId,
+          lineId: draft.usageId as Id<"bookingLines">,
+          setupFeeCents: Math.round(draft.setupFeePortion * 100),
+          rateCents: Math.round(draft.rate * 100),
           unitName: draft.unitName,
-          materialsUsed: buildSyncMaterials(draft, isBuyFromLab),
-        });
-      }
-
-      if (
-        usageDrafts.length === 0 &&
-        headlineBookingStartTime != null &&
-        headlineBookingEndTime != null
-      ) {
-        await updateProjectSchedule({
-          projectId,
-          startTime: headlineBookingStartTime,
-          endTime: headlineBookingEndTime,
-          allowPastBooking,
+          ...(syncedMaterials
+            ? {
+                materialsUsed: syncedMaterials.map((material) => ({
+                  materialId: material.materialId,
+                  quantityMilli: Math.round(material.amountUsed * 1000),
+                })),
+              }
+            : {}),
         });
       }
 

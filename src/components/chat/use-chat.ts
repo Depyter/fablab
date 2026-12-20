@@ -16,13 +16,13 @@ import { getRateLimitErrorMessage } from "@/lib/rate-limit";
 import type { PendingAttachment } from "./types";
 
 interface UseChatOptions {
-  roomId: Id<"rooms">;
-  threadId: Id<"threads">;
+  conversationId: Id<"commsConversations">;
+  threadId: Id<"commsThreads">;
 }
 
 const MESSAGE_PAGE_SIZE = 50;
 
-export function useChat({ roomId, threadId }: UseChatOptions) {
+export function useChat({ conversationId, threadId }: UseChatOptions) {
   const posthog = usePostHog();
   const [input, setInput] = useState("");
   const [pendingAttachments, setPendingAttachments] = useState<
@@ -53,13 +53,13 @@ export function useChat({ roomId, threadId }: UseChatOptions) {
     status,
     loadMore,
   } = usePaginatedQuery(
-    api.chat.query.getRoomMessages,
-    { room: roomId, threadId },
+    api.comms.chat.getMessagesPaginated,
+    { conversationId, threadId },
     { initialNumItems: MESSAGE_PAGE_SIZE },
   );
 
-  const sendMessageMutation = useMutation(api.chat.mutate.sendMessage);
-  const markReadMutation = useMutation(api.chat.mutate.markThreadRead);
+  const sendMessageMutation = useMutation(api.comms.chat.sendMessage);
+  const markReadMutation = useMutation(api.comms.chat.markThreadRead);
   const newestMessageId = messages[0]?._id;
 
   const loadOlderMessages = useCallback(() => {
@@ -169,17 +169,17 @@ export function useChat({ roomId, threadId }: UseChatOptions) {
     setFileUploadKey((k) => k + 1);
 
     try {
+      const attachmentFileIds = attachments.flatMap((a) =>
+        a.fileId ? [a.fileId as Id<"fileRecords">] : [],
+      );
       await sendMessageMutation({
-        content: content.trim() || "",
-        files:
-          attachments.length > 0
-            ? (attachments.map((a) => a.storageId) as Array<Id<"_storage">>)
-            : undefined,
-        room: roomId,
+        conversationId,
         threadId,
+        content: content.trim(),
+        ...(attachmentFileIds.length > 0 ? { attachmentFileIds } : {}),
       });
       posthog.capture("chat_message_sent", {
-        room_id: roomId,
+        room_id: conversationId,
         thread_id: threadId,
         has_attachments: attachments.length > 0,
         attachment_count: attachments.length,
@@ -218,12 +218,19 @@ export function useChat({ roomId, threadId }: UseChatOptions) {
 
   const handleFilesChange = (files: Array<UploadedFile>) => {
     setPendingAttachments(
-      files.map((f) => ({
-        storageId: f.storageId,
-        fileName: f.fileName,
-        fileType: f.fileType,
-        previewUrl: f.url ?? "",
-      })),
+      files.flatMap((f) =>
+        f.fileId
+          ? [
+              {
+                fileId: f.fileId,
+                storageId: f.storageId,
+                fileName: f.fileName,
+                fileType: f.fileType,
+                previewUrl: f.url ?? "",
+              },
+            ]
+          : [],
+      ),
     );
   };
 
@@ -244,7 +251,8 @@ export function useChat({ roomId, threadId }: UseChatOptions) {
     const remaining = pendingAttachments.filter((_, i) => i !== index);
     const remainingAsUploadedFiles: Array<UploadedFile> = remaining.map(
       (a) => ({
-        storageId: a.storageId,
+        fileId: a.fileId,
+        storageId: a.storageId ?? a.fileId,
         fileName: a.fileName,
         fileType: a.fileType,
         fileSize: 0,

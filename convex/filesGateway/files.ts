@@ -1,7 +1,5 @@
 // Phase 2 files gateway: single policy-gated path for upload tracking,
 // moderation (fail-closed), claiming, URL access, and grace-period purge.
-// Supersedes the legacy convex/files.ts model (orphaned files purged hourly
-// regardless of age, un-awaited/unchecked claims, direct storage URLs).
 import { ConvexError, v } from "convex/values";
 import OpenAI from "openai";
 import { aggregateModerationResults, sniffMimeType } from "../../shared/media";
@@ -22,6 +20,7 @@ import {
 } from "../constants";
 import { writeAudit } from "../lib/audit";
 import { type Actor, authzMutation, authzQuery } from "../lib/authz";
+import { isFileEligible, moderationBypassEnabled } from "./moderationPolicy";
 
 const GATEWAY_PURGE_GRACE_MS = 24 * 3600_000;
 
@@ -55,7 +54,6 @@ async function blobClaimedElsewhere(
 }
 
 export const generateUploadUrl = authzMutation({
-  rateLimit: "uploadFiles",
   args: {},
   handler: async (ctx) => {
     return ctx.storage.generateUploadUrl();
@@ -63,6 +61,7 @@ export const generateUploadUrl = authzMutation({
 });
 
 export const trackUpload = authzMutation({
+  rateLimit: "uploadFiles",
   args: {
     originalName: v.string(),
     upload: v.id("_storage"),
@@ -81,7 +80,13 @@ export const trackUpload = authzMutation({
       const ownPending = existingRecords.find(
         (r) => r.uploadedBy === ctx.actor.profile._id && r.status === "pending",
       );
-      if (ownPending) return { fileId: ownPending._id, deduplicated: true };
+      if (ownPending) {
+        return {
+          fileId: ownPending._id,
+          storageId: args.upload,
+          deduplicated: true,
+        };
+      }
       throw new ConvexError("This uploaded file is already tracked");
     }
 
@@ -137,7 +142,7 @@ export const trackUpload = authzMutation({
         moderationStatus: "skipped",
       });
     }
-    return { fileId };
+    return { fileId, storageId: args.upload };
   },
 });
 
@@ -156,10 +161,7 @@ export const getFileUrl = authzQuery({
         "This file was removed for violating content policies.",
       );
     }
-    if (
-      record.moderationStatus === "pending" ||
-      record.moderationStatus === "skipped"
-    ) {
+    if (!isFileEligible(record)) {
       throw new ConvexError(
         "File is not available yet (moderation incomplete).",
       );
@@ -177,11 +179,13 @@ export const getFileStatuses = authzQuery({
       if (!record || !canAccessRecord(ctx.actor, record)) continue;
       out.push({
         fileId: record._id,
+        storageId: record.storageId,
         status: record.status,
         moderationStatus: record.moderationStatus,
         moderationCategories: record.moderationCategories ?? null,
         moderatedAt: record.moderatedAt ?? null,
         fileName: record.originalName,
+        eligible: isFileEligible(record),
       });
     }
     return out;
@@ -229,7 +233,7 @@ export async function claimGatewayFiles(
     if (record.moderationStatus === "pending") {
       throw new ConvexError("File is still being moderated.");
     }
-    if (record.moderationStatus === "skipped") {
+    if (record.moderationStatus === "skipped" && !moderationBypassEnabled()) {
       throw new ConvexError(
         "File moderation was skipped (no moderation key configured); refusing to claim.",
       );

@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/select";
 import {
   getLabDayKey,
+  getLabDayStartTimestamp,
   getLabTimeBlock,
   getLabTimeRangeTimestamps,
 } from "@/lib/lab-time";
@@ -44,7 +45,7 @@ export interface ResourceUsage {
   _id: string;
   startTime: number;
   endTime: number;
-  resource?: string;
+  resource?: string | null;
   snapshot: {
     costAtTime: number;
     unit: string;
@@ -99,7 +100,7 @@ export interface ServiceCategoryWorkshop {
 export interface ServiceCategoryFabrication {
   type: "FABRICATION";
   availableDays?: Array<number>;
-  materials?: Array<Id<"materials">>;
+  materials?: Array<Id<"catalogMaterials">>;
   setupFee: number;
   unitName: string;
   timeRate: number;
@@ -111,8 +112,8 @@ export interface ServiceCategoryFabrication {
 }
 
 export interface PricingService {
-  _id: Id<"services">;
-  resources?: Array<Id<"resources">>;
+  _id: Id<"eventTypes">;
+  resources?: Array<Id<"catalogResources">>;
   serviceCategory: ServiceCategoryWorkshop | ServiceCategoryFabrication;
   name?: string;
 }
@@ -354,21 +355,22 @@ function UsageScheduleEditor({
 }: UsageScheduleEditorProps) {
   const dateValue = parseDraftDate(draft.date);
 
-  const workshopSessions = useQuery(
-    api.workshopSessions.query.listByService,
-    service.serviceCategory.type === "WORKSHOP"
-      ? { serviceId: service._id }
-      : "skip",
+  const workshopOccurrences = useQuery(
+    api.events.occurrences.listUpcomingOccurrences,
+    service.serviceCategory.type === "WORKSHOP" ? { limit: 200 } : "skip",
   );
 
   const bookedSlots = useQuery(
-    api.services.query.getBookedTimeSlots,
+    api.bookings.availability.getBookedTimeSlots,
     service.serviceCategory.type === "FABRICATION" && dateValue
       ? {
-          serviceId: service._id,
+          eventTypeId: service._id,
           date: dateValue.getTime(),
           resourceId: draft.resourceId
-            ? (draft.resourceId as Id<"resources">)
+            ? (draft.resourceId as Id<"catalogResources">)
+            : undefined,
+          excludeLineId: draft.usageId
+            ? (draft.usageId as Id<"bookingLines">)
             : undefined,
         }
       : "skip",
@@ -384,23 +386,30 @@ function UsageScheduleEditor({
   ];
 
   const groupedSchedules = useMemo((): Array<WorkshopSchedule> => {
-    if (!workshopSessions) return [];
+    if (!workshopOccurrences) return [];
     const dateMap = new Map<number, WorkshopSchedule>();
-    for (const session of workshopSessions) {
-      let entry = dateMap.get(session.date);
+    for (const occurrence of workshopOccurrences) {
+      if (
+        occurrence.eventTypeId !== service._id ||
+        occurrence.status !== "scheduled"
+      ) {
+        continue;
+      }
+      const date = getLabDayStartTimestamp(occurrence.startsAt);
+      let entry = dateMap.get(date);
       if (!entry) {
-        entry = { date: session.date, timeSlots: [] };
-        dateMap.set(session.date, entry);
+        entry = { date, timeSlots: [] };
+        dateMap.set(date, entry);
       }
       entry.timeSlots.push({
-        startTime: session.startTime,
-        endTime: session.endTime,
-        maxSlots: session.maxSlots,
-        usedUpSlots: session.usedUpSlots,
+        startTime: occurrence.startsAt,
+        endTime: occurrence.endsAt,
+        maxSlots: occurrence.capacity,
+        usedUpSlots: occurrence.registeredCount,
       });
     }
-    return Array.from(dateMap.values());
-  }, [workshopSessions]);
+    return Array.from(dateMap.values()).sort((a, b) => a.date - b.date);
+  }, [workshopOccurrences, service._id]);
 
   if (service.serviceCategory.type === "WORKSHOP") {
     return (

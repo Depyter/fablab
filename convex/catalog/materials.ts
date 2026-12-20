@@ -4,8 +4,11 @@ import { ConvexError, v } from "convex/values";
 import { applyStockMovement, deriveStockStatus } from "../../shared/ledger";
 import { hasPlatformPrivilege } from "../../shared/policy";
 import type { Doc, Id } from "../_generated/dataModel";
-import { internalMutation } from "../_generated/server";
-import { claimGatewayFiles } from "../filesGateway/files";
+import { internalMutation, type QueryCtx } from "../_generated/server";
+import {
+  claimGatewayFileIds,
+  resolveFileRefForStorageId,
+} from "../filesGateway/claims";
 import { writeAudit } from "../lib/audit";
 import {
   authzMutation,
@@ -14,10 +17,16 @@ import {
   requirePolicy,
 } from "../lib/authz";
 
+interface MaterialImageDto {
+  fileId: Id<"fileRecords">;
+  storageId: Id<"_storage">;
+  url: string;
+}
+
 function toDto(
   material: Doc<"catalogMaterials">,
   viewerIsStaff: boolean,
-  imageUrl: string | null,
+  image: MaterialImageDto | null,
 ) {
   const status = deriveStockStatus(
     material.currentStockMilli,
@@ -31,7 +40,8 @@ function toDto(
     status,
     unitPriceCents: material.unitPriceCents ?? null,
     color: material.color ?? null,
-    imageUrl,
+    imageUrl: image?.url ?? null,
+    image,
   };
   return viewerIsStaff
     ? {
@@ -41,6 +51,20 @@ function toDto(
         costPerUnitCents: material.costPerUnitCents ?? null,
       }
     : base;
+}
+
+async function resolveMaterialImage(
+  ctx: Pick<QueryCtx, "db" | "storage">,
+  material: Doc<"catalogMaterials">,
+): Promise<MaterialImageDto | null> {
+  if (!material.imageFileId) return null;
+  const ref = await resolveFileRefForStorageId(ctx, material.imageFileId);
+  if (!ref || ref.url === null) return null;
+  return {
+    fileId: ref.fileId,
+    storageId: ref.storageId,
+    url: ref.url,
+  };
 }
 
 function isStaffTier(role: string | null): boolean {
@@ -76,7 +100,7 @@ export const createMaterial = authzMutation({
     unitPriceCents: v.optional(v.number()),
     costPerUnitCents: v.optional(v.number()),
     color: v.optional(v.string()),
-    imageFileId: v.optional(v.id("_storage")),
+    imageFileId: v.optional(v.id("fileRecords")),
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -100,7 +124,6 @@ export const createMaterial = authzMutation({
       unitPriceCents: args.unitPriceCents,
       costPerUnitCents: args.costPerUnitCents,
       color: args.color,
-      imageFileId: args.imageFileId,
     });
     await ctx.db.insert("stockMovements", {
       organizationId: org._id,
@@ -110,8 +133,8 @@ export const createMaterial = authzMutation({
       actorProfileId: ctx.actor.profile._id,
     });
     if (args.imageFileId) {
-      await claimGatewayFiles(ctx, {
-        storageIds: [args.imageFileId],
+      const claimed = await claimGatewayFileIds(ctx, {
+        fileIds: [args.imageFileId],
         claimedByType: "catalogMaterial",
         claimedById: materialId,
         actorProfileId: ctx.actor.profile._id,
@@ -121,6 +144,12 @@ export const createMaterial = authzMutation({
         ),
         organizationId: org._id,
       });
+      const storageId = claimed[0]?.storageId;
+      if (storageId) {
+        await ctx.db.patch("catalogMaterials", materialId, {
+          imageFileId: storageId,
+        });
+      }
     }
     await writeAudit(ctx, {
       organizationId: org._id,
@@ -144,6 +173,7 @@ export const updateMaterial = authzMutation({
     unitPriceCents: v.optional(v.number()),
     costPerUnitCents: v.optional(v.number()),
     color: v.optional(v.string()),
+    imageFileId: v.optional(v.id("fileRecords")),
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -165,6 +195,21 @@ export const updateMaterial = authzMutation({
       patch.costPerUnitCents = args.costPerUnitCents;
     }
     if (args.color !== undefined) patch.color = args.color;
+    if (args.imageFileId !== undefined) {
+      const claimed = await claimGatewayFileIds(ctx, {
+        fileIds: [args.imageFileId],
+        claimedByType: "catalogMaterial",
+        claimedById: material._id,
+        actorProfileId: ctx.actor.profile._id,
+        actorIsPlatformAdmin: hasPlatformPrivilege(
+          ctx.actor.profile.privileges,
+          "platform.admin",
+        ),
+        organizationId: org._id,
+      });
+      const storageId = claimed[0]?.storageId;
+      if (storageId) patch.imageFileId = storageId;
+    }
     if (Object.keys(patch).length === 0) return;
     await ctx.db.patch("catalogMaterials", material._id, patch);
     await writeAudit(ctx, {
@@ -269,17 +314,42 @@ function assertNonNegativeInt(value: number | undefined, field: string): void {
   }
 }
 
+async function orgEventTypeIds(
+  ctx: { db: QueryCtx["db"] },
+  organizationId: Id<"organizations">,
+): Promise<Array<Id<"eventTypes">>> {
+  const active = await ctx.db
+    .query("eventTypes")
+    .withIndex("by_org_status", (q) =>
+      q.eq("organizationId", organizationId).eq("status", "active"),
+    )
+    .collect();
+  const archived = await ctx.db
+    .query("eventTypes")
+    .withIndex("by_org_status", (q) =>
+      q.eq("organizationId", organizationId).eq("status", "archived"),
+    )
+    .collect();
+  return [...active, ...archived].map((row) => row._id);
+}
+
 export const deleteMaterial = authzMutation({
   args: { materialId: v.id("catalogMaterials") },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "catalog.manage");
     const material = await loadMaterial(ctx, args.materialId, org._id);
-    const joins = await ctx.db.query("eventTypeMaterials").collect();
-    if (joins.some((j) => j.materialId === material._id)) {
-      throw new ConvexError(
-        "Material is referenced by an event type; remove the reference first.",
-      );
+    const typeIds = await orgEventTypeIds(ctx, org._id);
+    for (const eventTypeId of typeIds) {
+      const joins = await ctx.db
+        .query("eventTypeMaterials")
+        .withIndex("by_type", (q) => q.eq("eventTypeId", eventTypeId))
+        .collect();
+      if (joins.some((join) => join.materialId === material._id)) {
+        throw new ConvexError(
+          "Material is referenced by an event type; remove the reference first.",
+        );
+      }
     }
     const future = await ctx.db
       .query("occurrences")
@@ -289,11 +359,22 @@ export const deleteMaterial = authzMutation({
       .collect();
     if (
       future.some(
-        (o) => o.status === "scheduled" && o.materialIds.includes(material._id),
+        (o) => o.status !== "cancelled" && o.materialIds.includes(material._id),
       )
     ) {
       throw new ConvexError(
         "Material is used by upcoming occurrences; cancel those first.",
+      );
+    }
+    const materialRows = await ctx.db.query("bookingMaterials").collect();
+    if (
+      materialRows.some(
+        (row) =>
+          row.organizationId === org._id && row.materialId === material._id,
+      )
+    ) {
+      throw new ConvexError(
+        "Material is referenced by booking materials; remove those references first.",
       );
     }
     await ctx.db.delete("catalogMaterials", material._id);
@@ -319,10 +400,8 @@ export const listMaterials = authzQuery({
       .collect();
     const out = [];
     for (const r of rows) {
-      const imageUrl = r.imageFileId
-        ? await ctx.storage.getUrl(r.imageFileId)
-        : null;
-      out.push(toDto(r, staff, imageUrl));
+      const image = await resolveMaterialImage(ctx, r);
+      out.push(toDto(r, staff, image));
     }
     return out;
   },
@@ -334,10 +413,8 @@ export const getMaterial = authzQuery({
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
     const material = await loadMaterial(ctx, args.materialId, org._id);
-    const imageUrl = material.imageFileId
-      ? await ctx.storage.getUrl(material.imageFileId)
-      : null;
-    return toDto(material, isStaffTier(ctx.actor.orgRole), imageUrl);
+    const image = await resolveMaterialImage(ctx, material);
+    return toDto(material, isStaffTier(ctx.actor.orgRole), image);
   },
 });
 

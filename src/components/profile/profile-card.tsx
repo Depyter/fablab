@@ -1,6 +1,6 @@
 import { api } from "@convex/_generated/api";
 import type { Id } from "@convex/_generated/dataModel";
-import { useMutation } from "convex/react";
+import { useConvex, useMutation } from "convex/react";
 import { ConvexError } from "convex/values";
 import { Camera, Loader2, User } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -130,9 +130,11 @@ function UserProfileForm({
   onOpenChange: (open: boolean) => void;
   variant: UserProfilePanelVariant;
 }) {
-  const updateProfile = useMutation(api.users.updateProfile);
-  const generateUploadUrl = useMutation(api.files.generateUploadUrl);
-  const trackUpload = useMutation(api.files.trackUpload);
+  const { filesGateway } = api;
+  const convex = useConvex();
+  const updateProfile = useMutation(api.identity.profiles.updateMyProfile);
+  const generateUploadUrl = useMutation(filesGateway.files.generateUploadUrl);
+  const trackUpload = useMutation(filesGateway.files.trackUpload);
 
   const [name, setName] = useState(profile.name);
   const [pendingFile, setPendingFile] = useState<File | null>(null);
@@ -172,10 +174,10 @@ function UserProfileForm({
 
     setIsSaving(true);
     try {
-      let storageId: string | undefined;
+      let profilePicFileId: Id<"fileRecords"> | undefined;
 
       if (pendingFile) {
-        const uploadUrl = await generateUploadUrl();
+        const uploadUrl = await generateUploadUrl({});
         const result = await fetch(uploadUrl, {
           method: "POST",
           headers: { "Content-Type": pendingFile.type },
@@ -185,17 +187,39 @@ function UserProfileForm({
         const { storageId: sid } = (await result.json()) as {
           storageId: Id<"_storage">;
         };
-        await trackUpload({
+        const tracked = await trackUpload({
           originalName: pendingFile.name,
           type: pendingFile.type,
           upload: sid,
         });
-        storageId = sid;
+        profilePicFileId = tracked.fileId;
+        for (let attempt = 0; attempt < 10; attempt++) {
+          const statuses = await convex.query(
+            filesGateway.files.getFileStatuses,
+            {
+              fileIds: [tracked.fileId],
+            },
+          );
+          const status = statuses.find(
+            (entry) => entry.fileId === tracked.fileId,
+          );
+          if (!status) break;
+          if (
+            status.status === "flagged" ||
+            status.moderationStatus === "flagged"
+          ) {
+            throw new Error(
+              "Profile photo was removed for violating content policies.",
+            );
+          }
+          if (status.eligible) break;
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
       }
 
       await updateProfile({
         name: name.trim(),
-        ...(storageId ? { profilePic: storageId as Id<"_storage"> } : {}),
+        ...(profilePicFileId ? { profilePicFileId } : {}),
       });
 
       toast.success("Profile updated");

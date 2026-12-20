@@ -4,7 +4,12 @@
 import { ConvexError, v } from "convex/values";
 import { type FieldDef, validateForm } from "../../shared/forms";
 import { slugifyGeneric } from "../../shared/platformConfig";
+import { hasPlatformPrivilege } from "../../shared/policy";
 import type { Doc, Id } from "../_generated/dataModel";
+import {
+  claimGatewayFileIds,
+  resolveFileRefsForStorageIds,
+} from "../filesGateway/claims";
 import { writeAudit } from "../lib/audit";
 import {
   authzMutation,
@@ -12,7 +17,7 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../lib/authz";
-import { cancelNotificationsForAggregate } from "../notify/queue";
+import { cancelOccurrenceRecord } from "./occurrences";
 import { recountAndPromote } from "./registrations";
 
 export const formFieldArg = v.object({
@@ -56,6 +61,59 @@ const MAX_EVENT_TAGS = 20;
 const registrationModeArg = v.optional(
   v.union(v.literal("open"), v.literal("approval")),
 );
+
+const availabilityArg = v.optional(
+  v.union(v.literal("available"), v.literal("unavailable")),
+);
+
+function normalizeAvailableDays(days: number[]): number[] {
+  const seen = new Set<number>();
+  for (const day of days) {
+    if (!Number.isInteger(day) || day < 0 || day > 6) {
+      throw new ConvexError(`availableDays values must be 0..6, got ${day}`);
+    }
+    if (seen.has(day)) {
+      throw new ConvexError("availableDays has duplicates");
+    }
+    seen.add(day);
+  }
+  return days;
+}
+
+function compareStrings(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function resolvedFileDtos(
+  refs: Array<{
+    fileId: Id<"fileRecords">;
+    storageId: Id<"_storage">;
+    url: string | null;
+    originalName: string;
+    mimeType: string;
+  }>,
+) {
+  const out: Array<{
+    fileId: Id<"fileRecords">;
+    storageId: Id<"_storage">;
+    url: string;
+    originalName: string;
+    mimeType: string;
+  }> = [];
+  for (const ref of refs) {
+    if (ref.url === null) continue;
+    out.push({
+      fileId: ref.fileId,
+      storageId: ref.storageId,
+      url: ref.url,
+      originalName: ref.originalName,
+      mimeType: ref.mimeType,
+    });
+  }
+  return out;
+}
 
 function normalizeCategory(category: string): string | undefined {
   const trimmed = category.trim();
@@ -200,6 +258,12 @@ export const createEventType = authzMutation({
     tags: v.optional(v.array(v.string())),
     registrationMode: registrationModeArg,
     formFields: v.optional(v.array(formFieldArg)),
+    requirements: v.optional(v.array(v.string())),
+    fileTypes: v.optional(v.array(v.string())),
+    availableDays: v.optional(v.array(v.number())),
+    availability: availabilityArg,
+    imageFileIds: v.optional(v.array(v.id("fileRecords"))),
+    sampleFileIds: v.optional(v.array(v.id("fileRecords"))),
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -210,6 +274,10 @@ export const createEventType = authzMutation({
         ? normalizeCategory(args.category)
         : undefined;
     const tags = args.tags !== undefined ? normalizeTags(args.tags) : undefined;
+    const availableDays =
+      args.availableDays !== undefined
+        ? normalizeAvailableDays(args.availableDays)
+        : undefined;
     if (
       !Number.isSafeInteger(args.durationMinutes) ||
       args.durationMinutes < 1
@@ -267,7 +335,47 @@ export const createEventType = authzMutation({
       registrationMode: args.registrationMode,
       status: "active",
       formFields: args.formFields,
+      requirements: args.requirements,
+      fileTypes: args.fileTypes,
+      availableDays,
+      availability: args.availability ?? "available",
     });
+    const actorIsPlatformAdmin = hasPlatformPrivilege(
+      ctx.actor.profile.privileges,
+      "platform.admin",
+    );
+    if (args.imageFileIds !== undefined) {
+      const claimed =
+        args.imageFileIds.length > 0
+          ? await claimGatewayFileIds(ctx, {
+              fileIds: args.imageFileIds,
+              claimedByType: "eventType",
+              claimedById: eventTypeId,
+              actorProfileId: ctx.actor.profile._id,
+              actorIsPlatformAdmin,
+              organizationId: org._id,
+            })
+          : [];
+      await ctx.db.patch("eventTypes", eventTypeId, {
+        imagesStorageIds: claimed.map((file) => file.storageId),
+      });
+    }
+    if (args.sampleFileIds !== undefined) {
+      const claimed =
+        args.sampleFileIds.length > 0
+          ? await claimGatewayFileIds(ctx, {
+              fileIds: args.sampleFileIds,
+              claimedByType: "eventType",
+              claimedById: eventTypeId,
+              actorProfileId: ctx.actor.profile._id,
+              actorIsPlatformAdmin,
+              organizationId: org._id,
+            })
+          : [];
+      await ctx.db.patch("eventTypes", eventTypeId, {
+        sampleStorageIds: claimed.map((file) => file.storageId),
+      });
+    }
     await writeAudit(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
@@ -316,6 +424,90 @@ export const getEventType = authzQuery({
   },
 });
 
+export const getEventTypeBySlug = authzQuery({
+  args: { slug: v.string() },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "org.read");
+    const isStaffTier =
+      ctx.actor.orgRole === "owner" ||
+      ctx.actor.orgRole === "admin" ||
+      ctx.actor.orgRole === "staff";
+    if (!isStaffTier) {
+      throw new ConvexError("Forbidden: insufficient-role");
+    }
+    const slug = args.slug.trim();
+    if (!slug) {
+      throw new ConvexError("Event type not found in this organization");
+    }
+    const eventType = await ctx.db
+      .query("eventTypes")
+      .withIndex("by_org_slug", (q) =>
+        q.eq("organizationId", org._id).eq("slug", slug),
+      )
+      .first();
+    if (!eventType) {
+      throw new ConvexError("Event type not found in this organization");
+    }
+
+    let priceBook: {
+      _id: Id<"priceBooks">;
+      name: string;
+      currency: string;
+      version: number;
+      status: "active" | "archived";
+      items: Doc<"priceItems">[];
+    } | null = null;
+    if (eventType.priceBookId) {
+      const book = await ctx.db.get("priceBooks", eventType.priceBookId);
+      if (book && book.organizationId === org._id) {
+        const items = await ctx.db
+          .query("priceItems")
+          .withIndex("by_book", (q) => q.eq("priceBookId", book._id))
+          .collect();
+        items.sort(
+          (a, b) =>
+            compareStrings(a.itemId, b.itemId) ||
+            compareStrings(a.variantName ?? "", b.variantName ?? "") ||
+            compareStrings(a._id, b._id),
+        );
+        priceBook = {
+          _id: book._id,
+          name: book.name,
+          currency: book.currency,
+          version: book.version,
+          status: book.status,
+          items,
+        };
+      }
+    }
+    const resourceRows = await ctx.db
+      .query("eventTypeResources")
+      .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
+      .collect();
+    const resourceIds = [...new Set(resourceRows.map((row) => row.resourceId))];
+    const materialRows = await ctx.db
+      .query("eventTypeMaterials")
+      .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
+      .collect();
+    const materialIds = [...new Set(materialRows.map((row) => row.materialId))];
+    const images = resolvedFileDtos(
+      await resolveFileRefsForStorageIds(ctx, eventType.imagesStorageIds ?? []),
+    );
+    const samples = resolvedFileDtos(
+      await resolveFileRefsForStorageIds(ctx, eventType.sampleStorageIds ?? []),
+    );
+    return {
+      ...eventType,
+      priceBook,
+      resourceIds,
+      materialIds,
+      images,
+      samples,
+    };
+  },
+});
+
 export const updateEventType = authzMutation({
   args: {
     eventTypeId: v.id("eventTypes"),
@@ -331,6 +523,13 @@ export const updateEventType = authzMutation({
     tags: v.optional(v.array(v.string())),
     registrationMode: registrationModeArg,
     formFields: v.optional(v.array(formFieldArg)),
+    requirements: v.optional(v.array(v.string())),
+    fileTypes: v.optional(v.array(v.string())),
+    availableDays: v.optional(v.array(v.number())),
+    availability: availabilityArg,
+    imageFileIds: v.optional(v.array(v.id("fileRecords"))),
+    sampleFileIds: v.optional(v.array(v.id("fileRecords"))),
+    priceBookId: v.optional(v.id("priceBooks")),
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -410,6 +609,60 @@ export const updateEventType = authzMutation({
       assertFormDefinition(args.formFields);
       patch.formFields = args.formFields;
     }
+    if (args.requirements !== undefined) {
+      patch.requirements = args.requirements;
+    }
+    if (args.fileTypes !== undefined) {
+      patch.fileTypes = args.fileTypes;
+    }
+    if (args.availableDays !== undefined) {
+      patch.availableDays = normalizeAvailableDays(args.availableDays);
+    }
+    if (args.availability !== undefined) {
+      patch.availability = args.availability;
+    }
+    if (args.priceBookId !== undefined) {
+      const book = await ctx.db.get("priceBooks", args.priceBookId);
+      if (!book || book.organizationId !== org._id) {
+        throw new ConvexError("Price book not found in this organization");
+      }
+      if (book.status !== "active") {
+        throw new ConvexError("Price book is archived");
+      }
+      patch.priceBookId = args.priceBookId;
+    }
+    const actorIsPlatformAdmin = hasPlatformPrivilege(
+      ctx.actor.profile.privileges,
+      "platform.admin",
+    );
+    if (args.imageFileIds !== undefined) {
+      const claimed =
+        args.imageFileIds.length > 0
+          ? await claimGatewayFileIds(ctx, {
+              fileIds: args.imageFileIds,
+              claimedByType: "eventType",
+              claimedById: eventType._id,
+              actorProfileId: ctx.actor.profile._id,
+              actorIsPlatformAdmin,
+              organizationId: org._id,
+            })
+          : [];
+      patch.imagesStorageIds = claimed.map((file) => file.storageId);
+    }
+    if (args.sampleFileIds !== undefined) {
+      const claimed =
+        args.sampleFileIds.length > 0
+          ? await claimGatewayFileIds(ctx, {
+              fileIds: args.sampleFileIds,
+              claimedByType: "eventType",
+              claimedById: eventType._id,
+              actorProfileId: ctx.actor.profile._id,
+              actorIsPlatformAdmin,
+              organizationId: org._id,
+            })
+          : [];
+      patch.sampleStorageIds = claimed.map((file) => file.storageId);
+    }
     if (Object.keys(patch).length === 0) return;
     await ctx.db.patch("eventTypes", eventType._id, patch);
     if (args.capacity !== undefined) {
@@ -439,6 +692,24 @@ export const archiveEventType = authzMutation({
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "session.manage");
     const eventType = await loadEventType(ctx, args.eventTypeId, org._id);
+    const futureOccurrences = await ctx.db
+      .query("occurrences")
+      .withIndex("by_type_start", (q) =>
+        q.eq("eventTypeId", eventType._id).gte("startsAt", Date.now()),
+      )
+      .collect();
+    // Reuse full cancellation semantics (payment/paid guard, registrations,
+    // occurrence patch, notifications, domain event, audit) for every future
+    // scheduled occurrence before archiving; any failure throws before the
+    // event type/series are mutated (atomic mutation rollback).
+    for (const occ of futureOccurrences) {
+      if (occ.status !== "scheduled") continue;
+      await cancelOccurrenceRecord(ctx, {
+        organizationId: org._id,
+        occurrence: occ,
+        actorProfileId: ctx.actor.profile._id,
+      });
+    }
     await ctx.db.patch("eventTypes", eventType._id, { status: "archived" });
     const seriesRows = await ctx.db
       .query("eventSeries")
@@ -448,42 +719,6 @@ export const archiveEventType = authzMutation({
       if (series.status === "active") {
         await ctx.db.patch("eventSeries", series._id, { status: "cancelled" });
       }
-    }
-    const futureOccurrences = await ctx.db
-      .query("occurrences")
-      .withIndex("by_type_start", (q) =>
-        q.eq("eventTypeId", eventType._id).gte("startsAt", Date.now()),
-      )
-      .collect();
-    for (const occ of futureOccurrences) {
-      if (occ.status !== "scheduled") continue;
-      const regs = await ctx.db
-        .query("registrations")
-        .withIndex("by_occurrence_status", (q) => q.eq("occurrenceId", occ._id))
-        .collect();
-      let attendedCount = 0;
-      for (const r of regs) {
-        if (r.status === "attended") {
-          attendedCount++;
-        } else if (
-          r.status === "registered" ||
-          r.status === "waitlisted" ||
-          r.status === "confirmed" ||
-          r.status === "checkedIn" ||
-          r.status === "pendingApproval"
-        ) {
-          await ctx.db.patch("registrations", r._id, { status: "cancelled" });
-        }
-      }
-      await ctx.db.patch("occurrences", occ._id, {
-        status: "cancelled",
-        registeredCount: attendedCount,
-      });
-      await cancelNotificationsForAggregate(ctx, {
-        organizationId: org._id,
-        aggregateType: "occurrence",
-        aggregateId: occ._id,
-      });
     }
     await writeAudit(ctx, {
       organizationId: org._id,

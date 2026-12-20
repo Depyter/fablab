@@ -12,11 +12,14 @@ import { ChatSidebarShell } from "./chat-sidebar-shell";
 
 export function ChatSidebar({ className }: { className?: string }) {
   const { profile } = useProfile();
-  const assignedProjectIds = useQuery(api.projects.query.getAssignedProjectIds);
+  const assignedBookingIds = useQuery(
+    api.bookings.queries.listAssignedBookingIds,
+    {},
+  );
   const [assignedOnly, setAssignedOnly] = React.useState(false);
 
   const isMaker = profile?.role === UserRole.MAKER;
-  const showToggle = isMaker && assignedProjectIds !== undefined;
+  const showToggle = isMaker && assignedBookingIds !== undefined;
 
   const headerEnd = showToggle ? (
     <Button
@@ -42,7 +45,7 @@ export function ChatSidebar({ className }: { className?: string }) {
     <ChatSidebarShell className={className} headerEnd={headerEnd}>
       <ChatSidebarContent
         assignedOnly={assignedOnly}
-        assignedProjectIds={assignedProjectIds}
+        assignedBookingIds={assignedBookingIds}
       />
     </ChatSidebarShell>
   );

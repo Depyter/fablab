@@ -9,23 +9,16 @@ import { useEffect, useMemo, useRef } from "react";
 import { BookingDialog } from "@/components/booking/dialog-form";
 import type { WorkshopSchedule } from "@/components/booking/workshop-time-slot-picker";
 import { ServiceGallery } from "@/components/services/image-carousel";
+import { getLabDayStartTimestamp } from "@/lib/lab-time";
 
 export const Route = createFileRoute("/_public/services/$slug")({
   component: RouteComponent,
   loader: async (opts) => {
     const slug = opts.params.slug;
 
-    const service = await opts.context.queryClient.fetchQuery(
-      convexQuery(api.services.query.getService, { slug }),
+    await opts.context.queryClient.fetchQuery(
+      convexQuery(api.publishing.discovery.getPublicEventType, { slug }),
     );
-
-    if (service?.serviceCategory.type === "WORKSHOP" && service._id) {
-      opts.context.queryClient.prefetchQuery(
-        convexQuery(api.workshopSessions.query.listByService, {
-          serviceId: service._id,
-        }),
-      );
-    }
   },
 });
 
@@ -43,10 +36,12 @@ function RouteComponent() {
   const posthog = usePostHog();
   const { slug } = Route.useParams();
   const { data: service } = useQuery(
-    convexQuery(api.services.query.getService, { slug }),
+    convexQuery(api.publishing.discovery.getPublicEventType, { slug }),
   );
   const tealStickerRef = useRef<HTMLDivElement | null>(null);
   const magentaStickerRef = useRef<HTMLDivElement | null>(null);
+
+  const kind = service?.kind ?? service?.pricing?.kind ?? null;
 
   useEffect(() => {
     if (!service) return;
@@ -54,9 +49,9 @@ function RouteComponent() {
     posthog.capture("service_detail_viewed", {
       service_id: service.slug,
       service_name: service.name,
-      service_type: service.serviceCategory.type,
+      service_type: kind ?? "UNKNOWN",
     });
-  }, [posthog, service]);
+  }, [posthog, service, kind]);
 
   useEffect(() => {
     const stickers = [tealStickerRef.current, magentaStickerRef.current].filter(
@@ -82,45 +77,33 @@ function RouteComponent() {
     };
   }, []);
 
-  const workshopServiceId =
-    service?.serviceCategory.type === "WORKSHOP" ? service._id : undefined;
-
-  const { data: workshopSessions } = useQuery({
-    ...convexQuery(api.workshopSessions.query.listByService, {
-      // biome-ignore  lint/style/noNonNullAssertion: Ensured to exist due to enabled param
-      serviceId: workshopServiceId!,
-    }),
-    enabled: workshopServiceId !== undefined,
-  });
-
   const groupedSchedules = useMemo((): Array<WorkshopSchedule> | undefined => {
-    if (!workshopSessions) return undefined;
-    if (workshopSessions.length === 0) return [];
+    if (!service) return undefined;
+    const occurrences = service.upcomingOccurrences;
+    if (occurrences.length === 0) return [];
 
     const dateMap = new Map<number, WorkshopSchedule>();
 
-    for (const session of workshopSessions) {
-      const existing = dateMap.get(session.date);
+    for (const occurrence of occurrences) {
+      const date = getLabDayStartTimestamp(occurrence.startsAt);
+      const timeSlot = {
+        startTime: occurrence.startsAt,
+        endTime: occurrence.endsAt,
+        maxSlots: occurrence.capacity,
+        usedUpSlots: Math.max(
+          0,
+          occurrence.capacity - occurrence.remainingCapacity,
+        ),
+      };
+      const existing = dateMap.get(date);
       if (existing) {
-        existing.timeSlots.push({
-          startTime: session.startTime,
-          endTime: session.endTime,
-          maxSlots: session.maxSlots,
-          usedUpSlots: session.usedUpSlots,
-        });
+        existing.timeSlots.push(timeSlot);
         continue;
       }
 
-      dateMap.set(session.date, {
-        date: session.date,
-        timeSlots: [
-          {
-            startTime: session.startTime,
-            endTime: session.endTime,
-            maxSlots: session.maxSlots,
-            usedUpSlots: session.usedUpSlots,
-          },
-        ],
+      dateMap.set(date, {
+        date,
+        timeSlots: [timeSlot],
       });
     }
 
@@ -132,7 +115,7 @@ function RouteComponent() {
           (a, b) => a.startTime - b.startTime,
         ),
       }));
-  }, [workshopSessions]);
+  }, [service]);
 
   if (service === undefined) {
     return (
@@ -169,26 +152,34 @@ function RouteComponent() {
     );
   }
 
-  const sortedFabricationDays =
-    service.serviceCategory.type === "FABRICATION"
-      ? [...(service.serviceCategory.availableDays ?? [])].sort((a, b) => a - b)
-      : [];
+  const pricing = service.pricing;
+  const isWorkshop = kind === "WORKSHOP";
+  const isFabrication = kind === "FABRICATION";
+  const sortedFabricationDays = isFabrication
+    ? [...(service.availableDays ?? [])].sort((a, b) => a - b)
+    : [];
   const fabricationDays = sortedFabricationDays.map(
     (day) => DAY_NAMES[day] ?? "Unknown",
   );
-  const hasVariants = (service.serviceCategory.variants?.length ?? 0) > 0;
-  const fabricationUnitName =
-    service.serviceCategory.type === "FABRICATION"
-      ? service.serviceCategory.unitName
-      : null;
-  const basePrice =
-    service.serviceCategory.type === "WORKSHOP"
-      ? service.serviceCategory.amount
-      : service.serviceCategory.setupFee;
-  const regularRate =
-    service.serviceCategory.type === "WORKSHOP"
-      ? service.serviceCategory.amount
-      : service.serviceCategory.timeRate;
+  const variants = pricing?.variants ?? [];
+  const hasVariants = variants.length > 0;
+  const fabricationUnitName = isFabrication
+    ? (pricing?.unitName ?? "hour")
+    : null;
+  const basePrice = pricing
+    ? (isWorkshop ? (pricing.amountCents ?? 0) : (pricing.setupFeeCents ?? 0)) /
+      100
+    : 0;
+  const regularRate = pricing
+    ? (isWorkshop ? (pricing.amountCents ?? 0) : (pricing.timeRateCents ?? 0)) /
+      100
+    : 0;
+  const serviceMaterials = service.materials.map((material) => ({
+    _id: material._id,
+    name: material.name,
+    unit: material.unit,
+    pricePerUnit: (material.unitPriceCents ?? 0) / 100,
+  }));
 
   return (
     <main className="relative min-h-screen overflow-hidden bg-background font-sans">
@@ -237,7 +228,7 @@ function RouteComponent() {
                   </div>
                 </div>
 
-                <ServiceGallery images={service.imageUrls} />
+                <ServiceGallery images={service.images} />
               </div>
             </div>
           </div>
@@ -249,7 +240,7 @@ function RouteComponent() {
                   {service.status}
                 </span>
                 <span className="inline-flex items-center border border-black bg-background px-3 py-1 text-[10px] font-black uppercase tracking-[0.3em] text-foreground/70">
-                  {service.serviceCategory.type}
+                  {kind ?? "EVENT"}
                 </span>
               </div>
 
@@ -280,7 +271,7 @@ function RouteComponent() {
                 </div>
               )}
 
-              {service.serviceCategory.type === "WORKSHOP" &&
+              {isWorkshop &&
                 groupedSchedules &&
                 groupedSchedules.length > 0 && (
                   <div>
@@ -351,31 +342,38 @@ function RouteComponent() {
                     P{basePrice.toLocaleString()}
                   </p>
 
-                  {service.serviceCategory.type === "WORKSHOP" &&
-                  hasVariants ? (
+                  {isWorkshop && hasVariants ? (
                     <div className="mt-4 flex flex-wrap gap-2">
-                      {service.serviceCategory.variants?.map((variant) => (
+                      {variants.map((variant) => (
                         <span
                           key={variant.name}
                           className="inline-flex items-center gap-1 border border-black/10 bg-sidebar-accent/50 px-2.5 py-1 text-[10px] font-bold text-muted-foreground"
                         >
                           <CirclePercent className="h-3 w-3" />
-                          {variant.name}: P{variant.amount.toLocaleString()}
+                          {variant.name}: P
+                          {(
+                            (variant.amountCents ?? pricing?.amountCents ?? 0) /
+                            100
+                          ).toLocaleString()}
                         </span>
                       ))}
                     </div>
                   ) : null}
 
-                  {service.serviceCategory.type === "FABRICATION" &&
-                  hasVariants ? (
+                  {isFabrication && hasVariants ? (
                     <div className="mt-4 flex flex-wrap gap-2">
-                      {service.serviceCategory.variants?.map((variant) => (
+                      {variants.map((variant) => (
                         <span
                           key={variant.name}
                           className="inline-flex items-center gap-1 border border-black/10 bg-sidebar-accent/50 px-2.5 py-1 text-[10px] font-bold text-muted-foreground"
                         >
                           <CirclePercent className="h-3 w-3" />
-                          {variant.name}: P{variant.setupFee.toLocaleString()}{" "}
+                          {variant.name}: P
+                          {(
+                            (variant.setupFeeCents ??
+                              pricing?.setupFeeCents ??
+                              0) / 100
+                          ).toLocaleString()}{" "}
                           base
                         </span>
                       ))}
@@ -391,17 +389,21 @@ function RouteComponent() {
                     P{regularRate.toLocaleString()}
                   </p>
 
-                  {service.serviceCategory.type === "FABRICATION" &&
-                  hasVariants ? (
+                  {isFabrication && hasVariants ? (
                     <div className="mt-4 flex flex-wrap gap-2 sm:justify-end">
-                      {service.serviceCategory.variants?.map((variant) => (
+                      {variants.map((variant) => (
                         <span
                           key={variant.name}
                           className="inline-flex items-center gap-1 border border-black/10 bg-sidebar-accent/50 px-2.5 py-1 text-[10px] font-bold text-muted-foreground"
                         >
                           <CirclePercent className="h-3 w-3" />
-                          {variant.name}: P{variant.timeRate.toLocaleString()}/
-                          {fabricationUnitName}
+                          {variant.name}: P
+                          {(
+                            (variant.timeRateCents ??
+                              pricing?.timeRateCents ??
+                              0) / 100
+                          ).toLocaleString()}
+                          /{fabricationUnitName}
                         </span>
                       ))}
                     </div>
@@ -416,32 +418,46 @@ function RouteComponent() {
                 serviceName={service.name}
                 requirements={service.requirements}
                 fileTypes={service.fileTypes ?? []}
-                availableDays={
-                  service.serviceCategory.type === "FABRICATION"
-                    ? sortedFabricationDays
-                    : []
-                }
-                serviceMaterials={service.materialDetails ?? []}
-                hasUpPricing={
-                  (service.serviceCategory.variants?.length ?? 0) > 0
-                }
-                pricingVariants={service.serviceCategory.variants ?? []}
+                availableDays={isFabrication ? sortedFabricationDays : []}
+                serviceMaterials={serviceMaterials}
+                hasUpPricing={hasVariants}
+                pricingVariants={variants.map((variant) => ({
+                  name: variant.name,
+                }))}
                 servicePricing={
-                  service.serviceCategory.type === "WORKSHOP"
-                    ? {
-                        type: "WORKSHOP",
-                        amount: service.serviceCategory.amount,
-                        variants: service.serviceCategory.variants,
-                      }
-                    : {
-                        type: "FABRICATION",
-                        setupFee: service.serviceCategory.setupFee,
-                        unitName: service.serviceCategory.unitName,
-                        timeRate: service.serviceCategory.timeRate,
-                        variants: service.serviceCategory.variants,
-                      }
+                  pricing
+                    ? isWorkshop
+                      ? {
+                          type: "WORKSHOP",
+                          amount: (pricing.amountCents ?? 0) / 100,
+                          variants: variants.map((variant) => ({
+                            name: variant.name,
+                            amount:
+                              (variant.amountCents ??
+                                pricing.amountCents ??
+                                0) / 100,
+                          })),
+                        }
+                      : {
+                          type: "FABRICATION",
+                          setupFee: (pricing.setupFeeCents ?? 0) / 100,
+                          unitName: pricing.unitName ?? "hour",
+                          timeRate: (pricing.timeRateCents ?? 0) / 100,
+                          variants: variants.map((variant) => ({
+                            name: variant.name,
+                            setupFee:
+                              (variant.setupFeeCents ??
+                                pricing.setupFeeCents ??
+                                0) / 100,
+                            timeRate:
+                              (variant.timeRateCents ??
+                                pricing.timeRateCents ??
+                                0) / 100,
+                          })),
+                        }
+                    : undefined
                 }
-                serviceCategory={service.serviceCategory.type}
+                serviceCategory={kind ?? undefined}
                 schedules={groupedSchedules}
               />
             </div>
@@ -513,7 +529,7 @@ function RouteComponent() {
         </div>
         <div className="container mx-auto max-w-7xl px-6 py-16">
           <div className="grid grid-cols-2 gap-2 md:grid-cols-4 lg:grid-cols-5">
-            {service.sampleUrls.map((url, index) => (
+            {service.samples.map((url, index) => (
               <div
                 key={url}
                 className="relative aspect-square overflow-hidden border border-black bg-sidebar-accent/10"
@@ -527,7 +543,7 @@ function RouteComponent() {
               </div>
             ))}
 
-            {service.sampleUrls.length === 0 && (
+            {service.samples.length === 0 && (
               <div className="col-span-full border border-dashed border-black/20 bg-sidebar-accent/5 py-20 text-center">
                 <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-muted-foreground/50">
                   Gallery coming soon

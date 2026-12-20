@@ -83,6 +83,18 @@ export const createPaymentIntent = authzMutation({
         `Booking in status ${booking.status} cannot receive payments`,
       );
     }
+    if (booking.occurrenceId) {
+      const occurrence = await ctx.db.get("occurrences", booking.occurrenceId);
+      if (
+        occurrence &&
+        occurrence.organizationId === org._id &&
+        occurrence.status === "cancelled"
+      ) {
+        throw new ConvexError(
+          "Cannot create a payment intent for a booking whose occurrence is cancelled",
+        );
+      }
+    }
     const committedCents = await committedPaymentCents(ctx, booking._id);
     const reservedCents = await reservedIntentCents(ctx, org._id, booking._id);
     try {
@@ -185,6 +197,9 @@ export const settlePaymentIntent = internalMutation({
       throw new ConvexError(
         `Cannot settle payment intent in status ${intent.status}`,
       );
+    }
+    if (intent.status === "requiresAction" && intent.expiresAt <= Date.now()) {
+      throw new ConvexError("Payment intent has expired");
     }
     const booking = await ctx.db.get("bookings", intent.bookingId);
     if (!booking || booking.organizationId !== intent.organizationId) {

@@ -7,7 +7,7 @@
  * It intentionally does not own:
  * - visible-range state/navigation (`src/components/calendar/calendar-state.ts`)
  * - day/week/month presentation components (`usage-table`, `calendar-range-view`)
- * - Convex data loading (`convex/calendar/query.ts`)
+ * - Convex data loading (`convex/calendar/booking.ts`)
  *
  * Canonical dependencies that remain outside this module:
  * - `src/lib/lab-time.ts` for lab-time conversions

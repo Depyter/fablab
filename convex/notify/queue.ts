@@ -10,12 +10,23 @@ import { writeAudit } from "../lib/audit";
 import { authzQuery, requireOrganization, requirePolicy } from "../lib/authz";
 import { isSuspendedProfile } from "../lib/profileHelpers";
 import { getPreferencesFor } from "./preferences";
+import { resend } from "./resend";
 import { getSettingsOrDefaults } from "./settings";
-import { renderTemplate } from "./templateData";
+import {
+  buildNotificationEmailHtml,
+  normalizeRecipientEmail,
+  renderNotificationSubject,
+  renderTemplate,
+  unescapeHtml,
+} from "./templateData";
 import { type NotificationChannel, resolveTemplate } from "./templates";
 
+export { buildNotificationEmailHtml, normalizeRecipientEmail };
+
 const MAX_DELIVERY_ATTEMPTS = 5;
-const STUB_PROVIDER = "stub";
+const EMAIL_PROVIDER = "resend";
+const INAPP_PROVIDER = "inApp";
+const NOTIFICATION_FROM = "Iskolab <notifications@fablab.harleyvan.com>";
 const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
 
 type PayloadValue = string | number | boolean;
@@ -159,7 +170,10 @@ export async function enqueueNotification(
     input.templateKey,
     input.channel,
   );
-  const subject = renderTemplate(template.subjectTemplate, input.payload);
+  const subject = renderNotificationSubject(
+    template.subjectTemplate,
+    input.payload,
+  );
   const body = renderTemplate(template.bodyTemplate, input.payload);
   const fireAt = await quietDeferredAt(ctx, input.organizationId, now);
   const notificationId = await ctx.db.insert("notifications", {
@@ -343,19 +357,53 @@ export const deliverDueNotifications = internalMutation({
         continue;
       }
 
+      const provider =
+        notification.channel === "email" ? EMAIL_PROVIDER : INAPP_PROVIDER;
       let error: string | null = null;
-      if (notification.channel === "email" && !recipient) {
-        error = "Recipient profile not found";
-      } else if (notification.channel === "email" && !recipient?.email.trim()) {
-        error = "Recipient email is missing";
+      let providerMessageId: string | undefined;
+      let toEmail: string | null = null;
+      if (notification.channel === "email") {
+        if (!recipient) {
+          error = "Recipient profile not found";
+        } else if (!recipient.email.trim()) {
+          error = "Recipient email is missing";
+        } else {
+          toEmail = normalizeRecipientEmail(recipient.email);
+          if (toEmail === null) {
+            error = "Recipient email is invalid";
+          }
+        }
+      }
+      if (
+        error === null &&
+        notification.channel === "email" &&
+        recipient &&
+        toEmail !== null
+      ) {
+        try {
+          // "sent" means accepted/enqueued by the Resend component; the
+          // component owns provider delivery/retries (no webhook route in
+          // this cutover).
+          providerMessageId = await resend.sendEmail(ctx, {
+            from: NOTIFICATION_FROM,
+            to: toEmail,
+            subject: notification.subject,
+            html: buildNotificationEmailHtml(notification.body),
+            text: unescapeHtml(notification.body),
+            idempotencyKey: notification.idempotencyKey,
+          });
+        } catch (e) {
+          error = e instanceof Error ? e.message : String(e);
+        }
       }
       if (error === null && recipient) {
         await ctx.db.insert("notificationDeliveries", {
           organizationId: notification.organizationId,
           notificationId: notification._id,
           attempt: attemptNumber,
-          provider: STUB_PROVIDER,
+          provider,
           status: "sent",
+          ...(providerMessageId !== undefined ? { providerMessageId } : {}),
         });
         await ctx.db.patch("notifications", notification._id, {
           status: "sent",
@@ -372,7 +420,7 @@ export const deliverDueNotifications = internalMutation({
           organizationId: notification.organizationId,
           notificationId: notification._id,
           attempt: attemptNumber,
-          provider: STUB_PROVIDER,
+          provider,
           status: "failed",
           error: failure,
         });
@@ -519,6 +567,7 @@ export const listNotificationDeliveries = authzQuery({
       provider: row.provider,
       status: row.status,
       error: row.error ?? null,
+      providerMessageId: row.providerMessageId ?? null,
       createdAt: row._creationTime,
     }));
   },

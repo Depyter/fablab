@@ -7,6 +7,7 @@ interface ReceiptFile {
   storageId: string;
   url: string | null;
   type?: string | null;
+  mimeType?: string | null;
   originalName?: string | null;
 }
 
@@ -87,7 +88,13 @@ export function ReceiptCard({
               <p className="text-[10px] font-black uppercase tracking-[0.25em] text-black/60">
                 Attachments
               </p>
-              <ProjectAttachments files={attachments} />
+              <ProjectAttachments
+                files={attachments.map((file) => ({
+                  url: file.url ?? "",
+                  type: file.type ?? file.mimeType ?? null,
+                  originalName: file.originalName ?? null,
+                }))}
+              />
             </div>
           )}
         </>

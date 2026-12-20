@@ -3,11 +3,22 @@
 // (staff tier may participate via policy; private conversations are
 // member-only for non-staff). DTOs never expose emails or internal fields
 // to non-staff.
+import { paginationOptsValidator } from "convex/server";
 import { ConvexError, v } from "convex/values";
+import { aggregateModerationResults } from "../../shared/media";
 import { idempotencyKey as buildIdempotencyKey } from "../../shared/notifications";
-import type { Relationship } from "../../shared/policy";
+import { hasPlatformPrivilege, type Relationship } from "../../shared/policy";
+import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
-import type { MutationCtx, QueryCtx } from "../_generated/server";
+import {
+  internalAction,
+  internalMutation,
+  internalQuery,
+  type MutationCtx,
+  type QueryCtx,
+} from "../_generated/server";
+import { MODERATION_CATEGORY_LABELS } from "../constants";
+import { claimGatewayFileIds, resolveFileRef } from "../filesGateway/claims";
 import { writeAudit } from "../lib/audit";
 import {
   type Actor,
@@ -16,16 +27,53 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../lib/authz";
-import { isSuspendedProfile } from "../lib/profileHelpers";
+import {
+  getSafeProfilePicUrl,
+  isSuspendedProfile,
+} from "../lib/profileHelpers";
 
 type ReadCtx = { db: QueryCtx["db"] };
 type WriteCtx = { db: MutationCtx["db"] };
 
 const MAX_CLIENT_REQUEST_ID_LENGTH = 200;
 const MAX_MEMBERS = 500;
+const MAX_ATTACHMENTS_PER_MESSAGE = 10;
+const MODERATION_TIMEOUT_MS = 10_000;
+
+type LegacyRole = "admin" | "maker" | "client";
 
 function isStaffTier(role: Actor["orgRole"]): boolean {
   return role === "owner" || role === "admin" || role === "staff";
+}
+
+function legacyRoleFromOrgRole(
+  role: Doc<"memberships">["role"] | Actor["orgRole"],
+): LegacyRole {
+  if (role === "owner" || role === "admin") return "admin";
+  if (role === "staff") return "maker";
+  return "client";
+}
+
+interface RoleProfileLike {
+  privileges?: ReadonlyArray<string>;
+}
+
+/**
+ * Effective legacy role for chat DTOs: platform.admin always maps to admin
+ * (even for a member org role), org.create maps to maker when the org role
+ * alone would be a client, and org roles keep their existing mapping.
+ */
+function legacyRoleFor(
+  profile: RoleProfileLike,
+  membershipRole: Doc<"memberships">["role"] | Actor["orgRole"] | null,
+): LegacyRole {
+  if (hasPlatformPrivilege(profile.privileges, "platform.admin")) {
+    return "admin";
+  }
+  const fromMembership = legacyRoleFromOrgRole(membershipRole);
+  if (fromMembership !== "client") return fromMembership;
+  if (profile.privileges?.includes("org.create")) return "maker";
+  return "client";
 }
 
 async function loadConversation(
@@ -80,6 +128,30 @@ async function requireConversationAccess(
   requirePolicy(ctx.actor, "chat.participate", relationship);
 }
 
+const CLOSED_BOOKING_STATUSES = new Set(["cancelled", "rejected", "claimed"]);
+
+async function assertConversationWritable(
+  ctx: Pick<ReadCtx, "db">,
+  conversation: Doc<"commsConversations">,
+): Promise<void> {
+  if (conversation.archived) {
+    throw new ConvexError("Conversation is archived");
+  }
+  if (conversation.linkedType === "booking" && conversation.linkedId) {
+    const bookingId = ctx.db.normalizeId("bookings", conversation.linkedId);
+    if (bookingId) {
+      const booking = await ctx.db.get("bookings", bookingId);
+      if (
+        booking &&
+        booking.organizationId === conversation.organizationId &&
+        CLOSED_BOOKING_STATUSES.has(booking.status)
+      ) {
+        throw new ConvexError("Conversation is closed for this booking");
+      }
+    }
+  }
+}
+
 export async function requireConversationForActor(
   ctx: { db: QueryCtx["db"]; actor: Actor },
   conversationId: Id<"commsConversations">,
@@ -94,12 +166,14 @@ export async function requireConversationForActor(
   return conversation;
 }
 
-/** Returns the profile when it is an active, unsuspended org member. */
-export async function isActiveOrgMemberProfile(
+async function loadActiveOrgMember(
   ctx: ReadCtx,
   organizationId: Id<"organizations">,
   profileId: Id<"userProfile">,
-): Promise<Doc<"userProfile"> | null> {
+): Promise<{
+  profile: Doc<"userProfile">;
+  membership: Doc<"memberships">;
+} | null> {
   const profile = await ctx.db.get("userProfile", profileId);
   if (!profile || isSuspendedProfile(profile)) return null;
   const membership = await ctx.db
@@ -109,7 +183,17 @@ export async function isActiveOrgMemberProfile(
     )
     .first();
   if (membership?.status !== "active") return null;
-  return profile;
+  return { profile, membership };
+}
+
+/** Returns the profile when it is an active, unsuspended org member. */
+export async function isActiveOrgMemberProfile(
+  ctx: ReadCtx,
+  organizationId: Id<"organizations">,
+  profileId: Id<"userProfile">,
+): Promise<Doc<"userProfile"> | null> {
+  const active = await loadActiveOrgMember(ctx, organizationId, profileId);
+  return active?.profile ?? null;
 }
 
 async function requireActiveOrgMember(
@@ -341,6 +425,160 @@ export const removeConversationMember = authzMutation({
   },
 });
 
+type MessageDtoFile = {
+  fileId: Id<"fileRecords">;
+  fileUrl: string;
+  fileType: string | null;
+  originalName: string | null;
+};
+
+type MessageDtoCache = {
+  profiles: Map<Id<"userProfile">, Doc<"userProfile"> | null>;
+  roles: Map<Id<"userProfile">, LegacyRole | null>;
+  picUrls: Map<Id<"userProfile">, string | null>;
+  files: Map<Id<"fileRecords">, MessageDtoFile | null>;
+};
+
+type MessageDtoContext = {
+  db: QueryCtx["db"];
+  storage: QueryCtx["storage"];
+};
+
+function createMessageDtoCache(): MessageDtoCache {
+  return {
+    profiles: new Map(),
+    roles: new Map(),
+    picUrls: new Map(),
+    files: new Map(),
+  };
+}
+
+async function loadProfileCached(
+  ctx: Pick<MessageDtoContext, "db">,
+  cache: MessageDtoCache,
+  profileId: Id<"userProfile">,
+): Promise<Doc<"userProfile"> | null> {
+  if (cache.profiles.has(profileId)) {
+    return cache.profiles.get(profileId) ?? null;
+  }
+  const profile = await ctx.db.get("userProfile", profileId);
+  cache.profiles.set(profileId, profile);
+  return profile;
+}
+
+async function senderRoleCached(
+  ctx: Pick<MessageDtoContext, "db">,
+  organizationId: Id<"organizations">,
+  cache: MessageDtoCache,
+  profile: Doc<"userProfile">,
+): Promise<LegacyRole> {
+  if (cache.roles.has(profile._id)) {
+    return cache.roles.get(profile._id) ?? "client";
+  }
+  const membership = await ctx.db
+    .query("memberships")
+    .withIndex("by_org_user", (q) =>
+      q.eq("organizationId", organizationId).eq("userProfileId", profile._id),
+    )
+    .first();
+  const role = legacyRoleFor(profile, membership?.role ?? null);
+  cache.roles.set(profile._id, role);
+  return role;
+}
+
+async function senderPicUrlCached(
+  ctx: MessageDtoContext,
+  cache: MessageDtoCache,
+  profile: Doc<"userProfile">,
+): Promise<string | null> {
+  if (cache.picUrls.has(profile._id)) {
+    return cache.picUrls.get(profile._id) ?? null;
+  }
+  const url = await getSafeProfilePicUrl(ctx, profile.profilePic);
+  cache.picUrls.set(profile._id, url);
+  return url;
+}
+
+async function resolveMessageFileCached(
+  ctx: MessageDtoContext,
+  cache: MessageDtoCache,
+  fileId: Id<"fileRecords">,
+): Promise<MessageDtoFile | null> {
+  if (cache.files.has(fileId)) {
+    return cache.files.get(fileId) ?? null;
+  }
+  const ref = await resolveFileRef(ctx, fileId);
+  let resolved: MessageDtoFile | null = null;
+  if (ref?.url) {
+    resolved = {
+      fileId: ref.fileId,
+      fileUrl: ref.url,
+      fileType: ref.mimeType ?? null,
+      originalName: ref.originalName ?? null,
+    };
+  }
+  cache.files.set(fileId, resolved);
+  return resolved;
+}
+
+async function buildMessageDto(
+  ctx: MessageDtoContext,
+  organizationId: Id<"organizations">,
+  cache: MessageDtoCache,
+  message: Doc<"commsMessages">,
+) {
+  const flagged = message.moderationStatus === "flagged";
+  let sender = "System";
+  let senderRole: LegacyRole | null = null;
+  let senderProfilePicUrl: string | null = null;
+  if (message.senderKind === "user" && message.senderProfileId) {
+    const profile = await loadProfileCached(
+      ctx,
+      cache,
+      message.senderProfileId,
+    );
+    if (profile) {
+      sender = profile.name;
+      senderRole = await senderRoleCached(ctx, organizationId, cache, profile);
+      senderProfilePicUrl = await senderPicUrlCached(ctx, cache, profile);
+    } else {
+      sender = "Unknown";
+    }
+  }
+
+  const files: Array<MessageDtoFile> = [];
+  if (!flagged && message.attachmentFileIds?.length) {
+    const uniqueIds = [...new Set(message.attachmentFileIds)].slice(
+      0,
+      MAX_ATTACHMENTS_PER_MESSAGE,
+    );
+    for (const fileId of uniqueIds) {
+      const resolved = await resolveMessageFileCached(ctx, cache, fileId);
+      if (resolved) files.push(resolved);
+    }
+  }
+
+  return {
+    _id: message._id,
+    _creationTime: message._creationTime,
+    createdAt: message.createdAt ?? message._creationTime,
+    conversationId: message.conversationId,
+    threadId: message.threadId,
+    senderKind: message.senderKind,
+    senderProfileId: message.senderProfileId ?? null,
+    sender,
+    senderName: sender,
+    senderRole,
+    senderProfilePicUrl,
+    content: flagged ? "" : message.content,
+    moderationStatus: message.moderationStatus ?? null,
+    files,
+    fileUrl: files[0]?.fileUrl ?? null,
+    fileType: files[0]?.fileType ?? null,
+    originalName: files[0]?.originalName ?? null,
+  };
+}
+
 export const listConversationMembers = authzQuery({
   args: { conversationId: v.id("commsConversations") },
   handler: async (ctx, args) => {
@@ -360,15 +598,16 @@ export const listConversationMembers = authzQuery({
       .take(200);
     const out = [];
     for (const row of rows) {
-      const profile = await isActiveOrgMemberProfile(
-        ctx,
-        org._id,
-        row.userProfileId,
-      );
-      if (!profile) continue;
+      const active = await loadActiveOrgMember(ctx, org._id, row.userProfileId);
+      if (!active) continue;
+      const { profile, membership } = active;
       out.push({
+        _id: profile._id,
         userProfileId: profile._id,
         name: profile.name,
+        role: legacyRoleFor(profile, membership.role),
+        orgRole: membership.role,
+        profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
         ...(showEmails ? { email: profile.email } : {}),
       });
     }
@@ -380,6 +619,132 @@ export const listConversationMembers = authzQuery({
           : 0,
     );
     return out;
+  },
+});
+
+export const listAddableMembers = authzQuery({
+  args: {
+    conversationId: v.id("commsConversations"),
+    search: v.optional(v.string()),
+    limit: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "org.read");
+    const conversation = await loadConversation(
+      ctx,
+      args.conversationId,
+      org._id,
+    );
+    await requireConversationAccess(ctx, conversation);
+    requireConversationManagement(ctx.actor, conversation);
+    const limit = args.limit ?? 50;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+      throw new ConvexError("limit must be an integer in [1, 200]");
+    }
+    const search = args.search?.trim().toLowerCase();
+    const showEmails = isStaffTier(ctx.actor.orgRole);
+
+    const existingMembers = await ctx.db
+      .query("commsMembers")
+      .withIndex("by_conversation_user", (q) =>
+        q.eq("conversationId", conversation._id),
+      )
+      .take(MAX_MEMBERS);
+    const existingMemberIds = new Set(
+      existingMembers.map((row) => row.userProfileId),
+    );
+
+    const roleRows = [];
+    const roles = ["owner", "admin", "staff", "member"] as const;
+    for (const role of roles) {
+      const rows = await ctx.db
+        .query("memberships")
+        .withIndex("by_org_role", (q) =>
+          q.eq("organizationId", org._id).eq("role", role),
+        )
+        .take(MAX_MEMBERS + 1);
+      if (rows.length > MAX_MEMBERS) {
+        throw new ConvexError("Organization has too many members to list");
+      }
+      roleRows.push(...rows);
+    }
+
+    const candidates: Array<{
+      profile: Doc<"userProfile">;
+      orgRole: Doc<"memberships">["role"];
+    }> = [];
+    const seen = new Set<Id<"userProfile">>();
+    for (const membership of roleRows) {
+      if (membership.status !== "active") continue;
+      if (membership.organizationId !== org._id) continue;
+      if (existingMemberIds.has(membership.userProfileId)) continue;
+      if (seen.has(membership.userProfileId)) continue;
+      const profile = await ctx.db.get("userProfile", membership.userProfileId);
+      if (!profile || isSuspendedProfile(profile)) continue;
+      if (search) {
+        const nameMatch = profile.name.toLowerCase().includes(search);
+        const emailMatch =
+          showEmails && profile.email.toLowerCase().includes(search);
+        if (!nameMatch && !emailMatch) continue;
+      }
+      seen.add(profile._id);
+      candidates.push({ profile, orgRole: membership.role });
+    }
+    candidates.sort((a, b) => {
+      const aName = a.profile.name.toLowerCase();
+      const bName = b.profile.name.toLowerCase();
+      if (aName < bName) return -1;
+      if (aName > bName) return 1;
+      if (a.profile._id < b.profile._id) return -1;
+      if (a.profile._id > b.profile._id) return 1;
+      return 0;
+    });
+    const out = [];
+    for (const candidate of candidates.slice(0, limit)) {
+      out.push({
+        _id: candidate.profile._id,
+        userProfileId: candidate.profile._id,
+        name: candidate.profile.name,
+        role: legacyRoleFor(candidate.profile, candidate.orgRole),
+        orgRole: candidate.orgRole,
+        profilePicUrl: await getSafeProfilePicUrl(
+          ctx,
+          candidate.profile.profilePic,
+        ),
+        ...(showEmails ? { email: candidate.profile.email } : {}),
+      });
+    }
+    return out;
+  },
+});
+
+export const updateConversationTitle = authzMutation({
+  rateLimit: "conversationMembers",
+  args: {
+    conversationId: v.id("commsConversations"),
+    title: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    const conversation = await loadConversation(
+      ctx,
+      args.conversationId,
+      org._id,
+    );
+    await requireConversationAccess(ctx, conversation);
+    requireConversationManagement(ctx.actor, conversation);
+    const title = assertTitle(args.title, "title");
+    await ctx.db.patch("commsConversations", conversation._id, { title });
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: ctx.actor.profile._id,
+      action: "conversation.titleUpdated",
+      targetType: "commsConversation",
+      targetId: conversation._id,
+      details: title,
+    });
+    return { conversationId: conversation._id, title };
   },
 });
 
@@ -400,14 +765,45 @@ export const listConversations = authzQuery({
     const memberConversationIds = new Set(
       memberRows.map((row) => row.conversationId),
     );
+    const compareActivityDesc = (
+      a: Doc<"commsConversations">,
+      b: Doc<"commsConversations">,
+    ): number => {
+      const aAt = a.lastMessageAt ?? a._creationTime;
+      const bAt = b.lastMessageAt ?? b._creationTime;
+      if (bAt !== aAt) return bAt - aAt;
+      if (b._creationTime !== a._creationTime) {
+        return b._creationTime - a._creationTime;
+      }
+      return a._id < b._id ? -1 : a._id > b._id ? 1 : 0;
+    };
     let conversations: Array<Doc<"commsConversations">>;
     if (isStaff) {
-      // Staff: query the whole org directly, ordered/limited by the index.
-      conversations = await ctx.db
+      // Staff: query the whole org directly, bounded by index/caps. Include
+      // empty conversations (no lastMessageAt yet) ordered by creation time.
+      const withActivity = await ctx.db
         .query("commsConversations")
         .withIndex("by_org_activity", (q) => q.eq("organizationId", org._id))
         .order("desc")
         .take(200);
+      const withoutActivity = await ctx.db
+        .query("commsConversations")
+        .withIndex("by_org_activity", (q) =>
+          q.eq("organizationId", org._id).eq("lastMessageAt", undefined),
+        )
+        .order("desc")
+        .take(200);
+      const byId = new Map<
+        Id<"commsConversations">,
+        Doc<"commsConversations">
+      >();
+      for (const conversation of [...withActivity, ...withoutActivity]) {
+        if (conversation.organizationId !== org._id) continue;
+        byId.set(conversation._id, conversation);
+      }
+      conversations = [...byId.values()]
+        .sort(compareActivityDesc)
+        .slice(0, 200);
     } else {
       // Non-staff: filter to accessible conversations BEFORE applying limit.
       const byId = new Map<
@@ -427,8 +823,10 @@ export const listConversations = authzQuery({
         .withIndex("by_org_visibility", (q) =>
           q.eq("organizationId", org._id).eq("visibility", "org"),
         )
+        .order("desc")
         .take(200);
       for (const conversation of orgVisible) {
+        if (conversation.organizationId !== org._id) continue;
         byId.set(conversation._id, conversation);
       }
       conversations = [...byId.values()]
@@ -437,25 +835,37 @@ export const listConversations = authzQuery({
             conversation.visibility === "org" ||
             memberConversationIds.has(conversation._id),
         )
-        .sort((a, b) => {
-          const aAt = a.lastMessageAt ?? a._creationTime;
-          const bAt = b.lastMessageAt ?? b._creationTime;
-          if (bAt !== aAt) return bAt - aAt;
-          return b._creationTime - a._creationTime;
-        })
+        .sort(compareActivityDesc)
         .slice(0, 200);
     }
     const out = [];
     for (const conversation of conversations) {
       const isMember = memberConversationIds.has(conversation._id);
-      const threads = await ctx.db
+      const linkedType = conversation.linkedType ?? null;
+      const linkedId = conversation.linkedId ?? null;
+      const bookingId =
+        linkedType === "booking" && linkedId
+          ? ctx.db.normalizeId("bookings", linkedId)
+          : null;
+      const threadRows = await ctx.db
         .query("commsThreads")
         .withIndex("by_conversation", (q) =>
           q.eq("conversationId", conversation._id),
         )
+        .order("desc")
         .take(200);
+      const sortedThreads = [...threadRows].sort((a, b) => {
+        const aAt = a.lastMessageAt ?? a._creationTime;
+        const bAt = b.lastMessageAt ?? b._creationTime;
+        if (bAt !== aAt) return bAt - aAt;
+        if (b._creationTime !== a._creationTime) {
+          return b._creationTime - a._creationTime;
+        }
+        return a._id < b._id ? -1 : a._id > b._id ? 1 : 0;
+      });
+      const threads = [];
       let unreadCount = 0;
-      for (const thread of threads) {
+      for (const thread of sortedThreads) {
         const read = await ctx.db
           .query("commsReads")
           .withIndex("by_thread_user", (q) =>
@@ -464,13 +874,27 @@ export const listConversations = authzQuery({
               .eq("userProfileId", ctx.actor.profile._id),
           )
           .first();
-        unreadCount += Math.max(
+        const threadUnread = Math.max(
           0,
           thread.messageCount - (read?.lastReadMessageCount ?? 0),
         );
+        unreadCount += threadUnread;
+        threads.push({
+          _id: thread._id,
+          conversationId: thread.conversationId,
+          title: thread.title,
+          archived: thread.archived,
+          lastMessageAt: thread.lastMessageAt ?? null,
+          messageCount: thread.messageCount,
+          unreadCount: threadUnread,
+          linkedType,
+          linkedId,
+          bookingId,
+        });
       }
       out.push({
         _id: conversation._id,
+        conversationId: conversation._id,
         title: conversation.title,
         kind: conversation.kind,
         visibility: conversation.visibility,
@@ -478,6 +902,10 @@ export const listConversations = authzQuery({
         lastMessageAt: conversation.lastMessageAt ?? null,
         unreadCount,
         isMember,
+        linkedType,
+        linkedId,
+        bookingId,
+        threads,
       });
     }
     return out;
@@ -498,9 +926,7 @@ export const createThread = authzMutation({
       org._id,
     );
     await requireConversationAccess(ctx, conversation);
-    if (conversation.archived) {
-      throw new ConvexError("Conversation is archived");
-    }
+    await assertConversationWritable(ctx, conversation);
     const title = assertTitle(args.title, "title");
     const threadId = await ctx.db.insert("commsThreads", {
       organizationId: org._id,
@@ -592,34 +1018,49 @@ export const listMessages = authzQuery({
       .withIndex("by_thread", (q) => q.eq("threadId", thread._id))
       .order("desc")
       .take(limit);
-    const names = new Map<Id<"userProfile">, string>();
+    const cache = createMessageDtoCache();
     const out = [];
     for (const message of [...rows].reverse()) {
-      let senderName = "System";
-      if (message.senderKind === "user" && message.senderProfileId) {
-        let name = names.get(message.senderProfileId);
-        if (name === undefined) {
-          const profile = await ctx.db.get(
-            "userProfile",
-            message.senderProfileId,
-          );
-          name = profile?.name ?? "Unknown";
-          names.set(message.senderProfileId, name);
-        }
-        senderName = name;
-      }
-      out.push({
-        _id: message._id,
-        conversationId: message.conversationId,
-        threadId: message.threadId,
-        senderKind: message.senderKind,
-        senderProfileId: message.senderProfileId ?? null,
-        senderName,
-        content: message.content,
-        createdAt: message._creationTime,
-      });
+      out.push(await buildMessageDto(ctx, org._id, cache, message));
     }
     return out;
+  },
+});
+
+export const getMessagesPaginated = authzQuery({
+  args: {
+    conversationId: v.optional(v.id("commsConversations")),
+    threadId: v.id("commsThreads"),
+    paginationOpts: paginationOptsValidator,
+  },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "org.read");
+    const thread = await loadThread(ctx, args.threadId, org._id);
+    if (
+      args.conversationId !== undefined &&
+      args.conversationId !== thread.conversationId
+    ) {
+      throw new ConvexError("Thread does not belong to this conversation");
+    }
+    await requireConversationForActor(ctx, thread.conversationId, org._id);
+    const result = await ctx.db
+      .query("commsMessages")
+      .withIndex("by_thread_created", (q) => q.eq("threadId", thread._id))
+      .order("desc")
+      .paginate(args.paginationOpts);
+    const cache = createMessageDtoCache();
+    const page = [];
+    for (const message of result.page) {
+      if (
+        message.organizationId !== org._id ||
+        message.conversationId !== thread.conversationId
+      ) {
+        continue;
+      }
+      page.push(await buildMessageDto(ctx, org._id, cache, message));
+    }
+    return { ...result, page };
   },
 });
 
@@ -630,6 +1071,7 @@ export const sendMessage = authzMutation({
     threadId: v.id("commsThreads"),
     content: v.string(),
     clientRequestId: v.optional(v.string()),
+    attachmentFileIds: v.optional(v.array(v.id("fileRecords"))),
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -639,16 +1081,23 @@ export const sendMessage = authzMutation({
       org._id,
     );
     await requireConversationAccess(ctx, conversation);
-    if (conversation.archived) {
-      throw new ConvexError("Conversation is archived");
-    }
+    await assertConversationWritable(ctx, conversation);
     const thread = await loadThread(ctx, args.threadId, org._id);
     if (thread.conversationId !== conversation._id) {
       throw new ConvexError("Thread does not belong to this conversation");
     }
     if (thread.archived) throw new ConvexError("Thread is archived");
+    const rawAttachmentIds = args.attachmentFileIds ?? [];
+    if (rawAttachmentIds.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+      throw new ConvexError(
+        `At most ${MAX_ATTACHMENTS_PER_MESSAGE} attachments are allowed per message`,
+      );
+    }
+    const attachmentFileIds = [...new Set(rawAttachmentIds)];
     const content = args.content.trim();
-    if (!content) throw new ConvexError("Message content must not be empty");
+    if (!content && attachmentFileIds.length === 0) {
+      throw new ConvexError("Message content must not be empty");
+    }
     if (content.length > 4000) {
       throw new ConvexError("Message content must be at most 4000 characters");
     }
@@ -694,7 +1143,22 @@ export const sendMessage = authzMutation({
       senderProfileId: ctx.actor.profile._id,
       content,
       idempotencyKey: dedupKey,
+      attachmentFileIds:
+        attachmentFileIds.length > 0 ? attachmentFileIds : undefined,
+      createdAt: now,
     });
+    if (attachmentFileIds.length > 0) {
+      const claimed = await claimGatewayFileIds(ctx, {
+        fileIds: attachmentFileIds,
+        claimedByType: "commsMessage",
+        claimedById: messageId,
+        actorProfileId: ctx.actor.profile._id,
+        organizationId: org._id,
+      });
+      if (claimed.length !== attachmentFileIds.length) {
+        throw new ConvexError("Failed to claim one or more attachments");
+      }
+    }
     const nextCount = thread.messageCount + 1;
     await ctx.db.patch("commsThreads", thread._id, {
       messageCount: nextCount,
@@ -735,6 +1199,11 @@ export const sendMessage = authzMutation({
       targetId: messageId,
       details: thread._id,
     });
+    if (process.env.OPENAI_API_KEY) {
+      await ctx.scheduler.runAfter(0, internal.comms.chat.moderateMessage, {
+        messageId,
+      });
+    }
     return { messageId, deduplicated: false };
   },
 });
@@ -805,6 +1274,42 @@ export const markThreadRead = authzMutation({
   },
 });
 
+export const getThreadStatus = authzQuery({
+  args: { threadId: v.id("commsThreads") },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "org.read");
+    const thread = await loadThread(ctx, args.threadId, org._id);
+    const conversation = await requireConversationForActor(
+      ctx,
+      thread.conversationId,
+      org._id,
+    );
+    if (conversation.linkedType !== "booking") return null;
+    const bookingId = conversation.linkedId
+      ? ctx.db.normalizeId("bookings", conversation.linkedId)
+      : null;
+    if (!bookingId) return null;
+    const booking = await ctx.db.get("bookings", bookingId);
+    if (!booking || booking.organizationId !== org._id) return null;
+    if (thread.archived) return null;
+    if (
+      booking.status !== "cancelled" &&
+      booking.status !== "rejected" &&
+      booking.status !== "claimed"
+    ) {
+      return null;
+    }
+    return {
+      bookingId: booking._id,
+      status: booking.status,
+      kind: booking.kind,
+      type: booking.kind === "event" ? "WORKSHOP" : "FABRICATION",
+      archivalDeadline: booking.archivalDeadline ?? null,
+    };
+  },
+});
+
 // ---------------------------------------------------------------------------
 // Internal helpers used by the outbox consumers (system messages). These are
 // generic writable helpers: callers pass data resolved from their own domain.
@@ -834,6 +1339,7 @@ export async function ensureEntityConversation(
     )
     .first();
   let conversationId: Id<"commsConversations">;
+  const wasArchived = existing?.archived === true;
   if (existing) {
     conversationId = existing._id;
     // Linked conversations are system-owned/private. Reusing an existing
@@ -842,7 +1348,7 @@ export async function ensureEntityConversation(
     const patch: Partial<Doc<"commsConversations">> = {};
     if (existing.visibility !== "private") patch.visibility = "private";
     if (existing.kind !== "linked") patch.kind = "linked";
-    if (existing.archived) patch.archived = false;
+    if (wasArchived) patch.archived = false;
     if (existing.title !== args.title) patch.title = args.title;
     if (existing.linkedType !== args.linkedType) {
       patch.linkedType = args.linkedType;
@@ -884,6 +1390,13 @@ export async function ensureEntityConversation(
     .order("asc")
     .take(MAX_MEMBERS);
   const threadIds = threads.map((t) => t._id);
+  if (wasArchived) {
+    for (const thread of threads) {
+      if (thread.archived) {
+        await ctx.db.patch("commsThreads", thread._id, { archived: false });
+      }
+    }
+  }
   for (const row of existingMembers) {
     if (desiredMembers.has(row.userProfileId)) continue;
     await ctx.db.delete("commsMembers", row._id);
@@ -954,6 +1467,7 @@ export async function postSystemMessage(
     senderKind: "system",
     content: args.content,
     idempotencyKey: args.idempotencyKey,
+    createdAt: now,
   });
   await ctx.db.patch("commsThreads", thread._id, {
     messageCount: thread.messageCount + 1,
@@ -964,3 +1478,187 @@ export async function postSystemMessage(
   });
   return { messageId, deduplicated: false };
 }
+
+// ---------------------------------------------------------------------------
+// Internal message moderation + booking archival consumer hooks.
+// ---------------------------------------------------------------------------
+
+export const getMessageInternal = internalQuery({
+  args: { messageId: v.id("commsMessages") },
+  handler: async (ctx, args) => {
+    return await ctx.db.get("commsMessages", args.messageId);
+  },
+});
+
+export const applyMessageModeration = internalMutation({
+  args: {
+    messageId: v.id("commsMessages"),
+    status: v.union(v.literal("clean"), v.literal("flagged")),
+    category: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const message = await ctx.db.get("commsMessages", args.messageId);
+    if (!message) return;
+    if (message.moderationStatus !== undefined) return;
+    await ctx.db.patch("commsMessages", message._id, {
+      moderationStatus: args.status,
+      ...(args.status === "flagged" && args.category
+        ? { moderationCategory: args.category }
+        : {}),
+    });
+  },
+});
+
+export const moderateMessage = internalAction({
+  args: { messageId: v.id("commsMessages") },
+  handler: async (ctx, args) => {
+    const apiKey = process.env.OPENAI_API_KEY;
+    if (!apiKey) return;
+    const message = await ctx.runQuery(internal.comms.chat.getMessageInternal, {
+      messageId: args.messageId,
+    });
+    if (!message) return;
+    if (message.moderationStatus !== undefined) return;
+    if (!message.content.trim()) return;
+
+    let payload: unknown;
+    try {
+      const response = await fetch("https://api.openai.com/v1/moderations", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "omni-moderation-latest",
+          input: message.content,
+        }),
+        signal: AbortSignal.timeout(MODERATION_TIMEOUT_MS),
+      });
+      if (!response.ok) {
+        throw new Error(
+          `OpenAI moderation request failed with status ${response.status}`,
+        );
+      }
+      payload = await response.json();
+    } catch (e) {
+      console.error("Message moderation request failed:", e);
+      return;
+    }
+
+    const resultsValue =
+      typeof payload === "object" && payload !== null && "results" in payload
+        ? (payload as { results?: unknown }).results
+        : undefined;
+    if (!Array.isArray(resultsValue) || resultsValue.length === 0) {
+      console.error("Message moderation returned no results");
+      return;
+    }
+    const items = [];
+    for (const raw of resultsValue) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const result = raw as { flagged?: unknown; categories?: unknown };
+      const categoriesObj =
+        typeof result.categories === "object" && result.categories !== null
+          ? (result.categories as Record<string, unknown>)
+          : {};
+      const categories = Object.entries(categoriesObj)
+        .filter(([, flag]) => flag === true)
+        .map(([key]) => MODERATION_CATEGORY_LABELS[key] ?? key);
+      items.push({
+        flagged: result.flagged === true || categories.length > 0,
+        categories,
+      });
+    }
+    if (items.length === 0) {
+      console.error("Message moderation returned malformed results");
+      return;
+    }
+    const aggregated = aggregateModerationResults(items);
+    const category = aggregated.categories.join(", ");
+    await ctx.runMutation(internal.comms.chat.applyMessageModeration, {
+      messageId: args.messageId,
+      status: aggregated.flagged ? "flagged" : "clean",
+      ...(aggregated.flagged && category ? { category } : {}),
+    });
+  },
+});
+
+export const archiveConversationForBooking = internalMutation({
+  args: { bookingId: v.id("bookings") },
+  handler: async (ctx, args) => {
+    const booking = await ctx.db.get("bookings", args.bookingId);
+    if (!booking) return { archived: false, threadsArchived: 0 };
+    if (
+      booking.status !== "cancelled" &&
+      booking.status !== "rejected" &&
+      booking.status !== "claimed"
+    ) {
+      return { archived: false, threadsArchived: 0 };
+    }
+    const now = Date.now();
+    if (
+      booking.archivalDeadline !== undefined &&
+      booking.archivalDeadline > now
+    ) {
+      return { archived: false, threadsArchived: 0 };
+    }
+    const conversations = await ctx.db
+      .query("commsConversations")
+      .withIndex("by_org_linked", (q) =>
+        q
+          .eq("organizationId", booking.organizationId)
+          .eq("linkedType", "booking")
+          .eq("linkedId", String(booking._id)),
+      )
+      .take(50);
+    if (conversations.length === 0) {
+      return { archived: false, threadsArchived: 0 };
+    }
+    let threadsArchived = 0;
+    for (const conversation of conversations) {
+      if (conversation.organizationId !== booking.organizationId) continue;
+      const threads = await ctx.db
+        .query("commsThreads")
+        .withIndex("by_conversation", (q) =>
+          q.eq("conversationId", conversation._id),
+        )
+        .take(MAX_MEMBERS);
+      let archivedInConversation = 0;
+      for (const thread of threads) {
+        if (thread.archived) continue;
+        await ctx.db.patch("commsThreads", thread._id, { archived: true });
+        await postSystemMessage(ctx, {
+          organizationId: conversation.organizationId,
+          conversationId: conversation._id,
+          threadId: thread._id,
+          content: "This thread has been archived.",
+          idempotencyKey: buildIdempotencyKey([
+            "comms-archive",
+            String(thread._id),
+          ]),
+        });
+        await writeAudit(ctx, {
+          organizationId: conversation.organizationId,
+          action: "comms.threadArchived",
+          targetType: "commsThread",
+          targetId: thread._id,
+          details: String(booking._id),
+        });
+        archivedInConversation++;
+        threadsArchived++;
+      }
+      if (!conversation.archived) {
+        await ctx.db.patch("commsConversations", conversation._id, {
+          archived: true,
+          ...(archivedInConversation > 0 ? { lastMessageAt: now } : {}),
+        });
+      } else if (archivedInConversation > 0) {
+        await ctx.db.patch("commsConversations", conversation._id, {
+          lastMessageAt: now,
+        });
+      }
+    }
+    return { archived: threadsArchived > 0, threadsArchived };
+  },
+});

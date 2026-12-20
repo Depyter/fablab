@@ -4,15 +4,16 @@
 import { ConvexError, v } from "convex/values";
 import { hasPlatformPrivilege } from "../../shared/policy";
 import { components, internal } from "../_generated/api";
-import type { Id } from "../_generated/dataModel";
+import type { Doc, Id } from "../_generated/dataModel";
 import {
   internalMutation,
   internalQuery,
   type MutationCtx,
   type QueryCtx,
 } from "../_generated/server";
+import { claimGatewayFileIds } from "../filesGateway/claims";
 import { writeAudit } from "../lib/audit";
-import { authzMutation, authzQuery } from "../lib/authz";
+import { type Actor, authzMutation, authzQuery } from "../lib/authz";
 import {
   getSafeProfilePicUrl,
   isSuspendedProfile,
@@ -162,13 +163,43 @@ export const upsertProfileFromAuthUser = internalMutation({
     // trusted (prevents re-arming after all auth users are deleted).
     const isAdmin =
       args.roleHint === "admin" && !(await hasAnyPlatformAdmin(ctx));
-    return ctx.db.insert("userProfile", {
+    const profileId = await ctx.db.insert("userProfile", {
       userId: args.authUserId,
       name: args.name,
       email: args.email,
       privileges: isAdmin ? ["platform.admin", "org.create"] : [],
       accountStatus: "active",
     });
+    // Auto-join active organizations that opt new accounts in. Idempotent:
+    // skip any existing membership for (organization, profile).
+    const activeOrgs = await ctx.db
+      .query("organizations")
+      .withIndex("by_status", (q) => q.eq("status", "active"))
+      .collect();
+    activeOrgs.sort(
+      (a, b) =>
+        a._creationTime - b._creationTime ||
+        (a._id < b._id ? -1 : a._id > b._id ? 1 : 0),
+    );
+    for (const org of activeOrgs) {
+      // Schema restricts autoJoinRole to the literal "member"; orgs without it
+      // are invite-only.
+      if (org.autoJoinRole !== "member") continue;
+      const existingMembership = await ctx.db
+        .query("memberships")
+        .withIndex("by_org_user", (q) =>
+          q.eq("organizationId", org._id).eq("userProfileId", profileId),
+        )
+        .first();
+      if (existingMembership) continue;
+      await ctx.db.insert("memberships", {
+        organizationId: org._id,
+        userProfileId: profileId,
+        role: "member",
+        status: "active",
+      });
+    }
+    return profileId;
   },
 });
 
@@ -306,6 +337,23 @@ export const syncAuthUserName = internalMutation({
   },
 });
 
+// platform.admin wins over any org role (even a plain member); then org
+// owner/admin -> admin, staff -> maker; platform org.create -> maker (even
+// for a plain member); finally members (and no-org accounts) are "client".
+function deriveLegacyRole(actor: Actor): "admin" | "maker" | "client" {
+  if (hasPlatformPrivilege(actor.profile.privileges, "platform.admin")) {
+    return "admin";
+  }
+  const role = actor.orgRole;
+  if (role === "owner" || role === "admin") return "admin";
+  if (role === "staff") return "maker";
+  if (hasPlatformPrivilege(actor.profile.privileges, "org.create")) {
+    return "maker";
+  }
+  if (role === "member") return "client";
+  return "client";
+}
+
 export const getMyProfile = authzQuery({
   args: {},
   handler: async (ctx) => {
@@ -314,22 +362,50 @@ export const getMyProfile = authzQuery({
       .query("memberships")
       .withIndex("by_user", (q) => q.eq("userProfileId", profile._id))
       .collect();
-    const withOrgNames = await Promise.all(
-      memberships.map(async (m) => {
-        const org = await ctx.db.get("organizations", m.organizationId);
-        return {
-          organizationId: m.organizationId,
-          organizationName: org?.name ?? "Unknown organization",
-          role: m.role,
-          status: m.status,
-        };
-      }),
+    const orderedMemberships = [...memberships].sort(
+      (a, b) =>
+        a._creationTime - b._creationTime ||
+        (a._id < b._id ? -1 : a._id > b._id ? 1 : 0),
     );
+    const withOrgNames = [];
+    for (const m of orderedMemberships) {
+      const org = await ctx.db.get("organizations", m.organizationId);
+      if (org?.status !== "active") continue;
+      withOrgNames.push({
+        organizationId: m.organizationId,
+        organizationName: org.name,
+        organizationSlug: org.slug,
+        role: m.role,
+        status: m.status,
+      });
+    }
+    const defaultOrg = ctx.actor.organization;
     return {
       ...profile,
       profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
+      role: deriveLegacyRole(ctx.actor),
+      orgRole: ctx.actor.orgRole,
+      organization: defaultOrg
+        ? {
+            _id: defaultOrg._id,
+            name: defaultOrg.name,
+            slug: defaultOrg.slug,
+            description: defaultOrg.description ?? null,
+            websiteUrl: defaultOrg.websiteUrl ?? null,
+            timeZone: defaultOrg.timeZone,
+            currency: defaultOrg.currency,
+          }
+        : null,
       memberships: withOrgNames,
+      defaultOrganizationId: defaultOrg?._id ?? null,
     };
+  },
+});
+
+export const getMyRole = authzQuery({
+  args: {},
+  handler: async (ctx) => {
+    return deriveLegacyRole(ctx.actor);
   },
 });
 
@@ -337,6 +413,7 @@ export const updateMyProfile = authzMutation({
   args: {
     name: v.optional(v.string()),
     profilePic: v.optional(v.id("_storage")),
+    profilePicFileId: v.optional(v.id("fileRecords")),
   },
   handler: async (ctx, args) => {
     const profileId = ctx.actor.profile._id;
@@ -346,39 +423,34 @@ export const updateMyProfile = authzMutation({
       if (!name) throw new ConvexError("Name must not be empty");
       patch.name = name;
     }
-    if (args.profilePic !== undefined) {
-      const profilePicId = args.profilePic;
-      const record = await ctx.db
+    if (args.profilePic !== undefined && args.profilePicFileId !== undefined) {
+      throw new ConvexError(
+        "Specify only one of profilePic or profilePicFileId",
+      );
+    }
+    let targetRecord: Doc<"fileRecords"> | null = null;
+    if (args.profilePicFileId !== undefined) {
+      targetRecord = await ctx.db.get("fileRecords", args.profilePicFileId);
+      if (!targetRecord) throw new ConvexError("File not found");
+    } else if (args.profilePic !== undefined) {
+      const legacyStorageId = args.profilePic;
+      targetRecord = await ctx.db
         .query("fileRecords")
-        .withIndex("by_storage", (q) => q.eq("storageId", profilePicId))
+        .withIndex("by_storage", (q) => q.eq("storageId", legacyStorageId))
         .first();
-      if (!record) throw new ConvexError("File not found");
-      if (
-        record.status === "flagged" ||
-        record.moderationStatus === "flagged"
-      ) {
-        throw new ConvexError("File is flagged and cannot be used");
-      }
-      if (record.uploadedBy !== profileId) {
-        throw new ConvexError("You do not own this file");
-      }
-      if (record.status === "claimed") {
-        const claimedBySameProfile =
-          record.claimedByType === "userProfile" &&
-          record.claimedById === profileId;
-        if (!claimedBySameProfile) {
-          throw new ConvexError(
-            "File has already been claimed by another record",
-          );
-        }
-      } else {
-        await ctx.db.patch("fileRecords", record._id, {
-          status: "claimed",
-          claimedByType: "userProfile",
-          claimedById: profileId,
-        });
-      }
-      patch.profilePic = profilePicId;
+      if (!targetRecord) throw new ConvexError("File not found");
+    }
+    if (targetRecord) {
+      const claimed = await claimGatewayFileIds(ctx, {
+        fileIds: [targetRecord._id],
+        claimedByType: "userProfile",
+        claimedById: profileId,
+        actorProfileId: profileId,
+        organizationId: targetRecord.organizationId,
+      });
+      const claimedFile = claimed[0];
+      if (!claimedFile) throw new ConvexError("File not found");
+      patch.profilePic = claimedFile.storageId;
     }
     if (Object.keys(patch).length > 0) {
       await ctx.db.patch("userProfile", profileId, patch);

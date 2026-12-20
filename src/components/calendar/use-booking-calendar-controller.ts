@@ -3,6 +3,8 @@ import type { Id } from "@convex/_generated/dataModel";
 import { useLocation } from "@tanstack/react-router";
 import { useQuery } from "convex/react";
 
+const { calendar } = api;
+
 import * as React from "react";
 import { useProfile } from "@/components/sidebar/profile-context";
 
@@ -47,7 +49,7 @@ function useCreateBookingCalendarController() {
   const [activeTab, setActiveTab] = React.useState(initialState.activeTab);
 
   const [selectedProjectId, setSelectedProjectId] =
-    React.useState<Id<"projects"> | null>(null);
+    React.useState<Id<"bookings"> | null>(null);
   const [isDetailsOpen, setIsDetailsOpen] = React.useState(false);
 
   const syncFromSearch = React.useCallback(
@@ -116,7 +118,7 @@ function useCreateBookingCalendarController() {
     }
   }, [activeTab, date, isAdminOrMaker, pathname, viewMode]);
 
-  const frame = useQuery(api.calendar.query.getCalendarFrame);
+  const frame = useQuery(calendar.booking.getCalendarFrame, {});
   const frameLoading = frame === undefined;
   const visibleRange = React.useMemo(
     () => getVisibleRange(date, viewMode),
@@ -131,7 +133,7 @@ function useCreateBookingCalendarController() {
     endTime: queryEnd.getTime(),
   };
 
-  const bookings = useQuery(api.calendar.query.getCalendarBookings, {
+  const bookings = useQuery(calendar.booking.getCalendarBookings, {
     startTime: queryRange.startTime,
     endTime: queryRange.endTime,
     tab: activeTab,
@@ -190,7 +192,7 @@ function useCreateBookingCalendarController() {
     setViewMode("day");
   }
 
-  function handleOpenProjectDetails(projectId: Id<"projects">) {
+  function handleOpenProjectDetails(projectId: Id<"bookings">) {
     setSelectedProjectId(projectId);
     setIsDetailsOpen(true);
   }

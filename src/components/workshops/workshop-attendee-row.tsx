@@ -44,7 +44,7 @@ export type AttendeeInfo = {
   projectId: string;
   userId: string;
   name: string;
-  email: string;
+  email: string | null;
   status: string;
   pfpUrl: string | null;
   createdAt: number;
@@ -111,8 +111,10 @@ export function WorkshopAttendeeRow({
   onOpenProjectDetails?: (projectId: string) => void;
 }) {
   const colors = STATUS_COLORS[attendee.status] ?? STATUS_COLORS.pending;
-  const updateProject = useMutation(api.projects.mutate.updateProject);
-  const markProjectPaid = useMutation(api.projects.mutate.markProjectPaid);
+  const updateBookingStatus = useMutation(
+    api.bookings.bookings.updateBookingStatus,
+  );
+  const markBookingPaid = useMutation(api.bookings.payments.markBookingPaid);
   const transitions = WORKSHOP_TRANSITIONS[attendee.status] ?? [];
 
   // Payment dialog state
@@ -132,8 +134,8 @@ export function WorkshopAttendeeRow({
     }
 
     try {
-      await updateProject({
-        projectId: attendee.projectId as Id<"projects">,
+      await updateBookingStatus({
+        bookingId: attendee.projectId as Id<"bookings">,
         status: newStatus,
       });
       toast.success(
@@ -161,12 +163,14 @@ export function WorkshopAttendeeRow({
     }
     setIsPaying(true);
     try {
-      await markProjectPaid({
-        projectId: attendee.projectId as Id<"projects">,
+      await markBookingPaid({
+        bookingId: attendee.projectId as Id<"bookings">,
         receiptString: receiptNumber.trim(),
         paymentMode,
         proof: proof.trim(),
-        proofFiles: proofFiles.map((f) => f.storageId as Id<"_storage">),
+        proofFileIds: proofFiles.flatMap((f) =>
+          f.fileId ? [f.fileId as Id<"fileRecords">] : [],
+        ),
       });
       toast.success(`${attendee.name} → Payment recorded. Workshop confirmed.`);
       setPaymentDialogOpen(false);

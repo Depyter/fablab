@@ -72,11 +72,15 @@ async function createExtraUser(
   name: string,
   email: string,
 ) {
-  await ctx.t.mutation(internal.users.createUserProfile, {
-    userId,
-    name,
-    email,
-  });
+  await ctx.t.run((c) =>
+    c.db.insert("userProfile", {
+      userId,
+      name,
+      email,
+      privileges: [],
+      accountStatus: "active",
+    }),
+  );
   return {
     id: await profileIdBySubject(ctx.t, userId),
     t: ctx.t.withIdentity({ subject: userId, name }),
@@ -519,6 +523,16 @@ describe("Phase 5 publishing & discovery", () => {
         "category",
         "tags",
         "visibility",
+        "kind",
+        "status",
+        "pricing",
+        "images",
+        "samples",
+        "requirements",
+        "fileTypes",
+        "availableDays",
+        "materials",
+        "resources",
       ].sort(),
     );
     expect(first).toEqual({
@@ -531,7 +545,23 @@ describe("Phase 5 publishing & discovery", () => {
       category: "craft",
       tags: ["clay", "beginner"],
       visibility: "public",
+      kind: null,
+      status: "Available",
+      pricing: null,
+      images: [],
+      samples: [],
+      requirements: [],
+      fileTypes: [],
+      availableDays: [],
+      materials: [],
+      resources: [],
     });
+    // Public DTO must not leak inventory or internal cost fields.
+    expect(first).not.toHaveProperty("costPerUnitCents");
+    expect(first).not.toHaveProperty("currentStockMilli");
+    expect(JSON.stringify(first)).not.toMatch(
+      /costPerUnitCents|currentStockMilli|organizationId|priceBookId/,
+    );
 
     const craft = await ctx.t.query(
       api.publishing.discovery.listPublicEventTypes,

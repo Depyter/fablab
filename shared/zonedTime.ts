@@ -168,6 +168,40 @@ export function zonedDayStart(epochMs: number, timeZone: string): number {
 }
 
 /**
+ * Calendar-day bounds [startMs, endMs) in `timeZone` for the day containing
+ * `timestamp`. DST-aware: days can be 23/25 hours; a skipped midnight shifts
+ * forward and consecutive days share the same boundary instant.
+ */
+export function zonedDayBounds(
+  timeZone: string,
+  timestamp: number,
+): { startMs: number; endMs: number } {
+  if (!Number.isFinite(timestamp)) {
+    throw new Error("timestamp must be a finite epoch-ms number");
+  }
+  const w = wallPartsAt(timestamp, timeZone);
+  const startMs = wallTimeToEpoch(
+    { ...w, hour: 0, minute: 0, second: 0 },
+    timeZone,
+    { onGap: "shift-forward", onAmbiguous: "earlier" },
+  ).epochMs;
+  const nextDate = new Date(Date.UTC(w.year, w.month - 1, w.day + 1));
+  const endMs = wallTimeToEpoch(
+    {
+      year: nextDate.getUTCFullYear(),
+      month: nextDate.getUTCMonth() + 1,
+      day: nextDate.getUTCDate(),
+      hour: 0,
+      minute: 0,
+      second: 0,
+    },
+    timeZone,
+    { onGap: "shift-forward", onAmbiguous: "earlier" },
+  ).epochMs;
+  return { startMs, endMs };
+}
+
+/**
  * Quiet-hours for an IANA zone: if `ts` is inside the local quiet window,
  * returns the instant the window ends (wall-clock anchored, DST-correct);
  * otherwise returns `ts`. Overnight windows wrap past midnight.

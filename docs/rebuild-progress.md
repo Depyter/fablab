@@ -1,54 +1,72 @@
 # Rebuild Progress — Intermediary Working Log
 
 Branch: `rebuild/backend-v2` (off `rewrite/move-to-tanstack-start`)
-Maintained by the agent across sessions. Read `convex/backend.md` (as-is map),
-`docs/system-diagram.md` (target architecture), and `docs/formal-verification.md`
-(verification rig) for the full picture.
+Maintained by the agent across sessions. Read `convex/README.md` (current
+backend guide), `docs/system-diagram.md` (implemented architecture),
+`docs/formal-verification.md` (verification rig), and the archived pre-rebuild
+map at `docs/archive/legacy-backend.md` for the full picture.
 
 ## Status
 
 - [x] **Phase 0 — FabLab kernel** — ported workflow/pricing/labTime to `shared/` (commit `932d959` includes 0.5)
 - [x] **Phase 0.5 — Generalized Event Kernel** — generic engines in `shared/`; FabLab rules isolated to `shared/presets/fablab/` (swappable)
-- [x] **Dependency upgrade** — latest compatible (commit `f3c63e5`); TS pinned to 6.x (typescript-eslint has no TS7 parser yet)
-- [x] **Phase 1 — Tenancy, Identity, AuthZ** — orgs/memberships/invites/audit, privilege-gated org creation, org-scoped + global suspension, Better Auth trigger sync (create/update/delete), legacy `role` dropped after live backfill. Verification closed: both sub-agent reviews (logic + security) completed and all findings fixed (adapter-based ban mirror + session revocation, privileges↔BA role sync, effective-owner guards, exact-email invites + email-verification check + revoke, archive cascades, audit gaps, validation), regression tests added, `spec/phase1-protocol.qnt` TLC exhaustive pass (174,666 states, depth 17).
+- [x] **Dependency upgrade** — latest compatible (commit `f3c63e5`); TS pinned to 6.x (typescript-eslint has no TS7 parser yet); Cloudflare config via `cloudflare.config.ts`
+- [x] **Phase 1 — Tenancy, Identity, AuthZ** — orgs/memberships/invites/audit, privilege-gated org creation, org-scoped + global suspension, Better Auth trigger sync (create/update/delete), legacy global `role` dropped after live backfill. Verification closed: both sub-agent reviews (logic + security) completed and all findings fixed (adapter-based ban mirror + session revocation, privileges↔BA role sync, effective-owner guards, exact-email invites + email-verification check + revoke, archive cascades, audit gaps, validation), regression tests added, `spec/phase1-protocol.qnt` TLC exhaustive pass (174,666 states, depth 17).
 - [x] Phase 2 — Domain services (events/scheduling, catalog/inventory, files/moderation) — generic eventTypes/series/occurrences with zoned recurrence and resource-capacity checks, registrations with waitlist/check-in, catalog resources/materials (stock ledger)/price books quoted through the kernel, files gateway (magic-byte MIME sniffing, fail-closed all-results moderation, org-bound claims, grace purge). Two sub-agent reviews (logic + security); all P1/P2 findings fixed with regression tests. Formal: `spec/phase2-protocol.qnt` — TLC exhaustive pass (792k states, depth 17), Apalache depth 6, 1000-trace simulation, mutant-kill check.
 - [x] Phase 3 — Bookings core (projects/lines/payments/lifecycle/outbox) — generic bookings with frozen centavo line snapshots, occurrence seat sync (sessionId FK via registrations), stock allocation at approval with consumed-at-completion semantics, payments (unverified participant payments + staff confirmation, replay/remaining-balance caps, refund repair), declarative per-kind workflows with actor/guard rules, domain-event outbox. Two sub-agent reviews (logic + security); all High/Medium findings fixed with regression tests. Formal: `spec/phase3-bookings.qnt` — TLC exhaustive pass (5,571 states, depth 15), simulation pass; spec updated to final lifecycle semantics (stockConsumed history bit).
 - [x] Phase 4 — Comms + Notify — generic org-scoped comms (conversations/members/threads/messages/read cursors, authenticated presence, system messages), notify (templates as data with strict validated rendering + HTML escaping, settings/quiet-hours, idempotent notification queue with retry/dead-letter, reminder scheduling/dispatch), real outbox consumers with atomic per-event processing, backoff + dead-lettering + trust checks, cron wiring for all workers. Two sub-agent reviews (logic + security); all High/Medium findings fixed (squatting blocked, member gate, read-cursor race, own-message unread, offboarding cancellation, poison-pill isolation, quiet-hours delivery recheck + DST fix, notification ordering index, deterministic reference time, template validation/escaping, rate limits/audit) with regression tests. Formal: `spec/phase4-protocol.qnt` — TLC exhaustive pass (64,998 distinct states, depth 23) + 1000-trace simulation + mutant kill.
 - [x] Phase 5 — Publishing & discovery + registration ops — public org/event discovery with strict DTOs, visibility public/unlisted/private, category/tag/search (case-insensitive), RFC5545 iCal kernel + feed, approval-mode registrations (pendingApproval, approve/reject, shared approval helper wired into booking approval), transfers (privacy/state guards, code rotation, unified errors, rate limits), QR-ready check-in codes (length-prefixed derivation) + staff check-in-by-code + legacy code backfill, RFC4180 CSV export kernel with formula-injection mitigation, event feedback kernel + endpoints (post-occurrence gated). Two sub-agent reviews (logic + security); all findings fixed with regression tests. Formal: `spec/phase5-protocol.qnt` — TLC exhaustive pass (15,072 distinct states, depth 16) + 1000-trace simulation + mutant kills.
 - [x] Phase 6 — Comms product + money/platform — announcements (bounded fanout, control-char validation, idempotent per recipient; `announcement.generic` template + `commsAnnouncements`), notification preferences/opt-out center enforced at queue delivery + reminder dispatch, org analytics summary + bookings/payments CSV exports (staff-only, bounded, formula-safe), webhooks (owner/admin `webhooks.manage` policy, https-only SSRF-blocked URLs, 32+ char secrets + rotation, signed body envelope + timestamp freshness verify kernel with RFC 4231 vectors, deduped outbox fan-out, leased claim-based delivery worker with fair quotas + backoff/dead-letter + 10s timeout/manual redirects, cron), provider payment intents (15-min expiry reservations, create/cancel/settle/fail sharing guarded `recordPaymentRecord`, auto-paid on approval). Two sub-agent reviews (logic + security); all findings fixed with regression tests. Formal: `spec/phase6-protocol.qnt` — TLC exhaustive pass (515,520 distinct states, depth 21) + 1000-trace simulation + mutant kills.
-- [ ] Phase 7 — Legacy cutover: untangle new code from legacy helpers/constants/tables, fill frontend-required backend gaps, migrate frontend to rebuilt API, delete 25 legacy convex modules + 13 legacy tables + legacy tests, refresh docs
-- [ ] Phase 7 — Legacy cutover: migrate frontend to rebuild API, delete legacy convex modules/tables, regenerate docs
+- [x] **Phase 7 — Legacy cutover & retirement** — completed in the final cutover commit:
+  - **Decoupled + gap-filled rebuilt backend:** new modules now use `convex/lib/profileHelpers.ts`/`authz` only; gateway `fileRecords` claims/resolve; default-org resolution + `authzAction`; extended profile/role context + member-only auto-join + assignable-staff query; public catalog DTOs (pricing/kind/images/materials/resources/occurrences) + orgSlug default; eventType media/requirements/get-by-slug; occurrence single-create/update/cancel cascades + resource-line capacity + reschedule time-pricing guard + outbox `occurrence.rescheduled`/`occurrence.cancelled`/booking archival; public booked-slot availability; booking details/line CRUD/pricing/stock deltas/create-booking-from-service/status/details/payment partial+amend/proof uploads/cancelled-occurrence payment guard/intent expiry; chat nested linked conversations, paginated messages by immutable createdAt ordering, attachments + moderation, addable/search/title/thread-status, deadline-guarded archival/reactivation, presence DTO; calendar frame/bookings queries with privacy redaction; real Resend notification delivery with strict plain-text subjects + escaped HTML bodies + recipient validation; authenticated text-moderation action; analytics/CSV stay staff-only; immutable `domainEvents.snapshot` for payment verification race + trusted persisted payment values.
+  - **Frontend migrated:** 41 `src/` files moved from legacy `api.*` to rebuilt endpoints; zero legacy API module references, zero legacy table ID types, `@convex-dev/presence/react` removed; `src/` typecheck clean.
+  - **Dev data migrated and reconciled:** full legacy backup saved before writes; preflight → backfill → reconcile → second idempotent run (created nothing). **Money reconciles exactly at 3,897,000 cents** (legacy invoices = migrated bookings = booking lines, zero per-project deltas; zero payment deltas); stock/occurrence/chat/file counts reconcile cleanly. Ten pre-existing legacy dangling/unmatched references (references to deleted services, 2 threads whose projects were missing, 1 workshop project whose service/tuple was missing, 1 orphan receipt) were preserved/reported for manual follow-up rather than silently dropped. Temporary backfill/reconcile tooling and `phase7MigrationMap` were then deleted.
+  - **Legacy retired:** 25 legacy convex module files, legacy cron (`cleanOrphanedFiles`), presence component, 10 obsolete legacy test files, and all 13 legacy tables (+ temp map) removed; dev verified at exactly the 39 rebuilt schema tables (748 docs / 104 storage files preserved; legacy tables physically cleared via filtered import after backup). `test/helper.ts` rewritten to seed profiles directly; rate-limit buckets renamed to generic names; unused `@convex-dev/presence`/`@react-email/*`/`react-email`/`wrangler` deps/config removed; Next plugin removed from `tsconfig`; lint config now error-clean with no legacy downgrades.
+  - **Reviews + formal:** logic and security sub-agent reviews over the full 7.x backend gaps; all High/Medium findings fixed with regression tests (archiveEventType cascade parity, upload rate-limit placement, listBookings ordering, gateway material images/profile pics, moderation bypass explicit flag, catalog price/deletion integrity, registration org scoping/availability, notification escaping/double-escape/subject injection, migration stock rerun/reconcile/map collisions/owner/duplicate reads, cross-user idempotent image claims; createBooking idempotency/capacity/quantity pricing, createBookingFromService validations/overlap, service-job auto-paid on completion, assignment approval roles, flat-line/quantity/terminal-state line guards, partial markBookingPaid, intent expiry, outbox cancel notify + reschedule line filter + payment snapshot race, chat archive/reactivation, calendar privacy, windowed availability). Formal: `spec/phase7-protocol.qnt` (migration idempotency/money-stock conservation/reconcile-gated cutover + occurrence reschedule/cancel outbox) — TLC exhaustive pass (6,525 distinct states, depth 14), 1000-trace simulation, 6 mutants killed; wired into `verify:quint`. Accepted residuals documented below.
+  - **Docs refreshed:** `convex/README.md` rewritten as current backend guide; root `README.md` updated; `convex/backend.md` archived to `docs/archive/legacy-backend.md`; `docs/system-diagram.md`, `docs/rules.md`, `docs/formal-verification.md`, `AGENTS.md` updated.
 
 ## Verification evidence (current)
 
-- `bun run verify:kernel` — 108 tests (fast-check properties + exhaustive finite checks, incl. 900-combination policy matrix)
-- `bun run verify:z3` — 5 spec proofs (T1–T5)
-- `bun run verify:lemma` — Dafny proves `shared/verified/basisPoints.ts` (6 verified; needs `dafny` on PATH locally, CI installs it)
-- `bun run test:once` — 394/394 pass (35 files; incl. Phase 1–6 integration tests)
-- `bun run verify:quint` — Phase 1 (174,666 states, depth 17), Phase 2 (792,000 states, depth 17), Phase 3 (5,571 states, depth 15), Phase 4 (64,998 distinct states, depth 23), Phase 5 (15,072 distinct states, depth 16), Phase 6 (515,520 distinct states, depth 21) TLC exhaustive passes
-- `bun run check` — 0 errors (199 warnings: legacy convex rules downgraded to warn)
-- `bun run build` + `cf deploy --dry-run` (prod + preview modes) — pass
+- `bun run verify:kernel` — **13 test files / 113 tests** (fast-check properties + exhaustive finite checks, incl. 900-combination policy matrix + `zonedDayBounds` DST tests)
+- `bun run verify:z3` — **5 spec proofs** (T1–T5)
+- `bun run verify:lemma` — Dafny proves `shared/verified/basisPoints.ts` (**6 verified**; needs `dafny` on PATH locally, CI installs it)
+- `bun run test:once` — **34 files / 324 tests pass** (Phases 1–7 rebuilt integration/regression + pure frontend/shared tests; legacy characterization tests removed/rewritten)
+- `bun run verify:quint` — all **7** specs TLC exhaustive passes: Phase 1 (174,666 states, depth 17), Phase 2 (792,000 states, depth 17), Phase 3 (5,571 states, depth 15), Phase 4 (64,998 distinct states, depth 23), Phase 5 (15,072 distinct states, depth 16), Phase 6 (515,520 distinct states, depth 21), Phase 7 (6,525 distinct states, depth 14)
+- `bunx tsc --noEmit` — **0 errors**
+- `bun run check` — **0 errors, 0 warnings** (Biome + ESLint; no legacy rule downgrades)
+- `bun run build` — passes (Vite client + SSR; only chunk-size warning for 3D model viewer)
+- `bunx convex dev --once` — `Convex functions ready!`; dev deployment verified at exactly the 39 rebuilt schema tables (legacy tables/tooling removed, new data preserved)
 - Runtime probe in real Convex isolate (2026-12-20): Intl/DST/TextDecoder/BigInt all present and correct; probe removed after use
 
-## Assumptions made while user sleeps (please confirm/correct)
+## Cutover migration evidence (Phase 7)
 
-1. **Single-org-first, multi-tenant-ready:** `organizations` table + `orgId` on memberships from day one; FabLab will be the first org created via UI/admin flow. No org billing/quotas yet.
-2. **Org roles:** `owner > admin > staff > member` (legacy maker→staff, client→member). Platform-level legacy `role` on `userProfile` stays during transition; membership role is authoritative for new endpoints.
-3. **Org creation:** any authenticated active user can create an organization and becomes its owner.
-4. **Invitations:** email-based, 7-day expiry, roles admin/staff/member only (owner is granted in-app, never by invite). Accept requires matching profile email.
-5. **Suspension:** mirrored onto `userProfile` (`accountStatus`, `banReason`, `banExpiresAt`); expired bans auto-lift logically in wrappers. Ban/unban is legacy-admin only, synced to Better Auth best-effort via a scheduled internal action.
-6. **Phase 1 lands additively in `convex/`** (new `identity/` + `lib/authz.ts` + additive schema tables); legacy endpoints untouched until cutover phases.
-7. **Workshop sessions require a session** in the generalized model (from earlier discussion; legacy behavior preserved until Phase 2/3 cutover).
+- Backup of legacy + identity/org tables before writes: `/tmp/opencode/fablab-phase7-backup-20261221-042636` (local ephemeral backup); reports under `/tmp/opencode/phase7-{preflight,backfill,backfill-2,reconcile,reconcile-2}.json`.
+- Preflight counts: 8 projects, 5 services, 2 resources, 2 materials, 10 resourceUsage lines, 1 workshopSession, 1 receipt, 1 room / 11 threads / 74 messages / 11 reads, 40 file rows, 3 profiles.
+- First backfill migrated all mapped entities; reconcile money: legacy invoice total `3,897,000` = migrated bookings total `3,897,000` = booking lines total `3,897,000` cents, zero per-project deltas, zero payment delta. Stock opening movements and chat counts/timestamps/read cursors reconcile.
+- Second `runBackfill` pass created no new rows (idempotent); reconcile result identical.
+- Reconcile `ok:false` was solely 10 legacy dangling/unmatched references reported for manual follow-up: 7 references from legacy projects/resourceUsage to deleted services, 2 legacy threads referencing missing projects, 1 legacy workshop project tuple whose service was missing. Mapped rows are preserved; no data was discarded silently. Orphan legacy receipt has no project link and is preserved in the backup for manual handling.
+- After cutover, temporary migration module/test/map table and legacy tables/modules were removed; dev still holds the 39 rebuilt tables with all migrated rows/storage intact.
 
-## Open questions for the user (answered = update this file)
+## Resolved assumptions / decisions
 
-1. Org creation: anyone-authenticated (assumed) vs admin-only? Should FabLab's own org be seeded as a fixed slug (`fablab`) at deploy time?
-2. Role naming in UI: keep FabLab words (Maker/Client) via presets, or generic Staff/Member everywhere?
-3. Invitations: email-only (assumed) vs also direct-add by user search once profiles exist?
-4. Suspension: hard-block everything (assumed) vs read-only access while suspended?
-5. Should the legacy global `role` on `userProfile` be dropped at Phase 1→2 cutover once memberships carry roles, or kept as platform-admin flag only?
-6. Phase 2 order preference: Events/Scheduling first, or Catalog/Inventory first?
-7. Payments in generalized model: manual recording only (assumed for now), or card provider integration scoped into Phase 3?
+1. **Single-org-first, multi-tenant-ready:** `organizations` + `memberships` from day one; org-scoped endpoints resolve the oldest active membership as default org when `organizationId` is omitted; explicit org id wins. New profiles auto-join only orgs with explicit `autoJoinRole: "member"` (member-only, never staff); otherwise invite-only.
+2. **Org creation is privilege-gated:** requires `org.create` or `platform.admin` on profile (generic-first), creator becomes owner. Org roles `owner > admin > staff > member`; global legacy `role` was dropped after live backfill. Legacy-compatible UI role derived for compatibility (`platform.admin → admin`, `org.create → maker/staff`, org owner/admin → admin, staff → maker, member → client).
+3. **Suspension blocks everything;** mirrored on profile + Better Auth ban/session revocation. Org owners/admins can suspend org members (`suspendMember`).
+4. **Invitations:** email-only, 7-day expiry, roles admin/staff/member (owner granted in-app only), matching profile email required.
+5. **Money/quantities:** prices frozen at booking time in integer centavos; materials in integer milli-units with append-only stock ledger.
+6. **Payments:** manual/stub provider intents with 15-minute reservation expiry; unverified participant payments confirmed by staff; all booking-linked payment recording blocked on cancelled occurrences; refunds remain available.
+7. **Workshop sessions require a session** in the generalized model; occurrences link registrations/bookings via FK.
+8. **Files:** gateway `fileRecords` by `fileId` with magic-byte sniffing, fail-closed moderation, org-bound/uploader-checked claims; only explicit server env `ALLOW_UNMODERATED_FILES=true` enables skipped-moderation eligibility (never auto-derived from `VITE_ENV`).
+9. **Notify email:** real Resend component delivery; accepted semantics: delivery row/`sent` means accepted/enqueued by the Resend component (component owns provider delivery/retries; no Resend bounce webhook route yet).
+10. **Accepted residuals after cutover:** (a) org-scoped DTOs retain opaque `_storage` IDs for frontend compatibility while all URLs/claims are gateway-eligibility-gated and the legacy `files.getUrl` endpoint is deleted; (b) 10 pre-existing legacy dangling references listed above need product/manual cleanup; (c) the dev deployment's removed presence component may retain empty component-side metadata (0 rows; no code/config registers it — only dashboard cleanup if desired); (d) calendar staff-tier resource-tab visibility includes all org bookings by design; (e) text moderation is an authenticated preflight action + file/chat moderation background; catalog/booking free text is not queued for server-side moderation.
+
+## Remaining non-blocking follow-ups / open product questions
+
+1. UI role naming: keep FabLab words (Maker/Client) via presets vs generic Staff/Member? (preset mapping exists; product decision pending)
+2. Manual data cleanup for the 10 pre-existing legacy dangling references (deleted service refs / missing projects / orphan receipt) — engineering cutover intentionally preserved/reported rather than inventing records.
+3. Optional Resend delivery-event webhook for bounce/complaint visibility beyond component-side delivery/retries.
+4. Six placeholder dashboard routes remain (`projects`, `inventory`, `reports`, `services/index|add|$slug.edit`) and `/dashboard/users` link has no route; these are product UI follow-ups, not legacy API dependencies.
+5. Full queued server-side moderation for catalog/booking free text (currently preflight action + files/chat moderation).
 
 ## Working agreements
 
@@ -56,7 +74,7 @@ Maintained by the agent across sessions. Read `convex/backend.md` (as-is map),
 > formal-verification, review, and commit rules). The summary below is kept
 > in sync with it.
 
-- Generic kernel first; FabLab specifics only in `shared/presets/fablab/` (and later `convex/presets` equivalents if any).
+- Generic kernel first; FabLab specifics only in `shared/presets/fablab/`.
 - Every kernel primitive ships with tests; money/time/workflow invariants get property/exhaustive/Z3/Lemma treatment per `docs/formal-verification.md`.
 - Review (tests + lint + build) before marking a phase done; commit per completed phase.
 - Check `node_modules/convex/docs/` (installed version) before using unfamiliar Convex APIs; probe the real deployment for runtime questions when a definitive answer matters.

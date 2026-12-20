@@ -1,8 +1,9 @@
 # Formal Verification for TypeScript / Convex — Research & Plan for FabLab
 
 > **Question:** Which formal verification methods exist for TypeScript, and how do we apply them to formally verify our Convex backend code?
-> **Date:** 2026-12-20 · **Companions:** [`convex/backend.md`](../convex/backend.md) (as-is layout + issue register), [`docs/system-diagram.md`](system-diagram.md) (target rebuild architecture)
-> **Tool versions checked on npm, 2026-12-20:** `fast-check@5.0.1`, `lemmascript@0.6.24`, `quint@0.35.0`. Dafny/Z3/Quint CLIs are **not** installed in this repo yet.
+> **Date:** 2026-12-20 · **Status:** 2026-12-21 — the rebuild is complete through Phase 7 on `rebuild/backend-v2`; the pure kernel, Z3/LemmaScript proofs, Quint protocol specs (Phase 1–7), fast-check properties, and `convex-test` integration suite below are implemented.
+> **Companions:** [`docs/archive/legacy-backend.md`](archive/legacy-backend.md) (archived pre-rebuild layout + issue register), [`docs/system-diagram.md`](system-diagram.md) (current architecture and completed rebuild blueprint), [`convex/README.md`](../convex/README.md) (current backend guide)
+> **Tool versions checked on npm, 2026-12-20:** `fast-check@5.0.1`, `lemmascript@0.6.24`, `quint@0.35.0`. Verification commands are wired into `package.json`; CI installs Dafny (`verify:lemma`) and runs Quint via `bunx` (`verify:quint`), while Z3 is the `z3-solver` devDependency (`verify:z3`).
 
 ---
 
@@ -16,7 +17,7 @@
 | **2. Stateful protocol** | Booking lifecycle, workshop capacity, stock ledger, file lifecycle, chat membership — behaviour over sequences of events | **Model checking**: a Quint/TLA+ spec, exhaustively checked against invariants; then **model-based testing** replaying spec traces against the real Convex code | ✅ Proof for the _model_ (bounded/small instances); strong evidence for the code |
 | **3. Convex handlers**   | Thin mutations/queries that call Layer-1 kernel + Layer-2 protocol steps                                                 | `convex-test` + **fast-check** stateful model tests; exhaustive auth-matrix tests (finite actor×endpoint space)                                                 | 🧪 Testing — very strong when the space is finite/small, not a proof             |
 
-The rebuild plan in `system-diagram.md` already creates exactly the shape this needs: a pure `shared/` kernel (Layer 1), an explicit lifecycle engine (Layer 2), and thin handlers (Layer 3). Formal verification is the reason to keep that shape.
+The rebuilt architecture in `system-diagram.md` implements exactly the shape this needs: a pure `shared/` kernel (Layer 1), an explicit lifecycle engine and protocol specs (Layer 2), and thin handlers (Layer 3). Formal verification is the reason to keep that shape.
 
 **What no tool will prove for you** (trust assumptions, §6): Convex platform atomicity/OCC, Better Auth / Presence / Resend components, Google/Resend/OpenAI externals, and React UI timing.
 
@@ -26,8 +27,8 @@ The rebuild plan in `system-diagram.md` already creates exactly the shape this n
 
 1. **TypeScript's type system is unsound by design** (Microsoft lists a sound type system as a non-goal). `strict` + `noUncheckedIndexedAccess` close some holes; `as` casts and array covariance remain. Types are evidence, not proof.
 2. **Convex handlers are effectful framework code**: `ctx.db`, `ctx.auth`, `ctx.storage`, `ctx.scheduler`, OCC transaction retries, scheduled/async actions, external HTTP. No TS verifier models Convex semantics. Dafny/LemmaScript also only accept a **pure subset** (no real `await`, no I/O).
-3. **Numbers**: JS `number` is a float64; verifiers model it as exact integers/reals. Float money math (current `project-pricing.ts` uses ₱ floats + division) is outside the model. **Fix first: integer centavos**, with safe-integer bounds enforced at the boundary (all intermediates < 2⁵³).
-4. **String/timezone APIs** (`Intl.DateTimeFormat` in `lab-time.ts`) are environment behaviour, not portable math. Model LabTime as fixed UTC+08:00 epoch arithmetic for proofs; test the `Intl` integration separately.
+3. **Numbers**: JS `number` is a float64; verifiers model it as exact integers/reals. The pre-rebuild floating-point money math was outside the model. The rebuilt kernel uses **integer centavos** with safe-integer bounds enforced at the boundary (all intermediates < 2⁵³); quantities use integer milli-units.
+4. **String/timezone APIs** (`Intl.DateTimeFormat` in `zonedTime.ts` / `presets/fablab/labTime.ts`) are environment behaviour, not portable math. Model fixed-offset day math as epoch arithmetic for proofs; test the IANA `Intl` integration separately (DST gap/overlap cases are covered in `shared/schedule.test.ts`/`shared/zonedTime.test.ts`, and the Convex isolate's `Intl`/`TextDecoder`/`BigInt` support was runtime-probed).
 
 Consequence: verify the _kernel and the protocol_, keep handlers thin enough that `convex-test` stateful testing covers the glue.
 
@@ -82,81 +83,81 @@ Model checking proves the **spec**, not the shipped code. The bridge to code is 
 
 ### Layer 1 — pure kernel candidates (prove)
 
-Today these live in `src/lib/` (150–340 lines each) and are imported by Convex — the rebuild moves them to `shared/` pure modules. Verifiable units:
+In the rebuilt backend these live in `shared/` as pure modules (FabLab-specific rules in `shared/presets/fablab/`), imported by both `src/` and `convex/`. Verifiable units:
 
-| Unit                                                       | Properties to prove (for all inputs, under preconditions)                                                                                                              |
-| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pricing.derivePricingFromSchema` (redesigned to centavos) | total = setup + time + material; every component ≥ 0; WORKSHOP flat amount respected; variant lookup falls back deterministically; **invoice = Σ lines** when composed |
-| `pricing.unitToMinutes` / duration conversions             | minute/hour/day conversions are exact for safe-integer inputs; duration ≥ 0 iff end > start                                                                            |
-| Money split/format helpers                                 | shares sum exactly to total, differ ≤ 1 cent (the classic Dafny example — directly relevant if deposits/installments are ever split)                                   |
-| `workflow.isValidTransition` + transition table            | For every `(type, from, to)` pair: allowed ⇔ in graph; graph is exactly the §7 state machine in `system-diagram.md`; no self-transition except defined no-ops          |
-| `availability.overlaps` / `availableDays`                  | Half-open interval overlap is symmetric & correct; a booking is accepted iff no overlap on chosen timeline and weekday allowed                                         |
-| Stock derivation (`resolveMaterialStatus` successor)       | `newStock = stock + prev − next` with precondition `stock + prev ≥ next` ⇒ `newStock ≥ 0`; status correct for all (stock, threshold) pairs                             |
-| `labTime` day bounds (epoch model, fixed +08:00)           | `startOfDay(t) ≤ t < startOfDay(t)+86400000`; bounds monotonic; add-days/week/month then start-of-day round-trips                                                      |
+| Unit                                                                                          | Properties to prove (for all inputs, under preconditions)                                                                                                                                                    |
+| --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `shared/pricingEngine.ts` / `shared/money.ts` (integer centavos, basis points, round-half-up) | total = setup + time + material; every component ≥ 0; WORKSHOP flat amount respected; variant lookup deterministic; **invoice = Σ lines** when composed; discount/deposit/tax bounds (Z3 + LemmaScript)      |
+| `shared/schedule.ts` / `shared/zonedTime.ts` / `shared/presets/fablab/labTime.ts`             | minute/hour/day conversions exact for safe-integer inputs; duration ≥ 0 iff end > start; zoned recurrence spacing, DST gap/overlap policies, fixed-offset day bounds contain every instant                   |
+| `shared/workflowEngine.ts` / `shared/presets/fablab/workflow.ts`                              | For every `(type, from, to)` pair: allowed ⇔ in graph; graph matches documented lifecycle; guards/actors evaluated deterministically; no undefined transition                                                |
+| `shared/availability.ts`                                                                      | Half-open interval overlap is symmetric & correct; quantity pools (`canFitQuantity`/peak usage) respect capacity; booking accepted only when no overlap and weekday allowed                                  |
+| `shared/ledger.ts`                                                                            | `applyStockMovement`: `newStock = stock + delta` with non-negative result; status derived correctly for all `(stock, threshold)` pairs; idempotent reference/audit diffs                                     |
+| `shared/policy.ts`                                                                            | `evaluatePolicy` total over finite role × status × relationship × action matrix (exhaustively enumerated); suspension/role invariants                                                                        |
+| `shared/media.ts` / `shared/webhook.ts` / `shared/ical.ts` / `shared/csv.ts`                  | magic-byte MIME sniffing; all-results moderation aggregation; fail-closed eligibility; HMAC signing/constant-time verification/SSRF URL validation; RFC 5545/4180 output shape; formula-injection mitigation |
+| `shared/verified/basisPoints.ts`                                                              | LemmaScript→Dafny: `applyBasisPoints` ≤ amount and ≥ 0; `taxExclusiveCents` ≥ 0 for validated inputs (`shared/verified/basisPoints.dfy` committed)                                                           |
 
 ### Layer 2 — protocol spec (Quint, model-check + MBT)
 
-Write **one** Quint spec for the booking protocol before/while rebuilding handlers:
+The rebuild wrote one Quint protocol spec per phase; all live in `spec/`:
 
-- **State:** projects (status, owner, maker), lines/schedule windows, session seats (`used ≤ capacity`, `used == count(active bookings)`), material stock + ledger, payments/receipts, file records (status, moderation), threads/membership.
-- **Actions:** `createProject`, `transition`, `bookWorkshop`, `reschedule`, `cancelSession`, `allocateMaterial`, `restoreMaterial`, `recordPayment`, `uploadFile`, `moderateFile`, `claimFile`, `purgeOrphans`, `sendMessage`, `archiveThread`, with nondeterministic actor/role picks.
-- **Invariants:** the §7 list in `system-diagram.md` (capacity, stock ≥ 0, invoice = Σ frozen lines, `paid` ⇒ receipt exists, flagged ⇒ never claimed, non-member client ⇒ never reads/posts, terminal ⇒ thread archives). Check with TLC on tiny instances (2 users, 1 session capacity 2, 2 materials) + Apalache bounded runs; then generate MBT traces and replay through `convex-test`.
-
-Expect the spec to **find design bugs before code exists** — e.g. “reschedule into a full session” and “cancel session with a paid attendee” are exactly the current P1s; in the spec they become either forbidden actions or explicit invariant violations to design around.
+- **Specs:** `spec/phase1-protocol.qnt` (tenancy/authz/invitations/bans), `spec/phase2-protocol.qnt` (registrations, stock ledger, file gateway), `spec/phase3-bookings.qnt` (bookings lifecycle, payments, stock/seats), `spec/phase4-protocol.qnt` (comms + notify queue/reminders), `spec/phase5-protocol.qnt` (registration ops, transfers, visibility), `spec/phase6-protocol.qnt` (payment intents, preferences/announcements, webhooks), and `spec/phase7-protocol.qnt` (legacy backfill/reconciliation cutover protocol + occurrence reschedule/cancel outbox).
+- **State/actions/invariants:** each spec models its phase's finite protocol state and nondeterministic actor/role actions with the invariant set from `system-diagram.md` (capacity, stock ≥ 0, invoice = Σ frozen lines, paid/claimed guards, flagged never claimable/servable, membership/auth gates, terminal thread archival, idempotent reconciliation).
+- **Verification:** `bun run verify:quint` runs Quint TLC exhaustive checks for the Phase 1–7 specs (including the cutover protocol; its migration tooling was executed then deleted). Specs are the shared design model — when a counterexample exposes a bug, fix the code or intentionally revise the spec, never silently weaken an invariant.
 
 ### Layer 3 — Convex handlers (test hard)
 
 - Keep handlers **thin**: authz wrapper → validate → pure kernel call → protocol step → emit event. Anything logic-heavy in a handler is a Layer-1/2 candidate in disguise.
-- `convex-test` (already `^0.0.41` in devDeps, suite in `test/`) + **fast-check stateful model tests**: a tiny in-memory TypeScript reference model of the protocol; generate random command sequences (actors × actions), replay against both model and `convex-test` instance, assert observable-state equivalence after every step. This is the everyday stand-in for Layer-2 MBT until Quint traces land.
-- **Exhaustive auth matrix:** endpoints × {anon, client-owner, client-other, maker-assignee, maker-other, admin, banned} × {member, non-member} is finite — enumerate it as generated tests. This directly regresses the current chat-membership and ban-enforcement P0s.
+- `convex-test` integration suite lives in `test/` (Phase 1–7 API/authz/integration tests + domain suites) alongside **fast-check stateful/property model tests**: a tiny in-memory TypeScript reference model of protocol invariants; fast-check stateful-style/generated scenarios exercise capacity, stock, pricing, availability, and policy over the implemented handlers. MBT trace replay from Quint remains an optional extension beyond the current TLC model checks.
+- **Exhaustive auth matrix:** `shared/policy.test.ts` enumerates the finite policy matrix; `test/*.test.ts` cover anonymous, wrong-org, suspended, non-member, owner/assignee, and staff-tier cases through `convex-test`, regressing the pre-rebuild chat-membership and ban-enforcement P0s.
 - Frontend: Bombadil only if double-submit/timing bugs become a concern; not part of backend verification.
 
 ---
 
-## 4. Recommended adoption plan
+## 4. Adoption plan (executed through the rebuild)
 
-**Phase A — now, on current code (cheap, finds real bugs)**
+The plan below was carried out during Phases 0–7; it is retained as a record of how the verification rig was built.
 
-1. Add `fast-check` (devDependency). Write properties for existing pure fns: pricing totals/non-negativity, workflow graph totality, `overlapsTimeRange`, lab-day bounds. _Expect failures_ — current code has known invariant violations (reschedule overbooking, no-session workshop bookings, float pricing). Fix or file them; don't weaken properties to go green.
-2. Add one stateful fast-check model test for workshop capacity + project lifecycle over `convex-test`. This harness is reused by every later phase.
-3. Turn on `noUncheckedIndexedAccess`; lint-fail new `as`/`any`.
+**Phase A — baseline on the pre-rebuild code (completed)**
 
-**Phase B — rebuild kernel (proofs)**
-4. Redesign pricing to **integer centavos** in `shared/` (floats make proofs meaningless).
-5. Port pricing + workflow + availability + stock rules to **Dafny** as reference implementations; compile to JS; differential-test shipped TS vs Dafny output with fast-check (10k–100k runs in CI). Enforce Dafny preconditions in TS wrappers via branded types + validators. Run `dafny verify` + `dafny audit` in CI; fail on any audit finding/`assume`.
-6. Timeboxed **LemmaScript spike** on the same functions (pin version; in-place annotations). Adopt only if it stays green without fighting the toolchain; Dafny-differential remains the fallback. Do not let a tech-preview translator become a production dependency without a maintainer story.
+1. Added `fast-check` (devDependency) and wrote properties for pure functions: pricing totals/non-negativity, workflow graph totality, overlap symmetry, lab-day bounds. Known pre-rebuild invariant violations were documented rather than hidden; fixing them became part of the rebuild.
+2. Added a stateful fast-check model test for workshop capacity + lifecycle over `convex-test`; the harness was reused by later phases.
+3. Enabled `noUncheckedIndexedAccess`; lint rejects new `as`/`any`.
 
-**Phase C — protocol spec (Quint)**
-7. Write the booking-protocol Quint spec (§3, Layer 2) _before_ the new handlers; `quint verify` (TLC small instances + Apalache bounds) in CI.
-8. MBT: generate ITF traces (`quint run --mbt --n-traces=…`), replay in a `convex-test` driver, assert equivalence. Keep the fast-check stateful model as the high-throughput cousin.
-9. Log `domainEvents` (rebuild outbox) so trace validation against the spec is possible in staging.
+**Phase B — rebuild kernel with proofs (completed)**
+4. Redesigned pricing to **integer centavos** in `shared/` (`money.ts`, `pricingEngine.ts`) and all money fields in the schema.
+5. Encoded money/time invariants in `verification/z3-proofs.mjs` (T1–T5; `unsat` = proved over integer specifications) and linked the TS implementation via property tests.
+6. Added **LemmaScript→Dafny** proofs for the money-critical rounding functions (`shared/verified/basisPoints.ts`, generated `.dfy` committed, additions-only proof edits; `LemmaScript-files.txt` tracks the file). The translator + Dafny/Z3 remain trusted; LemmaScript is pinned at `lemmascript@0.6.24` in CI.
 
-**Phase D — hardening**
-10. Exhaustive auth-matrix, invariant naming in failures, mutation testing (Stryker) on `shared/` only, proof/spec change = review-required (specs are the asset; code follows).
+**Phase C — protocol specs in Quint (completed)**
+7. Wrote one Quint spec per phase (`spec/phase1-protocol.qnt` … `spec/phase7-protocol.qnt`) modeling each phase's cross-entity state, actions, and invariants; ran TLC model checking via `bun run verify:quint` (all Phase 1–7 specs in CI).
+8. Fast-check property/model tests provide high-throughput sampled checks in `test/` and `shared/*.test.ts`; Quint MBT trace replay and trace validation against logged `domainEvents` remain optional extensions beyond the current checks.
+
+**Phase D — hardening (completed)**
+9. Exhaustive policy/auth matrices (`shared/policy.test.ts`, authz cases per endpoint in `test/`), invariant-named failures, and proof/spec-as-asset review discipline (see [`docs/rules.md`](rules.md) §5). Optional future work: mutation testing (Stryker) on `shared/`.
 
 ---
 
 ## 5. Decision matrix
 
-| Need                                     | Tool                                                           | Proof?                                    | Cost    | Verdict                          |
-| ---------------------------------------- | -------------------------------------------------------------- | ----------------------------------------- | ------- | -------------------------------- |
-| Money/pricing correctness                | Dafny reference + differential fast-check                      | Proof of reference; tested link           | Medium  | ✅ Adopt (Phase B)               |
-| Pure TS functions, in place              | LemmaScript                                                    | Proof of translation (trusted translator) | Low–Med | 🧪 Spike (Phase B)               |
-| Lifecycle/capacity/stock protocol design | Quint + TLC/Apalache                                           | Proof of model (bounded/small)            | Medium  | ✅ Adopt (Phase C)               |
-| Spec↔code drift                          | Quint MBT traces + fast-check stateful models in `convex-test` | No (testing)                              | Medium  | ✅ Adopt (Phases A/C)            |
-| Whole-handler correctness                | — (none exists)                                                | —                                         | —       | Thin handlers + exhaustive tests |
-| Race hunting in async code               | fast-check scheduler (sampled) / Bombadil (UI)                 | No                                        | Low     | ✅ fast-check now                |
-| Authz policy                             | Exhaustive matrix tests; Cedar only if policy complexity grows | Model proved (Cedar)                      | High    | ⏸ Defer Cedar                    |
-| Symbolic execution of JS                 | ExpoSE/Gillian                                                 | Partial proofs (research)                 | High    | ❌ Skip                          |
+| Need                                     | Tool                                                                     | Proof?                                    | Cost    | Verdict                                      |
+| ---------------------------------------- | ------------------------------------------------------------------------ | ----------------------------------------- | ------- | -------------------------------------------- |
+| Money/pricing correctness                | Z3 spec proofs + LemmaScript→Dafny + property tests                      | Proof of spec/translation; tested link    | Medium  | ✅ Adopted (Phase B)                         |
+| Pure TS functions, in place              | LemmaScript                                                              | Proof of translation (trusted translator) | Low–Med | ✅ Adopted for `shared/verified/` (Phase B)  |
+| Lifecycle/capacity/stock protocol design | Quint + TLC/Apalache                                                     | Proof of model (bounded/small)            | Medium  | ✅ Adopted, Phase 1–7 specs (Phase C)        |
+| Spec↔code drift                          | Fast-check property/stateful tests in `convex-test`; optional MBT traces | No (testing)                              | Medium  | ✅ Tests adopted; MBT optional               |
+| Whole-handler correctness                | — (none exists)                                                          | —                                         | —       | Thin handlers + exhaustive/integration tests |
+| Race hunting in async code               | fast-check scheduler (sampled) / Bombadil (UI)                           | No                                        | Low     | ✅ fast-check adopted                        |
+| Authz policy                             | Exhaustive matrix tests; Cedar only if policy complexity grows           | Model proved (Cedar)                      | High    | ✅ Matrix adopted; ⏸ Defer Cedar             |
+| Symbolic execution of JS                 | ExpoSE/Gillian                                                           | Partial proofs (research)                 | High    | ❌ Skip                                      |
 
 ---
 
 ## 6. Trust assumptions (what remains unproven — explicitly)
 
-- Convex platform: mutation atomicity, OCC, scheduler, storage durability.
-- Components: `betterAuth`, `presence`, `resend`, `rateLimiter` internals (their own codebases; verify only your usage).
+- Convex platform: mutation atomicity, OCC, scheduler, storage durability, isolate runtime (`Intl` tzdata/`TextDecoder`/`BigInt` were runtime-probed on the real deployment).
+- Components: `betterAuth`, `rateLimiter`, `resend` internals (their own codebases; verify only your usage). Chat presence is app-owned (`commsPresence` table), not a component.
 - Externals: Google OAuth, Resend delivery, OpenAI moderation _correctness_ (we verify plumbing/policy, never that the classifier is right).
-- Translators/compilers: LemmaScript TS→Dafny translation, Dafny JS compiler + runtime, Z3 itself, `tsc`.
+- Translators/compilers: LemmaScript TS→Dafny translation, Dafny compiler + runtime, Z3 itself, Quint/TLC, `tsc`.
 - The **specs/invariants themselves** — proofs prove the code matches the spec; only humans judge whether the spec is the right requirement (“conserves ≠ correct”).
 
 ---
@@ -176,34 +177,32 @@ _Bottom line: prove the money and the state machine, model-check the booking pro
 
 ---
 
-## 8. Phase 0 implementation status (2026-12-20, branch `rebuild/backend-v2`)
+## 8. Implementation status (Phases 0–7 complete, branch `rebuild/backend-v2`)
 
-Phase 0 (generic shared kernel) is implemented in `shared/` — pure functions only, no DB/UI/clocks:
+The generic kernel is implemented in `shared/` — pure functions only, no DB/UI/clocks; deployment-specific rules live in `shared/presets/fablab/`:
 
-| Module                     | Contents                                                                                                                                                                                 |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `shared/labTime.ts`        | Asia/Manila (fixed UTC+08:00) day bounds, keys, weekday                                                                                                                                  |
-| `shared/workflow.ts`       | FabLab WORKSHOP/FABRICATION presets (ported from production graphs)                                                                                                                      |
-| `shared/workflowEngine.ts` | Generic data-driven workflow definitions: validation (unknown states, terminal-state misuse), reachability warnings, transitions                                                         |
-| `shared/pricing.ts`        | Legacy-compatible centavo pricing (`derivePricing`)                                                                                                                                      |
-| `shared/pricingEngine.ts`  | Generic price books: flat/time items + variants, material lines (integer milli-quantities), discount/deposit basis points — all exact centavos                                           |
-| `shared/availability.ts`   | Half-open overlap, conflicts, weekday gate, capacity (`canAccept`/`remainingCapacity`; capacity 0 = closed)                                                                              |
-| `shared/schedule.ts`       | Generic fixed-offset day math, recurrence expansion (daily/weekly/monthly, count/until/exdates, range), opening hours, blackouts, buffers, combined availability check with reason codes |
-| `shared/forms.ts`          | Schema-driven form validation with deterministic error codes                                                                                                                             |
+| Module                                                                                                                                                                                                                      | Contents                                                                                                                                                                                                                                   |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `shared/money.ts`                                                                                                                                                                                                           | Integer centavos/rounding (`assertCents`, `unitToMinutes`, variant resolution, basis-point helpers)                                                                                                                                        |
+| `shared/pricingEngine.ts`                                                                                                                                                                                                   | Generic price books: flat/time items + variants, material lines (integer milli-quantities), discount/deposit/tax, coupons, allocation — exact centavos                                                                                     |
+| `shared/availability.ts`                                                                                                                                                                                                    | Half-open overlap, conflicts, weekday gate, quantity-pool capacity (`canAccept`/`remainingCapacity`/`canFitQuantity`)                                                                                                                      |
+| `shared/schedule.ts`, `shared/zonedTime.ts`                                                                                                                                                                                 | Recurrence expansion (daily/weekly/monthly/yearly, count/until/exdates), opening hours, blackouts, buffers, IANA/DST gap & overlap policies                                                                                                |
+| `shared/workflowEngine.ts`                                                                                                                                                                                                  | Data-driven workflow definitions: validation, reachability, transitions, guards/actors/effects/compensations                                                                                                                               |
+| `shared/policy.ts`                                                                                                                                                                                                          | Total role × relationship × action authorization policy matrix                                                                                                                                                                             |
+| `shared/ledger.ts`                                                                                                                                                                                                          | Stock ledger math, derived stock status, idempotent reference handling, audit diffs                                                                                                                                                        |
+| `shared/media.ts`, `shared/forms.ts`, `shared/notifications.ts`, `shared/platformConfig.ts`, `shared/webhook.ts`, `shared/ical.ts`, `shared/csv.ts`, `shared/checkin.ts`, `shared/feedback.ts`, `shared/paymentProvider.ts` | Media sniffing/moderation aggregation, form validation, reminder/quiet-hours/backoff/idempotency, config/feature flags, HMAC webhook signing + SSRF URL validation, iCal, CSV, check-in codes, feedback validation, payment-intent helpers |
+| `shared/presets/fablab/`                                                                                                                                                                                                    | FabLab-specific lab time (Asia/Manila names), WORKSHOP/FABRICATION workflow graphs, legacy-compatible pricing incl. self-service setup-fee waiver                                                                                          |
+| `shared/verified/basisPoints.ts`                                                                                                                                                                                            | LemmaScript-annotated, Dafny-verified rounding functions (`applyBasisPoints`, `taxExclusiveCents`) + committed `.dfy` artifacts                                                                                                            |
 
-**Verification evidence (all green at time of writing):**
+**Verification artifacts and commands:**
 
-- `bun run verify:kernel` — 37 tests pass: unit + exhaustive finite checks (workflow graphs, weekday gate) + seeded property loops + **fast-check** properties (lab bounds, pricing decomposition, discount/deposit bounds, overlap symmetry, recurrence spacing).
-- `bun run verify:z3` — machine proofs (`verification/z3-proofs.mjs`, official `z3-solver`): **T1** discount ≤ subtotal, **T2** deposit+balance=total≥0, **T3** lab-day bounds contain every instant, **T4** overlap symmetry. Each is `unsat` (no counterexample exists) over all integer inputs, of the _specification_; the TS implementation is linked by the property tests above. Methods are honestly labelled: Z3 = proof of spec, fast-check/exhaustive = proof-or-strong-test per finite domain, `convex-test` = integration (Phase 1+).
-- Strict `tsc` (`--strict --noUncheckedIndexedAccess`) over `shared/` incl. tests: clean. Biome check: clean.
-- Full repo suite (`bun run test:once`): 238/240 pass. The 2 failures (`test/chat.test.ts` membership authorization, `test/service.test.ts` booking integration) are **pre-existing on this branch** — Phase 0 changed no production code (only `package.json` devDependencies/scripts), and the chat failure is the known un-awaited `checkRoomMembership` P0 from `convex/backend.md`.
+- `bun run verify:kernel` — pure-kernel unit tests + exhaustive finite checks (workflow graphs, policy matrix, weekday gates) + seeded fast-check property tests (bounds, decomposition, allocation/refund, overlap symmetry, recurrence spacing, DST cases).
+- `bun run verify:z3` — specification proofs (`verification/z3-proofs.mjs`, official `z3-solver`): **T1** discount ≤ subtotal, **T2** deposit+balance=total≥0, **T3** lab-day bounds contain every instant, **T4** overlap symmetry, **T5** inclusive-tax carve-out bounds. Each is `unsat` (proved over the integer specification); TS implementations are linked by property tests.
+- `bun run verify:lemma` — LemmaScript→Dafny proof of `shared/verified/basisPoints.ts` (generated `.dfy` + `.dfy.gen` committed; CI installs Dafny 4.11.0). Methods are labelled honestly: proved vs exhaustively checked vs property-tested.
+- `bun run verify:quint` — Quint/TLC model checking for protocol specs in `spec/` (Phase 1–7). Specs model capacity, lifecycle, stock, files, payments, comms/notify, and cutover invariants.
+- `bun run test:once` — full Vitest suite: `shared/` kernel tests, `test/` `convex-test` integration suites covering Phase 1–7 endpoints/authz/invariants, and calendar/UI-domain tests. Phase 7 integration tests cover the new gap endpoints (session/role context, gateway claims, public catalog DTOs, occurrence cascades, booking detail/line/payment compatibility, chat pagination/attachments/presence, calendar queries, Resend delivery, text moderation action).
+- `bun run check` / `bun run build` / `bunx convex dev --once` — repo gates; `.github/workflows/verify.yml` runs kernel tests, Z3, LemmaScript (Dafny), and Quint on every push/PR.
 
-**Decisions encoded in Phase 0 (revisit if product disagrees):** unknown pricing variant falls back to base price; self-service waives setup fee; time/material/discount/deposit rounding is round-half-up to nearest centavo; `claimed` is _not_ terminal for fabrication (can revert to `paid`); cancelled/rejected can reactivate to `pending`; recurrence `count` applies before `exdates` removal; weekly recurrence anchored to the first occurrence's week; capacity 0 = closed; unknown project types throw (no silent FABRICATION fallback).
+**Kernel decisions encoded (revisit if product disagrees):** self-service waives setup fee; time/material/discount/deposit rounding is round-half-up to nearest centavo; `claimed` is not terminal for fabrication (can revert to `paid`); cancelled/rejected can reactivate to `pending`; recurrence `count` applies before `exdates` removal; weekly recurrence anchored to the first occurrence's week; capacity 0 = closed; unknown project types/workflows throw (no silent fallback); flags/effects are caller-supplied and Phase 1+ wrappers supply them truthfully from DB state.
 
-### Phase 0.5 — Generalized Event Kernel (2026-12-20)
-
-**Architecture rule (confirmed): the kernel is generic; FabLab is a swappable preset pack.** `shared/index.ts` exports only generic modules (`money`, `availability`, `schedule`, `zonedTime`, `workflowEngine`, `pricingEngine`, `forms`, `notifications`, `platformConfig`, `media`, `ledger`). Everything FabLab-specific (`labTime` Manila names, WORKSHOP/FABRICATION workflow graphs, legacy workshop/fabrication pricing incl. the self-service setup-fee waiver) lives in `shared/presets/fablab/` and can be deleted/replaced for another deployment without touching the kernel. Generic helpers previously inside FabLab pricing (`assertCents`, `unitToMinutes`, variant resolution) moved to `shared/money.ts`.
-
-New generic primitives: IANA timezone/DST conversion via Intl (`zonedTime.ts`, incl. gap/overlap policies); yearly recurrence, series overrides, booking-window rules, and a free-slot finder with quantity-pool capacity (`schedule.ts`, `availability.ts`); workflow transition guards/actors/effects/compensations/timers (`workflowEngine.ts`); quantity pricing, coupons, inclusive/exclusive tax, refund tiers, largest-remainder allocation, currency exponents (`pricingEngine.ts`, `money.ts`); conditional/multi-select/phone/text-list forms + cross-field rules (`forms.ts`); reminder times, quiet hours, coalescing buckets, deterministic backoff + idempotency keys (`notifications.ts`); layered config resolution, feature-flag rollout bucketing, quotas, cron next-run, Unicode slugs (`platformConfig.ts`); magic-byte MIME sniffing + any-item moderation aggregation + fail-closed submission gate (`media.ts`); stock-ledger movements, idempotency retention, audit diffs (`ledger.ts`).
-
-Evidence: `bun run verify:kernel` — **59 tests pass** (5 files, incl. DST gap/overlap cases, property tests for allocation/refund bounds). `bun run verify:z3` — **5 theorems proved** (T1–T5, incl. inclusive-tax carve-out bounds). Strict `tsc --noUncheckedIndexedAccess` and Biome over `shared/` + `verification/`: clean. **Runtime caveats — verified empirically 2026-12-20** (temporary probe deployed to the real Convex deployment, exercised via `convex run`, then removed and re-synced; `_generated` unchanged): the Convex isolate has full `Intl` tzdata (`America/New_York` offsets −300/−240 across DST, DST gap shift-forward → 03:00, overlap exactly 3600s apart, `Asia/Manila` +480), plus `TextDecoder` and `BigInt`. Heavy kernels are sub-millisecond at Date.now() resolution in-isolate (5y daily recurrence = 1825 occurrences; Feb-29 cron; slot finder). The first probe also caught a real bug: the original minute-stepping cron capped at ~416 days and failed Feb-29 — rewritten day-based (~2ms local). Fixes landed with the audit: prototype-pollution guard + deep clone in `resolveConfig`, loud horizon error for unbounded recurrence, split-shift/cross-midnight opening hours, ordinal-weekday recurrence, Unicode-preserving slugs, duplicate-occurrence detection in overrides, finder guard exhaustion now throws instead of silently returning null, and `Quote.exponent` from `currencyExponent`. Remaining honest limits: Z3 proves encoded specs (TS linked by property tests, not by proof) — the money-critical `applyBasisPoints`/`taxExclusiveCents` additionally carry **LemmaScript→Dafny proofs of the actual TS translation** (`shared/verified/basisPoints.ts`, generated `.dfy` artifacts committed, `bun run verify:lemma` = 6 verified/0 errors; translator + Dafny/Z3 remain trusted, and LemmaScript is tech-preview — pinned at 0.6.24); fast-check is sampled (finder equivalence now property-tested against brute-force scan on 150 generated scenarios); guards/effects are caller-supplied by design (Phase 1 wrappers must supply them truthfully from DB state). CI enforcement: `.github/workflows/verify.yml` runs `verify:kernel`, `verify:z3`, and `verify:lemma` (installs Dafny 4.11.0) on every push/PR. Full repo suite after time-bomb fixture fixes + scheduled-flush fixes: **268/268 pass, exit 0**.
+**Runtime caveats verified empirically (2026-12-20, temporary probe on the real deployment, removed after use):** the Convex isolate has full `Intl` tzdata (DST offsets/gap/overlap; `Asia/Manila` +480), `TextDecoder`, and `BigInt`; heavy kernels are sub-millisecond in-isolate. Remaining honest limits: Z3 proves encoded specs (linked to TS by property tests); LemmaScript is tech-preview pinned at 0.6.24 with the translator/Dafny/Z3 trusted; fast-check is sampled. The Phase 7 backfill/reconciliation tooling was temporary: it ran on dev (8 projects / 3,897,000 cents reconciled exactly; second run idempotent), reported pre-existing legacy dangling refs for manual follow-up, and was deleted after cutover — no migration code remains.

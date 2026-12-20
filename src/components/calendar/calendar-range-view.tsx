@@ -41,7 +41,7 @@ interface CalendarRangeViewProps {
   viewMode: Exclude<CalendarViewMode, "day">;
   isLoading?: boolean;
   onSelectDay?: (date: Date) => void;
-  onOpenProjectDetails?: (projectId: Id<"projects">) => void;
+  onOpenProjectDetails?: (projectId: Id<"bookings">) => void;
   onOpenWorkshopEvent?: (serviceId: string, startTime: number) => void;
 }
 
@@ -195,13 +195,14 @@ function EventCard({
   compact?: boolean;
   dense?: boolean;
   showDetails?: boolean;
-  onOpenProjectDetails?: (projectId: Id<"projects">) => void;
+  onOpenProjectDetails?: (projectId: Id<"bookings">) => void;
   onOpenWorkshopEvent?: (serviceId: string, startTime: number) => void;
 }) {
   const canOpenProjectDetails =
     event.projectId !== null && onOpenProjectDetails !== undefined;
   const isWorkshopSlot =
     event.projectId === null &&
+    event.serviceId !== null &&
     event.serviceCategoryType === "WORKSHOP" &&
     onOpenWorkshopEvent !== undefined;
 
@@ -212,7 +213,7 @@ function EventCard({
       onClick={() => {
         if (event.projectId && onOpenProjectDetails) {
           onOpenProjectDetails(event.projectId);
-        } else if (isWorkshopSlot) {
+        } else if (isWorkshopSlot && event.serviceId && onOpenWorkshopEvent) {
           onOpenWorkshopEvent(event.serviceId, event.startTime);
         }
       }}
@@ -265,13 +266,14 @@ function WeekEventBlock({
 }: {
   event: WeekEventLayout;
   compact?: boolean;
-  onOpenProjectDetails?: (projectId: Id<"projects">) => void;
+  onOpenProjectDetails?: (projectId: Id<"bookings">) => void;
   onOpenWorkshopEvent?: (serviceId: string, startTime: number) => void;
 }) {
   const canOpenProjectDetails =
     event.projectId !== null && onOpenProjectDetails !== undefined;
   const isWorkshopSlot =
     event.projectId === null &&
+    event.serviceId !== null &&
     event.serviceCategoryType === "WORKSHOP" &&
     onOpenWorkshopEvent !== undefined;
 
@@ -282,7 +284,7 @@ function WeekEventBlock({
       onClick={() => {
         if (event.projectId && onOpenProjectDetails) {
           onOpenProjectDetails(event.projectId);
-        } else if (isWorkshopSlot) {
+        } else if (isWorkshopSlot && event.serviceId && onOpenWorkshopEvent) {
           onOpenWorkshopEvent(event.serviceId, event.startTime);
         }
       }}

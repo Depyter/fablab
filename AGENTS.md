@@ -25,5 +25,6 @@ Full canonical rulebook: `docs/rules.md` — generic-first architecture,
 kernel purity, Convex-specific rules, testing requirements, formal
 verification requirements (Z3 / LemmaScript / Quint per phase), review
 checklist, and commit conventions. Progress + open questions for the user
-live in `docs/rebuild-progress.md`. The as-is backend map is
-`convex/backend.md`; target architecture is `docs/system-diagram.md`.
+live in `docs/rebuild-progress.md`. The current backend guide is
+`convex/README.md`; current architecture is `docs/system-diagram.md`. The
+pre-rebuild backend map is archived at `docs/archive/legacy-backend.md`.

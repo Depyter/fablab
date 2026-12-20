@@ -1,6 +1,7 @@
 // Phase 2 catalog: price books stored as rows, quoted through the
 // generic kernel pricing engine (shared/pricingEngine.ts).
 import { ConvexError, v } from "convex/values";
+import { isCents } from "../../shared/money";
 import {
   type Coupon,
   type PriceBook as KernelPriceBook,
@@ -98,18 +99,32 @@ export const addPriceItem = authzMutation({
     const book = await loadBook(ctx, args.priceBookId, org._id);
     if (book.status !== "active")
       throw new ConvexError("Price book is archived");
-    if (args.kind === "flat" && args.amountCents === undefined) {
-      throw new ConvexError("flat items require amountCents");
-    }
-    if (
-      args.kind === "time" &&
-      (args.setupFeeCents === undefined ||
+    if (args.kind === "flat") {
+      if (args.amountCents === undefined) {
+        throw new ConvexError("flat items require amountCents");
+      }
+      if (
+        args.setupFeeCents !== undefined ||
+        args.timeRateCents !== undefined ||
+        args.unitName !== undefined
+      ) {
+        throw new ConvexError(
+          "flat items do not use setupFeeCents, timeRateCents, or unitName",
+        );
+      }
+    } else {
+      if (args.amountCents !== undefined) {
+        throw new ConvexError("time items do not use amountCents");
+      }
+      if (
+        args.setupFeeCents === undefined ||
         args.timeRateCents === undefined ||
-        args.unitName === undefined)
-    ) {
-      throw new ConvexError(
-        "time items require setupFeeCents, timeRateCents, and unitName",
-      );
+        args.unitName === undefined
+      ) {
+        throw new ConvexError(
+          "time items require setupFeeCents, timeRateCents, and unitName",
+        );
+      }
     }
     for (const [field, value] of [
       ["amountCents", args.amountCents],
@@ -141,6 +156,25 @@ export const addPriceItem = authzMutation({
         `Duplicate price item ${args.itemId} variant ${args.variantName ?? "Default"}`,
       );
     }
+    if (variantName !== undefined) {
+      const base = existing.find(
+        (r) => r.itemId === args.itemId && r.variantName === undefined,
+      );
+      if (!base) {
+        throw new ConvexError(
+          `Base price item required before adding variants for ${args.itemId}`,
+        );
+      }
+      if (base.kind !== args.kind) {
+        throw new ConvexError(
+          "Price item kind must match the base price item kind",
+        );
+      }
+    } else if (existing.some((r) => r.itemId === args.itemId)) {
+      throw new ConvexError(
+        `Base price item already exists for ${args.itemId}`,
+      );
+    }
     const priceItemId = await ctx.db.insert("priceItems", {
       priceBookId: book._id,
       itemId: args.itemId,
@@ -160,6 +194,198 @@ export const addPriceItem = authzMutation({
       details: `${args.itemId}:${variantName ?? "Default"} ${args.kind}`,
     });
     return { priceItemId };
+  },
+});
+
+export const updatePriceItem = authzMutation({
+  args: {
+    priceItemId: v.id("priceItems"),
+    variantName: v.optional(v.string()),
+    kind: v.optional(v.union(v.literal("flat"), v.literal("time"))),
+    amountCents: v.optional(v.number()),
+    setupFeeCents: v.optional(v.number()),
+    timeRateCents: v.optional(v.number()),
+    unitName: v.optional(
+      v.union(v.literal("minute"), v.literal("hour"), v.literal("day")),
+    ),
+  },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "catalog.manage");
+    const item = await ctx.db.get("priceItems", args.priceItemId);
+    if (!item) throw new ConvexError("Price item not found");
+    const book = await loadBook(ctx, item.priceBookId, org._id);
+    if (book.status !== "active") {
+      throw new ConvexError("Price book is archived");
+    }
+
+    let nextVariantName = item.variantName;
+    if (args.variantName !== undefined) {
+      nextVariantName = args.variantName ? args.variantName : undefined;
+      if (nextVariantName === "Default") {
+        throw new ConvexError(
+          'Variant name "Default" is reserved for the base price; omit variantName for base rows',
+        );
+      }
+    }
+    assertNonNegativeCents(args.amountCents, "amountCents");
+    assertNonNegativeCents(args.setupFeeCents, "setupFeeCents");
+    assertNonNegativeCents(args.timeRateCents, "timeRateCents");
+
+    const nextKind = args.kind ?? item.kind;
+    const nextAmountCents =
+      args.amountCents !== undefined ? args.amountCents : item.amountCents;
+    const nextSetupFeeCents =
+      args.setupFeeCents !== undefined
+        ? args.setupFeeCents
+        : item.setupFeeCents;
+    const nextTimeRateCents =
+      args.timeRateCents !== undefined
+        ? args.timeRateCents
+        : item.timeRateCents;
+    const nextUnitName =
+      args.unitName !== undefined ? args.unitName : item.unitName;
+
+    const rows = await ctx.db
+      .query("priceItems")
+      .withIndex("by_book", (q) => q.eq("priceBookId", book._id))
+      .collect();
+    if (item.variantName === undefined && nextVariantName !== undefined) {
+      throw new ConvexError("Cannot convert the base price row into a variant");
+    }
+    if (nextVariantName !== undefined) {
+      const base = rows.find(
+        (r) =>
+          r._id !== item._id &&
+          r.itemId === item.itemId &&
+          r.variantName === undefined,
+      );
+      if (!base) {
+        throw new ConvexError(
+          `Base price item required before updating variants for ${item.itemId}`,
+        );
+      }
+      if (base.kind !== nextKind) {
+        throw new ConvexError(
+          "Price item kind must match the base price item kind",
+        );
+      }
+    }
+    const siblings = rows.filter(
+      (r) => r._id !== item._id && r.itemId === item.itemId,
+    );
+    if (args.kind !== undefined && siblings.some((r) => r.kind !== nextKind)) {
+      throw new ConvexError(
+        "Price item kind must match other rows for this item",
+      );
+    }
+    if (
+      rows.some(
+        (r) =>
+          r._id !== item._id &&
+          r.itemId === item.itemId &&
+          (r.variantName ?? null) === (nextVariantName ?? null),
+      )
+    ) {
+      throw new ConvexError(
+        `Duplicate price item ${item.itemId} variant ${nextVariantName ?? "Default"}`,
+      );
+    }
+
+    if (nextKind === "flat") {
+      if (
+        args.setupFeeCents !== undefined ||
+        args.timeRateCents !== undefined ||
+        args.unitName !== undefined
+      ) {
+        throw new ConvexError(
+          "flat items do not use setupFeeCents, timeRateCents, or unitName",
+        );
+      }
+      if (nextAmountCents === undefined) {
+        throw new ConvexError("flat items require amountCents");
+      }
+    } else {
+      if (args.amountCents !== undefined) {
+        throw new ConvexError("time items do not use amountCents");
+      }
+      if (
+        nextSetupFeeCents === undefined ||
+        nextTimeRateCents === undefined ||
+        nextUnitName === undefined
+      ) {
+        throw new ConvexError(
+          "time items require setupFeeCents, timeRateCents, and unitName",
+        );
+      }
+    }
+
+    await ctx.db.patch("priceItems", item._id, {
+      variantName: nextVariantName,
+      kind: nextKind,
+      amountCents: nextKind === "flat" ? nextAmountCents : undefined,
+      setupFeeCents: nextKind === "time" ? nextSetupFeeCents : undefined,
+      timeRateCents: nextKind === "time" ? nextTimeRateCents : undefined,
+      unitName: nextKind === "time" ? nextUnitName : undefined,
+    });
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: ctx.actor.profile._id,
+      action: "priceItem.updated",
+      targetType: "priceItem",
+      targetId: item._id,
+      details: `${item.itemId}:${nextVariantName ?? "Default"} ${nextKind}`,
+    });
+    const updated = await ctx.db.get("priceItems", item._id);
+    if (!updated) throw new ConvexError("Price item not found");
+    return updated;
+  },
+});
+
+function assertNonNegativeCents(
+  value: number | undefined,
+  field: string,
+): void {
+  if (value === undefined) return;
+  if (!isCents(value)) {
+    throw new ConvexError(`${field} must be a non-negative safe integer`);
+  }
+}
+
+export const deletePriceItem = authzMutation({
+  args: { priceItemId: v.id("priceItems") },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "catalog.manage");
+    const item = await ctx.db.get("priceItems", args.priceItemId);
+    if (!item) throw new ConvexError("Price item not found");
+    const book = await loadBook(ctx, item.priceBookId, org._id);
+    if (book.status !== "active") {
+      throw new ConvexError("Price book is archived");
+    }
+    if (item.variantName === undefined) {
+      const rows = await ctx.db
+        .query("priceItems")
+        .withIndex("by_book", (q) => q.eq("priceBookId", book._id))
+        .collect();
+      const otherRows = rows.filter(
+        (r) => r._id !== item._id && r.itemId === item.itemId,
+      );
+      if (otherRows.length > 0) {
+        throw new ConvexError(
+          "Cannot delete the base price row while variants exist for this item",
+        );
+      }
+    }
+    await ctx.db.delete("priceItems", item._id);
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: ctx.actor.profile._id,
+      action: "priceItem.deleted",
+      targetType: "priceItem",
+      targetId: item._id,
+      details: `${item.itemId}:${item.variantName ?? "Default"}`,
+    });
   },
 });
 

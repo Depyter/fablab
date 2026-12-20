@@ -62,6 +62,26 @@ interface InventoryItemFormProps {
 
 const EMPTY_UPLOADED_FILES: Array<UploadedFile> = [];
 
+type BackendResourceStatus = "available" | "unavailable" | "maintenance";
+
+function toBackendResourceStatus(
+  status: ResourceStatusType,
+): BackendResourceStatus {
+  if (status === ResourceStatus.UNAVAILABLE) return "unavailable";
+  if (status === ResourceStatus.UNDER_MAINTENANCE) return "maintenance";
+  return "available";
+}
+
+function toFormResourceStatus(status: string | undefined): ResourceStatusType {
+  if (status === "unavailable" || status === ResourceStatus.UNAVAILABLE) {
+    return ResourceStatus.UNAVAILABLE;
+  }
+  if (status === "maintenance" || status === ResourceStatus.UNDER_MAINTENANCE) {
+    return ResourceStatus.UNDER_MAINTENANCE;
+  }
+  return ResourceStatus.AVAILABLE;
+}
+
 export function InventoryItemForm({
   itemType,
   mode = "add",
@@ -73,16 +93,15 @@ export function InventoryItemForm({
   const config = ITEM_CONFIG[itemType];
   const isEdit = mode === "edit";
 
-  const addResource = useMutation(api.resource.mutate.addResource);
-  const updateResource = useMutation(api.resource.mutate.updateResource);
-  const deleteResource = useMutation(api.resource.mutate.deleteResource);
-  const addImageToResource = useMutation(
-    api.resource.mutate.addImageToResource,
+  const addResource = useMutation(api.catalog.resources.createResource);
+  const updateResource = useMutation(api.catalog.resources.updateResource);
+  const deleteResource = useMutation(api.catalog.resources.deleteResource);
+  const setResourceImages = useMutation(
+    api.catalog.resources.setResourceImages,
   );
-  const deleteImageFromResource = useMutation(
-    api.resource.mutate.deleteImageFromResource,
+  const validateTextContent = useAction(
+    api.content.moderation.validateTextContent,
   );
-  const validateTextContent = useAction(api.moderation.validateTextContent);
 
   const handleThumbnailUploading = (isUploading: boolean) =>
     setThumbnailUploading(isUploading);
@@ -91,7 +110,7 @@ export function InventoryItemForm({
     name: initialValues?.name ?? "",
     description: initialValues?.description ?? "",
     type: initialValues?.type ?? "",
-    status: initialValues?.status ?? ResourceStatus.AVAILABLE,
+    status: toFormResourceStatus(initialValues?.status),
     thumbnail: initialValues?.thumbnail ?? [],
   };
 
@@ -115,19 +134,20 @@ export function InventoryItemForm({
 
       const actionPromise = isEdit
         ? updateResource({
-            id: initialValues?._id as Id<"resources">,
+            resourceId: initialValues?._id as Id<"catalogResources">,
             name: value.name,
             description: value.description,
             type: value.type,
-            status: value.status,
+            status: toBackendResourceStatus(value.status),
           })
         : addResource({
             name: value.name,
             description: value.description,
             category: itemType,
             type: value.type,
-            images: value.thumbnail as Array<Id<"_storage">>,
-            status: value.status,
+            quantityTotal: 1,
+            imageFileIds: value.thumbnail as Array<Id<"fileRecords">>,
+            status: toBackendResourceStatus(value.status),
           });
 
       toast.promise(actionPromise, {
@@ -147,7 +167,9 @@ export function InventoryItemForm({
     if (!initialValues?._id) return;
 
     toast.promise(
-      deleteResource({ id: initialValues._id as Id<"resources"> }),
+      deleteResource({
+        resourceId: initialValues._id as Id<"catalogResources">,
+      }),
       {
         loading: `Deleting ${config.title.toLowerCase()}...`,
         success: () => {
@@ -230,29 +252,22 @@ export function InventoryItemForm({
                   accept="*/*"
                   multiple={true}
                   value={initialImages}
-                  onAddFile={
-                    isEdit
-                      ? async (file) => {
-                          await addImageToResource({
-                            resource: initialValues?._id as Id<"resources">,
-                            image: file.storageId as Id<"_storage">,
-                          });
-                        }
-                      : undefined
-                  }
-                  onRemoveFile={
-                    isEdit
-                      ? async (file) => {
-                          await deleteImageFromResource({
-                            resource: initialValues?._id as Id<"resources">,
-                            image: file.storageId as Id<"_storage">,
-                          });
-                        }
-                      : undefined
-                  }
-                  onFilesChange={(files) =>
-                    field.handleChange(files.map((f) => f.storageId))
-                  }
+                  onFilesChange={(files) => {
+                    const fileIds = files.map((f) => f.fileId ?? f.storageId);
+                    field.handleChange(fileIds);
+                    if (isEdit && initialValues?._id) {
+                      void setResourceImages({
+                        resourceId: initialValues._id as Id<"catalogResources">,
+                        imageFileIds: fileIds as Array<Id<"fileRecords">>,
+                      }).catch((error) => {
+                        toast.error(
+                          error instanceof Error
+                            ? error.message
+                            : "Failed to update images",
+                        );
+                      });
+                    }
+                  }}
                   onUploadingChange={handleThumbnailUploading}
                   onUploadError={(error) => {
                     toast.error(error.message || "Failed to upload file");

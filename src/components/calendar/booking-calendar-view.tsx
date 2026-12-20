@@ -31,7 +31,7 @@ export function BookingCalendarView({
   viewMode: CalendarViewMode;
   visibleRange: CalendarVisibleRange;
   onSelectDay?: (date: Date) => void;
-  onOpenProjectDetails?: (projectId: Id<"projects">) => void;
+  onOpenProjectDetails?: (projectId: Id<"bookings">) => void;
   onOpenWorkshopEvent?: (serviceId: string, startTime: number) => void;
   activeTab: CalendarTab;
   isAdminOrMaker: boolean;

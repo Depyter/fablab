@@ -17,14 +17,14 @@ import {
 } from "../lib/authz";
 import { isSuspendedProfile } from "../lib/profileHelpers";
 
-const SEAT_HOLDING = [
+export const SEAT_HOLDING = [
   "registered",
   "confirmed",
   "checkedIn",
   "attended",
 ] as const;
 
-async function countSeatHolding(
+export async function countSeatHolding(
   ctx: { db: import("../_generated/server").MutationCtx["db"] },
   occurrenceId: Id<"occurrences">,
 ): Promise<number> {
@@ -103,6 +103,12 @@ export async function recountAndPromote(
   return promoted;
 }
 
+function assertEventTypeAvailable(eventType: Doc<"eventTypes">): void {
+  if (eventType.availability === "unavailable") {
+    throw new ConvexError("Event type is unavailable for registration");
+  }
+}
+
 /**
  * Core registration creation shared by the public endpoint and the
  * bookings lifecycle (same transaction). Assumes occurrence/type checks
@@ -119,6 +125,7 @@ export async function createRegistrationRecord(
   },
 ): Promise<{ registrationId: Id<"registrations">; status: string }> {
   const { occurrence, eventType } = args;
+  assertEventTypeAvailable(eventType);
   const duplicates = await ctx.db
     .query("registrations")
     .withIndex("by_occurrence_participant", (q) =>
@@ -285,6 +292,8 @@ export async function approvePendingRegistrationRecord(
       `Cannot approve a registration in status ${registration.status}`,
     );
   }
+  const eventType = await ctx.db.get("eventTypes", registration.eventTypeId);
+  if (eventType) assertEventTypeAvailable(eventType);
   const seatCount = await countSeatHolding(ctx, occurrence._id);
   const status = seatCount < occurrence.capacity ? "registered" : "waitlisted";
   await ctx.db.patch("registrations", registration._id, { status });
@@ -324,6 +333,7 @@ export const registerForOccurrence = authzMutation({
     if (eventType.status !== "active") {
       throw new ConvexError("Event type is archived");
     }
+    assertEventTypeAvailable(eventType);
     const isStaffTier =
       ctx.actor.orgRole === "owner" ||
       ctx.actor.orgRole === "admin" ||
@@ -479,6 +489,7 @@ export const transferRegistration = authzMutation({
     if (eventType.status !== "active") {
       throw new ConvexError("Event type is archived");
     }
+    assertEventTypeAvailable(eventType);
     const isStaffTier =
       ctx.actor.orgRole === "owner" ||
       ctx.actor.orgRole === "admin" ||
@@ -735,19 +746,21 @@ export const listRegistrationsForOccurrence = authzQuery({
 export const getMyRegistrations = authzQuery({
   args: {},
   handler: async (ctx) => {
-    const rows = await ctx.db
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "org.read");
+    const allRows = await ctx.db
       .query("registrations")
       .withIndex("by_participant", (q) =>
         q.eq("participantProfileId", ctx.actor.profile._id),
       )
       .order("desc")
       .collect();
+    const rows = allRows.filter((r) => r.organizationId === org._id);
     const out = [];
     for (const r of rows) {
       const occurrence = await ctx.db.get("occurrences", r.occurrenceId);
-      const eventType = occurrence
-        ? await ctx.db.get("eventTypes", occurrence.eventTypeId)
-        : null;
+      if (!occurrence || occurrence.organizationId !== org._id) continue;
+      const eventType = await ctx.db.get("eventTypes", occurrence.eventTypeId);
       out.push({
         ...r,
         occurrenceStartsAt: occurrence?.startsAt ?? null,

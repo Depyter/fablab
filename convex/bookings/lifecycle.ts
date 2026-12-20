@@ -17,7 +17,10 @@ import {
   createRegistrationRecord,
 } from "../events/registrations";
 import { writeAudit } from "../lib/audit";
-import { emitDomainEvent } from "./outbox";
+import { emitDomainEvent } from "./events";
+
+const ARCHIVE_TERMINAL_STATUSES = new Set(["cancelled", "rejected", "claimed"]);
+const ARCHIVAL_DELAY_MS = 24 * 60 * 60 * 1000;
 
 export type BookingKind = Doc<"bookings">["kind"];
 export type BookingStatus = Doc<"bookings">["status"];
@@ -240,7 +243,7 @@ async function totalPaidCents(
   );
 }
 
-async function stockReference(
+export async function stockReference(
   ctx: Pick<MutationCtx, "db">,
   materialId: Id<"catalogMaterials">,
   base: string,
@@ -270,6 +273,7 @@ async function allocateStock(
       .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
       .collect();
     for (const bm of mats) {
+      if (bm.quantityMilli <= 0) continue;
       const material = await ctx.db.get("catalogMaterials", bm.materialId);
       if (!material)
         throw new ConvexError("Booking material not found (deleted)");
@@ -301,6 +305,7 @@ async function releaseStock(
       .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
       .collect();
     for (const bm of mats) {
+      if (bm.quantityMilli <= 0) continue;
       const material = await ctx.db.get("catalogMaterials", bm.materialId);
       if (!material || material.organizationId !== booking.organizationId)
         continue;
@@ -410,6 +415,7 @@ export async function transitionBooking(
     to: BookingStatus;
     actorKind: BookingActorKind;
     actorProfileId: Id<"userProfile">;
+    actorIsOrgAdmin?: boolean;
   },
 ): Promise<{
   from: BookingStatus;
@@ -431,11 +437,22 @@ export async function transitionBooking(
       "Forbidden: participants cannot approve their own booking",
     );
   }
+  const assignedStaffExists =
+    !!booking.assignedStaffProfileId &&
+    booking.assignedStaffProfileId !== booking.participantProfileId;
+  const actorIsAssignee =
+    !!booking.assignedStaffProfileId &&
+    args.actorProfileId === booking.assignedStaffProfileId;
+  const actorIsOrgAdmin =
+    args.actorIsOrgAdmin === true ||
+    args.actorKind === "owner" ||
+    args.actorKind === "admin";
   const guards = {
-    makerAssigned:
-      !!booking.assignedStaffProfileId &&
-      booking.assignedStaffProfileId !== booking.participantProfileId &&
-      booking.assignedStaffProfileId === args.actorProfileId,
+    // Assignment is a precondition: an assigned staff member must exist and
+    // must not be the participant (blocks self-approval). Owner/admin org
+    // roles may approve bookings assigned to another staff member; ordinary
+    // staff may only approve when they are the assignee.
+    makerAssigned: assignedStaffExists && (actorIsAssignee || actorIsOrgAdmin),
   };
   const evaluation = evaluateTransition(def, {
     from,
@@ -521,10 +538,18 @@ export async function transitionBooking(
   // Entering completed consumes any allocated stock permanently: clear the
   // flag without a restore movement so later rewind+cancel cannot resurrect it.
   const finalStockAllocated = to === "completed" ? false : stockAllocated;
+  const now = Date.now();
+  const entersTerminal = ARCHIVE_TERMINAL_STATUSES.has(to);
+  const leavesTerminal = ARCHIVE_TERMINAL_STATUSES.has(from) && !entersTerminal;
   await ctx.db.patch("bookings", booking._id, {
     status: to,
     stockAllocated: finalStockAllocated,
     ...(to === "completed" ? { stockConsumed: true } : {}),
+    ...(entersTerminal
+      ? { archivalDeadline: now + ARCHIVAL_DELAY_MS }
+      : leavesTerminal
+        ? { archivalDeadline: undefined }
+        : {}),
   });
   await emitDomainEvent(ctx, {
     organizationId: booking.organizationId,
@@ -551,21 +576,22 @@ export async function transitionBooking(
     details: `${from}->${to}`,
   });
   // A booking might have been fully prepaid while pending (where the workflow
-  // graph denies pending->paid). Once staff approves it, re-evaluate the
-  // system paid transition so it does not stay indefinitely unpaid.
-  if (to === "approved") {
-    const freshApproved = await ctx.db.get("bookings", booking._id);
-    if (freshApproved && freshApproved.totalCents > 0) {
+  // graph may deny system->paid) or before completion. Whenever the new
+  // status allows a system-driven paid transition and recorded net payments
+  // cover the total, re-evaluate so prepaid bookings do not stay unpaid.
+  if (to !== "paid" && booking.totalCents > 0) {
+    const freshBooking = await ctx.db.get("bookings", booking._id);
+    if (freshBooking && freshBooking.totalCents > 0) {
       const paid = await totalPaidCents(ctx, booking._id);
-      if (paid >= freshApproved.totalCents) {
+      if (paid >= freshBooking.totalCents) {
         const paidEvaluation = evaluateTransition(def, {
-          from: "approved",
+          from: freshBooking.status,
           to: "paid",
           actor: "system",
         });
         if (paidEvaluation.allowed) {
           const paidResult = await transitionBooking(ctx, {
-            booking: freshApproved,
+            booking: freshBooking,
             to: "paid",
             actorKind: "system",
             actorProfileId: args.actorProfileId,

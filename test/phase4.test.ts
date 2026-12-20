@@ -393,7 +393,7 @@ describe("Phase 4 comms + notify", () => {
     ).rejects.toThrow(/RateLimited/);
   });
 
-  test("notify: templates, quiet hours, idempotency, retry backoff, delivery stub", async () => {
+  test("notify: templates, quiet hours, idempotency, retry backoff, resend delivery", async () => {
     const ctx = await setupUsers();
     const organizationId = await setupOrg(ctx);
     const harleyId = await profileIdBySubject(ctx.t, "1");
@@ -594,10 +594,11 @@ describe("Phase 4 comms + notify", () => {
     expect(afterTwo?.attempts).toBe(2);
     expect(afterTwo?.nextAttemptAt).toBe(baseNow + 30_000 + 60_000);
 
-    // Fix the recipient email; third attempt succeeds at the backoff timestamp.
+    // Fix the recipient email to a valid Resend test address; third attempt
+    // succeeds at the backoff timestamp.
     await ctx.t.run(async (c) => {
       await c.db.patch("userProfile", blankProfileId, {
-        email: "blank@example.com",
+        email: "delivered+blank@resend.dev",
       });
     });
     const thirdAttempt = await ctx.t.mutation(
@@ -626,6 +627,8 @@ describe("Phase 4 comms + notify", () => {
       "failed",
       "sent",
     ]);
+    expect(deliveries.every((d) => d.provider === "resend")).toBe(true);
+    expect(deliveries[2]?.providerMessageId).toBeTruthy();
     await expect(
       ctx.tHarley.query(api.notify.queue.listNotificationDeliveries, {
         organizationId,

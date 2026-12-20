@@ -19,6 +19,7 @@ import {
   type MutationCtx,
 } from "../_generated/server";
 import { ensureEntityConversation, postSystemMessage } from "../comms/chat";
+import { SEAT_HOLDING } from "../events/registrations";
 import { writeAudit } from "../lib/audit";
 import { authzQuery, requireOrganization } from "../lib/authz";
 import { enqueueNotification } from "../notify/queue";
@@ -26,8 +27,12 @@ import {
   cancelRemindersForAggregate,
   scheduleReminders,
 } from "../notify/reminders";
+import { transitionBooking } from "./lifecycle";
+
+export { emitDomainEvent } from "./events";
 
 const MAX_EVENT_ATTEMPTS = 5;
+const ARCHIVAL_DELAY_MS = 24 * 60 * 60 * 1000;
 const BOOKING_STATUSES = new Set([
   "pending",
   "approved",
@@ -44,31 +49,14 @@ function assertLimit(limit: number): void {
   }
 }
 
-export async function emitDomainEvent(
-  ctx: Pick<MutationCtx, "db">,
-  event: {
-    organizationId?: Id<"organizations">;
-    aggregateType: string;
-    aggregateId: string;
-    eventType: string;
-    payload: unknown;
-  },
-): Promise<void> {
-  await ctx.db.insert("domainEvents", {
-    organizationId: event.organizationId,
-    aggregateType: event.aggregateType,
-    aggregateId: event.aggregateId,
-    eventType: event.eventType,
-    payload: JSON.stringify(event.payload),
-    consumedAt: 0,
-    attempts: 0,
-    nextAttemptAt: 0,
-  });
-}
-
 type DomainEventRecord = Pick<
   Doc<"domainEvents">,
-  "_id" | "organizationId" | "aggregateType" | "aggregateId" | "eventType"
+  | "_id"
+  | "organizationId"
+  | "aggregateType"
+  | "aggregateId"
+  | "eventType"
+  | "snapshot"
 >;
 
 type DomainEventHandler = (
@@ -187,6 +175,47 @@ async function scheduleBookingReminders(
       startsAt: new Date(referenceTime).toISOString(),
     },
   });
+}
+
+async function loadOccurrenceForEvent(
+  ctx: MutationCtx,
+  payload: Record<string, unknown>,
+  event: DomainEventRecord,
+): Promise<{
+  occurrence: Doc<"occurrences">;
+  eventType: Doc<"eventTypes">;
+}> {
+  const occurrenceIdRaw = asString(payload.occurrenceId, "occurrenceId");
+  if (occurrenceIdRaw !== event.aggregateId) {
+    throw new Error(
+      `Event payload occurrenceId does not match aggregateId (${event.aggregateId})`,
+    );
+  }
+  const occurrenceId = ctx.db.normalizeId("occurrences", occurrenceIdRaw);
+  if (!occurrenceId) {
+    throw new Error(`Invalid occurrenceId: ${occurrenceIdRaw}`);
+  }
+  const occurrence = await ctx.db.get("occurrences", occurrenceId);
+  if (!occurrence) {
+    throw new Error(`Occurrence not found: ${occurrenceIdRaw}`);
+  }
+  if (
+    event.organizationId !== undefined &&
+    event.organizationId !== occurrence.organizationId
+  ) {
+    throw new Error(
+      "Event organizationId does not match occurrence organizationId",
+    );
+  }
+  const eventType = await ctx.db.get("eventTypes", occurrence.eventTypeId);
+  if (!eventType || eventType.organizationId !== occurrence.organizationId) {
+    throw new Error(`Event type not found for occurrence ${occurrenceIdRaw}`);
+  }
+  return { occurrence, eventType };
+}
+
+function isSeatHoldingStatus(status: string): boolean {
+  return (SEAT_HOLDING as ReadonlyArray<string>).includes(status);
 }
 
 async function loadTrustedPayment(
@@ -317,6 +346,18 @@ const HANDLERS: Record<string, DomainEventHandler> = {
         );
       }
     }
+    if (to === "cancelled" || to === "rejected" || to === "claimed") {
+      const deadline = booking.archivalDeadline;
+      const delay =
+        deadline !== undefined
+          ? Math.max(0, deadline - Date.now())
+          : ARCHIVAL_DELAY_MS;
+      await ctx.scheduler.runAfter(
+        delay,
+        internal.comms.chat.archiveConversationForBooking,
+        { bookingId: booking._id },
+      );
+    }
   },
   "booking.cancelled": async (payload, ctx, event) => {
     const { booking, participantName } = await loadBookingForEvent(
@@ -362,10 +403,30 @@ const HANDLERS: Record<string, DomainEventHandler> = {
       event,
     );
     const payment = await loadTrustedPayment(ctx, booking, payload);
+    // Amounts/references always come from the persisted payment. Verification
+    // uses the immutable event-time snapshot so a submission event queued
+    // before staff confirmation still renders payment.submitted, while the
+    // subsequent confirmation event renders payment.recorded.
     const amountCents = payment.amountCents;
     const reference = payment.reference;
-    const verified = payment.status === "recorded";
+    let verified = payment.status === "recorded";
+    if (event.snapshot) {
+      try {
+        const parsed: unknown = JSON.parse(event.snapshot);
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          "verified" in parsed &&
+          typeof (parsed as { verified?: unknown }).verified === "boolean"
+        ) {
+          verified = (parsed as { verified: boolean }).verified;
+        }
+      } catch {
+        // fall back to persisted payment status
+      }
+    }
     const templateKey = verified ? "payment.recorded" : "payment.submitted";
+    const dedupeKey = eventKey(event, templateKey);
     const { conversationId, threadId } = await bookingThreadForEvent(
       ctx,
       booking,
@@ -377,7 +438,7 @@ const HANDLERS: Record<string, DomainEventHandler> = {
       content: verified
         ? `Payment recorded: ${amountCents} minor units (ref ${reference}).`
         : `Payment submitted for verification: ${amountCents} minor units (ref ${reference}).`,
-      idempotencyKey: eventKey(event, "system-message"),
+      idempotencyKey: dedupeKey,
     });
     await enqueueNotification(ctx, {
       organizationId: booking.organizationId,
@@ -394,7 +455,7 @@ const HANDLERS: Record<string, DomainEventHandler> = {
         reference,
         verified,
       },
-      idempotencyKey: eventKey(event, `notification:${templateKey}`),
+      idempotencyKey: dedupeKey,
     });
   },
   "payment.refunded": async (payload, ctx, event) => {
@@ -447,6 +508,306 @@ const HANDLERS: Record<string, DomainEventHandler> = {
         amountCents,
       },
       idempotencyKey: eventKey(event, "notification:payment.refunded"),
+    });
+  },
+  "occurrence.rescheduled": async (payload, ctx, event) => {
+    const { occurrence, eventType } = await loadOccurrenceForEvent(
+      ctx,
+      payload,
+      event,
+    );
+    const startsAt =
+      payload.startsAt !== undefined
+        ? asNumber(payload.startsAt, "startsAt")
+        : occurrence.startsAt;
+    const endsAt =
+      payload.endsAt !== undefined
+        ? asNumber(payload.endsAt, "endsAt")
+        : occurrence.endsAt;
+    const previousStartsAt =
+      payload.previousStartsAt !== undefined
+        ? asNumber(payload.previousStartsAt, "previousStartsAt")
+        : startsAt;
+    const previousEndsAt =
+      payload.previousEndsAt !== undefined
+        ? asNumber(payload.previousEndsAt, "previousEndsAt")
+        : endsAt;
+    const changed = Array.isArray(payload.changed)
+      ? payload.changed.filter(
+          (value): value is string => typeof value === "string",
+        )
+      : [];
+    const scheduleChanged =
+      startsAt !== previousStartsAt ||
+      endsAt !== previousEndsAt ||
+      changed.includes("startsAt") ||
+      changed.includes("endsAt");
+    if (!scheduleChanged) return;
+    const startsAtIso = new Date(startsAt).toISOString();
+    const endsAtIso = new Date(endsAt).toISOString();
+    const linkedBookings = (
+      await ctx.db
+        .query("bookings")
+        .withIndex("by_occurrence", (q) => q.eq("occurrenceId", occurrence._id))
+        .collect()
+    ).filter(
+      (booking) =>
+        booking.organizationId === occurrence.organizationId &&
+        booking.status !== "cancelled" &&
+        booking.status !== "rejected",
+    );
+    const linkedParticipantIds = new Set<Id<"userProfile">>();
+    const newDurationMinutes = (endsAt - startsAt) / 60_000;
+    for (const booking of linkedBookings) {
+      linkedParticipantIds.add(booking.participantProfileId);
+      const lines = await ctx.db
+        .query("bookingLines")
+        .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+        .collect();
+      for (const line of lines) {
+        if (line.organizationId !== booking.organizationId) continue;
+        // Only update lines still tracking the previous occurrence window;
+        // intentionally different booking lines stay untouched.
+        if (
+          line.startsAt !== previousStartsAt ||
+          line.endsAt !== previousEndsAt
+        ) {
+          continue;
+        }
+        if (
+          line.startsAt === startsAt &&
+          line.endsAt === endsAt &&
+          line.durationMinutes === newDurationMinutes
+        ) {
+          continue;
+        }
+        await ctx.db.patch("bookingLines", line._id, {
+          startsAt,
+          endsAt,
+          durationMinutes: newDurationMinutes,
+        });
+      }
+      const { conversationId, threadId } = await bookingThreadForEvent(
+        ctx,
+        booking,
+      );
+      await postSystemMessage(ctx, {
+        organizationId: booking.organizationId,
+        conversationId,
+        threadId,
+        content: `Occurrence rescheduled to ${startsAtIso}.`,
+        idempotencyKey: eventKey(event, `system-message:${booking._id}`),
+      });
+      const participant = await ctx.db.get(
+        "userProfile",
+        booking.participantProfileId,
+      );
+      await cancelRemindersForAggregate(ctx, {
+        organizationId: booking.organizationId,
+        aggregateType: "booking",
+        aggregateId: booking._id,
+      });
+      await scheduleBookingReminders(
+        ctx,
+        booking,
+        participant?.name ?? "Participant",
+        startsAt,
+      );
+      await enqueueNotification(ctx, {
+        organizationId: booking.organizationId,
+        recipientProfileId: booking.participantProfileId,
+        channel: "email",
+        templateKey: "booking.rescheduled",
+        eventType: event.eventType,
+        aggregateType: "booking",
+        aggregateId: booking._id,
+        payload: {
+          title: booking.title,
+          startsAt: startsAtIso,
+          endsAt: endsAtIso,
+        },
+        idempotencyKey: eventKey(
+          event,
+          `notification:booking.rescheduled:${booking._id}`,
+        ),
+      });
+    }
+    const registrations = await ctx.db
+      .query("registrations")
+      .withIndex("by_occurrence_status", (q) =>
+        q.eq("occurrenceId", occurrence._id),
+      )
+      .collect();
+    for (const registration of registrations) {
+      if (registration.organizationId !== occurrence.organizationId) {
+        continue;
+      }
+      if (!isSeatHoldingStatus(registration.status)) continue;
+      if (linkedParticipantIds.has(registration.participantProfileId)) {
+        continue;
+      }
+      await enqueueNotification(ctx, {
+        organizationId: occurrence.organizationId,
+        recipientProfileId: registration.participantProfileId,
+        channel: "email",
+        templateKey: "occurrence.rescheduled",
+        eventType: event.eventType,
+        aggregateType: "occurrence",
+        aggregateId: occurrence._id,
+        payload: {
+          eventTypeName: eventType.name,
+          startsAt: startsAtIso,
+          endsAt: endsAtIso,
+        },
+        idempotencyKey: eventKey(
+          event,
+          `notification:occurrence.rescheduled:${registration._id}`,
+        ),
+      });
+    }
+  },
+  "occurrence.cancelled": async (payload, ctx, event) => {
+    const { occurrence, eventType } = await loadOccurrenceForEvent(
+      ctx,
+      payload,
+      event,
+    );
+    const actorProfileRaw = asString(payload.actorProfileId, "actorProfileId");
+    const actorProfileId = ctx.db.normalizeId("userProfile", actorProfileRaw);
+    if (!actorProfileId) {
+      throw new Error(`Invalid actorProfileId: ${actorProfileRaw}`);
+    }
+    const membership = await ctx.db
+      .query("memberships")
+      .withIndex("by_org_user", (q) =>
+        q
+          .eq("organizationId", occurrence.organizationId)
+          .eq("userProfileId", actorProfileId),
+      )
+      .first();
+    let actorKind: "owner" | "admin" | "staff" = "staff";
+    if (
+      membership?.status === "active" &&
+      (membership.role === "owner" ||
+        membership.role === "admin" ||
+        membership.role === "staff")
+    ) {
+      actorKind = membership.role;
+    }
+    const linkedBookings = (
+      await ctx.db
+        .query("bookings")
+        .withIndex("by_occurrence", (q) => q.eq("occurrenceId", occurrence._id))
+        .collect()
+    ).filter((booking) => booking.organizationId === occurrence.organizationId);
+    const activeLinkedBookings = linkedBookings.filter(
+      (booking) =>
+        booking.status !== "cancelled" && booking.status !== "rejected",
+    );
+    const linkedParticipantIds = new Set<Id<"userProfile">>(
+      activeLinkedBookings.map((booking) => booking.participantProfileId),
+    );
+    for (const booking of activeLinkedBookings) {
+      if (booking.status !== "pending" && booking.status !== "approved") {
+        continue;
+      }
+      const fresh = await ctx.db.get("bookings", booking._id);
+      if (
+        !fresh ||
+        (fresh.status !== "pending" && fresh.status !== "approved")
+      ) {
+        continue;
+      }
+      await transitionBooking(ctx, {
+        booking: fresh,
+        to: "cancelled",
+        actorKind,
+        actorProfileId,
+      });
+    }
+    const recipientIds: Array<Id<"userProfile">> = [];
+    const seenRecipients = new Set<Id<"userProfile">>();
+    const addRecipient = (profileId: Id<"userProfile">) => {
+      if (seenRecipients.has(profileId)) return;
+      seenRecipients.add(profileId);
+      recipientIds.push(profileId);
+    };
+    // Linked bookings that were not transitioned (completed/paid/claimed)
+    // have no booking.cancelled event of their own; notify their participants
+    // directly from the occurrence cancellation.
+    for (const booking of activeLinkedBookings) {
+      if (booking.status === "pending" || booking.status === "approved") {
+        continue;
+      }
+      addRecipient(booking.participantProfileId);
+    }
+    if (Array.isArray(payload.notifyProfileIds)) {
+      for (const value of payload.notifyProfileIds) {
+        if (typeof value !== "string") continue;
+        const profileId = ctx.db.normalizeId("userProfile", value);
+        if (!profileId) continue;
+        if (
+          seenRecipients.has(profileId) ||
+          linkedParticipantIds.has(profileId)
+        ) {
+          continue;
+        }
+        addRecipient(profileId);
+      }
+    } else {
+      const registrations = await ctx.db
+        .query("registrations")
+        .withIndex("by_occurrence_status", (q) =>
+          q.eq("occurrenceId", occurrence._id),
+        )
+        .collect();
+      for (const registration of registrations) {
+        if (registration.organizationId !== occurrence.organizationId) {
+          continue;
+        }
+        if (!isSeatHoldingStatus(registration.status)) continue;
+        if (
+          seenRecipients.has(registration.participantProfileId) ||
+          linkedParticipantIds.has(registration.participantProfileId)
+        ) {
+          continue;
+        }
+        addRecipient(registration.participantProfileId);
+      }
+    }
+    const startsAtIso = new Date(occurrence.startsAt).toISOString();
+    for (const recipientProfileId of recipientIds) {
+      await enqueueNotification(ctx, {
+        organizationId: occurrence.organizationId,
+        recipientProfileId,
+        channel: "email",
+        templateKey: "occurrence.cancelled",
+        eventType: event.eventType,
+        aggregateType: "occurrence",
+        aggregateId: occurrence._id,
+        payload: {
+          eventTypeName: eventType.name,
+          startsAt: startsAtIso,
+        },
+        idempotencyKey: eventKey(
+          event,
+          `notification:occurrence.cancelled:${recipientProfileId}`,
+        ),
+      });
+    }
+  },
+  "booking.updated": async (payload, ctx, event) => {
+    const { booking } = await loadBookingForEvent(ctx, payload, event);
+    const { conversationId, threadId } = await bookingThreadForEvent(
+      ctx,
+      booking,
+    );
+    await postSystemMessage(ctx, {
+      organizationId: booking.organizationId,
+      conversationId,
+      threadId,
+      content: "Booking details updated.",
+      idempotencyKey: eventKey(event, "system-message"),
     });
   },
 };
@@ -505,6 +866,25 @@ async function enqueueWebhookDeliveriesForEvent(
     .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
     .take(200);
   const eventId = String(event._id);
+  let webhookPayload = event.payload;
+  if (event.eventType === "occurrence.cancelled") {
+    // notifyProfileIds is an internal outbox routing hint; never expose it to
+    // webhook consumers (payload contract stays occurrenceId/eventTypeId/actor).
+    try {
+      const parsed: unknown = JSON.parse(event.payload);
+      if (
+        parsed !== null &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed)
+      ) {
+        const sanitized = { ...(parsed as Record<string, unknown>) };
+        delete sanitized.notifyProfileIds;
+        webhookPayload = JSON.stringify(sanitized);
+      }
+    } catch {
+      webhookPayload = event.payload;
+    }
+  }
   let enqueued = 0;
   for (const endpoint of endpoints) {
     if (!endpoint.active) continue;
@@ -526,7 +906,7 @@ async function enqueueWebhookDeliveriesForEvent(
       endpointId: endpoint._id,
       eventId,
       eventType: event.eventType,
-      payload: event.payload,
+      payload: webhookPayload,
       status: "pending",
       attempts: 0,
       nextAttemptAt: now,

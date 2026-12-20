@@ -95,14 +95,19 @@ const RATE_LIMITS = {
     period: MINUTE,
     capacity: 5,
   },
-  // 5 project bookings/min per user (fixed window — no burst allowance)
-  validateText: {
+  // Text-moderation preflight: 30 checks/min per user, bursts up to 10.
+  validateTextContent: {
     kind: "token bucket" as const,
     rate: 30,
     period: MINUTE,
     capacity: 10,
   },
-  createProject: { kind: "fixed window" as const, rate: 5, period: MINUTE },
+  // 5 service bookings/min per user (fixed window — no burst allowance)
+  createServiceBooking: {
+    kind: "fixed window" as const,
+    rate: 5,
+    period: MINUTE,
+  },
   // Note: Email/password rate limiting is handled by Better Auth's built-in
   // rate limiter configured in auth.ts (customRules for "/sign-in/email"
   // and "/sign-up/email"). Convex-level rate limits are not needed here.

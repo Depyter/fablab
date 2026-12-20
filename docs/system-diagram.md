@@ -1,529 +1,423 @@
-# FabLab — System Diagram & Rebuild Blueprint
+# FabLab — System Diagram & Rebuild Architecture
 
-> **Purpose:** one visual map of the whole system — first **as it exists today** (the messy code we mapped in [`convex/backend.md`](../convex/backend.md)), then a **clean-slate target architecture** to rebuild against.
-> **Branch mapped:** `rewrite/move-to-tanstack-start` · **Date:** 2026-12-20
-> **How to read:** §1–3 = current reality (diagrams of the existing code). §4–9 = rebuild target (diagrams + rules + phased plan). Pink/red nodes in current-state diagrams = known hotspots from the P0/P1 register in `convex/backend.md` §10.
+> **Status:** rebuild complete through Phase 7 (legacy cutover) on `rebuild/backend-v2`; blueprint Phases 0–8 below are all complete. The architecture described here is implemented in the current tree; legacy modules and legacy tables have been removed.
+> **How to read:** §1 = completion status; §2–4 = the current system, data model, and core flows; §5 = lifecycle and invariants; §6 = implemented design principles; §7 = current backend layout; §8 = phase history/status; §9 = disposition of pre-rebuild issues.
+> **Companions:** [`convex/README.md`](../convex/README.md) (current backend guide), [`docs/archive/legacy-backend.md`](archive/legacy-backend.md) (archived pre-rebuild layout + issue register, historical only), [`docs/formal-verification.md`](formal-verification.md), [`docs/rules.md`](rules.md), [`docs/rebuild-progress.md`](rebuild-progress.md).
 
 ---
 
-## 1. Current system diagram (as-is)
+## 1. Status at a glance
+
+| Area                | State                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Frontend            | TanStack Start + Vite + Cloudflare Workers; file routes under `src/app/` (`_public`, `_private` dashboard, `/api/auth/$` proxy); migrated to rebuilt API                                                                                                                                                                                                                           |
+| Backend             | Convex deployment with generic bounded-context modules under `convex/`; Better Auth component + rateLimiter + Resend components; rebuilt tables only                                                                                                                                                                                                                               |
+| Shared kernel       | `shared/` pure TS kernel + `shared/presets/fablab/` + `shared/verified/` (LemmaScript→Dafny)                                                                                                                                                                                                                                                                                       |
+| Protocol specs      | `spec/phase1-protocol.qnt` … `spec/phase7-protocol.qnt` (Quint)                                                                                                                                                                                                                                                                                                                    |
+| Migration / cutover | Temporary backfill/reconciliation tooling executed on dev and deleted; no migration code remains. Dev legacy data reconciled exactly: 8 projects / 3,897,000 cents; second run idempotent. Pre-existing legacy dangling refs (deleted service references, 2 missing-project threads, 1 orphan receipt, 1 unmatched workshop tuple) were reported and accepted for manual follow-up |
+| Legacy code         | Legacy modules, legacy tables, and legacy tests removed; `convex/constants.ts` kept for frontend/file-gateway compatibility constants; `convex/betterAuth/` stays                                                                                                                                                                                                                  |
+
+Pre-rebuild hotspots fixed by the rebuild: `projects/` nexus replaced by explicit bookings + lines; tuple workshop joins replaced by `occurrenceId` FKs; chat membership gates awaited on every endpoint; storage URLs go through the files gateway; server-side moderation is all-results/fail-closed for files; pricing lives in pure centavo kernel; profile/bans sync via Better Auth triggers.
+
+---
+
+## 2. Current system diagram
 
 ```mermaid
 flowchart TB
     PUB["Public visitor"]
-    CLI["Client"]
-    MAK["Maker / Admin"]
+    CLI["Client / member"]
+    STAFF["Staff / owner / admin"]
 
-    subgraph FE["Frontend — TanStack Start (src/)"]
-        PAGES["Public pages<br/>services, workshops"]
-        PRIV["Private dashboard<br/>projects, calendar, chat, inventory"]
-        HOOKS["Hooks: use-file-upload,<br/>use-chat, presence, calendar"]
-        AUTHC["authClient<br/>convexClient plugin"]
-        SSR["SSR: getToken ferry<br/>+ /api/auth/$ catch-all proxy"]
+    subgraph FE["Frontend — TanStack Start (src/) on Cloudflare Workers"]
+        PUBLIC["_public routes<br/>services, discovery, login"]
+        PRIVATE["_private dashboard<br/>projects/bookings, calendar, chat, workshops, inventory, reports"]
+        APIROUTE["/api/auth/$<br/>Better Auth proxy"]
+        CLIENT["ConvexReactQuery<br/>authClient + shared kernel helpers"]
+    end
+
+    subgraph SH["shared/ — pure kernel"]
+        KERNEL["money · pricingEngine · schedule · zonedTime · availability<br/>workflowEngine · policy · ledger · media · forms · notifications<br/>platformConfig · webhook · ical · csv · checkin · feedback · paymentProvider"]
+        PRESET["presets/fablab/<br/>labTime · workflow · pricing"]
+        VERIFIED["verified/basisPoints.ts<br/>Dafny-proven rounding"]
     end
 
     subgraph CVX["Convex backend (convex/)"]
-        HELP["helper.ts<br/>authQuery / authMutation wrappers"]
-        PROJ["projects/<br/>query + mutate + helper<br/>lifecycle, pricing, invoice sync"]
-        WS["workshopSessions/ + calendar/<br/>sessions, capacity, calendar lanes"]
-        CAT["Catalog<br/>services/ resource/ materials/"]
-        CHAT["chat/ + presence.ts<br/>rooms threads messages"]
-        FILES["files.ts + moderation.ts<br/>upload ledger, OpenAI moderation"]
-        USERS["users.ts + auth.ts<br/>profiles, roles, bans"]
-        REP["reports/query.ts<br/>staff analytics"]
-        EM["emails/<br/>sendEmail + FabLabEmail"]
+        AUTHZ["lib/authz.ts<br/>authzQuery / authzMutation / authzAction<br/>org membership + suspension gates"]
+        ID["identity/<br/>orgs · memberships · profiles"]
+        EVT["events/<br/>eventTypes · occurrences · registrations<br/>feedback · workshopEvents"]
+        CAT["catalog/<br/>resources · materials + ledger · priceBooks"]
+        BOOK["bookings/<br/>bookings · lines · queries · payments<br/>paymentIntents · lifecycle · availability"]
+        CAL["calendar/booking.ts<br/>read model"]
+        COMMS["comms/<br/>chat · presence"]
+        FILES["filesGateway/<br/>files · claims · moderationPolicy"]
+        CONTENT["content/moderation.ts<br/>text preflight"]
+        NOTIFY["notify/<br/>queue · templates · settings · reminders<br/>announcements · preferences · resend"]
+        PUBMOD["publishing/discovery.ts<br/>public DTOs + iCal"]
+        REP["reporting/exports.ts<br/>analytics + CSV"]
+        WH["webhooks/<br/>endpoints · delivery worker"]
+        OUTBOX["bookings/outbox.ts<br/>domainEvents worker"]
     end
 
-    subgraph COMP["Convex components"]
-        BA["betterAuth<br/>component DB: user/session/account/jwks"]
-        PRES["presence component"]
-        RL["rateLimiter component"]
-        RES["resend component"]
+    subgraph COMP["Convex components + storage"]
+        BA["betterAuth component<br/>user/session/account/jwks"]
+        RL["rateLimiter"]
+        RES["resend"]
+        DB[("Convex DB<br/>rebuilt tables")]
+        STOR[("Convex storage")]
     end
 
-    STOR[("Convex storage<br/>blobs")]
-    GOOG["Google OAuth"]
-    OAI["OpenAI<br/>omni-moderation-latest"]
-    RESEND["Resend API<br/>fablab.harleyvan.com DNS"]
-    CRON["Cron: hourly<br/>cleanOrphanedFiles"]
-    SCHED["Scheduler runAfter(0)<br/>email + archive in 24h"]
+    subgraph JOBS["Crons + scheduler"]
+        CRON["daily 03:05 UTC: files purge<br/>30s: outbox<br/>1m: notifications · reminders · webhooks"]
+    end
 
-    PUB --> PAGES
-    CLI --> PRIV
-    MAK --> PRIV
-    PRIV --> HOOKS
-    PAGES --> HOOKS
-    HOOKS -->|"api.* queries/mutations"| HELP
-    AUTHC -->|"sign-in / sign-up"| SSR
-    SSR -->|"/api/auth/* proxied"| BA
-    GOOG -->|"OAuth callback"| BA
-    AUTHC -->|"Convex JWT"| CVXJWT["ctx.auth.getUserIdentity<br/>subject = Better Auth user id"]
-    CVXJWT -.-> HELP
+    subgraph EXT["External services"]
+        GOOG["Google OAuth (production)<br/>email+password (preview/dev)"]
+        OAI["OpenAI moderation"]
+        RESEND["Resend API"]
+        PH["PostHog"]
+    end
 
-    HELP --> PROJ
-    HELP --> WS
-    HELP --> CAT
-    HELP --> CHAT
-    HELP --> FILES
-    HELP --> USERS
-    HELP --> REP
-
-    PROJ -->|"reads service pricing<br/>+ deliverable resources"| CAT
-    PROJ -->|"slot counter ±1 by<br/>(service,startTime,date) tuple"| WS
-    PROJ -->|"bootstraps room+thread<br/>System messages"| CHAT
-    PROJ -->|"scheduleProjectUpdateEmail<br/>12 trigger sites"| EM
-    PROJ -->|"claimFiles unawaited in createProject"| FILES
-    WS -->|"updateAndNotify / cancel<br/>fans out to projects"| PROJ
-    WS -->|"calendar frames<br/>from projects + usages"| PROJ
-    CHAT -->|"moderateMessage scheduled"| FILES
-    FILES -->|"moderateFileUpload<br/>filename + image only"| OAI
-    EM --> RES
-    RES --> RESEND
-    CHAT --> PRES
-    USERS -->|"adminUpdateUser bans<br/>not checked by wrappers"| BA
-    PROJ --> SCHED
-    SCHED --> EM
-    SCHED --> CHAT
-    CRON -->|"deletes ALL orphaned<br/>files + blobs"| FILES
+    PUB --> PUBLIC
+    CLI --> PRIVATE
+    STAFF --> PRIVATE
+    PUBLIC --> CLIENT
+    PRIVATE --> CLIENT
+    CLIENT -->|"typed api.* calls"| AUTHZ
+    PUBLIC -->|"publicQuery DTOs"| PUBMOD
+    PRIVATE --> APIROUTE --> BA
+    GOOG --> BA
+    BA -->|"triggers: profile sync"| ID
+    AUTHZ --> ID
+    AUTHZ --> EVT
+    AUTHZ --> CAT
+    AUTHZ --> BOOK
+    AUTHZ --> CAL
+    AUTHZ --> COMMS
+    AUTHZ --> FILES
+    AUTHZ --> CONTENT
+    AUTHZ --> NOTIFY
+    AUTHZ --> REP
+    AUTHZ --> WH
+    AUTHZ --> RL
+    BOOK -->|"frozen price quotes"| CAT
+    BOOK -->|"seat/registration sync"| EVT
+    BOOK -->|"stock ledger deltas"| CAT
+    BOOK -->|"gateway claims"| FILES
+    BOOK -->|"emit domainEvents"| OUTBOX
+    EVT -->|"resource capacity via catalog"| CAT
+    EVT -->|"outbox events"| OUTBOX
+    COMMS -->|"gateway attachments"| FILES
+    COMMS -->|"moderation action"| OAI
+    FILES --> OAI
     FILES --> STOR
-    CAT -->|"ALL storage.getUrl direct<br/>bypasses files.getUrl policy"| STOR
-    PROJ -->|"storage.getUrl direct<br/>covers, pfps, proofs"| STOR
-    HELP --> RL
-
-    classDef hot fill:#fde8e8,stroke:#c0392b,color:#7b1410;
-    class CHAT,WS,FILES hot;
+    CONTENT --> OAI
+    NOTIFY --> RES --> RESEND
+    OUTBOX -->|"system messages/archival"| COMMS
+    OUTBOX -->|"notification + reminder enqueue"| NOTIFY
+    OUTBOX -->|"fan-out deliveries"| WH
+    WH -->|"signed HTTPS POST"| EXT
+    PUBMOD -->|"gateway file resolution"| FILES
+    CRON --> FILES
+    CRON --> OUTBOX
+    CRON --> NOTIFY
+    CRON --> WH
+    KERNEL -.-> FE
+    KERNEL -.-> CVX
+    PRESET -.-> KERNEL
+    VERIFIED -.-> KERNEL
+    CLIENT --> PH
+    AUTHZ --> DB
+    ID --> DB
+    EVT --> DB
+    CAT --> DB
+    BOOK --> DB
+    COMMS --> DB
+    NOTIFY --> DB
+    WH --> DB
+    PUBMOD --> DB
+    REP --> DB
 ```
-
-**Hotspots visible in the current shape** (details in `convex/backend.md` §10):
-
-1. `projects/` is the nexus — every other module reads/writes through it, and pricing is re-derived from _current_ catalog prices on almost every sync.
-2. `workshopSessions/` joins bookings by a **tuple** `(serviceId, bookingStartTime, labDay)` — there is no `sessionId` on projects.
-3. `chat/` membership gate is inert (un-awaited `checkRoomMembership`) and missing on most endpoints.
-4. `files.ts` policy (`getUrl` owner/flagged checks) is bypassed by direct `ctx.storage.getUrl` in catalog + projects queries.
-5. `moderation.ts` is frontend-enforced for text, async/fail-open for files/messages, and only inspects `results[0]`.
-6. Pricing/workflow/time libs live in `src/lib/` and are imported by the Convex bundle — backend depends on frontend code.
 
 ---
 
-## 2. Current data model (as-is)
+## 3. Current data model
 
 ```mermaid
 erDiagram
-    userProfile ||--o{ projects : "owns (userId)"
-    userProfile ||--o{ projects : "assignedMaker"
-    userProfile ||--o{ roomMembers : "member of"
-    userProfile ||--o{ threads : "creates"
-    userProfile ||--o{ threadReads : "read cursor"
-    userProfile ||--o{ files : "uploadedBy"
-    services ||--o{ projects : "booked via"
-    services ||--o{ workshopSessions : "has sessions"
-    services ||--o{ resourceUsage : "priced in"
-    services }o--o{ resources : "resources array"
-    services }o--o{ materials : "FABRICATION materials array"
-    projects ||--o{ resourceUsage : "ledger lines"
-    projects ||--o{ threads : "projectId (assumes 1)"
-    projects }o--o{ receipts : "receipt one-way FK"
-    projects }o--o{ workshopSessions : "NO FK - tuple join"
-    workshopSessions }o--o{ resources : "session resources"
-    workshopSessions }o--o{ materials : "availableMaterials"
-    resourceUsage }o--o{ resources : "optional resource"
-    resourceUsage }o--o{ materials : "materialsUsed snapshots"
-    rooms ||--o{ threads : "contains"
-    rooms ||--o{ roomMembers : "has"
-    rooms ||--o{ messages : "denormalized room"
-    threads ||--o{ messages : "contains"
-    threads ||--o{ threadReads : "read by"
-    files }o--o{ _storage : "storageId tracked row"
-    userProfile }o--o{ _storage : "profilePic"
-    services }o--o{ _storage : "images and samples"
+    UserProfile ||--o{ Membership : "profile"
+    Organization ||--o{ Membership : "org"
+    Organization ||--o{ Invitation : "invites"
+    Organization ||--o{ EventType : "owns"
+    EventType ||--o{ EventSeries : "series"
+    EventSeries ||--o{ Occurrence : "occurrences"
+    EventType ||--o{ Occurrence : "type"
+    Occurrence ||--o{ Registration : "registrations"
+    UserProfile ||--o{ Registration : "participant"
+    Registration ||--o{ EventFeedback : "feedback"
+    EventType }o--o{ CatalogResource : "eventTypeResources"
+    EventType }o--o{ CatalogMaterial : "eventTypeMaterials"
+    Organization ||--o{ CatalogResource : "catalog"
+    Organization ||--o{ CatalogMaterial : "catalog"
+    CatalogMaterial ||--o{ StockMovement : "ledger"
+    Organization ||--o{ PriceBook : "priceBooks"
+    PriceBook ||--o{ PriceItem : "items"
+    EventType }o--|| PriceBook : "pricing"
+    UserProfile ||--o{ FileRecord : "uploadedBy"
+    Organization ||--o{ Booking : "bookings"
+    UserProfile ||--o{ Booking : "participant"
+    EventType ||--o{ Booking : "service"
+    Occurrence ||--o{ Booking : "event seat"
+    Booking ||--o{ BookingLine : "lines"
+    BookingLine ||--o{ BookingMaterial : "materials"
+    CatalogMaterial ||--o{ BookingMaterial : "allocated"
+    Booking ||--o{ Payment : "payments"
+    Booking ||--o{ PaymentIntent : "intents"
+    Booking ||--o{ DomainEvent : "aggregate"
+    Organization ||--o{ CommsConversation : "conversations"
+    CommsConversation ||--o{ CommsMember : "members"
+    CommsConversation ||--o{ CommsThread : "threads"
+    CommsThread ||--o{ CommsMessage : "messages"
+    CommsThread ||--o{ CommsRead : "read cursors"
+    CommsConversation ||--o{ CommsPresence : "presence"
+    Organization ||--o{ NotificationTemplate : "templates"
+    UserProfile ||--o{ Notification : "recipient"
+    Notification ||--o{ NotificationDelivery : "deliveries"
+    UserProfile ||--o{ Reminder : "reminders"
+    Organization ||--o{ WebhookEndpoint : "endpoints"
+    WebhookEndpoint ||--o{ WebhookDelivery : "deliveries"
 ```
 
-Pain points baked into this shape: no `sessionId` FK, receipts point nowhere (no backlink/index), two different pricing-snapshot shapes, `projects.files` is `string[]` holding storage IDs, denormalized counters (`usedUpSlots`, `messageCount`, `totalInvoice`) maintained by convention, dead fields (`projects.moderation*`, `rooms/threads.unreadCount`), unused indexes.
+### Table groups (`convex/schema.ts`)
+
+| Group                        | Tables                                                                                                                                                   |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tenancy / identity           | `organizations`, `memberships`, `invitations`, `auditEvents`, `userProfile`                                                                              |
+| Events / scheduling          | `eventTypes`, `eventSeries`, `occurrences`, `registrations`, `eventFeedback`, `eventTypeResources`, `eventTypeMaterials`                                 |
+| Catalog / inventory          | `catalogResources`, `catalogMaterials`, `stockMovements`, `priceBooks`, `priceItems`                                                                     |
+| Files                        | `fileRecords`                                                                                                                                            |
+| Bookings / payments / outbox | `bookings`, `bookingLines`, `bookingMaterials`, `payments`, `paymentIntents`, `domainEvents`                                                             |
+| Comms                        | `commsConversations`, `commsMembers`, `commsThreads`, `commsMessages`, `commsReads`, `commsPresence`                                                     |
+| Notifications                | `notificationTemplates`, `notificationSettings`, `notifications`, `notificationDeliveries`, `reminders`, `commsAnnouncements`, `notificationPreferences` |
+| Webhooks                     | `webhookEndpoints`, `webhookDeliveries`                                                                                                                  |
+
+Deleted at cutover: legacy tables `files`, `services`, `resources`, `materials`, `resourceUsage`, `projects`, `workshopSessions`, `receipts`, `rooms`, `roomMembers`, `threads`, `threadReads`, `messages`, and the temporary `phase7MigrationMap`. No legacy tables remain.
 
 ---
 
-## 3. Current core flows (as-is)
+## 4. Core flows
 
-### 3.1 Book → pay → claim (fabrication), with side effects
+### 4.1 Book → approve → pay → complete/claim
 
 ```mermaid
 sequenceDiagram
     actor C as Client
     participant FE as TanStack FE
-    participant BA as Better Auth component
-    participant CV as Convex projects/
-    participant CAT as Catalog
-    participant OAI as OpenAI moderation
-    participant CH as Chat
-    participant EM as Resend emails
-
-    C->>FE: sign in (Google or preview email/pw)
-    FE->>BA: /api/auth/* (proxied)
-    BA-->>FE: session + Convex JWT
-    C->>FE: submit booking form
-    FE->>CV: moderation.validateTextContent (frontend preflight only, fail-open)
-    FE->>CV: files.trackUpload per file
-    CV->>OAI: schedule moderate (filename + image_url only)
-    FE->>CV: createProject
-    CV->>CAT: resolveService (must be Available) + fileTypes + availability overlap
-    CV->>CV: insert project(pending) + usage, pricing snapshot (materialCost=0)
-    CV->>CV: syncProjectTotalInvoice (re-derive from CURRENT catalog prices)
-    CV->>CH: ensureProjectRoom + createProjectThread (System seed message)
-    CV->>EM: schedule email runAfter(0) to owner
-    Note over CV: claimFiles NOT awaited here
-    actor S as Maker/Admin
-    S->>CV: updateUsagePricing (manual pricing + stock moves)
-    CV->>CV: invoice re-sync preferring stored snapshots (this sync only)
-    S->>CV: markProjectPaid (creates receipt, bypasses applyStatusChange)
-    S->>CV: updateProject status=claimed
-    CV->>CV: schedule archiveProjectThread in 24h
-    CV->>EM: status email (generic copy for claimed)
+    participant B as bookings/
+    participant CAT as catalog/
+    participant EVT as events/
+    participant FL as filesGateway/
+    participant OUT as outbox worker
+    C->>FE: submit service/booking form
+    FE->>FL: trackUpload + poll getFileStatuses (moderation-gated)
+    FE->>B: createBookingFromService / createBooking
+    B->>CAT: quote priceBook at creation (frozen centavo lines)
+    B->>EVT: create/attach occurrence registration (seat checked in-tx)
+    B->>FL: claim attachments + attached files (awaited, fail-closed)
+    B->>OUT: emit booking.created
+    OUT->>OUT: conversation + system message + email notification + reminders
+    actor S as Staff
+    S->>B: assignStaff
+    S->>B: transitionBookingStatus approved (stock allocated for service_job)
+    C->>B: recordPayment (unverified) / staff confirmPayment / markBookingPaid
+    B->>B: recordPaymentRecord enforces caps/replay; totalPaidCents recomputed
+    B->>OUT: emit payment.recorded + statusChanged
+    S->>B: transition completed (consumes stock), then paid/claimed
+    B->>OUT: emit booking.statusChanged/cancelled
+    OUT->>OUT: archive linked conversation in 24h; enqueue webhooks/emails
 ```
 
-### 3.2 Upload + moderation (as-is)
+### 4.2 Upload → moderation → claim
 
 ```mermaid
 sequenceDiagram
-    actor U as Any authed user
-    participant FE as Frontend hook
+    actor U as Authenticated user
+    participant FE as use-file-upload
+    participant FG as filesGateway/files.ts
     participant ST as Convex storage
-    participant CV as files.ts
-    participant OAI as OpenAI
-
-    U->>FE: pick files
-    FE->>CV: generateUploadUrl (unmetered)
-    FE->>ST: POST bytes directly
+    participant OAI as OpenAI moderation
+    U->>FE: choose file
+    FE->>FG: generateUploadUrl
+    FE->>ST: direct upload bytes
     ST-->>FE: storageId
-    FE->>CV: trackUpload (client MIME preferred, 100MB cap)
-    CV->>CV: insert files row status=orphaned
-    CV->>OAI: schedule moderateFileUpload (if key set, else pre-clear moderatedAt)
-    FE->>CV: subscribe getFileStatuses (blocks submit while unmoderated)
-    alt flagged
-        CV->>ST: delete blob, row status=flagged (row never swept)
-    else clean / API error (fail-open)
-        CV->>CV: patch moderatedAt only, status stays orphaned
+    FE->>FG: trackUpload(fileId, storageId)
+    FG->>ST: read authoritative metadata; enforce 100MB + allowed MIME
+    FG->>FG: insert fileRecords(status=pending, moderationStatus=pending)
+    alt OPENAI_API_KEY set
+        FG->>OAI: moderateFileRecord (magic-byte MIME sniff, all results)
+        OAI-->>FG: clean or flagged
+        FG->>FG: clean or flagged (blob deleted if unclaimed)
+    else no key
+        FG->>FG: moderationStatus=skipped (ineligible unless ALLOW_UNMODERATED_FILES=true)
     end
-    Note over CV: hourly cron deletes ALL orphaned rows+blobs<br/>regardless of age — in-progress forms lose files
-    U->>CV: later mutation claimFiles (awaited inconsistently)
+    FE->>FG: getFileStatuses (eligible flag)
+    U->>FG: domain mutation calls claimGatewayFileIds / claims fileIds
+    FG->>FG: check org, uploader ownership, eligibility, same-entity idempotency
 ```
 
-### 3.3 Project lifecycle state machine (as-is)
+### 4.3 Outbox fan-out and background workers
+
+```mermaid
+flowchart LR
+    M["Mutations (bookings, events)"] -->|"same transaction"| E["domainEvents"]
+    E -->|"cron 30s"| P["processDomainEvents"]
+    P --> H["Handlers (one event/mutation, retry/backoff/dead-letter)"]
+    H --> CHAT["comms system messages + booking conversation"]
+    H --> NOTIFY["notification queue + reminders"]
+    H --> WEB["webhookDeliveries fan-out (active endpoints, event filter)"]
+    H --> ARCH["scheduled 24h conversation archival"]
+    NOTIFY -->|"cron 1m"| DEL["deliverDueNotifications → Resend/inApp"]
+    REM["reminders"] -->|"cron 1m"| RD["dispatchDueReminders"]
+    RD --> NOTIFY
+    WEB -->|"cron 1m"| WD["dispatchDueWebhookDeliveries → signed POST"]
+```
+
+---
+
+## 5. Lifecycle & invariants
+
+### 5.1 Booking lifecycle engine
+
+All booking kinds share one transition engine (`bookings/lifecycle.ts`, declarative `SERVICE_JOB_WORKFLOW`, `EVENT_WORKFLOW`, `RESOURCE_BOOKING_WORKFLOW`):
 
 ```mermaid
 stateDiagram-v2
     [*] --> pending
-    pending --> approved
-    pending --> rejected
-    pending --> cancelled
-    approved --> pending
-    approved --> completed
-    approved --> paid
-    approved --> cancelled
-    completed --> approved
-    completed --> paid
-    paid --> completed
-    paid --> claimed : FABRICATION only
-    claimed --> paid : FABRICATION only
-    rejected --> pending : reactivation
-    cancelled --> pending : reactivation
-    rejected --> [*] : thread archives 24h
-    cancelled --> [*] : thread archives 24h
-    claimed --> [*] : thread archives 24h
+    pending --> approved : staff/admin/owner, assignee guard
+    pending --> rejected : staff
+    pending --> cancelled : staff or participant
+    approved --> pending : staff
+    approved --> completed : staff
+    approved --> cancelled : staff or participant
+    approved --> paid : system when fully paid (event/resource workflows)
+    completed --> approved : staff
+    completed --> paid : system when fully paid
+    paid --> completed : staff
+    paid --> claimed : staff/participant (service_job only)
+    claimed --> paid : staff (service_job only)
+    rejected --> pending : staff reactivation
+    cancelled --> pending : staff reactivation
 ```
 
-WORKSHOP uses the same graph minus `claimed` (and `approved→paid` directly). Side effects (slot release, stock restore, usage deletion/restoration, invoice clear, archive scheduling) live inside `applyStatusChange` — except `markProjectPaid`, which bypasses it.
+Kind-specific differences: `service_job` includes `claimed` and allocates material stock at `pending→approved`; entering `completed` consumes allocated stock (`stockConsumed`); cancel/reject releases allocated stock. `event` and `resource_booking` have no `claimed` state; event bookings reserve/release occurrence seats. Terminal `cancelled|rejected|claimed` sets a 24h `archivalDeadline` and schedules conversation archival; reactivation clears the deadline. Every transition emits outbox events (`booking.statusChanged`, plus `booking.cancelled`) and an audit row.
+
+### 5.2 Hard invariants (test- and/or proof-enforced)
+
+1. **One lifecycle engine**: every booking status change (including system `paid` on full recorded payments) goes through `transitionBooking`; participants cannot approve their own booking; approvals require an assigned staff assignee (or owner/admin).
+2. **Capacity in the same transaction**: occurrence seats are counted from `SEAT_HOLDING` statuses (`registered`, `confirmed`, `checkedIn`, `attended`) and `registeredCount` updated in-tx; waitlist promotion is FIFO; occurrence reschedule/cancel validates capacity and cascades to linked bookings/lines.
+3. **Stock never negative**: all stock changes append to `stockMovements` with actor/reason/replay-safe reference and update `currentStockMilli` atomically; material status is derived from stock + threshold; bookings allocate at approval for service jobs, restore on cancel/reject, and consume at completion.
+4. **Invoice = Σ frozen booking lines**: quotes are frozen at creation from active price books in integer centavos; staff line edits re-validate resource capacity/availability and explicit pricing; catalog price changes never reprice history.
+5. **Payments are bounded and replay-safe**: payments/refunds are integer centavos; `totalPaidCents` is the sum of recorded payments minus refunds; payment intents reserve remaining balance for 15 minutes; provider settlement reuses `recordPaymentRecord`; duplicate references/idempotency keys do not double-charge.
+6. **Files fail closed**: pending/flagged/ineligible files can never be claimed or served; claims enforce org + uploader ownership (platform-admin bypass) + same-entity idempotency; `getFileUrl` and gateway resolvers omit/deny flagged files; orphan purge has a 24h grace period.
+7. **Authz before handler**: all rebuilt authenticated functions use `authzQuery`/`authzMutation`/`authzAction`; active profile + unsuspended + org membership checked in wrappers; handlers enforce `requirePolicy` and resource relationships; public queries use strict DTOs only.
+8. **Comms membership awaited**: every conversation/thread/message/presence endpoint awaits org + conversation access; private conversations are non-staff member-only; read cursors are monotonic per user; message sends support client idempotency and gateway-claimed attachments.
+9. **Quiet hours/preferences/retries**: notification queue is idempotent per org key, honours quiet hours via zoned kernel, cancels for suspended/non-member/opted-out recipients, retries with backoff and dead-letters; reminder dispatch re-checks all of the above and cancels stale reminders.
+10. **Webhooks hardened**: https-only SSRF-validated URLs; secrets returned once and never listed; outbound delivery body envelope signed with HMAC-SHA256 timestamp headers; leased claims, fair quotas, backoff and dead-lettering after 5 failed attempts; 10s timeout and redirects blocked.
+11. **Idempotent outbox**: each domain event is handled in a single mutation; handler failures roll back writes, retry with backoff, dead-letter after 5 attempts with audit; delivery payloads/snapshots validate aggregate ownership.
+
+### 5.3 Money and quantity units
+
+- **Money**: integer centavos (`*Cents`, `amountCents`, `totalCents`, `totalPaidCents`, `unitPriceCents`, `costPerUnitCents`, `setupFeeCents`, `timeCostCents`, `lineTotalCents`, etc.). No float money.
+- **Quantities**: integer milli-units (`quantityMilli`, `currentStockMilli`, `reorderThresholdMilli`, `deltaMilli`).
+- **Time**: epoch milliseconds; day/week/month boundaries use `shared/schedule.ts` fixed-offset or `shared/zonedTime.ts` IANA helpers per domain (organizations/event types store IANA timeZone).
 
 ---
 
-## 4. Rebuild principles (target)
+## 6. Rebuild principles (implemented)
 
-1. **Modular monolith, clean seams.** One Convex deployment, but strict bounded contexts (below). No module reaches into another's internals — cross-module effects go through an internal **domain-event outbox** processed by scheduled functions.
-2. **One source of schedule truth.** A booking _line_ owns its window. No separate headline times on the project; project schedule is derived from its lines. Workshop bookings carry a real **`sessionId` FK**.
-3. **Money & pricing are immutable once frozen.** All money in **integer centavos** (₱ minor units). A line's price snapshot is frozen at creation; manual staff edits create an explicit **adjustment** — re-syncs never re-derive from current catalog prices.
-4. **One lifecycle engine.** A single pure `transitionProject()` state machine; _every_ status change (including payment) goes through it. Side effects are returned as data (effects list) and executed by the outbox, not scattered `if`s.
-5. **Authz is a matrix, enforced everywhere.** Every endpoint declares its audience (public / any-authed / owner / staff / admin / room-member). Membership checks are **awaited**; banned/suspended profiles are rejected inside the wrapper. Presence is authenticated and keyed by profile id, never display name.
-6. **Server-side validation & moderation.** No negative numbers, real enums, no casts. Text moderation runs server-side as part of the write path (queue → quarantine); file moderation checks **all** results and fails **closed** for submission eligibility.
-7. **One file gateway.** All URL minting goes through `files.getUrl` policy (owner/staff/claimed/flagged). Claims are transactional, awaited, ownership-checked, and cannot resurrect flagged files. Orphan purge uses an age grace (e.g. 24h), never "everything orphaned".
-8. **Public DTOs are projections.** Public queries return hand-built DTOs — internal cost/stock/emails/auth-subjects never leave the server.
-9. **Shared pure kernel, no `src/` imports from Convex.** Time (Asia/Manila), workflow, and pricing math move to a `shared/` pure-TS package imported by both frontend and backend; Convex never imports React/browser code.
-10. **Invariants are tested, not hoped.** Capacity, non-negative stock, invoice = Σ lines, no-overlap, and auth-matrix tests are first-class (see §9).
-
----
-
-## 5. Target system diagram (to-be)
-
-```mermaid
-flowchart TB
-    PUB["Public visitor"]
-    CLI["Client"]
-    MAK["Maker / Admin"]
-
-    subgraph FE["Frontend — TanStack Start"]
-        PAGES["Public pages<br/>DTOs only"]
-        DASH["Dashboard<br/>projects calendar chat inventory"]
-        HOOKS["Typed hooks<br/>uploads chat presence calendar"]
-    end
-
-    subgraph SH["shared/ pure kernel (no React, no Convex)"]
-        TIME["labTime<br/>Asia/Manila day bounds"]
-        FLOW["workflow<br/>status machine + labels"]
-        PRICE["pricing<br/>pure money math, centavos"]
-    end
-
-    subgraph CVX["Convex backend — bounded contexts"]
-        IDN["identity/<br/>profiles roles ban sync"]
-        CAT2["catalog/<br/>services resources materials"]
-        BOOK["bookings/<br/>projects lines payments lifecycle"]
-        SCHED["scheduling/<br/>sessions availability calendar"]
-        INV["inventory/<br/>stock ledger + movements"]
-        FILES2["files/<br/>gateway moderation quarantine"]
-        COMMS["comms/<br/>chat + authenticated presence"]
-        NOTIF["notify/<br/>email templates + delivery events"]
-        RPT["reporting/<br/>read-only aggregations"]
-        OUTBOX["domainEvents outbox<br/>scheduled consumers"]
-    end
-
-    subgraph KERN["convex/lib shared kernel"]
-        AUTHZ["authz wrappers<br/>audience matrix + ban check"]
-        VAL["validators<br/>enums non-negative money"]
-        PAG["pagination helper<br/>+ used indexes only"]
-    end
-
-    subgraph COMP["Convex components"]
-        BA2["betterAuth"]
-        PRES2["presence"]
-        RL2["rateLimiter"]
-        RES2["resend + webhook"]
-    end
-
-    STOR2[("Convex storage")]
-    OAI2["OpenAI moderation<br/>all results checked"]
-    GGL["Google OAuth"]
-    RESEND2["Resend API + webhooks<br/>bounce/delivery visible"]
-
-    PUB --> PAGES
-    CLI --> DASH
-    MAK --> DASH
-    DASH --> HOOKS
-    HOOKS -->|"api.* typed"| AUTHZ
-    PAGES -->|"public DTO queries"| CAT2
-    PAGES -->|"public session list"| SCHED
-    HOOKS -->|"auth via /api/auth proxy"| BA2
-    GGL --> BA2
-
-    AUTHZ --> IDN
-    AUTHZ --> BOOK
-    AUTHZ --> SCHED
-    AUTHZ --> CAT2
-    AUTHZ --> COMMS
-    AUTHZ --> FILES2
-
-    BOOK -->|"reads frozen catalog<br/>pricing at booking time"| CAT2
-    BOOK -->|"reserve seat by sessionId FK<br/>capacity in same mutation"| SCHED
-    BOOK -->|"allocate stock via ledger"| INV
-    BOOK -->|"claim files via gateway"| FILES2
-    BOOK -->|"emit events"| OUTBOX
-    SCHED -->|"reschedule/cancel events"| OUTBOX
-    OUTBOX -->|"system messages"| COMMS
-    OUTBOX -->|"owner + staff emails"| NOTIF
-    OUTBOX -->|"archive thread in 24h"| COMMS
-    ARCH["archive job"] -.-> COMMS
-
-    FILES2 -->|"single gated getUrl policy"| STOR2
-    FILES2 -->|"schedule moderation<br/>fail-closed eligibility"| OAI2
-    COMMS -->|"authenticated presence<br/>profileId identity"| PRES2
-    NOTIF --> RES2
-    RES2 --> RESEND2
-    RESEND2 -->|"delivery/bounce webhook"| NOTIF
-    RPT -->|"reads bookings lines<br/>payments only"| BOOK
-    AUTHZ --> RL2
-
-    TIME -.-> SCHED
-    TIME -.-> BOOK
-    FLOW -.-> BOOK
-    PRICE -.-> BOOK
-    PRICE -.-> CAT2
-    TIME -.-> FE
-    FLOW -.-> FE
-    PRICE -.-> FE
-```
-
-Differences from as-is, at a glance: inventory is its own ledger context; scheduling owns sessions _and_ availability (no tuple joins); comms/notify are event consumers, not mutation side-effects sprinkled through projects; reporting reads booking/payment facts only; presence and files are policy gated; the shared kernel is pure and UI-free.
+1. **Modular monolith, clean seams.** One Convex deployment, strict bounded contexts under `convex/`; cross-domain effects go through the `domainEvents` outbox and scheduled workers.
+2. **One source of schedule truth.** A booking line owns its window; no headline times on bookings; event bookings link a real `occurrenceId`.
+3. **Money & pricing immutable once frozen.** Integer centavos; line quotes frozen at creation; catalog edits never re-derive history; explicit line pricing edits are staff operations recorded on lines.
+4. **One lifecycle engine.** Declarative workflows per booking kind + shared `workflowEngine`; side effects derive from emitted events.
+5. **Authz matrix enforced everywhere.** `authz*` wrappers + `shared/policy.ts` `requirePolicy`; suspensions/membership enforced before handlers; presence keyed by authenticated profile id.
+6. **Server-side validation & moderation.** Strict validators, bounds and enum checks; file moderation checks all results, magic-byte sniffing, fail-closed eligibility; text moderation preflight is an authenticated action; chat messages get server-side moderation scheduling.
+7. **One file gateway.** Claims/URL resolution/gateway eligibility centralized in `filesGateway/`; flagged files never claimable/servable; purge has grace period.
+8. **Public DTOs are projections.** Public discovery/availability DTOs expose only published/public data and opaque slots; never emails, memberships, payments, or internal costs (staff get cost fields only in staff-tier DTOs).
+9. **Shared pure kernel, no `src/` imports from Convex.** Time/workflow/pricing/availability/policy/etc. live in `shared/`; `convex/` never imports React/browser code.
+10. **Invariants are tested and verified.** Kernel tests + fast-check properties + Z3/LemmaScript proofs + Quint protocol specs + `convex-test` integration/authz suites.
 
 ---
 
-## 6. Target data model (to-be)
+## 7. Backend layout (current)
 
-```mermaid
-erDiagram
-    UserProfile ||--o{ Project : "owns"
-    UserProfile ||--o{ Project : "assignedMaker"
-    Service ||--o{ Project : "booked"
-    Service ||--o{ WorkshopSession : "schedules"
-    Service }o--o{ Resource : "eligible via ServiceResource join"
-    Service }o--o{ Material : "eligible via ServiceMaterial join"
-    WorkshopSession ||--o{ Project : "sessionId FK mandatory for WORKSHOP"
-    Project ||--o{ BookingLine : "has lines (owns schedule)"
-    BookingLine }o--o{ Resource : "optional resource"
-    BookingLine ||--o{ MaterialUse : "allocations"
-    Material ||--o{ MaterialUse : "consumed"
-    Material ||--o{ StockMovement : "ledger"
-    UserProfile ||--o{ StockMovement : "adjusted by"
-    Project ||--o{ Payment : "paid via"
-    Project ||--o{ DomainEvent : "outbox events"
-    Conversation ||--o{ Thread : "contains"
-    Conversation }o--o{ UserProfile : "members via ConversationMember"
-    Thread ||--o{ Message : "contains"
-    Thread }o--o{ Project : "project thread optional"
-    UserProfile ||--o{ ThreadRead : "cursor"
-    FileRecord }o--o{ _storage : "one blob"
-    FileRecord }o--o{ UserProfile : "owner"
-```
-
-### Proposed tables
-
-| Table                                                                        | Key fields beyond today's equivalents                                                                                                                                                                     | Why / fixes                                                                                                                                  |
-| ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `userProfiles`                                                               | `authSubject` (lookup), `role`, `status: active/suspended`, `banReason/banExpiresAt` **mirrored** from Better Auth via onCreate/onUpdate/onDelete triggers, `profilePicFileId`                            | Ban enforced in wrapper; role single-source; idempotent upsert by subject                                                                    |
-| `services`                                                                   | Public fields only (name, slug, blurb, `status`)                                                                                                                                                          | Internal pricing split out next row                                                                                                          |
-| `servicePricing`                                                             | `serviceId`, variant name, `kind: workshop/flat or fabrication/time`, fee/rate/amount in **centavos**, `unitName`                                                                                         | Catalog price edits never touch history; snapshot copied at booking                                                                          |
-| `serviceResources` / `serviceMaterials`                                      | Join rows (serviceId, resourceId/materialId)                                                                                                                                                              | Existence validated on write; no dangling array IDs                                                                                          |
-| `resources`                                                                  | `status: available/unavailable/maintenance` **enforced at booking**                                                                                                                                       | Maintenance actually blocks                                                                                                                  |
-| `materials` + `stockMovements`                                               | `stockOnHand` is a cache over an append-only ledger (`delta`, `reason: usage/restore/adjust`, actor)                                                                                                      | Auditable stock; status **derived** from stock+threshold, never stored from client input; non-negative enforced                              |
-| `workshopSessions`                                                           | `serviceId`, `startsAt`, `endsAt` (no separate `date` to disagree), `capacity`, `status`, validated resource/material joins                                                                               | `create` validates window + lab-day once; duplicate `(service, startsAt)` rejected                                                           |
-| `projects`                                                                   | `ownerId`, `serviceId`, `sessionId?` (**required iff WORKSHOP**), `type`, `status`, `variant`, `fulfillmentMode`, `materialMode`, `notes`, `searchText`; **no headline booking times, no stored invoice** | Schedule = its lines; invoice = Σ frozen lines + adjustments, computed on read or cached by the lifecycle engine only                        |
-| `bookingLines`                                                               | `projectId`, `kind: main/resource`, `resourceId?`, `sessionId?`, `startsAt`, `endsAt`, `priceSnapshot` (frozen centavos), `adjustments[]`                                                                 | One schedule truth; manual pricing = explicit adjustment line; zero-cost resource lines are kind-tagged and excluded from pricing derivation |
-| `materialUses`                                                               | `bookingLineId`, `materialId`, `amountUsed` (≥0), snapshot name/unit/price                                                                                                                                | Stock moves via ledger in same mutation                                                                                                      |
-| `payments`                                                                   | `projectId`, `amountCentavos`, `mode`, `reference`, `proofFileIds`                                                                                                                                        | Backlink + index; goes through lifecycle engine                                                                                              |
-| `fileRecords`                                                                | `storageId` (unique lookup), `ownerId`, `status: pending/claimed/flagged`, `claimedBy: {entity, id}`, `moderation: {status, categories, at}`, `createdAt` for grace purge                                 | Single gateway; flagged cannot be claimed; purge only `createdAt < now-24h` and still pending                                                |
-| `conversations`, `conversationMembers`, `threads`, `messages`, `threadReads` | As today, plus membership enforced on **every** endpoint; `messages.senderProfileId?` separate from system actor field                                                                                    | Fixes inert gate honestly; no full-profile spreads (DTOs)                                                                                    |
-| `domainEvents` (outbox)                                                      | `type`, `projectId`, `payload`, `consumedAt?`                                                                                                                                                             | Chat system messages, emails, archival become consumers — mutations stay atomic and lean                                                     |
-| `emailDeliveries`                                                            | Resend id, status from webhook                                                                                                                                                                            | Bounces/deliveries visible                                                                                                                   |
-
-Deleted on purpose: dead fields (`projects.moderation*`, `unreadCount` caches), unused indexes, the separate `date` on sessions, `totalInvoice` as a writable aggregate, tuple-join lookups, and every dead endpoint listed in `convex/backend.md` §10-P2-12.
-
----
-
-## 7. Target lifecycle & invariants
-
-```mermaid
-stateDiagram-v2
-    [*] --> pending
-    pending --> approved
-    pending --> rejected
-    pending --> cancelled
-    approved --> pending
-    approved --> completed
-    approved --> paid
-    approved --> cancelled
-    completed --> approved
-    completed --> paid
-    paid --> completed
-    paid --> claimed : FABRICATION
-    claimed --> paid : FABRICATION
-    rejected --> pending : reactivate, re-price fresh snapshot
-    cancelled --> pending : reactivate, re-price fresh snapshot
-    note right of paid
-      Payment is a transition like any other:
-      markPaid goes through the same engine,
-      writes a Payment row, emits domain event
-    end note
-```
-
-**Hard invariants (test-enforced):**
-
-1. WORKSHOP project ⇒ `sessionId` exists, session belongs to same service, seat counted in the **same mutation** that creates the project; `usedSlots` is recomputed by a repair job and must equal live count.
-2. FABRICATION line ⇒ no overlap on the same resource (or pooled service timeline when no resource) and `availableDays` satisfied — checked in `scheduling/availability` pure function + DB scan.
-3. Resource must be `available` and in the service's eligible join at booking time.
-4. `invoice(project) = Σ line.priceSnapshot + Σ adjustments` — always, for every project, at any moment. Catalog edits change nothing historical.
-5. Stock never goes negative; every movement has a ledger row with actor + reason.
-6. Every chat endpoint: member-or-staff, awaited. Every file URL: gateway policy. Every public query: DTO allowlist.
-7. Status changes only via the engine; side effects (slot/stock/invoice/archive/chat/email) derive from emitted events, so `cancelled‖rejected‖claimed` always archives the thread exactly once.
-
----
-
-## 8. Proposed backend layout (rebuild directory)
-
-```
-shared/                      # pure TS, imported by src/ AND convex/ — no React, no Convex APIs
-  labTime.ts                 # Asia/Manila bounds, formatting
-  workflow.ts                # project state machine + labels (both types)
-  pricing.ts                 # centavos money math, variant resolution
-  availability.ts            # pure overlap / availableDays checks
-
+```text
+shared/
+  money.ts, pricingEngine.ts, availability.ts, schedule.ts, zonedTime.ts
+  workflowEngine.ts, policy.ts, ledger.ts, media.ts, forms.ts, notifications.ts
+  platformConfig.ts, webhook.ts, ical.ts, csv.ts, checkin.ts, feedback.ts
+  paymentProvider.ts, index.ts
+  presets/fablab/ (labTime.ts, workflow.ts, pricing.ts, index.ts)
+  verified/ (basisPoints.ts + committed .dfy artifacts)
 convex/
-  lib/
-    authz.ts                 # requireProfile + ban check + audience matrix (replaces helper.ts)
-    validate.ts              # shared validator fragments (money, enums, ids)
-    pagination.ts            # single paginated-list pattern
-    outbox.ts                # emitDomainEvent + consumer scheduling
-  identity/
-    users.ts                 # profiles, role admin, ban sync triggers
-  catalog/
-    services.ts  resources.ts  materials.ts   # query+mutation per file, DTO projections
-  bookings/
-    projects.ts              # create/list/get (thin)
-    lines.ts                 # booking lines + adjustments
-    payments.ts              # record payment (via lifecycle engine)
-    lifecycle.ts             # transitionProject engine + event emission
-    materials.ts             # allocations -> stock ledger calls
-  scheduling/
-    sessions.ts              # workshop sessions CRUD (validated, linked)
-    calendar.ts              # lanes/bookings from lines+sessions, one privacy model
-    availability.ts          # DB-backed checks wrapping shared pure fn
-  files/
-    files.ts                 # gateway: uploadUrl, track, claim, getUrl policy, purge w/ grace
-    moderation.ts            # all-results, fail-closed eligibility, quarantine
-  comms/
-    chat.ts                  # rooms/threads/messages/reads, membership on every fn
-    presence.ts              # authenticated, profileId-keyed
-  notify/
-    email.ts                 # send + templates per event type (status-specific subjects)
-    webhook.ts               # Resend delivery/bounce -> emailDeliveries (http route)
-  reporting/
-    reports.ts               # aggregations over bookingLines/payments/stockMovements
-  schema.ts  constants.ts  crons.ts  http.ts  convex.config.ts  auth.ts  auth.config.ts
+  lib/ (authz.ts, audit.ts, profileHelpers.ts)
+  identity/ (organizations.ts, memberships.ts, profiles.ts)
+  events/ (eventTypes.ts, occurrences.ts, registrations.ts, feedback.ts, workshopEvents.ts)
+  catalog/ (resources.ts, materials.ts, priceBooks.ts)
+  bookings/ (bookings.ts, queries.ts, lines.ts, payments.ts, paymentIntents.ts,
+             outbox.ts, events.ts, lifecycle.ts, availability.ts,
+             servicePricing.ts, paymentDto.ts)
+  comms/ (chat.ts, presence.ts)
+  notify/ (queue.ts, templates.ts, templateData.ts, settings.ts, reminders.ts,
+           announcements.ts, preferences.ts, resend.ts)
+  filesGateway/ (files.ts, claims.ts, moderationPolicy.ts)
+  publishing/ (discovery.ts)
+  content/ (moderation.ts)
+  reporting/ (exports.ts)
+  webhooks/ (endpoints.ts, delivery.ts)
+  calendar/ (booking.ts)
+  betterAuth/ (component; generated files)
+  schema.ts, constants.ts, auth.ts, auth.config.ts, http.ts, crons.ts,
+  convex.config.ts, ratelimit.ts
+  README.md (backend guide; backend.md points to archive)
+spec/phase1-protocol.qnt … phase7-protocol.qnt
+verification/z3-proofs.mjs
+test/ (convex-test integration + domain tests; helper.ts)
 ```
 
-Frontend mirrors this: `src/lib/` keeps only UI hooks; all rules come from `shared/`.
+Frontend mirrors the domain split: `src/app/` holds TanStack file routes and `src/components/` / `src/hooks/` / `src/lib/` consume generated Convex APIs and `shared/` kernel rules.
 
 ---
 
-## 9. Rebuild plan (phases)
+## 8. Rebuild plan and completion status
 
-| Phase                             | Work                                                                                                                                                                                                                                                       | Exit criteria                                                                                                    |
-| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| **0. Freeze & pin**               | Stop feature work on messy paths; keep existing `test/` green as characterization specs; snapshot prod data counts/totals for migration reconciliation                                                                                                     | Baseline report: per-table row counts, revenue/stock/occupancy totals                                            |
-| **1. Skeleton**                   | New Convex deployment (dev), `shared/` kernel with unit tests (time, workflow, pricing centavos), `lib/authz` with ban-check + audience matrix, empty schema v2                                                                                            | `convex-test` auth matrix passes; shared kernel 100% unit-covered rules                                          |
-| **2. Identity + catalog + files** | Better Auth triggers (create/update/delete sync), admin user mgmt with guards (no self-ban/last-admin), catalog with joins + DTOs, file gateway + moderation (all-results, fail-closed) + grace purge                                                      | Privacy tests: public DTOs leak nothing; claimed/flagged lifecycle tests pass                                    |
-| **3. Booking core (fabrication)** | `createProject`→lines with frozen snapshots, availability via scheduling, stock ledger allocations, payments through lifecycle engine                                                                                                                      | Invariants §7.2–7.5 tested; invoice never re-derives                                                             |
-| **4. Workshops + calendar**       | Sessions with `sessionId` FK bookings, capacity-in-tx, reschedule/cancel via events, single-model calendar privacy                                                                                                                                         | Invariant §7.1 tested incl. reschedule/cancel cascades; no tuple joins remain                                    |
-| **5. Comms + notify**             | Chat membership everywhere (awaited), authenticated presence, outbox consumers: system messages, per-status emails with working CTA + subjects, Resend webhook, 24h archival                                                                               | Auth-matrix tests per chat endpoint; email delivery states visible                                               |
-| **6. Reporting + public pages**   | Reports over facts tables; public service/session DTO pages                                                                                                                                                                                                | Reports reconcile with Phase-0 baseline                                                                          |
-| **7. Migration & cutover**        | Backfill script: tuple→`sessionId` resolution (report unmatched), freeze historical pricing (`pricingSnapshot`→centavos lines), invoice recompute + **diff report**, stock ledger opening balances, file status repair (claimed-flagged, orphaned-claimed) | Reconciliation: counts + money match or every delta explained; unmatched workshop bookings listed for manual fix |
-| **8. Cutover & delete**           | Frontend switches `src/` hooks to v2 API module by module; freeze window for writes; rollback = old deployment untouched until sign-off; then delete dead endpoints/tables/indexes                                                                         | Old code removed; `convex/README.md` regenerated from this blueprint                                             |
+| Phase                               | Work                                                                                                                                                                                                     | Status                                                                |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| **0. Freeze & pin**                 | Baseline tests/data snapshot; freeze legacy paths                                                                                                                                                        | ✅ Complete                                                           |
+| **1. Skeleton**                     | `shared/` pure kernel, Z3/LemmaScript proof rig, `lib/authz` wrappers, additive schema v2                                                                                                                | ✅ Complete (including Phase 0.5 generic kernel + FabLab preset pack) |
+| **2. Identity + catalog + files**   | Better Auth trigger sync, orgs/memberships/invitations/bans, catalog joins + stock ledger + price books, files gateway fail-closed moderation + grace purge                                              | ✅ Complete                                                           |
+| **3. Booking core**                 | Generic bookings/lines with frozen centavos, occurrence seat link, outbox lifecycle, payments/payment intents                                                                                            | ✅ Complete                                                           |
+| **4. Events, workshops + calendar** | Event types/series/occurrences with zoned recurrence + resource capacity, registrations/waitlist/check-in, reschedule/cancel cascades, calendar read model                                               | ✅ Complete                                                           |
+| **5. Comms + notify**               | Org-scoped conversations/threads/messages/reads, authenticated presence, notification queue/templates/settings, reminders, Resend delivery, webhooks                                                     | ✅ Complete                                                           |
+| **6. Reporting + public pages**     | Public discovery DTOs + iCal, announcements/preferences, analytics summary + CSV exports, payment intents, outbound webhooks                                                                             | ✅ Complete                                                           |
+| **7. Migration & cutover**          | Temporary backfill/reconciliation tooling executed on dev: 8 projects / 3,897,000 cents reconciled exactly, idempotent re-run; pre-existing dangling refs reported for manual follow-up; tooling deleted | ✅ Complete                                                           |
+| **8. Cutover & delete**             | Frontend migrated to rebuilt API; legacy modules, legacy tables, and legacy tests deleted; docs refreshed                                                                                                | ✅ Complete                                                           |
 
-**Testing strategy throughout:** pure-domain unit tests (`shared/`), `convex-test` integration per context (auth matrix is a table-driven test), invariant/property tests (capacity, stock ≥ 0, invoice = Σ lines, overlap), DTO privacy tests, and migration reconciliation tests. Characterization tests from Phase 0 are rewritten as intent tests phase by phase — never carried forward blindly.
-
----
-
-## 10. Keep / Fix / Drop (current → target)
-
-| Current                                                                           | Target decision                                                                                         |
-| --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| Better Auth component + Google/preview split                                      | **Keep**, add onUpdate/onDelete sync + ban enforcement + maker-creation path                            |
-| `authQuery/authMutation` wrappers                                                 | **Fix**: ban check inside, audience matrix, rate-limit _after_ authz                                    |
-| `projects/helper.ts` god-helper (lifecycle+pricing+stock+chat+email)              | **Split**: `bookings/lifecycle`, `shared/pricing`, `inventory`, outbox consumers                        |
-| Tuple join `(service,startTime,date)` + `usedUpSlots` convention                  | **Drop**: `sessionId` FK, capacity in-tx, recount repair                                                |
-| Invoice re-derivation on sync; manual pricing fragility                           | **Drop**: frozen snapshots + explicit adjustments, centavos                                             |
-| File ledger + hourly all-orphan purge                                             | **Fix**: gateway policy everywhere, grace period, awaited ownership-checked claims                      |
-| OpenAI moderation (results[0], fail-open, FE-only text)                           | **Fix**: all-results, fail-closed eligibility, server-side quarantine                                   |
-| Chat w/o membership checks; public presence                                       | **Fix**: awaited membership on every fn; authenticated presence by profileId                            |
-| Single generic email template, dead `dashboardUrl`, no webhooks                   | **Fix**: per-event templates/subjects, real CTA, delivery webhook, staff notifications optional         |
-| Reports analytics (no UI)                                                         | **Keep concept**, rebuild over facts tables; user safety reporting is a _new_ table if product wants it |
-| Dead endpoints/fields/indexes/helpers (~200 lines duplicated event builders etc.) | **Drop** at cutover (Phase 8 list in `convex/backend.md` §10)                                           |
-| `src/lib` imports from Convex                                                     | **Fix**: `shared/` pure kernel both sides import                                                        |
+Actual execution/verification evidence per phase is recorded in [`docs/rebuild-progress.md`](rebuild-progress.md). Throughout: kernel tests, fast-check properties, Z3/LemmaScript proofs, Quint protocol specs (`spec/phase1..7`), and `convex-test` integration/auth-matrix suites.
 
 ---
 
-_Companion documents: [`convex/backend.md`](../convex/backend.md) — the as-is layout and full P0/P1/P2 issue register this blueprint is designed to eliminate; [`docs/formal-verification.md`](formal-verification.md) — how the rebuild's pure kernel and booking protocol get formally verified (Dafny/LemmaScript proofs, Quint model checking, fast-check + convex-test)._
+## 9. Keep / Fix / Drop disposition (pre-rebuild → current)
+
+| Pre-rebuild                                                       | Disposition                                                                                                                                      |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Better Auth component + Google/preview split                      | **Kept**; added onCreate/onUpdate/onDelete trigger sync, ban mirroring/session revocation, platform privileges                                   |
+| `authQuery/authMutation` wrappers                                 | **Replaced** by `authzQuery/authzMutation/authzAction` with suspension + org membership + rate limits + policy                                   |
+| `projects/helper.ts` god-helper                                   | **Split** into `bookings/lifecycle`, `bookings/payments`, `bookings/outbox`, `shared/pricingEngine`, stock ledger in `catalog/materials`         |
+| Tuple join `(service,startTime,date)` + `usedUpSlots`             | **Dropped**; event occurrences/series + `occurrenceId` FK, seat counts in-tx, FIFO waitlist promotion                                            |
+| Invoice re-derivation from current catalog prices                 | **Dropped**; frozen line quotes in centavos + explicit line updates                                                                              |
+| Hourly all-orphan purge, client MIME trust, un-awaited claims     | **Replaced** by files gateway: metadata/auth checks, magic-byte sniff, fail-closed moderation, ownership-checked awaited claims, 24h grace purge |
+| Moderation results[0] / fail-open file eligibility / FE-only text | **Replaced** by all-results aggregation, fail-closed file eligibility, server-side text preflight action + message moderation                    |
+| Chat without membership checks; unauthenticated presence          | **Replaced** by awaited org/conversation membership gates on every endpoint and authenticated profile-keyed presence                             |
+| Single generic email template, no delivery/queue                  | **Replaced** by templates-as-data, idempotent notification queue, Resend component delivery, retries/dead-letter, opt-outs                       |
+| Dead endpoints/fields/indexes/legacy modules                      | **Deleted** at cutover (legacy modules/tables/tests removed; archived map retained)                                                              |
+| `src/lib` imported by Convex                                      | **Fixed**; rules live in `shared/` pure kernel both sides import                                                                                 |

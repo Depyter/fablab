@@ -12,7 +12,9 @@ import { ChatSidebar } from "@/components/chat/chat-sidebar";
 export const Route = createFileRoute("/_private/dashboard/chat")({
   component: RouteComponent,
   loader: (opts) => {
-    opts.context.queryClient.fetchQuery(convexQuery(api.chat.query.getRooms));
+    opts.context.queryClient.fetchQuery(
+      convexQuery(api.comms.chat.listConversations),
+    );
   },
 });
 
@@ -20,7 +22,7 @@ function RouteComponent() {
   "use no memo";
 
   const { data: rooms, isPending } = useQuery(
-    convexQuery(api.chat.query.getRooms),
+    convexQuery(api.comms.chat.listConversations),
   );
 
   const matchRoute = useMatchRoute();

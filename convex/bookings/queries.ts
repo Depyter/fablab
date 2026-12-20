@@ -1,0 +1,729 @@
+// Booking read models: full staff/participant detail projection with legacy
+// project-ui compatibility aliases, assigned-booking ids, and booking chat
+// locator. DTO privacy: internal costs only for staff tier; emails only for
+// staff or the participant themselves; flagged/ineligible files omitted.
+import { v } from "convex/values";
+import { unitToMinutes } from "../../shared/money";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { QueryCtx } from "../_generated/server";
+import {
+  resolveFileRef,
+  resolveFileRefForStorageId,
+} from "../filesGateway/claims";
+import { authzQuery, requireOrganization, requirePolicy } from "../lib/authz";
+import { getSafeProfilePicUrl } from "../lib/profileHelpers";
+import { loadBooking } from "./bookings";
+import { buildPaymentDto } from "./paymentDto";
+import {
+  buildServiceCategoryDto,
+  type LoadedBookingPriceBook,
+  loadBookingPriceBook,
+} from "./servicePricing";
+
+function isStaffTier(role: string | null): boolean {
+  return role === "owner" || role === "admin" || role === "staff";
+}
+
+function relationshipFor(
+  actorProfileId: Id<"userProfile">,
+  booking: Doc<"bookings">,
+): "owner" | "assignee" | "none" {
+  if (booking.participantProfileId === actorProfileId) return "owner";
+  if (booking.assignedStaffProfileId === actorProfileId) return "assignee";
+  return "none";
+}
+
+type FileResolveCtx = Parameters<typeof resolveFileRef>[0];
+
+async function resolveEligibleFiles(
+  ctx: FileResolveCtx,
+  fileIds: ReadonlyArray<Id<"fileRecords">>,
+) {
+  const out = [];
+  const seen = new Set<string>();
+  for (const fileId of fileIds) {
+    const ref = await resolveFileRef(ctx, fileId);
+    if (
+      !ref ||
+      seen.has(ref.fileId) ||
+      ref.status === "flagged" ||
+      ref.moderationStatus === "flagged" ||
+      !ref.url
+    ) {
+      continue;
+    }
+    seen.add(ref.fileId);
+    out.push(ref);
+  }
+  return out;
+}
+
+function legacyReceiptMode(mode: Doc<"payments">["mode"]): string {
+  if (mode === "bank") return "bank transfer";
+  if (mode === "other") return "others";
+  return mode;
+}
+
+async function loadConversationForBooking(
+  ctx: Pick<QueryCtx, "db">,
+  organizationId: Id<"organizations">,
+  bookingId: Id<"bookings">,
+) {
+  const conversation = await ctx.db
+    .query("commsConversations")
+    .withIndex("by_org_linked", (q) =>
+      q
+        .eq("organizationId", organizationId)
+        .eq("linkedType", "booking")
+        .eq("linkedId", String(bookingId)),
+    )
+    .first();
+  if (!conversation) return null;
+  const thread = await ctx.db
+    .query("commsThreads")
+    .withIndex("by_conversation", (q) =>
+      q.eq("conversationId", conversation._id),
+    )
+    .first();
+  return {
+    conversationId: conversation._id,
+    threadId: thread?._id ?? null,
+  };
+}
+
+export const getBookingDetails = authzQuery({
+  args: { bookingId: v.id("bookings") },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    const booking = await loadBooking(ctx, args.bookingId, org._id);
+    const relationship = relationshipFor(ctx.actor.profile._id, booking);
+    requirePolicy(ctx.actor, "booking.read", relationship);
+    const staff = isStaffTier(ctx.actor.orgRole);
+    const isParticipant =
+      booking.participantProfileId === ctx.actor.profile._id;
+
+    const eventType = booking.eventTypeId
+      ? await ctx.db.get("eventTypes", booking.eventTypeId)
+      : null;
+    const validEventType =
+      eventType && eventType.organizationId === org._id ? eventType : null;
+
+    let loadedPriceBook: LoadedBookingPriceBook | null = null;
+    if (validEventType?.priceBookId) {
+      try {
+        loadedPriceBook = await loadBookingPriceBook(ctx, {
+          organizationId: org._id,
+          priceBookId: validEventType.priceBookId,
+          requireActive: false,
+        });
+      } catch {
+        loadedPriceBook = null;
+      }
+    }
+
+    const lineDocs = await ctx.db
+      .query("bookingLines")
+      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+      .collect();
+    const sortedLineDocs = [...lineDocs].sort(
+      (a, b) =>
+        a.startsAt - b.startsAt ||
+        a._creationTime - b._creationTime ||
+        a._id.localeCompare(b._id),
+    );
+
+    const resourceCache = new Map<
+      Id<"catalogResources">,
+      {
+        _id: Id<"catalogResources">;
+        name: string;
+        category: string;
+        type: string;
+        status: string;
+        description: string;
+      } | null
+    >();
+    const loadResourceDetails = async (resourceId: Id<"catalogResources">) => {
+      if (resourceCache.has(resourceId)) {
+        return resourceCache.get(resourceId) ?? null;
+      }
+      const doc = await ctx.db.get("catalogResources", resourceId);
+      const value =
+        doc && doc.organizationId === org._id
+          ? {
+              _id: doc._id,
+              name: doc.name,
+              category: doc.category,
+              type: doc.type,
+              status: doc.status,
+              description: doc.description,
+            }
+          : null;
+      resourceCache.set(resourceId, value);
+      return value;
+    };
+    const materialCache = new Map<
+      Id<"catalogMaterials">,
+      Doc<"catalogMaterials"> | null
+    >();
+    const loadMaterial = async (materialId: Id<"catalogMaterials">) => {
+      if (materialCache.has(materialId)) {
+        return materialCache.get(materialId) ?? null;
+      }
+      const doc = await ctx.db.get("catalogMaterials", materialId);
+      const value = doc && doc.organizationId === org._id ? doc : null;
+      materialCache.set(materialId, value);
+      return value;
+    };
+    const materialImageUrlCache = new Map<
+      Id<"catalogMaterials">,
+      string | null
+    >();
+    const loadMaterialImageUrl = async (
+      material: Doc<"catalogMaterials"> | null,
+    ) => {
+      if (!material?.imageFileId) return null;
+      if (materialImageUrlCache.has(material._id)) {
+        return materialImageUrlCache.get(material._id) ?? null;
+      }
+      let url: string | null = null;
+      try {
+        const ref = await resolveFileRefForStorageId(ctx, material.imageFileId);
+        if (
+          ref &&
+          ref.status !== "flagged" &&
+          ref.moderationStatus !== "flagged" &&
+          typeof ref.url === "string" &&
+          ref.url.length > 0
+        ) {
+          url = ref.url;
+        }
+      } catch {
+        url = null;
+      }
+      materialImageUrlCache.set(material._id, url);
+      return url;
+    };
+
+    interface LineMaterialDto {
+      _id: Id<"bookingMaterials">;
+      _creationTime: number;
+      organizationId: Id<"organizations">;
+      bookingLineId: Id<"bookingLines">;
+      materialId: Id<"catalogMaterials">;
+      quantityMilli: number;
+      unitPriceCents: number;
+      lineCostCents: number;
+      costPerUnitCents?: number | null;
+      name: string;
+      unit: string;
+      imageUrl: string | null;
+    }
+    interface LineDto {
+      _id: Id<"bookingLines">;
+      _creationTime: number;
+      organizationId: Id<"organizations">;
+      bookingId: Id<"bookings">;
+      itemId: string;
+      variantName: string | undefined;
+      description: string;
+      startsAt: number;
+      endsAt: number;
+      resourceId: Id<"catalogResources"> | undefined;
+      quantity: number;
+      setupFeeCents: number;
+      timeCostCents: number;
+      materialCostCents: number;
+      lineTotalCents: number;
+      rateCents: number;
+      unitName: string;
+      durationMinutes: number;
+      resourceDetails: {
+        _id: Id<"catalogResources">;
+        name: string;
+        category: string;
+        type: string;
+        status: string;
+        description: string;
+      } | null;
+      materials: Array<LineMaterialDto>;
+    }
+
+    const lines: Array<LineDto> = [];
+    for (const line of sortedLineDocs) {
+      if (line.organizationId !== org._id) continue;
+      const materialRows = await ctx.db
+        .query("bookingMaterials")
+        .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
+        .collect();
+      const materialsDto: Array<LineMaterialDto> = [];
+      for (const row of materialRows) {
+        if (row.organizationId !== org._id) continue;
+        const material = await loadMaterial(row.materialId);
+        const dto: LineMaterialDto = {
+          _id: row._id,
+          _creationTime: row._creationTime,
+          organizationId: row.organizationId,
+          bookingLineId: row.bookingLineId,
+          materialId: row.materialId,
+          quantityMilli: row.quantityMilli,
+          unitPriceCents: row.unitPriceCents,
+          lineCostCents: row.lineCostCents,
+          name: material?.name ?? "Unknown Material",
+          unit: material?.unit ?? "units",
+          imageUrl: await loadMaterialImageUrl(material),
+        };
+        if (staff) {
+          dto.costPerUnitCents = row.costPerUnitCents ?? null;
+        }
+        materialsDto.push(dto);
+      }
+      lines.push({
+        _id: line._id,
+        _creationTime: line._creationTime,
+        organizationId: line.organizationId,
+        bookingId: line.bookingId,
+        itemId: line.itemId,
+        variantName: line.variantName,
+        description: line.description,
+        startsAt: line.startsAt,
+        endsAt: line.endsAt,
+        resourceId: line.resourceId,
+        quantity: line.quantity,
+        setupFeeCents: line.setupFeeCents,
+        timeCostCents: line.timeCostCents,
+        materialCostCents: line.materialCostCents,
+        lineTotalCents: line.lineTotalCents,
+        rateCents: line.rateCents,
+        unitName: line.unitName,
+        durationMinutes: line.durationMinutes,
+        resourceDetails: line.resourceId
+          ? await loadResourceDetails(line.resourceId)
+          : null,
+        materials: materialsDto,
+      });
+    }
+
+    let occurrence: Doc<"occurrences"> | null = null;
+    if (booking.occurrenceId) {
+      const doc = await ctx.db.get("occurrences", booking.occurrenceId);
+      if (doc && doc.organizationId === org._id) occurrence = doc;
+    }
+    const bookingStartTime = occurrence
+      ? occurrence.startsAt
+      : lines.length > 0
+        ? Math.min(...lines.map((line) => line.startsAt))
+        : null;
+    const bookingEndTime = occurrence
+      ? occurrence.endsAt
+      : lines.length > 0
+        ? Math.max(...lines.map((line) => line.endsAt))
+        : null;
+
+    // Pricing kind / type derived from the event type price book (matching
+    // the booking line item when available), falling back to booking.kind.
+    let pricingKind: "flat" | "time" | null = null;
+    if (loadedPriceBook) {
+      for (const line of sortedLineDocs) {
+        const itemRows = loadedPriceBook.rows.filter(
+          (row) => row.itemId === line.itemId,
+        );
+        const selected =
+          (line.variantName
+            ? itemRows.find((row) => row.variantName === line.variantName)
+            : undefined) ??
+          itemRows.find((row) => !row.variantName) ??
+          itemRows[0];
+        if (selected) {
+          pricingKind = selected.kind;
+          break;
+        }
+      }
+      if (!pricingKind) pricingKind = loadedPriceBook.kernelItem.kind;
+    }
+    const bookingType: "WORKSHOP" | "FABRICATION" =
+      pricingKind === "flat"
+        ? "WORKSHOP"
+        : pricingKind === "time"
+          ? "FABRICATION"
+          : booking.kind === "event"
+            ? "WORKSHOP"
+            : "FABRICATION";
+
+    let eventTypeMaterialIds: Array<Id<"catalogMaterials">> = [];
+    let eventTypeResourceIds: Array<Id<"catalogResources">> = [];
+    if (validEventType) {
+      const [materialJoins, resourceJoins] = await Promise.all([
+        ctx.db
+          .query("eventTypeMaterials")
+          .withIndex("by_type", (q) => q.eq("eventTypeId", validEventType._id))
+          .collect(),
+        ctx.db
+          .query("eventTypeResources")
+          .withIndex("by_type", (q) => q.eq("eventTypeId", validEventType._id))
+          .collect(),
+      ]);
+      eventTypeMaterialIds = materialJoins.map((j) => j.materialId);
+      eventTypeResourceIds = resourceJoins.map((j) => j.resourceId);
+    }
+
+    const serviceCategory = loadedPriceBook
+      ? buildServiceCategoryDto({
+          item: loadedPriceBook.kernelItem,
+          availableDays: validEventType?.availableDays,
+          materialIds: eventTypeMaterialIds,
+        })
+      : bookingType === "WORKSHOP"
+        ? {
+            type: "WORKSHOP" as const,
+            amountCents: booking.totalCents,
+            amount: booking.totalCents,
+            variants: [],
+          }
+        : {
+            type: "FABRICATION" as const,
+            availableDays: validEventType?.availableDays ?? [],
+            materials: eventTypeMaterialIds,
+            setupFeeCents: lines.reduce((s, l) => s + l.setupFeeCents, 0),
+            setupFee: lines.reduce((s, l) => s + l.setupFeeCents, 0),
+            unitName: lines[0]?.unitName ?? "hour",
+            timeRateCents: lines[0]?.rateCents ?? 0,
+            timeRate: lines[0]?.rateCents ?? 0,
+            variants: [],
+          };
+
+    const eventTypeAvailable = validEventType
+      ? validEventType.status === "active" &&
+        validEventType.availability !== "unavailable"
+      : false;
+    const service = validEventType
+      ? {
+          _id: validEventType._id,
+          name: validEventType.name,
+          status: eventTypeAvailable ? "Available" : "Unavailable",
+          resources: eventTypeResourceIds,
+          serviceCategory,
+        }
+      : null;
+    const eventTypeDetail = validEventType
+      ? {
+          _id: validEventType._id,
+          name: validEventType.name,
+          slug: validEventType.slug,
+          description: validEventType.description,
+          timeZone: validEventType.timeZone,
+          durationMinutes: validEventType.durationMinutes,
+          capacity: validEventType.capacity,
+          recurrenceFreq: validEventType.recurrenceFreq ?? null,
+          recurrenceInterval: validEventType.recurrenceInterval ?? null,
+          byWeekday: validEventType.byWeekday ?? null,
+          byMonthDay: validEventType.byMonthDay ?? null,
+          recurrenceCount: validEventType.recurrenceCount ?? null,
+          recurrenceUntil: validEventType.recurrenceUntil ?? null,
+          priceBookId: validEventType.priceBookId ?? null,
+          visibility: validEventType.visibility,
+          category: validEventType.category ?? null,
+          tags: validEventType.tags ?? [],
+          registrationMode: validEventType.registrationMode ?? "open",
+          status: validEventType.status,
+          imagesStorageIds: validEventType.imagesStorageIds ?? [],
+          sampleStorageIds: validEventType.sampleStorageIds ?? [],
+          requirements: validEventType.requirements ?? [],
+          fileTypes: validEventType.fileTypes ?? [],
+          availableDays: validEventType.availableDays ?? [],
+          availability: validEventType.availability ?? "available",
+          formFields: validEventType.formFields ?? [],
+          priceBook: loadedPriceBook
+            ? {
+                _id: loadedPriceBook.book._id,
+                name: loadedPriceBook.book.name,
+                currency: loadedPriceBook.book.currency,
+                version: loadedPriceBook.book.version,
+                status: loadedPriceBook.book.status,
+                items: loadedPriceBook.rows.map((row) => ({
+                  _id: row._id,
+                  itemId: row.itemId,
+                  variantName: row.variantName ?? null,
+                  kind: row.kind,
+                  amountCents: row.amountCents ?? null,
+                  setupFeeCents: row.setupFeeCents ?? null,
+                  timeRateCents: row.timeRateCents ?? null,
+                  unitName: row.unitName ?? null,
+                })),
+              }
+            : null,
+        }
+      : null;
+
+    const totalSetup = lines.reduce((sum, l) => sum + l.setupFeeCents, 0);
+    const totalTime = lines.reduce((sum, l) => sum + l.timeCostCents, 0);
+    const totalMaterial = lines.reduce(
+      (sum, l) => sum + l.materialCostCents,
+      0,
+    );
+    const linesTotal = lines.reduce((sum, l) => sum + l.lineTotalCents, 0);
+    const pricingTotalCents =
+      lines.length > 0 ? linesTotal : booking.totalCents;
+    const durationMinutes = lines.reduce(
+      (sum, l) => sum + l.durationMinutes,
+      0,
+    );
+    const rateCents =
+      lines.find((l) => l.rateCents > 0)?.rateCents ?? lines[0]?.rateCents ?? 0;
+    const unitName =
+      lines.find((l) => l.unitName && l.unitName !== "unit")?.unitName ??
+      lines[0]?.unitName ??
+      "unit";
+    let durationUnits = 0;
+    if (
+      bookingType === "FABRICATION" &&
+      durationMinutes > 0 &&
+      unitName !== "unit"
+    ) {
+      try {
+        durationUnits = durationMinutes / unitToMinutes(unitName);
+      } catch {
+        durationUnits = 0;
+      }
+    }
+    const pricingSnapshot = {
+      setupFeeCents: totalSetup,
+      timeCostCents: totalTime,
+      materialCostCents: totalMaterial,
+      totalCents: pricingTotalCents,
+      durationMinutes,
+      rateCents,
+      unitName,
+      // Legacy project-ui aliases
+      setupFee: totalSetup,
+      timeCost: totalTime,
+      materialCost: totalMaterial,
+      total: pricingTotalCents,
+      duration: durationUnits,
+      rate: rateCents,
+    };
+    const totalInvoice = {
+      subtotalCents: booking.totalCents,
+      taxCents: 0,
+      totalCents: booking.totalCents,
+      // Legacy project-ui aliases
+      subtotal: booking.totalCents,
+      tax: 0,
+      total: booking.totalCents,
+    };
+
+    const resourceUsages = sortedLineDocs
+      .filter((line) => line.organizationId === org._id)
+      .map((line) => {
+        const dtoLine = lines.find((l) => l._id === line._id);
+        const materialsUsed = (dtoLine?.materials ?? []).map((m) => ({
+          materialId: m.materialId,
+          quantityMilli: m.quantityMilli,
+          amountUsed: m.quantityMilli / 1000,
+          name: m.name,
+          unit: m.unit,
+          lineCostCents: m.lineCostCents,
+          snapshot: {
+            name: m.name,
+            unit: m.unit,
+            pricePerUnitCents: m.unitPriceCents,
+            ...(staff ? { costPerUnitCents: m.costPerUnitCents ?? null } : {}),
+          },
+        }));
+        let usageDurationUnits = 0;
+        if (bookingType === "FABRICATION" && line.unitName !== "unit") {
+          try {
+            usageDurationUnits =
+              line.durationMinutes / unitToMinutes(line.unitName);
+          } catch {
+            usageDurationUnits = 0;
+          }
+        }
+        return {
+          _id: line._id,
+          lineId: line._id,
+          bookingId: line.bookingId,
+          projectId: line.bookingId,
+          service: booking.eventTypeId ?? null,
+          itemId: line.itemId,
+          variantName: line.variantName ?? null,
+          description: line.description,
+          quantity: line.quantity,
+          startTime: line.startsAt,
+          endTime: line.endsAt,
+          resource: line.resourceId ?? null,
+          resourceDetails: dtoLine?.resourceDetails ?? null,
+          snapshot: {
+            name: validEventType?.name ?? line.description,
+            costAtTime: line.lineTotalCents,
+            unit: bookingType === "WORKSHOP" ? "session" : line.unitName,
+          },
+          pricingSnapshot: {
+            duration: usageDurationUnits,
+            rate: line.rateCents,
+            timeCost: line.timeCostCents,
+            materialCost: line.materialCostCents,
+            setupFeePortion: line.setupFeeCents,
+            subtotal: line.lineTotalCents,
+            unitName: line.unitName,
+            pricingVariant: booking.pricingVariant ?? "Default",
+            durationMinutes: line.durationMinutes,
+            rateCents: line.rateCents,
+            timeCostCents: line.timeCostCents,
+            materialCostCents: line.materialCostCents,
+            setupFeeCents: line.setupFeeCents,
+            totalCents: line.lineTotalCents,
+          },
+          materialsUsed,
+        };
+      });
+
+    const clientProfile = await ctx.db.get(
+      "userProfile",
+      booking.participantProfileId,
+    );
+    const client = {
+      _id: booking.participantProfileId,
+      name: clientProfile?.name ?? "Unknown Client",
+      email: staff || isParticipant ? (clientProfile?.email ?? null) : null,
+      pfpUrl: await getSafeProfilePicUrl(ctx, clientProfile?.profilePic),
+    };
+
+    let assignedMaker: {
+      _id: Id<"userProfile">;
+      name: string;
+      pfpUrl: string | null;
+    } | null = null;
+    if (booking.assignedStaffProfileId) {
+      const maker = await ctx.db.get(
+        "userProfile",
+        booking.assignedStaffProfileId,
+      );
+      if (maker) {
+        assignedMaker = {
+          _id: maker._id,
+          name: maker.name,
+          pfpUrl: await getSafeProfilePicUrl(ctx, maker.profilePic),
+        };
+      }
+    }
+
+    const attachmentIds = booking.attachmentFileIds ?? [];
+    const resolvedFiles = await resolveEligibleFiles(ctx, attachmentIds);
+
+    const paymentDocs = await ctx.db
+      .query("payments")
+      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+      .order("asc")
+      .collect();
+    const payments = [];
+    for (const payment of paymentDocs) {
+      if (payment.organizationId !== org._id) continue;
+      payments.push(await buildPaymentDto(ctx, payment));
+    }
+    const latestRecordedPayment = [...payments]
+      .filter(
+        (payment) =>
+          payment.kind === "payment" && payment.status === "recorded",
+      )
+      .sort(
+        (a, b) => b.createdAt - a.createdAt || b._id.localeCompare(a._id),
+      )[0];
+    const receipt = latestRecordedPayment
+      ? {
+          paymentId: latestRecordedPayment._id,
+          receiptString: latestRecordedPayment.reference,
+          paymentMode: legacyReceiptMode(latestRecordedPayment.mode),
+          proof: latestRecordedPayment.proofNote,
+          proofNote: latestRecordedPayment.proofNote,
+          // Legacy receipt alias keeps the frontend ReceiptFile shape; the
+          // compatibility storageId mirrors fileId (never the raw storage id).
+          resolvedFiles: latestRecordedPayment.proofFiles.map((file) => ({
+            ...file,
+            storageId: file.fileId,
+          })),
+          proofFiles: latestRecordedPayment.proofFiles,
+          amountCents: latestRecordedPayment.amountCents,
+          status: latestRecordedPayment.status,
+          mode: latestRecordedPayment.mode,
+          reference: latestRecordedPayment.reference,
+        }
+      : null;
+
+    const conversation = await loadConversationForBooking(
+      ctx,
+      org._id,
+      booking._id,
+    );
+
+    return {
+      _id: booking._id,
+      bookingId: booking._id,
+      title: booking.title,
+      name: booking.title,
+      description: booking.description,
+      notes: booking.notes,
+      type: bookingType,
+      kind: booking.kind,
+      status: booking.status,
+      fulfillmentMode: booking.fulfillmentMode ?? "self-service",
+      material: booking.materialMode ?? "provide-own",
+      pricing: booking.pricingVariant ?? "Default",
+      requestedDate: booking.createdAt ?? booking._creationTime,
+      createdAt: booking.createdAt ?? booking._creationTime,
+      bookingStartTime,
+      bookingEndTime,
+      totalCents: booking.totalCents,
+      totalPaidCents: booking.totalPaidCents,
+      totalInvoice,
+      pricingSnapshot,
+      eventTypeId: booking.eventTypeId ?? null,
+      occurrenceId: booking.occurrenceId ?? null,
+      participantProfileId: booking.participantProfileId,
+      assignedStaffProfileId: booking.assignedStaffProfileId ?? null,
+      eventType: eventTypeDetail,
+      service,
+      client,
+      assignedMaker,
+      lines,
+      resourceUsages,
+      files: resolvedFiles,
+      resolvedFiles,
+      payments,
+      receipt,
+      conversationId: conversation?.conversationId ?? null,
+      threadId: conversation?.threadId ?? null,
+      roomId: conversation?.conversationId ?? null,
+      archivalDeadline: booking.archivalDeadline ?? null,
+    };
+  },
+});
+
+export const listAssignedBookingIds = authzQuery({
+  args: {},
+  handler: async (ctx): Promise<Array<Id<"bookings">>> => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "org.read");
+    const rows = await ctx.db
+      .query("bookings")
+      .withIndex("by_assigned_staff", (q) =>
+        q
+          .eq("organizationId", org._id)
+          .eq("assignedStaffProfileId", ctx.actor.profile._id),
+      )
+      .order("asc")
+      .take(500);
+    return rows.map((row) => row._id);
+  },
+});
+
+export const getBookingConversation = authzQuery({
+  args: { bookingId: v.id("bookings") },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    const booking = await loadBooking(ctx, args.bookingId, org._id);
+    const relationship = relationshipFor(ctx.actor.profile._id, booking);
+    requirePolicy(ctx.actor, "booking.read", relationship);
+    return loadConversationForBooking(ctx, org._id, booking._id);
+  },
+});

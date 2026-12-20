@@ -16,10 +16,9 @@ function RouteComponent() {
     from: "/_private/dashboard/chat/$roomId/$threadId",
   });
   const { profile, isPending } = useProfile();
-  const threadTitle = useChatThreadTitle(
-    roomId as Id<"rooms">,
-    threadId as Id<"threads">,
-  );
+  const conversationId = roomId as Id<"commsConversations">;
+  const chatThreadId = threadId as Id<"commsThreads">;
+  const threadTitle = useChatThreadTitle(conversationId, chatThreadId);
 
   if (isPending) {
     return <ChatThreadLoading />;
@@ -30,8 +29,8 @@ function RouteComponent() {
       <div className="flex flex-col flex-1 min-w-0 min-h-0">
         <div className="flex-1 min-h-0 bg-background">
           <ChatInterface
-            roomId={roomId as Id<"rooms">}
-            threadId={threadId as Id<"threads">}
+            conversationId={conversationId}
+            threadId={chatThreadId}
             threadTitle={threadTitle}
             currentUserName={profile?.name ?? ""}
             showBackButton={true}

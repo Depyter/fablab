@@ -1,4 +1,6 @@
 export interface UploadedFile {
+  /** Gateway file record ID (`fileRecords`) used for later claims. */
+  fileId?: string;
   storageId: string;
   fileName: string;
   fileType: string;

@@ -13,7 +13,7 @@ export const Route = createFileRoute("/_public/services/")({
   component: RouteComponent,
   loader: (opts) => {
     opts.context.queryClient.prefetchQuery(
-      convexQuery(api.services.query.getServices),
+      convexQuery(api.publishing.discovery.listPublicEventTypes, {}),
     );
   },
 });
@@ -56,13 +56,13 @@ function ServiceCardSkeleton({ isWorkshop }: { isWorkshop: boolean }) {
 function RouteComponent() {
   const posthog = usePostHog();
   const { data: services, isPending } = useQuery(
-    convexQuery(api.services.query.getServices),
+    convexQuery(api.publishing.discovery.listPublicEventTypes, {}),
   );
 
   const fabricationServices = useMemo(
     () =>
       services?.filter(
-        (service) => service.serviceCategory?.type === "FABRICATION",
+        (service) => (service.kind ?? service.pricing?.kind) === "FABRICATION",
       ) ?? [],
     [services],
   );
@@ -70,7 +70,7 @@ function RouteComponent() {
   const workshopServices = useMemo(
     () =>
       services?.filter(
-        (service) => service.serviceCategory?.type === "WORKSHOP",
+        (service) => (service.kind ?? service.pricing?.kind) === "WORKSHOP",
       ) ?? [],
     [services],
   );

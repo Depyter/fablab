@@ -2,6 +2,7 @@
 // last-owner guards, org-scoped suspension, and member listing.
 import { ConvexError, v } from "convex/values";
 import { hasPlatformPrivilege } from "../../shared/policy";
+import type { Id } from "../_generated/dataModel";
 import { authComponent } from "../auth";
 import { writeAudit } from "../lib/audit";
 import {
@@ -12,9 +13,16 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../lib/authz";
-import { getSafeProfilePicUrl } from "../lib/profileHelpers";
+import {
+  getSafeProfilePicUrl,
+  isSuspendedProfile,
+} from "../lib/profileHelpers";
 
 const INVITE_TTL_MS = 7 * 24 * 3600_000;
+
+function isStaffTier(role: string | null): boolean {
+  return role === "owner" || role === "admin" || role === "staff";
+}
 
 function normalizeEmail(email: string): string {
   const normalized = email.trim().toLowerCase();
@@ -190,6 +198,56 @@ export const listMembers = authzQuery({
         profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
       });
     }
+    return out;
+  },
+});
+
+export const listAssignableStaff = authzQuery({
+  args: {},
+  handler: async (ctx) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "org.read");
+    if (!isStaffTier(ctx.actor.orgRole)) {
+      throw new ConvexError("Forbidden: insufficient-role");
+    }
+    const memberships = await ctx.db
+      .query("memberships")
+      .withIndex("by_org_user", (q) => q.eq("organizationId", org._id))
+      .collect();
+    const seen = new Set<string>();
+    const out: Array<{
+      _id: Id<"userProfile">;
+      userProfileId: Id<"userProfile">;
+      name: string;
+      profilePicUrl: string | null;
+    }> = [];
+    for (const membership of memberships) {
+      if (membership.status !== "active") continue;
+      if (
+        membership.role !== "owner" &&
+        membership.role !== "admin" &&
+        membership.role !== "staff"
+      ) {
+        continue;
+      }
+      if (seen.has(membership.userProfileId)) continue;
+      const profile = await ctx.db.get("userProfile", membership.userProfileId);
+      if (!profile || isSuspendedProfile(profile)) continue;
+      seen.add(profile._id);
+      out.push({
+        _id: profile._id,
+        userProfileId: profile._id,
+        name: profile.name,
+        profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
+      });
+    }
+    out.sort((a, b) => {
+      if (a.name < b.name) return -1;
+      if (a.name > b.name) return 1;
+      if (a.userProfileId < b.userProfileId) return -1;
+      if (a.userProfileId > b.userProfileId) return 1;
+      return 0;
+    });
     return out;
   },
 });

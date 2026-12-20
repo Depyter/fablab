@@ -8,6 +8,8 @@ import { useUploadFiles } from "@/lib/use-upload-files";
 import type { UploadedFile, UploadingFile } from "./types";
 import { resolveFileType } from "./utils";
 
+const { filesGateway } = api;
+
 const EMPTY_UPLOADED_FILES: Array<UploadedFile> = [];
 
 export interface UseFileUploadOptions {
@@ -81,10 +83,13 @@ export function useFileUpload({
 
   const convex = useConvex();
 
-  const generateUploadUrl = useMutation(api.files.generateUploadUrl);
-  const trackUpload = useMutation(api.files.trackUpload);
+  const generateUploadUrl = useMutation(filesGateway.files.generateUploadUrl);
+  const trackUpload = useMutation(filesGateway.files.trackUpload);
 
-  const { startUpload } = useUploadFiles(generateUploadUrl);
+  const { startUpload } = useUploadFiles(() => generateUploadUrl({}));
+
+  const uploadedFilesRef = useRef(uploadedFiles);
+  uploadedFilesRef.current = uploadedFiles;
 
   const setUploadedFiles = useCallback(
     (
@@ -92,8 +97,10 @@ export function useFileUpload({
         | Array<UploadedFile>
         | ((prev: Array<UploadedFile>) => Array<UploadedFile>),
     ) => {
-      const next =
-        typeof updater === "function" ? updater(uploadedFiles) : updater;
+      const prev = uploadedFilesRef.current;
+      const next = typeof updater === "function" ? updater(prev) : updater;
+
+      uploadedFilesRef.current = next;
 
       if (!isControlled) {
         setInternalUploadedFiles(next);
@@ -101,7 +108,7 @@ export function useFileUpload({
 
       onFilesChange?.(next);
     },
-    [isControlled, uploadedFiles, onFilesChange],
+    [isControlled, onFilesChange],
   );
 
   const createPreviewUrl = useCallback((file: File) => {
@@ -221,23 +228,23 @@ export function useFileUpload({
 
         const storageId = result.response.storageId as Id<"_storage">;
 
-        await trackUpload({
+        const tracked = await trackUpload({
           originalName: file.name,
           type: mimeType,
           upload: storageId,
         });
+        const fileId = tracked.fileId;
 
         let permanentUrl: string | null = null;
 
         try {
-          permanentUrl = await convex.query(api.files.getUrl, {
-            storageId,
+          permanentUrl = await convex.query(filesGateway.files.getFileUrl, {
+            fileId,
           });
         } catch (error) {
-          if (
-            error instanceof Error &&
-            error.message === CONTENT_POLICY_ERROR
-          ) {
+          const message =
+            error instanceof Error ? error.message : String(error);
+          if (message === CONTENT_POLICY_ERROR) {
             revokePreviewUrl(file);
 
             setUploadingFiles((prev) => prev.filter((f) => f.file !== file));
@@ -245,12 +252,19 @@ export function useFileUpload({
             return;
           }
 
-          throw error;
+          // Async moderation may still be running; the status poller will
+          // resolve the final URL once the file becomes eligible.
+          const isPendingModeration =
+            /moderation|not available yet|pending/i.test(message);
+          if (!isPendingModeration) {
+            throw error;
+          }
         }
 
         revokePreviewUrl(file);
 
         const uploadedFile: UploadedFile = {
+          fileId,
           storageId,
           fileName: file.name,
           fileType: mimeType,
@@ -394,13 +408,15 @@ export function useFileUpload({
     ],
   );
 
-  const storageIdsForQuery = useMemo(() => {
-    return uploadedFiles.map((f) => f.storageId as Id<"_storage">);
+  const fileIdsForQuery = useMemo(() => {
+    return uploadedFiles.flatMap((f) =>
+      f.fileId ? [f.fileId as Id<"fileRecords">] : [],
+    );
   }, [uploadedFiles]);
 
   const statuses = useQuery(
-    api.files.getFileStatuses,
-    storageIdsForQuery.length > 0 ? { storageIds: storageIdsForQuery } : "skip",
+    filesGateway.files.getFileStatuses,
+    fileIdsForQuery.length > 0 ? { fileIds: fileIdsForQuery } : "skip",
   );
 
   const moderatedFiles = useMemo(() => {
@@ -408,36 +424,96 @@ export function useFileUpload({
       return uploadedFiles;
     }
 
-    const statusMap = new Map(statuses.map((s) => [s.storageId as string, s]));
+    const statusByFileId = new Map<string, (typeof statuses)[number]>(
+      statuses.map((s) => [s.fileId as string, s]),
+    );
+    const statusByStorageId = new Map<string, (typeof statuses)[number]>(
+      statuses.map((s) => [s.storageId as string, s]),
+    );
 
     let changed = false;
 
     const nextFiles: Array<UploadedFile> = [];
 
     for (const file of uploadedFiles) {
-      const status = statusMap.get(file.storageId);
+      const status =
+        (file.fileId ? statusByFileId.get(file.fileId) : undefined) ??
+        statusByStorageId.get(file.storageId);
 
-      if (status?.status === "flagged") {
+      if (!status) {
+        nextFiles.push(file);
+        continue;
+      }
+
+      if (
+        status.status === "flagged" ||
+        status.moderationStatus === "flagged"
+      ) {
         changed = true;
         continue;
       }
 
-      if (status?.moderatedAt != null && file.moderationStatus == null) {
-        changed = true;
-
-        nextFiles.push({
-          ...file,
-          moderationStatus: "clean",
-        });
-
+      if (status.eligible) {
+        if (file.moderationStatus !== "clean") {
+          changed = true;
+          nextFiles.push({
+            ...file,
+            moderationStatus: "clean",
+            moderationCategory: status.moderationCategories ?? undefined,
+          });
+        } else {
+          nextFiles.push(file);
+        }
         continue;
       }
 
-      nextFiles.push(file);
+      // Still pending moderation (or skipped without bypass): keep waiting.
+      if (file.moderationStatus !== undefined) {
+        changed = true;
+        nextFiles.push({ ...file, moderationStatus: undefined });
+      } else {
+        nextFiles.push(file);
+      }
     }
 
     return changed ? nextFiles : uploadedFiles;
   }, [statuses, uploadedFiles]);
+
+  useEffect(() => {
+    if (moderatedFiles !== uploadedFiles) {
+      onFilesChange?.(moderatedFiles);
+    }
+  }, [moderatedFiles, uploadedFiles, onFilesChange]);
+
+  const resolvingUrlsRef = useRef(new Set<string>());
+
+  useEffect(() => {
+    if (!statuses || statuses.length === 0) return;
+
+    for (const entry of statuses) {
+      if (!entry.eligible) continue;
+      const file = uploadedFiles.find((f) => f.fileId === entry.fileId);
+      if (!file || file.url) continue;
+      if (resolvingUrlsRef.current.has(entry.fileId)) continue;
+      resolvingUrlsRef.current.add(entry.fileId);
+      void convex
+        .query(filesGateway.files.getFileUrl, { fileId: entry.fileId })
+        .then((url) => {
+          if (!url) return;
+          setUploadedFiles((prev) =>
+            prev.map((f) =>
+              f.fileId === entry.fileId ? { ...f, url: url ?? undefined } : f,
+            ),
+          );
+        })
+        .catch(() => {
+          // Ignore transient resolution failures; status updates retry.
+        })
+        .finally(() => {
+          resolvingUrlsRef.current.delete(entry.fileId);
+        });
+    }
+  }, [statuses, uploadedFiles, convex, setUploadedFiles]);
 
   useEffect(() => {
     const isUploading = uploadingFiles.some(
@@ -454,20 +530,20 @@ export function useFileUpload({
     }
 
     for (const entry of statuses) {
-      if (toastedIdsRef.current.has(entry.storageId)) {
+      if (toastedIdsRef.current.has(entry.fileId)) {
         continue;
       }
 
-      if (entry.status === "flagged") {
-        toastedIdsRef.current.add(entry.storageId);
+      if (entry.status === "flagged" || entry.moderationStatus === "flagged") {
+        toastedIdsRef.current.add(entry.fileId);
 
         if (onUploadError) {
           onUploadError(
             new Error(`"${entry.fileName}" was flagged by content moderation.`),
           );
         } else {
-          const detail = entry.moderationCategory
-            ? ` (${entry.moderationCategory})`
+          const detail = entry.moderationCategories
+            ? ` (${entry.moderationCategories})`
             : "";
 
           toast.error(
@@ -541,7 +617,11 @@ export function useFileUpload({
       onRemoveFile?.(target);
 
       setUploadedFiles((prev) =>
-        prev.filter((f) => f.storageId !== target.storageId),
+        prev.filter((f) =>
+          target.fileId
+            ? f.fileId !== target.fileId
+            : f.storageId !== target.storageId,
+        ),
       );
     },
     [moderatedFiles, onRemoveFile, setUploadedFiles],

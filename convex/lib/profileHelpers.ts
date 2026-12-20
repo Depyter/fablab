@@ -1,9 +1,9 @@
 // Helpers shared by rebuilt modules: suspension checks and strict
-// files-gateway-only lookups. Legacy convex/helper.ts re-exports these until
-// legacy modules are retired in Phase 7.4.
+// files-gateway-only lookups.
 import { ConvexError } from "convex/values";
 import type { Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { isFileEligible } from "../filesGateway/moderationPolicy";
 
 /** True when the profile is suspended and the ban has not expired. */
 export function isSuspendedProfile(
@@ -42,7 +42,8 @@ export async function isStorageFlagged(
   return record.status === "flagged" || record.moderationStatus === "flagged";
 }
 
-/** Storage URL for a profile picture, or null when missing/flagged. */
+/** Storage URL for a profile picture, or null unless the gateway record is
+ * eligible (clean, or skipped with explicit bypass; pending/flagged null). */
 export async function getSafeProfilePicUrl(
   ctx: StorageLookupCtx & {
     storage: Pick<QueryCtx, "storage">["storage"];
@@ -55,8 +56,6 @@ export async function getSafeProfilePicUrl(
     .withIndex("by_storage", (q) => q.eq("storageId", storageId))
     .first();
   if (!record) return null;
-  if (record.status === "flagged" || record.moderationStatus === "flagged") {
-    return null;
-  }
+  if (!isFileEligible(record)) return null;
   return await ctx.storage.getUrl(storageId);
 }

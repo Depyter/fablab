@@ -44,10 +44,16 @@ export function MaterialForm({
   const [thumbnailUploading, setThumbnailUploading] = useState(false);
   const isEdit = mode === "edit";
 
-  const addMaterial = useMutation(api.materials.mutate.addMaterial);
-  const updateMaterial = useMutation(api.materials.mutate.updateMaterial);
-  const deleteMaterial = useMutation(api.materials.mutate.deleteMaterial);
-  const validateTextContent = useAction(api.moderation.validateTextContent);
+  const addMaterial = useMutation(api.catalog.materials.createMaterial);
+  const updateMaterial = useMutation(api.catalog.materials.updateMaterial);
+  const adjustStock = useMutation(api.catalog.materials.adjustStock);
+  const deleteMaterial = useMutation(api.catalog.materials.deleteMaterial);
+  const validateTextContent = useAction(
+    api.content.moderation.validateTextContent,
+  );
+
+  const unitsToMilli = (value: number) => Math.round(value * 1000);
+  const unitsToCents = (value: number) => Math.round(value * 100);
 
   const handleThumbnailUploading = (isUploading: boolean) =>
     setThumbnailUploading(isUploading);
@@ -83,43 +89,57 @@ export function MaterialForm({
         return;
       }
 
-      const actionPromise = isEdit
-        ? updateMaterial({
-            id: initialValues?._id as Id<"materials">,
+      try {
+        if (isEdit) {
+          const materialId = initialValues?._id as Id<"catalogMaterials">;
+          const stockDelta =
+            value.currentStock - (initialValues?.currentStock ?? 0);
+          await updateMaterial({
+            materialId,
             name: value.name,
             category: value.category,
             unit: value.unit,
-            currentStock: value.currentStock,
-            costPerUnit: value.costPerUnit,
-            pricePerUnit: value.pricePerUnit,
-            reorderThreshold: value.reorderThreshold,
+            reorderThresholdMilli: unitsToMilli(value.reorderThreshold),
+            costPerUnitCents: unitsToCents(value.costPerUnit),
+            unitPriceCents: unitsToCents(value.pricePerUnit),
             color: value.color,
-            status: value.status,
-            image: value.image ? (value.image as Id<"_storage">) : undefined,
-          })
-        : addMaterial({
-            name: value.name,
-            category: value.category,
-            unit: value.unit,
-            currentStock: value.currentStock,
-            costPerUnit: value.costPerUnit,
-            pricePerUnit: value.pricePerUnit,
-            reorderThreshold: value.reorderThreshold,
-            color: value.color,
-            status: value.status,
-            image: value.image ? (value.image as Id<"_storage">) : undefined,
+            ...(value.image
+              ? { imageFileId: value.image as Id<"fileRecords"> }
+              : {}),
           });
-
-      toast.promise(actionPromise, {
-        loading: `${isEdit ? "Updating" : "Adding"} material...`,
-        success: () => {
-          onSuccess?.();
-          return `Material ${isEdit ? "updated" : "added"} successfully!`;
-        },
-        error: (err) =>
-          `Failed to ${isEdit ? "update" : "add"} material: ${err instanceof Error ? err.message : "Please try again."}`,
-        position: "top-center",
-      });
+          if (stockDelta !== 0) {
+            await adjustStock({
+              materialId,
+              deltaMilli: unitsToMilli(stockDelta),
+              reason: "adjustment",
+            });
+          }
+        } else {
+          await addMaterial({
+            name: value.name,
+            category: value.category,
+            unit: value.unit,
+            initialStockMilli: unitsToMilli(value.currentStock),
+            reorderThresholdMilli: unitsToMilli(value.reorderThreshold),
+            costPerUnitCents: unitsToCents(value.costPerUnit),
+            unitPriceCents: unitsToCents(value.pricePerUnit),
+            color: value.color,
+            ...(value.image
+              ? { imageFileId: value.image as Id<"fileRecords"> }
+              : {}),
+          });
+        }
+        toast.success(
+          `Material ${isEdit ? "updated" : "added"} successfully!`,
+          { position: "top-center" },
+        );
+        onSuccess?.();
+      } catch (error) {
+        toast.error(
+          `Failed to ${isEdit ? "update" : "add"} material: ${error instanceof Error ? error.message : "Please try again."}`,
+          { position: "top-center" },
+        );
+      }
     },
   });
 
@@ -127,7 +147,9 @@ export function MaterialForm({
     if (!initialValues?._id) return;
 
     toast.promise(
-      deleteMaterial({ id: initialValues._id as Id<"materials"> }),
+      deleteMaterial({
+        materialId: initialValues._id as Id<"catalogMaterials">,
+      }),
       {
         loading: `Deleting material...`,
         success: () => {
@@ -221,7 +243,9 @@ export function MaterialForm({
                   value={initialImages}
                   onFilesChange={(files) =>
                     field.handleChange(
-                      files.length > 0 ? files[0].storageId : "",
+                      files.length > 0
+                        ? (files[0].fileId ?? files[0].storageId)
+                        : "",
                     )
                   }
                   onUploadingChange={handleThumbnailUploading}

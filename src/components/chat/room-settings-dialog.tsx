@@ -22,7 +22,7 @@ import { getRateLimitErrorMessage } from "@/lib/rate-limit";
 import { cn } from "@/lib/utils";
 
 interface RoomSettingsDialogProps {
-  roomId: Id<"rooms">;
+  roomId: Id<"commsConversations">;
   roomName: string;
   trigger?: React.ReactNode;
 }
@@ -39,16 +39,20 @@ export function RoomSettingsDialog({
   const canManageMembers =
     profile?.role === UserRole.ADMIN || profile?.role === UserRole.MAKER;
 
-  const members = useQuery(api.chat.query.getRoomMembers, { roomId });
-  const addableUsers = useQuery(api.chat.query.getAddableUsers, { roomId });
+  const members = useQuery(api.comms.chat.listConversationMembers, {
+    conversationId: roomId,
+  });
+  const addableUsers = useQuery(api.comms.chat.listAddableMembers, {
+    conversationId: roomId,
+  });
 
-  const addMember = useMutation(api.chat.mutate.addNewMember);
-  const removeMember = useMutation(api.chat.mutate.removeMember);
-  const updateRoomName = useMutation(api.chat.mutate.updateRoomName);
+  const addMember = useMutation(api.comms.chat.addConversationMember);
+  const removeMember = useMutation(api.comms.chat.removeConversationMember);
+  const updateRoomName = useMutation(api.comms.chat.updateConversationTitle);
 
-  const handleAdd = async (userId: Id<"userProfile">) => {
+  const handleAdd = async (userProfileId: Id<"userProfile">) => {
     try {
-      await addMember({ roomId, userId });
+      await addMember({ conversationId: roomId, userProfileId });
       toast.success("Member added to workspace");
     } catch (error) {
       const rateLimitMsg = getRateLimitErrorMessage(error);
@@ -66,9 +70,9 @@ export function RoomSettingsDialog({
     }
   };
 
-  const handleRemove = async (userId: Id<"userProfile">) => {
+  const handleRemove = async (userProfileId: Id<"userProfile">) => {
     try {
-      await removeMember({ roomId, userId });
+      await removeMember({ conversationId: roomId, userProfileId });
       toast.success("Member removed from workspace");
     } catch (error) {
       const rateLimitMsg = getRateLimitErrorMessage(error);
@@ -89,7 +93,7 @@ export function RoomSettingsDialog({
   const handleSaveName = async () => {
     if (newRoomName.trim() === "" || newRoomName === roomName) return;
     try {
-      await updateRoomName({ roomId, name: newRoomName });
+      await updateRoomName({ conversationId: roomId, title: newRoomName });
       toast.success("Workspace name updated");
       setIsOpen(false);
     } catch (error) {
@@ -187,7 +191,7 @@ export function RoomSettingsDialog({
                         <Button
                           variant="ghost"
                           size="sm"
-                          onClick={() => handleRemove(member._id)}
+                          onClick={() => handleRemove(member.userProfileId)}
                           className="h-7 px-2 text-destructive hover:bg-destructive/10 hover:text-destructive transition-colors"
                         >
                           <UserMinus className="h-3.5 w-3.5 mr-1" />
@@ -239,7 +243,7 @@ export function RoomSettingsDialog({
                         <Button
                           variant="ghost"
                           size="sm"
-                          onClick={() => handleAdd(user._id)}
+                          onClick={() => handleAdd(user.userProfileId)}
                           className="h-7 px-2 text-primary hover:bg-primary/10 hover:text-primary transition-colors"
                         >
                           <UserPlus className="h-3.5 w-3.5 mr-1" />

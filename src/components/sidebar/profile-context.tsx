@@ -1,17 +1,28 @@
-import type { Doc } from "@convex/_generated/dataModel";
+import type { Doc, Id } from "@convex/_generated/dataModel";
 import * as React from "react";
 
-export type CurrentUserProfile = Omit<
-  Doc<"userProfile">,
-  "banReason" | "banExpiresAt"
-> & {
-  profilePicUrl?: string | null;
-  /** Derived legacy tier returned by users.getUserProfile (not stored). */
+export type CurrentUserProfile = Doc<"userProfile"> & {
+  profilePicUrl: string | null;
+  /** Derived legacy tier returned by identity.profiles.getMyProfile. */
   role: "admin" | "maker" | "client";
-  banned?: boolean;
-  banReason?: string | null;
-  banExpiresAt?: number | null;
-  banExpires?: number | null;
+  orgRole: "owner" | "admin" | "staff" | "member" | null;
+  organization: {
+    _id: Id<"organizations">;
+    name: string;
+    slug: string;
+    description: string | null;
+    websiteUrl: string | null;
+    timeZone: string;
+    currency: string;
+  } | null;
+  memberships: Array<{
+    organizationId: Id<"organizations">;
+    organizationName: string;
+    organizationSlug: string;
+    role: "owner" | "admin" | "staff" | "member";
+    status: "active" | "suspended";
+  }>;
+  defaultOrganizationId: Id<"organizations"> | null;
 };
 
 interface ProfileContextType {

@@ -8,7 +8,7 @@ import { hasPlatformPrivilege } from "../../shared/policy";
 import { evaluateTransition } from "../../shared/workflowEngine";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
-import { claimGatewayFiles } from "../filesGateway/files";
+import { claimGatewayFileIds } from "../filesGateway/claims";
 import { writeAudit } from "../lib/audit";
 import {
   authzMutation,
@@ -19,6 +19,24 @@ import {
 import { loadBooking } from "./bookings";
 import { BOOKING_WORKFLOWS, transitionBooking } from "./lifecycle";
 import { emitDomainEvent } from "./outbox";
+import { buildPaymentDto } from "./paymentDto";
+
+async function assertOccurrenceNotCancelled(
+  ctx: Pick<MutationCtx, "db">,
+  booking: Doc<"bookings">,
+): Promise<void> {
+  if (!booking.occurrenceId) return;
+  const occurrence = await ctx.db.get("occurrences", booking.occurrenceId);
+  if (
+    occurrence &&
+    occurrence.organizationId === booking.organizationId &&
+    occurrence.status === "cancelled"
+  ) {
+    throw new ConvexError(
+      "Cannot process payments for a booking whose occurrence is cancelled",
+    );
+  }
+}
 
 async function recomputeTotalPaid(
   ctx: { db: import("../_generated/server").MutationCtx["db"] },
@@ -86,15 +104,136 @@ export interface RecordPaymentRecordInput {
   reference: string;
   status: "recorded" | "unverified";
   recordedBy: Id<"userProfile">;
-  proofFileIds?: Array<Id<"_storage">>;
+  proofFileIds?: Array<Id<"fileRecords">>;
+  proofNote?: string;
   proofClaim?: {
-    uploaderProfileId: Id<"userProfile">;
+    actorProfileId: Id<"userProfile">;
+    allowedUploaderProfileIds?: Array<Id<"userProfile">>;
     actorIsPlatformAdmin: boolean;
   };
   auditActorProfileId?: Id<"userProfile">;
   transitionActorProfileId: Id<"userProfile">;
   /** Exclude this open payment intent from reservations (its own settlement). */
   excludePaymentIntentId?: Id<"paymentIntents">;
+}
+
+async function claimProofFileStorageIds(
+  ctx: MutationCtx,
+  args: {
+    fileIds: Array<Id<"fileRecords">>;
+    claimedById: string;
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    allowedUploaderProfileIds?: Array<Id<"userProfile">>;
+    actorIsPlatformAdmin: boolean;
+  },
+): Promise<Array<Id<"_storage">>> {
+  const uniqueFileIds = [...new Set(args.fileIds)];
+  if (uniqueFileIds.length === 0) return [];
+  const allowed = args.allowedUploaderProfileIds
+    ? [...new Set(args.allowedUploaderProfileIds)]
+    : undefined;
+  const claimed = await claimGatewayFileIds(ctx, {
+    fileIds: uniqueFileIds,
+    claimedByType: "payment",
+    claimedById: args.claimedById,
+    actorProfileId: args.actorProfileId,
+    ...(allowed ? { allowedUploaderProfileIds: allowed } : {}),
+    actorIsPlatformAdmin: args.actorIsPlatformAdmin,
+    organizationId: args.organizationId,
+  });
+  const storageByFileId = new Map(
+    claimed.map((entry) => [entry.fileId, entry.storageId]),
+  );
+  const storageIds: Array<Id<"_storage">> = [];
+  for (const fileId of uniqueFileIds) {
+    const storageId = storageByFileId.get(fileId);
+    if (!storageId) {
+      throw new ConvexError("Failed to claim proof file");
+    }
+    storageIds.push(storageId);
+  }
+  return storageIds;
+}
+
+async function updatePaymentMetadataRecord(
+  ctx: MutationCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    payment: Doc<"payments">;
+    booking: Doc<"bookings">;
+    actorProfileId: Id<"userProfile">;
+    actorIsPlatformAdmin: boolean;
+    reference?: string;
+    mode?: Doc<"payments">["mode"];
+    proofNote?: string;
+    proofFileIds?: Array<Id<"fileRecords">>;
+  },
+): Promise<Doc<"payments">> {
+  const { payment, booking } = args;
+  if (
+    booking.status === "claimed" ||
+    booking.status === "cancelled" ||
+    booking.status === "rejected"
+  ) {
+    throw new ConvexError(
+      `Cannot amend payment metadata for a ${booking.status} booking`,
+    );
+  }
+  const patch: Partial<Doc<"payments">> = {};
+  const nextReference =
+    args.reference !== undefined ? args.reference.trim() : payment.reference;
+  if (args.reference !== undefined) {
+    if (!nextReference) {
+      throw new ConvexError("reference must not be empty");
+    }
+    patch.reference = nextReference;
+  }
+  const nextMode = args.mode ?? payment.mode;
+  if (args.mode !== undefined) {
+    patch.mode = args.mode;
+  }
+  if (args.reference !== undefined || args.mode !== undefined) {
+    const duplicates = await ctx.db
+      .query("payments")
+      .withIndex("by_org_mode_reference", (q) =>
+        q
+          .eq("organizationId", args.organizationId)
+          .eq("mode", nextMode)
+          .eq("reference", nextReference),
+      )
+      .collect();
+    if (
+      duplicates.some(
+        (p) =>
+          p._id !== payment._id && p.kind === "payment" && p.status !== "void",
+      )
+    ) {
+      throw new ConvexError(`Duplicate payment reference: ${nextReference}`);
+    }
+  }
+  if (args.proofNote !== undefined) {
+    patch.proofNote = args.proofNote;
+  }
+  if (args.proofFileIds !== undefined) {
+    patch.proofFileIds = await claimProofFileStorageIds(ctx, {
+      fileIds: args.proofFileIds,
+      claimedById: String(payment._id),
+      organizationId: args.organizationId,
+      actorProfileId: args.actorProfileId,
+      allowedUploaderProfileIds: [
+        args.actorProfileId,
+        args.booking.participantProfileId,
+      ],
+      actorIsPlatformAdmin: args.actorIsPlatformAdmin,
+    });
+  }
+  if (Object.keys(patch).length > 0) {
+    await ctx.db.patch("payments", payment._id, patch);
+  }
+  const fresh = await ctx.db.get("payments", payment._id);
+  if (!fresh) throw new ConvexError("Payment not found");
+  return fresh;
 }
 
 /**
@@ -154,6 +293,8 @@ export async function recordPaymentRecord(
     throw new ConvexError(`Duplicate payment reference: ${reference}`);
   }
 
+  await assertOccurrenceNotCancelled(ctx, booking);
+
   // Deposits may be recorded while pending/approved; the transition to
   // paid (when fully covered) still follows the kind's workflow graph.
   if (!["pending", "approved", "completed"].includes(booking.status)) {
@@ -209,7 +350,8 @@ export async function recordPaymentRecord(
     mode: input.mode,
     reference,
     status: input.status,
-    proofFileIds: input.proofFileIds ?? [],
+    proofFileIds: [],
+    ...(input.proofNote !== undefined ? { proofNote: input.proofNote } : {}),
     recordedBy: input.recordedBy,
   });
 
@@ -217,15 +359,16 @@ export async function recordPaymentRecord(
     if (!input.proofClaim) {
       throw new ConvexError("Proof files require a proof uploader identity");
     }
-    await claimGatewayFiles(ctx, {
-      storageIds: input.proofFileIds,
-      claimedByType: "payment",
-      claimedById: paymentId,
-      // Proof is uploaded by the participant; staff recording on their
-      // behalf claims with the participant as uploader identity.
-      actorProfileId: input.proofClaim.uploaderProfileId,
-      actorIsPlatformAdmin: input.proofClaim.actorIsPlatformAdmin,
+    const storageIds = await claimProofFileStorageIds(ctx, {
+      fileIds: input.proofFileIds,
+      claimedById: String(paymentId),
       organizationId: input.organizationId,
+      actorProfileId: input.proofClaim.actorProfileId,
+      allowedUploaderProfileIds: input.proofClaim.allowedUploaderProfileIds,
+      actorIsPlatformAdmin: input.proofClaim.actorIsPlatformAdmin,
+    });
+    await ctx.db.patch("payments", paymentId, {
+      proofFileIds: storageIds,
     });
   }
 
@@ -242,6 +385,7 @@ export async function recordPaymentRecord(
       reference,
       verified: input.status === "recorded",
     },
+    snapshot: JSON.stringify({ verified: input.status === "recorded" }),
   });
   await writeAudit(ctx, {
     organizationId: input.organizationId,
@@ -278,7 +422,8 @@ export const recordPayment = authzMutation({
     amountCents: v.number(),
     mode: modeArg,
     reference: v.string(),
-    proofFileIds: v.optional(v.array(v.id("_storage"))),
+    proofFileIds: v.optional(v.array(v.id("fileRecords"))),
+    proofNote: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -298,6 +443,10 @@ export const recordPayment = authzMutation({
       isStaffTier ||
       hasPlatformPrivilege(ctx.actor.profile.privileges, "platform.admin");
     const status = trustedRecorder ? "recorded" : "unverified";
+    const actorIsPlatformAdmin = hasPlatformPrivilege(
+      ctx.actor.profile.privileges,
+      "platform.admin",
+    );
 
     const result = await recordPaymentRecord(ctx, {
       organizationId: org._id,
@@ -308,12 +457,14 @@ export const recordPayment = authzMutation({
       status,
       recordedBy: ctx.actor.profile._id,
       proofFileIds: args.proofFileIds,
+      proofNote: args.proofNote,
       proofClaim: {
-        uploaderProfileId: booking.participantProfileId,
-        actorIsPlatformAdmin: hasPlatformPrivilege(
-          ctx.actor.profile.privileges,
-          "platform.admin",
-        ),
+        actorProfileId: ctx.actor.profile._id,
+        allowedUploaderProfileIds: [
+          ctx.actor.profile._id,
+          booking.participantProfileId,
+        ],
+        actorIsPlatformAdmin,
       },
       auditActorProfileId: ctx.actor.profile._id,
       transitionActorProfileId: ctx.actor.profile._id,
@@ -352,9 +503,10 @@ export const confirmPayment = authzMutation({
     const booking = await loadBooking(ctx, payment.bookingId, org._id);
     if (booking.status === "claimed") {
       throw new ConvexError(
-        "Cannot refund a claimed booking; revert the claim first",
+        "Cannot confirm a payment for a claimed booking; revert the claim first",
       );
     }
+    await assertOccurrenceNotCancelled(ctx, booking);
     await ctx.db.patch("payments", payment._id, { status: "recorded" });
     const totalPaidCents = await recomputeTotalPaid(ctx, booking);
     await emitDomainEvent(ctx, {
@@ -369,6 +521,7 @@ export const confirmPayment = authzMutation({
         reference: payment.reference,
         verified: true,
       },
+      snapshot: JSON.stringify({ verified: true }),
     });
     await writeAudit(ctx, {
       organizationId: org._id,
@@ -385,6 +538,252 @@ export const confirmPayment = authzMutation({
       ctx.actor.profile._id,
     );
     return { paymentId: payment._id, totalPaidCents, bookingStatus };
+  },
+});
+
+const legacyPaymentModeArg = v.union(
+  v.literal("cash"),
+  v.literal("gcash"),
+  v.literal("bank transfer"),
+  v.literal("others"),
+);
+
+function mapLegacyPaymentMode(
+  mode: "cash" | "gcash" | "bank transfer" | "others",
+): Doc<"payments">["mode"] {
+  if (mode === "bank transfer") return "bank";
+  if (mode === "others") return "other";
+  return mode;
+}
+
+export const markBookingPaid = authzMutation({
+  args: {
+    bookingId: v.id("bookings"),
+    receiptString: v.string(),
+    paymentMode: legacyPaymentModeArg,
+    proof: v.string(),
+    proofFileIds: v.optional(v.array(v.id("fileRecords"))),
+  },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "payment.record");
+    const booking = await loadBooking(ctx, args.bookingId, org._id);
+    const receiptString = args.receiptString.trim();
+    if (!receiptString) {
+      throw new ConvexError("receiptString must not be empty");
+    }
+    const proof = args.proof.trim();
+    if (!proof) {
+      throw new ConvexError("proof must not be empty");
+    }
+    if (
+      booking.status === "claimed" ||
+      booking.status === "cancelled" ||
+      booking.status === "rejected"
+    ) {
+      throw new ConvexError(
+        `Booking in status ${booking.status} cannot be marked paid`,
+      );
+    }
+    const mode = mapLegacyPaymentMode(args.paymentMode);
+    const actorProfileId = ctx.actor.profile._id;
+    const actorIsPlatformAdmin = hasPlatformPrivilege(
+      ctx.actor.profile.privileges,
+      "platform.admin",
+    );
+    const allowedUploaderProfileIds = [
+      ...new Set([actorProfileId, booking.participantProfileId]),
+    ];
+    const allPayments = await ctx.db
+      .query("payments")
+      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+      .collect();
+    const payments = allPayments.filter((p) => p.organizationId === org._id);
+    const committedCents = payments.reduce((sum, p) => {
+      if (p.status === "void") return sum;
+      return sum + (p.kind === "payment" ? p.amountCents : -p.amountCents);
+    }, 0);
+    const recordedPayments = payments.filter(
+      (p) => p.kind === "payment" && p.status === "recorded",
+    );
+    if (booking.totalCents === 0) {
+      if (booking.status === "paid") {
+        await writeAudit(ctx, {
+          organizationId: org._id,
+          actorProfileId,
+          action: "booking.markedPaid",
+          targetType: "booking",
+          targetId: booking._id,
+          details: `zero-total alreadyPaid ref=${receiptString}`,
+        });
+        return {
+          paymentId: null as Id<"payments"> | null,
+          totalPaidCents: booking.totalPaidCents,
+          bookingStatus: booking.status,
+        };
+      }
+      const evaluation = evaluateTransition(BOOKING_WORKFLOWS[booking.kind], {
+        from: booking.status,
+        to: "paid",
+        actor: "system",
+      });
+      if (!evaluation.allowed) {
+        throw new ConvexError(
+          `Booking in status ${booking.status} cannot be marked paid`,
+        );
+      }
+      const transitioned = await transitionBooking(ctx, {
+        booking,
+        to: "paid",
+        actorKind: "system",
+        actorProfileId,
+      });
+      await writeAudit(ctx, {
+        organizationId: org._id,
+        actorProfileId,
+        action: "booking.markedPaid",
+        targetType: "booking",
+        targetId: booking._id,
+        details: `zero-total ref=${receiptString}`,
+      });
+      return {
+        paymentId: null as Id<"payments"> | null,
+        totalPaidCents: booking.totalPaidCents,
+        bookingStatus: transitioned.to,
+      };
+    }
+    const remainingCents = booking.totalCents - committedCents;
+    if (remainingCents > 0) {
+      const result = await recordPaymentRecord(ctx, {
+        organizationId: org._id,
+        booking,
+        amountCents: remainingCents,
+        mode,
+        reference: receiptString,
+        status: "recorded",
+        recordedBy: actorProfileId,
+        proofFileIds: args.proofFileIds,
+        proofNote: proof,
+        proofClaim: {
+          actorProfileId,
+          allowedUploaderProfileIds,
+          actorIsPlatformAdmin,
+        },
+        auditActorProfileId: actorProfileId,
+        transitionActorProfileId: actorProfileId,
+      });
+      await writeAudit(ctx, {
+        organizationId: org._id,
+        actorProfileId,
+        action: "booking.markedPaid",
+        targetType: "booking",
+        targetId: booking._id,
+        details: `payment=${result.paymentId} ref=${receiptString} mode=${mode}`,
+      });
+      return {
+        paymentId: result.paymentId,
+        totalPaidCents: result.totalPaidCents,
+        bookingStatus: result.bookingStatus,
+      };
+    }
+    const recordedNetCents = payments.reduce((sum, p) => {
+      if (p.status !== "recorded") return sum;
+      return sum + (p.kind === "payment" ? p.amountCents : -p.amountCents);
+    }, 0);
+    if (recordedPayments.length > 0 && recordedNetCents >= booking.totalCents) {
+      const latest = [...recordedPayments].sort(
+        (a, b) =>
+          b._creationTime - a._creationTime || b._id.localeCompare(a._id),
+      )[0] as Doc<"payments">;
+      const updated = await updatePaymentMetadataRecord(ctx, {
+        organizationId: org._id,
+        payment: latest,
+        booking,
+        actorProfileId,
+        actorIsPlatformAdmin,
+        reference: receiptString,
+        mode,
+        proofNote: proof,
+        proofFileIds: args.proofFileIds,
+      });
+      await writeAudit(ctx, {
+        organizationId: org._id,
+        actorProfileId,
+        action: "booking.markedPaid",
+        targetType: "booking",
+        targetId: booking._id,
+        details: `amended payment=${updated._id} ref=${receiptString} mode=${mode}`,
+      });
+      const totalPaidCents = await recomputeTotalPaid(ctx, booking);
+      const bookingStatus = await maybeTransitionPaid(
+        ctx,
+        booking,
+        totalPaidCents,
+        actorProfileId,
+      );
+      return {
+        paymentId: updated._id,
+        totalPaidCents,
+        bookingStatus,
+      };
+    }
+    throw new ConvexError(
+      "Booking total is covered by unverified payments; confirm or void them first",
+    );
+  },
+});
+
+export const amendPaymentMetadata = authzMutation({
+  args: {
+    paymentId: v.id("payments"),
+    reference: v.optional(v.string()),
+    mode: v.optional(modeArg),
+    proofNote: v.optional(v.string()),
+    proofFileIds: v.optional(v.array(v.id("fileRecords"))),
+  },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "payment.record");
+    const payment = await ctx.db.get("payments", args.paymentId);
+    if (!payment || payment.organizationId !== org._id) {
+      throw new ConvexError("Payment not found in this organization");
+    }
+    if (payment.kind !== "payment" || payment.status !== "recorded") {
+      throw new ConvexError("Only recorded payments can be amended");
+    }
+    const booking = await loadBooking(ctx, payment.bookingId, org._id);
+    const actorProfileId = ctx.actor.profile._id;
+    const actorIsPlatformAdmin = hasPlatformPrivilege(
+      ctx.actor.profile.privileges,
+      "platform.admin",
+    );
+    const updated = await updatePaymentMetadataRecord(ctx, {
+      organizationId: org._id,
+      payment,
+      booking,
+      actorProfileId,
+      actorIsPlatformAdmin,
+      reference: args.reference,
+      mode: args.mode,
+      proofNote: args.proofNote,
+      proofFileIds: args.proofFileIds,
+    });
+    const changedFields: string[] = [];
+    if (args.reference !== undefined) changedFields.push("reference");
+    if (args.mode !== undefined) changedFields.push("mode");
+    if (args.proofNote !== undefined) changedFields.push("proofNote");
+    if (args.proofFileIds !== undefined) changedFields.push("proofFileIds");
+    if (changedFields.length > 0) {
+      await writeAudit(ctx, {
+        organizationId: org._id,
+        actorProfileId,
+        action: "payment.metadataAmended",
+        targetType: "payment",
+        targetId: payment._id,
+        details: changedFields.join(","),
+      });
+    }
+    return buildPaymentDto(ctx, updated);
   },
 });
 
@@ -478,12 +877,22 @@ export const listPayments = authzQuery({
     const org = requireOrganization(ctx.actor);
     const booking = await loadBooking(ctx, args.bookingId, org._id);
     const relationship =
-      booking.participantProfileId === ctx.actor.profile._id ? "owner" : "none";
+      booking.participantProfileId === ctx.actor.profile._id
+        ? "owner"
+        : booking.assignedStaffProfileId === ctx.actor.profile._id
+          ? "assignee"
+          : "none";
     requirePolicy(ctx.actor, "booking.read", relationship);
-    return ctx.db
+    const rows = await ctx.db
       .query("payments")
       .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
       .order("asc")
       .collect();
+    const out = [];
+    for (const payment of rows) {
+      if (payment.organizationId !== org._id) continue;
+      out.push(await buildPaymentDto(ctx, payment));
+    }
+    return out;
   },
 });

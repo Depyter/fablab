@@ -30,7 +30,11 @@ import { Button } from "@/components/ui/button";
 import { AddSessionDialog } from "@/components/workshops/add-session-dialog";
 import { EditSessionDialog } from "@/components/workshops/edit-session-dialog";
 import { WorkshopAttendeeRow } from "@/components/workshops/workshop-attendee-row";
-import { formatLabDate, formatLabTime } from "@/lib/lab-time";
+import {
+  formatLabDate,
+  formatLabTime,
+  getLabDayStartTimestamp,
+} from "@/lib/lab-time";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute(
@@ -39,15 +43,18 @@ export const Route = createFileRoute(
   component: RouteComponent,
   loader: (opts) => {
     opts.context.queryClient.prefetchQuery(
-      convexQuery(api.workshopSessions.query.listUpcoming, {}),
+      convexQuery(api.events.occurrences.listUpcomingOccurrences, {}),
     );
     opts.context.queryClient.prefetchQuery(
-      convexQuery(api.projects.query.getWorkshopEvents, {
+      convexQuery(api.events.workshopEvents.listWorkshopEvents, {
         status: "all",
       }),
     );
     opts.context.queryClient.prefetchQuery(
-      convexQuery(api.services.query.getServices),
+      convexQuery(api.events.eventTypes.listEventTypes),
+    );
+    opts.context.queryClient.prefetchQuery(
+      convexQuery(api.catalog.priceBooks.listPriceBooks),
     );
   },
 });
@@ -62,7 +69,7 @@ function RouteComponent() {
     string | undefined
   >(undefined);
   const [selectedProjectId, setSelectedProjectId] =
-    useState<Id<"projects"> | null>(null);
+    useState<Id<"bookings"> | null>(null);
   const [editSessionOpen, setEditSessionOpen] = useState(false);
   const [selectedSession, setSelectedSession] = useState<{
     _id: string;
@@ -78,22 +85,43 @@ function RouteComponent() {
 
   // ── Data ──────────────────────────────────────────────────────────────
   const { data: upcomingSessions, isPending: isUpcomingSessionsPending } =
-    useQuery(convexQuery(api.workshopSessions.query.listUpcoming, {}));
+    useQuery(convexQuery(api.events.occurrences.listUpcomingOccurrences, {}));
 
   const { data: workshopEvents, isPending: isWorkshopEventsPending } = useQuery(
-    convexQuery(api.projects.query.getWorkshopEvents, {
+    convexQuery(api.events.workshopEvents.listWorkshopEvents, {
       status: "all",
     }),
   );
 
-  const { data: services, isPending: isServicesPending } = useQuery(
-    convexQuery(api.services.query.getServices),
+  const { data: eventTypes, isPending: isServicesPending } = useQuery(
+    convexQuery(api.events.eventTypes.listEventTypes),
+  );
+  const { data: priceBooks, isPending: isPriceBooksPending } = useQuery(
+    convexQuery(api.catalog.priceBooks.listPriceBooks),
   );
 
-  const workshopServices = useMemo(
-    () => services?.filter((s) => s.serviceCategory.type === "WORKSHOP") ?? [],
-    [services],
-  );
+  const workshopServices = useMemo(() => {
+    const booksById = new Map(
+      (priceBooks ?? []).map((book) => [book._id, book]),
+    );
+    return (eventTypes ?? [])
+      .filter((eventType) => {
+        if (!eventType.priceBookId) return true;
+        const book = booksById.get(eventType.priceBookId);
+        if (!book) return false;
+        const baseItem =
+          book.items.find((item) => item.variantName === undefined) ??
+          book.items[0];
+        return !baseItem || baseItem.kind === "flat";
+      })
+      .map((eventType) => ({
+        _id: eventType._id,
+        name: eventType.name,
+        slug: eventType.slug,
+        description: eventType.description,
+        imageUrls: [] as Array<string>,
+      }));
+  }, [eventTypes, priceBooks]);
 
   const upcomingEvents = useMemo(
     () => workshopEvents?.upcoming ?? [],
@@ -108,10 +136,24 @@ function RouteComponent() {
   const sessionsByService = useMemo(() => {
     const map = new Map<string, SessionWithService[]>();
     if (upcomingSessions) {
-      for (const s of upcomingSessions) {
-        const list = map.get(s.serviceId) ?? [];
-        list.push(s);
-        map.set(s.serviceId, list);
+      for (const occurrence of upcomingSessions) {
+        const session: SessionWithService = {
+          _id: occurrence._id,
+          serviceId: occurrence.eventTypeId,
+          date: getLabDayStartTimestamp(occurrence.startsAt),
+          startTime: occurrence.startsAt,
+          endTime: occurrence.endsAt,
+          maxSlots: occurrence.capacity,
+          usedUpSlots: occurrence.registeredCount,
+          status: occurrence.status,
+          resources: occurrence.resourceIds,
+          availableMaterials: occurrence.materialIds,
+          serviceName: occurrence.eventTypeName,
+          serviceSlug: "",
+        };
+        const list = map.get(session.serviceId) ?? [];
+        list.push(session);
+        map.set(session.serviceId, list);
       }
     }
     return map;
@@ -119,7 +161,10 @@ function RouteComponent() {
 
   // ── Loading state ─────────────────────────────────────────────────────
   const isLoading =
-    isUpcomingSessionsPending || isWorkshopEventsPending || isServicesPending;
+    isUpcomingSessionsPending ||
+    isWorkshopEventsPending ||
+    isServicesPending ||
+    isPriceBooksPending;
 
   // ── Handlers ──────────────────────────────────────────────────────────
   const openAddSession = useCallback((serviceId?: string) => {
@@ -198,7 +243,7 @@ function RouteComponent() {
                 pastEvents={pastEvents}
                 readOnly={isClient}
                 onOpenProjectDetails={(projectId) =>
-                  setSelectedProjectId(projectId as Id<"projects">)
+                  setSelectedProjectId(projectId as Id<"bookings">)
                 }
                 onEditSession={(raw) => {
                   const event = raw as WorkshopEvent & {
@@ -235,7 +280,7 @@ function RouteComponent() {
 
       {/* Project Details Dialog */}
       <ProjectDetails
-        projectId={selectedProjectId as Id<"projects"> | undefined}
+        projectId={selectedProjectId as Id<"bookings"> | undefined}
         open={selectedProjectId !== null}
         onOpenChange={(open) => {
           if (!open) setSelectedProjectId(null);
@@ -270,7 +315,7 @@ function RouteComponent() {
 // ---------------------------------------------------------------------------
 
 type WorkshopEvent = NonNullable<
-  FunctionReturnType<typeof api.projects.query.getWorkshopEvents>
+  FunctionReturnType<typeof api.events.workshopEvents.listWorkshopEvents>
 >["upcoming"][number];
 
 // ---------------------------------------------------------------------------

@@ -1,21 +1,23 @@
 import type { Id } from "@convex/_generated/dataModel";
 
 export interface MessageFile {
+  fileId?: string;
   fileUrl: string;
   fileType: string | null;
   originalName: string | null;
 }
 
 export interface PendingAttachment {
-  storageId: string;
+  fileId: string;
+  storageId?: string;
   fileName: string;
   fileType: string;
   previewUrl: string;
 }
 
 export interface ChatInterfaceProps {
-  roomId: Id<"rooms">;
-  threadId: Id<"threads">;
+  conversationId: Id<"commsConversations">;
+  threadId: Id<"commsThreads">;
   threadTitle?: string;
   currentUserName: string;
   showBackButton?: boolean;

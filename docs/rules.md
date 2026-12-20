@@ -32,14 +32,15 @@
    migration). Verify index usage before dropping/adding indexes; every index
    must have a querying call site or be removed.
 7. **New Convex code uses explicit table ids** (`db.get("table", id)`,
-   `db.patch("table", id, …)`) and the `authz*` wrappers. Legacy `convex/`
-   files are exempt until retired (lint warns, §8).
-8. **Storage only through the files gateway** for new code: claim checks
-   ownership + moderation-clean in the same transaction; no direct
-   `storage.getUrl` on user uploads in new modules (public catalog imagery
-   claimed by staff is the documented exception).
-9. **Money is integer minor units** (centavos for PHP). No float money anywhere
-   in new code. Rounding is round-half-up via the verified basis-point helpers;
+   `db.patch("table", id, …)`) and the `authz*` wrappers. All rebuilt
+   `convex/` modules follow this; legacy modules are removed.
+8. **Storage only through the files gateway**: claims check ownership +
+   moderation-clean in the same transaction; feature modules resolve user
+   uploads through `filesGateway/claims` helpers rather than direct
+   `storage.getUrl`. Public catalog imagery claimed by staff resolves through
+   the same gateway helpers.
+9. **Money is integer minor units** (centavos for PHP). No float money
+   anywhere. Rounding is round-half-up via the verified basis-point helpers;
    any new rounding site needs a stated policy + test.
 10. **Time:** store epoch ms. Day/week boundaries use the kernel
     (`schedule.ts` fixed-offset or `zonedTime.ts` IANA — pick one per domain
@@ -78,7 +79,8 @@
   outbox consumers, never fire-and-forget promises inside handlers. All
   `claimFiles`-style helpers must be **awaited**.
 - Crons must not run at minute 0 (top-of-hour ban); migrations/backfills are
-  internal mutations run deliberately via CLI, then deleted in the next sync.
+  internal mutations run deliberately via CLI, then deleted after cutover
+  (the Phase 7 migration tooling has been removed; no migration code remains).
 - Component/generated code (`_generated/`, `betterAuth/_generated/`) is never
   hand-edited; regenerate via `bunx convex dev --once`.
 
@@ -135,8 +137,9 @@ Per phase:
    count as proof over that abstraction — state the abstraction explicitly.
 4. **Trust assumptions** are listed per phase in the progress log (platform,
    components, externals, translators/compilers, spec correctness).
-5. CI (`.github/workflows/verify.yml`) runs kernel tests, Z3, and LemmaScript
-   (installs Dafny) on every push/PR — a red verify workflow blocks merges.
+5. CI (`.github/workflows/verify.yml`) runs kernel tests, Z3, Quint, and
+   LemmaScript (installs Dafny) on every push/PR — a red verify workflow blocks
+   merges.
 
 ## 6. Review rules
 
@@ -165,11 +168,24 @@ Per phase:
   questions for the user.
 - Intermediary files (`docs/*`, `spec/*`) are committable artifacts, not scratch.
 
-## 8. Current lint posture (deliberate, review at cutover)
+## 8. Lint posture
 
-- Legacy `convex/` (pre-rebuild files): `@convex-dev/explicit-table-ids` and
-  `@convex-dev/no-process-env` are **warn**, not error — the replacement code
-  adopts both natively; retire the warnings by retiring the files.
-- `convex/betterAuth/schema.ts` (vendor-generated): duplicate-index rule off.
-- Generated outputs (`routeTree.gen.ts`, `_generated/`, `.cloudflare/`,
-  `docs/**/*.svg`) are lint-excluded; fix generators, not outputs.
+- The legacy pre-rebuild `convex/` modules and legacy tables have been removed
+  (Phase 7 cutover complete). There are no blanket legacy rule downgrades or
+  file exemptions for old code.
+- `bun run check` / lint are expected to be clean; any remaining warning must
+  be fixed or covered by a narrowly justified config change documented in the
+  commit. Do not reintroduce broad legacy exclusions.
+- `@convex-dev/explicit-table-ids` applies to all rebuilt `convex/` code.
+  `@convex-dev/no-process-env` is intentionally **off** for `convex/` because
+  rebuilt functions read deployment/test-mode flags (`VITE_ENV`,
+  `RESEND_TEST_MODE`, `ALLOW_UNMODERATED_FILES`, provider keys) directly from
+  `process.env`; this is a deliberate, documented config choice, not a legacy
+  carry-over.
+- `convex/lib/authz.ts` is the intentional wrapper file allowed to import raw
+  Convex `query`/`mutation` helpers (the authz wrappers live there).
+- `convex/betterAuth/schema.ts` (vendor-generated component schema):
+  duplicate-index rule off because indexes mirror the adapter's query patterns.
+- Generated outputs (`routeTree.gen.ts`, `convex/_generated/`,
+  `convex/betterAuth/_generated/`, `.cloudflare/`, `docs/**/*.svg`) are
+  lint-excluded; fix generators, not outputs.

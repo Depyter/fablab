@@ -15,7 +15,7 @@ export const Route = createFileRoute("/_private")({
     }
 
     const profile = await context.queryClient.ensureQueryData(
-      convexQuery(api.users.getUserProfile, {}),
+      convexQuery(api.identity.profiles.getMyProfile, {}),
     );
 
     return {
@@ -24,14 +24,14 @@ export const Route = createFileRoute("/_private")({
   },
   loader: async (opts) => {
     await opts.context.queryClient.ensureQueryData(
-      convexQuery(api.users.getUserProfile, {}),
+      convexQuery(api.identity.profiles.getMyProfile, {}),
     );
   },
 });
 
 function RouteComponent() {
   const { data, isPending } = useQuery(
-    convexQuery(api.users.getUserProfile, {}),
+    convexQuery(api.identity.profiles.getMyProfile, {}),
   );
 
   return (

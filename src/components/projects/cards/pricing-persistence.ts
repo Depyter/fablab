@@ -24,7 +24,7 @@ export function validateUsageBookingPayloads(drafts: Array<UsageDraft>):
         {
           startTime: number;
           endTime: number;
-          resourceId: Id<"resources"> | null;
+          resourceId: Id<"catalogResources"> | null;
         }
       >;
     }
@@ -34,7 +34,7 @@ export function validateUsageBookingPayloads(drafts: Array<UsageDraft>):
     {
       startTime: number;
       endTime: number;
-      resourceId: Id<"resources"> | null;
+      resourceId: Id<"catalogResources"> | null;
     }
   >();
 
@@ -63,7 +63,7 @@ export function validateUsageBookingPayloads(drafts: Array<UsageDraft>):
       startTime: bookingRange.startTime,
       endTime: bookingRange.endTime,
       resourceId: draft.resourceId
-        ? (draft.resourceId as Id<"resources">)
+        ? (draft.resourceId as Id<"catalogResources">)
         : null,
     });
   }
@@ -157,13 +157,15 @@ export function shouldUpdatePricingSnapshot(params: {
 export function buildSyncMaterials(
   draft: UsageDraft,
   isBuyFromLab: boolean,
-): Array<{ materialId: Id<"materials">; amountUsed: number }> | undefined {
+):
+  | Array<{ materialId: Id<"catalogMaterials">; amountUsed: number }>
+  | undefined {
   if (!isBuyFromLab) return undefined;
 
   return Object.keys(draft.materialAmounts)
     .sort()
     .map((materialId) => ({
-      materialId: materialId as Id<"materials">,
+      materialId: materialId as Id<"catalogMaterials">,
       amountUsed: draft.materialAmounts[materialId] ?? 0,
     }));
 }

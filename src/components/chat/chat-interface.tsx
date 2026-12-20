@@ -64,8 +64,8 @@ function ThreadTitle({ title }: { title?: string }) {
  * Shows a warning banner when the thread belongs to a project that has reached
  * a terminal status (cancelled, rejected, or claimed) and is pending archival.
  */
-function ArchivalBanner({ threadId }: { threadId: Id<"threads"> }) {
-  const info = useQuery(api.chat.query.getThreadProjectStatus, { threadId });
+function ArchivalBanner({ threadId }: { threadId: Id<"commsThreads"> }) {
+  const info = useQuery(api.comms.chat.getThreadStatus, { threadId });
 
   if (!info) return null;
 
@@ -98,7 +98,7 @@ function ArchivalBanner({ threadId }: { threadId: Id<"threads"> }) {
 }
 
 export function ChatInterface({
-  roomId,
+  conversationId,
   threadId,
   threadTitle,
   currentUserName,
@@ -129,7 +129,7 @@ export function ChatInterface({
     handleUploadError,
     handleUploadingFilesChange,
     removeAttachment,
-  } = useChat({ roomId, threadId });
+  } = useChat({ conversationId, threadId });
 
   return (
     <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-[var(--fab-bg-main)]">
@@ -153,11 +153,7 @@ export function ChatInterface({
         <ThreadTitle title={threadTitle} />
 
         {/* Presence */}
-        <PresenceIndicator
-          threadId={threadId}
-          userId={currentUserName}
-          roomId={roomId}
-        />
+        <PresenceIndicator conversationId={conversationId} />
       </div>
 
       {/* ── Archival warning banner ──────────────────────────────────────── */}
@@ -627,7 +623,7 @@ export function ChatInterface({
             onUploadingFilesChange={handleUploadingFilesChange}
             onUploadComplete={(file) => {
               posthog.capture("chat_file_attached", {
-                room_id: roomId,
+                room_id: conversationId,
                 thread_id: threadId,
                 file_type: file.fileType,
                 file_size_bytes: file.fileSize,

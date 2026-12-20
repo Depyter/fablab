@@ -5,13 +5,18 @@
 import { ConvexError, v } from "convex/values";
 import {
   canFitQuantity,
+  isWeekdayAllowed,
   type QuantifiedWindow,
 } from "../../shared/availability";
+import { assertCents } from "../../shared/money";
 import { hasPlatformPrivilege } from "../../shared/policy";
 import { quotePriceBook } from "../../shared/pricingEngine";
+import { wallPartsAt } from "../../shared/zonedTime";
 import type { Doc, Id } from "../_generated/dataModel";
 import { toKernelBook } from "../catalog/priceBooks";
+import { FILE_CATEGORIES } from "../constants";
 import { createRegistrationRecord } from "../events/registrations";
+import { claimGatewayFileIds } from "../filesGateway/claims";
 import { writeAudit } from "../lib/audit";
 import {
   authzMutation,
@@ -23,6 +28,11 @@ import {
 import { isSuspendedProfile } from "../lib/profileHelpers";
 import { type BookingActorKind, transitionBooking } from "./lifecycle";
 import { emitDomainEvent } from "./outbox";
+import {
+  loadBookingPriceBook,
+  pricingVariantForStorage,
+  timeTermsForSelection,
+} from "./servicePricing";
 
 export async function loadBooking(
   ctx: {
@@ -38,6 +48,10 @@ export async function loadBooking(
     throw new ConvexError("Booking not found in this organization");
   }
   return booking;
+}
+
+function isOrgAdminRole(orgRole: string | null): boolean {
+  return orgRole === "owner" || orgRole === "admin";
 }
 
 function actorKindFor(
@@ -57,6 +71,31 @@ const materialLineArg = v.object({
   materialId: v.id("catalogMaterials"),
   quantityMilli: v.number(),
 });
+
+const DAY_MS = 86_400_000;
+const MAX_LINE_DURATION_MS = 31 * DAY_MS;
+const MAX_CAPACITY_WINDOWS = 1000;
+const MAX_OVERLAP_LINES = 1000;
+
+const BOOKING_STATUS_ORDER = [
+  "pending",
+  "approved",
+  "rejected",
+  "completed",
+  "cancelled",
+  "paid",
+  "claimed",
+] as const;
+
+function compareBookingsNewestFirst(
+  a: Doc<"bookings">,
+  b: Doc<"bookings">,
+): number {
+  if (a._creationTime !== b._creationTime) {
+    return b._creationTime - a._creationTime;
+  }
+  return a._id < b._id ? 1 : a._id > b._id ? -1 : 0;
+}
 
 export const createBooking = authzMutation({
   args: {
@@ -88,21 +127,40 @@ export const createBooking = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "booking.create");
+    const clientRequestId = args.clientRequestId?.trim() || undefined;
 
-    if (args.clientRequestId) {
+    if (clientRequestId) {
       const existing = await ctx.db
         .query("bookings")
         .withIndex("by_org_client_request", (q) =>
           q
             .eq("organizationId", org._id)
-            .eq("clientRequestId", args.clientRequestId as string),
+            .eq("clientRequestId", clientRequestId),
         )
         .first();
       if (existing) {
+        if (existing.participantProfileId !== ctx.actor.profile._id) {
+          throw new ConvexError(
+            "clientRequestId is already used by another booking",
+          );
+        }
+        let registrationStatus: string | null = null;
+        if (existing.occurrenceId) {
+          const registrations = await ctx.db
+            .query("registrations")
+            .withIndex("by_occurrence_participant", (q) =>
+              q
+                .eq("occurrenceId", existing.occurrenceId as Id<"occurrences">)
+                .eq("participantProfileId", ctx.actor.profile._id),
+            )
+            .collect();
+          registrationStatus =
+            registrations.find((r) => r.status !== "cancelled")?.status ?? null;
+        }
         return {
           bookingId: existing._id,
           totalCents: existing.totalCents,
-          registrationStatus: null,
+          registrationStatus,
           deduplicated: true,
         };
       }
@@ -143,6 +201,9 @@ export const createBooking = authzMutation({
       if (eventType.status !== "active") {
         throw new ConvexError("Event type is archived");
       }
+      if (eventType.availability === "unavailable") {
+        throw new ConvexError("Service is currently unavailable for booking.");
+      }
       if (
         eventType.visibility === "private" &&
         !(
@@ -181,6 +242,9 @@ export const createBooking = authzMutation({
       }
       if (eventType.status !== "active") {
         throw new ConvexError("Event type is archived");
+      }
+      if (eventType.availability === "unavailable") {
+        throw new ConvexError("Service is currently unavailable for booking.");
       }
       if (
         eventType.visibility === "private" &&
@@ -242,6 +306,7 @@ export const createBooking = authzMutation({
       Id<"catalogResources">,
       QuantifiedWindow[]
     >();
+    const bookingStatusCache = new Map<Id<"bookings">, string | null>();
 
     for (const line of args.lines) {
       if (line.endsAt <= line.startsAt) {
@@ -299,14 +364,47 @@ export const createBooking = authzMutation({
               .gte("startsAt", line.startsAt - 32 * 86_400_000)
               .lt("startsAt", line.endsAt),
           )
-          .collect();
-        const quantified: QuantifiedWindow[] = existingLines
-          .filter((l) => l.startsAt < line.endsAt && line.startsAt < l.endsAt)
-          .map((l) => ({
-            startTime: l.startsAt,
-            endTime: l.endsAt,
-            quantity: l.quantity,
-          }));
+          .take(MAX_CAPACITY_WINDOWS + 1);
+        if (existingLines.length > MAX_CAPACITY_WINDOWS) {
+          throw new ConvexError(
+            "Too many resource bookings to validate capacity for this window",
+          );
+        }
+        const quantified: QuantifiedWindow[] = [];
+        for (const existingLine of existingLines) {
+          if (existingLine.organizationId !== org._id) continue;
+          if (
+            existingLine.startsAt >= line.endsAt ||
+            existingLine.endsAt <= line.startsAt
+          ) {
+            continue;
+          }
+          let ownerStatus = bookingStatusCache.get(existingLine.bookingId);
+          if (ownerStatus === undefined) {
+            const owner = await ctx.db.get("bookings", existingLine.bookingId);
+            ownerStatus =
+              owner && owner.organizationId === org._id ? owner.status : null;
+            bookingStatusCache.set(existingLine.bookingId, ownerStatus);
+          }
+          if (
+            ownerStatus === null ||
+            ownerStatus === "cancelled" ||
+            ownerStatus === "rejected"
+          ) {
+            continue;
+          }
+          quantified.push({
+            startTime: existingLine.startsAt,
+            endTime: existingLine.endsAt,
+            quantity: existingLine.quantity,
+          });
+        }
+        // Earlier lines in this same request also consume capacity.
+        for (const priorWindow of preparedQuantifiedByResource.get(
+          resource._id,
+        ) ?? []) {
+          quantified.push(priorWindow);
+        }
         // Occurrences using this resource also consume pool capacity.
         const occs = await ctx.db
           .query("occurrences")
@@ -316,7 +414,12 @@ export const createBooking = authzMutation({
               .gte("startsAt", line.startsAt - 32 * 86_400_000)
               .lt("startsAt", line.endsAt),
           )
-          .collect();
+          .take(MAX_CAPACITY_WINDOWS + 1);
+        if (occs.length > MAX_CAPACITY_WINDOWS) {
+          throw new ConvexError(
+            "Too many occurrence windows to validate resource capacity",
+          );
+        }
         for (const o of occs) {
           if (
             o.status === "scheduled" &&
@@ -389,9 +492,38 @@ export const createBooking = authzMutation({
         arr.push({
           startTime: line.startsAt,
           endTime: line.endsAt,
-          quantity: line.quantity ?? 1,
+          quantity: qLine.quantity,
         });
         preparedQuantifiedByResource.set(line.resourceId, arr);
+      }
+      // Quote base/time components are per-unit; booking line rows store
+      // quantity-scaled component totals so setup + time + materials sums to
+      // lineTotalCents. Material cost is already the total for the selection.
+      const setupFeeCents = requireSafeCents(
+        qLine.baseFeeCents * qLine.quantity,
+        "setupFeeCents",
+      );
+      const timeCostCents = requireSafeCents(
+        qLine.timeCostCents * qLine.quantity,
+        "timeCostCents",
+      );
+      const materialCostCents = requireSafeCents(
+        qLine.materialCostCents,
+        "materialCostCents",
+      );
+      const lineTotalCents = requireSafeCents(
+        qLine.lineTotalCents,
+        "lineTotalCents",
+      );
+      if (
+        requireSafeCents(
+          setupFeeCents + timeCostCents + materialCostCents,
+          "lineTotalCents",
+        ) !== lineTotalCents
+      ) {
+        throw new ConvexError(
+          "Booking line components do not match the quoted line total",
+        );
       }
       prepared.push({
         itemId: line.itemId,
@@ -400,10 +532,10 @@ export const createBooking = authzMutation({
         startsAt: line.startsAt,
         endsAt: line.endsAt,
         resourceId: line.resourceId,
-        setupFeeCents: qLine.baseFeeCents,
-        timeCostCents: qLine.timeCostCents,
-        materialCostCents: qLine.materialCostCents,
-        lineTotalCents: qLine.lineTotalCents,
+        setupFeeCents,
+        timeCostCents,
+        materialCostCents,
+        lineTotalCents,
         rateCents: (() => {
           const item = kernelBook.items.find((i) => i.id === line.itemId);
           if (item?.kind !== "time") return 0;
@@ -434,7 +566,7 @@ export const createBooking = authzMutation({
       notes: args.notes ?? "",
       status: "pending",
       formResponses: args.formResponses,
-      clientRequestId: args.clientRequestId,
+      clientRequestId,
       totalCents,
       totalPaidCents: 0,
       stockAllocated: false,
@@ -503,6 +635,547 @@ export const createBooking = authzMutation({
   },
 });
 
+const legacyBookingStatusArg = v.union(
+  v.literal("pending"),
+  v.literal("Pending"),
+  v.literal("approved"),
+  v.literal("Approved"),
+  v.literal("rejected"),
+  v.literal("Rejected"),
+  v.literal("completed"),
+  v.literal("Completed"),
+  v.literal("cancelled"),
+  v.literal("Cancelled"),
+  v.literal("paid"),
+  v.literal("Paid"),
+  v.literal("claimed"),
+  v.literal("Claimed"),
+);
+
+function normalizeLegacyBookingStatus(
+  status: string,
+): Doc<"bookings">["status"] {
+  const normalized = status.trim().toLowerCase();
+  if (
+    normalized === "pending" ||
+    normalized === "approved" ||
+    normalized === "rejected" ||
+    normalized === "completed" ||
+    normalized === "cancelled" ||
+    normalized === "paid" ||
+    normalized === "claimed"
+  ) {
+    return normalized;
+  }
+  throw new ConvexError(`Unknown booking status: ${status}`);
+}
+
+function requireSafeCents(value: number, field: string): number {
+  try {
+    return assertCents(value, field);
+  } catch (e) {
+    throw new ConvexError(e instanceof Error ? e.message : String(e));
+  }
+}
+
+function safeQuote(
+  kernelBook: ReturnType<typeof toKernelBook>,
+  args: {
+    itemId: string;
+    variant: string | null;
+    durationMinutes: number;
+  },
+) {
+  try {
+    const quote = quotePriceBook(kernelBook, {
+      selections: [
+        {
+          itemId: args.itemId,
+          variant: args.variant ?? undefined,
+          quantity: 1,
+          durationMinutes: args.durationMinutes,
+        },
+      ],
+    });
+    const line = quote.lines[0];
+    if (!line) throw new Error("Pricing failed for booking line");
+    return line;
+  } catch (e) {
+    throw new ConvexError(
+      `Pricing failed: ${e instanceof Error ? e.message : String(e)}`,
+    );
+  }
+}
+
+async function assertNoOverlappingBookingLines(
+  ctx: { db: import("../_generated/server").MutationCtx["db"] },
+  args: {
+    organizationId: Id<"organizations">;
+    eventTypeId: Id<"eventTypes">;
+    startTime: number;
+    endTime: number;
+  },
+): Promise<void> {
+  // Window-scoped scan over booking lines using the org+startsAt index. A
+  // line can start up to MAX_LINE_DURATION_MS before the requested start and
+  // still overlap it. Overflow is an explicit error rather than a silent cap.
+  const lines = await ctx.db
+    .query("bookingLines")
+    .withIndex("by_org_start", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .gte("startsAt", args.startTime - MAX_LINE_DURATION_MS)
+        .lt("startsAt", args.endTime),
+    )
+    .take(MAX_OVERLAP_LINES + 1);
+  if (lines.length > MAX_OVERLAP_LINES) {
+    throw new ConvexError(
+      "Too many booking lines in this window to verify availability",
+    );
+  }
+  const bookingCache = new Map<Id<"bookings">, Doc<"bookings"> | null>();
+  for (const line of lines) {
+    if (line.organizationId !== args.organizationId) continue;
+    if (line.startsAt >= args.endTime || line.endsAt <= args.startTime) {
+      continue;
+    }
+    let booking = bookingCache.get(line.bookingId);
+    if (booking === undefined) {
+      booking = await ctx.db.get("bookings", line.bookingId);
+      bookingCache.set(line.bookingId, booking);
+    }
+    if (!booking || booking.organizationId !== args.organizationId) continue;
+    if (booking.eventTypeId !== args.eventTypeId) continue;
+    if (booking.status === "cancelled" || booking.status === "rejected") {
+      continue;
+    }
+    throw new ConvexError("This timeslot is already booked.");
+  }
+}
+
+export const createBookingFromService = authzMutation({
+  rateLimit: "createServiceBooking",
+  args: {
+    eventTypeId: v.id("eventTypes"),
+    name: v.string(),
+    description: v.string(),
+    notes: v.string(),
+    fulfillmentMode: v.union(
+      v.literal("self-service"),
+      v.literal("full-service"),
+    ),
+    material: v.union(v.literal("provide-own"), v.literal("buy-from-lab")),
+    materialIds: v.optional(v.array(v.id("catalogMaterials"))),
+    pricing: v.string(),
+    fileIds: v.optional(v.array(v.id("fileRecords"))),
+    formResponses: v.optional(
+      v.union(v.string(), v.record(v.string(), v.any())),
+    ),
+    booking: v.object({
+      startTime: v.number(),
+      endTime: v.number(),
+      date: v.optional(v.number()),
+    }),
+    occurrenceId: v.optional(v.id("occurrences")),
+    clientRequestId: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "booking.create");
+    const clientRequestId =
+      args.clientRequestId !== undefined
+        ? args.clientRequestId.trim() || undefined
+        : undefined;
+    let formResponses: string | undefined;
+    if (typeof args.formResponses === "string") {
+      formResponses = args.formResponses;
+    } else if (args.formResponses !== undefined) {
+      if (
+        args.formResponses === null ||
+        typeof args.formResponses !== "object" ||
+        Array.isArray(args.formResponses)
+      ) {
+        throw new ConvexError("formResponses must be a string or JSON object");
+      }
+      formResponses = JSON.stringify(args.formResponses);
+    }
+    if (clientRequestId) {
+      const existing = await ctx.db
+        .query("bookings")
+        .withIndex("by_org_client_request", (q) =>
+          q
+            .eq("organizationId", org._id)
+            .eq("clientRequestId", clientRequestId),
+        )
+        .first();
+      if (existing) {
+        if (existing.participantProfileId !== ctx.actor.profile._id) {
+          throw new ConvexError(
+            "clientRequestId is already used by another booking",
+          );
+        }
+        let registrationStatus: string | null = null;
+        if (existing.occurrenceId) {
+          const registrations = await ctx.db
+            .query("registrations")
+            .withIndex("by_occurrence_participant", (q) =>
+              q
+                .eq("occurrenceId", existing.occurrenceId as Id<"occurrences">)
+                .eq("participantProfileId", ctx.actor.profile._id),
+            )
+            .collect();
+          registrationStatus =
+            registrations.find((r) => r.status !== "cancelled")?.status ?? null;
+        }
+        return {
+          bookingId: existing._id,
+          totalCents: existing.totalCents,
+          registrationStatus,
+        };
+      }
+    }
+
+    const eventType = await ctx.db.get("eventTypes", args.eventTypeId);
+    if (!eventType || eventType.organizationId !== org._id) {
+      throw new ConvexError("Event type not found in this organization");
+    }
+    if (eventType.status !== "active") {
+      throw new ConvexError("Event type is archived");
+    }
+    if (eventType.availability === "unavailable") {
+      throw new ConvexError("Service is currently unavailable for booking.");
+    }
+    const isStaffTier =
+      ctx.actor.orgRole === "owner" ||
+      ctx.actor.orgRole === "admin" ||
+      ctx.actor.orgRole === "staff";
+    if (eventType.visibility === "private" && !isStaffTier) {
+      throw new ConvexError("Forbidden: this event type is private");
+    }
+    const { startTime, endTime } = args.booking;
+    if (!Number.isSafeInteger(startTime) || !Number.isSafeInteger(endTime)) {
+      throw new ConvexError(
+        "booking startTime and endTime must be epoch-ms safe integers",
+      );
+    }
+    if (endTime <= startTime) {
+      throw new ConvexError("End time must be after start time.");
+    }
+    if (endTime - startTime > 31 * 86_400_000) {
+      throw new ConvexError("Booking duration must not exceed 31 days");
+    }
+
+    const priceBook = await loadBookingPriceBook(ctx, {
+      organizationId: org._id,
+      priceBookId: eventType.priceBookId,
+      pricingVariant: args.pricing,
+      requireActive: true,
+    });
+    const pricingKind = priceBook.kernelItem.kind;
+    if (pricingKind === "time" && eventType.availableDays?.length) {
+      const wall = wallPartsAt(startTime, eventType.timeZone);
+      const weekday = new Date(
+        Date.UTC(wall.year, wall.month - 1, wall.day),
+      ).getUTCDay();
+      if (!isWeekdayAllowed(weekday, eventType.availableDays)) {
+        throw new ConvexError(
+          "Selected date falls on an unavailable day for this service.",
+        );
+      }
+    }
+
+    const fileIds = [...new Set(args.fileIds ?? [])];
+    if (fileIds.length > 0) {
+      const allowedMimes = eventType.fileTypes?.length
+        ? eventType.fileTypes.flatMap(
+            (category) => FILE_CATEGORIES[category] ?? [category],
+          )
+        : null;
+      for (const fileId of fileIds) {
+        const record = await ctx.db.get("fileRecords", fileId);
+        if (!record) {
+          throw new ConvexError("Uploaded file not found");
+        }
+        if (allowedMimes && !allowedMimes.includes(record.mimeType)) {
+          throw new ConvexError(
+            `File type "${record.mimeType}" is not allowed for this service.`,
+          );
+        }
+      }
+    }
+
+    const materialIds = [...new Set(args.materialIds ?? [])];
+    const materialDocs: Array<Doc<"catalogMaterials">> = [];
+    for (const materialId of materialIds) {
+      const material = await ctx.db.get("catalogMaterials", materialId);
+      if (!material || material.organizationId !== org._id) {
+        throw new ConvexError("Material not found in this organization");
+      }
+      materialDocs.push(material);
+    }
+
+    const durationMinutes = (endTime - startTime) / 60_000;
+    const pricingVariant = pricingVariantForStorage(args.pricing);
+    const actorIsPlatformAdmin = hasPlatformPrivilege(
+      ctx.actor.profile.privileges,
+      "platform.admin",
+    );
+    const claimAndAttachFiles = async (bookingId: Id<"bookings">) => {
+      if (fileIds.length === 0) return;
+      const claimed = await claimGatewayFileIds(ctx, {
+        fileIds,
+        claimedByType: "booking",
+        claimedById: String(bookingId),
+        actorProfileId: ctx.actor.profile._id,
+        allowedUploaderProfileIds: [ctx.actor.profile._id],
+        actorIsPlatformAdmin,
+        organizationId: org._id,
+      });
+      await ctx.db.patch("bookings", bookingId, {
+        attachmentFileIds: claimed.map((entry) => entry.fileId),
+      });
+    };
+    const insertLineMaterials = async (lineId: Id<"bookingLines">) => {
+      for (const material of materialDocs) {
+        await ctx.db.insert("bookingMaterials", {
+          organizationId: org._id,
+          bookingLineId: lineId,
+          materialId: material._id,
+          quantityMilli: 0,
+          unitPriceCents: material.unitPriceCents ?? 0,
+          costPerUnitCents: material.costPerUnitCents,
+          lineCostCents: 0,
+        });
+      }
+    };
+
+    if (pricingKind === "flat") {
+      let occurrence: Doc<"occurrences"> | null = null;
+      if (args.occurrenceId) {
+        occurrence = await ctx.db.get("occurrences", args.occurrenceId);
+        if (
+          !occurrence ||
+          occurrence.organizationId !== org._id ||
+          occurrence.eventTypeId !== eventType._id
+        ) {
+          throw new ConvexError(
+            "Occurrence not found for this event type in this organization",
+          );
+        }
+        if (occurrence.startsAt !== startTime) {
+          throw new ConvexError(
+            "Occurrence does not match the requested start time",
+          );
+        }
+        if (occurrence.status !== "scheduled") {
+          throw new ConvexError("Occurrence is not open for registration");
+        }
+      } else {
+        const candidates = await ctx.db
+          .query("occurrences")
+          .withIndex("by_type_start", (q) =>
+            q.eq("eventTypeId", eventType._id).eq("startsAt", startTime),
+          )
+          .collect();
+        occurrence =
+          candidates.find(
+            (row) =>
+              row.organizationId === org._id && row.status === "scheduled",
+          ) ?? null;
+        if (!occurrence) {
+          throw new ConvexError(
+            "No scheduled occurrence found for the selected event time",
+          );
+        }
+      }
+      if (occurrence.startsAt <= Date.now()) {
+        throw new ConvexError("Occurrence has already started");
+      }
+      if (occurrence.endsAt !== endTime) {
+        throw new ConvexError(
+          "Booking end time does not match the scheduled occurrence end time",
+        );
+      }
+      const qLine = safeQuote(priceBook.kernelBook, {
+        itemId: priceBook.primaryItemId,
+        variant: priceBook.normalizedVariant,
+        durationMinutes,
+      });
+      const setupFeeCents = requireSafeCents(
+        qLine.baseFeeCents,
+        "setupFeeCents",
+      );
+      const lineTotalCents = requireSafeCents(
+        qLine.lineTotalCents,
+        "lineTotalCents",
+      );
+      const totalCents = lineTotalCents;
+      const bookingId = await ctx.db.insert("bookings", {
+        organizationId: org._id,
+        kind: "event",
+        eventTypeId: eventType._id,
+        occurrenceId: occurrence._id,
+        participantProfileId: ctx.actor.profile._id,
+        title: args.name,
+        description: args.description,
+        notes: args.notes,
+        status: "pending",
+        formResponses,
+        clientRequestId,
+        totalCents,
+        totalPaidCents: 0,
+        stockAllocated: false,
+        stockConsumed: false,
+        fulfillmentMode: args.fulfillmentMode,
+        materialMode: args.material,
+        pricingVariant,
+      });
+      const lineId = await ctx.db.insert("bookingLines", {
+        organizationId: org._id,
+        bookingId,
+        itemId: priceBook.primaryItemId,
+        variantName: priceBook.normalizedVariant ?? undefined,
+        description: eventType.name,
+        startsAt: startTime,
+        endsAt: endTime,
+        quantity: 1,
+        setupFeeCents,
+        timeCostCents: 0,
+        materialCostCents: 0,
+        lineTotalCents,
+        rateCents: 0,
+        unitName: "unit",
+        durationMinutes,
+      });
+      await insertLineMaterials(lineId);
+      await claimAndAttachFiles(bookingId);
+      const created = await createRegistrationRecord(ctx, {
+        occurrence,
+        eventType,
+        participantProfileId: ctx.actor.profile._id,
+        formResponses,
+        actorProfileId: ctx.actor.profile._id,
+      });
+      await emitDomainEvent(ctx, {
+        organizationId: org._id,
+        aggregateType: "booking",
+        aggregateId: bookingId,
+        eventType: "booking.created",
+        payload: {
+          bookingId,
+          kind: "event",
+          totalCents,
+          registrationStatus: created.status,
+        },
+      });
+      await writeAudit(ctx, {
+        organizationId: org._id,
+        actorProfileId: ctx.actor.profile._id,
+        action: "booking.created",
+        targetType: "booking",
+        targetId: bookingId,
+        details: `event total=${totalCents} participant=${ctx.actor.profile._id}`,
+      });
+      return {
+        bookingId,
+        totalCents,
+        registrationStatus: created.status,
+      };
+    }
+
+    if (args.occurrenceId) {
+      throw new ConvexError("occurrenceId is only valid for event bookings");
+    }
+    if (startTime < Date.now()) {
+      throw new ConvexError("Cannot book a date or time in the past.");
+    }
+    await assertNoOverlappingBookingLines(ctx, {
+      organizationId: org._id,
+      eventTypeId: eventType._id,
+      startTime,
+      endTime,
+    });
+    const terms = timeTermsForSelection(priceBook);
+    const qLine = safeQuote(priceBook.kernelBook, {
+      itemId: priceBook.primaryItemId,
+      variant: priceBook.normalizedVariant,
+      durationMinutes,
+    });
+    const setupFeeCents = requireSafeCents(
+      args.fulfillmentMode === "self-service" ? 0 : qLine.baseFeeCents,
+      "setupFeeCents",
+    );
+    const timeCostCents = requireSafeCents(
+      qLine.timeCostCents,
+      "timeCostCents",
+    );
+    const lineTotalCents = requireSafeCents(
+      setupFeeCents + timeCostCents,
+      "lineTotalCents",
+    );
+    const totalCents = lineTotalCents;
+    const bookingId = await ctx.db.insert("bookings", {
+      organizationId: org._id,
+      kind: "service_job",
+      eventTypeId: eventType._id,
+      participantProfileId: ctx.actor.profile._id,
+      title: args.name,
+      description: args.description,
+      notes: args.notes,
+      status: "pending",
+      formResponses,
+      clientRequestId,
+      totalCents,
+      totalPaidCents: 0,
+      stockAllocated: false,
+      stockConsumed: false,
+      fulfillmentMode: args.fulfillmentMode,
+      materialMode: args.material,
+      pricingVariant,
+    });
+    const lineId = await ctx.db.insert("bookingLines", {
+      organizationId: org._id,
+      bookingId,
+      itemId: priceBook.primaryItemId,
+      variantName: priceBook.normalizedVariant ?? undefined,
+      description: eventType.name,
+      startsAt: startTime,
+      endsAt: endTime,
+      quantity: 1,
+      setupFeeCents,
+      timeCostCents,
+      materialCostCents: 0,
+      lineTotalCents,
+      rateCents: terms.rateCents,
+      unitName: terms.unitName,
+      durationMinutes,
+    });
+    await insertLineMaterials(lineId);
+    await claimAndAttachFiles(bookingId);
+    await emitDomainEvent(ctx, {
+      organizationId: org._id,
+      aggregateType: "booking",
+      aggregateId: bookingId,
+      eventType: "booking.created",
+      payload: {
+        bookingId,
+        kind: "service_job",
+        totalCents,
+        registrationStatus: null,
+      },
+    });
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: ctx.actor.profile._id,
+      action: "booking.created",
+      targetType: "booking",
+      targetId: bookingId,
+      details: `service_job total=${totalCents} participant=${ctx.actor.profile._id}`,
+    });
+    return { bookingId, totalCents, registrationStatus: null };
+  },
+});
+
 export const getBooking = authzQuery({
   args: { bookingId: v.id("bookings") },
   handler: async (ctx, args) => {
@@ -545,24 +1218,46 @@ export const listBookings = authzQuery({
       ctx.actor.orgRole === "owner" ||
       ctx.actor.orgRole === "admin" ||
       ctx.actor.orgRole === "staff";
-    const rows = isStaffTier
-      ? await ctx.db
+    if (isStaffTier) {
+      if (args.status !== undefined) {
+        const status = BOOKING_STATUS_ORDER.find((s) => s === args.status);
+        if (!status) return [];
+        return await ctx.db
           .query("bookings")
-          .withIndex("by_org_status", (q) => q.eq("organizationId", org._id))
-          .order("desc")
-          .take(200)
-      : await ctx.db
-          .query("bookings")
-          .withIndex("by_org_participant", (q) =>
-            q
-              .eq("organizationId", org._id)
-              .eq("participantProfileId", ctx.actor.profile._id),
+          .withIndex("by_org_status", (q) =>
+            q.eq("organizationId", org._id).eq("status", status),
           )
           .order("desc")
           .take(200);
-    return rows.filter(
-      (b) => args.status === undefined || b.status === args.status,
-    );
+      }
+      // No status filter: newest-first across every status bucket. Querying
+      // by_org_status without a status equality walks lexically by status and
+      // would truncate other statuses behind 200 rows of one status.
+      const perStatus = await Promise.all(
+        BOOKING_STATUS_ORDER.map((status) =>
+          ctx.db
+            .query("bookings")
+            .withIndex("by_org_status", (q) =>
+              q.eq("organizationId", org._id).eq("status", status),
+            )
+            .order("desc")
+            .take(200),
+        ),
+      );
+      return perStatus.flat().sort(compareBookingsNewestFirst).slice(0, 200);
+    }
+    const rows = await ctx.db
+      .query("bookings")
+      .withIndex("by_org_participant", (q) =>
+        q
+          .eq("organizationId", org._id)
+          .eq("participantProfileId", ctx.actor.profile._id),
+      )
+      .order("desc")
+      .take(200);
+    return args.status === undefined
+      ? rows
+      : rows.filter((b) => b.status === args.status);
   },
 });
 
@@ -610,12 +1305,119 @@ export const assignStaff = authzMutation({
   },
 });
 
+export const updateBookingStatus = authzMutation({
+  args: {
+    bookingId: v.id("bookings"),
+    status: v.optional(legacyBookingStatusArg),
+    makerId: v.optional(v.union(v.id("userProfile"), v.null())),
+  },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "booking.manage", "none");
+    const booking = await loadBooking(ctx, args.bookingId, org._id);
+    const from = booking.status;
+    let makerChanged = false;
+    if (args.makerId !== undefined) {
+      if (args.makerId === null) {
+        if (booking.assignedStaffProfileId !== undefined) {
+          await ctx.db.patch("bookings", booking._id, {
+            assignedStaffProfileId: undefined,
+          });
+          makerChanged = true;
+          await writeAudit(ctx, {
+            organizationId: org._id,
+            actorProfileId: ctx.actor.profile._id,
+            action: "booking.assigned",
+            targetType: "booking",
+            targetId: booking._id,
+            details: "unassigned",
+          });
+        }
+      } else {
+        if (args.makerId === booking.participantProfileId) {
+          throw new ConvexError("Cannot assign a booking to its participant");
+        }
+        const assignee = await ctx.db.get("userProfile", args.makerId);
+        if (!assignee) throw new ConvexError("Assignee profile not found");
+        if (isSuspendedProfile(assignee)) {
+          throw new ConvexError("Assignee account is suspended");
+        }
+        const membership = await getMembership(ctx, org._id, args.makerId);
+        if (
+          membership?.status !== "active" ||
+          !(
+            membership.role === "staff" ||
+            membership.role === "admin" ||
+            membership.role === "owner"
+          )
+        ) {
+          throw new ConvexError("Assignee must be an active staff-tier member");
+        }
+        if (booking.assignedStaffProfileId !== args.makerId) {
+          await ctx.db.patch("bookings", booking._id, {
+            assignedStaffProfileId: args.makerId,
+          });
+          makerChanged = true;
+          await writeAudit(ctx, {
+            organizationId: org._id,
+            actorProfileId: ctx.actor.profile._id,
+            action: "booking.assigned",
+            targetType: "booking",
+            targetId: booking._id,
+            details: args.makerId,
+          });
+        }
+      }
+    }
+    if (args.status === undefined) {
+      const fresh = await ctx.db.get("bookings", booking._id);
+      return {
+        from,
+        to: fresh?.status ?? booking.status,
+        changed: makerChanged,
+        registrationStatus: null as string | null,
+      };
+    }
+    const to = normalizeLegacyBookingStatus(args.status);
+    const fresh = await ctx.db.get("bookings", booking._id);
+    if (!fresh) throw new ConvexError("Booking not found in this organization");
+    if (fresh.status === to) {
+      return {
+        from,
+        to: fresh.status,
+        changed: makerChanged,
+        registrationStatus: null as string | null,
+      };
+    }
+    const transitioned = await transitionBooking(ctx, {
+      booking: fresh,
+      to,
+      actorKind: actorKindFor(ctx.actor, fresh),
+      actorProfileId: ctx.actor.profile._id,
+      actorIsOrgAdmin: isOrgAdminRole(ctx.actor.orgRole),
+    });
+    return {
+      from: transitioned.from,
+      to: transitioned.to,
+      changed: transitioned.changed || makerChanged,
+      registrationStatus: transitioned.registrationStatus,
+    };
+  },
+});
+
 export const updateBookingDetails = authzMutation({
   args: {
     bookingId: v.id("bookings"),
     title: v.optional(v.string()),
     description: v.optional(v.string()),
     notes: v.optional(v.string()),
+    materialMode: v.optional(
+      v.union(v.literal("provide-own"), v.literal("buy-from-lab")),
+    ),
+    fulfillmentMode: v.optional(
+      v.union(v.literal("self-service"), v.literal("full-service")),
+    ),
+    attachmentFileIds: v.optional(v.array(v.id("fileRecords"))),
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -640,8 +1442,43 @@ export const updateBookingDetails = authzMutation({
     if (args.title !== undefined) patch.title = args.title;
     if (args.description !== undefined) patch.description = args.description;
     if (args.notes !== undefined) patch.notes = args.notes;
+    if (args.materialMode !== undefined) {
+      patch.materialMode = args.materialMode;
+    }
+    if (args.fulfillmentMode !== undefined) {
+      patch.fulfillmentMode = args.fulfillmentMode;
+    }
+    if (args.attachmentFileIds !== undefined) {
+      const fileIds = [...new Set(args.attachmentFileIds)];
+      const claimed = await claimGatewayFileIds(ctx, {
+        fileIds,
+        claimedByType: "booking",
+        claimedById: String(booking._id),
+        actorProfileId: ctx.actor.profile._id,
+        allowedUploaderProfileIds: [
+          ...new Set([ctx.actor.profile._id, booking.participantProfileId]),
+        ],
+        actorIsPlatformAdmin: hasPlatformPrivilege(
+          ctx.actor.profile.privileges,
+          "platform.admin",
+        ),
+        organizationId: org._id,
+      });
+      patch.attachmentFileIds = claimed.map((entry) => entry.fileId);
+    }
     if (Object.keys(patch).length === 0) return;
     await ctx.db.patch("bookings", booking._id, patch);
+    await emitDomainEvent(ctx, {
+      organizationId: org._id,
+      aggregateType: "booking",
+      aggregateId: booking._id,
+      eventType: "booking.updated",
+      payload: {
+        bookingId: booking._id,
+        changed: Object.keys(patch),
+        actorProfileId: ctx.actor.profile._id,
+      },
+    });
     await writeAudit(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
@@ -677,6 +1514,7 @@ export const transitionBookingStatus = authzMutation({
       to: args.to,
       actorKind: actorKindFor(ctx.actor, booking),
       actorProfileId: ctx.actor.profile._id,
+      actorIsOrgAdmin: isOrgAdminRole(ctx.actor.orgRole),
     });
   },
 });

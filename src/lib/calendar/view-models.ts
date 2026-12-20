@@ -146,12 +146,13 @@ export function buildBookingCalendarViewModels(args: {
       ? []
       : args.bookings.flatMap((booking) => {
           if (!booking.resourceId) return [];
-          const service = servicesById.get(booking.serviceId);
-          if (!service) return [];
+          const service = booking.serviceId
+            ? servicesById.get(booking.serviceId)
+            : undefined;
           const usage = buildCalendarUsage(
             booking,
             booking.resourceId,
-            service.serviceCategoryType,
+            service?.serviceCategoryType ?? "FABRICATION",
             args.dayRange,
           );
           return usage ? [usage] : [];
@@ -161,8 +162,8 @@ export function buildBookingCalendarViewModels(args: {
     args.viewMode !== "day"
       ? []
       : args.bookings.flatMap((booking) => {
+          if (!booking.serviceId) return [];
           const service = servicesById.get(booking.serviceId);
-
           if (!service) return [];
 
           const usage = buildCalendarUsage(
@@ -182,21 +183,24 @@ export function buildBookingCalendarViewModels(args: {
           ? args.bookings.filter((booking) => booking.resourceId !== null)
           : args.bookings
         ).flatMap((booking) => {
-          const service = servicesById.get(booking.serviceId);
-          if (!service) return [];
+          const service = booking.serviceId
+            ? servicesById.get(booking.serviceId)
+            : undefined;
+          const serviceCategoryType =
+            service?.serviceCategoryType ?? "FABRICATION";
 
           const secondaryLabel =
             args.activeTab === "resources"
               ? (booking.resourceId
                   ? resourcesById.get(booking.resourceId)?.name
                   : null) || "Machine"
-              : service.name || "Service";
+              : service?.name || "Service";
 
           return [
             buildCalendarRangeEvent({
               booking,
               secondaryLabel,
-              serviceCategoryType: service.serviceCategoryType,
+              serviceCategoryType,
             }),
           ];
         });

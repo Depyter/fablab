@@ -95,21 +95,25 @@ function ChatThreadLink({
 
 export function ChatSidebarContent({
   assignedOnly = false,
-  assignedProjectIds,
+  assignedBookingIds,
 }: {
   assignedOnly?: boolean;
-  assignedProjectIds?: ReadonlyArray<Id<"projects">>;
+  assignedBookingIds?: ReadonlyArray<Id<"bookings">>;
 }) {
   const { roomList, isPending } = useChatRooms();
 
   const assignedIdSet = React.useMemo(
-    () => new Set<string>(assignedProjectIds ?? []),
-    [assignedProjectIds],
+    () => new Set<string>(assignedBookingIds ?? []),
+    [assignedBookingIds],
   );
 
   const filterProjectThread = React.useCallback(
-    (thread: ChatThreadSummary) =>
-      !thread.projectId || assignedIdSet.has(thread.projectId),
+    (thread: ChatThreadSummary) => {
+      const bookingId =
+        thread.bookingId ??
+        (thread.linkedType === "booking" ? thread.linkedId : null);
+      return !bookingId || assignedIdSet.has(bookingId);
+    },
     [assignedIdSet],
   );
 
@@ -156,10 +160,10 @@ export function ChatSidebarContent({
         if (!roomId) return null;
 
         const activeThreads = (room.threads ?? [])
-          .filter((thread) => thread.archived !== "Archived")
+          .filter((thread) => !thread.archived)
           .filter((thread) => !assignedOnly || filterProjectThread(thread));
         const archivedThreads = (room.threads ?? [])
-          .filter((thread) => thread.archived === "Archived")
+          .filter((thread) => thread.archived)
           .filter((thread) => !assignedOnly || filterProjectThread(thread));
 
         return (
@@ -185,16 +189,16 @@ export function ChatSidebarContent({
                     )}
                   </div>
                   <span className="flex-1 truncate font-body text-[15px] font-medium leading-tight text-[var(--fab-text-primary)]">
-                    {room.name}
+                    {room.title}
                   </span>
                   {room.unreadCount !== undefined && room.unreadCount > 0 ? (
                     <div className="mr-1 h-1.5 w-1.5 shrink-0 rounded-none border border-black bg-[var(--fab-magenta)]" />
                   ) : null}
                 </button>
-                {room.name ? (
+                {room.title ? (
                   <RoomSettingsDialog
-                    roomId={roomId as Id<"rooms">}
-                    roomName={room.name}
+                    roomId={roomId as Id<"commsConversations">}
+                    roomName={room.title}
                   />
                 ) : null}
               </div>
@@ -208,7 +212,7 @@ export function ChatSidebarContent({
                     <ChatThreadLink
                       key={thread._id}
                       roomId={roomId}
-                      roomName={room.name}
+                      roomName={room.title}
                       thread={thread}
                       isArchived={false}
                     />
@@ -239,7 +243,7 @@ export function ChatSidebarContent({
                           <ChatThreadLink
                             key={thread._id}
                             roomId={roomId}
-                            roomName={room.name}
+                            roomName={room.title}
                             thread={thread}
                             isArchived={true}
                           />

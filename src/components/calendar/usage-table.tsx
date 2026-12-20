@@ -40,7 +40,7 @@ const CALENDAR_BORDER = "#9ca3af";
 interface UsageTableProps {
   machines: Array<Machine>;
   usages: Array<MachineUsage>;
-  onOpenProjectDetails?: (projectId: Id<"projects">) => void;
+  onOpenProjectDetails?: (projectId: Id<"bookings">) => void;
   onOpenWorkshopEvent?: (serviceId: string, startTime: number) => void;
   leadingColumnLabel?: string;
 }
@@ -62,7 +62,7 @@ function WorkshopMemberChip({
 }: {
   usage: MachineUsage;
   compact?: boolean;
-  onOpenProjectDetails?: (projectId: Id<"projects">) => void;
+  onOpenProjectDetails?: (projectId: Id<"bookings">) => void;
 }) {
   const canOpenProjectDetails =
     usage.projectId !== null && onOpenProjectDetails !== undefined;
@@ -119,7 +119,7 @@ function WorkshopSlotCard({
   entry: Extract<CalendarDayTrackEntry, { kind: "workshop" }>;
   position: { left: string; width: string };
   compact?: boolean;
-  onOpenProjectDetails?: (projectId: Id<"projects">) => void;
+  onOpenProjectDetails?: (projectId: Id<"bookings">) => void;
   onOpenWorkshopEvent?: (serviceId: string, startTime: number) => void;
 }) {
   const visibleMembers = entry.members.slice(0, compact ? 2 : 4);
@@ -218,7 +218,7 @@ function StandardUsageCard({
   usage: MachineUsage;
   position: { left: string; width: string };
   compact?: boolean;
-  onOpenProjectDetails?: (projectId: Id<"projects">) => void;
+  onOpenProjectDetails?: (projectId: Id<"bookings">) => void;
   onOpenWorkshopEvent?: (serviceId: string, startTime: number) => void;
 }) {
   const canOpenProjectDetails =

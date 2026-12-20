@@ -44,11 +44,10 @@ export default defineConfig([
       "@convex-dev": convexPlugin,
     },
     rules: {
-      // Legacy convex/ predates these upgrade rules; keep them visible as
-      // warnings. The replacement backend adopts explicit table ids and
-      // the typed env API natively.
-      "@convex-dev/explicit-table-ids": "warn",
-      "@convex-dev/no-process-env": "warn",
+      // Rebuilt functions intentionally read deployment env vars directly via
+      // process.env (including test-mode flags set by Vitest before module
+      // import), so the typed env-object rule does not fit this project.
+      "@convex-dev/no-process-env": "off",
       "no-restricted-imports": [
         "error",
         {
@@ -56,7 +55,8 @@ export default defineConfig([
             {
               group: ["*/_generated/server"],
               importNames: ["query", "mutation"],
-              message: "Use helper.ts for queries and mutations",
+              message:
+                "Use authz wrappers from convex/lib/authz.ts for queries and mutations",
             },
           ],
         },
@@ -64,7 +64,9 @@ export default defineConfig([
     },
   },
   {
-    files: ["convex/helper.ts", "convex/lib/authz.ts"],
+    // Base authz wrappers are the one place allowed to construct raw
+    // query/mutation builders directly.
+    files: ["convex/lib/authz.ts"],
     rules: {
       "no-restricted-imports": "off",
     },

@@ -26,22 +26,19 @@
     "test:once": "vitest run",
     "test:debug": "vitest --inspect-brk --no-file-parallelism",
     "test:coverage": "vitest run --coverage --coverage.reporter=text",
-    "verify:kernel": "vitest run shared/kernel.test.ts shared/schedule.test.ts shared/engines.test.ts shared/verification.test.ts shared/eventKernel.test.ts shared/policy.test.ts shared/ical.test.ts shared/csv.test.ts shared/checkin.test.ts shared/feedback.test.ts shared/webhook.test.ts shared/paymentProvider.test.ts",
+    "verify:kernel": "vitest run shared/kernel.test.ts shared/schedule.test.ts shared/zonedTime.test.ts shared/engines.test.ts shared/verification.test.ts shared/eventKernel.test.ts shared/policy.test.ts shared/ical.test.ts shared/csv.test.ts shared/checkin.test.ts shared/feedback.test.ts shared/webhook.test.ts shared/paymentProvider.test.ts",
     "verify:z3": "node verification/z3-proofs.mjs",
     "verify:lemma": "lsc check --backend=dafny",
-    "verify:quint": "bunx -p @informalsystems/quint quint verify --backend tlc --main=phase1_protocol spec/phase1-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase2_protocol spec/phase2-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase3_bookings spec/phase3-bookings.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase4_protocol spec/phase4-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase5_protocol spec/phase5-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase6_protocol spec/phase6-protocol.qnt",
+    "verify:quint": "bunx -p @informalsystems/quint quint verify --backend tlc --main=phase1_protocol spec/phase1-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase2_protocol spec/phase2-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase3_bookings spec/phase3-bookings.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase4_protocol spec/phase4-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase5_protocol spec/phase5-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase6_protocol spec/phase6-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase7_protocol spec/phase7-protocol.qnt",
     "cf-typegen": "cf workers types"
   },
   "dependencies": {
     "@base-ui/react": "^1.10.0",
     "@convex-dev/better-auth": "^0.13.1",
-    "@convex-dev/presence": "^0.4.1",
     "@convex-dev/react-query": "^0.1.0",
     "@convex-dev/resend": "^0.2.10",
     "@gsap/react": "^2.1.2",
     "@posthog/react": "^1.11.3",
-    "@react-email/components": "^1.0.12",
-    "@react-email/render": "^2.3.2",
     "@react-three/drei": "^10.7.9",
     "@react-three/fiber": "^9.8.2",
     "@tanstack/react-form": "^1.33.6",
@@ -68,7 +65,6 @@
     "react": "^19.3.1",
     "react-day-picker": "^10.0.3",
     "react-dom": "^19.3.1",
-    "react-email": "^6.11.21",
     "react-markdown": "^10.1.0",
     "recharts": "^3.11.3",
     "shadcn": "^4.24.1",
@@ -103,7 +99,6 @@
     "lemmascript": "^0.6.24",
     "tailwindcss": "^4.3.5",
     "typescript": "^6.0.3",
-    "wrangler": "^4.176.0",
     "z3-solver": "^5.5.0"
   }
 }

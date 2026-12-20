@@ -1,26 +1,14 @@
 import { api } from "@convex/_generated/api";
 import type { Id } from "@convex/_generated/dataModel";
-import usePresence from "@convex-dev/presence/react";
 import { useLocation } from "@tanstack/react-router";
-import { useQuery } from "convex/react";
-
+import { useMutation, useQuery } from "convex/react";
+import { useEffect } from "react";
+import { useProfile } from "@/components/sidebar/profile-context";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 
-if (typeof window !== "undefined") {
-  if (!window.crypto) {
-    Object.defineProperty(window, "crypto", { value: {}, writable: true });
-  }
-  if (!window.crypto.randomUUID) {
-    window.crypto.randomUUID = () => {
-      return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
-        const r = (Math.random() * 16) | 0;
-        const v = c === "x" ? r : (r & 0x3) | 0x8;
-        return v.toString(16);
-      }) as `${string}-${string}-${string}-${string}-${string}`;
-    };
-  }
-}
+const HEARTBEAT_INTERVAL_MS = 25_000;
+const PRESENCE_TTL_SECONDS = 45;
 
 function getInitials(name: string): string {
   return name
@@ -32,9 +20,7 @@ function getInitials(name: string): string {
 }
 
 interface PresenceIndicatorProps {
-  threadId: string;
-  userId: string;
-  roomId: Id<"rooms">;
+  conversationId: Id<"commsConversations">;
 }
 
 export function PresenceIndicatorSkeleton() {
@@ -56,27 +42,38 @@ export function PresenceIndicatorSkeleton() {
   );
 }
 
-export function PresenceIndicator({
-  threadId,
-  userId,
-  roomId,
-}: PresenceIndicatorProps) {
-  const presenceState = usePresence(api.presence, threadId, userId);
-  const members = useQuery(api.chat.query.getRoomMembers, { roomId });
+export function PresenceIndicator({ conversationId }: PresenceIndicatorProps) {
+  const heartbeat = useMutation(api.comms.presence.heartbeat);
+  const presenceState = useQuery(api.comms.presence.listPresence, {
+    conversationId,
+  });
 
-  if (!presenceState || !members) return <PresenceIndicatorSkeleton />;
+  useEffect(() => {
+    let cancelled = false;
 
-  const online = presenceState.filter((p) => p.online);
+    const sendHeartbeat = () => {
+      if (cancelled) return;
+      heartbeat({
+        conversationId,
+        ttlSeconds: PRESENCE_TTL_SECONDS,
+      }).catch(() => {
+        // Presence is best-effort; archived/left conversations may reject.
+      });
+    };
+
+    sendHeartbeat();
+    const intervalId = window.setInterval(sendHeartbeat, HEARTBEAT_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [conversationId, heartbeat]);
+
+  if (!presenceState) return <PresenceIndicatorSkeleton />;
+
+  const online = presenceState;
   if (online.length === 0) return null;
-
-  // Build a name → profilePicUrl map from room members
-  const picByName = new Map<string, string | null>();
-  for (const member of members) {
-    picByName.set(
-      member.name,
-      (member as { profilePicUrl?: string | null }).profilePicUrl ?? null,
-    );
-  }
 
   const visible = online.slice(0, 3);
   const overflow = online.length - 3;
@@ -86,11 +83,11 @@ export function PresenceIndicator({
       {/* Stacked avatars */}
       <div className="flex items-center">
         {visible.map((presence, i) => {
-          const picUrl = picByName.get(presence.userId) ?? null;
+          const picUrl = presence.profilePicUrl ?? null;
           return (
             <div
-              key={presence.userId}
-              title={presence.userId}
+              key={presence.userProfileId}
+              title={presence.name}
               className={cn(
                 "h-8 w-8 rounded-full border-2 border-background bg-sidebar flex items-center justify-center overflow-hidden shrink-0 shadow-sm",
                 i > 0 && "-ml-2.5",
@@ -99,7 +96,7 @@ export function PresenceIndicator({
               {picUrl ? (
                 <img
                   src={picUrl}
-                  alt={presence.userId}
+                  alt={presence.name}
                   className="h-full w-full object-cover"
                 />
               ) : (
@@ -110,7 +107,7 @@ export function PresenceIndicator({
                     fontFamily: "var(--font-body)",
                   }}
                 >
-                  {getInitials(presence.userId)}
+                  {getInitials(presence.name)}
                 </span>
               )}
             </div>
@@ -159,24 +156,18 @@ export function PresenceIndicator({
 
 /**
  * Self-contained widget for the desktop DashboardHeader.
- * Reads the active thread + room from the URL and the current user from the profile query.
+ * Reads the active conversation + thread from the URL and the current user
+ * from the profile context.
  */
 export function ChatPresenceWidget() {
   const location = useLocation();
   const pathname = location.pathname;
-  const profile = useQuery(api.users.getUserProfile);
+  const { profile } = useProfile();
 
   const chatMatch = pathname.match(/^\/dashboard\/chat\/([^/]+)\/([^/]+)/);
-  const roomId = chatMatch?.[1] as Id<"rooms"> | undefined;
-  const threadId = chatMatch?.[2];
+  const conversationId = chatMatch?.[1] as Id<"commsConversations"> | undefined;
 
-  if (!roomId || !threadId || !profile?.name) return null;
+  if (!conversationId || !profile?.name) return null;
 
-  return (
-    <PresenceIndicator
-      threadId={threadId}
-      userId={profile.name}
-      roomId={roomId}
-    />
-  );
+  return <PresenceIndicator conversationId={conversationId} />;
 }

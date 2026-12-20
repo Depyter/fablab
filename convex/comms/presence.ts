@@ -4,6 +4,7 @@
 import { ConvexError, v } from "convex/values";
 import { writeAudit } from "../lib/audit";
 import { authzMutation, authzQuery, requireOrganization } from "../lib/authz";
+import { getSafeProfilePicUrl } from "../lib/profileHelpers";
 import { isActiveOrgMemberProfile, requireConversationForActor } from "./chat";
 
 export const heartbeat = authzMutation({
@@ -109,6 +110,7 @@ export const listPresence = authzQuery({
       out.push({
         userProfileId: row.userProfileId,
         name: profile.name,
+        profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
         lastSeenAt: row.lastSeenAt,
         expiresAt: row.expiresAt,
       });

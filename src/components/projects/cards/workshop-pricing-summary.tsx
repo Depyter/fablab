@@ -23,7 +23,7 @@ export function WorkshopPricingSummary({
     project.pricing && serviceCategory.variants
       ? serviceCategory.variants.find((v) => v.name === project.pricing)?.amount
       : undefined;
-  const amount = variantAmount ?? serviceCategory.amount;
+  const amount = (variantAmount ?? serviceCategory.amount) / 100;
 
   const dateStr =
     project.bookingStartTime != null

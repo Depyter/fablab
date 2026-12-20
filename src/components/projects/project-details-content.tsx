@@ -1,3 +1,4 @@
+import type { Id } from "@convex/_generated/dataModel";
 import type {
   FulfillmentModeType,
   ProjectMaterialType,
@@ -16,7 +17,7 @@ import { ReceiptCard } from "./cards/receipt-card";
 import { WorkshopPricingSummary } from "./cards/workshop-pricing-summary";
 
 export type ProjectData = NonNullable<
-  (typeof api.projects.query.getProject)["_returnType"]
+  (typeof api.bookings.queries.getBookingDetails)["_returnType"]
 >;
 
 interface ProjectDetailsContentProps {
@@ -31,7 +32,7 @@ interface ProjectDetailsContentProps {
     notes?: string;
     material?: ProjectMaterialType;
     fulfillmentMode?: FulfillmentModeType;
-    files?: Array<string>;
+    files?: Array<Id<"fileRecords">>;
   }) => void;
   headerRight?: React.ReactNode;
 }
@@ -47,6 +48,15 @@ export function ProjectDetailsContent({
   onUpdateDetails,
   headerRight,
 }: ProjectDetailsContentProps) {
+  const resolvedFiles = (project.resolvedFiles ?? []).map((file) => ({
+    fileId: file.fileId,
+    storageId: file.storageId,
+    url: file.url,
+    mimeType: file.mimeType,
+    type: file.mimeType,
+    originalName: file.originalName,
+  }));
+
   const [isEditing, setIsEditing] = useState(false);
   const [editDescription, setEditDescription] = useState(
     project.description ?? "",
@@ -67,15 +77,14 @@ export function ProjectDetailsContent({
     setEditMaterial(project.material);
     setEditServiceType(project.fulfillmentMode);
     setEditFiles(
-      (project.resolvedFiles ?? []).map((f) => ({
-        storageId: (f as { storageId?: string }).storageId ?? "",
-        url: (f as { url?: string }).url ?? "",
-        fileName: (f as { originalName?: string }).originalName ?? "file",
-        fileType: (f as { type?: string }).type ?? "unknown",
-        fileSize: (f as { fileSize?: number }).fileSize ?? 0,
-        uploadedAt: new Date(
-          (f as { uploadedAt?: number }).uploadedAt ?? Date.now(),
-        ),
+      resolvedFiles.map((f) => ({
+        fileId: f.fileId,
+        storageId: f.storageId,
+        url: f.url ?? undefined,
+        fileName: f.originalName ?? "file",
+        fileType: f.mimeType ?? "unknown",
+        fileSize: 0,
+        uploadedAt: new Date(),
       })),
     );
   }
@@ -103,7 +112,7 @@ export function ProjectDetailsContent({
         notes?: string;
         material?: ProjectMaterialType;
         fulfillmentMode?: FulfillmentModeType;
-        files?: Array<string>;
+        files?: Array<Id<"fileRecords">>;
       } = {};
       if (editDescription !== (project.description ?? ""))
         didUpdate.description = editDescription;
@@ -112,7 +121,9 @@ export function ProjectDetailsContent({
       if (editServiceType !== project.fulfillmentMode)
         didUpdate.fulfillmentMode = editServiceType;
       if (editFiles.length > 0)
-        didUpdate.files = editFiles.map((f) => f.storageId);
+        didUpdate.files = editFiles.flatMap((f) =>
+          f.fileId ? [f.fileId as Id<"fileRecords">] : [],
+        );
       await onUpdateDetails(didUpdate);
     } finally {
       setIsSaving(false);
@@ -234,7 +245,7 @@ export function ProjectDetailsContent({
                 material={project.material}
                 bookingDateStr={bookingDateStr}
                 bookingTimeRange={bookingTimeRange}
-                resolvedFiles={project.resolvedFiles}
+                resolvedFiles={resolvedFiles}
                 submittedBy={project.client?.name}
                 submittedAt={project.requestedDate}
                 canEdit={canEdit}
@@ -278,7 +289,7 @@ export function ProjectDetailsContent({
                 material={project.material}
                 bookingDateStr={bookingDateStr}
                 bookingTimeRange={bookingTimeRange}
-                resolvedFiles={project.resolvedFiles}
+                resolvedFiles={resolvedFiles}
                 submittedBy={project.client?.name}
                 submittedAt={project.requestedDate}
                 canEdit={canEdit}

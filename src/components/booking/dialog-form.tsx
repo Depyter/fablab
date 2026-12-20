@@ -12,7 +12,7 @@ import {
   useNavigate,
   useRouteContext,
 } from "@tanstack/react-router";
-import { useAction, useMutation, useQuery } from "convex/react";
+import { useAction, useConvex, useMutation, useQuery } from "convex/react";
 import { useCallback, useState } from "react";
 import { toast } from "sonner";
 import { ActionDialog } from "@/components/action-dialog";
@@ -55,7 +55,7 @@ function isUnauthenticatedBookingError(error: unknown) {
 }
 
 interface BookingDialog {
-  serviceId: Id<"services">;
+  serviceId: Id<"eventTypes">;
   serviceName: string;
   requirements: Array<string>;
   fileTypes?: Array<string>;
@@ -94,6 +94,7 @@ export function BookingDialog({
   );
 
   const navigate = useNavigate();
+  const convex = useConvex();
   const rootContext = useRouteContext({ from: "__root__" });
   const [step, setStep] = useState<Step>(
     serviceCategory === "WORKSHOP" ? 2 : 1,
@@ -118,8 +119,12 @@ export function BookingDialog({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSuccess, setIsSuccess] = useState(false);
   const [showConfirmClose, setShowConfirmClose] = useState(false);
-  const createProject = useMutation(api.projects.mutate.createProject);
-  const validateTextContent = useAction(api.moderation.validateTextContent);
+  const createBookingFromService = useMutation(
+    api.bookings.bookings.createBookingFromService,
+  );
+  const validateTextContent = useAction(
+    api.content.moderation.validateTextContent,
+  );
   const location = useLocation();
   const currentPath = location.href;
   const handleUploadingChange = useCallback((uploading: boolean) => {
@@ -203,16 +208,27 @@ export function BookingDialog({
           return;
         }
 
-        const { roomId, threadId } = await createProject({
+        const fileIds = value.files.map((file) => {
+          if (!file.fileId) {
+            throw new Error(
+              "A file upload has not finished tracking. Please re-upload and try again.",
+            );
+          }
+          return file.fileId as Id<"fileRecords">;
+        });
+
+        const bookingResult = await createBookingFromService({
+          eventTypeId: serviceId,
           name,
           description,
           notes,
           fulfillmentMode: value.serviceType,
           material: value.material,
-          materialIds: value.requestedMaterialIds as Array<Id<"materials">>,
-          service: serviceId,
-          pricing: value.pricing,
-          files: value.files.map((f) => f.storageId as Id<"_storage">),
+          materialIds: value.requestedMaterialIds as Array<
+            Id<"catalogMaterials">
+          >,
+          pricing: value.pricing?.trim() ? value.pricing : "Default",
+          ...(fileIds.length > 0 ? { fileIds } : {}),
           booking: {
             date: bookingDateTs,
             startTime:
@@ -234,8 +250,34 @@ export function BookingDialog({
         });
 
         setIsSuccess(true);
-        toast.success("Booking request created successfully!");
-        navigate({ to: `/dashboard/chat/${roomId}/${threadId}` });
+        toast.success(
+          `Booking request created successfully! Total: ₱${(bookingResult.totalCents / 100).toFixed(2)}`,
+        );
+        if (bookingResult.registrationStatus === "waitlisted") {
+          toast.info("You are currently on the waitlist for this session.");
+        }
+
+        let conversation: {
+          conversationId: Id<"commsConversations">;
+          threadId: Id<"commsThreads"> | null;
+        } | null = null;
+        try {
+          conversation = await convex.query(
+            api.bookings.queries.getBookingConversation,
+            { bookingId: bookingResult.bookingId },
+          );
+        } catch {
+          conversation = null;
+        }
+        if (conversation?.conversationId && conversation.threadId) {
+          navigate({
+            to: `/dashboard/chat/${conversation.conversationId}/${conversation.threadId}`,
+          });
+        } else if (serviceCategory === "WORKSHOP") {
+          navigate({ to: "/dashboard/workshops" });
+        } else {
+          navigate({ to: "/dashboard/projects" });
+        }
       } catch (error) {
         setIsSubmitting(false);
         if (isUnauthenticatedBookingError(error)) {
@@ -258,7 +300,8 @@ export function BookingDialog({
       serviceCategory,
       serviceId,
       serviceName,
-      createProject,
+      createBookingFromService,
+      convex,
       validateTextContent,
       currentPath,
       navigate,
@@ -307,8 +350,8 @@ export function BookingDialog({
   }
 
   const bookedTimeSlotsRaw = useQuery(
-    api.services.query.getBookedTimeSlots,
-    queryDateTs ? { serviceId, date: queryDateTs } : "skip",
+    api.bookings.availability.getBookedTimeSlots,
+    queryDateTs ? { eventTypeId: serviceId, date: queryDateTs } : "skip",
   );
 
   const bookedTimeBlocks = (bookedTimeSlotsRaw || []).map(

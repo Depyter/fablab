@@ -3,7 +3,6 @@ import { FILE_CATEGORIES, ServiceStatus } from "@convex/constants";
 import type * as React from "react";
 import { createContext, useState } from "react";
 import { toast } from "sonner";
-import type { Id } from "@/../convex/_generated/dataModel";
 import { ActionDialog } from "@/components/action-dialog";
 import { FileUpload } from "@/components/file-upload";
 import type { UploadedFile } from "@/components/file-upload/types";
@@ -172,7 +171,7 @@ export function ServiceForm({
                   onFilesChange={(files) => {
                     setSampleFiles(files);
                     field.handleChange(
-                      files.map((f) => f.storageId as Id<"_storage">),
+                      files.map((f) => f.fileId ?? f.storageId),
                     );
                   }}
                   onUploadingChange={setSamplesUploading}
@@ -203,7 +202,7 @@ export function ServiceForm({
                     onFilesChange={(files) => {
                       setImageFiles(files);
                       field.handleChange(
-                        files.map((f) => f.storageId as Id<"_storage">),
+                        files.map((f) => f.fileId ?? f.storageId),
                       );
                     }}
                     onUploadingChange={setThumbnailUploading}

@@ -16,6 +16,7 @@ import { toast } from "sonner";
 import { api } from "@/../convex/_generated/api";
 import type { UploadedFile } from "@/components/file-upload";
 import { FileUpload } from "@/components/file-upload";
+import { useProfile } from "@/components/sidebar/profile-context";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -46,7 +47,7 @@ import { AssignMakerContent } from "./assign-maker-content";
 import { ProjectDetailsContent } from "./project-details-content";
 
 interface ProjectDetailsProps {
-  projectId?: Id<"projects"> | null;
+  projectId?: Id<"bookings"> | null;
   serviceName?: string;
   trigger?: ReactNode;
   triggerClassName?: string;
@@ -233,21 +234,26 @@ export function ProjectDetails({
   const shouldLoadDialogData = Boolean(projectId) && isDialogOpen;
 
   const project = useQuery(
-    api.projects.query.getProject,
-    shouldLoadDialogData && projectId ? { projectId } : "skip",
+    api.bookings.queries.getBookingDetails,
+    shouldLoadDialogData && projectId ? { bookingId: projectId } : "skip",
   );
 
-  const updateProject = useMutation(api.projects.mutate.updateProject);
-  const markProjectPaid = useMutation(api.projects.mutate.markProjectPaid);
-  const updateOwnProjectDetails = useMutation(
-    api.projects.mutate.updateOwnProjectDetails,
+  const updateBookingStatus = useMutation(
+    api.bookings.bookings.updateBookingStatus,
   );
-  const validateTextContent = useAction(api.moderation.validateTextContent);
-  const role = useQuery(api.users.getRole, shouldLoadDialogData ? {} : "skip");
+  const markBookingPaid = useMutation(api.bookings.payments.markBookingPaid);
+  const updateBookingDetails = useMutation(
+    api.bookings.bookings.updateBookingDetails,
+  );
+  const validateTextContent = useAction(
+    api.content.moderation.validateTextContent,
+  );
+  const { profile } = useProfile();
+  const role = profile?.role;
   const isClient = role === "client";
   const isAdminOrMaker = role === "admin" || role === "maker";
   const makers = useQuery(
-    api.users.getMakers,
+    api.identity.memberships.listAssignableStaff,
     shouldLoadDialogData && isAdminOrMaker ? {} : "skip",
   );
 
@@ -280,8 +286,8 @@ export function ProjectDetails({
     }
 
     try {
-      await updateProject({
-        projectId,
+      await updateBookingStatus({
+        bookingId: projectId,
         status: newStatus,
       });
       posthog.capture("project_status_updated", {
@@ -306,7 +312,7 @@ export function ProjectDetails({
     notes?: string;
     material?: ProjectMaterialType;
     fulfillmentMode?: FulfillmentModeType;
-    files?: Array<string>;
+    files?: Array<Id<"fileRecords">>;
   }) => {
     try {
       // ── Pre-flight moderation check for updated text fields ───────────
@@ -326,10 +332,17 @@ export function ProjectDetails({
         }
       }
 
-      await updateOwnProjectDetails({
-        projectId,
-        ...args,
-        files: args.files as Array<Id<"_storage">>,
+      await updateBookingDetails({
+        bookingId: projectId,
+        ...(args.description !== undefined
+          ? { description: args.description }
+          : {}),
+        ...(args.notes !== undefined ? { notes: args.notes } : {}),
+        ...(args.material !== undefined ? { materialMode: args.material } : {}),
+        ...(args.fulfillmentMode !== undefined
+          ? { fulfillmentMode: args.fulfillmentMode }
+          : {}),
+        ...(args.files !== undefined ? { attachmentFileIds: args.files } : {}),
       });
       posthog.capture("project_details_updated", {
         project_id: projectId,
@@ -360,12 +373,14 @@ export function ProjectDetails({
     }
     setIsPaying(true);
     try {
-      await markProjectPaid({
-        projectId,
+      await markBookingPaid({
+        bookingId: projectId,
         receiptString: receiptNumber.trim(),
         paymentMode,
         proof: proof.trim(),
-        proofFiles: proofFiles.map((f) => f.storageId as Id<"_storage">),
+        proofFileIds: proofFiles.flatMap((f) =>
+          f.fileId ? [f.fileId as Id<"fileRecords">] : [],
+        ),
       });
       posthog.capture("project_payment_recorded", {
         project_id: projectId,
@@ -464,7 +479,9 @@ export function ProjectDetails({
   const handleOpenPaymentDialog = () => {
     if (project?.receipt) {
       setReceiptNumber(project.receipt.receiptString ?? "");
-      setPaymentMode(project.receipt.paymentMode ?? "cash");
+      setPaymentMode(
+        (project.receipt.paymentMode ?? "cash") as PaymentModeType,
+      );
       setProof(project.receipt.proof ?? "");
       setProofFiles([]);
     } else {
@@ -491,8 +508,8 @@ export function ProjectDetails({
     }
 
     try {
-      await updateProject({
-        projectId,
+      await updateBookingStatus({
+        bookingId: projectId,
         status: "approved",
         makerId: selectedMaker as Id<"userProfile">,
       });

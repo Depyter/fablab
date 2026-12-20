@@ -19,12 +19,12 @@ export interface CalendarBookingItem {
   _id: string;
   startTime: number;
   endTime: number;
-  projectId: Id<"projects"> | null;
+  projectId: Id<"bookings"> | null;
   projectAlias: string;
   projectStatus: string;
   clientName: string;
-  serviceId: Id<"services">;
-  resourceId: Id<"resources"> | null;
+  serviceId: Id<"eventTypes"> | null;
+  resourceId: Id<"catalogResources"> | null;
 }
 
 export interface CalendarMachine {
@@ -46,7 +46,7 @@ export interface CalendarSlotPresentation {
 export interface CalendarMachineUsage extends CalendarSlotPresentation {
   id: string;
   machineId: string;
-  projectId: Id<"projects"> | null;
+  projectId: Id<"bookings"> | null;
   projectAlias: string;
   projectStatus: ProjectStatusType;
   clientName: string;
@@ -55,18 +55,18 @@ export interface CalendarMachineUsage extends CalendarSlotPresentation {
   endTime: number;
   serviceCategoryType: CalendarServiceCategoryType;
   /** The service this usage belongs to — used for workshop-slot navigation. */
-  serviceId?: Id<"services">;
+  serviceId?: Id<"eventTypes"> | null;
 }
 
 export interface CalendarRangeEvent {
   id: string;
-  projectId: Id<"projects"> | null;
+  projectId: Id<"bookings"> | null;
   projectAlias: string;
   projectStatus: ProjectStatusType;
   clientName: string;
   startTime: number;
   endTime: number;
-  serviceId: Id<"services">;
+  serviceId: Id<"eventTypes"> | null;
   secondaryLabel: string;
   serviceCategoryType: CalendarServiceCategoryType;
   slotClassName: string;
@@ -75,7 +75,7 @@ export interface CalendarRangeEvent {
 }
 
 export interface CalendarFrameService {
-  _id: Id<"services">;
+  _id: Id<"eventTypes">;
   name: string;
   slug: string;
   status: string;
@@ -83,7 +83,7 @@ export interface CalendarFrameService {
 }
 
 export interface CalendarFrameResource {
-  _id: Id<"resources">;
+  _id: Id<"catalogResources">;
   name: string;
   category: string | null;
   description?: string | null;

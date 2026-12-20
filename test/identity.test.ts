@@ -610,186 +610,6 @@ describe("Phase 1 review regressions", () => {
     ).rejects.toThrow(/deleted account/);
   });
 
-  test("legacy users.banUser/unbanUser share guarded logic with audit", async () => {
-    const { t, tAera } = await setupUsers();
-    const baId = await createBetterAuthUser(t, {
-      name: "Legacy Target",
-      email: "legacy-target@example.com",
-    });
-    const targetId = await insertProfileForSubject(t, {
-      userId: baId,
-      name: "Legacy Target",
-      email: "legacy-target@example.com",
-    });
-    await createBetterAuthSession(t, baId, "legacy-session");
-
-    await tAera.mutation(api.users.banUser, {
-      userId: baId,
-      banReason: "temp",
-      banExpiresIn: 60,
-    });
-    const tempBanned = await t.run((ctx) =>
-      ctx.db.get("userProfile", targetId),
-    );
-    expect(tempBanned?.accountStatus).toBe("suspended");
-    expect(tempBanned?.banExpiresAt).toBeGreaterThan(Date.now());
-    expect((await getBetterAuthUser(t, baId))?.banned).toBe(true);
-    expect(await countBetterAuthSessions(t, baId)).toBe(0);
-
-    // Permanent ban without duration clears previous expiry.
-    await tAera.mutation(api.users.banUser, {
-      userId: baId,
-      banReason: "permanent",
-    });
-    const permBanned = await t.run((ctx) =>
-      ctx.db.get("userProfile", targetId),
-    );
-    expect(permBanned?.banExpiresAt).toBeUndefined();
-    expect((await getBetterAuthUser(t, baId))?.banExpires).toBeNull();
-
-    await expect(
-      tAera.mutation(api.users.banUser, {
-        userId: baId,
-        banExpiresIn: 0,
-      }),
-    ).rejects.toThrow(/positive integer/);
-    await expect(
-      tAera.mutation(api.users.banUser, {
-        userId: "2",
-      }),
-    ).rejects.toThrow(/yourself/);
-
-    await tAera.mutation(api.users.unbanUser, { userId: baId });
-    const unbanned = await t.run((ctx) => ctx.db.get("userProfile", targetId));
-    expect(unbanned?.accountStatus).toBe("active");
-    expect((await getBetterAuthUser(t, baId))?.banned).toBe(false);
-
-    const audits = await t.run(async (ctx) => {
-      const rows = await ctx.db
-        .query("auditEvents")
-        .withIndex("by_actor")
-        .collect();
-      return rows.filter((r) => r.targetId === targetId);
-    });
-    expect(audits.some((r) => r.action === "profile.ban")).toBe(true);
-    expect(audits.some((r) => r.action === "profile.unban")).toBe(true);
-
-    await t.run(async (ctx) => {
-      await ctx.db.patch("userProfile", targetId, {
-        accountStatus: "suspended",
-        banReason: "Account deleted",
-        banExpiresAt: undefined,
-      });
-    });
-    await expect(
-      tAera.mutation(api.users.unbanUser, { userId: baId }),
-    ).rejects.toThrow(/deleted account/);
-  });
-
-  test("updateUserRole guards last admin, syncs BA role, and audits", async () => {
-    const { t, tAera } = await setupUsers();
-    const adminId = await profileIdBySubject(t, "2");
-    await expect(
-      tAera.mutation(api.users.updateUserRole, {
-        id: adminId,
-        role: "maker",
-      }),
-    ).rejects.toThrow(/last platform admin/);
-
-    const baId = await createBetterAuthUser(t, {
-      name: "Role Target",
-      email: "role-target@example.com",
-    });
-    const targetId = await insertProfileForSubject(t, {
-      userId: baId,
-      name: "Role Target",
-      email: "role-target@example.com",
-    });
-    await tAera.mutation(api.users.updateUserRole, {
-      id: targetId,
-      role: "maker",
-    });
-    expect((await getBetterAuthUser(t, baId))?.role).toBe("user");
-    await tAera.mutation(api.users.updateUserRole, {
-      id: targetId,
-      role: "admin",
-    });
-    expect((await getBetterAuthUser(t, baId))?.role).toBe("admin");
-    const promoted = await t.run((ctx) => ctx.db.get("userProfile", targetId));
-    expect(promoted?.privileges).toContain("platform.admin");
-
-    // Now there are two admins; demoting the other one is allowed.
-    await tAera.mutation(api.users.updateUserRole, {
-      id: targetId,
-      role: "client",
-    });
-    expect((await getBetterAuthUser(t, baId))?.role).toBe("user");
-
-    const audits = await t.run(async (ctx) => {
-      const rows = await ctx.db
-        .query("auditEvents")
-        .withIndex("by_actor")
-        .collect();
-      return rows.filter(
-        (r) => r.action === "profile.roleUpdated" && r.targetId === targetId,
-      );
-    });
-    expect(audits.length).toBeGreaterThanOrEqual(3);
-
-    // upsertProfileFromAuthUser does not trust BA roleHint once a platform
-    // admin profile exists.
-    const attemptedId = await t.mutation(
-      internal.identity.profiles.upsertProfileFromAuthUser,
-      {
-        authUserId: "rearm-attempt",
-        name: "Rearm Attempt",
-        email: "rearm-attempt@example.com",
-        roleHint: "admin",
-      },
-    );
-    const attempted = await t.run((ctx) =>
-      ctx.db.get("userProfile", attemptedId),
-    );
-    expect(attempted?.privileges ?? []).not.toContain("platform.admin");
-  });
-
-  test("org staff invitations no longer grant legacy maker tier; getMakers excludes suspended", async () => {
-    const { t, tAera, tHarley, tMaker, makerId } = await setupUsers();
-    const { organizationId } = await tMaker.mutation(
-      api.identity.organizations.createOrganization,
-      { name: "Tier Lab" },
-    );
-    const { invitationId } = await tMaker.mutation(
-      api.identity.memberships.inviteMember,
-      {
-        organizationId,
-        email: "delivered+harley@resend.dev",
-        role: "staff",
-      },
-    );
-    await tHarley.mutation(api.identity.memberships.acceptInvitation, {
-      invitationId,
-    });
-    expect(await tHarley.query(api.users.getRole, {})).toBe("client");
-    await expect(tHarley.query(api.users.getMakers, {})).rejects.toThrow(
-      /Unauthorized/,
-    );
-
-    const makers = await tAera.query(api.users.getMakers, {});
-    const makerSubjects = makers.map((m) => m.userId);
-    expect(makerSubjects).toContain("2");
-    expect(makerSubjects).toContain("3");
-    expect(makerSubjects).not.toContain("1");
-
-    await t.mutation(internal.identity.profiles.setProfileBanState, {
-      profileId: makerId,
-      suspended: true,
-      reason: "tier test",
-    });
-    const afterSuspend = await tAera.query(api.users.getMakers, {});
-    expect(afterSuspend.map((m) => m.userId)).not.toContain("3");
-  });
-
   test("effective owner guards count active unsuspended profiles; unsuspend owner admin denied; platform admin overrides", async () => {
     const { t, tAera, tHarley, tMaker, makerId } = await setupUsers();
     const harleyId = await profileIdBySubject(t, "1");
@@ -1105,10 +925,29 @@ describe("Phase 1 review regressions", () => {
         storageId,
         mimeType: "image/png",
         status: "pending",
+        moderationStatus: "clean",
+        uploadedBy: makerId,
+      }),
+    );
+    // Pending moderation must still be rejected before claiming.
+    const pendingStorageId = await t.run((ctx) =>
+      ctx.storage.store(new Blob(["pending"], { type: "image/png" })),
+    );
+    await t.run((ctx) =>
+      ctx.db.insert("fileRecords", {
+        originalName: "pending.png",
+        storageId: pendingStorageId,
+        mimeType: "image/png",
+        status: "pending",
         moderationStatus: "pending",
         uploadedBy: makerId,
       }),
     );
+    await expect(
+      tMaker.mutation(api.identity.profiles.updateMyProfile, {
+        profilePic: pendingStorageId,
+      }),
+    ).rejects.toThrow(/moderation pending/);
     await tMaker.mutation(api.identity.profiles.updateMyProfile, {
       profilePic: storageId,
     });
@@ -1192,29 +1031,6 @@ describe("Phase 1 review regressions", () => {
         profilePic: missingStorageId,
       }),
     ).rejects.toThrow(/File not found/);
-
-    // Legacy files-table rows are ignored: only files-gateway records count,
-    // so a blob with no gateway record resolves to no URL.
-    const legacyOnlyStorageId = await t.run((ctx) =>
-      ctx.storage.store(new Blob(["legacy-only"], { type: "image/png" })),
-    );
-    await t.run(async (ctx) => {
-      await ctx.db.insert("files", {
-        originalName: "legacy-only.png",
-        storageId: legacyOnlyStorageId,
-        type: "image/png",
-        status: "claimed",
-        uploadedBy: makerId,
-      });
-      await ctx.db.patch("userProfile", makerId, {
-        profilePic: legacyOnlyStorageId,
-      });
-    });
-    const myProfileLegacyOnly = await tMaker.query(
-      api.identity.profiles.getMyProfile,
-      {},
-    );
-    expect(myProfileLegacyOnly.profilePicUrl).toBeNull();
 
     // Flagged profile picture must not be exposed by getMyProfile/listMembers.
     const gatewayFlaggedStorageId = await t.run((ctx) =>

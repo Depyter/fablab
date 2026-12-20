@@ -76,7 +76,7 @@ export const authComponent = createClient<DataModel, typeof authSchema>(
 
 /** Returns `true` when email/password auth should be available.
  * We use an explicit allow-list to remain safe by default: if
- * NEXTJS_ENV is unset (production), this returns `false`.
+ * VITE_ENV is unset (production), this returns `false`.
  *
  * - `development` — set by `.dev.vars` for local dev
  * - `preview`      — set by the CI preview workflow via `bunx convex env set`

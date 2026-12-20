@@ -68,11 +68,15 @@ async function createExtraUser(
   name: string,
   email: string,
 ) {
-  await ctx.t.mutation(internal.users.createUserProfile, {
-    userId,
-    name,
-    email,
-  });
+  await ctx.t.run((c) =>
+    c.db.insert("userProfile", {
+      userId,
+      name,
+      email,
+      privileges: [],
+      accountStatus: "active",
+    }),
+  );
   return {
     id: await profileIdBySubject(ctx.t, userId),
     t: ctx.t.withIdentity({ subject: userId, name }),
@@ -317,7 +321,7 @@ describe("Phase 6 announcements + notification preferences", () => {
         eventType: "announcement",
         aggregateType: "occurrence",
         aggregateId: occurrence._id,
-        subject: "Announcement: Studio &lt;closed&gt; &amp; update",
+        subject: "Announcement: Studio <closed> & update",
         body: "Please read: &lt;b&gt;bring&lt;/b&gt; tools &amp; masks.",
         status: "pending",
       });

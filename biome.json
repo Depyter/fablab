@@ -88,7 +88,7 @@
                   {
                     "group": ["*/_generated/server"],
                     "importNamePattern": "query|mutation",
-                    "message": "Use helper.ts for queries and mutations."
+                    "message": "Use authz wrappers from convex/lib/authz.ts for queries and mutations."
                   }
                 ]
               }
@@ -98,31 +98,7 @@
       }
     },
     {
-      "includes": [
-        "src/components/booking/**/*.{ts,tsx}",
-        "src/components/calendar/**/*.{ts,tsx}",
-        "convex/projects/helper.ts",
-        "convex/resource/mutate.ts",
-        "convex/services/query.ts",
-        "convex/services/mutate.ts"
-      ],
-      "linter": {
-        "rules": {
-          "style": {
-            "noRestrictedImports": {
-              "level": "error",
-              "options": {
-                "paths": {
-                  "date-fns": "Use the project date helpers instead."
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    {
-      "includes": ["convex/helper.ts", "convex/lib/authz.ts"],
+      "includes": ["convex/lib/authz.ts"],
       "linter": {
         "rules": {
           "style": {

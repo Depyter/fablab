@@ -1,6 +1,6 @@
 import { api } from "@convex/_generated/api";
 import type { Id } from "@convex/_generated/dataModel";
-import { ServiceStatus, type ServiceStatusType } from "@convex/constants";
+import { ServiceStatus } from "@convex/constants";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
@@ -11,6 +11,7 @@ import { toast } from "sonner";
 import { ActionDialog } from "@/components/action-dialog";
 import type { UploadedFile } from "@/components/file-upload/types";
 import { ServiceForm } from "@/components/services/forms/service-form";
+import { useProfile } from "@/components/sidebar/profile-context";
 import type { AddServiceFormValues } from "@/types/add-service";
 
 export const Route = createFileRoute(
@@ -21,8 +22,8 @@ export const Route = createFileRoute(
     const slug = opts.params.slug;
 
     await opts.context.queryClient.fetchQuery(
-      convexQuery(api.services.query.getService, {
-        slug: slug,
+      convexQuery(api.events.eventTypes.getEventTypeBySlug, {
+        slug,
       }),
     );
   },
@@ -31,12 +32,25 @@ export const Route = createFileRoute(
 export function RouteComponent() {
   const { slug } = Route.useParams();
   const { data: service } = useQuery(
-    convexQuery(api.services.query.getService, { slug }),
+    convexQuery(api.events.eventTypes.getEventTypeBySlug, { slug }),
   );
   const navigate = useNavigate();
-  const updateService = useMutation(api.services.mutate.updateService);
-  const deleteService = useMutation(api.services.mutate.deleteService);
-  const validateTextContent = useAction(api.moderation.validateTextContent);
+  const { profile } = useProfile();
+  const updateEventType = useMutation(api.events.eventTypes.updateEventType);
+  const archiveEventType = useMutation(api.events.eventTypes.archiveEventType);
+  const createPriceBook = useMutation(api.catalog.priceBooks.createPriceBook);
+  const addPriceItem = useMutation(api.catalog.priceBooks.addPriceItem);
+  const updatePriceItem = useMutation(api.catalog.priceBooks.updatePriceItem);
+  const deletePriceItem = useMutation(api.catalog.priceBooks.deletePriceItem);
+  const setEventTypeResources = useMutation(
+    api.events.eventTypes.setEventTypeResources,
+  );
+  const setEventTypeMaterials = useMutation(
+    api.events.eventTypes.setEventTypeMaterials,
+  );
+  const validateTextContent = useAction(
+    api.content.moderation.validateTextContent,
+  );
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   if (service === undefined) {
@@ -60,68 +74,95 @@ export function RouteComponent() {
     );
   }
 
-  if (service.serviceCategory.type !== "WORKSHOP") {
-    return (
-      <div className="flex-1 flex items-center justify-center p-6">
-        <p className="text-muted-foreground">This is not a workshop service.</p>
-      </div>
-    );
-  }
+  const priceBook = service.priceBook;
+  const priceBookItems = priceBook?.items ?? [];
+  const baseItem =
+    priceBookItems.find((item) => item.variantName === undefined) ??
+    priceBookItems[0] ??
+    null;
+  const kind: "WORKSHOP" | "FABRICATION" =
+    baseItem?.kind === "time" ? "FABRICATION" : "WORKSHOP";
+  const baseItemId = baseItem?.itemId;
 
-  const initialImages: UploadedFile[] = (service.images || []).map(
-    (id, index) => ({
-      storageId: id,
-      fileName: `Thumbnail ${index + 1}`,
-      fileType: "image/jpeg",
-      fileSize: 0,
-      uploadedAt: new Date(),
-      url: service.imageUrls?.[index] ?? undefined,
-    }),
-  );
+  const initialImages: UploadedFile[] = service.images.map((file, index) => ({
+    fileId: file.fileId,
+    storageId: file.storageId,
+    fileName: file.originalName || `Thumbnail ${index + 1}`,
+    fileType: file.mimeType || "image/jpeg",
+    fileSize: 0,
+    uploadedAt: new Date(),
+    url: file.url,
+  }));
 
-  const initialSamples: UploadedFile[] = (service.samples || []).map(
-    (id, index) => ({
-      storageId: id,
-      fileName: `Sample ${index + 1}`,
-      fileType: "image/jpeg",
-      fileSize: 0,
-      uploadedAt: new Date(),
-      url: service.sampleUrls?.[index] ?? undefined,
-    }),
-  );
+  const initialSamples: UploadedFile[] = service.samples.map((file, index) => ({
+    fileId: file.fileId,
+    storageId: file.storageId,
+    fileName: file.originalName || `Sample ${index + 1}`,
+    fileType: file.mimeType || "image/jpeg",
+    fileSize: 0,
+    uploadedAt: new Date(),
+    url: file.url,
+  }));
+
+  const variantItems = baseItemId
+    ? priceBookItems.filter(
+        (item) => item.itemId === baseItemId && item.variantName !== undefined,
+      )
+    : [];
+
+  const pricing: AddServiceFormValues["pricing"] =
+    kind === "FABRICATION"
+      ? {
+          type: "FABRICATION",
+          setupFee: (baseItem?.setupFeeCents ?? 0) / 100,
+          unitName:
+            baseItem?.unitName === "minute" ||
+            baseItem?.unitName === "hour" ||
+            baseItem?.unitName === "day"
+              ? baseItem.unitName
+              : "hour",
+          timeRate: (baseItem?.timeRateCents ?? 0) / 100,
+          variants: variantItems.map((item) => ({
+            name: item.variantName ?? "",
+            setupFee: (item.setupFeeCents ?? 0) / 100,
+            timeRate: (item.timeRateCents ?? 0) / 100,
+          })),
+        }
+      : {
+          type: "FIXED",
+          amount: (baseItem?.amountCents ?? 0) / 100,
+          variants: variantItems.map((item) => ({
+            name: item.variantName ?? "",
+            amount: (item.amountCents ?? 0) / 100,
+          })),
+        };
 
   const initialValues: AddServiceFormValues = {
     name: service.name,
     description: service.description,
-    serviceCategory: "WORKSHOP",
-    pricing: {
-      type: "FIXED" as const,
-      amount: service.serviceCategory.amount,
-      variants: (service.serviceCategory.variants ?? []) as Array<{
-        name: string;
-        amount: number;
-      }>,
-    },
-    status: isServiceStatus(service.status)
-      ? service.status
-      : ServiceStatus.AVAILABLE,
-    images: service.images as string[],
-    samples: service.samples as string[],
+    serviceCategory: kind,
+    pricing,
+    status:
+      service.availability === "unavailable"
+        ? ServiceStatus.UNAVAILABLE
+        : ServiceStatus.AVAILABLE,
+    images: service.images.map((file) => file.fileId),
+    samples: service.samples.map((file) => file.fileId),
     requirements:
       service.requirements && service.requirements.length > 0
         ? service.requirements
         : [""],
-    fileTypes: service.fileTypes as string[],
-    resources: (service.resources as string[]) ?? [],
-    materials: [],
-    availableDays: [],
+    fileTypes: service.fileTypes ?? [],
+    resources: service.resourceIds ?? [],
+    materials: service.materialIds ?? [],
+    availableDays: service.availableDays ?? [],
   };
 
   const handleDeleteService = async () => {
     if (!service) return;
     try {
-      const deletePromise = deleteService({
-        service: service._id as Id<"services">,
+      const deletePromise = archiveEventType({
+        eventTypeId: service._id,
       });
       toast.promise(deletePromise, {
         loading: "Deleting workshop...",
@@ -155,24 +196,119 @@ export function RouteComponent() {
         return false;
       }
 
-      await updateService({
-        service: service._id as Id<"services">,
+      const pricingValue = value.pricing;
+      let priceBookId = priceBook?._id;
+      if (!priceBookId) {
+        const currency = (
+          profile?.organization?.currency ?? "PHP"
+        ).toUpperCase();
+        const created = await createPriceBook({
+          name: `${value.name.trim()} Price Book`,
+          currency,
+        });
+        priceBookId = created.priceBookId;
+      }
+
+      for (const item of variantItems) {
+        await deletePriceItem({ priceItemId: item._id });
+      }
+
+      const basePricing =
+        pricingValue.type === "FIXED"
+          ? {
+              kind: "flat" as const,
+              amountCents: Math.round(pricingValue.amount * 100),
+            }
+          : {
+              kind: "time" as const,
+              setupFeeCents: Math.round(pricingValue.setupFee * 100),
+              timeRateCents: Math.round(pricingValue.timeRate * 100),
+              unitName: pricingValue.unitName,
+            };
+
+      const itemId = baseItemId ?? "primary";
+      if (baseItem) {
+        await updatePriceItem({
+          priceItemId: baseItem._id,
+          ...basePricing,
+        });
+      } else {
+        await addPriceItem({
+          priceBookId,
+          itemId,
+          ...basePricing,
+        });
+      }
+
+      for (const variant of pricingValue.variants) {
+        const variantName = variant.name.trim();
+        if (!variantName) {
+          throw new Error("Pricing variant names must not be empty.");
+        }
+        if (pricingValue.type === "FIXED") {
+          const amount = (variant as { amount: number }).amount;
+          await addPriceItem({
+            priceBookId,
+            itemId,
+            variantName,
+            kind: "flat",
+            amountCents: Math.round(amount * 100),
+          });
+        } else {
+          const timeVariant = variant as {
+            setupFee: number;
+            timeRate: number;
+          };
+          await addPriceItem({
+            priceBookId,
+            itemId,
+            variantName,
+            kind: "time",
+            setupFeeCents: Math.round(timeVariant.setupFee * 100),
+            timeRateCents: Math.round(timeVariant.timeRate * 100),
+            unitName: pricingValue.unitName,
+          });
+        }
+      }
+
+      const requirements = value.requirements.filter((r) => r.trim() !== "");
+      const sameIdList = (left: Array<string>, right: Array<string>) => {
+        if (left.length !== right.length) return false;
+        const sortedLeft = [...left].sort();
+        const sortedRight = [...right].sort();
+        return sortedLeft.every((item, index) => item === sortedRight[index]);
+      };
+      const existingImageIds = service.images.map((file) => file.fileId);
+      const existingSampleIds = service.samples.map((file) => file.fileId);
+      const imagesChanged = !sameIdList(value.images, existingImageIds);
+      const samplesChanged = !sameIdList(value.samples, existingSampleIds);
+      await updateEventType({
+        eventTypeId: service._id,
         name: value.name,
         description: value.description,
-        serviceCategory: {
-          type: "WORKSHOP",
-          amount: value.pricing.type === "FIXED" ? value.pricing.amount : 0,
-          variants:
-            value.pricing.type === "FIXED" && value.pricing.variants.length > 0
-              ? value.pricing.variants
-              : undefined,
-        },
-        status: value.status,
-        requirements: value.requirements.filter((r) => r.trim() !== ""),
+        availability:
+          value.status === ServiceStatus.AVAILABLE
+            ? "available"
+            : "unavailable",
+        requirements,
         fileTypes: value.fileTypes,
-        resources: value.resources as Id<"resources">[],
-        images: value.images as Id<"_storage">[],
-        samples: value.samples as Id<"_storage">[],
+        availableDays: value.availableDays,
+        ...(imagesChanged
+          ? { imageFileIds: value.images as Array<Id<"fileRecords">> }
+          : {}),
+        ...(samplesChanged
+          ? { sampleFileIds: value.samples as Array<Id<"fileRecords">> }
+          : {}),
+        priceBookId,
+      });
+
+      await setEventTypeResources({
+        eventTypeId: service._id,
+        resourceIds: value.resources as Array<Id<"catalogResources">>,
+      });
+      await setEventTypeMaterials({
+        eventTypeId: service._id,
+        materialIds: value.materials as Array<Id<"catalogMaterials">>,
       });
 
       toast.success("Workshop updated successfully!");
@@ -200,7 +336,7 @@ export function RouteComponent() {
       onSubmit={handleSubmit}
       onDiscard={() => navigate({ to: `/dashboard/workshops` })}
       submitError={submitError}
-      mode="WORKSHOP"
+      mode={kind}
       backHref="/dashboard/workshops"
       footer={
         <div className="rounded-lg border border-destructive bg-destructive/5 p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
@@ -224,7 +360,3 @@ export function RouteComponent() {
     />
   );
 }
-
-const isServiceStatus = (value: unknown): value is ServiceStatusType =>
-  typeof value === "string" &&
-  Object.values(ServiceStatus).includes(value as ServiceStatusType);
