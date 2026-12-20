@@ -5,7 +5,7 @@ const crons = cronJobs();
 
 crons.hourly(
   "deleted orphaned uploads",
-  { minuteUTC: 0 },
+  { minuteUTC: 5 },
   internal.services.mutate.cleanOrphanedFiles,
 );
 

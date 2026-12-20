@@ -254,7 +254,6 @@ export default defineSchema({
     .index("by_status", ["status"])
     .index("by_bookingStartTime", ["bookingStartTime"])
     .index("by_type_bookingStartTime", ["type", "bookingStartTime"])
-    .index("by_type", ["type"])
     .index("by_assignedMaker", ["assignedMaker"])
     .searchIndex("search_body", {
       searchField: "searchText",
@@ -279,7 +278,6 @@ export default defineSchema({
       v.literal("completed"),
     ),
   })
-    .index("by_serviceId", ["serviceId"])
     .index("by_startTime", ["startTime"])
     .index("by_serviceId_startTime", ["serviceId", "startTime"])
     .index("by_status", ["status"]),

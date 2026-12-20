@@ -304,7 +304,9 @@ export const deleteService = authMutation({
     if (service.serviceCategory.type === "WORKSHOP") {
       const sessions = await ctx.db
         .query("workshopSessions")
-        .withIndex("by_serviceId", (q) => q.eq("serviceId", args.service))
+        .withIndex("by_serviceId_startTime", (q) =>
+          q.eq("serviceId", args.service),
+        )
         .collect();
 
       const sessionWithBookings = sessions.find(

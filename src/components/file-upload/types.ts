@@ -23,7 +23,7 @@ export interface FileUploadProps {
   title: string;
   onAddFile?: (file: UploadedFile) => void | Promise<void>;
   onUploadComplete?: (file: UploadedFile) => void | Promise<void>;
-  onUploadError?: (error: Error, file: File) => void;
+  onUploadError?: (error: Error, file?: File) => void;
   onFilesChange?: (files: Array<UploadedFile>) => void;
   onRemoveFile?: (file: UploadedFile) => void | Promise<void>;
   /** Called whenever the in-progress upload state changes. `true` means at least one upload is still pending/uploading. */
@@ -46,7 +46,7 @@ export interface FileUploadProps {
 
 export interface ModelUploadProps {
   onUploadComplete?: (file: UploadedFile) => void | Promise<void>;
-  onUploadError?: (error: Error, file: File) => void;
+  onUploadError?: (error: Error, file?: File) => void;
   onFileChange?: (file: UploadedFile | null) => void;
   onUploadingChange?: (isUploading: boolean) => void;
   maxFileSizeMB?: number;

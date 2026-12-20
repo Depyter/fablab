@@ -182,7 +182,9 @@ function UserProfileForm({
           body: pendingFile,
         });
         if (!result.ok) throw new Error("Upload failed");
-        const { storageId: sid } = await result.json();
+        const { storageId: sid } = (await result.json()) as {
+          storageId: Id<"_storage">;
+        };
         await trackUpload({
           originalName: pendingFile.name,
           type: pendingFile.type,

@@ -46,7 +46,7 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Deploy Convex preview and build worker
-        run: bunx convex deploy --cmd "bun run build"
+        run: bunx convex deploy --cmd "bun run build:preview"
         env:
           CLOUDFLARE_ENV: ${{ github.ref == 'refs/heads/main' && 'production' || 'preview' }}
           CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_PREVIEW_DEPLOY_KEY }}

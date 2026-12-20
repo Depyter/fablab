@@ -29,7 +29,8 @@
     "convex/**/*.tsx",
     "src/**/*.ts",
     "src/**/*.tsx",
-    "test/**/*.ts"
+    "test/**/*.ts",
+    ".cloudflare/types"
   ],
   "exclude": ["node_modules"]
 }

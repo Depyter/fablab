@@ -34,7 +34,9 @@ export function getRouter() {
     defaultPreloadDelay: 25,
     context: { queryClient, convexQueryClient },
     scrollRestoration: true,
-    defaultErrorComponent: (err) => <p>{err.error.stack}</p>,
+    defaultErrorComponent: (err) => (
+      <p>{err.error instanceof Error ? err.error.stack : String(err.error)}</p>
+    ),
     defaultNotFoundComponent: () => <p>not found</p>,
   });
 

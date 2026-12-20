@@ -62,8 +62,7 @@ export interface CalendarWorkshopSlotCluster {
 }
 
 export type CalendarDayTrackEntry =
-  | CalendarDayBookingEntry
-  | CalendarWorkshopSlotCluster;
+  CalendarDayBookingEntry | CalendarWorkshopSlotCluster;
 
 export type CalendarDayScheduleRow =
   | {

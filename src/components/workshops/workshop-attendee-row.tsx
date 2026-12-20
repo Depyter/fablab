@@ -270,7 +270,11 @@ export function WorkshopAttendeeRow({
         {/* Chat — opens the conversation thread */}
         <Button variant="ghost" size="sm" className="h-7 w-7 p-0" asChild>
           <Link
-            href={`/dashboard/chat/${attendee.roomId}/${attendee.threadId}`}
+            to="/dashboard/chat/$roomId/$threadId"
+            params={{
+              roomId: attendee.roomId ?? "",
+              threadId: attendee.threadId ?? "",
+            }}
           >
             <MessageSquare className="h-3.5 w-3.5" />
           </Link>

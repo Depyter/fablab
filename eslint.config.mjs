@@ -11,6 +11,7 @@ const tanstackJavascriptConfig = tanstackConfig.find(
 export default defineConfig([
   {
     ignores: [
+      ".cloudflare/**",
       ".output/**",
       ".vinxi/**",
       ".wrangler/**",
@@ -39,7 +40,15 @@ export default defineConfig([
   ...convexPlugin.configs.recommended,
   {
     files: ["convex/**/*.{ts,tsx}"],
+    plugins: {
+      "@convex-dev": convexPlugin,
+    },
     rules: {
+      // Legacy convex/ predates these upgrade rules; keep them visible as
+      // warnings. The replacement backend adopts explicit table ids and
+      // the typed env API natively.
+      "@convex-dev/explicit-table-ids": "warn",
+      "@convex-dev/no-process-env": "warn",
       "no-restricted-imports": [
         "error",
         {
@@ -58,6 +67,17 @@ export default defineConfig([
     files: ["convex/helper.ts"],
     rules: {
       "no-restricted-imports": "off",
+    },
+  },
+  {
+    // Vendor-generated Better Auth component schema — indexes mirror the
+    // adapter's query patterns; do not prune here.
+    files: ["convex/betterAuth/schema.ts"],
+    plugins: {
+      "@convex-dev": convexPlugin,
+    },
+    rules: {
+      "@convex-dev/no-duplicate-indexes": "off",
     },
   },
 ]);

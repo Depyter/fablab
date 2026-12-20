@@ -396,7 +396,7 @@ export const BrandButton = React.forwardRef<
 
     if (href) {
       return (
-        <Link href={href} className={classes}>
+        <Link to={href} className={classes}>
           {children}
         </Link>
       );

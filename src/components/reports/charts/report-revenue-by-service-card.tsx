@@ -11,6 +11,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { formatLabCurrency } from "@/lib/lab-time";
 import { ChartContainer, PIE_COLORS, PieTooltip } from "./utils";
 
 interface ReportRevenueByServiceCardProps {
@@ -103,7 +104,7 @@ export function ReportRevenueByServiceCard({
                       {svc.serviceName}
                     </TableCell>
                     <TableCell className="text-right">
-                      {formatCurrency(svc.revenue)}
+                      {formatLabCurrency(svc.revenue)}
                     </TableCell>
                     <TableCell className="text-right text-muted-foreground">
                       {svc.count}

@@ -74,18 +74,19 @@ export function ServiceCard({
       description={description}
       coverFallback={
         <Image
+          layout="fullWidth"
           src={imageSrc}
           alt={imageAlt}
-          fill
           sizes="(max-width: 768px) 100vw, (max-width: 1200px) 50vw, 33vw"
-          className="object-cover"
+          className="absolute inset-0 h-full w-full object-cover"
         />
       }
       badgeText={showBadge ? badgeText : undefined}
       badgeClassName="bg-secondary/10 text-secondary-foreground border-secondary/20"
       action={
         <Link
-          href={`/dashboard/services/${slug}/edit`}
+          to="/dashboard/services/$slug/edit"
+          params={{ slug }}
           className="w-full block"
         >
           <Button

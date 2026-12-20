@@ -235,7 +235,9 @@ export const getProjects = authQuery({
               if (projectType) {
                 return ctx.db
                   .query("projects")
-                  .withIndex("by_type", (q) => q.eq("type", projectType))
+                  .withIndex("by_type_bookingStartTime", (q) =>
+                    q.eq("type", projectType),
+                  )
                   .order("asc");
               }
               return baseQuery.order("asc");
@@ -250,7 +252,9 @@ export const getProjects = authQuery({
               if (projectType) {
                 return ctx.db
                   .query("projects")
-                  .withIndex("by_type", (q) => q.eq("type", projectType))
+                  .withIndex("by_type_bookingStartTime", (q) =>
+                    q.eq("type", projectType),
+                  )
                   .order("desc");
               }
               return baseQuery.order("desc");

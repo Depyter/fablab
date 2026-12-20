@@ -224,8 +224,7 @@ const formComponents = {};
 
 type AppFormValidate<TFormData> = FormValidateOrFn<TFormData> | undefined;
 type AppFormAsyncValidate<TFormData> =
-  | FormAsyncValidateOrFn<TFormData>
-  | undefined;
+  FormAsyncValidateOrFn<TFormData> | undefined;
 
 export type AppFormApi<TFormData> = AppFieldExtendedReactFormApi<
   TFormData,

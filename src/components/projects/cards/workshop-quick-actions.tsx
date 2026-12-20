@@ -115,7 +115,10 @@ export function WorkshopQuickActions({
             className="h-8 gap-1.5 px-3 text-xs font-semibold"
             asChild
           >
-            <Link href={`/dashboard/chat/${roomId}/${threadId}`}>
+            <Link
+              to="/dashboard/chat/$roomId/$threadId"
+              params={{ roomId, threadId }}
+            >
               <MessageSquare className="h-3.5 w-3.5" />
               Message
             </Link>

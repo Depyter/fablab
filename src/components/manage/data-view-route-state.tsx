@@ -2,12 +2,7 @@ import * as React from "react";
 import type { ViewMode } from "@/components/manage/data-view";
 
 export type DataViewSection =
-  | "projects"
-  | "calendar"
-  | "services"
-  | "inventory"
-  | "users"
-  | "reports";
+  "projects" | "calendar" | "services" | "inventory" | "users" | "reports";
 
 type SearchParamsLike = URLSearchParams | ReadonlyURLSearchParams;
 

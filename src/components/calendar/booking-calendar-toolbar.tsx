@@ -80,7 +80,7 @@ export function CalendarNavigation({
             timeZone={LAB_TIME_ZONE}
             selected={date}
             onSelect={onSelectDate}
-            initialFocus
+            autoFocus
           />
         </PopoverContent>
       </Popover>

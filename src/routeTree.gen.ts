@@ -9,47 +9,47 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './app/__root'
-import { Route as PublicRouteRouteImport } from './app/_public/route'
 import { Route as PrivateRouteRouteImport } from './app/_private/route'
-import { Route as PublicIndexRouteImport } from './app/_public/index'
-import { Route as PublicSignupRouteImport } from './app/_public/signup'
-import { Route as PublicLoginRouteImport } from './app/_public/login'
+import { Route as PublicRouteRouteImport } from './app/_public/route'
 import { Route as PrivateDashboardRouteRouteImport } from './app/_private/dashboard/route'
-import { Route as PublicServicesIndexRouteImport } from './app/_public/services/index'
-import { Route as ApiAuthSplatRouteImport } from './app/api/auth/$'
-import { Route as PublicServicesSlugRouteImport } from './app/_public/services/$slug'
-import { Route as PrivateDashboardChatRouteRouteImport } from './app/_private/dashboard/chat/route'
+import { Route as PublicIndexRouteImport } from './app/_public/index'
+import { Route as PublicLoginRouteImport } from './app/_public/login'
+import { Route as PublicSignupRouteImport } from './app/_public/signup'
 import { Route as PrivateDashboardDataViewRouteRouteImport } from './app/_private/dashboard/_data-view/route'
-import { Route as PrivateDashboardChatIndexRouteImport } from './app/_private/dashboard/chat/index'
-import { Route as PrivateDashboardDataViewWorkshopsRouteImport } from './app/_private/dashboard/_data-view/workshops'
-import { Route as PrivateDashboardDataViewProjectsRouteImport } from './app/_private/dashboard/_data-view/projects'
-import { Route as PrivateDashboardDataViewCalendarRouteImport } from './app/_private/dashboard/_data-view/calendar'
+import { Route as PrivateDashboardChatRouteRouteImport } from './app/_private/dashboard/chat/route'
+import { Route as PublicServicesIndexRouteImport } from './app/_public/services/index'
+import { Route as PublicServicesSlugRouteImport } from './app/_public/services/$slug'
+import { Route as ApiAuthSplatRouteImport } from './app/api/auth/$'
 import { Route as PrivateDashboardDataViewStaffRouteRouteImport } from './app/_private/dashboard/_data-view/_staff/route'
-import { Route as PrivateDashboardChatRoomIdThreadIdRouteImport } from './app/_private/dashboard/chat/$roomId.$threadId'
-import { Route as PrivateDashboardDataViewStaffReportsRouteImport } from './app/_private/dashboard/_data-view/_staff/reports'
+import { Route as PrivateDashboardDataViewCalendarRouteImport } from './app/_private/dashboard/_data-view/calendar'
+import { Route as PrivateDashboardDataViewProjectsRouteImport } from './app/_private/dashboard/_data-view/projects'
+import { Route as PrivateDashboardDataViewWorkshopsRouteImport } from './app/_private/dashboard/_data-view/workshops'
+import { Route as PrivateDashboardChatIndexRouteImport } from './app/_private/dashboard/chat/index'
 import { Route as PrivateDashboardDataViewStaffInventoryRouteImport } from './app/_private/dashboard/_data-view/_staff/inventory'
+import { Route as PrivateDashboardDataViewStaffReportsRouteImport } from './app/_private/dashboard/_data-view/_staff/reports'
+import { Route as PrivateDashboardChatRoomIdThreadIdRouteImport } from './app/_private/dashboard/chat/$roomId.$threadId'
 import { Route as PrivateDashboardDataViewStaffServicesIndexRouteImport } from './app/_private/dashboard/_data-view/_staff/services/index'
-import { Route as PrivateDashboardDataViewStaffWorkshopsAddRouteImport } from './app/_private/dashboard/_data-view/_staff/workshops/add'
 import { Route as PrivateDashboardDataViewStaffServicesAddRouteImport } from './app/_private/dashboard/_data-view/_staff/services/add'
-import { Route as PrivateDashboardDataViewStaffWorkshopsSlugEditRouteImport } from './app/_private/dashboard/_data-view/_staff/workshops/$slug.edit'
+import { Route as PrivateDashboardDataViewStaffWorkshopsAddRouteImport } from './app/_private/dashboard/_data-view/_staff/workshops/add'
 import { Route as PrivateDashboardDataViewStaffServicesSlugEditRouteImport } from './app/_private/dashboard/_data-view/_staff/services/$slug.edit'
+import { Route as PrivateDashboardDataViewStaffWorkshopsSlugEditRouteImport } from './app/_private/dashboard/_data-view/_staff/workshops/$slug.edit'
 
-const PublicRouteRoute = PublicRouteRouteImport.update({
-  id: '/_public',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const PrivateRouteRoute = PrivateRouteRouteImport.update({
   id: '/_private',
   getParentRoute: () => rootRouteImport,
 } as any)
+const PublicRouteRoute = PublicRouteRouteImport.update({
+  id: '/_public',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const PrivateDashboardRouteRoute = PrivateDashboardRouteRouteImport.update({
+  id: '/dashboard',
+  path: '/dashboard',
+  getParentRoute: () => PrivateRouteRoute,
+} as any)
 const PublicIndexRoute = PublicIndexRouteImport.update({
   id: '/',
   path: '/',
-  getParentRoute: () => PublicRouteRoute,
-} as any)
-const PublicSignupRoute = PublicSignupRouteImport.update({
-  id: '/signup',
-  path: '/signup',
   getParentRoute: () => PublicRouteRoute,
 } as any)
 const PublicLoginRoute = PublicLoginRouteImport.update({
@@ -57,14 +57,30 @@ const PublicLoginRoute = PublicLoginRouteImport.update({
   path: '/login',
   getParentRoute: () => PublicRouteRoute,
 } as any)
-const PrivateDashboardRouteRoute = PrivateDashboardRouteRouteImport.update({
-  id: '/dashboard',
-  path: '/dashboard',
-  getParentRoute: () => PrivateRouteRoute,
+const PublicSignupRoute = PublicSignupRouteImport.update({
+  id: '/signup',
+  path: '/signup',
+  getParentRoute: () => PublicRouteRoute,
 } as any)
+const PrivateDashboardDataViewRouteRoute =
+  PrivateDashboardDataViewRouteRouteImport.update({
+    id: '/_data-view',
+    getParentRoute: () => PrivateDashboardRouteRoute,
+  } as any)
+const PrivateDashboardChatRouteRoute =
+  PrivateDashboardChatRouteRouteImport.update({
+    id: '/chat',
+    path: '/chat',
+    getParentRoute: () => PrivateDashboardRouteRoute,
+  } as any)
 const PublicServicesIndexRoute = PublicServicesIndexRouteImport.update({
   id: '/services/',
   path: '/services/',
+  getParentRoute: () => PublicRouteRoute,
+} as any)
+const PublicServicesSlugRoute = PublicServicesSlugRouteImport.update({
+  id: '/services/$slug',
+  path: '/services/$slug',
   getParentRoute: () => PublicRouteRoute,
 } as any)
 const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
@@ -72,38 +88,9 @@ const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
   path: '/api/auth/$',
   getParentRoute: () => rootRouteImport,
 } as any)
-const PublicServicesSlugRoute = PublicServicesSlugRouteImport.update({
-  id: '/services/$slug',
-  path: '/services/$slug',
-  getParentRoute: () => PublicRouteRoute,
-} as any)
-const PrivateDashboardChatRouteRoute =
-  PrivateDashboardChatRouteRouteImport.update({
-    id: '/chat',
-    path: '/chat',
-    getParentRoute: () => PrivateDashboardRouteRoute,
-  } as any)
-const PrivateDashboardDataViewRouteRoute =
-  PrivateDashboardDataViewRouteRouteImport.update({
-    id: '/_data-view',
-    getParentRoute: () => PrivateDashboardRouteRoute,
-  } as any)
-const PrivateDashboardChatIndexRoute =
-  PrivateDashboardChatIndexRouteImport.update({
-    id: '/',
-    path: '/',
-    getParentRoute: () => PrivateDashboardChatRouteRoute,
-  } as any)
-const PrivateDashboardDataViewWorkshopsRoute =
-  PrivateDashboardDataViewWorkshopsRouteImport.update({
-    id: '/workshops',
-    path: '/workshops',
-    getParentRoute: () => PrivateDashboardDataViewRouteRoute,
-  } as any)
-const PrivateDashboardDataViewProjectsRoute =
-  PrivateDashboardDataViewProjectsRouteImport.update({
-    id: '/projects',
-    path: '/projects',
+const PrivateDashboardDataViewStaffRouteRoute =
+  PrivateDashboardDataViewStaffRouteRouteImport.update({
+    id: '/_staff',
     getParentRoute: () => PrivateDashboardDataViewRouteRoute,
   } as any)
 const PrivateDashboardDataViewCalendarRoute =
@@ -112,22 +99,23 @@ const PrivateDashboardDataViewCalendarRoute =
     path: '/calendar',
     getParentRoute: () => PrivateDashboardDataViewRouteRoute,
   } as any)
-const PrivateDashboardDataViewStaffRouteRoute =
-  PrivateDashboardDataViewStaffRouteRouteImport.update({
-    id: '/_staff',
+const PrivateDashboardDataViewProjectsRoute =
+  PrivateDashboardDataViewProjectsRouteImport.update({
+    id: '/projects',
+    path: '/projects',
     getParentRoute: () => PrivateDashboardDataViewRouteRoute,
   } as any)
-const PrivateDashboardChatRoomIdThreadIdRoute =
-  PrivateDashboardChatRoomIdThreadIdRouteImport.update({
-    id: '/$roomId/$threadId',
-    path: '/$roomId/$threadId',
-    getParentRoute: () => PrivateDashboardChatRouteRoute,
+const PrivateDashboardDataViewWorkshopsRoute =
+  PrivateDashboardDataViewWorkshopsRouteImport.update({
+    id: '/workshops',
+    path: '/workshops',
+    getParentRoute: () => PrivateDashboardDataViewRouteRoute,
   } as any)
-const PrivateDashboardDataViewStaffReportsRoute =
-  PrivateDashboardDataViewStaffReportsRouteImport.update({
-    id: '/reports',
-    path: '/reports',
-    getParentRoute: () => PrivateDashboardDataViewStaffRouteRoute,
+const PrivateDashboardChatIndexRoute =
+  PrivateDashboardChatIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => PrivateDashboardChatRouteRoute,
   } as any)
 const PrivateDashboardDataViewStaffInventoryRoute =
   PrivateDashboardDataViewStaffInventoryRouteImport.update({
@@ -135,16 +123,22 @@ const PrivateDashboardDataViewStaffInventoryRoute =
     path: '/inventory',
     getParentRoute: () => PrivateDashboardDataViewStaffRouteRoute,
   } as any)
+const PrivateDashboardDataViewStaffReportsRoute =
+  PrivateDashboardDataViewStaffReportsRouteImport.update({
+    id: '/reports',
+    path: '/reports',
+    getParentRoute: () => PrivateDashboardDataViewStaffRouteRoute,
+  } as any)
+const PrivateDashboardChatRoomIdThreadIdRoute =
+  PrivateDashboardChatRoomIdThreadIdRouteImport.update({
+    id: '/$roomId/$threadId',
+    path: '/$roomId/$threadId',
+    getParentRoute: () => PrivateDashboardChatRouteRoute,
+  } as any)
 const PrivateDashboardDataViewStaffServicesIndexRoute =
   PrivateDashboardDataViewStaffServicesIndexRouteImport.update({
     id: '/services/',
     path: '/services/',
-    getParentRoute: () => PrivateDashboardDataViewStaffRouteRoute,
-  } as any)
-const PrivateDashboardDataViewStaffWorkshopsAddRoute =
-  PrivateDashboardDataViewStaffWorkshopsAddRouteImport.update({
-    id: '/workshops/add',
-    path: '/workshops/add',
     getParentRoute: () => PrivateDashboardDataViewStaffRouteRoute,
   } as any)
 const PrivateDashboardDataViewStaffServicesAddRoute =
@@ -153,16 +147,22 @@ const PrivateDashboardDataViewStaffServicesAddRoute =
     path: '/services/add',
     getParentRoute: () => PrivateDashboardDataViewStaffRouteRoute,
   } as any)
-const PrivateDashboardDataViewStaffWorkshopsSlugEditRoute =
-  PrivateDashboardDataViewStaffWorkshopsSlugEditRouteImport.update({
-    id: '/workshops/$slug/edit',
-    path: '/workshops/$slug/edit',
+const PrivateDashboardDataViewStaffWorkshopsAddRoute =
+  PrivateDashboardDataViewStaffWorkshopsAddRouteImport.update({
+    id: '/workshops/add',
+    path: '/workshops/add',
     getParentRoute: () => PrivateDashboardDataViewStaffRouteRoute,
   } as any)
 const PrivateDashboardDataViewStaffServicesSlugEditRoute =
   PrivateDashboardDataViewStaffServicesSlugEditRouteImport.update({
     id: '/services/$slug/edit',
     path: '/services/$slug/edit',
+    getParentRoute: () => PrivateDashboardDataViewStaffRouteRoute,
+  } as any)
+const PrivateDashboardDataViewStaffWorkshopsSlugEditRoute =
+  PrivateDashboardDataViewStaffWorkshopsSlugEditRouteImport.update({
+    id: '/workshops/$slug/edit',
+    path: '/workshops/$slug/edit',
     getParentRoute: () => PrivateDashboardDataViewStaffRouteRoute,
   } as any)
 
@@ -316,13 +316,6 @@ export interface RootRouteChildren {
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
-    '/_public': {
-      id: '/_public'
-      path: ''
-      fullPath: '/'
-      preLoaderRoute: typeof PublicRouteRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/_private': {
       id: '/_private'
       path: ''
@@ -330,18 +323,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof PrivateRouteRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/_public': {
+      id: '/_public'
+      path: ''
+      fullPath: '/'
+      preLoaderRoute: typeof PublicRouteRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/_private/dashboard': {
+      id: '/_private/dashboard'
+      path: '/dashboard'
+      fullPath: '/dashboard'
+      preLoaderRoute: typeof PrivateDashboardRouteRouteImport
+      parentRoute: typeof PrivateRouteRoute
+    }
     '/_public/': {
       id: '/_public/'
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof PublicIndexRouteImport
-      parentRoute: typeof PublicRouteRoute
-    }
-    '/_public/signup': {
-      id: '/_public/signup'
-      path: '/signup'
-      fullPath: '/signup'
-      preLoaderRoute: typeof PublicSignupRouteImport
       parentRoute: typeof PublicRouteRoute
     }
     '/_public/login': {
@@ -351,18 +351,39 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof PublicLoginRouteImport
       parentRoute: typeof PublicRouteRoute
     }
-    '/_private/dashboard': {
-      id: '/_private/dashboard'
-      path: '/dashboard'
+    '/_public/signup': {
+      id: '/_public/signup'
+      path: '/signup'
+      fullPath: '/signup'
+      preLoaderRoute: typeof PublicSignupRouteImport
+      parentRoute: typeof PublicRouteRoute
+    }
+    '/_private/dashboard/_data-view': {
+      id: '/_private/dashboard/_data-view'
+      path: ''
       fullPath: '/dashboard'
-      preLoaderRoute: typeof PrivateDashboardRouteRouteImport
-      parentRoute: typeof PrivateRouteRoute
+      preLoaderRoute: typeof PrivateDashboardDataViewRouteRouteImport
+      parentRoute: typeof PrivateDashboardRouteRoute
+    }
+    '/_private/dashboard/chat': {
+      id: '/_private/dashboard/chat'
+      path: '/chat'
+      fullPath: '/dashboard/chat'
+      preLoaderRoute: typeof PrivateDashboardChatRouteRouteImport
+      parentRoute: typeof PrivateDashboardRouteRoute
     }
     '/_public/services/': {
       id: '/_public/services/'
       path: '/services'
       fullPath: '/services/'
       preLoaderRoute: typeof PublicServicesIndexRouteImport
+      parentRoute: typeof PublicRouteRoute
+    }
+    '/_public/services/$slug': {
+      id: '/_public/services/$slug'
+      path: '/services/$slug'
+      fullPath: '/services/$slug'
+      preLoaderRoute: typeof PublicServicesSlugRouteImport
       parentRoute: typeof PublicRouteRoute
     }
     '/api/auth/$': {
@@ -372,46 +393,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiAuthSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/_public/services/$slug': {
-      id: '/_public/services/$slug'
-      path: '/services/$slug'
-      fullPath: '/services/$slug'
-      preLoaderRoute: typeof PublicServicesSlugRouteImport
-      parentRoute: typeof PublicRouteRoute
-    }
-    '/_private/dashboard/chat': {
-      id: '/_private/dashboard/chat'
-      path: '/chat'
-      fullPath: '/dashboard/chat'
-      preLoaderRoute: typeof PrivateDashboardChatRouteRouteImport
-      parentRoute: typeof PrivateDashboardRouteRoute
-    }
-    '/_private/dashboard/_data-view': {
-      id: '/_private/dashboard/_data-view'
+    '/_private/dashboard/_data-view/_staff': {
+      id: '/_private/dashboard/_data-view/_staff'
       path: ''
       fullPath: '/dashboard'
-      preLoaderRoute: typeof PrivateDashboardDataViewRouteRouteImport
-      parentRoute: typeof PrivateDashboardRouteRoute
-    }
-    '/_private/dashboard/chat/': {
-      id: '/_private/dashboard/chat/'
-      path: '/'
-      fullPath: '/dashboard/chat/'
-      preLoaderRoute: typeof PrivateDashboardChatIndexRouteImport
-      parentRoute: typeof PrivateDashboardChatRouteRoute
-    }
-    '/_private/dashboard/_data-view/workshops': {
-      id: '/_private/dashboard/_data-view/workshops'
-      path: '/workshops'
-      fullPath: '/dashboard/workshops'
-      preLoaderRoute: typeof PrivateDashboardDataViewWorkshopsRouteImport
-      parentRoute: typeof PrivateDashboardDataViewRouteRoute
-    }
-    '/_private/dashboard/_data-view/projects': {
-      id: '/_private/dashboard/_data-view/projects'
-      path: '/projects'
-      fullPath: '/dashboard/projects'
-      preLoaderRoute: typeof PrivateDashboardDataViewProjectsRouteImport
+      preLoaderRoute: typeof PrivateDashboardDataViewStaffRouteRouteImport
       parentRoute: typeof PrivateDashboardDataViewRouteRoute
     }
     '/_private/dashboard/_data-view/calendar': {
@@ -421,26 +407,26 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof PrivateDashboardDataViewCalendarRouteImport
       parentRoute: typeof PrivateDashboardDataViewRouteRoute
     }
-    '/_private/dashboard/_data-view/_staff': {
-      id: '/_private/dashboard/_data-view/_staff'
-      path: ''
-      fullPath: '/dashboard'
-      preLoaderRoute: typeof PrivateDashboardDataViewStaffRouteRouteImport
+    '/_private/dashboard/_data-view/projects': {
+      id: '/_private/dashboard/_data-view/projects'
+      path: '/projects'
+      fullPath: '/dashboard/projects'
+      preLoaderRoute: typeof PrivateDashboardDataViewProjectsRouteImport
       parentRoute: typeof PrivateDashboardDataViewRouteRoute
     }
-    '/_private/dashboard/chat/$roomId/$threadId': {
-      id: '/_private/dashboard/chat/$roomId/$threadId'
-      path: '/$roomId/$threadId'
-      fullPath: '/dashboard/chat/$roomId/$threadId'
-      preLoaderRoute: typeof PrivateDashboardChatRoomIdThreadIdRouteImport
-      parentRoute: typeof PrivateDashboardChatRouteRoute
+    '/_private/dashboard/_data-view/workshops': {
+      id: '/_private/dashboard/_data-view/workshops'
+      path: '/workshops'
+      fullPath: '/dashboard/workshops'
+      preLoaderRoute: typeof PrivateDashboardDataViewWorkshopsRouteImport
+      parentRoute: typeof PrivateDashboardDataViewRouteRoute
     }
-    '/_private/dashboard/_data-view/_staff/reports': {
-      id: '/_private/dashboard/_data-view/_staff/reports'
-      path: '/reports'
-      fullPath: '/dashboard/reports'
-      preLoaderRoute: typeof PrivateDashboardDataViewStaffReportsRouteImport
-      parentRoute: typeof PrivateDashboardDataViewStaffRouteRoute
+    '/_private/dashboard/chat/': {
+      id: '/_private/dashboard/chat/'
+      path: '/'
+      fullPath: '/dashboard/chat/'
+      preLoaderRoute: typeof PrivateDashboardChatIndexRouteImport
+      parentRoute: typeof PrivateDashboardChatRouteRoute
     }
     '/_private/dashboard/_data-view/_staff/inventory': {
       id: '/_private/dashboard/_data-view/_staff/inventory'
@@ -449,18 +435,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof PrivateDashboardDataViewStaffInventoryRouteImport
       parentRoute: typeof PrivateDashboardDataViewStaffRouteRoute
     }
+    '/_private/dashboard/_data-view/_staff/reports': {
+      id: '/_private/dashboard/_data-view/_staff/reports'
+      path: '/reports'
+      fullPath: '/dashboard/reports'
+      preLoaderRoute: typeof PrivateDashboardDataViewStaffReportsRouteImport
+      parentRoute: typeof PrivateDashboardDataViewStaffRouteRoute
+    }
+    '/_private/dashboard/chat/$roomId/$threadId': {
+      id: '/_private/dashboard/chat/$roomId/$threadId'
+      path: '/$roomId/$threadId'
+      fullPath: '/dashboard/chat/$roomId/$threadId'
+      preLoaderRoute: typeof PrivateDashboardChatRoomIdThreadIdRouteImport
+      parentRoute: typeof PrivateDashboardChatRouteRoute
+    }
     '/_private/dashboard/_data-view/_staff/services/': {
       id: '/_private/dashboard/_data-view/_staff/services/'
       path: '/services'
       fullPath: '/dashboard/services/'
       preLoaderRoute: typeof PrivateDashboardDataViewStaffServicesIndexRouteImport
-      parentRoute: typeof PrivateDashboardDataViewStaffRouteRoute
-    }
-    '/_private/dashboard/_data-view/_staff/workshops/add': {
-      id: '/_private/dashboard/_data-view/_staff/workshops/add'
-      path: '/workshops/add'
-      fullPath: '/dashboard/workshops/add'
-      preLoaderRoute: typeof PrivateDashboardDataViewStaffWorkshopsAddRouteImport
       parentRoute: typeof PrivateDashboardDataViewStaffRouteRoute
     }
     '/_private/dashboard/_data-view/_staff/services/add': {
@@ -470,11 +463,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof PrivateDashboardDataViewStaffServicesAddRouteImport
       parentRoute: typeof PrivateDashboardDataViewStaffRouteRoute
     }
-    '/_private/dashboard/_data-view/_staff/workshops/$slug/edit': {
-      id: '/_private/dashboard/_data-view/_staff/workshops/$slug/edit'
-      path: '/workshops/$slug/edit'
-      fullPath: '/dashboard/workshops/$slug/edit'
-      preLoaderRoute: typeof PrivateDashboardDataViewStaffWorkshopsSlugEditRouteImport
+    '/_private/dashboard/_data-view/_staff/workshops/add': {
+      id: '/_private/dashboard/_data-view/_staff/workshops/add'
+      path: '/workshops/add'
+      fullPath: '/dashboard/workshops/add'
+      preLoaderRoute: typeof PrivateDashboardDataViewStaffWorkshopsAddRouteImport
       parentRoute: typeof PrivateDashboardDataViewStaffRouteRoute
     }
     '/_private/dashboard/_data-view/_staff/services/$slug/edit': {
@@ -482,6 +475,13 @@ declare module '@tanstack/react-router' {
       path: '/services/$slug/edit'
       fullPath: '/dashboard/services/$slug/edit'
       preLoaderRoute: typeof PrivateDashboardDataViewStaffServicesSlugEditRouteImport
+      parentRoute: typeof PrivateDashboardDataViewStaffRouteRoute
+    }
+    '/_private/dashboard/_data-view/_staff/workshops/$slug/edit': {
+      id: '/_private/dashboard/_data-view/_staff/workshops/$slug/edit'
+      path: '/workshops/$slug/edit'
+      fullPath: '/dashboard/workshops/$slug/edit'
+      preLoaderRoute: typeof PrivateDashboardDataViewStaffWorkshopsSlugEditRouteImport
       parentRoute: typeof PrivateDashboardDataViewStaffRouteRoute
     }
   }

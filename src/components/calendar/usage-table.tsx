@@ -571,7 +571,7 @@ export function UsageTable({
                           >
                             {row.machine.href ? (
                               <Link
-                                href={row.machine.href}
+                                to={row.machine.href}
                                 className="truncate underline-offset-4 hover:underline"
                               >
                                 {row.machine.name}
