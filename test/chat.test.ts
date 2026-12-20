@@ -45,7 +45,9 @@ describe("Room membership authorization", () => {
       return service!._id;
     });
 
-    const bookingDay = Date.UTC(2026, 6, 1);
+    // Dynamic future date — hardcoded dates become time bombs once they pass.
+    const bookingDay =
+      Math.floor((Date.now() + 7 * 86_400_000) / 86_400_000) * 86_400_000;
     const { roomId } = await tClient.mutation(
       api.projects.mutate.createProject,
       {

@@ -1,0 +1,41 @@
+name: Verify Kernel
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Kernel tests and property checks
+        run: bun run verify:kernel
+
+      - name: Z3 specification proofs
+        run: bun run verify:z3
+
+      - name: Install Dafny
+        run: |
+          mkdir -p dafny-bin
+          curl -sL -o dafny.zip https://github.com/dafny-lang/dafny/releases/download/v4.11.0/dafny-4.11.0-x64-ubuntu-22.04.zip
+          unzip -q dafny.zip -d dafny-bin
+          echo "$PWD/dafny-bin/dafny" >> "$GITHUB_PATH"
+
+      - name: LemmaScript proofs (TS -> Dafny)
+        run: bun run verify:lemma

@@ -2430,7 +2430,7 @@ describe("Project and Chat functionality", () => {
     });
 
     test("createUsage appends a usage with independent pricing and preserves the project schedule", async () => {
-      const { tAera, tHarley, projectId } = await setupProject();
+      const { t, tAera, tHarley, projectId } = await setupProject();
       const initialDetails = await tHarley.query(
         api.projects.query.getProject,
         {
@@ -2491,6 +2491,7 @@ describe("Project and Chat functionality", () => {
         },
       });
       expect(list.page[0].usageCount).toBe(2);
+      await flushScheduledFunctions(t);
     });
 
     test("updateUsage targets only the selected usage resource", async () => {
@@ -2546,6 +2547,7 @@ describe("Project and Chat functionality", () => {
           description: "Secondary printer",
         },
       });
+      await flushScheduledFunctions(t);
     });
 
     test("resource usage updates reject moving onto an occupied resource timeline", async () => {

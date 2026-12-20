@@ -687,7 +687,9 @@ describe("Service mutations and queries", () => {
 
       const serviceId = await getFirstServiceId(t);
 
-      const bookingDay = Date.UTC(2026, 5, 25);
+      // Dynamic future date — hardcoded dates become time bombs once they pass.
+      const bookingDay =
+        Math.floor((Date.now() + 7 * 86_400_000) / 86_400_000) * 86_400_000;
       const bookingStart = bookingDay + 10 * HOUR_MS;
       const bookingEnd = bookingStart + 2 * HOUR_MS;
 
@@ -814,7 +816,9 @@ describe("Service mutations and queries", () => {
           ._id;
       });
 
-      const bookingDay = Date.UTC(2026, 6, 1);
+      // Dynamic future date — hardcoded dates become time bombs once they pass.
+      const bookingDay =
+        Math.floor((Date.now() + 7 * 86_400_000) / 86_400_000) * 86_400_000;
       const bookingStart = bookingDay + 10 * HOUR_MS;
       const bookingEnd = bookingStart + 1 * HOUR_MS;
 

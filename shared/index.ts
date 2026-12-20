@@ -1,0 +1,17 @@
+// Generic kernel — imported by both the frontend (src/) and the Convex
+// backend (convex/). No React, no Convex APIs, no I/O, no clocks:
+// every function takes plain data in and returns plain data out.
+// Deployment-specific presets live under shared/presets/<name>/ and are
+// NOT exported here.
+
+export * from "./availability";
+export * from "./forms";
+export * from "./ledger";
+export * from "./media";
+export * from "./money";
+export * from "./notifications";
+export * from "./platformConfig";
+export * from "./pricingEngine";
+export * from "./schedule";
+export * from "./workflowEngine";
+export * from "./zonedTime";
