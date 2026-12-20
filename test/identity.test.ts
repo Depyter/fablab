@@ -1,7 +1,15 @@
+import { createFunctionHandle } from "convex/server";
+import { convexTest } from "convex-test";
 import { describe, expect, test } from "vitest";
-import { api, internal } from "../convex/_generated/api";
+import { api, components, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
+import betterAuthSchema from "../convex/betterAuth/schema";
+import schema from "../convex/schema";
 import { flushScheduledFunctions, setupUsers } from "./helper";
+
+const betterAuthModules = import.meta.glob(
+  "../convex/betterAuth/**/*.{ts,tsx}",
+);
 
 async function profileIdBySubject(
   t: Awaited<ReturnType<typeof setupUsers>>["t"],
@@ -16,6 +24,123 @@ async function profileIdBySubject(
   });
   if (!id) throw new Error(`no profile for subject ${subject}`);
   return id;
+}
+
+type TestConvex = Awaited<ReturnType<typeof setupUsers>>["t"];
+
+async function createBetterAuthUser(
+  t: TestConvex,
+  data: {
+    name: string;
+    email: string;
+    emailVerified?: boolean;
+    role?: string;
+  },
+): Promise<string> {
+  return await t.run(async (ctx) => {
+    const user = await ctx.runMutation(components.betterAuth.adapter.create, {
+      input: {
+        model: "user",
+        data: {
+          name: data.name,
+          email: data.email,
+          emailVerified: data.emailVerified ?? true,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          ...(data.role ? { role: data.role } : {}),
+        },
+      },
+    });
+    return (user as { _id: string })._id;
+  });
+}
+
+async function getBetterAuthUser(t: TestConvex, id: string) {
+  return await t.run(async (ctx) => {
+    const user = await ctx.runQuery(components.betterAuth.adapter.findOne, {
+      model: "user",
+      where: [{ field: "_id", value: id }],
+    });
+    return user as {
+      _id: string;
+      name?: string;
+      role?: string | null;
+      banned?: boolean | null;
+      banReason?: string | null;
+      banExpires?: number | null;
+    } | null;
+  });
+}
+
+async function updateBetterAuthUser(
+  t: TestConvex,
+  id: string,
+  update: Record<string, unknown>,
+) {
+  await t.run(async (ctx) => {
+    await ctx.runMutation(components.betterAuth.adapter.updateOne, {
+      input: {
+        model: "user",
+        where: [{ field: "_id", value: id }],
+        update,
+      },
+    });
+  });
+}
+
+async function createBetterAuthSession(
+  t: TestConvex,
+  userId: string,
+  token: string,
+) {
+  await t.run(async (ctx) => {
+    await ctx.runMutation(components.betterAuth.adapter.create, {
+      input: {
+        model: "session",
+        data: {
+          userId,
+          token,
+          expiresAt: Date.now() + 3600_000,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+      },
+    });
+  });
+}
+
+async function countBetterAuthSessions(
+  t: TestConvex,
+  userId: string,
+): Promise<number> {
+  return await t.run(async (ctx) => {
+    const result = await ctx.runQuery(components.betterAuth.adapter.findMany, {
+      model: "session",
+      where: [{ field: "userId", value: userId }],
+      paginationOpts: { cursor: null, numItems: 100 },
+    });
+    return (result as { page: unknown[] }).page.length;
+  });
+}
+
+async function insertProfileForSubject(
+  t: TestConvex,
+  data: {
+    userId: string;
+    name: string;
+    email: string;
+    privileges?: Array<"platform.admin" | "org.create">;
+  },
+): Promise<Id<"userProfile">> {
+  return await t.run(async (ctx) =>
+    ctx.db.insert("userProfile", {
+      userId: data.userId,
+      name: data.name,
+      email: data.email,
+      privileges: data.privileges ?? [],
+      accountStatus: "active",
+    }),
+  );
 }
 
 describe("Phase 1 identity: organizations, memberships, suspension", () => {
@@ -305,5 +430,908 @@ describe("Phase 1 identity: organizations, memberships, suspension", () => {
         organizationId,
       }),
     ).rejects.toThrow(/archived/);
+  });
+
+  test("archive expires pending invitations in the same mutation", async () => {
+    const { t, tMaker } = await setupUsers();
+    const { organizationId } = await tMaker.mutation(
+      api.identity.organizations.createOrganization,
+      { name: "Archive Invites Lab" },
+    );
+    const { invitationId } = await tMaker.mutation(
+      api.identity.memberships.inviteMember,
+      {
+        organizationId,
+        email: "pending@example.com",
+        role: "member",
+      },
+    );
+    await tMaker.mutation(api.identity.organizations.archiveOrganization, {
+      organizationId,
+    });
+    const invitation = await t.run((ctx) =>
+      ctx.db.get("invitations", invitationId),
+    );
+    expect(invitation?.status).toBe("expired");
+  });
+});
+
+describe("Phase 1 review regressions", () => {
+  test("ban/unban mirrors via adapter, revokes sessions, and auth updates never clear suspension", async () => {
+    const { t, tAera, makerId } = await setupUsers();
+    const baId = await createBetterAuthUser(t, {
+      name: "Ban Target",
+      email: "ban-target@example.com",
+    });
+    const targetId = await insertProfileForSubject(t, {
+      userId: baId,
+      name: "Ban Target",
+      email: "ban-target@example.com",
+    });
+    await createBetterAuthSession(t, baId, "session-1");
+    await createBetterAuthSession(t, baId, "session-2");
+    expect(await countBetterAuthSessions(t, baId)).toBe(2);
+
+    await tAera.mutation(api.identity.profiles.requestBanUser, {
+      profileId: targetId,
+      reason: "spam",
+      expiresInSeconds: 3600,
+    });
+    const bannedProfile = await t.run((ctx) =>
+      ctx.db.get("userProfile", targetId),
+    );
+    expect(bannedProfile?.accountStatus).toBe("suspended");
+    expect(bannedProfile?.banReason).toBe("spam");
+    expect(bannedProfile?.banExpiresAt).toBeGreaterThan(Date.now());
+    const bannedAuthUser = await getBetterAuthUser(t, baId);
+    expect(bannedAuthUser?.banned).toBe(true);
+    expect(bannedAuthUser?.banReason).toBe("spam");
+    expect(bannedAuthUser?.banExpires).toBe(bannedProfile?.banExpiresAt);
+    expect(await countBetterAuthSessions(t, baId)).toBe(0);
+
+    // Permanent re-ban clears the earlier expiry in both stores.
+    await tAera.mutation(api.identity.profiles.requestBanUser, {
+      profileId: targetId,
+      reason: "permanent",
+    });
+    const permanentProfile = await t.run((ctx) =>
+      ctx.db.get("userProfile", targetId),
+    );
+    expect(permanentProfile?.banExpiresAt).toBeUndefined();
+    const permanentAuthUser = await getBetterAuthUser(t, baId);
+    expect(permanentAuthUser?.banExpires).toBeNull();
+    expect(permanentAuthUser?.banReason).toBe("permanent");
+
+    await tAera.mutation(api.identity.profiles.requestUnbanUser, {
+      profileId: targetId,
+    });
+    const restoredProfile = await t.run((ctx) =>
+      ctx.db.get("userProfile", targetId),
+    );
+    expect(restoredProfile?.accountStatus).toBe("active");
+    const restoredAuthUser = await getBetterAuthUser(t, baId);
+    expect(restoredAuthUser?.banned).toBe(false);
+    expect(restoredAuthUser?.banReason).toBeNull();
+    expect(restoredAuthUser?.banExpires).toBeNull();
+
+    // Second unban is a no-op (no extra audit row).
+    const unbanAuditsBefore = await t.run(async (ctx) => {
+      const rows = await ctx.db
+        .query("auditEvents")
+        .withIndex("by_actor")
+        .collect();
+      return rows.filter(
+        (r) => r.action === "profile.unban" && r.targetId === targetId,
+      ).length;
+    });
+    await tAera.mutation(api.identity.profiles.requestUnbanUser, {
+      profileId: targetId,
+    });
+    const unbanAuditsAfter = await t.run(async (ctx) => {
+      const rows = await ctx.db
+        .query("auditEvents")
+        .withIndex("by_actor")
+        .collect();
+      return rows.filter(
+        (r) => r.action === "profile.unban" && r.targetId === targetId,
+      ).length;
+    });
+    expect(unbanAuditsAfter).toBe(unbanAuditsBefore);
+
+    // Invalid expiry values are rejected.
+    await expect(
+      tAera.mutation(api.identity.profiles.requestBanUser, {
+        profileId: makerId,
+        expiresInSeconds: 0,
+      }),
+    ).rejects.toThrow(/positive integer/);
+    await expect(
+      tAera.mutation(api.identity.profiles.requestBanUser, {
+        profileId: makerId,
+        expiresInSeconds: -5,
+      }),
+    ).rejects.toThrow(/positive integer/);
+    await expect(
+      tAera.mutation(api.identity.profiles.requestBanUser, {
+        profileId: makerId,
+        expiresInSeconds: 1.5,
+      }),
+    ).rejects.toThrow(/positive integer/);
+
+    // Local suspension is authoritative: unrelated BA update (banned:false)
+    // cannot clear it, and banned:true with null expiry means permanent.
+    const futureExpiry = Date.now() + 60_000;
+    await t.mutation(internal.identity.profiles.setProfileBanState, {
+      profileId: makerId,
+      suspended: true,
+      reason: "local",
+      expiresAt: futureExpiry,
+    });
+    await t.mutation(internal.identity.profiles.syncProfileFromAuthUpdate, {
+      authUserId: "3",
+      name: "Maker",
+      email: "delivered+maker@resend.dev",
+      banned: false,
+    });
+    const stillSuspended = await t.run((ctx) =>
+      ctx.db.get("userProfile", makerId),
+    );
+    expect(stillSuspended?.accountStatus).toBe("suspended");
+    expect(stillSuspended?.banReason).toBe("local");
+    expect(stillSuspended?.banExpiresAt).toBe(futureExpiry);
+
+    await t.mutation(internal.identity.profiles.syncProfileFromAuthUpdate, {
+      authUserId: "3",
+      name: "Maker",
+      email: "delivered+maker@resend.dev",
+      banned: true,
+      banReason: "ba ban",
+      banExpiresAt: null,
+    });
+    const baBanSynced = await t.run((ctx) =>
+      ctx.db.get("userProfile", makerId),
+    );
+    expect(baBanSynced?.accountStatus).toBe("suspended");
+    expect(baBanSynced?.banReason).toBe("ba ban");
+    expect(baBanSynced?.banExpiresAt).toBeUndefined();
+
+    // Deleted-account tombstone cannot be unbanned.
+    await t.run(async (ctx) => {
+      await ctx.db.patch("userProfile", makerId, {
+        accountStatus: "suspended",
+        banReason: "Account deleted",
+        banExpiresAt: undefined,
+      });
+    });
+    await expect(
+      tAera.mutation(api.identity.profiles.requestUnbanUser, {
+        profileId: makerId,
+      }),
+    ).rejects.toThrow(/deleted account/);
+  });
+
+  test("legacy users.banUser/unbanUser share guarded logic with audit", async () => {
+    const { t, tAera } = await setupUsers();
+    const baId = await createBetterAuthUser(t, {
+      name: "Legacy Target",
+      email: "legacy-target@example.com",
+    });
+    const targetId = await insertProfileForSubject(t, {
+      userId: baId,
+      name: "Legacy Target",
+      email: "legacy-target@example.com",
+    });
+    await createBetterAuthSession(t, baId, "legacy-session");
+
+    await tAera.mutation(api.users.banUser, {
+      userId: baId,
+      banReason: "temp",
+      banExpiresIn: 60,
+    });
+    const tempBanned = await t.run((ctx) =>
+      ctx.db.get("userProfile", targetId),
+    );
+    expect(tempBanned?.accountStatus).toBe("suspended");
+    expect(tempBanned?.banExpiresAt).toBeGreaterThan(Date.now());
+    expect((await getBetterAuthUser(t, baId))?.banned).toBe(true);
+    expect(await countBetterAuthSessions(t, baId)).toBe(0);
+
+    // Permanent ban without duration clears previous expiry.
+    await tAera.mutation(api.users.banUser, {
+      userId: baId,
+      banReason: "permanent",
+    });
+    const permBanned = await t.run((ctx) =>
+      ctx.db.get("userProfile", targetId),
+    );
+    expect(permBanned?.banExpiresAt).toBeUndefined();
+    expect((await getBetterAuthUser(t, baId))?.banExpires).toBeNull();
+
+    await expect(
+      tAera.mutation(api.users.banUser, {
+        userId: baId,
+        banExpiresIn: 0,
+      }),
+    ).rejects.toThrow(/positive integer/);
+    await expect(
+      tAera.mutation(api.users.banUser, {
+        userId: "2",
+      }),
+    ).rejects.toThrow(/yourself/);
+
+    await tAera.mutation(api.users.unbanUser, { userId: baId });
+    const unbanned = await t.run((ctx) => ctx.db.get("userProfile", targetId));
+    expect(unbanned?.accountStatus).toBe("active");
+    expect((await getBetterAuthUser(t, baId))?.banned).toBe(false);
+
+    const audits = await t.run(async (ctx) => {
+      const rows = await ctx.db
+        .query("auditEvents")
+        .withIndex("by_actor")
+        .collect();
+      return rows.filter((r) => r.targetId === targetId);
+    });
+    expect(audits.some((r) => r.action === "profile.ban")).toBe(true);
+    expect(audits.some((r) => r.action === "profile.unban")).toBe(true);
+
+    await t.run(async (ctx) => {
+      await ctx.db.patch("userProfile", targetId, {
+        accountStatus: "suspended",
+        banReason: "Account deleted",
+        banExpiresAt: undefined,
+      });
+    });
+    await expect(
+      tAera.mutation(api.users.unbanUser, { userId: baId }),
+    ).rejects.toThrow(/deleted account/);
+  });
+
+  test("updateUserRole guards last admin, syncs BA role, and audits", async () => {
+    const { t, tAera } = await setupUsers();
+    const adminId = await profileIdBySubject(t, "2");
+    await expect(
+      tAera.mutation(api.users.updateUserRole, {
+        id: adminId,
+        role: "maker",
+      }),
+    ).rejects.toThrow(/last platform admin/);
+
+    const baId = await createBetterAuthUser(t, {
+      name: "Role Target",
+      email: "role-target@example.com",
+    });
+    const targetId = await insertProfileForSubject(t, {
+      userId: baId,
+      name: "Role Target",
+      email: "role-target@example.com",
+    });
+    await tAera.mutation(api.users.updateUserRole, {
+      id: targetId,
+      role: "maker",
+    });
+    expect((await getBetterAuthUser(t, baId))?.role).toBe("user");
+    await tAera.mutation(api.users.updateUserRole, {
+      id: targetId,
+      role: "admin",
+    });
+    expect((await getBetterAuthUser(t, baId))?.role).toBe("admin");
+    const promoted = await t.run((ctx) => ctx.db.get("userProfile", targetId));
+    expect(promoted?.privileges).toContain("platform.admin");
+
+    // Now there are two admins; demoting the other one is allowed.
+    await tAera.mutation(api.users.updateUserRole, {
+      id: targetId,
+      role: "client",
+    });
+    expect((await getBetterAuthUser(t, baId))?.role).toBe("user");
+
+    const audits = await t.run(async (ctx) => {
+      const rows = await ctx.db
+        .query("auditEvents")
+        .withIndex("by_actor")
+        .collect();
+      return rows.filter(
+        (r) => r.action === "profile.roleUpdated" && r.targetId === targetId,
+      );
+    });
+    expect(audits.length).toBeGreaterThanOrEqual(3);
+
+    // upsertProfileFromAuthUser does not trust BA roleHint once a platform
+    // admin profile exists.
+    const attemptedId = await t.mutation(
+      internal.identity.profiles.upsertProfileFromAuthUser,
+      {
+        authUserId: "rearm-attempt",
+        name: "Rearm Attempt",
+        email: "rearm-attempt@example.com",
+        roleHint: "admin",
+      },
+    );
+    const attempted = await t.run((ctx) =>
+      ctx.db.get("userProfile", attemptedId),
+    );
+    expect(attempted?.privileges ?? []).not.toContain("platform.admin");
+  });
+
+  test("org staff invitations no longer grant legacy maker tier; getMakers excludes suspended", async () => {
+    const { t, tAera, tHarley, tMaker, makerId } = await setupUsers();
+    const { organizationId } = await tMaker.mutation(
+      api.identity.organizations.createOrganization,
+      { name: "Tier Lab" },
+    );
+    const { invitationId } = await tMaker.mutation(
+      api.identity.memberships.inviteMember,
+      {
+        organizationId,
+        email: "delivered+harley@resend.dev",
+        role: "staff",
+      },
+    );
+    await tHarley.mutation(api.identity.memberships.acceptInvitation, {
+      invitationId,
+    });
+    expect(await tHarley.query(api.users.getRole, {})).toBe("client");
+    await expect(tHarley.query(api.users.getMakers, {})).rejects.toThrow(
+      /Unauthorized/,
+    );
+
+    const makers = await tAera.query(api.users.getMakers, {});
+    const makerSubjects = makers.map((m) => m.userId);
+    expect(makerSubjects).toContain("2");
+    expect(makerSubjects).toContain("3");
+    expect(makerSubjects).not.toContain("1");
+
+    await t.mutation(internal.identity.profiles.setProfileBanState, {
+      profileId: makerId,
+      suspended: true,
+      reason: "tier test",
+    });
+    const afterSuspend = await tAera.query(api.users.getMakers, {});
+    expect(afterSuspend.map((m) => m.userId)).not.toContain("3");
+  });
+
+  test("effective owner guards count active unsuspended profiles; unsuspend owner admin denied; platform admin overrides", async () => {
+    const { t, tAera, tHarley, tMaker, makerId } = await setupUsers();
+    const harleyId = await profileIdBySubject(t, "1");
+    const { organizationId } = await tMaker.mutation(
+      api.identity.organizations.createOrganization,
+      { name: "Owner Guard Lab" },
+    );
+    const { invitationId } = await tMaker.mutation(
+      api.identity.memberships.inviteMember,
+      {
+        organizationId,
+        email: "delivered+harley@resend.dev",
+        role: "member",
+      },
+    );
+    await tHarley.mutation(api.identity.memberships.acceptInvitation, {
+      invitationId,
+    });
+    let members = await tMaker.query(api.identity.memberships.listMembers, {
+      organizationId,
+    });
+    const makerMembership = members.find((m) => m.userProfileId === makerId);
+    const harleyMembership = members.find((m) => m.userProfileId === harleyId);
+    if (!makerMembership || !harleyMembership) {
+      throw new Error("memberships missing");
+    }
+    await tMaker.mutation(api.identity.memberships.updateMemberRole, {
+      organizationId,
+      membershipId: harleyMembership.membershipId,
+      role: "owner",
+    });
+
+    // Suspended profile owner is not an effective owner.
+    await t.mutation(internal.identity.profiles.setProfileBanState, {
+      profileId: harleyId,
+      suspended: true,
+      reason: "owner guard",
+    });
+    await expect(
+      tMaker.mutation(api.identity.memberships.updateMemberRole, {
+        organizationId,
+        membershipId: makerMembership.membershipId,
+        role: "member",
+      }),
+    ).rejects.toThrow(/last owner/);
+    await t.mutation(internal.identity.profiles.setProfileBanState, {
+      profileId: harleyId,
+      suspended: false,
+    });
+
+    // Suspended membership owner is also not an effective owner.
+    await tMaker.mutation(api.identity.memberships.suspendMember, {
+      organizationId,
+      membershipId: harleyMembership.membershipId,
+    });
+    await expect(
+      tMaker.mutation(api.identity.memberships.updateMemberRole, {
+        organizationId,
+        membershipId: makerMembership.membershipId,
+        role: "member",
+      }),
+    ).rejects.toThrow(/last owner/);
+
+    // Org admin cannot unsuspend an owner-role membership.
+    const orgAdminId = await insertProfileForSubject(t, {
+      userId: "4",
+      name: "Org Admin",
+      email: "org-admin@example.com",
+    });
+    await t.run(async (ctx) => {
+      await ctx.db.insert("memberships", {
+        organizationId,
+        userProfileId: orgAdminId,
+        role: "admin",
+        status: "active",
+      });
+    });
+    const tOrgAdmin = t.withIdentity({ subject: "4", name: "Org Admin" });
+    await expect(
+      tOrgAdmin.mutation(api.identity.memberships.unsuspendMember, {
+        organizationId,
+        membershipId: harleyMembership.membershipId,
+      }),
+    ).rejects.toThrow(/Forbidden/);
+
+    await tMaker.mutation(api.identity.memberships.unsuspendMember, {
+      organizationId,
+      membershipId: harleyMembership.membershipId,
+    });
+    // No-op unsuspend on an already active membership does not audit.
+    const beforeNoop = await t.run(async (ctx) => {
+      const rows = await ctx.db.query("auditEvents").collect();
+      return rows.filter(
+        (r) =>
+          r.action === "member.unsuspended" &&
+          r.targetId === harleyMembership.membershipId,
+      ).length;
+    });
+    await tMaker.mutation(api.identity.memberships.unsuspendMember, {
+      organizationId,
+      membershipId: harleyMembership.membershipId,
+    });
+    const afterNoop = await t.run(async (ctx) => {
+      const rows = await ctx.db.query("auditEvents").collect();
+      return rows.filter(
+        (r) =>
+          r.action === "member.unsuspended" &&
+          r.targetId === harleyMembership.membershipId,
+      ).length;
+    });
+    expect(afterNoop).toBe(beforeNoop);
+
+    // Platform admin with org role "member" can do owner-level operations.
+    await t.run(async (ctx) => {
+      const aeraId = await (async () => {
+        const p = await ctx.db
+          .query("userProfile")
+          .withIndex("by_userId", (q) => q.eq("userId", "2"))
+          .first();
+        return p?._id;
+      })();
+      if (!aeraId) throw new Error("aera missing");
+      await ctx.db.insert("memberships", {
+        organizationId,
+        userProfileId: aeraId,
+        role: "member",
+        status: "active",
+      });
+    });
+    await tAera.mutation(api.identity.memberships.updateMemberRole, {
+      organizationId,
+      membershipId: harleyMembership.membershipId,
+      role: "member",
+    });
+    await tAera.mutation(api.identity.memberships.updateMemberRole, {
+      organizationId,
+      membershipId: harleyMembership.membershipId,
+      role: "owner",
+    });
+    await tAera.mutation(api.identity.memberships.suspendMember, {
+      organizationId,
+      membershipId: harleyMembership.membershipId,
+    });
+    await tAera.mutation(api.identity.memberships.unsuspendMember, {
+      organizationId,
+      membershipId: harleyMembership.membershipId,
+    });
+    await tAera.mutation(api.identity.memberships.removeMember, {
+      organizationId,
+      membershipId: harleyMembership.membershipId,
+    });
+    members = await tMaker.query(api.identity.memberships.listMembers, {
+      organizationId,
+    });
+    expect(members.some((m) => m.userProfileId === harleyId)).toBe(false);
+  });
+
+  test("invitations: exact email match, revoke, expiry leaves pending, email verification enforced", async () => {
+    const { t, tHarley, tMaker } = await setupUsers();
+    const { organizationId } = await tMaker.mutation(
+      api.identity.organizations.createOrganization,
+      { name: "Invite Review Lab" },
+    );
+    await expect(
+      tMaker.mutation(api.identity.memberships.inviteMember, {
+        organizationId,
+        email: "foo@bar",
+        role: "member",
+      }),
+    ).rejects.toThrow(/Invalid email/);
+    await expect(
+      tMaker.mutation(api.identity.memberships.inviteMember, {
+        organizationId,
+        email: "not-an-email",
+        role: "member",
+      }),
+    ).rejects.toThrow(/Invalid email/);
+
+    const normalized = await tMaker.mutation(
+      api.identity.memberships.inviteMember,
+      {
+        organizationId,
+        email: "  Delivered+Harley@Resend.Dev  ",
+        role: "member",
+      },
+    );
+    const stored = await t.run((ctx) =>
+      ctx.db.get("invitations", normalized.invitationId),
+    );
+    expect(stored?.email).toBe("delivered+harley@resend.dev");
+    await tHarley.mutation(api.identity.memberships.acceptInvitation, {
+      invitationId: normalized.invitationId,
+    });
+
+    // Partial email overlap does not trigger the "already a member" check.
+    const otherOverlap = await tMaker.mutation(
+      api.identity.memberships.inviteMember,
+      {
+        organizationId,
+        email: "other+harley@resend.dev",
+        role: "member",
+      },
+    );
+    await tMaker.mutation(api.identity.memberships.revokeInvitation, {
+      organizationId,
+      invitationId: otherOverlap.invitationId,
+    });
+    const revoked = await t.run((ctx) =>
+      ctx.db.get("invitations", otherOverlap.invitationId),
+    );
+    expect(revoked?.status).toBe("revoked");
+    await expect(
+      tHarley.mutation(api.identity.memberships.acceptInvitation, {
+        invitationId: otherOverlap.invitationId,
+      }),
+    ).rejects.toThrow(/no longer pending/);
+
+    const revokable = await tMaker.mutation(
+      api.identity.memberships.inviteMember,
+      {
+        organizationId,
+        email: "revokable@example.com",
+        role: "member",
+      },
+    );
+    await expect(
+      tHarley.mutation(api.identity.memberships.revokeInvitation, {
+        organizationId,
+        invitationId: revokable.invitationId,
+      }),
+    ).rejects.toThrow(/Forbidden/);
+    const { organizationId: otherOrgId } = await tMaker.mutation(
+      api.identity.organizations.createOrganization,
+      { name: "Other Org" },
+    );
+    await expect(
+      tMaker.mutation(api.identity.memberships.revokeInvitation, {
+        organizationId: otherOrgId,
+        invitationId: revokable.invitationId,
+      }),
+    ).rejects.toThrow(/not found in this organization/);
+
+    const expired = await tMaker.mutation(
+      api.identity.memberships.inviteMember,
+      {
+        organizationId,
+        email: "expired@example.com",
+        role: "member",
+      },
+    );
+    await t.run(async (ctx) => {
+      await ctx.db.patch("invitations", expired.invitationId, {
+        expiresAt: Date.now() - 1000,
+      });
+    });
+    await expect(
+      tHarley.mutation(api.identity.memberships.acceptInvitation, {
+        invitationId: expired.invitationId,
+      }),
+    ).rejects.toThrow(/expired/);
+    const expiredDoc = await t.run((ctx) =>
+      ctx.db.get("invitations", expired.invitationId),
+    );
+    expect(expiredDoc?.status).toBe("pending");
+
+    const unverifiedBaId = await createBetterAuthUser(t, {
+      name: "Unverified",
+      email: "unverified@example.com",
+      emailVerified: false,
+    });
+    await insertProfileForSubject(t, {
+      userId: unverifiedBaId,
+      name: "Unverified",
+      email: "unverified@example.com",
+    });
+    const tUnverified = t.withIdentity({
+      subject: unverifiedBaId,
+      name: "Unverified",
+    });
+    const unverifiedInvite = await tMaker.mutation(
+      api.identity.memberships.inviteMember,
+      {
+        organizationId,
+        email: "unverified@example.com",
+        role: "member",
+      },
+    );
+    await expect(
+      tUnverified.mutation(api.identity.memberships.acceptInvitation, {
+        invitationId: unverifiedInvite.invitationId,
+      }),
+    ).rejects.toThrow(/verified/);
+    await updateBetterAuthUser(t, unverifiedBaId, { emailVerified: true });
+    const accepted = await tUnverified.mutation(
+      api.identity.memberships.acceptInvitation,
+      { invitationId: unverifiedInvite.invitationId },
+    );
+    expect(accepted.alreadyMember).toBe(false);
+  });
+
+  test("updateMyProfile validates file ownership/flags, syncs name, hides flagged URLs", async () => {
+    const { t, tHarley, tMaker, makerId } = await setupUsers();
+    const { organizationId } = await tMaker.mutation(
+      api.identity.organizations.createOrganization,
+      { name: "Profile Pic Lab" },
+    );
+    const storageId = await t.run((ctx) =>
+      ctx.storage.store(new Blob(["pic"], { type: "image/png" })),
+    );
+    const fileId = await t.run((ctx) =>
+      ctx.db.insert("files", {
+        originalName: "pic.png",
+        storageId,
+        type: "image/png",
+        status: "orphaned",
+        uploadedBy: makerId,
+      }),
+    );
+    await tMaker.mutation(api.identity.profiles.updateMyProfile, {
+      profilePic: storageId,
+    });
+    const claimed = await t.run((ctx) => ctx.db.get("files", fileId));
+    expect(claimed?.status).toBe("claimed");
+    const makerAfter = await t.run((ctx) => ctx.db.get("userProfile", makerId));
+    expect(makerAfter?.profilePic).toBe(storageId);
+
+    await expect(
+      tHarley.mutation(api.identity.profiles.updateMyProfile, {
+        profilePic: storageId,
+      }),
+    ).rejects.toThrow(/do not own/);
+
+    const flaggedStorageId = await t.run((ctx) =>
+      ctx.storage.store(new Blob(["bad"], { type: "image/png" })),
+    );
+    await t.run(async (ctx) => {
+      await ctx.db.insert("files", {
+        originalName: "bad.png",
+        storageId: flaggedStorageId,
+        type: "image/png",
+        status: "flagged",
+        uploadedBy: makerId,
+      });
+    });
+    await expect(
+      tMaker.mutation(api.identity.profiles.updateMyProfile, {
+        profilePic: flaggedStorageId,
+      }),
+    ).rejects.toThrow(/flagged/);
+
+    const missingStorageId = await t.run((ctx) =>
+      ctx.storage.store(new Blob(["missing"], { type: "image/png" })),
+    );
+    await expect(
+      tMaker.mutation(api.identity.profiles.updateMyProfile, {
+        profilePic: missingStorageId,
+      }),
+    ).rejects.toThrow(/File not found/);
+
+    // Flagged profile picture must not be exposed by getMyProfile/listMembers.
+    await t.run(async (ctx) => {
+      await ctx.db.insert("files", {
+        originalName: "flagged-profile.png",
+        storageId: flaggedStorageId,
+        type: "image/png",
+        status: "flagged",
+        uploadedBy: makerId,
+      });
+      await ctx.db.patch("userProfile", makerId, {
+        profilePic: flaggedStorageId,
+      });
+    });
+    const myProfile = await tMaker.query(
+      api.identity.profiles.getMyProfile,
+      {},
+    );
+    expect(myProfile.profilePicUrl).toBeNull();
+    const members = await tMaker.query(api.identity.memberships.listMembers, {
+      organizationId,
+    });
+    const makerRow = members.find((m) => m.userProfileId === makerId);
+    expect(makerRow?.profilePicUrl).toBeNull();
+
+    const gatewayFlaggedStorageId = await t.run((ctx) =>
+      ctx.storage.store(new Blob(["gateway-bad"], { type: "image/png" })),
+    );
+    await t.run(async (ctx) => {
+      await ctx.db.insert("fileRecords", {
+        storageId: gatewayFlaggedStorageId,
+        originalName: "gateway-bad.png",
+        mimeType: "image/png",
+        status: "flagged",
+        moderationStatus: "flagged",
+        uploadedBy: makerId,
+      });
+      await ctx.db.patch("userProfile", makerId, {
+        profilePic: gatewayFlaggedStorageId,
+      });
+    });
+    const myProfileGateway = await tMaker.query(
+      api.identity.profiles.getMyProfile,
+      {},
+    );
+    expect(myProfileGateway.profilePicUrl).toBeNull();
+
+    // Name changes sync to Better Auth so onUpdate cannot overwrite locally.
+    const baId = await createBetterAuthUser(t, {
+      name: "Old Name",
+      email: "name-sync@example.com",
+    });
+    await insertProfileForSubject(t, {
+      userId: baId,
+      name: "Old Name",
+      email: "name-sync@example.com",
+    });
+    const tNameSync = t.withIdentity({ subject: baId, name: "Old Name" });
+    await tNameSync.mutation(api.identity.profiles.updateMyProfile, {
+      name: "New Name",
+    });
+    expect((await getBetterAuthUser(t, baId))?.name).toBe("New Name");
+  });
+
+  test("organization validation rejects empty slug, invalid timezone/currency and returns slug", async () => {
+    const { tMaker } = await setupUsers();
+    await expect(
+      tMaker.mutation(api.identity.organizations.createOrganization, {
+        name: "Bad Slug",
+        slug: "---",
+      }),
+    ).rejects.toThrow(/slug must not be empty/);
+    await expect(
+      tMaker.mutation(api.identity.organizations.createOrganization, {
+        name: "Bad TZ",
+        timeZone: "Not/AZone",
+      }),
+    ).rejects.toThrow(/Invalid time zone/);
+    await expect(
+      tMaker.mutation(api.identity.organizations.createOrganization, {
+        name: "Bad Currency",
+        currency: "php",
+      }),
+    ).rejects.toThrow(/Currency/);
+
+    const created = await tMaker.mutation(
+      api.identity.organizations.createOrganization,
+      {
+        name: "  Valid Lab!! ",
+        slug: "  My Cool Lab!! ",
+        timeZone: "America/New_York",
+        currency: "USD",
+      },
+    );
+    expect(created.slug).toBe("my-cool-lab");
+    const org = await tMaker.query(api.identity.organizations.getOrganization, {
+      organizationId: created.organizationId,
+    });
+    expect(org.timeZone).toBe("America/New_York");
+    expect(org.currency).toBe("USD");
+
+    await expect(
+      tMaker.mutation(api.identity.organizations.updateOrganization, {
+        organizationId: created.organizationId,
+        timeZone: "Invalid/Zone",
+      }),
+    ).rejects.toThrow(/Invalid time zone/);
+    await expect(
+      tMaker.mutation(api.identity.organizations.updateOrganization, {
+        organizationId: created.organizationId,
+        currency: "US",
+      }),
+    ).rejects.toThrow(/Currency/);
+    await tMaker.mutation(api.identity.organizations.updateOrganization, {
+      organizationId: created.organizationId,
+      currency: "EUR",
+    });
+    const updated = await tMaker.query(
+      api.identity.organizations.getOrganization,
+      { organizationId: created.organizationId },
+    );
+    expect(updated.currency).toBe("EUR");
+  });
+
+  test("first-user bootstrap works once; deleting all auth users does not re-arm platform admin", async () => {
+    const tFresh = convexTest(
+      schema,
+      import.meta.glob("../convex/**/*.{ts,tsx}"),
+    );
+    tFresh.registerComponent("betterAuth", betterAuthSchema, betterAuthModules);
+    const now = Date.now();
+    const baseDoc = (id: string, name: string, email: string) => ({
+      _id: id,
+      _creationTime: now,
+      name,
+      email,
+      emailVerified: true,
+      createdAt: now,
+      updatedAt: now,
+      role: "admin",
+    });
+    await tFresh.mutation(internal.auth.onCreate, {
+      model: "user",
+      doc: baseDoc("first-auth-id", "First", "first@example.com"),
+    });
+    const firstProfile = await tFresh.run((ctx) =>
+      ctx.db
+        .query("userProfile")
+        .withIndex("by_userId", (q) => q.eq("userId", "first-auth-id"))
+        .first(),
+    );
+    expect(firstProfile?.privileges).toContain("platform.admin");
+
+    // Simulate all Better Auth users deleted and a new "first" user created
+    // with the hook-set admin role (component create -> onCreate trigger ->
+    // component role correction must work).
+    const created = await tFresh.run(async (ctx) => {
+      const handle = await createFunctionHandle(internal.auth.onCreate);
+      return await ctx.runMutation(components.betterAuth.adapter.create, {
+        input: {
+          model: "user",
+          data: {
+            name: "Second First",
+            email: "second-first@example.com",
+            emailVerified: true,
+            role: "admin",
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          },
+        },
+        onCreateHandle: handle,
+      });
+    });
+    const createdUser = created as { _id: string; role?: string | null };
+    expect(createdUser.role).toBe("user");
+    const secondProfile = await tFresh.run((ctx) =>
+      ctx.db
+        .query("userProfile")
+        .withIndex("by_userId", (q) => q.eq("userId", createdUser._id))
+        .first(),
+    );
+    expect(secondProfile?.privileges ?? []).not.toContain("platform.admin");
+    expect((await getBetterAuthUser(tFresh, createdUser._id))?.role).toBe(
+      "user",
+    );
   });
 });

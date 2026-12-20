@@ -1,15 +1,36 @@
 import { paginationOptsValidator } from "convex/server";
 import { ConvexError, v } from "convex/values";
+import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
-import { internalMutation } from "./_generated/server";
-import { authComponent, createAuth } from "./auth";
+import {
+  internalMutation,
+  type MutationCtx,
+  type QueryCtx,
+} from "./_generated/server";
+import { authComponent } from "./auth";
 import { UserRole } from "./constants";
 import {
   authMutation,
   authQuery,
   claimFiles,
   getEffectiveLegacyRole,
+  getSafeProfilePicUrl,
+  isSuspendedProfile,
 } from "./helper";
+import { writeAudit } from "./lib/audit";
+
+async function countOtherEffectivePlatformAdmins(
+  ctx: Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">,
+  excludeProfileId: Id<"userProfile">,
+): Promise<number> {
+  const profiles = await ctx.db.query("userProfile").collect();
+  return profiles.filter(
+    (p) =>
+      p._id !== excludeProfileId &&
+      (p.privileges ?? []).includes("platform.admin") &&
+      !isSuspendedProfile(p),
+  ).length;
+}
 
 export const listUserProfiles = authQuery({
   role: ["admin"],
@@ -65,19 +86,46 @@ export const updateUserRole = authMutation({
     ),
   },
   handler: async (ctx, args) => {
-    const profile = await ctx.db.get(args.id);
+    const profile = await ctx.db.get("userProfile", args.id);
     if (!profile) throw new ConvexError("User profile not found");
 
     // Legacy role is now a platform-privilege bundle (Phase 1 migration);
     // the stored `role` field is deleted.
-    const privileges =
-      args.role === "admin"
-        ? (["platform.admin", "org.create"] as const)
-        : args.role === "maker"
-          ? (["org.create"] as const)
-          : ([] as const);
-    await ctx.db.patch(args.id, {
+    const privileges: Array<"platform.admin" | "org.create"> =
+      args.role === UserRole.ADMIN
+        ? ["platform.admin", "org.create"]
+        : args.role === UserRole.MAKER
+          ? ["org.create"]
+          : [];
+    const hadAdmin = (profile.privileges ?? []).includes("platform.admin");
+    const willHaveAdmin = privileges.includes("platform.admin");
+    if (hadAdmin && !willHaveAdmin && !isSuspendedProfile(profile)) {
+      const otherAdmins = await countOtherEffectivePlatformAdmins(
+        ctx,
+        profile._id,
+      );
+      if (otherAdmins === 0) {
+        if (profile._id === ctx.profile._id) {
+          throw new ConvexError(
+            "You cannot demote yourself as the last platform admin",
+          );
+        }
+        throw new ConvexError("Cannot demote the last platform admin");
+      }
+    }
+    await ctx.db.patch("userProfile", args.id, {
       privileges: [...privileges],
+    });
+    await ctx.runMutation(internal.identity.profiles.syncAuthUserRole, {
+      authUserId: profile.userId,
+      role: args.role === UserRole.ADMIN ? "admin" : "user",
+    });
+    await writeAudit(ctx, {
+      actorProfileId: ctx.profile._id,
+      action: "profile.roleUpdated",
+      targetType: "userProfile",
+      targetId: args.id,
+      details: args.role,
     });
   },
 });
@@ -95,9 +143,7 @@ export const getUserProfile = authQuery({
     return {
       ...profile,
       role: await getEffectiveLegacyRole(ctx, profile),
-      profilePicUrl: profile.profilePic
-        ? await ctx.storage.getUrl(profile.profilePic)
-        : null,
+      profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
       banned: betterUser?.banned ?? false,
       banReason: betterUser?.banReason ?? null,
       banExpires: betterUser?.banExpires ?? null,
@@ -118,7 +164,7 @@ export const updateProfile = authMutation({
       await claimFiles(ctx, [args.profilePic]);
     }
 
-    await ctx.db.patch(ctx.profile._id, updates);
+    await ctx.db.patch("userProfile", ctx.profile._id, updates);
   },
 });
 
@@ -132,21 +178,9 @@ export const getRole = authQuery({
 
     if (!profile) throw new ConvexError("User profile not found");
 
-    // Derived legacy role from the new sources of truth.
-    const privileges = profile.privileges ?? [];
-    if (privileges.includes("platform.admin")) return "admin";
-    if (privileges.includes("org.create")) return "maker";
-    const memberships = await ctx.db
-      .query("memberships")
-      .withIndex("by_user", (q) => q.eq("userProfileId", profile._id))
-      .collect();
-    return memberships.some(
-      (m) =>
-        m.status === "active" &&
-        (m.role === "staff" || m.role === "admin" || m.role === "owner"),
-    )
-      ? "maker"
-      : "client";
+    // Derived legacy role from privileges only (org-local roles do not
+    // grant deployment-global legacy tiers).
+    return await getEffectiveLegacyRole(ctx, profile);
   },
 });
 
@@ -205,30 +239,20 @@ export const getMakers = authQuery({
   role: ["admin", "maker"],
   args: {},
   handler: async (ctx) => {
-    // Makers = staff-tier org members, plus legacy org.create privilege holders.
-    const memberships = await ctx.db.query("memberships").collect();
-    const memberIds = new Set(
-      memberships
-        .filter(
-          (m) =>
-            m.status === "active" &&
-            (m.role === "staff" || m.role === "admin" || m.role === "owner"),
-        )
-        .map((m) => m.userProfileId),
-    );
+    // Makers = profiles holding the org.create or platform.admin privilege,
+    // excluding suspended profiles. Org staff memberships do not count.
     const allProfiles = await ctx.db.query("userProfile").collect();
     const makers = allProfiles.filter(
       (profile) =>
-        memberIds.has(profile._id) ||
-        (profile.privileges ?? []).includes("org.create"),
+        !isSuspendedProfile(profile) &&
+        ((profile.privileges ?? []).includes("org.create") ||
+          (profile.privileges ?? []).includes("platform.admin")),
     );
 
     return Promise.all(
       makers.map(async (maker) => ({
         ...maker,
-        profilePicUrl: maker.profilePic
-          ? await ctx.storage.getUrl(maker.profilePic)
-          : null,
+        profilePicUrl: await getSafeProfilePicUrl(ctx, maker.profilePic),
       })),
     );
   },
@@ -242,33 +266,50 @@ export const banUser = authMutation({
     banExpiresIn: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
-    const { auth, headers } = await authComponent.getAuth(createAuth, ctx);
-    await auth.api.adminUpdateUser({
-      body: {
-        userId: args.userId,
-        data: {
-          banned: true,
-          banReason: args.banReason ?? "No reason provided",
-          ...(args.banExpiresIn
-            ? { banExpires: new Date(Date.now() + args.banExpiresIn * 1000) }
-            : {}),
-        },
-      },
-      headers,
-    });
+    if (
+      args.banExpiresIn !== undefined &&
+      (!Number.isInteger(args.banExpiresIn) || args.banExpiresIn <= 0)
+    ) {
+      throw new ConvexError("banExpiresIn must be a positive integer");
+    }
     const target = await ctx.db
       .query("userProfile")
       .withIndex("by_userId", (q) => q.eq("userId", args.userId))
       .first();
-    if (target) {
-      await ctx.db.patch(target._id, {
-        accountStatus: "suspended",
-        banReason: args.banReason ?? "No reason provided",
-        banExpiresAt: args.banExpiresIn
-          ? Date.now() + args.banExpiresIn * 1000
-          : undefined,
-      });
+    if (!target) throw new ConvexError("User profile not found");
+    if (target._id === ctx.profile._id) {
+      throw new ConvexError("You cannot ban yourself");
     }
+    if (
+      (target.privileges ?? []).includes("platform.admin") &&
+      !isSuspendedProfile(target)
+    ) {
+      const otherAdmins = await countOtherEffectivePlatformAdmins(
+        ctx,
+        target._id,
+      );
+      if (otherAdmins === 0) {
+        throw new ConvexError("Cannot ban the last platform admin");
+      }
+    }
+    const expiresAt =
+      args.banExpiresIn !== undefined
+        ? Date.now() + args.banExpiresIn * 1000
+        : undefined;
+    const reason = args.banReason ?? "No reason provided";
+    await ctx.runMutation(internal.identity.profiles.applyProfileBanState, {
+      profileId: target._id,
+      suspended: true,
+      reason,
+      expiresAt,
+    });
+    await writeAudit(ctx, {
+      actorProfileId: ctx.profile._id,
+      action: "profile.ban",
+      targetType: "userProfile",
+      targetId: target._id,
+      details: reason,
+    });
   },
 });
 
@@ -278,28 +319,25 @@ export const unbanUser = authMutation({
     userId: v.string(),
   },
   handler: async (ctx, args) => {
-    const { auth, headers } = await authComponent.getAuth(createAuth, ctx);
-    await auth.api.adminUpdateUser({
-      body: {
-        userId: args.userId,
-        data: {
-          banned: false,
-          banReason: null,
-          banExpires: null,
-        },
-      },
-      headers,
-    });
     const target = await ctx.db
       .query("userProfile")
       .withIndex("by_userId", (q) => q.eq("userId", args.userId))
       .first();
-    if (target) {
-      await ctx.db.patch(target._id, {
-        accountStatus: "active",
-        banReason: undefined,
-        banExpiresAt: undefined,
-      });
+    if (!target) throw new ConvexError("User profile not found");
+    if (target.banReason === "Account deleted") {
+      throw new ConvexError("Cannot unban a deleted account");
     }
+    if (!isSuspendedProfile(target)) return;
+    await ctx.runMutation(internal.identity.profiles.applyProfileBanState, {
+      profileId: target._id,
+      suspended: false,
+    });
+    await writeAudit(ctx, {
+      actorProfileId: ctx.profile._id,
+      action: "profile.unban",
+      targetType: "userProfile",
+      targetId: target._id,
+      details: target.banReason,
+    });
   },
 });

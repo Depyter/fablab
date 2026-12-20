@@ -74,7 +74,6 @@ describe("policy engine (exhaustive finite space)", () => {
                 "member.invite",
                 "member.role",
                 "member.remove",
-                "profile.ban",
               ] as PolicyAction[]) {
                 expect(isAllowed(input, a), label).toBe(false);
               }
@@ -84,7 +83,6 @@ describe("policy engine (exhaustive finite space)", () => {
               expect(isAllowed(input, "org.archive"), label).toBe(false);
               expect(isAllowed(input, "member.role"), label).toBe(true);
               expect(isAllowed(input, "catalog.manage"), label).toBe(true);
-              expect(isAllowed(input, "profile.ban"), label).toBe(false);
             }
             if (orgRole === "member") {
               expect(isAllowed(input, "booking.manage"), label).toBe(

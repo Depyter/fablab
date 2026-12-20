@@ -64,8 +64,7 @@ export type PolicyAction =
   | "booking.manage"
   | "payment.record"
   | "chat.participate"
-  | "profile.readSelf"
-  | "profile.ban";
+  | "profile.readSelf";
 
 export const POLICY_ACTIONS: ReadonlyArray<PolicyAction> = [
   "org.read",
@@ -82,7 +81,6 @@ export const POLICY_ACTIONS: ReadonlyArray<PolicyAction> = [
   "payment.record",
   "chat.participate",
   "profile.readSelf",
-  "profile.ban",
 ];
 
 export type DenyReason =
@@ -149,10 +147,6 @@ export function evaluatePolicy(
     case "chat.participate":
       if (isStaffTier) return allow;
       return relationship === "member" ? allow : deny("not-a-room-member");
-    case "profile.ban":
-      // Org-scoped ban authority. Platform (legacy) admins are checked
-      // separately by handlers before consulting this policy.
-      return role === "owner" ? allow : deny("insufficient-role");
   }
 }
 

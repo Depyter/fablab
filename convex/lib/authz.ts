@@ -30,10 +30,9 @@ export interface Actor {
 type ActorCtx =
   Pick<QueryCtx, "db" | "auth"> | Pick<MutationCtx, "db" | "auth">;
 
-export async function loadActor(
-  ctx: ActorCtx,
-  organizationId?: Id<"organizations">,
-): Promise<Actor> {
+type ActorBase = { user: UserIdentity; profile: Doc<"userProfile"> };
+
+async function loadActorBase(ctx: ActorCtx): Promise<ActorBase> {
   const user = await ctx.auth.getUserIdentity();
   if (!user) throw new ConvexError("Unauthenticated call");
 
@@ -44,7 +43,15 @@ export async function loadActor(
   if (!profile) throw new ConvexError("User profile not found");
 
   if (isSuspendedProfile(profile)) throw new ConvexError("Account suspended");
+  return { user, profile };
+}
 
+async function loadActorWithOrganization(
+  ctx: ActorCtx,
+  base: ActorBase,
+  organizationId?: Id<"organizations">,
+): Promise<Actor> {
+  const { user, profile } = base;
   if (!organizationId) {
     return {
       user,
@@ -73,6 +80,14 @@ export async function loadActor(
   }
 
   return { user, profile, membership, orgRole: membership.role, organization };
+}
+
+export async function loadActor(
+  ctx: ActorCtx,
+  organizationId?: Id<"organizations">,
+): Promise<Actor> {
+  const base = await loadActorBase(ctx);
+  return loadActorWithOrganization(ctx, base, organizationId);
 }
 
 export function requireOrganization(actor: Actor): Doc<"organizations"> {
@@ -107,10 +122,17 @@ export async function getMembership(
     .first();
 }
 
-export async function countMembersWithRole(
+/**
+ * Count effective members with a role: active membership, existing profile,
+ * and profile not currently suspended (raw accountStatus is not enough —
+ * expired bans lift via isSuspendedProfile). Optionally excludes one
+ * membership row (the mutation target) for target-aware last-owner guards.
+ */
+export async function countEffectiveMembersWithRole(
   ctx: Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">,
   organizationId: Id<"organizations">,
   role: OrgRole,
+  excludeMembershipId?: Id<"memberships">,
 ): Promise<number> {
   const rows = await ctx.db
     .query("memberships")
@@ -118,7 +140,25 @@ export async function countMembersWithRole(
       q.eq("organizationId", organizationId).eq("role", role),
     )
     .collect();
-  return rows.filter((r) => r.status === "active").length;
+  let count = 0;
+  for (const row of rows) {
+    if (row._id === excludeMembershipId) continue;
+    if (row.status !== "active") continue;
+    const profile = await ctx.db.get("userProfile", row.userProfileId);
+    if (!profile) continue;
+    if (isSuspendedProfile(profile)) continue;
+    count++;
+  }
+  return count;
+}
+
+/** Backwards-compatible alias for effective member counting. */
+export async function countMembersWithRole(
+  ctx: Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">,
+  organizationId: Id<"organizations">,
+  role: OrgRole,
+): Promise<number> {
+  return countEffectiveMembersWithRole(ctx, organizationId, role);
 }
 
 const orgIdArg = { organizationId: v.optional(v.id("organizations")) };
@@ -134,13 +174,20 @@ export const authzQuery = customQuery(query, {
 export const authzMutation = customMutation(mutation, {
   args: orgIdArg,
   input: async (ctx, args, opts: { rateLimit?: RateLimitName } = {}) => {
-    const actor = await loadActor(ctx, args.organizationId);
+    // Rate limiting runs immediately after profile load, before any
+    // membership/organization lookups.
+    const base = await loadActorBase(ctx);
     if (opts.rateLimit) {
       await rateLimiter.limit(ctx, opts.rateLimit, {
-        key: actor.profile._id,
+        key: base.profile._id,
         throws: true,
       });
     }
+    const actor = await loadActorWithOrganization(
+      ctx,
+      base,
+      args.organizationId,
+    );
     return { ctx: { actor }, args };
   },
 });

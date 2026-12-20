@@ -3,7 +3,12 @@ import rateLimiterComponent from "@convex-dev/rate-limiter/test";
 import resendComponent from "@convex-dev/resend/test";
 import { convexTest } from "convex-test";
 import { api, internal } from "../convex/_generated/api";
+import betterAuthSchema from "../convex/betterAuth/schema";
 import schema from "../convex/schema";
+
+const betterAuthModules = import.meta.glob(
+  "../convex/betterAuth/**/*.{ts,tsx}",
+);
 
 process.env.RESEND_TEST_MODE = "true";
 process.env.RESEND_API_KEY ??= "test-api-key";
@@ -24,6 +29,7 @@ export async function setupUsers() {
   const t = convexTest(schema, import.meta.glob("../convex/**/*.{ts,tsx}"));
   rateLimiterComponent.register(t);
   resendComponent.register(t);
+  t.registerComponent("betterAuth", betterAuthSchema, betterAuthModules);
 
   // Create Initial Users for mock
   await t.mutation(internal.users.createUserProfile, {
