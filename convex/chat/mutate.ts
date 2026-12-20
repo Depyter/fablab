@@ -2,7 +2,7 @@ import { ConvexError, v } from "convex/values";
 import { internal } from "../_generated/api";
 import { internalAction, internalQuery } from "../_generated/server";
 import { FileStatus } from "../constants";
-import { authMutation, claimFiles } from "../helper";
+import { authMutation, claimFiles, isPrivilegedProfile } from "../helper";
 
 export const sendMessage = authMutation({
   args: {
@@ -134,8 +134,7 @@ export const updateRoomName = authMutation({
     if (!room) throw new ConvexError("Room not found");
 
     if (
-      ctx.profile.role !== "admin" &&
-      ctx.profile.role !== "maker" &&
+      !(await isPrivilegedProfile(ctx, ctx.profile)) &&
       room.creator !== ctx.profile._id
     ) {
       throw new ConvexError("Unauthorized to update room settings");

@@ -21,21 +21,38 @@ export const authComponent = createClient<DataModel, typeof authSchema>(
     triggers: {
       user: {
         onCreate: async (ctx, user) => {
-          // Sync the Convex userProfile to match the role that Better Auth
-          // assigned during creation (set by databaseHooks.user.create.before).
-          if (user.role === "admin") {
-            await ctx.runMutation(internal.users.createAdmin, {
-              userId: user._id,
+          // Sync the Convex userProfile (idempotent upsert). The databaseHooks
+          // first-user admin promotion maps to platform privileges here.
+          await ctx.runMutation(
+            internal.identity.profiles.upsertProfileFromAuthUser,
+            {
+              authUserId: user._id,
               name: user.name,
               email: user.email,
-            });
-          } else {
-            await ctx.runMutation(internal.users.createUserProfile, {
-              userId: user._id,
-              name: user.name,
-              email: user.email,
-            });
-          }
+              roleHint: user.role === "admin" ? "admin" : "client",
+            },
+          );
+        },
+        onUpdate: async (ctx, newUser) => {
+          await ctx.runMutation(
+            internal.identity.profiles.syncProfileFromAuthUpdate,
+            {
+              authUserId: newUser._id,
+              name: newUser.name,
+              email: newUser.email,
+              banned: newUser.banned ?? undefined,
+              banReason: newUser.banReason ?? null,
+              banExpiresAt: newUser.banExpires ?? null,
+            },
+          );
+        },
+        onDelete: async (ctx, user) => {
+          await ctx.runMutation(
+            internal.identity.profiles.suspendProfileOnAuthDelete,
+            {
+              authUserId: user._id,
+            },
+          );
         },
       },
     },
@@ -141,7 +158,7 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
   } satisfies BetterAuthOptions;
 };
 
-export const { onCreate } = authComponent.triggersApi();
+export const { onCreate, onUpdate, onDelete } = authComponent.triggersApi();
 
 export const createAuth = (ctx: GenericCtx<DataModel>) => {
   return betterAuth(createAuthOptions(ctx));

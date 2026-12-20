@@ -4,7 +4,12 @@ import type { Id } from "./_generated/dataModel";
 import { internalMutation } from "./_generated/server";
 import { authComponent, createAuth } from "./auth";
 import { UserRole } from "./constants";
-import { authMutation, authQuery, claimFiles } from "./helper";
+import {
+  authMutation,
+  authQuery,
+  claimFiles,
+  getEffectiveLegacyRole,
+} from "./helper";
 
 export const listUserProfiles = authQuery({
   role: ["admin"],
@@ -34,6 +39,7 @@ export const listUserProfiles = authQuery({
 
         return {
           ...profile,
+          role: await getEffectiveLegacyRole(ctx, profile),
           banned: betterUser?.banned ?? false,
           banReason: betterUser?.banReason ?? null,
           banExpires: betterUser?.banExpires ?? null,
@@ -62,7 +68,17 @@ export const updateUserRole = authMutation({
     const profile = await ctx.db.get(args.id);
     if (!profile) throw new ConvexError("User profile not found");
 
-    await ctx.db.patch(args.id, { role: args.role });
+    // Legacy role is now a platform-privilege bundle (Phase 1 migration);
+    // the stored `role` field is deleted.
+    const privileges =
+      args.role === "admin"
+        ? (["platform.admin", "org.create"] as const)
+        : args.role === "maker"
+          ? (["org.create"] as const)
+          : ([] as const);
+    await ctx.db.patch(args.id, {
+      privileges: [...privileges],
+    });
   },
 });
 
@@ -78,6 +94,7 @@ export const getUserProfile = authQuery({
 
     return {
       ...profile,
+      role: await getEffectiveLegacyRole(ctx, profile),
       profilePicUrl: profile.profilePic
         ? await ctx.storage.getUrl(profile.profilePic)
         : null,
@@ -115,7 +132,21 @@ export const getRole = authQuery({
 
     if (!profile) throw new ConvexError("User profile not found");
 
-    return profile.role;
+    // Derived legacy role from the new sources of truth.
+    const privileges = profile.privileges ?? [];
+    if (privileges.includes("platform.admin")) return "admin";
+    if (privileges.includes("org.create")) return "maker";
+    const memberships = await ctx.db
+      .query("memberships")
+      .withIndex("by_user", (q) => q.eq("userProfileId", profile._id))
+      .collect();
+    return memberships.some(
+      (m) =>
+        m.status === "active" &&
+        (m.role === "staff" || m.role === "admin" || m.role === "owner"),
+    )
+      ? "maker"
+      : "client";
   },
 });
 
@@ -130,7 +161,8 @@ export const createUserProfile = internalMutation({
       userId: args.userId,
       name: args.name,
       email: args.email,
-      role: "client",
+      privileges: [],
+      accountStatus: "active",
     });
   },
 });
@@ -146,7 +178,8 @@ export const createAdmin = internalMutation({
       userId: args.userId,
       name: args.name,
       email: args.email,
-      role: "admin",
+      privileges: ["platform.admin", "org.create"],
+      accountStatus: "active",
     });
   },
 });
@@ -162,7 +195,8 @@ export const createMaker = internalMutation({
       userId: args.userId,
       name: args.name,
       email: args.email,
-      role: "maker",
+      privileges: ["org.create"],
+      accountStatus: "active",
     });
   },
 });
@@ -171,10 +205,23 @@ export const getMakers = authQuery({
   role: ["admin", "maker"],
   args: {},
   handler: async (ctx) => {
-    const makers = await ctx.db
-      .query("userProfile")
-      .withIndex("by_role", (q) => q.eq("role", "maker"))
-      .collect();
+    // Makers = staff-tier org members, plus legacy org.create privilege holders.
+    const memberships = await ctx.db.query("memberships").collect();
+    const memberIds = new Set(
+      memberships
+        .filter(
+          (m) =>
+            m.status === "active" &&
+            (m.role === "staff" || m.role === "admin" || m.role === "owner"),
+        )
+        .map((m) => m.userProfileId),
+    );
+    const allProfiles = await ctx.db.query("userProfile").collect();
+    const makers = allProfiles.filter(
+      (profile) =>
+        memberIds.has(profile._id) ||
+        (profile.privileges ?? []).includes("org.create"),
+    );
 
     return Promise.all(
       makers.map(async (maker) => ({
@@ -209,6 +256,19 @@ export const banUser = authMutation({
       },
       headers,
     });
+    const target = await ctx.db
+      .query("userProfile")
+      .withIndex("by_userId", (q) => q.eq("userId", args.userId))
+      .first();
+    if (target) {
+      await ctx.db.patch(target._id, {
+        accountStatus: "suspended",
+        banReason: args.banReason ?? "No reason provided",
+        banExpiresAt: args.banExpiresIn
+          ? Date.now() + args.banExpiresIn * 1000
+          : undefined,
+      });
+    }
   },
 });
 
@@ -230,5 +290,16 @@ export const unbanUser = authMutation({
       },
       headers,
     });
+    const target = await ctx.db
+      .query("userProfile")
+      .withIndex("by_userId", (q) => q.eq("userId", args.userId))
+      .first();
+    if (target) {
+      await ctx.db.patch(target._id, {
+        accountStatus: "active",
+        banReason: undefined,
+        banExpiresAt: undefined,
+      });
+    }
   },
 });

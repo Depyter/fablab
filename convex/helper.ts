@@ -15,10 +15,101 @@ import { type RateLimitName, rateLimiter } from "./ratelimit";
 
 type Role = "admin" | "maker" | "client";
 type RoleCombo = Role | Role[];
+
+/** True when the profile is suspended and the ban has not expired. */
+export function isSuspendedProfile(
+  profile: { accountStatus?: string; banExpiresAt?: number },
+  now: number = Date.now(),
+): boolean {
+  return (
+    profile.accountStatus === "suspended" &&
+    (profile.banExpiresAt === undefined || profile.banExpiresAt > now)
+  );
+}
+
+export function assertNotSuspended(profile: {
+  accountStatus?: string;
+  banExpiresAt?: number;
+}): void {
+  if (isSuspendedProfile(profile)) {
+    throw new ConvexError("Account suspended");
+  }
+}
+
+/**
+ * Transitional legacy-tier check (Phase 1): legacy role names map to the
+ * new sources of truth — platform.admin privilege for "admin", and
+ * org.create privilege or any staff-tier org membership for "maker".
+ * A "client" tier in the list means any active authenticated user.
+ */
+async function profileHasAnyLegacyTier(
+  ctx: QueryCtx | MutationCtx,
+  profile: {
+    _id: Id<"userProfile">;
+    privileges?: ReadonlyArray<string>;
+  },
+  roles: Role[],
+): Promise<boolean> {
+  const privileges = profile.privileges ?? [];
+  const isPlatformAdmin = privileges.includes("platform.admin");
+  if (roles.includes("admin") && isPlatformAdmin) return true;
+  if (roles.includes("client")) return true;
+  if (roles.includes("maker")) {
+    if (isPlatformAdmin) return true;
+    return hasMakerTier(ctx, profile);
+  }
+  return false;
+}
 /**
  * @param roles - check if user profile is any of the roles
  * @param user - current logged in user
  */
+export type EffectiveLegacyRole = "admin" | "maker" | "client";
+
+type ProfileTierFields = {
+  _id: Id<"userProfile">;
+  privileges?: ReadonlyArray<string>;
+};
+
+type TierCtx = { db: QueryCtx["db"] };
+
+/** Maker tier (excluding platform admins): org.create privilege or staff-tier membership anywhere. */
+export async function hasMakerTier(
+  ctx: TierCtx,
+  profile: ProfileTierFields,
+): Promise<boolean> {
+  const privileges = profile.privileges ?? [];
+  if (privileges.includes("org.create")) return true;
+  const memberships = await ctx.db
+    .query("memberships")
+    .withIndex("by_user", (q) => q.eq("userProfileId", profile._id))
+    .collect();
+  return memberships.some(
+    (m) =>
+      m.status === "active" &&
+      (m.role === "staff" || m.role === "admin" || m.role === "owner"),
+  );
+}
+
+/** Derives the legacy role tier from privileges + memberships (transitional). */
+export async function getEffectiveLegacyRole(
+  ctx: TierCtx,
+  profile: ProfileTierFields,
+): Promise<EffectiveLegacyRole> {
+  const privileges = profile.privileges ?? [];
+  if (privileges.includes("platform.admin")) return "admin";
+  if (await hasMakerTier(ctx, profile)) return "maker";
+  return "client";
+}
+
+/** Platform admins and maker-tier users are "privileged" (legacy staff semantics). */
+export async function isPrivilegedProfile(
+  ctx: TierCtx,
+  profile: ProfileTierFields,
+): Promise<boolean> {
+  return (await getEffectiveLegacyRole(ctx, profile)) !== "client";
+}
+
 export async function checkAuthority(
   roles: RoleCombo,
   user: UserIdentity,
@@ -31,7 +122,9 @@ export async function checkAuthority(
 
   if (!profile) throw new ConvexError("User profile not found");
 
-  return roles.includes(profile.role);
+  assertNotSuspended(profile);
+  const roleList = Array.isArray(roles) ? roles : [roles];
+  return profileHasAnyLegacyTier(ctx, profile, roleList);
 }
 
 /**
@@ -107,9 +200,11 @@ export const authQuery = customQuery(query, {
 
     if (!profile) throw new ConvexError("User profile not found");
 
+    assertNotSuspended(profile);
+
     if (opts.role) {
       const roles = Array.isArray(opts.role) ? opts.role : [opts.role];
-      if (!roles.includes(profile.role)) {
+      if (!(await profileHasAnyLegacyTier(ctx, profile, roles))) {
         throw new ConvexError(
           "Unauthorized: You do not have the correct permissions to query.",
         );
@@ -136,6 +231,8 @@ export const authMutation = customMutation(mutation, {
 
     if (!profile) throw new ConvexError("User profile not found");
 
+    assertNotSuspended(profile);
+
     if (opts.rateLimit) {
       await rateLimiter.limit(ctx, opts.rateLimit, {
         key: profile._id,
@@ -145,7 +242,7 @@ export const authMutation = customMutation(mutation, {
 
     if (opts.role) {
       const roles = Array.isArray(opts.role) ? opts.role : [opts.role];
-      if (!roles.includes(profile.role)) {
+      if (!(await profileHasAnyLegacyTier(ctx, profile, roles))) {
         throw new ConvexError(
           "Unauthorized: You do not have the correct permissions to mutate.",
         );

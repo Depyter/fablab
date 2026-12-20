@@ -122,7 +122,7 @@
       }
     },
     {
-      "includes": ["convex/helper.ts"],
+      "includes": ["convex/helper.ts", "convex/lib/authz.ts"],
       "linter": {
         "rules": {
           "style": {

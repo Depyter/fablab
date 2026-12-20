@@ -26,7 +26,7 @@
     "test:once": "vitest run",
     "test:debug": "vitest --inspect-brk --no-file-parallelism",
     "test:coverage": "vitest run --coverage --coverage.reporter=text",
-    "verify:kernel": "vitest run shared/kernel.test.ts shared/schedule.test.ts shared/engines.test.ts shared/verification.test.ts shared/eventKernel.test.ts",
+    "verify:kernel": "vitest run shared/kernel.test.ts shared/schedule.test.ts shared/engines.test.ts shared/verification.test.ts shared/eventKernel.test.ts shared/policy.test.ts",
     "verify:z3": "node verification/z3-proofs.mjs",
     "verify:lemma": "lsc check --backend=dafny",
     "cf-typegen": "cf workers types"

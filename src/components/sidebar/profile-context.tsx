@@ -1,8 +1,17 @@
 import type { Doc } from "@convex/_generated/dataModel";
 import * as React from "react";
 
-export type CurrentUserProfile = Doc<"userProfile"> & {
+export type CurrentUserProfile = Omit<
+  Doc<"userProfile">,
+  "banReason" | "banExpiresAt"
+> & {
   profilePicUrl?: string | null;
+  /** Derived legacy tier returned by users.getUserProfile (not stored). */
+  role: "admin" | "maker" | "client";
+  banned?: boolean;
+  banReason?: string | null;
+  banExpiresAt?: number | null;
+  banExpires?: number | null;
 };
 
 interface ProfileContextType {

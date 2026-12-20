@@ -150,11 +150,14 @@ describe("Type-aware project workflows", () => {
     await flushScheduledFunctions(t);
 
     // Find the maker to pass when transitioning to approved
+    // (maker tier = org.create privilege without platform.admin)
     const makerId = await t.run(async (ctx) => {
-      const maker = await ctx.db
-        .query("userProfile")
-        .withIndex("by_role", (q) => q.eq("role", "maker"))
-        .first();
+      const profiles = await ctx.db.query("userProfile").collect();
+      const maker = profiles.find(
+        (p) =>
+          (p.privileges ?? []).includes("org.create") &&
+          !(p.privileges ?? []).includes("platform.admin"),
+      );
       return maker!._id;
     });
 

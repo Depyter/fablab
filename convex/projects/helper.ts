@@ -19,6 +19,7 @@ import {
   type ProjectStatusType,
   UserRole,
 } from "../constants";
+import { getEffectiveLegacyRole } from "../helper";
 
 /**
  * Builds the denormalized search text for a project.
@@ -1078,7 +1079,10 @@ export async function applyMakerAssignment(
 
   // ── Assignment / reassignment path ────────────────────────────────────────
   const makerProfile = await ctx.db.get(makerId);
-  if (!makerProfile || makerProfile.role !== UserRole.MAKER) {
+  if (
+    !makerProfile ||
+    (await getEffectiveLegacyRole(ctx, makerProfile)) !== "maker"
+  ) {
     throw new ConvexError("Assigned user must be a maker");
   }
 

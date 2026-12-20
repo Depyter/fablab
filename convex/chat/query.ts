@@ -2,7 +2,11 @@ import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
 import type { Doc } from "../_generated/dataModel";
 import { PROJECT_ARCHIVE_STATUSES } from "../constants";
-import { authQuery } from "../helper";
+import {
+  authQuery,
+  getEffectiveLegacyRole,
+  isPrivilegedProfile,
+} from "../helper";
 import { checkRoomMembership } from "./helper";
 
 const ARCHIVE_STATUSES = new Set(PROJECT_ARCHIVE_STATUSES);
@@ -10,7 +14,7 @@ const ARCHIVE_STATUSES = new Set(PROJECT_ARCHIVE_STATUSES);
 export const getRoom = authQuery({
   args: { roomId: v.id("rooms") },
   handler: async (ctx, args) => {
-    checkRoomMembership(args.roomId, ctx, ctx.profile);
+    await checkRoomMembership(args.roomId, ctx, ctx.profile);
     return await ctx.db.get(args.roomId);
   },
 });
@@ -22,7 +26,7 @@ export const getRoomMessages = authQuery({
     threadId: v.id("threads"),
   },
   handler: async (ctx, args) => {
-    checkRoomMembership(args.room, ctx, ctx.profile);
+    await checkRoomMembership(args.room, ctx, ctx.profile);
 
     const messages = await ctx.db
       .query("messages")
@@ -44,7 +48,7 @@ export const getRoomMessages = authQuery({
             const profile = await ctx.db.get(senderId);
             if (profile) {
               senderName = profile.name;
-              senderRole = profile.role;
+              senderRole = await getEffectiveLegacyRole(ctx, profile);
               if (profile.profilePic) {
                 senderProfilePicUrl = await ctx.storage.getUrl(
                   profile.profilePic,
@@ -105,8 +109,7 @@ export const getRooms = authQuery({
     // TODO: PAGINATED QUERY INSTEAD
     // TODO: Split this into lightweight room summaries plus per-room thread
     // queries as chat grows so the shell does not preload every thread up front.
-    const isStaff =
-      ctx.profile.role === "admin" || ctx.profile.role === "maker";
+    const isStaff = await isPrivilegedProfile(ctx, ctx.profile);
 
     const rooms: Doc<"rooms">[] = await (async () => {
       if (isStaff) return ctx.db.query("rooms").collect();
@@ -199,6 +202,7 @@ export const getRoomMembers = authQuery({
     return await Promise.all(
       validMembers.map(async (member) => ({
         ...member,
+        role: await getEffectiveLegacyRole(ctx, member),
         profilePicUrl: member.profilePic
           ? await ctx.storage.getUrl(member.profilePic)
           : null,
@@ -211,8 +215,14 @@ export const getAddableUsers = authQuery({
   args: { roomId: v.id("rooms") },
   handler: async (ctx, args) => {
     // Admins and makers can see all users — they can add anyone to any room
-    if (ctx.profile.role === "admin" || ctx.profile.role === "maker") {
-      return await ctx.db.query("userProfile").collect();
+    if (await isPrivilegedProfile(ctx, ctx.profile)) {
+      const all = await ctx.db.query("userProfile").collect();
+      return await Promise.all(
+        all.map(async (u) => ({
+          ...u,
+          role: await getEffectiveLegacyRole(ctx, u),
+        })),
+      );
     }
 
     // Clients can only see users who aren't already members
@@ -225,7 +235,13 @@ export const getAddableUsers = authQuery({
 
     const allUsers = await ctx.db.query("userProfile").collect();
 
-    return allUsers.filter((u) => !memberIds.has(u._id));
+    const addable = allUsers.filter((u) => !memberIds.has(u._id));
+    return await Promise.all(
+      addable.map(async (u) => ({
+        ...u,
+        role: await getEffectiveLegacyRole(ctx, u),
+      })),
+    );
   },
 });
 

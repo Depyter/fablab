@@ -6,11 +6,12 @@ import { overlapsTimeRange } from "../../src/lib/time-range";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
 import { ProjectStatus, UserRole } from "../constants";
+import { type EffectiveLegacyRole, getEffectiveLegacyRole } from "../helper";
 
-type CalendarRole = Doc<"userProfile">["role"];
+type CalendarRole = EffectiveLegacyRole;
 type CalendarQueryContext = {
   db: QueryCtx["db"];
-  profile: Pick<Doc<"userProfile">, "_id" | "role">;
+  profile: Pick<Doc<"userProfile">, "_id" | "privileges">;
 };
 
 /**
@@ -41,7 +42,8 @@ async function loadAvailableWorkshopSlots(
   services: CalendarBookingItem[];
   resources: CalendarBookingItem[];
 }> {
-  if (!isPrivilegedRole(ctx.profile.role)) {
+  const role = await getEffectiveLegacyRole(ctx, ctx.profile);
+  if (!isPrivilegedRole(role)) {
     return { services: [], resources: [] };
   }
 
@@ -148,14 +150,15 @@ function mapCalendarFrameResource(resource: Doc<"resources">) {
 export async function loadCalendarFrame(
   ctx: CalendarQueryContext,
 ): Promise<CalendarFrameData & { role: CalendarRole }> {
-  const isPrivileged = isPrivilegedRole(ctx.profile.role);
+  const role = await getEffectiveLegacyRole(ctx, ctx.profile);
+  const isPrivileged = isPrivilegedRole(role);
   const [services, resources] = await Promise.all([
     ctx.db.query("services").collect(),
     isPrivileged ? ctx.db.query("resources").collect() : Promise.resolve([]),
   ]);
 
   return {
-    role: ctx.profile.role,
+    role,
     services: services.map(mapCalendarFrameService),
     resources: resources.map(mapCalendarFrameResource),
   };
@@ -181,7 +184,8 @@ async function loadCandidateUsages(
 }
 
 async function loadOwnedProjectIds(ctx: CalendarQueryContext) {
-  if (ctx.profile.role === UserRole.CLIENT) {
+  const role = await getEffectiveLegacyRole(ctx, ctx.profile);
+  if (role === UserRole.CLIENT) {
     const projects = await ctx.db
       .query("projects")
       .withIndex("by_userProfile", (q) => q.eq("userId", ctx.profile._id))
@@ -190,7 +194,7 @@ async function loadOwnedProjectIds(ctx: CalendarQueryContext) {
     return new Set(projects.map((project) => project._id));
   }
 
-  if (ctx.profile.role === UserRole.MAKER) {
+  if (role === UserRole.MAKER) {
     const projects = await ctx.db
       .query("projects")
       .withIndex("by_assignedMaker", (q) =>
@@ -308,6 +312,7 @@ export async function loadCalendarBookings(
   ctx: CalendarQueryContext,
   range: CalendarBookingRange,
 ): Promise<CalendarBookingItem[]> {
+  const role = await getEffectiveLegacyRole(ctx, ctx.profile);
   const [usages, ownedProjectIds, allServices] = await Promise.all([
     loadCandidateUsages(ctx, range),
     loadOwnedProjectIds(ctx),
@@ -330,7 +335,7 @@ export async function loadCalendarBookings(
   });
 
   const visibleProjectIds = collectVisibleProjectIds({
-    role: ctx.profile.role,
+    role,
     ownedProjectIds,
     usages: nonWorkshopUsages,
   });
@@ -341,7 +346,7 @@ export async function loadCalendarBookings(
 
   const items = nonWorkshopUsages.map((usage) =>
     mapCalendarBookingItem({
-      role: ctx.profile.role,
+      role,
       ownedProjectIds,
       usage,
       projectById,
@@ -377,8 +382,9 @@ async function loadCandidateServiceProjects(
   //   - Admin  → full access (sees all)
   //   - Maker  → only assigned projects (via ownedProjectIds)
   //   - Client → only own projects (via ownedProjectIds)
+  const role = await getEffectiveLegacyRole(ctx, ctx.profile);
   const visibleProjects = candidateProjects.filter((project) => {
-    if (ctx.profile.role === UserRole.ADMIN) return true;
+    if (role === UserRole.ADMIN) return true;
     return ownedProjectIds.has(project._id);
   });
 
@@ -416,6 +422,7 @@ export async function loadServiceCalendarBookings(
   ctx: CalendarQueryContext,
   range: CalendarBookingRange,
 ): Promise<CalendarBookingItem[]> {
+  const role = await getEffectiveLegacyRole(ctx, ctx.profile);
   const projects = await loadCandidateServiceProjects(ctx, range);
 
   // Load client profiles for all visible projects
@@ -424,7 +431,7 @@ export async function loadServiceCalendarBookings(
 
   const items = projects.map((project) =>
     mapServiceBookingItem({
-      role: ctx.profile.role,
+      role,
       project,
       client: clientById.get(project.userId),
     }),

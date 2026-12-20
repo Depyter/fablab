@@ -64,7 +64,7 @@ export default defineConfig([
     },
   },
   {
-    files: ["convex/helper.ts"],
+    files: ["convex/helper.ts", "convex/lib/authz.ts"],
     rules: {
       "no-restricted-imports": "off",
     },

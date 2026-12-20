@@ -1,6 +1,7 @@
 import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { isPrivilegedProfile } from "../helper";
 
 /**
  * Check whether a user has access to a room.
@@ -14,7 +15,7 @@ export async function checkRoomMembership(
   profile: Doc<"userProfile">,
 ) {
   // Admins and makers have implicit access to all rooms
-  if (profile.role === "admin" || profile.role === "maker") return;
+  if (await isPrivilegedProfile(ctx, profile)) return;
 
   const membership = await ctx.db
     .query("roomMembers")

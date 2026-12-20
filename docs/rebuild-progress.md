@@ -1,0 +1,55 @@
+# Rebuild Progress — Intermediary Working Log
+
+Branch: `rebuild/backend-v2` (off `rewrite/move-to-tanstack-start`)
+Maintained by the agent across sessions. Read `convex/backend.md` (as-is map),
+`docs/system-diagram.md` (target architecture), and `docs/formal-verification.md`
+(verification rig) for the full picture.
+
+## Status
+
+- [x] **Phase 0 — FabLab kernel** — ported workflow/pricing/labTime to `shared/` (commit `932d959` includes 0.5)
+- [x] **Phase 0.5 — Generalized Event Kernel** — generic engines in `shared/`; FabLab rules isolated to `shared/presets/fablab/` (swappable)
+- [x] **Dependency upgrade** — latest compatible (commit `f3c63e5`); TS pinned to 6.x (typescript-eslint has no TS7 parser yet)
+- [x] **Phase 1 — Tenancy, Identity, AuthZ** — orgs/memberships/invites/audit, privilege-gated org creation, org-scoped + global suspension, Better Auth trigger sync (create/update/delete), legacy `role` dropped after live backfill
+- [ ] Phase 2 — Domain services (events/scheduling, catalog/inventory, files/moderation)
+- [ ] Phase 3 — Bookings core (projects/lines/payments/lifecycle/outbox)
+- [ ] Phase 4 — Comms + Notify
+- [ ] Phase 5+ — Publishing, registration ops, comms product, money/platform (see system-diagram.md)
+
+## Verification evidence (current)
+
+- `bun run verify:kernel` — 68 tests (fast-check properties + exhaustive finite checks, incl. 900-combination policy matrix)
+- `bun run test:once` — 278/278 pass (incl. 7 Phase 1 identity integration tests)
+- `bun run verify:z3` — 5 spec proofs (T1–T5)
+- `bun run verify:lemma` — Dafny proves `shared/verified/basisPoints.ts` (6 verified; needs `dafny` on PATH locally, CI installs it)
+- `bun run test:once` — 268/268 pass
+- `bun run check` — 0 errors (199 warnings: legacy convex rules downgraded to warn)
+- `bun run build` + `cf deploy --dry-run` (prod + preview modes) — pass
+- Runtime probe in real Convex isolate (2026-12-20): Intl/DST/TextDecoder/BigInt all present and correct; probe removed after use
+
+## Assumptions made while user sleeps (please confirm/correct)
+
+1. **Single-org-first, multi-tenant-ready:** `organizations` table + `orgId` on memberships from day one; FabLab will be the first org created via UI/admin flow. No org billing/quotas yet.
+2. **Org roles:** `owner > admin > staff > member` (legacy maker→staff, client→member). Platform-level legacy `role` on `userProfile` stays during transition; membership role is authoritative for new endpoints.
+3. **Org creation:** any authenticated active user can create an organization and becomes its owner.
+4. **Invitations:** email-based, 7-day expiry, roles admin/staff/member only (owner is granted in-app, never by invite). Accept requires matching profile email.
+5. **Suspension:** mirrored onto `userProfile` (`accountStatus`, `banReason`, `banExpiresAt`); expired bans auto-lift logically in wrappers. Ban/unban is legacy-admin only, synced to Better Auth best-effort via a scheduled internal action.
+6. **Phase 1 lands additively in `convex/`** (new `identity/` + `lib/authz.ts` + additive schema tables); legacy endpoints untouched until cutover phases.
+7. **Workshop sessions require a session** in the generalized model (from earlier discussion; legacy behavior preserved until Phase 2/3 cutover).
+
+## Open questions for the user (answered = update this file)
+
+1. Org creation: anyone-authenticated (assumed) vs admin-only? Should FabLab's own org be seeded as a fixed slug (`fablab`) at deploy time?
+2. Role naming in UI: keep FabLab words (Maker/Client) via presets, or generic Staff/Member everywhere?
+3. Invitations: email-only (assumed) vs also direct-add by user search once profiles exist?
+4. Suspension: hard-block everything (assumed) vs read-only access while suspended?
+5. Should the legacy global `role` on `userProfile` be dropped at Phase 1→2 cutover once memberships carry roles, or kept as platform-admin flag only?
+6. Phase 2 order preference: Events/Scheduling first, or Catalog/Inventory first?
+7. Payments in generalized model: manual recording only (assumed for now), or card provider integration scoped into Phase 3?
+
+## Working agreements
+
+- Generic kernel first; FabLab specifics only in `shared/presets/fablab/` (and later `convex/presets` equivalents if any).
+- Every kernel primitive ships with tests; money/time/workflow invariants get property/exhaustive/Z3/Lemma treatment per `docs/formal-verification.md`.
+- Review (tests + lint + build) before marking a phase done; commit per completed phase.
+- Check `node_modules/convex/docs/` (installed version) before using unfamiliar Convex APIs; probe the real deployment for runtime questions when a definitive answer matters.

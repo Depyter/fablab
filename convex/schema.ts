@@ -10,7 +10,6 @@ import {
   ResourceStatus,
   ResourceUnit,
   ServiceStatus,
-  UserRole,
 } from "./constants";
 
 export default defineSchema({
@@ -294,6 +293,63 @@ export default defineSchema({
     files: v.optional(v.array(v.id("_storage"))),
   }),
 
+  // --------------------------------------------------------
+  // PHASE 1: TENANCY, IDENTITY, AUTHZ (generic)
+  // --------------------------------------------------------
+  organizations: defineTable({
+    name: v.string(),
+    slug: v.string(),
+    timeZone: v.string(),
+    currency: v.string(),
+    status: v.union(v.literal("active"), v.literal("archived")),
+  })
+    .index("by_slug", ["slug"])
+    .index("by_status", ["status"]),
+
+  memberships: defineTable({
+    organizationId: v.id("organizations"),
+    userProfileId: v.id("userProfile"),
+    role: v.union(
+      v.literal("owner"),
+      v.literal("admin"),
+      v.literal("staff"),
+      v.literal("member"),
+    ),
+    status: v.union(v.literal("active"), v.literal("suspended")),
+  })
+    .index("by_org_user", ["organizationId", "userProfileId"])
+    .index("by_user", ["userProfileId"])
+    .index("by_org_role", ["organizationId", "role"]),
+
+  invitations: defineTable({
+    organizationId: v.id("organizations"),
+    email: v.string(),
+    role: v.union(v.literal("admin"), v.literal("staff"), v.literal("member")),
+    invitedBy: v.id("userProfile"),
+    status: v.union(
+      v.literal("pending"),
+      v.literal("accepted"),
+      v.literal("revoked"),
+      v.literal("expired"),
+    ),
+    expiresAt: v.number(),
+    acceptedBy: v.optional(v.id("userProfile")),
+  })
+    .index("by_org_email", ["organizationId", "email"])
+    .index("by_email", ["email"])
+    .index("by_org_status", ["organizationId", "status"]),
+
+  auditEvents: defineTable({
+    organizationId: v.optional(v.id("organizations")),
+    actorProfileId: v.optional(v.id("userProfile")),
+    action: v.string(),
+    targetType: v.string(),
+    targetId: v.string(),
+    details: v.optional(v.string()),
+  })
+    .index("by_org", ["organizationId"])
+    .index("by_actor", ["actorProfileId"]),
+
   rooms: defineTable({
     name: v.string(),
     color: v.string(),
@@ -354,14 +410,19 @@ export default defineSchema({
     profilePic: v.optional(v.id("_storage")),
     name: v.string(),
     email: v.string(),
-    role: v.union(
-      v.literal(UserRole.ADMIN),
-      v.literal(UserRole.MAKER),
-      v.literal(UserRole.CLIENT),
+    // Platform privileges (generic-first tenancy): e.g. "org.create".
+    privileges: v.optional(
+      v.array(v.union(v.literal("platform.admin"), v.literal("org.create"))),
     ),
+    // Mirrored suspension state (source of truth: Better Auth ban fields,
+    // synced via triggers; also set directly by platform-admin actions).
+    accountStatus: v.optional(
+      v.union(v.literal("active"), v.literal("suspended")),
+    ),
+    banReason: v.optional(v.string()),
+    banExpiresAt: v.optional(v.number()),
   })
     .index("by_userId", ["userId"])
-    .index("by_role", ["role"])
     .searchIndex("search_email", {
       searchField: "email",
     }),

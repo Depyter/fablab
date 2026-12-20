@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import type { Id } from "../_generated/dataModel";
-import { authQuery } from "../helper";
+import { authQuery, getEffectiveLegacyRole } from "../helper";
 
 export const getResources = authQuery({
   role: ["admin", "maker"],
@@ -30,7 +30,8 @@ export const getBookings = authQuery({
     date: v.number(),
   },
   handler: async (ctx, args) => {
-    const { role, _id: callerId } = ctx.profile;
+    const { _id: callerId } = ctx.profile;
+    const role = await getEffectiveLegacyRole(ctx, ctx.profile);
     const nextDay = args.date + 24 * 60 * 60 * 1000;
 
     // Pre-fetch client's project IDs to check ownership without exposing others'

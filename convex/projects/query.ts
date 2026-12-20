@@ -12,8 +12,7 @@ import {
 } from "../../src/lib/lab-time";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
-import { UserRole } from "../constants";
-import { authQuery } from "../helper";
+import { authQuery, getEffectiveLegacyRole } from "../helper";
 
 const PROJECT_WEEK_STARTS_ON = 1 as const;
 type StatusUnion =
@@ -117,10 +116,11 @@ export const getProjects = authQuery({
     assignedToMe: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
-    const { role, _id: callerId } = ctx.profile;
-    const isPrivileged = role === UserRole.ADMIN || role === UserRole.MAKER;
+    const { _id: callerId } = ctx.profile;
+    const role = await getEffectiveLegacyRole(ctx, ctx.profile);
+    const isPrivileged = role !== "client";
     const filterByAssignedMaker =
-      args.assignedToMe === true && role === UserRole.MAKER;
+      args.assignedToMe === true && role === "maker";
     const searchText = args.searchText?.trim();
     const projectType = args.type;
 
@@ -298,8 +298,9 @@ export const getProjects = authQuery({
 export const getAssignedProjectIds = authQuery({
   args: {},
   handler: async (ctx) => {
-    const { role, _id: callerId } = ctx.profile;
-    if (role !== UserRole.MAKER) return [];
+    const { _id: callerId } = ctx.profile;
+    const role = await getEffectiveLegacyRole(ctx, ctx.profile);
+    if (role !== "maker") return [];
 
     const projects = await ctx.db
       .query("projects")
@@ -370,12 +371,10 @@ export const getProject = authQuery({
 
     // Access control: admin and maker see all projects;
     // client sees only their own.
-    const { role, _id: callerId } = ctx.profile;
+    const { _id: callerId } = ctx.profile;
+    const role = await getEffectiveLegacyRole(ctx, ctx.profile);
 
-    const canView =
-      role === UserRole.ADMIN ||
-      role === UserRole.MAKER ||
-      project.userId === callerId;
+    const canView = role !== "client" || project.userId === callerId;
 
     if (!canView) {
       throw new ConvexError("You do not have permission to view this project.");
@@ -594,8 +593,9 @@ export const getWorkshopEvents = authQuery({
     }
     // "all" → no time filter
 
-    const { role, _id: callerId } = ctx.profile;
-    const isPrivileged = role === UserRole.ADMIN || role === UserRole.MAKER;
+    const { _id: callerId } = ctx.profile;
+    const role = await getEffectiveLegacyRole(ctx, ctx.profile);
+    const isPrivileged = role !== "client";
 
     // ── For clients: discover upcoming + see own attended past ──────────
     if (!isPrivileged) {

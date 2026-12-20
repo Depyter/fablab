@@ -9,7 +9,13 @@ import { getWorkflow } from "../../src/lib/project-workflow";
 import type { Id } from "../_generated/dataModel";
 import { internalMutation, type MutationCtx } from "../_generated/server";
 import { PROJECT_ARCHIVE_STATUSES, type ProjectStatusType } from "../constants";
-import { authMutation, checkAuthority, claimFiles } from "../helper";
+import {
+  authMutation,
+  checkAuthority,
+  claimFiles,
+  getEffectiveLegacyRole,
+  isPrivilegedProfile,
+} from "../helper";
 import {
   applyMakerAssignment,
   applyStatusChange,
@@ -995,8 +1001,7 @@ export const updateOwnProjectDetails = authMutation({
     const service = await ctx.db.get(project.service);
     if (!service) throw new ConvexError("Service not found.");
 
-    const isPrivileged =
-      ctx.profile.role === "admin" || ctx.profile.role === "maker";
+    const isPrivileged = await isPrivilegedProfile(ctx, ctx.profile);
 
     if (!isPrivileged && project.userId !== ctx.profile._id) {
       throw new ConvexError("You do not own this project.");
@@ -1053,10 +1058,11 @@ export const updateOwnProjectDetails = authMutation({
     }
     await scheduleProjectUpdateEmail(ctx, args.projectId);
 
+    const effectiveRole = await getEffectiveLegacyRole(ctx, ctx.profile);
     const actorLabel =
-      ctx.profile.role === "client"
+      effectiveRole === "client"
         ? "Client"
-        : ctx.profile.role === "admin"
+        : effectiveRole === "admin"
           ? "Admin"
           : "Maker";
 
