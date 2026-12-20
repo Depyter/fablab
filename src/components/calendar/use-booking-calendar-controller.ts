@@ -1,5 +1,6 @@
 import { api } from "@convex/_generated/api";
 import type { Id } from "@convex/_generated/dataModel";
+import { useLocation } from "@tanstack/react-router";
 import { useQuery } from "convex/react";
 
 import * as React from "react";
@@ -22,9 +23,13 @@ import {
 } from "./calendar-state";
 
 function useCreateBookingCalendarController() {
-  const pathname = usePathname();
-  const searchParams = useSearchParams();
-  const profile = useProfile();
+  const location = useLocation();
+  const pathname = location.pathname;
+  const searchParams = React.useMemo(
+    () => new URLSearchParams(location.searchStr),
+    [location.searchStr],
+  );
+  const { profile } = useProfile();
   const isAdminOrMaker = profile?.role === "admin" || profile?.role === "maker";
   const initialState = React.useMemo(
     () => ({
@@ -46,7 +51,7 @@ function useCreateBookingCalendarController() {
   const [isDetailsOpen, setIsDetailsOpen] = React.useState(false);
 
   const syncFromSearch = React.useCallback(
-    (nextSearch: URLSearchParams | ReadonlyURLSearchParams) => {
+    (nextSearch: URLSearchParams) => {
       const nextDate = getCalendarSelectedDate(
         nextSearch.get("date"),
         getCurrentTimestamp(),

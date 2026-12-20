@@ -1,6 +1,7 @@
 import { api } from "@convex/_generated/api";
 import type { Id } from "@convex/_generated/dataModel";
 import usePresence from "@convex-dev/presence/react";
+import { useLocation } from "@tanstack/react-router";
 import { useQuery } from "convex/react";
 
 import { Skeleton } from "@/components/ui/skeleton";
@@ -161,7 +162,8 @@ export function PresenceIndicator({
  * Reads the active thread + room from the URL and the current user from the profile query.
  */
 export function ChatPresenceWidget() {
-  const pathname = usePathname();
+  const location = useLocation();
+  const pathname = location.pathname;
   const profile = useQuery(api.users.getUserProfile);
 
   const chatMatch = pathname.match(/^\/dashboard\/chat\/([^/]+)\/([^/]+)/);

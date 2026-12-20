@@ -7,7 +7,7 @@ import { components, internal } from "./_generated/api";
 import type { DataModel } from "./_generated/dataModel";
 import authConfig from "./auth.config";
 import authSchema from "./betterAuth/schema";
-import { authQuery } from "./helper";
+import { authzQuery } from "./lib/authz";
 
 const authfunctions: AuthFunctions = internal.auth;
 
@@ -109,7 +109,7 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
       },
     },
     onAPIError: {
-      errorURL: "/error",
+      errorURL: "/login",
     },
     database: authComponent.adapter(ctx),
 
@@ -189,9 +189,9 @@ export const createAuth = (ctx: GenericCtx<DataModel>) => {
 
 export const { getAuthUser } = authComponent.clientApi();
 
-export const getCurrentUser = authQuery({
+export const getCurrentUser = authzQuery({
   args: {},
   handler: async (ctx) => {
-    return ctx.auth.getUserIdentity();
+    return ctx.actor.user;
   },
 });

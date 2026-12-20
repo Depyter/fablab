@@ -6,7 +6,6 @@ import { checkInCodeFor } from "../../shared/checkin";
 import { toCsv } from "../../shared/csv";
 import { validateForm } from "../../shared/forms";
 import type { Doc, Id } from "../_generated/dataModel";
-import { isSuspendedProfile } from "../helper";
 import { writeAudit } from "../lib/audit";
 import {
   type Actor,
@@ -16,6 +15,7 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../lib/authz";
+import { isSuspendedProfile } from "../lib/profileHelpers";
 
 const SEAT_HOLDING = [
   "registered",

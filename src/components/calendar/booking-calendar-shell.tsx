@@ -1,22 +1,17 @@
+import { useNavigate } from "@tanstack/react-router";
 import * as React from "react";
 import { ProjectDetails } from "@/components/projects/project-details";
 import { CalendarContentLoadingState } from "./calendar-loading";
 import { useBookingCalendarController } from "./use-booking-calendar-controller";
 
-const BookingCalendarClient = dynamic(
-  () =>
-    import("./booking-calendar-view").then(
-      (module) => module.BookingCalendarView,
-    ),
-  {
-    loading: () => (
-      <CalendarContentLoadingState viewMode="day" activeTab="services" />
-    ),
-  },
+const BookingCalendarClient = React.lazy(() =>
+  import("./booking-calendar-view").then((module) => ({
+    default: module.BookingCalendarView,
+  })),
 );
 
 export function BookingCalendarShell() {
-  const router = useRouter();
+  const navigate = useNavigate();
   const controller = useBookingCalendarController();
 
   return (
@@ -37,9 +32,10 @@ export function BookingCalendarShell() {
             onSelectDay={controller.handleOpenDay}
             onOpenProjectDetails={controller.handleOpenProjectDetails}
             onOpenWorkshopEvent={(serviceId, startTime) => {
-              router.push(
-                `/dashboard/workshops?service=${serviceId}&startTime=${startTime}`,
-              );
+              navigate({
+                to: "/dashboard/workshops",
+                search: { service: serviceId, startTime },
+              });
             }}
             activeTab={controller.activeTab}
             isAdminOrMaker={controller.isAdminOrMaker}

@@ -11,13 +11,12 @@ import {
   type MutationCtx,
   type QueryCtx,
 } from "../_generated/server";
-import {
-  getSafeProfilePicUrl,
-  isStorageFlagged,
-  isSuspendedProfile,
-} from "../helper";
 import { writeAudit } from "../lib/audit";
 import { authzMutation, authzQuery } from "../lib/authz";
+import {
+  getSafeProfilePicUrl,
+  isSuspendedProfile,
+} from "../lib/profileHelpers";
 
 async function findProfileByAuthSubject(
   ctx: Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">,
@@ -349,36 +348,35 @@ export const updateMyProfile = authzMutation({
     }
     if (args.profilePic !== undefined) {
       const profilePicId = args.profilePic;
-      if (await isStorageFlagged(ctx, profilePicId)) {
+      const record = await ctx.db
+        .query("fileRecords")
+        .withIndex("by_storage", (q) => q.eq("storageId", profilePicId))
+        .first();
+      if (!record) throw new ConvexError("File not found");
+      if (
+        record.status === "flagged" ||
+        record.moderationStatus === "flagged"
+      ) {
         throw new ConvexError("File is flagged and cannot be used");
       }
-      const legacy = await ctx.db
-        .query("files")
-        .withIndex("by_storageId", (q) => q.eq("storageId", profilePicId))
-        .first();
-      if (legacy) {
-        if (legacy.uploadedBy !== profileId) {
-          throw new ConvexError("You do not own this file");
-        }
-        if (legacy.status !== "claimed") {
-          await ctx.db.patch("files", legacy._id, { status: "claimed" });
+      if (record.uploadedBy !== profileId) {
+        throw new ConvexError("You do not own this file");
+      }
+      if (record.status === "claimed") {
+        const claimedBySameProfile =
+          record.claimedByType === "userProfile" &&
+          record.claimedById === profileId;
+        if (!claimedBySameProfile) {
+          throw new ConvexError(
+            "File has already been claimed by another record",
+          );
         }
       } else {
-        const gateway = await ctx.db
-          .query("fileRecords")
-          .withIndex("by_storage", (q) => q.eq("storageId", profilePicId))
-          .first();
-        if (!gateway) throw new ConvexError("File not found");
-        if (gateway.uploadedBy !== profileId) {
-          throw new ConvexError("You do not own this file");
-        }
-        if (gateway.status !== "claimed") {
-          await ctx.db.patch("fileRecords", gateway._id, {
-            status: "claimed",
-            claimedByType: "userProfile",
-            claimedById: profileId,
-          });
-        }
+        await ctx.db.patch("fileRecords", record._id, {
+          status: "claimed",
+          claimedByType: "userProfile",
+          claimedById: profileId,
+        });
       }
       patch.profilePic = profilePicId;
     }

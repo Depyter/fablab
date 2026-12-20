@@ -7,7 +7,7 @@ import { ConvexError, v } from "convex/values";
 import { buildIcalFeed } from "../../shared/ical";
 import type { Doc } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
-import { publicQuery } from "../helper";
+import { publicQuery } from "../lib/authz";
 
 const MAX_SEARCH_LENGTH = 200;
 const MAX_CATEGORY_LENGTH = 80;

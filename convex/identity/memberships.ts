@@ -3,7 +3,6 @@
 import { ConvexError, v } from "convex/values";
 import { hasPlatformPrivilege } from "../../shared/policy";
 import { authComponent } from "../auth";
-import { getSafeProfilePicUrl } from "../helper";
 import { writeAudit } from "../lib/audit";
 import {
   authzMutation,
@@ -13,6 +12,7 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../lib/authz";
+import { getSafeProfilePicUrl } from "../lib/profileHelpers";
 
 const INVITE_TTL_MS = 7 * 24 * 3600_000;
 

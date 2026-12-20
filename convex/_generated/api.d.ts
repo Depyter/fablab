@@ -42,6 +42,7 @@ import type * as identity_organizations from "../identity/organizations.js";
 import type * as identity_profiles from "../identity/profiles.js";
 import type * as lib_audit from "../lib/audit.js";
 import type * as lib_authz from "../lib/authz.js";
+import type * as lib_profileHelpers from "../lib/profileHelpers.js";
 import type * as materials_mutate from "../materials/mutate.js";
 import type * as materials_query from "../materials/query.js";
 import type * as moderation from "../moderation.js";
@@ -112,6 +113,7 @@ declare const fullApi: ApiFromModules<{
   "identity/profiles": typeof identity_profiles;
   "lib/audit": typeof lib_audit;
   "lib/authz": typeof lib_authz;
+  "lib/profileHelpers": typeof lib_profileHelpers;
   "materials/mutate": typeof materials_mutate;
   "materials/query": typeof materials_query;
   moderation: typeof moderation;

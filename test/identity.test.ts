@@ -1100,19 +1100,22 @@ describe("Phase 1 review regressions", () => {
       ctx.storage.store(new Blob(["pic"], { type: "image/png" })),
     );
     const fileId = await t.run((ctx) =>
-      ctx.db.insert("files", {
+      ctx.db.insert("fileRecords", {
         originalName: "pic.png",
         storageId,
-        type: "image/png",
-        status: "orphaned",
+        mimeType: "image/png",
+        status: "pending",
+        moderationStatus: "pending",
         uploadedBy: makerId,
       }),
     );
     await tMaker.mutation(api.identity.profiles.updateMyProfile, {
       profilePic: storageId,
     });
-    const claimed = await t.run((ctx) => ctx.db.get("files", fileId));
+    const claimed = await t.run((ctx) => ctx.db.get("fileRecords", fileId));
     expect(claimed?.status).toBe("claimed");
+    expect(claimed?.claimedByType).toBe("userProfile");
+    expect(claimed?.claimedById).toBe(makerId);
     const makerAfter = await t.run((ctx) => ctx.db.get("userProfile", makerId));
     expect(makerAfter?.profilePic).toBe(storageId);
 
@@ -1122,21 +1125,62 @@ describe("Phase 1 review regressions", () => {
       }),
     ).rejects.toThrow(/do not own/);
 
+    const sharedStorageId = await t.run((ctx) =>
+      ctx.storage.store(new Blob(["shared"], { type: "image/png" })),
+    );
+    await t.run((ctx) =>
+      ctx.db.insert("fileRecords", {
+        originalName: "shared.png",
+        storageId: sharedStorageId,
+        mimeType: "image/png",
+        status: "claimed",
+        moderationStatus: "clean",
+        uploadedBy: makerId,
+        claimedByType: "project",
+        claimedById: "other-project",
+      }),
+    );
+    await expect(
+      tMaker.mutation(api.identity.profiles.updateMyProfile, {
+        profilePic: sharedStorageId,
+      }),
+    ).rejects.toThrow(/already been claimed/);
+
     const flaggedStorageId = await t.run((ctx) =>
       ctx.storage.store(new Blob(["bad"], { type: "image/png" })),
     );
     await t.run(async (ctx) => {
-      await ctx.db.insert("files", {
+      await ctx.db.insert("fileRecords", {
         originalName: "bad.png",
         storageId: flaggedStorageId,
-        type: "image/png",
-        status: "flagged",
+        mimeType: "image/png",
+        status: "pending",
+        moderationStatus: "flagged",
         uploadedBy: makerId,
       });
     });
     await expect(
       tMaker.mutation(api.identity.profiles.updateMyProfile, {
         profilePic: flaggedStorageId,
+      }),
+    ).rejects.toThrow(/flagged/);
+
+    const flaggedStatusStorageId = await t.run((ctx) =>
+      ctx.storage.store(new Blob(["bad-status"], { type: "image/png" })),
+    );
+    await t.run(async (ctx) => {
+      await ctx.db.insert("fileRecords", {
+        originalName: "bad-status.png",
+        storageId: flaggedStatusStorageId,
+        mimeType: "image/png",
+        status: "flagged",
+        moderationStatus: "clean",
+        uploadedBy: makerId,
+      });
+    });
+    await expect(
+      tMaker.mutation(api.identity.profiles.updateMyProfile, {
+        profilePic: flaggedStatusStorageId,
       }),
     ).rejects.toThrow(/flagged/);
 
@@ -1149,30 +1193,30 @@ describe("Phase 1 review regressions", () => {
       }),
     ).rejects.toThrow(/File not found/);
 
-    // Flagged profile picture must not be exposed by getMyProfile/listMembers.
+    // Legacy files-table rows are ignored: only files-gateway records count,
+    // so a blob with no gateway record resolves to no URL.
+    const legacyOnlyStorageId = await t.run((ctx) =>
+      ctx.storage.store(new Blob(["legacy-only"], { type: "image/png" })),
+    );
     await t.run(async (ctx) => {
       await ctx.db.insert("files", {
-        originalName: "flagged-profile.png",
-        storageId: flaggedStorageId,
+        originalName: "legacy-only.png",
+        storageId: legacyOnlyStorageId,
         type: "image/png",
-        status: "flagged",
+        status: "claimed",
         uploadedBy: makerId,
       });
       await ctx.db.patch("userProfile", makerId, {
-        profilePic: flaggedStorageId,
+        profilePic: legacyOnlyStorageId,
       });
     });
-    const myProfile = await tMaker.query(
+    const myProfileLegacyOnly = await tMaker.query(
       api.identity.profiles.getMyProfile,
       {},
     );
-    expect(myProfile.profilePicUrl).toBeNull();
-    const members = await tMaker.query(api.identity.memberships.listMembers, {
-      organizationId,
-    });
-    const makerRow = members.find((m) => m.userProfileId === makerId);
-    expect(makerRow?.profilePicUrl).toBeNull();
+    expect(myProfileLegacyOnly.profilePicUrl).toBeNull();
 
+    // Flagged profile picture must not be exposed by getMyProfile/listMembers.
     const gatewayFlaggedStorageId = await t.run((ctx) =>
       ctx.storage.store(new Blob(["gateway-bad"], { type: "image/png" })),
     );
@@ -1194,6 +1238,11 @@ describe("Phase 1 review regressions", () => {
       {},
     );
     expect(myProfileGateway.profilePicUrl).toBeNull();
+    const members = await tMaker.query(api.identity.memberships.listMembers, {
+      organizationId,
+    });
+    const makerRow = members.find((m) => m.userProfileId === makerId);
+    expect(makerRow?.profilePicUrl).toBeNull();
 
     // Name changes sync to Better Auth so onUpdate cannot overwrite locally.
     const baId = await createBetterAuthUser(t, {

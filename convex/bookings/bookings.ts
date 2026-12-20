@@ -12,7 +12,6 @@ import { quotePriceBook } from "../../shared/pricingEngine";
 import type { Doc, Id } from "../_generated/dataModel";
 import { toKernelBook } from "../catalog/priceBooks";
 import { createRegistrationRecord } from "../events/registrations";
-import { isSuspendedProfile } from "../helper";
 import { writeAudit } from "../lib/audit";
 import {
   authzMutation,
@@ -21,6 +20,7 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../lib/authz";
+import { isSuspendedProfile } from "../lib/profileHelpers";
 import { type BookingActorKind, transitionBooking } from "./lifecycle";
 import { emitDomainEvent } from "./outbox";
 

@@ -8,7 +8,6 @@ import { idempotencyKey as buildIdempotencyKey } from "../../shared/notification
 import type { Relationship } from "../../shared/policy";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
-import { isSuspendedProfile } from "../helper";
 import { writeAudit } from "../lib/audit";
 import {
   type Actor,
@@ -17,6 +16,7 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../lib/authz";
+import { isSuspendedProfile } from "../lib/profileHelpers";
 
 type ReadCtx = { db: QueryCtx["db"] };
 type WriteCtx = { db: MutationCtx["db"] };

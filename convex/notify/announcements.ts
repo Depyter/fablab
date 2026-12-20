@@ -6,7 +6,6 @@
 import { ConvexError, v } from "convex/values";
 import { idempotencyKey as buildIdempotencyKey } from "../../shared/notifications";
 import type { Id } from "../_generated/dataModel";
-import { isSuspendedProfile } from "../helper";
 import { writeAudit } from "../lib/audit";
 import {
   authzMutation,
@@ -14,6 +13,7 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../lib/authz";
+import { isSuspendedProfile } from "../lib/profileHelpers";
 import { getPreferencesFor } from "./preferences";
 import { enqueueNotification } from "./queue";
 

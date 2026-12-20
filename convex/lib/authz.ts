@@ -16,8 +16,8 @@ import {
   type QueryCtx,
   query,
 } from "../_generated/server";
-import { isSuspendedProfile } from "../helper";
 import { type RateLimitName, rateLimiter } from "../ratelimit";
+import { isSuspendedProfile } from "./profileHelpers";
 
 export interface Actor {
   user: UserIdentity;
@@ -170,6 +170,9 @@ export const authzQuery = customQuery(query, {
     args,
   }),
 });
+
+/** Public (unauthenticated) query wrapper for rebuilt modules. */
+export const publicQuery = query;
 
 export const authzMutation = customMutation(mutation, {
   args: orgIdArg,

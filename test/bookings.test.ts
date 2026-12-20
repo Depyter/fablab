@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
+import type { Id } from "../convex/_generated/dataModel";
 import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
 import { flushScheduledFunctions, setupUsers } from "./helper";
 
@@ -32,7 +33,7 @@ async function setupOrg(ctx: Ctx) {
   return organizationId;
 }
 
-async function setupShop(ctx: Ctx, organizationId: string) {
+async function setupShop(ctx: Ctx, organizationId: Id<"organizations">) {
   const { priceBookId } = await ctx.tMaker.mutation(
     api.catalog.priceBooks.createPriceBook,
     { organizationId, name: "Shop", currency: "PHP" },

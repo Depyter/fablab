@@ -11,9 +11,9 @@ import {
 import { applyQuietHoursZoned } from "../../shared/zonedTime";
 import type { Id } from "../_generated/dataModel";
 import { internalMutation, type MutationCtx } from "../_generated/server";
-import { isSuspendedProfile } from "../helper";
 import { writeAudit } from "../lib/audit";
 import { authzQuery, requireOrganization, requirePolicy } from "../lib/authz";
+import { isSuspendedProfile } from "../lib/profileHelpers";
 import { getPreferencesFor } from "./preferences";
 import {
   cancelNotificationsForAggregate,

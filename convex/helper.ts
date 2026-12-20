@@ -13,30 +13,19 @@ import {
   type QueryCtx,
   query,
 } from "./_generated/server";
+import { assertNotSuspended, isSuspendedProfile } from "./lib/profileHelpers";
 import { type RateLimitName, rateLimiter } from "./ratelimit";
+
+export { publicQuery } from "./lib/authz";
+export {
+  assertNotSuspended,
+  getSafeProfilePicUrl,
+  isStorageFlagged,
+  isSuspendedProfile,
+} from "./lib/profileHelpers";
 
 type Role = "admin" | "maker" | "client";
 type RoleCombo = Role | Role[];
-
-/** True when the profile is suspended and the ban has not expired. */
-export function isSuspendedProfile(
-  profile: { accountStatus?: string; banExpiresAt?: number },
-  now: number = Date.now(),
-): boolean {
-  return (
-    profile.accountStatus === "suspended" &&
-    (profile.banExpiresAt === undefined || profile.banExpiresAt > now)
-  );
-}
-
-export function assertNotSuspended(profile: {
-  accountStatus?: string;
-  banExpiresAt?: number;
-}): void {
-  if (isSuspendedProfile(profile)) {
-    throw new ConvexError("Account suspended");
-  }
-}
 
 /**
  * Transitional legacy-tier check (Phase 1): legacy role names map to the
@@ -108,39 +97,6 @@ export async function isPrivilegedProfile(
   profile: ProfileTierFields,
 ): Promise<boolean> {
   return (await getEffectiveLegacyRole(ctx, profile)) !== "client";
-}
-
-/** True when the storage blob is flagged in the legacy files table or gateway. */
-export async function isStorageFlagged(
-  ctx: {
-    db: Pick<QueryCtx, "db">["db"] | Pick<MutationCtx, "db">["db"];
-  },
-  storageId: Id<"_storage">,
-): Promise<boolean> {
-  const legacy = await ctx.db
-    .query("files")
-    .withIndex("by_storageId", (q) => q.eq("storageId", storageId))
-    .first();
-  if (legacy?.status === "flagged") return true;
-  const gateway = await ctx.db
-    .query("fileRecords")
-    .withIndex("by_storage", (q) => q.eq("storageId", storageId))
-    .first();
-  if (!gateway) return false;
-  return gateway.status === "flagged" || gateway.moderationStatus === "flagged";
-}
-
-/** Storage URL for a profile picture, or null when missing/flagged/moderated. */
-export async function getSafeProfilePicUrl(
-  ctx: {
-    db: Pick<QueryCtx, "db">["db"] | Pick<MutationCtx, "db">["db"];
-    storage: Pick<QueryCtx, "storage">["storage"];
-  },
-  storageId: Id<"_storage"> | undefined,
-): Promise<string | null> {
-  if (!storageId) return null;
-  if (await isStorageFlagged(ctx, storageId)) return null;
-  return await ctx.storage.getUrl(storageId);
 }
 
 export async function checkAuthority(
@@ -286,7 +242,6 @@ export const authMutation = customMutation(mutation, {
   },
 });
 
-export const publicQuery = query;
 export const publicMutation = mutation;
 
 const profileBySubjectRef = makeFunctionReference<
