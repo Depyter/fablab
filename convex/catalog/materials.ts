@@ -178,6 +178,56 @@ export const updateMaterial = authzMutation({
   },
 });
 
+/**
+ * Apply a ledger-backed stock delta in the caller's transaction.
+ * Throws ConvexError when the movement would go below zero or the
+ * referenceId was already used for this material (replay-safe).
+ */
+export async function applyStockDelta(
+  ctx: { db: import("../_generated/server").MutationCtx["db"] },
+  args: {
+    material: Doc<"catalogMaterials">;
+    deltaMilli: number;
+    reason: "initial" | "usage" | "restore" | "adjustment";
+    actorProfileId?: Id<"userProfile">;
+    referenceId?: string;
+  },
+): Promise<number> {
+  if (args.deltaMilli === 0) {
+    throw new ConvexError("deltaMilli must not be zero");
+  }
+  if (args.referenceId) {
+    const prior = await ctx.db
+      .query("stockMovements")
+      .withIndex("by_material", (q) => q.eq("materialId", args.material._id))
+      .collect();
+    if (prior.some((m) => m.referenceId === args.referenceId)) {
+      throw new ConvexError(`Duplicate stock reference: ${args.referenceId}`);
+    }
+  }
+  let next: number;
+  try {
+    next = applyStockMovement({
+      currentMilli: args.material.currentStockMilli,
+      deltaMilli: args.deltaMilli,
+    });
+  } catch {
+    throw new ConvexError("Insufficient stock for this movement");
+  }
+  await ctx.db.patch("catalogMaterials", args.material._id, {
+    currentStockMilli: next,
+  });
+  await ctx.db.insert("stockMovements", {
+    organizationId: args.material.organizationId,
+    materialId: args.material._id,
+    deltaMilli: args.deltaMilli,
+    reason: args.reason,
+    actorProfileId: args.actorProfileId,
+    referenceId: args.referenceId,
+  });
+  return next;
+}
+
 export const adjustStock = authzMutation({
   args: {
     materialId: v.id("catalogMaterials"),
@@ -193,33 +243,8 @@ export const adjustStock = authzMutation({
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "catalog.manage");
     const material = await loadMaterial(ctx, args.materialId, org._id);
-    if (args.deltaMilli === 0) {
-      throw new ConvexError("deltaMilli must not be zero");
-    }
-    if (args.referenceId) {
-      const prior = await ctx.db
-        .query("stockMovements")
-        .withIndex("by_material", (q) => q.eq("materialId", material._id))
-        .collect();
-      if (prior.some((m) => m.referenceId === args.referenceId)) {
-        throw new ConvexError(`Duplicate stock reference: ${args.referenceId}`);
-      }
-    }
-    let next: number;
-    try {
-      next = applyStockMovement({
-        currentMilli: material.currentStockMilli,
-        deltaMilli: args.deltaMilli,
-      });
-    } catch {
-      throw new ConvexError("Insufficient stock for this movement");
-    }
-    await ctx.db.patch("catalogMaterials", material._id, {
-      currentStockMilli: next,
-    });
-    await ctx.db.insert("stockMovements", {
-      organizationId: org._id,
-      materialId: material._id,
+    const next = await applyStockDelta(ctx, {
+      material,
       deltaMilli: args.deltaMilli,
       reason: args.reason,
       actorProfileId: ctx.actor.profile._id,

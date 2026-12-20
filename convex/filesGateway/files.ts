@@ -253,6 +253,10 @@ export async function claimGatewayFiles(
       status: "claimed",
       claimedByType: args.claimedByType,
       claimedById: args.claimedById,
+      // Adopt org-less personal uploads into the claiming organization.
+      ...(record.organizationId === undefined && args.organizationId
+        ? { organizationId: args.organizationId }
+        : {}),
     });
   }
 }

@@ -161,7 +161,7 @@ describe("Phase 2 events: types, series, occurrences", () => {
         organizationId,
         occurrenceId: occurrence._id,
       }),
-    ).rejects.toThrow(/already have an active registration/);
+    ).rejects.toThrow(/already has an active registration/);
 
     const second = await ctx.tMaker.mutation(
       api.events.registrations.registerForOccurrence,
@@ -649,7 +649,7 @@ describe("Phase 2 review regressions", () => {
         organizationId,
         occurrenceId: occ._id,
       }),
-    ).rejects.toThrow(/already have an active registration/);
+    ).rejects.toThrow(/already has an active registration/);
   });
 
   test("noShow frees the seat and promotes waitlist; counter stays exact", async () => {

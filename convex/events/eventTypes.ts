@@ -12,6 +12,7 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../lib/authz";
+import { recountAndPromote } from "./registrations";
 
 export const formFieldArg = v.object({
   key: v.string(),
@@ -347,6 +348,11 @@ export const updateEventType = authzMutation({
     if (args.capacity !== undefined) {
       for (const occ of capacityTargetOccurrences) {
         await ctx.db.patch("occurrences", occ._id, { capacity: args.capacity });
+      }
+      // Freed seats go to the FIFO waitlist immediately, not to later registrants.
+      for (const occ of capacityTargetOccurrences) {
+        const fresh = await ctx.db.get("occurrences", occ._id);
+        if (fresh) await recountAndPromote(ctx, fresh);
       }
     }
     await writeAudit(ctx, {

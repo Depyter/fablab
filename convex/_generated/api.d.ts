@@ -9,6 +9,10 @@
  */
 
 import type * as auth from "../auth.js";
+import type * as bookings_bookings from "../bookings/bookings.js";
+import type * as bookings_lifecycle from "../bookings/lifecycle.js";
+import type * as bookings_outbox from "../bookings/outbox.js";
+import type * as bookings_payments from "../bookings/payments.js";
 import type * as calendar_helper from "../calendar/helper.js";
 import type * as calendar_query from "../calendar/query.js";
 import type * as catalog_materials from "../catalog/materials.js";
@@ -60,6 +64,10 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   auth: typeof auth;
+  "bookings/bookings": typeof bookings_bookings;
+  "bookings/lifecycle": typeof bookings_lifecycle;
+  "bookings/outbox": typeof bookings_outbox;
+  "bookings/payments": typeof bookings_payments;
   "calendar/helper": typeof calendar_helper;
   "calendar/query": typeof calendar_query;
   "catalog/materials": typeof catalog_materials;

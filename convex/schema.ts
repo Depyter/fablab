@@ -568,6 +568,117 @@ export default defineSchema({
     .index("by_status", ["status"])
     .index("by_org", ["organizationId"]),
 
+  // --------------------------------------------------------
+  // PHASE 3: BOOKINGS CORE (generic)
+  // --------------------------------------------------------
+  bookings: defineTable({
+    organizationId: v.id("organizations"),
+    kind: v.union(
+      v.literal("event"),
+      v.literal("service_job"),
+      v.literal("resource_booking"),
+    ),
+    eventTypeId: v.optional(v.id("eventTypes")),
+    occurrenceId: v.optional(v.id("occurrences")),
+    participantProfileId: v.id("userProfile"),
+    assignedStaffProfileId: v.optional(v.id("userProfile")),
+    title: v.string(),
+    description: v.string(),
+    notes: v.string(),
+    status: v.union(
+      v.literal("pending"),
+      v.literal("approved"),
+      v.literal("rejected"),
+      v.literal("completed"),
+      v.literal("cancelled"),
+      v.literal("paid"),
+      v.literal("claimed"),
+    ),
+    formResponses: v.optional(v.string()),
+    clientRequestId: v.optional(v.string()),
+    totalCents: v.number(),
+    totalPaidCents: v.number(),
+    stockAllocated: v.boolean(),
+    stockConsumed: v.optional(v.boolean()),
+  })
+    .index("by_org_status", ["organizationId", "status"])
+    .index("by_participant", ["participantProfileId"])
+    .index("by_occurrence", ["occurrenceId"])
+    .index("by_org_participant", ["organizationId", "participantProfileId"])
+    .index("by_org_client_request", ["organizationId", "clientRequestId"]),
+
+  bookingLines: defineTable({
+    organizationId: v.id("organizations"),
+    bookingId: v.id("bookings"),
+    itemId: v.string(),
+    variantName: v.optional(v.string()),
+    description: v.string(),
+    startsAt: v.number(),
+    endsAt: v.number(),
+    resourceId: v.optional(v.id("catalogResources")),
+    quantity: v.number(),
+    setupFeeCents: v.number(),
+    timeCostCents: v.number(),
+    materialCostCents: v.number(),
+    lineTotalCents: v.number(),
+    rateCents: v.number(),
+    unitName: v.string(),
+    durationMinutes: v.number(),
+  })
+    .index("by_booking", ["bookingId"])
+    .index("by_resource_start", ["resourceId", "startsAt"])
+    .index("by_org_start", ["organizationId", "startsAt"]),
+
+  bookingMaterials: defineTable({
+    organizationId: v.id("organizations"),
+    bookingLineId: v.id("bookingLines"),
+    materialId: v.id("catalogMaterials"),
+    quantityMilli: v.number(),
+    unitPriceCents: v.number(),
+    costPerUnitCents: v.optional(v.number()),
+    lineCostCents: v.number(),
+  }).index("by_line", ["bookingLineId"]),
+
+  payments: defineTable({
+    organizationId: v.id("organizations"),
+    bookingId: v.id("bookings"),
+    kind: v.union(v.literal("payment"), v.literal("refund")),
+    relatedPaymentId: v.optional(v.id("payments")),
+    amountCents: v.number(),
+    mode: v.union(
+      v.literal("cash"),
+      v.literal("gcash"),
+      v.literal("card"),
+      v.literal("bank"),
+      v.literal("other"),
+    ),
+    reference: v.string(),
+    status: v.union(
+      v.literal("recorded"),
+      v.literal("unverified"),
+      v.literal("void"),
+    ),
+    proofFileIds: v.array(v.id("_storage")),
+    recordedBy: v.id("userProfile"),
+  })
+    .index("by_booking", ["bookingId"])
+    .index("by_org", ["organizationId"]),
+
+  domainEvents: defineTable({
+    organizationId: v.optional(v.id("organizations")),
+    aggregateType: v.string(),
+    aggregateId: v.string(),
+    eventType: v.string(),
+    payload: v.string(),
+    consumedAt: v.number(),
+    attempts: v.number(),
+    lastError: v.optional(v.string()),
+  })
+    .index("by_consumed", ["consumedAt"])
+    .index("by_org", ["organizationId"])
+    .index("by_event_type", ["eventType"])
+    .index("by_aggregate", ["aggregateType", "aggregateId"]),
+
   rooms: defineTable({
     name: v.string(),
     color: v.string(),

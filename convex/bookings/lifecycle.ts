@@ -1,0 +1,525 @@
+// Phase 3 bookings lifecycle engine: one transition function for every
+// status change (including payment-driven ones), with declarative
+// workflows per booking kind, guard/actor enforcement via the shared
+// workflow engine, stock allocation/release, and occurrence seat sync.
+import { ConvexError } from "convex/values";
+import {
+  buildWorkflow,
+  evaluateTransition,
+  type WorkflowDefinition,
+} from "../../shared/workflowEngine";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { MutationCtx } from "../_generated/server";
+import { applyStockDelta } from "../catalog/materials";
+import {
+  cancelRegistrationRecord,
+  createRegistrationRecord,
+} from "../events/registrations";
+import { writeAudit } from "../lib/audit";
+import { emitDomainEvent } from "./outbox";
+
+export type BookingKind = Doc<"bookings">["kind"];
+export type BookingStatus = Doc<"bookings">["status"];
+export type BookingActorKind =
+  "owner" | "admin" | "staff" | "participant" | "system";
+
+const STAFF_ACTORS = ["staff", "admin", "owner"] as const;
+
+function rules(
+  spec: Array<
+    [
+      string,
+      Array<{ to: string; actors: ReadonlyArray<string>; guard?: string }>,
+    ]
+  >,
+): Record<
+  string,
+  Array<{ to: string; actors: ReadonlyArray<string>; guard?: string }>
+> {
+  return Object.fromEntries(spec);
+}
+
+const ALL_STATES = [
+  "pending",
+  "approved",
+  "rejected",
+  "completed",
+  "cancelled",
+  "paid",
+  "claimed",
+] as const;
+
+export const SERVICE_JOB_WORKFLOW: WorkflowDefinition = buildWorkflow({
+  id: "service-job",
+  states: [...ALL_STATES],
+  initial: "pending",
+  transitions: {
+    pending: ["approved", "rejected", "cancelled"],
+    approved: ["pending", "completed", "cancelled"],
+    rejected: ["pending"],
+    completed: ["approved", "paid"],
+    cancelled: ["pending"],
+    paid: ["completed", "claimed"],
+    claimed: ["paid"],
+  },
+  paymentStates: ["completed", "paid", "claimed"],
+  transitionRules: rules([
+    [
+      "pending",
+      [
+        { to: "approved", actors: STAFF_ACTORS, guard: "makerAssigned" },
+        { to: "rejected", actors: STAFF_ACTORS },
+        { to: "cancelled", actors: [...STAFF_ACTORS, "participant"] },
+      ],
+    ],
+    [
+      "approved",
+      [
+        { to: "pending", actors: STAFF_ACTORS },
+        { to: "completed", actors: STAFF_ACTORS },
+        { to: "cancelled", actors: [...STAFF_ACTORS, "participant"] },
+      ],
+    ],
+    [
+      "completed",
+      [
+        { to: "approved", actors: STAFF_ACTORS },
+        { to: "paid", actors: ["system"] },
+      ],
+    ],
+    [
+      "paid",
+      [
+        { to: "completed", actors: STAFF_ACTORS },
+        { to: "claimed", actors: [...STAFF_ACTORS, "participant"] },
+      ],
+    ],
+    ["claimed", [{ to: "paid", actors: STAFF_ACTORS }]],
+    ["rejected", [{ to: "pending", actors: STAFF_ACTORS }]],
+    ["cancelled", [{ to: "pending", actors: STAFF_ACTORS }]],
+  ]),
+  effects: {
+    "pending->approved": ["stock.allocated", "notify-participant"],
+    "pending->cancelled": [
+      "seat.released",
+      "stock.released",
+      "notify-participant",
+    ],
+    "approved->cancelled": [
+      "seat.released",
+      "stock.released",
+      "notify-participant",
+    ],
+    "pending->rejected": ["seat.released", "notify-participant"],
+  },
+  compensations: {
+    cancelled: ["release-resources", "release-stock"],
+    rejected: ["release-resources"],
+  },
+});
+
+export const EVENT_WORKFLOW: WorkflowDefinition = buildWorkflow({
+  id: "event-booking",
+  states: [...ALL_STATES],
+  initial: "pending",
+  transitions: {
+    pending: ["approved", "rejected", "cancelled"],
+    approved: ["pending", "completed", "paid", "cancelled"],
+    rejected: ["pending"],
+    completed: ["approved", "paid"],
+    cancelled: ["pending"],
+    paid: ["completed"],
+    claimed: [],
+  },
+  paymentStates: ["approved", "paid", "completed"],
+  transitionRules: rules([
+    [
+      "pending",
+      [
+        { to: "approved", actors: STAFF_ACTORS },
+        { to: "rejected", actors: STAFF_ACTORS },
+        { to: "cancelled", actors: [...STAFF_ACTORS, "participant"] },
+      ],
+    ],
+    [
+      "approved",
+      [
+        { to: "pending", actors: STAFF_ACTORS },
+        { to: "completed", actors: STAFF_ACTORS },
+        { to: "paid", actors: ["system"] },
+        { to: "cancelled", actors: [...STAFF_ACTORS, "participant"] },
+      ],
+    ],
+    [
+      "completed",
+      [
+        { to: "approved", actors: STAFF_ACTORS },
+        { to: "paid", actors: ["system"] },
+      ],
+    ],
+    ["paid", [{ to: "completed", actors: STAFF_ACTORS }]],
+    ["rejected", [{ to: "pending", actors: STAFF_ACTORS }]],
+    ["cancelled", [{ to: "pending", actors: STAFF_ACTORS }]],
+  ]),
+  effects: {
+    "pending->approved": ["notify-participant"],
+    "pending->cancelled": ["seat.released", "notify-participant"],
+    "approved->cancelled": ["seat.released", "notify-participant"],
+  },
+  compensations: {
+    cancelled: ["release-resources", "release-stock"],
+    rejected: ["release-resources"],
+  },
+});
+
+export const RESOURCE_BOOKING_WORKFLOW: WorkflowDefinition = buildWorkflow({
+  id: "resource-booking",
+  states: ["pending", "approved", "rejected", "completed", "cancelled", "paid"],
+  initial: "pending",
+  transitions: {
+    pending: ["approved", "rejected", "cancelled"],
+    approved: ["completed", "cancelled", "paid"],
+    rejected: ["pending"],
+    completed: ["paid"],
+    cancelled: ["pending"],
+    paid: ["completed"],
+  },
+  paymentStates: ["approved", "paid"],
+  transitionRules: rules([
+    [
+      "pending",
+      [
+        { to: "approved", actors: STAFF_ACTORS },
+        { to: "rejected", actors: STAFF_ACTORS },
+        { to: "cancelled", actors: [...STAFF_ACTORS, "participant"] },
+      ],
+    ],
+    [
+      "approved",
+      [
+        { to: "completed", actors: STAFF_ACTORS },
+        { to: "cancelled", actors: [...STAFF_ACTORS, "participant"] },
+        { to: "paid", actors: ["system"] },
+      ],
+    ],
+    ["completed", [{ to: "paid", actors: ["system"] }]],
+    ["paid", [{ to: "completed", actors: STAFF_ACTORS }]],
+    ["rejected", [{ to: "pending", actors: STAFF_ACTORS }]],
+    ["cancelled", [{ to: "pending", actors: STAFF_ACTORS }]],
+  ]),
+  effects: {
+    "pending->approved": ["notify-participant"],
+  },
+  compensations: {
+    cancelled: ["release-resources"],
+    rejected: ["release-resources"],
+  },
+});
+
+export const BOOKING_WORKFLOWS: Record<BookingKind, WorkflowDefinition> = {
+  service_job: SERVICE_JOB_WORKFLOW,
+  event: EVENT_WORKFLOW,
+  resource_booking: RESOURCE_BOOKING_WORKFLOW,
+};
+
+async function totalPaidCents(
+  ctx: Pick<MutationCtx, "db">,
+  bookingId: Id<"bookings">,
+): Promise<number> {
+  const payments = await ctx.db
+    .query("payments")
+    .withIndex("by_booking", (q) => q.eq("bookingId", bookingId))
+    .collect();
+  return payments.reduce(
+    (sum, p) =>
+      p.status === "recorded"
+        ? sum + (p.kind === "payment" ? p.amountCents : -p.amountCents)
+        : sum,
+    0,
+  );
+}
+
+async function stockReference(
+  ctx: Pick<MutationCtx, "db">,
+  materialId: Id<"catalogMaterials">,
+  base: string,
+): Promise<string> {
+  // Unique per allocation cycle: suffix with the count of prior movements
+  // already using this base reference for this material.
+  const prior = await ctx.db
+    .query("stockMovements")
+    .withIndex("by_material", (q) => q.eq("materialId", materialId))
+    .collect();
+  const count = prior.filter((m) => m.referenceId?.startsWith(base)).length;
+  return `${base}:${count}`;
+}
+
+async function allocateStock(
+  ctx: Pick<MutationCtx, "db">,
+  booking: Doc<"bookings">,
+  actorProfileId: Id<"userProfile">,
+): Promise<void> {
+  const lines = await ctx.db
+    .query("bookingLines")
+    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+    .collect();
+  for (const line of lines) {
+    const mats = await ctx.db
+      .query("bookingMaterials")
+      .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
+      .collect();
+    for (const bm of mats) {
+      const material = await ctx.db.get("catalogMaterials", bm.materialId);
+      if (!material)
+        throw new ConvexError("Booking material not found (deleted)");
+      const base = `booking:${booking._id}:material:${bm.materialId}`;
+      const finalRef = await stockReference(ctx, bm.materialId, base);
+      await applyStockDelta(ctx, {
+        material,
+        deltaMilli: -bm.quantityMilli,
+        reason: "usage",
+        actorProfileId,
+        referenceId: `${finalRef}:allocate`,
+      });
+    }
+  }
+}
+
+async function releaseStock(
+  ctx: Pick<MutationCtx, "db">,
+  booking: Doc<"bookings">,
+  actorProfileId: Id<"userProfile">,
+): Promise<void> {
+  const lines = await ctx.db
+    .query("bookingLines")
+    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+    .collect();
+  for (const line of lines) {
+    const mats = await ctx.db
+      .query("bookingMaterials")
+      .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
+      .collect();
+    for (const bm of mats) {
+      const material = await ctx.db.get("catalogMaterials", bm.materialId);
+      if (!material || material.organizationId !== booking.organizationId)
+        continue;
+      const base = `booking:${booking._id}:material:${bm.materialId}`;
+      const finalRef = await stockReference(ctx, bm.materialId, base);
+      await applyStockDelta(ctx, {
+        material,
+        deltaMilli: bm.quantityMilli,
+        reason: "restore",
+        actorProfileId,
+        referenceId: `${finalRef}:release`,
+      });
+    }
+  }
+}
+
+async function syncOccurrenceSeat(
+  ctx: Pick<MutationCtx, "db">,
+  booking: Doc<"bookings">,
+  mode: "release" | "reserve",
+  actorProfileId: Id<"userProfile">,
+): Promise<string | null> {
+  if (!booking.occurrenceId) return null;
+  const regs = await ctx.db
+    .query("registrations")
+    .withIndex("by_occurrence_participant", (q) =>
+      q
+        .eq("occurrenceId", booking.occurrenceId as Id<"occurrences">)
+        .eq("participantProfileId", booking.participantProfileId),
+    )
+    .collect();
+  const active = regs.find((r) => r.status !== "cancelled");
+  if (mode === "release") {
+    if (
+      active &&
+      active.status !== "checkedIn" &&
+      active.status !== "attended" &&
+      active.status !== "noShow"
+    ) {
+      await cancelRegistrationRecord(ctx, {
+        registration: active,
+        actorProfileId,
+      });
+    }
+    return null;
+  }
+  // reserve
+  if (active) return active.status;
+  const occurrence = await ctx.db.get("occurrences", booking.occurrenceId);
+  if (!occurrence || occurrence.organizationId !== booking.organizationId) {
+    throw new ConvexError("Linked occurrence not found");
+  }
+  if (occurrence.status !== "scheduled" || occurrence.startsAt <= Date.now()) {
+    throw new ConvexError(
+      "Linked occurrence is no longer scheduled in the future",
+    );
+  }
+  const eventType = await ctx.db.get("eventTypes", occurrence.eventTypeId);
+  if (
+    !eventType ||
+    eventType.organizationId !== booking.organizationId ||
+    eventType.status !== "active"
+  ) {
+    throw new ConvexError("Linked event type not found");
+  }
+  const created = await createRegistrationRecord(ctx, {
+    occurrence,
+    eventType,
+    participantProfileId: booking.participantProfileId,
+    formResponses: booking.formResponses,
+    actorProfileId,
+  });
+  return created.status;
+}
+
+export async function transitionBooking(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    booking: Doc<"bookings">;
+    to: BookingStatus;
+    actorKind: BookingActorKind;
+    actorProfileId: Id<"userProfile">;
+  },
+): Promise<{
+  from: BookingStatus;
+  to: BookingStatus;
+  changed: boolean;
+  registrationStatus: string | null;
+}> {
+  const { booking, to } = args;
+  const from = booking.status;
+  if (from === to) {
+    return { from, to, changed: false, registrationStatus: null };
+  }
+  const def = BOOKING_WORKFLOWS[booking.kind];
+  if (
+    to === "approved" &&
+    args.actorProfileId === booking.participantProfileId
+  ) {
+    throw new ConvexError(
+      "Forbidden: participants cannot approve their own booking",
+    );
+  }
+  const guards = {
+    makerAssigned:
+      !!booking.assignedStaffProfileId &&
+      booking.assignedStaffProfileId !== booking.participantProfileId &&
+      booking.assignedStaffProfileId === args.actorProfileId,
+  };
+  const evaluation = evaluateTransition(def, {
+    from,
+    to,
+    actor: args.actorKind,
+    guards,
+  });
+  if (!evaluation.allowed) {
+    throw new ConvexError(
+      `Invalid transition ${from} -> ${to}: ${evaluation.reasons.join(",")}`,
+    );
+  }
+  if (to === "paid" && booking.totalCents > 0) {
+    const paid = await totalPaidCents(ctx, booking._id);
+    if (paid < booking.totalCents) {
+      throw new ConvexError("Booking is not fully paid");
+    }
+  }
+
+  // Stock is allocated at APPROVAL for service jobs only (their workflow
+  // declares it; event/resource workflows do not). Reactivation to pending
+  // does not allocate — the guard is re-evaluated at approval.
+  const allocating =
+    booking.kind === "service_job" &&
+    from === "pending" &&
+    to === "approved" &&
+    !booking.stockConsumed;
+  // Seat release applies to every kind; stock release is separately gated
+  // on stockAllocated (only service jobs ever allocate).
+  const releasing = to === "cancelled" || to === "rejected";
+
+  let stockAllocated = booking.stockAllocated;
+  if (allocating && !stockAllocated) {
+    await allocateStock(ctx, booking, args.actorProfileId);
+    stockAllocated = true;
+  } else if (releasing && stockAllocated) {
+    await releaseStock(ctx, booking, args.actorProfileId);
+    stockAllocated = false;
+  }
+
+  let registrationStatus: string | null = null;
+  if (booking.occurrenceId && releasing) {
+    await syncOccurrenceSeat(ctx, booking, "release", args.actorProfileId);
+  } else if (booking.occurrenceId && allocating) {
+    registrationStatus = await syncOccurrenceSeat(
+      ctx,
+      booking,
+      "reserve",
+      args.actorProfileId,
+    );
+  }
+
+  if (
+    booking.occurrenceId &&
+    (to === "approved" ||
+      to === "paid" ||
+      to === "completed" ||
+      to === "claimed")
+  ) {
+    const regs = await ctx.db
+      .query("registrations")
+      .withIndex("by_occurrence_participant", (q) =>
+        q
+          .eq("occurrenceId", booking.occurrenceId as Id<"occurrences">)
+          .eq("participantProfileId", booking.participantProfileId),
+      )
+      .collect();
+    const seat = regs.find((r) => r.status !== "cancelled");
+    const seatHeld =
+      seat &&
+      (seat.status === "registered" ||
+        seat.status === "confirmed" ||
+        seat.status === "checkedIn" ||
+        seat.status === "attended");
+    if (!seatHeld) {
+      throw new ConvexError(
+        "Booking does not hold a seat for its occurrence (waitlisted or no registration)",
+      );
+    }
+    registrationStatus = seat.status;
+  }
+  // Entering completed consumes any allocated stock permanently: clear the
+  // flag without a restore movement so later rewind+cancel cannot resurrect it.
+  const finalStockAllocated = to === "completed" ? false : stockAllocated;
+  await ctx.db.patch("bookings", booking._id, {
+    status: to,
+    stockAllocated: finalStockAllocated,
+    ...(to === "completed" ? { stockConsumed: true } : {}),
+  });
+  await emitDomainEvent(ctx, {
+    organizationId: booking.organizationId,
+    aggregateType: "booking",
+    aggregateId: booking._id,
+    eventType: "booking.statusChanged",
+    payload: { bookingId: booking._id, from, to, kind: booking.kind },
+  });
+  if (to === "cancelled") {
+    await emitDomainEvent(ctx, {
+      organizationId: booking.organizationId,
+      aggregateType: "booking",
+      aggregateId: booking._id,
+      eventType: "booking.cancelled",
+      payload: { bookingId: booking._id, from },
+    });
+  }
+  await writeAudit(ctx, {
+    organizationId: booking.organizationId,
+    actorProfileId: args.actorProfileId,
+    action: "booking.statusChanged",
+    targetType: "booking",
+    targetId: booking._id,
+    details: `${from}->${to}`,
+  });
+  return { from, to, changed: true, registrationStatus };
+}

@@ -66,7 +66,7 @@ async function loadRegistration(
  * cache back, and promotes waitlisted registrations FIFO while seats are
  * free on a future scheduled occurrence. Returns promoted ids.
  */
-async function recountAndPromote(
+export async function recountAndPromote(
   ctx: { db: import("../_generated/server").MutationCtx["db"] },
   occurrence: Doc<"occurrences">,
 ): Promise<Array<Id<"registrations">>> {
@@ -91,6 +91,159 @@ async function recountAndPromote(
     registeredCount: seatCount,
   });
   return promoted;
+}
+
+/**
+ * Core registration creation shared by the public endpoint and the
+ * bookings lifecycle (same transaction). Assumes occurrence/type checks
+ * (scheduled, future, visibility) already passed where applicable.
+ */
+export async function createRegistrationRecord(
+  ctx: { db: import("../_generated/server").MutationCtx["db"] },
+  args: {
+    occurrence: Doc<"occurrences">;
+    eventType: Doc<"eventTypes">;
+    participantProfileId: Id<"userProfile">;
+    formResponses?: string;
+    actorProfileId: Id<"userProfile">;
+  },
+): Promise<{ registrationId: Id<"registrations">; status: string }> {
+  const { occurrence, eventType } = args;
+  const duplicates = await ctx.db
+    .query("registrations")
+    .withIndex("by_occurrence_participant", (q) =>
+      q
+        .eq("occurrenceId", occurrence._id)
+        .eq("participantProfileId", args.participantProfileId),
+    )
+    .collect();
+  if (duplicates.some((d) => d.status !== "cancelled")) {
+    throw new ConvexError(
+      "Participant already has an active registration for this occurrence",
+    );
+  }
+
+  let storedResponses: string | undefined;
+  if (eventType.formFields && eventType.formFields.length > 0) {
+    let parsed: Record<string, unknown> = {};
+    if (args.formResponses) {
+      try {
+        parsed = JSON.parse(args.formResponses) as Record<string, unknown>;
+      } catch {
+        throw new ConvexError("formResponses must be valid JSON");
+      }
+      if (
+        parsed === null ||
+        typeof parsed !== "object" ||
+        Array.isArray(parsed)
+      ) {
+        throw new ConvexError(
+          "Invalid registration form: formResponses must be a JSON object",
+        );
+      }
+    }
+    const result = validateForm(eventType.formFields, parsed);
+    if (!result.valid) {
+      const first = result.errors[0];
+      throw new ConvexError(
+        `Invalid registration form: ${first?.message ?? "validation failed"}`,
+      );
+    }
+    storedResponses = JSON.stringify(result.cleaned);
+  } else if (args.formResponses) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(args.formResponses) as unknown;
+    } catch {
+      throw new ConvexError("formResponses must be valid JSON");
+    }
+    if (
+      parsed === null ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed)
+    ) {
+      throw new ConvexError("formResponses must be a JSON object");
+    }
+    storedResponses = args.formResponses;
+  }
+
+  const seatCount = await countSeatHolding(ctx, occurrence._id);
+  const status = seatCount < occurrence.capacity ? "registered" : "waitlisted";
+  const registrationId = await ctx.db.insert("registrations", {
+    organizationId: occurrence.organizationId,
+    occurrenceId: occurrence._id,
+    eventTypeId: occurrence.eventTypeId,
+    participantProfileId: args.participantProfileId,
+    status,
+    formResponses: storedResponses,
+  });
+  if (status === "registered") {
+    await ctx.db.patch("occurrences", occurrence._id, {
+      registeredCount: seatCount + 1,
+    });
+  }
+  await writeAudit(ctx, {
+    organizationId: occurrence.organizationId,
+    actorProfileId: args.actorProfileId,
+    action:
+      status === "waitlisted"
+        ? "registration.waitlisted"
+        : "registration.created",
+    targetType: "registration",
+    targetId: registrationId,
+    details: occurrence._id,
+  });
+  return { registrationId, status };
+}
+
+/**
+ * Core registration cancellation shared by the public endpoint and the
+ * bookings lifecycle. Guards non-cancellable statuses, frees the seat,
+ * recounts and promotes the waitlist.
+ */
+export async function cancelRegistrationRecord(
+  ctx: { db: import("../_generated/server").MutationCtx["db"] },
+  args: {
+    registration: Doc<"registrations">;
+    actorProfileId: Id<"userProfile">;
+  },
+): Promise<{ promoted: Array<Id<"registrations">> }> {
+  const { registration } = args;
+  if (registration.status === "cancelled") return { promoted: [] };
+  if (
+    registration.status === "checkedIn" ||
+    registration.status === "attended" ||
+    registration.status === "noShow"
+  ) {
+    throw new ConvexError(
+      `Cannot cancel a registration in status ${registration.status}`,
+    );
+  }
+  const wasSeatHolding = (SEAT_HOLDING as ReadonlyArray<string>).includes(
+    registration.status,
+  );
+  await ctx.db.patch("registrations", registration._id, {
+    status: "cancelled",
+  });
+  let promoted: Array<Id<"registrations">> = [];
+  if (wasSeatHolding) {
+    const occurrence = await ctx.db.get(
+      "occurrences",
+      registration.occurrenceId,
+    );
+    if (occurrence) {
+      promoted = await recountAndPromote(ctx, occurrence);
+    }
+  }
+  await writeAudit(ctx, {
+    organizationId: registration.organizationId,
+    actorProfileId: args.actorProfileId,
+    action: "registration.cancelled",
+    targetType: "registration",
+    targetId: registration._id,
+    details: promoted.length > 0 ? `promoted=${promoted.join(",")}` : undefined,
+  });
+  return { promoted };
 }
 
 export const registerForOccurrence = authzMutation({
@@ -123,92 +276,13 @@ export const registerForOccurrence = authzMutation({
       throw new ConvexError("Forbidden: this event is private");
     }
 
-    const duplicates = await ctx.db
-      .query("registrations")
-      .withIndex("by_occurrence_participant", (q) =>
-        q
-          .eq("occurrenceId", occurrence._id)
-          .eq("participantProfileId", ctx.actor.profile._id),
-      )
-      .collect();
-    if (duplicates.some((d) => d.status !== "cancelled")) {
-      throw new ConvexError(
-        "You already have an active registration for this occurrence",
-      );
-    }
-
-    let storedResponses: string | undefined;
-    if (eventType?.formFields && eventType.formFields.length > 0) {
-      let parsed: Record<string, unknown> = {};
-      if (args.formResponses) {
-        try {
-          parsed = JSON.parse(args.formResponses) as Record<string, unknown>;
-        } catch {
-          throw new ConvexError("formResponses must be valid JSON");
-        }
-        if (
-          parsed === null ||
-          typeof parsed !== "object" ||
-          Array.isArray(parsed)
-        ) {
-          throw new ConvexError(
-            "Invalid registration form: formResponses must be a JSON object",
-          );
-        }
-      }
-      const result = validateForm(eventType.formFields, parsed);
-      if (!result.valid) {
-        const first = result.errors[0];
-        throw new ConvexError(
-          `Invalid registration form: ${first?.message ?? "validation failed"}`,
-        );
-      }
-      storedResponses = JSON.stringify(result.cleaned);
-    } else if (args.formResponses) {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(args.formResponses) as unknown;
-      } catch {
-        throw new ConvexError("formResponses must be valid JSON");
-      }
-      if (
-        parsed === null ||
-        typeof parsed !== "object" ||
-        Array.isArray(parsed)
-      ) {
-        throw new ConvexError("formResponses must be a JSON object");
-      }
-      storedResponses = args.formResponses;
-    }
-
-    const seatCount = await countSeatHolding(ctx, occurrence._id);
-    const status =
-      seatCount < occurrence.capacity ? "registered" : "waitlisted";
-    const registrationId = await ctx.db.insert("registrations", {
-      organizationId: org._id,
-      occurrenceId: occurrence._id,
-      eventTypeId: occurrence.eventTypeId,
+    return createRegistrationRecord(ctx, {
+      occurrence,
+      eventType,
       participantProfileId: ctx.actor.profile._id,
-      status,
-      formResponses: storedResponses,
-    });
-    if (status === "registered") {
-      await ctx.db.patch("occurrences", occurrence._id, {
-        registeredCount: seatCount + 1,
-      });
-    }
-    await writeAudit(ctx, {
-      organizationId: org._id,
+      formResponses: args.formResponses,
       actorProfileId: ctx.actor.profile._id,
-      action:
-        status === "waitlisted"
-          ? "registration.waitlisted"
-          : "registration.created",
-      targetType: "registration",
-      targetId: registrationId,
-      details: occurrence._id,
     });
-    return { registrationId, status };
   },
 });
 
@@ -226,47 +300,11 @@ export const cancelRegistration = authzMutation({
     } else {
       requirePolicy(ctx.actor, "booking.manage", "none");
     }
-    if (registration.status === "cancelled")
-      return { promotedRegistrationId: null };
-    if (
-      registration.status === "checkedIn" ||
-      registration.status === "attended" ||
-      registration.status === "noShow"
-    ) {
-      throw new ConvexError(
-        `Cannot cancel a registration in status ${registration.status}`,
-      );
-    }
-
-    const wasSeatHolding = (SEAT_HOLDING as ReadonlyArray<string>).includes(
-      registration.status,
-    );
-    await ctx.db.patch("registrations", registration._id, {
-      status: "cancelled",
-    });
-
-    let promotedRegistrationId: Id<"registrations"> | null = null;
-    if (wasSeatHolding) {
-      const occurrence = await ctx.db.get(
-        "occurrences",
-        registration.occurrenceId,
-      );
-      if (occurrence) {
-        const promoted = await recountAndPromote(ctx, occurrence);
-        promotedRegistrationId = promoted[0] ?? null;
-      }
-    }
-    await writeAudit(ctx, {
-      organizationId: org._id,
+    const { promoted } = await cancelRegistrationRecord(ctx, {
+      registration,
       actorProfileId: ctx.actor.profile._id,
-      action: "registration.cancelled",
-      targetType: "registration",
-      targetId: registration._id,
-      details: promotedRegistrationId
-        ? `promoted=${promotedRegistrationId}`
-        : undefined,
     });
-    return { promotedRegistrationId };
+    return { promotedRegistrationId: promoted[0] ?? null };
   },
 });
 

@@ -184,7 +184,7 @@ export const listPriceBooks = authzQuery({
   },
 });
 
-function toKernelBook(
+export function toKernelBook(
   book: Doc<"priceBooks">,
   rows: Doc<"priceItems">[],
 ): KernelPriceBook {
