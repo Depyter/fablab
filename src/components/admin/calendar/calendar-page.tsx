@@ -460,7 +460,7 @@ export function AdminCalendarPage() {
             </div>
 
             <div
-              className="relative flex-1 border-t border-border pt-3 pb-3 sm:pt-4 sm:pb-4"
+              className="relative mt-3 flex-1 border-t border-border pt-3 pb-3 sm:mt-4 sm:pt-4 sm:pb-4"
               style={{ minHeight: 420 }}
             >
               {hours.map((hour) => {
