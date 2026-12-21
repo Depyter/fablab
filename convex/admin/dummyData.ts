@@ -1,0 +1,1547 @@
+// DEV ONLY holistic dummy data seeder. `seedDummyData` wipes every
+// org-scoped row in the caller's organization (plus dummy profiles and
+// their memberships; real member profiles/auth are preserved) and then
+// rebuilds a complete demo dataset: members, services + price books,
+// workshops + occurrences + registrations, inventory + stock movements,
+// bookings + lines + materials, payments + intents, files, deliveries,
+// templates/settings, webhooks, announcements, and a comms channel.
+// `clearDummyData` performs the wipe only (leaves the org empty).
+//
+// Safety: refuses to run unless VITE_ENV is exactly "development" and
+// the deployment is not prod, and requires a staff-tier caller.
+// Never run against a production deployment.
+import { ConvexError } from "convex/values";
+import { hasPlatformPrivilege } from "../../shared/policy";
+import { zonedDayBounds } from "../../shared/zonedTime";
+import type { DataModel, Doc, Id } from "../_generated/dataModel";
+import type { MutationCtx } from "../_generated/server";
+import { type Actor, authzMutation, requireOrganization } from "../lib/authz";
+
+const HOUR = 3_600_000;
+const MINUTE = 60_000;
+
+function requireDevOnly(): void {
+  const env = process.env.VITE_ENV;
+  const deployment = process.env.CONVEX_DEPLOYMENT ?? "";
+  if (env !== "development" || deployment.startsWith("prod:")) {
+    throw new ConvexError(
+      "Dummy data seeder is disabled: development deployments only",
+    );
+  }
+}
+
+function requireStaffTier(actor: Actor): void {
+  if (hasPlatformPrivilege(actor.profile.privileges, "platform.admin")) {
+    return;
+  }
+  if (
+    actor.orgRole !== "owner" &&
+    actor.orgRole !== "admin" &&
+    actor.orgRole !== "staff"
+  ) {
+    throw new ConvexError("Forbidden: insufficient-role");
+  }
+}
+
+type TableNames = keyof DataModel;
+
+async function deleteDocs<TableName extends TableNames>(
+  ctx: MutationCtx,
+  table: TableName,
+  docs: ReadonlyArray<Doc<TableName>>,
+): Promise<number> {
+  for (const doc of docs) {
+    await ctx.db.delete(table, doc._id);
+  }
+  return docs.length;
+}
+
+/** Wipe every org-scoped row (and dummy profiles/memberships). Returns counts. */
+async function wipeOrganizationData(
+  ctx: MutationCtx,
+  organizationId: Id<"organizations">,
+): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  const org = organizationId;
+
+  const dummyProfiles = (await ctx.db.query("userProfile").collect()).filter(
+    (profile) => profile.userId.startsWith("dummy-"),
+  );
+  const dummyProfileIds = new Set<Id<"userProfile">>(
+    dummyProfiles.map((profile) => profile._id),
+  );
+
+  // Comms (deepest first, via conversations).
+  const conversations = await ctx.db
+    .query("commsConversations")
+    .withIndex("by_org_activity", (q) => q.eq("organizationId", org))
+    .collect();
+  for (const conversation of conversations) {
+    const threads = await ctx.db
+      .query("commsThreads")
+      .withIndex("by_conversation", (q) =>
+        q.eq("conversationId", conversation._id),
+      )
+      .collect();
+    for (const thread of threads) {
+      counts.commsReads =
+        (counts.commsReads ?? 0) +
+        (await deleteDocs(
+          ctx,
+          "commsReads",
+          await ctx.db
+            .query("commsReads")
+            .withIndex("by_thread_user", (q) => q.eq("threadId", thread._id))
+            .collect(),
+        ));
+      counts.commsMessages =
+        (counts.commsMessages ?? 0) +
+        (await deleteDocs(
+          ctx,
+          "commsMessages",
+          await ctx.db
+            .query("commsMessages")
+            .withIndex("by_thread", (q) => q.eq("threadId", thread._id))
+            .collect(),
+        ));
+    }
+    counts.commsThreads =
+      (counts.commsThreads ?? 0) +
+      (await deleteDocs(ctx, "commsThreads", threads));
+    counts.commsPresence =
+      (counts.commsPresence ?? 0) +
+      (await deleteDocs(
+        ctx,
+        "commsPresence",
+        await ctx.db
+          .query("commsPresence")
+          .withIndex("by_conversation_user", (q) =>
+            q.eq("conversationId", conversation._id),
+          )
+          .collect(),
+      ));
+    counts.commsMembers =
+      (counts.commsMembers ?? 0) +
+      (await deleteDocs(
+        ctx,
+        "commsMembers",
+        await ctx.db
+          .query("commsMembers")
+          .withIndex("by_conversation_user", (q) =>
+            q.eq("conversationId", conversation._id),
+          )
+          .collect(),
+      ));
+  }
+  counts.commsConversations = await deleteDocs(
+    ctx,
+    "commsConversations",
+    conversations,
+  );
+  const strayMessages = await ctx.db
+    .query("commsMessages")
+    .withIndex("by_org_idempotency", (q) => q.eq("organizationId", org))
+    .collect();
+  counts.commsMessages =
+    (counts.commsMessages ?? 0) +
+    (await deleteDocs(ctx, "commsMessages", strayMessages));
+
+  // Bookings’ children, then bookings/lines.
+  const lines = await ctx.db
+    .query("bookingLines")
+    .withIndex("by_org_start", (q) => q.eq("organizationId", org))
+    .collect();
+  for (const line of lines) {
+    counts.bookingMaterials =
+      (counts.bookingMaterials ?? 0) +
+      (await deleteDocs(
+        ctx,
+        "bookingMaterials",
+        await ctx.db
+          .query("bookingMaterials")
+          .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
+          .collect(),
+      ));
+  }
+  counts.bookingLines = await deleteDocs(ctx, "bookingLines", lines);
+  const bookings: Array<Doc<"bookings">> = [];
+  for (const status of [
+    "pending",
+    "approved",
+    "rejected",
+    "completed",
+    "cancelled",
+    "paid",
+    "claimed",
+  ] as const) {
+    bookings.push(
+      ...(await ctx.db
+        .query("bookings")
+        .withIndex("by_org_status", (q) =>
+          q.eq("organizationId", org).eq("status", status),
+        )
+        .collect()),
+    );
+  }
+  for (const booking of bookings) {
+    counts.payments =
+      (counts.payments ?? 0) +
+      (await deleteDocs(
+        ctx,
+        "payments",
+        await ctx.db
+          .query("payments")
+          .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+          .collect(),
+      ));
+    counts.paymentIntents =
+      (counts.paymentIntents ?? 0) +
+      (await deleteDocs(
+        ctx,
+        "paymentIntents",
+        await ctx.db
+          .query("paymentIntents")
+          .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+          .collect(),
+      ));
+  }
+  counts.bookings = await deleteDocs(ctx, "bookings", bookings);
+
+  // Money/platform rows.
+  counts.domainEvents = await deleteDocs(
+    ctx,
+    "domainEvents",
+    (
+      await ctx.db
+        .query("domainEvents")
+        .withIndex("by_org", (q) => q.eq("organizationId", org))
+        .collect()
+    ).filter((row) => row.organizationId === org),
+  );
+  const notifications = await ctx.db
+    .query("notifications")
+    .withIndex("by_org_created", (q) => q.eq("organizationId", org))
+    .collect();
+  for (const notification of notifications) {
+    counts.notificationDeliveries =
+      (counts.notificationDeliveries ?? 0) +
+      (await deleteDocs(
+        ctx,
+        "notificationDeliveries",
+        await ctx.db
+          .query("notificationDeliveries")
+          .withIndex("by_notification", (q) =>
+            q.eq("notificationId", notification._id),
+          )
+          .collect(),
+      ));
+  }
+  counts.notifications = await deleteDocs(ctx, "notifications", notifications);
+  counts.reminders = await deleteDocs(
+    ctx,
+    "reminders",
+    await ctx.db
+      .query("reminders")
+      .withIndex("by_org_created", (q) => q.eq("organizationId", org))
+      .collect(),
+  );
+  counts.webhookDeliveries = await deleteDocs(
+    ctx,
+    "webhookDeliveries",
+    await ctx.db
+      .query("webhookDeliveries")
+      .withIndex("by_org", (q) => q.eq("organizationId", org))
+      .collect(),
+  );
+  counts.webhookEndpoints = await deleteDocs(
+    ctx,
+    "webhookEndpoints",
+    await ctx.db
+      .query("webhookEndpoints")
+      .withIndex("by_org", (q) => q.eq("organizationId", org))
+      .collect(),
+  );
+  for (const status of [
+    "pending",
+    "clean",
+    "flagged",
+    "failed",
+    "superseded",
+  ] as const) {
+    const tasks = await ctx.db
+      .query("moderationTasks")
+      .withIndex("by_status", (q) => q.eq("status", status))
+      .take(500);
+    counts.moderationTasks =
+      (counts.moderationTasks ?? 0) +
+      (await deleteDocs(
+        ctx,
+        "moderationTasks",
+        tasks.filter((task) => task.organizationId === org),
+      ));
+  }
+  counts.auditEvents = await deleteDocs(
+    ctx,
+    "auditEvents",
+    (
+      await ctx.db
+        .query("auditEvents")
+        .withIndex("by_org", (q) => q.eq("organizationId", org))
+        .collect()
+    ).filter((row) => row.organizationId === org),
+  );
+
+  // Files (rows + blobs).
+  const files = await ctx.db
+    .query("fileRecords")
+    .withIndex("by_org", (q) => q.eq("organizationId", org))
+    .collect();
+  for (const file of files) {
+    try {
+      await ctx.storage.delete(file.storageId);
+    } catch {
+      // Blob already gone; row deletion below is what matters.
+    }
+  }
+  counts.fileRecords = await deleteDocs(ctx, "fileRecords", files);
+
+  // Events / catalog.
+  counts.stockMovements = await deleteDocs(
+    ctx,
+    "stockMovements",
+    await ctx.db
+      .query("stockMovements")
+      .withIndex("by_org", (q) => q.eq("organizationId", org))
+      .collect(),
+  );
+  for (const status of [
+    "registered",
+    "waitlisted",
+    "confirmed",
+    "checkedIn",
+    "attended",
+    "cancelled",
+    "noShow",
+    "pendingApproval",
+  ] as const) {
+    counts.registrations =
+      (counts.registrations ?? 0) +
+      (await deleteDocs(
+        ctx,
+        "registrations",
+        await ctx.db
+          .query("registrations")
+          .withIndex("by_org_status", (q) =>
+            q.eq("organizationId", org).eq("status", status),
+          )
+          .collect(),
+      ));
+  }
+  counts.eventFeedback = await deleteDocs(
+    ctx,
+    "eventFeedback",
+    await ctx.db
+      .query("eventFeedback")
+      .withIndex("by_org", (q) => q.eq("organizationId", org))
+      .collect(),
+  );
+  counts.commsAnnouncements = await deleteDocs(
+    ctx,
+    "commsAnnouncements",
+    (await ctx.db.query("commsAnnouncements").collect()).filter(
+      (row) => row.organizationId === org,
+    ),
+  );
+  counts.occurrences = await deleteDocs(
+    ctx,
+    "occurrences",
+    await ctx.db
+      .query("occurrences")
+      .withIndex("by_org_start", (q) => q.eq("organizationId", org))
+      .collect(),
+  );
+  for (const status of ["active", "completed", "cancelled"] as const) {
+    counts.eventSeries =
+      (counts.eventSeries ?? 0) +
+      (await deleteDocs(
+        ctx,
+        "eventSeries",
+        await ctx.db
+          .query("eventSeries")
+          .withIndex("by_org_status", (q) =>
+            q.eq("organizationId", org).eq("status", status),
+          )
+          .collect(),
+      ));
+  }
+  const eventTypes: Array<Doc<"eventTypes">> = [];
+  for (const status of ["active", "archived"] as const) {
+    eventTypes.push(
+      ...(await ctx.db
+        .query("eventTypes")
+        .withIndex("by_org_status", (q) =>
+          q.eq("organizationId", org).eq("status", status),
+        )
+        .collect()),
+    );
+  }
+  for (const eventType of eventTypes) {
+    counts.eventTypeResources =
+      (counts.eventTypeResources ?? 0) +
+      (await deleteDocs(
+        ctx,
+        "eventTypeResources",
+        await ctx.db
+          .query("eventTypeResources")
+          .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
+          .collect(),
+      ));
+    counts.eventTypeMaterials =
+      (counts.eventTypeMaterials ?? 0) +
+      (await deleteDocs(
+        ctx,
+        "eventTypeMaterials",
+        await ctx.db
+          .query("eventTypeMaterials")
+          .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
+          .collect(),
+      ));
+  }
+  counts.eventTypes = await deleteDocs(ctx, "eventTypes", eventTypes);
+
+  const priceBooks: Array<Doc<"priceBooks">> = [];
+  for (const status of ["active", "archived"] as const) {
+    priceBooks.push(
+      ...(await ctx.db
+        .query("priceBooks")
+        .withIndex("by_org_status", (q) =>
+          q.eq("organizationId", org).eq("status", status),
+        )
+        .collect()),
+    );
+  }
+  for (const book of priceBooks) {
+    counts.priceItems =
+      (counts.priceItems ?? 0) +
+      (await deleteDocs(
+        ctx,
+        "priceItems",
+        await ctx.db
+          .query("priceItems")
+          .withIndex("by_book", (q) => q.eq("priceBookId", book._id))
+          .collect(),
+      ));
+  }
+  counts.priceBooks = await deleteDocs(ctx, "priceBooks", priceBooks);
+
+  for (const status of ["available", "unavailable", "maintenance"] as const) {
+    counts.catalogResources =
+      (counts.catalogResources ?? 0) +
+      (await deleteDocs(
+        ctx,
+        "catalogResources",
+        await ctx.db
+          .query("catalogResources")
+          .withIndex("by_org_status", (q) =>
+            q.eq("organizationId", org).eq("status", status),
+          )
+          .collect(),
+      ));
+  }
+  counts.catalogMaterials = await deleteDocs(
+    ctx,
+    "catalogMaterials",
+    await ctx.db
+      .query("catalogMaterials")
+      .withIndex("by_org_category", (q) => q.eq("organizationId", org))
+      .collect(),
+  );
+
+  // Settings / templates / invitations.
+  counts.notificationTemplates = await deleteDocs(
+    ctx,
+    "notificationTemplates",
+    await ctx.db
+      .query("notificationTemplates")
+      .withIndex("by_org_created", (q) => q.eq("organizationId", org))
+      .collect(),
+  );
+  counts.notificationSettings = await deleteDocs(
+    ctx,
+    "notificationSettings",
+    await ctx.db
+      .query("notificationSettings")
+      .withIndex("by_org", (q) => q.eq("organizationId", org))
+      .collect(),
+  );
+  counts.notificationPreferences = await deleteDocs(
+    ctx,
+    "notificationPreferences",
+    await ctx.db
+      .query("notificationPreferences")
+      .withIndex("by_org_user", (q) => q.eq("organizationId", org))
+      .collect(),
+  );
+  for (const status of ["pending", "accepted", "revoked", "expired"] as const) {
+    counts.invitations =
+      (counts.invitations ?? 0) +
+      (await deleteDocs(
+        ctx,
+        "invitations",
+        await ctx.db
+          .query("invitations")
+          .withIndex("by_org_status", (q) =>
+            q.eq("organizationId", org).eq("status", status),
+          )
+          .collect(),
+      ));
+  }
+
+  // Dummy memberships + profiles only; real people are preserved.
+  for (const role of ["owner", "admin", "staff", "member"] as const) {
+    const rows = await ctx.db
+      .query("memberships")
+      .withIndex("by_org_role", (q) =>
+        q.eq("organizationId", org).eq("role", role),
+      )
+      .collect();
+    counts.memberships =
+      (counts.memberships ?? 0) +
+      (await deleteDocs(
+        ctx,
+        "memberships",
+        rows.filter((row) => dummyProfileIds.has(row.userProfileId)),
+      ));
+  }
+  counts.userProfile = await deleteDocs(ctx, "userProfile", dummyProfiles);
+
+  return counts;
+}
+
+async function ensureProfile(
+  ctx: MutationCtx,
+  subject: string,
+  name: string,
+  email: string,
+): Promise<Id<"userProfile">> {
+  const existing = await ctx.db
+    .query("userProfile")
+    .withIndex("by_userId", (q) => q.eq("userId", subject))
+    .first();
+  if (existing) return existing._id;
+  return await ctx.db.insert("userProfile", {
+    userId: subject,
+    email,
+    name,
+    privileges: [],
+    accountStatus: "active",
+  });
+}
+
+export const clearDummyData = authzMutation({
+  args: {},
+  handler: async (ctx) => {
+    requireDevOnly();
+    const org = requireOrganization(ctx.actor);
+    requireStaffTier(ctx.actor);
+    const deleted = await wipeOrganizationData(ctx, org._id);
+    return { organizationId: org._id, deleted };
+  },
+});
+
+export const seedDummyData = authzMutation({
+  args: {},
+  handler: async (ctx) => {
+    requireDevOnly();
+    const org = requireOrganization(ctx.actor);
+    requireStaffTier(ctx.actor);
+    const deleted = await wipeOrganizationData(ctx, org._id);
+
+    const now = Date.now();
+    const bounds = zonedDayBounds(org.timeZone, now);
+    const at = (dayOffset: number, hour: number, minute = 0) =>
+      bounds.startMs + dayOffset * 86_400_000 + hour * HOUR + minute * MINUTE;
+    const actorId = ctx.actor.profile._id;
+
+    // People: dummy staff + members with real memberships.
+    const priyaId = await ensureProfile(
+      ctx,
+      "dummy-staff-priya",
+      "Priya Nair",
+      "priya.nair@dummy.example",
+    );
+    const mayaId = await ensureProfile(
+      ctx,
+      "dummy-member-maya",
+      "Maya Reyes",
+      "maya.reyes@dummy.example",
+    );
+    const joseId = await ensureProfile(
+      ctx,
+      "dummy-member-jose",
+      "Jose Santos",
+      "jose.santos@dummy.example",
+    );
+    const anaId = await ensureProfile(
+      ctx,
+      "dummy-member-ana",
+      "Ana Lim",
+      "ana.lim@dummy.example",
+    );
+    for (const [profileId, role] of [
+      [priyaId, "staff"],
+      [mayaId, "member"],
+      [joseId, "member"],
+      [anaId, "member"],
+    ] as const) {
+      await ctx.db.insert("memberships", {
+        organizationId: org._id,
+        userProfileId: profileId,
+        role,
+        status: "active",
+      });
+    }
+    await ctx.db.insert("invitations", {
+      organizationId: org._id,
+      email: "new.maker@dummy.example",
+      role: "member",
+      invitedBy: actorId,
+      status: "pending",
+      expiresAt: now + 7 * 86_400_000,
+    });
+
+    // Inventory: resources + materials (+ stock ledger openings).
+    const resourceSpecs = [
+      {
+        name: "Laser Cutter 80W",
+        category: "Machine",
+        type: "Laser",
+        description: "CO2 laser cutter for sheet goods.",
+        status: "available" as const,
+        quantityTotal: 1,
+      },
+      {
+        name: "3D Printer Ender",
+        category: "Machine",
+        type: "3D Printer",
+        description: "FDM 3D printer, PLA only.",
+        status: "available" as const,
+        quantityTotal: 2,
+      },
+      {
+        name: "Vinyl Cutter",
+        category: "Machine",
+        type: "Cutter",
+        description: "Vinyl cutter for stickers and shirts.",
+        status: "maintenance" as const,
+        quantityTotal: 1,
+      },
+      {
+        name: "Descomm Room",
+        category: "Room",
+        type: "Workspace",
+        description: "Small group workspace, seats 8.",
+        status: "available" as const,
+        quantityTotal: 1,
+      },
+    ];
+    const resourceIds: Record<string, Id<"catalogResources">> = {};
+    for (const spec of resourceSpecs) {
+      resourceIds[spec.name] = await ctx.db.insert("catalogResources", {
+        organizationId: org._id,
+        name: spec.name,
+        category: spec.category,
+        type: spec.type,
+        description: spec.description,
+        status: spec.status,
+        quantityTotal: spec.quantityTotal,
+        imageFileIds: [],
+        moderationStatus: "clean",
+      });
+    }
+    const materialSpecs = [
+      {
+        name: "PLA Red Filament",
+        category: "Filament",
+        unit: "g",
+        currentStockMilli: 250_000,
+        reorderThresholdMilli: 50_000,
+        unitPriceCents: 200,
+        costPerUnitCents: 150,
+      },
+      {
+        name: "Polywood Sheet 3mm",
+        category: "Sheet Goods",
+        unit: "sheet",
+        currentStockMilli: 12_000,
+        reorderThresholdMilli: 3_000,
+        unitPriceCents: 85_000,
+        costPerUnitCents: 60_000,
+      },
+      {
+        name: "Acrylic Sheet Clear",
+        category: "Sheet Goods",
+        unit: "sheet",
+        currentStockMilli: 2_000,
+        reorderThresholdMilli: 4_000,
+        unitPriceCents: 120_000,
+        costPerUnitCents: 90_000,
+      },
+      {
+        name: "Cotton Fabric",
+        category: "Textiles",
+        unit: "m",
+        currentStockMilli: 15_000,
+        reorderThresholdMilli: 5_000,
+        unitPriceCents: 45_000,
+        costPerUnitCents: 30_000,
+      },
+    ];
+    const materialIds: Record<string, Id<"catalogMaterials">> = {};
+    for (const spec of materialSpecs) {
+      const materialId = await ctx.db.insert("catalogMaterials", {
+        organizationId: org._id,
+        name: spec.name,
+        category: spec.category,
+        unit: spec.unit,
+        currentStockMilli: spec.currentStockMilli,
+        reorderThresholdMilli: spec.reorderThresholdMilli,
+        unitPriceCents: spec.unitPriceCents,
+        costPerUnitCents: spec.costPerUnitCents,
+        moderationStatus: "clean",
+      });
+      materialIds[spec.name] = materialId;
+      await ctx.db.insert("stockMovements", {
+        organizationId: org._id,
+        materialId,
+        deltaMilli: spec.currentStockMilli,
+        reason: "initial",
+        actorProfileId: actorId,
+        referenceId: "dummy-opening-stock",
+      });
+    }
+
+    // Services: price book + items, then the event type.
+    type ServiceSpec = {
+      name: string;
+      slug: string;
+      description: string;
+      durationMinutes: number;
+      capacity: number;
+      visibility: "public" | "unlisted" | "private";
+      registrationMode?: "open" | "approval";
+      recurrenceFreq?: "daily" | "weekly" | "monthly" | "yearly";
+      item:
+        | { kind: "flat"; amountCents: number }
+        | {
+            kind: "time";
+            setupFeeCents: number;
+            timeRateCents: number;
+            unitName: "minute" | "hour" | "day";
+          };
+    };
+    const serviceSpecs: Array<ServiceSpec> = [
+      {
+        name: "Laser Cutting",
+        slug: "laser-cutting",
+        description:
+          "Fabrication time on the CO2 laser cutter for your own sheet designs.",
+        durationMinutes: 60,
+        capacity: 1,
+        visibility: "public",
+        item: {
+          kind: "time",
+          setupFeeCents: 15_000,
+          timeRateCents: 1_200,
+          unitName: "minute",
+        },
+      },
+      {
+        name: "3D Printing",
+        slug: "3d-printing",
+        description:
+          "FDM print time on the Ender printers with staff setup help.",
+        durationMinutes: 60,
+        capacity: 2,
+        visibility: "public",
+        item: {
+          kind: "time",
+          setupFeeCents: 10_000,
+          timeRateCents: 800,
+          unitName: "minute",
+        },
+      },
+      {
+        name: "Vinyl Cutting",
+        slug: "vinyl-cutting",
+        description:
+          "Cut vinyl decals and shirt transfers on the vinyl cutter.",
+        durationMinutes: 45,
+        capacity: 1,
+        visibility: "public",
+        item: {
+          kind: "time",
+          setupFeeCents: 8_000,
+          timeRateCents: 1_500,
+          unitName: "minute",
+        },
+      },
+      {
+        name: "Intro to Laser Cutting",
+        slug: "intro-to-laser-cutting",
+        description:
+          "Hands-on orientation: safety, file prep, and your first cut.",
+        durationMinutes: 120,
+        capacity: 8,
+        visibility: "public",
+        registrationMode: "approval",
+        recurrenceFreq: "weekly",
+        item: { kind: "flat", amountCents: 120_000 },
+      },
+      {
+        name: "Intro to 3D Printing",
+        slug: "intro-to-3d-printing",
+        description:
+          "Model, slice, and start your first print with staff guidance.",
+        durationMinutes: 120,
+        capacity: 12,
+        visibility: "public",
+        recurrenceFreq: "weekly",
+        item: { kind: "flat", amountCents: 95_000 },
+      },
+      {
+        name: "Mug Glazing Workshop",
+        slug: "mug-glazing-workshop",
+        description: "Glaze a pair of handmade mugs to take home.",
+        durationMinutes: 90,
+        capacity: 10,
+        visibility: "public",
+        item: { kind: "flat", amountCents: 75_000 },
+      },
+    ];
+    const serviceIds: Record<string, Id<"eventTypes">> = {};
+    const priceBookIds: Record<string, Id<"priceBooks">> = {};
+    for (const spec of serviceSpecs) {
+      const priceBookId = await ctx.db.insert("priceBooks", {
+        organizationId: org._id,
+        name: `${spec.name} price book`,
+        currency: "PHP",
+        version: 1,
+        status: "active",
+      });
+      priceBookIds[spec.slug] = priceBookId;
+      await ctx.db.insert("priceItems", {
+        priceBookId,
+        itemId: spec.slug,
+        kind: spec.item.kind,
+        amountCents:
+          spec.item.kind === "flat" ? spec.item.amountCents : undefined,
+        setupFeeCents:
+          spec.item.kind === "time" ? spec.item.setupFeeCents : undefined,
+        timeRateCents:
+          spec.item.kind === "time" ? spec.item.timeRateCents : undefined,
+        unitName: spec.item.kind === "time" ? spec.item.unitName : undefined,
+      });
+      serviceIds[spec.slug] = await ctx.db.insert("eventTypes", {
+        organizationId: org._id,
+        name: spec.name,
+        slug: spec.slug,
+        description: spec.description,
+        timeZone: org.timeZone,
+        durationMinutes: spec.durationMinutes,
+        capacity: spec.capacity,
+        visibility: spec.visibility,
+        registrationMode: spec.registrationMode,
+        recurrenceFreq: spec.recurrenceFreq,
+        priceBookId,
+        status: "active",
+        moderationStatus: "clean",
+      });
+    }
+    await ctx.db.insert("eventTypeResources", {
+      eventTypeId: serviceIds["laser-cutting"],
+      resourceId: resourceIds["Laser Cutter 80W"],
+    });
+    await ctx.db.insert("eventTypeResources", {
+      eventTypeId: serviceIds["intro-to-laser-cutting"],
+      resourceId: resourceIds["Laser Cutter 80W"],
+    });
+    await ctx.db.insert("eventTypeMaterials", {
+      eventTypeId: serviceIds["laser-cutting"],
+      materialId: materialIds["Acrylic Sheet Clear"],
+    });
+
+    // Occurrences (workshops): today x3, tomorrow, +3d, yesterday completed.
+    const insertOccurrence = async (
+      slug: string,
+      startsAt: number,
+      endsAt: number,
+      status: "scheduled" | "completed",
+      registeredCount: number,
+    ): Promise<Id<"occurrences">> => {
+      const eventTypeId = serviceIds[slug];
+      const seriesId = await ctx.db.insert("eventSeries", {
+        organizationId: org._id,
+        eventTypeId,
+        firstStartTime: startsAt,
+        firstEndTime: endsAt,
+        status: "active",
+      });
+      return await ctx.db.insert("occurrences", {
+        organizationId: org._id,
+        eventSeriesId: seriesId,
+        eventTypeId,
+        startsAt,
+        endsAt,
+        capacity: serviceSpecs.find((s) => s.slug === slug)?.capacity ?? 10,
+        registeredCount,
+        status,
+        resourceIds: [],
+        materialIds: [],
+      });
+    };
+    const occLaserToday = await insertOccurrence(
+      "intro-to-laser-cutting",
+      at(0, 10),
+      at(0, 12),
+      "scheduled",
+      3,
+    );
+    const occ3dToday = await insertOccurrence(
+      "intro-to-3d-printing",
+      at(0, 15, 30),
+      at(0, 17),
+      "scheduled",
+      2,
+    );
+    const occMugToday = await insertOccurrence(
+      "mug-glazing-workshop",
+      at(0, 13),
+      at(0, 14, 30),
+      "scheduled",
+      1,
+    );
+    const occLaserTomorrow = await insertOccurrence(
+      "intro-to-laser-cutting",
+      at(1, 10),
+      at(1, 12),
+      "scheduled",
+      1,
+    );
+    await insertOccurrence(
+      "intro-to-3d-printing",
+      at(3, 15, 30),
+      at(3, 17),
+      "scheduled",
+      0,
+    );
+    await insertOccurrence(
+      "mug-glazing-workshop",
+      at(-1, 13),
+      at(-1, 14, 30),
+      "completed",
+      6,
+    );
+
+    const insertRegistration = async (
+      occurrenceId: Id<"occurrences">,
+      slug: string,
+      participantProfileId: Id<"userProfile">,
+      status:
+        | "registered"
+        | "confirmed"
+        | "checkedIn"
+        | "waitlisted"
+        | "pendingApproval",
+    ) =>
+      await ctx.db.insert("registrations", {
+        organizationId: org._id,
+        occurrenceId,
+        eventTypeId: serviceIds[slug],
+        participantProfileId,
+        status,
+      });
+    await insertRegistration(
+      occLaserToday,
+      "intro-to-laser-cutting",
+      mayaId,
+      "confirmed",
+    );
+    await insertRegistration(
+      occLaserToday,
+      "intro-to-laser-cutting",
+      joseId,
+      "checkedIn",
+    );
+    await insertRegistration(
+      occLaserToday,
+      "intro-to-laser-cutting",
+      anaId,
+      "registered",
+    );
+    await insertRegistration(
+      occ3dToday,
+      "intro-to-3d-printing",
+      joseId,
+      "confirmed",
+    );
+    await insertRegistration(
+      occ3dToday,
+      "intro-to-3d-printing",
+      mayaId,
+      "registered",
+    );
+    await insertRegistration(
+      occMugToday,
+      "mug-glazing-workshop",
+      anaId,
+      "confirmed",
+    );
+    await insertRegistration(
+      occLaserTomorrow,
+      "intro-to-laser-cutting",
+      mayaId,
+      "pendingApproval",
+    );
+    await insertRegistration(
+      occLaserTomorrow,
+      "intro-to-laser-cutting",
+      anaId,
+      "waitlisted",
+    );
+
+    // Files first so bookings can reference attachments.
+    const store = async (type: string, body: string) =>
+      await ctx.storage.store(new Blob([body], { type }));
+    const flaggedFileId = await ctx.db.insert("fileRecords", {
+      organizationId: org._id,
+      storageId: await store("image/png", "dummy flagged image"),
+      originalName: "wallpaper-suspicious.png",
+      mimeType: "image/png",
+      status: "flagged",
+      moderationStatus: "flagged",
+      moderationCategories: "spam",
+      uploadedBy: mayaId,
+    });
+    void flaggedFileId;
+    await ctx.db.insert("fileRecords", {
+      organizationId: org._id,
+      storageId: await store("image/jpeg", "dummy receipt scan"),
+      originalName: "receipt-scan.jpg",
+      mimeType: "image/jpeg",
+      status: "pending",
+      moderationStatus: "pending",
+      uploadedBy: joseId,
+    });
+    const cleanFileStorageId = await store("image/jpeg", "dummy project photo");
+
+    // Bookings (+ lines, materials, payments, intents).
+    type BookingSpec = {
+      title: string;
+      kind: "service_job" | "event" | "resource_booking";
+      slug: string;
+      participantProfileId: Id<"userProfile">;
+      assignedStaffProfileId?: Id<"userProfile">;
+      occurrenceId?: Id<"occurrences">;
+      status:
+        | "pending"
+        | "approved"
+        | "claimed"
+        | "completed"
+        | "cancelled"
+        | "paid";
+      totalCents: number;
+      totalPaidCents: number;
+      startsAt: number;
+      endsAt: number;
+      resourceId?: Id<"catalogResources">;
+      attachmentStorageId?: Id<"_storage">;
+      materialName?: string;
+    };
+    const bookingSpecs: Array<BookingSpec> = [
+      {
+        title: "Early bird laser cut",
+        kind: "service_job",
+        slug: "laser-cutting",
+        participantProfileId: joseId,
+        assignedStaffProfileId: actorId,
+        status: "completed",
+        totalCents: 87_000,
+        totalPaidCents: 87_000,
+        startsAt: at(0, 8),
+        endsAt: at(0, 9),
+        resourceId: resourceIds["Laser Cutter 80W"],
+        materialName: "Acrylic Sheet Clear",
+      },
+      {
+        title: "Laser mug set",
+        kind: "service_job",
+        slug: "laser-cutting",
+        participantProfileId: mayaId,
+        status: "pending",
+        totalCents: 125_000,
+        totalPaidCents: 0,
+        startsAt: at(0, 9),
+        endsAt: at(0, 11),
+        resourceId: resourceIds["Laser Cutter 80W"],
+      },
+      {
+        title: "Signage plates",
+        kind: "service_job",
+        slug: "laser-cutting",
+        participantProfileId: joseId,
+        status: "approved",
+        totalCents: 248_000,
+        totalPaidCents: 100_000,
+        startsAt: at(0, 10, 30),
+        endsAt: at(0, 12),
+        resourceId: resourceIds["Laser Cutter 80W"],
+        materialName: "Polywood Sheet 3mm",
+      },
+      {
+        title: "Acrylic trophies",
+        kind: "service_job",
+        slug: "laser-cutting",
+        participantProfileId: mayaId,
+        assignedStaffProfileId: priyaId,
+        status: "approved",
+        totalCents: 96_000,
+        totalPaidCents: 96_000,
+        startsAt: at(0, 13),
+        endsAt: at(0, 15),
+        attachmentStorageId: cleanFileStorageId,
+      },
+      {
+        title: "Intro to 3D printing seat",
+        kind: "event",
+        slug: "intro-to-3d-printing",
+        participantProfileId: joseId,
+        occurrenceId: occ3dToday,
+        status: "approved",
+        totalCents: 95_000,
+        totalPaidCents: 95_000,
+        startsAt: at(0, 15, 30),
+        endsAt: at(0, 17),
+      },
+      {
+        title: "3D printer Ender session",
+        kind: "resource_booking",
+        slug: "3d-printing",
+        participantProfileId: mayaId,
+        status: "claimed",
+        totalCents: 30_000,
+        totalPaidCents: 30_000,
+        startsAt: at(0, 16),
+        endsAt: at(0, 17, 30),
+        resourceId: resourceIds["3D Printer Ender"],
+      },
+      {
+        title: "Future signage job",
+        kind: "service_job",
+        slug: "laser-cutting",
+        participantProfileId: anaId,
+        status: "pending",
+        totalCents: 64_000,
+        totalPaidCents: 0,
+        startsAt: at(1, 10),
+        endsAt: at(1, 11),
+      },
+      {
+        title: "Wooden name plates",
+        kind: "service_job",
+        slug: "laser-cutting",
+        participantProfileId: anaId,
+        assignedStaffProfileId: priyaId,
+        status: "paid",
+        totalCents: 72_000,
+        totalPaidCents: 72_000,
+        startsAt: at(2, 14),
+        endsAt: at(2, 16),
+      },
+      {
+        title: "Cancelled practice cut",
+        kind: "service_job",
+        slug: "laser-cutting",
+        participantProfileId: joseId,
+        status: "cancelled",
+        totalCents: 15_000,
+        totalPaidCents: 0,
+        startsAt: at(-1, 11),
+        endsAt: at(-1, 12),
+      },
+    ];
+    const bookingIds: Array<Id<"bookings">> = [];
+    for (const spec of bookingSpecs) {
+      const bookingId = await ctx.db.insert("bookings", {
+        organizationId: org._id,
+        kind: spec.kind,
+        eventTypeId: spec.occurrenceId ? serviceIds[spec.slug] : undefined,
+        occurrenceId: spec.occurrenceId,
+        participantProfileId: spec.participantProfileId,
+        assignedStaffProfileId: spec.assignedStaffProfileId,
+        title: spec.title,
+        description: `Dummy booking: ${spec.title}.`,
+        notes: "",
+        status: spec.status as never,
+        totalCents: spec.totalCents,
+        totalPaidCents: spec.totalPaidCents,
+        stockAllocated: false,
+        attachmentFileIds: spec.attachmentStorageId
+          ? [
+              await ctx.db.insert("fileRecords", {
+                organizationId: org._id,
+                storageId: spec.attachmentStorageId,
+                originalName: "project-photo.jpg",
+                mimeType: "image/jpeg",
+                status: "claimed",
+                moderationStatus: "clean",
+                uploadedBy: mayaId,
+                claimedByType: "booking",
+                claimedById: spec.title,
+              }),
+            ]
+          : [],
+      });
+      bookingIds.push(bookingId);
+      const lineId = await ctx.db.insert("bookingLines", {
+        organizationId: org._id,
+        bookingId,
+        itemId: spec.slug,
+        description: spec.title,
+        startsAt: spec.startsAt,
+        endsAt: spec.endsAt,
+        resourceId: spec.resourceId,
+        quantity: Math.max(
+          1,
+          Math.round((spec.endsAt - spec.startsAt) / MINUTE),
+        ),
+        setupFeeCents: 0,
+        timeCostCents: spec.totalCents,
+        materialCostCents: 0,
+        lineTotalCents: spec.totalCents,
+        rateCents: spec.totalCents,
+        unitName: "minute",
+        durationMinutes: Math.round((spec.endsAt - spec.startsAt) / MINUTE),
+      });
+      if (spec.materialName) {
+        await ctx.db.insert("bookingMaterials", {
+          organizationId: org._id,
+          bookingLineId: lineId,
+          materialId: materialIds[spec.materialName],
+          quantityMilli: 2_000,
+          unitPriceCents: 500,
+          costPerUnitCents: 400,
+          lineCostCents: 1_000,
+        });
+      }
+    }
+    const [bCompleted, bPending, bPartial] = bookingIds;
+    const bEvent = bookingIds[4];
+
+    await ctx.db.insert("payments", {
+      organizationId: org._id,
+      bookingId: bPartial,
+      kind: "payment",
+      amountCents: 100_000,
+      mode: "cash",
+      reference: "DUMMY-CASH-1",
+      status: "recorded",
+      proofFileIds: [],
+      recordedBy: actorId,
+    });
+    await ctx.db.insert("payments", {
+      organizationId: org._id,
+      bookingId: bPartial,
+      kind: "payment",
+      amountCents: 148_000,
+      mode: "gcash",
+      reference: "DUMMY-PAY-SEG2",
+      status: "unverified",
+      proofFileIds: [],
+      recordedBy: joseId,
+    });
+    const eventPaymentId = await ctx.db.insert("payments", {
+      organizationId: org._id,
+      bookingId: bEvent,
+      kind: "payment",
+      amountCents: 95_000,
+      mode: "cash",
+      reference: "DUMMY-EVENT-1",
+      status: "recorded",
+      proofFileIds: [],
+      recordedBy: joseId,
+    });
+    await ctx.db.insert("payments", {
+      organizationId: org._id,
+      bookingId: bCompleted,
+      kind: "payment",
+      amountCents: 500,
+      mode: "other",
+      reference: "DUMMY-VOID-1",
+      status: "void",
+      proofFileIds: [],
+      proofNote: "Duplicate entry (dummy)",
+      recordedBy: actorId,
+    });
+    await ctx.db.insert("paymentIntents", {
+      organizationId: org._id,
+      bookingId: bPending,
+      provider: "stub",
+      amountCents: 50_000,
+      status: "requiresAction",
+      createdBy: mayaId,
+      expiresAt: now + 9 * MINUTE,
+    });
+    await ctx.db.insert("paymentIntents", {
+      organizationId: org._id,
+      bookingId: bEvent,
+      provider: "stub",
+      amountCents: 95_000,
+      status: "succeeded",
+      createdBy: joseId,
+      expiresAt: now - HOUR,
+      settledPaymentId: eventPaymentId,
+    });
+
+    // Comms channel with history.
+    const conversationId = await ctx.db.insert("commsConversations", {
+      organizationId: org._id,
+      title: "Lab Updates",
+      kind: "channel",
+      visibility: "org",
+      createdBy: actorId,
+      archived: false,
+      lastMessageAt: now - 30 * MINUTE,
+    });
+    for (const profileId of [actorId, priyaId, mayaId, joseId, anaId]) {
+      await ctx.db.insert("commsMembers", {
+        organizationId: org._id,
+        conversationId,
+        userProfileId: profileId,
+      });
+    }
+    const threadId = await ctx.db.insert("commsThreads", {
+      organizationId: org._id,
+      conversationId,
+      title: "Welcome to the lab",
+      createdBy: actorId,
+      archived: false,
+      lastMessageAt: now - 30 * MINUTE,
+      messageCount: 3,
+    });
+    const threadMessages: Array<[Id<"userProfile">, string, number]> = [
+      [
+        actorId,
+        "Welcome! New laser and 3D printing workshops are open for booking this week.",
+        now - 2 * HOUR,
+      ],
+      [
+        mayaId,
+        "Excited for the intro laser session tomorrow — do we bring our own files?",
+        now - HOUR,
+      ],
+      [
+        priyaId,
+        "Yes, bring your design files on a USB drive. We will cover file prep in the session.",
+        now - 30 * MINUTE,
+      ],
+    ];
+    for (const [senderProfileId, content, createdAt] of threadMessages) {
+      await ctx.db.insert("commsMessages", {
+        organizationId: org._id,
+        conversationId,
+        threadId,
+        senderKind: "user",
+        senderProfileId,
+        content,
+        moderationStatus: "clean",
+        createdAt,
+      });
+    }
+    await ctx.db.insert("commsReads", {
+      organizationId: org._id,
+      threadId,
+      userProfileId: actorId,
+      lastReadMessageCount: 3,
+      lastReadAt: now,
+    });
+    await ctx.db.insert("commsAnnouncements", {
+      organizationId: org._id,
+      occurrenceId: occLaserTomorrow,
+      sentBy: actorId,
+      title: "Tomorrow: Intro to Laser Cutting",
+      message: "Please arrive 10 minutes early and bring your design files.",
+    });
+
+    // Settings: templates, settings row, preferences, reminder.
+    await ctx.db.insert("notificationTemplates", {
+      organizationId: org._id,
+      key: "booking.created",
+      channel: "email",
+      subjectTemplate: "Booking confirmed: {{title}}",
+      bodyTemplate: "Your booking {{title}} is confirmed. See you at the lab!",
+      status: "active",
+      updatedBy: actorId,
+    });
+    await ctx.db.insert("notificationTemplates", {
+      organizationId: org._id,
+      key: "payment.recorded",
+      channel: "inApp",
+      subjectTemplate: "Payment recorded",
+      bodyTemplate: "We recorded your payment of {{amount}}.",
+      status: "active",
+      updatedBy: actorId,
+    });
+    await ctx.db.insert("notificationSettings", {
+      organizationId: org._id,
+      quietHoursEnabled: false,
+      quietHoursStartMinute: 22 * 60,
+      quietHoursEndMinute: 7 * 60,
+      reminderOffsetsMinutes: [1440, 120],
+      updatedBy: actorId,
+    });
+    await ctx.db.insert("notificationPreferences", {
+      organizationId: org._id,
+      userProfileId: mayaId,
+      remindersOptOut: false,
+      announcementsOptOut: true,
+    });
+    await ctx.db.insert("reminders", {
+      organizationId: org._id,
+      recipientProfileId: mayaId,
+      aggregateType: "booking",
+      aggregateId: String(bPending),
+      reminderKey: "booking.startsSoon",
+      referenceTime: bookingSpecs[1].startsAt,
+      offsetMinutesBefore: 120,
+      fireAt: bookingSpecs[1].startsAt - 120 * MINUTE,
+      channel: "email",
+      status: "scheduled",
+      idempotencyKey: "dummy-reminder-booking-1",
+      context: "{}",
+    });
+
+    // Notifications + delivery failure set (Today's delivery card).
+    const sentNotificationId = await ctx.db.insert("notifications", {
+      organizationId: org._id,
+      recipientProfileId: joseId,
+      channel: "email",
+      templateKey: "booking.created",
+      eventType: "booking.created",
+      aggregateType: "booking",
+      aggregateId: String(bEvent),
+      subject: "Booking confirmed: Intro to 3D printing seat",
+      body: "Your seat is confirmed.",
+      payload: "{}",
+      status: "sent",
+      idempotencyKey: "dummy-notif-sent-1",
+      fireAt: now - 2 * HOUR,
+      nextAttemptAt: now - 2 * HOUR,
+      attempts: 1,
+      sentAt: now - 2 * HOUR,
+    });
+    await ctx.db.insert("notificationDeliveries", {
+      organizationId: org._id,
+      notificationId: sentNotificationId,
+      attempt: 1,
+      provider: "resend",
+      status: "sent",
+      providerMessageId: "dummy-msg-1",
+      providerStatus: "delivered",
+      providerStatusUpdatedAt: now - 2 * HOUR,
+    });
+    const deadNotificationId = await ctx.db.insert("notifications", {
+      organizationId: org._id,
+      recipientProfileId: mayaId,
+      channel: "email",
+      templateKey: "booking.created",
+      eventType: "booking.created",
+      aggregateType: "booking",
+      aggregateId: String(bPending),
+      subject: "Booking received: Laser mug set",
+      body: "We received your booking request.",
+      payload: "{}",
+      status: "deadLetter",
+      idempotencyKey: "dummy-notif-dead-1",
+      fireAt: now - HOUR,
+      nextAttemptAt: now,
+      attempts: 5,
+      lastError: "Dummy downstream timeout (503)",
+    });
+    await ctx.db.insert("notificationDeliveries", {
+      organizationId: org._id,
+      notificationId: deadNotificationId,
+      attempt: 5,
+      provider: "resend",
+      status: "failed",
+      error: "Dummy downstream timeout (503)",
+    });
+    await ctx.db.insert("domainEvents", {
+      organizationId: org._id,
+      aggregateType: "booking",
+      aggregateId: String(bPending),
+      eventType: "booking.created",
+      payload: "{}",
+      consumedAt: 0,
+      attempts: 5,
+      nextAttemptAt: now,
+      lastError: "Dummy downstream timeout (503)",
+    });
+
+    // Webhooks: one active endpoint with a failure + a delivered call,
+    // one inactive endpoint.
+    const ordersEndpointId = await ctx.db.insert("webhookEndpoints", {
+      organizationId: org._id,
+      url: "https://hooks.example.com/fablab/orders",
+      description: "Orders system (dummy)",
+      secret: "d".repeat(32),
+      active: true,
+      events: ["booking.created", "payment.recorded"],
+    });
+    await ctx.db.insert("webhookEndpoints", {
+      organizationId: org._id,
+      url: "https://legacy.example.com/pos",
+      description: "Legacy POS (dummy, disabled)",
+      secret: "e".repeat(32),
+      active: false,
+      events: ["booking.created"],
+    });
+    await ctx.db.insert("webhookDeliveries", {
+      organizationId: org._id,
+      endpointId: ordersEndpointId,
+      eventId: "dummy-wh-failed-1",
+      eventType: "booking.created",
+      payload: "{}",
+      status: "failed",
+      attempts: 3,
+      lastError: "Dummy downstream timeout (503)",
+      nextAttemptAt: now,
+    });
+    await ctx.db.insert("webhookDeliveries", {
+      organizationId: org._id,
+      endpointId: ordersEndpointId,
+      eventId: "dummy-wh-delivered-1",
+      eventType: "payment.recorded",
+      payload: "{}",
+      status: "delivered",
+      attempts: 1,
+      nextAttemptAt: now - HOUR,
+    });
+
+    return {
+      deleted,
+      created: {
+        profiles: 4,
+        services: serviceSpecs.length,
+        resources: resourceSpecs.length,
+        materials: materialSpecs.length,
+        occurrences: 6,
+        registrations: 8,
+        bookings: bookingIds.length,
+        files: 3,
+      },
+      organizationId: org._id,
+      timeZone: org.timeZone,
+    };
+  },
+});
