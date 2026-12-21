@@ -1175,7 +1175,7 @@ export const seedDummyData = authzMutation({
       const bookingId = await ctx.db.insert("bookings", {
         organizationId: org._id,
         kind: spec.kind,
-        eventTypeId: spec.occurrenceId ? serviceIds[spec.slug] : undefined,
+        eventTypeId: serviceIds[spec.slug],
         occurrenceId: spec.occurrenceId,
         participantProfileId: spec.participantProfileId,
         assignedStaffProfileId: spec.assignedStaffProfileId,

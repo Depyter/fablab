@@ -432,7 +432,8 @@ describe("Phase 7.2 calendar read model", () => {
       ).toBe(true);
     }
 
-    // Staff (maker) services tab: only assigned bookings + placeholder.
+    // Staff (maker) services tab: all bookings + placeholder (staff tier
+    // sees the full lab calendar, same as owner/admin).
     const staffServices = await sofia.t.query(
       api.calendar.booking.getCalendarBookings,
       {
@@ -443,7 +444,12 @@ describe("Phase 7.2 calendar read model", () => {
       },
     );
     expect(staffServices.map((i) => i._id).sort()).toEqual(
-      [bookA.bookingId, bookB.bookingId, `available-ws-${occurrenceId}`].sort(),
+      [
+        bookA.bookingId,
+        bookB.bookingId,
+        bookC.bookingId,
+        `available-ws-${occurrenceId}`,
+      ].sort(),
     );
     // Member services tab: own bookings only, no placeholders.
     const harleyServices = await ctx.tHarley.query(

@@ -288,7 +288,7 @@ export function AdminCalendarPage() {
     timeline;
 
   return (
-    <div className="flex h-[calc(100svh-6rem)] flex-col gap-3 sm:h-[calc(100svh-6.5rem)] md:h-[calc(100svh-3rem)]">
+    <div className="flex h-[calc(100svh-3.5rem)] min-w-0 flex-col gap-3 md:h-svh">
       <h1 className="sr-only">Calendar</h1>
 
       {bookingsQuery.isError ? (

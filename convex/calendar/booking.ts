@@ -2,9 +2,9 @@
 // Two org-scoped, bounded queries: frame metadata (services/resources) and
 // calendar items (services tab bookings + available workshop slots, resources
 // tab booking lines + workshop resource placeholders). Privacy follows the
-// legacy role model mapped onto org roles: owner/admin see all; staff (legacy
-// maker) sees assigned bookings in the services tab and all resource details;
-// members see their own booking details and other resource slots redacted.
+// legacy role model mapped onto org roles: staff tier (owner/admin/staff)
+// sees all bookings on both tabs; members see their own booking details
+// and other resource slots redacted.
 import { ConvexError, v } from "convex/values";
 import { hasPlatformPrivilege } from "../../shared/policy";
 import type { Doc, Id } from "../_generated/dataModel";
@@ -304,7 +304,6 @@ async function loadServiceCalendarBookings(
   const scanStart = rangeStart - LOOKBACK_MS;
   const now = Date.now();
   const staffTier = role !== "client";
-  const adminAll = role === "admin";
   const caches = createCalendarCaches();
 
   const occurrenceRows = await ctx.db
@@ -388,8 +387,7 @@ async function loadServiceCalendarBookings(
       continue;
     }
     const visible =
-      adminAll ||
-      (role === "maker" && booking.assignedStaffProfileId === actorProfileId) ||
+      staffTier ||
       (role === "client" && booking.participantProfileId === actorProfileId);
     if (!visible) continue;
 
@@ -405,6 +403,8 @@ async function loadServiceCalendarBookings(
     }
     let startTime: number;
     let endTime: number;
+    let serviceId: Id<"eventTypes"> | null =
+      booking.eventTypeId ?? occurrence?.eventTypeId ?? null;
     if (occurrence) {
       startTime = occurrence.startsAt;
       endTime = occurrence.endsAt;
@@ -424,9 +424,19 @@ async function loadServiceCalendarBookings(
         if (line.endsAt > endTime) endTime = line.endsAt;
       }
       if (endTime <= startTime) continue;
+      if (!serviceId) {
+        // Legacy bookings may carry no eventTypeId; the first line's
+        // itemId is the service slug used at creation time.
+        const bySlug = await ctx.db
+          .query("eventTypes")
+          .withIndex("by_org_slug", (q) =>
+            q.eq("organizationId", organizationId).eq("slug", first.itemId),
+          )
+          .first();
+        serviceId = bySlug?._id ?? null;
+      }
     }
     if (!(startTime < rangeEnd && endTime > rangeStart)) continue;
-    const serviceId = booking.eventTypeId ?? occurrence?.eventTypeId;
     if (!serviceId) continue;
     if (!staffTier) {
       const eventType = await getEventTypeCached(
@@ -552,7 +562,17 @@ async function loadResourceCalendarBookings(
         organizationId,
       );
     }
-    const serviceId = booking.eventTypeId ?? occurrence?.eventTypeId;
+    let serviceId: Id<"eventTypes"> | null =
+      booking.eventTypeId ?? occurrence?.eventTypeId ?? null;
+    if (!serviceId) {
+      const bySlug = await ctx.db
+        .query("eventTypes")
+        .withIndex("by_org_slug", (q) =>
+          q.eq("organizationId", organizationId).eq("slug", line.itemId),
+        )
+        .first();
+      serviceId = bySlug?._id ?? null;
+    }
     if (!serviceId) continue;
     if (!staffTier) {
       const eventType = await getEventTypeCached(
