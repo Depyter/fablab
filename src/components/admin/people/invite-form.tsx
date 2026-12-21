@@ -77,13 +77,13 @@ export function InviteForm() {
       description="They will receive an invite to join this organization with the role you pick."
     >
       <form onSubmit={handleSubmit} className="grid gap-4">
-        <FieldGroup className="gap-4 sm:grid-cols-[1fr_12rem_auto] sm:items-end">
+        <FieldGroup className="gap-4 sm:grid sm:grid-cols-[1fr_12rem_auto] sm:items-end">
           <Field>
             <FieldLabel htmlFor="invite-email">Email address</FieldLabel>
             <Input
               id="invite-email"
               type="email"
-              autoComplete="off"
+              autoComplete="email"
               placeholder="you@example.com"
               value={email}
               onChange={(event) => setEmail(event.target.value)}
@@ -105,7 +105,11 @@ export function InviteForm() {
               </SelectContent>
             </Select>
           </Field>
-          <Button type="submit" disabled={busy || email.trim() === ""}>
+          <Button
+            type="submit"
+            className="w-full sm:w-auto"
+            disabled={busy || email.trim() === ""}
+          >
             {busy ? "Sending…" : "Send invitation"}
           </Button>
         </FieldGroup>

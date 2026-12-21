@@ -6,6 +6,7 @@ import { useMutation } from "convex/react";
 import { Megaphone } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { ErrorState } from "@/components/admin/shared/states";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -101,8 +102,8 @@ export function AnnouncementsSection() {
   if (occurrencesQuery.isPending) {
     return (
       <FormSection title="Announcements">
-        <Skeleton className="h-10 w-full" />
-        <Skeleton className="h-10 w-full" />
+        <Skeleton className="h-11 w-full" />
+        <Skeleton className="h-11 w-full" />
         <Skeleton className="h-24 w-full" />
       </FormSection>
     );
@@ -111,9 +112,11 @@ export function AnnouncementsSection() {
   if (occurrencesQuery.isError) {
     return (
       <FormSection title="Announcements">
-        <p className="text-sm text-destructive">
-          {errorMessage(occurrencesQuery.error)}
-        </p>
+        <ErrorState
+          title="Couldn’t load upcoming occurrences"
+          message={errorMessage(occurrencesQuery.error)}
+          onRetry={() => void occurrencesQuery.refetch()}
+        />
       </FormSection>
     );
   }
@@ -172,8 +175,8 @@ export function AnnouncementsSection() {
           </FieldGroup>
           <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
             <AlertDialogTrigger asChild>
-              <Button disabled={!canSend}>
-                <Megaphone /> Send announcement
+              <Button className="w-full sm:w-auto" disabled={!canSend}>
+                <Megaphone aria-hidden="true" /> Send announcement
               </Button>
             </AlertDialogTrigger>
             <AlertDialogContent>

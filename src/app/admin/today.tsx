@@ -12,6 +12,9 @@ export const Route = createFileRoute("/admin/today")({
       ),
     ]);
   },
+  head: () => ({
+    meta: [{ title: "Today · FabLab Admin" }],
+  }),
   pendingComponent: AdminRouteSkeleton,
   pendingMs: 0,
   pendingMinMs: 200,

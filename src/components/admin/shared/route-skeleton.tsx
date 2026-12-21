@@ -10,7 +10,6 @@ function ListRouteSkeleton() {
     <div aria-busy="true" className="grid w-full min-w-0 gap-6">
       <span className="sr-only">Loading…</span>
       <div className="grid gap-2">
-        <Skeleton className="h-3 w-28" />
         <Skeleton className="h-8 w-56 max-w-full" />
         <Skeleton className="h-4 w-72 max-w-full" />
       </div>

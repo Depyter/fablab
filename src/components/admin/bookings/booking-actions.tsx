@@ -26,7 +26,7 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import {
   Select,
@@ -260,8 +260,8 @@ export function BookingActions({
 
   if (profileQuery.isPending) {
     return (
-      <Card className="rounded-2xl">
-        <CardContent className="grid gap-3 px-4 py-4">
+      <Card>
+        <CardContent className="grid gap-3 px-5 py-4">
           <Skeleton className="h-4 w-32" />
           <Skeleton className="h-9 w-64 rounded-full" />
         </CardContent>
@@ -271,8 +271,8 @@ export function BookingActions({
 
   if (!canStaffAct) {
     return (
-      <Card className="rounded-2xl">
-        <CardContent className="px-4 py-4">
+      <Card>
+        <CardContent className="px-5 py-4">
           <p className="text-sm text-muted-foreground">
             {isParticipant
               ? "This is your booking — FabLab staff handle approvals and payments here. We'll notify you when anything changes."
@@ -360,9 +360,9 @@ export function BookingActions({
   const assignableStaff = staffQuery.data ?? [];
 
   return (
-    <Card className="rounded-2xl">
+    <Card>
       <CardHeader>
-        <CardTitle className="text-base font-medium">Actions</CardTitle>
+        <h2 className="text-base font-semibold tracking-tight">Actions</h2>
       </CardHeader>
       <CardContent className="grid gap-4">
         {actions.length > 0 ? (
@@ -400,6 +400,11 @@ export function BookingActions({
                       <AlertDialogFooter>
                         <AlertDialogCancel>Keep booking</AlertDialogCancel>
                         <AlertDialogAction
+                          className={
+                            action.variant === "destructive"
+                              ? "border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
+                              : undefined
+                          }
                           onClick={() => {
                             void runTransition(action);
                           }}

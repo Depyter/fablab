@@ -74,6 +74,51 @@ map at `docs/archive/legacy-backend.md` for the full picture.
 3. Six placeholder dashboard routes remain (`projects`, `inventory`, `reports`, `services/index|add|$slug.edit`) and `/dashboard/users` link has no route; these are product UI follow-ups, not legacy API dependencies.
 4. Optional staff moderation UI for `retryTargetModeration` / failed moderation tasks (backend endpoint + audit exist; no dashboard screen yet).
 
+## Admin + showcase web-standards redesign (`feat/admin-web-standards-redesign`, 2026-12-21)
+
+Branch off `rebuild/backend-v2` (`9faefbc`). Every page redesigned to web
+standards (WCAG-minded): semantic heading outline (one `h1`, `h2` card/section
+titles, `h3` nested), skip link to a single `<main id="main-content">` on `/`
+and every admin route, visible focus rings, opaque semantic color pairs with
+≥4.5:1 text contrast (danger/teal/category tokens in `globals.css`), mobile
+touch targets ≥44px (buttons, tabs, select items, dialog/sheet/alert-dialog
+footers, calendar days 44×44, sidebar menu buttons), no text under 12px, no
+horizontal overflow at 390×844, per-route `<title>`s, and accessible names on
+all inputs (incl. `aria-labelledby` on the showcase radio group, verified via
+`getByRole("radio", { name: "Standard" })`).
+
+- **Scope:** admin shell + Today, Calendar, Bookings queue + detail (incl.
+  payment dialogs and destructive AlertDialog styling), Catalogue (all 4
+  tabs + dialogs), Files, Money, People, Settings (all 4 tabs; webhooks now
+  permission-gated with a clean notice instead of a raw `Forbidden` error),
+  and the public `/` component showcase (hydration fixed: nested `<main>`
+  removed via `SidebarInset as="div"`, SSR-safe calendar date +
+  deterministic `en-US` formatting, `useIsMobile` rewritten on
+  `useSyncExternalStore`). Shared `PageHeader`/`EmptyState`/`ErrorState`
+  primitives added; the 27 customized `src/components/ui/` primitives were
+  adjusted in place (APIs preserved), never blindly overwritten.
+- **Evidence (2026-12-21):** Playwright audit over 10 routes × 3 viewports
+  (1440×900, 1024×768, 390×844): no console errors, no overflow, one `h1` +
+  one `<main>` + skip link everywhere, no heading-level skips, no unnamed
+  inputs, no <12px text; mobile dialog flows verified (new occurrence,
+  record payment, mark paid, reject-confirm cancelled without mutating —
+  booking remained Pending; all footer/close buttons 44px). Gates:
+  `bun run check` — Biome + ESLint **0 errors / 0 warnings**;
+  `bun run test:once` — **32 files / 289 tests pass**; `bun run build` —
+  passes.
+- **Harsh-review residuals (accepted, documented):** (1) showcase demo
+  native checkbox (24px box in a 44px label row) and radios (20px box,
+  44px pseudo-element hit area) rely on the wrapping label/row for the full
+  target — bounding-box audits flag the controls themselves; (2) the Today
+  sidebar-badge contrast flag is an audit false positive (dark text on the
+  active item's cream pill, a sibling background ancestor-walking checkers
+  cannot see — verified visually); (3) Money breakdown/status pills are
+  non-interactive but pill-styled (affordance gripe, left as-is);
+  (4) owner/admin-only flows (org save, invite submit, webhook/template
+  CRUD) could not be exercised live — the demo login is staff, so those
+  were verified as read-only renderings plus code review against the
+  shared dialog primitives.
+
 ## Working agreements
 
 > Canonical rulebook: [`docs/rules.md`](rules.md) (architecture, testing,

@@ -28,6 +28,9 @@ export const Route = createFileRoute("/admin/files")({
       ),
     ]);
   },
+  head: () => ({
+    meta: [{ title: "Files · FabLab Admin" }],
+  }),
   pendingComponent: AdminRouteSkeleton,
   pendingMs: 0,
   pendingMinMs: 200,

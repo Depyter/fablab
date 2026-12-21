@@ -17,7 +17,22 @@
   --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
   --color-sidebar-primary: var(--sidebar-primary);
   --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-muted: var(--sidebar-muted);
   --color-sidebar: var(--sidebar);
+  --color-soft: var(--soft);
+  --color-border-soft: var(--border-soft);
+  --color-border-control: var(--border-control);
+  --color-primary-hover: var(--primary-hover);
+  --color-danger-bg: var(--danger-bg);
+  --color-danger-fg: var(--danger-fg);
+  --color-teal-bg: var(--teal-bg);
+  --color-teal-fg: var(--teal-fg);
+  --color-cat-workshop-bg: var(--cat-workshop-bg);
+  --color-cat-workshop-fg: var(--cat-workshop-fg);
+  --color-cat-fabrication-bg: var(--cat-fabrication-bg);
+  --color-cat-fabrication-fg: var(--cat-fabrication-fg);
+  --color-cat-consult-bg: var(--cat-consult-bg);
+  --color-cat-consult-fg: var(--cat-consult-fg);
   --color-light-yellow: var(--light-yellow);
   --color-fab-teal: var(--fab-teal);
   --color-fab-magenta: var(--fab-magenta);
@@ -60,9 +75,13 @@
 }
 
 :root {
+  color-scheme: light;
   --font-sans:
-    "Inter", "Helvetica Neue", Helvetica, Arial, ui-sans-system, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+    "Inter", system-ui, -apple-system, "Helvetica Neue", Helvetica, Arial,
+    ui-sans-serif, sans-serif;
+  --font-mono:
+    "JetBrains Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
+
   /* ── FabLab brand tokens ─────────────────────────────────────────────── */
   --fab-bg-deep: #f0eeff;
   --fab-bg-sidebar: #e8e4fb;
@@ -108,28 +127,55 @@
     var(--fab-bg-main)
   );
 
-  /* ── shadcn tokens (Figma FabLab design tokens, 06 Tokens) ───────────── */
-  --background: #f4f6ec;
-  --foreground: #302d43;
+  /* ── Semantic design tokens (web-standards contrast pass) ───────────── */
+  /* Surface & ink */
+  --bg: #f4f6ec;
+  --fg: #302d43;
+  --soft: #686480; /* 5.17:1 on background, 5.64:1 on white */
+  --muted: #f1eff6;
+  --border-soft: #ece9f2;
+  --border-control: #8a86a0; /* 3.50:1 non-text UI contrast */
+
+  /* Brand & sidebar */
+  --primary-hover: #87144a;
+  --primary-fg: #ffffff;
+  --sidebar-muted: #bab6cc; /* 6.73:1 on sidebar */
+  --focus-ring: #9d1a58;
+  --sidebar-focus-ring: #7ad8ff; /* 8.28:1 on sidebar */
+
+  /* Opaque semantic pairs (never alpha-shifted) */
+  --danger-bg: #fce9e6;
+  --danger-fg: #a11f12;
+  --teal-bg: #e0f3ef;
+  --teal-fg: #096358;
+  --cat-workshop-bg: #f9e6cd;
+  --cat-workshop-fg: #7a5200;
+  --cat-fabrication-bg: #d9f2fc;
+  --cat-fabrication-fg: #0b516d;
+  --cat-consult-bg: #dfd7ff;
+  --cat-consult-fg: #442f8f;
+
+  /* ── shadcn tokens (mapped onto the semantic tokens above) ──────────── */
+  --background: var(--bg);
+  --foreground: var(--fg);
   --card: #ffffff;
-  --card-foreground: #302d43;
+  --card-foreground: var(--fg);
   --popover: #ffffff;
-  --popover-foreground: #302d43;
+  --popover-foreground: var(--fg);
   --primary: #9d1a58;
   --primary-muted: #9d1a58;
-  --primary-foreground: #f4f6ec;
+  --primary-foreground: #ffffff;
   --secondary: #eceaf1;
   --secondary-muted: #eceaf1;
-  --secondary-foreground: #302d43;
-  --muted: #eceaf1;
+  --secondary-foreground: var(--fg);
   --muted-foreground: #5a5770;
   --accent: #eceaf1;
-  --accent-foreground: #302d43;
-  --destructive: #c02a1a;
-  --destructive-foreground: #f4f6ec;
+  --accent-foreground: var(--fg);
+  --destructive: var(--danger-fg);
+  --destructive-foreground: var(--danger-bg);
   --border: #dcd9e4;
-  --input: #dcd9e4;
-  --ring: #302d43;
+  --input: var(--border-control);
+  --ring: var(--focus-ring);
   --chart-1: #9d1a58;
   --chart-2: #1a7f52;
   --chart-3: #7ad8ff;
@@ -141,14 +187,15 @@
   --sidebar: #302d43;
   --sidebar-foreground: #f4f6ec;
   --sidebar-primary: #9d1a58;
-  --sidebar-primary-foreground: #f4f6ec;
-  --sidebar-accent: #3b3752;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #454060;
   --sidebar-accent-foreground: #f4f6ec;
-  --sidebar-border: #45415e;
-  --sidebar-ring: #f4f6ec;
+  --sidebar-border: #454060;
+  --sidebar-ring: var(--sidebar-focus-ring);
 }
 
 .dark {
+  color-scheme: dark;
   --background: #302d43;
   --foreground: #f4f6ec;
   --card: #37334c;
@@ -157,19 +204,22 @@
   --popover-foreground: #f4f6ec;
   --primary: #9d1a58;
   --primary-muted: #9d1a58;
-  --primary-foreground: #f4f6ec;
+  --primary-foreground: #ffffff;
   --secondary: #37334c;
   --secondary-muted: #3b3752;
   --secondary-foreground: #f4f6ec;
   --muted: #37334c;
-  --muted-foreground: #9a97ab;
+  --muted-foreground: #b6b2c9;
+  --soft: #aaa6bf;
   --accent: #37334c;
   --accent-foreground: #f4f6ec;
-  --destructive: #e0584a;
-  --destructive-foreground: #f4f6ec;
-  --border: #c9c6d9;
-  --input: #45415e;
-  --ring: #f4f6ec;
+  --destructive: #ffb4a8;
+  --destructive-foreground: #4a2420;
+  --border: #45415e;
+  --border-soft: #3d3955;
+  --border-control: #a9a5bd;
+  --input: #a9a5bd;
+  --ring: #f4b8d4;
   --chart-1: #9d1a58;
   --chart-2: #1a7f52;
   --chart-3: #7ad8ff;
@@ -179,11 +229,22 @@
   --sidebar: #2b2842;
   --sidebar-foreground: #f4f6ec;
   --sidebar-primary: #9d1a58;
-  --sidebar-primary-foreground: #f4f6ec;
-  --sidebar-accent: #37334c;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #3b3752;
   --sidebar-accent-foreground: #f4f6ec;
   --sidebar-border: #45415e;
-  --sidebar-ring: #f4f6ec;
+  --sidebar-muted: #bab6cc;
+  --sidebar-ring: #7ad8ff;
+  --danger-bg: #4a2420;
+  --danger-fg: #ffb4a8;
+  --teal-bg: #123f38;
+  --teal-fg: #8be3d4;
+  --cat-workshop-bg: #4a3718;
+  --cat-workshop-fg: #ffd79a;
+  --cat-fabrication-bg: #12394a;
+  --cat-fabrication-fg: #9adcf7;
+  --cat-consult-bg: #2d2554;
+  --cat-consult-fg: #cbbfff;
   --fab-timeline-complete-soft: color-mix(in srgb, var(--fab-teal) 22%, black);
   --fab-timeline-active-soft: color-mix(in srgb, var(--fab-amber) 20%, black);
   --fab-timeline-rejected-soft: color-mix(
@@ -197,8 +258,34 @@
   * {
     @apply border-border outline-ring/50;
   }
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
   body {
-    @apply bg-background font-sans text-foreground;
+    @apply bg-background font-sans text-foreground antialiased;
+    line-height: 1.5;
+  }
+  h1,
+  h2,
+  h3 {
+    text-rendering: optimizeLegibility;
+  }
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+  :disabled {
+    cursor: not-allowed;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms;
+      animation-iteration-count: 1;
+      transition-duration: 0.01ms;
+      scroll-behavior: auto;
+    }
   }
 }
 
@@ -246,12 +333,12 @@
 @layer base {
   * {
     scrollbar-width: thin;
-    scrollbar-color: var(--border) transparent;
+    scrollbar-color: var(--border-control) transparent;
   }
 
   *::-webkit-scrollbar {
-    width: 4px;
-    height: 4px;
+    width: 6px;
+    height: 6px;
   }
 
   *::-webkit-scrollbar-track {
@@ -259,7 +346,7 @@
   }
 
   *::-webkit-scrollbar-thumb {
-    background-color: var(--border);
+    background-color: var(--border-control);
     border-radius: 99px;
   }
 }

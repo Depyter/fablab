@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { ErrorState } from "@/components/admin/shared/states";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -69,8 +70,8 @@ export function OrganizationSettings() {
   if (orgQuery.isPending) {
     return (
       <FormSection title="Organization">
-        <Skeleton className="h-10 w-full" />
-        <Skeleton className="h-10 w-full" />
+        <Skeleton className="h-11 w-full" />
+        <Skeleton className="h-11 w-full" />
         <Skeleton className="h-24 w-full" />
       </FormSection>
     );
@@ -79,11 +80,15 @@ export function OrganizationSettings() {
   if (orgQuery.isError || !org) {
     return (
       <FormSection title="Organization">
-        <p className="text-sm text-destructive">
-          {orgQuery.isError
-            ? errorMessage(orgQuery.error)
-            : "Organization unavailable."}
-        </p>
+        <ErrorState
+          title="Couldn’t load organization settings"
+          message={
+            orgQuery.isError
+              ? errorMessage(orgQuery.error)
+              : "Organization unavailable."
+          }
+          onRetry={() => void orgQuery.refetch()}
+        />
       </FormSection>
     );
   }
@@ -119,7 +124,7 @@ export function OrganizationSettings() {
             {org.status === "active" ? "Active" : "Archived"}
           </Badge>
         </div>
-        <FieldGroup className="gap-4 sm:grid-cols-2">
+        <FieldGroup className="gap-4 sm:grid sm:grid-cols-2">
           <Field>
             <FieldLabel htmlFor="org-name">Name</FieldLabel>
             <Input
@@ -200,6 +205,7 @@ export function OrganizationSettings() {
         <div>
           <Button
             type="submit"
+            className="w-full sm:w-auto"
             disabled={busy || !canManage || name.trim() === ""}
           >
             {busy ? "Saving…" : "Save organization"}

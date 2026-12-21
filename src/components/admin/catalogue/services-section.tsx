@@ -5,7 +5,7 @@ import { Plus } from "lucide-react";
 import * as React from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { BOOKING_TYPE_COLORS, workshopAccent } from "@/lib/type-colors";
 import { CreateServiceDialog } from "./create-service-dialog";
 import { errorMessage, formatMinutes, formatPeso } from "./format";
@@ -71,7 +71,7 @@ function ServiceRow({
     : workshopAccent(service.slug).hex;
 
   return (
-    <li className="flex items-start gap-3 px-4 py-3">
+    <li className="flex items-start gap-3 px-4 py-3.5 sm:px-5">
       <span
         aria-hidden
         className="mt-1.5 size-2.5 shrink-0 rounded-full border border-border"
@@ -96,7 +96,7 @@ function ServiceRow({
             <Badge variant="secondary">Unavailable</Badge>
           ) : null}
         </div>
-        <p className="truncate font-mono text-xs text-muted-foreground">
+        <p className="text-xs break-words text-muted-foreground tabular-nums">
           {service.slug} · capacity {service.capacity} ·{" "}
           {formatMinutes(service.durationMinutes)}
           {service.recurrenceFreq ? ` · ${service.recurrenceFreq}` : ""} ·{" "}
@@ -153,11 +153,9 @@ export function ServicesSection() {
           description="Create the first service to start offering bookings and workshops."
         />
       ) : (
-        <Card className="rounded-2xl">
+        <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-base font-medium tracking-tight">
-              Services
-            </CardTitle>
+            <h2 className="text-base font-semibold tracking-tight">Services</h2>
           </CardHeader>
           <CardContent className="p-0">
             <ul className="divide-y divide-border">

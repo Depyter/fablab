@@ -6,6 +6,7 @@ import { useMutation } from "convex/react";
 import { Check, Copy, KeyRound, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -23,7 +24,6 @@ import {
   CardContent,
   CardDescription,
   CardHeader,
-  CardTitle,
 } from "@/components/ui/card";
 import {
   Dialog,
@@ -108,7 +108,7 @@ function DeliveriesList({
 
   return (
     <div className="grid gap-3">
-      <h3 className="text-base font-medium tracking-tight">
+      <h3 className="text-base font-semibold tracking-tight">
         Recent deliveries{" "}
         <span className="text-sm font-normal text-muted-foreground">
           to {endpointLabel}
@@ -122,9 +122,12 @@ function DeliveriesList({
               <Skeleton className="h-11 w-full" />
             </div>
           ) : deliveriesQuery.isError ? (
-            <p className="p-4 text-sm text-destructive">
-              {errorMessage(deliveriesQuery.error)}
-            </p>
+            <ErrorState
+              title="Couldn’t load deliveries"
+              message={errorMessage(deliveriesQuery.error)}
+              onRetry={() => void deliveriesQuery.refetch()}
+              className="m-4"
+            />
           ) : deliveries.length === 0 ? (
             <p className="p-4 text-sm text-muted-foreground">
               No deliveries yet for this endpoint.
@@ -134,7 +137,7 @@ function DeliveriesList({
               {deliveries.map((delivery) => (
                 <div
                   key={delivery._id}
-                  className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3 text-sm"
+                  className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3.5 text-sm"
                 >
                   <span className="min-w-0 flex-1 basis-48 truncate font-mono text-xs font-medium">
                     {delivery.eventType}
@@ -148,7 +151,7 @@ function DeliveriesList({
                     {formatWhen(delivery.createdAt)}
                   </span>
                   {delivery.lastError ? (
-                    <span className="w-full truncate text-xs text-destructive">
+                    <span className="w-full text-xs break-words text-danger-fg">
                       {delivery.lastError}
                     </span>
                   ) : null}
@@ -163,9 +166,6 @@ function DeliveriesList({
 }
 
 export function WebhooksSection() {
-  const endpointsQuery = useQuery(
-    convexQuery(api.webhooks.endpoints.listWebhookEndpoints, {}),
-  );
   const profileQuery = useQuery(
     convexQuery(api.identity.profiles.getMyProfile, {}),
   );
@@ -174,6 +174,10 @@ export function WebhooksSection() {
     (profileQuery.data?.privileges ?? []).includes("platform.admin") ||
     roles.includes(viewerOrgRole ?? "");
   const canManage = canView(["owner", "admin"]);
+  const endpointsQuery = useQuery({
+    ...convexQuery(api.webhooks.endpoints.listWebhookEndpoints, {}),
+    enabled: canManage,
+  });
   const createEndpoint = useMutation(
     api.webhooks.endpoints.createWebhookEndpoint,
   );
@@ -301,9 +305,7 @@ export function WebhooksSection() {
         <CardHeader>
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="grid gap-1">
-              <CardTitle className="text-lg font-medium tracking-tight">
-                Webhooks
-              </CardTitle>
+              <h2 className="text-lg font-semibold tracking-tight">Webhooks</h2>
               <CardDescription>
                 Signed event deliveries to external systems. Secrets are shown
                 once — on creation and on rotation — and never again.
@@ -312,31 +314,45 @@ export function WebhooksSection() {
             {canManage ? (
               <Button
                 size="sm"
+                className="shrink-0"
                 onClick={() => {
                   resetCreateForm();
                   setCreateOpen(true);
                 }}
               >
-                <Plus /> New endpoint
+                <Plus aria-hidden="true" /> New endpoint
               </Button>
             ) : null}
           </div>
         </CardHeader>
         <CardContent>
-          {endpointsQuery.isPending ? (
+          {profileQuery.isPending ? (
+            <div className="grid gap-3">
+              <Skeleton className="h-16 w-full" />
+              <Skeleton className="h-16 w-full" />
+            </div>
+          ) : !canManage ? (
+            <p className="text-sm text-muted-foreground">
+              Only owners and admins can view or manage webhook endpoints.
+            </p>
+          ) : endpointsQuery.isPending ? (
             <div className="grid gap-3">
               <Skeleton className="h-16 w-full" />
               <Skeleton className="h-16 w-full" />
             </div>
           ) : endpointsQuery.isError ? (
-            <p className="text-sm text-destructive">
-              {errorMessage(endpointsQuery.error)}
-            </p>
+            <ErrorState
+              title="Couldn’t load webhook endpoints"
+              message={errorMessage(endpointsQuery.error)}
+              onRetry={() => void endpointsQuery.refetch()}
+            />
           ) : endpoints.length === 0 ? (
-            <p className="py-4 text-sm text-muted-foreground">
-              No webhook endpoints yet. Create one to start receiving signed
-              organization events.
-            </p>
+            <EmptyState
+              titleAs="h3"
+              title="No webhook endpoints yet"
+              description="Create one to start receiving signed organization events."
+              className="py-8"
+            />
           ) : (
             <div className="divide-y divide-border/60">
               {endpoints.map((endpoint) => {
@@ -346,14 +362,14 @@ export function WebhooksSection() {
                   <div key={endpoint._id} className="grid gap-3 py-4">
                     <div className="flex flex-wrap items-start gap-x-4 gap-y-2">
                       <div className="grid min-w-0 flex-1 basis-64 gap-0.5">
-                        <span className="truncate font-medium">
+                        <span className="font-medium break-all">
                           {hostOf(endpoint.url)}
                         </span>
-                        <span className="truncate font-mono text-xs text-muted-foreground">
+                        <span className="font-mono text-xs break-all text-muted-foreground">
                           {endpoint.url}
                         </span>
                         {endpoint.description ? (
-                          <span className="truncate text-sm text-muted-foreground">
+                          <span className="text-sm break-words text-muted-foreground">
                             {endpoint.description}
                           </span>
                         ) : null}
@@ -363,7 +379,7 @@ export function WebhooksSection() {
                           <Badge
                             key={event}
                             variant="outline"
-                            className="font-mono text-[11px]"
+                            className="font-mono text-xs"
                           >
                             {event}
                           </Badge>
@@ -373,16 +389,17 @@ export function WebhooksSection() {
                     <div className="flex flex-wrap items-center gap-1.5">
                       {canManage ? (
                         <Button
-                          size="xs"
+                          size="sm"
                           variant={endpoint.active ? "secondary" : "outline"}
                           aria-pressed={endpoint.active}
                           disabled={rowBusy}
                           onClick={() => void handleToggleActive(endpoint)}
                         >
                           <span
+                            aria-hidden="true"
                             className={
                               endpoint.active
-                                ? "size-1.5 rounded-full bg-[#1A7F52]"
+                                ? "size-1.5 rounded-full bg-teal-fg"
                                 : "size-1.5 rounded-full bg-muted-foreground/60"
                             }
                           />
@@ -390,7 +407,7 @@ export function WebhooksSection() {
                         </Button>
                       ) : null}
                       <Button
-                        size="xs"
+                        size="sm"
                         variant="outline"
                         aria-pressed={isSelected}
                         onClick={() =>
@@ -404,20 +421,20 @@ export function WebhooksSection() {
                       {canManage ? (
                         <>
                           <Button
-                            size="xs"
+                            size="sm"
                             variant="outline"
                             disabled={rowBusy}
                             onClick={() => setRotateTarget(endpoint)}
                           >
-                            <KeyRound /> Rotate secret
+                            <KeyRound aria-hidden="true" /> Rotate secret
                           </Button>
                           <Button
-                            size="xs"
+                            size="sm"
                             variant="destructive"
                             disabled={rowBusy}
                             onClick={() => setDeleteTarget(endpoint)}
                           >
-                            <Trash2 /> Delete
+                            <Trash2 aria-hidden="true" /> Delete
                           </Button>
                         </>
                       ) : null}
@@ -612,7 +629,7 @@ export function WebhooksSection() {
               Cancel
             </AlertDialogCancel>
             <AlertDialogAction
-              className="bg-destructive/10 text-destructive hover:bg-destructive/20"
+              className="border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
               disabled={busyId !== null || deleteTarget === null}
               onClick={() => void handleDelete()}
             >

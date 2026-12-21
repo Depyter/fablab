@@ -9,7 +9,6 @@ import {
   CardContent,
   CardDescription,
   CardHeader,
-  CardTitle,
 } from "@/components/ui/card";
 import { errorMessage } from "./errors";
 
@@ -71,9 +70,7 @@ export function ExportsCard() {
   return (
     <Card size="sm">
       <CardHeader>
-        <CardTitle className="text-base font-medium tracking-tight">
-          Exports
-        </CardTitle>
+        <h2 className="text-base font-semibold tracking-tight">Exports</h2>
         <CardDescription>
           Download the full organization ledger as CSV (up to 5,000 rows per
           export).
@@ -83,6 +80,7 @@ export function ExportsCard() {
         <div className="flex flex-wrap gap-2">
           <Button
             variant="outline"
+            className="w-full sm:w-auto"
             disabled={busy !== null}
             onClick={() => void handleExport("bookings")}
           >
@@ -91,6 +89,7 @@ export function ExportsCard() {
           </Button>
           <Button
             variant="outline"
+            className="w-full sm:w-auto"
             disabled={busy !== null}
             onClick={() => void handleExport("payments")}
           >

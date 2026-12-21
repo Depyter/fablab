@@ -5,6 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -23,7 +24,6 @@ import {
   CardContent,
   CardDescription,
   CardHeader,
-  CardTitle,
 } from "@/components/ui/card";
 import {
   Dialog,
@@ -33,6 +33,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Label } from "@/components/ui/label";
 import {
   Select,
   SelectContent,
@@ -88,6 +89,17 @@ function initialsOf(name: string): string {
   if (parts.length === 0) return "?";
   if (parts.length === 1) return (parts[0] ?? "?").slice(0, 2).toUpperCase();
   return `${(parts[0] ?? "")[0] ?? ""}${parts[1]?.[0] ?? ""}`.toUpperCase();
+}
+
+function MemberAvatar({ member }: { member: Member }) {
+  return (
+    <Avatar size="sm">
+      {member.profilePicUrl ? (
+        <AvatarImage src={member.profilePicUrl} alt="" />
+      ) : null}
+      <AvatarFallback>{initialsOf(member.name)}</AvatarFallback>
+    </Avatar>
+  );
 }
 
 export function MembersTable() {
@@ -175,12 +187,63 @@ export function MembersTable() {
     }
   };
 
+  const renderActions = (member: Member) => {
+    const busy = busyId === member.membershipId;
+    const hasActions = canManageRoles || canSuspend || canUnsuspend;
+    if (!hasActions) {
+      return <span className="text-sm text-muted-foreground">—</span>;
+    }
+    return (
+      <div className="flex flex-wrap items-center gap-2">
+        {canManageRoles ? (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => openRoleDialog(member)}
+          >
+            Update role
+          </Button>
+        ) : null}
+        {member.status === "active" ? (
+          canSuspend ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => setSuspendTarget(member)}
+            >
+              Suspend
+            </Button>
+          ) : null
+        ) : canUnsuspend ? (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => setSuspendTarget(member)}
+          >
+            Unsuspend
+          </Button>
+        ) : null}
+        {canManageRoles ? (
+          <Button
+            size="sm"
+            variant="destructive"
+            disabled={busy}
+            onClick={() => setRemoveTarget(member)}
+          >
+            Remove
+          </Button>
+        ) : null}
+      </div>
+    );
+  };
+
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="text-lg font-medium tracking-tight">
-          Members
-        </CardTitle>
+        <h2 className="text-lg font-semibold tracking-tight">Members</h2>
         <CardDescription>
           {membersQuery.isPending
             ? "Loading members…"
@@ -192,131 +255,118 @@ export function MembersTable() {
       <CardContent>
         {membersQuery.isPending ? (
           <div className="grid gap-3">
-            <Skeleton className="h-12 w-full" />
-            <Skeleton className="h-12 w-full" />
-            <Skeleton className="h-12 w-full" />
+            <Skeleton className="h-14 w-full rounded-xl" />
+            <Skeleton className="h-14 w-full rounded-xl" />
+            <Skeleton className="h-14 w-full rounded-xl" />
           </div>
         ) : membersQuery.isError ? (
-          <p className="text-sm text-destructive">
-            {errorMessage(membersQuery.error)}
-          </p>
+          <ErrorState
+            title="Couldn’t load members"
+            message={errorMessage(membersQuery.error)}
+            onRetry={() => void membersQuery.refetch()}
+          />
         ) : members.length === 0 ? (
-          <p className="py-6 text-center text-sm text-muted-foreground">
-            No members yet. Invite someone below to get started.
-          </p>
+          <EmptyState
+            titleAs="h3"
+            title="No members yet"
+            description="Invite someone below to get started."
+            className="py-8"
+          />
         ) : (
-          <div className="relative">
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-160 text-sm">
+          <>
+            {/* Mobile: stacked member cards */}
+            <ul className="grid gap-2.5 md:hidden">
+              {members.map((member) => (
+                <li
+                  key={member.membershipId}
+                  className="grid gap-3 rounded-xl border border-border p-3.5"
+                >
+                  <div className="flex items-start gap-3">
+                    <MemberAvatar member={member} />
+                    <div className="grid min-w-0 flex-1">
+                      <span className="font-medium break-words">
+                        {member.name}
+                      </span>
+                      <span className="text-xs break-all text-muted-foreground">
+                        {member.email ?? "Email hidden for your role"}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <RolePill role={member.role} />
+                    <StatusPill status={member.status} />
+                  </div>
+                  {renderActions(member)}
+                </li>
+              ))}
+            </ul>
+
+            {/* Desktop: table */}
+            <div className="hidden md:block">
+              <table className="w-full text-sm">
+                <caption className="sr-only">
+                  Organization members, their roles, status, and actions
+                </caption>
                 <thead>
                   <tr className="border-b border-border text-left">
-                    <th className="pb-3 pr-4 font-mono text-[11px] font-medium tracking-widest text-muted-foreground uppercase">
+                    <th
+                      scope="col"
+                      className="pr-4 pb-3 text-xs font-semibold text-muted-foreground"
+                    >
                       Member
                     </th>
-                    <th className="pb-3 pr-4 font-mono text-[11px] font-medium tracking-widest text-muted-foreground uppercase">
+                    <th
+                      scope="col"
+                      className="pr-4 pb-3 text-xs font-semibold text-muted-foreground"
+                    >
                       Role
                     </th>
-                    <th className="pb-3 pr-4 font-mono text-[11px] font-medium tracking-widest text-muted-foreground uppercase">
+                    <th
+                      scope="col"
+                      className="pr-4 pb-3 text-xs font-semibold text-muted-foreground"
+                    >
                       Status
                     </th>
-                    <th className="pb-3 font-mono text-[11px] font-medium tracking-widest text-muted-foreground uppercase">
+                    <th
+                      scope="col"
+                      className="pb-3 text-xs font-semibold text-muted-foreground"
+                    >
                       Actions
                     </th>
                   </tr>
                 </thead>
                 <tbody>
-                  {members.map((member) => {
-                    const busy = busyId === member.membershipId;
-                    return (
-                      <tr
-                        key={member.membershipId}
-                        className="border-b border-border/60 last:border-b-0"
-                      >
-                        <td className="py-3 pr-4">
-                          <div className="flex items-center gap-3">
-                            <Avatar size="sm">
-                              {member.profilePicUrl ? (
-                                <AvatarImage
-                                  src={member.profilePicUrl}
-                                  alt=""
-                                />
-                              ) : null}
-                              <AvatarFallback>
-                                {initialsOf(member.name)}
-                              </AvatarFallback>
-                            </Avatar>
-                            <div className="grid min-w-0">
-                              <span className="truncate font-medium">
-                                {member.name}
-                              </span>
-                              <span className="truncate text-xs text-muted-foreground">
-                                {member.email ?? "Email hidden for your role"}
-                              </span>
-                            </div>
+                  {members.map((member) => (
+                    <tr
+                      key={member.membershipId}
+                      className="border-b border-border last:border-b-0"
+                    >
+                      <td className="py-3 pr-4">
+                        <div className="flex items-center gap-3">
+                          <MemberAvatar member={member} />
+                          <div className="grid min-w-0">
+                            <span className="font-medium break-words">
+                              {member.name}
+                            </span>
+                            <span className="text-xs break-all text-muted-foreground">
+                              {member.email ?? "Email hidden for your role"}
+                            </span>
                           </div>
-                        </td>
-                        <td className="py-3 pr-4">
-                          <RolePill role={member.role} />
-                        </td>
-                        <td className="py-3 pr-4">
-                          <StatusPill status={member.status} />
-                        </td>
-                        <td className="py-3">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {canManageRoles ? (
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                disabled={busy}
-                                onClick={() => openRoleDialog(member)}
-                              >
-                                Update role
-                              </Button>
-                            ) : null}
-                            {member.status === "active" ? (
-                              canSuspend ? (
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  disabled={busy}
-                                  onClick={() => setSuspendTarget(member)}
-                                >
-                                  Suspend
-                                </Button>
-                              ) : null
-                            ) : canUnsuspend ? (
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                disabled={busy}
-                                onClick={() => setSuspendTarget(member)}
-                              >
-                                Unsuspend
-                              </Button>
-                            ) : null}
-                            {canManageRoles ? (
-                              <Button
-                                size="sm"
-                                variant="destructive"
-                                disabled={busy}
-                                onClick={() => setRemoveTarget(member)}
-                              >
-                                Remove
-                              </Button>
-                            ) : null}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                        </div>
+                      </td>
+                      <td className="py-3 pr-4">
+                        <RolePill role={member.role} />
+                      </td>
+                      <td className="py-3 pr-4">
+                        <StatusPill status={member.status} />
+                      </td>
+                      <td className="py-3">{renderActions(member)}</td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-y-0 right-0 w-10 bg-gradient-to-l from-card to-transparent sm:hidden"
-            />
-          </div>
+          </>
         )}
       </CardContent>
 
@@ -334,12 +384,12 @@ export function MembersTable() {
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-2">
-            <span className="text-sm font-medium">Role</span>
+            <Label htmlFor="member-role-select">Role</Label>
             <Select
               value={roleValue}
               onValueChange={(value) => setRoleValue(value as MemberRole)}
             >
-              <SelectTrigger className="w-full">
+              <SelectTrigger id="member-role-select" className="w-full">
                 <SelectValue placeholder="Pick a role" />
               </SelectTrigger>
               <SelectContent>
@@ -397,6 +447,11 @@ export function MembersTable() {
               Cancel
             </AlertDialogCancel>
             <AlertDialogAction
+              className={
+                suspendTarget?.status === "active"
+                  ? "border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
+                  : undefined
+              }
               disabled={busyId !== null || suspendTarget === null}
               onClick={() => {
                 if (suspendTarget) void handleSuspendToggle(suspendTarget);
@@ -428,7 +483,7 @@ export function MembersTable() {
               Cancel
             </AlertDialogCancel>
             <AlertDialogAction
-              className="bg-destructive/10 text-destructive hover:bg-destructive/20"
+              className="border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
               disabled={busyId !== null || removeTarget === null}
               onClick={() => {
                 if (removeTarget) void handleRemove(removeTarget);

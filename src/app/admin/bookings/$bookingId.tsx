@@ -20,6 +20,9 @@ export const Route = createFileRoute("/admin/bookings/$bookingId")({
       ),
     ]);
   },
+  head: () => ({
+    meta: [{ title: "Booking · FabLab Admin" }],
+  }),
   pendingComponent: AdminDetailSkeleton,
   pendingMs: 0,
   pendingMinMs: 200,

@@ -1,17 +1,16 @@
-// Today page secondary sections: delivery failures (loud, red, no fake
-// retry buttons — workers retry automatically and dead-letter after 5
-// attempts), files attention, and the quiet-log footer summary.
+// Today page secondary rail: delivery failures (loud, red, no fake retry
+// buttons — workers retry automatically and dead-letter after 5 attempts)
+// and files needing moderation attention. Both return null when clear.
 import { Link } from "@tanstack/react-router";
-import { Clock, FolderOpen } from "lucide-react";
-import { relativeLabel } from "@/components/admin/shared/format";
-import { Button } from "@/components/ui/button";
 import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+  AlertTriangle,
+  ArrowRight,
+  FileText,
+  Image as ImageIcon,
+} from "lucide-react";
+import { relativeLabel } from "@/components/admin/shared/format";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 
 type DeliveryFailures = {
   countsCapped?: boolean;
@@ -63,25 +62,29 @@ type FilesAttention = {
   countsCapped?: boolean;
 };
 
-function FailureRow({
-  title,
-  meta,
-  error,
-}: {
-  title: string;
-  meta: string;
-  error: string | null;
-}) {
+function plural(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+type RailCardProps = {
+  children: React.ReactNode;
+  tone?: "neutral" | "danger";
+  labelledBy: string;
+};
+
+function RailCard({ children, tone = "neutral", labelledBy }: RailCardProps) {
   return (
-    <li className="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-5 py-4">
-      <span className="font-medium">{title}</span>
-      <span className="text-sm text-muted-foreground">{meta}</span>
-      {error ? (
-        <span className="w-full truncate text-sm text-destructive">
-          {error}
-        </span>
-      ) : null}
-    </li>
+    <section aria-labelledby={labelledBy} className="min-w-0">
+      <div
+        className={
+          tone === "danger"
+            ? "rounded-[1.25rem] border border-[#ecc3bc] bg-card p-4 sm:p-[1.125rem]"
+            : "rounded-[1.25rem] border border-border bg-card p-4 sm:p-[1.125rem]"
+        }
+      >
+        {children}
+      </div>
+    </section>
   );
 }
 
@@ -96,130 +99,204 @@ export function DeliveryIssuesSection({
     failures.notifications.count;
   if (total === 0) return null;
 
+  const rows = [
+    ...failures.domainEvents.recent.map((event) => ({
+      key: event.eventId,
+      title: event.eventType,
+      kind: "System event",
+      meta: `${event.attempts} attempts · ${relativeLabel(event.createdAt)}`,
+      error: event.lastError,
+    })),
+    ...failures.webhooks.recent.map((delivery) => ({
+      key: delivery.deliveryId,
+      title: delivery.eventType,
+      kind: `Webhook · ${delivery.status}`,
+      meta: `${delivery.attempts} attempts · ${relativeLabel(delivery.createdAt)}`,
+      error: delivery.lastError,
+    })),
+    ...failures.notifications.recent.map((notification) => ({
+      key: notification.notificationId,
+      title: notification.templateKey,
+      kind: `Notification (${notification.channel})`,
+      meta: `${notification.attempts} attempts · ${relativeLabel(notification.createdAt)}`,
+      error: notification.lastError,
+    })),
+  ];
+
   return (
-    <section aria-label="Delivery issues" className="min-w-0">
-      <Card className="gap-4 rounded-2xl border-destructive/40 py-0">
-        <CardHeader className="px-5 pt-5">
-          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-            <h2 className="flex items-center gap-2 text-base font-medium tracking-tight text-destructive">
-              <Clock className="size-4" />
-              Delivery issues
-            </h2>
-            <span className="font-mono text-[11px] tracking-wide text-muted-foreground">
-              {total} dead-lettered / failing
-              {failures.countsCapped ? " (recent window)" : ""}
-            </span>
-          </div>
-          <CardDescription>
-            Background deliveries need attention. These retry automatically —
-            outbox events every 30 seconds, notifications, reminders and
-            webhooks every minute — and dead-letter after 5 attempts.
-            Dead-lettered items stay put until the underlying fault is fixed;
-            there is no manual retry.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="p-0">
-          <ul className="divide-y divide-border">
-            {failures.domainEvents.recent.map((event) => (
-              <FailureRow
-                key={event.eventId}
-                title={event.eventType}
-                meta={`system event · ${event.attempts} attempts · ${relativeLabel(event.createdAt)}`}
-                error={event.lastError}
-              />
-            ))}
-            {failures.webhooks.recent.map((delivery) => (
-              <FailureRow
-                key={delivery.deliveryId}
-                title={delivery.eventType}
-                meta={`webhook · ${delivery.status} · ${delivery.attempts} attempts · ${relativeLabel(delivery.createdAt)}`}
-                error={delivery.lastError}
-              />
-            ))}
-            {failures.notifications.recent.map((notification) => (
-              <FailureRow
-                key={notification.notificationId}
-                title={notification.templateKey}
-                meta={`notification (${notification.channel}) · ${notification.attempts} attempts · ${relativeLabel(notification.createdAt)}`}
-                error={notification.lastError}
-              />
-            ))}
-          </ul>
-          <p className="border-t border-border px-5 pt-4 pb-5 text-sm text-muted-foreground">
-            {failures.domainEvents.count} dead-lettered system events ·{" "}
-            {failures.webhooks.count} failing webhook deliveries ·{" "}
-            {failures.notifications.count} dead-lettered notifications
-          </p>
-        </CardContent>
-      </Card>
-    </section>
+    <RailCard tone="danger" labelledBy="delivery-heading">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+        <h2
+          id="delivery-heading"
+          className="inline-flex items-center gap-1.5 text-[15px] font-semibold tracking-[-0.01em] text-danger-fg"
+        >
+          <AlertTriangle aria-hidden="true" className="size-4" />
+          Delivery issues
+        </h2>
+        <Badge variant="destructive" className="font-mono tabular-nums">
+          {total} failing
+        </Badge>
+      </div>
+      <p className="mt-1.5 text-[13px] leading-snug text-muted-foreground">
+        Retries continue automatically up to 5 attempts. Dead-lettered items
+        stay here until the cause is fixed.
+      </p>
+      <ul className="mt-3 divide-y divide-[#f4ded9]">
+        {rows.map((row) => (
+          <li key={row.key} className="py-2.5 first:pt-0.5">
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span className="text-[13px] font-semibold [overflow-wrap:anywhere]">
+                {row.title}
+              </span>
+              <span className="text-xs text-muted-foreground">{row.kind}</span>
+              <span className="ml-auto text-xs whitespace-nowrap text-muted-foreground tabular-nums">
+                {row.meta}
+              </span>
+            </div>
+            {row.error ? (
+              <p className="mt-0.5 text-xs leading-snug text-danger-fg [overflow-wrap:anywhere]">
+                {row.error}
+              </p>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+      <p className="mt-2.5 border-t border-[#f4ded9] pt-2.5 text-xs leading-snug text-muted-foreground">
+        {plural(
+          failures.domainEvents.count,
+          "dead-lettered system event",
+          "dead-lettered system events",
+        )}{" "}
+        ·{" "}
+        {plural(
+          failures.webhooks.count,
+          "failing webhook delivery",
+          "failing webhook deliveries",
+        )}{" "}
+        ·{" "}
+        {plural(
+          failures.notifications.count,
+          "dead-lettered notification",
+          "dead-lettered notifications",
+        )}
+        {failures.countsCapped ? " (recent window scanned)" : ""}
+      </p>
+    </RailCard>
   );
 }
 
 export function FilesAttentionSection({ files }: { files: FilesAttention }) {
   if (files.flaggedCount === 0 && files.pendingCount === 0) return null;
-  return (
-    <section aria-label="Files attention" className="min-w-0">
-      <Card className="rounded-2xl py-5">
-        <CardContent className="px-5 py-0">
-          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-            <h2 className="flex items-center gap-2 text-base font-medium tracking-tight">
-              <FolderOpen className="size-4" />
-              Files attention
-            </h2>
-            <span className="font-mono text-[11px] tracking-wide text-muted-foreground">
-              {files.flaggedCount} flagged · {files.pendingCount} pending
-              {files.countsCapped ? " (recent window)" : ""}
-            </span>
-          </div>
-          <div className="mt-4 flex flex-wrap items-center gap-3">
-            <div className="min-w-0 flex-1">
-              <p className="text-sm">
-                {files.flaggedCount > 0 ? (
-                  <>
-                    <span className="font-medium text-destructive">
-                      {files.flaggedCount} flagged{" "}
-                      {files.flaggedCount === 1 ? "file" : "files"}
-                    </span>{" "}
-                    can't be claimed or served until reviewed.
-                  </>
-                ) : (
-                  "No flagged files."
-                )}{" "}
-                {files.pendingCount}{" "}
-                {files.pendingCount === 1 ? "file is" : "files are"} still
-                pending moderation.
-              </p>
-              {files.flagged.length > 0 ? (
-                <p className="mt-1 truncate text-sm text-muted-foreground">
-                  {files.flagged.map((file) => file.originalName).join(" · ")}
-                </p>
-              ) : null}
-            </div>
-            <Button variant="outline" asChild>
-              <Link to="/admin/files">Review files</Link>
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
-    </section>
-  );
-}
 
-export function QuietLogCard({ waitingCount }: { waitingCount: number }) {
-  // Text-only summary from the inbox sections above — no derived counts
-  // from other queries (a created-today filter over a capped booking list
-  // would present truncated numbers as exact).
+  // Collapse repeated flagged entries for the same file uploader + name into
+  // one row with a count, matching how the moderation queue groups them.
+  const grouped = new Map<
+    string,
+    { file: FilesAttention["flagged"][number]; count: number }
+  >();
+  for (const file of files.flagged) {
+    const key = `${file.originalName}::${file.uploadedByName}`;
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      grouped.set(key, { file, count: 1 });
+    }
+  }
+  const rows = [...grouped.values()];
+
+  const flaggedOnly = files.flaggedCount > 0;
+  const title = flaggedOnly ? "Flagged files" : "Files pending moderation";
+  const description = flaggedOnly
+    ? `Flagged files can't be claimed or served until they're reviewed.${
+        files.pendingCount > 0
+          ? " New uploads also pass automated moderation."
+          : ""
+      }`
+    : "Pending files await automated moderation.";
+  const actionLabel = flaggedOnly
+    ? `Review ${plural(files.flaggedCount, "file", "files")}`
+    : "Open file queue";
+
   return (
-    <Card className="rounded-2xl py-5">
-      <CardHeader className="px-5">
-        <CardTitle className="text-base font-medium">Quiet log</CardTitle>
-        <CardDescription>
-          {waitingCount === 0
-            ? "Nothing needs you right now. New bookings, payments and approvals will land above as they arrive."
-            : `${waitingCount} ${waitingCount === 1 ? "thing needs" : "things need"} you above. Everything else is quiet — new activity will land here as it arrives.`}
-        </CardDescription>
-      </CardHeader>
-    </Card>
+    <RailCard labelledBy="files-heading">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+        <h2
+          id="files-heading"
+          className="text-[15px] font-semibold tracking-[-0.01em]"
+        >
+          {title}
+        </h2>
+        {files.flaggedCount > 0 ? (
+          <Badge variant="destructive" className="font-mono tabular-nums">
+            {files.flaggedCount} flagged
+          </Badge>
+        ) : null}
+        {files.pendingCount > 0 ? (
+          <Badge variant="secondary" className="font-mono tabular-nums">
+            {files.pendingCount} pending
+          </Badge>
+        ) : null}
+      </div>
+      <p className="mt-1.5 text-[13px] leading-snug text-muted-foreground">
+        {description}
+        {files.countsCapped ? " (Recent window scanned.)" : ""}
+      </p>
+      {rows.length > 0 ? (
+        <ul className="mt-3.5 divide-y divide-border-soft overflow-hidden rounded-xl border border-border-soft">
+          {rows.map(({ file, count }) => {
+            const meta = `${file.uploadedByName} · ${relativeLabel(file.createdAt)}`;
+            return (
+              <li
+                key={file.fileId}
+                className="flex items-center gap-2.5 px-2.5 py-2"
+              >
+                <span
+                  aria-hidden="true"
+                  className="flex size-[30px] shrink-0 items-center justify-center rounded-lg bg-[#f4f2f8] text-muted-foreground"
+                >
+                  {file.mimeType.startsWith("image/") ? (
+                    <ImageIcon className="size-4" />
+                  ) : (
+                    <FileText className="size-4" />
+                  )}
+                </span>
+                <span className="grid min-w-0 flex-1">
+                  <span
+                    className="truncate text-[13px] font-medium"
+                    title={file.originalName}
+                  >
+                    {file.originalName}
+                  </span>
+                  <span
+                    className="truncate text-xs text-muted-foreground"
+                    title={meta}
+                  >
+                    {meta}
+                  </span>
+                </span>
+                {count > 1 ? (
+                  <span
+                    aria-hidden="true"
+                    className="shrink-0 rounded-full bg-danger-bg px-1.5 py-0.5 font-mono text-xs font-semibold leading-snug text-danger-fg tabular-nums"
+                  >
+                    ×{count}
+                  </span>
+                ) : null}
+                <span className="sr-only">
+                  {plural(count, "flagged file", "flagged files")}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+      <Button variant="outline" asChild className="mt-3.5 w-full bg-card">
+        <Link to="/admin/files">
+          {actionLabel}
+          <ArrowRight aria-hidden="true" />
+        </Link>
+      </Button>
+    </RailCard>
   );
 }

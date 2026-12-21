@@ -76,7 +76,7 @@ function Calendar({
       <DayPicker
         showOutsideDays={showOutsideDays}
         className={cn(
-          "group/calendar bg-background p-3 [--cell-size:--spacing(8)] in-data-[slot=card-content]:bg-transparent",
+          "group/calendar bg-background p-1 sm:p-3 [--cell-size:2.75rem] in-data-[slot=card-content]:bg-transparent",
           String.raw`rtl:**:[.rdp-button\_next>svg]:rotate-180`,
           String.raw`rtl:**:[.rdp-button\_previous>svg]:rotate-180`,
           className,
@@ -126,31 +126,28 @@ function Calendar({
             defaultClassNames.dropdown,
           ),
           caption_label: cn(
-            "font-medium tracking-tight text-sm select-none",
+            "font-semibold tracking-tight select-none",
             captionLayout === "label"
-              ? "text-sm"
+              ? "text-base"
               : "flex items-center gap-1 rounded-sm text-sm [&>svg]:size-3.5 [&>svg]:text-muted-foreground",
             defaultClassNames.caption_label,
           ),
-          weekdays: cn("flex", defaultClassNames.weekdays),
+          weekdays: cn("flex pt-2", defaultClassNames.weekdays),
           weekday: cn(
-            "flex-1 rounded-sm text-[0.8rem] font-normal text-muted-foreground select-none",
+            "flex-1 rounded-sm text-xs font-medium text-muted-foreground select-none",
             defaultClassNames.weekday,
           ),
-          week: cn("mt-2 flex w-full", defaultClassNames.week),
+          week: cn("mt-1 flex w-full", defaultClassNames.week),
           week_number_header: cn(
             "w-(--cell-size) select-none",
             defaultClassNames.week_number_header,
           ),
           week_number: cn(
-            "text-[0.8rem] text-muted-foreground select-none",
+            "text-xs text-muted-foreground select-none",
             defaultClassNames.week_number,
           ),
           day: cn(
-            "group/day relative aspect-square h-full w-full rounded-none p-0 text-center select-none [&:last-child[data-selected=true]_button]:rounded-r-none",
-            props.showWeekNumber
-              ? "[&:nth-child(2)[data-selected=true]_button]:rounded-l-none"
-              : "[&:first-child[data-selected=true]_button]:rounded-l-none",
+            "group/day relative h-11 w-full min-w-11 p-0 text-center select-none",
             defaultClassNames.day,
           ),
           range_start: cn(
@@ -220,7 +217,7 @@ function CalendarDayButton({
       data-range-end={modifiers.range_end}
       data-range-middle={modifiers.range_middle}
       className={cn(
-        "relative isolate z-10 flex aspect-square size-auto w-full min-w-(--cell-size) flex-col gap-1 rounded-full transition-colors group-data-[focused=true]/day:relative group-data-[focused=true]/day:z-10 hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent data-[range-end=true]:rounded-full data-[range-end=true]:bg-primary data-[range-end=true]:text-primary-foreground data-[range-middle=true]:rounded-full data-[range-middle=true]:bg-primary/15 data-[range-middle=true]:text-foreground data-[range-start=true]:rounded-full data-[range-start=true]:bg-primary data-[range-start=true]:text-primary-foreground data-[selected-single=true]:bg-primary data-[selected-single=true]:text-primary-foreground [&>span]:text-xs [&>span]:opacity-70",
+        "relative isolate z-10 flex h-11 w-full min-w-11 flex-col items-center justify-center gap-0.5 rounded-xl transition-colors group-data-[focused=true]/day:relative group-data-[focused=true]/day:z-10 hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent data-[range-end=true]:rounded-xl data-[range-end=true]:bg-primary data-[range-end=true]:text-primary-foreground data-[range-middle=true]:rounded-none data-[range-middle=true]:bg-primary/15 data-[range-middle=true]:text-foreground data-[range-start=true]:rounded-xl data-[range-start=true]:bg-primary data-[range-start=true]:text-primary-foreground data-[selected-single=true]:bg-primary data-[selected-single=true]:text-primary-foreground [&>span]:text-[0.8125rem] [&>span]:leading-none",
         defaultClassNames.day,
         className,
       )}

@@ -22,6 +22,9 @@ export const Route = createFileRoute("/admin/calendar")({
       ),
     ]);
   },
+  head: () => ({
+    meta: [{ title: "Calendar · FabLab Admin" }],
+  }),
   pendingComponent: AdminRouteSkeleton,
   pendingMs: 0,
   pendingMinMs: 200,

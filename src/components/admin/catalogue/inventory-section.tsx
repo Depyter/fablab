@@ -18,7 +18,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { errorMessage, formatPeso, milliToUnits } from "./format";
 import {
@@ -108,6 +108,7 @@ function DeleteResourceButton({ resource }: { resource: ResourceRow }) {
         <AlertDialogFooter>
           <AlertDialogCancel>Keep it</AlertDialogCancel>
           <AlertDialogAction
+            className="border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
             disabled={pending}
             onClick={() => void handleDelete()}
           >
@@ -164,6 +165,7 @@ function DeleteMaterialButton({ material }: { material: MaterialRow }) {
         <AlertDialogFooter>
           <AlertDialogCancel>Keep it</AlertDialogCancel>
           <AlertDialogAction
+            className="border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
             disabled={pending}
             onClick={() => void handleDelete()}
           >
@@ -206,18 +208,18 @@ export function InventorySection() {
     <div className="grid gap-4 lg:grid-cols-2">
       <div className="grid content-start gap-4">
         <div className="flex items-center justify-between gap-3">
-          <p className="text-sm text-muted-foreground">
+          <p className="min-w-0 text-sm text-muted-foreground">
             {resourcesQuery.data
               ? `${resourcesQuery.data.length} resource${resourcesQuery.data.length === 1 ? "" : "s"}`
               : "Machines, rooms, and tools."}
           </p>
-          <Button size="sm" onClick={() => setResourceOpen(true)}>
-            <Plus /> New resource
+          <Button className="shrink-0" onClick={() => setResourceOpen(true)}>
+            <Plus aria-hidden="true" /> New resource
           </Button>
         </div>
         {resourcesQuery.isPending ? (
-          <Card className="rounded-2xl">
-            <CardContent className="pt-0">
+          <Card>
+            <CardContent className="p-0">
               <ListSkeleton />
             </CardContent>
           </Card>
@@ -232,11 +234,11 @@ export function InventorySection() {
             description="Add a machine or room that members can book."
           />
         ) : (
-          <Card className="rounded-2xl">
+          <Card>
             <CardHeader className="pb-2">
-              <CardTitle className="text-base font-medium tracking-tight">
+              <h2 className="text-base font-semibold tracking-tight">
                 Resources
-              </CardTitle>
+              </h2>
             </CardHeader>
             <CardContent className="p-0">
               <ul className="divide-y divide-border">
@@ -245,14 +247,14 @@ export function InventorySection() {
                   return (
                     <li
                       key={row._id}
-                      className="flex items-start gap-2 px-4 py-3"
+                      className="flex items-start gap-2 px-4 py-3.5 sm:px-5"
                     >
                       <div className="grid min-w-0 flex-1 gap-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="font-medium">{row.name}</span>
                           {resourceStatusBadge(row.status)}
                         </div>
-                        <p className="font-mono text-xs text-muted-foreground">
+                        <p className="text-xs break-words text-muted-foreground">
                           {row.category} · {row.type} · qty {row.quantityTotal}
                         </p>
                         <p className="line-clamp-1 text-sm text-muted-foreground">
@@ -271,18 +273,18 @@ export function InventorySection() {
 
       <div className="grid content-start gap-4">
         <div className="flex items-center justify-between gap-3">
-          <p className="text-sm text-muted-foreground">
+          <p className="min-w-0 text-sm text-muted-foreground">
             {materialsQuery.data
               ? `${materialsQuery.data.length} material${materialsQuery.data.length === 1 ? "" : "s"}`
               : "Consumables with stock levels."}
           </p>
-          <Button size="sm" onClick={() => setMaterialOpen(true)}>
-            <Plus /> New material
+          <Button className="shrink-0" onClick={() => setMaterialOpen(true)}>
+            <Plus aria-hidden="true" /> New material
           </Button>
         </div>
         {materialsQuery.isPending ? (
-          <Card className="rounded-2xl">
-            <CardContent className="pt-0">
+          <Card>
+            <CardContent className="p-0">
               <ListSkeleton />
             </CardContent>
           </Card>
@@ -297,11 +299,11 @@ export function InventorySection() {
             description="Track sheet goods, filaments, and other consumables here."
           />
         ) : (
-          <Card className="rounded-2xl">
+          <Card>
             <CardHeader className="pb-2">
-              <CardTitle className="text-base font-medium tracking-tight">
+              <h2 className="text-base font-semibold tracking-tight">
                 Materials
-              </CardTitle>
+              </h2>
             </CardHeader>
             <CardContent className="p-0">
               <ul className="divide-y divide-border">
@@ -310,14 +312,14 @@ export function InventorySection() {
                   return (
                     <li
                       key={row._id}
-                      className="flex items-start gap-2 px-4 py-3"
+                      className="flex items-start gap-2 px-4 py-3.5 sm:px-5"
                     >
                       <div className="grid min-w-0 flex-1 gap-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="font-medium">{row.name}</span>
                           {materialStatusBadge(row.status)}
                         </div>
-                        <p className="font-mono text-xs text-muted-foreground">
+                        <p className="text-xs break-words text-muted-foreground">
                           {row.category} ·{" "}
                           {row.currentStockMilli !== undefined
                             ? `${milliToUnits(row.currentStockMilli)} ${row.unit}`

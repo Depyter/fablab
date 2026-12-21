@@ -5,13 +5,13 @@ import { Link } from "@tanstack/react-router";
 import { ArrowRight } from "lucide-react";
 import { BookingTypeBadge } from "@/components/admin/shared/badges";
 import { formatPHP } from "@/components/admin/shared/format";
+import { ErrorState } from "@/components/admin/shared/states";
 import { Badge } from "@/components/ui/badge";
 import {
   Card,
   CardContent,
   CardDescription,
   CardHeader,
-  CardTitle,
 } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { errorMessage } from "./errors";
@@ -86,15 +86,15 @@ export function AttentionList() {
   return (
     <Card size="sm">
       <CardHeader>
-        <CardTitle className="text-base font-medium tracking-tight">
-          Outstanding (confirmed basis)
-        </CardTitle>
+        <h2 className="text-base font-semibold tracking-tight">
+          Outstanding balances
+        </h2>
         <CardDescription>
           {isPending
             ? "Loading open bookings…"
             : withDue.length === 0
               ? "No pending, approved or completed booking has an outstanding balance."
-              : `${withDue.length} booking${withDue.length === 1 ? "" : "s"} · ${formatPHP(totalDueCents)} outstanding`}
+              : `Confirmed basis · ${withDue.length} booking${withDue.length === 1 ? "" : "s"} · ${formatPHP(totalDueCents)} outstanding`}
         </CardDescription>
       </CardHeader>
       <CardContent className="grid gap-1">
@@ -104,7 +104,15 @@ export function AttentionList() {
             <Skeleton className="h-11 w-full" />
           </div>
         ) : error ? (
-          <p className="text-sm text-destructive">{errorMessage(error)}</p>
+          <ErrorState
+            title="Couldn’t load outstanding balances"
+            message={errorMessage(error)}
+            onRetry={() => {
+              void approvedQuery.refetch();
+              void pendingQuery.refetch();
+              void completedQuery.refetch();
+            }}
+          />
         ) : shown.length === 0 ? (
           <p className="py-4 text-sm text-muted-foreground">
             Nothing needs money attention right now — every pending, approved
@@ -117,24 +125,27 @@ export function AttentionList() {
                 key={booking._id}
                 to="/admin/bookings/$bookingId"
                 params={{ bookingId: booking._id }}
-                className="group flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg px-2 py-2.5 transition-colors hover:bg-muted/60"
+                className="group -mx-2 flex min-h-11 items-center gap-3 rounded-xl px-2 py-2.5 transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
               >
-                <span className="min-w-0 flex-1 basis-44 font-medium group-hover:underline">
-                  {booking.title}
+                <span className="min-w-0 flex-1">
+                  <span className="block font-medium break-words group-hover:underline">
+                    {booking.title}
+                  </span>
+                  <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    <BookingTypeBadge kind={booking.kind} />
+                    <StatusPill status={booking.status} />
+                  </span>
                 </span>
-                <span className="shrink-0">
-                  <BookingTypeBadge kind={booking.kind} />
-                </span>
-                <span className="shrink-0">
-                  <StatusPill status={booking.status} />
-                </span>
-                <span className="shrink-0 text-sm whitespace-nowrap text-muted-foreground">
-                  Due{" "}
-                  <span className="font-medium text-foreground tabular-nums">
+                <span className="shrink-0 text-right text-xs text-muted-foreground">
+                  Due
+                  <span className="block text-sm font-semibold text-foreground tabular-nums">
                     {formatPHP(dueCents)}
                   </span>
                 </span>
-                <ArrowRight className="size-4 shrink-0 text-muted-foreground" />
+                <ArrowRight
+                  aria-hidden="true"
+                  className="size-4 shrink-0 text-muted-foreground"
+                />
               </Link>
             ))}
             {withDue.length > shown.length ? (

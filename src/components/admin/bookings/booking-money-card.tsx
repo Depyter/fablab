@@ -4,7 +4,7 @@
 
 import { formatPHP } from "@/components/admin/shared/format";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 
 export function BookingMoneyCard({
   totalCents,
@@ -24,10 +24,10 @@ export function BookingMoneyCard({
   ];
 
   return (
-    <Card className="rounded-2xl">
+    <Card>
       <CardHeader>
         <div className="flex flex-wrap items-center gap-2">
-          <CardTitle className="text-base font-medium">Money</CardTitle>
+          <h2 className="text-base font-semibold tracking-tight">Money</h2>
           {unverifiedCents > 0 ? (
             <Badge variant="info">
               plus {formatPHP(unverifiedCents)} unverified
@@ -36,19 +36,19 @@ export function BookingMoneyCard({
         </div>
       </CardHeader>
       <CardContent className="grid gap-4">
-        <dl className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+        <dl className="grid grid-cols-2 gap-x-4 gap-y-4 sm:grid-cols-4">
           {stats.map((stat) => (
             <div key={stat.label} className="grid gap-0.5">
-              <dt className="font-mono text-[11px] tracking-wide text-muted-foreground">
-                {stat.label.toUpperCase()}
+              <dt className="text-xs font-medium text-muted-foreground">
+                {stat.label}
               </dt>
-              <dd className="text-lg font-medium tabular-nums">
+              <dd className="text-lg font-semibold tabular-nums">
                 {formatPHP(stat.value)}
               </dd>
             </div>
           ))}
         </dl>
-        <p className="font-mono text-xs text-muted-foreground">
+        <p className="text-sm text-muted-foreground tabular-nums">
           {formatPHP(totalCents)} − {formatPHP(totalPaidCents)} ={" "}
           {formatPHP(dueCents)} due
           {unverifiedCents > 0

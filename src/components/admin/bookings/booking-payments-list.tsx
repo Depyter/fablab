@@ -10,7 +10,7 @@ import { PaymentStatusPill } from "@/components/admin/shared/badges";
 import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import { formatDateTime, formatPHP } from "@/components/admin/shared/format";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 
 export type BookingPaymentView = {
   _id: string;
@@ -70,13 +70,13 @@ export function BookingPaymentsList({
   }
 
   return (
-    <Card className="rounded-2xl">
+    <Card>
       <CardHeader>
-        <CardTitle className="text-base font-medium">Payments</CardTitle>
+        <h2 className="text-base font-semibold tracking-tight">Payments</h2>
       </CardHeader>
       <CardContent className="p-0">
         {payments.length === 0 ? (
-          <p className="px-4 py-6 text-sm text-muted-foreground">
+          <p className="px-5 py-6 text-sm text-muted-foreground">
             No payments recorded yet.
           </p>
         ) : (
@@ -84,7 +84,7 @@ export function BookingPaymentsList({
             {payments.map((payment) => (
               <li
                 key={payment._id}
-                className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3"
+                className="flex flex-wrap items-center gap-x-3 gap-y-2 px-5 py-3.5"
               >
                 <div className="min-w-0 flex-1">
                   <p className="font-medium tabular-nums">
@@ -96,21 +96,21 @@ export function BookingPaymentsList({
                       </span>
                     ) : null}
                   </p>
-                  <p className="truncate text-sm text-muted-foreground">
+                  <p className="text-sm break-words text-muted-foreground">
                     {MODE_LABELS[payment.mode] ?? payment.mode} · ref{" "}
-                    <span className="font-mono text-xs">
+                    <span className="font-mono text-xs break-all">
                       {payment.reference}
                     </span>{" "}
                     · {payment.recordedByName} ·{" "}
                     {formatDateTime(payment.createdAt)}
                   </p>
                   {payment.proofNote ? (
-                    <p className="truncate text-sm text-muted-foreground">
+                    <p className="text-sm break-words text-muted-foreground">
                       {payment.proofNote}
                     </p>
                   ) : null}
                   {payment.proofFiles.length > 0 ? (
-                    <p className="mt-1 flex flex-wrap gap-2 text-sm">
+                    <p className="mt-1 flex flex-wrap gap-x-2 gap-y-1 text-sm">
                       {payment.proofFiles.map((file) =>
                         file.url ? (
                           <a
@@ -118,7 +118,7 @@ export function BookingPaymentsList({
                             href={file.url}
                             target="_blank"
                             rel="noreferrer"
-                            className="font-medium text-primary underline-offset-4 hover:underline"
+                            className="inline-flex min-h-11 items-center font-medium break-all text-primary underline-offset-4 hover:underline sm:min-h-6"
                           >
                             {file.originalName}
                           </a>
@@ -139,8 +139,8 @@ export function BookingPaymentsList({
                 payment.status === "unverified" &&
                 payment.kind === "payment" ? (
                   <Button
-                    size="sm"
                     disabled={busyId === payment._id}
+                    className="w-full sm:w-auto"
                     onClick={() => {
                       void handleConfirm(payment._id);
                     }}

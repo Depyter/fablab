@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import * as React from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import {
@@ -109,11 +109,9 @@ function QuoteTester({ books }: { books: PriceBookRow[] }) {
   const quote = quoteQuery.data;
 
   return (
-    <Card className="rounded-2xl">
+    <Card>
       <CardHeader className="pb-2">
-        <CardTitle className="text-base font-medium tracking-tight">
-          Quote tester
-        </CardTitle>
+        <h2 className="text-base font-semibold tracking-tight">Quote tester</h2>
       </CardHeader>
       <CardContent className="grid gap-4">
         <FieldGroup>
@@ -198,7 +196,7 @@ function QuoteTester({ books }: { books: PriceBookRow[] }) {
           </div>
         </FieldGroup>
         <Button
-          className="w-fit"
+          className="w-full sm:w-fit"
           onClick={handleQuote}
           disabled={!selectedBook || !selectedItem}
         >
@@ -282,16 +280,16 @@ export function PriceBooksSection() {
 
   return (
     <div className="grid gap-4">
-      <Card className="rounded-2xl">
+      <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-base font-medium tracking-tight">
+          <h2 className="text-base font-semibold tracking-tight">
             Price books
-          </CardTitle>
+          </h2>
         </CardHeader>
         <CardContent className="p-0">
           <ul className="divide-y divide-border">
             {books.map((book) => (
-              <li key={book._id} className="grid gap-2 px-4 py-3">
+              <li key={book._id} className="grid gap-2 px-4 py-3.5 sm:px-5">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium">{book.name}</span>
                   {book.status === "active" ? (
@@ -299,7 +297,7 @@ export function PriceBooksSection() {
                   ) : (
                     <Badge variant="secondary">Archived</Badge>
                   )}
-                  <span className="font-mono text-[11px] text-muted-foreground">
+                  <span className="text-xs text-muted-foreground tabular-nums">
                     {book.currency} · v{book.version} · {book.items.length} item
                     {book.items.length === 1 ? "" : "s"}
                   </span>
@@ -309,9 +307,11 @@ export function PriceBooksSection() {
                     {book.items.map((item) => (
                       <li
                         key={item._id}
-                        className="flex flex-wrap items-baseline gap-x-2 font-mono text-xs text-muted-foreground"
+                        className="flex flex-wrap items-baseline gap-x-2 text-xs text-muted-foreground"
                       >
-                        <span className="text-foreground">{item.itemId}</span>
+                        <span className="font-mono break-all text-foreground">
+                          {item.itemId}
+                        </span>
                         {item.variantName ? (
                           <span>{item.variantName}</span>
                         ) : null}

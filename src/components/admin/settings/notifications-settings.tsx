@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { ErrorState } from "@/components/admin/shared/states";
 import { Button } from "@/components/ui/button";
 import {
   Field,
@@ -13,7 +14,6 @@ import {
 } from "@/components/ui/field";
 import { FormSection } from "@/components/ui/form-section";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { errorMessage } from "./errors";
 
@@ -77,8 +77,8 @@ export function NotificationSettingsForm() {
   if (settingsQuery.isPending) {
     return (
       <FormSection title="Notification settings">
-        <Skeleton className="h-10 w-full" />
-        <Skeleton className="h-10 w-full" />
+        <Skeleton className="h-11 w-full" />
+        <Skeleton className="h-11 w-full" />
       </FormSection>
     );
   }
@@ -86,11 +86,15 @@ export function NotificationSettingsForm() {
   if (settingsQuery.isError || !settings) {
     return (
       <FormSection title="Notification settings">
-        <p className="text-sm text-destructive">
-          {settingsQuery.isError
-            ? errorMessage(settingsQuery.error)
-            : "Notification settings unavailable."}
-        </p>
+        <ErrorState
+          title="Couldn’t load notification settings"
+          message={
+            settingsQuery.isError
+              ? errorMessage(settingsQuery.error)
+              : "Notification settings unavailable."
+          }
+          onRetry={() => void settingsQuery.refetch()}
+        />
       </FormSection>
     );
   }
@@ -130,24 +134,27 @@ export function NotificationSettingsForm() {
         title="Notification settings"
         description="Organization-wide quiet hours and reminder timing. Defaults apply until you save."
       >
-        <div className="flex items-start gap-3">
+        <label
+          htmlFor="quiet-enabled"
+          className="flex min-h-11 cursor-pointer items-start gap-3"
+        >
           <input
             id="quiet-enabled"
             type="checkbox"
-            className="mt-1 size-4 accent-primary"
+            className="mt-0.5 size-5 shrink-0 accent-primary disabled:opacity-50"
             checked={enabled}
             disabled={!canManage}
             onChange={(event) => setEnabled(event.target.checked)}
           />
-          <div className="grid gap-0.5">
-            <Label htmlFor="quiet-enabled">Enable quiet hours</Label>
-            <p className="text-sm text-muted-foreground">
+          <span className="grid gap-0.5">
+            <span className="text-sm font-medium">Enable quiet hours</span>
+            <span className="text-sm text-muted-foreground">
               Notifications are held during quiet hours and delivered when they
               end.
-            </p>
-          </div>
-        </div>
-        <FieldGroup className="gap-4 sm:grid-cols-2">
+            </span>
+          </span>
+        </label>
+        <FieldGroup className="gap-4 sm:grid sm:grid-cols-2">
           <Field>
             <FieldLabel htmlFor="quiet-start">Quiet hours start</FieldLabel>
             <Input
@@ -191,7 +198,11 @@ export function NotificationSettingsForm() {
           </p>
         ) : null}
         <div>
-          <Button type="submit" disabled={busy || !canManage}>
+          <Button
+            type="submit"
+            className="w-full sm:w-auto"
+            disabled={busy || !canManage}
+          >
             {busy ? "Saving…" : "Save notification settings"}
           </Button>
         </div>
@@ -225,8 +236,8 @@ export function MyNotificationPreferences() {
   if (prefsQuery.isPending) {
     return (
       <FormSection title="My notification preferences">
-        <Skeleton className="h-10 w-full" />
-        <Skeleton className="h-10 w-full" />
+        <Skeleton className="h-11 w-full" />
+        <Skeleton className="h-11 w-full" />
       </FormSection>
     );
   }
@@ -234,11 +245,15 @@ export function MyNotificationPreferences() {
   if (prefsQuery.isError || !prefs) {
     return (
       <FormSection title="My notification preferences">
-        <p className="text-sm text-destructive">
-          {prefsQuery.isError
-            ? errorMessage(prefsQuery.error)
-            : "Preferences unavailable."}
-        </p>
+        <ErrorState
+          title="Couldn’t load preferences"
+          message={
+            prefsQuery.isError
+              ? errorMessage(prefsQuery.error)
+              : "Preferences unavailable."
+          }
+          onRetry={() => void prefsQuery.refetch()}
+        />
       </FormSection>
     );
   }
@@ -263,44 +278,55 @@ export function MyNotificationPreferences() {
         description="Only affects notifications sent to you, in this organization."
       >
         <div className="grid gap-4">
-          <div className="flex items-start gap-3">
+          <label
+            htmlFor="pref-reminders"
+            className="flex min-h-11 cursor-pointer items-start gap-3"
+          >
             <input
               id="pref-reminders"
               type="checkbox"
-              className="mt-1 size-4 accent-primary"
+              className="mt-0.5 size-5 shrink-0 accent-primary"
               checked={remindersOptOut}
               onChange={(event) => setRemindersOptOut(event.target.checked)}
             />
-            <div className="grid gap-0.5">
-              <Label htmlFor="pref-reminders">
+            <span className="grid gap-0.5">
+              <span className="text-sm font-medium">
                 Opt out of booking reminders
-              </Label>
-              <p className="text-sm text-muted-foreground">
+              </span>
+              <span className="text-sm text-muted-foreground">
                 You won&apos;t receive upcoming-booking reminder notifications.
-              </p>
-            </div>
-          </div>
-          <div className="flex items-start gap-3">
+              </span>
+            </span>
+          </label>
+          <label
+            htmlFor="pref-announcements"
+            className="flex min-h-11 cursor-pointer items-start gap-3"
+          >
             <input
               id="pref-announcements"
               type="checkbox"
-              className="mt-1 size-4 accent-primary"
+              className="mt-0.5 size-5 shrink-0 accent-primary"
               checked={announcementsOptOut}
               onChange={(event) => setAnnouncementsOptOut(event.target.checked)}
             />
-            <div className="grid gap-0.5">
-              <Label htmlFor="pref-announcements">
+            <span className="grid gap-0.5">
+              <span className="text-sm font-medium">
                 Opt out of announcements
-              </Label>
-              <p className="text-sm text-muted-foreground">
+              </span>
+              <span className="text-sm text-muted-foreground">
                 Organizers&apos; announcements about occurrences you joined
                 won&apos;t be sent to you.
-              </p>
-            </div>
-          </div>
+              </span>
+            </span>
+          </label>
         </div>
         <div>
-          <Button type="submit" variant="outline" disabled={busy}>
+          <Button
+            type="submit"
+            variant="outline"
+            className="w-full sm:w-auto"
+            disabled={busy}
+          >
             {busy ? "Saving…" : "Save my preferences"}
           </Button>
         </div>

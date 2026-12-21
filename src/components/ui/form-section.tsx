@@ -4,12 +4,13 @@ import {
   CardContent,
   CardDescription,
   CardHeader,
-  CardTitle,
 } from "@/components/ui/card";
 import { FieldGroup } from "@/components/ui/field";
+import { cn } from "@/lib/utils";
 
 interface FormSectionProps {
   title: string;
+  titleAs?: "h2" | "h3";
   description?: string;
   children: React.ReactNode;
   className?: string;
@@ -17,6 +18,7 @@ interface FormSectionProps {
 
 export function FormSection({
   title,
+  titleAs: Title = "h2",
   description,
   children,
   className,
@@ -24,11 +26,11 @@ export function FormSection({
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="font-medium text-lg">{title}</CardTitle>
+        <Title className="text-lg font-semibold tracking-tight">{title}</Title>
         {description && <CardDescription>{description}</CardDescription>}
       </CardHeader>
       <CardContent>
-        <FieldGroup className={className}>{children}</FieldGroup>
+        <FieldGroup className={cn("gap-5", className)}>{children}</FieldGroup>
       </CardContent>
     </Card>
   );

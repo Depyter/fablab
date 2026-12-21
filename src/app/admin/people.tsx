@@ -3,6 +3,7 @@ import { convexQuery } from "@convex-dev/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { InviteForm } from "@/components/admin/people/invite-form";
 import { MembersTable } from "@/components/admin/people/members-table";
+import { PageHeader } from "@/components/admin/shared/page-header";
 import { AdminRouteSkeleton } from "@/components/admin/shared/route-skeleton";
 
 export const Route = createFileRoute("/admin/people")({
@@ -13,6 +14,9 @@ export const Route = createFileRoute("/admin/people")({
       ),
     ]);
   },
+  head: () => ({
+    meta: [{ title: "People · FabLab Admin" }],
+  }),
   pendingComponent: AdminRouteSkeleton,
   pendingMs: 0,
   pendingMinMs: 200,
@@ -21,16 +25,11 @@ export const Route = createFileRoute("/admin/people")({
 
 function PeoplePage() {
   return (
-    <div className="mx-auto grid w-full max-w-6xl gap-6 py-8">
-      <header className="grid gap-1">
-        <p className="font-mono text-[11px] tracking-widest text-muted-foreground uppercase">
-          Admin · People
-        </p>
-        <h1 className="text-2xl font-medium tracking-tight">People</h1>
-        <p className="text-sm text-muted-foreground">
-          Members of this organization, their roles, and access.
-        </p>
-      </header>
+    <div className="mx-auto grid w-full max-w-6xl gap-6 py-2 sm:py-4">
+      <PageHeader
+        title="People"
+        description="Members of this organization, their roles, and access."
+      />
       <MembersTable />
       <InviteForm />
     </div>

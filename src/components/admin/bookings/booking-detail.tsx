@@ -17,30 +17,41 @@ import {
   BookingTypeBadge,
 } from "@/components/admin/shared/badges";
 import { formatDateTime } from "@/components/admin/shared/format";
+import { ErrorState } from "@/components/admin/shared/states";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
   CardDescription,
   CardHeader,
-  CardTitle,
 } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+
+function BackLink() {
+  return (
+    <Link
+      to="/admin/bookings"
+      className="inline-flex min-h-11 w-fit items-center gap-1.5 rounded-full px-2 -ml-2 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:outline-none sm:min-h-9"
+    >
+      <ArrowLeft aria-hidden="true" className="size-4" />
+      All bookings
+    </Link>
+  );
+}
 
 function MetaItem({
   label,
   children,
+  className,
 }: {
   label: string;
   children: React.ReactNode;
+  className?: string;
 }) {
   return (
-    <div className="grid gap-0.5">
-      <dt className="font-mono text-[11px] tracking-wide text-muted-foreground">
-        {label.toUpperCase()}
-      </dt>
-      <dd className="text-sm font-medium">{children}</dd>
+    <div className={className ?? "grid gap-0.5"}>
+      <dt className="text-xs font-medium text-muted-foreground">{label}</dt>
+      <dd className="text-sm font-medium break-words">{children}</dd>
     </div>
   );
 }
@@ -57,7 +68,8 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
   if (detailQuery.isPending) {
     return (
       <div className="grid gap-6">
-        <Skeleton className="h-8 w-56" />
+        <Skeleton className="h-6 w-32" />
+        <Skeleton className="h-10 w-72" />
         <Skeleton className="h-40 rounded-2xl" />
         <Skeleton className="h-64 rounded-2xl" />
         <Skeleton className="h-48 rounded-2xl" />
@@ -67,35 +79,17 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
 
   if (detailQuery.isError || !detailQuery.data) {
     return (
-      <div className="grid gap-6">
-        <Button variant="ghost" size="sm" className="w-fit" asChild>
-          <Link to="/admin/bookings">
-            <ArrowLeft /> Bookings
-          </Link>
-        </Button>
-        <Card className="rounded-2xl border-destructive/40">
-          <CardContent className="grid gap-3 px-4 py-6">
-            <p className="font-medium text-destructive">
-              Couldn&apos;t load this booking.
-            </p>
-            <p className="text-sm text-muted-foreground">
-              {detailQuery.error instanceof Error
-                ? detailQuery.error.message
-                : "It may have been removed, or you may not have access to it."}
-            </p>
-            <div>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  void detailQuery.refetch();
-                }}
-              >
-                Try again
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
+      <div className="grid gap-4">
+        <BackLink />
+        <ErrorState
+          title="Couldn’t load this booking"
+          message={
+            detailQuery.error instanceof Error
+              ? detailQuery.error.message
+              : "It may have been removed, or you may not have access to it."
+          }
+          onRetry={() => void detailQuery.refetch()}
+        />
       </div>
     );
   }
@@ -127,33 +121,31 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
   return (
     <div className="grid gap-6">
       <div className="grid gap-3">
-        <Button variant="ghost" size="sm" className="w-fit px-0" asChild>
-          <Link to="/admin/bookings">
-            <ArrowLeft /> All bookings
-          </Link>
-        </Button>
-        <div className="flex flex-wrap items-center gap-3">
-          <h1 className="text-3xl font-medium tracking-tight">
-            {detail.title}
-          </h1>
-          <BookingTypeBadge kind={detail.kind} />
-          <BookingStatusPill status={detail.status} />
-        </div>
-        <p className="font-mono text-[11px] tracking-widest text-muted-foreground">
-          BOOKING · {String(bookingId).slice(0, 8).toUpperCase()} · CREATED{" "}
-          {formatDateTime(detail.createdAt).toUpperCase()}
-        </p>
-        {detail.description ? (
-          <p className="max-w-3xl text-sm text-muted-foreground">
-            {detail.description}
+        <BackLink />
+        <header className="grid gap-2">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+            <h1 className="text-[1.625rem] leading-tight font-medium tracking-tight sm:text-[1.875rem]">
+              {detail.title}
+            </h1>
+            <BookingTypeBadge kind={detail.kind} />
+            <BookingStatusPill status={detail.status} />
+          </div>
+          <p className="text-[13px] text-muted-foreground tabular-nums">
+            Booking {String(bookingId).slice(0, 8)} · Created{" "}
+            {formatDateTime(detail.createdAt)}
           </p>
-        ) : null}
-        {detail.notes ? (
-          <p className="max-w-3xl text-sm text-muted-foreground">
-            <span className="font-medium text-foreground">Notes · </span>
-            {detail.notes}
-          </p>
-        ) : null}
+          {detail.description ? (
+            <p className="max-w-3xl text-sm text-muted-foreground">
+              {detail.description}
+            </p>
+          ) : null}
+          {detail.notes ? (
+            <p className="max-w-3xl text-sm text-muted-foreground">
+              <span className="font-medium text-foreground">Notes · </span>
+              {detail.notes}
+            </p>
+          ) : null}
+        </header>
       </div>
 
       <BookingMoneyCard
@@ -162,13 +154,16 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
         unverifiedCents={unverifiedCents}
       />
 
-      <Card className="rounded-2xl">
-        <CardContent className="px-4 py-4">
-          <dl className="grid grid-cols-2 gap-4 sm:grid-cols-3">
+      <Card>
+        <CardHeader>
+          <h2 className="text-base font-semibold tracking-tight">Details</h2>
+        </CardHeader>
+        <CardContent>
+          <dl className="grid gap-x-6 gap-y-4 sm:grid-cols-2 lg:grid-cols-3">
             <MetaItem label="Participant">
               {detail.client.name}
               {detail.client.email ? (
-                <span className="block text-xs font-normal text-muted-foreground">
+                <span className="block text-sm font-normal text-muted-foreground break-all">
                   {detail.client.email}
                 </span>
               ) : null}
@@ -179,16 +174,18 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
             <MetaItem label="Event type">
               {detail.eventType?.name ?? detail.service?.name ?? "—"}
             </MetaItem>
-            <MetaItem label="Window">{windowText}</MetaItem>
-            <MetaItem label="Created">
-              {formatDateTime(detail.createdAt)}
-            </MetaItem>
             <MetaItem label="Kind">
               {detail.kind === "service_job"
                 ? "Service job"
                 : detail.kind === "event"
                   ? "Event booking"
                   : "Resource booking"}
+            </MetaItem>
+            <MetaItem label="Window" className="sm:col-span-2">
+              {windowText}
+            </MetaItem>
+            <MetaItem label="Created">
+              {formatDateTime(detail.createdAt)}
             </MetaItem>
           </dl>
         </CardContent>
@@ -212,11 +209,11 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
         bookingStatus={detail.status}
       />
 
-      <Card className="rounded-2xl">
+      <Card>
         <CardHeader>
-          <CardTitle className="text-base font-medium">
+          <h2 className="text-base font-semibold tracking-tight">
             Files &amp; attachments
-          </CardTitle>
+          </h2>
           <CardDescription>
             Uploads attached to this booking, resolved through the files
             gateway.
@@ -228,17 +225,17 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
               No files attached to this booking.
             </p>
           ) : (
-            <ul className="grid gap-2">
+            <ul className="grid gap-2.5">
               {detail.files.map((file) => (
                 <li
                   key={file.fileId}
-                  className="flex min-w-0 items-baseline gap-3"
+                  className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5"
                 >
                   <a
                     href={file.url}
                     target="_blank"
                     rel="noreferrer"
-                    className="min-w-0 truncate font-medium text-primary underline-offset-4 hover:underline"
+                    className="inline-flex min-h-11 items-center font-medium break-all text-primary underline-offset-4 hover:underline sm:min-h-6"
                   >
                     {file.originalName}
                   </a>
@@ -252,21 +249,21 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
         </CardContent>
       </Card>
 
-      <Card className="rounded-2xl">
+      <Card>
         <CardHeader>
-          <CardTitle className="text-base font-medium">Timeline</CardTitle>
+          <h2 className="text-base font-semibold tracking-tight">Timeline</h2>
           <CardDescription>
             System (outbox) events for this booking, newest first.
           </CardDescription>
         </CardHeader>
         <CardContent className="p-0">
           {eventsQuery.isPending ? (
-            <div className="grid gap-3 px-4 py-4">
+            <div className="grid gap-3 px-5 py-4">
               <Skeleton className="h-4 w-48" />
               <Skeleton className="h-4 w-64" />
             </div>
           ) : bookingEvents.length === 0 ? (
-            <p className="px-4 py-6 text-sm text-muted-foreground">
+            <p className="px-5 py-6 text-sm text-muted-foreground">
               No system events recorded for this booking yet.
             </p>
           ) : (
@@ -274,12 +271,12 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
               {bookingEvents.map((event) => (
                 <li
                   key={event._id}
-                  className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3"
+                  className="flex flex-wrap items-center gap-x-3 gap-y-1 px-5 py-3"
                 >
                   <span className="font-mono text-xs font-medium">
                     {event.eventType}
                   </span>
-                  <span className="text-sm text-muted-foreground">
+                  <span className="text-sm text-muted-foreground tabular-nums">
                     {formatDateTime(event._creationTime)}
                   </span>
                   {event.attempts > 1 ? (
@@ -291,7 +288,7 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
                     <Badge variant="warning">Waiting to run</Badge>
                   ) : null}
                   {event.lastError ? (
-                    <span className="w-full truncate text-sm text-destructive">
+                    <span className="w-full text-sm break-words text-danger-fg">
                       {event.lastError}
                     </span>
                   ) : null}
@@ -300,12 +297,12 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
             </ul>
           )}
           {(eventsQuery.data?.length ?? 0) >= 100 ? (
-            <p className="border-t border-border px-4 py-3 text-sm text-muted-foreground">
+            <p className="border-t border-border px-5 py-3 text-sm text-muted-foreground">
               Showing newest 100 organization events — older entries may not
               appear.
             </p>
           ) : null}
-          <p className="border-t border-border px-4 py-3 text-sm text-muted-foreground">
+          <p className="border-t border-border px-5 py-3 text-sm text-muted-foreground">
             Gap: the timeline shows outbox system events only. Staff actions
             also write audit rows, but there is no per-booking audit query yet.
           </p>

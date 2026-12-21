@@ -6,22 +6,21 @@ import type * as React from "react";
 import { cn } from "@/lib/utils";
 
 const badgeVariants = cva(
-  "rounded-full px-2.5 py-0.5 text-xs font-medium transition-colors inline-flex items-center justify-center w-fit whitespace-nowrap shrink-0 [&>svg]:pointer-events-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px] aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 aria-invalid:border-destructive overflow-hidden group/badge",
+  "rounded-full px-2.5 py-0.5 text-xs font-medium leading-relaxed transition-colors inline-flex items-center justify-center gap-1 w-fit whitespace-nowrap shrink-0 [&>svg]:pointer-events-none focus-visible:border-ring focus-visible:ring-ring focus-visible:ring-2 overflow-hidden group/badge",
   {
     variants: {
       variant: {
         default: "bg-primary text-primary-foreground",
         secondary: "bg-muted text-muted-foreground",
-        destructive: "bg-destructive/10 text-destructive",
-        outline:
-          "border border-border text-foreground [a]:hover:bg-muted [a]:hover:text-muted-foreground",
+        destructive: "bg-danger-bg text-danger-fg",
+        outline: "border border-border-control bg-card text-foreground",
         ghost:
           "hover:bg-muted hover:text-muted-foreground dark:hover:bg-muted/50",
         link: "text-primary underline-offset-4 hover:underline",
-        success: "bg-[#1A7F52] text-white",
-        warning: "bg-[#EBAA57]/30 text-[#7A5200]",
-        info: "bg-[#7AD8FF] text-[#302D43]",
-        lilac: "bg-[#B9A7FF]/45 text-[#302D43]",
+        success: "bg-teal-bg text-teal-fg",
+        warning: "bg-cat-workshop-bg text-cat-workshop-fg",
+        info: "bg-cat-fabrication-bg text-cat-fabrication-fg",
+        lilac: "bg-cat-consult-bg text-cat-consult-fg",
         inverse: "bg-foreground text-background",
       },
     },

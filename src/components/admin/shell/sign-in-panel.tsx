@@ -11,7 +11,6 @@ import {
   CardContent,
   CardDescription,
   CardHeader,
-  CardTitle,
 } from "@/components/ui/card";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -74,21 +73,19 @@ export function SignInPanel({ reason }: { reason?: string }) {
 
   return (
     <div className="flex min-h-svh items-center justify-center bg-background p-4">
-      <Card className="w-full max-w-sm rounded-2xl">
+      <Card className="w-full max-w-sm">
         <CardHeader className="items-center text-center">
           <Avatar size="lg">
             <AvatarFallback className="bg-sidebar-primary text-sidebar-primary-foreground">
               FL
             </AvatarFallback>
           </Avatar>
-          <CardTitle className="text-xl font-medium tracking-tight">
-            FabLab Admin
-          </CardTitle>
+          <h1 className="text-xl font-semibold tracking-tight">FabLab Admin</h1>
           <CardDescription>
             {reason ?? "Sign in with a FabLab staff account to continue."}
           </CardDescription>
-          <p className="font-mono text-[11px] tracking-widest text-muted-foreground">
-            MAIN LAB · STAFF
+          <p className="text-xs font-medium text-muted-foreground">
+            Main Lab · Staff
           </p>
         </CardHeader>
         <CardContent>
@@ -120,7 +117,7 @@ export function SignInPanel({ reason }: { reason?: string }) {
               </Field>
             </FieldGroup>
             {error ? (
-              <p role="alert" className="text-sm text-destructive">
+              <p role="alert" className="text-sm text-danger-fg">
                 {error}
               </p>
             ) : null}

@@ -6,6 +6,7 @@ import { useMutation } from "convex/react";
 import { Pencil, Plus } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { ErrorState } from "@/components/admin/shared/states";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -23,7 +24,6 @@ import {
   CardContent,
   CardDescription,
   CardHeader,
-  CardTitle,
 } from "@/components/ui/card";
 import {
   Dialog,
@@ -199,9 +199,9 @@ export function TemplatesSection() {
       <CardHeader>
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="grid gap-1">
-            <CardTitle className="text-lg font-medium tracking-tight">
+            <h2 className="text-lg font-semibold tracking-tight">
               Notification templates
-            </CardTitle>
+            </h2>
             <CardDescription>
               Custom overrides per event and channel. Templates you archive fall
               back to the built-in default.
@@ -211,8 +211,8 @@ export function TemplatesSection() {
             </CardDescription>
           </div>
           {canManage ? (
-            <Button size="sm" onClick={openCreate}>
-              <Plus /> New template
+            <Button size="sm" className="shrink-0" onClick={openCreate}>
+              <Plus aria-hidden="true" /> New template
             </Button>
           ) : null}
         </div>
@@ -220,15 +220,17 @@ export function TemplatesSection() {
       <CardContent>
         {templatesQuery.isPending ? (
           <div className="grid gap-3">
-            <Skeleton className="h-14 w-full" />
-            <Skeleton className="h-14 w-full" />
+            <Skeleton className="h-16 w-full" />
+            <Skeleton className="h-16 w-full" />
           </div>
         ) : templatesQuery.isError ? (
-          <p className="text-sm text-destructive">
-            {errorMessage(templatesQuery.error)}
-          </p>
+          <ErrorState
+            title="Couldn’t load templates"
+            message={errorMessage(templatesQuery.error)}
+            onRetry={() => void templatesQuery.refetch()}
+          />
         ) : templates.length === 0 ? (
-          <p className="py-4 text-sm text-muted-foreground">
+          <p className="py-1 text-sm text-muted-foreground">
             No custom templates yet — built-in defaults are used for every
             notification until you save an override.
           </p>
@@ -237,13 +239,16 @@ export function TemplatesSection() {
             {templates.map((template) => (
               <div
                 key={template._id}
-                className="flex flex-wrap items-center gap-x-3 gap-y-2 py-3"
+                className="flex flex-wrap items-center gap-x-3 gap-y-2.5 py-3.5"
               >
                 <div className="grid min-w-0 flex-1 basis-56 gap-0.5">
-                  <span className="truncate font-mono text-sm font-medium">
+                  <span className="font-mono text-xs font-medium break-all sm:text-sm">
                     {template.key}
                   </span>
-                  <span className="truncate text-xs text-muted-foreground">
+                  <span
+                    className="truncate text-xs text-muted-foreground"
+                    title={template.subjectTemplate}
+                  >
                     {template.subjectTemplate}
                   </span>
                 </div>
@@ -254,17 +259,17 @@ export function TemplatesSection() {
                   <Badge variant="secondary">Archived</Badge>
                 )}
                 {canManage ? (
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <Button
-                      size="xs"
+                      size="sm"
                       variant="outline"
                       onClick={() => openEdit(template)}
                     >
-                      <Pencil /> Edit
+                      <Pencil aria-hidden="true" /> Edit
                     </Button>
                     {template.status === "active" ? (
                       <Button
-                        size="xs"
+                        size="sm"
                         variant="destructive"
                         disabled={busy}
                         onClick={() => setArchiveTarget(template)}
@@ -292,7 +297,7 @@ export function TemplatesSection() {
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleSave} className="grid gap-4">
-            <FieldGroup className="gap-4 sm:grid-cols-2">
+            <FieldGroup className="gap-4 sm:grid sm:grid-cols-2">
               <Field>
                 <FieldLabel htmlFor="tpl-key">Event key</FieldLabel>
                 <Select
@@ -394,7 +399,7 @@ export function TemplatesSection() {
           <AlertDialogFooter>
             <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              className="bg-destructive/10 text-destructive hover:bg-destructive/20"
+              className="border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
               disabled={busy || archiveTarget === null}
               onClick={() => void handleArchive()}
             >

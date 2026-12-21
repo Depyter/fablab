@@ -44,11 +44,11 @@ export const Route = createRootRouteWithContext<{
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
-      { title: "IskoLab — shadcn/ui Showcase" },
+      { title: "FabLab" },
       {
         name: "description",
         content:
-          "Interactive showcase of the shadcn/ui components in this repo.",
+          "FabLab — a community fabrication lab in UP Cebu. Book workshops, machines, and project visits.",
       },
     ],
     links: [
@@ -78,18 +78,26 @@ export const Route = createRootRouteWithContext<{
 
   notFoundComponent: () => {
     return (
-      <div className="relative min-h-screen bg-background overflow-hidden flex flex-col items-center justify-center p-12">
-        <div className="pointer-events-none absolute inset-0 z-0 bg-[linear-gradient(to_right,var(--border)_3px,transparent_3px),linear-gradient(to_bottom,var(--border)_3px,transparent_3px)] bg-size-[120px_120px opacity-35" />
-        <h1 className="relative z-10 text-6xl font-black uppercase tracking-tighter sm:text-8xl">
-          404 - Page Not Found
-        </h1>
-        <p className="relative z-10 mt-6 text-2xl font-bold uppercase tracking-tighter">
-          The page you&#39;re looking for doesn&#39;t exist.
+      <main
+        id="main-content"
+        className="relative flex min-h-svh flex-col items-center justify-center overflow-hidden bg-background px-6 py-12 text-center"
+      >
+        <p
+          aria-hidden="true"
+          className="text-xs font-semibold tracking-[0.2em] text-muted-foreground uppercase"
+        >
+          Error 404
         </p>
-        <Button asChild className="relative z-10 mt-8">
-          <a href="/">Home</a>
+        <h1 className="mt-3 text-3xl font-semibold tracking-tight sm:text-5xl">
+          Page not found
+        </h1>
+        <p className="mt-3 max-w-md text-base text-muted-foreground">
+          The page you&#39;re looking for doesn&#39;t exist or has moved.
+        </p>
+        <Button asChild className="mt-8">
+          <a href="/">Back to home</a>
         </Button>
-      </div>
+      </main>
     );
   },
   component: RootComponent,

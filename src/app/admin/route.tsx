@@ -46,6 +46,9 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { authClient } from "@/lib/auth-client";
 
 export const Route = createFileRoute("/admin")({
+  head: () => ({
+    meta: [{ title: "Admin · FabLab" }],
+  }),
   component: AdminLayout,
 });
 
@@ -82,6 +85,12 @@ function isNavActive(item: NavItem, pathname: string): boolean {
   return pathname === item.to || pathname.startsWith(`${item.to}/`);
 }
 
+function navLabelForPath(pathname: string): string {
+  if (pathname.startsWith("/admin/bookings/")) return "Booking";
+  const item = NAV_ITEMS.find((entry) => isNavActive(entry, pathname));
+  return item?.label ?? "Admin";
+}
+
 async function handleSignOut() {
   try {
     const result = await authClient.signOut();
@@ -98,8 +107,10 @@ async function handleSignOut() {
 function AccessDeniedPanel() {
   return (
     <div className="flex min-h-svh items-center justify-center bg-background p-4">
-      <div className="grid w-full max-w-sm gap-4 rounded-2xl border border-border bg-card p-6 text-center">
-        <h1 className="text-xl font-medium tracking-tight">No admin access</h1>
+      <div className="grid w-full max-w-sm gap-3 rounded-2xl border border-border bg-card p-6 text-center">
+        <h1 className="text-xl font-semibold tracking-tight">
+          No admin access
+        </h1>
         <p className="text-sm text-muted-foreground">
           The admin dashboard is for FabLab staff, owners and admins. Your
           account is a member account, or it doesn&apos;t belong to an
@@ -127,8 +138,8 @@ function AccessDeniedPanel() {
 function SuspendedPanel() {
   return (
     <div className="flex min-h-svh items-center justify-center bg-background p-4">
-      <div className="grid w-full max-w-sm gap-4 rounded-2xl border border-border bg-card p-6 text-center">
-        <h1 className="text-xl font-medium tracking-tight">
+      <div className="grid w-full max-w-sm gap-3 rounded-2xl border border-border bg-card p-6 text-center">
+        <h1 className="text-xl font-semibold tracking-tight">
           Account suspended
         </h1>
         <p className="text-sm text-muted-foreground">
@@ -191,6 +202,9 @@ function AdminNav({ todayBadge }: { todayBadge?: string }) {
 }
 
 function AdminLayout() {
+  const currentPathname = useRouterState({
+    select: (state) => state.location.pathname,
+  });
   // Gate on the Better Auth session first: Convex queries stay pending
   // indefinitely when there is no signed-in session (expectAuth client),
   // so signed-out visitors must not wait on getMyProfile to see sign-in.
@@ -261,7 +275,8 @@ function AdminLayout() {
   const badgeSum = inboxQuery.data
     ? inboxQuery.data.decisions.length +
       inboxQuery.data.moneyToVerify.length +
-      inboxQuery.data.pendingApprovals.length
+      inboxQuery.data.pendingApprovals.length +
+      inboxQuery.data.expiringIntents.length
     : undefined;
   const todayBadge =
     badgeSum === undefined
@@ -274,47 +289,57 @@ function AdminLayout() {
 
   return (
     <SidebarProvider>
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[100] focus:rounded-full focus:border focus:border-border-control focus:bg-card focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-foreground focus:shadow-lg"
+      >
+        Skip to content
+      </a>
       <Sidebar collapsible="icon">
-        <SidebarHeader>
-          <div className="flex items-center gap-2 px-2 py-1 group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
-            <Avatar size="sm">
-              <AvatarFallback className="bg-sidebar-primary text-sidebar-primary-foreground">
+        <SidebarHeader className="px-3 pt-3 pb-1">
+          <div className="flex items-center gap-2 group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:gap-2">
+            <Avatar size="sm" className="shrink-0">
+              <AvatarFallback className="bg-primary text-xs font-semibold tracking-wide text-primary-foreground">
                 FL
               </AvatarFallback>
             </Avatar>
-            <div className="grid min-w-0 flex-1 group-data-[collapsible=icon]:hidden">
-              <span className="font-medium tracking-tight">FabLab</span>
-              <span className="font-mono text-[10px] tracking-widest text-sidebar-foreground/70">
+            <div className="grid min-w-0 flex-1 leading-tight group-data-[collapsible=icon]:hidden">
+              <span className="truncate text-[15px] font-medium tracking-tight">
+                FabLab
+              </span>
+              <span className="mt-0.5 text-xs tracking-wide text-sidebar-muted">
                 MAIN LAB · STAFF
               </span>
             </div>
             <SidebarTrigger
-              aria-label="Toggle sidebar"
+              aria-label="Collapse or expand sidebar"
               className="shrink-0 text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
             />
           </div>
         </SidebarHeader>
-        <SidebarContent>
-          <SidebarGroup>
+        <SidebarContent className="px-1 pt-1">
+          <SidebarGroup className="p-1">
             <SidebarGroupLabel>Admin</SidebarGroupLabel>
             <SidebarGroupContent>
               <AdminNav todayBadge={todayBadge} />
             </SidebarGroupContent>
           </SidebarGroup>
         </SidebarContent>
-        <SidebarFooter>
-          <div className="flex items-center gap-2 px-2 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
-            <Avatar size="sm">
+        <SidebarFooter className="px-3 pb-3">
+          <div className="flex items-center gap-2.5 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
+            <Avatar size="sm" className="shrink-0">
               {profile.profilePicUrl ? (
                 <AvatarImage src={profile.profilePicUrl} alt={profile.name} />
               ) : null}
-              <AvatarFallback>{initialsOf(profile.name)}</AvatarFallback>
+              <AvatarFallback className="bg-primary text-xs font-semibold text-primary-foreground">
+                {initialsOf(profile.name)}
+              </AvatarFallback>
             </Avatar>
-            <div className="grid min-w-0 flex-1 group-data-[collapsible=icon]:hidden">
+            <div className="grid min-w-0 flex-1 leading-tight group-data-[collapsible=icon]:hidden">
               <span className="truncate text-sm font-medium">
                 {profile.name}
               </span>
-              <span className="font-mono text-[10px] tracking-widest text-sidebar-foreground/70">
+              <span className="mt-0.5 text-xs tracking-wide text-sidebar-muted">
                 {roleCaption}
               </span>
             </div>
@@ -324,7 +349,7 @@ function AdminLayout() {
               size="icon-sm"
               aria-label="Sign out"
               title="Sign out"
-              className="text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground group-data-[collapsible=icon]:hidden"
+              className="shrink-0 rounded-full text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-sidebar-ring focus-visible:ring-offset-sidebar group-data-[collapsible=icon]:hidden"
               onClick={() => {
                 void handleSignOut();
               }}
@@ -335,11 +360,29 @@ function AdminLayout() {
         </SidebarFooter>
         <SidebarRail />
       </Sidebar>
-      <SidebarInset className="min-w-0">
-        <header className="sticky top-0 z-20 flex h-14 items-center gap-2 border-b border-border bg-background/95 px-4 backdrop-blur sm:px-6 md:hidden">
-          <SidebarTrigger size="icon" className="md:hidden" />
+      <SidebarInset id="main-content" tabIndex={-1} className="min-w-0">
+        <header className="sticky top-0 z-20 flex h-14 items-center gap-1 border-b border-border bg-background/95 px-2 backdrop-blur md:hidden">
+          <SidebarTrigger
+            size="icon"
+            className="size-11 rounded-full text-foreground hover:bg-muted"
+            aria-label="Open navigation"
+          />
+          <span className="ml-1 text-[15px] font-semibold tracking-tight">
+            FabLab
+          </span>
+          <span aria-hidden="true" className="mx-1 text-soft">
+            /
+          </span>
+          <span className="min-w-0 truncate text-sm text-muted-foreground">
+            {navLabelForPath(currentPathname)}
+          </span>
+          <Avatar size="sm" className="mr-1 ml-auto shrink-0">
+            <AvatarFallback className="bg-primary text-xs font-semibold text-primary-foreground">
+              {initialsOf(profile.name)}
+            </AvatarFallback>
+          </Avatar>
         </header>
-        <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6">
+        <div className="mx-auto w-full max-w-6xl px-4 py-5 sm:px-6 sm:py-6">
           <Outlet />
         </div>
       </SidebarInset>

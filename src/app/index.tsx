@@ -154,9 +154,18 @@ import {
   ViewHeaderRow,
 } from "@/components/ui/view-header";
 import { BOOKING_TYPE_COLORS } from "@/lib/type-colors";
-import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/")({
+  head: () => ({
+    meta: [
+      { title: "Component Showcase · FabLab" },
+      {
+        name: "description",
+        content:
+          "Interactive showcase of the FabLab shadcn/ui component library.",
+      },
+    ],
+  }),
   component: ShowcasePage,
 });
 
@@ -179,16 +188,18 @@ function Section({
 }) {
   return (
     <Card id={id} className="scroll-mt-24">
-      <CardHeader>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <CardTitle className="text-xl font-medium tracking-tight">
-            {name}
-          </CardTitle>
-          <code className="rounded-sm border border-border bg-muted/50 px-2 py-1 font-mono text-xs">
+      <CardHeader className="gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+          <h2 className="text-xl font-semibold tracking-tight">{name}</h2>
+          <code className="max-w-full rounded-lg border border-border bg-muted px-2 py-1 font-mono text-xs break-all text-muted-foreground">
             "@/components/ui/{path}"
           </code>
         </div>
-        {description ? <CardDescription>{description}</CardDescription> : null}
+        {description ? (
+          <p className="max-w-3xl text-sm leading-relaxed text-muted-foreground">
+            {description}
+          </p>
+        ) : null}
       </CardHeader>
       <CardContent>{children}</CardContent>
     </Card>
@@ -240,7 +251,7 @@ const SECTIONS: Array<{ id: string; name: string; path: string }> = [
 
 function formatDate(date: Date | undefined) {
   if (!date) return "No date selected";
-  return date.toLocaleDateString(undefined, {
+  return date.toLocaleDateString("en-US", {
     weekday: "short",
     year: "numeric",
     month: "short",
@@ -318,7 +329,7 @@ function BadgeDemo() {
         <Badge variant="ghost">Ghost</Badge>
         <Badge variant="link">Link</Badge>
         <Badge variant="inverse">Inverse</Badge>
-        <Badge asChild>
+        <Badge asChild className="min-h-11 px-3 sm:min-h-0 sm:px-2">
           <a href="#badge">asChild link</a>
         </Badge>
       </div>
@@ -415,11 +426,16 @@ function InputDemo() {
   return (
     <div className="grid max-w-md gap-4">
       <Input
+        aria-label="Email address"
         placeholder="you@example.com"
         value={value}
         onChange={(event) => setValue(event.target.value)}
       />
-      <Input placeholder="Disabled input" disabled />
+      <Input
+        aria-label="Disabled input"
+        placeholder="Disabled input"
+        disabled
+      />
       <p className="text-sm text-muted-foreground">
         Current value: <span className="font-medium">{value || "—"}</span>
       </p>
@@ -432,11 +448,16 @@ function TextareaDemo() {
   return (
     <div className="grid max-w-md gap-4">
       <Textarea
+        aria-label="Project details"
         placeholder="Tell us about your project…"
         value={value}
         onChange={(event) => setValue(event.target.value)}
       />
-      <Textarea placeholder="Disabled textarea" disabled />
+      <Textarea
+        aria-label="Disabled textarea"
+        placeholder="Disabled textarea"
+        disabled
+      />
       <p className="text-sm text-muted-foreground">
         {value.length} character{value.length === 1 ? "" : "s"}
       </p>
@@ -452,17 +473,19 @@ function LabelDemo() {
         <Label htmlFor="label-demo-input">Email address</Label>
         <Input id="label-demo-input" placeholder="you@example.com" />
       </div>
-      <div className="flex items-center gap-2">
+      <Label
+        htmlFor="label-demo-checkbox"
+        className="flex min-h-11 cursor-pointer items-center gap-3 font-normal"
+      >
         <input
           id="label-demo-checkbox"
           type="checkbox"
+          className="size-6 shrink-0 accent-primary"
           checked={checked}
           onChange={(event) => setChecked(event.target.checked)}
         />
-        <Label htmlFor="label-demo-checkbox">
-          Subscribe to the FabLab newsletter
-        </Label>
-      </div>
+        <span>Subscribe to the FabLab newsletter</span>
+      </Label>
     </div>
   );
 }
@@ -502,30 +525,42 @@ function InputGroupDemo() {
     <div className="grid max-w-md gap-4">
       <InputGroup>
         <InputGroupInput
+          aria-label="Search components"
           placeholder="Search components…"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
-        <InputGroupAddon
-          align="inline-end"
-          onClick={() =>
-            toast(`Search: ${query || "(empty)"}`, { icon: <Search /> })
-          }
-        >
-          <Search />
+        <InputGroupAddon align="inline-end" className="pr-1.5">
+          <InputGroupButton
+            size="icon-sm"
+            aria-label="Run search"
+            className="rounded-full text-muted-foreground hover:text-foreground"
+            onClick={() =>
+              toast(`Search: ${query || "(empty)"}`, { icon: <Search /> })
+            }
+          >
+            <Search />
+          </InputGroupButton>
         </InputGroupAddon>
       </InputGroup>
       <InputGroup>
         <InputGroupAddon align="inline-start">
           <InputGroupText>$</InputGroupText>
         </InputGroupAddon>
-        <InputGroupInput placeholder="0.00" inputMode="decimal" />
+        <InputGroupInput
+          aria-label="Amount in US dollars"
+          placeholder="0.00"
+          inputMode="decimal"
+        />
         <InputGroupAddon align="inline-end">
           <InputGroupText>USD</InputGroupText>
         </InputGroupAddon>
       </InputGroup>
       <InputGroup>
-        <InputGroupTextarea placeholder="Add a comment…" />
+        <InputGroupTextarea
+          aria-label="Add a comment"
+          placeholder="Add a comment…"
+        />
         <InputGroupAddon align="block-end">
           <InputGroupText className="ml-auto">0/280</InputGroupText>
           <InputGroupButton
@@ -580,11 +615,27 @@ function RadioGroupDemo() {
     <div className="grid max-w-xs gap-3">
       <RadioGroup value={value} onValueChange={setValue} className="gap-3">
         {options.map((option) => (
-          <div key={option.value} className="flex items-start gap-3">
-            <RadioGroupItem value={option.value} id={`radio-${option.value}`} />
+          <div key={option.value} className="flex min-h-11 items-start gap-3">
+            <RadioGroupItem
+              value={option.value}
+              id={`radio-${option.value}`}
+              aria-labelledby={`radio-label-${option.value}`}
+              aria-describedby={`radio-hint-${option.value}`}
+            />
             <div className="grid gap-0.5">
-              <Label htmlFor={`radio-${option.value}`}>{option.label}</Label>
-              <p className="text-sm text-muted-foreground">{option.hint}</p>
+              <Label
+                id={`radio-label-${option.value}`}
+                htmlFor={`radio-${option.value}`}
+                className="cursor-pointer"
+              >
+                {option.label}
+              </Label>
+              <p
+                id={`radio-hint-${option.value}`}
+                className="text-sm text-muted-foreground"
+              >
+                {option.hint}
+              </p>
             </div>
           </div>
         ))}
@@ -597,12 +648,15 @@ function RadioGroupDemo() {
 }
 
 function CalendarDemo() {
-  const [date, setDate] = useState<Date | undefined>(new Date());
+  const [date, setDate] = useState<Date | undefined>(undefined);
+  useEffect(() => {
+    setDate(new Date());
+  }, []);
   return (
     <div className="flex flex-wrap items-start gap-6">
       <Calendar mode="single" selected={date} onSelect={setDate} />
       <div className="grid gap-2 pt-2">
-        <p className="font-medium">Selected date</p>
+        <h3 className="text-sm font-semibold">Selected date</h3>
         <Badge variant="secondary">{formatDate(date)}</Badge>
         <Button variant="outline" size="sm" onClick={() => setDate(new Date())}>
           Jump to today
@@ -766,7 +820,10 @@ function AlertDialogDemo() {
             <AlertDialogCancel onClick={() => setResult("Cancelled")}>
               Cancel
             </AlertDialogCancel>
-            <AlertDialogAction onClick={() => setResult("Deleted (demo)")}>
+            <AlertDialogAction
+              className="border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
+              onClick={() => setResult("Deleted (demo)")}
+            >
               Delete
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -1000,6 +1057,45 @@ const SIDEBAR_DEMO_PAGES: Record<
   },
 };
 
+function SidebarDemoMenu({
+  items,
+  active,
+  onSelect,
+}: {
+  items: Array<{
+    label: string;
+    icon: React.ComponentType;
+    badge: string | undefined;
+  }>;
+  active: string;
+  onSelect: (label: string) => void;
+}) {
+  const { isMobile, setOpenMobile } = useSidebar();
+  return (
+    <SidebarMenu>
+      {items.map((item) => (
+        <SidebarMenuItem key={item.label}>
+          <SidebarMenuButton
+            type="button"
+            isActive={active === item.label}
+            tooltip={item.label}
+            onClick={() => {
+              onSelect(item.label);
+              if (isMobile) setOpenMobile(false);
+            }}
+          >
+            <item.icon />
+            <span>{item.label}</span>
+          </SidebarMenuButton>
+          {item.badge ? (
+            <SidebarMenuBadge>{item.badge}</SidebarMenuBadge>
+          ) : null}
+        </SidebarMenuItem>
+      ))}
+    </SidebarMenu>
+  );
+}
+
 function SidebarDemo() {
   const [active, setActive] = useState("Overview");
   const items = [
@@ -1031,31 +1127,21 @@ function SidebarDemo() {
                 </span>
               </div>
               <div className="group-data-[collapsible=icon]:hidden">
-                <SidebarInput placeholder="Search…" />
+                <SidebarInput
+                  aria-label="Search demo sidebar"
+                  placeholder="Search…"
+                />
               </div>
             </SidebarHeader>
             <SidebarContent>
               <SidebarGroup>
                 <SidebarGroupLabel>General</SidebarGroupLabel>
                 <SidebarGroupContent>
-                  <SidebarMenu>
-                    {items.map((item) => (
-                      <SidebarMenuItem key={item.label}>
-                        <SidebarMenuButton
-                          type="button"
-                          isActive={active === item.label}
-                          tooltip={item.label}
-                          onClick={() => setActive(item.label)}
-                        >
-                          <item.icon />
-                          <span>{item.label}</span>
-                        </SidebarMenuButton>
-                        {item.badge ? (
-                          <SidebarMenuBadge>{item.badge}</SidebarMenuBadge>
-                        ) : null}
-                      </SidebarMenuItem>
-                    ))}
-                  </SidebarMenu>
+                  <SidebarDemoMenu
+                    items={items}
+                    active={active}
+                    onSelect={setActive}
+                  />
                 </SidebarGroupContent>
               </SidebarGroup>
             </SidebarContent>
@@ -1071,9 +1157,9 @@ function SidebarDemo() {
               </div>
             </SidebarFooter>
           </Sidebar>
-          <SidebarInset className="min-w-0">
+          <SidebarInset as="div" className="min-w-0">
             <header className="flex items-center gap-2 border-b p-3">
-              <SidebarTrigger />
+              <SidebarTrigger aria-label="Toggle demo sidebar" />
               <span className="font-medium">{active}</span>
             </header>
             <div className="grid gap-3 p-4">
@@ -1095,8 +1181,9 @@ function SidebarDemo() {
         </SidebarProvider>
       </div>
       <p className="text-sm text-muted-foreground">
-        Click a menu item to swap the inset content. The trigger collapses the
-        sidebar to icons (hover for tooltips) inside the frame.
+        Click a menu item to swap the inset content. On desktop the trigger
+        collapses the sidebar to icons; on mobile it opens the sidebar as a
+        sheet.
       </p>
     </div>
   );
@@ -1107,6 +1194,7 @@ function FormSectionDemo() {
     <div className="max-w-lg">
       <FormSection
         title="Workshop details"
+        titleAs="h3"
         description="This whole block is a FormSection (Card + FieldGroup)."
       >
         <Field>
@@ -1133,32 +1221,32 @@ function FormSectionDemo() {
 function ViewHeaderDemo() {
   return (
     <div className="overflow-hidden rounded-lg border border-border">
-      <ViewHeader>
+      <ViewHeader className="static">
         <ViewHeaderRow>
-          <ViewHeaderLeading width={160}>
+          <ViewHeaderLeading width="clamp(4.5rem, 22vw, 10rem)">
             <span className="text-xs font-medium text-muted-foreground">
               Bookings
             </span>
           </ViewHeaderLeading>
           <ViewHeaderMain>
-            <span className="truncate text-sm font-medium">
+            <span className="min-w-0 truncate text-sm font-medium">
               Today&apos;s schedule
             </span>
-            <Badge className="ml-auto">Live demo</Badge>
+            <Badge className="ml-auto shrink-0">Live demo</Badge>
           </ViewHeaderMain>
         </ViewHeaderRow>
         <ViewHeaderRow>
-          <ViewHeaderLeading width={160}>
+          <ViewHeaderLeading width="clamp(4.5rem, 22vw, 10rem)">
             <span className="text-xs text-muted-foreground">Filters</span>
           </ViewHeaderLeading>
-          <ViewHeaderMain>
-            <Button size="xs" variant="outline">
+          <ViewHeaderMain className="flex-wrap">
+            <Button size="sm" variant="outline">
               All
             </Button>
-            <Button size="xs" variant="ghost">
+            <Button size="sm" variant="ghost">
               Mine
             </Button>
-            <Button size="xs" variant="ghost" className="ml-auto">
+            <Button size="sm" variant="ghost" className="sm:ml-auto">
               <Plus /> New
             </Button>
           </ViewHeaderMain>
@@ -1287,28 +1375,36 @@ function ShowcasePage() {
   return (
     <TooltipProvider>
       <SidebarProvider>
+        <a
+          href="#main-content"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[100] focus:rounded-full focus:border focus:border-border-control focus:bg-card focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-foreground focus:shadow-lg"
+        >
+          Skip to content
+        </a>
         <Sidebar collapsible="icon">
-          <SidebarHeader>
-            <div className="flex items-center gap-2 px-2 py-1 group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
-              <Avatar size="sm">
-                <AvatarFallback className="bg-sidebar-primary text-sidebar-primary-foreground">
+          <SidebarHeader className="px-3 pt-3 pb-1">
+            <div className="flex items-center gap-2 group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:gap-2">
+              <Avatar size="sm" className="shrink-0">
+                <AvatarFallback className="bg-primary text-xs font-semibold tracking-wide text-primary-foreground">
                   FL
                 </AvatarFallback>
               </Avatar>
-              <div className="grid min-w-0 flex-1 group-data-[collapsible=icon]:hidden">
-                <span className="font-medium tracking-tight">FabLab</span>
-                <span className="font-mono text-[10px] tracking-widest text-sidebar-foreground/70">
-                  SHOWCASE · UI
+              <div className="grid min-w-0 flex-1 leading-tight group-data-[collapsible=icon]:hidden">
+                <span className="truncate text-[15px] font-medium tracking-tight">
+                  FabLab
+                </span>
+                <span className="mt-0.5 text-xs tracking-wide text-sidebar-muted">
+                  COMPONENT SHOWCASE
                 </span>
               </div>
               <SidebarTrigger
-                aria-label="Toggle sidebar"
+                aria-label="Collapse or expand sidebar"
                 className="shrink-0 text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
               />
             </div>
           </SidebarHeader>
-          <SidebarContent>
-            <SidebarGroup>
+          <SidebarContent className="px-1 pt-1">
+            <SidebarGroup className="p-1">
               <SidebarGroupLabel>Components</SidebarGroupLabel>
               <SidebarGroupContent>
                 <ShowcaseSidebarNav
@@ -1318,75 +1414,97 @@ function ShowcasePage() {
               </SidebarGroupContent>
             </SidebarGroup>
           </SidebarContent>
-          <SidebarFooter>
-            <div className="flex items-center gap-2 px-2 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
-              <Avatar size="sm">
-                <AvatarFallback>FL</AvatarFallback>
+          <SidebarFooter className="px-3 pb-3">
+            <div className="flex items-center gap-2.5 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
+              <Avatar size="sm" className="shrink-0">
+                <AvatarFallback className="bg-primary text-xs font-semibold text-primary-foreground">
+                  FL
+                </AvatarFallback>
               </Avatar>
-              <div className="grid group-data-[collapsible=icon]:hidden">
-                <span className="text-sm font-medium">FabLab Showcase</span>
-                <span className="font-mono text-[10px] tracking-widest text-sidebar-foreground/70">
-                  UI LIBRARY
+              <div className="grid min-w-0 flex-1 leading-tight group-data-[collapsible=icon]:hidden">
+                <span className="truncate text-sm font-medium">UI Library</span>
+                <span className="mt-0.5 text-xs tracking-wide text-sidebar-muted">
+                  {SECTIONS.length} components
                 </span>
               </div>
             </div>
           </SidebarFooter>
           <SidebarRail />
         </Sidebar>
-        <SidebarInset className="min-w-0">
-          <header className="sticky top-0 z-20 flex h-14 items-center gap-2 border-b border-border bg-background/95 px-4 backdrop-blur sm:px-6">
-            <SidebarTrigger className="md:hidden" />
-            <Separator orientation="vertical" className="h-4 md:hidden" />
-            <span className="truncate font-medium">{activeSectionName}</span>
-            <span className="ml-auto hidden font-mono text-[11px] tracking-wide text-muted-foreground sm:block">
-              {SECTIONS.length} COMPONENTS
+        <SidebarInset id="main-content" tabIndex={-1} className="min-w-0">
+          <header className="sticky top-0 z-20 flex h-14 items-center gap-2 border-b border-border bg-background/95 px-3 backdrop-blur sm:px-6 md:gap-2">
+            <SidebarTrigger
+              size="icon"
+              className="size-11 rounded-full text-foreground hover:bg-muted md:hidden"
+              aria-label="Open navigation"
+            />
+            <span className="truncate text-[15px] font-semibold tracking-tight md:hidden">
+              FabLab
+            </span>
+            <span aria-hidden="true" className="text-soft md:hidden">
+              /
+            </span>
+            <span className="min-w-0 truncate text-sm text-muted-foreground md:text-sm md:font-medium md:text-foreground">
+              {activeSectionName}
+            </span>
+            <span className="ml-auto hidden text-xs font-medium text-muted-foreground sm:block">
+              {SECTIONS.length} components
             </span>
           </header>
-          <div className="mx-auto w-full max-w-5xl px-4 py-10 sm:px-6">
-            <header className="mb-10 grid gap-6">
-              <div className="grid gap-3">
-                <p className="text-sm font-medium tracking-tight text-muted-foreground">
-                  IskoLab · FabLab UP Cebu
-                </p>
-                <h1 className="text-4xl font-medium tracking-tight sm:text-6xl">
-                  shadcn/ui Showcase
-                </h1>
-                <p className="max-w-2xl text-muted-foreground">
-                  A single-page catalog of every component in{" "}
-                  <code className="font-medium text-foreground">
-                    src/components/ui
-                  </code>
-                  . Each section is a live, interactive demo — click, type, and
-                  toggle away. No backend or sign-in required.
-                </p>
-                <div className="mt-5 flex flex-wrap gap-x-5 gap-y-3">
-                  {Object.values(BOOKING_TYPE_COLORS).map((c) => (
-                    <div key={c.label} className="flex items-center gap-2">
-                      <span
-                        className="size-4 rounded-md border border-border"
-                        style={{ backgroundColor: c.hex }}
-                      />
-                      <span className="font-mono text-[11px] tracking-wide text-muted-foreground">
-                        {c.label} {c.hex}
-                      </span>
-                    </div>
-                  ))}
-                  {PALETTE.map((c) => (
-                    <div key={c.label} className="flex items-center gap-2">
-                      <span
-                        className="size-4 rounded-md border border-border"
-                        style={{ backgroundColor: c.hex }}
-                      />
-                      <span className="font-mono text-[11px] tracking-wide text-muted-foreground">
-                        {c.label} {c.hex}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
+          <div className="mx-auto w-full max-w-5xl px-4 py-8 sm:px-6 sm:py-10">
+            <header className="mb-10 grid gap-3">
+              <p className="text-sm font-medium text-muted-foreground">
+                IskoLab · FabLab UP Cebu
+              </p>
+              <h1 className="text-4xl font-semibold tracking-tight text-balance sm:text-5xl">
+                shadcn/ui Showcase
+              </h1>
+              <p className="max-w-2xl text-base leading-relaxed text-muted-foreground">
+                A single-page catalog of every component in{" "}
+                <code className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-sm font-medium text-foreground">
+                  src/components/ui
+                </code>
+                . Each section is a live, interactive demo — click, type, and
+                toggle away. No backend or sign-in required.
+              </p>
+              <ul
+                className="mt-2 flex flex-wrap gap-x-5 gap-y-2.5"
+                aria-label="Color tokens"
+              >
+                {Object.values(BOOKING_TYPE_COLORS).map((c) => (
+                  <li
+                    key={`booking-${c.label}`}
+                    className="flex items-center gap-2"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="size-4 rounded-md border border-border"
+                      style={{ backgroundColor: c.hex }}
+                    />
+                    <span className="font-mono text-xs text-muted-foreground">
+                      {c.label} {c.hex}
+                    </span>
+                  </li>
+                ))}
+                {PALETTE.map((c) => (
+                  <li
+                    key={`palette-${c.label}`}
+                    className="flex items-center gap-2"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="size-4 rounded-md border border-border"
+                      style={{ backgroundColor: c.hex }}
+                    />
+                    <span className="font-mono text-xs text-muted-foreground">
+                      {c.label} {c.hex}
+                    </span>
+                  </li>
+                ))}
+              </ul>
             </header>
 
-            <main className="grid gap-8">
+            <div className="grid gap-6 sm:gap-8">
               <Section
                 id="button"
                 name="Button"
@@ -1629,16 +1747,23 @@ function ShowcasePage() {
               >
                 <PushUpButtonDemo />
               </Section>
-            </main>
+            </div>
 
-            <footer className="mt-12 border-t border-border pt-6">
-              <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-                <Mail className="size-4" /> IskoLab shadcn/ui showcase —{" "}
-                {SECTIONS.length} components, one page.
-                <span className={cn("inline-flex items-center gap-1")}>
-                  <User className="size-4" /> No auth, no backend calls.
+            <footer className="mt-12 flex flex-col gap-4 border-t border-border pt-6 sm:flex-row sm:items-center sm:justify-between">
+              <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground">
+                <Mail className="size-4" aria-hidden="true" /> IskoLab shadcn/ui
+                showcase — {SECTIONS.length} components, one page.
+                <span className="inline-flex items-center gap-1">
+                  <User className="size-4" aria-hidden="true" /> No auth, no
+                  backend calls.
                 </span>
               </p>
+              <a
+                href="#main-content"
+                className="inline-flex min-h-11 w-fit items-center rounded-full px-2 text-sm font-medium text-foreground underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background focus-visible:outline-none"
+              >
+                Back to top
+              </a>
             </footer>
           </div>
         </SidebarInset>

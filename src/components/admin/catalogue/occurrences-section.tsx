@@ -18,7 +18,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -356,7 +356,7 @@ function CancelOccurrenceButton({ occurrence }: { occurrence: OccurrenceRow }) {
   return (
     <AlertDialog>
       <AlertDialogTrigger asChild>
-        <Button variant="ghost" size="sm" className="text-destructive">
+        <Button variant="ghost" size="sm" className="text-danger-fg">
           Cancel
         </Button>
       </AlertDialogTrigger>
@@ -372,6 +372,7 @@ function CancelOccurrenceButton({ occurrence }: { occurrence: OccurrenceRow }) {
         <AlertDialogFooter>
           <AlertDialogCancel>Keep it</AlertDialogCancel>
           <AlertDialogAction
+            className="border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
             disabled={pending}
             onClick={() => void handleCancel()}
           >
@@ -446,28 +447,28 @@ export function OccurrencesSection() {
           );
           const first = occurrences[0];
           return (
-            <Card key={eventTypeId} className="rounded-2xl">
+            <Card key={eventTypeId}>
               <CardHeader className="pb-2">
-                <CardTitle className="flex items-center gap-2 text-base font-medium tracking-tight">
+                <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight">
                   <span
                     aria-hidden
                     className="size-2.5 shrink-0 rounded-full border border-border"
                     style={{ backgroundColor: accent.hex }}
                   />
                   {first?.eventTypeName ?? "Unknown event"}
-                </CardTitle>
+                </h2>
               </CardHeader>
               <CardContent className="p-0">
                 <ul className="divide-y divide-border">
                   {occurrences.map((occurrence) => (
                     <li
                       key={occurrence._id}
-                      className="flex flex-wrap items-center gap-2 px-4 py-3"
+                      className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3.5 sm:px-5"
                     >
-                      <span className="font-mono text-xs text-muted-foreground">
+                      <span className="text-xs text-muted-foreground tabular-nums">
                         {formatOccurrenceWhen(occurrence)}
                       </span>
-                      <span className="text-sm">
+                      <span className="text-sm tabular-nums">
                         {occurrence.registeredCount} / {occurrence.capacity}{" "}
                         registered
                       </span>
