@@ -2,6 +2,7 @@ import { ConvexQueryClient } from "@convex-dev/react-query";
 import { notifyManager, QueryClient } from "@tanstack/react-query";
 import { createRouter } from "@tanstack/react-router";
 import { setupRouterSsrQueryIntegration } from "@tanstack/react-router-ssr-query";
+import { AdminRouteSkeleton } from "./components/admin/shared/route-skeleton";
 import { routeTree } from "./routeTree.gen";
 
 export function getRouter() {
@@ -30,8 +31,10 @@ export function getRouter() {
 
   const router = createRouter({
     routeTree,
-    defaultPreload: "intent",
+    defaultPreload: "viewport",
     defaultPreloadDelay: 25,
+    defaultPreloadStaleTime: 30_000,
+    defaultPendingComponent: AdminRouteSkeleton,
     context: { queryClient, convexQueryClient },
     scrollRestoration: true,
     defaultErrorComponent: (err) => (

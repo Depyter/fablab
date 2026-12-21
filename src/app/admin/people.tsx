@@ -1,8 +1,21 @@
+import { api } from "@convex/_generated/api";
+import { convexQuery } from "@convex-dev/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { InviteForm } from "@/components/admin/people/invite-form";
 import { MembersTable } from "@/components/admin/people/members-table";
+import { AdminRouteSkeleton } from "@/components/admin/shared/route-skeleton";
 
 export const Route = createFileRoute("/admin/people")({
+  loader: async ({ context }) => {
+    await Promise.allSettled([
+      context.queryClient.ensureQueryData(
+        convexQuery(api.identity.memberships.listMembers, {}),
+      ),
+    ]);
+  },
+  pendingComponent: AdminRouteSkeleton,
+  pendingMs: 0,
+  pendingMinMs: 200,
   component: PeoplePage,
 });
 

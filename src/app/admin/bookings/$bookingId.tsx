@@ -1,8 +1,28 @@
+import { api } from "@convex/_generated/api";
 import type { Id } from "@convex/_generated/dataModel";
+import { convexQuery } from "@convex-dev/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { BookingDetail } from "@/components/admin/bookings/booking-detail";
+import { AdminDetailSkeleton } from "@/components/admin/shared/route-skeleton";
 
 export const Route = createFileRoute("/admin/bookings/$bookingId")({
+  loader: async ({ context, params }) => {
+    const bookingId = params.bookingId as Id<"bookings">;
+    await Promise.allSettled([
+      context.queryClient.ensureQueryData(
+        convexQuery(api.bookings.queries.getBookingDetails, { bookingId }),
+      ),
+      context.queryClient.ensureQueryData(
+        convexQuery(api.bookings.outbox.listDomainEvents, {}),
+      ),
+      context.queryClient.ensureQueryData(
+        convexQuery(api.identity.memberships.listAssignableStaff, {}),
+      ),
+    ]);
+  },
+  pendingComponent: AdminDetailSkeleton,
+  pendingMs: 0,
+  pendingMinMs: 200,
   component: BookingDetailPage,
 });
 

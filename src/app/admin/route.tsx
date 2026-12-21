@@ -52,31 +52,28 @@ export const Route = createFileRoute("/admin")({
 
 type NavItem = {
   label: string;
-  href: string;
   icon: LucideIcon;
-  /** TanStack typed route for pages owned by this shell; siblings use hrefs. */
-  typedTo?: "/admin/today" | "/admin/bookings";
+  /** Typed TanStack route so links preload (viewport) like any other Link. */
+  to:
+    | "/admin/today"
+    | "/admin/calendar"
+    | "/admin/bookings"
+    | "/admin/catalogue"
+    | "/admin/people"
+    | "/admin/money"
+    | "/admin/files"
+    | "/admin/settings";
 };
 
 const NAV_ITEMS: Array<NavItem> = [
-  {
-    label: "Today",
-    href: "/admin/today",
-    icon: Inbox,
-    typedTo: "/admin/today",
-  },
-  { label: "Calendar", href: "/admin/calendar", icon: CalendarDays },
-  {
-    label: "Bookings",
-    href: "/admin/bookings",
-    icon: CalendarCheck,
-    typedTo: "/admin/bookings",
-  },
-  { label: "Catalogue", href: "/admin/catalogue", icon: Shapes },
-  { label: "People", href: "/admin/people", icon: Users },
-  { label: "Money", href: "/admin/money", icon: Wallet },
-  { label: "Files", href: "/admin/files", icon: FolderOpen },
-  { label: "Settings", href: "/admin/settings", icon: Settings },
+  { label: "Today", to: "/admin/today", icon: Inbox },
+  { label: "Calendar", to: "/admin/calendar", icon: CalendarDays },
+  { label: "Bookings", to: "/admin/bookings", icon: CalendarCheck },
+  { label: "Catalogue", to: "/admin/catalogue", icon: Shapes },
+  { label: "People", to: "/admin/people", icon: Users },
+  { label: "Money", to: "/admin/money", icon: Wallet },
+  { label: "Files", to: "/admin/files", icon: FolderOpen },
+  { label: "Settings", to: "/admin/settings", icon: Settings },
 ];
 
 function pageTitleFor(pathname: string): string {
@@ -92,10 +89,10 @@ function pageTitleFor(pathname: string): string {
 }
 
 function isNavActive(item: NavItem, pathname: string): boolean {
-  if (item.href === "/admin/today") {
+  if (item.to === "/admin/today") {
     return pathname === "/admin/today" || pathname === "/admin";
   }
-  return pathname === item.href || pathname.startsWith(`${item.href}/`);
+  return pathname === item.to || pathname.startsWith(`${item.to}/`);
 }
 
 async function handleSignOut() {
@@ -180,7 +177,7 @@ function AdminNav({ todayBadge }: { todayBadge?: string }) {
     <SidebarMenu>
       {NAV_ITEMS.map((item) => {
         const active = isNavActive(item, pathname);
-        const badge = item.href === "/admin/today" ? todayBadge : undefined;
+        const badge = item.to === "/admin/today" ? todayBadge : undefined;
         const inner = (
           <>
             <item.icon />
@@ -190,23 +187,13 @@ function AdminNav({ todayBadge }: { todayBadge?: string }) {
         return (
           <SidebarMenuItem key={item.label}>
             <SidebarMenuButton asChild isActive={active} tooltip={item.label}>
-              {item.typedTo ? (
-                <Link
-                  to={item.typedTo}
-                  aria-current={active || undefined}
-                  onClick={closeOnMobile}
-                >
-                  {inner}
-                </Link>
-              ) : (
-                <a
-                  href={item.href}
-                  aria-current={active || undefined}
-                  onClick={closeOnMobile}
-                >
-                  {inner}
-                </a>
-              )}
+              <Link
+                to={item.to}
+                aria-current={active || undefined}
+                onClick={closeOnMobile}
+              >
+                {inner}
+              </Link>
             </SidebarMenuButton>
             {badge ? <SidebarMenuBadge>{badge}</SidebarMenuBadge> : null}
           </SidebarMenuItem>

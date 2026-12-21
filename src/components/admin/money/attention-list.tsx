@@ -1,6 +1,7 @@
 import { api } from "@convex/_generated/api";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { ArrowRight } from "lucide-react";
 import { BookingTypeBadge } from "@/components/admin/shared/badges";
 import { formatPHP } from "@/components/admin/shared/format";
@@ -112,9 +113,10 @@ export function AttentionList() {
         ) : (
           <>
             {shown.map(({ booking, dueCents }) => (
-              <a
+              <Link
                 key={booking._id}
-                href={`/admin/bookings/${booking._id}`}
+                to="/admin/bookings/$bookingId"
+                params={{ bookingId: booking._id }}
                 className="group flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg px-2 py-2.5 transition-colors hover:bg-muted/60"
               >
                 <span className="min-w-0 flex-1 truncate font-medium group-hover:underline">
@@ -129,7 +131,7 @@ export function AttentionList() {
                   </span>
                 </span>
                 <ArrowRight className="size-4 text-muted-foreground" />
-              </a>
+              </Link>
             ))}
             {withDue.length > shown.length ? (
               <p className="px-2 pt-1 text-xs text-muted-foreground">

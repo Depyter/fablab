@@ -1,6 +1,7 @@
 // Today page secondary sections: delivery failures (loud, red, no fake
 // retry buttons — workers retry automatically and dead-letter after 5
 // attempts), files attention, and the quiet-log footer summary.
+import { Link } from "@tanstack/react-router";
 import { Clock, FolderOpen } from "lucide-react";
 import { relativeLabel } from "@/components/admin/shared/format";
 import { Badge } from "@/components/ui/badge";
@@ -198,7 +199,7 @@ export function FilesAttentionSection({ files }: { files: FilesAttention }) {
             ) : null}
           </div>
           <Button variant="outline" size="sm" asChild>
-            <a href="/admin/files">Review files</a>
+            <Link to="/admin/files">Review files</Link>
           </Button>
         </CardContent>
       </Card>
