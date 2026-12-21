@@ -14,20 +14,14 @@ export function AdminCataloguePage() {
       />
 
       <Tabs defaultValue="services">
-        <TabsList className="group-data-horizontal/tabs:h-auto mb-4 grid w-full grid-cols-2 gap-1 p-1.5 sm:inline-flex sm:w-fit sm:gap-0 sm:p-1">
-          <TabsTrigger value="services" className="min-h-11 sm:h-full">
-            Services
-          </TabsTrigger>
-          <TabsTrigger value="workshops" className="min-h-11 sm:h-full">
-            Workshops
-          </TabsTrigger>
-          <TabsTrigger value="inventory" className="min-h-11 sm:h-full">
-            Inventory
-          </TabsTrigger>
-          <TabsTrigger value="pricing" className="min-h-11 sm:h-full">
-            Price books
-          </TabsTrigger>
-        </TabsList>
+        <div className="max-w-full overflow-x-auto">
+          <TabsList>
+            <TabsTrigger value="services">Services</TabsTrigger>
+            <TabsTrigger value="workshops">Workshops</TabsTrigger>
+            <TabsTrigger value="inventory">Inventory</TabsTrigger>
+            <TabsTrigger value="pricing">Price books</TabsTrigger>
+          </TabsList>
+        </div>
         <TabsContent value="services">
           <ServicesSection />
         </TabsContent>

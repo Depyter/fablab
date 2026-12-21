@@ -36,8 +36,6 @@ function slugify(value: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
-const inputClass = "w-full";
-
 export function CreateServiceDialog({
   open,
   onOpenChange,
@@ -155,7 +153,7 @@ export function CreateServiceDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+      <DialogContent>
         <DialogHeader>
           <DialogTitle>New service</DialogTitle>
           <DialogDescription>
@@ -169,7 +167,6 @@ export function CreateServiceDialog({
               <FieldLabel htmlFor="service-name">Name</FieldLabel>
               <Input
                 id="service-name"
-                className={inputClass}
                 value={name}
                 onChange={(event) => setName(event.target.value)}
                 placeholder="Intro to laser cutting"
@@ -179,7 +176,6 @@ export function CreateServiceDialog({
               <FieldLabel htmlFor="service-slug">Slug (optional)</FieldLabel>
               <Input
                 id="service-slug"
-                className={inputClass}
                 value={slug}
                 onChange={(event) => setSlug(event.target.value)}
                 placeholder="Auto-generated from name"
@@ -221,7 +217,6 @@ export function CreateServiceDialog({
                 <FieldLabel htmlFor="service-timezone">Time zone</FieldLabel>
                 <Input
                   id="service-timezone"
-                  className={inputClass}
                   value={timeZone}
                   onChange={(event) => setTimeZone(event.target.value)}
                 />
@@ -232,7 +227,7 @@ export function CreateServiceDialog({
                   value={visibility}
                   onValueChange={(value) => setVisibility(value as Visibility)}
                 >
-                  <SelectTrigger id="service-visibility" className="w-full">
+                  <SelectTrigger id="service-visibility">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -249,7 +244,7 @@ export function CreateServiceDialog({
                 value={kind}
                 onValueChange={(value) => setKind(value as PriceKind)}
               >
-                <SelectTrigger id="service-kind" className="w-full">
+                <SelectTrigger id="service-kind">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -301,7 +296,7 @@ export function CreateServiceDialog({
                     value={unitName}
                     onValueChange={(value) => setUnitName(value as TimeUnit)}
                   >
-                    <SelectTrigger id="service-unit" className="w-full">
+                    <SelectTrigger id="service-unit">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>

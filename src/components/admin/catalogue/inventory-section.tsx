@@ -51,46 +51,15 @@ type MaterialRow = {
 };
 
 function resourceStatusBadge(status: ResourceRow["status"]) {
-  if (status === "available")
-    return (
-      <Badge
-        variant="outline"
-        className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
-      >
-        Available
-      </Badge>
-    );
+  if (status === "available") return <Badge variant="outline">Available</Badge>;
   if (status === "maintenance")
-    return (
-      <Badge
-        variant="outline"
-        className="border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
-      >
-        Maintenance
-      </Badge>
-    );
+    return <Badge variant="outline">Maintenance</Badge>;
   return <Badge variant="secondary">Unavailable</Badge>;
 }
 
 function materialStatusBadge(status: string) {
-  if (status === "IN_STOCK")
-    return (
-      <Badge
-        variant="outline"
-        className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
-      >
-        In stock
-      </Badge>
-    );
-  if (status === "LOW_STOCK")
-    return (
-      <Badge
-        variant="outline"
-        className="border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
-      >
-        Low stock
-      </Badge>
-    );
+  if (status === "IN_STOCK") return <Badge variant="outline">In stock</Badge>;
+  if (status === "LOW_STOCK") return <Badge variant="outline">Low stock</Badge>;
   return <Badge variant="destructive">Out of stock</Badge>;
 }
 
@@ -123,7 +92,6 @@ function DeleteResourceButton({ resource }: { resource: ResourceRow }) {
           variant="ghost"
           size="icon-sm"
           aria-label={`Delete ${resource.name}`}
-          className="text-muted-foreground"
         >
           <Trash2 />
         </Button>
@@ -139,7 +107,7 @@ function DeleteResourceButton({ resource }: { resource: ResourceRow }) {
         <AlertDialogFooter>
           <AlertDialogCancel>Keep it</AlertDialogCancel>
           <AlertDialogAction
-            className="border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
+            variant="destructive"
             disabled={pending}
             onClick={() => void handleDelete()}
           >
@@ -180,7 +148,6 @@ function DeleteMaterialButton({ material }: { material: MaterialRow }) {
           variant="ghost"
           size="icon-sm"
           aria-label={`Delete ${material.name}`}
-          className="text-muted-foreground"
         >
           <Trash2 />
         </Button>
@@ -196,7 +163,7 @@ function DeleteMaterialButton({ material }: { material: MaterialRow }) {
         <AlertDialogFooter>
           <AlertDialogCancel>Keep it</AlertDialogCancel>
           <AlertDialogAction
-            className="border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
+            variant="destructive"
             disabled={pending}
             onClick={() => void handleDelete()}
           >
@@ -244,13 +211,13 @@ export function InventorySection() {
               ? `${resourcesQuery.data.length} resource${resourcesQuery.data.length === 1 ? "" : "s"}`
               : "Machines, rooms, and tools."}
           </p>
-          <Button className="shrink-0" onClick={() => setResourceOpen(true)}>
+          <Button onClick={() => setResourceOpen(true)}>
             <Plus aria-hidden="true" /> New resource
           </Button>
         </div>
         {resourcesQuery.isPending ? (
           <Card>
-            <CardContent className="p-0">
+            <CardContent>
               <ListSkeleton />
             </CardContent>
           </Card>
@@ -266,12 +233,12 @@ export function InventorySection() {
           />
         ) : (
           <Card>
-            <CardHeader className="pb-2">
+            <CardHeader>
               <h2 className="text-base font-semibold tracking-tight">
                 Resources
               </h2>
             </CardHeader>
-            <CardContent className="p-0">
+            <CardContent>
               <ul className="divide-y divide-border">
                 {(resourcesQuery.data ?? []).map((resource) => {
                   const row = resource as ResourceRow;
@@ -309,13 +276,13 @@ export function InventorySection() {
               ? `${materialsQuery.data.length} material${materialsQuery.data.length === 1 ? "" : "s"}`
               : "Consumables with stock levels."}
           </p>
-          <Button className="shrink-0" onClick={() => setMaterialOpen(true)}>
+          <Button onClick={() => setMaterialOpen(true)}>
             <Plus aria-hidden="true" /> New material
           </Button>
         </div>
         {materialsQuery.isPending ? (
           <Card>
-            <CardContent className="p-0">
+            <CardContent>
               <ListSkeleton />
             </CardContent>
           </Card>
@@ -331,12 +298,12 @@ export function InventorySection() {
           />
         ) : (
           <Card>
-            <CardHeader className="pb-2">
+            <CardHeader>
               <h2 className="text-base font-semibold tracking-tight">
                 Materials
               </h2>
             </CardHeader>
-            <CardContent className="p-0">
+            <CardContent>
               <ul className="divide-y divide-border">
                 {(materialsQuery.data ?? []).map((material) => {
                   const row = material as MaterialRow;

@@ -37,7 +37,7 @@ export function BookingLinesTable({
           Lines &amp; materials
         </h2>
       </CardHeader>
-      <CardContent className="p-0">
+      <CardContent>
         {lines.length === 0 ? (
           <p className="px-5 py-6 text-sm text-muted-foreground">
             No priced lines on this booking yet.

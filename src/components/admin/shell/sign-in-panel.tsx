@@ -12,9 +12,13 @@ import {
   CardDescription,
   CardHeader,
 } from "@/components/ui/card";
-import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import {
+  Field,
+  FieldGroup,
+  FieldLabel,
+  FieldSeparator,
+} from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Separator } from "@/components/ui/separator";
 import { authClient } from "@/lib/auth-client";
 
 export function SignInPanel({ reason }: { reason?: string }) {
@@ -73,82 +77,81 @@ export function SignInPanel({ reason }: { reason?: string }) {
 
   return (
     <div className="flex min-h-svh items-center justify-center bg-background p-4">
-      <Card className="w-full max-w-sm">
-        <CardHeader className="items-center text-center">
-          <Avatar size="lg">
-            <AvatarFallback className="bg-sidebar-primary text-sidebar-primary-foreground">
-              FL
-            </AvatarFallback>
-          </Avatar>
-          <h1 className="text-xl font-semibold tracking-tight">FabLab Admin</h1>
-          <CardDescription>
-            {reason ?? "Sign in with a FabLab staff account to continue."}
-          </CardDescription>
-          <p className="text-xs font-medium text-muted-foreground">
-            Main Lab · Staff
-          </p>
-        </CardHeader>
-        <CardContent>
-          <form onSubmit={signInWithEmail} className="grid gap-4">
-            <FieldGroup>
-              <Field>
-                <FieldLabel htmlFor="admin-email">Email</FieldLabel>
-                <Input
-                  id="admin-email"
-                  type="email"
-                  autoComplete="email"
-                  placeholder="you@fablab.example"
-                  value={email}
-                  onChange={(event) => setEmail(event.target.value)}
-                  required
-                />
-              </Field>
-              <Field>
-                <FieldLabel htmlFor="admin-password">Password</FieldLabel>
-                <Input
-                  id="admin-password"
-                  type="password"
-                  autoComplete="current-password"
-                  placeholder="••••••••"
-                  value={password}
-                  onChange={(event) => setPassword(event.target.value)}
-                  required
-                />
-              </Field>
-            </FieldGroup>
-            {error ? (
-              <p role="alert" className="text-sm text-destructive">
-                {error}
-              </p>
-            ) : null}
-            <Button type="submit" disabled={busy !== null} className="w-full">
-              {busy === "email" ? (
-                <LoaderCircle className="animate-spin" />
-              ) : null}
-              Sign in with email
-            </Button>
-          </form>
-          <div className="my-4 flex items-center gap-3">
-            <Separator className="flex-1" />
-            <span className="text-xs text-muted-foreground">or</span>
-            <Separator className="flex-1" />
-          </div>
-          <Button
-            type="button"
-            variant="outline"
-            className="w-full"
-            disabled={busy !== null}
-            onClick={signInWithGoogle}
-          >
-            {busy === "google" ? (
-              <LoaderCircle className="animate-spin" />
-            ) : (
-              <Globe />
-            )}
-            Continue with Google
-          </Button>
-        </CardContent>
-      </Card>
+      <div className="w-full max-w-sm">
+        <Card>
+          <CardHeader>
+            <Avatar size="lg">
+              <AvatarFallback>FL</AvatarFallback>
+            </Avatar>
+            <h1 className="text-xl font-semibold tracking-tight">
+              FabLab Admin
+            </h1>
+            <CardDescription>
+              {reason ?? "Sign in with a FabLab staff account to continue."}
+            </CardDescription>
+            <p className="text-xs font-medium text-muted-foreground">
+              Main Lab · Staff
+            </p>
+          </CardHeader>
+          <CardContent>
+            <div className="grid gap-4">
+              <form onSubmit={signInWithEmail} className="grid gap-4">
+                <FieldGroup>
+                  <Field>
+                    <FieldLabel htmlFor="admin-email">Email</FieldLabel>
+                    <Input
+                      id="admin-email"
+                      type="email"
+                      autoComplete="email"
+                      placeholder="you@fablab.example"
+                      value={email}
+                      onChange={(event) => setEmail(event.target.value)}
+                      required
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="admin-password">Password</FieldLabel>
+                    <Input
+                      id="admin-password"
+                      type="password"
+                      autoComplete="current-password"
+                      placeholder="••••••••"
+                      value={password}
+                      onChange={(event) => setPassword(event.target.value)}
+                      required
+                    />
+                  </Field>
+                </FieldGroup>
+                {error ? (
+                  <p role="alert" className="text-sm text-destructive">
+                    {error}
+                  </p>
+                ) : null}
+                <Button type="submit" disabled={busy !== null}>
+                  {busy === "email" ? (
+                    <LoaderCircle className="animate-spin" />
+                  ) : null}
+                  Sign in with email
+                </Button>
+              </form>
+              <FieldSeparator>or</FieldSeparator>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={busy !== null}
+                onClick={signInWithGoogle}
+              >
+                {busy === "google" ? (
+                  <LoaderCircle className="animate-spin" />
+                ) : (
+                  <Globe />
+                )}
+                Continue with Google
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
     </div>
   );
 }

@@ -110,10 +110,10 @@ function QuoteTester({ books }: { books: PriceBookRow[] }) {
 
   return (
     <Card>
-      <CardHeader className="pb-2">
+      <CardHeader>
         <h2 className="text-base font-semibold tracking-tight">Quote tester</h2>
       </CardHeader>
-      <CardContent className="grid gap-4">
+      <CardContent>
         <FieldGroup>
           <div className="grid gap-3 sm:grid-cols-2">
             <Field>
@@ -122,7 +122,7 @@ function QuoteTester({ books }: { books: PriceBookRow[] }) {
                 value={selectedBook?._id ?? ""}
                 onValueChange={handleBookChange}
               >
-                <SelectTrigger id="quote-book" className="w-full">
+                <SelectTrigger id="quote-book">
                   <SelectValue placeholder="Pick a price book" />
                 </SelectTrigger>
                 <SelectContent>
@@ -147,7 +147,7 @@ function QuoteTester({ books }: { books: PriceBookRow[] }) {
                   setQuoteArgs(null);
                 }}
               >
-                <SelectTrigger id="quote-item" className="w-full">
+                <SelectTrigger id="quote-item">
                   <SelectValue placeholder="Pick an item" />
                 </SelectTrigger>
                 <SelectContent>
@@ -195,11 +195,7 @@ function QuoteTester({ books }: { books: PriceBookRow[] }) {
             </Field>
           </div>
         </FieldGroup>
-        <Button
-          className="w-full sm:w-fit"
-          onClick={handleQuote}
-          disabled={!selectedBook || !selectedItem}
-        >
+        <Button onClick={handleQuote} disabled={!selectedBook || !selectedItem}>
           Get quote
         </Button>
 
@@ -281,24 +277,19 @@ export function PriceBooksSection() {
   return (
     <div className="grid gap-4">
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <h2 className="text-base font-semibold tracking-tight">
             Price books
           </h2>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent>
           <ul className="divide-y divide-border">
             {books.map((book) => (
               <li key={book._id} className="grid gap-2 px-4 py-3.5 sm:px-5">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium">{book.name}</span>
                   {book.status === "active" ? (
-                    <Badge
-                      variant="outline"
-                      className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
-                    >
-                      Active
-                    </Badge>
+                    <Badge variant="outline">Active</Badge>
                   ) : (
                     <Badge variant="secondary">Archived</Badge>
                   )}

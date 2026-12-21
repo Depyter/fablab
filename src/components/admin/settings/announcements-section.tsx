@@ -116,7 +116,7 @@ export function AnnouncementsSection() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <FieldGroup className="gap-5">
+          <FieldGroup>
             <Skeleton className="h-11 w-full" />
             <Skeleton className="h-11 w-full" />
             <Skeleton className="h-24 w-full" />
@@ -137,7 +137,7 @@ export function AnnouncementsSection() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <FieldGroup className="gap-5">
+          <FieldGroup>
             <ErrorState
               title="Couldn’t load upcoming occurrences"
               message={errorMessage(occurrencesQuery.error)}
@@ -163,18 +163,18 @@ export function AnnouncementsSection() {
         </CardDescription>
       </CardHeader>
       <CardContent>
-        <FieldGroup className="gap-5">
+        <FieldGroup>
           {occurrences.length === 0 ? (
             <p className="text-sm text-muted-foreground">
               No upcoming occurrences to announce to right now.
             </p>
           ) : (
             <>
-              <FieldGroup className="gap-4">
+              <FieldGroup>
                 <Field>
                   <FieldLabel htmlFor="ann-occurrence">Occurrence</FieldLabel>
                   <Select value={occurrenceId} onValueChange={setOccurrenceId}>
-                    <SelectTrigger id="ann-occurrence" className="w-full">
+                    <SelectTrigger id="ann-occurrence">
                       <SelectValue placeholder="Pick an upcoming occurrence" />
                     </SelectTrigger>
                     <SelectContent>
@@ -213,7 +213,7 @@ export function AnnouncementsSection() {
               </FieldGroup>
               <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
                 <AlertDialogTrigger asChild>
-                  <Button className="w-full sm:w-auto" disabled={!canSend}>
+                  <Button disabled={!canSend}>
                     <Megaphone aria-hidden="true" /> Send announcement
                   </Button>
                 </AlertDialogTrigger>

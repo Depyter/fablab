@@ -81,10 +81,7 @@ function ServiceRow({
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-medium">{service.name}</span>
           {book ? (
-            <Badge
-              variant={typeColor.badgeVariant}
-              className={typeColor.badgeClassName}
-            >
+            <Badge variant={typeColor.badgeVariant}>
               {typeColor.label}
               {base ? ` · ${base.kind}` : ""}
             </Badge>
@@ -157,10 +154,10 @@ export function ServicesSection() {
         />
       ) : (
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader>
             <h2 className="text-base font-semibold tracking-tight">Services</h2>
           </CardHeader>
-          <CardContent className="p-0">
+          <CardContent>
             <ul className="divide-y divide-border">
               {(servicesQuery.data ?? []).map((service) => (
                 <ServiceRow

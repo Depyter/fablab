@@ -133,9 +133,7 @@ export function DeliveryIssuesSection({
           <AlertTriangle aria-hidden="true" className="size-4" />
           Delivery issues
         </h2>
-        <Badge variant="destructive" className="font-mono tabular-nums">
-          {total} failing
-        </Badge>
+        <Badge variant="destructive">{total} failing</Badge>
       </div>
       <p className="mt-1.5 text-[13px] leading-snug text-muted-foreground">
         Retries continue automatically up to 5 attempts. Dead-lettered items
@@ -228,14 +226,10 @@ export function FilesAttentionSection({ files }: { files: FilesAttention }) {
           {title}
         </h2>
         {files.flaggedCount > 0 ? (
-          <Badge variant="destructive" className="font-mono tabular-nums">
-            {files.flaggedCount} flagged
-          </Badge>
+          <Badge variant="destructive">{files.flaggedCount} flagged</Badge>
         ) : null}
         {files.pendingCount > 0 ? (
-          <Badge variant="secondary" className="font-mono tabular-nums">
-            {files.pendingCount} pending
-          </Badge>
+          <Badge variant="secondary">{files.pendingCount} pending</Badge>
         ) : null}
       </div>
       <p className="mt-1.5 text-[13px] leading-snug text-muted-foreground">
@@ -291,7 +285,7 @@ export function FilesAttentionSection({ files }: { files: FilesAttention }) {
           })}
         </ul>
       ) : null}
-      <Button variant="outline" asChild className="mt-3.5 w-full bg-card">
+      <Button variant="outline" asChild>
         <Link to="/admin/files">
           {actionLabel}
           <ArrowRight aria-hidden="true" />

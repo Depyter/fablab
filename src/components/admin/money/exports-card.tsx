@@ -80,7 +80,6 @@ export function ExportsCard() {
         <div className="flex flex-wrap gap-2">
           <Button
             variant="outline"
-            className="w-full sm:w-auto"
             disabled={busy !== null}
             onClick={() => void handleExport("bookings")}
           >
@@ -89,7 +88,6 @@ export function ExportsCard() {
           </Button>
           <Button
             variant="outline"
-            className="w-full sm:w-auto"
             disabled={busy !== null}
             onClick={() => void handleExport("payments")}
           >

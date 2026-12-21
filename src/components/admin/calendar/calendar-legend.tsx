@@ -25,11 +25,11 @@ export function CalendarLegend({
   error: Error | null;
 }) {
   return (
-    <Card className="min-w-0">
-      <CardHeader className="pb-3">
+    <Card>
+      <CardHeader>
         <h2 className="text-base font-semibold tracking-tight">Legend</h2>
       </CardHeader>
-      <CardContent className="grid gap-5">
+      <CardContent>
         {isPending ? (
           <div className="grid gap-2">
             <Skeleton className="h-4 w-2/3" />
@@ -66,10 +66,7 @@ export function CalendarLegend({
                           {service.name}
                         </span>
                         <span className="flex shrink-0 items-center gap-1">
-                          <Badge
-                            variant={color.badgeVariant}
-                            className={color.badgeClassName}
-                          >
+                          <Badge variant={color.badgeVariant}>
                             {color.label}
                           </Badge>
                           {service.status === "Unavailable" ? (

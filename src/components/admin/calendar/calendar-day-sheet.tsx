@@ -80,12 +80,7 @@ function DayItemRow({
             />
             <span className="truncate">{item.projectAlias}</span>
           </span>
-          <Badge
-            variant={accent.badgeVariant}
-            className={`shrink-0 ${accent.badgeClassName}`}
-          >
-            Workshop slot
-          </Badge>
+          <Badge variant={accent.badgeVariant}>Workshop slot</Badge>
         </div>
         <span className="text-xs text-muted-foreground tabular-nums">
           {formatTimeRange(item.startTime, item.endTime)}
@@ -109,9 +104,7 @@ function DayItemRow({
           <span className="truncate">{item.projectAlias}</span>
         </span>
         <span className="flex shrink-0 flex-wrap items-center justify-end gap-1">
-          <Badge variant={color.badgeVariant} className={color.badgeClassName}>
-            {color.label}
-          </Badge>
+          <Badge variant={color.badgeVariant}>{color.label}</Badge>
           <Badge variant="secondary">{statusLabel(item.projectStatus)}</Badge>
         </span>
       </div>
@@ -144,34 +137,34 @@ export function CalendarDaySheet({
 }) {
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="flex w-full flex-col sm:max-w-md">
+      <SheetContent side="right">
         <SheetHeader>
-          <SheetTitle className="pr-8 text-lg font-semibold tracking-tight">
-            {day ? formatDayHeading(day) : "Day details"}
-          </SheetTitle>
+          <SheetTitle>{day ? formatDayHeading(day) : "Day details"}</SheetTitle>
           <SheetDescription>
             {items.length === 0
               ? "Nothing scheduled on this day."
               : `${items.length} item${items.length === 1 ? "" : "s"} scheduled.`}
           </SheetDescription>
         </SheetHeader>
-        <ScrollArea className="min-h-0 flex-1 px-4 pt-3 pb-4">
-          {items.length === 0 ? (
-            <p className="text-sm text-muted-foreground">
-              No bookings or sessions on this day.
-            </p>
-          ) : (
-            <ul className="grid gap-2">
-              {items.map((item) => (
-                <DayItemRow
-                  key={item._id}
-                  item={item}
-                  tab={tab}
-                  serviceById={serviceById}
-                />
-              ))}
-            </ul>
-          )}
+        <ScrollArea className="min-h-0 flex-1">
+          <div className="p-4">
+            {items.length === 0 ? (
+              <p className="text-sm text-muted-foreground">
+                No bookings or sessions on this day.
+              </p>
+            ) : (
+              <ul className="grid gap-2">
+                {items.map((item) => (
+                  <DayItemRow
+                    key={item._id}
+                    item={item}
+                    tab={tab}
+                    serviceById={serviceById}
+                  />
+                ))}
+              </ul>
+            )}
+          </div>
         </ScrollArea>
       </SheetContent>
     </Sheet>

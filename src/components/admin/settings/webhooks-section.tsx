@@ -82,36 +82,12 @@ function formatWhen(ts: number): string {
 }
 
 function DeliveryStatusPill({ status }: { status: string }) {
-  if (status === "delivered")
-    return (
-      <Badge
-        variant="outline"
-        className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
-      >
-        Delivered
-      </Badge>
-    );
-  if (status === "failed")
-    return (
-      <Badge
-        variant="outline"
-        className="border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
-      >
-        Failed
-      </Badge>
-    );
+  if (status === "delivered") return <Badge variant="outline">Delivered</Badge>;
+  if (status === "failed") return <Badge variant="outline">Failed</Badge>;
   if (status === "deadLetter") {
     return <Badge variant="destructive">Dead letter</Badge>;
   }
-  if (status === "pending")
-    return (
-      <Badge
-        variant="outline"
-        className="border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
-      >
-        Pending
-      </Badge>
-    );
+  if (status === "pending") return <Badge variant="outline">Pending</Badge>;
   return <Badge variant="secondary">{status}</Badge>;
 }
 
@@ -138,8 +114,8 @@ function DeliveriesList({
           to {endpointLabel}
         </span>
       </h3>
-      <Card size="sm" className="gap-0 py-0">
-        <CardContent className="px-0 py-0">
+      <Card size="sm">
+        <CardContent>
           {deliveriesQuery.isPending ? (
             <div className="grid gap-3 p-4">
               <Skeleton className="h-11 w-full" />
@@ -338,7 +314,6 @@ export function WebhooksSection() {
             {canManage ? (
               <Button
                 size="sm"
-                className="shrink-0"
                 onClick={() => {
                   resetCreateForm();
                   setCreateOpen(true);
@@ -400,11 +375,7 @@ export function WebhooksSection() {
                       </div>
                       <div className="flex max-w-full flex-wrap items-center gap-1.5">
                         {endpoint.events.map((event) => (
-                          <Badge
-                            key={event}
-                            variant="outline"
-                            className="font-mono text-xs"
-                          >
+                          <Badge key={event} variant="outline">
                             {event}
                           </Badge>
                         ))}
@@ -486,7 +457,7 @@ export function WebhooksSection() {
           if (!open) resetCreateForm();
         }}
       >
-        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+        <DialogContent>
           <DialogHeader>
             <DialogTitle>New webhook endpoint</DialogTitle>
             <DialogDescription>
@@ -495,7 +466,7 @@ export function WebhooksSection() {
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleCreate} className="grid gap-4">
-            <FieldGroup className="gap-4">
+            <FieldGroup>
               <Field>
                 <FieldLabel htmlFor="wh-url">URL</FieldLabel>
                 <Input
@@ -587,7 +558,6 @@ export function WebhooksSection() {
             readOnly
             value={secretState ?? ""}
             rows={3}
-            className="font-mono text-xs break-all"
             aria-label="Webhook signing secret"
             onFocus={(event) => event.currentTarget.select()}
           />
@@ -653,7 +623,7 @@ export function WebhooksSection() {
               Cancel
             </AlertDialogCancel>
             <AlertDialogAction
-              className="border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
+              variant="destructive"
               disabled={busyId !== null || deleteTarget === null}
               onClick={() => void handleDelete()}
             >

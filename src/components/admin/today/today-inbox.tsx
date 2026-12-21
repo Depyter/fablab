@@ -263,32 +263,20 @@ export function TodayInbox() {
   const waitingCount =
     counts.bookings + counts.payments + counts.approvals + counts.holds;
 
-  const oldestCandidates = [
-    ...data.decisions.map((row) => row.waitingSince),
-    ...data.pendingApprovals.map((row) => row.createdAt),
-  ];
-  const oldestSince =
-    oldestCandidates.length > 0 ? Math.min(...oldestCandidates) : null;
-  const oldestLabel =
-    oldestSince === null
-      ? null
-      : `oldest ${waitingLabel(oldestSince, now).replace(/^Waiting /, "")}`;
-  const nextExpiry = data.expiringIntents[0]?.expiresAt ?? null;
-
   const groups: Array<{
     key: Exclude<FilterKey, "all">;
-    label: string;
+    singular: string;
+    plural: string;
     chip: string;
-    hint: string;
     zeroCopy: string;
     count: number;
     rows: React.ReactNode[];
   }> = [
     {
       key: "bookings",
-      label: "Bookings to review",
+      singular: "booking to review",
+      plural: "bookings to review",
       chip: "Bookings",
-      hint: "Oldest first",
       zeroCopy: "No bookings are waiting for a decision.",
       count: counts.bookings,
       rows: data.decisions.map((row) => (
@@ -333,9 +321,9 @@ export function TodayInbox() {
     },
     {
       key: "payments",
-      label: "Payments to confirm",
+      singular: "payment to confirm",
+      plural: "payments to confirm",
       chip: "Payments",
-      hint: "Newest first",
       zeroCopy: "No payments are waiting to be confirmed.",
       count: counts.payments,
       rows: data.moneyToVerify.map((row) => (
@@ -363,11 +351,7 @@ export function TodayInbox() {
           </div>
           <div className="w-full shrink-0 sm:w-auto">
             {row.bookingStatus === "claimed" ? (
-              <Button
-                variant="outline"
-                asChild
-                className="w-full bg-card sm:w-auto"
-              >
+              <Button variant="outline" asChild>
                 <Link
                   to="/admin/bookings/$bookingId"
                   params={{ bookingId: row.bookingId }}
@@ -381,7 +365,6 @@ export function TodayInbox() {
                 onClick={() => {
                   void handleConfirmPayment(row.paymentId);
                 }}
-                className="h-11 w-full sm:h-10 sm:w-auto"
               >
                 {busyId === row.paymentId ? (
                   <LoaderCircle aria-hidden="true" className="animate-spin" />
@@ -395,9 +378,9 @@ export function TodayInbox() {
     },
     {
       key: "approvals",
-      label: "Registrations to approve",
+      singular: "registration to approve",
+      plural: "registrations to approve",
       chip: "Approvals",
-      hint: "Oldest first",
       zeroCopy: "No registrations are waiting for approval.",
       count: counts.approvals,
       rows: data.pendingApprovals.map((row) => {
@@ -429,7 +412,6 @@ export function TodayInbox() {
                   onClick={() => {
                     void handleApproveRegistration(row.registrationId);
                   }}
-                  className="h-11 w-full sm:h-10 sm:w-auto"
                 >
                   {busyId === row.registrationId ? (
                     <LoaderCircle aria-hidden="true" className="animate-spin" />
@@ -444,9 +426,9 @@ export function TodayInbox() {
     },
     {
       key: "holds",
-      label: "Holds expiring soon",
+      singular: "hold expiring soon",
+      plural: "holds expiring soon",
       chip: "Holds",
-      hint: "Soonest first",
       zeroCopy: "No payment holds are expiring soon.",
       count: counts.holds,
       rows: data.expiringIntents.map((row) => (
@@ -512,6 +494,15 @@ export function TodayInbox() {
     filter === "all"
       ? groups.filter((group) => group.count > 0)
       : groups.filter((group) => group.key === filter);
+  const activeGroup =
+    filter === "all"
+      ? visibleGroups.length === 1
+        ? visibleGroups[0]
+        : null
+      : (groups.find((group) => group.key === filter) ?? null);
+  const queueTitle = activeGroup
+    ? `${activeGroup.count} ${activeGroup.count === 1 ? activeGroup.singular : activeGroup.plural}`
+    : `${waitingCount} ${waitingCount === 1 ? "item" : "items"} waiting`;
 
   const queueBody =
     waitingCount === 0 ? null : (
@@ -527,23 +518,9 @@ export function TodayInbox() {
           ) : (
             <section
               key={group.key}
-              aria-labelledby={`group-${group.key}`}
+              aria-label={`${group.count} ${group.count === 1 ? group.singular : group.plural}`}
               className="border-t border-border first:border-t-0"
             >
-              <div className="flex items-center gap-2 px-4 pt-3 pb-2 sm:px-5">
-                <h3
-                  id={`group-${group.key}`}
-                  className="text-[13px] font-semibold tracking-[0.005em]"
-                >
-                  {group.label}
-                </h3>
-                <span className="rounded-full bg-muted px-1.5 py-0.5 font-mono text-xs leading-snug font-medium text-muted-foreground tabular-nums">
-                  {group.count}
-                </span>
-                <span className="ml-auto text-xs whitespace-nowrap text-muted-foreground">
-                  {group.hint}
-                </span>
-              </div>
               <div className="divide-y divide-border">{group.rows}</div>
             </section>
           ),
@@ -571,18 +548,10 @@ export function TodayInbox() {
                 icon={<Check />}
                 action={
                   <>
-                    <Button
-                      variant="outline"
-                      asChild
-                      className="h-11 bg-card sm:h-10"
-                    >
+                    <Button variant="outline" asChild>
                       <Link to="/admin/calendar">Open calendar</Link>
                     </Button>
-                    <Button
-                      variant="outline"
-                      asChild
-                      className="h-11 bg-card sm:h-10"
-                    >
+                    <Button variant="outline" asChild>
                       <Link to="/admin/bookings">Browse bookings</Link>
                     </Button>
                   </>
@@ -593,41 +562,14 @@ export function TodayInbox() {
         ) : (
           <section aria-labelledby="queue-heading" className="min-w-0">
             <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
-              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border px-4 pt-4 pb-3.5 sm:gap-x-5 sm:px-5 sm:pt-[1.125rem] sm:pb-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 pt-4 pb-3.5 sm:gap-x-5 sm:px-5 sm:pt-[1.125rem] sm:pb-4">
                 <div className="min-w-0">
                   <h2
                     id="queue-heading"
                     className="text-base leading-snug font-semibold tracking-[-0.012em]"
                   >
-                    Waiting on you
+                    {queueTitle}
                   </h2>
-                  <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[13px] leading-snug text-muted-foreground">
-                    <span className="tabular-nums">{waitingCount} waiting</span>
-                    {oldestLabel ? (
-                      <>
-                        <span
-                          aria-hidden="true"
-                          className="text-muted-foreground"
-                        >
-                          ·
-                        </span>
-                        <span>{oldestLabel}</span>
-                      </>
-                    ) : null}
-                    {nextExpiry !== null ? (
-                      <>
-                        <span
-                          aria-hidden="true"
-                          className="text-muted-foreground"
-                        >
-                          ·
-                        </span>
-                        <span className="font-semibold text-amber-700 dark:text-amber-300 tabular-nums">
-                          {expiresLabel(nextExpiry, now)}
-                        </span>
-                      </>
-                    ) : null}
-                  </p>
                 </div>
                 <fieldset className="m-0 flex min-w-0 flex-wrap gap-1.5 border-0 p-0">
                   <legend className="sr-only">Filter queue</legend>

@@ -296,12 +296,10 @@ function AdminLayout() {
         Skip to content
       </a>
       <Sidebar collapsible="icon">
-        <SidebarHeader className="px-3 pt-3 pb-1">
+        <SidebarHeader>
           <div className="flex items-center gap-2 group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:gap-2">
-            <Avatar size="sm" className="shrink-0">
-              <AvatarFallback className="bg-primary text-xs font-semibold tracking-wide text-primary-foreground">
-                FL
-              </AvatarFallback>
+            <Avatar size="sm">
+              <AvatarFallback>FL</AvatarFallback>
             </Avatar>
             <div className="grid min-w-0 flex-1 leading-tight group-data-[collapsible=icon]:hidden">
               <span className="truncate text-[15px] font-medium tracking-tight">
@@ -311,29 +309,24 @@ function AdminLayout() {
                 MAIN LAB · STAFF
               </span>
             </div>
-            <SidebarTrigger
-              aria-label="Collapse or expand sidebar"
-              className="shrink-0 text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
-            />
+            <SidebarTrigger aria-label="Collapse or expand sidebar" />
           </div>
         </SidebarHeader>
-        <SidebarContent className="px-1 pt-1">
-          <SidebarGroup className="p-1">
+        <SidebarContent>
+          <SidebarGroup>
             <SidebarGroupLabel>Admin</SidebarGroupLabel>
             <SidebarGroupContent>
               <AdminNav todayBadge={todayBadge} />
             </SidebarGroupContent>
           </SidebarGroup>
         </SidebarContent>
-        <SidebarFooter className="px-3 pb-3">
+        <SidebarFooter>
           <div className="flex items-center gap-2.5 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
-            <Avatar size="sm" className="shrink-0">
+            <Avatar size="sm">
               {profile.profilePicUrl ? (
                 <AvatarImage src={profile.profilePicUrl} alt={profile.name} />
               ) : null}
-              <AvatarFallback className="bg-primary text-xs font-semibold text-primary-foreground">
-                {initialsOf(profile.name)}
-              </AvatarFallback>
+              <AvatarFallback>{initialsOf(profile.name)}</AvatarFallback>
             </Avatar>
             <div className="grid min-w-0 flex-1 leading-tight group-data-[collapsible=icon]:hidden">
               <span className="truncate text-sm font-medium">
@@ -349,7 +342,6 @@ function AdminLayout() {
               size="icon-sm"
               aria-label="Sign out"
               title="Sign out"
-              className="shrink-0 rounded-full text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-sidebar-ring focus-visible:ring-offset-sidebar group-data-[collapsible=icon]:hidden"
               onClick={() => {
                 void handleSignOut();
               }}
@@ -362,11 +354,7 @@ function AdminLayout() {
       </Sidebar>
       <SidebarInset id="main-content" tabIndex={-1} className="min-w-0">
         <header className="sticky top-0 z-20 flex h-14 items-center gap-1 border-b border-border bg-background/95 px-2 backdrop-blur md:hidden">
-          <SidebarTrigger
-            size="icon"
-            className="size-11 rounded-full text-foreground hover:bg-muted"
-            aria-label="Open navigation"
-          />
+          <SidebarTrigger size="icon" aria-label="Open navigation" />
           <span className="ml-1 text-[15px] font-semibold tracking-tight">
             FabLab
           </span>
@@ -376,11 +364,11 @@ function AdminLayout() {
           <span className="min-w-0 truncate text-sm text-muted-foreground">
             {navLabelForPath(currentPathname)}
           </span>
-          <Avatar size="sm" className="mr-1 ml-auto shrink-0">
-            <AvatarFallback className="bg-primary text-xs font-semibold text-primary-foreground">
-              {initialsOf(profile.name)}
-            </AvatarFallback>
-          </Avatar>
+          <div className="ml-auto">
+            <Avatar size="sm">
+              <AvatarFallback>{initialsOf(profile.name)}</AvatarFallback>
+            </Avatar>
+          </div>
         </header>
         <div className="mx-auto w-full max-w-6xl px-4 py-5 sm:px-6 sm:py-6">
           <Outlet />

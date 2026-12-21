@@ -84,7 +84,7 @@ export function OrganizationSettings() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <FieldGroup className="gap-5">
+          <FieldGroup>
             <Skeleton className="h-11 w-full" />
             <Skeleton className="h-11 w-full" />
             <Skeleton className="h-24 w-full" />
@@ -105,7 +105,7 @@ export function OrganizationSettings() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <FieldGroup className="gap-5">
+          <FieldGroup>
             <ErrorState
               title="Couldn’t load organization settings"
               message={
@@ -154,21 +154,16 @@ export function OrganizationSettings() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <FieldGroup className="gap-5">
+          <FieldGroup>
             <div className="flex flex-wrap items-center gap-2">
               <Badge variant="secondary">Slug · {org.slug}</Badge>
               <Badge
                 variant={org.status === "active" ? "outline" : "secondary"}
-                className={
-                  org.status === "active"
-                    ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
-                    : undefined
-                }
               >
                 {org.status === "active" ? "Active" : "Archived"}
               </Badge>
             </div>
-            <FieldGroup className="gap-4 sm:grid sm:grid-cols-2">
+            <FieldGroup>
               <Field>
                 <FieldLabel htmlFor="org-name">Name</FieldLabel>
                 <Input
@@ -249,7 +244,6 @@ export function OrganizationSettings() {
             <div>
               <Button
                 type="submit"
-                className="w-full sm:w-auto"
                 disabled={busy || !canManage || name.trim() === ""}
               >
                 {busy ? "Saving…" : "Save organization"}

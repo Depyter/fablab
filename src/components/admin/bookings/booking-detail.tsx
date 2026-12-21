@@ -256,7 +256,7 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
             System (outbox) events for this booking, newest first.
           </CardDescription>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent>
           {eventsQuery.isPending ? (
             <div className="grid gap-3 px-5 py-4">
               <Skeleton className="h-4 w-48" />
@@ -285,12 +285,7 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
                   {event.consumedAt === 0 && event.attempts >= 5 ? (
                     <Badge variant="default">Dead-lettered</Badge>
                   ) : event.consumedAt === 0 ? (
-                    <Badge
-                      variant="outline"
-                      className="border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
-                    >
-                      Waiting to run
-                    </Badge>
+                    <Badge variant="outline">Waiting to run</Badge>
                   ) : null}
                   {event.lastError ? (
                     <span className="w-full text-sm break-words text-destructive">

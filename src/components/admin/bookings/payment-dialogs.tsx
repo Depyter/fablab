@@ -89,7 +89,7 @@ export function RecordPaymentDialog({
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>{trigger}</DialogTrigger>
-      <DialogContent className="rounded-2xl">
+      <DialogContent>
         <form onSubmit={handleSubmit} className="grid gap-4">
           <DialogHeader>
             <DialogTitle>Record payment</DialogTitle>
@@ -115,7 +115,7 @@ export function RecordPaymentDialog({
                 value={mode}
                 onValueChange={(value) => setMode(value as RecordMode)}
               >
-                <SelectTrigger id="record-mode" className="w-full">
+                <SelectTrigger id="record-mode">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -229,7 +229,7 @@ export function MarkPaidDialog({
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>{trigger}</DialogTrigger>
-      <DialogContent className="rounded-2xl">
+      <DialogContent>
         <form onSubmit={handleSubmit} className="grid gap-4">
           <DialogHeader>
             <DialogTitle>Mark paid</DialogTitle>
@@ -258,7 +258,7 @@ export function MarkPaidDialog({
                   setPaymentMode(value as LegacyPaymentMode)
                 }
               >
-                <SelectTrigger id="markpaid-mode" className="w-full">
+                <SelectTrigger id="markpaid-mode">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>

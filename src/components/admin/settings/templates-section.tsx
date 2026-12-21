@@ -211,7 +211,7 @@ export function TemplatesSection() {
             </CardDescription>
           </div>
           {canManage ? (
-            <Button size="sm" className="shrink-0" onClick={openCreate}>
+            <Button size="sm" onClick={openCreate}>
               <Plus aria-hidden="true" /> New template
             </Button>
           ) : null}
@@ -254,12 +254,7 @@ export function TemplatesSection() {
                 </div>
                 <Badge variant="outline">{template.channel}</Badge>
                 {template.status === "active" ? (
-                  <Badge
-                    variant="outline"
-                    className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
-                  >
-                    Active
-                  </Badge>
+                  <Badge variant="outline">Active</Badge>
                 ) : (
                   <Badge variant="secondary">Archived</Badge>
                 )}
@@ -291,7 +286,7 @@ export function TemplatesSection() {
       </CardContent>
 
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+        <DialogContent>
           <DialogHeader>
             <DialogTitle>
               {editing ? "Edit template" : "New template"}
@@ -302,7 +297,7 @@ export function TemplatesSection() {
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleSave} className="grid gap-4">
-            <FieldGroup className="gap-4 sm:grid sm:grid-cols-2">
+            <FieldGroup>
               <Field>
                 <FieldLabel htmlFor="tpl-key">Event key</FieldLabel>
                 <Select
@@ -310,7 +305,7 @@ export function TemplatesSection() {
                   onValueChange={setKey}
                   disabled={editing !== null}
                 >
-                  <SelectTrigger id="tpl-key" className="w-full">
+                  <SelectTrigger id="tpl-key">
                     <SelectValue placeholder="Pick an event" />
                   </SelectTrigger>
                   <SelectContent>
@@ -331,7 +326,7 @@ export function TemplatesSection() {
                   }
                   disabled={editing !== null}
                 >
-                  <SelectTrigger id="tpl-channel" className="w-full">
+                  <SelectTrigger id="tpl-channel">
                     <SelectValue placeholder="Pick a channel" />
                   </SelectTrigger>
                   <SelectContent>
@@ -404,7 +399,7 @@ export function TemplatesSection() {
           <AlertDialogFooter>
             <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              className="border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
+              variant="destructive"
               disabled={busy || archiveTarget === null}
               onClick={() => void handleArchive()}
             >

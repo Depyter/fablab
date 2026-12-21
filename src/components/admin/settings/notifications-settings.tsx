@@ -91,7 +91,7 @@ export function NotificationSettingsForm() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <FieldGroup className="gap-5">
+          <FieldGroup>
             <Skeleton className="h-11 w-full" />
             <Skeleton className="h-11 w-full" />
           </FieldGroup>
@@ -111,7 +111,7 @@ export function NotificationSettingsForm() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <FieldGroup className="gap-5">
+          <FieldGroup>
             <ErrorState
               title="Couldn’t load notification settings"
               message={
@@ -171,7 +171,7 @@ export function NotificationSettingsForm() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <FieldGroup className="gap-5">
+          <FieldGroup>
             <label
               htmlFor="quiet-enabled"
               className="flex min-h-11 cursor-pointer items-start gap-3"
@@ -192,7 +192,7 @@ export function NotificationSettingsForm() {
                 </span>
               </span>
             </label>
-            <FieldGroup className="gap-4 sm:grid sm:grid-cols-2">
+            <FieldGroup>
               <Field>
                 <FieldLabel htmlFor="quiet-start">Quiet hours start</FieldLabel>
                 <Input
@@ -236,11 +236,7 @@ export function NotificationSettingsForm() {
               </p>
             ) : null}
             <div>
-              <Button
-                type="submit"
-                className="w-full sm:w-auto"
-                disabled={busy || !canManage}
-              >
+              <Button type="submit" disabled={busy || !canManage}>
                 {busy ? "Saving…" : "Save notification settings"}
               </Button>
             </div>
@@ -284,7 +280,7 @@ export function MyNotificationPreferences() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <FieldGroup className="gap-5">
+          <FieldGroup>
             <Skeleton className="h-11 w-full" />
             <Skeleton className="h-11 w-full" />
           </FieldGroup>
@@ -304,7 +300,7 @@ export function MyNotificationPreferences() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <FieldGroup className="gap-5">
+          <FieldGroup>
             <ErrorState
               title="Couldn’t load preferences"
               message={
@@ -347,7 +343,7 @@ export function MyNotificationPreferences() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <FieldGroup className="gap-5">
+          <FieldGroup>
             <div className="grid gap-4">
               <label
                 htmlFor="pref-reminders"
@@ -395,12 +391,7 @@ export function MyNotificationPreferences() {
               </label>
             </div>
             <div>
-              <Button
-                type="submit"
-                variant="outline"
-                className="w-full sm:w-auto"
-                disabled={busy}
-              >
+              <Button type="submit" variant="outline" disabled={busy}>
                 {busy ? "Saving…" : "Save my preferences"}
               </Button>
             </div>

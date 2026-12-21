@@ -261,7 +261,7 @@ export function BookingActions({
   if (profileQuery.isPending) {
     return (
       <Card>
-        <CardContent className="grid gap-3 px-5 py-4">
+        <CardContent>
           <Skeleton className="h-4 w-32" />
           <Skeleton className="h-9 w-64 rounded-full" />
         </CardContent>
@@ -272,7 +272,7 @@ export function BookingActions({
   if (!canStaffAct) {
     return (
       <Card>
-        <CardContent className="px-5 py-4">
+        <CardContent>
           <p className="text-sm text-muted-foreground">
             {isParticipant
               ? "This is your booking — FabLab staff handle approvals and payments here. We'll notify you when anything changes."
@@ -364,7 +364,7 @@ export function BookingActions({
       <CardHeader>
         <h2 className="text-base font-semibold tracking-tight">Actions</h2>
       </CardHeader>
-      <CardContent className="grid gap-4">
+      <CardContent>
         {actions.length > 0 ? (
           <div className="flex flex-wrap gap-2">
             {actions.map((action) => {
@@ -388,7 +388,7 @@ export function BookingActions({
                 return (
                   <AlertDialog key={`${action.to}-${action.label}`}>
                     <AlertDialogTrigger asChild>{button}</AlertDialogTrigger>
-                    <AlertDialogContent className="rounded-2xl">
+                    <AlertDialogContent>
                       <AlertDialogHeader>
                         <AlertDialogTitle>
                           {action.confirm.title}
@@ -400,11 +400,7 @@ export function BookingActions({
                       <AlertDialogFooter>
                         <AlertDialogCancel>Keep booking</AlertDialogCancel>
                         <AlertDialogAction
-                          className={
-                            action.variant === "destructive"
-                              ? "border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
-                              : undefined
-                          }
+                          variant={action.variant}
                           onClick={() => {
                             void runTransition(action);
                           }}
@@ -459,7 +455,7 @@ export function BookingActions({
                 }}
                 disabled={busy !== null || staffQuery.isPending}
               >
-                <SelectTrigger id="assign-maker" className="w-full">
+                <SelectTrigger id="assign-maker">
                   <SelectValue
                     placeholder={
                       staffQuery.isPending

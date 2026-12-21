@@ -251,7 +251,7 @@ function CreateOccurrenceDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent>
         <DialogHeader>
           <DialogTitle>New occurrence</DialogTitle>
           <DialogDescription>
@@ -264,7 +264,7 @@ function CreateOccurrenceDialog({
             <Field>
               <FieldLabel htmlFor="occurrence-type">Service</FieldLabel>
               <Select value={eventTypeId} onValueChange={handleEventTypeChange}>
-                <SelectTrigger id="occurrence-type" className="w-full">
+                <SelectTrigger id="occurrence-type">
                   <SelectValue placeholder="Pick a service" />
                 </SelectTrigger>
                 <SelectContent>
@@ -356,7 +356,7 @@ function CancelOccurrenceButton({ occurrence }: { occurrence: OccurrenceRow }) {
   return (
     <AlertDialog>
       <AlertDialogTrigger asChild>
-        <Button variant="ghost" size="sm" className="text-destructive">
+        <Button variant="destructive" size="sm">
           Cancel
         </Button>
       </AlertDialogTrigger>
@@ -372,7 +372,7 @@ function CancelOccurrenceButton({ occurrence }: { occurrence: OccurrenceRow }) {
         <AlertDialogFooter>
           <AlertDialogCancel>Keep it</AlertDialogCancel>
           <AlertDialogAction
-            className="border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
+            variant="destructive"
             disabled={pending}
             onClick={() => void handleCancel()}
           >
@@ -448,7 +448,7 @@ export function OccurrencesSection() {
           const first = occurrences[0];
           return (
             <Card key={eventTypeId}>
-              <CardHeader className="pb-2">
+              <CardHeader>
                 <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight">
                   <span
                     aria-hidden
@@ -458,7 +458,7 @@ export function OccurrencesSection() {
                   {first?.eventTypeName ?? "Unknown event"}
                 </h2>
               </CardHeader>
-              <CardContent className="p-0">
+              <CardContent>
                 <ul className="divide-y divide-border">
                   {occurrences.map((occurrence) => (
                     <li

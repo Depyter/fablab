@@ -103,12 +103,7 @@ export function ErrorState({
       <p className="text-destructive">{message}</p>
       {onRetry ? (
         <div>
-          <Button
-            variant="outline"
-            size="sm"
-            className="mt-1 bg-card"
-            onClick={onRetry}
-          >
+          <Button variant="outline" size="sm" onClick={onRetry}>
             Try again
           </Button>
         </div>

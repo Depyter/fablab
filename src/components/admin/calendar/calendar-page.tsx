@@ -178,7 +178,7 @@ export function AdminCalendarPage() {
 
       <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">
         <Card>
-          <CardContent className="flex justify-center p-1.5 sm:p-3">
+          <CardContent>
             {bookingsQuery.isPending ? (
               <div className="grid w-full gap-3 p-3">
                 <Skeleton className="h-10 w-1/2" />
@@ -195,7 +195,6 @@ export function AdminCalendarPage() {
                   if (date) setSheetOpen(true);
                 }}
                 components={{ DayButton: DayButtonWithDots }}
-                className="w-full [&_[data-slot=calendar]]:w-full"
               />
             )}
           </CardContent>

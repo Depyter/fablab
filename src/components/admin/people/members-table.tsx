@@ -78,12 +78,7 @@ function RolePill({ role }: { role: MemberRole }) {
 
 function StatusPill({ status }: { status: Member["status"] }) {
   return status === "active" ? (
-    <Badge
-      variant="outline"
-      className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
-    >
-      Active
-    </Badge>
+    <Badge variant="outline">Active</Badge>
   ) : (
     <Badge variant="destructive">Suspended</Badge>
   );
@@ -394,7 +389,7 @@ export function MembersTable() {
               value={roleValue}
               onValueChange={(value) => setRoleValue(value as MemberRole)}
             >
-              <SelectTrigger id="member-role-select" className="w-full">
+              <SelectTrigger id="member-role-select">
                 <SelectValue placeholder="Pick a role" />
               </SelectTrigger>
               <SelectContent>
@@ -452,10 +447,8 @@ export function MembersTable() {
               Cancel
             </AlertDialogCancel>
             <AlertDialogAction
-              className={
-                suspendTarget?.status === "active"
-                  ? "border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
-                  : undefined
+              variant={
+                suspendTarget?.status === "active" ? "destructive" : "default"
               }
               disabled={busyId !== null || suspendTarget === null}
               onClick={() => {
@@ -488,7 +481,7 @@ export function MembersTable() {
               Cancel
             </AlertDialogCancel>
             <AlertDialogAction
-              className="border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
+              variant="destructive"
               disabled={busyId !== null || removeTarget === null}
               onClick={() => {
                 if (removeTarget) void handleRemove(removeTarget);

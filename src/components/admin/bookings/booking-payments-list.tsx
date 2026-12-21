@@ -74,7 +74,7 @@ export function BookingPaymentsList({
       <CardHeader>
         <h2 className="text-base font-semibold tracking-tight">Payments</h2>
       </CardHeader>
-      <CardContent className="p-0">
+      <CardContent>
         {payments.length === 0 ? (
           <p className="px-5 py-6 text-sm text-muted-foreground">
             No payments recorded yet.
@@ -140,7 +140,6 @@ export function BookingPaymentsList({
                 payment.kind === "payment" ? (
                   <Button
                     disabled={busyId === payment._id}
-                    className="w-full sm:w-auto"
                     onClick={() => {
                       void handleConfirm(payment._id);
                     }}

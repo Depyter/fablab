@@ -18,7 +18,7 @@ const ROW_KEYS = ["r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"];
 export function LoadingRows({ rows = 4 }: { rows?: number }) {
   return (
     <Card>
-      <CardContent className="grid gap-4 pt-4">
+      <CardContent>
         {ROW_KEYS.slice(0, rows).map((key) => (
           <div key={key} className="flex items-center gap-3">
             <Skeleton className="size-9 shrink-0 rounded-full" />

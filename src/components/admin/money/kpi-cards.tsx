@@ -44,7 +44,7 @@ function KpiCard({
       <CardHeader>
         <p className="text-xs font-medium text-muted-foreground">{label}</p>
       </CardHeader>
-      <CardContent className="grid gap-1">
+      <CardContent>
         <p className="text-2xl font-semibold tracking-tight tabular-nums">
           {value}
         </p>
@@ -120,12 +120,7 @@ export function KpiCards() {
               Breakdown
             </h2>
             {summary.truncated ? (
-              <Badge
-                variant="outline"
-                className="border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
-              >
-                Partial totals
-              </Badge>
+              <Badge variant="outline">Partial totals</Badge>
             ) : null}
           </div>
           <CardDescription>
@@ -137,7 +132,7 @@ export function KpiCards() {
               : ""}
           </CardDescription>
         </CardHeader>
-        <CardContent className="grid gap-4">
+        <CardContent>
           <div className="grid gap-2">
             <h3 className="text-xs font-medium text-muted-foreground">
               Bookings by status

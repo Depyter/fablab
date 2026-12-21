@@ -79,7 +79,7 @@ export function InviteForm() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <FieldGroup className="gap-5">
+          <FieldGroup>
             <p className="text-sm text-muted-foreground">
               Only owners and admins can invite members.
             </p>
@@ -103,9 +103,9 @@ export function InviteForm() {
         </CardDescription>
       </CardHeader>
       <CardContent>
-        <FieldGroup className="gap-5">
+        <FieldGroup>
           <form onSubmit={handleSubmit} className="grid gap-4">
-            <FieldGroup className="gap-4 sm:grid sm:grid-cols-[1fr_12rem_auto] sm:items-end">
+            <FieldGroup>
               <Field>
                 <FieldLabel htmlFor="invite-email">Email address</FieldLabel>
                 <Input
@@ -123,7 +123,7 @@ export function InviteForm() {
                   value={role}
                   onValueChange={(value) => setRole(value as InviteRole)}
                 >
-                  <SelectTrigger id="invite-role" className="w-full">
+                  <SelectTrigger id="invite-role">
                     <SelectValue placeholder="Pick a role" />
                   </SelectTrigger>
                   <SelectContent>
@@ -133,11 +133,7 @@ export function InviteForm() {
                   </SelectContent>
                 </Select>
               </Field>
-              <Button
-                type="submit"
-                className="w-full sm:w-auto"
-                disabled={busy || email.trim() === ""}
-              >
+              <Button type="submit" disabled={busy || email.trim() === ""}>
                 {busy ? "Sending…" : "Send invitation"}
               </Button>
             </FieldGroup>

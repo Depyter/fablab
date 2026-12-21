@@ -96,7 +96,7 @@ export function CreateResourceDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent>
         <DialogHeader>
           <DialogTitle>New resource</DialogTitle>
           <DialogDescription>
@@ -160,7 +160,7 @@ export function CreateResourceDialog({
                   value={status}
                   onValueChange={(value) => setStatus(value as ResourceStatus)}
                 >
-                  <SelectTrigger id="resource-status" className="w-full">
+                  <SelectTrigger id="resource-status">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -280,7 +280,7 @@ export function CreateMaterialDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent>
         <DialogHeader>
           <DialogTitle>New material</DialogTitle>
           <DialogDescription>
@@ -446,7 +446,7 @@ export function AdjustStockDialog({
         if (!open) onOpenChange(false);
       }}
     >
-      <DialogContent className="sm:max-w-md">
+      <DialogContent>
         <DialogHeader>
           <DialogTitle>Adjust stock</DialogTitle>
           <DialogDescription>
@@ -478,7 +478,7 @@ export function AdjustStockDialog({
                 value={reason}
                 onValueChange={(value) => setReason(value as StockReason)}
               >
-                <SelectTrigger id="stock-reason" className="w-full">
+                <SelectTrigger id="stock-reason">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
