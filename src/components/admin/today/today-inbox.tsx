@@ -27,6 +27,7 @@ import { DeliveryIssuesSection } from "@/components/admin/today/today-sections";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { bookingTypeColor } from "@/lib/type-colors";
 import { cn } from "@/lib/utils";
 
 type FilterKey = "all" | "bookings" | "payments" | "approvals" | "holds";
@@ -731,6 +732,7 @@ export function TodayInbox() {
                   ) : null}
                   {scheduleLanes.map(({ row, lane }) => {
                     const nextStep = scheduleNextStep(row);
+                    const typeColor = bookingTypeColor(row.kind);
                     // Reduce detail as lanes multiply: many lanes shows
                     // title only, two lanes adds time + next step, a
                     // single lane also shows the participant.
@@ -759,7 +761,11 @@ export function TodayInbox() {
                           aria-haspopup="dialog"
                           aria-label={`${row.title}, ${formatScheduleTime(row.startsAt)} to ${formatScheduleTime(row.endsAt)}, with ${row.participantName}. Next: ${nextStep.label}`}
                           onClick={() => setPeekBookingId(row.bookingId)}
-                          className="flex h-full w-full flex-col items-start gap-0.5 overflow-hidden rounded-lg border border-border bg-background p-1.5 text-left transition-colors hover:bg-muted/50"
+                          style={{
+                            backgroundColor: typeColor.hex,
+                            color: typeColor.textHex,
+                          }}
+                          className="flex h-full w-full flex-col items-start gap-0.5 overflow-hidden rounded-lg border border-border p-1.5 text-left transition-colors hover:brightness-95"
                         >
                           <span
                             className={cn(
@@ -770,7 +776,7 @@ export function TodayInbox() {
                             {row.title}
                           </span>
                           {showMeta ? (
-                            <span className="line-clamp-1 w-full text-xs text-muted-foreground tabular-nums">
+                            <span className="line-clamp-1 w-full text-xs opacity-70 tabular-nums">
                               {formatScheduleRange(row.startsAt, row.endsAt)}
                               {showParticipant
                                 ? ` · ${row.participantName}`

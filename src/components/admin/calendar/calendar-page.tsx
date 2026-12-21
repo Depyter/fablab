@@ -9,6 +9,13 @@ import { ErrorState } from "@/components/admin/shared/states";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
   Sheet,
   SheetContent,
   SheetDescription,
@@ -32,6 +39,7 @@ import {
 } from "./calendar-utils";
 
 type CalendarTab = "services" | "resources";
+type CalendarView = "week" | "day";
 
 type PlacedItem = {
   item: CalendarItemLike;
@@ -134,20 +142,29 @@ export function AdminCalendarPage() {
     React.useState<Id<"bookings"> | null>(null);
   const [slotItem, setSlotItem] = React.useState<CalendarItemLike | null>(null);
   const [tab, setTab] = React.useState<CalendarTab>("services");
+  const [view, setView] = React.useState<CalendarView>("week");
 
-  const { startTime, endTime } = React.useMemo(
-    () => weekRange(anchor),
-    [anchor],
-  );
+  const { startTime, endTime } = React.useMemo(() => {
+    if (view === "day") {
+      const bounds = dayBounds(anchor);
+      return { startTime: bounds.start, endTime: bounds.end };
+    }
+    return weekRange(anchor);
+  }, [anchor, view]);
 
   const weekDays = React.useMemo(() => {
+    if (view === "day") {
+      return [
+        new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate()),
+      ];
+    }
     const weekStart = new Date(startTime);
     return Array.from({ length: 7 }, (_, offset) => {
       const day = new Date(weekStart);
       day.setDate(weekStart.getDate() + offset);
       return day;
     });
-  }, [startTime]);
+  }, [anchor, startTime, view]);
 
   const bookingsQuery = useQuery(
     convexQuery(api.calendar.booking.getCalendarBookings, {
@@ -264,6 +281,14 @@ export function AdminCalendarPage() {
   }, [itemsByDay, startTime, weekDays]);
 
   const weekTitle = React.useMemo(() => {
+    if (view === "day") {
+      return anchor.toLocaleDateString("en-PH", {
+        weekday: "long",
+        month: "long",
+        day: "numeric",
+        year: "numeric",
+      });
+    }
     const start = weekDays[0];
     const end = weekDays[6];
     if (!start || !end) return "";
@@ -276,7 +301,7 @@ export function AdminCalendarPage() {
       return `${startLabel} – ${endLabel}, ${end.getFullYear()}`;
     }
     return `${startLabel} – ${end.getDate()}, ${end.getFullYear()}`;
-  }, [weekDays]);
+  }, [anchor, view, weekDays]);
 
   const selectedItems = React.useMemo(
     () => (selectedDay ? itemsForDay(items, selectedDay) : []),
@@ -341,12 +366,24 @@ export function AdminCalendarPage() {
                 <TabsTrigger value="resources">Resources</TabsTrigger>
               </TabsList>
             </Tabs>
+            <Select
+              value={view}
+              onValueChange={(value) => setView(value as CalendarView)}
+            >
+              <SelectTrigger aria-label="Calendar view">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="week">Week</SelectItem>
+                <SelectItem value="day">Day</SelectItem>
+              </SelectContent>
+            </Select>
             <Button
               type="button"
               variant="outline"
               size="icon"
-              aria-label="Previous week"
-              onClick={() => shiftWeek(-7)}
+              aria-label={view === "week" ? "Previous week" : "Previous day"}
+              onClick={() => shiftWeek(view === "week" ? -7 : -1)}
             >
               <ChevronLeft aria-hidden="true" />
             </Button>
@@ -362,8 +399,8 @@ export function AdminCalendarPage() {
               type="button"
               variant="outline"
               size="icon"
-              aria-label="Next week"
-              onClick={() => shiftWeek(7)}
+              aria-label={view === "week" ? "Next week" : "Next day"}
+              onClick={() => shiftWeek(view === "week" ? 7 : 1)}
             >
               <ChevronRight aria-hidden="true" />
             </Button>
@@ -372,7 +409,13 @@ export function AdminCalendarPage() {
 
         <ScrollArea className="min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:h-full">
           <div className="flex h-full min-h-[420px] min-w-[640px] flex-col px-3 py-3 sm:px-4 sm:py-4">
-            <div className="grid grid-cols-[3rem_repeat(7,minmax(0,1fr))]">
+            <div
+              className={
+                view === "week"
+                  ? "grid grid-cols-[3rem_repeat(7,minmax(0,1fr))]"
+                  : "grid grid-cols-[3rem_minmax(0,1fr)]"
+              }
+            >
               <div aria-hidden="true" />
               {weekDays.map((day, index) => {
                 const isToday = dayKey(day) === todayKey;
@@ -417,7 +460,7 @@ export function AdminCalendarPage() {
             </div>
 
             <div
-              className="relative flex-1 border-t border-border"
+              className="relative flex-1 border-t border-border pt-3 pb-3 sm:pt-4 sm:pb-4"
               style={{ minHeight: 420 }}
             >
               {hours.map((hour) => {
@@ -461,8 +504,8 @@ export function AdminCalendarPage() {
                         : "absolute top-0 h-full"
                     }
                     style={{
-                      left: `calc(3rem + ${index} * (100% - 3rem) / 7)`,
-                      width: "calc((100% - 3rem) / 7)",
+                      left: `calc(3rem + ${index} * (100% - 3rem) / ${weekDays.length})`,
+                      width: `calc((100% - 3rem) / ${weekDays.length})`,
                     }}
                   >
                     <span
