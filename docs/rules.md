@@ -165,10 +165,10 @@ Per phase:
    match `verification/results.json` (refresh with
    `bun run verify:conformance:heavy`). A phase is not done while
    `verify:conformance` is red. The tool's own guarantees are axiomatised
-   in `verification/tool-axioms.md` (A1–A8) and enforced by
-   `bun run verify:conformance:selftest` (fixture mutants: spec-edge
-   removal, `//@ assume` injection, false doc claim, stale counts,
-   missing artifact) — changes to the tool must keep its axioms green.
+   in `verification/tool-axioms.md` (A1–A15, incl. per-check killing mutants for every emitted check) and enforced by
+   `bun run verify:conformance:selftest` (28 axioms in FabLab: fixture
+   killing mutants for every emitted check + in-process parser/config/
+   library/manifest probes) — changes to the tool must keep its axioms green.
 
 ## 6. Review rules
 

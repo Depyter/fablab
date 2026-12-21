@@ -21,7 +21,7 @@ export async function main(
     log(
       `verify-conformance self-test${configFile ? ` (config: ${path.basename(configFile)})` : " (default config)"}`,
     );
-    const { exitCode } = runSelfTest({ config, root: cwd, log });
+    const { exitCode } = await runSelfTest({ config, root: cwd, log });
     return exitCode;
   }
   const { checks, counts, exitCode } = await runAudit({

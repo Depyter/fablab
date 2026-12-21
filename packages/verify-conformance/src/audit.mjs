@@ -191,7 +191,12 @@ export async function runAudit({
     : [];
   if (config.quint && specFiles.length) {
     const script = pkg.scripts?.[config.quint.script] ?? "";
-    const unwired = specFiles.filter((f) => !script.includes(path.basename(f)));
+    // Boundary-aware: "phase1-protocol.qnt.bak" must not count as wired
+    // (self-test mutant A2g2 pins this; same class as the CI fix).
+    const unwired = specFiles.filter((f) => {
+      const base = path.basename(f).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return !new RegExp(`${base}(?![\\w.\\-])`).test(script);
+    });
     check(
       "quint/package-wiring",
       unwired.length === 0 ? "PASS" : "FAIL",
@@ -544,6 +549,21 @@ function applyDriftRule(rule, { read, exists, quoted, setEq }) {
   throw new Error(`unknown drift rule kind: ${rule.kind}`);
 }
 
+// Pure output parsers for heavy mode, exported so the tool-axiom self-test
+// (A9) can pin them against synthetic command output — including the
+// intermediate TLC Progress lines that fooled an earlier looser regex.
+export const PARSERS = {
+  vitestCounts: (o) => {
+    const m = o.match(/Test Files\s+(\d+) passed.*?Tests\s+(\d+) passed/s);
+    return m ? { files: Number(m[1]), tests: Number(m[2]) } : null;
+  },
+  quintDistinctStates: (o) =>
+    [...o.matchAll(/(\d+) distinct states found, 0 states left on queue/g)].map(
+      (m) => Number(m[1]),
+    ),
+  z3PassCount: (o) => (o.match(/PASS\s+T\d/g) ?? []).length,
+};
+
 async function runHeavy({ config, root, specFiles, check, log }) {
   const cmds = config.heavy.commands;
   const run = (label, cmd, pick) => {
@@ -561,10 +581,7 @@ async function runHeavy({ config, root, specFiles, check, log }) {
       tail: out.split("\n").slice(-3).join(" | "),
     };
   };
-  const parseVitest = (o) => {
-    const m = o.match(/Test Files\s+(\d+) passed.*?Tests\s+(\d+) passed/s);
-    return m ? { files: Number(m[1]), tests: Number(m[2]) } : null;
-  };
+  const parseVitest = PARSERS.vitestCounts;
   const results = {
     generatedAt: new Date().toISOString(),
     tool: "verify-conformance",
@@ -581,11 +598,7 @@ async function runHeavy({ config, root, specFiles, check, log }) {
     );
   }
   if (cmds.z3) {
-    const z = run(
-      "z3",
-      cmds.z3,
-      custom.z3 ?? ((o) => (o.match(/PASS\s+T\d/g) ?? []).length),
-    );
+    const z = run("z3", cmds.z3, custom.z3 ?? PARSERS.z3PassCount);
     results.z3Pass = z.picked;
     check(
       "heavy/z3",
@@ -614,16 +627,7 @@ async function runHeavy({ config, root, specFiles, check, log }) {
     const q = run(
       "quint",
       cmds.quint,
-      // Final per-spec summary lines only (", 0 states left on queue");
-      // intermediate Progress(...) lines match a looser regex and would
-      // shift the per-spec mapping (caught by a heavy run, 2026-12-22).
-      custom.quint ??
-        ((o) =>
-          [
-            ...o.matchAll(
-              /(\d+) distinct states found, 0 states left on queue/g,
-            ),
-          ].map((m) => Number(m[1]))),
+      custom.quint ?? PARSERS.quintDistinctStates,
     );
     results.quintDistinct = Object.fromEntries(
       (q.picked ?? []).map((n, i) => [specFiles[i] ?? `spec${i}`, n]),

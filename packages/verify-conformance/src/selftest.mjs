@@ -7,8 +7,10 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PARSERS, runAudit } from "./audit.mjs";
+import { loadConfig } from "./config.mjs";
 
-export function runSelfTest({
+export async function runSelfTest({
   config,
   root = process.cwd(),
   log = console.log,
@@ -54,12 +56,20 @@ export function runSelfTest({
     }
     return dir;
   };
-  const runTool = (dir) =>
-    spawnSync("node", [path.join(dir, st.entry), "--no-simulate"], {
-      cwd: dir,
-      encoding: "utf8",
-      timeout: 180_000,
-    });
+  const runTool = (dir, { simulate = false, extraArgs = [] } = {}) =>
+    spawnSync(
+      "node",
+      [
+        path.join(dir, st.entry),
+        ...(simulate ? [] : ["--no-simulate"]),
+        ...extraArgs,
+      ],
+      {
+        cwd: dir,
+        encoding: "utf8",
+        timeout: simulate ? 600_000 : 180_000,
+      },
+    );
   const statusOf = (out, id) => {
     const line = (out ?? "").split("\n").find((l) => l.includes(` ${id} —`));
     return line ? line.trim().split(/\s+/)[0] : "(absent)";
@@ -140,6 +150,121 @@ export function runSelfTest({
       );
     }
 
+    // --- in-process axioms about the tool's own machinery ---
+    {
+      const quintOut = [
+        "Progress(3) at t: 1000 distinct states found (900 ds/min), 5 states left on queue.",
+        "12345 states generated, 111 distinct states found, 0 states left on queue.",
+        "Progress(2) at t: 999 distinct states found (500 ds/min), 3 states left on queue.",
+        "678 states generated, 222 distinct states found, 0 states left on queue.",
+      ].join("\n");
+      const vitestOut =
+        " Test Files  33 passed (33)\n      Tests  300 passed (300)\n";
+      const parsersOk =
+        JSON.stringify(PARSERS.quintDistinctStates(quintOut)) === "[111,222]" &&
+        JSON.stringify(PARSERS.vitestCounts(vitestOut)) ===
+          '{"files":33,"tests":300}' &&
+        PARSERS.z3PassCount("PASS  T1 x\nPASS  T2 y\nFAIL  T3 z") === 2;
+      axiom(
+        "A9/heavy-parsers-pinned",
+        parsersOk,
+        "PARSERS: quint finals-only ([111,222] despite Progress lines), vitest counts, z3 PASS count — regression for the 2026-12-22 progress-line parser bug",
+      );
+    }
+    {
+      const empty = fs.mkdtempSync(path.join(os.tmpdir(), "vc-empty-"));
+      dirs.push(empty);
+      const def = await loadConfig(empty);
+      fs.writeFileSync(path.join(empty, "broken.json"), "{oops");
+      let badThrows = false;
+      try {
+        await loadConfig(empty, "broken.json");
+      } catch {
+        badThrows = true;
+      }
+      axiom(
+        "A10/config-loading",
+        def.configFile === null &&
+          def.config.required.includes("package.json") &&
+          badThrows,
+        "no config => generic defaults (required: package.json); malformed JSON config throws instead of being silently ignored",
+      );
+    }
+    {
+      const { config: fxConfig } = await loadConfig(clean);
+      const lib = await runAudit({
+        config: fxConfig,
+        root: clean,
+        simulate: false,
+        log: () => {},
+      });
+      const spawnStatus = new Map();
+      for (const line of (r1.stdout ?? "").split("\n")) {
+        const m = line.match(/^(PASS|FAIL|WARN|BLOCKED)\s+(\S+) —/);
+        if (m) spawnStatus.set(m[2], m[1]);
+      }
+      const agree =
+        lib.checks.length > 0 &&
+        lib.checks.every((c) => spawnStatus.get(c.id) === c.status) &&
+        lib.exitCode === r1.status;
+      axiom(
+        "A12/library-cli-agreement",
+        agree,
+        `runAudit() library verdicts == CLI spawn verdicts on the same tree (${lib.checks.length} checks, exit ${lib.exitCode})`,
+      );
+
+      const stripped = {
+        ...fxConfig,
+        verifiedDir: null,
+        z3: null,
+        endpoints: null,
+        docs: null,
+        drift: [],
+      };
+      const bare = await runAudit({
+        config: stripped,
+        root: clean,
+        simulate: false,
+        log: () => {},
+      });
+      const bareIds = bare.checks.map((c) => c.id);
+      axiom(
+        "A13/skip-honesty",
+        bareIds.includes("integrity/artifacts-present") &&
+          !bareIds.some(
+            (id) => id.startsWith("z3/") || id.startsWith("lemma/"),
+          ),
+        "with z3/lemma/endpoints/docs sections removed, those checks are ABSENT — never emitted as PASS",
+      );
+    }
+    {
+      const mf = mkFixture();
+      dirs.push(mf);
+      const r = runTool(mf, { extraArgs: ["--json", "manifest.json"] });
+      let manifestOk = false;
+      let detail = `exit ${r.status}`;
+      try {
+        const man = JSON.parse(
+          fs.readFileSync(path.join(mf, "manifest.json"), "utf8"),
+        );
+        const sum = `${man.counts.PASS} pass, ${man.counts.FAIL} fail`;
+        manifestOk =
+          r.status === 0 &&
+          man.checks.length > 0 &&
+          typeof man.generatedAt === "string" &&
+          man.counts.PASS +
+            man.counts.FAIL +
+            man.counts.WARN +
+            man.counts.BLOCKED ===
+            man.checks.length &&
+          (r.stdout ?? "").includes(sum);
+        detail = `manifest parses, counts (${sum}) match stdout summary, ${man.checks.length} checks`;
+      } catch (e) {
+        detail = `manifest unreadable: ${e.message}`;
+      }
+      axiom("A11/json-manifest", manifestOk, detail);
+    }
+
     for (const mut of st.mutations ?? []) {
       const dir = mkFixture();
       dirs.push(dir);
@@ -147,7 +272,7 @@ export function runSelfTest({
       let detail = "";
       try {
         applyMutation(dir, mut);
-        const r = runTool(dir);
+        const r = runTool(dir, { simulate: Boolean(mut.simulate) });
         const want = mut.expectStatus ?? "FAIL";
         killed = r.status === 1 && statusOf(r.stdout, mut.expect) === want;
         detail = `${mut.evidence ?? mut.axiom} => ${mut.expect} ${statusOf(r.stdout, mut.expect)}, exit ${r.status}`;

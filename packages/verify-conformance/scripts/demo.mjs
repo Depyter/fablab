@@ -97,6 +97,39 @@ try {
   if (!self.stdout.includes("tool axioms hold"))
     throw new Error("self-test output missing axiom summary");
 
+  // 5. A14: heavy lemma is BLOCKED (no dafny) or PASS — either way exit 0
+  //    and results.json records it verbatim. BLOCKED never masquerades.
+  const heavy = must(
+    run(bin, ["--heavy", "--no-simulate"], consumer),
+    "installed heavy run",
+  );
+  void heavy;
+  const heavyResults = JSON.parse(
+    fs.readFileSync(path.join(consumer, "verification/results.json"), "utf8"),
+  );
+  console.log(
+    `PASS    A14/heavy-blocked-contract — heavy/lemma=${heavyResults.lemma} recorded verbatim, exit 0 preserved`,
+  );
+  if (!["pass", "blocked:no-dafny-on-path"].includes(heavyResults.lemma))
+    throw new Error(`unexpected heavy lemma result: ${heavyResults.lemma}`);
+
+  // 6. A15: seeded simulation is deterministic across runs.
+  const sim1 = must(
+    run(bin, [], consumer),
+    "installed audit (sim determinism 1)",
+  );
+  const sim2 = must(
+    run(bin, [], consumer),
+    "installed audit (sim determinism 2)",
+  );
+  const simLine = (o) =>
+    o.split("\n").find((l) => l.includes("quint/simulate"));
+  if (!simLine(sim1.stdout) || simLine(sim1.stdout) !== simLine(sim2.stdout))
+    throw new Error("quint/simulate verdict differs across seeded runs");
+  console.log(
+    "PASS    A15/simulate-determinism — quint/simulate verdict identical across two seeded runs",
+  );
+
   console.log(
     "DEMO OK: packed @fablab/verify-conformance runs standalone in a fresh project (audit + axioms)",
   );

@@ -21,7 +21,7 @@ _actually implemented in, wired to, and still true about your shipped code_:
 
 Zero runtime dependencies (Node ≥18 builtins only; Quint via
 `bunx -p @informalsystems/quint`). The checker itself is axiomatised
-(A1–A8: clean-tree soundness, killing mutants per check, absence-is-failure,
+(A1–A15: clean-tree soundness, a killing mutant per emitted check, absence-is-failure,
 determinism, read-only static mode, exit-code contract) and ships a
 `--self-test` mode that builds fixture trees from _your_ files and applies
 mutants — run it in CI alongside the audit.

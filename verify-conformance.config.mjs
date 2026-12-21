@@ -193,6 +193,166 @@ export default {
         ],
         expect: "docs/quint-state-counts",
       },
+      {
+        axiom: "A2e/lemma-link-mutant-killed",
+        evidence:
+          "renaming a verified export so no code imports it under that name",
+        edits: [
+          {
+            file: "shared/verified/basisPoints.ts",
+            from: "export function applyBasisPoints",
+            to: "export function applyBasisPointsRenamed",
+          },
+        ],
+        expect: "lemma/verified-linked",
+      },
+      {
+        axiom: "A2f/z3-map-mutant-killed",
+        evidence: "pointing the T1 theorem map at a nonexistent TS symbol",
+        edits: [
+          {
+            file: "verify-conformance.config.mjs",
+            from: 'T1: ["applyBasisPoints", "quotePriceBook"]',
+            to: 'T1: ["applyBasisPoints", "noSuchSymbolXYZ"]',
+          },
+        ],
+        expect: "z3/theorems-linked",
+      },
+      {
+        axiom: "A2g/quint-wiring-mutant-killed",
+        evidence: "removing a spec filename from the verify:quint script",
+        edits: [
+          {
+            file: "package.json",
+            from: "spec/phase1-protocol.qnt",
+            to: "spec/phase1-renamed.qnt",
+          },
+        ],
+        expect: "quint/package-wiring",
+      },
+      {
+        axiom: "A2g2/quint-wiring-boundary-killed",
+        evidence: "suffix attack: spec path gains a .bak suffix in the script",
+        edits: [
+          {
+            file: "package.json",
+            from: "spec/phase1-protocol.qnt",
+            to: "spec/phase1-protocol.qnt.bak",
+          },
+        ],
+        expect: "quint/package-wiring",
+      },
+      {
+        axiom: "A2h/ci-boundary-mutant-killed",
+        evidence: "suffix attack: CI step renamed to verify:z3-disabled",
+        edits: [
+          {
+            file: ".github/workflows/verify.yml",
+            from: "run: bun run verify:z3",
+            to: "run: bun run verify:z3-disabled",
+          },
+        ],
+        expect: "ci/wiring",
+      },
+      {
+        axiom: "A2i/seat-drift-mutant-killed",
+        evidence: "changing a seat-holding status in the Phase-2 spec only",
+        edits: [
+          {
+            file: "spec/phase2-protocol.qnt",
+            from: 's == "attended"',
+            to: 's == "attending"',
+          },
+        ],
+        expect: "drift/seat-holding",
+      },
+      {
+        axiom: "A2j/endpoint-allowlist-mutant-killed",
+        evidence:
+          "renaming an allowlist key so a client endpoint loses coverage",
+        edits: [
+          {
+            file: "tools/verify-allowlist.json",
+            from: '"api.auth.getCurrentUser"',
+            to: '"api.auth.getCurrentUserRemoved"',
+          },
+        ],
+        expect: "coverage/client-endpoints",
+      },
+      {
+        axiom: "A2k/test-counts-mutant-killed",
+        evidence:
+          "results.json test counts disagree with docs (kernel/quint counts kept correct to isolate)",
+        writes: [
+          {
+            file: "verification/results.json",
+            json: {
+              generatedAt: "2026-12-22T00:00:00.000Z",
+              quintDistinct: {
+                "spec/phase1-protocol.qnt": 174666,
+                "spec/phase2-protocol.qnt": 1294920,
+                "spec/phase3-bookings.qnt": 5571,
+                "spec/phase4-protocol.qnt": 64998,
+                "spec/phase5-protocol.qnt": 15072,
+                "spec/phase6-protocol.qnt": 515520,
+                "spec/phase7-protocol.qnt": 6525,
+              },
+              kernel: { files: 13, tests: 113 },
+              testOnce: { files: 99, tests: 999 },
+            },
+          },
+        ],
+        expect: "docs/test-counts",
+      },
+      {
+        axiom: "A2l/parser-drift-spec-killed",
+        evidence:
+          "renaming the spec relation variable so isEdge no longer parses (must FAIL, not PASS)",
+        edits: [
+          { file: "spec/phase3-bookings.qnt", from: "src ==", to: "source ==" },
+        ],
+        expect: "drift/workflow-edges",
+      },
+      {
+        axiom: "A2l2/parser-drift-code-killed",
+        evidence:
+          "renaming the code transitions key so the extractor finds nothing (must FAIL, not PASS)",
+        edits: [
+          {
+            file: "convex/bookings/lifecycle.ts",
+            from: "transitions: {",
+            to: "edges: {",
+          },
+        ],
+        expect: "drift/workflow-edges",
+      },
+      {
+        axiom: "A2m/simulate-violation-killed",
+        evidence:
+          "init state violates status_valid; seeded simulation must FAIL",
+        edits: [
+          {
+            file: "spec/phase3-bookings.qnt",
+            from: 'action init = all {\n    status\' = "pending",',
+            to: 'action init = all {\n    status\' = "bogus",',
+          },
+        ],
+        simulate: true,
+        expect: "quint/simulate",
+      },
+      {
+        axiom: "A2n/unknown-drift-kind-killed",
+        evidence:
+          "config drift rule kind typo must FAIL labelled, not crash or pass",
+        edits: [
+          {
+            file: "verify-conformance.config.mjs",
+            from: 'kind: "transitions"',
+            to: 'kind: "bogus-kind"',
+          },
+        ],
+        expect: "drift/workflow-edges",
+      },
     ],
     deleteCase: {
       axiom: "A3/missing-artifact-fails",
