@@ -4,6 +4,7 @@ import {
   Bell,
   Calendar as CalendarIcon,
   ChevronDown,
+  Component as ComponentIcon,
   Copy,
   Download,
   Home,
@@ -17,7 +18,7 @@ import {
   User,
   Users,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import {
   AlertDialog,
@@ -133,7 +134,9 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarProvider,
+  SidebarRail,
   SidebarTrigger,
+  useSidebar,
 } from "@/components/ui/sidebar";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -175,7 +178,7 @@ function Section({
   children: React.ReactNode;
 }) {
   return (
-    <Card id={id} className="scroll-mt-6">
+    <Card id={id} className="scroll-mt-24">
       <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <CardTitle className="text-xl font-medium tracking-tight">
@@ -964,6 +967,39 @@ function SonnerDemo() {
   );
 }
 
+const SIDEBAR_DEMO_PAGES: Record<
+  string,
+  { description: string; lines: Array<string> }
+> = {
+  Overview: {
+    description:
+      "Your FabLab at a glance — upcoming bookings, holds, and anything waiting on you.",
+    lines: [
+      "2 upcoming bookings today",
+      "1 booking needs payment verification",
+    ],
+  },
+  Bookings: {
+    description:
+      "Reserved machines and workshop seats, from holds awaiting payment to confirmed slots.",
+    lines: ["Laser cutter — today 14:00", "Intro workshop — tomorrow 10:00"],
+  },
+  Inbox: {
+    description:
+      "Messages from the FabLab team about your bookings, files, and project visits.",
+    lines: ["3 unread booking updates", "1 reply about your mug glazing"],
+  },
+  Team: {
+    description: "The makers, staff, and operators you share projects with.",
+    lines: ["Juan Dela Cruz — Maker", "FabLab staff — Operators"],
+  },
+  Settings: {
+    description:
+      "Profile, notifications, and workspace preferences for this demo account.",
+    lines: ["Notifications on", "Theme follows system"],
+  },
+};
+
 function SidebarDemo() {
   const [active, setActive] = useState("Overview");
   const items = [
@@ -973,68 +1009,95 @@ function SidebarDemo() {
     { label: "Team", icon: Users, badge: undefined },
     { label: "Settings", icon: Settings, badge: undefined },
   ];
+  const page = SIDEBAR_DEMO_PAGES[active] ?? SIDEBAR_DEMO_PAGES.Overview;
   return (
-    <div className="h-[420px] overflow-hidden rounded-2xl border border-border">
-      <SidebarProvider className="h-full min-h-0">
-        <Sidebar collapsible="none">
-          <SidebarHeader>
-            <div className="flex items-center gap-2 px-2 py-1">
-              <Avatar size="sm">
-                <AvatarFallback>FL</AvatarFallback>
-              </Avatar>
-              <span className="font-medium tracking-tight">FabLab</span>
-            </div>
-            <SidebarInput placeholder="Search…" />
-          </SidebarHeader>
-          <SidebarContent>
-            <SidebarGroup>
-              <SidebarGroupLabel>General</SidebarGroupLabel>
-              <SidebarGroupContent>
-                <SidebarMenu>
-                  {items.map((item) => (
-                    <SidebarMenuItem key={item.label}>
-                      <SidebarMenuButton
-                        type="button"
-                        isActive={active === item.label}
-                        tooltip={item.label}
-                        onClick={() => setActive(item.label)}
-                      >
-                        <item.icon />
-                        <span>{item.label}</span>
-                      </SidebarMenuButton>
-                      {item.badge ? (
-                        <SidebarMenuBadge>{item.badge}</SidebarMenuBadge>
-                      ) : null}
-                    </SidebarMenuItem>
-                  ))}
-                </SidebarMenu>
-              </SidebarGroupContent>
-            </SidebarGroup>
-          </SidebarContent>
-          <SidebarFooter>
-            <div className="flex items-center gap-2 px-2 py-1">
-              <Avatar size="sm">
-                <AvatarFallback>JD</AvatarFallback>
-              </Avatar>
-              <div className="grid text-xs">
-                <span className="font-medium">Juan Dela Cruz</span>
-                <span className="text-sidebar-foreground/70">Maker</span>
+    <div className="grid gap-3">
+      <div className="h-[420px] overflow-hidden rounded-2xl border border-border">
+        <SidebarProvider className="h-full min-h-0">
+          {/*
+            Stock Sidebar renders a fixed, full-viewport container on desktop.
+            Inside this 420px frame, override it in-flow: cn/tailwind-merge lets
+            these later classes win over `fixed inset-y-0 h-svh`, while the
+            --sidebar-width / --sidebar-width-icon vars still drive icon mode.
+          */}
+          <Sidebar collapsible="icon" className="relative inset-y-auto h-full">
+            <SidebarHeader>
+              <div className="flex items-center gap-2 px-2 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
+                <Avatar size="sm">
+                  <AvatarFallback>FL</AvatarFallback>
+                </Avatar>
+                <span className="font-medium tracking-tight group-data-[collapsible=icon]:hidden">
+                  FabLab
+                </span>
               </div>
+              <div className="group-data-[collapsible=icon]:hidden">
+                <SidebarInput placeholder="Search…" />
+              </div>
+            </SidebarHeader>
+            <SidebarContent>
+              <SidebarGroup>
+                <SidebarGroupLabel>General</SidebarGroupLabel>
+                <SidebarGroupContent>
+                  <SidebarMenu>
+                    {items.map((item) => (
+                      <SidebarMenuItem key={item.label}>
+                        <SidebarMenuButton
+                          type="button"
+                          isActive={active === item.label}
+                          tooltip={item.label}
+                          onClick={() => setActive(item.label)}
+                        >
+                          <item.icon />
+                          <span>{item.label}</span>
+                        </SidebarMenuButton>
+                        {item.badge ? (
+                          <SidebarMenuBadge>{item.badge}</SidebarMenuBadge>
+                        ) : null}
+                      </SidebarMenuItem>
+                    ))}
+                  </SidebarMenu>
+                </SidebarGroupContent>
+              </SidebarGroup>
+            </SidebarContent>
+            <SidebarFooter>
+              <div className="flex items-center gap-2 px-2 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
+                <Avatar size="sm">
+                  <AvatarFallback>JD</AvatarFallback>
+                </Avatar>
+                <div className="grid text-xs group-data-[collapsible=icon]:hidden">
+                  <span className="font-medium">Juan Dela Cruz</span>
+                  <span className="text-sidebar-foreground/70">Maker</span>
+                </div>
+              </div>
+            </SidebarFooter>
+          </Sidebar>
+          <SidebarInset className="min-w-0">
+            <header className="flex items-center gap-2 border-b p-3">
+              <SidebarTrigger />
+              <span className="font-medium">{active}</span>
+            </header>
+            <div className="grid gap-3 p-4">
+              <p className="text-sm text-muted-foreground">
+                {page.description}
+              </p>
+              <ul className="grid gap-2">
+                {page.lines.map((line) => (
+                  <li
+                    key={line}
+                    className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-sm"
+                  >
+                    {line}
+                  </li>
+                ))}
+              </ul>
             </div>
-          </SidebarFooter>
-        </Sidebar>
-        <SidebarInset>
-          <header className="flex items-center gap-2 border-b p-3">
-            <SidebarTrigger />
-            <span className="font-medium">{active}</span>
-          </header>
-          <div className="p-4 text-sm text-muted-foreground">
-            Placeholder inset content. Click a sidebar item to change the title;
-            the trigger toggles via the sidebar context (on narrow screens the
-            sidebar opens as a sheet).
-          </div>
-        </SidebarInset>
-      </SidebarProvider>
+          </SidebarInset>
+        </SidebarProvider>
+      </div>
+      <p className="text-sm text-muted-foreground">
+        Click a menu item to swap the inset content. The trigger collapses the
+        sidebar to icons (hover for tooltips) inside the frame.
+      </p>
     </div>
   );
 }
@@ -1121,320 +1184,461 @@ function PushUpButtonDemo() {
 /* Page                                                                */
 /* ------------------------------------------------------------------ */
 
+function ShowcaseSidebarNav({
+  activeSection,
+  onNavigate,
+}: {
+  activeSection: string;
+  onNavigate: (id: string) => void;
+}) {
+  const { isMobile, setOpenMobile } = useSidebar();
+  return (
+    <SidebarMenu>
+      {SECTIONS.map((section) => (
+        <SidebarMenuItem key={section.id}>
+          <SidebarMenuButton
+            asChild
+            isActive={activeSection === section.id}
+            tooltip={section.name}
+          >
+            <a
+              href={`#${section.id}`}
+              aria-current={activeSection === section.id || undefined}
+              onClick={(event) => {
+                if (
+                  event.button !== 0 ||
+                  event.metaKey ||
+                  event.ctrlKey ||
+                  event.shiftKey ||
+                  event.altKey
+                ) {
+                  return;
+                }
+                event.preventDefault();
+                onNavigate(section.id);
+                if (isMobile) {
+                  setOpenMobile(false);
+                }
+              }}
+            >
+              <ComponentIcon />
+              <span>{section.name}</span>
+            </a>
+          </SidebarMenuButton>
+        </SidebarMenuItem>
+      ))}
+    </SidebarMenu>
+  );
+}
+
 function ShowcasePage() {
+  const [activeSection, setActiveSection] = useState(SECTIONS[0].id);
+
+  // Scroll-spy: track which section cards cross a band below the sticky
+  // header (rootMargin top accounts for the h-14 header + scroll-mt-24).
+  useEffect(() => {
+    const hashId = window.location.hash.replace("#", "");
+    if (SECTIONS.some((section) => section.id === hashId)) {
+      setActiveSection(hashId);
+    }
+    const sectionElements = SECTIONS.map((section) =>
+      document.getElementById(section.id),
+    ).filter((element): element is HTMLElement => element !== null);
+    if (sectionElements.length === 0) {
+      return;
+    }
+    const visibleIds = new Set<string>();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            visibleIds.add(entry.target.id);
+          } else {
+            visibleIds.delete(entry.target.id);
+          }
+        }
+        const firstVisible = SECTIONS.find((section) =>
+          visibleIds.has(section.id),
+        );
+        if (firstVisible) {
+          setActiveSection(firstVisible.id);
+        }
+      },
+      { root: null, rootMargin: "-96px 0px -60% 0px", threshold: 0 },
+    );
+    for (const element of sectionElements) {
+      observer.observe(element);
+    }
+    return () => observer.disconnect();
+  }, []);
+
+  const navigateToSection = (id: string) => {
+    setActiveSection(id);
+    document
+      .getElementById(id)
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    window.history.replaceState(null, "", `#${id}`);
+  };
+
+  const activeSectionName =
+    SECTIONS.find((section) => section.id === activeSection)?.name ??
+    SECTIONS[0].name;
+
   return (
     <TooltipProvider>
-      <div className="mx-auto w-full max-w-6xl px-4 py-10 sm:px-6">
-        <header className="mb-10 grid gap-6">
-          <div className="grid gap-3">
-            <p className="text-sm font-medium tracking-tight text-muted-foreground">
-              IskoLab · FabLab UP Cebu
-            </p>
-            <h1 className="text-4xl font-medium tracking-tight sm:text-6xl">
-              shadcn/ui Showcase
-            </h1>
-            <p className="max-w-2xl text-muted-foreground">
-              A single-page catalog of every component in{" "}
-              <code className="font-medium text-foreground">
-                src/components/ui
-              </code>
-              . Each section is a live, interactive demo — click, type, and
-              toggle away. No backend or sign-in required.
-            </p>
-            <div className="mt-5 flex flex-wrap gap-x-5 gap-y-3">
-              {Object.values(BOOKING_TYPE_COLORS).map((c) => (
-                <div key={c.label} className="flex items-center gap-2">
-                  <span
-                    className="size-4 rounded-md border border-border"
-                    style={{ backgroundColor: c.hex }}
-                  />
-                  <span className="font-mono text-[11px] tracking-wide text-muted-foreground">
-                    {c.label} {c.hex}
-                  </span>
-                </div>
-              ))}
-              {PALETTE.map((c) => (
-                <div key={c.label} className="flex items-center gap-2">
-                  <span
-                    className="size-4 rounded-md border border-border"
-                    style={{ backgroundColor: c.hex }}
-                  />
-                  <span className="font-mono text-[11px] tracking-wide text-muted-foreground">
-                    {c.label} {c.hex}
-                  </span>
-                </div>
-              ))}
+      <SidebarProvider>
+        <Sidebar collapsible="icon">
+          <SidebarHeader>
+            <div className="flex items-center gap-2 px-2 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
+              <Avatar size="sm">
+                <AvatarFallback className="bg-sidebar-primary text-sidebar-primary-foreground">
+                  FL
+                </AvatarFallback>
+              </Avatar>
+              <div className="grid group-data-[collapsible=icon]:hidden">
+                <span className="font-medium tracking-tight">FabLab</span>
+                <span className="font-mono text-[10px] tracking-widest text-sidebar-foreground/70">
+                  SHOWCASE · UI
+                </span>
+              </div>
             </div>
-          </div>
-          <nav aria-label="Component index" className="grid gap-2">
-            <p className="text-xs font-medium tracking-tight text-muted-foreground">
-              Index ({SECTIONS.length} components)
-            </p>
-            <div className="flex flex-wrap gap-2">
-              {SECTIONS.map((section) => (
-                <Badge key={section.id} variant="outline" asChild>
-                  <a href={`#${section.id}`}>{section.name}</a>
-                </Badge>
-              ))}
+          </SidebarHeader>
+          <SidebarContent>
+            <SidebarGroup>
+              <SidebarGroupLabel>Components</SidebarGroupLabel>
+              <SidebarGroupContent>
+                <ShowcaseSidebarNav
+                  activeSection={activeSection}
+                  onNavigate={navigateToSection}
+                />
+              </SidebarGroupContent>
+            </SidebarGroup>
+          </SidebarContent>
+          <SidebarFooter>
+            <div className="flex items-center gap-2 px-2 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
+              <Avatar size="sm">
+                <AvatarFallback>FL</AvatarFallback>
+              </Avatar>
+              <div className="grid group-data-[collapsible=icon]:hidden">
+                <span className="text-sm font-medium">FabLab Showcase</span>
+                <span className="font-mono text-[10px] tracking-widest text-sidebar-foreground/70">
+                  UI LIBRARY
+                </span>
+              </div>
             </div>
-          </nav>
-        </header>
-
-        <main className="grid gap-8">
-          <Section
-            id="button"
-            name="Button"
-            path="button"
-            description="Variants, sizes, disabled state, and asChild composition."
-          >
-            <ButtonDemo />
-          </Section>
-
-          <Section
-            id="badge"
-            name="Badge"
-            path="badge"
-            description="All badge variants, plus asChild rendering a link."
-          >
-            <BadgeDemo />
-          </Section>
-
-          <Section
-            id="avatar"
-            name="Avatar"
-            path="avatar"
-            description="Fallback initials at every size, presence badge, and a stacked group with count."
-          >
-            <AvatarDemo />
-          </Section>
-
-          <Section
-            id="card"
-            name="Card"
-            path="card"
-            description="Full composition: CardHeader, CardTitle, CardDescription, CardAction, CardContent, CardFooter."
-          >
-            <CardDemo />
-          </Section>
-
-          <Section
-            id="input"
-            name="Input"
-            path="input"
-            description="Controlled text input with a live value readout."
-          >
-            <InputDemo />
-          </Section>
-
-          <Section
-            id="textarea"
-            name="Textarea"
-            path="textarea"
-            description="Multi-line input with a character count."
-          >
-            <TextareaDemo />
-          </Section>
-
-          <Section
-            id="label"
-            name="Label"
-            path="label"
-            description="Labels bound to inputs via htmlFor, including a checkbox row."
-          >
-            <LabelDemo />
-          </Section>
-
-          <Section
-            id="field"
-            name="Field"
-            path="field"
-            description="Field, FieldLabel, FieldDescription, FieldError, FieldSeparator, and horizontal orientation."
-          >
-            <FieldDemo />
-          </Section>
-
-          <Section
-            id="input-group"
-            name="Input Group"
-            path="input-group"
-            description="InputGroup with inline addons, adornment text, a button addon, and a textarea variant."
-          >
-            <InputGroupDemo />
-          </Section>
-
-          <Section
-            id="select"
-            name="Select"
-            path="select"
-            description="Grouped items with a placeholder, a disabled item, and a controlled value."
-          >
-            <SelectDemo />
-          </Section>
-
-          <Section
-            id="radio-group"
-            name="Radio Group"
-            path="radio-group"
-            description="Controlled radio group with labelled options."
-          >
-            <RadioGroupDemo />
-          </Section>
-
-          <Section
-            id="calendar"
-            name="Calendar"
-            path="calendar"
-            description="Single-date picker with selected-date state (react-day-picker under the hood)."
-          >
-            <CalendarDemo />
-          </Section>
-
-          <Section
-            id="popover"
-            name="Popover"
-            path="popover"
-            description="A date-picker popover and a simple informational popover."
-          >
-            <PopoverDemo />
-          </Section>
-
-          <Section
-            id="tooltip"
-            name="Tooltip"
-            path="tooltip"
-            description="Hover/focus tooltips on buttons, wrapped in TooltipProvider."
-          >
-            <TooltipDemo />
-          </Section>
-
-          <Section
-            id="dropdown-menu"
-            name="Dropdown Menu"
-            path="dropdown-menu"
-            description="Labelled menu with shortcuts, separator, a checkbox item, and a destructive item."
-          >
-            <DropdownMenuDemo />
-          </Section>
-
-          <Section
-            id="dialog"
-            name="Dialog"
-            path="dialog"
-            description="Modal dialog with header, description, fields, and footer actions."
-          >
-            <DialogDemo />
-          </Section>
-
-          <Section
-            id="alert-dialog"
-            name="Alert Dialog"
-            path="alert-dialog"
-            description="Confirmation dialog; the outcome is reported back to the page."
-          >
-            <AlertDialogDemo />
-          </Section>
-
-          <Section
-            id="sheet"
-            name="Sheet"
-            path="sheet"
-            description="Slide-over panels from every edge."
-          >
-            <SheetDemo />
-          </Section>
-
-          <Section
-            id="tabs"
-            name="Tabs"
-            path="tabs"
-            description="Three tab panels with triggers and content."
-          >
-            <TabsDemo />
-          </Section>
-
-          <Section
-            id="scroll-area"
-            name="Scroll Area"
-            path="scroll-area"
-            description="Fixed-height vertical scrolling plus a horizontal strip with a ScrollBar."
-          >
-            <ScrollAreaDemo />
-          </Section>
-
-          <Section
-            id="separator"
-            name="Separator"
-            path="separator"
-            description="Horizontal and vertical dividers."
-          >
-            <SeparatorDemo />
-          </Section>
-
-          <Section
-            id="skeleton"
-            name="Skeleton"
-            path="skeleton"
-            description="Loading placeholders you can toggle against real content."
-          >
-            <SkeletonDemo />
-          </Section>
-
-          <Section
-            id="sonner"
-            name="Sonner (Toaster)"
-            path="sonner"
-            description="Toast notifications via toast() from sonner; the Toaster itself lives in __root."
-          >
-            <SonnerDemo />
-          </Section>
-
-          <Section
-            id="sidebar"
-            name="Sidebar"
-            path="sidebar"
-            description="Framed mini-app: SidebarProvider, Sidebar with header/input/group/menu/footer, and a SidebarInset with trigger. Bounded height so page flow is preserved."
-          >
-            <SidebarDemo />
-          </Section>
-
-          <Section
-            id="form-section"
-            name="Form Section"
-            path="form-section"
-            description="FormSection wraps fields in a titled Card with FieldGroup."
-          >
-            <FormSectionDemo />
-          </Section>
-
-          <Section
-            id="view-header"
-            name="View Header"
-            path="view-header"
-            description="ViewHeader / ViewHeaderRow / ViewHeaderLeading / ViewHeaderMain composition."
-          >
-            <ViewHeaderDemo />
-          </Section>
-
-          <Section
-            id="push-up-button"
-            name="Push-up Button"
-            path="push-up-button"
-            description="GsapArrowButton — GSAP fill-up hover animation, as a button and as a router link."
-          >
-            <PushUpButtonDemo />
-          </Section>
-        </main>
-
-        <footer className="mt-12 border-t border-border pt-6">
-          <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-            <Mail className="size-4" /> IskoLab shadcn/ui showcase —{" "}
-            {SECTIONS.length} components, one page.
-            <span className={cn("inline-flex items-center gap-1")}>
-              <User className="size-4" /> No auth, no backend calls.
+          </SidebarFooter>
+          <SidebarRail />
+        </Sidebar>
+        <SidebarInset className="min-w-0">
+          <header className="sticky top-0 z-20 flex h-14 items-center gap-2 border-b border-border bg-background/95 px-4 backdrop-blur sm:px-6">
+            <SidebarTrigger />
+            <Separator orientation="vertical" className="h-4" />
+            <span className="truncate font-medium">{activeSectionName}</span>
+            <span className="ml-auto hidden font-mono text-[11px] tracking-wide text-muted-foreground sm:block">
+              {SECTIONS.length} COMPONENTS
             </span>
-          </p>
-        </footer>
-      </div>
+          </header>
+          <div className="mx-auto w-full max-w-5xl px-4 py-10 sm:px-6">
+            <header className="mb-10 grid gap-6">
+              <div className="grid gap-3">
+                <p className="text-sm font-medium tracking-tight text-muted-foreground">
+                  IskoLab · FabLab UP Cebu
+                </p>
+                <h1 className="text-4xl font-medium tracking-tight sm:text-6xl">
+                  shadcn/ui Showcase
+                </h1>
+                <p className="max-w-2xl text-muted-foreground">
+                  A single-page catalog of every component in{" "}
+                  <code className="font-medium text-foreground">
+                    src/components/ui
+                  </code>
+                  . Each section is a live, interactive demo — click, type, and
+                  toggle away. No backend or sign-in required.
+                </p>
+                <div className="mt-5 flex flex-wrap gap-x-5 gap-y-3">
+                  {Object.values(BOOKING_TYPE_COLORS).map((c) => (
+                    <div key={c.label} className="flex items-center gap-2">
+                      <span
+                        className="size-4 rounded-md border border-border"
+                        style={{ backgroundColor: c.hex }}
+                      />
+                      <span className="font-mono text-[11px] tracking-wide text-muted-foreground">
+                        {c.label} {c.hex}
+                      </span>
+                    </div>
+                  ))}
+                  {PALETTE.map((c) => (
+                    <div key={c.label} className="flex items-center gap-2">
+                      <span
+                        className="size-4 rounded-md border border-border"
+                        style={{ backgroundColor: c.hex }}
+                      />
+                      <span className="font-mono text-[11px] tracking-wide text-muted-foreground">
+                        {c.label} {c.hex}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </header>
+
+            <main className="grid gap-8">
+              <Section
+                id="button"
+                name="Button"
+                path="button"
+                description="Variants, sizes, disabled state, and asChild composition."
+              >
+                <ButtonDemo />
+              </Section>
+
+              <Section
+                id="badge"
+                name="Badge"
+                path="badge"
+                description="All badge variants, plus asChild rendering a link."
+              >
+                <BadgeDemo />
+              </Section>
+
+              <Section
+                id="avatar"
+                name="Avatar"
+                path="avatar"
+                description="Fallback initials at every size, presence badge, and a stacked group with count."
+              >
+                <AvatarDemo />
+              </Section>
+
+              <Section
+                id="card"
+                name="Card"
+                path="card"
+                description="Full composition: CardHeader, CardTitle, CardDescription, CardAction, CardContent, CardFooter."
+              >
+                <CardDemo />
+              </Section>
+
+              <Section
+                id="input"
+                name="Input"
+                path="input"
+                description="Controlled text input with a live value readout."
+              >
+                <InputDemo />
+              </Section>
+
+              <Section
+                id="textarea"
+                name="Textarea"
+                path="textarea"
+                description="Multi-line input with a character count."
+              >
+                <TextareaDemo />
+              </Section>
+
+              <Section
+                id="label"
+                name="Label"
+                path="label"
+                description="Labels bound to inputs via htmlFor, including a checkbox row."
+              >
+                <LabelDemo />
+              </Section>
+
+              <Section
+                id="field"
+                name="Field"
+                path="field"
+                description="Field, FieldLabel, FieldDescription, FieldError, FieldSeparator, and horizontal orientation."
+              >
+                <FieldDemo />
+              </Section>
+
+              <Section
+                id="input-group"
+                name="Input Group"
+                path="input-group"
+                description="InputGroup with inline addons, adornment text, a button addon, and a textarea variant."
+              >
+                <InputGroupDemo />
+              </Section>
+
+              <Section
+                id="select"
+                name="Select"
+                path="select"
+                description="Grouped items with a placeholder, a disabled item, and a controlled value."
+              >
+                <SelectDemo />
+              </Section>
+
+              <Section
+                id="radio-group"
+                name="Radio Group"
+                path="radio-group"
+                description="Controlled radio group with labelled options."
+              >
+                <RadioGroupDemo />
+              </Section>
+
+              <Section
+                id="calendar"
+                name="Calendar"
+                path="calendar"
+                description="Single-date picker with selected-date state (react-day-picker under the hood)."
+              >
+                <CalendarDemo />
+              </Section>
+
+              <Section
+                id="popover"
+                name="Popover"
+                path="popover"
+                description="A date-picker popover and a simple informational popover."
+              >
+                <PopoverDemo />
+              </Section>
+
+              <Section
+                id="tooltip"
+                name="Tooltip"
+                path="tooltip"
+                description="Hover/focus tooltips on buttons, wrapped in TooltipProvider."
+              >
+                <TooltipDemo />
+              </Section>
+
+              <Section
+                id="dropdown-menu"
+                name="Dropdown Menu"
+                path="dropdown-menu"
+                description="Labelled menu with shortcuts, separator, a checkbox item, and a destructive item."
+              >
+                <DropdownMenuDemo />
+              </Section>
+
+              <Section
+                id="dialog"
+                name="Dialog"
+                path="dialog"
+                description="Modal dialog with header, description, fields, and footer actions."
+              >
+                <DialogDemo />
+              </Section>
+
+              <Section
+                id="alert-dialog"
+                name="Alert Dialog"
+                path="alert-dialog"
+                description="Confirmation dialog; the outcome is reported back to the page."
+              >
+                <AlertDialogDemo />
+              </Section>
+
+              <Section
+                id="sheet"
+                name="Sheet"
+                path="sheet"
+                description="Slide-over panels from every edge."
+              >
+                <SheetDemo />
+              </Section>
+
+              <Section
+                id="tabs"
+                name="Tabs"
+                path="tabs"
+                description="Three tab panels with triggers and content."
+              >
+                <TabsDemo />
+              </Section>
+
+              <Section
+                id="scroll-area"
+                name="Scroll Area"
+                path="scroll-area"
+                description="Fixed-height vertical scrolling plus a horizontal strip with a ScrollBar."
+              >
+                <ScrollAreaDemo />
+              </Section>
+
+              <Section
+                id="separator"
+                name="Separator"
+                path="separator"
+                description="Horizontal and vertical dividers."
+              >
+                <SeparatorDemo />
+              </Section>
+
+              <Section
+                id="skeleton"
+                name="Skeleton"
+                path="skeleton"
+                description="Loading placeholders you can toggle against real content."
+              >
+                <SkeletonDemo />
+              </Section>
+
+              <Section
+                id="sonner"
+                name="Sonner (Toaster)"
+                path="sonner"
+                description="Toast notifications via toast() from sonner; the Toaster itself lives in __root."
+              >
+                <SonnerDemo />
+              </Section>
+
+              <Section
+                id="sidebar"
+                name="Sidebar"
+                path="sidebar"
+                description="Framed mini-app: SidebarProvider, Sidebar with header/input/group/menu/footer, and a SidebarInset with trigger. Click items to swap inset content; the trigger collapses to icons with tooltips inside the frame."
+              >
+                <SidebarDemo />
+              </Section>
+
+              <Section
+                id="form-section"
+                name="Form Section"
+                path="form-section"
+                description="FormSection wraps fields in a titled Card with FieldGroup."
+              >
+                <FormSectionDemo />
+              </Section>
+
+              <Section
+                id="view-header"
+                name="View Header"
+                path="view-header"
+                description="ViewHeader / ViewHeaderRow / ViewHeaderLeading / ViewHeaderMain composition."
+              >
+                <ViewHeaderDemo />
+              </Section>
+
+              <Section
+                id="push-up-button"
+                name="Push-up Button"
+                path="push-up-button"
+                description="GsapArrowButton — GSAP fill-up hover animation, as a button and as a router link."
+              >
+                <PushUpButtonDemo />
+              </Section>
+            </main>
+
+            <footer className="mt-12 border-t border-border pt-6">
+              <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+                <Mail className="size-4" /> IskoLab shadcn/ui showcase —{" "}
+                {SECTIONS.length} components, one page.
+                <span className={cn("inline-flex items-center gap-1")}>
+                  <User className="size-4" /> No auth, no backend calls.
+                </span>
+              </p>
+            </footer>
+          </div>
+        </SidebarInset>
+      </SidebarProvider>
     </TooltipProvider>
   );
 }
