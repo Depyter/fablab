@@ -1054,11 +1054,40 @@ describe("Phase 1 review regressions", () => {
       {},
     );
     expect(myProfileGateway.profilePicUrl).toBeNull();
+    expect(myProfileGateway).not.toHaveProperty("profilePic");
+    expect(JSON.stringify(myProfileGateway)).not.toContain(
+      gatewayFlaggedStorageId,
+    );
     const members = await tMaker.query(api.identity.memberships.listMembers, {
       organizationId,
     });
     const makerRow = members.find((m) => m.userProfileId === makerId);
     expect(makerRow?.profilePicUrl).toBeNull();
+
+    // Pending profile pictures also resolve to null and never leak raw ids.
+    const pendingPicStorageId = await t.run((ctx) =>
+      ctx.storage.store(new Blob(["pending-pic"], { type: "image/png" })),
+    );
+    await t.run(async (ctx) => {
+      await ctx.db.insert("fileRecords", {
+        storageId: pendingPicStorageId,
+        originalName: "pending-pic.png",
+        mimeType: "image/png",
+        status: "pending",
+        moderationStatus: "pending",
+        uploadedBy: makerId,
+      });
+      await ctx.db.patch("userProfile", makerId, {
+        profilePic: pendingPicStorageId,
+      });
+    });
+    const myProfilePending = await tMaker.query(
+      api.identity.profiles.getMyProfile,
+      {},
+    );
+    expect(myProfilePending.profilePicUrl).toBeNull();
+    expect(myProfilePending).not.toHaveProperty("profilePic");
+    expect(JSON.stringify(myProfilePending)).not.toContain(pendingPicStorageId);
 
     // Name changes sync to Better Auth so onUpdate cannot overwrite locally.
     const baId = await createBetterAuthUser(t, {

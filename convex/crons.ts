@@ -41,4 +41,21 @@ crons.interval(
   {},
 );
 
+// Server-side text moderation queue worker.
+crons.interval(
+  "process moderation tasks",
+  { minutes: 1 },
+  internal.content.moderationQueue.processDueModerationTasks,
+  {},
+);
+
+// Retain terminal moderation task metadata for 30 days, then purge in bounded
+// batches. Runs at :15 to avoid the top-of-hour cron spike.
+crons.daily(
+  "purge expired moderation tasks",
+  { hourUTC: 4, minuteUTC: 15 },
+  internal.content.moderationQueue.purgeModerationTasks,
+  { maxAgeMs: 2_592_000_000, limit: 200 },
+);
+
 export default crons;

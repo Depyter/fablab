@@ -15,6 +15,18 @@ import { wallPartsAt } from "../../shared/zonedTime";
 import type { Doc, Id } from "../_generated/dataModel";
 import { toKernelBook } from "../catalog/priceBooks";
 import { FILE_CATEGORIES } from "../constants";
+import {
+  isModerationStaff,
+  MODERATION_LIMITS,
+  normalizeBoundedText,
+  sameTextList,
+  stripModerationMetadata,
+} from "../content/moderation";
+import {
+  bookingModerationTexts,
+  enqueueTargetModeration,
+  isPubliclyVisibleModeration,
+} from "../content/moderationQueue";
 import { createRegistrationRecord } from "../events/registrations";
 import { claimGatewayFileIds } from "../filesGateway/claims";
 import { writeAudit } from "../lib/audit";
@@ -98,6 +110,7 @@ function compareBookingsNewestFirst(
 }
 
 export const createBooking = authzMutation({
+  rateLimit: "createBooking",
   args: {
     kind: v.union(
       v.literal("event"),
@@ -127,6 +140,32 @@ export const createBooking = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "booking.create");
+    const title = normalizeBoundedText(
+      args.title,
+      "title",
+      MODERATION_LIMITS.maxTitleLength,
+    );
+    const description = normalizeBoundedText(
+      args.description,
+      "description",
+      MODERATION_LIMITS.maxDescriptionLength,
+    );
+    const notes =
+      args.notes !== undefined
+        ? normalizeBoundedText(
+            args.notes,
+            "notes",
+            MODERATION_LIMITS.maxNotesLength,
+          )
+        : "";
+    const formResponses =
+      args.formResponses !== undefined
+        ? normalizeBoundedText(
+            args.formResponses,
+            "formResponses",
+            MODERATION_LIMITS.maxFormResponsesLength,
+          )
+        : undefined;
     const clientRequestId = args.clientRequestId?.trim() || undefined;
 
     if (clientRequestId) {
@@ -204,6 +243,9 @@ export const createBooking = authzMutation({
       if (eventType.availability === "unavailable") {
         throw new ConvexError("Service is currently unavailable for booking.");
       }
+      if (!isPubliclyVisibleModeration(eventType.moderationStatus)) {
+        throw new ConvexError("Event type is not available");
+      }
       if (
         eventType.visibility === "private" &&
         !(
@@ -245,6 +287,9 @@ export const createBooking = authzMutation({
       }
       if (eventType.availability === "unavailable") {
         throw new ConvexError("Service is currently unavailable for booking.");
+      }
+      if (!isPubliclyVisibleModeration(eventType.moderationStatus)) {
+        throw new ConvexError("Event type is not available");
       }
       if (
         eventType.visibility === "private" &&
@@ -561,11 +606,11 @@ export const createBooking = authzMutation({
       eventTypeId: args.eventTypeId ?? eventType?._id,
       occurrenceId: args.occurrenceId,
       participantProfileId,
-      title: args.title,
-      description: args.description,
-      notes: args.notes ?? "",
+      title,
+      description,
+      notes,
       status: "pending",
-      formResponses: args.formResponses,
+      formResponses,
       clientRequestId,
       totalCents,
       totalPaidCents: 0,
@@ -610,7 +655,7 @@ export const createBooking = authzMutation({
         occurrence,
         eventType,
         participantProfileId,
-        formResponses: args.formResponses,
+        formResponses,
         actorProfileId: ctx.actor.profile._id,
       });
       registrationStatus = created.status;
@@ -630,6 +675,17 @@ export const createBooking = authzMutation({
       targetType: "booking",
       targetId: bookingId,
       details: `${args.kind} total=${totalCents} participant=${participantProfileId}`,
+    });
+    await enqueueTargetModeration(ctx, {
+      organizationId: org._id,
+      targetType: "booking",
+      targetId: bookingId,
+      texts: bookingModerationTexts({
+        title,
+        description,
+        notes,
+        formResponses,
+      }),
     });
     return { bookingId, totalCents, registrationStatus };
   },
@@ -782,13 +838,32 @@ export const createBookingFromService = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "booking.create");
+    const name = normalizeBoundedText(
+      args.name,
+      "name",
+      MODERATION_LIMITS.maxTitleLength,
+    );
+    const description = normalizeBoundedText(
+      args.description,
+      "description",
+      MODERATION_LIMITS.maxDescriptionLength,
+    );
+    const notes = normalizeBoundedText(
+      args.notes,
+      "notes",
+      MODERATION_LIMITS.maxNotesLength,
+    );
     const clientRequestId =
       args.clientRequestId !== undefined
         ? args.clientRequestId.trim() || undefined
         : undefined;
     let formResponses: string | undefined;
     if (typeof args.formResponses === "string") {
-      formResponses = args.formResponses;
+      formResponses = normalizeBoundedText(
+        args.formResponses,
+        "formResponses",
+        MODERATION_LIMITS.maxFormResponsesLength,
+      );
     } else if (args.formResponses !== undefined) {
       if (
         args.formResponses === null ||
@@ -797,7 +872,11 @@ export const createBookingFromService = authzMutation({
       ) {
         throw new ConvexError("formResponses must be a string or JSON object");
       }
-      formResponses = JSON.stringify(args.formResponses);
+      formResponses = normalizeBoundedText(
+        JSON.stringify(args.formResponses),
+        "formResponses",
+        MODERATION_LIMITS.maxFormResponsesLength,
+      );
     }
     if (clientRequestId) {
       const existing = await ctx.db
@@ -844,6 +923,9 @@ export const createBookingFromService = authzMutation({
     }
     if (eventType.availability === "unavailable") {
       throw new ConvexError("Service is currently unavailable for booking.");
+    }
+    if (!isPubliclyVisibleModeration(eventType.moderationStatus)) {
+      throw new ConvexError("Event type is not available");
     }
     const isStaffTier =
       ctx.actor.orgRole === "owner" ||
@@ -1016,9 +1098,9 @@ export const createBookingFromService = authzMutation({
         eventTypeId: eventType._id,
         occurrenceId: occurrence._id,
         participantProfileId: ctx.actor.profile._id,
-        title: args.name,
-        description: args.description,
-        notes: args.notes,
+        title: name,
+        description,
+        notes,
         status: "pending",
         formResponses,
         clientRequestId,
@@ -1076,6 +1158,17 @@ export const createBookingFromService = authzMutation({
         targetId: bookingId,
         details: `event total=${totalCents} participant=${ctx.actor.profile._id}`,
       });
+      await enqueueTargetModeration(ctx, {
+        organizationId: org._id,
+        targetType: "booking",
+        targetId: bookingId,
+        texts: bookingModerationTexts({
+          title: name,
+          description,
+          notes,
+          formResponses,
+        }),
+      });
       return {
         bookingId,
         totalCents,
@@ -1119,9 +1212,9 @@ export const createBookingFromService = authzMutation({
       kind: "service_job",
       eventTypeId: eventType._id,
       participantProfileId: ctx.actor.profile._id,
-      title: args.name,
-      description: args.description,
-      notes: args.notes,
+      title: name,
+      description,
+      notes,
       status: "pending",
       formResponses,
       clientRequestId,
@@ -1172,6 +1265,17 @@ export const createBookingFromService = authzMutation({
       targetId: bookingId,
       details: `service_job total=${totalCents} participant=${ctx.actor.profile._id}`,
     });
+    await enqueueTargetModeration(ctx, {
+      organizationId: org._id,
+      targetType: "booking",
+      targetId: bookingId,
+      texts: bookingModerationTexts({
+        title: name,
+        description,
+        notes,
+        formResponses,
+      }),
+    });
     return { bookingId, totalCents, registrationStatus: null };
   },
 });
@@ -1205,7 +1309,10 @@ export const getBooking = authzQuery({
           : materials.map(({ costPerUnitCents: _cost, ...rest }) => rest),
       });
     }
-    return { ...booking, lines: linesWithMaterials };
+    const bookingDto = isModerationStaff(ctx.actor)
+      ? booking
+      : stripModerationMetadata(booking);
+    return { ...bookingDto, lines: linesWithMaterials };
   },
 });
 
@@ -1214,10 +1321,7 @@ export const listBookings = authzQuery({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
-    const isStaffTier =
-      ctx.actor.orgRole === "owner" ||
-      ctx.actor.orgRole === "admin" ||
-      ctx.actor.orgRole === "staff";
+    const isStaffTier = isModerationStaff(ctx.actor);
     if (isStaffTier) {
       if (args.status !== undefined) {
         const status = BOOKING_STATUS_ORDER.find((s) => s === args.status);
@@ -1255,9 +1359,11 @@ export const listBookings = authzQuery({
       )
       .order("desc")
       .take(200);
-    return args.status === undefined
-      ? rows
-      : rows.filter((b) => b.status === args.status);
+    const filtered =
+      args.status === undefined
+        ? rows
+        : rows.filter((b) => b.status === args.status);
+    return filtered.map((b) => stripModerationMetadata(b));
   },
 });
 
@@ -1406,11 +1512,13 @@ export const updateBookingStatus = authzMutation({
 });
 
 export const updateBookingDetails = authzMutation({
+  rateLimit: "updateBookingDetails",
   args: {
     bookingId: v.id("bookings"),
     title: v.optional(v.string()),
     description: v.optional(v.string()),
     notes: v.optional(v.string()),
+    formResponses: v.optional(v.string()),
     materialMode: v.optional(
       v.union(v.literal("provide-own"), v.literal("buy-from-lab")),
     ),
@@ -1439,9 +1547,34 @@ export const updateBookingDetails = authzMutation({
       throw new ConvexError("Booking is closed");
     }
     const patch: Partial<Doc<"bookings">> = {};
-    if (args.title !== undefined) patch.title = args.title;
-    if (args.description !== undefined) patch.description = args.description;
-    if (args.notes !== undefined) patch.notes = args.notes;
+    if (args.title !== undefined) {
+      patch.title = normalizeBoundedText(
+        args.title,
+        "title",
+        MODERATION_LIMITS.maxTitleLength,
+      );
+    }
+    if (args.description !== undefined) {
+      patch.description = normalizeBoundedText(
+        args.description,
+        "description",
+        MODERATION_LIMITS.maxDescriptionLength,
+      );
+    }
+    if (args.notes !== undefined) {
+      patch.notes = normalizeBoundedText(
+        args.notes,
+        "notes",
+        MODERATION_LIMITS.maxNotesLength,
+      );
+    }
+    if (args.formResponses !== undefined) {
+      patch.formResponses = normalizeBoundedText(
+        args.formResponses,
+        "formResponses",
+        MODERATION_LIMITS.maxFormResponsesLength,
+      );
+    }
     if (args.materialMode !== undefined) {
       patch.materialMode = args.materialMode;
     }
@@ -1468,6 +1601,20 @@ export const updateBookingDetails = authzMutation({
     }
     if (Object.keys(patch).length === 0) return;
     await ctx.db.patch("bookings", booking._id, patch);
+    const finalBooking = { ...booking, ...patch };
+    if (
+      !sameTextList(
+        bookingModerationTexts(booking),
+        bookingModerationTexts(finalBooking),
+      )
+    ) {
+      await enqueueTargetModeration(ctx, {
+        organizationId: org._id,
+        targetType: "booking",
+        targetId: booking._id,
+        texts: bookingModerationTexts(finalBooking),
+      });
+    }
     await emitDomainEvent(ctx, {
       organizationId: org._id,
       aggregateType: "booking",

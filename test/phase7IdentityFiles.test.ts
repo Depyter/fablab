@@ -491,11 +491,11 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
     );
     expect(tracked).toMatchObject({
       fileId: expect.any(String),
-      storageId,
     });
+    expect(tracked).not.toHaveProperty("storageId");
     expect(tracked).not.toHaveProperty("organizationId");
 
-    // Deduplicated retry by the same uploader still returns both ids.
+    // Deduplicated retry by the same uploader returns the same file id only.
     const retry = await ctx.tHarley.mutation(
       api.filesGateway.files.trackUpload,
       {
@@ -508,9 +508,9 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
     );
     expect(retry).toMatchObject({
       fileId: tracked.fileId,
-      storageId,
       deduplicated: true,
     });
+    expect(retry).not.toHaveProperty("storageId");
 
     // Without an OpenAI key the upload is skipped; bypass is off in tests, so
     // it is tracked but ineligible.
@@ -521,7 +521,6 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
     expect(statuses).toHaveLength(1);
     expect(statuses[0]).toMatchObject({
       fileId: tracked.fileId,
-      storageId,
       status: "pending",
       moderationStatus: "skipped",
       moderationCategories: null,
@@ -529,6 +528,7 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
       fileName: "hello.png",
       eligible: false,
     });
+    expect(statuses[0]).not.toHaveProperty("storageId");
     expect(Object.keys(statuses[0] ?? {}).sort()).toEqual(
       [
         "fileName",
@@ -538,7 +538,6 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
         "moderationCategories",
         "moderationStatus",
         "status",
-        "storageId",
       ].sort(),
     );
     await expect(
@@ -1011,6 +1010,26 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
       }),
     ).rejects.toThrow(/Unauthenticated/);
 
+    // Zero-org accounts cannot use the preflight action.
+    await ctx.t.run((c) =>
+      c.db.insert("userProfile", {
+        userId: "no-org-moderation",
+        name: "No Org",
+        email: "delivered+noorg@resend.dev",
+        privileges: [],
+        accountStatus: "active",
+      }),
+    );
+    const tNoOrg = ctx.t.withIdentity({
+      subject: "no-org-moderation",
+      name: "No Org",
+    });
+    await expect(
+      tNoOrg.action(api.content.moderation.validateTextContent, {
+        texts: ["hello"],
+      }),
+    ).rejects.toThrow(/Organization required/);
+
     const result = await ctx.tHarley.action(
       api.content.moderation.validateTextContent,
       {
@@ -1040,20 +1059,49 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
       }),
     ).rejects.toThrow(/at most 50000 characters in total/);
 
-    // Explicit bypass mode returns unflagged quickly.
-    const previous = process.env.ALLOW_UNMODERATED_FILES;
-    process.env.ALLOW_UNMODERATED_FILES = "true";
+    // Explicit text bypass mode returns unflagged quickly; the file flag does
+    // NOT bypass text moderation, and missing key fails closed.
+    const previousText = process.env.ALLOW_UNMODERATED_TEXT;
+    const previousFiles = process.env.ALLOW_UNMODERATED_FILES;
+    const previousKey = process.env.OPENAI_API_KEY;
     try {
+      delete process.env.ALLOW_UNMODERATED_TEXT;
+      delete process.env.ALLOW_UNMODERATED_FILES;
+      delete process.env.OPENAI_API_KEY;
+      await expect(
+        ctx.tHarley.action(api.content.moderation.validateTextContent, {
+          organizationId,
+          texts: ["anything"],
+        }),
+      ).rejects.toThrow(/Text moderation is not configured/);
+      process.env.ALLOW_UNMODERATED_FILES = "true";
+      await expect(
+        ctx.tHarley.action(api.content.moderation.validateTextContent, {
+          organizationId,
+          texts: ["anything"],
+        }),
+      ).rejects.toThrow(/Text moderation is not configured/);
+      process.env.ALLOW_UNMODERATED_TEXT = "true";
       const bypassed = await ctx.tHarley.action(
         api.content.moderation.validateTextContent,
         { organizationId, texts: ["anything"] },
       );
       expect(bypassed).toEqual({ flagged: false, categories: "" });
     } finally {
-      if (previous === undefined) {
+      if (previousText === undefined) {
+        delete process.env.ALLOW_UNMODERATED_TEXT;
+      } else {
+        process.env.ALLOW_UNMODERATED_TEXT = previousText;
+      }
+      if (previousFiles === undefined) {
         delete process.env.ALLOW_UNMODERATED_FILES;
       } else {
-        process.env.ALLOW_UNMODERATED_FILES = previous;
+        process.env.ALLOW_UNMODERATED_FILES = previousFiles;
+      }
+      if (previousKey === undefined) {
+        delete process.env.OPENAI_API_KEY;
+      } else {
+        process.env.OPENAI_API_KEY = previousKey;
       }
     }
 

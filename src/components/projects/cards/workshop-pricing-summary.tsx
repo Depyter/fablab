@@ -42,7 +42,7 @@ export function WorkshopPricingSummary({
   const receiptFiles = (receipt?.resolvedFiles ?? []).filter(
     (f) => !!f.url,
   ) as unknown as Array<{
-    storageId: string;
+    fileId: string;
     url: string;
     type?: string | null;
     originalName?: string | null;
@@ -120,7 +120,7 @@ export function WorkshopPricingSummary({
               <div className="flex flex-wrap gap-2">
                 {receiptFiles.map((f) => (
                   <a
-                    key={f.storageId}
+                    key={f.fileId}
                     href={f.url}
                     target="_blank"
                     rel="noopener noreferrer"

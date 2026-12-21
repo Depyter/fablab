@@ -4,7 +4,7 @@ import { getWorkflow } from "@/lib/project-type-meta";
 import { DetailCard, DetailChip } from "./detail-card";
 
 interface ReceiptFile {
-  storageId: string;
+  fileId: string;
   url: string | null;
   type?: string | null;
   mimeType?: string | null;

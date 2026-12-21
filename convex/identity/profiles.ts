@@ -380,8 +380,9 @@ export const getMyProfile = authzQuery({
       });
     }
     const defaultOrg = ctx.actor.organization;
+    const { profilePic: _profilePic, ...profileWithoutRawPic } = profile;
     return {
-      ...profile,
+      ...profileWithoutRawPic,
       profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
       role: deriveLegacyRole(ctx.actor),
       orgRole: ctx.actor.orgRole,

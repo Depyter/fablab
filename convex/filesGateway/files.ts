@@ -83,7 +83,6 @@ export const trackUpload = authzMutation({
       if (ownPending) {
         return {
           fileId: ownPending._id,
-          storageId: args.upload,
           deduplicated: true,
         };
       }
@@ -142,7 +141,7 @@ export const trackUpload = authzMutation({
         moderationStatus: "skipped",
       });
     }
-    return { fileId, storageId: args.upload };
+    return { fileId };
   },
 });
 
@@ -179,7 +178,6 @@ export const getFileStatuses = authzQuery({
       if (!record || !canAccessRecord(ctx.actor, record)) continue;
       out.push({
         fileId: record._id,
-        storageId: record.storageId,
         status: record.status,
         moderationStatus: record.moderationStatus,
         moderationCategories: record.moderationCategories ?? null,

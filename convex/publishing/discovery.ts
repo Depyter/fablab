@@ -7,6 +7,7 @@ import { ConvexError, v } from "convex/values";
 import { buildIcalFeed } from "../../shared/ical";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
+import { isPubliclyVisibleModeration } from "../content/moderationQueue";
 import {
   resolveFileRefForStorageId,
   resolveFileRefsForStorageIds,
@@ -14,8 +15,8 @@ import {
 import { publicQuery } from "../lib/authz";
 
 const MAX_SEARCH_LENGTH = 200;
-const MAX_CATEGORY_LENGTH = 80;
-const MAX_TAG_LENGTH = 40;
+const MAX_CATEGORY_LENGTH = 100;
+const MAX_TAG_LENGTH = 50;
 const MAX_PUBLIC_TYPES_SCAN = 500;
 const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 100;
@@ -253,6 +254,7 @@ async function loadPublicMaterials(
     if (!material || material.organizationId !== eventType.organizationId) {
       continue;
     }
+    if (!isPubliclyVisibleModeration(material.moderationStatus)) continue;
     let imageUrl: string | null = null;
     if (material.imageFileId) {
       const ref = await resolveFileRefForStorageId(
@@ -298,6 +300,7 @@ async function loadPublicResources(
     if (!resource || resource.organizationId !== eventType.organizationId) {
       continue;
     }
+    if (!isPubliclyVisibleModeration(resource.moderationStatus)) continue;
     out.push({
       _id: resource._id,
       name: resource.name,
@@ -374,7 +377,9 @@ export const getPublicOrganization = publicQuery({
       )
       .take(MAX_PUBLIC_TYPES_SCAN); // bounded count: scans at most 500 active types
     const publicEventTypeCount = types.filter(
-      (t) => t.visibility === "public",
+      (t) =>
+        t.visibility === "public" &&
+        isPubliclyVisibleModeration(t.moderationStatus),
     ).length;
     return {
       name: org.name,
@@ -419,6 +424,7 @@ export const listPublicEventTypes = publicQuery({
       .take(MAX_PUBLIC_TYPES_SCAN); // bounded scan (500 active rows) before filtering
     const filtered = rows
       .filter((t) => t.visibility === "public")
+      .filter((t) => isPubliclyVisibleModeration(t.moderationStatus))
       .filter(
         (t) =>
           category === undefined ||
@@ -465,6 +471,7 @@ export const getPublicEventType = publicQuery({
       )
       .first();
     if (eventType?.status !== "active") return null;
+    if (!isPubliclyVisibleModeration(eventType.moderationStatus)) return null;
     if (
       eventType.visibility !== "public" &&
       eventType.visibility !== "unlisted"
@@ -552,6 +559,7 @@ export const listPublicOccurrences = publicQuery({
         !targetEventType ||
         targetEventType.organizationId !== org._id ||
         targetEventType.status !== "active" ||
+        !isPubliclyVisibleModeration(targetEventType.moderationStatus) ||
         (targetEventType.visibility !== "public" &&
           targetEventType.visibility !== "unlisted")
       ) {
@@ -628,7 +636,8 @@ export const listPublicOccurrences = publicQuery({
           !eventType ||
           eventType.organizationId !== org._id ||
           eventType.status !== "active" ||
-          eventType.visibility !== "public"
+          eventType.visibility !== "public" ||
+          !isPubliclyVisibleModeration(eventType.moderationStatus)
         ) {
           continue;
         }
@@ -674,6 +683,7 @@ export const getPublicEventIcal = publicQuery({
         : null;
       if (
         eventType?.status !== "active" ||
+        !isPubliclyVisibleModeration(eventType.moderationStatus) ||
         (eventType.visibility !== "public" &&
           eventType.visibility !== "unlisted")
       ) {
@@ -688,7 +698,11 @@ export const getPublicEventIcal = publicQuery({
           q.eq("organizationId", org._id).eq("status", "active"),
         )
         .take(MAX_PUBLIC_TYPES_SCAN); // bounded scan (500 active types)
-      types = rows.filter((t) => t.visibility === "public");
+      types = rows.filter(
+        (t) =>
+          t.visibility === "public" &&
+          isPubliclyVisibleModeration(t.moderationStatus),
+      );
     }
     const now = Date.now();
     const horizonEnd = now + ICAL_HORIZON_MS;

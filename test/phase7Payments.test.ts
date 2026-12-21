@@ -504,6 +504,14 @@ describe("Phase 7.2 payment gaps", () => {
     });
     expect(details.receipt?.resolvedFiles).toHaveLength(1);
     expect(details.receipt?.proofFiles).toHaveLength(1);
+    expect(details.receipt?.resolvedFiles).toEqual(details.receipt?.proofFiles);
+    expect(details.receipt?.resolvedFiles[0]).toMatchObject({
+      fileId: proofFile.fileId,
+      originalName: "receipt.png",
+      mimeType: "image/png",
+    });
+    expect(details.receipt?.resolvedFiles[0]).not.toHaveProperty("storageId");
+    expect(details.receipt?.proofFiles[0]).not.toHaveProperty("storageId");
 
     // Amending via markBookingPaid updates the latest recorded payment.
     const amended = await ctx.tMaker.mutation(

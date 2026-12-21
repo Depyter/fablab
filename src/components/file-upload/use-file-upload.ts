@@ -427,18 +427,13 @@ export function useFileUpload({
     const statusByFileId = new Map<string, (typeof statuses)[number]>(
       statuses.map((s) => [s.fileId as string, s]),
     );
-    const statusByStorageId = new Map<string, (typeof statuses)[number]>(
-      statuses.map((s) => [s.storageId as string, s]),
-    );
 
     let changed = false;
 
     const nextFiles: Array<UploadedFile> = [];
 
     for (const file of uploadedFiles) {
-      const status =
-        (file.fileId ? statusByFileId.get(file.fileId) : undefined) ??
-        statusByStorageId.get(file.storageId);
+      const status = file.fileId ? statusByFileId.get(file.fileId) : undefined;
 
       if (!status) {
         nextFiles.push(file);

@@ -8,22 +8,24 @@ The backend was rebuilt in Phases 0–7 on `rebuild/backend-v2`. The pre-rebuild
 
 - **Shared pure kernel** (`shared/`): generic TS modules with no React, Convex APIs, I/O, or hidden clocks. FabLab-specific rules live in `shared/presets/fablab/`; verified arithmetic lives in `shared/verified/`. Both `src/` and `convex/` import `shared/`.
 - **Convex components** (`convex.config.ts`): `betterAuth`, `rateLimiter` (`@convex-dev/rate-limiter`), and `resend` (`@convex-dev/resend`). Chat presence is an app table (`commsPresence`), not a Convex component.
-- **HTTP routes** (`http.ts`): only the Better Auth component routes (`/api/auth/*`); there is no inbound provider webhook route. Organization webhooks are outbound deliveries.
-- **Background work** (`crons.ts` + scheduler/outbox): domain-event outbox worker, notification delivery, reminder dispatch, webhook delivery, and daily files-gateway purge.
+- **HTTP routes** (`http.ts`): Better Auth component routes (`/api/auth/*`) plus `POST /resend-webhook` for signed Resend delivery events (verified via `RESEND_WEBHOOK_SECRET`; returns generic 404 when unconfigured, 413 for oversized bodies, generic 400 on verification errors). Organization webhooks are outbound deliveries.
+- **Background work** (`crons.ts` + scheduler/outbox): domain-event outbox worker, notification delivery, reminder dispatch, webhook delivery, files-gateway purge, queued text moderation (immediate scheduled actions + cron retries), and daily moderation-task retention purge.
 - **Cutover status**: legacy backend modules and legacy tables are removed; no migration code remains. The temporary Phase 7 backfill/reconciliation tooling was run on dev and deleted after cutover (8 legacy projects / 3,897,000 cents reconciled exactly; a second run was idempotent). Pre-existing legacy dangling references (deleted service references, 2 missing-project threads, 1 orphan receipt, 1 unmatched workshop tuple) were reported and accepted for manual follow-up.
 
 ### Environment variables
 
-| Variable                                    | Use                                                                               |
-| ------------------------------------------- | --------------------------------------------------------------------------------- |
-| `CURRENT_SITE_URL`                          | Better Auth base URL                                                              |
-| `BETTER_AUTH_SECRET`                        | Better Auth secret (same value across prod/preview)                               |
-| `VITE_ENV`                                  | `preview`/`development` enables email+password auth; production uses Google OAuth |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google OAuth provider (production)                                                |
-| `OPENAI_API_KEY`                            | File/message moderation; absence leaves file moderation `skipped` (ineligible)    |
-| `ALLOW_UNMODERATED_FILES`                   | Only explicit bypass when exactly `true`; makes `skipped` files eligible          |
-| `RESEND_API_KEY` / `RESEND_TEST_MODE`       | Resend email delivery via the component (test mode supported)                     |
-| `VITE_POSTHOG_TOKEN` / `VITE_POSTHOG_HOST`  | Frontend PostHog config (consumed by `src/`)                                      |
+| Variable                                    | Use                                                                                                                                                               |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CURRENT_SITE_URL`                          | Better Auth base URL                                                                                                                                              |
+| `BETTER_AUTH_SECRET`                        | Better Auth secret (same value across prod/preview)                                                                                                               |
+| `VITE_ENV`                                  | `preview`/`development` enables email+password auth; production uses Google OAuth                                                                                 |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google OAuth provider (production)                                                                                                                                |
+| `OPENAI_API_KEY`                            | File/chat/catalog/booking moderation; absence leaves files `skipped` (ineligible) and text moderation tasks fail closed (targets stay hidden/pending or `failed`) |
+| `ALLOW_UNMODERATED_FILES`                   | Only explicit bypass when exactly `true`; makes `skipped` files eligible (does not bypass text moderation)                                                        |
+| `ALLOW_UNMODERATED_TEXT`                    | Explicit non-prod bypass for queued catalog/booking text moderation only                                                                                          |
+| `RESEND_API_KEY` / `RESEND_TEST_MODE`       | Resend email delivery via the component (test mode supported)                                                                                                     |
+| `RESEND_WEBHOOK_SECRET`                     | Svix secret verifying `POST /resend-webhook` delivery events (configure URL in Resend dashboard)                                                                  |
+| `VITE_POSTHOG_TOKEN` / `VITE_POSTHOG_HOST`  | Frontend PostHog config (consumed by `src/`)                                                                                                                      |
 
 ## Files gateway flow
 
@@ -44,37 +46,38 @@ The backend was rebuilt in Phases 0–7 on `rebuild/backend-v2`. The pre-rebuild
   - Handlers make fine-grained decisions with `requirePolicy(ctx.actor, action, relationship)` from `shared/policy.ts` (`evaluatePolicy` is a total function over role × relationship × action). Domain handlers still check resource ownership/relationship directly.
   - `writeAudit` (`lib/audit.ts`) writes `auditEvents` rows on privileged mutations.
   - Suspension is checked inside wrappers before handlers; expired bans lift logically via `isSuspendedProfile` (`lib/profileHelpers.ts`).
-- **Rate limits**: `ratelimit.ts` configures token buckets (chat sends, upload tracking, presence heartbeat, conversation/thread/member changes, registration transfer/check-in, feedback, announcements, payment intents, notification preference updates, webhook secret rotation, text preflight, service bookings). Lists live in `convex/ratelimit.ts`.
+- **Rate limits**: `ratelimit.ts` configures token buckets (chat sends, upload tracking, presence heartbeat, conversation/thread/member changes, registration transfer/check-in, feedback, announcements, payment intents, notification preference updates, webhook secret rotation, text preflight, service/generic bookings, booking detail updates). Lists live in `convex/ratelimit.ts`.
 
 ## Schema tables (`convex/schema.ts`)
 
 The schema contains the rebuilt generic tables only. All tables are indexed for their querying call sites; explicit table ids (`db.get("table", id)`, `db.patch("table", id, …)`) are the house style.
 
-| Group                        | Tables                                                                                                                                                   |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Tenancy / identity           | `organizations`, `memberships`, `invitations`, `auditEvents`, `userProfile`                                                                              |
-| Events / scheduling          | `eventTypes`, `eventSeries`, `occurrences`, `registrations`, `eventFeedback`, `eventTypeResources`, `eventTypeMaterials`                                 |
-| Catalog / inventory          | `catalogResources`, `catalogMaterials`, `stockMovements`, `priceBooks`, `priceItems`                                                                     |
-| Files                        | `fileRecords`                                                                                                                                            |
-| Bookings / payments / outbox | `bookings`, `bookingLines`, `bookingMaterials`, `payments`, `paymentIntents`, `domainEvents`                                                             |
-| Comms                        | `commsConversations`, `commsMembers`, `commsThreads`, `commsMessages`, `commsReads`, `commsPresence`                                                     |
-| Notifications                | `notificationTemplates`, `notificationSettings`, `notifications`, `notificationDeliveries`, `reminders`, `commsAnnouncements`, `notificationPreferences` |
-| Webhooks                     | `webhookEndpoints`, `webhookDeliveries`                                                                                                                  |
+| Group                        | Tables                                                                                                                                                            |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tenancy / identity           | `organizations`, `memberships`, `invitations`, `auditEvents`, `userProfile`                                                                                       |
+| Events / scheduling          | `eventTypes`, `eventSeries`, `occurrences`, `registrations`, `eventFeedback`, `eventTypeResources`, `eventTypeMaterials`                                          |
+| Catalog / inventory          | `catalogResources`, `catalogMaterials`, `stockMovements`, `priceBooks`, `priceItems`                                                                              |
+| Files                        | `fileRecords`                                                                                                                                                     |
+| Bookings / payments / outbox | `bookings`, `bookingLines`, `bookingMaterials`, `payments`, `paymentIntents`, `domainEvents`                                                                      |
+| Comms                        | `commsConversations`, `commsMembers`, `commsThreads`, `commsMessages`, `commsReads`, `commsPresence`                                                              |
+| Notifications                | `notificationTemplates`, `notificationSettings`, `notifications`, `notificationDeliveries`, `reminders`, `commsAnnouncements`, `notificationPreferences`          |
+| Webhooks                     | `webhookEndpoints`, `webhookDeliveries`                                                                                                                           |
+| Moderation                   | `moderationTasks` (leased queue + retention); optional moderation status/category/task fields on `eventTypes`, `catalogResources`, `catalogMaterials`, `bookings` |
 
 Legacy tables (`services`, `resources`, `materials`, `resourceUsage`, `projects`, `workshopSessions`, `receipts`, `rooms`, `roomMembers`, `threads`, `threadReads`, `messages`, `files`, and the temporary migration map) were dropped in the Phase 7 cutover.
 
 ## Module map and endpoints
 
-| Root module                  | Purpose                                                                       |
-| ---------------------------- | ----------------------------------------------------------------------------- |
-| `schema.ts`                  | Rebuilt tables, indexes, search indexes                                       |
-| `auth.ts` / `auth.config.ts` | Better Auth component client/triggers and `getCurrentUser` query              |
-| `http.ts`                    | Registers Better Auth HTTP routes only                                        |
-| `crons.ts`                   | Scheduled workers (files purge, outbox, notifications, reminders, webhooks)   |
-| `convex.config.ts`           | Component registration (`betterAuth`, `rateLimiter`, `resend`)                |
-| `ratelimit.ts`               | Rate-limiter component config and named buckets                               |
-| `constants.ts`               | Compatibility enums/labels/MIME allowlists for frontend and file gateway      |
-| `betterAuth/`                | Better Auth component (`auth.ts`, `adapter.ts`, `schema.ts`, generated files) |
+| Root module                  | Purpose                                                                                                        |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `schema.ts`                  | Rebuilt tables, indexes, search indexes                                                                        |
+| `auth.ts` / `auth.config.ts` | Better Auth component client/triggers and `getCurrentUser` query                                               |
+| `http.ts`                    | Better Auth HTTP routes + signed Resend delivery-event webhook                                                 |
+| `crons.ts`                   | Scheduled workers (files purge, outbox, notifications, reminders, webhooks, text moderation + retention purge) |
+| `convex.config.ts`           | Component registration (`betterAuth`, `rateLimiter`, `resend`)                                                 |
+| `ratelimit.ts`               | Rate-limiter component config and named buckets                                                                |
+| `constants.ts`               | Compatibility enums/labels/MIME allowlists for frontend and file gateway                                       |
+| `betterAuth/`                | Better Auth component (`auth.ts`, `adapter.ts`, `schema.ts`, generated files)                                  |
 
 All authenticated query/mutation exports below accept an optional `organizationId` argument through `authzQuery`/`authzMutation`; omitting it uses the default-org resolution above. `internal*` exports are server-only (crons, outbox, moderation, settlement, cleanup) and are not callable from the client.
 
@@ -117,7 +120,7 @@ All authenticated query/mutation exports below accept an optional `organizationI
 
 ### `notify/`
 
-- `queue.ts`: `enqueueNotification` (idempotent per org key, strict template rendering, quiet-hours deferral via zoned kernel), `cancelNotificationsForAggregate`, internal `enqueueNotificationInternal` and `deliverDueNotifications`, authz `listNotifications`, `listMyNotifications`, `listNotificationDeliveries`. Delivery skips/cancels suspended or non-member recipients, honours opt-out preferences, sends real email through `@convex-dev/resend` (`resend.ts`, `RESEND_TEST_MODE` supported; in-app provider `inApp`), records `notificationDeliveries` attempts/provider ids, retries up to 5 attempts with backoff, and dead-letters.
+- `queue.ts`: `enqueueNotification` (idempotent per org key, strict template rendering, quiet-hours deferral via zoned kernel), `cancelNotificationsForAggregate`, internal `enqueueNotificationInternal` and `deliverDueNotifications`, authz `listNotifications`, `listMyNotifications`, `listNotificationDeliveries` (includes `providerStatus`/`providerStatusUpdatedAt`). Delivery skips/cancels suspended or non-member recipients, honours opt-out preferences, sends real email through `@convex-dev/resend` (`resend.ts`, `RESEND_TEST_MODE` supported; in-app provider `inApp`), records `notificationDeliveries` attempts/provider ids, retries up to 5 attempts with backoff, and dead-letters. `resend.ts` wires `onEmailEvent` to `emailEvents.ts`; `emailEvents.ts` applies monotonic provider statuses (sent/delivery_delayed < delivered < complained < bounced/failed), ignores opened/clicked and out-of-order/duplicate events, marks bounced/failed deliveries failed with truncated errors, and audits applied terminal events without PII. `http.ts` serves `POST /resend-webhook` using a fresh client with the current `RESEND_WEBHOOK_SECRET` per request.
 - `templates.ts` / `templateData.ts`: data-driven templates with built-in defaults (`booking.created`, `booking.statusChanged`, `booking.cancelled`, `booking.rescheduled`, `occurrence.rescheduled`, `occurrence.cancelled`, `payment.recorded`, `payment.submitted`, `payment.refunded`, `reminder.upcoming`, `announcement.generic`), strict placeholder validation, HTML escaping, header/recipient sanitization. `resolveTemplate`, `upsertNotificationTemplate`, `archiveNotificationTemplate`, `listNotificationTemplates`.
 - `settings.ts`: `getNotificationSettings`, `upsertNotificationSettings` (quiet hours, reminder offsets; defaults in code).
 - `reminders.ts`: `scheduleReminders`, `cancelRemindersForAggregate`, internal `dispatchDueReminders`, authz `listReminders`. Reminder dispatch rechecks recipient membership/suspension/opt-out/quiet-hours and enqueues `reminder.upcoming` with idempotent keys; delayed reminders past their reference time cancel instead of firing.
@@ -129,9 +132,9 @@ All authenticated query/mutation exports below accept an optional `organizationI
 - `publishing/discovery.ts`: unauthenticated `publicQuery` DTOs — `getPublicOrganization`, `listPublicEventTypes` (bounded scan, category/tag/search filters), `getPublicEventType` (public or unlisted slug), `listPublicOccurrences`, `getPublicEventIcal` (RFC 5545 feed, 90-day horizon). Never exposes emails, memberships, payments, private types, or internal costs.
 - `reporting/exports.ts`: staff-only `getOrgAnalyticsSummary` (bounded, reports `truncated` at caps), `exportBookingsCsv`, `exportPaymentsCsv` (RFC 4180, formula-injection-safe via `shared/csv.ts`).
 - `webhooks/endpoints.ts`: owner/admin (`webhooks.manage`) `createWebhookEndpoint` (https-only SSRF-hardened URL validation, 32+ char secret returned once), `listWebhookEndpoints`, `updateWebhookEndpoint`, `rotateWebhookSecret`, `deleteWebhookEndpoint` (cascade cleanup scheduled), `listWebhookDeliveries`. `delivery.ts`: internal `claimDueWebhookDeliveries` (lease/fair quotas), `recordWebhookDeliveryResult` (attempt/backoff/dead-letter), `dispatchDueWebhookDeliveries` action (signed HTTP POST with body envelope, event/delivery/signature headers, timestamp, 10s timeout, redirects blocked). Delivery dead-letters after 5 failed attempts.
-- `content/moderation.ts`: `validateTextContent` authenticated preflight action (server-side `action`, rate-limited, uses all-results aggregation, fails open on provider error; `ALLOW_UNMODERATED_FILES=true` bypass).
+- `content/moderation.ts` + `content/moderationQueue.ts`: `validateTextContent` is an authenticated, org-scoped, rate-limited preflight action using all-results OpenAI aggregation; when `OPENAI_API_KEY` is missing or the provider fails it fails closed with a clear error unless `ALLOW_UNMODERATED_TEXT=true`. Catalog/booking/eventType/resource/material text writes enqueue `moderationTasks` with field-length bounds (no silent truncation), lease-based atomic claiming, immediate scheduling + cron retry/backoff, bounded supersede, terminal text clearing, retention purge, terminal failure status + audit, and staff `retryTargetModeration`. Public discovery/availability hide `pending`/`flagged`/`failed` content; non-staff read paths filter hidden content and strip moderation metadata; booking/registration writes reject non-visible event types. `ALLOW_UNMODERATED_TEXT=true` bypasses only text moderation; `ALLOW_UNMODERATED_FILES=true` bypasses only skipped file eligibility.
 - `filesGateway/files.ts`: `generateUploadUrl`, `trackUpload` (server storage metadata authoritative, 100MB/type limits, one record per blob, idempotent retry), `getFileUrl` (owner/staff/platform-admin + eligibility checks), `getFileStatuses`; internal `claimFilesInternal`, `getRecordInternal`, `applyModerationInternal`, `setFileModeration`, `moderateFileRecord` action (magic-byte MIME sniff via `shared/media.ts`, OpenAI `omni-moderation-latest` all-results, retries, fail-closed pending on errors; skipped when `OPENAI_API_KEY` absent), `purgeOrphanedFiles` (24h grace for pending uploads, 30d stale flagged sweep). `claims.ts`: transactional `claimGatewayFileIds` / `resolveFileRef` / `resolveFileRefForStorageId` / `resolveFileRefsForStorageIds`; claims enforce org match, uploader ownership (unless platform admin), moderation-clean eligibility, and same-entity idempotency. `moderationPolicy.ts`: `isFileEligible`, `moderationBypassEnabled`.
-- **Moderation posture**: pending and flagged files are never eligible; `clean` files are eligible; `skipped` (no OpenAI key) files remain ineligible unless `ALLOW_UNMODERATED_FILES=true` is explicitly set on the deployment. Flagged blobs are deleted unless another record claims the same blob. `getFileUrl` and resolution helpers never leak flagged records; missing/ineligible refs resolve with `url: null`.
+- **Moderation posture**: pending/flagged files are never eligible; `clean` files are eligible; `skipped` (no OpenAI key) files remain ineligible unless `ALLOW_UNMODERATED_FILES=true` is explicitly set on the deployment. Flagged blobs are deleted unless another record claims the same blob. `getFileUrl` and resolution helpers never leak flagged records; missing/ineligible refs resolve with `url: null`. Cross-entity DTOs expose `fileId` + gateway-resolved URLs only (never raw `_storage` IDs); `trackUpload`/`getFileStatuses` return `fileId` only, and `getMyProfile` strips raw `profilePic`. Text moderation fails closed when `OPENAI_API_KEY` is absent/failing unless `ALLOW_UNMODERATED_TEXT=true`; pending/flagged/failed catalog/booking text is hidden from public and non-staff views and blocked for new bookings/registrations.
 
 ## Domain events handled by the outbox
 
@@ -165,8 +168,9 @@ Every event also fans out to active matching `webhookEndpoints` as deduped `webh
 ## Crons (`convex/crons.ts`)
 
 - Daily 03:05 UTC: `filesGateway.files.purgeOrphanedFiles` (pending uploads older than 24h, flagged rows older than 30d).
+- Daily 04:15 UTC: `content.moderationQueue.purgeModerationTasks` (terminal moderation tasks older than 30 days, batches of 200).
 - Every 30s: `bookings.outbox.processDomainEvents`.
-- Every minute: `notify.queue.deliverDueNotifications`, `notify.reminders.dispatchDueReminders`, `webhooks.delivery.dispatchDueWebhookDeliveries`.
+- Every minute: `notify.queue.deliverDueNotifications`, `notify.reminders.dispatchDueReminders`, `webhooks.delivery.dispatchDueWebhookDeliveries`, `content.moderationQueue.processDueModerationTasks`.
 
 ## Testing, verification, and gates
 

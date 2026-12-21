@@ -6,6 +6,7 @@ import { checkInCodeFor } from "../../shared/checkin";
 import { toCsv } from "../../shared/csv";
 import { validateForm } from "../../shared/forms";
 import type { Doc, Id } from "../_generated/dataModel";
+import { isPubliclyVisibleModeration } from "../content/moderationQueue";
 import { writeAudit } from "../lib/audit";
 import {
   type Actor,
@@ -106,6 +107,9 @@ export async function recountAndPromote(
 function assertEventTypeAvailable(eventType: Doc<"eventTypes">): void {
   if (eventType.availability === "unavailable") {
     throw new ConvexError("Event type is unavailable for registration");
+  }
+  if (!isPubliclyVisibleModeration(eventType.moderationStatus)) {
+    throw new ConvexError("Event type is not available");
   }
 }
 

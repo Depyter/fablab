@@ -371,7 +371,7 @@ describe("Phase 5 publishing & discovery", () => {
         timeZone: "Asia/Manila",
         durationMinutes: 60,
         capacity: 5,
-        tags: ["x".repeat(41)],
+        tags: ["x".repeat(51)],
       }),
     ).rejects.toThrow(/tag/);
     await expect(
@@ -395,7 +395,7 @@ describe("Phase 5 publishing & discovery", () => {
         timeZone: "Asia/Manila",
         durationMinutes: 60,
         capacity: 5,
-        category: "c".repeat(81),
+        category: "c".repeat(101),
       }),
     ).rejects.toThrow(/category/);
 
@@ -620,13 +620,13 @@ describe("Phase 5 publishing & discovery", () => {
     await expect(
       ctx.t.query(api.publishing.discovery.listPublicEventTypes, {
         orgSlug: "discovery-lab",
-        category: "c".repeat(81),
+        category: "c".repeat(101),
       }),
     ).rejects.toThrow(/category/);
     await expect(
       ctx.t.query(api.publishing.discovery.listPublicEventTypes, {
         orgSlug: "discovery-lab",
-        tag: "t".repeat(41),
+        tag: "t".repeat(51),
       }),
     ).rejects.toThrow(/tag/);
     const limited = await ctx.t.query(

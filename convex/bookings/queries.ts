@@ -35,11 +35,20 @@ function relationshipFor(
 
 type FileResolveCtx = Parameters<typeof resolveFileRef>[0];
 
+export interface BookingFileDto {
+  fileId: Id<"fileRecords">;
+  url: string;
+  originalName: string;
+  mimeType: string;
+  status: Doc<"fileRecords">["status"];
+  moderationStatus: Doc<"fileRecords">["moderationStatus"];
+}
+
 async function resolveEligibleFiles(
   ctx: FileResolveCtx,
   fileIds: ReadonlyArray<Id<"fileRecords">>,
-) {
-  const out = [];
+): Promise<Array<BookingFileDto>> {
+  const out: Array<BookingFileDto> = [];
   const seen = new Set<string>();
   for (const fileId of fileIds) {
     const ref = await resolveFileRef(ctx, fileId);
@@ -53,7 +62,14 @@ async function resolveEligibleFiles(
       continue;
     }
     seen.add(ref.fileId);
-    out.push(ref);
+    out.push({
+      fileId: ref.fileId,
+      url: ref.url,
+      originalName: ref.originalName,
+      mimeType: ref.mimeType,
+      status: ref.status,
+      moderationStatus: ref.moderationStatus,
+    });
   }
   return out;
 }
@@ -426,8 +442,6 @@ export const getBookingDetails = authzQuery({
           tags: validEventType.tags ?? [],
           registrationMode: validEventType.registrationMode ?? "open",
           status: validEventType.status,
-          imagesStorageIds: validEventType.imagesStorageIds ?? [],
-          sampleStorageIds: validEventType.sampleStorageIds ?? [],
           requirements: validEventType.requirements ?? [],
           fileTypes: validEventType.fileTypes ?? [],
           availableDays: validEventType.availableDays ?? [],
@@ -636,12 +650,7 @@ export const getBookingDetails = authzQuery({
           paymentMode: legacyReceiptMode(latestRecordedPayment.mode),
           proof: latestRecordedPayment.proofNote,
           proofNote: latestRecordedPayment.proofNote,
-          // Legacy receipt alias keeps the frontend ReceiptFile shape; the
-          // compatibility storageId mirrors fileId (never the raw storage id).
-          resolvedFiles: latestRecordedPayment.proofFiles.map((file) => ({
-            ...file,
-            storageId: file.fileId,
-          })),
+          resolvedFiles: latestRecordedPayment.proofFiles,
           proofFiles: latestRecordedPayment.proofFiles,
           amountCents: latestRecordedPayment.amountCents,
           status: latestRecordedPayment.status,

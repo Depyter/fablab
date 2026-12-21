@@ -5,6 +5,8 @@
 import { ConvexError, v } from "convex/values";
 import { zonedDayBounds } from "../../shared/zonedTime";
 import type { Doc, Id } from "../_generated/dataModel";
+import { isModerationStaff } from "../content/moderation";
+import { isPubliclyVisibleModeration } from "../content/moderationQueue";
 import { authzQuery, requireOrganization, requirePolicy } from "../lib/authz";
 import { getSafeProfilePicUrl } from "../lib/profileHelpers";
 
@@ -60,10 +62,7 @@ export const listWorkshopEvents = authzQuery({
       throw new ConvexError("startTime must be a finite epoch-ms timestamp");
     }
     const status = args.status ?? "upcoming";
-    const isStaffTier =
-      ctx.actor.orgRole === "owner" ||
-      ctx.actor.orgRole === "admin" ||
-      ctx.actor.orgRole === "staff";
+    const isStaffTier = isModerationStaff(ctx.actor);
     const now = Date.now();
     const todayStart = zonedDayBounds(org.timeZone, now).startMs;
 
@@ -198,7 +197,8 @@ export const listWorkshopEvents = authzQuery({
       if (!isStaffTier) {
         if (
           eventType.status !== "active" ||
-          eventType.visibility === "private"
+          eventType.visibility === "private" ||
+          !isPubliclyVisibleModeration(eventType.moderationStatus)
         ) {
           continue;
         }

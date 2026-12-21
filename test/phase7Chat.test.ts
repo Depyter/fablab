@@ -583,6 +583,8 @@ describe("Phase 7.2 comms chat gaps", () => {
       profilePicUrl: expect.any(String),
     });
     expect(presence[0]).not.toHaveProperty("email");
+    expect(JSON.stringify(presence)).not.toMatch(/storageId/i);
+    expect(JSON.stringify(presence)).not.toContain(pic.storageId);
     await flushScheduledFunctions(ctx.t);
   });
 
@@ -822,6 +824,9 @@ describe("Phase 7.2 comms chat gaps", () => {
       originalName: "harley.png",
       fileType: "image/png",
     });
+    expect(page1.page[0]?.files[0]).not.toHaveProperty("storageId");
+    expect(JSON.stringify(page1)).not.toMatch(/storageId/i);
+    expect(JSON.stringify(page1)).not.toContain(harleyFile.storageId);
     expect(page1.page[0]?.sender).toBe("Harley");
     expect(page1.page[0]?.senderRole).toBe("client");
     expect(page1.page[0]?.createdAt).toBeTypeOf("number");

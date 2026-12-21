@@ -9,6 +9,7 @@ import { ConvexError, v } from "convex/values";
 import { hasPlatformPrivilege } from "../../shared/policy";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
+import { isPubliclyVisibleModeration } from "../content/moderationQueue";
 import { authzQuery, requireOrganization, requirePolicy } from "../lib/authz";
 
 const DAY_MS = 86_400_000;
@@ -138,7 +139,13 @@ export const getCalendarFrame = authzQuery({
     const services = [];
     for (const eventType of sortedEventTypes) {
       if (eventType.organizationId !== org._id) continue;
-      if (!staffTier && eventType.visibility === "private") continue;
+      if (
+        !staffTier &&
+        (eventType.visibility === "private" ||
+          !isPubliclyVisibleModeration(eventType.moderationStatus))
+      ) {
+        continue;
+      }
       services.push({
         _id: eventType._id,
         name: eventType.name,
@@ -421,6 +428,20 @@ async function loadServiceCalendarBookings(
     if (!(startTime < rangeEnd && endTime > rangeStart)) continue;
     const serviceId = booking.eventTypeId ?? occurrence?.eventTypeId;
     if (!serviceId) continue;
+    if (!staffTier) {
+      const eventType = await getEventTypeCached(
+        ctx,
+        caches,
+        serviceId,
+        organizationId,
+      );
+      if (
+        !eventType ||
+        !isPubliclyVisibleModeration(eventType.moderationStatus)
+      ) {
+        continue;
+      }
+    }
     const clientName = await getClientNameCached(
       ctx,
       caches,
@@ -453,6 +474,12 @@ async function loadServiceCalendarBookings(
         organizationId,
       );
       if (!eventType) continue;
+      if (
+        !staffTier &&
+        !isPubliclyVisibleModeration(eventType.moderationStatus)
+      ) {
+        continue;
+      }
       const remaining = Math.max(
         0,
         occurrence.capacity - occurrence.registeredCount,
@@ -527,6 +554,20 @@ async function loadResourceCalendarBookings(
     }
     const serviceId = booking.eventTypeId ?? occurrence?.eventTypeId;
     if (!serviceId) continue;
+    if (!staffTier) {
+      const eventType = await getEventTypeCached(
+        ctx,
+        caches,
+        serviceId,
+        organizationId,
+      );
+      if (
+        !eventType ||
+        !isPubliclyVisibleModeration(eventType.moderationStatus)
+      ) {
+        continue;
+      }
+    }
     const canSeeDetails =
       staffTier || booking.participantProfileId === actorProfileId;
     if (canSeeDetails) {
@@ -590,6 +631,12 @@ async function loadResourceCalendarBookings(
         organizationId,
       );
       if (!eventType) continue;
+      if (
+        !staffTier &&
+        !isPubliclyVisibleModeration(eventType.moderationStatus)
+      ) {
+        continue;
+      }
       const remaining = Math.max(
         0,
         occurrence.capacity - occurrence.registeredCount,

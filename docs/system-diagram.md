@@ -51,7 +51,7 @@ flowchart TB
         CAL["calendar/booking.ts<br/>read model"]
         COMMS["comms/<br/>chat · presence"]
         FILES["filesGateway/<br/>files · claims · moderationPolicy"]
-        CONTENT["content/moderation.ts<br/>text preflight"]
+        CONTENT["content/<br/>moderation.ts + moderationQueue.ts<br/>text preflight + queued moderation"]
         NOTIFY["notify/<br/>queue · templates · settings · reminders<br/>announcements · preferences · resend"]
         PUBMOD["publishing/discovery.ts<br/>public DTOs + iCal"]
         REP["reporting/exports.ts<br/>analytics + CSV"]
@@ -68,7 +68,7 @@ flowchart TB
     end
 
     subgraph JOBS["Crons + scheduler"]
-        CRON["daily 03:05 UTC: files purge<br/>30s: outbox<br/>1m: notifications · reminders · webhooks"]
+        CRON["daily 03:05 files purge · 04:15 moderation retention<br/>30s: outbox<br/>1m: notifications · reminders · webhooks · moderation tasks"]
     end
 
     subgraph EXT["External services"]
@@ -109,10 +109,12 @@ flowchart TB
     EVT -->|"outbox events"| OUTBOX
     COMMS -->|"gateway attachments"| FILES
     COMMS -->|"moderation action"| OAI
+    CONTENT -->|"queued moderation action"| OAI
     FILES --> OAI
     FILES --> STOR
     CONTENT --> OAI
     NOTIFY --> RES --> RESEND
+    RESEND -.->|"signed webhook events"| HTTP["http.ts /resend-webhook"]
     OUTBOX -->|"system messages/archival"| COMMS
     OUTBOX -->|"notification + reminder enqueue"| NOTIFY
     OUTBOX -->|"fan-out deliveries"| WH
@@ -200,6 +202,7 @@ erDiagram
 | Comms                        | `commsConversations`, `commsMembers`, `commsThreads`, `commsMessages`, `commsReads`, `commsPresence`                                                     |
 | Notifications                | `notificationTemplates`, `notificationSettings`, `notifications`, `notificationDeliveries`, `reminders`, `commsAnnouncements`, `notificationPreferences` |
 | Webhooks                     | `webhookEndpoints`, `webhookDeliveries`                                                                                                                  |
+| Moderation                   | `moderationTasks` (leased queue + retention); moderation status fields on event types/catalog/bookings                                                   |
 
 Deleted at cutover: legacy tables `files`, `services`, `resources`, `materials`, `resourceUsage`, `projects`, `workshopSessions`, `receipts`, `rooms`, `roomMembers`, `threads`, `threadReads`, `messages`, and the temporary `phase7MigrationMap`. No legacy tables remain.
 
@@ -340,7 +343,7 @@ Kind-specific differences: `service_job` includes `claimed` and allocates materi
 3. **Money & pricing immutable once frozen.** Integer centavos; line quotes frozen at creation; catalog edits never re-derive history; explicit line pricing edits are staff operations recorded on lines.
 4. **One lifecycle engine.** Declarative workflows per booking kind + shared `workflowEngine`; side effects derive from emitted events.
 5. **Authz matrix enforced everywhere.** `authz*` wrappers + `shared/policy.ts` `requirePolicy`; suspensions/membership enforced before handlers; presence keyed by authenticated profile id.
-6. **Server-side validation & moderation.** Strict validators, bounds and enum checks; file moderation checks all results, magic-byte sniffing, fail-closed eligibility; text moderation preflight is an authenticated action; chat messages get server-side moderation scheduling.
+6. **Server-side validation & moderation.** Strict validators, bounds and enum checks; file moderation checks all results, magic-byte sniffing, fail-closed eligibility; text moderation preflight is an authenticated org-scoped action and catalog/booking free text is queued server-side with lease/retry/retention, fail-closed no-key behavior, public/non-staff visibility gating, and staff retry; chat messages get server-side moderation scheduling.
 7. **One file gateway.** Claims/URL resolution/gateway eligibility centralized in `filesGateway/`; flagged files never claimable/servable; purge has grace period.
 8. **Public DTOs are projections.** Public discovery/availability DTOs expose only published/public data and opaque slots; never emails, memberships, payments, or internal costs (staff get cost fields only in staff-tier DTOs).
 9. **Shared pure kernel, no `src/` imports from Convex.** Time/workflow/pricing/availability/policy/etc. live in `shared/`; `convex/` never imports React/browser code.
@@ -371,7 +374,7 @@ convex/
            announcements.ts, preferences.ts, resend.ts)
   filesGateway/ (files.ts, claims.ts, moderationPolicy.ts)
   publishing/ (discovery.ts)
-  content/ (moderation.ts)
+  content/ (moderation.ts, moderationQueue.ts)
   reporting/ (exports.ts)
   webhooks/ (endpoints.ts, delivery.ts)
   calendar/ (booking.ts)
@@ -408,16 +411,16 @@ Actual execution/verification evidence per phase is recorded in [`docs/rebuild-p
 
 ## 9. Keep / Fix / Drop disposition (pre-rebuild → current)
 
-| Pre-rebuild                                                       | Disposition                                                                                                                                      |
-| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Better Auth component + Google/preview split                      | **Kept**; added onCreate/onUpdate/onDelete trigger sync, ban mirroring/session revocation, platform privileges                                   |
-| `authQuery/authMutation` wrappers                                 | **Replaced** by `authzQuery/authzMutation/authzAction` with suspension + org membership + rate limits + policy                                   |
-| `projects/helper.ts` god-helper                                   | **Split** into `bookings/lifecycle`, `bookings/payments`, `bookings/outbox`, `shared/pricingEngine`, stock ledger in `catalog/materials`         |
-| Tuple join `(service,startTime,date)` + `usedUpSlots`             | **Dropped**; event occurrences/series + `occurrenceId` FK, seat counts in-tx, FIFO waitlist promotion                                            |
-| Invoice re-derivation from current catalog prices                 | **Dropped**; frozen line quotes in centavos + explicit line updates                                                                              |
-| Hourly all-orphan purge, client MIME trust, un-awaited claims     | **Replaced** by files gateway: metadata/auth checks, magic-byte sniff, fail-closed moderation, ownership-checked awaited claims, 24h grace purge |
-| Moderation results[0] / fail-open file eligibility / FE-only text | **Replaced** by all-results aggregation, fail-closed file eligibility, server-side text preflight action + message moderation                    |
-| Chat without membership checks; unauthenticated presence          | **Replaced** by awaited org/conversation membership gates on every endpoint and authenticated profile-keyed presence                             |
-| Single generic email template, no delivery/queue                  | **Replaced** by templates-as-data, idempotent notification queue, Resend component delivery, retries/dead-letter, opt-outs                       |
-| Dead endpoints/fields/indexes/legacy modules                      | **Deleted** at cutover (legacy modules/tables/tests removed; archived map retained)                                                              |
-| `src/lib` imported by Convex                                      | **Fixed**; rules live in `shared/` pure kernel both sides import                                                                                 |
+| Pre-rebuild                                                       | Disposition                                                                                                                                                       |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Better Auth component + Google/preview split                      | **Kept**; added onCreate/onUpdate/onDelete trigger sync, ban mirroring/session revocation, platform privileges                                                    |
+| `authQuery/authMutation` wrappers                                 | **Replaced** by `authzQuery/authzMutation/authzAction` with suspension + org membership + rate limits + policy                                                    |
+| `projects/helper.ts` god-helper                                   | **Split** into `bookings/lifecycle`, `bookings/payments`, `bookings/outbox`, `shared/pricingEngine`, stock ledger in `catalog/materials`                          |
+| Tuple join `(service,startTime,date)` + `usedUpSlots`             | **Dropped**; event occurrences/series + `occurrenceId` FK, seat counts in-tx, FIFO waitlist promotion                                                             |
+| Invoice re-derivation from current catalog prices                 | **Dropped**; frozen line quotes in centavos + explicit line updates                                                                                               |
+| Hourly all-orphan purge, client MIME trust, un-awaited claims     | **Replaced** by files gateway: metadata/auth checks, magic-byte sniff, fail-closed moderation, ownership-checked awaited claims, 24h grace purge                  |
+| Moderation results[0] / fail-open file eligibility / FE-only text | **Replaced** by all-results aggregation, fail-closed file eligibility, queued server-side catalog/booking text moderation + preflight action + message moderation |
+| Chat without membership checks; unauthenticated presence          | **Replaced** by awaited org/conversation membership gates on every endpoint and authenticated profile-keyed presence                                              |
+| Single generic email template, no delivery/queue                  | **Replaced** by templates-as-data, idempotent notification queue, Resend component delivery, retries/dead-letter, opt-outs                                        |
+| Dead endpoints/fields/indexes/legacy modules                      | **Deleted** at cutover (legacy modules/tables/tests removed; archived map retained)                                                                               |
+| `src/lib` imported by Convex                                      | **Fixed**; rules live in `shared/` pure kernel both sides import                                                                                                  |

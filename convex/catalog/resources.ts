@@ -4,6 +4,17 @@ import { hasPlatformPrivilege } from "../../shared/policy";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
 import {
+  assertMaxLength,
+  isModerationStaff,
+  MODERATION_LIMITS,
+  sameTextList,
+} from "../content/moderation";
+import {
+  catalogResourceModerationTexts,
+  enqueueTargetModeration,
+  isPubliclyVisibleModeration,
+} from "../content/moderationQueue";
+import {
   claimGatewayFileIds,
   resolveFileRefForStorageId,
 } from "../filesGateway/claims";
@@ -18,10 +29,10 @@ import {
 async function withImageUrls(
   ctx: Pick<QueryCtx, "db" | "storage">,
   resource: Doc<"catalogResources">,
+  viewerIsStaff: boolean,
 ) {
   const images: Array<{
     fileId: Id<"fileRecords">;
-    storageId: Id<"_storage">;
     url: string;
     originalName: string;
     mimeType: string;
@@ -31,17 +42,60 @@ async function withImageUrls(
     if (!ref || ref.url === null) continue;
     images.push({
       fileId: ref.fileId,
-      storageId: ref.storageId,
       url: ref.url,
       originalName: ref.originalName,
       mimeType: ref.mimeType,
     });
   }
   return {
-    ...resource,
+    _id: resource._id,
+    organizationId: resource.organizationId,
+    name: resource.name,
+    category: resource.category,
+    type: resource.type,
+    description: resource.description,
+    status: resource.status,
+    quantityTotal: resource.quantityTotal,
     images,
     imageUrls: images.map((image) => image.url),
+    ...(viewerIsStaff && resource.moderationStatus !== undefined
+      ? { moderationStatus: resource.moderationStatus }
+      : {}),
+    ...(viewerIsStaff && resource.moderationCategory !== undefined
+      ? { moderationCategory: resource.moderationCategory }
+      : {}),
+    ...(viewerIsStaff && resource.moderationTaskId !== undefined
+      ? { moderationTaskId: resource.moderationTaskId }
+      : {}),
   };
+}
+
+function validateResourceText(args: {
+  name?: string;
+  category?: string;
+  type?: string;
+  description?: string;
+}): void {
+  if (args.name !== undefined) {
+    assertMaxLength(args.name, "name", MODERATION_LIMITS.maxTitleLength);
+  }
+  if (args.category !== undefined) {
+    assertMaxLength(
+      args.category,
+      "category",
+      MODERATION_LIMITS.maxCategoryLength,
+    );
+  }
+  if (args.type !== undefined) {
+    assertMaxLength(args.type, "type", MODERATION_LIMITS.maxTypeLength);
+  }
+  if (args.description !== undefined) {
+    assertMaxLength(
+      args.description,
+      "description",
+      MODERATION_LIMITS.maxDescriptionLength,
+    );
+  }
 }
 
 export const createResource = authzMutation({
@@ -63,6 +117,7 @@ export const createResource = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "catalog.manage");
+    validateResourceText(args);
     if (!Number.isSafeInteger(args.quantityTotal) || args.quantityTotal < 1) {
       throw new ConvexError("quantityTotal must be a positive integer");
     }
@@ -94,6 +149,12 @@ export const createResource = authzMutation({
         imageFileIds: storageIds,
       });
     }
+    await enqueueTargetModeration(ctx, {
+      organizationId: org._id,
+      targetType: "catalogResource",
+      targetId: resourceId,
+      texts: catalogResourceModerationTexts(args),
+    });
     await writeAudit(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
@@ -135,6 +196,7 @@ export const updateResource = authzMutation({
     ) {
       throw new ConvexError("quantityTotal must be a positive integer");
     }
+    validateResourceText(args);
     const patch: Partial<Doc<"catalogResources">> = {};
     if (args.name !== undefined) patch.name = args.name;
     if (args.category !== undefined) patch.category = args.category;
@@ -145,6 +207,20 @@ export const updateResource = authzMutation({
       patch.quantityTotal = args.quantityTotal;
     if (Object.keys(patch).length === 0) return;
     await ctx.db.patch("catalogResources", resource._id, patch);
+    const finalResource = { ...resource, ...patch };
+    if (
+      !sameTextList(
+        catalogResourceModerationTexts(resource),
+        catalogResourceModerationTexts(finalResource),
+      )
+    ) {
+      await enqueueTargetModeration(ctx, {
+        organizationId: org._id,
+        targetType: "catalogResource",
+        targetId: resource._id,
+        texts: catalogResourceModerationTexts(finalResource),
+      });
+    }
     await writeAudit(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
@@ -274,11 +350,15 @@ export const listResources = authzQuery({
   handler: async (ctx) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
+    const staff = isModerationStaff(ctx.actor);
     const rows = await ctx.db
       .query("catalogResources")
       .withIndex("by_org_status", (q) => q.eq("organizationId", org._id))
       .collect();
-    return Promise.all(rows.map((r) => withImageUrls(ctx, r)));
+    const visible = staff
+      ? rows
+      : rows.filter((r) => isPubliclyVisibleModeration(r.moderationStatus));
+    return Promise.all(visible.map((r) => withImageUrls(ctx, r, staff)));
   },
 });
 
@@ -291,6 +371,10 @@ export const getResource = authzQuery({
     if (!resource || resource.organizationId !== org._id) {
       throw new ConvexError("Resource not found in this organization");
     }
-    return withImageUrls(ctx, resource);
+    const staff = isModerationStaff(ctx.actor);
+    if (!staff && !isPubliclyVisibleModeration(resource.moderationStatus)) {
+      throw new ConvexError("Resource is not available");
+    }
+    return withImageUrls(ctx, resource, staff);
   },
 });

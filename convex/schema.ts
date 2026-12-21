@@ -106,6 +106,16 @@ export default defineSchema({
     availability: v.optional(
       v.union(v.literal("available"), v.literal("unavailable")),
     ),
+    moderationStatus: v.optional(
+      v.union(
+        v.literal("pending"),
+        v.literal("clean"),
+        v.literal("flagged"),
+        v.literal("failed"),
+      ),
+    ),
+    moderationCategory: v.optional(v.string()),
+    moderationTaskId: v.optional(v.id("moderationTasks")),
     formFields: v.optional(
       v.array(
         v.object({
@@ -234,6 +244,16 @@ export default defineSchema({
     ),
     quantityTotal: v.number(),
     imageFileIds: v.array(v.id("_storage")),
+    moderationStatus: v.optional(
+      v.union(
+        v.literal("pending"),
+        v.literal("clean"),
+        v.literal("flagged"),
+        v.literal("failed"),
+      ),
+    ),
+    moderationCategory: v.optional(v.string()),
+    moderationTaskId: v.optional(v.id("moderationTasks")),
   })
     .index("by_org_status", ["organizationId", "status"])
     .index("by_org_category", ["organizationId", "category"]),
@@ -249,6 +269,16 @@ export default defineSchema({
     costPerUnitCents: v.optional(v.number()),
     color: v.optional(v.string()),
     imageFileId: v.optional(v.id("_storage")),
+    moderationStatus: v.optional(
+      v.union(
+        v.literal("pending"),
+        v.literal("clean"),
+        v.literal("flagged"),
+        v.literal("failed"),
+      ),
+    ),
+    moderationCategory: v.optional(v.string()),
+    moderationTaskId: v.optional(v.id("moderationTasks")),
   }).index("by_org_category", ["organizationId", "category"]),
 
   stockMovements: defineTable({
@@ -357,6 +387,16 @@ export default defineSchema({
     attachmentFileIds: v.optional(v.array(v.id("fileRecords"))),
     archivalDeadline: v.optional(v.number()),
     createdAt: v.optional(v.number()),
+    moderationStatus: v.optional(
+      v.union(
+        v.literal("pending"),
+        v.literal("clean"),
+        v.literal("flagged"),
+        v.literal("failed"),
+      ),
+    ),
+    moderationCategory: v.optional(v.string()),
+    moderationTaskId: v.optional(v.id("moderationTasks")),
   })
     .index("by_org_status", ["organizationId", "status"])
     .index("by_participant", ["participantProfileId"])
@@ -614,7 +654,11 @@ export default defineSchema({
     status: v.union(v.literal("sent"), v.literal("failed")),
     error: v.optional(v.string()),
     providerMessageId: v.optional(v.string()),
-  }).index("by_notification", ["notificationId"]),
+    providerStatus: v.optional(v.string()),
+    providerStatusUpdatedAt: v.optional(v.number()),
+  })
+    .index("by_notification", ["notificationId"])
+    .index("by_provider_message", ["providerMessageId"]),
 
   reminders: defineTable({
     organizationId: v.id("organizations"),
@@ -693,6 +737,35 @@ export default defineSchema({
     .index("by_org", ["organizationId"])
     .index("by_endpoint", ["endpointId"])
     .index("by_event_endpoint", ["eventId", "endpointId"]),
+
+  moderationTasks: defineTable({
+    organizationId: v.id("organizations"),
+    targetType: v.union(
+      v.literal("eventType"),
+      v.literal("catalogResource"),
+      v.literal("catalogMaterial"),
+      v.literal("booking"),
+    ),
+    targetId: v.string(),
+    texts: v.array(v.string()),
+    status: v.union(
+      v.literal("pending"),
+      v.literal("clean"),
+      v.literal("flagged"),
+      v.literal("failed"),
+      v.literal("superseded"),
+    ),
+    attempts: v.number(),
+    nextAttemptAt: v.number(),
+    leaseUntil: v.optional(v.number()),
+    categories: v.optional(v.string()),
+    lastError: v.optional(v.string()),
+  })
+    .index("by_status_next", ["status", "nextAttemptAt"])
+    .index("by_target_status", ["targetType", "targetId", "status"])
+    // Needed for retention purge ordered by creation time rather than nextAttemptAt.
+    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
+    .index("by_status", ["status"]),
 
   paymentIntents: defineTable({
     organizationId: v.id("organizations"),

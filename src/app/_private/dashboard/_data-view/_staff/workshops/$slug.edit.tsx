@@ -86,7 +86,7 @@ export function RouteComponent() {
 
   const initialImages: UploadedFile[] = service.images.map((file, index) => ({
     fileId: file.fileId,
-    storageId: file.storageId,
+    storageId: file.fileId,
     fileName: file.originalName || `Thumbnail ${index + 1}`,
     fileType: file.mimeType || "image/jpeg",
     fileSize: 0,
@@ -96,7 +96,7 @@ export function RouteComponent() {
 
   const initialSamples: UploadedFile[] = service.samples.map((file, index) => ({
     fileId: file.fileId,
-    storageId: file.storageId,
+    storageId: file.fileId,
     fileName: file.originalName || `Sample ${index + 1}`,
     fileType: file.mimeType || "image/jpeg",
     fileSize: 0,

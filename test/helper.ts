@@ -12,6 +12,10 @@ const betterAuthModules = import.meta.glob(
 process.env.RESEND_TEST_MODE = "true";
 process.env.RESEND_API_KEY ??= "test-api-key";
 process.env.DISABLE_SCHEDULED_EMAILS = "true";
+// Existing fixtures stay unaffected by text moderation. Queue tests explicitly
+// unset this flag and never use a developer OPENAI_API_KEY.
+process.env.ALLOW_UNMODERATED_TEXT = "true";
+delete process.env.OPENAI_API_KEY;
 
 export async function flushScheduledFunctions(t: {
   finishAllScheduledFunctions: (advanceTimers: () => void) => Promise<void>;

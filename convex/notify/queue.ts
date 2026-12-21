@@ -568,6 +568,8 @@ export const listNotificationDeliveries = authzQuery({
       status: row.status,
       error: row.error ?? null,
       providerMessageId: row.providerMessageId ?? null,
+      providerStatus: row.providerStatus ?? null,
+      providerStatusUpdatedAt: row.providerStatusUpdatedAt ?? null,
       createdAt: row._creationTime,
     }));
   },

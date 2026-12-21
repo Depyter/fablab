@@ -102,6 +102,20 @@ const RATE_LIMITS = {
     period: MINUTE,
     capacity: 10,
   },
+  // Booking writes: generous buckets to stop spam while normal usage stays far
+  // below the limits.
+  createBooking: {
+    kind: "token bucket" as const,
+    rate: 60,
+    period: MINUTE,
+    capacity: 30,
+  },
+  updateBookingDetails: {
+    kind: "token bucket" as const,
+    rate: 30,
+    period: MINUTE,
+    capacity: 15,
+  },
   // 5 service bookings/min per user (fixed window — no burst allowance)
   createServiceBooking: {
     kind: "fixed window" as const,

@@ -6,6 +6,17 @@ import { hasPlatformPrivilege } from "../../shared/policy";
 import type { Doc, Id } from "../_generated/dataModel";
 import { internalMutation, type QueryCtx } from "../_generated/server";
 import {
+  assertMaxLength,
+  isModerationStaff,
+  MODERATION_LIMITS,
+  sameTextList,
+} from "../content/moderation";
+import {
+  catalogMaterialModerationTexts,
+  enqueueTargetModeration,
+  isPubliclyVisibleModeration,
+} from "../content/moderationQueue";
+import {
   claimGatewayFileIds,
   resolveFileRefForStorageId,
 } from "../filesGateway/claims";
@@ -19,7 +30,6 @@ import {
 
 interface MaterialImageDto {
   fileId: Id<"fileRecords">;
-  storageId: Id<"_storage">;
   url: string;
 }
 
@@ -42,6 +52,15 @@ function toDto(
     color: material.color ?? null,
     imageUrl: image?.url ?? null,
     image,
+    ...(viewerIsStaff && material.moderationStatus !== undefined
+      ? { moderationStatus: material.moderationStatus }
+      : {}),
+    ...(viewerIsStaff && material.moderationCategory !== undefined
+      ? { moderationCategory: material.moderationCategory }
+      : {}),
+    ...(viewerIsStaff && material.moderationTaskId !== undefined
+      ? { moderationTaskId: material.moderationTaskId }
+      : {}),
   };
   return viewerIsStaff
     ? {
@@ -62,13 +81,32 @@ async function resolveMaterialImage(
   if (!ref || ref.url === null) return null;
   return {
     fileId: ref.fileId,
-    storageId: ref.storageId,
     url: ref.url,
   };
 }
 
-function isStaffTier(role: string | null): boolean {
-  return role === "owner" || role === "admin" || role === "staff";
+function validateMaterialText(args: {
+  name?: string;
+  category?: string;
+  unit?: string;
+  color?: string;
+}): void {
+  if (args.name !== undefined) {
+    assertMaxLength(args.name, "name", MODERATION_LIMITS.maxTitleLength);
+  }
+  if (args.category !== undefined) {
+    assertMaxLength(
+      args.category,
+      "category",
+      MODERATION_LIMITS.maxCategoryLength,
+    );
+  }
+  if (args.unit !== undefined) {
+    assertMaxLength(args.unit, "unit", MODERATION_LIMITS.maxUnitLength);
+  }
+  if (args.color !== undefined) {
+    assertMaxLength(args.color, "color", MODERATION_LIMITS.maxColorLength);
+  }
 }
 
 async function loadMaterial(
@@ -105,6 +143,7 @@ export const createMaterial = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "catalog.manage");
+    validateMaterialText(args);
     if (
       !Number.isSafeInteger(args.initialStockMilli) ||
       args.initialStockMilli < 0
@@ -151,6 +190,12 @@ export const createMaterial = authzMutation({
         });
       }
     }
+    await enqueueTargetModeration(ctx, {
+      organizationId: org._id,
+      targetType: "catalogMaterial",
+      targetId: materialId,
+      texts: catalogMaterialModerationTexts(args),
+    });
     await writeAudit(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
@@ -182,6 +227,7 @@ export const updateMaterial = authzMutation({
     assertNonNegativeInt(args.reorderThresholdMilli, "reorderThresholdMilli");
     assertNonNegativeInt(args.unitPriceCents, "unitPriceCents");
     assertNonNegativeInt(args.costPerUnitCents, "costPerUnitCents");
+    validateMaterialText(args);
     const patch: Partial<Doc<"catalogMaterials">> = {};
     if (args.name !== undefined) patch.name = args.name;
     if (args.category !== undefined) patch.category = args.category;
@@ -212,6 +258,20 @@ export const updateMaterial = authzMutation({
     }
     if (Object.keys(patch).length === 0) return;
     await ctx.db.patch("catalogMaterials", material._id, patch);
+    const finalMaterial = { ...material, ...patch };
+    if (
+      !sameTextList(
+        catalogMaterialModerationTexts(material),
+        catalogMaterialModerationTexts(finalMaterial),
+      )
+    ) {
+      await enqueueTargetModeration(ctx, {
+        organizationId: org._id,
+        targetType: "catalogMaterial",
+        targetId: material._id,
+        texts: catalogMaterialModerationTexts(finalMaterial),
+      });
+    }
     await writeAudit(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
@@ -393,13 +453,16 @@ export const listMaterials = authzQuery({
   handler: async (ctx) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
-    const staff = isStaffTier(ctx.actor.orgRole);
+    const staff = isModerationStaff(ctx.actor);
     const rows = await ctx.db
       .query("catalogMaterials")
       .withIndex("by_org_category", (q) => q.eq("organizationId", org._id))
       .collect();
+    const visible = staff
+      ? rows
+      : rows.filter((r) => isPubliclyVisibleModeration(r.moderationStatus));
     const out = [];
-    for (const r of rows) {
+    for (const r of visible) {
       const image = await resolveMaterialImage(ctx, r);
       out.push(toDto(r, staff, image));
     }
@@ -413,8 +476,12 @@ export const getMaterial = authzQuery({
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
     const material = await loadMaterial(ctx, args.materialId, org._id);
+    const staff = isModerationStaff(ctx.actor);
+    if (!staff && !isPubliclyVisibleModeration(material.moderationStatus)) {
+      throw new ConvexError("Material is not available");
+    }
     const image = await resolveMaterialImage(ctx, material);
-    return toDto(material, isStaffTier(ctx.actor.orgRole), image);
+    return toDto(material, staff, image);
   },
 });
 

@@ -50,11 +50,12 @@ export function ProjectDetailsContent({
 }: ProjectDetailsContentProps) {
   const resolvedFiles = (project.resolvedFiles ?? []).map((file) => ({
     fileId: file.fileId,
-    storageId: file.storageId,
+    storageId: file.fileId,
     url: file.url,
     mimeType: file.mimeType,
     type: file.mimeType,
     originalName: file.originalName,
+    moderationStatus: file.moderationStatus,
   }));
 
   const [isEditing, setIsEditing] = useState(false);
@@ -85,6 +86,10 @@ export function ProjectDetailsContent({
         fileType: f.mimeType ?? "unknown",
         fileSize: 0,
         uploadedAt: new Date(),
+        moderationStatus:
+          f.moderationStatus === "clean" || f.moderationStatus === "skipped"
+            ? "clean"
+            : undefined,
       })),
     );
   }

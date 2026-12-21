@@ -105,6 +105,8 @@ describe("Phase 7.2 notify resend + template gaps", () => {
       attempt: 1,
       provider: "resend",
       status: "sent",
+      providerStatus: null,
+      providerStatusUpdatedAt: null,
     });
     expect(emailDeliveries[0]?.providerMessageId).toBeTruthy();
 

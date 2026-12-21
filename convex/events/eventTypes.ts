@@ -7,6 +7,19 @@ import { slugifyGeneric } from "../../shared/platformConfig";
 import { hasPlatformPrivilege } from "../../shared/policy";
 import type { Doc, Id } from "../_generated/dataModel";
 import {
+  assertMaxLength,
+  isModerationStaff,
+  MODERATION_LIMITS,
+  normalizeBoundedText,
+  sameTextList,
+  stripModerationMetadata,
+} from "../content/moderation";
+import {
+  enqueueTargetModeration,
+  eventTypeModerationTexts,
+  isPubliclyVisibleModeration,
+} from "../content/moderationQueue";
+import {
   claimGatewayFileIds,
   resolveFileRefsForStorageIds,
 } from "../filesGateway/claims";
@@ -54,9 +67,13 @@ function assertFormDefinition(fields: FieldDef[] | undefined): void {
 }
 
 const MAX_EVENT_DURATION_MINUTES = 31 * 24 * 60;
-const MAX_EVENT_CATEGORY_LENGTH = 80;
-const MAX_EVENT_TAG_LENGTH = 40;
-const MAX_EVENT_TAGS = 20;
+const MAX_EVENT_NAME_LENGTH = MODERATION_LIMITS.maxTitleLength;
+const MAX_EVENT_DESCRIPTION_LENGTH = MODERATION_LIMITS.maxDescriptionLength;
+const MAX_EVENT_CATEGORY_LENGTH = MODERATION_LIMITS.maxCategoryLength;
+const MAX_EVENT_TAG_LENGTH = MODERATION_LIMITS.maxTagLength;
+const MAX_EVENT_TAGS = MODERATION_LIMITS.maxTags;
+const MAX_EVENT_REQUIREMENTS = MODERATION_LIMITS.maxRequirements;
+const MAX_EVENT_REQUIREMENT_LENGTH = MODERATION_LIMITS.maxRequirementLength;
 
 const registrationModeArg = v.optional(
   v.union(v.literal("open"), v.literal("approval")),
@@ -89,7 +106,6 @@ function compareStrings(a: string, b: string): number {
 function resolvedFileDtos(
   refs: Array<{
     fileId: Id<"fileRecords">;
-    storageId: Id<"_storage">;
     url: string | null;
     originalName: string;
     mimeType: string;
@@ -97,7 +113,6 @@ function resolvedFileDtos(
 ) {
   const out: Array<{
     fileId: Id<"fileRecords">;
-    storageId: Id<"_storage">;
     url: string;
     originalName: string;
     mimeType: string;
@@ -106,13 +121,21 @@ function resolvedFileDtos(
     if (ref.url === null) continue;
     out.push({
       fileId: ref.fileId,
-      storageId: ref.storageId,
       url: ref.url,
       originalName: ref.originalName,
       mimeType: ref.mimeType,
     });
   }
   return out;
+}
+
+function stripEventTypeStorageIds(eventType: Doc<"eventTypes">) {
+  const {
+    imagesStorageIds: _imagesStorageIds,
+    sampleStorageIds: _sampleStorageIds,
+    ...rest
+  } = eventType;
+  return rest;
 }
 
 function normalizeCategory(category: string): string | undefined {
@@ -149,6 +172,25 @@ function normalizeTags(tags: string[]): string[] {
     out.push(tag);
   }
   return out;
+}
+
+function normalizeRequirements(requirements: string[]): string[] {
+  if (requirements.length > MAX_EVENT_REQUIREMENTS) {
+    throw new ConvexError(
+      `requirements must contain at most ${MAX_EVENT_REQUIREMENTS} values`,
+    );
+  }
+  for (const requirement of requirements) {
+    if (typeof requirement !== "string") {
+      throw new ConvexError("requirements must be strings");
+    }
+    if (requirement.length > MAX_EVENT_REQUIREMENT_LENGTH) {
+      throw new ConvexError(
+        `each requirement must be at most ${MAX_EVENT_REQUIREMENT_LENGTH} characters`,
+      );
+    }
+  }
+  return requirements;
 }
 
 function assertRecurrenceFields(args: {
@@ -274,6 +316,10 @@ export const createEventType = authzMutation({
         ? normalizeCategory(args.category)
         : undefined;
     const tags = args.tags !== undefined ? normalizeTags(args.tags) : undefined;
+    const requirements =
+      args.requirements !== undefined
+        ? normalizeRequirements(args.requirements)
+        : undefined;
     const availableDays =
       args.availableDays !== undefined
         ? normalizeAvailableDays(args.availableDays)
@@ -301,8 +347,13 @@ export const createEventType = authzMutation({
       }
     }
     assertFormDefinition(args.formFields);
-    const name = args.name.trim();
+    const name = normalizeBoundedText(args.name, "name", MAX_EVENT_NAME_LENGTH);
     if (!name) throw new ConvexError("Event type name must not be empty");
+    assertMaxLength(
+      args.description,
+      "description",
+      MAX_EVENT_DESCRIPTION_LENGTH,
+    );
     const slug =
       slugifyGeneric(args.slug ?? name) || `event-${Date.now().toString(36)}`;
     const existing = await ctx.db
@@ -335,7 +386,7 @@ export const createEventType = authzMutation({
       registrationMode: args.registrationMode,
       status: "active",
       formFields: args.formFields,
-      requirements: args.requirements,
+      requirements,
       fileTypes: args.fileTypes,
       availableDays,
       availability: args.availability ?? "available",
@@ -376,6 +427,18 @@ export const createEventType = authzMutation({
         sampleStorageIds: claimed.map((file) => file.storageId),
       });
     }
+    await enqueueTargetModeration(ctx, {
+      organizationId: org._id,
+      targetType: "eventType",
+      targetId: eventTypeId,
+      texts: eventTypeModerationTexts({
+        name,
+        description: args.description,
+        requirements,
+        tags,
+        category,
+      }),
+    });
     await writeAudit(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
@@ -399,11 +462,18 @@ export const listEventTypes = authzQuery({
         q.eq("organizationId", org._id).eq("status", "active"),
       )
       .collect();
-    const isStaffTier =
-      ctx.actor.orgRole === "owner" ||
-      ctx.actor.orgRole === "admin" ||
-      ctx.actor.orgRole === "staff";
-    return isStaffTier ? rows : rows.filter((r) => r.visibility !== "private");
+    const staff = isModerationStaff(ctx.actor);
+    const visible = staff
+      ? rows
+      : rows.filter(
+          (r) =>
+            r.visibility !== "private" &&
+            isPubliclyVisibleModeration(r.moderationStatus),
+        );
+    return visible.map((r) => {
+      const stripped = stripEventTypeStorageIds(r);
+      return staff ? stripped : stripModerationMetadata(stripped);
+    });
   },
 });
 
@@ -413,14 +483,17 @@ export const getEventType = authzQuery({
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
     const eventType = await loadEventType(ctx, args.eventTypeId, org._id);
-    const isStaffTier =
-      ctx.actor.orgRole === "owner" ||
-      ctx.actor.orgRole === "admin" ||
-      ctx.actor.orgRole === "staff";
-    if (eventType.visibility === "private" && !isStaffTier) {
-      throw new ConvexError("Forbidden: this event type is private");
+    const staff = isModerationStaff(ctx.actor);
+    if (!staff) {
+      if (eventType.visibility === "private") {
+        throw new ConvexError("Forbidden: this event type is private");
+      }
+      if (!isPubliclyVisibleModeration(eventType.moderationStatus)) {
+        throw new ConvexError("Event type is not available");
+      }
     }
-    return eventType;
+    const stripped = stripEventTypeStorageIds(eventType);
+    return staff ? stripped : stripModerationMetadata(stripped);
   },
 });
 
@@ -429,11 +502,7 @@ export const getEventTypeBySlug = authzQuery({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
-    const isStaffTier =
-      ctx.actor.orgRole === "owner" ||
-      ctx.actor.orgRole === "admin" ||
-      ctx.actor.orgRole === "staff";
-    if (!isStaffTier) {
+    if (!isModerationStaff(ctx.actor)) {
       throw new ConvexError("Forbidden: insufficient-role");
     }
     const slug = args.slug.trim();
@@ -498,7 +567,7 @@ export const getEventTypeBySlug = authzQuery({
       await resolveFileRefsForStorageIds(ctx, eventType.sampleStorageIds ?? []),
     );
     return {
-      ...eventType,
+      ...stripEventTypeStorageIds(eventType),
       priceBook,
       resourceIds,
       materialIds,
@@ -537,11 +606,22 @@ export const updateEventType = authzMutation({
     const eventType = await loadEventType(ctx, args.eventTypeId, org._id);
     const patch: Partial<Doc<"eventTypes">> = {};
     if (args.name !== undefined) {
-      const name = args.name.trim();
+      const name = normalizeBoundedText(
+        args.name,
+        "name",
+        MAX_EVENT_NAME_LENGTH,
+      );
       if (!name) throw new ConvexError("Event type name must not be empty");
       patch.name = name;
     }
-    if (args.description !== undefined) patch.description = args.description;
+    if (args.description !== undefined) {
+      assertMaxLength(
+        args.description,
+        "description",
+        MAX_EVENT_DESCRIPTION_LENGTH,
+      );
+      patch.description = args.description;
+    }
     if (args.timeZone !== undefined) {
       assertValidTimeZone(args.timeZone);
       if (args.timeZone !== eventType.timeZone) {
@@ -610,7 +690,7 @@ export const updateEventType = authzMutation({
       patch.formFields = args.formFields;
     }
     if (args.requirements !== undefined) {
-      patch.requirements = args.requirements;
+      patch.requirements = normalizeRequirements(args.requirements);
     }
     if (args.fileTypes !== undefined) {
       patch.fileTypes = args.fileTypes;
@@ -665,6 +745,17 @@ export const updateEventType = authzMutation({
     }
     if (Object.keys(patch).length === 0) return;
     await ctx.db.patch("eventTypes", eventType._id, patch);
+    const finalEventType = { ...eventType, ...patch };
+    const oldTexts = eventTypeModerationTexts(eventType);
+    const newTexts = eventTypeModerationTexts(finalEventType);
+    if (!sameTextList(oldTexts, newTexts)) {
+      await enqueueTargetModeration(ctx, {
+        organizationId: org._id,
+        targetType: "eventType",
+        targetId: eventType._id,
+        texts: newTexts,
+      });
+    }
     if (args.capacity !== undefined) {
       for (const occ of capacityTargetOccurrences) {
         await ctx.db.patch("occurrences", occ._id, { capacity: args.capacity });

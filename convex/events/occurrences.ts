@@ -12,6 +12,8 @@ import { expandRecurrenceZoned } from "../../shared/zonedTime";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { emitDomainEvent } from "../bookings/events";
+import { isModerationStaff } from "../content/moderation";
+import { isPubliclyVisibleModeration } from "../content/moderationQueue";
 import { writeAudit } from "../lib/audit";
 import {
   authzMutation,
@@ -750,8 +752,12 @@ async function withTypeName(
     };
   },
   occurrence: Doc<"occurrences">,
+  preloadedEventType?: Doc<"eventTypes"> | null,
 ) {
-  const eventType = await ctx.db.get("eventTypes", occurrence.eventTypeId);
+  const eventType =
+    preloadedEventType === undefined
+      ? await ctx.db.get("eventTypes", occurrence.eventTypeId)
+      : preloadedEventType;
   return {
     ...occurrence,
     eventTypeName: eventType?.name ?? "Unknown event",
@@ -781,14 +787,18 @@ export const listUpcomingOccurrences = authzQuery({
       )
       .order("asc")
       .take(500); // bounded scan; filter below may return fewer than limit if most are cancelled
-    const isStaffTier =
-      ctx.actor.orgRole === "owner" ||
-      ctx.actor.orgRole === "admin" ||
-      ctx.actor.orgRole === "staff";
+    const isStaffTier = isModerationStaff(ctx.actor);
     const out = [];
     for (const o of rows) {
       if (o.status !== "scheduled") continue;
-      const dto = await withTypeName(ctx, o);
+      const eventType = await ctx.db.get("eventTypes", o.eventTypeId);
+      if (
+        !isStaffTier &&
+        (!eventType || !isPubliclyVisibleModeration(eventType.moderationStatus))
+      ) {
+        continue;
+      }
+      const dto = await withTypeName(ctx, o, eventType);
       if (dto.eventTypeStatus !== "active") continue;
       if (dto.eventTypeVisibility === "private" && !isStaffTier) continue;
       out.push(dto);
@@ -808,13 +818,12 @@ export const listOccurrencesBySeries = authzQuery({
       throw new ConvexError("Series not found in this organization");
     }
     const eventType = await ctx.db.get("eventTypes", series.eventTypeId);
-    const isStaffTier =
-      ctx.actor.orgRole === "owner" ||
-      ctx.actor.orgRole === "admin" ||
-      ctx.actor.orgRole === "staff";
+    const isStaffTier = isModerationStaff(ctx.actor);
     if (
       !isStaffTier &&
-      (eventType?.status !== "active" || eventType.visibility === "private")
+      (eventType?.status !== "active" ||
+        eventType.visibility === "private" ||
+        !isPubliclyVisibleModeration(eventType.moderationStatus))
     ) {
       throw new ConvexError("Forbidden: this event is not visible to you");
     }

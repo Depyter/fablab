@@ -404,10 +404,14 @@ describe("Phase 7.2 public discovery + extended public DTOs", () => {
     expect(adminDetail.images).toHaveLength(1);
     expect(adminDetail.images[0]).toMatchObject({
       fileId: img.fileId,
-      storageId: img.storageId,
       originalName: "event.png",
+      mimeType: "image/png",
     });
+    expect(adminDetail.images[0]).not.toHaveProperty("storageId");
+    expect(adminDetail).not.toHaveProperty("imagesStorageIds");
+    expect(adminDetail).not.toHaveProperty("sampleStorageIds");
     expect(adminDetail.samples).toHaveLength(1);
+    expect(adminDetail.samples[0]).not.toHaveProperty("storageId");
     await expect(
       ctx.tHarley.query(api.events.eventTypes.getEventTypeBySlug, {
         organizationId,
@@ -855,15 +859,15 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
     expect(resourceDto).toMatchObject({
       _id: resourceId,
       name: "Laser Cutter",
-      imageFileIds: [r1.storageId],
     });
+    expect(resourceDto).not.toHaveProperty("imageFileIds");
     expect(resourceDto.images).toHaveLength(1);
     expect(resourceDto.images[0]).toMatchObject({
       fileId: r1.fileId,
-      storageId: r1.storageId,
       originalName: "res1.png",
       mimeType: "image/png",
     });
+    expect(resourceDto.images[0]).not.toHaveProperty("storageId");
     expect(typeof resourceDto.images[0]?.url).toBe("string");
     expect(resourceDto.imageUrls).toEqual([resourceDto.images[0]?.url]);
 
@@ -921,10 +925,10 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
       imageUrl: expect.any(String),
       image: {
         fileId: m1.fileId,
-        storageId: m1.storageId,
         url: expect.any(String),
       },
     });
+    expect(memberMaterial.image).not.toHaveProperty("storageId");
     expect(memberMaterial).not.toHaveProperty("costPerUnitCents");
     expect(memberMaterial).not.toHaveProperty("currentStockMilli");
     const staffMaterial = await ctx.tMaker.query(

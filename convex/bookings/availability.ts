@@ -5,6 +5,7 @@ import { ConvexError, v } from "convex/values";
 import { zonedDayBounds } from "../../shared/zonedTime";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
+import { isPubliclyVisibleModeration } from "../content/moderationQueue";
 import { publicQuery } from "../lib/authz";
 
 const DAY_MS = 86_400_000;
@@ -60,6 +61,7 @@ export const getBookedTimeSlots = publicQuery({
     // stay allowed for explicit-id access (matching getPublicEventType once a
     // booking page already knows the id); private ones are rejected as empty.
     if (eventType.visibility === "private") return [];
+    if (!isPubliclyVisibleModeration(eventType.moderationStatus)) return [];
 
     const bounds = zonedDayBounds(eventType.timeZone, args.date);
     const slots: BookedSlot[] = [];
