@@ -3,7 +3,7 @@
 import { api } from "@convex/_generated/api";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { ChevronRight, Search, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import {
@@ -14,7 +14,6 @@ import { formatDateTime, formatPHP } from "@/components/admin/shared/format";
 import { PageHeader } from "@/components/admin/shared/page-header";
 import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
 import {
   InputGroup,
   InputGroupAddon,
@@ -64,6 +63,7 @@ function FilterChip({
 }
 
 export function BookingsQueue() {
+  const navigate = useNavigate();
   const [filter, setFilter] = useState<StatusFilter>("all");
   const [search, setSearch] = useState("");
 
@@ -167,14 +167,14 @@ export function BookingsQueue() {
 
       <section aria-label="Bookings list" aria-live="polite">
         {bookingsQuery.isPending ? (
-          <Card>
-            <CardContent>
+          <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
+            <div className="grid gap-3 p-4 sm:p-5">
               <Skeleton className="h-14 rounded-xl" />
               <Skeleton className="h-14 rounded-xl" />
               <Skeleton className="h-14 rounded-xl" />
               <Skeleton className="h-14 rounded-xl" />
-            </CardContent>
-          </Card>
+            </div>
+          </div>
         ) : bookingsQuery.isError ? (
           <ErrorState
             title="Couldn’t load bookings"
@@ -186,7 +186,7 @@ export function BookingsQueue() {
             onRetry={() => void bookingsQuery.refetch()}
           />
         ) : visibleBookings.length === 0 ? (
-          <Card>
+          <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
             <EmptyState
               title={
                 search.trim()
@@ -208,9 +208,9 @@ export function BookingsQueue() {
                 ) : undefined
               }
             />
-          </Card>
+          </div>
         ) : (
-          <Card>
+          <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
             {/* Mobile: stacked list rows */}
             <ul className="divide-y divide-border md:hidden">
               {visibleBookings.map((booking) => (
@@ -291,12 +291,19 @@ export function BookingsQueue() {
                   {visibleBookings.map((booking) => (
                     <tr
                       key={booking._id}
-                      className="border-b border-border transition-colors last:border-b-0 hover:bg-muted/50"
+                      onClick={() =>
+                        void navigate({
+                          to: "/admin/bookings/$bookingId",
+                          params: { bookingId: booking._id },
+                        })
+                      }
+                      className="cursor-pointer border-b border-border transition-colors last:border-b-0 hover:bg-muted/50"
                     >
                       <td className="px-4 py-3.5">
                         <Link
                           to="/admin/bookings/$bookingId"
                           params={{ bookingId: booking._id }}
+                          onClick={(event) => event.stopPropagation()}
                           className="rounded-sm font-medium text-foreground underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:outline-none"
                         >
                           {booking.title}
@@ -324,7 +331,7 @@ export function BookingsQueue() {
                 </tbody>
               </table>
             </div>
-          </Card>
+          </div>
         )}
       </section>
     </div>

@@ -463,7 +463,7 @@ export function AdminCalendarPage() {
               className="relative flex-1 border-t border-border"
               style={{ minHeight: 420 }}
             >
-              <div className="absolute inset-x-0 top-6 bottom-3 sm:top-8 sm:bottom-4">
+              <div className="absolute inset-x-0 top-3 bottom-0 sm:top-4">
                 {hours.map((hour) => {
                   const labelOffset =
                     hour === windowStartHour
