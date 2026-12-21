@@ -56,7 +56,14 @@ function MetaItem({
   );
 }
 
-export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
+export function BookingDetail({
+  bookingId,
+  inPeek = false,
+}: {
+  bookingId: Id<"bookings">;
+  /** Rendered inside the Today side-peek sheet: hide the page back-link. */
+  inPeek?: boolean;
+}) {
   const detailQuery = useQuery(
     convexQuery(api.bookings.queries.getBookingDetails, { bookingId }),
   );
@@ -68,7 +75,7 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
   if (detailQuery.isPending) {
     return (
       <div className="grid gap-6">
-        <Skeleton className="h-6 w-32" />
+        {inPeek ? null : <Skeleton className="h-6 w-32" />}
         <Skeleton className="h-10 w-72" />
         <Skeleton className="h-40 rounded-2xl" />
         <Skeleton className="h-64 rounded-2xl" />
@@ -80,7 +87,7 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
   if (detailQuery.isError || !detailQuery.data) {
     return (
       <div className="grid gap-4">
-        <BackLink />
+        {inPeek ? null : <BackLink />}
         <ErrorState
           title="Couldn’t load this booking"
           message={
@@ -121,7 +128,7 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
   return (
     <div className="grid gap-6">
       <div className="grid gap-3">
-        <BackLink />
+        {inPeek ? null : <BackLink />}
         <header className="grid gap-2">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
             <h1 className="text-[1.625rem] leading-tight font-medium tracking-tight sm:text-[1.875rem]">

@@ -9,9 +9,16 @@ import { convexQuery } from "@convex-dev/react-query";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useMutation } from "convex/react";
-import { ArrowRight, Check, ChevronRight, LoaderCircle } from "lucide-react";
+import {
+  ArrowRight,
+  Check,
+  ChevronRight,
+  ExternalLink,
+  LoaderCircle,
+} from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { BookingDetail } from "@/components/admin/bookings/booking-detail";
 import { BookingTypeBadge } from "@/components/admin/shared/badges";
 import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import {
@@ -25,13 +32,22 @@ import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import { DeliveryIssuesSection } from "@/components/admin/today/today-sections";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 
 type FilterKey = "all" | "bookings" | "payments" | "approvals" | "holds";
 
 const LINK_ROW_CLASS =
-  "group/row flex min-h-16 items-center gap-2.5 px-4 py-3 transition-colors hover:bg-muted/50 focus-visible:outline-offset-[-2px] sm:min-h-[4.125rem] sm:gap-4 sm:px-5";
+  "group/row flex w-full min-h-16 items-center gap-2.5 px-4 py-3 text-left transition-colors hover:bg-muted/50 focus-visible:outline-offset-[-2px] sm:min-h-[4.125rem] sm:gap-4 sm:px-5";
 const STATIC_ROW_CLASS =
   "flex min-h-16 flex-wrap items-start gap-x-2.5 gap-y-2.5 px-4 py-3 sm:min-h-[4.125rem] sm:flex-nowrap sm:items-center sm:gap-4 sm:px-5";
 const ROW_ACTION_CLASS =
@@ -141,6 +157,9 @@ export function TodayInbox() {
   );
   const [busyId, setBusyId] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterKey>("all");
+  const [peekBookingId, setPeekBookingId] = useState<Id<"bookings"> | null>(
+    null,
+  );
 
   const invalidate = () => {
     void queryClient.invalidateQueries();
@@ -278,10 +297,11 @@ export function TodayInbox() {
       zeroCopy: "No bookings are waiting for a decision.",
       count: counts.bookings,
       rows: data.decisions.map((row) => (
-        <Link
+        <button
           key={row.bookingId}
-          to="/admin/bookings/$bookingId"
-          params={{ bookingId: row.bookingId }}
+          type="button"
+          aria-haspopup="dialog"
+          onClick={() => setPeekBookingId(row.bookingId)}
           className={LINK_ROW_CLASS}
         >
           <span className="min-w-0 flex-1">
@@ -314,7 +334,7 @@ export function TodayInbox() {
             aria-hidden="true"
             className="size-[18px] shrink-0 text-muted-foreground sm:hidden"
           />
-        </Link>
+        </button>
       )),
     },
     {
@@ -349,13 +369,11 @@ export function TodayInbox() {
           </div>
           <div className="w-full shrink-0 sm:w-auto">
             {row.bookingStatus === "claimed" ? (
-              <Button variant="outline" asChild>
-                <Link
-                  to="/admin/bookings/$bookingId"
-                  params={{ bookingId: row.bookingId }}
-                >
-                  Review
-                </Link>
+              <Button
+                variant="outline"
+                onClick={() => setPeekBookingId(row.bookingId)}
+              >
+                Review
               </Button>
             ) : (
               <Button
@@ -430,10 +448,11 @@ export function TodayInbox() {
       zeroCopy: "No payment holds are expiring soon.",
       count: counts.holds,
       rows: data.expiringIntents.map((row) => (
-        <Link
+        <button
           key={row.intentId}
-          to="/admin/bookings/$bookingId"
-          params={{ bookingId: row.bookingId }}
+          type="button"
+          aria-haspopup="dialog"
+          onClick={() => setPeekBookingId(row.bookingId)}
           className={LINK_ROW_CLASS}
         >
           <span className="min-w-0 flex-1">
@@ -473,7 +492,7 @@ export function TodayInbox() {
             aria-hidden="true"
             className="size-[18px] shrink-0 text-muted-foreground sm:hidden"
           />
-        </Link>
+        </button>
       )),
     },
   ];
@@ -558,7 +577,7 @@ export function TodayInbox() {
   return (
     <div className="grid gap-6">
       {header}
-      <div className="grid items-start gap-4 sm:gap-5 xl:grid-cols-[minmax(0,1fr)_360px]">
+      <div className="grid items-start gap-4 sm:gap-5 lg:grid-cols-[minmax(0,1fr)_340px]">
         {waitingCount === 0 ? (
           <section aria-labelledby="queue-heading" className="min-w-0">
             <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
@@ -618,6 +637,9 @@ export function TodayInbox() {
         )}
 
         <div className="grid min-w-0 gap-4 sm:gap-5">
+          {hasDelivery ? (
+            <DeliveryIssuesSection failures={data.deliveryFailures} />
+          ) : null}
           <section aria-labelledby="today-schedule-heading" className="min-w-0">
             <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
               <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3.5 sm:px-5">
@@ -643,9 +665,10 @@ export function TodayInbox() {
                     const nextStep = scheduleNextStep(row);
                     return (
                       <li key={row.bookingId}>
-                        <Link
-                          to="/admin/bookings/$bookingId"
-                          params={{ bookingId: row.bookingId }}
+                        <button
+                          type="button"
+                          aria-haspopup="dialog"
+                          onClick={() => setPeekBookingId(row.bookingId)}
                           className={LINK_ROW_CLASS}
                         >
                           <span className="min-w-0 flex-1">
@@ -690,7 +713,7 @@ export function TodayInbox() {
                             aria-hidden="true"
                             className="shrink-0 text-muted-foreground sm:hidden"
                           />
-                        </Link>
+                        </button>
                         <p className="px-4 pb-3 text-xs text-muted-foreground sm:hidden">
                           Next: {nextStep.label}
                         </p>
@@ -701,12 +724,45 @@ export function TodayInbox() {
               )}
             </div>
           </section>
-
-          {hasDelivery ? (
-            <DeliveryIssuesSection failures={data.deliveryFailures} />
-          ) : null}
         </div>
       </div>
+
+      {peekBookingId ? (
+        <Sheet
+          open
+          onOpenChange={(open) => {
+            if (!open) setPeekBookingId(null);
+          }}
+        >
+          <SheetContent
+            side="right"
+            className="flex w-full flex-col sm:max-w-2xl lg:max-w-3xl"
+          >
+            <SheetHeader>
+              <SheetTitle>Booking preview</SheetTitle>
+              <SheetDescription>
+                Review and act on this booking without leaving Today.
+              </SheetDescription>
+            </SheetHeader>
+            <ScrollArea className="min-h-0 flex-1">
+              <div className="p-4 sm:p-6">
+                <BookingDetail bookingId={peekBookingId} inPeek />
+              </div>
+            </ScrollArea>
+            <SheetFooter>
+              <Button asChild>
+                <Link
+                  to="/admin/bookings/$bookingId"
+                  params={{ bookingId: peekBookingId }}
+                >
+                  Open full page
+                  <ExternalLink aria-hidden="true" />
+                </Link>
+              </Button>
+            </SheetFooter>
+          </SheetContent>
+        </Sheet>
+      ) : null}
     </div>
   );
 }
