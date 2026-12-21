@@ -2,7 +2,7 @@
 // retry buttons — workers retry automatically and dead-letter after 5
 // attempts), files attention, and the quiet-log footer summary.
 import { Link } from "@tanstack/react-router";
-import { ArrowRight, FolderOpen, TriangleAlert } from "lucide-react";
+import { ArrowRight } from "lucide-react";
 import { relativeLabel } from "@/components/admin/shared/format";
 import { Button } from "@/components/ui/button";
 import {
@@ -105,19 +105,14 @@ export function DeliveryIssuesSection({
     >
       <Card className="gap-0 overflow-hidden rounded-2xl border-destructive/40 py-0">
         <CardHeader className="px-4 pt-5 pb-4 sm:px-5">
-          <div className="flex items-center gap-3">
-            <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-destructive/10 text-destructive">
-              <TriangleAlert className="size-5" />
-            </span>
-            <div className="min-w-0 flex-1">
-              <h2 className="text-base font-medium tracking-tight text-destructive">
-                Delivery issues
-              </h2>
-              <p className="font-mono text-[11px] tracking-wide text-muted-foreground">
-                {total} dead-lettered / failing
-                {failures.countsCapped ? " (recent window)" : ""}
-              </p>
-            </div>
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <h2 className="text-base font-medium tracking-tight text-destructive">
+              Delivery issues
+            </h2>
+            <p className="font-mono text-[11px] tracking-wide text-muted-foreground tabular-nums">
+              {total} dead-lettered / failing
+              {failures.countsCapped ? " (recent window)" : ""}
+            </p>
           </div>
           <CardDescription className="mt-1">
             Background deliveries need attention. These retry automatically —
@@ -154,11 +149,6 @@ export function DeliveryIssuesSection({
               />
             ))}
           </ul>
-          <p className="border-t border-border px-4 py-4 text-sm text-muted-foreground sm:px-5">
-            {failures.domainEvents.count} dead-lettered system events ·{" "}
-            {failures.webhooks.count} failing webhook deliveries ·{" "}
-            {failures.notifications.count} dead-lettered notifications
-          </p>
         </CardContent>
       </Card>
     </section>
@@ -174,16 +164,13 @@ export function FilesAttentionSection({ files }: { files: FilesAttention }) {
       className="min-w-0 scroll-mt-24"
     >
       <Card className="gap-0 rounded-2xl py-0">
-        <CardContent className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-3 px-4 py-4 sm:grid-cols-[auto_minmax(0,1fr)_auto] sm:items-center sm:px-5">
-          <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-muted text-foreground sm:row-span-1 row-span-2">
-            <FolderOpen className="size-5" />
-          </span>
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+        <CardContent className="flex flex-wrap items-center gap-x-4 gap-y-3 px-4 py-4 sm:px-5">
+          <div className="min-w-0 flex-1 basis-64">
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
               <h2 className="text-base font-medium tracking-tight">
                 Files attention
               </h2>
-              <span className="font-mono text-[11px] tracking-wide text-muted-foreground">
+              <span className="font-mono text-[11px] tracking-wide text-muted-foreground tabular-nums">
                 {files.flaggedCount} flagged · {files.pendingCount} pending
                 {files.countsCapped ? " (recent window)" : ""}
               </span>
@@ -192,25 +179,19 @@ export function FilesAttentionSection({ files }: { files: FilesAttention }) {
               {files.flaggedCount > 0 ? (
                 <>
                   <span className="font-medium text-destructive">
-                    {files.flaggedCount} flagged{" "}
-                    {files.flaggedCount === 1 ? "file" : "files"}
+                    Flagged files
                   </span>{" "}
-                  can't be claimed or served until reviewed.
+                  can&apos;t be claimed or served until reviewed.
                 </>
               ) : (
                 "No flagged files."
               )}{" "}
-              {files.pendingCount}{" "}
-              {files.pendingCount === 1 ? "file is" : "files are"} still pending
-              moderation.
+              {files.pendingCount > 0
+                ? "Files are still pending moderation."
+                : null}
             </p>
-            {files.flagged.length > 0 ? (
-              <p className="mt-1 truncate text-sm text-muted-foreground">
-                {files.flagged.map((file) => file.originalName).join(" · ")}
-              </p>
-            ) : null}
           </div>
-          <div className="col-start-2 justify-self-start sm:col-start-3 sm:row-start-1 sm:justify-self-end">
+          <div className="shrink-0">
             <Button variant="outline" asChild>
               <Link to="/admin/files">
                 Review files
@@ -224,19 +205,16 @@ export function FilesAttentionSection({ files }: { files: FilesAttention }) {
   );
 }
 
-export function QuietLogCard({ waitingCount }: { waitingCount: number }) {
-  // Text-only summary from the inbox sections above — no derived counts
-  // from other queries (a created-today filter over a capped booking list
-  // would present truncated numbers as exact).
+export function QuietLogCard() {
+  // Number-free footer: waiting counts are stated once, in the
+  // "Needs a person" card header above.
   return (
     <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-1">
       <span className="font-mono text-[11px] font-medium tracking-widest text-muted-foreground uppercase">
         Quiet log
       </span>
       <p className="text-sm text-muted-foreground">
-        {waitingCount === 0
-          ? "Inbox clear. Delivery issues and files needing attention are reported above when they exist."
-          : `${waitingCount} ${waitingCount === 1 ? "thing needs" : "things need"} you above. Everything else is quiet — new activity will land here as it arrives.`}
+        Everything else is quiet — new activity will appear here.
       </p>
     </div>
   );
