@@ -7,7 +7,8 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PARSERS, runAudit } from "./audit.mjs";
+import { PARSERS, runAudit, splitCommand } from "./audit.mjs";
+import { main } from "./cli.mjs";
 import { loadConfig } from "./config.mjs";
 
 export async function runSelfTest({
@@ -102,8 +103,14 @@ export async function runSelfTest({
         throw new Error(`mutation anchor not found in ${e.file}: ${e.from}`);
       fs.writeFileSync(p, s.replaceAll(e.from, e.to));
     }
-    for (const a of mut.appends ?? [])
-      fs.appendFileSync(path.join(dir, a.file), a.text);
+    for (const a of mut.appends ?? []) {
+      const p = path.join(dir, a.file);
+      if (!fs.existsSync(p))
+        throw new Error(`append target missing (anchor): ${a.file}`);
+      fs.appendFileSync(p, a.text);
+    }
+    for (const d of mut.deletes ?? [])
+      fs.rmSync(path.join(dir, d.file), { force: true });
     for (const w of mut.writes ?? []) {
       const p = path.join(dir, w.file);
       fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -116,6 +123,8 @@ export async function runSelfTest({
 
   const dirs = [];
   let mutantExitOk = false;
+  let mutantTotal = 0;
+  let mutantExit1 = 0;
   try {
     const clean = mkFixture();
     dirs.push(clean);
@@ -164,7 +173,9 @@ export async function runSelfTest({
         JSON.stringify(PARSERS.quintDistinctStates(quintOut)) === "[111,222]" &&
         JSON.stringify(PARSERS.vitestCounts(vitestOut)) ===
           '{"files":33,"tests":300}' &&
-        PARSERS.z3PassCount("PASS  T1 x\nPASS  T2 y\nFAIL  T3 z") === 2;
+        PARSERS.z3PassCount("PASS  T1 x\nPASS  T2 y\nFAIL  T3 z") === 2 &&
+        JSON.stringify(splitCommand(`bun run x --flag "a b"  c`)) ===
+          '["bun","run","x","--flag","a b","c"]';
       axiom(
         "A9/heavy-parsers-pinned",
         parsersOk,
@@ -203,14 +214,29 @@ export async function runSelfTest({
         const m = line.match(/^(PASS|FAIL|WARN|BLOCKED)\s+(\S+) —/);
         if (m) spawnStatus.set(m[2], m[1]);
       }
+      const rendered = new Map(
+        lib.checks.map((c) => [
+          c.id,
+          `${c.status.padEnd(7)} ${c.id} — ${c.evidence}`,
+        ]),
+      );
+      const spawnLines = new Map();
+      for (const line of (r1.stdout ?? "").split("\n")) {
+        const m = line.match(/^(PASS|FAIL|WARN|BLOCKED)\s+(\S+) —/);
+        if (m) spawnLines.set(m[2], line);
+      }
       const agree =
         lib.checks.length > 0 &&
-        lib.checks.every((c) => spawnStatus.get(c.id) === c.status) &&
+        lib.checks.every(
+          (c) =>
+            spawnStatus.get(c.id) === c.status &&
+            spawnLines.get(c.id) === rendered.get(c.id),
+        ) &&
         lib.exitCode === r1.status;
       axiom(
         "A12/library-cli-agreement",
         agree,
-        `runAudit() library verdicts == CLI spawn verdicts on the same tree (${lib.checks.length} checks, exit ${lib.exitCode})`,
+        `runAudit() library rendered lines == CLI spawn lines on the same tree (${lib.checks.length} checks, exit ${lib.exitCode})`,
       );
 
       const stripped = {
@@ -231,10 +257,87 @@ export async function runSelfTest({
       axiom(
         "A13/skip-honesty",
         bareIds.includes("integrity/artifacts-present") &&
-          !bareIds.some(
-            (id) => id.startsWith("z3/") || id.startsWith("lemma/"),
+          !bareIds.some((id) =>
+            ["z3/", "lemma/", "coverage/", "docs/"].some((pre) =>
+              id.startsWith(pre),
+            ),
           ),
         "with z3/lemma/endpoints/docs sections removed, those checks are ABSENT — never emitted as PASS",
+      );
+
+      // A18: configured-but-empty inventories FAIL (in-process).
+      const emptyRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vc-empty-inv-"));
+      dirs.push(emptyRoot);
+      fs.mkdirSync(path.join(emptyRoot, "v"), { recursive: true });
+      fs.mkdirSync(path.join(emptyRoot, "specs"), { recursive: true });
+      fs.mkdirSync(path.join(emptyRoot, "convex"), { recursive: true });
+      fs.writeFileSync(
+        path.join(emptyRoot, "package.json"),
+        JSON.stringify({ name: "empty-inv", scripts: {} }),
+      );
+      fs.writeFileSync(path.join(emptyRoot, "v/x.ts"), "export const y = 1;\n");
+      fs.writeFileSync(path.join(emptyRoot, "z3.mjs"), "// no theorems here\n");
+      const emptyRes = await runAudit({
+        config: {
+          required: ["package.json"],
+          verifiedDir: "v",
+          z3: {
+            file: "z3.mjs",
+            theorems: { T1: ["x"] },
+            symbolRoots: ["v"],
+            testRoots: ["v"],
+          },
+          quint: { specsDir: "specs", script: "verify:quint" },
+          ci: null,
+          drift: [],
+          endpoints: {
+            dir: "convex",
+            corpusDirs: ["v"],
+            allowlistFile: "nope.json",
+          },
+          docs: null,
+          heavy: null,
+          selftest: null,
+        },
+        root: emptyRoot,
+        simulate: false,
+        log: () => {},
+      });
+      const emptyStatus = (id) =>
+        emptyRes.checks.find((c) => c.id === id)?.status;
+      axiom(
+        "A18/empty-inventories-fail",
+        emptyStatus("lemma/verified-linked") === "FAIL" &&
+          emptyStatus("z3/theorems-linked") === "FAIL" &&
+          emptyStatus("quint/package-wiring") === "FAIL" &&
+          emptyStatus("coverage/client-endpoints") === "FAIL" &&
+          emptyRes.exitCode === 1,
+        "0 verified fns / 0 theorems / 0 specs / 0 endpoints all FAIL (never vacuous PASS)",
+      );
+
+      // A19: CLI argument contract (in-process main()).
+      const runCli = async (argv) => {
+        const lines = [];
+        const code = await main(argv, { cwd: root, log: (l) => lines.push(l) });
+        return { code, text: lines.join("\n") };
+      };
+      const h = await runCli(["--help"]);
+      const v = await runCli(["--version"]);
+      const bogus = await runCli(["--bogus-flag"]);
+      const badSamples = await runCli(["--simulate-samples", "abc"]);
+      const noVal = await runCli(["--json"]);
+      const cliOk =
+        h.code === 0 &&
+        h.text.includes("Usage:") &&
+        v.code === 0 &&
+        /\d+\.\d+\.\d+/.test(v.text) &&
+        bogus.code === 2 &&
+        badSamples.code === 2 &&
+        noVal.code === 2;
+      axiom(
+        "A19/cli-args-contract",
+        cliOk,
+        "--help exit 0 + Usage, --version semver, unknown flag / bad --simulate-samples / valueless --json all exit 2 before any audit",
       );
     }
     {
@@ -248,6 +351,12 @@ export async function runSelfTest({
           fs.readFileSync(path.join(mf, "manifest.json"), "utf8"),
         );
         const sum = `${man.counts.PASS} pass, ${man.counts.FAIL} fail`;
+        const manStatus = new Map(man.checks.map((c) => [c.id, c.status]));
+        const stdoutStatus = new Map();
+        for (const line of (r.stdout ?? "").split("\n")) {
+          const mm = line.match(/^(PASS|FAIL|WARN|BLOCKED)\s+(\S+) —/);
+          if (mm) stdoutStatus.set(mm[2], mm[1]);
+        }
         manifestOk =
           r.status === 0 &&
           man.checks.length > 0 &&
@@ -257,7 +366,10 @@ export async function runSelfTest({
             man.counts.WARN +
             man.counts.BLOCKED ===
             man.checks.length &&
-          (r.stdout ?? "").includes(sum);
+          (r.stdout ?? "").includes(sum) &&
+          man.checks.every(
+            (c) => stdoutStatus.get(c.id) === manStatus.get(c.id),
+          );
         detail = `manifest parses, counts (${sum}) match stdout summary, ${man.checks.length} checks`;
       } catch (e) {
         detail = `manifest unreadable: ${e.message}`;
@@ -276,7 +388,8 @@ export async function runSelfTest({
         const want = mut.expectStatus ?? "FAIL";
         killed = r.status === 1 && statusOf(r.stdout, mut.expect) === want;
         detail = `${mut.evidence ?? mut.axiom} => ${mut.expect} ${statusOf(r.stdout, mut.expect)}, exit ${r.status}`;
-        if (r.status === 1) mutantExitOk = true;
+        mutantTotal++;
+        if (r.status === 1) mutantExit1++;
       } catch (e) {
         detail = `mutation itself failed: ${e.message}`;
       }
@@ -293,7 +406,8 @@ export async function runSelfTest({
         r.status === 1 && statusOf(r.stdout, st.deleteCase.expect) === "FAIL",
         `deleting ${st.deleteCase.file} => ${st.deleteCase.expect} FAIL, exit ${r.status}`,
       );
-      if (r.status === 1) mutantExitOk = true;
+      mutantTotal++;
+      if (r.status === 1) mutantExit1++;
     }
 
     for (const probe of st.probes ?? []) {
@@ -307,10 +421,11 @@ export async function runSelfTest({
       );
     }
 
+    mutantExitOk = mutantTotal > 0 && mutantExit1 === mutantTotal;
     axiom(
       "A7/exit-code-contract",
       r1.status === 0 && mutantExitOk,
-      `clean tree exit 0; mutant trees exit 1 (WARN/BLOCKED alone never flip the code)`,
+      `clean tree exit 0; ALL ${mutantTotal} mutant trees exit 1 (WARN/BLOCKED clause owned by A14 demo axiom)`,
     );
   } finally {
     for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });

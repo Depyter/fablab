@@ -14,8 +14,8 @@ These axioms state what the tool must guarantee; `--self-test`
 consumer's own files, applies killing mutants, and checks each axiom in
 CI. Labels are honest per `docs/rules.md §5`: every axiom below is
 **deterministically checked** (fixture mutation or in-process unit probe),
-none is sampled. FabLab currently emits **28 axioms**; a minimal consumer
-emits 11 (only the generic engine + its configured mutants) plus A14/A15
+none is sampled. FabLab currently emits **38 axioms**; a minimal consumer
+emits 13 (only the generic engine + its configured mutants) plus A14/A15/A20
 in its demo. An axiom whose section is unconfigured in a consumer (e.g.
 A5 without Z3) is _absent_, never PASS — see A13.
 
@@ -35,31 +35,41 @@ A5 without Z3) is _absent_, never PASS — see A13.
 | **A11 JSON manifest**           | `--json` writes a parseable manifest whose counts match the stdout summary and whose check count equals PASS+FAIL+WARN+BLOCKED.                                                                                                                                                            | spawn CLI with `--json` on fixture                    | n/a                                            |
 | **A12 Library/CLI agreement**   | `runAudit()` as a library returns byte-identical per-check verdicts and the same exit code as the spawned CLI on the same tree.                                                                                                                                                            | in-process vs spawn comparison                        | n/a                                            |
 | **A13 Skip honesty**            | With z3/lemma/endpoints/docs sections removed from config, those checks are **absent** from the report — never emitted as PASS.                                                                                                                                                            | in-process stripped-config run                        | n/a                                            |
+| **A18 Empty inventories fail**  | Configured-but-empty inventories (0 verified fns, 0 Z3 theorems, 0 specs, 0 endpoints) FAIL — never vacuous PASS.                                                                                                                                                                          | in-process run on an empty-inventory fixture          |
+| **A19 CLI args contract**       | `--help` exits 0 with Usage; `--version` prints semver; unknown flags, non-integer `--simulate-samples`, and valueless value-flags exit 2 before any audit.                                                                                                                                | in-process `main()` probes                            |
 
 ## Per-check killing mutants (A2*, configured per consumer)
 
 Each configured mutation must flip exactly its target check to FAIL with
 exit 1. FabLab's set (`verify-conformance.config.mjs → selftest.mutations`):
 
-| Axiom     | Target check                    | Mutant                                                                               |
-| --------- | ------------------------------- | ------------------------------------------------------------------------------------ |
-| A2a       | `drift/workflow-edges`          | remove `completed->paid` from phase3 `isEdge`                                        |
-| A2b       | `integrity/no-axioms`           | append `//@ assume true` to a verified file                                          |
-| A2c       | `docs/stateful-fastcheck-claim` | remove the fast-check import the docs rely on                                        |
-| A2d       | `docs/quint-state-counts`       | inflate a documented TLC state count vs `results.json`                               |
-| A2e       | `lemma/verified-linked`         | rename a verified export so nothing imports it under that name                       |
-| A2f       | `z3/theorems-linked`            | point the T1 theorem map at a nonexistent TS symbol                                  |
-| A2g       | `quint/package-wiring`          | remove a spec filename from the `verify:quint` script                                |
-| A2g2      | `quint/package-wiring`          | suffix attack: spec path gains `.qnt.bak` (boundary-aware matching)                  |
-| A2h       | `ci/wiring`                     | suffix attack: CI step renamed `verify:z3-disabled`                                  |
-| A2i       | `drift/seat-holding`            | change a seat-holding status in the Phase-2 spec only                                |
-| A2j       | `coverage/client-endpoints`     | rename an allowlist key so a client endpoint loses coverage                          |
-| A2k       | `docs/test-counts`              | `results.json` test counts disagree with docs (other counts kept correct to isolate) |
-| A2l       | `drift/workflow-edges`          | rename spec relation variable (`src`→`source`): parser must FAIL, not PASS           |
-| A2l2      | `drift/workflow-edges`          | rename code transitions key: extractor must FAIL, not PASS                           |
-| A2m       | `quint/simulate`                | init state violates `status_valid`; seeded simulation must FAIL                      |
-| A2n       | `drift/workflow-edges`          | drift-rule `kind` typo in config: FAIL labelled, not crash/pass                      |
-| A2 (demo) | `ci/wiring`                     | minimal-consumer mutant: remove `verify:quint` from CI                               |
+| Axiom     | Target check                          | Mutant                                                                                                     |
+| --------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| A2a       | `drift/workflow-edges`                | remove `completed->paid` from phase3 `isEdge`                                                              |
+| A2b       | `integrity/no-axioms`                 | append `//@ assume true` to a verified file                                                                |
+| A2c       | `docs/stateful-fastcheck-claim`       | remove the fast-check import the docs rely on                                                              |
+| A2d       | `docs/quint-state-counts`             | inflate a documented TLC state count vs `results.json`                                                     |
+| A2e       | `lemma/verified-linked`               | rename a verified export so nothing imports it under that name                                             |
+| A2f       | `z3/theorems-linked`                  | point the T1 theorem map at a nonexistent TS symbol                                                        |
+| A2g       | `quint/package-wiring`                | remove a spec filename from the `verify:quint` script                                                      |
+| A2g2      | `quint/package-wiring`                | suffix attack: spec path gains `.qnt.bak` (boundary-aware matching)                                        |
+| A2h       | `ci/wiring`                           | suffix attack: CI step renamed `verify:z3-disabled`                                                        |
+| A2i       | `drift/seat-holding`                  | change a seat-holding status in the Phase-2 spec only                                                      |
+| A2j       | `coverage/client-endpoints`           | rename an allowlist key so a client endpoint loses coverage                                                |
+| A2k       | `docs/test-counts`                    | `results.json` test counts disagree with docs (other counts kept correct to isolate)                       |
+| A2l       | `drift/workflow-edges`                | rename spec relation variable (`src`→`source`): parser must FAIL, not PASS                                 |
+| A2l2      | `drift/workflow-edges`                | rename code transitions key: extractor must FAIL, not PASS                                                 |
+| A2m       | `quint/simulate`                      | init state violates `status_valid`; seeded simulation must FAIL                                            |
+| A2n       | `drift/workflow-edges`                | drift-rule `kind` typo in config: FAIL labelled, not crash/pass                                            |
+| A2o       | `docs/heavy-evidence-freshness`       | `results.json` aged to 2000 (numbers otherwise correct)                                                    |
+| A2p       | `docs/test-counts` (kernel branch)    | kernel counts wrong in `results.json` (test:once/quint kept correct)                                       |
+| A2q       | `lemma/verified-linked`               | both `//@ ensures` of one function removed                                                                 |
+| A2r       | `lemma/verified-linked`               | lemma declaration broken in `.dfy` only (signature desync)                                                 |
+| A2s       | `lemma/verified-linked`               | lemma declaration broken in `.dfy.gen` only                                                                |
+| A2t       | `lemma/verified-linked`               | one `ensures` line removed from `.dfy` only (count desync)                                                 |
+| A2u       | `z3/theorems-linked` (test-link path) | mapped symbol removed from all tests (definition intact)                                                   |
+| A2w       | `coverage/client-endpoints`           | suffix attack: only `api.auth.getCurrentUserXYZ` string exists, allowlist key removed (word-boundary refs) |
+| A2 (demo) | `ci/wiring`                           | minimal-consumer mutant: remove `verify:quint` from CI                                                     |
 
 ## Packaging-demo axioms (run in the consumer project by `scripts/demo.mjs`)
 
@@ -67,8 +77,20 @@ exit 1. FabLab's set (`verify-conformance.config.mjs → selftest.mutations`):
 | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
 | **A14 Heavy BLOCKED contract** | A heavy lemma run that is BLOCKED (no `dafny`) or PASS records the verbatim result in `results.json` and preserves exit 0 — BLOCKED never masquerades as PASS and never flips the exit code. | installed CLI `--heavy` (lemma-only) in fresh consumer           |
 | **A15 Simulation determinism** | Two seeded simulation runs on the same tree produce identical `quint/simulate` verdicts.                                                                                                     | cleanup-normalised line comparison across two installed-CLI runs |
+| **A20 Heavy failure labelled** | A failing heavy command (exit≠0) is a labelled FAIL (`heavy/kernel`) with exit 1 — never silent green.                                                                                       | demo consumer copy with `kernel: "false"`                        |
 
 ## Trust assumptions for the tool (explicit, per `docs/rules.md §5.4`)
+
+- **Trusted trees only.** A `.mjs`/`.js` consumer config is imported
+  (executed) before any check; `--heavy` executes the configured package
+  scripts; simulation spawns pinned Quint (`@informalsystems/quint@0.35.0`)
+  via `bunx`. Custom heavy parsers come from that same trusted config.
+  There is no shell: commands are argv-split (quote-aware) and spawned
+  directly, but the config/scripts themselves are code.
+- Ensures-count sync catches one-sided contract drift; weakening an
+  `ensures` expression _identically in both_ `.dfy` and `.dfy.gen` (and TS)
+  is invisible to the sync check — `verify:lemma` (Dafny itself) plus
+  review remain the net there, exactly as the count comparison documents.
 
 - The mutants are representative: a drift the listed mutations can't
   express (e.g. a workflow edge changed in _both_ code and spec

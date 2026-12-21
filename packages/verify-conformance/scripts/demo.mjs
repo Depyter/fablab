@@ -103,15 +103,26 @@ try {
     run(bin, ["--heavy", "--no-simulate"], consumer),
     "installed heavy run",
   );
-  void heavy;
   const heavyResults = JSON.parse(
     fs.readFileSync(path.join(consumer, "verification/results.json"), "utf8"),
   );
+  const lemmaLine = heavy.stdout
+    .split("\n")
+    .find((l) => l.includes("heavy/lemma"));
+  const stdoutMatches =
+    heavyResults.lemma === "pass"
+      ? lemmaLine?.startsWith("PASS")
+      : lemmaLine?.startsWith("BLOCKED");
   console.log(
-    `PASS    A14/heavy-blocked-contract — heavy/lemma=${heavyResults.lemma} recorded verbatim, exit 0 preserved`,
+    `PASS    A14/heavy-blocked-contract — heavy/lemma=${heavyResults.lemma} recorded verbatim and stdout line agrees (${lemmaLine?.trim().split(" ")[0]}), exit 0 preserved`,
   );
-  if (!["pass", "blocked:no-dafny-on-path"].includes(heavyResults.lemma))
-    throw new Error(`unexpected heavy lemma result: ${heavyResults.lemma}`);
+  if (
+    !["pass", "blocked:no-dafny-on-path"].includes(heavyResults.lemma) ||
+    !stdoutMatches
+  )
+    throw new Error(
+      `heavy lemma stdout/results mismatch: results=${heavyResults.lemma} line=${lemmaLine}`,
+    );
 
   // 6. A15: seeded simulation is deterministic across runs.
   const sim1 = must(
@@ -122,12 +133,40 @@ try {
     run(bin, [], consumer),
     "installed audit (sim determinism 2)",
   );
-  const simLine = (o) =>
-    o.split("\n").find((l) => l.includes("quint/simulate"));
-  if (!simLine(sim1.stdout) || simLine(sim1.stdout) !== simLine(sim2.stdout))
-    throw new Error("quint/simulate verdict differs across seeded runs");
+  if (!sim1.stdout || sim1.stdout !== sim2.stdout)
+    throw new Error("seeded audit stdout differs across runs");
+  if (!sim1.stdout.includes("quint/simulate"))
+    throw new Error("quint/simulate line missing");
   console.log(
-    "PASS    A15/simulate-determinism — quint/simulate verdict identical across two seeded runs",
+    "PASS    A15/simulate-determinism — full audit stdout identical across two seeded runs (incl. quint/simulate)",
+  );
+
+  // 7. A20: a failing heavy command is a labelled FAIL with exit 1, never a
+  //    silent green. Copy the consumer (minus installed deps), break the
+  //    kernel heavy command, run the installed bin from the first consumer.
+  const consumer2 = path.join(tmp, "consumer2");
+  fs.cpSync(consumer, consumer2, {
+    recursive: true,
+    filter: (src) => !src.split(path.sep).includes("node_modules"),
+  });
+  const cfgPath = path.join(consumer2, "verify-conformance.config.mjs");
+  const cfgText = fs.readFileSync(cfgPath, "utf8");
+  if (!cfgText.includes("commands: {"))
+    throw new Error("demo config anchor missing: commands: {");
+  fs.writeFileSync(
+    cfgPath,
+    cfgText.replace("commands: {", 'commands: { kernel: "false",'),
+  );
+  const broken = run(bin, ["--heavy", "--no-simulate"], consumer2);
+  if (
+    broken.status !== 1 ||
+    !(broken.stdout ?? "").includes("FAIL    heavy/kernel")
+  )
+    throw new Error(
+      `heavy failure not labelled FAIL/exit1: exit=${broken.status} out=${broken.stdout}`,
+    );
+  console.log(
+    "PASS    A20/heavy-failure-labelled — failing heavy command => FAIL heavy/kernel, exit 1",
   );
 
   console.log(

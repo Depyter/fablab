@@ -7,8 +7,10 @@ _actually implemented in, wired to, and still true about your shipped code_:
 
 - every Z3 theorem maps to a TS symbol that exists and is exercised by a test
   (and trivially-tautological encodings are WARN-flagged, never counted as evidence)
-- every `//@ verify` LemmaScript function is imported by real code, has
-  `//@ ensures` contracts, committed `.dfy`/`.dfy.gen` artifacts in sync, and
+- every `//@ verify` LemmaScript function is imported or called by non-test
+  code (comment-stripped matching — a mention in a comment never counts), has
+  a `//@ ensures` contract in its own definition, committed `.dfy`/`.dfy.gen`
+  artifacts in sync (signatures + ensures-count vs the TS annotations), and
   no `assume {:axiom}` / `//@ assume` escape hatches
 - every Quint spec is wired into your `verify:quint` script and CI, and
   **simulated** (`quint run`, seeded — deterministic)
@@ -16,15 +18,24 @@ _actually implemented in, wired to, and still true about your shipped code_:
   graphs, named status sets, …) — edit an edge in code or spec and CI goes red
 - every client-callable Convex endpoint is referenced by a test/src, or
   explicitly allowlisted with a reason
-- numbers quoted in your docs match a fresh heavy run
-  (`verification/results.json`), or the doc check fails
+- numbers quoted in your docs match the committed heavy results
+  (`verification/results.json` from the last `--heavy` run, age-bounded), or
+  the doc check fails. Static CI compares against that committed file;
+  `--heavy` (not run in static CI) refreshes it and compares in the same run
 
-Zero runtime dependencies (Node ≥18 builtins only; Quint via
-`bunx -p @informalsystems/quint`). The checker itself is axiomatised
-(A1–A15: clean-tree soundness, a killing mutant per emitted check, absence-is-failure,
-determinism, read-only static mode, exit-code contract) and ships a
+Zero runtime dependencies (Node ≥18 builtins only; Quint pinned via
+`bunx -p @informalsystems/quint@0.35.0`). The checker itself is axiomatised
+(A1–A20: clean-tree soundness, killing mutants for every FAIL-capable check
+plus presence axioms for WARN-only checks, absence-is-failure, determinism,
+read-only static mode, exit-code contract; demo-only A14/A15/A20) and ships a
 `--self-test` mode that builds fixture trees from _your_ files and applies
 mutants — run it in CI alongside the audit.
+
+> **Trust boundary:** only run this tool on trees you trust. A `.mjs`/`.js`
+> config is imported (executed) before any check; `--heavy` executes the
+> package scripts named in your config; simulation spawns the pinned Quint
+> package via `bunx`. Config-supplied custom parsers are part of that trusted
+> config.
 
 ## Install
 
@@ -54,7 +65,15 @@ npm install -D file:packages/verify-conformance
 ```
 
 3. Run `./node_modules/.bin/verify-conformance` in CI. Exit 1 iff any FAIL;
-   WARN/BLOCKED are always printed, never hidden.
+   WARN/BLOCKED are always printed, never hidden. Flags: `--config <path>`,
+   `--heavy`, `--no-simulate`, `--simulate-samples <N>`, `--json <path>`,
+   `--self-test`, `--help`, `--version` (unknown/missing-value flags exit 2
+   before anything runs). Simulation runs `quint run --main=<module>
+   --seed=<n> --max-samples=<n> --max-steps=<n>` per spec file found in
+   `quint.specsDir` (module name parsed from `module <name> {`, init/step
+   actions and invariants by the spec's own names). Config merge: unknown
+   top-level keys are an error (exit 2); `quint`/`ci` sections merge over
+   defaults, other omitted sections are skipped-and-said-so via A13.
 
 Programmatic use: `import { runAudit, runSelfTest, loadConfig } from "@fablab/verify-conformance"`.
 
@@ -161,6 +180,53 @@ Checks whose inputs are absent are skipped and said so; a _required_ artifact
 that is missing is always a FAIL (axiom A3). Parsers are regex-based over the
 current source shapes — if a reformatting breaks one, the drift check FAILs
 with "could not parse …", it does not silently PASS.
+
+## Drift-rule grammars (exact shapes the parsers expect)
+
+`transitions` rule — code side must contain, in order: the `codeStart`
+marker, a `transitions: { ... }` object (brace-matched; key at
+`codeList`), then optionally the `codeEnd` marker. Keys are unquoted
+identifiers with array values; terminal states may use `[]` or be omitted
+from the spec side:
+
+```ts
+export const PARCEL_WORKFLOW = buildWorkflow({
+  transitions: {
+    pending: ["picked_up", "cancelled"],
+    picked_up: ["in_transit", "cancelled"],
+    in_transit: ["delivered"],
+    delivered: [],
+  },
+});
+```
+
+The spec side must encode the same relation as literal clauses with
+parameters named exactly `src`/`dst` (duplicate `src` clauses **union**,
+matching Quint `or` semantics):
+
+```quint
+pure val STATUSES = Set("pending", "picked_up", "in_transit", "delivered", "cancelled")
+pure def isEdge(src: str, dst: str): bool =
+  (src == "pending" and dst.in(Set("picked_up", "cancelled"))) or
+  (src == "picked_up" and dst.in(Set("in_transit", "cancelled"))) or
+  (src == "in_transit" and dst == "delivered")
+```
+
+State lists, when `specStates` is configured, must be
+`pure val <specStates> = Set(...)` in the spec and
+`const <codeStates> = [...]` in code — an unparseable state list is a
+FAIL, never a skip. Comments are stripped before parsing on both sides,
+so a commented-out edge never counts.
+
+`namedSliceSet` rule — code: `export const <codeList> = ["a", ...]`;
+spec: a definition between the two `specSlice` markers whose lines match
+`specPattern` (default `s == "x"`), e.g.:
+
+```quint
+pure def isSeatHolding(s: str): bool =
+  s == "registered" or s == "attended"
+pure def seatHoldingCount(...): int = ...
+```
 
 ## Develop / verify this package
 

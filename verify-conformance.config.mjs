@@ -12,9 +12,17 @@ export default {
     "docs/rebuild-progress.md",
     "convex/bookings/lifecycle.ts",
     "convex/events/registrations.ts",
+    "spec/phase1-protocol.qnt",
     "spec/phase2-protocol.qnt",
     "spec/phase3-bookings.qnt",
+    "spec/phase4-protocol.qnt",
+    "spec/phase5-protocol.qnt",
+    "spec/phase6-protocol.qnt",
+    "spec/phase7-protocol.qnt",
     "shared/verified/basisPoints.ts",
+    "shared/verified/basisPoints.dfy",
+    "shared/verified/basisPoints.dfy.gen",
+    "verification/results.json",
     "tools/verify-allowlist.json",
     "tools/verify-conformance.mjs",
     "packages/verify-conformance/package.json",
@@ -50,6 +58,7 @@ export default {
       "verify:lemma",
       "verify:quint",
       "verify:conformance",
+      "verify:conformance:selftest",
     ],
   },
   drift: [
@@ -120,6 +129,7 @@ export default {
       "shared/verified/basisPoints.ts",
       "shared/verified/basisPoints.dfy",
       "shared/verified/basisPoints.dfy.gen",
+      "verification/results.json",
       "tools/verify-allowlist.json",
       "tools/verify-conformance.mjs",
       "test/conformance.test.ts",
@@ -133,9 +143,19 @@ export default {
       { dir: "packages/verify-conformance", exts: [".mjs", ".json"] },
     ],
     cleanChecks: [
-      "drift/workflow-edges",
+      "integrity/artifacts-present",
+      "integrity/no-axioms",
+      "lemma/verified-linked",
       "z3/theorems-linked",
       "quint/package-wiring",
+      "ci/wiring",
+      "drift/workflow-edges",
+      "drift/seat-holding",
+      "coverage/client-endpoints",
+      "docs/stateful-fastcheck-claim",
+      "docs/quint-state-counts",
+      "docs/test-counts",
+      "docs/heavy-evidence-freshness",
     ],
     tautologyCheck: "z3/t4-nontrivial",
     mutations: [
@@ -352,6 +372,138 @@ export default {
           },
         ],
         expect: "drift/workflow-edges",
+      },
+      {
+        axiom: "A2o/freshness-aged-killed",
+        evidence:
+          "results.json generatedAt aged to 2000 (numbers otherwise correct)",
+        writes: [
+          {
+            file: "verification/results.json",
+            json: {
+              generatedAt: "2000-01-01T00:00:00.000Z",
+              quintDistinct: {
+                "spec/phase1-protocol.qnt": 174666,
+                "spec/phase2-protocol.qnt": 1294920,
+                "spec/phase3-bookings.qnt": 5571,
+                "spec/phase4-protocol.qnt": 64998,
+                "spec/phase5-protocol.qnt": 15072,
+                "spec/phase6-protocol.qnt": 515520,
+                "spec/phase7-protocol.qnt": 6525,
+              },
+              kernel: { files: 13, tests: 113 },
+              testOnce: { files: 33, tests: 300 },
+            },
+          },
+        ],
+        expect: "docs/heavy-evidence-freshness",
+      },
+      {
+        axiom: "A2p/kernel-counts-killed",
+        evidence:
+          "results.json kernel counts wrong (test:once + quint counts kept correct to isolate)",
+        writes: [
+          {
+            file: "verification/results.json",
+            json: {
+              generatedAt: "2026-12-22T00:00:00.000Z",
+              quintDistinct: {
+                "spec/phase1-protocol.qnt": 174666,
+                "spec/phase2-protocol.qnt": 1294920,
+                "spec/phase3-bookings.qnt": 5571,
+                "spec/phase4-protocol.qnt": 64998,
+                "spec/phase5-protocol.qnt": 15072,
+                "spec/phase6-protocol.qnt": 515520,
+                "spec/phase7-protocol.qnt": 6525,
+              },
+              kernel: { files: 99, tests: 999 },
+              testOnce: { files: 33, tests: 300 },
+            },
+          },
+        ],
+        expect: "docs/test-counts",
+      },
+      {
+        axiom: "A2q/ensures-removed-killed",
+        evidence: "removing both //@ ensures contracts of applyBasisPoints",
+        edits: [
+          {
+            file: "shared/verified/basisPoints.ts",
+            from: "  //@ ensures \\result >= 0\n  //@ ensures \\result <= amountCents",
+            to: "  //@ contracts removed by mutant",
+          },
+        ],
+        expect: "lemma/verified-linked",
+      },
+      {
+        axiom: "A2r/dfy-desync-killed",
+        evidence:
+          "breaking a lemma declaration in .dfy only (signature desync vs .dfy.gen)",
+        edits: [
+          {
+            file: "shared/verified/basisPoints.dfy",
+            from: "lemma applyBasisPoints_ensures",
+            to: "lemmaX applyBasisPoints_ensures",
+          },
+        ],
+        expect: "lemma/verified-linked",
+      },
+      {
+        axiom: "A2s/dfygen-desync-killed",
+        evidence:
+          "breaking a lemma declaration in .dfy.gen only (signature desync vs .dfy)",
+        edits: [
+          {
+            file: "shared/verified/basisPoints.dfy.gen",
+            from: "lemma taxExclusiveCents_ensures",
+            to: "lemmaX taxExclusiveCents_ensures",
+          },
+        ],
+        expect: "lemma/verified-linked",
+      },
+      {
+        axiom: "A2t/dfy-desync-killed",
+        evidence:
+          "removing one ensures line from .dfy only (ensures-count desync vs .dfy.gen)",
+        edits: [
+          {
+            file: "shared/verified/basisPoints.dfy",
+            from: "  ensures (taxExclusiveCents(netCents, bp) >= 0)",
+            to: "  // ensures removed by mutant",
+          },
+        ],
+        expect: "lemma/verified-linked",
+      },
+      {
+        axiom: "A2u/z3-test-link-killed",
+        evidence: "removing a mapped symbol from all tests (definition intact)",
+        edits: [
+          {
+            file: "test/conformance.test.ts",
+            from: "applyBasisPoints",
+            to: "applyBasisPointsGone",
+          },
+        ],
+        expect: "z3/theorems-linked",
+      },
+      {
+        axiom: "A2w/endpoint-suffix-killed",
+        evidence:
+          "suffix attack: only api.auth.getCurrentUserXYZ (string) exists and allowlist entry removed",
+        edits: [
+          {
+            file: "tools/verify-allowlist.json",
+            from: '"api.auth.getCurrentUser":',
+            to: '"api.auth.getCurrentUserRemoved":',
+          },
+        ],
+        appends: [
+          {
+            file: "src/routeTree.gen.ts",
+            text: '\nexport const __refProbe = "api.auth.getCurrentUserXYZ";\n',
+          },
+        ],
+        expect: "coverage/client-endpoints",
       },
     ],
     deleteCase: {

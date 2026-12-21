@@ -70,6 +70,12 @@ export async function loadConfig(cwd = process.cwd(), explicitPath = null) {
     const mod = await import(pathToFileURL(file).href);
     user = mod.default ?? mod.config ?? {};
   }
+  const KNOWN_KEYS = new Set(Object.keys(DEFAULT_CONFIG));
+  const unknown = Object.keys(user).filter((k) => !KNOWN_KEYS.has(k));
+  if (unknown.length)
+    throw new Error(
+      `unknown config key(s): ${unknown.join(", ")} (known: ${[...KNOWN_KEYS].join(", ")}) — a typo here would silently disable checks`,
+    );
   const config = { ...structuredClone(DEFAULT_CONFIG), ...user };
   for (const k of ["quint", "ci"]) {
     if (user?.[k]) config[k] = { ...DEFAULT_CONFIG[k], ...user[k] };

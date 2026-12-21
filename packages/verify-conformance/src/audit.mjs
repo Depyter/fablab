@@ -6,6 +6,101 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+export const QUINT_PKG = "@informalsystems/quint@0.35.0";
+
+export const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Strip // and /* */ comments while respecting string literals. Used for
+// corpus/code matching so a mention in a comment can never satisfy a
+// linkage check (review H1/H3). Template literals are treated as opaque
+// strings (nested ${} expressions with // inside are a documented limit).
+export function stripComments(src) {
+  let out = "";
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const c = src[i];
+    const d = src[i + 1] ?? "";
+    if (c === "/" && d === "/") {
+      while (i < n && src[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "/" && d === "*") {
+      i += 2;
+      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) i++;
+      i += 2;
+      out += " ";
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") {
+      const q = c;
+      out += c;
+      i++;
+      while (i < n) {
+        out += src[i];
+        if (src[i] === "\\" && i + 1 < n) {
+          out += src[i + 1];
+          i += 2;
+          continue;
+        }
+        if (src[i] === q) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
+// YAML comments: drop full-line comments and trailing " #..." comments.
+export function stripYamlComments(text) {
+  return text
+    .split("\n")
+    .filter((l) => !l.trimStart().startsWith("#"))
+    .map((l) => {
+      const idx = l.indexOf(" #");
+      return idx >= 0 ? l.slice(0, idx) : l;
+    })
+    .join("\n");
+}
+
+// Split a configured heavy command respecting single/double quotes
+// (no shell expansion; pinned by self-test A9). Empty segments dropped.
+export function splitCommand(cmd) {
+  const parts = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    if (quote) {
+      if (c === quote) quote = null;
+      else cur += c;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      continue;
+    }
+    if (c === " " || c === "\t") {
+      if (cur) {
+        parts.push(cur);
+        cur = "";
+      }
+      continue;
+    }
+    cur += c;
+  }
+  if (cur) parts.push(cur);
+  return parts;
+}
+
+const isUnder = (file, dir) => file === dir || file.startsWith(`${dir}/`);
+
 export async function runAudit({
   config,
   root = process.cwd(),
@@ -23,9 +118,16 @@ export async function runAudit({
   const exists = (p) => fs.existsSync(path.join(root, p));
   const walk = (dir, out = []) => {
     if (!exists(dir)) return out;
-    for (const e of fs.readdirSync(path.join(root, dir), {
-      withFileTypes: true,
-    })) {
+    let entries;
+    try {
+      if (!fs.statSync(path.join(root, dir)).isDirectory()) return out;
+      entries = fs
+        .readdirSync(path.join(root, dir), { withFileTypes: true })
+        .sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return out;
+    }
+    for (const e of entries) {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) {
         if (e.name === "_generated" || e.name === "node_modules") continue;
@@ -37,9 +139,29 @@ export async function runAudit({
   const setEq = (a, b) => a.size === b.size && [...a].every((x) => b.has(x));
   const quoted = (s) => [...s.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
   const readJson = (p) => JSON.parse(read(p));
+  const jsonFailed = new Set();
+  const tryJson = (p, fallback, failId, failEvidence) => {
+    try {
+      return readJson(p);
+    } catch (e) {
+      if (!jsonFailed.has(p)) {
+        jsonFailed.add(p);
+        check(failId, "FAIL", `${failEvidence}: ${e.message}`);
+      }
+      return fallback;
+    }
+  };
 
   // --- A3: required artifacts present (hard FAIL, never silent pass) ---
   {
+    if (!Array.isArray(config.required ?? [])) {
+      check(
+        "integrity/artifacts-present",
+        "FAIL",
+        "config.required must be an array of paths",
+      );
+      return finish();
+    }
     const missing = (config.required ?? []).filter((p) => !exists(p));
     if (missing.length) {
       check(
@@ -57,39 +179,82 @@ export async function runAudit({
   }
 
   const pkg = exists("package.json")
-    ? readJson("package.json")
+    ? tryJson(
+        "package.json",
+        { scripts: {} },
+        "integrity/package-json",
+        "package.json is not valid JSON",
+      )
     : { scripts: {} };
 
   // --- integrity: no proof escape hatches in verified sources ---
   if (config.verifiedDir) {
-    const offenders = walk(config.verifiedDir)
-      .filter((f) => exists(f))
-      .filter((f) => /assume\s*\{:axiom\}|\/\/@\s*assume/.test(read(f)));
-    check(
-      "integrity/no-axioms",
-      offenders.length === 0 ? "PASS" : "FAIL",
-      offenders.length === 0
-        ? `no assume {:axiom} / //@ assume under ${config.verifiedDir}/`
-        : `escape hatches in: ${offenders.join(", ")}`,
+    const verifiedFiles = walk(config.verifiedDir).filter((x) =>
+      x.endsWith(".ts"),
     );
+    const offenders = verifiedFiles.filter((f) =>
+      /assume\s*\{:axiom\}|\/\/@\s*assume/.test(read(f)),
+    );
+    if (!exists(config.verifiedDir) || verifiedFiles.length === 0) {
+      check(
+        "integrity/no-axioms",
+        "FAIL",
+        `configured verifiedDir ${config.verifiedDir}/ is missing or contains no .ts files (configured-but-empty inventories FAIL, never vacuously PASS)`,
+      );
+    } else {
+      check(
+        "integrity/no-axioms",
+        offenders.length === 0 ? "PASS" : "FAIL",
+        offenders.length === 0
+          ? `no assume {:axiom} / //@ assume under ${config.verifiedDir}/`
+          : `escape hatches in: ${offenders.join(", ")}`,
+      );
+    }
 
-    // --- lemma: verified fns imported by real code, .dfy artifacts in sync ---
+    // --- lemma: verified fns imported/called by non-test code, contracts in sync ---
     const problems = [];
     const notes = [];
-    const elsewhere = walk("shared")
-      .filter((x) => !x.startsWith(config.verifiedDir) && x.endsWith(".ts"))
-      .map((x) => read(x))
+    if (!exists(config.verifiedDir) || verifiedFiles.length === 0) {
+      problems.push(
+        `no verified .ts files under ${config.verifiedDir}/ (configured-but-empty inventories FAIL)`,
+      );
+    }
+    const elsewhereRoots = [
+      ...new Set([path.dirname(config.verifiedDir), "src"]),
+    ].filter((d) => exists(d));
+    const elsewhere = elsewhereRoots
+      .flatMap((d) => walk(d))
+      .filter(
+        (x) =>
+          x.endsWith(".ts") &&
+          !x.endsWith(".test.ts") &&
+          !isUnder(x, config.verifiedDir),
+      )
+      .map((x) => stripComments(read(x)))
       .join("\n");
-    for (const f of walk(config.verifiedDir).filter((x) => x.endsWith(".ts"))) {
+    let totalFns = 0;
+    for (const f of verifiedFiles) {
       const s = read(f);
-      const fns = [...s.matchAll(/export function (\w+)/g)].map((m) => m[1]);
-      for (const fn of fns) {
-        if (!elsewhere.includes(fn))
+      const segments = s.split(/(?=export function \w+)/);
+      const fns = [];
+      for (const seg of segments) {
+        const m = seg.match(/^export function (\w+)/);
+        if (m) fns.push({ name: m[1], text: seg });
+      }
+      totalFns += fns.length;
+      for (const { name: fn, text } of fns) {
+        const esc = escapeRe(fn);
+        const imported =
+          new RegExp(`import[^;]*\\b${esc}\\b[^;]*from`).test(elsewhere) ||
+          new RegExp(`\\b${esc}\\s*\\(`).test(elsewhere);
+        if (!imported)
           problems.push(
-            `${fn} (${f}) is not imported by any code outside ${config.verifiedDir}/`,
+            `${fn} (${f}) is not imported or called by any non-test code outside ${config.verifiedDir}/ (comments do not count)`,
           );
-        if (!s.includes("//@ ensures"))
-          problems.push(`${fn} has no //@ ensures contract`);
+        if (!text.includes("//@ ensures"))
+          problems.push(
+            `${fn} has no //@ ensures contract in its own definition`,
+          );
       }
       const base = f.replace(/\.ts$/, "");
       if (!exists(`${base}.dfy`))
@@ -97,27 +262,46 @@ export async function runAudit({
       if (!exists(`${base}.dfy.gen`))
         problems.push(`${base}.dfy.gen missing (lemmascript generation)`);
       if (exists(`${base}.dfy`) && exists(`${base}.dfy.gen`)) {
+        const dfy = read(`${base}.dfy`);
+        const gen = read(`${base}.dfy.gen`);
         const sig = (t) =>
           [...t.matchAll(/function (\w+)|lemma (\w+)/g)]
             .map((m) => m[1] ?? m[2])
             .sort()
             .join(",");
-        if (sig(read(`${base}.dfy`)) !== sig(read(`${base}.dfy.gen`)))
+        if (sig(dfy) !== sig(gen))
           problems.push(
             `${base}.dfy signatures drifted from .dfy.gen (regenerate with lsc)`,
           );
-        else notes.push(`${base}: .dfy/.dfy.gen signatures in sync`);
-        if (!/lemma/.test(read(`${base}.dfy`)))
+        const ensuresCount = (t) => (t.match(/^\s*ensures\b/gm) ?? []).length;
+        if (ensuresCount(dfy) !== ensuresCount(gen))
+          problems.push(
+            `${base}.dfy ensures-count drifted from .dfy.gen (contract weakening or desync)`,
+          );
+        const tsEnsures = (s.match(/\/\/@ ensures/g) ?? []).length;
+        if (tsEnsures !== ensuresCount(dfy))
+          problems.push(
+            `${base}: TS //@ ensures count (${tsEnsures}) != .dfy ensures count (${ensuresCount(dfy)}) — contract desync`,
+          );
+        else
+          notes.push(
+            `${base}: .dfy/.dfy.gen signatures + ensures-count in sync`,
+          );
+        if (!/lemma/.test(dfy))
           problems.push(`${base}.dfy contains no lemma (proof may be vacuous)`);
       }
-      notes.push(`${f}: ${fns.length} verified function(s): ${fns.join(", ")}`);
+      notes.push(
+        `${f}: ${fns.length} verified function(s): ${fns.map((x) => x.name).join(", ")}`,
+      );
     }
+    if (verifiedFiles.length && totalFns === 0)
+      problems.push(
+        `no export function definitions found under ${config.verifiedDir}/ (arrow-const or other shapes are not recognised — FAIL, not vacuous PASS)`,
+      );
     check(
       "lemma/verified-linked",
       problems.length ? "FAIL" : "PASS",
-      problems.length
-        ? problems.join("; ")
-        : notes.join(" | ") || "no verified files found",
+      problems.length ? problems.join("; ") : notes.join(" | "),
     );
   }
 
@@ -131,23 +315,38 @@ export async function runAudit({
     const expected = config.z3.theorems ?? {};
     const symbolText = (config.z3.symbolRoots ?? ["shared"])
       .flatMap((d) => walk(d).filter((f) => f.endsWith(".ts")))
-      .map((x) => read(x))
+      .map((x) => stripComments(read(x)))
       .join("\n");
     const testText = (config.z3.testRoots ?? ["test", "shared"])
       .flatMap((d) => walk(d).filter((f) => f.endsWith(".test.ts")))
-      .map((x) => read(x))
+      .map((x) => stripComments(read(x)))
       .join("\n");
     const problems = [];
+    if (theorems.length === 0)
+      problems.push(
+        `0 theorems parsed from ${config.z3.file} (expected "// T<n>: ..." headers) — configured-but-empty inventories FAIL`,
+      );
     for (const t of theorems) {
-      for (const sym of expected[t.id] ?? []) {
-        if (
-          !symbolText.includes(`function ${sym}`) &&
-          !symbolText.includes(`${sym}(`)
-        )
-          problems.push(`${t.id} (${t.name}): TS symbol ${sym} not found`);
-        if (!testText.includes(sym))
+      const syms = expected[t.id] ?? [];
+      if (!Array.isArray(syms)) {
+        problems.push(
+          `${t.id}: config.z3.theorems.${t.id} must be an array of symbols`,
+        );
+        continue;
+      }
+      for (const sym of syms) {
+        const esc = escapeRe(sym);
+        const defined =
+          new RegExp(`function\\s+${esc}\\b`).test(symbolText) ||
+          new RegExp(`const\\s+${esc}\\b`).test(symbolText);
+        const called = new RegExp(`\\b${esc}\\s*\\(`).test(symbolText);
+        if (!defined && !called)
           problems.push(
-            `${t.id} (${t.name}): ${sym} never referenced by any test — spec<->code link missing`,
+            `${t.id} (${t.name}): TS symbol ${sym} not defined or called in symbol roots (comments do not count)`,
+          );
+        if (!new RegExp(`\\b${esc}\\b`).test(testText))
+          problems.push(
+            `${t.id} (${t.name}): ${sym} never referenced by any test (comments do not count) — spec<->code link missing`,
           );
       }
     }
@@ -159,26 +358,30 @@ export async function runAudit({
           ? `; ${problems.join("; ")}`
           : "; every theorem maps to a tested TS symbol"),
     );
-    const andArgs = (name) => {
-      const m = z3src.match(
-        new RegExp(`const ${name} = And\\(([^;]+)\\);`, "s"),
-      );
-      return m
-        ? m[1]
-            .replace(/\s+/g, " ")
-            .split(",")
-            .map((x) => x.trim())
-            .sort()
-            .join("|")
-        : null;
-    };
-    const ab = andArgs("ab");
-    const ba = andArgs("ba");
-    if (ab && ba && ab === ba) {
+    // Generic tautology detector: any two And(...) consts whose operand
+    // multisets are identical (order-free). Not tied to variable names.
+    const andConsts = [
+      ...z3src.matchAll(/const (\w+) = And\(([^;]+)\);/gs),
+    ].map((m) => ({
+      name: m[1],
+      norm: m[2]
+        .replace(/\s+/g, " ")
+        .split(",")
+        .map((x) => x.trim())
+        .sort()
+        .join("|"),
+    }));
+    const dup = andConsts.find(
+      (a, i) => andConsts.findIndex((b) => b.norm === a.norm) !== i,
+    );
+    const dupOther = dup
+      ? andConsts.find((b) => b.norm === dup.norm && b.name !== dup.name)
+      : null;
+    if (dup && dupOther) {
       check(
         "z3/t4-nontrivial",
         "WARN",
-        "T4 encodes And(a1<b2,b1<a2) vs And(b1<a2,a1<b2): identical up to operand order — the 'proof' is commutativity; real evidence is the property test only",
+        `${dup.name}/${dupOther.name} encode And(...) with identical operands up to order — commutativity, not a property of the TS implementation; real evidence is the property test only`,
       );
     }
   }
@@ -189,13 +392,21 @@ export async function runAudit({
         .filter((f) => f.endsWith(".qnt"))
         .sort()
     : [];
+  if (config.quint && specFiles.length === 0) {
+    check(
+      "quint/package-wiring",
+      "FAIL",
+      `configured specsDir ${config.quint.specsDir}/ contains no .qnt specs (configured-but-empty inventories FAIL)`,
+    );
+  }
   if (config.quint && specFiles.length) {
-    const script = pkg.scripts?.[config.quint.script] ?? "";
-    // Boundary-aware: "phase1-protocol.qnt.bak" must not count as wired
-    // (self-test mutant A2g2 pins this; same class as the CI fix).
+    const rawScript = pkg.scripts?.[config.quint.script] ?? "";
+    // Shell comments are not wiring: a basename mentioned after `#` does
+    // not run TLC. Boundary-aware on both sides (mutants A2g/A2g2).
+    const script = rawScript.split("#")[0];
     const unwired = specFiles.filter((f) => {
-      const base = path.basename(f).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return !new RegExp(`${base}(?![\\w.\\-])`).test(script);
+      const base = escapeRe(path.basename(f));
+      return !new RegExp(`(?<![\\w.\\-])${base}(?![\\w.\\-])`).test(script);
     });
     check(
       "quint/package-wiring",
@@ -206,7 +417,7 @@ export async function runAudit({
     );
   }
   if (config.ci?.file && exists(config.ci.file)) {
-    const ci = read(config.ci.file);
+    const ci = stripYamlComments(read(config.ci.file));
     const expect = [
       ...(config.ci.expect ?? []),
       ...(config.quint ? [config.quint.script] : []),
@@ -215,9 +426,7 @@ export async function runAudit({
     // verify:quint step being wired (demo self-test mutant pins this).
     const ciMissing = [...new Set(expect)].filter((s) => {
       if (!s) return false;
-      const re = new RegExp(
-        `${s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`,
-      );
+      const re = new RegExp(`(?<![\\w.-])${escapeRe(s)}(?![\\w-])`);
       return !re.test(ci);
     });
     check(
@@ -238,7 +447,7 @@ export async function runAudit({
           "bunx",
           [
             "-p",
-            "@informalsystems/quint",
+            QUINT_PKG,
             "quint",
             "run",
             `--main=${main}`,
@@ -290,33 +499,55 @@ export async function runAudit({
         .replace(/\.ts$/, "")
         .split(path.sep)
         .join(".");
+      // Wrapped forms count too: `export const x =\n  publicQuery(...)`
+      // and an optional type annotation between name and `=`.
       for (const m of read(f).matchAll(
-        /export const (\w+) = (authzQuery|authzMutation|authzAction|publicQuery|internalQuery|internalMutation|internalAction)/g,
+        /export const (\w+)(?::[^=\n]*)?\s*=\s*(authzQuery|authzMutation|authzAction|publicQuery|internalQuery|internalMutation|internalAction)/g,
       ))
         endpoints.push({ ref: `api.${rel}.${m[1]}`, kind: m[2] });
     }
     const corpus = (ep.corpusDirs ?? ["test", "shared", "src"])
       .flatMap((d) => walk(d).filter((f) => /\.(ts|tsx)$/.test(f)))
-      .map((x) => read(x))
+      .map((x) => stripComments(read(x)))
       .join("\n");
+    const refRe = (ref) => new RegExp(`(?<![\\w$])${escapeRe(ref)}(?![\\w$])`);
     const allowlist = exists(ep.allowlistFile ?? "")
-      ? (JSON.parse(read(ep.allowlistFile)).endpoints ?? {})
+      ? (tryJson(
+          ep.allowlistFile,
+          { endpoints: {} },
+          "coverage/allowlist-json",
+          "allowlist is not valid JSON",
+        ).endpoints ?? {})
       : {};
+    const isRefd = (ref) => refRe(ref).test(corpus);
     const clientUncovered = endpoints.filter(
-      (e) => !e.kind.startsWith("internal") && !corpus.includes(e.ref),
+      (e) => !e.kind.startsWith("internal") && !isRefd(e.ref),
     );
     const internalUncovered = endpoints.filter(
-      (e) => e.kind.startsWith("internal") && !corpus.includes(e.ref),
+      (e) => e.kind.startsWith("internal") && !isRefd(e.ref),
     );
-    const unallowlisted = clientUncovered.filter((e) => !(e.ref in allowlist));
-    check(
-      "coverage/client-endpoints",
-      unallowlisted.length === 0 ? "PASS" : "FAIL",
-      `${endpoints.length} endpoints inventoried; ${endpoints.length - clientUncovered.length - internalUncovered.length} directly referenced by tests/src; ` +
-        (unallowlisted.length
-          ? `client-callable endpoints with NO test/src reference: ${unallowlisted.map((e) => e.ref).join(", ")}`
-          : `all uncovered client endpoints allowlisted with reasons (${clientUncovered.map((e) => e.ref).join(", ") || "none"})`),
+    const emptyReason = clientUncovered.filter(
+      (e) => e.ref in allowlist && !String(allowlist[e.ref] ?? "").trim(),
     );
+    const unallowlisted = clientUncovered.filter(
+      (e) => !(e.ref in allowlist) || !String(allowlist[e.ref] ?? "").trim(),
+    );
+    if (endpoints.length === 0) {
+      check(
+        "coverage/client-endpoints",
+        "FAIL",
+        `0 endpoints inventoried under ${ep.dir}/ (configured-but-empty inventories FAIL)`,
+      );
+    } else {
+      check(
+        "coverage/client-endpoints",
+        unallowlisted.length === 0 ? "PASS" : "FAIL",
+        `${endpoints.length} endpoints inventoried; ${endpoints.length - clientUncovered.length - internalUncovered.length} directly referenced by tests/src (comments do not count); ` +
+          (unallowlisted.length
+            ? `client-callable endpoints with NO test/src reference (or empty allowlist reason): ${unallowlisted.map((e) => e.ref).join(", ")}${emptyReason.length ? `; empty reasons: ${emptyReason.map((e) => e.ref).join(", ")}` : ""}`
+            : `all uncovered client endpoints allowlisted with reasons (${clientUncovered.map((e) => e.ref).join(", ") || "none"})`),
+      );
+    }
     check(
       "coverage/internal-endpoints",
       "WARN",
@@ -325,9 +556,47 @@ export async function runAudit({
         .map((e) => e.ref)
         .join(", ")}${internalUncovered.length > 8 ? ", …" : ""}`,
     );
+    const inventoried = new Set(endpoints.map((e) => e.ref));
+    const stale = Object.keys(allowlist).filter(
+      (ref) => !inventoried.has(ref) || isRefd(ref),
+    );
+    if (Object.keys(allowlist).length > 0) {
+      check(
+        "coverage/allowlist-stale",
+        stale.length ? "WARN" : "PASS",
+        stale.length
+          ? `stale allowlist entries (not inventoried or now covered — remove or the entry silently pre-authorises): ${stale.join(", ")}`
+          : "every allowlist entry is inventoried and still uncovered",
+      );
+    }
+  }
+
+  // --- heavy: fresh runs -> results.json ---
+  if (heavy && config.heavy?.commands) {
+    const results = await runHeavy({
+      config,
+      root,
+      specFiles,
+      check,
+      log,
+      pkg,
+    });
+    const rf =
+      config.heavy.resultsFile ??
+      config.docs?.resultsFile ??
+      "verification/results.json";
+    fs.mkdirSync(path.dirname(path.join(root, rf)), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, rf),
+      `${JSON.stringify(results, null, 2)}\n`,
+    );
+    log(`\nWrote ${rf} (re-run static audit to compare docs against it)`);
   }
 
   // --- docs: claim probes + heavy-results comparison ---
+  // With --heavy, fresh results were just written above, so this compares
+  // against the run you just made. Without --heavy it compares against the
+  // committed results.json from the last --heavy run (age-bounded below).
   if (config.docs) {
     const docs = config.docs;
     if (docs.statefulClaim) {
@@ -340,79 +609,140 @@ export async function runAudit({
       ).test(claimText);
       const corpusDir = docs.statefulClaim.corpusDir ?? "test";
       const probe = docs.statefulClaim.probe ?? 'from "fast-check"';
-      const hasProbe = walk(corpusDir)
+      const corpus = walk(corpusDir)
         .filter((f) => f.endsWith(".ts"))
-        .map((x) => read(x))
-        .join("\n")
-        .includes(probe);
-      if (claimed)
+        .map((x) => stripComments(read(x)))
+        .join("\n");
+      const hasProbe =
+        /from\s+["']fast-check["']/.test(corpus) || corpus.includes(probe);
+      if (!claimed) {
+        check(
+          "docs/stateful-fastcheck-claim",
+          "WARN",
+          `no fast-check claim found in ${(docs.files ?? []).join(", ")} to audit (reported, not silently skipped)`,
+        );
+      } else {
         check(
           "docs/stateful-fastcheck-claim",
           hasProbe ? "PASS" : "FAIL",
           hasProbe
-            ? `docs claim is backed: ${corpusDir}/ actually uses ${probe}`
-            : `docs claim a test layer the corpus does not contain (no ${probe} under ${corpusDir}/) — claim is false`,
+            ? `docs claim is backed: ${corpusDir}/ actually imports fast-check (comments do not count)`
+            : `docs claim a test layer the corpus does not contain (no fast-check import under ${corpusDir}/) — claim is false`,
         );
+      }
     }
     const resultsFile = docs.resultsFile ?? docs.heavy?.resultsFile;
     if (resultsFile && exists(resultsFile) && exists(docs.progressFile ?? "")) {
-      const res = JSON.parse(read(resultsFile));
-      const progress = read(docs.progressFile);
-      const section = progress.slice(
-        progress.indexOf(docs.evidenceHeading ?? "## Verification evidence"),
-      );
-      const docNums = new Set(
-        [
-          ...section.matchAll(
-            /(\d{1,3}(?:,\d{3})+|\d{4,})\s+(?:distinct\s+)?states/g,
-          ),
-        ].map((m) => m[1].replace(/,/g, "")),
-      );
-      const heavyNums = new Set(
-        Object.values(res.quintDistinct ?? {}).map(String),
-      );
-      const stale = [...docNums].filter((n) => !heavyNums.has(n));
-      check(
+      const res = tryJson(
+        resultsFile,
+        null,
         "docs/quint-state-counts",
-        stale.length === 0 ? "PASS" : "FAIL",
-        stale.length === 0
-          ? `every state count in ${docs.progressFile} matches ${resultsFile} (${[...heavyNums].join(", ")})`
-          : `stale state counts in docs (absent from fresh heavy run): ${stale.join(", ")}; fresh=${[...heavyNums].join(", ")}`,
+        `${resultsFile} is not valid JSON`,
       );
-      const problems = [];
-      const m = section.match(/\*\*(\d+) files \/ (\d+) tests pass\*\*/);
-      if (
-        m &&
-        res.testOnce &&
-        (Number(m[1]) !== res.testOnce.files ||
-          Number(m[2]) !== res.testOnce.tests)
-      )
-        problems.push(
-          `test:once doc claim ${m[1]} files/${m[2]} tests != fresh ${res.testOnce.files}/${res.testOnce.tests}`,
+      if (res === null) {
+        check(
+          "docs/test-counts",
+          "FAIL",
+          `${resultsFile} unreadable — counts cannot be compared`,
         );
-      const k = progress.match(
-        /verify:kernel` — \*\*(\d+) test files \/ (\d+) tests\*\*/,
-      );
-      if (
-        k &&
-        res.kernel &&
-        (Number(k[1]) !== res.kernel.files || Number(k[2]) !== res.kernel.tests)
-      )
-        problems.push(
-          `verify:kernel doc claim ${k[1]}/${k[2]} != fresh ${res.kernel.files}/${res.kernel.tests}`,
+        check(
+          "docs/heavy-evidence-freshness",
+          "FAIL",
+          `${resultsFile} unreadable — freshness cannot be established`,
         );
-      check(
-        "docs/test-counts",
-        problems.length ? "FAIL" : "PASS",
-        problems.length
-          ? problems.join("; ")
-          : "doc test counts match fresh heavy results",
-      );
-      check(
-        "docs/heavy-evidence-freshness",
-        "PASS",
-        `${resultsFile} generated ${res.generatedAt} (re-run with --heavy to refresh)`,
-      );
+      } else {
+        const progress = read(docs.progressFile);
+        const heading = docs.evidenceHeading ?? "## Verification evidence";
+        const hIdx = progress.indexOf(heading);
+        if (hIdx < 0) {
+          check(
+            "docs/quint-state-counts",
+            "FAIL",
+            `evidence heading "${heading}" not found in ${docs.progressFile} — claims cannot be located`,
+          );
+          check(
+            "docs/test-counts",
+            "FAIL",
+            `evidence heading "${heading}" not found in ${docs.progressFile} — claims cannot be located`,
+          );
+        } else {
+          const rest = progress.slice(hIdx + heading.length);
+          const nextH = rest.search(/\n## /);
+          const section = nextH >= 0 ? rest.slice(0, nextH) : rest;
+          const docNums = new Set(
+            [
+              ...section.matchAll(
+                /(\d{1,3}(?:,\d{3})+|\d{4,})\s+(?:distinct\s+)?states/g,
+              ),
+            ].map((m) => m[1].replace(/,/g, "")),
+          );
+          const heavyNums = new Set(
+            Object.values(res.quintDistinct ?? {}).map(String),
+          );
+          const stale = [...docNums].filter((n) => !heavyNums.has(n));
+          check(
+            "docs/quint-state-counts",
+            stale.length === 0 && heavyNums.size > 0 ? "PASS" : "FAIL",
+            heavyNums.size === 0
+              ? `${resultsFile} contains no quintDistinct counts — nothing to compare`
+              : stale.length === 0
+                ? `every state count in the evidence section of ${docs.progressFile} matches ${resultsFile} (${[...heavyNums].join(", ")})`
+                : `stale state counts in docs (absent from heavy results): ${stale.join(", ")}; heavy=${[...heavyNums].join(", ")}`,
+          );
+          const problems = [];
+          const m = section.match(/\*\*(\d+) files \/ (\d+) tests pass\*\*/);
+          if (!m)
+            problems.push(
+              "no `**N files / M tests pass**` test:once claim found in the evidence section (missing claims FAIL, they are not skipped)",
+            );
+          else if (
+            !res.testOnce ||
+            Number(m[1]) !== res.testOnce.files ||
+            Number(m[2]) !== res.testOnce.tests
+          )
+            problems.push(
+              `test:once doc claim ${m[1]} files/${m[2]} tests != heavy ${res.testOnce ? `${res.testOnce.files}/${res.testOnce.tests}` : "absent"}`,
+            );
+          const k = section.match(
+            /verify:kernel` — \*\*(\d+) test files \/ (\d+) tests\*\*/,
+          );
+          if (!k)
+            problems.push(
+              "no `verify:kernel` — **N test files / M tests** claim found in the evidence section",
+            );
+          else if (
+            !res.kernel ||
+            Number(k[1]) !== res.kernel.files ||
+            Number(k[2]) !== res.kernel.tests
+          )
+            problems.push(
+              `verify:kernel doc claim ${k[1]}/${k[2]} != heavy ${res.kernel ? `${res.kernel.files}/${res.kernel.tests}` : "absent"}`,
+            );
+          check(
+            "docs/test-counts",
+            problems.length ? "FAIL" : "PASS",
+            problems.length
+              ? problems.join("; ")
+              : "doc test counts match heavy results",
+          );
+        }
+        const gen = Date.parse(res.generatedAt ?? "");
+        const maxAgeDays = docs.maxResultsAgeDays ?? 90;
+        if (Number.isNaN(gen)) {
+          check(
+            "docs/heavy-evidence-freshness",
+            "FAIL",
+            `${resultsFile} has no parseable generatedAt — freshness cannot be established`,
+          );
+        } else {
+          const ageDays = (Date.now() - gen) / 86_400_000;
+          check(
+            "docs/heavy-evidence-freshness",
+            ageDays <= maxAgeDays ? "PASS" : "FAIL",
+            `${resultsFile} generated ${res.generatedAt} (${ageDays.toFixed(1)}d ago, max ${maxAgeDays}d${ageDays > maxAgeDays ? " — STALE, re-run with --heavy" : ""})`,
+          );
+        }
+      }
     } else if (resultsFile) {
       check(
         "docs/heavy-evidence",
@@ -420,21 +750,6 @@ export async function runAudit({
         `${resultsFile} absent — doc numbers unverified by this tool (run with --heavy)`,
       );
     }
-  }
-
-  // --- heavy: fresh runs -> results.json ---
-  if (heavy && config.heavy?.commands) {
-    const results = await runHeavy({ config, root, specFiles, check, log });
-    const rf =
-      config.heavy.resultsFile ??
-      config.docs?.resultsFile ??
-      "verification/results.json";
-    fs.mkdirSync(path.dirname(path.join(root, rf)), { recursive: true });
-    fs.writeFileSync(
-      path.join(root, rf),
-      `${JSON.stringify(results, null, 2)}\n`,
-    );
-    log(`\nWrote ${rf} (re-run static audit to compare docs against it)`);
   }
 
   return finish();
@@ -449,57 +764,109 @@ export async function runAudit({
   }
 }
 
+function extractBalancedBlock(text, openIdx) {
+  // text[openIdx] must be "{"; returns inner content with brace matching,
+  // skipping string literals. Used instead of marker-based slicing so no
+  // consumer-specific identifier (e.g. "paymentStates") is baked in.
+  let depth = 0;
+  let i = openIdx;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '"' || c === "'" || c === "`") {
+      const q = c;
+      i++;
+      while (i < text.length && text[i] !== q) {
+        if (text[i] === "\\") i++;
+        i++;
+      }
+    } else if (c === "{") depth++;
+    else if (c === "}") {
+      depth--;
+      if (depth === 0) return text.slice(openIdx + 1, i);
+    }
+    i++;
+  }
+  throw new Error("unbalanced braces while extracting block (parser drift?)");
+}
+
 function applyDriftRule(rule, { read, exists, quoted, setEq }) {
   if (!exists(rule.codeFile))
     throw new Error(`code file missing: ${rule.codeFile}`);
   if (!exists(rule.specFile))
     throw new Error(`spec file missing: ${rule.specFile}`);
-  const code = read(rule.codeFile);
-  const spec = read(rule.specFile);
+  // Comments never count as code/spec semantics (review H3).
+  const code = stripComments(read(rule.codeFile));
+  const spec = stripComments(read(rule.specFile));
 
   if (rule.kind === "transitions") {
     const block = code.slice(
       code.indexOf(rule.codeStart),
       rule.codeEnd ? code.indexOf(rule.codeEnd) : undefined,
     );
-    const trans = block.slice(
-      block.indexOf(`${rule.codeList ?? "transitions"}: {`),
-      block.indexOf("paymentStates"),
+    if (block.length === 0 || code.indexOf(rule.codeStart) < 0)
+      throw new Error(
+        `code markers not found (expected codeStart "${rule.codeStart}"${rule.codeEnd ? ` before codeEnd "${rule.codeEnd}"` : ""}) in ${rule.codeFile}`,
+      );
+    const listName = rule.codeList ?? "transitions";
+    const listMatch = block.match(
+      new RegExp(`${escapeRe(listName)}\\s*:\\s*\\{`),
+    );
+    if (!listMatch)
+      throw new Error(
+        `could not parse ${listName}: { ... } block in ${rule.codeFile} (expected "${listName}: { from: [to, ...], ... }")`,
+      );
+    const trans = extractBalancedBlock(
+      block,
+      listMatch.index + listMatch[0].length - 1,
     );
     const edges = new Map();
     for (const m of trans.matchAll(/(\w+): \[([^\]]*)\]/g))
       edges.set(m[1], new Set(quoted(m[2])));
+    // Quint or-clauses: DUPLICATE src clauses UNION (or-semantics), they
+    // do not overwrite. Clauses must literally be:
+    //   src == "X" and dst == "Y"   |   src == "X" and dst.in(Set("Y", ...))
     const specEdges = new Map();
     for (const m of spec.matchAll(
       /src == "(\w+)"\s+and\s+dst(?:\.in\(Set\(([^)]*)\)| == "(\w+)")/g,
     )) {
-      specEdges.set(m[1], new Set(m[3] ? [m[3]] : quoted(m[2])));
+      const targets = m[3] ? [m[3]] : quoted(m[2]);
+      const prev = specEdges.get(m[1]) ?? new Set();
+      for (const t of targets) prev.add(t);
+      specEdges.set(m[1], prev);
     }
     const problems = [];
     if (specEdges.size === 0)
       throw new Error(
-        "could not parse isEdge clauses from spec (parser drift?)",
+        'could not parse isEdge clauses from spec (expected clauses like: src == "pending" and dst.in(Set("approved", "rejected")) or src == "rejected" and dst == "pending")',
       );
     if (edges.size === 0)
       throw new Error(
-        `could not parse ${rule.codeList ?? "transitions"} from ${rule.codeFile} (parser drift?)`,
+        `could not parse ${listName} from ${rule.codeFile} (expected "${listName}: { from: [to, ...] }")`,
       );
     for (const [from, targets] of edges) {
       const want = specEdges.get(from);
-      if (!want) problems.push(`code edge ${from}->[...] absent from spec`);
-      else if (!setEq(want, targets))
+      if (!want) {
+        // Terminal states with no outgoing edges may be omitted in spec.
+        if (targets.size === 0) continue;
+        problems.push(
+          `code edge ${from}->[${[...targets].sort().join(", ")}] absent from spec`,
+        );
+      } else if (!setEq(want, targets))
         problems.push(
           `${from}: code {${[...targets].sort()}} != spec {${[...want].sort()}}`,
         );
     }
-    for (const from of specEdges.keys())
-      if (!edges.has(from))
+    for (const [from, targets] of specEdges) {
+      if (!edges.has(from) && targets.size > 0)
         problems.push(`spec edge ${from} absent from code transitions`);
+    }
     if (rule.specStates) {
       const specStates = new Set(
         quoted(
           spec.match(
-            new RegExp(`pure val ${rule.specStates} = Set\\(([^)]*)\\)`),
+            new RegExp(
+              `pure val ${escapeRe(rule.specStates)} = Set\\(([^)]*)\\)`,
+            ),
           )?.[1] ?? "",
         ),
       );
@@ -507,12 +874,16 @@ function applyDriftRule(rule, { read, exists, quoted, setEq }) {
         quoted(
           code.match(
             new RegExp(
-              `const ${rule.codeStates ?? rule.specStates} = \\[([\\s\\S]*?)\\]`,
+              `const ${escapeRe(rule.codeStates ?? rule.specStates)} = \\[([\\s\\S]*?)\\]`,
             ),
           )?.[1] ?? "",
         ),
       );
-      if (specStates.size && codeStates.size && !setEq(codeStates, specStates))
+      if (specStates.size === 0 || codeStates.size === 0)
+        throw new Error(
+          `could not parse state lists (expected spec "pure val ${rule.specStates} = Set(...)" and code "const ${rule.codeStates ?? rule.specStates} = [...]")`,
+        );
+      if (!setEq(codeStates, specStates))
         problems.push(
           `code states {${[...codeStates].sort()}} != spec ${rule.specStates} {${[...specStates].sort()}}`,
         );
@@ -526,19 +897,28 @@ function applyDriftRule(rule, { read, exists, quoted, setEq }) {
     const codeSet = new Set(
       quoted(
         code.match(
-          new RegExp(`export const ${rule.codeList} = \\[([\\s\\S]*?)\\]`),
+          new RegExp(
+            `export const ${escapeRe(rule.codeList)} = \\[([\\s\\S]*?)\\]`,
+          ),
         )?.[1] ?? "",
       ),
     );
-    const slice = spec.slice(
-      spec.indexOf(rule.specSlice[0]),
-      spec.indexOf(rule.specSlice[1]),
-    );
+    const sliceStart = spec.indexOf(rule.specSlice[0]);
+    const sliceEnd = spec.indexOf(rule.specSlice[1]);
+    if (sliceStart < 0 || sliceEnd < 0 || sliceEnd <= sliceStart)
+      throw new Error(
+        `could not locate spec slice markers "${rule.specSlice[0]}" .. "${rule.specSlice[1]}" in ${rule.specFile}`,
+      );
+    const slice = spec.slice(sliceStart, sliceEnd);
     const specSet = new Set(
       [
         ...slice.matchAll(new RegExp(rule.specPattern ?? 's == "(\\w+)"', "g")),
       ].map((m) => m[1]),
     );
+    if (codeSet.size === 0 || specSet.size === 0)
+      throw new Error(
+        `could not parse ${rule.codeList} (expected code "export const ${rule.codeList} = [...]" and spec definition matching ${rule.specPattern ?? 's == "(\\w+)"'})`,
+      );
     if (!setEq(codeSet, specSet) || codeSet.size === 0)
       throw new Error(
         `${rule.codeFile} ${rule.codeList} {${[...codeSet].sort()}} != ${rule.specFile} {${[...specSet].sort()}}`,
@@ -564,10 +944,10 @@ export const PARSERS = {
   z3PassCount: (o) => (o.match(/PASS\s+T\d/g) ?? []).length,
 };
 
-async function runHeavy({ config, root, specFiles, check, log }) {
+async function runHeavy({ config, root, specFiles, check, log, pkg }) {
   const cmds = config.heavy.commands;
   const run = (label, cmd, pick) => {
-    const parts = cmd.split(" ");
+    const parts = splitCommand(cmd);
     const r = spawnSync(parts[0], parts.slice(1), {
       cwd: root,
       encoding: "utf8",
@@ -587,6 +967,7 @@ async function runHeavy({ config, root, specFiles, check, log }) {
     tool: "verify-conformance",
   };
   const custom = config.heavy.parsers ?? {};
+  void log;
 
   if (cmds.kernel) {
     const k = run("kernel", cmds.kernel, custom.kernel ?? parseVitest);
@@ -600,10 +981,19 @@ async function runHeavy({ config, root, specFiles, check, log }) {
   if (cmds.z3) {
     const z = run("z3", cmds.z3, custom.z3 ?? PARSERS.z3PassCount);
     results.z3Pass = z.picked;
+    let expectedCount = null;
+    if (config.z3?.file && exists(config.z3.file)) {
+      expectedCount = [...read(config.z3.file).matchAll(/^\/\/ (T\d+):/gm)]
+        .length;
+    }
+    const countOk =
+      expectedCount !== null && expectedCount > 0
+        ? z.picked === expectedCount
+        : typeof z.picked === "number" && z.picked > 0;
     check(
       "heavy/z3",
-      z.exit === 0 ? "PASS" : "FAIL",
-      `${z.picked} PASS line(s), exit ${z.exit}`,
+      z.exit === 0 && countOk ? "PASS" : "FAIL",
+      `${z.picked} PASS line(s), exit ${z.exit}${expectedCount !== null ? `, expected ${expectedCount} theorem(s)` : ", expected > 0"}`,
     );
   }
   if (cmds.lemma) {
@@ -629,8 +1019,17 @@ async function runHeavy({ config, root, specFiles, check, log }) {
       cmds.quint,
       custom.quint ?? PARSERS.quintDistinctStates,
     );
+    // Map by the spec order in the verify script when identifiable,
+    // else sorted specFiles order (results are position-assumed either way —
+    // documented limit; the doc check compares the value set).
+    const scriptText = pkg?.scripts?.[config.quint?.script] ?? "";
+    const ordered = [...specFiles].sort((a, b) => {
+      const ia = scriptText.indexOf(path.basename(a));
+      const ib = scriptText.indexOf(path.basename(b));
+      return (ia < 0 ? Infinity : ia) - (ib < 0 ? Infinity : ib);
+    });
     results.quintDistinct = Object.fromEntries(
-      (q.picked ?? []).map((n, i) => [specFiles[i] ?? `spec${i}`, n]),
+      (q.picked ?? []).map((n, i) => [ordered[i] ?? `spec${i}`, n]),
     );
     check(
       "heavy/quint-tlc",

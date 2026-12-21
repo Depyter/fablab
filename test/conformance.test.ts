@@ -162,7 +162,12 @@ describe("conformance: spec constants <-> code constants (drift)", () => {
       const targets = m[3]
         ? [m[3]]
         : [...m[2].matchAll(/"([^"]+)"/g)].map((x) => x[1]);
-      specEdges.set(m[1], new Set(targets));
+      // Quint or-clauses UNION for duplicate src (same semantics as the
+      // tool; review H3 showed overwrite-vs-union divergence is a real
+      // blind spot — both oracles must implement or-semantics).
+      const prev = specEdges.get(m[1]) ?? new Set<string>();
+      for (const t of targets) prev.add(t);
+      specEdges.set(m[1], prev);
     }
     expect(specEdges.size).toBeGreaterThan(0);
     const codeEdges = (
@@ -448,8 +453,10 @@ describe("conformance: stateful booking scenario vs phase3 invariants", () => {
       (e) =>
         e.aggregateId === bookingId && e.eventType === "booking.statusChanged",
     );
+    // Every observed transition emits exactly one booking.statusChanged
+    // event (two-hop steps emit two), so the trace must cover all of them.
     expect(statusEvents.length).toBeGreaterThanOrEqual(
-      Math.max(1, statusChanges - 1),
+      Math.max(1, statusChanges),
     );
     for (const e of statusEvents) {
       const payload = JSON.parse(e.payload) as Record<string, unknown>;
@@ -557,9 +564,9 @@ describe("conformance: stateful booking scenario vs phase3 invariants", () => {
         bookingId: created.bookingId,
       },
     );
-    // Phase3 invariant (repaired form in current code): an underpaid booking
-    // must not remain in paid/claimed.
-    if (afterRefund.totalPaidCents < afterRefund.totalCents)
-      expect(["paid", "claimed"]).not.toContain(afterRefund.status);
+    // Phase3 invariant (repaired form in current code, payments.ts refund
+    // path): refunding a paid booking below total MUST repair to completed.
+    expect(afterRefund.totalPaidCents).toBeLessThan(afterRefund.totalCents);
+    expect(afterRefund.status).toBe("completed");
   });
 });
