@@ -16,7 +16,6 @@ import { BookingTypeBadge } from "@/components/admin/shared/badges";
 import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import {
   expiresLabel,
-  formatDayLine,
   formatPHP,
   relativeLabel,
   waitingLabel,
@@ -28,7 +27,7 @@ import {
 } from "@/components/admin/today/today-sections";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 
 function RowShell({
@@ -45,7 +44,7 @@ function RowShell({
   action: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-5 py-4">
       <div className="min-w-0 flex-1">
         <p className="truncate font-medium">{title}</p>
         <p className="truncate text-sm text-muted-foreground">{meta}</p>
@@ -111,6 +110,12 @@ export function TodayInbox() {
     : 0;
 
   const now = Date.now();
+  const dayLine = new Date().toLocaleDateString(undefined, {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+    year: "numeric",
+  });
   const approvalBlockedReason = (row: {
     participantId: string;
     occurrenceStatus: string | null;
@@ -133,16 +138,16 @@ export function TodayInbox() {
 
   return (
     <div className="grid gap-8">
-      <header className="grid gap-1">
+      <header className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <h1 className="text-3xl font-medium tracking-tight">Today</h1>
-        <p className="font-mono text-[11px] tracking-widest text-muted-foreground">
-          {formatDayLine(new Date())} · MAIN LAB
-        </p>
+        <span className="font-mono text-[11px] tracking-wide text-muted-foreground">
+          {dayLine}
+        </span>
       </header>
 
       {inboxQuery.isPending ? (
         <Card className="rounded-2xl">
-          <CardContent className="grid gap-3 px-4 py-4">
+          <CardContent className="grid gap-3 px-5 py-4">
             <Skeleton className="h-5 w-1/3" />
             <Skeleton className="h-14 rounded-xl" />
             <Skeleton className="h-14 rounded-xl" />
@@ -151,7 +156,7 @@ export function TodayInbox() {
         </Card>
       ) : inboxQuery.isError || !data ? (
         <Card className="rounded-2xl border-destructive/40">
-          <CardContent className="grid gap-3 px-4 py-6">
+          <CardContent className="grid gap-3 px-5 py-6">
             <p className="font-medium text-destructive">
               Couldn&apos;t load your inbox.
             </p>
@@ -163,7 +168,6 @@ export function TodayInbox() {
             <div>
               <Button
                 variant="outline"
-                size="sm"
                 onClick={() => {
                   void inboxQuery.refetch();
                 }}
@@ -174,27 +178,27 @@ export function TodayInbox() {
           </CardContent>
         </Card>
       ) : (
-        <>
-          <section aria-label="Needs a person" className="grid gap-3">
-            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-              <h2 className="text-base font-medium tracking-tight">
-                Needs a person
-              </h2>
-              <span className="font-mono text-[11px] tracking-wide text-muted-foreground">
-                {waitingCount > 0 ? `${waitingCount} WAITING` : "ALL CLEAR"}
-              </span>
-            </div>
-            {waitingCount === 0 ? (
-              <Card className="rounded-2xl">
-                <CardContent className="px-4 py-6 text-center">
+        <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
+          <section aria-label="Needs a person" className="min-w-0">
+            <Card className="gap-0 rounded-2xl py-0 pb-1">
+              <CardHeader className="px-5 pt-5 pb-4">
+                <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                  <h2 className="text-base font-medium tracking-tight">
+                    Needs a person
+                  </h2>
+                  <span className="font-mono text-[11px] tracking-wide text-muted-foreground">
+                    {waitingCount > 0 ? `${waitingCount} waiting` : "All clear"}
+                  </span>
+                </div>
+              </CardHeader>
+              {waitingCount === 0 ? (
+                <CardContent className="px-5 py-6 text-center">
                   <p className="font-medium">Nothing needs you right now.</p>
                   <p className="mt-1 text-sm text-muted-foreground">
                     New bookings, payments and approvals will land here.
                   </p>
                 </CardContent>
-              </Card>
-            ) : (
-              <Card className="rounded-2xl">
+              ) : (
                 <CardContent className="divide-y divide-border p-0">
                   {data.decisions.map((row) => (
                     <RowShell
@@ -202,7 +206,7 @@ export function TodayInbox() {
                       title={row.title}
                       meta={`${row.participantName} · ${waitingLabel(row.waitingSince)}`}
                       action={
-                        <Button size="sm" asChild>
+                        <Button asChild>
                           <Link
                             to="/admin/bookings/$bookingId"
                             params={{ bookingId: row.bookingId }}
@@ -226,7 +230,7 @@ export function TodayInbox() {
                       pill={<Badge variant="info">Money to verify</Badge>}
                       action={
                         row.bookingStatus === "claimed" ? (
-                          <Button size="sm" variant="outline" asChild>
+                          <Button variant="outline" asChild>
                             <Link
                               to="/admin/bookings/$bookingId"
                               params={{ bookingId: row.bookingId }}
@@ -236,7 +240,6 @@ export function TodayInbox() {
                           </Button>
                         ) : (
                           <Button
-                            size="sm"
                             disabled={busyId === row.paymentId}
                             onClick={() => {
                               void handleConfirmPayment(row.paymentId);
@@ -273,7 +276,6 @@ export function TodayInbox() {
                             </span>
                           ) : (
                             <Button
-                              size="sm"
                               disabled={busyId === row.registrationId}
                               onClick={() => {
                                 void handleApproveRegistration(
@@ -299,7 +301,7 @@ export function TodayInbox() {
                       meta={`${formatPHP(row.amountCents)} hold · ${row.provider} · ${expiresLabel(row.expiresAt)}`}
                       pill={<Badge variant="warning">Expiring hold</Badge>}
                       action={
-                        <Button size="sm" variant="outline" asChild>
+                        <Button variant="outline" asChild>
                           <Link
                             to="/admin/bookings/$bookingId"
                             params={{ bookingId: row.bookingId }}
@@ -311,14 +313,16 @@ export function TodayInbox() {
                     />
                   ))}
                 </CardContent>
-              </Card>
-            )}
+              )}
+            </Card>
           </section>
 
-          <DeliveryIssuesSection failures={data.deliveryFailures} />
-          <FilesAttentionSection files={data.filesAttention} />
-          <QuietLogCard waitingCount={waitingCount} />
-        </>
+          <div className="grid min-w-0 gap-6">
+            <DeliveryIssuesSection failures={data.deliveryFailures} />
+            <FilesAttentionSection files={data.filesAttention} />
+            <QuietLogCard waitingCount={waitingCount} />
+          </div>
+        </div>
       )}
     </div>
   );

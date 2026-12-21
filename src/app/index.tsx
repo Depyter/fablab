@@ -1289,18 +1289,22 @@ function ShowcasePage() {
       <SidebarProvider>
         <Sidebar collapsible="icon">
           <SidebarHeader>
-            <div className="flex items-center gap-2 px-2 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
+            <div className="flex items-center gap-2 px-2 py-1 group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
               <Avatar size="sm">
                 <AvatarFallback className="bg-sidebar-primary text-sidebar-primary-foreground">
                   FL
                 </AvatarFallback>
               </Avatar>
-              <div className="grid group-data-[collapsible=icon]:hidden">
+              <div className="grid min-w-0 flex-1 group-data-[collapsible=icon]:hidden">
                 <span className="font-medium tracking-tight">FabLab</span>
                 <span className="font-mono text-[10px] tracking-widest text-sidebar-foreground/70">
                   SHOWCASE · UI
                 </span>
               </div>
+              <SidebarTrigger
+                aria-label="Toggle sidebar"
+                className="shrink-0 text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+              />
             </div>
           </SidebarHeader>
           <SidebarContent>
@@ -1331,8 +1335,8 @@ function ShowcasePage() {
         </Sidebar>
         <SidebarInset className="min-w-0">
           <header className="sticky top-0 z-20 flex h-14 items-center gap-2 border-b border-border bg-background/95 px-4 backdrop-blur sm:px-6">
-            <SidebarTrigger />
-            <Separator orientation="vertical" className="h-4" />
+            <SidebarTrigger className="md:hidden" />
+            <Separator orientation="vertical" className="h-4 md:hidden" />
             <span className="truncate font-medium">{activeSectionName}</span>
             <span className="ml-auto hidden font-mono text-[11px] tracking-wide text-muted-foreground sm:block">
               {SECTIONS.length} COMPONENTS
