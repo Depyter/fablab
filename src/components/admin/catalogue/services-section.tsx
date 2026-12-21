@@ -1,12 +1,12 @@
 import { api } from "@convex/_generated/api";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronRight, Plus } from "lucide-react";
+import { Plus } from "lucide-react";
 import * as React from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { BOOKING_TYPE_COLORS, workshopAccent } from "@/lib/type-colors";
-import { errorMessage, formatMinutes } from "./format";
+import { errorMessage } from "./format";
 import {
   type EventTypeRow,
   type PriceBookLike,
@@ -57,28 +57,16 @@ function ServiceRow({
             ) : (
               <Badge variant="secondary">No pricing</Badge>
             )}
-            <Badge variant="secondary">
-              {service.visibility.charAt(0).toUpperCase() +
-                service.visibility.slice(1)}
-            </Badge>
-            {service.availability === "unavailable" ? (
-              <Badge variant="secondary">Unavailable</Badge>
-            ) : null}
           </div>
-          <p className="text-xs break-words text-muted-foreground tabular-nums">
-            {service.slug} · capacity {service.capacity} ·{" "}
-            {formatMinutes(service.durationMinutes)}
-            {service.recurrenceFreq ? ` · ${service.recurrenceFreq}` : ""} ·{" "}
-            {priceSummary(book)}
-          </p>
-          <p className="line-clamp-2 text-sm text-muted-foreground">
+          {book ? (
+            <p className="text-sm text-muted-foreground tabular-nums">
+              {priceSummary(book)}
+            </p>
+          ) : null}
+          <p className="line-clamp-1 text-sm text-muted-foreground">
             {service.description}
           </p>
         </div>
-        <ChevronRight
-          aria-hidden="true"
-          className="mt-1 shrink-0 text-muted-foreground"
-        />
       </button>
     </li>
   );

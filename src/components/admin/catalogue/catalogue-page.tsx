@@ -14,19 +14,16 @@ export function AdminCataloguePage() {
       />
 
       <Tabs defaultValue="services">
-        <div className="max-w-full overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          <TabsList>
-            <TabsTrigger value="services">Services</TabsTrigger>
-            <TabsTrigger value="workshops">Workshops</TabsTrigger>
-            <TabsTrigger value="inventory">Inventory</TabsTrigger>
-            <TabsTrigger value="pricing">Price books</TabsTrigger>
-          </TabsList>
-        </div>
+        <TabsList className="group-data-horizontal/tabs:h-auto max-w-full flex-wrap justify-start">
+          <TabsTrigger value="services">Services & Workshops</TabsTrigger>
+          <TabsTrigger value="inventory">Inventory</TabsTrigger>
+          <TabsTrigger value="pricing">Price books</TabsTrigger>
+        </TabsList>
         <TabsContent value="services">
-          <ServicesSection />
-        </TabsContent>
-        <TabsContent value="workshops">
-          <OccurrencesSection />
+          <div className="grid gap-8">
+            <ServicesSection />
+            <OccurrencesSection />
+          </div>
         </TabsContent>
         <TabsContent value="inventory">
           <InventorySection />
