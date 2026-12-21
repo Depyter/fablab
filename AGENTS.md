@@ -28,3 +28,6 @@ checklist, and commit conventions. Progress + open questions for the user
 live in `docs/rebuild-progress.md`. The current backend guide is
 `convex/README.md`; current architecture is `docs/system-diagram.md`. The
 pre-rebuild backend map is archived at `docs/archive/legacy-backend.md`.
+For frontend UI work, read `docs/shadcn.md` (and use the `shadcn` skill):
+the 27 customized components in `src/components/ui/` (radix-maia, Tailwind
+v4, unified `radix-ui`) must not be blindly overwritten via the CLI.

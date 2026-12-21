@@ -1,0 +1,176 @@
+# shadcn/ui Reference — FabLab Frontend
+
+Canonical reference for the shadcn/ui setup in this repo. Read this before
+adding, updating, restyling, or debugging any component in
+`src/components/ui/`. The agent skill at `.opencode/skills/shadcn/SKILL.md`
+(user-level copy: `~/.agents/skills/shadcn/`) points back here.
+
+## 1. Setup facts (verified against this tree)
+
+| Item          | Value                                                                                                                                                            |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| CLI package   | `shadcn` ^4.24.1 (current latest; invoke as `bunx shadcn@latest …`)                                                                                              |
+| Style         | `radix-maia` (see `components.json`)                                                                                                                             |
+| Base color    | `gray`, CSS variables on, no prefix                                                                                                                              |
+| Tailwind      | v4 — CSS-first config in `src/app/globals.css` (`@import "tailwindcss"`, `@import "shadcn/tailwind.css"`, `tw-animate-css`, `@plugin "@tailwindcss/typography"`) |
+| Icons         | `lucide-react` (`iconLibrary: lucide`)                                                                                                                           |
+| UI primitives | Unified `radix-ui` package ^1.9.1 (imports like `import { Slot } from "radix-ui"`) — **not** per-package `@radix-ui/react-*`                                     |
+| Utils         | `cn()` from `@/lib/utils` (clsx + tailwind-merge)                                                                                                                |
+| Aliases       | `@/components/ui` → `src/components/ui`, `@/lib/utils`, `@/hooks` (see `components.json` + `tsconfig.json` paths)                                                |
+| RSC           | `rsc: true` in config, but this is TanStack Start (SSR), not Next.js — no `"use client"` semantics needed                                                        |
+| Showcase      | `src/app/index.tsx` (`/`) — live demo of every component below                                                                                                   |
+
+## 2. The critical caveat: customized components
+
+The 27 files in `src/components/ui/` are **current-generation shadcn
+structure/APIs with FabLab styling layered on top**. Examples:
+
+- `button.tsx`: square corners, 2px black borders, hard offset shadows,
+  `font-black uppercase tracking-wider` (vs. upstream `rounded-4xl` pills).
+- Theme tokens in `globals.css` add FabLab colors (`--fab-teal #0fa896`,
+  `--fab-magenta #9d1a58`, `--fab-amber #ebaa57`, `--fab-purple`, timeline
+  colors) on top of the gray base.
+- Custom non-upstream files: `form-section.tsx` (`FormSection`),
+  `view-header.tsx` (`ViewHeader*`), `push-up-button.tsx` (`GsapArrowButton`
+  — GSAP arrow button, not stock shadcn).
+
+**Never run `shadcn add --overwrite` blindly.** It will replace FabLab
+styling with stock radix-maia classes. To refresh a component from upstream:
+
+1. Fetch the current registry file, e.g.
+   `https://ui.shadcn.com/r/styles/radix-maia/button.json`.
+2. Diff structurally (exports, variants, sizes, props, a11y attributes) —
+   take upstream **behavior/API** changes only.
+3. Re-apply FabLab classes on top; keep `data-slot` attributes and Radix
+   composition untouched unless upstream changed them.
+4. Re-check the showcase section for that component (`bun run dev`, `/`).
+
+There is no `shadcn outdated` — component freshness = (CLI version) +
+(registry diff) + (`radix-ui` package version). As of preparation:
+CLI 4.24.1 = latest, `radix-ui` 1.9.1 = latest, component APIs match the
+live registry generation.
+
+## 3. Component catalog (27 files)
+
+All live in `src/components/ui/`; all are demoed on `/`. Import from
+`@/components/ui/<name>`.
+
+| File                 | Key exports                                                                                                                                                                                                                                     | Notes                                                                                                                                                                               |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `alert-dialog.tsx`   | `AlertDialog*` (Root via `AlertDialog`, Trigger, Portal, Overlay, Content, Header, Footer, Title, Description, Media, Action, Cancel)                                                                                                           |                                                                                                                                                                                     |
+| `avatar.tsx`         | `Avatar, AvatarImage, AvatarFallback, AvatarBadge, AvatarGroup, AvatarGroupCount`                                                                                                                                                               |                                                                                                                                                                                     |
+| `badge.tsx`          | `Badge, badgeVariants`                                                                                                                                                                                                                          |                                                                                                                                                                                     |
+| `button.tsx`         | `Button, buttonVariants`                                                                                                                                                                                                                        | FabLab-themed; variants `default/outline/secondary/ghost/destructive/link`, sizes `xs/sm/default/lg/icon/icon-xs/icon-sm/icon-lg`; supports `asChild` (`Slot.Root` from `radix-ui`) |
+| `calendar.tsx`       | `Calendar, CalendarDayButton`                                                                                                                                                                                                                   | `react-day-picker` based; style overrides live in this file                                                                                                                         |
+| `card.tsx`           | `Card, CardHeader, CardTitle, CardDescription, CardAction, CardContent, CardFooter`                                                                                                                                                             |                                                                                                                                                                                     |
+| `dialog.tsx`         | `Dialog, DialogTrigger, DialogPortal, DialogOverlay, DialogClose, DialogContent, DialogHeader, DialogFooter, DialogTitle, DialogDescription`                                                                                                    |                                                                                                                                                                                     |
+| `dropdown-menu.tsx`  | `DropdownMenu*` full set (Content, Item, CheckboxItem, RadioGroup/RadioItem, Label, Separator, Shortcut, Sub/SubTrigger/SubContent, Group, Portal)                                                                                              |                                                                                                                                                                                     |
+| `field.tsx`          | `Field, FieldGroup, FieldSet, FieldLegend, FieldLabel, FieldTitle, FieldDescription, FieldError, FieldSeparator, FieldContent`                                                                                                                  | Form-field composition primitives; prefer these over ad-hoc label wrappers                                                                                                          |
+| `form-section.tsx`   | `FormSection`                                                                                                                                                                                                                                   | **Custom (not upstream)** — card section wrapping `FieldGroup`; keep                                                                                                                |
+| `input-group.tsx`    | `InputGroup, InputGroupInput, InputGroupTextarea, InputGroupAddon, InputGroupButton, InputGroupText`                                                                                                                                            |                                                                                                                                                                                     |
+| `input.tsx`          | `Input`                                                                                                                                                                                                                                         |                                                                                                                                                                                     |
+| `label.tsx`          | `Label`                                                                                                                                                                                                                                         | Radix `label` primitive                                                                                                                                                             |
+| `popover.tsx`        | `Popover, PopoverTrigger, PopoverContent, PopoverAnchor, PopoverHeader, PopoverTitle, PopoverDescription`                                                                                                                                       |                                                                                                                                                                                     |
+| `push-up-button.tsx` | `GsapArrowButton`                                                                                                                                                                                                                               | **Custom (not upstream)** — GSAP hover arrow button; keep                                                                                                                           |
+| `radio-group.tsx`    | `RadioGroup, RadioGroupItem`                                                                                                                                                                                                                    |                                                                                                                                                                                     |
+| `scroll-area.tsx`    | `ScrollArea, ScrollBar`                                                                                                                                                                                                                         |                                                                                                                                                                                     |
+| `select.tsx`         | `Select, SelectTrigger, SelectValue, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectSeparator, SelectScrollUpButton, SelectScrollDownButton`                                                                                        |                                                                                                                                                                                     |
+| `separator.tsx`      | `Separator`                                                                                                                                                                                                                                     |                                                                                                                                                                                     |
+| `sheet.tsx`          | `Sheet, SheetTrigger, SheetClose, SheetContent, SheetHeader, SheetFooter, SheetTitle, SheetDescription`                                                                                                                                         | Dialog primitives with side variants                                                                                                                                                |
+| `sidebar.tsx`        | `SidebarProvider, Sidebar, SidebarTrigger, SidebarRail, SidebarInset, SidebarHeader/Footer/Content, SidebarGroup(+Action/Label/Content), SidebarMenu(+Item/Button/Action/Badge/Sub/SubItem/SubButton/Skeleton), SidebarInput, SidebarSeparator` | Uses `@/hooks/use-mobile`; stock sidebar is `fixed inset-y-0 h-svh` — embed in a framed container with `collapsible="none"` for demos                                               |
+| `skeleton.tsx`       | `Skeleton`                                                                                                                                                                                                                                      |                                                                                                                                                                                     |
+| `sonner.tsx`         | `Toaster`                                                                                                                                                                                                                                       | Mounted once in `src/app/__root.tsx`; fire toasts with `import { toast } from "sonner"`                                                                                             |
+| `tabs.tsx`           | `Tabs, TabsList, TabsTrigger, TabsContent, tabsListVariants`                                                                                                                                                                                    |                                                                                                                                                                                     |
+| `textarea.tsx`       | `Textarea`                                                                                                                                                                                                                                      |                                                                                                                                                                                     |
+| `tooltip.tsx`        | `TooltipProvider, Tooltip, TooltipTrigger, TooltipContent`                                                                                                                                                                                      | Wrap triggers in `TooltipProvider` (showcase wraps the whole page)                                                                                                                  |
+| `view-header.tsx`    | `ViewHeader, ViewHeaderRow, ViewHeaderLeading, ViewHeaderMain`                                                                                                                                                                                  | **Custom (not upstream)** — page-header composition; keep                                                                                                                           |
+
+Components **not** present (deleted Phase 7.1 as dead code; re-add via CLI
+only if a real consumer appears): `aspect-ratio`, `breadcrumb`,
+`collapsible`, `combobox`, `switch`, `table`, plus newer registry-only
+items (accordion, alert, checkbox, command, context-menu, drawer, hover-card,
+menubar, navigation-menu, pagination, progress, resizable, slider, toggle,
+toggle-group, chart, datatable, etc.). If adding one, follow §4 and add a
+showcase section.
+
+## 4. Adding a new component
+
+```bash
+# Install (writes into src/components/ui per components.json aliases):
+bunx shadcn@latest add <component-name>
+
+# Then ALWAYS:
+# 1. Re-apply FabLab styling conventions (see §5) to the generated file.
+# 2. Add a demo section to src/app/index.tsx (the showcase).
+# 3. Verify: bunx tsc --noEmit && bun run check && bun run build
+```
+
+Notes:
+
+- The CLI may try to install per-package `@radix-ui/react-*` deps for some
+  components. This repo uses the unified `radix-ui` package — after adding,
+  rewrite imports to `radix-ui` (as the existing 27 files do) and remove any
+  `@radix-ui/*` packages the CLI added, unless the component genuinely needs
+  a non-Radix dep.
+- New components must work with Tailwind v4 `@theme` tokens — no
+  `tailwind.config.js` editing (config is CSS-first; `tailwind.config` in
+  `components.json` is intentionally empty).
+- Dark mode uses the `.dark` custom variant in `globals.css`; don't add a
+  `dark:` class strategy change.
+
+## 5. Styling conventions (FabLab layer)
+
+- **Shape:** square corners (`rounded-none` on buttons; cards use the
+  `--radius` scale from `globals.css` — check the component file before
+  assuming stock radii).
+- **Emphasis:** `font-black uppercase tracking-wider` on buttons/badges;
+  2px black borders with hard offset shadows (`shadow-[2px_2px_0_0_#000]`,
+  hover press `hover:translate-x-0.5 hover:translate-y-0.5 hover:shadow-none`).
+- **Colors:** prefer semantic tokens (`bg-primary`, `text-muted-foreground`,
+  `border-border`, `bg-destructive`, `bg-sidebar-*`) and FabLab tokens
+  (`bg-fab-teal`, `text-fab-magenta`, `bg-fab-amber`, …) from `globals.css`
+  over raw hex/neutral classes.
+- **Composition:** prefer `Field*` primitives for forms, `InputGroup*` for
+  adorned inputs, `buttonVariants` reuse via `asChild` for links styled as
+  buttons. Use `cn()` from `@/lib/utils` for conditional classes.
+- **Icons:** `lucide-react` only (`iconLibrary: lucide`).
+- Keep `data-slot="…"` attributes — the showcase/tests/styles may key off them.
+
+## 6. Updating existing components
+
+1. Check versions: `bun outdated` (packages), `bunx shadcn@latest --version`
+   (CLI; currently 4.24.1), `bun pm view radix-ui version`.
+2. Fetch registry JSON for the component(s) in question (§2.1) and diff.
+3. Port **behavior/API** deltas only; preserve FabLab classes (§5) and the
+   unified `radix-ui` imports.
+4. Run gates: `bunx tsc --noEmit`, `bun run check`, `bun run test:once`,
+   `bun run build`; eyeball the component on `/` via `bun run dev`.
+5. No component-file update is needed for CLI-only bumps.
+
+## 7. Docs & registry links
+
+- Component docs/examples: https://ui.shadcn.com/docs/components/radix/<name>
+  (e.g. `.../radix/button`) and the v4 examples linked from each registry JSON.
+- Registry item JSON (source of truth for generation):
+  `https://ui.shadcn.com/r/styles/radix-maia/<name>.json`
+- Theming (Tailwind v4): https://ui.shadcn.com/docs/theming
+- CLI: https://ui.shadcn.com/docs/cli (`add`, `info`, `view`, `build`)
+- Radix primitives: https://www.radix-ui.com/primitives
+
+## 8. Pitfalls
+
+- **Blind `--overwrite` destroys FabLab styling** (see §2). This is the #1 footgun.
+- **Sidebar is viewport-fixed** (`fixed inset-y-0 h-svh`): page-level demos
+  must frame it (`collapsible="none"` in a height-bounded container, as the
+  showcase does); real app sidebars use it as the page shell via
+  `SidebarProvider` + `SidebarInset`.
+- **`Toaster` mounts once** in `__root.tsx`; don't mount another in pages.
+  `Tooltip` needs a `TooltipProvider` ancestor.
+- **Calendar styling** lives partly in `calendar.tsx` overrides + globals;
+  check both before restyling day cells.
+- **No `tailwind.config.js`**: v4 CSS-first. Theme edits go in
+  `src/app/globals.css` (`@theme inline` tokens + `:root`/`.dark` values).
+- **`radix-ui` unified package:** if the CLI adds `@radix-ui/react-*`, migrate
+  imports back to `radix-ui` and drop the extra packages (§4).
+- Dev server: `bunx vite dev --host` (port 3000); showcase at `/`, Vite
+  debug/explorer at `/__debug` and `/cdn-cgi/local/explorer/api`.
