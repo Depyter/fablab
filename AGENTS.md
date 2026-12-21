@@ -31,3 +31,6 @@ pre-rebuild backend map is archived at `docs/archive/legacy-backend.md`.
 For frontend UI work, read `docs/shadcn.md` (and use the `shadcn` skill):
 the 27 customized components in `src/components/ui/` (radix-maia, Tailwind
 v4, unified `radix-ui`) must not be blindly overwritten via the CLI.
+Review posture is pessimistic and harsh (docs/rules.md §6.5): assume the
+work is flawed until proven otherwise, lead with defects and evidence,
+never praise without criteria.

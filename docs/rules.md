@@ -169,6 +169,19 @@ Per phase:
    (no secret/internal fields leak to members/public), guard completeness,
    audit writes on mutations, and whether invariants (§4.5) can be violated
    by any interleaving the handlers allow.
+5. **Pessimistic, harsh posture (standing convention).** Default assumption:
+   the work is flawed until proven otherwise. Reviewers try to construct
+   counterexamples and failure views first (screenshots judged critically,
+   empty/loaded/error states, mobile viewport, overflow/alignment artifacts)
+   and list defects before merits. Never call output "good/clean/right"
+   without tying the verdict to specific evidence (measurement, screenshot
+   inspection, test result) against criteria stated upfront; "looks fine"
+   from a glance or a green test suite is not a verdict. Check redundancy
+   (the same fact stated repeatedly), hierarchy (does the loudest element
+   deserve it?), and density (empty queues/states given hero prominence).
+   If a reviewer finds no defects, they must state what they attempted to
+   break and why it held — silence is not approval. The agent presenting
+   work must present its weakest points proactively, not only its wins.
 
 ## 7. Commit & progress rules
 
