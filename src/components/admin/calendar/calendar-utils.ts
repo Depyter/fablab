@@ -1,5 +1,5 @@
-// Pure helpers for the admin calendar: month-range math, day filtering, and
-// item classification against the calendar.booking DTOs.
+// Pure helpers for the admin calendar: week/month-range math, day filtering,
+// and item classification against the calendar.booking DTOs.
 
 export interface CalendarItemLike {
   _id: string;
@@ -31,18 +31,23 @@ export interface FrameResourceLike {
 
 const DAY_MS = 86_400_000;
 
-/** Epoch-ms window covering every day cell of the month grid (6 weeks from
- * the Sunday on/before the 1st), matching the ui Calendar's outside days. */
-export function monthGridRange(month: Date): {
+/** Epoch-ms window for the Monday-start week containing `anchor`
+ * (Monday 00:00 local through the following Monday), using local-date
+ * arithmetic so week-crossing-month queries
+ * fetch exactly the seven visible days. */
+export function weekRange(anchor: Date): {
   startTime: number;
   endTime: number;
 } {
-  const first = new Date(month.getFullYear(), month.getMonth(), 1);
-  const gridStart = new Date(first);
-  gridStart.setDate(1 - first.getDay());
+  const mondayIndex = (anchor.getDay() + 6) % 7;
+  const weekStart = new Date(
+    anchor.getFullYear(),
+    anchor.getMonth(),
+    anchor.getDate() - mondayIndex,
+  );
   return {
-    startTime: gridStart.getTime(),
-    endTime: gridStart.getTime() + 42 * DAY_MS,
+    startTime: weekStart.getTime(),
+    endTime: weekStart.getTime() + 7 * DAY_MS,
   };
 }
 
