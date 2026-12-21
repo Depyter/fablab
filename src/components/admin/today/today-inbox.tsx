@@ -627,69 +627,71 @@ export function TodayInbox() {
   return (
     <div className="grid gap-6">
       {header}
-      <div className="grid items-start gap-4 sm:gap-5 lg:grid-cols-[minmax(0,1fr)_360px] xl:grid-cols-[minmax(0,1fr)_420px]">
-        {waitingCount === 0 ? (
-          <section aria-labelledby="queue-heading" className="min-w-0">
-            <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
-              <EmptyState
-                tone="success"
-                titleId="queue-heading"
-                title="You're all caught up"
-                description="Nothing is waiting for a decision, payment check, or approval. New work will appear here as it comes in."
-                icon={<Check />}
-                action={
-                  <>
-                    <Button variant="outline" asChild>
-                      <Link to="/admin/calendar">Open calendar</Link>
-                    </Button>
-                    <Button variant="outline" asChild>
-                      <Link to="/admin/bookings">Browse bookings</Link>
-                    </Button>
-                  </>
-                }
-              />
-            </div>
-          </section>
-        ) : (
-          <section aria-labelledby="queue-heading" className="min-w-0">
-            <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 pt-4 pb-3.5 sm:gap-x-5 sm:px-5 sm:pt-[1.125rem] sm:pb-4">
-                <div className="min-w-0">
-                  <h2
-                    id="queue-heading"
-                    className="text-base leading-snug font-semibold tracking-[-0.012em]"
-                  >
-                    {queueTitle}
-                  </h2>
-                </div>
-                <fieldset className="m-0 flex min-w-0 flex-wrap gap-1.5 border-0 p-0">
-                  <legend className="sr-only">Filter queue</legend>
-                  <FilterChip
-                    label="All"
-                    count={waitingCount}
-                    active={filter === "all"}
-                    onClick={() => setFilter("all")}
-                  />
-                  {groups.map((group) => (
-                    <FilterChip
-                      key={group.key}
-                      label={group.chip}
-                      count={group.count}
-                      active={filter === group.key}
-                      onClick={() => setFilter(group.key)}
-                    />
-                  ))}
-                </fieldset>
-              </div>
-              {queueBody}
-            </div>
-          </section>
-        )}
-
+      <div className="grid items-start gap-4 sm:gap-5 lg:grid-cols-2">
         <div className="grid min-w-0 gap-4 sm:gap-5">
           {hasDelivery ? (
             <DeliveryIssuesSection failures={data.deliveryFailures} />
           ) : null}
+          {waitingCount === 0 ? (
+            <section aria-labelledby="queue-heading" className="min-w-0">
+              <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
+                <EmptyState
+                  tone="success"
+                  titleId="queue-heading"
+                  title="You're all caught up"
+                  description="Nothing is waiting for a decision, payment check, or approval. New work will appear here as it comes in."
+                  icon={<Check />}
+                  action={
+                    <>
+                      <Button variant="outline" asChild>
+                        <Link to="/admin/calendar">Open calendar</Link>
+                      </Button>
+                      <Button variant="outline" asChild>
+                        <Link to="/admin/bookings">Browse bookings</Link>
+                      </Button>
+                    </>
+                  }
+                />
+              </div>
+            </section>
+          ) : (
+            <section aria-labelledby="queue-heading" className="min-w-0">
+              <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 pt-4 pb-3.5 sm:gap-x-5 sm:px-5 sm:pt-[1.125rem] sm:pb-4">
+                  <div className="min-w-0">
+                    <h2
+                      id="queue-heading"
+                      className="text-base leading-snug font-semibold tracking-[-0.012em]"
+                    >
+                      {queueTitle}
+                    </h2>
+                  </div>
+                  <fieldset className="m-0 flex min-w-0 flex-wrap gap-1.5 border-0 p-0">
+                    <legend className="sr-only">Filter queue</legend>
+                    <FilterChip
+                      label="All"
+                      count={waitingCount}
+                      active={filter === "all"}
+                      onClick={() => setFilter("all")}
+                    />
+                    {groups.map((group) => (
+                      <FilterChip
+                        key={group.key}
+                        label={group.chip}
+                        count={group.count}
+                        active={filter === group.key}
+                        onClick={() => setFilter(group.key)}
+                      />
+                    ))}
+                  </fieldset>
+                </div>
+                {queueBody}
+              </div>
+            </section>
+          )}
+        </div>
+
+        <div className="grid min-w-0 gap-4 sm:gap-5">
           <section aria-labelledby="today-schedule-heading" className="min-w-0">
             <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
               <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3.5 sm:px-5">
@@ -722,6 +724,7 @@ export function TodayInbox() {
                       className="absolute inset-x-0 flex items-center"
                       style={{
                         top: ((hour - paneStart) / 60_000) * pxPerMinute,
+                        height: 1,
                       }}
                     >
                       <span className="w-12 shrink-0 pr-2 text-right text-xs text-muted-foreground tabular-nums">
@@ -734,7 +737,7 @@ export function TodayInbox() {
                     <li
                       aria-hidden="true"
                       className="absolute right-0 left-12 flex items-center"
-                      style={{ top: nowTop }}
+                      style={{ top: nowTop, height: 1 }}
                     >
                       <span className="size-2 -translate-x-1 rounded-full bg-destructive" />
                       <span className="h-px flex-1 bg-destructive/70" />
@@ -742,6 +745,12 @@ export function TodayInbox() {
                   ) : null}
                   {scheduleLanes.map(({ row, lane }) => {
                     const nextStep = scheduleNextStep(row);
+                    // Reduce detail as lanes multiply: many lanes shows
+                    // title only, two lanes adds time + next step, a
+                    // single lane also shows the participant.
+                    const showMeta = laneCount < 3;
+                    const showParticipant = laneCount === 1;
+                    const showBadge = laneCount < 3;
                     const top =
                       ((row.startsAt - paneStart) / 60_000) * pxPerMinute;
                     const height = Math.max(
@@ -766,20 +775,31 @@ export function TodayInbox() {
                           onClick={() => setPeekBookingId(row.bookingId)}
                           className="flex h-full w-full flex-col items-start gap-0.5 overflow-hidden rounded-lg border border-border bg-background p-1.5 text-left transition-colors hover:bg-muted/50"
                         >
-                          <span className="line-clamp-1 w-full text-sm leading-5 font-medium">
+                          <span
+                            className={cn(
+                              "w-full text-sm leading-5 font-medium",
+                              laneCount >= 3 ? "line-clamp-3" : "line-clamp-1",
+                            )}
+                          >
                             {row.title}
                           </span>
-                          <span className="line-clamp-1 w-full text-xs text-muted-foreground tabular-nums">
-                            {formatScheduleRange(row.startsAt, row.endsAt)} ·{" "}
-                            {row.participantName}
-                          </span>
-                          <Badge
-                            variant={
-                              nextStep.needsAction ? "secondary" : "outline"
-                            }
-                          >
-                            {nextStep.label}
-                          </Badge>
+                          {showMeta ? (
+                            <span className="line-clamp-1 w-full text-xs text-muted-foreground tabular-nums">
+                              {formatScheduleRange(row.startsAt, row.endsAt)}
+                              {showParticipant
+                                ? ` · ${row.participantName}`
+                                : ""}
+                            </span>
+                          ) : null}
+                          {showBadge ? (
+                            <Badge
+                              variant={
+                                nextStep.needsAction ? "secondary" : "outline"
+                              }
+                            >
+                              {nextStep.label}
+                            </Badge>
+                          ) : null}
                         </button>
                       </li>
                     );
