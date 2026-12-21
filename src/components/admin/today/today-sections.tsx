@@ -1,9 +1,13 @@
 // Today page secondary rail: delivery failures (loud, red, no fake retry
 // buttons — workers retry automatically and dead-letter after 5 attempts).
 // Returns null when clear.
-import { AlertTriangle } from "lucide-react";
+import { AlertTriangle, X } from "lucide-react";
+import { useEffect, useState } from "react";
 import { relativeLabel } from "@/components/admin/shared/format";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+
+const DELIVERY_DISMISSED_KEY = "today-delivery-dismissed-signature";
 
 type DeliveryFailures = {
   countsCapped?: boolean;
@@ -77,7 +81,38 @@ export function DeliveryIssuesSection({
     failures.domainEvents.count +
     failures.webhooks.count +
     failures.notifications.count;
-  if (total === 0) return null;
+
+  // Dismissible until the failure set changes: the signature covers the
+  // counts and recent item ids, so new failures resurface the card while
+  // the same failures stay dismissed across reloads.
+  const signature = [
+    failures.domainEvents.count,
+    failures.webhooks.count,
+    failures.notifications.count,
+    ...failures.domainEvents.recent.map((event) => event.eventId),
+    ...failures.webhooks.recent.map((delivery) => delivery.deliveryId),
+    ...failures.notifications.recent.map((n) => n.notificationId),
+  ].join("|");
+  const [dismissedSignature, setDismissedSignature] = useState<string | null>(
+    null,
+  );
+  useEffect(() => {
+    try {
+      setDismissedSignature(localStorage.getItem(DELIVERY_DISMISSED_KEY));
+    } catch {
+      setDismissedSignature(null);
+    }
+  }, []);
+  const dismiss = () => {
+    setDismissedSignature(signature);
+    try {
+      localStorage.setItem(DELIVERY_DISMISSED_KEY, signature);
+    } catch {
+      // Storage unavailable: session-only dismissal via state above.
+    }
+  };
+
+  if (total === 0 || dismissedSignature === signature) return null;
 
   const rows = [
     ...failures.domainEvents.recent.map((event) => ({
@@ -114,6 +149,17 @@ export function DeliveryIssuesSection({
           Delivery issues
         </h2>
         <Badge variant="destructive">{total} failing</Badge>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          aria-label="Dismiss delivery issues"
+          title="Dismiss"
+          className="ml-auto shrink-0"
+          onClick={dismiss}
+        >
+          <X aria-hidden="true" />
+        </Button>
       </div>
       <p className="mt-1.5 text-[13px] leading-snug text-muted-foreground">
         Retries continue automatically up to 5 attempts. Dead-lettered items

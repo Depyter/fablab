@@ -321,6 +321,9 @@ function AdminLayout() {
           </SidebarGroup>
         </SidebarContent>
         <SidebarFooter className="px-3 pb-3">
+          <div className="flex justify-end group-data-[collapsible=icon]:justify-center">
+            <ThemeToggle />
+          </div>
           <div className="flex items-center gap-2.5 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
             <Avatar size="sm">
               {profile.profilePicUrl ? (
@@ -338,7 +341,6 @@ function AdminLayout() {
                 {roleCaption}
               </span>
             </div>
-            <ThemeToggle />
             <Button
               type="button"
               variant="ghost"

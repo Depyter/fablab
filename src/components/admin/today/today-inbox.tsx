@@ -235,7 +235,7 @@ export function TodayInbox() {
 
   if (inboxQuery.isPending) {
     return (
-      <div className="grid gap-6">
+      <div className="grid gap-4">
         {header}
         <div className="max-w-[48.75rem]">
           <div className="grid gap-3 rounded-[1.25rem] border border-border bg-card p-5">
@@ -252,7 +252,7 @@ export function TodayInbox() {
 
   if (inboxQuery.isError || !inboxQuery.data) {
     return (
-      <div className="grid gap-6">
+      <div className="grid gap-4">
         {header}
         <ErrorState
           title="Couldn't load your inbox"
@@ -625,7 +625,7 @@ export function TodayInbox() {
     );
 
   return (
-    <div className="grid gap-6">
+    <div className="grid gap-4">
       {header}
       <div className="grid items-start gap-4 sm:gap-5 lg:grid-cols-2">
         <div className="grid min-w-0 gap-4 sm:gap-5">
