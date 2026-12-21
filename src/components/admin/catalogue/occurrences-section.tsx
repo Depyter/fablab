@@ -2,7 +2,7 @@ import { api } from "@convex/_generated/api";
 import type { Id } from "@convex/_generated/dataModel";
 import { convexQuery, useConvexMutation } from "@convex-dev/react-query";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus } from "lucide-react";
+import { Pencil, Plus } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
 import {
@@ -42,6 +42,11 @@ import {
   wallTimeToEpoch,
 } from "../../../../shared/zonedTime";
 import { errorMessage, parsePositiveInt } from "./format";
+import {
+  type EventTypeRow,
+  type PriceBookLike,
+  ServiceSidePage,
+} from "./service-side-page";
 import { EmptyState, ErrorState, LoadingRows } from "./shared";
 
 type EventTypeOption = {
@@ -385,6 +390,9 @@ function CancelOccurrenceButton({ occurrence }: { occurrence: OccurrenceRow }) {
 
 export function OccurrencesSection() {
   const [createOpen, setCreateOpen] = React.useState(false);
+  const [sideOpen, setSideOpen] = React.useState(false);
+  const [selectedService, setSelectedService] =
+    React.useState<EventTypeRow | null>(null);
   const occurrencesQuery = useQuery(
     convexQuery(api.events.occurrences.listUpcomingOccurrences, {
       limit: 100,
@@ -393,26 +401,48 @@ export function OccurrencesSection() {
   const eventTypesQuery = useQuery(
     convexQuery(api.events.eventTypes.listEventTypes, {}),
   );
+  const priceBooksQuery = useQuery(
+    convexQuery(api.catalog.priceBooks.listPriceBooks, {}),
+  );
 
   const eventTypes = React.useMemo<EventTypeOption[]>(
     () => eventTypesQuery.data ?? [],
     [eventTypesQuery.data],
   );
-  const slugById = React.useMemo(() => {
-    const map = new Map<string, string>();
-    for (const type of eventTypes) map.set(type._id, type.slug);
-    return map;
-  }, [eventTypes]);
-
-  const grouped = React.useMemo(() => {
+  const groupedById = React.useMemo(() => {
     const groups = new Map<string, OccurrenceRow[]>();
     for (const occurrence of occurrencesQuery.data ?? []) {
       const list = groups.get(occurrence.eventTypeId) ?? [];
       list.push(occurrence as OccurrenceRow);
       groups.set(occurrence.eventTypeId, list);
     }
-    return [...groups.entries()];
+    return groups;
   }, [occurrencesQuery.data]);
+
+  const bookById = React.useMemo(() => {
+    const map = new Map<string, PriceBookLike>();
+    for (const book of priceBooksQuery.data ?? []) map.set(book._id, book);
+    return map;
+  }, [priceBooksQuery.data]);
+
+  // Workshops container = flat-priced services, one card per workshop
+  // service (even with no upcoming sessions, so it stays editable).
+  const workshopServices = React.useMemo(() => {
+    const typed = (eventTypesQuery.data ?? []) as unknown as EventTypeRow[];
+    return typed.filter((service) => {
+      const book = service.priceBookId
+        ? bookById.get(service.priceBookId)
+        : undefined;
+      const base =
+        book?.items.find((item) => !item.variantName) ?? book?.items[0];
+      return base?.kind === "flat";
+    });
+  }, [eventTypesQuery.data, bookById]);
+
+  const openService = (service: EventTypeRow) => {
+    setSelectedService(service);
+    setSideOpen(true);
+  };
 
   return (
     <div className="grid gap-4">
@@ -434,62 +464,94 @@ export function OccurrencesSection() {
           message={errorMessage(occurrencesQuery.error)}
           onRetry={() => void occurrencesQuery.refetch()}
         />
-      ) : grouped.length === 0 ? (
+      ) : workshopServices.length === 0 ? (
         <EmptyState
-          title="No upcoming occurrences"
-          description="Schedule a session for a service to get started."
+          title="No workshops yet"
+          description="Create a workshop service (flat pricing) to schedule sessions."
         />
       ) : (
-        grouped.map(([eventTypeId, occurrences]) => {
-          const accent = workshopAccent(
-            slugById.get(eventTypeId) ?? eventTypeId,
-          );
-          const first = occurrences[0];
+        workshopServices.map((service) => {
+          const occurrences = groupedById.get(service._id) ?? [];
+          const accent = workshopAccent(service.slug);
           return (
             <div
-              key={eventTypeId}
+              key={service._id}
               className="overflow-hidden rounded-[1.25rem] border border-border bg-card"
             >
               <div className="border-b border-border px-4 pt-4 pb-3.5 sm:px-5">
-                <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight">
-                  <span
-                    aria-hidden
-                    className="size-2.5 shrink-0 rounded-full border border-border"
-                    style={{ backgroundColor: accent.hex }}
-                  />
-                  {first?.eventTypeName ?? "Unknown event"}
+                <h2 className="text-base font-semibold tracking-tight">
+                  <button
+                    type="button"
+                    aria-haspopup="dialog"
+                    onClick={() => openService(service)}
+                    className="flex w-full items-center gap-2 text-left hover:underline"
+                  >
+                    <span
+                      aria-hidden
+                      className="size-2.5 shrink-0 rounded-full border border-border"
+                      style={{ backgroundColor: accent.hex }}
+                    />
+                    <span className="min-w-0 flex-1 truncate">
+                      {service.name}
+                    </span>
+                    <Pencil
+                      aria-hidden="true"
+                      className="size-4 shrink-0 text-muted-foreground"
+                    />
+                  </button>
                 </h2>
               </div>
-              <ul className="divide-y divide-border">
-                {occurrences.map((occurrence) => (
-                  <li
-                    key={occurrence._id}
-                    className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 sm:px-5"
-                  >
-                    <span className="text-xs text-muted-foreground tabular-nums">
-                      {formatOccurrenceWhen(occurrence)}
-                    </span>
-                    <span className="text-sm tabular-nums">
-                      {occurrence.registeredCount} / {occurrence.capacity}{" "}
-                      registered
-                    </span>
-                    {occurrence.remainingCapacity <= 0 ? (
-                      <Badge variant="destructive">Full</Badge>
-                    ) : (
-                      <Badge variant="secondary">
-                        {occurrence.remainingCapacity} left
-                      </Badge>
-                    )}
-                    <span className="ml-auto">
-                      <CancelOccurrenceButton occurrence={occurrence} />
-                    </span>
-                  </li>
-                ))}
-              </ul>
+              {occurrences.length === 0 ? (
+                <p className="px-4 py-3 text-sm text-muted-foreground sm:px-5">
+                  No upcoming sessions.
+                </p>
+              ) : (
+                <ul className="divide-y divide-border">
+                  {occurrences.map((occurrence) => (
+                    <li
+                      key={occurrence._id}
+                      className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 sm:px-5"
+                    >
+                      <span className="text-xs text-muted-foreground tabular-nums">
+                        {formatOccurrenceWhen(occurrence)}
+                      </span>
+                      <span className="text-sm tabular-nums">
+                        {occurrence.registeredCount} / {occurrence.capacity}{" "}
+                        registered
+                      </span>
+                      {occurrence.remainingCapacity <= 0 ? (
+                        <Badge variant="destructive">Full</Badge>
+                      ) : (
+                        <Badge variant="secondary">
+                          {occurrence.remainingCapacity} left
+                        </Badge>
+                      )}
+                      <span className="ml-auto">
+                        <CancelOccurrenceButton occurrence={occurrence} />
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           );
         })
       )}
+
+      <ServiceSidePage
+        key={selectedService?._id ?? "none"}
+        open={sideOpen}
+        onOpenChange={(open) => {
+          setSideOpen(open);
+          if (!open) setSelectedService(null);
+        }}
+        service={selectedService}
+        book={
+          selectedService?.priceBookId
+            ? bookById.get(selectedService.priceBookId)
+            : undefined
+        }
+      />
 
       <CreateOccurrenceDialog
         open={createOpen}

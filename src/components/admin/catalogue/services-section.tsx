@@ -85,6 +85,23 @@ export function ServicesSection() {
     convexQuery(api.catalog.priceBooks.listPriceBooks, {}),
   );
 
+  // Services container = time-based (fabrication) services. Flat-priced
+  // services are workshops and live in the Workshops container below.
+  const visibleServices = React.useMemo(() => {
+    const books = new Map<string, PriceBookLike>();
+    for (const book of priceBooksQuery.data ?? []) books.set(book._id, book);
+    return ((servicesQuery.data ?? []) as unknown as EventTypeRow[]).filter(
+      (service) => {
+        const book = service.priceBookId
+          ? books.get(service.priceBookId)
+          : undefined;
+        const base =
+          book?.items.find((item) => !item.variantName) ?? book?.items[0];
+        return !book || !base || base.kind === "time";
+      },
+    );
+  }, [servicesQuery.data, priceBooksQuery.data]);
+
   const bookById = React.useMemo(() => {
     const map = new Map<string, PriceBookLike>();
     for (const book of priceBooksQuery.data ?? []) {
@@ -106,7 +123,7 @@ export function ServicesSection() {
       <div className="flex items-center justify-between gap-3">
         <p className="text-sm text-muted-foreground">
           {servicesQuery.data
-            ? `${servicesQuery.data.length} service${servicesQuery.data.length === 1 ? "" : "s"}`
+            ? `${visibleServices.length} service${visibleServices.length === 1 ? "" : "s"}`
             : "Bookable services and workshop templates."}
         </p>
         <Button
@@ -136,12 +153,16 @@ export function ServicesSection() {
           <div className="border-b border-border px-4 pt-4 pb-3.5 sm:px-5">
             <h2 className="text-base font-semibold tracking-tight">Services</h2>
           </div>
-          <ul className="divide-y divide-border">
-            {(servicesQuery.data ?? []).map((service) => {
-              const typed = service as EventTypeRow;
-              return (
+          {visibleServices.length === 0 ? (
+            <p className="px-4 py-3 text-sm text-muted-foreground sm:px-5">
+              No fabrication services yet. Services with time-based pricing will
+              appear here.
+            </p>
+          ) : (
+            <ul className="divide-y divide-border">
+              {visibleServices.map((typed) => (
                 <ServiceRow
-                  key={service._id}
+                  key={typed._id}
                   service={typed}
                   book={
                     typed.priceBookId
@@ -150,9 +171,9 @@ export function ServicesSection() {
                   }
                   onOpen={() => openService(typed)}
                 />
-              );
-            })}
-          </ul>
+              ))}
+            </ul>
+          )}
         </div>
       )}
 
