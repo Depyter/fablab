@@ -21,7 +21,6 @@ import {
   InputGroupButton,
   InputGroupInput,
 } from "@/components/ui/input-group";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
@@ -202,7 +201,7 @@ export function ChatSidebar() {
                 type="search"
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
-                placeholder="Search conversations and threads…"
+                placeholder="Search conversations…"
                 aria-label="Search conversations and threads"
               />
               {search ? (
@@ -300,8 +299,8 @@ export function ChatSidebar() {
             ) : null}
           </div>
         ) : (
-          <ScrollArea className="h-full">
-            <div className="py-1.5">
+          <div className="h-full overflow-y-auto overscroll-contain">
+            <div className="min-w-0 py-1.5">
               {filtered.map(({ conversation, threads }) => {
                 const collapsed = collapsedIds.has(conversation._id);
                 const conversationActive =
@@ -388,7 +387,7 @@ export function ChatSidebar() {
                 );
               })}
             </div>
-          </ScrollArea>
+          </div>
         )}
       </div>
 

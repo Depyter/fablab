@@ -69,7 +69,7 @@ export function ChatLayout() {
             />
           </div>
         ) : (
-          <div className="grid min-h-0 flex-1 overflow-hidden bg-card md:grid-cols-[19rem_minmax(0,1fr)] xl:grid-cols-[21rem_minmax(0,1fr)]">
+          <div className="grid min-h-0 flex-1 overflow-hidden bg-card md:grid-cols-[19rem_minmax(0,1fr)] lg:grid-cols-[21rem_minmax(0,1fr)]">
             <aside
               aria-label="Conversations"
               className={cn(
@@ -113,7 +113,7 @@ export function ChatLayout() {
 export function ChatLayoutSkeleton() {
   return (
     <div className="flex h-svh min-w-0 flex-col">
-      <div className="grid min-h-0 flex-1 overflow-hidden bg-card md:grid-cols-[19rem_minmax(0,1fr)] xl:grid-cols-[21rem_minmax(0,1fr)]">
+      <div className="grid min-h-0 flex-1 overflow-hidden bg-card md:grid-cols-[19rem_minmax(0,1fr)] lg:grid-cols-[21rem_minmax(0,1fr)]">
         <div className="hidden gap-3 border-r border-border p-4 md:grid">
           <Skeleton className="h-9 w-full rounded-full" />
           <Skeleton className="h-11 w-full" />
