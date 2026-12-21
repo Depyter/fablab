@@ -8,7 +8,7 @@
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: var(--font-mono);
+  --font-sans: var(--font-sans);
   --font-mono: var(--font-mono);
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
@@ -50,7 +50,7 @@
   --color-popover: var(--popover);
   --color-card-foreground: var(--card-foreground);
   --color-card: var(--card);
-  --radius-sm: calc(var(--radius) - 4px);
+  --radius-sm: 0.5rem;
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
@@ -60,7 +60,9 @@
 }
 
 :root {
-  --font-mono: "Roboto Mono", monospace;
+  --font-sans:
+    "Inter", "Helvetica Neue", Helvetica, Arial, ui-sans-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
   /* ── FabLab brand tokens ─────────────────────────────────────────────── */
   --fab-bg-deep: #f0eeff;
   --fab-bg-sidebar: #e8e4fb;
@@ -106,77 +108,82 @@
     var(--fab-bg-main)
   );
 
-  /* ── shadcn overrides ────────────────────────────────────────────────── */
-  --background: #f0eeff;
-  --foreground: #14112b;
+  /* ── shadcn tokens (Figma FabLab design tokens, 06 Tokens) ───────────── */
+  --background: #f4f6ec;
+  --foreground: #302d43;
   --card: #ffffff;
-  --card-foreground: #14112b;
+  --card-foreground: #302d43;
   --popover: #ffffff;
-  --popover-foreground: #14112b;
+  --popover-foreground: #302d43;
   --primary: #9d1a58;
   --primary-muted: #9d1a58;
-  --primary-foreground: #ffffff;
-  --secondary: #e8e4fb;
-  --secondary-muted: #f0eeff;
-  --secondary-foreground: #14112b;
-  --muted: #e8e4fb;
-  --muted-foreground: #5a5478;
-  --accent: #dddaf5;
-  --accent-foreground: #14112b;
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: rgba(80, 60, 160, 0.15);
-  --input: rgba(80, 60, 160, 0.15);
-  --ring: #0fa896;
-  --chart-1: #0fa896;
-  --chart-2: #b5204f;
-  --chart-3: #c47d08;
-  --chart-4: #534ab7;
-  --chart-5: oklch(0.88 0.05 185);
-  --chart-6: #0fa896;
+  --primary-foreground: #f4f6ec;
+  --secondary: #eceaf1;
+  --secondary-muted: #eceaf1;
+  --secondary-foreground: #302d43;
+  --muted: #eceaf1;
+  --muted-foreground: #5a5770;
+  --accent: #eceaf1;
+  --accent-foreground: #302d43;
+  --destructive: #c02a1a;
+  --destructive-foreground: #f4f6ec;
+  --border: #dcd9e4;
+  --input: #dcd9e4;
+  --ring: #302d43;
+  --chart-1: #9d1a58;
+  --chart-2: #1a7f52;
+  --chart-3: #7ad8ff;
+  --chart-4: #ebaa57;
+  --chart-5: #b9a7ff;
+  --chart-6: #5a5770;
   --light-yellow: #fef3dc;
-  --radius: 0.45rem;
-  --sidebar: #ffffff;
-  --sidebar-foreground: #000000;
-  --sidebar-primary: #0fa896;
-  --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: #f5f5f5;
-  --sidebar-accent-foreground: #000000;
-  --sidebar-border: #000000;
-  --sidebar-ring: #0fa896;
+  --radius: 1rem;
+  --sidebar: #302d43;
+  --sidebar-foreground: #f4f6ec;
+  --sidebar-primary: #9d1a58;
+  --sidebar-primary-foreground: #f4f6ec;
+  --sidebar-accent: #3b3752;
+  --sidebar-accent-foreground: #f4f6ec;
+  --sidebar-border: #45415e;
+  --sidebar-ring: #f4f6ec;
 }
 
 .dark {
-  --background: oklch(0.25 0.04 285);
-  --foreground: oklch(0.985 0.002 247.839);
-  --card: oklch(0.25 0.04 285);
-  --card-foreground: oklch(0.985 0.002 247.839);
-  --popover: oklch(0.25 0.04 285);
-  --popover-foreground: oklch(0.985 0.002 247.839);
-  --primary: oklch(0.7 0.12 183);
-  --primary-foreground: oklch(0.28 0.04 193);
-  --secondary: oklch(0.48 0.18 345);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.32 0.04 285);
-  --muted-foreground: oklch(0.707 0.022 261.325);
-  --accent: oklch(0.75 0.12 65);
-  --accent-foreground: oklch(0.985 0.002 247.839);
-  --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.551 0.027 264.364);
-  --chart-1: oklch(0.76 0.08 185);
-  --chart-2: oklch(0.48 0.18 345);
-  --chart-3: oklch(0.75 0.12 65);
-  --chart-4: oklch(0.25 0.04 285);
-  --chart-5: oklch(0.88 0.05 185);
-  --sidebar: oklch(0.21 0.034 264.665);
-  --sidebar-foreground: oklch(0.985 0.002 247.839);
-  --sidebar-primary: oklch(0.78 0.13 182);
-  --sidebar-primary-foreground: oklch(0.28 0.04 193);
-  --sidebar-accent: oklch(0.278 0.033 256.848);
-  --sidebar-accent-foreground: oklch(0.985 0.002 247.839);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.551 0.027 264.364);
+  --background: #302d43;
+  --foreground: #f4f6ec;
+  --card: #37334c;
+  --card-foreground: #f4f6ec;
+  --popover: #37334c;
+  --popover-foreground: #f4f6ec;
+  --primary: #9d1a58;
+  --primary-muted: #9d1a58;
+  --primary-foreground: #f4f6ec;
+  --secondary: #37334c;
+  --secondary-muted: #3b3752;
+  --secondary-foreground: #f4f6ec;
+  --muted: #37334c;
+  --muted-foreground: #9a97ab;
+  --accent: #37334c;
+  --accent-foreground: #f4f6ec;
+  --destructive: #e0584a;
+  --destructive-foreground: #f4f6ec;
+  --border: #c9c6d9;
+  --input: #45415e;
+  --ring: #f4f6ec;
+  --chart-1: #9d1a58;
+  --chart-2: #1a7f52;
+  --chart-3: #7ad8ff;
+  --chart-4: #ebaa57;
+  --chart-5: #b9a7ff;
+  --chart-6: #9a97ab;
+  --sidebar: #2b2842;
+  --sidebar-foreground: #f4f6ec;
+  --sidebar-primary: #9d1a58;
+  --sidebar-primary-foreground: #f4f6ec;
+  --sidebar-accent: #37334c;
+  --sidebar-accent-foreground: #f4f6ec;
+  --sidebar-border: #45415e;
+  --sidebar-ring: #f4f6ec;
   --fab-timeline-complete-soft: color-mix(in srgb, var(--fab-teal) 22%, black);
   --fab-timeline-active-soft: color-mix(in srgb, var(--fab-amber) 20%, black);
   --fab-timeline-rejected-soft: color-mix(
@@ -191,9 +198,7 @@
     @apply border-border outline-ring/50;
   }
   body {
-    @apply bg-background text-foreground;
-    font-family: var(--font-body);
-    color: var(--fab-text-primary);
+    @apply bg-background font-sans text-foreground;
   }
 }
 
@@ -237,7 +242,7 @@
 /* ── Custom scrollbar ────────────────────────────────────────────────────── */
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--fab-border-md) transparent;
+  scrollbar-color: var(--border) transparent;
 }
 
 *::-webkit-scrollbar {
@@ -250,6 +255,6 @@
 }
 
 *::-webkit-scrollbar-thumb {
-  background-color: var(--fab-border-md);
+  background-color: var(--border);
   border-radius: 99px;
 }

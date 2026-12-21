@@ -30,7 +30,7 @@ const Toaster = ({ ...props }: ToasterProps) => {
       toastOptions={{
         classNames: {
           toast:
-            "cn-toast rounded-xl border shadow-lg backdrop-blur-md px-4 py-3",
+            "cn-toast rounded-xl border shadow-sm backdrop-blur-md px-4 py-3",
           title: "font-semibold",
           description: "text-sm opacity-90",
           success:

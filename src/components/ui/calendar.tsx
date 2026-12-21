@@ -101,12 +101,12 @@ function Calendar({
           ),
           button_previous: cn(
             buttonVariants({ variant: buttonVariant }),
-            "size-(--cell-size) p-0 select-none aria-disabled:opacity-50 border-2 border-black rounded-none shadow-[2px_2px_0_0_#000]",
+            "size-(--cell-size) p-0 select-none aria-disabled:opacity-50 rounded-full",
             defaultClassNames.button_previous,
           ),
           button_next: cn(
             buttonVariants({ variant: buttonVariant }),
-            "size-(--cell-size) p-0 select-none aria-disabled:opacity-50 border-2 border-black rounded-none shadow-[2px_2px_0_0_#000]",
+            "size-(--cell-size) p-0 select-none aria-disabled:opacity-50 rounded-full",
             defaultClassNames.button_next,
           ),
           month_caption: cn(
@@ -118,7 +118,7 @@ function Calendar({
             defaultClassNames.dropdowns,
           ),
           dropdown_root: cn(
-            "relative rounded-none",
+            "relative rounded-sm",
             defaultClassNames.dropdown_root,
           ),
           dropdown: cn(
@@ -126,15 +126,15 @@ function Calendar({
             defaultClassNames.dropdown,
           ),
           caption_label: cn(
-            "font-black uppercase tracking-tighter text-sm select-none",
+            "font-medium tracking-tight text-sm select-none",
             captionLayout === "label"
               ? "text-sm"
-              : "flex items-center gap-1 rounded-none text-sm [&>svg]:size-3.5 [&>svg]:text-muted-foreground",
+              : "flex items-center gap-1 rounded-sm text-sm [&>svg]:size-3.5 [&>svg]:text-muted-foreground",
             defaultClassNames.caption_label,
           ),
           weekdays: cn("flex", defaultClassNames.weekdays),
           weekday: cn(
-            "flex-1 rounded-none text-[0.8rem] font-normal text-muted-foreground select-none",
+            "flex-1 rounded-sm text-[0.8rem] font-normal text-muted-foreground select-none",
             defaultClassNames.weekday,
           ),
           week: cn("mt-2 flex w-full", defaultClassNames.week),
@@ -163,7 +163,7 @@ function Calendar({
             defaultClassNames.range_end,
           ),
           today: cn(
-            "rounded-none border-2 border-black text-foreground data-[selected=true]:rounded-none",
+            "rounded-full font-medium text-foreground data-[selected=true]:rounded-full",
             defaultClassNames.today,
           ),
           outside: cn(
@@ -220,7 +220,7 @@ function CalendarDayButton({
       data-range-end={modifiers.range_end}
       data-range-middle={modifiers.range_middle}
       className={cn(
-        "relative isolate z-10 flex aspect-square size-auto w-full min-w-(--cell-size) flex-col gap-1 rounded-none transition-none group-data-[focused=true]/day:relative group-data-[focused=true]/day:z-10 hover:bg-black/5 focus-visible:bg-black/5 data-[range-end=true]:rounded-none data-[range-end=true]:bg-fab-teal data-[range-end=true]:text-white data-[range-middle=true]:rounded-none data-[range-middle=true]:bg-fab-teal/30 data-[range-middle=true]:text-white data-[range-start=true]:rounded-none data-[range-start=true]:bg-fab-teal data-[range-start=true]:text-white data-[selected-single=true]:bg-fab-teal data-[selected-single=true]:text-white [&>span]:text-xs [&>span]:opacity-70",
+        "relative isolate z-10 flex aspect-square size-auto w-full min-w-(--cell-size) flex-col gap-1 rounded-full transition-colors group-data-[focused=true]/day:relative group-data-[focused=true]/day:z-10 hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent data-[range-end=true]:rounded-full data-[range-end=true]:bg-primary data-[range-end=true]:text-primary-foreground data-[range-middle=true]:rounded-full data-[range-middle=true]:bg-primary/15 data-[range-middle=true]:text-foreground data-[range-start=true]:rounded-full data-[range-start=true]:bg-primary data-[range-start=true]:text-primary-foreground data-[selected-single=true]:bg-primary data-[selected-single=true]:text-primary-foreground [&>span]:text-xs [&>span]:opacity-70",
         defaultClassNames.day,
         className,
       )}

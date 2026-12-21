@@ -13,7 +13,7 @@ export function ViewHeader({ children, className, ...props }: ViewHeaderProps) {
   return (
     <header
       className={cn(
-        "sticky top-0 z-30 flex flex-col shrink-0 border-b bg-[var(--fab-bg-sidebar)] backdrop-blur-md",
+        "sticky top-0 z-30 flex flex-col shrink-0 border-b border-border bg-secondary backdrop-blur-md",
         className,
       )}
       {...props}
@@ -70,7 +70,7 @@ export function ViewHeaderLeading({
     <div
       className={cn(
         "flex shrink-0 items-center overflow-hidden",
-        sticky && "sticky left-0 z-10 bg-[var(--fab-bg-sidebar)]",
+        sticky && "sticky left-0 z-10 bg-secondary",
         className,
       )}
       style={{

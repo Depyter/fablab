@@ -24,7 +24,7 @@ export function FormSection({
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="font-bold text-lg">{title}</CardTitle>
+        <CardTitle className="font-medium text-lg">{title}</CardTitle>
         {description && <CardDescription>{description}</CardDescription>}
       </CardHeader>
       <CardContent>

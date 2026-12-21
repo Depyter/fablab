@@ -118,18 +118,86 @@ Notes:
 - Dark mode uses the `.dark` custom variant in `globals.css`; don't add a
   `dark:` class strategy change.
 
-## 5. Styling conventions (FabLab layer)
+## 5. Styling conventions (FabLab design tokens — clean theme)
 
-- **Shape:** square corners (`rounded-none` on buttons; cards use the
-  `--radius` scale from `globals.css` — check the component file before
-  assuming stock radii).
-- **Emphasis:** `font-black uppercase tracking-wider` on buttons/badges;
-  2px black borders with hard offset shadows (`shadow-[2px_2px_0_0_#000]`,
-  hover press `hover:translate-x-0.5 hover:translate-y-0.5 hover:shadow-none`).
-- **Colors:** prefer semantic tokens (`bg-primary`, `text-muted-foreground`,
-  `border-border`, `bg-destructive`, `bg-sidebar-*`) and FabLab tokens
-  (`bg-fab-teal`, `text-fab-magenta`, `bg-fab-amber`, …) from `globals.css`
-  over raw hex/neutral classes.
+> **Supersedes the previous loud FabLab styling.** The old square-corner,
+> 2px-black-border, hard-offset-shadow, `font-black uppercase` treatment is
+> gone. The current conventions below come from the Figma FabLab design
+> tokens (file `4KTk2VDFq6r4dwncAhAzD7`, pages “06 Tokens” + “09 Ops First
+> Principles”) with one user override: Helvetica-style type (Inter), not
+> Figma’s DM Sans. **Never run `shadcn add --overwrite` blindly** (§2) — it
+> would replace this theme with stock radix-maia classes; port upstream
+> behavior only and re-apply these conventions.
+
+### 5.1 Color tokens (`src/app/globals.css`)
+
+Semantic shadcn tokens map to FabLab hexes in `:root` / `.dark`:
+
+| Token                                            | Light (`:root`) | Dark (`.dark`)        |
+| ------------------------------------------------ | --------------- | --------------------- |
+| `--background` (bg/default)                      | `#F4F6EC`       | `#302D43`             |
+| `--foreground` (text/primary)                    | `#302D43`       | `#F4F6EC`             |
+| `--card`, `--popover`                            | `#FFFFFF`       | `#37334C`             |
+| `--card-foreground`, `--popover-foreground`      | `#302D43`       | `#F4F6EC`             |
+| `--primary` (accent/primary)                     | `#9D1A58`       | `#9D1A58`             |
+| `--primary-foreground`                           | `#F4F6EC`       | `#F4F6EC`             |
+| `--secondary`, `--muted`, `--accent` (bg/subtle) | `#ECEAF1`       | `#37334C`             |
+| `--secondary-foreground`, `--accent-foreground`  | `#302D43`       | `#F4F6EC`             |
+| `--muted-foreground` (text/secondary)            | `#5A5770`       | `#9A97AB`             |
+| `--destructive` (status/error)                   | `#C02A1A`       | `#E0584A`             |
+| `--destructive-foreground`                       | `#F4F6EC`       | `#F4F6EC`             |
+| `--border`, `--input`                            | `#DCD9E4`       | `#C9C6D9` / `#45415E` |
+| `--ring` (focus/ring)                            | `#302D43`       | `#F4F6EC`             |
+| `--sidebar` (bg/inverse navy)                    | `#302D43`       | `#2B2842`             |
+| `--sidebar-foreground`                           | `#F4F6EC`       | `#F4F6EC`             |
+| `--sidebar-primary`                              | `#9D1A58`       | `#9D1A58`             |
+| `--sidebar-accent` (hover, derived)              | `#3B3752`       | `#37334C`             |
+| `--sidebar-accent-foreground`                    | `#F4F6EC`       | `#F4F6EC`             |
+| `--sidebar-border` (derived)                     | `#45415E`       | `#45415E`             |
+| `--sidebar-ring`                                 | `#F4F6EC`       | `#F4F6EC`             |
+
+- **Charts** (`--chart-1…5`, poster `content/*` colors, charts only):
+  `#9D1A58`, `#1A7F52`, `#7AD8FF`, `#EBAA57`, `#B9A7FF` (`--chart-6` is a
+  derived neutral `#5A5770` / `#9A97AB`).
+- **Status colors** (reserved for status UI): success `#1A7F52`, error
+  `#C02A1A`, warning text `#7A5200` on an `#EBAA57` tint, sky `#7AD8FF`.
+  `badge.tsx` currently has **no** `success`/`warning`/`info` variants —
+  don’t invent variant names; if one is ever added, map it to these tints.
+- Legacy `--fab-*` tokens remain in `globals.css` for non-showcase app code;
+  new showcase/UI work uses the semantic tokens above, not `bg-fab-*` classes.
+
+### 5.2 Radius
+
+- `--radius: 1rem` (16px) in `:root`; `--radius-sm: 0.5rem` (8px) for
+  controls, `--radius-md/lg/xl/2xl/…` derive from `--radius` as before.
+- Cards/dialogs/popovers/menus: `rounded-lg` (= 16px) with
+  `border border-border`, no drop/hard shadows (`shadow-sm` at most).
+- Inputs/textarea/select trigger/input-group: `rounded-sm` (8px),
+  `border-input`, `bg-background`, focus `ring-2 ring-ring/30` style tokens.
+
+### 5.3 Typography
+
+- `--font-sans: "Inter", "Helvetica Neue", Helvetica, Arial, ui-sans-system,
+  sans-serif` (Inter 400/500/600/700 loaded in `__root.tsx`).
+- `--font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace`
+  (JetBrains Mono 400/500).
+- Headings: `font-medium` (never `font-black`), `tracking-tight`,
+  sentence case. Buttons/badges: `font-medium`, normal case,
+  `tracking-normal` (badges `text-xs`). No uppercase display type; the only
+  tolerated uppercase is a pre-existing 12px muted mono micro-label.
+
+### 5.4 Shape & emphasis
+
+- **Buttons are pills** (`rounded-full`), **badges are pills**; sidebar menu
+  items are pills with the active item `bg-background` (off-white) on the
+  navy sidebar. Avatar is circular.
+- No black borders, no hard offset shadows (`shadow-[…_#000]`), no hover
+  translate/press effects. Quiet token borders (`border-border` /
+  `border-input`) and `shadow-sm`-or-none on overlays.
+- Variants: button `default` = `bg-primary`, `outline` = bordered
+  transparent → `hover:bg-accent`, `secondary` = `bg-secondary`, `ghost` =
+  `hover:bg-accent`, `destructive` = subtle `bg-destructive/10
+  text-destructive`, `link` = underlined primary.
 - **Composition:** prefer `Field*` primitives for forms, `InputGroup*` for
   adorned inputs, `buttonVariants` reuse via `asChild` for links styled as
   buttons. Use `cn()` from `@/lib/utils` for conditional classes.

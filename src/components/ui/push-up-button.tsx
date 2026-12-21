@@ -118,7 +118,7 @@ export function GsapArrowButton({
       <span ref={fillRef} className="absolute inset-0 z-0" />
       <span
         ref={labelRef}
-        className="relative z-10 block text-center text-2xl leading-none font-black uppercase tracking-tighter sm:text-3xl w-full"
+        className="relative z-10 block text-center text-2xl leading-none font-medium tracking-tight sm:text-3xl w-full"
       >
         {label}
       </span>
@@ -126,7 +126,7 @@ export function GsapArrowButton({
   );
 
   const sharedClassName = cn(
-    "inline-flex min-h-20 w-fit max-w-full shrink-0 items-center overflow-hidden border-4 border-black px-5 py-4 text-left outline-none cursor-pointer sm:min-h-24 sm:px-6 sm:py-5",
+    "inline-flex min-h-20 w-fit max-w-full shrink-0 items-center overflow-hidden rounded-full border border-border px-5 py-4 text-left outline-none cursor-pointer sm:min-h-24 sm:px-6 sm:py-5",
     "relative",
     className,
   );

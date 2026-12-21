@@ -62,7 +62,7 @@ function DialogContent({
       <DialogPrimitive.Content
         data-slot="dialog-content"
         className={cn(
-          "fixed left-1/2 top-1/2 z-50 grid w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-6 rounded-lg border-2 border-black bg-background p-6 text-sm shadow-[2px_2px_0_0_#000] duration-100 outline-none sm:max-w-md data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95 h-[100dvh] max-h-[100dvh] sm:h-auto sm:max-h-[85vh]",
+          "fixed left-1/2 top-1/2 z-50 grid w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-6 rounded-lg border border-border bg-popover p-6 text-sm text-popover-foreground shadow-sm duration-100 outline-none sm:max-w-md data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95 h-[100dvh] max-h-[100dvh] sm:h-auto sm:max-h-[85vh]",
           className,
         )}
         {...props}
@@ -74,7 +74,7 @@ function DialogContent({
               type="button"
               data-slot="dialog-close"
               onClick={onCloseButtonClick}
-              className="absolute top-4 right-4 inline-flex items-center justify-center rounded-md p-1.5 text-foreground hover:bg-foreground/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground/30 disabled:pointer-events-none disabled:opacity-50"
+              className="absolute top-4 right-4 inline-flex items-center justify-center rounded-full p-1.5 text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 disabled:pointer-events-none disabled:opacity-50"
             >
               <XIcon className="h-4 w-4" />
               <span className="sr-only">Close</span>
@@ -130,7 +130,7 @@ function DialogTitle({
   return (
     <DialogPrimitive.Title
       data-slot="dialog-title"
-      className={cn("text-lg font-black uppercase tracking-tighter", className)}
+      className={cn("text-lg font-medium tracking-tight", className)}
       {...props}
     />
   );
@@ -143,7 +143,7 @@ function DialogDescription({
   return (
     <DialogPrimitive.Description
       data-slot="dialog-description"
-      className={cn("text-sm font-bold text-black/60", className)}
+      className={cn("text-sm text-muted-foreground", className)}
       {...props}
     />
   );

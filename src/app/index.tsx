@@ -177,10 +177,10 @@ function Section({
     <Card id={id} className="scroll-mt-6">
       <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <CardTitle className="text-xl font-black uppercase tracking-tight">
+          <CardTitle className="text-xl font-medium tracking-tight">
             {name}
           </CardTitle>
-          <code className="border bg-muted/50 px-2 py-1 text-xs">
+          <code className="rounded-sm border border-border bg-muted/50 px-2 py-1 font-mono text-xs">
             "@/components/ui/{path}"
           </code>
         </div>
@@ -190,6 +190,19 @@ function Section({
     </Card>
   );
 }
+
+const PALETTE = [
+  { label: "default", hex: "#F4F6EC" },
+  { label: "surface", hex: "#FFFFFF" },
+  { label: "subtle", hex: "#ECEAF1" },
+  { label: "navy", hex: "#302D43" },
+  { label: "brand", hex: "#9D1A58" },
+  { label: "sky", hex: "#7AD8FF" },
+  { label: "amber", hex: "#EBAA57" },
+  { label: "lilac", hex: "#B9A7FF" },
+  { label: "success", hex: "#1A7F52" },
+  { label: "error", hex: "#C02A1A" },
+];
 
 const SECTIONS: Array<{ id: string; name: string; path: string }> = [
   { id: "button", name: "Button", path: "button" },
@@ -254,20 +267,26 @@ function ButtonDemo() {
         <Button variant="link">Link variant</Button>
       </div>
       <div className="flex flex-wrap items-center gap-3">
-        <Button size="xs">Extra small</Button>
-        <Button size="sm">Small</Button>
+        <Button size="xs" variant="outline">
+          Extra small
+        </Button>
+        <Button size="sm" variant="outline">
+          Small
+        </Button>
         <Button>Default size</Button>
-        <Button size="lg">Large</Button>
-        <Button size="icon" aria-label="Add">
+        <Button size="lg" variant="secondary">
+          Large
+        </Button>
+        <Button size="icon" variant="outline" aria-label="Add">
           <Plus />
         </Button>
-        <Button size="icon-xs" aria-label="Add small">
+        <Button size="icon-xs" variant="outline" aria-label="Add small">
           <Plus />
         </Button>
         <Button size="icon-sm" aria-label="Star small">
           <Star />
         </Button>
-        <Button size="icon-lg" aria-label="Search large">
+        <Button size="icon-lg" variant="outline" aria-label="Search large">
           <Search />
         </Button>
       </div>
@@ -286,16 +305,26 @@ function ButtonDemo() {
 
 function BadgeDemo() {
   return (
-    <div className="flex flex-wrap items-center gap-3">
-      <Badge>Default</Badge>
-      <Badge variant="secondary">Secondary</Badge>
-      <Badge variant="destructive">Destructive</Badge>
-      <Badge variant="outline">Outline</Badge>
-      <Badge variant="ghost">Ghost</Badge>
-      <Badge variant="link">Link</Badge>
-      <Badge asChild>
-        <a href="#badge">asChild link</a>
-      </Badge>
+    <div className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center gap-3">
+        <Badge>Brand</Badge>
+        <Badge variant="secondary">Secondary</Badge>
+        <Badge variant="destructive">Destructive</Badge>
+        <Badge variant="outline">Outline</Badge>
+        <Badge variant="ghost">Ghost</Badge>
+        <Badge variant="link">Link</Badge>
+        <Badge variant="inverse">Inverse</Badge>
+        <Badge asChild>
+          <a href="#badge">asChild link</a>
+        </Badge>
+      </div>
+      <div className="flex flex-wrap items-center gap-3">
+        <Badge variant="success">Confirmed</Badge>
+        <Badge variant="info">Money to verify</Badge>
+        <Badge variant="warning">Expiring hold</Badge>
+        <Badge variant="lilac">Workshop</Badge>
+        <Badge variant="inverse">Needs retry</Badge>
+      </div>
     </div>
   );
 }
@@ -305,25 +334,35 @@ function AvatarDemo() {
     <div className="flex flex-wrap items-center gap-8">
       <div className="flex items-center gap-3">
         <Avatar size="sm">
-          <AvatarFallback>SM</AvatarFallback>
+          <AvatarFallback className="bg-[#7AD8FF] text-[#302D43]">
+            SM
+          </AvatarFallback>
         </Avatar>
         <Avatar>
           <AvatarFallback>JD</AvatarFallback>
           <AvatarBadge />
         </Avatar>
         <Avatar size="lg">
-          <AvatarFallback>LG</AvatarFallback>
+          <AvatarFallback className="bg-[#EBAA57] text-[#302D43]">
+            LG
+          </AvatarFallback>
         </Avatar>
       </div>
       <AvatarGroup>
         <Avatar>
-          <AvatarFallback>AB</AvatarFallback>
+          <AvatarFallback className="bg-[#B9A7FF] text-[#302D43]">
+            AB
+          </AvatarFallback>
         </Avatar>
         <Avatar>
-          <AvatarFallback>CD</AvatarFallback>
+          <AvatarFallback className="bg-[#1A7F52] text-white">
+            CD
+          </AvatarFallback>
         </Avatar>
         <Avatar>
-          <AvatarFallback>EF</AvatarFallback>
+          <AvatarFallback className="bg-foreground text-background">
+            EF
+          </AvatarFallback>
         </Avatar>
         <AvatarGroupCount>+3</AvatarGroupCount>
       </AvatarGroup>
@@ -458,14 +497,13 @@ function InputGroupDemo() {
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
-        <InputGroupAddon align="inline-end">
-          <InputGroupButton
-            onClick={() =>
-              toast(`Search: ${query || "(empty)"}`, { icon: <Search /> })
-            }
-          >
-            <Search />
-          </InputGroupButton>
+        <InputGroupAddon
+          align="inline-end"
+          onClick={() =>
+            toast(`Search: ${query || "(empty)"}`, { icon: <Search /> })
+          }
+        >
+          <Search />
         </InputGroupAddon>
       </InputGroup>
       <InputGroup>
@@ -800,7 +838,7 @@ function ScrollAreaDemo() {
   const chips = Array.from({ length: 12 }, (_, i) => `Tag ${i + 1}`);
   return (
     <div className="grid max-w-md gap-4">
-      <ScrollArea className="h-56 border-2 border-black">
+      <ScrollArea className="h-56 rounded-lg border border-border">
         <div className="flex flex-col">
           {rows.map((row) => (
             <div
@@ -930,7 +968,7 @@ function SidebarDemo() {
     { label: "Settings", icon: Settings, badge: undefined },
   ];
   return (
-    <div className="h-[420px] overflow-hidden border-2 border-black">
+    <div className="h-[420px] overflow-hidden rounded-2xl border border-border">
       <SidebarProvider className="h-full min-h-0">
         <Sidebar collapsible="none">
           <SidebarHeader>
@@ -938,9 +976,7 @@ function SidebarDemo() {
               <Avatar size="sm">
                 <AvatarFallback>FL</AvatarFallback>
               </Avatar>
-              <span className="font-black uppercase tracking-tight">
-                FabLab
-              </span>
+              <span className="font-medium tracking-tight">FabLab</span>
             </div>
             <SidebarInput placeholder="Search…" />
           </SidebarHeader>
@@ -976,7 +1012,7 @@ function SidebarDemo() {
               </Avatar>
               <div className="grid text-xs">
                 <span className="font-medium">Juan Dela Cruz</span>
-                <span className="text-muted-foreground">Maker</span>
+                <span className="text-sidebar-foreground/70">Maker</span>
               </div>
             </div>
           </SidebarFooter>
@@ -1027,11 +1063,11 @@ function FormSectionDemo() {
 
 function ViewHeaderDemo() {
   return (
-    <div className="overflow-hidden border-2 border-black">
+    <div className="overflow-hidden rounded-lg border border-border">
       <ViewHeader>
         <ViewHeaderRow>
           <ViewHeaderLeading width={160}>
-            <span className="text-xs font-black uppercase tracking-wider">
+            <span className="text-xs font-medium text-muted-foreground">
               Bookings
             </span>
           </ViewHeaderLeading>
@@ -1085,10 +1121,10 @@ function ShowcasePage() {
       <div className="mx-auto w-full max-w-6xl px-4 py-10 sm:px-6">
         <header className="mb-10 grid gap-6">
           <div className="grid gap-3">
-            <p className="text-sm font-black uppercase tracking-widest text-muted-foreground">
+            <p className="text-sm font-medium tracking-tight text-muted-foreground">
               IskoLab · FabLab UP Cebu
             </p>
-            <h1 className="text-4xl font-black uppercase tracking-tighter sm:text-6xl">
+            <h1 className="text-4xl font-medium tracking-tight sm:text-6xl">
               shadcn/ui Showcase
             </h1>
             <p className="max-w-2xl text-muted-foreground">
@@ -1099,9 +1135,22 @@ function ShowcasePage() {
               . Each section is a live, interactive demo — click, type, and
               toggle away. No backend or sign-in required.
             </p>
+            <div className="mt-5 flex flex-wrap gap-x-5 gap-y-3">
+              {PALETTE.map((c) => (
+                <div key={c.label} className="flex items-center gap-2">
+                  <span
+                    className="size-4 rounded-md border border-border"
+                    style={{ backgroundColor: c.hex }}
+                  />
+                  <span className="font-mono text-[11px] tracking-wide text-muted-foreground">
+                    {c.label} {c.hex}
+                  </span>
+                </div>
+              ))}
+            </div>
           </div>
           <nav aria-label="Component index" className="grid gap-2">
-            <p className="text-xs font-black uppercase tracking-widest text-muted-foreground">
+            <p className="text-xs font-medium tracking-tight text-muted-foreground">
               Index ({SECTIONS.length} components)
             </p>
             <div className="flex flex-wrap gap-2">
@@ -1359,7 +1408,7 @@ function ShowcasePage() {
           </Section>
         </main>
 
-        <footer className="mt-12 border-t-2 border-black pt-6">
+        <footer className="mt-12 border-t border-border pt-6">
           <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
             <Mail className="size-4" /> IskoLab shadcn/ui showcase —{" "}
             {SECTIONS.length} components, one page.
