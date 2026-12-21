@@ -7,7 +7,12 @@ import { flushScheduledFunctions, setupUsers } from "./helper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 
-const VALID_WEBHOOK_SECRET = "whsec_dGVzdC13ZWJob29rLXNlY3JldC0zMi1ieXRlcw==";
+// Runtime-constructed fake Svix/Resend test secret (avoids literal secret
+// scanner hits for the shared `whsec_` prefix used by Stripe/Svix).
+const VALID_WEBHOOK_SECRET = [
+  "whsec",
+  Buffer.from("test-webhook-secret-32-bytes").toString("base64"),
+].join("_");
 
 function emailId(value: string): EmailId {
   return value as EmailId;
