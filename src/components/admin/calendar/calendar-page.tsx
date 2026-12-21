@@ -79,7 +79,12 @@ function blockPresentation(
   item: CalendarItemLike,
   tab: CalendarTab,
   serviceById: ReadonlyMap<string, FrameServiceLike>,
-): { hex: string; title: string; redacted: boolean } {
+): {
+  hex: string;
+  textHex?: string;
+  title: string;
+  redacted: boolean;
+} {
   if (isRedactedSlot(item)) {
     return {
       hex: "var(--muted-foreground)",
@@ -91,15 +96,20 @@ function blockPresentation(
     const service = item.serviceId
       ? serviceById.get(item.serviceId)
       : undefined;
+    const accent = workshopAccent(service?.slug ?? item.serviceId);
     return {
-      hex: workshopAccent(service?.slug ?? item.serviceId).hex,
+      hex: accent.hex,
+      textHex: accent.textHex,
       title: item.projectAlias,
       redacted: false,
     };
   }
+  const color = bookingTypeColor(
+    resolveItemKind(item, tab, serviceById) ?? "WORKSHOP",
+  );
   return {
-    hex: bookingTypeColor(resolveItemKind(item, tab, serviceById) ?? "WORKSHOP")
-      .hex,
+    hex: color.hex,
+    textHex: color.textHex,
     title: item.projectAlias,
     redacted: false,
   };
@@ -136,11 +146,6 @@ export function AdminCalendarPage() {
   const frameQuery = useQuery(
     convexQuery(api.calendar.booking.getCalendarFrame, {}),
   );
-  const profileQuery = useQuery(
-    convexQuery(api.identity.profiles.getMyProfile, {}),
-  );
-  const viewerOrgRole = profileQuery.data?.orgRole ?? null;
-
   const items = React.useMemo<CalendarItemLike[]>(
     () => bookingsQuery.data ?? [],
     [bookingsQuery.data],
@@ -278,42 +283,13 @@ export function AdminCalendarPage() {
     });
   }, []);
 
-  const roleNote =
-    tab === "services" && viewerOrgRole === "staff"
-      ? "Showing bookings assigned to you"
-      : tab === "services" &&
-          (viewerOrgRole === "owner" || viewerOrgRole === "admin")
-        ? "Showing all bookings"
-        : null;
-
-  const meta = bookingsQuery.isPending
-    ? "Loading the week…"
-    : `${items.length} item${items.length === 1 ? "" : "s"} in view${roleNote ? ` · ${roleNote}` : ""}`;
-
   const todayKey = dayKey(today);
   const { windowStartHour, windowEndHour, spanHours, hours, placedByDay } =
     timeline;
 
   return (
     <div className="flex h-[calc(100svh-6rem)] flex-col gap-3 sm:h-[calc(100svh-6.5rem)] md:h-[calc(100svh-3rem)]">
-      <header className="flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
-        <div className="min-w-0">
-          <h1 className="text-2xl font-semibold tracking-tight">Calendar</h1>
-          <p className="text-sm text-muted-foreground">
-            Bookings and sessions across the week. Select a day to see its
-            schedule. <span className="tabular-nums">{meta}</span>
-          </p>
-        </div>
-        <Tabs
-          value={tab}
-          onValueChange={(value) => setTab(value as CalendarTab)}
-        >
-          <TabsList>
-            <TabsTrigger value="services">Services</TabsTrigger>
-            <TabsTrigger value="resources">Resources</TabsTrigger>
-          </TabsList>
-        </Tabs>
-      </header>
+      <h1 className="sr-only">Calendar</h1>
 
       {bookingsQuery.isError ? (
         <ErrorState
@@ -328,7 +304,16 @@ export function AdminCalendarPage() {
           <h2 className="text-base font-semibold tracking-tight tabular-nums">
             {weekTitle}
           </h2>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Tabs
+              value={tab}
+              onValueChange={(value) => setTab(value as CalendarTab)}
+            >
+              <TabsList>
+                <TabsTrigger value="services">Services</TabsTrigger>
+                <TabsTrigger value="resources">Resources</TabsTrigger>
+              </TabsList>
+            </Tabs>
             <Button
               type="button"
               variant="outline"
@@ -485,31 +470,34 @@ export function AdminCalendarPage() {
                             className={
                               presentation.redacted
                                 ? "absolute flex flex-col items-start gap-0.5 overflow-hidden rounded-md border border-dashed border-border bg-muted px-1.5 py-1 text-left text-muted-foreground hover:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                                : "absolute flex flex-col items-start gap-0.5 overflow-hidden rounded-md border border-border bg-background px-1.5 py-1 text-left hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                                : "absolute flex flex-col items-start gap-0.5 overflow-hidden rounded-md border border-border px-1.5 py-1 text-left hover:brightness-95 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                             }
                             style={{
                               top: `${placed.topPct}%`,
                               height: `${placed.heightPct}%`,
                               left: `calc(${placed.lane} * 100% / ${placed.laneCount} + 2px)`,
                               width: `calc(100% / ${placed.laneCount} - 4px)`,
-                              borderLeftWidth: 3,
-                              borderLeftColor: presentation.hex,
+                              ...(presentation.redacted
+                                ? {}
+                                : {
+                                    backgroundColor: presentation.hex,
+                                    color: presentation.textHex,
+                                  }),
                             }}
                           >
                             <span className="flex w-full min-w-0 items-start gap-1">
-                              <span
-                                aria-hidden="true"
-                                className="mt-1 size-2 shrink-0 rounded-full"
-                                style={{
-                                  backgroundColor: presentation.hex,
-                                }}
-                              />
                               <span className={titleClassName}>
                                 {presentation.title}
                               </span>
                             </span>
                             {placed.showTime ? (
-                              <span className="w-full truncate text-xs leading-4 text-muted-foreground tabular-nums">
+                              <span
+                                className={
+                                  presentation.redacted
+                                    ? "w-full truncate text-xs leading-4 text-muted-foreground tabular-nums"
+                                    : "w-full truncate text-xs leading-4 opacity-70 tabular-nums"
+                                }
+                              >
                                 {compactTimeRange(
                                   placed.segmentStart,
                                   placed.segmentEnd,
