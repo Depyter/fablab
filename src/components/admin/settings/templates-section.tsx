@@ -237,14 +237,34 @@ export function TemplatesSection() {
         ) : (
           <div className="divide-y divide-border/60">
             {templates.map((template) => (
+              // biome-ignore lint/a11y/noStaticElementInteractions: Row click is a pointer enhancement; the template key <button> below is the keyboard path.
+              // biome-ignore lint/a11y/useKeyWithClickEvents: Row click is a pointer enhancement; the template key <button> below is the keyboard path.
               <div
                 key={template._id}
-                className="flex flex-wrap items-center gap-x-3 gap-y-2.5 py-3.5"
+                onClick={canManage ? () => openEdit(template) : undefined}
+                className={
+                  canManage
+                    ? "flex cursor-pointer flex-wrap items-center gap-x-3 gap-y-2.5 py-3.5 transition-colors hover:bg-muted/50"
+                    : "flex flex-wrap items-center gap-x-3 gap-y-2.5 py-3.5"
+                }
               >
                 <div className="grid min-w-0 flex-1 basis-56 gap-0.5">
-                  <span className="font-mono text-xs font-medium break-all sm:text-sm">
-                    {template.key}
-                  </span>
+                  {canManage ? (
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        openEdit(template);
+                      }}
+                      className="cursor-pointer text-left font-mono text-xs font-medium break-all sm:text-sm"
+                    >
+                      {template.key}
+                    </button>
+                  ) : (
+                    <span className="font-mono text-xs font-medium break-all sm:text-sm">
+                      {template.key}
+                    </span>
+                  )}
                   <span
                     className="truncate text-xs text-muted-foreground"
                     title={template.subjectTemplate}
@@ -263,7 +283,10 @@ export function TemplatesSection() {
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={() => openEdit(template)}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        openEdit(template);
+                      }}
                     >
                       <Pencil aria-hidden="true" /> Edit
                     </Button>
@@ -272,7 +295,10 @@ export function TemplatesSection() {
                         size="sm"
                         variant="destructive"
                         disabled={busy}
-                        onClick={() => setArchiveTarget(template)}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setArchiveTarget(template);
+                        }}
                       >
                         Archive
                       </Button>

@@ -39,7 +39,7 @@ function ServiceRow({
         type="button"
         onClick={onOpen}
         aria-haspopup="dialog"
-        className="flex w-full items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-muted/50 sm:px-5"
+        className="flex w-full cursor-pointer items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-muted/50 sm:px-5"
       >
         <span
           aria-hidden

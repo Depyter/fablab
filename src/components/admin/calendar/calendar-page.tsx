@@ -434,7 +434,7 @@ export function AdminCalendarPage() {
                         ? fullLabel
                         : `${fullLabel} — ${count} item${count === 1 ? "" : "s"}`
                     }
-                    className="flex flex-col items-center gap-1 px-1 py-2 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                    className="flex cursor-pointer flex-col items-center gap-1 px-1 py-2 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                   >
                     <span
                       className={
@@ -557,8 +557,8 @@ export function AdminCalendarPage() {
                             }
                             className={
                               presentation.redacted
-                                ? "absolute flex flex-col items-start gap-0.5 overflow-hidden rounded-md border border-dashed border-border bg-muted px-1.5 py-1 text-left text-muted-foreground hover:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                                : "absolute flex flex-col items-start gap-0.5 overflow-hidden rounded-md border border-border px-1.5 py-1 text-left hover:brightness-95 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                                ? "absolute flex cursor-pointer flex-col items-start gap-0.5 overflow-hidden rounded-md border border-dashed border-border bg-muted px-1.5 py-1 text-left text-muted-foreground hover:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                                : "absolute flex cursor-pointer flex-col items-start gap-0.5 overflow-hidden rounded-md border border-border px-1.5 py-1 text-left hover:brightness-95 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                             }
                             style={{
                               top: `${placed.topPct}%`,

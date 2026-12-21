@@ -33,7 +33,7 @@ import { cn } from "@/lib/utils";
 type FilterKey = "all" | "bookings" | "payments" | "approvals" | "holds";
 
 const LINK_ROW_CLASS =
-  "group/row flex w-full min-h-16 items-center gap-2.5 px-4 py-3 text-left transition-colors hover:bg-muted/50 focus-visible:outline-offset-[-2px] sm:min-h-[4.125rem] sm:gap-4 sm:px-5";
+  "group/row flex w-full cursor-pointer min-h-16 items-center gap-2.5 px-4 py-3 text-left transition-colors hover:bg-muted/50 focus-visible:outline-offset-[-2px] sm:min-h-[4.125rem] sm:gap-4 sm:px-5";
 const STATIC_ROW_CLASS =
   "flex min-h-16 flex-wrap items-start gap-x-2.5 gap-y-2.5 px-4 py-3 sm:min-h-[4.125rem] sm:flex-nowrap sm:items-center sm:gap-4 sm:px-5";
 const ROW_ACTION_CLASS =

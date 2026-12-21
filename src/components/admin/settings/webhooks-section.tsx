@@ -358,12 +358,30 @@ export function WebhooksSection() {
                 const rowBusy = busyId === endpoint._id;
                 const isSelected = selectedEndpointId === endpoint._id;
                 return (
-                  <div key={endpoint._id} className="grid gap-3 py-4">
+                  // biome-ignore lint/a11y/noStaticElementInteractions: Row click is a pointer enhancement; the host <button> below is the keyboard path.
+                  // biome-ignore lint/a11y/useKeyWithClickEvents: Row click is a pointer enhancement; the host <button> below is the keyboard path.
+                  <div
+                    key={endpoint._id}
+                    onClick={() =>
+                      setSelectedEndpointId(isSelected ? null : endpoint._id)
+                    }
+                    className="grid cursor-pointer gap-3 py-4 transition-colors hover:bg-muted/50"
+                  >
                     <div className="flex flex-wrap items-start gap-x-4 gap-y-2">
                       <div className="grid min-w-0 flex-1 basis-64 gap-0.5">
-                        <span className="font-medium break-all">
+                        <button
+                          type="button"
+                          aria-expanded={isSelected}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            setSelectedEndpointId(
+                              isSelected ? null : endpoint._id,
+                            );
+                          }}
+                          className="cursor-pointer text-left font-medium break-all"
+                        >
                           {hostOf(endpoint.url)}
-                        </span>
+                        </button>
                         <span className="font-mono text-xs break-all text-muted-foreground">
                           {endpoint.url}
                         </span>
@@ -388,7 +406,10 @@ export function WebhooksSection() {
                           variant={endpoint.active ? "secondary" : "outline"}
                           aria-pressed={endpoint.active}
                           disabled={rowBusy}
-                          onClick={() => void handleToggleActive(endpoint)}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            void handleToggleActive(endpoint);
+                          }}
                         >
                           <span
                             aria-hidden="true"
@@ -405,11 +426,12 @@ export function WebhooksSection() {
                         size="sm"
                         variant="outline"
                         aria-pressed={isSelected}
-                        onClick={() =>
+                        onClick={(event) => {
+                          event.stopPropagation();
                           setSelectedEndpointId(
                             isSelected ? null : endpoint._id,
-                          )
-                        }
+                          );
+                        }}
                       >
                         Deliveries
                       </Button>
@@ -419,7 +441,10 @@ export function WebhooksSection() {
                             size="sm"
                             variant="outline"
                             disabled={rowBusy}
-                            onClick={() => setRotateTarget(endpoint)}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setRotateTarget(endpoint);
+                            }}
                           >
                             <KeyRound aria-hidden="true" /> Rotate secret
                           </Button>
@@ -427,7 +452,10 @@ export function WebhooksSection() {
                             size="sm"
                             variant="destructive"
                             disabled={rowBusy}
-                            onClick={() => setDeleteTarget(endpoint)}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setDeleteTarget(endpoint);
+                            }}
                           >
                             <Trash2 aria-hidden="true" /> Delete
                           </Button>
