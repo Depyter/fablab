@@ -19,6 +19,26 @@ import { type Actor, authzMutation, requireOrganization } from "../lib/authz";
 
 const HOUR = 3_600_000;
 const MINUTE = 60_000;
+const DUMMY_IMAGE_MIME = "image/svg+xml";
+
+/** Valid SVG image bytes for dev-only dummy uploads (renders in <img>). */
+function dummyImageSvg(
+  title: string,
+  caption: string,
+  accent: string,
+  background: string,
+): string {
+  return [
+    '<svg xmlns="http://www.w3.org/2000/svg" width="960" height="600" viewBox="0 0 960 600">',
+    `<rect width="960" height="600" fill="${background}"/>`,
+    `<circle cx="816" cy="116" r="148" fill="${accent}" opacity="0.16"/>`,
+    `<circle cx="120" cy="520" r="190" fill="${accent}" opacity="0.10"/>`,
+    `<rect x="48" y="48" width="864" height="504" rx="28" fill="none" stroke="${accent}" stroke-width="6" stroke-dasharray="18 12"/>`,
+    `<text x="480" y="292" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="48" font-weight="700" fill="#1c1930">${title}</text>`,
+    `<text x="480" y="348" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="24" fill="${accent}">${caption}</text>`,
+    "</svg>",
+  ].join("");
+}
 
 function requireDevOnly(): void {
   const env = process.env.VITE_ENV;
@@ -1010,14 +1030,29 @@ export const seedDummyData = authzMutation({
       "waitlisted",
     );
 
-    // Files first so bookings can reference attachments.
-    const store = async (type: string, body: string) =>
-      await ctx.storage.store(new Blob([body], { type }));
+    // Files first so bookings can reference attachments. Every dummy image
+    // uses valid SVG bytes so previews render in the UI (not broken <img>).
+    const storeImage = async (
+      title: string,
+      caption: string,
+      accent: string,
+      background: string,
+    ) =>
+      await ctx.storage.store(
+        new Blob([dummyImageSvg(title, caption, accent, background)], {
+          type: DUMMY_IMAGE_MIME,
+        }),
+      );
     const flaggedFileId = await ctx.db.insert("fileRecords", {
       organizationId: org._id,
-      storageId: await store("image/png", "dummy flagged image"),
-      originalName: "wallpaper-suspicious.png",
-      mimeType: "image/png",
+      storageId: await storeImage(
+        "Flagged Upload",
+        "Held by moderation",
+        "#9d1a58",
+        "#fceef4",
+      ),
+      originalName: "wallpaper-suspicious.svg",
+      mimeType: DUMMY_IMAGE_MIME,
       status: "flagged",
       moderationStatus: "flagged",
       moderationCategories: "spam",
@@ -1026,14 +1061,54 @@ export const seedDummyData = authzMutation({
     void flaggedFileId;
     await ctx.db.insert("fileRecords", {
       organizationId: org._id,
-      storageId: await store("image/jpeg", "dummy receipt scan"),
-      originalName: "receipt-scan.jpg",
-      mimeType: "image/jpeg",
+      storageId: await storeImage(
+        "Receipt Scan",
+        "Awaiting moderation",
+        "#ebaa57",
+        "#fff8ec",
+      ),
+      originalName: "receipt-scan.svg",
+      mimeType: DUMMY_IMAGE_MIME,
       status: "pending",
       moderationStatus: "pending",
       uploadedBy: joseId,
     });
-    const cleanFileStorageId = await store("image/jpeg", "dummy project photo");
+    const projectPhotoStorageId = await storeImage(
+      "Acrylic Trophies",
+      "Laser cut · engraved · finished",
+      "#0fa896",
+      "#f0fbf8",
+    );
+    const trophyDetailStorageId = await storeImage(
+      "Engraving Detail",
+      "Close-up for approval",
+      "#9d1a58",
+      "#fdf2f7",
+    );
+    const signageProofStorageId = await storeImage(
+      "Signage Plates",
+      "Vector proof · 3 mm polywood",
+      "#ebaa57",
+      "#fff8ec",
+    );
+    const mugMockupStorageId = await storeImage(
+      "Laser Mug Wrap",
+      "Customer reference artwork",
+      "#534ab7",
+      "#f4f2ff",
+    );
+    const laserSampleStorageId = await storeImage(
+      "Laser Cut Sample",
+      "Finished cut · acrylic",
+      "#0fa896",
+      "#f1fbf9",
+    );
+    const gcashReceiptStorageId = await storeImage(
+      "GCash Receipt",
+      "Ref DUMMY-PAY-SEG2 · PHP 1,480.00",
+      "#9d1a58",
+      "#fdf4f8",
+    );
 
     // Bookings (+ lines, materials, payments, intents).
     type BookingSpec = {
@@ -1055,7 +1130,10 @@ export const seedDummyData = authzMutation({
       startsAt: number;
       endsAt: number;
       resourceId?: Id<"catalogResources">;
-      attachmentStorageId?: Id<"_storage">;
+      attachments?: ReadonlyArray<{
+        storageId: Id<"_storage">;
+        name: string;
+      }>;
       materialName?: string;
     };
     const bookingSpecs: Array<BookingSpec> = [
@@ -1071,6 +1149,12 @@ export const seedDummyData = authzMutation({
         startsAt: at(0, 8),
         endsAt: at(0, 9),
         resourceId: resourceIds["Laser Cutter 80W"],
+        attachments: [
+          {
+            storageId: laserSampleStorageId,
+            name: "laser-cut-sample.svg",
+          },
+        ],
         materialName: "Acrylic Sheet Clear",
       },
       {
@@ -1084,6 +1168,12 @@ export const seedDummyData = authzMutation({
         startsAt: at(0, 9),
         endsAt: at(0, 11),
         resourceId: resourceIds["Laser Cutter 80W"],
+        attachments: [
+          {
+            storageId: mugMockupStorageId,
+            name: "mug-wrap-mockup.svg",
+          },
+        ],
       },
       {
         title: "Signage plates",
@@ -1096,6 +1186,12 @@ export const seedDummyData = authzMutation({
         startsAt: at(0, 10, 30),
         endsAt: at(0, 12),
         resourceId: resourceIds["Laser Cutter 80W"],
+        attachments: [
+          {
+            storageId: signageProofStorageId,
+            name: "signage-plates-proof.svg",
+          },
+        ],
         materialName: "Polywood Sheet 3mm",
       },
       {
@@ -1109,7 +1205,16 @@ export const seedDummyData = authzMutation({
         totalPaidCents: 96_000,
         startsAt: at(0, 13),
         endsAt: at(0, 15),
-        attachmentStorageId: cleanFileStorageId,
+        attachments: [
+          {
+            storageId: projectPhotoStorageId,
+            name: "acrylic-trophies-project.svg",
+          },
+          {
+            storageId: trophyDetailStorageId,
+            name: "acrylic-trophies-detail.svg",
+          },
+        ],
       },
       {
         title: "Intro to 3D printing seat",
@@ -1189,23 +1294,28 @@ export const seedDummyData = authzMutation({
         ...(spec.status === "cancelled"
           ? { archivalDeadline: now + 24 * HOUR }
           : {}),
-        attachmentFileIds: spec.attachmentStorageId
-          ? [
-              await ctx.db.insert("fileRecords", {
-                organizationId: org._id,
-                storageId: spec.attachmentStorageId,
-                originalName: "project-photo.jpg",
-                mimeType: "image/jpeg",
-                status: "claimed",
-                moderationStatus: "clean",
-                uploadedBy: mayaId,
-                claimedByType: "booking",
-                claimedById: spec.title,
-              }),
-            ]
-          : [],
+        attachmentFileIds: [],
       });
       bookingIds.push(bookingId);
+      const attachmentFileIds: Array<Id<"fileRecords">> = [];
+      for (const attachment of spec.attachments ?? []) {
+        attachmentFileIds.push(
+          await ctx.db.insert("fileRecords", {
+            organizationId: org._id,
+            storageId: attachment.storageId,
+            originalName: attachment.name,
+            mimeType: DUMMY_IMAGE_MIME,
+            status: "claimed",
+            moderationStatus: "clean",
+            uploadedBy: spec.participantProfileId,
+            claimedByType: "booking",
+            claimedById: bookingId,
+          }),
+        );
+      }
+      if (attachmentFileIds.length > 0) {
+        await ctx.db.patch("bookings", bookingId, { attachmentFileIds });
+      }
       const lineId = await ctx.db.insert("bookingLines", {
         organizationId: org._id,
         bookingId,
@@ -1252,7 +1362,7 @@ export const seedDummyData = authzMutation({
       proofFileIds: [],
       recordedBy: actorId,
     });
-    await ctx.db.insert("payments", {
+    const gcashPaymentId = await ctx.db.insert("payments", {
       organizationId: org._id,
       bookingId: bPartial,
       kind: "payment",
@@ -1260,8 +1370,19 @@ export const seedDummyData = authzMutation({
       mode: "gcash",
       reference: "DUMMY-PAY-SEG2",
       status: "unverified",
-      proofFileIds: [],
+      proofFileIds: [gcashReceiptStorageId],
       recordedBy: joseId,
+    });
+    await ctx.db.insert("fileRecords", {
+      organizationId: org._id,
+      storageId: gcashReceiptStorageId,
+      originalName: "gcash-receipt.svg",
+      mimeType: DUMMY_IMAGE_MIME,
+      status: "claimed",
+      moderationStatus: "clean",
+      uploadedBy: joseId,
+      claimedByType: "payment",
+      claimedById: gcashPaymentId,
     });
     const eventPaymentId = await ctx.db.insert("payments", {
       organizationId: org._id,
@@ -1828,6 +1949,10 @@ export const seedDummyData = authzMutation({
       nextAttemptAt: now - HOUR,
     });
 
+    const seededFiles = await ctx.db
+      .query("fileRecords")
+      .withIndex("by_org", (q) => q.eq("organizationId", org._id))
+      .collect();
     return {
       deleted,
       created: {
@@ -1838,7 +1963,7 @@ export const seedDummyData = authzMutation({
         occurrences: 6,
         registrations: 8,
         bookings: bookingIds.length,
-        files: 3,
+        files: seededFiles.length,
       },
       organizationId: org._id,
       timeZone: org.timeZone,

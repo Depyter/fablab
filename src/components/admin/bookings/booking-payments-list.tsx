@@ -6,6 +6,7 @@ import { useMutation } from "convex/react";
 import { LoaderCircle } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { FileAttachmentGallery } from "@/components/admin/shared/attachments";
 import { PaymentStatusPill } from "@/components/admin/shared/badges";
 import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import { formatDateTime, formatPHP } from "@/components/admin/shared/format";
@@ -110,28 +111,12 @@ export function BookingPaymentsList({
                     </p>
                   ) : null}
                   {payment.proofFiles.length > 0 ? (
-                    <p className="mt-1 flex flex-wrap gap-x-2 gap-y-1 text-sm">
-                      {payment.proofFiles.map((file) =>
-                        file.url ? (
-                          <a
-                            key={file.fileId}
-                            href={file.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex min-h-11 items-center font-medium break-all text-primary underline-offset-4 hover:underline sm:min-h-6"
-                          >
-                            {file.originalName}
-                          </a>
-                        ) : (
-                          <span
-                            key={file.fileId}
-                            className="text-muted-foreground"
-                          >
-                            {file.originalName}
-                          </span>
-                        ),
-                      )}
-                    </p>
+                    <div className="mt-2 max-w-xl">
+                      <FileAttachmentGallery
+                        files={payment.proofFiles}
+                        compact
+                      />
+                    </div>
                   ) : null}
                 </div>
                 <PaymentStatusPill status={payment.status} />

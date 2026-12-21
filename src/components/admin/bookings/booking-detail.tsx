@@ -12,6 +12,7 @@ import { BookingActions } from "@/components/admin/bookings/booking-actions";
 import { BookingLinesTable } from "@/components/admin/bookings/booking-lines-table";
 import { BookingMoneyCard } from "@/components/admin/bookings/booking-money-card";
 import { BookingPaymentsList } from "@/components/admin/bookings/booking-payments-list";
+import { FileAttachmentGallery } from "@/components/admin/shared/attachments";
 import {
   BookingStatusPill,
   BookingTypeBadge,
@@ -232,26 +233,7 @@ export function BookingDetail({
               No files attached to this booking.
             </p>
           ) : (
-            <ul className="grid gap-2.5">
-              {detail.files.map((file) => (
-                <li
-                  key={file.fileId}
-                  className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5"
-                >
-                  <a
-                    href={file.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex min-h-11 items-center font-medium break-all text-primary underline-offset-4 hover:underline sm:min-h-6"
-                  >
-                    {file.originalName}
-                  </a>
-                  <span className="shrink-0 text-sm text-muted-foreground">
-                    {file.mimeType}
-                  </span>
-                </li>
-              ))}
-            </ul>
+            <FileAttachmentGallery files={detail.files} />
           )}
         </CardContent>
       </Card>
