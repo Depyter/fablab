@@ -10,14 +10,26 @@ export const QUINT_PKG = "@informalsystems/quint@0.35.0";
 
 export const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-// Strip // and /* */ comments while respecting string literals. Used for
-// corpus/code matching so a mention in a comment can never satisfy a
-// linkage check (review H1/H3). Template literals are treated as opaque
-// strings (nested ${} expressions with // inside are a documented limit).
-export function stripComments(src) {
+// Comment stripper + string blanker sharing one scanner.
+// - line/block comments removed
+// - '...' and "..." strings terminate at end-of-line if unterminated
+//   (JSX apostrophes like "Don't" cannot poison the rest of the file)
+// - regex literals recognised heuristically (previous significant token)
+//   so `//` or quotes inside a regex do not truncate/poison the scan
+// blankStringContents additionally empties string/template contents
+// (except import module specifiers) so a dead string can never satisfy a
+// linkage check — string smuggling was the round-2 review's NEW-HIGH-1.
+function scanCode(src, { blank = false } = {}) {
   let out = "";
   let i = 0;
   const n = src.length;
+  const prevSignificant = () => {
+    for (let j = out.length - 1; j >= 0; j--)
+      if (!/\s/.test(out[j])) return out[j];
+    return "";
+  };
+  const prevWord = () =>
+    out.slice(-64).match(/([A-Za-z_$][\w$]*)\s*$/)?.[1] ?? "";
   while (i < n) {
     const c = src[i];
     const d = src[i + 1] ?? "";
@@ -32,29 +44,92 @@ export function stripComments(src) {
       out += " ";
       continue;
     }
-    if (c === '"' || c === "'" || c === "`") {
-      const q = c;
+    if (c === "/") {
+      const prev = prevSignificant();
+      const word = prevWord();
+      const regexAllowed =
+        prev === "" ||
+        "(,=:[!&|?;{}~+-*%<>^".includes(prev) ||
+        [
+          "return",
+          "typeof",
+          "case",
+          "delete",
+          "void",
+          "in",
+          "of",
+          "new",
+          "throw",
+          "yield",
+          "await",
+        ].includes(word);
+      if (regexAllowed) {
+        let j = i + 1;
+        let inClass = false;
+        while (j < n) {
+          const rc = src[j];
+          if (rc === "\\") {
+            j += 2;
+            continue;
+          }
+          if (rc === "[") inClass = true;
+          else if (rc === "]") inClass = false;
+          else if (rc === "/" && !inClass) {
+            j++;
+            break;
+          } else if (rc === "\n") break;
+          j++;
+        }
+        while (j < n && /[a-z]/i.test(src[j])) j++;
+        out += blank ? "/(?:)/" : src.slice(i, j);
+        i = j;
+        continue;
+      }
       out += c;
       i++;
-      while (i < n) {
-        out += src[i];
-        if (src[i] === "\\" && i + 1 < n) {
-          out += src[i + 1];
-          i += 2;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") {
+      const q = c;
+      const keepImportString =
+        blank &&
+        (prevWord() === "from" ||
+          prevWord() === "import" ||
+          /(?:^|[^\w$])require\s*\($/.test(out));
+      let j = i + 1;
+      let terminated = false;
+      while (j < n) {
+        const ch = src[j];
+        if (ch === "\\") {
+          j += 2;
           continue;
         }
-        if (src[i] === q) {
-          i++;
+        if (ch === q) {
+          terminated = true;
           break;
         }
-        i++;
+        if (q !== "`" && ch === "\n") break;
+        j++;
       }
+      if (blank && !keepImportString) out += q === "`" ? "``" : '""';
+      else out += src.slice(i, terminated ? j + 1 : j);
+      i = terminated ? j + 1 : j;
       continue;
     }
     out += c;
     i++;
   }
   return out;
+}
+
+export function stripComments(src) {
+  return scanCode(src, { blank: false });
+}
+
+// Comments stripped AND string/template/regex contents blanked (import
+// specifiers preserved). Use for corpora matched against code identifiers.
+export function blankStringContents(src) {
+  return scanCode(src, { blank: true });
 }
 
 // YAML comments: drop full-line comments and trailing " #..." comments.
@@ -69,35 +144,67 @@ export function stripYamlComments(text) {
     .join("\n");
 }
 
-// Split a configured heavy command respecting single/double quotes
-// (no shell expansion; pinned by self-test A9). Empty segments dropped.
+// Split a configured heavy command respecting single/double quotes and
+// backslash escapes (no shell expansion; pinned by self-test A9). Empty
+// quoted arguments are preserved as empty tokens.
 export function splitCommand(cmd) {
   const parts = [];
   let cur = "";
   let quote = null;
+  let started = false;
   for (let i = 0; i < cmd.length; i++) {
     const c = cmd[i];
     if (quote) {
-      if (c === quote) quote = null;
-      else cur += c;
+      if (c === "\\" && i + 1 < cmd.length) {
+        cur += cmd[++i];
+        continue;
+      }
+      if (c === quote) {
+        quote = null;
+        continue;
+      }
+      cur += c;
       continue;
     }
     if (c === '"' || c === "'") {
       quote = c;
+      started = true;
+      continue;
+    }
+    if (c === "\\" && i + 1 < cmd.length) {
+      cur += cmd[++i];
+      started = true;
       continue;
     }
     if (c === " " || c === "\t") {
-      if (cur) {
+      if (started || cur) {
         parts.push(cur);
         cur = "";
+        started = false;
       }
       continue;
     }
     cur += c;
+    started = true;
   }
-  if (cur) parts.push(cur);
+  if (started || cur) parts.push(cur);
   return parts;
 }
+
+const ciStepDisabled = (ciText, tokenIdx) => {
+  const lines = ciText.slice(0, tokenIdx).split("\n");
+  const block = [];
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (/^\s*-\s/.test(lines[i]) && block.length > 0) break;
+    block.unshift(lines[i]);
+    if (/^\s*-\s/.test(lines[i])) break;
+  }
+  const blockText = block.join("\n");
+  return (
+    /if:\s*["']?false\b/.test(blockText) ||
+    /if:\s*\$\{\{\s*false\s*\}\}/.test(blockText)
+  );
+};
 
 const isUnder = (file, dir) => file === dir || file.startsWith(`${dir}/`);
 
@@ -230,7 +337,7 @@ export async function runAudit({
           !x.endsWith(".test.ts") &&
           !isUnder(x, config.verifiedDir),
       )
-      .map((x) => stripComments(read(x)))
+      .map((x) => blankStringContents(read(x)))
       .join("\n");
     let totalFns = 0;
     for (const f of verifiedFiles) {
@@ -306,6 +413,13 @@ export async function runAudit({
   }
 
   // --- z3: theorems map to tested TS symbols; tautology detector ---
+  if (config.z3?.file && !exists(config.z3.file)) {
+    check(
+      "z3/theorems-linked",
+      "FAIL",
+      `configured z3 file ${config.z3.file} does not exist (configured paths FAIL closed, never silently skip)`,
+    );
+  }
   if (config.z3?.file && exists(config.z3.file)) {
     const z3src = read(config.z3.file);
     const theorems = [...z3src.matchAll(/^\/\/ (T\d+): (.+)$/gm)].map((m) => ({
@@ -315,11 +429,11 @@ export async function runAudit({
     const expected = config.z3.theorems ?? {};
     const symbolText = (config.z3.symbolRoots ?? ["shared"])
       .flatMap((d) => walk(d).filter((f) => f.endsWith(".ts")))
-      .map((x) => stripComments(read(x)))
+      .map((x) => blankStringContents(read(x)))
       .join("\n");
     const testText = (config.z3.testRoots ?? ["test", "shared"])
       .flatMap((d) => walk(d).filter((f) => f.endsWith(".test.ts")))
-      .map((x) => stripComments(read(x)))
+      .map((x) => blankStringContents(read(x)))
       .join("\n");
     const problems = [];
     if (theorems.length === 0)
@@ -327,6 +441,12 @@ export async function runAudit({
         `0 theorems parsed from ${config.z3.file} (expected "// T<n>: ..." headers) — configured-but-empty inventories FAIL`,
       );
     for (const t of theorems) {
+      if (expected[t.id] === undefined) {
+        problems.push(
+          `${t.id} (${t.name}): no symbol mapping configured in z3.theorems — every parsed theorem needs an explicit TS symbol list`,
+        );
+        continue;
+      }
       const syms = expected[t.id] ?? [];
       if (!Array.isArray(syms)) {
         problems.push(
@@ -404,9 +524,15 @@ export async function runAudit({
     // Shell comments are not wiring: a basename mentioned after `#` does
     // not run TLC. Boundary-aware on both sides (mutants A2g/A2g2).
     const script = rawScript.split("#")[0];
+    const segments = script.split(/&&|;/);
     const unwired = specFiles.filter((f) => {
       const base = escapeRe(path.basename(f));
-      return !new RegExp(`(?<![\\w.\\-])${base}(?![\\w.\\-])`).test(script);
+      const re = new RegExp(`(?<![\\w.\\-])${base}(?![\\w.\\-])`);
+      // A basename mentioned only in an echo/true/printf segment does not
+      // run TLC (review NEW-HIGH-2, mutant A2y).
+      return !segments.some(
+        (seg) => re.test(seg) && !/^\s*(echo|true|printf|:)\b/.test(seg),
+      );
     });
     check(
       "quint/package-wiring",
@@ -414,6 +540,13 @@ export async function runAudit({
       unwired.length === 0
         ? `all ${specFiles.length} spec(s) in package.json ${config.quint.script}`
         : `specs missing from ${config.quint.script}: ${unwired.join(", ")}`,
+    );
+  }
+  if (config.ci?.file && !exists(config.ci.file)) {
+    check(
+      "ci/wiring",
+      "FAIL",
+      `configured ci file ${config.ci.file} does not exist (configured paths FAIL closed)`,
     );
   }
   if (config.ci?.file && exists(config.ci.file)) {
@@ -427,7 +560,15 @@ export async function runAudit({
     const ciMissing = [...new Set(expect)].filter((s) => {
       if (!s) return false;
       const re = new RegExp(`(?<![\\w.-])${escapeRe(s)}(?![\\w-])`);
-      return !re.test(ci);
+      // A step disabled with `if: false` does not run the command, even
+      // though the text is present (review NEW-HIGH-2, mutant A2x).
+      const rx = new RegExp(re.source, "g");
+      let m = rx.exec(ci);
+      while (m !== null) {
+        if (!ciStepDisabled(ci, m.index)) return false;
+        m = rx.exec(ci);
+      }
+      return true;
     });
     check(
       "ci/wiring",
@@ -488,6 +629,13 @@ export async function runAudit({
   }
 
   // --- endpoints: inventory vs test/src references ---
+  if (config.endpoints?.dir && !exists(config.endpoints.dir)) {
+    check(
+      "coverage/client-endpoints",
+      "FAIL",
+      `configured endpoints.dir ${config.endpoints.dir} does not exist (configured paths FAIL closed)`,
+    );
+  }
   if (config.endpoints?.dir && exists(config.endpoints.dir)) {
     const ep = config.endpoints;
     const endpoints = [];
@@ -508,7 +656,7 @@ export async function runAudit({
     }
     const corpus = (ep.corpusDirs ?? ["test", "shared", "src"])
       .flatMap((d) => walk(d).filter((f) => /\.(ts|tsx)$/.test(f)))
-      .map((x) => stripComments(read(x)))
+      .map((x) => blankStringContents(read(x)))
       .join("\n");
     const refRe = (ref) => new RegExp(`(?<![\\w$])${escapeRe(ref)}(?![\\w$])`);
     const allowlist = exists(ep.allowlistFile ?? "")
@@ -572,6 +720,7 @@ export async function runAudit({
   }
 
   // --- heavy: fresh runs -> results.json ---
+  const heavyBlockStart = checks.length;
   if (heavy && config.heavy?.commands) {
     const results = await runHeavy({
       config,
@@ -585,12 +734,21 @@ export async function runAudit({
       config.heavy.resultsFile ??
       config.docs?.resultsFile ??
       "verification/results.json";
-    fs.mkdirSync(path.dirname(path.join(root, rf)), { recursive: true });
-    fs.writeFileSync(
-      path.join(root, rf),
-      `${JSON.stringify(results, null, 2)}\n`,
-    );
-    log(`\nWrote ${rf} (re-run static audit to compare docs against it)`);
+    const heavyFailed = checks
+      .slice(heavyBlockStart)
+      .some((c) => c.status === "FAIL");
+    if (heavyFailed) {
+      log(
+        `\nHeavy run had FAILs — NOT overwriting ${rf} (last-good evidence preserved; fix the failure and re-run)`,
+      );
+    } else {
+      fs.mkdirSync(path.dirname(path.join(root, rf)), { recursive: true });
+      fs.writeFileSync(
+        path.join(root, rf),
+        `${JSON.stringify(results, null, 2)}\n`,
+      );
+      log(`\nWrote ${rf} (docs compared against it above)`);
+    }
   }
 
   // --- docs: claim probes + heavy-results comparison ---
@@ -611,7 +769,7 @@ export async function runAudit({
       const probe = docs.statefulClaim.probe ?? 'from "fast-check"';
       const corpus = walk(corpusDir)
         .filter((f) => f.endsWith(".ts"))
-        .map((x) => stripComments(read(x)))
+        .map((x) => blankStringContents(read(x)))
         .join("\n");
       const hasProbe =
         /from\s+["']fast-check["']/.test(corpus) || corpus.includes(probe);
@@ -632,7 +790,22 @@ export async function runAudit({
       }
     }
     const resultsFile = docs.resultsFile ?? docs.heavy?.resultsFile;
-    if (resultsFile && exists(resultsFile) && exists(docs.progressFile ?? "")) {
+    if (docs.progressFile && !exists(docs.progressFile)) {
+      check(
+        "docs/quint-state-counts",
+        "FAIL",
+        `configured progressFile ${docs.progressFile} does not exist (configured paths FAIL closed)`,
+      );
+      check(
+        "docs/test-counts",
+        "FAIL",
+        `configured progressFile ${docs.progressFile} does not exist (configured paths FAIL closed)`,
+      );
+    } else if (
+      resultsFile &&
+      exists(resultsFile) &&
+      exists(docs.progressFile ?? "")
+    ) {
       const res = tryJson(
         resultsFile,
         null,
@@ -682,12 +855,16 @@ export async function runAudit({
           const stale = [...docNums].filter((n) => !heavyNums.has(n));
           check(
             "docs/quint-state-counts",
-            stale.length === 0 && heavyNums.size > 0 ? "PASS" : "FAIL",
-            heavyNums.size === 0
-              ? `${resultsFile} contains no quintDistinct counts — nothing to compare`
-              : stale.length === 0
-                ? `every state count in the evidence section of ${docs.progressFile} matches ${resultsFile} (${[...heavyNums].join(", ")})`
-                : `stale state counts in docs (absent from heavy results): ${stale.join(", ")}; heavy=${[...heavyNums].join(", ")}`,
+            stale.length === 0 && heavyNums.size > 0 && docNums.size > 0
+              ? "PASS"
+              : "FAIL",
+            docNums.size === 0
+              ? `no state counts found in the evidence section of ${docs.progressFile} (deleted numbers are a FAIL, not a vacuous PASS)`
+              : heavyNums.size === 0
+                ? `${resultsFile} contains no quintDistinct counts — nothing to compare`
+                : stale.length === 0
+                  ? `every state count in the evidence section of ${docs.progressFile} matches ${resultsFile} (${[...heavyNums].join(", ")})`
+                  : `stale state counts in docs (absent from heavy results): ${stale.join(", ")}; heavy=${[...heavyNums].join(", ")}`,
           );
           const problems = [];
           const m = section.match(/\*\*(\d+) files \/ (\d+) tests pass\*\*/);
@@ -738,8 +915,10 @@ export async function runAudit({
           const ageDays = (Date.now() - gen) / 86_400_000;
           check(
             "docs/heavy-evidence-freshness",
-            ageDays <= maxAgeDays ? "PASS" : "FAIL",
-            `${resultsFile} generated ${res.generatedAt} (${ageDays.toFixed(1)}d ago, max ${maxAgeDays}d${ageDays > maxAgeDays ? " — STALE, re-run with --heavy" : ""})`,
+            ageDays >= 0 && ageDays <= maxAgeDays ? "PASS" : "FAIL",
+            ageDays < 0
+              ? `${resultsFile} generatedAt is in the future (${res.generatedAt}) — re-run with --heavy`
+              : `${resultsFile} generated ${res.generatedAt} (${ageDays.toFixed(1)}d ago, max ${maxAgeDays}d${ageDays > maxAgeDays ? " — STALE, re-run with --heavy" : ""})`,
           );
         }
       }
@@ -819,6 +998,10 @@ function applyDriftRule(rule, { read, exists, quoted, setEq }) {
       block,
       listMatch.index + listMatch[0].length - 1,
     );
+    if (/\.\.\./.test(trans) || /\[[^\]]*\]\s*:/.test(trans))
+      throw new Error(
+        `could not parse ${listName} in ${rule.codeFile}: spread/computed entries are not supported (list every state explicitly)`,
+      );
     const edges = new Map();
     for (const m of trans.matchAll(/(\w+): \[([^\]]*)\]/g))
       edges.set(m[1], new Set(quoted(m[2])));
@@ -835,6 +1018,15 @@ function applyDriftRule(rule, { read, exists, quoted, setEq }) {
       specEdges.set(m[1], prev);
     }
     const problems = [];
+    for (const m of spec.matchAll(
+      /src == "(\w+)"\s+and\s+dst(?:\.in\(Set\([^)]*\)\)| == "\w+")/g,
+    )) {
+      const rest = spec.slice(m.index + m[0].length).trimStart();
+      if (rest.startsWith("and "))
+        throw new Error(
+          `spec clause for src "${m[1]}" has unconsumed trailing conjunct ("${rest.slice(0, 40)}…") — the documented grammar is exactly src/dst clauses joined by or`,
+        );
+    }
     if (specEdges.size === 0)
       throw new Error(
         'could not parse isEdge clauses from spec (expected clauses like: src == "pending" and dst.in(Set("approved", "rejected")) or src == "rejected" and dst == "pending")',

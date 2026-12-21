@@ -141,33 +141,65 @@ try {
     "PASS    A15/simulate-determinism — full audit stdout identical across two seeded runs (incl. quint/simulate)",
   );
 
-  // 7. A20: a failing heavy command is a labelled FAIL with exit 1, never a
-  //    silent green. Copy the consumer (minus installed deps), break the
-  //    kernel heavy command, run the installed bin from the first consumer.
-  const consumer2 = path.join(tmp, "consumer2");
-  fs.cpSync(consumer, consumer2, {
-    recursive: true,
-    filter: (src) => !src.split(path.sep).includes("node_modules"),
-  });
-  const cfgPath = path.join(consumer2, "verify-conformance.config.mjs");
-  const cfgText = fs.readFileSync(cfgPath, "utf8");
-  if (!cfgText.includes("commands: {"))
-    throw new Error("demo config anchor missing: commands: {");
-  fs.writeFileSync(
-    cfgPath,
-    cfgText.replace("commands: {", 'commands: { kernel: "false",'),
-  );
-  const broken = run(bin, ["--heavy", "--no-simulate"], consumer2);
-  if (
-    broken.status !== 1 ||
-    !(broken.stdout ?? "").includes("FAIL    heavy/kernel")
-  )
-    throw new Error(
-      `heavy failure not labelled FAIL/exit1: exit=${broken.status} out=${broken.stdout}`,
+  // 7+. A20-A23: lying/failing heavy commands are labelled FAILs with
+  //    exit 1, never silent greens. Each case copies the consumer (minus
+  //    installed deps), swaps the single heavy command, and runs the
+  //    installed bin from the first consumer against the copy.
+  const heavyCases = [
+    {
+      axiom: "A20/heavy-failure-labelled",
+      key: "kernel",
+      cmd: "false",
+      expect: "heavy/kernel",
+    },
+    {
+      axiom: "A21/heavy-z3-count-labelled",
+      key: "z3",
+      cmd: "true",
+      expect: "heavy/z3",
+    },
+    {
+      axiom: "A22/heavy-quint-labelled",
+      key: "quint",
+      cmd: "true",
+      expect: "heavy/quint-tlc",
+    },
+    {
+      axiom: "A23/heavy-testonce-labelled",
+      key: "testOnce",
+      cmd: "true",
+      expect: "heavy/test-once",
+    },
+  ];
+  let caseNo = 2;
+  for (const hx of heavyCases) {
+    const dir = path.join(tmp, `consumer-${hx.key}`);
+    fs.cpSync(consumer, dir, {
+      recursive: true,
+      filter: (src) => !src.split(path.sep).includes("node_modules"),
+    });
+    const cfgPath = path.join(dir, "verify-conformance.config.mjs");
+    const cfgText = fs.readFileSync(cfgPath, "utf8");
+    if (!cfgText.includes('lemma: "true"'))
+      throw new Error("demo config anchor missing: lemma heavy command");
+    fs.writeFileSync(
+      cfgPath,
+      cfgText.replace('lemma: "true"', `${hx.key}: "${hx.cmd}"`),
     );
-  console.log(
-    "PASS    A20/heavy-failure-labelled — failing heavy command => FAIL heavy/kernel, exit 1",
-  );
+    const broken = run(bin, ["--heavy", "--no-simulate"], dir);
+    if (
+      broken.status !== 1 ||
+      !(broken.stdout ?? "").includes(`FAIL    ${hx.expect}`)
+    )
+      throw new Error(
+        `${hx.axiom} not labelled FAIL/exit1: exit=${broken.status} out=${broken.stdout}`,
+      );
+    console.log(
+      `PASS    ${hx.axiom} — heavy command ${hx.key}="${hx.cmd}" => FAIL ${hx.expect}, exit 1`,
+    );
+    caseNo++;
+  }
+  void caseNo;
 
   console.log(
     "DEMO OK: packed @fablab/verify-conformance runs standalone in a fresh project (audit + axioms)",

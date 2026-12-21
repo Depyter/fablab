@@ -341,6 +341,60 @@ export async function runSelfTest({
       );
     }
     {
+      // A24: WARN-only checks are PRESENT as WARN (never absent, never
+      // PASS) — coverage/internal-endpoints and docs/heavy-evidence.
+      const warnRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vc-warn-"));
+      dirs.push(warnRoot);
+      fs.mkdirSync(path.join(warnRoot, "convex"), { recursive: true });
+      fs.mkdirSync(path.join(warnRoot, "docs"), { recursive: true });
+      fs.writeFileSync(
+        path.join(warnRoot, "package.json"),
+        JSON.stringify({ name: "warn-presence", scripts: {} }),
+      );
+      fs.writeFileSync(
+        path.join(warnRoot, "convex/x.ts"),
+        "export const fooInternal = internalMutation({});\n",
+      );
+      fs.writeFileSync(
+        path.join(warnRoot, "docs/progress.md"),
+        "## Verification evidence\n- stuff\n",
+      );
+      const warnRes = await runAudit({
+        config: {
+          required: ["package.json"],
+          verifiedDir: null,
+          z3: null,
+          quint: null,
+          ci: null,
+          drift: [],
+          endpoints: {
+            dir: "convex",
+            corpusDirs: ["convex"],
+            allowlistFile: "nope.json",
+          },
+          docs: {
+            progressFile: "docs/progress.md",
+            evidenceHeading: "## Verification evidence",
+            resultsFile: "verification/results.json",
+          },
+          heavy: null,
+          selftest: null,
+        },
+        root: warnRoot,
+        simulate: false,
+        log: () => {},
+      });
+      const warnStatus = (id) =>
+        warnRes.checks.find((c) => c.id === id)?.status;
+      axiom(
+        "A24/warn-presence",
+        warnStatus("coverage/internal-endpoints") === "WARN" &&
+          warnStatus("docs/heavy-evidence") === "WARN" &&
+          warnRes.exitCode === 0,
+        "WARN-only checks emit WARN (present, exit-neutral) — never absent, never PASS",
+      );
+    }
+    {
       const mf = mkFixture();
       dirs.push(mf);
       const r = runTool(mf, { extraArgs: ["--json", "manifest.json"] });

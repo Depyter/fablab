@@ -152,6 +152,7 @@ export default {
       "drift/workflow-edges",
       "drift/seat-holding",
       "coverage/client-endpoints",
+      "coverage/allowlist-stale",
       "docs/stateful-fastcheck-claim",
       "docs/quint-state-counts",
       "docs/test-counts",
@@ -505,6 +506,252 @@ export default {
         ],
         expect: "coverage/client-endpoints",
       },
+      {
+        axiom: "A2x/ci-if-false-killed",
+        evidence:
+          "CI step for verify:z3 disabled with if: false (text still present)",
+        edits: [
+          {
+            file: ".github/workflows/verify.yml",
+            from: "run: bun run verify:z3",
+            to: "if: false\n        run: bun run verify:z3",
+          },
+        ],
+        expect: "ci/wiring",
+      },
+      {
+        axiom: "A2y/quint-echo-killed",
+        evidence:
+          "echo attack: every verify segment replaced by echo (spec names still present)",
+        edits: [
+          {
+            file: "package.json",
+            from: "bunx -p @informalsystems/quint@0.35.0 quint verify --backend tlc --main=",
+            to: "echo --main=",
+          },
+        ],
+        expect: "quint/package-wiring",
+      },
+      {
+        axiom: "A2z/doc-nums-deleted-killed",
+        evidence:
+          "all state counts stripped from the evidence section (vacuous PASS regression)",
+        edits: [
+          {
+            file: "docs/rebuild-progress.md",
+            from: "174,666 states",
+            to: "many states",
+          },
+          {
+            file: "docs/rebuild-progress.md",
+            from: "1,294,920 states",
+            to: "many states",
+          },
+          {
+            file: "docs/rebuild-progress.md",
+            from: "5,571 states",
+            to: "many states",
+          },
+          {
+            file: "docs/rebuild-progress.md",
+            from: "64,998 distinct states",
+            to: "many states",
+          },
+          {
+            file: "docs/rebuild-progress.md",
+            from: "15,072 distinct states",
+            to: "many states",
+          },
+          {
+            file: "docs/rebuild-progress.md",
+            from: "515,520 distinct states",
+            to: "many states",
+          },
+          {
+            file: "docs/rebuild-progress.md",
+            from: "6,525 distinct states",
+            to: "many states",
+          },
+        ],
+        expect: "docs/quint-state-counts",
+      },
+      {
+        axiom: "A2aa/freshness-future-killed",
+        evidence:
+          "results.json generatedAt in the future (year 3000), numbers correct",
+        writes: [
+          {
+            file: "verification/results.json",
+            json: {
+              generatedAt: "3000-01-01T00:00:00.000Z",
+              quintDistinct: {
+                "spec/phase1-protocol.qnt": 174666,
+                "spec/phase2-protocol.qnt": 1294920,
+                "spec/phase3-bookings.qnt": 5571,
+                "spec/phase4-protocol.qnt": 64998,
+                "spec/phase5-protocol.qnt": 15072,
+                "spec/phase6-protocol.qnt": 515520,
+                "spec/phase7-protocol.qnt": 6525,
+              },
+              kernel: { files: 13, tests: 113 },
+              testOnce: { files: 33, tests: 300 },
+            },
+          },
+        ],
+        expect: "docs/heavy-evidence-freshness",
+      },
+      {
+        axiom: "A2ab/spec-extra-conjunct-killed",
+        evidence:
+          "extra conjunct appended to a spec clause (grammar residue must FAIL)",
+        edits: [
+          {
+            file: "spec/phase3-bookings.qnt",
+            from: 'dst.in(Set("approved", "paid"))',
+            to: 'dst.in(Set("approved", "paid")) and dst != "paid"',
+          },
+        ],
+        expect: "drift/workflow-edges",
+      },
+      {
+        axiom: "A2ac/drift-spread-killed",
+        evidence:
+          "spread entry injected into the transitions object (must FAIL, not parse around)",
+        edits: [
+          {
+            file: "convex/bookings/lifecycle.ts",
+            from: "transitions: {",
+            to: "transitions: {\n    ...EXTRA_TRANSITIONS,",
+          },
+        ],
+        expect: "drift/workflow-edges",
+      },
+      {
+        axiom: "A2ad/package-json-broken-killed",
+        evidence:
+          "package.json made invalid JSON (must be labelled FAIL, not crash)",
+        edits: [
+          {
+            file: "package.json",
+            from: '"name": "fablab",',
+            to: '"name": "fablab,',
+          },
+        ],
+        expect: "integrity/package-json",
+      },
+      {
+        axiom: "A2ae/allowlist-json-broken-killed",
+        evidence:
+          "allowlist made invalid JSON (must be labelled FAIL, not crash)",
+        edits: [
+          {
+            file: "tools/verify-allowlist.json",
+            from: '"endpoints": {',
+            to: '"endpoints": {broken',
+          },
+        ],
+        expect: "coverage/allowlist-json",
+      },
+      {
+        axiom: "A2af/lemma-string-killed",
+        evidence:
+          "string smuggling: dead string containing a call shape after the rename",
+        edits: [
+          {
+            file: "shared/verified/basisPoints.ts",
+            from: "export function applyBasisPoints",
+            to: "export function applyBasisPointsRenamed",
+          },
+        ],
+        appends: [
+          {
+            file: "shared/pricingEngine.ts",
+            text: '\nexport const __deadCall = "applyBasisPointsRenamed(";\n',
+          },
+        ],
+        expect: "lemma/verified-linked",
+      },
+      {
+        axiom: "A2ag/z3-string-killed",
+        evidence:
+          "string smuggling: dead definition/test strings for a nonexistent symbol",
+        edits: [
+          {
+            file: "verify-conformance.config.mjs",
+            from: 'T1: ["applyBasisPoints", "quotePriceBook"]',
+            to: 'T1: ["applyBasisPoints", "noSuchSymbolXYZ"]',
+          },
+        ],
+        appends: [
+          {
+            file: "shared/pricingEngine.ts",
+            text: '\nexport const __deadDef = "function noSuchSymbolXYZ";\n',
+          },
+          {
+            file: "test/conformance.test.ts",
+            text: '\nexport const __deadRef = "noSuchSymbolXYZ";\n',
+          },
+        ],
+        expect: "z3/theorems-linked",
+      },
+      {
+        axiom: "A2ah/endpoint-string-killed",
+        evidence:
+          "string smuggling: exact endpoint ref only inside a dead string, allowlist entry removed",
+        edits: [
+          {
+            file: "tools/verify-allowlist.json",
+            from: '"api.auth.getCurrentUser":',
+            to: '"api.auth.getCurrentUserRemoved":',
+          },
+        ],
+        appends: [
+          {
+            file: "src/routeTree.gen.ts",
+            text: '\nexport const __deadRef = "api.auth.getCurrentUser";\n',
+          },
+        ],
+        expect: "coverage/client-endpoints",
+      },
+      {
+        axiom: "A2ai/stateful-string-killed",
+        evidence:
+          "string smuggling: dead string shaped like the fast-check import after removal",
+        edits: [
+          {
+            file: "test/conformance.test.ts",
+            from: 'from "fast-check"',
+            to: 'from "not-fast-check"',
+          },
+        ],
+        appends: [
+          {
+            file: "test/conformance.test.ts",
+            text: "\nexport const __deadImport = 'from \"fast-check\"';\n",
+          },
+        ],
+        expect: "docs/stateful-fastcheck-claim",
+      },
+      {
+        axiom: "A2aj/apostrophe-corpus-killed",
+        evidence:
+          "JSX apostrophe must not poison the stripper into keeping a trailing comment ref",
+        edits: [
+          {
+            file: "tools/verify-allowlist.json",
+            from: '"api.auth.getCurrentUser":',
+            to: '"api.auth.getCurrentUserRemoved":',
+          },
+        ],
+        writes: [
+          {
+            file: "src/evilApostrophe.tsx",
+            content:
+              "export const C = () => <p>Don't worry</p>;\n// api.auth.getCurrentUser\n",
+          },
+        ],
+        expect: "coverage/client-endpoints",
+      },
     ],
     deleteCase: {
       axiom: "A3/missing-artifact-fails",
@@ -516,7 +763,7 @@ export default {
         axiom: "A6/independent-oracles",
         file: "test/conformance.test.ts",
         contains: [
-          'readFileSync("spec/phase3-bookings.qnt"',
+          'readFileSync("spec/phase3-bookings.qnt", "utf8")',
           "Math.floor(amount * bp * 0.0001 + 0.5)",
         ],
         evidence:

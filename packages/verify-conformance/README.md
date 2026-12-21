@@ -77,7 +77,15 @@ npm install -D file:packages/verify-conformance
 
 Programmatic use: `import { runAudit, runSelfTest, loadConfig } from "@fablab/verify-conformance"`.
 
-## Config schema (all fields optional; defaults in `src/config.mjs`)
+## Config schema (all fields optional)
+
+Built-in defaults: `required: ["package.json"]`,
+`quint: { specsDir: "spec", script: "verify:quint", samples: 30, seed: 42, maxSteps: 30 }`,
+`ci: { file: ".github/workflows/verify.yml", expect: [] }` (your
+`quint.script` is always also expected in CI), everything else off/absent
+until configured. `quint` and `ci` sections merge over these defaults;
+other sections replace wholesale. Unknown keys — top-level or nested —
+are a hard error (exit 2), never silently ignored.
 
 ```js
 export default {
@@ -186,8 +194,11 @@ with "could not parse …", it does not silently PASS.
 `transitions` rule — code side must contain, in order: the `codeStart`
 marker, a `transitions: { ... }` object (brace-matched; key at
 `codeList`), then optionally the `codeEnd` marker. Keys are unquoted
-identifiers with array values; terminal states may use `[]` or be omitted
-from the spec side:
+identifiers with array values (any enclosing expression works — a
+`buildWorkflow({...})` wrapper is irrelevant, only the markers and the
+`transitions: {...}` object matter); terminal states may use `[]` in code
+and be omitted from spec clauses, or listed with empty targets on either
+side:
 
 ```ts
 export const PARCEL_WORKFLOW = buildWorkflow({

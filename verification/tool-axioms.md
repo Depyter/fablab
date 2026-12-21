@@ -14,8 +14,8 @@ These axioms state what the tool must guarantee; `--self-test`
 consumer's own files, applies killing mutants, and checks each axiom in
 CI. Labels are honest per `docs/rules.md §5`: every axiom below is
 **deterministically checked** (fixture mutation or in-process unit probe),
-none is sampled. FabLab currently emits **38 axioms**; a minimal consumer
-emits 13 (only the generic engine + its configured mutants) plus A14/A15/A20
+none is sampled. FabLab currently emits **52 axioms**; a minimal consumer
+emits 14 (only the generic engine + its configured mutants) plus A14/A15/A20
 in its demo. An axiom whose section is unconfigured in a consumer (e.g.
 A5 without Z3) is _absent_, never PASS — see A13.
 
@@ -37,6 +37,7 @@ A5 without Z3) is _absent_, never PASS — see A13.
 | **A13 Skip honesty**            | With z3/lemma/endpoints/docs sections removed from config, those checks are **absent** from the report — never emitted as PASS.                                                                                                                                                            | in-process stripped-config run                        | n/a                                            |
 | **A18 Empty inventories fail**  | Configured-but-empty inventories (0 verified fns, 0 Z3 theorems, 0 specs, 0 endpoints) FAIL — never vacuous PASS.                                                                                                                                                                          | in-process run on an empty-inventory fixture          |
 | **A19 CLI args contract**       | `--help` exits 0 with Usage; `--version` prints semver; unknown flags, non-integer `--simulate-samples`, and valueless value-flags exit 2 before any audit.                                                                                                                                | in-process `main()` probes                            |
+| **A24 WARN-only presence**      | WARN-only checks (`coverage/internal-endpoints`, `docs/heavy-evidence`) emit WARN — present and exit-neutral, never absent, never PASS.                                                                                                                                                    | in-process run on a minimal fixture                   |
 
 ## Per-check killing mutants (A2*, configured per consumer)
 
@@ -69,15 +70,31 @@ exit 1. FabLab's set (`verify-conformance.config.mjs → selftest.mutations`):
 | A2t       | `lemma/verified-linked`               | one `ensures` line removed from `.dfy` only (count desync)                                                 |
 | A2u       | `z3/theorems-linked` (test-link path) | mapped symbol removed from all tests (definition intact)                                                   |
 | A2w       | `coverage/client-endpoints`           | suffix attack: only `api.auth.getCurrentUserXYZ` string exists, allowlist key removed (word-boundary refs) |
+| A2x       | `ci/wiring`                           | CI step disabled with `if: false` (text still present)                                                     |
+| A2y       | `quint/package-wiring`                | every verify segment replaced by `echo` (spec names still present)                                         |
+| A2z       | `docs/quint-state-counts`             | all state counts stripped from the evidence section                                                        |
+| A2aa      | `docs/heavy-evidence-freshness`       | `generatedAt` in the future (year 3000)                                                                    |
+| A2ab      | `drift/workflow-edges`                | extra conjunct appended to a spec clause (residue must FAIL)                                               |
+| A2ac      | `drift/workflow-edges`                | spread entry injected into the transitions object                                                          |
+| A2ad      | `integrity/package-json`              | `package.json` made invalid JSON (labelled FAIL, not crash)                                                |
+| A2ae      | `coverage/allowlist-json`             | allowlist made invalid JSON (labelled FAIL, not crash)                                                     |
+| A2af      | `lemma/verified-linked`               | dead string containing a call shape after the rename (string smuggling)                                    |
+| A2ag      | `z3/theorems-linked`                  | dead definition/test strings for a nonexistent symbol                                                      |
+| A2ah      | `coverage/client-endpoints`           | exact endpoint ref only inside a dead string                                                               |
+| A2ai      | `docs/stateful-fastcheck-claim`       | dead string shaped like the fast-check import                                                              |
+| A2aj      | `coverage/client-endpoints`           | JSX apostrophe must not poison the stripper into keeping a trailing comment ref                            |
 | A2 (demo) | `ci/wiring`                           | minimal-consumer mutant: remove `verify:quint` from CI                                                     |
 
 ## Packaging-demo axioms (run in the consumer project by `scripts/demo.mjs`)
 
-| Axiom                          | Statement                                                                                                                                                                                    | Probe                                                            |
-| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| **A14 Heavy BLOCKED contract** | A heavy lemma run that is BLOCKED (no `dafny`) or PASS records the verbatim result in `results.json` and preserves exit 0 — BLOCKED never masquerades as PASS and never flips the exit code. | installed CLI `--heavy` (lemma-only) in fresh consumer           |
-| **A15 Simulation determinism** | Two seeded simulation runs on the same tree produce identical `quint/simulate` verdicts.                                                                                                     | cleanup-normalised line comparison across two installed-CLI runs |
-| **A20 Heavy failure labelled** | A failing heavy command (exit≠0) is a labelled FAIL (`heavy/kernel`) with exit 1 — never silent green.                                                                                       | demo consumer copy with `kernel: "false"`                        |
+| Axiom                            | Statement                                                                                                                                                                                    | Probe                                                            |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| **A14 Heavy BLOCKED contract**   | A heavy lemma run that is BLOCKED (no `dafny`) or PASS records the verbatim result in `results.json` and preserves exit 0 — BLOCKED never masquerades as PASS and never flips the exit code. | installed CLI `--heavy` (lemma-only) in fresh consumer           |
+| **A15 Simulation determinism**   | Two seeded simulation runs on the same tree produce identical `quint/simulate` verdicts.                                                                                                     | cleanup-normalised line comparison across two installed-CLI runs |
+| **A20 Heavy failure labelled**   | A failing heavy command (exit≠0) is a labelled FAIL (`heavy/kernel`) with exit 1 — never silent green.                                                                                       | demo consumer copy with `kernel: "false"`                        |
+| **A21 Heavy z3 count labelled**  | A heavy z3 command whose PASS count ≠ theorem count FAILs.                                                                                                                                   | demo consumer with `z3: "true"`                                  |
+| **A22 Heavy quint labelled**     | A heavy quint command producing no TLC finals FAILs.                                                                                                                                         | demo consumer with `quint: "true"`                               |
+| **A23 Heavy test-once labelled** | A heavy test command with unparseable counts FAILs.                                                                                                                                          | demo consumer with `testOnce: "true"`                            |
 
 ## Trust assumptions for the tool (explicit, per `docs/rules.md §5.4`)
 

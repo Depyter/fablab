@@ -76,6 +76,53 @@ export async function loadConfig(cwd = process.cwd(), explicitPath = null) {
     throw new Error(
       `unknown config key(s): ${unknown.join(", ")} (known: ${[...KNOWN_KEYS].join(", ")}) — a typo here would silently disable checks`,
     );
+  // Nested sections validate too: a typo'd nested key (e.g. z3.theorem:
+  // instead of theorems:) must fail loudly, not silently disable checks.
+  const NESTED = {
+    z3: ["file", "theorems", "symbolRoots", "testRoots"],
+    quint: ["specsDir", "script", "samples", "seed", "maxSteps"],
+    ci: ["file", "expect"],
+    endpoints: ["dir", "corpusDirs", "excludePrefixes", "allowlistFile"],
+    docs: [
+      "files",
+      "statefulClaim",
+      "progressFile",
+      "evidenceHeading",
+      "resultsFile",
+      "maxResultsAgeDays",
+      "heavy",
+    ],
+    heavy: ["commands", "parsers", "resultsFile"],
+    selftest: [
+      "entry",
+      "fixtureFiles",
+      "copyTrees",
+      "cleanChecks",
+      "tautologyCheck",
+      "mutations",
+      "deleteCase",
+      "probes",
+    ],
+  };
+  for (const [section, keys] of Object.entries(NESTED)) {
+    const val = user?.[section];
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      const bad = Object.keys(val).filter((k) => !keys.includes(k));
+      if (bad.length)
+        throw new Error(
+          `unknown config key(s) in ${section}: ${bad.join(", ")} (known: ${keys.join(", ")})`,
+        );
+    }
+  }
+  if (user?.docs?.statefulClaim) {
+    const bad = Object.keys(user.docs.statefulClaim).filter(
+      (k) => !["claimRegex", "corpusDir", "probe"].includes(k),
+    );
+    if (bad.length)
+      throw new Error(
+        `unknown config key(s) in docs.statefulClaim: ${bad.join(", ")} (known: claimRegex, corpusDir, probe)`,
+      );
+  }
   const config = { ...structuredClone(DEFAULT_CONFIG), ...user };
   for (const k of ["quint", "ci"]) {
     if (user?.[k]) config[k] = { ...DEFAULT_CONFIG[k], ...user[k] };
