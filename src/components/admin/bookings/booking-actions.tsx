@@ -366,7 +366,7 @@ export function BookingActions({
       </CardHeader>
       <CardContent>
         {actions.length > 0 ? (
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-nowrap gap-2 overflow-x-auto pb-1">
             {actions.map((action) => {
               const blocked =
                 action.to === "approved" && approveBlockedReason !== null;
@@ -490,7 +490,7 @@ export function BookingActions({
         ) : null}
 
         {showRecordPayment || showMarkPaid ? (
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-nowrap gap-2 overflow-x-auto pb-1">
             {showRecordPayment ? (
               <RecordPaymentDialog
                 bookingId={bookingId}

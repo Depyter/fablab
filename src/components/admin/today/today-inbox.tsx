@@ -37,7 +37,6 @@ import {
   Sheet,
   SheetContent,
   SheetDescription,
-  SheetFooter,
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
@@ -577,7 +576,7 @@ export function TodayInbox() {
   return (
     <div className="grid gap-6">
       {header}
-      <div className="grid items-start gap-4 sm:gap-5 lg:grid-cols-[minmax(0,1fr)_340px]">
+      <div className="grid items-start gap-4 sm:gap-5 lg:grid-cols-[minmax(0,1fr)_360px] xl:grid-cols-[minmax(0,1fr)_420px]">
         {waitingCount === 0 ? (
           <section aria-labelledby="queue-heading" className="min-w-0">
             <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
@@ -734,32 +733,29 @@ export function TodayInbox() {
             if (!open) setPeekBookingId(null);
           }}
         >
-          <SheetContent
-            side="right"
-            className="flex w-full flex-col sm:max-w-2xl lg:max-w-3xl"
-          >
+          <SheetContent side="right" wide className="flex flex-col">
             <SheetHeader>
-              <SheetTitle>Booking preview</SheetTitle>
-              <SheetDescription>
+              <SheetTitle className="sr-only">Booking preview</SheetTitle>
+              <SheetDescription className="sr-only">
                 Review and act on this booking without leaving Today.
               </SheetDescription>
+              <div className="flex">
+                <Button asChild>
+                  <Link
+                    to="/admin/bookings/$bookingId"
+                    params={{ bookingId: peekBookingId }}
+                  >
+                    Open full page
+                    <ExternalLink aria-hidden="true" />
+                  </Link>
+                </Button>
+              </div>
             </SheetHeader>
             <ScrollArea className="min-h-0 flex-1">
-              <div className="p-4 sm:p-6">
+              <div className="px-4 pb-4 sm:px-6 sm:pb-6">
                 <BookingDetail bookingId={peekBookingId} inPeek />
               </div>
             </ScrollArea>
-            <SheetFooter>
-              <Button asChild>
-                <Link
-                  to="/admin/bookings/$bookingId"
-                  params={{ bookingId: peekBookingId }}
-                >
-                  Open full page
-                  <ExternalLink aria-hidden="true" />
-                </Link>
-              </Button>
-            </SheetFooter>
           </SheetContent>
         </Sheet>
       ) : null}
