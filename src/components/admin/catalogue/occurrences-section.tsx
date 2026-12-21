@@ -18,7 +18,6 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -447,8 +446,11 @@ export function OccurrencesSection() {
           );
           const first = occurrences[0];
           return (
-            <Card key={eventTypeId}>
-              <CardHeader>
+            <div
+              key={eventTypeId}
+              className="overflow-hidden rounded-[1.25rem] border border-border bg-card"
+            >
+              <div className="border-b border-border px-4 pt-4 pb-3.5 sm:px-5">
                 <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight">
                   <span
                     aria-hidden
@@ -457,36 +459,34 @@ export function OccurrencesSection() {
                   />
                   {first?.eventTypeName ?? "Unknown event"}
                 </h2>
-              </CardHeader>
-              <CardContent>
-                <ul className="divide-y divide-border">
-                  {occurrences.map((occurrence) => (
-                    <li
-                      key={occurrence._id}
-                      className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3.5 sm:px-5"
-                    >
-                      <span className="text-xs text-muted-foreground tabular-nums">
-                        {formatOccurrenceWhen(occurrence)}
-                      </span>
-                      <span className="text-sm tabular-nums">
-                        {occurrence.registeredCount} / {occurrence.capacity}{" "}
-                        registered
-                      </span>
-                      {occurrence.remainingCapacity <= 0 ? (
-                        <Badge variant="destructive">Full</Badge>
-                      ) : (
-                        <Badge variant="secondary">
-                          {occurrence.remainingCapacity} left
-                        </Badge>
-                      )}
-                      <span className="ml-auto">
-                        <CancelOccurrenceButton occurrence={occurrence} />
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </CardContent>
-            </Card>
+              </div>
+              <ul className="divide-y divide-border">
+                {occurrences.map((occurrence) => (
+                  <li
+                    key={occurrence._id}
+                    className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 sm:px-5"
+                  >
+                    <span className="text-xs text-muted-foreground tabular-nums">
+                      {formatOccurrenceWhen(occurrence)}
+                    </span>
+                    <span className="text-sm tabular-nums">
+                      {occurrence.registeredCount} / {occurrence.capacity}{" "}
+                      registered
+                    </span>
+                    {occurrence.remainingCapacity <= 0 ? (
+                      <Badge variant="destructive">Full</Badge>
+                    ) : (
+                      <Badge variant="secondary">
+                        {occurrence.remainingCapacity} left
+                      </Badge>
+                    )}
+                    <span className="ml-auto">
+                      <CancelOccurrenceButton occurrence={occurrence} />
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
           );
         })
       )}

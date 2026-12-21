@@ -18,7 +18,6 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { errorMessage, formatPeso, milliToUnits } from "./format";
 import {
@@ -216,11 +215,9 @@ export function InventorySection() {
           </Button>
         </div>
         {resourcesQuery.isPending ? (
-          <Card>
-            <CardContent>
-              <ListSkeleton />
-            </CardContent>
-          </Card>
+          <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
+            <ListSkeleton />
+          </div>
         ) : resourcesQuery.error ? (
           <ErrorState
             message={errorMessage(resourcesQuery.error)}
@@ -232,40 +229,38 @@ export function InventorySection() {
             description="Add a machine or room that members can book."
           />
         ) : (
-          <Card>
-            <CardHeader>
+          <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
+            <div className="border-b border-border px-4 pt-4 pb-3.5 sm:px-5">
               <h2 className="text-base font-semibold tracking-tight">
                 Resources
               </h2>
-            </CardHeader>
-            <CardContent>
-              <ul className="divide-y divide-border">
-                {(resourcesQuery.data ?? []).map((resource) => {
-                  const row = resource as ResourceRow;
-                  return (
-                    <li
-                      key={row._id}
-                      className="flex items-start gap-2 px-4 py-3.5 sm:px-5"
-                    >
-                      <div className="grid min-w-0 flex-1 gap-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-medium">{row.name}</span>
-                          {resourceStatusBadge(row.status)}
-                        </div>
-                        <p className="text-xs break-words text-muted-foreground">
-                          {row.category} · {row.type} · qty {row.quantityTotal}
-                        </p>
-                        <p className="line-clamp-1 text-sm text-muted-foreground">
-                          {row.description}
-                        </p>
+            </div>
+            <ul className="divide-y divide-border">
+              {(resourcesQuery.data ?? []).map((resource) => {
+                const row = resource as ResourceRow;
+                return (
+                  <li
+                    key={row._id}
+                    className="flex items-start gap-2 px-4 py-3 sm:px-5"
+                  >
+                    <div className="grid min-w-0 flex-1 gap-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium">{row.name}</span>
+                        {resourceStatusBadge(row.status)}
                       </div>
-                      <DeleteResourceButton resource={row} />
-                    </li>
-                  );
-                })}
-              </ul>
-            </CardContent>
-          </Card>
+                      <p className="text-xs break-words text-muted-foreground">
+                        {row.category} · {row.type} · qty {row.quantityTotal}
+                      </p>
+                      <p className="line-clamp-1 text-sm text-muted-foreground">
+                        {row.description}
+                      </p>
+                    </div>
+                    <DeleteResourceButton resource={row} />
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
         )}
       </div>
 
@@ -281,11 +276,9 @@ export function InventorySection() {
           </Button>
         </div>
         {materialsQuery.isPending ? (
-          <Card>
-            <CardContent>
-              <ListSkeleton />
-            </CardContent>
-          </Card>
+          <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
+            <ListSkeleton />
+          </div>
         ) : materialsQuery.error ? (
           <ErrorState
             message={errorMessage(materialsQuery.error)}
@@ -297,60 +290,58 @@ export function InventorySection() {
             description="Track sheet goods, filaments, and other consumables here."
           />
         ) : (
-          <Card>
-            <CardHeader>
+          <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
+            <div className="border-b border-border px-4 pt-4 pb-3.5 sm:px-5">
               <h2 className="text-base font-semibold tracking-tight">
                 Materials
               </h2>
-            </CardHeader>
-            <CardContent>
-              <ul className="divide-y divide-border">
-                {(materialsQuery.data ?? []).map((material) => {
-                  const row = material as MaterialRow;
-                  return (
-                    <li
-                      key={row._id}
-                      className="flex items-start gap-2 px-4 py-3.5 sm:px-5"
-                    >
-                      <div className="grid min-w-0 flex-1 gap-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-medium">{row.name}</span>
-                          {materialStatusBadge(row.status)}
-                        </div>
-                        <p className="text-xs break-words text-muted-foreground">
-                          {row.category} ·{" "}
-                          {row.currentStockMilli !== undefined
-                            ? `${milliToUnits(row.currentStockMilli)} ${row.unit}`
-                            : `per ${row.unit}`}{" "}
-                          · {formatPeso(row.unitPriceCents)}/{row.unit}
-                          {row.costPerUnitCents != null
-                            ? ` · cost ${formatPeso(row.costPerUnitCents)}`
-                            : ""}
-                        </p>
+            </div>
+            <ul className="divide-y divide-border">
+              {(materialsQuery.data ?? []).map((material) => {
+                const row = material as MaterialRow;
+                return (
+                  <li
+                    key={row._id}
+                    className="flex items-start gap-2 px-4 py-3 sm:px-5"
+                  >
+                    <div className="grid min-w-0 flex-1 gap-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium">{row.name}</span>
+                        {materialStatusBadge(row.status)}
                       </div>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={row.currentStockMilli === undefined}
-                        onClick={() =>
-                          row.currentStockMilli !== undefined &&
-                          setAdjusting({
-                            _id: row._id,
-                            name: row.name,
-                            unit: row.unit,
-                            currentStockMilli: row.currentStockMilli,
-                          })
-                        }
-                      >
-                        Adjust stock
-                      </Button>
-                      <DeleteMaterialButton material={row} />
-                    </li>
-                  );
-                })}
-              </ul>
-            </CardContent>
-          </Card>
+                      <p className="text-xs break-words text-muted-foreground">
+                        {row.category} ·{" "}
+                        {row.currentStockMilli !== undefined
+                          ? `${milliToUnits(row.currentStockMilli)} ${row.unit}`
+                          : `per ${row.unit}`}{" "}
+                        · {formatPeso(row.unitPriceCents)}/{row.unit}
+                        {row.costPerUnitCents != null
+                          ? ` · cost ${formatPeso(row.costPerUnitCents)}`
+                          : ""}
+                      </p>
+                    </div>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={row.currentStockMilli === undefined}
+                      onClick={() =>
+                        row.currentStockMilli !== undefined &&
+                        setAdjusting({
+                          _id: row._id,
+                          name: row.name,
+                          unit: row.unit,
+                          currentStockMilli: row.currentStockMilli,
+                        })
+                      }
+                    >
+                      Adjust stock
+                    </Button>
+                    <DeleteMaterialButton material={row} />
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
         )}
       </div>
 

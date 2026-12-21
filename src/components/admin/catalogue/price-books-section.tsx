@@ -276,56 +276,54 @@ export function PriceBooksSection() {
 
   return (
     <div className="grid gap-4">
-      <Card>
-        <CardHeader>
+      <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
+        <div className="border-b border-border px-4 pt-4 pb-3.5 sm:px-5">
           <h2 className="text-base font-semibold tracking-tight">
             Price books
           </h2>
-        </CardHeader>
-        <CardContent>
-          <ul className="divide-y divide-border">
-            {books.map((book) => (
-              <li key={book._id} className="grid gap-2 px-4 py-3.5 sm:px-5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium">{book.name}</span>
-                  {book.status === "active" ? (
-                    <Badge variant="outline">Active</Badge>
-                  ) : (
-                    <Badge variant="secondary">Archived</Badge>
-                  )}
-                  <span className="text-xs text-muted-foreground tabular-nums">
-                    {book.currency} · v{book.version} · {book.items.length} item
-                    {book.items.length === 1 ? "" : "s"}
-                  </span>
-                </div>
-                {book.items.length > 0 ? (
-                  <ul className="grid gap-1">
-                    {book.items.map((item) => (
-                      <li
-                        key={item._id}
-                        className="flex flex-wrap items-baseline gap-x-2 text-xs text-muted-foreground"
-                      >
-                        <span className="font-mono break-all text-foreground">
-                          {item.itemId}
-                        </span>
-                        {item.variantName ? (
-                          <span>{item.variantName}</span>
-                        ) : null}
-                        <Badge variant="outline">{item.kind}</Badge>
-                        <span>{itemPriceLabel(item, book.currency)}</span>
-                      </li>
-                    ))}
-                  </ul>
+        </div>
+        <ul className="divide-y divide-border">
+          {books.map((book) => (
+            <li key={book._id} className="grid gap-2 px-4 py-3 sm:px-5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">{book.name}</span>
+                {book.status === "active" ? (
+                  <Badge variant="outline">Active</Badge>
                 ) : (
-                  <p className="text-sm text-muted-foreground">
-                    No price items yet.
-                  </p>
+                  <Badge variant="secondary">Archived</Badge>
                 )}
-              </li>
-            ))}
-          </ul>
-        </CardContent>
-      </Card>
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  {book.currency} · v{book.version} · {book.items.length} item
+                  {book.items.length === 1 ? "" : "s"}
+                </span>
+              </div>
+              {book.items.length > 0 ? (
+                <ul className="grid gap-1">
+                  {book.items.map((item) => (
+                    <li
+                      key={item._id}
+                      className="flex flex-wrap items-baseline gap-x-2 text-xs text-muted-foreground"
+                    >
+                      <span className="font-mono break-all text-foreground">
+                        {item.itemId}
+                      </span>
+                      {item.variantName ? (
+                        <span>{item.variantName}</span>
+                      ) : null}
+                      <Badge variant="outline">{item.kind}</Badge>
+                      <span>{itemPriceLabel(item, book.currency)}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  No price items yet.
+                </p>
+              )}
+            </li>
+          ))}
+        </ul>
+      </div>
       <QuoteTester books={books} />
     </div>
   );

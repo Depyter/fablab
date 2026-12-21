@@ -14,7 +14,7 @@ export function AdminCataloguePage() {
       />
 
       <Tabs defaultValue="services">
-        <div className="max-w-full overflow-x-auto">
+        <div className="max-w-full overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           <TabsList>
             <TabsTrigger value="services">Services</TabsTrigger>
             <TabsTrigger value="workshops">Workshops</TabsTrigger>

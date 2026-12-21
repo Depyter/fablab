@@ -18,7 +18,7 @@ export function SettingsPage() {
       />
 
       <Tabs defaultValue="organization">
-        <div className="max-w-full overflow-x-auto">
+        <div className="max-w-full overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           <TabsList>
             <TabsTrigger value="organization">Organization</TabsTrigger>
             <TabsTrigger value="notifications">Notifications</TabsTrigger>
