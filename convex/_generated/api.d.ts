@@ -8,6 +8,7 @@
  * @module
  */
 
+import type * as admin_dummyToday from "../admin/dummyToday.js";
 import type * as admin_inbox from "../admin/inbox.js";
 import type * as auth from "../auth.js";
 import type * as bookings_availability from "../bookings/availability.js";
@@ -69,6 +70,7 @@ import type {
 } from "convex/server";
 
 declare const fullApi: ApiFromModules<{
+  "admin/dummyToday": typeof admin_dummyToday;
   "admin/inbox": typeof admin_inbox;
   auth: typeof auth;
   "bookings/availability": typeof bookings_availability;
