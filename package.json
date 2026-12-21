@@ -46,7 +46,7 @@
     "@tanstack/react-router": "^1.171.0",
     "@tanstack/react-router-ssr-query": "^1.167.3",
     "@tanstack/react-start": "^1.170.1",
-    "@tanstack/react-table": "^9.3.1",
+    "@tanstack/react-table": "^9.3.3",
     "@types/three": "^0.187.0",
     "@unpic/react": "^1.0.2",
     "@vitejs/plugin-react": "^6.3.1",
@@ -74,12 +74,11 @@
     "three-stdlib": "^2.36.1",
     "tw-animate-css": "^1.5.0",
     "vite": "^8.4.4",
-    "vitest": "^5.1.2",
-    "xlsx": "^0.18.5"
+    "vitest": "^5.1.2"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",
-    "@cloudflare/vite-plugin": "^2.0.0",
+    "@cloudflare/vite-plugin": "^2.2.0",
     "@convex-dev/eslint-plugin": "^6.0.1",
     "@edge-runtime/vm": "^5.0.0",
     "@rolldown/plugin-babel": "^0.3.2",
@@ -100,5 +99,19 @@
     "tailwindcss": "^4.3.5",
     "typescript": "^6.0.3",
     "z3-solver": "^5.5.0"
+  },
+  "overrides": {
+    "@babel/core": "^7.29.7",
+    "baseline-browser-mapping": "^2.11.0",
+    "browserslist": "^4.28.7",
+    "cross-spawn": "^7.1.1",
+    "dompurify": "^3.5.0",
+    "fflate": "^0.8.3",
+    "js-yaml": "^4.3.2",
+    "minimatch": "^11.0.19",
+    "postcss-selector-parser": "^7.2.1",
+    "semver": "^7.8.6",
+    "svix": "1.92.2",
+    "zod": "^4.6.6"
   }
 }
