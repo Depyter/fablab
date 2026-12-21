@@ -49,8 +49,8 @@ function FilterChip({
       className={cn(
         "inline-flex h-11 items-center rounded-full border px-3.5 text-[13px] leading-none font-medium whitespace-nowrap transition-colors sm:h-8 sm:px-3",
         active
-          ? "border-foreground bg-foreground text-background hover:border-[#262338] hover:bg-[#262338]"
-          : "border-border-control bg-card text-foreground hover:border-[#6c6883] hover:bg-[#f6f4fa]",
+          ? "border-foreground bg-foreground text-background hover:border-foreground hover:bg-foreground"
+          : "border-input bg-card text-foreground hover:border-foreground/40 hover:bg-muted",
       )}
     >
       {label}

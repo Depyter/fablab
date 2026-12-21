@@ -66,7 +66,7 @@ const ROLE_OPTIONS: Array<{ value: MemberRole; label: string }> = [
 function RolePill({ role }: { role: MemberRole }) {
   const variant =
     role === "owner"
-      ? "inverse"
+      ? "default"
       : role === "admin"
         ? "default"
         : role === "staff"
@@ -78,7 +78,12 @@ function RolePill({ role }: { role: MemberRole }) {
 
 function StatusPill({ status }: { status: Member["status"] }) {
   return status === "active" ? (
-    <Badge variant="success">Active</Badge>
+    <Badge
+      variant="outline"
+      className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
+    >
+      Active
+    </Badge>
   ) : (
     <Badge variant="destructive">Suspended</Badge>
   );
@@ -449,7 +454,7 @@ export function MembersTable() {
             <AlertDialogAction
               className={
                 suspendTarget?.status === "active"
-                  ? "border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
+                  ? "border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
                   : undefined
               }
               disabled={busyId !== null || suspendTarget === null}
@@ -483,7 +488,7 @@ export function MembersTable() {
               Cancel
             </AlertDialogCancel>
             <AlertDialogAction
-              className="border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
+              className="border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
               disabled={busyId !== null || removeTarget === null}
               onClick={() => {
                 if (removeTarget) void handleRemove(removeTarget);

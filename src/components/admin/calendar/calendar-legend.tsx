@@ -66,7 +66,10 @@ export function CalendarLegend({
                           {service.name}
                         </span>
                         <span className="flex shrink-0 items-center gap-1">
-                          <Badge variant={color.badgeVariant}>
+                          <Badge
+                            variant={color.badgeVariant}
+                            className={color.badgeClassName}
+                          >
                             {color.label}
                           </Badge>
                           {service.status === "Unavailable" ? (

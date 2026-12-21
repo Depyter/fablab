@@ -283,12 +283,17 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
                     <Badge variant="secondary">{event.attempts} attempts</Badge>
                   ) : null}
                   {event.consumedAt === 0 && event.attempts >= 5 ? (
-                    <Badge variant="inverse">Dead-lettered</Badge>
+                    <Badge variant="default">Dead-lettered</Badge>
                   ) : event.consumedAt === 0 ? (
-                    <Badge variant="warning">Waiting to run</Badge>
+                    <Badge
+                      variant="outline"
+                      className="border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
+                    >
+                      Waiting to run
+                    </Badge>
                   ) : null}
                   {event.lastError ? (
-                    <span className="w-full text-sm break-words text-danger-fg">
+                    <span className="w-full text-sm break-words text-destructive">
                       {event.lastError}
                     </span>
                   ) : null}

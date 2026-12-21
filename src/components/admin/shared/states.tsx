@@ -38,7 +38,7 @@ export function EmptyState({
         className={cn(
           "flex size-11 items-center justify-center rounded-full",
           tone === "success"
-            ? "bg-teal-bg text-teal-fg"
+            ? "bg-primary/10 text-primary"
             : "bg-muted text-muted-foreground",
         )}
       >
@@ -92,15 +92,15 @@ export function ErrorState({
     <div
       role="alert"
       className={cn(
-        "grid gap-2 rounded-2xl border border-danger-fg/25 bg-danger-bg px-5 py-4 text-sm",
+        "grid gap-2 rounded-2xl border border-destructive/20 bg-destructive/10 px-5 py-4 text-sm",
         className,
       )}
     >
-      <p className="flex items-center gap-2 font-semibold text-danger-fg">
+      <p className="flex items-center gap-2 font-semibold text-destructive">
         <AlertTriangle aria-hidden="true" className="size-4" />
         {title ?? "Something went wrong"}
       </p>
-      <p className="text-danger-fg">{message}</p>
+      <p className="text-destructive">{message}</p>
       {onRetry ? (
         <div>
           <Button

@@ -293,7 +293,12 @@ export function PriceBooksSection() {
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium">{book.name}</span>
                   {book.status === "active" ? (
-                    <Badge variant="success">Active</Badge>
+                    <Badge
+                      variant="outline"
+                      className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
+                    >
+                      Active
+                    </Badge>
                   ) : (
                     <Badge variant="secondary">Archived</Badge>
                   )}

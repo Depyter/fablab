@@ -80,7 +80,10 @@ function DayItemRow({
             />
             <span className="truncate">{item.projectAlias}</span>
           </span>
-          <Badge variant={accent.badgeVariant} className="shrink-0">
+          <Badge
+            variant={accent.badgeVariant}
+            className={`shrink-0 ${accent.badgeClassName}`}
+          >
             Workshop slot
           </Badge>
         </div>
@@ -106,7 +109,9 @@ function DayItemRow({
           <span className="truncate">{item.projectAlias}</span>
         </span>
         <span className="flex shrink-0 flex-wrap items-center justify-end gap-1">
-          <Badge variant={color.badgeVariant}>{color.label}</Badge>
+          <Badge variant={color.badgeVariant} className={color.badgeClassName}>
+            {color.label}
+          </Badge>
           <Badge variant="secondary">{statusLabel(item.projectStatus)}</Badge>
         </span>
       </div>

@@ -1,17 +1,19 @@
-// Type color-coding for bookings and workshops (Figma FabLab tokens).
+// Type color-coding for bookings and workshops.
 // Fabrication, workshops, and resource bookings stay visually distinct at a
 // glance; individual workshop/event types rotate through the content palette.
 //
-// Palette source: docs/shadcn.md token table (Figma page 06) — content/*
-// colors are accents for data-bearing elements (badges/avatars/tiles), while
-// chrome stays neutral navy/off-white and brand magenta stays reserved for
-// primary actions.
+// Badges use the stock shadcn Badge with variant="outline" (or "default" for
+// the inverse/magenta accents) plus a Tailwind color className
+// (`badgeClassName`) so the meaning survives on the default component:
+// Fabrication = sky, Workshop = amber, Resource booking = violet.
+// `hex`/`textHex` are retained for calendar dots/squares rendered inline.
 
 export type BookingTypeColor = {
   label: string;
   hex: string;
   textHex: string;
-  badgeVariant: "info" | "warning" | "lilac";
+  badgeVariant: "outline";
+  badgeClassName: string;
 };
 
 /** Canonical color per booking/project type. */
@@ -20,19 +22,25 @@ export const BOOKING_TYPE_COLORS: Record<string, BookingTypeColor> = {
     label: "Fabrication",
     hex: "#7AD8FF",
     textHex: "#302D43",
-    badgeVariant: "info",
+    badgeVariant: "outline",
+    badgeClassName:
+      "border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300",
   },
   workshop: {
     label: "Workshop",
     hex: "#EBAA57",
     textHex: "#302D43",
-    badgeVariant: "warning",
+    badgeVariant: "outline",
+    badgeClassName:
+      "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300",
   },
   resource_booking: {
     label: "Resource booking",
     hex: "#B9A7FF",
     textHex: "#302D43",
-    badgeVariant: "lilac",
+    badgeVariant: "outline",
+    badgeClassName:
+      "border-violet-200 bg-violet-50 text-violet-800 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300",
   },
 };
 
@@ -63,20 +71,49 @@ export function bookingTypeColor(
 export const WORKSHOP_ACCENTS: Array<{
   hex: string;
   textHex: string;
-  badgeVariant:
-    | "default"
-    | "info"
-    | "warning"
-    | "lilac"
-    | "success"
-    | "inverse";
+  badgeVariant: "default" | "outline";
+  badgeClassName: string;
 }> = [
-  { hex: "#EBAA57", textHex: "#302D43", badgeVariant: "warning" },
-  { hex: "#B9A7FF", textHex: "#302D43", badgeVariant: "lilac" },
-  { hex: "#7AD8FF", textHex: "#302D43", badgeVariant: "info" },
-  { hex: "#1A7F52", textHex: "#FFFFFF", badgeVariant: "success" },
-  { hex: "#302D43", textHex: "#F4F6EC", badgeVariant: "inverse" },
-  { hex: "#9D1A58", textHex: "#FFFFFF", badgeVariant: "default" },
+  {
+    hex: "#EBAA57",
+    textHex: "#302D43",
+    badgeVariant: "outline",
+    badgeClassName:
+      "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300",
+  },
+  {
+    hex: "#B9A7FF",
+    textHex: "#302D43",
+    badgeVariant: "outline",
+    badgeClassName:
+      "border-violet-200 bg-violet-50 text-violet-800 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300",
+  },
+  {
+    hex: "#7AD8FF",
+    textHex: "#302D43",
+    badgeVariant: "outline",
+    badgeClassName:
+      "border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300",
+  },
+  {
+    hex: "#1A7F52",
+    textHex: "#FFFFFF",
+    badgeVariant: "outline",
+    badgeClassName:
+      "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300",
+  },
+  {
+    hex: "#302D43",
+    textHex: "#F4F6EC",
+    badgeVariant: "default",
+    badgeClassName: "border-transparent bg-primary text-primary-foreground",
+  },
+  {
+    hex: "#9D1A58",
+    textHex: "#FFFFFF",
+    badgeVariant: "default",
+    badgeClassName: "border-transparent bg-primary text-primary-foreground",
+  },
 ];
 
 /** Deterministic workshop/event-type accent by slug or id. */

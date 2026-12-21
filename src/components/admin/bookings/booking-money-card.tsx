@@ -29,7 +29,10 @@ export function BookingMoneyCard({
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-base font-semibold tracking-tight">Money</h2>
           {unverifiedCents > 0 ? (
-            <Badge variant="info">
+            <Badge
+              variant="outline"
+              className="border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
+            >
               plus {formatPHP(unverifiedCents)} unverified
             </Badge>
           ) : null}

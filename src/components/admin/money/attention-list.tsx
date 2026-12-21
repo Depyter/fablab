@@ -31,7 +31,15 @@ type BookingRow = {
 function StatusPill({ status }: { status: string }) {
   if (status === "completed")
     return <Badge variant="secondary">Completed</Badge>;
-  if (status === "approved") return <Badge variant="success">Approved</Badge>;
+  if (status === "approved")
+    return (
+      <Badge
+        variant="outline"
+        className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
+      >
+        Approved
+      </Badge>
+    );
   if (status === "pending") return <Badge variant="default">Pending</Badge>;
   return <Badge variant="secondary">{status}</Badge>;
 }

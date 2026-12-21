@@ -6,12 +6,18 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
   Field,
   FieldDescription,
   FieldGroup,
   FieldLabel,
 } from "@/components/ui/field";
-import { FormSection } from "@/components/ui/form-section";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -60,65 +66,89 @@ export function InviteForm() {
 
   if (!canInvite) {
     return (
-      <FormSection
-        title="Invite a member"
-        description="They will receive an invite to join this organization with the role you pick."
-      >
-        <p className="text-sm text-muted-foreground">
-          Only owners and admins can invite members.
-        </p>
-      </FormSection>
+      <Card>
+        <CardHeader>
+          <CardTitle>
+            <h2 className="text-lg font-semibold tracking-tight">
+              Invite a member
+            </h2>
+          </CardTitle>
+          <CardDescription>
+            They will receive an invite to join this organization with the role
+            you pick.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <FieldGroup className="gap-5">
+            <p className="text-sm text-muted-foreground">
+              Only owners and admins can invite members.
+            </p>
+          </FieldGroup>
+        </CardContent>
+      </Card>
     );
   }
 
   return (
-    <FormSection
-      title="Invite a member"
-      description="They will receive an invite to join this organization with the role you pick."
-    >
-      <form onSubmit={handleSubmit} className="grid gap-4">
-        <FieldGroup className="gap-4 sm:grid sm:grid-cols-[1fr_12rem_auto] sm:items-end">
-          <Field>
-            <FieldLabel htmlFor="invite-email">Email address</FieldLabel>
-            <Input
-              id="invite-email"
-              type="email"
-              autoComplete="email"
-              placeholder="you@example.com"
-              value={email}
-              onChange={(event) => setEmail(event.target.value)}
-            />
-          </Field>
-          <Field>
-            <FieldLabel htmlFor="invite-role">Role</FieldLabel>
-            <Select
-              value={role}
-              onValueChange={(value) => setRole(value as InviteRole)}
-            >
-              <SelectTrigger id="invite-role" className="w-full">
-                <SelectValue placeholder="Pick a role" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="admin">Admin</SelectItem>
-                <SelectItem value="staff">Staff</SelectItem>
-                <SelectItem value="member">Member</SelectItem>
-              </SelectContent>
-            </Select>
-          </Field>
-          <Button
-            type="submit"
-            className="w-full sm:w-auto"
-            disabled={busy || email.trim() === ""}
-          >
-            {busy ? "Sending…" : "Send invitation"}
-          </Button>
+    <Card>
+      <CardHeader>
+        <CardTitle>
+          <h2 className="text-lg font-semibold tracking-tight">
+            Invite a member
+          </h2>
+        </CardTitle>
+        <CardDescription>
+          They will receive an invite to join this organization with the role
+          you pick.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <FieldGroup className="gap-5">
+          <form onSubmit={handleSubmit} className="grid gap-4">
+            <FieldGroup className="gap-4 sm:grid sm:grid-cols-[1fr_12rem_auto] sm:items-end">
+              <Field>
+                <FieldLabel htmlFor="invite-email">Email address</FieldLabel>
+                <Input
+                  id="invite-email"
+                  type="email"
+                  autoComplete="email"
+                  placeholder="you@example.com"
+                  value={email}
+                  onChange={(event) => setEmail(event.target.value)}
+                />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="invite-role">Role</FieldLabel>
+                <Select
+                  value={role}
+                  onValueChange={(value) => setRole(value as InviteRole)}
+                >
+                  <SelectTrigger id="invite-role" className="w-full">
+                    <SelectValue placeholder="Pick a role" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="admin">Admin</SelectItem>
+                    <SelectItem value="staff">Staff</SelectItem>
+                    <SelectItem value="member">Member</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Button
+                type="submit"
+                className="w-full sm:w-auto"
+                disabled={busy || email.trim() === ""}
+              >
+                {busy ? "Sending…" : "Send invitation"}
+              </Button>
+            </FieldGroup>
+            <FieldDescription>
+              Pending invitations can&apos;t be listed yet — there is no
+              endpoint for that, so sent invites aren&apos;t shown here.
+              Invitations expire after 7 days.
+            </FieldDescription>
+          </form>
         </FieldGroup>
-        <FieldDescription>
-          Pending invitations can&apos;t be listed yet — there is no endpoint
-          for that, so sent invites aren&apos;t shown here. Invitations expire
-          after 7 days.
-        </FieldDescription>
-      </form>
-    </FormSection>
+      </CardContent>
+    </Card>
   );
 }

@@ -291,7 +291,7 @@ function AdminLayout() {
     <SidebarProvider>
       <a
         href="#main-content"
-        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[100] focus:rounded-full focus:border focus:border-border-control focus:bg-card focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-foreground focus:shadow-lg"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[100] focus:rounded-full focus:border focus:border-input focus:bg-card focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-foreground focus:shadow-lg"
       >
         Skip to content
       </a>
@@ -307,7 +307,7 @@ function AdminLayout() {
               <span className="truncate text-[15px] font-medium tracking-tight">
                 FabLab
               </span>
-              <span className="mt-0.5 text-xs tracking-wide text-sidebar-muted">
+              <span className="mt-0.5 text-xs tracking-wide text-sidebar-foreground/70">
                 MAIN LAB · STAFF
               </span>
             </div>
@@ -339,7 +339,7 @@ function AdminLayout() {
               <span className="truncate text-sm font-medium">
                 {profile.name}
               </span>
-              <span className="mt-0.5 text-xs tracking-wide text-sidebar-muted">
+              <span className="mt-0.5 text-xs tracking-wide text-sidebar-foreground/70">
                 {roleCaption}
               </span>
             </div>
@@ -370,7 +370,7 @@ function AdminLayout() {
           <span className="ml-1 text-[15px] font-semibold tracking-tight">
             FabLab
           </span>
-          <span aria-hidden="true" className="mx-1 text-soft">
+          <span aria-hidden="true" className="mx-1 text-muted-foreground">
             /
           </span>
           <span className="min-w-0 truncate text-sm text-muted-foreground">

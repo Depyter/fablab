@@ -402,7 +402,7 @@ export function BookingActions({
                         <AlertDialogAction
                           className={
                             action.variant === "destructive"
-                              ? "border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
+                              ? "border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
                               : undefined
                           }
                           onClick={() => {

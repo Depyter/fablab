@@ -19,8 +19,14 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
-import { FormSection } from "@/components/ui/form-section";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -101,106 +107,142 @@ export function AnnouncementsSection() {
 
   if (occurrencesQuery.isPending) {
     return (
-      <FormSection title="Announcements">
-        <Skeleton className="h-11 w-full" />
-        <Skeleton className="h-11 w-full" />
-        <Skeleton className="h-24 w-full" />
-      </FormSection>
+      <Card>
+        <CardHeader>
+          <CardTitle>
+            <h2 className="text-lg font-semibold tracking-tight">
+              Announcements
+            </h2>
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          <FieldGroup className="gap-5">
+            <Skeleton className="h-11 w-full" />
+            <Skeleton className="h-11 w-full" />
+            <Skeleton className="h-24 w-full" />
+          </FieldGroup>
+        </CardContent>
+      </Card>
     );
   }
 
   if (occurrencesQuery.isError) {
     return (
-      <FormSection title="Announcements">
-        <ErrorState
-          title="Couldn’t load upcoming occurrences"
-          message={errorMessage(occurrencesQuery.error)}
-          onRetry={() => void occurrencesQuery.refetch()}
-        />
-      </FormSection>
+      <Card>
+        <CardHeader>
+          <CardTitle>
+            <h2 className="text-lg font-semibold tracking-tight">
+              Announcements
+            </h2>
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          <FieldGroup className="gap-5">
+            <ErrorState
+              title="Couldn’t load upcoming occurrences"
+              message={errorMessage(occurrencesQuery.error)}
+              onRetry={() => void occurrencesQuery.refetch()}
+            />
+          </FieldGroup>
+        </CardContent>
+      </Card>
     );
   }
 
   return (
-    <FormSection
-      title="Announcements"
-      description="Message everyone registered for an upcoming occurrence (excluding members who opted out)."
-    >
-      {occurrences.length === 0 ? (
-        <p className="text-sm text-muted-foreground">
-          No upcoming occurrences to announce to right now.
-        </p>
-      ) : (
-        <>
-          <FieldGroup className="gap-4">
-            <Field>
-              <FieldLabel htmlFor="ann-occurrence">Occurrence</FieldLabel>
-              <Select value={occurrenceId} onValueChange={setOccurrenceId}>
-                <SelectTrigger id="ann-occurrence" className="w-full">
-                  <SelectValue placeholder="Pick an upcoming occurrence" />
-                </SelectTrigger>
-                <SelectContent>
-                  {occurrences.map((occurrence) => (
-                    <SelectItem key={occurrence._id} value={occurrence._id}>
-                      {occurrence.eventTypeName} ·{" "}
-                      {formatWhen(occurrence.startsAt)} ·{" "}
-                      {occurrence.registeredCount}/{occurrence.capacity}{" "}
-                      registered
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="ann-title">Title</FieldLabel>
-              <Input
-                id="ann-title"
-                value={title}
-                onChange={(event) => setTitle(event.target.value)}
-                placeholder="e.g. Room change for Saturday's session"
-                maxLength={200}
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="ann-message">Message</FieldLabel>
-              <Textarea
-                id="ann-message"
-                value={message}
-                onChange={(event) => setMessage(event.target.value)}
-                placeholder="What should participants know?"
-                rows={4}
-                maxLength={4000}
-              />
-            </Field>
-          </FieldGroup>
-          <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
-            <AlertDialogTrigger asChild>
-              <Button className="w-full sm:w-auto" disabled={!canSend}>
-                <Megaphone aria-hidden="true" /> Send announcement
-              </Button>
-            </AlertDialogTrigger>
-            <AlertDialogContent>
-              <AlertDialogHeader>
-                <AlertDialogTitle>Send this announcement?</AlertDialogTitle>
-                <AlertDialogDescription>
-                  {selected
-                    ? `“${title.trim()}” will be emailed to registered participants of ${selected.eventTypeName} on ${formatWhen(selected.startsAt)}, except anyone who opted out of announcements.`
-                    : null}
-                </AlertDialogDescription>
-              </AlertDialogHeader>
-              <AlertDialogFooter>
-                <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
-                <AlertDialogAction
-                  disabled={!canSend}
-                  onClick={() => void handleSend()}
-                >
-                  {busy ? "Sending…" : "Send announcement"}
-                </AlertDialogAction>
-              </AlertDialogFooter>
-            </AlertDialogContent>
-          </AlertDialog>
-        </>
-      )}
-    </FormSection>
+    <Card>
+      <CardHeader>
+        <CardTitle>
+          <h2 className="text-lg font-semibold tracking-tight">
+            Announcements
+          </h2>
+        </CardTitle>
+        <CardDescription>
+          Message everyone registered for an upcoming occurrence (excluding
+          members who opted out).
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <FieldGroup className="gap-5">
+          {occurrences.length === 0 ? (
+            <p className="text-sm text-muted-foreground">
+              No upcoming occurrences to announce to right now.
+            </p>
+          ) : (
+            <>
+              <FieldGroup className="gap-4">
+                <Field>
+                  <FieldLabel htmlFor="ann-occurrence">Occurrence</FieldLabel>
+                  <Select value={occurrenceId} onValueChange={setOccurrenceId}>
+                    <SelectTrigger id="ann-occurrence" className="w-full">
+                      <SelectValue placeholder="Pick an upcoming occurrence" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {occurrences.map((occurrence) => (
+                        <SelectItem key={occurrence._id} value={occurrence._id}>
+                          {occurrence.eventTypeName} ·{" "}
+                          {formatWhen(occurrence.startsAt)} ·{" "}
+                          {occurrence.registeredCount}/{occurrence.capacity}{" "}
+                          registered
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="ann-title">Title</FieldLabel>
+                  <Input
+                    id="ann-title"
+                    value={title}
+                    onChange={(event) => setTitle(event.target.value)}
+                    placeholder="e.g. Room change for Saturday's session"
+                    maxLength={200}
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="ann-message">Message</FieldLabel>
+                  <Textarea
+                    id="ann-message"
+                    value={message}
+                    onChange={(event) => setMessage(event.target.value)}
+                    placeholder="What should participants know?"
+                    rows={4}
+                    maxLength={4000}
+                  />
+                </Field>
+              </FieldGroup>
+              <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+                <AlertDialogTrigger asChild>
+                  <Button className="w-full sm:w-auto" disabled={!canSend}>
+                    <Megaphone aria-hidden="true" /> Send announcement
+                  </Button>
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>Send this announcement?</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      {selected
+                        ? `“${title.trim()}” will be emailed to registered participants of ${selected.eventTypeName} on ${formatWhen(selected.startsAt)}, except anyone who opted out of announcements.`
+                        : null}
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel disabled={busy}>
+                      Cancel
+                    </AlertDialogCancel>
+                    <AlertDialogAction
+                      disabled={!canSend}
+                      onClick={() => void handleSend()}
+                    >
+                      {busy ? "Sending…" : "Send announcement"}
+                    </AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+            </>
+          )}
+        </FieldGroup>
+      </CardContent>
+    </Card>
   );
 }

@@ -33,11 +33,11 @@ import { cn } from "@/lib/utils";
 type FilterKey = "all" | "bookings" | "payments" | "approvals" | "holds";
 
 const LINK_ROW_CLASS =
-  "group/row flex min-h-16 items-center gap-2.5 px-4 py-3 transition-colors hover:bg-[#faf9fd] focus-visible:outline-offset-[-2px] sm:min-h-[4.125rem] sm:gap-4 sm:px-5";
+  "group/row flex min-h-16 items-center gap-2.5 px-4 py-3 transition-colors hover:bg-muted/50 focus-visible:outline-offset-[-2px] sm:min-h-[4.125rem] sm:gap-4 sm:px-5";
 const STATIC_ROW_CLASS =
   "flex min-h-16 flex-wrap items-start gap-x-2.5 gap-y-2.5 px-4 py-3 sm:min-h-[4.125rem] sm:flex-nowrap sm:items-center sm:gap-4 sm:px-5";
 const ROW_ACTION_CLASS =
-  "hidden h-9 shrink-0 items-center justify-center gap-1.5 rounded-full border border-border-control bg-card px-3.5 text-[13px] font-medium whitespace-nowrap sm:inline-flex";
+  "hidden h-9 shrink-0 items-center justify-center gap-1.5 rounded-full border border-input bg-card px-3.5 text-[13px] font-medium whitespace-nowrap sm:inline-flex";
 
 function RowTitle({
   children,
@@ -77,7 +77,7 @@ function RowMeta({
       {items.map((item, index) => (
         <span key={item.key} className="contents">
           {index > 0 ? (
-            <span aria-hidden="true" className="text-soft">
+            <span aria-hidden="true" className="text-muted-foreground">
               ·
             </span>
           ) : null}
@@ -108,8 +108,8 @@ function FilterChip({
       className={cn(
         "inline-flex h-11 items-center gap-1.5 rounded-full border px-3 text-[13px] leading-none font-medium whitespace-nowrap transition-colors sm:h-[30px] sm:px-2.5",
         active
-          ? "border-foreground bg-foreground text-background hover:border-[#262338] hover:bg-[#262338]"
-          : "border-border-control bg-card text-foreground hover:border-[#6c6883] hover:bg-[#f6f4fa]",
+          ? "border-foreground bg-foreground text-background hover:border-foreground hover:bg-foreground"
+          : "border-input bg-card text-foreground hover:border-foreground/40 hover:bg-muted",
         !active && count === 0 && "text-muted-foreground",
       )}
     >
@@ -118,9 +118,9 @@ function FilterChip({
         className={cn(
           "font-mono text-xs font-medium tabular-nums",
           active
-            ? "text-[#d5d1e2]"
+            ? "text-background/70"
             : count === 0
-              ? "text-soft"
+              ? "text-muted-foreground"
               : "text-muted-foreground",
         )}
       >
@@ -474,7 +474,7 @@ export function TodayInbox() {
                 {
                   key: "expires",
                   content: (
-                    <span className="font-semibold text-cat-workshop-fg tabular-nums">
+                    <span className="font-semibold text-amber-700 dark:text-amber-300 tabular-nums">
                       {expiresLabel(row.expiresAt, now)}
                     </span>
                   ),
@@ -528,7 +528,7 @@ export function TodayInbox() {
             <section
               key={group.key}
               aria-labelledby={`group-${group.key}`}
-              className="border-t border-border-soft first:border-t-0"
+              className="border-t border-border first:border-t-0"
             >
               <div className="flex items-center gap-2 px-4 pt-3 pb-2 sm:px-5">
                 <h3
@@ -544,7 +544,7 @@ export function TodayInbox() {
                   {group.hint}
                 </span>
               </div>
-              <div className="divide-y divide-border-soft">{group.rows}</div>
+              <div className="divide-y divide-border">{group.rows}</div>
             </section>
           ),
         )}
@@ -593,7 +593,7 @@ export function TodayInbox() {
         ) : (
           <section aria-labelledby="queue-heading" className="min-w-0">
             <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
-              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border-soft px-4 pt-4 pb-3.5 sm:gap-x-5 sm:px-5 sm:pt-[1.125rem] sm:pb-4">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border px-4 pt-4 pb-3.5 sm:gap-x-5 sm:px-5 sm:pt-[1.125rem] sm:pb-4">
                 <div className="min-w-0">
                   <h2
                     id="queue-heading"
@@ -605,7 +605,10 @@ export function TodayInbox() {
                     <span className="tabular-nums">{waitingCount} waiting</span>
                     {oldestLabel ? (
                       <>
-                        <span aria-hidden="true" className="text-soft">
+                        <span
+                          aria-hidden="true"
+                          className="text-muted-foreground"
+                        >
                           ·
                         </span>
                         <span>{oldestLabel}</span>
@@ -613,10 +616,13 @@ export function TodayInbox() {
                     ) : null}
                     {nextExpiry !== null ? (
                       <>
-                        <span aria-hidden="true" className="text-soft">
+                        <span
+                          aria-hidden="true"
+                          className="text-muted-foreground"
+                        >
                           ·
                         </span>
-                        <span className="font-semibold text-cat-workshop-fg tabular-nums">
+                        <span className="font-semibold text-amber-700 dark:text-amber-300 tabular-nums">
                           {expiresLabel(nextExpiry, now)}
                         </span>
                       </>

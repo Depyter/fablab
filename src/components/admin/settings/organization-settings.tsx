@@ -8,12 +8,18 @@ import { ErrorState } from "@/components/admin/shared/states";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
   Field,
   FieldDescription,
   FieldGroup,
   FieldLabel,
 } from "@/components/ui/field";
-import { FormSection } from "@/components/ui/form-section";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
@@ -69,27 +75,49 @@ export function OrganizationSettings() {
 
   if (orgQuery.isPending) {
     return (
-      <FormSection title="Organization">
-        <Skeleton className="h-11 w-full" />
-        <Skeleton className="h-11 w-full" />
-        <Skeleton className="h-24 w-full" />
-      </FormSection>
+      <Card>
+        <CardHeader>
+          <CardTitle>
+            <h2 className="text-lg font-semibold tracking-tight">
+              Organization
+            </h2>
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          <FieldGroup className="gap-5">
+            <Skeleton className="h-11 w-full" />
+            <Skeleton className="h-11 w-full" />
+            <Skeleton className="h-24 w-full" />
+          </FieldGroup>
+        </CardContent>
+      </Card>
     );
   }
 
   if (orgQuery.isError || !org) {
     return (
-      <FormSection title="Organization">
-        <ErrorState
-          title="Couldn’t load organization settings"
-          message={
-            orgQuery.isError
-              ? errorMessage(orgQuery.error)
-              : "Organization unavailable."
-          }
-          onRetry={() => void orgQuery.refetch()}
-        />
-      </FormSection>
+      <Card>
+        <CardHeader>
+          <CardTitle>
+            <h2 className="text-lg font-semibold tracking-tight">
+              Organization
+            </h2>
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          <FieldGroup className="gap-5">
+            <ErrorState
+              title="Couldn’t load organization settings"
+              message={
+                orgQuery.isError
+                  ? errorMessage(orgQuery.error)
+                  : "Organization unavailable."
+              }
+              onRetry={() => void orgQuery.refetch()}
+            />
+          </FieldGroup>
+        </CardContent>
+      </Card>
     );
   }
 
@@ -114,104 +142,122 @@ export function OrganizationSettings() {
 
   return (
     <form onSubmit={handleSave}>
-      <FormSection
-        title="Organization"
-        description="How this FabLab organization appears to members and in exports."
-      >
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge variant="secondary">Slug · {org.slug}</Badge>
-          <Badge variant={org.status === "active" ? "success" : "secondary"}>
-            {org.status === "active" ? "Active" : "Archived"}
-          </Badge>
-        </div>
-        <FieldGroup className="gap-4 sm:grid sm:grid-cols-2">
-          <Field>
-            <FieldLabel htmlFor="org-name">Name</FieldLabel>
-            <Input
-              id="org-name"
-              value={name}
-              disabled={!canManage}
-              onChange={(event) => setName(event.target.value)}
-              placeholder="FabLab UP Cebu"
-            />
-          </Field>
-          <Field>
-            <FieldLabel htmlFor="org-website">Website</FieldLabel>
-            <Input
-              id="org-website"
-              type="url"
-              value={websiteUrl}
-              disabled={!canManage}
-              onChange={(event) => setWebsiteUrl(event.target.value)}
-              placeholder="https://example.org"
-            />
-            <FieldDescription>
-              Leave blank to clear. Must be a public http(s) URL.
-            </FieldDescription>
-          </Field>
-          <Field>
-            <FieldLabel htmlFor="org-timezone">Time zone</FieldLabel>
-            <Input
-              id="org-timezone"
-              value={timeZone}
-              disabled={!canManage}
-              onChange={(event) => setTimeZone(event.target.value)}
-              placeholder="Asia/Manila"
-              list="org-timezones"
-            />
-            <datalist id="org-timezones">
-              {COMMON_TIMEZONES.map((zone) => (
-                <option key={zone} value={zone} />
-              ))}
-            </datalist>
-            <FieldDescription>
-              IANA zone name used for schedules and quiet hours.
-            </FieldDescription>
-          </Field>
-          <Field>
-            <FieldLabel htmlFor="org-currency">Currency</FieldLabel>
-            <Input
-              id="org-currency"
-              value={currency}
-              disabled={!canManage}
-              onChange={(event) => setCurrency(event.target.value)}
-              placeholder="PHP"
-              maxLength={3}
-            />
-            <FieldDescription>
-              Three-letter ISO code, e.g. PHP.
-            </FieldDescription>
-          </Field>
-        </FieldGroup>
-        <Field>
-          <FieldLabel htmlFor="org-description">Description</FieldLabel>
-          <Textarea
-            id="org-description"
-            value={description}
-            disabled={!canManage}
-            onChange={(event) => setDescription(event.target.value)}
-            placeholder="A community fabrication lab…"
-            rows={4}
-          />
-          <FieldDescription>
-            Shown on public pages. Leave blank to clear.
-          </FieldDescription>
-        </Field>
-        {!canManage ? (
-          <p className="text-sm text-muted-foreground">
-            Only owners and admins can change organization settings.
-          </p>
-        ) : null}
-        <div>
-          <Button
-            type="submit"
-            className="w-full sm:w-auto"
-            disabled={busy || !canManage || name.trim() === ""}
-          >
-            {busy ? "Saving…" : "Save organization"}
-          </Button>
-        </div>
-      </FormSection>
+      <Card>
+        <CardHeader>
+          <CardTitle>
+            <h2 className="text-lg font-semibold tracking-tight">
+              Organization
+            </h2>
+          </CardTitle>
+          <CardDescription>
+            How this FabLab organization appears to members and in exports.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <FieldGroup className="gap-5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant="secondary">Slug · {org.slug}</Badge>
+              <Badge
+                variant={org.status === "active" ? "outline" : "secondary"}
+                className={
+                  org.status === "active"
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
+                    : undefined
+                }
+              >
+                {org.status === "active" ? "Active" : "Archived"}
+              </Badge>
+            </div>
+            <FieldGroup className="gap-4 sm:grid sm:grid-cols-2">
+              <Field>
+                <FieldLabel htmlFor="org-name">Name</FieldLabel>
+                <Input
+                  id="org-name"
+                  value={name}
+                  disabled={!canManage}
+                  onChange={(event) => setName(event.target.value)}
+                  placeholder="FabLab UP Cebu"
+                />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="org-website">Website</FieldLabel>
+                <Input
+                  id="org-website"
+                  type="url"
+                  value={websiteUrl}
+                  disabled={!canManage}
+                  onChange={(event) => setWebsiteUrl(event.target.value)}
+                  placeholder="https://example.org"
+                />
+                <FieldDescription>
+                  Leave blank to clear. Must be a public http(s) URL.
+                </FieldDescription>
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="org-timezone">Time zone</FieldLabel>
+                <Input
+                  id="org-timezone"
+                  value={timeZone}
+                  disabled={!canManage}
+                  onChange={(event) => setTimeZone(event.target.value)}
+                  placeholder="Asia/Manila"
+                  list="org-timezones"
+                />
+                <datalist id="org-timezones">
+                  {COMMON_TIMEZONES.map((zone) => (
+                    <option key={zone} value={zone} />
+                  ))}
+                </datalist>
+                <FieldDescription>
+                  IANA zone name used for schedules and quiet hours.
+                </FieldDescription>
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="org-currency">Currency</FieldLabel>
+                <Input
+                  id="org-currency"
+                  value={currency}
+                  disabled={!canManage}
+                  onChange={(event) => setCurrency(event.target.value)}
+                  placeholder="PHP"
+                  maxLength={3}
+                />
+                <FieldDescription>
+                  Three-letter ISO code, e.g. PHP.
+                </FieldDescription>
+              </Field>
+            </FieldGroup>
+            <Field>
+              <FieldLabel htmlFor="org-description">Description</FieldLabel>
+              <Textarea
+                id="org-description"
+                value={description}
+                disabled={!canManage}
+                onChange={(event) => setDescription(event.target.value)}
+                placeholder="A community fabrication lab…"
+                rows={4}
+              />
+              <FieldDescription>
+                Shown on public pages. Leave blank to clear.
+              </FieldDescription>
+            </Field>
+            {!canManage ? (
+              <p className="text-sm text-muted-foreground">
+                Only owners and admins can change organization settings.
+              </p>
+            ) : null}
+            <div>
+              <Button
+                type="submit"
+                className="w-full sm:w-auto"
+                disabled={busy || !canManage || name.trim() === ""}
+              >
+                {busy ? "Saving…" : "Save organization"}
+              </Button>
+            </div>
+          </FieldGroup>
+        </CardContent>
+      </Card>
     </form>
   );
 }

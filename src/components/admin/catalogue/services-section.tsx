@@ -81,7 +81,10 @@ function ServiceRow({
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-medium">{service.name}</span>
           {book ? (
-            <Badge variant={typeColor.badgeVariant}>
+            <Badge
+              variant={typeColor.badgeVariant}
+              className={typeColor.badgeClassName}
+            >
               {typeColor.label}
               {base ? ` · ${base.kind}` : ""}
             </Badge>

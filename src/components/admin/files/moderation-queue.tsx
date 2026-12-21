@@ -58,9 +58,23 @@ function ModerationPill({ file }: { file: ModeratableFile }) {
     return <Badge variant="destructive">Blocked</Badge>;
   }
   if (file.moderationStatus === "clean") {
-    return <Badge variant="success">Ready</Badge>;
+    return (
+      <Badge
+        variant="outline"
+        className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
+      >
+        Ready
+      </Badge>
+    );
   }
-  return <Badge variant="warning">Waiting</Badge>;
+  return (
+    <Badge
+      variant="outline"
+      className="border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
+    >
+      Waiting
+    </Badge>
+  );
 }
 
 function FileRow({

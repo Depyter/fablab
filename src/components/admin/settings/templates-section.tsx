@@ -254,7 +254,12 @@ export function TemplatesSection() {
                 </div>
                 <Badge variant="outline">{template.channel}</Badge>
                 {template.status === "active" ? (
-                  <Badge variant="success">Active</Badge>
+                  <Badge
+                    variant="outline"
+                    className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
+                  >
+                    Active
+                  </Badge>
                 ) : (
                   <Badge variant="secondary">Archived</Badge>
                 )}
@@ -399,7 +404,7 @@ export function TemplatesSection() {
           <AlertDialogFooter>
             <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              className="border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
+              className="border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
               disabled={busy || archiveTarget === null}
               onClick={() => void handleArchive()}
             >

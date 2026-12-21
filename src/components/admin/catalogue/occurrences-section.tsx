@@ -356,7 +356,7 @@ function CancelOccurrenceButton({ occurrence }: { occurrence: OccurrenceRow }) {
   return (
     <AlertDialog>
       <AlertDialogTrigger asChild>
-        <Button variant="ghost" size="sm" className="text-danger-fg">
+        <Button variant="ghost" size="sm" className="text-destructive">
           Cancel
         </Button>
       </AlertDialogTrigger>
@@ -372,7 +372,7 @@ function CancelOccurrenceButton({ occurrence }: { occurrence: OccurrenceRow }) {
         <AlertDialogFooter>
           <AlertDialogCancel>Keep it</AlertDialogCancel>
           <AlertDialogAction
-            className="border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
+            className="border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
             disabled={pending}
             onClick={() => void handleCancel()}
           >

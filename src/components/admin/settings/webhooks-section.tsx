@@ -82,12 +82,36 @@ function formatWhen(ts: number): string {
 }
 
 function DeliveryStatusPill({ status }: { status: string }) {
-  if (status === "delivered") return <Badge variant="success">Delivered</Badge>;
-  if (status === "failed") return <Badge variant="warning">Failed</Badge>;
+  if (status === "delivered")
+    return (
+      <Badge
+        variant="outline"
+        className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
+      >
+        Delivered
+      </Badge>
+    );
+  if (status === "failed")
+    return (
+      <Badge
+        variant="outline"
+        className="border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
+      >
+        Failed
+      </Badge>
+    );
   if (status === "deadLetter") {
     return <Badge variant="destructive">Dead letter</Badge>;
   }
-  if (status === "pending") return <Badge variant="info">Pending</Badge>;
+  if (status === "pending")
+    return (
+      <Badge
+        variant="outline"
+        className="border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
+      >
+        Pending
+      </Badge>
+    );
   return <Badge variant="secondary">{status}</Badge>;
 }
 
@@ -151,7 +175,7 @@ function DeliveriesList({
                     {formatWhen(delivery.createdAt)}
                   </span>
                   {delivery.lastError ? (
-                    <span className="w-full text-xs break-words text-danger-fg">
+                    <span className="w-full text-xs break-words text-destructive">
                       {delivery.lastError}
                     </span>
                   ) : null}
@@ -399,7 +423,7 @@ export function WebhooksSection() {
                             aria-hidden="true"
                             className={
                               endpoint.active
-                                ? "size-1.5 rounded-full bg-teal-fg"
+                                ? "size-1.5 rounded-full bg-primary"
                                 : "size-1.5 rounded-full bg-muted-foreground/60"
                             }
                           />
@@ -629,7 +653,7 @@ export function WebhooksSection() {
               Cancel
             </AlertDialogCancel>
             <AlertDialogAction
-              className="border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
+              className="border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
               disabled={busyId !== null || deleteTarget === null}
               onClick={() => void handleDelete()}
             >

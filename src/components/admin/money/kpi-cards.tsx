@@ -120,7 +120,12 @@ export function KpiCards() {
               Breakdown
             </h2>
             {summary.truncated ? (
-              <Badge variant="warning">Partial totals</Badge>
+              <Badge
+                variant="outline"
+                className="border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
+              >
+                Partial totals
+              </Badge>
             ) : null}
           </div>
           <CardDescription>

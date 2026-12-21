@@ -51,15 +51,46 @@ type MaterialRow = {
 };
 
 function resourceStatusBadge(status: ResourceRow["status"]) {
-  if (status === "available") return <Badge variant="success">Available</Badge>;
+  if (status === "available")
+    return (
+      <Badge
+        variant="outline"
+        className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
+      >
+        Available
+      </Badge>
+    );
   if (status === "maintenance")
-    return <Badge variant="warning">Maintenance</Badge>;
+    return (
+      <Badge
+        variant="outline"
+        className="border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
+      >
+        Maintenance
+      </Badge>
+    );
   return <Badge variant="secondary">Unavailable</Badge>;
 }
 
 function materialStatusBadge(status: string) {
-  if (status === "IN_STOCK") return <Badge variant="success">In stock</Badge>;
-  if (status === "LOW_STOCK") return <Badge variant="warning">Low stock</Badge>;
+  if (status === "IN_STOCK")
+    return (
+      <Badge
+        variant="outline"
+        className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
+      >
+        In stock
+      </Badge>
+    );
+  if (status === "LOW_STOCK")
+    return (
+      <Badge
+        variant="outline"
+        className="border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
+      >
+        Low stock
+      </Badge>
+    );
   return <Badge variant="destructive">Out of stock</Badge>;
 }
 
@@ -108,7 +139,7 @@ function DeleteResourceButton({ resource }: { resource: ResourceRow }) {
         <AlertDialogFooter>
           <AlertDialogCancel>Keep it</AlertDialogCancel>
           <AlertDialogAction
-            className="border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
+            className="border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
             disabled={pending}
             onClick={() => void handleDelete()}
           >
@@ -165,7 +196,7 @@ function DeleteMaterialButton({ material }: { material: MaterialRow }) {
         <AlertDialogFooter>
           <AlertDialogCancel>Keep it</AlertDialogCancel>
           <AlertDialogAction
-            className="border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
+            className="border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
             disabled={pending}
             onClick={() => void handleDelete()}
           >

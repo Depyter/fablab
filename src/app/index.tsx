@@ -78,7 +78,6 @@ import {
   FieldLabel,
   FieldSeparator,
 } from "@/components/ui/field";
-import { FormSection } from "@/components/ui/form-section";
 import { Input } from "@/components/ui/input";
 import {
   InputGroup,
@@ -97,7 +96,6 @@ import {
   PopoverTitle,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import { GsapArrowButton } from "@/components/ui/push-up-button";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { ScrollArea, ScrollBar } from "@/components/ui/scroll-area";
 import {
@@ -147,12 +145,6 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import {
-  ViewHeader,
-  ViewHeaderLeading,
-  ViewHeaderMain,
-  ViewHeaderRow,
-} from "@/components/ui/view-header";
 import { BOOKING_TYPE_COLORS } from "@/lib/type-colors";
 
 export const Route = createFileRoute("/")({
@@ -206,19 +198,6 @@ function Section({
   );
 }
 
-const PALETTE = [
-  { label: "default", hex: "#F4F6EC" },
-  { label: "surface", hex: "#FFFFFF" },
-  { label: "subtle", hex: "#ECEAF1" },
-  { label: "navy", hex: "#302D43" },
-  { label: "brand", hex: "#9D1A58" },
-  { label: "sky", hex: "#7AD8FF" },
-  { label: "amber", hex: "#EBAA57" },
-  { label: "lilac", hex: "#B9A7FF" },
-  { label: "success", hex: "#1A7F52" },
-  { label: "error", hex: "#C02A1A" },
-];
-
 const SECTIONS: Array<{ id: string; name: string; path: string }> = [
   { id: "button", name: "Button", path: "button" },
   { id: "badge", name: "Badge", path: "badge" },
@@ -244,9 +223,6 @@ const SECTIONS: Array<{ id: string; name: string; path: string }> = [
   { id: "skeleton", name: "Skeleton", path: "skeleton" },
   { id: "sonner", name: "Sonner (Toaster)", path: "sonner" },
   { id: "sidebar", name: "Sidebar", path: "sidebar" },
-  { id: "form-section", name: "Form Section", path: "form-section" },
-  { id: "view-header", name: "View Header", path: "view-header" },
-  { id: "push-up-button", name: "Push-up Button", path: "push-up-button" },
 ];
 
 function formatDate(date: Date | undefined) {
@@ -328,22 +304,56 @@ function BadgeDemo() {
         <Badge variant="outline">Outline</Badge>
         <Badge variant="ghost">Ghost</Badge>
         <Badge variant="link">Link</Badge>
-        <Badge variant="inverse">Inverse</Badge>
         <Badge asChild className="min-h-11 px-3 sm:min-h-0 sm:px-2">
           <a href="#badge">asChild link</a>
         </Badge>
       </div>
       <div className="flex flex-wrap items-center gap-3">
-        <Badge variant="info">Fabrication</Badge>
-        <Badge variant="warning">Workshop</Badge>
-        <Badge variant="lilac">Resource booking</Badge>
+        <Badge
+          variant="outline"
+          className="border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
+        >
+          Fabrication
+        </Badge>
+        <Badge
+          variant="outline"
+          className="border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
+        >
+          Workshop
+        </Badge>
+        <Badge
+          variant="outline"
+          className="border-violet-200 bg-violet-50 text-violet-800 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300"
+        >
+          Resource booking
+        </Badge>
       </div>
       <div className="flex flex-wrap items-center gap-3">
-        <Badge variant="success">Confirmed</Badge>
-        <Badge variant="info">Money to verify</Badge>
-        <Badge variant="warning">Expiring hold</Badge>
-        <Badge variant="lilac">Workshop</Badge>
-        <Badge variant="inverse">Needs retry</Badge>
+        <Badge
+          variant="outline"
+          className="border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
+        >
+          Confirmed
+        </Badge>
+        <Badge
+          variant="outline"
+          className="border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
+        >
+          Money to verify
+        </Badge>
+        <Badge
+          variant="outline"
+          className="border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
+        >
+          Expiring hold
+        </Badge>
+        <Badge
+          variant="outline"
+          className="border-violet-200 bg-violet-50 text-violet-800 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300"
+        >
+          Workshop
+        </Badge>
+        <Badge variant="default">Needs retry</Badge>
       </div>
     </div>
   );
@@ -354,7 +364,7 @@ function AvatarDemo() {
     <div className="flex flex-wrap items-center gap-8">
       <div className="flex items-center gap-3">
         <Avatar size="sm">
-          <AvatarFallback className="bg-[#7AD8FF] text-[#302D43]">
+          <AvatarFallback className="bg-primary text-primary-foreground">
             SM
           </AvatarFallback>
         </Avatar>
@@ -363,19 +373,19 @@ function AvatarDemo() {
           <AvatarBadge />
         </Avatar>
         <Avatar size="lg">
-          <AvatarFallback className="bg-[#EBAA57] text-[#302D43]">
+          <AvatarFallback className="bg-secondary text-secondary-foreground">
             LG
           </AvatarFallback>
         </Avatar>
       </div>
       <AvatarGroup>
         <Avatar>
-          <AvatarFallback className="bg-[#B9A7FF] text-[#302D43]">
+          <AvatarFallback className="bg-muted text-muted-foreground">
             AB
           </AvatarFallback>
         </Avatar>
         <Avatar>
-          <AvatarFallback className="bg-[#1A7F52] text-white">
+          <AvatarFallback className="bg-primary/10 text-primary">
             CD
           </AvatarFallback>
         </Avatar>
@@ -402,7 +412,12 @@ function CardDemo() {
           Full Card composition: header, description, action, content, footer.
         </CardDescription>
         <CardAction>
-          <Badge variant="info">Fabrication</Badge>
+          <Badge
+            variant="outline"
+            className="border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
+          >
+            Fabrication
+          </Badge>
         </CardAction>
       </CardHeader>
       <CardContent>
@@ -821,7 +836,7 @@ function AlertDialogDemo() {
               Cancel
             </AlertDialogCancel>
             <AlertDialogAction
-              className="border border-danger-fg/20 bg-danger-bg text-danger-fg hover:bg-danger-bg/75"
+              className="border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
               onClick={() => setResult("Deleted (demo)")}
             >
               Delete
@@ -1157,7 +1172,7 @@ function SidebarDemo() {
               </div>
             </SidebarFooter>
           </Sidebar>
-          <SidebarInset as="div" className="min-w-0">
+          <div className="relative flex w-full min-w-0 flex-1 flex-col bg-background">
             <header className="flex items-center gap-2 border-b p-3">
               <SidebarTrigger aria-label="Toggle demo sidebar" />
               <span className="font-medium">{active}</span>
@@ -1177,7 +1192,7 @@ function SidebarDemo() {
                 ))}
               </ul>
             </div>
-          </SidebarInset>
+          </div>
         </SidebarProvider>
       </div>
       <p className="text-sm text-muted-foreground">
@@ -1185,85 +1200,6 @@ function SidebarDemo() {
         collapses the sidebar to icons; on mobile it opens the sidebar as a
         sheet.
       </p>
-    </div>
-  );
-}
-
-function FormSectionDemo() {
-  return (
-    <div className="max-w-lg">
-      <FormSection
-        title="Workshop details"
-        titleAs="h3"
-        description="This whole block is a FormSection (Card + FieldGroup)."
-      >
-        <Field>
-          <FieldLabel htmlFor="form-section-title">Workshop title</FieldLabel>
-          <Input id="form-section-title" placeholder="Intro to laser cutting" />
-        </Field>
-        <Field>
-          <FieldLabel htmlFor="form-section-seats">Seats</FieldLabel>
-          <Input
-            id="form-section-seats"
-            type="number"
-            placeholder="12"
-            min={1}
-          />
-          <FieldDescription>
-            Maximum 12 participants per session.
-          </FieldDescription>
-        </Field>
-      </FormSection>
-    </div>
-  );
-}
-
-function ViewHeaderDemo() {
-  return (
-    <div className="overflow-hidden rounded-lg border border-border">
-      <ViewHeader className="static">
-        <ViewHeaderRow>
-          <ViewHeaderLeading width="clamp(4.5rem, 22vw, 10rem)">
-            <span className="text-xs font-medium text-muted-foreground">
-              Bookings
-            </span>
-          </ViewHeaderLeading>
-          <ViewHeaderMain>
-            <span className="min-w-0 truncate text-sm font-medium">
-              Today&apos;s schedule
-            </span>
-            <Badge className="ml-auto shrink-0">Live demo</Badge>
-          </ViewHeaderMain>
-        </ViewHeaderRow>
-        <ViewHeaderRow>
-          <ViewHeaderLeading width="clamp(4.5rem, 22vw, 10rem)">
-            <span className="text-xs text-muted-foreground">Filters</span>
-          </ViewHeaderLeading>
-          <ViewHeaderMain className="flex-wrap">
-            <Button size="sm" variant="outline">
-              All
-            </Button>
-            <Button size="sm" variant="ghost">
-              Mine
-            </Button>
-            <Button size="sm" variant="ghost" className="sm:ml-auto">
-              <Plus /> New
-            </Button>
-          </ViewHeaderMain>
-        </ViewHeaderRow>
-      </ViewHeader>
-    </div>
-  );
-}
-
-function PushUpButtonDemo() {
-  return (
-    <div className="flex flex-wrap items-center gap-6">
-      <GsapArrowButton
-        label="Book now"
-        onClick={() => toast.success("Push-up button clicked")}
-      />
-      <GsapArrowButton label="Back to top" href="/" />
     </div>
   );
 }
@@ -1377,7 +1313,7 @@ function ShowcasePage() {
       <SidebarProvider>
         <a
           href="#main-content"
-          className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[100] focus:rounded-full focus:border focus:border-border-control focus:bg-card focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-foreground focus:shadow-lg"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[100] focus:rounded-full focus:border focus:border-input focus:bg-card focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-foreground focus:shadow-lg"
         >
           Skip to content
         </a>
@@ -1393,7 +1329,7 @@ function ShowcasePage() {
                 <span className="truncate text-[15px] font-medium tracking-tight">
                   FabLab
                 </span>
-                <span className="mt-0.5 text-xs tracking-wide text-sidebar-muted">
+                <span className="mt-0.5 text-xs tracking-wide text-sidebar-foreground/70">
                   COMPONENT SHOWCASE
                 </span>
               </div>
@@ -1423,7 +1359,7 @@ function ShowcasePage() {
               </Avatar>
               <div className="grid min-w-0 flex-1 leading-tight group-data-[collapsible=icon]:hidden">
                 <span className="truncate text-sm font-medium">UI Library</span>
-                <span className="mt-0.5 text-xs tracking-wide text-sidebar-muted">
+                <span className="mt-0.5 text-xs tracking-wide text-sidebar-foreground/70">
                   {SECTIONS.length} components
                 </span>
               </div>
@@ -1441,7 +1377,10 @@ function ShowcasePage() {
             <span className="truncate text-[15px] font-semibold tracking-tight md:hidden">
               FabLab
             </span>
-            <span aria-hidden="true" className="text-soft md:hidden">
+            <span
+              aria-hidden="true"
+              className="text-muted-foreground md:hidden"
+            >
               /
             </span>
             <span className="min-w-0 truncate text-sm text-muted-foreground md:text-sm md:font-medium md:text-foreground">
@@ -1469,26 +1408,11 @@ function ShowcasePage() {
               </p>
               <ul
                 className="mt-2 flex flex-wrap gap-x-5 gap-y-2.5"
-                aria-label="Color tokens"
+                aria-label="Booking type colors"
               >
                 {Object.values(BOOKING_TYPE_COLORS).map((c) => (
                   <li
                     key={`booking-${c.label}`}
-                    className="flex items-center gap-2"
-                  >
-                    <span
-                      aria-hidden="true"
-                      className="size-4 rounded-md border border-border"
-                      style={{ backgroundColor: c.hex }}
-                    />
-                    <span className="font-mono text-xs text-muted-foreground">
-                      {c.label} {c.hex}
-                    </span>
-                  </li>
-                ))}
-                {PALETTE.map((c) => (
-                  <li
-                    key={`palette-${c.label}`}
                     className="flex items-center gap-2"
                   >
                     <span
@@ -1716,36 +1640,9 @@ function ShowcasePage() {
                 id="sidebar"
                 name="Sidebar"
                 path="sidebar"
-                description="Framed mini-app: SidebarProvider, Sidebar with header/input/group/menu/footer, and a SidebarInset with trigger. Click items to swap inset content; the trigger collapses to icons with tooltips inside the frame."
+                description="Framed mini-app: SidebarProvider, Sidebar with header/input/group/menu/footer, and a content area with trigger (this page itself uses SidebarInset as its main landmark). Click items to swap inset content; the trigger collapses to icons with tooltips inside the frame."
               >
                 <SidebarDemo />
-              </Section>
-
-              <Section
-                id="form-section"
-                name="Form Section"
-                path="form-section"
-                description="FormSection wraps fields in a titled Card with FieldGroup."
-              >
-                <FormSectionDemo />
-              </Section>
-
-              <Section
-                id="view-header"
-                name="View Header"
-                path="view-header"
-                description="ViewHeader / ViewHeaderRow / ViewHeaderLeading / ViewHeaderMain composition."
-              >
-                <ViewHeaderDemo />
-              </Section>
-
-              <Section
-                id="push-up-button"
-                name="Push-up Button"
-                path="push-up-button"
-                description="GsapArrowButton — GSAP fill-up hover animation, as a button and as a router link."
-              >
-                <PushUpButtonDemo />
               </Section>
             </div>
 

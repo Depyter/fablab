@@ -78,7 +78,7 @@ function RailCard({ children, tone = "neutral", labelledBy }: RailCardProps) {
       <div
         className={
           tone === "danger"
-            ? "rounded-[1.25rem] border border-[#ecc3bc] bg-card p-4 sm:p-[1.125rem]"
+            ? "rounded-[1.25rem] border border-destructive/20 bg-card p-4 sm:p-[1.125rem]"
             : "rounded-[1.25rem] border border-border bg-card p-4 sm:p-[1.125rem]"
         }
       >
@@ -128,7 +128,7 @@ export function DeliveryIssuesSection({
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
         <h2
           id="delivery-heading"
-          className="inline-flex items-center gap-1.5 text-[15px] font-semibold tracking-[-0.01em] text-danger-fg"
+          className="inline-flex items-center gap-1.5 text-[15px] font-semibold tracking-[-0.01em] text-destructive"
         >
           <AlertTriangle aria-hidden="true" className="size-4" />
           Delivery issues
@@ -141,7 +141,7 @@ export function DeliveryIssuesSection({
         Retries continue automatically up to 5 attempts. Dead-lettered items
         stay here until the cause is fixed.
       </p>
-      <ul className="mt-3 divide-y divide-[#f4ded9]">
+      <ul className="mt-3 divide-y divide-destructive/20">
         {rows.map((row) => (
           <li key={row.key} className="py-2.5 first:pt-0.5">
             <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
@@ -154,14 +154,14 @@ export function DeliveryIssuesSection({
               </span>
             </div>
             {row.error ? (
-              <p className="mt-0.5 text-xs leading-snug text-danger-fg [overflow-wrap:anywhere]">
+              <p className="mt-0.5 text-xs leading-snug text-destructive [overflow-wrap:anywhere]">
                 {row.error}
               </p>
             ) : null}
           </li>
         ))}
       </ul>
-      <p className="mt-2.5 border-t border-[#f4ded9] pt-2.5 text-xs leading-snug text-muted-foreground">
+      <p className="mt-2.5 border-t border-destructive/20 pt-2.5 text-xs leading-snug text-muted-foreground">
         {plural(
           failures.domainEvents.count,
           "dead-lettered system event",
@@ -243,7 +243,7 @@ export function FilesAttentionSection({ files }: { files: FilesAttention }) {
         {files.countsCapped ? " (Recent window scanned.)" : ""}
       </p>
       {rows.length > 0 ? (
-        <ul className="mt-3.5 divide-y divide-border-soft overflow-hidden rounded-xl border border-border-soft">
+        <ul className="mt-3.5 divide-y divide-border overflow-hidden rounded-xl border border-border">
           {rows.map(({ file, count }) => {
             const meta = `${file.uploadedByName} · ${relativeLabel(file.createdAt)}`;
             return (
@@ -253,7 +253,7 @@ export function FilesAttentionSection({ files }: { files: FilesAttention }) {
               >
                 <span
                   aria-hidden="true"
-                  className="flex size-[30px] shrink-0 items-center justify-center rounded-lg bg-[#f4f2f8] text-muted-foreground"
+                  className="flex size-[30px] shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground"
                 >
                   {file.mimeType.startsWith("image/") ? (
                     <ImageIcon className="size-4" />
@@ -278,7 +278,7 @@ export function FilesAttentionSection({ files }: { files: FilesAttention }) {
                 {count > 1 ? (
                   <span
                     aria-hidden="true"
-                    className="shrink-0 rounded-full bg-danger-bg px-1.5 py-0.5 font-mono text-xs font-semibold leading-snug text-danger-fg tabular-nums"
+                    className="shrink-0 rounded-full bg-destructive/10 px-1.5 py-0.5 font-mono text-xs font-semibold leading-snug text-destructive tabular-nums"
                   >
                     ×{count}
                   </span>

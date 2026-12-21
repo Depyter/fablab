@@ -117,7 +117,7 @@ export function SignInPanel({ reason }: { reason?: string }) {
               </Field>
             </FieldGroup>
             {error ? (
-              <p role="alert" className="text-sm text-danger-fg">
+              <p role="alert" className="text-sm text-destructive">
                 {error}
               </p>
             ) : null}
