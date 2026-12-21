@@ -125,8 +125,8 @@ all inputs (incl. `aria-labelledby` on the showcase radio group, verified via
   `listConversations`) as an edge-to-edge full-height workspace matching the
   Calendar shell bypass, with an sr-only `h1` and no page heading. Conversation
   list: search + All/Unread filters, collapsible conversations, real thread
-  links with unread badges/archived labels, new-conversation side sheet
-  (two-column form on wider screens) and new-thread dialog
+  links with unread badges/archived labels, compact single-column
+  new-conversation side sheet and new-thread dialog
   (`createConversation`, `createThread`). Thread pane: `getMessagesPaginated`
   history with load-older and stable scroll-to-latest, day dividers, grouped
   sender rows, system cards, flagged-message notice, image/video/file
