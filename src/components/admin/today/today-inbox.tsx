@@ -22,10 +22,8 @@ import {
 } from "@/components/admin/shared/format";
 import { PageHeader } from "@/components/admin/shared/page-header";
 import { EmptyState, ErrorState } from "@/components/admin/shared/states";
-import {
-  DeliveryIssuesSection,
-  FilesAttentionSection,
-} from "@/components/admin/today/today-sections";
+import { DeliveryIssuesSection } from "@/components/admin/today/today-sections";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
@@ -480,15 +478,44 @@ export function TodayInbox() {
     },
   ];
 
-  const filesAttention = data.filesAttention;
-  const hasFiles =
-    filesAttention.flaggedCount > 0 || filesAttention.pendingCount > 0;
   const deliveryTotal =
     data.deliveryFailures.domainEvents.count +
     data.deliveryFailures.webhooks.count +
     data.deliveryFailures.notifications.count;
   const hasDelivery = deliveryTotal > 0;
-  const hasOps = hasDelivery || hasFiles;
+  const scheduleItems = data.todaySchedule?.items ?? [];
+  const scheduleTimeZone = data.todaySchedule?.timeZone;
+
+  const formatScheduleTime = (ts: number) =>
+    new Intl.DateTimeFormat(undefined, {
+      hour: "numeric",
+      minute: "2-digit",
+      ...(scheduleTimeZone ? { timeZone: scheduleTimeZone } : {}),
+    }).format(ts);
+
+  const scheduleNextStep = (
+    row: (typeof scheduleItems)[number],
+  ): { label: string; needsAction: boolean } => {
+    if (row.status === "completed") {
+      return { label: "Completed", needsAction: false };
+    }
+    if (row.status === "pending") {
+      return { label: "Review booking", needsAction: true };
+    }
+    if (row.totalPaidCents < row.totalCents) {
+      return {
+        label: `Collect ${formatPHP(row.totalCents - row.totalPaidCents)}`,
+        needsAction: true,
+      };
+    }
+    if (row.kind === "service_job" && !row.assignedStaffProfileId) {
+      return { label: "Assign staff", needsAction: true };
+    }
+    if (row.status === "claimed") {
+      return { label: "Claimed", needsAction: false };
+    }
+    return { label: "Ready", needsAction: false };
+  };
 
   const visibleGroups =
     filter === "all"
@@ -531,12 +558,7 @@ export function TodayInbox() {
   return (
     <div className="grid gap-6">
       {header}
-      <div
-        className={cn(
-          "grid items-start gap-4 sm:gap-5",
-          hasOps ? "xl:grid-cols-[minmax(0,1fr)_340px]" : "max-w-[48.75rem]",
-        )}
-      >
+      <div className="grid items-start gap-4 sm:gap-5 xl:grid-cols-[minmax(0,1fr)_360px]">
         {waitingCount === 0 ? (
           <section aria-labelledby="queue-heading" className="min-w-0">
             <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
@@ -595,19 +617,95 @@ export function TodayInbox() {
           </section>
         )}
 
-        {hasOps ? (
-          <div
-            className={cn(
-              "grid min-w-0 gap-4 sm:gap-5",
-              hasDelivery && hasFiles
-                ? "md:grid-cols-2 xl:grid-cols-1"
-                : "md:max-w-[340px]",
-            )}
-          >
+        <div className="grid min-w-0 gap-4 sm:gap-5">
+          <section aria-labelledby="today-schedule-heading" className="min-w-0">
+            <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
+              <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3.5 sm:px-5">
+                <h2
+                  id="today-schedule-heading"
+                  className="text-base leading-snug font-semibold tracking-[-0.012em]"
+                >
+                  Happening today
+                </h2>
+                {scheduleItems.length > 0 ? (
+                  <span className="rounded-full bg-muted px-1.5 py-0.5 font-mono text-xs leading-snug font-medium text-muted-foreground tabular-nums">
+                    {scheduleItems.length}
+                  </span>
+                ) : null}
+              </div>
+              {scheduleItems.length === 0 ? (
+                <p className="px-5 py-6 text-[13px] text-muted-foreground">
+                  Nothing scheduled for today.
+                </p>
+              ) : (
+                <ul className="divide-y divide-border">
+                  {scheduleItems.map((row) => {
+                    const nextStep = scheduleNextStep(row);
+                    return (
+                      <li key={row.bookingId}>
+                        <Link
+                          to="/admin/bookings/$bookingId"
+                          params={{ bookingId: row.bookingId }}
+                          className={LINK_ROW_CLASS}
+                        >
+                          <span className="min-w-0 flex-1">
+                            <RowTitleLine>
+                              <RowTitle underlineOnRowHover>
+                                {row.title}
+                              </RowTitle>
+                              <BookingTypeBadge kind={row.kind} />
+                            </RowTitleLine>
+                            <RowMeta
+                              items={[
+                                {
+                                  key: "time",
+                                  content: (
+                                    <span className="tabular-nums">
+                                      {formatScheduleTime(row.startsAt)}–
+                                      {formatScheduleTime(row.endsAt)}
+                                    </span>
+                                  ),
+                                },
+                                {
+                                  key: "participant",
+                                  content: row.participantName,
+                                },
+                              ]}
+                            />
+                          </span>
+                          <span
+                            className={cn(
+                              "hidden shrink-0 items-center sm:inline-flex",
+                            )}
+                          >
+                            <Badge
+                              variant={
+                                nextStep.needsAction ? "secondary" : "outline"
+                              }
+                            >
+                              {nextStep.label}
+                            </Badge>
+                          </span>
+                          <ChevronRight
+                            aria-hidden="true"
+                            className="shrink-0 text-muted-foreground sm:hidden"
+                          />
+                        </Link>
+                        <p className="px-4 pb-3 text-xs text-muted-foreground sm:hidden">
+                          Next: {nextStep.label}
+                        </p>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          </section>
+
+          {hasDelivery ? (
             <DeliveryIssuesSection failures={data.deliveryFailures} />
-            <FilesAttentionSection files={data.filesAttention} />
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </div>
     </div>
   );

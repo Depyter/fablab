@@ -1,12 +1,14 @@
 // Staff inbox aggregate for the admin shell: one bounded, org-scoped read
 // that groups everything waiting on a person_oldest bookings awaiting a
 // decision, unverified money, pending registration approvals, payment
-// intents about to expire, dead-lettered deliveries, and flagged files.
+// intents about to expire, dead-lettered deliveries, flagged files, and
+// the bookings scheduled for today in the org timezone.
 // Severity ordering is a frontend concern; this query only collects the
 // bounded sections. Staff tier only (owner/admin/staff, or a platform
 // admin), mirroring filesGateway/admin.
 import { ConvexError } from "convex/values";
 import { hasPlatformPrivilege } from "../../shared/policy";
+import { zonedDayBounds } from "../../shared/zonedTime";
 import type { Doc, Id } from "../_generated/dataModel";
 import {
   type Actor,
@@ -170,6 +172,91 @@ export const getStaffInbox = authzQuery({
         amountCents: intent.amountCents,
         expiresAt: intent.expiresAt,
         provider: intent.provider,
+      });
+    }
+
+    // Happening today: bookings whose lines (or linked occurrence) start
+    // today in the org timezone, deduped per booking and sorted by start.
+    // Cancelled/rejected bookings are dropped; completion/payment state
+    // rides along so the UI can derive the single next step per row.
+    const todayBounds = zonedDayBounds(org.timeZone, now);
+    const scheduleByBooking = new Map<
+      Id<"bookings">,
+      { startsAt: number; endsAt: number }
+    >();
+    const mergeScheduleWindow = (
+      bookingId: Id<"bookings">,
+      startsAt: number,
+      endsAt: number,
+    ) => {
+      const existing = scheduleByBooking.get(bookingId);
+      if (!existing) {
+        scheduleByBooking.set(bookingId, { startsAt, endsAt });
+        return;
+      }
+      existing.startsAt = Math.min(existing.startsAt, startsAt);
+      existing.endsAt = Math.max(existing.endsAt, endsAt);
+    };
+    const todayLines = await ctx.db
+      .query("bookingLines")
+      .withIndex("by_org_start", (q) =>
+        q
+          .eq("organizationId", org._id)
+          .gte("startsAt", todayBounds.startMs)
+          .lt("startsAt", todayBounds.endMs),
+      )
+      .take(200);
+    for (const line of todayLines) {
+      mergeScheduleWindow(line.bookingId, line.startsAt, line.endsAt);
+    }
+    const todayOccurrences = await ctx.db
+      .query("occurrences")
+      .withIndex("by_org_start", (q) =>
+        q
+          .eq("organizationId", org._id)
+          .gte("startsAt", todayBounds.startMs)
+          .lt("startsAt", todayBounds.endMs),
+      )
+      .take(50);
+    for (const occurrence of todayOccurrences) {
+      if (occurrence.status === "cancelled") continue;
+      const occurrenceBookings = await ctx.db
+        .query("bookings")
+        .withIndex("by_occurrence", (q) => q.eq("occurrenceId", occurrence._id))
+        .take(25);
+      for (const booking of occurrenceBookings) {
+        mergeScheduleWindow(
+          booking._id,
+          occurrence.startsAt,
+          occurrence.endsAt,
+        );
+      }
+    }
+    const todayScheduleItems = [];
+    const sortedSchedule = [...scheduleByBooking.entries()].sort(
+      (a, b) => a[1].startsAt - b[1].startsAt || a[0].localeCompare(b[0]),
+    );
+    for (const [bookingId, window] of sortedSchedule) {
+      if (todayScheduleItems.length >= SECTION_LIMIT) break;
+      const booking = await ctx.db.get("bookings", bookingId);
+      if (!booking || booking.organizationId !== org._id) continue;
+      if (booking.status === "cancelled" || booking.status === "rejected") {
+        continue;
+      }
+      todayScheduleItems.push({
+        bookingId: booking._id,
+        title: booking.title,
+        kind: booking.kind,
+        participantName: await profileName(booking.participantProfileId),
+        startsAt: window.startsAt,
+        endsAt: window.endsAt,
+        status: booking.status,
+        totalCents: booking.totalCents,
+        totalPaidCents: booking.totalPaidCents,
+        assignedStaffProfileId: booking.assignedStaffProfileId ?? null,
+        assignedStaffName: booking.assignedStaffProfileId
+          ? await profileName(booking.assignedStaffProfileId)
+          : null,
       });
     }
 
@@ -350,6 +437,12 @@ export const getStaffInbox = authzQuery({
         flaggedCount: flaggedCombined.length,
         pendingCount: pendingFileCount,
         countsCapped: filesCountsCapped,
+      },
+      todaySchedule: {
+        timeZone: org.timeZone,
+        dayStart: todayBounds.startMs,
+        dayEnd: todayBounds.endMs,
+        items: todayScheduleItems,
       },
       generatedAt: now,
     };

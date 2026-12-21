@@ -613,4 +613,93 @@ describe("admin inbox (getStaffInbox)", () => {
     );
     expect(inbox.filesAttention.pendingCount).toBe(1);
   });
+
+  test("todaySchedule lists today's bookings deduped, sorted, without cancelled/tomorrow rows", async () => {
+    const ctx = await setupUsers();
+    const org = await setupInboxOrg(ctx);
+    const now = Date.now();
+
+    const insertScheduleBooking = async (
+      title: string,
+      status: "approved" | "cancelled",
+      startsAt: number,
+    ): Promise<Id<"bookings">> =>
+      await ctx.t.run(async (c) => {
+        const bookingId = await c.db.insert("bookings", {
+          organizationId: org.organizationId,
+          kind: "service_job",
+          participantProfileId: org.eve.id,
+          title,
+          description: "Seeded today-schedule booking",
+          notes: "",
+          status,
+          totalCents: 10_000,
+          totalPaidCents: 4_000,
+          stockAllocated: false,
+        });
+        await c.db.insert("bookingLines", {
+          organizationId: org.organizationId,
+          bookingId,
+          itemId: "laser",
+          description: "Laser time",
+          startsAt,
+          endsAt: startsAt + 3_600_000,
+          quantity: 60,
+          setupFeeCents: 0,
+          timeCostCents: 10_000,
+          materialCostCents: 0,
+          lineTotalCents: 10_000,
+          rateCents: 10_000,
+          unitName: "minute",
+          durationMinutes: 60,
+        });
+        // A second line for the same booking must dedupe to one row.
+        await c.db.insert("bookingLines", {
+          organizationId: org.organizationId,
+          bookingId,
+          itemId: "laser",
+          description: "Laser time (second line)",
+          startsAt: startsAt + 3_600_000,
+          endsAt: startsAt + 7_200_000,
+          quantity: 60,
+          setupFeeCents: 0,
+          timeCostCents: 10_000,
+          materialCostCents: 0,
+          lineTotalCents: 10_000,
+          rateCents: 10_000,
+          unitName: "minute",
+          durationMinutes: 60,
+        });
+        return bookingId;
+      });
+
+    const todayBookingId = await insertScheduleBooking(
+      "Today Laser Job",
+      "approved",
+      now,
+    );
+    await insertScheduleBooking(
+      "Tomorrow Laser Job",
+      "approved",
+      now + 48 * 3_600_000,
+    );
+    await insertScheduleBooking("Cancelled Today Job", "cancelled", now);
+
+    const inbox = await org.dana.t.query(api.admin.inbox.getStaffInbox, {
+      organizationId: org.organizationId,
+    });
+
+    expect(inbox.todaySchedule.timeZone).toBe("Asia/Manila");
+    expect(inbox.todaySchedule.dayStart).toBeLessThanOrEqual(now);
+    expect(inbox.todaySchedule.dayEnd).toBeGreaterThan(now);
+    expect(inbox.todaySchedule.items).toHaveLength(1);
+    expect(inbox.todaySchedule.items[0].bookingId).toBe(todayBookingId);
+    expect(inbox.todaySchedule.items[0].title).toBe("Today Laser Job");
+    expect(inbox.todaySchedule.items[0].participantName).toBe(
+      "Eve Inbox Member",
+    );
+    expect(inbox.todaySchedule.items[0].status).toBe("approved");
+    expect(inbox.todaySchedule.items[0].totalPaidCents).toBe(4_000);
+    expect(inbox.todaySchedule.items[0].assignedStaffProfileId).toBeNull();
+  });
 });
