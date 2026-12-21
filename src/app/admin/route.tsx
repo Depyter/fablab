@@ -24,7 +24,6 @@ import { initialsOf } from "@/components/admin/shared/format";
 import { SignInPanel } from "@/components/admin/shell/sign-in-panel";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
-import { Separator } from "@/components/ui/separator";
 import {
   Sidebar,
   SidebarContent,
@@ -75,18 +74,6 @@ const NAV_ITEMS: Array<NavItem> = [
   { label: "Files", to: "/admin/files", icon: FolderOpen },
   { label: "Settings", to: "/admin/settings", icon: Settings },
 ];
-
-function pageTitleFor(pathname: string): string {
-  if (pathname.startsWith("/admin/bookings/")) return "Booking";
-  if (pathname.startsWith("/admin/bookings")) return "Bookings";
-  if (pathname.startsWith("/admin/calendar")) return "Calendar";
-  if (pathname.startsWith("/admin/catalogue")) return "Catalogue";
-  if (pathname.startsWith("/admin/people")) return "People";
-  if (pathname.startsWith("/admin/money")) return "Money";
-  if (pathname.startsWith("/admin/files")) return "Files";
-  if (pathname.startsWith("/admin/settings")) return "Settings";
-  return "Today";
-}
 
 function isNavActive(item: NavItem, pathname: string): boolean {
   if (item.to === "/admin/today") {
@@ -204,9 +191,6 @@ function AdminNav({ todayBadge }: { todayBadge?: string }) {
 }
 
 function AdminLayout() {
-  const pathname = useRouterState({
-    select: (state) => state.location.pathname,
-  });
   // Gate on the Better Auth session first: Convex queries stay pending
   // indefinitely when there is no signed-in session (expectAuth client),
   // so signed-out visitors must not wait on getMyProfile to see sign-in.
@@ -349,12 +333,7 @@ function AdminLayout() {
       </Sidebar>
       <SidebarInset className="min-w-0">
         <header className="sticky top-0 z-20 flex h-14 items-center gap-2 border-b border-border bg-background/95 px-4 backdrop-blur sm:px-6">
-          <SidebarTrigger />
-          <Separator orientation="vertical" className="h-4" />
-          <span className="truncate font-medium">{pageTitleFor(pathname)}</span>
-          <span className="ml-auto hidden font-mono text-[11px] tracking-wide text-muted-foreground sm:block">
-            FABLAB ADMIN
-          </span>
+          <SidebarTrigger size="icon" />
         </header>
         <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6">
           <Outlet />

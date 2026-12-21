@@ -230,16 +230,19 @@ export function BookingDetail({ bookingId }: { bookingId: Id<"bookings"> }) {
           ) : (
             <ul className="grid gap-2">
               {detail.files.map((file) => (
-                <li key={file.fileId} className="flex items-baseline gap-3">
+                <li
+                  key={file.fileId}
+                  className="flex min-w-0 items-baseline gap-3"
+                >
                   <a
                     href={file.url}
                     target="_blank"
                     rel="noreferrer"
-                    className="font-medium text-primary underline-offset-4 hover:underline"
+                    className="min-w-0 truncate font-medium text-primary underline-offset-4 hover:underline"
                   >
                     {file.originalName}
                   </a>
-                  <span className="text-sm text-muted-foreground">
+                  <span className="shrink-0 text-sm text-muted-foreground">
                     {file.mimeType}
                   </span>
                 </li>

@@ -4,7 +4,6 @@
 import { Link } from "@tanstack/react-router";
 import { Clock, FolderOpen } from "lucide-react";
 import { relativeLabel } from "@/components/admin/shared/format";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -214,10 +213,7 @@ export function QuietLogCard({ waitingCount }: { waitingCount: number }) {
   return (
     <Card className="rounded-2xl">
       <CardHeader>
-        <div className="flex flex-wrap items-center gap-2">
-          <CardTitle className="text-base font-medium">Quiet log</CardTitle>
-          <Badge variant="secondary">Done</Badge>
-        </div>
+        <CardTitle className="text-base font-medium">Quiet log</CardTitle>
         <CardDescription>
           {waitingCount === 0
             ? "Nothing needs you right now. New bookings, payments and approvals will land above as they arrive."

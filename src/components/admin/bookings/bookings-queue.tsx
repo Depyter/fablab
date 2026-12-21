@@ -83,7 +83,7 @@ export function BookingsQueue() {
           onValueChange={(value) => setFilter(value as StatusFilter)}
           className="min-w-0"
         >
-          <TabsList className="h-auto flex-wrap justify-start">
+          <TabsList className="group-data-horizontal/tabs:h-auto h-auto flex-wrap justify-start">
             {STATUS_FILTERS.map((item) => (
               <TabsTrigger key={item.value} value={item.value}>
                 {item.label}
@@ -149,73 +149,79 @@ export function BookingsQueue() {
         </Card>
       ) : (
         <Card className="overflow-hidden rounded-2xl">
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-160 text-sm">
-              <thead>
-                <tr className="border-b border-border text-left">
-                  <th className="px-4 py-3 font-mono text-[11px] font-medium tracking-wide text-muted-foreground">
-                    BOOKING
-                  </th>
-                  <th className="px-4 py-3 font-mono text-[11px] font-medium tracking-wide text-muted-foreground">
-                    PARTICIPANT
-                  </th>
-                  <th className="px-4 py-3 font-mono text-[11px] font-medium tracking-wide text-muted-foreground">
-                    CREATED
-                  </th>
-                  <th className="px-4 py-3 text-right font-mono text-[11px] font-medium tracking-wide text-muted-foreground">
-                    TOTAL
-                  </th>
-                  <th className="px-4 py-3 font-mono text-[11px] font-medium tracking-wide text-muted-foreground">
-                    STATUS
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {visibleBookings.map((booking) => (
-                  <tr
-                    key={booking._id}
-                    className="cursor-pointer border-b border-border transition-colors last:border-b-0 hover:bg-muted/50"
-                    onClick={() => {
-                      void navigate({
-                        to: "/admin/bookings/$bookingId",
-                        params: { bookingId: booking._id },
-                      });
-                    }}
-                  >
-                    <td className="px-4 py-3">
-                      <Link
-                        to="/admin/bookings/$bookingId"
-                        params={{ bookingId: booking._id }}
-                        className="font-medium hover:underline"
-                        onClick={(event) => event.stopPropagation()}
-                      >
-                        {booking.title}
-                      </Link>
-                      <div className="mt-1">
-                        <BookingTypeBadge kind={booking.kind} />
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 text-muted-foreground">
-                      <span title={booking.participantProfileId}>
-                        {nameByProfileId.get(booking.participantProfileId) ??
-                          (membersQuery.data ? "Former member" : "—")}
-                      </span>
-                    </td>
-                    <td className="whitespace-nowrap px-4 py-3 text-muted-foreground">
-                      {formatDateTime(
-                        booking.createdAt ?? booking._creationTime,
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-right font-medium tabular-nums">
-                      {formatPHP(booking.totalCents)}
-                    </td>
-                    <td className="px-4 py-3">
-                      <BookingStatusPill status={booking.status} />
-                    </td>
+          <div className="relative">
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-160 text-sm">
+                <thead>
+                  <tr className="border-b border-border text-left">
+                    <th className="px-4 py-3 font-mono text-[11px] font-medium tracking-wide text-muted-foreground">
+                      BOOKING
+                    </th>
+                    <th className="px-4 py-3 font-mono text-[11px] font-medium tracking-wide text-muted-foreground">
+                      PARTICIPANT
+                    </th>
+                    <th className="px-4 py-3 font-mono text-[11px] font-medium tracking-wide text-muted-foreground">
+                      CREATED
+                    </th>
+                    <th className="px-4 py-3 text-right font-mono text-[11px] font-medium tracking-wide text-muted-foreground">
+                      TOTAL
+                    </th>
+                    <th className="px-4 py-3 font-mono text-[11px] font-medium tracking-wide text-muted-foreground">
+                      STATUS
+                    </th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {visibleBookings.map((booking) => (
+                    <tr
+                      key={booking._id}
+                      className="cursor-pointer border-b border-border transition-colors last:border-b-0 hover:bg-muted/50"
+                      onClick={() => {
+                        void navigate({
+                          to: "/admin/bookings/$bookingId",
+                          params: { bookingId: booking._id },
+                        });
+                      }}
+                    >
+                      <td className="px-4 py-3">
+                        <Link
+                          to="/admin/bookings/$bookingId"
+                          params={{ bookingId: booking._id }}
+                          className="font-medium hover:underline"
+                          onClick={(event) => event.stopPropagation()}
+                        >
+                          {booking.title}
+                        </Link>
+                        <div className="mt-1">
+                          <BookingTypeBadge kind={booking.kind} />
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-muted-foreground">
+                        <span title={booking.participantProfileId}>
+                          {nameByProfileId.get(booking.participantProfileId) ??
+                            (membersQuery.data ? "Former member" : "—")}
+                        </span>
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3 text-muted-foreground">
+                        {formatDateTime(
+                          booking.createdAt ?? booking._creationTime,
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right font-medium tabular-nums">
+                        {formatPHP(booking.totalCents)}
+                      </td>
+                      <td className="px-4 py-3">
+                        <BookingStatusPill status={booking.status} />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-y-0 right-0 w-10 bg-gradient-to-l from-card to-transparent sm:hidden"
+            />
           </div>
         </Card>
       )}

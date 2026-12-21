@@ -10,7 +10,7 @@ import { WebhooksSection } from "./webhooks-section";
 
 export function SettingsPage() {
   return (
-    <div className="mx-auto grid w-full max-w-6xl gap-6 px-4 py-8 sm:px-6">
+    <div className="mx-auto grid w-full min-w-0 max-w-6xl gap-6 py-8">
       <header className="grid gap-1">
         <p className="font-mono text-[11px] tracking-widest text-muted-foreground uppercase">
           Admin · Settings
@@ -21,8 +21,8 @@ export function SettingsPage() {
         </p>
       </header>
 
-      <Tabs defaultValue="organization" className="gap-4">
-        <TabsList>
+      <Tabs defaultValue="organization" className="min-w-0 gap-4">
+        <TabsList className="max-w-full justify-start overflow-x-auto">
           <TabsTrigger value="organization">Organization</TabsTrigger>
           <TabsTrigger value="notifications">Notifications</TabsTrigger>
           <TabsTrigger value="announcements">Announcements</TabsTrigger>

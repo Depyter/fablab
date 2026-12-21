@@ -119,18 +119,22 @@ export function AttentionList() {
                 params={{ bookingId: booking._id }}
                 className="group flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg px-2 py-2.5 transition-colors hover:bg-muted/60"
               >
-                <span className="min-w-0 flex-1 truncate font-medium group-hover:underline">
+                <span className="min-w-0 flex-1 basis-44 font-medium group-hover:underline">
                   {booking.title}
                 </span>
-                <BookingTypeBadge kind={booking.kind} />
-                <StatusPill status={booking.status} />
-                <span className="text-sm text-muted-foreground">
+                <span className="shrink-0">
+                  <BookingTypeBadge kind={booking.kind} />
+                </span>
+                <span className="shrink-0">
+                  <StatusPill status={booking.status} />
+                </span>
+                <span className="shrink-0 text-sm whitespace-nowrap text-muted-foreground">
                   Due{" "}
                   <span className="font-medium text-foreground tabular-nums">
                     {formatPHP(dueCents)}
                   </span>
                 </span>
-                <ArrowRight className="size-4 text-muted-foreground" />
+                <ArrowRight className="size-4 shrink-0 text-muted-foreground" />
               </Link>
             ))}
             {withDue.length > shown.length ? (

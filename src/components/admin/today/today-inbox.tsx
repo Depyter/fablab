@@ -40,7 +40,7 @@ function RowShell({
 }: {
   title: string;
   meta: string;
-  pill: React.ReactNode;
+  pill?: React.ReactNode;
   children?: React.ReactNode;
   action: React.ReactNode;
 }) {
@@ -51,7 +51,7 @@ function RowShell({
         <p className="truncate text-sm text-muted-foreground">{meta}</p>
         {children}
       </div>
-      <div className="hidden shrink-0 sm:block">{pill}</div>
+      {pill ? <div className="hidden shrink-0 sm:block">{pill}</div> : null}
       <div className="shrink-0">{action}</div>
     </div>
   );
@@ -138,12 +138,6 @@ export function TodayInbox() {
         <p className="font-mono text-[11px] tracking-widest text-muted-foreground">
           {formatDayLine(new Date())} · MAIN LAB
         </p>
-        {data && waitingCount > 0 ? (
-          <p className="text-sm text-muted-foreground">
-            {waitingCount} {waitingCount === 1 ? "thing needs" : "things need"}{" "}
-            you.
-          </p>
-        ) : null}
       </header>
 
       {inboxQuery.isPending ? (
@@ -207,7 +201,6 @@ export function TodayInbox() {
                       key={row.bookingId}
                       title={row.title}
                       meta={`${row.participantName} · ${waitingLabel(row.waitingSince)}`}
-                      pill={<Badge>Waiting for review</Badge>}
                       action={
                         <Button size="sm" asChild>
                           <Link
