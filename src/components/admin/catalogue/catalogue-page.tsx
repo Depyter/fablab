@@ -20,7 +20,7 @@ export function AdminCataloguePage() {
           <TabsTrigger value="pricing">Price books</TabsTrigger>
         </TabsList>
         <TabsContent value="services">
-          <div className="grid gap-8">
+          <div className="grid items-start gap-8 lg:grid-cols-2">
             <ServicesSection />
             <OccurrencesSection />
           </div>
