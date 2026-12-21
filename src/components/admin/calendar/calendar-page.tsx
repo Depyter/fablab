@@ -1,11 +1,20 @@
 import { api } from "@convex/_generated/api";
+import type { Id } from "@convex/_generated/dataModel";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import * as React from "react";
+import { BookingPeekSheet } from "@/components/admin/bookings/booking-peek-sheet";
 import { ErrorState } from "@/components/admin/shared/states";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { bookingTypeColor, workshopAccent } from "@/lib/type-colors";
@@ -121,6 +130,9 @@ export function AdminCalendarPage() {
   const [anchor, setAnchor] = React.useState<Date>(today);
   const [selectedDay, setSelectedDay] = React.useState<Date | undefined>(today);
   const [sheetOpen, setSheetOpen] = React.useState(false);
+  const [peekBookingId, setPeekBookingId] =
+    React.useState<Id<"bookings"> | null>(null);
+  const [slotItem, setSlotItem] = React.useState<CalendarItemLike | null>(null);
   const [tab, setTab] = React.useState<CalendarTab>("services");
 
   const { startTime, endTime } = React.useMemo(
@@ -285,6 +297,14 @@ export function AdminCalendarPage() {
   }, []);
 
   const todayKey = dayKey(today);
+  const slotPresentation = slotItem
+    ? blockPresentation(slotItem, tab, serviceById)
+    : null;
+  const slotResourceName = slotItem?.resourceId
+    ? (frameQuery.data?.resources ?? []).find(
+        (resource) => resource._id === slotItem.resourceId,
+      )?.name
+    : undefined;
   const skeletonBlocks = [
     { day: 0, startHour: 9, durationHours: 2 },
     { day: 1, startHour: 10, durationHours: 2 },
@@ -351,7 +371,7 @@ export function AdminCalendarPage() {
         </div>
 
         <ScrollArea className="min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:h-full">
-          <div className="flex h-full min-h-[420px] min-w-[640px] flex-col">
+          <div className="flex h-full min-h-[420px] min-w-[640px] flex-col px-3 py-3 sm:px-4 sm:py-4">
             <div className="grid grid-cols-[3rem_repeat(7,minmax(0,1fr))]">
               <div aria-hidden="true" />
               {weekDays.map((day, index) => {
@@ -484,7 +504,13 @@ export function AdminCalendarPage() {
                           type="button"
                           aria-haspopup="dialog"
                           aria-label={`${presentation.title}, ${fullLabel}, ${formatTimeRange(placed.segmentStart, placed.segmentEnd)}`}
-                          onClick={() => openDay(day)}
+                          onClick={() =>
+                            placed.item.projectId
+                              ? setPeekBookingId(
+                                  placed.item.projectId as Id<"bookings">,
+                                )
+                              : setSlotItem(placed.item)
+                          }
                           className={
                             presentation.redacted
                               ? "absolute flex flex-col items-start gap-0.5 overflow-hidden rounded-md border border-dashed border-border bg-muted px-1.5 py-1 text-left text-muted-foreground hover:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
@@ -532,6 +558,96 @@ export function AdminCalendarPage() {
           </div>
         </ScrollArea>
       </div>
+
+      <BookingPeekSheet
+        bookingId={peekBookingId}
+        onOpenChange={(open) => {
+          if (!open) setPeekBookingId(null);
+        }}
+      />
+
+      {slotItem && slotPresentation ? (
+        <Sheet
+          open
+          onOpenChange={(open) => {
+            if (!open) setSlotItem(null);
+          }}
+        >
+          <SheetContent side="right" wide className="flex flex-col">
+            <SheetHeader>
+              <SheetTitle>{slotPresentation.title}</SheetTitle>
+              <SheetDescription>
+                {slotPresentation.redacted
+                  ? "Reserved resource slot."
+                  : "Workshop availability."}
+              </SheetDescription>
+            </SheetHeader>
+            <ScrollArea className="min-h-0 flex-1">
+              <div className="grid gap-4 px-4 pb-4 sm:px-6 sm:pb-6">
+                <dl className="grid gap-x-6 gap-y-4 sm:grid-cols-2">
+                  <div className="grid gap-0.5">
+                    <dt className="text-xs font-medium text-muted-foreground">
+                      Day
+                    </dt>
+                    <dd className="text-sm font-medium">
+                      {new Date(slotItem.startTime).toLocaleDateString(
+                        "en-PH",
+                        {
+                          dateStyle: "full",
+                        },
+                      )}
+                    </dd>
+                  </div>
+                  <div className="grid gap-0.5">
+                    <dt className="text-xs font-medium text-muted-foreground">
+                      Time
+                    </dt>
+                    <dd className="text-sm font-medium tabular-nums">
+                      {formatTimeRange(slotItem.startTime, slotItem.endTime)}
+                    </dd>
+                  </div>
+                  {slotItem.serviceId ? (
+                    <div className="grid gap-0.5">
+                      <dt className="text-xs font-medium text-muted-foreground">
+                        Service
+                      </dt>
+                      <dd className="text-sm font-medium">
+                        {serviceById.get(slotItem.serviceId)?.name ?? "—"}
+                      </dd>
+                    </div>
+                  ) : null}
+                  {slotResourceName ? (
+                    <div className="grid gap-0.5">
+                      <dt className="text-xs font-medium text-muted-foreground">
+                        Resource
+                      </dt>
+                      <dd className="text-sm font-medium">
+                        {slotResourceName}
+                      </dd>
+                    </div>
+                  ) : null}
+                  {slotPresentation.redacted ? null : (
+                    <div className="grid gap-0.5">
+                      <dt className="text-xs font-medium text-muted-foreground">
+                        Availability
+                      </dt>
+                      <dd className="text-sm font-medium">
+                        {slotItem.clientName}
+                      </dd>
+                    </div>
+                  )}
+                </dl>
+                {slotPresentation.redacted ? (
+                  <p className="text-sm text-muted-foreground">
+                    Booking details are hidden for reserved slots. Open the day
+                    view from the timeline to see the full schedule.
+                  </p>
+                ) : null}
+              </div>
+            </ScrollArea>
+          </SheetContent>
+        </Sheet>
+      ) : null}
 
       <CalendarDaySheet
         open={sheetOpen}

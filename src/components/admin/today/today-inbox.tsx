@@ -9,16 +9,10 @@ import { convexQuery } from "@convex-dev/react-query";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useMutation } from "convex/react";
-import {
-  ArrowRight,
-  Check,
-  ChevronRight,
-  ExternalLink,
-  LoaderCircle,
-} from "lucide-react";
+import { ArrowRight, Check, ChevronRight, LoaderCircle } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { BookingDetail } from "@/components/admin/bookings/booking-detail";
+import { BookingPeekSheet } from "@/components/admin/bookings/booking-peek-sheet";
 import { BookingTypeBadge } from "@/components/admin/shared/badges";
 import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import {
@@ -32,14 +26,6 @@ import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import { DeliveryIssuesSection } from "@/components/admin/today/today-sections";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { ScrollArea } from "@/components/ui/scroll-area";
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 
@@ -811,39 +797,12 @@ export function TodayInbox() {
         </div>
       </div>
 
-      {peekBookingId ? (
-        <Sheet
-          open
-          onOpenChange={(open) => {
-            if (!open) setPeekBookingId(null);
-          }}
-        >
-          <SheetContent side="right" wide className="flex flex-col">
-            <SheetHeader>
-              <SheetTitle className="sr-only">Booking preview</SheetTitle>
-              <SheetDescription className="sr-only">
-                Review and act on this booking without leaving Today.
-              </SheetDescription>
-              <div className="flex">
-                <Button asChild>
-                  <Link
-                    to="/admin/bookings/$bookingId"
-                    params={{ bookingId: peekBookingId }}
-                  >
-                    Open full page
-                    <ExternalLink aria-hidden="true" />
-                  </Link>
-                </Button>
-              </div>
-            </SheetHeader>
-            <ScrollArea className="min-h-0 flex-1">
-              <div className="px-4 pb-4 sm:px-6 sm:pb-6">
-                <BookingDetail bookingId={peekBookingId} inPeek />
-              </div>
-            </ScrollArea>
-          </SheetContent>
-        </Sheet>
-      ) : null}
+      <BookingPeekSheet
+        bookingId={peekBookingId}
+        onOpenChange={(open) => {
+          if (!open) setPeekBookingId(null);
+        }}
+      />
     </div>
   );
 }
