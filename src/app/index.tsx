@@ -150,6 +150,7 @@ import {
   ViewHeaderMain,
   ViewHeaderRow,
 } from "@/components/ui/view-header";
+import { BOOKING_TYPE_COLORS } from "@/lib/type-colors";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/")({
@@ -319,6 +320,11 @@ function BadgeDemo() {
         </Badge>
       </div>
       <div className="flex flex-wrap items-center gap-3">
+        <Badge variant="info">Fabrication</Badge>
+        <Badge variant="warning">Workshop</Badge>
+        <Badge variant="lilac">Resource booking</Badge>
+      </div>
+      <div className="flex flex-wrap items-center gap-3">
         <Badge variant="success">Confirmed</Badge>
         <Badge variant="info">Money to verify</Badge>
         <Badge variant="warning">Expiring hold</Badge>
@@ -382,7 +388,7 @@ function CardDemo() {
           Full Card composition: header, description, action, content, footer.
         </CardDescription>
         <CardAction>
-          <Badge>Open</Badge>
+          <Badge variant="info">Fabrication</Badge>
         </CardAction>
       </CardHeader>
       <CardContent>
@@ -1136,6 +1142,17 @@ function ShowcasePage() {
               toggle away. No backend or sign-in required.
             </p>
             <div className="mt-5 flex flex-wrap gap-x-5 gap-y-3">
+              {Object.values(BOOKING_TYPE_COLORS).map((c) => (
+                <div key={c.label} className="flex items-center gap-2">
+                  <span
+                    className="size-4 rounded-md border border-border"
+                    style={{ backgroundColor: c.hex }}
+                  />
+                  <span className="font-mono text-[11px] tracking-wide text-muted-foreground">
+                    {c.label} {c.hex}
+                  </span>
+                </div>
+              ))}
               {PALETTE.map((c) => (
                 <div key={c.label} className="flex items-center gap-2">
                   <span
