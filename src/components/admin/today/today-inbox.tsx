@@ -351,9 +351,7 @@ export function TodayInbox() {
             </RowTitleLine>
             <RowMeta
               items={[
-                { key: "kind", content: "Payment" },
-                { key: "mode", content: row.mode },
-                { key: "ref", content: `ref ${row.reference}` },
+                { key: "participant", content: row.participantName },
                 {
                   key: "time",
                   content: relativeLabel(row.createdAt, now),
@@ -510,6 +508,18 @@ export function TodayInbox() {
       minute: "2-digit",
       ...(scheduleTimeZone ? { timeZone: scheduleTimeZone } : {}),
     }).format(ts);
+  const formatScheduleHour = (ts: number) =>
+    new Intl.DateTimeFormat(undefined, {
+      hour: "numeric",
+      ...(scheduleTimeZone ? { timeZone: scheduleTimeZone } : {}),
+    }).format(ts);
+  const formatScheduleRange = (start: number, end: number) => {
+    const fmt = (ts: number) =>
+      new Date(ts).getMinutes() === 0
+        ? formatScheduleHour(ts)
+        : formatScheduleTime(ts);
+    return `${fmt(start)}–${fmt(end)}`;
+  };
 
   const scheduleNextStep = (
     row: (typeof scheduleItems)[number],
@@ -534,6 +544,47 @@ export function TodayInbox() {
     }
     return { label: "Ready", needsAction: false };
   };
+
+  // Vertical day timeline geometry: hour-floored window spanning the
+  // day's bookings, items placed proportionally with lane assignment for
+  // overlaps (greedy first-fit by start time).
+  const paneStart =
+    scheduleItems.length > 0
+      ? Math.floor(
+          Math.min(...scheduleItems.map((row) => row.startsAt)) / 3_600_000,
+        ) * 3_600_000
+      : 0;
+  const paneEnd =
+    scheduleItems.length > 0
+      ? Math.ceil(
+          Math.max(...scheduleItems.map((row) => row.endsAt)) / 3_600_000,
+        ) * 3_600_000
+      : 0;
+  const paneMinutes = Math.max((paneEnd - paneStart) / 60_000, 60);
+  const pxPerMinute = Math.min(1.2, 720 / paneMinutes);
+  const paneHeight = paneMinutes * pxPerMinute;
+  const scheduleLanes: Array<{
+    row: (typeof scheduleItems)[number];
+    lane: number;
+  }> = [];
+  const laneEnds: Array<number> = [];
+  for (const row of scheduleItems) {
+    let lane = laneEnds.findIndex((end) => end <= row.startsAt);
+    if (lane === -1) {
+      lane = laneEnds.length;
+      laneEnds.push(row.endsAt);
+    } else {
+      laneEnds[lane] = row.endsAt;
+    }
+    scheduleLanes.push({ row, lane });
+  }
+  const laneCount = Math.max(laneEnds.length, 1);
+  const paneHours: Array<number> = [];
+  for (let t = paneStart; t <= paneEnd; t += 3_600_000) paneHours.push(t);
+  const nowTop =
+    scheduleItems.length > 0 && now >= paneStart && now <= paneEnd
+      ? ((now - paneStart) / 60_000) * pxPerMinute
+      : null;
 
   const visibleGroups =
     filter === "all"
@@ -659,63 +710,77 @@ export function TodayInbox() {
                   Nothing scheduled for today.
                 </p>
               ) : (
-                <ul className="divide-y divide-border">
-                  {scheduleItems.map((row) => {
+                <ul
+                  className="relative mx-4 my-4 sm:mx-5"
+                  style={{ height: paneHeight }}
+                  aria-label="Today schedule timeline"
+                >
+                  {paneHours.map((hour) => (
+                    <li
+                      key={hour}
+                      aria-hidden="true"
+                      className="absolute inset-x-0 flex items-center"
+                      style={{
+                        top: ((hour - paneStart) / 60_000) * pxPerMinute,
+                      }}
+                    >
+                      <span className="w-12 shrink-0 pr-2 text-right text-xs text-muted-foreground tabular-nums">
+                        {formatScheduleHour(hour)}
+                      </span>
+                      <span className="h-px flex-1 bg-border" />
+                    </li>
+                  ))}
+                  {nowTop !== null ? (
+                    <li
+                      aria-hidden="true"
+                      className="absolute right-0 left-12 flex items-center"
+                      style={{ top: nowTop }}
+                    >
+                      <span className="size-2 -translate-x-1 rounded-full bg-destructive" />
+                      <span className="h-px flex-1 bg-destructive/70" />
+                    </li>
+                  ) : null}
+                  {scheduleLanes.map(({ row, lane }) => {
                     const nextStep = scheduleNextStep(row);
+                    const top =
+                      ((row.startsAt - paneStart) / 60_000) * pxPerMinute;
+                    const height = Math.max(
+                      ((row.endsAt - row.startsAt) / 60_000) * pxPerMinute,
+                      72,
+                    );
                     return (
-                      <li key={row.bookingId}>
+                      <li
+                        key={row.bookingId}
+                        className="absolute"
+                        style={{
+                          top,
+                          height,
+                          left: `calc(3rem + ${lane} * (100% - 3rem) / ${laneCount} + 3px)`,
+                          width: `calc((100% - 3rem) / ${laneCount} - 6px)`,
+                        }}
+                      >
                         <button
                           type="button"
                           aria-haspopup="dialog"
+                          aria-label={`${row.title}, ${formatScheduleTime(row.startsAt)} to ${formatScheduleTime(row.endsAt)}, with ${row.participantName}. Next: ${nextStep.label}`}
                           onClick={() => setPeekBookingId(row.bookingId)}
-                          className={LINK_ROW_CLASS}
+                          className="flex h-full w-full flex-col items-start gap-0.5 overflow-hidden rounded-lg border border-border bg-background p-1.5 text-left transition-colors hover:bg-muted/50"
                         >
-                          <span className="min-w-0 flex-1">
-                            <RowTitleLine>
-                              <RowTitle underlineOnRowHover>
-                                {row.title}
-                              </RowTitle>
-                              <BookingTypeBadge kind={row.kind} />
-                            </RowTitleLine>
-                            <RowMeta
-                              items={[
-                                {
-                                  key: "time",
-                                  content: (
-                                    <span className="tabular-nums">
-                                      {formatScheduleTime(row.startsAt)}–
-                                      {formatScheduleTime(row.endsAt)}
-                                    </span>
-                                  ),
-                                },
-                                {
-                                  key: "participant",
-                                  content: row.participantName,
-                                },
-                              ]}
-                            />
+                          <span className="line-clamp-1 w-full text-sm leading-5 font-medium">
+                            {row.title}
                           </span>
-                          <span
-                            className={cn(
-                              "hidden shrink-0 items-center sm:inline-flex",
-                            )}
+                          <span className="line-clamp-1 w-full text-xs text-muted-foreground tabular-nums">
+                            {formatScheduleRange(row.startsAt, row.endsAt)} ·{" "}
+                            {row.participantName}
+                          </span>
+                          <Badge
+                            variant={
+                              nextStep.needsAction ? "secondary" : "outline"
+                            }
                           >
-                            <Badge
-                              variant={
-                                nextStep.needsAction ? "secondary" : "outline"
-                              }
-                            >
-                              {nextStep.label}
-                            </Badge>
-                          </span>
-                          <ChevronRight
-                            aria-hidden="true"
-                            className="shrink-0 text-muted-foreground sm:hidden"
-                          />
+                            {nextStep.label}
+                          </Badge>
                         </button>
-                        <p className="px-4 pb-3 text-xs text-muted-foreground sm:hidden">
-                          Next: {nextStep.label}
-                        </p>
                       </li>
                     );
                   })}

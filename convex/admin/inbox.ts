@@ -92,6 +92,7 @@ export const getStaffInbox = authzQuery({
       const booking = await ctx.db.get("bookings", payment.bookingId);
       if (!booking || booking.organizationId !== org._id) continue;
       moneyToVerify.push({
+        participantName: await profileName(booking.participantProfileId),
         paymentId: payment._id,
         bookingId: payment.bookingId,
         title: booking.title,

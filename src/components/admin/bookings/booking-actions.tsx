@@ -27,7 +27,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
-import { Label } from "@/components/ui/label";
+import { Field, FieldLabel } from "@/components/ui/field";
 import {
   Select,
   SelectContent,
@@ -227,6 +227,7 @@ export function BookingActions({
   assignedStaffProfileId,
   dueCents,
   unverifiedCents,
+  embedded = false,
 }: {
   bookingId: Id<"bookings">;
   kind: string;
@@ -235,6 +236,8 @@ export function BookingActions({
   assignedStaffProfileId: string | null;
   dueCents: number;
   unverifiedCents: number;
+  /** Render bare action sections (no Card) for embedding in the money card. */
+  embedded?: boolean;
 }) {
   const queryClient = useQueryClient();
   const profileQuery = useQuery({
@@ -259,26 +262,34 @@ export function BookingActions({
   });
 
   if (profileQuery.isPending) {
-    return (
+    const skeleton = (
+      <div className="grid gap-2">
+        <Skeleton className="h-4 w-32" />
+        <Skeleton className="h-9 w-64 max-w-full rounded-full" />
+      </div>
+    );
+    return embedded ? (
+      skeleton
+    ) : (
       <Card>
-        <CardContent>
-          <Skeleton className="h-4 w-32" />
-          <Skeleton className="h-9 w-64 rounded-full" />
-        </CardContent>
+        <CardContent>{skeleton}</CardContent>
       </Card>
     );
   }
 
   if (!canStaffAct) {
-    return (
+    const message = (
+      <p className="text-sm text-muted-foreground">
+        {isParticipant
+          ? "This is your booking — FabLab staff handle approvals and payments here. We'll notify you when anything changes."
+          : "Staff actions aren't available on your account. This page is read-only for you."}
+      </p>
+    );
+    return embedded ? (
+      message
+    ) : (
       <Card>
-        <CardContent>
-          <p className="text-sm text-muted-foreground">
-            {isParticipant
-              ? "This is your booking — FabLab staff handle approvals and payments here. We'll notify you when anything changes."
-              : "Staff actions aren't available on your account. This page is read-only for you."}
-          </p>
-        </CardContent>
+        <CardContent>{message}</CardContent>
       </Card>
     );
   }
@@ -359,95 +370,92 @@ export function BookingActions({
 
   const assignableStaff = staffQuery.data ?? [];
 
-  return (
-    <Card>
-      <CardHeader>
-        <h2 className="text-base font-semibold tracking-tight">Actions</h2>
-      </CardHeader>
-      <CardContent>
-        {actions.length > 0 ? (
-          <div className="flex flex-nowrap gap-2 overflow-x-auto pb-1">
-            {actions.map((action) => {
-              const blocked =
-                action.to === "approved" && approveBlockedReason !== null;
-              const button = (
+  const content = (
+    <div className="grid gap-5">
+      {actions.length > 0 ? (
+        <div className="flex flex-nowrap gap-2 overflow-x-auto pb-1">
+          {actions.map((action) => {
+            const blocked =
+              action.to === "approved" && approveBlockedReason !== null;
+            const button = (
+              <Button
+                variant={action.variant}
+                disabled={busy !== null || blocked}
+                title={
+                  blocked ? (approveBlockedReason ?? undefined) : undefined
+                }
+              >
+                {busy === action.to ? (
+                  <LoaderCircle className="animate-spin" />
+                ) : null}
+                {action.label}
+              </Button>
+            );
+            if (action.confirm) {
+              return (
+                <AlertDialog key={`${action.to}-${action.label}`}>
+                  <AlertDialogTrigger asChild>{button}</AlertDialogTrigger>
+                  <AlertDialogContent>
+                    <AlertDialogHeader>
+                      <AlertDialogTitle>
+                        {action.confirm.title}
+                      </AlertDialogTitle>
+                      <AlertDialogDescription>
+                        {action.confirm.description}
+                      </AlertDialogDescription>
+                    </AlertDialogHeader>
+                    <AlertDialogFooter>
+                      <AlertDialogCancel>Keep booking</AlertDialogCancel>
+                      <AlertDialogAction
+                        variant={action.variant}
+                        onClick={() => {
+                          void runTransition(action);
+                        }}
+                      >
+                        {action.label}
+                      </AlertDialogAction>
+                    </AlertDialogFooter>
+                  </AlertDialogContent>
+                </AlertDialog>
+              );
+            }
+            return (
+              <span
+                key={`${action.to}-${action.label}`}
+                className="inline-flex"
+              >
                 <Button
                   variant={action.variant}
                   disabled={busy !== null || blocked}
                   title={
                     blocked ? (approveBlockedReason ?? undefined) : undefined
                   }
+                  onClick={() => {
+                    void runTransition(action);
+                  }}
                 >
                   {busy === action.to ? (
                     <LoaderCircle className="animate-spin" />
                   ) : null}
                   {action.label}
                 </Button>
-              );
-              if (action.confirm) {
-                return (
-                  <AlertDialog key={`${action.to}-${action.label}`}>
-                    <AlertDialogTrigger asChild>{button}</AlertDialogTrigger>
-                    <AlertDialogContent>
-                      <AlertDialogHeader>
-                        <AlertDialogTitle>
-                          {action.confirm.title}
-                        </AlertDialogTitle>
-                        <AlertDialogDescription>
-                          {action.confirm.description}
-                        </AlertDialogDescription>
-                      </AlertDialogHeader>
-                      <AlertDialogFooter>
-                        <AlertDialogCancel>Keep booking</AlertDialogCancel>
-                        <AlertDialogAction
-                          variant={action.variant}
-                          onClick={() => {
-                            void runTransition(action);
-                          }}
-                        >
-                          {action.label}
-                        </AlertDialogAction>
-                      </AlertDialogFooter>
-                    </AlertDialogContent>
-                  </AlertDialog>
-                );
-              }
-              return (
-                <span
-                  key={`${action.to}-${action.label}`}
-                  className="inline-flex"
-                >
-                  <Button
-                    variant={action.variant}
-                    disabled={busy !== null || blocked}
-                    title={
-                      blocked ? (approveBlockedReason ?? undefined) : undefined
-                    }
-                    onClick={() => {
-                      void runTransition(action);
-                    }}
-                  >
-                    {busy === action.to ? (
-                      <LoaderCircle className="animate-spin" />
-                    ) : null}
-                    {action.label}
-                  </Button>
-                </span>
-              );
-            })}
-          </div>
-        ) : (
-          <p className="text-sm text-muted-foreground">
-            No status changes are available from{" "}
-            <span className="font-medium text-foreground">{status}</span> right
-            now.
-          </p>
-        )}
+              </span>
+            );
+          })}
+        </div>
+      ) : (
+        <p className="text-sm text-muted-foreground">
+          No status changes are available from{" "}
+          <span className="font-medium text-foreground">{status}</span> right
+          now.
+        </p>
+      )}
 
-        {!terminal ? (
+      {!terminal ? (
+        <div className="grid gap-2 border-t border-border pt-4">
           <div className="flex flex-wrap items-end gap-2">
-            <div className="grid min-w-56 flex-1 gap-1.5 sm:max-w-xs">
-              <Label htmlFor="assign-maker">Assigned maker</Label>
+            <Field className="min-w-56 flex-1">
+              <FieldLabel htmlFor="assign-maker">Assigned maker</FieldLabel>
               <Select
                 value={assignedStaffProfileId ?? undefined}
                 onValueChange={(value) => {
@@ -472,7 +480,7 @@ export function BookingActions({
                   ))}
                 </SelectContent>
               </Select>
-            </div>
+            </Field>
             {assignedStaffProfileId ? (
               <Button
                 type="button"
@@ -487,9 +495,12 @@ export function BookingActions({
               </Button>
             ) : null}
           </div>
-        ) : null}
+        </div>
+      ) : null}
 
-        {showRecordPayment || showMarkPaid ? (
+      {showRecordPayment || showMarkPaid ? (
+        <div className="grid gap-2 border-t border-border pt-4">
+          <h3 className="text-sm font-semibold">Payments</h3>
           <div className="flex flex-nowrap gap-2 overflow-x-auto pb-1">
             {showRecordPayment ? (
               <RecordPaymentDialog
@@ -514,16 +525,26 @@ export function BookingActions({
               )
             ) : null}
           </div>
-        ) : null}
+        </div>
+      ) : null}
 
-        {reasons.length > 0 ? (
-          <ul className="grid gap-1 text-sm text-muted-foreground">
-            {reasons.map((reason) => (
-              <li key={reason}>{reason}</li>
-            ))}
-          </ul>
-        ) : null}
-      </CardContent>
+      {reasons.length > 0 ? (
+        <ul className="grid gap-1 text-sm text-muted-foreground">
+          {reasons.map((reason) => (
+            <li key={reason}>{reason}</li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+
+  if (embedded) return content;
+  return (
+    <Card>
+      <CardHeader>
+        <h2 className="text-base font-semibold tracking-tight">Actions</h2>
+      </CardHeader>
+      <CardContent>{content}</CardContent>
     </Card>
   );
 }

@@ -1,7 +1,9 @@
-// Booking money as an equation: Total − Confirmed = Due. Unverified
-// money is shown separately and never counts toward Confirmed until
-// staff confirms it.
+// Booking money summary: Total / Confirmed / Unverified / Due.
+// Unverified money is shown separately and never counts toward
+// Confirmed until staff confirms it. Optional children (the booking
+// actions) render below the stats in the same card.
 
+import type * as React from "react";
 import { formatPHP } from "@/components/admin/shared/format";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -10,10 +12,12 @@ export function BookingMoneyCard({
   totalCents,
   totalPaidCents,
   unverifiedCents,
+  children,
 }: {
   totalCents: number;
   totalPaidCents: number;
   unverifiedCents: number;
+  children?: React.ReactNode;
 }) {
   const dueCents = totalCents - totalPaidCents;
   const stats = [
@@ -36,7 +40,7 @@ export function BookingMoneyCard({
         </div>
       </CardHeader>
       <CardContent>
-        <dl className="grid grid-cols-2 gap-x-4 gap-y-4 sm:grid-cols-4">
+        <dl className="grid grid-cols-2 gap-x-6 gap-y-5 sm:grid-cols-4">
           {stats.map((stat) => (
             <div key={stat.label} className="grid gap-0.5">
               <dt className="text-xs font-medium text-muted-foreground">
@@ -48,13 +52,9 @@ export function BookingMoneyCard({
             </div>
           ))}
         </dl>
-        <p className="text-sm text-muted-foreground tabular-nums">
-          {formatPHP(totalCents)} − {formatPHP(totalPaidCents)} ={" "}
-          {formatPHP(dueCents)} due
-          {unverifiedCents > 0
-            ? ` · ${formatPHP(unverifiedCents)} submitted but not yet confirmed`
-            : ""}
-        </p>
+        {children ? (
+          <div className="mt-6 border-t border-border pt-5">{children}</div>
+        ) : null}
       </CardContent>
     </Card>
   );

@@ -138,8 +138,7 @@ export function BookingDetail({
             <BookingStatusPill status={detail.status} />
           </div>
           <p className="text-[13px] text-muted-foreground tabular-nums">
-            Booking {String(bookingId).slice(0, 8)} · Created{" "}
-            {formatDateTime(detail.createdAt)}
+            Created {formatDateTime(detail.createdAt)}
           </p>
           {detail.description ? (
             <p className="max-w-3xl text-sm text-muted-foreground">
@@ -159,7 +158,18 @@ export function BookingDetail({
         totalCents={detail.totalCents}
         totalPaidCents={detail.totalPaidCents}
         unverifiedCents={unverifiedCents}
-      />
+      >
+        <BookingActions
+          embedded
+          bookingId={bookingId}
+          kind={detail.kind}
+          status={detail.status}
+          participantProfileId={detail.participantProfileId}
+          assignedStaffProfileId={detail.assignedStaffProfileId}
+          dueCents={dueCents}
+          unverifiedCents={unverifiedCents}
+        />
+      </BookingMoneyCard>
 
       <Card>
         <CardHeader>
@@ -197,16 +207,6 @@ export function BookingDetail({
           </dl>
         </CardContent>
       </Card>
-
-      <BookingActions
-        bookingId={bookingId}
-        kind={detail.kind}
-        status={detail.status}
-        participantProfileId={detail.participantProfileId}
-        assignedStaffProfileId={detail.assignedStaffProfileId}
-        dueCents={dueCents}
-        unverifiedCents={unverifiedCents}
-      />
 
       <BookingLinesTable lines={detail.lines} />
 
