@@ -95,6 +95,14 @@ const RATE_LIMITS = {
     period: MINUTE,
     capacity: 5,
   },
+  // Staff moderation retries: occasional by design, so a tight bucket is
+  // fine and stops retry spam against the moderation worker.
+  retryFileModeration: {
+    kind: "token bucket" as const,
+    rate: 10,
+    period: MINUTE,
+    capacity: 5,
+  },
   // Text-moderation preflight: 30 checks/min per user, bursts up to 10.
   validateTextContent: {
     kind: "token bucket" as const,

@@ -1,0 +1,357 @@
+// Staff inbox aggregate for the admin shell: one bounded, org-scoped read
+// that groups everything waiting on a person_oldest bookings awaiting a
+// decision, unverified money, pending registration approvals, payment
+// intents about to expire, dead-lettered deliveries, and flagged files.
+// Severity ordering is a frontend concern; this query only collects the
+// bounded sections. Staff tier only (owner/admin/staff, or a platform
+// admin), mirroring filesGateway/admin.
+import { ConvexError } from "convex/values";
+import { hasPlatformPrivilege } from "../../shared/policy";
+import type { Doc, Id } from "../_generated/dataModel";
+import {
+  type Actor,
+  authzQuery,
+  getMembership,
+  requireOrganization,
+} from "../lib/authz";
+import { isSuspendedProfile } from "../lib/profileHelpers";
+
+const SECTION_LIMIT = 25;
+const EXPIRING_WINDOW_MS = 10 * 60 * 1000;
+const EXPIRING_SCAN_LIMIT = 500;
+const SCAN_LIMIT = 200;
+const NOTIFICATION_SCAN_LIMIT = 100;
+
+function requireStaffTier(actor: Actor): void {
+  if (hasPlatformPrivilege(actor.profile.privileges, "platform.admin")) {
+    return;
+  }
+  if (
+    actor.orgRole !== "owner" &&
+    actor.orgRole !== "admin" &&
+    actor.orgRole !== "staff"
+  ) {
+    throw new ConvexError("Forbidden: insufficient-role");
+  }
+}
+
+export const getStaffInbox = authzQuery({
+  args: {},
+  handler: async (ctx, _args) => {
+    const org = requireOrganization(ctx.actor);
+    requireStaffTier(ctx.actor);
+    const now = Date.now();
+
+    const profileName = async (
+      profileId: Id<"userProfile">,
+    ): Promise<string> => {
+      const profile = await ctx.db.get("userProfile", profileId);
+      return profile?.name ?? "Unknown";
+    };
+
+    // Decisions: pending bookings, oldest first (longest waiting wins).
+    const pendingBookings = await ctx.db
+      .query("bookings")
+      .withIndex("by_org_status", (q) =>
+        q.eq("organizationId", org._id).eq("status", "pending"),
+      )
+      .order("asc")
+      .take(SECTION_LIMIT);
+    const decisions = [];
+    for (const booking of pendingBookings) {
+      decisions.push({
+        bookingId: booking._id,
+        title: booking.title,
+        kind: booking.kind,
+        participantName: await profileName(booking.participantProfileId),
+        waitingSince: booking._creationTime,
+      });
+    }
+
+    // Money to verify: participant-submitted payments awaiting staff
+    // confirmation, newest first. Payments has no by_org_status index, so
+    // an org-indexed scan filtered to unverified rows and bounded by
+    // take(25) is the bounded alternative. Refund-kind rows are excluded:
+    // they are staff-issued, never participant-submitted money to verify.
+    const unverifiedPayments = await ctx.db
+      .query("payments")
+      .withIndex("by_org", (q) => q.eq("organizationId", org._id))
+      .order("desc")
+      // eslint-disable-next-line @convex-dev/no-filter-in-query -- no by_org_status index on payments; org-indexed + take(25) bounds the scan
+      .filter((q) =>
+        q.and(
+          q.eq(q.field("status"), "unverified"),
+          q.eq(q.field("kind"), "payment"),
+        ),
+      )
+      .take(SECTION_LIMIT);
+    const moneyToVerify = [];
+    for (const payment of unverifiedPayments) {
+      const booking = await ctx.db.get("bookings", payment.bookingId);
+      if (!booking || booking.organizationId !== org._id) continue;
+      moneyToVerify.push({
+        paymentId: payment._id,
+        bookingId: payment.bookingId,
+        title: booking.title,
+        amountCents: payment.amountCents,
+        reference: payment.reference,
+        mode: payment.mode,
+        kind: payment.kind,
+        bookingStatus: booking.status,
+        createdAt: payment._creationTime,
+      });
+    }
+
+    // Pending approvals: registrations waiting on staff approval. The
+    // occurrence/eventType joins are org-checked and fall back to null so
+    // the UI can disable Approve with an honest reason instead of acting
+    // on a session that has passed or an event that is no longer active.
+    const pendingRegistrations = await ctx.db
+      .query("registrations")
+      .withIndex("by_org_status", (q) =>
+        q.eq("organizationId", org._id).eq("status", "pendingApproval"),
+      )
+      .order("asc")
+      .take(SECTION_LIMIT);
+    const pendingApprovals = [];
+    for (const registration of pendingRegistrations) {
+      const eventType = await ctx.db.get(
+        "eventTypes",
+        registration.eventTypeId,
+      );
+      const occurrence = await ctx.db.get(
+        "occurrences",
+        registration.occurrenceId,
+      );
+      const occurrenceInOrg =
+        occurrence?.organizationId === org._id ? occurrence : null;
+      pendingApprovals.push({
+        registrationId: registration._id,
+        occurrenceId: registration.occurrenceId,
+        eventTypeName:
+          eventType?.organizationId === org._id
+            ? eventType.name
+            : "Unknown event",
+        participantId: registration.participantProfileId,
+        participantName: await profileName(registration.participantProfileId),
+        occurrenceStatus: occurrenceInOrg?.status ?? null,
+        occurrenceStartsAt: occurrenceInOrg?.startsAt ?? null,
+        eventTypeStatus:
+          eventType?.organizationId === org._id ? eventType.status : null,
+        createdAt: registration._creationTime,
+      });
+    }
+
+    // Expiring intents: open payment holds expiring within 10 minutes
+    // (already-expired holds included), soonest expiry first. The scan
+    // walks newest-created-first so a long tail of old requiresAction
+    // rows cannot crowd out recently-created holds about to expire.
+    const openIntents = await ctx.db
+      .query("paymentIntents")
+      .withIndex("by_org_status", (q) =>
+        q.eq("organizationId", org._id).eq("status", "requiresAction"),
+      )
+      .order("desc")
+      .take(EXPIRING_SCAN_LIMIT);
+    const expiringIntents = [];
+    const soonExpiring = openIntents
+      .filter((intent) => intent.expiresAt <= now + EXPIRING_WINDOW_MS)
+      .sort((a, b) => a.expiresAt - b.expiresAt)
+      .slice(0, SECTION_LIMIT);
+    for (const intent of soonExpiring) {
+      const booking = await ctx.db.get("bookings", intent.bookingId);
+      expiringIntents.push({
+        intentId: intent._id,
+        bookingId: intent.bookingId,
+        bookingTitle:
+          booking?.organizationId === org._id
+            ? booking.title
+            : "Unknown booking",
+        amountCents: intent.amountCents,
+        expiresAt: intent.expiresAt,
+        provider: intent.provider,
+      });
+    }
+
+    // Delivery failures: dead-lettered domain events (consumedAt stays 0
+    // and attempts exhausted), failed/dead webhook deliveries, and
+    // dead-lettered notifications. Counts are bounded by the scan window:
+    // countsCapped is true when any candidate scan hit its take cap, in
+    // which case the counts describe only the recent window scanned.
+    const recentDomainEvents = await ctx.db
+      .query("domainEvents")
+      .withIndex("by_org", (q) => q.eq("organizationId", org._id))
+      .order("desc")
+      .take(SCAN_LIMIT);
+    const deadDomainEvents = recentDomainEvents.filter(
+      (event) => event.consumedAt === 0 && event.attempts >= 5,
+    );
+
+    const recentWebhookDeliveries = await ctx.db
+      .query("webhookDeliveries")
+      .withIndex("by_org", (q) => q.eq("organizationId", org._id))
+      .order("desc")
+      .take(SCAN_LIMIT);
+    const failedWebhookDeliveries = recentWebhookDeliveries.filter(
+      (delivery) =>
+        delivery.status === "failed" || delivery.status === "deadLetter",
+    );
+
+    const deadNotifications = await ctx.db
+      .query("notifications")
+      .withIndex("by_org_status", (q) =>
+        q.eq("organizationId", org._id).eq("status", "deadLetter"),
+      )
+      .order("desc")
+      .take(NOTIFICATION_SCAN_LIMIT);
+
+    const deliveryCountsCapped =
+      recentDomainEvents.length >= SCAN_LIMIT ||
+      recentWebhookDeliveries.length >= SCAN_LIMIT ||
+      deadNotifications.length >= NOTIFICATION_SCAN_LIMIT;
+
+    // Files attention: flagged uploads (never claimable/servable) plus a
+    // pending-moderation count so the queue size stays visible. Counts
+    // are bounded: each candidate scan is capped (tagged by_org desc,
+    // untagged by_status desc), so flaggedCount/pendingCount describe the
+    // scanned windows only and countsCapped flags a hit cap. Untagged
+    // (pre-claim) uploads count only when the uploader is an active org
+    // member whose profile is not suspended, mirroring
+    // filesGateway/admin visibility.
+    const taggedFiles = await ctx.db
+      .query("fileRecords")
+      .withIndex("by_org", (q) => q.eq("organizationId", org._id))
+      .order("desc")
+      .take(SCAN_LIMIT);
+    const untaggedFlaggedCandidates = await ctx.db
+      .query("fileRecords")
+      .withIndex("by_status", (q) => q.eq("status", "flagged"))
+      .order("desc")
+      .take(SCAN_LIMIT);
+    const untaggedPendingCandidates = await ctx.db
+      .query("fileRecords")
+      .withIndex("by_status", (q) => q.eq("status", "pending"))
+      .order("desc")
+      .take(SCAN_LIMIT);
+    const filesCountsCapped =
+      taggedFiles.length >= SCAN_LIMIT ||
+      untaggedFlaggedCandidates.length >= SCAN_LIMIT ||
+      untaggedPendingCandidates.length >= SCAN_LIMIT;
+
+    const activeMemberCache = new Map<Id<"userProfile">, boolean>();
+    const isActiveMember = async (
+      profileId: Id<"userProfile">,
+    ): Promise<boolean> => {
+      const cached = activeMemberCache.get(profileId);
+      if (cached !== undefined) return cached;
+      const profile = await ctx.db.get("userProfile", profileId);
+      let active = false;
+      if (profile && !isSuspendedProfile(profile)) {
+        const membership = await getMembership(ctx, org._id, profileId);
+        active = membership?.status === "active";
+      }
+      activeMemberCache.set(profileId, active);
+      return active;
+    };
+
+    const flaggedById = new Map<string, Doc<"fileRecords">>();
+    for (const file of taggedFiles) {
+      if (file.moderationStatus === "flagged") {
+        flaggedById.set(file._id, file);
+      }
+    }
+    for (const file of untaggedFlaggedCandidates) {
+      if (file.organizationId !== undefined) continue;
+      if (file.moderationStatus !== "flagged") continue;
+      if (!(await isActiveMember(file.uploadedBy))) continue;
+      flaggedById.set(file._id, file);
+    }
+    const flaggedCombined = [...flaggedById.values()].sort(
+      (a, b) =>
+        b._creationTime - a._creationTime ||
+        (a._id < b._id ? 1 : a._id > b._id ? -1 : 0),
+    );
+    const flagged: Array<{
+      fileId: Id<"fileRecords">;
+      originalName: string;
+      mimeType: string;
+      uploadedByName: string;
+      createdAt: number;
+    }> = [];
+    for (const file of flaggedCombined.slice(0, 10)) {
+      flagged.push({
+        fileId: file._id,
+        originalName: file.originalName,
+        mimeType: file.mimeType,
+        uploadedByName: await profileName(file.uploadedBy),
+        createdAt: file._creationTime,
+      });
+    }
+
+    let pendingFileCount = taggedFiles.filter(
+      (file) => file.moderationStatus === "pending",
+    ).length;
+    for (const file of untaggedPendingCandidates) {
+      if (file.organizationId !== undefined) continue;
+      if (file.moderationStatus !== "pending") continue;
+      if (!(await isActiveMember(file.uploadedBy))) continue;
+      pendingFileCount++;
+    }
+
+    return {
+      decisions,
+      moneyToVerify,
+      pendingApprovals,
+      expiringIntents,
+      deliveryFailures: {
+        countsCapped: deliveryCountsCapped,
+        domainEvents: {
+          count: deadDomainEvents.length,
+          recent: deadDomainEvents
+            .slice(0, 10)
+            .map((event: Doc<"domainEvents">) => ({
+              eventId: event._id,
+              eventType: event.eventType,
+              attempts: event.attempts,
+              lastError: event.lastError ?? null,
+              createdAt: event._creationTime,
+            })),
+        },
+        webhooks: {
+          count: failedWebhookDeliveries.length,
+          recent: failedWebhookDeliveries
+            .slice(0, 10)
+            .map((delivery: Doc<"webhookDeliveries">) => ({
+              deliveryId: delivery._id,
+              eventId: delivery.eventId,
+              eventType: delivery.eventType,
+              status: delivery.status,
+              attempts: delivery.attempts,
+              lastError: delivery.lastError ?? null,
+              createdAt: delivery._creationTime,
+            })),
+        },
+        notifications: {
+          count: deadNotifications.length,
+          recent: deadNotifications
+            .slice(0, 5)
+            .map((notification: Doc<"notifications">) => ({
+              notificationId: notification._id,
+              templateKey: notification.templateKey,
+              channel: notification.channel,
+              attempts: notification.attempts,
+              lastError: notification.lastError ?? null,
+              createdAt: notification._creationTime,
+            })),
+        },
+      },
+      filesAttention: {
+        flagged,
+        flaggedCount: flaggedCombined.length,
+        pendingCount: pendingFileCount,
+        countsCapped: filesCountsCapped,
+      },
+      generatedAt: now,
+    };
+  },
+});

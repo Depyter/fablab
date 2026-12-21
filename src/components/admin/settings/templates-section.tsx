@@ -1,0 +1,408 @@
+import { api } from "@convex/_generated/api";
+import type { Id } from "@convex/_generated/dataModel";
+import { convexQuery } from "@convex-dev/react-query";
+import { useQuery } from "@tanstack/react-query";
+import { useMutation } from "convex/react";
+import { Pencil, Plus } from "lucide-react";
+import { useState } from "react";
+import { toast } from "sonner";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  Field,
+  FieldDescription,
+  FieldGroup,
+  FieldLabel,
+} from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Textarea } from "@/components/ui/textarea";
+import { errorMessage } from "./errors";
+
+type TemplateChannel = "email" | "inApp";
+
+type TemplateRow = {
+  _id: Id<"notificationTemplates">;
+  key: string;
+  channel: TemplateChannel;
+  subjectTemplate: string;
+  bodyTemplate: string;
+  status: "active" | "archived";
+};
+
+// Keys the backend accepts (mirrors the built-in defaults in
+// convex/notify/templateData.ts) and the placeholders each key may use.
+const TEMPLATE_KEYS: Array<{ key: string; variables: Array<string> }> = [
+  {
+    key: "booking.created",
+    variables: ["bookingTitle", "participantName", "totalCents", "kind"],
+  },
+  {
+    key: "booking.statusChanged",
+    variables: ["bookingTitle", "participantName", "from", "to"],
+  },
+  { key: "booking.cancelled", variables: ["bookingTitle", "participantName"] },
+  { key: "booking.rescheduled", variables: ["title", "startsAt", "endsAt"] },
+  {
+    key: "occurrence.rescheduled",
+    variables: ["eventTypeName", "startsAt", "endsAt"],
+  },
+  { key: "occurrence.cancelled", variables: ["eventTypeName", "startsAt"] },
+  {
+    key: "payment.recorded",
+    variables: [
+      "bookingTitle",
+      "participantName",
+      "amountCents",
+      "reference",
+      "verified",
+    ],
+  },
+  {
+    key: "payment.submitted",
+    variables: [
+      "bookingTitle",
+      "participantName",
+      "amountCents",
+      "reference",
+      "verified",
+    ],
+  },
+  {
+    key: "payment.refunded",
+    variables: ["bookingTitle", "participantName", "amountCents"],
+  },
+  {
+    key: "reminder.upcoming",
+    variables: ["bookingTitle", "participantName", "startsAt"],
+  },
+  { key: "announcement.generic", variables: ["title", "message"] },
+];
+
+export function TemplatesSection() {
+  const templatesQuery = useQuery(
+    convexQuery(api.notify.templates.listNotificationTemplates, {}),
+  );
+  const profileQuery = useQuery(
+    convexQuery(api.identity.profiles.getMyProfile, {}),
+  );
+  const viewerOrgRole = profileQuery.data?.orgRole ?? null;
+  const canView = (roles: Array<string>): boolean =>
+    (profileQuery.data?.privileges ?? []).includes("platform.admin") ||
+    roles.includes(viewerOrgRole ?? "");
+  const canManage = canView(["owner", "admin"]);
+  const upsertTemplate = useMutation(
+    api.notify.templates.upsertNotificationTemplate,
+  );
+  const archiveTemplate = useMutation(
+    api.notify.templates.archiveNotificationTemplate,
+  );
+
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [editing, setEditing] = useState<TemplateRow | null>(null);
+  const [key, setKey] = useState(TEMPLATE_KEYS[0]?.key ?? "booking.created");
+  const [channel, setChannel] = useState<TemplateChannel>("email");
+  const [subject, setSubject] = useState("");
+  const [body, setBody] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [archiveTarget, setArchiveTarget] = useState<TemplateRow | null>(null);
+
+  const templates: Array<TemplateRow> = templatesQuery.data ?? [];
+  const selectedVariables =
+    TEMPLATE_KEYS.find((t) => t.key === key)?.variables ?? [];
+
+  const openCreate = () => {
+    setEditing(null);
+    setKey(TEMPLATE_KEYS[0]?.key ?? "booking.created");
+    setChannel("email");
+    setSubject("");
+    setBody("");
+    setDialogOpen(true);
+  };
+
+  const openEdit = (template: TemplateRow) => {
+    setEditing(template);
+    setKey(template.key);
+    setChannel(template.channel);
+    setSubject(template.subjectTemplate);
+    setBody(template.bodyTemplate);
+    setDialogOpen(true);
+  };
+
+  const handleSave = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      await upsertTemplate({
+        key,
+        channel,
+        subjectTemplate: subject,
+        bodyTemplate: body,
+      });
+      toast.success(editing ? "Template updated" : "Template saved");
+      setDialogOpen(false);
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleArchive = async () => {
+    if (!archiveTarget) return;
+    setBusy(true);
+    try {
+      await archiveTemplate({ templateId: archiveTarget._id });
+      toast.success("Template archived — the built-in default applies again");
+      setArchiveTarget(null);
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="grid gap-1">
+            <CardTitle className="text-lg font-medium tracking-tight">
+              Notification templates
+            </CardTitle>
+            <CardDescription>
+              Custom overrides per event and channel. Templates you archive fall
+              back to the built-in default.
+              {!canManage
+                ? " Only owners and admins can change templates."
+                : ""}
+            </CardDescription>
+          </div>
+          {canManage ? (
+            <Button size="sm" onClick={openCreate}>
+              <Plus /> New template
+            </Button>
+          ) : null}
+        </div>
+      </CardHeader>
+      <CardContent>
+        {templatesQuery.isPending ? (
+          <div className="grid gap-3">
+            <Skeleton className="h-14 w-full" />
+            <Skeleton className="h-14 w-full" />
+          </div>
+        ) : templatesQuery.isError ? (
+          <p className="text-sm text-destructive">
+            {errorMessage(templatesQuery.error)}
+          </p>
+        ) : templates.length === 0 ? (
+          <p className="py-4 text-sm text-muted-foreground">
+            No custom templates yet — built-in defaults are used for every
+            notification until you save an override.
+          </p>
+        ) : (
+          <div className="divide-y divide-border/60">
+            {templates.map((template) => (
+              <div
+                key={template._id}
+                className="flex flex-wrap items-center gap-x-3 gap-y-2 py-3"
+              >
+                <div className="grid min-w-0 flex-1 basis-56 gap-0.5">
+                  <span className="truncate font-mono text-sm font-medium">
+                    {template.key}
+                  </span>
+                  <span className="truncate text-xs text-muted-foreground">
+                    {template.subjectTemplate}
+                  </span>
+                </div>
+                <Badge variant="outline">{template.channel}</Badge>
+                {template.status === "active" ? (
+                  <Badge variant="success">Active</Badge>
+                ) : (
+                  <Badge variant="secondary">Archived</Badge>
+                )}
+                {canManage ? (
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => openEdit(template)}
+                    >
+                      <Pencil /> Edit
+                    </Button>
+                    {template.status === "active" ? (
+                      <Button
+                        size="xs"
+                        variant="destructive"
+                        disabled={busy}
+                        onClick={() => setArchiveTarget(template)}
+                      >
+                        Archive
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        )}
+      </CardContent>
+
+      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>
+              {editing ? "Edit template" : "New template"}
+            </DialogTitle>
+            <DialogDescription>
+              Saving creates an override for this event key and channel in this
+              organization.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleSave} className="grid gap-4">
+            <FieldGroup className="gap-4 sm:grid-cols-2">
+              <Field>
+                <FieldLabel htmlFor="tpl-key">Event key</FieldLabel>
+                <Select
+                  value={key}
+                  onValueChange={setKey}
+                  disabled={editing !== null}
+                >
+                  <SelectTrigger id="tpl-key" className="w-full">
+                    <SelectValue placeholder="Pick an event" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {TEMPLATE_KEYS.map((t) => (
+                      <SelectItem key={t.key} value={t.key}>
+                        <span className="font-mono text-xs">{t.key}</span>
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="tpl-channel">Channel</FieldLabel>
+                <Select
+                  value={channel}
+                  onValueChange={(value) =>
+                    setChannel(value as TemplateChannel)
+                  }
+                  disabled={editing !== null}
+                >
+                  <SelectTrigger id="tpl-channel" className="w-full">
+                    <SelectValue placeholder="Pick a channel" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="email">Email</SelectItem>
+                    <SelectItem value="inApp">In-app</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+            </FieldGroup>
+            <Field>
+              <FieldLabel htmlFor="tpl-subject">Subject</FieldLabel>
+              <Input
+                id="tpl-subject"
+                value={subject}
+                onChange={(event) => setSubject(event.target.value)}
+                placeholder="Booking received: {{bookingTitle}}"
+              />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="tpl-body">Body</FieldLabel>
+              <Textarea
+                id="tpl-body"
+                value={body}
+                onChange={(event) => setBody(event.target.value)}
+                placeholder="Hello {{participantName}}, …"
+                rows={5}
+              />
+              <FieldDescription>
+                {selectedVariables.length > 0
+                  ? `Placeholders for ${key}: ${selectedVariables.map((v) => `{{${v}}}`).join(", ")}`
+                  : "No placeholders are defined for this key."}
+              </FieldDescription>
+            </Field>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setDialogOpen(false)}
+                disabled={busy}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                disabled={busy || subject.trim() === "" || body.trim() === ""}
+              >
+                {busy ? "Saving…" : "Save template"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <AlertDialog
+        open={archiveTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setArchiveTarget(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              Archive template {archiveTarget?.key}?
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              Notifications for this event will fall back to the built-in
+              default template. You can save a new override any time.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive/10 text-destructive hover:bg-destructive/20"
+              disabled={busy || archiveTarget === null}
+              onClick={() => void handleArchive()}
+            >
+              Archive template
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </Card>
+  );
+}

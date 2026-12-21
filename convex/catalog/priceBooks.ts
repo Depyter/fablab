@@ -36,6 +36,114 @@ async function loadBook(
   return book;
 }
 
+type PriceItemInput = {
+  itemId: string;
+  variantName?: string;
+  kind: "flat" | "time";
+  amountCents?: number;
+  setupFeeCents?: number;
+  timeRateCents?: number;
+  unitName?: "minute" | "hour" | "day";
+};
+
+/**
+ * Per-row validation shared by addPriceItem and the atomic
+ * createPriceBookWithItem. Returns the normalized variant name
+ * (empty/missing = base row, undefined).
+ */
+function validatePriceItemFields(item: PriceItemInput): string | undefined {
+  if (item.kind === "flat") {
+    if (item.amountCents === undefined) {
+      throw new ConvexError("flat items require amountCents");
+    }
+    if (
+      item.setupFeeCents !== undefined ||
+      item.timeRateCents !== undefined ||
+      item.unitName !== undefined
+    ) {
+      throw new ConvexError(
+        "flat items do not use setupFeeCents, timeRateCents, or unitName",
+      );
+    }
+  } else {
+    if (item.amountCents !== undefined) {
+      throw new ConvexError("time items do not use amountCents");
+    }
+    if (
+      item.setupFeeCents === undefined ||
+      item.timeRateCents === undefined ||
+      item.unitName === undefined
+    ) {
+      throw new ConvexError(
+        "time items require setupFeeCents, timeRateCents, and unitName",
+      );
+    }
+  }
+  for (const [field, value] of [
+    ["amountCents", item.amountCents],
+    ["setupFeeCents", item.setupFeeCents],
+    ["timeRateCents", item.timeRateCents],
+  ] as const) {
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+      throw new ConvexError(`${field} must be a non-negative safe integer`);
+    }
+  }
+  const variantName = item.variantName ? item.variantName : undefined;
+  if (variantName === "Default") {
+    throw new ConvexError(
+      'Variant name "Default" is reserved for the base price; omit variantName for base rows',
+    );
+  }
+  return variantName;
+}
+
+/**
+ * Batch validation for createPriceBookWithItem: 1..20 rows, per-row field
+ * rules, no duplicate (itemId, variant) pairs, every variant group has a
+ * base row in the batch, and all rows for an itemId share the base kind.
+ */
+function validatePriceItemBatch(
+  items: Array<PriceItemInput>,
+): Array<Omit<PriceItemInput, "variantName"> & { variantName?: string }> {
+  if (items.length < 1 || items.length > 20) {
+    throw new ConvexError("items must contain between 1 and 20 price items");
+  }
+  const normalized = items.map((item) => ({
+    ...item,
+    variantName: validatePriceItemFields(item),
+  }));
+  const seen = new Set<string>();
+  for (const item of normalized) {
+    const key = `${item.itemId}\u0000${item.variantName ?? ""}`;
+    if (seen.has(key)) {
+      throw new ConvexError(
+        `Duplicate price item ${item.itemId} variant ${item.variantName ?? "Default"}`,
+      );
+    }
+    seen.add(key);
+  }
+  const groups = new Map<string, typeof normalized>();
+  for (const item of normalized) {
+    const group = groups.get(item.itemId) ?? [];
+    group.push(item);
+    groups.set(item.itemId, group);
+  }
+  for (const [itemId, group] of groups) {
+    const base = group.find((r) => r.variantName === undefined);
+    if (!base) {
+      throw new ConvexError(
+        `Base price item required before adding variants for ${itemId}`,
+      );
+    }
+    if (group.some((r) => r.kind !== base.kind)) {
+      throw new ConvexError(
+        "Price item kind must match the base price item kind",
+      );
+    }
+  }
+  return normalized;
+}
+
 export const createPriceBook = authzMutation({
   args: { name: v.string(), currency: v.string() },
   handler: async (ctx, args) => {
@@ -58,6 +166,68 @@ export const createPriceBook = authzMutation({
       targetType: "priceBook",
       targetId: priceBookId,
       details: args.name,
+    });
+    return { priceBookId };
+  },
+});
+
+/**
+ * Atomic create: inserts the price book and all of its items in ONE
+ * mutation (validated up front, so a bad row can never leave an orphan
+ * book or a partial item set), then audits once. Used by the admin
+ * "new service" flow instead of createPriceBook + addPriceItem calls.
+ */
+export const createPriceBookWithItem = authzMutation({
+  args: {
+    name: v.string(),
+    currency: v.string(),
+    items: v.array(
+      v.object({
+        itemId: v.string(),
+        variantName: v.optional(v.string()),
+        kind: v.union(v.literal("flat"), v.literal("time")),
+        amountCents: v.optional(v.number()),
+        setupFeeCents: v.optional(v.number()),
+        timeRateCents: v.optional(v.number()),
+        unitName: v.optional(
+          v.union(v.literal("minute"), v.literal("hour"), v.literal("day")),
+        ),
+      }),
+    ),
+  },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "catalog.manage");
+    if (!/^[A-Z]{3}$/.test(args.currency)) {
+      throw new ConvexError("currency must be a 3-letter uppercase code");
+    }
+    const items = validatePriceItemBatch(args.items);
+    const priceBookId = await ctx.db.insert("priceBooks", {
+      organizationId: org._id,
+      name: args.name,
+      currency: args.currency,
+      version: 1,
+      status: "active",
+    });
+    for (const item of items) {
+      await ctx.db.insert("priceItems", {
+        priceBookId,
+        itemId: item.itemId,
+        variantName: item.variantName,
+        kind: item.kind,
+        amountCents: item.amountCents,
+        setupFeeCents: item.setupFeeCents,
+        timeRateCents: item.timeRateCents,
+        unitName: item.unitName,
+      });
+    }
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: ctx.actor.profile._id,
+      action: "priceBook.createdWithItems",
+      targetType: "priceBook",
+      targetId: priceBookId,
+      details: `${args.name} (${items.length} items)`,
     });
     return { priceBookId };
   },
@@ -99,48 +269,7 @@ export const addPriceItem = authzMutation({
     const book = await loadBook(ctx, args.priceBookId, org._id);
     if (book.status !== "active")
       throw new ConvexError("Price book is archived");
-    if (args.kind === "flat") {
-      if (args.amountCents === undefined) {
-        throw new ConvexError("flat items require amountCents");
-      }
-      if (
-        args.setupFeeCents !== undefined ||
-        args.timeRateCents !== undefined ||
-        args.unitName !== undefined
-      ) {
-        throw new ConvexError(
-          "flat items do not use setupFeeCents, timeRateCents, or unitName",
-        );
-      }
-    } else {
-      if (args.amountCents !== undefined) {
-        throw new ConvexError("time items do not use amountCents");
-      }
-      if (
-        args.setupFeeCents === undefined ||
-        args.timeRateCents === undefined ||
-        args.unitName === undefined
-      ) {
-        throw new ConvexError(
-          "time items require setupFeeCents, timeRateCents, and unitName",
-        );
-      }
-    }
-    for (const [field, value] of [
-      ["amountCents", args.amountCents],
-      ["setupFeeCents", args.setupFeeCents],
-      ["timeRateCents", args.timeRateCents],
-    ] as const) {
-      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
-        throw new ConvexError(`${field} must be a non-negative safe integer`);
-      }
-    }
-    const variantName = args.variantName ? args.variantName : undefined;
-    if (variantName === "Default") {
-      throw new ConvexError(
-        'Variant name "Default" is reserved for the base price; omit variantName for base rows',
-      );
-    }
+    const variantName = validatePriceItemFields(args);
     const existing = await ctx.db
       .query("priceItems")
       .withIndex("by_book", (q) => q.eq("priceBookId", book._id))

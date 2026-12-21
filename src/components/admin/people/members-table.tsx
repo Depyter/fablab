@@ -1,0 +1,435 @@
+import { api } from "@convex/_generated/api";
+import type { Id } from "@convex/_generated/dataModel";
+import { convexQuery } from "@convex-dev/react-query";
+import { useQuery } from "@tanstack/react-query";
+import { useMutation } from "convex/react";
+import { useState } from "react";
+import { toast } from "sonner";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
+import { errorMessage } from "./errors";
+
+type MemberRole = "owner" | "admin" | "staff" | "member";
+
+type Member = {
+  membershipId: Id<"memberships">;
+  userProfileId: Id<"userProfile">;
+  name: string;
+  email: string | null;
+  role: MemberRole;
+  status: "active" | "suspended";
+  profilePicUrl: string | null;
+};
+
+const ROLE_OPTIONS: Array<{ value: MemberRole; label: string }> = [
+  { value: "owner", label: "Owner" },
+  { value: "admin", label: "Admin" },
+  { value: "staff", label: "Staff" },
+  { value: "member", label: "Member" },
+];
+
+function RolePill({ role }: { role: MemberRole }) {
+  const variant =
+    role === "owner"
+      ? "inverse"
+      : role === "admin"
+        ? "default"
+        : role === "staff"
+          ? "secondary"
+          : "outline";
+  const label = ROLE_OPTIONS.find((o) => o.value === role)?.label ?? role;
+  return <Badge variant={variant}>{label}</Badge>;
+}
+
+function StatusPill({ status }: { status: Member["status"] }) {
+  return status === "active" ? (
+    <Badge variant="success">Active</Badge>
+  ) : (
+    <Badge variant="destructive">Suspended</Badge>
+  );
+}
+
+function initialsOf(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "?";
+  if (parts.length === 1) return (parts[0] ?? "?").slice(0, 2).toUpperCase();
+  return `${(parts[0] ?? "")[0] ?? ""}${parts[1]?.[0] ?? ""}`.toUpperCase();
+}
+
+export function MembersTable() {
+  const membersQuery = useQuery(
+    convexQuery(api.identity.memberships.listMembers, {}),
+  );
+  const profileQuery = useQuery(
+    convexQuery(api.identity.profiles.getMyProfile, {}),
+  );
+  const viewerOrgRole = profileQuery.data?.orgRole ?? null;
+  const viewerIsPlatformAdmin = (profileQuery.data?.privileges ?? []).includes(
+    "platform.admin",
+  );
+  const canView = (roles: Array<string>): boolean =>
+    viewerIsPlatformAdmin || roles.includes(viewerOrgRole ?? "");
+  const canManageRoles = canView(["owner", "admin"]);
+  const canSuspend = viewerIsPlatformAdmin || viewerOrgRole === "owner";
+  const canUnsuspend = canManageRoles;
+  const updateMemberRole = useMutation(
+    api.identity.memberships.updateMemberRole,
+  );
+  const suspendMember = useMutation(api.identity.memberships.suspendMember);
+  const unsuspendMember = useMutation(api.identity.memberships.unsuspendMember);
+  const removeMember = useMutation(api.identity.memberships.removeMember);
+
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [roleTarget, setRoleTarget] = useState<Member | null>(null);
+  const [roleValue, setRoleValue] = useState<MemberRole>("member");
+  const [suspendTarget, setSuspendTarget] = useState<Member | null>(null);
+  const [removeTarget, setRemoveTarget] = useState<Member | null>(null);
+
+  const members: Array<Member> = membersQuery.data ?? [];
+  const suspendedCount = members.filter((m) => m.status === "suspended").length;
+
+  const openRoleDialog = (member: Member) => {
+    setRoleTarget(member);
+    setRoleValue(member.role);
+  };
+
+  const handleRoleSave = async () => {
+    if (!roleTarget) return;
+    setBusyId(roleTarget.membershipId);
+    try {
+      await updateMemberRole({
+        membershipId: roleTarget.membershipId,
+        role: roleValue,
+      });
+      toast.success(`Role updated for ${roleTarget.name}`);
+      setRoleTarget(null);
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSuspendToggle = async (member: Member) => {
+    setBusyId(member.membershipId);
+    try {
+      if (member.status === "active") {
+        await suspendMember({ membershipId: member.membershipId });
+        toast.success(`${member.name} suspended`);
+      } else {
+        await unsuspendMember({ membershipId: member.membershipId });
+        toast.success(`${member.name} unsuspended`);
+      }
+      setSuspendTarget(null);
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRemove = async (member: Member) => {
+    setBusyId(member.membershipId);
+    try {
+      await removeMember({ membershipId: member.membershipId });
+      toast.success(`${member.name} removed from the organization`);
+      setRemoveTarget(null);
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-lg font-medium tracking-tight">
+          Members
+        </CardTitle>
+        <CardDescription>
+          {membersQuery.isPending
+            ? "Loading members…"
+            : `${members.length} member${members.length === 1 ? "" : "s"}${
+                suspendedCount > 0 ? ` · ${suspendedCount} suspended` : ""
+              }`}
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        {membersQuery.isPending ? (
+          <div className="grid gap-3">
+            <Skeleton className="h-12 w-full" />
+            <Skeleton className="h-12 w-full" />
+            <Skeleton className="h-12 w-full" />
+          </div>
+        ) : membersQuery.isError ? (
+          <p className="text-sm text-destructive">
+            {errorMessage(membersQuery.error)}
+          </p>
+        ) : members.length === 0 ? (
+          <p className="py-6 text-center text-sm text-muted-foreground">
+            No members yet. Invite someone below to get started.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-160 text-sm">
+              <thead>
+                <tr className="border-b border-border text-left">
+                  <th className="pb-3 pr-4 font-mono text-[11px] font-medium tracking-widest text-muted-foreground uppercase">
+                    Member
+                  </th>
+                  <th className="pb-3 pr-4 font-mono text-[11px] font-medium tracking-widest text-muted-foreground uppercase">
+                    Role
+                  </th>
+                  <th className="pb-3 pr-4 font-mono text-[11px] font-medium tracking-widest text-muted-foreground uppercase">
+                    Status
+                  </th>
+                  <th className="pb-3 font-mono text-[11px] font-medium tracking-widest text-muted-foreground uppercase">
+                    Actions
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {members.map((member) => {
+                  const busy = busyId === member.membershipId;
+                  return (
+                    <tr
+                      key={member.membershipId}
+                      className="border-b border-border/60 last:border-b-0"
+                    >
+                      <td className="py-3 pr-4">
+                        <div className="flex items-center gap-3">
+                          <Avatar size="sm">
+                            {member.profilePicUrl ? (
+                              <AvatarImage src={member.profilePicUrl} alt="" />
+                            ) : null}
+                            <AvatarFallback>
+                              {initialsOf(member.name)}
+                            </AvatarFallback>
+                          </Avatar>
+                          <div className="grid min-w-0">
+                            <span className="truncate font-medium">
+                              {member.name}
+                            </span>
+                            <span className="truncate text-xs text-muted-foreground">
+                              {member.email ?? "Email hidden for your role"}
+                            </span>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="py-3 pr-4">
+                        <RolePill role={member.role} />
+                      </td>
+                      <td className="py-3 pr-4">
+                        <StatusPill status={member.status} />
+                      </td>
+                      <td className="py-3">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {canManageRoles ? (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={busy}
+                              onClick={() => openRoleDialog(member)}
+                            >
+                              Update role
+                            </Button>
+                          ) : null}
+                          {member.status === "active" ? (
+                            canSuspend ? (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                disabled={busy}
+                                onClick={() => setSuspendTarget(member)}
+                              >
+                                Suspend
+                              </Button>
+                            ) : null
+                          ) : canUnsuspend ? (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={busy}
+                              onClick={() => setSuspendTarget(member)}
+                            >
+                              Unsuspend
+                            </Button>
+                          ) : null}
+                          {canManageRoles ? (
+                            <Button
+                              size="xs"
+                              variant="destructive"
+                              disabled={busy}
+                              onClick={() => setRemoveTarget(member)}
+                            >
+                              Remove
+                            </Button>
+                          ) : null}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </CardContent>
+
+      <Dialog
+        open={roleTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setRoleTarget(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Update role</DialogTitle>
+            <DialogDescription>
+              {roleTarget ? `Choose a new role for ${roleTarget.name}.` : null}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-2">
+            <span className="text-sm font-medium">Role</span>
+            <Select
+              value={roleValue}
+              onValueChange={(value) => setRoleValue(value as MemberRole)}
+            >
+              <SelectTrigger className="w-full">
+                <SelectValue placeholder="Pick a role" />
+              </SelectTrigger>
+              <SelectContent>
+                {ROLE_OPTIONS.map((option) => (
+                  <SelectItem key={option.value} value={option.value}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setRoleTarget(null)}
+              disabled={busyId !== null}
+            >
+              Cancel
+            </Button>
+            <Button
+              onClick={handleRoleSave}
+              disabled={
+                busyId !== null ||
+                roleTarget === null ||
+                roleValue === roleTarget.role
+              }
+            >
+              Save role
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <AlertDialog
+        open={suspendTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setSuspendTarget(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {suspendTarget?.status === "active"
+                ? `Suspend ${suspendTarget.name}?`
+                : `Unsuspend ${suspendTarget?.name}?`}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {suspendTarget?.status === "active"
+                ? "They will lose access to this organization until unsuspended. Booking and project history is kept."
+                : "They will regain access to this organization right away."}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busyId !== null}>
+              Cancel
+            </AlertDialogCancel>
+            <AlertDialogAction
+              disabled={busyId !== null || suspendTarget === null}
+              onClick={() => {
+                if (suspendTarget) void handleSuspendToggle(suspendTarget);
+              }}
+            >
+              {suspendTarget?.status === "active" ? "Suspend" : "Unsuspend"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={removeTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setRemoveTarget(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Remove {removeTarget?.name}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Their membership is deleted and they lose access to this
+              organization immediately. This cannot be undone — invite them
+              again if they return.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busyId !== null}>
+              Cancel
+            </AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive/10 text-destructive hover:bg-destructive/20"
+              disabled={busyId !== null || removeTarget === null}
+              onClick={() => {
+                if (removeTarget) void handleRemove(removeTarget);
+              }}
+            >
+              Remove member
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </Card>
+  );
+}

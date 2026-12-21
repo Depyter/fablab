@@ -8,6 +8,7 @@
  * @module
  */
 
+import type * as admin_inbox from "../admin/inbox.js";
 import type * as auth from "../auth.js";
 import type * as bookings_availability from "../bookings/availability.js";
 import type * as bookings_bookings from "../bookings/bookings.js";
@@ -35,6 +36,7 @@ import type * as events_feedback from "../events/feedback.js";
 import type * as events_occurrences from "../events/occurrences.js";
 import type * as events_registrations from "../events/registrations.js";
 import type * as events_workshopEvents from "../events/workshopEvents.js";
+import type * as filesGateway_admin from "../filesGateway/admin.js";
 import type * as filesGateway_claims from "../filesGateway/claims.js";
 import type * as filesGateway_files from "../filesGateway/files.js";
 import type * as filesGateway_moderationPolicy from "../filesGateway/moderationPolicy.js";
@@ -67,6 +69,7 @@ import type {
 } from "convex/server";
 
 declare const fullApi: ApiFromModules<{
+  "admin/inbox": typeof admin_inbox;
   auth: typeof auth;
   "bookings/availability": typeof bookings_availability;
   "bookings/bookings": typeof bookings_bookings;
@@ -94,6 +97,7 @@ declare const fullApi: ApiFromModules<{
   "events/occurrences": typeof events_occurrences;
   "events/registrations": typeof events_registrations;
   "events/workshopEvents": typeof events_workshopEvents;
+  "filesGateway/admin": typeof filesGateway_admin;
   "filesGateway/claims": typeof filesGateway_claims;
   "filesGateway/files": typeof filesGateway_files;
   "filesGateway/moderationPolicy": typeof filesGateway_moderationPolicy;
