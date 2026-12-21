@@ -119,6 +119,38 @@ all inputs (incl. `aria-labelledby` on the showcase radio group, verified via
   were verified as read-only renderings plus code review against the
   shared dialog primitives.
 
+### Admin chat workspace (2026-12-22)
+
+- Added `/admin/chat` (sidebar "Chat" entry + live unread badge from
+  `listConversations`) as an edge-to-edge full-height workspace matching the
+  Calendar shell bypass, with an sr-only `h1` and no page heading. Conversation
+  list: search + All/Unread filters, collapsible conversations, real thread
+  links with unread badges/archived labels, new-conversation/new-thread dialogs
+  (`createConversation`, `createThread`). Thread pane: `getMessagesPaginated`
+  history with load-older and stable scroll-to-latest, day dividers, grouped
+  sender rows, system cards, flagged-message notice, image/video/file
+  attachments; composer with `clientRequestId` idempotency, Enter-to-send /
+  Shift+Enter newline, click/drag uploads through `generateUploadUrl` +
+  `trackUpload` + `getFileStatuses` eligibility gating. Presence heartbeat
+  (`heartbeat`/`listPresence`), read cursor (`markThreadRead`),
+  `getThreadStatus` closed-booking banner, archived read-only states. Details
+  sheet: rename (`updateConversationTitle`), member list/add/remove with
+  confirm (`listConversationMembers`, `listAddableMembers`,
+  `addConversationMember`, `removeConversationMember`), linked-booking link.
+  Global base rule gives all enabled buttons/`role="button"` pointer cursors.
+- **Evidence (2026-12-22):** Playwright 1440×900 desktop, 390×844 mobile (list,
+  thread, details sheet, new-conversation/new-thread dialogs), and dark mode:
+  0 console/page errors, 0 horizontal overflow, workspace fills the viewport
+  with no page scroll, one sr-only `h1`, no <12px text; exercised thread/message
+  creation (single + multi-line), attachment upload+send, rename, add/remove
+  member confirm, search/unread filters, archived/cancelled read-only states,
+  and pointer cursors on all enabled controls. Gates: `bun run check` — 0
+  errors/warnings; `bunx tsc --noEmit` — 0 errors; `bun run test:once` — 32
+  files / 290 tests pass; `bun run build` — passes. Dev dummy seeder
+  (`convex/admin/dummyData.ts`) extended with read/unread, archived, direct
+  private, pending-booking linked (clean SVG+STL attachments), and
+  cancelled-booking linked conversations; reseeded after verification.
+
 ## Working agreements
 
 > Canonical rulebook: [`docs/rules.md`](rules.md) (architecture, testing,

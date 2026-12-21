@@ -15,13 +15,16 @@ import { Route as AdminIndexRouteImport } from './app/admin/index'
 import { Route as AdminBookingsRouteImport } from './app/admin/bookings'
 import { Route as AdminCalendarRouteImport } from './app/admin/calendar'
 import { Route as AdminCatalogueRouteImport } from './app/admin/catalogue'
+import { Route as AdminChatRouteRouteImport } from './app/admin/chat/route'
 import { Route as AdminFilesRouteImport } from './app/admin/files'
 import { Route as AdminMoneyRouteImport } from './app/admin/money'
 import { Route as AdminPeopleRouteImport } from './app/admin/people'
 import { Route as AdminSettingsRouteImport } from './app/admin/settings'
 import { Route as AdminTodayRouteImport } from './app/admin/today'
 import { Route as AdminBookingsBookingIdRouteImport } from './app/admin/bookings/$bookingId'
+import { Route as AdminChatIndexRouteImport } from './app/admin/chat/index'
 import { Route as ApiAuthSplatRouteImport } from './app/api/auth/$'
+import { Route as AdminChatConversationIdThreadIdRouteImport } from './app/admin/chat/$conversationId.$threadId'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -51,6 +54,11 @@ const AdminCalendarRoute = AdminCalendarRouteImport.update({
 const AdminCatalogueRoute = AdminCatalogueRouteImport.update({
   id: '/catalogue',
   path: '/catalogue',
+  getParentRoute: () => AdminRouteRoute,
+} as any)
+const AdminChatRouteRoute = AdminChatRouteRouteImport.update({
+  id: '/chat',
+  path: '/chat',
   getParentRoute: () => AdminRouteRoute,
 } as any)
 const AdminFilesRoute = AdminFilesRouteImport.update({
@@ -83,15 +91,27 @@ const AdminBookingsBookingIdRoute = AdminBookingsBookingIdRouteImport.update({
   path: '/$bookingId',
   getParentRoute: () => AdminBookingsRoute,
 } as any)
+const AdminChatIndexRoute = AdminChatIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => AdminChatRouteRoute,
+} as any)
 const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
   id: '/api/auth/$',
   path: '/api/auth/$',
   getParentRoute: () => rootRouteImport,
 } as any)
+const AdminChatConversationIdThreadIdRoute =
+  AdminChatConversationIdThreadIdRouteImport.update({
+    id: '/$conversationId/$threadId',
+    path: '/$conversationId/$threadId',
+    getParentRoute: () => AdminChatRouteRoute,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/admin': typeof AdminRouteRouteWithChildren
+  '/admin/chat': typeof AdminChatRouteRouteWithChildren
   '/admin/bookings': typeof AdminBookingsRouteWithChildren
   '/admin/calendar': typeof AdminCalendarRoute
   '/admin/catalogue': typeof AdminCatalogueRoute
@@ -103,6 +123,8 @@ export interface FileRoutesByFullPath {
   '/admin/': typeof AdminIndexRoute
   '/admin/bookings/$bookingId': typeof AdminBookingsBookingIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/admin/chat/': typeof AdminChatIndexRoute
+  '/admin/chat/$conversationId/$threadId': typeof AdminChatConversationIdThreadIdRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -117,11 +139,14 @@ export interface FileRoutesByTo {
   '/admin': typeof AdminIndexRoute
   '/admin/bookings/$bookingId': typeof AdminBookingsBookingIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/admin/chat': typeof AdminChatIndexRoute
+  '/admin/chat/$conversationId/$threadId': typeof AdminChatConversationIdThreadIdRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/admin': typeof AdminRouteRouteWithChildren
+  '/admin/chat': typeof AdminChatRouteRouteWithChildren
   '/admin/bookings': typeof AdminBookingsRouteWithChildren
   '/admin/calendar': typeof AdminCalendarRoute
   '/admin/catalogue': typeof AdminCatalogueRoute
@@ -133,12 +158,15 @@ export interface FileRoutesById {
   '/admin/': typeof AdminIndexRoute
   '/admin/bookings/$bookingId': typeof AdminBookingsBookingIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/admin/chat/': typeof AdminChatIndexRoute
+  '/admin/chat/$conversationId/$threadId': typeof AdminChatConversationIdThreadIdRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
     | '/admin'
+    | '/admin/chat'
     | '/admin/bookings'
     | '/admin/calendar'
     | '/admin/catalogue'
@@ -150,6 +178,8 @@ export interface FileRouteTypes {
     | '/admin/'
     | '/admin/bookings/$bookingId'
     | '/api/auth/$'
+    | '/admin/chat/'
+    | '/admin/chat/$conversationId/$threadId'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -164,10 +194,13 @@ export interface FileRouteTypes {
     | '/admin'
     | '/admin/bookings/$bookingId'
     | '/api/auth/$'
+    | '/admin/chat'
+    | '/admin/chat/$conversationId/$threadId'
   id:
     | '__root__'
     | '/'
     | '/admin'
+    | '/admin/chat'
     | '/admin/bookings'
     | '/admin/calendar'
     | '/admin/catalogue'
@@ -179,6 +212,8 @@ export interface FileRouteTypes {
     | '/admin/'
     | '/admin/bookings/$bookingId'
     | '/api/auth/$'
+    | '/admin/chat/'
+    | '/admin/chat/$conversationId/$threadId'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -231,6 +266,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminCatalogueRouteImport
       parentRoute: typeof AdminRouteRoute
     }
+    '/admin/chat': {
+      id: '/admin/chat'
+      path: '/chat'
+      fullPath: '/admin/chat'
+      preLoaderRoute: typeof AdminChatRouteRouteImport
+      parentRoute: typeof AdminRouteRoute
+    }
     '/admin/files': {
       id: '/admin/files'
       path: '/files'
@@ -273,6 +315,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminBookingsBookingIdRouteImport
       parentRoute: typeof AdminBookingsRoute
     }
+    '/admin/chat/': {
+      id: '/admin/chat/'
+      path: '/'
+      fullPath: '/admin/chat/'
+      preLoaderRoute: typeof AdminChatIndexRouteImport
+      parentRoute: typeof AdminChatRouteRoute
+    }
     '/api/auth/$': {
       id: '/api/auth/$'
       path: '/api/auth/$'
@@ -280,8 +329,29 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiAuthSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/admin/chat/$conversationId/$threadId': {
+      id: '/admin/chat/$conversationId/$threadId'
+      path: '/$conversationId/$threadId'
+      fullPath: '/admin/chat/$conversationId/$threadId'
+      preLoaderRoute: typeof AdminChatConversationIdThreadIdRouteImport
+      parentRoute: typeof AdminChatRouteRoute
+    }
   }
 }
+
+interface AdminChatRouteRouteChildren {
+  AdminChatIndexRoute: typeof AdminChatIndexRoute
+  AdminChatConversationIdThreadIdRoute: typeof AdminChatConversationIdThreadIdRoute
+}
+
+const AdminChatRouteRouteChildren: AdminChatRouteRouteChildren = {
+  AdminChatIndexRoute: AdminChatIndexRoute,
+  AdminChatConversationIdThreadIdRoute: AdminChatConversationIdThreadIdRoute,
+}
+
+const AdminChatRouteRouteWithChildren = AdminChatRouteRoute._addFileChildren(
+  AdminChatRouteRouteChildren,
+)
 
 interface AdminBookingsRouteChildren {
   AdminBookingsBookingIdRoute: typeof AdminBookingsBookingIdRoute
@@ -296,6 +366,7 @@ const AdminBookingsRouteWithChildren = AdminBookingsRoute._addFileChildren(
 )
 
 interface AdminRouteRouteChildren {
+  AdminChatRouteRoute: typeof AdminChatRouteRouteWithChildren
   AdminBookingsRoute: typeof AdminBookingsRouteWithChildren
   AdminCalendarRoute: typeof AdminCalendarRoute
   AdminCatalogueRoute: typeof AdminCatalogueRoute
@@ -308,6 +379,7 @@ interface AdminRouteRouteChildren {
 }
 
 const AdminRouteRouteChildren: AdminRouteRouteChildren = {
+  AdminChatRouteRoute: AdminChatRouteRouteWithChildren,
   AdminBookingsRoute: AdminBookingsRouteWithChildren,
   AdminCalendarRoute: AdminCalendarRoute,
   AdminCatalogueRoute: AdminCatalogueRoute,

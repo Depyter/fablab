@@ -1186,6 +1186,9 @@ export const seedDummyData = authzMutation({
         totalCents: spec.totalCents,
         totalPaidCents: spec.totalPaidCents,
         stockAllocated: false,
+        ...(spec.status === "cancelled"
+          ? { archivalDeadline: now + 24 * HOUR }
+          : {}),
         attachmentFileIds: spec.attachmentStorageId
           ? [
               await ctx.db.insert("fileRecords", {
@@ -1303,7 +1306,10 @@ export const seedDummyData = authzMutation({
       settledPaymentId: eventPaymentId,
     });
 
-    // Comms channel with history.
+    // Comms: an org-wide channel with active + archived threads, a private
+    // direct workspace, a booking-linked thread with attachments and an
+    // unread update, and a cancelled-booking thread that shows the read-only
+    // archival banner. Dummy presence keeps a couple of teammates visible.
     const conversationId = await ctx.db.insert("commsConversations", {
       organizationId: org._id,
       title: "Lab Updates",
@@ -1311,7 +1317,7 @@ export const seedDummyData = authzMutation({
       visibility: "org",
       createdBy: actorId,
       archived: false,
-      lastMessageAt: now - 30 * MINUTE,
+      lastMessageAt: now - 8 * MINUTE,
     });
     for (const profileId of [actorId, priyaId, mayaId, joseId, anaId]) {
       await ctx.db.insert("commsMembers", {
@@ -1320,7 +1326,7 @@ export const seedDummyData = authzMutation({
         userProfileId: profileId,
       });
     }
-    const threadId = await ctx.db.insert("commsThreads", {
+    const welcomeThreadId = await ctx.db.insert("commsThreads", {
       organizationId: org._id,
       conversationId,
       title: "Welcome to the lab",
@@ -1329,7 +1335,7 @@ export const seedDummyData = authzMutation({
       lastMessageAt: now - 30 * MINUTE,
       messageCount: 3,
     });
-    const threadMessages: Array<[Id<"userProfile">, string, number]> = [
+    const welcomeMessages: Array<[Id<"userProfile">, string, number]> = [
       [
         actorId,
         "Welcome! New laser and 3D printing workshops are open for booking this week.",
@@ -1346,11 +1352,11 @@ export const seedDummyData = authzMutation({
         now - 30 * MINUTE,
       ],
     ];
-    for (const [senderProfileId, content, createdAt] of threadMessages) {
+    for (const [senderProfileId, content, createdAt] of welcomeMessages) {
       await ctx.db.insert("commsMessages", {
         organizationId: org._id,
         conversationId,
-        threadId,
+        threadId: welcomeThreadId,
         senderKind: "user",
         senderProfileId,
         content,
@@ -1360,11 +1366,305 @@ export const seedDummyData = authzMutation({
     }
     await ctx.db.insert("commsReads", {
       organizationId: org._id,
-      threadId,
+      threadId: welcomeThreadId,
       userProfileId: actorId,
       lastReadMessageCount: 3,
       lastReadAt: now,
     });
+
+    const equipmentThreadId = await ctx.db.insert("commsThreads", {
+      organizationId: org._id,
+      conversationId,
+      title: "Equipment status",
+      createdBy: priyaId,
+      archived: false,
+      lastMessageAt: now - 8 * MINUTE,
+      messageCount: 2,
+    });
+    const equipmentMessages: Array<[Id<"userProfile">, string, number]> = [
+      [
+        priyaId,
+        "The laser cutter chiller is topped up and ready for today’s bookings.",
+        now - 22 * MINUTE,
+      ],
+      [
+        joseId,
+        "Thanks! I’ll finish the acrylic trophies this afternoon.",
+        now - 8 * MINUTE,
+      ],
+    ];
+    for (const [senderProfileId, content, createdAt] of equipmentMessages) {
+      await ctx.db.insert("commsMessages", {
+        organizationId: org._id,
+        conversationId,
+        threadId: equipmentThreadId,
+        senderKind: "user",
+        senderProfileId,
+        content,
+        moderationStatus: "clean",
+        createdAt,
+      });
+    }
+
+    const oldAnnouncementsThreadId = await ctx.db.insert("commsThreads", {
+      organizationId: org._id,
+      conversationId,
+      title: "Old announcements",
+      createdBy: actorId,
+      archived: true,
+      lastMessageAt: now - 5 * 24 * HOUR,
+      messageCount: 1,
+    });
+    await ctx.db.insert("commsMessages", {
+      organizationId: org._id,
+      conversationId,
+      threadId: oldAnnouncementsThreadId,
+      senderKind: "user",
+      senderProfileId: priyaId,
+      content: "The old pricing notice has moved to the catalogue price books.",
+      moderationStatus: "clean",
+      createdAt: now - 5 * 24 * HOUR,
+    });
+    await ctx.db.insert("commsReads", {
+      organizationId: org._id,
+      threadId: oldAnnouncementsThreadId,
+      userProfileId: actorId,
+      lastReadMessageCount: 1,
+      lastReadAt: now - 4 * 24 * HOUR,
+    });
+
+    for (const [profileId, offset] of [
+      [priyaId, 12_000],
+      [mayaId, 28_000],
+    ] as const) {
+      await ctx.db.insert("commsPresence", {
+        organizationId: org._id,
+        conversationId,
+        userProfileId: profileId,
+        lastSeenAt: now - offset,
+        expiresAt: now + 12 * HOUR,
+      });
+    }
+
+    const frontDeskConversationId = await ctx.db.insert("commsConversations", {
+      organizationId: org._id,
+      title: "Front desk",
+      kind: "direct",
+      visibility: "private",
+      createdBy: actorId,
+      archived: false,
+      lastMessageAt: now - 160 * MINUTE,
+    });
+    for (const profileId of [actorId, priyaId]) {
+      await ctx.db.insert("commsMembers", {
+        organizationId: org._id,
+        conversationId: frontDeskConversationId,
+        userProfileId: profileId,
+      });
+    }
+    const frontDeskThreadId = await ctx.db.insert("commsThreads", {
+      organizationId: org._id,
+      conversationId: frontDeskConversationId,
+      title: "Walk-in requests",
+      createdBy: priyaId,
+      archived: false,
+      lastMessageAt: now - 160 * MINUTE,
+      messageCount: 2,
+    });
+    const frontDeskMessages: Array<[Id<"userProfile">, string, number]> = [
+      [
+        priyaId,
+        "A walk-in student asked about the laser cutter tomorrow — do we have an open slot?",
+        now - 3 * HOUR,
+      ],
+      [
+        actorId,
+        "Tomorrow morning is open. Point them to the intro workshop listing.",
+        now - 160 * MINUTE,
+      ],
+    ];
+    for (const [senderProfileId, content, createdAt] of frontDeskMessages) {
+      await ctx.db.insert("commsMessages", {
+        organizationId: org._id,
+        conversationId: frontDeskConversationId,
+        threadId: frontDeskThreadId,
+        senderKind: "user",
+        senderProfileId,
+        content,
+        moderationStatus: "clean",
+        createdAt,
+      });
+    }
+    await ctx.db.insert("commsReads", {
+      organizationId: org._id,
+      threadId: frontDeskThreadId,
+      userProfileId: actorId,
+      lastReadMessageCount: 2,
+      lastReadAt: now - 150 * MINUTE,
+    });
+
+    const pendingBookingId = bookingIds[1];
+    const bookingConversationId = await ctx.db.insert("commsConversations", {
+      organizationId: org._id,
+      title: "Booking: Laser mug set",
+      kind: "linked",
+      visibility: "private",
+      linkedType: "booking",
+      linkedId: pendingBookingId,
+      createdBy: actorId,
+      archived: false,
+      lastMessageAt: now - 6 * MINUTE,
+    });
+    for (const profileId of [actorId, mayaId]) {
+      await ctx.db.insert("commsMembers", {
+        organizationId: org._id,
+        conversationId: bookingConversationId,
+        userProfileId: profileId,
+      });
+    }
+    const bookingThreadId = await ctx.db.insert("commsThreads", {
+      organizationId: org._id,
+      conversationId: bookingConversationId,
+      title: "Updates",
+      createdBy: actorId,
+      archived: false,
+      lastMessageAt: now - 6 * MINUTE,
+      messageCount: 3,
+    });
+    await ctx.db.insert("commsMessages", {
+      organizationId: org._id,
+      conversationId: bookingConversationId,
+      threadId: bookingThreadId,
+      senderKind: "system",
+      content: "Booking created: Laser mug set.",
+      moderationStatus: "clean",
+      createdAt: now - 2 * HOUR,
+    });
+    await ctx.db.insert("commsMessages", {
+      organizationId: org._id,
+      conversationId: bookingConversationId,
+      threadId: bookingThreadId,
+      senderKind: "user",
+      senderProfileId: mayaId,
+      content: "Hi! Can I bring my own 3mm acrylic sheet for this job?",
+      moderationStatus: "clean",
+      createdAt: now - 25 * MINUTE,
+    });
+    const artworkMessageId = await ctx.db.insert("commsMessages", {
+      organizationId: org._id,
+      conversationId: bookingConversationId,
+      threadId: bookingThreadId,
+      senderKind: "user",
+      senderProfileId: mayaId,
+      content: "Here’s the label artwork and the jig model for reference.",
+      moderationStatus: "clean",
+      createdAt: now - 6 * MINUTE,
+    });
+    const artworkStorageId = await ctx.storage.store(
+      new Blob(
+        [
+          `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360"><rect width="640" height="360" fill="#f5f3ff"/><rect x="40" y="40" width="560" height="280" rx="18" fill="none" stroke="#6d28d9" stroke-width="6" stroke-dasharray="18 10"/><text x="320" y="185" text-anchor="middle" font-family="sans-serif" font-size="42" font-weight="700" fill="#3b0764">Maya · Mug Set</text><text x="320" y="235" text-anchor="middle" font-family="sans-serif" font-size="22" fill="#6d28d9">laser cut preview</text></svg>`,
+        ],
+        { type: "image/svg+xml" },
+      ),
+    );
+    const artworkFileId = await ctx.db.insert("fileRecords", {
+      organizationId: org._id,
+      storageId: artworkStorageId,
+      originalName: "mug-label-preview.svg",
+      mimeType: "image/svg+xml",
+      status: "claimed",
+      moderationStatus: "clean",
+      uploadedBy: mayaId,
+      claimedByType: "commsMessage",
+      claimedById: artworkMessageId,
+    });
+    const jigStorageId = await ctx.storage.store(
+      new Blob(
+        [
+          [
+            "solid jig",
+            "  facet normal 0 0 1",
+            "    outer loop",
+            "      vertex 0 0 0",
+            "      vertex 40 0 0",
+            "      vertex 0 20 0",
+            "    endloop",
+            "  endfacet",
+            "endsolid jig",
+            "",
+          ].join("\n"),
+        ],
+        { type: "model/stl" },
+      ),
+    );
+    const jigFileId = await ctx.db.insert("fileRecords", {
+      organizationId: org._id,
+      storageId: jigStorageId,
+      originalName: "mug-jig.stl",
+      mimeType: "model/stl",
+      status: "claimed",
+      moderationStatus: "clean",
+      uploadedBy: mayaId,
+      claimedByType: "commsMessage",
+      claimedById: artworkMessageId,
+    });
+    await ctx.db.patch("commsMessages", artworkMessageId, {
+      attachmentFileIds: [artworkFileId, jigFileId],
+    });
+    await ctx.db.insert("commsReads", {
+      organizationId: org._id,
+      threadId: bookingThreadId,
+      userProfileId: actorId,
+      lastReadMessageCount: 2,
+      lastReadAt: now - 20 * MINUTE,
+    });
+
+    const cancelledBookingId = bookingIds[8];
+    const cancelledConversationId = await ctx.db.insert("commsConversations", {
+      organizationId: org._id,
+      title: "Booking: Cancelled practice cut",
+      kind: "linked",
+      visibility: "private",
+      linkedType: "booking",
+      linkedId: cancelledBookingId,
+      createdBy: actorId,
+      archived: false,
+      lastMessageAt: now - 24 * HOUR,
+    });
+    for (const profileId of [actorId, joseId]) {
+      await ctx.db.insert("commsMembers", {
+        organizationId: org._id,
+        conversationId: cancelledConversationId,
+        userProfileId: profileId,
+      });
+    }
+    const cancelledThreadId = await ctx.db.insert("commsThreads", {
+      organizationId: org._id,
+      conversationId: cancelledConversationId,
+      title: "Updates",
+      createdBy: actorId,
+      archived: false,
+      lastMessageAt: now - 24 * HOUR,
+      messageCount: 1,
+    });
+    await ctx.db.insert("commsMessages", {
+      organizationId: org._id,
+      conversationId: cancelledConversationId,
+      threadId: cancelledThreadId,
+      senderKind: "system",
+      content: "Booking cancelled: Cancelled practice cut.",
+      moderationStatus: "clean",
+      createdAt: now - 24 * HOUR,
+    });
+    await ctx.db.insert("commsReads", {
+      organizationId: org._id,
+      threadId: cancelledThreadId,
+      userProfileId: actorId,
+      lastReadMessageCount: 1,
+      lastReadAt: now - 24 * HOUR,
+    });
+
     await ctx.db.insert("commsAnnouncements", {
       organizationId: org._id,
       occurrenceId: occLaserTomorrow,

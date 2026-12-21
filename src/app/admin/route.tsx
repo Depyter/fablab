@@ -14,6 +14,7 @@ import {
   FolderOpen,
   Inbox,
   LogOut,
+  MessagesSquare,
   Settings,
   Shapes,
   Users,
@@ -59,6 +60,7 @@ type NavItem = {
   /** Typed TanStack route so links preload (viewport) like any other Link. */
   to:
     | "/admin/today"
+    | "/admin/chat"
     | "/admin/calendar"
     | "/admin/bookings"
     | "/admin/catalogue"
@@ -70,6 +72,7 @@ type NavItem = {
 
 const NAV_ITEMS: Array<NavItem> = [
   { label: "Today", to: "/admin/today", icon: Inbox },
+  { label: "Chat", to: "/admin/chat", icon: MessagesSquare },
   { label: "Calendar", to: "/admin/calendar", icon: CalendarDays },
   { label: "Bookings", to: "/admin/bookings", icon: CalendarCheck },
   { label: "Catalogue", to: "/admin/catalogue", icon: Shapes },
@@ -162,7 +165,13 @@ function SuspendedPanel() {
   );
 }
 
-function AdminNav({ todayBadge }: { todayBadge?: string }) {
+function AdminNav({
+  todayBadge,
+  chatBadge,
+}: {
+  todayBadge?: string;
+  chatBadge?: string;
+}) {
   const pathname = useRouterState({
     select: (state) => state.location.pathname,
   });
@@ -176,7 +185,12 @@ function AdminNav({ todayBadge }: { todayBadge?: string }) {
     <SidebarMenu>
       {NAV_ITEMS.map((item) => {
         const active = isNavActive(item, pathname);
-        const badge = item.to === "/admin/today" ? todayBadge : undefined;
+        const badge =
+          item.to === "/admin/today"
+            ? todayBadge
+            : item.to === "/admin/chat"
+              ? chatBadge
+              : undefined;
         const inner = (
           <>
             <item.icon />
@@ -218,6 +232,10 @@ function AdminLayout() {
   // decisions, unverified money, or pending approvals waiting.
   const inboxQuery = useQuery({
     ...convexQuery(api.admin.inbox.getStaffInbox, {}),
+    retry: false,
+  });
+  const chatUnreadQuery = useQuery({
+    ...convexQuery(api.comms.chat.listConversations, {}),
     retry: false,
   });
 
@@ -287,6 +305,18 @@ function AdminLayout() {
         : badgeSum > 0
           ? String(badgeSum)
           : undefined;
+  const chatUnread = chatUnreadQuery.data?.reduce(
+    (sum, conversation) => sum + conversation.unreadCount,
+    0,
+  );
+  const chatBadge =
+    chatUnread === undefined
+      ? undefined
+      : chatUnread >= 75
+        ? "75+"
+        : chatUnread > 0
+          ? String(chatUnread)
+          : undefined;
 
   return (
     <SidebarProvider>
@@ -316,7 +346,7 @@ function AdminLayout() {
           <SidebarGroup>
             <SidebarGroupLabel>Admin</SidebarGroupLabel>
             <SidebarGroupContent>
-              <AdminNav todayBadge={todayBadge} />
+              <AdminNav todayBadge={todayBadge} chatBadge={chatBadge} />
             </SidebarGroupContent>
           </SidebarGroup>
         </SidebarContent>
@@ -383,7 +413,9 @@ function AdminLayout() {
         </header>
         <div
           className={
-            currentPathname === "/admin/calendar"
+            currentPathname === "/admin/calendar" ||
+            currentPathname === "/admin/chat" ||
+            currentPathname.startsWith("/admin/chat/")
               ? "min-w-0"
               : "mx-auto w-full max-w-screen-2xl px-4 py-5 sm:px-6 sm:py-6"
           }
