@@ -58,10 +58,10 @@ export function ChatLayout() {
 
   return (
     <ChatLayoutContext.Provider value={contextValue}>
-      <div className="flex h-[calc(100svh-3.5rem)] min-w-0 flex-col p-3 sm:p-4 md:h-svh">
+      <div className="flex h-svh min-w-0 flex-col">
         <h1 className="sr-only">Chat</h1>
         {conversationsQuery.isError ? (
-          <div className="flex min-h-0 flex-1 flex-col overflow-auto rounded-[1.25rem] border border-border bg-card p-4 sm:p-5">
+          <div className="flex min-h-0 flex-1 flex-col overflow-auto p-4 sm:p-5">
             <ErrorState
               title="Couldn’t load conversations"
               message={chatErrorMessage(conversationsQuery.error)}
@@ -69,7 +69,7 @@ export function ChatLayout() {
             />
           </div>
         ) : (
-          <div className="grid min-h-0 flex-1 overflow-hidden rounded-[1.25rem] border border-border bg-card md:grid-cols-[19rem_minmax(0,1fr)] xl:grid-cols-[21rem_minmax(0,1fr)]">
+          <div className="grid min-h-0 flex-1 overflow-hidden bg-card md:grid-cols-[19rem_minmax(0,1fr)] xl:grid-cols-[21rem_minmax(0,1fr)]">
             <aside
               aria-label="Conversations"
               className={cn(
@@ -112,8 +112,8 @@ export function ChatLayout() {
 
 export function ChatLayoutSkeleton() {
   return (
-    <div className="flex h-[calc(100svh-3.5rem)] min-w-0 flex-col p-3 sm:p-4 md:h-svh">
-      <div className="grid min-h-0 flex-1 overflow-hidden rounded-[1.25rem] border border-border bg-card md:grid-cols-[19rem_minmax(0,1fr)] xl:grid-cols-[21rem_minmax(0,1fr)]">
+    <div className="flex h-svh min-w-0 flex-col">
+      <div className="grid min-h-0 flex-1 overflow-hidden bg-card md:grid-cols-[19rem_minmax(0,1fr)] xl:grid-cols-[21rem_minmax(0,1fr)]">
         <div className="hidden gap-3 border-r border-border p-4 md:grid">
           <Skeleton className="h-9 w-full rounded-full" />
           <Skeleton className="h-11 w-full" />

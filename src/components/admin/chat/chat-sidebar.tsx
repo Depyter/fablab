@@ -11,6 +11,9 @@ import {
   X,
 } from "lucide-react";
 import { useMemo, useState } from "react";
+import { initialsOf } from "@/components/admin/shared/format";
+import { ThemeToggle } from "@/components/theme-toggle";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import {
   InputGroup,
@@ -19,6 +22,7 @@ import {
   InputGroupInput,
 } from "@/components/ui/input-group";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { useChatLayout } from "./chat-context";
@@ -103,7 +107,7 @@ export function ChatSidebar() {
   const pathname = useRouterState({
     select: (state) => state.location.pathname,
   });
-  const { conversations, conversationsPending, openNewConversation } =
+  const { conversations, conversationsPending, profile, openNewConversation } =
     useChatLayout();
 
   const segments = pathname.split("/").filter(Boolean);
@@ -165,6 +169,27 @@ export function ChatSidebar() {
 
   return (
     <>
+      <div className="flex h-14 shrink-0 items-center gap-1 border-b border-border px-2 md:hidden">
+        <SidebarTrigger size="icon" aria-label="Open navigation" />
+        <span className="ml-1 text-[15px] font-semibold tracking-tight">
+          FabLab
+        </span>
+        <span aria-hidden="true" className="mx-1 text-muted-foreground">
+          /
+        </span>
+        <span className="min-w-0 flex-1 truncate text-sm text-muted-foreground">
+          Chat
+        </span>
+        <ThemeToggle />
+        <Avatar size="sm">
+          {profile?.profilePicUrl ? (
+            <AvatarImage src={profile.profilePicUrl} alt={profile.name} />
+          ) : null}
+          <AvatarFallback className="bg-primary text-xs font-semibold text-primary-foreground">
+            {initialsOf(profile?.name)}
+          </AvatarFallback>
+        </Avatar>
+      </div>
       <h2 className="sr-only">Conversations</h2>
       <div className="grid gap-2.5 border-b border-border p-3">
         <div className="flex items-center gap-2">

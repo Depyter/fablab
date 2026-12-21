@@ -457,7 +457,7 @@ export function ChatComposer({
         setIsDragging(false);
       }}
       onDrop={handledDrop}
-      className="grid gap-2.5 border-t border-border bg-card p-3 sm:p-4"
+      className="grid gap-2 border-t border-border bg-card px-3 py-2.5 sm:px-4 sm:py-3"
     >
       {pending.length > 0 ? (
         <ul
@@ -474,31 +474,36 @@ export function ChatComposer({
           ))}
         </ul>
       ) : null}
-      <div
-        className={cn(
-          "rounded-xl transition-shadow",
-          isDragging && "ring-2 ring-ring ring-offset-2 ring-offset-card",
-        )}
-      >
-        <label htmlFor="chat-message-input" className="sr-only">
-          Message
-        </label>
-        <Textarea
-          id="chat-message-input"
-          value={text}
-          onChange={(event) => setText(event.target.value)}
-          onKeyDown={handleKeyDown}
-          placeholder={
-            isDragging ? "Drop files to attach…" : "Write a message…"
-          }
-          maxLength={4000}
-          rows={2}
-          disabled={sending}
-          aria-describedby={hintId}
-        />
-      </div>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+      <div className="flex items-end gap-2">
+        <div
+          className={cn(
+            "relative min-w-0 flex-1 rounded-xl transition-shadow",
+            isDragging && "ring-2 ring-ring ring-offset-2 ring-offset-card",
+          )}
+        >
+          <label htmlFor="chat-message-input" className="sr-only">
+            Message
+          </label>
+          <Textarea
+            id="chat-message-input"
+            value={text}
+            onChange={(event) => setText(event.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder={
+              isDragging ? "Drop files to attach…" : "Write a message…"
+            }
+            maxLength={4000}
+            rows={2}
+            disabled={sending}
+            aria-describedby={hintId}
+          />
+          {text.length > 3500 ? (
+            <span className="pointer-events-none absolute right-3 bottom-2 text-xs text-muted-foreground tabular-nums">
+              {text.length}/4000
+            </span>
+          ) : null}
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
           <input
             ref={fileInputRef}
             type="file"
@@ -514,36 +519,32 @@ export function ChatComposer({
           />
           <button
             type="button"
+            aria-label="Attach files"
+            title="Attach files"
             onClick={() => fileInputRef.current?.click()}
             disabled={sending}
-            className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[13px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50 sm:min-h-8"
+            className="flex size-11 cursor-pointer items-center justify-center rounded-full border border-input bg-card text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50 sm:size-9"
           >
             <Paperclip aria-hidden="true" className="size-4" />
-            Attach
           </button>
-          <p
-            id={hintId}
-            className="hidden text-xs text-muted-foreground lg:block"
+          <Button
+            type="submit"
+            size="icon"
+            aria-label="Send message"
+            title="Send message"
+            disabled={!canSend}
           >
-            Enter to send · Shift+Enter for a new line
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          {text.length > 3500 ? (
-            <span className="text-xs text-muted-foreground tabular-nums">
-              {text.length}/4000
-            </span>
-          ) : null}
-          <Button type="submit" disabled={!canSend}>
             {sending ? (
               <Loader2 aria-hidden="true" className="animate-spin" />
             ) : (
               <Send aria-hidden="true" />
             )}
-            Send
           </Button>
         </div>
       </div>
+      <p id={hintId} className="sr-only">
+        Attach files, or press Enter to send; Shift+Enter adds a new line.
+      </p>
       {uploadingOrModerating ? (
         <p className="text-xs text-muted-foreground" role="status">
           Waiting for attachments to finish before sending…

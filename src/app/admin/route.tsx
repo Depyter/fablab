@@ -32,7 +32,6 @@ import {
   SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
-  SidebarGroupLabel,
   SidebarHeader,
   SidebarInset,
   SidebarMenu,
@@ -318,6 +317,11 @@ function AdminLayout() {
           ? String(chatUnread)
           : undefined;
 
+  const isChatRoute =
+    currentPathname === "/admin/chat" ||
+    currentPathname.startsWith("/admin/chat/");
+  const isEdgeToEdge = currentPathname === "/admin/calendar" || isChatRoute;
+
   return (
     <SidebarProvider>
       <a
@@ -344,7 +348,6 @@ function AdminLayout() {
         </SidebarHeader>
         <SidebarContent>
           <SidebarGroup>
-            <SidebarGroupLabel>Admin</SidebarGroupLabel>
             <SidebarGroupContent>
               <AdminNav todayBadge={todayBadge} chatBadge={chatBadge} />
             </SidebarGroupContent>
@@ -389,33 +392,33 @@ function AdminLayout() {
         <SidebarRail />
       </Sidebar>
       <SidebarInset id="main-content" tabIndex={-1} className="min-w-0">
-        <header className="sticky top-0 z-20 flex h-14 items-center gap-1 border-b border-border bg-background/95 px-2 backdrop-blur md:hidden">
-          <SidebarTrigger size="icon" aria-label="Open navigation" />
-          <span className="ml-1 text-[15px] font-semibold tracking-tight">
-            FabLab
-          </span>
-          <span aria-hidden="true" className="mx-1 text-muted-foreground">
-            /
-          </span>
-          <span className="min-w-0 truncate text-sm text-muted-foreground">
-            {navLabelForPath(currentPathname)}
-          </span>
-          <div className="ml-auto flex items-center gap-1">
-            <ThemeToggle />
-          </div>
-          <div>
-            <Avatar size="sm">
-              <AvatarFallback className="bg-primary text-xs font-semibold text-primary-foreground">
-                {initialsOf(profile.name)}
-              </AvatarFallback>
-            </Avatar>
-          </div>
-        </header>
+        {!isChatRoute ? (
+          <header className="sticky top-0 z-20 flex h-14 items-center gap-1 border-b border-border bg-background/95 px-2 backdrop-blur md:hidden">
+            <SidebarTrigger size="icon" aria-label="Open navigation" />
+            <span className="ml-1 text-[15px] font-semibold tracking-tight">
+              FabLab
+            </span>
+            <span aria-hidden="true" className="mx-1 text-muted-foreground">
+              /
+            </span>
+            <span className="min-w-0 truncate text-sm text-muted-foreground">
+              {navLabelForPath(currentPathname)}
+            </span>
+            <div className="ml-auto flex items-center gap-1">
+              <ThemeToggle />
+            </div>
+            <div>
+              <Avatar size="sm">
+                <AvatarFallback className="bg-primary text-xs font-semibold text-primary-foreground">
+                  {initialsOf(profile.name)}
+                </AvatarFallback>
+              </Avatar>
+            </div>
+          </header>
+        ) : null}
         <div
           className={
-            currentPathname === "/admin/calendar" ||
-            currentPathname === "/admin/chat" ||
-            currentPathname.startsWith("/admin/chat/")
+            isEdgeToEdge
               ? "min-w-0"
               : "mx-auto w-full max-w-screen-2xl px-4 py-5 sm:px-6 sm:py-6"
           }
