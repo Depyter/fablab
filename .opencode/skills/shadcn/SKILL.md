@@ -63,6 +63,15 @@ collapsible, combobox, switch, table, accordion, alert, checkbox, command,
 context-menu, drawer, hover-card, menubar, navigation-menu, pagination,
 progress, resizable, slider, toggle, toggle-group, chart.
 
+## Mobile verification (required)
+
+Every UI change must be verified at mobile width (~390×844) in addition to
+desktop: screenshot each touched page/state, exercise the sidebar sheet and
+dialogs, and confirm no horizontal overflow, clipped borders, stray
+scrollbars, or sheet artifacts (see `docs/shadcn.md` §9 and
+`docs/rules.md` §4.9). If device emulation is unavailable, do a responsive
+code audit and say so explicitly — never skip mobile silently.
+
 ## Pitfalls
 
 - Sidebar is viewport-fixed (`fixed inset-y-0 h-svh`): in-page demos need a

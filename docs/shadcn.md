@@ -242,3 +242,17 @@ Semantic shadcn tokens map to FabLab hexes in `:root` / `.dark`:
   imports back to `radix-ui` and drop the extra packages (§4).
 - Dev server: `bunx vite dev --host` (port 3000); showcase at `/`, Vite
   debug/explorer at `/__debug` and `/cdn-cgi/local/explorer/api`.
+
+## 9. Mobile verification (required for every UI change)
+
+Per `docs/rules.md` §4.9: every frontend change ships with **both** desktop
+and mobile (~390×844) verification — screenshots of each touched page/state
+plus interaction checks (sidebar sheet open/close, collapse trigger,
+dialog degrade, menus). Watch specifically for: horizontal page overflow,
+table overflow escaping its card, sheet/dialog white-border or rounded-
+corner artifacts against the scrim, stray scrollbars on navy rails
+(`no-scrollbar` must win over the layered global scrollbar rules), and
+tap targets < 44px. When the available browser tooling cannot emulate a
+390px viewport, do a responsive code audit (breakpoints, `min-w-0`,
+`overflow-x-auto` table wrappers, sheet widths) and state that limitation
+in the summary instead of skipping mobile silently.

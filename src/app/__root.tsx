@@ -13,6 +13,7 @@ import {
 import { createServerFn } from "@tanstack/react-start";
 import { Button } from "@/components/ui/button";
 import { Toaster } from "@/components/ui/sonner";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { authClient } from "@/lib/auth-client";
 import { getToken } from "@/lib/auth-server";
 import appCss from "./globals.css?url";
@@ -111,7 +112,9 @@ function RootComponent() {
         initialToken={context.token}
       >
         <RootDocument>
-          <Outlet />
+          <TooltipProvider>
+            <Outlet />
+          </TooltipProvider>
         </RootDocument>
       </ConvexBetterAuthProvider>
     </PostHogProvider>

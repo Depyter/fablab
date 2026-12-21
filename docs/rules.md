@@ -110,6 +110,19 @@ Every phase, without exception:
 8. Before marking done: `bun run verify:kernel`, `verify:z3`, `verify:lemma`
    (where applicable), `bun run test:once`, `bun run check`, `bun run build`,
    `bunx convex dev --once` — all green, output quoted in the phase summary.
+9. **Mobile viewport verification for every frontend/UI change:** in
+   addition to desktop checks, verify each touched page/state at a mobile
+   viewport (~390×844) — screenshot every touched page (and key states:
+   sidebar open/collapsed, dialogs/sheets/menus open), exercise core
+   interactions (nav/sheet toggle, menu buttons, form submit paths), and
+   confirm no horizontal page overflow, clipped borders, stray
+   scrollbars, or sheet/dialog artifacts. Tables must scroll inside their
+   cards (`overflow-x-auto`), the sidebar becomes a sheet under `md`, and
+   dialogs/sheets fit the viewport. When device emulation is unavailable
+   in the tooling, do a responsive code audit (breakpoints, `min-w-0`
+   flex children, overflow wrappers, sheet/dialog widths) and say so
+   explicitly in the summary — never silently skip mobile. Quote mobile
+   results alongside desktop results in the phase summary.
 
 ## 5. Formal verification requirements
 
