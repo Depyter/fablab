@@ -1,0 +1,11 @@
+{
+  "name": "demo-consumer",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "verify:quint": "echo demo:quint-wiring-placeholder spec/demo.qnt",
+    "verify:conformance": "verify-conformance",
+    "verify:conformance:selftest": "verify-conformance --self-test"
+  }
+}

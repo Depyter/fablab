@@ -108,7 +108,7 @@ Every phase, without exception:
    calendar dates. Flush scheduled functions
    (`flushScheduledFunctions`) in tests that schedule jobs.
 8. Before marking done: `bun run verify:kernel`, `verify:z3`, `verify:lemma`
-   (where applicable), `bun run test:once`, `bun run check`, `bun run build`,
+   (where applicable), `bun run verify:conformance`, `bun run test:once`, `bun run check`, `bun run build`,
    `bunx convex dev --once` — all green, output quoted in the phase summary.
 9. **Mobile viewport verification for every frontend/UI change:** in
    addition to desktop checks, verify each touched page/state at a mobile
@@ -153,6 +153,22 @@ Per phase:
 5. CI (`.github/workflows/verify.yml`) runs kernel tests, Z3, Quint, and
    LemmaScript (installs Dafny) on every push/PR — a red verify workflow blocks
    merges.
+6. **Conformance (proofs must be implemented in code).** `bun run
+   verify:conformance` (`tools/verify-conformance.mjs` +
+   `test/conformance.test.ts`) audits the links between artifacts and code:
+   Z3 theorems map to tested TS symbols, verified functions are imported by
+   real code with `.dfy` artifacts in sync and no `assume` escape hatches,
+   Quint specs are wired into package/CI and simulated (`quint run`, seeded),
+   spec constants (workflow edges, seat-holding statuses) match code
+   constants, every client endpoint has a test reference or an allowlisted
+   reason (`tools/verify-allowlist.json`), and doc-claimed test/state counts
+   match `verification/results.json` (refresh with
+   `bun run verify:conformance:heavy`). A phase is not done while
+   `verify:conformance` is red. The tool's own guarantees are axiomatised
+   in `verification/tool-axioms.md` (A1–A8) and enforced by
+   `bun run verify:conformance:selftest` (fixture mutants: spec-edge
+   removal, `//@ assume` injection, false doc claim, stale counts,
+   missing artifact) — changes to the tool must keep its axioms green.
 
 ## 6. Review rules
 

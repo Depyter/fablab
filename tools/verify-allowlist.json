@@ -1,0 +1,11 @@
+{
+  "endpoints": {
+    "api.admin.dummyData.clearDummyData": "dev-only dummy-data wipe; no production test reference — accepted gap, tracked for a smoke test",
+    "api.admin.dummyData.seedDummyData": "dev-only dummy-data seeder; no production test reference — accepted gap, tracked for a smoke test",
+    "api.auth.getCurrentUser": "covered indirectly via Better Auth component tests (identity.test.ts exercises adapter/session paths); no direct api.auth reference",
+    "api.catalog.priceBooks.createPriceBookWithItem": "convenience wrapper over createPriceBook+addPriceItem, both covered in phase2/bookings tests; wrapper itself untested directly",
+    "api.catalog.priceBooks.archivePriceBook": "archive path exercised via price-book lifecycle in catalog tests only indirectly — accepted gap",
+    "api.events.occurrences.materializeOccurrences": "series materialization exercised indirectly through createEventSeries flows in phase2/phase7Events tests; direct endpoint untested"
+  },
+  "docs": {}
+}
