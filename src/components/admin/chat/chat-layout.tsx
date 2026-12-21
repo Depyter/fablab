@@ -10,7 +10,7 @@ import { cn } from "@/lib/utils";
 import { ChatLayoutContext } from "./chat-context";
 import { ChatSidebar } from "./chat-sidebar";
 import { chatErrorMessage } from "./errors";
-import { NewConversationDialog } from "./new-conversation-dialog";
+import { NewConversationSheet } from "./new-conversation-sheet";
 
 export function ChatLayout() {
   const navigate = useNavigate();
@@ -92,7 +92,7 @@ export function ChatLayout() {
         )}
       </div>
 
-      <NewConversationDialog
+      <NewConversationSheet
         open={newConversationOpen}
         onOpenChange={setNewConversationOpen}
         onCreated={(conversationId, threadId) => {
