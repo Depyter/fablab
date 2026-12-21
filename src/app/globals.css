@@ -240,21 +240,26 @@
 }
 
 /* ── Custom scrollbar ────────────────────────────────────────────────────── */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--border) transparent;
-}
+/* Layered under utilities so `@utility no-scrollbar` (shadcn/tailwind.css,
+   used by SidebarContent) can hide scrollbars where intended. Unlayered
+   author CSS would otherwise override the utilities layer. */
+@layer base {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
 
-*::-webkit-scrollbar {
-  width: 4px;
-  height: 4px;
-}
+  *::-webkit-scrollbar {
+    width: 4px;
+    height: 4px;
+  }
 
-*::-webkit-scrollbar-track {
-  background: transparent;
-}
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
 
-*::-webkit-scrollbar-thumb {
-  background-color: var(--border);
-  border-radius: 99px;
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--border);
+    border-radius: 99px;
+  }
 }
