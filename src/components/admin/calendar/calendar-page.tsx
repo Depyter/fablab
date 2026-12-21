@@ -5,6 +5,7 @@ import { ChevronLeft, ChevronRight } from "lucide-react";
 import * as React from "react";
 import { ErrorState } from "@/components/admin/shared/states";
 import { Button } from "@/components/ui/button";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { bookingTypeColor, workshopAccent } from "@/lib/type-colors";
@@ -284,11 +285,17 @@ export function AdminCalendarPage() {
   }, []);
 
   const todayKey = dayKey(today);
+  const skeletonBlocks = [
+    { day: 0, startHour: 9, durationHours: 2 },
+    { day: 1, startHour: 10, durationHours: 2 },
+    { day: 2, startHour: 13, durationHours: 1.5 },
+    { day: 4, startHour: 16, durationHours: 1 },
+  ];
   const { windowStartHour, windowEndHour, spanHours, hours, placedByDay } =
     timeline;
 
   return (
-    <div className="flex h-[calc(100svh-3.5rem)] min-w-0 flex-col gap-3 md:h-svh">
+    <div className="flex h-[calc(100svh-3.5rem)] min-w-0 flex-col gap-3 p-3 sm:p-4 md:h-svh">
       <h1 className="sr-only">Calendar</h1>
 
       {bookingsQuery.isError ? (
@@ -343,177 +350,187 @@ export function AdminCalendarPage() {
           </div>
         </div>
 
-        {bookingsQuery.isPending ? (
-          <div className="grid flex-1 gap-3 p-4">
-            <div className="grid grid-cols-7 gap-2">
-              {Array.from({ length: 7 }, (_, index) => (
-                // biome-ignore lint/suspicious/noArrayIndexKey: static skeleton placeholder
-                <Skeleton key={index} className="h-11 w-full" />
-              ))}
-            </div>
-            <Skeleton className="min-h-[420px] w-full flex-1 rounded-xl" />
-          </div>
-        ) : (
-          <div className="min-h-0 flex-1 overflow-auto">
-            <div className="flex min-h-full min-w-[640px] flex-col">
-              <div className="grid grid-cols-[3rem_repeat(7,minmax(0,1fr))]">
-                <div aria-hidden="true" />
-                {weekDays.map((day, index) => {
-                  const isToday = dayKey(day) === todayKey;
-                  const count = itemsByDay[index]?.length ?? 0;
-                  const fullLabel = day.toLocaleDateString("en-PH", {
-                    dateStyle: "full",
-                  });
-                  return (
-                    <button
-                      key={dayKey(day)}
-                      type="button"
-                      onClick={() => openDay(day)}
-                      aria-label={`${fullLabel} — ${count} item${count === 1 ? "" : "s"}`}
-                      className="flex flex-col items-center gap-1 px-1 py-2 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                    >
-                      <span
-                        className={
-                          isToday
-                            ? "text-xs font-semibold tracking-wide text-primary uppercase"
-                            : "text-xs font-medium tracking-wide text-muted-foreground uppercase"
-                        }
-                      >
-                        {weekdayFormatter.format(day)}
-                      </span>
-                      <span
-                        className={
-                          isToday
-                            ? "flex size-7 items-center justify-center rounded-full bg-primary text-sm font-semibold text-primary-foreground tabular-nums"
-                            : "flex size-7 items-center justify-center text-sm tabular-nums"
-                        }
-                      >
-                        {day.getDate()}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div
-                className="relative flex-1 border-t border-border"
-                style={{ minHeight: 420 }}
-              >
-                {hours.map((hour) => {
-                  const labelOffset =
-                    hour === windowStartHour
-                      ? ""
-                      : hour === windowEndHour
-                        ? "-translate-y-full"
-                        : "-translate-y-1/2";
-                  return (
-                    <div
-                      key={hour}
-                      aria-hidden="true"
-                      className="absolute inset-x-0"
-                      style={{
-                        top: `${((hour - windowStartHour) / spanHours) * 100}%`,
-                        height: 1,
-                      }}
-                    >
-                      <span
-                        className={`absolute top-0 w-12 pr-2 text-right text-xs text-muted-foreground tabular-nums ${labelOffset}`}
-                      >
-                        {hourFormatter.format(new Date(2026, 0, 1, hour))}
-                      </span>
-                      <span className="absolute top-0 right-0 left-12 h-px bg-border" />
-                    </div>
-                  );
-                })}
-
-                {weekDays.map((day, index) => {
-                  const isToday = dayKey(day) === todayKey;
-                  const fullLabel = day.toLocaleDateString("en-PH", {
-                    dateStyle: "full",
-                  });
-                  return (
-                    <div
-                      key={dayKey(day)}
+        <ScrollArea className="min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:h-full">
+          <div className="flex h-full min-h-[420px] min-w-[640px] flex-col">
+            <div className="grid grid-cols-[3rem_repeat(7,minmax(0,1fr))]">
+              <div aria-hidden="true" />
+              {weekDays.map((day, index) => {
+                const isToday = dayKey(day) === todayKey;
+                const count = itemsByDay[index]?.length ?? 0;
+                const fullLabel = day.toLocaleDateString("en-PH", {
+                  dateStyle: "full",
+                });
+                return (
+                  <button
+                    key={dayKey(day)}
+                    type="button"
+                    onClick={() => openDay(day)}
+                    disabled={bookingsQuery.isPending}
+                    aria-label={
+                      bookingsQuery.isPending
+                        ? fullLabel
+                        : `${fullLabel} — ${count} item${count === 1 ? "" : "s"}`
+                    }
+                    className="flex flex-col items-center gap-1 px-1 py-2 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                  >
+                    <span
                       className={
                         isToday
-                          ? "absolute top-0 h-full bg-primary/5"
-                          : "absolute top-0 h-full"
+                          ? "text-xs font-semibold tracking-wide text-primary uppercase"
+                          : "text-xs font-medium tracking-wide text-muted-foreground uppercase"
                       }
-                      style={{
-                        left: `calc(3rem + ${index} * (100% - 3rem) / 7)`,
-                        width: "calc((100% - 3rem) / 7)",
-                      }}
                     >
-                      <span
-                        aria-hidden="true"
-                        className="absolute top-0 left-0 h-full w-px bg-border"
-                      />
-                      {(placedByDay[index] ?? []).map((placed) => {
-                        const presentation = blockPresentation(
-                          placed.item,
-                          tab,
-                          serviceById,
-                        );
-                        const titleClassName =
-                          placed.durationMinutes >= 110
-                            ? "line-clamp-3 min-w-0 flex-1 text-xs leading-4 font-medium"
-                            : placed.showTime
-                              ? "line-clamp-1 min-w-0 flex-1 text-xs leading-4 font-medium"
-                              : "line-clamp-2 min-w-0 flex-1 text-xs leading-4 font-medium";
-                        return (
-                          <button
-                            key={placed.item._id}
-                            type="button"
-                            aria-haspopup="dialog"
-                            aria-label={`${presentation.title}, ${fullLabel}, ${formatTimeRange(placed.segmentStart, placed.segmentEnd)}`}
-                            onClick={() => openDay(day)}
-                            className={
-                              presentation.redacted
-                                ? "absolute flex flex-col items-start gap-0.5 overflow-hidden rounded-md border border-dashed border-border bg-muted px-1.5 py-1 text-left text-muted-foreground hover:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                                : "absolute flex flex-col items-start gap-0.5 overflow-hidden rounded-md border border-border px-1.5 py-1 text-left hover:brightness-95 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                            }
-                            style={{
-                              top: `${placed.topPct}%`,
-                              height: `${placed.heightPct}%`,
-                              left: `calc(${placed.lane} * 100% / ${placed.laneCount} + 2px)`,
-                              width: `calc(100% / ${placed.laneCount} - 4px)`,
-                              ...(presentation.redacted
-                                ? {}
-                                : {
-                                    backgroundColor: presentation.hex,
-                                    color: presentation.textHex,
-                                  }),
-                            }}
-                          >
-                            <span className="flex w-full min-w-0 items-start gap-1">
-                              <span className={titleClassName}>
-                                {presentation.title}
-                              </span>
+                      {weekdayFormatter.format(day)}
+                    </span>
+                    <span
+                      className={
+                        isToday
+                          ? "flex size-7 items-center justify-center rounded-full bg-primary text-sm font-semibold text-primary-foreground tabular-nums"
+                          : "flex size-7 items-center justify-center text-sm tabular-nums"
+                      }
+                    >
+                      {day.getDate()}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div
+              className="relative flex-1 border-t border-border"
+              style={{ minHeight: 420 }}
+            >
+              {hours.map((hour) => {
+                const labelOffset =
+                  hour === windowStartHour
+                    ? ""
+                    : hour === windowEndHour
+                      ? "-translate-y-full"
+                      : "-translate-y-1/2";
+                return (
+                  <div
+                    key={hour}
+                    aria-hidden="true"
+                    className="absolute inset-x-0"
+                    style={{
+                      top: `${((hour - windowStartHour) / spanHours) * 100}%`,
+                      height: 1,
+                    }}
+                  >
+                    <span
+                      className={`absolute top-0 w-12 pr-2 text-right text-xs text-muted-foreground tabular-nums ${labelOffset}`}
+                    >
+                      {hourFormatter.format(new Date(2026, 0, 1, hour))}
+                    </span>
+                    <span className="absolute top-0 right-0 left-12 h-px bg-border" />
+                  </div>
+                );
+              })}
+
+              {weekDays.map((day, index) => {
+                const isToday = dayKey(day) === todayKey;
+                const fullLabel = day.toLocaleDateString("en-PH", {
+                  dateStyle: "full",
+                });
+                return (
+                  <div
+                    key={dayKey(day)}
+                    className={
+                      isToday
+                        ? "absolute top-0 h-full bg-primary/5"
+                        : "absolute top-0 h-full"
+                    }
+                    style={{
+                      left: `calc(3rem + ${index} * (100% - 3rem) / 7)`,
+                      width: "calc((100% - 3rem) / 7)",
+                    }}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-0 left-0 h-full w-px bg-border"
+                    />
+                    {bookingsQuery.isPending
+                      ? skeletonBlocks
+                          .filter((block) => block.day === index)
+                          .map((block) => (
+                            <Skeleton
+                              key={`${block.day}-${block.startHour}`}
+                              aria-hidden="true"
+                              className="absolute rounded-md"
+                              style={{
+                                top: `${((block.startHour - windowStartHour) / spanHours) * 100}%`,
+                                height: `${(block.durationHours / spanHours) * 100}%`,
+                                left: 2,
+                                width: "calc(100% - 4px)",
+                              }}
+                            />
+                          ))
+                      : null}
+                    {(placedByDay[index] ?? []).map((placed) => {
+                      const presentation = blockPresentation(
+                        placed.item,
+                        tab,
+                        serviceById,
+                      );
+                      const titleClassName =
+                        placed.durationMinutes >= 110
+                          ? "line-clamp-3 min-w-0 flex-1 text-xs leading-4 font-medium"
+                          : placed.showTime
+                            ? "line-clamp-1 min-w-0 flex-1 text-xs leading-4 font-medium"
+                            : "line-clamp-2 min-w-0 flex-1 text-xs leading-4 font-medium";
+                      return (
+                        <button
+                          key={placed.item._id}
+                          type="button"
+                          aria-haspopup="dialog"
+                          aria-label={`${presentation.title}, ${fullLabel}, ${formatTimeRange(placed.segmentStart, placed.segmentEnd)}`}
+                          onClick={() => openDay(day)}
+                          className={
+                            presentation.redacted
+                              ? "absolute flex flex-col items-start gap-0.5 overflow-hidden rounded-md border border-dashed border-border bg-muted px-1.5 py-1 text-left text-muted-foreground hover:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                              : "absolute flex flex-col items-start gap-0.5 overflow-hidden rounded-md border border-border px-1.5 py-1 text-left hover:brightness-95 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                          }
+                          style={{
+                            top: `${placed.topPct}%`,
+                            height: `${placed.heightPct}%`,
+                            left: `calc(${placed.lane} * 100% / ${placed.laneCount} + 2px)`,
+                            width: `calc(100% / ${placed.laneCount} - 4px)`,
+                            ...(presentation.redacted
+                              ? {}
+                              : {
+                                  backgroundColor: presentation.hex,
+                                  color: presentation.textHex,
+                                }),
+                          }}
+                        >
+                          <span className="flex w-full min-w-0 items-start gap-1">
+                            <span className={titleClassName}>
+                              {presentation.title}
                             </span>
-                            {placed.showTime ? (
-                              <span
-                                className={
-                                  presentation.redacted
-                                    ? "w-full truncate text-xs leading-4 text-muted-foreground tabular-nums"
-                                    : "w-full truncate text-xs leading-4 opacity-70 tabular-nums"
-                                }
-                              >
-                                {compactTimeRange(
-                                  placed.segmentStart,
-                                  placed.segmentEnd,
-                                )}
-                              </span>
-                            ) : null}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  );
-                })}
-              </div>
+                          </span>
+                          {placed.showTime ? (
+                            <span
+                              className={
+                                presentation.redacted
+                                  ? "w-full truncate text-xs leading-4 text-muted-foreground tabular-nums"
+                                  : "w-full truncate text-xs leading-4 opacity-70 tabular-nums"
+                              }
+                            >
+                              {compactTimeRange(
+                                placed.segmentStart,
+                                placed.segmentEnd,
+                              )}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })}
             </div>
           </div>
-        )}
+        </ScrollArea>
       </div>
 
       <CalendarDaySheet
