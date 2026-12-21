@@ -10,11 +10,6 @@ export const Route = createFileRoute("/admin/today")({
       context.queryClient.ensureQueryData(
         convexQuery(api.admin.inbox.getStaffInbox, {}),
       ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.events.occurrences.listUpcomingOccurrences, {
-          limit: 100,
-        }),
-      ),
     ]);
   },
   pendingComponent: AdminRouteSkeleton,
