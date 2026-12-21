@@ -14,7 +14,12 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { Textarea } from "@/components/ui/textarea";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupInput,
+} from "@/components/ui/input-group";
 import { cn } from "@/lib/utils";
 import { formatFileSize, resolveUploadType } from "./chat-utils";
 import { chatErrorMessage } from "./errors";
@@ -429,7 +434,7 @@ export function ChatComposer({
     void handleSend();
   };
 
-  const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
     if (event.key !== "Enter" || event.shiftKey) return;
     if (event.nativeEvent.isComposing) return;
     event.preventDefault();
@@ -474,76 +479,76 @@ export function ChatComposer({
           ))}
         </ul>
       ) : null}
-      <div className="flex items-end gap-2">
+      <div className="flex items-center gap-2">
         <div
           className={cn(
-            "relative min-w-0 flex-1 rounded-xl transition-shadow",
+            "min-w-0 flex-1 rounded-4xl transition-shadow",
             isDragging && "ring-2 ring-ring ring-offset-2 ring-offset-card",
           )}
         >
           <label htmlFor="chat-message-input" className="sr-only">
             Message
           </label>
-          <Textarea
-            id="chat-message-input"
-            value={text}
-            onChange={(event) => setText(event.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder={
-              isDragging ? "Drop files to attach…" : "Write a message…"
-            }
-            maxLength={4000}
-            rows={2}
-            disabled={sending}
-            aria-describedby={hintId}
-          />
-          {text.length > 3500 ? (
-            <span className="pointer-events-none absolute right-3 bottom-2 text-xs text-muted-foreground tabular-nums">
-              {text.length}/4000
-            </span>
-          ) : null}
+          <InputGroup>
+            <InputGroupAddon>
+              <InputGroupButton
+                size="icon-sm"
+                aria-label="Attach files"
+                title="Attach files"
+                disabled={sending}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <Paperclip aria-hidden="true" />
+              </InputGroupButton>
+            </InputGroupAddon>
+            <InputGroupInput
+              id="chat-message-input"
+              value={text}
+              onChange={(event) => setText(event.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder={
+                isDragging ? "Drop files to attach…" : "Write a message…"
+              }
+              maxLength={4000}
+              disabled={sending}
+              aria-describedby={hintId}
+            />
+            {text.length > 3500 ? (
+              <InputGroupAddon align="inline-end">
+                <span className="text-xs tabular-nums">{text.length}/4000</span>
+              </InputGroupAddon>
+            ) : null}
+          </InputGroup>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            accept="*/*"
-            className="sr-only"
-            tabIndex={-1}
-            aria-hidden="true"
-            onChange={(event) => {
-              handleFiles(event.target.files);
-              event.target.value = "";
-            }}
-          />
-          <button
-            type="button"
-            aria-label="Attach files"
-            title="Attach files"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={sending}
-            className="flex size-11 cursor-pointer items-center justify-center rounded-full border border-input bg-card text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50 sm:size-9"
-          >
-            <Paperclip aria-hidden="true" className="size-4" />
-          </button>
-          <Button
-            type="submit"
-            size="icon"
-            aria-label="Send message"
-            title="Send message"
-            disabled={!canSend}
-          >
-            {sending ? (
-              <Loader2 aria-hidden="true" className="animate-spin" />
-            ) : (
-              <Send aria-hidden="true" />
-            )}
-          </Button>
-        </div>
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept="*/*"
+          className="sr-only"
+          tabIndex={-1}
+          aria-hidden="true"
+          onChange={(event) => {
+            handleFiles(event.target.files);
+            event.target.value = "";
+          }}
+        />
+        <Button
+          type="submit"
+          size="icon"
+          aria-label="Send message"
+          title="Send message"
+          disabled={!canSend}
+        >
+          {sending ? (
+            <Loader2 aria-hidden="true" className="animate-spin" />
+          ) : (
+            <Send aria-hidden="true" />
+          )}
+        </Button>
       </div>
       <p id={hintId} className="sr-only">
-        Attach files, or press Enter to send; Shift+Enter adds a new line.
+        Attach files, or press Enter to send.
       </p>
       {uploadingOrModerating ? (
         <p className="text-xs text-muted-foreground" role="status">

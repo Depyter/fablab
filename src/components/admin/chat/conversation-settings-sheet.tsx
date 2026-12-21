@@ -43,7 +43,6 @@ import { Separator } from "@/components/ui/separator";
 import {
   Sheet,
   SheetContent,
-  SheetDescription,
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
@@ -192,12 +191,9 @@ function ConversationSettingsContent({
   };
 
   return (
-    <SheetContent side="right" wide>
+    <SheetContent side="right" wide aria-describedby={undefined}>
       <SheetHeader>
         <SheetTitle>{live.title}</SheetTitle>
-        <SheetDescription>
-          Manage the conversation title and who can take part in its threads.
-        </SheetDescription>
       </SheetHeader>
       <ScrollArea className="min-h-0 flex-1">
         <div className="mx-auto grid w-full max-w-xl gap-6 px-4 pb-6 sm:px-6">

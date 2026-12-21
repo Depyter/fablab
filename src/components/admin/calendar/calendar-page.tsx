@@ -340,18 +340,20 @@ export function AdminCalendarPage() {
     timeline;
 
   return (
-    <div className="flex h-[calc(100svh-3.5rem)] min-w-0 flex-col gap-3 p-3 sm:p-4 md:h-svh">
+    <div className="flex h-[calc(100svh-3.5rem)] min-w-0 flex-col md:h-svh">
       <h1 className="sr-only">Calendar</h1>
 
       {bookingsQuery.isError ? (
-        <ErrorState
-          title="Couldn’t load the calendar"
-          message={errorMessage(bookingsQuery.error)}
-          onRetry={() => void bookingsQuery.refetch()}
-        />
+        <div className="p-4 sm:p-5">
+          <ErrorState
+            title="Couldn’t load the calendar"
+            message={errorMessage(bookingsQuery.error)}
+            onRetry={() => void bookingsQuery.refetch()}
+          />
+        </div>
       ) : null}
 
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[1.25rem] border border-border bg-card">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-card">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3 sm:px-5">
           <h2 className="text-base font-semibold tracking-tight tabular-nums">
             {weekTitle}
