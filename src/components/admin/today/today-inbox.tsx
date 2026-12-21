@@ -700,7 +700,7 @@ export function TodayInbox() {
                 </p>
               ) : (
                 <ul
-                  className="relative mx-4 my-4 sm:mx-5"
+                  className="relative mx-4 mt-6 mb-4 sm:mx-5 sm:mt-8"
                   style={{ height: paneHeight }}
                   aria-label="Today schedule timeline"
                 >
