@@ -44,6 +44,10 @@ over hand-editing `src/components/ui/*`.
   custom FormSection wrapper.
 - Layout: one `<main id="main-content">` per page; stock `SidebarInset` is
   `<main>`; skip link stays.
+- Dark mode: `next-themes` `ThemeProvider` (class attribute, system
+  default) in `src/app/__root.tsx` + stock `.dark` tokens in
+  `globals.css`; toggle via `src/components/theme-toggle.tsx`
+  (Light/Dark/System dropdown). No per-page theme conditionals.
 - `TooltipProvider` and `Toaster` are mounted once in `src/app/__root.tsx`.
 - Biome has a scoped override for `src/components/ui/**` (upstream patterns
   trip a few rules); don't reformat stock primitives by hand.

@@ -42,8 +42,9 @@ bunx shadcn@latest add <component> --overwrite --yes
 # 2. Run: bunx tsc --noEmit && bun run check && bun run test:once && bun run build
 ```
 
-- The CLI adds the stock `cn`, `next-themes` (Sonner), `react-day-picker` and
-  `date-fns` dependencies used by upstream radix-maia components.
+- The CLI adds the stock `cn`, `next-themes` (Sonner + dark mode),
+  `react-day-picker` and `date-fns` dependencies used by upstream radix-maia
+  components.
 - To pull an upstream fix for an existing component, re-run `add <name>
   --overwrite`; don't fork component styling in place.
 - Keep `components.json` aliases (`@/components/ui`, `@/lib/utils`, `@/hooks`).
@@ -67,6 +68,21 @@ bunx shadcn@latest add <component> --overwrite --yes
   (`Card > CardHeader > CardTitle/CardDescription > CardContent`).
 - Do not reintroduce `--fab-*`, `--cat-*`, `--danger-*`, `--teal-*`, or
   deleted custom UI files (`form-section`, `view-header`, `push-up-button`).
+
+## Dark mode
+
+Idiomatic shadcn setup via `next-themes` (already a Sonner dependency):
+
+- `ThemeProvider` (`attribute="class"`, `defaultTheme="system"`,
+  `enableSystem`, `disableTransitionOnChange`) wraps the app in
+  `src/app/__root.tsx`; `<html>` carries `suppressHydrationWarning`.
+- Dark tokens are the stock `.dark` oklch palette in `globals.css`;
+  components use `dark:` variants and stock tokens only — no per-page
+  theme conditionals. The stock `Toaster` reads `useTheme` automatically.
+- `src/components/theme-toggle.tsx` is the docs mode toggle (Sun/Moon
+  icon button + Light/Dark/System dropdown, persisted to localStorage).
+  Mounted in the admin sidebar footer, the admin mobile header, the
+  showcase sidebar footer, and the sign-in screen.
 
 ## Pitfalls
 

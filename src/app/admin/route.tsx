@@ -22,6 +22,7 @@ import {
 import { toast } from "sonner";
 import { initialsOf } from "@/components/admin/shared/format";
 import { SignInPanel } from "@/components/admin/shell/sign-in-panel";
+import { ThemeToggle } from "@/components/theme-toggle";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import {
@@ -337,6 +338,7 @@ function AdminLayout() {
                 {roleCaption}
               </span>
             </div>
+            <ThemeToggle />
             <Button
               type="button"
               variant="ghost"
@@ -366,7 +368,10 @@ function AdminLayout() {
           <span className="min-w-0 truncate text-sm text-muted-foreground">
             {navLabelForPath(currentPathname)}
           </span>
-          <div className="ml-auto">
+          <div className="ml-auto flex items-center gap-1">
+            <ThemeToggle />
+          </div>
+          <div>
             <Avatar size="sm">
               <AvatarFallback className="bg-primary text-xs font-semibold text-primary-foreground">
                 {initialsOf(profile.name)}

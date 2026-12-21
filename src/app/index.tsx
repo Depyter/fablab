@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
+import { ThemeToggle } from "@/components/theme-toggle";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -1363,6 +1364,7 @@ function ShowcasePage() {
                   {SECTIONS.length} components
                 </span>
               </div>
+              <ThemeToggle />
             </div>
           </SidebarFooter>
           <SidebarRail />
@@ -1386,7 +1388,10 @@ function ShowcasePage() {
             <span className="min-w-0 truncate text-sm text-muted-foreground md:text-sm md:font-medium md:text-foreground">
               {activeSectionName}
             </span>
-            <span className="ml-auto hidden text-xs font-medium text-muted-foreground sm:block">
+            <div className="ml-auto md:hidden">
+              <ThemeToggle />
+            </div>
+            <span className="hidden text-xs font-medium text-muted-foreground sm:block md:ml-auto">
               {SECTIONS.length} components
             </span>
           </header>
