@@ -159,15 +159,25 @@ describe("conformance: spec constants <-> code constants (drift)", () => {
     for (const m of spec.matchAll(
       /src == "(\w+)"\s+and\s+dst(?:\.in\(Set\(([^)]*)\)| == "(\w+)")/g,
     )) {
-      const targets = m[3]
-        ? [m[3]]
-        : [...m[2].matchAll(/"([^"]+)"/g)].map((x) => x[1]);
+      const src = m[1];
+      const dstSet = m[2];
+      const dstSingle = m[3];
+      if (src === undefined) continue;
+      const targets: Array<string> = [];
+      if (dstSingle !== undefined) {
+        targets.push(dstSingle);
+      } else if (dstSet !== undefined) {
+        for (const match of dstSet.matchAll(/"([^"]+)"/g)) {
+          const target = match[1];
+          if (target !== undefined) targets.push(target);
+        }
+      }
       // Quint or-clauses UNION for duplicate src (same semantics as the
       // tool; review H3 showed overwrite-vs-union divergence is a real
       // blind spot — both oracles must implement or-semantics).
-      const prev = specEdges.get(m[1]) ?? new Set<string>();
+      const prev = specEdges.get(src) ?? new Set<string>();
       for (const t of targets) prev.add(t);
-      specEdges.set(m[1], prev);
+      specEdges.set(src, prev);
     }
     expect(specEdges.size).toBeGreaterThan(0);
     const codeEdges = (
@@ -178,12 +188,12 @@ describe("conformance: spec constants <-> code constants (drift)", () => {
     expect(new Set(Object.keys(codeEdges))).toEqual(new Set(specEdges.keys()));
     for (const [from, targets] of Object.entries(codeEdges))
       expect(new Set(targets), `edge ${from}`).toEqual(specEdges.get(from));
+    const statusSet =
+      spec.match(/pure val STATUSES = Set\(([^)]*)\)/)?.[1] ?? "";
     const specStates = new Set(
-      [
-        ...(spec
-          .match(/pure val STATUSES = Set\(([^)]*)\)/)?.[1]
-          .matchAll(/"([^"]+)"/g) ?? []),
-      ].map((x) => x[1]),
+      [...statusSet.matchAll(/"([^"]+)"/g)]
+        .map((x) => x[1])
+        .filter((x): x is string => x !== undefined),
     );
     expect(specStates).toEqual(
       new Set((SERVICE_JOB_WORKFLOW as unknown as { states: string[] }).states),
@@ -392,10 +402,8 @@ describe("conformance: stateful booking scenario vs phase3 invariants", () => {
         assigned = true;
       } else if (action === "pay") {
         const remaining = total - paidTotal;
-        const amt = Math.min(
-          remaining,
-          [10_000, 5_000, remaining][Math.floor(rng() * 3)],
-        );
+        const choice = [10_000, 5_000, remaining][Math.floor(rng() * 3)];
+        const amt = Math.min(remaining, choice ?? remaining);
         const r = await ctx.tMaker.mutation(
           api.bookings.payments.recordPayment,
           {

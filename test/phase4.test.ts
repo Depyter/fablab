@@ -763,14 +763,18 @@ describe("Phase 4 comms + notify", () => {
     expect(fireAts).toEqual([start - 1440 * 60_000, start - 60 * 60_000]);
     expect(reminders.every((r) => r.status === "scheduled")).toBe(true);
 
+    const firstFireAt = fireAts[0];
+    if (firstFireAt === undefined) {
+      throw new Error("expected reminder fireAt");
+    }
     const notDueReminder = await ctx.t.mutation(
       internal.notify.reminders.dispatchDueReminders,
-      { now: fireAts[0] - 1 },
+      { now: firstFireAt - 1 },
     );
     expect(notDueReminder.dispatched).toBe(0);
     const dispatched = await ctx.t.mutation(
       internal.notify.reminders.dispatchDueReminders,
-      { now: fireAts[0] },
+      { now: firstFireAt },
     );
     expect(dispatched).toMatchObject({
       dispatched: 1,

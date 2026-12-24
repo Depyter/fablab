@@ -312,49 +312,49 @@ describe("admin inbox (getStaffInbox)", () => {
     });
 
     expect(inbox.decisions).toHaveLength(1);
-    expect(inbox.decisions[0].bookingId).toBe(seeded.bookingId);
-    expect(inbox.decisions[0].title).toBe("Laser Mug Order");
-    expect(inbox.decisions[0].kind).toBe("service_job");
-    expect(inbox.decisions[0].participantName).toBe("Eve Inbox Member");
-    expect(typeof inbox.decisions[0].waitingSince).toBe("number");
+    expect(inbox.decisions[0]?.bookingId).toBe(seeded.bookingId);
+    expect(inbox.decisions[0]?.title).toBe("Laser Mug Order");
+    expect(inbox.decisions[0]?.kind).toBe("service_job");
+    expect(inbox.decisions[0]?.participantName).toBe("Eve Inbox Member");
+    expect(typeof inbox.decisions[0]?.waitingSince).toBe("number");
 
     expect(inbox.moneyToVerify).toHaveLength(1);
-    expect(inbox.moneyToVerify[0].paymentId).toBe(seeded.paymentId);
-    expect(inbox.moneyToVerify[0].bookingId).toBe(seeded.bookingId);
-    expect(inbox.moneyToVerify[0].title).toBe("Laser Mug Order");
-    expect(inbox.moneyToVerify[0].amountCents).toBe(5_000);
-    expect(inbox.moneyToVerify[0].reference).toBe("REF-1");
-    expect(inbox.moneyToVerify[0].mode).toBe("gcash");
-    expect(inbox.moneyToVerify[0].kind).toBe("payment");
-    expect(inbox.moneyToVerify[0].bookingStatus).toBe("pending");
+    expect(inbox.moneyToVerify[0]?.paymentId).toBe(seeded.paymentId);
+    expect(inbox.moneyToVerify[0]?.bookingId).toBe(seeded.bookingId);
+    expect(inbox.moneyToVerify[0]?.title).toBe("Laser Mug Order");
+    expect(inbox.moneyToVerify[0]?.amountCents).toBe(5_000);
+    expect(inbox.moneyToVerify[0]?.reference).toBe("REF-1");
+    expect(inbox.moneyToVerify[0]?.mode).toBe("gcash");
+    expect(inbox.moneyToVerify[0]?.kind).toBe("payment");
+    expect(inbox.moneyToVerify[0]?.bookingStatus).toBe("pending");
 
     expect(inbox.pendingApprovals).toHaveLength(1);
-    expect(inbox.pendingApprovals[0].registrationId).toBe(
+    expect(inbox.pendingApprovals[0]?.registrationId).toBe(
       seeded.registrationId,
     );
-    expect(inbox.pendingApprovals[0].eventTypeName).toBe("Inbox Workshop");
-    expect(inbox.pendingApprovals[0].participantName).toBe("Eve Inbox Member");
-    expect(inbox.pendingApprovals[0].participantId).toBe(org.eve.id);
-    expect(inbox.pendingApprovals[0].occurrenceStatus).toBe("scheduled");
-    expect(inbox.pendingApprovals[0].occurrenceStartsAt).toBe(
+    expect(inbox.pendingApprovals[0]?.eventTypeName).toBe("Inbox Workshop");
+    expect(inbox.pendingApprovals[0]?.participantName).toBe("Eve Inbox Member");
+    expect(inbox.pendingApprovals[0]?.participantId).toBe(org.eve.id);
+    expect(inbox.pendingApprovals[0]?.occurrenceStatus).toBe("scheduled");
+    expect(inbox.pendingApprovals[0]?.occurrenceStartsAt).toBe(
       seeded.occurrenceStartsAt,
     );
-    expect(inbox.pendingApprovals[0].eventTypeStatus).toBe("active");
+    expect(inbox.pendingApprovals[0]?.eventTypeStatus).toBe("active");
 
     expect(inbox.expiringIntents).toHaveLength(1);
-    expect(inbox.expiringIntents[0].intentId).toBe(seeded.intentId);
-    expect(inbox.expiringIntents[0].bookingId).toBe(seeded.bookingId);
-    expect(inbox.expiringIntents[0].provider).toBe("stub");
+    expect(inbox.expiringIntents[0]?.intentId).toBe(seeded.intentId);
+    expect(inbox.expiringIntents[0]?.bookingId).toBe(seeded.bookingId);
+    expect(inbox.expiringIntents[0]?.provider).toBe("stub");
 
     expect(inbox.deliveryFailures.domainEvents.count).toBeGreaterThanOrEqual(1);
-    expect(inbox.deliveryFailures.domainEvents.recent[0].eventType).toBe(
+    expect(inbox.deliveryFailures.domainEvents.recent[0]?.eventType).toBe(
       "booking.created",
     );
     expect(inbox.deliveryFailures.webhooks.count).toBeGreaterThanOrEqual(1);
     expect(inbox.deliveryFailures.notifications.count).toBe(1);
 
     expect(inbox.filesAttention.flagged).toHaveLength(1);
-    expect(inbox.filesAttention.flagged[0].originalName).toBe("flagged.png");
+    expect(inbox.filesAttention.flagged[0]?.originalName).toBe("flagged.png");
     expect(inbox.filesAttention.flaggedCount).toBe(1);
     expect(inbox.filesAttention.pendingCount).toBe(1);
     expect(inbox.filesAttention.countsCapped).toBe(false);
@@ -431,12 +431,14 @@ describe("admin inbox (getStaffInbox)", () => {
       expect(row.title.startsWith("Waiter ")).toBe(true);
     }
     // Oldest-first: the longest-waiting bookings surface first.
-    expect(inbox.decisions[0].bookingId).toBe(insertedIds[0]);
-    expect(inbox.decisions[0].title).toBe("Waiter 00");
-    expect(inbox.decisions[inbox.decisions.length - 1].bookingId).toBe(
+    expect(inbox.decisions[0]?.bookingId).toBe(insertedIds[0]);
+    expect(inbox.decisions[0]?.title).toBe("Waiter 00");
+    expect(inbox.decisions[inbox.decisions.length - 1]?.bookingId).toBe(
       insertedIds[24],
     );
-    expect(inbox.decisions[inbox.decisions.length - 1].title).toBe("Waiter 24");
+    expect(inbox.decisions[inbox.decisions.length - 1]?.title).toBe(
+      "Waiter 24",
+    );
   });
 
   test("moneyToVerify is newest-first, excludes refund-kind, and carries bookingStatus/kind", async () => {
@@ -544,7 +546,7 @@ describe("admin inbox (getStaffInbox)", () => {
     expect(ids).toContain(expiredId);
     expect(ids).toContain(boundaryId);
     expect(ids).not.toContain(futureId);
-    expect(inbox.expiringIntents[0].intentId).toBe(expiredId);
+    expect(inbox.expiringIntents[0]?.intentId).toBe(expiredId);
     const expiries = inbox.expiringIntents.map((row) => row.expiresAt);
     expect(expiries).toEqual([...expiries].sort((a, b) => a - b));
   });
@@ -608,7 +610,7 @@ describe("admin inbox (getStaffInbox)", () => {
 
     expect(inbox.filesAttention.flaggedCount).toBe(1);
     expect(inbox.filesAttention.flagged).toHaveLength(1);
-    expect(inbox.filesAttention.flagged[0].originalName).toBe(
+    expect(inbox.filesAttention.flagged[0]?.originalName).toBe(
       "eve-untagged-flagged.png",
     );
     expect(inbox.filesAttention.pendingCount).toBe(1);
@@ -693,13 +695,13 @@ describe("admin inbox (getStaffInbox)", () => {
     expect(inbox.todaySchedule.dayStart).toBeLessThanOrEqual(now);
     expect(inbox.todaySchedule.dayEnd).toBeGreaterThan(now);
     expect(inbox.todaySchedule.items).toHaveLength(1);
-    expect(inbox.todaySchedule.items[0].bookingId).toBe(todayBookingId);
-    expect(inbox.todaySchedule.items[0].title).toBe("Today Laser Job");
-    expect(inbox.todaySchedule.items[0].participantName).toBe(
+    expect(inbox.todaySchedule.items[0]?.bookingId).toBe(todayBookingId);
+    expect(inbox.todaySchedule.items[0]?.title).toBe("Today Laser Job");
+    expect(inbox.todaySchedule.items[0]?.participantName).toBe(
       "Eve Inbox Member",
     );
-    expect(inbox.todaySchedule.items[0].status).toBe("approved");
-    expect(inbox.todaySchedule.items[0].totalPaidCents).toBe(4_000);
-    expect(inbox.todaySchedule.items[0].assignedStaffProfileId).toBeNull();
+    expect(inbox.todaySchedule.items[0]?.status).toBe("approved");
+    expect(inbox.todaySchedule.items[0]?.totalPaidCents).toBe(4_000);
+    expect(inbox.todaySchedule.items[0]?.assignedStaffProfileId).toBeNull();
   });
 });

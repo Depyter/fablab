@@ -1040,18 +1040,17 @@ function SonnerDemo() {
   );
 }
 
+const SIDEBAR_DEMO_OVERVIEW = {
+  description:
+    "Your FabLab at a glance — upcoming bookings, holds, and anything waiting on you.",
+  lines: ["2 upcoming bookings today", "1 booking needs payment verification"],
+};
+
 const SIDEBAR_DEMO_PAGES: Record<
   string,
   { description: string; lines: Array<string> }
 > = {
-  Overview: {
-    description:
-      "Your FabLab at a glance — upcoming bookings, holds, and anything waiting on you.",
-    lines: [
-      "2 upcoming bookings today",
-      "1 booking needs payment verification",
-    ],
-  },
+  Overview: SIDEBAR_DEMO_OVERVIEW,
   Bookings: {
     description:
       "Reserved machines and workshop seats, from holds awaiting payment to confirmed slots.",
@@ -1121,7 +1120,7 @@ function SidebarDemo() {
     { label: "Team", icon: Users, badge: undefined },
     { label: "Settings", icon: Settings, badge: undefined },
   ];
-  const page = SIDEBAR_DEMO_PAGES[active] ?? SIDEBAR_DEMO_PAGES.Overview;
+  const page = SIDEBAR_DEMO_PAGES[active] ?? SIDEBAR_DEMO_OVERVIEW;
   return (
     <div className="grid gap-3">
       <div className="h-[420px] overflow-hidden rounded-2xl border border-border">
@@ -1257,7 +1256,9 @@ function ShowcaseSidebarNav({
 }
 
 function ShowcasePage() {
-  const [activeSection, setActiveSection] = useState(SECTIONS[0].id);
+  const [activeSection, setActiveSection] = useState(
+    SECTIONS[0]?.id ?? "button",
+  );
 
   // Scroll-spy: track which section cards cross a band below the sticky
   // header (rootMargin top accounts for the h-14 header + scroll-mt-24).
@@ -1307,7 +1308,8 @@ function ShowcasePage() {
 
   const activeSectionName =
     SECTIONS.find((section) => section.id === activeSection)?.name ??
-    SECTIONS[0].name;
+    SECTIONS[0]?.name ??
+    "Button";
 
   return (
     <TooltipProvider>

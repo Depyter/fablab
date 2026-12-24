@@ -17,7 +17,7 @@ export type BookingTypeColor = {
 };
 
 /** Canonical color per booking/project type. */
-export const BOOKING_TYPE_COLORS: Record<string, BookingTypeColor> = {
+export const BOOKING_TYPE_COLORS = {
   fabrication: {
     label: "Fabrication",
     hex: "#7AD8FF",
@@ -42,7 +42,7 @@ export const BOOKING_TYPE_COLORS: Record<string, BookingTypeColor> = {
     badgeClassName:
       "border-violet-200 bg-violet-50 text-violet-800 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300",
   },
-};
+} satisfies Record<string, BookingTypeColor>;
 
 /** Map backend booking kinds / legacy type strings to a type color. */
 export function bookingTypeColor(
@@ -68,19 +68,23 @@ export function bookingTypeColor(
  * workshops are distinguishable from one another at a glance. Deterministic
  * by slug/id so the same event type always gets the same color.
  */
-export const WORKSHOP_ACCENTS: Array<{
+type WorkshopAccent = {
   hex: string;
   textHex: string;
   badgeVariant: "default" | "outline";
   badgeClassName: string;
-}> = [
-  {
-    hex: "#EBAA57",
-    textHex: "#302D43",
-    badgeVariant: "outline",
-    badgeClassName:
-      "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300",
-  },
+};
+
+const DEFAULT_WORKSHOP_ACCENT: WorkshopAccent = {
+  hex: "#EBAA57",
+  textHex: "#302D43",
+  badgeVariant: "outline",
+  badgeClassName:
+    "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300",
+};
+
+export const WORKSHOP_ACCENTS: Array<WorkshopAccent> = [
+  DEFAULT_WORKSHOP_ACCENT,
   {
     hex: "#B9A7FF",
     textHex: "#302D43",
@@ -117,11 +121,15 @@ export const WORKSHOP_ACCENTS: Array<{
 ];
 
 /** Deterministic workshop/event-type accent by slug or id. */
-export function workshopAccent(seed: string | null | undefined) {
+export function workshopAccent(
+  seed: string | null | undefined,
+): WorkshopAccent {
   const value = seed ?? "";
   let hash = 0;
   for (let i = 0; i < value.length; i++) {
     hash = (hash * 31 + value.charCodeAt(i)) >>> 0;
   }
-  return WORKSHOP_ACCENTS[hash % WORKSHOP_ACCENTS.length];
+  return (
+    WORKSHOP_ACCENTS[hash % WORKSHOP_ACCENTS.length] ?? DEFAULT_WORKSHOP_ACCENT
+  );
 }

@@ -10,11 +10,16 @@ const RATE_LIMITS = {
     capacity: 10,
   },
   // 30 file-track commits/min per user, bursts of up to 10 extra.
-  // (generateUploadUrl is not rate-limited — only the final trackUpload
-  //  commit consumes a token.)
   uploadFiles: {
     kind: "token bucket" as const,
     rate: 30,
+    period: MINUTE,
+    capacity: 10,
+  },
+  // 20 upload URL requests/min per user, bursts of up to 10.
+  generateUploadUrl: {
+    kind: "token bucket" as const,
+    rate: 20,
     period: MINUTE,
     capacity: 10,
   },
@@ -129,6 +134,80 @@ const RATE_LIMITS = {
     kind: "fixed window" as const,
     rate: 5,
     period: MINUTE,
+  },
+  // Round-1 hardening: shared buckets for payment, moderation, registration,
+  // profile, stock, catalog and org-administration writes.
+  recordPayment: {
+    kind: "token bucket" as const,
+    rate: 60,
+    period: MINUTE,
+    capacity: 20,
+  },
+  confirmPayment: {
+    kind: "token bucket" as const,
+    rate: 60,
+    period: MINUTE,
+    capacity: 20,
+  },
+  markBookingPaid: {
+    kind: "token bucket" as const,
+    rate: 30,
+    period: MINUTE,
+    capacity: 10,
+  },
+  refundPayment: {
+    kind: "token bucket" as const,
+    rate: 30,
+    period: MINUTE,
+    capacity: 10,
+  },
+  amendPaymentMetadata: {
+    kind: "token bucket" as const,
+    rate: 30,
+    period: MINUTE,
+    capacity: 10,
+  },
+  retryTargetModeration: {
+    kind: "token bucket" as const,
+    rate: 10,
+    period: MINUTE,
+    capacity: 5,
+  },
+  registerForOccurrence: {
+    kind: "token bucket" as const,
+    rate: 30,
+    period: MINUTE,
+    capacity: 10,
+  },
+  updateMyProfile: {
+    kind: "token bucket" as const,
+    rate: 30,
+    period: MINUTE,
+    capacity: 10,
+  },
+  adjustStock: {
+    kind: "token bucket" as const,
+    rate: 60,
+    period: MINUTE,
+    capacity: 20,
+  },
+  webhookEndpointWrite: {
+    kind: "token bucket" as const,
+    rate: 20,
+    period: MINUTE,
+    capacity: 10,
+  },
+  memberManagement: {
+    kind: "token bucket" as const,
+    rate: 30,
+    period: MINUTE,
+    capacity: 10,
+  },
+  catalogTextWrite: {
+    kind: "token bucket" as const,
+    rate: 60,
+    period: MINUTE,
+    capacity: 20,
   },
   // Note: Email/password rate limiting is handled by Better Auth's built-in
   // rate limiter configured in auth.ts (customRules for "/sign-in/email"

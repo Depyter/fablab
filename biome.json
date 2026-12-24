@@ -40,6 +40,13 @@
       "preset": "recommended",
       "correctness": {
         "noChildrenProp": "off"
+      },
+      "suspicious": {
+        "noExplicitAny": "error",
+        "noTsIgnore": "error"
+      },
+      "style": {
+        "noNonNullAssertion": "error"
       }
     }
   },

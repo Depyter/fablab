@@ -421,7 +421,7 @@ describe("filesGateway/admin moderation queue", () => {
       { organizationId: orgA, moderationStatus: "pending", limit: 100 },
     );
     expect(rows).toHaveLength(100);
-    expect(rows[0].originalName).toBe("bulk-304.png");
+    expect(rows[0]?.originalName).toBe("bulk-304.png");
     const names = rows.map((r) => r.originalName);
     expect(names).toContain("bulk-300.png");
   });

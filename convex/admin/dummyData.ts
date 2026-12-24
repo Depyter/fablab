@@ -63,6 +63,13 @@ function requireStaffTier(actor: Actor): void {
   }
 }
 
+function requireFixture<T>(value: T | undefined, label: string): T {
+  if (value === undefined) {
+    throw new ConvexError(`Dummy data fixture missing: ${label}`);
+  }
+  return value;
+}
+
 type TableNames = keyof DataModel;
 
 async function deleteDocs<TableName extends TableNames>(
@@ -879,16 +886,28 @@ export const seedDummyData = authzMutation({
       });
     }
     await ctx.db.insert("eventTypeResources", {
-      eventTypeId: serviceIds["laser-cutting"],
-      resourceId: resourceIds["Laser Cutter 80W"],
+      eventTypeId: requireFixture(serviceIds["laser-cutting"], "laser-cutting"),
+      resourceId: requireFixture(
+        resourceIds["Laser Cutter 80W"],
+        "Laser Cutter 80W",
+      ),
     });
     await ctx.db.insert("eventTypeResources", {
-      eventTypeId: serviceIds["intro-to-laser-cutting"],
-      resourceId: resourceIds["Laser Cutter 80W"],
+      eventTypeId: requireFixture(
+        serviceIds["intro-to-laser-cutting"],
+        "intro-to-laser-cutting",
+      ),
+      resourceId: requireFixture(
+        resourceIds["Laser Cutter 80W"],
+        "Laser Cutter 80W",
+      ),
     });
     await ctx.db.insert("eventTypeMaterials", {
-      eventTypeId: serviceIds["laser-cutting"],
-      materialId: materialIds["Acrylic Sheet Clear"],
+      eventTypeId: requireFixture(serviceIds["laser-cutting"], "laser-cutting"),
+      materialId: requireFixture(
+        materialIds["Acrylic Sheet Clear"],
+        "Acrylic Sheet Clear",
+      ),
     });
 
     // Occurrences (workshops): today x3, tomorrow, +3d, yesterday completed.
@@ -899,7 +918,7 @@ export const seedDummyData = authzMutation({
       status: "scheduled" | "completed",
       registeredCount: number,
     ): Promise<Id<"occurrences">> => {
-      const eventTypeId = serviceIds[slug];
+      const eventTypeId = requireFixture(serviceIds[slug], `service ${slug}`);
       const seriesId = await ctx.db.insert("eventSeries", {
         organizationId: org._id,
         eventTypeId,
@@ -977,7 +996,7 @@ export const seedDummyData = authzMutation({
       await ctx.db.insert("registrations", {
         organizationId: org._id,
         occurrenceId,
-        eventTypeId: serviceIds[slug],
+        eventTypeId: requireFixture(serviceIds[slug], `service ${slug}`),
         participantProfileId,
         status,
       });
@@ -1340,7 +1359,10 @@ export const seedDummyData = authzMutation({
         await ctx.db.insert("bookingMaterials", {
           organizationId: org._id,
           bookingLineId: lineId,
-          materialId: materialIds[spec.materialName],
+          materialId: requireFixture(
+            materialIds[spec.materialName],
+            spec.materialName,
+          ),
           quantityMilli: 2_000,
           unitPriceCents: 500,
           costPerUnitCents: 400,
@@ -1348,8 +1370,10 @@ export const seedDummyData = authzMutation({
         });
       }
     }
-    const [bCompleted, bPending, bPartial] = bookingIds;
-    const bEvent = bookingIds[4];
+    const bCompleted = requireFixture(bookingIds[0], "booking 0");
+    const bPending = requireFixture(bookingIds[1], "booking 1");
+    const bPartial = requireFixture(bookingIds[2], "booking 2");
+    const bEvent = requireFixture(bookingIds[4], "booking 4");
 
     await ctx.db.insert("payments", {
       organizationId: org._id,
@@ -1624,7 +1648,7 @@ export const seedDummyData = authzMutation({
       lastReadAt: now - 150 * MINUTE,
     });
 
-    const pendingBookingId = bookingIds[1];
+    const pendingBookingId = bPending;
     const bookingConversationId = await ctx.db.insert("commsConversations", {
       organizationId: org._id,
       title: "Booking: Laser mug set",
@@ -1741,7 +1765,7 @@ export const seedDummyData = authzMutation({
       lastReadAt: now - 20 * MINUTE,
     });
 
-    const cancelledBookingId = bookingIds[8];
+    const cancelledBookingId = requireFixture(bookingIds[8], "booking 8");
     const cancelledConversationId = await ctx.db.insert("commsConversations", {
       organizationId: org._id,
       title: "Booking: Cancelled practice cut",
@@ -1827,15 +1851,19 @@ export const seedDummyData = authzMutation({
       remindersOptOut: false,
       announcementsOptOut: true,
     });
+    const reminderBookingSpec = requireFixture(
+      bookingSpecs[1],
+      "bookingSpecs[1]",
+    );
     await ctx.db.insert("reminders", {
       organizationId: org._id,
       recipientProfileId: mayaId,
       aggregateType: "booking",
       aggregateId: String(bPending),
       reminderKey: "booking.startsSoon",
-      referenceTime: bookingSpecs[1].startsAt,
+      referenceTime: reminderBookingSpec.startsAt,
       offsetMinutesBefore: 120,
-      fireAt: bookingSpecs[1].startsAt - 120 * MINUTE,
+      fireAt: reminderBookingSpec.startsAt - 120 * MINUTE,
       channel: "email",
       status: "scheduled",
       idempotencyKey: "dummy-reminder-booking-1",

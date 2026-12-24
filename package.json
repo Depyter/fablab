@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "ci:checks": "bun run check && bun run test:once",
+    "ci:checks": "bun run typecheck && bun run check && bun run test:once && bun run verify:hygiene",
+    "typecheck": "tsc --noEmit",
     "ci": "bun run ci:checks && bun run build",
     "dev": "vite dev",
     "dev:convex": "convex dev --start 'vite dev'",
@@ -33,6 +34,7 @@
     "verify:conformance": "verify-conformance",
     "verify:conformance:heavy": "verify-conformance --heavy --no-simulate",
     "verify:conformance:selftest": "verify-conformance --self-test",
+    "verify:hygiene": "node scripts/verify-proof-hygiene.mjs",
     "cf-typegen": "cf workers types"
   },
   "dependencies": {
