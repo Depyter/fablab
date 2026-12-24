@@ -117,6 +117,9 @@ Every phase, without exception:
 8. Before marking done: `bun run verify:kernel`, `verify:z3`, `verify:lemma`
    (where applicable), `bun run verify:conformance`, `bun run test:once`, `bun run check`, `bun run build`,
    `bunx convex dev --once` — all green, output quoted in the phase summary.
+   Per-subsystem regression coverage is mapped in `docs/testing.md`; measure
+   with `bun run test:coverage` (keep that matrix in sync when adding
+   suites/endpoints).
 9. **Mobile viewport verification for every frontend/UI change:** in
    addition to desktop checks, verify each touched page/state at a mobile
    viewport (~390×844) — screenshot every touched page (and key states:
@@ -168,7 +171,7 @@ Per phase:
 6. **Conformance (proofs must be implemented in code).** `bun run
    verify:conformance` (`@fablab/verify-conformance`, a standalone internal
    package from `Depyter/fablab-verify-conformance` installed from the
-   vendored tarball `vendor/fablab-verify-conformance-0.1.0.tgz`; shim
+   vendored tarball `vendor/fablab-verify-conformance-0.1.1.tgz`; shim
    `tools/verify-conformance.mjs` + `test/conformance.test.ts`) audits the links between artifacts and code:
    Z3 theorems map to tested TS symbols, verified functions are imported by
    real code with `.dfy` artifacts in sync and no `assume` escape hatches,

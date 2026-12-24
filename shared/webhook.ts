@@ -121,16 +121,18 @@ function isBlockedIPv6(groups: readonly number[]): boolean {
     number,
     number,
   ];
-  const [g0, g1, g2, g3, g4, g5, g6, g7] = g;
-  // ::/128 unspecified, ::1/128 loopback.
-  const firstSevenZero = g.slice(0, 7).every((value) => value === 0);
-  if (firstSevenZero && (g7 === 0 || g7 === 1)) return true;
-  // ::ffff:0:0/96 IPv4-mapped and ::/96 IPv4-compatible: block the mapped
-  // forms entirely (fail closed) including private/loopback embedded IPv4.
-  const highZero = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
-  if (highZero && (g5 === 0xffff || g5 === 0)) {
-    const octets = [g6 >> 8, g6 & 0xff, g7 >> 8, g7 & 0xff];
-    if (g5 === 0xffff || isBlockedIPv4(octets)) return true;
+  const [g0, g1, g2, g3, g4, g5] = g;
+  // ::/96 deprecated IPv4-compatible (includes ::/128 unspecified and
+  // ::1/128 loopback): block the whole prefix.
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+    return true;
+  }
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0) {
+    // ::ffff:0:0/96 IPv4-mapped: block all mapped forms.
+    if (g4 === 0 && g5 === 0xffff) return true;
+    // ::ffff:0:0:0/96 IPv4-translated: block the whole prefix (including
+    // ::ffff:0:127.0.0.1 loopback and public embedded IPv4 forms).
+    if (g4 === 0xffff && g5 === 0) return true;
   }
   // 64:ff9b::/96 NAT64 and 64:ff9b:1::/48 local-use NAT64.
   if (g0 === 0x0064 && g1 === 0xff9b) {
@@ -140,12 +142,13 @@ function isBlockedIPv6(groups: readonly number[]): boolean {
   // 100::/64 discard-only prefix.
   if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
   if (g0 === 0x2001) {
-    if (g1 === 0x0000) return true; // 2001::/32 Teredo
-    if (g1 === 0x0002 && g2 === 0) return true; // 2001:2::/48 benchmarking
-    if ((g1 & 0xfff0) === 0x0020) return true; // 2001:20::/28 ORCHIDv2
+    // 2001::/23 IETF protocol assignments (Teredo, benchmarking, ORCHIDv2...).
+    if ((g1 & 0xfe00) === 0) return true;
     if (g1 === 0x0db8) return true; // 2001:db8::/32 documentation
   }
   if (g0 === 0x2002) return true; // 2002::/16 6to4
+  if (g0 === 0x3fff && (g1 & 0xf000) === 0) return true; // 3fff::/20 documentation
+  if (g0 === 0x5f00) return true; // 5f00::/16 SRv6 SIDs
   if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
   if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
   if ((g0 & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
@@ -158,9 +161,11 @@ function isBlockedIPv6(groups: readonly number[]): boolean {
  * Requires https, rejects credentials/control characters, local/private
  * hostname suffixes (single-label, localhost/.local/.internal/.home.arpa/
  * .lan/.corp/.intranet/.private/.home/.test/.invalid), and non-public
- * IPv4/IPv6 literals (RFC 6890 special-purpose ranges, NAT64/Teredo/6to4/
- * documentation/benchmarking/ULA/link-local/site-local/multicast, and
- * IPv4-mapped IPv6). Returns the canonical URL.
+ * IPv4/IPv6 literals (RFC 6890 special-purpose ranges, IETF protocol
+ * assignments 2001::/23, NAT64/Teredo/6to4/documentation 3fff::/20 and
+ * 2001:db8::/32/benchmarking/ULA/link-local/site-local/multicast, SRv6 5f00::/16,
+ * deprecated IPv4-compatible ::/96, IPv4-mapped ::ffff:0:0/96, and
+ * IPv4-translated ::ffff:0:0:0/96). Returns the canonical URL.
  *
  * Residual DNS-rebinding risk: this pure validator cannot pin a DNS lookup or
  * the actual egress IP inside a Convex isolate; a hostname that resolves to a

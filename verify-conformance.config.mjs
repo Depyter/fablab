@@ -1,7 +1,7 @@
 // FabLab consumer config for @fablab/verify-conformance.
 // The generic tool lives in the standalone internal repo
 // Depyter/fablab-verify-conformance and is installed from the vendored tarball
-// vendor/fablab-verify-conformance-0.1.0.tgz; everything FabLab-shaped (paths,
+// vendor/fablab-verify-conformance-0.1.1.tgz; everything FabLab-shaped (paths,
 // theorem map, drift rules, mutants) lives here.
 export default {
   required: [
@@ -27,7 +27,7 @@ export default {
     "verification/results.json",
     "tools/verify-allowlist.json",
     "tools/verify-conformance.mjs",
-    "vendor/fablab-verify-conformance-0.1.0.tgz",
+    "vendor/fablab-verify-conformance-0.1.1.tgz",
     "test/conformance.test.ts",
   ],
   verifiedDir: "shared/verified",
@@ -134,7 +134,7 @@ export default {
       "verification/results.json",
       "tools/verify-allowlist.json",
       "tools/verify-conformance.mjs",
-      "vendor/fablab-verify-conformance-0.1.0.tgz",
+      "vendor/fablab-verify-conformance-0.1.1.tgz",
       "test/conformance.test.ts",
     ],
     copyTrees: [
@@ -158,7 +158,6 @@ export default {
       "drift/workflow-edges",
       "drift/seat-holding",
       "coverage/client-endpoints",
-      "coverage/allowlist-stale",
       "docs/stateful-fastcheck-claim",
       "docs/quint-state-counts",
       "docs/test-counts",
@@ -221,8 +220,8 @@ export default {
                 "spec/phase6-protocol.qnt": 515520,
                 "spec/phase7-protocol.qnt": 25,
               },
-              kernel: { files: 17, tests: 193 },
-              testOnce: { files: 45, tests: 489 },
+              kernel: { files: 23, tests: 324 },
+              testOnce: { files: 58, tests: 782 },
             },
           },
         ],
@@ -305,11 +304,21 @@ export default {
         axiom: "A2j/endpoint-allowlist-mutant-killed",
         evidence:
           "renaming an allowlist key so a client endpoint loses coverage",
-        edits: [
+        appends: [
+          {
+            file: "convex/calendar/booking.ts",
+            text: "\nexport const __allowlistProbe = authzQuery({ args: {}, handler: async () => null });\n",
+          },
+        ],
+        writes: [
           {
             file: "tools/verify-allowlist.json",
-            from: '"api.auth.getCurrentUser"',
-            to: '"api.auth.getCurrentUserRemoved"',
+            json: {
+              endpoints: {
+                "api.calendar.booking.__allowlistProbeRemoved":
+                  "renamed allowlist key probe",
+              },
+            },
           },
         ],
         expect: "coverage/client-endpoints",
@@ -332,7 +341,7 @@ export default {
                 "spec/phase6-protocol.qnt": 515520,
                 "spec/phase7-protocol.qnt": 25,
               },
-              kernel: { files: 17, tests: 193 },
+              kernel: { files: 23, tests: 324 },
               testOnce: { files: 99, tests: 999 },
             },
           },
@@ -406,8 +415,8 @@ export default {
                 "spec/phase6-protocol.qnt": 515520,
                 "spec/phase7-protocol.qnt": 25,
               },
-              kernel: { files: 17, tests: 193 },
-              testOnce: { files: 45, tests: 489 },
+              kernel: { files: 23, tests: 324 },
+              testOnce: { files: 58, tests: 782 },
             },
           },
         ],
@@ -432,7 +441,7 @@ export default {
                 "spec/phase7-protocol.qnt": 25,
               },
               kernel: { files: 99, tests: 999 },
-              testOnce: { files: 45, tests: 489 },
+              testOnce: { files: 58, tests: 782 },
             },
           },
         ],
@@ -509,18 +518,15 @@ export default {
       {
         axiom: "A2w/endpoint-suffix-killed",
         evidence:
-          "suffix attack: only api.auth.getCurrentUserXYZ (string) exists and allowlist entry removed",
-        edits: [
-          {
-            file: "tools/verify-allowlist.json",
-            from: '"api.auth.getCurrentUser":',
-            to: '"api.auth.getCurrentUserRemoved":',
-          },
-        ],
+          "suffix attack: only api.calendar.booking.__suffixProbeXYZ (string) exists and allowlist entry absent",
         appends: [
           {
+            file: "convex/calendar/booking.ts",
+            text: "\nexport const __suffixProbe = authzQuery({ args: {}, handler: async () => null });\n",
+          },
+          {
             file: "src/routeTree.gen.ts",
-            text: '\nexport const __refProbe = "api.auth.getCurrentUserXYZ";\n',
+            text: '\nexport const __refProbe = "api.calendar.booking.__suffixProbeXYZ";\n',
           },
         ],
         expect: "coverage/client-endpoints",
@@ -612,8 +618,8 @@ export default {
                 "spec/phase6-protocol.qnt": 515520,
                 "spec/phase7-protocol.qnt": 25,
               },
-              kernel: { files: 17, tests: 193 },
-              testOnce: { files: 45, tests: 489 },
+              kernel: { files: 23, tests: 324 },
+              testOnce: { files: 58, tests: 782 },
             },
           },
         ],
@@ -716,18 +722,15 @@ export default {
       {
         axiom: "A2ah/endpoint-string-killed",
         evidence:
-          "string smuggling: exact endpoint ref only inside a dead string, allowlist entry removed",
-        edits: [
-          {
-            file: "tools/verify-allowlist.json",
-            from: '"api.auth.getCurrentUser":',
-            to: '"api.auth.getCurrentUserRemoved":',
-          },
-        ],
+          "string smuggling: exact endpoint ref only inside a dead string, allowlist entry absent",
         appends: [
           {
+            file: "convex/calendar/booking.ts",
+            text: "\nexport const __stringProbe = authzQuery({ args: {}, handler: async () => null });\n",
+          },
+          {
             file: "src/routeTree.gen.ts",
-            text: '\nexport const __deadRef = "api.auth.getCurrentUser";\n',
+            text: '\nexport const __deadRef = "api.calendar.booking.__stringProbe";\n',
           },
         ],
         expect: "coverage/client-endpoints",
@@ -755,18 +758,17 @@ export default {
         axiom: "A2aj/apostrophe-corpus-killed",
         evidence:
           "JSX apostrophe must not poison the stripper into keeping a trailing comment ref",
-        edits: [
+        appends: [
           {
-            file: "tools/verify-allowlist.json",
-            from: '"api.auth.getCurrentUser":',
-            to: '"api.auth.getCurrentUserRemoved":',
+            file: "convex/calendar/booking.ts",
+            text: "\nexport const __apostropheProbe = authzQuery({ args: {}, handler: async () => null });\n",
           },
         ],
         writes: [
           {
             file: "src/evilApostrophe.tsx",
             content:
-              "export const C = () => <p>Don't worry</p>;\n// api.auth.getCurrentUser\n",
+              "export const C = () => <p>Don't worry</p>;\n// api.calendar.booking.__apostropheProbe\n",
           },
         ],
         expect: "coverage/client-endpoints",

@@ -3,7 +3,7 @@
 The tool lives in the standalone internal repo
 `https://github.com/Depyter/fablab-verify-conformance` (private; package
 `@fablab/verify-conformance`), vendored into FabLab as the packed tarball
-`vendor/fablab-verify-conformance-0.1.0.tgz` (update by packing a release in
+`vendor/fablab-verify-conformance-0.1.1.tgz` (update by packing a release in
 that repo and replacing the tarball + dependency path here; pack with
 `bun pm pack`). FabLab config is
 in `verify-conformance.config.mjs`, shim at `tools/verify-conformance.mjs`

@@ -74,7 +74,10 @@ export function validateWorkflowDefinition(
   }
   for (const s of def.terminalStates ?? []) {
     if (!stateSet.has(s)) errors.push(`terminal state '${s}' is not a state`);
-    if ((def.transitions[s] ?? []).length > 0) {
+    if (
+      (def.transitions[s] ?? []).length > 0 ||
+      (def.transitionRules?.[s] ?? []).length > 0
+    ) {
       errors.push(`terminal state '${s}' must not have outgoing transitions`);
     }
   }
@@ -84,12 +87,23 @@ export function validateWorkflowDefinition(
   for (const [from, rules] of Object.entries(def.transitionRules ?? {})) {
     if (!stateSet.has(from))
       errors.push(`transitionRules source '${from}' is not a state`);
+    const seenTargets = new Set<string>();
     for (const rule of rules) {
       if (!stateSet.has(rule.to)) {
         errors.push(
           `transitionRules target '${rule.to}' (from '${from}') is not a state`,
         );
+      } else if (!(def.transitions[from] ?? []).includes(rule.to)) {
+        errors.push(
+          `transitionRules target '${rule.to}' (from '${from}') is not in transitions`,
+        );
       }
+      if (seenTargets.has(rule.to)) {
+        errors.push(
+          `transitionRules targets from '${from}' contain duplicates`,
+        );
+      }
+      seenTargets.add(rule.to);
       if (rule.actors !== undefined && rule.actors.length === 0) {
         errors.push(
           `transitionRules ${from}->${rule.to} declares an empty actors list`,
@@ -144,6 +158,7 @@ export function validateWorkflowDefinition(
       );
     if (
       (def.transitions[s] ?? []).length === 0 &&
+      (def.transitionRules?.[s] ?? []).length === 0 &&
       !(def.terminalStates ?? []).includes(s)
     ) {
       warnings.push(
@@ -164,6 +179,11 @@ export function buildWorkflow(def: WorkflowDefinition): WorkflowDefinition {
   return def;
 }
 
+/**
+ * True when the transition is structurally declared and, for actor-restricted
+ * rules, the supplied actor is allowed. Actor-restricted rules fail closed
+ * when no actor is supplied, matching evaluateTransition.
+ */
 export function canTransition(
   def: WorkflowDefinition,
   from: string,
@@ -174,11 +194,8 @@ export function canTransition(
   if (rules) {
     const rule = rules.find((r) => r.to === to);
     if (!rule) return false;
-    return (
-      actor === undefined ||
-      rule.actors === undefined ||
-      rule.actors.includes(actor)
-    );
+    if (rule.actors === undefined) return true;
+    return actor !== undefined && rule.actors.includes(actor);
   }
   return (def.transitions[from] ?? []).includes(to);
 }
@@ -253,8 +270,9 @@ export function transitionOrThrow(
   def: WorkflowDefinition,
   from: string,
   to: string,
+  actor?: string,
 ): string {
-  if (!canTransition(def, from, to)) {
+  if (!canTransition(def, from, to, actor)) {
     throw new Error(
       `Invalid transition in workflow '${def.id}': ${from} -> ${to}`,
     );

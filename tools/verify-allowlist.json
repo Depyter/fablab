@@ -1,6 +1,4 @@
 {
-  "endpoints": {
-    "api.auth.getCurrentUser": "covered indirectly via Better Auth component tests (identity.test.ts exercises adapter/session paths); no direct api.auth reference"
-  },
+  "endpoints": {},
   "docs": {}
 }
