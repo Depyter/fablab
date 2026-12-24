@@ -6,11 +6,16 @@
 // sees all bookings on both tabs; members see their own booking details
 // and other resource slots redacted.
 import { ConvexError, v } from "convex/values";
-import { hasPlatformPrivilege } from "../../shared/policy";
+import { hasPlatformPrivilege, isStaffTierRole } from "../../shared/policy";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
 import { isPubliclyVisibleModeration } from "../content/moderationQueue";
-import { authzQuery, requireOrganization, requirePolicy } from "../lib/authz";
+import {
+  type Actor,
+  authzQuery,
+  requireOrganization,
+  requirePolicy,
+} from "../lib/authz";
 
 const DAY_MS = 86_400_000;
 const MAX_RANGE_MS = 366 * DAY_MS;
@@ -37,6 +42,8 @@ type CalendarBookingItemDto = {
 type FrameRole = "admin" | "maker" | "client";
 type ServiceCategoryType = "WORKSHOP" | "FABRICATION";
 
+// Display-only compatibility mapping returned to the UI. Never use this for
+// authorization decisions (org.create in particular must not widen access).
 function legacyRoleFor(
   role: string | null,
   privileges: Doc<"userProfile">["privileges"] | undefined,
@@ -46,6 +53,26 @@ function legacyRoleFor(
   if (role === "staff") return "maker";
   if (privileges?.includes("org.create")) return "maker";
   return "client";
+}
+
+function isCalendarStaffTier(
+  orgRole: Actor["orgRole"],
+  privileges: Doc<"userProfile">["privileges"] | undefined,
+): boolean {
+  if (hasPlatformPrivilege(privileges, "platform.admin")) return true;
+  return orgRole !== null && isStaffTierRole(orgRole);
+}
+
+/** Member-visible event types: active, non-private, moderation-visible. */
+function isMemberVisibleEventType(
+  eventType: Doc<"eventTypes"> | null,
+): boolean {
+  if (!eventType) return false;
+  return (
+    eventType.status === "active" &&
+    eventType.visibility !== "private" &&
+    isPubliclyVisibleModeration(eventType.moderationStatus)
+  );
 }
 
 function compareNameThenCreation(
@@ -126,7 +153,10 @@ export const getCalendarFrame = authzQuery({
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
     const role = legacyRoleFor(ctx.actor.orgRole, ctx.actor.profile.privileges);
-    const staffTier = role !== "client";
+    const staffTier = isCalendarStaffTier(
+      ctx.actor.orgRole,
+      ctx.actor.profile.privileges,
+    );
 
     const eventTypes = await ctx.db
       .query("eventTypes")
@@ -139,11 +169,7 @@ export const getCalendarFrame = authzQuery({
     const services = [];
     for (const eventType of sortedEventTypes) {
       if (eventType.organizationId !== org._id) continue;
-      if (
-        !staffTier &&
-        (eventType.visibility === "private" ||
-          !isPubliclyVisibleModeration(eventType.moderationStatus))
-      ) {
+      if (!staffTier && !isMemberVisibleEventType(eventType)) {
         continue;
       }
       services.push({
@@ -297,13 +323,12 @@ async function loadServiceCalendarBookings(
   ctx: ReadCtx,
   organizationId: Id<"organizations">,
   actorProfileId: Id<"userProfile">,
-  role: FrameRole,
+  staffTier: boolean,
   rangeStart: number,
   rangeEnd: number,
 ): Promise<Array<CalendarBookingItemDto>> {
   const scanStart = rangeStart - LOOKBACK_MS;
   const now = Date.now();
-  const staffTier = role !== "client";
   const caches = createCalendarCaches();
 
   const occurrenceRows = await ctx.db
@@ -387,9 +412,11 @@ async function loadServiceCalendarBookings(
       continue;
     }
     const visible =
-      staffTier ||
-      (role === "client" && booking.participantProfileId === actorProfileId);
+      staffTier || booking.participantProfileId === actorProfileId;
     if (!visible) continue;
+    if (!staffTier && !isPubliclyVisibleModeration(booking.moderationStatus)) {
+      continue;
+    }
 
     let occurrence = candidate.occurrence;
     if (booking.occurrenceId) {
@@ -445,10 +472,7 @@ async function loadServiceCalendarBookings(
         serviceId,
         organizationId,
       );
-      if (
-        !eventType ||
-        !isPubliclyVisibleModeration(eventType.moderationStatus)
-      ) {
+      if (!isMemberVisibleEventType(eventType)) {
         continue;
       }
     }
@@ -484,12 +508,6 @@ async function loadServiceCalendarBookings(
         organizationId,
       );
       if (!eventType) continue;
-      if (
-        !staffTier &&
-        !isPubliclyVisibleModeration(eventType.moderationStatus)
-      ) {
-        continue;
-      }
       const remaining = Math.max(
         0,
         occurrence.capacity - occurrence.registeredCount,
@@ -516,13 +534,12 @@ async function loadResourceCalendarBookings(
   ctx: ReadCtx,
   organizationId: Id<"organizations">,
   actorProfileId: Id<"userProfile">,
-  role: FrameRole,
+  staffTier: boolean,
   rangeStart: number,
   rangeEnd: number,
 ): Promise<Array<CalendarBookingItemDto>> {
   const scanStart = rangeStart - LOOKBACK_MS;
   const now = Date.now();
-  const staffTier = role !== "client";
   const caches = createCalendarCaches();
   const items: Array<CalendarBookingItemDto> = [];
   let redactedIndex = 0;
@@ -553,6 +570,9 @@ async function loadResourceCalendarBookings(
     if (booking.status === "cancelled" || booking.status === "rejected") {
       continue;
     }
+    if (!staffTier && !isPubliclyVisibleModeration(booking.moderationStatus)) {
+      continue;
+    }
     let occurrence: Doc<"occurrences"> | null = null;
     if (booking.occurrenceId) {
       occurrence = await getOccurrenceCached(
@@ -581,10 +601,7 @@ async function loadResourceCalendarBookings(
         serviceId,
         organizationId,
       );
-      if (
-        !eventType ||
-        !isPubliclyVisibleModeration(eventType.moderationStatus)
-      ) {
+      if (!isMemberVisibleEventType(eventType)) {
         continue;
       }
     }
@@ -651,12 +668,6 @@ async function loadResourceCalendarBookings(
         organizationId,
       );
       if (!eventType) continue;
-      if (
-        !staffTier &&
-        !isPubliclyVisibleModeration(eventType.moderationStatus)
-      ) {
-        continue;
-      }
       const remaining = Math.max(
         0,
         occurrence.capacity - occurrence.registeredCount,
@@ -692,13 +703,16 @@ export const getCalendarBookings = authzQuery({
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
     assertCalendarRange(args.startTime, args.endTime);
-    const role = legacyRoleFor(ctx.actor.orgRole, ctx.actor.profile.privileges);
+    const staffTier = isCalendarStaffTier(
+      ctx.actor.orgRole,
+      ctx.actor.profile.privileges,
+    );
     if (args.tab === "services") {
       return await loadServiceCalendarBookings(
         ctx,
         org._id,
         ctx.actor.profile._id,
-        role,
+        staffTier,
         args.startTime,
         args.endTime,
       );
@@ -707,7 +721,7 @@ export const getCalendarBookings = authzQuery({
       ctx,
       org._id,
       ctx.actor.profile._id,
-      role,
+      staffTier,
       args.startTime,
       args.endTime,
     );

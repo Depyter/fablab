@@ -1,7 +1,8 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { setupUsers } from "./helper";
+import { createBetterAuthUser, resolveTestSubject, setupUsers } from "./helper";
+import { withEnv } from "./testEnv";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 
@@ -12,12 +13,26 @@ async function profileIdBySubject(
   const id = await t.run(async (ctx) => {
     const profile = await ctx.db
       .query("userProfile")
-      .withIndex("by_userId", (q) => q.eq("userId", subject))
+      .withIndex("by_userId", (q) =>
+        q.eq("userId", resolveTestSubject(t, subject)),
+      )
       .first();
     return profile?._id;
   });
   if (!id) throw new Error(`no profile for subject ${subject}`);
   return id;
+}
+
+async function bindSetupUser(
+  ctx: Ctx,
+  subject: string,
+  name: string,
+  _email: string,
+): Promise<ReturnType<Ctx["t"]["withIdentity"]>> {
+  return ctx.t.withIdentity({
+    subject: resolveTestSubject(ctx.t, subject),
+    name,
+  });
 }
 
 async function createExtraUser(
@@ -27,9 +42,10 @@ async function createExtraUser(
   email: string,
   privileges: Array<"platform.admin" | "org.create"> = [],
 ) {
+  const authId = await createBetterAuthUser(ctx.t, { name, email });
   const profileId = await ctx.t.run(async (c) =>
     c.db.insert("userProfile", {
-      userId,
+      userId: authId,
       name,
       email,
       privileges,
@@ -38,7 +54,8 @@ async function createExtraUser(
   );
   return {
     id: profileId,
-    t: ctx.t.withIdentity({ subject: userId, name }),
+    t: ctx.t.withIdentity({ subject: authId, name }),
+    userId,
   };
 }
 
@@ -132,6 +149,12 @@ async function insertFileWithModeration(
 describe("Phase 7.2 identity gap coverage", () => {
   test("default-org resolution: oldest active membership, explicit org override, zero-membership users", async () => {
     const ctx = await setupUsers();
+    ctx.tHarley = await bindSetupUser(
+      ctx,
+      "1",
+      "Harley",
+      "delivered+harley@resend.dev",
+    );
     const orgA = await createOrg(ctx, "Default Org A");
     await inviteMember(
       ctx,
@@ -254,6 +277,12 @@ describe("Phase 7.2 identity gap coverage", () => {
 
   test("listAssignableStaff is staff-only and excludes non-staff and suspended members", async () => {
     const ctx = await setupUsers();
+    ctx.tHarley = await bindSetupUser(
+      ctx,
+      "1",
+      "Harley",
+      "delivered+harley@resend.dev",
+    );
     const organizationId = await createOrg(ctx, "Staff Roster Lab");
     await inviteMember(
       ctx,
@@ -455,6 +484,12 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Files Lab");
     const harleyId = await profileIdBySubject(ctx.t, "1");
+    ctx.tHarley = await bindSetupUser(
+      ctx,
+      "1",
+      "Harley",
+      "delivered+harley@resend.dev",
+    );
     await inviteMember(
       ctx,
       organizationId,
@@ -834,6 +869,12 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
 
   test("profile pictures use gateway eligibility (clean served; pending/skipped/flagged null)", async () => {
     const ctx = await setupUsers();
+    ctx.tHarley = await bindSetupUser(
+      ctx,
+      "1",
+      "Harley",
+      "delivered+harley@resend.dev",
+    );
     const organizationId = await createOrg(ctx, "Profile Eligibility Lab");
     await inviteMember(
       ctx,
@@ -969,15 +1010,28 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
     ).rejects.toThrow(/do not own/);
   });
 
-  test("upload rate limit applies to trackUpload, not generateUploadUrl", async () => {
+  test("generateUploadUrl and trackUpload are rate limited in separate buckets", async () => {
     const ctx = await setupUsers();
-    for (let i = 0; i < 12; i++) {
-      const url = await ctx.tHarley.mutation(
-        api.filesGateway.files.generateUploadUrl,
-        {},
-      );
-      expect(typeof url).toBe("string");
+    let allowed = 0;
+    let limited = 0;
+    for (let i = 0; i < 20; i++) {
+      try {
+        const url = await ctx.tHarley.mutation(
+          api.filesGateway.files.generateUploadUrl,
+          {},
+        );
+        expect(typeof url).toBe("string");
+        allowed++;
+      } catch (error) {
+        limited++;
+        expect(String(error)).toMatch(/RateLimited|rate/i);
+      }
     }
+    expect(allowed).toBeGreaterThan(0);
+    expect(limited).toBeGreaterThan(0);
+
+    // The uploadFiles bucket used by trackUpload is independent of the
+    // exhausted generateUploadUrl bucket.
     const storageId = await ctx.t.run((c) =>
       c.storage.store(new Blob(["upload"], { type: "image/png" })),
     );
@@ -995,6 +1049,12 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
 
   test("validateTextContent action authz and bypass/no-key behavior", async () => {
     const ctx = await setupUsers();
+    ctx.tHarley = await bindSetupUser(
+      ctx,
+      "1",
+      "Harley",
+      "delivered+harley@resend.dev",
+    );
     const organizationId = await createOrg(ctx, "Moderation Lab");
     await inviteMember(
       ctx,
@@ -1030,34 +1090,41 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
       }),
     ).rejects.toThrow(/Organization required/);
 
-    const result = await ctx.tHarley.action(
-      api.content.moderation.validateTextContent,
-      {
-        organizationId,
-        texts: ["hello world", "  "],
+    // Explicit bypass fixture for the success path and input-validation
+    // guards; fail-closed and explicit-flag behavior is tested below.
+    await withEnv(
+      { ALLOW_UNMODERATED_TEXT: "true", OPENAI_API_KEY: undefined },
+      async () => {
+        const result = await ctx.tHarley.action(
+          api.content.moderation.validateTextContent,
+          {
+            organizationId,
+            texts: ["hello world", "  "],
+          },
+        );
+        expect(result).toEqual({ flagged: false, categories: "" });
+
+        // Input validation guards run before moderation bypass.
+        await expect(
+          ctx.tHarley.action(api.content.moderation.validateTextContent, {
+            organizationId,
+            texts: Array.from({ length: 51 }, (_, i) => `text ${i}`),
+          }),
+        ).rejects.toThrow(/at most 50/);
+        await expect(
+          ctx.tHarley.action(api.content.moderation.validateTextContent, {
+            organizationId,
+            texts: ["x".repeat(10_001)],
+          }),
+        ).rejects.toThrow(/at most 10000/);
+        await expect(
+          ctx.tHarley.action(api.content.moderation.validateTextContent, {
+            organizationId,
+            texts: Array.from({ length: 6 }, () => "y".repeat(9000)),
+          }),
+        ).rejects.toThrow(/at most 50000 characters in total/);
       },
     );
-    expect(result).toEqual({ flagged: false, categories: "" });
-
-    // Input validation guards run before moderation bypass.
-    await expect(
-      ctx.tHarley.action(api.content.moderation.validateTextContent, {
-        organizationId,
-        texts: Array.from({ length: 51 }, (_, i) => `text ${i}`),
-      }),
-    ).rejects.toThrow(/at most 50/);
-    await expect(
-      ctx.tHarley.action(api.content.moderation.validateTextContent, {
-        organizationId,
-        texts: ["x".repeat(10_001)],
-      }),
-    ).rejects.toThrow(/at most 10000/);
-    await expect(
-      ctx.tHarley.action(api.content.moderation.validateTextContent, {
-        organizationId,
-        texts: Array.from({ length: 6 }, () => "y".repeat(9000)),
-      }),
-    ).rejects.toThrow(/at most 50000 characters in total/);
 
     // Explicit text bypass mode returns unflagged quickly; the file flag does
     // NOT bypass text moderation, and missing key fails closed.

@@ -22,17 +22,32 @@ import {
   requirePolicy,
 } from "../lib/authz";
 import { cancelNotificationsForAggregate } from "../notify/queue";
+import { cancelRemindersForAggregate } from "../notify/reminders";
 import { loadEventType } from "./eventTypes";
 import { countSeatHolding, recountAndPromote } from "./registrations";
 
 const DAY_MS = 86_400_000;
 const DEFAULT_HORIZON_MS = 366 * DAY_MS;
 const MAX_OCCURRENCE_DURATION_MS = 31 * DAY_MS;
+const MAX_DATE_MS = 8_640_000_000_000_000;
+const MAX_CAPACITY_SCAN = 1000;
+
+function assertTimestampMs(value: number, field: string): number {
+  if (!Number.isSafeInteger(value) || Math.abs(value) > MAX_DATE_MS) {
+    throw new ConvexError(
+      `${field} must be a safe-integer epoch-ms timestamp within Date range`,
+    );
+  }
+  return value;
+}
+
+function assertOptionalRange(value: number | undefined, field: string): void {
+  if (value !== undefined) assertTimestampMs(value, field);
+}
 
 function assertOccurrenceWindow(startsAt: number, endsAt: number): void {
-  if (!Number.isSafeInteger(startsAt) || !Number.isSafeInteger(endsAt)) {
-    throw new ConvexError("startsAt and endsAt must be epoch-ms safe integers");
-  }
+  assertTimestampMs(startsAt, "startsAt");
+  assertTimestampMs(endsAt, "endsAt");
   if (endsAt <= startsAt) {
     throw new ConvexError("endsAt must be after startsAt");
   }
@@ -94,6 +109,12 @@ async function bookingLineWindowsForResource(
     organizationId: Id<"organizations">;
     resourceId: Id<"catalogResources">;
     window: { startTime: number; endTime: number };
+    excludeLineIds?: ReadonlySet<Id<"bookingLines">>;
+    ownedByOccurrence?: {
+      bookingIds: ReadonlySet<Id<"bookings">>;
+      window: { startTime: number; endTime: number };
+      resourceIds: ReadonlySet<Id<"catalogResources">>;
+    };
   },
 ): Promise<QuantifiedWindow[]> {
   const lines = await ctx.db
@@ -104,7 +125,12 @@ async function bookingLineWindowsForResource(
         .gte("startsAt", args.window.startTime - 32 * DAY_MS)
         .lt("startsAt", args.window.endTime),
     )
-    .collect();
+    .take(MAX_CAPACITY_SCAN + 1);
+  if (lines.length > MAX_CAPACITY_SCAN) {
+    throw new ConvexError(
+      "Too many booking lines to validate resource capacity for this window",
+    );
+  }
   const activeBookingCache = new Map<Id<"bookings">, boolean>();
   const isActiveBooking = async (
     bookingId: Id<"bookings">,
@@ -123,6 +149,15 @@ async function bookingLineWindowsForResource(
   const out: QuantifiedWindow[] = [];
   for (const line of lines) {
     if (line.organizationId !== args.organizationId) continue;
+    if (args.excludeLineIds?.has(line._id)) continue;
+    if (
+      args.ownedByOccurrence?.resourceIds.has(args.resourceId) &&
+      args.ownedByOccurrence.bookingIds.has(line.bookingId) &&
+      line.startsAt === args.ownedByOccurrence.window.startTime &&
+      line.endsAt === args.ownedByOccurrence.window.endTime
+    ) {
+      continue;
+    }
     if (line.startsAt >= args.window.endTime) continue;
     if (line.endsAt <= args.window.startTime) continue;
     if (!(await isActiveBooking(line.bookingId))) continue;
@@ -160,7 +195,12 @@ async function validateOccurrenceResources(
           .gte("startsAt", args.window.startTime - 32 * DAY_MS)
           .lt("startsAt", args.window.endTime),
       )
-      .collect();
+      .take(MAX_CAPACITY_SCAN + 1);
+    if (overlapping.length > MAX_CAPACITY_SCAN) {
+      throw new ConvexError(
+        "Too many overlapping occurrences to validate resource capacity",
+      );
+    }
     const quantified: QuantifiedWindow[] = overlapping
       .filter(
         (o) =>
@@ -298,13 +338,18 @@ async function expandAndInsert(
     .query("occurrences")
     .withIndex("by_series_start", (q) => q.eq("eventSeriesId", args.series._id))
     .collect();
-  const existingStarts = new Set(existing.map((o) => o.startsAt));
+  const existingStarts = new Set<number>();
+  for (const o of existing) {
+    existingStarts.add(o.startsAt);
+    existingStarts.add(o.originalStartsAt ?? o.startsAt);
+  }
 
   let inserted = 0;
   let skipped = 0;
   const conflicts: string[] = [];
 
   for (const w of windows) {
+    assertOccurrenceWindow(w.startTime, w.endTime);
     if (existingStarts.has(w.startTime)) {
       skipped++;
       continue;
@@ -330,7 +375,12 @@ async function expandAndInsert(
             .gte("startsAt", w.startTime - 32 * DAY_MS)
             .lt("startsAt", w.endTime),
         )
-        .collect();
+        .take(MAX_CAPACITY_SCAN + 1);
+      if (overlapping.length > MAX_CAPACITY_SCAN) {
+        throw new ConvexError(
+          "Too many overlapping occurrences to validate resource capacity",
+        );
+      }
       const quantified: QuantifiedWindow[] = overlapping
         .filter(
           (o) =>
@@ -385,6 +435,7 @@ async function expandAndInsert(
       eventTypeId: eventType._id,
       startsAt: w.startTime,
       endsAt: w.endTime,
+      originalStartsAt: w.startTime,
       capacity: eventType.capacity,
       registeredCount: 0,
       status: "scheduled",
@@ -409,6 +460,7 @@ export const createOccurrence = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "session.manage");
+    assertOccurrenceWindow(args.startsAt, args.endsAt);
     const eventType = await loadEventType(ctx, args.eventTypeId, org._id);
     if (eventType.status !== "active") {
       throw new ConvexError("Event type is archived");
@@ -418,7 +470,6 @@ export const createOccurrence = authzMutation({
         "Event type has recurrence configured; use createEventSeries instead",
       );
     }
-    assertOccurrenceWindow(args.startsAt, args.endsAt);
     const capacity =
       args.capacity === undefined
         ? eventType.capacity
@@ -454,6 +505,7 @@ export const createOccurrence = authzMutation({
       eventTypeId: eventType._id,
       startsAt: args.startsAt,
       endsAt: args.endsAt,
+      originalStartsAt: args.startsAt,
       capacity,
       registeredCount: 0,
       status: "scheduled",
@@ -529,60 +581,153 @@ export const updateOccurrence = authzMutation({
       nextMaterialIds,
     );
 
+    let movingLines: Array<Doc<"bookingLines">> = [];
     if (windowChanged || resourcesChanged) {
-      await validateOccurrenceResources(ctx, {
-        organizationId: org._id,
-        resourceIds:
-          args.resourceIds === undefined
-            ? occurrence.resourceIds
-            : nextResourceIds,
-        window: { startTime: newStartsAt, endTime: newEndsAt },
-        excludeOccurrenceId: occurrence._id,
-      });
+      const rawLinkedBookings = await ctx.db
+        .query("bookings")
+        .withIndex("by_occurrence", (q) => q.eq("occurrenceId", occurrence._id))
+        .take(MAX_CAPACITY_SCAN + 1);
+      if (rawLinkedBookings.length > MAX_CAPACITY_SCAN) {
+        throw new ConvexError(
+          "Too many linked bookings to validate this occurrence update",
+        );
+      }
+      const linkedBookings = rawLinkedBookings.filter(
+        (b) =>
+          b.organizationId === org._id &&
+          b.status !== "cancelled" &&
+          b.status !== "rejected",
+      );
+      const linkedBookingIds = new Set<Id<"bookings">>();
+      for (const booking of linkedBookings) {
+        linkedBookingIds.add(booking._id);
+      }
+      const linkedLines: Array<Doc<"bookingLines">> = [];
+      for (const booking of linkedBookings) {
+        const lines = await ctx.db
+          .query("bookingLines")
+          .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+          .take(MAX_CAPACITY_SCAN + 1);
+        if (lines.length > MAX_CAPACITY_SCAN) {
+          throw new ConvexError(
+            "Too many linked booking lines to validate this occurrence update",
+          );
+        }
+        linkedLines.push(
+          ...lines.filter(
+            (line) =>
+              line.organizationId === org._id &&
+              linkedBookingIds.has(line.bookingId),
+          ),
+        );
+      }
+      // Lines matching the occurrence's current window are rescheduled with
+      // it. Time-based/duration-priced lines would silently lose their frozen
+      // quote, so block those; flat ("unit") lines follow the new window.
+      const windowLines = linkedLines.filter(
+        (line) =>
+          line.startsAt === occurrence.startsAt &&
+          line.endsAt === occurrence.endsAt,
+      );
+      if (windowChanged) {
+        if (windowLines.some((line) => line.unitName !== "unit")) {
+          throw new ConvexError(
+            "Cannot reschedule an occurrence with linked time-based bookings",
+          );
+        }
+        movingLines = windowLines;
+      }
+      const nextWindow = { startTime: newStartsAt, endTime: newEndsAt };
+      const nextResourceSet = new Set(nextResourceIds);
+      const scope = new Set<Id<"catalogResources">>(nextResourceIds);
+      for (const line of windowLines) {
+        if (line.resourceId) scope.add(line.resourceId);
+      }
+      const movingLineIds = new Set(movingLines.map((line) => line._id));
+      const ownedByOccurrence = {
+        bookingIds: linkedBookingIds,
+        window: nextWindow,
+        resourceIds: nextResourceSet,
+      };
+      for (const resourceId of scope) {
+        const resource = await ctx.db.get("catalogResources", resourceId);
+        if (!resource || resource.organizationId !== org._id) {
+          throw new ConvexError("Resource not found in this organization");
+        }
+        if (resource.status !== "available") {
+          throw new ConvexError(
+            `Resource ${resource.name} is ${resource.status}`,
+          );
+        }
+        const overlapping = await ctx.db
+          .query("occurrences")
+          .withIndex("by_org_start", (q) =>
+            q
+              .eq("organizationId", org._id)
+              .gte("startsAt", newStartsAt - 32 * DAY_MS)
+              .lt("startsAt", newEndsAt),
+          )
+          .take(MAX_CAPACITY_SCAN + 1);
+        if (overlapping.length > MAX_CAPACITY_SCAN) {
+          throw new ConvexError(
+            "Too many overlapping occurrences to validate resource capacity",
+          );
+        }
+        const quantified: QuantifiedWindow[] = overlapping
+          .filter(
+            (o) =>
+              o.status === "scheduled" &&
+              o._id !== occurrence._id &&
+              o.resourceIds.includes(resourceId) &&
+              o.startsAt < newEndsAt &&
+              newStartsAt < o.endsAt,
+          )
+          .map((o) => ({
+            startTime: o.startsAt,
+            endTime: o.endsAt,
+            quantity: 1,
+          }));
+        quantified.push(
+          ...(await bookingLineWindowsForResource(ctx, {
+            organizationId: org._id,
+            resourceId,
+            window: nextWindow,
+            excludeLineIds: movingLineIds,
+            ownedByOccurrence,
+          })),
+        );
+        for (const line of movingLines) {
+          if (line.resourceId !== resourceId) continue;
+          // If the occurrence itself owns this resource at the new window it
+          // is counted once below; otherwise the moved line uses the resource
+          // independently at the new window.
+          if (nextResourceSet.has(resourceId)) continue;
+          quantified.push({
+            startTime: newStartsAt,
+            endTime: newEndsAt,
+            quantity: line.quantity,
+          });
+        }
+        const occurrenceUnits = nextResourceSet.has(resourceId) ? 1 : 0;
+        if (
+          !canFitQuantity(
+            quantified,
+            nextWindow,
+            occurrenceUnits,
+            resource.quantityTotal,
+          )
+        ) {
+          throw new ConvexError(
+            `Resource ${resource.name} is over capacity at ${new Date(newStartsAt).toISOString()}`,
+          );
+        }
+      }
     }
     if (materialsChanged) {
       await validateOccurrenceMaterials(ctx, {
         organizationId: org._id,
         materialIds: nextMaterialIds,
       });
-    }
-
-    if (windowChanged) {
-      const linkedBookings = (
-        await ctx.db
-          .query("bookings")
-          .withIndex("by_occurrence", (q) =>
-            q.eq("occurrenceId", occurrence._id),
-          )
-          .collect()
-      ).filter(
-        (b) =>
-          b.organizationId === org._id &&
-          b.status !== "cancelled" &&
-          b.status !== "rejected",
-      );
-      // Only linked lines matching the occurrence's current window are
-      // rescheduled with it. Time-based/duration-priced lines would silently
-      // lose their frozen quote, so block those; flat ("unit") lines are
-      // allowed to follow the new window.
-      for (const booking of linkedBookings) {
-        const lines = await ctx.db
-          .query("bookingLines")
-          .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-          .collect();
-        const affectedTimeLine = lines.some(
-          (line) =>
-            line.organizationId === org._id &&
-            line.startsAt === occurrence.startsAt &&
-            line.endsAt === occurrence.endsAt &&
-            line.unitName !== "unit",
-        );
-        if (affectedTimeLine) {
-          throw new ConvexError(
-            "Cannot reschedule an occurrence with linked time-based bookings",
-          );
-        }
-      }
     }
 
     const changed: string[] = [];
@@ -599,11 +744,32 @@ export const updateOccurrence = authzMutation({
     }
 
     await ctx.db.patch("occurrences", occurrence._id, {
-      ...(windowChanged ? { startsAt: newStartsAt, endsAt: newEndsAt } : {}),
+      ...(windowChanged
+        ? {
+            startsAt: newStartsAt,
+            endsAt: newEndsAt,
+            originalStartsAt:
+              occurrence.originalStartsAt ?? occurrence.startsAt,
+          }
+        : {}),
       ...(capacityChanged ? { capacity: newCapacity } : {}),
       ...(resourcesChanged ? { resourceIds: nextResourceIds } : {}),
       ...(materialsChanged ? { materialIds: nextMaterialIds } : {}),
     });
+    // Move flat linked booking lines eagerly in the same transaction after
+    // capacity validation so the delayed outbox handler cannot move them past
+    // capacity later; the outbox no-ops because lines no longer match the
+    // previous occurrence window.
+    if (windowChanged) {
+      const newDurationMinutes = (newEndsAt - newStartsAt) / 60_000;
+      for (const line of movingLines) {
+        await ctx.db.patch("bookingLines", line._id, {
+          startsAt: newStartsAt,
+          endsAt: newEndsAt,
+          durationMinutes: newDurationMinutes,
+        });
+      }
+    }
     if (args.capacity !== undefined && newCapacity > occurrence.capacity) {
       const fresh = await ctx.db.get("occurrences", occurrence._id);
       if (fresh) await recountAndPromote(ctx, fresh);
@@ -648,6 +814,8 @@ export const createEventSeries = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "session.manage");
+    assertTimestampMs(args.firstStartTime, "firstStartTime");
+    assertTimestampMs(args.firstEndTime, "firstEndTime");
     const eventType = await loadEventType(ctx, args.eventTypeId, org._id);
     if (eventType.status !== "active") {
       throw new ConvexError("Event type is archived");
@@ -730,7 +898,16 @@ export const materializeOccurrences = authzMutation({
     if (eventType.status !== "active") {
       throw new ConvexError("Event type is archived");
     }
-    return expandAndInsert(ctx, {
+    assertOptionalRange(args.rangeStart, "rangeStart");
+    assertOptionalRange(args.rangeEndExclusive, "rangeEndExclusive");
+    if (
+      args.rangeStart !== undefined &&
+      args.rangeEndExclusive !== undefined &&
+      args.rangeStart >= args.rangeEndExclusive
+    ) {
+      throw new ConvexError("rangeStart must be before rangeEndExclusive");
+    }
+    const summary = await expandAndInsert(ctx, {
       organizationId: org._id,
       series,
       eventType,
@@ -739,6 +916,15 @@ export const materializeOccurrences = authzMutation({
       rangeStart: args.rangeStart,
       rangeEndExclusive: args.rangeEndExclusive,
     });
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: ctx.actor.profile._id,
+      action: "occurrence.materialized",
+      targetType: "eventSeries",
+      targetId: series._id,
+      details: `eventType=${series.eventTypeId} inserted=${summary.inserted} skipped=${summary.skipped} conflicts=${summary.conflicts.length} rangeStart=${args.rangeStart ?? "none"} rangeEndExclusive=${args.rangeEndExclusive ?? "none"}`,
+    });
+    return summary;
   },
 });
 
@@ -782,8 +968,11 @@ export const listUpcomingOccurrences = authzQuery({
     const now = Date.now();
     const rows = await ctx.db
       .query("occurrences")
-      .withIndex("by_org_start", (q) =>
-        q.eq("organizationId", org._id).gte("startsAt", now),
+      .withIndex("by_org_status_start", (q) =>
+        q
+          .eq("organizationId", org._id)
+          .eq("status", "scheduled")
+          .gte("startsAt", now),
       )
       .order("asc")
       .take(500); // bounded scan; filter below may return fewer than limit if most are cancelled
@@ -1004,6 +1193,23 @@ export const completeOccurrence = authzMutation({
       status: "completed",
       registeredCount: stillSeated,
     });
+    const linkedBookings = await ctx.db
+      .query("bookings")
+      .withIndex("by_occurrence", (q) => q.eq("occurrenceId", occurrence._id))
+      .take(500);
+    await cancelRemindersForAggregate(ctx, {
+      organizationId: org._id,
+      aggregateType: "occurrence",
+      aggregateId: occurrence._id,
+    });
+    for (const booking of linkedBookings) {
+      if (booking.organizationId !== org._id) continue;
+      await cancelRemindersForAggregate(ctx, {
+        organizationId: org._id,
+        aggregateType: "booking",
+        aggregateId: booking._id,
+      });
+    }
     await writeAudit(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,

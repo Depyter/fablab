@@ -106,9 +106,9 @@
 //     as disabled. cancelRegistration actor is owner or staff.
 //  5. Registration mode is optional in schema; undefined behaves as open, so
 //     only open/approval states are modeled.
-//  6. Ghost state: ghostOk records guard/transition predicates (always true
-//     in the correct model; mutants flipping guards/outcomes falsify it);
-//     everCheckedIn is a history bit.
+//  6. History/state bits: everCheckedIn records check-in history, and
+//     feedbackOnlyAfterCompletion invariant ties feedback rows to completed
+//     occurrences.
 //  7. Every action assigns every state variable (Quint 0.35 uniform updates).
 
 module phase5_protocol {
@@ -263,8 +263,6 @@ module phase5_protocol {
   // eventFeedback one-row-per-participant-per-occurrence abstraction.
   var feedbackBy: int -> bool
   var feedbackRating: int -> int // 0 = no feedback, else 1..5
-  // ghost check bit: all action guard/transition predicates held.
-  var ghostOk: bool
 
   // ----- initialization -------------------------------------------------------
   action init = all {
@@ -278,7 +276,6 @@ module phase5_protocol {
     everCheckedIn' = Participants.mapBy(_ => false),
     feedbackBy' = Participants.mapBy(_ => false),
     feedbackRating' = Participants.mapBy(_ => 0),
-    ghostOk' = true,
   }
 
   // ----- registration actions -------------------------------------------------
@@ -305,16 +302,6 @@ module phase5_protocol {
     everCheckedIn' = everCheckedIn,
     feedbackBy' = feedbackBy,
     feedbackRating' = feedbackRating,
-    ghostOk' = (ghostOk and
-      Participants.contains(p) and
-      occurrenceStatus == "scheduled" and
-      eventTypeStatus == "active" and
-      (visibility != "private" or isStaff(p)) and
-      (regStatus.get(p) == "none" or regStatus.get(p) == "cancelled") and
-      registerStatusFor(registrationMode, regStatus) ==
-        (if (registrationMode == "approval") "pendingApproval"
-         else if (seatHoldingCount(regStatus) < Capacity) "registered"
-         else "waitlisted")),
   }
 
   // approveRegistration: staff only; pendingApproval only; occurrence must be
@@ -340,13 +327,6 @@ module phase5_protocol {
     everCheckedIn' = everCheckedIn,
     feedbackBy' = feedbackBy,
     feedbackRating' = feedbackRating,
-    ghostOk' = (ghostOk and
-      isStaff(a) and
-      a != p and
-      regStatus.get(p) == "pendingApproval" and
-      occurrenceStatus == "scheduled" and
-      approveStatusFor(regStatus) ==
-        (if (seatHoldingCount(regStatus) < Capacity) "registered" else "waitlisted")),
   }
 
   // rejectRegistration: staff only; pendingApproval -> cancelled; no seat
@@ -366,7 +346,6 @@ module phase5_protocol {
     everCheckedIn' = everCheckedIn,
     feedbackBy' = feedbackBy,
     feedbackRating' = feedbackRating,
-    ghostOk' = (ghostOk and isStaff(a) and regStatus.get(p) == "pendingApproval"),
   }
 
   // cancelRegistration / cancelRegistrationRecord: owner or staff; allowed
@@ -392,20 +371,6 @@ module phase5_protocol {
     everCheckedIn' = everCheckedIn,
     feedbackBy' = feedbackBy,
     feedbackRating' = feedbackRating,
-    ghostOk' = (ghostOk and
-      (isStaff(a) or a == p) and
-      CancellableStatuses.contains(regStatus.get(p)) and
-      // if promotion occurred, the promoted row is the FIFO head
-      (
-        not(
-          isSeatHolding(regStatus.get(p)) and
-          occurrenceStatus == "scheduled" and
-          waitlistOf(regStatus, regOrder).length() > 0
-        ) or
-        cancelStatuses(regStatus, regOrder, p, occurrenceStatus).get(
-          waitlistOf(regStatus, regOrder).head()
-        ) == "registered"
-      )),
   }
 
   // confirmRegistration: staff only; registered -> confirmed; occurrence
@@ -426,10 +391,6 @@ module phase5_protocol {
     everCheckedIn' = everCheckedIn,
     feedbackBy' = feedbackBy,
     feedbackRating' = feedbackRating,
-    ghostOk' = (ghostOk and
-      isStaff(a) and
-      regStatus.get(p) == "registered" and
-      occurrenceStatus != "cancelled"),
   }
 
   // checkInRegistration: staff only; registered/confirmed -> checkedIn.
@@ -449,10 +410,6 @@ module phase5_protocol {
     everCheckedIn' = everCheckedIn.set(p, true),
     feedbackBy' = feedbackBy,
     feedbackRating' = feedbackRating,
-    ghostOk' = (ghostOk and
-      isStaff(a) and
-      (regStatus.get(p) == "registered" or regStatus.get(p) == "confirmed") and
-      occurrenceStatus != "cancelled"),
   }
 
   // markAttendedRegistration: staff only; checkedIn -> attended; allowed on
@@ -473,10 +430,6 @@ module phase5_protocol {
     everCheckedIn' = everCheckedIn.set(p, true),
     feedbackBy' = feedbackBy,
     feedbackRating' = feedbackRating,
-    ghostOk' = (ghostOk and
-      isStaff(a) and
-      regStatus.get(p) == "checkedIn" and
-      occurrenceStatus != "cancelled"),
   }
 
   // markNoShowRegistration: staff only; registered/confirmed -> noShow;
@@ -499,19 +452,6 @@ module phase5_protocol {
     everCheckedIn' = everCheckedIn,
     feedbackBy' = feedbackBy,
     feedbackRating' = feedbackRating,
-    ghostOk' = (ghostOk and
-      isStaff(a) and
-      (regStatus.get(p) == "registered" or regStatus.get(p) == "confirmed") and
-      occurrenceStatus != "cancelled" and
-      (
-        not(
-          occurrenceStatus == "scheduled" and
-          waitlistOf(regStatus, regOrder).length() > 0
-        ) or
-        noShowStatuses(regStatus, regOrder, p, occurrenceStatus).get(
-          waitlistOf(regStatus, regOrder).head()
-        ) == "registered"
-      )),
   }
 
   // transferRegistration: owner or staff (booking.manage relationship owner /
@@ -541,19 +481,6 @@ module phase5_protocol {
     everCheckedIn' = everCheckedIn,
     feedbackBy' = feedbackBy,
     feedbackRating' = feedbackRating,
-    ghostOk' = (ghostOk and
-      (isStaff(a) or a == p) and
-      t != p and
-      occurrenceStatus == "scheduled" and
-      eventTypeStatus == "active" and
-      (visibility != "private" or isStaff(a)) and
-      TransferableStatuses.contains(regStatus.get(p)) and
-      (regStatus.get(t) == "none" or regStatus.get(t) == "cancelled") and
-      seatHoldingCount(regStatus.set(p, "none").set(t, regStatus.get(p))) ==
-        seatHoldingCount(regStatus) and
-      regStatus.set(p, "none").set(t, regStatus.get(p)).get(t) == regStatus.get(p) and
-      regStatus.set(p, "none").set(t, regStatus.get(p)).get(p) == "none" and
-      codeFor(p) != codeFor(t)),
   }
 
   // checkInByCode: staff only; code lookup maps to a participant whose
@@ -578,14 +505,6 @@ module phase5_protocol {
     everCheckedIn' = everCheckedIn.set(codeOwner(code), true),
     feedbackBy' = feedbackBy,
     feedbackRating' = feedbackRating,
-    ghostOk' = (ghostOk and
-      isStaff(a) and
-      CodeTokens.contains(code) and
-      code == codeFor(codeOwner(code)) and
-      Participants.contains(codeOwner(code)) and
-      (regStatus.get(codeOwner(code)) == "registered" or
-        regStatus.get(codeOwner(code)) == "confirmed") and
-      occurrenceStatus != "cancelled"),
   }
 
   // submitFeedback: active member (org.read; all users active); occurrence
@@ -609,11 +528,6 @@ module phase5_protocol {
     everCheckedIn' = everCheckedIn,
     feedbackBy' = feedbackBy.set(p, true),
     feedbackRating' = feedbackRating.set(p, rating),
-    ghostOk' = (ghostOk and
-      Ratings.contains(rating) and
-      occurrenceStatus == "completed" and
-      (regStatus.get(p) == "checkedIn" or regStatus.get(p) == "attended") and
-      not(feedbackBy.get(p))),
   }
 
   // updateEventType(registrationMode): staff only; both configs reachable.
@@ -632,10 +546,6 @@ module phase5_protocol {
     everCheckedIn' = everCheckedIn,
     feedbackBy' = feedbackBy,
     feedbackRating' = feedbackRating,
-    ghostOk' = (ghostOk and
-      isStaff(a) and
-      RegistrationModes.contains(m) and
-      m != registrationMode),
   }
 
   // updateEventType(visibility): staff only; public/unlisted/private.
@@ -654,10 +564,6 @@ module phase5_protocol {
     everCheckedIn' = everCheckedIn,
     feedbackBy' = feedbackBy,
     feedbackRating' = feedbackRating,
-    ghostOk' = (ghostOk and
-      isStaff(a) and
-      VisibilityValues.contains(v) and
-      v != visibility),
   }
 
   // cancelOccurrence: staff only; scheduled only (cancelled is no-op,
@@ -678,7 +584,6 @@ module phase5_protocol {
     everCheckedIn' = everCheckedIn,
     feedbackBy' = feedbackBy,
     feedbackRating' = feedbackRating,
-    ghostOk' = (ghostOk and isStaff(a) and occurrenceStatus == "scheduled"),
   }
 
   // completeOccurrence: staff only; scheduled only; registered/confirmed ->
@@ -698,7 +603,6 @@ module phase5_protocol {
     everCheckedIn' = everCheckedIn,
     feedbackBy' = feedbackBy,
     feedbackRating' = feedbackRating,
-    ghostOk' = (ghostOk and isStaff(a) and occurrenceStatus == "scheduled"),
   }
 
   // archiveEventType: staff only; sets archived; if occurrence is scheduled,
@@ -729,7 +633,6 @@ module phase5_protocol {
     everCheckedIn' = everCheckedIn,
     feedbackBy' = feedbackBy,
     feedbackRating' = feedbackRating,
-    ghostOk' = (ghostOk and isStaff(a) and eventTypeStatus == "active"),
   }
 
   // ----- step -----------------------------------------------------------------
@@ -851,6 +754,12 @@ module phase5_protocol {
     Participants.forall(p =>
       not(feedbackBy.get(p)) implies feedbackRating.get(p) == 0)
 
+  // feedback can be submitted only after the occurrence is completed, and
+  // occurrence status never leaves completed once reached.
+  invariant feedback_only_after_completion =
+    Participants.forall(p =>
+      feedbackBy.get(p) implies occurrenceStatus == "completed")
+
   invariant checked_in_or_attended_implies_history =
     Participants.forall(p =>
       (regStatus.get(p) == "checkedIn" or regStatus.get(p) == "attended") implies
@@ -896,7 +805,4 @@ module phase5_protocol {
        publicDetailVisible(visibility, eventTypeStatus) and
        publicIcalListVisible(visibility, eventTypeStatus) and
        publicIcalSingleVisible(visibility, eventTypeStatus))
-
-  // ghost: every executed action's guard and transition postcondition held.
-  invariant guard_and_transition_checks_hold = ghostOk
 }

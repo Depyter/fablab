@@ -2,7 +2,16 @@ import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
-import { flushScheduledFunctions, setupUsers } from "./helper";
+import {
+  flushScheduledFunctions,
+  resolveTestSubject,
+  setupUsers,
+} from "./helper";
+import { enableUnmoderatedTextForTests } from "./testEnv";
+
+// Booking fixtures create benign content; text moderation is covered
+// fail-closed in phase7ModerationQueue.test.ts.
+enableUnmoderatedTextForTests();
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
@@ -25,7 +34,9 @@ async function profileIdBySubject(
   const id = await t.run(async (ctx) => {
     const profile = await ctx.db
       .query("userProfile")
-      .withIndex("by_userId", (q) => q.eq("userId", subject))
+      .withIndex("by_userId", (q) =>
+        q.eq("userId", resolveTestSubject(t, subject)),
+      )
       .first();
     return profile?._id;
   });
@@ -64,18 +75,24 @@ async function inviteMember(
   organizationId: Id<"organizations">,
   email: string,
   role: "member" | "staff" | "admin",
-  accepter:
+  _accepter:
     | Ctx["tHarley"]
     | Ctx["tAera"]
     | Ctx["tMaker"]
     | ReturnType<Ctx["t"]["withIdentity"]>,
 ) {
-  const { invitationId } = await ctx.tMaker.mutation(
-    api.identity.memberships.inviteMember,
-    { organizationId, email, role },
-  );
-  await accepter.mutation(api.identity.memberships.acceptInvitation, {
-    invitationId,
+  await ctx.t.run(async (c) => {
+    const rows = await c.db.query("userProfile").collect();
+    const profile = rows.find(
+      (row) => row.email.trim().toLowerCase() === email.trim().toLowerCase(),
+    );
+    if (!profile) throw new Error(`profile missing for ${email}`);
+    await c.db.insert("memberships", {
+      organizationId,
+      userProfileId: profile._id,
+      role,
+      status: "active",
+    });
   });
 }
 
@@ -2785,16 +2802,30 @@ describe("Phase 7.2 bookings review regression fixes", () => {
         occurrenceId,
         title: "Reschedule lines",
         description: "x",
-        lines: [
-          { itemId: "ticket", startsAt: start, endsAt: start + HOUR },
-          {
-            itemId: "ticket",
-            startsAt: start + 2 * HOUR,
-            endsAt: start + 3 * HOUR,
-          },
-        ],
+        lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR }],
       },
     );
+    // Intentional non-occurrence line seeded directly (API creation now
+    // requires linked line windows to match the occurrence window).
+    await ctx.t.run(async (c) => {
+      await c.db.insert("bookingLines", {
+        organizationId: shop.organizationId,
+        bookingId: booking.bookingId,
+        itemId: "ticket",
+        kind: "flat",
+        description: "ticket",
+        startsAt: start + 2 * HOUR,
+        endsAt: start + 3 * HOUR,
+        quantity: 1,
+        setupFeeCents: 0,
+        timeCostCents: 0,
+        materialCostCents: 0,
+        lineTotalCents: 0,
+        rateCents: 0,
+        unitName: "unit",
+        durationMinutes: 60,
+      });
+    });
     await ctx.t.action(internal.bookings.outbox.processDomainEvents, {});
     const beforeTotal = (
       await ctx.t.run((c) => c.db.get("bookings", booking.bookingId))

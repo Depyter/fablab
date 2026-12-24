@@ -1,9 +1,20 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
+import { moderateTextItems } from "../convex/content/moderation";
 import { normalizeModerationTexts } from "../convex/content/moderationQueue";
 import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
 import { setupUsers } from "./helper";
+
+const openaiMock = vi.hoisted(() => ({
+  create: vi.fn(),
+}));
+
+vi.mock("openai", () => ({
+  default: class MockOpenAI {
+    moderations = { create: openaiMock.create };
+  },
+}));
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
@@ -231,6 +242,7 @@ describe("Phase 7 queued server-side text moderation", () => {
   // (and accidentally calling the real provider in tests).
   beforeEach(() => {
     vi.useFakeTimers();
+    openaiMock.create.mockReset();
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -2344,6 +2356,478 @@ describe("Phase 7 queued server-side text moderation", () => {
         { organizationId, materialId: failedMaterialId },
       );
       expect(staffFailed).toMatchObject({ moderationStatus: "failed" });
+    });
+  });
+
+  test("worker honors ALLOW_UNMODERATED_TEXT after enqueue without a provider call", async () => {
+    await withEnv(
+      {
+        OPENAI_API_KEY: undefined,
+        ALLOW_UNMODERATED_FILES: undefined,
+        ALLOW_UNMODERATED_TEXT: undefined,
+      },
+      async () => {
+        const ctx = await setupUsers();
+        const organizationId = await setupOrg(ctx, "Bypass Worker Lab");
+        const eventTypeId = await createEventType(ctx, organizationId, {
+          name: "Queued Then Bypassed",
+          slug: "queued-then-bypassed",
+        });
+        const tasks = await moderationTasksFor(ctx.t, "eventType", eventTypeId);
+        const task = requireRow(tasks[0], "queued task");
+        expect(task.status).toBe("pending");
+        await ctx.t.run((c) =>
+          c.db.patch("moderationTasks", task._id, {
+            nextAttemptAt: Date.now() - 1000,
+          }),
+        );
+
+        const previous = process.env.ALLOW_UNMODERATED_TEXT;
+        process.env.ALLOW_UNMODERATED_TEXT = "true";
+        let result: unknown;
+        try {
+          result = await ctx.t.action(
+            internal.content.moderationQueue.processModerationTask,
+            { taskId: task._id },
+          );
+        } finally {
+          restoreEnv("ALLOW_UNMODERATED_TEXT", previous);
+        }
+        expect(result).toMatchObject({
+          processed: true,
+          status: "clean",
+          flagged: false,
+          applied: true,
+        });
+        expect(openaiMock.create).not.toHaveBeenCalled();
+        const taskAfter = await ctx.t.query(
+          internal.content.moderationQueue.getModerationTask,
+          { taskId: task._id },
+        );
+        expect(taskAfter).toMatchObject({
+          status: "clean",
+          texts: [],
+          attempts: 0,
+        });
+        expect(taskAfter?.leaseUntil).toBeUndefined();
+        const doc = await ctx.t.run((c) => c.db.get("eventTypes", eventTypeId));
+        expect(doc).toMatchObject({ moderationStatus: "clean" });
+        const audits = await auditActions(ctx.t, organizationId);
+        expect(
+          audits.find(
+            (row) =>
+              row.action === "moderation.bypassed" &&
+              row.targetId === eventTypeId,
+          ),
+        ).toBeDefined();
+      },
+    );
+  });
+
+  test("retry applies bypass clean/clear without provider; mocked provider flag still flags worker", async () => {
+    await withEnv(QUEUE_ENV, async () => {
+      const ctx = await setupUsers();
+      const organizationId = await setupOrg(ctx, "Retry Bypass Lab");
+      const { resourceId } = await ctx.tMaker.mutation(
+        api.catalog.resources.createResource,
+        {
+          organizationId,
+          name: "Bypassed Retry",
+          category: "machine",
+          type: "laser",
+          description: "retry bypass",
+          quantityTotal: 1,
+        },
+      );
+      const tasks = await moderationTasksFor(
+        ctx.t,
+        "catalogResource",
+        resourceId,
+      );
+      const task = requireRow(tasks[0], "failed task");
+      await recordFailure(ctx, task._id, "e1");
+      await recordFailure(ctx, task._id, "e2");
+      await recordFailure(ctx, task._id, "e3");
+
+      const previous = process.env.ALLOW_UNMODERATED_TEXT;
+      process.env.ALLOW_UNMODERATED_TEXT = "true";
+      let retried: unknown;
+      try {
+        retried = await ctx.tMaker.mutation(
+          api.content.moderationQueue.retryTargetModeration,
+          {
+            organizationId,
+            targetType: "catalogResource",
+            targetId: resourceId,
+          },
+        );
+      } finally {
+        restoreEnv("ALLOW_UNMODERATED_TEXT", previous);
+      }
+      expect(retried).toEqual({ taskId: null, bypassed: true });
+      expect(openaiMock.create).not.toHaveBeenCalled();
+      const target = await ctx.t.run((c) =>
+        c.db.get("catalogResources", resourceId),
+      );
+      expect(target).toMatchObject({ moderationStatus: "clean" });
+      expect(target?.moderationTaskId).toBeUndefined();
+      expect(target?.moderationCategory).toBeUndefined();
+      const tasksAfter = await moderationTasksFor(
+        ctx.t,
+        "catalogResource",
+        resourceId,
+      );
+      expect(tasksAfter.filter((t) => t.status === "pending")).toEqual([]);
+      expect(tasksAfter.find((t) => t._id === task._id)?.status).toBe(
+        "superseded",
+      );
+      const audits = await auditActions(ctx.t, organizationId);
+      expect(
+        audits.find(
+          (row) =>
+            row.action === "moderation.retried" &&
+            row.targetId === resourceId &&
+            row.details?.includes("ALLOW_UNMODERATED_TEXT"),
+        ),
+      ).toBeDefined();
+    });
+
+    await withEnv(QUEUE_ENV, async () => {
+      const ctx = await setupUsers();
+      const organizationId = await setupOrg(ctx, "Provider Flag Lab");
+      const { resourceId } = await ctx.tMaker.mutation(
+        api.catalog.resources.createResource,
+        {
+          organizationId,
+          name: "Provider Flagged",
+          category: "machine",
+          type: "laser",
+          description: "flag me",
+          quantityTotal: 1,
+        },
+      );
+      const tasks = await moderationTasksFor(
+        ctx.t,
+        "catalogResource",
+        resourceId,
+      );
+      const task = requireRow(tasks[0], "provider task");
+      await ctx.t.run((c) =>
+        c.db.patch("moderationTasks", task._id, {
+          nextAttemptAt: Date.now() - 1000,
+        }),
+      );
+      openaiMock.create.mockResolvedValue({
+        results: task.texts.map((_, index) => ({
+          flagged: index === 0,
+          categories: index === 0 ? { hate: true } : {},
+        })),
+      });
+      const result = await ctx.t.action(
+        internal.content.moderationQueue.processModerationTask,
+        { taskId: task._id },
+      );
+      expect(result).toMatchObject({
+        processed: true,
+        status: "flagged",
+        flagged: true,
+        applied: true,
+      });
+      expect(openaiMock.create).toHaveBeenCalledTimes(1);
+      const target = await ctx.t.run((c) =>
+        c.db.get("catalogResources", resourceId),
+      );
+      expect(target).toMatchObject({
+        moderationStatus: "flagged",
+        moderationCategory: "hateful content",
+      });
+      const audits = await auditActions(ctx.t, organizationId);
+      expect(
+        audits.find(
+          (row) =>
+            row.action === "moderation.flagged" && row.targetId === resourceId,
+        )?.details,
+      ).toBe("categories=hateful content");
+    });
+  });
+
+  test("provider cardinality and malformed results fail closed in moderateTextItems, preflight and worker", async () => {
+    await withEnv(QUEUE_ENV, async () => {
+      openaiMock.create.mockResolvedValueOnce({ results: [] });
+      await expect(moderateTextItems(["alpha", "beta"])).rejects.toThrow(
+        /incomplete/,
+      );
+      openaiMock.create.mockResolvedValueOnce({
+        results: [{ flagged: false, categories: {} }],
+      });
+      await expect(moderateTextItems(["alpha", "beta"])).rejects.toThrow(
+        /incomplete/,
+      );
+      openaiMock.create.mockResolvedValueOnce({
+        results: [
+          { flagged: false, categories: {} },
+          { flagged: "yes", categories: {} },
+        ],
+      });
+      await expect(moderateTextItems(["alpha", "beta"])).rejects.toThrow(
+        /malformed/,
+      );
+      openaiMock.create.mockResolvedValueOnce(undefined);
+      await expect(moderateTextItems(["alpha"])).rejects.toThrow(
+        /incomplete|non-array/,
+      );
+
+      const ctx = await setupUsers();
+      const organizationId = await setupOrg(ctx, "Cardinality Lab");
+      for (const response of [
+        { results: [] },
+        { results: [{ flagged: false, categories: {} }] },
+        {
+          results: [
+            { flagged: false, categories: {} },
+            { flagged: "no", categories: {} },
+          ],
+        },
+      ]) {
+        openaiMock.create.mockResolvedValueOnce(response);
+        await expect(
+          ctx.tHarley.action(api.content.moderation.validateTextContent, {
+            organizationId,
+            texts: ["hello", "world"],
+          }),
+        ).rejects.toThrow(/Text moderation is unavailable/);
+      }
+
+      const { resourceId } = await ctx.tMaker.mutation(
+        api.catalog.resources.createResource,
+        {
+          organizationId,
+          name: "Partial Worker",
+          category: "machine",
+          type: "laser",
+          description: "x",
+          quantityTotal: 1,
+        },
+      );
+      const tasks = await moderationTasksFor(
+        ctx.t,
+        "catalogResource",
+        resourceId,
+      );
+      const task = requireRow(tasks[0], "cardinality task");
+      await ctx.t.run((c) =>
+        c.db.patch("moderationTasks", task._id, {
+          nextAttemptAt: Date.now() - 1000,
+        }),
+      );
+      openaiMock.create.mockResolvedValueOnce({
+        results: [{ flagged: false, categories: {} }],
+      });
+      const result = await ctx.t.action(
+        internal.content.moderationQueue.processModerationTask,
+        { taskId: task._id },
+      );
+      expect(result).toMatchObject({ processed: false, status: "pending" });
+      const taskAfter = await ctx.t.query(
+        internal.content.moderationQueue.getModerationTask,
+        { taskId: task._id },
+      );
+      expect(taskAfter).toMatchObject({ status: "pending", attempts: 1 });
+      expect(taskAfter?.lastError).toMatch(/incomplete/);
+      const target = await ctx.t.run((c) =>
+        c.db.get("catalogResources", resourceId),
+      );
+      expect(target?.moderationStatus).toBe("pending");
+    });
+  });
+
+  test("purge clears dangling target moderationTaskId and retry creates a fresh task after retention", async () => {
+    await withEnv(QUEUE_ENV, async () => {
+      const ctx = await setupUsers();
+      const organizationId = await setupOrg(ctx, "Purge Retry Lab");
+      const { resourceId } = await ctx.tMaker.mutation(
+        api.catalog.resources.createResource,
+        {
+          organizationId,
+          name: "Purge Retry Resource",
+          category: "machine",
+          type: "laser",
+          description: "desc",
+          quantityTotal: 1,
+        },
+      );
+      const tasks = await moderationTasksFor(
+        ctx.t,
+        "catalogResource",
+        resourceId,
+      );
+      const task = requireRow(tasks[0], "initial task");
+      await recordFailure(ctx, task._id, "boom 1");
+      await recordFailure(ctx, task._id, "boom 2");
+      await recordFailure(ctx, task._id, "boom 3");
+      const failedTarget = await ctx.t.run((c) =>
+        c.db.get("catalogResources", resourceId),
+      );
+      expect(failedTarget).toMatchObject({
+        moderationStatus: "failed",
+        moderationTaskId: task._id,
+      });
+
+      vi.advanceTimersByTime(5);
+      const purged = await ctx.t.mutation(
+        internal.content.moderationQueue.purgeModerationTasks,
+        { maxAgeMs: 0, limit: 100 },
+      );
+      expect(purged).toEqual({ deleted: 1 });
+      const afterPurge = await ctx.t.run((c) =>
+        c.db.get("catalogResources", resourceId),
+      );
+      expect(afterPurge).toMatchObject({ moderationStatus: "failed" });
+      expect(afterPurge?.moderationTaskId).toBeUndefined();
+
+      const retried = await ctx.tMaker.mutation(
+        api.content.moderationQueue.retryTargetModeration,
+        {
+          organizationId,
+          targetType: "catalogResource",
+          targetId: resourceId,
+        },
+      );
+      expect(retried.taskId).toBeTruthy();
+      expect(retried.taskId).not.toBe(task._id);
+      if (!retried.taskId) throw new Error("fresh task id missing");
+      const freshTaskId = retried.taskId as Id<"moderationTasks">;
+      const freshTask = await ctx.t.query(
+        internal.content.moderationQueue.getModerationTask,
+        { taskId: freshTaskId },
+      );
+      expect(freshTask).toMatchObject({
+        status: "pending",
+        attempts: 0,
+        texts: ["Purge Retry Resource", "desc", "machine", "laser"],
+      });
+      expect(freshTask?.leaseUntil).toBeUndefined();
+      const tasksAfter = await moderationTasksFor(
+        ctx.t,
+        "catalogResource",
+        resourceId,
+      );
+      expect(tasksAfter).toHaveLength(1);
+      expect(tasksAfter[0]?._id).toBe(freshTaskId);
+      const pendingTarget = await ctx.t.run((c) =>
+        c.db.get("catalogResources", resourceId),
+      );
+      expect(pendingTarget).toMatchObject({
+        moderationStatus: "pending",
+        moderationTaskId: freshTaskId,
+      });
+      const audits = await auditActions(ctx.t, organizationId);
+      expect(
+        audits.find(
+          (row) =>
+            row.action === "moderation.retried" && row.targetId === resourceId,
+        ),
+      ).toBeDefined();
+
+      await applyClean(ctx, freshTaskId);
+      const cleanTarget = await ctx.t.run((c) =>
+        c.db.get("catalogResources", resourceId),
+      );
+      expect(cleanTarget?.moderationStatus).toBe("clean");
+    });
+  });
+
+  test("retryTargetModeration rejects active leases, accepts expired leases, and enforces its rate-limit bucket", async () => {
+    await withEnv(QUEUE_ENV, async () => {
+      const ctx = await setupUsers();
+      const organizationId = await setupOrg(ctx, "Lease Retry Lab");
+      const { resourceId } = await ctx.tMaker.mutation(
+        api.catalog.resources.createResource,
+        {
+          organizationId,
+          name: "Lease Retry Resource",
+          category: "machine",
+          type: "laser",
+          description: "lease",
+          quantityTotal: 1,
+        },
+      );
+      const tasks = await moderationTasksFor(
+        ctx.t,
+        "catalogResource",
+        resourceId,
+      );
+      const task = requireRow(tasks[0], "lease task");
+      await claimTask(ctx, task._id);
+
+      await expect(
+        ctx.tMaker.mutation(api.content.moderationQueue.retryTargetModeration, {
+          organizationId,
+          targetType: "catalogResource",
+          targetId: resourceId,
+        }),
+      ).rejects.toThrow(/leased/i);
+
+      await ctx.t.run((c) =>
+        c.db.patch("moderationTasks", task._id, {
+          leaseUntil: Date.now() - 1,
+        }),
+      );
+      const retried = await ctx.tMaker.mutation(
+        api.content.moderationQueue.retryTargetModeration,
+        {
+          organizationId,
+          targetType: "catalogResource",
+          targetId: resourceId,
+        },
+      );
+      expect(retried).toEqual({ taskId: task._id });
+      const revived = await ctx.t.query(
+        internal.content.moderationQueue.getModerationTask,
+        { taskId: task._id },
+      );
+      expect(revived).toMatchObject({ status: "pending", attempts: 0 });
+      expect(revived?.leaseUntil).toBeUndefined();
+    });
+
+    await withEnv(QUEUE_ENV, async () => {
+      const ctx = await setupUsers();
+      const organizationId = await setupOrg(ctx, "Retry Rate Limit Lab");
+      const { resourceId } = await ctx.tMaker.mutation(
+        api.catalog.resources.createResource,
+        {
+          organizationId,
+          name: "Rate Limited Retry",
+          category: "machine",
+          type: "laser",
+          description: "limit",
+          quantityTotal: 1,
+        },
+      );
+      const tasks = await moderationTasksFor(
+        ctx.t,
+        "catalogResource",
+        resourceId,
+      );
+      const task = requireRow(tasks[0], "rate task");
+      for (let i = 0; i < 5; i++) {
+        const result = await ctx.tMaker.mutation(
+          api.content.moderationQueue.retryTargetModeration,
+          {
+            organizationId,
+            targetType: "catalogResource",
+            targetId: resourceId,
+          },
+        );
+        expect(result).toEqual({ taskId: task._id });
+      }
+      await expect(
+        ctx.tMaker.mutation(api.content.moderationQueue.retryTargetModeration, {
+          organizationId,
+          targetType: "catalogResource",
+          targetId: resourceId,
+        }),
+      ).rejects.toThrow(/RateLimited|rate limit/i);
     });
   });
 });

@@ -1,38 +1,7 @@
-// Phase 7 protocol -- legacy backfill/reconcile/cutover + occurrence
-// reschedule/cancel outbox (Quint spec, small finite instance)
+// Phase 7 protocol -- occurrence reschedule/cancel outbox (Quint spec, small
+// finite instance)
 // =========================================================================
-// Sources modeled (branch rebuild/backend-v2; line references are historical
-// to the temporary cutover tooling, which was executed on dev and then removed
-// together with the 13 legacy tables in Phase 7.4):
-//   convex/migrations/phase7.ts (temporary, removed after migration)
-//     * backfillIdentityAndFiles (708): every distinct legacy storage id ->
-//       one fileRecords row (pending/clean, or flagged/flagged when ANY legacy
-//       row for that storage is flagged); map "files" -> fileRecords. Files
-//       are never deleted from legacy tables; profile/receipt/etc claims are
-//       abstracted into per-domain work.
-//     * backfillCatalog (1090): resources -> catalogResources; materials ->
-//       catalogMaterials (currentStockMilli) + one "initial"/"opening" stock
-//       movement with deltaMilli = legacyStockMilli; legacy rows retained.
-//     * backfillEvents (1530): service -> priceBook + priceItems + eventType;
-//       workshopSession -> eventSeries + occurrence; map idempotency via
-//       lookupMappedWrite/putMap (274-360, 1608-2136).
-//     * backfillBookings (2752): project -> booking (status mapped, totalCents
-//       = invoice or line sum), linked receipt -> recorded payment of total;
-//       paid/claimed without receipt synthesize recorded payment (3396-3459);
-//       project 0 paid 100/receipt 100, project 1 unpaid invoice 60.
-//     * backfillChats (3758): thread/room -> conversation + thread, message ->
-//       commsMessages; claims/diagnostics abstracted.
-//     * reconcilePhase7 (4634): ok = unexplained.length === 0 (7740);
-//       duplicate map entries keyed only by (legacyTable, legacyId)
-//       (4654-4668, 7727-7731); flagged file status mismatch / missing map /
-//       missing opening movement / money mismatch are unexplained; unreferenced
-//       legacy files kept pending/reported are "explained" (4945-4953).
-//     * preflightReport (7875), resetMigrationMap (8591), finalizeBackfill
-//       (8602), runBackfill (8644): orchestration + audit, no freeze/lock;
-//       note: NO legacy-delete mutation or cutover gate exists in the codebase.
-//   convex/filesGateway/claims.ts: flags/pending claims fail closed (74-114);
-//       resolve hides flagged records (152-159). Modeled as flagged records
-//       staying non-servable/reported, never silently dropped.
+// Active scope (current code only):
 //   convex/events/occurrences.ts
 //     * updateOccurrence (408-575): only scheduled occurrences; reschedule of
 //       an occurrence with linked active bookings using time-priced items is
@@ -70,36 +39,19 @@
 //   convex/bookings/bookings.ts: createBooking pins occurrence window on
 //       linked lines (289-330 etc.); updateBookingStatus / transitionBookingStatus
 //       delegate to lifecycle.
-//   convex/schema.ts: phase7MigrationMap (1060-1065); rebuilt tables records
-//       used above (bookings 612-655, bookingLines 660-683, payments 692-713,
-//       occurrences 440-456, eventTypes 359-405, catalog 532-579, files 582+).
+//   convex/schema.ts: rebuilt tables used above (bookings 612-655,
+//       bookingLines 660-683, payments 692-713, occurrences 440-456,
+//       eventTypes 359-405, catalog 532-579, files 582+).
 //
-// Finite instance (Part A -- cutover):
-//   * 10 legacy entity slots: 2 files (clean, flagged), 1 resource, 1 material
-//     (opening stock 5000 milli), 1 service, 1 session, 2 projects (paid invoice
-//     100 + receipt 100; unpaid invoice 60), 1 thread, 1 message. Legacy totals
-//     are constants (invoice 160 cents, receipts 100 cents, stock 5000 milli).
-//     New tables are abstracted as rowCounts per rebuilt table + tableSums
-//     (booking total, recorded receipts, catalog stock, stock ledger) +
-//     migrationMap legacySlot -> newId (0 = unmapped; injective; expected new
-//     id = slot+1). Migrating writes new rows/map, never deletes legacy rows.
-//   * Actions: runDomain(domain) for files|catalog|events|bookings|chats|all
-//     (idempotent: a slot already mapped contributes no row/count/sum),
-//     migrateFiles/migrateCatalog/migrateEvents/migrateBookings/migrateChats
-//     aliases, runAll (all domains in one step), reconcile (recomputes
-//     reconciledOk from allMapped + map correctness/injectivity + row counts +
-//     money/stock conservation + flagged status reporting + no mismatch),
-//     introduceMismatch (persistent unexplained dangling-report fault flag;
-//     invalidates prior reconcile), setFreeze, beginWrite,
-//     drainPendingWrites, cutoverDeleteLegacy (requires reconciledOk, frozen,
-//     pendingWrites=0, all legacy mapped, no mismatch; marks legacyRetired).
-//   * Code-faithful reconciliation semantics: flagged files are mapped as
-//     flagged records and reported (so explained, not dropped); a persistent
-//     unexplained mismatch makes reconcile fail and blocks cutover. Cutover
-//     deletion itself has no implementation in convex/migrations/phase7.ts and
-//     is modeled as the required guarded protocol step.
+// Removed legacy scope (archived, not model-checked here):
+//   An earlier Part A modeled the temporary Phase 7 legacy backfill /
+//   reconcile / cutover module (convex/migrations/phase7.ts + phase7MigrationMap).
+//   That migration code and table were executed once on dev and then deleted
+//   in Phase 7.4; keeping a model of deleted code as active verification
+//   evidence was misleading, so Part A was removed from this spec. Historical
+//   cutover evidence lives in docs/rebuild-progress.md.
 //
-// Finite instance (Part B -- occurrence reschedule/cancel):
+// Finite instance (occurrence reschedule/cancel):
 //   * ONE event occurrence with two finite windows W0=(10,20), W1=(30,40)
 //     (ticks abstract epoch-ms; duration positive), status scheduled/cancelled.
 //     ONE linked event booking (status pending/approved/completed/cancelled/
@@ -111,9 +63,9 @@
 //     reschedule notifications=2 [booking participant + direct registrant],
 //     cancel notification=1 [direct registrant]), archivalDeadline bit for
 //     cancelled booking.
-//   * Pricing is fixed FLAT (so reschedule is allowed for the linked booking;
-//     the code's time-item reschedule rejection at occurrences.ts:483-521 is
-//     omitted as a simplification, noted in report).
+//   * Pricing is fixed FLAT (so reschedule is allowed for the linked booking).
+//     The code's time-priced reschedule rejection (occurrences.ts:483-521) is
+//     intentionally omitted here (simplification, noted below).
 //   * Actions: updateOccurrence(window) only while scheduled and outbox idle
 //     (guards enforce changed window; emits queued reschedule event);
 //     processReschedule (updates linked non-cancelled booking line window to
@@ -135,31 +87,18 @@
 //  1. Authz/policy/audit/timestamps/scheduled-function backoff, rate limits,
 //     org/membership resolution, template/strings, file storage calls and
 //     blob moderation lifecycle are omitted; actors/staff are implicit.
-//  2. Part A collapses multi-row details: price items/joins/claims/booking
-//     lines/booking materials/read states/comms members are not individual
-//     tables; each domain migration is atomic (as each backfill mutation loops
-//     its rows in one transaction). Row counters for main tables are exact
-//     expected counts per mapped slot, which exposes duplicate-row non-
-//     idempotency mutants. A single persistent `mismatch` flag represents any
-//     unexplained reconcile discrepancy (e.g., dangling legacy ref) without
-//     corrupting conserved money/stock; explainable reports stay mapped and
-//     reported (flagged file kept as flagged/reported).
-//  3. Part A `putMap` overwrite/dedup of duplicate map rows is abstracted by a
-//     single map value per legacy slot; map injectivity and expected target id
-//     are checked. `freeze`/`pendingWrites`/`cutoverDeleteLegacy` abstract the
-//     operator cutover runbook (write freeze, drain, guarded schema/table drop);
-//     the temporary migration module intentionally had no destructive delete
-//     mutation and the executed cutover deleted legacy tables after reconcile.
-//  4. Part B serializes at most one outbox event per occurrence (no second
-//     update/cancel while pending; at most one reschedule per run; reschedule
-//     only from idle, cancel from idle or after reschedule processed). Real
-//     code can queue multiple events, but processDomainEvents applies them
-//     per event id; the replayed-processed-event path is modeled directly.
-//     Time-priced reschedule rejection, resource-capacity validation, waitlist
-//     promotion, seat counts beyond the one direct registrant, suspend/refund/
-//     void/claim flows, payment intents (Phase 6), and outbox failure/retry/
-//     dead-letter are omitted.
-//  5. Review-found race (fixed in Phase 7 fix round): payments recorded after
+//  2. Time-priced reschedule rejection (occurrences.ts:483-521) is omitted:
+//     all modeled reschedules use flat pricing; resource-capacity validation,
+//     waitlist promotion, seat counts beyond the one direct registrant,
+//     suspend/refund/void/claim flows, payment intents (Phase 6), and outbox
+//     failure/retry/dead-letter are omitted.
+//  3. Outbox serialization: at most one outbox event per occurrence (no
+//     second update/cancel while pending; at most one reschedule per run;
+//     reschedule only from idle, cancel from idle or after reschedule
+//     processed). Real code can queue multiple events, but
+//     processDomainEvents applies them per event id; the replayed-processed-
+//     event path is modeled directly.
+//  4. Review-found race (fixed in Phase 7 fix round): payments recorded after
 //     cancelOccurrence but before the outbox cancel event were previously
 //     accepted and could auto-pay an approved booking on a cancelled
 //     occurrence. Post-fix code (recordPaymentRecord/confirmPayment/
@@ -169,241 +108,11 @@
 //     removing that guard in a /tmp mutant falsifies
 //     cancelled_occurrence_never_has_recorded_payment /
 //     no_paid_or_recorded_payment_active_booking_when_occurrence_cancelled.
-//  6. Phase 7 review hardening reflected in code: reconcilePhase7 now detects
-//     duplicate target newId collisions as well as duplicate legacy keys;
-//     legacy tables were dropped only after the guarded operator cutover
-//     (backup -> preflight -> idempotent backfill -> reconcile -> second-run
-//     idempotency check -> schema drop), which is modeled by
-//     freeze/pendingWrites/cutoverDeleteLegacy rather than executable
-//     migration code.
-//  7. Every action assigns every state variable (Quint 0.35 uniform updates).
+//  5. Every action assigns every state variable (Quint 0.35 uniform updates).
 
 module phase7_protocol {
   // ======================================================================
-  // Part A -- legacy backfill / reconcile / cutover
-  // ======================================================================
-  pure val FileCleanSlot = 0
-  pure val FileFlaggedSlot = 1
-  pure val ResourceSlot = 2
-  pure val MaterialSlot = 3
-  pure val ServiceSlot = 4
-  pure val SessionSlot = 5
-  pure val ProjectPaidSlot = 6
-  pure val ProjectUnpaidSlot = 7
-  pure val ThreadSlot = 8
-  pure val MessageSlot = 9
-
-  pure val LegacySlots = Set(0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
-  pure val FileSlots = Set(0, 1)
-  pure val ResourceSlots = Set(2)
-  pure val MaterialSlots = Set(3)
-  pure val ServiceSlots = Set(4)
-  pure val SessionSlots = Set(5)
-  pure val ProjectSlots = Set(6, 7)
-  pure val ThreadSlots = Set(8)
-  pure val MessageSlots = Set(9)
-
-  pure val DomainNames = Set("files", "catalog", "events", "bookings", "chats", "all")
-  pure val Bools = Set(true, false)
-
-  pure val PaidInvoiceCents = 100
-  pure val UnpaidInvoiceCents = 60
-  pure val LegacyInvoiceTotalCents = 160
-  pure val LegacyReceiptTotalCents = 100
-  pure val LegacyStockMilli = 5000
-
-  pure val RowKeys = Set(
-    "fileRecords", "catalogResources", "catalogMaterials", "stockMovements",
-    "priceBooks", "priceItems", "eventTypes", "eventSeries", "occurrences",
-    "bookings", "payments", "commsConversations", "commsThreads", "commsMessages",
-  )
-  pure val SumKeys = Set(
-    "bookingTotalCents", "recordedPaymentCents", "catalogStockMilli", "stockLedgerMilli",
-  )
-
-  // ----- Part A pure helpers --------------------------------------------
-  pure def slotDomain(s: int): str =
-    if (s <= 1) "files"
-    else if (s <= 3) "catalog"
-    else if (s <= 5) "events"
-    else if (s <= 7) "bookings"
-    else "chats"
-
-  pure def includesDomain(d: str, dom: str): bool =
-    d == dom or d == "all"
-
-  pure def mapped(m: int -> int, s: int): bool = m.get(s) != 0
-
-  pure def allMapped(m: int -> int): bool =
-    LegacySlots.forall(s => mapped(m, s))
-
-  pure def mappedCount(m: int -> int, slots: Set[int]): int =
-    slots.fold(0, (acc, s) => if (mapped(m, s)) acc + 1 else acc)
-
-  pure def countNew(m: int -> int, slots: Set[int]): int =
-    slots.fold(0, (acc, s) => if (m.get(s) == 0) acc + 1 else acc)
-
-  pure def mapCorrect(m: int -> int): bool =
-    LegacySlots.forall(s => m.get(s) == 0 or m.get(s) == s + 1)
-
-  pure def mapInjective(m: int -> int): bool =
-    LegacySlots.forall(i =>
-      LegacySlots.forall(j =>
-        if (i != j and m.get(i) != 0 and m.get(j) != 0)
-          m.get(i) != m.get(j)
-        else true))
-
-  pure def mapAfterDomain(d: str, m: int -> int): int -> int =
-    LegacySlots.fold(m, (acc, s) =>
-      if (includesDomain(d, slotDomain(s)) and m.get(s) == 0)
-        acc.set(s, s + 1)
-      else acc)
-
-  pure def bump(rc: str -> int, key: str, delta: int): str -> int =
-    rc.set(key, rc.get(key) + delta)
-
-  pure def rowsAfterFiles(m: int -> int, rc: str -> int): str -> int =
-    bump(rc, "fileRecords", countNew(m, FileSlots))
-
-  pure def rowsAfterCatalog(m: int -> int, rc: str -> int): str -> int =
-    bump(
-      bump(
-        bump(rc, "catalogResources", countNew(m, ResourceSlots)),
-        "catalogMaterials", countNew(m, MaterialSlots)),
-      "stockMovements", countNew(m, MaterialSlots))
-
-  pure def rowsAfterEvents(m: int -> int, rc: str -> int): str -> int =
-    bump(
-      bump(
-        bump(
-          bump(
-            bump(rc, "priceBooks", countNew(m, ServiceSlots)),
-            "priceItems", countNew(m, ServiceSlots)),
-          "eventTypes", countNew(m, ServiceSlots)),
-        "eventSeries", countNew(m, SessionSlots)),
-      "occurrences", countNew(m, SessionSlots))
-
-  pure def rowsAfterBookings(m: int -> int, rc: str -> int): str -> int =
-    bump(
-      bump(rc, "bookings", countNew(m, ProjectSlots)),
-      "payments", if (m.get(ProjectPaidSlot) == 0) 1 else 0)
-
-  pure def rowsAfterChats(m: int -> int, rc: str -> int): str -> int =
-    bump(
-      bump(
-        bump(rc, "commsConversations", countNew(m, ThreadSlots)),
-        "commsThreads", countNew(m, ThreadSlots)),
-      "commsMessages", countNew(m, MessageSlots))
-
-  pure def rowsAfterAll(m: int -> int, rc: str -> int): str -> int =
-    rowsAfterFiles(m,
-      rowsAfterCatalog(m,
-        rowsAfterEvents(m,
-          rowsAfterBookings(m,
-            rowsAfterChats(m, rc)))))
-
-  pure def rowsAfterDomain(d: str, m: int -> int, rc: str -> int): str -> int =
-    if (d == "files") rowsAfterFiles(m, rc)
-    else if (d == "catalog") rowsAfterCatalog(m, rc)
-    else if (d == "events") rowsAfterEvents(m, rc)
-    else if (d == "bookings") rowsAfterBookings(m, rc)
-    else if (d == "chats") rowsAfterChats(m, rc)
-    else rowsAfterAll(m, rc)
-
-  pure def unmappedInvoiceAdd(m: int -> int): int =
-    (if (m.get(ProjectPaidSlot) == 0) PaidInvoiceCents else 0) +
-    (if (m.get(ProjectUnpaidSlot) == 0) UnpaidInvoiceCents else 0)
-
-  pure def unmappedReceiptAdd(m: int -> int): int =
-    if (m.get(ProjectPaidSlot) == 0) LegacyReceiptTotalCents else 0
-
-  pure def sumsAfterCatalog(m: int -> int, ts: str -> int): str -> int =
-    if (m.get(MaterialSlot) == 0)
-      bump(
-        bump(ts, "catalogStockMilli", LegacyStockMilli),
-        "stockLedgerMilli", LegacyStockMilli)
-    else ts
-
-  pure def sumsAfterBookings(m: int -> int, ts: str -> int): str -> int =
-    bump(
-      bump(ts, "bookingTotalCents", unmappedInvoiceAdd(m)),
-      "recordedPaymentCents", unmappedReceiptAdd(m))
-
-  pure def sumsAfterDomain(d: str, m: int -> int, ts: str -> int): str -> int =
-    if (d == "catalog") sumsAfterCatalog(m, ts)
-    else if (d == "bookings") sumsAfterBookings(m, ts)
-    else if (d == "all") sumsAfterCatalog(m, sumsAfterBookings(m, ts))
-    else ts
-
-  pure def fileStatusAfterDomain(d: str, m: int -> int, fs: int -> str): int -> str =
-    if (includesDomain(d, "files"))
-      (if (m.get(FileCleanSlot) == 0) fs.set(FileCleanSlot, "pending") else fs)
-        .set(FileFlaggedSlot,
-          if (m.get(FileFlaggedSlot) == 0) "flagged" else fs.get(FileFlaggedSlot))
-    else fs
-
-  pure def fileStatusesMatch(m: int -> int, fs: int -> str): bool =
-    ((m.get(FileCleanSlot) == 0 and fs.get(FileCleanSlot) == "none") or
-      (m.get(FileCleanSlot) != 0 and fs.get(FileCleanSlot) == "pending")) and
-    ((m.get(FileFlaggedSlot) == 0 and fs.get(FileFlaggedSlot) == "none") or
-      (m.get(FileFlaggedSlot) != 0 and fs.get(FileFlaggedSlot) == "flagged"))
-
-  pure def expectedBookingTotal(m: int -> int): int =
-    (if (m.get(ProjectPaidSlot) != 0) PaidInvoiceCents else 0) +
-    (if (m.get(ProjectUnpaidSlot) != 0) UnpaidInvoiceCents else 0)
-
-  pure def unmigratedInvoiceCents(m: int -> int): int =
-    LegacyInvoiceTotalCents - expectedBookingTotal(m)
-
-  pure def expectedRecordedPayment(m: int -> int): int =
-    if (m.get(ProjectPaidSlot) != 0) LegacyReceiptTotalCents else 0
-
-  pure def unmigratedReceiptCents(m: int -> int): int =
-    LegacyReceiptTotalCents - expectedRecordedPayment(m)
-
-  pure def expectedStockMilli(m: int -> int): int =
-    if (m.get(MaterialSlot) != 0) LegacyStockMilli else 0
-
-  pure def moneyStockConserved(m: int -> int, ts: str -> int): bool =
-    ts.get("bookingTotalCents") == expectedBookingTotal(m) and
-    ts.get("bookingTotalCents") + unmigratedInvoiceCents(m) == LegacyInvoiceTotalCents and
-    ts.get("recordedPaymentCents") == expectedRecordedPayment(m) and
-    ts.get("recordedPaymentCents") + unmigratedReceiptCents(m) == LegacyReceiptTotalCents and
-    ts.get("catalogStockMilli") == expectedStockMilli(m) and
-    ts.get("stockLedgerMilli") == expectedStockMilli(m) and
-    ts.get("catalogStockMilli") +
-      (if (m.get(MaterialSlot) == 0) LegacyStockMilli else 0) == LegacyStockMilli
-
-  pure def rowCountsMatch(m: int -> int, rc: str -> int): bool =
-    rc.get("fileRecords") == mappedCount(m, FileSlots) and
-    rc.get("catalogResources") == mappedCount(m, ResourceSlots) and
-    rc.get("catalogMaterials") == mappedCount(m, MaterialSlots) and
-    rc.get("stockMovements") == mappedCount(m, MaterialSlots) and
-    rc.get("priceBooks") == mappedCount(m, ServiceSlots) and
-    rc.get("priceItems") == mappedCount(m, ServiceSlots) and
-    rc.get("eventTypes") == mappedCount(m, ServiceSlots) and
-    rc.get("eventSeries") == mappedCount(m, SessionSlots) and
-    rc.get("occurrences") == mappedCount(m, SessionSlots) and
-    rc.get("bookings") == mappedCount(m, ProjectSlots) and
-    rc.get("payments") == (if (m.get(ProjectPaidSlot) != 0) 1 else 0) and
-    rc.get("commsConversations") == mappedCount(m, ThreadSlots) and
-    rc.get("commsThreads") == mappedCount(m, ThreadSlots) and
-    rc.get("commsMessages") == mappedCount(m, MessageSlots)
-
-  pure def reconcileCriteria(
-    m: int -> int, fs: int -> str, mismatchFlag: bool,
-    rc: str -> int, ts: str -> int,
-  ): bool =
-    allMapped(m) and
-    not(mismatchFlag) and
-    mapCorrect(m) and
-    mapInjective(m) and
-    rowCountsMatch(m, rc) and
-    moneyStockConserved(m, ts) and
-    fileStatusesMatch(m, fs)
-
-  // ======================================================================
-  // Part B -- occurrence reschedule/cancel protocol constants/helpers
+  // Occurrence reschedule/cancel protocol constants/helpers
   // ======================================================================
   pure val TotalCents = 100
   pure val Window0Start = 10
@@ -435,23 +144,6 @@ module phase7_protocol {
   // ======================================================================
   // State
   // ======================================================================
-  // ----- Part A state ----------------------------------------------------
-  // legacy slot -> new target id (0 unmapped; mapped target = slot+1)
-  var migrationMap: int -> int
-  // rebuilt table row counts
-  var rowCounts: str -> int
-  // money/stock sums: bookingTotalCents, recordedPaymentCents,
-  // catalogStockMilli, stockLedgerMilli
-  var tableSums: str -> int
-  // 2 file slots -> "none" | "pending" (clean) | "flagged" (status record)
-  var fileStatus: int -> str
-  var reconciledOk: bool
-  var mismatch: bool
-  var frozen: bool
-  var pendingWrites: int
-  var legacyRetired: bool
-
-  // ----- Part B state ----------------------------------------------------
   var occurrenceStatus: str
   var occurrenceStartsAt: int
   var occurrenceEndsAt: int
@@ -470,35 +162,6 @@ module phase7_protocol {
   // Initialization
   // ======================================================================
   action init = all {
-    migrationMap' = LegacySlots.mapBy(s => 0),
-    rowCounts' = Map(
-      "fileRecords" -> 0,
-      "catalogResources" -> 0,
-      "catalogMaterials" -> 0,
-      "stockMovements" -> 0,
-      "priceBooks" -> 0,
-      "priceItems" -> 0,
-      "eventTypes" -> 0,
-      "eventSeries" -> 0,
-      "occurrences" -> 0,
-      "bookings" -> 0,
-      "payments" -> 0,
-      "commsConversations" -> 0,
-      "commsThreads" -> 0,
-      "commsMessages" -> 0,
-    ),
-    tableSums' = Map(
-      "bookingTotalCents" -> 0,
-      "recordedPaymentCents" -> 0,
-      "catalogStockMilli" -> 0,
-      "stockLedgerMilli" -> 0,
-    ),
-    fileStatus' = Map(FileCleanSlot -> "none", FileFlaggedSlot -> "none"),
-    reconciledOk' = false,
-    mismatch' = false,
-    frozen' = false,
-    pendingWrites' = 0,
-    legacyRetired' = false,
     occurrenceStatus' = "scheduled",
     occurrenceStartsAt' = Window0Start,
     occurrenceEndsAt' = Window0End,
@@ -518,207 +181,12 @@ module phase7_protocol {
   }
 
   // ======================================================================
-  // Part A actions
-  // ======================================================================
-  // runDomain: idempotent backfill of one domain (or "all"). Already-mapped
-  // legacy slots add no rows/sums and their map entries stay unchanged.
-  action runDomain(d: str): bool = all {
-    DomainNames.contains(d),
-    not(legacyRetired),
-    migrationMap' = mapAfterDomain(d, migrationMap),
-    rowCounts' = rowsAfterDomain(d, migrationMap, rowCounts),
-    tableSums' = sumsAfterDomain(d, migrationMap, tableSums),
-    fileStatus' = fileStatusAfterDomain(d, migrationMap, fileStatus),
-    reconciledOk' = reconciledOk,
-    mismatch' = mismatch,
-    frozen' = frozen,
-    pendingWrites' = pendingWrites,
-    legacyRetired' = legacyRetired,
-    occurrenceStatus' = occurrenceStatus,
-    occurrenceStartsAt' = occurrenceStartsAt,
-    occurrenceEndsAt' = occurrenceEndsAt,
-    bookingStatus' = bookingStatus,
-    bookingStartsAt' = bookingStartsAt,
-    bookingEndsAt' = bookingEndsAt,
-    paymentCents' = paymentCents,
-    registrantStatus' = registrantStatus,
-    outbox' = outbox,
-    effectCounts' = effectCounts,
-    archivalDeadlineSet' = archivalDeadlineSet,
-  }
-
-  action migrateFiles = runDomain("files")
-  action migrateCatalog = runDomain("catalog")
-  action migrateEvents = runDomain("events")
-  action migrateBookings = runDomain("bookings")
-  action migrateChats = runDomain("chats")
-  action runAll = runDomain("all")
-
-  // reconcilePhase7 (read-only recomputation accumulated into reconciledOk).
-  action reconcile = all {
-    reconciledOk' = reconcileCriteria(
-      migrationMap, fileStatus, mismatch, rowCounts, tableSums),
-    migrationMap' = migrationMap,
-    rowCounts' = rowCounts,
-    tableSums' = tableSums,
-    fileStatus' = fileStatus,
-    mismatch' = mismatch,
-    frozen' = frozen,
-    pendingWrites' = pendingWrites,
-    legacyRetired' = legacyRetired,
-    occurrenceStatus' = occurrenceStatus,
-    occurrenceStartsAt' = occurrenceStartsAt,
-    occurrenceEndsAt' = occurrenceEndsAt,
-    bookingStatus' = bookingStatus,
-    bookingStartsAt' = bookingStartsAt,
-    bookingEndsAt' = bookingEndsAt,
-    paymentCents' = paymentCents,
-    registrantStatus' = registrantStatus,
-    outbox' = outbox,
-    effectCounts' = effectCounts,
-    archivalDeadlineSet' = archivalDeadlineSet,
-  }
-
-  // Finite unexplained discrepancy scenario: persistent unreported/dangling
-  // mismatch; invalidates the previous reconciliation report until reconciled
-  // afresh (which must remain not-ok while mismatch holds).
-  action introduceMismatch = all {
-    not(legacyRetired),
-    not(mismatch),
-    mismatch' = true,
-    reconciledOk' = false,
-    migrationMap' = migrationMap,
-    rowCounts' = rowCounts,
-    tableSums' = tableSums,
-    fileStatus' = fileStatus,
-    frozen' = frozen,
-    pendingWrites' = pendingWrites,
-    legacyRetired' = legacyRetired,
-    occurrenceStatus' = occurrenceStatus,
-    occurrenceStartsAt' = occurrenceStartsAt,
-    occurrenceEndsAt' = occurrenceEndsAt,
-    bookingStatus' = bookingStatus,
-    bookingStartsAt' = bookingStartsAt,
-    bookingEndsAt' = bookingEndsAt,
-    paymentCents' = paymentCents,
-    registrantStatus' = registrantStatus,
-    outbox' = outbox,
-    effectCounts' = effectCounts,
-    archivalDeadlineSet' = archivalDeadlineSet,
-  }
-
-  action setFreeze(b: bool): bool = all {
-    Bools.contains(b),
-    not(legacyRetired),
-    frozen' = b,
-    migrationMap' = migrationMap,
-    rowCounts' = rowCounts,
-    tableSums' = tableSums,
-    fileStatus' = fileStatus,
-    reconciledOk' = reconciledOk,
-    mismatch' = mismatch,
-    pendingWrites' = pendingWrites,
-    legacyRetired' = legacyRetired,
-    occurrenceStatus' = occurrenceStatus,
-    occurrenceStartsAt' = occurrenceStartsAt,
-    occurrenceEndsAt' = occurrenceEndsAt,
-    bookingStatus' = bookingStatus,
-    bookingStartsAt' = bookingStartsAt,
-    bookingEndsAt' = bookingEndsAt,
-    paymentCents' = paymentCents,
-    registrantStatus' = registrantStatus,
-    outbox' = outbox,
-    effectCounts' = effectCounts,
-    archivalDeadlineSet' = archivalDeadlineSet,
-  }
-
-  action beginWrite = all {
-    not(legacyRetired),
-    not(frozen),
-    pendingWrites == 0,
-    pendingWrites' = 1,
-    migrationMap' = migrationMap,
-    rowCounts' = rowCounts,
-    tableSums' = tableSums,
-    fileStatus' = fileStatus,
-    reconciledOk' = reconciledOk,
-    mismatch' = mismatch,
-    frozen' = frozen,
-    legacyRetired' = legacyRetired,
-    occurrenceStatus' = occurrenceStatus,
-    occurrenceStartsAt' = occurrenceStartsAt,
-    occurrenceEndsAt' = occurrenceEndsAt,
-    bookingStatus' = bookingStatus,
-    bookingStartsAt' = bookingStartsAt,
-    bookingEndsAt' = bookingEndsAt,
-    paymentCents' = paymentCents,
-    registrantStatus' = registrantStatus,
-    outbox' = outbox,
-    effectCounts' = effectCounts,
-    archivalDeadlineSet' = archivalDeadlineSet,
-  }
-
-  action drainPendingWrites = all {
-    not(legacyRetired),
-    pendingWrites == 1,
-    pendingWrites' = 0,
-    migrationMap' = migrationMap,
-    rowCounts' = rowCounts,
-    tableSums' = tableSums,
-    fileStatus' = fileStatus,
-    reconciledOk' = reconciledOk,
-    mismatch' = mismatch,
-    frozen' = frozen,
-    legacyRetired' = legacyRetired,
-    occurrenceStatus' = occurrenceStatus,
-    occurrenceStartsAt' = occurrenceStartsAt,
-    occurrenceEndsAt' = occurrenceEndsAt,
-    bookingStatus' = bookingStatus,
-    bookingStartsAt' = bookingStartsAt,
-    bookingEndsAt' = bookingEndsAt,
-    paymentCents' = paymentCents,
-    registrantStatus' = registrantStatus,
-    outbox' = outbox,
-    effectCounts' = effectCounts,
-    archivalDeadlineSet' = archivalDeadlineSet,
-  }
-
-  // Protocol cutover step (not implemented in code): delete legacy tables only
-  // after successful reconciliation, freeze, and zero pending legacy writes.
-  action cutoverDeleteLegacy = all {
-    not(legacyRetired),
-    reconciledOk,
-    frozen,
-    pendingWrites == 0,
-    allMapped(migrationMap),
-    not(mismatch),
-    legacyRetired' = true,
-    migrationMap' = migrationMap,
-    rowCounts' = rowCounts,
-    tableSums' = tableSums,
-    fileStatus' = fileStatus,
-    reconciledOk' = reconciledOk,
-    mismatch' = mismatch,
-    frozen' = frozen,
-    pendingWrites' = pendingWrites,
-    occurrenceStatus' = occurrenceStatus,
-    occurrenceStartsAt' = occurrenceStartsAt,
-    occurrenceEndsAt' = occurrenceEndsAt,
-    bookingStatus' = bookingStatus,
-    bookingStartsAt' = bookingStartsAt,
-    bookingEndsAt' = bookingEndsAt,
-    paymentCents' = paymentCents,
-    registrantStatus' = registrantStatus,
-    outbox' = outbox,
-    effectCounts' = effectCounts,
-    archivalDeadlineSet' = archivalDeadlineSet,
-  }
-
-  // ======================================================================
-  // Part B actions
+  // Actions
   // ======================================================================
   // updateOccurrence (flat price only): scheduled + outbox idle + window
   // actually changes; emits occurrence.rescheduled (queued).
+  // NOTE: time-priced reschedule rejection (occurrences.ts:483-521) is
+  // intentionally omitted because this finite instance fixes FLAT pricing.
   action updateOccurrence(w: int): bool = all {
     Windows.contains(w),
     occurrenceStatus == "scheduled",
@@ -735,15 +203,6 @@ module phase7_protocol {
     registrantStatus' = registrantStatus,
     effectCounts' = effectCounts,
     archivalDeadlineSet' = archivalDeadlineSet,
-    migrationMap' = migrationMap,
-    rowCounts' = rowCounts,
-    tableSums' = tableSums,
-    fileStatus' = fileStatus,
-    reconciledOk' = reconciledOk,
-    mismatch' = mismatch,
-    frozen' = frozen,
-    pendingWrites' = pendingWrites,
-    legacyRetired' = legacyRetired,
   }
 
   // occurrence.rescheduled outbox handler: patch linked non-cancelled booking
@@ -768,15 +227,6 @@ module phase7_protocol {
     paymentCents' = paymentCents,
     registrantStatus' = registrantStatus,
     archivalDeadlineSet' = archivalDeadlineSet,
-    migrationMap' = migrationMap,
-    rowCounts' = rowCounts,
-    tableSums' = tableSums,
-    fileStatus' = fileStatus,
-    reconciledOk' = reconciledOk,
-    mismatch' = mismatch,
-    frozen' = frozen,
-    pendingWrites' = pendingWrites,
-    legacyRetired' = legacyRetired,
   }
 
   // cancelOccurrence: scheduled, serialized outbox slot, no recorded payment,
@@ -798,15 +248,6 @@ module phase7_protocol {
     paymentCents' = paymentCents,
     effectCounts' = effectCounts,
     archivalDeadlineSet' = archivalDeadlineSet,
-    migrationMap' = migrationMap,
-    rowCounts' = rowCounts,
-    tableSums' = tableSums,
-    fileStatus' = fileStatus,
-    reconciledOk' = reconciledOk,
-    mismatch' = mismatch,
-    frozen' = frozen,
-    pendingWrites' = pendingWrites,
-    legacyRetired' = legacyRetired,
   }
 
   // occurrence.cancelled outbox handler: cancel linked pending/approved
@@ -834,15 +275,6 @@ module phase7_protocol {
     bookingEndsAt' = bookingEndsAt,
     paymentCents' = paymentCents,
     registrantStatus' = registrantStatus,
-    migrationMap' = migrationMap,
-    rowCounts' = rowCounts,
-    tableSums' = tableSums,
-    fileStatus' = fileStatus,
-    reconciledOk' = reconciledOk,
-    mismatch' = mismatch,
-    frozen' = frozen,
-    pendingWrites' = pendingWrites,
-    legacyRetired' = legacyRetired,
   }
 
   // Staff pending -> approved; if already fully prepaid, lifecycle.ts:571-597
@@ -861,15 +293,6 @@ module phase7_protocol {
     outbox' = outbox,
     effectCounts' = effectCounts,
     archivalDeadlineSet' = archivalDeadlineSet,
-    migrationMap' = migrationMap,
-    rowCounts' = rowCounts,
-    tableSums' = tableSums,
-    fileStatus' = fileStatus,
-    reconciledOk' = reconciledOk,
-    mismatch' = mismatch,
-    frozen' = frozen,
-    pendingWrites' = pendingWrites,
-    legacyRetired' = legacyRetired,
   }
 
   // Staff approved -> completed.
@@ -886,15 +309,6 @@ module phase7_protocol {
     outbox' = outbox,
     effectCounts' = effectCounts,
     archivalDeadlineSet' = archivalDeadlineSet,
-    migrationMap' = migrationMap,
-    rowCounts' = rowCounts,
-    tableSums' = tableSums,
-    fileStatus' = fileStatus,
-    reconciledOk' = reconciledOk,
-    mismatch' = mismatch,
-    frozen' = frozen,
-    pendingWrites' = pendingWrites,
-    legacyRetired' = legacyRetired,
   }
 
   // Full recorded payment (100 cents). pending stays pending (workflow denies
@@ -918,15 +332,6 @@ module phase7_protocol {
     outbox' = outbox,
     effectCounts' = effectCounts,
     archivalDeadlineSet' = archivalDeadlineSet,
-    migrationMap' = migrationMap,
-    rowCounts' = rowCounts,
-    tableSums' = tableSums,
-    fileStatus' = fileStatus,
-    reconciledOk' = reconciledOk,
-    mismatch' = mismatch,
-    frozen' = frozen,
-    pendingWrites' = pendingWrites,
-    legacyRetired' = legacyRetired,
   }
 
   // Replay of an already-consumed outbox event: applyDomainEventInternal
@@ -950,15 +355,6 @@ module phase7_protocol {
     paymentCents' = paymentCents,
     registrantStatus' = registrantStatus,
     archivalDeadlineSet' = archivalDeadlineSet,
-    migrationMap' = migrationMap,
-    rowCounts' = rowCounts,
-    tableSums' = tableSums,
-    fileStatus' = fileStatus,
-    reconciledOk' = reconciledOk,
-    mismatch' = mismatch,
-    frozen' = frozen,
-    pendingWrites' = pendingWrites,
-    legacyRetired' = legacyRetired,
   }
 
   action replayCancel = all {
@@ -980,15 +376,6 @@ module phase7_protocol {
     bookingEndsAt' = bookingEndsAt,
     paymentCents' = paymentCents,
     registrantStatus' = registrantStatus,
-    migrationMap' = migrationMap,
-    rowCounts' = rowCounts,
-    tableSums' = tableSums,
-    fileStatus' = fileStatus,
-    reconciledOk' = reconciledOk,
-    mismatch' = mismatch,
-    frozen' = frozen,
-    pendingWrites' = pendingWrites,
-    legacyRetired' = legacyRetired,
   }
 
   action processEventIdempotent = any {
@@ -1000,19 +387,6 @@ module phase7_protocol {
   // Step
   // ======================================================================
   action step = any {
-    {
-      nondet d = DomainNames.oneOf()
-      runDomain(d)
-    },
-    reconcile,
-    introduceMismatch,
-    {
-      nondet b = Bools.oneOf()
-      setFreeze(b)
-    },
-    beginWrite,
-    drainPendingWrites,
-    cutoverDeleteLegacy,
     {
       nondet w = Windows.oneOf()
       updateOccurrence(w)
@@ -1027,67 +401,7 @@ module phase7_protocol {
   }
 
   // ======================================================================
-  // Invariants -- Part A
-  // ======================================================================
-  invariant migration_map_unique_injective =
-    mapCorrect(migrationMap) and mapInjective(migrationMap)
-
-  // Rerun idempotency: exact row counts per mapped legacy slot; repeated
-  // runDomain/runAll cannot add duplicate rows or drift counts.
-  invariant row_counts_match_migration_map =
-    rowCountsMatch(migrationMap, rowCounts)
-
-  invariant map_keys_valid =
-    LegacySlots.forall(s => migrationMap.get(s) >= 0) and
-    RowKeys.forall(k => rowCounts.get(k) >= 0) and
-    SumKeys.forall(k => tableSums.get(k) >= 0)
-
-  // Money (invoice + recorded receipt) and stock (catalog stock + ledger)
-  // conserved across migration and after legacy deletion.
-  invariant money_and_stock_conserved =
-    moneyStockConserved(migrationMap, tableSums)
-
-  invariant retired_money_stock_conserved =
-    (legacyRetired) implies (
-      tableSums.get("bookingTotalCents") == LegacyInvoiceTotalCents and
-      tableSums.get("recordedPaymentCents") == LegacyReceiptTotalCents and
-      tableSums.get("catalogStockMilli") == LegacyStockMilli and
-      tableSums.get("stockLedgerMilli") == LegacyStockMilli
-    )
-
-  // No legacy deletion before reconciledOk; retired implies reconciledOk, all
-  // pending maps done, freeze held, zero pending writes, no unexplained fault.
-  invariant no_legacy_deletion_before_reconciled =
-    (legacyRetired) implies (
-      reconciledOk and
-      frozen and
-      pendingWrites == 0 and
-      allMapped(migrationMap) and
-      not(mismatch) and
-      rowCountsMatch(migrationMap, rowCounts) and
-      moneyStockConserved(migrationMap, tableSums)
-    )
-
-  // Flagged legacy file is never silently dropped: mapped to a flagged record
-  // status (reported), clean file maps to pending; cutover requires reported.
-  invariant flagged_file_never_silently_dropped =
-    fileStatusesMatch(migrationMap, fileStatus) and
-    ((legacyRetired) implies (
-      migrationMap.get(FileFlaggedSlot) != 0 and
-      fileStatus.get(FileFlaggedSlot) == "flagged" and
-      rowCounts.get("fileRecords") == 2
-    ))
-
-  // Reconcile never reports ok on unexplained mismatch / incomplete data.
-  invariant reconcile_ok_requires_clean_data =
-    (reconciledOk) implies reconcileCriteria(
-      migrationMap, fileStatus, mismatch, rowCounts, tableSums)
-
-  invariant unexplained_mismatch_blocks_reconcile =
-    (mismatch) implies not(reconciledOk)
-
-  // ======================================================================
-  // Invariants -- Part B
+  // Invariants
   // ======================================================================
   invariant occurrence_and_booking_state_valid =
     OccurrenceStatuses.contains(occurrenceStatus) and
@@ -1097,8 +411,7 @@ module phase7_protocol {
     EffectKeys.forall(k => effectCounts.get(k) >= 0) and
     isWindowPair(occurrenceStartsAt, occurrenceEndsAt) and
     isWindowPair(bookingStartsAt, bookingEndsAt) and
-    (paymentCents == 0 or paymentCents == TotalCents) and
-    pendingWrites >= 0 and pendingWrites <= 1
+    (paymentCents == 0 or paymentCents == TotalCents)
 
   invariant payment_status_consistent =
     ((bookingStatus == "paid") implies paymentCents == TotalCents) and

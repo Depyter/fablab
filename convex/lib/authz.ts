@@ -9,7 +9,7 @@ import {
   customQuery,
 } from "convex-helpers/server/customFunctions";
 import type { OrgRole, PolicyAction, Relationship } from "../../shared/policy";
-import { evaluatePolicy } from "../../shared/policy";
+import { evaluatePolicy, hasPlatformPrivilege } from "../../shared/policy";
 import type { Doc, Id } from "../_generated/dataModel";
 import {
   action,
@@ -156,7 +156,15 @@ export function requirePolicy(
   relationship: Relationship = "none",
 ): void {
   const decision = evaluatePolicy(
-    { actorStatus: "active", orgRole: actor.orgRole, relationship },
+    {
+      actorStatus: "active",
+      orgRole: actor.orgRole,
+      relationship,
+      platformAdmin: hasPlatformPrivilege(
+        actor.profile.privileges,
+        "platform.admin",
+      ),
+    },
     action,
   );
   if (!decision.allowed) {

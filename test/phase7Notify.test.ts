@@ -12,7 +12,11 @@ import {
   wallPartsAt,
   wallTimeToEpoch,
 } from "../shared/zonedTime";
-import { flushScheduledFunctions, setupUsers } from "./helper";
+import {
+  flushScheduledFunctions,
+  resolveTestSubject,
+  setupUsers,
+} from "./helper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 
@@ -24,31 +28,21 @@ async function createOrg(ctx: Ctx, name: string): Promise<Id<"organizations">> {
   return created.organizationId as Id<"organizations">;
 }
 
-async function inviteMember(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  email: string,
-  role: "member" | "staff",
-  accepter: Ctx["tHarley"] | Ctx["tMaker"],
-) {
-  const { invitationId } = await ctx.tMaker.mutation(
-    api.identity.memberships.inviteMember,
-    { organizationId, email, role },
-  );
-  await accepter.mutation(api.identity.memberships.acceptInvitation, {
-    invitationId,
-  });
-}
-
 async function setupOrg(ctx: Ctx, name = "Notify Gap Lab") {
   const organizationId = await createOrg(ctx, name);
-  await inviteMember(
-    ctx,
-    organizationId,
-    "delivered+harley@resend.dev",
-    "member",
-    ctx.tHarley,
-  );
+  await ctx.t.run(async (c) => {
+    const profiles = await c.db.query("userProfile").collect();
+    const harley = profiles.find(
+      (p) => p.email.trim().toLowerCase() === "delivered+harley@resend.dev",
+    );
+    if (!harley) throw new Error("harley profile missing");
+    await c.db.insert("memberships", {
+      organizationId,
+      userProfileId: harley._id,
+      role: "member",
+      status: "active",
+    });
+  });
   return organizationId;
 }
 
@@ -289,7 +283,9 @@ describe("Phase 7.2 notify resend + template gaps", () => {
     const harleyId = await ctx.t.run(async (c) => {
       const p = await c.db
         .query("userProfile")
-        .withIndex("by_userId", (q) => q.eq("userId", "1"))
+        .withIndex("by_userId", (q) =>
+          q.eq("userId", resolveTestSubject(ctx.t, "1")),
+        )
         .first();
       if (!p) throw new Error("harley missing");
       return p._id;
@@ -482,7 +478,9 @@ describe("Phase 7.2 notify resend + template gaps", () => {
     const harleyId = await ctx.t.run(async (c) => {
       const p = await c.db
         .query("userProfile")
-        .withIndex("by_userId", (q) => q.eq("userId", "1"))
+        .withIndex("by_userId", (q) =>
+          q.eq("userId", resolveTestSubject(ctx.t, "1")),
+        )
         .first();
       if (!p) throw new Error("harley missing");
       return p._id;
@@ -641,7 +639,9 @@ describe("Phase 7.2 notify resend + template gaps", () => {
     const harleyId = await ctx.t.run(async (c) => {
       const p = await c.db
         .query("userProfile")
-        .withIndex("by_userId", (q) => q.eq("userId", "1"))
+        .withIndex("by_userId", (q) =>
+          q.eq("userId", resolveTestSubject(ctx.t, "1")),
+        )
         .first();
       if (!p) throw new Error("harley missing");
       return p._id;

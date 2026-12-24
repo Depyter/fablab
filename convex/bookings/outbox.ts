@@ -21,7 +21,12 @@ import {
 import { ensureEntityConversation, postSystemMessage } from "../comms/chat";
 import { SEAT_HOLDING } from "../events/registrations";
 import { writeAudit } from "../lib/audit";
-import { authzQuery, requireOrganization } from "../lib/authz";
+import {
+  authzMutation,
+  authzQuery,
+  requireOrganization,
+  requirePolicy,
+} from "../lib/authz";
 import { enqueueNotification } from "../notify/queue";
 import {
   cancelRemindersForAggregate,
@@ -33,6 +38,12 @@ export { emitDomainEvent } from "./events";
 
 const MAX_EVENT_ATTEMPTS = 5;
 const ARCHIVAL_DELAY_MS = 24 * 60 * 60 * 1000;
+const MAX_BOOKING_LINES_SCAN = 500;
+const MAX_LINKED_BOOKINGS_SCAN = 500;
+const MAX_OCCURRENCE_REGISTRATIONS_SCAN = 1000;
+const MAX_AGGREGATE_ORDER_SCAN = 500;
+const MAX_DUE_COUNT_SCAN = 200;
+const CLOSED_BOOKING_STATUSES = new Set(["cancelled", "rejected", "claimed"]);
 const BOOKING_STATUSES = new Set([
   "pending",
   "approved",
@@ -47,6 +58,135 @@ function assertLimit(limit: number): void {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
     throw new ConvexError("limit must be an integer in [1, 200]");
   }
+}
+
+async function loadBookingLinesBounded(
+  ctx: MutationCtx,
+  bookingId: Id<"bookings">,
+): Promise<Array<Doc<"bookingLines">>> {
+  const rows = await ctx.db
+    .query("bookingLines")
+    .withIndex("by_booking", (q) => q.eq("bookingId", bookingId))
+    .take(MAX_BOOKING_LINES_SCAN + 1);
+  if (rows.length > MAX_BOOKING_LINES_SCAN) {
+    throw new ConvexError("Too many booking lines for outbox event handling");
+  }
+  return rows;
+}
+
+async function loadLinkedBookingsBounded(
+  ctx: MutationCtx,
+  occurrenceId: Id<"occurrences">,
+): Promise<Array<Doc<"bookings">>> {
+  const rows = await ctx.db
+    .query("bookings")
+    .withIndex("by_occurrence", (q) => q.eq("occurrenceId", occurrenceId))
+    .take(MAX_LINKED_BOOKINGS_SCAN + 1);
+  if (rows.length > MAX_LINKED_BOOKINGS_SCAN) {
+    throw new ConvexError("Too many linked bookings for outbox event handling");
+  }
+  return rows;
+}
+
+async function loadOccurrenceRegistrationsBounded(
+  ctx: MutationCtx,
+  occurrenceId: Id<"occurrences">,
+): Promise<Array<Doc<"registrations">>> {
+  const rows = await ctx.db
+    .query("registrations")
+    .withIndex("by_occurrence_status", (q) =>
+      q.eq("occurrenceId", occurrenceId),
+    )
+    .take(MAX_OCCURRENCE_REGISTRATIONS_SCAN + 1);
+  if (rows.length > MAX_OCCURRENCE_REGISTRATIONS_SCAN) {
+    throw new ConvexError("Too many registrations for outbox event handling");
+  }
+  return rows;
+}
+
+/**
+ * Cancel only scheduled reminders for an aggregate (leave pending
+ * notifications alone). cancelRemindersForAggregate also cancels pending
+ * notifications, which is wrong for paid/completed/claimed bookings where
+ * payment/receipt emails must still deliver.
+ */
+const STALE_REACTIVATION_TEMPLATES = new Set([
+  "booking.cancelled",
+  "booking.statusChanged",
+]);
+
+/**
+ * Drop stale pending cancellation/status notifications when a booking is
+ * reactivated. Other pending notifications (booking.created, payment receipts)
+ * remain deliverable. Bounded scan with explicit overflow error.
+ */
+async function cancelStaleBookingNotifications(
+  ctx: MutationCtx,
+  args: { organizationId: Id<"organizations">; bookingId: Id<"bookings"> },
+): Promise<number> {
+  const rows = await ctx.db
+    .query("notifications")
+    .withIndex("by_org_aggregate", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .eq("aggregateType", "booking")
+        .eq("aggregateId", args.bookingId),
+    )
+    .take(501);
+  if (rows.length > 500) {
+    throw new ConvexError(
+      "Too many notifications for booking outbox event handling",
+    );
+  }
+  let cancelled = 0;
+  for (const row of rows) {
+    if (row.status !== "pending") continue;
+    if (!STALE_REACTIVATION_TEMPLATES.has(row.templateKey)) continue;
+    await ctx.db.patch("notifications", row._id, {
+      status: "cancelled",
+      lastError: "Booking reactivated",
+    });
+    cancelled++;
+  }
+  if (cancelled > 0) {
+    await writeAudit(ctx, {
+      organizationId: args.organizationId,
+      action: "notifications.cancelledForAggregate",
+      targetType: "notificationBatch",
+      targetId: args.bookingId,
+      details: `cancelled=${cancelled} reason=Booking reactivated`,
+    });
+  }
+  return cancelled;
+}
+
+async function cancelScheduledRemindersOnly(
+  ctx: MutationCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    aggregateType: string;
+    aggregateId: string;
+  },
+): Promise<number> {
+  const rows = await ctx.db
+    .query("reminders")
+    .withIndex("by_aggregate", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .eq("aggregateType", args.aggregateType)
+        .eq("aggregateId", args.aggregateId),
+    )
+    .take(500);
+  let cancelled = 0;
+  for (const row of rows) {
+    if (row.status !== "scheduled") continue;
+    await ctx.db.patch("reminders", row._id, {
+      status: "cancelled",
+      lastError: "Booking status is terminal",
+    });
+    cancelled++;
+  }
+  return cancelled;
 }
 
 type DomainEventRecord = Pick<
@@ -83,11 +223,14 @@ function asNumber(value: unknown, field: string): number {
   return value;
 }
 
-async function loadBookingForEvent(
+async function loadBookingForEventSafe(
   ctx: MutationCtx,
   payload: Record<string, unknown>,
   event: DomainEventRecord,
-): Promise<{ booking: Doc<"bookings">; participantName: string }> {
+): Promise<{
+  booking: Doc<"bookings">;
+  participantName: string;
+} | null> {
   const bookingIdRaw = asString(payload.bookingId, "bookingId");
   if (bookingIdRaw !== event.aggregateId) {
     throw new Error(
@@ -97,7 +240,7 @@ async function loadBookingForEvent(
   const bookingId = ctx.db.normalizeId("bookings", bookingIdRaw);
   if (!bookingId) throw new Error(`Invalid bookingId: ${bookingIdRaw}`);
   const booking = await ctx.db.get("bookings", bookingId);
-  if (!booking) throw new Error(`Booking not found: ${bookingIdRaw}`);
+  if (!booking) return null;
   if (event.organizationId !== booking.organizationId) {
     throw new Error(
       "Event organizationId does not match booking organizationId",
@@ -143,10 +286,7 @@ async function bookingReferenceTime(
       return occurrence.startsAt;
     }
   }
-  const lines = await ctx.db
-    .query("bookingLines")
-    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-    .collect();
+  const lines = await loadBookingLinesBounded(ctx, booking._id);
   const starts = lines
     .map((line) => line.startsAt)
     .filter((start) => Number.isSafeInteger(start))
@@ -242,11 +382,12 @@ async function loadTrustedPayment(
 
 const HANDLERS: Record<string, DomainEventHandler> = {
   "booking.created": async (payload, ctx, event) => {
-    const { booking, participantName } = await loadBookingForEvent(
-      ctx,
-      payload,
-      event,
-    );
+    const loaded = await loadBookingForEventSafe(ctx, payload, event);
+    if (!loaded) return;
+    const { booking, participantName } = loaded;
+    // Stale created event after the booking already moved to a terminal state:
+    // do not send the created email or re-schedule reminders.
+    if (booking.status !== "pending" && booking.status !== "approved") return;
     const { conversationId, threadId } = await bookingThreadForEvent(
       ctx,
       booking,
@@ -285,11 +426,9 @@ const HANDLERS: Record<string, DomainEventHandler> = {
     }
   },
   "booking.statusChanged": async (payload, ctx, event) => {
-    const { booking, participantName } = await loadBookingForEvent(
-      ctx,
-      payload,
-      event,
-    );
+    const loaded = await loadBookingForEventSafe(ctx, payload, event);
+    if (!loaded) return;
+    const { booking, participantName } = loaded;
     const from = asString(payload.from, "from");
     const to = asString(payload.to, "to");
     if (!BOOKING_STATUSES.has(from)) {
@@ -298,14 +437,35 @@ const HANDLERS: Record<string, DomainEventHandler> = {
     if (!BOOKING_STATUSES.has(to)) {
       throw new Error(`Invalid booking status in payload.to: ${to}`);
     }
-    const cancelling = to === "cancelled" || to === "rejected";
-    if (cancelling) {
-      // Cancel previously pending reminders/notifications BEFORE enqueueing
-      // the terminal status notification.
+    // Stale status event (e.g. cancellation followed by reactivation before
+    // the worker ran): never apply old terminal side effects to live state.
+    if (booking.status !== to) return;
+    if (to === "rejected") {
+      // Rejected has no twin event; cancel reminders + pending notifications
+      // before enqueueing the rejected status notification.
       await cancelRemindersForAggregate(ctx, {
         organizationId: booking.organizationId,
         aggregateType: "booking",
         aggregateId: booking._id,
+      });
+    } else if (to === "completed" || to === "paid" || to === "claimed") {
+      // Terminal reminder cleanup without cancelling pending payment/receipt
+      // notifications.
+      await cancelScheduledRemindersOnly(ctx, {
+        organizationId: booking.organizationId,
+        aggregateType: "booking",
+        aggregateId: booking._id,
+      });
+    }
+    // Twin-event contract: booking.cancelled owns cancellation of reminders
+    // and pending notifications for to==="cancelled" (avoid cancelling the
+    // cancellation notification in either event order).
+    if (to === "pending" && (from === "cancelled" || from === "rejected")) {
+      // Drop stale pending cancellation/status notifications before the
+      // reactivated status notification is enqueued.
+      await cancelStaleBookingNotifications(ctx, {
+        organizationId: booking.organizationId,
+        bookingId: booking._id,
       });
     }
     const { conversationId, threadId } = await bookingThreadForEvent(
@@ -319,23 +479,25 @@ const HANDLERS: Record<string, DomainEventHandler> = {
       content: `Booking status changed: ${from} -> ${to}.`,
       idempotencyKey: eventKey(event, "system-message"),
     });
-    await enqueueNotification(ctx, {
-      organizationId: booking.organizationId,
-      recipientProfileId: booking.participantProfileId,
-      channel: "email",
-      templateKey: "booking.statusChanged",
-      eventType: event.eventType,
-      aggregateType: "booking",
-      aggregateId: booking._id,
-      payload: {
-        bookingTitle: booking.title,
-        participantName,
-        from,
-        to,
-      },
-      idempotencyKey: eventKey(event, "notification:booking.statusChanged"),
-    });
-    if (to === "pending" && (from === "cancelled" || from === "rejected")) {
+    if (to !== "cancelled") {
+      await enqueueNotification(ctx, {
+        organizationId: booking.organizationId,
+        recipientProfileId: booking.participantProfileId,
+        channel: "email",
+        templateKey: "booking.statusChanged",
+        eventType: event.eventType,
+        aggregateType: "booking",
+        aggregateId: booking._id,
+        payload: {
+          bookingTitle: booking.title,
+          participantName,
+          from,
+          to,
+        },
+        idempotencyKey: eventKey(event, "notification:booking.statusChanged"),
+      });
+    }
+    if (to === "pending" || to === "approved") {
       const referenceTime = await bookingReferenceTime(ctx, booking);
       if (referenceTime !== null) {
         await scheduleBookingReminders(
@@ -360,11 +522,12 @@ const HANDLERS: Record<string, DomainEventHandler> = {
     }
   },
   "booking.cancelled": async (payload, ctx, event) => {
-    const { booking, participantName } = await loadBookingForEvent(
-      ctx,
-      payload,
-      event,
-    );
+    const loaded = await loadBookingForEventSafe(ctx, payload, event);
+    if (!loaded) return;
+    const { booking, participantName } = loaded;
+    // If the booking was reactivated (or otherwise moved) before this event
+    // ran, do not cancel newer reminders/notifications or notify stale state.
+    if (booking.status !== "cancelled") return;
     await cancelRemindersForAggregate(ctx, {
       organizationId: booking.organizationId,
       aggregateType: "booking",
@@ -397,12 +560,12 @@ const HANDLERS: Record<string, DomainEventHandler> = {
     });
   },
   "payment.recorded": async (payload, ctx, event) => {
-    const { booking, participantName } = await loadBookingForEvent(
-      ctx,
-      payload,
-      event,
-    );
+    const loaded = await loadBookingForEventSafe(ctx, payload, event);
+    if (!loaded) return;
+    const { booking, participantName } = loaded;
     const payment = await loadTrustedPayment(ctx, booking, payload);
+    // Voided payments never produce submission/recorded notifications.
+    if (payment.status === "void") return;
     // Amounts/references always come from the persisted payment. Verification
     // uses the immutable event-time snapshot so a submission event queued
     // before staff confirmation still renders payment.submitted, while the
@@ -425,6 +588,9 @@ const HANDLERS: Record<string, DomainEventHandler> = {
         // fall back to persisted payment status
       }
     }
+    // Live-state validation: cannot announce a verified payment that is no
+    // longer recorded (e.g. legacy stale snapshot).
+    if (verified && payment.status !== "recorded") return;
     const templateKey = verified ? "payment.recorded" : "payment.submitted";
     const dedupeKey = eventKey(event, templateKey);
     const { conversationId, threadId } = await bookingThreadForEvent(
@@ -459,11 +625,9 @@ const HANDLERS: Record<string, DomainEventHandler> = {
     });
   },
   "payment.refunded": async (payload, ctx, event) => {
-    const { booking, participantName } = await loadBookingForEvent(
-      ctx,
-      payload,
-      event,
-    );
+    const loaded = await loadBookingForEventSafe(ctx, payload, event);
+    if (!loaded) return;
+    const { booking, participantName } = loaded;
     let amountCents = asNumber(payload.amountCents, "amountCents");
     if (payload.refundId !== undefined) {
       const refundIdRaw = asString(payload.refundId, "refundId");
@@ -478,6 +642,7 @@ const HANDLERS: Record<string, DomainEventHandler> = {
       ) {
         throw new Error("Refund does not belong to this booking/organization");
       }
+      if (refund.status !== "recorded") return;
       amountCents = refund.amountCents;
     }
     if (!Number.isInteger(amountCents) || amountCents < 0) {
@@ -543,13 +708,17 @@ const HANDLERS: Record<string, DomainEventHandler> = {
       changed.includes("startsAt") ||
       changed.includes("endsAt");
     if (!scheduleChanged) return;
+    // Stale reschedule events (a later reschedule already moved the live
+    // occurrence, or it was cancelled/completed) must not patch lines or
+    // notify a window that is no longer current.
+    if (occurrence.status !== "scheduled") return;
+    if (occurrence.startsAt !== startsAt || occurrence.endsAt !== endsAt) {
+      return;
+    }
     const startsAtIso = new Date(startsAt).toISOString();
     const endsAtIso = new Date(endsAt).toISOString();
     const linkedBookings = (
-      await ctx.db
-        .query("bookings")
-        .withIndex("by_occurrence", (q) => q.eq("occurrenceId", occurrence._id))
-        .collect()
+      await loadLinkedBookingsBounded(ctx, occurrence._id)
     ).filter(
       (booking) =>
         booking.organizationId === occurrence.organizationId &&
@@ -560,10 +729,7 @@ const HANDLERS: Record<string, DomainEventHandler> = {
     const newDurationMinutes = (endsAt - startsAt) / 60_000;
     for (const booking of linkedBookings) {
       linkedParticipantIds.add(booking.participantProfileId);
-      const lines = await ctx.db
-        .query("bookingLines")
-        .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-        .collect();
+      const lines = await loadBookingLinesBounded(ctx, booking._id);
       for (const line of lines) {
         if (line.organizationId !== booking.organizationId) continue;
         // Only update lines still tracking the previous occurrence window;
@@ -632,12 +798,10 @@ const HANDLERS: Record<string, DomainEventHandler> = {
         ),
       });
     }
-    const registrations = await ctx.db
-      .query("registrations")
-      .withIndex("by_occurrence_status", (q) =>
-        q.eq("occurrenceId", occurrence._id),
-      )
-      .collect();
+    const registrations = await loadOccurrenceRegistrationsBounded(
+      ctx,
+      occurrence._id,
+    );
     for (const registration of registrations) {
       if (registration.organizationId !== occurrence.organizationId) {
         continue;
@@ -672,6 +836,7 @@ const HANDLERS: Record<string, DomainEventHandler> = {
       payload,
       event,
     );
+    if (occurrence.status !== "cancelled") return;
     const actorProfileRaw = asString(payload.actorProfileId, "actorProfileId");
     const actorProfileId = ctx.db.normalizeId("userProfile", actorProfileRaw);
     if (!actorProfileId) {
@@ -695,10 +860,7 @@ const HANDLERS: Record<string, DomainEventHandler> = {
       actorKind = membership.role;
     }
     const linkedBookings = (
-      await ctx.db
-        .query("bookings")
-        .withIndex("by_occurrence", (q) => q.eq("occurrenceId", occurrence._id))
-        .collect()
+      await loadLinkedBookingsBounded(ctx, occurrence._id)
     ).filter((booking) => booking.organizationId === occurrence.organizationId);
     const activeLinkedBookings = linkedBookings.filter(
       (booking) =>
@@ -755,12 +917,10 @@ const HANDLERS: Record<string, DomainEventHandler> = {
         addRecipient(profileId);
       }
     } else {
-      const registrations = await ctx.db
-        .query("registrations")
-        .withIndex("by_occurrence_status", (q) =>
-          q.eq("occurrenceId", occurrence._id),
-        )
-        .collect();
+      const registrations = await loadOccurrenceRegistrationsBounded(
+        ctx,
+        occurrence._id,
+      );
       for (const registration of registrations) {
         if (registration.organizationId !== occurrence.organizationId) {
           continue;
@@ -797,7 +957,10 @@ const HANDLERS: Record<string, DomainEventHandler> = {
     }
   },
   "booking.updated": async (payload, ctx, event) => {
-    const { booking } = await loadBookingForEvent(ctx, payload, event);
+    const loaded = await loadBookingForEventSafe(ctx, payload, event);
+    if (!loaded) return;
+    const { booking } = loaded;
+    if (CLOSED_BOOKING_STATUSES.has(booking.status)) return;
     const { conversationId, threadId } = await bookingThreadForEvent(
       ctx,
       booking,
@@ -831,6 +994,13 @@ export const listDueDomainEventIds = internalQuery({
       )
       .order("asc")
       .take(args.limit);
+    // Deterministic per-aggregate creation order (stable id tie-break) so an
+    // older pending event is attempted before a newer one for same aggregate.
+    rows.sort(
+      (a, b) =>
+        a._creationTime - b._creationTime ||
+        (a._id < b._id ? -1 : a._id > b._id ? 1 : 0),
+    );
     return rows.map((row) => row._id);
   },
 });
@@ -846,7 +1016,7 @@ export const countDueDomainEvents = internalQuery({
       .withIndex("by_due", (q) =>
         q.eq("consumedAt", 0).lte("nextAttemptAt", args.now),
       )
-      .collect();
+      .take(MAX_DUE_COUNT_SCAN + 1);
     return rows.length;
   },
 });
@@ -935,6 +1105,54 @@ export const applyDomainEventInternal = internalMutation({
     if (args.now !== undefined && (event.nextAttemptAt ?? 0) > args.now) {
       return { status: "skipped" };
     }
+    // Archived/deleted organization: never run handlers or enqueue webhooks;
+    // consume the event with an auditable skip marker.
+    if (event.organizationId !== undefined) {
+      const organization = await ctx.db.get(
+        "organizations",
+        event.organizationId,
+      );
+      if (!organization || organization.status === "archived") {
+        await ctx.db.patch("domainEvents", event._id, {
+          consumedAt: now,
+          nextAttemptAt: 0,
+          lastError: "organization archived (skipped)",
+        });
+        if (organization) {
+          await writeAudit(ctx, {
+            organizationId: event.organizationId,
+            action: "domainEvent.skipped",
+            targetType: "domainEvent",
+            targetId: event._id,
+            details: `${event.eventType}: organization archived (skipped)`,
+          });
+        }
+        return { status: "skipped" };
+      }
+    }
+    // Per-aggregate ordering: if an older unconsumed event exists for the same
+    // organization/aggregate/type/id, defer this event without burning an
+    // attempt so handlers never observe newer state before older transitions.
+    const olderEvents = await ctx.db
+      .query("domainEvents")
+      .withIndex("by_aggregate", (q) =>
+        q
+          .eq("aggregateType", event.aggregateType)
+          .eq("aggregateId", event.aggregateId)
+          .lt("_creationTime", event._creationTime),
+      )
+      .order("asc")
+      .take(MAX_AGGREGATE_ORDER_SCAN);
+    if (
+      olderEvents.some(
+        (older) =>
+          older._id !== event._id &&
+          older.consumedAt === 0 &&
+          older.organizationId === event.organizationId,
+      )
+    ) {
+      return { status: "skipped" };
+    }
     const handler = getHandler(event.eventType);
     if (!handler) {
       throw new Error(`No handler registered for ${event.eventType}`);
@@ -961,6 +1179,7 @@ export const applyDomainEventInternal = internalMutation({
       attempts: (event.attempts ?? 0) + 1,
       nextAttemptAt: 0,
       lastError: undefined,
+      deadLetteredAt: undefined,
     });
     return { status: "processed" };
   },
@@ -1003,6 +1222,7 @@ export const recordDomainEventFailure = internalMutation({
         ? args.now
         : args.now + retryBackoffSeconds(attempts - 1) * 1000,
       lastError,
+      ...(dead ? { deadLetteredAt: args.now } : {}),
     });
     if (dead) {
       await writeAudit(ctx, {
@@ -1017,6 +1237,41 @@ export const recordDomainEventFailure = internalMutation({
       );
     }
     return { recorded: true, attempts, deadLettered: dead };
+  },
+});
+
+export const requeueDeadLetterEvent = authzMutation({
+  args: { eventId: v.id("domainEvents") },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "session.manage");
+    const event = await ctx.db.get("domainEvents", args.eventId);
+    if (!event || event.organizationId !== org._id) {
+      throw new ConvexError("Domain event not found in this organization");
+    }
+    const isDeadLettered =
+      event.consumedAt !== 0 &&
+      (event.deadLetteredAt !== undefined ||
+        (event.attempts >= MAX_EVENT_ATTEMPTS && Boolean(event.lastError)));
+    if (!isDeadLettered) {
+      throw new ConvexError("Domain event is not dead-lettered");
+    }
+    await ctx.db.patch("domainEvents", event._id, {
+      consumedAt: 0,
+      attempts: 0,
+      nextAttemptAt: 0,
+      lastError: undefined,
+      deadLetteredAt: undefined,
+    });
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: ctx.actor.profile._id,
+      action: "domainEvent.requeued",
+      targetType: "domainEvent",
+      targetId: event._id,
+      details: event.eventType,
+    });
+    return { eventId: event._id, requeued: true as const };
   },
 });
 

@@ -3,7 +3,12 @@ import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { checkInCodeFor } from "../shared/checkin";
 import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
-import { setupUsers } from "./helper";
+import { resolveTestSubject, setupUsers } from "./helper";
+import { enableUnmoderatedTextForTests } from "./testEnv";
+
+// Phase 5 publishing/registration fixtures create benign event/catalog text;
+// text moderation is covered fail-closed in phase7ModerationQueue.test.ts.
+enableUnmoderatedTextForTests();
 
 const HOUR = 3600_000;
 const DAY = 86_400_000;
@@ -26,7 +31,9 @@ async function profileIdBySubject(
   const id = await t.run(async (ctx) => {
     const profile = await ctx.db
       .query("userProfile")
-      .withIndex("by_userId", (q) => q.eq("userId", subject))
+      .withIndex("by_userId", (q) =>
+        q.eq("userId", resolveTestSubject(t, subject)),
+      )
       .first();
     return profile?._id;
   });
@@ -51,18 +58,33 @@ async function inviteMember(
   organizationId: Id<"organizations">,
   email: string,
   role: "member" | "staff",
-  accepter:
+  _accepter:
     | Ctx["tHarley"]
     | Ctx["tAera"]
     | Ctx["tMaker"]
     | ReturnType<Ctx["t"]["withIdentity"]>,
 ) {
-  const { invitationId } = await ctx.tMaker.mutation(
-    api.identity.memberships.inviteMember,
-    { organizationId, email, role },
-  );
-  await accepter.mutation(api.identity.memberships.acceptInvitation, {
-    invitationId,
+  // Fixture membership: registration/feedback tests exercise event ops, not
+  // Better Auth invitation acceptance.
+  await ctx.t.run(async (c) => {
+    const profiles = await c.db.query("userProfile").collect();
+    const profile = profiles.find(
+      (p) => p.email.trim().toLowerCase() === email.trim().toLowerCase(),
+    );
+    if (!profile) throw new Error(`profile missing for ${email}`);
+    const existing = await c.db
+      .query("memberships")
+      .withIndex("by_org_user", (q) =>
+        q.eq("organizationId", organizationId).eq("userProfileId", profile._id),
+      )
+      .first();
+    if (existing) return;
+    await c.db.insert("memberships", {
+      organizationId,
+      userProfileId: profile._id,
+      role,
+      status: "active",
+    });
   });
 }
 
@@ -255,6 +277,7 @@ describe("Phase 5 publishing & discovery", () => {
       websiteUrl: "https://example.org/lab",
       timeZone: "Asia/Manila",
       publicEventTypeCount: 0,
+      truncated: false,
     });
     expect(
       await ctx.t.query(api.publishing.discovery.getPublicOrganization, {
@@ -533,6 +556,7 @@ describe("Phase 5 publishing & discovery", () => {
         "availableDays",
         "materials",
         "resources",
+        "truncated",
       ].sort(),
     );
     expect(first).toEqual({
@@ -555,6 +579,7 @@ describe("Phase 5 publishing & discovery", () => {
       availableDays: [],
       materials: [],
       resources: [],
+      truncated: false,
     });
     // Public DTO must not leak inventory or internal cost fields.
     expect(first).not.toHaveProperty("costPerUnitCents");
@@ -647,12 +672,20 @@ describe("Phase 5 publishing & discovery", () => {
         endsAt: start + HOUR,
         capacity: 5,
         remainingCapacity: 5,
+        truncated: false,
       },
     ]);
     expect(
       Object.keys(publicDetail?.upcomingOccurrences[0] ?? {}).sort(),
     ).toEqual(
-      ["_id", "capacity", "endsAt", "remainingCapacity", "startsAt"].sort(),
+      [
+        "_id",
+        "capacity",
+        "endsAt",
+        "remainingCapacity",
+        "startsAt",
+        "truncated",
+      ].sort(),
     );
     const unlistedDetail = await ctx.t.query(
       api.publishing.discovery.getPublicEventType,
@@ -1280,11 +1313,12 @@ describe("Phase 5 registration ops", () => {
     if (!oldCode) throw new Error("original code missing");
     expect(oldCode).toBe(checkInCodeFor(reg.registrationId, harleyId));
 
+    // Ordinary member (not participant, not staff) cannot transfer.
     await expect(
-      ctx.tAera.mutation(api.events.registrations.transferRegistration, {
+      dana.t.mutation(api.events.registrations.transferRegistration, {
         organizationId,
         registrationId: reg.registrationId,
-        targetProfileId: dana.id,
+        targetProfileId: ctx.makerId,
       }),
     ).rejects.toThrow(/Forbidden/);
     await expect(
@@ -1491,28 +1525,23 @@ describe("Phase 5 registration ops", () => {
       capacity: 5,
       visibility: "private",
     });
-    await ctx.tMaker.mutation(api.bookings.bookings.createBooking, {
-      organizationId,
-      kind: "event",
-      eventTypeId: privateEvent.eventTypeId,
-      occurrenceId: privateEvent.occurrence._id,
-      participantProfileId: harleyId,
-      title: "Private seat",
-      description: "x",
-      lines: [],
+    const privateRegId = await ctx.t.run(async (c) => {
+      const id = await c.db.insert("registrations", {
+        organizationId,
+        occurrenceId: privateEvent.occurrence._id,
+        eventTypeId: privateEvent.eventTypeId,
+        participantProfileId: harleyId,
+        status: "registered",
+      });
+      await c.db.patch("registrations", id, {
+        checkInCode: checkInCodeFor(id, harleyId),
+      });
+      return id;
     });
-    const privateRegs = await ctx.tMaker.query(
-      api.events.registrations.listRegistrationsForOccurrence,
-      { organizationId, occurrenceId: privateEvent.occurrence._id },
-    );
-    const privateReg = privateRegs.find(
-      (r) => r.participantProfileId === harleyId,
-    );
-    if (!privateReg) throw new Error("private registration missing");
     await expect(
       ctx.tHarley.mutation(api.events.registrations.transferRegistration, {
         organizationId,
-        registrationId: privateReg._id,
+        registrationId: privateRegId,
         targetProfileId: dana.id,
       }),
     ).rejects.toThrow(/private/);
@@ -1520,7 +1549,7 @@ describe("Phase 5 registration ops", () => {
       api.events.registrations.transferRegistration,
       {
         organizationId,
-        registrationId: privateReg._id,
+        registrationId: privateRegId,
         targetProfileId: dana.id,
       },
     );
@@ -1574,6 +1603,26 @@ describe("Phase 5 registration ops", () => {
 
     const actions = await auditActions(ctx.t, organizationId);
     expect(actions).toContain("registration.transferred");
+
+    // Platform-admin org member is allowed on transfer despite member role.
+    const adminEvent = await createEvent(ctx, organizationId, {
+      slug: "transfer-platform-admin",
+      name: "Transfer Platform Admin",
+      capacity: 5,
+    });
+    const adminReg = await ctx.tHarley.mutation(
+      api.events.registrations.registerForOccurrence,
+      { organizationId, occurrenceId: adminEvent.occurrence._id },
+    );
+    const adminMoved = await ctx.tAera.mutation(
+      api.events.registrations.transferRegistration,
+      {
+        organizationId,
+        registrationId: adminReg.registrationId,
+        targetProfileId: dana.id,
+      },
+    );
+    expect(adminMoved.status).toBe("registered");
 
     // Cross-org isolation.
     const otherOrg = await createOrg(ctx, "Other Transfer Org");

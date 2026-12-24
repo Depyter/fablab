@@ -1,7 +1,11 @@
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { flushScheduledFunctions, setupUsers } from "./helper";
+import {
+  flushScheduledFunctions,
+  resolveTestSubject,
+  setupUsers,
+} from "./helper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 
@@ -12,7 +16,9 @@ async function profileIdBySubject(
   const id = await t.run(async (ctx) => {
     const profile = await ctx.db
       .query("userProfile")
-      .withIndex("by_userId", (q) => q.eq("userId", subject))
+      .withIndex("by_userId", (q) =>
+        q.eq("userId", resolveTestSubject(t, subject)),
+      )
       .first();
     return profile?._id;
   });
@@ -54,18 +60,33 @@ async function createOrg(
 }
 
 async function inviteAs(
-  inviter: Ctx["tMaker"],
+  _inviter: Ctx["tMaker"],
   organizationId: Id<"organizations">,
   email: string,
   role: "member" | "staff",
-  accepter: ReturnType<Ctx["t"]["withIdentity"]>,
+  _accepter: ReturnType<Ctx["t"]["withIdentity"]>,
 ) {
-  const { invitationId } = await inviter.mutation(
-    api.identity.memberships.inviteMember,
-    { organizationId, email, role },
-  );
-  await accepter.mutation(api.identity.memberships.acceptInvitation, {
-    invitationId,
+  // Fixture membership: these tests exercise files moderation/admin behavior,
+  // not Better Auth invitation acceptance.
+  await _inviter.run(async (c) => {
+    const profiles = await c.db.query("userProfile").collect();
+    const profile = profiles.find(
+      (p) => p.email.trim().toLowerCase() === email.trim().toLowerCase(),
+    );
+    if (!profile) throw new Error(`profile missing for ${email}`);
+    const existing = await c.db
+      .query("memberships")
+      .withIndex("by_org_user", (q) =>
+        q.eq("organizationId", organizationId).eq("userProfileId", profile._id),
+      )
+      .first();
+    if (existing) return;
+    await c.db.insert("memberships", {
+      organizationId,
+      userProfileId: profile._id,
+      role,
+      status: "active",
+    });
   });
 }
 
@@ -74,7 +95,7 @@ async function insertFile(
   args: {
     uploadedBy: Id<"userProfile">;
     name: string;
-    moderationStatus: "pending" | "clean" | "flagged" | "skipped";
+    moderationStatus: "pending" | "clean" | "flagged" | "failed" | "skipped";
     status?: "pending" | "claimed" | "flagged";
     organizationId?: Id<"organizations">;
     moderationCategories?: string;
@@ -424,6 +445,174 @@ describe("filesGateway/admin moderation queue", () => {
     expect(rows[0]?.originalName).toBe("bulk-304.png");
     const names = rows.map((r) => r.originalName);
     expect(names).toContain("bulk-300.png");
+  });
+
+  test("untagged uploads are visible only to staff of the uploader's default active organization (N1)", async () => {
+    const ctx = await setupUsers();
+    const defaultOrg = await createOrg(ctx, "Untagged Default Org");
+    const otherOrg = await createOrg(ctx, "Untagged Other Org");
+
+    const uploader = await createExtraUser(
+      ctx,
+      "multi-org-uploader",
+      "Multi Org Uploader",
+      "multi-org-uploader@example.test",
+    );
+    await inviteAs(
+      ctx.tMaker,
+      defaultOrg,
+      "multi-org-uploader@example.test",
+      "member",
+      uploader.t,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await inviteAs(
+      ctx.tMaker,
+      otherOrg,
+      "multi-org-uploader@example.test",
+      "member",
+      uploader.t,
+    );
+
+    const defaultStaff = await createExtraUser(
+      ctx,
+      "default-org-staff",
+      "Default Staff",
+      "default-org-staff@example.test",
+    );
+    await inviteAs(
+      ctx.tMaker,
+      defaultOrg,
+      "default-org-staff@example.test",
+      "staff",
+      defaultStaff.t,
+    );
+    const otherStaff = await createExtraUser(
+      ctx,
+      "other-org-staff",
+      "Other Staff",
+      "other-org-staff@example.test",
+    );
+    await inviteAs(
+      ctx.tMaker,
+      otherOrg,
+      "other-org-staff@example.test",
+      "staff",
+      otherStaff.t,
+    );
+    // Platform admin with explicit membership in the non-default org.
+    await inviteAs(
+      ctx.tMaker,
+      otherOrg,
+      "delivered+aera@resend.dev",
+      "staff",
+      ctx.tAera,
+    );
+
+    const uploadId = await insertFile(ctx.t, {
+      uploadedBy: uploader.id,
+      name: "multi-org-untagged.png",
+      moderationStatus: "pending",
+    });
+
+    // Non-default org staff cannot see the untagged upload.
+    expect(
+      await otherStaff.t.query(api.filesGateway.admin.listModeratableFiles, {
+        organizationId: otherOrg,
+      }),
+    ).toEqual([]);
+
+    // Default org staff sees it.
+    const defaultRows = await defaultStaff.t.query(
+      api.filesGateway.admin.listModeratableFiles,
+      { organizationId: defaultOrg },
+    );
+    expect(defaultRows.map((row) => row.fileId)).toContain(uploadId);
+
+    // Platform admins retain visibility even outside the default org.
+    const adminRows = await ctx.tAera.query(
+      api.filesGateway.admin.listModeratableFiles,
+      { organizationId: otherOrg },
+    );
+    expect(adminRows.map((row) => row.fileId)).toContain(uploadId);
+
+    // Uploader resolves its own untagged file through the gateway status API.
+    const uploaderStatuses = await uploader.t.query(
+      api.filesGateway.files.getFileStatuses,
+      { fileIds: [uploadId] },
+    );
+    expect(uploaderStatuses.map((row) => row.fileId)).toEqual([uploadId]);
+
+    // Archiving the default org promotes the next active org to default, so
+    // staff of that org now see the untagged upload.
+    await ctx.tMaker.mutation(api.identity.organizations.archiveOrganization, {
+      organizationId: defaultOrg,
+    });
+    const afterArchive = await otherStaff.t.query(
+      api.filesGateway.admin.listModeratableFiles,
+      { organizationId: otherOrg },
+    );
+    expect(afterArchive.map((row) => row.fileId)).toContain(uploadId);
+  });
+
+  test("failed moderation records are listable, filtered and retryable", async () => {
+    const { ctx, orgA, staff } = await setupQueue();
+    const ownerId = await profileIdBySubject(ctx.t, "3");
+    const failedId = await insertFile(ctx.t, {
+      uploadedBy: ownerId,
+      organizationId: orgA,
+      name: "failed.png",
+      moderationStatus: "failed",
+      moderationCategories: "moderation-unavailable",
+    });
+
+    const failedRows = await staff.t.query(
+      api.filesGateway.admin.listModeratableFiles,
+      { organizationId: orgA, moderationStatus: "failed" },
+    );
+    expect(failedRows.map((row) => row.fileId)).toEqual([failedId]);
+    expect(failedRows[0]).toMatchObject({
+      moderationStatus: "failed",
+      moderationCategories: "moderation-unavailable",
+    });
+
+    const retried = await staff.t.mutation(
+      api.filesGateway.admin.retryFileModeration,
+      { organizationId: orgA, fileId: failedId },
+    );
+    expect(retried).toEqual({ fileId: failedId, scheduled: true });
+    const afterRetry = await ctx.t.run((c) =>
+      c.db.get("fileRecords", failedId),
+    );
+    expect(afterRetry?.moderationStatus).toBe("pending");
+    expect(afterRetry?.moderatedAt).toBeUndefined();
+    expect(afterRetry?.moderationCategories).toBeUndefined();
+
+    await flushScheduledFunctions(ctx.t);
+    const afterFlush = await ctx.t.run((c) =>
+      c.db.get("fileRecords", failedId),
+    );
+    expect(afterFlush?.moderationStatus).toBe("skipped");
+    const audits = await ctx.t.run(async (c) =>
+      c.db
+        .query("auditEvents")
+        .withIndex("by_org", (q) => q.eq("organizationId", orgA))
+        .collect(),
+    );
+    expect(
+      audits.find(
+        (row) =>
+          row.action === "files.moderationRetryScheduled" &&
+          row.targetId === failedId &&
+          row.details === "previous=failed",
+      ),
+    ).toBeDefined();
+    expect(
+      audits.find(
+        (row) =>
+          row.action === "files.moderationSkipped" && row.targetId === failedId,
+      ),
+    ).toBeDefined();
   });
 
   test("retry of a deleted record throws not-found", async () => {

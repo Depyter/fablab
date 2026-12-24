@@ -794,6 +794,41 @@ describe("commerce extensions", () => {
     expect(() => allocateCents(10, [0, 0])).toThrow(/positive/);
   });
 
+  it("computeRefund rejects non-finite/unsafe timestamps instead of mis-tiering", () => {
+    const tiers = [{ minMinutesBefore: 0, refundBp: 5000 }];
+    for (const bad of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+      1.5,
+    ]) {
+      expect(() =>
+        computeRefund({
+          paidCents: 10_000,
+          eventStartTime: bad,
+          now: 0,
+          tiers,
+        }),
+      ).toThrow(/safe integer timestamp/);
+      expect(() =>
+        computeRefund({
+          paidCents: 10_000,
+          eventStartTime: 0,
+          now: bad,
+          tiers,
+        }),
+      ).toThrow(/safe integer timestamp/);
+    }
+    expect(() =>
+      computeRefund({
+        paidCents: -1,
+        eventStartTime: 0,
+        now: 0,
+        tiers,
+      }),
+    ).toThrow(/minor units/);
+  });
+
   it("property: allocation always sums exactly; refunds stay within [0, paid]", () => {
     fc.assert(
       fc.property(

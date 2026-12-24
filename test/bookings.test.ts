@@ -2,7 +2,16 @@ import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
-import { flushScheduledFunctions, setupUsers } from "./helper";
+import {
+  flushScheduledFunctions,
+  resolveTestSubject,
+  setupUsers,
+} from "./helper";
+import { enableUnmoderatedTextForTests } from "./testEnv";
+
+// Bookings tests exercise benign content; text moderation itself is covered
+// fail-closed in phase7ModerationQueue.test.ts.
+enableUnmoderatedTextForTests();
 
 const HOUR = 3600_000;
 const DAY = 86_400_000;
@@ -23,12 +32,20 @@ async function setupOrg(ctx: Ctx) {
     api.identity.organizations.createOrganization,
     { name: "Booking Lab" },
   );
-  const { invitationId } = await ctx.tMaker.mutation(
-    api.identity.memberships.inviteMember,
-    { organizationId, email: "delivered+harley@resend.dev", role: "member" },
-  );
-  await ctx.tHarley.mutation(api.identity.memberships.acceptInvitation, {
-    invitationId,
+  await ctx.t.run(async (c) => {
+    const profile = await c.db
+      .query("userProfile")
+      .withIndex("by_userId", (q) =>
+        q.eq("userId", resolveTestSubject(ctx.t, "1")),
+      )
+      .first();
+    if (!profile) throw new Error("harley profile missing");
+    await c.db.insert("memberships", {
+      organizationId,
+      userProfileId: profile._id,
+      role: "member",
+      status: "active",
+    });
   });
   return organizationId;
 }

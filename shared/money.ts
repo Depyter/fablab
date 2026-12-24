@@ -5,6 +5,8 @@
 
 export type TimeUnit = "minute" | "hour" | "day";
 
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
 /** Minor-unit exponent for common currencies (digits after the decimal point). */
 export function currencyExponent(currency: string): number {
   const code = currency.toUpperCase();
@@ -19,6 +21,15 @@ export function isCents(value: number): boolean {
   return Number.isSafeInteger(value) && value >= 0;
 }
 
+export function assertSafeMoney(value: number, label = "money amount"): number {
+  if (!isCents(value)) {
+    throw new Error(
+      `${label} must be a non-negative integer amount of minor units within the safe integer range, got ${value}`,
+    );
+  }
+  return value;
+}
+
 export function assertCents(value: number, field: string): number {
   if (!isCents(value)) {
     throw new Error(
@@ -26,6 +37,64 @@ export function assertCents(value: number, field: string): number {
     );
   }
   return value;
+}
+
+/**
+ * Exact round-half-up(a * b / c) over non-negative integers using BigInt.
+ * Never uses float division for rounding. Throws on invalid operands or when
+ * the rounded result does not fit in a safe integer.
+ */
+export function mulDivRoundHalfUp(a: number, b: number, c: number): number {
+  if (!Number.isSafeInteger(a) || a < 0) {
+    throw new Error(`a must be a non-negative safe integer, got ${a}`);
+  }
+  if (!Number.isSafeInteger(b) || b < 0) {
+    throw new Error(`b must be a non-negative safe integer, got ${b}`);
+  }
+  if (!Number.isSafeInteger(c) || c <= 0) {
+    throw new Error(`c must be a positive safe integer, got ${c}`);
+  }
+  const numerator = BigInt(a) * BigInt(b);
+  const denominator = BigInt(c);
+  const q = numerator / denominator;
+  const r = numerator % denominator;
+  const rounded = q + (r * 2n >= denominator ? 1n : 0n);
+  if (rounded > MAX_SAFE_BIGINT) {
+    throw new Error(
+      `rounded result exceeds safe integer range: ${rounded.toString()}`,
+    );
+  }
+  return Number(rounded);
+}
+
+/** Checked sum of two non-negative safe-integer money amounts. */
+export function safeAddMoney(
+  a: number,
+  b: number,
+  label = "money sum",
+): number {
+  assertSafeMoney(a, `${label} (left operand)`);
+  assertSafeMoney(b, `${label} (right operand)`);
+  const sum = BigInt(a) + BigInt(b);
+  if (sum > MAX_SAFE_BIGINT) {
+    throw new Error(`${label} exceeds safe integer range`);
+  }
+  return Number(sum);
+}
+
+/** Checked product of two non-negative safe-integer money factors. */
+export function safeMulMoney(
+  a: number,
+  b: number,
+  label = "money product",
+): number {
+  assertSafeMoney(a, `${label} (left factor)`);
+  assertSafeMoney(b, `${label} (right factor)`);
+  const product = BigInt(a) * BigInt(b);
+  if (product > MAX_SAFE_BIGINT) {
+    throw new Error(`${label} exceeds safe integer range`);
+  }
+  return Number(product);
 }
 
 export function unitToMinutes(unit: string): number {
@@ -51,6 +120,38 @@ export function durationUnitsFromMinutes(
   unit: TimeUnit,
 ): number {
   return minutes / unitToMinutes(unit);
+}
+
+/**
+ * Exact time cost in minor units for a rate per `unitName`.
+ * Requires durationMinutes to resolve to whole milliseconds (e.g. 0.5 min,
+ * 1.1 min, integer minutes); finer fractions are rejected rather than rounded
+ * in floating point. Rounding is round-half-up via mulDivRoundHalfUp.
+ */
+export function timeRateCostCents(
+  rateCents: number,
+  durationMinutes: number,
+  unitName: string,
+): number {
+  const rate = assertSafeMoney(rateCents, "rateCents");
+  if (
+    typeof durationMinutes !== "number" ||
+    !Number.isFinite(durationMinutes) ||
+    durationMinutes < 0
+  ) {
+    throw new Error(
+      `durationMinutes must be a finite number >= 0, got ${durationMinutes}`,
+    );
+  }
+  const minutesPerUnit = unitToMinutes(unitName);
+  const durationMs = durationMinutes * 60_000;
+  if (!Number.isFinite(durationMs) || durationMs > Number.MAX_SAFE_INTEGER) {
+    throw new Error("duration cost exceeds safe integer range");
+  }
+  if (!Number.isInteger(durationMs)) {
+    throw new Error("durationMinutes must resolve to whole milliseconds");
+  }
+  return mulDivRoundHalfUp(rate, durationMs, minutesPerUnit * 60_000);
 }
 
 /** "Default"/empty variant means the base price. Unknown variants fall back to base (legacy FabLab behavior; generic by convention). */

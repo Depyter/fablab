@@ -3,7 +3,16 @@ import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
 import { signWebhookPayload, verifyWebhookSignature } from "../shared/webhook";
-import { flushScheduledFunctions, setupUsers } from "./helper";
+import {
+  flushScheduledFunctions,
+  resolveTestSubject,
+  setupUsers,
+} from "./helper";
+import { enableUnmoderatedTextForTests } from "./testEnv";
+
+// Phase 6 announcements/reporting/webhook fixtures create benign event and
+// booking text; text moderation is covered fail-closed in phase7ModerationQueue.
+enableUnmoderatedTextForTests();
 
 const HOUR = 3600_000;
 const DAY = 86_400_000;
@@ -26,7 +35,9 @@ async function profileIdBySubject(
   const id = await t.run(async (ctx) => {
     const profile = await ctx.db
       .query("userProfile")
-      .withIndex("by_userId", (q) => q.eq("userId", subject))
+      .withIndex("by_userId", (q) =>
+        q.eq("userId", resolveTestSubject(t, subject)),
+      )
       .first();
     return profile?._id;
   });
@@ -46,19 +57,34 @@ async function inviteMember(
   ctx: Ctx,
   organizationId: Id<"organizations">,
   email: string,
-  role: "member" | "staff",
-  accepter:
+  role: "member" | "staff" | "admin",
+  _accepter:
     | Ctx["tHarley"]
     | Ctx["tAera"]
     | Ctx["tMaker"]
     | ReturnType<Ctx["t"]["withIdentity"]>,
 ) {
-  const { invitationId } = await ctx.tMaker.mutation(
-    api.identity.memberships.inviteMember,
-    { organizationId, email, role },
-  );
-  await accepter.mutation(api.identity.memberships.acceptInvitation, {
-    invitationId,
+  // Fixture membership: tests in this suite exercise notify/announcement/webhook
+  // behavior, not Better Auth invitation acceptance.
+  await ctx.t.run(async (c) => {
+    const profiles = await c.db.query("userProfile").collect();
+    const profile = profiles.find(
+      (p) => p.email.trim().toLowerCase() === email.trim().toLowerCase(),
+    );
+    if (!profile) throw new Error(`profile missing for ${email}`);
+    const existing = await c.db
+      .query("memberships")
+      .withIndex("by_org_user", (q) =>
+        q.eq("organizationId", organizationId).eq("userProfileId", profile._id),
+      )
+      .first();
+    if (existing) return;
+    await c.db.insert("memberships", {
+      organizationId,
+      userProfileId: profile._id,
+      role,
+      status: "active",
+    });
   });
 }
 
@@ -192,9 +218,12 @@ async function bookingWithTicket(
     title: string;
     occurrenceId?: Id<"occurrences">;
     kind?: "event" | "service_job";
+    startsAt?: number;
+    endsAt?: number;
   },
 ) {
-  const start = nextMonday9am() + 7 * DAY;
+  const start = args.startsAt ?? nextMonday9am() + 7 * DAY;
+  const end = args.endsAt ?? start + HOUR;
   return actor.mutation(api.bookings.bookings.createBooking, {
     organizationId: args.organizationId,
     kind: args.kind ?? "event",
@@ -204,7 +233,7 @@ async function bookingWithTicket(
       : {}),
     title: args.title,
     description: "x",
-    lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR }],
+    lines: [{ itemId: "ticket", startsAt: start, endsAt: end }],
   });
 }
 
@@ -821,6 +850,8 @@ describe("Phase 6 reporting exports", () => {
       organizationId,
       eventTypeId: mainEvent.eventTypeId,
       occurrenceId: mainEvent.occurrence._id,
+      startsAt: mainEvent.occurrence.startsAt,
+      endsAt: mainEvent.occurrence.endsAt,
       title: "Paid event",
     });
     await ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
@@ -1277,7 +1308,9 @@ describe("Phase 6 webhooks", () => {
     const updatedAudit = (await auditActions(ctx.t, organizationId)).find(
       (a) => a.action === "webhookEndpoint.updated",
     );
-    expect(updatedAudit?.details).toBe("url,description,active,events");
+    expect(updatedAudit?.details).toBe(
+      "changed=url,description,active,events url=https://hooks.example.org/v2 events=booking.created active=false",
+    );
     await expect(
       ctx.tMaker.mutation(api.webhooks.endpoints.updateWebhookEndpoint, {
         organizationId,
@@ -1613,7 +1646,7 @@ describe("Phase 6 webhooks", () => {
       true,
     );
     for (const row of due) {
-      expect(row.leaseUntil).toBe(eventNow + 2000 + 90_000);
+      expect(row.leaseUntil).toBe(eventNow + 2000 + 60_000 + 10 * 20_000);
     }
     await expect(
       ctx.t.mutation(internal.webhooks.delivery.claimDueWebhookDeliveries, {
@@ -2333,6 +2366,8 @@ describe("Phase 6 authz wrappers and guards", () => {
       organizationId,
       eventTypeId,
       occurrenceId: occurrence._id,
+      startsAt: occurrence.startsAt,
+      endsAt: occurrence.endsAt,
       title: "Authz booking",
     });
     const intent = await ctx.tHarley.mutation(
@@ -2484,17 +2519,13 @@ describe("Phase 6 authz wrappers and guards", () => {
       "staff",
       staff.t,
     );
-    const { invitationId } = await ctx.tMaker.mutation(
-      api.identity.memberships.inviteMember,
-      {
-        organizationId,
-        email: "delivered+admin@resend.dev",
-        role: "admin",
-      },
+    await inviteMember(
+      ctx,
+      organizationId,
+      "delivered+admin@resend.dev",
+      "admin",
+      admin.t,
     );
-    await admin.t.mutation(api.identity.memberships.acceptInvitation, {
-      invitationId,
-    });
     const endpoint = await ctx.tMaker.mutation(
       api.webhooks.endpoints.createWebhookEndpoint,
       {
@@ -2564,7 +2595,9 @@ describe("Phase 6 review regression fixes", () => {
       priceBookId,
     });
 
-    // Unverified -> staff confirms -> participant retries the same payment.
+    // Unverified -> staff confirms; replaying the same unverified request now
+    // conflicts with the recorded payment state (must not silently dedupe a
+    // stale unverified retry as if it were still unverified).
     const b1 = await bookingWithTicket(ctx.tHarley, {
       organizationId,
       eventTypeId,
@@ -2586,23 +2619,15 @@ describe("Phase 6 review regression fixes", () => {
       { organizationId, paymentId: first.paymentId },
     );
     expect(confirmed.totalPaidCents).toBe(4000);
-    const replayAfterConfirm = await ctx.tHarley.mutation(
-      api.bookings.payments.recordPayment,
-      {
+    await expect(
+      ctx.tHarley.mutation(api.bookings.payments.recordPayment, {
         organizationId,
         bookingId: b1.bookingId,
         amountCents: 4000,
         mode: "gcash",
         reference: "replay-confirm-1",
-      },
-    );
-    expect(replayAfterConfirm).toMatchObject({
-      paymentId: first.paymentId,
-      totalPaidCents: 4000,
-      bookingStatus: "pending",
-      paymentStatus: "recorded",
-      deduplicated: true,
-    });
+      }),
+    ).rejects.toThrow(/Duplicate payment reference.*recorded/);
     expect(
       await ctx.t.run((c) =>
         c.db
@@ -3161,7 +3186,7 @@ describe("Phase 6 review regression fixes", () => {
     ).toHaveLength(2);
     expect(claimedIds).not.toContain(seeded.leasedId);
     for (const row of claimed.deliveries) {
-      expect(row.leaseUntil).toBe(now + 90_000);
+      expect(row.leaseUntil).toBe(now + 140_000);
     }
     expect(
       claimed.endpoints.find((e) => e._id === endpoint.endpointId)?.secret,
@@ -3176,13 +3201,15 @@ describe("Phase 6 review regression fixes", () => {
     ]);
 
     // After lease expiry all rows are eligible again.
+    const expiredAt = now + 260_000;
     const expiredClaim = await ctx.t.mutation(
       internal.webhooks.delivery.claimDueWebhookDeliveries,
-      { limit: 10, now: now + 90_000 },
+      { limit: 10, now: expiredAt },
     );
     expect(expiredClaim.deliveries).toHaveLength(6);
+    const expiredLeaseUntil = expiredAt + 260_000;
     for (const row of expiredClaim.deliveries) {
-      expect(row.leaseUntil).toBe(now + 180_000);
+      expect(row.leaseUntil).toBe(expiredLeaseUntil);
     }
 
     const firstClaimed = claimed.deliveries.find((d) =>
@@ -3195,7 +3222,7 @@ describe("Phase 6 review regression fixes", () => {
       {
         deliveryId: firstClaimed._id,
         success: true,
-        now: now + 90_000,
+        now: expiredAt,
         leaseToken: firstClaimed.leaseUntil,
       },
     );
@@ -3206,7 +3233,7 @@ describe("Phase 6 review regression fixes", () => {
     expect(row).toMatchObject({
       status: "pending",
       attempts: 0,
-      leaseUntil: now + 180_000,
+      leaseUntil: expiredLeaseUntil,
     });
     // Omitting the token while a future lease exists is also a stale no-op.
     const noToken = await ctx.t.mutation(
@@ -3214,7 +3241,7 @@ describe("Phase 6 review regression fixes", () => {
       {
         deliveryId: firstClaimed._id,
         success: true,
-        now: now + 90_000,
+        now: expiredAt,
       },
     );
     expect(noToken).toMatchObject({ stale: true });
@@ -3223,8 +3250,8 @@ describe("Phase 6 review regression fixes", () => {
       {
         deliveryId: firstClaimed._id,
         success: true,
-        now: now + 90_000,
-        leaseToken: now + 180_000,
+        now: expiredAt,
+        leaseToken: expiredLeaseUntil,
       },
     );
     expect(success).toMatchObject({
@@ -3257,8 +3284,8 @@ describe("Phase 6 review regression fixes", () => {
       {
         deliveryId: pendingAfterDelete._id,
         success: true,
-        now: now + 90_000,
-        leaseToken: now + 180_000,
+        now: expiredAt,
+        leaseToken: expiredLeaseUntil,
       },
     );
     expect(missing).toBeNull();

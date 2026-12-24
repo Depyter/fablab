@@ -2,11 +2,14 @@
 // =================================================================
 // Sources modeled (branch rebuild/backend-v2):
 //   convex/identity/organizations.ts  createOrganization (privilege-gated),
-//                                     update/archive (owner-only policy)
+//                                     updateOrganization (owner/admin policy),
+//                                     archiveOrganization (owner-only policy +
+//                                     expire pending invitations)
 //   convex/identity/memberships.ts    inviteMember, acceptInvitation,
-//                                     updateMemberRole (last-owner guard),
-//                                     removeMember (last-owner guard),
-//                                     suspendMember / unsuspendMember
+//                                     revokeInvitation, updateMemberRole
+//                                     (last-owner guard), removeMember
+//                                     (last-owner guard), suspendMember /
+//                                     unsuspendMember, platform-admin overrides
 //   convex/identity/profiles.ts       requestBanUser (self-ban + last
 //                                     platform-admin guards), requestUnbanUser
 //   convex/lib/authz.ts               loadActor gate: active profile,
@@ -21,6 +24,16 @@
 // "platform.admin", which hasPlatformPrivilege treats as implying
 // "org.create"), user 2 has no privileges.
 //
+// Platform-admin override modeling: in organizations.ts update/archive and
+// memberships.ts invite still call requirePolicy (no platform.admin bypass).
+// updateMemberRole and removeMember bypass requirePolicy when the actor is a
+// platform admin; suspendMember/unsuspendMember authorize a platform admin
+// directly. Every org-scoped action still requires orgActorActive (an active
+// membership in the active org), so a platform admin acting with a plain
+// "member" org role can still update/remove members (subject to last-owner
+// guards) but cannot invite/update/archive the org without the right org role.
+// This is modeled in the action guards below.
+//
 // Simplifications (deliberate):
 //  1. Emails are user ids: an invitation slot is per participant and
 //     acceptInvitation's email-match check is implicit in the slot.
@@ -29,15 +42,18 @@
 //  2. One invitation slot per participant (the code's inviteMember rejects
 //     a duplicate pending, unexpired invitation for the same org+email, so
 //     at most one live pending invitation exists). Statuses modeled:
-//     "none", "pending", "accepted". "revoked" has no endpoint in Phase 1
-//     and "expired" is NOT persisted by the code: acceptInvitation patches
-//     status "expired" and then throws, and Convex rolls the patch back
-//     with the failed mutation (finding documented in the phase report;
-//     behavior is still correct because every later accept attempt takes
-//     the same throw path). Hence expiry is modeled as the boolean
-//     `invExpired` (set by tickInviteExpiry); accept is DISABLED when it
-//     is true (throws = no state change), and inviteMember's re-invite
-//     guard (`pending && expiresAt > now`) maps to
+//     "none", "pending", "accepted", "revoked", "expired".
+//     -- revokeInvitation patches a pending invitation to "revoked" (owner/
+//     admin policy); a pending expired invitation can still be revoked
+//     because the code checks only status == "pending".
+//     -- archiveOrganization persists "expired" on every pending invitation
+//     in the same transaction; modeled as a status rewrite for pending slots.
+//     -- acceptInvitation's lazy expiry currently throws without persisting
+//     status "expired" (Convex rolls back the failed mutation), so time
+//     passing is modeled by the boolean `invExpired` (set by
+//     tickInviteExpiry); accept is DISABLED when it is true (throws = no
+//     state change), and inviteMember's re-invite guard
+//     (`pending && expiresAt > now`) maps to
 //     `not(pending and not invExpired)`.
 //  3. Time and temporary bans: banExpiresAt expiry (helper.ts
 //     isSuspendedProfile lifts it logically) is omitted; bans are
@@ -48,9 +64,15 @@
 //  4. Privileges and profile existence are immutable after init (no
 //     endpoint grants platform.admin or deletes profiles). The membership
 //     roster is the state; `auditEvents`, memberships listing email
-//     visibility, org update fields, and the Level 1 policy matrix for
-//     booking/chat/catalog actions are out of scope (covered by
-//     shared/policy.test.ts's 900-combination exhaustive check).
+//     visibility, and the Level 1 policy matrix for booking/chat/catalog
+//     actions are out of scope (covered by shared/policy.test.ts's
+//     900-combination exhaustive check). updateOrganization models the
+//     name and timezone validation over finite valid input domains; org
+//     profile fields are abstracted (the guarded update is a stuttering
+//     validation gate because field values do not affect the lifecycle/
+//     membership/invitation invariants), slug is immutable after
+//     createOrganization (no update endpoint), and currency/description/
+//     websiteUrl validation are pure field validation omitted from state.
 //  5. Re-suspending an already-suspended member and banning an
 //     already-suspended profile are no-ops in state and disabled here;
 //     updateMemberRole to the current role is an early return in the code
@@ -64,6 +86,8 @@ module phase1_protocol {
   pure val PlatformAdmins = Set(0, 1)
   pure val InvitableRoles = Set("admin", "staff", "member")
   pure val AllRoles = Set("owner", "admin", "staff", "member")
+  pure val OrgNames = Set("FabLab", "Makerspace")
+  pure val OrgTimeZones = Set("Asia/Manila", "UTC")
 
   // ----- state ------------------------------------------------------------
   // organizations.status (single tracked org; "none" = not yet created)
@@ -111,6 +135,11 @@ module phase1_protocol {
   pure def orgActorActive(a: int, oStatus: str, accStatus: int -> str, mStatus: int -> str): bool =
     oStatus == "active" and accStatus.get(a) == "active" and mStatus.get(a) == "active"
 
+  // Archive expiry rewrite: every pending invitation becomes "expired".
+  pure def expirePendingInvitations(statuses: int -> str): int -> str =
+    Participants.fold(statuses, (acc, u) =>
+      if (acc.get(u) == "pending") acc.set(u, "expired") else acc)
+
   // ----- initialization -----------------------------------------------------
   action init = all {
     orgStatus' = "none",
@@ -124,7 +153,8 @@ module phase1_protocol {
 
   // ----- organizations -------------------------------------------------------
   // createOrganization: authz wrapper only (no orgId arg -> profile active),
-  // org.create privilege required, slug free (single org tracked).
+  // org.create privilege required, slug free (single org tracked). Defaults
+  // are modeled as name "FabLab", timezone "Asia/Manila".
   action createOrganization(a: int): bool = all {
     accountStatus.get(a) == "active",
     hasOrgCreatePrivilege(a),
@@ -138,8 +168,30 @@ module phase1_protocol {
     invExpired' = invExpired,
   }
 
+  // updateOrganization: policy org.update (owner/admin, no platform-admin
+  // bypass) and field-validation gates (name non-empty/valid, timezone valid)
+  // while org is active. The finite protocol state tracks lifecycle,
+  // membership and invitations; org profile field values are validation-only
+  // state whose write does not affect those invariants, so the update is
+  // modeled as a guarded stutter (still explores unauthorized/invalid inputs
+  // as disabled and keeps TLC's state space feasible).
+  action updateOrganization(a: int, newName: str, newTimeZone: str): bool = all {
+    orgActorActive(a, orgStatus, accountStatus, memberStatus),
+    policyAllows(memberRole.get(a), "org.update"),
+    OrgNames.contains(newName),
+    OrgTimeZones.contains(newTimeZone),
+    orgStatus' = orgStatus,
+    accountStatus' = accountStatus,
+    memberStatus' = memberStatus,
+    memberRole' = memberRole,
+    invStatus' = invStatus,
+    invRole' = invRole,
+    invExpired' = invExpired,
+  }
+
   // archiveOrganization: policy org.archive (owner only); archived orgs
-  // are frozen afterwards because loadActor rejects them.
+  // are frozen afterwards because loadActor rejects them. Pending
+  // invitations are expired in the same transaction (organizations.ts).
   action archiveOrganization(a: int): bool = all {
     orgActorActive(a, orgStatus, accountStatus, memberStatus),
     policyAllows(memberRole.get(a), "org.archive"),
@@ -147,7 +199,7 @@ module phase1_protocol {
     accountStatus' = accountStatus,
     memberStatus' = memberStatus,
     memberRole' = memberRole,
-    invStatus' = invStatus,
+    invStatus' = expirePendingInvitations(invStatus),
     invRole' = invRole,
     invExpired' = invExpired,
   }
@@ -171,8 +223,9 @@ module phase1_protocol {
   }
 
   // acceptInvitation: authz wrapper profile-active gate; invitation pending
-  // and not expired (expired -> throws/no state change); org must be active;
-  // email match implicit; existing membership returns alreadyMember.
+  // and not expired (revoked/expired/expired-by-tick -> throws/no state
+  // change); org must be active; email match implicit; existing membership
+  // returns alreadyMember.
   action acceptInvitation(a: int): bool = all {
     accountStatus.get(a) == "active",
     invStatus.get(a) == "pending",
@@ -187,9 +240,25 @@ module phase1_protocol {
     invExpired' = invExpired,
   }
 
+  // revokeInvitation: policy member.invite (owner/admin), org active, target
+  // invitation pending; patches status "revoked" (even if time-expired is
+  // true, since the code checks only status == "pending").
+  action revokeInvitation(a: int, t: int): bool = all {
+    orgActorActive(a, orgStatus, accountStatus, memberStatus),
+    policyAllows(memberRole.get(a), "member.invite"),
+    invStatus.get(t) == "pending",
+    invStatus' = invStatus.set(t, "revoked"),
+    invRole' = invRole,
+    invExpired' = invExpired,
+    orgStatus' = orgStatus,
+    accountStatus' = accountStatus,
+    memberStatus' = memberStatus,
+    memberRole' = memberRole,
+  }
+
   // time passing past an invitation's 7-day expiresAt (see simplification 2:
   // the code's lazy patch is rolled back by its throw, so only the boolean
-  // "expired" fact is observable).
+  // "expired" fact is observable while status remains pending).
   action tickInviteExpiry(a: int): bool = all {
     invStatus.get(a) == "pending",
     invExpired.get(a) == false,
@@ -203,13 +272,14 @@ module phase1_protocol {
   }
 
   // ----- memberships -------------------------------------------------------------
-  // updateMemberRole: policy member.role (owner/admin); only an owner or a
-  // platform admin may grant owner or demote an owner; the last ACTIVE owner
-  // (countMembersWithRole) cannot be demoted. Same-role calls are early
+  // updateMemberRole: policy member.role (owner/admin) OR platform-admin
+  // override (code skips requirePolicy for platform admins); only an owner or
+  // a platform admin may grant owner or demote an owner; the last ACTIVE
+  // owner (countMembersWithRole) cannot be demoted. Same-role calls are early
   // returns in the code and disabled here.
   action updateMemberRole(a: int, t: int, r: str): bool = all {
     orgActorActive(a, orgStatus, accountStatus, memberStatus),
-    policyAllows(memberRole.get(a), "member.role"),
+    policyAllows(memberRole.get(a), "member.role") or isPlatformAdmin(a),
     r.in(AllRoles),
     memberStatus.get(t) != "none",
     memberRole.get(t) != r,
@@ -228,11 +298,12 @@ module phase1_protocol {
     invExpired' = invExpired,
   }
 
-  // removeMember: policy member.remove (owner/admin); removing an owner
-  // requires owner/platform-admin and more than one active owner.
+  // removeMember: policy member.remove (owner/admin) OR platform-admin
+  // override (code skips requirePolicy for platform admins); removing an
+  // owner requires owner/platform-admin and more than one active owner.
   action removeMember(a: int, t: int): bool = all {
     orgActorActive(a, orgStatus, accountStatus, memberStatus),
-    policyAllows(memberRole.get(a), "member.remove"),
+    policyAllows(memberRole.get(a), "member.remove") or isPlatformAdmin(a),
     memberStatus.get(t) != "none",
     memberRole.get(t) != "owner" or
       ((memberRole.get(a) == "owner" or isPlatformAdmin(a)) and
@@ -266,11 +337,13 @@ module phase1_protocol {
     invExpired' = invExpired,
   }
 
-  // unsuspendMember: authorized iff actor is owner, admin, or platform admin.
+  // unsuspendMember: authorized iff actor is owner, admin, or platform admin;
+  // unsuspending an owner requires owner or platform admin (memberships.ts).
   action unsuspendMember(a: int, t: int): bool = all {
     orgActorActive(a, orgStatus, accountStatus, memberStatus),
     memberRole.get(a) == "owner" or memberRole.get(a) == "admin" or isPlatformAdmin(a),
     memberStatus.get(t) == "suspended",
+    memberRole.get(t) != "owner" or memberRole.get(a) == "owner" or isPlatformAdmin(a),
     memberStatus' = memberStatus.set(t, "active"),
     orgStatus' = orgStatus,
     accountStatus' = accountStatus,
@@ -315,24 +388,74 @@ module phase1_protocol {
   }
 
   // ----- step --------------------------------------------------------------------
-  action step = {
-    nondet a = Participants.oneOf()
-    nondet t = Participants.oneOf()
-    nondet invR = InvitableRoles.oneOf()
-    nondet newR = AllRoles.oneOf()
-    any {
-      createOrganization(a),
-      archiveOrganization(a),
-      inviteMember(a, t, invR),
-      acceptInvitation(a),
-      tickInviteExpiry(a),
-      updateMemberRole(a, t, newR),
-      removeMember(a, t),
-      suspendMember(a, t),
-      unsuspendMember(a, t),
-      platformBan(a, t),
-      platformUnban(a, t),
-    }
+  // Each branch scopes only the nondet inputs its action needs (rather than
+  // multiplying every action by every other action's choice domains); this
+  // keeps TLC's explored transition count feasible for the finite instance.
+  action step = any {
+    {
+      nondet a = Participants.oneOf()
+      createOrganization(a)
+    },
+    {
+      nondet a = Participants.oneOf()
+      nondet newOrgName = OrgNames.oneOf()
+      nondet newOrgTimeZone = OrgTimeZones.oneOf()
+      updateOrganization(a, newOrgName, newOrgTimeZone)
+    },
+    {
+      nondet a = Participants.oneOf()
+      archiveOrganization(a)
+    },
+    {
+      nondet a = Participants.oneOf()
+      nondet t = Participants.oneOf()
+      nondet invR = InvitableRoles.oneOf()
+      inviteMember(a, t, invR)
+    },
+    {
+      nondet a = Participants.oneOf()
+      acceptInvitation(a)
+    },
+    {
+      nondet a = Participants.oneOf()
+      nondet t = Participants.oneOf()
+      revokeInvitation(a, t)
+    },
+    {
+      nondet a = Participants.oneOf()
+      tickInviteExpiry(a)
+    },
+    {
+      nondet a = Participants.oneOf()
+      nondet t = Participants.oneOf()
+      nondet newR = AllRoles.oneOf()
+      updateMemberRole(a, t, newR)
+    },
+    {
+      nondet a = Participants.oneOf()
+      nondet t = Participants.oneOf()
+      removeMember(a, t)
+    },
+    {
+      nondet a = Participants.oneOf()
+      nondet t = Participants.oneOf()
+      suspendMember(a, t)
+    },
+    {
+      nondet a = Participants.oneOf()
+      nondet t = Participants.oneOf()
+      unsuspendMember(a, t)
+    },
+    {
+      nondet a = Participants.oneOf()
+      nondet t = Participants.oneOf()
+      platformBan(a, t)
+    },
+    {
+      nondet a = Participants.oneOf()
+      nondet t = Participants.oneOf()
+      platformUnban(a, t)
+    },
   }
 
   // ----- invariants ----------------------------------------------------------------
@@ -355,11 +478,18 @@ module phase1_protocol {
     Participants.forall(u => invRole.get(u).in(Set("none", "admin", "staff", "member")))
 
   invariant invitation_status_valid =
-    Participants.forall(u => invStatus.get(u).in(Set("none", "pending", "accepted")))
+    Participants.forall(u => invStatus.get(u).in(Set("none", "pending", "accepted", "revoked", "expired")))
 
   // a pending invitation is only ever held by a non-member
   invariant pending_invite_not_member =
     Participants.forall(u => invStatus.get(u) == "pending" implies memberStatus.get(u) == "none")
+
+  // revoked/expired invitations never grant membership (accept requires
+  // status pending and not expired; revoked/expired arise only from pending)
+  invariant revoked_or_expired_invitation_cannot_be_accepted =
+    Participants.forall(u =>
+      (invStatus.get(u) == "revoked" or invStatus.get(u) == "expired") implies
+        memberStatus.get(u) == "none")
 
   // memberships only exist after an organization was created
   invariant memberships_require_org =
@@ -376,4 +506,10 @@ module phase1_protocol {
   // invitations belong to an existing organization
   invariant invitations_require_org =
     Participants.forall(u => invStatus.get(u) == "none" or orgStatus != "none")
+
+  // archiveOrganization expires every pending invitation in the same
+  // transaction, and no action can create a pending invite in an archived org
+  invariant archived_org_has_no_pending_invitations =
+    orgStatus == "archived" implies
+      Participants.forall(u => invStatus.get(u) != "pending")
 }

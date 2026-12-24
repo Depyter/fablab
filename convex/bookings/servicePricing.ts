@@ -3,7 +3,7 @@
 // price item (first base row in creation order) supplies the service pricing
 // and `pricing` selects a variant of that item (""/"Default" = base).
 import { ConvexError } from "convex/values";
-import { resolveVariantName, unitToMinutes } from "../../shared/money";
+import { resolveVariantName, timeRateCostCents } from "../../shared/money";
 import type {
   PriceBook as KernelPriceBook,
   PriceItem as KernelPriceItem,
@@ -38,6 +38,38 @@ function compareIds(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/**
+ * Build the kernel price book and carry each time-variant row's schema
+ * `unitName` into the kernel variant so quoting and booking-line snapshots
+ * agree on the variant's time unit (shared/pricingEngine supports per-variant
+ * unitName).
+ */
+export function kernelBookWithRowUnits(
+  book: Doc<"priceBooks">,
+  rows: Array<Doc<"priceItems">>,
+): KernelPriceBook {
+  const kernel = toKernelBook(book, rows);
+  const variantRows = new Map<string, Doc<"priceItems">>();
+  for (const row of rows) {
+    if (!row.variantName) continue;
+    variantRows.set(`${row.itemId}\u0000${row.variantName}`, row);
+  }
+  return {
+    ...kernel,
+    items: kernel.items.map((item) => {
+      if (item.kind !== "time" || !item.variants) return item;
+      return {
+        ...item,
+        variants: item.variants.map((variant) => {
+          const row = variantRows.get(`${item.id}\u0000${variant.name}`);
+          if (!row?.unitName) return variant;
+          return { ...variant, unitName: row.unitName };
+        }),
+      };
+    }),
+  };
+}
+
 export async function loadBookingPriceBook(
   ctx: { db: import("../_generated/server").QueryCtx["db"] },
   args: {
@@ -70,7 +102,7 @@ export async function loadBookingPriceBook(
   }
   const baseRow = baseRows[0] as Doc<"priceItems">;
   const primaryItemId = baseRow.itemId;
-  const kernelBook = toKernelBook(book, rows);
+  const kernelBook = kernelBookWithRowUnits(book, rows);
   const kernelItem = kernelBook.items.find((item) => item.id === primaryItemId);
   if (!kernelItem) {
     throw new ConvexError(`Price item not found: ${primaryItemId}`);
@@ -116,7 +148,7 @@ export function timeTermsForSelection(loaded: LoadedBookingPriceBook): {
   return {
     setupFeeCents: variant ? variant.setupFeeCents : item.setupFeeCents,
     rateCents: variant ? variant.timeRateCents : item.timeRateCents,
-    unitName: item.unitName,
+    unitName: loaded.selectedRow.unitName ?? variant?.unitName ?? item.unitName,
   };
 }
 
@@ -131,33 +163,24 @@ export function flatAmountForSelection(loaded: LoadedBookingPriceBook): number {
   return variant ? variant.amountCents : item.amountCents;
 }
 
-/** Time cost in centavos, rounded to nearest centavo like quotePriceBook. */
+/**
+ * Time cost in minor units using the shared exact round-half-up kernel so
+ * booking lines/repricing match quotePriceBook identically (no float math).
+ */
 export function timeCostCentsFor(args: {
   rateCents: number;
   unitName: string;
   durationMinutes: number;
 }): number {
-  if (!Number.isSafeInteger(args.rateCents) || args.rateCents < 0) {
-    throw new ConvexError("rateCents must be a non-negative safe integer");
-  }
-  if (!Number.isFinite(args.durationMinutes) || args.durationMinutes < 0) {
-    throw new ConvexError("durationMinutes must be non-negative");
-  }
-  let minutesPerUnit: number;
   try {
-    minutesPerUnit = unitToMinutes(args.unitName);
-  } catch (e) {
-    throw new ConvexError(
-      e instanceof Error ? e.message : `Unknown time unit: ${args.unitName}`,
+    return timeRateCostCents(
+      args.rateCents,
+      args.durationMinutes,
+      args.unitName,
     );
+  } catch (e) {
+    throw new ConvexError(e instanceof Error ? e.message : String(e));
   }
-  const rounded = Math.round(
-    (args.durationMinutes / minutesPerUnit) * args.rateCents,
-  );
-  if (!Number.isSafeInteger(rounded) || rounded < 0) {
-    throw new ConvexError("time cost exceeds safe integer range");
-  }
-  return rounded;
 }
 
 export interface ServiceCategoryWorkshopDto {

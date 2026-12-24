@@ -8,12 +8,17 @@ import {
   isWeekdayAllowed,
   type QuantifiedWindow,
 } from "../../shared/availability";
-import { assertCents } from "../../shared/money";
+import { validateForm } from "../../shared/forms";
+import {
+  assertCents,
+  mulDivRoundHalfUp,
+  safeAddMoney,
+  safeMulMoney,
+} from "../../shared/money";
 import { hasPlatformPrivilege } from "../../shared/policy";
 import { quotePriceBook } from "../../shared/pricingEngine";
 import { wallPartsAt } from "../../shared/zonedTime";
 import type { Doc, Id } from "../_generated/dataModel";
-import { toKernelBook } from "../catalog/priceBooks";
 import { FILE_CATEGORIES } from "../constants";
 import {
   isModerationStaff,
@@ -28,7 +33,10 @@ import {
   isPubliclyVisibleModeration,
 } from "../content/moderationQueue";
 import { createRegistrationRecord } from "../events/registrations";
-import { claimGatewayFileIds } from "../filesGateway/claims";
+import {
+  claimGatewayFileIds,
+  releaseGatewayFileClaims,
+} from "../filesGateway/claims";
 import { writeAudit } from "../lib/audit";
 import {
   authzMutation,
@@ -41,6 +49,7 @@ import { isSuspendedProfile } from "../lib/profileHelpers";
 import { type BookingActorKind, transitionBooking } from "./lifecycle";
 import { emitDomainEvent } from "./outbox";
 import {
+  kernelBookWithRowUnits,
   loadBookingPriceBook,
   pricingVariantForStorage,
   timeTermsForSelection,
@@ -88,6 +97,99 @@ const DAY_MS = 86_400_000;
 const MAX_LINE_DURATION_MS = 31 * DAY_MS;
 const MAX_CAPACITY_WINDOWS = 1000;
 const MAX_OVERLAP_LINES = 1000;
+const MAX_EPOCH_MS = 8_640_000_000_000_000;
+
+function safeMoneyCall<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (e) {
+    throw new ConvexError(e instanceof Error ? e.message : String(e));
+  }
+}
+
+function safeMulCents(a: number, b: number, label: string): number {
+  return safeMoneyCall(() => safeMulMoney(a, b, label));
+}
+
+function safeAddCents(a: number, b: number, label: string): number {
+  return safeMoneyCall(() => safeAddMoney(a, b, label));
+}
+
+function weekdayAtTimestamp(timestamp: number, timeZone: string): number {
+  const wall = wallPartsAt(timestamp, timeZone);
+  return new Date(Date.UTC(wall.year, wall.month - 1, wall.day)).getUTCDay();
+}
+
+function assertAvailableDayForEventType(
+  eventType: Doc<"eventTypes">,
+  startsAt: number,
+): void {
+  if (!eventType.availableDays?.length) return;
+  const weekday = weekdayAtTimestamp(startsAt, eventType.timeZone);
+  if (!isWeekdayAllowed(weekday, eventType.availableDays)) {
+    throw new ConvexError(
+      "Selected date falls on an unavailable day for this service.",
+    );
+  }
+}
+
+async function resolveClientRequestBooking(
+  ctx: { db: import("../_generated/server").MutationCtx["db"] },
+  args: {
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    clientRequestId: string;
+  },
+): Promise<Doc<"bookings"> | null> {
+  const exact = await ctx.db
+    .query("bookings")
+    .withIndex("by_org_creator_client_request", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .eq("createdByProfileId", args.actorProfileId)
+        .eq("clientRequestId", args.clientRequestId),
+    )
+    .first();
+  if (exact) return exact;
+  const rows = await ctx.db
+    .query("bookings")
+    .withIndex("by_org_client_request", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .eq("clientRequestId", args.clientRequestId),
+    )
+    .take(20);
+  const legacy = rows.find((row) => row.createdByProfileId === undefined);
+  if (legacy) {
+    if (legacy.participantProfileId !== args.actorProfileId) {
+      throw new ConvexError(
+        "clientRequestId is already used by another booking",
+      );
+    }
+    return legacy;
+  }
+  if (rows.length > 0) {
+    throw new ConvexError("clientRequestId is already used by another booking");
+  }
+  return null;
+}
+
+async function registrationStatusForParticipant(
+  ctx: { db: import("../_generated/server").MutationCtx["db"] },
+  booking: Doc<"bookings">,
+  participantProfileId: Id<"userProfile">,
+): Promise<string | null> {
+  if (!booking.occurrenceId) return null;
+  const registrations = await ctx.db
+    .query("registrations")
+    .withIndex("by_occurrence_participant", (q) =>
+      q
+        .eq("occurrenceId", booking.occurrenceId as Id<"occurrences">)
+        .eq("participantProfileId", participantProfileId),
+    )
+    .take(101);
+  return registrations.find((r) => r.status !== "cancelled")?.status ?? null;
+}
 
 const BOOKING_STATUS_ORDER = [
   "pending",
@@ -169,33 +271,17 @@ export const createBooking = authzMutation({
     const clientRequestId = args.clientRequestId?.trim() || undefined;
 
     if (clientRequestId) {
-      const existing = await ctx.db
-        .query("bookings")
-        .withIndex("by_org_client_request", (q) =>
-          q
-            .eq("organizationId", org._id)
-            .eq("clientRequestId", clientRequestId),
-        )
-        .first();
+      const existing = await resolveClientRequestBooking(ctx, {
+        organizationId: org._id,
+        actorProfileId: ctx.actor.profile._id,
+        clientRequestId,
+      });
       if (existing) {
-        if (existing.participantProfileId !== ctx.actor.profile._id) {
-          throw new ConvexError(
-            "clientRequestId is already used by another booking",
-          );
-        }
-        let registrationStatus: string | null = null;
-        if (existing.occurrenceId) {
-          const registrations = await ctx.db
-            .query("registrations")
-            .withIndex("by_occurrence_participant", (q) =>
-              q
-                .eq("occurrenceId", existing.occurrenceId as Id<"occurrences">)
-                .eq("participantProfileId", ctx.actor.profile._id),
-            )
-            .collect();
-          registrationStatus =
-            registrations.find((r) => r.status !== "cancelled")?.status ?? null;
-        }
+        const registrationStatus = await registrationStatusForParticipant(
+          ctx,
+          existing,
+          existing.participantProfileId,
+        );
         return {
           bookingId: existing._id,
           totalCents: existing.totalCents,
@@ -229,6 +315,16 @@ export const createBooking = authzMutation({
       throw new ConvexError(
         "Participant is not an active member of this organization",
       );
+    }
+    const participantProfile = await ctx.db.get(
+      "userProfile",
+      participantProfileId,
+    );
+    if (!participantProfile) {
+      throw new ConvexError("Participant profile not found");
+    }
+    if (isSuspendedProfile(participantProfile)) {
+      throw new ConvexError("Participant account is suspended");
     }
 
     let eventType: Doc<"eventTypes"> | null = null;
@@ -304,8 +400,13 @@ export const createBooking = authzMutation({
     }
 
     // Pricing: freeze line snapshots from the event type's price book.
-    let kernelBook = null as ReturnType<typeof toKernelBook> | null;
+    let kernelBook = null as ReturnType<typeof kernelBookWithRowUnits> | null;
     if (eventType?.priceBookId) {
+      if (args.lines.length === 0) {
+        throw new ConvexError(
+          "Priced bookings require at least one booking line",
+        );
+      }
       const book = await ctx.db.get("priceBooks", eventType.priceBookId);
       if (
         !book ||
@@ -318,7 +419,7 @@ export const createBooking = authzMutation({
         .query("priceItems")
         .withIndex("by_book", (q) => q.eq("priceBookId", book._id))
         .collect();
-      kernelBook = toKernelBook(book, rows);
+      kernelBook = kernelBookWithRowUnits(book, rows);
     } else if (args.lines.length > 0) {
       throw new ConvexError(
         "Priced booking lines require an event type with an active price book",
@@ -328,6 +429,7 @@ export const createBooking = authzMutation({
     interface PreparedLine {
       itemId: string;
       variant?: string;
+      kind: "flat" | "time";
       quantity: number;
       startsAt: number;
       endsAt: number;
@@ -354,19 +456,58 @@ export const createBooking = authzMutation({
     const bookingStatusCache = new Map<Id<"bookings">, string | null>();
 
     for (const line of args.lines) {
+      if (
+        !Number.isSafeInteger(line.startsAt) ||
+        !Number.isSafeInteger(line.endsAt) ||
+        Math.abs(line.startsAt) > MAX_EPOCH_MS ||
+        Math.abs(line.endsAt) > MAX_EPOCH_MS
+      ) {
+        throw new ConvexError(
+          "Booking line timestamps must be epoch-ms safe integers within Date range",
+        );
+      }
       if (line.endsAt <= line.startsAt) {
         throw new ConvexError("Booking line end must be after start");
       }
-      const durationMinutes = (line.endsAt - line.startsAt) / 60_000;
-      if (line.endsAt - line.startsAt > 31 * 86_400_000) {
+      const durationMs = line.endsAt - line.startsAt;
+      if (!Number.isSafeInteger(durationMs)) {
+        throw new ConvexError("Booking line duration is out of range");
+      }
+      if (durationMs > MAX_LINE_DURATION_MS) {
         throw new ConvexError("Booking line duration must not exceed 31 days");
       }
+      if (line.startsAt < Date.now()) {
+        throw new ConvexError("Cannot book a date or time in the past.");
+      }
+      if (
+        line.quantity !== undefined &&
+        (!Number.isSafeInteger(line.quantity) || line.quantity < 1)
+      ) {
+        throw new ConvexError(
+          "Booking line quantity must be a positive integer",
+        );
+      }
+      if (
+        occurrence &&
+        (line.startsAt !== occurrence.startsAt ||
+          line.endsAt !== occurrence.endsAt)
+      ) {
+        throw new ConvexError(
+          "Booking line window must match the occurrence window",
+        );
+      }
+      const durationMinutes = durationMs / 60_000;
+      const seenMaterials = new Set<Id<"catalogMaterials">>();
       for (const m of line.materials ?? []) {
         if (!Number.isSafeInteger(m.quantityMilli) || m.quantityMilli < 1) {
           throw new ConvexError(
             "Material quantityMilli must be a positive integer",
           );
         }
+        if (seenMaterials.has(m.materialId)) {
+          throw new ConvexError("Duplicate material in booking line");
+        }
+        seenMaterials.add(m.materialId);
       }
 
       const materials = [];
@@ -375,13 +516,19 @@ export const createBooking = authzMutation({
         if (!material || material.organizationId !== org._id) {
           throw new ConvexError("Material not found in this organization");
         }
+        const unitPriceCents = material.unitPriceCents ?? 0;
+        const lineCostCents = safeMoneyCall(() =>
+          mulDivRoundHalfUp(
+            safeMulMoney(unitPriceCents, m.quantityMilli, "material cost"),
+            1,
+            1000,
+          ),
+        );
         materials.push({
           material,
           quantityMilli: m.quantityMilli,
-          unitPriceCents: material.unitPriceCents ?? 0,
-          lineCostCents: Math.round(
-            ((material.unitPriceCents ?? 0) * m.quantityMilli) / 1000,
-          ),
+          unitPriceCents,
+          lineCostCents,
         });
       }
 
@@ -509,6 +656,17 @@ export const createBooking = authzMutation({
           );
         }
       }
+      if (eventType && kernelItem.kind === "time") {
+        assertAvailableDayForEventType(eventType, line.startsAt);
+        if (!args.occurrenceId) {
+          await assertNoOverlappingBookingLines(ctx, {
+            organizationId: org._id,
+            eventTypeId: eventType._id,
+            startTime: line.startsAt,
+            endTime: line.endsAt,
+          });
+        }
+      }
       let quote: ReturnType<typeof quotePriceBook>;
       try {
         quote = quotePriceBook(kernelBook, {
@@ -544,12 +702,14 @@ export const createBooking = authzMutation({
       // Quote base/time components are per-unit; booking line rows store
       // quantity-scaled component totals so setup + time + materials sums to
       // lineTotalCents. Material cost is already the total for the selection.
-      const setupFeeCents = requireSafeCents(
-        qLine.baseFeeCents * qLine.quantity,
+      const setupFeeCents = safeMulCents(
+        qLine.baseFeeCents,
+        qLine.quantity,
         "setupFeeCents",
       );
-      const timeCostCents = requireSafeCents(
-        qLine.timeCostCents * qLine.quantity,
+      const timeCostCents = safeMulCents(
+        qLine.timeCostCents,
+        qLine.quantity,
         "timeCostCents",
       );
       const materialCostCents = requireSafeCents(
@@ -561,8 +721,9 @@ export const createBooking = authzMutation({
         "lineTotalCents",
       );
       if (
-        requireSafeCents(
-          setupFeeCents + timeCostCents + materialCostCents,
+        safeAddCents(
+          safeAddCents(setupFeeCents, timeCostCents, "lineTotalCents"),
+          materialCostCents,
           "lineTotalCents",
         ) !== lineTotalCents
       ) {
@@ -570,9 +731,25 @@ export const createBooking = authzMutation({
           "Booking line components do not match the quoted line total",
         );
       }
+      const normalizedVariant =
+        line.variant && line.variant !== "Default" ? line.variant : undefined;
+      const timeItem = kernelItem.kind === "time" ? kernelItem : null;
+      const variant =
+        timeItem && normalizedVariant
+          ? timeItem.variants?.find((v) => v.name === normalizedVariant)
+          : undefined;
+      const rateCents = timeItem
+        ? variant
+          ? variant.timeRateCents
+          : timeItem.timeRateCents
+        : 0;
+      const unitName = timeItem
+        ? (variant?.unitName ?? timeItem.unitName)
+        : "unit";
       prepared.push({
         itemId: line.itemId,
         variant: line.variant,
+        kind: kernelItem.kind,
         quantity: qLine.quantity,
         startsAt: line.startsAt,
         endsAt: line.endsAt,
@@ -581,24 +758,17 @@ export const createBooking = authzMutation({
         timeCostCents,
         materialCostCents,
         lineTotalCents,
-        rateCents: (() => {
-          const item = kernelBook.items.find((i) => i.id === line.itemId);
-          if (item?.kind !== "time") return 0;
-          const variant = line.variant
-            ? item.variants?.find((v) => v.name === line.variant)
-            : undefined;
-          return variant ? variant.timeRateCents : item.timeRateCents;
-        })(),
-        unitName: (() => {
-          const item = kernelBook.items.find((i) => i.id === line.itemId);
-          return item?.kind === "time" ? item.unitName : "unit";
-        })(),
+        rateCents,
+        unitName,
         durationMinutes,
         materials,
       });
     }
 
-    const totalCents = prepared.reduce((s, l) => s + l.lineTotalCents, 0);
+    const totalCents = prepared.reduce(
+      (sum, line) => safeAddCents(sum, line.lineTotalCents, "booking total"),
+      0,
+    );
 
     const bookingId = await ctx.db.insert("bookings", {
       organizationId: org._id,
@@ -612,6 +782,7 @@ export const createBooking = authzMutation({
       status: "pending",
       formResponses,
       clientRequestId,
+      createdByProfileId: ctx.actor.profile._id,
       totalCents,
       totalPaidCents: 0,
       stockAllocated: false,
@@ -623,6 +794,7 @@ export const createBooking = authzMutation({
         bookingId,
         itemId: line.itemId,
         variantName: line.variant,
+        kind: line.kind,
         description: line.itemId,
         startsAt: line.startsAt,
         endsAt: line.endsAt,
@@ -735,7 +907,7 @@ function requireSafeCents(value: number, field: string): number {
 }
 
 function safeQuote(
-  kernelBook: ReturnType<typeof toKernelBook>,
+  kernelBook: ReturnType<typeof kernelBookWithRowUnits>,
   args: {
     itemId: string;
     variant: string | null;
@@ -879,37 +1051,22 @@ export const createBookingFromService = authzMutation({
       );
     }
     if (clientRequestId) {
-      const existing = await ctx.db
-        .query("bookings")
-        .withIndex("by_org_client_request", (q) =>
-          q
-            .eq("organizationId", org._id)
-            .eq("clientRequestId", clientRequestId),
-        )
-        .first();
+      const existing = await resolveClientRequestBooking(ctx, {
+        organizationId: org._id,
+        actorProfileId: ctx.actor.profile._id,
+        clientRequestId,
+      });
       if (existing) {
-        if (existing.participantProfileId !== ctx.actor.profile._id) {
-          throw new ConvexError(
-            "clientRequestId is already used by another booking",
-          );
-        }
-        let registrationStatus: string | null = null;
-        if (existing.occurrenceId) {
-          const registrations = await ctx.db
-            .query("registrations")
-            .withIndex("by_occurrence_participant", (q) =>
-              q
-                .eq("occurrenceId", existing.occurrenceId as Id<"occurrences">)
-                .eq("participantProfileId", ctx.actor.profile._id),
-            )
-            .collect();
-          registrationStatus =
-            registrations.find((r) => r.status !== "cancelled")?.status ?? null;
-        }
+        const registrationStatus = await registrationStatusForParticipant(
+          ctx,
+          existing,
+          existing.participantProfileId,
+        );
         return {
           bookingId: existing._id,
           totalCents: existing.totalCents,
           registrationStatus,
+          deduplicated: true,
         };
       }
     }
@@ -935,15 +1092,24 @@ export const createBookingFromService = authzMutation({
       throw new ConvexError("Forbidden: this event type is private");
     }
     const { startTime, endTime } = args.booking;
-    if (!Number.isSafeInteger(startTime) || !Number.isSafeInteger(endTime)) {
+    if (
+      !Number.isSafeInteger(startTime) ||
+      !Number.isSafeInteger(endTime) ||
+      Math.abs(startTime) > MAX_EPOCH_MS ||
+      Math.abs(endTime) > MAX_EPOCH_MS
+    ) {
       throw new ConvexError(
-        "booking startTime and endTime must be epoch-ms safe integers",
+        "booking startTime and endTime must be epoch-ms safe integers within Date range",
       );
     }
     if (endTime <= startTime) {
       throw new ConvexError("End time must be after start time.");
     }
-    if (endTime - startTime > 31 * 86_400_000) {
+    const requestedDurationMs = endTime - startTime;
+    if (
+      !Number.isSafeInteger(requestedDurationMs) ||
+      requestedDurationMs > MAX_LINE_DURATION_MS
+    ) {
       throw new ConvexError("Booking duration must not exceed 31 days");
     }
 
@@ -954,16 +1120,8 @@ export const createBookingFromService = authzMutation({
       requireActive: true,
     });
     const pricingKind = priceBook.kernelItem.kind;
-    if (pricingKind === "time" && eventType.availableDays?.length) {
-      const wall = wallPartsAt(startTime, eventType.timeZone);
-      const weekday = new Date(
-        Date.UTC(wall.year, wall.month - 1, wall.day),
-      ).getUTCDay();
-      if (!isWeekdayAllowed(weekday, eventType.availableDays)) {
-        throw new ConvexError(
-          "Selected date falls on an unavailable day for this service.",
-        );
-      }
+    if (pricingKind === "time") {
+      assertAvailableDayForEventType(eventType, startTime);
     }
 
     const fileIds = [...new Set(args.fileIds ?? [])];
@@ -1104,6 +1262,7 @@ export const createBookingFromService = authzMutation({
         status: "pending",
         formResponses,
         clientRequestId,
+        createdByProfileId: ctx.actor.profile._id,
         totalCents,
         totalPaidCents: 0,
         stockAllocated: false,
@@ -1117,6 +1276,7 @@ export const createBookingFromService = authzMutation({
         bookingId,
         itemId: priceBook.primaryItemId,
         variantName: priceBook.normalizedVariant ?? undefined,
+        kind: "flat",
         description: eventType.name,
         startsAt: startTime,
         endsAt: endTime,
@@ -1202,8 +1362,9 @@ export const createBookingFromService = authzMutation({
       qLine.timeCostCents,
       "timeCostCents",
     );
-    const lineTotalCents = requireSafeCents(
-      setupFeeCents + timeCostCents,
+    const lineTotalCents = safeAddCents(
+      setupFeeCents,
+      timeCostCents,
       "lineTotalCents",
     );
     const totalCents = lineTotalCents;
@@ -1218,6 +1379,7 @@ export const createBookingFromService = authzMutation({
       status: "pending",
       formResponses,
       clientRequestId,
+      createdByProfileId: ctx.actor.profile._id,
       totalCents,
       totalPaidCents: 0,
       stockAllocated: false,
@@ -1231,6 +1393,7 @@ export const createBookingFromService = authzMutation({
       bookingId,
       itemId: priceBook.primaryItemId,
       variantName: priceBook.normalizedVariant ?? undefined,
+      kind: "time",
       description: eventType.name,
       startsAt: startTime,
       endsAt: endTime,
@@ -1530,6 +1693,11 @@ export const updateBookingDetails = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     const booking = await loadBooking(ctx, args.bookingId, org._id);
+    const eventType = booking.eventTypeId
+      ? await ctx.db.get("eventTypes", booking.eventTypeId)
+      : null;
+    const validEventType =
+      eventType && eventType.organizationId === org._id ? eventType : null;
     const isSelf = booking.participantProfileId === ctx.actor.profile._id;
     const isStaffTier =
       ctx.actor.orgRole === "owner" ||
@@ -1543,7 +1711,11 @@ export const updateBookingDetails = authzMutation({
         "Participants can only edit bookings while pending",
       );
     }
-    if (booking.status === "cancelled" || booking.status === "rejected") {
+    if (
+      booking.status === "claimed" ||
+      booking.status === "cancelled" ||
+      booking.status === "rejected"
+    ) {
       throw new ConvexError("Booking is closed");
     }
     const patch: Partial<Doc<"bookings">> = {};
@@ -1569,11 +1741,47 @@ export const updateBookingDetails = authzMutation({
       );
     }
     if (args.formResponses !== undefined) {
-      patch.formResponses = normalizeBoundedText(
+      const boundedRaw = normalizeBoundedText(
         args.formResponses,
         "formResponses",
         MODERATION_LIMITS.maxFormResponsesLength,
       );
+      if (validEventType?.formFields && validEventType.formFields.length > 0) {
+        let parsed: unknown = {};
+        if (boundedRaw) {
+          try {
+            parsed = JSON.parse(boundedRaw) as unknown;
+          } catch {
+            throw new ConvexError("formResponses must be valid JSON");
+          }
+        }
+        if (
+          parsed === null ||
+          typeof parsed !== "object" ||
+          Array.isArray(parsed)
+        ) {
+          throw new ConvexError(
+            "Invalid registration form: formResponses must be a JSON object",
+          );
+        }
+        const result = validateForm(
+          validEventType.formFields,
+          parsed as Record<string, unknown>,
+        );
+        if (!result.valid) {
+          const first = result.errors[0];
+          throw new ConvexError(
+            `Invalid registration form: ${first?.message ?? "validation failed"}`,
+          );
+        }
+        patch.formResponses = normalizeBoundedText(
+          JSON.stringify(result.cleaned),
+          "formResponses",
+          MODERATION_LIMITS.maxFormResponsesLength,
+        );
+      } else {
+        patch.formResponses = boundedRaw;
+      }
     }
     if (args.materialMode !== undefined) {
       patch.materialMode = args.materialMode;
@@ -1583,6 +1791,22 @@ export const updateBookingDetails = authzMutation({
     }
     if (args.attachmentFileIds !== undefined) {
       const fileIds = [...new Set(args.attachmentFileIds)];
+      const allowedMimes = validEventType?.fileTypes?.length
+        ? validEventType.fileTypes.flatMap(
+            (category) => FILE_CATEGORIES[category] ?? [category],
+          )
+        : null;
+      for (const fileId of fileIds) {
+        const record = await ctx.db.get("fileRecords", fileId);
+        if (!record) {
+          throw new ConvexError("Uploaded file not found");
+        }
+        if (allowedMimes && !allowedMimes.includes(record.mimeType)) {
+          throw new ConvexError(
+            `File type "${record.mimeType}" is not allowed for this service.`,
+          );
+        }
+      }
       const claimed = await claimGatewayFileIds(ctx, {
         fileIds,
         claimedByType: "booking",
@@ -1597,7 +1821,19 @@ export const updateBookingDetails = authzMutation({
         ),
         organizationId: org._id,
       });
-      patch.attachmentFileIds = claimed.map((entry) => entry.fileId);
+      const nextFileIds = claimed.map((entry) => entry.fileId);
+      const previousFileIds = booking.attachmentFileIds ?? [];
+      const removedFileIds = previousFileIds.filter(
+        (oldId) => !nextFileIds.includes(oldId),
+      );
+      if (removedFileIds.length > 0) {
+        await releaseGatewayFileClaims(ctx, {
+          fileIds: removedFileIds,
+          claimedByType: "booking",
+          claimedById: String(booking._id),
+        });
+      }
+      patch.attachmentFileIds = nextFileIds;
     }
     if (Object.keys(patch).length === 0) return;
     await ctx.db.patch("bookings", booking._id, patch);

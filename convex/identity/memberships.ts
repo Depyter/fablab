@@ -1,7 +1,7 @@
 // Phase 1 memberships: email invitations, role management with
 // last-owner guards, org-scoped suspension, and member listing.
 import { ConvexError, v } from "convex/values";
-import { hasPlatformPrivilege } from "../../shared/policy";
+import { hasPlatformPrivilege, isStaffTierRole } from "../../shared/policy";
 import type { Id } from "../_generated/dataModel";
 import { authComponent } from "../auth";
 import { writeAudit } from "../lib/audit";
@@ -20,8 +20,14 @@ import {
 
 const INVITE_TTL_MS = 7 * 24 * 3600_000;
 
-function isStaffTier(role: string | null): boolean {
-  return role === "owner" || role === "admin" || role === "staff";
+function isStaffActor(actor: {
+  orgRole: "owner" | "admin" | "staff" | "member" | null;
+  profile: { privileges?: ReadonlyArray<string> };
+}): boolean {
+  if (hasPlatformPrivilege(actor.profile.privileges, "platform.admin")) {
+    return true;
+  }
+  return actor.orgRole !== null && isStaffTierRole(actor.orgRole);
 }
 
 function normalizeEmail(email: string): string {
@@ -33,6 +39,7 @@ function normalizeEmail(email: string): string {
 }
 
 export const inviteMember = authzMutation({
+  rateLimit: "memberManagement",
   args: {
     email: v.string(),
     role: v.union(v.literal("admin"), v.literal("staff"), v.literal("member")),
@@ -42,13 +49,24 @@ export const inviteMember = authzMutation({
     requirePolicy(ctx.actor, "member.invite");
     const email = normalizeEmail(args.email);
 
-    // Exact case-insensitive email match (search index can return partial
-    // token matches/false positives).
-    const profiles = await ctx.db.query("userProfile").collect();
-    const matchingProfiles = profiles.filter(
+    // Bounded search-index lookup followed by an exact case-insensitive match
+    // (the search index can return partial token matches/false positives).
+    const candidates = await ctx.db
+      .query("userProfile")
+      .withSearchIndex("search_email", (q) => q.search("email", email))
+      .take(10);
+    const matchingProfiles = candidates.filter(
       (p) => p.email.trim().toLowerCase() === email,
     );
-    for (const orgProfile of matchingProfiles) {
+    // Deleted tombstones share emails with re-created accounts. Prefer active
+    // non-deleted profiles; ignore tombstoned duplicates for membership checks.
+    const nonDeleted = matchingProfiles.filter(
+      (p) => p.accountDeletedAt === undefined,
+    );
+    const activeNonDeleted = nonDeleted.filter((p) => !isSuspendedProfile(p));
+    const profilesToCheck =
+      activeNonDeleted.length > 0 ? activeNonDeleted : nonDeleted;
+    for (const orgProfile of profilesToCheck) {
       const existing = await getMembership(ctx, org._id, orgProfile._id);
       if (existing)
         throw new ConvexError("User is already a member of this organization");
@@ -88,6 +106,7 @@ export const inviteMember = authzMutation({
 });
 
 export const acceptInvitation = authzMutation({
+  rateLimit: "memberManagement",
   args: { invitationId: v.id("invitations") },
   handler: async (ctx, args) => {
     const invitation = await ctx.db.get("invitations", args.invitationId);
@@ -107,10 +126,17 @@ export const acceptInvitation = authzMutation({
       ctx,
       ctx.actor.profile.userId,
     );
-    if (authUser && authUser.emailVerified === false) {
+    if (!authUser) {
+      throw new ConvexError("Account not found");
+    }
+    if (authUser.emailVerified !== true) {
       throw new ConvexError(
         "Email must be verified before accepting invitations",
       );
+    }
+    const authEmail = (authUser.email ?? "").trim().toLowerCase();
+    if (authEmail !== invitationEmail) {
+      throw new ConvexError("Invitation email does not match your account");
     }
     const org = await ctx.db.get("organizations", invitation.organizationId);
     if (!org) throw new ConvexError("Organization not found");
@@ -121,6 +147,14 @@ export const acceptInvitation = authzMutation({
       await ctx.db.patch("invitations", invitation._id, {
         status: "accepted",
         acceptedBy: ctx.actor.profile._id,
+      });
+      await writeAudit(ctx, {
+        organizationId: org._id,
+        actorProfileId: ctx.actor.profile._id,
+        action: "member.invitationAccepted",
+        targetType: "invitation",
+        targetId: invitation._id,
+        details: `alreadyMember; role=${invitation.role}`,
       });
       return { membershipId: existing._id, alreadyMember: true };
     }
@@ -148,6 +182,7 @@ export const acceptInvitation = authzMutation({
 });
 
 export const revokeInvitation = authzMutation({
+  rateLimit: "memberManagement",
   args: { invitationId: v.id("invitations") },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -176,10 +211,7 @@ export const listMembers = authzQuery({
   handler: async (ctx) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
-    const showEmails =
-      ctx.actor.orgRole === "owner" ||
-      ctx.actor.orgRole === "admin" ||
-      ctx.actor.orgRole === "staff";
+    const showEmails = isStaffActor(ctx.actor);
     const memberships = await ctx.db
       .query("memberships")
       .withIndex("by_org_user", (q) => q.eq("organizationId", org._id))
@@ -207,7 +239,7 @@ export const listAssignableStaff = authzQuery({
   handler: async (ctx) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
-    if (!isStaffTier(ctx.actor.orgRole)) {
+    if (!isStaffActor(ctx.actor)) {
       throw new ConvexError("Forbidden: insufficient-role");
     }
     const memberships = await ctx.db
@@ -253,6 +285,7 @@ export const listAssignableStaff = authzQuery({
 });
 
 export const updateMemberRole = authzMutation({
+  rateLimit: "memberManagement",
   args: {
     membershipId: v.id("memberships"),
     role: v.union(
@@ -264,11 +297,11 @@ export const updateMemberRole = authzMutation({
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "member.role");
     const isPlatformAdmin = hasPlatformPrivilege(
       ctx.actor.profile.privileges,
       "platform.admin",
     );
-    if (!isPlatformAdmin) requirePolicy(ctx.actor, "member.role");
     const target = await ctx.db.get("memberships", args.membershipId);
     if (!target || target.organizationId !== org._id) {
       throw new ConvexError("Membership not found in this organization");
@@ -307,14 +340,15 @@ export const updateMemberRole = authzMutation({
 });
 
 export const removeMember = authzMutation({
+  rateLimit: "memberManagement",
   args: { membershipId: v.id("memberships") },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "member.remove");
     const isPlatformAdmin = hasPlatformPrivilege(
       ctx.actor.profile.privileges,
       "platform.admin",
     );
-    if (!isPlatformAdmin) requirePolicy(ctx.actor, "member.remove");
     const target = await ctx.db.get("memberships", args.membershipId);
     if (!target || target.organizationId !== org._id) {
       throw new ConvexError("Membership not found in this organization");
@@ -336,28 +370,42 @@ export const removeMember = authzMutation({
         );
       }
     }
+    const targetProfile = await ctx.db.get("userProfile", target.userProfileId);
     await ctx.db.delete("memberships", target._id);
+    // Offboarding cascade: remove direct comms membership rows for this org so
+    // a later re-invite cannot regain access to private conversations.
+    const commsMemberRows = await ctx.db
+      .query("commsMembers")
+      .withIndex("by_org_user", (q) =>
+        q
+          .eq("organizationId", org._id)
+          .eq("userProfileId", target.userProfileId),
+      )
+      .take(1000);
+    for (const row of commsMemberRows) {
+      await ctx.db.delete("commsMembers", row._id);
+    }
     await writeAudit(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
       action: "member.removed",
       targetType: "membership",
       targetId: target._id,
+      details: `profile=${target.userProfileId}; email=${targetProfile?.email ?? "unknown"}; role=${target.role}`,
     });
   },
 });
 
 export const suspendMember = authzMutation({
+  rateLimit: "memberManagement",
   args: { membershipId: v.id("memberships") },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "member.suspend");
     const isPlatformAdmin = hasPlatformPrivilege(
       ctx.actor.profile.privileges,
       "platform.admin",
     );
-    if (!isPlatformAdmin && ctx.actor.orgRole !== "owner") {
-      throw new ConvexError("Forbidden: insufficient-role");
-    }
     const target = await ctx.db.get("memberships", args.membershipId);
     if (!target || target.organizationId !== org._id) {
       throw new ConvexError("Membership not found in this organization");
@@ -395,18 +443,15 @@ export const suspendMember = authzMutation({
 });
 
 export const unsuspendMember = authzMutation({
+  rateLimit: "memberManagement",
   args: { membershipId: v.id("memberships") },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "member.unsuspend");
     const isPlatformAdmin = hasPlatformPrivilege(
       ctx.actor.profile.privileges,
       "platform.admin",
     );
-    const authorized =
-      isPlatformAdmin ||
-      ctx.actor.orgRole === "owner" ||
-      ctx.actor.orgRole === "admin";
-    if (!authorized) throw new ConvexError("Forbidden: insufficient-role");
     const target = await ctx.db.get("memberships", args.membershipId);
     if (!target || target.organizationId !== org._id) {
       throw new ConvexError("Membership not found in this organization");

@@ -65,6 +65,18 @@ function conditionEquals(
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const FIELD_TYPES: ReadonlyArray<FieldType> = [
+  "text",
+  "integer",
+  "boolean",
+  "select",
+  "multiSelect",
+  "date",
+  "email",
+  "phone",
+  "textList",
+];
+const RESERVED_FIELD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 function isValidCalendarDate(value: string): boolean {
   const m = DATE_RE.exec(value);
@@ -72,12 +84,22 @@ function isValidCalendarDate(value: string): boolean {
   const y = Number(m[1]);
   const mo = Number(m[2]);
   const d = Number(m[3]);
-  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  // Avoid Date.UTC's two-digit-year quirk (years 0..99 map to 1900..1999)
+  // by setting the full year explicitly and round-tripping the components.
+  const dt = new Date(0);
+  dt.setUTCHours(0, 0, 0, 0);
+  dt.setUTCFullYear(y, mo - 1, d);
   return (
     dt.getUTCFullYear() === y &&
     dt.getUTCMonth() === mo - 1 &&
     dt.getUTCDate() === d
   );
+}
+
+function ownValue(values: Record<string, unknown>, key: string): unknown {
+  if (RESERVED_FIELD_KEYS.has(key)) return undefined;
+  return Object.hasOwn(values, key) ? values[key] : undefined;
 }
 
 const PHONE_RE = /^\+?[0-9\s\-()]+$/;
@@ -94,6 +116,12 @@ export function validateForm(
   const seen = new Set<string>();
   for (const f of fields) {
     if (!f.key) throw new Error("field key must not be empty");
+    if (RESERVED_FIELD_KEYS.has(f.key)) {
+      throw new Error(`field key is reserved: ${f.key}`);
+    }
+    if (!FIELD_TYPES.includes(f.type)) {
+      throw new Error(`unknown field type: ${String(f.type)}`);
+    }
     if (seen.has(f.key)) throw new Error(`duplicate field key: ${f.key}`);
     seen.add(f.key);
     if (
@@ -105,20 +133,32 @@ export function validateForm(
   }
 
   const errors: FormError[] = [];
-  const cleaned: Record<string, CleanedValue> = {};
+  // Null-prototype bag so user-supplied keys can never touch Object.prototype.
+  const cleaned = Object.create(null) as Record<string, CleanedValue>;
 
   for (const field of fields) {
     if (
       field.when &&
-      !conditionEquals(values[field.when.field], field.when.equals)
+      !conditionEquals(ownValue(values, field.when.field), field.when.equals)
     )
       continue;
-    const raw = values[field.key];
+    const raw = ownValue(values, field.key);
+    let textListItems: string[] | undefined;
+    if (
+      field.type === "textList" &&
+      Array.isArray(raw) &&
+      raw.every((v) => typeof v === "string")
+    ) {
+      textListItems = (raw as string[])
+        .map((v) => v.trim())
+        .filter((v) => v.length > 0);
+    }
     const missing =
       raw === undefined ||
       raw === null ||
       (typeof raw === "string" && raw.trim() === "") ||
-      (Array.isArray(raw) && raw.length === 0);
+      (Array.isArray(raw) && raw.length === 0) ||
+      (textListItems !== undefined && textListItems.length === 0);
     if (missing) {
       if (field.required) {
         errors.push({
@@ -271,9 +311,7 @@ export function validateForm(
           });
           break;
         }
-        const items = (raw as string[])
-          .map((v) => v.trim())
-          .filter((v) => v.length > 0);
+        const items = textListItems ?? [];
         if (
           items.some(
             (v) =>
@@ -289,6 +327,14 @@ export function validateForm(
           break;
         }
         cleaned[field.key] = items;
+        break;
+      }
+      default: {
+        errors.push({
+          key: field.key,
+          code: "type",
+          message: `${field.label} has an unsupported field type`,
+        });
         break;
       }
     }
@@ -313,11 +359,14 @@ export function validateForm(
       }
     } else {
       // requiredIf (respects the target field's own `when` applicability)
-      if (conditionEquals(values[rule.whenField], rule.equals)) {
+      if (conditionEquals(ownValue(values, rule.whenField), rule.equals)) {
         const target = fields.find((f) => f.key === rule.field);
         if (
           target?.when &&
-          !conditionEquals(values[target.when.field], target.when.equals)
+          !conditionEquals(
+            ownValue(values, target.when.field),
+            target.when.equals,
+          )
         ) {
           continue;
         }

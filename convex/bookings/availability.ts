@@ -9,6 +9,7 @@ import { isPubliclyVisibleModeration } from "../content/moderationQueue";
 import { publicQuery } from "../lib/authz";
 
 const DAY_MS = 86_400_000;
+const MAX_DATE_MS = 8_640_000_000_000_000;
 const LOOKBACK_MS = 31 * DAY_MS;
 const MAX_CANDIDATE_LINES = 1000;
 const MAX_CANDIDATE_OCCURRENCES = 1000;
@@ -33,6 +34,14 @@ async function resolveOrganization(
     .first();
 }
 
+function assertValidEpochMs(value: number, field: string): void {
+  if (!Number.isSafeInteger(value) || Math.abs(value) > MAX_DATE_MS) {
+    throw new ConvexError(
+      `${field} must be a safe integer epoch-ms timestamp within Date range`,
+    );
+  }
+}
+
 interface BookedSlot {
   usageId: string;
   startTime: number;
@@ -49,9 +58,7 @@ export const getBookedTimeSlots = publicQuery({
     excludeLineId: v.optional(v.id("bookingLines")),
   },
   handler: async (ctx, args): Promise<Array<BookedSlot>> => {
-    if (!Number.isFinite(args.date)) {
-      throw new ConvexError("date must be a finite epoch-ms timestamp");
-    }
+    assertValidEpochMs(args.date, "date");
     const org = await resolveOrganization(ctx, args.orgSlug);
     if (!org) return [];
     const eventType = await ctx.db.get("eventTypes", args.eventTypeId);
@@ -64,6 +71,8 @@ export const getBookedTimeSlots = publicQuery({
     if (!isPubliclyVisibleModeration(eventType.moderationStatus)) return [];
 
     const bounds = zonedDayBounds(eventType.timeZone, args.date);
+    assertValidEpochMs(bounds.startMs, "day window start");
+    assertValidEpochMs(bounds.endMs, "day window end");
     const slots: BookedSlot[] = [];
     const seenWindows = new Set<string>();
     const addSlot = (slot: BookedSlot) => {
@@ -103,6 +112,9 @@ export const getBookedTimeSlots = publicQuery({
       if (!booking || booking.organizationId !== org._id) continue;
       if (booking.eventTypeId !== args.eventTypeId) continue;
       if (booking.status === "cancelled" || booking.status === "rejected") {
+        continue;
+      }
+      if (!isPubliclyVisibleModeration(booking.moderationStatus)) {
         continue;
       }
       addSlot({

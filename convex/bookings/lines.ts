@@ -6,7 +6,12 @@ import {
   canFitQuantity,
   type QuantifiedWindow,
 } from "../../shared/availability";
-import { assertCents } from "../../shared/money";
+import {
+  assertCents,
+  mulDivRoundHalfUp,
+  safeAddMoney,
+  safeMulMoney,
+} from "../../shared/money";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { applyStockDelta } from "../catalog/materials";
@@ -208,29 +213,27 @@ async function validateResourceForLine(
   }
 }
 
-async function lineKind(
-  ctx: Pick<MutationCtx, "db">,
-  booking: Doc<"bookings">,
-  line: Doc<"bookingLines">,
-): Promise<"flat" | "time"> {
-  const eventType = await loadEventTypeForBooking(ctx, booking);
-  if (eventType?.priceBookId) {
-    const rows = await ctx.db
-      .query("priceItems")
-      .withIndex("by_book", (q) =>
-        q.eq("priceBookId", eventType.priceBookId as Id<"priceBooks">),
-      )
-      .collect();
-    const itemRows = rows.filter((row) => row.itemId === line.itemId);
-    const selected =
-      (line.variantName
-        ? itemRows.find((row) => row.variantName === line.variantName)
-        : undefined) ??
-      itemRows.find((row) => !row.variantName) ??
-      itemRows[0];
-    if (selected) return selected.kind;
-  }
+function lineKind(line: Doc<"bookingLines">): "flat" | "time" {
+  if (line.kind === "flat" || line.kind === "time") return line.kind;
+  // Legacy rows without a frozen kind: infer from frozen pricing fields so
+  // later edits to the live price item cannot change how the line reprices.
   return line.unitName !== "unit" || line.rateCents > 0 ? "time" : "flat";
+}
+
+function safeMoneyCall<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (e) {
+    throw new ConvexError(e instanceof Error ? e.message : String(e));
+  }
+}
+
+function safeMulCents(a: number, b: number, label: string): number {
+  return safeMoneyCall(() => safeMulMoney(a, b, label));
+}
+
+function safeAddCents(a: number, b: number, label: string): number {
+  return safeMoneyCall(() => safeAddMoney(a, b, label));
 }
 
 async function committedPaymentNetCents(
@@ -241,13 +244,37 @@ async function committedPaymentNetCents(
     .query("payments")
     .withIndex("by_booking", (q) => q.eq("bookingId", bookingId))
     .collect();
-  return payments.reduce((sum, payment) => {
-    if (payment.status === "void") return sum;
-    return (
-      sum +
-      (payment.kind === "payment" ? payment.amountCents : -payment.amountCents)
-    );
-  }, 0);
+  let sum = 0;
+  for (const payment of payments) {
+    if (payment.status === "void") continue;
+    const delta =
+      payment.kind === "payment" ? payment.amountCents : -payment.amountCents;
+    const next = sum + delta;
+    if (!Number.isSafeInteger(next)) {
+      throw new ConvexError("Committed payment net exceeds safe integer range");
+    }
+    sum = next;
+  }
+  return sum;
+}
+
+async function reservedIntentCents(
+  ctx: Pick<MutationCtx, "db">,
+  booking: Doc<"bookings">,
+): Promise<number> {
+  const now = Date.now();
+  const intents = await ctx.db
+    .query("paymentIntents")
+    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+    .collect();
+  let total = 0;
+  for (const intent of intents) {
+    if (intent.organizationId !== booking.organizationId) continue;
+    if (intent.status !== "requiresAction") continue;
+    if (intent.expiresAt <= now) continue;
+    total = safeAddCents(total, intent.amountCents, "reserved payment intents");
+  }
+  return total;
 }
 
 async function recomputeBookingTotal(
@@ -258,15 +285,25 @@ async function recomputeBookingTotal(
     .query("bookingLines")
     .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
     .collect();
-  const total = lines.reduce((sum, line) => sum + line.lineTotalCents, 0);
+  const total = lines.reduce(
+    (sum, line) => safeAddCents(sum, line.lineTotalCents, "booking total"),
+    0,
+  );
   if (!Number.isSafeInteger(total) || total < 0) {
     throw new ConvexError("Booking total exceeds safe integer range");
   }
   const committed = await committedPaymentNetCents(ctx, booking._id);
-  const floor = Math.max(booking.totalPaidCents ?? 0, committed);
+  const reserved = await reservedIntentCents(ctx, booking);
+  let floor = Math.max(booking.totalPaidCents ?? 0, committed);
+  if (reserved > 0) {
+    floor = Math.max(
+      floor,
+      safeAddCents(Math.max(0, committed), reserved, "reserved payment floor"),
+    );
+  }
   if (total < floor) {
     throw new ConvexError(
-      "Booking total cannot be less than the amount already paid",
+      "Booking total cannot be less than the amount already paid or reserved",
     );
   }
   await ctx.db.patch("bookings", booking._id, { totalCents: total });
@@ -361,8 +398,9 @@ export const addBookingLine = authzMutation({
         "amountCents",
       );
     }
-    const lineTotalCents = requireNonNegativeInt(
-      setupFeeCents + timeCostCents + materialCostCents,
+    const lineTotalCents = safeAddCents(
+      safeAddCents(setupFeeCents, timeCostCents, "lineTotalCents"),
+      materialCostCents,
       "lineTotalCents",
     );
     const lineId = await ctx.db.insert("bookingLines", {
@@ -370,6 +408,7 @@ export const addBookingLine = authzMutation({
       bookingId: booking._id,
       itemId: priceBook.primaryItemId,
       variantName: priceBook.normalizedVariant ?? undefined,
+      kind: priceBook.kernelItem.kind,
       description: eventType.name,
       startsAt: args.startsAt,
       endsAt: args.endsAt,
@@ -465,7 +504,7 @@ export const updateBookingLine = authzMutation({
     let timeCostCents = line.timeCostCents;
     const materialCostCents = line.materialCostCents;
     if (windowChanged) {
-      const kind = await lineKind(ctx, booking, line);
+      const kind = lineKind(line);
       if (kind === "time") {
         const perUnitTime = timeCostCentsFor({
           rateCents: line.rateCents,
@@ -473,14 +512,15 @@ export const updateBookingLine = authzMutation({
           durationMinutes,
         });
         timeCostCents = requireNonNegativeInt(
-          perUnitTime * quantity,
+          safeMulCents(perUnitTime, quantity, "timeCostCents"),
           "timeCostCents",
         );
       }
       setupFeeCents = line.setupFeeCents;
     }
-    const lineTotalCents = requireNonNegativeInt(
-      setupFeeCents + timeCostCents + materialCostCents,
+    const lineTotalCents = safeAddCents(
+      safeAddCents(setupFeeCents, timeCostCents, "lineTotalCents"),
+      materialCostCents,
       "lineTotalCents",
     );
     await ctx.db.patch("bookingLines", line._id, {
@@ -542,12 +582,12 @@ export const updateBookingLinePricing = authzMutation({
       "setupFeeCents",
     );
     const setupFeeCents = requireNonNegativeInt(
-      perUnitSetupFeeCents * quantity,
+      safeMulCents(perUnitSetupFeeCents, quantity, "setupFeeCents"),
       "setupFeeCents",
     );
     const inputRateCents = requireNonNegativeInt(args.rateCents, "rateCents");
     const durationMinutes = (line.endsAt - line.startsAt) / 60_000;
-    const kind = await lineKind(ctx, booking, line);
+    const kind = lineKind(line);
     let rateCents: number;
     let unitName: string;
     let timeCostCents: number;
@@ -570,7 +610,7 @@ export const updateBookingLinePricing = authzMutation({
         durationMinutes,
       });
       timeCostCents = requireNonNegativeInt(
-        perUnitTimeCostCents * quantity,
+        safeMulCents(perUnitTimeCostCents, quantity, "timeCostCents"),
         "timeCostCents",
       );
     }
@@ -593,7 +633,7 @@ export const updateBookingLinePricing = authzMutation({
       );
     }
     let materialCostCents = existingMaterials.reduce(
-      (sum, row) => sum + row.lineCostCents,
+      (sum, row) => safeAddCents(sum, row.lineCostCents, "materialCostCents"),
       0,
     );
     let newRows: Array<NewMaterialRow> | null = null;
@@ -618,17 +658,22 @@ export const updateBookingLinePricing = authzMutation({
           material.unitPriceCents ?? 0,
           "unitPriceCents",
         );
-        const product = unitPriceCents * quantityMilli;
-        if (!Number.isSafeInteger(product)) {
-          throw new ConvexError(
-            "money multiplication exceeds safe integer range",
-          );
-        }
-        const lineCostCents = Math.round(product / 1000);
+        const product = safeMulCents(
+          unitPriceCents,
+          quantityMilli,
+          "material cost",
+        );
+        const lineCostCents = safeMoneyCall(() =>
+          mulDivRoundHalfUp(product, 1, 1000),
+        );
         if (!Number.isSafeInteger(lineCostCents) || lineCostCents < 0) {
           throw new ConvexError("lineCostCents exceeds safe integer range");
         }
-        materialTotal += lineCostCents;
+        materialTotal = safeAddCents(
+          materialTotal,
+          lineCostCents,
+          "materialCostCents",
+        );
         newRows.push({
           materialId: material._id,
           quantityMilli,
@@ -687,8 +732,9 @@ export const updateBookingLinePricing = authzMutation({
         );
       }
     }
-    const lineTotalCents = requireNonNegativeInt(
-      setupFeeCents + timeCostCents + materialCostCents,
+    const lineTotalCents = safeAddCents(
+      safeAddCents(setupFeeCents, timeCostCents, "lineTotalCents"),
+      materialCostCents,
       "lineTotalCents",
     );
     if (newRows) {

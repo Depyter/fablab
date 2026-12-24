@@ -152,10 +152,35 @@ export async function runSelfTest({
       "fixture tree hash unchanged by static runs (no --json/--heavy)",
     );
     if (st.tautologyCheck) {
+      // A5: the real T4 is a genuine overlap theorem, so the clean tree no
+      // longer contains a tautology. Prove the detector still fires by
+      // injecting a tautological And-commutativity encoding (the historical
+      // T4 shape: same operands up to order) into a fixture copy and
+      // asserting the tool labels it WARN without failing the run.
+      const tautologyDir = mkFixture();
+      dirs.push(tautologyDir);
+      fs.appendFileSync(
+        path.join(tautologyDir, "verification/z3-proofs.mjs"),
+        [
+          "",
+          "// A5 selftest fixture: tautological And-commutativity encoding",
+          "{",
+          '  const a1 = Int.const("a1");',
+          '  const a2 = Int.const("a2");',
+          '  const b1 = Int.const("b1");',
+          '  const b2 = Int.const("b2");',
+          "  const ab = And(a1.lt(b2), b1.lt(a2));",
+          "  const ba = And(b1.lt(a2), a1.lt(b2));",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const tautRun = runTool(tautologyDir);
+      const tautStatus = statusOf(tautRun.stdout, st.tautologyCheck);
       axiom(
         "A5/tautology-flagged",
-        statusOf(r1.stdout, st.tautologyCheck) === "WARN",
-        `${st.tautologyCheck} is WARN-labelled, never counted as code evidence`,
+        tautRun.status === 0 && tautStatus === "WARN",
+        `injected tautological And-commutativity encoding => ${st.tautologyCheck}=${tautStatus}, exit ${tautRun.status}; WARN-labelled, never counted as code evidence`,
       );
     }
 

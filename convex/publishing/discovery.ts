@@ -18,16 +18,18 @@ const MAX_SEARCH_LENGTH = 200;
 const MAX_CATEGORY_LENGTH = 100;
 const MAX_TAG_LENGTH = 50;
 const MAX_PUBLIC_TYPES_SCAN = 500;
+const MAX_DEFAULT_ORG_SCAN = 500;
+const MAX_PRICE_ITEMS_HYDRATION = 500;
+const MAX_EVENT_TYPE_LINKS_HYDRATION = 500;
 const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 100;
-const MAX_UPCOMING_SCAN = 200;
 const MAX_UPCOMING_RETURN = 50;
 const DEFAULT_OCCURRENCE_LIMIT = 100;
 const MAX_OCCURRENCE_LIMIT = 200;
 const MAX_OCCURRENCE_SCAN = 1000;
 const ICAL_HORIZON_MS = 90 * 86_400_000;
-const ICAL_MAX_OCCURRENCES_PER_TYPE = 500;
 const ICAL_MAX_TOTAL_EVENTS = 1000;
+const ICAL_MAX_SCAN_DOCS = 2000;
 
 function normalizeFilter(
   value: string | undefined,
@@ -63,10 +65,12 @@ async function loadActiveOrganization(
     if (org?.status !== "active") return null;
     return org;
   }
+  // Bounded oldest-active lookup instead of scanning every active org.
   const activeOrgs = await ctx.db
     .query("organizations")
     .withIndex("by_status", (q) => q.eq("status", "active"))
-    .collect();
+    .order("asc")
+    .take(MAX_DEFAULT_ORG_SCAN);
   if (activeOrgs.length === 0) return null;
   activeOrgs.sort(
     (a, b) => a._creationTime - b._creationTime || compareStrings(a._id, b._id),
@@ -79,6 +83,7 @@ interface PublicDtoCache {
   items: Map<Id<"priceBooks">, Doc<"priceItems">[]>;
   materials: Map<Id<"catalogMaterials">, Doc<"catalogMaterials"> | null>;
   resources: Map<Id<"catalogResources">, Doc<"catalogResources"> | null>;
+  truncated: boolean;
 }
 
 interface PublicDtoCtx {
@@ -96,19 +101,17 @@ function createPublicDtoCtx(
       items: new Map(),
       materials: new Map(),
       resources: new Map(),
+      truncated: false,
     },
   };
 }
 
-function comparePriceItems(
-  a: Pick<Doc<"priceItems">, "itemId" | "variantName" | "_id">,
-  b: Pick<Doc<"priceItems">, "itemId" | "variantName" | "_id">,
+/** Canonical primary/base-row order shared with booking pricing. */
+function comparePriceRowsByCreation(
+  a: Pick<Doc<"priceItems">, "_creationTime" | "_id">,
+  b: Pick<Doc<"priceItems">, "_creationTime" | "_id">,
 ): number {
-  return (
-    compareStrings(a.itemId, b.itemId) ||
-    compareStrings(a.variantName ?? "", b.variantName ?? "") ||
-    compareStrings(a._id, b._id)
-  );
+  return a._creationTime - b._creationTime || compareStrings(a._id, b._id);
 }
 
 function priceBaseDto(row: Doc<"priceItems"> | null) {
@@ -134,6 +137,7 @@ function priceVariantDto(row: Doc<"priceItems">) {
     ...(row.timeRateCents !== undefined
       ? { timeRateCents: row.timeRateCents }
       : {}),
+    ...(row.unitName !== undefined ? { unitName: row.unitName } : {}),
   };
 }
 
@@ -155,21 +159,33 @@ async function getCachedPriceItems(
 ): Promise<Doc<"priceItems">[]> {
   const cached = dtoCtx.cache.items.get(priceBookId);
   if (cached) return cached;
-  const rows = await dtoCtx.ctx.db
+  const raw = await dtoCtx.ctx.db
     .query("priceItems")
     .withIndex("by_book", (q) => q.eq("priceBookId", priceBookId))
-    .collect();
+    .take(MAX_PRICE_ITEMS_HYDRATION + 1);
+  if (raw.length > MAX_PRICE_ITEMS_HYDRATION) {
+    dtoCtx.cache.truncated = true;
+  }
+  const rows = raw.slice(0, MAX_PRICE_ITEMS_HYDRATION);
   dtoCtx.cache.items.set(priceBookId, rows);
   return rows;
 }
 
+/**
+ * Public pricing DTO. The primary base row follows the canonical booking
+ * rule: base rows (variantName undefined) ordered by creation time then id —
+ * not itemId sorting — so public kind/price matches quote/booking pricing.
+ * Inactive books or inconsistent row sets return null (fail closed).
+ */
 function buildPricingDto(book: Doc<"priceBooks">, rows: Doc<"priceItems">[]) {
+  if (book.status !== "active") return null;
+  if (!/^[A-Z]{3}$/.test(book.currency)) return null;
   if (rows.length === 0) return null;
-  const sorted = [...rows].sort(comparePriceItems);
-  const baseRows = sorted.filter((r) => r.variantName === undefined);
-  const variantRows = sorted.filter((r) => r.variantName !== undefined);
-  const primary = baseRows[0] ?? variantRows[0] ?? null;
+  const sorted = [...rows].sort(comparePriceRowsByCreation);
+  const baselineRows = sorted.filter((r) => !r.variantName);
+  const primary = baselineRows[0] ?? null;
   if (!primary) return null;
+  if (primary.kind !== "flat" && primary.kind !== "time") return null;
   const kind = primary.kind === "flat" ? "WORKSHOP" : "FABRICATION";
 
   const groups = new Map<string, Doc<"priceItems">[]>();
@@ -179,28 +195,39 @@ function buildPricingDto(book: Doc<"priceBooks">, rows: Doc<"priceItems">[]) {
     groups.set(row.itemId, arr);
   }
   const itemIds = [...groups.keys()].sort(compareStrings);
-  const items = itemIds.map((itemId) => {
+  const items = [];
+  for (const itemId of itemIds) {
     const group = groups.get(itemId) ?? [];
-    const base = group.find((r) => r.variantName === undefined) ?? null;
-    const kindSource = base ?? group[0];
-    const itemKind = kindSource?.kind === "flat" ? "WORKSHOP" : "FABRICATION";
+    const bases = group.filter((r) => !r.variantName);
+    if (bases.length !== 1) return null;
+    const base = bases[0];
+    if (!base) return null;
+    if (base.kind !== "flat" && base.kind !== "time") return null;
+    if (group.some((r) => r.variantName && r.kind !== base.kind)) return null;
+    const itemKind = base.kind === "flat" ? "WORKSHOP" : "FABRICATION";
     const variants = group
-      .filter((r) => r.variantName !== undefined)
+      .filter((r) => r.variantName !== undefined && r.variantName !== "")
       .sort(
         (a, b) =>
           compareStrings(a.variantName ?? "", b.variantName ?? "") ||
           compareStrings(a._id, b._id),
       )
       .map(priceVariantDto);
-    return {
+    items.push({
       itemId,
       kind: itemKind,
       base: priceBaseDto(base),
       variants,
-    };
-  });
+    });
+  }
+  if (!itemIds.includes(primary.itemId)) return null;
   const variants = sorted
-    .filter((r) => r.itemId === primary.itemId && r.variantName !== undefined)
+    .filter(
+      (r) =>
+        r.itemId === primary.itemId &&
+        r.variantName !== undefined &&
+        r.variantName !== "",
+    )
     .sort(
       (a, b) =>
         compareStrings(a.variantName ?? "", b.variantName ?? "") ||
@@ -237,10 +264,14 @@ async function loadPublicMaterials(
   dtoCtx: PublicDtoCtx,
   eventType: Doc<"eventTypes">,
 ) {
-  const joins = await dtoCtx.ctx.db
+  const rawJoins = await dtoCtx.ctx.db
     .query("eventTypeMaterials")
     .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
-    .collect();
+    .take(MAX_EVENT_TYPE_LINKS_HYDRATION + 1);
+  if (rawJoins.length > MAX_EVENT_TYPE_LINKS_HYDRATION) {
+    dtoCtx.cache.truncated = true;
+  }
+  const joins = rawJoins.slice(0, MAX_EVENT_TYPE_LINKS_HYDRATION);
   const seen = new Set<string>();
   const out = [];
   for (const join of joins) {
@@ -283,10 +314,14 @@ async function loadPublicResources(
   dtoCtx: PublicDtoCtx,
   eventType: Doc<"eventTypes">,
 ) {
-  const joins = await dtoCtx.ctx.db
+  const rawJoins = await dtoCtx.ctx.db
     .query("eventTypeResources")
     .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
-    .collect();
+    .take(MAX_EVENT_TYPE_LINKS_HYDRATION + 1);
+  if (rawJoins.length > MAX_EVENT_TYPE_LINKS_HYDRATION) {
+    dtoCtx.cache.truncated = true;
+  }
+  const joins = rawJoins.slice(0, MAX_EVENT_TYPE_LINKS_HYDRATION);
   const seen = new Set<string>();
   const out = [];
   for (const join of joins) {
@@ -324,8 +359,17 @@ async function buildPublicEventTypeDto(
   const book = eventType.priceBookId
     ? await getCachedBook(dtoCtx, eventType.priceBookId)
     : null;
-  const priceRows = book ? await getCachedPriceItems(dtoCtx, book._id) : [];
-  const pricing = book ? buildPricingDto(book, priceRows) : null;
+  let pricing: ReturnType<typeof buildPricingDto> = null;
+  if (eventType.priceBookId) {
+    if (
+      book &&
+      book.organizationId === eventType.organizationId &&
+      book.status === "active"
+    ) {
+      const priceRows = await getCachedPriceItems(dtoCtx, book._id);
+      pricing = buildPricingDto(book, priceRows);
+    }
+  }
   const kind = pricing ? pricing.kind : null;
   const images = await resolveImageUrls(dtoCtx.ctx, eventType.imagesStorageIds);
   const samples = await resolveImageUrls(
@@ -334,8 +378,12 @@ async function buildPublicEventTypeDto(
   );
   const materials = await loadPublicMaterials(dtoCtx, eventType);
   const resources = await loadPublicResources(dtoCtx, eventType);
+  const pricingUnavailable =
+    eventType.priceBookId !== undefined && pricing === null;
   const status =
-    eventType.status === "active" && eventType.availability !== "unavailable"
+    eventType.status === "active" &&
+    eventType.availability !== "unavailable" &&
+    !pricingUnavailable
       ? "Available"
       : "Unavailable";
 
@@ -365,22 +413,34 @@ async function buildPublicEventTypeDto(
   };
 }
 
+async function scanActivePublicTypes(
+  ctx: { db: QueryCtx["db"] },
+  organizationId: Id<"organizations">,
+): Promise<{ rows: Doc<"eventTypes">[]; truncated: boolean }> {
+  const raw = await ctx.db
+    .query("eventTypes")
+    .withIndex("by_org_status_visibility", (q) =>
+      q
+        .eq("organizationId", organizationId)
+        .eq("status", "active")
+        .eq("visibility", "public"),
+    )
+    .take(MAX_PUBLIC_TYPES_SCAN + 1);
+  const truncated = raw.length > MAX_PUBLIC_TYPES_SCAN;
+  // Keep the look-ahead row so a single visible row behind a full page of
+  // moderation-hidden public rows is still found; `truncated` stays true.
+  return { rows: raw, truncated };
+}
+
 export const getPublicOrganization = publicQuery({
   args: { orgSlug: v.optional(v.string()) },
   handler: async (ctx, args) => {
     const org = await loadActiveOrganization(ctx, args.orgSlug);
     if (!org) return null;
-    const types = await ctx.db
-      .query("eventTypes")
-      .withIndex("by_org_status", (q) =>
-        q.eq("organizationId", org._id).eq("status", "active"),
-      )
-      .take(MAX_PUBLIC_TYPES_SCAN); // bounded count: scans at most 500 active types
-    const publicEventTypeCount = types.filter(
-      (t) =>
-        t.visibility === "public" &&
-        isPubliclyVisibleModeration(t.moderationStatus),
-    ).length;
+    const scanned = await scanActivePublicTypes(ctx, org._id);
+    const publicEventTypeCount = scanned.rows
+      .slice(0, MAX_PUBLIC_TYPES_SCAN)
+      .filter((t) => isPubliclyVisibleModeration(t.moderationStatus)).length;
     return {
       name: org.name,
       slug: org.slug,
@@ -388,6 +448,7 @@ export const getPublicOrganization = publicQuery({
       websiteUrl: org.websiteUrl ?? null,
       timeZone: org.timeZone,
       publicEventTypeCount,
+      truncated: scanned.truncated,
     };
   },
 });
@@ -416,14 +477,8 @@ export const listPublicEventTypes = publicQuery({
     }
     const org = await loadActiveOrganization(ctx, args.orgSlug);
     if (!org) return [];
-    const rows = await ctx.db
-      .query("eventTypes")
-      .withIndex("by_org_status", (q) =>
-        q.eq("organizationId", org._id).eq("status", "active"),
-      )
-      .take(MAX_PUBLIC_TYPES_SCAN); // bounded scan (500 active rows) before filtering
-    const filtered = rows
-      .filter((t) => t.visibility === "public")
+    const scanned = await scanActivePublicTypes(ctx, org._id);
+    const filtered = scanned.rows
       .filter((t) => isPubliclyVisibleModeration(t.moderationStatus))
       .filter(
         (t) =>
@@ -453,7 +508,8 @@ export const listPublicEventTypes = publicQuery({
     for (const row of filtered) {
       out.push(await buildPublicEventTypeDto(dtoCtx, row, "public"));
     }
-    return out;
+    const truncated = scanned.truncated || dtoCtx.cache.truncated;
+    return out.map((row) => ({ ...row, truncated }));
   },
 });
 
@@ -479,34 +535,97 @@ export const getPublicEventType = publicQuery({
       return null;
     }
     const now = Date.now();
-    const occurrenceRows = await ctx.db
+    const rawOccurrences = await ctx.db
       .query("occurrences")
-      .withIndex("by_type_start", (q) =>
-        q.eq("eventTypeId", eventType._id).gte("startsAt", now),
+      .withIndex("by_type_status_start", (q) =>
+        q
+          .eq("eventTypeId", eventType._id)
+          .eq("status", "scheduled")
+          .gte("startsAt", now),
       )
       .order("asc")
-      .take(MAX_UPCOMING_SCAN); // bounded scan; cancelled rows filtered out below
-    const upcomingOccurrences = occurrenceRows
-      .filter((o) => o.status === "scheduled")
+      .take(MAX_UPCOMING_RETURN + 1);
+    const upcomingTruncated = rawOccurrences.length > MAX_UPCOMING_RETURN;
+    const occurrenceRows = rawOccurrences
       .slice(0, MAX_UPCOMING_RETURN)
-      .map((o) => ({
-        _id: o._id,
-        startsAt: o.startsAt,
-        endsAt: o.endsAt,
-        capacity: o.capacity,
-        remainingCapacity: Math.max(0, o.capacity - o.registeredCount),
-      }));
+      .filter((o) => o.organizationId === org._id);
+    const upcomingOccurrences = occurrenceRows.map((o) => ({
+      _id: o._id,
+      startsAt: o.startsAt,
+      endsAt: o.endsAt,
+      capacity: o.capacity,
+      remainingCapacity: Math.max(0, o.capacity - o.registeredCount),
+      truncated: upcomingTruncated,
+    }));
+    const dtoCtx = createPublicDtoCtx(ctx);
     const dto = await buildPublicEventTypeDto(
-      createPublicDtoCtx(ctx),
+      dtoCtx,
       eventType,
       eventType.visibility === "unlisted" ? "unlisted" : "public",
     );
     return {
       ...dto,
       upcomingOccurrences,
+      truncated: upcomingTruncated || dtoCtx.cache.truncated,
     };
   },
 });
+
+type OccurrenceStatus = Doc<"occurrences">["status"];
+
+async function queryOccurrenceWindow(
+  ctx: { db: QueryCtx["db"] },
+  args: {
+    organizationId: Id<"organizations">;
+    targetEventTypeId?: Id<"eventTypes">;
+    status: OccurrenceStatus;
+    window: "past" | "future";
+    now: number;
+  },
+): Promise<{ rows: Doc<"occurrences">[]; truncated: boolean }> {
+  const takeCount = MAX_OCCURRENCE_SCAN + 1;
+  const direction = args.window === "future" ? "asc" : "desc";
+  let rows: Doc<"occurrences">[];
+  if (args.targetEventTypeId !== undefined) {
+    const typeId = args.targetEventTypeId;
+    rows = await ctx.db
+      .query("occurrences")
+      .withIndex("by_type_status_start", (q) => {
+        const base = q.eq("eventTypeId", typeId).eq("status", args.status);
+        return args.window === "future"
+          ? base.gte("startsAt", args.now)
+          : base.lt("startsAt", args.now);
+      })
+      .order(direction)
+      .take(takeCount);
+  } else {
+    const organizationId = args.organizationId;
+    rows = await ctx.db
+      .query("occurrences")
+      .withIndex("by_org_status_start", (q) => {
+        const base = q
+          .eq("organizationId", organizationId)
+          .eq("status", args.status);
+        return args.window === "future"
+          ? base.gte("startsAt", args.now)
+          : base.lt("startsAt", args.now);
+      })
+      .order(direction)
+      .take(takeCount);
+  }
+  const truncated = rows.length > MAX_OCCURRENCE_SCAN;
+  return {
+    rows: truncated ? rows.slice(0, MAX_OCCURRENCE_SCAN) : rows,
+    truncated,
+  };
+}
+
+function compareOccurrenceRows(
+  a: Doc<"occurrences">,
+  b: Doc<"occurrences">,
+): number {
+  return a.startsAt - b.startsAt || compareStrings(a._id, b._id);
+}
 
 export const listPublicOccurrences = publicQuery({
   args: {
@@ -570,94 +689,110 @@ export const listPublicOccurrences = publicQuery({
     const now = Date.now();
     const includePast = args.includePast === true;
     const includeCancelled = args.includeCancelled === true;
-    let occurrenceRows: Doc<"occurrences">[];
-    if (targetEventType) {
-      const eventTypeId = targetEventType._id;
-      occurrenceRows = includePast
-        ? await ctx.db
-            .query("occurrences")
-            .withIndex("by_type_start", (q) => q.eq("eventTypeId", eventTypeId))
-            .order("asc")
-            .take(MAX_OCCURRENCE_SCAN)
-        : await ctx.db
-            .query("occurrences")
-            .withIndex("by_type_start", (q) =>
-              q.eq("eventTypeId", eventTypeId).gte("startsAt", now),
-            )
-            .order("asc")
-            .take(MAX_OCCURRENCE_SCAN);
-    } else {
-      occurrenceRows = includePast
-        ? await ctx.db
-            .query("occurrences")
-            .withIndex("by_org_start", (q) => q.eq("organizationId", org._id))
-            .order("asc")
-            .take(MAX_OCCURRENCE_SCAN)
-        : await ctx.db
-            .query("occurrences")
-            .withIndex("by_org_start", (q) =>
-              q.eq("organizationId", org._id).gte("startsAt", now),
-            )
-            .order("asc")
-            .take(MAX_OCCURRENCE_SCAN);
-    }
+    let scanTruncated = false;
+
+    const queryStatus = async (
+      status: OccurrenceStatus,
+      window: "past" | "future",
+    ) => {
+      const result = await queryOccurrenceWindow(ctx, {
+        organizationId: org._id,
+        ...(targetEventType ? { targetEventTypeId: targetEventType._id } : {}),
+        status,
+        window,
+        now,
+      });
+      if (result.truncated) scanTruncated = true;
+      return result.rows;
+    };
 
     const typeCache = new Map<Id<"eventTypes">, Doc<"eventTypes"> | null>();
     if (targetEventType) {
       typeCache.set(targetEventType._id, targetEventType);
     }
-    const out: Array<{
-      _id: Id<"occurrences">;
-      eventTypeId: Id<"eventTypes">;
-      startsAt: number;
-      endsAt: number;
-      capacity: number;
-      registeredCount: number;
-      remainingCapacity: number;
-      status: Doc<"occurrences">["status"];
-    }> = [];
-    for (const occurrence of occurrenceRows) {
-      if (occurrence.organizationId !== org._id) continue;
-      if (!includePast && occurrence.startsAt < now) continue;
-      if (occurrence.status === "cancelled") {
-        if (!includeCancelled) continue;
-      } else if (occurrence.status === "completed") {
-        if (!includePast) continue;
-      } else if (occurrence.status !== "scheduled") {
-        continue;
+
+    const isPublicOccurrence = async (
+      occurrence: Doc<"occurrences">,
+    ): Promise<boolean> => {
+      if (occurrence.organizationId !== org._id) return false;
+      if (targetEventType) return true;
+      let eventType = typeCache.get(occurrence.eventTypeId);
+      if (eventType === undefined) {
+        eventType = await ctx.db.get("eventTypes", occurrence.eventTypeId);
+        typeCache.set(occurrence.eventTypeId, eventType);
       }
-      if (!targetEventType) {
-        let eventType = typeCache.get(occurrence.eventTypeId);
-        if (eventType === undefined) {
-          eventType = await ctx.db.get("eventTypes", occurrence.eventTypeId);
-          typeCache.set(occurrence.eventTypeId, eventType);
-        }
-        if (
-          !eventType ||
-          eventType.organizationId !== org._id ||
-          eventType.status !== "active" ||
-          eventType.visibility !== "public" ||
-          !isPubliclyVisibleModeration(eventType.moderationStatus)
-        ) {
-          continue;
-        }
+      return (
+        !!eventType &&
+        eventType.organizationId === org._id &&
+        eventType.status === "active" &&
+        eventType.visibility === "public" &&
+        isPubliclyVisibleModeration(eventType.moderationStatus)
+      );
+    };
+
+    const futureStatuses: OccurrenceStatus[] = ["scheduled"];
+    if (includeCancelled) futureStatuses.push("cancelled");
+    if (includePast) futureStatuses.push("completed");
+
+    const futureVisibleRows: Doc<"occurrences">[] = [];
+    for (const status of futureStatuses) {
+      const rows = await queryStatus(status, "future");
+      for (const row of rows) {
+        if (await isPublicOccurrence(row)) futureVisibleRows.push(row);
       }
-      out.push({
-        _id: occurrence._id,
-        eventTypeId: occurrence.eventTypeId,
-        startsAt: occurrence.startsAt,
-        endsAt: occurrence.endsAt,
-        capacity: occurrence.capacity,
-        registeredCount: occurrence.registeredCount,
-        remainingCapacity: Math.max(
-          0,
-          occurrence.capacity - occurrence.registeredCount,
-        ),
-        status: occurrence.status,
-      });
     }
-    out.sort((a, b) => a.startsAt - b.startsAt || compareStrings(a._id, b._id));
-    return out.slice(0, limit);
+    futureVisibleRows.sort(compareOccurrenceRows);
+
+    const pastVisibleRows: Doc<"occurrences">[] = [];
+    if (includePast) {
+      const pastStatuses: OccurrenceStatus[] = ["scheduled", "completed"];
+      if (includeCancelled) pastStatuses.push("cancelled");
+      for (const status of pastStatuses) {
+        const rows = await queryStatus(status, "past");
+        for (const row of rows) {
+          if (await isPublicOccurrence(row)) pastVisibleRows.push(row);
+        }
+      }
+      pastVisibleRows.sort(compareOccurrenceRows);
+    }
+
+    const combined = [...pastVisibleRows, ...futureVisibleRows].sort(
+      compareOccurrenceRows,
+    );
+    let selected = combined.slice(0, limit);
+    if (
+      includePast &&
+      limit >= 2 &&
+      selected.length >= 2 &&
+      pastVisibleRows.length > 0 &&
+      futureVisibleRows.length > 0
+    ) {
+      const hasFuture = selected.some((row) => row.startsAt >= now);
+      const hasPast = selected.some((row) => row.startsAt < now);
+      if (!hasFuture) {
+        const firstFuture = futureVisibleRows[0];
+        if (firstFuture) selected[selected.length - 1] = firstFuture;
+      } else if (!hasPast) {
+        const lastPast = pastVisibleRows[pastVisibleRows.length - 1];
+        if (lastPast) selected[0] = lastPast;
+      }
+      selected = [...selected].sort(compareOccurrenceRows);
+    }
+
+    return selected.map((occurrence) => ({
+      _id: occurrence._id,
+      eventTypeId: occurrence.eventTypeId,
+      startsAt: occurrence.startsAt,
+      endsAt: occurrence.endsAt,
+      capacity: occurrence.capacity,
+      registeredCount: occurrence.registeredCount,
+      remainingCapacity: Math.max(
+        0,
+        occurrence.capacity - occurrence.registeredCount,
+      ),
+      status: occurrence.status,
+      truncated: scanTruncated,
+    }));
   },
 });
 
@@ -669,8 +804,9 @@ export const getPublicEventIcal = publicQuery({
   handler: async (ctx, args) => {
     const org = await loadActiveOrganization(ctx, args.orgSlug);
     if (!org) throw new ConvexError("Organization not found");
-    let types: Doc<"eventTypes">[];
     let single: Doc<"eventTypes"> | undefined;
+    let visibleTypes: Doc<"eventTypes">[] = [];
+    let typesTruncated = false;
     if (args.eventTypeSlug !== undefined) {
       const slug = args.eventTypeSlug.trim();
       const eventType = slug
@@ -690,36 +826,78 @@ export const getPublicEventIcal = publicQuery({
         throw new ConvexError("Event type not found");
       }
       single = eventType;
-      types = [eventType];
+      visibleTypes = [eventType];
     } else {
-      const rows = await ctx.db
-        .query("eventTypes")
-        .withIndex("by_org_status", (q) =>
-          q.eq("organizationId", org._id).eq("status", "active"),
-        )
-        .take(MAX_PUBLIC_TYPES_SCAN); // bounded scan (500 active types)
-      types = rows.filter(
-        (t) =>
-          t.visibility === "public" &&
-          isPubliclyVisibleModeration(t.moderationStatus),
+      const scanned = await scanActivePublicTypes(ctx, org._id);
+      typesTruncated = scanned.truncated;
+      visibleTypes = scanned.rows.filter((t) =>
+        isPubliclyVisibleModeration(t.moderationStatus),
       );
     }
     const now = Date.now();
     const horizonEnd = now + ICAL_HORIZON_MS;
-    const events = [];
-    outer: for (const eventType of types) {
-      const occurrences = await ctx.db
+    let scanTruncated = false;
+    let eventsTruncated = false;
+    const events: Array<{
+      uid: string;
+      startTime: number;
+      endTime: number;
+      summary: string;
+      description?: string;
+      location: string;
+    }> = [];
+
+    if (single) {
+      const raw = await ctx.db
         .query("occurrences")
-        .withIndex("by_type_start", (q) =>
+        .withIndex("by_type_status_start", (q) =>
           q
-            .eq("eventTypeId", eventType._id)
+            .eq("eventTypeId", single._id)
+            .eq("status", "scheduled")
             .gte("startsAt", now)
             .lte("startsAt", horizonEnd),
         )
         .order("asc")
-        .take(ICAL_MAX_OCCURRENCES_PER_TYPE); // per-type cap
-      for (const occurrence of occurrences) {
-        if (occurrence.status !== "scheduled") continue;
+        .take(ICAL_MAX_SCAN_DOCS + 1);
+      scanTruncated = raw.length > ICAL_MAX_SCAN_DOCS;
+      for (const occurrence of raw.slice(0, ICAL_MAX_SCAN_DOCS)) {
+        if (occurrence.organizationId !== org._id) continue;
+        if (events.length >= ICAL_MAX_TOTAL_EVENTS) {
+          eventsTruncated = true;
+          break;
+        }
+        events.push({
+          uid: `${org.slug}.${single.slug}.${occurrence._id}`,
+          startTime: occurrence.startsAt,
+          endTime: occurrence.endsAt,
+          summary: single.name,
+          description: single.description || undefined,
+          location: org.name,
+        });
+      }
+    } else {
+      const typeById = new Map(visibleTypes.map((t) => [t._id, t]));
+      // Single bounded org occurrence window query (no per-type queries).
+      const raw = await ctx.db
+        .query("occurrences")
+        .withIndex("by_org_status_start", (q) =>
+          q
+            .eq("organizationId", org._id)
+            .eq("status", "scheduled")
+            .gte("startsAt", now)
+            .lte("startsAt", horizonEnd),
+        )
+        .order("asc")
+        .take(ICAL_MAX_SCAN_DOCS + 1);
+      scanTruncated = raw.length > ICAL_MAX_SCAN_DOCS;
+      for (const occurrence of raw.slice(0, ICAL_MAX_SCAN_DOCS)) {
+        if (occurrence.organizationId !== org._id) continue;
+        const eventType = typeById.get(occurrence.eventTypeId);
+        if (!eventType) continue;
+        if (events.length >= ICAL_MAX_TOTAL_EVENTS) {
+          eventsTruncated = true;
+          break;
+        }
         events.push({
           uid: `${org.slug}.${eventType.slug}.${occurrence._id}`,
           startTime: occurrence.startsAt,
@@ -728,7 +906,6 @@ export const getPublicEventIcal = publicQuery({
           description: eventType.description || undefined,
           location: org.name,
         });
-        if (events.length >= ICAL_MAX_TOTAL_EVENTS) break outer;
       }
     }
     const calendarName = single ? `${org.name} - ${single.name}` : org.name;
@@ -736,6 +913,10 @@ export const getPublicEventIcal = publicQuery({
       ? `${org.slug}-${single.slug}.ics`
       : `${org.slug}.ics`;
     const ics = buildIcalFeed({ calendarName, dtstamp: now, events });
-    return { filename, ics };
+    return {
+      filename,
+      ics,
+      truncated: typesTruncated || scanTruncated || eventsTruncated,
+    };
   },
 });

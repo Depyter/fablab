@@ -1,23 +1,23 @@
 {
-  "generatedAt": "2026-12-21T16:37:36.185Z",
+  "generatedAt": "2026-12-24T15:39:39.719Z",
   "tool": "verify-conformance",
   "kernel": {
-    "files": 13,
-    "tests": 113
+    "files": 17,
+    "tests": 193
   },
   "z3Pass": 5,
   "lemma": "blocked:no-dafny-on-path",
   "quintDistinct": {
-    "spec/phase1-protocol.qnt": 174666,
+    "spec/phase1-protocol.qnt": 237378,
     "spec/phase2-protocol.qnt": 1294920,
-    "spec/phase3-bookings.qnt": 5571,
+    "spec/phase3-bookings.qnt": 4282,
     "spec/phase4-protocol.qnt": 64998,
     "spec/phase5-protocol.qnt": 15072,
     "spec/phase6-protocol.qnt": 515520,
-    "spec/phase7-protocol.qnt": 6525
+    "spec/phase7-protocol.qnt": 25
   },
   "testOnce": {
-    "files": 33,
-    "tests": 300
+    "files": 45,
+    "tests": 489
   }
 }

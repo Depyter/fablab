@@ -58,4 +58,13 @@ crons.daily(
   { maxAgeMs: 2_592_000_000, limit: 200 },
 );
 
+// Purge expired chat presence rows in bounded batches. Off top-of-hour and
+// not at minute 0 to avoid cron spikes.
+crons.daily(
+  "purge expired comms presence",
+  { hourUTC: 4, minuteUTC: 35 },
+  internal.comms.presence.purgeExpiredPresence,
+  { limit: 500 },
+);
+
 export default crons;

@@ -31,7 +31,7 @@ import {
   requirePolicy,
 } from "../lib/authz";
 import { cancelOccurrenceRecord } from "./occurrences";
-import { recountAndPromote } from "./registrations";
+import { countSeatHolding, recountAndPromote } from "./registrations";
 
 export const formFieldArg = v.object({
   key: v.string(),
@@ -59,11 +59,103 @@ function assertValidTimeZone(timeZone: string): void {
   }
 }
 
+const MAX_FORM_FIELDS = 20;
+const MAX_FORM_FIELD_KEY_LENGTH = 64;
+const MAX_FORM_FIELD_LABEL_LENGTH = 200;
+const MAX_FORM_FIELD_OPTIONS = 20;
+const MAX_FORM_FIELD_OPTION_LENGTH = 100;
+const MAX_EVENT_FILE_TYPES = 20;
+const MAX_EVENT_FILE_TYPE_LENGTH = 100;
+const FORM_FIELD_KEY_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
+const RESERVED_FORM_FIELD_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
 function assertFormDefinition(fields: FieldDef[] | undefined): void {
   if (!fields || fields.length === 0) return;
+  if (fields.length > MAX_FORM_FIELDS) {
+    throw new ConvexError(
+      `formFields must contain at most ${MAX_FORM_FIELDS} fields`,
+    );
+  }
+  for (const field of fields) {
+    if (
+      typeof field.key !== "string" ||
+      field.key.length === 0 ||
+      field.key.length > MAX_FORM_FIELD_KEY_LENGTH ||
+      !FORM_FIELD_KEY_RE.test(field.key) ||
+      RESERVED_FORM_FIELD_KEYS.has(field.key)
+    ) {
+      throw new ConvexError(
+        `formFields key must match ${FORM_FIELD_KEY_RE.source} and be at most ${MAX_FORM_FIELD_KEY_LENGTH} characters`,
+      );
+    }
+    if (
+      typeof field.label !== "string" ||
+      field.label.trim().length === 0 ||
+      field.label.length > MAX_FORM_FIELD_LABEL_LENGTH
+    ) {
+      throw new ConvexError(
+        `formFields label must be non-empty and at most ${MAX_FORM_FIELD_LABEL_LENGTH} characters`,
+      );
+    }
+    if (field.options !== undefined) {
+      if (!Array.isArray(field.options)) {
+        throw new ConvexError("formFields options must be an array");
+      }
+      if (field.options.length > MAX_FORM_FIELD_OPTIONS) {
+        throw new ConvexError(
+          `formFields options must contain at most ${MAX_FORM_FIELD_OPTIONS} values`,
+        );
+      }
+      for (const option of field.options) {
+        if (
+          typeof option !== "string" ||
+          option.trim().length === 0 ||
+          option.length > MAX_FORM_FIELD_OPTION_LENGTH
+        ) {
+          throw new ConvexError(
+            `formFields options must be non-empty strings of at most ${MAX_FORM_FIELD_OPTION_LENGTH} characters`,
+          );
+        }
+      }
+    }
+  }
   // validateForm throws on malformed definitions (duplicate keys, select
   // without options); field-level value errors are ignored here.
   validateForm(fields, {});
+}
+
+function normalizeFileTypes(fileTypes: string[]): string[] {
+  if (fileTypes.length > MAX_EVENT_FILE_TYPES) {
+    throw new ConvexError(
+      `fileTypes must contain at most ${MAX_EVENT_FILE_TYPES} values`,
+    );
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of fileTypes) {
+    if (typeof raw !== "string") {
+      throw new ConvexError("fileTypes must be strings");
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      throw new ConvexError("fileTypes must not contain empty values");
+    }
+    if (trimmed.length > MAX_EVENT_FILE_TYPE_LENGTH) {
+      throw new ConvexError(
+        `each fileType must be at most ${MAX_EVENT_FILE_TYPE_LENGTH} characters`,
+      );
+    }
+    if (seen.has(trimmed)) {
+      throw new ConvexError(`Duplicate fileType: ${trimmed}`);
+    }
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
 }
 
 const MAX_EVENT_DURATION_MINUTES = 31 * 24 * 60;
@@ -347,6 +439,10 @@ export const createEventType = authzMutation({
       }
     }
     assertFormDefinition(args.formFields);
+    const fileTypes =
+      args.fileTypes !== undefined
+        ? normalizeFileTypes(args.fileTypes)
+        : undefined;
     const name = normalizeBoundedText(args.name, "name", MAX_EVENT_NAME_LENGTH);
     if (!name) throw new ConvexError("Event type name must not be empty");
     assertMaxLength(
@@ -387,7 +483,7 @@ export const createEventType = authzMutation({
       status: "active",
       formFields: args.formFields,
       requirements,
-      fileTypes: args.fileTypes,
+      fileTypes,
       availableDays,
       availability: args.availability ?? "available",
     });
@@ -437,6 +533,8 @@ export const createEventType = authzMutation({
         requirements,
         tags,
         category,
+        formFields: args.formFields,
+        fileTypes,
       }),
     });
     await writeAudit(ctx, {
@@ -658,17 +756,24 @@ export const updateEventType = authzMutation({
       patch.capacity = args.capacity;
       const future = await ctx.db
         .query("occurrences")
-        .withIndex("by_type_start", (q) =>
-          q.eq("eventTypeId", eventType._id).gte("startsAt", Date.now()),
+        .withIndex("by_type_status_start", (q) =>
+          q
+            .eq("eventTypeId", eventType._id)
+            .eq("status", "scheduled")
+            .gte("startsAt", Date.now()),
         )
-        .collect();
-      capacityTargetOccurrences = future.filter(
-        (o) => o.status === "scheduled",
-      );
-      const maxSeated = Math.max(
-        0,
-        ...capacityTargetOccurrences.map((o) => o.registeredCount),
-      );
+        .take(1001);
+      if (future.length > 1000) {
+        throw new ConvexError(
+          "Too many future occurrences to update capacity safely",
+        );
+      }
+      capacityTargetOccurrences = future;
+      let maxSeated = 0;
+      for (const occ of capacityTargetOccurrences) {
+        const seated = await countSeatHolding(ctx, occ._id);
+        if (seated > maxSeated) maxSeated = seated;
+      }
       if (args.capacity < maxSeated) {
         throw new ConvexError(
           `capacity cannot be below current registrations (${maxSeated} seated)`,
@@ -693,7 +798,7 @@ export const updateEventType = authzMutation({
       patch.requirements = normalizeRequirements(args.requirements);
     }
     if (args.fileTypes !== undefined) {
-      patch.fileTypes = args.fileTypes;
+      patch.fileTypes = normalizeFileTypes(args.fileTypes);
     }
     if (args.availableDays !== undefined) {
       patch.availableDays = normalizeAvailableDays(args.availableDays);

@@ -139,7 +139,15 @@ export default defineSchema({
     ),
   })
     .index("by_org_slug", ["organizationId", "slug"])
-    .index("by_org_status", ["organizationId", "status"]),
+    // Needed for status-only scans ordered by creation time (catalog/calendar
+    // listings); by_org_status_visibility serves visibility-filtered queries.
+    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
+    .index("by_org_status", ["organizationId", "status"])
+    .index("by_org_status_visibility", [
+      "organizationId",
+      "status",
+      "visibility",
+    ]),
 
   eventSeries: defineTable({
     organizationId: v.id("organizations"),
@@ -171,10 +179,14 @@ export default defineSchema({
     ),
     resourceIds: v.array(v.id("catalogResources")),
     materialIds: v.array(v.id("catalogMaterials")),
+    /** Original recurrence slot before rescheduling (materialize dedupe). */
+    originalStartsAt: v.optional(v.number()),
   })
     .index("by_series_start", ["eventSeriesId", "startsAt"])
     .index("by_org_start", ["organizationId", "startsAt"])
-    .index("by_type_start", ["eventTypeId", "startsAt"]),
+    .index("by_org_status_start", ["organizationId", "status", "startsAt"])
+    .index("by_type_start", ["eventTypeId", "startsAt"])
+    .index("by_type_status_start", ["eventTypeId", "status", "startsAt"]),
 
   registrations: defineTable({
     organizationId: v.id("organizations"),
@@ -224,12 +236,16 @@ export default defineSchema({
   eventTypeResources: defineTable({
     eventTypeId: v.id("eventTypes"),
     resourceId: v.id("catalogResources"),
-  }).index("by_type", ["eventTypeId"]),
+  })
+    .index("by_type", ["eventTypeId"])
+    .index("by_resource", ["resourceId"]),
 
   eventTypeMaterials: defineTable({
     eventTypeId: v.id("eventTypes"),
     materialId: v.id("catalogMaterials"),
-  }).index("by_type", ["eventTypeId"]),
+  })
+    .index("by_type", ["eventTypeId"])
+    .index("by_material", ["materialId"]),
 
   catalogResources: defineTable({
     organizationId: v.id("organizations"),
@@ -332,6 +348,7 @@ export default defineSchema({
       v.literal("pending"),
       v.literal("clean"),
       v.literal("flagged"),
+      v.literal("failed"),
       v.literal("skipped"),
     ),
     moderationCategories: v.optional(v.string()),
@@ -359,6 +376,7 @@ export default defineSchema({
     occurrenceId: v.optional(v.id("occurrences")),
     participantProfileId: v.id("userProfile"),
     assignedStaffProfileId: v.optional(v.id("userProfile")),
+    createdByProfileId: v.optional(v.id("userProfile")),
     title: v.string(),
     description: v.string(),
     notes: v.string(),
@@ -403,6 +421,11 @@ export default defineSchema({
     .index("by_occurrence", ["occurrenceId"])
     .index("by_org_participant", ["organizationId", "participantProfileId"])
     .index("by_org_client_request", ["organizationId", "clientRequestId"])
+    .index("by_org_creator_client_request", [
+      "organizationId",
+      "createdByProfileId",
+      "clientRequestId",
+    ])
     .index("by_assigned_staff", ["organizationId", "assignedStaffProfileId"])
     .index("by_org_event_type", ["organizationId", "eventTypeId"]),
 
@@ -411,6 +434,7 @@ export default defineSchema({
     bookingId: v.id("bookings"),
     itemId: v.string(),
     variantName: v.optional(v.string()),
+    kind: v.optional(v.union(v.literal("flat"), v.literal("time"))),
     description: v.string(),
     startsAt: v.number(),
     endsAt: v.number(),
@@ -436,11 +460,15 @@ export default defineSchema({
     unitPriceCents: v.number(),
     costPerUnitCents: v.optional(v.number()),
     lineCostCents: v.number(),
-  }).index("by_line", ["bookingLineId"]),
+  })
+    .index("by_line", ["bookingLineId"])
+    .index("by_material", ["materialId"])
+    .index("by_org_material", ["organizationId", "materialId"]),
 
   payments: defineTable({
     organizationId: v.id("organizations"),
     bookingId: v.id("bookings"),
+    paymentIntentId: v.optional(v.id("paymentIntents")),
     kind: v.union(v.literal("payment"), v.literal("refund")),
     relatedPaymentId: v.optional(v.id("payments")),
     amountCents: v.number(),
@@ -465,7 +493,9 @@ export default defineSchema({
     // Needed for org-wide creation-time ordering (exports/staff listing).
     // eslint-disable-next-line @convex-dev/no-duplicate-indexes
     .index("by_org", ["organizationId"])
-    .index("by_org_mode_reference", ["organizationId", "mode", "reference"]),
+    .index("by_org_mode_reference", ["organizationId", "mode", "reference"])
+    .index("by_org_status_kind", ["organizationId", "status", "kind"])
+    .index("by_payment_intent", ["paymentIntentId"]),
 
   domainEvents: defineTable({
     organizationId: v.optional(v.id("organizations")),
@@ -480,6 +510,8 @@ export default defineSchema({
     /** Earliest time this event may be retried after a failure (0 = now). */
     nextAttemptAt: v.optional(v.number()),
     lastError: v.optional(v.string()),
+    /** Set when the event exhausted retries and was permanently dead-lettered. */
+    deadLetteredAt: v.optional(v.number()),
   })
     .index("by_due", ["consumedAt", "nextAttemptAt"])
     .index("by_org", ["organizationId"])
@@ -502,6 +534,8 @@ export default defineSchema({
     ),
     banReason: v.optional(v.string()),
     banExpiresAt: v.optional(v.number()),
+    /** Explicit tombstone set only when the auth user is deleted. */
+    accountDeletedAt: v.optional(v.number()),
   })
     .index("by_userId", ["userId"])
     .searchIndex("search_email", {
@@ -558,7 +592,12 @@ export default defineSchema({
     idempotencyKey: v.optional(v.string()),
     attachmentFileIds: v.optional(v.array(v.id("fileRecords"))),
     moderationStatus: v.optional(
-      v.union(v.literal("clean"), v.literal("flagged")),
+      v.union(
+        v.literal("pending"),
+        v.literal("clean"),
+        v.literal("flagged"),
+        v.literal("failed"),
+      ),
     ),
     moderationCategory: v.optional(v.string()),
     createdAt: v.optional(v.number()),
@@ -584,7 +623,9 @@ export default defineSchema({
     userProfileId: v.id("userProfile"),
     lastSeenAt: v.number(),
     expiresAt: v.number(),
-  }).index("by_conversation_user", ["conversationId", "userProfileId"]),
+  })
+    .index("by_conversation_user", ["conversationId", "userProfileId"])
+    .index("by_expiresAt", ["expiresAt"]),
 
   notificationTemplates: defineTable({
     organizationId: v.id("organizations"),
@@ -681,9 +722,12 @@ export default defineSchema({
     attempts: v.optional(v.number()),
     lastError: v.optional(v.string()),
     dispatchedAt: v.optional(v.number()),
+    /** Earliest time a failed reminder may retry (backoff). */
+    nextAttemptAt: v.optional(v.number()),
   })
     .index("by_org_idempotency", ["organizationId", "idempotencyKey"])
     .index("by_status_fire", ["status", "fireAt"])
+    .index("by_status_next_attempt", ["status", "nextAttemptAt"])
     // Needed for org-wide newest-first reminder listing.
     // eslint-disable-next-line @convex-dev/no-duplicate-indexes
     .index("by_org_created", ["organizationId"])

@@ -6,6 +6,7 @@ import { checkInCodeFor } from "../../shared/checkin";
 import { toCsv } from "../../shared/csv";
 import { validateForm } from "../../shared/forms";
 import type { Doc, Id } from "../_generated/dataModel";
+import { MODERATION_LIMITS, normalizeBoundedText } from "../content/moderation";
 import { isPubliclyVisibleModeration } from "../content/moderationQueue";
 import { writeAudit } from "../lib/audit";
 import {
@@ -67,9 +68,81 @@ async function loadRegistration(
 }
 
 /**
+ * Eligibility for holding a seat / being promoted from the waitlist: the
+ * profile must exist, not be deleted/suspended, and have an active membership
+ * in the occurrence's organization.
+ */
+async function isEligibleParticipant(
+  ctx: { db: import("../_generated/server").MutationCtx["db"] },
+  organizationId: Id<"organizations">,
+  participantProfileId: Id<"userProfile">,
+): Promise<boolean> {
+  const profile = await ctx.db.get("userProfile", participantProfileId);
+  if (!profile) return false;
+  if (profile.accountDeletedAt !== undefined) return false;
+  if (isSuspendedProfile(profile)) return false;
+  const membership = await ctx.db
+    .query("memberships")
+    .withIndex("by_org_user", (q) =>
+      q
+        .eq("organizationId", organizationId)
+        .eq("userProfileId", participantProfileId),
+    )
+    .first();
+  return membership?.status === "active";
+}
+
+async function assertEligibleParticipant(
+  ctx: { db: import("../_generated/server").MutationCtx["db"] },
+  organizationId: Id<"organizations">,
+  participantProfileId: Id<"userProfile">,
+): Promise<void> {
+  if (
+    !(await isEligibleParticipant(ctx, organizationId, participantProfileId))
+  ) {
+    throw new ConvexError(
+      "Participant is not an active member of this organization",
+    );
+  }
+}
+
+/**
+ * Public registration endpoints must not mutate seats that are owned by a
+ * linked active booking; bookings lifecycle endpoints use the internal record
+ * helpers instead.
+ */
+async function assertNotBookingManaged(
+  ctx: { db: import("../_generated/server").MutationCtx["db"] },
+  registration: Doc<"registrations">,
+): Promise<void> {
+  const bookings = await ctx.db
+    .query("bookings")
+    .withIndex("by_occurrence", (q) =>
+      q.eq("occurrenceId", registration.occurrenceId),
+    )
+    .take(200);
+  const linked = bookings.find(
+    (booking) =>
+      booking.organizationId === registration.organizationId &&
+      booking.participantProfileId === registration.participantProfileId &&
+      booking.status !== "cancelled" &&
+      booking.status !== "rejected" &&
+      (booking.eventTypeId === undefined ||
+        booking.eventTypeId === registration.eventTypeId),
+  );
+  if (linked) {
+    throw new ConvexError(
+      "Registration is managed by a linked booking; use the booking lifecycle endpoints.",
+    );
+  }
+}
+
+/**
  * Recomputes the seat count from live rows (source of truth), writes the
  * cache back, and promotes waitlisted registrations FIFO while seats are
- * free on a future scheduled occurrence. Returns promoted ids.
+ * free on a future scheduled occurrence. Ineligible waitlisted rows
+ * (removed/suspended/deleted participants) are cancelled and skipped so they
+ * never hold a seat. Returns promoted ids.
  */
 export async function recountAndPromote(
   ctx: { db: import("../_generated/server").MutationCtx["db"] },
@@ -84,7 +157,8 @@ export async function recountAndPromote(
     occurrence.status === "scheduled" &&
     occurrence.startsAt > Date.now()
   ) {
-    while (seatCount < occurrence.capacity) {
+    let scanned = 0;
+    while (seatCount < occurrence.capacity && scanned < 500) {
       const next = await ctx.db
         .query("registrations")
         .withIndex("by_occurrence_status", (q) =>
@@ -93,6 +167,19 @@ export async function recountAndPromote(
         .order("asc")
         .first();
       if (!next) break;
+      scanned++;
+      if (
+        !(await isEligibleParticipant(
+          ctx,
+          occurrence.organizationId,
+          next.participantProfileId,
+        ))
+      ) {
+        await ctx.db.patch("registrations", next._id, {
+          status: "cancelled",
+        });
+        continue;
+      }
       await ctx.db.patch("registrations", next._id, { status: "registered" });
       promoted.push(next._id);
       seatCount++;
@@ -130,6 +217,19 @@ export async function createRegistrationRecord(
 ): Promise<{ registrationId: Id<"registrations">; status: string }> {
   const { occurrence, eventType } = args;
   assertEventTypeAvailable(eventType);
+  await assertEligibleParticipant(
+    ctx,
+    occurrence.organizationId,
+    args.participantProfileId,
+  );
+  const normalizedFormResponses =
+    args.formResponses !== undefined
+      ? normalizeBoundedText(
+          args.formResponses,
+          "formResponses",
+          MODERATION_LIMITS.maxFormResponsesLength,
+        )
+      : undefined;
   const duplicates = await ctx.db
     .query("registrations")
     .withIndex("by_occurrence_participant", (q) =>
@@ -147,9 +247,9 @@ export async function createRegistrationRecord(
   let storedResponses: string | undefined;
   if (eventType.formFields && eventType.formFields.length > 0) {
     let parsed: Record<string, unknown> = {};
-    if (args.formResponses) {
+    if (normalizedFormResponses) {
       try {
-        parsed = JSON.parse(args.formResponses) as Record<string, unknown>;
+        parsed = JSON.parse(normalizedFormResponses) as Record<string, unknown>;
       } catch {
         throw new ConvexError("formResponses must be valid JSON");
       }
@@ -171,10 +271,10 @@ export async function createRegistrationRecord(
       );
     }
     storedResponses = JSON.stringify(result.cleaned);
-  } else if (args.formResponses) {
+  } else if (normalizedFormResponses) {
     let parsed: unknown;
     try {
-      parsed = JSON.parse(args.formResponses) as unknown;
+      parsed = JSON.parse(normalizedFormResponses) as unknown;
     } catch {
       throw new ConvexError("formResponses must be valid JSON");
     }
@@ -185,7 +285,7 @@ export async function createRegistrationRecord(
     ) {
       throw new ConvexError("formResponses must be a JSON object");
     }
-    storedResponses = args.formResponses;
+    storedResponses = normalizedFormResponses;
   }
 
   const requiresApproval = eventType.registrationMode === "approval";
@@ -296,6 +396,17 @@ export async function approvePendingRegistrationRecord(
       `Cannot approve a registration in status ${registration.status}`,
     );
   }
+  if (
+    !(await isEligibleParticipant(
+      ctx,
+      occurrence.organizationId,
+      registration.participantProfileId,
+    ))
+  ) {
+    throw new ConvexError(
+      "Participant is not an active member of this organization",
+    );
+  }
   const eventType = await ctx.db.get("eventTypes", registration.eventTypeId);
   if (eventType) assertEventTypeAvailable(eventType);
   const seatCount = await countSeatHolding(ctx, occurrence._id);
@@ -316,6 +427,7 @@ export async function approvePendingRegistrationRecord(
 }
 
 export const registerForOccurrence = authzMutation({
+  rateLimit: "registerForOccurrence",
   args: {
     occurrenceId: v.id("occurrences"),
     formResponses: v.optional(v.string()),
@@ -323,6 +435,14 @@ export const registerForOccurrence = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "booking.create");
+    const formResponses =
+      args.formResponses !== undefined
+        ? normalizeBoundedText(
+            args.formResponses,
+            "formResponses",
+            MODERATION_LIMITS.maxFormResponsesLength,
+          )
+        : undefined;
     const occurrence = await loadOccurrence(ctx, args.occurrenceId, org._id);
     if (occurrence.status !== "scheduled") {
       throw new ConvexError("Occurrence is not open for registration");
@@ -350,13 +470,14 @@ export const registerForOccurrence = authzMutation({
       occurrence,
       eventType,
       participantProfileId: ctx.actor.profile._id,
-      formResponses: args.formResponses,
+      formResponses,
       actorProfileId: ctx.actor.profile._id,
     });
   },
 });
 
 export const cancelRegistration = authzMutation({
+  rateLimit: "registerForOccurrence",
   args: { registrationId: v.id("registrations") },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -370,6 +491,7 @@ export const cancelRegistration = authzMutation({
     } else {
       requirePolicy(ctx.actor, "booking.manage", "none");
     }
+    await assertNotBookingManaged(ctx, registration);
     const { promoted } = await cancelRegistrationRecord(ctx, {
       registration,
       actorProfileId: ctx.actor.profile._id,
@@ -388,6 +510,7 @@ export const approveRegistration = authzMutation({
       args.registrationId,
       org._id,
     );
+    await assertNotBookingManaged(ctx, registration);
     if (registration.status !== "pendingApproval") {
       throw new ConvexError(
         `Cannot approve a registration in status ${registration.status}`,
@@ -436,6 +559,7 @@ export const rejectRegistration = authzMutation({
       args.registrationId,
       org._id,
     );
+    await assertNotBookingManaged(ctx, registration);
     if (registration.status !== "pendingApproval") {
       throw new ConvexError(
         `Cannot reject a registration in status ${registration.status}`,
@@ -486,6 +610,9 @@ export const transferRegistration = authzMutation({
     if (occurrence.status !== "scheduled") {
       throw new ConvexError("Occurrence is not open for transfer");
     }
+    if (occurrence.startsAt <= Date.now()) {
+      throw new ConvexError("Occurrence has already started");
+    }
     const eventType = await ctx.db.get("eventTypes", occurrence.eventTypeId);
     if (!eventType || eventType.organizationId !== org._id) {
       throw new ConvexError("Event type not found in this organization");
@@ -503,6 +630,7 @@ export const transferRegistration = authzMutation({
         "Forbidden: only staff can transfer a private event registration",
       );
     }
+    await assertNotBookingManaged(ctx, registration);
     const transferable = [
       "registered",
       "confirmed",
@@ -543,6 +671,7 @@ export const transferRegistration = authzMutation({
     await ctx.db.patch("registrations", registration._id, {
       participantProfileId: args.targetProfileId,
       checkInCode,
+      formResponses: undefined,
     });
     await writeAudit(ctx, {
       organizationId: org._id,
@@ -813,8 +942,7 @@ export const exportOccurrenceCsv = authzQuery({
         participantName: profile?.name ?? "Unknown",
         participantEmail: profile?.email ?? "",
         status: r.status,
-        checkInCode:
-          r.checkInCode ?? checkInCodeFor(r._id, r.participantProfileId),
+        checkInCode: r.checkInCode ?? "",
         registrationCreatedAt: new Date(r._creationTime).toISOString(),
       });
     }

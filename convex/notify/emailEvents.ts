@@ -11,11 +11,11 @@ const MAX_ERROR_LENGTH = 500;
 // not regress delivery state. Terminal failures (bounced/failed) are leaves.
 const PROVIDER_STATUS_RANK: Record<string, number> = {
   sent: 1,
-  delivery_delayed: 1,
-  delivered: 2,
-  complained: 3,
-  bounced: 4,
-  failed: 4,
+  delivery_delayed: 2,
+  delivered: 3,
+  complained: 4,
+  bounced: 5,
+  failed: 5,
 };
 
 function toProviderStatus(eventType: string): string | null {

@@ -844,4 +844,170 @@ describe("Phase 7 Resend delivery-event webhook", () => {
 
     await flushScheduledFunctions(ctx.t);
   });
+
+  test("POST /resend-webhook caps actual streamed body regardless of content-length header", async () => {
+    const ctx = await setupUsers();
+    const oversized = "x".repeat(262_145);
+    const scenarios: Array<{ label: string; init: RequestInit }> = [
+      {
+        label: "absent content-length",
+        init: {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: oversized,
+        },
+      },
+      {
+        label: "malformed content-length",
+        init: {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "content-length": "not-a-number",
+          },
+          body: oversized,
+        },
+      },
+      {
+        label: "negative content-length",
+        init: {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "content-length": "-1",
+          },
+          body: oversized,
+        },
+      },
+      {
+        label: "understated content-length",
+        init: {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "content-length": "1",
+          },
+          body: oversized,
+        },
+      },
+      {
+        label: "chunked stream",
+        init: {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "transfer-encoding": "chunked",
+          },
+          body: new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(oversized));
+              controller.close();
+            },
+          }),
+          duplex: "half",
+        } as RequestInit,
+      },
+    ];
+    await withWebhookSecret(VALID_WEBHOOK_SECRET, async () => {
+      for (const scenario of scenarios) {
+        const response = await ctx.t.fetch("/resend-webhook", scenario.init);
+        expect(response.status, scenario.label).toBe(413);
+        expect(await response.text(), scenario.label).toBe("Payload too large");
+      }
+    });
+  });
+
+  test("POST /resend-webhook returns generic 500 for post-verification internal failures", async () => {
+    const ctx = await setupUsers();
+    const { organizationId, notificationId } = await createFixture(ctx);
+    await ctx.t.run((c) =>
+      c.db.patch("notifications", notificationId, {
+        status: "pending",
+        attempts: 0,
+        nextAttemptAt: 0,
+        sentAt: undefined,
+      }),
+    );
+    const now = Date.now();
+    const first = await ctx.t.mutation(
+      internal.notify.queue.deliverDueNotifications,
+      { now },
+    );
+    expect(first).toMatchObject({ sent: 1 });
+    const secondNotificationId = await ctx.t.run((c) =>
+      c.db.insert("notifications", {
+        organizationId,
+        recipientProfileId: ctx.makerId,
+        channel: "email",
+        templateKey: "booking.created",
+        eventType: "booking.created",
+        subject: "Second notification",
+        body: "Second body",
+        payload: JSON.stringify({
+          bookingTitle: "Second",
+          participantName: "Maker",
+          totalCents: 100,
+          kind: "event",
+        }),
+        status: "pending",
+        idempotencyKey: "resend-internal-failure-second",
+        fireAt: now,
+        nextAttemptAt: now,
+        attempts: 0,
+      }),
+    );
+    const second = await ctx.t.mutation(
+      internal.notify.queue.deliverDueNotifications,
+      { now: now + 1 },
+    );
+    expect(second).toMatchObject({ sent: 1 });
+    const providerIds = await ctx.t.run(async (c) => {
+      const deliveries = [];
+      for (const id of [notificationId, secondNotificationId]) {
+        const rows = await c.db
+          .query("notificationDeliveries")
+          .withIndex("by_notification", (q) => q.eq("notificationId", id))
+          .collect();
+        for (const row of rows) {
+          if (row.providerMessageId) deliveries.push(row.providerMessageId);
+        }
+      }
+      return deliveries;
+    });
+    expect(providerIds).toHaveLength(2);
+    const duplicateResendId = "re_duplicate_internal_failure";
+    for (const emailIdValue of providerIds) {
+      await ctx.t.run((c) =>
+        c.runMutation(components.resend.lib.updateManualEmail, {
+          emailId: emailIdValue,
+          status: "sent",
+          resendId: duplicateResendId,
+        }),
+      );
+    }
+    const raw = JSON.stringify(
+      makeEvent("email.delivered", { email_id: duplicateResendId }),
+    );
+    const webhook = new Webhook(VALID_WEBHOOK_SECRET);
+    const webhookId = "msg_internal_failure";
+    const timestamp = new Date();
+    const signature = webhook.sign(webhookId, timestamp, raw);
+    await withWebhookSecret(VALID_WEBHOOK_SECRET, async () => {
+      const response = await ctx.t.fetch("/resend-webhook", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "svix-id": webhookId,
+          "svix-timestamp": String(Math.floor(timestamp.getTime() / 1000)),
+          "svix-signature": signature,
+        },
+        body: raw,
+      });
+      expect(response.status).toBe(500);
+      const text = await response.text();
+      expect(text).toBe("Webhook processing failed");
+      expect(text).not.toMatch(/stack|resend|svix|duplicate|unique/i);
+    });
+    await flushScheduledFunctions(ctx.t);
+  });
 });

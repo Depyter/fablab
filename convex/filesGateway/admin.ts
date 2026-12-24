@@ -6,10 +6,12 @@
 // resolvable from this queue.
 //
 // Visibility: files tagged with the actor's organization, plus untagged
-// (pre-claim) uploads by active members of the organization — trackUpload
-// does not tag an organization, so queue-relevant pending/flagged uploads
-// are organization-less until claimed. Files tagged with another
-// organization are never visible.
+// (pre-claim) uploads by active, unsuspended members whose DEFAULT active
+// organization (oldest active membership in an active org, mirroring authz)
+// is the staff organization. Platform admins retain visibility. Untagged
+// uploads whose uploader belongs to multiple orgs are therefore not visible
+// to staff of a non-default org. Files tagged with another organization are
+// never visible.
 import { ConvexError, v } from "convex/values";
 import { hasPlatformPrivilege } from "../../shared/policy";
 import { internal } from "../_generated/api";
@@ -20,9 +22,9 @@ import {
   type Actor,
   authzMutation,
   authzQuery,
-  getMembership,
   requireOrganization,
   requirePolicy,
+  resolveDefaultOrganizationMembership,
 } from "../lib/authz";
 import { isSuspendedProfile } from "../lib/profileHelpers";
 
@@ -70,12 +72,14 @@ async function canStaffSeeRecord(
   if (hasPlatformPrivilege(actor.profile.privileges, "platform.admin")) {
     return true;
   }
-  const membership = await getMembership(
+  // Untagged upload visibility is pinned to the uploader's default active
+  // organization so staff of one org cannot browse another org's untagged
+  // uploads merely because the uploader is also a member there.
+  const defaultMembership = await resolveDefaultOrganizationMembership(
     ctx,
-    organizationId,
     record.uploadedBy,
   );
-  return membership?.status === "active";
+  return defaultMembership?.organization._id === organizationId;
 }
 
 export const listModeratableFiles = authzQuery({
@@ -85,6 +89,7 @@ export const listModeratableFiles = authzQuery({
         v.literal("pending"),
         v.literal("clean"),
         v.literal("flagged"),
+        v.literal("failed"),
         v.literal("skipped"),
       ),
     ),

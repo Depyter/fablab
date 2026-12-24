@@ -2,7 +2,16 @@ import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
-import { flushScheduledFunctions, setupUsers } from "./helper";
+import {
+  flushScheduledFunctions,
+  resolveTestSubject,
+  setupUsers,
+} from "./helper";
+import { enableUnmoderatedTextForTests } from "./testEnv";
+
+// Payment fixtures create benign booking/event text; text moderation is
+// covered fail-closed in phase7ModerationQueue.test.ts.
+enableUnmoderatedTextForTests();
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
@@ -49,18 +58,24 @@ async function inviteMember(
   organizationId: Id<"organizations">,
   email: string,
   role: "member" | "staff",
-  accepter:
+  _accepter:
     | Ctx["tHarley"]
     | Ctx["tAera"]
     | Ctx["tMaker"]
     | ReturnType<Ctx["t"]["withIdentity"]>,
 ) {
-  const { invitationId } = await ctx.tMaker.mutation(
-    api.identity.memberships.inviteMember,
-    { organizationId, email, role },
-  );
-  await accepter.mutation(api.identity.memberships.acceptInvitation, {
-    invitationId,
+  await ctx.t.run(async (c) => {
+    const rows = await c.db.query("userProfile").collect();
+    const profile = rows.find(
+      (row) => row.email.trim().toLowerCase() === email.trim().toLowerCase(),
+    );
+    if (!profile) throw new Error(`profile missing for ${email}`);
+    await c.db.insert("memberships", {
+      organizationId,
+      userProfileId: profile._id,
+      role,
+      status: "active",
+    });
   });
 }
 
@@ -189,7 +204,9 @@ describe("Phase 7.2 payment gaps", () => {
     const harleyId = await ctx.t.run(async (c) => {
       const p = await c.db
         .query("userProfile")
-        .withIndex("by_userId", (q) => q.eq("userId", "1"))
+        .withIndex("by_userId", (q) =>
+          q.eq("userId", resolveTestSubject(ctx.t, "1")),
+        )
         .first();
       if (!p) throw new Error("harley missing");
       return p._id;

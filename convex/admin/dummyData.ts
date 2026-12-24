@@ -7,14 +7,16 @@
 // templates/settings, webhooks, announcements, and a comms channel.
 // `clearDummyData` performs the wipe only (leaves the org empty).
 //
-// Safety: refuses to run unless VITE_ENV is exactly "development" and
-// the deployment is not prod, and requires a staff-tier caller.
-// Never run against a production deployment.
+// Safety: refuses to run unless VITE_ENV is exactly "development", the
+// deployment is not prod, and the server-only ENABLE_DUMMY_SEEDER flag is
+// exactly "true"; requires an owner or platform admin caller. Never run
+// against a production deployment.
 import { ConvexError } from "convex/values";
 import { hasPlatformPrivilege } from "../../shared/policy";
 import { zonedDayBounds } from "../../shared/zonedTime";
 import type { DataModel, Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
+import { writeAudit } from "../lib/audit";
 import { type Actor, authzMutation, requireOrganization } from "../lib/authz";
 
 const HOUR = 3_600_000;
@@ -43,22 +45,29 @@ function dummyImageSvg(
 function requireDevOnly(): void {
   const env = process.env.VITE_ENV;
   const deployment = process.env.CONVEX_DEPLOYMENT ?? "";
-  if (env !== "development" || deployment.startsWith("prod:")) {
+  const enabled = process.env.ENABLE_DUMMY_SEEDER;
+  const problems: Array<string> = [];
+  if (env !== "development") {
+    problems.push('VITE_ENV must be "development"');
+  }
+  if (deployment.startsWith("prod:")) {
+    problems.push("production deployments are not allowed");
+  }
+  if (enabled !== "true") {
+    problems.push('ENABLE_DUMMY_SEEDER must be "true"');
+  }
+  if (problems.length > 0) {
     throw new ConvexError(
-      "Dummy data seeder is disabled: development deployments only",
+      `Dummy data seeder is disabled: ${problems.join("; ")}`,
     );
   }
 }
 
-function requireStaffTier(actor: Actor): void {
+function requireOwnerOrPlatformAdmin(actor: Actor): void {
   if (hasPlatformPrivilege(actor.profile.privileges, "platform.admin")) {
     return;
   }
-  if (
-    actor.orgRole !== "owner" &&
-    actor.orgRole !== "admin" &&
-    actor.orgRole !== "staff"
-  ) {
+  if (actor.orgRole !== "owner") {
     throw new ConvexError("Forbidden: insufficient-role");
   }
 }
@@ -83,20 +92,93 @@ async function deleteDocs<TableName extends TableNames>(
   return docs.length;
 }
 
-/** Wipe every org-scoped row (and dummy profiles/memberships). Returns counts. */
+/** Collect every profile id still referenced by any remaining row in any table. */
+async function collectReferencedProfileIds(
+  ctx: MutationCtx,
+): Promise<Set<Id<"userProfile">>> {
+  const referenced = new Set<Id<"userProfile">>();
+  const add = (id: Id<"userProfile"> | undefined) => {
+    if (id !== undefined) referenced.add(id);
+  };
+  for (const row of await ctx.db.query("memberships").collect()) {
+    add(row.userProfileId);
+  }
+  for (const row of await ctx.db.query("invitations").collect()) {
+    add(row.invitedBy);
+    add(row.acceptedBy);
+  }
+  for (const row of await ctx.db.query("auditEvents").collect()) {
+    add(row.actorProfileId);
+  }
+  for (const row of await ctx.db.query("registrations").collect()) {
+    add(row.participantProfileId);
+  }
+  for (const row of await ctx.db.query("eventFeedback").collect()) {
+    add(row.participantProfileId);
+  }
+  for (const row of await ctx.db.query("stockMovements").collect()) {
+    add(row.actorProfileId);
+  }
+  for (const row of await ctx.db.query("fileRecords").collect()) {
+    add(row.uploadedBy);
+  }
+  for (const row of await ctx.db.query("bookings").collect()) {
+    add(row.participantProfileId);
+    add(row.assignedStaffProfileId);
+    add(row.createdByProfileId);
+  }
+  for (const row of await ctx.db.query("payments").collect()) {
+    add(row.recordedBy);
+  }
+  for (const row of await ctx.db.query("paymentIntents").collect()) {
+    add(row.createdBy);
+  }
+  for (const row of await ctx.db.query("commsConversations").collect()) {
+    add(row.createdBy);
+  }
+  for (const row of await ctx.db.query("commsMembers").collect()) {
+    add(row.userProfileId);
+  }
+  for (const row of await ctx.db.query("commsThreads").collect()) {
+    add(row.createdBy);
+  }
+  for (const row of await ctx.db.query("commsMessages").collect()) {
+    add(row.senderProfileId);
+  }
+  for (const row of await ctx.db.query("commsReads").collect()) {
+    add(row.userProfileId);
+  }
+  for (const row of await ctx.db.query("commsPresence").collect()) {
+    add(row.userProfileId);
+  }
+  for (const row of await ctx.db.query("commsAnnouncements").collect()) {
+    add(row.sentBy);
+  }
+  for (const row of await ctx.db.query("notificationTemplates").collect()) {
+    add(row.updatedBy);
+  }
+  for (const row of await ctx.db.query("notificationSettings").collect()) {
+    add(row.updatedBy);
+  }
+  for (const row of await ctx.db.query("notifications").collect()) {
+    add(row.recipientProfileId);
+  }
+  for (const row of await ctx.db.query("reminders").collect()) {
+    add(row.recipientProfileId);
+  }
+  for (const row of await ctx.db.query("notificationPreferences").collect()) {
+    add(row.userProfileId);
+  }
+  return referenced;
+}
+
+/** Wipe every org-scoped row (and unreferenced dummy profiles/memberships). Returns counts. */
 async function wipeOrganizationData(
   ctx: MutationCtx,
   organizationId: Id<"organizations">,
 ): Promise<Record<string, number>> {
   const counts: Record<string, number> = {};
   const org = organizationId;
-
-  const dummyProfiles = (await ctx.db.query("userProfile").collect()).filter(
-    (profile) => profile.userId.startsWith("dummy-"),
-  );
-  const dummyProfileIds = new Set<Id<"userProfile">>(
-    dummyProfiles.map((profile) => profile._id),
-  );
 
   // Comms (deepest first, via conversations).
   const conversations = await ctx.db
@@ -524,7 +606,11 @@ async function wipeOrganizationData(
       ));
   }
 
-  // Dummy memberships + profiles only; real people are preserved.
+  // Dummy memberships + profiles only; real people are preserved. Profile
+  // cleanup is org-scoped: only dummy-* profiles that had a membership in
+  // this org (and have no remaining membership or reference anywhere,
+  // including other organizations) are deleted.
+  const candidateDummyProfileIds = new Set<Id<"userProfile">>();
   for (const role of ["owner", "admin", "staff", "member"] as const) {
     const rows = await ctx.db
       .query("memberships")
@@ -532,15 +618,29 @@ async function wipeOrganizationData(
         q.eq("organizationId", org).eq("role", role),
       )
       .collect();
+    const dummyRows: Array<Doc<"memberships">> = [];
+    for (const row of rows) {
+      const profile = await ctx.db.get("userProfile", row.userProfileId);
+      if (profile?.userId.startsWith("dummy-")) {
+        candidateDummyProfileIds.add(profile._id);
+        dummyRows.push(row);
+      }
+    }
     counts.memberships =
       (counts.memberships ?? 0) +
-      (await deleteDocs(
-        ctx,
-        "memberships",
-        rows.filter((row) => dummyProfileIds.has(row.userProfileId)),
-      ));
+      (await deleteDocs(ctx, "memberships", dummyRows));
   }
-  counts.userProfile = await deleteDocs(ctx, "userProfile", dummyProfiles);
+  const referencedProfileIds =
+    candidateDummyProfileIds.size > 0
+      ? await collectReferencedProfileIds(ctx)
+      : new Set<Id<"userProfile">>();
+  let deletedProfiles = 0;
+  for (const profileId of candidateDummyProfileIds) {
+    if (referencedProfileIds.has(profileId)) continue;
+    await ctx.db.delete("userProfile", profileId);
+    deletedProfiles++;
+  }
+  counts.userProfile = deletedProfiles;
 
   return counts;
 }
@@ -570,8 +670,16 @@ export const clearDummyData = authzMutation({
   handler: async (ctx) => {
     requireDevOnly();
     const org = requireOrganization(ctx.actor);
-    requireStaffTier(ctx.actor);
+    requireOwnerOrPlatformAdmin(ctx.actor);
     const deleted = await wipeOrganizationData(ctx, org._id);
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: ctx.actor.profile._id,
+      action: "dummyData.cleared",
+      targetType: "organization",
+      targetId: org._id,
+      details: JSON.stringify({ deleted }),
+    });
     return { organizationId: org._id, deleted };
   },
 });
@@ -581,7 +689,7 @@ export const seedDummyData = authzMutation({
   handler: async (ctx) => {
     requireDevOnly();
     const org = requireOrganization(ctx.actor);
-    requireStaffTier(ctx.actor);
+    requireOwnerOrPlatformAdmin(ctx.actor);
     const deleted = await wipeOrganizationData(ctx, org._id);
 
     const now = Date.now();
@@ -1931,10 +2039,11 @@ export const seedDummyData = authzMutation({
       aggregateId: String(bPending),
       eventType: "booking.created",
       payload: "{}",
-      consumedAt: 0,
+      consumedAt: now,
       attempts: 5,
       nextAttemptAt: now,
       lastError: "Dummy downstream timeout (503)",
+      deadLetteredAt: now,
     });
 
     // Webhooks: one active endpoint with a failure + a delivered call,
@@ -1981,18 +2090,27 @@ export const seedDummyData = authzMutation({
       .query("fileRecords")
       .withIndex("by_org", (q) => q.eq("organizationId", org._id))
       .collect();
+    const created = {
+      profiles: 4,
+      services: serviceSpecs.length,
+      resources: resourceSpecs.length,
+      materials: materialSpecs.length,
+      occurrences: 6,
+      registrations: 8,
+      bookings: bookingIds.length,
+      files: seededFiles.length,
+    };
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: actorId,
+      action: "dummyData.seeded",
+      targetType: "organization",
+      targetId: org._id,
+      details: JSON.stringify({ deleted, created }),
+    });
     return {
       deleted,
-      created: {
-        profiles: 4,
-        services: serviceSpecs.length,
-        resources: resourceSpecs.length,
-        materials: materialSpecs.length,
-        occurrences: 6,
-        registrations: 8,
-        bookings: bookingIds.length,
-        files: seededFiles.length,
-      },
+      created,
       organizationId: org._id,
       timeZone: org.timeZone,
     };

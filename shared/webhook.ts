@@ -23,16 +23,24 @@ function parseIPv4(host: string): number[] | null {
 }
 
 function isBlockedIPv4(octets: readonly number[]): boolean {
-  const [a, b] = octets as [number, number, number, number];
-  if (a === 0) return true; // unspecified / "this" network
-  if (a === 10) return true; // private
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64/10
-  if (a === 127) return true; // loopback
-  if (a === 169 && b === 254) return true; // link-local
-  if (a === 172 && b >= 16 && b <= 31) return true; // private 172.16/12
-  if (a === 192 && b === 168) return true; // private 192.168/16
-  if (a === 255) return true; // broadcast / reserved
-  if (a >= 224) return true; // multicast + reserved
+  const [a, b, c] = octets as [number, number, number, number];
+  if (a === 0) return true; // 0.0.0.0/8 unspecified / "this" network
+  if (a === 10) return true; // 10.0.0.0/8 private
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 private
+  if (a === 192) {
+    if (b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
+    if (b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
+    if (b === 88 && c === 99) return true; // 192.88.99.0/24 6to4 relay anycast
+    if (b === 168) return true; // 192.168.0.0/16 private
+  }
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+  if (a === 255) return true; // 255.255.255.255 broadcast (covered above)
   return false;
 }
 
@@ -113,29 +121,53 @@ function isBlockedIPv6(groups: readonly number[]): boolean {
     number,
     number,
   ];
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = g;
+  // ::/128 unspecified, ::1/128 loopback.
   const firstSevenZero = g.slice(0, 7).every((value) => value === 0);
-  if (firstSevenZero && (g[7] === 0 || g[7] === 1)) return true; // :: and ::1
-  const g0 = g[0];
-  if ((g0 & 0xfe00) === 0xfc00) return true; // unique-local fc00::/7
-  if ((g0 & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
-  if ((g0 & 0xffc0) === 0xfec0) return true; // deprecated site-local
-  if ((g0 & 0xff00) === 0xff00) return true; // multicast
-  // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96) addresses.
-  const highZero =
-    g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
-  if (highZero && (g[5] === 0xffff || g[5] === 0)) {
-    const octets = [g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff];
-    if (isBlockedIPv4(octets)) return true;
+  if (firstSevenZero && (g7 === 0 || g7 === 1)) return true;
+  // ::ffff:0:0/96 IPv4-mapped and ::/96 IPv4-compatible: block the mapped
+  // forms entirely (fail closed) including private/loopback embedded IPv4.
+  const highZero = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+  if (highZero && (g5 === 0xffff || g5 === 0)) {
+    const octets = [g6 >> 8, g6 & 0xff, g7 >> 8, g7 & 0xff];
+    if (g5 === 0xffff || isBlockedIPv4(octets)) return true;
   }
+  // 64:ff9b::/96 NAT64 and 64:ff9b:1::/48 local-use NAT64.
+  if (g0 === 0x0064 && g1 === 0xff9b) {
+    if (g2 === 1) return true; // 64:ff9b:1::/48
+    if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true; // /96
+  }
+  // 100::/64 discard-only prefix.
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
+  if (g0 === 0x2001) {
+    if (g1 === 0x0000) return true; // 2001::/32 Teredo
+    if (g1 === 0x0002 && g2 === 0) return true; // 2001:2::/48 benchmarking
+    if ((g1 & 0xfff0) === 0x0020) return true; // 2001:20::/28 ORCHIDv2
+    if (g1 === 0x0db8) return true; // 2001:db8::/32 documentation
+  }
+  if (g0 === 0x2002) return true; // 2002::/16 6to4
+  if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
+  if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((g0 & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
+  if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
   return false;
 }
 
 /**
  * Validates and canonicalizes an outbound webhook URL (pure; no DNS).
  * Requires https, rejects credentials/control characters, local/private
- * hostnames, and loopback/private/link-local/ULA/CGNAT/broadcast/unspecified
- * IPv4/IPv6 literals (including IPv4-mapped IPv6). Returns the canonical URL.
- * DNS rebinding/resolution to private IPs remains a platform-level concern.
+ * hostname suffixes (single-label, localhost/.local/.internal/.home.arpa/
+ * .lan/.corp/.intranet/.private/.home/.test/.invalid), and non-public
+ * IPv4/IPv6 literals (RFC 6890 special-purpose ranges, NAT64/Teredo/6to4/
+ * documentation/benchmarking/ULA/link-local/site-local/multicast, and
+ * IPv4-mapped IPv6). Returns the canonical URL.
+ *
+ * Residual DNS-rebinding risk: this pure validator cannot pin a DNS lookup or
+ * the actual egress IP inside a Convex isolate; a hostname that resolves to a
+ * private address can still be reached unless outbound network egress is
+ * restricted at the platform/deployment level. Delivery re-validates the
+ * stored endpoint before every send, but callers must not treat this function
+ * as a substitute for network-level egress controls.
  */
 export function validateWebhookUrl(raw: string): string {
   if (typeof raw !== "string") {
@@ -185,13 +217,25 @@ export function validateWebhookUrl(raw: string): string {
     }
     return parsed.toString();
   }
+  const blockedHostnameSuffixes = [
+    ".localhost",
+    ".local",
+    ".internal",
+    ".localdomain",
+    ".home.arpa",
+    ".lan",
+    ".corp",
+    ".intranet",
+    ".private",
+    ".home",
+    ".test",
+    ".invalid",
+  ];
   if (
     !unbracketed ||
     unbracketed === "localhost" ||
-    unbracketed.endsWith(".localhost") ||
-    unbracketed.endsWith(".local") ||
-    unbracketed.endsWith(".internal") ||
-    !unbracketed.includes(".")
+    !unbracketed.includes(".") ||
+    blockedHostnameSuffixes.some((suffix) => unbracketed.endsWith(suffix))
   ) {
     throw new Error("url host must not be a local or private address");
   }

@@ -336,10 +336,17 @@ export const getBookingDetails = authzQuery({
         ? Math.max(...lines.map((line) => line.endsAt))
         : null;
 
-    // Pricing kind / type derived from the event type price book (matching
-    // the booking line item when available), falling back to booking.kind.
+    // Pricing kind / type: prefer the frozen line kind so later edits to the
+    // live price item cannot change how historical bookings are presented;
+    // fall back to the live price book/booking kind for legacy line rows.
     let pricingKind: "flat" | "time" | null = null;
-    if (loadedPriceBook) {
+    for (const line of sortedLineDocs) {
+      if (line.kind === "flat" || line.kind === "time") {
+        pricingKind = line.kind;
+        break;
+      }
+    }
+    if (!pricingKind && loadedPriceBook) {
       for (const line of sortedLineDocs) {
         const itemRows = loadedPriceBook.rows.filter(
           (row) => row.itemId === line.itemId,

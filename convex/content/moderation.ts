@@ -5,7 +5,10 @@
 // only text-moderation bypass (separate from ALLOW_UNMODERATED_FILES).
 import { ConvexError, v } from "convex/values";
 import OpenAI from "openai";
-import { aggregateModerationResults } from "../../shared/media";
+import {
+  aggregateModerationResults,
+  assertModerationResultsComplete,
+} from "../../shared/media";
 import { hasPlatformPrivilege } from "../../shared/policy";
 import { MODERATION_CATEGORY_LABELS } from "../constants";
 import { textModerationBypassEnabled } from "../filesGateway/moderationPolicy";
@@ -146,13 +149,15 @@ export async function moderateTextItems(
     model: "omni-moderation-latest",
     input: items,
   });
+  const results: unknown = (
+    response as { results?: unknown } | null | undefined
+  )?.results;
+  assertModerationResultsComplete(results, items.length);
   const aggregated = aggregateModerationResults(
-    response.results.map((r) => ({
+    results.map((r) => ({
       flagged: r.flagged,
-      categories: Object.entries(
-        r.categories as unknown as Record<string, boolean>,
-      )
-        .filter(([, value]) => value)
+      categories: Object.entries(r.categories ?? {})
+        .filter(([, value]) => value === true)
         .map(([key]) => MODERATION_CATEGORY_LABELS[key] ?? key),
     })),
   );

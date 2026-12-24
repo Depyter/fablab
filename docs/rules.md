@@ -73,6 +73,13 @@
   (suspension + membership enforced pre-handler) and call `requirePolicy`
   from `shared/policy.ts` for fine-grained decisions. Domain handlers must
   additionally check ownership/relationship from the actual resource.
+  Better Auth is authentication only: never register Better Auth's admin
+  plugin or grant app privileges from Better Auth roles; platform-admin
+  bootstrap is the explicit `PLATFORM_ADMIN_EMAILS` allowlist (fail closed
+  when unset/empty) and every bootstrap is audited.
+- Dev dummy data (`convex/admin/dummyData.ts`) is gated by
+  `VITE_ENV=development`, a non-prod deployment, `ENABLE_DUMMY_SEEDER=true`,
+  and an owner or platform-admin caller — never relax this gate.
 - Capacity/stock/ledger mutations must check-and-write in the **same**
   transaction (rely on OCC; re-read the authoritative count inside the handler).
 - Side effects (chat messages, emails, archival) are emitted via scheduler /
@@ -94,7 +101,7 @@ Every phase, without exception:
    style) for every stated invariant: money sums/bounds, allocation exactness,
    overlap symmetry, day-bound containment, recurrence spacing, refund bounds.
 3. **Exhaustive finite checks** where the input space is finite (workflow
-   transition matrix 7×7×types, policy matrix 900 combos, weekday gates).
+   transition matrix 7×7×types, policy matrix 2,040 combos, weekday gates).
 4. **Convex integration tests** (`convex-test`, `test/*.test.ts`) for every new
    endpoint: happy path, auth failures (anon/other-user/suspended/non-member),
    guard rejections (last-owner, insufficient stock, capacity), and audit rows
@@ -150,9 +157,14 @@ Per phase:
    count as proof over that abstraction — state the abstraction explicitly.
 4. **Trust assumptions** are listed per phase in the progress log (platform,
    components, externals, translators/compilers, spec correctness).
-5. CI (`.github/workflows/verify.yml`) runs kernel tests, Z3, Quint, and
-   LemmaScript (installs Dafny) on every push/PR — a red verify workflow blocks
-   merges.
+5. CI (`.github/workflows/verify.yml`) runs `typecheck` (`tsc --noEmit`;
+   `strict` + `noUncheckedIndexedAccess`), `check` (Biome + ESLint rules
+   banning `any`, non-null assertions, and `@ts-ignore`, plus Convex
+   authz-import restrictions), `verify:hygiene` (forbidden `assume {:axiom}`
+   / `//@ assume` grep + `LemmaScript-files.txt` coverage), `verify:kernel`,
+   `verify:z3`, LemmaScript (installs Dafny 4.11.0), `verify:quint`,
+   `verify:conformance`, `verify:conformance:selftest`, `test:once`, and
+   `build` on every push/PR — a red verify workflow blocks merges.
 6. **Conformance (proofs must be implemented in code).** `bun run
    verify:conformance` (`tools/verify-conformance.mjs` +
    `test/conformance.test.ts`) audits the links between artifacts and code:
@@ -165,10 +177,12 @@ Per phase:
    match `verification/results.json` (refresh with
    `bun run verify:conformance:heavy`). A phase is not done while
    `verify:conformance` is red. The tool's own guarantees are axiomatised
-   in `verification/tool-axioms.md` (A1–A20; killing mutants for every FAIL-capable check plus presence axioms for WARN-only checks) and enforced by
-   `bun run verify:conformance:selftest` (28 axioms in FabLab: fixture
-   killing mutants for every emitted check + in-process parser/config/
-   library/manifest probes) — changes to the tool must keep its axioms green.
+   in `verification/tool-axioms.md` (A1–A24; killing mutants for every FAIL-capable check plus presence axioms for WARN-only checks) and enforced by
+   `bun run verify:conformance:selftest` (52 axioms in FabLab: fixture
+   killing mutants for every emitted FAIL-capable check, clean/determinism/
+   read-only baselines, an injected tautological Z3 fixture proving A5 still
+   WARNs, and in-process parser/config/library/manifest/skip/empty/CLI/
+   WARN-presence probes) — changes to the tool must keep its axioms green.
 
 ## 6. Review rules
 

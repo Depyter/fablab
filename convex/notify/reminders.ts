@@ -7,9 +7,11 @@ import { ConvexError, v } from "convex/values";
 import {
   idempotencyKey as buildIdempotencyKey,
   computeReminderTimes,
+  retryBackoffSeconds,
 } from "../../shared/notifications";
 import { applyQuietHoursZoned } from "../../shared/zonedTime";
-import type { Id } from "../_generated/dataModel";
+import { internal } from "../_generated/api";
+import type { Doc, Id } from "../_generated/dataModel";
 import { internalMutation, type MutationCtx } from "../_generated/server";
 import { writeAudit } from "../lib/audit";
 import { authzQuery, requireOrganization, requirePolicy } from "../lib/authz";
@@ -120,6 +122,7 @@ export async function scheduleReminders(
           recipientProfileId: args.recipientProfileId,
           channel,
           fireAt: reminder.fireAt,
+          nextAttemptAt: reminder.fireAt,
           context: JSON.stringify(args.context),
           status: "scheduled",
           attempts: 0,
@@ -147,6 +150,7 @@ export async function scheduleReminders(
       idempotencyKey: dedupKey,
       context: JSON.stringify(args.context),
       attempts: 0,
+      nextAttemptAt: reminder.fireAt,
     });
     reminderIds.push(reminderId);
     scheduled++;
@@ -154,39 +158,291 @@ export async function scheduleReminders(
   return { scheduled, reminderIds };
 }
 
-export async function cancelRemindersForAggregate(
+const CANCEL_DRAIN_PAGE_SIZE = 100;
+const CANCEL_DRAIN_INLINE_BATCHES = 20; // up to 2000 rows per mutation
+
+interface CancelRemindersArgs {
+  organizationId: Id<"organizations">;
+  aggregateType: string;
+  aggregateId: string;
+}
+
+async function drainScheduledRemindersForAggregate(
   ctx: { db: MutationCtx["db"] },
-  args: {
-    organizationId: Id<"organizations">;
-    aggregateType: string;
-    aggregateId: string;
-  },
-): Promise<number> {
-  const rows = await ctx.db
-    .query("reminders")
-    .withIndex("by_aggregate", (q) =>
-      q
-        .eq("organizationId", args.organizationId)
-        .eq("aggregateType", args.aggregateType)
-        .eq("aggregateId", args.aggregateId),
-    )
-    .take(500);
+  args: CancelRemindersArgs,
+  reason: string,
+  cursor?: string | null,
+): Promise<{ cancelled: number; nextCursor: string | null }> {
   let cancelled = 0;
-  for (const row of rows) {
-    if (row.status !== "scheduled") continue;
-    await ctx.db.patch("reminders", row._id, {
-      status: "cancelled",
-      lastError: "Aggregate cancelled",
-    });
-    cancelled++;
+  let currentCursor: string | null = cursor ?? null;
+  for (let batch = 0; batch < CANCEL_DRAIN_INLINE_BATCHES; batch++) {
+    const page = await ctx.db
+      .query("reminders")
+      .withIndex("by_aggregate", (q) =>
+        q
+          .eq("organizationId", args.organizationId)
+          .eq("aggregateType", args.aggregateType)
+          .eq("aggregateId", args.aggregateId),
+      )
+      .paginate({ numItems: CANCEL_DRAIN_PAGE_SIZE, cursor: currentCursor });
+    for (const row of page.page) {
+      if (row.status !== "scheduled") continue;
+      await ctx.db.patch("reminders", row._id, {
+        status: "cancelled",
+        lastError: reason,
+      });
+      cancelled++;
+    }
+    if (page.isDone) {
+      currentCursor = null;
+      break;
+    }
+    currentCursor = page.continueCursor;
   }
-  await cancelNotificationsForAggregate(ctx, {
-    organizationId: args.organizationId,
-    aggregateType: args.aggregateType,
-    aggregateId: args.aggregateId,
-    reason: "Aggregate cancelled",
-  });
+  return { cancelled, nextCursor: currentCursor };
+}
+
+export async function cancelRemindersForAggregate(
+  ctx: {
+    db: MutationCtx["db"];
+    scheduler?: Pick<MutationCtx["scheduler"], "runAfter">;
+  },
+  args: CancelRemindersArgs & { reason?: string },
+  options?: { reason?: string },
+): Promise<number> {
+  const reason = options?.reason ?? args.reason ?? "Aggregate cancelled";
+  const result = await drainScheduledRemindersForAggregate(ctx, args, reason);
+  let cancelled = result.cancelled;
+  if (result.nextCursor !== null) {
+    if (ctx.scheduler) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.notify.reminders.cancelRemindersForAggregateBatch,
+        {
+          organizationId: args.organizationId,
+          aggregateType: args.aggregateType,
+          aggregateId: args.aggregateId,
+          reason,
+          cursor: result.nextCursor,
+        },
+      );
+    } else {
+      let cursor: string | null = result.nextCursor;
+      while (cursor !== null) {
+        const more = await drainScheduledRemindersForAggregate(
+          ctx,
+          args,
+          reason,
+          cursor,
+        );
+        cancelled += more.cancelled;
+        cursor = more.nextCursor;
+      }
+    }
+  }
+  if (cancelled > 0) {
+    await writeAudit(ctx, {
+      organizationId: args.organizationId,
+      action: "reminders.cancelledForAggregate",
+      targetType: "reminderBatch",
+      targetId: args.aggregateId,
+      details: `cancelled=${cancelled} reason=${reason}`,
+    });
+  }
+  await cancelNotificationsForAggregate(
+    ctx,
+    {
+      organizationId: args.organizationId,
+      aggregateType: args.aggregateType,
+      aggregateId: args.aggregateId,
+      reason,
+    },
+    { reason },
+  );
   return cancelled;
+}
+
+export const cancelRemindersForAggregateBatch = internalMutation({
+  args: {
+    organizationId: v.id("organizations"),
+    aggregateType: v.string(),
+    aggregateId: v.string(),
+    reason: v.string(),
+    cursor: v.optional(v.union(v.string(), v.null())),
+  },
+  handler: async (ctx, args) => {
+    const result = await drainScheduledRemindersForAggregate(
+      ctx,
+      args,
+      args.reason,
+      args.cursor ?? null,
+    );
+    if (result.nextCursor !== null) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.notify.reminders.cancelRemindersForAggregateBatch,
+        {
+          organizationId: args.organizationId,
+          aggregateType: args.aggregateType,
+          aggregateId: args.aggregateId,
+          reason: args.reason,
+          cursor: result.nextCursor,
+        },
+      );
+    }
+    if (result.cancelled > 0) {
+      await writeAudit(ctx, {
+        organizationId: args.organizationId,
+        action: "reminders.cancelledForAggregate",
+        targetType: "reminderBatch",
+        targetId: args.aggregateId,
+        details: `cancelled=${result.cancelled} reason=${args.reason}`,
+      });
+    }
+    return { cancelled: result.cancelled };
+  },
+});
+
+const TERMINAL_BOOKING_STATUSES = new Set([
+  "cancelled",
+  "rejected",
+  "completed",
+  "paid",
+  "claimed",
+]);
+
+async function reminderAggregateCancelReason(
+  ctx: { db: MutationCtx["db"] },
+  reminder: Doc<"reminders">,
+): Promise<string | null> {
+  if (reminder.aggregateType === "booking") {
+    const bookingId = ctx.db.normalizeId("bookings", reminder.aggregateId);
+    if (!bookingId) return null;
+    const booking = await ctx.db.get("bookings", bookingId);
+    if (!booking || booking.organizationId !== reminder.organizationId) {
+      return "Booking not found";
+    }
+    if (TERMINAL_BOOKING_STATUSES.has(booking.status)) {
+      return `Booking is ${booking.status}`;
+    }
+    let currentReference: number | null = null;
+    if (booking.occurrenceId) {
+      const occurrence = await ctx.db.get("occurrences", booking.occurrenceId);
+      if (!occurrence || occurrence.organizationId !== booking.organizationId) {
+        return "Occurrence not found";
+      }
+      if (
+        occurrence.status === "cancelled" ||
+        occurrence.status === "completed"
+      ) {
+        return `Occurrence is ${occurrence.status}`;
+      }
+      currentReference = occurrence.startsAt;
+    } else {
+      const lines = await ctx.db
+        .query("bookingLines")
+        .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+        .collect();
+      const starts = lines
+        .filter((line) => line.organizationId === booking.organizationId)
+        .map((line) => line.startsAt)
+        .filter((value) => Number.isSafeInteger(value))
+        .sort((a, b) => a - b);
+      currentReference = starts[0] ?? null;
+    }
+    if (
+      currentReference !== null &&
+      currentReference !== reminder.referenceTime
+    ) {
+      return "Reminder reference time no longer matches the current schedule";
+    }
+    return null;
+  }
+  if (reminder.aggregateType === "occurrence") {
+    const occurrenceId = ctx.db.normalizeId(
+      "occurrences",
+      reminder.aggregateId,
+    );
+    if (!occurrenceId) return null;
+    const occurrence = await ctx.db.get("occurrences", occurrenceId);
+    if (!occurrence || occurrence.organizationId !== reminder.organizationId) {
+      return "Occurrence not found";
+    }
+    if (
+      occurrence.status === "cancelled" ||
+      occurrence.status === "completed"
+    ) {
+      return `Occurrence is ${occurrence.status}`;
+    }
+    if (occurrence.startsAt !== reminder.referenceTime) {
+      return "Reminder reference time no longer matches the current schedule";
+    }
+    return null;
+  }
+  return null;
+}
+
+async function cancelReminder(
+  ctx: { db: MutationCtx["db"] },
+  reminder: Doc<"reminders">,
+  reason: string,
+): Promise<void> {
+  await ctx.db.patch("reminders", reminder._id, {
+    status: "cancelled",
+    lastError: reason,
+  });
+  await writeAudit(ctx, {
+    organizationId: reminder.organizationId,
+    action: "reminder.cancelled",
+    targetType: "reminder",
+    targetId: reminder._id,
+    details: reason,
+  });
+}
+
+async function loadDueReminders(
+  ctx: { db: MutationCtx["db"] },
+  now: number,
+  limit: number,
+): Promise<Array<Doc<"reminders">>> {
+  const byId = new Map<Id<"reminders">, Doc<"reminders">>();
+  const indexed = await ctx.db
+    .query("reminders")
+    .withIndex("by_status_next_attempt", (q) =>
+      q.eq("status", "scheduled").lte("nextAttemptAt", now),
+    )
+    .order("asc")
+    .take(limit);
+  for (const row of indexed) {
+    if (row.fireAt > now) continue;
+    if ((row.nextAttemptAt ?? row.fireAt) > now) continue;
+    byId.set(row._id, row);
+  }
+  if (byId.size < limit) {
+    const fallback = await ctx.db
+      .query("reminders")
+      .withIndex("by_status_fire", (q) =>
+        q.eq("status", "scheduled").lte("fireAt", now),
+      )
+      .order("asc")
+      .take(Math.min(limit * 4, 800));
+    for (const row of fallback) {
+      if (byId.has(row._id)) continue;
+      if (row.fireAt > now) continue;
+      if ((row.nextAttemptAt ?? row.fireAt) > now) continue;
+      byId.set(row._id, row);
+      if (byId.size >= limit) break;
+    }
+  }
+  const dueAt = (row: Doc<"reminders">) => row.nextAttemptAt ?? row.fireAt;
+  return [...byId.values()]
+    .sort(
+      (a, b) =>
+        dueAt(a) - dueAt(b) ||
+        a.fireAt - b.fireAt ||
+        (a._id < b._id ? -1 : a._id > b._id ? 1 : 0),
+    )
+    .slice(0, limit);
 }
 
 export const dispatchDueReminders = internalMutation({
@@ -203,33 +459,30 @@ export const dispatchDueReminders = internalMutation({
     if (!Number.isSafeInteger(now)) {
       throw new ConvexError("now must be an epoch-ms safe integer");
     }
-    const due = await ctx.db
-      .query("reminders")
-      .withIndex("by_status_fire", (q) =>
-        q.eq("status", "scheduled").lte("fireAt", now),
-      )
-      .order("asc")
-      .take(limit);
+    const due = await loadDueReminders(ctx, now, limit);
     let dispatched = 0;
     let notificationsCreated = 0;
     let failed = 0;
     let cancelled = 0;
     for (const reminder of due) {
       try {
+        const org = await ctx.db.get("organizations", reminder.organizationId);
+        if (org?.status !== "active") {
+          await cancelReminder(
+            ctx,
+            reminder,
+            org ? "Organization archived" : "Organization not found",
+          );
+          cancelled++;
+          continue;
+        }
         if (now >= reminder.referenceTime) {
           // Delayed worker: never dispatch at/after the reminder's target time.
-          const reason = "Reminder reference time has passed";
-          await ctx.db.patch("reminders", reminder._id, {
-            status: "cancelled",
-            lastError: reason,
-          });
-          await writeAudit(ctx, {
-            organizationId: reminder.organizationId,
-            action: "reminder.cancelled",
-            targetType: "reminder",
-            targetId: reminder._id,
-            details: reason,
-          });
+          await cancelReminder(
+            ctx,
+            reminder,
+            "Reminder reference time has passed",
+          );
           cancelled++;
           continue;
         }
@@ -263,18 +516,11 @@ export const dispatchDueReminders = internalMutation({
             cancelReason = "Recipient opted out";
           }
         }
+        if (cancelReason === null) {
+          cancelReason = await reminderAggregateCancelReason(ctx, reminder);
+        }
         if (cancelReason !== null) {
-          await ctx.db.patch("reminders", reminder._id, {
-            status: "cancelled",
-            lastError: cancelReason,
-          });
-          await writeAudit(ctx, {
-            organizationId: reminder.organizationId,
-            action: "reminder.cancelled",
-            targetType: "reminder",
-            targetId: reminder._id,
-            details: cancelReason,
-          });
+          await cancelReminder(ctx, reminder, cancelReason);
           cancelled++;
           continue;
         }
@@ -297,19 +543,11 @@ export const dispatchDueReminders = internalMutation({
             timeZone: org.timeZone,
           });
           if (deferred > now && deferred >= reminder.referenceTime) {
-            const reason =
-              "Quiet-hours deferral passes reminder reference time";
-            await ctx.db.patch("reminders", reminder._id, {
-              status: "cancelled",
-              lastError: reason,
-            });
-            await writeAudit(ctx, {
-              organizationId: reminder.organizationId,
-              action: "reminder.cancelled",
-              targetType: "reminder",
-              targetId: reminder._id,
-              details: reason,
-            });
+            await cancelReminder(
+              ctx,
+              reminder,
+              "Quiet-hours deferral passes reminder reference time",
+            );
             cancelled++;
             continue;
           }
@@ -360,16 +598,19 @@ export const dispatchDueReminders = internalMutation({
         if (!enqueued.deduplicated) notificationsCreated++;
       } catch (e) {
         failed++;
-        const attempts = (reminder.attempts ?? 0) + 1;
+        const priorAttempts = reminder.attempts ?? 0;
+        const attempts = priorAttempts + 1;
         const dead = attempts >= MAX_REMINDER_ATTEMPTS;
         const error = e instanceof Error ? e.message : String(e);
         const lastError = dead
           ? `failed after ${attempts} attempts: ${error}`
           : error;
+        const backoffMs = retryBackoffSeconds(priorAttempts) * 1000;
         await ctx.db.patch("reminders", reminder._id, {
+          status: dead ? "failed" : "scheduled",
           attempts,
           lastError,
-          ...(dead ? { status: "failed" as const } : {}),
+          nextAttemptAt: dead ? undefined : now + backoffMs,
         });
         await writeAudit(ctx, {
           organizationId: reminder.organizationId,

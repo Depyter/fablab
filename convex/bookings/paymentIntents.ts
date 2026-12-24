@@ -10,7 +10,7 @@ import {
   paymentModeForProvider,
   providerExternalRef,
 } from "../../shared/paymentProvider";
-import type { Id } from "../_generated/dataModel";
+import type { Doc, Id } from "../_generated/dataModel";
 import { internalMutation, type MutationCtx } from "../_generated/server";
 import { writeAudit } from "../lib/audit";
 import {
@@ -177,10 +177,25 @@ export const settlePaymentIntent = internalMutation({
     const intent = await ctx.db.get("paymentIntents", args.intentId);
     if (!intent) throw new ConvexError("Payment intent not found");
     if (intent.status === "succeeded") {
-      // Idempotent replay: return the already-settled payment row.
+      // Idempotent replay: return the already-settled recorded payment row.
       if (!intent.settledPaymentId) {
         throw new ConvexError(
           "Settled payment intent is missing its payment row",
+        );
+      }
+      const settledPayment = await ctx.db.get(
+        "payments",
+        intent.settledPaymentId,
+      );
+      if (
+        settledPayment?.kind !== "payment" ||
+        settledPayment.status !== "recorded" ||
+        settledPayment.organizationId !== intent.organizationId ||
+        settledPayment.bookingId !== intent.bookingId ||
+        settledPayment.amountCents !== intent.amountCents
+      ) {
+        throw new ConvexError(
+          "Settled payment intent is not backed by a matching recorded payment",
         );
       }
       const booking = await ctx.db.get("bookings", intent.bookingId);
@@ -208,17 +223,55 @@ export const settlePaymentIntent = internalMutation({
     const mode = paymentModeForProvider(intent.provider);
     const reference =
       intent.externalRef ?? providerExternalRef(intent.provider, intent._id);
+    const intentPayments = await ctx.db
+      .query("payments")
+      .withIndex("by_payment_intent", (q) =>
+        q.eq("paymentIntentId", intent._id),
+      )
+      .take(2);
+    let existingPayment: Doc<"payments"> | null = null;
+    if (intentPayments.length > 0) {
+      const recorded = intentPayments.filter(
+        (payment) =>
+          payment.kind === "payment" &&
+          payment.status === "recorded" &&
+          payment.organizationId === intent.organizationId &&
+          payment.bookingId === booking._id &&
+          payment.amountCents === intent.amountCents,
+      );
+      if (intentPayments.length !== 1 || recorded.length !== 1) {
+        throw new ConvexError(
+          "Payment intent is associated with conflicting payment rows",
+        );
+      }
+      existingPayment = recorded[0] as Doc<"payments">;
+    }
     const result = await recordPaymentRecord(ctx, {
       organizationId: intent.organizationId,
       booking,
       amountCents: intent.amountCents,
-      mode,
-      reference,
+      mode: existingPayment?.mode ?? mode,
+      reference: existingPayment?.reference ?? reference,
       status: "recorded",
       recordedBy: intent.createdBy,
       transitionActorProfileId: intent.createdBy,
       excludePaymentIntentId: intent._id,
+      paymentIntentId: intent._id,
     });
+    if (
+      result.paymentStatus !== "recorded" ||
+      (result.paymentIntentId !== intent._id &&
+        result.paymentId !== intent.settledPaymentId)
+    ) {
+      throw new ConvexError(
+        "Payment intent cannot settle against a payment that is not recorded for this intent",
+      );
+    }
+    if (existingPayment !== null && result.paymentId !== existingPayment._id) {
+      throw new ConvexError(
+        "Payment intent settlement conflicted with its existing payment row",
+      );
+    }
     await ctx.db.patch("paymentIntents", intent._id, {
       status: "succeeded",
       settledPaymentId: result.paymentId,

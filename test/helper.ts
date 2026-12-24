@@ -1,8 +1,10 @@
 import rateLimiterComponent from "@convex-dev/rate-limiter/test";
 import resendComponent from "@convex-dev/resend/test";
 import { convexTest } from "convex-test";
+import { components } from "../convex/_generated/api";
 import betterAuthSchema from "../convex/betterAuth/schema";
 import schema from "../convex/schema";
+import { sanitizeInheritedTestEnvironment } from "./testEnv";
 
 const betterAuthModules = import.meta.glob(
   "../convex/betterAuth/**/*.{ts,tsx}",
@@ -11,16 +13,53 @@ const betterAuthModules = import.meta.glob(
 process.env.RESEND_TEST_MODE = "true";
 process.env.RESEND_API_KEY ??= "test-api-key";
 process.env.DISABLE_SCHEDULED_EMAILS = "true";
-// Existing fixtures stay unaffected by text moderation. Queue tests explicitly
-// unset this flag and never use a developer OPENAI_API_KEY.
-process.env.ALLOW_UNMODERATED_TEXT = "true";
-delete process.env.OPENAI_API_KEY;
+// Fail-closed default: strip any developer/deployment moderation bypass or
+// provider key inherited from the shell. Tests opt in explicitly through
+// ./testEnv (enableUnmoderatedTextForTests / withEnv).
+sanitizeInheritedTestEnvironment();
 
 export async function flushScheduledFunctions(t: {
   finishAllScheduledFunctions: (advanceTimers: () => void) => Promise<void>;
 }) {
   await new Promise((resolve) => setTimeout(resolve, 0));
   await t.finishAllScheduledFunctions(() => {});
+}
+
+type TestConvex = Awaited<ReturnType<typeof setupUsers>>["t"];
+
+// Legacy subject aliases ("1"/"2"/"3") map to the generated Better Auth user
+// ids assigned to the three seeded profiles in setupUsers().
+const testSubjectAliases = new WeakMap<object, Record<string, string>>();
+
+export function resolveTestSubject(t: object, subject: string): string {
+  return testSubjectAliases.get(t)?.[subject] ?? subject;
+}
+
+export async function createBetterAuthUser(
+  t: TestConvex,
+  data: {
+    name: string;
+    email: string;
+    emailVerified?: boolean;
+    role?: string;
+  },
+): Promise<string> {
+  return await t.run(async (ctx) => {
+    const user = await ctx.runMutation(components.betterAuth.adapter.create, {
+      input: {
+        model: "user",
+        data: {
+          name: data.name,
+          email: data.email,
+          emailVerified: data.emailVerified ?? true,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          ...(data.role ? { role: data.role } : {}),
+        },
+      },
+    });
+    return (user as { _id: string })._id;
+  });
 }
 
 /**
@@ -33,36 +72,70 @@ export async function setupUsers() {
   resendComponent.register(t);
   t.registerComponent("betterAuth", betterAuthSchema, betterAuthModules);
 
+  // Create matching Better Auth users first: invitation acceptance and ban
+  // mirroring fail closed without a verified Better Auth account.
+  const harleyAuthId = await createBetterAuthUser(t, {
+    name: "Harley",
+    email: "delivered+harley@resend.dev",
+  });
+  const aeraAuthId = await createBetterAuthUser(t, {
+    name: "Aera",
+    email: "delivered+aera@resend.dev",
+  });
+  const makerAuthId = await createBetterAuthUser(t, {
+    name: "Maker",
+    email: "delivered+maker@resend.dev",
+  });
+
   // Create initial users directly in the rebuilt profile table.
-  const makerId = await t.run(async (ctx) => {
-    await ctx.db.insert("userProfile", {
-      userId: "1",
+  const { harleyId, aeraId, makerId } = await t.run(async (ctx) => {
+    const harleyId = await ctx.db.insert("userProfile", {
+      userId: harleyAuthId,
       email: "delivered+harley@resend.dev",
       name: "Harley",
       privileges: [],
       accountStatus: "active",
     });
 
-    await ctx.db.insert("userProfile", {
-      userId: "2",
+    const aeraId = await ctx.db.insert("userProfile", {
+      userId: aeraAuthId,
       email: "delivered+aera@resend.dev",
       name: "Aera",
       privileges: ["platform.admin", "org.create"],
       accountStatus: "active",
     });
 
-    return await ctx.db.insert("userProfile", {
-      userId: "3",
+    const makerId = await ctx.db.insert("userProfile", {
+      userId: makerAuthId,
       email: "delivered+maker@resend.dev",
       name: "Maker",
       privileges: ["org.create"],
       accountStatus: "active",
     });
+
+    return { harleyId, aeraId, makerId };
   });
 
-  const tHarley = t.withIdentity({ subject: "1", name: "Harley" });
-  const tAera = t.withIdentity({ subject: "2", name: "Aera" });
-  const tMaker = t.withIdentity({ subject: "3", name: "Maker" });
+  testSubjectAliases.set(t, {
+    "1": harleyAuthId,
+    "2": aeraAuthId,
+    "3": makerAuthId,
+  });
 
-  return { t, tHarley, tAera, tMaker, makerId };
+  const tHarley = t.withIdentity({ subject: harleyAuthId, name: "Harley" });
+  const tAera = t.withIdentity({ subject: aeraAuthId, name: "Aera" });
+  const tMaker = t.withIdentity({ subject: makerAuthId, name: "Maker" });
+
+  return {
+    t,
+    tHarley,
+    tAera,
+    tMaker,
+    makerId,
+    harleyId,
+    aeraId,
+    harleyAuthId,
+    aeraAuthId,
+    makerAuthId,
+  };
 }

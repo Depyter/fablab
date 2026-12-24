@@ -1,8 +1,17 @@
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
-import { flushScheduledFunctions, setupUsers } from "./helper";
+import {
+  flushScheduledFunctions,
+  resolveTestSubject,
+  setupUsers,
+} from "./helper";
+import {
+  disableUnmoderatedTextForTests,
+  enableUnmoderatedTextForTests,
+  isUnmoderatedTextForTestsEnabled,
+} from "./testEnv";
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
@@ -49,18 +58,33 @@ async function inviteMember(
   organizationId: Id<"organizations">,
   email: string,
   role: "member" | "staff",
-  accepter:
+  _accepter:
     | Ctx["tHarley"]
     | Ctx["tAera"]
     | Ctx["tMaker"]
     | ReturnType<Ctx["t"]["withIdentity"]>,
 ) {
-  const { invitationId } = await ctx.tMaker.mutation(
-    api.identity.memberships.inviteMember,
-    { organizationId, email, role },
-  );
-  await accepter.mutation(api.identity.memberships.acceptInvitation, {
-    invitationId,
+  // Fixture membership: chat tests exercise comms/chat lifecycle, not Better
+  // Auth invitation acceptance.
+  await ctx.t.run(async (c) => {
+    const profiles = await c.db.query("userProfile").collect();
+    const profile = profiles.find(
+      (p) => p.email.trim().toLowerCase() === email.trim().toLowerCase(),
+    );
+    if (!profile) throw new Error(`profile missing for ${email}`);
+    const existing = await c.db
+      .query("memberships")
+      .withIndex("by_org_user", (q) =>
+        q.eq("organizationId", organizationId).eq("userProfileId", profile._id),
+      )
+      .first();
+    if (existing) return;
+    await c.db.insert("memberships", {
+      organizationId,
+      userProfileId: profile._id,
+      role,
+      status: "active",
+    });
   });
 }
 
@@ -104,13 +128,22 @@ async function auditActions(
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe("Phase 7.2 comms chat gaps", () => {
+  afterEach(() => {
+    if (isUnmoderatedTextForTestsEnabled()) disableUnmoderatedTextForTests();
+  });
+
   test("conversation nested threads/bookingId/unread ordering, member/addable DTOs, title updates, presence", async () => {
+    // This unrelated chat test creates an event booking, which needs benign
+    // text visible; message-moderation assertions stay fail-closed.
+    enableUnmoderatedTextForTests();
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Chat Gap Lab");
     const harleyId = await ctx.t.run(async (c) => {
       const p = await c.db
         .query("userProfile")
-        .withIndex("by_userId", (q) => q.eq("userId", "1"))
+        .withIndex("by_userId", (q) =>
+          q.eq("userId", resolveTestSubject(ctx.t, "1")),
+        )
         .first();
       if (!p) throw new Error("harley missing");
       return p._id;
@@ -589,12 +622,15 @@ describe("Phase 7.2 comms chat gaps", () => {
   });
 
   test("messages pagination newest-first, attachments claim/resolve, flagged hiding, idempotency/empty validation", async () => {
+    enableUnmoderatedTextForTests();
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Paging Chat Lab");
     const harleyId = await ctx.t.run(async (c) => {
       const p = await c.db
         .query("userProfile")
-        .withIndex("by_userId", (q) => q.eq("userId", "1"))
+        .withIndex("by_userId", (q) =>
+          q.eq("userId", resolveTestSubject(ctx.t, "1")),
+        )
         .first();
       if (!p) throw new Error("harley missing");
       return p._id;
@@ -906,12 +942,15 @@ describe("Phase 7.2 comms chat gaps", () => {
   });
 
   test("platform admin member and org.create member derive admin/maker sender roles", async () => {
+    enableUnmoderatedTextForTests();
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Chat Roles Lab");
     const harleyId = await ctx.t.run(async (c) => {
       const profile = await c.db
         .query("userProfile")
-        .withIndex("by_userId", (q) => q.eq("userId", "1"))
+        .withIndex("by_userId", (q) =>
+          q.eq("userId", resolveTestSubject(ctx.t, "1")),
+        )
         .first();
       if (!profile) throw new Error("harley missing");
       return profile._id;
@@ -1019,6 +1058,9 @@ describe("Phase 7.2 comms chat gaps", () => {
   });
 
   test("booking conversation terminal write guards, archive deadline, reactivation unarchives threads", async () => {
+    // Booking-linked conversation fixture needs benign event text visible;
+    // message-moderation flagging in this file is done explicitly in-test.
+    enableUnmoderatedTextForTests();
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Chat Archive Lab");
     await inviteMember(
@@ -1093,6 +1135,27 @@ describe("Phase 7.2 comms chat gaps", () => {
         content: "Closed",
       }),
     ).rejects.toThrow(/closed for this booking/);
+    await expect(
+      ctx.tMaker.mutation(api.comms.chat.updateConversationTitle, {
+        organizationId,
+        conversationId: bookingConversationId,
+        title: "Closed rename",
+      }),
+    ).rejects.toThrow(/closed for this booking/);
+    await expect(
+      ctx.tMaker.mutation(api.comms.chat.addConversationMember, {
+        organizationId,
+        conversationId: bookingConversationId,
+        userProfileId: ctx.makerId,
+      }),
+    ).rejects.toThrow(/closed for this booking/);
+    await expect(
+      ctx.tMaker.mutation(api.comms.chat.removeConversationMember, {
+        organizationId,
+        conversationId: bookingConversationId,
+        userProfileId: ctx.makerId,
+      }),
+    ).rejects.toThrow(/closed for this booking/);
     const early = await ctx.t.mutation(
       internal.comms.chat.archiveConversationForBooking,
       { bookingId: booking.bookingId },
@@ -1131,6 +1194,27 @@ describe("Phase 7.2 comms chat gaps", () => {
         title: "Archived thread",
       }),
     ).rejects.toThrow(/Conversation is archived/);
+    await expect(
+      ctx.tMaker.mutation(api.comms.chat.updateConversationTitle, {
+        organizationId,
+        conversationId: bookingConversationId,
+        title: "Archived rename",
+      }),
+    ).rejects.toThrow(/archived/);
+    await expect(
+      ctx.tMaker.mutation(api.comms.chat.addConversationMember, {
+        organizationId,
+        conversationId: bookingConversationId,
+        userProfileId: ctx.makerId,
+      }),
+    ).rejects.toThrow(/archived/);
+    await expect(
+      ctx.tMaker.mutation(api.comms.chat.removeConversationMember, {
+        organizationId,
+        conversationId: bookingConversationId,
+        userProfileId: ctx.makerId,
+      }),
+    ).rejects.toThrow(/archived/);
     expect(
       await ctx.t.mutation(internal.comms.chat.archiveConversationForBooking, {
         bookingId: booking.bookingId,
@@ -1147,6 +1231,41 @@ describe("Phase 7.2 comms chat gaps", () => {
         (m) => m.content === "This thread has been archived.",
       ),
     ).toHaveLength(1);
+
+    // A late terminal-state event must not reopen the archived conversation
+    // or unarchive its threads.
+    await ctx.t.run(async (c) => {
+      await c.db.insert("domainEvents", {
+        organizationId,
+        aggregateType: "booking",
+        aggregateId: booking.bookingId,
+        eventType: "booking.statusChanged",
+        payload: JSON.stringify({
+          bookingId: booking.bookingId,
+          from: "cancelled",
+          to: "cancelled",
+        }),
+        consumedAt: 0,
+        attempts: 0,
+        nextAttemptAt: 0,
+      });
+    });
+    const lateProcess = await ctx.t.action(
+      internal.bookings.outbox.processDomainEvents,
+      {},
+    );
+    expect(lateProcess.failed).toBe(0);
+    expect(
+      (
+        await ctx.t.run((c) =>
+          c.db.get("commsConversations", bookingConversationId),
+        )
+      )?.archived,
+    ).toBe(true);
+    expect(
+      (await ctx.t.run((c) => c.db.get("commsThreads", bookingThreadId)))
+        ?.archived,
+    ).toBe(true);
 
     // Reactivation unarchives conversation and threads and allows writes.
     await ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {

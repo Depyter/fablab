@@ -1,5 +1,9 @@
 // Phase 2 catalog: generic org-scoped resources (quantity pools).
 import { ConvexError, v } from "convex/values";
+import {
+  maxConcurrentUsage,
+  type QuantifiedWindow,
+} from "../../shared/availability";
 import { hasPlatformPrivilege } from "../../shared/policy";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
@@ -16,6 +20,7 @@ import {
 } from "../content/moderationQueue";
 import {
   claimGatewayFileIds,
+  releaseGatewayFileClaimsByStorageIds,
   resolveFileRefForStorageId,
 } from "../filesGateway/claims";
 import { writeAudit } from "../lib/audit";
@@ -25,6 +30,26 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../lib/authz";
+
+const MAX_CATALOG_LIST = 500;
+const MAX_RESOURCE_OCCURRENCE_SCAN = 1000;
+const MAX_RESOURCE_BOOKING_LINE_SCAN = 1000;
+const MAX_EVENT_TYPE_REFERENCE_SCAN = 1000;
+const MAX_OCCURRENCE_DURATION_MS = 31 * 86_400_000;
+
+function assertImageFileMimes(
+  files: ReadonlyArray<{ mimeType: string; originalName: string }>,
+  label: string,
+): void {
+  for (const file of files) {
+    const mime = file.mimeType.toLowerCase();
+    if (!mime.startsWith("image/")) {
+      throw new ConvexError(
+        `${label} must be image files (got ${file.mimeType} for ${file.originalName})`,
+      );
+    }
+  }
+}
 
 async function withImageUrls(
   ctx: Pick<QueryCtx, "db" | "storage">,
@@ -99,6 +124,7 @@ function validateResourceText(args: {
 }
 
 export const createResource = authzMutation({
+  rateLimit: "catalogTextWrite",
   args: {
     name: v.string(),
     category: v.string(),
@@ -144,6 +170,7 @@ export const createResource = authzMutation({
         ),
         organizationId: org._id,
       });
+      assertImageFileMimes(claimed, "Resource images");
       storageIds = claimed.map((file) => file.storageId);
       await ctx.db.patch("catalogResources", resourceId, {
         imageFileIds: storageIds,
@@ -168,6 +195,7 @@ export const createResource = authzMutation({
 });
 
 export const updateResource = authzMutation({
+  rateLimit: "catalogTextWrite",
   args: {
     resourceId: v.id("catalogResources"),
     name: v.optional(v.string()),
@@ -197,6 +225,34 @@ export const updateResource = authzMutation({
       throw new ConvexError("quantityTotal must be a positive integer");
     }
     validateResourceText(args);
+    const reducingQuantity =
+      args.quantityTotal !== undefined &&
+      args.quantityTotal < resource.quantityTotal;
+    const transitioningOutOfService =
+      args.status !== undefined &&
+      args.status !== resource.status &&
+      args.status !== "available";
+    if (reducingQuantity || transitioningOutOfService) {
+      const peakCommitted = await committedResourceUsage(ctx, {
+        organizationId: org._id,
+        resourceId: resource._id,
+        now: Date.now(),
+      });
+      if (
+        args.quantityTotal !== undefined &&
+        args.quantityTotal < resource.quantityTotal &&
+        args.quantityTotal < peakCommitted
+      ) {
+        throw new ConvexError(
+          `quantityTotal cannot be reduced below committed usage (${peakCommitted})`,
+        );
+      }
+      if (transitioningOutOfService && peakCommitted > 0) {
+        throw new ConvexError(
+          `Resource has upcoming/ongoing occurrences or active booking lines (committed usage ${peakCommitted}); cannot mark ${args.status}`,
+        );
+      }
+    }
     const patch: Partial<Doc<"catalogResources">> = {};
     if (args.name !== undefined) patch.name = args.name;
     if (args.category !== undefined) patch.category = args.category;
@@ -255,10 +311,22 @@ export const setResourceImages = authzMutation({
       ),
       organizationId: org._id,
     });
+    assertImageFileMimes(claimed, "Resource images");
     const storageIds = claimed.map((file) => file.storageId);
+    const nextStorageIds = new Set(storageIds);
+    const releasedStorageIds = resource.imageFileIds.filter(
+      (storageId) => !nextStorageIds.has(storageId),
+    );
     await ctx.db.patch("catalogResources", resource._id, {
       imageFileIds: storageIds,
     });
+    if (releasedStorageIds.length > 0) {
+      await releaseGatewayFileClaimsByStorageIds(ctx, {
+        storageIds: releasedStorageIds,
+        claimedByType: "catalogResource",
+        claimedById: resource._id,
+      });
+    }
     await writeAudit(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
@@ -270,23 +338,92 @@ export const setResourceImages = authzMutation({
   },
 });
 
-async function orgEventTypeIds(
+/**
+ * Peak simultaneous committed usage of a resource by future/ongoing scheduled
+ * occurrences (quantity 1 each) and active (non-cancelled/rejected) booking
+ * lines (line.quantity each). Both windows are bounded by the 31-day maximum
+ * occurrence/line duration and fail closed with an explicit overflow error.
+ */
+async function committedResourceUsage(
   ctx: { db: QueryCtx["db"] },
-  organizationId: Id<"organizations">,
-): Promise<Array<Id<"eventTypes">>> {
-  const active = await ctx.db
-    .query("eventTypes")
-    .withIndex("by_org_status", (q) =>
-      q.eq("organizationId", organizationId).eq("status", "active"),
+  args: {
+    organizationId: Id<"organizations">;
+    resourceId: Id<"catalogResources">;
+    now: number;
+  },
+): Promise<number> {
+  const occurrences = await ctx.db
+    .query("occurrences")
+    .withIndex("by_org_status_start", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .eq("status", "scheduled")
+        .gte("startsAt", args.now - MAX_OCCURRENCE_DURATION_MS),
     )
-    .collect();
-  const archived = await ctx.db
-    .query("eventTypes")
-    .withIndex("by_org_status", (q) =>
-      q.eq("organizationId", organizationId).eq("status", "archived"),
+    .take(MAX_RESOURCE_OCCURRENCE_SCAN + 1);
+  if (occurrences.length > MAX_RESOURCE_OCCURRENCE_SCAN) {
+    throw new ConvexError(
+      `Too many occurrences to validate resource capacity changes (max ${MAX_RESOURCE_OCCURRENCE_SCAN})`,
+    );
+  }
+  const lines = await ctx.db
+    .query("bookingLines")
+    .withIndex("by_resource_start", (q) =>
+      q
+        .eq("resourceId", args.resourceId)
+        .gte("startsAt", args.now - MAX_OCCURRENCE_DURATION_MS),
     )
-    .collect();
-  return [...active, ...archived].map((row) => row._id);
+    .take(MAX_RESOURCE_BOOKING_LINE_SCAN + 1);
+  if (lines.length > MAX_RESOURCE_BOOKING_LINE_SCAN) {
+    throw new ConvexError(
+      `Too many booking lines to validate resource capacity changes (max ${MAX_RESOURCE_BOOKING_LINE_SCAN})`,
+    );
+  }
+  const windows: QuantifiedWindow[] = [];
+  for (const occurrence of occurrences) {
+    if (occurrence.organizationId !== args.organizationId) continue;
+    if (occurrence.endsAt <= args.now) continue;
+    if (!occurrence.resourceIds.includes(args.resourceId)) continue;
+    windows.push({
+      startTime: occurrence.startsAt,
+      endTime: occurrence.endsAt,
+      quantity: 1,
+    });
+  }
+  const bookingCache = new Map<Id<"bookings">, Doc<"bookings"> | null>();
+  for (const line of lines) {
+    if (line.organizationId !== args.organizationId) continue;
+    if (line.endsAt <= args.now) continue;
+    let booking = bookingCache.get(line.bookingId);
+    if (booking === undefined) {
+      booking = await ctx.db.get("bookings", line.bookingId);
+      bookingCache.set(line.bookingId, booking);
+    }
+    if (
+      !booking ||
+      booking.organizationId !== args.organizationId ||
+      booking.status === "cancelled" ||
+      booking.status === "rejected"
+    ) {
+      continue;
+    }
+    if (!Number.isSafeInteger(line.quantity) || line.quantity < 0) {
+      throw new ConvexError("Booking line has an invalid quantity");
+    }
+    if (line.quantity === 0) continue;
+    windows.push({
+      startTime: line.startsAt,
+      endTime: line.endsAt,
+      quantity: line.quantity,
+    });
+  }
+  try {
+    return maxConcurrentUsage(windows);
+  } catch (error) {
+    throw new ConvexError(
+      `Invalid committed resource usage: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 }
 
 export const deleteResource = authzMutation({
@@ -298,41 +435,83 @@ export const deleteResource = authzMutation({
     if (!resource || resource.organizationId !== org._id) {
       throw new ConvexError("Resource not found in this organization");
     }
-    const typeIds = await orgEventTypeIds(ctx, org._id);
-    for (const eventTypeId of typeIds) {
-      const joins = await ctx.db
-        .query("eventTypeResources")
-        .withIndex("by_type", (q) => q.eq("eventTypeId", eventTypeId))
-        .collect();
-      if (joins.some((join) => join.resourceId === resource._id)) {
+    const joins = await ctx.db
+      .query("eventTypeResources")
+      .withIndex("by_resource", (q) => q.eq("resourceId", resource._id))
+      .take(MAX_EVENT_TYPE_REFERENCE_SCAN + 1);
+    if (joins.length > MAX_EVENT_TYPE_REFERENCE_SCAN) {
+      throw new ConvexError(
+        `Too many event type references to validate resource deletion (max ${MAX_EVENT_TYPE_REFERENCE_SCAN})`,
+      );
+    }
+    for (const join of joins) {
+      const eventType = await ctx.db.get("eventTypes", join.eventTypeId);
+      if (eventType && eventType.organizationId === org._id) {
         throw new ConvexError(
           "Resource is referenced by an event type; remove the reference first.",
         );
       }
     }
-    const bookingLineRows = await ctx.db
+    const bookingLines = await ctx.db
       .query("bookingLines")
       .withIndex("by_resource_start", (q) => q.eq("resourceId", resource._id))
-      .collect();
-    if (bookingLineRows.some((line) => line.organizationId === org._id)) {
+      .take(MAX_RESOURCE_BOOKING_LINE_SCAN + 1);
+    if (bookingLines.length > MAX_RESOURCE_BOOKING_LINE_SCAN) {
+      throw new ConvexError(
+        `Too many booking lines to validate resource deletion (max ${MAX_RESOURCE_BOOKING_LINE_SCAN})`,
+      );
+    }
+    const bookingCache = new Map<Id<"bookings">, Doc<"bookings"> | null>();
+    for (const line of bookingLines) {
+      if (line.organizationId !== org._id) continue;
+      let booking = bookingCache.get(line.bookingId);
+      if (booking === undefined) {
+        booking = await ctx.db.get("bookings", line.bookingId);
+        bookingCache.set(line.bookingId, booking);
+      }
+      if (
+        booking &&
+        booking.organizationId === org._id &&
+        (booking.status === "cancelled" || booking.status === "rejected")
+      ) {
+        continue;
+      }
       throw new ConvexError(
         "Resource is referenced by booking lines; remove those references first.",
       );
     }
+    const now = Date.now();
     const future = await ctx.db
       .query("occurrences")
       .withIndex("by_org_start", (q) =>
-        q.eq("organizationId", org._id).gte("startsAt", Date.now()),
+        q
+          .eq("organizationId", org._id)
+          .gte("startsAt", now - MAX_OCCURRENCE_DURATION_MS),
       )
-      .collect();
+      .take(MAX_RESOURCE_OCCURRENCE_SCAN + 1);
+    if (future.length > MAX_RESOURCE_OCCURRENCE_SCAN) {
+      throw new ConvexError(
+        `Too many occurrences to validate resource deletion (max ${MAX_RESOURCE_OCCURRENCE_SCAN})`,
+      );
+    }
     if (
       future.some(
-        (o) => o.status !== "cancelled" && o.resourceIds.includes(resource._id),
+        (o) =>
+          o.status !== "cancelled" &&
+          o.endsAt > now &&
+          o.resourceIds.includes(resource._id),
       )
     ) {
       throw new ConvexError(
         "Resource is used by upcoming occurrences; cancel those first.",
       );
+    }
+    if (resource.imageFileIds.length > 0) {
+      await releaseGatewayFileClaimsByStorageIds(ctx, {
+        storageIds: resource.imageFileIds,
+        claimedByType: "catalogResource",
+        claimedById: resource._id,
+      });
     }
     await ctx.db.delete("catalogResources", resource._id);
     await writeAudit(ctx, {
@@ -354,7 +533,7 @@ export const listResources = authzQuery({
     const rows = await ctx.db
       .query("catalogResources")
       .withIndex("by_org_status", (q) => q.eq("organizationId", org._id))
-      .collect();
+      .take(MAX_CATALOG_LIST);
     const visible = staff
       ? rows
       : rows.filter((r) => isPubliclyVisibleModeration(r.moderationStatus));

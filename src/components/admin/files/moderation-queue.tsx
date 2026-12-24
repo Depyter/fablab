@@ -35,7 +35,7 @@ type ModeratableFile = {
   originalName: string;
   mimeType: string;
   status: "pending" | "claimed" | "flagged";
-  moderationStatus: "pending" | "clean" | "flagged" | "skipped";
+  moderationStatus: "pending" | "clean" | "flagged" | "failed" | "skipped";
   moderationCategories: string | null;
   uploadedByName: string;
   organizationId: Id<"organizations"> | null;

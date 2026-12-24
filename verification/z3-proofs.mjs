@@ -3,6 +3,9 @@
 // the solver to refute its negation for ALL integer inputs:
 //   unsat  = no counterexample exists = proved
 //   sat    = counterexample printed   = spec false, fix the spec/code
+// Before trusting an `unsat` implication, prove() also checks that the
+// antecedent is satisfiable (SAT); an unsatisfiable antecedent makes the
+// implication vacuously "true" and is reported as FAIL (vacuous proof).
 // The TS implementation is linked to these specs by the property tests in
 // shared/verification.test.ts (same invariants, sampled + shrunk).
 //
@@ -11,17 +14,32 @@ import { init } from "z3-solver";
 
 const { Context } = await init();
 const ctx = new Context("main");
-const { Solver, Int, And, ForAll, Implies, Not } = ctx;
+const { Solver, Int, And, Exists, ForAll, Implies, Not } = ctx;
 
 const DAY = 86_400_000;
 const OFFSET = 8 * 3600_000; // Asia/Manila
 
 async function prove(name, vars, antecedent, consequent) {
+  // Vacuity guard: an implication is trivially true when no input satisfies
+  // its antecedent, so require a satisfying model of the antecedent first.
+  const vacuitySolver = new Solver();
+  vacuitySolver.add(Exists(vars, antecedent));
+  const vacuity = await vacuitySolver.check();
+  if (vacuity !== "sat") {
+    console.error(
+      `FAIL  ${name} — antecedent is '${vacuity}' (vacuous proof: no input satisfies the preconditions)`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+
   const solver = new Solver();
   solver.add(ForAll(vars, Implies(antecedent, Not(consequent))));
   const result = await solver.check();
   if (result === "unsat") {
-    console.log(`PASS  ${name} — proved for all inputs`);
+    console.log(
+      `PASS  ${name} — proved for all inputs (antecedent satisfiable)`,
+    );
     return;
   }
   console.error(`FAIL  ${name} — solver returned '${result}'`);
@@ -97,19 +115,36 @@ function roundingSpec(product, rounded) {
   );
 }
 
-// T4: half-open overlap is symmetric (a overlaps b iff b overlaps a).
+// T4: half-open overlap characterization for integer endpoints.
+// For nonempty A=[aStart,aEnd) and B=[bStart,bEnd), the inequality overlap
+// test `aStart < bEnd && bStart < aEnd` is equivalent to the existence of an
+// integer witness t in A ∩ B. The theorem also proves the concrete boundary
+// case [10,20) and [20,30) do not overlap (touching endpoints are disjoint).
 {
-  const a1 = Int.const("a1");
-  const a2 = Int.const("a2");
-  const b1 = Int.const("b1");
-  const b2 = Int.const("b2");
-  const ab = And(a1.lt(b2), b1.lt(a2));
-  const ba = And(b1.lt(a2), a1.lt(b2));
+  const aStart = Int.const("aStart");
+  const aEnd = Int.const("aEnd");
+  const bStart = Int.const("bStart");
+  const bEnd = Int.const("bEnd");
+  const witness = Int.const("witness");
+  const overlap = And(aStart.lt(bEnd), bStart.lt(aEnd));
+  const sharedPoint = Exists(
+    [witness],
+    And(
+      aStart.le(witness),
+      witness.lt(aEnd),
+      bStart.le(witness),
+      witness.lt(bEnd),
+    ),
+  );
+  const touchingOverlap = And(
+    Int.val(10).lt(Int.val(30)),
+    Int.val(20).lt(Int.val(20)),
+  );
   await prove(
-    "T4 overlap symmetry",
-    [a1, a2, b1, b2],
-    And(a1.lt(a2), b1.lt(b2)),
-    ab.eq(ba),
+    "T4 half-open overlap iff integer witness; touching intervals disjoint",
+    [aStart, aEnd, bStart, bEnd],
+    And(aStart.lt(aEnd), bStart.lt(bEnd)),
+    And(overlap.eq(sharedPoint), Not(touchingOverlap)),
   );
 }
 
@@ -138,5 +173,7 @@ function roundingSpec(product, rounded) {
 if (process.exitCode) {
   console.error("\nZ3 proofs FAILED");
 } else {
-  console.log("\nAll Z3 proofs passed (unsat = no counterexample exists).");
+  console.log(
+    "\nAll Z3 proofs passed (unsat = no counterexample exists; antecedents proven satisfiable).",
+  );
 }

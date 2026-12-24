@@ -3,7 +3,16 @@ import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
 import { zonedDayBounds } from "../shared/zonedTime";
-import { flushScheduledFunctions, setupUsers } from "./helper";
+import {
+  flushScheduledFunctions,
+  resolveTestSubject,
+  setupUsers,
+} from "./helper";
+import { enableUnmoderatedTextForTests } from "./testEnv";
+
+// Occurrence/workshop fixtures create benign event text; text moderation is
+// covered fail-closed in phase7ModerationQueue.test.ts.
+enableUnmoderatedTextForTests();
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
@@ -26,7 +35,9 @@ async function profileIdBySubject(
   const id = await t.run(async (ctx) => {
     const profile = await ctx.db
       .query("userProfile")
-      .withIndex("by_userId", (q) => q.eq("userId", subject))
+      .withIndex("by_userId", (q) =>
+        q.eq("userId", resolveTestSubject(t, subject)),
+      )
       .first();
     return profile?._id;
   });
@@ -65,18 +76,33 @@ async function inviteMember(
   organizationId: Id<"organizations">,
   email: string,
   role: "member" | "staff",
-  accepter:
+  _accepter:
     | Ctx["tHarley"]
     | Ctx["tAera"]
     | Ctx["tMaker"]
     | ReturnType<Ctx["t"]["withIdentity"]>,
 ) {
-  const { invitationId } = await ctx.tMaker.mutation(
-    api.identity.memberships.inviteMember,
-    { organizationId, email, role },
-  );
-  await accepter.mutation(api.identity.memberships.acceptInvitation, {
-    invitationId,
+  // Fixture membership: event/workshop tests exercise scheduling and capacity,
+  // not Better Auth invitation acceptance.
+  await ctx.t.run(async (c) => {
+    const profiles = await c.db.query("userProfile").collect();
+    const profile = profiles.find(
+      (p) => p.email.trim().toLowerCase() === email.trim().toLowerCase(),
+    );
+    if (!profile) throw new Error(`profile missing for ${email}`);
+    const existing = await c.db
+      .query("memberships")
+      .withIndex("by_org_user", (q) =>
+        q.eq("organizationId", organizationId).eq("userProfileId", profile._id),
+      )
+      .first();
+    if (existing) return;
+    await c.db.insert("memberships", {
+      organizationId,
+      userProfileId: profile._id,
+      role,
+      status: "active",
+    });
   });
 }
 
@@ -348,7 +374,12 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
       }),
     ).rejects.toThrow(/insufficient-role/);
 
-    // Maintenance resources cannot be scheduled.
+    // Maintenance resources cannot be scheduled; cancel the override
+    // occurrence that still committed r2 before taking the resource offline.
+    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
+      organizationId,
+      occurrenceId: override.occurrenceId,
+    });
     await ctx.tMaker.mutation(api.catalog.resources.updateResource, {
       organizationId,
       resourceId: r2,

@@ -4,8 +4,8 @@
 import { ConvexError, v } from "convex/values";
 import { validateWebhookUrl } from "../../shared/webhook";
 import { internal } from "../_generated/api";
-import type { Doc } from "../_generated/dataModel";
-import { internalMutation } from "../_generated/server";
+import type { Doc, Id } from "../_generated/dataModel";
+import { internalMutation, type MutationCtx } from "../_generated/server";
 import { writeAudit } from "../lib/audit";
 import {
   authzMutation,
@@ -211,6 +211,31 @@ export const listWebhookEndpoints = authzQuery({
   },
 });
 
+async function cancelPendingEndpointDeliveries(
+  ctx: { db: MutationCtx["db"] },
+  endpointId: Id<"webhookEndpoints">,
+): Promise<number> {
+  const ids: Array<Id<"webhookDeliveries">> = [];
+  let cursor: string | null = null;
+  while (true) {
+    const page = await ctx.db
+      .query("webhookDeliveries")
+      .withIndex("by_endpoint", (q) => q.eq("endpointId", endpointId))
+      .paginate({ numItems: 200, cursor });
+    for (const row of page.page) {
+      if (row.status === "pending" || row.status === "failed") {
+        ids.push(row._id);
+      }
+    }
+    if (page.isDone) break;
+    cursor = page.continueCursor;
+  }
+  for (const id of ids) {
+    await ctx.db.delete("webhookDeliveries", id);
+  }
+  return ids.length;
+}
+
 export const updateWebhookEndpoint = authzMutation({
   args: {
     endpointId: v.id("webhookEndpoints"),
@@ -239,14 +264,33 @@ export const updateWebhookEndpoint = authzMutation({
     if (args.active !== undefined) patch.active = args.active;
     if (args.events !== undefined) patch.events = normalizeEvents(args.events);
     if (Object.keys(patch).length === 0) return { endpointId: endpoint._id };
+    const urlChanged = patch.url !== undefined && patch.url !== endpoint.url;
+    const eventsChanged =
+      patch.events !== undefined &&
+      (patch.events.length !== endpoint.events.length ||
+        patch.events.some((event, index) => event !== endpoint.events[index]));
+    const deactivated = patch.active === false;
     await ctx.db.patch("webhookEndpoints", endpoint._id, patch);
+    let cancelledDeliveries = 0;
+    if (urlChanged || eventsChanged || deactivated) {
+      // URL/event subscription changes and deactivation invalidate queued
+      // deliveries; remove pending/failed rows atomically so they can never be
+      // sent to a stale destination or for a stale subscription.
+      cancelledDeliveries = await cancelPendingEndpointDeliveries(
+        ctx,
+        endpoint._id,
+      );
+    }
+    const effectiveUrl = patch.url ?? endpoint.url;
+    const effectiveEvents = patch.events ?? endpoint.events;
+    const effectiveActive = patch.active ?? endpoint.active;
     await writeAudit(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
       action: "webhookEndpoint.updated",
       targetType: "webhookEndpoint",
       targetId: endpoint._id,
-      details: Object.keys(patch).join(","),
+      details: `changed=${Object.keys(patch).join(",")} url=${urlForAudit(effectiveUrl)} events=${effectiveEvents.join(",")} active=${effectiveActive}${cancelledDeliveries > 0 ? ` cancelledDeliveries=${cancelledDeliveries}` : ""}`,
     });
     return { endpointId: endpoint._id };
   },

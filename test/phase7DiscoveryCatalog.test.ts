@@ -2,7 +2,12 @@ import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
-import { setupUsers } from "./helper";
+import { resolveTestSubject, setupUsers } from "./helper";
+import { enableUnmoderatedTextForTests } from "./testEnv";
+
+// Discovery/catalog fixtures create benign text content; text moderation is
+// covered fail-closed in phase7ModerationQueue.test.ts.
+enableUnmoderatedTextForTests();
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
@@ -50,6 +55,13 @@ async function inviteMember(
   });
 }
 
+async function bindHarley(ctx: Ctx): Promise<void> {
+  ctx.tHarley = ctx.t.withIdentity({
+    subject: resolveTestSubject(ctx.t, "1"),
+    name: "Harley",
+  });
+}
+
 async function insertCleanFile(
   t: Ctx["t"],
   uploaderId: Id<"userProfile">,
@@ -93,6 +105,7 @@ describe("Phase 7.2 public discovery + extended public DTOs", () => {
   test("default orgSlug, extended DTO pricing/images/materials/resources, privacy, admin slug detail", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Discovery Extended Lab");
+    await bindHarley(ctx);
     await inviteMember(
       ctx,
       organizationId,
@@ -292,6 +305,7 @@ describe("Phase 7.2 public discovery + extended public DTOs", () => {
         "slug",
         "status",
         "tags",
+        "truncated",
         "visibility",
       ].sort(),
     );
@@ -429,6 +443,7 @@ describe("Phase 7.2 public discovery + extended public DTOs", () => {
   test("listPublicOccurrences filters visibility/future/cancelled and validates limit", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Occurrence Discovery Lab");
+    await bindHarley(ctx);
     await inviteMember(
       ctx,
       organizationId,
@@ -536,6 +551,7 @@ describe("Phase 7.2 public discovery + extended public DTOs", () => {
         "remainingCapacity",
         "startsAt",
         "status",
+        "truncated",
       ].sort(),
     );
 
@@ -615,6 +631,7 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
   test("price item update/delete validation, duplicate/base-row guards, audit, org isolation", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Price Ops Lab");
+    await bindHarley(ctx);
     await inviteMember(
       ctx,
       organizationId,
@@ -817,6 +834,7 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
   test("resource/material image claims + DTOs and organization isolation", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Catalog Image Lab");
+    await bindHarley(ctx);
     await inviteMember(
       ctx,
       organizationId,

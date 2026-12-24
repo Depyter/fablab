@@ -13,7 +13,7 @@
 // - OPENAI_API_KEY absence or VITE_ENV=preview|development is NOT a bypass:
 //   skipped/pending moderation stays ineligible (fail closed) unless the
 //   corresponding explicit server flag above is set.
-// Pending and flagged files are never eligible regardless of environment.
+// Pending, failed and flagged files are never eligible regardless of environment.
 import type { Doc } from "../_generated/dataModel";
 
 export function moderationBypassEnabled(): boolean {
@@ -30,7 +30,12 @@ export function isFileEligible(
   if (record.status === "flagged" || record.moderationStatus === "flagged") {
     return false;
   }
-  if (record.moderationStatus === "pending") return false;
+  if (
+    record.moderationStatus === "pending" ||
+    record.moderationStatus === "failed"
+  ) {
+    return false;
+  }
   if (record.moderationStatus === "clean") return true;
   if (record.moderationStatus === "skipped") return moderationBypassEnabled();
   return false;

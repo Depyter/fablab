@@ -5,8 +5,14 @@
 // to non-staff.
 import { paginationOptsValidator } from "convex/server";
 import { ConvexError, v } from "convex/values";
-import { aggregateModerationResults } from "../../shared/media";
-import { idempotencyKey as buildIdempotencyKey } from "../../shared/notifications";
+import {
+  aggregateModerationResults,
+  assertModerationResultsComplete,
+} from "../../shared/media";
+import {
+  idempotencyKey as buildIdempotencyKey,
+  retryBackoffSeconds,
+} from "../../shared/notifications";
 import { hasPlatformPrivilege, type Relationship } from "../../shared/policy";
 import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
@@ -19,6 +25,7 @@ import {
 } from "../_generated/server";
 import { MODERATION_CATEGORY_LABELS } from "../constants";
 import { claimGatewayFileIds, resolveFileRef } from "../filesGateway/claims";
+import { textModerationBypassEnabled } from "../filesGateway/moderationPolicy";
 import { writeAudit } from "../lib/audit";
 import {
   type Actor,
@@ -39,6 +46,12 @@ const MAX_CLIENT_REQUEST_ID_LENGTH = 200;
 const MAX_MEMBERS = 500;
 const MAX_ATTACHMENTS_PER_MESSAGE = 10;
 const MODERATION_TIMEOUT_MS = 10_000;
+const MAX_MODERATION_ATTEMPTS = 3;
+const MAX_THREADS_PER_CONVERSATION_LIST = 100;
+const MAX_TOTAL_THREADS_PER_LIST = 2000;
+const MAX_PAGINATED_MESSAGES = 100;
+const MAX_PAGINATION_ROWS_READ = 1000;
+const MAX_PAGINATION_BYTES_READ = 2_000_000;
 
 type LegacyRole = "admin" | "maker" | "client";
 
@@ -129,6 +142,13 @@ async function requireConversationAccess(
 }
 
 const CLOSED_BOOKING_STATUSES = new Set(["cancelled", "rejected", "claimed"]);
+const TERMINAL_BOOKING_STATUSES = new Set([
+  "cancelled",
+  "rejected",
+  "completed",
+  "paid",
+  "claimed",
+]);
 
 async function assertConversationWritable(
   ctx: Pick<ReadCtx, "db">,
@@ -241,26 +261,51 @@ async function deleteMemberTraces(
   ctx: WriteCtx,
   conversationId: Id<"commsConversations">,
   userProfileId: Id<"userProfile">,
-  threadIds: Array<Id<"commsThreads">>,
+  knownThreadIds?: Array<Id<"commsThreads">>,
 ): Promise<void> {
-  const presenceRows = await ctx.db
-    .query("commsPresence")
-    .withIndex("by_conversation_user", (q) =>
-      q.eq("conversationId", conversationId).eq("userProfileId", userProfileId),
-    )
-    .take(50);
-  for (const row of presenceRows) {
-    await ctx.db.delete("commsPresence", row._id);
+  // Drain every presence row for this member/conversation and every read
+  // cursor across every thread (not a capped sample). Loops are bounded per
+  // query (100 rows) but continue until no matching rows remain.
+  while (true) {
+    const presenceRows = await ctx.db
+      .query("commsPresence")
+      .withIndex("by_conversation_user", (q) =>
+        q
+          .eq("conversationId", conversationId)
+          .eq("userProfileId", userProfileId),
+      )
+      .take(100);
+    for (const row of presenceRows) {
+      await ctx.db.delete("commsPresence", row._id);
+    }
+    if (presenceRows.length < 100) break;
+  }
+
+  const threadIds = new Set<Id<"commsThreads">>(knownThreadIds ?? []);
+  let cursor: string | null = null;
+  while (true) {
+    const page = await ctx.db
+      .query("commsThreads")
+      .withIndex("by_conversation", (q) =>
+        q.eq("conversationId", conversationId),
+      )
+      .paginate({ numItems: 200, cursor });
+    for (const thread of page.page) threadIds.add(thread._id);
+    if (page.isDone) break;
+    cursor = page.continueCursor;
   }
   for (const threadId of threadIds) {
-    const readRows = await ctx.db
-      .query("commsReads")
-      .withIndex("by_thread_user", (q) =>
-        q.eq("threadId", threadId).eq("userProfileId", userProfileId),
-      )
-      .take(10);
-    for (const row of readRows) {
-      await ctx.db.delete("commsReads", row._id);
+    while (true) {
+      const readRows = await ctx.db
+        .query("commsReads")
+        .withIndex("by_thread_user", (q) =>
+          q.eq("threadId", threadId).eq("userProfileId", userProfileId),
+        )
+        .take(100);
+      for (const row of readRows) {
+        await ctx.db.delete("commsReads", row._id);
+      }
+      if (readRows.length < 100) break;
     }
   }
 }
@@ -346,6 +391,7 @@ export const addConversationMember = authzMutation({
     );
     await requireConversationAccess(ctx, conversation);
     requireConversationManagement(ctx.actor, conversation);
+    await assertConversationWritable(ctx, conversation);
     await requireActiveOrgMember(ctx, org._id, args.userProfileId);
     const existing = await ctx.db
       .query("commsMembers")
@@ -390,6 +436,7 @@ export const removeConversationMember = authzMutation({
     );
     await requireConversationAccess(ctx, conversation);
     requireConversationManagement(ctx.actor, conversation);
+    await assertConversationWritable(ctx, conversation);
     const existing = await ctx.db
       .query("commsMembers")
       .withIndex("by_conversation_user", (q) =>
@@ -401,19 +448,17 @@ export const removeConversationMember = authzMutation({
     if (!existing) {
       throw new ConvexError("User is not a member of this conversation");
     }
-    await ctx.db.delete("commsMembers", existing._id);
-    const threads = await ctx.db
-      .query("commsThreads")
-      .withIndex("by_conversation", (q) =>
+    const remainingMembers = await ctx.db
+      .query("commsMembers")
+      .withIndex("by_conversation_user", (q) =>
         q.eq("conversationId", conversation._id),
       )
-      .take(MAX_MEMBERS);
-    await deleteMemberTraces(
-      ctx,
-      conversation._id,
-      args.userProfileId,
-      threads.map((t) => t._id),
-    );
+      .take(2);
+    if (remainingMembers.length <= 1) {
+      throw new ConvexError("Cannot remove the last member of a conversation");
+    }
+    await ctx.db.delete("commsMembers", existing._id);
+    await deleteMemberTraces(ctx, conversation._id, args.userProfileId);
     await writeAudit(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
@@ -527,7 +572,10 @@ async function buildMessageDto(
   cache: MessageDtoCache,
   message: Doc<"commsMessages">,
 ) {
-  const flagged = message.moderationStatus === "flagged";
+  const hidden =
+    message.moderationStatus === "pending" ||
+    message.moderationStatus === "flagged" ||
+    message.moderationStatus === "failed";
   let sender = "System";
   let senderRole: LegacyRole | null = null;
   let senderProfilePicUrl: string | null = null;
@@ -547,7 +595,7 @@ async function buildMessageDto(
   }
 
   const files: Array<MessageDtoFile> = [];
-  if (!flagged && message.attachmentFileIds?.length) {
+  if (!hidden && message.attachmentFileIds?.length) {
     const uniqueIds = [...new Set(message.attachmentFileIds)].slice(
       0,
       MAX_ATTACHMENTS_PER_MESSAGE,
@@ -570,7 +618,7 @@ async function buildMessageDto(
     senderName: sender,
     senderRole,
     senderProfilePicUrl,
-    content: flagged ? "" : message.content,
+    content: hidden ? "" : message.content,
     moderationStatus: message.moderationStatus ?? null,
     files,
     fileUrl: files[0]?.fileUrl ?? null,
@@ -734,6 +782,7 @@ export const updateConversationTitle = authzMutation({
     );
     await requireConversationAccess(ctx, conversation);
     requireConversationManagement(ctx.actor, conversation);
+    await assertConversationWritable(ctx, conversation);
     const title = assertTitle(args.title, "title");
     await ctx.db.patch("commsConversations", conversation._id, { title });
     await writeAudit(ctx, {
@@ -839,6 +888,7 @@ export const listConversations = authzQuery({
         .slice(0, 200);
     }
     const out = [];
+    let remainingThreadBudget = MAX_TOTAL_THREADS_PER_LIST;
     for (const conversation of conversations) {
       const isMember = memberConversationIds.has(conversation._id);
       const linkedType = conversation.linkedType ?? null;
@@ -847,13 +897,21 @@ export const listConversations = authzQuery({
         linkedType === "booking" && linkedId
           ? ctx.db.normalizeId("bookings", linkedId)
           : null;
-      const threadRows = await ctx.db
-        .query("commsThreads")
-        .withIndex("by_conversation", (q) =>
-          q.eq("conversationId", conversation._id),
-        )
-        .order("desc")
-        .take(200);
+      const threadTake = Math.min(
+        MAX_THREADS_PER_CONVERSATION_LIST,
+        remainingThreadBudget,
+      );
+      const threadRows =
+        threadTake > 0
+          ? await ctx.db
+              .query("commsThreads")
+              .withIndex("by_conversation", (q) =>
+                q.eq("conversationId", conversation._id),
+              )
+              .order("desc")
+              .take(threadTake)
+          : [];
+      remainingThreadBudget -= threadRows.length;
       const sortedThreads = [...threadRows].sort((a, b) => {
         const aAt = a.lastMessageAt ?? a._creationTime;
         const bAt = b.lastMessageAt ?? b._creationTime;
@@ -1027,6 +1085,51 @@ export const listMessages = authzQuery({
   },
 });
 
+function sanitizeMessagePaginationOpts<
+  T extends {
+    numItems: number;
+    cursor: string | null;
+    maximumRowsRead?: number;
+    maximumBytesRead?: number;
+  },
+>(opts: T): T {
+  if (
+    !Number.isSafeInteger(opts.numItems) ||
+    opts.numItems < 1 ||
+    opts.numItems > MAX_PAGINATED_MESSAGES
+  ) {
+    throw new ConvexError(
+      `paginationOpts.numItems must be an integer in [1, ${MAX_PAGINATED_MESSAGES}]`,
+    );
+  }
+  const clampPositive = (
+    value: number | undefined,
+    field: string,
+    max: number,
+  ): number | undefined => {
+    if (value === undefined) return undefined;
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw new ConvexError(`${field} must be a positive safe integer`);
+    }
+    return Math.min(value, max);
+  };
+  const maximumRowsRead = clampPositive(
+    opts.maximumRowsRead,
+    "paginationOpts.maximumRowsRead",
+    MAX_PAGINATION_ROWS_READ,
+  );
+  const maximumBytesRead = clampPositive(
+    opts.maximumBytesRead,
+    "paginationOpts.maximumBytesRead",
+    MAX_PAGINATION_BYTES_READ,
+  );
+  return {
+    ...opts,
+    ...(maximumRowsRead !== undefined ? { maximumRowsRead } : {}),
+    ...(maximumBytesRead !== undefined ? { maximumBytesRead } : {}),
+  };
+}
+
 export const getMessagesPaginated = authzQuery({
   args: {
     conversationId: v.optional(v.id("commsConversations")),
@@ -1036,6 +1139,7 @@ export const getMessagesPaginated = authzQuery({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
+    const paginationOpts = sanitizeMessagePaginationOpts(args.paginationOpts);
     const thread = await loadThread(ctx, args.threadId, org._id);
     if (
       args.conversationId !== undefined &&
@@ -1048,7 +1152,7 @@ export const getMessagesPaginated = authzQuery({
       .query("commsMessages")
       .withIndex("by_thread_created", (q) => q.eq("threadId", thread._id))
       .order("desc")
-      .paginate(args.paginationOpts);
+      .paginate(paginationOpts);
     const cache = createMessageDtoCache();
     const page = [];
     for (const message of result.page) {
@@ -1135,6 +1239,13 @@ export const sendMessage = authzMutation({
       }
     }
     const now = Date.now();
+    const bypassModeration = textModerationBypassEnabled();
+    const hasProviderKey = Boolean(process.env.OPENAI_API_KEY);
+    const moderationStatus: "clean" | "pending" | "failed" = bypassModeration
+      ? "clean"
+      : hasProviderKey
+        ? "pending"
+        : "failed";
     const messageId = await ctx.db.insert("commsMessages", {
       organizationId: org._id,
       conversationId: conversation._id,
@@ -1145,6 +1256,7 @@ export const sendMessage = authzMutation({
       idempotencyKey: dedupKey,
       attachmentFileIds:
         attachmentFileIds.length > 0 ? attachmentFileIds : undefined,
+      moderationStatus,
       createdAt: now,
     });
     if (attachmentFileIds.length > 0) {
@@ -1199,9 +1311,10 @@ export const sendMessage = authzMutation({
       targetId: messageId,
       details: thread._id,
     });
-    if (process.env.OPENAI_API_KEY) {
+    if (moderationStatus === "pending") {
       await ctx.scheduler.runAfter(0, internal.comms.chat.moderateMessage, {
         messageId,
+        attempt: 0,
       });
     }
     return { messageId, deduplicated: false };
@@ -1340,15 +1453,32 @@ export async function ensureEntityConversation(
     .first();
   let conversationId: Id<"commsConversations">;
   const wasArchived = existing?.archived === true;
+  let allowUnarchive = true;
+  if (args.linkedType === "booking") {
+    allowUnarchive = false;
+    const linkedBookingId = ctx.db.normalizeId("bookings", args.linkedId);
+    if (linkedBookingId) {
+      const linkedBooking = await ctx.db.get("bookings", linkedBookingId);
+      if (
+        linkedBooking &&
+        linkedBooking.organizationId === args.organizationId &&
+        !TERMINAL_BOOKING_STATUSES.has(linkedBooking.status)
+      ) {
+        allowUnarchive = true;
+      }
+    }
+  }
+  const shouldUnarchive = wasArchived && allowUnarchive;
   if (existing) {
     conversationId = existing._id;
     // Linked conversations are system-owned/private. Reusing an existing
     // (possibly pre-fix org-visible or archived) row: force it private,
-    // unarchive it (preserving history), and repair linking metadata.
+    // unarchive it only while the linked booking is non-terminal, and repair
+    // linking metadata.
     const patch: Partial<Doc<"commsConversations">> = {};
     if (existing.visibility !== "private") patch.visibility = "private";
     if (existing.kind !== "linked") patch.kind = "linked";
-    if (wasArchived) patch.archived = false;
+    if (shouldUnarchive) patch.archived = false;
     if (existing.title !== args.title) patch.title = args.title;
     if (existing.linkedType !== args.linkedType) {
       patch.linkedType = args.linkedType;
@@ -1389,8 +1519,7 @@ export async function ensureEntityConversation(
     .withIndex("by_conversation", (q) => q.eq("conversationId", conversationId))
     .order("asc")
     .take(MAX_MEMBERS);
-  const threadIds = threads.map((t) => t._id);
-  if (wasArchived) {
+  if (shouldUnarchive) {
     for (const thread of threads) {
       if (thread.archived) {
         await ctx.db.patch("commsThreads", thread._id, { archived: false });
@@ -1400,7 +1529,7 @@ export async function ensureEntityConversation(
   for (const row of existingMembers) {
     if (desiredMembers.has(row.userProfileId)) continue;
     await ctx.db.delete("commsMembers", row._id);
-    await deleteMemberTraces(ctx, conversationId, row.userProfileId, threadIds);
+    await deleteMemberTraces(ctx, conversationId, row.userProfileId);
   }
   for (const userProfileId of uniqueMembers) {
     if (existingMemberIds.has(userProfileId)) continue;
@@ -1493,36 +1622,69 @@ export const getMessageInternal = internalQuery({
 export const applyMessageModeration = internalMutation({
   args: {
     messageId: v.id("commsMessages"),
-    status: v.union(v.literal("clean"), v.literal("flagged")),
+    status: v.union(
+      v.literal("pending"),
+      v.literal("clean"),
+      v.literal("flagged"),
+      v.literal("failed"),
+    ),
     category: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const message = await ctx.db.get("commsMessages", args.messageId);
     if (!message) return;
-    if (message.moderationStatus !== undefined) return;
+    // Fail closed: never downgrade a flagged or failed message back to a
+    // visible state. Pending/undefined/clean rows can transition so explicit
+    // manual flagging and retry completion both work.
+    if (message.moderationStatus === "flagged" && args.status !== "flagged") {
+      return;
+    }
+    if (
+      message.moderationStatus === "failed" &&
+      (args.status === "clean" || args.status === "pending")
+    ) {
+      return;
+    }
     await ctx.db.patch("commsMessages", message._id, {
       moderationStatus: args.status,
       ...(args.status === "flagged" && args.category
         ? { moderationCategory: args.category }
-        : {}),
+        : { moderationCategory: undefined }),
     });
   },
 });
 
 export const moderateMessage = internalAction({
-  args: { messageId: v.id("commsMessages") },
+  args: {
+    messageId: v.id("commsMessages"),
+    attempt: v.optional(v.number()),
+  },
   handler: async (ctx, args) => {
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey) return;
-    const message = await ctx.runQuery(internal.comms.chat.getMessageInternal, {
-      messageId: args.messageId,
-    });
-    if (!message) return;
-    if (message.moderationStatus !== undefined) return;
-    if (!message.content.trim()) return;
-
-    let payload: unknown;
+    const attempt = args.attempt ?? 0;
+    if (!Number.isSafeInteger(attempt) || attempt < 0) return;
     try {
+      const message = await ctx.runQuery(
+        internal.comms.chat.getMessageInternal,
+        { messageId: args.messageId },
+      );
+      if (!message) return;
+      if (
+        message.moderationStatus !== undefined &&
+        message.moderationStatus !== "pending"
+      ) {
+        return;
+      }
+      const apiKey = process.env.OPENAI_API_KEY;
+      if (!apiKey) {
+        throw new Error("OPENAI_API_KEY not configured");
+      }
+      if (!message.content.trim()) {
+        await ctx.runMutation(internal.comms.chat.applyMessageModeration, {
+          messageId: args.messageId,
+          status: "clean",
+        });
+        return;
+      }
       const response = await fetch("https://api.openai.com/v1/moderations", {
         method: "POST",
         headers: {
@@ -1540,47 +1702,56 @@ export const moderateMessage = internalAction({
           `OpenAI moderation request failed with status ${response.status}`,
         );
       }
-      payload = await response.json();
-    } catch (e) {
-      console.error("Message moderation request failed:", e);
-      return;
-    }
-
-    const resultsValue =
-      typeof payload === "object" && payload !== null && "results" in payload
-        ? (payload as { results?: unknown }).results
-        : undefined;
-    if (!Array.isArray(resultsValue) || resultsValue.length === 0) {
-      console.error("Message moderation returned no results");
-      return;
-    }
-    const items = [];
-    for (const raw of resultsValue) {
-      if (typeof raw !== "object" || raw === null) continue;
-      const result = raw as { flagged?: unknown; categories?: unknown };
-      const categoriesObj =
-        typeof result.categories === "object" && result.categories !== null
-          ? (result.categories as Record<string, unknown>)
-          : {};
-      const categories = Object.entries(categoriesObj)
-        .filter(([, flag]) => flag === true)
-        .map(([key]) => MODERATION_CATEGORY_LABELS[key] ?? key);
-      items.push({
-        flagged: result.flagged === true || categories.length > 0,
-        categories,
+      const payload = (await response.json()) as unknown;
+      const resultsValue =
+        typeof payload === "object" && payload !== null && "results" in payload
+          ? (payload as { results?: unknown }).results
+          : undefined;
+      assertModerationResultsComplete(resultsValue, 1);
+      const items = resultsValue.map((result) => {
+        const categoriesObj =
+          result.categories !== undefined
+            ? (result.categories as Record<string, unknown>)
+            : {};
+        const categories = Object.entries(categoriesObj)
+          .filter(([, flag]) => flag === true)
+          .map(([key]) => MODERATION_CATEGORY_LABELS[key] ?? key);
+        return {
+          flagged: result.flagged === true || categories.length > 0,
+          categories,
+        };
       });
+      const aggregated = aggregateModerationResults(items);
+      const category = aggregated.categories.join(", ");
+      await ctx.runMutation(internal.comms.chat.applyMessageModeration, {
+        messageId: args.messageId,
+        status: aggregated.flagged ? "flagged" : "clean",
+        ...(aggregated.flagged && category ? { category } : {}),
+      });
+    } catch (e) {
+      console.error("Message moderation failed:", e);
+      const failures = attempt + 1;
+      if (failures < MAX_MODERATION_ATTEMPTS) {
+        const retryDelayMs = retryBackoffSeconds(attempt) * 1000;
+        await ctx.scheduler.runAfter(
+          retryDelayMs,
+          internal.comms.chat.moderateMessage,
+          { messageId: args.messageId, attempt: attempt + 1 },
+        );
+      } else {
+        try {
+          await ctx.runMutation(internal.comms.chat.applyMessageModeration, {
+            messageId: args.messageId,
+            status: "failed",
+          });
+        } catch (applyError) {
+          console.error(
+            "Failed to mark message moderation failed:",
+            applyError,
+          );
+        }
+      }
     }
-    if (items.length === 0) {
-      console.error("Message moderation returned malformed results");
-      return;
-    }
-    const aggregated = aggregateModerationResults(items);
-    const category = aggregated.categories.join(", ");
-    await ctx.runMutation(internal.comms.chat.applyMessageModeration, {
-      messageId: args.messageId,
-      status: aggregated.flagged ? "flagged" : "clean",
-      ...(aggregated.flagged && category ? { category } : {}),
-    });
   },
 });
 

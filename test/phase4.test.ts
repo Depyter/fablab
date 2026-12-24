@@ -11,7 +11,16 @@ import {
   wallPartsAt,
   wallTimeToEpoch,
 } from "../shared/zonedTime";
-import { flushScheduledFunctions, setupUsers } from "./helper";
+import {
+  flushScheduledFunctions,
+  resolveTestSubject,
+  setupUsers,
+} from "./helper";
+import { enableUnmoderatedTextForTests } from "./testEnv";
+
+// Phase 4 outbox/notify fixtures create benign booking/event text; moderation
+// behavior itself is covered fail-closed in phase7ModerationQueue.test.ts.
+enableUnmoderatedTextForTests();
 
 const HOUR = 3600_000;
 const DAY = 86_400_000;
@@ -34,7 +43,9 @@ async function profileIdBySubject(
   const id = await t.run(async (ctx) => {
     const profile = await ctx.db
       .query("userProfile")
-      .withIndex("by_userId", (q) => q.eq("userId", subject))
+      .withIndex("by_userId", (q) =>
+        q.eq("userId", resolveTestSubject(t, subject)),
+      )
       .first();
     return profile?._id;
   });
@@ -48,16 +59,20 @@ async function setupOrg(ctx: Ctx): Promise<Id<"organizations">> {
     { name: "Phase 4 Lab" },
   );
   const organizationId = created.organizationId as Id<"organizations">;
-  const { invitationId } = await ctx.tMaker.mutation(
-    api.identity.memberships.inviteMember,
-    {
+  await ctx.t.run(async (c) => {
+    const harley = await c.db
+      .query("userProfile")
+      .withIndex("by_userId", (q) =>
+        q.eq("userId", resolveTestSubject(ctx.t, "1")),
+      )
+      .first();
+    if (!harley) throw new Error("harley profile missing");
+    await c.db.insert("memberships", {
       organizationId,
-      email: "delivered+harley@resend.dev",
+      userProfileId: harley._id,
       role: "member",
-    },
-  );
-  await ctx.tHarley.mutation(api.identity.memberships.acceptInvitation, {
-    invitationId,
+      status: "active",
+    });
   });
   return organizationId;
 }
@@ -1515,8 +1530,21 @@ describe("Phase 4 comms + notify", () => {
     expect(rows.poison?.attempts).toBe(1);
     expect(rows.poison?.lastError).toMatch(/invalid context/);
     for (let i = 2; i <= 5; i++) {
+      const before = await ctx.t.run(async (c) =>
+        c.db.get("reminders", ids.poison),
+      );
+      const retryAt = before?.nextAttemptAt;
+      expect(retryAt).toBeTypeOf("number");
+      if (retryAt === undefined) throw new Error("missing retry backoff");
+      expect(retryAt).toBeGreaterThan(now);
+      // Not due before backoff.
+      const early = await ctx.t.mutation(
+        internal.notify.reminders.dispatchDueReminders,
+        { now: retryAt - 1 },
+      );
+      expect(early.failed).toBe(0);
       await ctx.t.mutation(internal.notify.reminders.dispatchDueReminders, {
-        now,
+        now: retryAt,
       });
       const poisonRow = await ctx.t.run(async (c) =>
         c.db.get("reminders", ids.poison),
@@ -1857,8 +1885,9 @@ describe("Phase 4 comms + notify", () => {
     });
 
     // Cancel: pending booking.created notification + scheduled reminders are
-    // cancelled; linked conversation is repaired (private, unarchived, stale
-    // non-desired members removed).
+    // cancelled; linked conversation metadata is repaired (private, kind linked,
+    // stale non-desired members removed) while terminal-booking archival stays
+    // intact until reactivation.
     await ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
       organizationId,
       bookingId,
@@ -1892,7 +1921,7 @@ describe("Phase 4 comms + notify", () => {
       return { conv, members };
     });
     expect(repairedAfterCancel.conv?.visibility).toBe("private");
-    expect(repairedAfterCancel.conv?.archived).toBe(false);
+    expect(repairedAfterCancel.conv?.archived).toBe(true);
     expect(repairedAfterCancel.conv?.kind).toBe("linked");
     expect(repairedAfterCancel.members.map((m) => m.userProfileId)).toEqual([
       await profileIdBySubject(ctx.t, "1"),

@@ -4,7 +4,7 @@
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { setupUsers } from "./helper";
+import { resolveTestSubject, setupUsers } from "./helper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 
@@ -15,7 +15,9 @@ async function profileIdBySubject(
   const id = await t.run(async (ctx) => {
     const profile = await ctx.db
       .query("userProfile")
-      .withIndex("by_userId", (q) => q.eq("userId", subject))
+      .withIndex("by_userId", (q) =>
+        q.eq("userId", resolveTestSubject(t, subject)),
+      )
       .first();
     return profile?._id;
   });
@@ -54,17 +56,32 @@ async function inviteMember(
   organizationId: Id<"organizations">,
   email: string,
   role: "member" | "staff",
-  accepter:
+  _accepter:
     | Ctx["tHarley"]
     | Ctx["tMaker"]
     | ReturnType<Ctx["t"]["withIdentity"]>,
 ) {
-  const { invitationId } = await ctx.tMaker.mutation(
-    api.identity.memberships.inviteMember,
-    { organizationId, email, role },
-  );
-  await accepter.mutation(api.identity.memberships.acceptInvitation, {
-    invitationId,
+  // Fixture membership: inbox tests exercise aggregation/read policy, not
+  // Better Auth invitation acceptance.
+  await ctx.t.run(async (c) => {
+    const profiles = await c.db.query("userProfile").collect();
+    const profile = profiles.find(
+      (p) => p.email.trim().toLowerCase() === email.trim().toLowerCase(),
+    );
+    if (!profile) throw new Error(`profile missing for ${email}`);
+    const existing = await c.db
+      .query("memberships")
+      .withIndex("by_org_user", (q) =>
+        q.eq("organizationId", organizationId).eq("userProfileId", profile._id),
+      )
+      .first();
+    if (existing) return;
+    await c.db.insert("memberships", {
+      organizationId,
+      userProfileId: profile._id,
+      role,
+      status: "active",
+    });
   });
 }
 
@@ -225,9 +242,10 @@ async function seedInboxRows(
       aggregateId: String(bookingId),
       eventType: "booking.created",
       payload: "{}",
-      consumedAt: 0,
+      consumedAt: now,
       attempts: 5,
       lastError: "boom",
+      deadLetteredAt: now,
     }),
   );
   await ctx.t.run(async (c) => {
@@ -360,6 +378,88 @@ describe("admin inbox (getStaffInbox)", () => {
     expect(inbox.filesAttention.countsCapped).toBe(false);
     expect(inbox.deliveryFailures.countsCapped).toBe(false);
     expect(typeof inbox.generatedAt).toBe("number");
+  });
+
+  test("dead-lettered domain events use deadLetteredAt and exclude successful/pending events", async () => {
+    const ctx = await setupUsers();
+    const org = await setupInboxOrg(ctx);
+    const now = Date.now();
+    const insertDomainEvent = async (args: {
+      eventType: string;
+      consumedAt: number;
+      attempts: number;
+      lastError?: string;
+      deadLetteredAt?: number;
+    }): Promise<Id<"domainEvents">> =>
+      await ctx.t.run(async (c) =>
+        c.db.insert("domainEvents", {
+          organizationId: org.organizationId,
+          aggregateType: "booking",
+          aggregateId: args.eventType,
+          eventType: args.eventType,
+          payload: "{}",
+          consumedAt: args.consumedAt,
+          attempts: args.attempts,
+          ...(args.lastError !== undefined
+            ? { lastError: args.lastError }
+            : {}),
+          ...(args.deadLetteredAt !== undefined
+            ? { deadLetteredAt: args.deadLetteredAt }
+            : {}),
+        }),
+      );
+
+    const legacyDeadId = await insertDomainEvent({
+      eventType: "legacy.dead",
+      consumedAt: now,
+      attempts: 5,
+      lastError: "old dead letter",
+    });
+    const deadId = await insertDomainEvent({
+      eventType: "real.dead",
+      consumedAt: now,
+      attempts: 5,
+      lastError: "real dead letter",
+      deadLetteredAt: now,
+    });
+    // Successful events (even one that succeeded on its fifth attempt) must
+    // never be reported as delivery failures.
+    await insertDomainEvent({
+      eventType: "booking.ok",
+      consumedAt: now,
+      attempts: 1,
+    });
+    await insertDomainEvent({
+      eventType: "booking.okAfterRetries",
+      consumedAt: now,
+      attempts: 5,
+    });
+    // Still-retrying events are not dead letters yet.
+    await insertDomainEvent({
+      eventType: "booking.retrying",
+      consumedAt: 0,
+      attempts: 4,
+      lastError: "retry later",
+    });
+
+    const inbox = await org.dana.t.query(api.admin.inbox.getStaffInbox, {
+      organizationId: org.organizationId,
+    });
+
+    expect(inbox.deliveryFailures.domainEvents.count).toBe(2);
+    const recentIds = inbox.deliveryFailures.domainEvents.recent.map(
+      (row) => row.eventId,
+    );
+    expect(recentIds).toContain(deadId);
+    expect(recentIds).toContain(legacyDeadId);
+    const recentTypes = inbox.deliveryFailures.domainEvents.recent.map(
+      (row) => row.eventType,
+    );
+    expect(recentTypes).not.toContain("booking.ok");
+    expect(recentTypes).not.toContain("booking.okAfterRetries");
+    expect(recentTypes).not.toContain("booking.retrying");
+    // Newest-first: real dead letter was inserted after the legacy one.
+    expect(inbox.deliveryFailures.domainEvents.recent[0]?.eventId).toBe(deadId);
   });
 
   test("member and unauthenticated callers are denied", async () => {
@@ -614,6 +714,200 @@ describe("admin inbox (getStaffInbox)", () => {
       "eve-untagged-flagged.png",
     );
     expect(inbox.filesAttention.pendingCount).toBe(1);
+  });
+
+  test("untagged uploads follow the uploader's default active org (oldest active membership in active org)", async () => {
+    const ctx = await setupUsers();
+    const org = await setupInboxOrg(ctx);
+    const otherOrgId = await createOrg(ctx, "Default Org Other");
+
+    const insertMembership = async (
+      organizationId: Id<"organizations">,
+      userProfileId: Id<"userProfile">,
+      status: "active" | "suspended" = "active",
+    ) =>
+      await ctx.t.run(async (c) =>
+        c.db.insert("memberships", {
+          organizationId,
+          userProfileId,
+          role: "member",
+          status,
+        }),
+      );
+
+    const insertUntaggedFile = async (
+      uploadedBy: Id<"userProfile">,
+      name: string,
+      moderationStatus: "flagged" | "pending",
+    ): Promise<Id<"fileRecords">> =>
+      await ctx.t.run(async (c) => {
+        const storageId = await c.storage.store(
+          new Blob([name], { type: "image/png" }),
+        );
+        return await c.db.insert("fileRecords", {
+          storageId,
+          originalName: name,
+          mimeType: "image/png",
+          status: moderationStatus === "flagged" ? "flagged" : "pending",
+          moderationStatus,
+          uploadedBy,
+        });
+      });
+
+    // Default active org is the OLDEST active membership in an active org:
+    // otherOrgId (older) wins over the staff org even though both active.
+    const multi = await createExtraUser(
+      ctx,
+      "inbox-multi-org",
+      "Mia Multi Org",
+      "delivered+miainbox@resend.dev",
+    );
+    await insertMembership(otherOrgId, multi.id);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await insertMembership(org.organizationId, multi.id);
+    await insertUntaggedFile(multi.id, "multi-flagged.png", "flagged");
+    await insertUntaggedFile(multi.id, "multi-pending.png", "pending");
+
+    // Older membership in an archived org is skipped in favor of the next
+    // active org membership.
+    const archivedOrgId = await ctx.t.run(async (c) =>
+      c.db.insert("organizations", {
+        name: "Archived Default Org",
+        slug: "archived-default-org",
+        timeZone: "Asia/Manila",
+        currency: "PHP",
+        status: "archived",
+      }),
+    );
+    const archivedFirst = await createExtraUser(
+      ctx,
+      "inbox-archived-first",
+      "Ari Archived First",
+      "delivered+ariinbox@resend.dev",
+    );
+    await insertMembership(archivedOrgId, archivedFirst.id);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await insertMembership(org.organizationId, archivedFirst.id);
+    await insertUntaggedFile(
+      archivedFirst.id,
+      "archived-first-flagged.png",
+      "flagged",
+    );
+
+    // Suspended memberships are skipped when resolving the default org.
+    const suspendedFirst = await createExtraUser(
+      ctx,
+      "inbox-suspended-first",
+      "Sam Suspended First",
+      "delivered+saminbox@resend.dev",
+    );
+    await insertMembership(otherOrgId, suspendedFirst.id, "suspended");
+    await insertMembership(org.organizationId, suspendedFirst.id);
+    await insertUntaggedFile(
+      suspendedFirst.id,
+      "suspended-first-flagged.png",
+      "flagged",
+    );
+
+    const staffInbox = await org.dana.t.query(api.admin.inbox.getStaffInbox, {
+      organizationId: org.organizationId,
+    });
+    expect(staffInbox.filesAttention.flaggedCount).toBe(2);
+    const staffFlaggedNames = staffInbox.filesAttention.flagged.map(
+      (row) => row.originalName,
+    );
+    expect(staffFlaggedNames).toEqual(
+      expect.arrayContaining([
+        "archived-first-flagged.png",
+        "suspended-first-flagged.png",
+      ]),
+    );
+    expect(staffFlaggedNames).not.toContain("multi-flagged.png");
+    expect(staffInbox.filesAttention.pendingCount).toBe(0);
+
+    const otherOrgInbox = await ctx.tMaker.query(
+      api.admin.inbox.getStaffInbox,
+      { organizationId: otherOrgId },
+    );
+    const otherFlaggedNames = otherOrgInbox.filesAttention.flagged.map(
+      (row) => row.originalName,
+    );
+    expect(otherFlaggedNames).toContain("multi-flagged.png");
+    expect(otherFlaggedNames).not.toContain("archived-first-flagged.png");
+    expect(otherFlaggedNames).not.toContain("suspended-first-flagged.png");
+    expect(otherOrgInbox.filesAttention.pendingCount).toBe(1);
+  });
+
+  test("platform admins retain visibility of untagged uploads from active uploaders", async () => {
+    const ctx = await setupUsers();
+    const org = await setupInboxOrg(ctx);
+    const outsider = await createExtraUser(
+      ctx,
+      "inbox-pa-outsider",
+      "Owen Outsider",
+      "delivered+owenpa@resend.dev",
+    );
+    const suspended = await createExtraUser(
+      ctx,
+      "inbox-pa-suspended",
+      "Sue Suspended",
+      "delivered+suepa@resend.dev",
+    );
+    await ctx.t.run(async (c) => {
+      await c.db.patch("userProfile", suspended.id, {
+        accountStatus: "suspended",
+      });
+    });
+    const insertUntaggedFile = async (
+      uploadedBy: Id<"userProfile">,
+      name: string,
+      moderationStatus: "flagged" | "pending",
+    ): Promise<Id<"fileRecords">> =>
+      await ctx.t.run(async (c) => {
+        const storageId = await c.storage.store(
+          new Blob([name], { type: "image/png" }),
+        );
+        return await c.db.insert("fileRecords", {
+          storageId,
+          originalName: name,
+          mimeType: "image/png",
+          status: moderationStatus === "flagged" ? "flagged" : "pending",
+          moderationStatus,
+          uploadedBy,
+        });
+      });
+    await insertUntaggedFile(outsider.id, "outsider-pa-flagged.png", "flagged");
+    await insertUntaggedFile(outsider.id, "outsider-pa-pending.png", "pending");
+    await insertUntaggedFile(
+      suspended.id,
+      "suspended-pa-flagged.png",
+      "flagged",
+    );
+    // Platform admin needs a membership in the queried org for authz loading.
+    const aeraId = await profileIdBySubject(ctx.t, "2");
+    await ctx.t.run(async (c) =>
+      c.db.insert("memberships", {
+        organizationId: org.organizationId,
+        userProfileId: aeraId,
+        role: "member",
+        status: "active",
+      }),
+    );
+
+    const staffInbox = await org.dana.t.query(api.admin.inbox.getStaffInbox, {
+      organizationId: org.organizationId,
+    });
+    expect(staffInbox.filesAttention.flaggedCount).toBe(0);
+    expect(staffInbox.filesAttention.pendingCount).toBe(0);
+
+    const adminInbox = await ctx.tAera.query(api.admin.inbox.getStaffInbox, {
+      organizationId: org.organizationId,
+    });
+    expect(adminInbox.filesAttention.flaggedCount).toBe(1);
+    expect(adminInbox.filesAttention.flagged[0]?.originalName).toBe(
+      "outsider-pa-flagged.png",
+    );
+    expect(adminInbox.filesAttention.pendingCount).toBe(1);
   });
 
   test("todaySchedule lists today's bookings deduped, sorted, without cancelled/tomorrow rows", async () => {

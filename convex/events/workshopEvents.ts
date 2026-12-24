@@ -12,22 +12,38 @@ import { getSafeProfilePicUrl } from "../lib/profileHelpers";
 
 const MAX_OCCURRENCE_SCAN = 500;
 const MAX_BOOKINGS_PER_OCCURRENCE = 500;
+const MAX_REGISTRATIONS_PER_OCCURRENCE = 500;
 const MAX_RETURNED = 50;
+const MAX_DATE_MS = 8_640_000_000_000_000;
 const TERMINAL_BOOKING_STATUSES = new Set(["cancelled", "rejected"]);
+const TERMINAL_REGISTRATION_STATUSES = new Set(["cancelled", "noShow"]);
 
 type WorkshopAttendee = {
-  projectId: Id<"bookings">;
-  bookingId: Id<"bookings">;
+  projectId: Id<"bookings"> | null;
+  bookingId: Id<"bookings"> | null;
+  registrationId: Id<"registrations"> | null;
   userId: Id<"userProfile">;
   name: string;
   email: string | null;
-  status: Doc<"bookings">["status"];
+  status: Doc<"bookings">["status"] | Doc<"registrations">["status"];
   pfpUrl: string | null;
   createdAt: number;
   roomId: Id<"commsConversations"> | null;
   threadId: Id<"commsThreads"> | null;
   conversationId: Id<"commsConversations"> | null;
 };
+
+function isValidStoredOccurrenceWindow(
+  occurrence: Doc<"occurrences">,
+): boolean {
+  return (
+    Number.isSafeInteger(occurrence.startsAt) &&
+    Number.isSafeInteger(occurrence.endsAt) &&
+    Math.abs(occurrence.startsAt) <= MAX_DATE_MS &&
+    Math.abs(occurrence.endsAt) <= MAX_DATE_MS &&
+    occurrence.endsAt > occurrence.startsAt
+  );
+}
 
 type WorkshopEventView = {
   sessionId: Id<"occurrences">;
@@ -58,8 +74,14 @@ export const listWorkshopEvents = authzQuery({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
-    if (args.startTime !== undefined && !Number.isFinite(args.startTime)) {
-      throw new ConvexError("startTime must be a finite epoch-ms timestamp");
+    if (
+      args.startTime !== undefined &&
+      (!Number.isSafeInteger(args.startTime) ||
+        Math.abs(args.startTime) > MAX_DATE_MS)
+    ) {
+      throw new ConvexError(
+        "startTime must be a finite safe-integer epoch-ms timestamp within Date range",
+      );
     }
     const status = args.status ?? "upcoming";
     const isStaffTier = isModerationStaff(ctx.actor);
@@ -112,7 +134,9 @@ export const listWorkshopEvents = authzQuery({
       }
       const doc = await ctx.db.get("catalogResources", resourceId);
       const value =
-        doc && doc.organizationId === org._id
+        doc &&
+        doc.organizationId === org._id &&
+        (isStaffTier || isPubliclyVisibleModeration(doc.moderationStatus))
           ? { _id: doc._id, name: doc.name }
           : null;
       resourceCache.set(resourceId, value);
@@ -128,7 +152,9 @@ export const listWorkshopEvents = authzQuery({
       }
       const doc = await ctx.db.get("catalogMaterials", materialId);
       const value =
-        doc && doc.organizationId === org._id
+        doc &&
+        doc.organizationId === org._id &&
+        (isStaffTier || isPubliclyVisibleModeration(doc.moderationStatus))
           ? { _id: doc._id, name: doc.name }
           : null;
       materialCache.set(materialId, value);
@@ -183,6 +209,7 @@ export const listWorkshopEvents = authzQuery({
     const past: Array<WorkshopEventView> = [];
     for (const occurrence of occurrenceRows) {
       if (occurrence.status === "cancelled") continue;
+      if (!isValidStoredOccurrenceWindow(occurrence)) continue;
       if (args.serviceId && occurrence.eventTypeId !== args.serviceId) {
         continue;
       }
@@ -220,6 +247,34 @@ export const listWorkshopEvents = authzQuery({
       const activeBookings = visibleBookings.filter(
         (booking) => !TERMINAL_BOOKING_STATUSES.has(booking.status),
       );
+      const allRegistrations = await ctx.db
+        .query("registrations")
+        .withIndex("by_occurrence_status", (q) =>
+          q.eq("occurrenceId", occurrence._id),
+        )
+        .take(MAX_REGISTRATIONS_PER_OCCURRENCE);
+      const visibleRegistrations = allRegistrations.filter(
+        (registration) =>
+          registration.organizationId === org._id &&
+          (isStaffTier ||
+            registration.participantProfileId === ctx.actor.profile._id),
+      );
+      // A registration linked to an active booking is represented by that
+      // booking attendee row; only direct registrations add their own rows.
+      const directRegistrations = visibleRegistrations.filter(
+        (registration) =>
+          !visibleBookings.some(
+            (booking) =>
+              booking.participantProfileId ===
+                registration.participantProfileId &&
+              (!TERMINAL_BOOKING_STATUSES.has(booking.status) ||
+                registration.status === "cancelled"),
+          ),
+      );
+      const activeDirectRegistrations = directRegistrations.filter(
+        (registration) =>
+          !TERMINAL_REGISTRATION_STATUSES.has(registration.status),
+      );
       const breakdownMap = new Map<string, number>();
       for (const booking of visibleBookings) {
         breakdownMap.set(
@@ -227,13 +282,23 @@ export const listWorkshopEvents = authzQuery({
           (breakdownMap.get(booking.status) ?? 0) + 1,
         );
       }
+      for (const registration of directRegistrations) {
+        breakdownMap.set(
+          registration.status,
+          (breakdownMap.get(registration.status) ?? 0) + 1,
+        );
+      }
       const statusBreakdown: Record<string, number> = {};
       for (const key of [...breakdownMap.keys()].sort()) {
         statusBreakdown[key] = breakdownMap.get(key) as number;
       }
-      const cancelledCount = visibleBookings.filter((booking) =>
-        TERMINAL_BOOKING_STATUSES.has(booking.status),
-      ).length;
+      const cancelledCount =
+        visibleBookings.filter((booking) =>
+          TERMINAL_BOOKING_STATUSES.has(booking.status),
+        ).length +
+        directRegistrations.filter(
+          (registration) => registration.status === "cancelled",
+        ).length;
 
       const attendees: Array<WorkshopAttendee> = [];
       for (const booking of activeBookings) {
@@ -245,9 +310,22 @@ export const listWorkshopEvents = authzQuery({
         const showEmail =
           isStaffTier || booking.participantProfileId === ctx.actor.profile._id;
         const conversation = await conversationForBooking(booking._id);
+        const linkedRegistration =
+          visibleRegistrations.find(
+            (registration) =>
+              registration.participantProfileId ===
+                booking.participantProfileId &&
+              registration.status !== "cancelled",
+          ) ??
+          visibleRegistrations.find(
+            (registration) =>
+              registration.participantProfileId ===
+              booking.participantProfileId,
+          );
         attendees.push({
           projectId: booking._id,
           bookingId: booking._id,
+          registrationId: linkedRegistration?._id ?? null,
           userId: booking.participantProfileId,
           name: profile.name,
           email: showEmail ? profile.email : null,
@@ -259,9 +337,36 @@ export const listWorkshopEvents = authzQuery({
           conversationId: conversation.conversationId,
         });
       }
+      for (const registration of activeDirectRegistrations) {
+        const profile = await ctx.db.get(
+          "userProfile",
+          registration.participantProfileId,
+        );
+        if (!profile) continue;
+        const showEmail =
+          isStaffTier ||
+          registration.participantProfileId === ctx.actor.profile._id;
+        attendees.push({
+          projectId: null,
+          bookingId: null,
+          registrationId: registration._id,
+          userId: registration.participantProfileId,
+          name: profile.name,
+          email: showEmail ? profile.email : null,
+          status: registration.status,
+          pfpUrl: await profilePfp(profile),
+          createdAt: registration._creationTime,
+          roomId: null,
+          threadId: null,
+          conversationId: null,
+        });
+      }
       attendees.sort(
         (a, b) =>
-          a.createdAt - b.createdAt || a.bookingId.localeCompare(b.bookingId),
+          a.createdAt - b.createdAt ||
+          (a.bookingId ?? a.registrationId ?? "").localeCompare(
+            b.bookingId ?? b.registrationId ?? "",
+          ),
       );
 
       const resources: Array<{
@@ -281,10 +386,12 @@ export const listWorkshopEvents = authzQuery({
         if (resolved) availableMaterials.push(resolved);
       }
 
-      const dayStart = zonedDayBounds(
-        org.timeZone,
-        occurrence.startsAt,
-      ).startMs;
+      let dayStart: number;
+      try {
+        dayStart = zonedDayBounds(org.timeZone, occurrence.startsAt).startMs;
+      } catch {
+        continue;
+      }
       const view: WorkshopEventView = {
         sessionId: occurrence._id,
         serviceId: eventType._id,
@@ -295,7 +402,8 @@ export const listWorkshopEvents = authzQuery({
         endTime: occurrence.endsAt,
         maxSlots: occurrence.capacity,
         usedSlots: occurrence.registeredCount,
-        registrationCount: activeBookings.length,
+        registrationCount:
+          activeBookings.length + activeDirectRegistrations.length,
         cancelledCount,
         statusBreakdown,
         resources,

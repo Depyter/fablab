@@ -474,10 +474,10 @@ module phase2_protocol {
   // occurrences.registeredCount cache agrees with the seat-holding rows
   invariant registered_count_cache_matches = registeredCountCache == seatHoldingCount(regStatus)
 
-  // cancelled registrations hold no seat and sit in no queue
+  // cancelled registrations sit in no waitlist queue (SEAT_HOLDING already
+  // excludes cancelled, so only the queue absence is non-definitional)
   invariant cancelled_holds_no_seat = Participants.forall(p =>
-    regStatus.get(p) == "cancelled" implies
-      (not(isSeatHolding(regStatus.get(p))) and countInList(waitlistQueue, p) == 0))
+    regStatus.get(p) == "cancelled" implies countInList(waitlistQueue, p) == 0)
 
   // overlapping reservations never exceed the pool's total quantity
   invariant resource_within_total =

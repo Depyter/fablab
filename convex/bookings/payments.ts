@@ -3,12 +3,18 @@
 // paid through the lifecycle engine (actor "system").
 import { ConvexError, v } from "convex/values";
 import { assertCents } from "../../shared/money";
-import { assertPaymentAmountWithinRemaining } from "../../shared/paymentProvider";
+import {
+  assertPaymentAmountWithinRemaining,
+  providerExternalRef,
+} from "../../shared/paymentProvider";
 import { hasPlatformPrivilege } from "../../shared/policy";
 import { evaluateTransition } from "../../shared/workflowEngine";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
-import { claimGatewayFileIds } from "../filesGateway/claims";
+import {
+  claimGatewayFileIds,
+  releaseGatewayFileClaimsByStorageIds,
+} from "../filesGateway/claims";
 import { writeAudit } from "../lib/audit";
 import {
   authzMutation,
@@ -115,6 +121,8 @@ export interface RecordPaymentRecordInput {
   transitionActorProfileId: Id<"userProfile">;
   /** Exclude this open payment intent from reservations (its own settlement). */
   excludePaymentIntentId?: Id<"paymentIntents">;
+  /** Provenance for provider-settlement-created payments. */
+  paymentIntentId?: Id<"paymentIntents">;
 }
 
 async function claimProofFileStorageIds(
@@ -154,6 +162,61 @@ async function claimProofFileStorageIds(
     storageIds.push(storageId);
   }
   return storageIds;
+}
+
+const INTENT_PROVIDER_PREFIXES = ["manual", "stub"] as const;
+
+/**
+ * Direct payment recording must not consume a provider intent's reserved
+ * external reference. Prevents a participant (or any caller) from squatting
+ * `provider:intentId` before settlement tries to record it; settlement itself
+ * passes the matching paymentIntentId and is allowed through.
+ */
+async function assertReferenceNotReservedByIntent(
+  ctx: MutationCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    bookingId: Id<"bookings">;
+    reference: string;
+    allowedIntentId?: Id<"paymentIntents">;
+  },
+): Promise<void> {
+  const bookingIntents = await ctx.db
+    .query("paymentIntents")
+    .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
+    .take(201);
+  if (bookingIntents.length > 200) {
+    throw new ConvexError("Too many payment intents to validate reference");
+  }
+  for (const intent of bookingIntents) {
+    if (intent.organizationId !== args.organizationId) continue;
+    if (intent._id === args.allowedIntentId) continue;
+    if (
+      intent.externalRef === args.reference ||
+      providerExternalRef(intent.provider, intent._id) === args.reference
+    ) {
+      throw new ConvexError(
+        "Payment reference matches a reserved payment intent reference",
+      );
+    }
+  }
+  for (const prefix of INTENT_PROVIDER_PREFIXES) {
+    const head = `${prefix}:`;
+    if (!args.reference.startsWith(head)) continue;
+    const rawId = args.reference.slice(head.length);
+    const intentId = ctx.db.normalizeId("paymentIntents", rawId);
+    if (!intentId || intentId === args.allowedIntentId) continue;
+    const intent = await ctx.db.get("paymentIntents", intentId);
+    if (!intent || intent.organizationId !== args.organizationId) continue;
+    if (
+      intent.externalRef === args.reference ||
+      providerExternalRef(intent.provider, intent._id) === args.reference
+    ) {
+      throw new ConvexError(
+        "Payment reference matches a reserved payment intent reference",
+      );
+    }
+  }
 }
 
 async function updatePaymentMetadataRecord(
@@ -216,7 +279,7 @@ async function updatePaymentMetadataRecord(
     patch.proofNote = args.proofNote;
   }
   if (args.proofFileIds !== undefined) {
-    patch.proofFileIds = await claimProofFileStorageIds(ctx, {
+    const nextStorageIds = await claimProofFileStorageIds(ctx, {
       fileIds: args.proofFileIds,
       claimedById: String(payment._id),
       organizationId: args.organizationId,
@@ -227,6 +290,17 @@ async function updatePaymentMetadataRecord(
       ],
       actorIsPlatformAdmin: args.actorIsPlatformAdmin,
     });
+    patch.proofFileIds = nextStorageIds;
+    const removedStorageIds = payment.proofFileIds.filter(
+      (storageId) => !nextStorageIds.includes(storageId),
+    );
+    if (removedStorageIds.length > 0) {
+      await releaseGatewayFileClaimsByStorageIds(ctx, {
+        storageIds: removedStorageIds,
+        claimedByType: "payment",
+        claimedById: String(payment._id),
+      });
+    }
   }
   if (Object.keys(patch).length > 0) {
     await ctx.db.patch("payments", payment._id, patch);
@@ -251,6 +325,7 @@ export async function recordPaymentRecord(
   bookingStatus: string;
   paymentStatus: Doc<"payments">["status"];
   deduplicated: boolean;
+  paymentIntentId?: Id<"paymentIntents">;
 }> {
   const { booking } = input;
   assertCents(input.amountCents, "amountCents");
@@ -277,20 +352,36 @@ export async function recordPaymentRecord(
   );
   if (duplicate) {
     if (
-      duplicate.bookingId === booking._id &&
-      duplicate.amountCents === input.amountCents
+      duplicate.bookingId !== booking._id ||
+      duplicate.amountCents !== input.amountCents
     ) {
-      const totalPaidCents = await recomputeTotalPaid(ctx, booking);
-      const currentBooking = await ctx.db.get("bookings", booking._id);
-      return {
-        paymentId: duplicate._id,
-        totalPaidCents,
-        bookingStatus: currentBooking?.status ?? booking.status,
-        paymentStatus: duplicate.status,
-        deduplicated: true,
-      };
+      throw new ConvexError(`Duplicate payment reference: ${reference}`);
     }
-    throw new ConvexError(`Duplicate payment reference: ${reference}`);
+    if (duplicate.status !== input.status) {
+      throw new ConvexError(
+        `Duplicate payment reference: ${reference} (existing payment is ${duplicate.status})`,
+      );
+    }
+    if (
+      input.paymentIntentId !== undefined &&
+      duplicate.paymentIntentId !== input.paymentIntentId
+    ) {
+      throw new ConvexError(
+        `Payment reference ${reference} is already used by another payment`,
+      );
+    }
+    const totalPaidCents = await recomputeTotalPaid(ctx, booking);
+    const currentBooking = await ctx.db.get("bookings", booking._id);
+    return {
+      paymentId: duplicate._id,
+      totalPaidCents,
+      bookingStatus: currentBooking?.status ?? booking.status,
+      paymentStatus: duplicate.status,
+      deduplicated: true,
+      ...(duplicate.paymentIntentId !== undefined
+        ? { paymentIntentId: duplicate.paymentIntentId }
+        : {}),
+    };
   }
 
   await assertOccurrenceNotCancelled(ctx, booking);
@@ -301,6 +392,16 @@ export async function recordPaymentRecord(
     throw new ConvexError(
       `Booking in status ${booking.status} cannot receive payments`,
     );
+  }
+
+  // Untrusted participant submissions must not squat a reserved provider
+  // external reference (settlement passes its own paymentIntentId).
+  if (input.status === "unverified" && input.paymentIntentId === undefined) {
+    await assertReferenceNotReservedByIntent(ctx, {
+      organizationId: input.organizationId,
+      bookingId: booking._id,
+      reference,
+    });
   }
 
   // Remaining-balance caps (recorded + pending-unverified count toward the
@@ -345,6 +446,9 @@ export async function recordPaymentRecord(
   const paymentId = await ctx.db.insert("payments", {
     organizationId: input.organizationId,
     bookingId: booking._id,
+    ...(input.paymentIntentId !== undefined
+      ? { paymentIntentId: input.paymentIntentId }
+      : {}),
     kind: "payment",
     amountCents: input.amountCents,
     mode: input.mode,
@@ -413,10 +517,14 @@ export async function recordPaymentRecord(
     bookingStatus,
     paymentStatus: input.status,
     deduplicated: false,
+    ...(input.paymentIntentId !== undefined
+      ? { paymentIntentId: input.paymentIntentId }
+      : {}),
   };
 }
 
 export const recordPayment = authzMutation({
+  rateLimit: "recordPayment",
   args: {
     bookingId: v.id("bookings"),
     amountCents: v.number(),
@@ -489,6 +597,7 @@ export const recordPayment = authzMutation({
 
 /** Staff confirmation of a participant-submitted (unverified) payment. */
 export const confirmPayment = authzMutation({
+  rateLimit: "confirmPayment",
   args: { paymentId: v.id("payments") },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -501,9 +610,13 @@ export const confirmPayment = authzMutation({
       throw new ConvexError(`Payment is ${payment.status}, not unverified`);
     }
     const booking = await loadBooking(ctx, payment.bookingId, org._id);
-    if (booking.status === "claimed") {
+    if (
+      booking.status !== "pending" &&
+      booking.status !== "approved" &&
+      booking.status !== "completed"
+    ) {
       throw new ConvexError(
-        "Cannot confirm a payment for a claimed booking; revert the claim first",
+        `Cannot confirm a payment for a ${booking.status} booking`,
       );
     }
     await assertOccurrenceNotCancelled(ctx, booking);
@@ -557,6 +670,7 @@ function mapLegacyPaymentMode(
 }
 
 export const markBookingPaid = authzMutation({
+  rateLimit: "markBookingPaid",
   args: {
     bookingId: v.id("bookings"),
     receiptString: v.string(),
@@ -734,6 +848,7 @@ export const markBookingPaid = authzMutation({
 });
 
 export const amendPaymentMetadata = authzMutation({
+  rateLimit: "amendPaymentMetadata",
   args: {
     paymentId: v.id("payments"),
     reference: v.optional(v.string()),
@@ -787,7 +902,57 @@ export const amendPaymentMetadata = authzMutation({
   },
 });
 
+/**
+ * Staff void of a participant-submitted (unverified) payment. Allowed even
+ * after the booking/occurrence is cancelled (so stuck unverified rows can be
+ * cleared historically); never touches any payment provider.
+ */
+export const voidPayment = authzMutation({
+  rateLimit: "amendPaymentMetadata",
+  args: { paymentId: v.id("payments") },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "payment.record");
+    const payment = await ctx.db.get("payments", args.paymentId);
+    if (!payment || payment.organizationId !== org._id) {
+      throw new ConvexError("Payment not found in this organization");
+    }
+    const booking = await loadBooking(ctx, payment.bookingId, org._id);
+    if (payment.kind !== "payment") {
+      throw new ConvexError("Only payment rows can be voided");
+    }
+    if (payment.status === "void") {
+      return {
+        paymentId: payment._id,
+        status: "void" as const,
+        totalPaidCents: booking.totalPaidCents,
+      };
+    }
+    if (payment.status !== "unverified") {
+      throw new ConvexError(
+        `Cannot void a payment in status ${payment.status}; only unverified payments can be voided`,
+      );
+    }
+    await ctx.db.patch("payments", payment._id, { status: "void" });
+    const totalPaidCents = await recomputeTotalPaid(ctx, booking);
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: ctx.actor.profile._id,
+      action: "payment.voided",
+      targetType: "payment",
+      targetId: payment._id,
+      details: `ref=${payment.reference} booking=${booking._id} amount=${payment.amountCents}`,
+    });
+    return {
+      paymentId: payment._id,
+      status: "void" as const,
+      totalPaidCents,
+    };
+  },
+});
+
 export const refundPayment = authzMutation({
+  rateLimit: "refundPayment",
   args: {
     paymentId: v.id("payments"),
     amountCents: v.optional(v.number()),

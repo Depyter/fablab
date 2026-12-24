@@ -136,13 +136,29 @@ export function eventTypeModerationTexts(eventType: {
   requirements?: string[];
   tags?: string[];
   category?: string;
+  formFields?: Array<{
+    key?: string;
+    label: string;
+    type?: string;
+    required?: boolean;
+    options?: string[];
+  }>;
+  fileTypes?: string[];
 }): string[] {
+  const formFieldTexts = (eventType.formFields ?? []).flatMap((field) => [
+    field.label,
+    ...(field.options ?? []),
+  ]);
   return [
     eventType.name,
     eventType.description,
     ...chunkJoinedLines(eventType.requirements ?? []),
     (eventType.tags ?? []).join(" "),
     eventType.category ?? "",
+    ...(formFieldTexts.length > 0 ? chunkJoinedLines(formFieldTexts) : []),
+    ...(eventType.fileTypes?.length
+      ? chunkJoinedLines(eventType.fileTypes)
+      : []),
   ];
 }
 
@@ -334,6 +350,7 @@ async function supersedePendingAndFailedTasks(
   ctx: Pick<MutationCtx, "db">,
   targetType: ModerationTargetType,
   targetId: string,
+  exceptTaskId?: Id<"moderationTasks">,
 ): Promise<void> {
   const pending = await ctx.db
     .query("moderationTasks")
@@ -343,7 +360,7 @@ async function supersedePendingAndFailedTasks(
         .eq("targetId", targetId)
         .eq("status", "pending"),
     )
-    .take(1);
+    .take(MAX_SUPERSEDE_FAILED);
   const failed = await ctx.db
     .query("moderationTasks")
     .withIndex("by_target_status", (q) =>
@@ -354,6 +371,7 @@ async function supersedePendingAndFailedTasks(
     )
     .take(MAX_SUPERSEDE_FAILED);
   for (const task of [...pending, ...failed]) {
+    if (task._id === exceptTaskId) continue;
     await ctx.db.patch("moderationTasks", task._id, {
       status: "superseded",
       texts: [],
@@ -480,6 +498,7 @@ export const applyModerationTaskResult = internalMutation({
     flagged: v.boolean(),
     categories: v.string(),
     leaseUntil: v.number(),
+    bypassed: v.optional(v.boolean()),
   },
   handler: async (ctx, args): Promise<{ applied: boolean }> => {
     const task = await ctx.db.get("moderationTasks", args.taskId);
@@ -528,6 +547,14 @@ export const applyModerationTaskResult = internalMutation({
         targetType: task.targetType,
         targetId: task.targetId,
         details: `categories=${categories}`,
+      });
+    } else if (applied && args.bypassed) {
+      await writeAudit(ctx, {
+        organizationId: task.organizationId,
+        action: "moderation.bypassed",
+        targetType: task.targetType,
+        targetId: task.targetId,
+        details: "ALLOW_UNMODERATED_TEXT=true",
       });
     }
     return { applied };
@@ -623,6 +650,26 @@ export const processModerationTask = internalAction({
     }
     const task = claim.task;
     try {
+      if (textModerationBypassEnabled()) {
+        // Flag flipped on after enqueue: apply clean without touching the
+        // provider (no key or network call needed).
+        const applied = await ctx.runMutation(
+          internal.content.moderationQueue.applyModerationTaskResult,
+          {
+            taskId: args.taskId,
+            flagged: false,
+            categories: "",
+            leaseUntil: claim.leaseUntil,
+            bypassed: true,
+          },
+        );
+        return {
+          processed: true,
+          status: "clean",
+          flagged: false,
+          applied: applied.applied,
+        };
+      }
       const result = await moderateTextItems(task.texts);
       const applied = await ctx.runMutation(
         internal.content.moderationQueue.applyModerationTaskResult,
@@ -747,7 +794,81 @@ async function findLatestRetryableTask(
   return candidates[0] ?? null;
 }
 
+async function findActiveTaskLease(
+  ctx: Pick<MutationCtx, "db">,
+  targetType: ModerationTargetType,
+  targetId: string,
+  now: number,
+): Promise<Id<"moderationTasks"> | null> {
+  const pending = await ctx.db
+    .query("moderationTasks")
+    .withIndex("by_target_status", (q) =>
+      q
+        .eq("targetType", targetType)
+        .eq("targetId", targetId)
+        .eq("status", "pending"),
+    )
+    .take(MAX_SUPERSEDE_FAILED);
+  for (const task of pending) {
+    if (task.leaseUntil !== undefined && task.leaseUntil > now) {
+      return task._id;
+    }
+  }
+  return null;
+}
+
+async function clearTargetTaskReference(
+  ctx: Pick<MutationCtx, "db">,
+  targetType: ModerationTargetType,
+  targetId: string,
+  taskId: Id<"moderationTasks">,
+): Promise<void> {
+  switch (targetType) {
+    case "eventType": {
+      const id = ctx.db.normalizeId("eventTypes", targetId);
+      if (!id) return;
+      const doc = await ctx.db.get("eventTypes", id);
+      if (doc?.moderationTaskId === taskId) {
+        await ctx.db.patch("eventTypes", id, { moderationTaskId: undefined });
+      }
+      return;
+    }
+    case "catalogResource": {
+      const id = ctx.db.normalizeId("catalogResources", targetId);
+      if (!id) return;
+      const doc = await ctx.db.get("catalogResources", id);
+      if (doc?.moderationTaskId === taskId) {
+        await ctx.db.patch("catalogResources", id, {
+          moderationTaskId: undefined,
+        });
+      }
+      return;
+    }
+    case "catalogMaterial": {
+      const id = ctx.db.normalizeId("catalogMaterials", targetId);
+      if (!id) return;
+      const doc = await ctx.db.get("catalogMaterials", id);
+      if (doc?.moderationTaskId === taskId) {
+        await ctx.db.patch("catalogMaterials", id, {
+          moderationTaskId: undefined,
+        });
+      }
+      return;
+    }
+    case "booking": {
+      const id = ctx.db.normalizeId("bookings", targetId);
+      if (!id) return;
+      const doc = await ctx.db.get("bookings", id);
+      if (doc?.moderationTaskId === taskId) {
+        await ctx.db.patch("bookings", id, { moderationTaskId: undefined });
+      }
+      return;
+    }
+  }
+}
+
 export const retryTargetModeration = authzMutation({
+  rateLimit: "retryTargetModeration",
   args: {
     targetType: v.union(
       v.literal("eventType"),
@@ -757,7 +878,13 @@ export const retryTargetModeration = authzMutation({
     ),
     targetId: v.string(),
   },
-  handler: async (ctx, args): Promise<{ taskId: Id<"moderationTasks"> }> => {
+  handler: async (
+    ctx,
+    args,
+  ): Promise<{
+    taskId: Id<"moderationTasks"> | null;
+    bypassed?: true;
+  }> => {
     const org = requireOrganization(ctx.actor);
     if (!hasPlatformPrivilege(ctx.actor.profile.privileges, "platform.admin")) {
       requirePolicy(ctx.actor, "session.manage");
@@ -778,6 +905,29 @@ export const retryTargetModeration = authzMutation({
         "Only pending or failed moderation targets can be retried",
       );
     }
+    if (textModerationBypassEnabled()) {
+      await supersedePendingAndFailedTasks(ctx, args.targetType, args.targetId);
+      await patchTargetModeration(ctx, args.targetType, args.targetId, {
+        moderationStatus: "clean",
+        moderationCategory: undefined,
+        moderationTaskId: undefined,
+      });
+      await writeAudit(ctx, {
+        organizationId: org._id,
+        actorProfileId: ctx.actor.profile._id,
+        action: "moderation.retried",
+        targetType: args.targetType,
+        targetId: args.targetId,
+        details: "bypassed=ALLOW_UNMODERATED_TEXT",
+      });
+      return { taskId: null, bypassed: true };
+    }
+    const now = Date.now();
+    if (await findActiveTaskLease(ctx, args.targetType, args.targetId, now)) {
+      throw new ConvexError(
+        "Moderation task is currently leased for processing; wait for the lease to expire before retrying",
+      );
+    }
     const texts = await gatherTargetTexts(ctx, args.targetType, args.targetId);
     if (!texts) {
       throw new ConvexError("Moderation target not found in this organization");
@@ -790,9 +940,35 @@ export const retryTargetModeration = authzMutation({
       preferredTaskId: state.moderationTaskId,
     });
     if (!task) {
-      throw new ConvexError("No retryable moderation task found");
+      // Retention purge may have deleted the failed task while the target
+      // stayed failed. Enqueue a fresh task from current texts (superseding is
+      // handled inside enqueueTargetModeration).
+      const freshTaskId = await enqueueTargetModeration(ctx, {
+        organizationId: org._id,
+        targetType: args.targetType,
+        targetId: args.targetId,
+        texts,
+      });
+      if (!freshTaskId) {
+        throw new ConvexError("Unable to enqueue moderation task");
+      }
+      await writeAudit(ctx, {
+        organizationId: org._id,
+        actorProfileId: ctx.actor.profile._id,
+        action: "moderation.retried",
+        targetType: args.targetType,
+        targetId: args.targetId,
+      });
+      return { taskId: freshTaskId };
     }
-    const now = Date.now();
+    // Keep one active task per target: supersede any other pending/failed
+    // tasks before reviving the chosen one.
+    await supersedePendingAndFailedTasks(
+      ctx,
+      args.targetType,
+      args.targetId,
+      task._id,
+    );
     await ctx.db.patch("moderationTasks", task._id, {
       status: "pending",
       attempts: 0,
@@ -845,6 +1021,12 @@ export const purgeModerationTasks = internalMutation({
         .take(limit);
       for (const row of rows) {
         if (row._creationTime >= cutoff) continue;
+        await clearTargetTaskReference(
+          ctx,
+          row.targetType,
+          row.targetId,
+          row._id,
+        );
         await ctx.db.delete("moderationTasks", row._id);
         deleted++;
       }

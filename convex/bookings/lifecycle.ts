@@ -243,6 +243,11 @@ async function totalPaidCents(
   );
 }
 
+const MAX_STOCK_REFERENCE_MOVEMENTS = 2000;
+const MAX_LIFE_CYCLE_LINES = 1000;
+const MAX_LIFE_CYCLE_LINE_MATERIALS = 1000;
+const MAX_OCCURRENCE_PARTICIPANT_REGS = 100;
+
 export async function stockReference(
   ctx: Pick<MutationCtx, "db">,
   materialId: Id<"catalogMaterials">,
@@ -253,9 +258,44 @@ export async function stockReference(
   const prior = await ctx.db
     .query("stockMovements")
     .withIndex("by_material", (q) => q.eq("materialId", materialId))
-    .collect();
+    .take(MAX_STOCK_REFERENCE_MOVEMENTS + 1);
+  if (prior.length > MAX_STOCK_REFERENCE_MOVEMENTS) {
+    throw new ConvexError(
+      "Too many stock movements to allocate a booking stock reference",
+    );
+  }
   const count = prior.filter((m) => m.referenceId?.startsWith(base)).length;
   return `${base}:${count}`;
+}
+
+async function loadLifecycleLines(
+  ctx: Pick<MutationCtx, "db">,
+  bookingId: Id<"bookings">,
+): Promise<Array<Doc<"bookingLines">>> {
+  const lines = await ctx.db
+    .query("bookingLines")
+    .withIndex("by_booking", (q) => q.eq("bookingId", bookingId))
+    .take(MAX_LIFE_CYCLE_LINES + 1);
+  if (lines.length > MAX_LIFE_CYCLE_LINES) {
+    throw new ConvexError("Too many booking lines for lifecycle stock sync");
+  }
+  return lines;
+}
+
+async function loadLineMaterials(
+  ctx: Pick<MutationCtx, "db">,
+  lineId: Id<"bookingLines">,
+): Promise<Array<Doc<"bookingMaterials">>> {
+  const mats = await ctx.db
+    .query("bookingMaterials")
+    .withIndex("by_line", (q) => q.eq("bookingLineId", lineId))
+    .take(MAX_LIFE_CYCLE_LINE_MATERIALS + 1);
+  if (mats.length > MAX_LIFE_CYCLE_LINE_MATERIALS) {
+    throw new ConvexError(
+      "Too many booking line materials for lifecycle stock sync",
+    );
+  }
+  return mats;
 }
 
 async function allocateStock(
@@ -263,15 +303,9 @@ async function allocateStock(
   booking: Doc<"bookings">,
   actorProfileId: Id<"userProfile">,
 ): Promise<void> {
-  const lines = await ctx.db
-    .query("bookingLines")
-    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-    .collect();
+  const lines = await loadLifecycleLines(ctx, booking._id);
   for (const line of lines) {
-    const mats = await ctx.db
-      .query("bookingMaterials")
-      .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
-      .collect();
+    const mats = await loadLineMaterials(ctx, line._id);
     for (const bm of mats) {
       if (bm.quantityMilli <= 0) continue;
       const material = await ctx.db.get("catalogMaterials", bm.materialId);
@@ -295,15 +329,9 @@ async function releaseStock(
   booking: Doc<"bookings">,
   actorProfileId: Id<"userProfile">,
 ): Promise<void> {
-  const lines = await ctx.db
-    .query("bookingLines")
-    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-    .collect();
+  const lines = await loadLifecycleLines(ctx, booking._id);
   for (const line of lines) {
-    const mats = await ctx.db
-      .query("bookingMaterials")
-      .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
-      .collect();
+    const mats = await loadLineMaterials(ctx, line._id);
     for (const bm of mats) {
       if (bm.quantityMilli <= 0) continue;
       const material = await ctx.db.get("catalogMaterials", bm.materialId);
@@ -336,7 +364,12 @@ async function syncOccurrenceSeat(
         .eq("occurrenceId", booking.occurrenceId as Id<"occurrences">)
         .eq("participantProfileId", booking.participantProfileId),
     )
-    .collect();
+    .take(MAX_OCCURRENCE_PARTICIPANT_REGS + 1);
+  if (regs.length > MAX_OCCURRENCE_PARTICIPANT_REGS) {
+    throw new ConvexError(
+      "Too many linked registrations for this occurrence participant",
+    );
+  }
   const active = regs.find((r) => r.status !== "cancelled");
   if (mode === "release") {
     if (
@@ -356,6 +389,11 @@ async function syncOccurrenceSeat(
   const occurrence = await ctx.db.get("occurrences", booking.occurrenceId);
   if (!occurrence || occurrence.organizationId !== booking.organizationId) {
     throw new ConvexError("Linked occurrence not found");
+  }
+  // Historical completed occurrences no longer have a seat pool to reserve;
+  // skip seat creation/approval instead of blocking booking workflows.
+  if (occurrence.status === "completed") {
+    return null;
   }
   if (occurrence.status !== "scheduled" || occurrence.startsAt <= Date.now()) {
     throw new ConvexError(
@@ -513,27 +551,43 @@ export async function transitionBooking(
       to === "completed" ||
       to === "claimed")
   ) {
-    const regs = await ctx.db
-      .query("registrations")
-      .withIndex("by_occurrence_participant", (q) =>
-        q
-          .eq("occurrenceId", booking.occurrenceId as Id<"occurrences">)
-          .eq("participantProfileId", booking.participantProfileId),
-      )
-      .collect();
-    const seat = regs.find((r) => r.status !== "cancelled");
-    const seatHeld =
-      seat &&
-      (seat.status === "registered" ||
-        seat.status === "confirmed" ||
-        seat.status === "checkedIn" ||
-        seat.status === "attended");
-    if (!seatHeld) {
-      throw new ConvexError(
-        "Booking does not hold a seat for its occurrence (waitlisted or no registration)",
-      );
+    const occurrence = await ctx.db.get("occurrences", booking.occurrenceId);
+    if (
+      occurrence &&
+      occurrence.organizationId === booking.organizationId &&
+      occurrence.status === "completed"
+    ) {
+      // Completed occurrences are historical: noShow/waitlisted/absent
+      // registrations must not deadlock terminal or payment transitions.
+      registrationStatus = null;
+    } else {
+      const regs = await ctx.db
+        .query("registrations")
+        .withIndex("by_occurrence_participant", (q) =>
+          q
+            .eq("occurrenceId", booking.occurrenceId as Id<"occurrences">)
+            .eq("participantProfileId", booking.participantProfileId),
+        )
+        .take(MAX_OCCURRENCE_PARTICIPANT_REGS + 1);
+      if (regs.length > MAX_OCCURRENCE_PARTICIPANT_REGS) {
+        throw new ConvexError(
+          "Too many linked registrations for this occurrence participant",
+        );
+      }
+      const seat = regs.find((r) => r.status !== "cancelled");
+      const seatHeld =
+        seat &&
+        (seat.status === "registered" ||
+          seat.status === "confirmed" ||
+          seat.status === "checkedIn" ||
+          seat.status === "attended");
+      if (!seatHeld) {
+        throw new ConvexError(
+          "Booking does not hold a seat for its occurrence (waitlisted or no registration)",
+        );
+      }
+      registrationStatus = seat.status;
     }
-    registrationStatus = seat.status;
   }
   // Entering completed consumes any allocated stock permanently: clear the
   // flag without a restore movement so later rewind+cancel cannot resurrect it.

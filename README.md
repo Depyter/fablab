@@ -163,7 +163,9 @@ cp .env.example .env.local
 # Frontend: VITE_CONVEX_URL, VITE_CONVEX_SITE_URL, VITE_ENV, PostHog vars
 # Convex deployment env: CURRENT_SITE_URL, BETTER_AUTH_SECRET,
 #   VITE_ENV, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, OPENAI_API_KEY,
-#   RESEND_API_KEY / RESEND_WEBHOOK_SECRET (optional RESEND_TEST_MODE / ALLOW_UNMODERATED_FILES / ALLOW_UNMODERATED_TEXT)
+#   RESEND_API_KEY / RESEND_WEBHOOK_SECRET (optional RESEND_TEST_MODE / ALLOW_UNMODERATED_FILES / ALLOW_UNMODERATED_TEXT),
+#   PLATFORM_ADMIN_EMAILS (explicit platform-admin bootstrap allowlist; fail closed when unset),
+#   ENABLE_DUMMY_SEEDER (dev-only seeder gate; must be "true" with VITE_ENV=development on non-prod)
 
 # 3. Start Convex + Vite dev server
 bun run dev:convex   # convex dev --start 'vite dev' → http://localhost:3000
@@ -173,7 +175,8 @@ bun run dev:convex   # convex dev --start 'vite dev' → http://localhost:3000
 
 ### Environment notes
 
-- **Auth**: `VITE_ENV=preview|development` enables email+password auth; production uses Google OAuth. Register the production callback URL `https://fablab.harleyvan.com/api/auth/callback/google`.
+- **Auth**: `VITE_ENV=preview|development` enables email+password auth; production uses Google OAuth. Register the production callback URL `https://fablab.harleyvan.com/api/auth/callback/google`. Platform-admin bootstrap is the explicit comma-separated `PLATFORM_ADMIN_EMAILS` allowlist (trimmed/lowercased; unset/empty fails closed — no first-user auto-promotion; Better Auth admin plugin is not registered and Better Auth roles never grant app privileges).
+- **Dev dummy data**: `admin.dummyData` seed/clear mutations are dev-only and require `ENABLE_DUMMY_SEEDER=true` plus `VITE_ENV=development`, a non-prod deployment, and an owner or platform-admin caller; never set it in production.
 - **Files moderation**: with no `OPENAI_API_KEY`, files are marked moderation-`skipped` and stay **ineligible** (fail closed). `ALLOW_UNMODERATED_FILES=true` is the explicit deployment bypass for intentionally unmoderated local/dev setups.
 - **Text moderation**: catalog/booking free text is queued for server-side OpenAI moderation; with no key (or provider failures) it fails closed unless `ALLOW_UNMODERATED_TEXT=true` is set for local/dev. Public and non-staff views hide pending/flagged/failed content.
 - **Email**: notifications are delivered via `@convex-dev/resend` from the notification queue; `RESEND_TEST_MODE=true` uses the Resend component's test mode. Configure `RESEND_WEBHOOK_SECRET` and point a Resend webhook at `<deployment>.convex.site/resend-webhook` for delivery/bounce/complaint events.
@@ -228,7 +231,7 @@ Deployment configuration lives in `cloudflare.config.ts` (Workers `fablab` produ
 - `CONVEX_SELF_HOSTED_ADMIN_KEY`, `CONVEX_SELF_HOSTED_URL`
 - `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`
 
-Configure the same `BETTER_AUTH_SECRET` across production and preview/staging Convex deployments, plus `CURRENT_SITE_URL`, `VITE_ENV`, Google OAuth credentials, `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET` (with the Resend dashboard webhook URL), and `OPENAI_API_KEY` per environment. Do not set `ALLOW_UNMODERATED_FILES` or `ALLOW_UNMODERATED_TEXT` in production.
+Configure the same `BETTER_AUTH_SECRET` across production and preview/staging Convex deployments, plus `CURRENT_SITE_URL`, `VITE_ENV`, Google OAuth credentials, `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET` (with the Resend dashboard webhook URL), `OPENAI_API_KEY`, and `PLATFORM_ADMIN_EMAILS` per environment. Do not set `ALLOW_UNMODERATED_FILES`, `ALLOW_UNMODERATED_TEXT`, or `ENABLE_DUMMY_SEEDER` in production.
 
 ---
 

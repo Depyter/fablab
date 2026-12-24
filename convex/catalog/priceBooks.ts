@@ -1,7 +1,8 @@
 // Phase 2 catalog: price books stored as rows, quoted through the
 // generic kernel pricing engine (shared/pricingEngine.ts).
 import { ConvexError, v } from "convex/values";
-import { isCents } from "../../shared/money";
+import { isCents, type TimeUnit } from "../../shared/money";
+import { hasPlatformPrivilege, isStaffTierRole } from "../../shared/policy";
 import {
   type Coupon,
   type PriceBook as KernelPriceBook,
@@ -9,6 +10,7 @@ import {
   quotePriceBook,
 } from "../../shared/pricingEngine";
 import type { Doc, Id } from "../_generated/dataModel";
+import type { QueryCtx } from "../_generated/server";
 import { writeAudit } from "../lib/audit";
 import {
   authzMutation,
@@ -16,6 +18,10 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../lib/authz";
+
+const MAX_PRICE_ITEMS_PER_BOOK = 500;
+const MAX_PRICE_BOOKS_LIST = 500;
+const MAX_EVENT_TYPES_PRICE_BOOK_SCAN = 500;
 
 async function loadBook(
   ctx: {
@@ -34,6 +40,22 @@ async function loadBook(
     throw new ConvexError("Price book not found in this organization");
   }
   return book;
+}
+
+async function loadBookRows(
+  ctx: { db: QueryCtx["db"] },
+  priceBookId: Id<"priceBooks">,
+): Promise<Doc<"priceItems">[]> {
+  const rows = await ctx.db
+    .query("priceItems")
+    .withIndex("by_book", (q) => q.eq("priceBookId", priceBookId))
+    .take(MAX_PRICE_ITEMS_PER_BOOK + 1);
+  if (rows.length > MAX_PRICE_ITEMS_PER_BOOK) {
+    throw new ConvexError(
+      `Price book exceeds the maximum of ${MAX_PRICE_ITEMS_PER_BOOK} price items`,
+    );
+  }
+  return rows;
 }
 
 type PriceItemInput = {
@@ -145,6 +167,7 @@ function validatePriceItemBatch(
 }
 
 export const createPriceBook = authzMutation({
+  rateLimit: "catalogTextWrite",
   args: { name: v.string(), currency: v.string() },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -178,6 +201,7 @@ export const createPriceBook = authzMutation({
  * "new service" flow instead of createPriceBook + addPriceItem calls.
  */
 export const createPriceBookWithItem = authzMutation({
+  rateLimit: "catalogTextWrite",
   args: {
     name: v.string(),
     currency: v.string(),
@@ -239,6 +263,27 @@ export const archivePriceBook = authzMutation({
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "catalog.manage");
     const book = await loadBook(ctx, args.priceBookId, org._id);
+    // Any active or archived event type in the organization still referencing
+    // the book blocks archival; scans are bounded per status with fail-closed
+    // overflow rather than silently missing references.
+    for (const status of ["active", "archived"] as const) {
+      const rows = await ctx.db
+        .query("eventTypes")
+        .withIndex("by_org_status", (q) =>
+          q.eq("organizationId", org._id).eq("status", status),
+        )
+        .take(MAX_EVENT_TYPES_PRICE_BOOK_SCAN + 1);
+      if (rows.length > MAX_EVENT_TYPES_PRICE_BOOK_SCAN) {
+        throw new ConvexError(
+          `Too many event types to verify price book references (max ${MAX_EVENT_TYPES_PRICE_BOOK_SCAN})`,
+        );
+      }
+      if (rows.some((eventType) => eventType.priceBookId === book._id)) {
+        throw new ConvexError(
+          "Price book is referenced by an event type; reassign those event types first.",
+        );
+      }
+    }
     await ctx.db.patch("priceBooks", book._id, { status: "archived" });
     await writeAudit(ctx, {
       organizationId: org._id,
@@ -251,6 +296,7 @@ export const archivePriceBook = authzMutation({
 });
 
 export const addPriceItem = authzMutation({
+  rateLimit: "catalogTextWrite",
   args: {
     priceBookId: v.id("priceBooks"),
     itemId: v.string(),
@@ -270,10 +316,7 @@ export const addPriceItem = authzMutation({
     if (book.status !== "active")
       throw new ConvexError("Price book is archived");
     const variantName = validatePriceItemFields(args);
-    const existing = await ctx.db
-      .query("priceItems")
-      .withIndex("by_book", (q) => q.eq("priceBookId", book._id))
-      .collect();
+    const existing = await loadBookRows(ctx, book._id);
     if (
       existing.some(
         (r) =>
@@ -327,6 +370,7 @@ export const addPriceItem = authzMutation({
 });
 
 export const updatePriceItem = authzMutation({
+  rateLimit: "catalogTextWrite",
   args: {
     priceItemId: v.id("priceItems"),
     variantName: v.optional(v.string()),
@@ -375,10 +419,7 @@ export const updatePriceItem = authzMutation({
     const nextUnitName =
       args.unitName !== undefined ? args.unitName : item.unitName;
 
-    const rows = await ctx.db
-      .query("priceItems")
-      .withIndex("by_book", (q) => q.eq("priceBookId", book._id))
-      .collect();
+    const rows = await loadBookRows(ctx, book._id);
     if (item.variantName === undefined && nextVariantName !== undefined) {
       throw new ConvexError("Cannot convert the base price row into a variant");
     }
@@ -493,10 +534,7 @@ export const deletePriceItem = authzMutation({
       throw new ConvexError("Price book is archived");
     }
     if (item.variantName === undefined) {
-      const rows = await ctx.db
-        .query("priceItems")
-        .withIndex("by_book", (q) => q.eq("priceBookId", book._id))
-        .collect();
+      const rows = await loadBookRows(ctx, book._id);
       const otherRows = rows.filter(
         (r) => r._id !== item._id && r.itemId === item.itemId,
       );
@@ -526,59 +564,196 @@ export const listPriceBooks = authzQuery({
     const books = await ctx.db
       .query("priceBooks")
       .withIndex("by_org_status", (q) => q.eq("organizationId", org._id))
-      .collect();
+      .take(MAX_PRICE_BOOKS_LIST);
     const out = [];
     for (const book of books) {
-      const items = await ctx.db
-        .query("priceItems")
-        .withIndex("by_book", (q) => q.eq("priceBookId", book._id))
-        .collect();
-      out.push({ ...book, items });
+      const items = await loadBookRows(ctx, book._id);
+      // Project explicit book fields instead of spreading the raw document so
+      // future internal fields cannot leak to org readers.
+      out.push({
+        _id: book._id,
+        _creationTime: book._creationTime,
+        organizationId: book.organizationId,
+        name: book.name,
+        currency: book.currency,
+        version: book.version,
+        status: book.status,
+        items,
+      });
     }
     return out;
   },
 });
 
+function assertStoredCents(value: number | undefined, label: string): number {
+  if (value === undefined || !isCents(value)) {
+    throw new ConvexError(`${label} must be a non-negative safe integer`);
+  }
+  return value;
+}
+
+function assertStoredKind(value: string, label: string): "flat" | "time" {
+  if (value !== "flat" && value !== "time") {
+    throw new ConvexError(`${label} has unknown kind: ${String(value)}`);
+  }
+  return value;
+}
+
+function assertStoredUnit(value: string | undefined, label: string): TimeUnit {
+  if (value !== "minute" && value !== "hour" && value !== "day") {
+    throw new ConvexError(
+      `${label} unitName must be one of minute, hour, or day`,
+    );
+  }
+  return value;
+}
+
+function assertNoTimeFields(
+  row: Pick<Doc<"priceItems">, "setupFeeCents" | "timeRateCents" | "unitName">,
+  label: string,
+): void {
+  if (
+    row.setupFeeCents !== undefined ||
+    row.timeRateCents !== undefined ||
+    row.unitName !== undefined
+  ) {
+    throw new ConvexError(`${label} flat item has time-only fields`);
+  }
+}
+
+/**
+ * Convert stored price book rows into the kernel price book shape.
+ * Deterministic base item rule (shared with booking pricing): the primary
+ * base row is the variantName === undefined row with the earliest
+ * `_creationTime` (tie-break by `_id`). Required stored fields are validated
+ * strictly instead of defaulting missing values to 0 or "hour"; variant rows
+ * carry their own unitName so per-variant time units quote correctly.
+ */
 export function toKernelBook(
   book: Doc<"priceBooks">,
   rows: Doc<"priceItems">[],
 ): KernelPriceBook {
+  if (!/^[A-Z]{3}$/.test(book.currency)) {
+    throw new ConvexError(
+      "Price book currency must be a 3-letter uppercase code",
+    );
+  }
   const grouped = new Map<string, Doc<"priceItems">[]>();
   for (const r of rows) {
-    const arr = grouped.get(r.itemId) ?? [];
+    const itemId = typeof r.itemId === "string" ? r.itemId : "";
+    if (!itemId.trim()) {
+      throw new ConvexError("Price item has an empty itemId");
+    }
+    const arr = grouped.get(itemId) ?? [];
     arr.push(r);
-    grouped.set(r.itemId, arr);
+    grouped.set(itemId, arr);
   }
   const items: KernelPriceItem[] = [];
   for (const [itemId, group] of grouped) {
-    const base = group.find((r) => !r.variantName);
-    if (!base) throw new ConvexError(`Price item ${itemId} has no base row`);
-    if (base.kind === "flat") {
+    const baseRows = group.filter((r) => !r.variantName);
+    if (baseRows.length === 0) {
+      throw new ConvexError(`Price item ${itemId} has no base row`);
+    }
+    if (baseRows.length > 1) {
+      throw new ConvexError(`Price item ${itemId} has multiple base rows`);
+    }
+    const base = baseRows[0] as Doc<"priceItems">;
+    const baseKind = assertStoredKind(base.kind, `Price item ${itemId}`);
+    const variantRows = group.filter((r) => !!r.variantName);
+    if (variantRows.length !== group.length - baseRows.length) {
+      throw new ConvexError(`Price item ${itemId} has invalid variant rows`);
+    }
+    const seenVariants = new Set<string>();
+    for (const row of variantRows) {
+      if (
+        typeof row.variantName !== "string" ||
+        row.variantName === "Default"
+      ) {
+        throw new ConvexError(
+          `Price item ${itemId} has an invalid variant name`,
+        );
+      }
+      if (seenVariants.has(row.variantName)) {
+        throw new ConvexError(
+          `Price item ${itemId} has duplicate variant ${row.variantName}`,
+        );
+      }
+      seenVariants.add(row.variantName);
+      const rowKind = assertStoredKind(
+        row.kind,
+        `Price item ${itemId} variant ${row.variantName}`,
+      );
+      if (rowKind !== baseKind) {
+        throw new ConvexError(
+          `Price item ${itemId} variant ${row.variantName} kind does not match base kind`,
+        );
+      }
+    }
+    const baseLabel = `Price item ${itemId} base row`;
+    if (baseKind === "flat") {
+      assertNoTimeFields(base, baseLabel);
+      const amountCents = assertStoredCents(
+        base.amountCents,
+        `${baseLabel} amountCents`,
+      );
+      const variants = variantRows.map((row) => {
+        const label = `Price item ${itemId} variant ${row.variantName}`;
+        assertNoTimeFields(row, label);
+        if (row.amountCents === undefined) {
+          throw new ConvexError(`${label} amountCents is required`);
+        }
+        return {
+          name: row.variantName as string,
+          amountCents: assertStoredCents(
+            row.amountCents,
+            `${label} amountCents`,
+          ),
+        };
+      });
       items.push({
         id: itemId,
         kind: "flat",
-        amountCents: base.amountCents ?? 0,
-        variants: group
-          .filter((r) => r.variantName)
-          .map((r) => ({
-            name: r.variantName as string,
-            amountCents: r.amountCents ?? 0,
-          })),
+        amountCents,
+        ...(variants.length > 0 ? { variants } : {}),
       });
     } else {
+      if (base.amountCents !== undefined) {
+        throw new ConvexError(`${baseLabel} time item has amountCents`);
+      }
+      const setupFeeCents = assertStoredCents(
+        base.setupFeeCents,
+        `${baseLabel} setupFeeCents`,
+      );
+      const timeRateCents = assertStoredCents(
+        base.timeRateCents,
+        `${baseLabel} timeRateCents`,
+      );
+      const unitName = assertStoredUnit(base.unitName, baseLabel);
+      const variants = variantRows.map((row) => {
+        const label = `Price item ${itemId} variant ${row.variantName}`;
+        if (row.amountCents !== undefined) {
+          throw new ConvexError(`${label} time item has amountCents`);
+        }
+        return {
+          name: row.variantName as string,
+          setupFeeCents: assertStoredCents(
+            row.setupFeeCents,
+            `${label} setupFeeCents`,
+          ),
+          timeRateCents: assertStoredCents(
+            row.timeRateCents,
+            `${label} timeRateCents`,
+          ),
+          unitName: assertStoredUnit(row.unitName, label),
+        };
+      });
       items.push({
         id: itemId,
         kind: "time",
-        setupFeeCents: base.setupFeeCents ?? 0,
-        timeRateCents: base.timeRateCents ?? 0,
-        unitName: base.unitName ?? "hour",
-        variants: group
-          .filter((r) => r.variantName)
-          .map((r) => ({
-            name: r.variantName as string,
-            setupFeeCents: r.setupFeeCents ?? 0,
-            timeRateCents: r.timeRateCents ?? 0,
-          })),
+        setupFeeCents,
+        timeRateCents,
+        unitName,
+        ...(variants.length > 0 ? { variants } : {}),
       });
     }
   }
@@ -634,14 +809,10 @@ export const quote = authzQuery({
     const book = await loadBook(ctx, args.priceBookId, org._id);
     if (book.status !== "active")
       throw new ConvexError("Price book is archived");
-    const rows = await ctx.db
-      .query("priceItems")
-      .withIndex("by_book", (q) => q.eq("priceBookId", book._id))
-      .collect();
+    const rows = await loadBookRows(ctx, book._id);
     const isStaffTier =
-      ctx.actor.orgRole === "owner" ||
-      ctx.actor.orgRole === "admin" ||
-      ctx.actor.orgRole === "staff";
+      hasPlatformPrivilege(ctx.actor.profile.privileges, "platform.admin") ||
+      (ctx.actor.orgRole !== null && isStaffTierRole(ctx.actor.orgRole));
     const hasCommercialTerms =
       args.discountBp !== undefined ||
       args.depositBp !== undefined ||

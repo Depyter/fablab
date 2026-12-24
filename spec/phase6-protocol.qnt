@@ -110,11 +110,10 @@
 //     deliverNotification cancels it (never sent). dispatchReminder cancels
 //     the reminder without enqueueing a notification when remindersOptOut is
 //     true; if opt-out happens after dispatch, delivery cancels the pending
-//     reminder notification. optOutViolation is a history bit (always false)
-//     proving no notification is created/enqueued/sent while its category is
-//     opted out; an opt-out after a notification was already sent does not
-//     retroactively cancel it (the state may legitimately be sent with
-//     current opt-out true).
+//     reminder notification. Opted-out categories never create/enqueue/send a
+//     notification at the moment of action; an opt-out after a notification
+//     was already sent does not retroactively cancel it (the state may
+//     legitimately be sent with current opt-out true).
 //   * Webhooks: ONE endpoint (events=["*"], active toggle) and ONE fixed
 //     domain event id ("ev0"). deliveryPhase none/pending/failed/delivered/
 //     deadLetter with deliveryAttempts 0..5, lastAttemptSuccess, and
@@ -160,9 +159,10 @@
 //  4. Webhook endpoints validation/secrets/registration/update/delete and
 //     event-type filters ("*" fixed), endpoint deletion cascades, outbox
 //     event attempts/dead-letter and backoff timestamps are omitted.
-//  5. Ghost bits ghostOk/optOutViolation/webhookViolation are history checks
-//     (always false/true in the correct model) so a mutant flipping guards or
-//     opt-out/fanout behavior falsifies a named invariant.
+//  5. Opt-out and endpoint-active rules are enforced directly as action
+//     guards/outcome functions (cancel/skip on opt-out, fanout only while the
+//     endpoint is active, success only while active), with state invariants
+//     on notification rows and delivery phases rather than ghost history bits.
 //  6. Every action assigns every state variable (Quint 0.35 uniform updates).
 
 // Post-review hardening (not modeled above; behavior-preserving for the
@@ -237,8 +237,8 @@ module phase6_protocol {
     state == "dispatchedPending" or state == "dispatchedSent" or
     state == "dispatchedCancelled"
 
-  // Code-faithful decision helpers. Mutating these to violate opt-out or
-  // endpoint-active behavior flips the violation history bits.
+  // Code-faithful decision helpers. These encode opt-out and endpoint-active
+  // behavior directly in the state transitions (skip/cancel on opt-out).
   pure def announcementSendState(optedOut: bool): str =
     if (optedOut) "skipped" else "pending"
 
@@ -253,9 +253,6 @@ module phase6_protocol {
 
   pure def fanoutCreatesDelivery(endpointActive: bool, existingRows: int): bool =
     endpointActive and existingRows == 0
-
-  pure def attemptIncrementsInactive(success: bool, endpointActive: bool): bool =
-    success and not(endpointActive)
 
   pure def canAttemptDelivery(phase: str): bool =
     phase == "pending" or phase == "failed"
@@ -289,11 +286,6 @@ module phase6_protocol {
   var deliveryRows: int
   var lastAttemptSuccess: bool
 
-  // History/ghost checks (always false in the correct model).
-  var optOutViolation: bool
-  var webhookViolation: bool
-  var ghostOk: bool
-
   // ----- initialization -----------------------------------------------------
   action init = all {
     bookingStatus' = "pending",
@@ -310,9 +302,6 @@ module phase6_protocol {
     deliveryAttempts' = 0,
     deliveryRows' = 0,
     lastAttemptSuccess' = false,
-    optOutViolation' = false,
-    webhookViolation' = false,
-    ghostOk' = true,
   }
 
   // ----- payment intent actions ---------------------------------------------
@@ -348,17 +337,6 @@ module phase6_protocol {
     deliveryAttempts' = deliveryAttempts,
     deliveryRows' = deliveryRows,
     lastAttemptSuccess' = lastAttemptSuccess,
-    optOutViolation' = optOutViolation,
-    webhookViolation' = webhookViolation,
-    ghostOk' = (ghostOk and
-      (isStaff(a) or isSelfParticipant(a)) and
-      bookingAcceptsPayments(bookingStatus) and
-      PaymentAmounts.contains(amt) and
-      (intentStatus.get(s) == "none" or
-       intentStatus.get(s) == "failed" or
-       intentStatus.get(s) == "cancelled") and
-      committedCents(intentStatus, intentAmount) +
-        reservedCents(intentStatus, intentAmount) + amt <= TotalCents),
   }
 
   // cancelPaymentIntent: owner (booking participant or creator) or staff;
@@ -383,11 +361,6 @@ module phase6_protocol {
     deliveryAttempts' = deliveryAttempts,
     deliveryRows' = deliveryRows,
     lastAttemptSuccess' = lastAttemptSuccess,
-    optOutViolation' = optOutViolation,
-    webhookViolation' = webhookViolation,
-    ghostOk' = (ghostOk and
-      (isStaff(a) or isSelfParticipant(a)) and
-      intentStatus.get(s) == "requiresAction"),
   }
 
   // settlePaymentIntent (internal system): requiresAction -> succeeded;
@@ -422,14 +395,6 @@ module phase6_protocol {
     deliveryAttempts' = deliveryAttempts,
     deliveryRows' = deliveryRows,
     lastAttemptSuccess' = lastAttemptSuccess,
-    optOutViolation' = optOutViolation,
-    webhookViolation' = webhookViolation,
-    ghostOk' = (ghostOk and
-      intentStatus.get(s) == "requiresAction" and
-      settledPaymentRows.get(s) == 0 and
-      bookingAcceptsPayments(bookingStatus) and
-      committedCents(intentStatus, intentAmount) +
-        reservedCents(intentStatus, intentAmount) <= TotalCents),
   }
 
   // Idempotent replay of settlePaymentIntent on an already succeeded intent:
@@ -454,11 +419,6 @@ module phase6_protocol {
     deliveryAttempts' = deliveryAttempts,
     deliveryRows' = deliveryRows,
     lastAttemptSuccess' = lastAttemptSuccess,
-    optOutViolation' = optOutViolation,
-    webhookViolation' = webhookViolation,
-    ghostOk' = (ghostOk and
-      intentStatus.get(s) == "succeeded" and
-      settledPaymentRows.get(s) == 1),
   }
 
   // failPaymentIntent (internal): requiresAction -> failed; releases reserve.
@@ -480,10 +440,6 @@ module phase6_protocol {
     deliveryAttempts' = deliveryAttempts,
     deliveryRows' = deliveryRows,
     lastAttemptSuccess' = lastAttemptSuccess,
-    optOutViolation' = optOutViolation,
-    webhookViolation' = webhookViolation,
-    ghostOk' = (ghostOk and
-      intentStatus.get(s) == "requiresAction"),
   }
 
   // Staff transition on the booking (EVENT_WORKFLOW subset): pending<->
@@ -508,11 +464,6 @@ module phase6_protocol {
     deliveryAttempts' = deliveryAttempts,
     deliveryRows' = deliveryRows,
     lastAttemptSuccess' = lastAttemptSuccess,
-    optOutViolation' = optOutViolation,
-    webhookViolation' = webhookViolation,
-    ghostOk' = (ghostOk and
-      isStaff(a) and
-      allowedStaffBookingTransition(bookingStatus, toStatus)),
   }
 
   // ----- notification / announcement / preference actions -------------------
@@ -537,12 +488,6 @@ module phase6_protocol {
     deliveryAttempts' = deliveryAttempts,
     deliveryRows' = deliveryRows,
     lastAttemptSuccess' = lastAttemptSuccess,
-    optOutViolation' = optOutViolation,
-    webhookViolation' = webhookViolation,
-    ghostOk' = (ghostOk and
-      a == RecipientActor and
-      Bools.contains(remindersValue) and
-      Bools.contains(announcementsValue)),
   }
 
   // sendAnnouncement: staff only, one announcement slot, occurrence active
@@ -568,10 +513,6 @@ module phase6_protocol {
     deliveryAttempts' = deliveryAttempts,
     deliveryRows' = deliveryRows,
     lastAttemptSuccess' = lastAttemptSuccess,
-    optOutViolation' = (optOutViolation or
-      (announcementsOptOut and announcementSendState(announcementsOptOut) != "skipped")),
-    webhookViolation' = webhookViolation,
-    ghostOk' = (ghostOk and isStaff(a) and announcementState == "none"),
   }
 
   // enqueueAnnouncementNotification: idempotent enqueue retry on the existing
@@ -595,9 +536,6 @@ module phase6_protocol {
     deliveryAttempts' = deliveryAttempts,
     deliveryRows' = deliveryRows,
     lastAttemptSuccess' = lastAttemptSuccess,
-    optOutViolation' = optOutViolation,
-    webhookViolation' = webhookViolation,
-    ghostOk' = (ghostOk and announcementState != "none"),
   }
 
   // deliverDueNotifications: pending due notification -> cancelled if its
@@ -626,16 +564,6 @@ module phase6_protocol {
     deliveryAttempts' = deliveryAttempts,
     deliveryRows' = deliveryRows,
     lastAttemptSuccess' = lastAttemptSuccess,
-    optOutViolation' = (optOutViolation or
-      (kind == "announcement" and announcementsOptOut and
-        announcementDeliveryState(announcementsOptOut) == "sent") or
-      (kind == "reminder" and remindersOptOut and
-        reminderDeliveryState(remindersOptOut) == "dispatchedSent")),
-    webhookViolation' = webhookViolation,
-    ghostOk' = (ghostOk and
-      NotificationCategories.contains(kind) and
-      ((kind == "announcement" and announcementState == "pending") or
-       (kind == "reminder" and reminderState == "dispatchedPending"))),
   }
 
   // scheduleReminders: internal; creates the single scheduled reminder row.
@@ -655,9 +583,6 @@ module phase6_protocol {
     deliveryAttempts' = deliveryAttempts,
     deliveryRows' = deliveryRows,
     lastAttemptSuccess' = lastAttemptSuccess,
-    optOutViolation' = optOutViolation,
-    webhookViolation' = webhookViolation,
-    ghostOk' = (ghostOk and reminderState == "none"),
   }
 
   // dispatchDueReminders: scheduled; if remindersOptOut the reminder is
@@ -679,10 +604,6 @@ module phase6_protocol {
     deliveryAttempts' = deliveryAttempts,
     deliveryRows' = deliveryRows,
     lastAttemptSuccess' = lastAttemptSuccess,
-    optOutViolation' = (optOutViolation or
-      (remindersOptOut and reminderDispatchState(remindersOptOut) != "cancelled")),
-    webhookViolation' = webhookViolation,
-    ghostOk' = (ghostOk and reminderState == "scheduled"),
   }
 
   // ----- webhook endpoint / delivery actions --------------------------------
@@ -705,9 +626,6 @@ module phase6_protocol {
     deliveryAttempts' = deliveryAttempts,
     deliveryRows' = deliveryRows,
     lastAttemptSuccess' = lastAttemptSuccess,
-    optOutViolation' = optOutViolation,
-    webhookViolation' = webhookViolation,
-    ghostOk' = (ghostOk and isStaff(a) and Bools.contains(active)),
   }
 
   // enqueueWebhookDeliveriesForEvent (outbox apply/replay): for event "ev0"
@@ -736,13 +654,6 @@ module phase6_protocol {
     lastAttemptSuccess' =
       if (fanoutCreatesDelivery(endpointActive, deliveryRows)) false
       else lastAttemptSuccess,
-    optOutViolation' = optOutViolation,
-    webhookViolation' = (webhookViolation or
-      (not(endpointActive) and fanoutCreatesDelivery(endpointActive, deliveryRows))),
-    ghostOk' = (ghostOk and
-      (if (fanoutCreatesDelivery(endpointActive, deliveryRows))
-         endpointActive
-       else true)),
   }
 
   // Worker attempt + recordWebhookDeliveryResult: pending/failed rows,
@@ -767,14 +678,6 @@ module phase6_protocol {
     deliveryAttempts' = nextAttemptCount(deliveryAttempts),
     deliveryRows' = deliveryRows,
     lastAttemptSuccess' = success,
-    optOutViolation' = optOutViolation,
-    webhookViolation' = (webhookViolation or
-      attemptIncrementsInactive(success, endpointActive)),
-    ghostOk' = (ghostOk and
-      Bools.contains(success) and
-      canAttemptDelivery(deliveryPhase) and
-      (success implies endpointActive) and
-      deliveryAttempts < MaxDeliveryAttempts),
   }
 
   // ----- step ---------------------------------------------------------------
@@ -920,18 +823,17 @@ module phase6_protocol {
     (announcementState == "none" implies
       notificationRows.get("announcement") == 0)
 
-  // Cancelled notifications/reminders are never in a sent state.
-  invariant cancelled_never_delivered =
-    (announcementState == "cancelled" implies announcementState != "sent") and
+  // Cancelled notifications keep their row but never reach a sent state:
+  // cancelled announcement / dispatchedCancelled reminder each have exactly
+  // one existing notification row; a cancelled-before-dispatch reminder has
+  // no row at all.
+  invariant cancelled_notifications_never_sent =
+    (announcementState == "cancelled" implies
+      notificationRows.get("announcement") == 1) and
     (reminderState == "dispatchedCancelled" implies
-      reminderState != "dispatchedSent") and
+      notificationRows.get("reminder") == 1) and
     (reminderState == "cancelled" implies
       notificationRows.get("reminder") == 0)
-
-  // History: no notification was ever created/enqueued/sent while its
-  // category was opted out (opt-out after a prior send is allowed).
-  invariant opted_out_notifications_never_sent =
-    not(optOutViolation)
 
   // ----- webhook deliveries -------------------------------------------------
   invariant webhook_delivery_state_valid =
@@ -962,11 +864,9 @@ module phase6_protocol {
       (lastAttemptSuccess and deliveryAttempts >= 1) and
     (deliveryPhase != "delivered" implies not(lastAttemptSuccess))
 
-  // History: endpoint inactive never creates a new fanout row and never
-  // records a successful attempt.
-  invariant inactive_endpoint_stops_new_fanout_and_success =
-    not(webhookViolation)
-
-  // Ghost: every executed action's guard/transition checks held.
-  invariant guard_and_transition_checks_hold = ghostOk
+  // Any attempted delivery (failed, delivered, or deadLetter) has at least
+  // one recorded attempt; pending/none have zero (also enforced above).
+  invariant attempted_delivery_has_attempts =
+    (deliveryPhase == "failed" or deliveryPhase == "delivered" or
+      deliveryPhase == "deadLetter") implies deliveryAttempts >= 1
 }

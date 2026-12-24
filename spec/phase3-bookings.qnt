@@ -55,12 +55,11 @@
 // legitimate (the other was promoted precisely by that release).
 //
 // Naive `paid implies paidTotal >= total` is also FALSE faithfully:
-// refundPayment (payments.ts:142-203) has no booking-status check and
-// never transitions the booking back, so refunding a paid/claimed
-// booking drops paidTotal below total while status stays paid/claimed.
-// The asserted form is the entry property (true at the moment of
-// entering paid, via payments.ts:121-137 / lifecycle.ts:391-396), with
-// `refundedWhilePaidOrClaimed` recording a post-entry refund.
+// refundPayment (payments.ts:142-203) allows refunding a paid booking (and
+// has no general booking-status guard beyond refusing claimed bookings),
+// repairs paid->completed when paidTotal drops below total, and never
+// re-enters paid; hence paidTotal can be below total in completed while
+// refundedWhilePaidOrClaimed records the post-entry refund history.
 //
 // Deliberate simplifications:
 //  1. Seat on a service_job is hypothetical per the brief. In the code,
@@ -81,10 +80,11 @@
 //     deleted (allocateStock and releaseStock both throw on a deleted
 //     material since the Phase 3 review fixes).
 //  3. Payments move in {40, 60, 100}. recordPartialPayment is a payment
-//     keeping cumulative paidTotal < total; recordFullPayment is a
-//     payment reaching >= total. The code now caps payments at the
-//     remaining balance and dedupes by (mode, reference); MAX_GROSS_PAID=200
-//     remains a finite-instance bound for TLC termination (also bounds the
+//     keeping cumulative paidTotal < total; recordFullPayment is a payment
+//     reaching exactly total (the code caps payments at the remaining
+//     balance and this model forbids exceeding TOTAL). Dedupes by
+//     (mode, reference) are omitted; MAX_GROSS_PAID=200 remains a
+//     finite-instance bound for TLC termination (also bounds the
 //     grossPaid/grossRefunded history across pay/refund cycles).
 //     totalCents > 0 is fixed, omitting the zero-total edges
 //     (payments.ts:123, lifecycle.ts:391).
@@ -120,9 +120,9 @@ module phase3_bookings {
   pure val TOTAL = 100
   pure val INITIAL_STOCK = 10
   pure val STOCK_QTY = 2
-  // FINITE bound: total (100) + largest single payment (100). The code
-  // itself imposes no overpayment cap (simplification 3).
-  pure val MAX_PAID = 200
+  // Net paid can never exceed TOTAL (remaining-balance cap on record*Payment;
+  // refunds only decrease paidTotal).
+  pure val MAX_PAID = TOTAL
   // FINITE bound on cumulative gross payments so pay/refund cycles are
   // finite for TLC (simplification 3).
   pure val MAX_GROSS_PAID = 200
@@ -473,6 +473,9 @@ module phase3_bookings {
     amt.in(ALL_AMOUNTS),
     status == "completed",
     paidTotal + amt >= TOTAL,
+    // Remaining-balance cap: a payment can reach TOTAL but never exceed it
+    // (payments.ts recordPaymentRecord asserts amount <= remaining balance).
+    paidTotal + amt <= TOTAL,
     grossPaid + amt <= MAX_GROSS_PAID,
     status' = "paid",
     prevStatus' = status,
@@ -491,12 +494,14 @@ module phase3_bookings {
 
   // refundPayment (payments.ts:142-203), staff only (150). Per-payment
   // refundable cap (163-171) aggregated to amt <= paidTotal
-  // (simplification 5). NO booking-status guard in the code and no
-  // status transition: a refund on a paid/claimed booking leaves the
-  // status untouched, recorded in refundedWhilePaidOrClaimed.
+  // (simplification 5). The code refuses refunds on claimed bookings
+  // ("revert the claim first"); otherwise it has no status guard and repairs
+  // paid->completed when paidTotal drops below total. Refunds while paid are
+  // recorded in refundedWhilePaidOrClaimed.
   action refundPartial(amt: int): bool = all {
     amt.in(REFUND_AMOUNTS),
     amt <= paidTotal,
+    status != "claimed",
     status' = if (status == "paid" and paidTotal - amt < TOTAL) "completed" else status,
     prevStatus' = status,
     assigned' = assigned,
@@ -624,8 +629,7 @@ module phase3_bookings {
 
   invariant refunds_never_exceed_payments = grossRefunded <= grossPaid
 
-  // 0 <= paidTotal <= total + max single amount (finite bound,
-  // simplification 3; the code imposes no overpayment cap)
+  // 0 <= paidTotal <= TOTAL (remaining-balance cap; MAX_PAID = TOTAL)
   invariant paid_total_bounds = paidTotal >= 0 and paidTotal <= MAX_PAID
 
   invariant gross_within_finite_bound = grossPaid <= MAX_GROSS_PAID

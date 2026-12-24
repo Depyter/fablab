@@ -79,6 +79,11 @@ export async function claimGatewayFileIds(
         "This file is flagged and was removed for violating content policies.",
       );
     }
+    if (record.moderationStatus === "failed") {
+      throw new ConvexError(
+        "File moderation failed; staff must retry moderation before this file can be claimed.",
+      );
+    }
     if (record.moderationStatus === "pending") {
       throw new ConvexError(
         "File is still being moderated (moderation pending).",
@@ -215,6 +220,104 @@ export async function resolveFileRefForStorageId(
   const chosen = nonFlagged.find((r) => isFileEligible(r)) ?? nonFlagged[0];
   if (!chosen) return null;
   return toResolvedFileRef(ctx, chosen);
+}
+
+export interface ReleaseGatewayFileClaimsArgs {
+  fileIds: Id<"fileRecords">[];
+  claimedByType: string;
+  claimedById: string;
+}
+
+export interface ReleaseGatewayFileClaimsByStorageIdsArgs {
+  storageIds: Id<"_storage">[];
+  claimedByType: string;
+  claimedById: string;
+}
+
+async function releaseMatchedClaim(
+  ctx: Pick<MutationCtx, "db">,
+  record: Doc<"fileRecords">,
+  claimedByType: string,
+  claimedById: string,
+): Promise<boolean> {
+  if (
+    record.status !== "claimed" ||
+    record.claimedByType !== claimedByType ||
+    record.claimedById !== claimedById
+  ) {
+    return false;
+  }
+  await ctx.db.patch("fileRecords", record._id, {
+    status: "pending",
+    claimedByType: undefined,
+    claimedById: undefined,
+  });
+  return true;
+}
+
+/**
+ * Release gateway file claims held by one domain entity so the files can be
+ * re-claimed later. Only records currently claimed by the matching entity are
+ * touched; mismatched claims are ignored. Idempotent and never deletes blobs
+ * (pending retention/purge owns blob cleanup).
+ */
+export async function releaseGatewayFileClaims(
+  ctx: Pick<MutationCtx, "db">,
+  args: ReleaseGatewayFileClaimsArgs,
+): Promise<number> {
+  const seen = new Set<Id<"fileRecords">>();
+  let released = 0;
+  for (const fileId of args.fileIds) {
+    if (seen.has(fileId)) continue;
+    seen.add(fileId);
+    const record = await ctx.db.get("fileRecords", fileId);
+    if (!record) continue;
+    if (
+      await releaseMatchedClaim(
+        ctx,
+        record,
+        args.claimedByType,
+        args.claimedById,
+      )
+    ) {
+      released += 1;
+    }
+  }
+  return released;
+}
+
+/**
+ * Storage-id variant of `releaseGatewayFileClaims`. Resolves every record
+ * bound to each unique storage id (all matching records if duplicates exist)
+ * and releases those held by the matching entity. Never deletes blobs.
+ */
+export async function releaseGatewayFileClaimsByStorageIds(
+  ctx: Pick<MutationCtx, "db">,
+  args: ReleaseGatewayFileClaimsByStorageIdsArgs,
+): Promise<number> {
+  const seen = new Set<Id<"_storage">>();
+  let released = 0;
+  for (const storageId of args.storageIds) {
+    if (seen.has(storageId)) continue;
+    seen.add(storageId);
+    const records = await ctx.db
+      .query("fileRecords")
+      .withIndex("by_storage", (q) => q.eq("storageId", storageId))
+      .collect();
+    for (const record of records) {
+      if (
+        await releaseMatchedClaim(
+          ctx,
+          record,
+          args.claimedByType,
+          args.claimedById,
+        )
+      ) {
+        released += 1;
+      }
+    }
+  }
+  return released;
 }
 
 /**

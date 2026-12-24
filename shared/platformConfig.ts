@@ -8,7 +8,9 @@
 // ---------------------------------------------------------------------------
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
 }
 
 /** Deep-clone plain data (arrays/objects) so resolved config never aliases caller objects. */
@@ -122,15 +124,26 @@ export function checkQuota(args: {
 // ---------------------------------------------------------------------------
 
 export function slugifyGeneric(input: string, maxLength = 80): string {
+  if (typeof input !== "string") {
+    throw new Error("slugifyGeneric input must be a string");
+  }
+  if (
+    typeof maxLength !== "number" ||
+    !Number.isSafeInteger(maxLength) ||
+    maxLength < 1
+  ) {
+    throw new Error("slugifyGeneric maxLength must be a positive safe integer");
+  }
   const slug = input
+    .trim()
     .normalize("NFKD")
     .replace(/\p{M}/gu, "") // combining marks (accents) — keeps non-Latin letters intact
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, maxLength)
-    .replace(/-+$/g, "");
-  return slug;
+    .replace(/^-+|-+$/g, "");
+  // Truncate by Unicode code points so surrogate pairs are never split into
+  // lone surrogates; trim any trailing separator exposed by truncation.
+  return Array.from(slug).slice(0, maxLength).join("").replace(/-+$/g, "");
 }
 
 // ---------------------------------------------------------------------------
@@ -145,32 +158,65 @@ function parseCronField(
   max: number,
   name: string,
 ): Set<number> {
+  if (field === "") throw new Error(`cron ${name}: empty field`);
   const out = new Set<number>();
   for (const part of field.split(",")) {
-    const [rangePart, stepPart] = part.split("/");
-    const step = stepPart === undefined ? 1 : Number(stepPart);
-    if (!Number.isInteger(step) || step < 1)
-      throw new Error(`cron ${name}: invalid step '${stepPart}'`);
+    if (part === "") {
+      throw new Error(`cron ${name}: empty list entry in '${field}'`);
+    }
+    const slashParts = part.split("/");
+    if (slashParts.length > 2) {
+      throw new Error(`cron ${name}: invalid step '${part}'`);
+    }
+    const rangePart = slashParts[0] ?? "";
+    const stepPart = slashParts.length === 2 ? slashParts[1] : undefined;
+    let step = 1;
+    if (stepPart !== undefined) {
+      if (!/^\d+$/.test(stepPart)) {
+        throw new Error(`cron ${name}: invalid step '${stepPart}'`);
+      }
+      step = Number(stepPart);
+      if (!Number.isSafeInteger(step) || step < 1) {
+        throw new Error(`cron ${name}: invalid step '${stepPart}'`);
+      }
+    }
+    if (rangePart === "") {
+      throw new Error(`cron ${name}: invalid range '${part}'`);
+    }
     let lo: number;
     let hi: number;
     if (rangePart === "*") {
       lo = min;
       hi = max;
-    } else if (rangePart?.includes("-")) {
-      const [a, b] = rangePart.split("-");
-      lo = Number(a);
-      hi = Number(b);
     } else {
-      lo = Number(rangePart);
-      hi = stepPart === undefined ? lo : max;
+      const dashCount = rangePart.split("-").length - 1;
+      if (dashCount > 1) {
+        throw new Error(`cron ${name}: invalid range '${part}'`);
+      }
+      if (dashCount === 1) {
+        const [a, b] = rangePart.split("-");
+        if (
+          a === undefined ||
+          b === undefined ||
+          !/^\d+$/.test(a) ||
+          !/^\d+$/.test(b)
+        ) {
+          throw new Error(`cron ${name}: invalid range '${part}'`);
+        }
+        lo = Number(a);
+        hi = Number(b);
+      } else {
+        if (!/^\d+$/.test(rangePart)) {
+          throw new Error(`cron ${name}: invalid range '${part}'`);
+        }
+        lo = Number(rangePart);
+        hi = stepPart === undefined ? lo : max;
+      }
+      if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi)) {
+        throw new Error(`cron ${name}: invalid range '${part}'`);
+      }
     }
-    if (
-      !Number.isInteger(lo) ||
-      !Number.isInteger(hi) ||
-      lo < min ||
-      hi > max ||
-      lo > hi
-    ) {
+    if (lo < min || hi > max || lo > hi) {
       throw new Error(`cron ${name}: invalid range '${part}'`);
     }
     for (let v = lo; v <= hi; v += step) out.add(v);
@@ -178,12 +224,27 @@ function parseCronField(
   return out;
 }
 
+const CRON_SEARCH_DAYS = 366 * 10;
+
 export function nextCronRun(
   expression: string,
   afterEpochMs: number,
   offsetMinutes = 480,
 ): number {
-  const fields = expression.trim().split(/\s+/);
+  if (typeof expression !== "string") {
+    throw new Error("cron expression must be a string");
+  }
+  if (!Number.isSafeInteger(afterEpochMs)) {
+    throw new Error("afterEpochMs must be a safe integer epoch-ms timestamp");
+  }
+  if (!Number.isInteger(offsetMinutes) || !Number.isFinite(offsetMinutes)) {
+    throw new Error("offsetMinutes must be a finite integer");
+  }
+  const trimmed = expression.trim();
+  if (trimmed === "") {
+    throw new Error(`cron expression must have 5 fields: ${expression}`);
+  }
+  const fields = trimmed.split(/\s+/);
   if (fields.length !== 5)
     throw new Error(`cron expression must have 5 fields: ${expression}`);
   const [minuteF, hourF, domF, monthF, dowF] = fields as [
@@ -197,7 +258,10 @@ export function nextCronRun(
   const hours = parseCronField(hourF, 0, 23, "hour");
   const doms = parseCronField(domF, 1, 31, "day-of-month");
   const months = parseCronField(monthF, 1, 12, "month");
-  const dows = parseCronField(dowF, 0, 6, "day-of-week");
+  // Standard cron accepts both 0 and 7 for Sunday; normalize 7 -> 0.
+  const rawDows = parseCronField(dowF, 0, 7, "day-of-week");
+  const dows = new Set<number>();
+  for (const dow of rawDows) dows.add(dow === 7 ? 0 : dow);
   const domRestricted = domF !== "*";
   const dowRestricted = dowF !== "*";
 
@@ -207,9 +271,10 @@ export function nextCronRun(
   const DAY_MS = 86_400_000;
   const firstDayStart =
     Math.floor((afterEpochMs + off) / DAY_MS) * DAY_MS - off;
-  // Day-based search: at most ~5 years of days, each checked in O(1) plus
-  // the day's candidate hour/minute combinations. Handles Feb 29 etc.
-  for (let d = 0; d <= 366 * 5 + 366; d++) {
+  // Day-based search: 10 years covers the longest possible leap-day gap
+  // (2096-02-29 -> 2104-02-29 across non-leap 2100). Each day is checked in
+  // O(1) plus the day's candidate hour/minute combinations.
+  for (let d = 0; d <= CRON_SEARCH_DAYS; d++) {
     const dayStart = firstDayStart + d * DAY_MS;
     const local = new Date(dayStart + off);
     const dom = local.getUTCDate();
@@ -227,5 +292,5 @@ export function nextCronRun(
       }
     }
   }
-  throw new Error(`cron '${expression}' has no run within 5 years`);
+  throw new Error(`cron '${expression}' has no run within 10 years`);
 }

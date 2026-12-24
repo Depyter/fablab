@@ -177,6 +177,118 @@ describe("pricing (centavos)", () => {
     expect(unitToMinutes("day")).toBe(1440);
   });
 
+  it("exact round-half-up time cost and variant unitName overrides", () => {
+    const svc = {
+      type: "FABRICATION" as const,
+      setupFeeCents: 0,
+      unitName: "hour" as const,
+      timeRateCents: 150,
+    };
+    expect(
+      derivePricing({ servicePricing: svc, bookingDurationMinutes: 11 })
+        .timeCostCents,
+    ).toBe(28);
+    expect(
+      derivePricing({
+        servicePricing: { ...svc, timeRateCents: 90 },
+        bookingDurationMinutes: 21,
+      }).timeCostCents,
+    ).toBe(32);
+    expect(
+      derivePricing({
+        servicePricing: { ...svc, timeRateCents: 1 },
+        bookingDurationMinutes: 30,
+      }).timeCostCents,
+    ).toBe(1); // exact 0.5 cent rounds half-up
+
+    const withUnits = {
+      ...svc,
+      variants: [
+        {
+          name: "min",
+          setupFeeCents: 500,
+          timeRateCents: 150,
+          unitName: "minute" as const,
+        },
+        {
+          name: "day",
+          setupFeeCents: 1000,
+          timeRateCents: 100_000,
+          unitName: "day" as const,
+        },
+      ],
+    };
+    const perMinute = derivePricing({
+      servicePricing: withUnits,
+      pricingVariant: "min",
+      bookingDurationMinutes: 11,
+    });
+    expect(perMinute).toMatchObject({
+      setupFeeCents: 500,
+      timeCostCents: 1650,
+      totalCents: 2150,
+      unitName: "minute",
+    });
+    const perDay = derivePricing({
+      servicePricing: withUnits,
+      pricingVariant: "day",
+      bookingDurationMinutes: 60,
+    });
+    expect(perDay).toMatchObject({
+      setupFeeCents: 1000,
+      timeCostCents: 4167,
+      unitName: "day",
+    });
+
+    expect(() =>
+      derivePricing({
+        servicePricing: { ...svc, timeRateCents: 100 },
+        bookingDurationMinutes: 1 / 7,
+      }),
+    ).toThrow(/whole milliseconds/);
+  });
+
+  it("throws on unsafe integer overflow in setup+time+materials totals", () => {
+    const maxSafe = Number.MAX_SAFE_INTEGER;
+    expect(() =>
+      derivePricing({
+        servicePricing: {
+          type: "FABRICATION",
+          setupFeeCents: maxSafe,
+          unitName: "hour",
+          timeRateCents: 1,
+        },
+        bookingDurationMinutes: 60,
+        materialCostCents: 1,
+      }),
+    ).toThrow(/safe integer/);
+    expect(() =>
+      derivePricing({
+        servicePricing: { type: "WORKSHOP", amountCents: maxSafe },
+        serviceType: "full-service",
+        materialCostCents: 1,
+      }),
+    ).toThrow(/safe integer/);
+    expect(() =>
+      derivePricing({
+        servicePricing: {
+          type: "FABRICATION",
+          setupFeeCents: 0,
+          unitName: "minute",
+          timeRateCents: maxSafe,
+        },
+        bookingDurationMinutes: 2,
+      }),
+    ).toThrow(/safe integer/);
+    // Self-service waives the setup fee, so a huge base amount is not summed.
+    expect(
+      derivePricing({
+        servicePricing: { type: "WORKSHOP", amountCents: maxSafe },
+        serviceType: "self-service",
+      }).totalCents,
+    ).toBe(0);
+  });
+
   it("property: total always equals setup+time+materials and components are >= 0 integers", () => {
     const rand = rng(7);
     for (let i = 0; i < 5000; i++) {

@@ -1,11 +1,14 @@
-import { createFunctionHandle } from "convex/server";
 import { convexTest } from "convex-test";
 import { describe, expect, test } from "vitest";
 import { api, components, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import betterAuthSchema from "../convex/betterAuth/schema";
 import schema from "../convex/schema";
-import { flushScheduledFunctions, setupUsers } from "./helper";
+import {
+  flushScheduledFunctions,
+  resolveTestSubject,
+  setupUsers,
+} from "./helper";
 
 const betterAuthModules = import.meta.glob(
   "../convex/betterAuth/**/*.{ts,tsx}",
@@ -18,7 +21,9 @@ async function profileIdBySubject(
   const id = await t.run(async (ctx) => {
     const profile = await ctx.db
       .query("userProfile")
-      .withIndex("by_userId", (q) => q.eq("userId", subject))
+      .withIndex("by_userId", (q) =>
+        q.eq("userId", resolveTestSubject(t, subject)),
+      )
       .first();
     return profile?._id;
   });
@@ -52,6 +57,18 @@ async function createBetterAuthUser(
       },
     });
     return (user as { _id: string })._id;
+  });
+}
+
+async function bindSetupUser(
+  t: TestConvex,
+  subject: string,
+  name: string,
+  _email: string,
+): Promise<ReturnType<TestConvex["withIdentity"]>> {
+  return t.withIdentity({
+    subject: resolveTestSubject(t, subject),
+    name,
   });
 }
 
@@ -174,7 +191,13 @@ describe("Phase 1 identity: organizations, memberships, suspension", () => {
   });
 
   test("invite -> accept -> staff permissions; owner manages org", async () => {
-    const { tHarley, tMaker } = await setupUsers();
+    const { t, tMaker } = await setupUsers();
+    const tHarley = await bindSetupUser(
+      t,
+      "1",
+      "Harley",
+      "delivered+harley@resend.dev",
+    );
     const { organizationId } = await tMaker.mutation(
       api.identity.organizations.createOrganization,
       { name: "Invite Lab" },
@@ -233,7 +256,13 @@ describe("Phase 1 identity: organizations, memberships, suspension", () => {
   });
 
   test("last-owner guards on demote and remove", async () => {
-    const { tHarley, tMaker } = await setupUsers();
+    const { t, tMaker } = await setupUsers();
+    const tHarley = await bindSetupUser(
+      t,
+      "1",
+      "Harley",
+      "delivered+harley@resend.dev",
+    );
     const { organizationId } = await tMaker.mutation(
       api.identity.organizations.createOrganization,
       { name: "Guard Lab" },
@@ -309,7 +338,13 @@ describe("Phase 1 identity: organizations, memberships, suspension", () => {
   });
 
   test("org-scoped member suspension blocks org access only", async () => {
-    const { tHarley, tMaker } = await setupUsers();
+    const { t, tMaker } = await setupUsers();
+    const tHarley = await bindSetupUser(
+      t,
+      "1",
+      "Harley",
+      "delivered+harley@resend.dev",
+    );
     const { organizationId } = await tMaker.mutation(
       api.identity.organizations.createOrganization,
       { name: "Member Suspend Lab" },
@@ -458,7 +493,7 @@ describe("Phase 1 identity: organizations, memberships, suspension", () => {
 
 describe("Phase 1 review regressions", () => {
   test("ban/unban mirrors via adapter, revokes sessions, and auth updates never clear suspension", async () => {
-    const { t, tAera, makerId } = await setupUsers();
+    const { t, tAera, makerId, makerAuthId } = await setupUsers();
     const baId = await createBetterAuthUser(t, {
       name: "Ban Target",
       email: "ban-target@example.com",
@@ -568,7 +603,7 @@ describe("Phase 1 review regressions", () => {
       expiresAt: futureExpiry,
     });
     await t.mutation(internal.identity.profiles.syncProfileFromAuthUpdate, {
-      authUserId: "3",
+      authUserId: makerAuthId,
       name: "Maker",
       email: "delivered+maker@resend.dev",
       banned: false,
@@ -581,7 +616,7 @@ describe("Phase 1 review regressions", () => {
     expect(stillSuspended?.banExpiresAt).toBe(futureExpiry);
 
     await t.mutation(internal.identity.profiles.syncProfileFromAuthUpdate, {
-      authUserId: "3",
+      authUserId: makerAuthId,
       name: "Maker",
       email: "delivered+maker@resend.dev",
       banned: true,
@@ -596,12 +631,8 @@ describe("Phase 1 review regressions", () => {
     expect(baBanSynced?.banExpiresAt).toBeUndefined();
 
     // Deleted-account tombstone cannot be unbanned.
-    await t.run(async (ctx) => {
-      await ctx.db.patch("userProfile", makerId, {
-        accountStatus: "suspended",
-        banReason: "Account deleted",
-        banExpiresAt: undefined,
-      });
+    await t.mutation(internal.identity.profiles.suspendProfileOnAuthDelete, {
+      authUserId: makerAuthId,
     });
     await expect(
       tAera.mutation(api.identity.profiles.requestUnbanUser, {
@@ -611,8 +642,14 @@ describe("Phase 1 review regressions", () => {
   });
 
   test("effective owner guards count active unsuspended profiles; unsuspend owner admin denied; platform admin overrides", async () => {
-    const { t, tAera, tHarley, tMaker, makerId } = await setupUsers();
+    const { t, tAera, tMaker, makerId } = await setupUsers();
     const harleyId = await profileIdBySubject(t, "1");
+    const tHarley = await bindSetupUser(
+      t,
+      "1",
+      "Harley",
+      "delivered+harley@resend.dev",
+    );
     const { organizationId } = await tMaker.mutation(
       api.identity.organizations.createOrganization,
       { name: "Owner Guard Lab" },
@@ -727,7 +764,9 @@ describe("Phase 1 review regressions", () => {
       const aeraId = await (async () => {
         const p = await ctx.db
           .query("userProfile")
-          .withIndex("by_userId", (q) => q.eq("userId", "2"))
+          .withIndex("by_userId", (q) =>
+            q.eq("userId", resolveTestSubject(t, "2")),
+          )
           .first();
         return p?._id;
       })();
@@ -768,7 +807,13 @@ describe("Phase 1 review regressions", () => {
   });
 
   test("invitations: exact email match, revoke, expiry leaves pending, email verification enforced", async () => {
-    const { t, tHarley, tMaker } = await setupUsers();
+    const { t, tMaker } = await setupUsers();
+    const tHarley = await bindSetupUser(
+      t,
+      "1",
+      "Harley",
+      "delivered+harley@resend.dev",
+    );
     const { organizationId } = await tMaker.mutation(
       api.identity.organizations.createOrganization,
       { name: "Invite Review Lab" },
@@ -1166,7 +1211,7 @@ describe("Phase 1 review regressions", () => {
     expect(updated.currency).toBe("EUR");
   });
 
-  test("first-user bootstrap works once; deleting all auth users does not re-arm platform admin", async () => {
+  test("platform admin bootstrap is explicit allowlist-only; no first-user auto promotion", async () => {
     const tFresh = convexTest(
       schema,
       import.meta.glob("../convex/**/*.{ts,tsx}"),
@@ -1183,49 +1228,132 @@ describe("Phase 1 review regressions", () => {
       updatedAt: now,
       role: "admin",
     });
-    await tFresh.mutation(internal.auth.onCreate, {
-      model: "user",
-      doc: baseDoc("first-auth-id", "First", "first@example.com"),
-    });
-    const firstProfile = await tFresh.run((ctx) =>
-      ctx.db
-        .query("userProfile")
-        .withIndex("by_userId", (q) => q.eq("userId", "first-auth-id"))
-        .first(),
-    );
-    expect(firstProfile?.privileges).toContain("platform.admin");
 
-    // Simulate all Better Auth users deleted and a new "first" user created
-    // with the hook-set admin role (component create -> onCreate trigger ->
-    // component role correction must work).
-    const created = await tFresh.run(async (ctx) => {
-      const handle = await createFunctionHandle(internal.auth.onCreate);
-      return await ctx.runMutation(components.betterAuth.adapter.create, {
-        input: {
-          model: "user",
-          data: {
-            name: "Second First",
-            email: "second-first@example.com",
-            emailVerified: true,
-            role: "admin",
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-          },
-        },
-        onCreateHandle: handle,
+    const previousAllowlist = process.env.PLATFORM_ADMIN_EMAILS;
+    delete process.env.PLATFORM_ADMIN_EMAILS;
+    try {
+      // First user without an allowlist match gets no privileges even when the
+      // Better Auth document carries role "admin".
+      await tFresh.mutation(internal.auth.onCreate, {
+        model: "user",
+        doc: baseDoc("first-auth-id", "First", "first@example.com"),
       });
-    });
-    const createdUser = created as { _id: string; role?: string | null };
-    expect(createdUser.role).toBe("user");
-    const secondProfile = await tFresh.run((ctx) =>
-      ctx.db
-        .query("userProfile")
-        .withIndex("by_userId", (q) => q.eq("userId", createdUser._id))
-        .first(),
+      const firstProfile = await tFresh.run((ctx) =>
+        ctx.db
+          .query("userProfile")
+          .withIndex("by_userId", (q) => q.eq("userId", "first-auth-id"))
+          .first(),
+      );
+      expect(firstProfile?.privileges ?? []).toEqual([]);
+      const unaudited = await tFresh.run(async (ctx) => {
+        const rows = await ctx.db.query("auditEvents").collect();
+        return rows.filter((r) => r.action === "profile.bootstrapAdmin");
+      });
+      expect(unaudited).toHaveLength(0);
+
+      // Deleting all auth users and creating a new non-allowlisted first user
+      // must not re-arm platform admin via a first-user hook.
+      await tFresh.mutation(internal.auth.onCreate, {
+        model: "user",
+        doc: baseDoc("second-auth-id", "Second", "second@example.com"),
+      });
+      const secondProfile = await tFresh.run((ctx) =>
+        ctx.db
+          .query("userProfile")
+          .withIndex("by_userId", (q) => q.eq("userId", "second-auth-id"))
+          .first(),
+      );
+      expect(secondProfile?.privileges ?? []).toEqual([]);
+    } finally {
+      if (previousAllowlist === undefined) {
+        delete process.env.PLATFORM_ADMIN_EMAILS;
+      } else {
+        process.env.PLATFORM_ADMIN_EMAILS = previousAllowlist;
+      }
+    }
+  });
+
+  test("PLATFORM_ADMIN_EMAILS allowlist is trimmed/case-insensitive, audited, and idempotent", async () => {
+    const tFresh = convexTest(
+      schema,
+      import.meta.glob("../convex/**/*.{ts,tsx}"),
     );
-    expect(secondProfile?.privileges ?? []).not.toContain("platform.admin");
-    expect((await getBetterAuthUser(tFresh, createdUser._id))?.role).toBe(
-      "user",
-    );
+    tFresh.registerComponent("betterAuth", betterAuthSchema, betterAuthModules);
+    const previousAllowlist = process.env.PLATFORM_ADMIN_EMAILS;
+    // Empty entries ignored, mixed case/whitespace normalized.
+    process.env.PLATFORM_ADMIN_EMAILS =
+      "  , Alice@Example.COM ,,  bob@example.com  ";
+    try {
+      const profileId = await tFresh.mutation(
+        internal.identity.profiles.upsertProfileFromAuthUser,
+        {
+          authUserId: "allowlisted-1",
+          name: "Alice",
+          email: "alice@example.com",
+        },
+      );
+      const profile = await tFresh.run((ctx) =>
+        ctx.db.get("userProfile", profileId),
+      );
+      expect(profile?.privileges).toEqual(["platform.admin", "org.create"]);
+      const audits = await tFresh.run(async (ctx) => {
+        const rows = await ctx.db.query("auditEvents").collect();
+        return rows.filter(
+          (r) =>
+            r.action === "profile.bootstrapAdmin" && r.targetId === profileId,
+        );
+      });
+      expect(audits).toHaveLength(1);
+
+      // Replaying the idempotent upsert does not duplicate grants or audits.
+      await tFresh.mutation(
+        internal.identity.profiles.upsertProfileFromAuthUser,
+        {
+          authUserId: "allowlisted-1",
+          name: "Alice Updated",
+          email: "ALICE@example.com",
+        },
+      );
+      const replayAudits = await tFresh.run(async (ctx) => {
+        const rows = await ctx.db.query("auditEvents").collect();
+        return rows.filter(
+          (r) =>
+            r.action === "profile.bootstrapAdmin" && r.targetId === profileId,
+        );
+      });
+      expect(replayAudits).toHaveLength(1);
+
+      // Second allowlist entry matches case-insensitively as well.
+      const bobId = await tFresh.mutation(
+        internal.identity.profiles.upsertProfileFromAuthUser,
+        {
+          authUserId: "allowlisted-2",
+          name: "Bob",
+          email: "Bob@Example.com",
+        },
+      );
+      const bob = await tFresh.run((ctx) => ctx.db.get("userProfile", bobId));
+      expect(bob?.privileges).toEqual(["platform.admin", "org.create"]);
+
+      // Non-allowlisted email fails closed even when allowlist is configured.
+      const carolId = await tFresh.mutation(
+        internal.identity.profiles.upsertProfileFromAuthUser,
+        {
+          authUserId: "not-allowlisted",
+          name: "Carol",
+          email: "carol@example.com",
+        },
+      );
+      const carol = await tFresh.run((ctx) =>
+        ctx.db.get("userProfile", carolId),
+      );
+      expect(carol?.privileges ?? []).toEqual([]);
+    } finally {
+      if (previousAllowlist === undefined) {
+        delete process.env.PLATFORM_ADMIN_EMAILS;
+      } else {
+        process.env.PLATFORM_ADMIN_EMAILS = previousAllowlist;
+      }
+    }
   });
 });

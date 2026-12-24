@@ -11,7 +11,11 @@ import {
   type MutationCtx,
   type QueryCtx,
 } from "../_generated/server";
-import { claimGatewayFileIds } from "../filesGateway/claims";
+import { normalizeBoundedText } from "../content/moderation";
+import {
+  claimGatewayFileIds,
+  releaseGatewayFileClaimsByStorageIds,
+} from "../filesGateway/claims";
 import { writeAudit } from "../lib/audit";
 import { type Actor, authzMutation, authzQuery } from "../lib/authz";
 import {
@@ -29,11 +33,33 @@ async function findProfileByAuthSubject(
     .first();
 }
 
-async function hasAnyPlatformAdmin(
-  ctx: Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">,
-): Promise<boolean> {
-  const profiles = await ctx.db.query("userProfile").collect();
-  return profiles.some((p) => (p.privileges ?? []).includes("platform.admin"));
+const MAX_PROFILE_NAME_LENGTH = 200;
+
+/**
+ * Explicit bootstrap allowlist: PLATFORM_ADMIN_EMAILS is a comma-separated
+ * list of email addresses (trimmed, case-insensitive, empty entries ignored).
+ * Unset or empty means fail closed — no automatic platform admin promotion.
+ */
+function isAllowlistedPlatformAdminEmail(email: string): boolean {
+  const raw = process.env.PLATFORM_ADMIN_EMAILS;
+  if (!raw) return false;
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!normalizedEmail) return false;
+  const allowlist = raw
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry.length > 0);
+  if (allowlist.length === 0) return false;
+  return allowlist.includes(normalizedEmail);
+}
+
+function normalizeProfileName(raw: string): string {
+  const name = normalizeBoundedText(raw, "name", MAX_PROFILE_NAME_LENGTH);
+  if (!name) throw new ConvexError("Name must not be empty");
+  if (/[\p{Cc}]/u.test(name)) {
+    throw new ConvexError("name must not contain control characters");
+  }
+  return name;
 }
 
 async function countEffectivePlatformAdmins(
@@ -145,31 +171,61 @@ export const upsertProfileFromAuthUser = internalMutation({
     authUserId: v.string(),
     name: v.string(),
     email: v.string(),
-    roleHint: v.optional(v.union(v.literal("admin"), v.literal("client"))),
   },
   handler: async (ctx, args) => {
     const existing = await findProfileByAuthSubject(ctx, args.authUserId);
     if (existing) {
-      if (existing.name !== args.name || existing.email !== args.email) {
-        await ctx.db.patch("userProfile", existing._id, {
-          name: args.name,
-          email: args.email,
+      const patch: {
+        name?: string;
+        email?: string;
+        privileges?: Array<"platform.admin" | "org.create">;
+      } = {};
+      if (existing.name !== args.name) patch.name = args.name;
+      if (existing.email !== args.email) patch.email = args.email;
+      const canBootstrapExisting =
+        (existing.privileges ?? []).length === 0 &&
+        existing.accountDeletedAt === undefined &&
+        !isSuspendedProfile(existing) &&
+        isAllowlistedPlatformAdminEmail(args.email);
+      if (canBootstrapExisting) {
+        patch.privileges = ["platform.admin", "org.create"];
+      }
+      if (Object.keys(patch).length > 0) {
+        await ctx.db.patch("userProfile", existing._id, patch);
+      }
+      if (canBootstrapExisting) {
+        await writeAudit(ctx, {
+          action: "profile.bootstrapAdmin",
+          targetType: "userProfile",
+          targetId: existing._id,
+          details: args.email.trim().toLowerCase(),
         });
       }
       return existing._id;
     }
-    // Better Auth role only bootstraps the very first platform admin. Once
-    // any platform.admin profile exists, a BA roleHint of "admin" is never
-    // trusted (prevents re-arming after all auth users are deleted).
-    const isAdmin =
-      args.roleHint === "admin" && !(await hasAnyPlatformAdmin(ctx));
+    // Bootstrap platform admin only for explicitly allowlisted emails. Better
+    // Auth roles are never consulted. An active non-deleted profile with no
+    // privileges can be promoted once; replays are idempotent. Re-created auth
+    // users with an allowlisted email receive a fresh grant by configuration.
+    const bootstrapAdmin = isAllowlistedPlatformAdminEmail(args.email);
+    const privileges: Array<"platform.admin" | "org.create"> = bootstrapAdmin
+      ? ["platform.admin", "org.create"]
+      : [];
     const profileId = await ctx.db.insert("userProfile", {
       userId: args.authUserId,
       name: args.name,
       email: args.email,
-      privileges: isAdmin ? ["platform.admin", "org.create"] : [],
+      privileges,
       accountStatus: "active",
     });
+    if (bootstrapAdmin) {
+      await writeAudit(ctx, {
+        action: "profile.bootstrapAdmin",
+        targetType: "userProfile",
+        targetId: profileId,
+        details: args.email.trim().toLowerCase(),
+      });
+    }
     // Auto-join active organizations that opt new accounts in. Idempotent:
     // skip any existing membership for (organization, profile).
     const activeOrgs = await ctx.db
@@ -192,11 +248,19 @@ export const upsertProfileFromAuthUser = internalMutation({
         )
         .first();
       if (existingMembership) continue;
-      await ctx.db.insert("memberships", {
+      const membershipId = await ctx.db.insert("memberships", {
         organizationId: org._id,
         userProfileId: profileId,
         role: "member",
         status: "active",
+      });
+      await writeAudit(ctx, {
+        organizationId: org._id,
+        actorProfileId: profileId,
+        action: "member.autoJoined",
+        targetType: "membership",
+        targetId: membershipId,
+        details: `profile=${profileId}; role=member`,
       });
     }
     return profileId;
@@ -253,6 +317,7 @@ export const suspendProfileOnAuthDelete = internalMutation({
       accountStatus: "suspended",
       banReason: "Account deleted",
       banExpiresAt: undefined,
+      accountDeletedAt: Date.now(),
     });
   },
 });
@@ -300,23 +365,6 @@ export const setProfileBanState = internalMutation({
   },
   handler: async (ctx, args) => {
     await applyBanStateToProfile(ctx, args);
-  },
-});
-
-/** Sync Better Auth user.role from platform privileges ("admin" iff platform.admin). */
-export const syncAuthUserRole = internalMutation({
-  args: {
-    authUserId: v.string(),
-    role: v.union(v.literal("admin"), v.literal("user")),
-  },
-  handler: async (ctx, args) => {
-    await ctx.runMutation(components.betterAuth.adapter.updateOne, {
-      input: {
-        model: "user",
-        where: [{ field: "_id", value: args.authUserId }],
-        update: { role: args.role, updatedAt: Date.now() },
-      },
-    });
   },
 });
 
@@ -411,6 +459,7 @@ export const getMyRole = authzQuery({
 });
 
 export const updateMyProfile = authzMutation({
+  rateLimit: "updateMyProfile",
   args: {
     name: v.optional(v.string()),
     profilePic: v.optional(v.id("_storage")),
@@ -418,11 +467,10 @@ export const updateMyProfile = authzMutation({
   },
   handler: async (ctx, args) => {
     const profileId = ctx.actor.profile._id;
+    const previousProfilePic = ctx.actor.profile.profilePic;
     const patch: { name?: string; profilePic?: Id<"_storage"> } = {};
     if (args.name !== undefined) {
-      const name = args.name.trim();
-      if (!name) throw new ConvexError("Name must not be empty");
-      patch.name = name;
+      patch.name = normalizeProfileName(args.name);
     }
     if (args.profilePic !== undefined && args.profilePicFileId !== undefined) {
       throw new ConvexError(
@@ -452,6 +500,16 @@ export const updateMyProfile = authzMutation({
       const claimedFile = claimed[0];
       if (!claimedFile) throw new ConvexError("File not found");
       patch.profilePic = claimedFile.storageId;
+      if (
+        previousProfilePic !== undefined &&
+        previousProfilePic !== claimedFile.storageId
+      ) {
+        await releaseGatewayFileClaimsByStorageIds(ctx, {
+          storageIds: [previousProfilePic],
+          claimedByType: "userProfile",
+          claimedById: profileId,
+        });
+      }
     }
     if (Object.keys(patch).length > 0) {
       await ctx.db.patch("userProfile", profileId, patch);
@@ -466,6 +524,7 @@ export const updateMyProfile = authzMutation({
         action: "profile.updated",
         targetType: "userProfile",
         targetId: profileId,
+        details: Object.keys(patch).join(","),
       });
     }
   },
@@ -539,10 +598,17 @@ export const requestUnbanUser = authzMutation({
     requirePlatformAdmin(ctx.actor);
     const target = await ctx.db.get("userProfile", args.profileId);
     if (!target) throw new ConvexError("User profile not found");
-    if (target.banReason === "Account deleted") {
+    // Explicit tombstone set only by the Better Auth delete trigger. A normal
+    // ban whose reason text happens to be "Account deleted" is still liftable.
+    if (target.accountDeletedAt !== undefined) {
       throw new ConvexError("Cannot unban a deleted account");
     }
-    if (!isSuspendedProfile(target)) return;
+    const hasPersistedBanState =
+      target.accountStatus === "suspended" ||
+      target.banReason !== undefined ||
+      target.banExpiresAt !== undefined;
+    if (!hasPersistedBanState) return;
+    const previousReason = target.banReason;
     await ctx.db.patch("userProfile", args.profileId, {
       accountStatus: "active",
       banReason: undefined,
@@ -557,7 +623,7 @@ export const requestUnbanUser = authzMutation({
       action: "profile.unban",
       targetType: "userProfile",
       targetId: args.profileId,
-      details: target.banReason,
+      details: previousReason,
     });
   },
 });

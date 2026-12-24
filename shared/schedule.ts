@@ -13,6 +13,16 @@ import {
 
 const MS_PER_DAY = 86_400_000; // also exported by labTime.ts; keep a private copy here
 export const DEFAULT_OFFSET_MINUTES = 480; // Asia/Manila
+const MAX_DATE_MS = 8_640_000_000_000_000;
+
+function assertTimestamp(value: number, field = "timestamp"): number {
+  if (!Number.isSafeInteger(value) || Math.abs(value) > MAX_DATE_MS) {
+    throw new Error(
+      `${field} must be a safe-integer epoch-ms timestamp within Date range`,
+    );
+  }
+  return value;
+}
 
 function assertOffset(offsetMinutes: number): number {
   if (
@@ -27,10 +37,66 @@ function assertOffset(offsetMinutes: number): number {
   return offsetMinutes;
 }
 
+function assertBufferMinutes(bufferMinutes: number): number {
+  if (!Number.isInteger(bufferMinutes) || bufferMinutes < 0) {
+    throw new Error(
+      `bufferMinutes must be a non-negative integer, got ${bufferMinutes}`,
+    );
+  }
+  return bufferMinutes;
+}
+
+function assertFiniteNonNegative(value: number, field: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new Error(`${field} must be a non-negative finite number`);
+  }
+  return value;
+}
+
+interface DayKeyParts {
+  year: number;
+  month: number;
+  day: number;
+  utcMs: number;
+}
+
+function parseDayKeyParts(key: string): DayKeyParts {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key);
+  if (!m) throw new Error(`Invalid day key: ${key}`);
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    throw new Error(`Invalid day key: ${key}`);
+  }
+  const dt = new Date(0);
+  dt.setUTCHours(0, 0, 0, 0);
+  dt.setUTCFullYear(year, month - 1, day);
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    throw new Error(`Invalid day key: ${key}`);
+  }
+  return { year, month, day, utcMs: dt.getTime() };
+}
+
+function isKernelWindow(window: TimeWindow): boolean {
+  return (
+    Number.isSafeInteger(window.startTime) &&
+    Number.isSafeInteger(window.endTime) &&
+    Math.abs(window.startTime) <= MAX_DATE_MS &&
+    Math.abs(window.endTime) <= MAX_DATE_MS &&
+    window.endTime > window.startTime
+  );
+}
+
 export function startOfDayWithOffset(
   ts: number,
   offsetMinutes = DEFAULT_OFFSET_MINUTES,
 ): number {
+  assertTimestamp(ts, "ts");
   const off = assertOffset(offsetMinutes) * 60_000;
   return Math.floor((ts + off) / MS_PER_DAY) * MS_PER_DAY - off;
 }
@@ -39,28 +105,35 @@ export function dayKeyWithOffset(
   ts: number,
   offsetMinutes = DEFAULT_OFFSET_MINUTES,
 ): string {
+  assertTimestamp(ts, "ts");
   const off = assertOffset(offsetMinutes) * 60_000;
-  return new Date(ts + off).toISOString().slice(0, 10);
+  const shifted = ts + off;
+  if (Math.abs(shifted) > MAX_DATE_MS) {
+    throw new Error("timestamp is outside the supported Date range");
+  }
+  return new Date(shifted).toISOString().slice(0, 10);
 }
 
 export function weekdayWithOffset(
   ts: number,
   offsetMinutes = DEFAULT_OFFSET_MINUTES,
 ): number {
+  assertTimestamp(ts, "ts");
   const off = assertOffset(offsetMinutes) * 60_000;
-  return new Date(ts + off).getUTCDay();
+  const shifted = ts + off;
+  if (Math.abs(shifted) > MAX_DATE_MS) {
+    throw new Error("timestamp is outside the supported Date range");
+  }
+  return new Date(shifted).getUTCDay();
 }
 
 export function parseDayKeyWithOffset(
   key: string,
   offsetMinutes = DEFAULT_OFFSET_MINUTES,
 ): number {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key);
-  if (!m) throw new Error(`Invalid day key: ${key}`);
-  return (
-    Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) -
-    assertOffset(offsetMinutes) * 60_000
-  );
+  const { utcMs } = parseDayKeyParts(key);
+  const result = utcMs - assertOffset(offsetMinutes) * 60_000;
+  return assertTimestamp(result, "parsed day key");
 }
 
 // ---------------------------------------------------------------------------
@@ -105,16 +178,48 @@ export type RecurrenceRule =
     };
 
 function assertPositiveInt(value: number, field: string): number {
-  if (!Number.isInteger(value) || value < 1)
+  if (!Number.isSafeInteger(value) || value < 1)
     throw new Error(`${field} must be a positive integer`);
   return value;
 }
 
-function validateRule(rule: RecurrenceRule): void {
+export function validateRecurrenceRule(rule: RecurrenceRule): void {
+  if (typeof rule !== "object" || rule === null) {
+    throw new Error("recurrence rule must be an object");
+  }
+  const freq = (rule as { freq?: unknown }).freq;
+  if (
+    freq !== "daily" &&
+    freq !== "weekly" &&
+    freq !== "monthly" &&
+    freq !== "yearly"
+  ) {
+    throw new Error(`Unknown recurrence freq: ${String(freq)}`);
+  }
   assertPositiveInt(rule.interval, "interval");
   if (rule.count !== undefined) assertPositiveInt(rule.count, "count");
+  if (rule.until !== undefined) {
+    if (
+      !Number.isSafeInteger(rule.until) ||
+      Math.abs(rule.until) > MAX_DATE_MS
+    ) {
+      throw new Error(
+        "until must be a finite safe-integer timestamp within Date range",
+      );
+    }
+  }
+  if (rule.exdates !== undefined) {
+    if (!Array.isArray(rule.exdates)) {
+      throw new Error("exdates must be an array of timestamps");
+    }
+    for (const exdate of rule.exdates) {
+      if (!Number.isSafeInteger(exdate) || Math.abs(exdate) > MAX_DATE_MS) {
+        throw new Error("exdates must contain safe-integer timestamps");
+      }
+    }
+  }
   if (rule.freq === "weekly") {
-    if (rule.byWeekday.length === 0)
+    if (!Array.isArray(rule.byWeekday) || rule.byWeekday.length === 0)
       throw new Error("byWeekday must not be empty");
     for (const d of rule.byWeekday) {
       if (!Number.isInteger(d) || d < 0 || d > 6)
@@ -124,6 +229,9 @@ function validateRule(rule: RecurrenceRule): void {
       throw new Error("byWeekday has duplicates");
   }
   if (rule.freq === "monthly" || rule.freq === "yearly") {
+    if (!Array.isArray(rule.byMonthDay)) {
+      throw new Error("byMonthDay must be an array");
+    }
     if (rule.byMonthDay.length === 0 && !rule.byWeekdayOrdinal?.length)
       throw new Error(
         "byMonthDay must not be empty (unless byWeekdayOrdinal is used)",
@@ -139,6 +247,12 @@ function validateRule(rule: RecurrenceRule): void {
       throw new Error("byMonthDay has duplicates");
   }
   if (rule.freq === "monthly" || rule.freq === "yearly") {
+    if (rule.byWeekdayOrdinal !== undefined) {
+      if (!Array.isArray(rule.byWeekdayOrdinal)) {
+        throw new Error("byWeekdayOrdinal must be an array");
+      }
+    }
+    const seenOrdinals = new Set<string>();
     for (const o of rule.byWeekdayOrdinal ?? []) {
       if (!Number.isInteger(o.weekday) || o.weekday < 0 || o.weekday > 6) {
         throw new Error(
@@ -155,10 +269,16 @@ function validateRule(rule: RecurrenceRule): void {
           `byWeekdayOrdinal ordinal must be in [-5..-1] or [1..5], got ${o.ordinal}`,
         );
       }
+      const key = `${o.weekday}:${o.ordinal}`;
+      if (seenOrdinals.has(key)) {
+        throw new Error("byWeekdayOrdinal has duplicates");
+      }
+      seenOrdinals.add(key);
     }
   }
   if (rule.freq === "yearly" && rule.byMonth) {
-    if (rule.byMonth.length === 0) throw new Error("byMonth must not be empty");
+    if (!Array.isArray(rule.byMonth) || rule.byMonth.length === 0)
+      throw new Error("byMonth must not be empty");
     for (const m of rule.byMonth) {
       if (!Number.isInteger(m) || m < 1 || m > 12)
         throw new Error(`byMonth values must be 1..12, got ${m}`);
@@ -215,9 +335,24 @@ export function expandRecurrence(args: {
   const { rule, firstStartTime, firstEndTime } = args;
   const offset = args.offsetMinutes ?? DEFAULT_OFFSET_MINUTES;
   assertOffset(offset);
-  validateRule(rule);
+  assertTimestamp(firstStartTime, "firstStartTime");
+  assertTimestamp(firstEndTime, "firstEndTime");
+  validateRecurrenceRule(rule);
   if (!isValidWindow({ startTime: firstStartTime, endTime: firstEndTime })) {
     throw new Error("first window must satisfy start < end");
+  }
+  if (args.rangeStart !== undefined) {
+    assertTimestamp(args.rangeStart, "rangeStart");
+  }
+  if (args.rangeEndExclusive !== undefined) {
+    assertTimestamp(args.rangeEndExclusive, "rangeEndExclusive");
+  }
+  if (
+    args.rangeStart !== undefined &&
+    args.rangeEndExclusive !== undefined &&
+    args.rangeStart >= args.rangeEndExclusive
+  ) {
+    throw new Error("rangeStart must be before rangeEndExclusive");
   }
   const maxOccurrences = args.maxOccurrences ?? 1000;
   assertPositiveInt(maxOccurrences, "maxOccurrences");
@@ -334,6 +469,38 @@ export type OpeningHours = Partial<
   Record<number, OpeningWindow | OpeningWindow[] | null>
 >;
 
+function assertOpeningWindow(w: OpeningWindow): void {
+  if (
+    !w ||
+    typeof w !== "object" ||
+    !Number.isInteger(w.openMinute) ||
+    !Number.isInteger(w.closeMinute) ||
+    w.openMinute < 0 ||
+    w.openMinute > 1439 ||
+    w.closeMinute < 0 ||
+    w.closeMinute > 1440
+  ) {
+    throw new Error(`Invalid opening window for weekday: ${JSON.stringify(w)}`);
+  }
+}
+
+export function validateOpeningHours(hours: OpeningHours): void {
+  if (typeof hours !== "object" || hours === null || Array.isArray(hours)) {
+    throw new Error("openingHours must be an object keyed by weekday 0..6");
+  }
+  for (const key of Object.keys(hours)) {
+    if (!/^[0-6]$/.test(key)) {
+      throw new Error(
+        `Invalid opening-hours weekday key: ${key} (expected 0..6)`,
+      );
+    }
+    const entry = hours[Number(key) as keyof OpeningHours];
+    if (entry === undefined || entry === null) continue;
+    const entries = Array.isArray(entry) ? entry : [entry];
+    for (const w of entries) assertOpeningWindow(w);
+  }
+}
+
 function openingIntervalsForDay(
   dayStart: number,
   hours: OpeningHours,
@@ -344,18 +511,7 @@ function openingIntervalsForDay(
   const entries = Array.isArray(entry) ? entry : [entry];
   const intervals: Array<{ start: number; end: number }> = [];
   for (const w of entries) {
-    if (
-      !Number.isInteger(w.openMinute) ||
-      !Number.isInteger(w.closeMinute) ||
-      w.openMinute < 0 ||
-      w.openMinute > 1439 ||
-      w.closeMinute < 0 ||
-      w.closeMinute > 1440
-    ) {
-      throw new Error(
-        `Invalid opening window for weekday: ${JSON.stringify(w)}`,
-      );
-    }
+    assertOpeningWindow(w);
     const effectiveClose =
       w.closeMinute <= w.openMinute ? w.closeMinute + 1440 : w.closeMinute;
     intervals.push({
@@ -363,7 +519,36 @@ function openingIntervalsForDay(
       end: dayStart + effectiveClose * 60_000,
     });
   }
-  return intervals.sort((a, b) => a.start - b.start);
+  return intervals.sort((a, b) => a.start - b.start || a.end - b.end);
+}
+
+function mergedOpeningIntervals(
+  hours: OpeningHours,
+  offsetMinutes: number,
+  firstDayStart: number,
+  dayCount: number,
+): Array<{ start: number; end: number }> {
+  const intervals: Array<{ start: number; end: number }> = [];
+  for (let day = 0; day < dayCount; day++) {
+    intervals.push(
+      ...openingIntervalsForDay(
+        firstDayStart + day * MS_PER_DAY,
+        hours,
+        offsetMinutes,
+      ),
+    );
+  }
+  intervals.sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const iv of intervals) {
+    const last = merged[merged.length - 1];
+    if (last && iv.start <= last.end) {
+      last.end = Math.max(last.end, iv.end);
+    } else {
+      merged.push({ start: iv.start, end: iv.end });
+    }
+  }
+  return merged;
 }
 
 export function windowWithinOpeningHours(
@@ -371,14 +556,23 @@ export function windowWithinOpeningHours(
   hours: OpeningHours,
   offsetMinutes = DEFAULT_OFFSET_MINUTES,
 ): boolean {
-  if (!isValidWindow(window)) return false;
-  const dayStart = startOfDayWithOffset(window.startTime, offsetMinutes);
-  // Check today's windows and yesterday's (for cross-midnight spillover).
-  const intervals = [
-    ...openingIntervalsForDay(dayStart - MS_PER_DAY, hours, offsetMinutes),
-    ...openingIntervalsForDay(dayStart, hours, offsetMinutes),
-  ];
-  return intervals.some(
+  if (!isKernelWindow(window)) return false;
+  const offset = assertOffset(offsetMinutes);
+  validateOpeningHours(hours);
+  const dayStart = startOfDayWithOffset(window.startTime, offset);
+  const endDay = startOfDayWithOffset(window.endTime, offset);
+  const spanDays = Math.ceil((endDay - dayStart) / MS_PER_DAY);
+  if (spanDays > 20_000) return false;
+  // Include the previous day for cross-midnight spillover, and every day the
+  // candidate touches; merge contiguous per-day intervals so multi-day / 24-7
+  // opening schedules contain windows spanning multiple days.
+  const merged = mergedOpeningIntervals(
+    hours,
+    offset,
+    dayStart - MS_PER_DAY,
+    spanDays + 3,
+  );
+  return merged.some(
     (iv) => window.startTime >= iv.start && window.endTime <= iv.end,
   );
 }
@@ -389,11 +583,19 @@ export function hasBlackoutOverlap(
   offsetMinutes = DEFAULT_OFFSET_MINUTES,
 ): boolean {
   if (!isValidWindow(window)) return false;
-  const blocked = new Set(blackoutDayKeys);
+  const offset = assertOffset(offsetMinutes);
+  const blocked = new Set<string>();
+  for (const key of blackoutDayKeys) {
+    if (typeof key !== "string") {
+      throw new Error("blackoutDayKeys must be date strings");
+    }
+    parseDayKeyParts(key);
+    blocked.add(key);
+  }
   if (blocked.size === 0) return false;
-  let dayStart = startOfDayWithOffset(window.startTime, offsetMinutes);
+  let dayStart = startOfDayWithOffset(window.startTime, offset);
   for (let i = 0; i < 3660 && dayStart < window.endTime; i++) {
-    if (blocked.has(dayKeyWithOffset(dayStart + 1, offsetMinutes))) return true;
+    if (blocked.has(dayKeyWithOffset(dayStart + 1, offset))) return true;
     dayStart += MS_PER_DAY;
   }
   return false;
@@ -403,13 +605,16 @@ export function bufferedWindow(
   window: TimeWindow,
   bufferMinutes: number,
 ): TimeWindow {
-  if (!Number.isInteger(bufferMinutes) || bufferMinutes < 0) {
-    throw new Error(
-      `bufferMinutes must be a non-negative integer, got ${bufferMinutes}`,
-    );
+  const minutes = assertBufferMinutes(bufferMinutes);
+  if (!isKernelWindow(window)) {
+    throw new Error("window must be a valid half-open interval");
   }
-  const ms = bufferMinutes * 60_000;
-  return { startTime: window.startTime - ms, endTime: window.endTime + ms };
+  const ms = minutes * 60_000;
+  const startTime = window.startTime - ms;
+  const endTime = window.endTime + ms;
+  assertTimestamp(startTime, "buffered startTime");
+  assertTimestamp(endTime, "buffered endTime");
+  return { startTime, endTime };
 }
 
 // ---------------------------------------------------------------------------
@@ -432,9 +637,29 @@ export function checkWindowAvailability(args: {
   availableDays?: ReadonlyArray<number>;
   offsetMinutes?: number;
 }): { available: boolean; reasons: AvailabilityReason[] } {
-  const offset = args.offsetMinutes ?? DEFAULT_OFFSET_MINUTES;
+  const offset = assertOffset(args.offsetMinutes ?? DEFAULT_OFFSET_MINUTES);
   const reasons: AvailabilityReason[] = [];
-  if (!isValidWindow(args.candidate))
+  if (args.bufferMinutes !== undefined) {
+    assertBufferMinutes(args.bufferMinutes);
+  }
+  if (args.availableDays !== undefined) {
+    for (const day of args.availableDays) {
+      if (!Number.isInteger(day) || day < 0 || day > 6) {
+        throw new Error(`availableDays values must be 0..6, got ${day}`);
+      }
+    }
+  }
+  if (args.openingHours !== undefined) {
+    validateOpeningHours(args.openingHours);
+  }
+  for (const window of args.existing) {
+    if (!isKernelWindow(window)) {
+      throw new Error(
+        "existing windows must satisfy start < end with safe integer timestamps",
+      );
+    }
+  }
+  if (!isKernelWindow(args.candidate))
     return { available: false, reasons: ["invalid-window"] };
 
   if (
@@ -458,9 +683,10 @@ export function checkWindowAvailability(args: {
   ) {
     reasons.push("outside-opening-hours");
   }
-  const probe = args.bufferMinutes
-    ? bufferedWindow(args.candidate, args.bufferMinutes)
-    : args.candidate;
+  const probe =
+    args.bufferMinutes !== undefined && args.bufferMinutes > 0
+      ? bufferedWindow(args.candidate, args.bufferMinutes)
+      : args.candidate;
   if (args.existing.some((w) => overlaps(probe, w))) reasons.push("overlap");
 
   return { available: reasons.length === 0, reasons };
@@ -480,14 +706,22 @@ export function applyOccurrenceOverrides(
   windows: ReadonlyArray<TimeWindow>,
   overrides: ReadonlyArray<OccurrenceOverride>,
 ): TimeWindow[] {
+  for (const window of windows) {
+    if (!isKernelWindow(window)) {
+      throw new Error(
+        "windows must satisfy start < end with safe integer timestamps",
+      );
+    }
+  }
   const byOriginal = new Map<number, OccurrenceOverride>();
   for (const o of overrides) {
+    assertTimestamp(o.originalStartTime, "originalStartTime");
     if (byOriginal.has(o.originalStartTime)) {
       throw new Error(
         `duplicate override for occurrence at ${o.originalStartTime}`,
       );
     }
-    if (o.replacement !== null && !isValidWindow(o.replacement)) {
+    if (o.replacement !== null && !isKernelWindow(o.replacement)) {
       throw new Error(
         `override replacement at ${o.originalStartTime} must satisfy start < end`,
       );
@@ -536,7 +770,26 @@ export function evaluateBookingWindow(args: {
   maxDurationMinutes?: number;
 }): { allowed: boolean; reasons: BookingWindowReason[] } {
   const reasons: BookingWindowReason[] = [];
-  if (!isValidWindow(args.candidate))
+  assertTimestamp(args.now, "now");
+  if (args.registrationOpensAt !== undefined) {
+    assertTimestamp(args.registrationOpensAt, "registrationOpensAt");
+  }
+  if (args.registrationClosesAt !== undefined) {
+    assertTimestamp(args.registrationClosesAt, "registrationClosesAt");
+  }
+  if (args.minAdvanceMinutes !== undefined) {
+    assertFiniteNonNegative(args.minAdvanceMinutes, "minAdvanceMinutes");
+  }
+  if (args.maxAdvanceMinutes !== undefined) {
+    assertFiniteNonNegative(args.maxAdvanceMinutes, "maxAdvanceMinutes");
+  }
+  if (args.minDurationMinutes !== undefined) {
+    assertFiniteNonNegative(args.minDurationMinutes, "minDurationMinutes");
+  }
+  if (args.maxDurationMinutes !== undefined) {
+    assertFiniteNonNegative(args.maxDurationMinutes, "maxDurationMinutes");
+  }
+  if (!isKernelWindow(args.candidate))
     return { allowed: false, reasons: ["invalid-window"] };
   if (
     args.registrationOpensAt !== undefined &&
@@ -618,15 +871,68 @@ export function findEarliestSlot(args: {
   availableDays?: ReadonlyArray<number>;
   offsetMinutes?: number;
 }): TimeWindow | null {
-  if (!Number.isFinite(args.durationMs) || args.durationMs <= 0) {
-    throw new Error("durationMs must be positive");
+  if (!Number.isSafeInteger(args.durationMs) || args.durationMs <= 0) {
+    throw new Error("durationMs must be a positive safe integer");
   }
-  const offset = args.offsetMinutes ?? DEFAULT_OFFSET_MINUTES;
+  const offset = assertOffset(args.offsetMinutes ?? DEFAULT_OFFSET_MINUTES);
+  assertTimestamp(args.earliestStart, "earliestStart");
+  assertTimestamp(args.latestEnd, "latestEnd");
+  const bufferMinutes =
+    args.bufferMinutes === undefined
+      ? 0
+      : assertBufferMinutes(args.bufferMinutes);
   const capacity = args.capacityQuantity ?? 1;
+  if (!Number.isSafeInteger(capacity) || capacity < 0) {
+    throw new Error("capacityQuantity must be a non-negative safe integer");
+  }
   const quantified: ReadonlyArray<QuantifiedWindow> =
     args.quantifiedExisting ??
     args.existing.map((w) => ({ ...w, quantity: 1 }));
-  const bufferMs = (args.bufferMinutes ?? 0) * 60_000;
+  for (const w of quantified) {
+    if (!isKernelWindow(w)) {
+      throw new Error(
+        "quantified windows must satisfy start < end with safe integer timestamps",
+      );
+    }
+    if (!Number.isSafeInteger(w.quantity) || w.quantity < 0) {
+      throw new Error(
+        "quantified window quantity must be a non-negative safe integer",
+      );
+    }
+  }
+  if (args.availableDays !== undefined) {
+    for (const day of args.availableDays) {
+      if (!Number.isInteger(day) || day < 0 || day > 6) {
+        throw new Error(`availableDays values must be 0..6, got ${day}`);
+      }
+    }
+  }
+  if (args.blackoutDayKeys !== undefined) {
+    for (const key of args.blackoutDayKeys) {
+      if (typeof key !== "string") {
+        throw new Error("blackoutDayKeys must be date strings");
+      }
+      parseDayKeyParts(key);
+    }
+  }
+  if (args.openingHours !== undefined) {
+    validateOpeningHours(args.openingHours);
+    const firstDay = startOfDayWithOffset(args.earliestStart, offset);
+    const scanDays = Math.min(
+      20_000,
+      Math.ceil(args.durationMs / MS_PER_DAY) + 10,
+    );
+    const merged = mergedOpeningIntervals(
+      args.openingHours,
+      offset,
+      firstDay - MS_PER_DAY,
+      scanDays + 2,
+    );
+    if (merged.length === 0) return null;
+    const maxCoverage = Math.max(...merged.map((iv) => iv.end - iv.start));
+    if (maxCoverage < args.durationMs) return null;
+  }
+  if (args.latestEnd <= args.earliestStart) return null;
 
   let cursor = args.earliestStart;
   for (let iter = 0; iter < 10_000; iter++) {
@@ -645,12 +951,7 @@ export function findEarliestSlot(args: {
       offsetMinutes: offset,
     });
     const probe =
-      bufferMs > 0
-        ? {
-            startTime: candidate.startTime - bufferMs,
-            endTime: candidate.endTime + bufferMs,
-          }
-        : candidate;
+      bufferMinutes > 0 ? bufferedWindow(candidate, bufferMinutes) : candidate;
     const capacityOk = canFitQuantity(quantified, probe, 1, capacity);
     const reasons = [
       ...base.reasons,
@@ -665,7 +966,8 @@ export function findEarliestSlot(args: {
         args.openingHours,
         offset,
       );
-      if (n !== null && n > cursor) jumps.push(n);
+      if (n === null) return null;
+      if (n > cursor) jumps.push(n);
     }
     if (
       reasons.includes("weekday-not-allowed") ||
@@ -685,7 +987,7 @@ export function findEarliestSlot(args: {
     }
     if (!capacityOk) {
       for (const w of quantified) {
-        if (overlaps(probe, w)) jumps.push(w.endTime + bufferMs);
+        if (overlaps(probe, w)) jumps.push(w.endTime + bufferMinutes * 60_000);
       }
     }
     const validJumps = jumps.filter((j) => j > cursor);

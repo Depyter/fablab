@@ -18,6 +18,11 @@ import {
   taxExclusiveCents,
 } from "../shared/verified/basisPoints";
 import { flushScheduledFunctions, setupUsers } from "./helper";
+import { enableUnmoderatedTextForTests } from "./testEnv";
+
+// Conformance scenario creates benign catalog/booking text; text moderation is
+// covered fail-closed in phase7ModerationQueue.test.ts.
+enableUnmoderatedTextForTests();
 
 const HOUR = 3600_000;
 const DAY = 86_400_000;

@@ -2,7 +2,16 @@ import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
-import { flushScheduledFunctions, setupUsers } from "./helper";
+import {
+  flushScheduledFunctions,
+  resolveTestSubject,
+  setupUsers,
+} from "./helper";
+import { enableUnmoderatedTextForTests } from "./testEnv";
+
+// Phase 2 events/catalog fixtures create benign text content; text moderation
+// is covered fail-closed in phase7ModerationQueue.test.ts.
+enableUnmoderatedTextForTests();
 
 const HOUR = 3600_000;
 const DAY = 86_400_000;
@@ -509,7 +518,9 @@ describe("Phase 2 files gateway", () => {
     const harleyId = await ctx.t.run(async (c) => {
       const p = await c.db
         .query("userProfile")
-        .withIndex("by_userId", (q) => q.eq("userId", "1"))
+        .withIndex("by_userId", (q) =>
+          q.eq("userId", resolveTestSubject(ctx.t, "1")),
+        )
         .first();
       if (!p) throw new Error("harley profile missing");
       return p._id;

@@ -245,6 +245,17 @@ describe("webhook crypto kernel", () => {
       "https://100.64.0.1/hook",
       "https://0.0.0.0/hook",
       "https://255.255.255.255/hook",
+      "https://192.0.0.1/hook",
+      "https://192.0.0.168/hook",
+      "https://192.0.2.1/hook",
+      "https://192.88.99.1/hook",
+      "https://198.18.0.1/hook",
+      "https://198.19.255.255/hook",
+      "https://198.51.100.1/hook",
+      "https://203.0.113.1/hook",
+      "https://224.0.0.1/hook",
+      "https://239.255.255.250/hook",
+      "https://240.0.0.1/hook",
       "https://[::1]/hook",
       "https://[0:0:0:0:0:0:0:1]/hook",
       "https://[::]/hook",
@@ -254,9 +265,44 @@ describe("webhook crypto kernel", () => {
       "https://[::ffff:127.0.0.1]/hook",
       "https://[::ffff:10.0.0.1]/hook",
       "https://[::ffff:169.254.169.254]/hook",
+      "https://[::ffff:8.8.8.8]/hook",
+      "https://[64:ff9b::1]/hook",
+      "https://[64:ff9b:1::1]/hook",
+      "https://[100::1]/hook",
+      "https://[2001::1]/hook",
+      "https://[2001:2::1]/hook",
+      "https://[2001:20::1]/hook",
+      "https://[2001:2f::1]/hook",
+      "https://[2001:db8::1]/hook",
+      "https://[2002::1]/hook",
+      "https://[fec0::1]/hook",
+      "https://[ff02::1]/hook",
+      "https://example.localdomain/hook",
+      "https://example.home.arpa/hook",
+      "https://printer.lan/hook",
+      "https://server.corp/hook",
+      "https://server.intranet/hook",
+      "https://server.private/hook",
+      "https://server.home/hook",
+      "https://server.test/hook",
+      "https://server.invalid/hook",
+      "https://singlelabel/hook",
     ]) {
       expect(() => validateWebhookUrl(bad), bad).toThrow();
     }
+    // Public ranges outside the special-purpose deny list remain valid.
+    expect(validateWebhookUrl("https://192.0.1.1/hook")).toBe(
+      "https://192.0.1.1/hook",
+    );
+    expect(validateWebhookUrl("https://198.20.0.1/hook")).toBe(
+      "https://198.20.0.1/hook",
+    );
+    expect(validateWebhookUrl("https://[2001:4860:4860::8888]/hook")).toBe(
+      "https://[2001:4860:4860::8888]/hook",
+    );
+    expect(validateWebhookUrl("https://[2001:db9::1]/hook")).toBe(
+      "https://[2001:db9::1]/hook",
+    );
   });
 
   it("throws on invalid signing inputs", () => {

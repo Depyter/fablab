@@ -13,8 +13,8 @@ import type { Doc, Id } from "../_generated/dataModel";
 import {
   type Actor,
   authzQuery,
-  getMembership,
   requireOrganization,
+  resolveDefaultOrganizationMembership,
 } from "../lib/authz";
 import { isSuspendedProfile } from "../lib/profileHelpers";
 
@@ -71,21 +71,18 @@ export const getStaffInbox = authzQuery({
     }
 
     // Money to verify: participant-submitted payments awaiting staff
-    // confirmation, newest first. Payments has no by_org_status index, so
-    // an org-indexed scan filtered to unverified rows and bounded by
-    // take(25) is the bounded alternative. Refund-kind rows are excluded:
-    // they are staff-issued, never participant-submitted money to verify.
+    // confirmation, newest first, via the bounded org+status+kind index.
+    // Refund-kind rows are excluded by the index predicate: they are
+    // staff-issued, never participant-submitted money to verify.
     const unverifiedPayments = await ctx.db
       .query("payments")
-      .withIndex("by_org", (q) => q.eq("organizationId", org._id))
-      .order("desc")
-      // eslint-disable-next-line @convex-dev/no-filter-in-query -- no by_org_status index on payments; org-indexed + take(25) bounds the scan
-      .filter((q) =>
-        q.and(
-          q.eq(q.field("status"), "unverified"),
-          q.eq(q.field("kind"), "payment"),
-        ),
+      .withIndex("by_org_status_kind", (q) =>
+        q
+          .eq("organizationId", org._id)
+          .eq("status", "unverified")
+          .eq("kind", "payment"),
       )
+      .order("desc")
       .take(SECTION_LIMIT);
     const moneyToVerify = [];
     for (const payment of unverifiedPayments) {
@@ -261,18 +258,24 @@ export const getStaffInbox = authzQuery({
       });
     }
 
-    // Delivery failures: dead-lettered domain events (consumedAt stays 0
-    // and attempts exhausted), failed/dead webhook deliveries, and
-    // dead-lettered notifications. Counts are bounded by the scan window:
-    // countsCapped is true when any candidate scan hit its take cap, in
-    // which case the counts describe only the recent window scanned.
+    // Delivery failures: dead-lettered domain events (explicit
+    // deadLetteredAt marker; legacy fallback covers rows dead-lettered before
+    // that marker existed — consumedAt set, attempts exhausted, lastError
+    // present), failed/dead webhook deliveries, and dead-lettered
+    // notifications. Counts are bounded by the scan window: countsCapped is
+    // true when any candidate scan hit its take cap, in which case the counts
+    // describe only the recent window scanned.
     const recentDomainEvents = await ctx.db
       .query("domainEvents")
       .withIndex("by_org", (q) => q.eq("organizationId", org._id))
       .order("desc")
       .take(SCAN_LIMIT);
     const deadDomainEvents = recentDomainEvents.filter(
-      (event) => event.consumedAt === 0 && event.attempts >= 5,
+      (event) =>
+        event.deadLetteredAt !== undefined ||
+        (event.consumedAt !== 0 &&
+          event.attempts >= 5 &&
+          Boolean(event.lastError)),
     );
 
     const recentWebhookDeliveries = await ctx.db
@@ -303,9 +306,11 @@ export const getStaffInbox = authzQuery({
     // are bounded: each candidate scan is capped (tagged by_org desc,
     // untagged by_status desc), so flaggedCount/pendingCount describe the
     // scanned windows only and countsCapped flags a hit cap. Untagged
-    // (pre-claim) uploads count only when the uploader is an active org
-    // member whose profile is not suspended, mirroring
-    // filesGateway/admin visibility.
+    // (pre-claim) uploads count only when the uploader profile exists and is
+    // not suspended AND the uploader's default active organization (oldest
+    // active membership in an active org, mirroring authz default resolution)
+    // is the staff org; platform admins retain visibility. Tagged files from
+    // another organization are never included.
     const taggedFiles = await ctx.db
       .query("fileRecords")
       .withIndex("by_org", (q) => q.eq("organizationId", org._id))
@@ -326,20 +331,31 @@ export const getStaffInbox = authzQuery({
       untaggedFlaggedCandidates.length >= SCAN_LIMIT ||
       untaggedPendingCandidates.length >= SCAN_LIMIT;
 
-    const activeMemberCache = new Map<Id<"userProfile">, boolean>();
-    const isActiveMember = async (
-      profileId: Id<"userProfile">,
+    const platformAdmin = hasPlatformPrivilege(
+      ctx.actor.profile.privileges,
+      "platform.admin",
+    );
+    const untaggedVisibilityCache = new Map<Id<"userProfile">, boolean>();
+    const canStaffSeeUntaggedUpload = async (
+      uploaderId: Id<"userProfile">,
     ): Promise<boolean> => {
-      const cached = activeMemberCache.get(profileId);
+      const cached = untaggedVisibilityCache.get(uploaderId);
       if (cached !== undefined) return cached;
-      const profile = await ctx.db.get("userProfile", profileId);
-      let active = false;
-      if (profile && !isSuspendedProfile(profile)) {
-        const membership = await getMembership(ctx, org._id, profileId);
-        active = membership?.status === "active";
+      const uploader = await ctx.db.get("userProfile", uploaderId);
+      let visible = false;
+      if (uploader && !isSuspendedProfile(uploader)) {
+        if (platformAdmin) {
+          visible = true;
+        } else {
+          const defaultOrg = await resolveDefaultOrganizationMembership(
+            ctx,
+            uploaderId,
+          );
+          visible = defaultOrg?.organization._id === org._id;
+        }
       }
-      activeMemberCache.set(profileId, active);
-      return active;
+      untaggedVisibilityCache.set(uploaderId, visible);
+      return visible;
     };
 
     const flaggedById = new Map<string, Doc<"fileRecords">>();
@@ -351,7 +367,7 @@ export const getStaffInbox = authzQuery({
     for (const file of untaggedFlaggedCandidates) {
       if (file.organizationId !== undefined) continue;
       if (file.moderationStatus !== "flagged") continue;
-      if (!(await isActiveMember(file.uploadedBy))) continue;
+      if (!(await canStaffSeeUntaggedUpload(file.uploadedBy))) continue;
       flaggedById.set(file._id, file);
     }
     const flaggedCombined = [...flaggedById.values()].sort(
@@ -382,7 +398,7 @@ export const getStaffInbox = authzQuery({
     for (const file of untaggedPendingCandidates) {
       if (file.organizationId !== undefined) continue;
       if (file.moderationStatus !== "pending") continue;
-      if (!(await isActiveMember(file.uploadedBy))) continue;
+      if (!(await canStaffSeeUntaggedUpload(file.uploadedBy))) continue;
       pendingFileCount++;
     }
 

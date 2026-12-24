@@ -4,6 +4,7 @@
 import { ConvexError, v } from "convex/values";
 import { retryBackoffSeconds } from "../../shared/notifications";
 import { applyQuietHoursZoned } from "../../shared/zonedTime";
+import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import { internalMutation, type MutationCtx } from "../_generated/server";
 import { writeAudit } from "../lib/audit";
@@ -59,6 +60,8 @@ async function hasActiveOrgMembership(
   organizationId: Id<"organizations">,
   userProfileId: Id<"userProfile">,
 ): Promise<boolean> {
+  const org = await ctx.db.get("organizations", organizationId);
+  if (org?.status !== "active") return false;
   const membership = await ctx.db
     .query("memberships")
     .withIndex("by_org_user", (q) =>
@@ -84,46 +87,147 @@ async function quietDeferredAt(
   });
 }
 
+const CANCEL_DRAIN_PAGE_SIZE = 100;
+const CANCEL_DRAIN_INLINE_BATCHES = 20; // up to 2000 rows per mutation
+
+interface CancelAggregateArgs {
+  organizationId: Id<"organizations">;
+  aggregateType: string;
+  aggregateId: string;
+}
+
+async function drainPendingNotificationsForAggregate(
+  ctx: { db: MutationCtx["db"] },
+  args: CancelAggregateArgs,
+  reason: string,
+  cursor?: string | null,
+): Promise<{ cancelled: number; nextCursor: string | null }> {
+  let cancelled = 0;
+  let currentCursor: string | null = cursor ?? null;
+  for (let batch = 0; batch < CANCEL_DRAIN_INLINE_BATCHES; batch++) {
+    const page = await ctx.db
+      .query("notifications")
+      .withIndex("by_org_aggregate", (q) =>
+        q
+          .eq("organizationId", args.organizationId)
+          .eq("aggregateType", args.aggregateType)
+          .eq("aggregateId", args.aggregateId),
+      )
+      .paginate({ numItems: CANCEL_DRAIN_PAGE_SIZE, cursor: currentCursor });
+    for (const row of page.page) {
+      if (row.status !== "pending") continue;
+      await ctx.db.patch("notifications", row._id, {
+        status: "cancelled",
+        lastError: reason,
+      });
+      cancelled++;
+    }
+    if (page.isDone) {
+      currentCursor = null;
+      break;
+    }
+    currentCursor = page.continueCursor;
+  }
+  return { cancelled, nextCursor: currentCursor };
+}
+
+async function auditAggregateNotificationCancellation(
+  ctx: { db: MutationCtx["db"] },
+  args: CancelAggregateArgs,
+  cancelled: number,
+  reason: string,
+): Promise<void> {
+  if (cancelled <= 0) return;
+  await writeAudit(ctx, {
+    organizationId: args.organizationId,
+    action: "notifications.cancelledForAggregate",
+    targetType: "notificationBatch",
+    targetId: args.aggregateId,
+    details: `cancelled=${cancelled} reason=${reason}`,
+  });
+}
+
 /** Cancels all pending notifications for a cancelled/rejected aggregate. */
 export async function cancelNotificationsForAggregate(
-  ctx: { db: MutationCtx["db"] },
-  args: {
-    organizationId: Id<"organizations">;
-    aggregateType: string;
-    aggregateId: string;
-    reason?: string;
+  ctx: {
+    db: MutationCtx["db"];
+    scheduler?: Pick<MutationCtx["scheduler"], "runAfter">;
   },
+  args: CancelAggregateArgs & { reason?: string },
+  options?: { reason?: string },
 ): Promise<number> {
-  const rows = await ctx.db
-    .query("notifications")
-    .withIndex("by_org_aggregate", (q) =>
-      q
-        .eq("organizationId", args.organizationId)
-        .eq("aggregateType", args.aggregateType)
-        .eq("aggregateId", args.aggregateId),
-    )
-    .take(500);
-  const reason = args.reason ?? "Aggregate cancelled";
-  let cancelled = 0;
-  for (const row of rows) {
-    if (row.status !== "pending") continue;
-    await ctx.db.patch("notifications", row._id, {
-      status: "cancelled",
-      lastError: reason,
-    });
-    cancelled++;
+  const reason = options?.reason ?? args.reason ?? "Aggregate cancelled";
+  const result = await drainPendingNotificationsForAggregate(ctx, args, reason);
+  let total = result.cancelled;
+  if (result.nextCursor !== null) {
+    if (ctx.scheduler) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.notify.queue.cancelNotificationsForAggregateBatch,
+        {
+          organizationId: args.organizationId,
+          aggregateType: args.aggregateType,
+          aggregateId: args.aggregateId,
+          reason,
+          cursor: result.nextCursor,
+        },
+      );
+    } else {
+      // Defensive fallback for callers without a scheduler: keep draining.
+      let cursor: string | null = result.nextCursor;
+      while (cursor !== null) {
+        const more = await drainPendingNotificationsForAggregate(
+          ctx,
+          args,
+          reason,
+          cursor,
+        );
+        total += more.cancelled;
+        cursor = more.nextCursor;
+      }
+    }
   }
-  if (cancelled > 0) {
-    await writeAudit(ctx, {
-      organizationId: args.organizationId,
-      action: "notifications.cancelledForAggregate",
-      targetType: "notificationBatch",
-      targetId: args.aggregateId,
-      details: `cancelled=${cancelled} reason=${reason}`,
-    });
-  }
-  return cancelled;
+  await auditAggregateNotificationCancellation(ctx, args, total, reason);
+  return total;
 }
+
+export const cancelNotificationsForAggregateBatch = internalMutation({
+  args: {
+    organizationId: v.id("organizations"),
+    aggregateType: v.string(),
+    aggregateId: v.string(),
+    reason: v.string(),
+    cursor: v.optional(v.union(v.string(), v.null())),
+  },
+  handler: async (ctx, args) => {
+    const result = await drainPendingNotificationsForAggregate(
+      ctx,
+      args,
+      args.reason,
+      args.cursor ?? null,
+    );
+    if (result.nextCursor !== null) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.notify.queue.cancelNotificationsForAggregateBatch,
+        {
+          organizationId: args.organizationId,
+          aggregateType: args.aggregateType,
+          aggregateId: args.aggregateId,
+          reason: args.reason,
+          cursor: result.nextCursor,
+        },
+      );
+    }
+    await auditAggregateNotificationCancellation(
+      ctx,
+      args,
+      result.cancelled,
+      args.reason,
+    );
+    return { cancelled: result.cancelled };
+  },
+});
 
 export interface EnqueueNotificationInput {
   organizationId: Id<"organizations">;
@@ -268,13 +372,24 @@ export const deliverDueNotifications = internalMutation({
         "userProfile",
         notification.recipientProfileId,
       );
+      const org = await ctx.db.get(
+        "organizations",
+        notification.organizationId,
+      );
       const activeMember = await hasActiveOrgMembership(
         ctx,
         notification.organizationId,
         notification.recipientProfileId,
       );
       let cancelReason: string | null = null;
-      if (!recipient) {
+      let organizationCancellation = false;
+      if (!org) {
+        cancelReason = "Organization not found";
+        organizationCancellation = true;
+      } else if (org.status !== "active") {
+        cancelReason = "Organization archived";
+        organizationCancellation = true;
+      } else if (!recipient) {
         cancelReason = "Recipient profile not found";
       } else if (isSuspendedProfile(recipient, now)) {
         cancelReason = "Recipient account is suspended";
@@ -287,6 +402,15 @@ export const deliverDueNotifications = internalMutation({
           nextAttemptAt: now,
           lastError: cancelReason,
         });
+        if (organizationCancellation) {
+          await writeAudit(ctx, {
+            organizationId: notification.organizationId,
+            action: "notification.cancelledOrganization",
+            targetType: "notification",
+            targetId: notification._id,
+            details: cancelReason,
+          });
+        }
         cancelled++;
         bump(notification.organizationId, "cancelled");
         continue;

@@ -2,6 +2,11 @@
 // formula-safe CSV exports built on the shared RFC 4180 CSV kernel.
 import { ConvexError } from "convex/values";
 import { toCsv } from "../../shared/csv";
+import {
+  hasPlatformPrivilege,
+  isStaffTierRole,
+  type OrgRole,
+} from "../../shared/policy";
 import type { Doc, Id } from "../_generated/dataModel";
 import { authzQuery, requireOrganization, requirePolicy } from "../lib/authz";
 
@@ -37,10 +42,15 @@ const PAYMENT_CSV_COLUMNS = [
   "createdAt",
 ];
 
-function requireStaffTier(orgRole: string | null): void {
-  if (orgRole !== "owner" && orgRole !== "admin" && orgRole !== "staff") {
-    throw new ConvexError("Forbidden: insufficient-role");
+function requireStaffTier(actor: {
+  orgRole: OrgRole | null;
+  profile: { privileges?: ReadonlyArray<string> };
+}): void {
+  if (hasPlatformPrivilege(actor.profile.privileges, "platform.admin")) {
+    return;
   }
+  if (actor.orgRole !== null && isStaffTierRole(actor.orgRole)) return;
+  throw new ConvexError("Forbidden: insufficient-role");
 }
 
 function compareByCreation(
@@ -60,7 +70,7 @@ export const getOrgAnalyticsSummary = authzQuery({
   handler: async (ctx) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
-    requireStaffTier(ctx.actor.orgRole);
+    requireStaffTier(ctx.actor);
 
     const now = Date.now();
     let truncated = false;
@@ -197,6 +207,7 @@ export const exportBookingsCsv = authzQuery({
   handler: async (ctx) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "session.manage");
+    requireStaffTier(ctx.actor);
     const rows = await ctx.db
       .query("bookings")
       .withIndex("by_org_status", (q) => q.eq("organizationId", org._id))
@@ -240,6 +251,7 @@ export const exportPaymentsCsv = authzQuery({
   handler: async (ctx) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "session.manage");
+    requireStaffTier(ctx.actor);
     const rows = await ctx.db
       .query("payments")
       .withIndex("by_org", (q) => q.eq("organizationId", org._id))
