@@ -166,8 +166,10 @@ Per phase:
    `verify:conformance`, `verify:conformance:selftest`, `test:once`, and
    `build` on every push/PR — a red verify workflow blocks merges.
 6. **Conformance (proofs must be implemented in code).** `bun run
-   verify:conformance` (`tools/verify-conformance.mjs` +
-   `test/conformance.test.ts`) audits the links between artifacts and code:
+   verify:conformance` (`@fablab/verify-conformance`, a standalone internal
+   package from `Depyter/fablab-verify-conformance` installed from the
+   vendored tarball `vendor/fablab-verify-conformance-0.1.0.tgz`; shim
+   `tools/verify-conformance.mjs` + `test/conformance.test.ts`) audits the links between artifacts and code:
    Z3 theorems map to tested TS symbols, verified functions are imported by
    real code with `.dfy` artifacts in sync and no `assume` escape hatches,
    Quint specs are wired into package/CI and simulated (`quint run`, seeded),

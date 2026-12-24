@@ -1,6 +1,8 @@
 // FabLab consumer config for @fablab/verify-conformance.
-// The generic tool lives in packages/verify-conformance/; everything
-// FabLab-shaped (paths, theorem map, drift rules, mutants) lives here.
+// The generic tool lives in the standalone internal repo
+// Depyter/fablab-verify-conformance and is installed from the vendored tarball
+// vendor/fablab-verify-conformance-0.1.0.tgz; everything FabLab-shaped (paths,
+// theorem map, drift rules, mutants) lives here.
 export default {
   required: [
     "package.json",
@@ -25,7 +27,7 @@ export default {
     "verification/results.json",
     "tools/verify-allowlist.json",
     "tools/verify-conformance.mjs",
-    "packages/verify-conformance/package.json",
+    "vendor/fablab-verify-conformance-0.1.0.tgz",
     "test/conformance.test.ts",
   ],
   verifiedDir: "shared/verified",
@@ -113,7 +115,7 @@ export default {
     },
   },
   selftest: {
-    entry: "tools/verify-conformance.mjs",
+    entry: "node_modules/@fablab/verify-conformance/bin/verify-conformance.mjs",
     fixtureFiles: [
       "package.json",
       "verify-conformance.config.mjs",
@@ -132,6 +134,7 @@ export default {
       "verification/results.json",
       "tools/verify-allowlist.json",
       "tools/verify-conformance.mjs",
+      "vendor/fablab-verify-conformance-0.1.0.tgz",
       "test/conformance.test.ts",
     ],
     copyTrees: [
@@ -140,7 +143,10 @@ export default {
       { dir: "convex", exts: [".ts"] },
       { dir: "spec", exts: [".qnt"] },
       { dir: "src", exts: [".ts", ".tsx"] },
-      { dir: "packages/verify-conformance", exts: [".mjs", ".json"] },
+      {
+        dir: "node_modules/@fablab/verify-conformance",
+        exts: [".mjs", ".json"],
+      },
     ],
     cleanChecks: [
       "integrity/artifacts-present",

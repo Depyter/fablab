@@ -56,7 +56,6 @@
         "@cloudflare/vite-plugin": "^2.2.0",
         "@convex-dev/eslint-plugin": "^6.0.1",
         "@edge-runtime/vm": "^5.0.0",
-        "@fablab/verify-conformance": "file:packages/verify-conformance",
         "@rolldown/plugin-babel": "^0.3.2",
         "@tailwindcss/typography": "^0.5.20",
         "@tailwindcss/vite": "^4.3.5",
@@ -71,6 +70,7 @@
         "cf": "^1.2.0",
         "eslint": "^10.17.0",
         "fast-check": "^5.0.1",
+        "@fablab/verify-conformance": "file:vendor/fablab-verify-conformance-0.1.0.tgz",
         "lemmascript": "^0.6.24",
         "tailwindcss": "^4.3.5",
         "typescript": "^6.0.3",
@@ -375,7 +375,7 @@
 
     "@eslint/plugin-kit": ["@eslint/plugin-kit@0.7.3", "", { "dependencies": { "@eslint/core": "^1.2.1", "levn": "^0.4.1" } }, "sha512-IkO+/KEUvwbVpiURZg+P7zF74z5Jxe0UgJxVni+RtoHQ6IZieXaO02kmadomap/q+l6bc/jdPGGqTjhuZnuz1Q=="],
 
-    "@fablab/verify-conformance": ["@fablab/verify-conformance@file:packages/verify-conformance", { "bin": { "verify-conformance": "./bin/verify-conformance.mjs" } }],
+    "@fablab/verify-conformance": ["@fablab/verify-conformance@vendor/fablab-verify-conformance-0.1.0.tgz", { "bin": { "verify-conformance": "./bin/verify-conformance.mjs" } }, "sha512-2tm6ZxV/wwS8q60qYG6EdrZcuYamDLF5eJgmTOefhbpnYEkfrUmbzUPYuOiSgZuftIUpz1z/VuJKZbZAAICmoA=="],
 
     "@floating-ui/core": ["@floating-ui/core@1.8.1", "", { "dependencies": { "@floating-ui/utils": "^0.2.13" } }, "sha512-ICELHXRERaMRzWhB8/3NbOyS+2C/bCmb1xblaZnXoI8Uv5L1vRLtw7ZHKKWC3OXstsWfBxQQRYFWnJbE4pR1lA=="],
 

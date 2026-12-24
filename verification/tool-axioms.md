@@ -1,13 +1,17 @@
 # Axioms for the conformance tool itself
 
-The tool (`packages/verify-conformance/` — packaged as
-`@fablab/verify-conformance` for reuse in other projects; FabLab config in
-`verify-conformance.config.mjs`, shim at `tools/verify-conformance.mjs` —
-plus `test/conformance.test.ts`, `bun run verify:conformance`) exists to
-prove that our proofs are implemented in code. That claim is only worth
-making if the tool's own behaviour is itself pinned down. Packaging proof:
-`bun run demo` in the package dir packs a tarball and runs audit + axioms
-in a fresh consumer project (`packages/verify-conformance/examples/minimal-project/`).
+The tool lives in the standalone internal repo
+`https://github.com/Depyter/fablab-verify-conformance` (private; package
+`@fablab/verify-conformance`), vendored into FabLab as the packed tarball
+`vendor/fablab-verify-conformance-0.1.0.tgz` (update by packing a release in
+that repo and replacing the tarball + dependency path here; pack with
+`bun pm pack`). FabLab config is
+in `verify-conformance.config.mjs`, shim at `tools/verify-conformance.mjs`
+(imports the installed package) — plus `test/conformance.test.ts`,
+`bun run verify:conformance`. That claim is only worth making if the tool's
+own behaviour is itself pinned down. Packaging proof: `npm test` (or `bun run
+demo`) in the standalone repo packs a tarball and runs audit + axioms in a
+fresh consumer project (`examples/minimal-project/` there).
 
 These axioms state what the tool must guarantee; `--self-test`
 (`bun run verify:conformance:selftest`) builds fixture trees from the
@@ -136,5 +140,6 @@ exit 1. FabLab's set (`verify-conformance.config.mjs → selftest.mutations`):
 bun run verify:conformance:selftest   # all axioms above against fixture mutants (52 in FabLab)
 bun run verify:conformance            # static audit + seeded Quint simulation
 bun run verify:conformance:heavy      # + full kernel/Z3/Quint/test runs -> verification/results.json
-cd packages/verify-conformance && bun run demo   # tarball -> fresh consumer -> audit + axioms (A14/A15)
+# in the standalone fablab-verify-conformance repo:
+npm test                                         # tarball -> fresh consumer -> audit + axioms (A14/A15)
 ```

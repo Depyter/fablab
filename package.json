@@ -89,7 +89,7 @@
     "@cloudflare/vite-plugin": "^2.2.0",
     "@convex-dev/eslint-plugin": "^6.0.1",
     "@edge-runtime/vm": "^5.0.0",
-    "@fablab/verify-conformance": "file:packages/verify-conformance",
+    "@fablab/verify-conformance": "file:vendor/fablab-verify-conformance-0.1.0.tgz",
     "@rolldown/plugin-babel": "^0.3.2",
     "@tailwindcss/typography": "^0.5.20",
     "@tailwindcss/vite": "^4.3.5",
