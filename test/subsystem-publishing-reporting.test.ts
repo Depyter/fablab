@@ -1006,6 +1006,7 @@ describe("publishing discovery regression", () => {
       description: "3D printing basics",
       category: "digital",
       tags: ["3d"],
+      moderationStatus: "clean",
     });
     await insertEventType(ctx.t, {
       organizationId: org,
@@ -2592,7 +2593,9 @@ describe("publishing discovery regression", () => {
       { orgSlug: "occurrence-cap-lab", limit: 200 },
     );
     expect(exactOrgList).toHaveLength(200);
-    expect(exactOrgList.every((row) => row.truncated === false)).toBe(true);
+    // Visible rows beyond the requested limit are reported as truncated even
+    // when the underlying 1000-row scan itself did not overflow.
+    expect(exactOrgList.every((row) => row.truncated === true)).toBe(true);
     const exactTypeList = await ctx.t.query(
       api.publishing.discovery.listPublicOccurrences,
       {
@@ -2602,7 +2605,7 @@ describe("publishing discovery regression", () => {
       },
     );
     expect(exactTypeList).toHaveLength(5);
-    expect(exactTypeList.every((row) => row.truncated === false)).toBe(true);
+    expect(exactTypeList.every((row) => row.truncated === true)).toBe(true);
 
     await ctx.t.run(async (c) => {
       const startsAt = base + 1000 * 1000;

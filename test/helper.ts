@@ -4,19 +4,41 @@ import { convexTest } from "convex-test";
 import { components } from "../convex/_generated/api";
 import betterAuthSchema from "../convex/betterAuth/schema";
 import schema from "../convex/schema";
+import { setWebhookDeliveryEgressForTests } from "../convex/webhooks/service/delivery";
 import { sanitizeInheritedTestEnvironment } from "./testEnv";
 
 const betterAuthModules = import.meta.glob(
   "../convex/betterAuth/**/*.{ts,tsx}",
 );
 
-process.env.RESEND_TEST_MODE = "true";
-process.env.RESEND_API_KEY ??= "test-api-key";
-process.env.DISABLE_SCHEDULED_EMAILS = "true";
-// Fail-closed default: strip any developer/deployment moderation bypass or
-// provider key inherited from the shell. Tests opt in explicitly through
+// Fail-closed default: strip any developer/deployment moderation bypass,
+// provider key, allowlist, or deployment flag inherited from the shell before
+// installing deterministic test defaults. Tests opt in explicitly through
 // ./testEnv (enableUnmoderatedTextForTests / withEnv).
 sanitizeInheritedTestEnvironment();
+
+process.env.RESEND_TEST_MODE = "true";
+process.env.RESEND_API_KEY = "test-api-key";
+if (!process.env.BETTER_AUTH_SECRET) {
+  process.env.BETTER_AUTH_SECRET = "test-secret-0123456789abcdefghijklmnop";
+}
+process.env.DISABLE_SCHEDULED_EMAILS = "true";
+
+// Explicit deterministic webhook egress resolver for the test harness only.
+// Production resolver selection in convex/webhooks/service/delivery.ts never
+// consults NODE_ENV/VITEST; suites that mock global fetch install this in the
+// test process so egress URL/address validation still runs without real DNS.
+export const TEST_EGRESS_RESOLVED_ADDRESS = "93.184.216.34";
+
+export function installDeterministicWebhookEgressForTests(): void {
+  setWebhookDeliveryEgressForTests({
+    resolver: {
+      resolve: async () => [TEST_EGRESS_RESOLVED_ADDRESS],
+    },
+  });
+}
+
+installDeterministicWebhookEgressForTests();
 
 export async function flushScheduledFunctions(t: {
   finishAllScheduledFunctions: (advanceTimers: () => void) => Promise<void>;

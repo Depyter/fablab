@@ -12,8 +12,8 @@ export default {
     "docs/formal-verification.md",
     "docs/rules.md",
     "docs/rebuild-progress.md",
-    "convex/bookings/lifecycle.ts",
-    "convex/events/registrations.ts",
+    "convex/bookings/service/lifecycle.ts",
+    "convex/events/service/registrations.ts",
     "spec/phase1-protocol.qnt",
     "spec/phase2-protocol.qnt",
     "spec/phase3-bookings.qnt",
@@ -67,7 +67,7 @@ export default {
     {
       id: "drift/workflow-edges",
       kind: "transitions",
-      codeFile: "convex/bookings/lifecycle.ts",
+      codeFile: "convex/bookings/service/lifecycle.ts",
       codeStart: "SERVICE_JOB_WORKFLOW",
       codeEnd: "EVENT_WORKFLOW",
       codeList: "transitions",
@@ -78,7 +78,7 @@ export default {
     {
       id: "drift/seat-holding",
       kind: "namedSliceSet",
-      codeFile: "convex/events/registrations.ts",
+      codeFile: "convex/events/service/registrations.ts",
       codeList: "SEAT_HOLDING",
       specFile: "spec/phase2-protocol.qnt",
       specSlice: ["pure def isSeatHolding", "pure def seatHoldingCount"],
@@ -124,8 +124,8 @@ export default {
       "docs/formal-verification.md",
       "docs/rules.md",
       "docs/rebuild-progress.md",
-      "convex/bookings/lifecycle.ts",
-      "convex/events/registrations.ts",
+      "convex/bookings/service/lifecycle.ts",
+      "convex/events/service/registrations.ts",
       "spec/phase2-protocol.qnt",
       "spec/phase3-bookings.qnt",
       "shared/verified/basisPoints.ts",
@@ -194,6 +194,16 @@ export default {
         edits: [
           {
             file: "test/conformance.test.ts",
+            from: 'from "fast-check"',
+            to: 'from "not-fast-check"',
+          },
+          {
+            file: "test/statefulBookingStockSeats.test.ts",
+            from: 'from "fast-check"',
+            to: 'from "not-fast-check"',
+          },
+          {
+            file: "test/statefulModerationLease.test.ts",
             from: 'from "fast-check"',
             to: 'from "not-fast-check"',
           },
@@ -363,7 +373,7 @@ export default {
           "renaming the code transitions key so the extractor finds nothing (must FAIL, not PASS)",
         edits: [
           {
-            file: "convex/bookings/lifecycle.ts",
+            file: "convex/bookings/service/lifecycle.ts",
             from: "transitions: {",
             to: "edges: {",
           },
@@ -644,7 +654,7 @@ export default {
           "spread entry injected into the transitions object (must FAIL, not parse around)",
         edits: [
           {
-            file: "convex/bookings/lifecycle.ts",
+            file: "convex/bookings/service/lifecycle.ts",
             from: "transitions: {",
             to: "transitions: {\n    ...EXTRA_TRANSITIONS,",
           },
@@ -742,6 +752,16 @@ export default {
         edits: [
           {
             file: "test/conformance.test.ts",
+            from: 'from "fast-check"',
+            to: 'from "not-fast-check"',
+          },
+          {
+            file: "test/statefulBookingStockSeats.test.ts",
+            from: 'from "fast-check"',
+            to: 'from "not-fast-check"',
+          },
+          {
+            file: "test/statefulModerationLease.test.ts",
             from: 'from "fast-check"',
             to: 'from "not-fast-check"',
           },

@@ -201,7 +201,10 @@ export function aggregateModerationResults(
 export function assertModerationResultsComplete(
   results: unknown,
   expectedCount: number,
-): asserts results is Array<{ flagged: boolean; categories?: object }> {
+): asserts results is Array<{
+  flagged: boolean;
+  categories?: Record<string, boolean>;
+}> {
   if (!Number.isSafeInteger(expectedCount) || expectedCount <= 0) {
     throw new Error("Moderation results validation needs a positive count");
   }
@@ -226,15 +229,28 @@ export function assertModerationResultsComplete(
         `Moderation result ${index} is malformed: flagged must be boolean`,
       );
     }
-    if (
-      candidate.categories !== undefined &&
-      (typeof candidate.categories !== "object" ||
+    if (candidate.categories !== undefined) {
+      if (
+        typeof candidate.categories !== "object" ||
         candidate.categories === null ||
-        Array.isArray(candidate.categories))
-    ) {
-      throw new Error(
-        `Moderation result ${index} is malformed: categories must be an object`,
-      );
+        Array.isArray(candidate.categories)
+      ) {
+        throw new Error(
+          `Moderation result ${index} is malformed: categories must be an object`,
+        );
+      }
+      // Fail closed on any non-boolean category verdict; provider payloads
+      // are untrusted and numeric/null/string values must not be silently
+      // treated as "not flagged". Check every own property, not just
+      // enumerable keys.
+      const categoryRecord = candidate.categories as Record<string, unknown>;
+      for (const categoryKey of Object.getOwnPropertyNames(categoryRecord)) {
+        if (typeof categoryRecord[categoryKey] !== "boolean") {
+          throw new Error(
+            `Moderation result ${index} is malformed: category ${categoryKey} must be boolean`,
+          );
+        }
+      }
     }
   }
 }

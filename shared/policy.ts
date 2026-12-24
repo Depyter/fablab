@@ -42,9 +42,29 @@ export function hasPlatformPrivilege(
   );
 }
 
-/** Roles with staff-tier operational privileges inside an organization. */
-export function isStaffTierRole(role: OrgRole): boolean {
+/**
+ * Roles with staff-tier operational privileges inside an organization.
+ * Convenience predicate for role classification; authorization decisions
+ * must still go through evaluatePolicy so platform-admin/membership rules
+ * stay in one place.
+ */
+export function isStaffRole(role: OrgRole): boolean {
   return role === "owner" || role === "admin" || role === "staff";
+}
+
+/** Backwards-compatible name for isStaffRole. */
+export function isStaffTierRole(role: OrgRole): boolean {
+  return isStaffRole(role);
+}
+
+/** Roles with organization-admin privileges (owner or admin). */
+export function isAdminRole(role: OrgRole): boolean {
+  return role === "owner" || role === "admin";
+}
+
+/** True only for the organization owner role. */
+export function isOwnerRole(role: OrgRole): boolean {
+  return role === "owner";
 }
 
 export type ActorStatus = "anonymous" | "active" | "suspended";
@@ -181,26 +201,22 @@ export function evaluatePolicy(
 
   const role = input.orgRole;
   const relationship = input.relationship ?? "none";
-  const isStaffTier = isStaffTierRole(role);
+  const isStaffTier = isStaffRole(role);
 
   switch (action) {
     case "org.read":
       return allow;
     case "org.update":
-      return role === "owner" || role === "admin"
-        ? allow
-        : deny("insufficient-role");
+      return isAdminRole(role) ? allow : deny("insufficient-role");
     case "org.archive":
-      return role === "owner" ? allow : deny("insufficient-role");
+      return isOwnerRole(role) ? allow : deny("insufficient-role");
     case "member.invite":
     case "member.role":
     case "member.remove":
     case "member.suspend":
     case "member.unsuspend":
     case "webhooks.manage":
-      return role === "owner" || role === "admin"
-        ? allow
-        : deny("insufficient-role");
+      return isAdminRole(role) ? allow : deny("insufficient-role");
     case "catalog.manage":
     case "session.manage":
     case "payment.record":

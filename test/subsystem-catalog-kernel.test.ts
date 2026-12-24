@@ -639,7 +639,9 @@ describe("subsystem catalog: resources", () => {
     );
     const memberIds = memberList.map((row) => row._id);
     expect(memberIds).toContain(cleanResource.resourceId);
-    expect(memberIds).toContain(undefinedModerationId);
+    // Strict gate: rows with legacy undefined moderationStatus stay hidden
+    // from non-staff viewers even though staff can still inspect them above.
+    expect(memberIds).not.toContain(undefinedModerationId);
     expect(memberIds).not.toContain(maxed.resourceId);
     expect(memberIds).not.toContain(otherOrgRawId);
     const staffList = await ctx.tMaker.query(

@@ -33,8 +33,11 @@ function isBlockedIPv4(octets: readonly number[]): boolean {
   if (a === 192) {
     if (b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
     if (b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
+    if (b === 31 && c === 196) return true; // 192.31.196.0/24 AS112-v4
+    if (b === 52 && c === 193) return true; // 192.52.193.0/24 AMT
     if (b === 88 && c === 99) return true; // 192.88.99.0/24 6to4 relay anycast
     if (b === 168) return true; // 192.168.0.0/16 private
+    if (b === 175 && c === 48) return true; // 192.175.48.0/24 Direct Delegation AS112
   }
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
   if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
@@ -109,6 +112,63 @@ function parseIPv6(hostRaw: string): number[] | null {
   return groups;
 }
 
+/**
+ * True when a resolved DNS address is in a special-use/non-public IPv4 or
+ * IPv6 range (same policy as validateWebhookUrl). Malformed/empty input is
+ * treated as blocked (fail closed); all IPv4-mapped/translated/compatible
+ * IPv6 forms are blocked because those transition prefixes are non-public.
+ */
+export function isBlockedResolvedIpAddress(address: string): boolean {
+  if (typeof address !== "string") return true;
+  const trimmed = address.trim();
+  if (trimmed.length === 0) return true;
+  if (trimmed.includes(":")) {
+    const groups = parseIPv6(trimmed);
+    if (!groups) return true;
+    return isBlockedIPv6(groups);
+  }
+  const octets = parseIPv4(trimmed);
+  if (!octets) return true;
+  return isBlockedIPv4(octets);
+}
+
+/**
+ * Validate every resolved address for a hostname against the shared SSRF
+ * policy. Throws on empty results, invalid entries, or any blocked address.
+ * Returns trimmed, normalized addresses (callers should use the returned
+ * values rather than the untrusted resolver output).
+ */
+export function validateResolvedAddresses(
+  hostname: string,
+  addresses: readonly string[],
+): string[] {
+  if (typeof hostname !== "string" || hostname.trim().length === 0) {
+    throw new Error("hostname must be a non-empty string");
+  }
+  if (!Array.isArray(addresses)) {
+    throw new Error("resolved addresses must be an array");
+  }
+  if (addresses.length === 0) {
+    throw new Error(`DNS resolution for ${hostname} returned no addresses`);
+  }
+  const normalized: string[] = [];
+  for (const address of addresses) {
+    if (typeof address !== "string" || address.trim().length === 0) {
+      throw new Error(
+        `DNS resolution for ${hostname} returned an invalid address`,
+      );
+    }
+    const trimmed = address.trim();
+    if (isBlockedResolvedIpAddress(trimmed)) {
+      throw new Error(
+        `Resolved address ${trimmed} for ${hostname} is blocked (local, private, or special-use IP range)`,
+      );
+    }
+    normalized.push(trimmed);
+  }
+  return normalized;
+}
+
 function isBlockedIPv6(groups: readonly number[]): boolean {
   if (groups.length !== 8) return true;
   const g = groups as [
@@ -167,12 +227,12 @@ function isBlockedIPv6(groups: readonly number[]): boolean {
  * deprecated IPv4-compatible ::/96, IPv4-mapped ::ffff:0:0/96, and
  * IPv4-translated ::ffff:0:0:0/96). Returns the canonical URL.
  *
- * Residual DNS-rebinding risk: this pure validator cannot pin a DNS lookup or
- * the actual egress IP inside a Convex isolate; a hostname that resolves to a
- * private address can still be reached unless outbound network egress is
- * restricted at the platform/deployment level. Delivery re-validates the
- * stored endpoint before every send, but callers must not treat this function
- * as a substitute for network-level egress controls.
+ * Residual DNS-rebinding risk: this pure validator performs no DNS lookup.
+ * Delivery resolves hostnames through node:dns or fetch-based DNS-over-HTTPS
+ * and validates every resolved address (fail closed) before sending, but the
+ * normal HTTP connection re-resolves unless pinned to the validated address.
+ * Callers must not treat this function as a substitute for network-level
+ * egress controls.
  */
 export function validateWebhookUrl(raw: string): string {
   if (typeof raw !== "string") {

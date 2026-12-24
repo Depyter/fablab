@@ -1,0 +1,872 @@
+// Phase 4 notify reminders domain service: owns reminders table access and
+// business rules (reminder scheduling/idempotency/reactivation, quiet-hours
+// stale cancellation, aggregate cancellation drain + pagination, due dispatch
+// with recipient/membership/opt-out/aggregate revalidation, retry backoff +
+// dead-lettering, and audit). Convex endpoints in ../reminders.ts stay thin
+// authz/validator wrappers over these functions.
+//
+// Cross-domain reads route through the identity (organizations, userProfile,
+// memberships), events (occurrences), and bookings (bookings, bookingLines)
+// service APIs; reminder table access remains owned here.
+import { ConvexError } from "convex/values";
+import {
+  idempotencyKey as buildIdempotencyKey,
+  computeReminderTimes,
+  retryBackoffSeconds,
+} from "../../../shared/notifications";
+import { applyQuietHoursZoned } from "../../../shared/zonedTime";
+import { internal } from "../../_generated/api";
+import type { Doc, Id } from "../../_generated/dataModel";
+import type { MutationCtx, QueryCtx } from "../../_generated/server";
+import {
+  getBookingById,
+  listBookingLinesByBooking,
+} from "../../bookings/service";
+import { getOccurrenceById } from "../../events/service";
+import {
+  getMembershipForOrgUser,
+  getOrganizationById,
+  getProfileById,
+  isProfileSuspendedProfile,
+} from "../../identity/service";
+import { writeAudit } from "../../lib/audit";
+import { getPreferencesFor } from "./preferences";
+import {
+  cancelNotificationsForAggregate,
+  enqueueNotification,
+  type NotificationPayload,
+} from "./queue";
+import { getNotificationSettingsForOrg as getSettingsOrDefaults } from "./settings";
+
+/** Payload passed to reminder notifications (rendered into the reminder template). */
+export type ReminderContext = NotificationPayload;
+
+const MAX_REMINDER_ATTEMPTS = 5;
+
+/** Arguments for `scheduleReminders`. */
+export interface ScheduleRemindersArgs {
+  organizationId: Id<"organizations">;
+  recipientProfileId: Id<"userProfile">;
+  aggregateType: string;
+  aggregateId: string;
+  reminderKey: string;
+  referenceTime: number;
+  context: ReminderContext;
+  channel?: "email" | "inApp";
+  now?: number;
+}
+
+/** Result of `scheduleReminders` (rows created/reactivated + existing rows kept). */
+export interface ScheduleRemindersResult {
+  scheduled: number;
+  reminderIds: Array<Id<"reminders">>;
+}
+
+/**
+ * Schedule idempotent reminder rows for an aggregate's recipient/channel from
+ * the organization's configured reminder offsets, returning the reminder ids
+ * touched and how many rows were newly inserted or reactivated.
+ *
+ * Validates `now`/`referenceTime` as safe integers and `channel` as
+ * email/inApp. Deduplicates per (organization, aggregateType, aggregateId,
+ * reminderKey, offset, referenceTime, recipient, channel) via the shared
+ * idempotency kernel; existing scheduled/dispatched rows are returned without
+ * rescheduling, while cancelled/failed rows are reactivated (reset attempts
+ * and dispatch/error state). Quiet hours deferring a reminder to/past its
+ * reference time skip scheduling and cancel any existing scheduled row with
+ * `lastError` "Quiet-hours deferral passes reminder reference time"; missing
+ * organizations throw "Organization not found" when quiet hours are enabled.
+ *
+ * Cross-domain callers should use this helper instead of writing the
+ * `reminders` table directly.
+ */
+export async function scheduleReminders(
+  ctx: { db: MutationCtx["db"] },
+  args: ScheduleRemindersArgs,
+): Promise<ScheduleRemindersResult> {
+  const now = args.now ?? Date.now();
+  if (!Number.isSafeInteger(now)) {
+    throw new ConvexError("now must be an epoch-ms safe integer");
+  }
+  if (!Number.isSafeInteger(args.referenceTime)) {
+    throw new ConvexError("referenceTime must be a safe integer timestamp");
+  }
+  const channel = args.channel ?? "email";
+  if (channel !== "email" && channel !== "inApp") {
+    throw new ConvexError("channel must be email or inApp");
+  }
+  const settings = await getSettingsOrDefaults(ctx, args.organizationId);
+  const org = settings.quietHoursEnabled
+    ? await getOrganizationById(ctx, args.organizationId)
+    : null;
+  if (settings.quietHoursEnabled && !org) {
+    throw new ConvexError("Organization not found");
+  }
+  const specs = settings.reminderOffsetsMinutes.map((offsetMinutesBefore) => ({
+    offsetMinutesBefore,
+  }));
+  const scheduledTimes = computeReminderTimes(args.referenceTime, specs, {
+    now,
+  });
+  const reminderIds: Array<Id<"reminders">> = [];
+  let scheduled = 0;
+  for (const reminder of scheduledTimes) {
+    const dedupKey = buildIdempotencyKey([
+      "reminder",
+      args.organizationId,
+      args.aggregateType,
+      args.aggregateId,
+      args.reminderKey,
+      String(reminder.offsetMinutesBefore),
+      String(args.referenceTime),
+      args.recipientProfileId,
+      channel,
+    ]);
+    const existing = await ctx.db
+      .query("reminders")
+      .withIndex("by_org_idempotency", (q) =>
+        q
+          .eq("organizationId", args.organizationId)
+          .eq("idempotencyKey", dedupKey),
+      )
+      .first();
+    // If quiet hours would defer this reminder to/after the target time, do
+    // not schedule a stale reminder (cancel an existing scheduled row).
+    let stale = false;
+    if (settings.quietHoursEnabled && org) {
+      const deferred = applyQuietHoursZoned(reminder.fireAt, {
+        startMinuteOfDay: settings.quietHoursStartMinute,
+        endMinuteOfDay: settings.quietHoursEndMinute,
+        timeZone: org.timeZone,
+      });
+      if (deferred > reminder.fireAt && deferred >= args.referenceTime) {
+        stale = true;
+      }
+    }
+    if (stale) {
+      if (existing && existing.status === "scheduled") {
+        await ctx.db.patch("reminders", existing._id, {
+          status: "cancelled",
+          lastError: "Quiet-hours deferral passes reminder reference time",
+        });
+      }
+      continue;
+    }
+    if (existing) {
+      if (existing.status === "cancelled" || existing.status === "failed") {
+        // Reactivation: reuse the dedup key by moving the cancelled/failed
+        // row back to scheduled with the new fire time (fresh attempt state).
+        await ctx.db.patch("reminders", existing._id, {
+          recipientProfileId: args.recipientProfileId,
+          channel,
+          fireAt: reminder.fireAt,
+          nextAttemptAt: reminder.fireAt,
+          context: JSON.stringify(args.context),
+          status: "scheduled",
+          attempts: 0,
+          lastError: undefined,
+          dispatchedAt: undefined,
+        });
+        reminderIds.push(existing._id);
+        scheduled++;
+        continue;
+      }
+      reminderIds.push(existing._id);
+      continue;
+    }
+    const reminderId = await ctx.db.insert("reminders", {
+      organizationId: args.organizationId,
+      recipientProfileId: args.recipientProfileId,
+      aggregateType: args.aggregateType,
+      aggregateId: args.aggregateId,
+      reminderKey: args.reminderKey,
+      referenceTime: args.referenceTime,
+      offsetMinutesBefore: reminder.offsetMinutesBefore,
+      fireAt: reminder.fireAt,
+      channel,
+      status: "scheduled",
+      idempotencyKey: dedupKey,
+      context: JSON.stringify(args.context),
+      attempts: 0,
+      nextAttemptAt: reminder.fireAt,
+    });
+    reminderIds.push(reminderId);
+    scheduled++;
+  }
+  return { scheduled, reminderIds };
+}
+
+/** Aggregate identity + reason cancellation inputs shared by reminder cancellation. */
+export interface CancelRemindersArgs {
+  organizationId: Id<"organizations">;
+  aggregateType: string;
+  aggregateId: string;
+  reason?: string;
+}
+
+/** Arguments for one cancellable reminders cursor batch (`cancelRemindersForAggregateBatch`). */
+export interface CancelRemindersBatchArgs {
+  organizationId: Id<"organizations">;
+  aggregateType: string;
+  aggregateId: string;
+  reason: string;
+  cursor?: string | null;
+}
+
+const CANCEL_DRAIN_PAGE_SIZE = 100;
+const CANCEL_DRAIN_INLINE_BATCHES = 20; // up to 2000 rows per mutation
+const DEFAULT_SCHEDULED_CANCEL_LIMIT = 500;
+const MAX_SCHEDULED_CANCEL_LIMIT = 500;
+const MAX_CANCEL_REASON_LENGTH = 500;
+
+async function drainScheduledRemindersForAggregate(
+  ctx: { db: MutationCtx["db"] },
+  args: CancelRemindersArgs,
+  reason: string,
+  cursor?: string | null,
+): Promise<{ cancelled: number; nextCursor: string | null }> {
+  let cancelled = 0;
+  let currentCursor: string | null = cursor ?? null;
+  for (let batch = 0; batch < CANCEL_DRAIN_INLINE_BATCHES; batch++) {
+    const page = await ctx.db
+      .query("reminders")
+      .withIndex("by_aggregate", (q) =>
+        q
+          .eq("organizationId", args.organizationId)
+          .eq("aggregateType", args.aggregateType)
+          .eq("aggregateId", args.aggregateId),
+      )
+      .paginate({ numItems: CANCEL_DRAIN_PAGE_SIZE, cursor: currentCursor });
+    for (const row of page.page) {
+      if (row.status !== "scheduled") continue;
+      await ctx.db.patch("reminders", row._id, {
+        status: "cancelled",
+        lastError: reason,
+      });
+      cancelled++;
+    }
+    if (page.isDone) {
+      currentCursor = null;
+      break;
+    }
+    currentCursor = page.continueCursor;
+  }
+  return { cancelled, nextCursor: currentCursor };
+}
+
+async function auditAggregateReminderCancellation(
+  ctx: { db: MutationCtx["db"] },
+  args: CancelRemindersArgs,
+  cancelled: number,
+  reason: string,
+): Promise<void> {
+  if (cancelled <= 0) return;
+  await writeAudit(ctx, {
+    organizationId: args.organizationId,
+    action: "reminders.cancelledForAggregate",
+    targetType: "reminderBatch",
+    targetId: args.aggregateId,
+    details: `cancelled=${cancelled} reason=${reason}`,
+  });
+}
+
+/**
+ * Cancel every scheduled reminder row for an aggregate (booking/occurrence),
+ * draining pages in batches of up to 2000 rows inline and scheduling the
+ * continuation internal mutation for larger sets when a scheduler is
+ * available (otherwise draining inline defensively). Writes the
+ * `reminders.cancelledForAggregate` audit row when any row was cancelled,
+ * then cancels pending notifications for the same aggregate with the same
+ * reason. Returns the number of reminders cancelled in this call.
+ *
+ * Cross-domain callers should use this helper instead of reading or writing
+ * the `reminders` table directly.
+ */
+export async function cancelRemindersForAggregate(
+  ctx: {
+    db: MutationCtx["db"];
+    scheduler?: Pick<MutationCtx["scheduler"], "runAfter">;
+  },
+  args: CancelRemindersArgs,
+  options?: { reason?: string },
+): Promise<number> {
+  const reason = options?.reason ?? args.reason ?? "Aggregate cancelled";
+  const result = await drainScheduledRemindersForAggregate(ctx, args, reason);
+  let cancelled = result.cancelled;
+  if (result.nextCursor !== null) {
+    if (ctx.scheduler) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.notify.reminders.cancelRemindersForAggregateBatch,
+        {
+          organizationId: args.organizationId,
+          aggregateType: args.aggregateType,
+          aggregateId: args.aggregateId,
+          reason,
+          cursor: result.nextCursor,
+        },
+      );
+    } else {
+      let cursor: string | null = result.nextCursor;
+      while (cursor !== null) {
+        const more = await drainScheduledRemindersForAggregate(
+          ctx,
+          args,
+          reason,
+          cursor,
+        );
+        cancelled += more.cancelled;
+        cursor = more.nextCursor;
+      }
+    }
+  }
+  await auditAggregateReminderCancellation(ctx, args, cancelled, reason);
+  await cancelNotificationsForAggregate(
+    ctx,
+    {
+      organizationId: args.organizationId,
+      aggregateType: args.aggregateType,
+      aggregateId: args.aggregateId,
+      reason,
+    },
+    { reason },
+  );
+  return cancelled;
+}
+
+/**
+ * Process one cursor batch of aggregate reminder cancellation (up to 2000
+ * rows), schedule the next batch continuation when more rows remain, write
+ * the `reminders.cancelledForAggregate` audit row for rows cancelled in this
+ * batch, and return `{ cancelled }` for the batch. Called by the internal
+ * batch mutation; unlike `cancelRemindersForAggregate` it does not touch
+ * pending notifications.
+ */
+export async function cancelRemindersForAggregateBatch(
+  ctx: {
+    db: MutationCtx["db"];
+    scheduler: Pick<MutationCtx["scheduler"], "runAfter">;
+  },
+  args: CancelRemindersBatchArgs,
+): Promise<{ cancelled: number }> {
+  const result = await drainScheduledRemindersForAggregate(
+    ctx,
+    args,
+    args.reason,
+    args.cursor ?? null,
+  );
+  if (result.nextCursor !== null) {
+    await ctx.scheduler.runAfter(
+      0,
+      internal.notify.reminders.cancelRemindersForAggregateBatch,
+      {
+        organizationId: args.organizationId,
+        aggregateType: args.aggregateType,
+        aggregateId: args.aggregateId,
+        reason: args.reason,
+        cursor: result.nextCursor,
+      },
+    );
+  }
+  await auditAggregateReminderCancellation(
+    ctx,
+    args,
+    result.cancelled,
+    args.reason,
+  );
+  return { cancelled: result.cancelled };
+}
+
+/** Arguments for bounded scheduled-only aggregate reminder cancellation. */
+export interface CancelScheduledRemindersForAggregateArgs {
+  organizationId: Id<"organizations">;
+  aggregateType: string;
+  aggregateId: string;
+  reason: string;
+  /** Scan cap (default/max 500 rows). */
+  limit?: number;
+}
+
+/**
+ * Cancel only scheduled reminders for an aggregate within an explicit scan
+ * cap (default/max 500 rows) without touching pending notifications, used for
+ * terminal-state cleanup where payment/receipt emails must still deliver.
+ * Scans `by_aggregate`, throws before writing when more rows than `limit`
+ * exist, patches matching `scheduled` rows to `cancelled` with the trimmed
+ * reason, and writes one `reminders.cancelledForAggregate` audit row when any
+ * reminder changed. Unlike `cancelRemindersForAggregate`, this helper does not
+ * paginate continuation batches and does not cancel notifications.
+ */
+export async function cancelScheduledRemindersForAggregate(
+  ctx: { db: MutationCtx["db"] },
+  args: CancelScheduledRemindersForAggregateArgs,
+): Promise<number> {
+  const limit = args.limit ?? DEFAULT_SCHEDULED_CANCEL_LIMIT;
+  if (
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit > MAX_SCHEDULED_CANCEL_LIMIT
+  ) {
+    throw new ConvexError(
+      `limit must be an integer in [1, ${MAX_SCHEDULED_CANCEL_LIMIT}]`,
+    );
+  }
+  const reason = args.reason.trim();
+  if (!reason) {
+    throw new ConvexError("reason must not be empty");
+  }
+  if (reason.length > MAX_CANCEL_REASON_LENGTH) {
+    throw new ConvexError(
+      `reason must be at most ${MAX_CANCEL_REASON_LENGTH} characters`,
+    );
+  }
+  const rows = await ctx.db
+    .query("reminders")
+    .withIndex("by_aggregate", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .eq("aggregateType", args.aggregateType)
+        .eq("aggregateId", args.aggregateId),
+    )
+    .take(limit + 1);
+  if (rows.length > limit) {
+    throw new ConvexError(
+      `Too many reminders for aggregate cancellation (max ${limit})`,
+    );
+  }
+  let cancelled = 0;
+  for (const row of rows) {
+    if (row.status !== "scheduled") continue;
+    await ctx.db.patch("reminders", row._id, {
+      status: "cancelled",
+      lastError: reason,
+    });
+    cancelled++;
+  }
+  if (cancelled > 0) {
+    await writeAudit(ctx, {
+      organizationId: args.organizationId,
+      action: "reminders.cancelledForAggregate",
+      targetType: "reminderBatch",
+      targetId: args.aggregateId,
+      details: `cancelled=${cancelled} reason=${reason}`,
+    });
+  }
+  return cancelled;
+}
+
+const TERMINAL_BOOKING_STATUSES = new Set([
+  "cancelled",
+  "rejected",
+  "completed",
+  "paid",
+  "claimed",
+]);
+
+async function reminderAggregateCancelReason(
+  ctx: { db: MutationCtx["db"] },
+  reminder: Doc<"reminders">,
+): Promise<string | null> {
+  if (reminder.aggregateType === "booking") {
+    const bookingId = ctx.db.normalizeId("bookings", reminder.aggregateId);
+    if (!bookingId) return null;
+    const booking = await getBookingById(
+      ctx,
+      bookingId,
+      reminder.organizationId,
+    );
+    if (!booking) {
+      return "Booking not found";
+    }
+    if (TERMINAL_BOOKING_STATUSES.has(booking.status)) {
+      return `Booking is ${booking.status}`;
+    }
+    let currentReference: number | null = null;
+    if (booking.occurrenceId) {
+      const occurrence = await getOccurrenceById(ctx, {
+        organizationId: booking.organizationId,
+        occurrenceId: booking.occurrenceId,
+      });
+      if (!occurrence) {
+        return "Occurrence not found";
+      }
+      if (
+        occurrence.status === "cancelled" ||
+        occurrence.status === "completed"
+      ) {
+        return `Occurrence is ${occurrence.status}`;
+      }
+      currentReference = occurrence.startsAt;
+    } else {
+      const lines = await listBookingLinesByBooking(ctx, {
+        organizationId: booking.organizationId,
+        bookingId: booking._id,
+      });
+      const starts = lines
+        .map((line) => line.startsAt)
+        .filter((value) => Number.isSafeInteger(value))
+        .sort((a, b) => a - b);
+      currentReference = starts[0] ?? null;
+    }
+    if (
+      currentReference !== null &&
+      currentReference !== reminder.referenceTime
+    ) {
+      return "Reminder reference time no longer matches the current schedule";
+    }
+    return null;
+  }
+  if (reminder.aggregateType === "occurrence") {
+    const occurrenceId = ctx.db.normalizeId(
+      "occurrences",
+      reminder.aggregateId,
+    );
+    if (!occurrenceId) return null;
+    const occurrence = await getOccurrenceById(ctx, {
+      organizationId: reminder.organizationId,
+      occurrenceId,
+    });
+    if (!occurrence) {
+      return "Occurrence not found";
+    }
+    if (
+      occurrence.status === "cancelled" ||
+      occurrence.status === "completed"
+    ) {
+      return `Occurrence is ${occurrence.status}`;
+    }
+    if (occurrence.startsAt !== reminder.referenceTime) {
+      return "Reminder reference time no longer matches the current schedule";
+    }
+    return null;
+  }
+  return null;
+}
+
+async function cancelReminder(
+  ctx: { db: MutationCtx["db"] },
+  reminder: Doc<"reminders">,
+  reason: string,
+): Promise<void> {
+  await ctx.db.patch("reminders", reminder._id, {
+    status: "cancelled",
+    lastError: reason,
+  });
+  await writeAudit(ctx, {
+    organizationId: reminder.organizationId,
+    action: "reminder.cancelled",
+    targetType: "reminder",
+    targetId: reminder._id,
+    details: reason,
+  });
+}
+
+async function loadDueReminders(
+  ctx: { db: MutationCtx["db"] },
+  now: number,
+  limit: number,
+): Promise<Array<Doc<"reminders">>> {
+  const byId = new Map<Id<"reminders">, Doc<"reminders">>();
+  const indexed = await ctx.db
+    .query("reminders")
+    .withIndex("by_status_next_attempt", (q) =>
+      q.eq("status", "scheduled").lte("nextAttemptAt", now),
+    )
+    .order("asc")
+    .take(limit);
+  for (const row of indexed) {
+    if (row.fireAt > now) continue;
+    if ((row.nextAttemptAt ?? row.fireAt) > now) continue;
+    byId.set(row._id, row);
+  }
+  if (byId.size < limit) {
+    const fallback = await ctx.db
+      .query("reminders")
+      .withIndex("by_status_fire", (q) =>
+        q.eq("status", "scheduled").lte("fireAt", now),
+      )
+      .order("asc")
+      .take(Math.min(limit * 4, 800));
+    for (const row of fallback) {
+      if (byId.has(row._id)) continue;
+      if (row.fireAt > now) continue;
+      if ((row.nextAttemptAt ?? row.fireAt) > now) continue;
+      byId.set(row._id, row);
+      if (byId.size >= limit) break;
+    }
+  }
+  const dueAt = (row: Doc<"reminders">) => row.nextAttemptAt ?? row.fireAt;
+  return [...byId.values()]
+    .sort(
+      (a, b) =>
+        dueAt(a) - dueAt(b) ||
+        a.fireAt - b.fireAt ||
+        (a._id < b._id ? -1 : a._id > b._id ? 1 : 0),
+    )
+    .slice(0, limit);
+}
+
+/** Arguments for `dispatchDueReminders`. */
+export interface DispatchDueRemindersArgs {
+  limit?: number;
+  now?: number;
+}
+
+/** Summary counts returned by `dispatchDueReminders`. */
+export interface DispatchDueRemindersResult {
+  dispatched: number;
+  notificationsCreated: number;
+  failed: number;
+  cancelled: number;
+}
+
+/**
+ * Dispatch due scheduled reminders for a validated `limit` in `[1, 200]`
+ * (default 50) at the injected `now` (default current clock): revalidates the
+ * organization is active/not archived, reference time has not passed, the
+ * recipient profile exists and is not suspended, active org membership,
+ * reminder opt-out preference, terminal booking/occurrence state and current
+ * reference schedule, and quiet-hours deferral; invalid/stale reminders are
+ * cancelled with audit, otherwise the reminder context is enqueued as a
+ * `reminder.upcoming` notification with a per-reminder idempotent key and
+ * marked dispatched. Any failure retries with backoff (incremented attempts,
+ * `nextAttemptAt = now + retryBackoffSeconds(priorAttempts) * 1000`) and
+ * dead-letters at 5 attempts with audit/error logging.
+ */
+export async function dispatchDueReminders(
+  ctx: { db: MutationCtx["db"] },
+  args: DispatchDueRemindersArgs,
+): Promise<DispatchDueRemindersResult> {
+  const limit = args.limit ?? 50;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+    throw new ConvexError("limit must be an integer in [1, 200]");
+  }
+  const now = args.now ?? Date.now();
+  if (!Number.isSafeInteger(now)) {
+    throw new ConvexError("now must be an epoch-ms safe integer");
+  }
+  const due = await loadDueReminders(ctx, now, limit);
+  let dispatched = 0;
+  let notificationsCreated = 0;
+  let failed = 0;
+  let cancelled = 0;
+  for (const reminder of due) {
+    try {
+      const org = await getOrganizationById(ctx, reminder.organizationId);
+      if (org?.status !== "active") {
+        await cancelReminder(
+          ctx,
+          reminder,
+          org ? "Organization archived" : "Organization not found",
+        );
+        cancelled++;
+        continue;
+      }
+      if (now >= reminder.referenceTime) {
+        // Delayed worker: never dispatch at/after the reminder's target time.
+        await cancelReminder(
+          ctx,
+          reminder,
+          "Reminder reference time has passed",
+        );
+        cancelled++;
+        continue;
+      }
+      const recipient = await getProfileById(ctx, reminder.recipientProfileId);
+      const membership = await getMembershipForOrgUser(
+        ctx,
+        reminder.organizationId,
+        reminder.recipientProfileId,
+      );
+      let cancelReason: string | null = null;
+      if (!recipient) {
+        cancelReason = "Recipient profile not found";
+      } else if (isProfileSuspendedProfile(recipient, now)) {
+        cancelReason = "Recipient account is suspended";
+      } else if (membership?.status !== "active") {
+        cancelReason = "Recipient is not an active member of this organization";
+      } else {
+        const preferences = await getPreferencesFor(
+          ctx,
+          reminder.organizationId,
+          reminder.recipientProfileId,
+        );
+        if (preferences.remindersOptOut) {
+          cancelReason = "Recipient opted out";
+        }
+      }
+      if (cancelReason === null) {
+        cancelReason = await reminderAggregateCancelReason(ctx, reminder);
+      }
+      if (cancelReason !== null) {
+        await cancelReminder(ctx, reminder, cancelReason);
+        cancelled++;
+        continue;
+      }
+
+      // Do not enqueue a stale notification if quiet hours defer it to or
+      // past the reminder's target reference time.
+      const settings = await getSettingsOrDefaults(
+        ctx,
+        reminder.organizationId,
+      );
+      if (settings.quietHoursEnabled) {
+        const org = await getOrganizationById(ctx, reminder.organizationId);
+        if (!org) throw new Error("Organization not found");
+        const deferred = applyQuietHoursZoned(now, {
+          startMinuteOfDay: settings.quietHoursStartMinute,
+          endMinuteOfDay: settings.quietHoursEndMinute,
+          timeZone: org.timeZone,
+        });
+        if (deferred > now && deferred >= reminder.referenceTime) {
+          await cancelReminder(
+            ctx,
+            reminder,
+            "Quiet-hours deferral passes reminder reference time",
+          );
+          cancelled++;
+          continue;
+        }
+      }
+
+      let context: ReminderContext;
+      try {
+        const parsed = JSON.parse(reminder.context) as unknown;
+        if (
+          parsed === null ||
+          typeof parsed !== "object" ||
+          Array.isArray(parsed)
+        ) {
+          throw new Error("not an object");
+        }
+        context = parsed as ReminderContext;
+      } catch {
+        throw new Error(`Reminder ${reminder._id} has invalid context`);
+      }
+      const enqueued = await enqueueNotification(ctx, {
+        organizationId: reminder.organizationId,
+        recipientProfileId: reminder.recipientProfileId,
+        channel: reminder.channel,
+        templateKey: "reminder.upcoming",
+        eventType: "reminder.due",
+        aggregateType: reminder.aggregateType,
+        aggregateId: reminder.aggregateId,
+        payload: context,
+        idempotencyKey: buildIdempotencyKey([
+          "reminder-notification",
+          String(reminder._id),
+        ]),
+        now,
+      });
+      await ctx.db.patch("reminders", reminder._id, {
+        status: "dispatched",
+        dispatchedAt: now,
+        lastError: undefined,
+      });
+      await writeAudit(ctx, {
+        organizationId: reminder.organizationId,
+        action: "reminder.dispatched",
+        targetType: "reminder",
+        targetId: reminder._id,
+        details: `notification=${enqueued.notificationId} deduplicated=${enqueued.deduplicated}`,
+      });
+      dispatched++;
+      if (!enqueued.deduplicated) notificationsCreated++;
+    } catch (e) {
+      failed++;
+      const priorAttempts = reminder.attempts ?? 0;
+      const attempts = priorAttempts + 1;
+      const dead = attempts >= MAX_REMINDER_ATTEMPTS;
+      const error = e instanceof Error ? e.message : String(e);
+      const lastError = dead
+        ? `failed after ${attempts} attempts: ${error}`
+        : error;
+      const backoffMs = retryBackoffSeconds(priorAttempts) * 1000;
+      await ctx.db.patch("reminders", reminder._id, {
+        status: dead ? "failed" : "scheduled",
+        attempts,
+        lastError,
+        nextAttemptAt: dead ? undefined : now + backoffMs,
+      });
+      await writeAudit(ctx, {
+        organizationId: reminder.organizationId,
+        action: dead ? "reminder.failed" : "reminder.dispatchFailed",
+        targetType: "reminder",
+        targetId: reminder._id,
+        details: lastError.slice(0, 500),
+      });
+      if (dead) {
+        console.error(
+          `Reminder ${reminder._id} failed after ${attempts} attempts: ${error}`,
+        );
+      }
+    }
+  }
+  return { dispatched, notificationsCreated, failed, cancelled };
+}
+
+/** Privacy-safe reminder row returned by `listRemindersForOrg` (never context). */
+export interface ReminderListEntry {
+  _id: Id<"reminders">;
+  recipientProfileId: Id<"userProfile">;
+  aggregateType: string;
+  aggregateId: string;
+  reminderKey: string;
+  referenceTime: number;
+  offsetMinutesBefore: number;
+  fireAt: number;
+  channel: "email" | "inApp";
+  status: Doc<"reminders">["status"];
+  attempts: number;
+  lastError: string | null;
+  dispatchedAt: number | null;
+}
+
+function assertLimit(limit: number, max: number): void {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > max) {
+    throw new ConvexError(`limit must be an integer in [1, ${max}]`);
+  }
+}
+
+/** Arguments for `listRemindersForOrg`. */
+export interface ListRemindersForOrgArgs {
+  organizationId: Id<"organizations">;
+  limit?: number;
+}
+
+/**
+ * List an organization's reminder rows newest-first by creation order, with
+ * `limit` validated in `[1, 200]` (default 100), projecting a privacy-safe DTO
+ * that omits internal `context`, `idempotencyKey`, and organization fields.
+ * Cross-domain callers should use this helper instead of reading the
+ * `reminders` table directly.
+ */
+export async function listRemindersForOrg(
+  ctx: { db: QueryCtx["db"] },
+  args: ListRemindersForOrgArgs,
+): Promise<ReminderListEntry[]> {
+  const limit = args.limit ?? 100;
+  assertLimit(limit, 200);
+  const rows = await ctx.db
+    .query("reminders")
+    .withIndex("by_org_created", (q) =>
+      q.eq("organizationId", args.organizationId),
+    )
+    .order("desc")
+    .take(limit);
+  return rows.map((row) => ({
+    _id: row._id,
+    recipientProfileId: row.recipientProfileId,
+    aggregateType: row.aggregateType,
+    aggregateId: row.aggregateId,
+    reminderKey: row.reminderKey,
+    referenceTime: row.referenceTime,
+    offsetMinutesBefore: row.offsetMinutesBefore,
+    fireAt: row.fireAt,
+    channel: row.channel,
+    status: row.status,
+    attempts: row.attempts ?? 0,
+    lastError: row.lastError ?? null,
+    dispatchedAt: row.dispatchedAt ?? null,
+  }));
+}

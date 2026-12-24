@@ -551,10 +551,7 @@ describe("Phase 1 review regressions", () => {
 
     // Second unban is a no-op (no extra audit row).
     const unbanAuditsBefore = await t.run(async (ctx) => {
-      const rows = await ctx.db
-        .query("auditEvents")
-        .withIndex("by_actor")
-        .collect();
+      const rows = await ctx.db.query("auditEvents").collect();
       return rows.filter(
         (r) => r.action === "profile.unban" && r.targetId === targetId,
       ).length;
@@ -563,10 +560,7 @@ describe("Phase 1 review regressions", () => {
       profileId: targetId,
     });
     const unbanAuditsAfter = await t.run(async (ctx) => {
-      const rows = await ctx.db
-        .query("auditEvents")
-        .withIndex("by_actor")
-        .collect();
+      const rows = await ctx.db.query("auditEvents").collect();
       return rows.filter(
         (r) => r.action === "profile.unban" && r.targetId === targetId,
       ).length;

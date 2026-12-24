@@ -257,10 +257,8 @@ async function insertEventTypeFixture(
       capacity: 5,
       visibility: args.visibility ?? "public",
       status: args.status ?? "active",
+      moderationStatus: args.moderationStatus ?? "clean",
       ...(args.availability ? { availability: args.availability } : {}),
-      ...(args.moderationStatus
-        ? { moderationStatus: args.moderationStatus }
-        : {}),
       ...(args.priceBookId ? { priceBookId: args.priceBookId } : {}),
     }),
   );
@@ -358,9 +356,7 @@ async function insertBookingFixture(
       totalCents: 0,
       totalPaidCents: 0,
       stockAllocated: false,
-      ...(args.moderationStatus
-        ? { moderationStatus: args.moderationStatus }
-        : {}),
+      moderationStatus: args.moderationStatus ?? "clean",
     });
     const lineIds: Array<Id<"bookingLines">> = [];
     for (const line of lines) {

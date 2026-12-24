@@ -18,6 +18,10 @@ import type { DataModel, Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { writeAudit } from "../lib/audit";
 import { type Actor, authzMutation, requireOrganization } from "../lib/authz";
+import {
+  getDummySeederConfig,
+  getDummySeederDisabledReasons,
+} from "../lib/config";
 
 const HOUR = 3_600_000;
 const MINUTE = 60_000;
@@ -43,19 +47,7 @@ function dummyImageSvg(
 }
 
 function requireDevOnly(): void {
-  const env = process.env.VITE_ENV;
-  const deployment = process.env.CONVEX_DEPLOYMENT ?? "";
-  const enabled = process.env.ENABLE_DUMMY_SEEDER;
-  const problems: Array<string> = [];
-  if (env !== "development") {
-    problems.push('VITE_ENV must be "development"');
-  }
-  if (deployment.startsWith("prod:")) {
-    problems.push("production deployments are not allowed");
-  }
-  if (enabled !== "true") {
-    problems.push('ENABLE_DUMMY_SEEDER must be "true"');
-  }
+  const problems = getDummySeederDisabledReasons(getDummySeederConfig());
   if (problems.length > 0) {
     throw new ConvexError(
       `Dummy data seeder is disabled: ${problems.join("; ")}`,

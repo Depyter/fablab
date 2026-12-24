@@ -1,8 +1,9 @@
-// Domain-event outbox emitter. Kept in its own module so lifecycle helpers can
-// emit events without a circular import through outbox.ts (which imports the
-// lifecycle engine for occurrence-cancellation cascades).
+// Compatibility wrapper for domain-event emission. Implementation (sequence
+// assignment + lane splitting) and `domainEvents` table ownership live in the
+// outbox context service; callers keep using this module unchanged.
 import type { Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
+import { emitDomainEvent as emitDomainEventService } from "../outbox/service";
 
 export async function emitDomainEvent(
   ctx: Pick<MutationCtx, "db">,
@@ -15,15 +16,5 @@ export async function emitDomainEvent(
     snapshot?: string;
   },
 ): Promise<void> {
-  await ctx.db.insert("domainEvents", {
-    organizationId: event.organizationId,
-    aggregateType: event.aggregateType,
-    aggregateId: event.aggregateId,
-    eventType: event.eventType,
-    payload: JSON.stringify(event.payload),
-    ...(event.snapshot !== undefined ? { snapshot: event.snapshot } : {}),
-    consumedAt: 0,
-    attempts: 0,
-    nextAttemptAt: 0,
-  });
+  await emitDomainEventService(ctx, event);
 }

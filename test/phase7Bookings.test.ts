@@ -3147,6 +3147,7 @@ describe("Phase 7.2 bookings review regression fixes", () => {
         description: "x",
         notes: "",
         status: "pending",
+        moderationStatus: "clean",
         totalCents: 0,
         totalPaidCents: 0,
         stockAllocated: false,

@@ -5334,6 +5334,7 @@ describe("T6 notify queue, reminders, and email events", () => {
       "complained",
       "bounced",
       "failed",
+      "cancelled",
       "unknown_status",
     ];
     const rank: Record<string, number> = {
@@ -5343,7 +5344,7 @@ describe("T6 notify queue, reminders, and email events", () => {
       complained: 4,
       bounced: 5,
       failed: 5,
-      unknown_status: 0,
+      cancelled: 100,
     };
     const eventPairs = [
       ["email.sent", "sent"],
@@ -5417,8 +5418,10 @@ describe("T6 notify queue, reminders, and email events", () => {
           }),
         );
         const nextRank = rank[nextStatus] ?? 0;
+        // Unknown stored statuses fail closed and cancelled is terminal (100).
         const applies =
-          current === undefined || nextRank > (rank[current] ?? 0);
+          current === undefined ||
+          (Object.hasOwn(rank, current) && nextRank > (rank[current] ?? 0));
         const result = await ctx.t.mutation(
           internal.notify.emailEvents.handleEmailEvent,
           {
@@ -5654,8 +5657,9 @@ describe("T6 webhook endpoints, delivery, and HTTP", () => {
         a.details?.includes("changed=description"),
     );
     expect(corruptAudit?.details).toContain("url= events=");
-    // Update URL cancels pending/failed rows across pagination (>200 rows)
-    // while preserving delivered/deadLetter terminal rows.
+    // Update URL cancels pending/failed rows in bounded batches (first 100
+    // inline, scheduled continuation drains the rest, >200 total) while
+    // preserving delivered/deadLetter terminal rows.
     const cascadeEndpoint = await ctx.tMaker.mutation(
       api.webhooks.endpoints.createWebhookEndpoint,
       {
@@ -5707,6 +5711,7 @@ describe("T6 webhook endpoints, delivery, and HTTP", () => {
       endpointId: cascadeEndpoint.endpointId,
       url: "https://example.org/cascade-v2",
     });
+    await flushScheduledFunctions(ctx.t);
     const cascadeAfter = await ctx.t.run(async (c) => {
       const removed = [];
       for (const id of cascadeRows.ids) {
@@ -5727,7 +5732,7 @@ describe("T6 webhook endpoints, delivery, and HTTP", () => {
         a.action === "webhookEndpoint.updated" &&
         a.targetId === cascadeEndpoint.endpointId,
     );
-    expect(cascadeAudit?.details).toContain("cancelledDeliveries=205");
+    expect(cascadeAudit?.details).toContain("cancelledDeliveries=100");
     // Per-org endpoint cap (50).
     const capOrg = await createOrg(ctx, "T6 Webhook Cap Org");
     await ctx.t.run(async (c) => {
@@ -6809,6 +6814,8 @@ describe("T6 crons", () => {
         "process moderation tasks",
         "purge expired moderation tasks",
         "purge expired comms presence",
+        "reconcile notification provider statuses",
+        "reconcile ledger and caches",
       ].sort(),
     );
     for (const [name, job] of Object.entries(jobs)) {
@@ -6857,6 +6864,16 @@ describe("T6 crons", () => {
       name: "comms/presence:purgeExpiredPresence",
       args: [{ limit: 500 }],
       schedule: { type: "daily", hourUTC: 4, minuteUTC: 35 },
+    });
+    expect(jobs["reconcile notification provider statuses"]).toMatchObject({
+      name: "notify/queue:reconcileProviderStatuses",
+      args: [{ limit: 100 }],
+      schedule: { type: "daily", hourUTC: 5, minuteUTC: 5 },
+    });
+    expect(jobs["reconcile ledger and caches"]).toMatchObject({
+      name: "reconciliation:runReconciliation",
+      args: [{ fix: true }],
+      schedule: { type: "daily", hourUTC: 4, minuteUTC: 45 },
     });
   });
 });

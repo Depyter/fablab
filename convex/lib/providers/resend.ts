@@ -1,0 +1,494 @@
+// Resend provider adapter: injectable sender/status-reader interfaces around
+// the @convex-dev/resend component contract, normalized send result and
+// provider status shapes, timeouts, and permanent/transient error classes.
+// Notify domain handlers remain responsible for persistence/audit/queueing.
+import {
+  classifyProviderError,
+  isTransientHttpStatus,
+  PermanentProviderError,
+  ProviderError,
+  statusCodeFromUnknown,
+  TransientProviderError,
+} from "./errors";
+
+export const DEFAULT_RESEND_TIMEOUT_MS = 10_000;
+
+export const RESEND_EMAIL_STATUSES = [
+  "waiting",
+  "queued",
+  "cancelled",
+  "sent",
+  "delivery_delayed",
+  "delivered",
+  "bounced",
+  "failed",
+] as const;
+export type ResendEmailStatus = (typeof RESEND_EMAIL_STATUSES)[number];
+
+const RESEND_EMAIL_STATUS_SET: ReadonlySet<string> = new Set(
+  RESEND_EMAIL_STATUSES,
+);
+
+export type NormalizedProviderEmailStatus = ResendEmailStatus | "complained";
+
+/**
+ * Provider status precedence aligned with the @convex-dev/resend component
+ * (`waiting 0 < queued 1 < sent 2 < delivery_delayed 3 < delivered 4`), plus
+ * `complained` after delivery and `bounced`/`failed` as terminal failures.
+ * `cancelled` is highest-ranked so it can be recorded from a non-terminal
+ * status, and is terminal once stored. Unknown statuses are not ranked and
+ * fail closed in `shouldAdvanceProviderStatus`.
+ */
+export const RESEND_PROVIDER_STATUS_RANK: Readonly<
+  Record<NormalizedProviderEmailStatus, number>
+> = {
+  waiting: 0,
+  queued: 1,
+  sent: 2,
+  delivery_delayed: 3,
+  delivered: 4,
+  complained: 5,
+  bounced: 6,
+  failed: 6,
+  cancelled: 100,
+};
+
+/** Terminal statuses: once stored, later provider statuses are ignored. */
+export const RESEND_TERMINAL_PROVIDER_STATUSES = [
+  "bounced",
+  "failed",
+  "cancelled",
+] as const;
+
+const RESEND_TERMINAL_PROVIDER_STATUS_SET: ReadonlySet<string> = new Set(
+  RESEND_TERMINAL_PROVIDER_STATUSES,
+);
+
+function isKnownProviderStatus(
+  status: unknown,
+): status is NormalizedProviderEmailStatus {
+  return (
+    typeof status === "string" &&
+    Object.hasOwn(RESEND_PROVIDER_STATUS_RANK, status)
+  );
+}
+
+export function providerStatusRank(status: string | undefined): number {
+  if (status === undefined) return -1;
+  return isKnownProviderStatus(status)
+    ? RESEND_PROVIDER_STATUS_RANK[status]
+    : -1;
+}
+
+/**
+ * Monotonic reconciliation rule: advance only to a strictly higher-ranked
+ * known status. Terminal current statuses never advance (so a cancelled
+ * delivery cannot be resurrected by a late delivered event); unknown current
+ * or next statuses fail closed (false). `undefined` may enter any known status.
+ */
+export function shouldAdvanceProviderStatus(
+  currentStatus: string | undefined,
+  nextStatus: string,
+): boolean {
+  if (!isKnownProviderStatus(nextStatus)) return false;
+  if (currentStatus === undefined) return true;
+  if (!isKnownProviderStatus(currentStatus)) return false;
+  if (RESEND_TERMINAL_PROVIDER_STATUS_SET.has(currentStatus)) return false;
+  return (
+    RESEND_PROVIDER_STATUS_RANK[nextStatus] >
+    RESEND_PROVIDER_STATUS_RANK[currentStatus]
+  );
+}
+
+export interface ResendEmailMessage {
+  from: string;
+  to: string;
+  subject: string;
+  html?: string;
+  text?: string;
+  idempotencyKey?: string;
+}
+
+export interface ResendSendResult {
+  id: string;
+}
+
+export interface ResendSender {
+  sendEmail(message: ResendEmailMessage): Promise<unknown>;
+}
+
+export interface ResendStatusReader {
+  status(emailId: string): Promise<unknown>;
+}
+
+export interface ResendComponentLike<Ctx> {
+  sendEmail(ctx: Ctx, options: ResendEmailMessage): Promise<unknown>;
+  status?(ctx: Ctx, emailId: string): Promise<unknown>;
+}
+
+export interface ResendComponentAdapter {
+  sender: ResendSender;
+  statusReader: ResendStatusReader;
+}
+
+/** Adapt a Resend component client + fixed ctx into injectable interfaces. */
+export function createResendComponentAdapter<Ctx>(
+  client: ResendComponentLike<Ctx>,
+  ctx: Ctx,
+): ResendComponentAdapter {
+  return {
+    sender: {
+      sendEmail: (message) => client.sendEmail(ctx, message),
+    },
+    statusReader: {
+      status: async (emailId) => {
+        if (typeof client.status !== "function") {
+          throw new PermanentProviderError(
+            "Resend component does not expose status()",
+            { provider: "resend" },
+          );
+        }
+        return await client.status(ctx, emailId);
+      },
+    },
+  };
+}
+
+export interface ResendAdapterOptions {
+  timeoutMs?: number;
+}
+
+function resolveTimeoutMs(options: ResendAdapterOptions): number {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_RESEND_TIMEOUT_MS;
+  if (
+    typeof timeoutMs !== "number" ||
+    !Number.isFinite(timeoutMs) ||
+    timeoutMs <= 0
+  ) {
+    throw new Error("timeoutMs must be a positive finite number");
+  }
+  return timeoutMs;
+}
+
+async function withTimeout<T>(
+  operationName: string,
+  timeoutMs: number,
+  operation: () => Promise<T>,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(
+        new TransientProviderError(
+          `Resend ${operationName} timed out after ${timeoutMs}ms`,
+          { provider: "resend", code: "timeout" },
+        ),
+      );
+    }, timeoutMs);
+  });
+  try {
+    const operationPromise = Promise.resolve().then(operation);
+    return await Promise.race([operationPromise, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+const RESEND_PERMANENT_MESSAGE_PATTERNS = [
+  /api key is not set/i,
+  /test mode is enabled/i,
+  /must be provided/i,
+  /not a valid resend test address/i,
+  /webhook secret is not set/i,
+  /invalid email/i,
+  /cannot provide both/i,
+  /subject is required(?: when not using a template)?/i,
+  /required when not using a template/i,
+  /email has already been sent/i,
+  /email not found/i,
+  /missing .*field/i,
+  /invalid [`'"]?(?:from|to|recipient|sender|reply-to|subject|template|domain|address)/i,
+  /(?:template|email|domain) .*not found/i,
+  /(?:template|email|domain) .*(?:invalid|does not exist)/i,
+];
+
+function classifyResendError(error: unknown): ProviderError {
+  if (error instanceof ProviderError) return error;
+  const status = statusCodeFromUnknown(error);
+  const message = error instanceof Error ? error.message : String(error);
+  if (status !== undefined) {
+    if (isTransientHttpStatus(status)) {
+      return new TransientProviderError(message, {
+        provider: "resend",
+        status,
+        cause: error,
+      });
+    }
+    return new PermanentProviderError(message, {
+      provider: "resend",
+      status,
+      cause: error,
+    });
+  }
+  if (
+    RESEND_PERMANENT_MESSAGE_PATTERNS.some((pattern) => pattern.test(message))
+  ) {
+    return new PermanentProviderError(message, {
+      provider: "resend",
+      cause: error,
+    });
+  }
+  return classifyProviderError("resend", error, {
+    fallbackKind: "transient",
+  });
+}
+
+function validateMessage(message: ResendEmailMessage): void {
+  if (typeof message !== "object" || message === null) {
+    throw new PermanentProviderError("Resend message is malformed", {
+      provider: "resend",
+    });
+  }
+  if (typeof message.from !== "string" || message.from.length === 0) {
+    throw new PermanentProviderError("Resend message requires a from address", {
+      provider: "resend",
+    });
+  }
+  if (typeof message.to !== "string" || message.to.length === 0) {
+    throw new PermanentProviderError("Resend message requires a to address", {
+      provider: "resend",
+    });
+  }
+  if (typeof message.subject !== "string") {
+    throw new PermanentProviderError("Resend message requires a subject", {
+      provider: "resend",
+    });
+  }
+  if (message.html !== undefined && typeof message.html !== "string") {
+    throw new PermanentProviderError("Resend html must be a string", {
+      provider: "resend",
+    });
+  }
+  if (message.text !== undefined && typeof message.text !== "string") {
+    throw new PermanentProviderError("Resend text must be a string", {
+      provider: "resend",
+    });
+  }
+  if (
+    message.idempotencyKey !== undefined &&
+    typeof message.idempotencyKey !== "string"
+  ) {
+    throw new PermanentProviderError("Resend idempotencyKey must be a string", {
+      provider: "resend",
+    });
+  }
+}
+
+/** Normalize component/SDK send results (string EmailId or {id}) to `{ id }`. */
+export function normalizeResendEmailId(result: unknown): string {
+  if (typeof result === "string" && result.length > 0) return result;
+  if (typeof result === "object" && result !== null) {
+    const record = result as Record<string, unknown>;
+    for (const key of ["id", "emailId", "_id"] as const) {
+      const value = record[key];
+      if (typeof value === "string" && value.length > 0) return value;
+    }
+  }
+  throw new PermanentProviderError("Resend returned an invalid email id", {
+    provider: "resend",
+  });
+}
+
+/** Send via an injectable sender with timeout + error classification. */
+export async function sendEmail(
+  sender: ResendSender,
+  message: ResendEmailMessage,
+  options: ResendAdapterOptions = {},
+): Promise<ResendSendResult> {
+  if (
+    typeof sender !== "object" ||
+    sender === null ||
+    typeof sender.sendEmail !== "function"
+  ) {
+    throw new PermanentProviderError("Resend sender is not configured", {
+      provider: "resend",
+    });
+  }
+  validateMessage(message);
+  const timeoutMs = resolveTimeoutMs(options);
+  let rawResult: unknown;
+  try {
+    rawResult = await withTimeout("sendEmail", timeoutMs, () =>
+      sender.sendEmail(message),
+    );
+  } catch (error) {
+    throw classifyResendError(error);
+  }
+  return { id: normalizeResendEmailId(rawResult) };
+}
+
+export interface ProviderEmailStatus {
+  emailId: string;
+  status: NormalizedProviderEmailStatus;
+  errorMessage: string | null;
+  bounced: boolean;
+  complained: boolean;
+  failed: boolean;
+  deliveryDelayed: boolean;
+  opened: boolean;
+  clicked: boolean;
+  /** Terminal failure/cancel states that cannot be superseded by later events. */
+  terminal: boolean;
+}
+
+function readOptionalBoolean(
+  record: Record<string, unknown>,
+  field: string,
+): boolean {
+  const value = record[field];
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") {
+    throw new PermanentProviderError(
+      `Resend status field ${field} must be boolean`,
+      { provider: "resend" },
+    );
+  }
+  return value;
+}
+
+/** Normalize a component `EmailStatus` (or compatible fake) payload. */
+export function normalizeProviderEmailStatus(
+  emailId: string,
+  raw: unknown,
+): ProviderEmailStatus | null {
+  if (raw === null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new PermanentProviderError("Resend status response was malformed", {
+      provider: "resend",
+    });
+  }
+  const record = raw as Record<string, unknown>;
+  const rawStatus = record.status;
+  if (
+    typeof rawStatus !== "string" ||
+    !RESEND_EMAIL_STATUS_SET.has(rawStatus)
+  ) {
+    throw new PermanentProviderError(
+      `Resend returned an unknown provider status: ${String(rawStatus)}`,
+      { provider: "resend" },
+    );
+  }
+  const status = rawStatus as ResendEmailStatus;
+  const errorMessageValue = record.errorMessage;
+  let errorMessage: string | null = null;
+  if (errorMessageValue !== undefined && errorMessageValue !== null) {
+    if (typeof errorMessageValue !== "string") {
+      throw new PermanentProviderError(
+        "Resend status errorMessage must be a string or null",
+        { provider: "resend" },
+      );
+    }
+    errorMessage = errorMessageValue;
+  }
+  const bounced = readOptionalBoolean(record, "bounced");
+  const complained = readOptionalBoolean(record, "complained");
+  const failed = readOptionalBoolean(record, "failed");
+  const deliveryDelayed = readOptionalBoolean(record, "deliveryDelayed");
+  const opened = readOptionalBoolean(record, "opened");
+  const clicked = readOptionalBoolean(record, "clicked");
+
+  let normalized: NormalizedProviderEmailStatus = status;
+  if (status === "cancelled") {
+    // Cancellation is the highest-ranked terminal state (rank 100); stale
+    // bounced/failed/complained/deliveryDelayed flags must never override it.
+    normalized = "cancelled";
+  } else if (status === "failed" || failed) normalized = "failed";
+  else if (status === "bounced" || bounced) normalized = "bounced";
+  else if (complained) normalized = "complained";
+  else if (
+    status === "delivery_delayed" ||
+    (deliveryDelayed &&
+      RESEND_PROVIDER_STATUS_RANK[status] <=
+        RESEND_PROVIDER_STATUS_RANK.delivery_delayed)
+  ) {
+    // A stale deliveryDelayed flag (the component persists it after a delay)
+    // must not regress an explicit status at/above delivery_delayed, e.g.
+    // delivered + deliveryDelayed:true stays delivered.
+    normalized = "delivery_delayed";
+  }
+  const terminal = RESEND_TERMINAL_PROVIDER_STATUS_SET.has(normalized);
+  return {
+    emailId,
+    status: normalized,
+    errorMessage,
+    bounced,
+    complained,
+    failed,
+    deliveryDelayed,
+    opened,
+    clicked,
+    terminal,
+  };
+}
+
+/** Read + normalize provider email status (null when unknown/not found). */
+export async function getProviderEmailStatus(
+  statusReader: ResendStatusReader,
+  emailId: string,
+  options: ResendAdapterOptions = {},
+): Promise<ProviderEmailStatus | null> {
+  if (typeof emailId !== "string" || emailId.length === 0) {
+    throw new PermanentProviderError("emailId must be a non-empty string", {
+      provider: "resend",
+    });
+  }
+  if (
+    typeof statusReader !== "object" ||
+    statusReader === null ||
+    typeof statusReader.status !== "function"
+  ) {
+    throw new PermanentProviderError("Resend status reader is not configured", {
+      provider: "resend",
+    });
+  }
+  const timeoutMs = resolveTimeoutMs(options);
+  let raw: unknown;
+  try {
+    raw = await withTimeout("status", timeoutMs, () =>
+      statusReader.status(emailId),
+    );
+  } catch (error) {
+    throw classifyResendError(error);
+  }
+  return normalizeProviderEmailStatus(emailId, raw);
+}
+
+export interface ProviderEmailReconciliation {
+  providerStatus: ProviderEmailStatus;
+  shouldUpdate: boolean;
+}
+
+/**
+ * Reconcile current stored provider status against provider truth using the
+ * monotonic rank table (out-of-order stale reads never regress state).
+ */
+export async function reconcileProviderEmailStatus(
+  statusReader: ResendStatusReader,
+  emailId: string,
+  currentProviderStatus: string | undefined,
+  options: ResendAdapterOptions = {},
+): Promise<ProviderEmailReconciliation | null> {
+  const providerStatus = await getProviderEmailStatus(
+    statusReader,
+    emailId,
+    options,
+  );
+  if (providerStatus === null) return null;
+  return {
+    providerStatus,
+    shouldUpdate: shouldAdvanceProviderStatus(
+      currentProviderStatus,
+      providerStatus.status,
+    ),
+  };
+}

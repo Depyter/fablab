@@ -7,6 +7,11 @@ import type { DataModel } from "./_generated/dataModel";
 import authConfig from "./auth.config";
 import authSchema from "./betterAuth/schema";
 import { authzQuery } from "./lib/authz";
+import {
+  getAuthEnv,
+  isPreviewEnvironment,
+  requireBetterAuthSecret,
+} from "./lib/config";
 
 const authfunctions: AuthFunctions = internal.auth;
 
@@ -59,26 +64,26 @@ export const authComponent = createClient<DataModel, typeof authSchema>(
   },
 );
 
-/** Returns `true` when email/password auth should be available.
- * We use an explicit allow-list to remain safe by default: if
- * VITE_ENV is unset (production), this returns `false`.
- *
- * - `development` — set by `.dev.vars` for local dev
- * - `preview`      — set by the CI preview workflow via `bunx convex env set`
- */
-function isPreviewEnvironment(): boolean {
-  const env = process.env.VITE_ENV;
-  return env === "preview" || env === "development";
-}
-
 export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
-  const currentSiteUrl = process.env.CURRENT_SITE_URL;
-
+  const authEnv = getAuthEnv();
+  const secret = requireBetterAuthSecret();
   const isPreview = isPreviewEnvironment();
+  // Better Auth's option type requires a string clientId, but existing
+  // deployments/tests intentionally pass undefined when Google OAuth env is
+  // absent (production misconfiguration must still surface via OAuth flow).
+  const googleProvider = {
+    clientId: authEnv.google.clientId,
+    clientSecret: authEnv.google.clientSecret,
+    prompt: "select_account" as const,
+  } as unknown as {
+    clientId: string;
+    clientSecret: string | undefined;
+    prompt: "select_account";
+  };
 
   return {
-    baseURL: currentSiteUrl,
-    secret: process.env.BETTER_AUTH_SECRET as string,
+    baseURL: authEnv.siteUrl,
+    secret,
     rateLimit: {
       enabled: true,
       customRules: {
@@ -109,15 +114,7 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
 
     // Social providers are disabled in preview because OAuth redirect URIs
     // cannot be registered for ephemeral preview deployment URLs.
-    socialProviders: isPreview
-      ? {}
-      : {
-          google: {
-            clientId: process.env.GOOGLE_CLIENT_ID as string,
-            clientSecret: process.env.GOOGLE_CLIENT_SECRET as string,
-            prompt: "select_account",
-          },
-        },
+    socialProviders: isPreview ? {} : { google: googleProvider },
 
     plugins: [
       // The Convex plugin is required for Convex compatibility. Do not add

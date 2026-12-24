@@ -48,7 +48,6 @@ export default defineSchema({
     acceptedBy: v.optional(v.id("userProfile")),
   })
     .index("by_org_email", ["organizationId", "email"])
-    .index("by_email", ["email"])
     .index("by_org_status", ["organizationId", "status"]),
 
   auditEvents: defineTable({
@@ -58,9 +57,7 @@ export default defineSchema({
     targetType: v.string(),
     targetId: v.string(),
     details: v.optional(v.string()),
-  })
-    .index("by_org", ["organizationId"])
-    .index("by_actor", ["actorProfileId"]),
+  }).index("by_org", ["organizationId"]),
 
   // --------------------------------------------------------
   // PHASE 2: GENERIC DOMAIN SERVICES (events, catalog, files)
@@ -203,6 +200,7 @@ export default defineSchema({
       v.literal("noShow"),
       v.literal("pendingApproval"),
     ),
+    bookingId: v.optional(v.id("bookings")),
     formResponses: v.optional(v.string()),
     checkInCode: v.optional(v.string()),
   })
@@ -213,7 +211,8 @@ export default defineSchema({
     ])
     .index("by_participant", ["participantProfileId"])
     .index("by_org_status", ["organizationId", "status"])
-    .index("by_org_code", ["organizationId", "checkInCode"]),
+    .index("by_org_code", ["organizationId", "checkInCode"])
+    .index("by_booking", ["bookingId"]),
 
   eventFeedback: defineTable({
     organizationId: v.id("organizations"),
@@ -352,14 +351,35 @@ export default defineSchema({
       v.literal("skipped"),
     ),
     moderationCategories: v.optional(v.string()),
+    moderationTaskId: v.optional(v.id("moderationTasks")),
     moderatedAt: v.optional(v.number()),
     uploadedBy: v.id("userProfile"),
     claimedByType: v.optional(v.string()),
     claimedById: v.optional(v.string()),
   })
     .index("by_storage", ["storageId"])
-    .index("by_owner", ["uploadedBy"])
     .index("by_status", ["status"])
+    // Needed for org-wide creation-time ordering (all-status listings);
+    // by_org_status serves status-filtered moderation/reconciliation reads.
+    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
+    .index("by_org", ["organizationId"])
+    .index("by_org_status", ["organizationId", "status"]),
+
+  // Ref-counted entity claims over gateway fileRecords. A file may be claimed
+  // by multiple entities; release deletes the matching claim row only.
+  fileClaims: defineTable({
+    fileId: v.id("fileRecords"),
+    organizationId: v.optional(v.id("organizations")),
+    claimedByType: v.string(),
+    claimedById: v.string(),
+    createdAt: v.number(),
+  })
+    // Needed for release/ref-count scans across all claims for one file;
+    // by_file_entity is the narrower idempotency lookup below.
+    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
+    .index("by_file", ["fileId"])
+    .index("by_entity", ["claimedByType", "claimedById"])
+    .index("by_file_entity", ["fileId", "claimedByType", "claimedById"])
     .index("by_org", ["organizationId"]),
 
   // --------------------------------------------------------
@@ -426,8 +446,7 @@ export default defineSchema({
       "createdByProfileId",
       "clientRequestId",
     ])
-    .index("by_assigned_staff", ["organizationId", "assignedStaffProfileId"])
-    .index("by_org_event_type", ["organizationId", "eventTypeId"]),
+    .index("by_assigned_staff", ["organizationId", "assignedStaffProfileId"]),
 
   bookingLines: defineTable({
     organizationId: v.id("organizations"),
@@ -507,6 +526,10 @@ export default defineSchema({
     snapshot: v.optional(v.string()),
     consumedAt: v.number(),
     attempts: v.number(),
+    /** Per-aggregate delivery ordering sequence (optional for legacy rows). */
+    sequence: v.optional(v.number()),
+    /** Dispatcher lane separating state projection from side-effect dispatch. */
+    lane: v.optional(v.union(v.literal("state"), v.literal("effect"))),
     /** Earliest time this event may be retried after a failure (0 = now). */
     nextAttemptAt: v.optional(v.number()),
     lastError: v.optional(v.string()),
@@ -515,8 +538,32 @@ export default defineSchema({
   })
     .index("by_due", ["consumedAt", "nextAttemptAt"])
     .index("by_org", ["organizationId"])
-    .index("by_event_type", ["eventType"])
-    .index("by_aggregate", ["aggregateType", "aggregateId"]),
+    // Needed for aggregate-wide scans that do not order by sequence;
+    // by_aggregate_sequence orders events within the aggregate.
+    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
+    .index("by_aggregate", ["aggregateType", "aggregateId"])
+    .index("by_aggregate_sequence", [
+      "aggregateType",
+      "aggregateId",
+      "sequence",
+    ])
+    // Per-aggregate ordering queries pending rows without scanning past
+    // already-consumed history, and dead-lettered state rows directly.
+    .index("by_aggregate_lane_consumed_sequence", [
+      "aggregateType",
+      "aggregateId",
+      "lane",
+      "consumedAt",
+      "sequence",
+    ])
+    .index("by_aggregate_lane_deadletter_sequence", [
+      "aggregateType",
+      "aggregateId",
+      "lane",
+      "deadLetteredAt",
+      "sequence",
+    ])
+    .index("by_lane_due", ["lane", "consumedAt", "nextAttemptAt"]),
 
   userProfile: defineTable({
     userId: v.string(),
@@ -600,6 +647,7 @@ export default defineSchema({
       ),
     ),
     moderationCategory: v.optional(v.string()),
+    moderationTaskId: v.optional(v.id("moderationTasks")),
     createdAt: v.optional(v.number()),
   })
     // Keep both: by_thread sorts matching rows by _creationTime, while
@@ -780,15 +828,21 @@ export default defineSchema({
     .index("by_status_next", ["status", "nextAttemptAt"])
     .index("by_org", ["organizationId"])
     .index("by_endpoint", ["endpointId"])
+    .index("by_status_endpoint", ["status", "endpointId"])
     .index("by_event_endpoint", ["eventId", "endpointId"]),
 
   moderationTasks: defineTable({
-    organizationId: v.id("organizations"),
+    // Optional because pre-claim file uploads may be untagged (fileRecords
+    // organizationId is optional); all content targets require an org and set
+    // it. Relaxed from required to optional additively.
+    organizationId: v.optional(v.id("organizations")),
     targetType: v.union(
       v.literal("eventType"),
       v.literal("catalogResource"),
       v.literal("catalogMaterial"),
       v.literal("booking"),
+      v.literal("commsMessage"),
+      v.literal("fileRecord"),
     ),
     targetId: v.string(),
     texts: v.array(v.string()),
@@ -797,6 +851,7 @@ export default defineSchema({
       v.literal("clean"),
       v.literal("flagged"),
       v.literal("failed"),
+      v.literal("skipped"),
       v.literal("superseded"),
     ),
     attempts: v.number(),

@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "ci:checks": "bun run typecheck && bun run check && bun run test:once && bun run verify:hygiene",
+    "ci:checks": "bun run typecheck && bun run verify:auth-matrix && bun run check && bun run test:once && bun run verify:hygiene",
     "typecheck": "tsc --noEmit",
     "ci": "bun run ci:checks && bun run build",
     "dev": "vite dev",
@@ -35,6 +35,8 @@
     "verify:conformance:heavy": "verify-conformance --heavy --no-simulate",
     "verify:conformance:selftest": "verify-conformance --self-test",
     "verify:hygiene": "node scripts/verify-proof-hygiene.mjs",
+    "generate:auth-matrix": "node scripts/generate-auth-matrix.mjs",
+    "verify:auth-matrix": "node scripts/generate-auth-matrix.mjs --check",
     "cf-typegen": "cf workers types"
   },
   "dependencies": {

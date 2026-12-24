@@ -333,6 +333,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
         status: "available",
         quantityTotal: 1,
         imageFileIds: [resourcePending.storageId, resourceFlagged.storageId],
+        moderationStatus: "clean",
       }),
     );
 
@@ -357,6 +358,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
         currentStockMilli: 1000,
         unitPriceCents: 100,
         imageFileId: materialPending.storageId,
+        moderationStatus: "clean",
       }),
     );
     const flaggedMaterialId = await ctx.t.run((c) =>
@@ -368,6 +370,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
         currentStockMilli: 1000,
         unitPriceCents: 100,
         imageFileId: materialFlagged.storageId,
+        moderationStatus: "clean",
       }),
     );
 

@@ -1,0 +1,1852 @@
+// Phase 2 events domain service: owns occurrences and eventSeries table
+// access, recurring materialization, resource/material capacity validation,
+// rescheduling with eager booking-line moves, cancellation/completion
+// cascades, public visibility gating, and audit/outbox writes.
+//
+// The Convex endpoints in ../occurrences.ts stay thin authz/validator
+// wrappers over these functions; other domains should call the exported
+// helpers below instead of reading or writing the occurrences table directly.
+// Boundary routing: booking/line/payment reads and line moves route through
+// the bookings service, catalog reads through the catalog service, and notify
+// helpers through the notify service. Direct `ctx.db` access in this module is
+// limited to events-domain tables (events/occurrences/series/registrations).
+import { ConvexError } from "convex/values";
+import {
+  canFitQuantity,
+  type QuantifiedWindow,
+} from "../../../shared/availability";
+import { deriveStockStatus } from "../../../shared/ledger";
+import type { RecurrenceRule } from "../../../shared/schedule";
+import { expandRecurrenceZoned } from "../../../shared/zonedTime";
+import type { Doc, Id } from "../../_generated/dataModel";
+import type { MutationCtx, QueryCtx } from "../../_generated/server";
+import {
+  listActiveBookingLinesForResourceWindow,
+  listBookingDocsByOccurrence,
+  listBookingLineDocsByBooking,
+  listPaymentDocsByBooking,
+  moveBookingLinesForOccurrenceReschedule,
+  sumRecordedPayments,
+} from "../../bookings/service";
+import { getMaterialById, getResourceById } from "../../catalog/service";
+import { writeAudit } from "../../lib/audit";
+import { isModerationVisible } from "../../lib/moderationState";
+import {
+  cancelNotificationsForAggregate,
+  cancelRemindersForAggregate,
+} from "../../notify/service";
+import { emitDomainEvent } from "../../outbox/service";
+import { loadEventType } from "./eventTypes";
+import {
+  countSeatHolding,
+  MAX_LIST_SCAN,
+  recountAndPromote,
+} from "./registrations";
+
+const DAY_MS = 86_400_000;
+const DEFAULT_HORIZON_MS = 366 * DAY_MS;
+const MAX_OCCURRENCE_DURATION_MS = 31 * DAY_MS;
+const MAX_DATE_MS = 8_640_000_000_000_000;
+const MAX_CAPACITY_SCAN = 1000;
+/** Bounded look-ahead scan cap for `listUpcomingOccurrences` (500+1). */
+const MAX_UPCOMING_OCCURRENCE_SCAN = 500;
+
+/** Hard cap for bounded occurrence document scans. */
+export const MAX_OCCURRENCE_SCAN = 2000;
+
+function resolveOccurrenceScanLimit(limit: number | undefined): number {
+  const resolved = limit ?? MAX_OCCURRENCE_SCAN;
+  if (
+    !Number.isSafeInteger(resolved) ||
+    resolved < 1 ||
+    resolved > MAX_OCCURRENCE_SCAN
+  ) {
+    throw new ConvexError(
+      `limit must be an integer in [1, ${MAX_OCCURRENCE_SCAN}]`,
+    );
+  }
+  return resolved;
+}
+
+function resolveOccurrenceOrder(
+  order: "asc" | "desc" | undefined,
+): "asc" | "desc" {
+  const resolved = order ?? "asc";
+  if (resolved !== "asc" && resolved !== "desc") {
+    throw new ConvexError("order must be asc or desc");
+  }
+  return resolved;
+}
+
+function validateOccurrenceRange(
+  rangeStart: number | undefined,
+  rangeEndExclusive: number | undefined,
+): void {
+  if (rangeStart !== undefined) assertTimestampMs(rangeStart, "rangeStart");
+  if (rangeEndExclusive !== undefined) {
+    assertTimestampMs(rangeEndExclusive, "rangeEndExclusive");
+  }
+  if (
+    rangeStart !== undefined &&
+    rangeEndExclusive !== undefined &&
+    rangeStart >= rangeEndExclusive
+  ) {
+    throw new ConvexError("rangeStart must be before rangeEndExclusive");
+  }
+}
+
+type DbCtx = Pick<MutationCtx, "db">;
+type SchedulerCtx = Pick<MutationCtx, "db" | "scheduler">;
+type ReadCtx = Pick<QueryCtx, "db">;
+
+function assertTimestampMs(value: number, field: string): number {
+  if (!Number.isSafeInteger(value) || Math.abs(value) > MAX_DATE_MS) {
+    throw new ConvexError(
+      `${field} must be a safe-integer epoch-ms timestamp within Date range`,
+    );
+  }
+  return value;
+}
+
+function assertOptionalRange(value: number | undefined, field: string): void {
+  if (value !== undefined) assertTimestampMs(value, field);
+}
+
+function assertOccurrenceWindow(startsAt: number, endsAt: number): void {
+  assertTimestampMs(startsAt, "startsAt");
+  assertTimestampMs(endsAt, "endsAt");
+  if (endsAt <= startsAt) {
+    throw new ConvexError("endsAt must be after startsAt");
+  }
+  if (endsAt - startsAt > MAX_OCCURRENCE_DURATION_MS) {
+    throw new ConvexError("Occurrence duration must not exceed 31 days");
+  }
+}
+
+function assertPositiveCapacity(capacity: number): number {
+  if (!Number.isSafeInteger(capacity) || capacity < 1) {
+    throw new ConvexError("capacity must be a positive integer");
+  }
+  return capacity;
+}
+
+function uniqueIds<T extends string>(ids: ReadonlyArray<T>): T[] {
+  return [...new Set(ids)];
+}
+
+function sameIdSet(
+  a: ReadonlyArray<string>,
+  b: ReadonlyArray<string>,
+): boolean {
+  if (a.length !== b.length) return false;
+  const sortedA = [...a].sort();
+  const sortedB = [...b].sort();
+  return sortedA.every((value, index) => value === sortedB[index]);
+}
+
+async function joinedResourceIds(
+  ctx: Pick<MutationCtx, "db">,
+  eventTypeId: Id<"eventTypes">,
+): Promise<Array<Id<"catalogResources">>> {
+  const joins = await ctx.db
+    .query("eventTypeResources")
+    .withIndex("by_type", (q) => q.eq("eventTypeId", eventTypeId))
+    .collect();
+  return joins.map((j) => j.resourceId);
+}
+
+async function joinedMaterialIds(
+  ctx: Pick<MutationCtx, "db">,
+  eventTypeId: Id<"eventTypes">,
+): Promise<Array<Id<"catalogMaterials">>> {
+  const joins = await ctx.db
+    .query("eventTypeMaterials")
+    .withIndex("by_type", (q) => q.eq("eventTypeId", eventTypeId))
+    .collect();
+  return joins.map((j) => j.materialId);
+}
+
+/**
+ * Active bookingLine windows (excluding lines whose booking is cancelled/
+ * rejected) occupying a resource, window-scoped via by_resource_start.
+ */
+async function bookingLineWindowsForResource(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    organizationId: Id<"organizations">;
+    resourceId: Id<"catalogResources">;
+    window: { startTime: number; endTime: number };
+    excludeLineIds?: ReadonlySet<Id<"bookingLines">>;
+    ownedByOccurrence?: {
+      bookingIds: ReadonlySet<Id<"bookings">>;
+      window: { startTime: number; endTime: number };
+      resourceIds: ReadonlySet<Id<"catalogResources">>;
+    };
+  },
+): Promise<QuantifiedWindow[]> {
+  const activeLines = await listActiveBookingLinesForResourceWindow(ctx, {
+    organizationId: args.organizationId,
+    resourceId: args.resourceId,
+    rangeStart: args.window.startTime - 32 * DAY_MS,
+    rangeEndExclusive: args.window.endTime,
+    excludeLineIds: args.excludeLineIds,
+    limit: MAX_CAPACITY_SCAN,
+  });
+  if (activeLines.truncated) {
+    throw new ConvexError(
+      "Too many booking lines to validate resource capacity for this window",
+    );
+  }
+  const out: QuantifiedWindow[] = [];
+  for (const line of activeLines.rows) {
+    if (
+      args.ownedByOccurrence?.resourceIds.has(args.resourceId) &&
+      args.ownedByOccurrence.bookingIds.has(line.bookingId) &&
+      line.startsAt === args.ownedByOccurrence.window.startTime &&
+      line.endsAt === args.ownedByOccurrence.window.endTime
+    ) {
+      continue;
+    }
+    if (line.startsAt >= args.window.endTime) continue;
+    if (line.endsAt <= args.window.startTime) continue;
+    out.push({
+      startTime: line.startsAt,
+      endTime: line.endsAt,
+      quantity: line.quantity,
+    });
+  }
+  return out;
+}
+
+async function validateOccurrenceResources(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    organizationId: Id<"organizations">;
+    resourceIds: ReadonlyArray<Id<"catalogResources">>;
+    window: { startTime: number; endTime: number };
+    excludeOccurrenceId?: Id<"occurrences">;
+  },
+): Promise<void> {
+  for (const resourceId of args.resourceIds) {
+    const resource = await getResourceById(ctx, {
+      organizationId: args.organizationId,
+      resourceId,
+    });
+    if (!resource) {
+      throw new ConvexError("Resource not found in this organization");
+    }
+    if (resource.status !== "available") {
+      throw new ConvexError(`Resource ${resource.name} is ${resource.status}`);
+    }
+    const overlapping = await ctx.db
+      .query("occurrences")
+      .withIndex("by_org_start", (q) =>
+        q
+          .eq("organizationId", args.organizationId)
+          .gte("startsAt", args.window.startTime - 32 * DAY_MS)
+          .lt("startsAt", args.window.endTime),
+      )
+      .take(MAX_CAPACITY_SCAN + 1);
+    if (overlapping.length > MAX_CAPACITY_SCAN) {
+      throw new ConvexError(
+        "Too many overlapping occurrences to validate resource capacity",
+      );
+    }
+    const quantified: QuantifiedWindow[] = overlapping
+      .filter(
+        (o) =>
+          o.status === "scheduled" &&
+          o._id !== args.excludeOccurrenceId &&
+          o.resourceIds.includes(resourceId) &&
+          o.startsAt < args.window.endTime &&
+          args.window.startTime < o.endsAt,
+      )
+      .map((o) => ({
+        startTime: o.startsAt,
+        endTime: o.endsAt,
+        quantity: 1,
+      }));
+    quantified.push(
+      ...(await bookingLineWindowsForResource(ctx, {
+        organizationId: args.organizationId,
+        resourceId,
+        window: args.window,
+      })),
+    );
+    if (!canFitQuantity(quantified, args.window, 1, resource.quantityTotal)) {
+      throw new ConvexError(
+        `Resource ${resource.name} is over capacity at ${new Date(args.window.startTime).toISOString()}`,
+      );
+    }
+  }
+}
+
+async function validateOccurrenceMaterials(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    organizationId: Id<"organizations">;
+    materialIds: ReadonlyArray<Id<"catalogMaterials">>;
+  },
+): Promise<void> {
+  for (const materialId of args.materialIds) {
+    const material = await getMaterialById(ctx, {
+      organizationId: args.organizationId,
+      materialId,
+    });
+    if (!material) {
+      throw new ConvexError("Material not found in this organization");
+    }
+    if (
+      deriveStockStatus(
+        material.currentStockMilli,
+        material.reorderThresholdMilli,
+      ) === "OUT_OF_STOCK"
+    ) {
+      throw new ConvexError(`Material ${material.name} is out of stock`);
+    }
+  }
+}
+
+function recurrenceRuleFor(
+  eventType: Doc<"eventTypes">,
+): RecurrenceRule | null {
+  if (!eventType.recurrenceFreq) return null;
+  const base = {
+    interval: eventType.recurrenceInterval ?? 1,
+    count: eventType.recurrenceCount,
+    until: eventType.recurrenceUntil,
+  };
+  switch (eventType.recurrenceFreq) {
+    case "daily":
+      return { freq: "daily", ...base };
+    case "weekly":
+      return { freq: "weekly", ...base, byWeekday: eventType.byWeekday ?? [] };
+    case "monthly":
+      return {
+        freq: "monthly",
+        ...base,
+        byMonthDay: eventType.byMonthDay ?? [],
+      };
+    case "yearly":
+      return {
+        freq: "yearly",
+        ...base,
+        byMonth: undefined,
+        byMonthDay: eventType.byMonthDay ?? [],
+      };
+  }
+}
+
+async function expandAndInsert(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    organizationId: Id<"organizations">;
+    series: Doc<"eventSeries">;
+    eventType: Doc<"eventTypes">;
+    firstStartTime: number;
+    firstEndTime: number;
+    rangeStart?: number;
+    rangeEndExclusive?: number;
+  },
+): Promise<{ inserted: number; skipped: number; conflicts: string[] }> {
+  const { eventType } = args;
+  const rule = recurrenceRuleFor(eventType);
+  const windows = rule
+    ? expandRecurrenceZoned({
+        rule,
+        firstStartTime: args.firstStartTime,
+        firstEndTime: args.firstEndTime,
+        timeZone: eventType.timeZone,
+        rangeStart: args.rangeStart,
+        rangeEndExclusive:
+          args.rangeEndExclusive ??
+          (rule.count === undefined && rule.until === undefined
+            ? args.firstStartTime + DEFAULT_HORIZON_MS
+            : undefined),
+        maxOccurrences: 2000,
+      })
+    : [
+        {
+          startTime: args.firstStartTime,
+          endTime: args.firstEndTime,
+        },
+      ].filter(
+        (w) =>
+          (args.rangeStart === undefined || w.endTime > args.rangeStart) &&
+          (args.rangeEndExclusive === undefined ||
+            w.startTime < args.rangeEndExclusive),
+      );
+
+  const resourceJoins = await ctx.db
+    .query("eventTypeResources")
+    .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
+    .collect();
+  const materialJoins = await ctx.db
+    .query("eventTypeMaterials")
+    .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
+    .collect();
+  const resourceIds = resourceJoins.map((j) => j.resourceId);
+  const materialIds = materialJoins.map((j) => j.materialId);
+
+  const existing = await ctx.db
+    .query("occurrences")
+    .withIndex("by_series_start", (q) => q.eq("eventSeriesId", args.series._id))
+    .collect();
+  const existingStarts = new Set<number>();
+  for (const o of existing) {
+    existingStarts.add(o.startsAt);
+    existingStarts.add(o.originalStartsAt ?? o.startsAt);
+  }
+
+  let inserted = 0;
+  let skipped = 0;
+  const conflicts: string[] = [];
+
+  for (const w of windows) {
+    assertOccurrenceWindow(w.startTime, w.endTime);
+    if (existingStarts.has(w.startTime)) {
+      skipped++;
+      continue;
+    }
+    // Resource capacity: each occurrence consumes 1 unit of each required
+    // resource; overlapping occurrences must not exceed quantityTotal.
+    let conflict: string | null = null;
+    for (const resourceId of resourceIds) {
+      const resource = await getResourceById(ctx, {
+        organizationId: args.organizationId,
+        resourceId,
+      });
+      if (!resource) {
+        conflict = `resource ${resourceId} not found (deleted)`;
+        break;
+      }
+      if (resource.status !== "available") {
+        conflict = `resource ${resource.name} is ${resource.status}`;
+        break;
+      }
+      const overlapping = await ctx.db
+        .query("occurrences")
+        .withIndex("by_org_start", (q) =>
+          q
+            .eq("organizationId", args.organizationId)
+            .gte("startsAt", w.startTime - 32 * DAY_MS)
+            .lt("startsAt", w.endTime),
+        )
+        .take(MAX_CAPACITY_SCAN + 1);
+      if (overlapping.length > MAX_CAPACITY_SCAN) {
+        throw new ConvexError(
+          "Too many overlapping occurrences to validate resource capacity",
+        );
+      }
+      const quantified: QuantifiedWindow[] = overlapping
+        .filter(
+          (o) =>
+            o.status === "scheduled" &&
+            o.resourceIds.includes(resourceId) &&
+            o.startsAt < w.endTime &&
+            w.startTime < o.endsAt,
+        )
+        .map((o) => ({
+          startTime: o.startsAt,
+          endTime: o.endsAt,
+          quantity: 1,
+        }));
+      quantified.push(
+        ...(await bookingLineWindowsForResource(ctx, {
+          organizationId: args.organizationId,
+          resourceId,
+          window: w,
+        })),
+      );
+      if (!canFitQuantity(quantified, w, 1, resource.quantityTotal)) {
+        conflict = `resource ${resource.name} over capacity at ${new Date(w.startTime).toISOString()}`;
+        break;
+      }
+    }
+    if (!conflict) {
+      for (const materialId of materialIds) {
+        const material = await getMaterialById(ctx, {
+          organizationId: args.organizationId,
+          materialId,
+        });
+        if (!material) {
+          conflict = `material ${materialId} not found (deleted)`;
+          break;
+        }
+        if (
+          deriveStockStatus(
+            material.currentStockMilli,
+            material.reorderThresholdMilli,
+          ) === "OUT_OF_STOCK"
+        ) {
+          conflict = `material ${material.name} is out of stock`;
+          break;
+        }
+      }
+    }
+    if (conflict) {
+      conflicts.push(conflict);
+      skipped++;
+      continue;
+    }
+    await ctx.db.insert("occurrences", {
+      organizationId: args.organizationId,
+      eventSeriesId: args.series._id,
+      eventTypeId: eventType._id,
+      startsAt: w.startTime,
+      endsAt: w.endTime,
+      originalStartsAt: w.startTime,
+      capacity: eventType.capacity,
+      registeredCount: 0,
+      status: "scheduled",
+      resourceIds,
+      materialIds,
+    });
+    existingStarts.add(w.startTime);
+    inserted++;
+  }
+  return { inserted, skipped, conflicts };
+}
+
+/**
+ * Load an occurrence by id scoped to an organization.
+ *
+ * Returns `null` when the occurrence does not exist or belongs to another
+ * organization. Cross-domain callers should use this source helper instead of
+ * reading the `occurrences` table directly.
+ */
+export async function getOccurrenceById(
+  ctx: ReadCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    occurrenceId: Id<"occurrences">;
+  },
+): Promise<Doc<"occurrences"> | null> {
+  const occurrence = await ctx.db.get("occurrences", args.occurrenceId);
+  if (!occurrence || occurrence.organizationId !== args.organizationId) {
+    return null;
+  }
+  return occurrence;
+}
+
+/** Shared window arguments for bounded occurrence doc scans. */
+export interface OccurrenceDocWindowArgs {
+  /** Inclusive lower bound on `startsAt` (`startsAt >= rangeStart`). */
+  rangeStart?: number;
+  /** Exclusive upper bound on `startsAt` (`startsAt < rangeEndExclusive`). */
+  rangeEndExclusive?: number;
+  /** Sort direction over `startsAt`; defaults to ascending index order. */
+  order?: "asc" | "desc";
+  /** Requested row cap in `[1, MAX_OCCURRENCE_SCAN]`; defaults to max. */
+  limit?: number;
+}
+
+/** Arguments for `listOccurrenceDocsByOrgWindow`. */
+export interface ListOccurrenceDocsByOrgWindowArgs
+  extends OccurrenceDocWindowArgs {
+  organizationId: Id<"organizations">;
+  /**
+   * Optional exact status filter. Supplying it selects the
+   * `by_org_status_start` index; omitting it scans all statuses through
+   * `by_org_start`.
+   */
+  status?: Doc<"occurrences">["status"];
+  /** Opaque pagination cursor from a previous page's `nextCursor`. */
+  cursor?: string;
+}
+
+/** Bounded result for occurrence document scans with optional continuation. */
+export interface ListOccurrenceDocsResult {
+  rows: Array<Doc<"occurrences">>;
+  truncated: boolean;
+  /** Continuation cursor when `truncated` is true. */
+  nextCursor?: string;
+}
+
+interface OccurrencePageCursor {
+  startsAt: number;
+  creationTime: number;
+  id: Id<"occurrences">;
+}
+
+function decodeOccurrencePageCursor(raw: string): OccurrencePageCursor {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ConvexError("Invalid occurrence page cursor");
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ConvexError("Invalid occurrence page cursor");
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (
+    typeof obj.startsAt !== "number" ||
+    !Number.isSafeInteger(obj.startsAt) ||
+    typeof obj.creationTime !== "number" ||
+    !Number.isFinite(obj.creationTime) ||
+    typeof obj.id !== "string"
+  ) {
+    throw new ConvexError("Invalid occurrence page cursor");
+  }
+  return {
+    startsAt: obj.startsAt,
+    creationTime: obj.creationTime,
+    id: obj.id as Id<"occurrences">,
+  };
+}
+
+function encodeOccurrencePageCursor(occurrence: Doc<"occurrences">): string {
+  return JSON.stringify({
+    startsAt: occurrence.startsAt,
+    creationTime: occurrence._creationTime,
+    id: occurrence._id,
+  });
+}
+
+/**
+ * Bounded raw occurrence doc scan for an organization over a `startsAt`
+ * window, ordered by the index (`by_org_status_start` when `status` is
+ * supplied, otherwise `by_org_start`). Bounds are inclusive `rangeStart` and
+ * exclusive `rangeEndExclusive`; invalid bounds/order/limit/cursor throw.
+ * Returns at most `limit` rows plus `truncated: true` and `nextCursor`
+ * (a startsAt/creationTime/id keyset) when additional matching rows exist
+ * past the cap, so callers can fail closed, surface truncation explicitly, or
+ * continue paginating.
+ */
+export async function listOccurrenceDocsByOrgWindow(
+  ctx: ReadCtx,
+  args: ListOccurrenceDocsByOrgWindowArgs,
+): Promise<ListOccurrenceDocsResult> {
+  const limit = resolveOccurrenceScanLimit(args.limit);
+  const order = resolveOccurrenceOrder(args.order);
+  validateOccurrenceRange(args.rangeStart, args.rangeEndExclusive);
+  const rangeStart = args.rangeStart;
+  const rangeEndExclusive = args.rangeEndExclusive;
+  const status = args.status;
+  const cursor =
+    args.cursor !== undefined ? decodeOccurrencePageCursor(args.cursor) : null;
+  const asc = order === "asc";
+  const ascLower =
+    asc && cursor !== null
+      ? rangeStart === undefined
+        ? cursor.startsAt
+        : Math.max(rangeStart, cursor.startsAt)
+      : rangeStart;
+  const lowerBound = ascLower ?? -MAX_DATE_MS - 1;
+  let raw: Array<Doc<"occurrences">>;
+  if (status !== undefined) {
+    const query = ctx.db
+      .query("occurrences")
+      .withIndex("by_org_status_start", (q) => {
+        const base = q
+          .eq("organizationId", args.organizationId)
+          .eq("status", status);
+        if (asc) {
+          return base
+            .gte("startsAt", lowerBound)
+            .lt("startsAt", rangeEndExclusive ?? MAX_DATE_MS + 1);
+        }
+        if (cursor !== null) {
+          return base
+            .gte("startsAt", lowerBound)
+            .lte("startsAt", cursor.startsAt);
+        }
+        return base
+          .gte("startsAt", lowerBound)
+          .lt("startsAt", rangeEndExclusive ?? MAX_DATE_MS + 1);
+      })
+      .order(order)
+      // Keyset cursor tie-break skips same-key rows after the cursor;
+      // the index range already seeks to the cursor key.
+      // eslint-disable-next-line @convex-dev/no-filter-in-query
+      .filter((q) => {
+        if (cursor === null) return true;
+        if (asc) {
+          return q.or(
+            q.gt(q.field("startsAt"), cursor.startsAt),
+            q.and(
+              q.eq(q.field("startsAt"), cursor.startsAt),
+              q.or(
+                q.gt(q.field("_creationTime"), cursor.creationTime),
+                q.and(
+                  q.eq(q.field("_creationTime"), cursor.creationTime),
+                  q.gt(q.field("_id"), cursor.id),
+                ),
+              ),
+            ),
+          );
+        }
+        return q.or(
+          q.lt(q.field("startsAt"), cursor.startsAt),
+          q.and(
+            q.eq(q.field("startsAt"), cursor.startsAt),
+            q.or(
+              q.lt(q.field("_creationTime"), cursor.creationTime),
+              q.and(
+                q.eq(q.field("_creationTime"), cursor.creationTime),
+                q.lt(q.field("_id"), cursor.id),
+              ),
+            ),
+          ),
+        );
+      });
+    raw = await query.take(limit + 1);
+  } else {
+    const query = ctx.db
+      .query("occurrences")
+      .withIndex("by_org_start", (q) => {
+        const base = q.eq("organizationId", args.organizationId);
+        if (asc) {
+          return base
+            .gte("startsAt", lowerBound)
+            .lt("startsAt", rangeEndExclusive ?? MAX_DATE_MS + 1);
+        }
+        if (cursor !== null) {
+          return base
+            .gte("startsAt", lowerBound)
+            .lte("startsAt", cursor.startsAt);
+        }
+        return base
+          .gte("startsAt", lowerBound)
+          .lt("startsAt", rangeEndExclusive ?? MAX_DATE_MS + 1);
+      })
+      .order(order)
+      // Keyset cursor tie-break skips same-key rows after the cursor;
+      // the index range already seeks to the cursor key.
+      // eslint-disable-next-line @convex-dev/no-filter-in-query
+      .filter((q) => {
+        if (cursor === null) return true;
+        if (asc) {
+          return q.or(
+            q.gt(q.field("startsAt"), cursor.startsAt),
+            q.and(
+              q.eq(q.field("startsAt"), cursor.startsAt),
+              q.or(
+                q.gt(q.field("_creationTime"), cursor.creationTime),
+                q.and(
+                  q.eq(q.field("_creationTime"), cursor.creationTime),
+                  q.gt(q.field("_id"), cursor.id),
+                ),
+              ),
+            ),
+          );
+        }
+        return q.or(
+          q.lt(q.field("startsAt"), cursor.startsAt),
+          q.and(
+            q.eq(q.field("startsAt"), cursor.startsAt),
+            q.or(
+              q.lt(q.field("_creationTime"), cursor.creationTime),
+              q.and(
+                q.eq(q.field("_creationTime"), cursor.creationTime),
+                q.lt(q.field("_id"), cursor.id),
+              ),
+            ),
+          ),
+        );
+      });
+    raw = await query.take(limit + 1);
+  }
+  const truncated = raw.length > limit;
+  const rows = truncated ? raw.slice(0, limit) : raw;
+  const last = rows[rows.length - 1];
+  return {
+    rows,
+    truncated,
+    ...(truncated && last !== undefined
+      ? { nextCursor: encodeOccurrencePageCursor(last) }
+      : {}),
+  };
+}
+
+/** Alias for `listOccurrenceDocsByOrgWindow`. */
+export const listOccurrenceDocsByOrg = listOccurrenceDocsByOrgWindow;
+
+/** Arguments for `listOccurrenceDocsByTypeWindow`. */
+export interface ListOccurrenceDocsByTypeWindowArgs
+  extends OccurrenceDocWindowArgs {
+  eventTypeId: Id<"eventTypes">;
+  /**
+   * Optional exact status filter. Supplying it selects the
+   * `by_type_status_start` index; omitting it scans all statuses through
+   * `by_type_start`.
+   */
+  status?: Doc<"occurrences">["status"];
+}
+
+/**
+ * Bounded raw occurrence doc scan for one event type over a `startsAt` window
+ * ordered by `by_type_status_start` (with `status`) or `by_type_start`
+ * (without). Same inclusive/exclusive window, validation, deterministic index
+ * order, and `{ rows, truncated }` cap contract as
+ * `listOccurrenceDocsByOrgWindow`; callers validate event-type ownership.
+ */
+export async function listOccurrenceDocsByTypeWindow(
+  ctx: ReadCtx,
+  args: ListOccurrenceDocsByTypeWindowArgs,
+): Promise<{ rows: Array<Doc<"occurrences">>; truncated: boolean }> {
+  const limit = resolveOccurrenceScanLimit(args.limit);
+  const order = resolveOccurrenceOrder(args.order);
+  validateOccurrenceRange(args.rangeStart, args.rangeEndExclusive);
+  const rangeStart = args.rangeStart;
+  const rangeEndExclusive = args.rangeEndExclusive;
+  const status = args.status;
+  let raw: Array<Doc<"occurrences">>;
+  if (status !== undefined) {
+    raw = await ctx.db
+      .query("occurrences")
+      .withIndex("by_type_status_start", (q) => {
+        const base = q.eq("eventTypeId", args.eventTypeId).eq("status", status);
+        if (rangeStart !== undefined && rangeEndExclusive !== undefined) {
+          return base
+            .gte("startsAt", rangeStart)
+            .lt("startsAt", rangeEndExclusive);
+        }
+        if (rangeStart !== undefined) {
+          return base.gte("startsAt", rangeStart);
+        }
+        if (rangeEndExclusive !== undefined) {
+          return base.lt("startsAt", rangeEndExclusive);
+        }
+        return base;
+      })
+      .order(order)
+      .take(limit + 1);
+  } else {
+    raw = await ctx.db
+      .query("occurrences")
+      .withIndex("by_type_start", (q) => {
+        const base = q.eq("eventTypeId", args.eventTypeId);
+        if (rangeStart !== undefined && rangeEndExclusive !== undefined) {
+          return base
+            .gte("startsAt", rangeStart)
+            .lt("startsAt", rangeEndExclusive);
+        }
+        if (rangeStart !== undefined) {
+          return base.gte("startsAt", rangeStart);
+        }
+        if (rangeEndExclusive !== undefined) {
+          return base.lt("startsAt", rangeEndExclusive);
+        }
+        return base;
+      })
+      .order(order)
+      .take(limit + 1);
+  }
+  const truncated = raw.length > limit;
+  return { rows: truncated ? raw.slice(0, limit) : raw, truncated };
+}
+
+/**
+ * Bounded count of scheduled occurrences for an organization within an
+ * optional `[rangeStart, rangeEndExclusive)` startsAt window, using the
+ * `by_org_status_start` index. Validates range bounds and `limit` (default and
+ * max `MAX_OCCURRENCE_SCAN`); returns `count` capped at `limit` and
+ * `truncated: true` when more scheduled rows exist past the cap (fail-closed
+ * callers throw on truncation rather than treating the sample as exact).
+ */
+export async function countScheduledOccurrencesForOrg(
+  ctx: ReadCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    /** Inclusive lower bound on `startsAt`. */
+    rangeStart?: number;
+    /** Exclusive upper bound on `startsAt`. */
+    rangeEndExclusive?: number;
+    /** Maximum rows to count in `[1, MAX_OCCURRENCE_SCAN]`. */
+    limit?: number;
+  },
+): Promise<{ count: number; truncated: boolean }> {
+  const scan = await listOccurrenceDocsByOrgWindow(ctx, {
+    organizationId: args.organizationId,
+    status: "scheduled",
+    rangeStart: args.rangeStart,
+    rangeEndExclusive: args.rangeEndExclusive,
+    limit: args.limit,
+  });
+  return { count: scan.rows.length, truncated: scan.truncated };
+}
+
+/**
+ * Bounded count of scheduled future occurrences for an organization strictly
+ * after `now` (`startsAt > now`) using `by_org_status_start`. Validates `now`
+ * as a safe-integer epoch-ms timestamp and `limit` in `[1, MAX_OCCURRENCE_SCAN]`;
+ * returns `{ count, truncated }` with fail-closed overflow reporting.
+ */
+export async function countScheduledFutureOccurrencesForOrg(
+  ctx: ReadCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    /** Deterministic reference timestamp; only `startsAt > now` counts. */
+    now: number;
+    /** Maximum rows to count in `[1, MAX_OCCURRENCE_SCAN]`. */
+    limit?: number;
+  },
+): Promise<{ count: number; truncated: boolean }> {
+  assertTimestampMs(args.now, "now");
+  const limit = resolveOccurrenceScanLimit(args.limit);
+  const raw = await ctx.db
+    .query("occurrences")
+    .withIndex("by_org_status_start", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .eq("status", "scheduled")
+        .gt("startsAt", args.now),
+    )
+    .take(limit + 1);
+  const truncated = raw.length > limit;
+  return {
+    count: truncated ? limit : raw.length,
+    truncated,
+  };
+}
+
+async function loadOccurrenceInOrg(
+  ctx: ReadCtx,
+  occurrenceId: Id<"occurrences">,
+  organizationId: Id<"organizations">,
+): Promise<Doc<"occurrences">> {
+  const occurrence = await ctx.db.get("occurrences", occurrenceId);
+  if (!occurrence || occurrence.organizationId !== organizationId) {
+    throw new ConvexError("Occurrence not found in this organization");
+  }
+  return occurrence;
+}
+
+export interface RepairOccurrenceRegisteredCountArgs {
+  organizationId: Id<"organizations">;
+  occurrenceId: Id<"occurrences">;
+  /** Expected live seat-holding registration count (source of truth). */
+  expectedRegisteredCount: number;
+}
+
+/**
+ * Reconcile an occurrence's cached `registeredCount` to the live seat-holding
+ * registration count supplied by the caller. Fails closed on missing/foreign
+ * occurrences or negative/unsafe expected values; does not alter
+ * registrations, promote waitlisted rows, or write audit rows.
+ */
+export async function repairOccurrenceRegisteredCount(
+  ctx: DbCtx,
+  args: RepairOccurrenceRegisteredCountArgs,
+): Promise<{ expected: number; actual: number; repaired: boolean }> {
+  if (
+    !Number.isSafeInteger(args.expectedRegisteredCount) ||
+    args.expectedRegisteredCount < 0
+  ) {
+    throw new ConvexError(
+      "expectedRegisteredCount must be a non-negative safe integer",
+    );
+  }
+  const occurrence = await loadOccurrenceInOrg(
+    ctx,
+    args.occurrenceId,
+    args.organizationId,
+  );
+  const actual = occurrence.registeredCount;
+  if (actual === args.expectedRegisteredCount) {
+    return { expected: args.expectedRegisteredCount, actual, repaired: false };
+  }
+  await ctx.db.patch("occurrences", occurrence._id, {
+    registeredCount: args.expectedRegisteredCount,
+  });
+  return { expected: args.expectedRegisteredCount, actual, repaired: true };
+}
+
+/**
+ * Create a single (non-recurring) occurrence and its backing `single`-mode
+ * event series.
+ *
+ * Validates the occurrence window bounds/duration, requires an active event
+ * type without recurrence, validates explicit or event-type-joined capacity,
+ * resource availability/capacity (including active booking-line occupancy),
+ * and material stock, then inserts the series/occurrence, resets
+ * `originalStartsAt` to the initial start, and writes the
+ * `occurrence.created` audit row in the same transaction.
+ */
+export async function createOccurrence(
+  ctx: DbCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    eventTypeId: Id<"eventTypes">;
+    startsAt: number;
+    endsAt: number;
+    capacity?: number;
+    resourceIds?: Id<"catalogResources">[];
+    materialIds?: Id<"catalogMaterials">[];
+  },
+): Promise<{
+  occurrenceId: Id<"occurrences">;
+  eventSeriesId: Id<"eventSeries">;
+}> {
+  assertOccurrenceWindow(args.startsAt, args.endsAt);
+  const eventType = await loadEventType(
+    ctx,
+    args.eventTypeId,
+    args.organizationId,
+  );
+  if (eventType.status !== "active") {
+    throw new ConvexError("Event type is archived");
+  }
+  if (eventType.recurrenceFreq) {
+    throw new ConvexError(
+      "Event type has recurrence configured; use createEventSeries instead",
+    );
+  }
+  const capacity =
+    args.capacity === undefined
+      ? eventType.capacity
+      : assertPositiveCapacity(args.capacity);
+  const resourceIds =
+    args.resourceIds === undefined
+      ? await joinedResourceIds(ctx, eventType._id)
+      : uniqueIds(args.resourceIds);
+  const materialIds =
+    args.materialIds === undefined
+      ? await joinedMaterialIds(ctx, eventType._id)
+      : uniqueIds(args.materialIds);
+  await validateOccurrenceResources(ctx, {
+    organizationId: args.organizationId,
+    resourceIds,
+    window: { startTime: args.startsAt, endTime: args.endsAt },
+  });
+  await validateOccurrenceMaterials(ctx, {
+    organizationId: args.organizationId,
+    materialIds,
+  });
+  const eventSeriesId = await ctx.db.insert("eventSeries", {
+    organizationId: args.organizationId,
+    eventTypeId: eventType._id,
+    firstStartTime: args.startsAt,
+    firstEndTime: args.endsAt,
+    mode: "single",
+    status: "active",
+  });
+  const occurrenceId = await ctx.db.insert("occurrences", {
+    organizationId: args.organizationId,
+    eventSeriesId,
+    eventTypeId: eventType._id,
+    startsAt: args.startsAt,
+    endsAt: args.endsAt,
+    originalStartsAt: args.startsAt,
+    capacity,
+    registeredCount: 0,
+    status: "scheduled",
+    resourceIds,
+    materialIds,
+  });
+  await writeAudit(ctx, {
+    organizationId: args.organizationId,
+    actorProfileId: args.actorProfileId,
+    action: "occurrence.created",
+    targetType: "occurrence",
+    targetId: occurrenceId,
+    details: `eventType=${eventType._id} series=${eventSeriesId} capacity=${capacity}`,
+  });
+  return { occurrenceId, eventSeriesId };
+}
+
+/**
+ * Update a scheduled occurrence's window, capacity, resource ids, and/or
+ * material ids.
+ *
+ * Preserves the first stored `originalStartsAt` on reschedule, blocks capacity
+ * below the live seat-holding count, rejects rescheduling when linked booking
+ * lines use non-`unit` (time/duration-priced) pricing, validates resource
+ * capacity across overlapping occurrences, booking lines, and eagerly moved
+ * lines, validates material stock, moves flat linked booking lines in the
+ * same transaction, promotes waitlisted registrations when capacity increases,
+ * emits `occurrence.rescheduled` only when window/capacity changed, and writes
+ * the `occurrence.updated` audit row. Returns `changed: false` without
+ * side effects when no field differs.
+ */
+export async function updateOccurrence(
+  ctx: DbCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    occurrenceId: Id<"occurrences">;
+    startsAt?: number;
+    endsAt?: number;
+    capacity?: number;
+    resourceIds?: Id<"catalogResources">[];
+    materialIds?: Id<"catalogMaterials">[];
+  },
+): Promise<{ occurrenceId: Id<"occurrences">; changed: boolean }> {
+  const organizationId = args.organizationId;
+  const occurrence = await loadOccurrenceInOrg(
+    ctx,
+    args.occurrenceId,
+    organizationId,
+  );
+  if (occurrence.status !== "scheduled") {
+    throw new ConvexError("Only a scheduled occurrence can be updated");
+  }
+  const eventType = await loadEventType(
+    ctx,
+    occurrence.eventTypeId,
+    organizationId,
+  );
+  if (eventType.status !== "active") {
+    throw new ConvexError("Event type is archived");
+  }
+  const newStartsAt = args.startsAt ?? occurrence.startsAt;
+  const newEndsAt = args.endsAt ?? occurrence.endsAt;
+  assertOccurrenceWindow(newStartsAt, newEndsAt);
+
+  let newCapacity = occurrence.capacity;
+  if (args.capacity !== undefined) {
+    newCapacity = assertPositiveCapacity(args.capacity);
+    const seated = await countSeatHolding(ctx, occurrence._id);
+    if (newCapacity < seated) {
+      throw new ConvexError(
+        `capacity cannot be below current registrations (${seated} seated)`,
+      );
+    }
+  }
+  const windowChanged =
+    newStartsAt !== occurrence.startsAt || newEndsAt !== occurrence.endsAt;
+  const capacityChanged = newCapacity !== occurrence.capacity;
+  const nextResourceIds =
+    args.resourceIds === undefined
+      ? occurrence.resourceIds
+      : uniqueIds(args.resourceIds);
+  const nextMaterialIds =
+    args.materialIds === undefined
+      ? occurrence.materialIds
+      : uniqueIds(args.materialIds);
+  const resourcesChanged = !sameIdSet(occurrence.resourceIds, nextResourceIds);
+  const materialsChanged = !sameIdSet(occurrence.materialIds, nextMaterialIds);
+
+  let movingLines: Array<Doc<"bookingLines">> = [];
+  if (windowChanged || resourcesChanged) {
+    const linkedScan = await listBookingDocsByOccurrence(ctx, {
+      occurrenceId: occurrence._id,
+      organizationId,
+      limit: MAX_CAPACITY_SCAN,
+    });
+    if (linkedScan.truncated) {
+      throw new ConvexError(
+        "Too many linked bookings to validate this occurrence update",
+      );
+    }
+    const linkedBookings = linkedScan.rows.filter(
+      (b) => b.status !== "cancelled" && b.status !== "rejected",
+    );
+    const linkedBookingIds = new Set<Id<"bookings">>();
+    for (const booking of linkedBookings) {
+      linkedBookingIds.add(booking._id);
+    }
+    const linkedLines: Array<Doc<"bookingLines">> = [];
+    for (const booking of linkedBookings) {
+      const linesScan = await listBookingLineDocsByBooking(ctx, {
+        bookingId: booking._id,
+        organizationId,
+        limit: MAX_CAPACITY_SCAN,
+      });
+      if (linesScan.truncated) {
+        throw new ConvexError(
+          "Too many linked booking lines to validate this occurrence update",
+        );
+      }
+      linkedLines.push(
+        ...linesScan.rows.filter((line) =>
+          linkedBookingIds.has(line.bookingId),
+        ),
+      );
+    }
+    // Lines matching the occurrence's current window are rescheduled with
+    // it. Time-based/duration-priced lines would silently lose their frozen
+    // quote, so block those; flat ("unit") lines follow the new window.
+    const windowLines = linkedLines.filter(
+      (line) =>
+        line.startsAt === occurrence.startsAt &&
+        line.endsAt === occurrence.endsAt,
+    );
+    if (windowChanged) {
+      if (windowLines.some((line) => line.unitName !== "unit")) {
+        throw new ConvexError(
+          "Cannot reschedule an occurrence with linked time-based bookings",
+        );
+      }
+      movingLines = windowLines;
+    }
+    const nextWindow = { startTime: newStartsAt, endTime: newEndsAt };
+    const nextResourceSet = new Set(nextResourceIds);
+    const scope = new Set<Id<"catalogResources">>(nextResourceIds);
+    for (const line of windowLines) {
+      if (line.resourceId) scope.add(line.resourceId);
+    }
+    const movingLineIds = new Set(movingLines.map((line) => line._id));
+    const ownedByOccurrence = {
+      bookingIds: linkedBookingIds,
+      window: nextWindow,
+      resourceIds: nextResourceSet,
+    };
+    for (const resourceId of scope) {
+      const resource = await getResourceById(ctx, {
+        organizationId,
+        resourceId,
+      });
+      if (!resource) {
+        throw new ConvexError("Resource not found in this organization");
+      }
+      if (resource.status !== "available") {
+        throw new ConvexError(
+          `Resource ${resource.name} is ${resource.status}`,
+        );
+      }
+      const overlapping = await ctx.db
+        .query("occurrences")
+        .withIndex("by_org_start", (q) =>
+          q
+            .eq("organizationId", organizationId)
+            .gte("startsAt", newStartsAt - 32 * DAY_MS)
+            .lt("startsAt", newEndsAt),
+        )
+        .take(MAX_CAPACITY_SCAN + 1);
+      if (overlapping.length > MAX_CAPACITY_SCAN) {
+        throw new ConvexError(
+          "Too many overlapping occurrences to validate resource capacity",
+        );
+      }
+      const quantified: QuantifiedWindow[] = overlapping
+        .filter(
+          (o) =>
+            o.status === "scheduled" &&
+            o._id !== occurrence._id &&
+            o.resourceIds.includes(resourceId) &&
+            o.startsAt < newEndsAt &&
+            newStartsAt < o.endsAt,
+        )
+        .map((o) => ({
+          startTime: o.startsAt,
+          endTime: o.endsAt,
+          quantity: 1,
+        }));
+      quantified.push(
+        ...(await bookingLineWindowsForResource(ctx, {
+          organizationId,
+          resourceId,
+          window: nextWindow,
+          excludeLineIds: movingLineIds,
+          ownedByOccurrence,
+        })),
+      );
+      for (const line of movingLines) {
+        if (line.resourceId !== resourceId) continue;
+        // If the occurrence itself owns this resource at the new window it
+        // is counted once below; otherwise the moved line uses the resource
+        // independently at the new window.
+        if (nextResourceSet.has(resourceId)) continue;
+        quantified.push({
+          startTime: newStartsAt,
+          endTime: newEndsAt,
+          quantity: line.quantity,
+        });
+      }
+      const occurrenceUnits = nextResourceSet.has(resourceId) ? 1 : 0;
+      if (
+        !canFitQuantity(
+          quantified,
+          nextWindow,
+          occurrenceUnits,
+          resource.quantityTotal,
+        )
+      ) {
+        throw new ConvexError(
+          `Resource ${resource.name} is over capacity at ${new Date(newStartsAt).toISOString()}`,
+        );
+      }
+    }
+  }
+  if (materialsChanged) {
+    await validateOccurrenceMaterials(ctx, {
+      organizationId,
+      materialIds: nextMaterialIds,
+    });
+  }
+
+  const changed: string[] = [];
+  if (newStartsAt !== occurrence.startsAt) changed.push("startsAt");
+  if (newEndsAt !== occurrence.endsAt) changed.push("endsAt");
+  if (capacityChanged) changed.push("capacity");
+  const auditChanged = [
+    ...changed,
+    ...(resourcesChanged ? ["resourceIds"] : []),
+    ...(materialsChanged ? ["materialIds"] : []),
+  ];
+  if (auditChanged.length === 0) {
+    return { occurrenceId: occurrence._id, changed: false };
+  }
+
+  await ctx.db.patch("occurrences", occurrence._id, {
+    ...(windowChanged
+      ? {
+          startsAt: newStartsAt,
+          endsAt: newEndsAt,
+          originalStartsAt: occurrence.originalStartsAt ?? occurrence.startsAt,
+        }
+      : {}),
+    ...(capacityChanged ? { capacity: newCapacity } : {}),
+    ...(resourcesChanged ? { resourceIds: nextResourceIds } : {}),
+    ...(materialsChanged ? { materialIds: nextMaterialIds } : {}),
+  });
+  // Move flat linked booking lines eagerly in the same transaction after
+  // capacity validation so the delayed outbox handler cannot move them past
+  // capacity later; the outbox no-ops because lines no longer match the
+  // previous occurrence window.
+  if (windowChanged) {
+    await moveBookingLinesForOccurrenceReschedule(ctx, {
+      organizationId,
+      startsAt: newStartsAt,
+      endsAt: newEndsAt,
+      movingLines,
+    });
+  }
+  if (args.capacity !== undefined && newCapacity > occurrence.capacity) {
+    const fresh = await ctx.db.get("occurrences", occurrence._id);
+    if (fresh) await recountAndPromote(ctx, fresh);
+  }
+  if (changed.length > 0) {
+    await emitDomainEvent(ctx, {
+      organizationId,
+      aggregateType: "occurrence",
+      aggregateId: occurrence._id,
+      eventType: "occurrence.rescheduled",
+      payload: {
+        occurrenceId: occurrence._id,
+        eventTypeId: occurrence.eventTypeId,
+        startsAt: newStartsAt,
+        endsAt: newEndsAt,
+        previousStartsAt: occurrence.startsAt,
+        previousEndsAt: occurrence.endsAt,
+        capacity: newCapacity,
+        changed,
+        actorProfileId: args.actorProfileId,
+      },
+    });
+  }
+  await writeAudit(ctx, {
+    organizationId,
+    actorProfileId: args.actorProfileId,
+    action: "occurrence.updated",
+    targetType: "occurrence",
+    targetId: occurrence._id,
+    details: auditChanged.join(","),
+  });
+  return { occurrenceId: occurrence._id, changed: true };
+}
+
+/**
+ * Create a recurring event series from an active event type and immediately
+ * materialize its occurrence windows (zoned recurrence expansion / bounded
+ * horizon), returning the inserted/skipped counts and capacity/stock conflict
+ * messages. Validates timestamp bounds, duration match, non-past start, and
+ * that the first start matches the recurrence rule; writes the
+ * `eventSeries.created` audit row.
+ */
+export async function createEventSeries(
+  ctx: DbCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    eventTypeId: Id<"eventTypes">;
+    firstStartTime: number;
+    firstEndTime: number;
+  },
+): Promise<{
+  seriesId: Id<"eventSeries">;
+  inserted: number;
+  skipped: number;
+  conflicts: string[];
+}> {
+  assertTimestampMs(args.firstStartTime, "firstStartTime");
+  assertTimestampMs(args.firstEndTime, "firstEndTime");
+  const eventType = await loadEventType(
+    ctx,
+    args.eventTypeId,
+    args.organizationId,
+  );
+  if (eventType.status !== "active") {
+    throw new ConvexError("Event type is archived");
+  }
+  if (args.firstEndTime <= args.firstStartTime) {
+    throw new ConvexError("firstEndTime must be after firstStartTime");
+  }
+  if (
+    args.firstEndTime - args.firstStartTime !==
+    eventType.durationMinutes * 60_000
+  ) {
+    throw new ConvexError(
+      "First occurrence duration must match the event type durationMinutes",
+    );
+  }
+  if (args.firstStartTime <= Date.now()) {
+    throw new ConvexError("Series cannot start in the past");
+  }
+  const rule = recurrenceRuleFor(eventType);
+  if (rule) {
+    const probe = expandRecurrenceZoned({
+      rule: { ...rule, count: 1 },
+      firstStartTime: args.firstStartTime,
+      firstEndTime: args.firstEndTime,
+      timeZone: eventType.timeZone,
+      maxOccurrences: 10,
+    });
+    if (probe.length === 0 || probe[0]?.startTime !== args.firstStartTime) {
+      throw new ConvexError(
+        "First start does not match the recurrence rule (or produces no occurrence)",
+      );
+    }
+  }
+  const seriesId = await ctx.db.insert("eventSeries", {
+    organizationId: args.organizationId,
+    eventTypeId: eventType._id,
+    firstStartTime: args.firstStartTime,
+    firstEndTime: args.firstEndTime,
+    mode: "recurring",
+    status: "active",
+  });
+  const series = await ctx.db.get("eventSeries", seriesId);
+  if (!series) throw new Error("series insert failed");
+  const summary = await expandAndInsert(ctx, {
+    organizationId: args.organizationId,
+    series,
+    eventType,
+    firstStartTime: args.firstStartTime,
+    firstEndTime: args.firstEndTime,
+  });
+  await writeAudit(ctx, {
+    organizationId: args.organizationId,
+    actorProfileId: args.actorProfileId,
+    action: "eventSeries.created",
+    targetType: "eventSeries",
+    targetId: seriesId,
+    details: `inserted=${summary.inserted} skipped=${summary.skipped}`,
+  });
+  return { seriesId, ...summary };
+}
+
+/**
+ * Materialize missing occurrences for an active organization event series
+ * over an optional validated `[rangeStart, rangeEndExclusive)` window.
+ * Preserves existing `originalStartsAt`/`startsAt` dedupe semantics, reports
+ * resource/material conflicts without inserting those windows, and writes the
+ * `occurrence.materialized` audit row.
+ */
+export async function materializeOccurrences(
+  ctx: DbCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    seriesId: Id<"eventSeries">;
+    rangeStart?: number;
+    rangeEndExclusive?: number;
+  },
+): Promise<{ inserted: number; skipped: number; conflicts: string[] }> {
+  const series = await ctx.db.get("eventSeries", args.seriesId);
+  if (!series || series.organizationId !== args.organizationId) {
+    throw new ConvexError("Series not found in this organization");
+  }
+  if (series.status !== "active") {
+    throw new ConvexError("Series is not active");
+  }
+  const eventType = await loadEventType(
+    ctx,
+    series.eventTypeId,
+    args.organizationId,
+  );
+  if (eventType.status !== "active") {
+    throw new ConvexError("Event type is archived");
+  }
+  assertOptionalRange(args.rangeStart, "rangeStart");
+  assertOptionalRange(args.rangeEndExclusive, "rangeEndExclusive");
+  if (
+    args.rangeStart !== undefined &&
+    args.rangeEndExclusive !== undefined &&
+    args.rangeStart >= args.rangeEndExclusive
+  ) {
+    throw new ConvexError("rangeStart must be before rangeEndExclusive");
+  }
+  const summary = await expandAndInsert(ctx, {
+    organizationId: args.organizationId,
+    series,
+    eventType,
+    firstStartTime: series.firstStartTime,
+    firstEndTime: series.firstEndTime,
+    rangeStart: args.rangeStart,
+    rangeEndExclusive: args.rangeEndExclusive,
+  });
+  await writeAudit(ctx, {
+    organizationId: args.organizationId,
+    actorProfileId: args.actorProfileId,
+    action: "occurrence.materialized",
+    targetType: "eventSeries",
+    targetId: series._id,
+    details: `eventType=${series.eventTypeId} inserted=${summary.inserted} skipped=${summary.skipped} conflicts=${summary.conflicts.length} rangeStart=${args.rangeStart ?? "none"} rangeEndExclusive=${args.rangeEndExclusive ?? "none"}`,
+  });
+  return summary;
+}
+
+/** Occurrence row enriched with event-type metadata and remaining seats. */
+export interface OccurrenceListEntry extends Doc<"occurrences"> {
+  eventTypeName: string;
+  eventTypeVisibility: Doc<"eventTypes">["visibility"];
+  eventTypeStatus: Doc<"eventTypes">["status"];
+  remainingCapacity: number;
+}
+
+/** Upcoming occurrence row carrying the bounded-scan truncation flag. */
+export interface UpcomingOccurrenceListEntry extends OccurrenceListEntry {
+  /**
+   * True when the bounded 500-row scan cap was reached or when additional
+   * visible occurrences existed past the requested `limit`.
+   */
+  truncated: boolean;
+}
+
+async function withTypeName(
+  ctx: ReadCtx,
+  occurrence: Doc<"occurrences">,
+  preloadedEventType?: Doc<"eventTypes"> | null,
+): Promise<OccurrenceListEntry> {
+  const eventType =
+    preloadedEventType === undefined
+      ? await ctx.db.get("eventTypes", occurrence.eventTypeId)
+      : preloadedEventType;
+  return {
+    ...occurrence,
+    eventTypeName: eventType?.name ?? "Unknown event",
+    eventTypeVisibility: eventType?.visibility ?? "private",
+    eventTypeStatus: eventType?.status ?? "archived",
+    remainingCapacity: Math.max(
+      0,
+      occurrence.capacity - occurrence.registeredCount,
+    ),
+  };
+}
+
+/**
+ * List upcoming scheduled occurrences for an organization viewer.
+ *
+ * Validates `limit` in `[1, 200]` (default 50). Uses the bounded
+ * `listOccurrenceDocsByOrgWindow` helper on the `by_org_status_start` index
+ * (organization + scheduled status + `startsAt >= now`, ascending) with a
+ * 500-row cap plus overflow detection, hides archived types from everyone, and
+ * hides non-active, private, or moderation-hidden event types from non-staff
+ * viewers (staff tier sees all moderation states/private types). Returns
+ * enriched rows with event-type metadata and remaining capacity, capped at
+ * `limit`. Every returned row carries `truncated: true` when the 500-row scan
+ * cap was reached or when more visible occurrences exist past `limit`, so
+ * callers never receive a silently truncated page.
+ */
+export async function listUpcomingOccurrences(
+  ctx: ReadCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    viewerIsStaff: boolean;
+    limit?: number;
+  },
+): Promise<UpcomingOccurrenceListEntry[]> {
+  const limit = args.limit ?? 50;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+    throw new ConvexError("limit must be an integer in [1, 200]");
+  }
+  const now = Date.now();
+  const scan = await listOccurrenceDocsByOrgWindow(ctx, {
+    organizationId: args.organizationId,
+    status: "scheduled",
+    rangeStart: now,
+    order: "asc",
+    limit: MAX_UPCOMING_OCCURRENCE_SCAN,
+  });
+  const isStaffTier = args.viewerIsStaff;
+  const out: OccurrenceListEntry[] = [];
+  let limitTruncated = false;
+  for (const o of scan.rows) {
+    if (o.status !== "scheduled") continue;
+    const eventType = await ctx.db.get("eventTypes", o.eventTypeId);
+    if (
+      !isStaffTier &&
+      (!eventType || !isModerationVisible(eventType.moderationStatus))
+    ) {
+      continue;
+    }
+    const dto = await withTypeName(ctx, o, eventType);
+    if (dto.eventTypeStatus !== "active") continue;
+    if (dto.eventTypeVisibility === "private" && !isStaffTier) continue;
+    if (out.length >= limit) {
+      limitTruncated = true;
+      break;
+    }
+    out.push(dto);
+  }
+  const truncated = scan.truncated || limitTruncated;
+  return out.map((entry) => ({ ...entry, truncated }));
+}
+
+/**
+ * List occurrences for an organization-scoped event series, ascending by
+ * start time, enriched with event-type metadata and remaining capacity.
+ *
+ * Validates series ownership and requires non-staff viewers to see only
+ * active, non-private, moderation-visible event types (otherwise throws
+ * `Forbidden: this event is not visible to you`). Staff tier sees all states.
+ * Bounded to `MAX_LIST_SCAN` rows through `by_series_start` and fails closed
+ * when a series exceeds the cap.
+ */
+export async function listOccurrencesBySeries(
+  ctx: ReadCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    viewerIsStaff: boolean;
+    seriesId: Id<"eventSeries">;
+  },
+): Promise<OccurrenceListEntry[]> {
+  const series = await ctx.db.get("eventSeries", args.seriesId);
+  if (!series || series.organizationId !== args.organizationId) {
+    throw new ConvexError("Series not found in this organization");
+  }
+  const eventType = await ctx.db.get("eventTypes", series.eventTypeId);
+  const isStaffTier = args.viewerIsStaff;
+  if (
+    !isStaffTier &&
+    (eventType?.status !== "active" ||
+      eventType.visibility === "private" ||
+      !isModerationVisible(eventType.moderationStatus))
+  ) {
+    throw new ConvexError("Forbidden: this event is not visible to you");
+  }
+  const rows = await ctx.db
+    .query("occurrences")
+    .withIndex("by_series_start", (q) => q.eq("eventSeriesId", series._id))
+    .order("asc")
+    .take(MAX_LIST_SCAN + 1);
+  if (rows.length > MAX_LIST_SCAN) {
+    throw new ConvexError(
+      `Too many occurrences for this series (max ${MAX_LIST_SCAN})`,
+    );
+  }
+  const out: OccurrenceListEntry[] = [];
+  for (const o of rows) out.push(await withTypeName(ctx, o));
+  return out;
+}
+
+/**
+ * Full cancellation semantics for a scheduled occurrence: paid/claimed and
+ * net-recorded-payment guard, registration cascades, occurrence patch,
+ * notification cancellation, occurrence.cancelled domain event, and audit.
+ * Shared by cancelOccurrence and archiveEventType so archive cannot bypass
+ * these guards/cascades. Cross-domain callers should invoke this helper
+ * instead of duplicating occurrence cancellation table writes.
+ */
+export async function cancelOccurrenceRecord(
+  ctx: SchedulerCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    occurrence: Doc<"occurrences">;
+    actorProfileId: Id<"userProfile">;
+  },
+): Promise<void> {
+  const { organizationId, occurrence } = args;
+  if (occurrence.status === "cancelled") return;
+  if (occurrence.status === "completed") {
+    throw new ConvexError("A completed occurrence cannot be cancelled");
+  }
+  const linkedBookingsScan = await listBookingDocsByOccurrence(ctx, {
+    occurrenceId: occurrence._id,
+    organizationId,
+  });
+  if (linkedBookingsScan.truncated) {
+    throw new ConvexError("Too many linked bookings to cancel this occurrence");
+  }
+  const linkedBookings = linkedBookingsScan.rows;
+  for (const booking of linkedBookings) {
+    if (booking.organizationId !== organizationId) continue;
+    if (booking.status === "paid" || booking.status === "claimed") {
+      throw new ConvexError(
+        "Refund/void linked payments before cancelling this occurrence",
+      );
+    }
+    const payments = await listPaymentDocsByBooking(ctx, {
+      organizationId,
+      bookingId: booking._id,
+    });
+    const netRecordedCents = sumRecordedPayments(payments);
+    if (netRecordedCents > 0) {
+      throw new ConvexError(
+        "Refund/void linked payments before cancelling this occurrence",
+      );
+    }
+  }
+  const linkedBookingParticipantIds = new Set(
+    linkedBookings
+      .filter(
+        (b) =>
+          b.organizationId === organizationId &&
+          (b.status === "pending" || b.status === "approved"),
+      )
+      .map((b) => b.participantProfileId),
+  );
+  const notifyProfileIds: Array<Id<"userProfile">> = [];
+  const seenNotify = new Set<Id<"userProfile">>();
+  const regs = await ctx.db
+    .query("registrations")
+    .withIndex("by_occurrence_status", (q) =>
+      q.eq("occurrenceId", occurrence._id),
+    )
+    .collect();
+  let attendedCount = 0;
+  for (const r of regs) {
+    if (r.status === "attended") {
+      attendedCount++;
+    } else if (
+      r.status === "registered" ||
+      r.status === "waitlisted" ||
+      r.status === "confirmed" ||
+      r.status === "checkedIn" ||
+      r.status === "pendingApproval"
+    ) {
+      if (
+        !linkedBookingParticipantIds.has(r.participantProfileId) &&
+        !seenNotify.has(r.participantProfileId)
+      ) {
+        seenNotify.add(r.participantProfileId);
+        notifyProfileIds.push(r.participantProfileId);
+      }
+      await ctx.db.patch("registrations", r._id, { status: "cancelled" });
+    }
+  }
+  await ctx.db.patch("occurrences", occurrence._id, {
+    status: "cancelled",
+    registeredCount: attendedCount,
+  });
+  await cancelNotificationsForAggregate(ctx, {
+    organizationId,
+    aggregateType: "occurrence",
+    aggregateId: occurrence._id,
+  });
+  await emitDomainEvent(ctx, {
+    organizationId,
+    aggregateType: "occurrence",
+    aggregateId: occurrence._id,
+    eventType: "occurrence.cancelled",
+    payload: {
+      occurrenceId: occurrence._id,
+      eventTypeId: occurrence.eventTypeId,
+      actorProfileId: args.actorProfileId,
+      ...(notifyProfileIds.length > 0 ? { notifyProfileIds } : {}),
+    },
+  });
+  await writeAudit(ctx, {
+    organizationId,
+    actorProfileId: args.actorProfileId,
+    action: "occurrence.cancelled",
+    targetType: "occurrence",
+    targetId: occurrence._id,
+  });
+}
+
+/**
+ * Cancel an organization-scoped occurrence using the full cancellation
+ * semantics (`cancelOccurrenceRecord`): no-ops on already-cancelled rows,
+ * rejects completed rows, and enforces the paid/recorded-payment guard.
+ */
+export async function cancelOccurrence(
+  ctx: SchedulerCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    occurrenceId: Id<"occurrences">;
+    actorProfileId: Id<"userProfile">;
+  },
+): Promise<void> {
+  const occurrence = await loadOccurrenceInOrg(
+    ctx,
+    args.occurrenceId,
+    args.organizationId,
+  );
+  if (occurrence.status === "cancelled") return;
+  if (occurrence.status === "completed") {
+    throw new ConvexError("A completed occurrence cannot be cancelled");
+  }
+  await cancelOccurrenceRecord(ctx, {
+    organizationId: args.organizationId,
+    occurrence,
+    actorProfileId: args.actorProfileId,
+  });
+}
+
+/**
+ * Complete a scheduled occurrence: converts registered/confirmed registrations
+ * to noShow, waitlisted/pendingApproval registrations to cancelled, keeps
+ * checkedIn/attended seats in `registeredCount`, patches the occurrence
+ * status, cancels occurrence and linked-booking reminders, and writes the
+ * `occurrence.completed` audit row. Rejects non-scheduled occurrences.
+ */
+export async function completeOccurrence(
+  ctx: SchedulerCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    occurrenceId: Id<"occurrences">;
+    actorProfileId: Id<"userProfile">;
+  },
+): Promise<void> {
+  const occurrence = await loadOccurrenceInOrg(
+    ctx,
+    args.occurrenceId,
+    args.organizationId,
+  );
+  if (occurrence.status !== "scheduled") {
+    throw new ConvexError("Only a scheduled occurrence can be completed");
+  }
+  const regs = await ctx.db
+    .query("registrations")
+    .withIndex("by_occurrence_status", (q) =>
+      q.eq("occurrenceId", occurrence._id),
+    )
+    .collect();
+  let stillSeated = 0;
+  for (const r of regs) {
+    if (r.status === "registered" || r.status === "confirmed") {
+      await ctx.db.patch("registrations", r._id, { status: "noShow" });
+    } else if (r.status === "waitlisted" || r.status === "pendingApproval") {
+      await ctx.db.patch("registrations", r._id, { status: "cancelled" });
+    } else if (r.status === "checkedIn" || r.status === "attended") {
+      stillSeated++;
+    }
+  }
+  await ctx.db.patch("occurrences", occurrence._id, {
+    status: "completed",
+    registeredCount: stillSeated,
+  });
+  const linkedBookings = (
+    await listBookingDocsByOccurrence(ctx, {
+      occurrenceId: occurrence._id,
+      organizationId: args.organizationId,
+      limit: 500,
+    })
+  ).rows;
+  await cancelRemindersForAggregate(ctx, {
+    organizationId: args.organizationId,
+    aggregateType: "occurrence",
+    aggregateId: occurrence._id,
+  });
+  for (const booking of linkedBookings) {
+    if (booking.organizationId !== args.organizationId) continue;
+    await cancelRemindersForAggregate(ctx, {
+      organizationId: args.organizationId,
+      aggregateType: "booking",
+      aggregateId: booking._id,
+    });
+  }
+  await writeAudit(ctx, {
+    organizationId: args.organizationId,
+    actorProfileId: args.actorProfileId,
+    action: "occurrence.completed",
+    targetType: "occurrence",
+    targetId: occurrence._id,
+  });
+}

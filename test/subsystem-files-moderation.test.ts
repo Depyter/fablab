@@ -18,7 +18,6 @@ import {
   enqueueTargetModeration,
   eventTypeModerationTexts,
   gatherTargetTexts,
-  isPubliclyVisibleModeration,
   normalizeModerationTexts,
 } from "../convex/content/moderationQueue";
 import {
@@ -38,6 +37,7 @@ import {
   moderationBypassEnabled,
   textModerationBypassEnabled,
 } from "../convex/filesGateway/moderationPolicy";
+import { isModerationVisible } from "../convex/lib/moderationState";
 import { zonedDayBounds } from "../shared/zonedTime";
 import {
   flushScheduledFunctions,
@@ -3173,7 +3173,7 @@ describe("content moderation pure helpers", () => {
     ).toEqual(["T", "D", "N", "{}"]);
   });
 
-  test("gatherTargetTexts and isPubliclyVisibleModeration cover all target types and missing ids", async () => {
+  test("gatherTargetTexts and isModerationVisible cover all target types and missing ids", async () => {
     const ctx = await setupUsers();
     const org = await createOrg(ctx, "Gather Lab");
     const fixture = await ctx.t.run(async (c) => {
@@ -3263,11 +3263,12 @@ describe("content moderation pure helpers", () => {
         gatherTargetTexts(c, "booking", fixture.bookingId),
       ),
     ).toBeNull();
-    expect(isPubliclyVisibleModeration(undefined)).toBe(true);
-    expect(isPubliclyVisibleModeration("clean")).toBe(true);
-    expect(isPubliclyVisibleModeration("pending")).toBe(false);
-    expect(isPubliclyVisibleModeration("flagged")).toBe(false);
-    expect(isPubliclyVisibleModeration("failed")).toBe(false);
+    expect(isModerationVisible(undefined)).toBe(false);
+    expect(isModerationVisible("clean")).toBe(true);
+    expect(isModerationVisible("pending")).toBe(false);
+    expect(isModerationVisible("flagged")).toBe(false);
+    expect(isModerationVisible("failed")).toBe(false);
+    expect(isModerationVisible("skipped")).toBe(false);
   });
 });
 
@@ -3378,7 +3379,7 @@ describe("content moderation provider helpers and validateTextContent action", (
       }
       openaiMock.create.mockRejectedValueOnce(new Error("provider exploded"));
       await expect(moderateTextItems(["a"])).rejects.toThrow(
-        /provider exploded/,
+        /OpenAI moderation request failed/,
       );
     });
   });
@@ -3830,6 +3831,7 @@ describe("queued content moderation", () => {
   });
 
   test("claimModerationTask validates inputs, lease boundaries and applyModerationTaskResult guards", async () => {
+    vi.setSystemTime(1000);
     await withEnv(
       {
         OPENAI_API_KEY: "test-key",
@@ -4242,6 +4244,7 @@ describe("queued content moderation", () => {
   });
 
   test("recordModerationFailure backs off, exhausts, redacts audit errors and enforces org binding", async () => {
+    vi.setSystemTime(0);
     await withEnv(
       {
         OPENAI_API_KEY: "sk-moderation-secret",
@@ -4688,7 +4691,7 @@ describe("queued content moderation", () => {
         expect(failureResult).toMatchObject({
           processed: false,
           status: "pending",
-          error: "provider failed [redacted]",
+          error: "OpenAI moderation request failed",
         });
         const failureTaskAfter = await ctx.t.run((c) =>
           c.db.get("moderationTasks", failureTask),
@@ -4696,7 +4699,7 @@ describe("queued content moderation", () => {
         expect(failureTaskAfter).toMatchObject({
           attempts: 1,
           status: "pending",
-          lastError: "provider failed [redacted]",
+          lastError: "OpenAI moderation request failed",
         });
         expect(failureTaskAfter?.lastError).not.toContain("test-key");
         expect(

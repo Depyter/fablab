@@ -5,6 +5,7 @@ import {
   sha256Hex,
   sha256HexBytes,
   signWebhookPayload,
+  validateResolvedAddresses,
   validateWebhookUrl,
   verifyWebhookSignature,
 } from "./webhook";
@@ -248,7 +249,10 @@ describe("webhook crypto kernel", () => {
       "https://192.0.0.1/hook",
       "https://192.0.0.168/hook",
       "https://192.0.2.1/hook",
+      "https://192.31.196.1/hook",
+      "https://192.52.193.1/hook",
       "https://192.88.99.1/hook",
+      "https://192.175.48.1/hook",
       "https://198.18.0.1/hook",
       "https://198.19.255.255/hook",
       "https://198.51.100.1/hook",
@@ -303,6 +307,31 @@ describe("webhook crypto kernel", () => {
     expect(validateWebhookUrl("https://[2001:db9::1]/hook")).toBe(
       "https://[2001:db9::1]/hook",
     );
+    // Neighbors outside the new RFC 6890 /24 blocks remain public.
+    expect(validateWebhookUrl("https://192.31.195.255/hook")).toBe(
+      "https://192.31.195.255/hook",
+    );
+    expect(validateWebhookUrl("https://192.31.197.1/hook")).toBe(
+      "https://192.31.197.1/hook",
+    );
+    expect(validateWebhookUrl("https://192.52.192.255/hook")).toBe(
+      "https://192.52.192.255/hook",
+    );
+    expect(validateWebhookUrl("https://192.175.47.255/hook")).toBe(
+      "https://192.175.47.255/hook",
+    );
+    expect(validateWebhookUrl("https://192.175.49.1/hook")).toBe(
+      "https://192.175.49.1/hook",
+    );
+    expect(
+      validateResolvedAddresses("example.com", [
+        " 93.184.216.34 ",
+        " 2606:4700:4700::1111 ",
+      ]),
+    ).toEqual(["93.184.216.34", "2606:4700:4700::1111"]);
+    expect(() =>
+      validateResolvedAddresses("example.com", ["192.175.48.1"]),
+    ).toThrow(/blocked/);
   });
 
   it("throws on invalid signing inputs", () => {

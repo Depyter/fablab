@@ -379,6 +379,23 @@ describe("shared media moderation aggregation and completeness", () => {
         assertModerationResultsComplete([{ flagged: false, categories }], 1),
       ).toThrow(/categories must be an object/);
     }
+    for (const categories of [
+      { violence: "yes" },
+      { violence: 1 },
+      { violence: null },
+      { violence: undefined },
+      { violence: true, hate: "false" },
+    ]) {
+      expect(() =>
+        assertModerationResultsComplete([{ flagged: false, categories }], 1),
+      ).toThrow(/category .* must be boolean/);
+    }
+    expect(() =>
+      assertModerationResultsComplete(
+        [{ flagged: false, categories: { violence: true, hate: false } }],
+        1,
+      ),
+    ).not.toThrow();
     expect(() =>
       assertModerationResultsComplete(
         [{ flagged: false }, { flagged: "yes" }],

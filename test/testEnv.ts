@@ -17,13 +17,52 @@ export type TestEnvKey =
 
 export type TestEnvOverrides = Partial<Record<TestEnvKey, string | undefined>>;
 
+type TestEnvironment = Record<string, string | undefined>;
+
+const TEST_ENV_KEYS = [
+  "ALLOW_UNMODERATED_TEXT",
+  "ALLOW_UNMODERATED_FILES",
+  "OPENAI_API_KEY",
+  "RESEND_TEST_MODE",
+  "RESEND_API_KEY",
+  "RESEND_WEBHOOK_SECRET",
+  "DISABLE_SCHEDULED_EMAILS",
+  "VITE_ENV",
+] as const satisfies readonly TestEnvKey[];
+
+// Every environment-managed key (fixture surface plus auth/deployment config
+// read by convex/lib/config.ts). Shell/CI values are stripped before tests.
+const SANITIZED_TEST_ENV_KEYS = [
+  ...TEST_ENV_KEYS,
+  "PLATFORM_ADMIN_EMAILS",
+  "ENABLE_DUMMY_SEEDER",
+  "CONVEX_DEPLOYMENT",
+  "BETTER_AUTH_SECRET",
+  "CURRENT_SITE_URL",
+  "GOOGLE_CLIENT_ID",
+  "GOOGLE_CLIENT_SECRET",
+] as const;
+
+type SanitizedTestEnvKey = (typeof SANITIZED_TEST_ENV_KEYS)[number];
+
 // Values inherited from the developer shell / CI environment are captured
 // once, before any test code runs, so fail-closed sanitization can tell them
 // apart from values a test sets explicitly later.
-const inheritedOpenAiKey = process.env.OPENAI_API_KEY;
-const inheritedAllowUnmoderatedText = process.env.ALLOW_UNMODERATED_TEXT;
-const inheritedAllowUnmoderatedFiles = process.env.ALLOW_UNMODERATED_FILES;
-const inheritedResendWebhookSecret = process.env.RESEND_WEBHOOK_SECRET;
+const inheritedTestEnvironment: Record<string, string | undefined> = {};
+for (const key of SANITIZED_TEST_ENV_KEYS) {
+  inheritedTestEnvironment[key] = process.env[key];
+}
+
+// Keys whose inherited values were removed by sanitizeInheritedTestEnvironment.
+// Values present afterwards are explicit test setup (e.g. helper defaults) and
+// must be restored by withEnv even if they equal the old shell value.
+const sanitizedInheritedKeys = new Set<SanitizedTestEnvKey>();
+
+function inheritedBaseline(key: TestEnvKey): string | undefined {
+  return sanitizedInheritedKeys.has(key)
+    ? undefined
+    : inheritedTestEnvironment[key];
+}
 
 let unmoderatedTextFixtureActive = false;
 let unmoderatedTextSnapshot:
@@ -42,34 +81,28 @@ function setOrDeleteEnv(name: TestEnvKey, value: string | undefined): void {
 }
 
 /**
- * Remove provider/moderation configuration inherited from the developer
- * shell so tests start fail-closed. Called once by test/helper.ts before any
- * test code runs; values set explicitly by a test afterwards are preserved.
+ * Remove provider/moderation/deployment configuration inherited from the
+ * developer shell so tests start fail-closed. Called once by test/helper.ts
+ * before any test code runs; values set explicitly by a test afterwards are
+ * preserved.
+ *
+ * `env` and `inherited` are injectable so unit tests can exercise the
+ * sanitization contract without mutating the real process environment.
  */
-export function sanitizeInheritedTestEnvironment(): void {
-  if (
-    inheritedOpenAiKey !== undefined &&
-    process.env.OPENAI_API_KEY === inheritedOpenAiKey
-  ) {
-    delete process.env.OPENAI_API_KEY;
-  }
-  if (
-    inheritedAllowUnmoderatedText !== undefined &&
-    process.env.ALLOW_UNMODERATED_TEXT === inheritedAllowUnmoderatedText
-  ) {
-    delete process.env.ALLOW_UNMODERATED_TEXT;
-  }
-  if (
-    inheritedAllowUnmoderatedFiles !== undefined &&
-    process.env.ALLOW_UNMODERATED_FILES === inheritedAllowUnmoderatedFiles
-  ) {
-    delete process.env.ALLOW_UNMODERATED_FILES;
-  }
-  if (
-    inheritedResendWebhookSecret !== undefined &&
-    process.env.RESEND_WEBHOOK_SECRET === inheritedResendWebhookSecret
-  ) {
-    delete process.env.RESEND_WEBHOOK_SECRET;
+export function sanitizeInheritedTestEnvironment(
+  env: TestEnvironment = process.env,
+  inherited: Readonly<
+    Record<string, string | undefined>
+  > = inheritedTestEnvironment,
+): void {
+  for (const key of SANITIZED_TEST_ENV_KEYS) {
+    const inheritedValue = inherited[key];
+    if (inheritedValue !== undefined && env[key] === inheritedValue) {
+      delete env[key];
+      if (env === process.env) {
+        sanitizedInheritedKeys.add(key);
+      }
+    }
   }
 }
 
@@ -82,12 +115,17 @@ export function enableUnmoderatedTextForTests(): void {
   if (!unmoderatedTextFixtureActive) {
     const currentAllow = process.env.ALLOW_UNMODERATED_TEXT;
     const currentKey = process.env.OPENAI_API_KEY;
+    const inheritedAllow = inheritedBaseline("ALLOW_UNMODERATED_TEXT");
+    const inheritedKey = inheritedBaseline("OPENAI_API_KEY");
     unmoderatedTextSnapshot = {
       allowUnmoderatedText:
-        currentAllow === inheritedAllowUnmoderatedText
+        currentAllow === undefined || currentAllow === inheritedAllow
           ? undefined
           : currentAllow,
-      openAiKey: currentKey === inheritedOpenAiKey ? undefined : currentKey,
+      openAiKey:
+        currentKey === undefined || currentKey === inheritedKey
+          ? undefined
+          : currentKey,
     };
     unmoderatedTextFixtureActive = true;
   }
@@ -105,11 +143,7 @@ export function disableUnmoderatedTextForTests(): void {
   unmoderatedTextFixtureActive = false;
   unmoderatedTextSnapshot = undefined;
   setOrDeleteEnv("ALLOW_UNMODERATED_TEXT", snapshot?.allowUnmoderatedText);
-  if (snapshot?.openAiKey === undefined) {
-    delete process.env.OPENAI_API_KEY;
-  } else {
-    process.env.OPENAI_API_KEY = snapshot.openAiKey;
-  }
+  setOrDeleteEnv("OPENAI_API_KEY", snapshot?.openAiKey);
 }
 
 /** True while the explicit unmoderated-text fixture is active. */
@@ -120,7 +154,7 @@ export function isUnmoderatedTextForTestsEnabled(): boolean {
 /** Explicit opt-in for email component test mode (never sends real mail). */
 export function enableResendTestModeForTests(): void {
   process.env.RESEND_TEST_MODE = "true";
-  process.env.RESEND_API_KEY ??= "test-api-key";
+  process.env.RESEND_API_KEY = "test-api-key";
   process.env.DISABLE_SCHEDULED_EMAILS = "true";
 }
 
@@ -143,13 +177,10 @@ export async function withEnv<T>(
   } finally {
     for (const key of keys) {
       const previousValue = previous.get(key);
-      // Never restore a developer-inherited provider key or moderation flag.
-      const inherited =
-        (key === "OPENAI_API_KEY" && inheritedOpenAiKey) ||
-        (key === "ALLOW_UNMODERATED_TEXT" && inheritedAllowUnmoderatedText) ||
-        (key === "ALLOW_UNMODERATED_FILES" && inheritedAllowUnmoderatedFiles) ||
-        (key === "RESEND_WEBHOOK_SECRET" && inheritedResendWebhookSecret) ||
-        undefined;
+      // Never restore a developer-inherited secret or flag that sanitization
+      // removed (or that was still present when withEnv ran). Absent stays
+      // absent.
+      const inherited = inheritedBaseline(key);
       setOrDeleteEnv(
         key,
         previousValue !== undefined && previousValue === inherited

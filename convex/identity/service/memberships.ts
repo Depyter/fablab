@@ -1,0 +1,876 @@
+// Phase 1 identity memberships domain service: owns memberships, invitations,
+// related userProfile reads, member-listing DTOs, and comms offboarding cleanup
+// through the comms domain service API. Convex endpoints in ../memberships.ts
+// stay thin authz/validator wrappers over these functions; other domains
+// should call the exported helpers below instead of reading or writing these
+// tables directly.
+import { ConvexError } from "convex/values";
+import { components } from "../../_generated/api";
+import type { Doc, Id } from "../../_generated/dataModel";
+import type { MutationCtx, QueryCtx } from "../../_generated/server";
+import { removeOrgMemberCommsAccess } from "../../comms/service";
+import { writeAudit } from "../../lib/audit";
+import { getSafeProfilePicUrl } from "../../lib/profileHelpers";
+import {
+  getOrganizationById,
+  isOrganizationActive,
+  MAX_LIST_SCAN,
+} from "./organizations";
+import { getProfileById, isProfileSuspendedProfile } from "./profiles";
+
+const INVITE_TTL_MS = 7 * 24 * 3600_000;
+/** Hard cap for bounded membership list queries. */
+export const MAX_ORG_MEMBERSHIP_LIST_LIMIT = MAX_LIST_SCAN;
+
+type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
+
+/** Organization membership role (owner/admin/staff/member). */
+export type MembershipRole = Doc<"memberships">["role"];
+
+/** Role that can be granted through an email invitation. */
+export type InvitationRole = Doc<"invitations">["role"];
+
+/** Member row returned by `listMembers`. */
+export interface OrgMemberListEntry {
+  membershipId: Id<"memberships">;
+  userProfileId: Id<"userProfile">;
+  name: string;
+  email: string | null;
+  role: MembershipRole;
+  status: Doc<"memberships">["status"];
+  profilePicUrl: string | null;
+}
+
+/** Staff-tier profile row returned by `listAssignableStaff`. */
+export interface AssignableStaffEntry {
+  _id: Id<"userProfile">;
+  userProfileId: Id<"userProfile">;
+  name: string;
+  profilePicUrl: string | null;
+}
+
+export interface InviteMemberArgs {
+  organizationId: Id<"organizations">;
+  actorProfileId: Id<"userProfile">;
+  email: string;
+  role: InvitationRole;
+}
+
+export interface AcceptInvitationArgs {
+  invitationId: Id<"invitations">;
+  actorProfile: Doc<"userProfile">;
+}
+
+export interface RevokeInvitationArgs {
+  organizationId: Id<"organizations">;
+  actorProfileId: Id<"userProfile">;
+  invitationId: Id<"invitations">;
+}
+
+export interface ListMembersArgs {
+  organizationId: Id<"organizations">;
+  includeEmails: boolean;
+}
+
+export interface ListAssignableStaffArgs {
+  organizationId: Id<"organizations">;
+}
+
+export interface UpdateMemberRoleArgs {
+  organizationId: Id<"organizations">;
+  actorProfileId: Id<"userProfile">;
+  actorIsOwner: boolean;
+  actorIsPlatformAdmin: boolean;
+  membershipId: Id<"memberships">;
+  role: MembershipRole;
+}
+
+export interface RemoveMemberArgs {
+  organizationId: Id<"organizations">;
+  actorProfileId: Id<"userProfile">;
+  actorIsOwner: boolean;
+  actorIsPlatformAdmin: boolean;
+  membershipId: Id<"memberships">;
+}
+
+export interface SuspendMemberArgs {
+  organizationId: Id<"organizations">;
+  actorProfileId: Id<"userProfile">;
+  actorIsOwner: boolean;
+  actorIsPlatformAdmin: boolean;
+  membershipId: Id<"memberships">;
+}
+
+export interface UnsuspendMemberArgs {
+  organizationId: Id<"organizations">;
+  actorProfileId: Id<"userProfile">;
+  actorIsOwner: boolean;
+  actorIsPlatformAdmin: boolean;
+  membershipId: Id<"memberships">;
+}
+
+function normalizeEmail(email: string): string {
+  const normalized = email.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
+    throw new ConvexError("Invalid email address");
+  }
+  return normalized;
+}
+
+/**
+ * Load a membership by id. Returns `null` when it does not exist. Raw read:
+ * includes suspended memberships and does not check organization archive
+ * state. Cross-domain callers should use this source helper instead of reading
+ * the `memberships` table directly.
+ */
+export async function getMembershipById(
+  ctx: DbCtx,
+  membershipId: Id<"memberships">,
+): Promise<Doc<"memberships"> | null> {
+  return await ctx.db.get("memberships", membershipId);
+}
+
+/**
+ * Load the membership row for one profile within an organization using the
+ * `by_org_user` index. Returns `null` when the profile has no membership row
+ * in that organization (including deleted/missing profiles). Raw read: returns
+ * suspended memberships too and does not check organization archive state;
+ * gate with `isActiveOrgMembership` / the active helpers.
+ */
+export async function getMembershipForOrgUser(
+  ctx: DbCtx,
+  organizationId: Id<"organizations">,
+  userProfileId: Id<"userProfile">,
+): Promise<Doc<"memberships"> | null> {
+  return await ctx.db
+    .query("memberships")
+    .withIndex("by_org_user", (q) =>
+      q.eq("organizationId", organizationId).eq("userProfileId", userProfileId),
+    )
+    .first();
+}
+
+/** Backwards-compatible alias for `getMembershipForOrgUser`. */
+export async function getMembership(
+  ctx: DbCtx,
+  organizationId: Id<"organizations">,
+  userProfileId: Id<"userProfile">,
+): Promise<Doc<"memberships"> | null> {
+  return await getMembershipForOrgUser(ctx, organizationId, userProfileId);
+}
+
+/**
+ * True when a membership exists and its status is `"active"`. A suspended or
+ * missing membership is not active. Raw row check only; organization archive
+ * state and profile suspension are checked separately (or use
+ * `hasActiveOrgMembership` / `isActiveProfileAndMember`).
+ */
+export function isActiveOrgMembership(
+  membership: Doc<"memberships"> | null | undefined,
+): boolean {
+  return membership?.status === "active";
+}
+
+/**
+ * List membership rows for an organization in `by_org_user` index order,
+ * without filtering by role or status. Includes suspended memberships and
+ * rows whose profile no longer exists. Bounded to `MAX_LIST_SCAN` rows and
+ * fails closed when an organization exceeds the cap. Org-status archive state
+ * is not checked here; callers still gate organization visibility separately.
+ */
+export async function listOrgMemberships(
+  ctx: DbCtx,
+  organizationId: Id<"organizations">,
+): Promise<Array<Doc<"memberships">>> {
+  const rows = await ctx.db
+    .query("memberships")
+    .withIndex("by_org_user", (q) => q.eq("organizationId", organizationId))
+    .take(MAX_LIST_SCAN + 1);
+  if (rows.length > MAX_LIST_SCAN) {
+    throw new ConvexError(
+      `Too many memberships for this organization (max ${MAX_LIST_SCAN})`,
+    );
+  }
+  return rows;
+}
+
+/**
+ * Bounded raw membership lookup for one organization and role using the
+ * `by_org_role` index in ascending index order. Returns at most `limit` rows
+ * (suspended memberships and missing-profile rows included, no status filter;
+ * organization archive state is not checked). Callers that must detect
+ * overflow can request `limit + 1` and inspect length.
+ */
+export async function listOrgMembershipsByRole(
+  ctx: DbCtx,
+  organizationId: Id<"organizations">,
+  role: MembershipRole,
+  limit: number,
+): Promise<Array<Doc<"memberships">>> {
+  if (
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit > MAX_ORG_MEMBERSHIP_LIST_LIMIT
+  ) {
+    throw new ConvexError(
+      `limit must be an integer in [1, ${MAX_ORG_MEMBERSHIP_LIST_LIMIT}]`,
+    );
+  }
+  return await ctx.db
+    .query("memberships")
+    .withIndex("by_org_role", (q) =>
+      q.eq("organizationId", organizationId).eq("role", role),
+    )
+    .order("asc")
+    .take(limit);
+}
+
+function compareMembershipIds(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+/**
+ * Resolve a profile's default organization membership: the oldest active
+ * membership (by `_creationTime`, then `_id`) whose organization exists and is
+ * active. Scans the profile's rows via the `by_user` index, skips suspended
+ * memberships, skips missing/archived organizations, and returns `null` when
+ * no active membership points at an active organization. Mirrors
+ * `lib/authz` actor default-org resolution.
+ */
+export async function resolveDefaultOrganizationMembershipForProfile(
+  ctx: DbCtx,
+  userProfileId: Id<"userProfile">,
+): Promise<{
+  membership: Doc<"memberships">;
+  organization: Doc<"organizations">;
+} | null> {
+  const memberships = await ctx.db
+    .query("memberships")
+    .withIndex("by_user", (q) => q.eq("userProfileId", userProfileId))
+    .collect();
+  const active = memberships
+    .filter((membership) => membership.status === "active")
+    .sort(
+      (a, b) =>
+        a._creationTime - b._creationTime || compareMembershipIds(a._id, b._id),
+    );
+  for (const membership of active) {
+    const organization = await getOrganizationById(
+      ctx,
+      membership.organizationId,
+    );
+    if (organization && isOrganizationActive(organization)) {
+      return { membership, organization };
+    }
+  }
+  return null;
+}
+
+/** Backwards-compatible alias for `resolveDefaultOrganizationMembershipForProfile`. */
+export async function resolveDefaultOrganizationMembership(
+  ctx: DbCtx,
+  userProfileId: Id<"userProfile">,
+): Promise<{
+  membership: Doc<"memberships">;
+  organization: Doc<"organizations">;
+} | null> {
+  return await resolveDefaultOrganizationMembershipForProfile(
+    ctx,
+    userProfileId,
+  );
+}
+
+/**
+ * Count effective members with a role: active membership, existing profile,
+ * and profile not currently suspended (raw `accountStatus` is not enough —
+ * expired bans lift via `isProfileSuspendedProfile` at the explicit `now`).
+ * Optionally excludes one membership row (the mutation target) for
+ * target-aware last-owner guards.
+ */
+export async function countEffectiveMembersWithRole(
+  ctx: DbCtx,
+  organizationId: Id<"organizations">,
+  role: MembershipRole,
+  excludeMembershipId?: Id<"memberships">,
+  now: number = Date.now(),
+): Promise<number> {
+  const rows = await ctx.db
+    .query("memberships")
+    .withIndex("by_org_role", (q) =>
+      q.eq("organizationId", organizationId).eq("role", role),
+    )
+    .collect();
+  let count = 0;
+  for (const row of rows) {
+    if (row._id === excludeMembershipId) continue;
+    if (row.status !== "active") continue;
+    const profile = await getProfileById(ctx, row.userProfileId);
+    if (!profile) continue;
+    if (isProfileSuspendedProfile(profile, now)) continue;
+    count++;
+  }
+  return count;
+}
+
+/** Backwards-compatible alias for effective member counting. */
+export async function countMembersWithRole(
+  ctx: DbCtx,
+  organizationId: Id<"organizations">,
+  role: MembershipRole,
+  now: number = Date.now(),
+): Promise<number> {
+  return await countEffectiveMembersWithRole(
+    ctx,
+    organizationId,
+    role,
+    undefined,
+    now,
+  );
+}
+
+/**
+ * True when the organization exists and is active and the profile holds an
+ * active membership row. Does not check profile existence or suspension; pair
+ * with `getProfileById`/`isProfileSuspendedProfile` for diagnostics or use
+ * `isActiveProfileAndMember` for the full active-profile gate. Archived or
+ * missing organizations always return false.
+ */
+export async function hasActiveOrgMembership(
+  ctx: DbCtx,
+  organizationId: Id<"organizations">,
+  userProfileId: Id<"userProfile">,
+): Promise<boolean> {
+  const organization = await getOrganizationById(ctx, organizationId);
+  if (!isOrganizationActive(organization)) return false;
+  const membership = await getMembershipForOrgUser(
+    ctx,
+    organizationId,
+    userProfileId,
+  );
+  return isActiveOrgMembership(membership);
+}
+
+/** Active profile + active membership pair returned by `getActiveOrgMember`. */
+export interface ActiveOrgMember {
+  profile: Doc<"userProfile">;
+  membership: Doc<"memberships">;
+}
+
+/**
+ * Load an active, eligible organization member pair for one profile id:
+ * profile must exist, not be an `accountDeletedAt` tombstone, and not be
+ * suspended at the explicit `now` (expired bans lift); membership status must
+ * be `"active"`. Returns `null` otherwise. Does not check organization archive
+ * state, so archived orgs can still resolve here — use
+ * `isActiveProfileAndMember` or `isOrganizationActive` when org status must
+ * also gate access.
+ */
+export async function getActiveOrgMember(
+  ctx: DbCtx,
+  organizationId: Id<"organizations">,
+  userProfileId: Id<"userProfile">,
+  now: number = Date.now(),
+): Promise<ActiveOrgMember | null> {
+  const profile = await getProfileById(ctx, userProfileId);
+  if (!profile) return null;
+  if (profile.accountDeletedAt !== undefined) return null;
+  if (isProfileSuspendedProfile(profile, now)) return null;
+  const membership = await getMembershipForOrgUser(
+    ctx,
+    organizationId,
+    userProfileId,
+  );
+  if (!membership || !isActiveOrgMembership(membership)) return null;
+  return { profile, membership };
+}
+
+/**
+ * Combined eligibility gate for notifications/reminders/events: requires the
+ * organization to exist and be active, the membership to be active, and the
+ * profile to exist, not be tombstoned, and not be suspended at the explicit
+ * `now` (optional, defaults to `Date.now()`). Returns false for missing rows,
+ * cross-org memberships, suspended memberships/profiles, archived orgs, and
+ * deleted-account tombstones.
+ */
+export async function isActiveProfileAndMember(
+  ctx: DbCtx,
+  organizationId: Id<"organizations">,
+  userProfileId: Id<"userProfile">,
+  now: number = Date.now(),
+): Promise<boolean> {
+  const organization = await getOrganizationById(ctx, organizationId);
+  if (!isOrganizationActive(organization)) return false;
+  const active = await getActiveOrgMember(
+    ctx,
+    organizationId,
+    userProfileId,
+    now,
+  );
+  return active !== null;
+}
+
+/**
+ * List distinct profile ids that hold an active membership in an organization,
+ * sorted by profile id for deterministic output. Does not load profiles, so
+ * missing or suspended profiles are not filtered out here; use `listMembers`
+ * or load the profile when suspension/existence matters. Organization archive
+ * state is not checked, so archived orgs still return their active member ids.
+ */
+export async function listOrgMemberProfileIds(
+  ctx: DbCtx,
+  organizationId: Id<"organizations">,
+): Promise<Array<Id<"userProfile">>> {
+  const rows = await listOrgMemberships(ctx, organizationId);
+  const ids = new Set<Id<"userProfile">>();
+  for (const row of rows) {
+    if (!isActiveOrgMembership(row)) continue;
+    ids.add(row.userProfileId);
+  }
+  return [...ids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+/**
+ * Load an invitation by id. Returns `null` when it does not exist.
+ * Cross-domain callers should use this source helper instead of reading the
+ * `invitations` table directly.
+ */
+export async function getInvitationById(
+  ctx: DbCtx,
+  invitationId: Id<"invitations">,
+): Promise<Doc<"invitations"> | null> {
+  return await ctx.db.get("invitations", invitationId);
+}
+
+/**
+ * Create a pending email invitation valid for 7 days. Normalizes and validates
+ * the email, rejects profiles that already belong to the organization
+ * (preferring active non-deleted matches when duplicate profiles exist), and
+ * rejects a duplicate unexpired pending invitation for the same org/email.
+ * Writes the `member.invited` audit row.
+ */
+export async function inviteMember(
+  ctx: Pick<MutationCtx, "db">,
+  args: InviteMemberArgs,
+): Promise<{ invitationId: Id<"invitations"> }> {
+  const email = normalizeEmail(args.email);
+
+  // Bounded search-index lookup followed by an exact case-insensitive match
+  // (the search index can return partial token matches/false positives).
+  const candidates = await ctx.db
+    .query("userProfile")
+    .withSearchIndex("search_email", (q) => q.search("email", email))
+    .take(10);
+  const matchingProfiles = candidates.filter(
+    (p) => p.email.trim().toLowerCase() === email,
+  );
+  // Deleted tombstones share emails with re-created accounts. Prefer active
+  // non-deleted profiles; ignore tombstoned duplicates for membership checks.
+  const nonDeleted = matchingProfiles.filter(
+    (p) => p.accountDeletedAt === undefined,
+  );
+  const activeNonDeleted = nonDeleted.filter(
+    (p) => !isProfileSuspendedProfile(p),
+  );
+  const profilesToCheck =
+    activeNonDeleted.length > 0 ? activeNonDeleted : nonDeleted;
+  for (const orgProfile of profilesToCheck) {
+    const existing = await getMembershipForOrgUser(
+      ctx,
+      args.organizationId,
+      orgProfile._id,
+    );
+    if (existing)
+      throw new ConvexError("User is already a member of this organization");
+  }
+
+  const now = Date.now();
+  const pending = await ctx.db
+    .query("invitations")
+    .withIndex("by_org_email", (q) =>
+      q.eq("organizationId", args.organizationId).eq("email", email),
+    )
+    .collect();
+  if (pending.some((i) => i.status === "pending" && i.expiresAt > now)) {
+    throw new ConvexError("A pending invitation already exists for this email");
+  }
+
+  const invitationId = await ctx.db.insert("invitations", {
+    organizationId: args.organizationId,
+    email,
+    role: args.role,
+    invitedBy: args.actorProfileId,
+    status: "pending",
+    expiresAt: now + INVITE_TTL_MS,
+  });
+  await writeAudit(ctx, {
+    organizationId: args.organizationId,
+    actorProfileId: args.actorProfileId,
+    action: "member.invited",
+    targetType: "invitation",
+    targetId: invitationId,
+    details: `${email} as ${args.role}`,
+  });
+  return { invitationId };
+}
+
+/**
+ * Accept a pending, unexpired invitation for the authenticated profile.
+ * Requires the profile email and verified Better Auth email to match the
+ * invitation email, and the organization to exist and be active. Existing
+ * memberships are marked accepted with an audit row (`alreadyMember: true`);
+ * otherwise a new active membership is created with the invited role. No
+ * invitation write happens if validation fails (mutation rollback preserves
+ * the pending state).
+ */
+export async function acceptInvitation(
+  ctx: MutationCtx,
+  args: AcceptInvitationArgs,
+): Promise<{
+  membershipId: Id<"memberships">;
+  alreadyMember: boolean;
+}> {
+  const { actorProfile } = args;
+  const invitation = await getInvitationById(ctx, args.invitationId);
+  if (!invitation) throw new ConvexError("Invitation not found");
+  if (invitation.status !== "pending") {
+    throw new ConvexError("Invitation is no longer pending");
+  }
+  if (invitation.expiresAt <= Date.now()) {
+    // Keep status pending; throwing rolls back any write in this mutation.
+    throw new ConvexError("Invitation has expired");
+  }
+  const invitationEmail = invitation.email.trim().toLowerCase();
+  if (actorProfile.email.trim().toLowerCase() !== invitationEmail) {
+    throw new ConvexError("Invitation email does not match your account");
+  }
+  const authUser = await ctx.runQuery(components.betterAuth.adapter.findOne, {
+    model: "user",
+    where: [{ field: "_id", value: actorProfile.userId }],
+  });
+  if (!authUser) {
+    throw new ConvexError("Account not found");
+  }
+  if (authUser.emailVerified !== true) {
+    throw new ConvexError(
+      "Email must be verified before accepting invitations",
+    );
+  }
+  const authEmail = (authUser.email ?? "").trim().toLowerCase();
+  if (authEmail !== invitationEmail) {
+    throw new ConvexError("Invitation email does not match your account");
+  }
+  const org = await getOrganizationById(ctx, invitation.organizationId);
+  if (!org) throw new ConvexError("Organization not found");
+  if (!isOrganizationActive(org)) {
+    throw new ConvexError("Organization archived");
+  }
+
+  const existing = await getMembershipForOrgUser(
+    ctx,
+    org._id,
+    actorProfile._id,
+  );
+  if (existing) {
+    await ctx.db.patch("invitations", invitation._id, {
+      status: "accepted",
+      acceptedBy: actorProfile._id,
+    });
+    await writeAudit(ctx, {
+      organizationId: org._id,
+      actorProfileId: actorProfile._id,
+      action: "member.invitationAccepted",
+      targetType: "invitation",
+      targetId: invitation._id,
+      details: `alreadyMember; role=${invitation.role}`,
+    });
+    return { membershipId: existing._id, alreadyMember: true };
+  }
+
+  const membershipId = await ctx.db.insert("memberships", {
+    organizationId: org._id,
+    userProfileId: actorProfile._id,
+    role: invitation.role,
+    status: "active",
+  });
+  await ctx.db.patch("invitations", invitation._id, {
+    status: "accepted",
+    acceptedBy: actorProfile._id,
+  });
+  await writeAudit(ctx, {
+    organizationId: org._id,
+    actorProfileId: actorProfile._id,
+    action: "member.joined",
+    targetType: "membership",
+    targetId: membershipId,
+    details: invitation.role,
+  });
+  return { membershipId, alreadyMember: false };
+}
+
+/**
+ * Revoke a pending invitation scoped to an organization and write the
+ * `member.invitationRevoked` audit row.
+ */
+export async function revokeInvitation(
+  ctx: Pick<MutationCtx, "db">,
+  args: RevokeInvitationArgs,
+): Promise<void> {
+  const invitation = await getInvitationById(ctx, args.invitationId);
+  if (!invitation || invitation.organizationId !== args.organizationId) {
+    throw new ConvexError("Invitation not found in this organization");
+  }
+  if (invitation.status !== "pending") {
+    throw new ConvexError("Invitation is no longer pending");
+  }
+  await ctx.db.patch("invitations", invitation._id, { status: "revoked" });
+  await writeAudit(ctx, {
+    organizationId: args.organizationId,
+    actorProfileId: args.actorProfileId,
+    action: "member.invitationRevoked",
+    targetType: "invitation",
+    targetId: invitation._id,
+    details: invitation.email,
+  });
+}
+
+/**
+ * List organization members with profile names and gateway-safe profile-pic
+ * URLs. Emails are included only when `includeEmails` is true (staff-tier
+ * viewers); otherwise the `email` field is `null`. Rows whose profile no
+ * longer exists are skipped. Organization archive state is not checked here;
+ * callers must gate on the active organization via authz/helpers.
+ */
+export async function listMembers(
+  ctx: Pick<QueryCtx, "db" | "storage">,
+  args: ListMembersArgs,
+): Promise<OrgMemberListEntry[]> {
+  const memberships = await listOrgMemberships(ctx, args.organizationId);
+  const out: OrgMemberListEntry[] = [];
+  for (const m of memberships) {
+    const profile = await getProfileById(ctx, m.userProfileId);
+    if (!profile) continue;
+    out.push({
+      membershipId: m._id,
+      userProfileId: profile._id,
+      name: profile.name,
+      email: args.includeEmails ? profile.email : null,
+      role: m.role,
+      status: m.status,
+      profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
+    });
+  }
+  return out;
+}
+
+/**
+ * List active, unsuspended staff-tier profiles (owner/admin/staff role) that
+ * can be assigned to sessions, deduplicated by profile, excluding raw emails,
+ * and sorted by name then profile id. Missing or suspended profiles are
+ * skipped. Organization archive state is not checked here; callers must gate
+ * on the active organization via authz/helpers.
+ */
+export async function listAssignableStaff(
+  ctx: Pick<QueryCtx, "db" | "storage">,
+  args: ListAssignableStaffArgs,
+): Promise<AssignableStaffEntry[]> {
+  const memberships = await listOrgMemberships(ctx, args.organizationId);
+  const seen = new Set<string>();
+  const out: AssignableStaffEntry[] = [];
+  for (const membership of memberships) {
+    if (membership.status !== "active") continue;
+    if (
+      membership.role !== "owner" &&
+      membership.role !== "admin" &&
+      membership.role !== "staff"
+    ) {
+      continue;
+    }
+    if (seen.has(membership.userProfileId)) continue;
+    const profile = await getProfileById(ctx, membership.userProfileId);
+    if (!profile || isProfileSuspendedProfile(profile)) continue;
+    seen.add(profile._id);
+    out.push({
+      _id: profile._id,
+      userProfileId: profile._id,
+      name: profile.name,
+      profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
+    });
+  }
+  out.sort((a, b) => {
+    if (a.name < b.name) return -1;
+    if (a.name > b.name) return 1;
+    if (a.userProfileId < b.userProfileId) return -1;
+    if (a.userProfileId > b.userProfileId) return 1;
+    return 0;
+  });
+  return out;
+}
+
+/**
+ * Change a membership role scoped to an organization. No-op when the role is
+ * unchanged (no audit). Enforces owner/platform-admin guards for granting
+ * owner or changing an owner's role, rejects demoting the last effective
+ * owner, and writes the `member.roleUpdated` audit row.
+ */
+export async function updateMemberRole(
+  ctx: Pick<MutationCtx, "db">,
+  args: UpdateMemberRoleArgs,
+): Promise<void> {
+  const target = await getMembershipById(ctx, args.membershipId);
+  if (!target || target.organizationId !== args.organizationId) {
+    throw new ConvexError("Membership not found in this organization");
+  }
+  if (target.role === args.role) return;
+  if (
+    args.role === "owner" &&
+    !args.actorIsOwner &&
+    !args.actorIsPlatformAdmin
+  ) {
+    throw new ConvexError("Only an owner can grant the owner role");
+  }
+  if (target.role === "owner" && args.role !== "owner") {
+    if (!args.actorIsOwner && !args.actorIsPlatformAdmin) {
+      throw new ConvexError("Only an owner can change an owner's role");
+    }
+    const otherOwners = await countEffectiveMembersWithRole(
+      ctx,
+      args.organizationId,
+      "owner",
+      target._id,
+    );
+    if (otherOwners === 0) {
+      throw new ConvexError("Cannot demote the last owner of an organization");
+    }
+  }
+  await ctx.db.patch("memberships", target._id, { role: args.role });
+  await writeAudit(ctx, {
+    organizationId: args.organizationId,
+    actorProfileId: args.actorProfileId,
+    action: "member.roleUpdated",
+    targetType: "membership",
+    targetId: target._id,
+    details: `${target.role} -> ${args.role}`,
+  });
+}
+
+/**
+ * Remove an organization membership. Enforces owner/platform-admin guards and
+ * the last-owner removal guard. Offboarding also removes the target profile's
+ * direct comms memberships in the same transaction through the comms service
+ * so a later re-invite cannot regain access to private conversations. Writes
+ * the `member.removed` audit row with a profile/email/role snapshot.
+ */
+export async function removeMember(
+  ctx: Pick<MutationCtx, "db">,
+  args: RemoveMemberArgs,
+): Promise<void> {
+  const target = await getMembershipById(ctx, args.membershipId);
+  if (!target || target.organizationId !== args.organizationId) {
+    throw new ConvexError("Membership not found in this organization");
+  }
+  if (target.role === "owner") {
+    if (!args.actorIsOwner && !args.actorIsPlatformAdmin) {
+      throw new ConvexError("Only an owner can remove an owner");
+    }
+    const otherOwners = await countEffectiveMembersWithRole(
+      ctx,
+      args.organizationId,
+      "owner",
+      target._id,
+    );
+    if (otherOwners === 0) {
+      throw new ConvexError("Cannot remove the last owner of an organization");
+    }
+  }
+  const targetProfile = await getProfileById(ctx, target.userProfileId);
+  await ctx.db.delete("memberships", target._id);
+  // Offboarding cascade: remove org comms memberships through the comms
+  // service so a later re-invite cannot regain access to private conversations.
+  await removeOrgMemberCommsAccess(ctx, {
+    organizationId: args.organizationId,
+    userProfileId: target.userProfileId,
+  });
+  await writeAudit(ctx, {
+    organizationId: args.organizationId,
+    actorProfileId: args.actorProfileId,
+    action: "member.removed",
+    targetType: "membership",
+    targetId: target._id,
+    details: `profile=${target.userProfileId}; email=${targetProfile?.email ?? "unknown"}; role=${target.role}`,
+  });
+}
+
+/**
+ * Suspend an organization membership. Rejects suspending yourself, treats an
+ * already-suspended membership as a no-op, requires owner/platform-admin to
+ * suspend an owner, rejects suspending the last effective owner, and writes
+ * the `member.suspended` audit row.
+ */
+export async function suspendMember(
+  ctx: Pick<MutationCtx, "db">,
+  args: SuspendMemberArgs,
+): Promise<void> {
+  const target = await getMembershipById(ctx, args.membershipId);
+  if (!target || target.organizationId !== args.organizationId) {
+    throw new ConvexError("Membership not found in this organization");
+  }
+  if (target.userProfileId === args.actorProfileId) {
+    throw new ConvexError("You cannot suspend yourself");
+  }
+  if (target.status === "suspended") return;
+  if (target.role === "owner") {
+    if (!args.actorIsOwner && !args.actorIsPlatformAdmin) {
+      throw new ConvexError("Forbidden: insufficient-role");
+    }
+    const otherOwners = await countEffectiveMembersWithRole(
+      ctx,
+      args.organizationId,
+      "owner",
+      target._id,
+    );
+    if (otherOwners === 0) {
+      throw new ConvexError("Cannot suspend the last owner of an organization");
+    }
+  }
+  await ctx.db.patch("memberships", target._id, { status: "suspended" });
+  await writeAudit(ctx, {
+    organizationId: args.organizationId,
+    actorProfileId: args.actorProfileId,
+    action: "member.suspended",
+    targetType: "membership",
+    targetId: target._id,
+  });
+}
+
+/**
+ * Reactivate a suspended organization membership. Requires owner/platform-admin
+ * to unsuspend an owner-role membership, treats an already-active membership as
+ * a no-op, and writes the `member.unsuspended` audit row.
+ */
+export async function unsuspendMember(
+  ctx: Pick<MutationCtx, "db">,
+  args: UnsuspendMemberArgs,
+): Promise<void> {
+  const target = await getMembershipById(ctx, args.membershipId);
+  if (!target || target.organizationId !== args.organizationId) {
+    throw new ConvexError("Membership not found in this organization");
+  }
+  if (
+    target.role === "owner" &&
+    !args.actorIsOwner &&
+    !args.actorIsPlatformAdmin
+  ) {
+    throw new ConvexError("Forbidden: insufficient-role");
+  }
+  if (target.status === "active") return;
+  await ctx.db.patch("memberships", target._id, { status: "active" });
+  await writeAudit(ctx, {
+    organizationId: args.organizationId,
+    actorProfileId: args.actorProfileId,
+    action: "member.unsuspended",
+    targetType: "membership",
+    targetId: target._id,
+  });
+}

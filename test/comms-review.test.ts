@@ -320,7 +320,7 @@ describe("comms-review shared notifications kernel", () => {
 });
 
 describe("comms-review chat moderation fail-closed", () => {
-  test("bypass on inserts clean visible without provider; bypass off + no key fails hidden; legacy visible", async () => {
+  test("bypass on inserts clean visible without provider; bypass off + no key fails hidden; undefined hidden", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Review Moderation Lab");
     const harleyId = await profileIdBySubject(ctx.t, "1");
@@ -390,14 +390,14 @@ describe("comms-review chat moderation fail-closed", () => {
       });
     });
 
-    // Legacy rows without moderationStatus remain visible for backwards compat.
+    // Rows without moderationStatus fail closed under the strict gate.
     const legacyId = await ctx.t.run((c) =>
       c.db.insert("commsMessages", {
         organizationId,
         conversationId,
         threadId,
         senderKind: "system",
-        content: "legacy visible",
+        content: "legacy hidden",
         createdAt: Date.now(),
       }),
     );
@@ -406,7 +406,8 @@ describe("comms-review chat moderation fail-closed", () => {
       threadId,
     });
     expect(listedAfter.find((m) => m._id === legacyId)).toMatchObject({
-      content: "legacy visible",
+      content: "",
+      moderationStatus: null,
     });
     await flushScheduledFunctions(ctx.t);
   });

@@ -6146,7 +6146,7 @@ test("createBooking validation parity: lines, windows, occurrences, actors, lega
       c.db.patch("eventTypes", shop.fabTypeId, {
         status: "active",
         availability: "available",
-        moderationStatus: undefined,
+        moderationStatus: "clean",
         visibility: "public",
       }),
     );
@@ -6287,7 +6287,7 @@ test("createBooking validation parity: lines, windows, occurrences, actors, lega
       c.db.patch("eventTypes", shop.flatTypeId, {
         status: "active",
         availability: "available",
-        moderationStatus: undefined,
+        moderationStatus: "clean",
         visibility: "public",
       }),
     );
@@ -7302,7 +7302,7 @@ test("createBookingFromService validation parity: pricing/files/forms/occurrence
       c.db.patch("eventTypes", shop.flatTypeId, {
         status: "active",
         availability: "available",
-        moderationStatus: undefined,
+        moderationStatus: "clean",
         visibility: "public",
       }),
     );
@@ -8415,7 +8415,7 @@ test("queries/availability: listBookings privacy+moderation strip, getBookedTime
       kind: "event",
       status: input.bookingStatus ?? "pending",
       eventTypeId: input.eventTypeId ?? shop.flatTypeId,
-      moderationStatus: input.bookingModeration,
+      moderationStatus: input.bookingModeration ?? "clean",
       totalCents: 0,
     });
     const lineId = await insertLineRow(ctx, {
@@ -8430,6 +8430,7 @@ test("queries/availability: listBookings privacy+moderation strip, getBookedTime
     return { bookingId, lineId };
   };
   const visibleLine = await addBookingLine({
+    bookingModeration: "clean",
     lineStart: start + 1 * HOUR,
     resourceId: resA,
   });
@@ -9905,6 +9906,19 @@ test("outbox: cancellation twins/reactivation/stale skip, terminal reminders, de
         a.action === "domainEvent.deadLettered" && a.targetId === deadEvent,
     ),
   ).toBe(true);
+  const sensitiveEvent = await ctx.t.run((c) =>
+    c.db.insert("domainEvents", {
+      organizationId: shop.organizationId,
+      aggregateType: "booking",
+      aggregateId: deadTargetBooking,
+      eventType: "booking.statusChanged",
+      payload: JSON.stringify({ marker: "payload-must-not-leak" }),
+      snapshot: JSON.stringify({ marker: "snapshot-must-not-leak" }),
+      consumedAt: 1,
+      attempts: 0,
+      nextAttemptAt: 0,
+    }),
+  );
   await expect(
     ctx.tHarley.query(api.bookings.outbox.listDomainEvents, {
       organizationId: shop.organizationId,
@@ -9915,6 +9929,56 @@ test("outbox: cancellation twins/reactivation/stale skip, terminal reminders, de
     { organizationId: shop.organizationId },
   );
   expect(staffEvents.some((e) => e._id === deadEvent)).toBe(true);
+  const platformAdminEvents = await shop.platformAdmin.t.query(
+    api.bookings.outbox.listDomainEvents,
+    { organizationId: shop.organizationId },
+  );
+  expect(platformAdminEvents.some((e) => e._id === deadEvent)).toBe(true);
+  const eventDtoKeys = [
+    "_id",
+    "_creationTime",
+    "organizationId",
+    "aggregateType",
+    "aggregateId",
+    "eventType",
+    "sequence",
+    "lane",
+    "attempts",
+    "consumedAt",
+    "nextAttemptAt",
+    "lastError",
+    "deadLetteredAt",
+  ].sort();
+  for (const events of [staffEvents, platformAdminEvents]) {
+    expect(events.length).toBeGreaterThan(0);
+    expect(events.length).toBeLessThanOrEqual(100);
+    for (const event of events) {
+      expect(Object.keys(event).sort()).toEqual(eventDtoKeys);
+      expect(event).not.toHaveProperty("payload");
+      expect(event).not.toHaveProperty("snapshot");
+      expect(event.organizationId).toBe(shop.organizationId);
+    }
+    const sensitive = events.find((e) => e._id === sensitiveEvent);
+    if (!sensitive) throw new Error("Missing sensitive marker event");
+    expect(sensitive).toMatchObject({
+      _id: sensitiveEvent,
+      organizationId: shop.organizationId,
+      aggregateType: "booking",
+      aggregateId: deadTargetBooking,
+      eventType: "booking.statusChanged",
+      sequence: null,
+      lane: null,
+      attempts: 0,
+      consumedAt: 1,
+      nextAttemptAt: 0,
+      lastError: null,
+      deadLetteredAt: null,
+    });
+    expect(typeof sensitive._creationTime).toBe("number");
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain("payload-must-not-leak");
+    expect(serialized).not.toContain("snapshot-must-not-leak");
+  }
   await expect(
     ctx.tHarley.mutation(api.bookings.outbox.requeueDeadLetterEvent, {
       eventId: deadEvent,

@@ -47,7 +47,7 @@ async function setupOrg(ctx: Ctx, name = "Notify Gap Lab") {
 }
 
 describe("Phase 7.2 notify resend + template gaps", () => {
-  test("resend success/inApp providers and invalid-address retry/backoff/dead-letter", async () => {
+  test("resend success/inApp providers and permanent invalid-address dead-letter", async () => {
     const ctx = await setupUsers();
     const organizationId = await setupOrg(ctx);
 
@@ -139,8 +139,9 @@ describe("Phase 7.2 notify resend + template gaps", () => {
       providerMessageId: null,
     });
 
-    // Invalid recipient address fails inside Resend test mode and follows the
-    // full retry/backoff/dead-letter schedule.
+    // Invalid recipient address fails inside Resend test mode. The adapter
+    // classifies that error as permanent, so the queue dead-letters immediately
+    // instead of retrying five times, and persists bounded error details.
     const badProfileId = await ctx.t.run(async (c) => {
       const profileId = await c.db.insert("userProfile", {
         userId: "bad-email-user",
@@ -186,89 +187,28 @@ describe("Phase 7.2 notify resend + template gaps", () => {
     expect(attempt1).toMatchObject({
       processed: 1,
       sent: 0,
-      retried: 1,
-      deadLettered: 0,
-    });
-    let row = await ctx.t.run((c) =>
-      c.db.get("notifications", badQueued.notificationId),
-    );
-    expect(row).toMatchObject({
-      status: "pending",
-      attempts: 1,
-      nextAttemptAt: baseNow + 30_000,
-    });
-    expect(row?.lastError).toMatch(/valid resend test address/);
-
-    const attempt2 = await ctx.t.mutation(
-      internal.notify.queue.deliverDueNotifications,
-      { now: baseNow + 30_000 },
-    );
-    expect(attempt2).toMatchObject({ processed: 1, sent: 0, retried: 1 });
-    row = await ctx.t.run((c) =>
-      c.db.get("notifications", badQueued.notificationId),
-    );
-    expect(row).toMatchObject({
-      attempts: 2,
-      nextAttemptAt: baseNow + 30_000 + 60_000,
-    });
-
-    const attempt3 = await ctx.t.mutation(
-      internal.notify.queue.deliverDueNotifications,
-      { now: baseNow + 90_000 },
-    );
-    expect(attempt3).toMatchObject({ processed: 1, sent: 0, retried: 1 });
-    row = await ctx.t.run((c) =>
-      c.db.get("notifications", badQueued.notificationId),
-    );
-    expect(row).toMatchObject({
-      attempts: 3,
-      nextAttemptAt: baseNow + 90_000 + 120_000,
-    });
-
-    const attempt4 = await ctx.t.mutation(
-      internal.notify.queue.deliverDueNotifications,
-      { now: baseNow + 210_000 },
-    );
-    expect(attempt4).toMatchObject({ processed: 1, sent: 0, retried: 1 });
-    row = await ctx.t.run((c) =>
-      c.db.get("notifications", badQueued.notificationId),
-    );
-    expect(row).toMatchObject({
-      attempts: 4,
-      nextAttemptAt: baseNow + 210_000 + 240_000,
-    });
-
-    const attempt5 = await ctx.t.mutation(
-      internal.notify.queue.deliverDueNotifications,
-      { now: baseNow + 450_000 },
-    );
-    expect(attempt5).toMatchObject({
-      processed: 1,
-      sent: 0,
       retried: 0,
       deadLettered: 1,
     });
-    row = await ctx.t.run((c) =>
+    const row = await ctx.t.run((c) =>
       c.db.get("notifications", badQueued.notificationId),
     );
     expect(row).toMatchObject({
       status: "deadLetter",
-      attempts: 5,
+      attempts: 1,
     });
-    expect(row?.lastError).toMatch(/dead-lettered after 5 attempts/);
+    expect(row?.lastError).toMatch(/dead-lettered after 1 attempts/);
+    expect(row?.lastError).toMatch(/valid resend test address/);
+    expect(row?.lastError?.length).toBeLessThanOrEqual(500);
     const badDeliveries = await ctx.tMaker.query(
       api.notify.queue.listNotificationDeliveries,
       { organizationId, notificationId: badQueued.notificationId },
     );
     expect(badDeliveries.map((d) => [d.attempt, d.status, d.provider])).toEqual(
-      [
-        [1, "failed", "resend"],
-        [2, "failed", "resend"],
-        [3, "failed", "resend"],
-        [4, "failed", "resend"],
-        [5, "failed", "resend"],
-      ],
+      [[1, "failed", "resend"]],
     );
+    expect(badDeliveries[0]?.error).toMatch(/valid resend test address/);
+    expect(badDeliveries[0]?.error?.length).toBeLessThanOrEqual(500);
     const deadList = await ctx.tMaker.query(
       api.notify.queue.listNotifications,
       { organizationId, status: "deadLetter" },

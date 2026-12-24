@@ -52,8 +52,9 @@ The generic-first backend rebuild and legacy cutover are complete on `rebuild/ba
 
 - **Phase 0–6**: shared pure kernel + presets, generic tenancy/identity/authz, events/registrations, catalog/stock ledger/price books, files gateway, bookings/payments/outbox, comms/notify, publishing/discovery, reporting/exports, webhooks.
 - **Phase 7**: frontend migrated to the rebuilt API; legacy Convex modules and legacy tables removed; dev legacy data migrated and reconciled exactly (8 projects / 3,897,000 cents; second run idempotent); temporary backfill/reconciliation tooling deleted; pre-existing legacy dangling references reported for manual follow-up. No migration code remains.
+- **Backend hardening (`backend-review`, 2026-12-25)**: per-context service barrels with AST-enforced table ownership/import/collect guards, two-lane ordered outbox, daily reconciliation + provider-status reconciliation, unified moderation target registry with durable tasks and a strict clean-only visibility gate, ref-counted file claims, typed config/provider/egress adapters, and a generated auth-matrix contract (156 endpoints across 37 modules, 6 publicQuery).
 
-See [`docs/rebuild-progress.md`](docs/rebuild-progress.md) for the phase log and [`convex/README.md`](convex/README.md) for the current backend guide. The pre-rebuild backend map is archived at [`docs/archive/legacy-backend.md`](docs/archive/legacy-backend.md).
+See [`docs/rebuild-progress.md`](docs/rebuild-progress.md) for the phase log, [`docs/contexts.md`](docs/contexts.md) for the canonical context ownership/import map, and [`convex/README.md`](convex/README.md) for the current backend guide. The pre-rebuild backend map is archived at [`docs/archive/legacy-backend.md`](docs/archive/legacy-backend.md).
 
 ---
 
@@ -77,9 +78,9 @@ graph TD
     end
 
     subgraph Convex["convex/ — Convex deployment"]
-        Fns["Queries · mutations · actions<br/>authz wrappers + org isolation"]
+        Fns["Queries · mutations · actions<br/>thin authz wrappers → context service barrels"]
         Components["Components<br/>betterAuth · rateLimiter · resend"]
-        Workers["Crons · scheduler<br/>outbox · notifications · reminders · webhooks · moderation · purge"]
+        Workers["Crons · scheduler<br/>outbox state/effect lanes · notifications · reminders · webhooks · moderation · reconciliation · purge"]
         DB[("Convex database<br/>rebuilt tables")]
         Storage[("Convex storage")]
     end
@@ -119,24 +120,27 @@ src/
   hooks/                  # Frontend hooks (debounce, mobile, PostHog identify)
   lib/                    # Client auth/upload/calendar helpers; shared rules come from shared/
 convex/
-  identity/               # Organizations, memberships/invitations, profiles, Better Auth trigger sync, bans
-  events/                 # Event types, series/occurrences, registrations, feedback, workshop schedule view
-  catalog/                # Resources, materials + stock ledger, price books/quotes
-  bookings/               # Bookings, lines, payments, payment intents, lifecycle, outbox, queries, availability
-  comms/                  # Chat conversations/threads/messages/reads + authenticated presence
-  notify/                 # Templates, settings, queue + Resend delivery, reminders, announcements, preferences
-  filesGateway/           # Upload tracking, moderation policy, claims/resolution, upload URLs/status
-  publishing/             # Public discovery DTOs + iCal feed
-  reporting/              # Staff analytics summary + CSV exports
-  webhooks/               # Org webhook endpoints + signed leased delivery worker
-  content/                # Server-side text moderation preflight + queued catalog/booking moderation
-  calendar/               # Booking calendar read model
-  lib/                    # authz wrappers, audit helper, profile helpers
+  identity/               # Organizations, memberships/invitations, profiles, Better Auth trigger sync, bans (+ service/)
+  events/                 # Event types, series/occurrences, registrations, feedback, workshop schedule view (+ service/)
+  catalog/                # Resources, materials + stock ledger, price books/quotes (+ service/)
+  bookings/               # Bookings, lines, payments, payment intents, lifecycle, queries, availability (+ service/)
+  outbox/                 # domainEvents emitter, state/effect lanes, ordered worker, requeue, failure projection
+  reconciliation.ts       # Daily ledger/cache/claim repair + cursor continuation (reconciliation/service.ts)
+  comms/                  # Chat conversations/threads/messages/reads + authenticated presence (+ service/)
+  notify/                 # Templates, settings, queue + Resend delivery/status reconciliation, reminders, announcements, preferences (+ service/)
+  filesGateway/           # Upload tracking, moderation policy, ref-counted fileClaims, upload URLs/status (+ service/)
+  publishing/             # Public discovery DTOs + iCal feed (service/ read model)
+  reporting/              # Staff analytics summary + CSV exports (service/ read model)
+  admin/                  # Bounded staff inbox read model + dev-only dummy seeder
+  webhooks/               # Org webhook endpoints + signed leased delivery worker (+ service/)
+  content/                # Text moderation preflight, unified target registry, durable moderationTasks queue (+ service/)
+  calendar/               # Booking calendar read model (service/)
+  lib/                    # authz/policy wrappers, typed config, audit, displayRole, moderationState, providers/ (OpenAI/Resend/egress)
   betterAuth/             # Better Auth Convex component (generated files included)
   schema.ts               # Rebuilt schema and indexes
   auth.ts / auth.config.ts
-  http.ts                 # Better Auth HTTP routes
-  crons.ts                # Files purge, outbox, notifications, reminders, webhooks, moderation + retention
+  http.ts                 # Better Auth HTTP routes + Resend delivery-event webhook
+  crons.ts                # Purges (files/moderation/presence), outbox, notifications, reminders, webhooks, moderation tasks, reconciliation
   constants.ts            # Compatibility enums/labels/MIME allowlists
   convex.config.ts        # betterAuth + rateLimiter + resend components
 shared/                   # Pure TS kernel + shared/presets/fablab/ + shared/verified/
@@ -185,34 +189,39 @@ bun run dev:convex   # convex dev --start 'vite dev' → http://localhost:3000
 
 ## Scripts
 
-| Command                             | Description                                                  |
-| ----------------------------------- | ------------------------------------------------------------ |
-| `bun run dev`                       | Start Vite frontend dev server                               |
-| `bun run dev:convex`                | Start Convex dev with Vite (`convex dev --start 'vite dev'`) |
-| `bun run convex`                    | Push Convex schema/functions once (`convex dev --once`)      |
-| `bun run build`                     | Build TanStack Start app for Cloudflare Workers              |
-| `bun run build:preview`             | Build preview mode (`vite build --mode preview`)             |
-| `bun run preview` / `preview:cf`    | Preview build locally                                        |
-| `bun run deploy` / `deploy:preview` | Deploy to Cloudflare Workers (production / preview version)  |
-| `bun run start`                     | Run built server (`node .output/server/index.mjs`)           |
-| `bun run test` / `test:once`        | Vitest watch / single run                                    |
-| `bun run test:coverage`             | Tests with coverage report                                   |
-| `bun run check`                     | Biome check + ESLint                                         |
-| `bun run check:fix` / `format`      | Format/fix with Biome (`format:check` for CI)                |
-| `bun run verify:kernel`             | Shared kernel tests + fast-check properties                  |
-| `bun run verify:z3`                 | Z3 specification proofs (T1–T5)                              |
-| `bun run verify:lemma`              | LemmaScript → Dafny proof (`lsc check --backend=dafny`)      |
-| `bun run verify:quint`              | Quint/TLC protocol model checking                            |
-| `bun run ci:checks`                 | `check` + `test:once`                                        |
-| `bun run ci`                        | `ci:checks` + `build`                                        |
+| Command                               | Description                                                                   |
+| ------------------------------------- | ----------------------------------------------------------------------------- |
+| `bun run dev`                         | Start Vite frontend dev server                                                |
+| `bun run dev:convex`                  | Start Convex dev with Vite (`convex dev --start 'vite dev'`)                  |
+| `bun run convex`                      | Push Convex schema/functions once (`convex dev --once`)                       |
+| `bun run build`                       | Build TanStack Start app for Cloudflare Workers                               |
+| `bun run build:preview`               | Build preview mode (`vite build --mode preview`)                              |
+| `bun run preview` / `preview:cf`      | Preview build locally                                                         |
+| `bun run deploy` / `deploy:preview`   | Deploy to Cloudflare Workers (production / preview version)                   |
+| `bun run start`                       | Run built server (`node .output/server/index.mjs`)                            |
+| `bun run test` / `test:once`          | Vitest watch / single run                                                     |
+| `bun run test:coverage`               | Tests with coverage report                                                    |
+| `bun run check`                       | Biome check + ESLint                                                          |
+| `bun run check:fix` / `format`        | Format/fix with Biome (`format:check` for CI)                                 |
+| `bun run verify:kernel`               | Shared kernel tests + fast-check properties                                   |
+| `bun run verify:z3`                   | Z3 specification proofs (T1–T5)                                               |
+| `bun run verify:lemma`                | LemmaScript → Dafny proof (`lsc check --backend=dafny`)                       |
+| `bun run verify:quint`                | Quint/TLC protocol model checking                                             |
+| `bun run verify:auth-matrix`          | Check generated auth-matrix contract/test freshness                           |
+| `bun run generate:auth-matrix`        | Regenerate `test/generatedAuthMatrix.test.ts`                                 |
+| `bun run verify:conformance`          | Proof/spec/endpoint/doc conformance audit                                     |
+| `bun run verify:conformance:selftest` | Conformance-tool axiom self-test (52/52)                                      |
+| `bun run ci:checks`                   | `typecheck` + `verify:auth-matrix` + `check` + `test:once` + `verify:hygiene` |
+| `bun run ci`                          | `ci:checks` + `build`                                                         |
 
 ---
 
 ## Verification & Quality
 
 - **Canonical rules**: [`docs/rules.md`](docs/rules.md) — generic-first architecture, kernel purity, Convex/schema/security rules, testing/formal verification, reviews, commits.
+- **Context boundaries**: [`docs/contexts.md`](docs/contexts.md) — canonical table ownership map, service-barrel import rule, collect discipline, and static guardrails enforced by `test/contextBoundaries.test.ts`.
 - **Formal verification**: [`docs/formal-verification.md`](docs/formal-verification.md) — layered approach: pure kernel proofs (Z3, LemmaScript→Dafny in `shared/verified/`), stateful protocols (Quint specs in `spec/phase1-protocol.qnt` … `phase7-protocol.qnt`), and `convex-test` integration tests in `test/`.
-- **CI**: `.github/workflows/ci.yml` runs `bun run ci:checks`; `.github/workflows/verify.yml` runs kernel checks, Z3 proofs, Dafny/LemmaScript proofs, and Quint TLC verification on pushes and pull requests.
+- **CI**: `.github/workflows/ci.yml` runs `bun run ci:checks` (`typecheck`, `verify:auth-matrix`, `check`, `test:once`, `verify:hygiene`); `.github/workflows/verify.yml` runs `typecheck`, `check`, `verify:hygiene`, `verify:kernel`, `verify:z3`, Dafny/LemmaScript (`verify:lemma`), `verify:quint`, `verify:conformance`, `verify:conformance:selftest`, `test:once`, and `build` on pushes and pull requests.
 
 ---
 
@@ -220,8 +229,8 @@ bun run dev:convex   # convex dev --start 'vite dev' → http://localhost:3000
 
 Four GitHub Actions workflows manage delivery:
 
-- **CI** — runs `bun run ci:checks` for pull requests and `main`.
-- **Verify Kernel** — runs `verify:kernel`, `verify:z3`, installs Dafny for `verify:lemma`, and runs `verify:quint`.
+- **CI** — runs `bun run ci:checks` (`typecheck`, `verify:auth-matrix`, `check`, `test:once`, `verify:hygiene`) for pushes and pull requests.
+- **Verify Kernel** — runs `typecheck`, `check`, `verify:hygiene`, `verify:kernel`, `verify:z3`, installs Dafny for `verify:lemma`, and runs `verify:quint`, `verify:conformance`, `verify:conformance:selftest`, `test:once`, and `build`.
 - **Preview Deploy** — for same-repo pull requests: creates a Convex preview deployment (`CONVEX_PREVIEW_DEPLOY_KEY`), builds with `bun run build:preview`, sets preview `CURRENT_SITE_URL`/`VITE_ENV`, uploads a Cloudflare preview Worker version via `bun run deploy:preview --preview-alias pr-<number>`, and comments the preview URL on the PR.
 - **Production Deploy** — on pushes to `main`: deploys the self-hosted Convex production backend (`CONVEX_SELF_HOSTED_ADMIN_KEY`, `CONVEX_SELF_HOSTED_URL`), builds with `bun run build`, then deploys the Cloudflare Worker via `bun run deploy`.
 
@@ -238,6 +247,8 @@ Configure the same `BETTER_AUTH_SECRET` across production and preview/staging Co
 ## Documentation
 
 - [`convex/README.md`](convex/README.md) — current backend architecture, modules/endpoints, schema tables, invariants, testing.
+- [`docs/contexts.md`](docs/contexts.md) — canonical bounded-context ownership map, service-barrel import rules, and static guardrails.
+- [`docs/testing.md`](docs/testing.md) — subsystem → module → regression-suite matrix and test conventions.
 - [`docs/system-diagram.md`](docs/system-diagram.md) — current system diagrams, data model, lifecycle/invariants, and completed rebuild plan.
 - [`docs/formal-verification.md`](docs/formal-verification.md) — formal verification methodology and implementation status.
 - [`docs/rules.md`](docs/rules.md) — canonical engineering rules.

@@ -15,28 +15,25 @@
 //   corresponding explicit server flag above is set.
 // Pending, failed and flagged files are never eligible regardless of environment.
 import type { Doc } from "../_generated/dataModel";
+import {
+  isUnmoderatedFilesAllowed,
+  isUnmoderatedTextAllowed,
+} from "../lib/config";
+import { isFileModerationVisible } from "../lib/moderationState";
 
 export function moderationBypassEnabled(): boolean {
-  return process.env.ALLOW_UNMODERATED_FILES === "true";
+  return isUnmoderatedFilesAllowed();
 }
 
 export function textModerationBypassEnabled(): boolean {
-  return process.env.ALLOW_UNMODERATED_TEXT === "true";
+  return isUnmoderatedTextAllowed();
 }
 
 export function isFileEligible(
   record: Pick<Doc<"fileRecords">, "status" | "moderationStatus">,
 ): boolean {
-  if (record.status === "flagged" || record.moderationStatus === "flagged") {
-    return false;
-  }
-  if (
-    record.moderationStatus === "pending" ||
-    record.moderationStatus === "failed"
-  ) {
-    return false;
-  }
-  if (record.moderationStatus === "clean") return true;
-  if (record.moderationStatus === "skipped") return moderationBypassEnabled();
-  return false;
+  if (record.status === "flagged") return false;
+  return isFileModerationVisible(record.moderationStatus, {
+    allowSkipped: moderationBypassEnabled(),
+  });
 }
