@@ -20,10 +20,13 @@ import {
   Users,
   Wallet,
 } from "lucide-react";
-import { toast } from "sonner";
+import { useState } from "react";
 import { initialsOf } from "@/components/admin/shared/format";
 import { SignInPanel } from "@/components/admin/shell/sign-in-panel";
-import { ThemeToggle } from "@/components/theme-toggle";
+import {
+  signOutAndReload,
+  UserSettingsDialog,
+} from "@/components/admin/shell/user-settings-dialog";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import {
@@ -94,19 +97,6 @@ function navLabelForPath(pathname: string): string {
   return item?.label ?? "Admin";
 }
 
-async function handleSignOut() {
-  try {
-    const result = await authClient.signOut();
-    if (result.error) {
-      toast.error("Couldn't sign out. Please try again.");
-      return;
-    }
-    window.location.reload();
-  } catch {
-    toast.error("Couldn't sign out. Please try again.");
-  }
-}
-
 function AccessDeniedPanel() {
   return (
     <div className="flex min-h-svh items-center justify-center bg-background p-4">
@@ -127,7 +117,7 @@ function AccessDeniedPanel() {
           <Button
             type="button"
             onClick={() => {
-              void handleSignOut();
+              void signOutAndReload();
             }}
           >
             <LogOut /> Sign out
@@ -153,7 +143,7 @@ function SuspendedPanel() {
           <Button
             type="button"
             onClick={() => {
-              void handleSignOut();
+              void signOutAndReload();
             }}
           >
             <LogOut /> Sign out
@@ -216,6 +206,7 @@ function AdminNav({
 }
 
 function AdminLayout() {
+  const [userSettingsOpen, setUserSettingsOpen] = useState(false);
   const currentPathname = useRouterState({
     select: (state) => state.location.pathname,
   });
@@ -354,10 +345,14 @@ function AdminLayout() {
           </SidebarGroup>
         </SidebarContent>
         <SidebarFooter className="px-3 pb-3">
-          <div className="flex justify-end group-data-[collapsible=icon]:justify-center">
-            <ThemeToggle />
-          </div>
-          <div className="flex items-center gap-2.5 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
+          <button
+            type="button"
+            aria-haspopup="dialog"
+            aria-label="User settings"
+            title="User settings"
+            onClick={() => setUserSettingsOpen(true)}
+            className="flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-2xl px-2 py-1.5 text-left transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none sm:min-h-9 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0"
+          >
             <Avatar size="sm">
               {profile.profilePicUrl ? (
                 <AvatarImage src={profile.profilePicUrl} alt={profile.name} />
@@ -374,20 +369,11 @@ function AdminLayout() {
                 {roleCaption}
               </span>
             </div>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              aria-label="Sign out"
-              title="Sign out"
-              className="group-data-[collapsible=icon]:hidden"
-              onClick={() => {
-                void handleSignOut();
-              }}
-            >
-              <LogOut />
-            </Button>
-          </div>
+            <Settings
+              aria-hidden="true"
+              className="size-4 shrink-0 text-sidebar-foreground/70 group-data-[collapsible=icon]:hidden"
+            />
+          </button>
         </SidebarFooter>
         <SidebarRail />
       </Sidebar>
@@ -405,14 +391,26 @@ function AdminLayout() {
               {navLabelForPath(currentPathname)}
             </span>
             <div className="ml-auto flex items-center gap-1">
-              <ThemeToggle />
-            </div>
-            <div>
-              <Avatar size="sm">
-                <AvatarFallback className="bg-primary text-xs font-semibold text-primary-foreground">
-                  {initialsOf(profile.name)}
-                </AvatarFallback>
-              </Avatar>
+              <button
+                type="button"
+                aria-haspopup="dialog"
+                aria-label="User settings"
+                title="User settings"
+                onClick={() => setUserSettingsOpen(true)}
+                className="flex size-11 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              >
+                <Avatar size="sm">
+                  {profile.profilePicUrl ? (
+                    <AvatarImage
+                      src={profile.profilePicUrl}
+                      alt={profile.name}
+                    />
+                  ) : null}
+                  <AvatarFallback className="bg-primary text-xs font-semibold text-primary-foreground">
+                    {initialsOf(profile.name)}
+                  </AvatarFallback>
+                </Avatar>
+              </button>
             </div>
           </header>
         ) : null}
@@ -426,6 +424,11 @@ function AdminLayout() {
           <Outlet />
         </div>
       </SidebarInset>
+      <UserSettingsDialog
+        open={userSettingsOpen}
+        onOpenChange={setUserSettingsOpen}
+        profile={profile}
+      />
     </SidebarProvider>
   );
 }

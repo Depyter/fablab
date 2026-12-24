@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { initialsOf } from "@/components/admin/shared/format";
-import { ThemeToggle } from "@/components/theme-toggle";
+import { UserSettingsDialog } from "@/components/admin/shell/user-settings-dialog";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -123,6 +123,7 @@ export function ChatSidebar() {
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(new Set());
   const [newThreadConversation, setNewThreadConversation] =
     useState<ConversationDto | null>(null);
+  const [userSettingsOpen, setUserSettingsOpen] = useState(false);
 
   const items = conversations ?? [];
   const unreadConversationCount = items.filter(
@@ -179,15 +180,23 @@ export function ChatSidebar() {
         <span className="min-w-0 flex-1 truncate text-sm text-muted-foreground">
           Chat
         </span>
-        <ThemeToggle />
-        <Avatar size="sm">
-          {profile?.profilePicUrl ? (
-            <AvatarImage src={profile.profilePicUrl} alt={profile.name} />
-          ) : null}
-          <AvatarFallback className="bg-primary text-xs font-semibold text-primary-foreground">
-            {initialsOf(profile?.name)}
-          </AvatarFallback>
-        </Avatar>
+        <button
+          type="button"
+          aria-haspopup="dialog"
+          aria-label="User settings"
+          title="User settings"
+          onClick={() => setUserSettingsOpen(true)}
+          className="flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          <Avatar size="sm">
+            {profile?.profilePicUrl ? (
+              <AvatarImage src={profile.profilePicUrl} alt={profile.name} />
+            ) : null}
+            <AvatarFallback className="bg-primary text-xs font-semibold text-primary-foreground">
+              {initialsOf(profile?.name)}
+            </AvatarFallback>
+          </Avatar>
+        </button>
       </div>
       <h2 className="sr-only">Conversations</h2>
       <div className="grid gap-2.5 border-b border-border p-3">
@@ -391,6 +400,11 @@ export function ChatSidebar() {
         )}
       </div>
 
+      <UserSettingsDialog
+        open={userSettingsOpen}
+        onOpenChange={setUserSettingsOpen}
+        profile={profile}
+      />
       <NewThreadDialog
         open={newThreadConversation !== null}
         onOpenChange={(open) => {
