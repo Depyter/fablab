@@ -70,12 +70,14 @@ async function createAuthUser(
     emailVerified: data.emailVerified,
     role: data.role,
   });
+  const privileges = data.privileges ?? [];
   const profileId = await ctx.t.run((c) =>
     c.db.insert("userProfile", {
       userId: authId,
       name: data.name,
       email: data.email,
-      privileges: data.privileges ?? [],
+      privileges,
+      platformAdmin: privileges.includes("platform.admin"),
       accountStatus: "active",
     }),
   );
@@ -95,15 +97,17 @@ async function createProfileOnly(
     privileges?: Array<"platform.admin" | "org.create">;
   },
 ): Promise<Id<"userProfile">> {
-  return await t.run((c) =>
-    c.db.insert("userProfile", {
+  return await t.run((c) => {
+    const privileges = data.privileges ?? [];
+    return c.db.insert("userProfile", {
       userId: data.userId,
       name: data.name,
       email: data.email,
-      privileges: data.privileges ?? [],
+      privileges,
+      platformAdmin: privileges.includes("platform.admin"),
       accountStatus: "active",
-    }),
-  );
+    });
+  });
 }
 
 async function createOrg(ctx: Ctx, name: string): Promise<Id<"organizations">> {
@@ -163,6 +167,18 @@ async function auditEventsFor(
 }
 
 describe("identity + auth review regressions (P1/P2)", () => {
+  test("last-admin guard queries by_platformAdmin bounded index instead of scanning userProfile", () => {
+    const source = readFileSync(
+      path.resolve("convex/identity/service/profiles.ts"),
+      "utf8",
+    );
+    expect(source).toContain('withIndex("by_platformAdmin"');
+    expect(source).toContain('.eq("platformAdmin", true)');
+    expect(source).toContain(".take(MAX_PLATFORM_ADMIN_ROWS + 1)");
+    expect(source).toContain("assertBoundedRows(");
+    expect(source).not.toMatch(/query\("userProfile"\)\s*\.collect\(\)/);
+  });
+
   test("Better Auth admin plugin and first-user hook are not registered; BA role never grants app privileges", async () => {
     const source = readFileSync(path.resolve("convex/auth.ts"), "utf8");
     expect(source).not.toMatch(/["']better-auth\/plugins["']/);
@@ -507,6 +523,7 @@ describe("identity + auth review regressions (P1/P2)", () => {
         name: "Tombstone Dup",
         email: "DUPE@example.com",
         privileges: [],
+        platformAdmin: false,
         accountStatus: "suspended",
         banReason: "Account deleted",
         accountDeletedAt: Date.now(),
@@ -536,6 +553,7 @@ describe("identity + auth review regressions (P1/P2)", () => {
         name: "Tombstone Dup 2",
         email: "dupe2@example.com",
         privileges: [],
+        platformAdmin: false,
         accountStatus: "suspended",
         banReason: "Account deleted",
         accountDeletedAt: Date.now(),

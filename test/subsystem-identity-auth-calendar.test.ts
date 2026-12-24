@@ -69,12 +69,14 @@ async function createProfileOnly(
     accountDeletedAt?: number;
   },
 ): Promise<Id<"userProfile">> {
-  return await t.run((ctx) =>
-    ctx.db.insert("userProfile", {
+  return await t.run((ctx) => {
+    const privileges = data.privileges ?? [];
+    return ctx.db.insert("userProfile", {
       userId: data.userId,
       name: data.name,
       email: data.email,
-      privileges: data.privileges ?? [],
+      privileges,
+      platformAdmin: privileges.includes("platform.admin"),
       accountStatus: data.accountStatus ?? "active",
       ...(data.banReason !== undefined ? { banReason: data.banReason } : {}),
       ...(data.banExpiresAt !== undefined
@@ -83,8 +85,8 @@ async function createProfileOnly(
       ...(data.accountDeletedAt !== undefined
         ? { accountDeletedAt: data.accountDeletedAt }
         : {}),
-    }),
-  );
+    });
+  });
 }
 
 async function createAuthUser(

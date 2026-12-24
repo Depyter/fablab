@@ -653,6 +653,7 @@ async function ensureProfile(
     email,
     name,
     privileges: [],
+    platformAdmin: false,
     accountStatus: "active",
   });
 }

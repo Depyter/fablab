@@ -30,6 +30,7 @@ import {
 } from "../../bookings/service";
 import { getMaterialById, getResourceById } from "../../catalog/service";
 import { writeAudit } from "../../lib/audit";
+import { assertBoundedRows } from "../../lib/boundedRows";
 import { isModerationVisible } from "../../lib/moderationState";
 import {
   cancelNotificationsForAggregate,
@@ -40,6 +41,7 @@ import { loadEventType } from "./eventTypes";
 import {
   countSeatHolding,
   MAX_LIST_SCAN,
+  MAX_OCCURRENCE_REGISTRATION_SCAN,
   recountAndPromote,
 } from "./registrations";
 
@@ -50,6 +52,16 @@ const MAX_DATE_MS = 8_640_000_000_000_000;
 const MAX_CAPACITY_SCAN = 1000;
 /** Bounded look-ahead scan cap for `listUpcomingOccurrences` (500+1). */
 const MAX_UPCOMING_OCCURRENCE_SCAN = 500;
+/**
+ * Fail-closed cap for `eventTypeResources`/`eventTypeMaterials` join rows read
+ * during occurrence creation/series expansion (matches MAX_EVENT_TYPE_LINK_SCAN).
+ */
+const MAX_EVENT_TYPE_JOIN_SCAN = 1000;
+/**
+ * Fail-closed cap for existing occurrences read during series materialization
+ * dedupe (matches the recurrence expansion horizon / MAX_OCCURRENCE_SCAN).
+ */
+const MAX_SERIES_OCCURRENCE_SCAN = 2000;
 
 /** Hard cap for bounded occurrence document scans. */
 export const MAX_OCCURRENCE_SCAN = 2000;
@@ -148,10 +160,14 @@ async function joinedResourceIds(
   ctx: Pick<MutationCtx, "db">,
   eventTypeId: Id<"eventTypes">,
 ): Promise<Array<Id<"catalogResources">>> {
-  const joins = await ctx.db
-    .query("eventTypeResources")
-    .withIndex("by_type", (q) => q.eq("eventTypeId", eventTypeId))
-    .collect();
+  const joins = assertBoundedRows(
+    await ctx.db
+      .query("eventTypeResources")
+      .withIndex("by_type", (q) => q.eq("eventTypeId", eventTypeId))
+      .take(MAX_EVENT_TYPE_JOIN_SCAN + 1),
+    MAX_EVENT_TYPE_JOIN_SCAN,
+    "Event type resource links",
+  );
   return joins.map((j) => j.resourceId);
 }
 
@@ -159,10 +175,14 @@ async function joinedMaterialIds(
   ctx: Pick<MutationCtx, "db">,
   eventTypeId: Id<"eventTypes">,
 ): Promise<Array<Id<"catalogMaterials">>> {
-  const joins = await ctx.db
-    .query("eventTypeMaterials")
-    .withIndex("by_type", (q) => q.eq("eventTypeId", eventTypeId))
-    .collect();
+  const joins = assertBoundedRows(
+    await ctx.db
+      .query("eventTypeMaterials")
+      .withIndex("by_type", (q) => q.eq("eventTypeId", eventTypeId))
+      .take(MAX_EVENT_TYPE_JOIN_SCAN + 1),
+    MAX_EVENT_TYPE_JOIN_SCAN,
+    "Event type material links",
+  );
   return joins.map((j) => j.materialId);
 }
 
@@ -377,21 +397,35 @@ async function expandAndInsert(
             w.startTime < args.rangeEndExclusive),
       );
 
-  const resourceJoins = await ctx.db
-    .query("eventTypeResources")
-    .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
-    .collect();
-  const materialJoins = await ctx.db
-    .query("eventTypeMaterials")
-    .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
-    .collect();
+  const resourceJoins = assertBoundedRows(
+    await ctx.db
+      .query("eventTypeResources")
+      .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
+      .take(MAX_EVENT_TYPE_JOIN_SCAN + 1),
+    MAX_EVENT_TYPE_JOIN_SCAN,
+    "Event type resource links",
+  );
+  const materialJoins = assertBoundedRows(
+    await ctx.db
+      .query("eventTypeMaterials")
+      .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
+      .take(MAX_EVENT_TYPE_JOIN_SCAN + 1),
+    MAX_EVENT_TYPE_JOIN_SCAN,
+    "Event type material links",
+  );
   const resourceIds = resourceJoins.map((j) => j.resourceId);
   const materialIds = materialJoins.map((j) => j.materialId);
 
-  const existing = await ctx.db
-    .query("occurrences")
-    .withIndex("by_series_start", (q) => q.eq("eventSeriesId", args.series._id))
-    .collect();
+  const existing = assertBoundedRows(
+    await ctx.db
+      .query("occurrences")
+      .withIndex("by_series_start", (q) =>
+        q.eq("eventSeriesId", args.series._id),
+      )
+      .take(MAX_SERIES_OCCURRENCE_SCAN + 1),
+    MAX_SERIES_OCCURRENCE_SCAN,
+    "Existing occurrences for series materialization",
+  );
   const existingStarts = new Set<number>();
   for (const o of existing) {
     existingStarts.add(o.startsAt);
@@ -1693,12 +1727,16 @@ export async function cancelOccurrenceRecord(
   );
   const notifyProfileIds: Array<Id<"userProfile">> = [];
   const seenNotify = new Set<Id<"userProfile">>();
-  const regs = await ctx.db
-    .query("registrations")
-    .withIndex("by_occurrence_status", (q) =>
-      q.eq("occurrenceId", occurrence._id),
-    )
-    .collect();
+  const regs = assertBoundedRows(
+    await ctx.db
+      .query("registrations")
+      .withIndex("by_occurrence_status", (q) =>
+        q.eq("occurrenceId", occurrence._id),
+      )
+      .take(MAX_OCCURRENCE_REGISTRATION_SCAN + 1),
+    MAX_OCCURRENCE_REGISTRATION_SCAN,
+    "Registrations for occurrence cancellation",
+  );
   let attendedCount = 0;
   for (const r of regs) {
     if (r.status === "attended") {
@@ -1802,12 +1840,16 @@ export async function completeOccurrence(
   if (occurrence.status !== "scheduled") {
     throw new ConvexError("Only a scheduled occurrence can be completed");
   }
-  const regs = await ctx.db
-    .query("registrations")
-    .withIndex("by_occurrence_status", (q) =>
-      q.eq("occurrenceId", occurrence._id),
-    )
-    .collect();
+  const regs = assertBoundedRows(
+    await ctx.db
+      .query("registrations")
+      .withIndex("by_occurrence_status", (q) =>
+        q.eq("occurrenceId", occurrence._id),
+      )
+      .take(MAX_OCCURRENCE_REGISTRATION_SCAN + 1),
+    MAX_OCCURRENCE_REGISTRATION_SCAN,
+    "Registrations for occurrence completion",
+  );
   let stillSeated = 0;
   for (const r of regs) {
     if (r.status === "registered" || r.status === "confirmed") {

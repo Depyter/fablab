@@ -574,6 +574,13 @@ export default defineSchema({
     privileges: v.optional(
       v.array(v.union(v.literal("platform.admin"), v.literal("org.create"))),
     ),
+    // Derived denormalization of `privileges.includes("platform.admin")`,
+    // maintained on every production write to `privileges` so the last-admin
+    // guard can query the indexed `by_platformAdmin` index without scanning
+    // the whole table. Optional for legacy rows: missing/false never counts
+    // as an effective platform admin (fail-closed); auth sync paths heal the
+    // flag whenever an existing profile is re-synced.
+    platformAdmin: v.optional(v.boolean()),
     // Mirrored suspension state (source of truth: Better Auth ban fields,
     // synced via triggers; also set directly by platform-admin actions).
     accountStatus: v.optional(
@@ -585,6 +592,7 @@ export default defineSchema({
     accountDeletedAt: v.optional(v.number()),
   })
     .index("by_userId", ["userId"])
+    .index("by_platformAdmin", ["platformAdmin"])
     .searchIndex("search_email", {
       searchField: "email",
     }),

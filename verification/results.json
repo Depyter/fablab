@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-24T22:23:13.843Z",
+  "generatedAt": "2026-12-24T22:49:40.062Z",
   "tool": "verify-conformance",
   "kernel": {
     "files": 23,
@@ -17,7 +17,7 @@
     "spec/phase7-protocol.qnt": 25
   },
   "testOnce": {
-    "files": 108,
-    "tests": 1232
+    "files": 112,
+    "tests": 1261
   }
 }

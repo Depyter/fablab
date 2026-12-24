@@ -5,12 +5,18 @@
 import type { EmailEvent, EmailId } from "@convex-dev/resend";
 import type { MutationCtx } from "../../_generated/server";
 import { writeAudit } from "../../lib/audit";
+import { assertBoundedRows } from "../../lib/boundedRows";
 import {
   type NormalizedProviderEmailStatus,
   shouldAdvanceProviderStatus,
 } from "../../lib/providers/resend";
 
 const MAX_ERROR_LENGTH = 500;
+/**
+ * Fail-closed cap for delivery rows updated by one provider message event:
+ * status advancement and failure audits must cover every matching row.
+ */
+const MAX_PROVIDER_MESSAGE_DELIVERIES = 500;
 
 /** Provider statuses this webhook maps from Resend email event types. */
 type EmailEventProviderStatus = Extract<
@@ -119,12 +125,16 @@ export async function processEmailEvent(
   const deliveryError = deliveryErrorForEvent(args.event);
   const auditAction = toAuditAction(providerStatus);
 
-  const deliveries = await ctx.db
-    .query("notificationDeliveries")
-    .withIndex("by_provider_message", (q) =>
-      q.eq("providerMessageId", providerMessageId),
-    )
-    .collect();
+  const deliveries = assertBoundedRows(
+    await ctx.db
+      .query("notificationDeliveries")
+      .withIndex("by_provider_message", (q) =>
+        q.eq("providerMessageId", providerMessageId),
+      )
+      .take(MAX_PROVIDER_MESSAGE_DELIVERIES + 1),
+    MAX_PROVIDER_MESSAGE_DELIVERIES,
+    "Notification deliveries for provider message",
+  );
 
   let updated = 0;
   for (const row of deliveries) {

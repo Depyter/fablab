@@ -24,7 +24,7 @@ bun run check                    # Biome + ESLint
 bun run typecheck                # tsc --noEmit (strict + noUncheckedIndexedAccess)
 ```
 
-Latest snapshot (2026-12-25, `backend-review`): **108 test files / 1232 tests
+Latest snapshot (2026-12-25, `backend-review`): **112 test files / 1261 tests
 pass**; `verify:kernel` **23 files / 324 tests**; auth matrix generated contract
 **156 endpoints across 37 modules (6 `publicQuery`; 64 runtime representatives)**;
 conformance static audit **14 pass / 0 fail / 1 warn** (accepted
@@ -36,12 +36,12 @@ via `.github/workflows/verify.yml`).
 Coverage (2026-12-25, `bunx vitest run --coverage --coverage.reporter=text
 --coverage.include='convex/**/*.ts' --coverage.include='shared/**/*.ts'`
 with `--testTimeout=30000` because the static AST guard suites exceed Vitest's
-default 5s timeout under v8 instrumentation; the run passed 108 files / 1232
+default 5s timeout under v8 instrumentation; the run passed 112 files / 1261
 tests):
 
 | Scope                 | Statements | Branches | Functions |  Lines |
 | --------------------- | ---------: | -------: | --------: | -----: |
-| `convex/` + `shared/` |     94.17% |   89.44% |    98.23% | 95.38% |
+| `convex/` + `shared/` |     94.26% |   89.47% |    98.59% | 95.46% |
 | `convex/`             |     95.57% |   97.82% |      100% | 96.36% |
 | `shared/`             |     98.68% |   97.48% |    99.61% | 99.36% |
 
@@ -100,9 +100,9 @@ coverage snapshots were retired here to avoid claiming stale freshness).
   table ownership, handler no-db, service-barrel-only cross-context imports
   (pinned `http.ts → notify/resend` exemption + dev-only dummyData exemption),
   indexed queries, no dead indexes, strict moderation visibility helper,
-  pinned unbounded `.collect()` allowlist (56 call sites / 53 entries) and
-  sole unindexed full-table scan (`countEffectivePlatformAdmins`); 6
-  client-facing lists cap fail-closed at 1000 (`collectDiscipline`).
+  zero unindexed scans and zero unbounded `.collect()` chains; all service
+  reads use bounded `.take(limit + 1)` + `assertBoundedRows` fail-closed caps
+  (pinned by `collectDiscipline` and `boundedQueries*` suites).
 - **Providers/config/egress:** typed call-time config getters and adapter
   contracts for OpenAI moderation parsing/validation/errors/cardinality,
   Resend send/status normalization/classification/timeouts, DNS-over-HTTPS
@@ -152,15 +152,16 @@ coverage snapshots were retired here to avoid claiming stale freshness).
   adding test files/tests requires refreshing `verification/results.json` +
   the evidence counts in `docs/rebuild-progress.md` with
   `bun run verify:conformance:heavy` (enforced by `verify:conformance`).
-  Keep docs counts aligned: `test:once` **108 files / 1232 tests**,
+  Keep docs counts aligned: `test:once` **112 files / 1261 tests**,
   `verify:kernel` **23 files / 324 tests**, conformance static **14 pass / 0
   fail / 1 warn**, selftest **52/52**.
 - Adding a client-callable endpoint requires updating
   `test/authMatrixContract.ts` and running `bun run generate:auth-matrix`
   (`bun run verify:auth-matrix` checks freshness). Adding a table/service
   requires updating `docs/contexts.md` + the ownership map and passing
-  `test/contextBoundaries.test.ts`; new unbounded `.collect()` calls fail the
-  guard unless converted to bounded reads or explicitly justified. Conformance
+  `test/contextBoundaries.test.ts`; new unindexed queries or unbounded
+  `.collect()` calls fail the guard (use indexed `.take(limit + 1)` +
+  `assertBoundedRows` or cursor pagination). Conformance
   is a separate vendored package (`@fablab/verify-conformance` tarball
   v0.1.1; config `verify-conformance.config.mjs`, shim
   `tools/verify-conformance.mjs`) wired into `.github/workflows/verify.yml`.

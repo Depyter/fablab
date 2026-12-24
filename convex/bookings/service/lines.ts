@@ -35,6 +35,7 @@ import {
   listOccurrenceDocsByOrgWindow,
 } from "../../events/service";
 import { writeAudit } from "../../lib/audit";
+import { assertBoundedRows } from "../../lib/boundedRows";
 import { stockReference } from "../lifecycle";
 import {
   flatAmountForSelection,
@@ -46,6 +47,7 @@ import {
   getBookingById,
   listBookingDocsByOccurrence,
   loadBooking,
+  MAX_BOOKING_CHILD_ROWS,
 } from "./bookingsManage";
 import { listPaymentIntentDocsByBooking } from "./paymentIntents";
 import { listPaymentsByBooking, sumCommittedPayments } from "./payments";
@@ -163,10 +165,14 @@ export async function listBookingLinesByBooking(
     bookingId: Id<"bookings">;
   },
 ): Promise<Array<Doc<"bookingLines">>> {
-  const rows = await ctx.db
-    .query("bookingLines")
-    .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
-    .collect();
+  const rows = assertBoundedRows(
+    await ctx.db
+      .query("bookingLines")
+      .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking lines for booking",
+  );
   return rows.filter((line) => line.organizationId === args.organizationId);
 }
 
@@ -182,10 +188,14 @@ export async function listBookingMaterialsByLine(
     bookingLineId: Id<"bookingLines">;
   },
 ): Promise<Array<Doc<"bookingMaterials">>> {
-  const rows = await ctx.db
-    .query("bookingMaterials")
-    .withIndex("by_line", (q) => q.eq("bookingLineId", args.bookingLineId))
-    .collect();
+  const rows = assertBoundedRows(
+    await ctx.db
+      .query("bookingMaterials")
+      .withIndex("by_line", (q) => q.eq("bookingLineId", args.bookingLineId))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking materials for line",
+  );
   return rows.filter((row) => row.organizationId === args.organizationId);
 }
 
@@ -873,10 +883,14 @@ async function recomputeBookingTotal(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
 ): Promise<number> {
-  const lines = await ctx.db
-    .query("bookingLines")
-    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-    .collect();
+  const lines = assertBoundedRows(
+    await ctx.db
+      .query("bookingLines")
+      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking lines for total recomputation",
+  );
   const total = lines.reduce(
     (sum, line) => safeAddCents(sum, line.lineTotalCents, "booking total"),
     0,
@@ -1201,10 +1215,14 @@ export async function updateBookingLinePricing(
       "timeCostCents",
     );
   }
-  const existingMaterials = await ctx.db
-    .query("bookingMaterials")
-    .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
-    .collect();
+  const existingMaterials = assertBoundedRows(
+    await ctx.db
+      .query("bookingMaterials")
+      .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking materials for line pricing",
+  );
   interface NewMaterialRow {
     materialId: Id<"catalogMaterials">;
     quantityMilli: number;
@@ -1362,10 +1380,14 @@ export async function updateBookingLinePricing(
   });
   const fresh = await ctx.db.get("bookingLines", line._id);
   if (!fresh) throw new Error("Booking line vanished");
-  const freshMaterials = await ctx.db
-    .query("bookingMaterials")
-    .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
-    .collect();
+  const freshMaterials = assertBoundedRows(
+    await ctx.db
+      .query("bookingMaterials")
+      .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking materials for line pricing result",
+  );
   return {
     ...fresh,
     lineId: fresh._id,
@@ -1394,10 +1416,14 @@ export async function deleteBookingLine(
   ) {
     throw new ConvexError("Booking line not found for this booking");
   }
-  const materialRows = await ctx.db
-    .query("bookingMaterials")
-    .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
-    .collect();
+  const materialRows = assertBoundedRows(
+    await ctx.db
+      .query("bookingMaterials")
+      .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking materials for line deletion",
+  );
   if (booking.stockAllocated && !booking.stockConsumed) {
     for (const row of materialRows) {
       if (row.quantityMilli <= 0) continue;

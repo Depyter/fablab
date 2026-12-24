@@ -53,6 +53,7 @@ async function createExtraUser(
       name,
       email,
       privileges: [],
+      platformAdmin: false,
       accountStatus: "active",
     }),
   );
@@ -680,6 +681,7 @@ describe("Phase 7.2 calendar read model", () => {
     await ctx.t.run((c) =>
       c.db.patch("userProfile", platformAdmin.id, {
         privileges: ["platform.admin"],
+        platformAdmin: true,
       }),
     );
     await inviteMember(
@@ -764,7 +766,10 @@ describe("Phase 7.2 calendar read model", () => {
       "cal-creator@example.test",
     );
     await ctx.t.run((c) =>
-      c.db.patch("userProfile", creator.id, { privileges: ["org.create"] }),
+      c.db.patch("userProfile", creator.id, {
+        privileges: ["org.create"],
+        platformAdmin: false,
+      }),
     );
     const staff = await createExtraUser(
       ctx,
@@ -787,6 +792,7 @@ describe("Phase 7.2 calendar read model", () => {
     await ctx.t.run((c) =>
       c.db.patch("userProfile", platformAdmin.id, {
         privileges: ["platform.admin"],
+        platformAdmin: true,
       }),
     );
     const addMembership = async (

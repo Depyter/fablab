@@ -116,6 +116,7 @@ export async function setupUsers() {
       email: "delivered+harley@resend.dev",
       name: "Harley",
       privileges: [],
+      platformAdmin: false,
       accountStatus: "active",
     });
 
@@ -124,6 +125,7 @@ export async function setupUsers() {
       email: "delivered+aera@resend.dev",
       name: "Aera",
       privileges: ["platform.admin", "org.create"],
+      platformAdmin: true,
       accountStatus: "active",
     });
 
@@ -132,6 +134,7 @@ export async function setupUsers() {
       email: "delivered+maker@resend.dev",
       name: "Maker",
       privileges: ["org.create"],
+      platformAdmin: false,
       accountStatus: "active",
     });
 

@@ -23,6 +23,7 @@ import { ALLOWED_MIME_TYPES, MAX_FILE_SIZE_BYTES } from "../../constants";
 import { enqueueFileModerationTask } from "../../content/service";
 import { writeAudit } from "../../lib/audit";
 import type { Actor } from "../../lib/authz";
+import { assertBoundedRows } from "../../lib/boundedRows";
 import { getOpenAiConfig } from "../../lib/config";
 import {
   assertFileModerationTransition,
@@ -46,6 +47,8 @@ const MODERATION_SNIFF_SAMPLE_BYTES = 64 * 1024;
 const MAX_MODERATION_TEXT_SAMPLE_BYTES = 40_000;
 const MAX_MODERATION_TEXT_SAMPLE_CHARS = 10_000;
 const MAX_AUDIT_DETAILS_LENGTH = 300;
+const MAX_FILE_RECORDS_PER_STORAGE = 200;
+const FILE_RECORDS_FOR_STORAGE_LABEL = "File records for storage blob";
 const GENERIC_TEXT_MIMES = new Set(["text/plain", "application/json"]);
 // Allowed types whose bytes are plain text and therefore sniff as text/plain
 // or application/json (their declared subtype remains authoritative).
@@ -160,10 +163,14 @@ export async function listFileRecordsByStorageId(
   ctx: DbCtx,
   storageId: Id<"_storage">,
 ): Promise<Array<Doc<"fileRecords">>> {
-  const rows = await ctx.db
-    .query("fileRecords")
-    .withIndex("by_storage", (q) => q.eq("storageId", storageId))
-    .collect();
+  const rows = assertBoundedRows(
+    await ctx.db
+      .query("fileRecords")
+      .withIndex("by_storage", (q) => q.eq("storageId", storageId))
+      .take(MAX_FILE_RECORDS_PER_STORAGE + 1),
+    MAX_FILE_RECORDS_PER_STORAGE,
+    FILE_RECORDS_FOR_STORAGE_LABEL,
+  );
   return [...rows].sort(compareRecords);
 }
 
@@ -173,10 +180,14 @@ async function blobClaimedElsewhere(
   storageId: Id<"_storage">,
   excludeFileId: Id<"fileRecords">,
 ): Promise<boolean> {
-  const rows = await ctx.db
-    .query("fileRecords")
-    .withIndex("by_storage", (q) => q.eq("storageId", storageId))
-    .collect();
+  const rows = assertBoundedRows(
+    await ctx.db
+      .query("fileRecords")
+      .withIndex("by_storage", (q) => q.eq("storageId", storageId))
+      .take(MAX_FILE_RECORDS_PER_STORAGE + 1),
+    MAX_FILE_RECORDS_PER_STORAGE,
+    FILE_RECORDS_FOR_STORAGE_LABEL,
+  );
   return rows.some((r) => r._id !== excludeFileId && r.status === "claimed");
 }
 
@@ -359,10 +370,14 @@ export async function trackUpload(
   // Uniqueness: one record per blob. A legit retry by the uploader returns
   // the existing pending record; anyone else re-tracking a known blob is
   // rejected (prevents duplicate-record purge/flag blob destruction).
-  const existingRecords = await ctx.db
-    .query("fileRecords")
-    .withIndex("by_storage", (q) => q.eq("storageId", args.upload))
-    .collect();
+  const existingRecords = assertBoundedRows(
+    await ctx.db
+      .query("fileRecords")
+      .withIndex("by_storage", (q) => q.eq("storageId", args.upload))
+      .take(MAX_FILE_RECORDS_PER_STORAGE + 1),
+    MAX_FILE_RECORDS_PER_STORAGE,
+    FILE_RECORDS_FOR_STORAGE_LABEL,
+  );
   if (existingRecords.length > 0) {
     const ownPending = existingRecords.find(
       (r) => r.uploadedBy === args.actorProfileId && r.status === "pending",
@@ -604,6 +619,11 @@ export async function applyFileModeration(
     : {};
 
   if (status === "flagged") {
+    const claimedElsewhere = await blobClaimedElsewhere(
+      ctx,
+      record.storageId,
+      record._id,
+    );
     await ctx.db.patch("fileRecords", record._id, {
       status: "flagged",
       moderationStatus: "flagged",
@@ -613,7 +633,7 @@ export async function applyFileModeration(
       ...taskPointerPatch,
     });
     let blobDeleted = false;
-    if (!(await blobClaimedElsewhere(ctx, record.storageId, record._id))) {
+    if (!claimedElsewhere) {
       await ctx.storage.delete(record.storageId);
       blobDeleted = true;
     }

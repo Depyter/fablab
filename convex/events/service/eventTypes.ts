@@ -34,6 +34,7 @@ import {
   resolveFileRefsForStorageIds,
 } from "../../filesGateway/service";
 import { writeAudit } from "../../lib/audit";
+import { assertBoundedRows } from "../../lib/boundedRows";
 import {
   isModerationVisible,
   type ModerationStatus,
@@ -91,6 +92,13 @@ export const MAX_EVENT_TYPE_SCAN = 500;
 export const MAX_EVENT_TYPE_LINK_SCAN = 1000;
 /** Per-status cap used by price-book reference guards (active/archived). */
 export const MAX_EVENT_TYPE_PRICE_BOOK_REF_SCAN = 500;
+/**
+ * Fail-closed cascade caps for `archiveEventType`: future occurrences match the
+ * bounded occurrence scan/materialization horizon (2000), and series match the
+ * one-series-per-single-occurrence bound so an archive never leaves rows live.
+ */
+const MAX_ARCHIVE_OCCURRENCE_SCAN = 2000;
+const MAX_ARCHIVE_SERIES_SCAN = 2000;
 
 function resolveEventTypeScanLimit(limit: number | undefined): number {
   const resolved = limit ?? MAX_EVENT_TYPE_SCAN;
@@ -1443,12 +1451,16 @@ export async function archiveEventType(
 ): Promise<void> {
   const organizationId = args.organizationId;
   const eventType = await loadEventType(ctx, args.eventTypeId, organizationId);
-  const futureOccurrences = await ctx.db
-    .query("occurrences")
-    .withIndex("by_type_start", (q) =>
-      q.eq("eventTypeId", eventType._id).gte("startsAt", Date.now()),
-    )
-    .collect();
+  const futureOccurrences = assertBoundedRows(
+    await ctx.db
+      .query("occurrences")
+      .withIndex("by_type_start", (q) =>
+        q.eq("eventTypeId", eventType._id).gte("startsAt", Date.now()),
+      )
+      .take(MAX_ARCHIVE_OCCURRENCE_SCAN + 1),
+    MAX_ARCHIVE_OCCURRENCE_SCAN,
+    "Future occurrences for event type archive",
+  );
   // Reuse full cancellation semantics (payment/paid guard, registrations,
   // occurrence patch, notifications, domain event, audit) for every future
   // scheduled occurrence before archiving; any failure throws before the
@@ -1462,10 +1474,14 @@ export async function archiveEventType(
     });
   }
   await ctx.db.patch("eventTypes", eventType._id, { status: "archived" });
-  const seriesRows = await ctx.db
-    .query("eventSeries")
-    .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
-    .collect();
+  const seriesRows = assertBoundedRows(
+    await ctx.db
+      .query("eventSeries")
+      .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
+      .take(MAX_ARCHIVE_SERIES_SCAN + 1),
+    MAX_ARCHIVE_SERIES_SCAN,
+    "Event series for event type archive",
+  );
   for (const series of seriesRows) {
     if (series.status === "active") {
       await ctx.db.patch("eventSeries", series._id, { status: "cancelled" });
@@ -1504,10 +1520,14 @@ export async function setEventTypeResources(
       throw new ConvexError("Resource not found in this organization");
     }
   }
-  const existing = await ctx.db
-    .query("eventTypeResources")
-    .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
-    .collect();
+  const existing = assertBoundedRows(
+    await ctx.db
+      .query("eventTypeResources")
+      .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
+      .take(MAX_EVENT_TYPE_LINK_SCAN + 1),
+    MAX_EVENT_TYPE_LINK_SCAN,
+    "Event type resource links",
+  );
   for (const row of existing) {
     await ctx.db.delete("eventTypeResources", row._id);
   }
@@ -1551,10 +1571,14 @@ export async function setEventTypeMaterials(
       throw new ConvexError("Material not found in this organization");
     }
   }
-  const existing = await ctx.db
-    .query("eventTypeMaterials")
-    .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
-    .collect();
+  const existing = assertBoundedRows(
+    await ctx.db
+      .query("eventTypeMaterials")
+      .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
+      .take(MAX_EVENT_TYPE_LINK_SCAN + 1),
+    MAX_EVENT_TYPE_LINK_SCAN,
+    "Event type material links",
+  );
   for (const row of existing) {
     await ctx.db.delete("eventTypeMaterials", row._id);
   }

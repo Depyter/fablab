@@ -18,7 +18,15 @@
 import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
+import { assertBoundedRows } from "../../lib/boundedRows";
 import { isFileEligible, moderationBypassEnabled } from "../moderationPolicy";
+
+const MAX_FILE_CLAIMS_PER_FILE = 500;
+const MAX_MATCHING_FILE_CLAIMS = 500;
+const MAX_FILE_CLAIMS_PER_ENTITY = 1000;
+const MAX_FILE_CLAIMS_PER_ORGANIZATION = 5000;
+const MAX_FILE_RECORDS_PER_STORAGE = 200;
+const FILE_RECORDS_FOR_STORAGE_LABEL = "File records for storage blob";
 
 export interface ClaimGatewayFileIdsArgs {
   fileIds: Id<"fileRecords">[];
@@ -163,10 +171,14 @@ async function loadFileClaims(
   ctx: DbCtx,
   fileId: Id<"fileRecords">,
 ): Promise<Array<Doc<"fileClaims">>> {
-  const rows = await ctx.db
-    .query("fileClaims")
-    .withIndex("by_file", (q) => q.eq("fileId", fileId))
-    .collect();
+  const rows = assertBoundedRows(
+    await ctx.db
+      .query("fileClaims")
+      .withIndex("by_file", (q) => q.eq("fileId", fileId))
+      .take(MAX_FILE_CLAIMS_PER_FILE + 1),
+    MAX_FILE_CLAIMS_PER_FILE,
+    "File claims for file",
+  );
   return [...rows].sort(compareClaims);
 }
 
@@ -176,15 +188,19 @@ async function loadMatchingClaims(
   claimedByType: string,
   claimedById: string,
 ): Promise<Array<Doc<"fileClaims">>> {
-  const rows = await ctx.db
-    .query("fileClaims")
-    .withIndex("by_file_entity", (q) =>
-      q
-        .eq("fileId", fileId)
-        .eq("claimedByType", claimedByType)
-        .eq("claimedById", claimedById),
-    )
-    .collect();
+  const rows = assertBoundedRows(
+    await ctx.db
+      .query("fileClaims")
+      .withIndex("by_file_entity", (q) =>
+        q
+          .eq("fileId", fileId)
+          .eq("claimedByType", claimedByType)
+          .eq("claimedById", claimedById),
+      )
+      .take(MAX_MATCHING_FILE_CLAIMS + 1),
+    MAX_MATCHING_FILE_CLAIMS,
+    "Matching file claims",
+  );
   return [...rows].sort(compareClaims);
 }
 
@@ -212,14 +228,18 @@ export async function listFileClaimsForEntity(
   ctx: DbCtx,
   args: ListFileClaimsForEntityArgs,
 ): Promise<Array<Doc<"fileClaims">>> {
-  const rows = await ctx.db
-    .query("fileClaims")
-    .withIndex("by_entity", (q) =>
-      q
-        .eq("claimedByType", args.claimedByType)
-        .eq("claimedById", args.claimedById),
-    )
-    .collect();
+  const rows = assertBoundedRows(
+    await ctx.db
+      .query("fileClaims")
+      .withIndex("by_entity", (q) =>
+        q
+          .eq("claimedByType", args.claimedByType)
+          .eq("claimedById", args.claimedById),
+      )
+      .take(MAX_FILE_CLAIMS_PER_ENTITY + 1),
+    MAX_FILE_CLAIMS_PER_ENTITY,
+    "File claims for entity",
+  );
   return [...rows].sort(
     (a, b) => compareIds(a.fileId, b.fileId) || compareClaims(a, b),
   );
@@ -237,10 +257,14 @@ export async function listFileClaimsForOrganization(
   ctx: DbCtx,
   args: ListFileClaimsForOrganizationArgs,
 ): Promise<Array<Doc<"fileClaims">>> {
-  const rows = await ctx.db
-    .query("fileClaims")
-    .withIndex("by_org", (q) => q.eq("organizationId", args.organizationId))
-    .collect();
+  const rows = assertBoundedRows(
+    await ctx.db
+      .query("fileClaims")
+      .withIndex("by_org", (q) => q.eq("organizationId", args.organizationId))
+      .take(MAX_FILE_CLAIMS_PER_ORGANIZATION + 1),
+    MAX_FILE_CLAIMS_PER_ORGANIZATION,
+    "File claims for organization",
+  );
   return [...rows].sort(
     (a, b) => compareIds(a.fileId, b.fileId) || compareClaims(a, b),
   );
@@ -514,10 +538,14 @@ export async function resolveFileRefForStorageId(
   ctx: ReadCtx,
   storageId: Id<"_storage">,
 ): Promise<ResolvedFileRef | null> {
-  const records = await ctx.db
-    .query("fileRecords")
-    .withIndex("by_storage", (q) => q.eq("storageId", storageId))
-    .collect();
+  const records = assertBoundedRows(
+    await ctx.db
+      .query("fileRecords")
+      .withIndex("by_storage", (q) => q.eq("storageId", storageId))
+      .take(MAX_FILE_RECORDS_PER_STORAGE + 1),
+    MAX_FILE_RECORDS_PER_STORAGE,
+    FILE_RECORDS_FOR_STORAGE_LABEL,
+  );
   if (records.length === 0) return null;
   const sorted = [...records].sort(compareRecords);
   const nonFlagged = sorted.filter(
@@ -572,14 +600,15 @@ async function releaseMatchedClaim(
     return true;
   }
 
-  // Legacy owner fields are a tamper-detection projection of the oldest
-  // claim. When a requested matching row exists, allow release only if the
-  // projection is absent, matches the requested holder, or matches another
+  // Load all live claims before mutating so bound failures fail closed before
+  // any delete. Legacy owner fields are a tamper-detection projection of the
+  // oldest claim. When a requested matching row exists, allow release only if
+  // the projection is absent, matches the requested holder, or matches another
   // live claim row (e.g. releasing a secondary holder while the primary
   // projection remains). A projection that matches no live claim row is
   // treated as tampered and refused.
+  const liveClaims = await loadFileClaims(ctx, record._id);
   if (legacyProjectionPresent && !projectionMatchesRequest) {
-    const liveClaims = await loadFileClaims(ctx, record._id);
     const projectionMatchesLiveClaim = liveClaims.some(
       (claim) =>
         claim.claimedByType === record.claimedByType &&
@@ -588,10 +617,11 @@ async function releaseMatchedClaim(
     if (!projectionMatchesLiveClaim) return false;
   }
 
+  const matchingIds = new Set(matchingClaims.map((claim) => claim._id));
+  const remaining = liveClaims.filter((claim) => !matchingIds.has(claim._id));
   for (const claim of matchingClaims) {
     await ctx.db.delete("fileClaims", claim._id);
   }
-  const remaining = await loadFileClaims(ctx, record._id);
   await syncRecordToClaims(ctx, record, remaining);
   return true;
 }
@@ -639,14 +669,24 @@ export async function releaseGatewayFileClaimsByStorageIds(
   args: ReleaseGatewayFileClaimsByStorageIdsArgs,
 ): Promise<number> {
   const seen = new Set<Id<"_storage">>();
-  let released = 0;
+  const recordsByStorageId: Array<Array<Doc<"fileRecords">>> = [];
+  // Resolve every blob's records before releasing anything so an over-bound
+  // blob fails closed before any claim deletion.
   for (const storageId of args.storageIds) {
     if (seen.has(storageId)) continue;
     seen.add(storageId);
-    const records = await ctx.db
-      .query("fileRecords")
-      .withIndex("by_storage", (q) => q.eq("storageId", storageId))
-      .collect();
+    const records = assertBoundedRows(
+      await ctx.db
+        .query("fileRecords")
+        .withIndex("by_storage", (q) => q.eq("storageId", storageId))
+        .take(MAX_FILE_RECORDS_PER_STORAGE + 1),
+      MAX_FILE_RECORDS_PER_STORAGE,
+      FILE_RECORDS_FOR_STORAGE_LABEL,
+    );
+    recordsByStorageId.push(records);
+  }
+  let released = 0;
+  for (const records of recordsByStorageId) {
     for (const record of records) {
       if (
         await releaseMatchedClaim(
@@ -679,14 +719,18 @@ export async function releaseFileClaimsForEntity(
   ctx: Pick<MutationCtx, "db">,
   args: ReleaseFileClaimsForEntityArgs,
 ): Promise<number> {
-  const rows = await ctx.db
-    .query("fileClaims")
-    .withIndex("by_entity", (q) =>
-      q
-        .eq("claimedByType", args.claimedByType)
-        .eq("claimedById", args.claimedById),
-    )
-    .collect();
+  const rows = assertBoundedRows(
+    await ctx.db
+      .query("fileClaims")
+      .withIndex("by_entity", (q) =>
+        q
+          .eq("claimedByType", args.claimedByType)
+          .eq("claimedById", args.claimedById),
+      )
+      .take(MAX_FILE_CLAIMS_PER_ENTITY + 1),
+    MAX_FILE_CLAIMS_PER_ENTITY,
+    "File claims for entity release",
+  );
   const fileIds = new Set<Id<"fileRecords">>();
   for (const row of rows) {
     if (

@@ -3,6 +3,7 @@ import { describe, expect, test } from "vitest";
 import { api, components, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import betterAuthSchema from "../convex/betterAuth/schema";
+import { MAX_PLATFORM_ADMIN_ROWS } from "../convex/identity/service/profiles";
 import schema from "../convex/schema";
 import {
   flushScheduledFunctions,
@@ -149,15 +150,17 @@ async function insertProfileForSubject(
     privileges?: Array<"platform.admin" | "org.create">;
   },
 ): Promise<Id<"userProfile">> {
-  return await t.run(async (ctx) =>
-    ctx.db.insert("userProfile", {
+  return await t.run(async (ctx) => {
+    const privileges = data.privileges ?? [];
+    return await ctx.db.insert("userProfile", {
       userId: data.userId,
       name: data.name,
       email: data.email,
-      privileges: data.privileges ?? [],
+      privileges,
+      platformAdmin: privileges.includes("platform.admin"),
       accountStatus: "active",
-    }),
-  );
+    });
+  });
 }
 
 describe("Phase 1 identity: organizations, memberships, suspension", () => {
@@ -1349,5 +1352,247 @@ describe("Phase 1 review regressions", () => {
         process.env.PLATFORM_ADMIN_EMAILS = previousAllowlist;
       }
     }
+  });
+
+  test("platformAdmin denormalization follows auth upsert, heals legacy rows, and supports indexed lookup", async () => {
+    const tFresh = convexTest(
+      schema,
+      import.meta.glob("../convex/**/*.{ts,tsx}"),
+    );
+    tFresh.registerComponent("betterAuth", betterAuthSchema, betterAuthModules);
+    const previousAllowlist = process.env.PLATFORM_ADMIN_EMAILS;
+    process.env.PLATFORM_ADMIN_EMAILS =
+      "admin@example.com, bootstrap@example.com";
+    try {
+      const adminId = await tFresh.mutation(
+        internal.identity.profiles.upsertProfileFromAuthUser,
+        {
+          authUserId: "denorm-admin",
+          name: "Admin",
+          email: "admin@example.com",
+        },
+      );
+      const nonAdminId = await tFresh.mutation(
+        internal.identity.profiles.upsertProfileFromAuthUser,
+        {
+          authUserId: "denorm-user",
+          name: "User",
+          email: "user@example.com",
+        },
+      );
+      // Existing privilege-less allowlisted profile is promoted on upsert.
+      const bootstrapId = await tFresh.run((ctx) =>
+        ctx.db.insert("userProfile", {
+          userId: "denorm-bootstrap",
+          name: "Bootstrap",
+          email: "bootstrap@example.com",
+          privileges: [],
+          accountStatus: "active",
+        }),
+      );
+      await tFresh.mutation(
+        internal.identity.profiles.upsertProfileFromAuthUser,
+        {
+          authUserId: "denorm-bootstrap",
+          name: "Bootstrap",
+          email: "bootstrap@example.com",
+        },
+      );
+      // Legacy rows missing the derived flag are healed when re-synced.
+      const legacyAdminId = await tFresh.run((ctx) =>
+        ctx.db.insert("userProfile", {
+          userId: "denorm-legacy-admin",
+          name: "Legacy Admin",
+          email: "legacy-admin@example.com",
+          privileges: ["platform.admin", "org.create"],
+          accountStatus: "active",
+        }),
+      );
+      const legacyNonAdminId = await tFresh.run((ctx) =>
+        ctx.db.insert("userProfile", {
+          userId: "denorm-legacy-user",
+          name: "Legacy User",
+          email: "legacy-user@example.com",
+          privileges: ["org.create"],
+          accountStatus: "active",
+        }),
+      );
+      await tFresh.mutation(
+        internal.identity.profiles.upsertProfileFromAuthUser,
+        {
+          authUserId: "denorm-legacy-admin",
+          name: "Legacy Admin",
+          email: "legacy-admin@example.com",
+        },
+      );
+      await tFresh.mutation(
+        internal.identity.profiles.upsertProfileFromAuthUser,
+        {
+          authUserId: "denorm-legacy-user",
+          name: "Legacy User",
+          email: "legacy-user@example.com",
+        },
+      );
+      const snapshot = await tFresh.run(async (ctx) => {
+        const admin = await ctx.db.get("userProfile", adminId);
+        const nonAdmin = await ctx.db.get("userProfile", nonAdminId);
+        const bootstrap = await ctx.db.get("userProfile", bootstrapId);
+        const legacyAdmin = await ctx.db.get("userProfile", legacyAdminId);
+        const legacyNonAdmin = await ctx.db.get(
+          "userProfile",
+          legacyNonAdminId,
+        );
+        const indexed = await ctx.db
+          .query("userProfile")
+          .withIndex("by_platformAdmin", (q) => q.eq("platformAdmin", true))
+          .collect();
+        return {
+          admin,
+          nonAdmin,
+          bootstrap,
+          legacyAdmin,
+          legacyNonAdmin,
+          indexedIds: indexed.map((profile) => profile._id),
+        };
+      });
+      expect(snapshot.admin).toMatchObject({
+        privileges: ["platform.admin", "org.create"],
+        platformAdmin: true,
+      });
+      expect(snapshot.nonAdmin).toMatchObject({
+        privileges: [],
+        platformAdmin: false,
+      });
+      expect(snapshot.bootstrap).toMatchObject({
+        privileges: ["platform.admin", "org.create"],
+        platformAdmin: true,
+      });
+      expect(snapshot.legacyAdmin?.platformAdmin).toBe(true);
+      expect(snapshot.legacyNonAdmin?.platformAdmin).toBe(false);
+      expect([...snapshot.indexedIds].sort()).toEqual(
+        [adminId, bootstrapId, legacyAdminId].sort(),
+      );
+      expect(MAX_PLATFORM_ADMIN_ROWS).toBe(1000);
+    } finally {
+      if (previousAllowlist === undefined) {
+        delete process.env.PLATFORM_ADMIN_EMAILS;
+      } else {
+        process.env.PLATFORM_ADMIN_EMAILS = previousAllowlist;
+      }
+    }
+  });
+
+  test("last-admin guard counts only indexed effective admins and fails closed for legacy actors", async () => {
+    const { t } = await setupUsers();
+    const aeraId = await profileIdBySubject(t, "2");
+    const legacyActorId = await t.run((ctx) =>
+      ctx.db.insert("userProfile", {
+        userId: "legacy-platform-actor",
+        name: "Legacy Platform Actor",
+        email: "legacy-platform-actor@example.com",
+        privileges: ["platform.admin", "org.create"],
+        accountStatus: "active",
+      }),
+    );
+    expect(legacyActorId).toBeDefined();
+    const tLegacyActor = t.withIdentity({
+      subject: "legacy-platform-actor",
+      name: "Legacy Platform Actor",
+    });
+
+    // Legacy actor missing the indexed flag is not counted as another admin;
+    // the sole indexed admin target is excluded from its own count and the
+    // ban fails closed instead of allowing the last indexed admin to go.
+    await expect(
+      tLegacyActor.mutation(api.identity.profiles.requestBanUser, {
+        profileId: aeraId,
+      }),
+    ).rejects.toThrow(/Cannot ban the last platform admin/);
+
+    // Suspended indexed admins are not effective and do not satisfy the guard.
+    const suspendedId = await t.run((ctx) =>
+      ctx.db.insert("userProfile", {
+        userId: "indexed-suspended-admin",
+        name: "Suspended Admin",
+        email: "suspended-admin@example.com",
+        privileges: ["platform.admin", "org.create"],
+        platformAdmin: true,
+        accountStatus: "suspended",
+      }),
+    );
+    await expect(
+      tLegacyActor.mutation(api.identity.profiles.requestBanUser, {
+        profileId: aeraId,
+      }),
+    ).rejects.toThrow(/Cannot ban the last platform admin/);
+
+    // An expired temporary ban is not suspended, so it counts as another
+    // effective admin and allows banning the target.
+    await t.run((ctx) =>
+      ctx.db.patch("userProfile", suspendedId, {
+        banExpiresAt: Date.now() - 1_000,
+      }),
+    );
+    await tLegacyActor.mutation(api.identity.profiles.requestBanUser, {
+      profileId: aeraId,
+      reason: "guarded with expired-ban admin",
+    });
+    expect(
+      (await t.run((ctx) => ctx.db.get("userProfile", aeraId)))?.accountStatus,
+    ).toBe("suspended");
+
+    // Fresh fixture: an active indexed actor can ban another indexed admin
+    // when the actor remains as the other effective admin.
+    const fresh = await setupUsers();
+    const targetId = await insertProfileForSubject(fresh.t, {
+      userId: "second-indexed-admin",
+      name: "Second Admin",
+      email: "second-admin@example.com",
+      privileges: ["platform.admin", "org.create"],
+    });
+    await fresh.tAera.mutation(api.identity.profiles.requestBanUser, {
+      profileId: targetId,
+      reason: "another indexed admin exists",
+    });
+    expect(
+      (await fresh.t.run((ctx) => ctx.db.get("userProfile", targetId)))
+        ?.accountStatus,
+    ).toBe("suspended");
+  });
+
+  test("last-admin guard fails closed when the indexed admin candidate cap is exceeded", async () => {
+    const { t } = await setupUsers();
+    const aeraId = await profileIdBySubject(t, "2");
+    await t.run(async (ctx) => {
+      await ctx.db.insert("userProfile", {
+        userId: "cap-actor",
+        name: "Cap Actor",
+        email: "cap-actor@example.com",
+        privileges: ["platform.admin", "org.create"],
+        accountStatus: "active",
+      });
+      for (let i = 0; i < MAX_PLATFORM_ADMIN_ROWS; i++) {
+        await ctx.db.insert("userProfile", {
+          userId: `cap-admin-${i}`,
+          name: `Cap Admin ${i}`,
+          email: `cap-admin-${i}@example.com`,
+          privileges: ["platform.admin", "org.create"],
+          platformAdmin: true,
+          accountStatus: "active",
+        });
+      }
+    });
+    const tCapActor = t.withIdentity({
+      subject: "cap-actor",
+      name: "Cap Actor",
+    });
+    // Aera + MAX indexed candidates exceeds the cap and aborts fail-closed.
+    await expect(
+      tCapActor.mutation(api.identity.profiles.requestBanUser, {
+        profileId: aeraId,
+      }),
+    ).rejects.toThrow(
+      /Platform admin candidate query exceeds the maximum of 1000 rows/,
+    );
   });
 });

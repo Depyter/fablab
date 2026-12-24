@@ -93,6 +93,36 @@ describe("schema moderationTasks target union", () => {
   });
 });
 
+describe("schema userProfile platformAdmin denormalization", () => {
+  test("declares optional platformAdmin field and by_platformAdmin index additively", () => {
+    const table = schema.tables.userProfile as unknown as {
+      validator: {
+        fields: Record<string, { kind?: string; isOptional?: string }>;
+      };
+      indexes: ReadonlyArray<{
+        indexDescriptor: string;
+        fields: ReadonlyArray<string>;
+      }>;
+    };
+    expect(table.validator.fields.platformAdmin).toMatchObject({
+      kind: "boolean",
+      isOptional: "optional",
+    });
+    expect(table.validator.fields.privileges).toMatchObject({
+      kind: "array",
+      isOptional: "optional",
+    });
+    const byUser = table.indexes.find(
+      (index) => index.indexDescriptor === "by_userId",
+    );
+    expect(byUser?.fields).toEqual(["userId"]);
+    const byPlatformAdmin = table.indexes.find(
+      (index) => index.indexDescriptor === "by_platformAdmin",
+    );
+    expect(byPlatformAdmin?.fields).toEqual(["platformAdmin"]);
+  });
+});
+
 describe("createAuthOptions BETTER_AUTH_SECRET enforcement", () => {
   test("throws a clear error when BETTER_AUTH_SECRET is missing or empty and restores env", async () => {
     const before = process.env.BETTER_AUTH_SECRET;

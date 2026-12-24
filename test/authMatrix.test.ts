@@ -142,6 +142,7 @@ async function setupMatrix(): Promise<MatrixFixture> {
       name: "Matrix Staff",
       email: "matrix-staff@example.test",
       privileges: [],
+      platformAdmin: false,
       accountStatus: "active",
     });
     const suspendedId = await c.db.insert("userProfile", {
@@ -149,6 +150,7 @@ async function setupMatrix(): Promise<MatrixFixture> {
       name: "Matrix Suspended",
       email: "matrix-suspended@example.test",
       privileges: [],
+      platformAdmin: false,
       accountStatus: "suspended",
     });
     const expiredId = await c.db.insert("userProfile", {
@@ -156,6 +158,7 @@ async function setupMatrix(): Promise<MatrixFixture> {
       name: "Matrix Expired Ban",
       email: "matrix-expired@example.test",
       privileges: [],
+      platformAdmin: false,
       accountStatus: "suspended",
       banExpiresAt: Date.now() - 60_000,
     });
@@ -164,6 +167,7 @@ async function setupMatrix(): Promise<MatrixFixture> {
       name: "Matrix Non Member",
       email: "matrix-nonmember@example.test",
       privileges: [],
+      platformAdmin: false,
       accountStatus: "active",
     });
     await c.db.insert("userProfile", {
@@ -171,6 +175,7 @@ async function setupMatrix(): Promise<MatrixFixture> {
       name: "Matrix Other Org",
       email: "matrix-other@example.test",
       privileges: ["org.create"],
+      platformAdmin: false,
       accountStatus: "active",
     });
     const victimId = await c.db.insert("userProfile", {
@@ -178,6 +183,7 @@ async function setupMatrix(): Promise<MatrixFixture> {
       name: "Matrix Victim",
       email: "matrix-victim@example.test",
       privileges: [],
+      platformAdmin: false,
       accountStatus: "active",
     });
     const adminId = await c.db.insert("userProfile", {
@@ -185,6 +191,7 @@ async function setupMatrix(): Promise<MatrixFixture> {
       name: "Matrix Admin",
       email: "matrix-admin@example.test",
       privileges: [],
+      platformAdmin: false,
       accountStatus: "active",
     });
     for (const userProfileId of [

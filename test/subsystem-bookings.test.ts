@@ -69,6 +69,7 @@ async function createExtraUser(
       name,
       email,
       privileges: options.privileges ?? [],
+      platformAdmin: (options.privileges ?? []).includes("platform.admin"),
       accountStatus: options.accountStatus ?? "active",
     }),
   );

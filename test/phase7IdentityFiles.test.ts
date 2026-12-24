@@ -49,6 +49,7 @@ async function createExtraUser(
       name,
       email,
       privileges,
+      platformAdmin: privileges.includes("platform.admin"),
       accountStatus: "active",
     }),
   );
@@ -1077,6 +1078,7 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
         name: "No Org",
         email: "delivered+noorg@resend.dev",
         privileges: [],
+        platformAdmin: false,
         accountStatus: "active",
       }),
     );

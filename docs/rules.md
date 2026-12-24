@@ -96,14 +96,12 @@
   from Better Auth roles; platform-admin bootstrap is the explicit
   `PLATFORM_ADMIN_EMAILS` allowlist (fail closed when unset/empty) and every
   bootstrap is audited.
-- **Bounded reads & explicit DTOs.** Client-facing lists use bounded
-  `.take(limit + 1)`/pagination or explicit fail-closed caps; every production
-  `db.query` chain is indexed and every remaining `.collect()` is pinned by
-  rationale/call count in `UNBOUNDED_COLLECT_ALLOWLIST` (`docs/contexts.md`).
-  No unindexed full-table scan outside the single pinned
-  `countEffectivePlatformAdmins` exemption. Read models and endpoints return
-  strict allowlist DTOs only (no raw documents, outbox payload/snapshot,
-  storage IDs, moderation metadata to non-staff, or cross-org fields).
+- **Bounded reads & explicit DTOs.** Every production `db.query` chain is
+  indexed and bounded via `.take(limit + 1)` + `assertBoundedRows` (or cursor
+  pagination); production has no unindexed scans and no unbounded `.collect()`
+  calls (`docs/contexts.md`). Read models and endpoints return strict allowlist
+  DTOs only (no raw documents, outbox payload/snapshot, storage IDs, moderation
+  metadata to non-staff, or cross-org fields).
 - **Configuration & providers.** Read environment values through the typed
   call-time accessors in `convex/lib/config.ts`; put provider/egress logic
   behind adapters in `convex/lib/providers/` (OpenAI, Resend, error

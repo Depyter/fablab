@@ -39,6 +39,7 @@ async function createExtraUser(
       name,
       email,
       privileges: [],
+      platformAdmin: false,
       accountStatus: "active",
     }),
   );
@@ -971,6 +972,7 @@ describe("Phase 7.2 comms chat gaps", () => {
     await ctx.t.run((c) =>
       c.db.patch("userProfile", platformAdmin.id, {
         privileges: ["platform.admin"],
+        platformAdmin: true,
       }),
     );
     await inviteMember(
@@ -989,6 +991,7 @@ describe("Phase 7.2 comms chat gaps", () => {
     await ctx.t.run((c) =>
       c.db.patch("userProfile", makerMember.id, {
         privileges: ["org.create"],
+        platformAdmin: false,
       }),
     );
     await inviteMember(

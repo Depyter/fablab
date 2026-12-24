@@ -26,6 +26,7 @@ import {
   isProfileSuspendedProfile,
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
+import { assertBoundedRows } from "../../lib/boundedRows";
 import { isModerationVisible } from "../../lib/moderationState";
 
 type ReadCtx = Pick<QueryCtx, "db">;
@@ -34,7 +35,14 @@ type DbCtx = ReadCtx | WriteCtx;
 
 const MAX_LINKED_BOOKINGS_SCAN = 200;
 const MAX_PROMOTION_SCAN = 500;
-const MAX_OCCURRENCE_PARTICIPANT_REGS = 100;
+/** Hard cap for registrations keyed by one occurrence+participant pair. */
+export const MAX_OCCURRENCE_PARTICIPANT_REGS = 100;
+/**
+ * Hard cap for occurrence-wide registration cascades/exports (cancellation,
+ * completion, CSV). High-volume occurrences may legitimately hold thousands of
+ * rows, so allow 5000 before failing closed rather than truncating.
+ */
+export const MAX_OCCURRENCE_REGISTRATION_SCAN = 5000;
 
 /** Shared hard cap for bounded client-facing list scans (overflow at +1). */
 export const MAX_LIST_SCAN = 1000;
@@ -519,14 +527,18 @@ export async function createRegistrationRecord(
           MODERATION_LIMITS.maxFormResponsesLength,
         )
       : undefined;
-  const duplicates = await ctx.db
-    .query("registrations")
-    .withIndex("by_occurrence_participant", (q) =>
-      q
-        .eq("occurrenceId", occurrence._id)
-        .eq("participantProfileId", args.participantProfileId),
-    )
-    .collect();
+  const duplicates = assertBoundedRows(
+    await ctx.db
+      .query("registrations")
+      .withIndex("by_occurrence_participant", (q) =>
+        q
+          .eq("occurrenceId", occurrence._id)
+          .eq("participantProfileId", args.participantProfileId),
+      )
+      .take(MAX_OCCURRENCE_PARTICIPANT_REGS + 1),
+    MAX_OCCURRENCE_PARTICIPANT_REGS,
+    "Registrations for occurrence participant",
+  );
   if (duplicates.some((d) => d.status !== "cancelled")) {
     throw new ConvexError(
       "Participant already has an active registration for this occurrence",
@@ -1127,14 +1139,18 @@ export async function transferRegistration(
   if (membership?.status !== "active") {
     throw ineligible;
   }
-  const targetRegistrations = await ctx.db
-    .query("registrations")
-    .withIndex("by_occurrence_participant", (q) =>
-      q
-        .eq("occurrenceId", registration.occurrenceId)
-        .eq("participantProfileId", args.targetProfileId),
-    )
-    .collect();
+  const targetRegistrations = assertBoundedRows(
+    await ctx.db
+      .query("registrations")
+      .withIndex("by_occurrence_participant", (q) =>
+        q
+          .eq("occurrenceId", registration.occurrenceId)
+          .eq("participantProfileId", args.targetProfileId),
+      )
+      .take(MAX_OCCURRENCE_PARTICIPANT_REGS + 1),
+    MAX_OCCURRENCE_PARTICIPANT_REGS,
+    "Registrations for transfer target",
+  );
   if (targetRegistrations.some((r) => r.status !== "cancelled")) {
     throw ineligible;
   }
@@ -1237,12 +1253,14 @@ export async function checkInByCode(
   if (!code) {
     throw new ConvexError("Check-in code is required");
   }
+  // `by_org_code` is a unique-code contract: take(2) looks ahead for duplicate
+  // matches so the original ambiguous-code error is preserved.
   const matches = await ctx.db
     .query("registrations")
     .withIndex("by_org_code", (q) =>
       q.eq("organizationId", args.organizationId).eq("checkInCode", code),
     )
-    .collect();
+    .take(2);
   if (matches.length === 0) {
     throw new ConvexError("Check-in code not found");
   }
@@ -1563,12 +1581,16 @@ export async function exportOccurrenceCsv(
     args.occurrenceId,
     args.organizationId,
   );
-  const regs = await ctx.db
-    .query("registrations")
-    .withIndex("by_occurrence_status", (q) =>
-      q.eq("occurrenceId", occurrence._id),
-    )
-    .collect();
+  const regs = assertBoundedRows(
+    await ctx.db
+      .query("registrations")
+      .withIndex("by_occurrence_status", (q) =>
+        q.eq("occurrenceId", occurrence._id),
+      )
+      .take(MAX_OCCURRENCE_REGISTRATION_SCAN + 1),
+    MAX_OCCURRENCE_REGISTRATION_SCAN,
+    "Registrations for CSV export",
+  );
   const sorted = [...regs].sort((a, b) => {
     if (a._creationTime !== b._creationTime) {
       return a._creationTime - b._creationTime;

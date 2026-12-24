@@ -10,11 +10,14 @@ import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { writeAudit } from "../../lib/audit";
 import type { Actor } from "../../lib/authz";
+import { assertBoundedRows } from "../../lib/boundedRows";
 
 const MAX_ORG_DESCRIPTION_LENGTH = 2000;
 const MAX_ORG_WEBSITE_URL_LENGTH = 500;
 /** Hard cap for bounded active-organization list/scan queries. */
 export const MAX_ACTIVE_ORGANIZATIONS_LIST = 500;
+/** Fail-closed cap for pending invitations expired by organization archive. */
+const MAX_ARCHIVE_INVITATION_SCAN = 1000;
 
 /** Shared hard cap for bounded client-facing list scans (overflow at +1). */
 export const MAX_LIST_SCAN = 1000;
@@ -506,12 +509,16 @@ export async function archiveOrganization(
   });
   // Expire pending invitations in the same transaction so archived orgs
   // cannot be joined with stale invites.
-  const pendingInvitations = await ctx.db
-    .query("invitations")
-    .withIndex("by_org_status", (q) =>
-      q.eq("organizationId", args.organizationId).eq("status", "pending"),
-    )
-    .collect();
+  const pendingInvitations = assertBoundedRows(
+    await ctx.db
+      .query("invitations")
+      .withIndex("by_org_status", (q) =>
+        q.eq("organizationId", args.organizationId).eq("status", "pending"),
+      )
+      .take(MAX_ARCHIVE_INVITATION_SCAN + 1),
+    MAX_ARCHIVE_INVITATION_SCAN,
+    "Pending invitations for organization archive",
+  );
   for (const invitation of pendingInvitations) {
     await ctx.db.patch("invitations", invitation._id, { status: "expired" });
   }

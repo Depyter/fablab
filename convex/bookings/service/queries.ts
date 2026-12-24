@@ -28,7 +28,8 @@ import {
   resolveFileRefForStorageId,
 } from "../../filesGateway/service";
 import { getProfileById } from "../../identity/service";
-import { loadBooking } from "./bookingsManage";
+import { assertBoundedRows } from "../../lib/boundedRows";
+import { loadBooking, MAX_BOOKING_CHILD_ROWS } from "./bookingsManage";
 import { buildPaymentDto } from "./paymentDto";
 import {
   buildServiceCategoryDto,
@@ -235,10 +236,14 @@ export async function getBookingDetailsForViewer(
     }
   }
 
-  const lineDocs = await ctx.db
-    .query("bookingLines")
-    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-    .collect();
+  const lineDocs = assertBoundedRows(
+    await ctx.db
+      .query("bookingLines")
+      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking detail lines",
+  );
   const sortedLineDocs = [...lineDocs].sort(
     (a, b) =>
       a.startsAt - b.startsAt ||
@@ -364,10 +369,14 @@ export async function getBookingDetailsForViewer(
   const lines: Array<LineDto> = [];
   for (const line of sortedLineDocs) {
     if (line.organizationId !== organizationId) continue;
-    const materialRows = await ctx.db
-      .query("bookingMaterials")
-      .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
-      .collect();
+    const materialRows = assertBoundedRows(
+      await ctx.db
+        .query("bookingMaterials")
+        .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
+        .take(MAX_BOOKING_CHILD_ROWS + 1),
+      MAX_BOOKING_CHILD_ROWS,
+      "Booking detail line materials",
+    );
     const materialsDto: Array<LineMaterialDto> = [];
     for (const row of materialRows) {
       if (row.organizationId !== organizationId) continue;
@@ -721,11 +730,15 @@ export async function getBookingDetailsForViewer(
   const attachmentIds = booking.attachmentFileIds ?? [];
   const resolvedFiles = await resolveEligibleFiles(ctx, attachmentIds);
 
-  const paymentDocs = await ctx.db
-    .query("payments")
-    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-    .order("asc")
-    .collect();
+  const paymentDocs = assertBoundedRows(
+    await ctx.db
+      .query("payments")
+      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+      .order("asc")
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking detail payments",
+  );
   const payments = [];
   for (const payment of paymentDocs) {
     if (payment.organizationId !== organizationId) continue;

@@ -11,7 +11,11 @@ import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { getProfileDisplayName } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
-import { MAX_LIST_SCAN } from "./registrations";
+import { assertBoundedRows } from "../../lib/boundedRows";
+import {
+  MAX_LIST_SCAN,
+  MAX_OCCURRENCE_PARTICIPANT_REGS,
+} from "./registrations";
 
 type ReadCtx = Pick<QueryCtx, "db">;
 type WriteCtx = Pick<MutationCtx, "db">;
@@ -118,14 +122,18 @@ export async function submitFeedback(
   if (!isOver) {
     throw new ConvexError("Feedback opens after the occurrence ends");
   }
-  const registrations = await ctx.db
-    .query("registrations")
-    .withIndex("by_occurrence_participant", (q) =>
-      q
-        .eq("occurrenceId", occurrence._id)
-        .eq("participantProfileId", args.actorProfileId),
-    )
-    .collect();
+  const registrations = assertBoundedRows(
+    await ctx.db
+      .query("registrations")
+      .withIndex("by_occurrence_participant", (q) =>
+        q
+          .eq("occurrenceId", occurrence._id)
+          .eq("participantProfileId", args.actorProfileId),
+      )
+      .take(MAX_OCCURRENCE_PARTICIPANT_REGS + 1),
+    MAX_OCCURRENCE_PARTICIPANT_REGS,
+    "Registrations for feedback participant",
+  );
   const registration = registrations.find(
     (r) => r.status === "checkedIn" || r.status === "attended",
   );

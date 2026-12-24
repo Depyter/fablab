@@ -10,6 +10,7 @@ import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { removeOrgMemberCommsAccess } from "../../comms/service";
 import { writeAudit } from "../../lib/audit";
+import { assertBoundedRows } from "../../lib/boundedRows";
 import { getSafeProfilePicUrl } from "../../lib/profileHelpers";
 import {
   getOrganizationById,
@@ -21,6 +22,12 @@ import { getProfileById, isProfileSuspendedProfile } from "./profiles";
 const INVITE_TTL_MS = 7 * 24 * 3600_000;
 /** Hard cap for bounded membership list queries. */
 export const MAX_ORG_MEMBERSHIP_LIST_LIMIT = MAX_LIST_SCAN;
+/** Fail-closed cap for role-membership aggregates (last-owner guards). */
+const MAX_ROLE_MEMBERSHIP_SCAN = 1000;
+/** Fail-closed cap for default-org membership resolution per profile. */
+const MAX_DEFAULT_ORG_MEMBERSHIP_SCAN = 1000;
+/** Fail-closed cap for invitations checked per organization+email. */
+const MAX_ORG_EMAIL_INVITATION_SCAN = 1000;
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 
@@ -246,10 +253,14 @@ export async function resolveDefaultOrganizationMembershipForProfile(
   membership: Doc<"memberships">;
   organization: Doc<"organizations">;
 } | null> {
-  const memberships = await ctx.db
-    .query("memberships")
-    .withIndex("by_user", (q) => q.eq("userProfileId", userProfileId))
-    .collect();
+  const memberships = assertBoundedRows(
+    await ctx.db
+      .query("memberships")
+      .withIndex("by_user", (q) => q.eq("userProfileId", userProfileId))
+      .take(MAX_DEFAULT_ORG_MEMBERSHIP_SCAN + 1),
+    MAX_DEFAULT_ORG_MEMBERSHIP_SCAN,
+    "Memberships for default organization resolution",
+  );
   const active = memberships
     .filter((membership) => membership.status === "active")
     .sort(
@@ -296,12 +307,16 @@ export async function countEffectiveMembersWithRole(
   excludeMembershipId?: Id<"memberships">,
   now: number = Date.now(),
 ): Promise<number> {
-  const rows = await ctx.db
-    .query("memberships")
-    .withIndex("by_org_role", (q) =>
-      q.eq("organizationId", organizationId).eq("role", role),
-    )
-    .collect();
+  const rows = assertBoundedRows(
+    await ctx.db
+      .query("memberships")
+      .withIndex("by_org_role", (q) =>
+        q.eq("organizationId", organizationId).eq("role", role),
+      )
+      .take(MAX_ROLE_MEMBERSHIP_SCAN + 1),
+    MAX_ROLE_MEMBERSHIP_SCAN,
+    "Role memberships for effective member count",
+  );
   let count = 0;
   for (const row of rows) {
     if (row._id === excludeMembershipId) continue;
@@ -486,12 +501,16 @@ export async function inviteMember(
   }
 
   const now = Date.now();
-  const pending = await ctx.db
-    .query("invitations")
-    .withIndex("by_org_email", (q) =>
-      q.eq("organizationId", args.organizationId).eq("email", email),
-    )
-    .collect();
+  const pending = assertBoundedRows(
+    await ctx.db
+      .query("invitations")
+      .withIndex("by_org_email", (q) =>
+        q.eq("organizationId", args.organizationId).eq("email", email),
+      )
+      .take(MAX_ORG_EMAIL_INVITATION_SCAN + 1),
+    MAX_ORG_EMAIL_INVITATION_SCAN,
+    "Invitations for organization email",
+  );
   if (pending.some((i) => i.status === "pending" && i.expiresAt > now)) {
     throw new ConvexError("A pending invitation already exists for this email");
   }

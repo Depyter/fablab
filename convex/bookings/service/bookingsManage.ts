@@ -35,6 +35,7 @@ import {
   isProfileSuspendedProfile,
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
+import { assertBoundedRows } from "../../lib/boundedRows";
 import type { ModerationStatus } from "../../lib/moderationState";
 import { emitDomainEvent } from "../events";
 import {
@@ -48,6 +49,21 @@ type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 
 const MAX_BOOKING_SCAN = 5000;
 const MAX_OCCURRENCE_BOOKING_SCAN = 2000;
+
+/**
+ * Hard cap on child rows read for one parent booking/line relationship
+ * (booking lines, line materials, booking payments, booking payment intents).
+ * Exceeding it fails closed instead of truncating detail DTOs, cascades, or
+ * money aggregates.
+ */
+export const MAX_BOOKING_CHILD_ROWS = 1000;
+
+/**
+ * Hard cap for org/mode/reference uniqueness and replay scans over payments.
+ * Larger than the child-row cap because voided/legacy rows can accumulate for
+ * a reused reference; overflow still fails closed.
+ */
+export const MAX_BOOKING_REFERENCE_ROWS = 2000;
 
 function resolveBookingScanLimit(
   limit: number | undefined,
@@ -869,17 +885,25 @@ export async function getBooking(
   args: GetBookingArgs,
 ): Promise<BookingDetailDto> {
   const { booking } = args;
-  const lines = await ctx.db
-    .query("bookingLines")
-    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-    .collect();
+  const lines = assertBoundedRows(
+    await ctx.db
+      .query("bookingLines")
+      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking lines for booking",
+  );
   const sortedLines = [...lines].sort(compareDtoRowsAsc);
   const linesDto: Array<BookingLineDto> = [];
   for (const line of sortedLines) {
-    const materials = await ctx.db
-      .query("bookingMaterials")
-      .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
-      .collect();
+    const materials = assertBoundedRows(
+      await ctx.db
+        .query("bookingMaterials")
+        .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
+        .take(MAX_BOOKING_CHILD_ROWS + 1),
+      MAX_BOOKING_CHILD_ROWS,
+      "Booking materials for line",
+    );
     const sortedMaterials = [...materials].sort(compareDtoRowsAsc);
     linesDto.push(
       buildBookingLineDto(line, sortedMaterials, args.viewerIsStaff),

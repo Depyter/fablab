@@ -7,8 +7,8 @@
 //   including aliases, destructuring, assignments, and db parameters
 // - dynamic/non-literal table or index arguments are rejected in production
 // - dev-only admin/dummyData.ts is the sole documented table-access exception
-// - every production query chain uses withIndex/withSearchIndex (except the
-//   one documented global admin-count scan)
+// - every production query chain uses withIndex/withSearchIndex and bounded
+//   `.take(...)` reads (zero unindexed or unbounded-collect exceptions)
 // - every index reference exists on the queried table and every schema index
 //   name is referenced by production source (no dead indexes)
 // - moderation visibility stays on the single strict fail-closed gate
@@ -134,302 +134,10 @@ const CROSS_CONTEXT_IMPORT_EXEMPTIONS = new Map<string, string>([
   ],
 ]);
 
-// Cross-org platform-admin bootstrap count retains one full-table scan; pinned
-// so new unindexed scans fail.
-const UNINDEXED_GLOBAL_SCAN_ALLOWLIST = [
-  {
-    file: "convex/identity/service/profiles.ts",
-    enclosingFunction: "countEffectivePlatformAdmins",
-    table: "userProfile",
-  },
-] as const;
-
-// Every remaining unbounded `.collect()` is explicitly pinned by
-// `file#enclosingFunction#table` plus call count and rationale. Client-facing
-// list functions are capped elsewhere with `.take(MAX_LIST_SCAN + 1)` and
-// fail-closed overflow errors; new `.collect()` calls must either be bounded or
-// added here with an explicit architecture rationale.
-const UNBOUNDED_COLLECT_ALLOWLIST: ReadonlyArray<{
-  key: string;
-  count: number;
-  rationale: string;
-}> = [
-  {
-    key: "convex/bookings/service/bookingsManage.ts#getBooking#bookingLines",
-    count: 1,
-    rationale: "booking detail child lines keyed by bookingId",
-  },
-  {
-    key: "convex/bookings/service/bookingsManage.ts#getBooking#bookingMaterials",
-    count: 1,
-    rationale: "booking detail child materials keyed by bookingLineId",
-  },
-  {
-    key: "convex/bookings/service/lines.ts#deleteBookingLine#bookingMaterials",
-    count: 1,
-    rationale: "line cleanup reads materials keyed by bookingLineId",
-  },
-  {
-    key: "convex/bookings/service/lines.ts#listBookingLinesByBooking#bookingLines",
-    count: 1,
-    rationale: "parent-keyed booking lines list",
-  },
-  {
-    key: "convex/bookings/service/lines.ts#listBookingMaterialsByLine#bookingMaterials",
-    count: 1,
-    rationale: "parent-keyed line materials list",
-  },
-  {
-    key: "convex/bookings/service/lines.ts#recomputeBookingTotal#bookingLines",
-    count: 1,
-    rationale: "transactional booking-total aggregate over booking lines",
-  },
-  {
-    key: "convex/bookings/service/lines.ts#updateBookingLinePricing#bookingMaterials",
-    count: 2,
-    rationale:
-      "transactional line pricing reads existing/fresh materials keyed by line",
-  },
-  {
-    key: "convex/bookings/service/paymentIntents.ts#committedPaymentCents#payments",
-    count: 1,
-    rationale: "transactional committed-payment aggregate by booking",
-  },
-  {
-    key: "convex/bookings/service/paymentIntents.ts#listPaymentIntentDocsByBooking#paymentIntents",
-    count: 2,
-    rationale: "parent-keyed payment intents list (asc/desc branches)",
-  },
-  {
-    key: "convex/bookings/service/payments.ts#listPaymentsByBooking#payments",
-    count: 1,
-    rationale: "parent-keyed booking payments list",
-  },
-  {
-    key: "convex/bookings/service/payments.ts#markBookingPaid#payments",
-    count: 1,
-    rationale: "mark-paid aggregate reads booking payments",
-  },
-  {
-    key: "convex/bookings/service/payments.ts#recomputeTotalPaid#payments",
-    count: 1,
-    rationale: "transactional paid-total aggregate by booking",
-  },
-  {
-    key: "convex/bookings/service/payments.ts#recordPaymentRecord#paymentIntents",
-    count: 1,
-    rationale: "transactional reserved-intent aggregate by booking",
-  },
-  {
-    key: "convex/bookings/service/payments.ts#recordPaymentRecord#payments",
-    count: 2,
-    rationale:
-      "transactional idempotency/committed aggregate over booking payments",
-  },
-  {
-    key: "convex/bookings/service/payments.ts#refundPayment#payments",
-    count: 1,
-    rationale: "refund guard aggregate reads booking payments",
-  },
-  {
-    key: "convex/bookings/service/payments.ts#updatePaymentMetadataRecord#payments",
-    count: 1,
-    rationale: "payment reference uniqueness lookup by org/mode/reference",
-  },
-  {
-    key: "convex/bookings/service/queries.ts#getBookingDetailsForViewer#bookingLines",
-    count: 1,
-    rationale: "booking detail read-model lines keyed by bookingId",
-  },
-  {
-    key: "convex/bookings/service/queries.ts#getBookingDetailsForViewer#bookingMaterials",
-    count: 1,
-    rationale: "booking detail read-model materials keyed by bookingLineId",
-  },
-  {
-    key: "convex/bookings/service/queries.ts#getBookingDetailsForViewer#payments",
-    count: 1,
-    rationale: "booking detail read-model payments keyed by bookingId",
-  },
-  {
-    key: "convex/events/service/eventTypes.ts#archiveEventType#eventSeries",
-    count: 1,
-    rationale: "archive cascade cancels series keyed by eventTypeId",
-  },
-  {
-    key: "convex/events/service/eventTypes.ts#archiveEventType#occurrences",
-    count: 1,
-    rationale:
-      "archive cascade cancels future occurrences keyed by eventTypeId",
-  },
-  {
-    key: "convex/events/service/eventTypes.ts#setEventTypeMaterials#eventTypeMaterials",
-    count: 1,
-    rationale: "replace-links reads material links keyed by eventTypeId",
-  },
-  {
-    key: "convex/events/service/eventTypes.ts#setEventTypeResources#eventTypeResources",
-    count: 1,
-    rationale: "replace-links reads resource links keyed by eventTypeId",
-  },
-  {
-    key: "convex/events/service/feedback.ts#submitFeedback#registrations",
-    count: 1,
-    rationale:
-      "submission eligibility/duplicate check keyed by occurrence+participant",
-  },
-  {
-    key: "convex/events/service/occurrences.ts#cancelOccurrenceRecord#registrations",
-    count: 1,
-    rationale: "cancellation cascade reads occurrence registrations",
-  },
-  {
-    key: "convex/events/service/occurrences.ts#completeOccurrence#registrations",
-    count: 1,
-    rationale: "completion cascade reads occurrence registrations",
-  },
-  {
-    key: "convex/events/service/occurrences.ts#expandAndInsert#eventTypeMaterials",
-    count: 1,
-    rationale: "series expansion reads event-type material links",
-  },
-  {
-    key: "convex/events/service/occurrences.ts#expandAndInsert#eventTypeResources",
-    count: 1,
-    rationale: "series expansion reads event-type resource links",
-  },
-  {
-    key: "convex/events/service/occurrences.ts#expandAndInsert#occurrences",
-    count: 1,
-    rationale: "series materialization dedupe reads series occurrences",
-  },
-  {
-    key: "convex/events/service/occurrences.ts#joinedMaterialIds#eventTypeMaterials",
-    count: 1,
-    rationale: "event-type material join rows keyed by eventTypeId",
-  },
-  {
-    key: "convex/events/service/occurrences.ts#joinedResourceIds#eventTypeResources",
-    count: 1,
-    rationale: "event-type resource join rows keyed by eventTypeId",
-  },
-  {
-    key: "convex/events/service/registrations.ts#checkInByCode#registrations",
-    count: 1,
-    rationale: "check-in code lookup scoped to organization+code",
-  },
-  {
-    key: "convex/events/service/registrations.ts#createRegistrationRecord#registrations",
-    count: 1,
-    rationale: "duplicate registration check keyed by occurrence+participant",
-  },
-  {
-    key: "convex/events/service/registrations.ts#exportOccurrenceCsv#registrations",
-    count: 1,
-    rationale:
-      "occurrence CSV export reads registrations keyed by occurrenceId",
-  },
-  {
-    key: "convex/events/service/registrations.ts#transferRegistration#registrations",
-    count: 1,
-    rationale:
-      "transfer target duplicate check keyed by occurrence+participant",
-  },
-  {
-    key: "convex/filesGateway/service/claims.ts#listFileClaimsForEntity#fileClaims",
-    count: 1,
-    rationale: "entity-scoped claim rows keyed by claim tuple",
-  },
-  {
-    key: "convex/filesGateway/service/claims.ts#listFileClaimsForOrganization#fileClaims",
-    count: 1,
-    rationale: "organization-scoped claim rows keyed by organizationId",
-  },
-  {
-    key: "convex/filesGateway/service/claims.ts#loadFileClaims#fileClaims",
-    count: 1,
-    rationale: "file claim projection child rows keyed by fileId",
-  },
-  {
-    key: "convex/filesGateway/service/claims.ts#loadMatchingClaims#fileClaims",
-    count: 1,
-    rationale: "exact claim-tuple lookup keyed by file+entity",
-  },
-  {
-    key: "convex/filesGateway/service/claims.ts#releaseFileClaimsForEntity#fileClaims",
-    count: 1,
-    rationale: "entity claim release reads claim rows keyed by entity",
-  },
-  {
-    key: "convex/filesGateway/service/claims.ts#releaseGatewayFileClaimsByStorageIds#fileRecords",
-    count: 1,
-    rationale: "storage blob records keyed by storageId during claim release",
-  },
-  {
-    key: "convex/filesGateway/service/claims.ts#resolveFileRefForStorageId#fileRecords",
-    count: 1,
-    rationale: "storage blob ref resolution keyed by storageId",
-  },
-  {
-    key: "convex/filesGateway/service/files.ts#blobClaimedElsewhere#fileRecords",
-    count: 1,
-    rationale: "storage duplicate-claim guard keyed by storageId",
-  },
-  {
-    key: "convex/filesGateway/service/files.ts#listFileRecordsByStorageId#fileRecords",
-    count: 1,
-    rationale: "blob record list keyed by storageId",
-  },
-  {
-    key: "convex/filesGateway/service/files.ts#trackUpload#fileRecords",
-    count: 1,
-    rationale: "upload uniqueness check keyed by storageId",
-  },
-  {
-    key: "convex/identity/service/memberships.ts#countEffectiveMembersWithRole#memberships",
-    count: 1,
-    rationale:
-      "last-owner transactional aggregate over organization role members",
-  },
-  {
-    key: "convex/identity/service/memberships.ts#inviteMember#invitations",
-    count: 1,
-    rationale: "duplicate invitation check keyed by organization+email",
-  },
-  {
-    key: "convex/identity/service/memberships.ts#resolveDefaultOrganizationMembershipForProfile#memberships",
-    count: 1,
-    rationale: "authz bootstrap default-org scan over a user's memberships",
-  },
-  {
-    key: "convex/identity/service/organizations.ts#archiveOrganization#invitations",
-    count: 1,
-    rationale:
-      "archive cascade expires pending invitations keyed by org+status",
-  },
-  {
-    key: "convex/identity/service/profiles.ts#countEffectivePlatformAdmins#userProfile",
-    count: 1,
-    rationale:
-      "documented global platform-admin count scan (also unindexed allowlist)",
-  },
-  {
-    key: "convex/identity/service/profiles.ts#getMyProfile#memberships",
-    count: 1,
-    rationale: "self-profile membership summary keyed by userProfileId",
-  },
-  {
-    key: "convex/identity/service/profiles.ts#upsertProfileFromAuthUser#organizations",
-    count: 1,
-    rationale:
-      "new-profile auto-join scans active organizations keyed by status",
-  },
-  {
-    key: "convex/notify/service/emailEvents.ts#processEmailEvent#notificationDeliveries",
-    count: 1,
-    rationale: "provider message delivery rows keyed by providerMessageId",
-  },
-] as const;
+// Every production query chain is indexed and bounded with `.take(...)`;
+// there are no unindexed or unbounded-collect allowlists. See the adversarial
+// fixtures below: any new unindexed query or direct unbounded `.collect()`
+// fails the guard.
 
 interface SchemaTableShape {
   indexes?: ReadonlyArray<{ indexDescriptor: string }>;
@@ -658,15 +366,6 @@ const PRODUCTION_INDEX_REFERENCES = PRODUCTION_ANALYSES.flatMap(
   (analysis) => analysis.indexReferences,
 );
 
-const ALLOWED_UNINDEXED_CHAIN_KEYS = new Set(
-  UNINDEXED_GLOBAL_SCAN_ALLOWLIST.map(
-    (entry) => `${entry.file}#${entry.enclosingFunction}#${entry.table}`,
-  ),
-);
-const ALLOWED_UNBOUNDED_COLLECT_KEYS = new Set(
-  UNBOUNDED_COLLECT_ALLOWLIST.map((entry) => entry.key),
-);
-
 describe("context boundaries: table ownership", () => {
   test("ownership map covers every schema table exactly once", () => {
     expect([...ALL_OWNED_TABLES].sort()).toEqual(
@@ -823,33 +522,20 @@ describe("context boundaries: service barrel imports", () => {
 });
 
 describe("context boundaries: query discipline and schema indexes", () => {
-  test("every query chain contains withIndex/withSearchIndex except documented global scans", () => {
+  test("every query chain uses an index with no unindexed global-scan exceptions", () => {
     const unindexedChains = QUERY_CHAINS.filter(
       (chain) => chain.indexNames.length === 0,
     );
-    expect(unindexedChains.map(unindexedChainKey).sort()).toEqual(
-      [...ALLOWED_UNINDEXED_CHAIN_KEYS].sort(),
-    );
-    expect(
-      findUnindexedQueryViolations(QUERY_CHAINS, ALLOWED_UNINDEXED_CHAIN_KEYS),
-    ).toEqual([]);
-    for (const chain of unindexedChains) {
-      expect(chain.methods).toContain("collect");
-      expect(chain.table).not.toBe("");
-    }
+    expect(unindexedChains.map(unindexedChainKey)).toEqual([]);
+    expect(findUnindexedQueryViolations(QUERY_CHAINS, new Set())).toEqual([]);
   });
 
-  test("no .collect() runs directly on an unindexed query outside documented global scans", () => {
+  test("no .collect() runs on an unindexed query", () => {
     const directCollectWithoutIndex = QUERY_CHAINS.filter(
       (chain) =>
         chain.methods.includes("collect") && chain.indexNames.length === 0,
     );
-    expect(directCollectWithoutIndex.map(unindexedChainKey).sort()).toEqual(
-      [...ALLOWED_UNINDEXED_CHAIN_KEYS].sort(),
-    );
-    for (const chain of directCollectWithoutIndex) {
-      expect(chain.methods.at(-1)).toBe("collect");
-    }
+    expect(directCollectWithoutIndex.map(unindexedChainKey)).toEqual([]);
   });
 
   test("every withIndex/withSearchIndex name exists on the queried schema table", () => {
@@ -892,53 +578,14 @@ describe("context boundaries: query discipline and schema indexes", () => {
 });
 
 describe("context boundaries: collect discipline", () => {
-  test("unbounded collect allowlist entries are unique, counted, and documented", () => {
-    const keys = UNBOUNDED_COLLECT_ALLOWLIST.map((entry) => entry.key);
-    expect(new Set(keys).size).toBe(keys.length);
-    for (const entry of UNBOUNDED_COLLECT_ALLOWLIST) {
-      expect(entry.key).toMatch(/^convex\/.+\.ts#[^#]+#[^#]+$/);
-      expect(Number.isSafeInteger(entry.count)).toBe(true);
-      expect(entry.count).toBeGreaterThan(0);
-      expect(entry.rationale.trim().length).toBeGreaterThan(0);
-    }
-  });
-
-  test("every direct .collect() is explicitly allowlisted with exact call counts and rationale", () => {
+  test("production has no unbounded .collect() chains; bounded take/aggregate reads only", () => {
     const unboundedCollectChains = QUERY_CHAINS.filter(isUnboundedCollectChain);
-    expect(
-      findUnboundedCollectViolations(
-        QUERY_CHAINS,
-        ALLOWED_UNBOUNDED_COLLECT_KEYS,
-      ),
-    ).toEqual([]);
-
-    const actualCounts = new Map<string, number>();
-    for (const chain of unboundedCollectChains) {
-      const key = collectChainKey(chain);
-      actualCounts.set(key, (actualCounts.get(key) ?? 0) + 1);
-    }
-    const allowlistCounts = new Map(
-      UNBOUNDED_COLLECT_ALLOWLIST.map((entry) => [entry.key, entry.count]),
+    expect(unboundedCollectChains.map(collectChainKey)).toEqual([]);
+    expect(findUnboundedCollectViolations(QUERY_CHAINS, new Set())).toEqual([]);
+    const remainingCollectChains = QUERY_CHAINS.filter((chain) =>
+      chain.methods.includes("collect"),
     );
-    expect([...actualCounts.keys()].sort()).toEqual(
-      [...allowlistCounts.keys()].sort(),
-    );
-    expect(Object.fromEntries([...actualCounts.entries()].sort())).toEqual(
-      Object.fromEntries([...allowlistCounts.entries()].sort()),
-    );
-
-    const convertedListKeys = [
-      "convex/events/service/occurrences.ts#listOccurrencesBySeries#occurrences",
-      "convex/events/service/registrations.ts#listRegistrationsForOccurrence#registrations",
-      "convex/events/service/registrations.ts#getMyRegistrations#registrations",
-      "convex/events/service/feedback.ts#listFeedbackForOccurrence#eventFeedback",
-      "convex/identity/service/memberships.ts#listOrgMemberships#memberships",
-      "convex/identity/service/organizations.ts#listMyOrganizations#memberships",
-    ];
-    for (const key of convertedListKeys) {
-      expect(actualCounts.has(key), key).toBe(false);
-      expect(ALLOWED_UNBOUNDED_COLLECT_KEYS.has(key), key).toBe(false);
-    }
+    expect(remainingCollectChains.map(collectChainKey)).toEqual([]);
   });
 
   test("collect discipline helper rejects new unbounded collect and accepts bounded take chains", () => {

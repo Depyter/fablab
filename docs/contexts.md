@@ -232,19 +232,24 @@ is:
   rather than silently truncating. Paginated endpoints use Convex cursor
   pagination (`paginationOpts`/`continueCursor`) or explicit bounded scan
   windows.
-- Remaining indexed `.collect()` chains are not unbounded global table scans:
-  they are individually allowlisted in `UNBOUNDED_COLLECT_ALLOWLIST` in
-  `test/contextBoundaries.test.ts` with rationale and call counts. They cover
-  indexed parent-keyed child reads, exact relationship-scoped lookups,
-  transactional aggregates/cascades, and authz/bootstrap scans (e.g. default
-  organization resolution, platform-admin count). Any new `.collect()` chain
-  must be converted to bounded `.take(...)`/pagination or explicitly added to
-  that allowlist with a documented architecture rationale; new unbounded
-  `.collect()` calls fail the static guard.
-- No unindexed full-table scans exist in production except the single pinned
-  `countEffectivePlatformAdmins` scan of `userProfile` (cross-org bootstrap/
-  admin-count); every other production query chain uses a literal indexed
-  `.withIndex`/`.withSearchIndex` call.
+- Production has **zero** unindexed full-table scans and **zero** unbounded
+  `.collect()` calls. Every query chain uses a literal indexed
+  `.withIndex`/`.withSearchIndex` read terminated by a bounded
+  `.take(limit + 1)` plus `assertBoundedRows` from `convex/lib/boundedRows.ts`
+  (or `.paginate`/explicit cursor where the contract supports it). Overflow
+  throws a fail-closed `ConvexError` rather than silently truncating an
+  aggregate, cascade, or DTO.
+- The last unindexed global scan (`countEffectivePlatformAdmins` over
+  `userProfile`) was removed by adding the additive `userProfile.platformAdmin`
+  boolean field + `by_platformAdmin` index, maintained on all profile
+  privilege writes/upserts (legacy rows are healed on touch and fail closed
+  for last-admin protection until healed). The indexed count is bounded by
+  `MAX_PLATFORM_ADMIN_ROWS = 1000`.
+- Bounded caps are named per service (for example booking child rows 1000,
+  reference lookups 2000, occurrence registrations 5000, file claims 500–5000,
+  organization/membership scans 1000, provider deliveries 500); tests pin the
+  helper overflow behavior and representative bounded paths.
+- There are no collect or unindexed allowlists left in the guard.
 
 ## Schema discipline and static guardrails
 
@@ -278,16 +283,13 @@ enforces:
   System storage reads (`ctx.db.system`) are restricted to the `filesGateway`
   service.
 - Every production `db.query("table")` chain contains `.withIndex(` or
-  `.withSearchIndex(` with a literal index name defined on that queried table;
-  dynamic index arguments are rejected; every schema index name is referenced
-  by production source (no dead indexes); no `.collect()` runs on an unindexed
-  query outside the pinned allowlist.
-- Every production `.collect()` query chain is either bounded (a `.take(`/
-  `.paginate(` earlier in the chain) or pinned in `UNBOUNDED_COLLECT_ALLOWLIST`
-  by `file#enclosingFunction#table` with an expected call count and concise
-  rationale. The guard fails on any new unbounded `.collect()` call and on
-  stale or changed allowlist entries; client-facing list conversions stay out
-  of that allowlist and use bounded `.take(MAX_LIST_SCAN + 1)` reads.
+  `.withSearchIndex(` with a literal index name defined on that queried table
+  and no unindexed query chains are permitted; dynamic index arguments are
+  rejected; every schema index name is referenced by production source (no
+  dead indexes).
+- Production contains no unbounded `.collect()` chains (zero allowlist
+  entries): every chain is bounded by `.take(...)`/`.paginate(...)` and
+  `assertBoundedRows` guards fail closed on overflow.
 - Production contains no retired legacy moderation visibility helpers.
 - Adversarial self-check fixtures cover single-quoted and template-literal
   table accesses, template-substitution/dynamic table variables, dynamic
@@ -295,24 +297,11 @@ enforces:
   collects, indexed unbounded collects, bounded take chains, dynamic index
   arguments, and table/index mismatches.
 
-The guard pins two pre-existing technical exception classes explicitly so new
-violations fail:
-
-1. `countEffectivePlatformAdmins` scans all `userProfile` rows (intentional
-   cross-org bootstrap/admin-count scan; the sole unindexed full-table scan).
-2. Indexed `.collect()` chains in `UNBOUNDED_COLLECT_ALLOWLIST` (parent-keyed
-   child reads, exact relationship lookups, transactional aggregate/cascade
-   scans, and authz/bootstrap membership reads), each with rationale and call
-   count. Client-facing lists and new read paths should prefer bounded
-   `.take(...)`, cursor pagination, or explicit fail-closed caps and must not
-   add entries without a documented architecture rationale.
-
-`reconcileFileClaims` was previously allowlisted for scanning all `fileClaims`;
-it now uses indexed bounded scans and is no longer exempt. The converted
-client-facing list functions above no longer appear in the collect allowlist.
-
-Remove an allowlist entry only alongside the corresponding fix or a documented
-architecture decision.
+The only remaining architecture exemptions are the import/table-access ones
+already listed above: the dev-only `convex/admin/dummyData.ts` seeder (table
+and dynamic-helper exemption) and the root `convex/http.ts → notify/resend`
+transport import. New queries must be indexed and bounded with
+`.take(limit + 1)` + `assertBoundedRows` (or cursor pagination).
 
 ## Dev-only dummy data exemption
 

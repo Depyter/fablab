@@ -26,7 +26,8 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../../lib/authz";
-import { loadBooking } from "./bookingsManage";
+import { assertBoundedRows } from "../../lib/boundedRows";
+import { loadBooking, MAX_BOOKING_CHILD_ROWS } from "./bookingsManage";
 import {
   isPaymentIntentExpired,
   resolvePaymentScanLimit,
@@ -106,7 +107,8 @@ export async function getPaymentIntentById(
  * to ascending). Cross-domain callers should use this helper instead of
  * querying the `paymentIntents` table directly; callers apply their own
  * expiry/reservation semantics where needed. `limit` caps returned rows after
- * organization/status filtering.
+ * organization/status filtering. The raw booking scan is itself capped at
+ * `MAX_BOOKING_CHILD_ROWS` and fails closed when exceeded.
  */
 export interface ListPaymentIntentDocsByBookingArgs {
   organizationId: Id<"organizations">;
@@ -126,18 +128,23 @@ export async function listPaymentIntentDocsByBooking(
   }
   const limit =
     args.limit === undefined ? undefined : resolvePaymentScanLimit(args.limit);
-  const rows =
+  const rawRows =
     order === "desc"
       ? await ctx.db
           .query("paymentIntents")
           .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
           .order("desc")
-          .collect()
+          .take(MAX_BOOKING_CHILD_ROWS + 1)
       : await ctx.db
           .query("paymentIntents")
           .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
           .order("asc")
-          .collect();
+          .take(MAX_BOOKING_CHILD_ROWS + 1);
+  const rows = assertBoundedRows(
+    rawRows,
+    MAX_BOOKING_CHILD_ROWS,
+    "Payment intents for booking",
+  );
   const scoped = rows.filter(
     (intent) =>
       intent.organizationId === args.organizationId &&
@@ -263,10 +270,14 @@ async function committedPaymentCents(
   ctx: WriteDbCtx,
   bookingId: Id<"bookings">,
 ): Promise<number> {
-  const payments = await ctx.db
-    .query("payments")
-    .withIndex("by_booking", (q) => q.eq("bookingId", bookingId))
-    .collect();
+  const payments = assertBoundedRows(
+    await ctx.db
+      .query("payments")
+      .withIndex("by_booking", (q) => q.eq("bookingId", bookingId))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking payments for committed total",
+  );
   return sumCommittedPayments(payments);
 }
 

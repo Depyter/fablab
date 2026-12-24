@@ -22,6 +22,7 @@ import {
   releaseGatewayFileClaimsByStorageIds,
 } from "../../filesGateway/service";
 import { writeAudit } from "../../lib/audit";
+import { assertBoundedRows } from "../../lib/boundedRows";
 import { getPlatformAdminEmails } from "../../lib/config";
 import {
   type DisplayLegacyRole,
@@ -38,6 +39,19 @@ type MirrorBanCtx = Pick<MutationCtx, "runMutation">;
 type ProfileMutationCtx = Pick<MutationCtx, "db" | "runMutation">;
 
 const MAX_PROFILE_NAME_LENGTH = 200;
+
+/**
+ * Fail-closed ceiling for the indexed platform-admin candidate query used by
+ * the last-admin guard. Exceeding it aborts the ban mutation rather than
+ * truncating the count and possibly allowing the last admin to be removed.
+ */
+export const MAX_PLATFORM_ADMIN_ROWS = 1000;
+
+/** Fail-closed cap for active organizations scanned during profile auto-join. */
+export const MAX_AUTO_JOIN_ORGANIZATION_ROWS = 1000;
+
+/** Fail-closed cap for memberships returned in the own-profile summary. */
+export const MAX_PROFILE_MEMBERSHIP_ROWS = 1000;
 
 /** Minimal actor shape needed to build display-only profile DTOs. */
 export interface ProfileViewer {
@@ -263,12 +277,31 @@ function normalizeProfileName(raw: string): string {
   return name;
 }
 
+/**
+ * Count effective platform admins (not currently suspended, excluding
+ * `excludeProfileId`) through the indexed `platformAdmin` denormalization so
+ * the last-admin guard never scans the whole `userProfile` table. Candidate
+ * rows are read fail-closed with a `MAX_PLATFORM_ADMIN_ROWS` cap. Legacy rows
+ * missing the derived flag are not returned by the index and therefore do not
+ * count as "another admin": when the indexed count is zero the guard rejects
+ * the ban instead of guessing. Auth sync paths heal the flag whenever an
+ * existing profile is touched, and `requestBanUser` still checks the target's
+ * raw `privileges` directly.
+ */
 async function countEffectivePlatformAdmins(
   ctx: DbCtx,
   excludeProfileId?: Id<"userProfile">,
 ): Promise<number> {
-  const profiles = await ctx.db.query("userProfile").collect();
-  return profiles.filter(
+  const candidates = await ctx.db
+    .query("userProfile")
+    .withIndex("by_platformAdmin", (q) => q.eq("platformAdmin", true))
+    .take(MAX_PLATFORM_ADMIN_ROWS + 1);
+  const bounded = assertBoundedRows(
+    candidates,
+    MAX_PLATFORM_ADMIN_ROWS,
+    "Platform admin candidate query",
+  );
+  return bounded.filter(
     (p) =>
       p._id !== excludeProfileId &&
       (p.privileges ?? []).includes("platform.admin") &&
@@ -335,7 +368,8 @@ async function mirrorBanState(
  * allowlisted emails on active non-deleted privilege-less profiles, audits
  * every bootstrap, and auto-joins active orgs that opt new accounts in via
  * `autoJoinRole: "member"` with deterministic ordering and idempotent
- * memberships.
+ * memberships. Active-organization auto-join scans are bounded fail-closed via
+ * `MAX_AUTO_JOIN_ORGANIZATION_ROWS`.
  */
 export async function upsertProfileFromAuthUser(
   ctx: Pick<MutationCtx, "db">,
@@ -347,6 +381,7 @@ export async function upsertProfileFromAuthUser(
       name?: string;
       email?: string;
       privileges?: Array<"platform.admin" | "org.create">;
+      platformAdmin?: boolean;
     } = {};
     if (existing.name !== args.name) patch.name = args.name;
     if (existing.email !== args.email) patch.email = args.email;
@@ -357,6 +392,14 @@ export async function upsertProfileFromAuthUser(
       isAllowlistedPlatformAdminEmail(args.email);
     if (canBootstrapExisting) {
       patch.privileges = ["platform.admin", "org.create"];
+    }
+    // Keep the derived index flag consistent and heal legacy rows missing the
+    // flag whenever a profile is re-synced through the auth upsert path.
+    const nextPlatformAdmin =
+      canBootstrapExisting ||
+      (existing.privileges ?? []).includes("platform.admin");
+    if (existing.platformAdmin !== nextPlatformAdmin) {
+      patch.platformAdmin = nextPlatformAdmin;
     }
     if (Object.keys(patch).length > 0) {
       await ctx.db.patch("userProfile", existing._id, patch);
@@ -384,6 +427,7 @@ export async function upsertProfileFromAuthUser(
     name: args.name,
     email: args.email,
     privileges,
+    platformAdmin: bootstrapAdmin,
     accountStatus: "active",
   });
   if (bootstrapAdmin) {
@@ -395,11 +439,16 @@ export async function upsertProfileFromAuthUser(
     });
   }
   // Auto-join active organizations that opt new accounts in. Idempotent:
-  // skip any existing membership for (organization, profile).
-  const activeOrgs = await ctx.db
-    .query("organizations")
-    .withIndex("by_status", (q) => q.eq("status", "active"))
-    .collect();
+  // skip any existing membership for (organization, profile). Bounded
+  // fail-closed so a huge active-org set cannot truncate the scan silently.
+  const activeOrgs = assertBoundedRows(
+    await ctx.db
+      .query("organizations")
+      .withIndex("by_status", (q) => q.eq("status", "active"))
+      .take(MAX_AUTO_JOIN_ORGANIZATION_ROWS + 1),
+    MAX_AUTO_JOIN_ORGANIZATION_ROWS,
+    "Active organizations for profile auto-join",
+  );
   activeOrgs.sort(
     (a, b) =>
       a._creationTime - b._creationTime ||
@@ -437,8 +486,9 @@ export async function upsertProfileFromAuthUser(
 /**
  * Better Auth onUpdate sync: only name/email (and a BA-originated ban=true).
  * An unrelated Better Auth update-user call must NEVER clear or alter local
- * suspension state; unbanning is driven by guarded Convex mutations. Handles
- * a missing profile as a no-op, defaults nullish ban reasons to
+ * suspension state; unbanning is driven by guarded Convex mutations. Also
+ * heals the derived `platformAdmin` index flag on legacy rows it touches.
+ * Handles a missing profile as a no-op, defaults nullish ban reasons to
  * "No reason provided", and treats null/undefined expiry as permanent.
  */
 export async function syncProfileFromAuthUpdate(
@@ -450,12 +500,21 @@ export async function syncProfileFromAuthUpdate(
   const patch: {
     name?: string;
     email?: string;
+    platformAdmin?: boolean;
     accountStatus?: "active" | "suspended";
     banReason?: string | undefined;
     banExpiresAt?: number | undefined;
   } = {};
   if (profile.name !== args.name) patch.name = args.name;
   if (profile.email !== args.email) patch.email = args.email;
+  // Heal the derived admin index flag for legacy rows missing it whenever an
+  // auth update touches an existing profile (no privileges change here).
+  const nextPlatformAdmin = (profile.privileges ?? []).includes(
+    "platform.admin",
+  );
+  if (profile.platformAdmin !== nextPlatformAdmin) {
+    patch.platformAdmin = nextPlatformAdmin;
+  }
   if (args.banned === true) {
     patch.accountStatus = "suspended";
     patch.banReason = args.banReason ?? "No reason provided";
@@ -561,8 +620,9 @@ export async function syncAuthUserName(
 /**
  * Build the current-profile DTO from an authz-resolved viewer: strips the raw
  * `profilePic` storage id, resolves a gateway-safe `profilePicUrl`, includes
- * only active-organization memberships in deterministic order, and derives
- * the display-only legacy `role` via `displayLegacyRoleForActor` (never an
+ * only active-organization memberships in deterministic order (bounded
+ * fail-closed via `MAX_PROFILE_MEMBERSHIP_ROWS`), and derives the
+ * display-only legacy `role` via `displayLegacyRoleForActor` (never an
  * authorization decision; the authz wrapper already authenticated/screened
  * the actor).
  */
@@ -571,10 +631,14 @@ export async function getMyProfile(
   args: { actor: ProfileViewer },
 ): Promise<MyProfileDto> {
   const { actor } = args;
-  const memberships = await ctx.db
-    .query("memberships")
-    .withIndex("by_user", (q) => q.eq("userProfileId", actor.profile._id))
-    .collect();
+  const memberships = assertBoundedRows(
+    await ctx.db
+      .query("memberships")
+      .withIndex("by_user", (q) => q.eq("userProfileId", actor.profile._id))
+      .take(MAX_PROFILE_MEMBERSHIP_ROWS + 1),
+    MAX_PROFILE_MEMBERSHIP_ROWS,
+    "Memberships for own-profile summary",
+  );
   const orderedMemberships = [...memberships].sort(
     (a, b) =>
       a._creationTime - b._creationTime ||

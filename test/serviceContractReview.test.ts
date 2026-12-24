@@ -650,6 +650,7 @@ describe("service contract review (P3)", () => {
         name: "Nonmember Admin",
         email: "nonmember-admin@example.test",
         privileges: ["platform.admin"],
+        platformAdmin: true,
         accountStatus: "active",
       });
       return {

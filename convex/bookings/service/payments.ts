@@ -21,8 +21,13 @@ import {
   releaseGatewayFileClaimsByStorageIds,
 } from "../../filesGateway/service";
 import { writeAudit } from "../../lib/audit";
+import { assertBoundedRows } from "../../lib/boundedRows";
 import { emitDomainEvent } from "../events";
-import { loadBooking } from "./bookingsManage";
+import {
+  loadBooking,
+  MAX_BOOKING_CHILD_ROWS,
+  MAX_BOOKING_REFERENCE_ROWS,
+} from "./bookingsManage";
 import { BOOKING_WORKFLOWS, transitionBooking } from "./lifecycle";
 import { buildPaymentDto } from "./paymentDto";
 import {
@@ -167,11 +172,15 @@ export async function listPaymentsByBooking(
     bookingId: Id<"bookings">;
   },
 ): Promise<Array<Doc<"payments">>> {
-  const rows = await ctx.db
-    .query("payments")
-    .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
-    .order("asc")
-    .collect();
+  const rows = assertBoundedRows(
+    await ctx.db
+      .query("payments")
+      .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
+      .order("asc")
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking payments",
+  );
   return rows.filter(
     (payment) => payment.organizationId === args.organizationId,
   );
@@ -284,10 +293,14 @@ async function recomputeTotalPaid(
   ctx: { db: MutationCtx["db"] },
   booking: Doc<"bookings">,
 ): Promise<number> {
-  const payments = await ctx.db
-    .query("payments")
-    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-    .collect();
+  const payments = assertBoundedRows(
+    await ctx.db
+      .query("payments")
+      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking payments for paid total",
+  );
   const total = sumRecordedPayments(payments);
   await ctx.db.patch("bookings", booking._id, { totalPaidCents: total });
   return total;
@@ -424,15 +437,19 @@ async function updatePaymentMetadataRecord(
     patch.mode = args.mode;
   }
   if (args.reference !== undefined || args.mode !== undefined) {
-    const duplicates = await ctx.db
-      .query("payments")
-      .withIndex("by_org_mode_reference", (q) =>
-        q
-          .eq("organizationId", args.organizationId)
-          .eq("mode", nextMode)
-          .eq("reference", nextReference),
-      )
-      .collect();
+    const duplicates = assertBoundedRows(
+      await ctx.db
+        .query("payments")
+        .withIndex("by_org_mode_reference", (q) =>
+          q
+            .eq("organizationId", args.organizationId)
+            .eq("mode", nextMode)
+            .eq("reference", nextReference),
+        )
+        .take(MAX_BOOKING_REFERENCE_ROWS + 1),
+      MAX_BOOKING_REFERENCE_ROWS,
+      "Payment reference matches",
+    );
     if (
       duplicates.some(
         (p) =>
@@ -507,15 +524,19 @@ export async function recordPaymentRecord(
   // Replay lookup happens BEFORE booking-status and remaining-balance checks
   // so retrying the same request is idempotent even after staff confirmation
   // (unverified -> recorded) or after the booking auto-transitions to paid.
-  const duplicates = await ctx.db
-    .query("payments")
-    .withIndex("by_org_mode_reference", (q) =>
-      q
-        .eq("organizationId", input.organizationId)
-        .eq("mode", input.mode)
-        .eq("reference", reference),
-    )
-    .collect();
+  const duplicates = assertBoundedRows(
+    await ctx.db
+      .query("payments")
+      .withIndex("by_org_mode_reference", (q) =>
+        q
+          .eq("organizationId", input.organizationId)
+          .eq("mode", input.mode)
+          .eq("reference", reference),
+      )
+      .take(MAX_BOOKING_REFERENCE_ROWS + 1),
+    MAX_BOOKING_REFERENCE_ROWS,
+    "Payment reference matches",
+  );
   const duplicate = duplicates.find(
     (p) => p.kind === "payment" && p.status !== "void",
   );
@@ -576,16 +597,24 @@ export async function recordPaymentRecord(
   // Remaining-balance caps (recorded + pending-unverified count toward the
   // cap so a payment cannot be double-submitted past the total; unexpired
   // open payment intents also reserve balance).
-  const siblings = await ctx.db
-    .query("payments")
-    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-    .collect();
+  const siblings = assertBoundedRows(
+    await ctx.db
+      .query("payments")
+      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking payments for remaining balance",
+  );
   const committedCents = sumCommittedPayments(siblings);
   const now = Date.now();
-  const intents = await ctx.db
-    .query("paymentIntents")
-    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-    .collect();
+  const intents = assertBoundedRows(
+    await ctx.db
+      .query("paymentIntents")
+      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Payment intents for remaining balance",
+  );
   const reservedIntentsCents = sumReservedIntentCents(intents, {
     now,
     organizationId: input.organizationId,
@@ -884,10 +913,14 @@ export async function markBookingPaid(
   const allowedUploaderProfileIds = [
     ...new Set([actorProfileId, booking.participantProfileId]),
   ];
-  const allPayments = await ctx.db
-    .query("payments")
-    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-    .collect();
+  const allPayments = assertBoundedRows(
+    await ctx.db
+      .query("payments")
+      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking payments for mark-paid",
+  );
   const payments = allPayments.filter(
     (p) => p.organizationId === args.organizationId,
   );
@@ -1168,10 +1201,14 @@ export async function refundPayment(
       "Cannot refund a claimed booking; revert the claim first",
     );
   }
-  const siblings = await ctx.db
-    .query("payments")
-    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-    .collect();
+  const siblings = assertBoundedRows(
+    await ctx.db
+      .query("payments")
+      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking payments for refund guard",
+  );
   const alreadyRefunded = siblings
     .filter(
       (p) =>
