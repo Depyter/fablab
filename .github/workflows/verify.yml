@@ -42,3 +42,9 @@ jobs:
 
       - name: Quint protocol model checking (TLC, exhaustive small instance)
         run: bun run verify:quint
+
+      - name: Conformance (proofs/specs actually implemented in code)
+        run: bun run verify:conformance
+
+      - name: Conformance tool axioms (the checker, checked)
+        run: bun run verify:conformance:selftest

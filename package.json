@@ -29,7 +29,10 @@
     "verify:kernel": "vitest run shared/kernel.test.ts shared/schedule.test.ts shared/zonedTime.test.ts shared/engines.test.ts shared/verification.test.ts shared/eventKernel.test.ts shared/policy.test.ts shared/ical.test.ts shared/csv.test.ts shared/checkin.test.ts shared/feedback.test.ts shared/webhook.test.ts shared/paymentProvider.test.ts",
     "verify:z3": "node verification/z3-proofs.mjs",
     "verify:lemma": "lsc check --backend=dafny",
-    "verify:quint": "bunx -p @informalsystems/quint quint verify --backend tlc --main=phase1_protocol spec/phase1-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase2_protocol spec/phase2-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase3_bookings spec/phase3-bookings.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase4_protocol spec/phase4-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase5_protocol spec/phase5-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase6_protocol spec/phase6-protocol.qnt && bunx -p @informalsystems/quint quint verify --backend tlc --main=phase7_protocol spec/phase7-protocol.qnt",
+    "verify:quint": "bunx -p @informalsystems/quint@0.35.0 quint verify --backend tlc --main=phase1_protocol spec/phase1-protocol.qnt && bunx -p @informalsystems/quint@0.35.0 quint verify --backend tlc --main=phase2_protocol spec/phase2-protocol.qnt && bunx -p @informalsystems/quint@0.35.0 quint verify --backend tlc --main=phase3_bookings spec/phase3-bookings.qnt && bunx -p @informalsystems/quint@0.35.0 quint verify --backend tlc --main=phase4_protocol spec/phase4-protocol.qnt && bunx -p @informalsystems/quint@0.35.0 quint verify --backend tlc --main=phase5_protocol spec/phase5-protocol.qnt && bunx -p @informalsystems/quint@0.35.0 quint verify --backend tlc --main=phase6_protocol spec/phase6-protocol.qnt && bunx -p @informalsystems/quint@0.35.0 quint verify --backend tlc --main=phase7_protocol spec/phase7-protocol.qnt",
+    "verify:conformance": "verify-conformance",
+    "verify:conformance:heavy": "verify-conformance --heavy --no-simulate",
+    "verify:conformance:selftest": "verify-conformance --self-test",
     "cf-typegen": "cf workers types"
   },
   "dependencies": {
@@ -84,6 +87,7 @@
     "@cloudflare/vite-plugin": "^2.2.0",
     "@convex-dev/eslint-plugin": "^6.0.1",
     "@edge-runtime/vm": "^5.0.0",
+    "@fablab/verify-conformance": "file:packages/verify-conformance",
     "@rolldown/plugin-babel": "^0.3.2",
     "@tailwindcss/typography": "^0.5.20",
     "@tailwindcss/vite": "^4.3.5",
