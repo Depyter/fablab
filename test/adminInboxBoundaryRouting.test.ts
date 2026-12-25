@@ -89,10 +89,20 @@ describe("admin inbox boundary routing", () => {
   });
 
   test("outbox dead-letter projection preserves marker/legacy predicate and bounded scan semantics", async () => {
+    // Malformed marker-only row: still pending (consumedAt 0), not dead —
+    // the shared predicate requires consumption for both branches so the
+    // read projection and requeue agree.
     expect(
       isDeadLetteredDomainEvent({
         deadLetteredAt: 123,
         consumedAt: 0,
+        attempts: 0,
+      }),
+    ).toBe(false);
+    expect(
+      isDeadLetteredDomainEvent({
+        deadLetteredAt: 123,
+        consumedAt: 100,
         attempts: 0,
       }),
     ).toBe(true);
@@ -151,7 +161,7 @@ describe("admin inbox boundary routing", () => {
         });
       const deadId = await insertEvent({
         eventType: "booking.created",
-        consumedAt: 0,
+        consumedAt: now,
         attempts: 0,
         deadLetteredAt: now,
       });

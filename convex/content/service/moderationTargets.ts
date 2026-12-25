@@ -7,6 +7,14 @@
 // magic-byte/blob/image files gateway pipeline and fail-closes generic text
 // queue enqueue/retry while still exposing loadState/applyState pointer/clear
 // hooks for the shared state machine.
+//
+// Organization enforcement: when a caller supplies an organizationId, every
+// adapter rejects (loadState) or no-ops without touching the target row
+// (gatherTexts -> null, applyState -> false) when the loaded target belongs
+// to a different organization. Reads with an omitted organizationId keep the
+// legacy unscoped/probe behavior (queue worker paths always pass the task
+// organization and equality-check it above the adapter), but writes to
+// org-tagged targets require an explicit matching organizationId.
 import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
@@ -275,7 +283,102 @@ function stateFromDoc<
   };
 }
 
+/**
+ * Single error contract for a supplied-organization mismatch on loadState.
+ * The message intentionally contains both substrings queue callers already
+ * match on: enqueue/retry surface `not found in this organization`, while
+ * worker apply/failure paths surface `organization mismatch`. The foreign
+ * document is never returned or attached to the error.
+ */
+const TARGET_ORGANIZATION_MISMATCH_MESSAGE =
+  "Moderation target not found in this organization (organization mismatch)";
+
+function targetOrganizationMismatchError(): ConvexError<string> {
+  return new ConvexError(TARGET_ORGANIZATION_MISMATCH_MESSAGE);
+}
+
+/**
+ * Read-side organization match. An omitted organizationId is a legacy
+ * unscoped read and matches any tagged row. A supplied organizationId only
+ * mismatches a row that is itself tagged with a different organization:
+ * untagged rows (pre-claim fileRecords) are not a mismatch at the adapter
+ * level, although queue callers additionally equality-check the loaded
+ * organization against the enqueue/task organization above the adapter.
+ */
+function readOrganizationMatches(
+  expected: Id<"organizations"> | undefined,
+  actual: Id<"organizations"> | undefined,
+): boolean {
+  if (expected === undefined || actual === undefined) return true;
+  return expected === actual;
+}
+
+/**
+ * Write-side organization guard for applyState. Org-tagged targets require
+ * an explicit matching organizationId: a supplied mismatch and an omitted
+ * organization both fail closed as a no-op (the target row is left
+ * byte-identical). Untagged rows — only pre-claim fileRecords — may be
+ * written with either no organization context (untagged queue tasks) or a
+ * supplied one (the record adopts the organization when claimed later);
+ * a mismatch is only possible when both sides are defined.
+ */
+function writeOrganizationMatches(
+  expected: Id<"organizations"> | undefined,
+  actual: Id<"organizations"> | undefined,
+): boolean {
+  if (actual === undefined) return true;
+  return expected !== undefined && expected === actual;
+}
+
+async function probeOrgScopedDocument<TDoc>(
+  ctx: ModerationReadCtx,
+  skipOrganizationId: Id<"organizations"> | undefined,
+  fetchForOrganization: (
+    ctx: ModerationReadCtx,
+    organizationId: Id<"organizations">,
+  ) => Promise<TDoc | null>,
+): Promise<TDoc | null> {
+  // Provider lookup helpers are org-scoped, while legacy moderation paths
+  // accept a raw target id and need to distinguish missing rows from rows
+  // owned by another org. Probe active orgs through the identity service API
+  // instead of reading target tables directly.
+  const { organizations } = await listActiveOrganizations(ctx, {
+    limit: MAX_ACTIVE_ORGANIZATIONS_LIST,
+  });
+  for (const organization of organizations) {
+    if (organization._id === skipOrganizationId) continue;
+    const found = await fetchForOrganization(ctx, organization._id);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * Org-scoped document load for text gathering: a supplied organizationId
+ * only ever returns that organization's row (never a foreign row), while an
+ * omitted organizationId keeps the legacy probe across active orgs.
+ */
 async function loadOrgScopedDocument<TDoc>(
+  ctx: ModerationReadCtx,
+  organizationId: Id<"organizations"> | undefined,
+  fetchForOrganization: (
+    ctx: ModerationReadCtx,
+    organizationId: Id<"organizations">,
+  ) => Promise<TDoc | null>,
+): Promise<TDoc | null> {
+  if (organizationId !== undefined) {
+    return await fetchForOrganization(ctx, organizationId);
+  }
+  return await probeOrgScopedDocument(ctx, undefined, fetchForOrganization);
+}
+
+/**
+ * Org-scoped document load for loadState: like loadOrgScopedDocument, but a
+ * row that exists only under a different organization rejects with the
+ * shared mismatch error instead of leaking the foreign document/state, so
+ * queue callers keep distinguishing missing targets from cross-org ones.
+ */
+async function loadOrgScopedDocumentForState<TDoc>(
   ctx: ModerationReadCtx,
   organizationId: Id<"organizations"> | undefined,
   fetchForOrganization: (
@@ -286,20 +389,15 @@ async function loadOrgScopedDocument<TDoc>(
   if (organizationId !== undefined) {
     const scoped = await fetchForOrganization(ctx, organizationId);
     if (scoped) return scoped;
+    const foreign = await probeOrgScopedDocument(
+      ctx,
+      organizationId,
+      fetchForOrganization,
+    );
+    if (foreign) throw targetOrganizationMismatchError();
+    return null;
   }
-  // Provider lookup helpers are org-scoped, while legacy moderation paths
-  // accept a raw target id and need to distinguish missing rows from rows
-  // owned by another org. Probe active orgs through the identity service API
-  // instead of reading target tables directly.
-  const { organizations } = await listActiveOrganizations(ctx, {
-    limit: MAX_ACTIVE_ORGANIZATIONS_LIST,
-  });
-  for (const organization of organizations) {
-    if (organization._id === organizationId) continue;
-    const found = await fetchForOrganization(ctx, organization._id);
-    if (found) return found;
-  }
-  return null;
+  return await probeOrgScopedDocument(ctx, undefined, fetchForOrganization);
 }
 
 async function loadOrgScopedTexts(
@@ -311,14 +409,12 @@ async function loadOrgScopedTexts(
   ) => Promise<string[] | null>,
 ): Promise<string[] | null> {
   if (organizationId !== undefined) {
-    const scoped = await fetchForOrganization(ctx, organizationId);
-    if (scoped !== null) return scoped;
+    return await fetchForOrganization(ctx, organizationId);
   }
   const { organizations } = await listActiveOrganizations(ctx, {
     limit: MAX_ACTIVE_ORGANIZATIONS_LIST,
   });
   for (const organization of organizations) {
-    if (organization._id === organizationId) continue;
     const found = await fetchForOrganization(ctx, organization._id);
     if (found !== null) return found;
   }
@@ -375,20 +471,32 @@ function assertTargetTransition(
   );
 }
 
-async function assertAdapterApplyTransition(
+/**
+ * Pre-write guard shared by the text adapters: loads the target through the
+ * unscoped legacy read (so the real owning organization is visible to the
+ * guard), then fails closed as a no-op when the row is missing or the write
+ * organization does not match the tagged row (supplied mismatch or omitted
+ * organization). Legal-transition violations still throw via the strict
+ * adapter matrix. Returns true only when the caller may forward the write
+ * to the owning domain helper (which re-checks the organization itself).
+ */
+async function checkAdapterApplyAllowed(
   ctx: ModerationWriteCtx,
   targetType: ModerationTargetType,
   targetId: string,
   nextStatus: ModerationTargetStatus,
   organizationId?: Id<"organizations">,
-): Promise<void> {
+): Promise<boolean> {
   const state = await getModerationTargetAdapter(targetType).loadState(
     ctx,
     targetId,
-    organizationId,
   );
-  if (!state.exists) return;
+  if (!state.exists) return false;
+  if (!writeOrganizationMatches(organizationId, state.organizationId)) {
+    return false;
+  }
   assertTargetTransition(targetType, state.moderationStatus, nextStatus);
+  return true;
 }
 
 const eventTypeTargetAdapter: ModerationTargetAdapter<Doc<"eventTypes">> = {
@@ -398,7 +506,7 @@ const eventTypeTargetAdapter: ModerationTargetAdapter<Doc<"eventTypes">> = {
   async loadState(ctx, targetId, organizationId) {
     const id = ctx.db.normalizeId("eventTypes", targetId);
     if (!id) return { exists: false };
-    const doc = await loadOrgScopedDocument(
+    const doc = await loadOrgScopedDocumentForState(
       ctx,
       organizationId,
       async (readCtx, scopedOrganizationId) =>
@@ -426,16 +534,21 @@ const eventTypeTargetAdapter: ModerationTargetAdapter<Doc<"eventTypes">> = {
     const id = ctx.db.normalizeId("eventTypes", targetId);
     if (!id) return false;
     const statePatch = buildStatePatchArgs(patch);
-    await assertAdapterApplyTransition(
-      ctx,
-      "eventType",
-      targetId,
-      statePatch.moderationStatus,
-      organizationId,
-    );
+    if (
+      !(await checkAdapterApplyAllowed(
+        ctx,
+        "eventType",
+        targetId,
+        statePatch.moderationStatus,
+        organizationId,
+      ))
+    ) {
+      return false;
+    }
     return await applyEventTypeModerationState(ctx, {
       eventTypeId: id,
       ...statePatch,
+      ...(organizationId !== undefined ? { organizationId } : {}),
     });
   },
   async clearTaskReference(ctx, targetId, taskId) {
@@ -457,7 +570,7 @@ const catalogResourceTargetAdapter: ModerationTargetAdapter<
   async loadState(ctx, targetId, organizationId) {
     const id = ctx.db.normalizeId("catalogResources", targetId);
     if (!id) return { exists: false };
-    const doc = await loadOrgScopedDocument(
+    const doc = await loadOrgScopedDocumentForState(
       ctx,
       organizationId,
       async (readCtx, scopedOrganizationId) =>
@@ -486,16 +599,21 @@ const catalogResourceTargetAdapter: ModerationTargetAdapter<
     const id = ctx.db.normalizeId("catalogResources", targetId);
     if (!id) return false;
     const statePatch = buildStatePatchArgs(patch);
-    await assertAdapterApplyTransition(
-      ctx,
-      "catalogResource",
-      targetId,
-      statePatch.moderationStatus,
-      organizationId,
-    );
+    if (
+      !(await checkAdapterApplyAllowed(
+        ctx,
+        "catalogResource",
+        targetId,
+        statePatch.moderationStatus,
+        organizationId,
+      ))
+    ) {
+      return false;
+    }
     return await applyResourceModerationState(ctx, {
       resourceId: id,
       ...statePatch,
+      ...(organizationId !== undefined ? { organizationId } : {}),
     });
   },
   async clearTaskReference(ctx, targetId, taskId) {
@@ -517,7 +635,7 @@ const catalogMaterialTargetAdapter: ModerationTargetAdapter<
   async loadState(ctx, targetId, organizationId) {
     const id = ctx.db.normalizeId("catalogMaterials", targetId);
     if (!id) return { exists: false };
-    const doc = await loadOrgScopedDocument(
+    const doc = await loadOrgScopedDocumentForState(
       ctx,
       organizationId,
       async (readCtx, scopedOrganizationId) =>
@@ -546,16 +664,21 @@ const catalogMaterialTargetAdapter: ModerationTargetAdapter<
     const id = ctx.db.normalizeId("catalogMaterials", targetId);
     if (!id) return false;
     const statePatch = buildStatePatchArgs(patch);
-    await assertAdapterApplyTransition(
-      ctx,
-      "catalogMaterial",
-      targetId,
-      statePatch.moderationStatus,
-      organizationId,
-    );
+    if (
+      !(await checkAdapterApplyAllowed(
+        ctx,
+        "catalogMaterial",
+        targetId,
+        statePatch.moderationStatus,
+        organizationId,
+      ))
+    ) {
+      return false;
+    }
     return await applyMaterialModerationState(ctx, {
       materialId: id,
       ...statePatch,
+      ...(organizationId !== undefined ? { organizationId } : {}),
     });
   },
   async clearTaskReference(ctx, targetId, taskId) {
@@ -572,31 +695,44 @@ const bookingTargetAdapter: ModerationTargetAdapter<Doc<"bookings">> = {
   moderationTargetType: "booking",
   supportsGenericTextQueue: true,
   visibilityGate: (status) => isModerationVisible(status),
-  async loadState(ctx, targetId) {
+  async loadState(ctx, targetId, organizationId) {
     const id = ctx.db.normalizeId("bookings", targetId);
     if (!id) return { exists: false };
     const doc = await getBookingById(ctx, { bookingId: id });
-    return doc ? stateFromDoc(doc) : { exists: false };
+    if (!doc) return { exists: false };
+    if (!readOrganizationMatches(organizationId, doc.organizationId)) {
+      throw targetOrganizationMismatchError();
+    }
+    return stateFromDoc(doc);
   },
-  async gatherTexts(ctx, targetId) {
+  async gatherTexts(ctx, targetId, organizationId) {
     const id = ctx.db.normalizeId("bookings", targetId);
     if (!id) return null;
-    const doc = await getBookingById(ctx, { bookingId: id });
+    const doc = await getBookingById(ctx, {
+      bookingId: id,
+      ...(organizationId !== undefined ? { organizationId } : {}),
+    });
     return doc ? bookingModerationTexts(doc) : null;
   },
-  async applyState(ctx, targetId, patch) {
+  async applyState(ctx, targetId, patch, organizationId) {
     const id = ctx.db.normalizeId("bookings", targetId);
     if (!id) return false;
     const statePatch = buildStatePatchArgs(patch);
-    await assertAdapterApplyTransition(
-      ctx,
-      "booking",
-      targetId,
-      statePatch.moderationStatus,
-    );
+    if (
+      !(await checkAdapterApplyAllowed(
+        ctx,
+        "booking",
+        targetId,
+        statePatch.moderationStatus,
+        organizationId,
+      ))
+    ) {
+      return false;
+    }
     return await applyBookingModerationState(ctx, {
       bookingId: id,
       ...statePatch,
+      ...(organizationId !== undefined ? { organizationId } : {}),
     });
   },
   async clearTaskReference(ctx, targetId, taskId) {
@@ -614,28 +750,43 @@ const commsMessageTargetAdapter: ModerationTargetAdapter<Doc<"commsMessages">> =
     moderationTargetType: "commsMessage",
     supportsGenericTextQueue: true,
     visibilityGate: (status) => isModerationVisible(status),
-    async loadState(ctx, targetId) {
+    async loadState(ctx, targetId, organizationId) {
       const id = ctx.db.normalizeId("commsMessages", targetId);
       if (!id) return { exists: false };
       const doc = await getMessageInternal(ctx, { messageId: id });
-      return doc ? stateFromDoc(doc) : { exists: false };
+      if (!doc) return { exists: false };
+      if (!readOrganizationMatches(organizationId, doc.organizationId)) {
+        throw targetOrganizationMismatchError();
+      }
+      return stateFromDoc(doc);
     },
-    async gatherTexts(ctx, targetId) {
+    async gatherTexts(ctx, targetId, organizationId) {
       const id = ctx.db.normalizeId("commsMessages", targetId);
       if (!id) return null;
       const doc = await getMessageInternal(ctx, { messageId: id });
-      return doc ? commsMessageModerationTexts(doc) : null;
+      if (
+        !doc ||
+        !readOrganizationMatches(organizationId, doc.organizationId)
+      ) {
+        return null;
+      }
+      return commsMessageModerationTexts(doc);
     },
-    async applyState(ctx, targetId, patch) {
+    async applyState(ctx, targetId, patch, organizationId) {
       const id = ctx.db.normalizeId("commsMessages", targetId);
       if (!id) return false;
       const statePatch = buildStatePatchArgs(patch);
-      await assertAdapterApplyTransition(
-        ctx,
-        "commsMessage",
-        targetId,
-        statePatch.moderationStatus,
-      );
+      if (
+        !(await checkAdapterApplyAllowed(
+          ctx,
+          "commsMessage",
+          targetId,
+          statePatch.moderationStatus,
+          organizationId,
+        ))
+      ) {
+        return false;
+      }
       return await applyMessageModerationState(ctx, {
         messageId: id,
         moderationStatus: statePatch.moderationStatus,
@@ -643,6 +794,7 @@ const commsMessageTargetAdapter: ModerationTargetAdapter<Doc<"commsMessages">> =
         ...(Object.hasOwn(statePatch, "moderationTaskId")
           ? { moderationTaskId: statePatch.moderationTaskId }
           : {}),
+        ...(organizationId !== undefined ? { organizationId } : {}),
       });
     },
     async clearTaskReference(ctx, targetId, taskId) {
@@ -666,11 +818,18 @@ const fileRecordTargetAdapter: ModerationTargetAdapter<Doc<"fileRecords">> = {
     isFileModerationVisible(status, {
       allowSkipped: moderationBypassEnabled(),
     }),
-  async loadState(ctx, targetId) {
+  async loadState(ctx, targetId, organizationId) {
     const id = ctx.db.normalizeId("fileRecords", targetId);
     if (!id) return { exists: false };
     const doc = await getFileRecordById(ctx, id);
     if (!doc) return { exists: false };
+    // Mismatch only when both sides are defined: an untagged pre-claim
+    // record loaded with a supplied organization still loads here, while
+    // queue enqueue/task application equality-checks the loaded
+    // organization above the adapter before any write is forwarded.
+    if (!readOrganizationMatches(organizationId, doc.organizationId)) {
+      throw targetOrganizationMismatchError();
+    }
     return {
       exists: true,
       organizationId: doc.organizationId,
@@ -679,16 +838,19 @@ const fileRecordTargetAdapter: ModerationTargetAdapter<Doc<"fileRecords">> = {
       doc,
     };
   },
-  async gatherTexts(ctx, targetId) {
+  async gatherTexts(ctx, targetId, organizationId) {
     const id = ctx.db.normalizeId("fileRecords", targetId);
     if (!id) return null;
     const doc = await getFileRecordById(ctx, id);
     if (!doc) return null;
+    if (!readOrganizationMatches(organizationId, doc.organizationId)) {
+      return null;
+    }
     throw new ConvexError(
       "fileRecord targets use the files gateway moderation pipeline and do not support generic text moderation",
     );
   },
-  async applyState(ctx, targetId, patch) {
+  async applyState(ctx, targetId, patch, organizationId) {
     const id = ctx.db.normalizeId("fileRecords", targetId);
     if (!id) return false;
     if (!isFileModerationStatus(patch.moderationStatus)) {
@@ -698,6 +860,13 @@ const fileRecordTargetAdapter: ModerationTargetAdapter<Doc<"fileRecords">> = {
     }
     const record = await getFileRecordById(ctx, id);
     if (!record) return false;
+    // applyFileModeration has no organization parameter, so the adapter is
+    // the org guard here: both-defined mismatches and omitted-organization
+    // writes to tagged records no-op; untagged records accept either the
+    // untagged queue context or a supplied organization (see loadState).
+    if (!writeOrganizationMatches(organizationId, record.organizationId)) {
+      return false;
+    }
     assertTargetTransition(
       "fileRecord",
       record.moderationStatus,

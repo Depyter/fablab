@@ -24,10 +24,23 @@ const INVITE_TTL_MS = 7 * 24 * 3600_000;
 export const MAX_ORG_MEMBERSHIP_LIST_LIMIT = MAX_LIST_SCAN;
 /** Fail-closed cap for role-membership aggregates (last-owner guards). */
 const MAX_ROLE_MEMBERSHIP_SCAN = 1000;
-/** Fail-closed cap for default-org membership resolution per profile. */
-const MAX_DEFAULT_ORG_MEMBERSHIP_SCAN = 1000;
+/**
+ * Absolute safety bound for default-org membership resolution per profile.
+ * Resolution scans the `by_user` index oldest-first in small keyset batches
+ * and only fails closed once this many rows have been scanned without finding
+ * an active membership in an active organization.
+ */
+const MAX_DEFAULT_ORG_MEMBERSHIP_SCAN = 10000;
+/** Batch size for the keyset default-org membership scan. */
+const DEFAULT_ORG_MEMBERSHIP_PAGE_SIZE = 100;
 /** Fail-closed cap for invitations checked per organization+email. */
 const MAX_ORG_EMAIL_INVITATION_SCAN = 1000;
+/**
+ * Search window for the invite duplicate check: fetch one row past the
+ * 100-candidate threshold so an exact match buried beyond the window fails
+ * closed instead of silently inviting a possible existing member.
+ */
+const INVITE_PROFILE_SEARCH_WINDOW = 101;
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 
@@ -232,18 +245,15 @@ export async function listOrgMembershipsByRole(
     .take(limit);
 }
 
-function compareMembershipIds(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
-}
-
 /**
  * Resolve a profile's default organization membership: the oldest active
  * membership (by `_creationTime`, then `_id`) whose organization exists and is
- * active. Scans the profile's rows via the `by_user` index, skips suspended
- * memberships, skips missing/archived organizations, and returns `null` when
- * no active membership points at an active organization. Mirrors
+ * active. Scans the profile's rows via the `by_user` index in ascending
+ * (oldest-first) index order in small keyset batches — never loading every
+ * row at once — skipping suspended memberships and missing/archived
+ * organizations, and returns `null` when no active membership points at an
+ * active organization. Fails closed only after scanning
+ * `MAX_DEFAULT_ORG_MEMBERSHIP_SCAN` rows without a match. Mirrors
  * `lib/authz` actor default-org resolution.
  */
 export async function resolveDefaultOrganizationMembershipForProfile(
@@ -253,30 +263,57 @@ export async function resolveDefaultOrganizationMembershipForProfile(
   membership: Doc<"memberships">;
   organization: Doc<"organizations">;
 } | null> {
-  const memberships = assertBoundedRows(
-    await ctx.db
+  // Keyset batches via .take(), not .paginate(): Convex allows only one
+  // paginated query per query execution, and this resolver runs inside
+  // authzQuery/authzMutation wrappers. The index range seeks to the cursor
+  // (_creationTime, then _id) like listActiveOrganizations.
+  let cursor: { creationTime: number; id: Id<"memberships"> } | null = null;
+  let scanned = 0;
+  while (true) {
+    const rows = await ctx.db
       .query("memberships")
-      .withIndex("by_user", (q) => q.eq("userProfileId", userProfileId))
-      .take(MAX_DEFAULT_ORG_MEMBERSHIP_SCAN + 1),
-    MAX_DEFAULT_ORG_MEMBERSHIP_SCAN,
-    "Memberships for default organization resolution",
-  );
-  const active = memberships
-    .filter((membership) => membership.status === "active")
-    .sort(
-      (a, b) =>
-        a._creationTime - b._creationTime || compareMembershipIds(a._id, b._id),
-    );
-  for (const membership of active) {
-    const organization = await getOrganizationById(
-      ctx,
-      membership.organizationId,
-    );
-    if (organization && isOrganizationActive(organization)) {
-      return { membership, organization };
+      .withIndex("by_user", (q) => {
+        const base = q.eq("userProfileId", userProfileId);
+        return cursor !== null
+          ? base.gte("_creationTime", cursor.creationTime)
+          : base;
+      })
+      .order("asc")
+      // Keyset cursor tie-break skips rows at or before the cursor;
+      // the index range already seeks to the cursor key.
+      // eslint-disable-next-line @convex-dev/no-filter-in-query
+      .filter((q) => {
+        if (cursor === null) return true;
+        return q.or(
+          q.gt(q.field("_creationTime"), cursor.creationTime),
+          q.and(
+            q.eq(q.field("_creationTime"), cursor.creationTime),
+            q.gt(q.field("_id"), cursor.id),
+          ),
+        );
+      })
+      .take(DEFAULT_ORG_MEMBERSHIP_PAGE_SIZE);
+    for (const membership of rows) {
+      scanned++;
+      if (scanned > MAX_DEFAULT_ORG_MEMBERSHIP_SCAN) {
+        throw new ConvexError(
+          `Memberships for default organization resolution exceeds the maximum of ${MAX_DEFAULT_ORG_MEMBERSHIP_SCAN} rows; archive old memberships`,
+        );
+      }
+      if (membership.status !== "active") continue;
+      const organization = await getOrganizationById(
+        ctx,
+        membership.organizationId,
+      );
+      if (organization && isOrganizationActive(organization)) {
+        return { membership, organization };
+      }
     }
+    if (rows.length < DEFAULT_ORG_MEMBERSHIP_PAGE_SIZE) return null;
+    const last = rows[rows.length - 1];
+    if (last === undefined) return null;
+    cursor = { creationTime: last._creationTime, id: last._id };
   }
-  return null;
 }
 
 /** Backwards-compatible alias for `resolveDefaultOrganizationMembershipForProfile`. */
@@ -463,7 +500,9 @@ export async function getInvitationById(
  * the email, rejects profiles that already belong to the organization
  * (preferring active non-deleted matches when duplicate profiles exist), and
  * rejects a duplicate unexpired pending invitation for the same org/email.
- * Writes the `member.invited` audit row.
+ * Fails closed when the bounded profile search window fills without an exact
+ * match, rather than risking an invite to a possible existing member buried
+ * past the window. Writes the `member.invited` audit row.
  */
 export async function inviteMember(
   ctx: Pick<MutationCtx, "db">,
@@ -473,13 +512,24 @@ export async function inviteMember(
 
   // Bounded search-index lookup followed by an exact case-insensitive match
   // (the search index can return partial token matches/false positives).
+  // Fail closed when the window fills without an exact match: the true
+  // profile may sit just past a crowd of decoys sharing search tokens, and
+  // inviting anyway could duplicate an existing member.
   const candidates = await ctx.db
     .query("userProfile")
     .withSearchIndex("search_email", (q) => q.search("email", email))
-    .take(10);
+    .take(INVITE_PROFILE_SEARCH_WINDOW);
   const matchingProfiles = candidates.filter(
     (p) => p.email.trim().toLowerCase() === email,
   );
+  if (
+    matchingProfiles.length === 0 &&
+    candidates.length >= INVITE_PROFILE_SEARCH_WINDOW
+  ) {
+    throw new ConvexError(
+      "Too many matching profiles for this email to safely check membership; invitation rejected",
+    );
+  }
   // Deleted tombstones share emails with re-created accounts. Prefer active
   // non-deleted profiles; ignore tombstoned duplicates for membership checks.
   const nonDeleted = matchingProfiles.filter(
@@ -778,8 +828,10 @@ export async function updateMemberRole(
  * Remove an organization membership. Enforces owner/platform-admin guards and
  * the last-owner removal guard. Offboarding also removes the target profile's
  * direct comms memberships in the same transaction through the comms service
- * so a later re-invite cannot regain access to private conversations. Writes
- * the `member.removed` audit row with a profile/email/role snapshot.
+ * so a later re-invite cannot regain access to private conversations, and
+ * expires any still-pending invitations for the target profile's email in
+ * this organization so a stale invite cannot recreate the membership.
+ * Writes the `member.removed` audit row with a profile/email/role snapshot.
  */
 export async function removeMember(
   ctx: Pick<MutationCtx, "db">,
@@ -811,6 +863,28 @@ export async function removeMember(
     organizationId: args.organizationId,
     userProfileId: target.userProfileId,
   });
+  // Expire pending invitations for the removed profile's email in this org
+  // (same transaction, bounded + fail-closed like archiveOrganization) so
+  // accepting a stale invite cannot recreate the just-removed membership.
+  const targetEmail = targetProfile?.email.trim().toLowerCase() ?? "";
+  if (targetEmail !== "") {
+    const orgEmailInvitations = assertBoundedRows(
+      await ctx.db
+        .query("invitations")
+        .withIndex("by_org_email", (q) =>
+          q.eq("organizationId", args.organizationId).eq("email", targetEmail),
+        )
+        .take(MAX_ORG_EMAIL_INVITATION_SCAN + 1),
+      MAX_ORG_EMAIL_INVITATION_SCAN,
+      "Invitations for removed member email",
+    );
+    for (const invitation of orgEmailInvitations) {
+      if (invitation.status !== "pending") continue;
+      await ctx.db.patch("invitations", invitation._id, {
+        status: "expired",
+      });
+    }
+  }
   await writeAudit(ctx, {
     organizationId: args.organizationId,
     actorProfileId: args.actorProfileId,

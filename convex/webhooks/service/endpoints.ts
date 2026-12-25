@@ -307,6 +307,28 @@ export function isFailedWebhookDelivery<
 }
 
 /**
+ * Effective revision of a webhook endpoint row. Legacy rows written before
+ * revisioning have no `revision` field and are treated as revision 0; the
+ * first delivery-affecting update bumps the stored revision to 1.
+ */
+export function webhookEndpointRevision(
+  endpoint: Pick<Doc<"webhookEndpoints">, "revision">,
+): number {
+  return endpoint.revision ?? 0;
+}
+
+/**
+ * Effective revision captured by a webhook delivery row. Legacy rows written
+ * before revisioning (or seeded without one) are treated as revision 0, so
+ * they become stale as soon as their endpoint's revision is bumped.
+ */
+export function webhookDeliveryRevision(
+  delivery: Pick<Doc<"webhookDeliveries">, "revision">,
+): number {
+  return delivery.revision ?? 0;
+}
+
+/**
  * Delivery worker projection of a webhook endpoint, including the signing
  * secret. Internal-only; never return this shape to clients.
  */
@@ -317,6 +339,7 @@ export interface WebhookEndpointForDelivery {
   secret: string;
   active: boolean;
   events: string[];
+  revision: number;
 }
 
 /**
@@ -327,6 +350,7 @@ export interface WebhookEndpointRoutingRecord {
   organizationId: Id<"organizations">;
   active: boolean;
   events: string[];
+  revision: number;
 }
 
 /**
@@ -360,6 +384,7 @@ export async function getWebhookEndpointForDelivery(
     secret: endpoint.secret,
     active: endpoint.active,
     events: endpoint.events,
+    revision: webhookEndpointRevision(endpoint),
   };
 }
 
@@ -397,6 +422,7 @@ export async function listActiveWebhookEndpointsForOrg(
       organizationId: row.organizationId,
       active: row.active,
       events: row.events,
+      revision: webhookEndpointRevision(row),
     }));
 }
 
@@ -488,6 +514,10 @@ export async function enqueueWebhookDeliveriesForEvent(
       status: "pending",
       attempts: 0,
       nextAttemptAt: args.now,
+      // Capture the endpoint revision at enqueue: if the endpoint's URL,
+      // events, active state, or secret changes afterwards the revision
+      // bump makes this row stale before it can ever be sent.
+      revision: endpoint.revision,
     });
     enqueued++;
   }
@@ -539,6 +569,7 @@ export async function createWebhookEndpointForOrg(
     secret,
     active: true,
     events,
+    revision: 0,
   });
   await writeAudit(ctx, {
     organizationId: args.organizationId,
@@ -588,19 +619,33 @@ async function requireWebhookEndpointInOrg(
   return endpoint;
 }
 
+interface PendingDeliveriesBatchResult {
+  removed: number;
+  scanned: number;
+}
+
 /**
- * Delete up to `limit` pending/failed deliveries for one endpoint using the
- * `by_status_endpoint` index so terminal delivered/deadLetter rows are never
- * scanned and cannot consume the batch budget. Only rows belonging to
- * `endpointId` are considered.
+ * Delete pending/failed deliveries for one endpoint whose captured revision
+ * is below `cutoffRevision` (i.e. enqueued before the revision bump that
+ * scheduled this cleanup), using the `by_status_endpoint` index so terminal
+ * delivered/deadLetter rows are never scanned. The scan stays bounded:
+ * at most `limit` rows are read via `take`, with the revision filter applied
+ * in memory, so rows enqueued after the update (revision >= cutoff, in
+ * particular rows at the endpoint's current revision) are never deleted by
+ * a stale continuation. Callers reschedule a continuation only when this
+ * batch both removed rows and filled its scan budget, so continuations
+ * always make progress and terminate. Only rows belonging to `endpointId`
+ * are considered.
  */
 async function deletePendingEndpointDeliveriesBatch(
   ctx: WriteDbCtx,
   endpointId: Id<"webhookEndpoints">,
   limit: number,
-): Promise<number> {
+  cutoffRevision: number,
+): Promise<PendingDeliveriesBatchResult> {
   let remaining = limit;
   let removed = 0;
+  let scanned = 0;
   for (const status of ["pending", "failed"] as const) {
     if (remaining <= 0) break;
     const rows = await ctx.db
@@ -609,23 +654,39 @@ async function deletePendingEndpointDeliveriesBatch(
         q.eq("status", status).eq("endpointId", endpointId),
       )
       .take(remaining);
-    for (const row of rows) {
-      await ctx.db.delete("webhookDeliveries", row._id);
-    }
-    removed += rows.length;
+    scanned += rows.length;
     remaining -= rows.length;
+    for (const row of rows) {
+      if (webhookDeliveryRevision(row) >= cutoffRevision) continue;
+      await ctx.db.delete("webhookDeliveries", row._id);
+      removed++;
+    }
   }
-  return removed;
+  return { removed, scanned };
+}
+
+function batchNeedsContinuation(
+  batch: PendingDeliveriesBatchResult,
+  limit: number,
+): boolean {
+  return batch.removed > 0 && batch.scanned >= limit;
 }
 
 async function scheduleEndpointDeliveryCleanupContinuation(
   ctx: DeliveryCascadeCtx,
   endpointId: Id<"webhookEndpoints">,
+  cutoffRevision?: number,
 ): Promise<void> {
   await ctx.scheduler.runAfter(
     0,
     internal.webhooks.endpoints.deleteWebhookEndpointDeliveriesBatch,
-    { endpointId },
+    cutoffRevision === undefined
+      ? { endpointId }
+      : {
+          endpointId,
+          beforeRevision: cutoffRevision,
+          currentRevision: cutoffRevision,
+        },
   );
 }
 
@@ -644,12 +705,18 @@ export interface UpdateWebhookEndpointForOrgArgs {
  * Org-scoped endpoint update. Validates the existing endpoint ownership and
  * each provided field, returns `{ endpointId }` without writes when the patch
  * is empty (omitted description is a no-op; blank description clears it).
- * Patches the row, then removes pending/failed deliveries in a bounded batch
- * (max 100 rows via `by_status_endpoint`, never scanning delivered/deadLetter
- * terminals) when the URL or events changed or the endpoint was deactivated,
- * leaving terminal rows intact. When the bounded batch is full, a scheduled
- * continuation (`deleteWebhookEndpointDeliveriesBatch`) drains the remaining
- * cancellable rows while this mutation still returns immediately. Writes the
+ * Patches the row, incrementing the endpoint `revision` whenever the update
+ * changes delivery-relevant configuration (URL, event subscription, or
+ * active state — deactivation and reactivation both bump, so rows queued
+ * before either transition stay stale afterwards). Then removes
+ * pending/failed deliveries from before the bump in a bounded batch
+ * (max 100 rows scanned via `by_status_endpoint`, revision-filtered in
+ * memory, never scanning delivered/deadLetter terminals) when the URL or
+ * events changed or the active state was affected, leaving terminal rows
+ * and rows enqueued at/after the new revision intact. When the bounded
+ * batch is full, a scheduled continuation (`deleteWebhookEndpointDeliveriesBatch`
+ * carrying the `beforeRevision` cutoff) drains the remaining pre-bump rows
+ * while this mutation still returns immediately. Writes the
  * `webhookEndpoint.updated` audit row with changed keys, sanitized effective
  * URL, effective events/active state, and the inline `cancelledDeliveries`
  * count; continuation batches audit their own cancelled counts under
@@ -682,20 +749,38 @@ export async function updateWebhookEndpointForOrg(
     (patch.events.length !== endpoint.events.length ||
       patch.events.some((event, index) => event !== endpoint.events[index]));
   const deactivated = patch.active === false;
-  await ctx.db.patch("webhookEndpoints", endpoint._id, patch);
+  const activeChanged =
+    patch.active !== undefined && patch.active !== endpoint.active;
+  // URL/event/active changes invalidate queued deliveries: bump the
+  // revision first so every row enqueued before this update is stale
+  // (claim/authorize reject it even if cleanup has not reached it yet),
+  // then remove a bounded pre-bump batch inline.
+  const invalidatesQueuedDeliveries =
+    urlChanged || eventsChanged || deactivated || activeChanged;
+  const newRevision = webhookEndpointRevision(endpoint) + 1;
+  await ctx.db.patch("webhookEndpoints", endpoint._id, {
+    ...patch,
+    ...(invalidatesQueuedDeliveries ? { revision: newRevision } : {}),
+  });
   let cancelledDeliveries = 0;
-  if (urlChanged || eventsChanged || deactivated) {
-    // URL/event subscription changes and deactivation invalidate queued
-    // deliveries; remove a bounded pending/failed batch immediately so this
-    // update/deactivation returns promptly, then drain larger backlogs via
-    // scheduled continuation batches.
-    cancelledDeliveries = await deletePendingEndpointDeliveriesBatch(
+  if (invalidatesQueuedDeliveries) {
+    // URL/event subscription changes and active-state transitions invalidate
+    // queued deliveries; remove a bounded pending/failed batch immediately
+    // so this update/deactivation returns promptly, then drain larger
+    // backlogs via scheduled continuation batches carrying the cutoff.
+    const batch = await deletePendingEndpointDeliveriesBatch(
       ctx,
       endpoint._id,
       CANCEL_DELIVERIES_BATCH_SIZE,
+      newRevision,
     );
-    if (cancelledDeliveries === CANCEL_DELIVERIES_BATCH_SIZE) {
-      await scheduleEndpointDeliveryCleanupContinuation(ctx, endpoint._id);
+    cancelledDeliveries = batch.removed;
+    if (batchNeedsContinuation(batch, CANCEL_DELIVERIES_BATCH_SIZE)) {
+      await scheduleEndpointDeliveryCleanupContinuation(
+        ctx,
+        endpoint._id,
+        newRevision,
+      );
     }
   }
   const effectiveUrl = patch.url ?? endpoint.url;
@@ -720,11 +805,12 @@ export interface RotateWebhookSecretForOrgArgs {
 }
 
 /**
- * Rotate an org-scoped endpoint's signing secret, persist it, and write the
- * `webhookEndpoint.secretRotated` audit row containing only the sanitized URL
- * (never either secret). Returns the new plaintext secret once. Pending
- * deliveries are not cancelled here; stale snapshots are rejected later by
- * delivery authorization.
+ * Rotate an org-scoped endpoint's signing secret, bump the endpoint
+ * revision, persist it, and write the `webhookEndpoint.secretRotated` audit
+ * row containing only the sanitized URL (never either secret). Returns the
+ * new plaintext secret once. Pending deliveries are not cancelled here;
+ * rows enqueued before the bump are stale-revision and are rejected later
+ * by delivery claim/authorization (as are stale secret snapshots).
  */
 export async function rotateWebhookSecretForOrg(
   ctx: WriteDbCtx,
@@ -735,7 +821,10 @@ export async function rotateWebhookSecretForOrg(
     endpointId: args.endpointId,
   });
   const secret = generateWebhookSecret();
-  await ctx.db.patch("webhookEndpoints", endpoint._id, { secret });
+  await ctx.db.patch("webhookEndpoints", endpoint._id, {
+    secret,
+    revision: webhookEndpointRevision(endpoint) + 1,
+  });
   await writeAudit(ctx, {
     organizationId: args.organizationId,
     actorProfileId: args.actorProfileId,
@@ -789,17 +878,44 @@ export async function deleteWebhookEndpointForOrg(
 /** Arguments for `deleteWebhookEndpointDeliveriesBatch`. */
 export interface DeleteWebhookEndpointDeliveriesBatchArgs {
   endpointId: Id<"webhookEndpoints">;
+  /**
+   * Revision cutoff scheduled by the update that owns this cleanup: only
+   * pending/failed rows enqueued before this revision are deleted. Rows at
+   * or after the cutoff — in particular rows enqueued after the update at
+   * the endpoint's then-current revision — always survive. `currentRevision`
+   * is accepted as an alias for the same cutoff. When neither is supplied
+   * the endpoint's current revision is the cutoff.
+   */
+  beforeRevision?: number;
+  currentRevision?: number;
+}
+
+function resolveCleanupCutoffRevision(
+  args: DeleteWebhookEndpointDeliveriesBatchArgs,
+  currentRevision: number,
+): number {
+  const supplied = args.beforeRevision ?? args.currentRevision;
+  if (supplied === undefined) return currentRevision;
+  if (!Number.isSafeInteger(supplied) || supplied < 0) {
+    throw new ConvexError("beforeRevision must be a non-negative integer");
+  }
+  // Never delete rows at or after the endpoint's current revision, even if
+  // a stale continuation carries an overshooting cutoff.
+  return Math.min(supplied, currentRevision);
 }
 
 /**
  * Internal bounded delivery cleanup mutation shared by both cleanup paths.
  * When the endpoint still exists this is a continuation of an endpoint
- * update/deactivation cancellation: remove up to 100 pending/failed rows via
+ * update cancellation: remove up to 100 scanned pending/failed rows via
  * `by_status_endpoint` (never scanning or deleting delivered/deadLetter
- * terminal rows), reschedule when the full batch was consumed, and audit the
- * batch under `webhookEndpoint.deliveriesCancelled`. When the endpoint no
- * longer exists this is the endpoint-delete cascade: delete up to 100 rows of
- * any status in `by_endpoint` order and reschedule when the batch was full.
+ * terminal rows) whose revision is below the cutoff (`beforeRevision` /
+ * `currentRevision` from the scheduling update, else the endpoint's current
+ * revision), reschedule with the same cutoff when the batch removed rows
+ * and filled its scan budget, and audit the batch under
+ * `webhookEndpoint.deliveriesCancelled`. When the endpoint no longer exists
+ * this is the endpoint-delete cascade: delete up to 100 rows of any status
+ * in `by_endpoint` order and reschedule when the batch was full.
  * Returns `{ removed }`.
  */
 export async function deleteWebhookEndpointDeliveriesBatch(
@@ -808,13 +924,23 @@ export async function deleteWebhookEndpointDeliveriesBatch(
 ): Promise<{ removed: number }> {
   const endpoint = await ctx.db.get("webhookEndpoints", args.endpointId);
   if (endpoint) {
-    const removed = await deletePendingEndpointDeliveriesBatch(
+    const cutoffRevision = resolveCleanupCutoffRevision(
+      args,
+      webhookEndpointRevision(endpoint),
+    );
+    const batch = await deletePendingEndpointDeliveriesBatch(
       ctx,
       endpoint._id,
       CANCEL_DELIVERIES_BATCH_SIZE,
+      cutoffRevision,
     );
-    if (removed === CANCEL_DELIVERIES_BATCH_SIZE) {
-      await scheduleEndpointDeliveryCleanupContinuation(ctx, endpoint._id);
+    const removed = batch.removed;
+    if (batchNeedsContinuation(batch, CANCEL_DELIVERIES_BATCH_SIZE)) {
+      await scheduleEndpointDeliveryCleanupContinuation(
+        ctx,
+        endpoint._id,
+        cutoffRevision,
+      );
     }
     if (removed > 0) {
       await writeAudit(ctx, {

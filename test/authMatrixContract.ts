@@ -1194,7 +1194,7 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     "api.filesGateway.files.trackUpload",
     "filesGateway.files",
     "trackUpload",
-    "authzMutation",
+    "authzAction",
     "authenticated",
     true,
     true,

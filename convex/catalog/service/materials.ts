@@ -7,7 +7,11 @@ import { ConvexError } from "convex/values";
 import { applyStockMovement, deriveStockStatus } from "../../../shared/ledger";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
-import { listBookingMaterialsByOrgMaterial } from "../../bookings/service";
+import {
+  getBookingById,
+  getBookingLineById,
+  listBookingMaterialsByOrgMaterial,
+} from "../../bookings/service";
 import {
   assertMaxLength,
   catalogMaterialModerationTexts,
@@ -32,6 +36,14 @@ import {
 } from "../../lib/moderationState";
 
 const MAX_CATALOG_LIST = 500;
+/**
+ * Absolute scanned-row safety bound for non-staff viewer lists. The
+ * returned-row cap is `MAX_CATALOG_LIST`; this bound caps how many raw
+ * (mostly moderation-hidden) rows one listing may scan before failing
+ * closed.
+ */
+const MAX_CATALOG_VIEWER_SCAN = 10000;
+const CATALOG_VIEWER_BATCH = 100;
 const MAX_CATALOG_BULK_IDS = 500;
 /** Hard cap for bounded stock ledger scans/counts. */
 export const MAX_STOCK_MOVEMENT_SCAN = 2000;
@@ -999,8 +1011,41 @@ export async function deleteMaterial(
   }
   const materialRows = materialScan.rows;
   // Service bookings may create zero-quantity material snapshot rows;
-  // only rows that actually reserve stock block deletion.
-  if (materialRows.some((row) => row.quantityMilli > 0)) {
+  // only rows that actually reserve stock block deletion. Positive rows
+  // whose booking is cancelled/rejected are skipped (mirroring
+  // `deleteResource`): they no longer reserve stock, while live/completed
+  // (and missing/foreign) bookings still block deletion.
+  const bookingCache = new Map<Id<"bookings">, Doc<"bookings"> | null>();
+  const lineCache = new Map<Id<"bookingLines">, Doc<"bookingLines"> | null>();
+  for (const row of materialRows) {
+    if (row.quantityMilli <= 0) continue;
+    let line = lineCache.get(row.bookingLineId);
+    if (line === undefined) {
+      line = await getBookingLineById(ctx, {
+        organizationId: args.organizationId,
+        lineId: row.bookingLineId,
+      });
+      lineCache.set(row.bookingLineId, line);
+    }
+    if (!line) {
+      throw new ConvexError(
+        "Material is referenced by booking materials; remove those references first.",
+      );
+    }
+    let booking = bookingCache.get(line.bookingId);
+    if (booking === undefined) {
+      booking = await getBookingById(ctx, {
+        bookingId: line.bookingId,
+        organizationId: args.organizationId,
+      });
+      bookingCache.set(line.bookingId, booking);
+    }
+    if (
+      booking &&
+      (booking.status === "cancelled" || booking.status === "rejected")
+    ) {
+      continue;
+    }
     throw new ConvexError(
       "Material is referenced by booking materials; remove those references first.",
     );
@@ -1028,21 +1073,66 @@ export interface ListMaterialsForViewerArgs {
 }
 
 /**
- * Bounded list query for a viewer: staff see all moderation states and
- * moderation metadata plus stock/cost/threshold fields; non-staff see only
- * publicly visible materials with the reduced DTO and metadata stripped. Image
- * references resolve through the files gateway.
+ * Collect up to `MAX_CATALOG_LIST` moderation-visible materials for a
+ * non-staff viewer by paging the `by_org_category` index with the
+ * `listMaterialDocsPage` keyset (category, creation time, id) in batches,
+ * so hidden pending/flagged rows never consume the returned-row cap and
+ * the category/creation order matches the raw list order. Scanning more
+ * than `MAX_CATALOG_VIEWER_SCAN` raw rows fails closed.
+ */
+async function listVisibleMaterialDocsForViewer(
+  ctx: ReadCtx,
+  args: { organizationId: Id<"organizations"> },
+): Promise<Array<Doc<"catalogMaterials">>> {
+  const visible: Array<Doc<"catalogMaterials">> = [];
+  let scanned = 0;
+  let cursor: string | undefined;
+  while (visible.length < MAX_CATALOG_LIST) {
+    const page = await listMaterialDocsPage(ctx, {
+      organizationId: args.organizationId,
+      limit: CATALOG_VIEWER_BATCH,
+      ...(cursor !== undefined ? { cursor } : {}),
+    });
+    scanned += page.rows.length;
+    if (scanned > MAX_CATALOG_VIEWER_SCAN) {
+      throw new ConvexError(
+        `Too many catalog materials to list for viewer (max ${MAX_CATALOG_VIEWER_SCAN} scanned)`,
+      );
+    }
+    for (const row of page.rows) {
+      if (isModerationVisible(row.moderationStatus)) {
+        visible.push(row);
+        if (visible.length >= MAX_CATALOG_LIST) break;
+      }
+    }
+    if (!page.truncated) break;
+    if (page.nextCursor === undefined) {
+      throw new ConvexError(
+        "Catalog material page is truncated without a continuation cursor",
+      );
+    }
+    cursor = page.nextCursor;
+  }
+  return visible;
+}
+
+/**
+ * Bounded list query for a viewer: staff keep the existing documented cap
+ * (first `MAX_CATALOG_LIST` raw rows, all moderation states, metadata plus
+ * stock/cost/threshold fields); non-staff collect only publicly visible
+ * materials up to the same returned-row cap via keyset batches, so hidden
+ * rows cannot displace visible ones, with the reduced DTO and metadata
+ * stripped. Image references resolve through the files gateway.
  */
 export async function listMaterialsForViewer(
   ctx: ReadStorageCtx,
   args: ListMaterialsForViewerArgs,
 ): Promise<MaterialDto[]> {
-  const rows = await listMaterialDocs(ctx, {
-    organizationId: args.organizationId,
-  });
   const visible = args.viewerIsStaff
-    ? rows
-    : rows.filter((r) => isModerationVisible(r.moderationStatus));
+    ? await listMaterialDocs(ctx, { organizationId: args.organizationId })
+    : await listVisibleMaterialDocsForViewer(ctx, {
+        organizationId: args.organizationId,
+      });
   const out = [];
   for (const r of visible) {
     const image = await resolveMaterialImage(ctx, r);

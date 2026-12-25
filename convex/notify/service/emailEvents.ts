@@ -6,6 +6,7 @@ import type { EmailEvent, EmailId } from "@convex-dev/resend";
 import type { MutationCtx } from "../../_generated/server";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
+import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
 import {
   type NormalizedProviderEmailStatus,
   shouldAdvanceProviderStatus,
@@ -66,9 +67,12 @@ function toAuditAction(providerStatus: string): string | undefined {
 function deliveryErrorForEvent(event: EmailEvent): string | null {
   if (event.type === "email.failed") {
     const data: { failed?: { reason?: unknown } } = event.data;
-    const reason =
-      typeof data.failed?.reason === "string" ? data.failed.reason.trim() : "";
-    return (reason || "Email failed").slice(0, MAX_ERROR_LENGTH);
+    // Provider failure reasons are untrusted: redact secrets/PII, strip
+    // control characters, and bound them before persisting to delivery.error.
+    return sanitizeProviderErrorMessage(data.failed?.reason, {
+      fallback: "Email failed",
+      maxLength: MAX_ERROR_LENGTH,
+    });
   }
   if (event.type === "email.bounced") {
     return "Email bounced";
@@ -104,12 +108,17 @@ export interface ProcessEmailEventResult {
  *   `providerStatus`, `providerStatusUpdatedAt`
  *   (single `Date.now()` for the whole event), and for bounced/failed also
  *   `status: "failed"` with a bounded PII-free error ("Email bounced" or the
- *   trimmed failed reason defaulting to "Email failed", max 500 chars).
+ *   redacted/bounded failed reason defaulting to "Email failed", max 500).
  * - Only rows actually advanced are counted and, for failed/bounced/complained,
  *   audited once per row as `notification.emailFailed`/`Bounced`/`Complained`
  *   with `details: "providerStatus=<status>"` and no PII.
+ * - Cross-organization collision safety: when matching rows span more than
+ *   one `organizationId`, the event fails closed — no row is patched — and a
+ *   single unattributed `notification.emailProviderMessageCollision` audit
+ *   (counts/status only, no PII/emails/org ids in `details`) is written.
+ *   Multiple attempts within one organization still advance together.
  * Returns `{ updated, providerStatus }` (updated may be 0 when no matching
- * rows or no rows advanced).
+ * rows, no rows advanced, or a cross-org collision was refused).
  */
 export async function processEmailEvent(
   ctx: { db: MutationCtx["db"] },
@@ -135,6 +144,20 @@ export async function processEmailEvent(
     MAX_PROVIDER_MESSAGE_DELIVERIES,
     "Notification deliveries for provider message",
   );
+
+  // Fail closed on a providerMessageId reused across tenants: patching by
+  // provider id alone would otherwise advance other organizations' rows.
+  // Audit only aggregate counts (no PII, no org ids, no provider payload).
+  const organizationIds = new Set(deliveries.map((row) => row.organizationId));
+  if (organizationIds.size > 1) {
+    await writeAudit(ctx, {
+      action: "notification.emailProviderMessageCollision",
+      targetType: "notificationDelivery",
+      targetId: providerMessageId,
+      details: `providerStatus=${providerStatus} deliveries=${deliveries.length} organizations=${organizationIds.size}`,
+    });
+    return { updated: 0, providerStatus };
+  }
 
   let updated = 0;
   for (const row of deliveries) {

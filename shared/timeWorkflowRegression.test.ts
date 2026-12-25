@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { TimeWindow } from "./availability";
 import { type CrossFieldRule, type FieldDef, validateForm } from "./forms";
+import { labDayKey, parseLabDayKey } from "./presets/fablab/labTime";
 import {
   DEFAULT_STATUS_LABELS,
   FABRICATION_WORKFLOW,
@@ -910,6 +911,32 @@ describe("schedule validation, day keys and offsets", () => {
     }
   });
 
+  it("parseLabDayKey rejects invalid calendar dates and round-trips years 0000-0099", () => {
+    for (const invalid of [
+      "2026-02-30",
+      "2026-13-01",
+      "0099-02-29",
+      "2026-02-29",
+      "1900-02-29",
+      "2026-04-31",
+      "2026-00-10",
+      "2026-01-32",
+    ]) {
+      expectThrowsMessage(() => parseLabDayKey(invalid), /Invalid lab day key/);
+    }
+    // Lab parsing is exactly the generic parser at the +480 offset.
+    for (const valid of [
+      "0000-02-29",
+      "0004-02-29",
+      "0099-12-31",
+      "2024-02-29",
+      "2026-05-02",
+    ]) {
+      expect(parseLabDayKey(valid)).toBe(parseDayKeyWithOffset(valid, 480));
+      expect(labDayKey(parseLabDayKey(valid))).toBe(valid);
+    }
+  });
+
   it("rejects non-safe/fractional/NaN timestamps and out-of-range offsets", () => {
     for (const bad of [
       Number.NaN,
@@ -1745,6 +1772,25 @@ describe("schedule opening hours, blackouts, buffers and availability", () => {
         ["2026-05-03", "2026-05-04"],
         0,
       ),
+    ).toBe(true);
+    // Regression: the old 3660-day iteration cap missed blackouts beyond it
+    // in longer windows; overlap must be span-independent.
+    const longStart = at("2026-01-01", 0);
+    const longEnd = longStart + 4000 * D;
+    expect(
+      hasBlackoutOverlap({ startTime: longStart, endTime: longEnd }, [
+        labDayKey(longStart + 3800 * D),
+      ]),
+    ).toBe(true);
+    expect(
+      hasBlackoutOverlap({ startTime: longStart, endTime: longEnd }, [
+        labDayKey(longStart + 4000 * D),
+      ]),
+    ).toBe(false); // window ends at that day's lab midnight (half-open)
+    expect(
+      hasBlackoutOverlap({ startTime: longStart, endTime: longEnd + 1 }, [
+        labDayKey(longStart + 4000 * D),
+      ]),
     ).toBe(true);
   });
 

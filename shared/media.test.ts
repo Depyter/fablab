@@ -92,6 +92,40 @@ describe("shared/media sniffMimeType", () => {
     expect(sniffMimeType(makeZip("mimetype"))).toBe("application/zip");
   });
 
+  test("discriminates ISO-BMFF major brands (avif/avis, qt, otherwise mp4)", () => {
+    const ftyp = (brand: string) =>
+      new Uint8Array([
+        0,
+        0,
+        0,
+        0x18,
+        0x66,
+        0x74,
+        0x79,
+        0x70,
+        ...brand.split("").map((ch) => ch.charCodeAt(0)),
+        0,
+        0,
+        0,
+        0,
+      ]);
+    expect(sniffMimeType(ftyp("avif"))).toBe("image/avif");
+    expect(sniffMimeType(ftyp("avis"))).toBe("image/avif");
+    expect(sniffMimeType(ftyp("qt  "))).toBe("video/quicktime");
+    expect(sniffMimeType(ftyp("isom"))).toBe("video/mp4");
+    expect(sniffMimeType(ftyp("mp42"))).toBe("video/mp4");
+  });
+
+  test("detects the 3MF zip marker and STEP text headers", () => {
+    const zip3mf = new Uint8Array(4 + "3D/3dmodel.model".length);
+    zip3mf.set([0x50, 0x4b, 0x03, 0x04], 0);
+    zip3mf.set(bytesOf("3D/3dmodel.model"), 4);
+    expect(sniffMimeType(zip3mf)).toBe("application/vnd.ms-3mfdocument");
+    expect(sniffMimeType(bytesOf("ISO-10303-21;\nHEADER;\nENDSEC;\n"))).toBe(
+      "application/step",
+    );
+  });
+
   test("keeps existing binary magic-byte detection", () => {
     expect(
       sniffMimeType(

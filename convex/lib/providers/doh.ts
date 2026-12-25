@@ -41,6 +41,7 @@ export interface DohResolver {
 }
 
 interface DnsJsonAnswer {
+  name?: unknown;
   type?: unknown;
   data?: unknown;
 }
@@ -101,13 +102,114 @@ function classifyDnsStatus(hostname: string, status: number): never {
   );
 }
 
+function normalizeDnsName(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toLowerCase().replace(/\.+$/, "");
+  if (!normalized || /[\s\p{Cc}]/u.test(normalized)) return null;
+  return normalized;
+}
+
+function parseIPv4Strict(text: string): number[] | null {
+  const parts = text.split(".");
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const value = Number(part);
+    if (!Number.isSafeInteger(value) || value < 0 || value > 255) return null;
+    octets.push(value);
+  }
+  return octets;
+}
+
+function parseIPv6Groups(textRaw: string): number[] | null {
+  let text = textRaw.trim().toLowerCase();
+  if (
+    !text.includes(":") ||
+    text.includes("%") ||
+    text.startsWith("[") ||
+    text.includes("]")
+  ) {
+    return null;
+  }
+  const lastColon = text.lastIndexOf(":");
+  const tail = text.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const octets = parseIPv4Strict(tail);
+    if (!octets) return null;
+    const high = ((octets[0] as number) << 8) | (octets[1] as number);
+    const low = ((octets[2] as number) << 8) | (octets[3] as number);
+    text = `${text.slice(0, lastColon + 1)}${high.toString(16)}:${low.toString(16)}`;
+  }
+  const firstDouble = text.indexOf("::");
+  if (firstDouble !== -1 && firstDouble !== text.lastIndexOf("::")) {
+    return null;
+  }
+  const parseGroup = (part: string): number | null =>
+    /^[0-9a-f]{1,4}$/.test(part) ? Number.parseInt(part, 16) : null;
+  if (firstDouble === -1) {
+    const parts = text.split(":");
+    if (parts.length !== 8) return null;
+    const parsed: number[] = [];
+    for (const part of parts) {
+      const value = parseGroup(part);
+      if (value === null) return null;
+      parsed.push(value);
+    }
+    return parsed;
+  }
+  const leftText = text.slice(0, firstDouble);
+  const rightText = text.slice(firstDouble + 2);
+  const leftParts = leftText === "" ? [] : leftText.split(":");
+  const rightParts = rightText === "" ? [] : rightText.split(":");
+  if (
+    leftParts.includes("") ||
+    rightParts.includes("") ||
+    leftParts.length + rightParts.length >= 8
+  ) {
+    return null;
+  }
+  const parsedLeft: number[] = [];
+  for (const part of leftParts) {
+    const value = parseGroup(part);
+    if (value === null) return null;
+    parsedLeft.push(value);
+  }
+  const parsedRight: number[] = [];
+  for (const part of rightParts) {
+    const value = parseGroup(part);
+    if (value === null) return null;
+    parsedRight.push(value);
+  }
+  return [
+    ...parsedLeft,
+    ...new Array<number>(8 - parsedLeft.length - parsedRight.length).fill(0),
+    ...parsedRight,
+  ];
+}
+
+function malformedDohAnswer(
+  hostname: string,
+  responseType: "A" | "AAAA",
+  detail: string,
+): PermanentProviderError {
+  return new PermanentProviderError(
+    `DoH lookup for ${hostname} returned a malformed ${responseType} answer (blocked): ${detail}`,
+    { provider: "egress" },
+  );
+}
+
 function extractAddresses(
   hostname: string,
   responseType: "A" | "AAAA",
   expectedType: 1 | 28,
   payload: unknown,
 ): string[] {
-  if (typeof payload !== "object" || payload === null) {
+  if (
+    typeof payload !== "object" ||
+    payload === null ||
+    Array.isArray(payload)
+  ) {
     throw new PermanentProviderError(
       `DoH lookup for ${hostname} returned a malformed JSON response`,
       { provider: "egress" },
@@ -115,39 +217,98 @@ function extractAddresses(
   }
   const record = payload as DnsJsonPayload;
   const status = record.Status;
-  if (status !== undefined) {
-    if (typeof status !== "number" || !Number.isFinite(status)) {
+  if (status !== 0) {
+    if (
+      typeof status !== "number" ||
+      !Number.isFinite(status) ||
+      !Number.isInteger(status)
+    ) {
       throw new PermanentProviderError(
         `DoH lookup for ${hostname} returned a malformed DNS status`,
         { provider: "egress" },
       );
     }
-    if (status !== 0) classifyDnsStatus(hostname, status);
+    classifyDnsStatus(hostname, status);
   }
   const answers = record.Answer;
-  if (answers === undefined || answers === null) return [];
   if (!Array.isArray(answers)) {
     throw new PermanentProviderError(
       `DoH lookup for ${hostname} returned malformed ${responseType} answers`,
       { provider: "egress" },
     );
   }
+  const queried = normalizeDnsName(hostname);
+  if (queried === null) {
+    throw malformedDohAnswer(
+      hostname,
+      responseType,
+      "invalid queried hostname",
+    );
+  }
+  // Names an address entry may legitimately carry: the queried hostname,
+  // plus any CNAME target chained from it (type 5 entries themselves are
+  // never accepted as addresses). Case/trailing-dot normalized.
+  const allowedNames = new Set<string>([queried]);
   const addresses: string[] = [];
-  for (const entry of answers as DnsJsonAnswer[]) {
-    if (typeof entry !== "object" || entry === null) {
-      throw new PermanentProviderError(
-        `DoH lookup for ${hostname} returned a malformed ${responseType} answer`,
-        { provider: "egress" },
+  for (const rawEntry of answers as DnsJsonAnswer[]) {
+    if (
+      typeof rawEntry !== "object" ||
+      rawEntry === null ||
+      Array.isArray(rawEntry)
+    ) {
+      throw malformedDohAnswer(
+        hostname,
+        responseType,
+        "entry is not an object",
       );
     }
-    if (entry.type !== undefined && entry.type !== expectedType) continue;
-    if (typeof entry.data !== "string") {
-      throw new PermanentProviderError(
-        `DoH lookup for ${hostname} returned a malformed ${responseType} address`,
-        { provider: "egress" },
+    const entry = rawEntry as DnsJsonAnswer;
+    const name = normalizeDnsName(entry.name);
+    if (name === null || !allowedNames.has(name)) {
+      throw malformedDohAnswer(
+        hostname,
+        responseType,
+        "entry name does not match queried hostname",
       );
     }
-    addresses.push(entry.data);
+    if (typeof entry.type !== "number" || !Number.isInteger(entry.type)) {
+      throw malformedDohAnswer(hostname, responseType, "entry type is missing");
+    }
+    if (typeof entry.data !== "string" || entry.data.trim().length === 0) {
+      throw malformedDohAnswer(hostname, responseType, "entry data is missing");
+    }
+    const data = entry.data.trim();
+    if (entry.type === 5) {
+      const target = normalizeDnsName(data);
+      if (target === null) {
+        throw malformedDohAnswer(
+          hostname,
+          responseType,
+          "CNAME target is malformed",
+        );
+      }
+      allowedNames.add(target);
+      continue;
+    }
+    if (entry.type !== expectedType) {
+      throw malformedDohAnswer(
+        hostname,
+        responseType,
+        `unexpected entry type ${entry.type}`,
+      );
+    }
+    const familyOk =
+      responseType === "A"
+        ? parseIPv4Strict(data) !== null
+        : parseIPv6Groups(data) !== null;
+    if (!familyOk) {
+      throw malformedDohAnswer(
+        hostname,
+        responseType,
+        "entry data does not match queried address family",
+      );
+    }
+    addresses.push(data);
   }
   return addresses;
 }
@@ -190,10 +351,11 @@ async function queryDoh(
   let payload: unknown;
   try {
     payload = await response.json();
-  } catch (error) {
+  } catch {
+    // Omit cause: JSON parse errors can echo a prefix of the untrusted body.
     throw new PermanentProviderError(
       `DoH lookup for ${hostname} returned invalid JSON`,
-      { provider: "egress", cause: error },
+      { provider: "egress" },
     );
   }
   return extractAddresses(hostname, responseType, expectedType, payload);

@@ -174,6 +174,92 @@ describe("opening hours / blackouts / buffers / capacity", () => {
     ).toBe(false);
   });
 
+  it("regression: blackout overlap is span-independent (4000-day window, blackout at day 3800)", () => {
+    const start = at("2026-01-01", 0);
+    const end = start + 4000 * 86_400_000;
+    const day3800 = labDayKey(start + 3800 * 86_400_000);
+    expect(day3800).toBe("2036-05-28");
+    // The old 3660-day iteration cap returned false here.
+    expect(
+      hasBlackoutOverlap({ startTime: start, endTime: end }, [day3800]),
+    ).toBe(true);
+    // A blackout after the window, and the day the window ends on, do not block.
+    expect(
+      hasBlackoutOverlap({ startTime: start, endTime: end }, [
+        labDayKey(start + 4001 * 86_400_000),
+      ]),
+    ).toBe(false);
+    expect(
+      hasBlackoutOverlap(
+        { startTime: start, endTime: start + 4000 * 86_400_000 },
+        [labDayKey(end)],
+      ),
+    ).toBe(false); // half-open: window ends at that day's midnight
+    expect(
+      hasBlackoutOverlap({ startTime: start, endTime: end + 1 }, [
+        labDayKey(end),
+      ]),
+    ).toBe(true); // 1ms into the end day touches it
+  });
+
+  it("blackout overlap half-open boundaries on the start side", () => {
+    const dayStart = at("2026-05-03", 0);
+    // Window starting exactly at the blackout day's end does not touch it.
+    expect(
+      hasBlackoutOverlap(
+        {
+          startTime: dayStart + 86_400_000,
+          endTime: dayStart + 2 * 86_400_000,
+        },
+        ["2026-05-03"],
+      ),
+    ).toBe(false);
+    // Window starting 1ms before the blackout day's end touches it.
+    expect(
+      hasBlackoutOverlap(
+        {
+          startTime: dayStart + 86_400_000 - 1,
+          endTime: dayStart + 2 * 86_400_000,
+        },
+        ["2026-05-03"],
+      ),
+    ).toBe(true);
+    // Window starting exactly at the blackout day's midnight touches it.
+    expect(
+      hasBlackoutOverlap({ startTime: dayStart, endTime: dayStart + 1 }, [
+        "2026-05-03",
+      ]),
+    ).toBe(true);
+    // Window ending exactly at the blackout day's midnight does not touch it.
+    expect(
+      hasBlackoutOverlap(
+        { startTime: dayStart - 3600_000, endTime: dayStart },
+        ["2026-05-03"],
+      ),
+    ).toBe(false);
+    // Invalid windows fail closed (false), bad keys/offsets still throw.
+    expect(
+      hasBlackoutOverlap({ startTime: Number.NaN, endTime: 10 }, [
+        "2026-05-03",
+      ]),
+    ).toBe(false);
+    expect(
+      hasBlackoutOverlap({ startTime: 10, endTime: 10 }, ["2026-05-03"]),
+    ).toBe(false);
+    expect(() =>
+      hasBlackoutOverlap({ startTime: dayStart, endTime: dayStart + 1 }, [
+        "2026-02-30",
+      ]),
+    ).toThrow(/Invalid day key/);
+    expect(() =>
+      hasBlackoutOverlap(
+        { startTime: dayStart, endTime: dayStart + 1 },
+        ["2026-05-03"],
+        900,
+      ),
+    ).toThrow(/offsetMinutes/);
+  });
+
   it("checkWindowAvailability combines reasons deterministically", () => {
     const existing = [
       { startTime: at("2026-05-02", 13), endTime: at("2026-05-02", 14) },

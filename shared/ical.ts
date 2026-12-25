@@ -43,12 +43,30 @@ export function formatIcalUtc(epochMs: number, field = "timestamp"): string {
   )}Z`;
 }
 
+/**
+ * Strip forbidden raw controls from iCalendar TEXT: C0 controls other than
+ * tab/LF/CR, plus DEL. These are removed (never emitted raw) so VT/FF/NUL
+ * and friends in user-supplied names/descriptions cannot corrupt the feed.
+ * Tab is preserved; LF/CR are escaped to the `\\n` literal by the caller.
+ */
+function stripForbiddenIcalControls(value: string): string {
+  let stripped = "";
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0;
+    const forbidden =
+      (code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+      code === 0x7f;
+    if (!forbidden) stripped += char;
+  }
+  return stripped;
+}
+
 /** Escapes RFC 5545 TEXT: backslash, semicolon, comma, and newlines. */
 export function escapeIcalText(value: string, field = "text"): string {
   if (typeof value !== "string") {
     throw new Error(`${field} must be a string`);
   }
-  return value
+  return stripForbiddenIcalControls(value)
     .replace(/\\/g, "\\\\")
     .replace(/;/g, "\\;")
     .replace(/,/g, "\\,")

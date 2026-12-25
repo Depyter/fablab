@@ -66,6 +66,7 @@ import {
   pricingVariantForStorage,
   timeTermsForSelection,
 } from "../servicePricing";
+import { MAX_BOOKING_CHILD_ROWS } from "./bookingsManage";
 
 const DAY_MS = 86_400_000;
 const MAX_LINE_DURATION_MS = 31 * DAY_MS;
@@ -146,6 +147,50 @@ export interface CreateBookingFromServiceResult {
   totalCents: number;
   registrationStatus: string | null;
   deduplicated?: boolean;
+}
+
+/**
+ * Creation cardinality guard, checked before any write so an oversized
+ * request persists nothing. The cap is `MAX_BOOKING_CHILD_ROWS` (1000), the
+ * same bound the read paths enforce per booking (lines) and per line
+ * (materials): an accepted booking therefore stays readable instead of
+ * failing closed in `getBooking`/detail projections. Counts are distinct-id
+ * counts -- the rows that would actually be inserted (duplicate materials in
+ * a generic line are rejected separately; service bookings de-duplicate
+ * `materialIds`/`fileIds` before inserting).
+ */
+function assertBookingCreationCardinality(args: {
+  lineCount: number;
+  distinctMaterialIdsPerLine: ReadonlyArray<number>;
+  distinctFileIds?: number;
+}): void {
+  if (args.lineCount > MAX_BOOKING_CHILD_ROWS) {
+    throw new ConvexError(
+      `Booking lines exceeds the maximum of ${MAX_BOOKING_CHILD_ROWS} rows`,
+    );
+  }
+  let totalMaterialRows = 0;
+  for (const distinctCount of args.distinctMaterialIdsPerLine) {
+    if (distinctCount > MAX_BOOKING_CHILD_ROWS) {
+      throw new ConvexError(
+        `Booking line materials exceeds the maximum of ${MAX_BOOKING_CHILD_ROWS} rows`,
+      );
+    }
+    totalMaterialRows += distinctCount;
+    if (totalMaterialRows > MAX_BOOKING_CHILD_ROWS) {
+      throw new ConvexError(
+        `Booking material rows exceeds the maximum of ${MAX_BOOKING_CHILD_ROWS} rows`,
+      );
+    }
+  }
+  if (
+    args.distinctFileIds !== undefined &&
+    args.distinctFileIds > MAX_BOOKING_CHILD_ROWS
+  ) {
+    throw new ConvexError(
+      `Booking files exceeds the maximum of ${MAX_BOOKING_CHILD_ROWS} rows`,
+    );
+  }
 }
 
 function safeMoneyCall<T>(fn: () => T): T {
@@ -332,6 +377,14 @@ export async function createBooking(
   ctx: MutationCtx,
   args: CreateBookingArgs,
 ): Promise<CreateBookingResult> {
+  assertBookingCreationCardinality({
+    lineCount: args.lines.length,
+    distinctMaterialIdsPerLine: args.lines.map(
+      (line) =>
+        new Set((line.materials ?? []).map((material) => material.materialId))
+          .size,
+    ),
+  });
   const orgId = args.organizationId;
   const actorProfileId = args.actorProfileId;
   const title = normalizeBoundedText(
@@ -950,6 +1003,12 @@ export async function createBookingFromService(
   ctx: MutationCtx,
   args: CreateBookingFromServiceArgs,
 ): Promise<CreateBookingFromServiceResult> {
+  // One line is inserted, carrying the de-duplicated materials as rows.
+  assertBookingCreationCardinality({
+    lineCount: 1,
+    distinctMaterialIdsPerLine: [new Set(args.materialIds ?? []).size],
+    distinctFileIds: new Set(args.fileIds ?? []).size,
+  });
   const orgId = args.organizationId;
   const actorProfileId = args.actorProfileId;
   const name = normalizeBoundedText(

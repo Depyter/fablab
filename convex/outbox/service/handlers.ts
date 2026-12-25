@@ -13,6 +13,7 @@ import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx } from "../../_generated/server";
 import { activeMembershipOrgRole, orgActorKindForRole } from "../../lib/authz";
+import type { ModerationStatus } from "../../lib/moderationState";
 import type { OutboxProviders } from "./providers";
 
 const ARCHIVAL_DELAY_MS = 24 * 60 * 60 * 1000;
@@ -140,6 +141,35 @@ async function loadBookingForEventSafe(
     booking,
     participantName: participant?.name ?? "Participant",
   };
+}
+
+/**
+ * Gate booking-derived effects on the booking's text-moderation verdict.
+ * Booking titles and payment references are user-derived content: they must
+ * never reach system messages, conversation titles, email payloads, or
+ * reminder contexts while moderation is unresolved. Returns the explicit
+ * `"clean"` status for the caller to pass to `postSystemMessage` when the
+ * booking is clean; returns `null` for flagged/failed bookings so the caller
+ * skips content-bearing effects entirely (non-content cleanup already done
+ * by the handler still commits); throws a retryable error for pending
+ * bookings (and legacy rows with no stored verdict, which the strict
+ * moderation gate also treats as not visible) so the outbox backoff retries
+ * the effect until moderation resolves to clean (emit) or flagged/failed
+ * (skip) instead of leaking or dead-lettering on the first attempt.
+ */
+function bookingEffectModerationStatus(
+  booking: Doc<"bookings">,
+): ModerationStatus | null {
+  if (booking.moderationStatus === "clean") return "clean";
+  if (
+    booking.moderationStatus === "flagged" ||
+    booking.moderationStatus === "failed"
+  ) {
+    return null;
+  }
+  throw new Error(
+    "Booking moderation pending: deferring booking-derived effects until moderation resolves",
+  );
 }
 
 async function bookingThreadForEvent(
@@ -331,6 +361,8 @@ async function handleBookingCreated(
   // Stale created event after the booking already moved to a terminal state:
   // do not send the created email or re-schedule reminders.
   if (booking.status !== "pending" && booking.status !== "approved") return;
+  const moderationStatus = bookingEffectModerationStatus(booking);
+  if (moderationStatus === null) return;
   const { conversationId, threadId } = await bookingThreadForEvent(
     ctx,
     providers,
@@ -341,6 +373,7 @@ async function handleBookingCreated(
     conversationId,
     threadId,
     content: `Booking created: ${booking.title}.`,
+    moderationStatus,
     idempotencyKey: eventKey(event, "system-message"),
   });
   await providers.notify.enqueueNotification(ctx, {
@@ -419,6 +452,12 @@ async function handleBookingStatusChanged(
       bookingId: booking._id,
     });
   }
+  // Non-content cleanup above (reminder/notification cancellation) commits
+  // even for flagged bookings; content-bearing effects below are gated on
+  // the booking moderation verdict (title-bearing conversation, system
+  // message, email payload, reminder contexts, archival scheduling).
+  const moderationStatus = bookingEffectModerationStatus(booking);
+  if (moderationStatus === null) return;
   const { conversationId, threadId } = await bookingThreadForEvent(
     ctx,
     providers,
@@ -429,6 +468,7 @@ async function handleBookingStatusChanged(
     conversationId,
     threadId,
     content: `Booking status changed: ${from} -> ${to}.`,
+    moderationStatus,
     idempotencyKey: eventKey(event, "system-message"),
   });
   if (to !== "cancelled") {
@@ -492,6 +532,8 @@ async function handleBookingCancelled(
     aggregateType: "booking",
     aggregateId: booking._id,
   });
+  const moderationStatus = bookingEffectModerationStatus(booking);
+  if (moderationStatus === null) return;
   const { conversationId, threadId } = await bookingThreadForEvent(
     ctx,
     providers,
@@ -502,6 +544,7 @@ async function handleBookingCancelled(
     conversationId,
     threadId,
     content: `Booking cancelled: ${booking.title}.`,
+    moderationStatus,
     idempotencyKey: eventKey(event, "system-message"),
   });
   await providers.notify.enqueueNotification(ctx, {
@@ -559,6 +602,10 @@ async function handlePaymentRecorded(
   if (verified && payment.status !== "recorded") return;
   const templateKey = verified ? "payment.recorded" : "payment.submitted";
   const dedupeKey = eventKey(event, templateKey);
+  // The system message and email relay the user-supplied payment reference
+  // and booking title: gate on the booking moderation verdict first.
+  const moderationStatus = bookingEffectModerationStatus(booking);
+  if (moderationStatus === null) return;
   const { conversationId, threadId } = await bookingThreadForEvent(
     ctx,
     providers,
@@ -571,6 +618,7 @@ async function handlePaymentRecorded(
     content: verified
       ? `Payment recorded: ${amountCents} minor units (ref ${reference}).`
       : `Payment submitted for verification: ${amountCents} minor units (ref ${reference}).`,
+    moderationStatus,
     idempotencyKey: dedupeKey,
   });
   await providers.notify.enqueueNotification(ctx, {
@@ -620,6 +668,8 @@ async function handlePaymentRefunded(
   if (!Number.isInteger(amountCents) || amountCents < 0) {
     throw new Error("Refund amountCents must be a non-negative integer");
   }
+  const moderationStatus = bookingEffectModerationStatus(booking);
+  if (moderationStatus === null) return;
   const { conversationId, threadId } = await bookingThreadForEvent(
     ctx,
     providers,
@@ -630,6 +680,7 @@ async function handlePaymentRefunded(
     conversationId,
     threadId,
     content: `Refund issued: ${amountCents} minor units.`,
+    moderationStatus,
     idempotencyKey: eventKey(event, "system-message"),
   });
   await providers.notify.enqueueNotification(ctx, {
@@ -708,6 +759,15 @@ async function handleOccurrenceRescheduled(
   const linkedParticipantIds = new Set<Id<"userProfile">>();
   const newDurationMinutes = (endsAt - startsAt) / 60_000;
   for (const booking of linkedBookings) {
+    // Per-booking gate: a flagged/failed booking's reschedule effects (line
+    // moves relayed with its title, system message, reminder contexts,
+    // title-bearing email) are skipped without affecting other bookings; a
+    // pending booking throws so the whole effect retries after moderation
+    // resolves. The participant is deliberately not added to
+    // linkedParticipantIds for skipped bookings, so a seat-holding
+    // registration holder still gets the booking-title-free occurrence email.
+    const moderationStatus = bookingEffectModerationStatus(booking);
+    if (moderationStatus === null) continue;
     linkedParticipantIds.add(booking.participantProfileId);
     const lines = await loadBookingLinesBounded(ctx, providers, booking._id);
     const movingLines = lines.filter(
@@ -741,6 +801,7 @@ async function handleOccurrenceRescheduled(
       conversationId,
       threadId,
       content: `Occurrence rescheduled to ${startsAtIso}.`,
+      moderationStatus,
       idempotencyKey: eventKey(event, `system-message:${booking._id}`),
     });
     const participant = await providers.identity.getProfileById(
@@ -995,6 +1056,8 @@ async function handleBookingUpdated(
   if (!loaded) return;
   const { booking } = loaded;
   if (CLOSED_BOOKING_STATUSES.has(booking.status)) return;
+  const moderationStatus = bookingEffectModerationStatus(booking);
+  if (moderationStatus === null) return;
   const { conversationId, threadId } = await bookingThreadForEvent(
     ctx,
     providers,
@@ -1005,6 +1068,7 @@ async function handleBookingUpdated(
     conversationId,
     threadId,
     content: "Booking details updated.",
+    moderationStatus,
     idempotencyKey: eventKey(event, "system-message"),
   });
 }

@@ -14,11 +14,15 @@
 // `isModerationVisible` predicate (only `clean` is visible to non-staff).
 //
 // Bounded scans preserve the existing response shapes: frame queries scan at
-// most 500 services/resources and surface an explicit top-level `truncated`
-// flag when a cap is reached; calendar item queries scan at most 1000
-// candidate rows and 500 lines per booking and fail closed by throwing
-// "Calendar range has too many items" on any cap overrun (never a silent
-// truncation; item responses stay fixed-key arrays with no cursor field).
+// most 500 services/resources (and a 500-row price-book page per service,
+// whose overflow also surfaces in `truncated`) and surface an explicit
+// top-level `truncated` flag when a cap is reached; calendar item queries
+// scan at most 1000 candidate rows and 500 lines per booking and fail closed
+// by throwing "Calendar range has too many items" on any cap overrun —
+// including output items, so staff workshop placeholders (one per occurrence
+// on the services tab, one per deduped occurrence resource on the resources
+// tab) count against the same 1000-item cap (never a silent truncation; item
+// responses stay fixed-key arrays with no cursor field).
 // Read-model caches are per-call only and keep org-scoped negative entries.
 //
 // Boundary routing: cross-domain reads go through the owning domain service
@@ -36,7 +40,7 @@ import {
   listBookingLineDocsByBooking,
   listBookingLineDocsByOrgWindow,
 } from "../../bookings/service";
-import { listPriceBookRows, listResourceDocs } from "../../catalog/service";
+import { listPriceBookRowsPage, listResourceDocs } from "../../catalog/service";
 import {
   getEventTypeById,
   getEventTypeBySlugRaw,
@@ -63,6 +67,12 @@ const MAX_FRAME_SERVICES = 500;
  * conservatively through the frame's `truncated` flag.
  */
 const MAX_FRAME_RESOURCES = 500;
+/**
+ * Mirrors the catalog provider `listPriceBookRowsPage` 500-row page cap used
+ * to derive a service's category from its first price-book row. Overflow is
+ * reported through the frame `truncated` flag instead of throwing.
+ */
+const MAX_FRAME_PRICE_BOOK_ROWS = 500;
 
 type ReadCtx = Pick<QueryCtx, "db">;
 
@@ -267,26 +277,56 @@ function buildCalendarBookingItemDto(item: {
   };
 }
 
+type PriceBookCategoryCacheEntry = {
+  kind: CalendarServiceCategoryType | null;
+  truncated: boolean;
+};
+
+/**
+ * Append one output item under the shared item cap. Both calendar loaders —
+ * booking rows and staff workshop placeholders alike — route every `push`
+ * through here so expansion (e.g. one placeholder per occurrence resource)
+ * fails closed once output exceeds `MAX_CANDIDATE_ROWS`.
+ */
+function pushCalendarItem(
+  items: Array<CalendarBookingItemDto>,
+  item: CalendarBookingItemDto,
+): void {
+  items.push(item);
+  if (items.length > MAX_CANDIDATE_ROWS) {
+    throw new ConvexError("Calendar range has too many items");
+  }
+}
+
 async function serviceCategoryTypeFor(
   ctx: ReadCtx,
-  cache: Map<Id<"priceBooks">, CalendarServiceCategoryType | null>,
+  cache: Map<Id<"priceBooks">, PriceBookCategoryCacheEntry>,
   eventType: Doc<"eventTypes">,
+  priceBookTruncation: { truncated: boolean },
 ): Promise<CalendarServiceCategoryType> {
   const priceBookId = eventType.priceBookId;
   if (!priceBookId) return "WORKSHOP";
-  let kind = cache.get(priceBookId);
-  if (kind === undefined) {
-    const rows = await listPriceBookRows(ctx, priceBookId);
-    const rawKind = rows[0]?.kind ?? null;
-    kind =
+  let entry = cache.get(priceBookId);
+  if (entry === undefined) {
+    const scan = await listPriceBookRowsPage(
+      ctx,
+      priceBookId,
+      MAX_FRAME_PRICE_BOOK_ROWS,
+    );
+    const rawKind = scan.rows[0]?.kind ?? null;
+    const kind =
       rawKind === "time"
         ? "FABRICATION"
         : rawKind === "flat"
           ? "WORKSHOP"
           : null;
-    cache.set(priceBookId, kind);
+    entry = { kind, truncated: scan.truncated };
+    cache.set(priceBookId, entry);
   }
-  if (kind === "FABRICATION") return "FABRICATION";
+  if (entry.truncated) {
+    priceBookTruncation.truncated = true;
+  }
+  if (entry.kind === "FABRICATION") return "FABRICATION";
   return "WORKSHOP";
 }
 
@@ -560,7 +600,8 @@ async function loadServiceCalendarBookings(
       caches,
       booking.participantProfileId,
     );
-    items.push(
+    pushCalendarItem(
+      items,
       buildCalendarBookingItemDto({
         _id: booking._id,
         startTime,
@@ -593,7 +634,8 @@ async function loadServiceCalendarBookings(
         0,
         occurrence.capacity - occurrence.registeredCount,
       );
-      items.push(
+      pushCalendarItem(
+        items,
         buildCalendarBookingItemDto({
           _id: `available-ws-${occurrence._id}`,
           startTime: occurrence.startsAt,
@@ -686,7 +728,8 @@ async function loadResourceCalendarBookings(
     const canSeeDetails =
       staffTier || booking.participantProfileId === actorProfileId;
     if (canSeeDetails) {
-      items.push(
+      pushCalendarItem(
+        items,
         buildCalendarBookingItemDto({
           _id: line._id,
           startTime: line.startsAt,
@@ -707,7 +750,8 @@ async function loadResourceCalendarBookings(
       // Redacted slot: expose only an opaque synthetic id, the booked time
       // window, and the resource occupied — never service, client, booking,
       // status, or raw line ids.
-      items.push(
+      pushCalendarItem(
+        items,
         buildCalendarBookingItemDto({
           _id: `reserved-slot-${redactedIndex++}`,
           startTime: line.startsAt,
@@ -753,7 +797,11 @@ async function loadResourceCalendarBookings(
       );
       const label = availableSlotLabel(remaining);
       for (const resourceId of [...new Set(occurrence.resourceIds)]) {
-        items.push(
+        // Placeholder expansion counts against the same output cap: one
+        // occurrence carrying many resources must fail closed, not emit
+        // more than `MAX_CANDIDATE_ROWS` items.
+        pushCalendarItem(
+          items,
           buildCalendarBookingItemDto({
             _id: `available-ws-${occurrence._id}-${resourceId}`,
             startTime: occurrence.startsAt,
@@ -780,9 +828,10 @@ async function loadResourceCalendarBookings(
  * unlisted moderation-clean rows; staff see every active row), service
  * category derived from the first price-book item kind, and staff-only
  * resource rows sorted the same way with legacy availability labels. Sets
- * `truncated: true` when the bounded 500-row service or resource scan cap is
- * reached. Display role comes from `displayLegacyRoleFor` only and is never
- * used for authz.
+ * `truncated: true` when the bounded 500-row service, resource, or
+ * price-book scan cap is reached (price-book overflow is reported via this
+ * flag rather than throwing). Display role comes from
+ * `displayLegacyRoleFor` only and is never used for authz.
  */
 export async function getCalendarFrameForViewer(
   ctx: ReadCtx,
@@ -802,8 +851,9 @@ export async function getCalendarFrameForViewer(
   const sortedEventTypes = [...eventTypes].sort(compareNameThenCreation);
   const categoryCache = new Map<
     Id<"priceBooks">,
-    CalendarServiceCategoryType | null
+    PriceBookCategoryCacheEntry
   >();
+  const priceBookTruncation = { truncated: false };
   const services: Array<CalendarFrameServiceDto> = [];
   for (const eventType of sortedEventTypes) {
     if (eventType.organizationId !== organizationId) continue;
@@ -813,9 +863,17 @@ export async function getCalendarFrameForViewer(
     services.push(
       buildCalendarFrameServiceDto(
         eventType,
-        await serviceCategoryTypeFor(ctx, categoryCache, eventType),
+        await serviceCategoryTypeFor(
+          ctx,
+          categoryCache,
+          eventType,
+          priceBookTruncation,
+        ),
       ),
     );
+  }
+  if (priceBookTruncation.truncated) {
+    truncated = true;
   }
 
   let resources: Array<CalendarFrameResourceDto> = [];

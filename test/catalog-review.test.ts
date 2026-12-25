@@ -1787,7 +1787,9 @@ describe("Catalog review: publishing discovery", () => {
       api.publishing.discovery.getPublicOrganization,
       { orgSlug: "discovery-type-cap-lab" },
     );
-    expect(org).toMatchObject({ publicEventTypeCount: 500, truncated: true });
+    // Filter-then-count over the bounded look-ahead set (500-row page + 1
+    // look-ahead row); `truncated` signals rows beyond that scan window.
+    expect(org).toMatchObject({ publicEventTypeCount: 501, truncated: true });
     const listed = await ctx.t.query(
       api.publishing.discovery.listPublicEventTypes,
       { orgSlug: "discovery-type-cap-lab", limit: 10 },

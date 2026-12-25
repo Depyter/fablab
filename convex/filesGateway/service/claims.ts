@@ -908,7 +908,7 @@ export interface ReconcileFileClaimsResult {
   deduped: number;
   /** fileRecords rows patched to restore claim projection consistency. */
   recordsUpdated: number;
-  /** True when more claims or claimed records exist past `limit`. */
+  /** True when more claims or claimed/pending records exist past `limit`. */
   truncated?: boolean;
   /** Opaque continuation cursor when `truncated` is true. */
   nextCursor?: string;
@@ -922,9 +922,15 @@ export interface ReconcileFileClaimsResult {
 
 interface FileClaimsCursorState {
   claimsCursor?: string;
+  /** Legacy single records cursor (the claimed-status scan); still decoded. */
   recordsCursor?: string;
+  recordsClaimedCursor?: string;
+  recordsPendingCursor?: string;
   claimsDone?: boolean;
+  /** Legacy records-done flag (both status scans); still decoded. */
   recordsDone?: boolean;
+  recordsClaimedDone?: boolean;
+  recordsPendingDone?: boolean;
 }
 
 interface ClaimsReconcileAccumulator {
@@ -1029,6 +1035,22 @@ function decodeFileClaimsCursor(
     }
     state.recordsDone = obj.recordsDone;
   }
+  for (const key of ["recordsClaimedCursor", "recordsPendingCursor"] as const) {
+    if (obj[key] !== undefined) {
+      if (typeof obj[key] !== "string") {
+        throw new ConvexError("Invalid file claims reconciliation cursor");
+      }
+      state[key] = obj[key];
+    }
+  }
+  for (const key of ["recordsClaimedDone", "recordsPendingDone"] as const) {
+    if (obj[key] !== undefined) {
+      if (typeof obj[key] !== "boolean") {
+        throw new ConvexError("Invalid file claims reconciliation cursor");
+      }
+      state[key] = obj[key];
+    }
+  }
   return state;
 }
 
@@ -1038,8 +1060,20 @@ function encodeFileClaimsCursor(state: FileClaimsCursorState): string {
   if (state.recordsCursor !== undefined) {
     out.recordsCursor = state.recordsCursor;
   }
+  if (state.recordsClaimedCursor !== undefined) {
+    out.recordsClaimedCursor = state.recordsClaimedCursor;
+  }
+  if (state.recordsPendingCursor !== undefined) {
+    out.recordsPendingCursor = state.recordsPendingCursor;
+  }
   if (state.claimsDone !== undefined) out.claimsDone = state.claimsDone;
   if (state.recordsDone !== undefined) out.recordsDone = state.recordsDone;
+  if (state.recordsClaimedDone !== undefined) {
+    out.recordsClaimedDone = state.recordsClaimedDone;
+  }
+  if (state.recordsPendingDone !== undefined) {
+    out.recordsPendingDone = state.recordsPendingDone;
+  }
   return JSON.stringify(out);
 }
 
@@ -1079,8 +1113,9 @@ function recordNeedsClaimProjection(
  * - optionally removes claim rows whose entity is dead via `isEntityAlive`
  * - adopts legacy claimed records that have no claim row
  * - repairs fileRecords status/legacy owner fields from surviving claims
- *   (and resets claimed records that have neither a claim row nor legacy
- *   owner metadata back to pending)
+ *   (resets claimed records that have neither a claim row nor legacy owner
+ *   metadata back to pending, and clears stale legacy owner fields on
+ *   pending records that have no claim rows)
  *
  * With `organizationId`, only claims/records tagged with that organization
  * are scanned, deduped, released, or projected. With `fix: false`, scans and
@@ -1123,7 +1158,6 @@ export async function reconcileFileClaims(
   };
   const scopeOrg = acc.scopeOrganizationId;
   let claimsDone = cursorState.claimsDone === true;
-  let recordsDone = cursorState.recordsDone === true;
 
   if (!claimsDone) {
     const claimsPageCursor =
@@ -1349,17 +1383,53 @@ export async function reconcileFileClaims(
     delete cursorState.claimsCursor;
   }
 
-  if (!recordsDone) {
+  // Records phase: claimed records first (legacy adoption / reset to
+  // pending), then pending records carrying stale legacy owner fields with
+  // no claim rows (projection repair). Each status scan is an independent
+  // bounded keyset page, so one call reads at most one page per status.
+  // Legacy cursors stored one records cursor/done flag for the claimed
+  // scan; migrate them onto the claimed-status fields.
+  let recordsClaimedDone =
+    cursorState.recordsClaimedDone ?? cursorState.recordsDone === true;
+  let recordsPendingDone =
+    cursorState.recordsPendingDone ?? cursorState.recordsDone === true;
+  if (
+    cursorState.recordsClaimedCursor === undefined &&
+    cursorState.recordsCursor !== undefined
+  ) {
+    cursorState.recordsClaimedCursor = cursorState.recordsCursor;
+  }
+  delete cursorState.recordsCursor;
+  delete cursorState.recordsDone;
+  delete cursorState.recordsClaimedDone;
+  delete cursorState.recordsPendingDone;
+
+  for (const recordStatus of ["claimed", "pending"] as const) {
+    const cursorKey =
+      recordStatus === "claimed"
+        ? "recordsClaimedCursor"
+        : "recordsPendingCursor";
+    const doneKey =
+      recordStatus === "claimed" ? "recordsClaimedDone" : "recordsPendingDone";
+    const statusDone =
+      recordStatus === "claimed" ? recordsClaimedDone : recordsPendingDone;
+    if (statusDone) {
+      delete cursorState[cursorKey];
+      continue;
+    }
+    const rawRecordsCursor = cursorState[cursorKey];
     const recordsPageCursor =
-      cursorState.recordsCursor !== undefined
-        ? decodeTimeIdCursor(cursorState.recordsCursor, "file claims records")
+      rawRecordsCursor !== undefined
+        ? decodeTimeIdCursor(rawRecordsCursor, "file claims records")
         : null;
     let rawRecords: Array<Doc<"fileRecords">>;
     if (scopeOrg !== undefined) {
       rawRecords = await ctx.db
         .query("fileRecords")
         .withIndex("by_org_status", (q) => {
-          const base = q.eq("organizationId", scopeOrg).eq("status", "claimed");
+          const base = q
+            .eq("organizationId", scopeOrg)
+            .eq("status", recordStatus);
           return recordsPageCursor !== null
             ? base.gte("_creationTime", recordsPageCursor.creationTime)
             : base;
@@ -1383,7 +1453,7 @@ export async function reconcileFileClaims(
       rawRecords = await ctx.db
         .query("fileRecords")
         .withIndex("by_status", (q) => {
-          const base = q.eq("status", "claimed");
+          const base = q.eq("status", recordStatus);
           return recordsPageCursor !== null
             ? base.gte("_creationTime", recordsPageCursor.creationTime)
             : base;
@@ -1408,13 +1478,15 @@ export async function reconcileFileClaims(
     const pageRows = recordsTruncated ? rawRecords.slice(0, limit) : rawRecords;
     const lastRecord = pageRows[pageRows.length - 1];
     if (recordsTruncated && lastRecord !== undefined) {
-      recordsDone = false;
-      delete cursorState.recordsDone;
-      cursorState.recordsCursor = encodeTimeIdCursor(lastRecord);
+      if (recordStatus === "claimed") recordsClaimedDone = false;
+      else recordsPendingDone = false;
+      delete cursorState[doneKey];
+      cursorState[cursorKey] = encodeTimeIdCursor(lastRecord);
     } else {
-      recordsDone = true;
-      cursorState.recordsDone = true;
-      delete cursorState.recordsCursor;
+      if (recordStatus === "claimed") recordsClaimedDone = true;
+      else recordsPendingDone = true;
+      cursorState[doneKey] = true;
+      delete cursorState[cursorKey];
     }
     for (const record of pageRows) {
       const existingClaims = await loadFileClaims(ctx, record._id);
@@ -1496,10 +1568,28 @@ export async function reconcileFileClaims(
           recordOrgChange(acc, record.organizationId, "recordsUpdated");
         }
       }
+      if (
+        record.status === "pending" &&
+        recordNeedsClaimProjection(record, [])
+      ) {
+        // Pending records normally carry no legacy owner fields. A stale
+        // projection here has no claim rows (records with rows were synced
+        // to claimed in the claims phase above), so clear the projection
+        // in place instead of resurrecting or adopting a claim. Flagged
+        // records never reach here: recordNeedsClaimProjection is false
+        // for them and syncRecordToClaims refuses to mutate them.
+        acc.detected.recordsUpdated += 1;
+        if (fix) {
+          const patched = await syncRecordToClaims(ctx, record, []);
+          if (patched) {
+            acc.actionRecordsUpdated += 1;
+            recordOrgChange(acc, record.organizationId, "recordsUpdated");
+          }
+        }
+      }
     }
-  } else {
-    delete cursorState.recordsCursor;
   }
+  const recordsDone = recordsClaimedDone && recordsPendingDone;
 
   const result: ReconcileFileClaimsResult = {
     adopted: acc.actionAdopted,
@@ -1516,8 +1606,12 @@ export async function reconcileFileClaims(
       delete cursorState.claimsCursor;
     }
     if (recordsDone) {
-      cursorState.recordsDone = true;
+      cursorState.recordsClaimedDone = true;
+      cursorState.recordsPendingDone = true;
+      delete cursorState.recordsClaimedCursor;
+      delete cursorState.recordsPendingCursor;
       delete cursorState.recordsCursor;
+      delete cursorState.recordsDone;
     }
     result.nextCursor = encodeFileClaimsCursor(cursorState);
   }

@@ -10,6 +10,9 @@ export default defineConfig({
   },
   test: {
     environment: "edge-runtime",
+    // Fail-closed env sanitization + deterministic test defaults before
+    // every test file (see test/setupTestEnv.ts).
+    setupFiles: ["./test/setupTestEnv.ts"],
     server: { deps: { inline: ["convex-test"] } },
   },
 });

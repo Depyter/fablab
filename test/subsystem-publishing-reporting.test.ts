@@ -1965,8 +1965,11 @@ describe("publishing discovery regression", () => {
       api.publishing.discovery.getPublicOrganization,
       { orgSlug: "type-cap-lab" },
     );
+    // Filter-then-count over the bounded look-ahead set (500-row page + 1
+    // look-ahead row), so the count is the visible total within that scan
+    // window; `truncated` signals more rows may exist beyond it.
     expect(capOrgDto).toMatchObject({
-      publicEventTypeCount: 500,
+      publicEventTypeCount: 501,
       truncated: true,
     });
     const cappedList = await ctx.t.query(

@@ -26,15 +26,17 @@ export const authComponent = createClient<DataModel, typeof authSchema>(
       user: {
         onCreate: async (ctx, user) => {
           // Sync the Convex userProfile (idempotent upsert). Platform admin
-          // bootstrap is explicit and email-allowlisted server-side inside the
-          // mutation (PLATFORM_ADMIN_EMAILS); Better Auth roles never grant
-          // app privileges.
+          // bootstrap is explicit, email-allowlisted, and requires a verified
+          // email (`emailVerified === true`) server-side inside the mutation
+          // (PLATFORM_ADMIN_EMAILS); Better Auth roles never grant app
+          // privileges.
           await ctx.runMutation(
             internal.identity.profiles.upsertProfileFromAuthUser,
             {
               authUserId: user._id,
               name: user.name,
               email: user.email,
+              emailVerified: user.emailVerified,
             },
           );
         },
@@ -132,7 +134,9 @@ export const createAuth = (ctx: GenericCtx<DataModel>) => {
   return betterAuth(createAuthOptions(ctx));
 };
 
-export const { getAuthUser } = authComponent.clientApi();
+// No raw authComponent.clientApi() export: the Better Auth client API
+// returns the full auth user record without the authz profile/suspension
+// gate. getCurrentUser below is the supported current-user surface.
 
 export const getCurrentUser = authzQuery({
   args: {},

@@ -15,7 +15,7 @@ the owner's service API, emit a domain event, or use a read-model projection.
 | **identity**     | `organizations`, `memberships`, `invitations`, `userProfile`                                                                                             | `convex/identity/service.ts` + `service/{organizations,memberships,profiles}.ts`          |
 | **events**       | `eventTypes`, `eventSeries`, `occurrences`, `registrations`, `eventFeedback`, `eventTypeResources`, `eventTypeMaterials`                                 | `convex/events/service.ts` + `service/*.ts`                                               |
 | **catalog**      | `catalogResources`, `catalogMaterials`, `stockMovements`, `priceBooks`, `priceItems`                                                                     | `convex/catalog/service.ts` + `service/*.ts`                                              |
-| **filesGateway** | `fileRecords`, `fileClaims`                                                                                                                              | `convex/filesGateway/service.ts` + `service/{files,claims,admin}.ts`                      |
+| **filesGateway** | `fileRecords`, `fileClaims`, `uploadIntents` (two-phase `trackUpload` intents)                                                                           | `convex/filesGateway/service.ts` + `service/{files,claims,admin}.ts`                      |
 | **bookings**     | `bookings`, `bookingLines`, `bookingMaterials`, `payments`, `paymentIntents`                                                                             | `convex/bookings/service.ts` + `service/*.ts`                                             |
 | **outbox**       | `domainEvents`                                                                                                                                           | `convex/outbox/service.ts` + `service/*.ts`                                               |
 | **comms**        | `commsConversations`, `commsMembers`, `commsThreads`, `commsMessages`, `commsReads`, `commsPresence`                                                     | `convex/comms/service.ts` + `service/*.ts`                                                |
@@ -95,7 +95,13 @@ organization, derived `platformAdmin`), `loadActor`, and policy helpers in
 auth matrix contract is `scripts/generate-auth-matrix.mjs` →
 `test/generatedAuthMatrix.test.ts` (freshness-checked against all client
 wrappers), curated per-endpoint tiers/notes in `test/authMatrixContract.ts`,
-and runtime matrix coverage in `test/authMatrix.test.ts`.
+and runtime matrix coverage in `test/authMatrix.test.ts`. An independent
+inventory (`test/endpointInventory.test.ts`) derives the public surface from
+the checked-in generated `api.d.ts` via the TypeScript checker (honest
+limit: a brand-new module appears there only after codegen); the wrapper
+scanner is hardened to catch destructured/raw `clientApi()`/`triggersApi()`
+exports (raw `getAuthUser` removed; `convex/auth.ts` scanned like every
+other module except the internal Better Auth trigger allowlist).
 
 ## Cross-domain integration
 
@@ -109,7 +115,10 @@ and runtime matrix coverage in `test/authMatrix.test.ts`.
   fire-and-forget promises in handlers.
 - **File storage:** only through the files gateway (`claimGatewayFileIds`,
   claim/release helpers, resolver helpers). Handlers never construct raw
-  storage URLs or bypass ownership/moderation checks.
+  storage URLs or bypass ownership/moderation checks. Production storage
+  access (`ctx.storage`) stays inside `convex/filesGateway/service/**`
+  (enforced by the AST storage guard); other contexts resolve URLs through
+  `getEligibleStorageUrl` routing instead of touching `ctx.storage` directly.
 
 ## Outbox, lanes, dead letters, and reconciliation
 
@@ -193,7 +202,20 @@ claim is released. `reconcileFileClaims` (called by reconciliation with an
 optional liveness callback) deduplicates claims, removes orphaned/flagged/dead
 claims, adopts legacy claimed records, and repairs record projections. Storage
 access is only through these gateway helpers; feature modules resolve uploads
-via the gateway rather than direct storage IDs.
+via the gateway (`getEligibleStorageUrl`) rather than direct storage IDs.
+
+`trackUpload` is now an `authzAction` (two-phase): phase 1
+(`beginUploadIntent`) commits/reuses an `uploadIntents` row
+(idempotent per `(storageId, uploadedBy)`; indexes `by_storage_uploader` +
+`by_status_createdAt`) in its own mutation; the action validates authoritative
+storage metadata and durably deletes rejected blobs outside any throwing
+transaction (an in-mutation storage delete would roll back with the throw),
+resolving the intent `rejected`; phase 2 (`insertTrackedUpload`) inserts the
+`fileRecord`, enqueues durable moderation, and resolves the intent `tracked`.
+`rejected`/`expired` are terminal. The daily purge expires stale pending
+intents and deletes only blobs owned by a stale pending intent with no bound
+`fileRecord` (never a blind `_storage` sweep). `filesGateway` owns
+`uploadIntents` alongside `fileRecords`/`fileClaims`.
 
 ## Configuration, providers, and egress
 
@@ -212,6 +234,15 @@ External providers live behind adapters under `convex/lib/providers/`:
   resolved-IP validation, and injectable fetch policy. Domain callers inject a
   `HostResolver`; Node deployments use `createNodeDnsResolver()`. Callers must
   not bypass the egress policy for arbitrary outbound URLs.
+
+Additive ownership notes (changed fields, same owners): `notify` owns the
+`notificationDeliveries` provider-reconciliation aging fields
+(`nextProviderReconcileAt`/`providerReconcileMisses`/`providerReconcileDone` +
+`by_next_provider_reconcile`; legacy all-undefined rows are due/never-reconciled
+and misses/age exhaust polling, so aging is bounded); `webhooks` owns the
+endpoint/delivery `revision` fields (delivery-affecting config bumps the
+endpoint revision, queued deliveries capture it at enqueue and stale ones are
+skipped; legacy undefined is revision 0).
 
 ## Read models and DTO boundaries
 
@@ -244,7 +275,9 @@ is:
   boolean field + `by_platformAdmin` index, maintained on all profile
   privilege writes/upserts (legacy rows are healed on touch and fail closed
   for last-admin protection until healed). The indexed count is bounded by
-  `MAX_PLATFORM_ADMIN_ROWS = 1000`.
+  `MAX_PLATFORM_ADMIN_ROWS = 1000`. A paginated, re-runnable internal
+  `backfillProfilePlatformAdminFlags` mutation backfills legacy rows
+  missing/stale flags (bounded batches, `continueCursor` on truncation).
 - Bounded caps are named per service (for example booking child rows 1000,
   reference lookups 2000, occurrence registrations 5000, file claims 500–5000,
   organization/membership scans 1000, provider deliveries 500); tests pin the
@@ -256,11 +289,18 @@ is:
 - Schema changes are additive first: add tables/optional fields/indexes, run
   forward migrations/backfills, then remove old fields/tables only after
   cutover verification. Never drop a used index or field during a review pass.
-- Every schema index must have a production query call site. Before removing
-  an index, verify no production code or tests reference it (for example the
-  retired unused indexes `invitations.by_email`, `auditEvents.by_actor`,
-  `domainEvents.by_event_type`, `bookings.by_org_event_type`, and
-  `fileRecords.by_owner`). Lint exclusions for intentional duplicate indexes
+- Every schema index must have a production query call site **on its own
+  table** (table-qualified check). Before removing an index, verify no
+  production code or tests reference it. Three unused indexes were removed
+  in the backend-review follow-up (`catalogResources.by_org_category`,
+  `bookings.by_participant`, `bookingMaterials.by_material`); four indexes
+  with no production-service use on their table are retained under pinned
+  exemptions with documented non-production consumers
+  (`auditEvents.by_org` — dev dummyData wipe + test audit helpers;
+  `eventSeries.by_org_status` and `stockMovements.by_org` — dev dummyData
+  wipe only; `domainEvents.by_aggregate` — test helpers only). The guard
+  fails if a pinned exemption gains a production use or its documented
+  consumer disappears. Lint exclusions for intentional duplicate indexes
   require a comment explaining the distinct query order/purpose.
 - Convex code uses explicit table ids (`db.get("table", id)`,
   `db.patch("table", id, ...)`) and authz wrappers; generated/vendor code is
@@ -285,11 +325,18 @@ enforces:
 - Every production `db.query("table")` chain contains `.withIndex(` or
   `.withSearchIndex(` with a literal index name defined on that queried table
   and no unindexed query chains are permitted; dynamic index arguments are
-  rejected; every schema index name is referenced by production source (no
-  dead indexes).
+  rejected; every schema `(table, index)` pair is used on its own table by
+  production source (table-qualified dead-index check; 3 removed, 4 pinned
+  exemptions above — a same-named index on a different table does not count).
 - Production contains no unbounded `.collect()` chains (zero allowlist
   entries): every chain is bounded by `.take(...)`/`.paginate(...)` and
-  `assertBoundedRows` guards fail closed on overflow.
+  `assertBoundedRows` guards fail closed on overflow. Query-builder dataflow
+  tracking proves `.take()` bounds across aliases/variables; variable-bound
+  collects and huge literal/constant takes are **never exemptible**, and the
+  few takes whose bound is validated by every caller are pinned by
+  file/function/table/argument (a new unproved site fails the guard).
+- Production storage access stays inside `convex/filesGateway/service/**`;
+  cross-context URL resolution routes through `getEligibleStorageUrl`.
 - Production contains no retired legacy moderation visibility helpers.
 - Adversarial self-check fixtures cover single-quoted and template-literal
   table accesses, template-substitution/dynamic table variables, dynamic
@@ -334,4 +381,6 @@ copied as a pattern for feature code.
    endpoint is exported, update the curated auth matrix contract and regenerate
    `test/generatedAuthMatrix.test.ts` with
    `node scripts/generate-auth-matrix.mjs`; keep `docs/testing.md` matrix in
-   sync.
+   sync. New env readers must also update the env inventory
+   (`test/envInventory.test.ts` pins `convex/lib/config.ts` readers against
+   `.env.example`; Vitest `setupFiles` sanitizes inherited env fail-closed).

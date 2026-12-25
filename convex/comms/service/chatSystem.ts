@@ -11,11 +11,10 @@ import type { Doc, Id } from "../../_generated/dataModel";
 import { getBookingById } from "../../bookings/service";
 import { writeAudit } from "../../lib/audit";
 import {
-  deleteMemberTraces,
-  MAX_MEMBERS,
-  type ReadCtx,
-  type WriteCtx,
-} from "./access";
+  assertModerationStatus,
+  type ModerationStatus,
+} from "../../lib/moderationState";
+import { deleteMemberTraces, type ReadCtx, type WriteCtx } from "./access";
 
 const TERMINAL_BOOKING_STATUSES = new Set([
   "cancelled",
@@ -27,6 +26,42 @@ const TERMINAL_BOOKING_STATUSES = new Set([
 
 /** Maximum entity references accepted by one batch locator lookup. */
 export const MAX_CONVERSATION_LOCATOR_BATCH = 500;
+
+/**
+ * Hard safety bound for entity-conversation sync scans (members/threads):
+ * pagination continues past the 500-row list caps up to this bound and then
+ * fails closed instead of silently skipping stale/archived rows.
+ */
+export const MAX_ENTITY_SYNC_ROWS = 10_000;
+
+const ENTITY_SYNC_PAGE_SIZE = 200;
+
+/**
+ * Drain an index-ordered paginated query in keyset pages up to
+ * `MAX_ENTITY_SYNC_ROWS`, failing closed (`ConvexError`) beyond the bound
+ * rather than silently truncating the scan.
+ */
+async function collectBoundedPages<T>(
+  label: string,
+  fetchPage: (
+    cursor: string | null,
+  ) => Promise<{ page: T[]; isDone: boolean; continueCursor: string }>,
+): Promise<Array<T>> {
+  const rows: Array<T> = [];
+  let cursor: string | null = null;
+  while (true) {
+    const page = await fetchPage(cursor);
+    rows.push(...page.page);
+    if (rows.length > MAX_ENTITY_SYNC_ROWS) {
+      throw new ConvexError(
+        `${label} exceeds the maximum entity conversation sync scan of ${MAX_ENTITY_SYNC_ROWS} rows`,
+      );
+    }
+    if (page.isDone) break;
+    cursor = page.continueCursor;
+  }
+  return rows;
+}
 
 /** Conversation/thread locator for a system-linked comms room. */
 export interface ConversationLocator {
@@ -173,8 +208,10 @@ export async function listConversationLocatorsForEntities(
  * an organization: reuses and repairs an existing link (forcing
  * private/kind `linked`, repairing metadata, unarchiving only when allowed),
  * or inserts one; synchronizes the desired member set (deleting stale member
- * traces) and ensures at least one "Updates" thread. Cross-domain API used by
- * the bookings outbox.
+ * traces) and ensures at least one "Updates" thread. Member/thread sync
+ * paginates in keyset batches past the 500-row list caps up to
+ * `MAX_ENTITY_SYNC_ROWS` and fails closed beyond that bound. Cross-domain
+ * API used by the bookings outbox.
  */
 export async function ensureEntityConversation(
   ctx: WriteCtx,
@@ -255,20 +292,32 @@ export async function ensureEntityConversation(
 
   const uniqueMembers = [...new Set(args.memberProfileIds)];
   const desiredMembers = new Set(uniqueMembers);
-  const existingMembers = await ctx.db
-    .query("commsMembers")
-    .withIndex("by_conversation_user", (q) =>
-      q.eq("conversationId", conversationId),
-    )
-    .take(MAX_MEMBERS);
+  // Paginate the full member/thread sets (keyset pages past the 500-row list
+  // caps, bounded at MAX_ENTITY_SYNC_ROWS) so stale members beyond the first
+  // 500 are deleted and archived threads beyond the first 500 are unarchived
+  // instead of being silently skipped. Scans complete before any
+  // delete/insert below, keeping cursors stable.
+  const existingMembers = await collectBoundedPages(
+    "Conversation members",
+    (cursor) =>
+      ctx.db
+        .query("commsMembers")
+        .withIndex("by_conversation_user", (q) =>
+          q.eq("conversationId", conversationId),
+        )
+        .paginate({ numItems: ENTITY_SYNC_PAGE_SIZE, cursor }),
+  );
   const existingMemberIds = new Set(
     existingMembers.map((row) => row.userProfileId),
   );
-  const threads = await ctx.db
-    .query("commsThreads")
-    .withIndex("by_conversation", (q) => q.eq("conversationId", conversationId))
-    .order("asc")
-    .take(MAX_MEMBERS);
+  const threads = await collectBoundedPages("Conversation threads", (cursor) =>
+    ctx.db
+      .query("commsThreads")
+      .withIndex("by_conversation", (q) =>
+        q.eq("conversationId", conversationId),
+      )
+      .paginate({ numItems: ENTITY_SYNC_PAGE_SIZE, cursor }),
+  );
   if (shouldUnarchive) {
     for (const thread of threads) {
       if (thread.archived) {
@@ -307,6 +356,14 @@ export async function ensureEntityConversation(
  * (org-scoped thread/conversation checks, dedup by org+idempotencyKey),
  * updating thread messageCount/lastMessageAt and conversation lastMessageAt.
  * Cross-domain API used by the bookings outbox.
+ *
+ * `moderationStatus` is stored verbatim (validated) and defaults to `clean`
+ * ONLY for trusted, non-user-derived system content (e.g. the static
+ * thread-archived notice). Callers relaying user-derived content (booking
+ * titles, payment references) must pass the source record's moderation
+ * status explicitly; the bookings outbox handlers gate on the booking
+ * verdict first and pass it through, so flagged/pending user content is
+ * never unconditionally marked clean here.
  */
 export async function postSystemMessage(
   ctx: WriteCtx,
@@ -316,8 +373,11 @@ export async function postSystemMessage(
     threadId: Id<"commsThreads">;
     content: string;
     idempotencyKey: string;
+    moderationStatus?: ModerationStatus;
   },
 ): Promise<{ messageId: Id<"commsMessages">; deduplicated: boolean }> {
+  const moderationStatus = args.moderationStatus ?? "clean";
+  assertModerationStatus(moderationStatus);
   const existing = await ctx.db
     .query("commsMessages")
     .withIndex("by_org_idempotency", (q) =>
@@ -351,7 +411,7 @@ export async function postSystemMessage(
     threadId: args.threadId,
     senderKind: "system",
     content: args.content,
-    moderationStatus: "clean",
+    moderationStatus,
     idempotencyKey: args.idempotencyKey,
     createdAt: now,
   });
@@ -409,12 +469,19 @@ export async function archiveConversationForBooking(
   let threadsArchived = 0;
   for (const conversation of conversations) {
     if (conversation.organizationId !== booking.organizationId) continue;
-    const threads = await ctx.db
-      .query("commsThreads")
-      .withIndex("by_conversation", (q) =>
-        q.eq("conversationId", conversation._id),
-      )
-      .take(MAX_MEMBERS);
+    // Paginate every thread (past the 500-row cap up to the sync safety
+    // bound, failing closed beyond it) so threads beyond the first 500 are
+    // archived too instead of being silently skipped.
+    const threads = await collectBoundedPages(
+      "Conversation threads",
+      (cursor) =>
+        ctx.db
+          .query("commsThreads")
+          .withIndex("by_conversation", (q) =>
+            q.eq("conversationId", conversation._id),
+          )
+          .paginate({ numItems: ENTITY_SYNC_PAGE_SIZE, cursor }),
+    );
     let archivedInConversation = 0;
     for (const thread of threads) {
       if (thread.archived) continue;
@@ -424,6 +491,8 @@ export async function archiveConversationForBooking(
         conversationId: conversation._id,
         threadId: thread._id,
         content: "This thread has been archived.",
+        // Trusted static system content (no user-derived text): explicit clean.
+        moderationStatus: "clean",
         idempotencyKey: buildIdempotencyKey([
           "comms-archive",
           String(thread._id),

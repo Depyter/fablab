@@ -1287,6 +1287,7 @@ describe("Phase 1 review regressions", () => {
           authUserId: "allowlisted-1",
           name: "Alice",
           email: "alice@example.com",
+          emailVerified: true,
         },
       );
       const profile = await tFresh.run((ctx) =>
@@ -1309,6 +1310,7 @@ describe("Phase 1 review regressions", () => {
           authUserId: "allowlisted-1",
           name: "Alice Updated",
           email: "ALICE@example.com",
+          emailVerified: true,
         },
       );
       const replayAudits = await tFresh.run(async (ctx) => {
@@ -1327,6 +1329,7 @@ describe("Phase 1 review regressions", () => {
           authUserId: "allowlisted-2",
           name: "Bob",
           email: "Bob@Example.com",
+          emailVerified: true,
         },
       );
       const bob = await tFresh.run((ctx) => ctx.db.get("userProfile", bobId));
@@ -1370,6 +1373,7 @@ describe("Phase 1 review regressions", () => {
           authUserId: "denorm-admin",
           name: "Admin",
           email: "admin@example.com",
+          emailVerified: true,
         },
       );
       const nonAdminId = await tFresh.mutation(
@@ -1396,6 +1400,7 @@ describe("Phase 1 review regressions", () => {
           authUserId: "denorm-bootstrap",
           name: "Bootstrap",
           email: "bootstrap@example.com",
+          emailVerified: true,
         },
       );
       // Legacy rows missing the derived flag are healed when re-synced.
@@ -1480,6 +1485,257 @@ describe("Phase 1 review regressions", () => {
         process.env.PLATFORM_ADMIN_EMAILS = previousAllowlist;
       }
     }
+  });
+
+  test("allowlisted bootstrap requires emailVerified===true on insert and existing promotion", async () => {
+    const tFresh = convexTest(
+      schema,
+      import.meta.glob("../convex/**/*.{ts,tsx}"),
+    );
+    tFresh.registerComponent("betterAuth", betterAuthSchema, betterAuthModules);
+    const previousAllowlist = process.env.PLATFORM_ADMIN_EMAILS;
+    process.env.PLATFORM_ADMIN_EMAILS = "verified-admin@example.com";
+    try {
+      // Unverified (explicit false) allowlisted insert: no grant, no audit.
+      const unverifiedId = await tFresh.mutation(
+        internal.identity.profiles.upsertProfileFromAuthUser,
+        {
+          authUserId: "unverified-allowlisted",
+          name: "Unverified Admin",
+          email: "verified-admin@example.com",
+          emailVerified: false,
+        },
+      );
+      const unverified = await tFresh.run((ctx) =>
+        ctx.db.get("userProfile", unverifiedId),
+      );
+      expect(unverified?.privileges ?? []).toEqual([]);
+      expect(unverified?.platformAdmin).toBe(false);
+
+      // Omitted emailVerified also fails closed for bootstrap.
+      const omittedId = await tFresh.mutation(
+        internal.identity.profiles.upsertProfileFromAuthUser,
+        {
+          authUserId: "omitted-allowlisted",
+          name: "Omitted Admin",
+          email: "verified-admin@example.com",
+        },
+      );
+      expect(
+        (await tFresh.run((ctx) => ctx.db.get("userProfile", omittedId)))
+          ?.privileges ?? [],
+      ).toEqual([]);
+      const auditsAfterUnverified = await tFresh.run(async (ctx) => {
+        const rows = await ctx.db.query("auditEvents").collect();
+        return rows.filter((r) => r.action === "profile.bootstrapAdmin");
+      });
+      expect(auditsAfterUnverified).toHaveLength(0);
+
+      // Verified replay promotes the existing privilege-less profile once.
+      await tFresh.mutation(
+        internal.identity.profiles.upsertProfileFromAuthUser,
+        {
+          authUserId: "unverified-allowlisted",
+          name: "Unverified Admin",
+          email: "verified-admin@example.com",
+          emailVerified: true,
+        },
+      );
+      const promoted = await tFresh.run((ctx) =>
+        ctx.db.get("userProfile", unverifiedId),
+      );
+      expect(promoted).toMatchObject({
+        privileges: ["platform.admin", "org.create"],
+        platformAdmin: true,
+      });
+      const auditsAfterVerified = await tFresh.run(async (ctx) => {
+        const rows = await ctx.db.query("auditEvents").collect();
+        return rows.filter(
+          (r) =>
+            r.action === "profile.bootstrapAdmin" &&
+            r.targetId === unverifiedId,
+        );
+      });
+      expect(auditsAfterVerified).toHaveLength(1);
+    } finally {
+      if (previousAllowlist === undefined) {
+        delete process.env.PLATFORM_ADMIN_EMAILS;
+      } else {
+        process.env.PLATFORM_ADMIN_EMAILS = previousAllowlist;
+      }
+    }
+  });
+
+  test("backfillProfilePlatformAdminFlags heals legacy admins, is idempotent, and unblocks last-admin guard", async () => {
+    const tFresh = convexTest(
+      schema,
+      import.meta.glob("../convex/**/*.{ts,tsx}"),
+    );
+    tFresh.registerComponent("betterAuth", betterAuthSchema, betterAuthModules);
+    const seed = await tFresh.run(async (ctx) => {
+      const legacyAdmin1 = await ctx.db.insert("userProfile", {
+        userId: "backfill-admin-1",
+        name: "Backfill Admin One",
+        email: "backfill-admin-1@example.com",
+        privileges: ["platform.admin", "org.create"],
+        accountStatus: "active",
+      });
+      const legacyAdmin2 = await ctx.db.insert("userProfile", {
+        userId: "backfill-admin-2",
+        name: "Backfill Admin Two",
+        email: "backfill-admin-2@example.com",
+        privileges: ["platform.admin", "org.create"],
+        accountStatus: "active",
+      });
+      const legacyUser = await ctx.db.insert("userProfile", {
+        userId: "backfill-user",
+        name: "Backfill User",
+        email: "backfill-user@example.com",
+        privileges: ["org.create"],
+        accountStatus: "active",
+      });
+      const staleAdmin = await ctx.db.insert("userProfile", {
+        userId: "backfill-stale",
+        name: "Backfill Stale",
+        email: "backfill-stale@example.com",
+        privileges: [],
+        platformAdmin: true,
+        accountStatus: "active",
+      });
+      // Empty userId (allowed by schema `v.string()`): the backfill scan's
+      // `by_userId >= ""` bound must still include this row.
+      const emptyUserId = await ctx.db.insert("userProfile", {
+        userId: "",
+        name: "Backfill Empty Subject",
+        email: "backfill-empty@example.com",
+        privileges: [],
+        accountStatus: "active",
+      });
+      return {
+        legacyAdmin1,
+        legacyAdmin2,
+        legacyUser,
+        staleAdmin,
+        emptyUserId,
+      };
+    });
+    const tAdmin1 = tFresh.withIdentity({
+      subject: "backfill-admin-1",
+      name: "Backfill Admin One",
+    });
+
+    // Before backfill neither legacy admin is indexed, so banning the other
+    // legacy admin fails closed (no indexed effective admin remains).
+    await expect(
+      tAdmin1.mutation(api.identity.profiles.requestBanUser, {
+        profileId: seed.legacyAdmin2,
+      }),
+    ).rejects.toThrow(/Cannot ban the last platform admin/);
+
+    // An already-correct row is seeded after the fail-closed assertion so it
+    // cannot satisfy the guard early; backfill must leave it unchanged.
+    const correctAdminId = await tFresh.run((ctx) =>
+      ctx.db.insert("userProfile", {
+        userId: "backfill-correct",
+        name: "Backfill Correct",
+        email: "backfill-correct@example.com",
+        privileges: ["platform.admin"],
+        platformAdmin: true,
+        accountStatus: "active",
+      }),
+    );
+    const seedWithCorrect = { ...seed, correctAdmin: correctAdminId };
+
+    const first = await tFresh.mutation(
+      internal.identity.profiles.backfillProfilePlatformAdminFlags,
+      {},
+    );
+    expect(first.scanned).toBeGreaterThanOrEqual(5);
+    expect(first.updated).toBe(5);
+    expect(first.truncated).toBe(false);
+    expect(first.isDone).toBe(true);
+
+    const invariant = await tFresh.run(async (ctx) => {
+      const rows = await ctx.db.query("userProfile").collect();
+      return rows.map((row) => ({
+        id: row._id,
+        flag: row.platformAdmin,
+        expected: (row.privileges ?? []).includes("platform.admin"),
+      }));
+    });
+    for (const row of invariant) {
+      expect(row.flag).toBe(row.expected);
+    }
+    const afterFirst = await tFresh.run(async (ctx) => ({
+      legacyUser: await ctx.db.get("userProfile", seed.legacyUser),
+      staleAdmin: await ctx.db.get("userProfile", seed.staleAdmin),
+      correctAdmin: await ctx.db.get(
+        "userProfile",
+        seedWithCorrect.correctAdmin,
+      ),
+      emptyUserId: await ctx.db.get("userProfile", seed.emptyUserId),
+    }));
+    expect(afterFirst.emptyUserId?.platformAdmin).toBe(false);
+    expect(afterFirst.legacyUser?.platformAdmin).toBe(false);
+    expect(afterFirst.staleAdmin?.platformAdmin).toBe(false);
+    expect(afterFirst.correctAdmin?.platformAdmin).toBe(true);
+
+    // Summary audit only: exactly one row for the whole backfill.
+    const backfillAudits = await tFresh.run(async (ctx) => {
+      const rows = await ctx.db.query("auditEvents").collect();
+      return rows.filter(
+        (r) => r.action === "profile.backfillPlatformAdminFlags",
+      );
+    });
+    expect(backfillAudits).toHaveLength(1);
+    expect(backfillAudits[0]?.details).toContain(`updated=${first.updated}`);
+    expect(backfillAudits[0]?.details).toContain(`scanned=${first.scanned}`);
+
+    // Idempotent: a second run updates nothing.
+    const second = await tFresh.mutation(
+      internal.identity.profiles.backfillProfilePlatformAdminFlags,
+      {},
+    );
+    expect(second.updated).toBe(0);
+    expect(second.truncated).toBe(false);
+
+    // With flags healed, banning one of the two legacy admins succeeds
+    // (the other plus the already-correct admin remain effective).
+    await tAdmin1.mutation(api.identity.profiles.requestBanUser, {
+      profileId: seed.legacyAdmin2,
+      reason: "backfill guard check",
+    });
+    expect(
+      (await tFresh.run((ctx) => ctx.db.get("userProfile", seed.legacyAdmin2)))
+        ?.accountStatus,
+    ).toBe("suspended");
+
+    // Last-admin protection still works: an unindexed legacy-privilege actor
+    // cannot ban a remaining effective admin when no other indexed effective
+    // admin exists. Suspend the already-correct admin directly, then the
+    // sole effective admin is Backfill Admin One.
+    await tFresh.run(async (ctx) => {
+      await ctx.db.patch("userProfile", seedWithCorrect.correctAdmin, {
+        accountStatus: "suspended",
+        banReason: "held",
+      });
+      await ctx.db.insert("userProfile", {
+        userId: "backfill-legacy-actor",
+        name: "Backfill Legacy Actor",
+        email: "backfill-legacy-actor@example.com",
+        privileges: ["platform.admin", "org.create"],
+        accountStatus: "active",
+      });
+    });
+    const tLegacyActor = tFresh.withIdentity({
+      subject: "backfill-legacy-actor",
+      name: "Backfill Legacy Actor",
+    });
+    await expect(
+      tLegacyActor.mutation(api.identity.profiles.requestBanUser, {
+        profileId: seed.legacyAdmin1,
+      }),
+    ).rejects.toThrow(/Cannot ban the last platform admin/);
   });
 
   test("last-admin guard counts only indexed effective admins and fails closed for legacy actors", async () => {

@@ -14,7 +14,10 @@
 // Provider-status reconciliation hooks are wired to a bounded daily cron sweep
 // (`reconcileProviderNotificationStatuses` + internal endpoint) in crons.ts.
 import { ConvexError } from "convex/values";
-import { retryBackoffSeconds } from "../../../shared/notifications";
+import {
+  idempotencyKey as buildSharedIdempotencyKey,
+  retryBackoffSeconds,
+} from "../../../shared/notifications";
 import { applyQuietHoursZoned } from "../../../shared/zonedTime";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -69,7 +72,20 @@ const DEFAULT_STUCK_SENT_SCAN_LIMIT = 100;
 const MAX_STUCK_SENT_SCAN_LIMIT = 200;
 const DEFAULT_PROVIDER_RECONCILIATION_LIMIT = 50;
 const MAX_PROVIDER_RECONCILIATION_LIMIT = 200;
-const MAX_DELIVERIES_PER_NOTIFICATION_RECONCILIATION = 200;
+const PROVIDER_RECONCILE_DAY_MS = 86_400_000;
+/** Non-advancing provider outcomes (no record/equal/error) tolerated before done. */
+const PROVIDER_RECONCILE_MAX_MISSES = 3;
+/** Provider polling stops once a delivery is older than this, even with misses left. */
+const PROVIDER_RECONCILE_MAX_AGE_MS = 90 * PROVIDER_RECONCILE_DAY_MS;
+/** Advancing non-terminal statuses are rechecked after this interval. */
+const PROVIDER_RECONCILE_ADVANCED_DELAY_MS = 7 * PROVIDER_RECONCILE_DAY_MS;
+/**
+ * Done rows are parked at this `nextProviderReconcileAt` so the due-range
+ * index scan (`nextProviderReconcileAt <= now`) skips them forever;
+ * `providerReconcileDone` remains the authoritative in-code filter if a
+ * row's `nextProviderReconcileAt` is ever rewound manually.
+ */
+const PROVIDER_RECONCILE_PARKED_AT = Number.MAX_SAFE_INTEGER;
 const TERMINAL_PROVIDER_STATUS_SET: ReadonlySet<string> = new Set(
   RESEND_TERMINAL_PROVIDER_STATUSES,
 );
@@ -115,6 +131,28 @@ function assertCancelReason(reason: string): string {
 
 function boundProviderError(message: string): string {
   return message.slice(0, MAX_PROVIDER_ERROR_LENGTH);
+}
+
+/**
+ * Provider-facing Resend idempotency key for one notification attempt.
+ * Namespaced by organization + notification row + the app-level raw key via
+ * the shared 128-bit hash helper (32 hex chars, well within component/provider
+ * string limits), so two tenants reusing the same raw idempotency key can
+ * never collide at the provider, while retries of the same notification row
+ * (same org, row id, and raw key) remain stable and dedupe at the provider.
+ * App-level enqueue dedup (`by_org_idempotency`) is unchanged.
+ */
+export function buildResendProviderIdempotencyKey(args: {
+  organizationId: string;
+  notificationId: string;
+  idempotencyKey: string;
+}): string {
+  return buildSharedIdempotencyKey([
+    "resend",
+    args.organizationId,
+    args.notificationId,
+    args.idempotencyKey,
+  ]);
 }
 
 function stripControlCharacters(value: string): string {
@@ -364,16 +402,20 @@ export interface CancelPendingNotificationsForAggregateArgs {
 }
 
 /**
- * Cancel only pending notifications for one aggregate within an explicit scan
- * cap (default/max 500 rows), optionally restricted to `templateKeys` so
- * unrelated pending notifications (receipts, created emails) remain
- * deliverable. Scans `by_org_aggregate`, throws before writing when the
- * bounded scan exceeds `limit`, patches matching `pending` rows to
- * `cancelled` with the trimmed reason, and writes one
- * `notifications.cancelledForAggregate` audit row when any row changed.
- * Unlike `cancelNotificationsForAggregate`, this helper never drains future
- * pages or schedules continuation batches; callers that may exceed the cap
- * should use the draining cancellation API instead.
+ * Cancel only pending notifications for one aggregate within an explicit
+ * cancellable-row cap (default/max 500), optionally restricted to
+ * `templateKeys` so unrelated pending notifications (receipts, created
+ * emails) remain deliverable. Streams keyset batches (100-row pages) over
+ * `by_org_aggregate`, filtering status/template in-batch, and collects the
+ * matching `pending` ids first; historical `sent`/`cancelled`/`deadLetter`
+ * (and non-matching-template) rows never count toward `limit`, so an
+ * aggregate with >500 historical rows plus one pending still cancels.
+ * Throws before writing only when cancellable rows exceed `limit`, then
+ * patches each collected row to `cancelled` with the trimmed reason and
+ * writes one `notifications.cancelledForAggregate` audit row when any row
+ * changed. Unlike `cancelNotificationsForAggregate`, this helper never
+ * drains future pages or schedules continuation batches; callers that may
+ * exceed the cap should use the draining cancellation API instead.
  */
 export async function cancelPendingNotificationsForAggregate(
   ctx: WriteDbCtx,
@@ -383,27 +425,37 @@ export async function cancelPendingNotificationsForAggregate(
   assertLimit(limit, MAX_PENDING_AGGREGATE_CANCEL_LIMIT);
   const reason = assertCancelReason(args.reason);
   const templateFilter = normalizeTemplateFilter(args.templateKeys);
-  const rows = await ctx.db
-    .query("notifications")
-    .withIndex("by_org_aggregate", (q) =>
-      q
-        .eq("organizationId", args.organizationId)
-        .eq("aggregateType", args.aggregateType)
-        .eq("aggregateId", args.aggregateId),
-    )
-    .take(limit + 1);
-  if (rows.length > limit) {
-    throw new ConvexError(
-      `Too many notifications for aggregate cancellation (max ${limit})`,
-    );
+  const cancellableIds: Array<Id<"notifications">> = [];
+  let cursor: string | null = null;
+  let isDone = false;
+  while (!isDone) {
+    const page = await ctx.db
+      .query("notifications")
+      .withIndex("by_org_aggregate", (q) =>
+        q
+          .eq("organizationId", args.organizationId)
+          .eq("aggregateType", args.aggregateType)
+          .eq("aggregateId", args.aggregateId),
+      )
+      .paginate({ numItems: CANCEL_DRAIN_PAGE_SIZE, cursor });
+    for (const row of page.page) {
+      if (row.status !== "pending") continue;
+      if (templateFilter !== null && !templateFilter.has(row.templateKey)) {
+        continue;
+      }
+      cancellableIds.push(row._id);
+      if (cancellableIds.length > limit) {
+        throw new ConvexError(
+          `Too many notifications for aggregate cancellation (max ${limit})`,
+        );
+      }
+    }
+    isDone = page.isDone;
+    cursor = page.continueCursor;
   }
   let cancelled = 0;
-  for (const row of rows) {
-    if (row.status !== "pending") continue;
-    if (templateFilter !== null && !templateFilter.has(row.templateKey)) {
-      continue;
-    }
-    await ctx.db.patch("notifications", row._id, {
+  for (const notificationId of cancellableIds) {
+    await ctx.db.patch("notifications", notificationId, {
       status: "cancelled",
       lastError: reason,
     });
@@ -557,10 +609,70 @@ async function sendResendMessage(
   return await sendValidatedResendMessage(adapter.sender, message);
 }
 
+function hasTerminalProviderStatus(status: string | undefined): boolean {
+  return status !== undefined && TERMINAL_PROVIDER_STATUS_SET.has(status);
+}
+
+/** Backoff after the `misses`-th non-advancing outcome: 1d, then 7d, then 30d. */
+function providerReconcileMissBackoffMs(misses: number): number {
+  if (misses <= 1) return PROVIDER_RECONCILE_DAY_MS;
+  if (misses === 2) return 7 * PROVIDER_RECONCILE_DAY_MS;
+  return 30 * PROVIDER_RECONCILE_DAY_MS;
+}
+
+/**
+ * Record one non-advancing reconciliation outcome (provider has no record,
+ * provider status does not strictly advance, or the status read failed):
+ * increment the miss counter, push `nextProviderReconcileAt` out by the
+ * miss-count backoff (1d/7d/30d), and mark the row done once misses reach
+ * `PROVIDER_RECONCILE_MAX_MISSES` or the delivery is older than
+ * `PROVIDER_RECONCILE_MAX_AGE_MS`. Done rows park `nextProviderReconcileAt`
+ * at `PROVIDER_RECONCILE_PARKED_AT` so due-range scans skip them.
+ * `failureAuditDetails` is supplied only for provider errors and is audited
+ * solely on the first miss of an episode or the transition to done, so a
+ * permanently erroring row cannot spam one audit per sweep.
+ */
+async function recordProviderReconcileMiss(
+  ctx: WriteDbCtx,
+  delivery: Doc<"notificationDeliveries">,
+  now: number,
+  failureAuditDetails?: string,
+): Promise<{ misses: number; done: boolean }> {
+  const misses = (delivery.providerReconcileMisses ?? 0) + 1;
+  const done =
+    misses >= PROVIDER_RECONCILE_MAX_MISSES ||
+    now - delivery._creationTime > PROVIDER_RECONCILE_MAX_AGE_MS;
+  await ctx.db.patch("notificationDeliveries", delivery._id, {
+    providerReconcileMisses: misses,
+    providerReconcileDone: done,
+    nextProviderReconcileAt: done
+      ? PROVIDER_RECONCILE_PARKED_AT
+      : Math.min(
+          now + providerReconcileMissBackoffMs(misses),
+          PROVIDER_RECONCILE_PARKED_AT,
+        ),
+  });
+  if (failureAuditDetails !== undefined && (misses === 1 || done)) {
+    await writeAudit(ctx, {
+      organizationId: delivery.organizationId,
+      action: "notification.providerReconcileFailed",
+      targetType: "notificationDelivery",
+      targetId: String(delivery._id),
+      details: boundProviderError(failureAuditDetails),
+    });
+  }
+  return { misses, done };
+}
+
 /**
  * Read provider truth through the adapter statusReader and normalize/advance
  * using the provider adapter's pure monotonic rank rules. Like send, this
  * avoids the timeout wrapper's `setTimeout` inside a Convex mutation.
+ * Non-advancing outcomes (no provider record, equal/lower status, or a
+ * status-read error, which is recorded then rethrown for the caller) age
+ * the row via `recordProviderReconcileMiss`; advancing outcomes reset the
+ * miss counter in `applyReconciledProviderStatus`. Rows whose stored
+ * providerStatus is already terminal are never regressed or aged.
  */
 async function reconcileDeliveryWithProvider(
   ctx: WriteDbCtx,
@@ -576,12 +688,30 @@ async function reconcileDeliveryWithProvider(
     return null;
   }
   const providerMessageId = delivery.providerMessageId;
-  const rawStatus = await adapter.statusReader.status(providerMessageId);
+  let rawStatus: unknown;
+  try {
+    rawStatus = await adapter.statusReader.status(providerMessageId);
+  } catch (error) {
+    if (!hasTerminalProviderStatus(delivery.providerStatus)) {
+      await recordProviderReconcileMiss(
+        ctx,
+        delivery,
+        now,
+        `providerStatus reconciliation failed: ${boundReconciliationError(error)}`,
+      );
+    }
+    throw error;
+  }
   const providerStatus = normalizeProviderEmailStatus(
     providerMessageId,
     rawStatus,
   );
-  if (providerStatus === null) return null;
+  if (providerStatus === null) {
+    if (!hasTerminalProviderStatus(delivery.providerStatus)) {
+      await recordProviderReconcileMiss(ctx, delivery, now);
+    }
+    return null;
+  }
   const shouldUpdate = shouldAdvanceProviderStatus(
     delivery.providerStatus,
     providerStatus.status,
@@ -789,7 +919,15 @@ export async function deliverDueNotifications(
           subject: notification.subject,
           html: buildNotificationEmailHtml(notification.body),
           text: unescapeHtml(notification.body),
-          idempotencyKey: notification.idempotencyKey,
+          // Tenant-namespaced provider key (see
+          // buildResendProviderIdempotencyKey): the raw app key is only
+          // unique per organization, so it must never reach the provider
+          // unscoped. Stable across retries of this notification row.
+          idempotencyKey: buildResendProviderIdempotencyKey({
+            organizationId: notification.organizationId,
+            notificationId: notification._id,
+            idempotencyKey: notification.idempotencyKey,
+          }),
         });
       } catch (e) {
         permanentFailure = isPermanentProviderError(e);
@@ -1310,17 +1448,31 @@ async function applyReconciledProviderStatus(
 ): Promise<ReconcileNotificationDeliveryStatusResult> {
   if (shouldUpdate) {
     const failure = providerFailureMessage(status);
+    // An advancing outcome resets the miss counter: terminal statuses are
+    // done (parked), non-terminal progress is rechecked in 7 days.
+    const aging = {
+      providerReconcileMisses: 0,
+      providerReconcileDone: status.terminal,
+      nextProviderReconcileAt: status.terminal
+        ? PROVIDER_RECONCILE_PARKED_AT
+        : Math.min(
+            now + PROVIDER_RECONCILE_ADVANCED_DELAY_MS,
+            PROVIDER_RECONCILE_PARKED_AT,
+          ),
+    };
     if (failure !== null) {
       await ctx.db.patch("notificationDeliveries", delivery._id, {
         status: "failed",
         error: failure,
         providerStatus: status.status,
         providerStatusUpdatedAt: now,
+        ...aging,
       });
     } else {
       await ctx.db.patch("notificationDeliveries", delivery._id, {
         providerStatus: status.status,
         providerStatusUpdatedAt: now,
+        ...aging,
       });
     }
     const auditAction = providerStatusAuditAction(status.status);
@@ -1333,6 +1485,10 @@ async function applyReconciledProviderStatus(
         details: `providerStatus=${status.status}`,
       });
     }
+  } else if (!hasTerminalProviderStatus(delivery.providerStatus)) {
+    // Equal/lower-rank provider status: a miss. Back off (and eventually
+    // mark done) instead of leaving the row due on every daily sweep.
+    await recordProviderReconcileMiss(ctx, delivery, now);
   }
   return {
     deliveryId: delivery._id,
@@ -1353,7 +1509,10 @@ async function applyReconciledProviderStatus(
  * statuses are never regressed). Provider failure/cancel normalization mirrors
  * the webhook handler: bounced/failed mark the delivery failed with a bounded
  * PII-free error, and failed/bounced/complained transitions write an audit row.
- * Returns null when the delivery is missing, not a Resend delivery, has no
+ * Advancing outcomes reset the reconciliation miss counter; no-record,
+ * equal/non-advancing, and erroring outcomes (rethrown after recording)
+ * increment it with capped backoff until the row is marked done. Returns
+ * null when the delivery is missing, not a Resend delivery, has no
  * providerMessageId, or the provider has no record. Used by the bounded
  * provider-status reconciliation sweep and the notify daily cron.
  */
@@ -1409,7 +1568,7 @@ export async function reconcileNotificationProviderStatuses(
 export interface ReconcileProviderNotificationStatusesArgs {
   /** Deterministic epoch-ms timestamp recorded on updated deliveries. */
   now?: number;
-  /** Maximum sent notifications scanned in this page (default 50, max 200). */
+  /** Maximum delivery rows scanned in this page (default 50, max 200). */
   limit?: number;
   /** Continuation cursor from a previous sweep page. */
   cursor?: string | null;
@@ -1428,6 +1587,7 @@ export interface ReconcileProviderNotificationStatusesResult {
 
 function isProviderReconciliationCandidate(
   delivery: Doc<"notificationDeliveries">,
+  now: number,
 ): boolean {
   if (delivery.provider !== EMAIL_PROVIDER) return false;
   if (
@@ -1436,40 +1596,76 @@ function isProviderReconciliationCandidate(
   ) {
     return false;
   }
+  if (delivery.providerReconcileDone === true) return false;
+  if (hasTerminalProviderStatus(delivery.providerStatus)) return false;
+  // Legacy rows (undefined nextProviderReconcileAt) are treated as due.
   if (
-    delivery.providerStatus !== undefined &&
-    TERMINAL_PROVIDER_STATUS_SET.has(delivery.providerStatus)
+    delivery.nextProviderReconcileAt !== undefined &&
+    delivery.nextProviderReconcileAt > now
   ) {
     return false;
   }
   return true;
 }
 
-async function loadProviderReconciliationCandidates(
+/**
+ * Rows that can never become reconciliation candidates (non-Resend provider,
+ * no providerMessageId, already done, or terminal stored providerStatus).
+ * The sweep parks these on encounter so historical ineligible rows do not
+ * permanently occupy the head of the due index on every daily sweep.
+ */
+function isPermanentlyIneligibleForReconciliation(
+  delivery: Doc<"notificationDeliveries">,
+): boolean {
+  return (
+    delivery.provider !== EMAIL_PROVIDER ||
+    delivery.providerMessageId === undefined ||
+    delivery.providerMessageId.length === 0 ||
+    delivery.providerReconcileDone === true ||
+    hasTerminalProviderStatus(delivery.providerStatus)
+  );
+}
+
+async function parkProviderReconciliationRow(
   ctx: WriteDbCtx,
-  notificationId: Id<"notifications">,
-): Promise<Doc<"notificationDeliveries">[]> {
-  const rows = await ctx.db
-    .query("notificationDeliveries")
-    .withIndex("by_notification", (q) => q.eq("notificationId", notificationId))
-    .take(MAX_DELIVERIES_PER_NOTIFICATION_RECONCILIATION);
-  return rows.filter(isProviderReconciliationCandidate);
+  delivery: Doc<"notificationDeliveries">,
+): Promise<void> {
+  if (
+    delivery.providerReconcileDone === true &&
+    delivery.nextProviderReconcileAt === PROVIDER_RECONCILE_PARKED_AT
+  ) {
+    return;
+  }
+  await ctx.db.patch("notificationDeliveries", delivery._id, {
+    providerReconcileDone: true,
+    nextProviderReconcileAt: PROVIDER_RECONCILE_PARKED_AT,
+  });
 }
 
 /**
- * Bounded periodic provider-status reconciliation sweep. Scans sent
- * notifications oldest-first via `by_status_next` with cursor pagination
- * (`limit` notifications per page, default 50/max 200), loads at most 200
- * delivery rows per notification via `by_notification`, and considers only
- * Resend deliveries with a non-empty providerMessageId and non-terminal stored
- * providerStatus (terminal bounced/failed/cancelled rows are never regressed).
- * Reconciles each candidate through
- * `reconcileNotificationDeliveryProviderStatus` with per-delivery try/catch so
- * one provider failure cannot abort the page; failed rows write a bounded,
- * secret-redacted `notification.providerReconcileFailed` audit and truncated
- * pages write a `notification.providerReconcileTruncated` audit. Returns
- * explicit `checked`/`updated`/`errors`/`truncated`/`hasMore`/`nextCursor`
- * counters for cron continuation.
+ * Bounded, delivery-centric provider-status reconciliation sweep.
+ * Paginates `notificationDeliveries` via `by_next_provider_reconcile`
+ * (`nextProviderReconcileAt <= now`, oldest due first; legacy undefined
+ * values sort first and are treated as due) with cursor pagination
+ * (`limit` delivery rows per page, default 50/max 200), so fresh rows are
+ * never starved behind aged rows whose next-check was backed off into the
+ * future or that are done/parked. `notificationsScanned` is the number of
+ * distinct notifications among the scanned delivery rows. Only Resend
+ * deliveries with a non-empty providerMessageId, non-done/non-terminal
+ * state, a due next-check, and a still-`sent` parent notification are
+ * candidates (terminal bounced/failed/cancelled rows are never regressed);
+ * permanently ineligible scanned rows are parked done. Outcomes age each
+ * row (see `recordProviderReconcileMiss`): advancing statuses reset misses
+ * and recheck in 7 days (terminal advances are done), while no-record,
+ * equal/non-advancing, and erroring outcomes back off 1d/7d/30d and mark
+ * the row done after 3 misses or when the delivery is over 90 days old, so
+ * the daily sweep never polls the same historical row forever. Provider
+ * errors are recorded (bounded/redacted audit on first failure or the done
+ * transition only) before rethrowing, and the per-delivery try/catch keeps
+ * one failure from aborting the page. Truncated pages write a
+ * `notification.providerReconcileTruncated` audit. Returns explicit
+ * `checked`/`updated`/`errors`/`truncated`/`hasMore`/`nextCursor` counters
+ * for cron continuation.
  */
 export async function reconcileProviderNotificationStatuses(
   ctx: WriteDbCtx,
@@ -1480,40 +1676,46 @@ export async function reconcileProviderNotificationStatuses(
   assertLimit(limit, MAX_PROVIDER_RECONCILIATION_LIMIT);
   const now = assertEpochMs(args.now ?? Date.now());
   const page = await ctx.db
-    .query("notifications")
-    .withIndex("by_status_next", (q) => q.eq("status", "sent"))
+    .query("notificationDeliveries")
+    .withIndex("by_next_provider_reconcile", (q) =>
+      q.lte("nextProviderReconcileAt", now),
+    )
     .order("asc")
     .paginate({ numItems: limit, cursor: args.cursor ?? null });
+  const notificationsScanned = new Set(
+    page.page.map((delivery) => delivery.notificationId),
+  ).size;
   let checked = 0;
   let updated = 0;
   let errors = 0;
-  for (const notification of page.page) {
-    const candidates = await loadProviderReconciliationCandidates(
-      ctx,
-      notification._id,
+  for (const delivery of page.page) {
+    if (isPermanentlyIneligibleForReconciliation(delivery)) {
+      await parkProviderReconciliationRow(ctx, delivery);
+      continue;
+    }
+    if (!isProviderReconciliationCandidate(delivery, now)) continue;
+    const notification = await ctx.db.get(
+      "notifications",
+      delivery.notificationId,
     );
-    for (const delivery of candidates) {
-      checked++;
-      try {
-        const result = await reconcileNotificationDeliveryProviderStatus(
-          ctx,
-          { deliveryId: delivery._id, now },
-          options,
-        );
-        if (result?.updated) updated++;
-      } catch (error) {
-        errors++;
-        const failure = boundReconciliationError(error);
-        await writeAudit(ctx, {
-          organizationId: delivery.organizationId,
-          action: "notification.providerReconcileFailed",
-          targetType: "notificationDelivery",
-          targetId: String(delivery._id),
-          details: boundProviderError(
-            `providerStatus reconciliation failed: ${failure}`,
-          ),
-        });
-      }
+    if (!notification) {
+      await parkProviderReconciliationRow(ctx, delivery);
+      continue;
+    }
+    if (notification.status !== "sent") continue;
+    checked++;
+    try {
+      const result = await reconcileNotificationDeliveryProviderStatus(
+        ctx,
+        { deliveryId: delivery._id, now },
+        options,
+      );
+      if (result?.updated) updated++;
+    } catch {
+      // The core hook already recorded the miss/backoff (and any bounded
+      // first-failure/done-transition audit) before rethrowing; do not
+      // write a fresh failure audit for the same row on every sweep.
+      errors++;
     }
   }
   const hasMore = !page.isDone;
@@ -1523,11 +1725,11 @@ export async function reconcileProviderNotificationStatuses(
       action: "notification.providerReconcileTruncated",
       targetType: "notificationBatch",
       targetId: "providerStatuses",
-      details: `notificationsScanned=${page.page.length} checked=${checked} updated=${updated} errors=${errors} truncated=true`,
+      details: `notificationsScanned=${notificationsScanned} checked=${checked} updated=${updated} errors=${errors} truncated=true`,
     });
   }
   return {
-    notificationsScanned: page.page.length,
+    notificationsScanned,
     checked,
     updated,
     errors,

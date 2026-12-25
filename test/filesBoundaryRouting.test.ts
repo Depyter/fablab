@@ -81,9 +81,13 @@ describe("filesGateway service boundary routing", () => {
     expect(filesGatewayService.trackUpload).toBe(filesService.trackUpload);
   });
 
-  test("service modules only access fileRecords/fileClaims domain tables and profileHelpers has no db access", () => {
+  test("service modules only access files-gateway domain tables and profileHelpers has no db access", () => {
     const serviceDir = path.resolve("convex/filesGateway/service");
-    const domainTables = new Set(["fileRecords", "fileClaims"]);
+    const domainTables = new Set([
+      "fileRecords",
+      "fileClaims",
+      "uploadIntents",
+    ]);
     for (const file of ["admin.ts", "claims.ts", "files.ts"]) {
       const source = readFileSync(path.join(serviceDir, file), "utf8");
       const matches = [
@@ -123,7 +127,18 @@ describe("filesGateway service boundary routing", () => {
       'from "../filesGateway/moderationPolicy"',
     );
     expect(profileHelpersSource).toContain("getFileRecordByStorageId");
-    expect(profileHelpersSource).toContain("isFileEligible");
+    // Eligibility + storage read are owned by the files gateway: profile
+    // helpers route through `getEligibleStorageUrl` and never touch storage
+    // directly (the type-level `Pick<..., "storage">` and comment mentions
+    // are not member accesses).
+    expect(profileHelpersSource).toContain("getEligibleStorageUrl");
+    expect(profileHelpersSource).toMatch(
+      /getEligibleStorageUrl\(\s*ctx\s*,\s*\{\s*storageId\s*\}\s*\)/,
+    );
+    expect(profileHelpersSource).not.toContain("isFileEligible");
+    expect(profileHelpersSource).not.toMatch(/\bctx\.storage\s*\./);
+    expect(profileHelpersSource).not.toContain('ctx["storage"]');
+    expect(profileHelpersSource).not.toContain("ctx['storage']");
   });
 
   test("admin visibility uses identity service semantics for untagged uploads", async () => {

@@ -617,6 +617,7 @@ function decodeOccurrencePageCursor(raw: string): OccurrencePageCursor {
   if (
     typeof obj.startsAt !== "number" ||
     !Number.isSafeInteger(obj.startsAt) ||
+    Math.abs(obj.startsAt) > MAX_DATE_MS ||
     typeof obj.creationTime !== "number" ||
     !Number.isFinite(obj.creationTime) ||
     typeof obj.id !== "string"
@@ -682,6 +683,17 @@ export async function listOccurrenceDocsByOrgWindow(
             .lt("startsAt", rangeEndExclusive ?? MAX_DATE_MS + 1);
         }
         if (cursor !== null) {
+          // Descending cursor: clamp the index upper bound to the exclusive
+          // range end so a cursor past `rangeEndExclusive` cannot leak rows
+          // at/after the bound through the keyset filter below.
+          if (
+            rangeEndExclusive !== undefined &&
+            rangeEndExclusive <= cursor.startsAt
+          ) {
+            return base
+              .gte("startsAt", lowerBound)
+              .lt("startsAt", rangeEndExclusive);
+          }
           return base
             .gte("startsAt", lowerBound)
             .lte("startsAt", cursor.startsAt);
@@ -737,6 +749,17 @@ export async function listOccurrenceDocsByOrgWindow(
             .lt("startsAt", rangeEndExclusive ?? MAX_DATE_MS + 1);
         }
         if (cursor !== null) {
+          // Descending cursor: clamp the index upper bound to the exclusive
+          // range end so a cursor past `rangeEndExclusive` cannot leak rows
+          // at/after the bound through the keyset filter below.
+          if (
+            rangeEndExclusive !== undefined &&
+            rangeEndExclusive <= cursor.startsAt
+          ) {
+            return base
+              .gte("startsAt", lowerBound)
+              .lt("startsAt", rangeEndExclusive);
+          }
           return base
             .gte("startsAt", lowerBound)
             .lte("startsAt", cursor.startsAt);
@@ -1840,6 +1863,19 @@ export async function completeOccurrence(
   if (occurrence.status !== "scheduled") {
     throw new ConvexError("Only a scheduled occurrence can be completed");
   }
+  // Fail closed before any completion writes when linked bookings exceed
+  // the reminder-cancellation scan cap; a truncated scan would silently
+  // leave reminders scheduled for bookings past the cap.
+  const linkedBookingsScan = await listBookingDocsByOccurrence(ctx, {
+    occurrenceId: occurrence._id,
+    organizationId: args.organizationId,
+    limit: 500,
+  });
+  if (linkedBookingsScan.truncated) {
+    throw new ConvexError(
+      "Too many linked bookings to complete this occurrence (max 500)",
+    );
+  }
   const regs = assertBoundedRows(
     await ctx.db
       .query("registrations")
@@ -1864,13 +1900,7 @@ export async function completeOccurrence(
     status: "completed",
     registeredCount: stillSeated,
   });
-  const linkedBookings = (
-    await listBookingDocsByOccurrence(ctx, {
-      occurrenceId: occurrence._id,
-      organizationId: args.organizationId,
-      limit: 500,
-    })
-  ).rows;
+  const linkedBookings = linkedBookingsScan.rows;
   await cancelRemindersForAggregate(ctx, {
     organizationId: args.organizationId,
     aggregateType: "occurrence",

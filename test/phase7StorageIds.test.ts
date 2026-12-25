@@ -126,7 +126,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     const uploadStorageId = await ctx.t.run((c) =>
       c.storage.store(new Blob(["clean"], { type: "image/png" })),
     );
-    const tracked = await ctx.tHarley.mutation(
+    const tracked = await ctx.tHarley.action(
       api.filesGateway.files.trackUpload,
       {
         organizationId,
@@ -140,16 +140,13 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     expect(tracked).not.toHaveProperty("storageId");
     expectNoStorageIdLeak(tracked, [uploadStorageId]);
 
-    const retry = await ctx.tHarley.mutation(
-      api.filesGateway.files.trackUpload,
-      {
-        organizationId,
-        originalName: "clean.png",
-        upload: uploadStorageId,
-        size: 5,
-        type: "image/png",
-      },
-    );
+    const retry = await ctx.tHarley.action(api.filesGateway.files.trackUpload, {
+      organizationId,
+      originalName: "clean.png",
+      upload: uploadStorageId,
+      size: 5,
+      type: "image/png",
+    });
     expect(retry).toEqual({
       fileId: tracked.fileId,
       deduplicated: true,
@@ -160,7 +157,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     const pendingStorageId = await ctx.t.run((c) =>
       c.storage.store(new Blob(["pending"], { type: "image/png" })),
     );
-    const pendingTracked = await ctx.tHarley.mutation(
+    const pendingTracked = await ctx.tHarley.action(
       api.filesGateway.files.trackUpload,
       {
         organizationId,

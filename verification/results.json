@@ -1,9 +1,9 @@
 {
-  "generatedAt": "2026-12-24T22:49:40.062Z",
+  "generatedAt": "2026-12-25T03:24:14.087Z",
   "tool": "verify-conformance",
   "kernel": {
     "files": 23,
-    "tests": 324
+    "tests": 335
   },
   "z3Pass": 5,
   "lemma": "blocked:no-dafny-on-path",
@@ -17,7 +17,7 @@
     "spec/phase7-protocol.qnt": 25
   },
   "testOnce": {
-    "files": 112,
-    "tests": 1261
+    "files": 133,
+    "tests": 1456
   }
 }

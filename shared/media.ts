@@ -116,9 +116,19 @@ export function sniffMimeType(bytes: Uint8Array): string | null {
     if (sample.includes("ppt/presentation.xml")) {
       return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
     }
+    if (sample.includes("3D/3dmodel.model")) {
+      return "application/vnd.ms-3mfdocument";
+    }
     return "application/zip";
   }
-  if (bytes.length >= 12 && asciiAt(bytes, "ftyp", 4)) return "video/mp4";
+  if (bytes.length >= 12 && asciiAt(bytes, "ftyp", 4)) {
+    // ISO-BMFF major brand at offset 8 discriminates AVIF/QuickTime from MP4.
+    if (asciiAt(bytes, "avif", 8) || asciiAt(bytes, "avis", 8)) {
+      return "image/avif";
+    }
+    if (asciiAt(bytes, "qt  ", 8)) return "video/quicktime";
+    return "video/mp4";
+  }
   if (bytes.length >= 4 && asciiAt(bytes, "ID3", 0)) return "audio/mpeg";
   if (
     bytes.length >= 2 &&
@@ -151,6 +161,19 @@ export function sniffMimeType(bytes: Uint8Array): string | null {
       const trimmed = text.replace(/^\uFEFF/, "").trimStart();
       if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
         return "application/json";
+      }
+      if (trimmed.startsWith("ISO-10303-21")) {
+        const next = trimmed.charAt("ISO-10303-21".length);
+        if (
+          next === "" ||
+          next === ";" ||
+          next === " " ||
+          next === "\t" ||
+          next === "\n" ||
+          next === "\r"
+        ) {
+          return "application/step";
+        }
       }
       return "text/plain";
     }

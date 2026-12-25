@@ -4,8 +4,8 @@ import { ConvexError } from "convex/values";
 import type { Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import {
+  getEligibleStorageUrl,
   getFileRecordByStorageId,
-  isFileEligible,
 } from "../filesGateway/service";
 
 /** True when the profile is suspended and the ban has not expired. */
@@ -43,16 +43,14 @@ export async function isStorageFlagged(
 }
 
 /** Storage URL for a profile picture, or null unless the gateway record is
- * eligible (clean, or skipped with explicit bypass; pending/flagged null). */
+ * eligible (clean, or skipped with explicit bypass; pending/flagged null).
+ * Eligibility and the storage read are owned by the files gateway
+ * (`getEligibleStorageUrl`); this helper never touches `ctx.storage`. */
 export async function getSafeProfilePicUrl(
   ctx: StorageLookupCtx & {
     storage: Pick<QueryCtx, "storage">["storage"];
   },
   storageId: Id<"_storage"> | undefined,
 ): Promise<string | null> {
-  if (!storageId) return null;
-  const record = await getFileRecordByStorageId(ctx, storageId);
-  if (!record) return null;
-  if (!isFileEligible(record)) return null;
-  return await ctx.storage.getUrl(storageId);
+  return await getEligibleStorageUrl(ctx, { storageId });
 }

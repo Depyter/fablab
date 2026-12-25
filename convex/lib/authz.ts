@@ -146,6 +146,12 @@ async function resolveActorContext(
   organizationId: Id<"organizations"> | undefined,
   now: number,
 ): Promise<ResolvedActorContext> {
+  // Tombstone gate: a deleted account is rejected centrally regardless of
+  // ban expiry/status, so an expired timed ban (or a cleared ban row) can
+  // never resurrect it. Checked before suspension for a distinct error.
+  if (profile.accountDeletedAt !== undefined) {
+    throw new ConvexError("Account deleted");
+  }
   if (isProfileSuspendedProfile(profile, now)) {
     throw new ConvexError("Account suspended");
   }

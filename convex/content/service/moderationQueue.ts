@@ -1000,6 +1000,11 @@ async function findLatestRetryableTask(
     if (
       preferred &&
       preferred.organizationId === args.organizationId &&
+      // A corrupt/stale target pointer must never revive a task owned by a
+      // different target (same org included): fall through to the
+      // target-scoped search below (or a fresh enqueue) in that case.
+      preferred.targetType === args.targetType &&
+      preferred.targetId === args.targetId &&
       (preferred.status === "failed" || preferred.status === "pending")
     ) {
       return preferred;

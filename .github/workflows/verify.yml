@@ -3,6 +3,13 @@ name: Verify Kernel
 on:
   push:
   pull_request:
+  # Reusable release gate for deploy.yml / preview.yml. No inputs or secrets
+  # are required: the steps below need only a checkout.
+  # Permission note: a reusable workflow's GITHUB_TOKEN cannot exceed the
+  # permissions granted by the caller. The deploy/preview callers grant
+  # `contents: read` (preview also grants `pull-requests: write` for its own
+  # deploy job), which is all this workflow needs.
+  workflow_call:
 
 permissions:
   contents: read

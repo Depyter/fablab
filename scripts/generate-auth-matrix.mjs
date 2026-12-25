@@ -35,9 +35,14 @@ export function isExcludedConvexRelativePath(rel) {
   );
 }
 
-function isRawExcludedConvexRelativePath(rel) {
-  return isExcludedConvexRelativePath(rel) || rel === "auth.ts";
-}
+// The only destructured component-API exports allowed to bypass the raw
+// export scan are Better Auth's internal user triggers in convex/auth.ts.
+// They are registered as internal functions (visible via `internal.auth.*`,
+// never via the public `api`), so they are not client-callable endpoints.
+// Every other clientApi()/triggersApi() export is flagged as raw.
+export const AUTH_TRIGGER_EXPORT_ALLOWLIST = Object.freeze({
+  "auth.ts": Object.freeze(["onCreate", "onDelete", "onUpdate"]),
+});
 
 /**
  * Strip comments and string/template literal contents from TypeScript source
@@ -303,6 +308,118 @@ function scanExportedWrappers(source, wrapperKinds) {
   return out;
 }
 
+function parseDestructuredExportNames(block) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i <= block.length; i += 1) {
+    const ch = block[i];
+    if (i === block.length || (ch === "," && depth === 0)) {
+      parts.push(block.slice(start, i));
+      start = i + 1;
+      continue;
+    }
+    if (ch === "{" || ch === "(" || ch === "[") depth += 1;
+    else if (ch === "}" || ch === ")" || ch === "]") depth -= 1;
+  }
+  const names = [];
+  for (const raw of parts) {
+    let part = raw.trim();
+    if (!part || part.startsWith("...")) continue;
+    if (part.startsWith("type ")) part = part.slice("type ".length).trim();
+    const match =
+      /^([A-Za-z_$][\w$]*)(?:\s*:\s*([A-Za-z_$][\w$]*))?(?:\s*=.*)?$/s.exec(
+        part,
+      );
+    if (!match) continue;
+    const exportedName = match[2] ?? match[1];
+    if (exportedName) names.push(exportedName);
+  }
+  return names;
+}
+
+function componentApiWrapperInRhs(rhs) {
+  const match = /\.\s*(clientApi|triggersApi)\s*(?:\(|<)/.exec(rhs);
+  return match?.[1] ?? null;
+}
+
+/**
+ * Scan `export const` declarations whose initializer calls a component
+ * `clientApi()`/`triggersApi()` factory, in both plain
+ * (`export const x = c.clientApi().x`) and destructured
+ * (`export const { x } = c.clientApi()`) forms. The destructured form was
+ * the auth.ts blind spot: no wrapper-name regex over `export const NAME =`
+ * can see it.
+ */
+export function scanComponentApiExports(source) {
+  const stripped = stripCommentsAndStrings(source);
+  const out = [];
+  const declRe = /\bexport\s+const\s*/g;
+  while (true) {
+    const match = declRe.exec(stripped);
+    if (match === null) break;
+    let i = skipWhitespace(stripped, declRe.lastIndex);
+    const exportNames = [];
+    if (stripped[i] === "{") {
+      let depth = 0;
+      let j = i;
+      for (; j < stripped.length; j += 1) {
+        if (stripped[j] === "{") depth += 1;
+        else if (stripped[j] === "}") {
+          depth -= 1;
+          if (depth === 0) break;
+        }
+      }
+      if (j >= stripped.length) continue;
+      exportNames.push(
+        ...parseDestructuredExportNames(stripped.slice(i + 1, j)),
+      );
+      declRe.lastIndex = j + 1;
+      i = skipWhitespace(stripped, j + 1);
+    } else {
+      const nameMatch = /^[A-Za-z_$][\w$]*/.exec(stripped.slice(i));
+      if (!nameMatch?.[0]) continue;
+      exportNames.push(nameMatch[0]);
+      i = skipWhitespace(stripped, i + nameMatch[0].length);
+      if (stripped[i] === ":") {
+        i = skipTypeAnnotation(stripped, i + 1);
+        i = skipWhitespace(stripped, i);
+      }
+    }
+    if (stripped[i] !== "=") continue;
+    if (stripped[i + 1] === "=" || stripped[i + 1] === ">") continue;
+    i += 1;
+    const semi = stripped.indexOf(";", i);
+    const rhs = stripped.slice(
+      i,
+      semi === -1 ? Math.min(stripped.length, i + 500) : semi,
+    );
+    const wrapper = componentApiWrapperInRhs(rhs);
+    if (!wrapper) continue;
+    for (const exportName of exportNames) {
+      out.push({ exportName, wrapper });
+    }
+  }
+  return out;
+}
+
+/**
+ * Raw (non-authz) client-callable exports in a single source file, given its
+ * convex-relative posix path. Includes destructured/raw component-API
+ * exports; the only suppression is the internal Better Auth trigger
+ * allowlist in AUTH_TRIGGER_EXPORT_ALLOWLIST.
+ */
+export function scanRawExportsInSource(source, rel) {
+  return [
+    ...scanExportedWrappers(source, RAW_WRAPPER_KINDS),
+    ...scanComponentApiExports(source),
+  ].filter((entry) => {
+    if (entry.wrapper !== "triggersApi") return true;
+    const allowlisted = AUTH_TRIGGER_EXPORT_ALLOWLIST[rel];
+    return !allowlisted?.includes(entry.exportName);
+  });
+}
+
 const RE_EXPORT_BLOCK_RE =
   /\bexport\s*\{([^}]*)\}\s*from\s*["']([^"']+)["']\s*;?/g;
 
@@ -410,18 +527,21 @@ export function scanClientEndpoints(rootDir = resolveRepoRoot()) {
 }
 
 /**
- * Scan convex/**\/*.ts for raw query/mutation/action exports that bypass the
- * authz wrappers. Excludes generated/vendor code plus the wrapper definitions
- * (convex/lib/authz.ts) and the Better Auth HTTP module (convex/auth.ts).
+ * Scan convex/**\/*.ts for raw exports that bypass the authz wrappers: raw
+ * query/mutation/action plus destructured/raw component clientApi() and
+ * triggersApi() exports. Excludes only generated/vendor code plus the
+ * wrapper definitions (convex/lib/authz.ts). convex/auth.ts is scanned like
+ * every other module; the sole suppression is the internal Better Auth
+ * trigger allowlist (AUTH_TRIGGER_EXPORT_ALLOWLIST).
  */
 export function scanRawWrapperExports(rootDir = resolveRepoRoot()) {
   const convexDir = path.join(rootDir, "convex");
   const out = [];
   for (const file of walkConvexFiles(convexDir)) {
     const rel = toPosix(path.relative(convexDir, file));
-    if (isRawExcludedConvexRelativePath(rel)) continue;
+    if (isExcludedConvexRelativePath(rel)) continue;
     const source = readFileSync(file, "utf8");
-    for (const entry of scanExportedWrappers(source, RAW_WRAPPER_KINDS)) {
+    for (const entry of scanRawExportsInSource(source, rel)) {
       out.push({
         file: `convex/${rel}`,
         exportName: entry.exportName,

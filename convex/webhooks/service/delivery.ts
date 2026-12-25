@@ -34,6 +34,7 @@ import {
 } from "../../lib/providers/egress";
 import {
   getWebhookEndpointForDelivery,
+  webhookDeliveryRevision,
   webhookEndpointSubscribesToEvent,
 } from "./endpoints";
 
@@ -70,6 +71,17 @@ export const WEBHOOK_DELIVERY_CONFIG: WebhookDeliveryConfig = Object.freeze({
   egressDnsTimeoutMs: DEFAULT_EGRESS_DNS_TIMEOUT_MS,
 });
 
+/**
+ * Claim-scan bounds (per status): rows are read from `by_status_next` in
+ * keyset batches of this size, advancing a `(nextAttemptAt, _creationTime,
+ * _id)` cursor (the index's implicit tie-break order), and the scan stops
+ * after this many scanned rows even if every due row is leased. This keeps
+ * a leased backlog from starving newer eligible rows (the scan proceeds
+ * past leased rows) without ever turning the claim into an unbounded scan.
+ */
+const CLAIM_SCAN_BATCH_SIZE = 100;
+const CLAIM_SCAN_MAX_ROWS_PER_STATUS = 10_000;
+
 export interface ClaimedWebhookDelivery {
   _id: Id<"webhookDeliveries">;
   organizationId: Id<"organizations">;
@@ -90,6 +102,15 @@ export interface WebhookEndpointSecret {
   active: boolean;
   events: string[];
 }
+
+/** Claim-internal endpoint projection carrying the current revision. */
+interface WebhookEndpointForClaim extends WebhookEndpointSecret {
+  revision: number;
+}
+
+/** Cancellation reason for deliveries enqueued before an endpoint revision bump. */
+const STALE_REVISION_REASON =
+  "Webhook endpoint revision is stale (stale-revision)";
 
 export interface ClaimedWebhookDeliveries {
   deliveries: ClaimedWebhookDelivery[];
@@ -225,9 +246,10 @@ async function cancelDeliveryRow(
 /**
  * Cross-domain service helper: claim due pending/failed `webhookDeliveries`
  * for the delivery worker (lease assignment + fair pending/failed quotas +
- * organization/endpoint/event eligibility checks). Ineligible rows are
- * deleted with a `webhookDelivery.cancelled` audit. Other domains should route
- * through this helper instead of writing `webhookDeliveries` directly.
+ * organization/endpoint/event eligibility checks, including the endpoint
+ * revision captured at enqueue). Ineligible and stale-revision rows are
+ * deleted with a `webhookDelivery.cancelled` audit. Other domains should
+ * route through this helper instead of writing `webhookDeliveries` directly.
  */
 export async function claimDueWebhookDeliveries(
   ctx: WriteDbCtx,
@@ -237,20 +259,109 @@ export async function claimDueWebhookDeliveries(
   if (!Number.isSafeInteger(args.now)) {
     throw new ConvexError("now must be an epoch-ms safe integer");
   }
-  const scanLimit = Math.min(1000, Math.max(args.limit * 4, args.limit + 50));
+  // Candidate pool size per status (unchanged from the former single-scan
+  // `scanLimit`): enough unleased rows to absorb eligibility cancellations
+  // and fill the fair pending/failed quotas. Unlike the former code, the
+  // pool is filled by scanning past leased rows in bounded keyset batches
+  // (see CLAIM_SCAN_* above) rather than taking the oldest `scanLimit`
+  // due rows — which returned nothing when those rows were all leased.
+  const candidateTarget = Math.min(
+    1000,
+    Math.max(args.limit * 4, args.limit + 50),
+  );
   const loadEligible = async (status: "pending" | "failed") => {
-    const rows = await ctx.db
-      .query("webhookDeliveries")
-      .withIndex("by_status_next", (q) =>
-        q.eq("status", status).lte("nextAttemptAt", args.now),
-      )
-      .order("asc")
-      .take(scanLimit);
-    return rows
-      .filter(
-        (row) => row.leaseUntil === undefined || row.leaseUntil <= args.now,
-      )
-      .sort(compareDue);
+    const collected: Array<Doc<"webhookDeliveries">> = [];
+    // Belt-and-suspenders dedupe: the strictly-advancing cursor already
+    // guarantees each row is scanned once, and leases are only patched
+    // after both status scans complete, so a row leased by this claim can
+    // never be re-collected by a later batch.
+    const seenIds = new Set<Id<"webhookDeliveries">>();
+    let cursor: {
+      nextAttemptAt: number;
+      creationTime: number;
+      id: Id<"webhookDeliveries">;
+    } | null = null;
+    let scanned = 0;
+    while (
+      scanned < CLAIM_SCAN_MAX_ROWS_PER_STATUS &&
+      collected.length < candidateTarget
+    ) {
+      const batchSize = Math.min(
+        CLAIM_SCAN_BATCH_SIZE,
+        CLAIM_SCAN_MAX_ROWS_PER_STATUS - scanned,
+      );
+      let batch: Array<Doc<"webhookDeliveries">>;
+      if (cursor === null) {
+        batch = await ctx.db
+          .query("webhookDeliveries")
+          .withIndex("by_status_next", (q) =>
+            q.eq("status", status).lte("nextAttemptAt", args.now),
+          )
+          .order("asc")
+          .take(batchSize);
+      } else {
+        const cursorAtStart = cursor;
+        // Remainder of the cursor's `nextAttemptAt` group, sought directly
+        // via the index's implicit `_creationTime` tie-break; the filter
+        // applies the `_id` tie-break for rows sharing `_creationTime`.
+        // A plain `gt("nextAttemptAt", cursor)` seek would skip un-scanned
+        // rows with the same `nextAttemptAt` as the cursor.
+        const sameNext = await ctx.db
+          .query("webhookDeliveries")
+          .withIndex("by_status_next", (q) =>
+            q
+              .eq("status", status)
+              .eq("nextAttemptAt", cursorAtStart.nextAttemptAt)
+              .gte("_creationTime", cursorAtStart.creationTime),
+          )
+          .order("asc")
+          // eslint-disable-next-line @convex-dev/no-filter-in-query
+          .filter((q) =>
+            q.or(
+              q.gt(q.field("_creationTime"), cursorAtStart.creationTime),
+              q.and(
+                q.eq(q.field("_creationTime"), cursorAtStart.creationTime),
+                q.gt(q.field("_id"), cursorAtStart.id),
+              ),
+            ),
+          )
+          .take(batchSize);
+        batch = [...sameNext];
+        if (batch.length < batchSize) {
+          const laterNext = await ctx.db
+            .query("webhookDeliveries")
+            .withIndex("by_status_next", (q) =>
+              q
+                .eq("status", status)
+                .gt("nextAttemptAt", cursorAtStart.nextAttemptAt)
+                .lte("nextAttemptAt", args.now),
+            )
+            .order("asc")
+            .take(batchSize - batch.length);
+          batch.push(...laterNext);
+        }
+      }
+      if (batch.length === 0) break;
+      scanned += batch.length;
+      for (const row of batch) {
+        if (seenIds.has(row._id)) continue;
+        seenIds.add(row._id);
+        if (row.leaseUntil !== undefined && row.leaseUntil > args.now) {
+          continue;
+        }
+        collected.push(row);
+        if (collected.length >= candidateTarget) break;
+      }
+      const lastRow = batch[batch.length - 1];
+      if (lastRow === undefined) break;
+      cursor = {
+        nextAttemptAt: lastRow.nextAttemptAt,
+        creationTime: lastRow._creationTime,
+        id: lastRow._id,
+      };
+      if (batch.length < batchSize) break;
+    }
+    return collected.sort(compareDue);
   };
   const pendingRows = await loadEligible("pending");
   const failedRows = await loadEligible("failed");
@@ -261,7 +372,7 @@ export async function claimDueWebhookDeliveries(
   >();
   const endpointCache = new Map<
     Id<"webhookEndpoints">,
-    { endpoint: WebhookEndpointSecret | null; reason?: string }
+    { endpoint: WebhookEndpointForClaim | null; reason?: string }
   >();
   const organizationActive = async (
     organizationId: Id<"organizations">,
@@ -279,12 +390,12 @@ export async function claimDueWebhookDeliveries(
   };
   const loadEndpoint = async (
     endpointId: Id<"webhookEndpoints">,
-  ): Promise<{ endpoint: WebhookEndpointSecret | null; reason?: string }> => {
+  ): Promise<{ endpoint: WebhookEndpointForClaim | null; reason?: string }> => {
     const cached = endpointCache.get(endpointId);
     if (cached) return cached;
     const endpoint = await getWebhookEndpointForDelivery(ctx, endpointId);
     const result: {
-      endpoint: WebhookEndpointSecret | null;
+      endpoint: WebhookEndpointForClaim | null;
       reason?: string;
     } = !endpoint
       ? { endpoint: null, reason: "Webhook endpoint not found" }
@@ -296,6 +407,7 @@ export async function claimDueWebhookDeliveries(
             secret: endpoint.secret,
             active: endpoint.active,
             events: endpoint.events,
+            revision: endpoint.revision,
           },
         };
     endpointCache.set(endpointId, result);
@@ -336,6 +448,16 @@ export async function claimDueWebhookDeliveries(
           row,
           "Webhook endpoint is not subscribed to this event",
         );
+        cancelled++;
+        continue;
+      }
+      if (webhookDeliveryRevision(row) !== endpointState.endpoint.revision) {
+        // Enqueued before a URL/events/active/secret revision bump (for
+        // legacy rows: before the first bump). Cancel here so the row can
+        // never be claimed — and therefore never POSTed — against the
+        // endpoint's new configuration, even if the bounded cleanup
+        // continuation has not drained it yet.
+        await cancelDeliveryRow(ctx, row, STALE_REVISION_REASON);
         cancelled++;
         continue;
       }
@@ -381,7 +503,13 @@ export async function claimDueWebhookDeliveries(
   const endpoints: WebhookEndpointSecret[] = [];
   for (const endpointId of endpointIds) {
     const endpointState = await loadEndpoint(endpointId);
-    if (endpointState.endpoint) endpoints.push(endpointState.endpoint);
+    if (endpointState.endpoint) {
+      // Strip the claim-internal revision: the returned endpoint secrets
+      // keep their historical shape; authorize re-reads the current
+      // revision from the endpoint row itself.
+      const { revision: _revision, ...endpointSecret } = endpointState.endpoint;
+      endpoints.push(endpointSecret);
+    }
   }
 
   return {
@@ -404,8 +532,12 @@ export async function claimDueWebhookDeliveries(
 /**
  * Cross-domain service helper: re-validate a claimed delivery against its
  * lease token, organization status, endpoint ownership/activity/subscription,
- * and claim snapshot immediately before sending. Invalid rows are cancelled
- * with audit; returns `{ proceed, cancelled, stale, reason? }`. Other domains
+ * claim snapshot, and endpoint revision immediately before sending. A
+ * delivery whose captured revision no longer matches the endpoint's current
+ * revision (legacy undefined counts as 0, so legacy rows go stale at the
+ * first bump) is cancelled as stale-revision; an explicitly supplied
+ * `snapshotRevision` must likewise match. Invalid rows are cancelled with
+ * audit; returns `{ proceed, cancelled, stale, reason? }`. Other domains
  * should route through this helper instead of mutating `webhookDeliveries`.
  */
 export async function authorizeWebhookDelivery(
@@ -416,6 +548,7 @@ export async function authorizeWebhookDelivery(
     eventType: string;
     snapshotUrl: string;
     snapshotSecret: string;
+    snapshotRevision?: number;
     leaseToken: number;
   },
 ): Promise<AuthorizeWebhookDeliveryResult> {
@@ -469,6 +602,15 @@ export async function authorizeWebhookDelivery(
     !webhookEndpointSubscribesToEvent(endpoint, delivery.eventType)
   ) {
     const reason = "Webhook endpoint changed during batch";
+    await cancelDeliveryRow(ctx, delivery, reason);
+    return { proceed: false, cancelled: true, stale: false, reason };
+  }
+  if (
+    webhookDeliveryRevision(delivery) !== endpoint.revision ||
+    (args.snapshotRevision !== undefined &&
+      args.snapshotRevision !== endpoint.revision)
+  ) {
+    const reason = STALE_REVISION_REASON;
     await cancelDeliveryRow(ctx, delivery, reason);
     return { proceed: false, cancelled: true, stale: false, reason };
   }

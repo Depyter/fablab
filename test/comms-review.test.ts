@@ -133,6 +133,9 @@ async function insertBooking(
       totalCents: 1000,
       totalPaidCents: 0,
       stockAllocated: false,
+      // Outbox booking-derived effects gate on a resolved clean verdict;
+      // these benign fixtures model already-moderated bookings.
+      moderationStatus: "clean",
       createdAt: Date.now(),
     }),
   );

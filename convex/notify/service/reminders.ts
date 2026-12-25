@@ -30,6 +30,7 @@ import {
   isProfileSuspendedProfile,
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
+import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
 import { getPreferencesFor } from "./preferences";
 import {
   cancelNotificationsForAggregate,
@@ -42,6 +43,38 @@ import { getNotificationSettingsForOrg as getSettingsOrDefaults } from "./settin
 export type ReminderContext = NotificationPayload;
 
 const MAX_REMINDER_ATTEMPTS = 5;
+const MAX_REMINDER_ERROR_LENGTH = 500;
+
+/**
+ * Bound/redact a reminder dispatch failure before it is stored in
+ * `lastError`, written to audit details, returned in list DTOs, or logged
+ * with `console.error`. Reuses the shared provider sanitizer (credential /
+ * email redaction, control-char stripping, whitespace collapse, max 500);
+ * dead-lettered attempts keep the `failed after <n> attempts:` prefix and
+ * the whole formatted string is re-bounded to 500 chars.
+ */
+export function formatReminderDispatchError(
+  error: unknown,
+  attempts: number,
+): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const sanitized = sanitizeProviderErrorMessage(raw, {
+    fallback: "Reminder dispatch failed",
+    maxLength: MAX_REMINDER_ERROR_LENGTH,
+  });
+  const formatted =
+    attempts >= MAX_REMINDER_ATTEMPTS
+      ? `failed after ${attempts} attempts: ${sanitized}`
+      : sanitized;
+  return formatted.slice(0, MAX_REMINDER_ERROR_LENGTH);
+}
+
+function sanitizeReminderLastError(lastError: string): string {
+  return sanitizeProviderErrorMessage(lastError, {
+    fallback: "Reminder dispatch failed",
+    maxLength: MAX_REMINDER_ERROR_LENGTH,
+  });
+}
 
 /** Arguments for `scheduleReminders`. */
 export interface ScheduleRemindersArgs {
@@ -388,14 +421,19 @@ export interface CancelScheduledRemindersForAggregateArgs {
 }
 
 /**
- * Cancel only scheduled reminders for an aggregate within an explicit scan
- * cap (default/max 500 rows) without touching pending notifications, used for
- * terminal-state cleanup where payment/receipt emails must still deliver.
- * Scans `by_aggregate`, throws before writing when more rows than `limit`
- * exist, patches matching `scheduled` rows to `cancelled` with the trimmed
- * reason, and writes one `reminders.cancelledForAggregate` audit row when any
- * reminder changed. Unlike `cancelRemindersForAggregate`, this helper does not
- * paginate continuation batches and does not cancel notifications.
+ * Cancel only scheduled reminders for an aggregate within an explicit
+ * cancellable-row cap (default/max 500) without touching pending
+ * notifications, used for terminal-state cleanup where payment/receipt
+ * emails must still deliver. Streams keyset batches (100-row pages) over
+ * `by_aggregate`, filtering status in-batch, and collects the `scheduled`
+ * ids first; historical `dispatched`/`cancelled`/`failed` rows never count
+ * toward `limit`, so an aggregate with >500 historical rows plus one
+ * scheduled still cancels. Throws before writing only when cancellable
+ * rows exceed `limit`, then patches each collected row to `cancelled` with
+ * the trimmed reason and writes one `reminders.cancelledForAggregate`
+ * audit row when any reminder changed. Unlike
+ * `cancelRemindersForAggregate`, this helper does not schedule continuation
+ * batches and does not cancel notifications.
  */
 export async function cancelScheduledRemindersForAggregate(
   ctx: { db: MutationCtx["db"] },
@@ -420,24 +458,34 @@ export async function cancelScheduledRemindersForAggregate(
       `reason must be at most ${MAX_CANCEL_REASON_LENGTH} characters`,
     );
   }
-  const rows = await ctx.db
-    .query("reminders")
-    .withIndex("by_aggregate", (q) =>
-      q
-        .eq("organizationId", args.organizationId)
-        .eq("aggregateType", args.aggregateType)
-        .eq("aggregateId", args.aggregateId),
-    )
-    .take(limit + 1);
-  if (rows.length > limit) {
-    throw new ConvexError(
-      `Too many reminders for aggregate cancellation (max ${limit})`,
-    );
+  const cancellableIds: Array<Id<"reminders">> = [];
+  let cursor: string | null = null;
+  let isDone = false;
+  while (!isDone) {
+    const page = await ctx.db
+      .query("reminders")
+      .withIndex("by_aggregate", (q) =>
+        q
+          .eq("organizationId", args.organizationId)
+          .eq("aggregateType", args.aggregateType)
+          .eq("aggregateId", args.aggregateId),
+      )
+      .paginate({ numItems: CANCEL_DRAIN_PAGE_SIZE, cursor });
+    for (const row of page.page) {
+      if (row.status !== "scheduled") continue;
+      cancellableIds.push(row._id);
+      if (cancellableIds.length > limit) {
+        throw new ConvexError(
+          `Too many reminders for aggregate cancellation (max ${limit})`,
+        );
+      }
+    }
+    isDone = page.isDone;
+    cursor = page.continueCursor;
   }
   let cancelled = 0;
-  for (const row of rows) {
-    if (row.status !== "scheduled") continue;
-    await ctx.db.patch("reminders", row._id, {
+  for (const reminderId of cancellableIds) {
+    await ctx.db.patch("reminders", reminderId, {
       status: "cancelled",
       lastError: reason,
     });
@@ -777,10 +825,9 @@ export async function dispatchDueReminders(
       const priorAttempts = reminder.attempts ?? 0;
       const attempts = priorAttempts + 1;
       const dead = attempts >= MAX_REMINDER_ATTEMPTS;
-      const error = e instanceof Error ? e.message : String(e);
-      const lastError = dead
-        ? `failed after ${attempts} attempts: ${error}`
-        : error;
+      // Bound/redact before any persistence, audit, DTO, or log use: raw
+      // dispatch errors may embed long template values/secrets/PII.
+      const lastError = formatReminderDispatchError(e, attempts);
       const backoffMs = retryBackoffSeconds(priorAttempts) * 1000;
       await ctx.db.patch("reminders", reminder._id, {
         status: dead ? "failed" : "scheduled",
@@ -793,12 +840,10 @@ export async function dispatchDueReminders(
         action: dead ? "reminder.failed" : "reminder.dispatchFailed",
         targetType: "reminder",
         targetId: reminder._id,
-        details: lastError.slice(0, 500),
+        details: lastError,
       });
       if (dead) {
-        console.error(
-          `Reminder ${reminder._id} failed after ${attempts} attempts: ${error}`,
-        );
+        console.error(`Reminder ${reminder._id} ${lastError}`);
       }
     }
   }
@@ -866,7 +911,12 @@ export async function listRemindersForOrg(
     channel: row.channel,
     status: row.status,
     attempts: row.attempts ?? 0,
-    lastError: row.lastError ?? null,
+    // Defense in depth for legacy rows stored before dispatch sanitization:
+    // never return an unbounded/unredacted lastError in the DTO.
+    lastError:
+      row.lastError === undefined
+        ? null
+        : sanitizeReminderLastError(row.lastError),
     dispatchedAt: row.dispatchedAt ?? null,
   }));
 }

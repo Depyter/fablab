@@ -47,6 +47,93 @@ describe("labTime", () => {
     );
   });
 
+  it("regression: rejects invalid calendar dates instead of rolling over", () => {
+    for (const invalid of [
+      "2026-02-30",
+      "2026-02-29",
+      "2026-13-01",
+      "2026-00-10",
+      "2026-04-31",
+      "2026-01-00",
+      "2026-01-32",
+      "0099-02-29",
+      "1900-02-29",
+      "2026-5-02",
+      "20260502",
+      "2026-05-02T00:00:00Z",
+      "",
+    ]) {
+      expect(() => parseLabDayKey(invalid), invalid).toThrow(
+        /Invalid lab day key/,
+      );
+    }
+  });
+
+  it("round-trips valid keys incl. years 0000-0099 (no 1900-offset quirk)", () => {
+    const valid = [
+      "0000-01-01",
+      "0000-02-29",
+      "0004-02-29",
+      "0096-02-29",
+      "0099-02-28",
+      "0099-12-31",
+      "0100-01-01",
+      "0400-02-29",
+      "2000-02-29",
+      "2024-02-29",
+      "2026-12-31",
+      "9999-12-31",
+    ];
+    for (const key of valid) {
+      expect(labDayKey(parseLabDayKey(key)), key).toBe(key);
+      expect(startOfLabDay(parseLabDayKey(key)), key).toBe(parseLabDayKey(key));
+    }
+    // Property: every Feb-29 in years 0000-0099 round-trips iff leap.
+    for (let year = 0; year <= 99; year++) {
+      const key = `${String(year).padStart(4, "0")}-02-29`;
+      const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+      if (leap) {
+        expect(labDayKey(parseLabDayKey(key)), key).toBe(key);
+      } else {
+        expect(() => parseLabDayKey(key), key).toThrow(/Invalid lab day key/);
+      }
+    }
+    expect(labDayKey(addLabDays(parseLabDayKey("0000-02-28"), 1))).toBe(
+      "0000-02-29",
+    );
+    expect(labDayKey(addLabDays(parseLabDayKey("0099-12-31"), 1))).toBe(
+      "0100-01-01",
+    );
+  });
+
+  it("rejects invalid timestamps with a clear Error (not raw RangeError/NaN)", () => {
+    const bad = [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      1.5,
+      Number.MAX_SAFE_INTEGER + 1,
+      8_640_000_000_000_001,
+    ];
+    for (const ts of bad) {
+      expect(() => startOfLabDay(ts)).toThrow(/safe-integer epoch-ms/);
+      expect(() => labDayKey(ts)).toThrow(/safe-integer epoch-ms/);
+      expect(() => labDayBounds(ts)).toThrow(/safe-integer epoch-ms/);
+      expect(() => labWeekday(ts)).toThrow(/safe-integer epoch-ms/);
+    }
+    // Safe-integer inputs whose lab-shifted instant leaves Date range fail
+    // closed instead of leaking toISOString's RangeError.
+    expect(() => labDayKey(8_640_000_000_000_000)).toThrow(
+      /outside the supported Date range/,
+    );
+    expect(() => labWeekday(8_640_000_000_000_000)).toThrow(
+      /outside the supported Date range/,
+    );
+    expect(() => addLabDays(parseLabDayKey("2026-05-02"), 1.5)).toThrow(
+      /days must be a safe integer/,
+    );
+  });
+
   it("property: bounds contain ts, are exactly one day, weekday matches key", () => {
     const rand = rng(42);
     for (let i = 0; i < 5000; i++) {

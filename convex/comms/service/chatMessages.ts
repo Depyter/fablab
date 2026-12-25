@@ -14,7 +14,10 @@ import {
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { ActionCtx, MutationCtx } from "../../_generated/server";
-import { enqueueTargetModeration } from "../../content/service";
+import {
+  enqueueTargetModeration,
+  sanitizeModerationErrorMessage,
+} from "../../content/service";
 import {
   claimGatewayFileIds,
   resolveFileRef,
@@ -43,6 +46,7 @@ import {
   type ModerationStatus,
 } from "../../lib/moderationState";
 import { getSafeProfilePicUrl } from "../../lib/profileHelpers";
+import { ProviderError } from "../../lib/providers/errors";
 import {
   moderateInputs,
   type OpenAiModerationClient,
@@ -752,7 +756,14 @@ export async function moderateMessageAction(
       ...(aggregated.flagged && category ? { category } : {}),
     });
   } catch (e) {
-    console.error("Message moderation failed:", e);
+    // Log only the sanitized ProviderError message — never the raw error
+    // object, whose message/cause could carry provider bodies or secrets.
+    // Non-provider errors collapse to a fixed generic string.
+    const safeMessage =
+      e instanceof ProviderError
+        ? sanitizeModerationErrorMessage(e)
+        : "unexpected moderation error";
+    console.error("Message moderation failed:", safeMessage);
     const failures = attempt + 1;
     if (!isModerationAttemptExhausted(failures)) {
       const retryDelayMs = retryBackoffSeconds(attempt) * 1000;
@@ -768,7 +779,12 @@ export async function moderateMessageAction(
           status: "failed",
         });
       } catch (applyError) {
-        console.error("Failed to mark message moderation failed:", applyError);
+        console.error(
+          "Failed to mark message moderation failed:",
+          applyError instanceof ProviderError
+            ? sanitizeModerationErrorMessage(applyError)
+            : "unexpected moderation error",
+        );
       }
     }
   }

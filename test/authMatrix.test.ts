@@ -4,9 +4,11 @@ import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import {
+  AUTH_TRIGGER_EXPORT_ALLOWLIST,
   compareCodePoints,
   resolveRepoRoot,
   scanClientEndpoints,
+  scanRawExportsInSource,
   scanRawWrapperExports,
 } from "../scripts/generate-auth-matrix.mjs";
 import {
@@ -1193,7 +1195,7 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
           new Blob(["auth matrix upload"], { type: "image/png" }),
         ),
       );
-      return actor.mutation(api.filesGateway.files.trackUpload, {
+      return actor.action(api.filesGateway.files.trackUpload, {
         originalName: `${fx.nextUnique("matrix-upload")}.png`,
         upload,
         size: 18,
@@ -2363,10 +2365,70 @@ describe("static endpoint coverage", () => {
     ).toEqual([]);
   });
 
-  test("no raw query/mutation/action exports outside authz.ts/auth.ts and generated/vendor code", () => {
+  test("no raw exports outside authz.ts and generated/vendor code (auth.ts included)", () => {
     const violations = scanRawWrapperExports(resolveRepoRoot()).map(
       (entry) => `${entry.file}: ${entry.exportName} = ${entry.wrapper}(`,
     );
     expect(violations).toEqual([]);
+  });
+
+  test("raw scanner flags destructured and plain clientApi exports, including in auth.ts", () => {
+    expect(
+      scanRawExportsInSource(
+        "export const { getAuthUser } = authComponent.clientApi();",
+        "auth.ts",
+      ),
+    ).toEqual([{ exportName: "getAuthUser", wrapper: "clientApi" }]);
+    expect(
+      scanRawExportsInSource(
+        "export const { getAuthUser: rawUser } = c.clientApi();",
+        "auth.ts",
+      ),
+    ).toEqual([{ exportName: "rawUser", wrapper: "clientApi" }]);
+    expect(
+      scanRawExportsInSource(
+        "export const getAuthUser = c.clientApi().getAuthUser;",
+        "auth.ts",
+      ),
+    ).toEqual([{ exportName: "getAuthUser", wrapper: "clientApi" }]);
+    // auth.ts is no longer blanket-excluded: a raw wrapper there is flagged.
+    expect(
+      scanRawExportsInSource(
+        "export const raw = mutation({ handler: async () => null });",
+        "auth.ts",
+      ),
+    ).toEqual([{ exportName: "raw", wrapper: "mutation" }]);
+  });
+
+  test("raw scanner allowlists only the internal Better Auth triggers in auth.ts", () => {
+    expect(AUTH_TRIGGER_EXPORT_ALLOWLIST).toEqual({
+      "auth.ts": ["onCreate", "onDelete", "onUpdate"],
+    });
+    expect(
+      scanRawExportsInSource(
+        "export const { onCreate, onUpdate, onDelete } = authComponent.triggersApi();",
+        "auth.ts",
+      ),
+    ).toEqual([]);
+    // The same names anywhere else, or any other trigger export, stay raw.
+    expect(
+      scanRawExportsInSource(
+        "export const { onCreate } = c.triggersApi();",
+        "other.ts",
+      ),
+    ).toEqual([{ exportName: "onCreate", wrapper: "triggersApi" }]);
+    expect(
+      scanRawExportsInSource(
+        "export const { onSomethingElse } = c.triggersApi();",
+        "auth.ts",
+      ),
+    ).toEqual([{ exportName: "onSomethingElse", wrapper: "triggersApi" }]);
+    // Comments and string contents cannot manufacture (or hide) an export.
+    expect(
+      scanRawExportsInSource(
+        '// export const { getAuthUser } = c.clientApi();\nconst s = "clientApi()";',
+        "auth.ts",
+      ),
+    ).toEqual([]);
   });
 });

@@ -131,6 +131,16 @@ export default defineSchema({
           ),
           required: v.optional(v.boolean()),
           options: v.optional(v.array(v.string())),
+          min: v.optional(v.number()),
+          max: v.optional(v.number()),
+          minLength: v.optional(v.number()),
+          maxLength: v.optional(v.number()),
+          when: v.optional(
+            v.object({
+              field: v.string(),
+              equals: v.union(v.string(), v.number(), v.boolean()),
+            }),
+          ),
         }),
       ),
     ),
@@ -269,9 +279,7 @@ export default defineSchema({
     ),
     moderationCategory: v.optional(v.string()),
     moderationTaskId: v.optional(v.id("moderationTasks")),
-  })
-    .index("by_org_status", ["organizationId", "status"])
-    .index("by_org_category", ["organizationId", "category"]),
+  }).index("by_org_status", ["organizationId", "status"]),
 
   catalogMaterials: defineTable({
     organizationId: v.id("organizations"),
@@ -365,6 +373,33 @@ export default defineSchema({
     .index("by_org", ["organizationId"])
     .index("by_org_status", ["organizationId", "status"]),
 
+  // Two-phase upload intents: phase 1 of trackUpload (an action) records the
+  // untracked storage blob here in its own committed mutation, so phase 2 can
+  // durably delete rejected blobs from the action (a throwing mutation would
+  // roll its storage delete back) and the daily purge can sweep intents that
+  // never resolved. Idempotent per (storageId, uploadedBy); `rejected` and
+  // `expired` are terminal, `tracked` records the inserted fileRecord.
+  uploadIntents: defineTable({
+    storageId: v.id("_storage"),
+    uploadedBy: v.id("userProfile"),
+    organizationId: v.optional(v.id("organizations")),
+    originalName: v.string(),
+    clientType: v.optional(v.string()),
+    clientSize: v.optional(v.number()),
+    status: v.union(
+      v.literal("pending"),
+      v.literal("tracked"),
+      v.literal("rejected"),
+      v.literal("expired"),
+    ),
+    fileId: v.optional(v.id("fileRecords")),
+    failureReason: v.optional(v.string()),
+    createdAt: v.number(),
+    resolvedAt: v.optional(v.number()),
+  })
+    .index("by_storage_uploader", ["storageId", "uploadedBy"])
+    .index("by_status_createdAt", ["status", "createdAt"]),
+
   // Ref-counted entity claims over gateway fileRecords. A file may be claimed
   // by multiple entities; release deletes the matching claim row only.
   fileClaims: defineTable({
@@ -437,7 +472,6 @@ export default defineSchema({
     moderationTaskId: v.optional(v.id("moderationTasks")),
   })
     .index("by_org_status", ["organizationId", "status"])
-    .index("by_participant", ["participantProfileId"])
     .index("by_occurrence", ["occurrenceId"])
     .index("by_org_participant", ["organizationId", "participantProfileId"])
     .index("by_org_client_request", ["organizationId", "clientRequestId"])
@@ -481,7 +515,6 @@ export default defineSchema({
     lineCostCents: v.number(),
   })
     .index("by_line", ["bookingLineId"])
-    .index("by_material", ["materialId"])
     .index("by_org_material", ["organizationId", "materialId"]),
 
   payments: defineTable({
@@ -753,9 +786,17 @@ export default defineSchema({
     providerMessageId: v.optional(v.string()),
     providerStatus: v.optional(v.string()),
     providerStatusUpdatedAt: v.optional(v.number()),
+    // Provider-status reconciliation aging (additive): legacy rows with all
+    // three undefined are treated as due/never-reconciled. The sweep stamps
+    // `nextProviderReconcileAt`/`providerReconcileMisses` on non-advancing
+    // outcomes and `providerReconcileDone` once misses/age exhaust polling.
+    nextProviderReconcileAt: v.optional(v.number()),
+    providerReconcileMisses: v.optional(v.number()),
+    providerReconcileDone: v.optional(v.boolean()),
   })
     .index("by_notification", ["notificationId"])
-    .index("by_provider_message", ["providerMessageId"]),
+    .index("by_provider_message", ["providerMessageId"])
+    .index("by_next_provider_reconcile", ["nextProviderReconcileAt"]),
 
   reminders: defineTable({
     organizationId: v.id("organizations"),
@@ -814,6 +855,11 @@ export default defineSchema({
     secret: v.string(),
     active: v.boolean(),
     events: v.array(v.string()),
+    // Delivery-affecting configuration revision (URL/events/active/secret).
+    // Incremented on every such update; queued deliveries capture the
+    // revision at enqueue and are stale once it moves. Optional additively:
+    // undefined on legacy rows is treated as revision 0.
+    revision: v.optional(v.number()),
   }).index("by_org", ["organizationId"]),
 
   webhookDeliveries: defineTable({
@@ -832,6 +878,10 @@ export default defineSchema({
     lastError: v.optional(v.string()),
     nextAttemptAt: v.number(),
     leaseUntil: v.optional(v.number()),
+    // Endpoint revision captured at enqueue. Optional additively: undefined
+    // on legacy rows is treated as revision 0, so legacy rows become stale
+    // after the endpoint's first revision bump.
+    revision: v.optional(v.number()),
   })
     .index("by_status_next", ["status", "nextAttemptAt"])
     .index("by_org", ["organizationId"])

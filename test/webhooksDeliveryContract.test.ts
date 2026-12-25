@@ -382,7 +382,16 @@ describe("webhooks delivery service contract", () => {
         return new Response(
           JSON.stringify({
             Status: 0,
-            Answer: type === "A" ? [{ type: 1, data: "192.168.1.10" }] : [],
+            Answer:
+              type === "A"
+                ? [
+                    {
+                      name: "webhook.example.com",
+                      type: 1,
+                      data: "192.168.1.10",
+                    },
+                  ]
+                : [],
           }),
           { status: 200 },
         );

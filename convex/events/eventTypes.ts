@@ -42,6 +42,16 @@ export const formFieldArg = v.object({
   ),
   required: v.optional(v.boolean()),
   options: v.optional(v.array(v.string())),
+  min: v.optional(v.number()),
+  max: v.optional(v.number()),
+  minLength: v.optional(v.number()),
+  maxLength: v.optional(v.number()),
+  when: v.optional(
+    v.object({
+      field: v.string(),
+      equals: v.union(v.string(), v.number(), v.boolean()),
+    }),
+  ),
 });
 
 const registrationModeArg = v.optional(

@@ -22,8 +22,7 @@ import {
   MAX_EVENT_TYPE_LINK_SCAN,
 } from "../../events/service";
 import {
-  getFileRecordByStorageId,
-  isFileEligible,
+  getEligibleStorageUrl,
   resolveFileRef,
   resolveFileRefForStorageId,
 } from "../../filesGateway/service";
@@ -137,11 +136,9 @@ async function resolveSafeProfilePicUrl(
   ctx: ReadCtx,
   storageId: Id<"_storage"> | undefined,
 ): Promise<string | null> {
-  if (!storageId) return null;
-  const record = await getFileRecordByStorageId(ctx, storageId);
-  if (!record) return null;
-  if (!isFileEligible(record)) return null;
-  return await ctx.storage.getUrl(storageId);
+  // Eligibility and the storage read are owned by the files gateway
+  // (`getEligibleStorageUrl`); bookings never touches `ctx.storage`.
+  return await getEligibleStorageUrl(ctx, { storageId });
 }
 
 function legacyReceiptMode(mode: Doc<"payments">["mode"]): string {

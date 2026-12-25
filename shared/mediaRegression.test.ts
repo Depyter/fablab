@@ -92,6 +92,40 @@ describe("shared media magic-byte sniff matrix", () => {
     expect(sniffMimeType(new Uint8Array([0x50, 0x4b, 0x03]))).toBeNull();
   });
 
+  test("discriminates ISO-BMFF brands, 3MF zip entries and STEP headers", () => {
+    const ftyp = (brand: string) =>
+      new Uint8Array([
+        0,
+        0,
+        0,
+        0x18,
+        0x66,
+        0x74,
+        0x79,
+        0x70,
+        ...encode(brand),
+        0,
+        0,
+        0,
+        0,
+      ]);
+    expect(sniffMimeType(ftyp("avif"))).toBe("image/avif");
+    expect(sniffMimeType(ftyp("avis"))).toBe("image/avif");
+    expect(sniffMimeType(ftyp("qt  "))).toBe("video/quicktime");
+    expect(sniffMimeType(ftyp("qt x"))).toBe("video/mp4");
+    expect(sniffMimeType(ftyp("heic"))).toBe("video/mp4");
+    expect(sniffMimeType(ftyp("avif").slice(0, 11))).toBeNull();
+
+    expect(sniffMimeType(zipWithMarker("3D/3dmodel.model", 5120))).toBe(
+      "application/vnd.ms-3mfdocument",
+    );
+    expect(sniffMimeType(encode("ISO-10303-21;"))).toBe("application/step");
+    expect(sniffMimeType(encode("\uFEFF ISO-10303-21;\nHEADER;"))).toBe(
+      "application/step",
+    );
+    expect(sniffMimeType(encode("ISO-10303-210;"))).toBe("text/plain");
+  });
+
   test("detects MP4 and MP3 signatures including edge lengths", () => {
     const mp4 = new Uint8Array([
       0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32,

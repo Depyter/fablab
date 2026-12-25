@@ -2,7 +2,7 @@ import { api } from "@convex/_generated/api";
 import type { Id } from "@convex/_generated/dataModel";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
-import { useMutation } from "convex/react";
+import { useAction, useMutation } from "convex/react";
 import {
   File as FileIcon,
   Image as ImageIcon,
@@ -202,7 +202,7 @@ export function ChatComposer({
   const generateUploadUrl = useMutation(
     api.filesGateway.files.generateUploadUrl,
   );
-  const trackUpload = useMutation(api.filesGateway.files.trackUpload);
+  const trackUpload = useAction(api.filesGateway.files.trackUpload);
 
   const [text, setText] = useState("");
   const [pending, setPending] = useState<Array<PendingAttachment>>([]);

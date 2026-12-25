@@ -182,6 +182,14 @@ function isBlockedIPv6(groups: readonly number[]): boolean {
     number,
   ];
   const [g0, g1, g2, g3, g4, g5] = g;
+  // Fail closed for everything outside global unicast 2000::/3 (RFC 4291
+  // §2.5.1 / RFC 6890): reserved one-site-prefix-adjacent ranges (4000::/3),
+  // unallocated future ranges (f000::/4-ish), ULA/link-local/site-local/
+  // multicast, NAT64 (64:ff9b::/96), mapped/translated/compatible forms
+  // (::ffff:…), and documentation/discards outside 2000::/3 are all blocked
+  // before any special-range exception can accidentally allow them. The
+  // special-range checks below only run inside 2000::/3.
+  if ((g0 & 0xe000) !== 0x2000) return true;
   // ::/96 deprecated IPv4-compatible (includes ::/128 unspecified and
   // ::1/128 loopback): block the whole prefix.
   if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
@@ -225,7 +233,8 @@ function isBlockedIPv6(groups: readonly number[]): boolean {
  * assignments 2001::/23, NAT64/Teredo/6to4/documentation 3fff::/20 and
  * 2001:db8::/32/benchmarking/ULA/link-local/site-local/multicast, SRv6 5f00::/16,
  * deprecated IPv4-compatible ::/96, IPv4-mapped ::ffff:0:0/96, and
- * IPv4-translated ::ffff:0:0:0/96). Returns the canonical URL.
+ * IPv4-translated ::ffff:0:0:0/96). IPv6 literals outside global unicast
+ * 2000::/3 are blocked fail-closed. Returns the canonical URL.
  *
  * Residual DNS-rebinding risk: this pure validator performs no DNS lookup.
  * Delivery resolves hostnames through node:dns or fetch-based DNS-over-HTTPS
@@ -271,9 +280,14 @@ export function validateWebhookUrl(raw: string): string {
     }
     return parsed.toString();
   }
-  const unbracketed = hostname.endsWith(".") ? hostname.slice(0, -1) : hostname;
-  if (/^[\d.]+$/.test(unbracketed)) {
-    const octets = parseIPv4(unbracketed);
+  // Strip ALL trailing dots for suffix checks: "printer.local.." must not
+  // evade the suffix checks below by leaving a trailing dot after one slice.
+  // IPv4 literals use the canonical single-dot form only, so "1.2.3.4.."
+  // remains an invalid IPv4 literal rather than canonicalizing to 1.2.3.4.
+  const unbracketed = hostname.replace(/\.+$/, "");
+  const ipv4Host = hostname.endsWith(".") ? hostname.slice(0, -1) : hostname;
+  if (/^[\d.]+$/.test(ipv4Host)) {
+    const octets = parseIPv4(ipv4Host);
     if (!octets) {
       throw new Error("url host must be a valid IPv4 address");
     }

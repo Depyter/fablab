@@ -13,7 +13,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Release gate: production deploy runs only after the reusable Verify
+  # Kernel workflow passes on this push. The called workflow declares no
+  # inputs/secrets and its token is capped by this caller's permissions
+  # (`contents: read` above), which is all its checkout needs.
+  verify:
+    if: github.actor != 'dependabot[bot]'
+    uses: ./.github/workflows/verify.yml
+
   deploy:
+    needs: verify
     if: github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -28,7 +37,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: 1.3.14
 
       - name: Cache Bun dependencies
         uses: actions/cache@v4

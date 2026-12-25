@@ -33,7 +33,7 @@ import {
   orgActorKindForRole,
 } from "../../lib/authz";
 import { emitDomainEvent } from "../events";
-import { listPaymentsByBooking, sumRecordedPayments } from "./payments";
+import { sumRecordedPaymentsByBooking } from "./paymentMath";
 
 const ARCHIVE_TERMINAL_STATUSES = new Set(["cancelled", "rejected", "claimed"]);
 const ARCHIVAL_DELAY_MS = 24 * 60 * 60 * 1000;
@@ -279,11 +279,15 @@ async function totalPaidCents(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
 ): Promise<number> {
-  const payments = await listPaymentsByBooking(ctx, {
-    organizationId: booking.organizationId,
+  // Streamed recorded aggregate over the full by_booking history,
+  // organization-scoped exactly like the previous
+  // listPaymentsByBooking + sumRecordedPayments pair. Void/unverified
+  // rows are skipped in batches, so long poisoned history cannot brick
+  // the paid-coverage gate (or the prepaid auto-advance re-check).
+  return await sumRecordedPaymentsByBooking(ctx, {
     bookingId: booking._id,
+    organizationId: booking.organizationId,
   });
-  return sumRecordedPayments(payments);
 }
 
 const MAX_STOCK_REFERENCE_MOVEMENTS = 2000;
@@ -548,7 +552,19 @@ export async function transitionBooking(
         occurrenceId: booking.occurrenceId,
         participantProfileId: booking.participantProfileId,
       });
-      const seat = regs.find((r) => r.status !== "cancelled");
+      // Ownership-safe seat check, consistent with syncOccurrenceSeat: only
+      // registrations explicitly linked to this booking, or legacy unlinked
+      // rows (bookingId === undefined, adoptable by the reserve path), count
+      // as this booking's seat. A registration owned by another booking must
+      // never be borrowed here — this matters on edges that do not invoke
+      // reserve (e.g. completed -> approved), where this check is the only
+      // ownership barrier. The check only counts; linking/adoption remains
+      // syncOccurrenceSeat's job.
+      const seat = regs.find(
+        (r) =>
+          r.status !== "cancelled" &&
+          (r.bookingId === undefined || r.bookingId === booking._id),
+      );
       const seatHeld =
         seat &&
         (seat.status === "registered" ||

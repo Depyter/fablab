@@ -2180,6 +2180,7 @@ describe("Profiles, allowlist bootstrap, and platform bans", () => {
             authUserId: "allowlist-existing",
             name: "Promote Existing Updated",
             email: "promote@example.test",
+            emailVerified: true,
           },
         );
         expect(promoted).toBe(existingId);
@@ -2204,6 +2205,7 @@ describe("Profiles, allowlist bootstrap, and platform bans", () => {
             authUserId: "allowlist-existing",
             name: "Promote Existing Updated",
             email: "promote@example.test",
+            emailVerified: true,
           },
         );
         expect(
@@ -2283,6 +2285,7 @@ describe("Profiles, allowlist bootstrap, and platform bans", () => {
             authUserId: "allowlist-expired-ban",
             name: "Expired Ban",
             email: "expired@example.test",
+            emailVerified: true,
           },
         );
         expect(

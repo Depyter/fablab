@@ -35,6 +35,13 @@ type DbCtx = ReadCtx | WriteCtx;
 
 const MAX_LINKED_BOOKINGS_SCAN = 200;
 const MAX_PROMOTION_SCAN = 500;
+/**
+ * Absolute safety bound for waitlist promotion across batches. Promotion
+ * continues in `MAX_PROMOTION_SCAN` batches past the first batch so a long
+ * run of ineligible waitlisted rows cannot silently strand eligible rows
+ * behind them, but a single transaction never scans unboundedly.
+ */
+const MAX_PROMOTION_ABSOLUTE_SCAN = 5000;
 /** Hard cap for registrations keyed by one occurrence+participant pair. */
 export const MAX_OCCURRENCE_PARTICIPANT_REGS = 100;
 /**
@@ -418,6 +425,14 @@ async function assertNotBookingManaged(
     organizationId: registration.organizationId,
     limit: MAX_LINKED_BOOKINGS_SCAN,
   });
+  if (bookingsScan.truncated) {
+    // Fail closed: a linked booking may sit past the scan cap, so the
+    // registration must be treated as potentially booking-managed instead
+    // of silently allowing public mutation of a managed seat.
+    throw new ConvexError(
+      `Too many linked bookings to verify registration ownership (max ${MAX_LINKED_BOOKINGS_SCAN}); ${managedMessage}`,
+    );
+  }
   const linked = bookingsScan.rows.find(
     (booking) =>
       booking.participantProfileId === registration.participantProfileId &&
@@ -452,31 +467,66 @@ export async function recountAndPromote(
     occurrence.startsAt > Date.now()
   ) {
     let scanned = 0;
-    while (seatCount < occurrence.capacity && scanned < MAX_PROMOTION_SCAN) {
-      const next = await ctx.db
-        .query("registrations")
-        .withIndex("by_occurrence_status", (q) =>
-          q.eq("occurrenceId", occurrence._id).eq("status", "waitlisted"),
-        )
-        .order("asc")
-        .first();
-      if (!next) break;
-      scanned++;
-      if (
-        !(await isEligibleParticipant(
-          ctx,
-          occurrence.organizationId,
-          next.participantProfileId,
-        ))
-      ) {
-        await ctx.db.patch("registrations", next._id, {
-          status: "cancelled",
-        });
-        continue;
+    let exhausted = false;
+    // Promote in bounded batches: reaching one batch's scan cap while seats
+    // remain must continue to the next batch (each processed row leaves the
+    // waitlisted bucket, so FIFO `first()` advances) instead of silently
+    // returning with eligible rows stranded behind >500 ineligible rows.
+    // The absolute bound fails closed (rolling back this transaction) rather
+    // than scanning unboundedly.
+    while (seatCount < occurrence.capacity && !exhausted) {
+      if (scanned >= MAX_PROMOTION_ABSOLUTE_SCAN) {
+        const more = await ctx.db
+          .query("registrations")
+          .withIndex("by_occurrence_status", (q) =>
+            q.eq("occurrenceId", occurrence._id).eq("status", "waitlisted"),
+          )
+          .order("asc")
+          .first();
+        if (more) {
+          throw new ConvexError(
+            `Too many waitlisted registrations to promote (max ${MAX_PROMOTION_ABSOLUTE_SCAN})`,
+          );
+        }
+        break;
       }
-      await ctx.db.patch("registrations", next._id, { status: "registered" });
-      promoted.push(next._id);
-      seatCount++;
+      let batchScanned = 0;
+      while (
+        seatCount < occurrence.capacity &&
+        batchScanned < MAX_PROMOTION_SCAN &&
+        scanned < MAX_PROMOTION_ABSOLUTE_SCAN
+      ) {
+        const next = await ctx.db
+          .query("registrations")
+          .withIndex("by_occurrence_status", (q) =>
+            q.eq("occurrenceId", occurrence._id).eq("status", "waitlisted"),
+          )
+          .order("asc")
+          .first();
+        if (!next) {
+          exhausted = true;
+          break;
+        }
+        scanned++;
+        batchScanned++;
+        if (
+          !(await isEligibleParticipant(
+            ctx,
+            occurrence.organizationId,
+            next.participantProfileId,
+          ))
+        ) {
+          await ctx.db.patch("registrations", next._id, {
+            status: "cancelled",
+          });
+          continue;
+        }
+        await ctx.db.patch("registrations", next._id, {
+          status: "registered",
+        });
+        promoted.push(next._id);
+        seatCount++;
+      }
     }
   }
   await ctx.db.patch("occurrences", occurrence._id, {
@@ -781,8 +831,11 @@ export async function listRegistrationsForBooking(
  * or creates a registration linked via `bookingId` and approves it when the
  * event type uses approval mode. Looks up explicit `bookingId` rows first,
  * then falls back to the occurrence/participant lookup for legacy rows.
- * Returns the resulting registration status for reserve (or null for release/
- * skipped completed occurrences).
+ * The fallback may only adopt/cancel rows with `bookingId === undefined`:
+ * a row explicitly owned by a different booking is never cancelled on
+ * release and never adopted/returned as this booking's seat on reserve
+ * (reserve fails closed instead). Returns the resulting registration status
+ * for reserve (or null for release/skipped completed occurrences).
  */
 export async function syncOccurrenceSeat(
   ctx: WriteCtx,
@@ -800,16 +853,30 @@ export async function syncOccurrenceSeat(
     throw new ConvexError("Too many linked registrations for this booking");
   }
   let active = explicitRows.find((r) => r.status !== "cancelled");
+  let foreignActive: Doc<"registrations"> | undefined;
   if (!active) {
     const regs = await listRegistrationsForOccurrenceParticipant(ctx, {
       occurrenceId,
       participantProfileId: booking.participantProfileId,
     });
-    active = regs.find((r) => r.status !== "cancelled");
+    // Legacy fallback: only unlinked rows may be adopted/cancelled here. A
+    // row owned by another booking must never be treated as this booking's
+    // seat (e.g. B1 reactivated after B2 took the seat must not cancel or
+    // adopt B2's registration).
+    active = regs.find(
+      (r) => r.status !== "cancelled" && r.bookingId === undefined,
+    );
+    foreignActive = regs.find(
+      (r) =>
+        r.status !== "cancelled" &&
+        r.bookingId !== undefined &&
+        r.bookingId !== booking._id,
+    );
   }
   if (mode === "release") {
     if (
       active &&
+      (active.bookingId === undefined || active.bookingId === booking._id) &&
       active.status !== "checkedIn" &&
       active.status !== "attended" &&
       active.status !== "noShow"
@@ -834,6 +901,18 @@ export async function syncOccurrenceSeat(
   if (occurrence.status !== "scheduled" || occurrence.startsAt <= Date.now()) {
     throw new ConvexError(
       "Linked occurrence is no longer scheduled in the future",
+    );
+  }
+  if (
+    foreignActive ||
+    (active &&
+      active.bookingId !== undefined &&
+      active.bookingId !== booking._id)
+  ) {
+    // Fail closed: never patch, approve, or return another booking's
+    // registration as this booking's seat.
+    throw new ConvexError(
+      "Participant already has an active registration for this occurrence owned by another booking",
     );
   }
   if (active) {
@@ -1126,6 +1205,9 @@ export async function transferRegistration(
   );
   const target = await getProfileById(ctx, args.targetProfileId);
   if (!target) {
+    throw ineligible;
+  }
+  if (target.accountDeletedAt !== undefined) {
     throw ineligible;
   }
   if (isProfileSuspendedProfile(target)) {

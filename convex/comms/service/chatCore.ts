@@ -26,6 +26,7 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../../lib/authz";
+import { assertBoundedRows } from "../../lib/boundedRows";
 import {
   type DisplayLegacyRole,
   displayLegacyRoleFor,
@@ -293,9 +294,11 @@ export async function removeConversationMemberForActor(
 
 /**
  * List active organization members of a conversation (bounded to 500 member
- * rows), skipping suspended/missing profiles and non-active memberships,
- * sorted deterministically by profile id. Emails are included only for
- * callers allowed by `actorCanViewEmails` (staff tier or platform admin).
+ * rows; conversations with more member rows fail closed instead of silently
+ * truncating the list), skipping suspended/missing profiles and non-active
+ * memberships, sorted deterministically by profile id. Emails are included
+ * only for callers allowed by `actorCanViewEmails` (staff tier or platform
+ * admin).
  */
 export async function listConversationMembersForActor(
   ctx: ActorReadStorageCtx,
@@ -309,12 +312,16 @@ export async function listConversationMembersForActor(
     org._id,
   );
   const showEmails = actorCanViewEmails(ctx.actor);
-  const rows = await ctx.db
-    .query("commsMembers")
-    .withIndex("by_conversation_user", (q) =>
-      q.eq("conversationId", conversation._id),
-    )
-    .take(200);
+  const rows = assertBoundedRows(
+    await ctx.db
+      .query("commsMembers")
+      .withIndex("by_conversation_user", (q) =>
+        q.eq("conversationId", conversation._id),
+      )
+      .take(MAX_MEMBERS + 1),
+    MAX_MEMBERS,
+    "Conversation member rows",
+  );
   const out: Array<ConversationMemberDto> = [];
   for (const row of rows) {
     const active = await loadActiveOrgMember(ctx, org._id, row.userProfileId);
@@ -373,12 +380,16 @@ export async function listAddableMembersForActor(
   const search = args.search?.trim().toLowerCase();
   const showEmails = actorCanViewEmails(ctx.actor);
 
-  const existingMembers = await ctx.db
-    .query("commsMembers")
-    .withIndex("by_conversation_user", (q) =>
-      q.eq("conversationId", conversation._id),
-    )
-    .take(MAX_MEMBERS);
+  const existingMembers = assertBoundedRows(
+    await ctx.db
+      .query("commsMembers")
+      .withIndex("by_conversation_user", (q) =>
+        q.eq("conversationId", conversation._id),
+      )
+      .take(MAX_MEMBERS + 1),
+    MAX_MEMBERS,
+    "Conversation member rows",
+  );
   const existingMemberIds = new Set(
     existingMembers.map((row) => row.userProfileId),
   );
@@ -505,6 +516,9 @@ function compareConversationActivityDesc(
  * includes up to 100 threads (total thread scan bounded to 2000 across the
  * list) sorted deterministically and per-thread unread counts derived from the
  * actor's read cursor (monotonic max(0, messageCount - lastReadMessageCount)).
+ * Actors with more than 500 membership rows fail closed (`ConvexError`)
+ * instead of silently omitting conversations past the cap; the DTO has no
+ * truncation marker, so a partial list is never returned as if complete.
  */
 export async function listConversationsForActor(
   ctx: ActorReadCtx,
@@ -512,14 +526,18 @@ export async function listConversationsForActor(
   const org = requireOrganization(ctx.actor);
   requirePolicy(ctx.actor, "org.read");
   const isStaff = actorIsStaffTier(ctx.actor);
-  const memberRows = await ctx.db
-    .query("commsMembers")
-    .withIndex("by_org_user", (q) =>
-      q
-        .eq("organizationId", org._id)
-        .eq("userProfileId", ctx.actor.profile._id),
-    )
-    .take(MAX_MEMBERS);
+  const memberRows = assertBoundedRows(
+    await ctx.db
+      .query("commsMembers")
+      .withIndex("by_org_user", (q) =>
+        q
+          .eq("organizationId", org._id)
+          .eq("userProfileId", ctx.actor.profile._id),
+      )
+      .take(MAX_MEMBERS + 1),
+    MAX_MEMBERS,
+    "Conversation membership rows",
+  );
   const memberConversationIds = new Set(
     memberRows.map((row) => row.conversationId),
   );

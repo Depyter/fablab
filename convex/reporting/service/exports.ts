@@ -13,6 +13,7 @@
 // service. This module performs no direct table access.
 import { ConvexError } from "convex/values";
 import { toCsv } from "../../../shared/csv";
+import { assertSafeMoney, safeAddMoney } from "../../../shared/money";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
 import {
@@ -161,6 +162,29 @@ function compareByCreation(
   return 0;
 }
 
+/**
+ * Accumulate one money amount with checked safe-integer arithmetic. Overflow
+ * (or an unsafe individual amount) fails closed as a `ConvexError` instead of
+ * silently rounding through float addition, so `{recorded,refunds,total}`
+ * sums are never unsafe integers.
+ */
+function addMoneyCents(
+  current: number,
+  amountCents: number,
+  label: string,
+): number {
+  try {
+    const amount = assertSafeMoney(amountCents, `${label} amountCents`);
+    return safeAddMoney(current, amount, label);
+  } catch (error) {
+    throw new ConvexError(
+      error instanceof Error
+        ? error.message
+        : `${label} exceeds safe integer range`,
+    );
+  }
+}
+
 function boundRows<T>(
   rows: T[],
   maxRows: number,
@@ -222,8 +246,10 @@ export function buildPaymentCsvRow(
  * Reads each source through its provider service helper with an org-scoped,
  * bounded scan (at most `MAX_ANALYTICS_ROWS + 1` rows); any source exceeding
  * the cap is sliced to `MAX_ANALYTICS_ROWS` and sets `truncated: true` (never
- * silently claims exact totals). Revenue is recorded payments minus recorded
- * refunds only;
+ * silently claims exact totals). Revenue sums use checked safe-integer money
+ * addition and throw `ConvexError` on overflow rather than returning a
+ * rounded float total. Revenue is recorded payments minus recorded refunds
+ * only;
  * unverified/void rows are ignored. Active registrations are seat-holding
  * statuses (registered/confirmed/checkedIn/attended). Feedback average is
  * `null` for an empty sample. Occurrences count future scheduled rows only
@@ -272,12 +298,23 @@ export async function getOrgAnalyticsSummaryForOrg(
   for (const payment of payments) {
     if (payment.status !== "recorded") continue;
     if (payment.kind === "payment") {
-      recordedPaymentsCents += payment.amountCents;
+      recordedPaymentsCents = addMoneyCents(
+        recordedPaymentsCents,
+        payment.amountCents,
+        "recordedPaymentsCents total",
+      );
     } else {
-      refundsCents += payment.amountCents;
+      refundsCents = addMoneyCents(
+        refundsCents,
+        payment.amountCents,
+        "refundsCents total",
+      );
     }
   }
   const totalRevenueCents = recordedPaymentsCents - refundsCents;
+  if (!Number.isSafeInteger(totalRevenueCents)) {
+    throw new ConvexError("totalRevenueCents exceeds safe integer range");
+  }
 
   const futureOccurrenceSummary = await countScheduledFutureOccurrencesForOrg(
     ctx,

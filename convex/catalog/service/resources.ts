@@ -38,6 +38,22 @@ import {
 } from "../../lib/moderationState";
 
 const MAX_CATALOG_LIST = 500;
+/**
+ * Absolute scanned-row safety bound for non-staff viewer lists. The
+ * returned-row cap is `MAX_CATALOG_LIST`; this bound caps how many raw
+ * (mostly moderation-hidden) rows one listing may scan before failing
+ * closed.
+ */
+const MAX_CATALOG_VIEWER_SCAN = 10000;
+const CATALOG_VIEWER_BATCH = 100;
+// `by_org_status` index order for an org-only scan: status (lexical), then
+// creation time. Non-staff batches walk these buckets in this order so the
+// returned order matches the previous raw `listResourceDocs` order.
+const RESOURCE_STATUS_SCAN_ORDER = [
+  "available",
+  "maintenance",
+  "unavailable",
+] as const;
 const MAX_CATALOG_BULK_IDS = 500;
 const MAX_RESOURCE_OCCURRENCE_SCAN = 1000;
 const MAX_RESOURCE_BOOKING_LINE_SCAN = 1000;
@@ -187,6 +203,100 @@ export async function listResourceDocs(
       q.eq("organizationId", args.organizationId),
     )
     .take(MAX_CATALOG_LIST);
+}
+
+interface ResourceViewerCursor {
+  creationTime: number;
+  id: Id<"catalogResources">;
+}
+
+async function listResourceStatusBatch(
+  ctx: Pick<QueryCtx, "db">,
+  args: {
+    organizationId: Id<"organizations">;
+    status: CatalogResourceStatus;
+    cursor: ResourceViewerCursor | null;
+    limit: number;
+  },
+): Promise<Array<Doc<"catalogResources">>> {
+  if (args.cursor === null) {
+    return await ctx.db
+      .query("catalogResources")
+      .withIndex("by_org_status", (q) =>
+        q.eq("organizationId", args.organizationId).eq("status", args.status),
+      )
+      .order("asc")
+      .take(args.limit);
+  }
+  const cursor = args.cursor;
+  return await ctx.db
+    .query("catalogResources")
+    .withIndex("by_org_status", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .eq("status", args.status)
+        .gte("_creationTime", cursor.creationTime),
+    )
+    .order("asc")
+    // Keyset tie-break skips same-time rows at/before the cursor id; the
+    // index range already seeks to the cursor creation time.
+    // eslint-disable-next-line @convex-dev/no-filter-in-query
+    .filter((q) =>
+      q.or(
+        q.gt(q.field("_creationTime"), cursor.creationTime),
+        q.and(
+          q.eq(q.field("_creationTime"), cursor.creationTime),
+          q.gt(q.field("_id"), cursor.id),
+        ),
+      ),
+    )
+    .take(args.limit);
+}
+
+/**
+ * Collect up to `MAX_CATALOG_LIST` moderation-visible resources for a
+ * non-staff viewer by walking each `by_org_status` bucket in index order
+ * (status, then creation time) in keyset batches (`_creationTime`/`_id`),
+ * so hidden pending/flagged rows never consume the returned-row cap.
+ * Scanning more than `MAX_CATALOG_VIEWER_SCAN` raw rows fails closed.
+ */
+async function listVisibleResourceDocsForViewer(
+  ctx: Pick<QueryCtx, "db">,
+  args: { organizationId: Id<"organizations"> },
+): Promise<Array<Doc<"catalogResources">>> {
+  const visible: Array<Doc<"catalogResources">> = [];
+  let scanned = 0;
+  for (const status of RESOURCE_STATUS_SCAN_ORDER) {
+    let cursor: ResourceViewerCursor | null = null;
+    while (visible.length < MAX_CATALOG_LIST) {
+      const rows = await listResourceStatusBatch(ctx, {
+        organizationId: args.organizationId,
+        status,
+        cursor,
+        limit: CATALOG_VIEWER_BATCH,
+      });
+      scanned += rows.length;
+      if (scanned > MAX_CATALOG_VIEWER_SCAN) {
+        throw new ConvexError(
+          `Too many catalog resources to list for viewer (max ${MAX_CATALOG_VIEWER_SCAN} scanned)`,
+        );
+      }
+      if (rows.length === 0) break;
+      const last = rows[rows.length - 1];
+      if (last !== undefined) {
+        cursor = { creationTime: last._creationTime, id: last._id };
+      }
+      for (const row of rows) {
+        if (isModerationVisible(row.moderationStatus)) {
+          visible.push(row);
+          if (visible.length >= MAX_CATALOG_LIST) break;
+        }
+      }
+      if (rows.length < CATALOG_VIEWER_BATCH) break;
+    }
+    if (visible.length >= MAX_CATALOG_LIST) break;
+  }
+  return visible;
 }
 
 /**
@@ -741,20 +851,22 @@ export interface ListResourcesArgs {
 }
 
 /**
- * Bounded list query for a viewer: staff see all moderation states and
- * moderation metadata; non-staff see only publicly visible resources with
- * metadata stripped. Image URLs are resolved through the files gateway.
+ * Bounded list query for a viewer: staff keep the existing documented cap
+ * (first `MAX_CATALOG_LIST` raw rows, all moderation states, metadata
+ * included); non-staff collect only publicly visible resources up to the
+ * same returned-row cap via keyset batches, so hidden rows cannot displace
+ * visible ones, with metadata stripped. Image URLs resolve through the
+ * files gateway.
  */
 export async function listResources(
   ctx: Pick<QueryCtx, "db" | "storage">,
   args: ListResourcesArgs,
 ): Promise<ResourceListDto[]> {
-  const rows = await listResourceDocs(ctx, {
-    organizationId: args.organizationId,
-  });
   const visible = args.viewerIsStaff
-    ? rows
-    : rows.filter((r) => isModerationVisible(r.moderationStatus));
+    ? await listResourceDocs(ctx, { organizationId: args.organizationId })
+    : await listVisibleResourceDocsForViewer(ctx, {
+        organizationId: args.organizationId,
+      });
   return Promise.all(
     visible.map((r) => withImageUrls(ctx, r, args.viewerIsStaff)),
   );

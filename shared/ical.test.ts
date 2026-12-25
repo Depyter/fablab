@@ -37,6 +37,49 @@ describe("ical kernel", () => {
     expect(escapeIcalText("plain")).toBe("plain");
   });
 
+  it("strips forbidden C0 controls and DEL instead of emitting them raw", () => {
+    // NUL, SOH, BS, VT, FF, SO, US, DEL are removed; tab is preserved and
+    // LF/CR still become the literal \n escape.
+    expect(
+      escapeIcalText("a\u0000b\u0001c\bd\u000Be\u000Cf\u000Eg\u001Fh\u007Fi"),
+    ).toBe("abcdefghi");
+    expect(
+      escapeIcalText(`keep${String.fromCharCode(9)}tab\nand\r\nCRLF`),
+    ).toBe(`keep${String.fromCharCode(9)}tab\\nand\\nCRLF`);
+    expect(escapeIcalText("\u0000\u000B\u000C\u007F")).toBe("");
+  });
+
+  it("buildIcalFeed never emits raw forbidden controls in any text field", () => {
+    const ics = buildIcalFeed({
+      calendarName: "Cal\u0000endar\u000B",
+      dtstamp,
+      events: [
+        {
+          uid: "evt-\u0001@example.test",
+          startTime: start,
+          endTime: end,
+          summary: "Sum\u000Cmary\u007F",
+          description: "Desc\u0000ription\nline\u001F",
+          location: "Room\u000BA",
+        },
+      ],
+    });
+    const hasForbiddenControl = [...ics].some((char) => {
+      const code = char.codePointAt(0) ?? 0;
+      return (
+        (code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+        code === 0x7f
+      );
+    });
+    expect(hasForbiddenControl).toBe(false);
+    const unfolded = unfold(ics);
+    expect(unfolded).toContain("X-WR-CALNAME:Calendar");
+    expect(unfolded).toContain("UID:evt-@example.test");
+    expect(unfolded).toContain("SUMMARY:Summary");
+    expect(unfolded).toContain("DESCRIPTION:Description\\nline");
+    expect(unfolded).toContain("LOCATION:RoomA");
+  });
+
   it("builds a complete CRLF calendar with deterministic headers", () => {
     const ics = buildIcalFeed({
       calendarName: "Lab; Calendar",

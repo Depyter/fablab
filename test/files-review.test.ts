@@ -244,7 +244,7 @@ describe("files gateway trackUpload hardening", () => {
     const ctx = await setupUsers();
     const storageId = await storeBlob(ctx, "abc");
     await expect(
-      ctx.tMaker.mutation(api.filesGateway.files.trackUpload, {
+      ctx.tMaker.action(api.filesGateway.files.trackUpload, {
         originalName: "missing-type.png",
         upload: storageId,
         size: 3,
@@ -263,7 +263,7 @@ describe("files gateway trackUpload hardening", () => {
       "application/x-msdownload",
     );
     await expect(
-      ctx.tMaker.mutation(api.filesGateway.files.trackUpload, {
+      ctx.tMaker.action(api.filesGateway.files.trackUpload, {
         originalName: "disguised.png",
         upload: storageId,
         size: 18,
@@ -294,7 +294,7 @@ describe("files gateway trackUpload hardening", () => {
 
     const allowedStorage = await storeBlob(ctx, "ok", "image/png");
     await patchStorageSize(allowedStorage, MAX_FILE_SIZE_BYTES);
-    const tracked = await ctx.tMaker.mutation(
+    const tracked = await ctx.tMaker.action(
       api.filesGateway.files.trackUpload,
       {
         originalName: "max.png",
@@ -307,7 +307,7 @@ describe("files gateway trackUpload hardening", () => {
     const tooLargeStorage = await storeBlob(ctx, "no", "image/png");
     await patchStorageSize(tooLargeStorage, MAX_FILE_SIZE_BYTES + 1);
     await expect(
-      ctx.tMaker.mutation(api.filesGateway.files.trackUpload, {
+      ctx.tMaker.action(api.filesGateway.files.trackUpload, {
         originalName: "too-large.png",
         upload: tooLargeStorage,
       }),
@@ -375,7 +375,7 @@ describe("files gateway trackUpload hardening", () => {
     for (const testCase of cases) {
       const storageId = await storeBlob(ctx, "abc", "image/png");
       await expect(
-        ctx.tMaker.mutation(api.filesGateway.files.trackUpload, {
+        ctx.tMaker.action(api.filesGateway.files.trackUpload, {
           ...testCase.args,
           upload: storageId,
         }),
@@ -391,7 +391,7 @@ describe("files gateway trackUpload hardening", () => {
 
     const boundaryStorage = await storeBlob(ctx, "abc", "image/png");
     const boundaryName = "b".repeat(255);
-    const boundary = await ctx.tMaker.mutation(
+    const boundary = await ctx.tMaker.action(
       api.filesGateway.files.trackUpload,
       {
         originalName: boundaryName,
@@ -425,7 +425,7 @@ describe("files gateway trackUpload hardening", () => {
     );
 
     const defaultStorage = await storeBlob(ctx, "a", "image/png");
-    const defaultTagged = await ctx.tHarley.mutation(
+    const defaultTagged = await ctx.tHarley.action(
       api.filesGateway.files.trackUpload,
       {
         originalName: "default.png",
@@ -439,7 +439,7 @@ describe("files gateway trackUpload hardening", () => {
     );
 
     const explicitStorage = await storeBlob(ctx, "b", "image/png");
-    const explicitTagged = await ctx.tHarley.mutation(
+    const explicitTagged = await ctx.tHarley.action(
       api.filesGateway.files.trackUpload,
       {
         organizationId: orgB,
@@ -454,7 +454,7 @@ describe("files gateway trackUpload hardening", () => {
     );
 
     const noOrgStorage = await storeBlob(ctx, "c", "image/png");
-    const untagged = await ctx.tAera.mutation(
+    const untagged = await ctx.tAera.action(
       api.filesGateway.files.trackUpload,
       {
         originalName: "untagged.png",

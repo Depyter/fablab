@@ -515,7 +515,7 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
     const storageId = await ctx.t.run((c) =>
       c.storage.store(new Blob(["hello"], { type: "image/png" })),
     );
-    const tracked = await ctx.tHarley.mutation(
+    const tracked = await ctx.tHarley.action(
       api.filesGateway.files.trackUpload,
       {
         organizationId,
@@ -532,16 +532,13 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
     expect(tracked).not.toHaveProperty("organizationId");
 
     // Deduplicated retry by the same uploader returns the same file id only.
-    const retry = await ctx.tHarley.mutation(
-      api.filesGateway.files.trackUpload,
-      {
-        organizationId,
-        originalName: "hello.png",
-        upload: storageId,
-        size: 5,
-        type: "image/png",
-      },
-    );
+    const retry = await ctx.tHarley.action(api.filesGateway.files.trackUpload, {
+      organizationId,
+      originalName: "hello.png",
+      upload: storageId,
+      size: 5,
+      type: "image/png",
+    });
     expect(retry).toMatchObject({
       fileId: tracked.fileId,
       deduplicated: true,
@@ -800,7 +797,7 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
     const skippedStorage = await ctx.t.run((c) =>
       c.storage.store(new Blob(["skip"], { type: "image/png" })),
     );
-    const skipped = await ctx.tMaker.mutation(
+    const skipped = await ctx.tMaker.action(
       api.filesGateway.files.trackUpload,
       {
         organizationId,
@@ -1036,7 +1033,7 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
     const storageId = await ctx.t.run((c) =>
       c.storage.store(new Blob(["upload"], { type: "image/png" })),
     );
-    const tracked = await ctx.tHarley.mutation(
+    const tracked = await ctx.tHarley.action(
       api.filesGateway.files.trackUpload,
       {
         originalName: "upload.png",

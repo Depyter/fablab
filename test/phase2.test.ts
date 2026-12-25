@@ -494,7 +494,7 @@ describe("Phase 2 files gateway", () => {
     const storageId = await ctx.t.run(async (c) =>
       c.storage.store(new Blob(["hello"], { type: "image/png" })),
     );
-    const tracked = await ctx.tHarley.mutation(
+    const tracked = await ctx.tHarley.action(
       api.filesGateway.files.trackUpload,
       {
         originalName: "hello.png",
@@ -580,7 +580,7 @@ describe("Phase 2 files gateway", () => {
     const storageId = await ctx.t.run(async (c) =>
       c.storage.store(new Blob(["junk"], { type: "image/png" })),
     );
-    const tracked = await ctx.tHarley.mutation(
+    const tracked = await ctx.tHarley.action(
       api.filesGateway.files.trackUpload,
       {
         originalName: "junk.png",
@@ -899,17 +899,21 @@ describe("Phase 2 review regressions", () => {
     const storageId = await ctx.t.run(async (c) =>
       c.storage.store(new Blob(["x"], { type: "image/png" })),
     );
-    const first = await ctx.tHarley.mutation(
-      api.filesGateway.files.trackUpload,
-      { originalName: "x.png", upload: storageId, size: 1, type: "image/png" },
-    );
-    const again = await ctx.tHarley.mutation(
-      api.filesGateway.files.trackUpload,
-      { originalName: "x.png", upload: storageId, size: 1, type: "image/png" },
-    );
+    const first = await ctx.tHarley.action(api.filesGateway.files.trackUpload, {
+      originalName: "x.png",
+      upload: storageId,
+      size: 1,
+      type: "image/png",
+    });
+    const again = await ctx.tHarley.action(api.filesGateway.files.trackUpload, {
+      originalName: "x.png",
+      upload: storageId,
+      size: 1,
+      type: "image/png",
+    });
     expect(again.fileId).toBe(first.fileId);
     await expect(
-      ctx.tMaker.mutation(api.filesGateway.files.trackUpload, {
+      ctx.tMaker.action(api.filesGateway.files.trackUpload, {
         originalName: "x.png",
         upload: storageId,
         size: 1,
@@ -923,7 +927,7 @@ describe("Phase 2 review regressions", () => {
     const storageId = await ctx.t.run(async (c) =>
       c.storage.store(new Blob(["y"], { type: "image/png" })),
     );
-    const tracked = await ctx.tHarley.mutation(
+    const tracked = await ctx.tHarley.action(
       api.filesGateway.files.trackUpload,
       { originalName: "y.png", upload: storageId, size: 1, type: "image/png" },
     );

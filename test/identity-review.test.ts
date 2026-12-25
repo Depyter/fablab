@@ -4,6 +4,7 @@ import { describe, expect, test } from "vitest";
 import { api, components, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { createAuthOptions } from "../convex/auth";
+import { isProfileSuspendedProfile } from "../convex/identity/service/profiles";
 import { resolveTestSubject, setupUsers } from "./helper";
 import { withEnv } from "./testEnv";
 
@@ -328,6 +329,90 @@ describe("identity + auth review regressions (P1/P2)", () => {
         profileId: target.profileId,
       }),
     ).rejects.toThrow(/deleted account/);
+  });
+
+  test("tombstone gate: deleted accounts stay rejected after ban expiry and cannot be banned/unbanned", async () => {
+    const ctx = await setupUsers();
+    const target = await createAuthUser(ctx, {
+      name: "Tombstone Gate",
+      email: "tombstone-gate@example.com",
+    });
+
+    // Timed ban, then the legitimate tombstone setter (auth-delete path).
+    await ctx.tAera.mutation(api.identity.profiles.requestBanUser, {
+      profileId: target.profileId,
+      reason: "cool off",
+      expiresInSeconds: 3600,
+    });
+    await ctx.t.mutation(
+      internal.identity.profiles.suspendProfileOnAuthDelete,
+      { authUserId: target.authId },
+    );
+    // Simulate the timed ban having expired while the tombstone remains:
+    // expiry must not resurrect the deleted account anywhere.
+    await ctx.t.run(async (c) => {
+      await c.db.patch("userProfile", target.profileId, {
+        accountStatus: "suspended",
+        banExpiresAt: Date.now() - 1_000,
+      });
+    });
+    expect(
+      isProfileSuspendedProfile(
+        await ctx.t.run((c) => c.db.get("userProfile", target.profileId)),
+        Date.now(),
+      ),
+    ).toBe(true);
+    await expect(
+      target.t.query(api.identity.profiles.getMyProfile, {}),
+    ).rejects.toThrow(/deleted/);
+    await expect(target.t.query(api.auth.getCurrentUser, {})).rejects.toThrow(
+      /deleted/,
+    );
+
+    // Even an active-status row with only the tombstone set is rejected.
+    await ctx.t.run(async (c) => {
+      await c.db.patch("userProfile", target.profileId, {
+        accountStatus: "active",
+        banReason: undefined,
+        banExpiresAt: undefined,
+      });
+    });
+    await expect(
+      target.t.query(api.identity.profiles.getMyProfile, {}),
+    ).rejects.toThrow(/deleted/);
+
+    // Ban-state helpers reject tombstones on both branches.
+    await expect(
+      ctx.t.mutation(internal.identity.profiles.applyProfileBanState, {
+        profileId: target.profileId,
+        suspended: false,
+      }),
+    ).rejects.toThrow(/deleted/);
+    await expect(
+      ctx.t.mutation(internal.identity.profiles.applyProfileBanState, {
+        profileId: target.profileId,
+        suspended: true,
+        reason: "again",
+      }),
+    ).rejects.toThrow(/deleted/);
+    await expect(
+      ctx.tAera.mutation(api.identity.profiles.requestUnbanUser, {
+        profileId: target.profileId,
+      }),
+    ).rejects.toThrow(/deleted account/);
+    await expect(
+      ctx.tAera.mutation(api.identity.profiles.requestBanUser, {
+        profileId: target.profileId,
+        reason: "again",
+      }),
+    ).rejects.toThrow(/deleted account/);
+
+    // The tombstone row itself is untouched by the rejected attempts.
+    const tombstoned = await ctx.t.run((c) =>
+      c.db.get("userProfile", target.profileId),
+    );
+    expect(tombstoned?.accountDeletedAt).toEqual(expect.any(Number));
+    expect(tombstoned?.accountStatus).toBe("active");
   });
 
   test("org admins can suspend/unsuspend members but not owners; nonmembers denied; platformAdmin member manages org", async () => {

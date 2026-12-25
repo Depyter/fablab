@@ -8,6 +8,8 @@ import { internalMutation, internalQuery } from "../_generated/server";
 import { actorIsPlatformAdmin, authzMutation, authzQuery } from "../lib/authz";
 import {
   applyProfileBanState as applyProfileBanStateService,
+  backfillProfilePlatformAdminFlags as backfillProfilePlatformAdminFlagsService,
+  continueAutoJoinProfile as continueAutoJoinProfileService,
   getMyProfile as getMyProfileService,
   getMyRole as getMyRoleService,
   getProfileByUserId,
@@ -27,9 +29,42 @@ export const upsertProfileFromAuthUser = internalMutation({
     authUserId: v.string(),
     name: v.string(),
     email: v.string(),
+    emailVerified: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
     return await upsertProfileFromAuthUserService(ctx, args);
+  },
+});
+
+/**
+ * Deferred auto-join continuation: scheduled by `upsertProfileFromAuthUser`
+ * when the active-org scan exceeds the per-invocation bound, resuming the
+ * keyset scan strictly after the cursor org. Internal only.
+ */
+export const continueAutoJoinProfile = internalMutation({
+  args: {
+    profileId: v.id("userProfile"),
+    cursorCreationTime: v.optional(v.number()),
+    cursorId: v.optional(v.id("organizations")),
+  },
+  handler: async (ctx, args) => {
+    return await continueAutoJoinProfileService(ctx, args);
+  },
+});
+
+/**
+ * One-time (re-runnable) backfill of the derived `platformAdmin` flag for
+ * legacy rows missing/stale after the denormalization. Paginated and bounded;
+ * resume with the returned `continueCursor` when `truncated` is true.
+ */
+export const backfillProfilePlatformAdminFlags = internalMutation({
+  args: {
+    cursor: v.optional(v.union(v.string(), v.null())),
+    batchSize: v.optional(v.number()),
+    maxScan: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    return await backfillProfilePlatformAdminFlagsService(ctx, args);
   },
 });
 

@@ -3168,7 +3168,10 @@ test("payments: refunds partial/multiple/full, over-cap, claimed/cancelled/unver
   const refund2Doc = await ctx.t.run((c) =>
     c.db.get("payments", refund2.refundId),
   );
-  expect(refund2Doc?.reference).toBe("refund:T2-REFUND-P1");
+  // Keyless refunds get a unique generated reference per call (prefixed by
+  // the original payment reference); supply reference/clientRequestId for
+  // retry-safe idempotent refunds.
+  expect(refund2Doc?.reference).toMatch(/^refund:T2-REFUND-P1:/);
   // Omitted amount refunds exact remaining refundable balance.
   const refund3 = await shop.dana.t.mutation(
     api.bookings.payments.refundPayment,
@@ -10356,6 +10359,7 @@ test("outbox occurrence events: reschedule handler lines/notifications, stale sk
     occurrenceId: occ2,
     status: "pending",
     title: "Legacy reschedule booking",
+    moderationStatus: "clean",
   });
   const lineD1 = await insertLineRow(ctx, {
     organizationId: shop.organizationId,

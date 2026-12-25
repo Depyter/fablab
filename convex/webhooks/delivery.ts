@@ -31,6 +31,7 @@ export const authorizeWebhookDelivery = internalMutation({
     eventType: v.string(),
     snapshotUrl: v.string(),
     snapshotSecret: v.string(),
+    snapshotRevision: v.optional(v.number()),
     leaseToken: v.number(),
   },
   handler: async (ctx, args): Promise<AuthorizeWebhookDeliveryResult> => {

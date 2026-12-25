@@ -33,9 +33,11 @@ import { buildPaymentDto } from "./paymentDto";
 import {
   assertReferenceNotReservedByIntent,
   resolvePaymentScanLimit,
-  sumCommittedPayments,
-  sumRecordedPayments,
-  sumReservedIntentCents,
+  scanBookingPaymentLedger,
+  scanBookingRefundGuard,
+  sumCommittedPaymentsByBooking,
+  sumRecordedPaymentsByBooking,
+  sumReservedIntentCentsByBooking,
 } from "./paymentMath";
 
 export { sumCommittedPayments, sumRecordedPayments } from "./paymentMath";
@@ -164,6 +166,9 @@ export async function listUnverifiedPaymentDocsForOrg(
  * List raw payment/refund rows for a booking, scoped to its organization and
  * ordered ascending by creation/index order. Cross-domain callers should use
  * this source helper instead of querying the `payments` table directly.
+ * Listing helper only: it fails closed past `MAX_BOOKING_CHILD_ROWS` because
+ * callers materialize DTOs. Internal money aggregates must NOT use it; they
+ * stream via the paymentMath booking scans instead.
  */
 export async function listPaymentsByBooking(
   ctx: DbCtx,
@@ -293,15 +298,11 @@ async function recomputeTotalPaid(
   ctx: { db: MutationCtx["db"] },
   booking: Doc<"bookings">,
 ): Promise<number> {
-  const payments = assertBoundedRows(
-    await ctx.db
-      .query("payments")
-      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-      .take(MAX_BOOKING_CHILD_ROWS + 1),
-    MAX_BOOKING_CHILD_ROWS,
-    "Booking payments for paid total",
-  );
-  const total = sumRecordedPayments(payments);
+  // Streamed recorded-only aggregate: void/unverified history of any size
+  // is skipped in batches and cannot brick the recorded total.
+  const total = await sumRecordedPaymentsByBooking(ctx, {
+    bookingId: booking._id,
+  });
   await ctx.db.patch("bookings", booking._id, { totalPaidCents: total });
   return total;
 }
@@ -597,26 +598,15 @@ export async function recordPaymentRecord(
   // Remaining-balance caps (recorded + pending-unverified count toward the
   // cap so a payment cannot be double-submitted past the total; unexpired
   // open payment intents also reserve balance).
-  const siblings = assertBoundedRows(
-    await ctx.db
-      .query("payments")
-      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-      .take(MAX_BOOKING_CHILD_ROWS + 1),
-    MAX_BOOKING_CHILD_ROWS,
-    "Booking payments for remaining balance",
-  );
-  const committedCents = sumCommittedPayments(siblings);
-  const now = Date.now();
-  const intents = assertBoundedRows(
-    await ctx.db
-      .query("paymentIntents")
-      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-      .take(MAX_BOOKING_CHILD_ROWS + 1),
-    MAX_BOOKING_CHILD_ROWS,
-    "Payment intents for remaining balance",
-  );
-  const reservedIntentsCents = sumReservedIntentCents(intents, {
-    now,
+  // Streamed aggregates: void payments / terminal or expired intents of
+  // any history size are skipped in batches and cannot cap-poison the
+  // remaining-balance calculation.
+  const committedCents = await sumCommittedPaymentsByBooking(ctx, {
+    bookingId: booking._id,
+  });
+  const reservedIntentsCents = await sumReservedIntentCentsByBooking(ctx, {
+    bookingId: booking._id,
+    now: Date.now(),
     organizationId: input.organizationId,
     ...(input.excludePaymentIntentId !== undefined
       ? { excludeIntentId: input.excludePaymentIntentId }
@@ -913,21 +903,13 @@ export async function markBookingPaid(
   const allowedUploaderProfileIds = [
     ...new Set([actorProfileId, booking.participantProfileId]),
   ];
-  const allPayments = assertBoundedRows(
-    await ctx.db
-      .query("payments")
-      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-      .take(MAX_BOOKING_CHILD_ROWS + 1),
-    MAX_BOOKING_CHILD_ROWS,
-    "Booking payments for mark-paid",
-  );
-  const payments = allPayments.filter(
-    (p) => p.organizationId === args.organizationId,
-  );
-  const committedCents = sumCommittedPayments(payments);
-  const recordedPayments = payments.filter(
-    (p) => p.kind === "payment" && p.status === "recorded",
-  );
+  // Single streamed pass for committed/recorded nets plus the latest
+  // recorded payment; long void/unverified history cannot brick mark-paid.
+  const ledger = await scanBookingPaymentLedger(ctx, {
+    bookingId: booking._id,
+    organizationId: args.organizationId,
+  });
+  const committedCents = ledger.committedCents;
   if (booking.totalCents === 0) {
     if (booking.status === "paid") {
       await writeAudit(ctx, {
@@ -1008,11 +990,12 @@ export async function markBookingPaid(
       bookingStatus: result.bookingStatus,
     };
   }
-  const recordedNetCents = sumRecordedPayments(payments);
-  if (recordedPayments.length > 0 && recordedNetCents >= booking.totalCents) {
-    const latest = [...recordedPayments].sort(
-      (a, b) => b._creationTime - a._creationTime || b._id.localeCompare(a._id),
-    )[0] as Doc<"payments">;
+  const recordedNetCents = ledger.recordedCents;
+  if (
+    ledger.latestRecordedPayment !== null &&
+    recordedNetCents >= booking.totalCents
+  ) {
+    const latest = ledger.latestRecordedPayment;
     const updated = await updatePaymentMetadataRecord(ctx, {
       organizationId: args.organizationId,
       payment: latest,
@@ -1173,6 +1156,20 @@ export async function voidPayment(
  * recorded refund row, recomputes the booking ledger, reverts a fully covered
  * paid booking to completed when the refund drops it below the total, emits
  * the outbox event, and audits.
+ *
+ * Idempotency (mirrors the `recordPayment` replay lookup, which runs before
+ * status/balance guards): when the caller supplies an explicit `reference`
+ * and/or a `clientRequestId`, an existing recorded refund with the same
+ * organization/mode/reference key is returned instead of inserting a second
+ * ledger row. Reusing a key with a different booking, related payment, or
+ * (when supplied) amount is rejected as a duplicate. The `clientRequestId`
+ * is encoded into the stored refund `reference`
+ * (`refund-request:<clientRequestId>`, or `<reference>::refund-request:…`
+ * when both keys are supplied) because the payments table has no dedicated
+ * idempotency column. With neither key, a unique reference is generated per
+ * call so keyless sequential partial refunds keep working — but then a
+ * network retry cannot be recognized as a replay, so callers that need
+ * retry safety must supply `reference` or `clientRequestId`.
  */
 export async function refundPayment(
   ctx: MutationCtx,
@@ -1182,6 +1179,7 @@ export async function refundPayment(
     paymentId: Id<"payments">;
     amountCents?: number;
     reference?: string;
+    clientRequestId?: string;
   },
 ): Promise<{ refundId: Id<"payments">; totalPaidCents: number }> {
   const payment = await requirePaymentInOrganization(ctx, {
@@ -1196,34 +1194,122 @@ export async function refundPayment(
     payment.bookingId,
     args.organizationId,
   );
+  const explicitReference =
+    args.reference === undefined ? undefined : args.reference.trim();
+  if (args.reference !== undefined && !explicitReference) {
+    throw new ConvexError("reference must not be empty");
+  }
+  const clientRequestId =
+    args.clientRequestId === undefined
+      ? undefined
+      : args.clientRequestId.trim();
+  if (args.clientRequestId !== undefined && !clientRequestId) {
+    throw new ConvexError("clientRequestId must not be empty");
+  }
+  if (args.amountCents !== undefined) {
+    assertCents(args.amountCents, "amountCents");
+  }
+  const clientDerivedReference = clientRequestId
+    ? `refund-request:${clientRequestId}`
+    : undefined;
+  const compositeReference =
+    explicitReference && clientDerivedReference
+      ? `${explicitReference}::${clientDerivedReference}`
+      : undefined;
+  // Streamed refund guard: already-refunded sum/count and the partial-key
+  // replay probe are accumulated in one pass, so long void/unverified
+  // history cannot brick refunds.
+  const refundScan = await scanBookingRefundGuard(ctx, {
+    bookingId: booking._id,
+    paymentId: payment._id,
+    mode: payment.mode,
+    ...(explicitReference !== undefined ? { explicitReference } : {}),
+    ...(clientDerivedReference !== undefined ? { clientDerivedReference } : {}),
+    ...(args.amountCents !== undefined
+      ? { expectedAmountCents: args.amountCents }
+      : {}),
+  });
+  const alreadyRefunded = refundScan.alreadyRefundedCents;
+  const refundable = payment.amountCents - alreadyRefunded;
+
+  // Replay lookup happens BEFORE the claimed/amount guards so retrying the
+  // same refund is idempotent even after the first call consumed the
+  // refundable balance or reverted a paid booking.
+  const matchesReplay = (row: Doc<"payments">): boolean =>
+    row.bookingId === booking._id &&
+    row.relatedPaymentId === payment._id &&
+    (args.amountCents === undefined || row.amountCents === args.amountCents);
+  const lookupKeys = [
+    ...new Set(
+      [compositeReference, explicitReference, clientDerivedReference].filter(
+        (key): key is string => key !== undefined,
+      ),
+    ),
+  ];
+  let existingRefund: Doc<"payments"> | undefined;
+  for (const key of lookupKeys) {
+    const candidates = assertBoundedRows(
+      await ctx.db
+        .query("payments")
+        .withIndex("by_org_mode_reference", (q) =>
+          q
+            .eq("organizationId", args.organizationId)
+            .eq("mode", payment.mode)
+            .eq("reference", key),
+        )
+        .take(MAX_BOOKING_REFERENCE_ROWS + 1),
+      MAX_BOOKING_REFERENCE_ROWS,
+      "Refund reference matches",
+    )
+      .filter((p) => p.kind === "refund" && p.status === "recorded")
+      .sort(
+        (a, b) =>
+          a._creationTime - b._creationTime || a._id.localeCompare(b._id),
+      );
+    if (candidates.length === 0) continue;
+    const matching = candidates.find(matchesReplay);
+    if (!matching) {
+      throw new ConvexError(`Duplicate refund reference: ${key}`);
+    }
+    if (existingRefund && existingRefund._id !== matching._id) {
+      throw new ConvexError(`Duplicate refund reference: ${key}`);
+    }
+    existingRefund = matching;
+  }
+  if (!existingRefund && (explicitReference || clientDerivedReference)) {
+    // Partial-key replay within this booking: the original call may have
+    // stored the composite reference while the retry supplies only one key.
+    // `refundScan` already probed this in its streamed pass (earliest
+    // candidate in ascending ledger order wins, matching the old sort).
+    if (refundScan.partialReplayMatch !== null) {
+      existingRefund = refundScan.partialReplayMatch;
+    } else if (refundScan.hasPartialCandidate) {
+      throw new ConvexError(
+        `Duplicate refund reference: ${explicitReference ?? clientDerivedReference}`,
+      );
+    }
+  }
+  if (existingRefund) {
+    const totalPaidCents = await recomputeTotalPaid(ctx, booking);
+    return { refundId: existingRefund._id, totalPaidCents };
+  }
+
   if (booking.status === "claimed") {
     throw new ConvexError(
       "Cannot refund a claimed booking; revert the claim first",
     );
   }
-  const siblings = assertBoundedRows(
-    await ctx.db
-      .query("payments")
-      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-      .take(MAX_BOOKING_CHILD_ROWS + 1),
-    MAX_BOOKING_CHILD_ROWS,
-    "Booking payments for refund guard",
-  );
-  const alreadyRefunded = siblings
-    .filter(
-      (p) =>
-        p.kind === "refund" &&
-        p.relatedPaymentId === payment._id &&
-        p.status === "recorded",
-    )
-    .reduce((s, p) => s + p.amountCents, 0);
-  const refundable = payment.amountCents - alreadyRefunded;
   const amountCents = args.amountCents ?? refundable;
   assertCents(amountCents, "amountCents");
   if (amountCents <= 0 || amountCents > refundable) {
     throw new ConvexError(`Refund amount must be in (0, ${refundable}]`);
   }
 
+  const reference =
+    compositeReference ??
+    explicitReference ??
+    clientDerivedReference ??
+    `refund:${payment.reference}:${refundScan.recordedRefundCount}:${Date.now()}`;
   const refundId = await ctx.db.insert("payments", {
     organizationId: args.organizationId,
     bookingId: booking._id,
@@ -1231,7 +1317,7 @@ export async function refundPayment(
     relatedPaymentId: payment._id,
     amountCents,
     mode: payment.mode,
-    reference: args.reference ?? `refund:${payment.reference}`,
+    reference,
     status: "recorded",
     proofFileIds: [],
     recordedBy: args.actorProfileId,

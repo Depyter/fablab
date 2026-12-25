@@ -281,6 +281,18 @@ describe("webhook crypto kernel", () => {
       "https://[2002::1]/hook",
       "https://[fec0::1]/hook",
       "https://[ff02::1]/hook",
+      // Non-global-unicast IPv6 outside 2000::/3 fails closed.
+      "https://[4000::1]/hook",
+      "https://[f000::1]/hook",
+      "https://[fe00::1]/hook",
+      "https://[::ffff:1:7f00:1]/hook",
+      // ALL trailing dots are stripped before literal/suffix checks.
+      "https://printer.local../hook",
+      "https://localhost../hook",
+      "https://foo.localhost.../hook",
+      "https://server.test../hook",
+      "https://127.0.0.1../hook",
+      "https://metadata.google.internal../hook",
       "https://example.localdomain/hook",
       "https://example.home.arpa/hook",
       "https://printer.lan/hook",
@@ -332,6 +344,25 @@ describe("webhook crypto kernel", () => {
     expect(() =>
       validateResolvedAddresses("example.com", ["192.175.48.1"]),
     ).toThrow(/blocked/);
+    // Resolved non-global-unicast IPv6 is blocked; public 2001:4860… is not.
+    for (const blocked of [
+      "4000::1",
+      "f000::1",
+      "fe00::1",
+      "::ffff:1:7f00:1",
+    ]) {
+      expect(
+        () => validateResolvedAddresses("example.com", [blocked]),
+        blocked,
+      ).toThrow(/blocked/);
+    }
+    expect(
+      validateResolvedAddresses("example.com", ["2001:4860:4860::8888"]),
+    ).toEqual(["2001:4860:4860::8888"]);
+    // A public host with trailing dots still validates (dots stripped for checks).
+    expect(validateWebhookUrl("https://example.com../hook")).toBe(
+      "https://example.com../hook",
+    );
   });
 
   it("throws on invalid signing inputs", () => {

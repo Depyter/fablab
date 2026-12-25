@@ -520,7 +520,7 @@ describe("durable moderation integration: production file upload path", () => {
           { flagged: false, categories: { violence: false } },
         ]),
       );
-      const tracked = await ctx.tMaker.mutation(
+      const tracked = await ctx.tMaker.action(
         api.filesGateway.files.trackUpload,
         {
           originalName: "durable.png",
@@ -636,7 +636,7 @@ describe("durable moderation integration: production file upload path", () => {
       const ctx = await setupUsers();
       const organizationId = await createOrg(ctx, "Durable File Retry Org");
       const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
-      const tracked = await ctx.tMaker.mutation(
+      const tracked = await ctx.tMaker.action(
         api.filesGateway.files.trackUpload,
         {
           originalName: "retry.png",
@@ -770,7 +770,7 @@ describe("durable moderation integration: production file upload path", () => {
         ]),
       );
       const storageId2 = await storeBlob(ctx, PNG_BYTES, "image/png");
-      const tracked2 = await ctx.tMaker.mutation(
+      const tracked2 = await ctx.tMaker.action(
         api.filesGateway.files.trackUpload,
         {
           originalName: "reclaim.png",
@@ -844,7 +844,7 @@ describe("durable moderation integration: production file upload path", () => {
         "plain text disguised as png",
         "image/png",
       );
-      const mismatchTracked = await ctx.tMaker.mutation(
+      const mismatchTracked = await ctx.tMaker.action(
         api.filesGateway.files.trackUpload,
         {
           originalName: "mismatch.png",
@@ -891,7 +891,7 @@ describe("durable moderation integration: production file upload path", () => {
       // Stale internal task after a manual staff verdict is abandoned without
       // overwriting the verdict and clears its target pointer.
       const staleStorage = await storeBlob(ctx, PNG_BYTES, "image/png");
-      const staleTracked = await ctx.tMaker.mutation(
+      const staleTracked = await ctx.tMaker.action(
         api.filesGateway.files.trackUpload,
         {
           originalName: "stale.png",
@@ -943,7 +943,7 @@ describe("durable moderation integration: production file upload path", () => {
       // Untagged upload (no organizationId) still gets a real durable task row
       // with omitted organizationId and runs through the shared state machine.
       const untaggedStorage = await storeBlob(ctx, PNG_BYTES, "image/png");
-      const untagged = await ctx.tHarley.mutation(
+      const untagged = await ctx.tHarley.action(
         api.filesGateway.files.trackUpload,
         {
           originalName: "untagged.png",
@@ -1002,7 +1002,7 @@ describe("durable moderation integration: production file upload path", () => {
       { OPENAI_API_KEY: undefined, ALLOW_UNMODERATED_FILES: undefined },
       async () => {
         const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
-        const tracked = await ctx.tMaker.mutation(
+        const tracked = await ctx.tMaker.action(
           api.filesGateway.files.trackUpload,
           {
             originalName: "skipped.png",
@@ -1032,7 +1032,7 @@ describe("durable moderation integration: production file upload path", () => {
     // skipped (not clean/failed) and the file stays ineligible.
     await withEnv(DURABLE_ENV, async () => {
       const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
-      const tracked = await ctx.tMaker.mutation(
+      const tracked = await ctx.tMaker.action(
         api.filesGateway.files.trackUpload,
         {
           originalName: "queued-skip.png",

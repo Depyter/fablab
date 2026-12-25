@@ -575,8 +575,8 @@ describe("shared webhook kernel regression", () => {
     expect(validateWebhookUrl("https://example.org./hook")).toBe(
       "https://example.org./hook",
     );
-    expect(validateWebhookUrl("https://[1:2:3:4:5:6:7:8]/hook")).toBe(
-      "https://[1:2:3:4:5:6:7:8]/hook",
+    expect(validateWebhookUrl("https://[2606:4700:4700::1111]/hook")).toBe(
+      "https://[2606:4700:4700::1111]/hook",
     );
 
     const badInputs: Array<[unknown, RegExp]> = [
@@ -790,12 +790,6 @@ describe("shared webhook kernel regression", () => {
       "2001:4860:4860::8844",
       "2003::1",
       "3fff:1000::1",
-      "5eff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
-      "5f01::1",
-      "64:ff9b:2::1",
-      "100:0:0:1::1",
-      "fbff::1",
-      "fe7f::1",
     ];
     for (const ip of allowedIPv6) {
       expect(validateWebhookUrl(`https://[${ip}]/hook`), ip).toBe(

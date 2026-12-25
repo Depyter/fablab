@@ -2146,6 +2146,20 @@ describe("stateful booking stock and seats (fast-check)", () => {
               const seatHeld =
                 activeRegistration !== undefined &&
                 SEAT_HOLDING.has(activeRegistration.status);
+              // Ownership-safe seat for the post-transition check: only this
+              // booking's explicit registrations or legacy unlinked rows
+              // count; another booking's registration never does.
+              const ownedActiveRegistration = snapshot.registrations.find(
+                (registration) =>
+                  registration.participantProfileId ===
+                    booking.participantProfileId &&
+                  registration.status !== "cancelled" &&
+                  (registration.bookingId === undefined ||
+                    registration.bookingId === booking._id),
+              );
+              const ownedSeatHeld =
+                ownedActiveRegistration !== undefined &&
+                SEAT_HOLDING.has(ownedActiveRegistration.status);
               let expectedFinal = to;
               let expectedFailure: RegExp | null = null;
               if (to === "approved" && from === "pending") {
@@ -2154,18 +2168,25 @@ describe("stateful booking stock and seats (fast-check)", () => {
                 } else if (!occurrenceOpen) {
                   expectedFailure = /no longer scheduled|does not hold a seat/;
                 } else if (activeRegistration) {
-                  if (!seatHeld) {
+                  if (
+                    activeRegistration.bookingId !== undefined &&
+                    activeRegistration.bookingId !== booking._id
+                  ) {
+                    // Seat-sync ownership: reserve must fail closed rather
+                    // than adopt another booking's active registration.
+                    expectedFailure = /another booking/;
+                  } else if (!seatHeld) {
                     expectedFailure = /does not hold a seat/;
                   }
                 } else if (liveSeatCount(snapshot) >= occurrenceRow.capacity) {
                   expectedFailure = /does not hold a seat/;
                 }
               } else if (to === "completed") {
-                if (occurrenceRow.status !== "completed" && !seatHeld) {
+                if (occurrenceRow.status !== "completed" && !ownedSeatHeld) {
                   expectedFailure = /does not hold a seat/;
                 }
               } else if (to === "approved" && from === "completed") {
-                if (occurrenceRow.status !== "completed" && !seatHeld) {
+                if (occurrenceRow.status !== "completed" && !ownedSeatHeld) {
                   expectedFailure = /does not hold a seat/;
                 }
               }

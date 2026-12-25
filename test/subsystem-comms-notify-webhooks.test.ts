@@ -6001,8 +6001,14 @@ describe("T6 webhook endpoints, delivery, and HTTP", () => {
       snapshotSecret: "t6-auth-secret-0123456789abcdefgh",
     };
     const seedDelivery = (overrides: Record<string, unknown> = {}) =>
-      ctx.t.run((c) =>
-        c.db.insert("webhookDeliveries", {
+      ctx.t.run(async (c) => {
+        // Stamp the endpoint's current revision (deactivate/reactivate below
+        // bump it); an undefined revision would be legacy-0 and stale.
+        const currentEndpoint = await c.db.get(
+          "webhookEndpoints",
+          authEndpoint.endpointId,
+        );
+        return await c.db.insert("webhookDeliveries", {
           organizationId,
           endpointId: authEndpoint.endpointId,
           eventId: `evt-auth-${Math.random()}`,
@@ -6012,9 +6018,10 @@ describe("T6 webhook endpoints, delivery, and HTTP", () => {
           attempts: 0,
           nextAttemptAt: now,
           leaseUntil: 1000,
+          revision: currentEndpoint?.revision ?? 0,
           ...overrides,
-        }),
-      );
+        });
+      });
     const missingDeliveryId = await ctx.t.run(async (c) => {
       const id = await c.db.insert("webhookDeliveries", {
         organizationId,

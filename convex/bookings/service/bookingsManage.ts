@@ -65,6 +65,19 @@ export const MAX_BOOKING_CHILD_ROWS = 1000;
  */
 export const MAX_BOOKING_REFERENCE_ROWS = 2000;
 
+/** Page size of the non-staff `listBookings` scan (matches the staff cap). */
+export const MAX_BOOKING_LIST_PAGE_SIZE = 200;
+
+/**
+ * Absolute scan bound for the non-staff, status-filtered `listBookings`
+ * keyset scan over `by_org_participant`. The scan reads batches of
+ * `MAX_BOOKING_LIST_PAGE_SIZE` newest-first rows and collects matching
+ * statuses until the page is full or rows are exhausted; scanning more than
+ * this many participant rows fails closed instead of walking an unbounded
+ * history in a single query.
+ */
+export const MAX_PARTICIPANT_BOOKING_SCAN = 10000;
+
 function resolveBookingScanLimit(
   limit: number | undefined,
   max: number = MAX_BOOKING_SCAN,
@@ -931,7 +944,12 @@ export interface ListBookingsArgs {
  * bookings merged newest-first across all status buckets (or one
  * exact-status bucket); other viewers get only their own participant bookings
  * newest-first with moderation metadata omitted, filtered by exact status
- * string when provided.
+ * string when provided. The non-staff status filter keyset-scans
+ * `by_org_participant` newest-first in batches of 200 (cursor on
+ * `_creationTime`/`_id`) collecting matching rows until 200 are collected or
+ * rows are exhausted, so an older matching booking is not hidden behind 200
+ * newer non-matching rows; scanning past
+ * {@link MAX_PARTICIPANT_BOOKING_SCAN} rows fails closed.
  */
 export async function listBookings(
   ctx: Pick<QueryCtx, "db">,
@@ -973,20 +991,78 @@ export async function listBookings(
       .slice(0, 200)
       .map((booking) => buildBookingSummaryDto(booking, true));
   }
-  const rows = await ctx.db
-    .query("bookings")
-    .withIndex("by_org_participant", (q) =>
-      q
-        .eq("organizationId", args.organizationId)
-        .eq("participantProfileId", args.viewerProfileId),
-    )
-    .order("desc")
-    .take(200);
-  const filtered =
-    args.status === undefined
-      ? rows
-      : rows.filter((b) => b.status === args.status);
-  return [...filtered]
+  if (args.status === undefined) {
+    const rows = await ctx.db
+      .query("bookings")
+      .withIndex("by_org_participant", (q) =>
+        q
+          .eq("organizationId", args.organizationId)
+          .eq("participantProfileId", args.viewerProfileId),
+      )
+      .order("desc")
+      .take(MAX_BOOKING_LIST_PAGE_SIZE);
+    return [...rows]
+      .sort(compareBookingsNewestFirst)
+      .map((booking) => buildBookingSummaryDto(booking, false));
+  }
+  // Status-filtered: keyset-batch newest-first over by_org_participant
+  // instead of taking the newest 200 rows and filtering in memory (which hid
+  // older matching bookings behind 200 newer non-matching ones). Batches of
+  // 200 advance a (_creationTime, _id) cursor; scanning more than
+  // MAX_PARTICIPANT_BOOKING_SCAN rows fails closed.
+  const status = args.status;
+  const collected: Array<Doc<"bookings">> = [];
+  let scanned = 0;
+  let cursor: { creationTime: number; id: Id<"bookings"> } | null = null;
+  while (collected.length < MAX_BOOKING_LIST_PAGE_SIZE) {
+    if (scanned >= MAX_PARTICIPANT_BOOKING_SCAN) {
+      throw new ConvexError(
+        "Too many participant bookings to filter by status",
+      );
+    }
+    const currentCursor: { creationTime: number; id: Id<"bookings"> } | null =
+      cursor;
+    const batch: Array<Doc<"bookings">> = await ctx.db
+      .query("bookings")
+      .withIndex("by_org_participant", (q) => {
+        const base = q
+          .eq("organizationId", args.organizationId)
+          .eq("participantProfileId", args.viewerProfileId);
+        return currentCursor === null
+          ? base
+          : base.lte("_creationTime", currentCursor.creationTime);
+      })
+      .order("desc")
+      // Keyset cursor tie-break skips rows at/before the cursor id;
+      // the index range already seeks to the cursor key.
+      // eslint-disable-next-line @convex-dev/no-filter-in-query
+      .filter((q) => {
+        if (currentCursor === null) return true;
+        return q.or(
+          q.lt(q.field("_creationTime"), currentCursor.creationTime),
+          q.and(
+            q.eq(q.field("_creationTime"), currentCursor.creationTime),
+            q.lt(q.field("_id"), currentCursor.id),
+          ),
+        );
+      })
+      .take(MAX_BOOKING_LIST_PAGE_SIZE);
+    if (batch.length === 0) break;
+    scanned += batch.length;
+    for (const booking of batch) {
+      if (
+        booking.status === status &&
+        collected.length < MAX_BOOKING_LIST_PAGE_SIZE
+      ) {
+        collected.push(booking);
+      }
+    }
+    const last = batch[batch.length - 1];
+    if (last === undefined) break;
+    cursor = { creationTime: last._creationTime, id: last._id };
+    if (batch.length < MAX_BOOKING_LIST_PAGE_SIZE) break;
+  }
+  return [...collected]
     .sort(compareBookingsNewestFirst)
     .map((booking) => buildBookingSummaryDto(booking, false));
 }

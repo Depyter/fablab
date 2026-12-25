@@ -987,6 +987,192 @@ describe("outbox ordered log + lanes", () => {
     expect(secondDueIds.some((id) => stateIdSet.has(id))).toBe(true);
   });
 
+  test("retry blocker is not starved by fresh deferred inflow across repeated processor runs", async () => {
+    const ctx = await setupUsers();
+    const shop = await createLaneShop(ctx, "Outbox Retry Livelock Lab");
+    const start = nextMonday9am();
+    const bookingId = await createBooking(ctx, shop, {
+      title: "Retry livelock booking",
+      startsAt: start,
+    });
+    // Consume booking.created so only the seeded rows below are due.
+    await ctx.t.action(internal.bookings.outbox.processDomainEvents, {});
+    const getEvent = (id: Id<"domainEvents">) =>
+      ctx.t.run((c) => c.db.get("domainEvents", id));
+
+    const limit = 4;
+    const baseNow = Date.now() + 1000;
+    const payload = JSON.stringify({ bookingId });
+    // Older failed effect event, due for retry, blocking its whole aggregate.
+    const blockerId = await ctx.t.run((c) =>
+      c.db.insert("domainEvents", {
+        organizationId: shop.organizationId,
+        aggregateType: "booking",
+        aggregateId: bookingId,
+        eventType: "booking.updated",
+        payload,
+        consumedAt: 0,
+        attempts: 1,
+        nextAttemptAt: baseNow - 1000,
+        sequence: 2,
+        lane: "effect",
+      }),
+    );
+    // At least `limit` newer fresh rows on the same aggregate: under a single
+    // nextAttemptAt-ordered scan these (0) would always occupy every slot
+    // ahead of the retry blocker (> 0) while deferring behind it forever.
+    const freshIds: Array<Id<"domainEvents">> = [];
+    for (let index = 0; index < 8; index++) {
+      freshIds.push(
+        await ctx.t.run((c) =>
+          c.db.insert("domainEvents", {
+            organizationId: shop.organizationId,
+            aggregateType: "booking",
+            aggregateId: bookingId,
+            eventType: "booking.updated",
+            payload,
+            consumedAt: 0,
+            attempts: 0,
+            nextAttemptAt: 0,
+            sequence: index + 3,
+            lane: "effect",
+          }),
+        ),
+      );
+    }
+    const allIds = [blockerId, ...freshIds];
+
+    const dueIds: Array<Id<"domainEvents">> = await ctx.t.query(
+      internal.bookings.outbox.listDueDomainEventIds,
+      { limit, now: baseNow },
+    );
+    expect(dueIds).toHaveLength(limit);
+    expect(dueIds).toContain(blockerId);
+
+    // Repeated processor runs advancing `now`: the blocker must be processed
+    // within bounded runs and the deferred fresh rows must then progress.
+    let blockerConsumedRun = -1;
+    let runs = 0;
+    for (let runIndex = 0; runIndex < 3; runIndex++) {
+      runs += 1;
+      await ctx.t.action(internal.bookings.outbox.processDomainEvents, {
+        limit,
+        now: baseNow + runIndex * 1000,
+      });
+      const blocker = await getEvent(blockerId);
+      if (blockerConsumedRun < 0 && (blocker?.consumedAt ?? 0) > 0) {
+        blockerConsumedRun = runIndex;
+      }
+      const rows = await Promise.all(allIds.map(getEvent));
+      if (rows.every((row) => (row?.consumedAt ?? 0) > 0)) break;
+    }
+    expect(blockerConsumedRun).toBeGreaterThanOrEqual(0);
+    expect(blockerConsumedRun).toBeLessThanOrEqual(1);
+    expect(runs).toBeLessThanOrEqual(3);
+    const finalRows = await Promise.all(allIds.map(getEvent));
+    expect(finalRows.every((row) => (row?.consumedAt ?? 0) > 0)).toBe(true);
+    expect(finalRows[0]?.attempts).toBe(2);
+    expect(finalRows.slice(1).every((row) => row?.attempts === 1)).toBe(true);
+    const messages = await ctx.t.run((c) =>
+      c.db.query("commsMessages").collect(),
+    );
+    expect(
+      messages.filter((m) => m.content === "Booking details updated."),
+    ).toHaveLength(9);
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("sustained fresh inflow between runs does not starve a due retry beyond bounded runs", async () => {
+    const ctx = await setupUsers();
+    const shop = await createLaneShop(ctx, "Outbox Retry Inflow Lab");
+    const start = nextMonday9am();
+    const bookingId = await createBooking(ctx, shop, {
+      title: "Retry inflow booking",
+      startsAt: start,
+    });
+    await ctx.t.action(internal.bookings.outbox.processDomainEvents, {});
+    const getEvent = (id: Id<"domainEvents">) =>
+      ctx.t.run((c) => c.db.get("domainEvents", id));
+
+    const limit = 4;
+    const baseNow = Date.now() + 1000;
+    const payload = JSON.stringify({ bookingId });
+    const blockerId = await ctx.t.run((c) =>
+      c.db.insert("domainEvents", {
+        organizationId: shop.organizationId,
+        aggregateType: "booking",
+        aggregateId: bookingId,
+        eventType: "booking.updated",
+        payload,
+        consumedAt: 0,
+        attempts: 1,
+        nextAttemptAt: baseNow - 1000,
+        sequence: 2,
+        lane: "effect",
+      }),
+    );
+    const freshIds: Array<Id<"domainEvents">> = [];
+    let nextSequence = 3;
+    let blockerConsumedRun = -1;
+    // Fresh inflow arrives before every run; the retry blocker must still be
+    // selected within bounded runs rather than being crowded out forever.
+    for (let runIndex = 0; runIndex < 3; runIndex++) {
+      for (let index = 0; index < 6; index++) {
+        const sequence = nextSequence;
+        nextSequence += 1;
+        freshIds.push(
+          await ctx.t.run((c) =>
+            c.db.insert("domainEvents", {
+              organizationId: shop.organizationId,
+              aggregateType: "booking",
+              aggregateId: bookingId,
+              eventType: "booking.updated",
+              payload,
+              consumedAt: 0,
+              attempts: 0,
+              nextAttemptAt: 0,
+              sequence,
+              lane: "effect",
+            }),
+          ),
+        );
+      }
+      await ctx.t.action(internal.bookings.outbox.processDomainEvents, {
+        limit,
+        now: baseNow + runIndex * 1000,
+      });
+      const blocker = await getEvent(blockerId);
+      if (blockerConsumedRun < 0 && (blocker?.consumedAt ?? 0) > 0) {
+        blockerConsumedRun = runIndex;
+      }
+    }
+    expect(freshIds).toHaveLength(18);
+    expect(blockerConsumedRun).toBeGreaterThanOrEqual(0);
+    expect(blockerConsumedRun).toBeLessThanOrEqual(1);
+
+    // With inflow stopped, repeated runs drain the deferred backlog.
+    const allIds = [blockerId, ...freshIds];
+    for (let drainRun = 0; drainRun < 20; drainRun++) {
+      const rows = await Promise.all(allIds.map(getEvent));
+      if (rows.every((row) => (row?.consumedAt ?? 0) > 0)) break;
+      await ctx.t.action(internal.bookings.outbox.processDomainEvents, {
+        limit,
+        now: baseNow + 10_000 + drainRun * 1000,
+      });
+    }
+    const finalRows = await Promise.all(allIds.map(getEvent));
+    expect(finalRows.every((row) => (row?.consumedAt ?? 0) > 0)).toBe(true);
+    expect(finalRows[0]?.attempts).toBe(2);
+    expect(finalRows.slice(1).every((row) => row?.attempts === 1)).toBe(true);
+    const messages = await ctx.t.run((c) =>
+      c.db.query("commsMessages").collect(),
+    );
+    expect(
+      messages.filter((m) => m.content === "Booking details updated."),
+    ).toHaveLength(19);
+    await flushScheduledFunctions(ctx.t);
+  });
+
   test("legacy rows without lane/sequence still process via by_due fallback", async () => {
     const ctx = await setupUsers();
     const shop = await createLaneShop(ctx, "Outbox Legacy Lab");

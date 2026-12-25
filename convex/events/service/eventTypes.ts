@@ -61,6 +61,7 @@ const RESERVED_FORM_FIELD_KEYS = new Set([
 ]);
 
 const MAX_EVENT_DURATION_MINUTES = 31 * 24 * 60;
+const MAX_DATE_MS = 8_640_000_000_000_000;
 // Lazy accessors keep the content-service moderation limits out of module
 // initialization order: barrel cycles can load eventTypes before
 // content/moderation has evaluated its exported MODERATION_LIMITS binding.
@@ -88,6 +89,14 @@ function maxEventRequirementLength(): number {
 
 /** Hard cap for bounded event-type document scans. */
 export const MAX_EVENT_TYPE_SCAN = 500;
+/**
+ * Absolute scanned-row safety bound for the non-staff viewer list. The
+ * viewer cap above limits returned rows; this bound limits how many raw
+ * (mostly moderation-hidden) rows a single non-staff listing may scan
+ * before it fails closed instead of scanning without limit.
+ */
+export const MAX_EVENT_TYPE_VIEWER_SCAN = 10000;
+const EVENT_TYPE_VIEWER_BATCH = 100;
 /** Hard cap for bounded event-type resource/material join scans. */
 export const MAX_EVENT_TYPE_LINK_SCAN = 1000;
 /** Per-status cap used by price-book reference guards (active/archived). */
@@ -293,6 +302,7 @@ function assertFormDefinition(fields: FieldDef[] | undefined): void {
       `formFields must contain at most ${MAX_FORM_FIELDS} fields`,
     );
   }
+  const fieldKeys = new Set<string>();
   for (const field of fields) {
     if (
       typeof field.key !== "string" ||
@@ -303,6 +313,59 @@ function assertFormDefinition(fields: FieldDef[] | undefined): void {
     ) {
       throw new ConvexError(
         `formFields key must match ${FORM_FIELD_KEY_RE.source} and be at most ${MAX_FORM_FIELD_KEY_LENGTH} characters`,
+      );
+    }
+    fieldKeys.add(field.key);
+    // Constraint domains mirrored from shared/forms FieldDef: numeric
+    // bounds must be finite and ordered; length bounds must be
+    // non-negative integers and ordered. validateForm enforces these
+    // against submitted values at registration time.
+    if (
+      field.min !== undefined &&
+      (typeof field.min !== "number" || !Number.isFinite(field.min))
+    ) {
+      throw new ConvexError(
+        `formFields min for '${field.key}' must be a finite number`,
+      );
+    }
+    if (
+      field.max !== undefined &&
+      (typeof field.max !== "number" || !Number.isFinite(field.max))
+    ) {
+      throw new ConvexError(
+        `formFields max for '${field.key}' must be a finite number`,
+      );
+    }
+    if (
+      field.min !== undefined &&
+      field.max !== undefined &&
+      field.min > field.max
+    ) {
+      throw new ConvexError(`formFields min must be <= max for '${field.key}'`);
+    }
+    if (
+      field.minLength !== undefined &&
+      (!Number.isSafeInteger(field.minLength) || field.minLength < 0)
+    ) {
+      throw new ConvexError(
+        `formFields minLength for '${field.key}' must be a non-negative integer`,
+      );
+    }
+    if (
+      field.maxLength !== undefined &&
+      (!Number.isSafeInteger(field.maxLength) || field.maxLength < 0)
+    ) {
+      throw new ConvexError(
+        `formFields maxLength for '${field.key}' must be a non-negative integer`,
+      );
+    }
+    if (
+      field.minLength !== undefined &&
+      field.maxLength !== undefined &&
+      field.minLength > field.maxLength
+    ) {
+      throw new ConvexError(
+        `formFields minLength must be <= maxLength for '${field.key}'`,
       );
     }
     if (
@@ -334,6 +397,41 @@ function assertFormDefinition(fields: FieldDef[] | undefined): void {
           );
         }
       }
+    }
+  }
+  // `when` gates (shared/forms FieldDef.when): the condition must reference
+  // a known field key (forward references allowed) and compare against a
+  // string/number/boolean literal — the exact shape validateForm consumes.
+  for (const field of fields) {
+    if (field.when === undefined) continue;
+    const when: unknown = field.when;
+    if (typeof when !== "object" || when === null || Array.isArray(when)) {
+      throw new ConvexError(
+        `formFields when for '${field.key}' must be an object with field and equals`,
+      );
+    }
+    const { field: whenField, equals } = when as {
+      field?: unknown;
+      equals?: unknown;
+    };
+    if (typeof whenField !== "string" || whenField.length === 0) {
+      throw new ConvexError(
+        `formFields when.field for '${field.key}' must reference a known field`,
+      );
+    }
+    if (!fieldKeys.has(whenField)) {
+      throw new ConvexError(
+        `formFields when.field '${whenField}' for '${field.key}' must reference a known field`,
+      );
+    }
+    if (
+      typeof equals !== "string" &&
+      typeof equals !== "boolean" &&
+      !(typeof equals === "number" && Number.isFinite(equals))
+    ) {
+      throw new ConvexError(
+        `formFields when.equals for '${field.key}' must be a string, number, or boolean`,
+      );
     }
   }
   // validateForm throws on malformed definitions (duplicate keys, select
@@ -486,6 +584,18 @@ function assertRecurrenceFields(args: {
   recurrenceCount?: number;
   recurrenceUntil?: number;
 }): void {
+  // `recurrenceUntil` is validated even when no freq is set (matching
+  // `validateRecurrenceRule` in the shared kernel): a stored invalid
+  // timestamp must never slip through on a non-recurring event type.
+  if (
+    args.recurrenceUntil !== undefined &&
+    (!Number.isSafeInteger(args.recurrenceUntil) ||
+      Math.abs(args.recurrenceUntil) > MAX_DATE_MS)
+  ) {
+    throw new ConvexError(
+      "recurrenceUntil must be a finite timestamp (safe-integer within Date range)",
+    );
+  }
   if (!args.recurrenceFreq) return;
   if (
     args.recurrenceInterval !== undefined &&
@@ -498,12 +608,6 @@ function assertRecurrenceFields(args: {
     (!Number.isInteger(args.recurrenceCount) || args.recurrenceCount < 1)
   ) {
     throw new ConvexError("recurrenceCount must be a positive integer");
-  }
-  if (
-    args.recurrenceUntil !== undefined &&
-    !Number.isFinite(args.recurrenceUntil)
-  ) {
-    throw new ConvexError("recurrenceUntil must be a finite timestamp");
   }
   if (args.recurrenceFreq === "weekly") {
     if (!args.byWeekday?.length) {
@@ -963,39 +1067,180 @@ export async function clearEventTypeModerationTaskReference(
   return true;
 }
 
+interface EventTypeViewerCursor {
+  creationTime: number;
+  id: Id<"eventTypes">;
+}
+
+function compareEventTypeCreation(
+  a: Pick<Doc<"eventTypes">, "_creationTime" | "_id">,
+  b: Pick<Doc<"eventTypes">, "_creationTime" | "_id">,
+): number {
+  if (a._creationTime !== b._creationTime) {
+    return a._creationTime - b._creationTime;
+  }
+  if (a._id < b._id) return -1;
+  if (a._id > b._id) return 1;
+  return 0;
+}
+
+async function listEventTypeVisibilityBatch(
+  ctx: DbCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    visibility: "public" | "unlisted";
+    cursor: EventTypeViewerCursor | null;
+    limit: number;
+  },
+): Promise<Array<Doc<"eventTypes">>> {
+  if (args.cursor === null) {
+    return await ctx.db
+      .query("eventTypes")
+      .withIndex("by_org_status_visibility", (q) =>
+        q
+          .eq("organizationId", args.organizationId)
+          .eq("status", "active")
+          .eq("visibility", args.visibility),
+      )
+      .order("asc")
+      .take(args.limit);
+  }
+  const cursor = args.cursor;
+  return await ctx.db
+    .query("eventTypes")
+    .withIndex("by_org_status_visibility", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .eq("status", "active")
+        .eq("visibility", args.visibility)
+        .gte("_creationTime", cursor.creationTime),
+    )
+    .order("asc")
+    // Keyset tie-break skips same-time rows at/before the cursor id; the
+    // index range already seeks to the cursor creation time.
+    // eslint-disable-next-line @convex-dev/no-filter-in-query
+    .filter((q) =>
+      q.or(
+        q.gt(q.field("_creationTime"), cursor.creationTime),
+        q.and(
+          q.eq(q.field("_creationTime"), cursor.creationTime),
+          q.gt(q.field("_id"), cursor.id),
+        ),
+      ),
+    )
+    .take(args.limit);
+}
+
+/**
+ * Collect up to `MAX_EVENT_TYPE_SCAN` moderation-visible active event types
+ * for a non-staff viewer by merging the `public` and `unlisted` visibility
+ * buckets (`by_org_status_visibility`) in creation order. Batches are
+ * fetched on demand per bucket (keyset by `_creationTime`/`_id`), so hidden
+ * pending/flagged rows never consume the returned-row cap. Scanning more
+ * than `MAX_EVENT_TYPE_VIEWER_SCAN` raw rows fails closed.
+ */
+async function listVisibleActiveEventTypeDocsForViewer(
+  ctx: DbCtx,
+  args: { organizationId: Id<"organizations"> },
+): Promise<Array<Doc<"eventTypes">>> {
+  interface Bucket {
+    visibility: "public" | "unlisted";
+    cursor: EventTypeViewerCursor | null;
+    buffer: Array<Doc<"eventTypes">>;
+    exhausted: boolean;
+  }
+  const buckets: Bucket[] = [
+    { visibility: "public", cursor: null, buffer: [], exhausted: false },
+    { visibility: "unlisted", cursor: null, buffer: [], exhausted: false },
+  ];
+  let scanned = 0;
+  const fillBucket = async (bucket: Bucket): Promise<void> => {
+    if (bucket.buffer.length > 0 || bucket.exhausted) return;
+    const rows = await listEventTypeVisibilityBatch(ctx, {
+      organizationId: args.organizationId,
+      visibility: bucket.visibility,
+      cursor: bucket.cursor,
+      limit: EVENT_TYPE_VIEWER_BATCH,
+    });
+    scanned += rows.length;
+    if (scanned > MAX_EVENT_TYPE_VIEWER_SCAN) {
+      throw new ConvexError(
+        `Too many active event types to list for viewer (max ${MAX_EVENT_TYPE_VIEWER_SCAN} scanned)`,
+      );
+    }
+    if (rows.length < EVENT_TYPE_VIEWER_BATCH) {
+      bucket.exhausted = true;
+    }
+    if (rows.length > 0) {
+      bucket.buffer = rows;
+      const last = rows[rows.length - 1];
+      if (last !== undefined) {
+        bucket.cursor = { creationTime: last._creationTime, id: last._id };
+      }
+    }
+  };
+  const visible: Array<Doc<"eventTypes">> = [];
+  const [firstBucket, secondBucket] = buckets;
+  if (firstBucket === undefined || secondBucket === undefined) {
+    return visible;
+  }
+  while (visible.length < MAX_EVENT_TYPE_SCAN) {
+    await fillBucket(firstBucket);
+    await fillBucket(secondBucket);
+    const firstHead = firstBucket.buffer[0];
+    const secondHead = secondBucket.buffer[0];
+    if (firstHead === undefined && secondHead === undefined) break;
+    const chosen =
+      firstHead === undefined ||
+      (secondHead !== undefined &&
+        compareEventTypeCreation(secondHead, firstHead) < 0)
+        ? secondBucket
+        : firstBucket;
+    const row = chosen.buffer.shift();
+    if (row === undefined) break;
+    if (isModerationVisible(row.moderationStatus)) {
+      visible.push(row);
+    }
+  }
+  return visible;
+}
+
 /**
  * List active event types visible to a viewer DTO.
  *
- * Staff the full org list including private types and moderation metadata;
- * non-staff only non-private active rows whose moderation status is visible
- * (fail-closed: only `clean`) with moderation metadata and storage ids
- * stripped from the returned DTOs.
+ * Staff keep the existing behavior: the full bounded org list (including
+ * private types and moderation metadata, fail-closed above
+ * `MAX_EVENT_TYPE_SCAN` raw active rows). Non-staff collect only
+ * moderation-visible (`clean`) public/unlisted active rows up to the same
+ * returned-row cap via merged visibility-bucket keyset batches, so hidden
+ * rows cannot displace visible ones; moderation metadata and storage ids
+ * are stripped from the returned DTOs.
  */
 export async function listEventTypesForViewer(
   ctx: DbCtx,
   args: ListEventTypesForViewerArgs,
 ): Promise<EventTypeBaseDto[]> {
-  const rows = await listActiveEventTypeDocsForOrg(ctx, {
+  if (args.viewerIsStaff) {
+    const rows = await listActiveEventTypeDocsForOrg(ctx, {
+      organizationId: args.organizationId,
+    });
+    return rows.map((r) => stripEventTypeStorageIds(r));
+  }
+  const visible = await listVisibleActiveEventTypeDocsForViewer(ctx, {
     organizationId: args.organizationId,
   });
-  const visible = args.viewerIsStaff
-    ? rows
-    : rows.filter(
-        (r) =>
-          r.visibility !== "private" && isModerationVisible(r.moderationStatus),
-      );
-  return visible.map((r) => {
-    const stripped = stripEventTypeStorageIds(r);
-    return args.viewerIsStaff ? stripped : stripModerationMetadata(stripped);
-  });
+  return visible.map((r) =>
+    stripModerationMetadata(stripEventTypeStorageIds(r)),
+  );
 }
 
 /**
  * Get one event type DTO for a viewer, enforcing org scope, private
- * visibility, and fail-closed moderation visibility (only `clean`) for
- * non-staff viewers. Throws `Forbidden: this event type is private` for
- * private types and `Event type is not available` for moderation-hidden
- * types; non-staff moderation metadata is stripped.
+ * visibility, active status, and fail-closed moderation visibility (only
+ * `clean`) for non-staff viewers. Throws `Forbidden: this event type is
+ * private` for private types and `Event type is not available` for
+ * archived/moderation-hidden types; non-staff moderation metadata is
+ * stripped. Staff viewers are unaffected by the active-status gate.
  */
 export async function getEventTypeForViewer(
   ctx: DbCtx,
@@ -1007,6 +1252,9 @@ export async function getEventTypeForViewer(
     args.organizationId,
   );
   if (!args.viewerIsStaff) {
+    if (eventType.status !== "active") {
+      throw new ConvexError("Event type is not available");
+    }
     if (eventType.visibility === "private") {
       throw new ConvexError("Forbidden: this event type is private");
     }
@@ -1511,6 +1759,12 @@ export async function setEventTypeResources(
     args.eventTypeId,
     args.organizationId,
   );
+  const distinctResourceIds = [...new Set(args.resourceIds)];
+  if (distinctResourceIds.length > MAX_EVENT_TYPE_LINK_SCAN) {
+    throw new ConvexError(
+      `resourceIds must contain at most ${MAX_EVENT_TYPE_LINK_SCAN} distinct ids`,
+    );
+  }
   for (const resourceId of args.resourceIds) {
     const resource = await getResourceById(ctx, {
       organizationId: args.organizationId,
@@ -1531,7 +1785,7 @@ export async function setEventTypeResources(
   for (const row of existing) {
     await ctx.db.delete("eventTypeResources", row._id);
   }
-  for (const resourceId of [...new Set(args.resourceIds)]) {
+  for (const resourceId of distinctResourceIds) {
     await ctx.db.insert("eventTypeResources", {
       eventTypeId: eventType._id,
       resourceId,
@@ -1562,6 +1816,12 @@ export async function setEventTypeMaterials(
     args.eventTypeId,
     args.organizationId,
   );
+  const distinctMaterialIds = [...new Set(args.materialIds)];
+  if (distinctMaterialIds.length > MAX_EVENT_TYPE_LINK_SCAN) {
+    throw new ConvexError(
+      `materialIds must contain at most ${MAX_EVENT_TYPE_LINK_SCAN} distinct ids`,
+    );
+  }
   for (const materialId of args.materialIds) {
     const material = await getMaterialById(ctx, {
       organizationId: args.organizationId,
@@ -1582,7 +1842,7 @@ export async function setEventTypeMaterials(
   for (const row of existing) {
     await ctx.db.delete("eventTypeMaterials", row._id);
   }
-  for (const materialId of [...new Set(args.materialIds)]) {
+  for (const materialId of distinctMaterialIds) {
     await ctx.db.insert("eventTypeMaterials", {
       eventTypeId: eventType._id,
       materialId,

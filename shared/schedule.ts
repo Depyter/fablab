@@ -584,21 +584,26 @@ export function hasBlackoutOverlap(
 ): boolean {
   if (!isValidWindow(window)) return false;
   const offset = assertOffset(offsetMinutes);
-  const blocked = new Set<string>();
+  const blockedDayStarts: number[] = [];
   for (const key of blackoutDayKeys) {
     if (typeof key !== "string") {
       throw new Error("blackoutDayKeys must be date strings");
     }
-    parseDayKeyParts(key);
-    blocked.add(key);
+    blockedDayStarts.push(parseDayKeyWithOffset(key, offset));
   }
-  if (blocked.size === 0) return false;
-  let dayStart = startOfDayWithOffset(window.startTime, offset);
-  for (let i = 0; i < 3660 && dayStart < window.endTime; i++) {
-    if (blocked.has(dayKeyWithOffset(dayStart + 1, offset))) return true;
-    dayStart += MS_PER_DAY;
-  }
-  return false;
+  if (blockedDayStarts.length === 0) return false;
+  // Preserve the legacy start-timestamp validation failures (fractional /
+  // out-of-range shifted starts) that the old day-by-day loop raised via
+  // dayKeyWithOffset before any overlap could be reported.
+  dayKeyWithOffset(window.startTime, offset);
+  // Span-independent half-open overlap: each blackout day is the interval
+  // [dayStart, dayStart + MS_PER_DAY) at the given offset, so a key blocks
+  // iff that interval intersects [startTime, endTime) — regardless of how
+  // many days the window spans.
+  return blockedDayStarts.some(
+    (dayStart) =>
+      window.startTime < dayStart + MS_PER_DAY && dayStart < window.endTime,
+  );
 }
 
 export function bufferedWindow(

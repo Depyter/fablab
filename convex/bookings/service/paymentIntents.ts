@@ -31,8 +31,8 @@ import { loadBooking, MAX_BOOKING_CHILD_ROWS } from "./bookingsManage";
 import {
   isPaymentIntentExpired,
   resolvePaymentScanLimit,
-  sumCommittedPayments,
-  sumReservedIntentCents,
+  sumCommittedPaymentsByBooking,
+  sumReservedIntentCentsByBooking,
 } from "./paymentMath";
 import { recordPaymentRecord } from "./payments";
 
@@ -108,7 +108,9 @@ export async function getPaymentIntentById(
  * querying the `paymentIntents` table directly; callers apply their own
  * expiry/reservation semantics where needed. `limit` caps returned rows after
  * organization/status filtering. The raw booking scan is itself capped at
- * `MAX_BOOKING_CHILD_ROWS` and fails closed when exceeded.
+ * `MAX_BOOKING_CHILD_ROWS` and fails closed when exceeded. Listing helper
+ * only: internal reservation aggregates stream via
+ * `sumReservedIntentCentsByBooking` instead of using this capped list.
  */
 export interface ListPaymentIntentDocsByBookingArgs {
   organizationId: Id<"organizations">;
@@ -181,15 +183,12 @@ export async function reservedIntentCents(
     excludeIntentId?: Id<"paymentIntents">;
   },
 ): Promise<number> {
-  const now = args.now ?? Date.now();
-  const intents = await listPaymentIntentDocsByBooking(ctx, {
-    organizationId: args.organizationId,
+  // Streamed reservation sum: terminal/expired intent history of any size
+  // is skipped in batches instead of failing closed at the listing cap.
+  return await sumReservedIntentCentsByBooking(ctx, {
     bookingId: args.bookingId,
-    status: "requiresAction",
-  });
-  return sumReservedIntentCents(intents, {
-    now,
     organizationId: args.organizationId,
+    ...(args.now !== undefined ? { now: args.now } : {}),
     ...(args.excludeIntentId !== undefined
       ? { excludeIntentId: args.excludeIntentId }
       : {}),
@@ -252,9 +251,9 @@ export async function listOpenPaymentIntentsForOrg(
   ctx: DbCtx,
   args: { organizationId: Id<"organizations">; limit: number },
 ): Promise<Array<Doc<"paymentIntents">>> {
-  if (!Number.isSafeInteger(args.limit) || args.limit < 1) {
-    throw new ConvexError("limit must be a positive integer");
-  }
+  // Explicit maximum (`MAX_PAYMENT_SCAN_LIMIT`, enforced by
+  // `resolvePaymentScanLimit`) instead of an unbounded caller `.take()`.
+  const limit = resolvePaymentScanLimit(args.limit);
   return await ctx.db
     .query("paymentIntents")
     .withIndex("by_org_status", (q) =>
@@ -263,22 +262,16 @@ export async function listOpenPaymentIntentsForOrg(
         .eq("status", "requiresAction"),
     )
     .order("desc")
-    .take(args.limit);
+    .take(limit);
 }
 
 async function committedPaymentCents(
   ctx: WriteDbCtx,
   bookingId: Id<"bookings">,
 ): Promise<number> {
-  const payments = assertBoundedRows(
-    await ctx.db
-      .query("payments")
-      .withIndex("by_booking", (q) => q.eq("bookingId", bookingId))
-      .take(MAX_BOOKING_CHILD_ROWS + 1),
-    MAX_BOOKING_CHILD_ROWS,
-    "Booking payments for committed total",
-  );
-  return sumCommittedPayments(payments);
+  // Streamed committed aggregate: void history of any size is skipped in
+  // batches instead of failing closed at the listing cap.
+  return await sumCommittedPaymentsByBooking(ctx, { bookingId });
 }
 
 /**

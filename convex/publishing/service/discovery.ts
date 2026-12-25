@@ -678,9 +678,15 @@ export async function getPublicOrganization(
   const org = await loadActiveOrganization(ctx, args.orgSlug);
   if (!org) return null;
   const scanned = await scanActivePublicTypes(ctx, org._id);
-  const publicEventTypeCount = scanned.rows
-    .slice(0, MAX_PUBLIC_TYPES_SCAN)
-    .filter((t) => isModerationVisible(t.moderationStatus)).length;
+  // Filter-then-count over the full bounded look-ahead set (at most
+  // `MAX_PUBLIC_TYPES_SCAN + 1` scanned rows): slicing before filtering would
+  // exclude a visible row sitting just past a full page of hidden rows and
+  // disagree with `listPublicEventTypes`, which filters the same set first.
+  // When `truncated` is set the count is the visible total within that
+  // bounded scan window only.
+  const publicEventTypeCount = scanned.rows.filter((t) =>
+    isModerationVisible(t.moderationStatus),
+  ).length;
   return {
     name: org.name,
     slug: org.slug,

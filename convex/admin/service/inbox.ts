@@ -499,7 +499,7 @@ export async function getStaffInbox(
     order: "asc",
     limit: TODAY_LINE_SCAN_LIMIT,
   });
-  let todayScheduleScanCapped = todayLines.rows.length >= TODAY_LINE_SCAN_LIMIT;
+  let todayScheduleScanCapped = todayLines.truncated;
   for (const line of todayLines.rows) {
     mergeScheduleWindow(line.bookingId, line.startsAt, line.endsAt);
   }
@@ -510,17 +510,18 @@ export async function getStaffInbox(
     order: "asc",
     limit: TODAY_OCCURRENCE_SCAN_LIMIT,
   });
-  if (todayOccurrences.rows.length >= TODAY_OCCURRENCE_SCAN_LIMIT) {
+  if (todayOccurrences.truncated) {
     todayScheduleScanCapped = true;
   }
   for (const occurrence of todayOccurrences.rows) {
     if (occurrence.status === "cancelled") continue;
     const occurrenceBookings = await listBookingDocsByOccurrence(ctx, {
       occurrenceId: occurrence._id,
+      organizationId,
       order: "asc",
       limit: TODAY_OCCURRENCE_BOOKINGS_LIMIT,
     });
-    if (occurrenceBookings.rows.length >= TODAY_OCCURRENCE_BOOKINGS_LIMIT) {
+    if (occurrenceBookings.truncated) {
       todayScheduleScanCapped = true;
     }
     for (const booking of occurrenceBookings.rows) {
@@ -589,14 +590,21 @@ export async function getStaffInbox(
       recentLimit: NOTIFICATION_RECENT_LIMIT,
     },
   );
+  // Use each provider's own look-ahead truncated/countsCapped flags instead
+  // of re-deriving caps from row counts: an exact-cap scan (e.g. exactly 200
+  // webhook deliveries scanned, no 201st) is not capped, and `>=` derivations
+  // reported false positives there. The notification provider exposes scan
+  // truncation but no recent-truncated flag, so its recent cut remains the
+  // honest `count > recentLimit` check.
   const deliveryCountsCapped =
     domainEventFailures.countsCapped ||
-    webhookFailures.scanned >= SCAN_LIMIT ||
-    notificationFailures.count >= NOTIFICATION_SCAN_LIMIT;
+    webhookFailures.truncated ||
+    notificationFailures.truncated;
   const deliveryFailuresTruncated =
-    deliveryCountsCapped ||
-    domainEventFailures.count > DOMAIN_EVENT_RECENT_LIMIT ||
-    webhookFailures.count > WEBHOOK_RECENT_LIMIT ||
+    domainEventFailures.truncated ||
+    webhookFailures.truncated ||
+    webhookFailures.recentTruncated ||
+    notificationFailures.truncated ||
     notificationFailures.count > NOTIFICATION_RECENT_LIMIT;
 
   // Files attention: flagged uploads (never claimable/servable) plus a

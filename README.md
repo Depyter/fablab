@@ -48,11 +48,11 @@ Creating an organization requires the `org.create` platform privilege; `platform
 
 ## Rebuild Status
 
-The generic-first backend rebuild and legacy cutover are complete on `rebuild/backend-v2`:
+The generic-first backend rebuild and legacy cutover are complete (originally on `rebuild/backend-v2`; current branch `backend-review`):
 
 - **Phase 0–6**: shared pure kernel + presets, generic tenancy/identity/authz, events/registrations, catalog/stock ledger/price books, files gateway, bookings/payments/outbox, comms/notify, publishing/discovery, reporting/exports, webhooks.
 - **Phase 7**: frontend migrated to the rebuilt API; legacy Convex modules and legacy tables removed; dev legacy data migrated and reconciled exactly (8 projects / 3,897,000 cents; second run idempotent); temporary backfill/reconciliation tooling deleted; pre-existing legacy dangling references reported for manual follow-up. No migration code remains.
-- **Backend hardening (`backend-review`, 2026-12-25)**: per-context service barrels with AST-enforced table ownership/import/collect guards, two-lane ordered outbox, daily reconciliation + provider-status reconciliation, unified moderation target registry with durable tasks and a strict clean-only visibility gate, ref-counted file claims, typed config/provider/egress adapters, and a generated auth-matrix contract (156 endpoints across 37 modules, 6 publicQuery).
+- **Backend hardening (`backend-review`, 2026-12-25)**: per-context service barrels with AST-enforced table ownership/import/collect guards, two-lane ordered outbox, daily reconciliation + provider-status reconciliation, unified moderation target registry with durable tasks and a strict clean-only visibility gate, ref-counted file claims, typed config/provider/egress adapters, and a generated auth-matrix contract (156 endpoints across 37 modules, 6 publicQuery; `trackUpload` is now an `authzAction`). Adversarial follow-up: independent endpoint inventory from the checked-in generated `api.d.ts` (wrapper scanner hardened; raw `getAuthUser` removed), semantic AST guards (table-qualified dead indexes — 3 removed/4 pinned — query-builder dataflow, storage guard via `getEligibleStorageUrl`), Vitest `setupFiles` env sanitization + env-inventory guard (`.env.example` rewritten to match), deploy/preview gating on the reusable verify workflow (Bun pinned 1.3.14), two-phase `uploadIntents` rejected-upload cleanup, webhook `revision` fields, aging-bounded provider reconciliation (`nextProviderReconcileAt`/misses/`done`), streaming payment aggregates (listing helpers still capped), and adversarial scale/interleaving/liveness suites across bookings/payments/events/catalog/files/moderation/notify/webhooks/providers/read-models. Current suite: **133 files / 1456 tests** (`test:once`), kernel **23/335**; coverage 93.98/89.31/98.57/95.30 (convex+shared).
 
 See [`docs/rebuild-progress.md`](docs/rebuild-progress.md) for the phase log, [`docs/contexts.md`](docs/contexts.md) for the canonical context ownership/import map, and [`convex/README.md`](convex/README.md) for the current backend guide. The pre-rebuild backend map is archived at [`docs/archive/legacy-backend.md`](docs/archive/legacy-backend.md).
 
@@ -128,7 +128,7 @@ convex/
   reconciliation.ts       # Daily ledger/cache/claim repair + cursor continuation (reconciliation/service.ts)
   comms/                  # Chat conversations/threads/messages/reads + authenticated presence (+ service/)
   notify/                 # Templates, settings, queue + Resend delivery/status reconciliation, reminders, announcements, preferences (+ service/)
-  filesGateway/           # Upload tracking, moderation policy, ref-counted fileClaims, upload URLs/status (+ service/)
+  filesGateway/           # Two-phase upload tracking (uploadIntents), moderation policy, ref-counted fileClaims, upload URLs/status (+ service/)
   publishing/             # Public discovery DTOs + iCal feed (service/ read model)
   reporting/              # Staff analytics summary + CSV exports (service/ read model)
   admin/                  # Bounded staff inbox read model + dev-only dummy seeder
@@ -179,7 +179,7 @@ bun run dev:convex   # convex dev --start 'vite dev' → http://localhost:3000
 
 ### Environment notes
 
-- **Auth**: `VITE_ENV=preview|development` enables email+password auth; production uses Google OAuth. Register the production callback URL `https://fablab.harleyvan.com/api/auth/callback/google`. Platform-admin bootstrap is the explicit comma-separated `PLATFORM_ADMIN_EMAILS` allowlist (trimmed/lowercased; unset/empty fails closed — no first-user auto-promotion; Better Auth admin plugin is not registered and Better Auth roles never grant app privileges).
+- **Auth**: `VITE_ENV=preview|development` enables email+password auth; production uses Google OAuth. Register the production callback URL `https://fablab.harleyvan.com/api/auth/callback/google`. Platform-admin bootstrap is the explicit comma-separated `PLATFORM_ADMIN_EMAILS` allowlist of **verified** emails (trimmed/lowercased; unset/empty/unverified fails closed — no first-user auto-promotion; Better Auth admin plugin is not registered and Better Auth roles never grant app privileges). `.env.example` keys are pinned against `convex/lib/config.ts` readers by `test/envInventory.test.ts`, and Vitest `setupFiles` sanitizes inherited test env fail-closed.
 - **Dev dummy data**: `admin.dummyData` seed/clear mutations are dev-only and require `ENABLE_DUMMY_SEEDER=true` plus `VITE_ENV=development`, a non-prod deployment, and an owner or platform-admin caller; never set it in production.
 - **Files moderation**: with no `OPENAI_API_KEY`, files are marked moderation-`skipped` and stay **ineligible** (fail closed). `ALLOW_UNMODERATED_FILES=true` is the explicit deployment bypass for intentionally unmoderated local/dev setups.
 - **Text moderation**: catalog/booking free text is queued for server-side OpenAI moderation; with no key (or provider failures) it fails closed unless `ALLOW_UNMODERATED_TEXT=true` is set for local/dev. Public and non-staff views hide pending/flagged/failed content.
@@ -221,7 +221,7 @@ bun run dev:convex   # convex dev --start 'vite dev' → http://localhost:3000
 - **Canonical rules**: [`docs/rules.md`](docs/rules.md) — generic-first architecture, kernel purity, Convex/schema/security rules, testing/formal verification, reviews, commits.
 - **Context boundaries**: [`docs/contexts.md`](docs/contexts.md) — canonical table ownership map, service-barrel import rule, collect discipline, and static guardrails enforced by `test/contextBoundaries.test.ts`.
 - **Formal verification**: [`docs/formal-verification.md`](docs/formal-verification.md) — layered approach: pure kernel proofs (Z3, LemmaScript→Dafny in `shared/verified/`), stateful protocols (Quint specs in `spec/phase1-protocol.qnt` … `phase7-protocol.qnt`), and `convex-test` integration tests in `test/`.
-- **CI**: `.github/workflows/ci.yml` runs `bun run ci:checks` (`typecheck`, `verify:auth-matrix`, `check`, `test:once`, `verify:hygiene`); `.github/workflows/verify.yml` runs `typecheck`, `check`, `verify:hygiene`, `verify:kernel`, `verify:z3`, Dafny/LemmaScript (`verify:lemma`), `verify:quint`, `verify:conformance`, `verify:conformance:selftest`, `test:once`, and `build` on pushes and pull requests.
+- **CI**: `.github/workflows/ci.yml` runs `bun run ci:checks` (`typecheck`, `verify:auth-matrix`, `check`, `test:once`, `verify:hygiene`); `.github/workflows/verify.yml` runs `typecheck`, `check`, `verify:hygiene`, `verify:kernel`, `verify:z3`, Dafny/LemmaScript (`verify:lemma`), `verify:quint`, `verify:conformance`, `verify:conformance:selftest`, `test:once`, and `build` on pushes and pull requests, and is the reusable release gate (`workflow_call`; Bun pinned 1.3.14) that deploy/preview invoke before deploying.
 
 ---
 
@@ -230,9 +230,9 @@ bun run dev:convex   # convex dev --start 'vite dev' → http://localhost:3000
 Four GitHub Actions workflows manage delivery:
 
 - **CI** — runs `bun run ci:checks` (`typecheck`, `verify:auth-matrix`, `check`, `test:once`, `verify:hygiene`) for pushes and pull requests.
-- **Verify Kernel** — runs `typecheck`, `check`, `verify:hygiene`, `verify:kernel`, `verify:z3`, installs Dafny for `verify:lemma`, and runs `verify:quint`, `verify:conformance`, `verify:conformance:selftest`, `test:once`, and `build`.
-- **Preview Deploy** — for same-repo pull requests: creates a Convex preview deployment (`CONVEX_PREVIEW_DEPLOY_KEY`), builds with `bun run build:preview`, sets preview `CURRENT_SITE_URL`/`VITE_ENV`, uploads a Cloudflare preview Worker version via `bun run deploy:preview --preview-alias pr-<number>`, and comments the preview URL on the PR.
-- **Production Deploy** — on pushes to `main`: deploys the self-hosted Convex production backend (`CONVEX_SELF_HOSTED_ADMIN_KEY`, `CONVEX_SELF_HOSTED_URL`), builds with `bun run build`, then deploys the Cloudflare Worker via `bun run deploy`.
+- **Verify Kernel** — runs `typecheck`, `check`, `verify:hygiene`, `verify:kernel`, `verify:z3`, installs Dafny for `verify:lemma`, and runs `verify:quint`, `verify:conformance`, `verify:conformance:selftest`, `test:once`, and `build`. It is also the reusable release gate (`workflow_call`, no inputs/secrets; callers grant `contents: read`): Preview and Production Deploy invoke it and deploy only after it passes (Bun pinned 1.3.14 in verify/deploy/preview).
+- **Preview Deploy** — gated on the reusable Verify Kernel workflow, then for same-repo pull requests: creates a Convex preview deployment (`CONVEX_PREVIEW_DEPLOY_KEY`), builds with `bun run build:preview`, sets preview `CURRENT_SITE_URL`/`VITE_ENV`, uploads a Cloudflare preview Worker version via `bun run deploy:preview --preview-alias pr-<number>`, and comments the preview URL on the PR.
+- **Production Deploy** — gated on the reusable Verify Kernel workflow, then on pushes to `main`: deploys the self-hosted Convex production backend (`CONVEX_SELF_HOSTED_ADMIN_KEY`, `CONVEX_SELF_HOSTED_URL`), builds with `bun run build`, then deploys the Cloudflare Worker via `bun run deploy`.
 
 Deployment configuration lives in `cloudflare.config.ts` (Workers `fablab` production / `fablab-preview`), with Cloudflare deployment driven by `cf` and Vite-based builds/previews. Required GitHub repository secrets:
 

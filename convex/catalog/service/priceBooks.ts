@@ -18,6 +18,7 @@ import { writeAudit } from "../../lib/audit";
 
 const MAX_PRICE_ITEMS_PER_BOOK = 500;
 const MAX_PRICE_BOOKS_LIST = 500;
+const MAX_PRICE_ITEM_ID_LENGTH = 200;
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 
@@ -115,11 +116,30 @@ export interface PriceItemInput {
 }
 
 /**
+ * Validate and normalize a price item id: must be a string whose trimmed
+ * form is non-empty and at most `MAX_PRICE_ITEM_ID_LENGTH` characters.
+ * Returns the trimmed id callers should store/compare.
+ */
+function validatePriceItemId(itemId: string): string {
+  if (typeof itemId !== "string") {
+    throw new ConvexError("itemId must be a non-empty string");
+  }
+  const trimmed = itemId.trim();
+  if (!trimmed || trimmed.length > MAX_PRICE_ITEM_ID_LENGTH) {
+    throw new ConvexError(
+      `itemId must be a non-empty string of at most ${MAX_PRICE_ITEM_ID_LENGTH} characters`,
+    );
+  }
+  return trimmed;
+}
+
+/**
  * Per-row validation shared by addPriceItem and the atomic
  * createPriceBookWithItem. Returns the normalized variant name
  * (empty/missing = base row, undefined).
  */
 function validatePriceItemFields(item: PriceItemInput): string | undefined {
+  validatePriceItemId(item.itemId);
   if (item.kind === "flat") {
     if (item.amountCents === undefined) {
       throw new ConvexError("flat items require amountCents");
@@ -178,6 +198,7 @@ function validatePriceItemBatch(
   }
   const normalized = items.map((item) => ({
     ...item,
+    itemId: validatePriceItemId(item.itemId),
     variantName: validatePriceItemFields(item),
   }));
   const seen = new Set<string>();
@@ -356,25 +377,31 @@ export async function addPriceItem(
     throw new ConvexError("Price book is archived");
   }
   const variantName = validatePriceItemFields(args);
+  const itemId = validatePriceItemId(args.itemId);
   const existing = await listPriceBookRows(ctx, book._id);
+  if (existing.length >= MAX_PRICE_ITEMS_PER_BOOK) {
+    throw new ConvexError(
+      `Price book exceeds the maximum of ${MAX_PRICE_ITEMS_PER_BOOK} price items`,
+    );
+  }
   if (
     existing.some(
       (r) =>
-        r.itemId === args.itemId &&
+        r.itemId === itemId &&
         (r.variantName ?? null) === (args.variantName ?? null),
     )
   ) {
     throw new ConvexError(
-      `Duplicate price item ${args.itemId} variant ${args.variantName ?? "Default"}`,
+      `Duplicate price item ${itemId} variant ${args.variantName ?? "Default"}`,
     );
   }
   if (variantName !== undefined) {
     const base = existing.find(
-      (r) => r.itemId === args.itemId && r.variantName === undefined,
+      (r) => r.itemId === itemId && r.variantName === undefined,
     );
     if (!base) {
       throw new ConvexError(
-        `Base price item required before adding variants for ${args.itemId}`,
+        `Base price item required before adding variants for ${itemId}`,
       );
     }
     if (base.kind !== args.kind) {
@@ -382,12 +409,12 @@ export async function addPriceItem(
         "Price item kind must match the base price item kind",
       );
     }
-  } else if (existing.some((r) => r.itemId === args.itemId)) {
-    throw new ConvexError(`Base price item already exists for ${args.itemId}`);
+  } else if (existing.some((r) => r.itemId === itemId)) {
+    throw new ConvexError(`Base price item already exists for ${itemId}`);
   }
   const priceItemId = await ctx.db.insert("priceItems", {
     priceBookId: book._id,
-    itemId: args.itemId,
+    itemId,
     variantName,
     kind: args.kind,
     amountCents: args.amountCents,
@@ -401,7 +428,7 @@ export async function addPriceItem(
     action: "priceItem.added",
     targetType: "priceItem",
     targetId: priceItemId,
-    details: `${args.itemId}:${variantName ?? "Default"} ${args.kind}`,
+    details: `${itemId}:${variantName ?? "Default"} ${args.kind}`,
   });
   return { priceItemId };
 }

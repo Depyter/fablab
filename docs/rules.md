@@ -1,6 +1,6 @@
 # FabLab Rebuild — Rules for Writing, Reviewing, Testing & Formal Verification
 
-> Canonical rulebook for the backend rebuild on `rebuild/backend-v2`.
+> Canonical rulebook for the backend rebuild (Phases 0–7, originally on `rebuild/backend-v2`); current branch is `backend-review`.
 > Referenced from `AGENTS.md` and `docs/rebuild-progress.md`. When a rule here
 > conflicts with an older doc, this file wins for process (the code + tests win
 > for facts). Update this file whenever a rule changes; record why in the commit.
@@ -50,7 +50,12 @@
    `storage.getUrl`. Replacement/deletion must release matching claims
    (`releaseGatewayFileClaims*` / `releaseFileClaimsForEntity`); periodic
    reconciliation repairs orphaned/dead claims without deleting blobs. Public
-   catalog imagery claimed by staff resolves through the same gateway helpers.
+   catalog imagery claimed by staff resolves through the same gateway helpers
+   (`getEligibleStorageUrl` routing; production `ctx.storage` stays inside
+   `filesGateway/service/**`). Upload tracking is two-phase via `uploadIntents`
+   (`trackUpload` is an action: intent commit → validate/delete rejected blob →
+   insert), so rejected-blob cleanup is durable instead of rolled back with a
+   throwing mutation.
 9. **Money is integer minor units** (centavos for PHP). No float money
    anywhere. Rounding is round-half-up via the verified basis-point helpers;
    any new rounding site needs a stated policy + test.
@@ -91,15 +96,31 @@
   `convex/lib/displayRole.ts` for UI DTO compatibility and must never gate
   authorization. Every client-callable wrapper must be represented in
   `test/authMatrixContract.ts` with `test/generatedAuthMatrix.test.ts`
-  regenerated (`bun run verify:auth-matrix`). Better Auth is authentication
+  regenerated (`bun run verify:auth-matrix`); `test/endpointInventory.test.ts`
+  independently cross-checks the public surface derived from the checked-in
+  generated `api.d.ts` (a new module appears there only after codegen). No raw
+  component-API client exports: destructured/raw `clientApi()`/`triggersApi()`
+  exports fail the scanner (sole suppression: the internal Better Auth trigger
+  allowlist in `convex/auth.ts`; the raw `getAuthUser` export was removed —
+  `getCurrentUser` is the supported surface). Better Auth is authentication
   only: never register Better Auth's admin plugin or grant app privileges
   from Better Auth roles; platform-admin bootstrap is the explicit
-  `PLATFORM_ADMIN_EMAILS` allowlist (fail closed when unset/empty) and every
-  bootstrap is audited.
+  `PLATFORM_ADMIN_EMAILS` allowlist of **verified** emails (`emailVerified ===
+  true` threaded from the Better Auth `onCreate` trigger; fail closed when
+  unset/empty or unverified) and every bootstrap is audited. The derived
+  `userProfile.platformAdmin` flag + `by_platformAdmin` index back the bounded
+  effective-admin count; legacy rows are healed on touch, with a paginated
+  re-runnable internal backfill mutation.
 - **Bounded reads & explicit DTOs.** Every production `db.query` chain is
   indexed and bounded via `.take(limit + 1)` + `assertBoundedRows` (or cursor
   pagination); production has no unindexed scans and no unbounded `.collect()`
-  calls (`docs/contexts.md`). Read models and endpoints return strict allowlist
+  calls (`docs/contexts.md`). The semantic AST guard additionally checks
+  table-qualified dead indexes (3 removed, 4 pinned exemptions with documented
+  non-production consumers), proves `.take()` bounds via query-builder
+  dataflow (variable-bound collects/huge takes are never exemptible; unproved
+  takes are pinned by file/function/table/argument), and keeps production
+  storage access inside `convex/filesGateway/service/**` (other contexts route
+  through `getEligibleStorageUrl`). Read models and endpoints return strict allowlist
   DTOs only (no raw documents, outbox payload/snapshot, storage IDs, moderation
   metadata to non-staff, or cross-org fields).
 - **Configuration & providers.** Read environment values through the typed
@@ -158,9 +179,18 @@ Every phase, without exception:
    `bunx convex dev --once` — all green, output quoted in the phase summary.
    Per-subsystem regression coverage is mapped in `docs/testing.md`; measure
    with `bun run test:coverage` (keep that matrix in sync when adding
-   suites/endpoints). Architecture guardrails live in
+   suites/endpoints; coverage needs `--testTimeout=180000` — the
+   endpoint-inventory TS-checker test is slow under instrumentation and
+   carries an explicit 180s timeout). Architecture guardrails live in
    `test/contextBoundaries.test.ts`; update `docs/contexts.md` and its
-   ownership map when adding tables/services/endpoints.
+   ownership map when adding tables/services/endpoints. Test env is
+   fail-closed via Vitest `setupFiles` (`test/setupTestEnv.ts`) plus
+   `test/helper.ts` sanitization, and `test/envInventory.test.ts` pins
+   `convex/lib/config.ts` env readers against `.env.example` (update both
+   together). Scale/interleaving/liveness regressions belong in named
+   adversarial suites (booking/payment/events/catalog/files/moderation/
+   notify/webhook/provider/read-model caps and journeys); label them sampled
+   testing, never proofs, and keep stateful models sampled/fixed-seed.
 9. **Mobile viewport verification for every frontend/UI change:** in
    addition to desktop checks, verify each touched page/state at a mobile
    viewport (~390×844) — screenshot every touched page (and key states:
@@ -211,6 +241,9 @@ Per phase:
    `verify:kernel`, `verify:z3`, LemmaScript (installs Dafny 4.11.0),
    `verify:quint`, `verify:conformance`, `verify:conformance:selftest`,
    `test:once`, and `build` on every push/PR — a red workflow blocks merges.
+   `verify.yml` is also the reusable release gate (`workflow_call`, no
+   inputs/secrets): `deploy.yml`/`preview.yml` invoke it before deploying,
+   and Bun is pinned to **1.3.14** in verify/deploy/preview.
 6. **Conformance (proofs must be implemented in code).** `bun run
    verify:conformance` (`@fablab/verify-conformance`, a standalone internal
    package from `Depyter/fablab-verify-conformance` installed from the

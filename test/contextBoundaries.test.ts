@@ -9,8 +9,14 @@
 // - dev-only admin/dummyData.ts is the sole documented table-access exception
 // - every production query chain uses withIndex/withSearchIndex and bounded
 //   `.take(...)` reads (zero unindexed or unbounded-collect exceptions)
-// - every index reference exists on the queried table and every schema index
-//   name is referenced by production source (no dead indexes)
+// - query-builder dataflow is tracked through variables: variable-bound
+//   `.collect()`, for-await/await iteration over a builder, huge literal
+//   `.take(...)` bounds and unproved `.take(...)` bounds are rejected
+// - every index reference exists on the queried table and every schema
+//   `(table, index)` pair is used on that specific table by production
+//   source (no table-qualified dead indexes; pinned retentions below)
+// - `ctx.storage.*` (including aliased/destructured storage) only inside
+//   `convex/filesGateway/service/**`
 // - moderation visibility stays on the single strict fail-closed gate
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -22,20 +28,31 @@ import {
   ADVERSARIAL_FIXTURES,
   analyzeSource,
   collectChainKey,
+  collectTableIndexUses,
   type DbBoundaryRules,
+  extractTopLevelNumericConstants,
   findDeadSchemaIndexes,
+  findDeadSchemaTableIndexes,
   findDynamicDbAccessViolations,
   findDynamicIndexViolations,
+  findHugeTakeViolations,
+  findQueryIterationViolations,
+  findStorageBoundaryViolations,
   findTableIndexMismatchViolations,
   findTableOwnershipViolations,
   findUnauthorizedDbUsageViolations,
+  findUnboundedCollectTerminalViolations,
   findUnboundedCollectViolations,
   findUnindexedQueryViolations,
   findUnknownSchemaIndexViolations,
+  findUnprovedTakeViolations,
   isUnboundedCollectChain,
   type SourceAnalysis,
+  schemaTableIndexKeys,
   type TableAccess,
   type TableOwnershipRules,
+  tableIndexKey,
+  takeTerminalKey,
   unindexedChainKey,
 } from "./contextBoundaryGuardFixtures";
 
@@ -60,7 +77,7 @@ const CONTEXT_TABLES = {
     "priceBooks",
     "priceItems",
   ],
-  filesGateway: ["fileRecords", "fileClaims"],
+  filesGateway: ["fileRecords", "fileClaims", "uploadIntents"],
   bookings: [
     "bookings",
     "bookingLines",
@@ -210,9 +227,24 @@ function codeOnlySource(file: string): string {
   return source;
 }
 
+const EXTERNAL_NUMERIC_CONSTANTS = new Map<string, number>();
+for (const file of NON_GENERATED_FILES) {
+  for (const [name, value] of extractTopLevelNumericConstants(
+    rawSource(file),
+    file,
+  )) {
+    EXTERNAL_NUMERIC_CONSTANTS.set(`${file}#${name}`, value);
+  }
+}
+
 const ANALYSES = new Map<string, SourceAnalysis>();
 for (const file of NON_GENERATED_FILES) {
-  ANALYSES.set(file, analyzeSource(rawSource(file), file));
+  ANALYSES.set(
+    file,
+    analyzeSource(rawSource(file), file, {
+      externalNumericConstants: EXTERNAL_NUMERIC_CONSTANTS,
+    }),
+  );
 }
 
 function analysisFor(file: string): SourceAnalysis {
@@ -365,6 +397,56 @@ const QUERY_CHAINS = PRODUCTION_ANALYSES.flatMap(
 const PRODUCTION_INDEX_REFERENCES = PRODUCTION_ANALYSES.flatMap(
   (analysis) => analysis.indexReferences,
 );
+const PRODUCTION_QUERY_TERMINALS = PRODUCTION_ANALYSES.flatMap(
+  (analysis) => analysis.queryTerminals,
+);
+const PRODUCTION_STORAGE_USAGES = PRODUCTION_ANALYSES.flatMap(
+  (analysis) => analysis.storageUsages,
+);
+const PRODUCTION_TABLE_INDEX_USES = collectTableIndexUses(PRODUCTION_ANALYSES);
+
+// Table-qualified dead indexes retained on purpose. Each entry has zero
+// production-service uses on its own table (the table-qualified guard
+// below fails if that changes, so this list cannot silently go stale);
+// they are kept only for the documented non-production consumers:
+// - auditEvents.by_org: dev-only dummyData wipe (convex/admin/dummyData.ts)
+//   plus test audit-assertion helpers. Production audit writes go through
+//   lib/audit.ts inserts; no production service queries auditEvents.
+// - eventSeries.by_org_status: dev-only dummyData wipe only.
+// - stockMovements.by_org: dev-only dummyData wipe only (production stock
+//   reads use stockMovements.by_material).
+// - domainEvents.by_aggregate: test helpers only (production outbox reads
+//   use by_aggregate_sequence / by_aggregate_lane_* indexes). Remove when
+//   those test helpers migrate to a sequence-ordered index.
+// The audit-named indexes with no table-qualified use anywhere
+// (production, tests, or dev-only code) were removed from convex/schema.ts:
+// catalogResources.by_org_category, bookings.by_participant,
+// bookingMaterials.by_material.
+const DEAD_TABLE_INDEX_EXEMPTIONS = new Map<string, string>([
+  [
+    "auditEvents.by_org",
+    "dev-only dummyData wipe + test audit helpers; no production-service query",
+  ],
+  [
+    "eventSeries.by_org_status",
+    "dev-only dummyData wipe only; no production-service or test query",
+  ],
+  [
+    "stockMovements.by_org",
+    "dev-only dummyData wipe only; production reads use by_material",
+  ],
+  [
+    "domainEvents.by_aggregate",
+    "test helpers only; production outbox uses by_aggregate_sequence/lane indexes",
+  ],
+]);
+const DEAD_TABLE_INDEX_EXEMPTION_PAIRS = new Set(
+  DEAD_TABLE_INDEX_EXEMPTIONS.keys(),
+);
+
+function isFilesGatewayServiceFile(file: string): boolean {
+  return file.startsWith("convex/filesGateway/service/");
+}
 
 describe("context boundaries: table ownership", () => {
   test("ownership map covers every schema table exactly once", () => {
@@ -557,10 +639,71 @@ describe("context boundaries: query discipline and schema indexes", () => {
     expect(chainIndexReferenceCount).toBe(PRODUCTION_INDEX_REFERENCES.length);
   });
 
-  test("every schema index name is referenced by production convex source (no dead indexes)", () => {
+  test("every schema (table,index) pair is used on its own table by production source (no table-qualified dead indexes)", () => {
+    expect(
+      findDeadSchemaTableIndexes(
+        SCHEMA_TABLE_INDEXES,
+        PRODUCTION_TABLE_INDEX_USES,
+        DEAD_TABLE_INDEX_EXEMPTION_PAIRS,
+      ),
+    ).toEqual([]);
+    // The legacy name-only check additionally stays green; it is strictly
+    // weaker (same name on another table masks a dead pair), so it is kept
+    // only as a superset sanity check, never as the dead-index oracle.
     expect(
       findDeadSchemaIndexes(PRODUCTION_INDEX_REFERENCES, SCHEMA_INDEX_NAMES),
     ).toEqual([]);
+  });
+
+  test("dead table-index exemptions stay pinned, present, and production-unused", () => {
+    expect([...DEAD_TABLE_INDEX_EXEMPTIONS.keys()].sort()).toEqual([
+      "auditEvents.by_org",
+      "domainEvents.by_aggregate",
+      "eventSeries.by_org_status",
+      "stockMovements.by_org",
+    ]);
+    const schemaPairs = schemaTableIndexKeys(SCHEMA_TABLE_INDEXES);
+    for (const [pair, rationale] of DEAD_TABLE_INDEX_EXEMPTIONS) {
+      expect(rationale.length, pair).toBeGreaterThan(0);
+      expect(schemaPairs.has(pair), pair).toBe(true);
+      expect(PRODUCTION_TABLE_INDEX_USES.has(pair), pair).toBe(false);
+    }
+    // Dev-only wipe evidence for the three dummyData-retained indexes:
+    // they are used table-qualified by convex/admin/dummyData.ts, which is
+    // excluded from PRODUCTION_FILES above.
+    const dummyUses = collectTableIndexUses([
+      analysisFor("convex/admin/dummyData.ts"),
+    ]);
+    for (const pair of [
+      "auditEvents.by_org",
+      "eventSeries.by_org_status",
+      "stockMovements.by_org",
+    ]) {
+      expect(dummyUses.has(pair), pair).toBe(true);
+    }
+    expect(dummyUses.has("domainEvents.by_aggregate")).toBe(false);
+  });
+
+  test("audit-named indexes with no use anywhere were removed from the schema", () => {
+    const schemaPairs = schemaTableIndexKeys(SCHEMA_TABLE_INDEXES);
+    for (const pair of [
+      "catalogResources.by_org_category",
+      "bookings.by_participant",
+      "bookingMaterials.by_material",
+    ]) {
+      expect(schemaPairs.has(pair), pair).toBe(false);
+    }
+    // Same-name indexes on other tables that production actually uses
+    // must survive the removals.
+    expect(
+      schemaPairs.has(tableIndexKey("catalogMaterials", "by_org_category")),
+    ).toBe(true);
+    expect(
+      schemaPairs.has(tableIndexKey("registrations", "by_participant")),
+    ).toBe(true);
+    expect(
+      schemaPairs.has(tableIndexKey("stockMovements", "by_material")),
+    ).toBe(true);
   });
 
   test("moderation visibility uses only the strict fail-closed gate in production", () => {
@@ -637,6 +780,174 @@ describe("context boundaries: collect discipline", () => {
     expect(takeBeforeCollect.queryChains).toHaveLength(1);
     expect(
       findUnboundedCollectViolations(takeBeforeCollect.queryChains, new Set()),
+    ).toEqual([]);
+  });
+});
+
+describe("context boundaries: query-builder dataflow", () => {
+  test("production has no variable-bound or inline unbounded .collect() terminals", () => {
+    expect(
+      findUnboundedCollectTerminalViolations(PRODUCTION_QUERY_TERMINALS),
+    ).toEqual([]);
+    const collectTerminals = PRODUCTION_QUERY_TERMINALS.filter(
+      (terminal) => terminal.kind === "collect",
+    );
+    expect(collectTerminals).toEqual([]);
+  });
+
+  test("production never iterates or bare-awaits a query builder", () => {
+    expect(findQueryIterationViolations(PRODUCTION_QUERY_TERMINALS)).toEqual(
+      [],
+    );
+  });
+
+  test("production has no huge literal/constant .take() bounds", () => {
+    expect(findHugeTakeViolations(PRODUCTION_QUERY_TERMINALS)).toEqual([]);
+  });
+
+  test("production query terminals actually flow through the dataflow tracker", () => {
+    // Guard against a silently-dead tracker: the variable-bound take in
+    // events occurrences and inline takes across services must be seen.
+    const viaVariable = PRODUCTION_QUERY_TERMINALS.filter(
+      (terminal) => terminal.viaVariable !== undefined,
+    );
+    expect(viaVariable.length).toBeGreaterThan(0);
+    expect(
+      viaVariable.some(
+        (terminal) =>
+          terminal.file === "convex/events/service/occurrences.ts" &&
+          terminal.table === "occurrences" &&
+          terminal.kind === "take",
+      ),
+    ).toBe(true);
+    expect(
+      PRODUCTION_QUERY_TERMINALS.some(
+        (terminal) =>
+          terminal.kind === "take" &&
+          terminal.bound?.category === "literal" &&
+          terminal.bound.value !== undefined &&
+          terminal.bound.value <= 10000,
+      ),
+    ).toBe(true);
+  });
+
+  test("every production .take() bound is proved or pinned as an exemption", () => {
+    const unprovedKeys = new Set(
+      PRODUCTION_QUERY_TERMINALS.filter(
+        (terminal) =>
+          terminal.kind === "take" &&
+          terminal.bound?.category === "unproved" &&
+          !terminal.wrappedInAssertBoundedRows,
+      ).map(takeTerminalKey),
+    );
+    expect([...unprovedKeys].sort()).toEqual(
+      [...UNPROVED_TAKE_EXEMPTIONS].sort(),
+    );
+    expect(
+      findUnprovedTakeViolations(PRODUCTION_QUERY_TERMINALS).every(
+        (violation) =>
+          [...unprovedKeys].some((key) =>
+            violation.startsWith(`${key.split("#")[0]}:`),
+          ),
+      ),
+    ).toBe(true);
+    // Not exempt: listOpenPaymentIntentsForOrg routes through
+    // resolvePaymentScanLimit. The resolver classification is name-based,
+    // so pin the actual cap stale-proof: it must stay <= 10000.
+    const paymentCap = EXTERNAL_NUMERIC_CONSTANTS.get(
+      "convex/bookings/service/paymentMath.ts#MAX_PAYMENT_SCAN_LIMIT",
+    );
+    expect(paymentCap).toBeDefined();
+    expect(paymentCap).toBeLessThanOrEqual(10000);
+    const openIntentTake = PRODUCTION_QUERY_TERMINALS.find(
+      (terminal) =>
+        terminal.file === "convex/bookings/service/paymentIntents.ts" &&
+        terminal.enclosingFunction === "listOpenPaymentIntentsForOrg" &&
+        terminal.kind === "take",
+    );
+    expect(openIntentTake?.bound?.category).toBe("resolver-validated");
+    expect(openIntentTake?.argumentText).toBe("limit");
+  });
+});
+
+// `.take(...)` sites whose bound cannot be proved inside the callee's own
+// scope because validation happens in every caller (pinned by
+// file#enclosingFunction#table#argumentText; the test above fails on any
+// new unproved site or stale entry). Huge literal/constant bounds and
+// variable-bound collects are never exemptible here. All other production
+// takes are proved by literal/constant/Math.min/resolver bounds, inline
+// `X > CAP` throw-guards, `assertLimit(...)` statements, or direct
+// `assertBoundedRows(...)` wrapping.
+const UNPROVED_TAKE_EXEMPTIONS: ReadonlySet<string> = new Set([
+  // Sole caller dispatchDueReminders validates limit in [1, 200] first.
+  "convex/notify/service/reminders.ts#loadDueReminders#reminders#limit",
+  // `remaining` starts at the `limit` parameter; both callers pass the
+  // CANCEL_DELIVERIES_BATCH_SIZE constant.
+  "convex/webhooks/service/endpoints.ts#deletePendingEndpointDeliveriesBatch#webhookDeliveries#remaining",
+  // Internal helper; all callers pass resolveFailureScanLimit(...) output.
+  "convex/webhooks/service/endpoints.ts#scanRecentWebhookDeliveriesForOrg#webhookDeliveries#scanLimit + 1",
+]);
+
+describe("context boundaries: storage gateway", () => {
+  test("production storage access stays inside convex/filesGateway/service/**", () => {
+    expect(
+      findStorageBoundaryViolations(
+        PRODUCTION_STORAGE_USAGES,
+        isFilesGatewayServiceFile,
+      ),
+    ).toEqual([]);
+    // The tracker must actually see the gateway-internal usages it allows.
+    expect(
+      PRODUCTION_STORAGE_USAGES.some((usage) =>
+        isFilesGatewayServiceFile(usage.file),
+      ),
+    ).toBe(true);
+    // Dev-only dummyData is the sole documented outside-gateway storage
+    // user, and it is excluded from PRODUCTION_FILES.
+    expect(PRODUCTION_FILES).not.toContain("convex/admin/dummyData.ts");
+    expect(
+      analysisFor("convex/admin/dummyData.ts").storageUsages.length,
+    ).toBeGreaterThan(0);
+  });
+
+  test("storage guard flags direct, aliased, destructured, and bracket access outside the gateway", () => {
+    const flagged = [
+      ADVERSARIAL_FIXTURES.directStorageInHandler,
+      ADVERSARIAL_FIXTURES.aliasedStorageInHandler,
+      ADVERSARIAL_FIXTURES.destructuredStorageInHandler,
+      ADVERSARIAL_FIXTURES.bracketStorageInHandler,
+    ];
+    for (const source of flagged) {
+      const analysis = analyzeSource(source, ADVERSARIAL_FIXTURES.handlerFile);
+      expect(analysis.storageUsages.length).toBeGreaterThan(0);
+      expect(
+        findStorageBoundaryViolations(
+          analysis.storageUsages,
+          isFilesGatewayServiceFile,
+        ).length,
+      ).toBeGreaterThan(0);
+    }
+
+    const nonGatewayService = analyzeSource(
+      ADVERSARIAL_FIXTURES.storageInNonGatewayService,
+      ADVERSARIAL_FIXTURES.serviceFile,
+    );
+    expect(
+      findStorageBoundaryViolations(
+        nonGatewayService.storageUsages,
+        isFilesGatewayServiceFile,
+      ).length,
+    ).toBeGreaterThan(0);
+
+    const insideGateway = analyzeSource(
+      ADVERSARIAL_FIXTURES.directStorageInHandler,
+      ADVERSARIAL_FIXTURES.filesGatewayServiceFile,
+    );
+    expect(
+      findStorageBoundaryViolations(
+        insideGateway.storageUsages,
+        isFilesGatewayServiceFile,
+      ),
     ).toEqual([]);
   });
 });
@@ -798,5 +1109,206 @@ describe("context boundaries: adversarial AST self-checks", () => {
     expect(
       findUnindexedQueryViolations(dynamicIndex.queryChains, new Set()).length,
     ).toBeGreaterThan(0);
+  });
+
+  test("variable-bound .collect() terminals are detected inline and after reassignment", () => {
+    for (const source of [
+      ADVERSARIAL_FIXTURES.variableBoundCollect,
+      ADVERSARIAL_FIXTURES.variableBoundReassignedCollect,
+    ]) {
+      const analysis = analyzeSource(source, ADVERSARIAL_FIXTURES.serviceFile);
+      const collects = analysis.queryTerminals.filter(
+        (terminal) => terminal.kind === "collect",
+      );
+      expect(collects).toHaveLength(1);
+      expect(collects[0]?.viaVariable).toBe("query");
+      expect(collects[0]?.table).toBe("bookings");
+      expect(collects[0]?.indexNames).toEqual(["by_booking"]);
+      expect(
+        findUnboundedCollectTerminalViolations(analysis.queryTerminals),
+      ).toHaveLength(1);
+      expect(collectTableIndexUses([analysis]).has("bookings.by_booking")).toBe(
+        true,
+      );
+    }
+  });
+
+  test("variable-bound .take() with resolver/constant/Math.min bounds is proved", () => {
+    const variableBound = analyzeSource(
+      ADVERSARIAL_FIXTURES.variableBoundTake,
+      ADVERSARIAL_FIXTURES.serviceFile,
+    );
+    const take = variableBound.queryTerminals.find(
+      (terminal) => terminal.kind === "take",
+    );
+    expect(take?.viaVariable).toBe("query");
+    expect(take?.bound?.category).toBe("derived");
+    expect(findHugeTakeViolations(variableBound.queryTerminals)).toEqual([]);
+    expect(findUnprovedTakeViolations(variableBound.queryTerminals)).toEqual(
+      [],
+    );
+
+    const mathMin = analyzeSource(
+      ADVERSARIAL_FIXTURES.mathMinTake,
+      ADVERSARIAL_FIXTURES.serviceFile,
+    );
+    expect(
+      mathMin.queryTerminals.find((t) => t.kind === "take")?.bound?.category,
+    ).toBe("math-min");
+    expect(findUnprovedTakeViolations(mathMin.queryTerminals)).toEqual([]);
+
+    const constant = analyzeSource(
+      ADVERSARIAL_FIXTURES.constantTake,
+      ADVERSARIAL_FIXTURES.serviceFile,
+    );
+    expect(
+      constant.queryTerminals.find((t) => t.kind === "take")?.bound?.category,
+    ).toBe("derived");
+    expect(findUnprovedTakeViolations(constant.queryTerminals)).toEqual([]);
+  });
+
+  test("huge literal and huge constant takes are hard-flagged, even variable-bound", () => {
+    const hugeLiteral = analyzeSource(
+      ADVERSARIAL_FIXTURES.hugeLiteralTake,
+      ADVERSARIAL_FIXTURES.serviceFile,
+    );
+    expect(findHugeTakeViolations(hugeLiteral.queryTerminals)).toHaveLength(1);
+
+    const hugeConstant = analyzeSource(
+      ADVERSARIAL_FIXTURES.hugeConstantTake,
+      ADVERSARIAL_FIXTURES.serviceFile,
+    );
+    expect(findHugeTakeViolations(hugeConstant.queryTerminals)).toHaveLength(1);
+
+    const hugeVariable = analyzeSource(
+      ADVERSARIAL_FIXTURES.variableBoundHugeTake,
+      ADVERSARIAL_FIXTURES.serviceFile,
+    );
+    const take = hugeVariable.queryTerminals.find((t) => t.kind === "take");
+    expect(take?.viaVariable).toBe("query");
+    expect(findHugeTakeViolations(hugeVariable.queryTerminals)).toHaveLength(1);
+  });
+
+  test("for-await over inline and variable query builders, and bare await, are flagged", () => {
+    for (const source of [
+      ADVERSARIAL_FIXTURES.forAwaitOverQuery,
+      ADVERSARIAL_FIXTURES.forAwaitOverVariableQuery,
+      ADVERSARIAL_FIXTURES.awaitedBuilder,
+    ]) {
+      const analysis = analyzeSource(source, ADVERSARIAL_FIXTURES.serviceFile);
+      expect(
+        findQueryIterationViolations(analysis.queryTerminals).length,
+      ).toBeGreaterThan(0);
+    }
+    const variableIterate = analyzeSource(
+      ADVERSARIAL_FIXTURES.forAwaitOverVariableQuery,
+      ADVERSARIAL_FIXTURES.serviceFile,
+    );
+    expect(
+      variableIterate.queryTerminals.find((t) => t.kind === "iterate")
+        ?.viaVariable,
+    ).toBe("query");
+  });
+
+  test("inline throw-guards and assertLimit statements prove take bounds; reassignment invalidates", () => {
+    const provedFixtures = [
+      [ADVERSARIAL_FIXTURES.validatedTake, "derived"],
+      [ADVERSARIAL_FIXTURES.validatedMemberTake, "derived"],
+      [ADVERSARIAL_FIXTURES.assertLimitTake, "validated"],
+    ] as const;
+    for (const [source, category] of provedFixtures) {
+      const analysis = analyzeSource(source, ADVERSARIAL_FIXTURES.serviceFile);
+      const take = analysis.queryTerminals.find((t) => t.kind === "take");
+      expect(take?.bound?.category).toBe(category);
+      expect(findUnprovedTakeViolations(analysis.queryTerminals)).toEqual([]);
+    }
+
+    const invalidated = analyzeSource(
+      ADVERSARIAL_FIXTURES.invalidatedValidationTake,
+      ADVERSARIAL_FIXTURES.serviceFile,
+    );
+    expect(
+      invalidated.queryTerminals.find((t) => t.kind === "take")?.bound
+        ?.category,
+    ).toBe("unproved");
+    expect(findUnprovedTakeViolations(invalidated.queryTerminals)).toHaveLength(
+      1,
+    );
+  });
+
+  test("private same-file helper batch takes are proved only when every caller passes a small constant", () => {
+    const proved = analyzeSource(
+      ADVERSARIAL_FIXTURES.privateHelperBatchTake,
+      ADVERSARIAL_FIXTURES.serviceFile,
+    );
+    const provedTake = proved.queryTerminals.find(
+      (t) => t.kind === "take" && t.enclosingFunction === "batch",
+    );
+    expect(provedTake?.bound?.category).toBe("constant");
+    expect(provedTake?.bound?.value).toBe(100);
+    expect(findUnprovedTakeViolations(proved.queryTerminals)).toEqual([]);
+
+    for (const source of [
+      ADVERSARIAL_FIXTURES.exportedHelperBatchTake,
+      ADVERSARIAL_FIXTURES.privateHelperUnprovedCallerTake,
+      ADVERSARIAL_FIXTURES.privateHelperEscapedTake,
+    ]) {
+      const analysis = analyzeSource(source, ADVERSARIAL_FIXTURES.serviceFile);
+      const take = analysis.queryTerminals.find(
+        (t) => t.kind === "take" && t.enclosingFunction === "batch",
+      );
+      expect(take?.bound?.category).toBe("unproved");
+      expect(findUnprovedTakeViolations(analysis.queryTerminals)).toHaveLength(
+        1,
+      );
+    }
+  });
+
+  test("unproved take bounds are flagged unless wrapped in assertBoundedRows", () => {
+    const unproved = analyzeSource(
+      ADVERSARIAL_FIXTURES.unprovedTake,
+      ADVERSARIAL_FIXTURES.serviceFile,
+    );
+    expect(findUnprovedTakeViolations(unproved.queryTerminals)).toHaveLength(1);
+
+    const wrapped = analyzeSource(
+      ADVERSARIAL_FIXTURES.unprovedTakeWrappedInAssertBoundedRows,
+      ADVERSARIAL_FIXTURES.serviceFile,
+    );
+    const take = wrapped.queryTerminals.find((t) => t.kind === "take");
+    expect(take?.bound?.category).toBe("unproved");
+    expect(take?.wrappedInAssertBoundedRows).toBe(true);
+    expect(findUnprovedTakeViolations(wrapped.queryTerminals)).toEqual([]);
+    expect(
+      findUnprovedTakeViolations(wrapped.queryTerminals, {
+        allowAssertBoundedRowsWrapper: false,
+      }),
+    ).toHaveLength(1);
+  });
+
+  test("name-only dead-index check masks a table-qualified dead index (pinned failure mode)", () => {
+    const analysis = analyzeSource(
+      ADVERSARIAL_FIXTURES.tableQualifiedDeadIndexMasking,
+      ADVERSARIAL_FIXTURES.serviceFile,
+    );
+    const nameOnlyDead = findDeadSchemaIndexes(
+      analysis.indexReferences,
+      new Set(["by_org", "by_org_status", "auditEvents_only"]),
+    );
+    // by_org is used (on domainEvents), so the name-only check cannot see
+    // that auditEvents.by_org is dead on its own table.
+    expect(nameOnlyDead).toEqual(["auditEvents_only"]);
+    const used = collectTableIndexUses([analysis]);
+    expect(used.has("domainEvents.by_org")).toBe(true);
+    expect(used.has("auditEvents.by_org")).toBe(false);
+    const schemaPairs = new Map([
+      ["domainEvents", new Set(["by_org", "by_aggregate"])],
+      ["auditEvents", new Set(["by_org"])],
+      ["bookings", new Set(["by_org_status"])],
+    ]);
+    expect(findDeadSchemaTableIndexes(schemaPairs, used)).toEqual([
+      "auditEvents.by_org",
+      "domainEvents.by_aggregate",
+    ]);
   });
 });

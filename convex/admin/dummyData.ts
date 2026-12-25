@@ -362,24 +362,62 @@ async function wipeOrganizationData(
       .withIndex("by_org", (q) => q.eq("organizationId", org))
       .collect(),
   );
+  // moderationTasks has no by_org_status index, so page per status with a
+  // creation-time keyset cursor over by_status (bounded batches, no
+  // collect) and filter by org inside each page. Paging past other-org
+  // rows keeps >500 foreign tasks of one status from starving this org's
+  // tasks behind a fixed take() cap. Every schema status is included
+  // (notably "skipped", which terminal-task retention also sweeps).
+  const MODERATION_TASK_PAGE_SIZE = 500;
   for (const status of [
     "pending",
     "clean",
     "flagged",
     "failed",
+    "skipped",
     "superseded",
   ] as const) {
-    const tasks = await ctx.db
-      .query("moderationTasks")
-      .withIndex("by_status", (q) => q.eq("status", status))
-      .take(500);
-    counts.moderationTasks =
-      (counts.moderationTasks ?? 0) +
-      (await deleteDocs(
-        ctx,
-        "moderationTasks",
-        tasks.filter((task) => task.organizationId === org),
-      ));
+    let cursor: { creationTime: number; id: string } | null = null;
+    for (;;) {
+      const raw = await ctx.db
+        .query("moderationTasks")
+        .withIndex("by_status", (q) => {
+          const base = q.eq("status", status);
+          return cursor !== null
+            ? base.gte("_creationTime", cursor.creationTime)
+            : base;
+        })
+        .order("asc")
+        // Keyset cursor tie-break skips same-key rows after the cursor;
+        // the index range already seeks to the cursor key.
+        // eslint-disable-next-line @convex-dev/no-filter-in-query
+        .filter((q) => {
+          if (cursor === null) return true;
+          return q.or(
+            q.gt(q.field("_creationTime"), cursor.creationTime),
+            q.and(
+              q.eq(q.field("_creationTime"), cursor.creationTime),
+              q.gt(q.field("_id"), cursor.id as Id<"moderationTasks">),
+            ),
+          );
+        })
+        .take(MODERATION_TASK_PAGE_SIZE + 1);
+      const pageRows =
+        raw.length > MODERATION_TASK_PAGE_SIZE
+          ? raw.slice(0, MODERATION_TASK_PAGE_SIZE)
+          : raw;
+      counts.moderationTasks =
+        (counts.moderationTasks ?? 0) +
+        (await deleteDocs(
+          ctx,
+          "moderationTasks",
+          pageRows.filter((task) => task.organizationId === org),
+        ));
+      if (raw.length <= MODERATION_TASK_PAGE_SIZE) break;
+      const last = pageRows[pageRows.length - 1];
+      if (last === undefined) break;
+      cursor = { creationTime: last._creationTime, id: last._id };
+    }
   }
   counts.auditEvents = await deleteDocs(
     ctx,
@@ -392,11 +430,47 @@ async function wipeOrganizationData(
     ).filter((row) => row.organizationId === org),
   );
 
-  // Files (rows + blobs).
+  // Files (rows + blobs). Claim rows for removed files go first, gathered
+  // two ways and deduped: every claim on a removed file (by_file, any org
+  // tag) and org-tagged claims whose file is removed, already missing, or
+  // belongs to this same org. A claim tagged with this org but attached to
+  // another org's surviving file is left untouched with that file.
   const files = await ctx.db
     .query("fileRecords")
     .withIndex("by_org", (q) => q.eq("organizationId", org))
     .collect();
+  const removedFileIds = new Set<Id<"fileRecords">>(
+    files.map((file) => file._id),
+  );
+  const fileClaimsToDelete = new Map<Id<"fileClaims">, Doc<"fileClaims">>();
+  for (const file of files) {
+    const claims = await ctx.db
+      .query("fileClaims")
+      .withIndex("by_file", (q) => q.eq("fileId", file._id))
+      .collect();
+    for (const claim of claims) fileClaimsToDelete.set(claim._id, claim);
+  }
+  const orgClaims = await ctx.db
+    .query("fileClaims")
+    .withIndex("by_org", (q) => q.eq("organizationId", org))
+    .collect();
+  for (const claim of orgClaims) {
+    if (fileClaimsToDelete.has(claim._id)) continue;
+    if (removedFileIds.has(claim.fileId)) {
+      fileClaimsToDelete.set(claim._id, claim);
+      continue;
+    }
+    const claimFile = await ctx.db.get("fileRecords", claim.fileId);
+    // Orphaned org-tagged claims (file already gone) and this org's own
+    // files are wiped. Untagged surviving files keep their claims (this
+    // wipe only removes org-tagged fileRecords), as do other orgs' files.
+    if (claimFile === null || claimFile.organizationId === org) {
+      fileClaimsToDelete.set(claim._id, claim);
+    }
+  }
+  counts.fileClaims = await deleteDocs(ctx, "fileClaims", [
+    ...fileClaimsToDelete.values(),
+  ]);
   for (const file of files) {
     try {
       await ctx.storage.delete(file.storageId);

@@ -123,6 +123,30 @@ describe("schema userProfile platformAdmin denormalization", () => {
   });
 });
 
+describe("createAuthOptions email verification delivery", () => {
+  test("registers no emailVerification send callback (verified bootstrap cannot be reached via signup HTTP)", async () => {
+    await withEnvValues(
+      {
+        BETTER_AUTH_SECRET: "test-secret-value-0123456789",
+        CURRENT_SITE_URL: "https://auth-review.example.test",
+        VITE_ENV: "preview",
+      },
+      () => {
+        const options = createAuthOptions({} as never) as {
+          emailVerification?: unknown;
+          emailAndPassword?: { requireEmailVerification?: boolean };
+        };
+        // This is why test/identityEntrypointJourney.test.ts exercises the
+        // verified branch through the onCreate trigger handler instead of a
+        // pure HTTP verify-email journey: Better Auth only mints a
+        // verification token inside a configured send callback.
+        expect(options.emailVerification).toBeUndefined();
+        expect(options.emailAndPassword?.requireEmailVerification).toBe(false);
+      },
+    );
+  });
+});
+
 describe("createAuthOptions BETTER_AUTH_SECRET enforcement", () => {
   test("throws a clear error when BETTER_AUTH_SECRET is missing or empty and restores env", async () => {
     const before = process.env.BETTER_AUTH_SECRET;

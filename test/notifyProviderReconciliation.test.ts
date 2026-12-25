@@ -233,14 +233,17 @@ describe("notify provider-status reconciliation sweep", () => {
         { resend: adapter },
       ),
     );
+    // Delivery-centric paging: page two scans the third delivery plus the
+    // inApp delivery for the first notification (2 distinct notifications),
+    // and the missing-id/pending deliveries remain for a third page.
     expect(secondPage).toEqual({
-      notificationsScanned: 1,
+      notificationsScanned: 2,
       checked: 1,
       updated: 1,
       errors: 0,
-      truncated: false,
-      hasMore: false,
-      nextCursor: null,
+      truncated: true,
+      hasMore: true,
+      nextCursor: expect.any(String),
     });
     expect(calls).toEqual(["re_msg_1", "re_msg_3"]);
     const thirdRow = await ctx.t.run((c) =>
@@ -250,13 +253,35 @@ describe("notify provider-status reconciliation sweep", () => {
       providerStatus: "delivered",
       providerStatusUpdatedAt: BASE_TIME + 2000,
     });
+
+    const thirdPage = await ctx.t.run((c) =>
+      reconcileProviderNotificationStatuses(
+        c,
+        {
+          now: BASE_TIME + 3000,
+          limit: 2,
+          cursor: secondPage.nextCursor,
+        },
+        { resend: adapter },
+      ),
+    );
+    expect(thirdPage).toEqual({
+      notificationsScanned: 2,
+      checked: 0,
+      updated: 0,
+      errors: 0,
+      truncated: false,
+      hasMore: false,
+      nextCursor: null,
+    });
+    expect(calls).toEqual(["re_msg_1", "re_msg_3"]);
     const pendingRow = await ctx.t.run((c) =>
       c.db.get("notificationDeliveries", pendingDelivery),
     );
     expect(pendingRow?.providerStatus).toBeUndefined();
     expect(
       await ctx.t.run((c) => c.db.query("auditEvents").collect()),
-    ).toHaveLength(1);
+    ).toHaveLength(2);
 
     // Terminal stored status must never regress even if the provider reports
     // a later success status when the single-delivery hook is called directly.

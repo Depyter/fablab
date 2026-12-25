@@ -45,9 +45,14 @@ function resolveFailureRecentLimit(recentLimit: number | undefined): number {
 }
 
 /**
- * Explicit dead-letter predicate for domain events: the persisted
- * `deadLetteredAt` marker, or the legacy fallback for rows dead-lettered before
- * that marker existed (consumed, attempts exhausted, and a recorded error).
+ * Single shared dead-letter predicate for domain events, used by this read
+ * projection and by staff requeue so the two can never drift. A row is dead
+ * only once consumed (`consumedAt !== 0`, which the dead-letter writer always
+ * sets together with the marker): either the persisted `deadLetteredAt`
+ * marker, or the legacy fallback for rows dead-lettered before that marker
+ * existed (attempts exhausted and a recorded error). A malformed marker-only
+ * row (`deadLetteredAt` set but `consumedAt === 0`) is still pending/due,
+ * not dead, in both projections.
  */
 export function isDeadLetteredDomainEvent(
   event: Pick<
@@ -56,10 +61,10 @@ export function isDeadLetteredDomainEvent(
   >,
 ): boolean {
   return (
-    event.deadLetteredAt !== undefined ||
-    (event.consumedAt !== 0 &&
-      event.attempts >= DOMAIN_EVENT_DEAD_LETTER_ATTEMPTS &&
-      Boolean(event.lastError))
+    event.consumedAt !== 0 &&
+    (event.deadLetteredAt !== undefined ||
+      (event.attempts >= DOMAIN_EVENT_DEAD_LETTER_ATTEMPTS &&
+        Boolean(event.lastError)))
   );
 }
 
@@ -91,7 +96,10 @@ export interface DomainEventFailureProjection {
   count: number;
   /** Organization event rows scanned within the bounded window. */
   scanned: number;
-  /** True when the scan reached its cap (`scanned >= scanLimit`). */
+  /**
+   * True only when the look-ahead scan overflowed (`raw > scanLimit`); an
+   * exact-cap scan with no further rows is not capped.
+   */
   countsCapped: boolean;
   /** True when dead letters exist beyond `recent`. */
   recentTruncated: boolean;
@@ -103,9 +111,9 @@ export interface DomainEventFailureProjection {
  * Read an organization's recent domain events newest-first through `by_org`
  * and project dead-lettered rows (explicit marker or legacy fallback) as a
  * privacy-safe failure projection. Scans at most `scanLimit + 1` rows (default
- * 200) so `countsCapped` matches the staff inbox's bounded 200-row scan
- * semantics (`scanned >= scanLimit`), while `recent` returns at most
- * `recentLimit` rows (default 10). Never includes payload or snapshot.
+ * 200); `countsCapped` is true only when that look-ahead row exists, while
+ * `recent` returns at most `recentLimit` rows (default 10). Never includes
+ * payload or snapshot.
  */
 export async function listDomainEventFailureProjectionForOrg(
   ctx: ReadCtx,
@@ -128,7 +136,7 @@ export async function listDomainEventFailureProjectionForOrg(
     lastError: event.lastError ?? null,
     createdAt: event._creationTime,
   }));
-  const countsCapped = scanned >= scanLimit;
+  const countsCapped = raw.length > scanLimit;
   const recentTruncated = items.length > recentLimit;
   return {
     items,

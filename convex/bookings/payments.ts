@@ -172,6 +172,7 @@ export const refundPayment = authzMutation({
     paymentId: v.id("payments"),
     amountCents: v.optional(v.number()),
     reference: v.optional(v.string()),
+    clientRequestId: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -182,6 +183,7 @@ export const refundPayment = authzMutation({
       paymentId: args.paymentId,
       amountCents: args.amountCents,
       reference: args.reference,
+      clientRequestId: args.clientRequestId,
     });
   },
 });

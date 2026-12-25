@@ -765,7 +765,7 @@ describe("files gateway upload tracking", () => {
   test("trackUpload server metadata is authoritative and validates filename/type/size hint bounds", async () => {
     const ctx = await setupUsers();
     const authoritativeStorage = await storeBlob(ctx, "abcdef", "image/png");
-    const tracked = await ctx.tMaker.mutation(
+    const tracked = await ctx.tMaker.action(
       api.filesGateway.files.trackUpload,
       {
         originalName: "photo.png",
@@ -789,7 +789,7 @@ describe("files gateway upload tracking", () => {
     expect(record?.organizationId).toBeUndefined();
 
     const boundaryStorage = await storeBlob(ctx, "a", "image/png");
-    const boundary = await ctx.tMaker.mutation(
+    const boundary = await ctx.tMaker.action(
       api.filesGateway.files.trackUpload,
       {
         originalName: "b".repeat(255),
@@ -860,10 +860,15 @@ describe("files gateway upload tracking", () => {
         expected: /100 MB/,
       },
     ];
-    for (const testCase of badHintCases) {
+    // Rotate actors: trackUpload is an action now, so each attempt consumes
+    // uploadFiles rate-limit quota up front (a throwing mutation used to
+    // roll its consumption back) — one bucket cannot cover every case.
+    const actors = [ctx.tMaker, ctx.tHarley, ctx.tAera];
+    for (const [index, testCase] of badHintCases.entries()) {
       const storageId = await storeBlob(ctx, "abc", "image/png");
+      const actor = actors[index % actors.length] ?? ctx.tMaker;
       await expect(
-        ctx.tMaker.mutation(api.filesGateway.files.trackUpload, {
+        actor.action(api.filesGateway.files.trackUpload, {
           ...testCase.args,
           upload: storageId,
         }),
@@ -875,7 +880,7 @@ describe("files gateway upload tracking", () => {
     const ctx = await setupUsers();
     const nullTypeStorage = await storeBlob(ctx, "abc");
     await expect(
-      ctx.tMaker.mutation(api.filesGateway.files.trackUpload, {
+      ctx.tMaker.action(api.filesGateway.files.trackUpload, {
         originalName: "missing-type.png",
         upload: nullTypeStorage,
         size: 3,
@@ -886,7 +891,7 @@ describe("files gateway upload tracking", () => {
     const deletedStorage = await storeBlob(ctx, "gone", "image/png");
     await ctx.t.run((c) => c.storage.delete(deletedStorage));
     await expect(
-      ctx.tMaker.mutation(api.filesGateway.files.trackUpload, {
+      ctx.tMaker.action(api.filesGateway.files.trackUpload, {
         originalName: "gone.png",
         upload: deletedStorage,
         size: 4,
@@ -896,7 +901,7 @@ describe("files gateway upload tracking", () => {
 
     const maxStorage = await storeBlob(ctx, "x", "image/png");
     await patchStorageSize(ctx, maxStorage, MAX_FILE_SIZE_BYTES);
-    const maxTracked = await ctx.tMaker.mutation(
+    const maxTracked = await ctx.tMaker.action(
       api.filesGateway.files.trackUpload,
       { originalName: "max.png", upload: maxStorage },
     );
@@ -908,7 +913,7 @@ describe("files gateway upload tracking", () => {
     const overStorage = await storeBlob(ctx, "y", "image/png");
     await patchStorageSize(ctx, overStorage, MAX_FILE_SIZE_BYTES + 1);
     await expect(
-      ctx.tMaker.mutation(api.filesGateway.files.trackUpload, {
+      ctx.tMaker.action(api.filesGateway.files.trackUpload, {
         originalName: "over.png",
         upload: overStorage,
       }),
@@ -917,7 +922,7 @@ describe("files gateway upload tracking", () => {
     const invalidSizeStorage = await storeBlob(ctx, "z", "image/png");
     await patchStorageSize(ctx, invalidSizeStorage, 0);
     await expect(
-      ctx.tMaker.mutation(api.filesGateway.files.trackUpload, {
+      ctx.tMaker.action(api.filesGateway.files.trackUpload, {
         originalName: "zero.png",
         upload: invalidSizeStorage,
       }),
@@ -929,7 +934,7 @@ describe("files gateway upload tracking", () => {
       "application/x-msdownload",
     );
     await expect(
-      ctx.tMaker.mutation(api.filesGateway.files.trackUpload, {
+      ctx.tMaker.action(api.filesGateway.files.trackUpload, {
         originalName: "disguised.png",
         upload: disallowedStorage,
         size: 13,
@@ -952,13 +957,13 @@ describe("files gateway upload tracking", () => {
     const harley = ctx.tHarley;
 
     const storageId = await storeBlob(ctx, "abc", "image/png");
-    const first = await harley.mutation(api.filesGateway.files.trackUpload, {
+    const first = await harley.action(api.filesGateway.files.trackUpload, {
       originalName: "dedupe.png",
       upload: storageId,
       size: 3,
       type: "image/png",
     });
-    const retry = await harley.mutation(api.filesGateway.files.trackUpload, {
+    const retry = await harley.action(api.filesGateway.files.trackUpload, {
       originalName: "dedupe-renamed.png",
       upload: storageId,
       size: 3,
@@ -971,7 +976,7 @@ describe("files gateway upload tracking", () => {
     ).toBe(orgA);
 
     await expect(
-      ctx.tMaker.mutation(api.filesGateway.files.trackUpload, {
+      ctx.tMaker.action(api.filesGateway.files.trackUpload, {
         originalName: "other-user.png",
         upload: storageId,
         size: 3,
@@ -980,7 +985,7 @@ describe("files gateway upload tracking", () => {
     ).rejects.toThrow(/already tracked/);
 
     const explicitStorage = await storeBlob(ctx, "def", "image/png");
-    const explicit = await harley.mutation(api.filesGateway.files.trackUpload, {
+    const explicit = await harley.action(api.filesGateway.files.trackUpload, {
       organizationId: orgB,
       originalName: "explicit.png",
       upload: explicitStorage,
@@ -992,7 +997,7 @@ describe("files gateway upload tracking", () => {
         ?.organizationId,
     ).toBe(orgB);
     await expect(
-      harley.mutation(api.filesGateway.files.trackUpload, {
+      harley.action(api.filesGateway.files.trackUpload, {
         organizationId: orgC,
         originalName: "nonmember.png",
         upload: await storeBlob(ctx, "ghi", "image/png"),
@@ -1000,7 +1005,7 @@ describe("files gateway upload tracking", () => {
     ).rejects.toThrow(/Not a member/);
 
     const noOrgStorage = await storeBlob(ctx, "jkl", "image/png");
-    const untagged = await ctx.tAera.mutation(
+    const untagged = await ctx.tAera.action(
       api.filesGateway.files.trackUpload,
       {
         originalName: "untagged.png",
@@ -1022,7 +1027,7 @@ describe("files gateway upload tracking", () => {
       }),
     );
     await expect(
-      harley.mutation(api.filesGateway.files.trackUpload, {
+      harley.action(api.filesGateway.files.trackUpload, {
         originalName: "after-claim.png",
         upload: storageId,
         size: 3,
@@ -1047,7 +1052,7 @@ describe("files gateway upload tracking", () => {
             { flagged: false, categories: { violence: false } },
           ]),
         );
-        const tracked = await ctx.tMaker.mutation(
+        const tracked = await ctx.tMaker.action(
           api.filesGateway.files.trackUpload,
           {
             originalName: "scheduled.png",
@@ -6540,14 +6545,15 @@ describe("admin inbox subsystem coverage", () => {
       organizationId: orgA,
     });
     const events = inbox.deliveryFailures.domainEvents;
-    expect(events.count).toBe(3);
+    // Marker-only row (deadLetteredAt set, consumedAt 0) is malformed/still
+    // pending under the shared predicate, so it is not a dead letter here
+    // (and cannot be requeued either).
+    expect(events.count).toBe(2);
     expect(events.recent.map((row) => row.eventId)).toEqual(
-      expect.arrayContaining([explicitZero, legacyDead, explicitWithError]),
+      expect.arrayContaining([legacyDead, explicitWithError]),
     );
     expect(events.recent.map((row) => row.eventId)).not.toContain(orgBEvent);
-    expect(
-      events.recent.find((row) => row.eventId === explicitZero)?.lastError,
-    ).toBeNull();
+    expect(events.recent.map((row) => row.eventId)).not.toContain(explicitZero);
     expect(
       events.recent.find((row) => row.eventId === legacyDead)?.lastError,
     ).toBe("smtp down");

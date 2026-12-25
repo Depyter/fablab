@@ -97,11 +97,15 @@ export const deleteWebhookEndpoint = authzMutation({
 });
 
 export const deleteWebhookEndpointDeliveriesBatch = internalMutation({
-  args: { endpointId: v.id("webhookEndpoints") },
+  args: {
+    endpointId: v.id("webhookEndpoints"),
+    // Revision cutoff threaded through scheduled cleanup continuations:
+    // only rows enqueued before this revision are deleted.
+    beforeRevision: v.optional(v.number()),
+    currentRevision: v.optional(v.number()),
+  },
   handler: async (ctx, args) => {
-    return await deleteWebhookEndpointDeliveriesBatchService(ctx, {
-      endpointId: args.endpointId,
-    });
+    return await deleteWebhookEndpointDeliveriesBatchService(ctx, args);
   },
 });
 

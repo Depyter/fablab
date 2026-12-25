@@ -6,10 +6,13 @@
 //
 // Cross-domain callers should use the documented exports here instead of
 // reading or writing `fileRecords` directly: getFileRecordById,
-// getFileRecordByStorageId, listFileRecordsByIds, listFileRecordsByStorageId,
+// getFileRecordByStorageId, getEligibleStorageUrl, listFileRecordsByIds,
+// listFileRecordsByStorageId,
 // resolveUploadMetadata, validateUploadMetadata, applyFileModeration,
-// setFileModeration, moderateFileRecord, claimGatewayFiles, and
-// purgeOrphanedFiles. Claim
+// setFileModeration, moderateFileRecord, claimGatewayFiles,
+// purgeOrphanedFiles, and the two-phase upload tracking helpers
+// (beginUploadIntent / resolveUploadIntent / insertTrackedUpload /
+// trackUploadAction). Claim
 // refcount (`fileClaims`) and `resolveFileRef*` work lives in ./claims.ts;
 // storage-id claims route through its claimGatewayFileIds helper.
 import { ConvexError } from "convex/values";
@@ -56,6 +59,7 @@ const TEXT_BACKED_ALLOWED_MIMES = new Set([
   "model/obj",
   "model/gltf+json",
   "model/stl",
+  "application/step",
   "image/vnd.dxf",
   "application/postscript",
 ]);
@@ -132,6 +136,39 @@ export async function getFileRecordByStorageId(
     .first();
 }
 
+type EligibleStorageUrlCtx = {
+  db: DbCtx["db"];
+  storage: { getUrl(storageId: Id<"_storage">): Promise<string | null> };
+};
+
+/** Arguments for `getEligibleStorageUrl`. */
+export interface GetEligibleStorageUrlArgs {
+  storageId: Id<"_storage"> | undefined;
+}
+
+/**
+ * Resolve a storage URL for a raw storage blob, or `null` unless the first
+ * gateway record bound to the blob (same `.first()` semantics as
+ * `getFileRecordByStorageId`) exists and `isFileEligible` (clean, or skipped
+ * with the explicit unmoderated-files bypass; pending/flagged/failed and
+ * missing records are never eligible). This is the only sanctioned way for
+ * cross-domain callers to turn a storage id (e.g. a profile picture) into a
+ * URL; they must not call `ctx.storage.*` directly.
+ */
+export async function getEligibleStorageUrl(
+  ctx: EligibleStorageUrlCtx,
+  args: GetEligibleStorageUrlArgs,
+): Promise<string | null> {
+  const storageId = args.storageId;
+  if (!storageId) return null;
+  const record = await ctx.db
+    .query("fileRecords")
+    .withIndex("by_storage", (q) => q.eq("storageId", storageId))
+    .first();
+  if (!record || !isFileEligible(record)) return null;
+  return await ctx.storage.getUrl(storageId);
+}
+
 /**
  * Load existing file records for the given ids in deduped input order,
  * omitting missing rows. Cross-domain callers should use this helper instead
@@ -174,8 +211,13 @@ export async function listFileRecordsByStorageId(
   return [...rows].sort(compareRecords);
 }
 
-/** True if another record claims the same blob — deleting it would destroy a live file. */
-async function blobClaimedElsewhere(
+/**
+ * True if any other non-flagged record shares the same blob — deleting it
+ * would destroy a live file. Legacy duplicate bindings make every sibling
+ * status a live owner (pending/clean/failed/skipped/claimed, with or without
+ * a claim row); only siblings flagged on either field allow deletion.
+ */
+async function blobHasLiveOwnerElsewhere(
   ctx: Pick<MutationCtx, "db">,
   storageId: Id<"_storage">,
   excludeFileId: Id<"fileRecords">,
@@ -188,7 +230,12 @@ async function blobClaimedElsewhere(
     MAX_FILE_RECORDS_PER_STORAGE,
     FILE_RECORDS_FOR_STORAGE_LABEL,
   );
-  return rows.some((r) => r._id !== excludeFileId && r.status === "claimed");
+  return rows.some(
+    (r) =>
+      r._id !== excludeFileId &&
+      r.status !== "flagged" &&
+      r.moderationStatus !== "flagged",
+  );
 }
 
 function truncateAuditDetails(details: string): string {
@@ -258,7 +305,7 @@ function isConvexTestUnsupportedMetadataError(error: unknown): boolean {
  * equivalent `_storage` system-table document.
  */
 export async function resolveUploadMetadata(
-  ctx: Pick<MutationCtx, "db" | "storage">,
+  ctx: Pick<QueryCtx, "db" | "storage"> | Pick<MutationCtx, "db" | "storage">,
   storageId: Id<"_storage">,
 ): Promise<UploadFileMetadata | null> {
   const getMetadata = ctx.storage.getMetadata;
@@ -317,19 +364,103 @@ export function validateUploadMetadata(metadata: UploadFileMetadata): {
   return { size, mimeType };
 }
 
-// Mutations roll back storage mutations when they throw, so this delete is
-// best-effort cleanup before the rejection (it cannot persist in the same
-// transaction as a thrown ConvexError). Durable cleanup of rejected untracked
-// blobs needs upload-intent tracking/cleanup outside this transaction.
-async function deleteUploadedBlobBestEffort(
-  ctx: Pick<MutationCtx, "storage">,
-  storageId: Id<"_storage">,
-): Promise<void> {
-  try {
-    await ctx.storage.delete(storageId);
-  } catch (error) {
-    console.error("Failed to clean up rejected upload:", storageId, error);
+// Rejected-upload cleanup is durable and two-phase (see `trackUploadAction`):
+// mutations roll back storage mutations when they throw, so the in-mutation
+// delete this helper used to perform could never persist. Phase 1 commits an
+// `uploadIntents` row in its own mutation; phase 2 (the action) deletes the
+// rejected blob outside any throwing transaction and resolves the intent. A
+// blind `_storage` sweep is unsafe because direct storage references exist
+// outside `fileRecords`, so the purge only ever deletes blobs owned by a
+// stale pending intent with no fileRecord bound to it.
+
+/** Result of phase 1 (`beginUploadIntent`): the intent row for this upload. */
+export interface BeginUploadIntentResult {
+  intentId: Id<"uploadIntents">;
+  status: Doc<"uploadIntents">["status"];
+  fileId?: Id<"fileRecords">;
+  failureReason?: string;
+}
+
+/**
+ * Phase 1 of trackUpload: record (or reuse) the pending upload intent for
+ * `(storageId, uploadedBy)`. Runs in its own mutation so the row commits
+ * before the action validates anything. Idempotent: a retry for the same
+ * blob+uploader returns the existing intent whatever its status (the action
+ * replays `rejected` failure reasons and re-checks dedup against
+ * `fileRecords` for `tracked` intents). Client hints are stored truncated
+ * and only when storable (a non-safe-integer size hint, e.g. NaN, is omitted
+ * rather than persisted); they are audit data, never authoritative.
+ */
+export async function beginUploadIntent(
+  ctx: Pick<MutationCtx, "db">,
+  args: TrackUploadArgs,
+): Promise<BeginUploadIntentResult> {
+  const existing = await ctx.db
+    .query("uploadIntents")
+    .withIndex("by_storage_uploader", (q) =>
+      q.eq("storageId", args.upload).eq("uploadedBy", args.actorProfileId),
+    )
+    .first();
+  if (existing) {
+    return {
+      intentId: existing._id,
+      status: existing.status,
+      ...(existing.fileId !== undefined ? { fileId: existing.fileId } : {}),
+      ...(existing.failureReason !== undefined
+        ? { failureReason: existing.failureReason }
+        : {}),
+    };
   }
+  const intentId = await ctx.db.insert("uploadIntents", {
+    storageId: args.upload,
+    uploadedBy: args.actorProfileId,
+    ...(args.organizationId !== undefined
+      ? { organizationId: args.organizationId }
+      : {}),
+    originalName: args.originalName.slice(0, MAX_ORIGINAL_NAME_LENGTH),
+    ...(args.type !== undefined
+      ? { clientType: args.type.slice(0, MAX_CLIENT_TYPE_LENGTH) }
+      : {}),
+    ...(args.size !== undefined && Number.isSafeInteger(args.size)
+      ? { clientSize: args.size }
+      : {}),
+    status: "pending",
+    createdAt: Date.now(),
+  });
+  return { intentId, status: "pending" };
+}
+
+/** Arguments for `resolveUploadIntent`. */
+export interface ResolveUploadIntentArgs {
+  intentId: Id<"uploadIntents">;
+  status: "tracked" | "rejected" | "expired";
+  fileId?: Id<"fileRecords">;
+  failureReason?: string;
+}
+
+/**
+ * Resolve an upload intent to a terminal status. `rejected`/`expired` are
+ * terminal (later resolves are no-ops, so an already-tracked intent is never
+ * rewritten to rejected by a duplicate retry); a `tracked` intent may be
+ * re-resolved to `tracked` with a fresh fileId (e.g. after the old record
+ * was purged and the same blob is tracked again).
+ */
+export async function resolveUploadIntent(
+  ctx: Pick<MutationCtx, "db">,
+  args: ResolveUploadIntentArgs,
+): Promise<void> {
+  const intent = await ctx.db.get("uploadIntents", args.intentId);
+  if (!intent) return;
+  if (intent.status === "rejected" || intent.status === "expired") return;
+  if (intent.status === "tracked" && args.status !== "tracked") return;
+  await ctx.db.patch("uploadIntents", args.intentId, {
+    status: args.status,
+    resolvedAt: Date.now(),
+    ...(args.fileId !== undefined ? { fileId: args.fileId } : {}),
+    ...(args.failureReason !== undefined
+      ? { failureReason: truncateAuditDetails(args.failureReason) }
+      : {}),
+  });
 }
 
 /** Generate a one-time Convex storage upload URL for the authenticated actor. */
@@ -355,17 +486,25 @@ export type TrackUploadResult =
   | { fileId: Id<"fileRecords">; deduplicated: true }
   | { fileId: Id<"fileRecords"> };
 
+/** Arguments for `insertTrackedUpload`: trackUpload args plus the phase-1 intent. */
+export interface InsertTrackedUploadArgs extends TrackUploadArgs {
+  intentId?: Id<"uploadIntents">;
+}
+
 /**
- * Track a completed upload: enforces one record per blob (same-uploader
- * pending retries return the existing record; any other duplicate is
- * rejected), validates filename/type/size hints and authoritative server
- * metadata, deletes rejected untracked blobs best-effort, inserts the pending
- * record, and schedules moderation when a provider key is configured (else
- * marks moderation `skipped`).
+ * Phase 2 insert (mutation): the historical trackUpload body minus blob
+ * deletion. Enforces one record per blob (same-uploader pending retries
+ * return the existing record; any other duplicate is rejected), re-validates
+ * filename/type/size hints and authoritative server metadata, inserts the
+ * pending record, resolves the phase-1 intent to `tracked` in the same
+ * transaction, and schedules moderation when a provider key is configured
+ * (else marks moderation `skipped`). Validation failures here throw WITHOUT
+ * deleting the blob — the calling action owns durable cleanup; a throw in
+ * this mutation must never destroy a blob another actor may have tracked.
  */
-export async function trackUpload(
+export async function insertTrackedUpload(
   ctx: TrackUploadCtx,
-  args: TrackUploadArgs,
+  args: InsertTrackedUploadArgs,
 ): Promise<TrackUploadResult> {
   // Uniqueness: one record per blob. A legit retry by the uploader returns
   // the existing pending record; anyone else re-tracking a known blob is
@@ -383,6 +522,13 @@ export async function trackUpload(
       (r) => r.uploadedBy === args.actorProfileId && r.status === "pending",
     );
     if (ownPending) {
+      if (args.intentId !== undefined) {
+        await resolveUploadIntent(ctx, {
+          intentId: args.intentId,
+          status: "tracked",
+          fileId: ownPending._id,
+        });
+      }
       return {
         fileId: ownPending._id,
         deduplicated: true,
@@ -391,14 +537,9 @@ export async function trackUpload(
     throw new ConvexError("This uploaded file is already tracked");
   }
 
-  try {
-    validateOriginalName(args.originalName);
-    validateClientTypeHint(args.type);
-    validateClientSizeHint(args.size);
-  } catch (error) {
-    await deleteUploadedBlobBestEffort(ctx, args.upload);
-    throw error;
-  }
+  validateOriginalName(args.originalName);
+  validateClientTypeHint(args.type);
+  validateClientSizeHint(args.size);
 
   // Server metadata is authoritative in production. Never fall back to
   // client-reported size/type on errors, missing metadata, or null types.
@@ -406,13 +547,7 @@ export async function trackUpload(
   if (!metadata) {
     throw new ConvexError("Uploaded file not found in storage.");
   }
-  let validated: { size: number; mimeType: string };
-  try {
-    validated = validateUploadMetadata(metadata);
-  } catch (error) {
-    await deleteUploadedBlobBestEffort(ctx, args.upload);
-    throw error;
-  }
+  const validated = validateUploadMetadata(metadata);
 
   const fileId = await ctx.db.insert("fileRecords", {
     organizationId: args.organizationId,
@@ -436,7 +571,243 @@ export async function trackUpload(
       moderationStatus: "skipped",
     });
   }
+  if (args.intentId !== undefined) {
+    await resolveUploadIntent(ctx, {
+      intentId: args.intentId,
+      status: "tracked",
+      fileId,
+    });
+  }
   return { fileId };
+}
+
+/**
+ * Backwards-compatible in-transaction trackUpload core. The public endpoint
+ * is now `trackUploadAction` (two-phase); this alias remains for direct
+ * service callers and performs no blob cleanup on failure.
+ */
+export async function trackUpload(
+  ctx: TrackUploadCtx,
+  args: TrackUploadArgs,
+): Promise<TrackUploadResult> {
+  return await insertTrackedUpload(ctx, args);
+}
+
+function errorMessageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Validation messages that mean "this untracked blob must be cleaned up". */
+function isUploadValidationMessage(message: string): boolean {
+  return (
+    message.startsWith("originalName must") ||
+    message.startsWith("type must") ||
+    message.startsWith("File size must") ||
+    message.startsWith("File exceeds") ||
+    message.startsWith("Uploaded file") ||
+    message.startsWith("File type not allowed")
+  );
+}
+
+/**
+ * Best-effort intent resolution from the action. A failed resolve leaves the
+ * intent `pending`, so the purge sweep retries cleanup after the grace
+ * period instead of losing track of the blob.
+ */
+async function resolveIntentFromAction(
+  ctx: ActionCtx,
+  args: ResolveUploadIntentArgs,
+): Promise<void> {
+  try {
+    await ctx.runMutation(
+      internal.filesGateway.files.resolveUploadIntentInternal,
+      args,
+    );
+  } catch (error) {
+    console.error("Failed to resolve upload intent:", args.intentId, error);
+  }
+}
+
+/**
+ * Durably reject an upload from the action: re-check blob ownership (another
+ * actor may have tracked the same blob since our pre-check — never delete a
+ * tracked blob), delete the untracked blob in the action (outside the
+ * transaction that is about to throw, so the delete persists), then resolve
+ * the intent `rejected`. If the delete itself fails the intent stays
+ * `pending` for the purge sweep.
+ */
+async function rejectUploadFromAction(
+  ctx: ActionCtx,
+  args: {
+    intentId: Id<"uploadIntents">;
+    storageId: Id<"_storage">;
+    error: unknown;
+    deleteBlob: boolean;
+  },
+): Promise<void> {
+  if (args.deleteBlob) {
+    try {
+      const existing = await ctx.runQuery(
+        internal.filesGateway.files.getFileRecordsByStorageInternal,
+        { storageId: args.storageId },
+      );
+      if (existing.length === 0) {
+        await ctx.storage.delete(args.storageId);
+      }
+    } catch (error) {
+      console.error(
+        "Failed to clean up rejected upload:",
+        args.storageId,
+        error,
+      );
+      return;
+    }
+  }
+  await resolveIntentFromAction(ctx, {
+    intentId: args.intentId,
+    status: "rejected",
+    failureReason: errorMessageOf(args.error),
+  });
+}
+
+/**
+ * Two-phase trackUpload (public action endpoint):
+ * 1. Commit an upload intent (mutation, idempotent per blob+uploader).
+ * 2. Short-circuit dedup/already-tracked exactly as the old mutation did
+ *    (before any validation or deletion; already-tracked never deletes).
+ * 3. Validate name/hints and authoritative metadata purely (metadata via an
+ *    internal query, since actions have no db/`_storage` fallback). On
+ *    validation failure, delete the untracked blob from the action — which
+ *    persists even though we then throw — resolve the intent `rejected`, and
+ *    rethrow the original ConvexError unchanged.
+ * 4. Insert via `insertTrackedUpload` (uniqueness re-checked there, intent
+ *    resolved `tracked` atomically with the fileRecord).
+ * Transient metadata/insert failures (other than validation/already-tracked)
+ * leave the intent `pending` for the purge sweep rather than deleting a blob
+ * whose state is unknown.
+ */
+export async function trackUploadAction(
+  ctx: ActionCtx,
+  args: TrackUploadArgs,
+): Promise<TrackUploadResult> {
+  const intent = await ctx.runMutation(
+    internal.filesGateway.files.beginUploadIntentInternal,
+    {
+      actorProfileId: args.actorProfileId,
+      ...(args.organizationId !== undefined
+        ? { organizationId: args.organizationId }
+        : {}),
+      originalName: args.originalName,
+      upload: args.upload,
+      ...(args.type !== undefined ? { type: args.type } : {}),
+      ...(args.size !== undefined ? { size: args.size } : {}),
+    },
+  );
+
+  const existingRecords = await ctx.runQuery(
+    internal.filesGateway.files.getFileRecordsByStorageInternal,
+    { storageId: args.upload },
+  );
+  if (existingRecords.length > 0) {
+    const ownPending = existingRecords.find(
+      (r) => r.uploadedBy === args.actorProfileId && r.status === "pending",
+    );
+    if (ownPending) {
+      await resolveIntentFromAction(ctx, {
+        intentId: intent.intentId,
+        status: "tracked",
+        fileId: ownPending._id,
+      });
+      return { fileId: ownPending._id, deduplicated: true };
+    }
+    const error = new ConvexError("This uploaded file is already tracked");
+    await resolveIntentFromAction(ctx, {
+      intentId: intent.intentId,
+      status: "rejected",
+      failureReason: error.message,
+    });
+    throw error;
+  }
+
+  // A retry of an already-rejected upload replays the original failure:
+  // its blob was deleted durably, so re-validating would only report
+  // "not found" instead of the real rejection reason.
+  if (intent.status === "rejected" && intent.failureReason !== undefined) {
+    throw new ConvexError(intent.failureReason);
+  }
+
+  try {
+    validateOriginalName(args.originalName);
+    validateClientTypeHint(args.type);
+    validateClientSizeHint(args.size);
+    const metadata = await ctx.runQuery(
+      internal.filesGateway.files.resolveUploadMetadataInternal,
+      { storageId: args.upload },
+    );
+    if (!metadata) {
+      throw new ConvexError("Uploaded file not found in storage.");
+    }
+    validateUploadMetadata(metadata);
+  } catch (error) {
+    const message = errorMessageOf(error);
+    // Missing blob: nothing to delete. Unverifiable metadata (transient
+    // backend failure): leave the intent pending for the sweep, exactly as
+    // the old mutation left the blob untouched on lookup failure.
+    if (
+      message !== "Uploaded file not found in storage." &&
+      message !== "Unable to verify uploaded file metadata."
+    ) {
+      await rejectUploadFromAction(ctx, {
+        intentId: intent.intentId,
+        storageId: args.upload,
+        error,
+        deleteBlob: true,
+      });
+    } else if (message === "Uploaded file not found in storage.") {
+      await resolveIntentFromAction(ctx, {
+        intentId: intent.intentId,
+        status: "rejected",
+        failureReason: message,
+      });
+    }
+    throw error;
+  }
+
+  try {
+    return await ctx.runMutation(
+      internal.filesGateway.files.insertTrackedUploadInternal,
+      {
+        actorProfileId: args.actorProfileId,
+        ...(args.organizationId !== undefined
+          ? { organizationId: args.organizationId }
+          : {}),
+        originalName: args.originalName,
+        upload: args.upload,
+        ...(args.type !== undefined ? { type: args.type } : {}),
+        ...(args.size !== undefined ? { size: args.size } : {}),
+        intentId: intent.intentId,
+      },
+    );
+  } catch (error) {
+    const message = errorMessageOf(error);
+    if (message.includes("This uploaded file is already tracked")) {
+      // Lost a race to another tracker: never delete their blob.
+      await resolveIntentFromAction(ctx, {
+        intentId: intent.intentId,
+        status: "rejected",
+        failureReason: "This uploaded file is already tracked",
+      });
+    } else if (isUploadValidationMessage(message)) {
+      await rejectUploadFromAction(ctx, {
+        intentId: intent.intentId,
+        storageId: args.upload,
+        error,
+        deleteBlob: true,
+      });
+    }
+    // Any other insert failure leaves the intent pending for the sweep.
+    throw error;
+  }
 }
 
 /** Arguments for `getFileUrl`. */
@@ -581,7 +952,7 @@ export interface ApplyFileModerationArgs {
  *
  * Fails closed on a `clean` verdict for disallowed mime types (downgraded to
  * `failed`/`unsupported-mime`), patches moderation state/mime/timestamps,
- * deletes the blob on `flagged` unless another claimed record shares it,
+ * deletes the blob on `flagged` unless another non-flagged record shares it,
  * clears `moderatedAt` when re-opening `pending`, and writes transition audit
  * rows without leaking file content.
  */
@@ -619,7 +990,7 @@ export async function applyFileModeration(
     : {};
 
   if (status === "flagged") {
-    const claimedElsewhere = await blobClaimedElsewhere(
+    const liveOwnerElsewhere = await blobHasLiveOwnerElsewhere(
       ctx,
       record.storageId,
       record._id,
@@ -633,7 +1004,7 @@ export async function applyFileModeration(
       ...taskPointerPatch,
     });
     let blobDeleted = false;
-    if (!claimedElsewhere) {
+    if (!liveOwnerElsewhere) {
       await ctx.storage.delete(record.storageId);
       blobDeleted = true;
     }
@@ -756,7 +1127,7 @@ function getOpenAI(): OpenAI {
 
 type ModerationMode = "text" | "image" | "filename";
 
-interface ModerationContentPlan {
+export interface ModerationContentPlan {
   effectiveMime: string;
   mode: ModerationMode;
   failure?: { category: string; message: string };
@@ -773,9 +1144,10 @@ function isTextModeMime(mimeType: string): boolean {
 /**
  * Decide how a file is moderated without letting a client downgrade SVG or
  * other text to filename-only, or letting a mismatched/disallowed sniffed type
- * be marked clean.
+ * be marked clean. Exported as a pure function so the exhaustive
+ * allowed-MIME composition matrix (sniff -> plan) can be tested directly.
  */
-function planFileModerationContent(
+export function planFileModerationContent(
   declaredRaw: string,
   sniffedRaw: string | null,
 ): ModerationContentPlan {
@@ -857,7 +1229,12 @@ function planFileModerationContent(
   }
   return {
     effectiveMime: sniffed,
-    mode: sniffed.startsWith("image/") ? "image" : "filename",
+    mode:
+      isTextModeMime(sniffed) || TEXT_BACKED_ALLOWED_MIMES.has(sniffed)
+        ? "text"
+        : sniffed.startsWith("image/")
+          ? "image"
+          : "filename",
   };
 }
 
@@ -1231,9 +1608,13 @@ export async function moderateFileRecord(
 /**
  * Grace-period cleanup for the files gateway: deletes pending uploads older
  * than `graceMs` (default 24h, validated to [0, 30 days]) including rows whose
- * moderation failed, deleting their blobs unless another claimed record shares
- * them, then sweeps flagged rows older than 30 days and audits batches that
- * changed anything. Per-record failures are logged and skipped.
+ * moderation failed, deleting their blobs unless another non-flagged record
+ * shares them, then sweeps flagged rows older than 30 days, then sweeps
+ * pending upload intents older than `graceMs` (default 24h) that never resolved (crash between
+ * phase 1 and phase 2, or a failed action-side delete): their blobs are
+ * deleted only when no fileRecord is bound to them — an intent whose blob
+ * did get tracked is resolved `tracked` instead. Audits batches that changed
+ * anything. Per-record failures are logged and skipped.
  */
 export async function purgeOrphanedFiles(
   ctx: PurgeCtx,
@@ -1254,7 +1635,9 @@ export async function purgeOrphanedFiles(
   for (const record of pending) {
     if (record._creationTime >= cutoff) continue;
     try {
-      if (!(await blobClaimedElsewhere(ctx, record.storageId, record._id))) {
+      if (
+        !(await blobHasLiveOwnerElsewhere(ctx, record.storageId, record._id))
+      ) {
         await ctx.storage.delete(record.storageId);
       }
       await ctx.db.delete("fileRecords", record._id);
@@ -1276,12 +1659,58 @@ export async function purgeOrphanedFiles(
     await ctx.db.delete("fileRecords", record._id);
     flaggedSwept++;
   }
-  if (purged > 0 || flaggedSwept > 0) {
+  // Stale pending upload intents: blobs phase 1 committed but phase 2 never
+  // resolved (action crashed, delete failed, transient insert error). The
+  // index bounds the scan to pending+old rows and the batch is capped. Uses
+  // the same grace cutoff as pending records (24h by default).
+  const intentCutoff = cutoff;
+  const staleIntents = await ctx.db
+    .query("uploadIntents")
+    .withIndex("by_status_createdAt", (q) =>
+      q.eq("status", "pending").lt("createdAt", intentCutoff),
+    )
+    .order("asc")
+    .take(500);
+  let intentsExpired = 0;
+  for (const intent of staleIntents) {
+    try {
+      const records = await listFileRecordsByStorageId(ctx, intent.storageId);
+      if (records.length > 0) {
+        // The blob did get tracked despite the unresolved intent; resolving
+        // (not deleting) preserves the live file.
+        const own = records.find((r) => r.uploadedBy === intent.uploadedBy);
+        await ctx.db.patch("uploadIntents", intent._id, {
+          status: "tracked",
+          resolvedAt: now,
+          ...(own !== undefined ? { fileId: own._id } : {}),
+        });
+        continue;
+      }
+      await ctx.storage.delete(intent.storageId);
+      await ctx.db.patch("uploadIntents", intent._id, {
+        status: "expired",
+        resolvedAt: now,
+        failureReason:
+          "Pending upload intent expired before tracking completed.",
+      });
+      intentsExpired++;
+    } catch (e) {
+      console.error(
+        "Gateway upload-intent sweep failed for intent",
+        intent._id,
+        e,
+      );
+    }
+  }
+  if (purged > 0 || flaggedSwept > 0 || intentsExpired > 0) {
     await writeAudit(ctx, {
       action: "files.purged",
       targetType: "fileRecords",
       targetId: "batch",
-      details: `purged=${purged} flaggedSwept=${flaggedSwept}`,
+      details:
+        intentsExpired > 0
+          ? `purged=${purged} flaggedSwept=${flaggedSwept} uploadIntentsExpired=${intentsExpired}`
+          : `purged=${purged} flaggedSwept=${flaggedSwept}`,
     });
   }
   return { purged, flaggedSwept };

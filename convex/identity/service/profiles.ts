@@ -47,11 +47,39 @@ const MAX_PROFILE_NAME_LENGTH = 200;
  */
 export const MAX_PLATFORM_ADMIN_ROWS = 1000;
 
-/** Fail-closed cap for active organizations scanned during profile auto-join. */
-export const MAX_AUTO_JOIN_ORGANIZATION_ROWS = 1000;
+/** Batch size for keyset scans of active organizations during profile auto-join. */
+export const AUTO_JOIN_ORGANIZATION_BATCH_SIZE = 200;
 
-/** Fail-closed cap for memberships returned in the own-profile summary. */
-export const MAX_PROFILE_MEMBERSHIP_ROWS = 1000;
+/**
+ * Per-invocation safety bound on active organizations scanned during
+ * auto-join. Profile creation never fails because the active-org count
+ * exceeds this bound: when a scan stops at the bound with more rows
+ * remaining, the remaining work defers to a scheduled
+ * `continueAutoJoinProfile` hop (see `driveAutoJoinScan`) instead of
+ * throwing or silently dropping auto-joins.
+ */
+export const MAX_AUTO_JOIN_ORGANIZATION_SCAN = 10000;
+
+/** Batch size for keyset scans of memberships in the own-profile summary. */
+export const PROFILE_MEMBERSHIP_BATCH_SIZE = 200;
+
+/**
+ * Safety bound on total membership rows scanned by `getMyProfile`.
+ * Memberships are paginated in keyset batches, so a profile with more
+ * rows than this bound fails closed rather than scanning unboundedly;
+ * profiles with many inactive/archived memberships but few
+ * active-organization ones are unaffected below the bound.
+ */
+export const MAX_PROFILE_MEMBERSHIP_SCAN = 10000;
+
+/** Safety bound on active-organization summaries returned by `getMyProfile`. */
+export const MAX_PROFILE_MEMBERSHIP_SUMMARIES = 10000;
+
+/** Default page size for the platformAdmin-flag backfill scan. */
+export const BACKFILL_PROFILE_BATCH_SIZE = 100;
+
+/** Fail-closed ceiling for rows scanned by one backfill call (resume via cursor). */
+export const MAX_BACKFILL_PROFILE_SCAN = 1000;
 
 /** Minimal actor shape needed to build display-only profile DTOs. */
 export interface ProfileViewer {
@@ -95,6 +123,42 @@ export interface UpsertProfileFromAuthUserArgs {
   authUserId: string;
   name: string;
   email: string;
+  /**
+   * Better Auth `user.emailVerified` threaded from the onCreate trigger.
+   * Platform-admin bootstrap requires `emailVerified === true`; omitted or
+   * false never bootstraps (non-bootstrap upserts are unaffected).
+   */
+  emailVerified?: boolean;
+}
+
+export interface ContinueAutoJoinProfileArgs {
+  profileId: Id<"userProfile">;
+  /** Keyset cursor (`_creationTime` of the last scanned org); pair with `cursorId`. */
+  cursorCreationTime?: number;
+  /** Keyset cursor (`_id` of the last scanned org); pair with `cursorCreationTime`. */
+  cursorId?: Id<"organizations">;
+}
+
+export interface ContinueAutoJoinProfileResult {
+  scanned: number;
+  joined: number;
+  isDone: boolean;
+  continueCursorCreationTime: number | null;
+  continueCursorId: Id<"organizations"> | null;
+}
+
+export interface BackfillProfilePlatformAdminFlagsArgs {
+  cursor?: string | null;
+  batchSize?: number;
+  maxScan?: number;
+}
+
+export interface BackfillProfilePlatformAdminFlagsResult {
+  scanned: number;
+  updated: number;
+  truncated: boolean;
+  isDone: boolean;
+  continueCursor: string | null;
 }
 
 export interface SyncProfileFromAuthUpdateArgs {
@@ -243,17 +307,24 @@ export async function getProfileDisplayName(
 
 /**
  * Suspension check for a profile row (or missing/null profile): true when the
- * profile is suspended and its ban has not expired at `now`. Missing/null
- * profiles are not suspended.
+ * profile is tombstoned (`accountDeletedAt` set, regardless of ban expiry or
+ * status), or suspended and its ban has not expired at `now`. Missing/null
+ * profiles are not suspended. Tombstone semantics live here (not in
+ * `lib/profileHelpers.isSuspendedProfile`) so timed-ban expiry can never
+ * resurrect a deleted account.
  */
 export function isProfileSuspendedProfile(
   profile:
-    | Pick<Doc<"userProfile">, "accountStatus" | "banExpiresAt">
+    | Pick<
+        Doc<"userProfile">,
+        "accountStatus" | "banExpiresAt" | "accountDeletedAt"
+      >
     | null
     | undefined,
   now: number = Date.now(),
 ): boolean {
   if (!profile) return false;
+  if (profile.accountDeletedAt !== undefined) return true;
   return isSuspendedProfile(profile, now);
 }
 
@@ -305,6 +376,7 @@ async function countEffectivePlatformAdmins(
     (p) =>
       p._id !== excludeProfileId &&
       (p.privileges ?? []).includes("platform.admin") &&
+      p.accountDeletedAt === undefined &&
       !isSuspendedProfile(p),
   ).length;
 }
@@ -362,17 +434,209 @@ async function mirrorBanState(
   }
 }
 
+type AutoJoinCursor = {
+  creationTime: number;
+  id: Id<"organizations">;
+};
+
+type AutoJoinMutationCtx = Pick<MutationCtx, "db" | "scheduler">;
+
+/**
+ * One auto-join scan invocation: keyset-batches over active organizations
+ * (`by_status`, ascending `_creationTime`/`_id`) in
+ * `AUTO_JOIN_ORGANIZATION_BATCH_SIZE` pages, joining only
+ * `autoJoinRole: "member"` orgs idempotently. Stops after
+ * `MAX_AUTO_JOIN_ORGANIZATION_SCAN` rows with `isDone: false` and a
+ * keyset `nextCursor` when a full batch ends exactly at the bound (more
+ * rows may remain); the caller defers the remainder instead of failing.
+ * Keyset `.take()` batches (not `.paginate()`, which allows only one
+ * paginated call per query execution) mirror
+ * `resolveDefaultOrganizationMembershipForProfile` in `./memberships`.
+ */
+async function runAutoJoinScan(
+  ctx: Pick<MutationCtx, "db">,
+  profileId: Id<"userProfile">,
+  initialCursor: AutoJoinCursor | null,
+): Promise<{
+  scanned: number;
+  joined: number;
+  isDone: boolean;
+  nextCursor: AutoJoinCursor | null;
+}> {
+  let cursor: AutoJoinCursor | null = initialCursor;
+  let scanned = 0;
+  let joined = 0;
+  for (;;) {
+    const rows = await ctx.db
+      .query("organizations")
+      .withIndex("by_status", (q) => {
+        const base = q.eq("status", "active");
+        return cursor !== null
+          ? base.gte("_creationTime", cursor.creationTime)
+          : base;
+      })
+      .order("asc")
+      // Keyset cursor tie-break skips rows at or before the cursor;
+      // the index range already seeks to the cursor key.
+      // eslint-disable-next-line @convex-dev/no-filter-in-query
+      .filter((q) => {
+        if (cursor === null) return true;
+        return q.or(
+          q.gt(q.field("_creationTime"), cursor.creationTime),
+          q.and(
+            q.eq(q.field("_creationTime"), cursor.creationTime),
+            q.gt(q.field("_id"), cursor.id),
+          ),
+        );
+      })
+      .take(AUTO_JOIN_ORGANIZATION_BATCH_SIZE);
+    if (rows.length === 0) {
+      return { scanned, joined, isDone: true, nextCursor: null };
+    }
+    for (const org of rows) {
+      scanned += 1;
+      cursor = { creationTime: org._creationTime, id: org._id };
+      // Schema restricts autoJoinRole to the literal "member"; orgs without
+      // it are invite-only.
+      if (org.autoJoinRole !== "member") continue;
+      const existingMembership = await ctx.db
+        .query("memberships")
+        .withIndex("by_org_user", (q) =>
+          q.eq("organizationId", org._id).eq("userProfileId", profileId),
+        )
+        .first();
+      if (existingMembership) continue;
+      const membershipId = await ctx.db.insert("memberships", {
+        organizationId: org._id,
+        userProfileId: profileId,
+        role: "member",
+        status: "active",
+      });
+      joined += 1;
+      await writeAudit(ctx, {
+        organizationId: org._id,
+        actorProfileId: profileId,
+        action: "member.autoJoined",
+        targetType: "membership",
+        targetId: membershipId,
+        details: `profile=${profileId}; role=member`,
+      });
+    }
+    if (rows.length < AUTO_JOIN_ORGANIZATION_BATCH_SIZE) {
+      return { scanned, joined, isDone: true, nextCursor: null };
+    }
+    if (scanned >= MAX_AUTO_JOIN_ORGANIZATION_SCAN) {
+      return { scanned, joined, isDone: false, nextCursor: cursor };
+    }
+  }
+}
+
+/**
+ * Drive auto-join scans to completion without ever bricking profile
+ * creation on a large active-org count. Each invocation scans at most
+ * `MAX_AUTO_JOIN_ORGANIZATION_SCAN` organizations; when more remain, the
+ * remainder is scheduled as a `continueAutoJoinProfile` hop keyed by the
+ * last scanned org's (`_creationTime`, `_id`) cursor, preserving
+ * creation-order joins across hops. When no scheduler is available
+ * (direct service calls), the scan simply continues in the same mutation
+ * rather than silently dropping auto-joins.
+ */
+async function driveAutoJoinScan(
+  ctx: AutoJoinMutationCtx,
+  profileId: Id<"userProfile">,
+  initialCursor: AutoJoinCursor | null,
+): Promise<ContinueAutoJoinProfileResult> {
+  let cursor: AutoJoinCursor | null = initialCursor;
+  let scanned = 0;
+  let joined = 0;
+  for (;;) {
+    const chunk = await runAutoJoinScan(ctx, profileId, cursor);
+    scanned += chunk.scanned;
+    joined += chunk.joined;
+    if (chunk.isDone || chunk.nextCursor === null) {
+      return {
+        scanned,
+        joined,
+        isDone: true,
+        continueCursorCreationTime: null,
+        continueCursorId: null,
+      };
+    }
+    if (ctx.scheduler) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.identity.profiles.continueAutoJoinProfile,
+        {
+          profileId,
+          cursorCreationTime: chunk.nextCursor.creationTime,
+          cursorId: chunk.nextCursor.id,
+        },
+      );
+      return {
+        scanned,
+        joined,
+        isDone: false,
+        continueCursorCreationTime: chunk.nextCursor.creationTime,
+        continueCursorId: chunk.nextCursor.id,
+      };
+    }
+    cursor = chunk.nextCursor;
+  }
+}
+
+/**
+ * Deferred auto-join continuation scheduled by `driveAutoJoinScan` when an
+ * invocation hits `MAX_AUTO_JOIN_ORGANIZATION_SCAN`. Resumes the keyset
+ * scan strictly after the cursor org, so joins stay in org creation
+ * order across hops and replays are idempotent (existing memberships are
+ * skipped). A missing profile is a no-op done. Cursor halves must be
+ * supplied together.
+ */
+export async function continueAutoJoinProfile(
+  ctx: AutoJoinMutationCtx,
+  args: ContinueAutoJoinProfileArgs,
+): Promise<ContinueAutoJoinProfileResult> {
+  const hasCreationTime = args.cursorCreationTime !== undefined;
+  const hasCursorId = args.cursorId !== undefined;
+  if (hasCreationTime !== hasCursorId) {
+    throw new ConvexError(
+      "cursorCreationTime and cursorId must be provided together",
+    );
+  }
+  let cursor: AutoJoinCursor | null = null;
+  if (hasCreationTime && hasCursorId) {
+    const creationTime = args.cursorCreationTime as number;
+    if (!Number.isFinite(creationTime) || creationTime < 0) {
+      throw new ConvexError("cursorCreationTime must be a finite number >= 0");
+    }
+    cursor = { creationTime, id: args.cursorId as Id<"organizations"> };
+  }
+  const profile = await getProfileById(ctx, args.profileId);
+  if (!profile) {
+    return {
+      scanned: 0,
+      joined: 0,
+      isDone: true,
+      continueCursorCreationTime: null,
+      continueCursorId: null,
+    };
+  }
+  return await driveAutoJoinScan(ctx, args.profileId, cursor);
+}
+
 /**
  * Idempotent profile upsert used by the Better Auth onCreate trigger. Syncs
  * name/email on repeats, bootstraps platform privileges only for explicitly
- * allowlisted emails on active non-deleted privilege-less profiles, audits
- * every bootstrap, and auto-joins active orgs that opt new accounts in via
+ * allowlisted *verified* emails (`emailVerified === true`) on active
+ * non-deleted privilege-less profiles, audits every bootstrap, and
+ * auto-joins active orgs that opt new accounts in via
  * `autoJoinRole: "member"` with deterministic ordering and idempotent
- * memberships. Active-organization auto-join scans are bounded fail-closed via
- * `MAX_AUTO_JOIN_ORGANIZATION_ROWS`.
+ * memberships. The auto-join scan never fails profile creation: it
+ * keyset-batches up to `MAX_AUTO_JOIN_ORGANIZATION_SCAN` orgs per
+ * invocation and defers any remainder via `continueAutoJoinProfile`.
  */
 export async function upsertProfileFromAuthUser(
-  ctx: Pick<MutationCtx, "db">,
+  ctx: Pick<MutationCtx, "db" | "scheduler">,
   args: UpsertProfileFromAuthUserArgs,
 ): Promise<Id<"userProfile">> {
   const existing = await getProfileByUserId(ctx, args.authUserId);
@@ -386,6 +650,7 @@ export async function upsertProfileFromAuthUser(
     if (existing.name !== args.name) patch.name = args.name;
     if (existing.email !== args.email) patch.email = args.email;
     const canBootstrapExisting =
+      args.emailVerified === true &&
       (existing.privileges ?? []).length === 0 &&
       existing.accountDeletedAt === undefined &&
       !isSuspendedProfile(existing) &&
@@ -414,11 +679,13 @@ export async function upsertProfileFromAuthUser(
     }
     return existing._id;
   }
-  // Bootstrap platform admin only for explicitly allowlisted emails. Better
-  // Auth roles are never consulted. An active non-deleted profile with no
-  // privileges can be promoted once; replays are idempotent. Re-created auth
-  // users with an allowlisted email receive a fresh grant by configuration.
-  const bootstrapAdmin = isAllowlistedPlatformAdminEmail(args.email);
+  // Bootstrap platform admin only for explicitly allowlisted *verified*
+  // emails. Better Auth roles are never consulted. An active non-deleted
+  // profile with no privileges can be promoted once; replays are idempotent.
+  // Re-created auth users with an allowlisted verified email receive a fresh
+  // grant by configuration.
+  const bootstrapAdmin =
+    args.emailVerified === true && isAllowlistedPlatformAdminEmail(args.email);
   const privileges: Array<"platform.admin" | "org.create"> = bootstrapAdmin
     ? ["platform.admin", "org.create"]
     : [];
@@ -439,48 +706,99 @@ export async function upsertProfileFromAuthUser(
     });
   }
   // Auto-join active organizations that opt new accounts in. Idempotent:
-  // skip any existing membership for (organization, profile). Bounded
-  // fail-closed so a huge active-org set cannot truncate the scan silently.
-  const activeOrgs = assertBoundedRows(
-    await ctx.db
-      .query("organizations")
-      .withIndex("by_status", (q) => q.eq("status", "active"))
-      .take(MAX_AUTO_JOIN_ORGANIZATION_ROWS + 1),
-    MAX_AUTO_JOIN_ORGANIZATION_ROWS,
-    "Active organizations for profile auto-join",
-  );
-  activeOrgs.sort(
-    (a, b) =>
-      a._creationTime - b._creationTime ||
-      (a._id < b._id ? -1 : a._id > b._id ? 1 : 0),
-  );
-  for (const org of activeOrgs) {
-    // Schema restricts autoJoinRole to the literal "member"; orgs without it
-    // are invite-only.
-    if (org.autoJoinRole !== "member") continue;
-    const existingMembership = await ctx.db
-      .query("memberships")
-      .withIndex("by_org_user", (q) =>
-        q.eq("organizationId", org._id).eq("userProfileId", profileId),
-      )
-      .first();
-    if (existingMembership) continue;
-    const membershipId = await ctx.db.insert("memberships", {
-      organizationId: org._id,
-      userProfileId: profileId,
-      role: "member",
-      status: "active",
-    });
-    await writeAudit(ctx, {
-      organizationId: org._id,
-      actorProfileId: profileId,
-      action: "member.autoJoined",
-      targetType: "membership",
-      targetId: membershipId,
-      details: `profile=${profileId}; role=member`,
-    });
-  }
+  // skip any existing membership for (organization, profile). The scan
+  // keyset-batches in creation order and defers (never drops) any orgs
+  // beyond the per-invocation scan bound via a scheduled continuation,
+  // so a huge active-org set cannot brick profile creation.
+  await driveAutoJoinScan(ctx, profileId, null);
   return profileId;
+}
+
+/**
+ * Backfill the derived `platformAdmin` index flag from raw `privileges` for
+ * legacy rows that predate the denormalization (missing or stale flag). Safe
+ * and idempotent: only rows whose flag differs from
+ * `privileges.includes("platform.admin")` are patched, in bounded pagination
+ * batches. One call scans at most `maxScan` rows (default/capped by
+ * `MAX_BACKFILL_PROFILE_SCAN`) starting at `cursor`; when the cap is hit at a
+ * page boundary the result is `truncated` with a `continueCursor` to resume
+ * from. Writes a single summary audit row per call (never per-row audits).
+ */
+export async function backfillProfilePlatformAdminFlags(
+  ctx: Pick<MutationCtx, "db">,
+  args: BackfillProfilePlatformAdminFlagsArgs = {},
+): Promise<BackfillProfilePlatformAdminFlagsResult> {
+  const batchSize = args.batchSize ?? BACKFILL_PROFILE_BATCH_SIZE;
+  if (
+    !Number.isInteger(batchSize) ||
+    batchSize <= 0 ||
+    batchSize > BACKFILL_PROFILE_BATCH_SIZE * 5
+  ) {
+    throw new ConvexError(
+      "batchSize must be a positive integer no greater than 500",
+    );
+  }
+  const maxScan = args.maxScan ?? MAX_BACKFILL_PROFILE_SCAN;
+  if (
+    !Number.isInteger(maxScan) ||
+    maxScan <= 0 ||
+    maxScan > MAX_BACKFILL_PROFILE_SCAN * 10
+  ) {
+    throw new ConvexError(
+      "maxScan must be a positive integer no greater than 10000",
+    );
+  }
+  let cursor: string | null = args.cursor ?? null;
+  let scanned = 0;
+  let updated = 0;
+  let truncated = false;
+  let continueCursor: string | null = null;
+  for (;;) {
+    // Indexed full-table scan via `by_userId`: `gte("userId", "")` covers
+    // every profile — the empty string is the minimum string bound, so it
+    // also includes a theoretically-empty userId (schema requires
+    // `v.string()` with no minimum length).
+    const page = await ctx.db
+      .query("userProfile")
+      .withIndex("by_userId", (q) => q.gte("userId", ""))
+      .paginate({ numItems: batchSize, cursor });
+    for (const profile of page.page) {
+      scanned += 1;
+      const nextPlatformAdmin = (profile.privileges ?? []).includes(
+        "platform.admin",
+      );
+      if (profile.platformAdmin !== nextPlatformAdmin) {
+        await ctx.db.patch("userProfile", profile._id, {
+          platformAdmin: nextPlatformAdmin,
+        });
+        updated += 1;
+      }
+    }
+    if (page.isDone) {
+      truncated = false;
+      continueCursor = null;
+      break;
+    }
+    continueCursor = page.continueCursor;
+    if (scanned >= maxScan) {
+      truncated = true;
+      break;
+    }
+    cursor = page.continueCursor;
+  }
+  await writeAudit(ctx, {
+    action: "profile.backfillPlatformAdminFlags",
+    targetType: "userProfile",
+    targetId: "platformAdminBackfill",
+    details: `scanned=${scanned};updated=${updated};truncated=${truncated}`,
+  });
+  return {
+    scanned,
+    updated,
+    truncated,
+    isDone: !truncated,
+    continueCursor: truncated ? continueCursor : null,
+  };
 }
 
 /**
@@ -567,7 +885,8 @@ export async function syncBanToBetterAuth(
 /**
  * Shared guarded-state helper: patch profile ban state and mirror it to the
  * Better Auth component (ban fields + active session revocation) atomically.
- * Missing profiles reject with "User profile not found".
+ * Missing profiles reject with "User profile not found"; tombstoned
+ * (`accountDeletedAt`) profiles reject on both branches.
  */
 export async function applyProfileBanState(
   ctx: ProfileMutationCtx,
@@ -575,6 +894,12 @@ export async function applyProfileBanState(
 ): Promise<void> {
   const profile = await getProfileById(ctx, args.profileId);
   if (!profile) throw new ConvexError("User profile not found");
+  // Tombstones are terminal: neither (re-)banning nor unbanning may rewrite a
+  // deleted account's state. The only legitimate tombstone setter is
+  // `suspendProfileOnAuthDelete` (Better Auth onDelete trigger).
+  if (profile.accountDeletedAt !== undefined) {
+    throw new ConvexError("Cannot change ban state for a deleted account");
+  }
   if (args.suspended) {
     const reason = args.reason ?? "No reason provided";
     await ctx.db.patch("userProfile", args.profileId, {
@@ -620,41 +945,77 @@ export async function syncAuthUserName(
 /**
  * Build the current-profile DTO from an authz-resolved viewer: strips the raw
  * `profilePic` storage id, resolves a gateway-safe `profilePicUrl`, includes
- * only active-organization memberships in deterministic order (bounded
- * fail-closed via `MAX_PROFILE_MEMBERSHIP_ROWS`), and derives the
- * display-only legacy `role` via `displayLegacyRoleForActor` (never an
+ * only active-organization memberships in deterministic order, and derives
+ * the display-only legacy `role` via `displayLegacyRoleForActor` (never an
  * authorization decision; the authz wrapper already authenticated/screened
- * the actor).
+ * the actor). Memberships are keyset-batched over `by_user` (ascending
+ * `_creationTime`/`_id`, the same order the previous in-memory sort
+ * produced) up to `MAX_PROFILE_MEMBERSHIP_SCAN` scanned rows, so profiles
+ * with >1,000 total memberships mostly pointing at archived orgs still
+ * succeed; scanning past the bound, or collecting more than
+ * `MAX_PROFILE_MEMBERSHIP_SUMMARIES` active-organization summaries, fails
+ * closed. Keyset `.take()` batches (not `.paginate()`, which allows only
+ * one paginated call per query execution) mirror
+ * `resolveDefaultOrganizationMembershipForProfile` in `./memberships`.
  */
 export async function getMyProfile(
   ctx: ProfileReadCtx,
   args: { actor: ProfileViewer },
 ): Promise<MyProfileDto> {
   const { actor } = args;
-  const memberships = assertBoundedRows(
-    await ctx.db
-      .query("memberships")
-      .withIndex("by_user", (q) => q.eq("userProfileId", actor.profile._id))
-      .take(MAX_PROFILE_MEMBERSHIP_ROWS + 1),
-    MAX_PROFILE_MEMBERSHIP_ROWS,
-    "Memberships for own-profile summary",
-  );
-  const orderedMemberships = [...memberships].sort(
-    (a, b) =>
-      a._creationTime - b._creationTime ||
-      (a._id < b._id ? -1 : a._id > b._id ? 1 : 0),
-  );
   const withOrgNames: MyProfileMembershipSummary[] = [];
-  for (const m of orderedMemberships) {
-    const org = await ctx.db.get("organizations", m.organizationId);
-    if (org?.status !== "active") continue;
-    withOrgNames.push({
-      organizationId: m.organizationId,
-      organizationName: org.name,
-      organizationSlug: org.slug,
-      role: m.role,
-      status: m.status,
-    });
+  let cursor: { creationTime: number; id: Id<"memberships"> } | null = null;
+  let scanned = 0;
+  for (;;) {
+    const rows = await ctx.db
+      .query("memberships")
+      .withIndex("by_user", (q) => {
+        const base = q.eq("userProfileId", actor.profile._id);
+        return cursor !== null
+          ? base.gte("_creationTime", cursor.creationTime)
+          : base;
+      })
+      .order("asc")
+      // Keyset cursor tie-break skips rows at or before the cursor;
+      // the index range already seeks to the cursor key.
+      // eslint-disable-next-line @convex-dev/no-filter-in-query
+      .filter((q) => {
+        if (cursor === null) return true;
+        return q.or(
+          q.gt(q.field("_creationTime"), cursor.creationTime),
+          q.and(
+            q.eq(q.field("_creationTime"), cursor.creationTime),
+            q.gt(q.field("_id"), cursor.id),
+          ),
+        );
+      })
+      .take(PROFILE_MEMBERSHIP_BATCH_SIZE);
+    for (const m of rows) {
+      scanned += 1;
+      if (scanned > MAX_PROFILE_MEMBERSHIP_SCAN) {
+        throw new ConvexError(
+          `Memberships for own-profile summary exceeds the maximum of ${MAX_PROFILE_MEMBERSHIP_SCAN} rows`,
+        );
+      }
+      const org = await ctx.db.get("organizations", m.organizationId);
+      if (org?.status !== "active") continue;
+      withOrgNames.push({
+        organizationId: m.organizationId,
+        organizationName: org.name,
+        organizationSlug: org.slug,
+        role: m.role,
+        status: m.status,
+      });
+      if (withOrgNames.length > MAX_PROFILE_MEMBERSHIP_SUMMARIES) {
+        throw new ConvexError(
+          `Active membership summaries for own-profile summary exceeds the maximum of ${MAX_PROFILE_MEMBERSHIP_SUMMARIES} rows`,
+        );
+      }
+    }
+    if (rows.length < PROFILE_MEMBERSHIP_BATCH_SIZE) break;
+    const last = rows[rows.length - 1];
+    if (last === undefined) break;
+    cursor = { creationTime: last._creationTime, id: last._id };
   }
   const defaultOrg = actor.organization;
   const { profilePic: _profilePic, ...profileWithoutRawPic } = actor.profile;
@@ -782,6 +1143,9 @@ export async function requestBanUser(
   }
   const target = await getProfileById(ctx, args.profileId);
   if (!target) throw new ConvexError("User profile not found");
+  if (target.accountDeletedAt !== undefined) {
+    throw new ConvexError("Cannot ban a deleted account");
+  }
   if (
     (target.privileges ?? []).includes("platform.admin") &&
     !isSuspendedProfile(target)

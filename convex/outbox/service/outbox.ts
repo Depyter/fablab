@@ -36,6 +36,7 @@ import {
   shouldDeferEventForOrder,
 } from "./lanes";
 import { createOutboxProviders } from "./providers";
+import { isDeadLetteredDomainEvent } from "./read";
 
 const MAX_EVENT_ATTEMPTS = 5;
 const MAX_AGGREGATE_ORDER_SCAN = 500;
@@ -56,15 +57,57 @@ function assertNow(now: number): void {
 }
 
 /**
+ * Merge a lane's fresh and retry due rows into the selection order consumed
+ * by the fair-lane allocator below. Each subgroup is creation-sorted; the
+ * merged list alternates retry/fresh (retry first) and dedupes by id, so any
+ * lane prefix of length n drawn from a lane holding both subgroups contains
+ * the oldest retry row and, by saturation of the smaller subgroup's share,
+ * roughly half retry rows — neither subgroup can starve the other across
+ * repeated runs under sustained inflow in one subgroup. Output ordering is
+ * not this list: selected rows are re-sorted by creation before emission.
+ */
+function mergeLaneSubgroupsByPriority(
+  retryRows: Array<Doc<"domainEvents">>,
+  freshRows: Array<Doc<"domainEvents">>,
+): Array<Doc<"domainEvents">> {
+  const retrySorted = retryRows.slice().sort(compareEventRows);
+  const freshSorted = freshRows.slice().sort(compareEventRows);
+  const seen = new Set<Id<"domainEvents">>();
+  const merged: Array<Doc<"domainEvents">> = [];
+  const push = (row: Doc<"domainEvents"> | undefined) => {
+    if (!row || seen.has(row._id)) return;
+    seen.add(row._id);
+    merged.push(row);
+  };
+  const longest = Math.max(retrySorted.length, freshSorted.length);
+  for (let index = 0; index < longest; index++) {
+    push(retrySorted[index]);
+    push(freshSorted[index]);
+  }
+  return merged;
+}
+
+/**
  * List due domain-event ids with fair per-lane slot reservations. State,
  * effect, and legacy rows are each queried through `by_lane_due` (legacy rows
  * match an `undefined` lane equality) so no lane can be crowded out by a
  * bounded scan or a sustained backlog in another lane.
  *
+ * Within a lane, fresh rows (`nextAttemptAt` 0) and due retry rows
+ * (`nextAttemptAt` in (0, now]) are queried as separate bounded ranges, each
+ * `take(limit)`. A single `nextAttemptAt <= now` range ordered ascending
+ * would place every fresh row (0) ahead of every retry row (> 0), so under
+ * sustained fresh inflow an older failed row — often the per-aggregate
+ * blocker deferring all newer fresh rows behind it — would never be selected
+ * (livelock). Separate subgroup queries make retries discoverable within the
+ * bounded take, and `mergeLaneSubgroupsByPriority` reserves about half of
+ * any lane's early picks for retries while fresh rows keep progressing.
+ *
  * Slots are divided evenly across lanes that still have due rows, with unused
- * quota from drained lanes redistributed to the remaining lanes. Within each
- * lane rows are selected in creation order, and state rows are emitted before
- * effect/legacy rows so state projection runs before dependent effects.
+ * quota from drained lanes redistributed to the remaining lanes. Selected
+ * rows are emitted in creation order within each lane, and state rows are
+ * emitted before effect/legacy rows so state projection runs before
+ * dependent effects.
  */
 export async function listDueDomainEventIdsService(
   ctx: Pick<QueryCtx, "db">,
@@ -72,46 +115,45 @@ export async function listDueDomainEventIdsService(
 ): Promise<Array<Id<"domainEvents">>> {
   assertLimit(args.limit);
   assertNow(args.now);
-  const stateRows = await ctx.db
-    .query("domainEvents")
-    .withIndex("by_lane_due", (q) =>
-      q.eq("lane", "state").eq("consumedAt", 0).lte("nextAttemptAt", args.now),
-    )
-    .order("asc")
-    .take(args.limit);
-  const effectRows = await ctx.db
-    .query("domainEvents")
-    .withIndex("by_lane_due", (q) =>
-      q.eq("lane", "effect").eq("consumedAt", 0).lte("nextAttemptAt", args.now),
-    )
-    .order("asc")
-    .take(args.limit);
-  // Legacy rows have no lane field. Query them directly through the same
-  // lane index using an `undefined` equality (Convex indexes missing fields
-  // as undefined) so pre-lane pending rows cannot be crowded out by a bounded
-  // `by_due` scan over newer lane rows.
-  const legacyRows = await ctx.db
-    .query("domainEvents")
-    .withIndex("by_lane_due", (q) =>
-      q
-        .eq("lane", undefined)
-        .eq("consumedAt", 0)
-        .lte("nextAttemptAt", args.now),
-    )
-    .order("asc")
-    .take(args.limit);
+  const queryLaneSubgroups = async (
+    lane: Doc<"domainEvents">["lane"],
+  ): Promise<Array<Doc<"domainEvents">>> => {
+    const freshRows = await ctx.db
+      .query("domainEvents")
+      .withIndex("by_lane_due", (q) =>
+        q.eq("lane", lane).eq("consumedAt", 0).eq("nextAttemptAt", 0),
+      )
+      .order("asc")
+      .take(args.limit);
+    const retryRows = await ctx.db
+      .query("domainEvents")
+      .withIndex("by_lane_due", (q) =>
+        q
+          .eq("lane", lane)
+          .eq("consumedAt", 0)
+          .gt("nextAttemptAt", 0)
+          .lte("nextAttemptAt", args.now),
+      )
+      .order("asc")
+      .take(args.limit);
+    return mergeLaneSubgroupsByPriority(retryRows, freshRows);
+  };
   const stateLane = {
-    rows: stateRows.slice().sort(compareEventRows),
+    rows: await queryLaneSubgroups("state"),
     offset: 0,
     selected: [] as Array<Doc<"domainEvents">>,
   };
   const effectLane = {
-    rows: effectRows.slice().sort(compareEventRows),
+    rows: await queryLaneSubgroups("effect"),
     offset: 0,
     selected: [] as Array<Doc<"domainEvents">>,
   };
+  // Legacy rows have no lane field. Query them directly through the same
+  // lane index using an `undefined` equality (Convex indexes missing fields
+  // as undefined) so pre-lane pending rows cannot be crowded out by a bounded
+  // `by_due` scan over newer lane rows.
   const legacyLane = {
-    rows: legacyRows.slice().sort(compareEventRows),
+    rows: await queryLaneSubgroups(undefined),
     offset: 0,
     selected: [] as Array<Doc<"domainEvents">>,
   };
@@ -145,10 +187,11 @@ export async function listDueDomainEventIdsService(
       slotsLeft -= take;
     }
   }
+  const stateSelected = stateLane.selected.slice().sort(compareEventRows);
   const effectAndLegacy = [...effectLane.selected, ...legacyLane.selected].sort(
     compareEventRows,
   );
-  return [...stateLane.selected, ...effectAndLegacy].map((row) => row._id);
+  return [...stateSelected, ...effectAndLegacy].map((row) => row._id);
 }
 
 export async function countDueDomainEventsService(
@@ -394,11 +437,7 @@ export async function requeueDeadLetterEventService(
   if (!event || event.organizationId !== org._id) {
     throw new ConvexError("Domain event not found in this organization");
   }
-  const isDeadLettered =
-    event.consumedAt !== 0 &&
-    (event.deadLetteredAt !== undefined ||
-      (event.attempts >= MAX_EVENT_ATTEMPTS && Boolean(event.lastError)));
-  if (!isDeadLettered) {
+  if (!isDeadLetteredDomainEvent(event)) {
     throw new ConvexError("Domain event is not dead-lettered");
   }
   await ctx.db.patch("domainEvents", event._id, {

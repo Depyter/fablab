@@ -550,11 +550,16 @@ describe("moderation unification: fileRecord fail-closed adapter and shared pipe
       );
       expect(
         await ctx.t.run((c) =>
-          adapter.applyState(c, fileId, {
-            moderationStatus: "clean",
-            moderationCategory: undefined,
-            moderationTaskId: taskId,
-          }),
+          adapter.applyState(
+            c,
+            fileId,
+            {
+              moderationStatus: "clean",
+              moderationCategory: undefined,
+              moderationTaskId: taskId,
+            },
+            organizationId,
+          ),
         ),
       ).toBe(true);
       expect(

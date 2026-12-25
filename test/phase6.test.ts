@@ -1056,8 +1056,14 @@ describe("Phase 6 reporting exports", () => {
     expect(paymentLines[1]).toContain(
       `${b2Payment.paymentId},${b2.bookingId},payment,,6000,cash,"'=1+1,ref",recorded,`,
     );
-    expect(paymentLines[2]).toContain(
-      `,${b2.bookingId},refund,${b2Payment.paymentId},1000,cash,"refund:=1+1,ref",recorded,`,
+    // Keyless refunds now get a unique generated reference per call:
+    // `refund:<paymentReference>:<priorRefundCount>:<timestamp>`. Assert the
+    // CSV row structure, amount, and status, plus the reference prefix and
+    // generated suffix format, rather than the exact pre-idempotency string.
+    expect(paymentLines[2]).toMatch(
+      new RegExp(
+        `^[^,]+,${b2.bookingId},refund,${b2Payment.paymentId},1000,cash,"refund:=1\\+1,ref:\\d+:\\d+",recorded,`,
+      ),
     );
     expect(paymentLines[3]).toContain(
       `${b3Payment.paymentId},${b3.bookingId},payment,,10000,bank,full-1,recorded,`,

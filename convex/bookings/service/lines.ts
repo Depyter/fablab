@@ -49,8 +49,10 @@ import {
   loadBooking,
   MAX_BOOKING_CHILD_ROWS,
 } from "./bookingsManage";
-import { listPaymentIntentDocsByBooking } from "./paymentIntents";
-import { listPaymentsByBooking, sumCommittedPayments } from "./payments";
+import {
+  sumCommittedPaymentsByBooking,
+  sumReservedIntentCentsByBooking,
+} from "./paymentMath";
 
 const DAY_MS = 86_400_000;
 const MAX_LINE_DURATION_MS = 31 * DAY_MS;
@@ -676,8 +678,15 @@ function requireNonNegativeInt(value: number, field: string): number {
 }
 
 function assertLineWindow(startsAt: number, endsAt: number): void {
-  if (!Number.isSafeInteger(startsAt) || !Number.isSafeInteger(endsAt)) {
-    throw new ConvexError("startsAt and endsAt must be epoch-ms safe integers");
+  if (
+    !Number.isSafeInteger(startsAt) ||
+    !Number.isSafeInteger(endsAt) ||
+    Math.abs(startsAt) > MAX_EPOCH_MS ||
+    Math.abs(endsAt) > MAX_EPOCH_MS
+  ) {
+    throw new ConvexError(
+      "startsAt and endsAt must be epoch-ms safe integers within Date range",
+    );
   }
   if (endsAt <= startsAt) {
     throw new ConvexError("End time must be after start time.");
@@ -691,6 +700,63 @@ function assertNotPast(startsAt: number, allowPastBooking?: boolean): void {
   if (!allowPastBooking && startsAt < Date.now()) {
     throw new ConvexError("Cannot book a date or time in the past.");
   }
+}
+
+/**
+ * Distinct-material cardinality for a single line, capped at
+ * `MAX_BOOKING_CHILD_ROWS` -- the same per-line bound the read paths enforce,
+ * so a repriced line stays readable. Returns the distinct count (the rows
+ * that would be inserted); duplicates are rejected by the caller.
+ */
+function assertDistinctLineMaterialsWithinCap(
+  materials: ReadonlyArray<{ materialId: Id<"catalogMaterials"> }>,
+): number {
+  const distinctCount = new Set(materials.map((m) => m.materialId)).size;
+  if (distinctCount > MAX_BOOKING_CHILD_ROWS) {
+    throw new ConvexError(
+      `Booking line materials exceeds the maximum of ${MAX_BOOKING_CHILD_ROWS} rows`,
+    );
+  }
+  return distinctCount;
+}
+
+/**
+ * Total booking material rows on every line except `excludeLineId`, bounded
+ * per line by `MAX_BOOKING_CHILD_ROWS` (legacy over-cap lines fail closed).
+ * Used to enforce the whole-booking material-row cap before a line's
+ * materials are replaced.
+ */
+async function countBookingMaterialRowsExcludingLine(
+  ctx: Pick<MutationCtx, "db">,
+  booking: Doc<"bookings">,
+  excludeLineId: Id<"bookingLines">,
+): Promise<number> {
+  const lines = assertBoundedRows(
+    await ctx.db
+      .query("bookingLines")
+      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking lines for booking",
+  );
+  let total = 0;
+  for (const line of lines) {
+    if (line._id === excludeLineId) continue;
+    if (line.organizationId !== booking.organizationId) continue;
+    const rows = assertBoundedRows(
+      await ctx.db
+        .query("bookingMaterials")
+        .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
+        .take(MAX_BOOKING_CHILD_ROWS + 1),
+      MAX_BOOKING_CHILD_ROWS,
+      "Booking materials for line",
+    );
+    total += rows.filter(
+      (row) => row.organizationId === booking.organizationId,
+    ).length;
+    if (total > MAX_BOOKING_CHILD_ROWS) return total;
+  }
+  return total;
 }
 
 async function loadEventTypeForBooking(
@@ -844,39 +910,60 @@ function safeAddCents(a: number, b: number, label: string): number {
   return safeMoneyCall(() => safeAddMoney(a, b, label));
 }
 
+/**
+ * Re-throw a streamed aggregate overflow with this module's established
+ * message (callers/tests match on it); all other errors pass through.
+ */
+function throwAggregateOverflow(error: unknown, message: string): never {
+  if (
+    error instanceof Error &&
+    error.message.includes("exceeds safe integer range")
+  ) {
+    throw new ConvexError(message);
+  }
+  throw error;
+}
+
 async function committedPaymentNetCents(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
 ): Promise<number> {
-  const payments = await listPaymentsByBooking(ctx, {
-    organizationId: booking.organizationId,
-    bookingId: booking._id,
-  });
-  const sum = sumCommittedPayments(payments);
-  if (!Number.isSafeInteger(sum)) {
-    throw new ConvexError("Committed payment net exceeds safe integer range");
+  // Streamed committed aggregate: void/unverified history of any size is
+  // skipped in batches instead of failing closed at the listing cap. Void
+  // rows are ignored; non-void rows net payments minus refunds, scoped to
+  // the booking's organization.
+  try {
+    return await sumCommittedPaymentsByBooking(ctx, {
+      bookingId: booking._id,
+      organizationId: booking.organizationId,
+    });
+  } catch (error) {
+    return throwAggregateOverflow(
+      error,
+      "Committed payment net exceeds safe integer range",
+    );
   }
-  return sum;
 }
 
 async function reservedIntentCents(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
 ): Promise<number> {
-  const now = Date.now();
-  const intents = await listPaymentIntentDocsByBooking(ctx, {
-    organizationId: booking.organizationId,
-    bookingId: booking._id,
-    status: "requiresAction",
-  });
-  let total = 0;
-  for (const intent of intents) {
-    if (intent.organizationId !== booking.organizationId) continue;
-    if (intent.status !== "requiresAction") continue;
-    if (intent.expiresAt <= now) continue;
-    total = safeAddCents(total, intent.amountCents, "reserved payment intents");
+  // Streamed reservation sum: terminal/expired intent history of any size
+  // is skipped in batches instead of failing closed at the listing cap.
+  // Only unexpired requiresAction rows in the booking's organization count.
+  try {
+    return await sumReservedIntentCentsByBooking(ctx, {
+      bookingId: booking._id,
+      organizationId: booking.organizationId,
+      now: Date.now(),
+    });
+  } catch (error) {
+    return throwAggregateOverflow(
+      error,
+      "reserved payment intents exceeds safe integer range",
+    );
   }
-  return total;
 }
 
 async function recomputeBookingTotal(
@@ -960,6 +1047,20 @@ export async function addBookingLine(
   assertBookingLinesEditable(booking);
   assertLineWindow(args.startsAt, args.endsAt);
   assertNotPast(args.startsAt, args.allowPastBooking);
+  // Adding a line must keep the booking within the read-path line cap.
+  const existingLines = assertBoundedRows(
+    await ctx.db
+      .query("bookingLines")
+      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking lines for booking",
+  );
+  if (existingLines.length >= MAX_BOOKING_CHILD_ROWS) {
+    throw new ConvexError(
+      `Booking lines exceeds the maximum of ${MAX_BOOKING_CHILD_ROWS} rows`,
+    );
+  }
   const eventType = await loadEventTypeForBooking(ctx, booking);
   if (!eventType?.priceBookId) {
     throw new ConvexError(
@@ -1242,7 +1343,11 @@ export async function updateBookingLinePricing(
     0,
   );
   let newRows: Array<NewMaterialRow> | null = null;
+  let distinctNewMaterialCount: number | null = null;
   if (args.materialsUsed !== undefined) {
+    distinctNewMaterialCount = assertDistinctLineMaterialsWithinCap(
+      args.materialsUsed,
+    );
     const seen = new Set<Id<"catalogMaterials">>();
     newRows = [];
     let materialTotal = 0;
@@ -1294,6 +1399,20 @@ export async function updateBookingLinePricing(
       materialTotal,
       "materialCostCents",
     );
+  }
+  if (newRows !== null && distinctNewMaterialCount !== null) {
+    // Whole-booking material cap, checked before any stock delta, delete, or
+    // insert below so a rejected reprice persists nothing.
+    const otherMaterialRows = await countBookingMaterialRowsExcludingLine(
+      ctx,
+      booking,
+      line._id,
+    );
+    if (otherMaterialRows + distinctNewMaterialCount > MAX_BOOKING_CHILD_ROWS) {
+      throw new ConvexError(
+        `Booking material rows exceeds the maximum of ${MAX_BOOKING_CHILD_ROWS} rows`,
+      );
+    }
   }
   const newQuantities = new Map<Id<"catalogMaterials">, number>();
   if (newRows) {

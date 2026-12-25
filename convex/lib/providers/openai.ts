@@ -412,15 +412,25 @@ async function invokeOpenAiModeration(
     // consumption (success and error paths) so a stalled response body cannot
     // hang moderation past timeoutMs.
     return await withTimeout(config.timeoutMs, async (signal) => {
-      const response = await fetchImpl(config.endpoint, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${config.apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(request),
-        signal,
-      });
+      let response: Response;
+      try {
+        response = await fetchImpl(config.endpoint, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${config.apiKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(request),
+          signal,
+        });
+      } catch (error) {
+        // Sanitize fetchImpl-thrown errors exactly like the SDK client path:
+        // classify transient/permanent but discard raw message/cause/body
+        // (thrown values may be Errors, strings, or plain objects carrying
+        // secrets). Our own timeout (code "timeout") can only win the outer
+        // race and is preserved there, never here.
+        throw sanitizeOpenAiClientError(error);
+      }
       if (!response.ok) {
         // Drain/cancel the body best-effort inside the timeout boundary, but
         // never persist or include raw provider response bodies in errors.
@@ -460,10 +470,13 @@ async function invokeOpenAiModeration(
       );
     });
   } catch (error) {
+    // Preserve our own timeout exactly; preserve ProviderErrors constructed
+    // by this adapter (status/invalid-JSON/parse errors, already generic).
+    // Anything else (e.g. a spoofed response accessor throwing a raw value)
+    // is sanitized like the client/fetch paths — never classifyProviderError,
+    // which would preserve the raw message and cause.
     if (error instanceof ProviderError) throw error;
-    throw classifyProviderError("openai", error, {
-      fallbackKind: "transient",
-    });
+    throw sanitizeOpenAiClientError(error);
   }
 }
 
@@ -494,9 +507,7 @@ export async function moderateInputs(
       const providerError =
         error instanceof ProviderError
           ? error
-          : classifyProviderError("openai", error, {
-              fallbackKind: "transient",
-            });
+          : sanitizeOpenAiClientError(error);
       lastError = providerError;
       if (
         !isTransientProviderError(providerError) ||

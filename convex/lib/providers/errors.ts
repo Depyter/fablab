@@ -121,6 +121,49 @@ const TRANSIENT_MESSAGE_PATTERN =
 const PERMANENT_STATUS_MESSAGE_PATTERN =
   /\b(?:status\s*(?:code)?\s*[:=]?\s*|HTTP(?:\/[\d.]+)?\s+)(?:400|401|402|403|404|405|406|407|410|411|412|413|414|415|416|417|421|422|423|424|426|428|431|451)\b/i;
 
+export interface SanitizeProviderErrorMessageOptions {
+  fallback?: string;
+  maxLength?: number;
+}
+
+/**
+ * Redact, strip control characters from, collapse whitespace in, and bound a
+ * provider-supplied error/reason string before it is persisted or logged.
+ * Known credential shapes (key prefixes, Bearer tokens, `key=value` secrets),
+ * email addresses (PII), and control characters never survive; benign text
+ * is preserved verbatim apart from whitespace/control normalization. Empty or
+ * non-string input yields the fallback (default "Provider error").
+ */
+export function sanitizeProviderErrorMessage(
+  value: unknown,
+  options: SanitizeProviderErrorMessageOptions = {},
+): string {
+  const fallback = options.fallback ?? "Provider error";
+  const maxLength =
+    options.maxLength !== undefined &&
+    Number.isSafeInteger(options.maxLength) &&
+    options.maxLength > 0
+      ? options.maxLength
+      : 500;
+  const boundedFallback = fallback.slice(0, maxLength) || "Provider error";
+  if (typeof value !== "string") return boundedFallback;
+  const redacted = value
+    .replace(/\p{Cc}/gu, " ")
+    .replace(/\b(?:re|sk|rk|pk|whsec)[_-][A-Za-z0-9_-]{4,}\b/gi, "[redacted]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replace(
+      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|authorization|password)\b(\s*[:=]\s*)[^\s,;]+/gi,
+      "$1$2[redacted]",
+    )
+    .replace(
+      /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+      "[redacted]",
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+  return (redacted || boundedFallback).slice(0, maxLength);
+}
+
 export function classifyProviderError(
   provider: string,
   error: unknown,

@@ -901,7 +901,7 @@ const GENERATED_AUTH_MATRIX: ReadonlyArray<GeneratedAuthMatrixEndpoint> = [
     module: "filesGateway.files",
     file: "convex/filesGateway/files.ts",
     exportName: "trackUpload",
-    wrapper: "authzMutation",
+    wrapper: "authzAction",
     public: false,
   },
   {

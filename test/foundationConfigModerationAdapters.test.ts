@@ -1864,8 +1864,20 @@ describe("resolved-address and egress policy", () => {
             Status: 0,
             Answer:
               type === "A"
-                ? [{ type: 1, data: "10.0.0.7" }]
-                : [{ type: 28, data: "fd00::7" }],
+                ? [
+                    {
+                      name: "webhook.example.com",
+                      type: 1,
+                      data: "10.0.0.7",
+                    },
+                  ]
+                : [
+                    {
+                      name: "webhook.example.com",
+                      type: 28,
+                      data: "fd00::7",
+                    },
+                  ],
           }),
           { status: 200 },
         );
@@ -1969,7 +1981,10 @@ describe("resolved-address and egress policy", () => {
       return new Response(
         JSON.stringify({
           Status: 0,
-          Answer: type === "A" ? [{ type: 1, data: "10.0.0.9" }] : [],
+          Answer:
+            type === "A"
+              ? [{ name: "webhook.example.com", type: 1, data: "10.0.0.9" }]
+              : [],
         }),
         { status: 200 },
       );
