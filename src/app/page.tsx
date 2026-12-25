@@ -21,12 +21,12 @@ export default function HomePage() {
         )}
       />
 
-      <section className="flex flex-1 flex-col items-center justify-center gap-5 px-6 py-16 text-center [font-variant-caps:small-caps]">
+      <section className="flex flex-1 flex-col items-center justify-center gap-5 px-6 py-16 text-center">
         <h1 className="max-w-4xl text-5xl leading-[0.9] font-black tracking-tighter text-black sm:text-7xl lg:text-8xl">
-          Building something here
+          building something here
         </h1>
         <p className="text-lg font-bold tracking-tight text-black/60 sm:text-xl">
-          Come back later
+          come back later
         </p>
       </section>
 
