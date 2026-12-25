@@ -24,7 +24,7 @@ bun run check                    # Biome + ESLint
 bun run typecheck                # tsc --noEmit (strict + noUncheckedIndexedAccess)
 ```
 
-Latest snapshot (2026-12-25, `backend-review`): **133 test files / 1456 tests
+Latest snapshot (2026-12-25, `backend-review`): **140 test files / 1514 tests
 pass**; `verify:kernel` **23 files / 335 tests**; auth matrix generated contract
 **156 endpoints across 37 modules (6 `publicQuery`; 64 runtime representatives)**;
 conformance static audit **14 pass / 0 fail / 1 warn** (accepted
@@ -37,13 +37,21 @@ Coverage (2026-12-25, `bunx vitest run --coverage --coverage.reporter=text
 --coverage.include='convex/**/*.ts' --coverage.include='shared/**/*.ts'`
 with `--testTimeout=180000` because the endpoint-inventory TS-checker test is
 slow under v8 instrumentation (it carries an explicit 180s timeout); the run
-passed 133 files / 1456 tests):
+passed 140 files / 1514 tests):
 
 | Scope                 | Statements | Branches | Functions |  Lines |
 | --------------------- | ---------: | -------: | --------: | -----: |
-| `convex/` + `shared/` |     93.98% |   89.31% |    98.57% | 95.30% |
+| `convex/` + `shared/` |     93.98% |   89.35% |    98.57% | 95.30% |
 | `convex/`             |     95.53% |   97.82% |      100% | 96.33% |
 | `shared/`             |     98.04% |   95.77% |    99.61% | 99.12% |
+
+Deterministic simulation suites live in `test/simulation/` (seeded PRNG +
+fake clock + semantic trace hashing): bookings/stock/seats/payments,
+outbox/reconciliation liveness over 30s ticks, identity/comms
+authz+moderation, files/moderation leases+claims, events/catalog
+seats/stock/quotes, and Quint ITF trace determinism for all 7 specs. The
+same seed must reproduce identical trace hashes across fresh instances;
+different seeds must diverge.
 
 ### Backend-review adversarial hardening follow-up (2026-12-25)
 
@@ -217,7 +225,7 @@ coverage snapshots were retired here to avoid claiming stale freshness).
   adding test files/tests requires refreshing `verification/results.json` +
   the evidence counts in `docs/rebuild-progress.md` with
   `bun run verify:conformance:heavy` (enforced by `verify:conformance`).
-  Keep docs counts aligned: `test:once` **133 files / 1456 tests**,
+  Keep docs counts aligned: `test:once` **140 files / 1514 tests**,
   `verify:kernel` **23 files / 335 tests**, conformance static **14 pass / 0
   fail / 1 warn**, selftest **52/52**.
 - Adding a client-callable endpoint requires updating
