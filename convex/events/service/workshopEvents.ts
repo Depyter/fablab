@@ -21,6 +21,9 @@ import { isModerationVisible } from "../../lib/moderationState";
 import { getSafeProfilePicUrl } from "../../lib/profileHelpers";
 
 const MAX_OCCURRENCE_SCAN = 500;
+/** Lookback before todayStart scanned in upcoming-only mode for occurrences
+ * that started yesterday but are still running today (span-over-midnight). */
+const SPAN_LOOKBACK_MS = 24 * 60 * 60 * 1000;
 const MAX_BOOKINGS_PER_OCCURRENCE = 500;
 const MAX_REGISTRATIONS_PER_OCCURRENCE = 500;
 const MAX_RETURNED = 50;
@@ -135,6 +138,26 @@ export async function listWorkshopEventsForViewer(
         .query("occurrences")
         .withIndex("by_org_start", (q) =>
           q.eq("organizationId", organizationId).gte("startsAt", todayStart),
+        )
+        .order("asc")
+        .take(MAX_OCCURRENCE_SCAN)),
+    );
+  }
+  if (status === "upcoming") {
+    // Span-over-midnight lookback (upcoming-only mode has no past scan to
+    // surface still-running rows): occurrences starting in the 24h before
+    // todayStart whose endsAt > todayStart are current/upcoming. Bounded
+    // separately so yesterday's rows cannot crowd out future rows; the
+    // classification below drops lookback rows that already ended.
+    // In "all"/"past" modes the past scan below already covers this window.
+    occurrenceRows.push(
+      ...(await ctx.db
+        .query("occurrences")
+        .withIndex("by_org_start", (q) =>
+          q
+            .eq("organizationId", organizationId)
+            .gte("startsAt", todayStart - SPAN_LOOKBACK_MS)
+            .lt("startsAt", todayStart),
         )
         .order("asc")
         .take(MAX_OCCURRENCE_SCAN)),
@@ -432,9 +455,15 @@ export async function listWorkshopEventsForViewer(
       availableMaterials,
       attendees,
     };
-    if (occurrence.startsAt >= todayStart) {
-      upcoming.push(view);
-    } else {
+    // Span-over-midnight: a still-running occurrence (endsAt > todayStart,
+    // even when it started before today) is upcoming/current, never past.
+    // The requested status filter is honored: past-only queries exclude
+    // still-running rows entirely, upcoming-only queries exclude rows that
+    // already ended in the lookback window.
+    const isCurrentOrUpcoming = occurrence.endsAt > todayStart;
+    if (isCurrentOrUpcoming) {
+      if (status !== "past") upcoming.push(view);
+    } else if (status === "all" || status === "past") {
       past.push(view);
     }
   }

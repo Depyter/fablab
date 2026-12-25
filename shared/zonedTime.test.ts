@@ -6,6 +6,8 @@ import {
   wallPartsAt,
   wallTimeToEpoch,
   zonedDayBounds,
+  zonedDayStart,
+  zoneFormatterCacheSize,
 } from "./zonedTime";
 
 const H = 3_600_000;
@@ -14,6 +16,22 @@ function utc(iso: string): number {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) throw new Error(`invalid ISO timestamp: ${iso}`);
   return ms;
+}
+
+/** Epoch ms for a UTC wall time, via setUTCFullYear (no Date.UTC 0-99 trap). */
+function utcEpoch(
+  year: number,
+  month: number,
+  day: number,
+  hour = 0,
+  minute = 0,
+  second = 0,
+): number {
+  const d = new Date(0);
+  d.setUTCHours(0, 0, 0, 0);
+  d.setUTCFullYear(year, month - 1, day);
+  d.setUTCHours(hour, minute, second, 0);
+  return d.getTime();
 }
 
 describe("zonedDayBounds", () => {
@@ -307,5 +325,221 @@ describe("expandRecurrenceZoned exdate millisecond tolerance (L5)", () => {
       utc("2026-05-02T13:00:00.500Z"),
       utc("2026-05-04T13:00:00.500Z"),
     ]);
+  });
+});
+
+describe("era handling for year 0 / BC years (L1)", () => {
+  it("wallPartsAt converts BC years to astronomical years, AD unchanged", () => {
+    expect(wallPartsAt(utcEpoch(0, 6, 15, 12), "UTC")).toEqual({
+      year: 0, // 1 BC
+      month: 6,
+      day: 15,
+      hour: 12,
+      minute: 0,
+      second: 0,
+    });
+    expect(wallPartsAt(utcEpoch(-43, 6, 15, 12), "UTC")).toEqual({
+      year: -43, // 44 BC
+      month: 6,
+      day: 15,
+      hour: 12,
+      minute: 0,
+      second: 0,
+    });
+    expect(wallPartsAt(utcEpoch(1, 6, 15, 12), "UTC").year).toBe(1);
+  });
+
+  it("zonedDayBounds contains the input for years 0 and -43", () => {
+    for (const year of [0, -43]) {
+      for (const timeZone of ["UTC", "Europe/Warsaw"]) {
+        const ts = utcEpoch(year, 6, 15, 12);
+        const bounds = zonedDayBounds(timeZone, ts);
+        expect(bounds.startMs).toBeLessThanOrEqual(ts);
+        expect(ts).toBeLessThan(bounds.endMs);
+        expect(wallPartsAt(bounds.startMs, timeZone)).toMatchObject({
+          year,
+          month: 6,
+          day: 15,
+          hour: 0,
+          minute: 0,
+          second: 0,
+        });
+        expect(wallPartsAt(bounds.endMs, timeZone)).toMatchObject({
+          year,
+          month: 6,
+          day: 16,
+          hour: 0,
+          minute: 0,
+          second: 0,
+        });
+      }
+    }
+  });
+
+  it("wallTimeToEpoch round-trips years 0 and -43 in UTC", () => {
+    for (const year of [0, -43]) {
+      const wall = {
+        year,
+        month: 6,
+        day: 15,
+        hour: 12,
+        minute: 34,
+        second: 56,
+      };
+      const result = wallTimeToEpoch(wall, "UTC");
+      expect(result).toEqual({
+        epochMs: utcEpoch(year, 6, 15, 12, 34, 56),
+        resolution: "exact",
+      });
+      expect(wallPartsAt(result.epochMs, "UTC")).toEqual(wall);
+    }
+  });
+
+  it("wallTimeToEpoch round-trips years 0 and -43 in a DST zone (Europe/Warsaw)", () => {
+    // Warsaw observes DST today; its historical LMT offset (+01:24) is
+    // minute-aligned, so the era conversion (not the documented
+    // sub-minute limitation in the file header) is what is exercised
+    // here. Sub-minute LMT zones such as America/New_York are excluded
+    // by that limitation.
+    for (const year of [0, -43]) {
+      const epoch = utcEpoch(year, 6, 15, 12);
+      const wall = wallPartsAt(epoch, "Europe/Warsaw");
+      expect(wall).toEqual({
+        year,
+        month: 6,
+        day: 15,
+        hour: 13,
+        minute: 24,
+        second: 0,
+      });
+      expect(wallTimeToEpoch(wall, "Europe/Warsaw")).toEqual({
+        epochMs: epoch,
+        resolution: "exact",
+      });
+    }
+  });
+
+  it("quiet hours in year 26 do not trap to 1926 (Date.UTC 0-99)", () => {
+    const ts = utcEpoch(26, 6, 15, 23);
+    const result = applyQuietHoursZoned(ts, {
+      startMinuteOfDay: 22 * 60,
+      endMinuteOfDay: 6 * 60,
+      timeZone: "UTC",
+    });
+    expect(result).toBe(utcEpoch(26, 6, 16, 6));
+    expect(wallPartsAt(result, "UTC")).toMatchObject({
+      year: 26,
+      month: 6,
+      day: 16,
+      hour: 6,
+      minute: 0,
+      second: 0,
+    });
+  });
+});
+
+describe("formatter cache bound (L9)", () => {
+  it("bounds the cache at 256 entries after >256 distinct zones and stays correct", () => {
+    const zones = Intl.supportedValuesOf("timeZone");
+    expect(zones.length).toBeGreaterThan(256);
+    const probe = utc("2026-03-15T04:34:56.000Z");
+    for (const zone of zones.slice(0, 300)) {
+      wallPartsAt(probe, zone);
+    }
+    expect(zoneFormatterCacheSize()).toBeLessThanOrEqual(256);
+
+    // Calls still correct after evictions (known fixed-offset zone).
+    expect(wallPartsAt(probe, "Asia/Manila")).toEqual({
+      year: 2026,
+      month: 3,
+      day: 15,
+      hour: 12,
+      minute: 34,
+      second: 56,
+    });
+    // And for the last flooded zone, against a fresh Intl formatter.
+    const lastZone = zones[299];
+    if (!lastZone) throw new Error("expected at least 300 supported zones");
+    const fresh = new Intl.DateTimeFormat("en-US", {
+      timeZone: lastZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    const freshParts = fresh.formatToParts(new Date(probe));
+    const get = (type: string) =>
+      Number(freshParts.find((p) => p.type === type)?.value);
+    expect(wallPartsAt(probe, lastZone)).toEqual({
+      year: get("year"),
+      month: get("month"),
+      day: get("day"),
+      hour: get("hour") % 24,
+      minute: get("minute"),
+      second: get("second"),
+    });
+  });
+
+  it("invalid zones throw repeatedly and do not grow the cache", () => {
+    const before = zoneFormatterCacheSize();
+    for (let i = 0; i < 3; i++) {
+      expect(() => wallPartsAt(0, "Invalid/Zone")).toThrow(/Invalid time zone/);
+    }
+    expect(zoneFormatterCacheSize()).toBe(before);
+  });
+});
+
+describe("zonedDayStart on a midnight-transition spring day (L10)", () => {
+  it("America/Santiago 2026-09-06 starts at 01:00 local (23-hour day)", () => {
+    const ts = utc("2026-09-06T12:00:00.000Z");
+    const start = zonedDayStart(ts, "America/Santiago");
+    expect(wallPartsAt(start, "America/Santiago")).toEqual({
+      year: 2026,
+      month: 9,
+      day: 6,
+      hour: 1,
+      minute: 0,
+      second: 0,
+    });
+    const bounds = zonedDayBounds("America/Santiago", ts);
+    expect(bounds.startMs).toBe(start);
+    expect(bounds.endMs - bounds.startMs).toBe(23 * H);
+  });
+});
+
+describe("sub-minute historical offsets: documented limitation (L2)", () => {
+  // Pinning tests: sub-minute LMT offsets are unsupported (see file
+  // header). If that limitation is ever lifted, these expectations
+  // must be updated deliberately, in the same change.
+  it("pins current throw behaviour for Europe/London in 1840 (LMT -00:01:15)", () => {
+    for (const wall of [
+      { year: 1840, month: 6, day: 15, hour: 12, minute: 0, second: 0 },
+      // The true LMT wall at 1840-06-15T12:00Z:
+      { year: 1840, month: 6, day: 15, hour: 11, minute: 58, second: 45 },
+    ]) {
+      expect(() => wallTimeToEpoch(wall, "Europe/London")).toThrow(
+        /Nonexistent/,
+      );
+      expect(() =>
+        wallTimeToEpoch(wall, "Europe/London", { onGap: "shift-forward" }),
+      ).toThrow(/Cannot resolve/);
+    }
+  });
+
+  it("pins current throw behaviour for Africa/Monrovia in 1970 (LMT -00:44:30)", () => {
+    const wall = {
+      year: 1970,
+      month: 6,
+      day: 15,
+      hour: 12,
+      minute: 0,
+      second: 0,
+    };
+    expect(() => wallTimeToEpoch(wall, "Africa/Monrovia")).toThrow(
+      /Nonexistent/,
+    );
   });
 });

@@ -231,6 +231,83 @@ async function quietDeferredAt(
   });
 }
 
+const QUIET_RECOMPUTE_PAGE_SIZE = 100;
+const QUIET_RECOMPUTE_MAX_BATCHES = 20; // up to 2000 pending rows per call
+
+/** Arguments for {@link recomputeQuietDeferredNotificationsForOrg}. */
+export interface RecomputeQuietDeferredNotificationsForOrgArgs {
+  organizationId: Id<"organizations">;
+}
+
+/** Outcome of a quiet-hours retroactive recompute pass. */
+export interface RecomputeQuietDeferredNotificationsResult {
+  /** Pending notification rows scanned (within the bounded batches). */
+  scanned: number;
+  /** Rows whose `nextAttemptAt` was pulled earlier under the new settings. */
+  pulledEarlier: number;
+  /** True when more pending rows remain beyond the bounded batches. */
+  truncated: boolean;
+}
+
+/**
+ * Retroactively recompute quiet-deferred `nextAttemptAt` for one
+ * organization's pending notifications after a quiet-hours settings change
+ * (L7). Streams keyset batches (100-row pages over `by_org_status`,
+ * pending only, at most 2000 rows) and, for each never-attempted row
+ * (`attempts === 0`, so retry backoff rows are never pulled earlier),
+ * recomputes the deferral from the row's stored intended `fireAt` under
+ * the *current* settings via `quietDeferredAt`. A row is patched only
+ * when the recomputed time is strictly earlier than its current
+ * `nextAttemptAt` (loosened settings pull delivery earlier — e.g. to
+ * `fireAt` itself when quiet hours are disabled — while tightened
+ * settings leave rows unchanged; the delivery worker's recheck still
+ * defers at send time). Returns scan/pull counts plus `truncated` when
+ * the bounded batches stopped before the pending set was exhausted.
+ */
+export async function recomputeQuietDeferredNotificationsForOrg(
+  ctx: WriteDbCtx,
+  args: RecomputeQuietDeferredNotificationsForOrgArgs,
+): Promise<RecomputeQuietDeferredNotificationsResult> {
+  let scanned = 0;
+  let pulledEarlier = 0;
+  let cursor: string | null = null;
+  let truncated = false;
+  for (let batch = 0; batch < QUIET_RECOMPUTE_MAX_BATCHES; batch++) {
+    const page = await ctx.db
+      .query("notifications")
+      .withIndex("by_org_status", (q) =>
+        q.eq("organizationId", args.organizationId).eq("status", "pending"),
+      )
+      .paginate({ numItems: QUIET_RECOMPUTE_PAGE_SIZE, cursor });
+    for (const row of page.page) {
+      scanned++;
+      // Retry-backoff rows (attempts >= 1) have a provider-failure
+      // schedule, not a quiet deferral; never pull them earlier here.
+      if (row.attempts !== 0) continue;
+      const candidate = await quietDeferredAt(
+        ctx,
+        args.organizationId,
+        row.fireAt,
+      );
+      if (candidate < row.nextAttemptAt) {
+        await ctx.db.patch("notifications", row._id, {
+          nextAttemptAt: candidate,
+        });
+        pulledEarlier++;
+      }
+    }
+    if (page.isDone) {
+      cursor = null;
+      break;
+    }
+    cursor = page.continueCursor;
+    if (batch === QUIET_RECOMPUTE_MAX_BATCHES - 1) {
+      truncated = true;
+    }
+  }
+  return { scanned, pulledEarlier, truncated };
+}
+
 const CANCEL_DRAIN_PAGE_SIZE = 100;
 const CANCEL_DRAIN_INLINE_BATCHES = 20; // up to 2000 rows per mutation
 

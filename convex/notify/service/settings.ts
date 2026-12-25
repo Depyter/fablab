@@ -8,6 +8,7 @@ import { ConvexError } from "convex/values";
 import type { Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { writeAudit } from "../../lib/audit";
+import { recomputeQuietDeferredNotificationsForOrg } from "./queue";
 
 type SettingsDbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 
@@ -129,6 +130,21 @@ export async function upsertNotificationSettingsForOrg(
     await ctx.db.insert("notificationSettings", {
       organizationId: args.organizationId,
       ...values,
+    });
+  }
+  // L7 retroactivity: when quiet-hours fields changed (vs the prior row,
+  // or the defaults when no row existed), pull already-deferred pending
+  // notifications earlier under the new window. Tightened windows leave
+  // rows unchanged (patch-only-if-earlier); the delivery recheck still
+  // defers at send time.
+  const previousQuiet = existing ?? DEFAULT_NOTIFICATION_SETTINGS;
+  const quietChanged =
+    previousQuiet.quietHoursEnabled !== args.quietHoursEnabled ||
+    previousQuiet.quietHoursStartMinute !== args.quietHoursStartMinute ||
+    previousQuiet.quietHoursEndMinute !== args.quietHoursEndMinute;
+  if (quietChanged) {
+    await recomputeQuietDeferredNotificationsForOrg(ctx, {
+      organizationId: args.organizationId,
     });
   }
   await writeAudit(ctx, {

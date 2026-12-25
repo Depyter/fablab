@@ -33,6 +33,7 @@ import {
   claimGatewayFileIds,
   resolveFileRefsForStorageIds,
 } from "../../filesGateway/service";
+import { getOrganizationById } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
 import {
@@ -201,7 +202,13 @@ export interface CreateEventTypeArgs {
   name: string;
   slug?: string;
   description: string;
-  timeZone: string;
+  /**
+   * Event-type IANA zone (owns recurrence/availability/weekday semantics —
+   * see docs/contexts.md "Zone sources"). When undefined/empty/whitespace,
+   * defaults to the organization's timeZone; an explicitly supplied zone is
+   * preserved as-is (no equality with the org zone is forced).
+   */
+  timeZone?: string;
   durationMinutes: number;
   capacity: number;
   recurrenceFreq?: "daily" | "weekly" | "monthly" | "yearly";
@@ -1363,7 +1370,18 @@ export async function createEventType(
   args: CreateEventTypeArgs,
 ): Promise<{ eventTypeId: Id<"eventTypes"> }> {
   const organizationId = args.organizationId;
-  assertValidTimeZone(args.timeZone);
+  // Zone-source decision (docs/contexts.md): recurrence/availability/weekday
+  // semantics follow the event-type zone. An omitted/empty zone defaults to
+  // the organization's zone instead of relying on caller luck; an explicitly
+  // supplied zone is preserved (never forced to equal the org zone).
+  const suppliedTimeZone = args.timeZone?.trim();
+  let timeZone = suppliedTimeZone;
+  if (!timeZone) {
+    const org = await getOrganizationById(ctx, organizationId);
+    if (!org) throw new ConvexError("Organization not found");
+    timeZone = org.timeZone.trim();
+  }
+  assertValidTimeZone(timeZone);
   const category =
     args.category !== undefined ? normalizeCategory(args.category) : undefined;
   const tags = args.tags !== undefined ? normalizeTags(args.tags) : undefined;
@@ -1420,7 +1438,7 @@ export async function createEventType(
     name,
     slug,
     description: args.description,
-    timeZone: args.timeZone,
+    timeZone,
     durationMinutes: args.durationMinutes,
     capacity: args.capacity,
     recurrenceFreq: args.recurrenceFreq,

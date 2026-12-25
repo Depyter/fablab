@@ -2,6 +2,17 @@
 // Fixed-offset math lives in schedule.ts/labTime.ts; this module handles
 // real zones with DST. Verified inside real Convex isolates 2026-12-20:
 // full tzdata present (NY -300/-240 across DST, gap/overlap correct).
+//
+// Supported range / offset precision:
+// - Wall years are astronomical years (year 0 = 1 BC, year -43 = 44 BC);
+//   Intl BC era years are converted accordingly in wallPartsAt.
+// - Minute-aligned UTC offsets are assumed (getTimezoneOffsetMinutes
+//   rounds to whole minutes). Historical zones with sub-minute offsets
+//   — pre-1972 local mean time such as Europe/London in 1840
+//   (-00:01:15) or Africa/Monrovia in 1970 (-00:44:30) — may therefore
+//   throw or misresolve instead of resolving exactly. That is an
+//   accepted, documented limitation; minute-aligned (modern) dates are
+//   unaffected.
 
 import { isValidWindow, type TimeWindow } from "./availability";
 import { type RecurrenceRule, validateRecurrenceRule } from "./schedule";
@@ -109,12 +120,22 @@ export interface WallTimeParts {
 }
 
 const partsFormatters = new Map<string, Intl.DateTimeFormat>();
+const MAX_PARTS_FORMATTERS = 256;
+
+/** Test/observability hook: current formatter-cache entry count. */
+export function zoneFormatterCacheSize(): number {
+  return partsFormatters.size;
+}
 
 function formatter(timeZone: string): Intl.DateTimeFormat {
   let f = partsFormatters.get(timeZone);
   if (!f) {
+    // Constructing the formatter throws for invalid zones, before
+    // anything is cached, so invalid zones are never retained (and
+    // re-throw on every call).
     f = new Intl.DateTimeFormat("en-US", {
       timeZone,
+      era: "short",
       year: "numeric",
       month: "2-digit",
       day: "2-digit",
@@ -124,6 +145,12 @@ function formatter(timeZone: string): Intl.DateTimeFormat {
       hourCycle: "h23",
     });
     partsFormatters.set(timeZone, f);
+    // Bound the cache: evict oldest entries (Map insertion order) first.
+    while (partsFormatters.size > MAX_PARTS_FORMATTERS) {
+      const oldest = partsFormatters.keys().next().value;
+      if (oldest === undefined) break;
+      partsFormatters.delete(oldest);
+    }
   }
   return f;
 }
@@ -133,8 +160,14 @@ export function wallPartsAt(epochMs: number, timeZone: string): WallTimeParts {
   const parts = formatter(timeZone).formatToParts(new Date(epochMs));
   const get = (type: string) =>
     Number(parts.find((p) => p.type === type)?.value);
+  const era = parts.find((p) => p.type === "era")?.value;
+  // Intl reports BC years in BC/AD calendar numbering (1 BC is followed
+  // by AD 1; there is no year 0). Convert BC year N to the astronomical
+  // year 1 - N (1 BC -> 0, 44 BC -> -43) so year 0 / negative years
+  // round-trip through the setUTCFullYear-based math below. AD stays.
+  const year = era === "BC" || era === "BCE" ? 1 - get("year") : get("year");
   return {
-    year: get("year"),
+    year,
     month: get("month"),
     day: get("day"),
     // Intl can emit hour "24" at midnight in some environments; normalize.
@@ -294,7 +327,16 @@ export function wallTimeToEpoch(
   return { epochMs: first, resolution: "gap-shifted" };
 }
 
-/** Epoch ms of local midnight containing `epochMs` in `timeZone` (gap-shifted if midnight is skipped). */
+/**
+ * Epoch ms of local midnight containing `epochMs` in `timeZone`
+ * (gap-shifted if midnight is skipped).
+ *
+ * On days where DST springs forward at midnight (e.g. America/Santiago
+ * or Pacific/Havana), local midnight does not exist: the day starts at
+ * 01:00 local instead (a 23-hour day), via gap-shift-forward.
+ * Containment still holds, but consumers must not assume the start
+ * wall hour is 0 on such days.
+ */
 export function zonedDayStart(epochMs: number, timeZone: string): number {
   const w = wallPartsAt(epochMs, timeZone);
   return wallTimeToEpoch({ ...w, hour: 0, minute: 0, second: 0 }, timeZone, {
@@ -373,7 +415,8 @@ export function applyQuietHoursZoned(
       ? minuteOfDay >= s && minuteOfDay < e
       : minuteOfDay >= s || minuteOfDay < e;
   if (!inQuiet) return ts;
-  const endDate = new Date(Date.UTC(w.year, w.month - 1, w.day));
+  // utcDateAt (setUTCFullYear) avoids Date.UTC's 0-99 -> 1900s trap.
+  const endDate = utcDateAt(w.year, w.month, w.day);
   if (!(e > s) && minuteOfDay >= s)
     endDate.setUTCDate(endDate.getUTCDate() + 1);
 

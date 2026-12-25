@@ -12,6 +12,16 @@ export interface ScheduledReminder extends ReminderSpec {
   fireAt: number;
 }
 
+/**
+ * Reminder offsets are absolute-elapsed minutes before `referenceTime`
+ * (L6 decision): `fireAt = referenceTime - offsetMinutesBefore * 60_000`.
+ * They are NOT wall-clock subtraction in any time zone. Across a DST
+ * transition the local wall-clock fire time therefore shifts by the
+ * offset change: e.g. 1440m before a post-spring-forward 09:00 EDT
+ * event fires at 08:00 EST wall time the prior day. Do not reinterpret
+ * an offset as "same wall time N minutes/days earlier" across a
+ * transition. Pinned by `test/reminderOffsetSemantics.test.ts`.
+ */
 export function computeReminderTimes(
   referenceTime: number,
   reminders: ReminderSpec[],

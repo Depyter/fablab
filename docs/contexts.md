@@ -103,6 +103,35 @@ scanner is hardened to catch destructured/raw `clientApi()`/`triggersApi()`
 exports (raw `getAuthUser` removed; `convex/auth.ts` scanned like every
 other module except the internal Better Auth trigger allowlist).
 
+## Zone sources (intentional split)
+
+Two zone sources exist and the split is deliberate, not drift. Each
+_concern_ uses exactly one source consistently (the rule-10 exception is
+at concern granularity, not per-computation mixing):
+
+| Concern                                                                                                        | Zone source                                      | Rationale                                                                                                                                                       |
+| -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Recurrence expansion, availability windows, weekday (`byWeekday`/`availableDays`) evaluation for an event type | **eventType zone** (`eventTypes.timeZone`)       | These are properties of the event series itself: a weekly 09:00 event stays 09:00 wall-clock in its own zone across DST, wherever the org is administered from. |
+| Quiet-hours deferral (`applyQuietHoursZoned` in notify enqueue/delivery)                                       | **organization zone** (`organizations.timeZone`) | Quiet hours are an org-wide operational policy (no staff/recipient notifications overnight), anchored to the org's local day, not to any single event's zone.   |
+| "Today" day boundaries (admin inbox today schedule, workshop upcoming/past classification)                     | **organization zone**                            | "Today" for staff operations is the org's calendar day; spans-over-midnight rows are classified by overlap with that org day.                                   |
+
+Enforcement/defaults:
+
+- `createEventType` (events service): an explicitly supplied `timeZone` is
+  preserved as-is — equality with the org zone is **not** forced (a
+  recurring event may legitimately live in another zone). When
+  `timeZone` is omitted/empty, the service defaults it from the
+  organization's `timeZone` (loaded via the identity service) instead of
+  relying on caller luck, then validates the final zone with `Intl`
+  like any explicit value. The frontend likewise defaults the org zone.
+- Rule 10 (`docs/rules.md` §1.10) says pick one kernel per domain entity
+  and never mix. That rule stays intact within each computation above:
+  recurrence math never blends zones, quiet-hours math never uses the
+  event-type zone for an org policy, and today-boundary math never uses
+  per-event zones. The documented exception is only that different
+  concerns owned by different decisions may legitimately anchor to
+  different entities (event series vs organization).
+
 ## Cross-domain integration
 
 - **Synchronous reads/writes:** call the owner context's exported service API.

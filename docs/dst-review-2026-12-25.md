@@ -424,9 +424,26 @@ Implemented on `backend-review`:
   `ubuntu-22.04` (runner tzdata still floats with GitHub runner updates;
   full pinning needs a container digest — residual).
 
-Not fixed (accepted/documented lows): L1 era handling and the quiet-hours
-`Date.UTC` residue, L2 sub-minute historical offsets, L6 absolute-elapsed
-reminder offsets, L7 quiet-hours retroactivity for queue notifications,
-L8 span-over-midnight today classification, L9 unbounded formatter cache,
-L10 midnight-transition day starts (containment holds; behaviour disclosed
-in docstrings).
+Implemented in the residuals follow-up:
+
+- **M3 decided and documented.** Zone sources are an intentional split
+  (eventType zone for recurrence/availability/weekday; org zone for quiet
+  hours and today boundaries), recorded in `docs/contexts.md`; backend
+  `createEventType` defaults an omitted zone to the org zone.
+- **L1 fixed.** BC eras convert to astronomical years in `wallPartsAt`;
+  the quiet-hours `Date.UTC` trap is replaced with `setUTCFullYear`.
+- **L9 fixed.** The zone formatter cache is bounded at 256 entries with
+  oldest-first eviction; invalid zones throw before caching.
+- **L6 decided.** Reminder offsets are absolute-elapsed minutes; the
+  semantics are documented in `shared/notifications.ts` and pinned with
+  exact-epoch spring/fall tests.
+- **L7 fixed (queue path).** Quiet-settings changes recompute deferred
+  notifications and pull `nextAttemptAt` earlier (bounded, never-attempted
+  rows only). Residue: enqueue-created rows store an already-deferred
+  `fireAt`, so partial loosening cannot recover their pre-quiet time.
+- **L8 fixed.** Admin inbox today schedule uses a 24h lookback with
+  overlap inclusion; workshop upcoming includes still-running occurrences.
+- **L10 documented** in the `zonedDayStart` docstring.
+
+Accepted documented limits: L2 sub-minute historical offsets (pre-1972;
+throws pinned by test), runner tzdata float (see M8 fix above).

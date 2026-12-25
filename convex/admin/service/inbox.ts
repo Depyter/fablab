@@ -51,6 +51,8 @@ const EXPIRING_WINDOW_MS = 10 * 60 * 1000;
 const EXPIRING_SCAN_LIMIT = 500;
 const SCAN_LIMIT = 200;
 const NOTIFICATION_SCAN_LIMIT = 100;
+/** Lookback before todayStart for span-over-midnight today rows. */
+const TODAY_SPAN_LOOKBACK_MS = 24 * 60 * 60 * 1000;
 const TODAY_LINE_SCAN_LIMIT = 200;
 const TODAY_OCCURRENCE_SCAN_LIMIT = 50;
 const TODAY_OCCURRENCE_BOOKINGS_LIMIT = 25;
@@ -473,11 +475,19 @@ export async function getStaffInbox(
     expiringIntents.push(buildExpiringIntentDto(intent, bookingTitle));
   }
 
-  // Happening today: bookings whose lines (or linked occurrence) start today
-  // in the org timezone, deduped per booking and sorted by start. Cancelled /
-  // rejected bookings are dropped; completion/payment state rides along so the
-  // UI can derive the single next step per row.
+  // Happening today: bookings whose lines (or linked occurrence) overlap
+  // today in the org timezone (endsAt > dayStart && startsAt < dayEnd),
+  // including span-over-midnight rows that started yesterday. The scan
+  // window therefore starts 24h before dayStart (lookback, existing caps
+  // and truncation flags preserved); rows ending at/before dayStart or
+  // starting at/after dayEnd are filtered out below. Deduped per booking
+  // and sorted by start. Cancelled / rejected bookings are dropped;
+  // completion/payment state rides along so the UI can derive the single
+  // next step per row.
   const todayBounds = zonedDayBounds(timeZone, now);
+  const todayScanStart = todayBounds.startMs - TODAY_SPAN_LOOKBACK_MS;
+  const overlapsToday = (startsAt: number, endsAt: number): boolean =>
+    endsAt > todayBounds.startMs && startsAt < todayBounds.endMs;
   const scheduleByBooking = new Map<Id<"bookings">, ScheduleWindow>();
   const mergeScheduleWindow = (
     bookingId: Id<"bookings">,
@@ -494,18 +504,19 @@ export async function getStaffInbox(
   };
   const todayLines = await listBookingLineDocsByOrgWindow(ctx, {
     organizationId,
-    rangeStart: todayBounds.startMs,
+    rangeStart: todayScanStart,
     rangeEndExclusive: todayBounds.endMs,
     order: "asc",
     limit: TODAY_LINE_SCAN_LIMIT,
   });
   let todayScheduleScanCapped = todayLines.truncated;
   for (const line of todayLines.rows) {
+    if (!overlapsToday(line.startsAt, line.endsAt)) continue;
     mergeScheduleWindow(line.bookingId, line.startsAt, line.endsAt);
   }
   const todayOccurrences = await listOccurrenceDocsByOrgWindow(ctx, {
     organizationId,
-    rangeStart: todayBounds.startMs,
+    rangeStart: todayScanStart,
     rangeEndExclusive: todayBounds.endMs,
     order: "asc",
     limit: TODAY_OCCURRENCE_SCAN_LIMIT,
@@ -515,6 +526,7 @@ export async function getStaffInbox(
   }
   for (const occurrence of todayOccurrences.rows) {
     if (occurrence.status === "cancelled") continue;
+    if (!overlapsToday(occurrence.startsAt, occurrence.endsAt)) continue;
     const occurrenceBookings = await listBookingDocsByOccurrence(ctx, {
       occurrenceId: occurrence._id,
       organizationId,
