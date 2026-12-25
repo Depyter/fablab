@@ -13,6 +13,9 @@ const nextConfig: NextConfig = {
       { source: "/services/:path*", destination: "/", permanent: false },
       { source: "/dashboard", destination: "/", permanent: false },
       { source: "/dashboard/:path*", destination: "/", permanent: false },
+      // Auth API too, so the deployed site is fully inert (no sign-in/up
+      // endpoints reachable while the placeholder is up).
+      { source: "/api/:path*", destination: "/", permanent: false },
     ];
   },
   reactCompiler: true,
