@@ -84,6 +84,10 @@ export function ServicesSection() {
   const priceBooksQuery = useQuery(
     convexQuery(api.catalog.priceBooks.listPriceBooks, {}),
   );
+  const organizationQuery = useQuery(
+    convexQuery(api.identity.organizations.getOrganization, {}),
+  );
+  const orgTimeZone = organizationQuery.data?.timeZone;
 
   // Services container = time-based (fabrication) services. Flat-priced
   // services are workshops and live in the Workshops container below.
@@ -186,6 +190,7 @@ export function ServicesSection() {
         }}
         service={selected?.service ?? null}
         book={selected?.book}
+        orgTimeZone={orgTimeZone}
       />
     </div>
   );

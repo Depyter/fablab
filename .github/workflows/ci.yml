@@ -9,7 +9,10 @@ permissions:
 
 jobs:
   checks:
-    runs-on: ubuntu-latest
+    # Pinned runner reduces host drift, but runner tzdata still floats with
+    # GitHub runner updates; full tzdata pinning would require a container
+    # image digest (residual).
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Checkout code

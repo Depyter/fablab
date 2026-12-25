@@ -181,17 +181,32 @@ function ServiceDetails({
   );
 }
 
+/**
+ * Last-resort time zone for new/edited services. Preferences, in order:
+ * the service's own zone, then the organization zone threaded in via
+ * `orgTimeZone`. "Asia/Manila" is used only when neither is available
+ * (a caller with no organization context) — it must not silently override
+ * an organization's configured zone.
+ */
+const FALLBACK_SERVICE_TIME_ZONE = "Asia/Manila";
+
 function ServiceForm({
   service,
   book,
+  orgTimeZone,
   onDone,
   onCancel,
 }: {
   service: EventTypeRow | null;
   book: PriceBookLike | undefined;
+  /** Organization IANA zone from the caller, when available. */
+  orgTimeZone?: string;
   onDone: () => void;
   onCancel: () => void;
 }) {
+  const defaultTimeZone = orgTimeZone?.trim()
+    ? orgTimeZone.trim()
+    : FALLBACK_SERVICE_TIME_ZONE;
   const queryClient = useQueryClient();
   const createPriceBookWithItem = useConvexMutation(
     api.catalog.priceBooks.createPriceBookWithItem,
@@ -211,7 +226,7 @@ function ServiceForm({
     service?.description ?? "",
   );
   const [timeZone, setTimeZone] = React.useState(
-    service?.timeZone ?? "Asia/Manila",
+    service?.timeZone ?? defaultTimeZone,
   );
   const [durationMinutes, setDurationMinutes] = React.useState(
     service ? String(service.durationMinutes) : "60",
@@ -257,7 +272,7 @@ function ServiceForm({
           eventTypeId: service._id,
           name: trimmedName,
           description: description.trim(),
-          timeZone: timeZone.trim() || "Asia/Manila",
+          timeZone: timeZone.trim() || defaultTimeZone,
           durationMinutes: duration,
           capacity: cap,
           visibility,
@@ -311,7 +326,7 @@ function ServiceForm({
         name: trimmedName,
         slug: slug.trim() ? resolvedSlug : undefined,
         description: description.trim(),
-        timeZone: timeZone.trim() || "Asia/Manila",
+        timeZone: timeZone.trim() || defaultTimeZone,
         durationMinutes: duration,
         capacity: cap,
         visibility,
@@ -523,11 +538,18 @@ export function ServiceSidePage({
   onOpenChange,
   service,
   book,
+  orgTimeZone,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   service?: EventTypeRow | null;
   book?: PriceBookLike;
+  /**
+   * Organization IANA zone used as the default for a service without its
+   * own zone. Optional: when unavailable the form keeps its documented
+   * "Asia/Manila" last-resort fallback.
+   */
+  orgTimeZone?: string;
 }) {
   const [editing, setEditing] = React.useState(false);
   const isCreate = !service;
@@ -564,6 +586,7 @@ export function ServiceSidePage({
               <ServiceForm
                 service={service ?? null}
                 book={book}
+                orgTimeZone={orgTimeZone}
                 onDone={() => {
                   if (isCreate) onOpenChange(false);
                   else setEditing(false);

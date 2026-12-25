@@ -8,7 +8,20 @@ import { AdminRouteSkeleton } from "@/components/admin/shared/route-skeleton";
 export const Route = createFileRoute("/admin/calendar")({
   loader: async ({ context }) => {
     // Same initial week + "services" tab the page component starts with.
-    const { startTime, endTime } = weekRange(new Date());
+    // Fetch the frame first so its organization `timeZone` can bound the
+    // prefetched week in the org zone; if the frame fails, fall back to
+    // the browser-local week (the page recomputes once data arrives) and
+    // never fail the loader, matching the previous allSettled behavior.
+    let timeZone: string | undefined;
+    try {
+      const frame = await context.queryClient.ensureQueryData(
+        convexQuery(api.calendar.booking.getCalendarFrame, {}),
+      );
+      timeZone = frame.timeZone;
+    } catch {
+      timeZone = undefined;
+    }
+    const { startTime, endTime } = weekRange(new Date(), timeZone);
     await Promise.allSettled([
       context.queryClient.ensureQueryData(
         convexQuery(api.calendar.booking.getCalendarBookings, {

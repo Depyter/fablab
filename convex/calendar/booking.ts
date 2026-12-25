@@ -34,6 +34,7 @@ export const getCalendarFrame = authzQuery({
     requirePolicy(ctx.actor, "org.read");
     return await getCalendarFrameForViewer(ctx, {
       organizationId: org._id,
+      organizationTimeZone: org.timeZone,
       viewerOrgRole: ctx.actor.orgRole,
       viewerPrivileges: ctx.actor.profile.privileges,
       viewerIsStaff: actorIsStaffTier(ctx.actor),

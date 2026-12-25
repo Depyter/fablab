@@ -74,6 +74,8 @@ describe("zonedTime (IANA/DST)", () => {
       onGap: "shift-forward",
     });
     expect(shifted.resolution).toBe("gap-shifted");
+    // Shift-by-gap: 02:30 -> 03:30 EDT, not the first valid instant 03:00.
+    expect(shifted.epochMs).toBe(Date.parse("2026-03-08T07:30:00.000Z"));
     expect(wallPartsAt(shifted.epochMs, "America/New_York").hour).toBe(3);
   });
 
@@ -91,6 +93,9 @@ describe("zonedTime (IANA/DST)", () => {
       onAmbiguous: "later",
     });
     expect(earlier.resolution).toBe("ambiguous-earlier");
+    expect(later.resolution).toBe("ambiguous-later");
+    expect(earlier.epochMs).toBe(Date.parse("2026-11-01T05:30:00.000Z"));
+    expect(later.epochMs).toBe(Date.parse("2026-11-01T06:30:00.000Z"));
     expect(later.epochMs - earlier.epochMs).toBe(H);
     expect(() =>
       wallTimeToEpoch(overlap, "America/New_York", { onAmbiguous: "reject" }),

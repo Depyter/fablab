@@ -24,7 +24,10 @@ jobs:
   deploy:
     needs: verify
     if: github.actor != 'dependabot[bot]'
-    runs-on: ubuntu-latest
+    # Pinned runner reduces host drift, but runner tzdata still floats with
+    # GitHub runner updates; full tzdata pinning would require a container
+    # image digest (residual).
+    runs-on: ubuntu-22.04
     timeout-minutes: 20
 
     environment:

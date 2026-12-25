@@ -193,7 +193,9 @@ export interface WallTimeResult {
 /**
  * Convert a wall-clock time in `timeZone` to epoch ms.
  * - DST gap (nonexistent local time): with onGap:"reject" (default) throws;
- *   with "shift-forward" returns the first valid instant after the gap.
+ *   with "shift-forward" shifts forward by the gap duration, preserving the
+ *   minutes past the gap start (e.g. 02:30 in a 02:00-03:00 gap -> 03:30),
+ *   rather than returning the first valid instant after the gap.
  * - DST overlap (ambiguous): onAmbiguous "earlier" (default) picks the first
  *   occurrence, "later" the second, "reject" throws.
  */
@@ -222,12 +224,34 @@ export function wallTimeToEpoch(
   assertZonedTimestamp(base, "wall time");
 
   // Collect every offset the zone has near this wall time, then keep the
-  // candidate instants whose wall parts round-trip exactly.
+  // candidate instants whose wall parts round-trip exactly. Offsets are
+  // gathered by fixed-point iteration from several starting guesses
+  // (offset-at-guess -> candidate = base - offset -> resample until stable),
+  // plus offsets sampled 1h either side of every collected candidate. The
+  // old fixed [-12h, +12h] sampling window missed the pre-transition offset
+  // for +12/+13 zones, whose true candidate lies base-13h..base-14h away.
   const offsets = new Set<number>();
-  for (const deltaHours of [-12, -3, 0, 3, 12]) {
-    offsets.add(
-      getTimezoneOffsetMinutes(base + deltaHours * 3600_000, timeZone),
-    );
+  const HOUR_MS = 3600_000;
+  for (const seed of [base - 14 * HOUR_MS, base, base + 12 * HOUR_MS]) {
+    let guess = seed;
+    const seenGuesses = new Set<number>();
+    for (let iter = 0; iter < 6 && !seenGuesses.has(guess); iter++) {
+      seenGuesses.add(guess);
+      const off = getTimezoneOffsetMinutes(guess, timeZone);
+      offsets.add(off);
+      const candidate = base - off * 60_000;
+      if (candidate === guess) break;
+      guess = candidate;
+    }
+  }
+  for (let pass = 0; pass < 3; pass++) {
+    const sizeBefore = offsets.size;
+    for (const off of [...offsets]) {
+      const candidate = base - off * 60_000;
+      offsets.add(getTimezoneOffsetMinutes(candidate - HOUR_MS, timeZone));
+      offsets.add(getTimezoneOffsetMinutes(candidate + HOUR_MS, timeZone));
+    }
+    if (offsets.size === sizeBefore) break;
   }
   const candidates = [...offsets]
     .map((off) => base - off * 60_000)
@@ -337,10 +361,13 @@ export function applyQuietHoursZoned(
   ) {
     throw new Error("quiet hours minutes must be integers in [0, 1439]");
   }
-  const w = wallPartsAt(ts, quiet.timeZone);
-  const minuteOfDay = w.hour * 60 + w.minute;
   const s = quiet.startMinuteOfDay;
   const e = quiet.endMinuteOfDay;
+  if (s === e) {
+    throw new Error("quiet hours start and end minutes must differ");
+  }
+  const w = wallPartsAt(ts, quiet.timeZone);
+  const minuteOfDay = w.hour * 60 + w.minute;
   const inQuiet =
     e > s
       ? minuteOfDay >= s && minuteOfDay < e
@@ -388,8 +415,18 @@ export function applyQuietHoursZoned(
 /**
  * Recurrence expansion anchored to wall-clock time in an IANA zone:
  * a 09:00 weekly event stays at 09:00 local across DST transitions.
- * Occurrences in a DST gap shift forward; ambiguous times use the earlier
- * instant. `exdates` are epoch-ms occurrence starts (post-conversion).
+ * Occurrences in a DST gap shift forward by the gap duration, preserving
+ * the minutes past the gap start (see wallTimeToEpoch); ambiguous times
+ * use the earlier instant, except that the first occurrence preserves
+ * `firstStartTime` exactly when its generated wall equals the anchor wall
+ * (so a later-fold anchor is kept, not reduced to the earlier fold).
+ * Duration is anchored as elapsed time (`firstEndTime - firstStartTime`):
+ * each occurrence ends `start + duration` in absolute ms, so an event
+ * spanning a transition can end at a different wall time than its first
+ * occurrence (e.g. daily 01:00-03:00 in America/New_York ends at 04:00
+ * wall on the spring-forward day). `exdates` are epoch-ms occurrence
+ * starts (post-conversion); an exdate equal to an occurrence start or to
+ * that start minus the anchor's millisecond remainder also excludes it.
  * Semantics mirror expandRecurrence in schedule.ts (count before exdates).
  */
 export function expandRecurrenceZoned(args: {
@@ -517,19 +554,24 @@ export function expandRecurrenceZoned(args: {
     }
     if (!matches) continue;
 
-    const epoch =
-      wallTimeToEpoch(
-        {
-          year: d.getUTCFullYear(),
-          month: d.getUTCMonth() + 1,
-          day: d.getUTCDate(),
-          hour: firstWall.hour,
-          minute: firstWall.minute,
-          second: firstWall.second,
-        },
-        timeZone,
-        { onGap: "shift-forward", onAmbiguous: "earlier" },
-      ).epochMs + msRemainder;
+    const generatedWall = {
+      year: d.getUTCFullYear(),
+      month: d.getUTCMonth() + 1,
+      day: d.getUTCDate(),
+      hour: firstWall.hour,
+      minute: firstWall.minute,
+      second: firstWall.second,
+    };
+    // Fold-aware anchor: on the first day the generated wall is the anchor
+    // wall itself, so preserve firstStartTime exactly. Recomputing it via
+    // the earlier fold would silently drop a later-fold anchor (its epoch
+    // is < firstStartTime) on the first occurrence.
+    const epoch = sameWall(generatedWall, firstWall)
+      ? firstStartTime
+      : wallTimeToEpoch(generatedWall, timeZone, {
+          onGap: "shift-forward",
+          onAmbiguous: "earlier",
+        }).epochMs + msRemainder;
     if (epoch < firstStartTime) continue;
     if (rule.until !== undefined && epoch > rule.until) {
       terminated = true;
@@ -541,7 +583,9 @@ export function expandRecurrenceZoned(args: {
     if (seenStarts.has(epoch)) continue;
     seenStarts.add(epoch);
     generated++;
-    if (exdates.has(epoch)) continue;
+    // Tolerate millisecond trap: occurrences carry msRemainder, but an
+    // exdate built from wallTimeToEpoch is second-precision (.000).
+    if (exdates.has(epoch) || exdates.has(epoch - msRemainder)) continue;
     const occ = { startTime: epoch, endTime: epoch + duration };
     if (args.rangeStart !== undefined && occ.endTime <= args.rangeStart)
       continue;

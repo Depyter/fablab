@@ -106,12 +106,15 @@ export interface CalendarFrameResourceDto {
 }
 
 /**
- * Calendar frame payload: display role, services, and staff-only resources.
- * `truncated` is true when the bounded 500-row service or resource scan cap
- * was reached so the frame never silently drops rows.
+ * Calendar frame payload: display role, services, staff-only resources, and
+ * the organization's IANA `timeZone` so clients compute day/week bounds in
+ * the org zone instead of the browser's. `truncated` is true when the
+ * bounded 500-row service or resource scan cap was reached so the frame
+ * never silently drops rows.
  */
 export interface CalendarFrameDto {
   role: CalendarFrameRole;
+  timeZone: string;
   services: Array<CalendarFrameServiceDto>;
   resources: Array<CalendarFrameResourceDto>;
   truncated: boolean;
@@ -133,6 +136,8 @@ export interface CalendarBookingItemDto {
 /** Arguments for `getCalendarFrameForViewer`. */
 export interface GetCalendarFrameArgs {
   organizationId: Id<"organizations">;
+  /** IANA zone of the organization document (already loaded by the wrapper). */
+  organizationTimeZone: string;
   /** Actor org role used only for the display compatibility mapping. */
   viewerOrgRole: OrgRole | null;
   /** Actor profile privileges used only for display role derivation. */
@@ -830,7 +835,10 @@ async function loadResourceCalendarBookings(
  * resource rows sorted the same way with legacy availability labels. Sets
  * `truncated: true` when the bounded 500-row service, resource, or
  * price-book scan cap is reached (price-book overflow is reported via this
- * flag rather than throwing). Display role comes from
+ * flag rather than throwing). The organization's IANA zone
+ * (`organizationTimeZone`, supplied by the wrapper from the already-loaded
+ * organization document) is returned as `timeZone` for client-side bounds.
+ * Display role comes from
  * `displayLegacyRoleFor` only and is never used for authz.
  */
 export async function getCalendarFrameForViewer(
@@ -888,7 +896,13 @@ export async function getCalendarFrameForViewer(
       .map(buildCalendarFrameResourceDto);
   }
 
-  return { role, services, resources, truncated };
+  return {
+    role,
+    timeZone: args.organizationTimeZone,
+    services,
+    resources,
+    truncated,
+  };
 }
 
 /**

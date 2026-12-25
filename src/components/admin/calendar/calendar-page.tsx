@@ -53,13 +53,7 @@ type PlacedItem = {
   segmentEnd: number;
 };
 
-const weekdayFormatter = new Intl.DateTimeFormat("en-PH", {
-  weekday: "short",
-});
-const monthDayFormatter = new Intl.DateTimeFormat("en-PH", {
-  month: "short",
-  day: "numeric",
-});
+const DAY_MS = 86_400_000;
 const hourFormatter = new Intl.DateTimeFormat("en-PH", { hour: "numeric" });
 const blockTimeFormatter = new Intl.DateTimeFormat("en-PH", {
   hour: "numeric",
@@ -144,19 +138,55 @@ export function AdminCalendarPage() {
   const [tab, setTab] = React.useState<CalendarTab>("services");
   const [view, setView] = React.useState<CalendarView>("week");
 
+  // The frame carries the organization's IANA zone; fetch it first so the
+  // query range and all day grouping below are zone-aware. Until it loads
+  // `frameTimeZone` is undefined and the utils use their browser-local
+  // fallback, then the queries recompute with the org zone.
+  const frameQuery = useQuery(
+    convexQuery(api.calendar.booking.getCalendarFrame, {}),
+  );
+  const frameTimeZone = frameQuery.data?.timeZone;
+  const weekdayFormatter = React.useMemo(
+    () =>
+      new Intl.DateTimeFormat("en-PH", {
+        weekday: "short",
+        timeZone: frameTimeZone,
+      }),
+    [frameTimeZone],
+  );
+  const monthDayFormatter = React.useMemo(
+    () =>
+      new Intl.DateTimeFormat("en-PH", {
+        month: "short",
+        day: "numeric",
+        timeZone: frameTimeZone,
+      }),
+    [frameTimeZone],
+  );
+
   const { startTime, endTime } = React.useMemo(() => {
     if (view === "day") {
-      const bounds = dayBounds(anchor);
+      const bounds = dayBounds(anchor, frameTimeZone);
       return { startTime: bounds.start, endTime: bounds.end };
     }
-    return weekRange(anchor);
-  }, [anchor, view]);
+    return weekRange(anchor, frameTimeZone);
+  }, [anchor, frameTimeZone, view]);
 
   const weekDays = React.useMemo(() => {
     if (view === "day") {
+      if (frameTimeZone) {
+        return [new Date(dayBounds(anchor, frameTimeZone).start)];
+      }
       return [
         new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate()),
       ];
+    }
+    if (frameTimeZone) {
+      // Zone-day midnights: each entry is an instant inside its zone day so
+      // `dayBounds`/`itemsForDay` grouping lands on the intended day.
+      return Array.from({ length: 7 }, (_, offset) =>
+        dayBounds(new Date(startTime + offset * DAY_MS), frameTimeZone),
+      ).map((bounds) => new Date(bounds.start));
     }
     const weekStart = new Date(startTime);
     return Array.from({ length: 7 }, (_, offset) => {
@@ -164,7 +194,7 @@ export function AdminCalendarPage() {
       day.setDate(weekStart.getDate() + offset);
       return day;
     });
-  }, [anchor, startTime, view]);
+  }, [anchor, frameTimeZone, startTime, view]);
 
   const bookingsQuery = useQuery(
     convexQuery(api.calendar.booking.getCalendarBookings, {
@@ -172,9 +202,6 @@ export function AdminCalendarPage() {
       endTime,
       tab,
     }),
-  );
-  const frameQuery = useQuery(
-    convexQuery(api.calendar.booking.getCalendarFrame, {}),
   );
   const items = React.useMemo<CalendarItemLike[]>(
     () => bookingsQuery.data ?? [],
@@ -190,8 +217,8 @@ export function AdminCalendarPage() {
   }, [frameQuery.data]);
 
   const itemsByDay = React.useMemo(
-    () => weekDays.map((day) => itemsForDay(items, day)),
-    [items, weekDays],
+    () => weekDays.map((day) => itemsForDay(items, day, frameTimeZone)),
+    [frameTimeZone, items, weekDays],
   );
 
   // Week timeline geometry: hour window derived from the week's items
@@ -203,7 +230,7 @@ export function AdminCalendarPage() {
 
     const clippedByDay = itemsByDay.map((dayItems, index) => {
       const day = weekDays[index] ?? new Date(startTime);
-      const bounds = dayBounds(day);
+      const bounds = dayBounds(day, frameTimeZone);
       return dayItems.map((item) => {
         const clippedStart = Math.max(item.startTime, bounds.start);
         const clippedEnd = Math.min(item.endTime, bounds.end);
@@ -278,7 +305,7 @@ export function AdminCalendarPage() {
       hours,
       placedByDay,
     };
-  }, [itemsByDay, startTime, weekDays]);
+  }, [frameTimeZone, itemsByDay, startTime, weekDays]);
 
   const weekTitle = React.useMemo(() => {
     if (view === "day") {
@@ -287,6 +314,7 @@ export function AdminCalendarPage() {
         month: "long",
         day: "numeric",
         year: "numeric",
+        timeZone: frameTimeZone,
       });
     }
     const start = weekDays[0];
@@ -294,18 +322,20 @@ export function AdminCalendarPage() {
     if (!start || !end) return "";
     const startLabel = monthDayFormatter.format(start);
     const endLabel = monthDayFormatter.format(end);
-    if (start.getFullYear() !== end.getFullYear()) {
-      return `${startLabel}, ${start.getFullYear()} – ${endLabel}, ${end.getFullYear()}`;
+    const startKey = dayKey(start, frameTimeZone);
+    const endKey = dayKey(end, frameTimeZone);
+    if (startKey.slice(0, 4) !== endKey.slice(0, 4)) {
+      return `${startLabel}, ${startKey.slice(0, 4)} – ${endLabel}, ${endKey.slice(0, 4)}`;
     }
-    if (start.getMonth() !== end.getMonth()) {
-      return `${startLabel} – ${endLabel}, ${end.getFullYear()}`;
+    if (startKey.slice(5, 7) !== endKey.slice(5, 7)) {
+      return `${startLabel} – ${endLabel}, ${endKey.slice(0, 4)}`;
     }
-    return `${startLabel} – ${end.getDate()}, ${end.getFullYear()}`;
-  }, [anchor, view, weekDays]);
+    return `${startLabel} – ${Number(endKey.slice(8))}, ${endKey.slice(0, 4)}`;
+  }, [anchor, frameTimeZone, monthDayFormatter, view, weekDays]);
 
   const selectedItems = React.useMemo(
-    () => (selectedDay ? itemsForDay(items, selectedDay) : []),
-    [items, selectedDay],
+    () => (selectedDay ? itemsForDay(items, selectedDay, frameTimeZone) : []),
+    [frameTimeZone, items, selectedDay],
   );
 
   const openDay = React.useCallback((day: Date) => {
@@ -313,15 +343,24 @@ export function AdminCalendarPage() {
     setSheetOpen(true);
   }, []);
 
-  const shiftWeek = React.useCallback((days: number) => {
-    setAnchor((current) => {
-      const next = new Date(current);
-      next.setDate(current.getDate() + days);
-      return next;
-    });
-  }, []);
+  const shiftWeek = React.useCallback(
+    (days: number) => {
+      setAnchor((current) => {
+        if (frameTimeZone) {
+          const dayStart = dayBounds(current, frameTimeZone).start;
+          return new Date(
+            dayBounds(new Date(dayStart + days * DAY_MS), frameTimeZone).start,
+          );
+        }
+        const next = new Date(current);
+        next.setDate(current.getDate() + days);
+        return next;
+      });
+    },
+    [frameTimeZone],
+  );
 
-  const todayKey = dayKey(today);
+  const todayKey = dayKey(today, frameTimeZone);
   const slotPresentation = slotItem
     ? blockPresentation(slotItem, tab, serviceById)
     : null;
@@ -420,14 +459,16 @@ export function AdminCalendarPage() {
             >
               <div aria-hidden="true" />
               {weekDays.map((day, index) => {
-                const isToday = dayKey(day) === todayKey;
+                const key = dayKey(day, frameTimeZone);
+                const isToday = key === todayKey;
                 const count = itemsByDay[index]?.length ?? 0;
                 const fullLabel = day.toLocaleDateString("en-PH", {
                   dateStyle: "full",
+                  timeZone: frameTimeZone,
                 });
                 return (
                   <button
-                    key={dayKey(day)}
+                    key={key}
                     type="button"
                     onClick={() => openDay(day)}
                     disabled={bookingsQuery.isPending}
@@ -454,7 +495,7 @@ export function AdminCalendarPage() {
                           : "flex size-7 items-center justify-center text-sm tabular-nums"
                       }
                     >
-                      {day.getDate()}
+                      {Number(key.slice(8))}
                     </span>
                   </button>
                 );
@@ -494,13 +535,14 @@ export function AdminCalendarPage() {
                 })}
 
                 {weekDays.map((day, index) => {
-                  const isToday = dayKey(day) === todayKey;
+                  const isToday = dayKey(day, frameTimeZone) === todayKey;
                   const fullLabel = day.toLocaleDateString("en-PH", {
                     dateStyle: "full",
+                    timeZone: frameTimeZone,
                   });
                   return (
                     <div
-                      key={dayKey(day)}
+                      key={dayKey(day, frameTimeZone)}
                       className={
                         isToday
                           ? "absolute top-0 h-full bg-primary/5"
@@ -641,6 +683,7 @@ export function AdminCalendarPage() {
                         "en-PH",
                         {
                           dateStyle: "full",
+                          timeZone: frameTimeZone,
                         },
                       )}
                     </dd>

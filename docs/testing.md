@@ -24,8 +24,8 @@ bun run check                    # Biome + ESLint
 bun run typecheck                # tsc --noEmit (strict + noUncheckedIndexedAccess)
 ```
 
-Latest snapshot (2026-12-25, `backend-review`): **140 test files / 1514 tests
-pass**; `verify:kernel` **23 files / 335 tests**; auth matrix generated contract
+Latest snapshot (2026-12-25, `backend-review`): **141 test files / 1529 tests
+pass**; `verify:kernel` **23 files / 345 tests**; auth matrix generated contract
 **156 endpoints across 37 modules (6 `publicQuery`; 64 runtime representatives)**;
 conformance static audit **14 pass / 0 fail / 1 warn** (accepted
 internal-endpoint indirect coverage; empty allowlist), selftest **52/52**;
@@ -37,13 +37,13 @@ Coverage (2026-12-25, `bunx vitest run --coverage --coverage.reporter=text
 --coverage.include='convex/**/*.ts' --coverage.include='shared/**/*.ts'`
 with `--testTimeout=180000` because the endpoint-inventory TS-checker test is
 slow under v8 instrumentation (it carries an explicit 180s timeout); the run
-passed 140 files / 1514 tests):
+passed 141 files / 1529 tests):
 
 | Scope                 | Statements | Branches | Functions |  Lines |
 | --------------------- | ---------: | -------: | --------: | -----: |
 | `convex/` + `shared/` |     93.98% |   89.35% |    98.57% | 95.30% |
 | `convex/`             |     95.53% |   97.82% |      100% | 96.33% |
-| `shared/`             |     98.04% |   95.77% |    99.61% | 99.12% |
+| `shared/`             |     98.06% |   95.75% |    99.61% | 99.13% |
 
 Deterministic simulation suites live in `test/simulation/` (seeded PRNG +
 fake clock + semantic trace hashing): bookings/stock/seats/payments,
@@ -225,8 +225,8 @@ coverage snapshots were retired here to avoid claiming stale freshness).
   adding test files/tests requires refreshing `verification/results.json` +
   the evidence counts in `docs/rebuild-progress.md` with
   `bun run verify:conformance:heavy` (enforced by `verify:conformance`).
-  Keep docs counts aligned: `test:once` **140 files / 1514 tests**,
-  `verify:kernel` **23 files / 335 tests**, conformance static **14 pass / 0
+  Keep docs counts aligned: `test:once` **141 files / 1529 tests**,
+  `verify:kernel` **23 files / 345 tests**, conformance static **14 pass / 0
   fail / 1 warn**, selftest **52/52**.
 - Adding a client-callable endpoint requires updating
   `test/authMatrixContract.ts` and running `bun run generate:auth-matrix`

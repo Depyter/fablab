@@ -390,3 +390,43 @@ are exact. The exceptions are precisely the H1 east-DST window.
    citations; add Lord Howe/Auckland/Chatham parameterized transition tests;
    record the Convex probe output; pin runner tzdata if reproducibility is
    claimed. Close M1, M4, L3 as already fixed.
+
+---
+
+## Fix status (2026-12-25 follow-up)
+
+Implemented on `backend-review`:
+
+- **H1 fixed.** `wallTimeToEpoch` now collects offsets by fixed-point
+  iteration from multiple guesses plus candidate ±1h sampling
+  (`shared/zonedTime.ts`). Chatham valid walls resolve exact; Auckland gap
+  walls resolve under `shift-forward`; Auckland/Chatham folds return both
+  instants with correct labels and `reject` throws. Regression tests pin
+  exact epochs; a 175,200-sample 15-minute round-trip sweep over 2026 for
+  Chatham/Auckland/Lord Howe/New York/Apia shows zero failures.
+- **M2 fixed.** `expandRecurrenceZoned` preserves the exact anchor instant
+  when the generated wall equals the first wall (later-fold anchors survive;
+  weekly count-1 probe returns the anchor).
+- **M5 residue fixed.** `applyQuietHoursZoned` rejects `start == end`.
+  **M6 fixed.** Docstrings now state shift-by-gap-duration semantics.
+  **L4 documented**, **L5 fixed** (exdate matching tolerates `msRemainder`).
+- **H2 fixed.** `getCalendarFrame` returns the org `timeZone`; frontend
+  calendar bounds/grouping/fetch windows use kernel `zonedDayBounds`/
+  `zonedDayKey` (browser-local only as documented fallback before the frame
+  loads). Host-TZ-independent tests pass under three host zones.
+- **M3 (UI part) fixed.** Service form defaults to the org zone passed from
+  both callers; `Asia/Manila` remains only as a documented last resort.
+  The org-vs-eventType zone split itself is unchanged (documented rule-10
+  tension remains an architecture decision).
+- **M8 labelling fixed.** `docs/formal-verification.md` no longer lists DST
+  gap/overlap under proved properties, cites the correct DST test files,
+  and records the Convex probe as unretained. All workflows pin
+  `ubuntu-22.04` (runner tzdata still floats with GitHub runner updates;
+  full pinning needs a container digest — residual).
+
+Not fixed (accepted/documented lows): L1 era handling and the quiet-hours
+`Date.UTC` residue, L2 sub-minute historical offsets, L6 absolute-elapsed
+reminder offsets, L7 quiet-hours retroactivity for queue notifications,
+L8 span-over-midnight today classification, L9 unbounded formatter cache,
+L10 midnight-transition day starts (containment holds; behaviour disclosed
+in docstrings).

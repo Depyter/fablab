@@ -631,6 +631,10 @@ export function OccurrencesSection() {
   const priceBooksQuery = useQuery(
     convexQuery(api.catalog.priceBooks.listPriceBooks, {}),
   );
+  const organizationQuery = useQuery(
+    convexQuery(api.identity.organizations.getOrganization, {}),
+  );
+  const orgTimeZone = organizationQuery.data?.timeZone;
 
   const eventTypes = React.useMemo<EventTypeOption[]>(
     () => eventTypesQuery.data ?? [],
@@ -799,6 +803,7 @@ export function OccurrencesSection() {
             ? bookById.get(selectedService.priceBookId)
             : undefined
         }
+        orgTimeZone={orgTimeZone}
       />
 
       <CreateOccurrenceDialog
