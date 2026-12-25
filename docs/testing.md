@@ -51,7 +51,7 @@ outbox/reconciliation liveness over 30s ticks, identity/comms
 authz+moderation, files/moderation leases+claims, events/catalog
 seats/stock/quotes, and Quint ITF trace determinism for all 7 specs. The
 same seed must reproduce identical trace hashes across fresh instances;
-different seeds must diverge.
+different seeds must diverge. The invariant catalog is `docs/invariants.md`.
 
 ### Backend-review adversarial hardening follow-up (2026-12-25)
 

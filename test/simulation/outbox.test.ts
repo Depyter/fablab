@@ -1,3 +1,4 @@
+// Invariants: OB-01 to OB-33 and CN-09 to CN-16 (docs/invariants.md Sections 5 and 7). Keep this comment and docs/invariants.md in sync with the assertions below.
 // Deterministic seeded outbox/reconciliation simulation (sampled
 // simulation with fixed seeds, not a proof), built on the shared harness
 // in ./harness and the patterns in test/outboxLanes.test.ts.

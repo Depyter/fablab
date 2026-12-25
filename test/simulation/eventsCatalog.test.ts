@@ -1,3 +1,4 @@
+// Invariants: EV-01 to EV-22 and CT-01 to CT-21 plus RM read-model rows (docs/invariants.md Sections 2, 3, and 8). Keep this comment and docs/invariants.md in sync with the assertions below.
 // Deterministic seeded simulation scenario for the events + catalog
 // protocols (daily-series materialization, occurrence seats/waitlist
 // promotion, registration cancel/transfer, occurrence reschedule/cancel,

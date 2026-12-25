@@ -1,3 +1,4 @@
+// Invariants: DST-01 to DST-06 (docs/invariants.md). Keep this comment and docs/invariants.md in sync with the assertions below.
 // Unit tests for the shared deterministic simulation harness
 // (./harness): seeded PRNG bounds/determinism, virtual + fake clocks,
 // canonical serialization, and trace hashing/recording stability.

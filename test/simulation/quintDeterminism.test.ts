@@ -1,3 +1,4 @@
+// Invariants: DST-07, CN-17 to CN-19, and RM Quint rows (docs/invariants.md Sections 7 and 8). Keep this comment and docs/invariants.md in sync with the assertions below.
 // Deterministic Quint simulation traces (`quint run`, 0.35.0).
 //
 // CLI findings (from `bunx -p @informalsystems/quint@0.35.0 quint run --help`

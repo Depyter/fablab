@@ -1,3 +1,4 @@
+// Invariants: FM-01 to FM-36 (docs/invariants.md Section 6). Keep this comment and docs/invariants.md in sync with the assertions below.
 // Deterministic seeded simulation scenario for the files gateway
 // (upload tracking + durable file moderation + ref-counted claims),
 // built on the shared harness in ./harness.

@@ -1,3 +1,4 @@
+// Invariants: BK-01 to BK-31 (docs/invariants.md Section 4). Keep this comment and docs/invariants.md in sync with the assertions below.
 // Deterministic seeded simulation scenario for the bookings protocol
 // (service-job lifecycle + stock ledger + payments/refunds, plus one
 // event-booking seat path), built on the shared harness in ./harness.

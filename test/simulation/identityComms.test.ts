@@ -1,3 +1,4 @@
+// Invariants: ID-01 to ID-13 and CN-01 to CN-08 (docs/invariants.md Sections 1 and 7). Keep this comment and docs/invariants.md in sync with the assertions below.
 // Deterministic seeded simulation over identity memberships and comms:
 // two organizations, a pool of Better Auth users driven through
 // invite/accept, conversation/message creation, membership
