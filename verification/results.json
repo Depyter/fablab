@@ -1,0 +1,23 @@
+{
+  "generatedAt": "2026-12-25T03:51:55.776Z",
+  "tool": "verify-conformance",
+  "kernel": {
+    "files": 23,
+    "tests": 335
+  },
+  "z3Pass": 5,
+  "lemma": "blocked:no-dafny-on-path",
+  "quintDistinct": {
+    "spec/phase1-protocol.qnt": 237378,
+    "spec/phase2-protocol.qnt": 1294920,
+    "spec/phase3-bookings.qnt": 4282,
+    "spec/phase4-protocol.qnt": 64998,
+    "spec/phase5-protocol.qnt": 15072,
+    "spec/phase6-protocol.qnt": 515520,
+    "spec/phase7-protocol.qnt": 25
+  },
+  "testOnce": {
+    "files": 140,
+    "tests": 1514
+  }
+}

@@ -1,14 +1,17 @@
+import type { AuthFunctions } from "@convex-dev/better-auth";
 import { createClient, type GenericCtx } from "@convex-dev/better-auth";
 import { convex } from "@convex-dev/better-auth/plugins";
-import { components } from "./_generated/api";
-import { DataModel } from "./_generated/dataModel";
-import { betterAuth, BetterAuthOptions } from "better-auth/minimal";
+import { type BetterAuthOptions, betterAuth } from "better-auth/minimal";
+import { components, internal } from "./_generated/api";
+import type { DataModel } from "./_generated/dataModel";
 import authConfig from "./auth.config";
-import { AuthFunctions } from "@convex-dev/better-auth";
-import { internal } from "./_generated/api";
-import { authQuery } from "./helper";
 import authSchema from "./betterAuth/schema";
-import { admin } from "better-auth/plugins";
+import { authzQuery } from "./lib/authz";
+import {
+  getAuthEnv,
+  isPreviewEnvironment,
+  requireBetterAuthSecret,
+} from "./lib/config";
 
 const authfunctions: AuthFunctions = internal.auth;
 
@@ -22,47 +25,67 @@ export const authComponent = createClient<DataModel, typeof authSchema>(
     triggers: {
       user: {
         onCreate: async (ctx, user) => {
-          // Sync the Convex userProfile to match the role that Better Auth
-          // assigned during creation (set by databaseHooks.user.create.before).
-          if (user.role === "admin") {
-            await ctx.runMutation(internal.users.createAdmin, {
-              userId: user._id,
+          // Sync the Convex userProfile (idempotent upsert). Platform admin
+          // bootstrap is explicit, email-allowlisted, and requires a verified
+          // email (`emailVerified === true`) server-side inside the mutation
+          // (PLATFORM_ADMIN_EMAILS); Better Auth roles never grant app
+          // privileges.
+          await ctx.runMutation(
+            internal.identity.profiles.upsertProfileFromAuthUser,
+            {
+              authUserId: user._id,
               name: user.name,
               email: user.email,
-            });
-          } else {
-            await ctx.runMutation(internal.users.createUserProfile, {
-              userId: user._id,
-              name: user.name,
-              email: user.email,
-            });
-          }
+              emailVerified: user.emailVerified,
+            },
+          );
+        },
+        onUpdate: async (ctx, newUser) => {
+          await ctx.runMutation(
+            internal.identity.profiles.syncProfileFromAuthUpdate,
+            {
+              authUserId: newUser._id,
+              name: newUser.name,
+              email: newUser.email,
+              banned: newUser.banned ?? undefined,
+              banReason: newUser.banReason ?? null,
+              banExpiresAt: newUser.banExpires ?? null,
+            },
+          );
+        },
+        onDelete: async (ctx, user) => {
+          await ctx.runMutation(
+            internal.identity.profiles.suspendProfileOnAuthDelete,
+            {
+              authUserId: user._id,
+            },
+          );
         },
       },
     },
   },
 );
 
-/** Returns `true` when email/password auth should be available.
- * We use an explicit allow-list to remain safe by default: if
- * NEXTJS_ENV is unset (production), this returns `false`.
- *
- * - `development` — set by `.dev.vars` for local dev
- * - `preview`      — set by the CI preview workflow via `bunx convex env set`
- */
-function isPreviewEnvironment(): boolean {
-  const env = process.env.NEXTJS_ENV;
-  return env === "preview" || env === "development";
-}
-
 export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
-  const currentSiteUrl = process.env.CURRENT_SITE_URL;
-
+  const authEnv = getAuthEnv();
+  const secret = requireBetterAuthSecret();
   const isPreview = isPreviewEnvironment();
+  // Better Auth's option type requires a string clientId, but existing
+  // deployments/tests intentionally pass undefined when Google OAuth env is
+  // absent (production misconfiguration must still surface via OAuth flow).
+  const googleProvider = {
+    clientId: authEnv.google.clientId,
+    clientSecret: authEnv.google.clientSecret,
+    prompt: "select_account" as const,
+  } as unknown as {
+    clientId: string;
+    clientSecret: string | undefined;
+    prompt: "select_account";
+  };
 
   return {
-    baseURL: currentSiteUrl,
-    secret: process.env.BETTER_AUTH_SECRET as string,
+    baseURL: authEnv.siteUrl,
+    secret,
     rateLimit: {
       enabled: true,
       customRules: {
@@ -78,7 +101,7 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
       },
     },
     onAPIError: {
-      errorURL: "/error",
+      errorURL: "/login",
     },
     database: authComponent.adapter(ctx),
 
@@ -93,62 +116,31 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
 
     // Social providers are disabled in preview because OAuth redirect URIs
     // cannot be registered for ephemeral preview deployment URLs.
-    socialProviders: isPreview
-      ? {}
-      : {
-          google: {
-            clientId: process.env.GOOGLE_CLIENT_ID as string,
-            clientSecret: process.env.GOOGLE_CLIENT_SECRET as string,
-            prompt: "select_account",
-          },
-        },
+    socialProviders: isPreview ? {} : { google: googleProvider },
 
     plugins: [
-      // The Convex plugin is required for Convex compatibility
+      // The Convex plugin is required for Convex compatibility. Do not add
+      // Better Auth's admin plugin: its /api/auth/admin/* surface is not part
+      // of the app's authorization model (platform privileges live in the
+      // Convex userProfile only).
       convex({ authConfig }),
-      admin(),
     ],
-
-    // Database hooks run before/after Better Auth database operations.
-    // The `user.create.before` hook intercepts user creation and assigns
-    // the admin role to the very first user in the deployment.
-    // The trigger above then reads this role to create the matching Convex
-    // userProfile.
-    databaseHooks: {
-      user: {
-        create: {
-          before: async (user, context) => {
-            const userCount =
-              await context!.context.internalAdapter.countTotalUsers();
-
-            if (userCount === 0) {
-              return {
-                data: {
-                  ...user,
-                  role: "admin",
-                },
-              };
-            }
-
-            return { data: user };
-          },
-        },
-      },
-    },
   } satisfies BetterAuthOptions;
 };
 
-export const { onCreate } = authComponent.triggersApi();
+export const { onCreate, onUpdate, onDelete } = authComponent.triggersApi();
 
 export const createAuth = (ctx: GenericCtx<DataModel>) => {
   return betterAuth(createAuthOptions(ctx));
 };
 
-export const { getAuthUser } = authComponent.clientApi();
+// No raw authComponent.clientApi() export: the Better Auth client API
+// returns the full auth user record without the authz profile/suspension
+// gate. getCurrentUser below is the supported current-user surface.
 
-export const getCurrentUser = authQuery({
+export const getCurrentUser = authzQuery({
   args: {},
   handler: async (ctx) => {
-    return ctx.auth.getUserIdentity();
+    return ctx.actor.user;
   },
 });

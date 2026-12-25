@@ -1,0 +1,91 @@
+digraph CoreSystems {
+  rankdir = TB;
+  bgcolor = "white";
+  nodesep = 0.35;
+  ranksep = 0.55;
+  newrank = true;
+
+  graph [label = "FabLab Backend — Generic Platform + Core Systems\n(build order: Phase 0 kernel at bottom, Phase 4 at top)", labelloc = t, fontsize = 22, fontname = "Helvetica"];
+
+  node [shape = box, style = "rounded,filled", fontname = "Helvetica", fontsize = 16, margin = "0.14,0.09"];
+  edge [fontname = "Helvetica", fontsize = 12, color = "#555555"];
+
+  subgraph cluster_org {
+    label = "PEOPLE + ORGANIZATIONS";
+    style = "rounded,dashed"; color = "#999999";
+    org [label = "Organization / Workspace\n(FabLab = first tenant)", fillcolor = "#f2f2f2"];
+    people [label = "Participant · Staff · Admin · Public", fillcolor = "#f2f2f2"];
+  }
+
+  fe [label = "FRONTEND — TanStack Start\npages · hooks · auth client", fillcolor = "#e8e8e8", fontsize = 17];
+
+  subgraph cluster_top {
+    label = "PHASE 4 — COMMS + NOTIFY (built last, consume events)";
+    style = "rounded"; color = "#7d3c98"; fillcolor = "#f4ecf7";
+    comms [label = "COMMS\nchat threads · membership\npresence (authenticated)", fillcolor = "#d2b4de"];
+    notify [label = "NOTIFY + REMINDERS\nsystem messages · emails · announcements\ntemplates + scheduled reminders", fillcolor = "#d2b4de"];
+  }
+
+  book [label = "PHASE 3 — BOOKINGS  ★ CORE (generic)\nBooking / Registration / Job · lines with frozen centavos pricing\npayments + refunds · lifecycle engine · domain-event outbox · webhooks out", fillcolor = "#fdebd0", color = "#b9770e", fontsize = 17];
+
+  subgraph cluster_mid {
+    label = "PHASE 2 — DOMAIN SERVICES (generic)";
+    style = "rounded"; color = "#2874a6"; fillcolor = "#eaf2f8";
+    events [label = "EVENTS + SCHEDULING\nevent types · series/recurrence\noccurrences · waitlist · check-in · calendar", fillcolor = "#aed6f1"];
+    catalog [label = "CATALOG + INVENTORY\nservices + price books\nresources · materials · stock ledger", fillcolor = "#aed6f1"];
+    files [label = "FILES + MODERATION\nupload gateway · claim policy\nserver-side moderation · safety reports", fillcolor = "#aed6f1"];
+  }
+
+  ident [label = "PHASE 1 — TENANCY, IDENTITY + AUTHZ\norganizations · memberships/per-org roles · profiles · ban enforced · policy engine", fillcolor = "#d5f5e3", color = "#1e8449"];
+
+  subgraph cluster_base {
+    label = "PHASE 0 — GENERIC KERNEL (pure, verifiable — build FIRST)";
+    style = "rounded"; color = "#117a65"; fillcolor = "#e8f8f5";
+    kernel1 [label = "TIME + SCHEDULE\nlabTime/timezone · recurrence · opening hours\nblackouts · buffers", fillcolor = "#a3e4d7"];
+    kernel2 [label = "WORKFLOW + PRICING ENGINES\nconfigurable status pipelines\nprice books (centavos) · discounts · deposits", fillcolor = "#a3e4d7"];
+    kernel3 [label = "AVAILABILITY + FORMS\ncapacity / overlap rules\ncustom registration fields (schema-driven)", fillcolor = "#a3e4d7"];
+    verify [label = "VERIFICATION\nDafny/LemmaScript proofs · Quint spec\nfast-check + convex-test", fillcolor = "#a3e4d7"];
+  }
+
+  subgraph cluster_ext {
+    label = "EXTERNAL + PLATFORM";
+    style = "rounded,dashed"; color = "#888888";
+    db [label = "Convex DB + Storage", fillcolor = "#fef9e7", fontsize = 14];
+    google [label = "Google OAuth", fillcolor = "#f9f9f9", fontsize = 13];
+    resend [label = "Resend", fillcolor = "#f9f9f9", fontsize = 13];
+    openai [label = "OpenAI moderation", fillcolor = "#f9f9f9", fontsize = 13];
+    pay [label = "Payments (cash/GCash → cards later)", fillcolor = "#f9f9f9", fontsize = 13];
+  }
+
+  org -> fe;
+  people -> fe;
+  fe -> comms [label = "realtime chat"];
+  fe -> notify;
+  fe -> events [label = "public + staff views"];
+  comms -> book [label = "consumes"];
+  notify -> book [label = "consumes"];
+  book -> events [label = "occurrence / slot + capacity"];
+  book -> catalog [label = "frozen price snapshot"];
+  book -> files [label = "claim files"];
+  book -> ident [label = "participant / staff rights"];
+  events -> ident [label = "org membership"];
+  catalog -> ident [label = "staff only"];
+  files -> ident [label = "owner / staff"];
+  events -> kernel1 [label = "recurrence + time"];
+  events -> kernel3 [label = "capacity + forms"];
+  catalog -> kernel2 [label = "price books"];
+  book -> kernel2 [label = "pipeline + pricing"];
+  book -> kernel3 [label = "availability"];
+  ident -> kernel1 [label = "org timezone"];
+  verify -> kernel2 [label = "proves", style = dashed, color = "#117a65"];
+  verify -> kernel1 [label = "proves", style = dashed, color = "#117a65"];
+
+  files -> db [label = "blobs"];
+  catalog -> db;
+  book -> db;
+  events -> db;
+  ident -> google [label = "OAuth"];
+  notify -> resend;
+  files -> openai [label = "moderate"];
+  book -> pay [label = "record / refund"];
+}

@@ -1,6 +1,6 @@
 import { createApi } from "@convex-dev/better-auth";
-import schema from "./schema";
 import { createAuthOptions } from "../auth";
+import schema from "./schema";
 
 export const {
   create,
@@ -10,4 +10,6 @@ export const {
   updateMany,
   deleteOne,
   deleteMany,
+  consumeOne,
+  incrementOne,
 } = createApi(schema, createAuthOptions);

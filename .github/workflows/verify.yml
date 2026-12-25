@@ -1,0 +1,73 @@
+name: Verify Kernel
+
+on:
+  push:
+  pull_request:
+  # Reusable release gate for deploy.yml / preview.yml. No inputs or secrets
+  # are required: the steps below need only a checkout.
+  # Permission note: a reusable workflow's GITHUB_TOKEN cannot exceed the
+  # permissions granted by the caller. The deploy/preview callers grant
+  # `contents: read` (preview also grants `pull-requests: write` for its own
+  # deploy job), which is all this workflow needs.
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Lint and format checks
+        run: bun run check
+
+      - name: Proof hygiene (forbidden axiom escape hatches)
+        run: bun run verify:hygiene
+
+      - name: Kernel tests and property checks
+        run: bun run verify:kernel
+
+      - name: Z3 specification proofs
+        run: bun run verify:z3
+
+      - name: Install Dafny
+        run: |
+          # Dafny release archive checksum is not verified here.
+          mkdir -p dafny-bin
+          curl -sL -o dafny.zip https://github.com/dafny-lang/dafny/releases/download/v4.11.0/dafny-4.11.0-x64-ubuntu-22.04.zip
+          unzip -q dafny.zip -d dafny-bin
+          echo "$PWD/dafny-bin/dafny" >> "$GITHUB_PATH"
+
+      - name: LemmaScript proofs (TS -> Dafny)
+        run: bun run verify:lemma
+
+      - name: Quint protocol model checking (TLC, exhaustive small instance)
+        run: bun run verify:quint
+
+      - name: Conformance (proofs/specs actually implemented in code)
+        run: bun run verify:conformance
+
+      - name: Conformance tool axioms (the checker, checked)
+        run: bun run verify:conformance:selftest
+
+      - name: Test suite
+        run: bun run test:once
+
+      - name: Build
+        run: bun run build
