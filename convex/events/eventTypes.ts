@@ -111,13 +111,14 @@ export const createEventType = authzMutation({
 });
 
 export const listEventTypes = authzQuery({
-  args: {},
-  handler: async (ctx) => {
+  args: { limit: v.optional(v.number()) },
+  handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
     return await listEventTypesForViewer(ctx, {
       organizationId: org._id,
       viewerIsStaff: actorIsStaffTier(ctx.actor),
+      limit: args.limit,
     });
   },
 });
@@ -174,7 +175,7 @@ export const updateEventType = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "session.manage");
-    return await updateEventTypeService(ctx, {
+    await updateEventTypeService(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
       actorIsPlatformAdmin: actorIsPlatformAdmin(ctx.actor),
@@ -188,7 +189,7 @@ export const archiveEventType = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "session.manage");
-    return await archiveEventTypeService(ctx, {
+    await archiveEventTypeService(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
       eventTypeId: args.eventTypeId,
@@ -204,7 +205,7 @@ export const setEventTypeResources = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "catalog.manage");
-    return await setEventTypeResourcesService(ctx, {
+    await setEventTypeResourcesService(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
       eventTypeId: args.eventTypeId,
@@ -221,7 +222,7 @@ export const setEventTypeMaterials = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "catalog.manage");
-    return await setEventTypeMaterialsService(ctx, {
+    await setEventTypeMaterialsService(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
       eventTypeId: args.eventTypeId,

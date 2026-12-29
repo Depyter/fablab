@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
+import { deliverDueNotifications } from "../convex/notify/service/queue";
 import {
   DEFAULT_NOTIFICATION_TEMPLATES,
   renderTemplate,
@@ -577,14 +578,61 @@ describe("Phase 4 comms + notify", () => {
     expect(firstAttempt).toMatchObject({
       processed: 1,
       sent: 0,
+      retried: 0,
+      deadLettered: 1,
+    });
+    const afterBlank = await ctx.t.run(async (c) =>
+      c.db.get("notifications", blankEnqueue.notificationId),
+    );
+    expect(afterBlank?.status).toBe("deadLetter");
+    expect(afterBlank?.attempts).toBe(1);
+    expect(afterBlank?.lastError).toMatch(/email is missing/);
+
+    // Transient provider failures back off (30s -> 60s) and succeed on retry.
+    await ctx.t.run(async (c) => {
+      await c.db.patch("userProfile", blankProfileId, {
+        email: "delivered+blank@resend.dev",
+      });
+    });
+    const retryEnqueue = await ctx.t.mutation(
+      internal.notify.queue.enqueueNotificationInternal,
+      {
+        organizationId,
+        recipientProfileId: blankProfileId,
+        channel: "email",
+        templateKey: "booking.created",
+        eventType: "booking.created",
+        payload: { bookingTitle: "Retry", participantName: "Blank" },
+        idempotencyKey: "retry-transient-1",
+        now: baseNow,
+      },
+    );
+    const transientAdapter = {
+      sender: {
+        sendEmail: async () => {
+          throw Object.assign(new Error("temporary 503"), { status: 503 });
+        },
+      },
+      statusReader: { status: async () => null },
+    };
+    const retryOne = await ctx.t.run((c) =>
+      deliverDueNotifications(
+        c,
+        { now: baseNow },
+        { resend: transientAdapter },
+      ),
+    );
+    expect(retryOne).toMatchObject({
+      processed: 1,
+      sent: 0,
       retried: 1,
       deadLettered: 0,
     });
     const afterOne = await ctx.t.run(async (c) =>
-      c.db.get("notifications", blankEnqueue.notificationId),
+      c.db.get("notifications", retryEnqueue.notificationId),
     );
     expect(afterOne?.attempts).toBe(1);
-    expect(afterOne?.lastError).toMatch(/email is missing/);
+    expect(afterOne?.lastError).toMatch(/temporary 503/);
     expect(afterOne?.nextAttemptAt).toBe(baseNow + 30_000);
 
     // Not due yet after 29s.
@@ -594,9 +642,12 @@ describe("Phase 4 comms + notify", () => {
     );
     expect(notDue.processed).toBe(0);
 
-    const secondAttempt = await ctx.t.mutation(
-      internal.notify.queue.deliverDueNotifications,
-      { now: baseNow + 30_000 },
+    const secondAttempt = await ctx.t.run((c) =>
+      deliverDueNotifications(
+        c,
+        { now: baseNow + 30_000 },
+        { resend: transientAdapter },
+      ),
     );
     expect(secondAttempt).toMatchObject({
       sent: 0,
@@ -604,18 +655,12 @@ describe("Phase 4 comms + notify", () => {
       deadLettered: 0,
     });
     const afterTwo = await ctx.t.run(async (c) =>
-      c.db.get("notifications", blankEnqueue.notificationId),
+      c.db.get("notifications", retryEnqueue.notificationId),
     );
     expect(afterTwo?.attempts).toBe(2);
     expect(afterTwo?.nextAttemptAt).toBe(baseNow + 30_000 + 60_000);
 
-    // Fix the recipient email to a valid Resend test address; third attempt
-    // succeeds at the backoff timestamp.
-    await ctx.t.run(async (c) => {
-      await c.db.patch("userProfile", blankProfileId, {
-        email: "delivered+blank@resend.dev",
-      });
-    });
+    // Third attempt succeeds via real Resend test mode at the backoff timestamp.
     const thirdAttempt = await ctx.t.mutation(
       internal.notify.queue.deliverDueNotifications,
       { now: baseNow + 90_000 },
@@ -627,7 +672,7 @@ describe("Phase 4 comms + notify", () => {
       deadLettered: 0,
     });
     const afterThree = await ctx.t.run(async (c) =>
-      c.db.get("notifications", blankEnqueue.notificationId),
+      c.db.get("notifications", retryEnqueue.notificationId),
     );
     expect(afterThree?.status).toBe("sent");
     expect(afterThree?.attempts).toBe(3);
@@ -635,7 +680,7 @@ describe("Phase 4 comms + notify", () => {
 
     const deliveries = await ctx.tMaker.query(
       api.notify.queue.listNotificationDeliveries,
-      { organizationId, notificationId: blankEnqueue.notificationId },
+      { organizationId, notificationId: retryEnqueue.notificationId },
     );
     expect(deliveries.map((d) => d.status)).toEqual([
       "failed",
@@ -647,7 +692,7 @@ describe("Phase 4 comms + notify", () => {
     await expect(
       ctx.tHarley.query(api.notify.queue.listNotificationDeliveries, {
         organizationId,
-        notificationId: blankEnqueue.notificationId,
+        notificationId: retryEnqueue.notificationId,
       }),
     ).rejects.toThrow(/Forbidden/);
     await expect(
@@ -1462,11 +1507,30 @@ describe("Phase 4 comms + notify", () => {
       startsAt: new Date(now + HOUR).toISOString(),
     });
     const ids = await ctx.t.run(async (c) => {
+      const insertActiveBooking = (
+        title: string,
+        participantProfileId: Id<"userProfile">,
+      ) =>
+        c.db.insert("bookings", {
+          organizationId,
+          kind: "service_job",
+          participantProfileId,
+          title,
+          description: "",
+          notes: "",
+          status: "approved",
+          totalCents: 0,
+          totalPaidCents: 0,
+          stockAllocated: false,
+        });
+      const validBookingId = await insertActiveBooking("Valid", harleyId);
+      const poisonBookingId = await insertActiveBooking("Poison", harleyId);
+      const offBookingId = await insertActiveBooking("Offboarded", offId);
       const valid = await c.db.insert("reminders", {
         organizationId,
         recipientProfileId: harleyId,
         aggregateType: "booking",
-        aggregateId: "valid-rem",
+        aggregateId: validBookingId,
         reminderKey: "booking.upcoming",
         referenceTime: now + HOUR,
         offsetMinutesBefore: 0,
@@ -1481,7 +1545,7 @@ describe("Phase 4 comms + notify", () => {
         organizationId,
         recipientProfileId: harleyId,
         aggregateType: "booking",
-        aggregateId: "poison-rem",
+        aggregateId: poisonBookingId,
         reminderKey: "booking.upcoming",
         referenceTime: now + HOUR,
         offsetMinutesBefore: 0,
@@ -1496,7 +1560,7 @@ describe("Phase 4 comms + notify", () => {
         organizationId,
         recipientProfileId: offId,
         aggregateType: "booking",
-        aggregateId: "off-rem",
+        aggregateId: offBookingId,
         reminderKey: "booking.upcoming",
         referenceTime: now + HOUR,
         offsetMinutesBefore: 0,
@@ -1578,12 +1642,24 @@ describe("Phase 4 comms + notify", () => {
       quietHoursEndMinute: 7 * 60,
       reminderOffsetsMinutes: [60],
     });
-    const staleId = await ctx.t.run(async (c) =>
-      c.db.insert("reminders", {
+    const staleId = await ctx.t.run(async (c) => {
+      const staleBookingId = await c.db.insert("bookings", {
+        organizationId,
+        kind: "service_job",
+        participantProfileId: harleyId,
+        title: "Stale Quiet",
+        description: "",
+        notes: "",
+        status: "approved",
+        totalCents: 0,
+        totalPaidCents: 0,
+        stockAllocated: false,
+      });
+      return await c.db.insert("reminders", {
         organizationId,
         recipientProfileId: harleyId,
         aggregateType: "booking",
-        aggregateId: "stale-quiet",
+        aggregateId: staleBookingId,
         reminderKey: "booking.upcoming",
         referenceTime: quietAt + 15 * 60_000,
         offsetMinutesBefore: 0,
@@ -1593,8 +1669,8 @@ describe("Phase 4 comms + notify", () => {
         idempotencyKey: "stale-quiet-1",
         context: validContext,
         attempts: 0,
-      }),
-    );
+      });
+    });
     const quietDispatch = await ctx.t.mutation(
       internal.notify.reminders.dispatchDueReminders,
       { now: quietAt },

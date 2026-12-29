@@ -210,18 +210,19 @@ describe("discovery provider fidelity", () => {
       { orgSlug: "lookahead-page-lab" },
     );
     expect(listed.map((row) => row.slug)).toEqual(["visible-last"]);
-    expect(listed[0]?.truncated).toBe(true);
+    // Clean-indexed discovery skips the 500 hidden rows without truncating.
+    expect(listed[0]?.truncated).toBe(false);
 
     const orgDto = await ctx.t.query(
       api.publishing.discovery.getPublicOrganization,
       { orgSlug: "lookahead-page-lab" },
     );
-    expect(orgDto?.truncated).toBe(true);
+    expect(orgDto?.truncated).toBe(false);
 
     const ical = await ctx.t.query(
       api.publishing.discovery.getPublicEventIcal,
       { orgSlug: "lookahead-page-lab" },
     );
-    expect(ical.truncated).toBe(true);
+    expect(ical.truncated).toBe(false);
   });
 });

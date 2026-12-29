@@ -14,25 +14,28 @@ export const Route = createFileRoute("/admin/calendar")({
     // never fail the loader, matching the previous allSettled behavior.
     let timeZone: string | undefined;
     try {
-      const frame = await context.queryClient.ensureQueryData(
-        convexQuery(api.calendar.booking.getCalendarFrame, {}),
-      );
+      const frame = await context.queryClient.query({
+        ...convexQuery(api.calendar.booking.getCalendarFrame, {}),
+        staleTime: "static",
+      });
       timeZone = frame.timeZone;
     } catch {
       timeZone = undefined;
     }
     const { startTime, endTime } = weekRange(new Date(), timeZone);
     await Promise.allSettled([
-      context.queryClient.ensureQueryData(
-        convexQuery(api.calendar.booking.getCalendarBookings, {
+      context.queryClient.query({
+        ...convexQuery(api.calendar.booking.getCalendarBookings, {
           startTime,
           endTime,
           tab: "services",
         }),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.calendar.booking.getCalendarFrame, {}),
-      ),
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.calendar.booking.getCalendarFrame, {}),
+        staleTime: "static",
+      }),
     ]);
   },
   head: () => ({

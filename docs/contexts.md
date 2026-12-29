@@ -91,17 +91,13 @@ Every Convex endpoint/mutation/query/action is a thin wrapper:
 
 Auth core: `Actor` (user identity, profile, membership, org role alias,
 organization, derived `platformAdmin`), `loadActor`, and policy helpers in
-`convex/lib/authz.ts`; pure evaluation in `shared/policy.ts`. The generated
-auth matrix contract is `scripts/generate-auth-matrix.mjs` →
-`test/generatedAuthMatrix.test.ts` (freshness-checked against all client
-wrappers), curated per-endpoint tiers/notes in `test/authMatrixContract.ts`,
-and runtime matrix coverage in `test/authMatrix.test.ts`. An independent
-inventory (`test/endpointInventory.test.ts`) derives the public surface from
-the checked-in generated `api.d.ts` via the TypeScript checker (honest
-limit: a brand-new module appears there only after codegen); the wrapper
-scanner is hardened to catch destructured/raw `clientApi()`/`triggersApi()`
-exports (raw `getAuthUser` removed; `convex/auth.ts` scanned like every
-other module except the internal Better Auth trigger allowlist).
+`convex/lib/authz.ts`; pure evaluation in `shared/policy.ts`. Endpoint surface
+coverage is enforced by `bun run verify:endpoints` (`scripts/verify-endpoints.mjs`),
+which uses the TypeScript checker to compare every client-callable
+`FunctionReference` leaf in `convex/_generated/api.d.ts` against the curated
+contract in `test/authMatrixContract.ts` (note: a brand-new module appears in
+`api.d.ts` after codegen runs), while `test/authMatrix.test.ts` exercises
+runtime authorization tiers and actor states across representative endpoints.
 
 ## Zone sources (intentional split)
 
@@ -169,19 +165,26 @@ a sequence count as 0). Rows are split into two lanes sharing the sequence:
 Processing scans due rows with bounded indexed reads (`by_lane_due`, with the
 legacy `by_due` fallback for rows without a lane/sequence), retries with
 exponential backoff, dead-letters after 5 attempts (`deadLetteredAt`), and
-supports staff `requeueDeadLetterEvent` (resets consumption/attempts, audits
-`domainEvent.requeued`). The cron `process domain events` drains due rows.
+supports staff `requeueDeadLetterEvent` (resets consumption/attempts, unparks
+dependent effects, audits `domainEvent.requeued`). Event-driven `ctx.scheduler`
+wake-ups drain due rows within ~1s, backed by the hourly `recover due async
+queues` safety-net sweep (`reconciliation.sweepDueQueues`).
 `outbox/service/read.ts` exposes bounded failure/dead-letter projections for
 staff UI.
 
 `reconciliation/service.ts` (internal cron `runReconciliation`, default fix
 enabled, dry-run supported) repairs derived projections from authoritative
-ledgers within bounded `limit` scans (default 500, max 500) and reports
-explicit `truncated`/`truncatedScans` and `errors`/`*Unresolved` counters,
-writing `reconciliation.*` audits. Checked invariants include: material stock
-cache equals stock-movement ledger, occurrence registered count equals
-seat-holding registrations, booking paid total equals recorded payments minus
-refunds, and file claims point to live entities.
+ledgers within bounded `limit` scans (default 500, max 500), a page budget of
+25, a document-read budget of 16,000, and a conservative 14 MiB measured read
+byte budget (`ctx.meta.getTransactionMetrics`) that charges raw scanned rows
+(including lookahead and foreign-org rows), and reports explicit
+`truncated`/`truncatedScans` and `errors`/`*Unresolved` counters, writing
+`reconciliation.*` audits. Multi-chunk payment drift uses a budgeted, resumable
+full re-verification pass that never patches a partial sum. Checked invariants
+include: material stock cache equals stock-movement ledger, occurrence
+registered count equals seat-holding registrations, booking paid total equals
+recorded payments minus refunds (all aggregates scoped to the booking's
+organization), and file claims point to live entities.
 
 ## Moderation target registry and single visibility gate
 
@@ -200,11 +203,17 @@ owning domain service APIs; it never touches target tables directly.
 `enqueueTargetModeration` validates bounds, supersedes pending/failed tasks,
 marks the target with `moderationStatus`/`moderationCategory`/`moderationTaskId`,
 and inserts a pending task (or marks clean under the explicit
-`ALLOW_UNMODERATED_TEXT=true` bypass). Workers claim a durable lease
-(`leaseUntil`, `MODERATION_LEASE_MS`, stale-lease rejection), process provider
-moderation, apply `clean`/`flagged` results, or record failures with backoff
-and terminal `failed` after `MODERATION_MAX_ATTEMPTS` (3). Staff retry revives
-or recreates the task; terminal tasks are purged after retention by a bounded
+`ALLOW_UNMODERATED_TEXT=true` bypass). Text targets require an organization id;
+malformed text tasks missing it (or carrying a non-normalizable targetId) are
+rejected at enqueue/retry and terminal-failed on claim/apply without provider
+calls (untagged `fileRecord` tasks stay supported). Workers claim a durable lease (`leaseUntil`, `MODERATION_LEASE_MS`,
+stale-lease rejection), process provider moderation within bounded task-count
+and wall-clock batch budgets with progress-gated continuation (actively leased
+tasks are skipped without consuming budget or hot-looping), apply `clean`/`flagged`
+results, or record failures with backoff and terminal `failed` after
+`MODERATION_MAX_ATTEMPTS` (3). Staff retry revives or recreates the task and
+returns one uniform not-found error for missing or foreign targets without
+active-org probing; terminal tasks are purged after retention by a bounded
 cron. Missing provider keys fail closed (retry then failed).
 
 Visibility is a **single strict gate**:
@@ -223,15 +232,26 @@ production and tests; do not reintroduce them.
 keyed by `(fileId, claimedByType, claimedById)` and represent ref-counted
 claims by entities (`eventType`, `catalogResource`, `catalogMaterial`,
 `booking`, `userProfile`, `commsMessage`, `payment`). `claimGatewayFileIds`
-verifies uploader ownership/moderation eligibility and writes a claim plus
-updates the record projection; `releaseGatewayFileClaims`,
-`releaseGatewayFileClaimsByStorageIds`, and `releaseFileClaimsForEntity`
-delete only the matching claim and reset the record to `pending` when the last
-claim is released. `reconcileFileClaims` (called by reconciliation with an
-optional liveness callback) deduplicates claims, removes orphaned/flagged/dead
-claims, adopts legacy claimed records, and repairs record projections. Storage
-access is only through these gateway helpers; feature modules resolve uploads
-via the gateway (`getEligibleStorageUrl`) rather than direct storage IDs.
+verifies org match, uploader/allowed-uploader ownership (untagged pre-claim
+uploads require the actual acting uploader, not a delegated allowed-uploader or
+platform admin, preventing cross-org adoption), and moderation eligibility; missing/foreign/unauthorized attempts share one
+opaque client-visible error while authorized uploaders still see moderation
+state errors. It writes a claim plus updates the record projection;
+`releaseGatewayFileClaims`, `releaseGatewayFileClaimsByStorageIds`, and
+`releaseFileClaimsForEntity` delete only the matching claim and reset the
+record to `pending` when the last claim is released (legacy scanning ignores
+stale non-claimed projection rows). `reconcileFileClaims` (called by
+reconciliation with an optional liveness callback) deduplicates claims, removes
+orphaned/flagged/dead claims, adopts legacy claimed records, and repairs record
+projections. Storage access is only through these gateway helpers; feature
+modules resolve uploads via the gateway (`getEligibleStorageUrl`) rather than
+direct storage IDs. `resolveFileRef`/`resolveFileRefForStorageId` fail closed
+across every bounded `by_storage` sibling (any flagged sibling or >200 siblings
+returns `null`; any ineligible sibling yields `url: null`; expected-org
+mismatches fail closed). Org-scoped DTO callers pass `expectedOrganizationId`
+so legacy/corrupt cross-org references cannot resolve; `getFileStatuses`
+dedupes IDs, caps at 500 unique IDs, and aligns `eligible` with that whole-blob
+resolvability.
 
 `trackUpload` is now an `authzAction` (two-phase): phase 1
 (`beginUploadIntent`) commits/reuses an `uploadIntents` row
@@ -246,7 +266,7 @@ intents and deletes only blobs owned by a stale pending intent with no bound
 `fileRecord` (never a blind `_storage` sweep). `filesGateway` owns
 `uploadIntents` alongside `fileRecords`/`fileClaims`.
 
-## Configuration, providers, and egress
+## Configuration, providers, and outbound webhooks
 
 Environment access is centralized in `convex/lib/config.ts` as typed getters
 read at call time (no import-time caching; tests observe env rotation):
@@ -258,20 +278,33 @@ External providers live behind adapters under `convex/lib/providers/`:
 
 - `openai.ts` — moderation client/parser and batching helpers.
 - `resend.ts` — Resend email/status/reconciliation adapter.
-- `errors.ts` — provider error classification (permanent vs transient).
-- `egress.ts` — SSRF-safe outbound URL validation, DNS resolution timeout,
-  resolved-IP validation, and injectable fetch policy. Domain callers inject a
-  `HostResolver`; Node deployments use `createNodeDnsResolver()`. Callers must
-  not bypass the egress policy for arbitrary outbound URLs.
+- `errors.ts` — provider error classification (permanent vs transient) and
+  sanitization (`sanitizeProviderErrorMessage`).
+- `timeout.ts` — abortable timeout wrapper (`withAbortableTimeout`) ensuring
+  in-flight controllers abort on every settlement.
+
+Outbound webhook SSRF protection uses a two-layer model: primary network-level
+egress controls (Docker/host firewall or egress proxy on self-hosted Convex)
+block loopback, RFC1918, link-local, metadata, and non-public IP connections
+including DNS rebinding; app-level defense-in-depth re-validates every webhook
+URL via `validateWebhookUrl` (`shared/webhook.ts`), enforces
+`redirect: "manual"`, bounds requests with `AbortSignal.timeout`, and sanitizes
+thrown transport errors.
 
 Additive ownership notes (changed fields, same owners): `notify` owns the
 `notificationDeliveries` provider-reconciliation aging fields
 (`nextProviderReconcileAt`/`providerReconcileMisses`/`providerReconcileDone` +
 `by_next_provider_reconcile`; legacy all-undefined rows are due/never-reconciled
-and misses/age exhaust polling, so aging is bounded); `webhooks` owns the
+and misses/age exhaust polling, so aging is bounded) and the optional
+`notifications.requestedFireAt` field that preserves the original schedule when
+quiet hours defer `fireAt`, plus `notificationSettings.quietRecomputeGeneration`
+to invalidate stale quiet-hours recompute continuation chains; `bookings` owns the optional
+`bookingLines.occupancySourceLineId` marker linking hidden zero-priced secondary
+resource occupancy rows to their priced source line; `webhooks` owns the
 endpoint/delivery `revision` fields (delivery-affecting config bumps the
 endpoint revision, queued deliveries capture it at enqueue and stale ones are
-skipped; legacy undefined is revision 0).
+skipped; legacy undefined is revision 0). Provider timeouts abort in-flight
+controllers on every settlement, including supported Resend abort options.
 
 ## Read models and DTO boundaries
 
@@ -281,24 +314,20 @@ strict allowlist DTOs; raw documents, internal costs, storage IDs, moderation
 metadata for non-staff, and cross-org data never leak. The honest scan contract
 is:
 
-- Client-facing list/read-model scans use bounded `.take(limit + 1)` scans with
-  explicit caps, surface `truncated` (and error/unresolved counters where
-  applicable) when the result shape supports it, or fail closed with a
-  `ConvexError` on overflow when it does not. In particular
-  `listOccurrencesBySeries`, `listRegistrationsForOccurrence`,
-  `getMyRegistrations`, `listFeedbackForOccurrence`, `listOrgMemberships`, and
-  `listMyOrganizations` share `MAX_LIST_SCAN = 1000`, request
-  `MAX_LIST_SCAN + 1` rows, and throw a clear `Too many ...` error on overflow
-  rather than silently truncating. Paginated endpoints use Convex cursor
-  pagination (`paginationOpts`/`continueCursor`) or explicit bounded scan
-  windows.
+- Client-facing list and read-model endpoints use Convex cursor pagination
+  (`database/pagination.mdx`) or bounded keyset pagination with `+1` look-ahead
+  truncation envelopes (`{ items, truncated, hasMore, nextCursor }`) rather
+  than crashing with a hard error when data grows past a display cap. The
+  legacy array-returning identity endpoints (`listMembers`,
+  `listMyOrganizations`) preserve their array shape by failing closed when a
+  truncated/dangling page could hide live rows; their `*Page` service helpers
+  expose cursor continuation for callers that need all pages.
 - Production has **zero** unindexed full-table scans and **zero** unbounded
   `.collect()` calls. Every query chain uses a literal indexed
-  `.withIndex`/`.withSearchIndex` read terminated by a bounded
-  `.take(limit + 1)` plus `assertBoundedRows` from `convex/lib/boundedRows.ts`
-  (or `.paginate`/explicit cursor where the contract supports it). Overflow
-  throws a fail-closed `ConvexError` rather than silently truncating an
-  aggregate, cascade, or DTO.
+  `.withIndex`/`.withSearchIndex` read terminated by a bounded `.take(...)` or
+  `.paginate(...)`. Internal mutations/aggregates where silent truncation
+  would corrupt a ledger write or cascade may use `assertBoundedRows` from
+  `convex/lib/boundedRows.ts`.
 - The last unindexed global scan (`countEffectivePlatformAdmins` over
   `userProfile`) was removed by adding the additive `userProfile.platformAdmin`
   boolean field + `by_platformAdmin` index, maintained on all profile
@@ -336,8 +365,7 @@ is:
   never hand-edited.
 
 `test/contextBoundaries.test.ts` parses production Convex TypeScript files with
-the TypeScript compiler AST (via `test/contextBoundaryGuardFixtures.ts`) and
-enforces:
+the TypeScript compiler AST and enforces:
 
 - The ownership map covers every schema table exactly once.
 - Cross-context relative imports from production Convex files resolve only to
@@ -358,12 +386,12 @@ enforces:
   production source (table-qualified dead-index check; 3 removed, 4 pinned
   exemptions above — a same-named index on a different table does not count).
 - Production contains no unbounded `.collect()` chains (zero allowlist
-  entries): every chain is bounded by `.take(...)`/`.paginate(...)` and
-  `assertBoundedRows` guards fail closed on overflow. Query-builder dataflow
-  tracking proves `.take()` bounds across aliases/variables; variable-bound
-  collects and huge literal/constant takes are **never exemptible**, and the
-  few takes whose bound is validated by every caller are pinned by
-  file/function/table/argument (a new unproved site fails the guard).
+  entries): every chain is bounded by `.take(...)`/`.paginate(...)`.
+  Query-builder dataflow tracking proves `.take()` bounds across
+  aliases/variables; variable-bound collects and huge literal/constant takes
+  are **never exemptible**, and the few takes whose bound is validated by every
+  caller are pinned by file/function/table/argument (a new unproved site fails
+  the guard).
 - Production storage access stays inside `convex/filesGateway/service/**`;
   cross-context URL resolution routes through `getEligibleStorageUrl`.
 - Production contains no retired legacy moderation visibility helpers.
@@ -376,8 +404,8 @@ enforces:
 The only remaining architecture exemptions are the import/table-access ones
 already listed above: the dev-only `convex/admin/dummyData.ts` seeder (table
 and dynamic-helper exemption) and the root `convex/http.ts → notify/resend`
-transport import. New queries must be indexed and bounded with
-`.take(limit + 1)` + `assertBoundedRows` (or cursor pagination).
+transport import. New queries must be indexed and bounded with keyset
+pagination or `+1` look-ahead truncation envelopes (or `.paginate(...)`).
 
 ## Dev-only dummy data exemption
 
@@ -407,9 +435,8 @@ copied as a pattern for feature code.
 5. **Add tests** for service unit/invariants and endpoint authorization/
    validation paths, run `bunx vitest run test/contextBoundaries.test.ts` plus
    affected suites, `bunx tsc --noEmit`, and `bun run check`. If a new client
-   endpoint is exported, update the curated auth matrix contract and regenerate
-   `test/generatedAuthMatrix.test.ts` with
-   `node scripts/generate-auth-matrix.mjs`; keep `docs/testing.md` matrix in
-   sync. New env readers must also update the env inventory
+   endpoint is exported, add it to `test/authMatrixContract.ts` and run
+   `bun run verify:endpoints`; keep `docs/testing.md` aligned when adding new
+   test categories. New env readers must also update the env inventory
    (`test/envInventory.test.ts` pins `convex/lib/config.ts` readers against
    `.env.example`; Vitest `setupFiles` sanitizes inherited env fail-closed).

@@ -3,34 +3,21 @@ import { describe, expect, it } from "vitest";
 import {
   aggregateModerationResults,
   allocateCents,
-  applyOccurrenceOverrides,
-  applyQuietHours,
   applyQuietHoursZoned,
   applyStockMovement,
   canFitQuantity,
   canSubmitWithModeration,
-  checkQuota,
-  checkWindowAvailability,
   computeDueTimers,
   computeRefund,
   computeReminderTimes,
   deriveStockStatus,
-  diffObjects,
-  evaluateBookingWindow,
   evaluateTransition,
-  expandRecurrence,
   expandRecurrenceZoned,
-  findEarliestSlot,
   getTimezoneOffsetMinutes,
   idempotencyKey,
-  isFeatureEnabled,
   maxConcurrentUsage,
-  nextCronRun,
-  pruneIdempotencyKeys,
   quotePriceBook,
-  resolveConfig,
   retryBackoffSeconds,
-  rolloutBucket,
   slugifyGeneric,
   sniffMimeType,
   validateForm,
@@ -209,200 +196,8 @@ describe("zonedTime (IANA/DST)", () => {
   });
 });
 
-describe("schedule extensions", () => {
-  it("yearly recurrence with default month and explicit months", () => {
-    const a = expandRecurrence({
-      rule: { freq: "yearly", interval: 1, byMonthDay: [2], count: 2 },
-      firstStartTime: at("2026-05-02", 9),
-      firstEndTime: at("2026-05-02", 10),
-    });
-    expect(
-      a.map((o) => new Date(o.startTime + 8 * H).getUTCFullYear()),
-    ).toEqual([2026, 2027]);
-
-    const b = expandRecurrence({
-      rule: {
-        freq: "yearly",
-        interval: 1,
-        byMonth: [1, 5],
-        byMonthDay: [15],
-        count: 3,
-      },
-      firstStartTime: at("2026-01-15", 9),
-      firstEndTime: at("2026-01-15", 10),
-    });
-    expect(
-      b.map((o) => new Date(o.startTime + 8 * H).toISOString().slice(0, 10)),
-    ).toEqual(["2026-01-15", "2026-05-15", "2027-01-15"]);
-  });
-
-  it("unbounded recurrence throws at the horizon instead of silently truncating", () => {
-    expect(() =>
-      expandRecurrence({
-        rule: { freq: "yearly", interval: 4, byMonth: [2], byMonthDay: [29] },
-        firstStartTime: at("2028-02-29", 9),
-        firstEndTime: at("2028-02-29", 10),
-      }),
-    ).toThrow(/horizon/);
-  });
-
-  it("overrides cancel/move occurrences and sort; duplicates throw", () => {
-    const base = expandRecurrence({
-      rule: { freq: "daily", interval: 1, count: 3 },
-      firstStartTime: at("2026-05-02", 9),
-      firstEndTime: at("2026-05-02", 10),
-    });
-    const out = applyOccurrenceOverrides(base, [
-      { originalStartTime: at("2026-05-03", 9), replacement: null },
-      {
-        originalStartTime: at("2026-05-02", 9),
-        replacement: {
-          startTime: at("2026-05-04", 13),
-          endTime: at("2026-05-04", 14),
-        },
-      },
-    ]);
-    expect(out.map((o) => o.startTime)).toEqual([
-      at("2026-05-04", 9),
-      at("2026-05-04", 13),
-    ]);
-    expect(() =>
-      applyOccurrenceOverrides(base, [
-        { originalStartTime: at("2026-05-02", 9), replacement: null },
-        { originalStartTime: at("2026-05-02", 9), replacement: null },
-      ]),
-    ).toThrow(/duplicate/);
-    expect(() =>
-      applyOccurrenceOverrides(base, [
-        {
-          originalStartTime: at("2026-05-02", 9),
-          replacement: {
-            startTime: at("2026-05-03", 9),
-            endTime: at("2026-05-03", 10),
-          },
-        },
-      ]),
-    ).toThrow(/duplicate occurrence start/);
-  });
-
-  it("ordinal weekday recurrence (2nd Tuesday monthly; 4th Thursday yearly)", () => {
-    const monthly = expandRecurrence({
-      rule: {
-        freq: "monthly",
-        interval: 1,
-        byMonthDay: [],
-        byWeekdayOrdinal: [{ weekday: 2, ordinal: 2 }],
-        count: 2,
-      },
-      firstStartTime: at("2026-05-12", 9),
-      firstEndTime: at("2026-05-12", 10),
-    });
-    expect(
-      monthly.map((o) =>
-        new Date(o.startTime + 8 * H).toISOString().slice(0, 10),
-      ),
-    ).toEqual(["2026-05-12", "2026-06-09"]);
-
-    const yearly = expandRecurrence({
-      rule: {
-        freq: "yearly",
-        interval: 1,
-        byMonth: [11],
-        byMonthDay: [],
-        byWeekdayOrdinal: [{ weekday: 4, ordinal: 4 }],
-        count: 2,
-      },
-      firstStartTime: at("2026-11-26", 9),
-      firstEndTime: at("2026-11-26", 10),
-    });
-    expect(
-      yearly.map((o) =>
-        new Date(o.startTime + 8 * H).toISOString().slice(0, 10),
-      ),
-    ).toEqual(["2026-11-26", "2027-11-25"]);
-  });
-
-  it("split-shift and cross-midnight opening hours", () => {
-    const hours = {
-      1: [
-        { openMinute: 9 * 60, closeMinute: 12 * 60 },
-        { openMinute: 13 * 60, closeMinute: 17 * 60 },
-      ],
-      5: { openMinute: 22 * 60, closeMinute: 2 * 60 }, // Fri 22:00 -> Sat 02:00
-    };
-    const mon = (h: number, m = 0) => at("2026-05-04", h) + m * 60_000;
-    expect(
-      checkWindowAvailability({
-        candidate: { startTime: mon(10), endTime: mon(11) },
-        existing: [],
-        openingHours: hours,
-      }).available,
-    ).toBe(true);
-    expect(
-      checkWindowAvailability({
-        candidate: { startTime: mon(12, 30), endTime: mon(13, 30) },
-        existing: [],
-        openingHours: hours,
-      }).reasons,
-    ).toEqual(["outside-opening-hours"]);
-    const sat = (h: number) => at("2026-05-09", h); // Saturday after Fri 2026-05-08
-    expect(
-      checkWindowAvailability({
-        candidate: {
-          startTime: sat(0) + 30 * 60_000,
-          endTime: sat(1) + 30 * 60_000,
-        },
-        existing: [],
-        openingHours: hours,
-      }).available,
-    ).toBe(true);
-    expect(
-      checkWindowAvailability({
-        candidate: { startTime: at("2026-05-08", 23), endTime: sat(3) },
-        existing: [],
-        openingHours: hours,
-      }).available,
-    ).toBe(false);
-  });
-
-  it("findEarliestSlot matches a brute-force minute scan on an irregular scenario", () => {
-    const existing = [
-      {
-        startTime: at("2026-05-04", 9) + 17 * 60_000,
-        endTime: at("2026-05-04", 10) + 3 * 60_000,
-      },
-      {
-        startTime: at("2026-05-04", 11) + 11 * 60_000,
-        endTime: at("2026-05-04", 12) + 45 * 60_000,
-      },
-    ];
-    const hours = { 1: { openMinute: 9 * 60, closeMinute: 17 * 60 } };
-    const args = {
-      earliestStart: at("2026-05-04", 9),
-      latestEnd: at("2026-05-04", 17),
-      durationMs: 47 * 60_000,
-      existing,
-      bufferMinutes: 15,
-      openingHours: hours,
-    };
-    const found = findEarliestSlot(args);
-    let brute: { startTime: number; endTime: number } | null = null;
-    for (
-      let s = args.earliestStart;
-      s + args.durationMs <= args.latestEnd;
-      s += 60_000
-    ) {
-      const cand = { startTime: s, endTime: s + args.durationMs };
-      if (checkWindowAvailability({ ...args, candidate: cand }).available) {
-        brute = cand;
-        break;
-      }
-    }
-    expect(found).toEqual(brute);
-    expect(found?.startTime).toBe(at("2026-05-04", 13));
-  });
-
-  it("quantity pools: peak usage and fit checks", () => {
+describe("quantity pools", () => {
+  it("peak usage and fit checks", () => {
     const wins = [
       {
         startTime: at("2026-05-04", 9),
@@ -437,147 +232,6 @@ describe("schedule extensions", () => {
         4,
       ),
     ).toBe(true);
-  });
-
-  it("property: findEarliestSlot matches brute-force scan on generated scenarios", () => {
-    const dayStart = at("2026-05-04", 9); // Monday 09:00 Manila
-    const hours = { 1: { openMinute: 9 * 60, closeMinute: 17 * 60 } };
-    const quarter = fc.integer({ min: 0, max: 28 });
-    const lengthQ = fc.integer({ min: 1, max: 8 });
-    fc.assert(
-      fc.property(
-        fc.array(fc.tuple(quarter, lengthQ), { maxLength: 4 }),
-        fc.constantFrom(0, 15, 30),
-        fc.integer({ min: 1, max: 8 }),
-        (rawWindows, bufferMinutes, durationQ) => {
-          const existing = rawWindows.map(([q, len]) => ({
-            startTime: dayStart + q * 15 * 60_000,
-            endTime: Math.min(
-              dayStart + 8 * H,
-              dayStart + (q + len) * 15 * 60_000,
-            ),
-          }));
-          const durationMs = durationQ * 15 * 60_000;
-          const args = {
-            earliestStart: dayStart,
-            latestEnd: dayStart + 8 * H,
-            durationMs,
-            existing,
-            bufferMinutes,
-            openingHours: hours,
-          };
-          let brute: { startTime: number; endTime: number } | null = null;
-          for (
-            let s = dayStart;
-            s + durationMs <= dayStart + 8 * H;
-            s += 15 * 60_000
-          ) {
-            const cand = { startTime: s, endTime: s + durationMs };
-            if (
-              checkWindowAvailability({ ...args, candidate: cand }).available
-            ) {
-              brute = cand;
-              break;
-            }
-          }
-          const found = findEarliestSlot(args);
-          return JSON.stringify(found) === JSON.stringify(brute);
-        },
-      ),
-      { numRuns: 150, seed: 1234 },
-    );
-  });
-
-  it("booking window rules produce deterministic reason codes", () => {
-    const candidate = {
-      startTime: at("2026-05-10", 9),
-      endTime: at("2026-05-10", 10),
-    };
-    const now = at("2026-05-01", 9);
-    expect(
-      evaluateBookingWindow({
-        candidate,
-        now,
-        minAdvanceMinutes: 1440,
-        maxAdvanceMinutes: 30 * 1440,
-      }),
-    ).toEqual({ allowed: true, reasons: [] });
-    expect(
-      evaluateBookingWindow({
-        candidate,
-        now: at("2026-05-09", 10),
-        minAdvanceMinutes: 1440,
-      }).reasons,
-    ).toEqual(["too-soon"]);
-    expect(
-      evaluateBookingWindow({
-        candidate,
-        now,
-        registrationOpensAt: at("2026-05-05", 0),
-      }).reasons,
-    ).toEqual(["registration-not-open"]);
-    expect(
-      evaluateBookingWindow({
-        candidate,
-        now: at("2026-05-06", 0),
-        registrationClosesAt: at("2026-05-05", 0),
-      }).reasons,
-    ).toEqual(["registration-closed"]);
-    expect(
-      evaluateBookingWindow({ candidate: { startTime: 10, endTime: 10 }, now })
-        .reasons,
-    ).toEqual(["invalid-window"]);
-  });
-
-  it("findEarliestSlot respects existing bookings, blackouts, hours, and capacity", () => {
-    const weekdayHours = {
-      1: { openMinute: 9 * 60, closeMinute: 17 * 60 },
-      2: { openMinute: 9 * 60, closeMinute: 17 * 60 },
-      3: { openMinute: 9 * 60, closeMinute: 17 * 60 },
-      4: { openMinute: 9 * 60, closeMinute: 17 * 60 },
-      5: { openMinute: 9 * 60, closeMinute: 17 * 60 },
-    };
-    const existing = [
-      { startTime: at("2026-05-04", 9), endTime: at("2026-05-04", 12) },
-    ]; // Monday
-    const slot = findEarliestSlot({
-      earliestStart: at("2026-05-04", 8),
-      latestEnd: at("2026-05-06", 0),
-      durationMs: 2 * H,
-      existing,
-      openingHours: weekdayHours,
-    });
-    expect(slot).toEqual({
-      startTime: at("2026-05-04", 12),
-      endTime: at("2026-05-04", 14),
-    });
-
-    const blackedOut = findEarliestSlot({
-      earliestStart: at("2026-05-04", 8),
-      latestEnd: at("2026-05-06", 0),
-      durationMs: 2 * H,
-      existing: [],
-      openingHours: weekdayHours,
-      blackoutDayKeys: ["2026-05-04"],
-    });
-    expect(blackedOut?.startTime).toBe(at("2026-05-05", 9));
-
-    const quantified = findEarliestSlot({
-      earliestStart: at("2026-05-04", 9),
-      latestEnd: at("2026-05-06", 0),
-      durationMs: 2 * H,
-      existing,
-      quantifiedExisting: [
-        {
-          startTime: at("2026-05-04", 9),
-          endTime: at("2026-05-04", 12),
-          quantity: 1,
-        },
-      ],
-      capacityQuantity: 2,
-      openingHours: weekdayHours,
-    });
-    expect(quantified?.startTime).toBe(at("2026-05-04", 9)); // second unit fits alongside
   });
 });
 
@@ -834,8 +488,8 @@ describe("commerce extensions", () => {
     ).toThrow(/minor units/);
   });
 
-  it("property: allocation always sums exactly; refunds stay within [0, paid]", () => {
-    fc.assert(
+  it("property: allocation always sums exactly", async () => {
+    await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000 }),
         fc.array(fc.integer({ min: 0, max: 1000 }), {
@@ -948,14 +602,15 @@ describe("forms extensions", () => {
       },
       { rules },
     );
-    expect(bad.errors.map((e) => `${e.key}:${e.code}`)).toEqual(
-      expect.arrayContaining(["extras:option", "phone:format"]),
-    );
+    expect(bad.errors.map((e) => `${e.key}:${e.code}`)).toEqual([
+      "extras:option",
+      "phone:format",
+    ]);
   });
 });
 
 describe("notifications / platform / media / ledger", () => {
-  it("reminders sorted, past excluded with now; quiet hours overnight and same-day", () => {
+  it("reminders sorted, past excluded with now, backoff, and idempotency keys", () => {
     const start = at("2026-05-10", 12);
     const rs = computeReminderTimes(start, [
       { offsetMinutesBefore: 60 },
@@ -973,21 +628,6 @@ describe("notifications / platform / media / ledger", () => {
       }),
     ).toHaveLength(0);
 
-    const quiet = {
-      startMinuteOfDay: 22 * 60,
-      endMinuteOfDay: 7 * 60,
-      offsetMinutes: 480,
-    };
-    expect(applyQuietHours(at("2026-05-02", 23), quiet)).toBe(
-      at("2026-05-03", 7),
-    );
-    expect(applyQuietHours(at("2026-05-02", 3), quiet)).toBe(
-      at("2026-05-02", 7),
-    );
-    expect(applyQuietHours(at("2026-05-02", 12), quiet)).toBe(
-      at("2026-05-02", 12),
-    );
-
     expect(retryBackoffSeconds(0)).toBe(30);
     expect(retryBackoffSeconds(3)).toBe(240);
     expect(retryBackoffSeconds(99)).toBe(3600);
@@ -999,63 +639,9 @@ describe("notifications / platform / media / ledger", () => {
     expect(idempotencyKey(["😀"])).not.toBe(idempotencyKey(["\u3d00"]));
   });
 
-  it("config layering, flags, quota, slug, cron", () => {
-    const cfg = resolveConfig(
-      { a: 1, nested: { x: 1, y: 2 }, list: [1], gone: true },
-      { nested: { y: 3 }, list: [2, 3] },
-      { gone: null, extra: undefined },
-    ) as Record<string, unknown>;
-    expect(cfg).toEqual({ a: 1, nested: { x: 1, y: 3 }, list: [2, 3] });
-
-    // Prototype-pollution resistance for untrusted config layers.
-    const polluted = resolveConfig(
-      {},
-      JSON.parse(
-        '{"__proto__":{"polluted":123},"constructor":{"prototype":{"polluted":456}}}',
-      ) as Record<string, unknown>,
-    ) as Record<string, unknown>;
-    expect(Object.keys(polluted)).toEqual([]);
-    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
-
-    expect(isFeatureEnabled({ f: { enabled: true } }, "f", "anyone")).toBe(
-      true,
-    );
-    expect(
-      isFeatureEnabled({ f: { enabled: true, rolloutBp: 0 } }, "f", "anyone"),
-    ).toBe(false);
-    expect(isFeatureEnabled({ f: { enabled: false } }, "f", "anyone")).toBe(
-      false,
-    );
-    const bucket = rolloutBucket("f:someone");
-    expect(bucket).toBeGreaterThanOrEqual(0);
-    expect(bucket).toBeLessThan(10_000);
-    expect(rolloutBucket("f:someone")).toBe(bucket);
-
-    expect(checkQuota({ limit: 10, used: 9 })).toEqual({
-      allowed: true,
-      remaining: 1,
-    });
-    expect(checkQuota({ limit: 10, used: 10 })).toEqual({
-      allowed: false,
-      remaining: 0,
-      reason: "quota-exceeded",
-    });
-
+  it("slugifyGeneric normalizes accents and keeps non-Latin letters", () => {
     expect(slugifyGeneric("José Rizal — Café!")).toBe("jose-rizal-cafe");
     expect(slugifyGeneric("你好 世界 café")).toBe("你好-世界-cafe");
-
-    // Mondays 09:00 Manila: after Sat 2026-05-02 12:00 Manila -> Mon 2026-05-04 09:00
-    expect(nextCronRun("0 9 * * 1", at("2026-05-02", 12))).toBe(
-      at("2026-05-04", 9),
-    );
-    expect(nextCronRun("*/15 * * * *", at("2026-05-02", 9))).toBe(
-      at("2026-05-02", 9) + 15 * 60_000,
-    );
-    // Day-based search reaches Feb 29 (old minute-stepping capped at ~416 days):
-    expect(nextCronRun("0 0 29 2 *", at("2026-03-01", 0))).toBe(
-      at("2028-02-29", 0),
-    );
-    expect(() => nextCronRun("61 * * * *", 0)).toThrow(/cron minute/);
   });
 
   it("media sniffing, moderation aggregation (any-item policy), fail-closed gate", () => {
@@ -1074,13 +660,12 @@ describe("notifications / platform / media / ledger", () => {
     expect(sniffMimeType(new TextEncoder().encode("a".repeat(5000)))).toBe(
       "text/plain",
     );
+    // Raw marker text outside a valid ZIP local header is not OOXML.
     expect(
       sniffMimeType(
         new TextEncoder().encode("PK\x03\x04xxxxword/document.xml"),
       ),
-    ).toBe(
-      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    );
+    ).toBe("application/zip");
 
     const agg = aggregateModerationResults([
       { flagged: false, categories: [] },
@@ -1109,7 +694,7 @@ describe("notifications / platform / media / ledger", () => {
     );
   });
 
-  it("ledger: stock movements guard minimum, status derivation, pruning, diffs", () => {
+  it("ledger: stock movements guard minimum and status derivation", () => {
     expect(applyStockMovement({ currentMilli: 5000, deltaMilli: -2000 })).toBe(
       3000,
     );
@@ -1134,20 +719,5 @@ describe("notifications / platform / media / ledger", () => {
     expect(deriveStockStatus(0, 1000)).toBe("OUT_OF_STOCK");
     expect(deriveStockStatus(500, 1000)).toBe("LOW_STOCK");
     expect(deriveStockStatus(5000, 1000)).toBe("IN_STOCK");
-    expect(
-      pruneIdempotencyKeys(
-        [
-          { key: "a", seenAt: 0 },
-          { key: "b", seenAt: 900 },
-        ],
-        1000,
-        500,
-      ),
-    ).toEqual([{ key: "b", seenAt: 900 }]);
-    expect(diffObjects({ a: 1, b: 2 }, { b: 3, c: 4 })).toEqual([
-      { key: "a", from: 1, to: undefined },
-      { key: "b", from: 2, to: 3 },
-      { key: "c", from: undefined, to: 4 },
-    ]);
   });
 });

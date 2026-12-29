@@ -3,8 +3,9 @@ import type { Id } from "@convex/_generated/dataModel";
 import { useQueryClient } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
 import { Check, Loader2, Plus, Search, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { type SubmitEvent, useMemo, useState } from "react";
 import { toast } from "sonner";
+import { cleanErrorMessage as chatErrorMessage } from "@/components/admin/shared/errors";
 import { initialsOf } from "@/components/admin/shared/format";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
@@ -35,7 +36,6 @@ import {
 import { cn } from "@/lib/utils";
 import { useChatLayout } from "./chat-context";
 import { formatOrgRole } from "./chat-utils";
-import { chatErrorMessage } from "./errors";
 import type { OrgMemberDto } from "./types";
 
 type ConversationKind = "channel" | "direct";
@@ -94,12 +94,14 @@ function MemberOption({
   );
 }
 
-export function NewConversationSheet({
-  open,
+function NewConversationSheetBody({
+  busy,
+  setBusy,
   onOpenChange,
   onCreated,
 }: {
-  open: boolean;
+  busy: boolean;
+  setBusy: (busy: boolean) => void;
   onOpenChange: (open: boolean) => void;
   onCreated: (
     conversationId: Id<"commsConversations">,
@@ -118,19 +120,7 @@ export function NewConversationSheet({
     useState<ConversationVisibility>("private");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [memberSearch, setMemberSearch] = useState("");
-  const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    setTitle("");
-    setThreadTitle("General");
-    setKind("channel");
-    setVisibility("private");
-    setSelectedIds(new Set());
-    setMemberSearch("");
-    setFormError(null);
-  }, [open]);
 
   const candidates = useMemo(() => {
     const selfId = profile?._id;
@@ -155,7 +145,7 @@ export function NewConversationSheet({
     });
   };
 
-  const handleSubmit = async (event: React.FormEvent) => {
+  const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     const trimmedTitle = title.trim();
     const trimmedThread = threadTitle.trim();
@@ -203,6 +193,215 @@ export function NewConversationSheet({
   };
 
   return (
+    <>
+      <SheetHeader>
+        <SheetTitle>New conversation</SheetTitle>
+        <SheetDescription>
+          Start a channel or direct workspace for your lab team. Linked booking
+          conversations are created automatically when bookings need updates.
+        </SheetDescription>
+      </SheetHeader>
+      <ScrollArea className="min-h-0 flex-1">
+        <form
+          id="new-conversation-form"
+          className="grid w-full gap-5 px-6 pb-6"
+          onSubmit={(event) => {
+            void handleSubmit(event);
+          }}
+        >
+          <Field>
+            <FieldLabel htmlFor="new-conversation-title">
+              Conversation title
+            </FieldLabel>
+            <Input
+              id="new-conversation-title"
+              value={title}
+              onChange={(event) => setTitle(event.target.value)}
+              placeholder="Laser queue, Front desk…"
+              maxLength={200}
+              autoFocus
+              disabled={busy}
+              required
+            />
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="new-conversation-thread">
+              First thread
+            </FieldLabel>
+            <Input
+              id="new-conversation-thread"
+              value={threadTitle}
+              onChange={(event) => setThreadTitle(event.target.value)}
+              placeholder="General"
+              maxLength={200}
+              disabled={busy}
+              required
+            />
+            <FieldDescription>
+              Threads keep topics separated inside a conversation. You can add
+              more later.
+            </FieldDescription>
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="new-conversation-kind">Kind</FieldLabel>
+            <Select
+              value={kind}
+              onValueChange={(value) => setKind(value as ConversationKind)}
+              disabled={busy}
+            >
+              <SelectTrigger id="new-conversation-kind">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="channel">Channel</SelectItem>
+                <SelectItem value="direct">Direct</SelectItem>
+              </SelectContent>
+            </Select>
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="new-conversation-visibility">
+              Visibility
+            </FieldLabel>
+            <Select
+              value={visibility}
+              onValueChange={(value) =>
+                setVisibility(value as ConversationVisibility)
+              }
+              disabled={busy}
+            >
+              <SelectTrigger id="new-conversation-visibility">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="private">Private</SelectItem>
+                <SelectItem value="org">Organization</SelectItem>
+              </SelectContent>
+            </Select>
+            <FieldDescription>
+              {visibility === "org"
+                ? "Organization conversations are visible to every member of the lab."
+                : "Private conversations are visible only to their members and staff."}
+            </FieldDescription>
+          </Field>
+          <Field>
+            <FieldLabel>Members</FieldLabel>
+            <FieldDescription>
+              You are added automatically
+              {selectedIds.size > 0
+                ? ` · ${selectedIds.size} selected`
+                : " · optional"}
+            </FieldDescription>
+            <InputGroup>
+              <InputGroupAddon>
+                <Search aria-hidden="true" />
+              </InputGroupAddon>
+              <InputGroupInput
+                type="search"
+                value={memberSearch}
+                onChange={(event) => setMemberSearch(event.target.value)}
+                placeholder="Search active members…"
+                aria-label="Search members to add"
+                disabled={busy}
+              />
+              {memberSearch ? (
+                <InputGroupAddon align="inline-end">
+                  <InputGroupButton
+                    size="icon-xs"
+                    aria-label="Clear member search"
+                    onClick={() => setMemberSearch("")}
+                  >
+                    <X aria-hidden="true" />
+                  </InputGroupButton>
+                </InputGroupAddon>
+              ) : null}
+            </InputGroup>
+            <div className="rounded-xl border border-border">
+              {candidates.length === 0 ? (
+                <p className="px-3 py-4 text-center text-sm text-muted-foreground">
+                  {memberSearch.trim()
+                    ? "No active members match that search."
+                    : "No other active members are available to add right now."}
+                </p>
+              ) : (
+                <ScrollArea className="h-56">
+                  <div className="grid gap-1 p-1.5">
+                    {candidates.map((member) => (
+                      <MemberOption
+                        key={member.userProfileId}
+                        member={member}
+                        selected={selectedIds.has(member.userProfileId)}
+                        onToggle={() => toggleMember(member.userProfileId)}
+                      />
+                    ))}
+                  </div>
+                </ScrollArea>
+              )}
+            </div>
+          </Field>
+          {formError ? (
+            <p
+              role="alert"
+              className="rounded-xl border border-destructive/20 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+            >
+              {formError}
+            </p>
+          ) : null}
+        </form>
+      </ScrollArea>
+      <div className="border-t border-border">
+        <SheetFooter>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => onOpenChange(false)}
+              disabled={busy}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              form="new-conversation-form"
+              disabled={busy || !title.trim()}
+            >
+              {busy ? (
+                <Loader2 aria-hidden="true" className="animate-spin" />
+              ) : (
+                <Plus aria-hidden="true" />
+              )}
+              Create conversation
+            </Button>
+          </div>
+        </SheetFooter>
+      </div>
+    </>
+  );
+}
+
+export function NewConversationSheet({
+  open,
+  onOpenChange,
+  onCreated,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onCreated: (
+    conversationId: Id<"commsConversations">,
+    threadId: Id<"commsThreads">,
+  ) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [prevOpen, setPrevOpen] = useState(open);
+  const [sessionKey, setSessionKey] = useState(0);
+
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (open) {
+      setSessionKey((k) => k + 1);
+    }
+  }
+
+  return (
     <Sheet
       open={open}
       onOpenChange={(next) => {
@@ -210,185 +409,13 @@ export function NewConversationSheet({
       }}
     >
       <SheetContent side="right" medium>
-        <SheetHeader>
-          <SheetTitle>New conversation</SheetTitle>
-          <SheetDescription>
-            Start a channel or direct workspace for your lab team. Linked
-            booking conversations are created automatically when bookings need
-            updates.
-          </SheetDescription>
-        </SheetHeader>
-        <ScrollArea className="min-h-0 flex-1">
-          <form
-            id="new-conversation-form"
-            className="grid w-full gap-5 px-6 pb-6"
-            onSubmit={handleSubmit}
-          >
-            <Field>
-              <FieldLabel htmlFor="new-conversation-title">
-                Conversation title
-              </FieldLabel>
-              <Input
-                id="new-conversation-title"
-                value={title}
-                onChange={(event) => setTitle(event.target.value)}
-                placeholder="Laser queue, Front desk…"
-                maxLength={200}
-                autoFocus
-                disabled={busy}
-                required
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="new-conversation-thread">
-                First thread
-              </FieldLabel>
-              <Input
-                id="new-conversation-thread"
-                value={threadTitle}
-                onChange={(event) => setThreadTitle(event.target.value)}
-                placeholder="General"
-                maxLength={200}
-                disabled={busy}
-                required
-              />
-              <FieldDescription>
-                Threads keep topics separated inside a conversation. You can add
-                more later.
-              </FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="new-conversation-kind">Kind</FieldLabel>
-              <Select
-                value={kind}
-                onValueChange={(value) => setKind(value as ConversationKind)}
-                disabled={busy}
-              >
-                <SelectTrigger id="new-conversation-kind">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="channel">Channel</SelectItem>
-                  <SelectItem value="direct">Direct</SelectItem>
-                </SelectContent>
-              </Select>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="new-conversation-visibility">
-                Visibility
-              </FieldLabel>
-              <Select
-                value={visibility}
-                onValueChange={(value) =>
-                  setVisibility(value as ConversationVisibility)
-                }
-                disabled={busy}
-              >
-                <SelectTrigger id="new-conversation-visibility">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="private">Private</SelectItem>
-                  <SelectItem value="org">Organization</SelectItem>
-                </SelectContent>
-              </Select>
-              <FieldDescription>
-                {visibility === "org"
-                  ? "Organization conversations are visible to every member of the lab."
-                  : "Private conversations are visible only to their members and staff."}
-              </FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel>Members</FieldLabel>
-              <FieldDescription>
-                You are added automatically
-                {selectedIds.size > 0
-                  ? ` · ${selectedIds.size} selected`
-                  : " · optional"}
-              </FieldDescription>
-              <InputGroup>
-                <InputGroupAddon>
-                  <Search aria-hidden="true" />
-                </InputGroupAddon>
-                <InputGroupInput
-                  type="search"
-                  value={memberSearch}
-                  onChange={(event) => setMemberSearch(event.target.value)}
-                  placeholder="Search active members…"
-                  aria-label="Search members to add"
-                  disabled={busy}
-                />
-                {memberSearch ? (
-                  <InputGroupAddon align="inline-end">
-                    <InputGroupButton
-                      size="icon-xs"
-                      aria-label="Clear member search"
-                      onClick={() => setMemberSearch("")}
-                    >
-                      <X aria-hidden="true" />
-                    </InputGroupButton>
-                  </InputGroupAddon>
-                ) : null}
-              </InputGroup>
-              <div className="rounded-xl border border-border">
-                {candidates.length === 0 ? (
-                  <p className="px-3 py-4 text-center text-sm text-muted-foreground">
-                    {memberSearch.trim()
-                      ? "No active members match that search."
-                      : "No other active members are available to add right now."}
-                  </p>
-                ) : (
-                  <ScrollArea className="h-56">
-                    <div className="grid gap-1 p-1.5">
-                      {candidates.map((member) => (
-                        <MemberOption
-                          key={member.userProfileId}
-                          member={member}
-                          selected={selectedIds.has(member.userProfileId)}
-                          onToggle={() => toggleMember(member.userProfileId)}
-                        />
-                      ))}
-                    </div>
-                  </ScrollArea>
-                )}
-              </div>
-            </Field>
-            {formError ? (
-              <p
-                role="alert"
-                className="rounded-xl border border-destructive/20 bg-destructive/10 px-3 py-2 text-sm text-destructive"
-              >
-                {formError}
-              </p>
-            ) : null}
-          </form>
-        </ScrollArea>
-        <div className="border-t border-border">
-          <SheetFooter>
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => onOpenChange(false)}
-                disabled={busy}
-              >
-                Cancel
-              </Button>
-              <Button
-                type="submit"
-                form="new-conversation-form"
-                disabled={busy || !title.trim()}
-              >
-                {busy ? (
-                  <Loader2 aria-hidden="true" className="animate-spin" />
-                ) : (
-                  <Plus aria-hidden="true" />
-                )}
-                Create conversation
-              </Button>
-            </div>
-          </SheetFooter>
-        </div>
+        <NewConversationSheetBody
+          key={sessionKey}
+          busy={busy}
+          setBusy={setBusy}
+          onOpenChange={onOpenChange}
+          onCreated={onCreated}
+        />
       </SheetContent>
     </Sheet>
   );

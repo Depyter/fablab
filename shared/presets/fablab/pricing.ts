@@ -85,78 +85,78 @@ export function derivePricing(args: {
     };
   }
 
-  if (
-    servicePricing.type !== "WORKSHOP" &&
-    servicePricing.type !== "FABRICATION"
-  ) {
-    const unknownType: unknown = (servicePricing as { type?: unknown }).type;
-    throw new Error(`Unknown service pricing type: ${String(unknownType)}`);
+  switch (servicePricing.type) {
+    case "WORKSHOP": {
+      const variant = variantName
+        ? servicePricing.variants?.find((v) => v.name === variantName)
+        : undefined;
+      const amount = assertSafeMoney(
+        variant ? variant.amountCents : servicePricing.amountCents,
+        "amountCents",
+      );
+      const setupFeeCents = isSelfService ? 0 : amount;
+      const totalCents = safeAddMoney(
+        setupFeeCents,
+        material,
+        "pricing totalCents",
+      );
+      return {
+        setupFeeCents,
+        timeCostCents: 0,
+        materialCostCents: material,
+        totalCents,
+        durationUnits: 0,
+        rateCents: 0,
+        unitName: "unit",
+      };
+    }
+    case "FABRICATION": {
+      // Unknown/non-Default variant names fall back to base (legacy behavior);
+      // when a variant is found its shape/fields are validated below.
+      const variant = variantName
+        ? servicePricing.variants?.find((v) => v.name === variantName)
+        : undefined;
+      unitToMinutes(servicePricing.unitName);
+      if (variant?.unitName !== undefined) unitToMinutes(variant.unitName);
+      const unitName = variant?.unitName ?? servicePricing.unitName;
+      const rateCents = assertSafeMoney(
+        variant ? variant.timeRateCents : servicePricing.timeRateCents,
+        "timeRateCents",
+      );
+      const baseSetup = assertSafeMoney(
+        variant ? variant.setupFeeCents : servicePricing.setupFeeCents,
+        "setupFeeCents",
+      );
+      const setupFeeCents = isSelfService ? 0 : baseSetup;
+      const durationUnits = durationUnitsFromMinutes(
+        bookingDurationMinutes,
+        unitName,
+      );
+      const timeCostCents = timeRateCostCents(
+        rateCents,
+        bookingDurationMinutes,
+        unitName,
+      );
+      const totalCents = safeAddMoney(
+        safeAddMoney(setupFeeCents, timeCostCents, "pricing totalCents"),
+        material,
+        "pricing totalCents",
+      );
+
+      return {
+        setupFeeCents,
+        timeCostCents,
+        materialCostCents: material,
+        totalCents,
+        durationUnits,
+        rateCents,
+        unitName,
+      };
+    }
+    default: {
+      const exhaustive: never = servicePricing;
+      const unknownType: unknown = (exhaustive as { type?: unknown }).type;
+      throw new Error(`Unknown service pricing type: ${String(unknownType)}`);
+    }
   }
-
-  if (servicePricing.type === "WORKSHOP") {
-    const variant = variantName
-      ? servicePricing.variants?.find((v) => v.name === variantName)
-      : undefined;
-    const amount = assertSafeMoney(
-      variant ? variant.amountCents : servicePricing.amountCents,
-      "amountCents",
-    );
-    const setupFeeCents = isSelfService ? 0 : amount;
-    const totalCents = safeAddMoney(
-      setupFeeCents,
-      material,
-      "pricing totalCents",
-    );
-    return {
-      setupFeeCents,
-      timeCostCents: 0,
-      materialCostCents: material,
-      totalCents,
-      durationUnits: 0,
-      rateCents: 0,
-      unitName: "unit",
-    };
-  }
-
-  // Unknown/non-Default variant names fall back to base (legacy behavior);
-  // when a variant is found its shape/fields are validated below.
-  const variant = variantName
-    ? servicePricing.variants?.find((v) => v.name === variantName)
-    : undefined;
-  unitToMinutes(servicePricing.unitName);
-  if (variant?.unitName !== undefined) unitToMinutes(variant.unitName);
-  const unitName = variant?.unitName ?? servicePricing.unitName;
-  const rateCents = assertSafeMoney(
-    variant ? variant.timeRateCents : servicePricing.timeRateCents,
-    "timeRateCents",
-  );
-  const baseSetup = assertSafeMoney(
-    variant ? variant.setupFeeCents : servicePricing.setupFeeCents,
-    "setupFeeCents",
-  );
-  const setupFeeCents = isSelfService ? 0 : baseSetup;
-  const durationUnits = durationUnitsFromMinutes(
-    bookingDurationMinutes,
-    unitName,
-  );
-  const timeCostCents = timeRateCostCents(
-    rateCents,
-    bookingDurationMinutes,
-    unitName,
-  );
-  const totalCents = safeAddMoney(
-    safeAddMoney(setupFeeCents, timeCostCents, "pricing totalCents"),
-    material,
-    "pricing totalCents",
-  );
-
-  return {
-    setupFeeCents,
-    timeCostCents,
-    materialCostCents: material,
-    totalCents,
-    durationUnits,
-    rateCents,
-    unitName,
-  };
 }

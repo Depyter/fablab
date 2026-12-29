@@ -259,7 +259,7 @@ function AdminLayout() {
     return <SuspendedPanel />;
   }
 
-  if (profileQuery.isError || !profileQuery.data) {
+  if (profileQuery.isError) {
     return (
       <SignInPanel reason="Sign in with a FabLab staff account to open the admin dashboard." />
     );
@@ -276,11 +276,7 @@ function AdminLayout() {
     return <AccessDeniedPanel />;
   }
 
-  const roleCaption = (
-    profile.orgRole ??
-    profile.role ??
-    "member"
-  ).toUpperCase();
+  const roleCaption = (profile.orgRole ?? profile.role).toUpperCase();
   const badgeSum = inboxQuery.data
     ? inboxQuery.data.decisions.length +
       inboxQuery.data.moneyToVerify.length +
@@ -418,7 +414,7 @@ function AdminLayout() {
           className={
             isEdgeToEdge
               ? "min-w-0"
-              : "mx-auto w-full max-w-screen-2xl px-4 py-5 sm:px-6 sm:py-6"
+              : "mx-auto w-full max-w-(--breakpoint-2xl) px-4 py-5 sm:px-6 sm:py-6"
           }
         >
           <Outlet />

@@ -36,7 +36,8 @@ const DEFAULT_WEBHOOK_FAILURE_RECENT_LIMIT = 10;
 const MAX_WEBHOOK_FAILURE_RECENT_LIMIT = 200;
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
-type WriteDbCtx = Pick<MutationCtx, "db">;
+type WriteDbCtx = Pick<MutationCtx, "db"> &
+  Partial<Pick<MutationCtx, "scheduler">>;
 type DeliveryCascadeCtx = Pick<MutationCtx, "db" | "scheduler">;
 
 function normalizeWebhookUrl(raw: string): string {
@@ -149,13 +150,18 @@ function normalizeSecret(secret: string): string {
 }
 
 function generateWebhookSecret(): string {
-  const webCrypto = globalThis.crypto;
-  if (!webCrypto || typeof webCrypto.randomUUID !== "function") {
+  const webCrypto: unknown = globalThis.crypto;
+  if (
+    typeof webCrypto !== "object" ||
+    webCrypto === null ||
+    typeof (webCrypto as { randomUUID?: unknown }).randomUUID !== "function"
+  ) {
     throw new ConvexError(
       "Secure random generation unavailable; supply a secret explicitly",
     );
   }
-  return `whsec_${webCrypto.randomUUID().replaceAll("-", "")}${webCrypto
+  const cryptoWithUuid = webCrypto as { randomUUID: () => string };
+  return `whsec_${cryptoWithUuid.randomUUID().replaceAll("-", "")}${cryptoWithUuid
     .randomUUID()
     .replaceAll("-", "")}`;
 }
@@ -260,40 +266,6 @@ export interface WebhookDeliveryFailureProjection {
   scanned: number;
   truncated: boolean;
   recentTruncated: boolean;
-}
-
-/** Arguments for `listFailedWebhookDeliveriesForOrg`. */
-export interface ListFailedWebhookDeliveriesForOrgArgs {
-  organizationId: Id<"organizations">;
-  limit?: number;
-  scanLimit?: number;
-}
-
-/** Bounded failed/dead-lettered webhook delivery list for one org. */
-export interface FailedWebhookDeliveriesForOrgResult {
-  deliveries: WebhookDeliveryFailureDto[];
-  count: number;
-  byStatus: WebhookDeliveryFailureStatusCounts;
-  scanned: number;
-  scanTruncated: boolean;
-  truncated: boolean;
-}
-
-/** Arguments for `countWebhookDeliveriesByOrgStatus`. */
-export interface CountWebhookDeliveriesByOrgStatusArgs {
-  organizationId: Id<"organizations">;
-  scanLimit?: number;
-}
-
-/** Bounded org-scoped webhook delivery counts grouped by status. */
-export interface WebhookDeliveryStatusCounts {
-  total: number;
-  pending: number;
-  delivered: number;
-  failed: number;
-  deadLetter: number;
-  scanned: number;
-  truncated: boolean;
 }
 
 /**
@@ -520,6 +492,13 @@ export async function enqueueWebhookDeliveriesForEvent(
       revision: endpoint.revision,
     });
     enqueued++;
+  }
+  if (enqueued > 0 && ctx.scheduler) {
+    await ctx.scheduler.runAfter(
+      1_000,
+      internal.webhooks.delivery.dispatchDueWebhookDeliveries,
+      {},
+    );
   }
   return enqueued;
 }
@@ -1103,86 +1082,5 @@ export async function getWebhookDeliveryFailureProjection(
     scanned: scan.scanned,
     truncated: scan.truncated,
     recentTruncated: failures.length > recentLimit,
-  };
-}
-
-/**
- * List recent failed/dead-lettered webhook deliveries for one organization
- * (privacy-safe projection, never payload/secret) newest-first. Scans at most
- * `scanLimit` rows (default 200, max 200) through the `by_org` index and
- * returns at most `limit` failures (default 10, max 200). `scanTruncated` is
- * true when the org scan hit its cap; `truncated` is true when either the scan
- * hit its cap or more failures matched than `limit` returned. Bounded counts
- * for the scanned window are included in `count`/`byStatus`/`scanned`.
- */
-export async function listFailedWebhookDeliveriesForOrg(
-  ctx: DbCtx,
-  args: ListFailedWebhookDeliveriesForOrgArgs,
-): Promise<FailedWebhookDeliveriesForOrgResult> {
-  const scanLimit = resolveFailureScanLimit(args.scanLimit);
-  const limit = resolveFailureRecentLimit(args.limit, "limit");
-  const scan = await scanRecentWebhookDeliveriesForOrg(
-    ctx,
-    args.organizationId,
-    scanLimit,
-  );
-  const failures = scan.rows.filter(isFailedWebhookDelivery);
-  const deliveries = failures
-    .slice(0, limit)
-    .map(buildWebhookDeliveryFailureDto);
-  return {
-    deliveries,
-    count: failures.length,
-    byStatus: countFailedWebhookDeliveriesByStatus(failures),
-    scanned: scan.scanned,
-    scanTruncated: scan.truncated,
-    truncated: scan.truncated || failures.length > deliveries.length,
-  };
-}
-
-/**
- * Bounded org-scoped webhook delivery counts grouped by status. Uses the
- * `by_org` index newest-first with at most `scanLimit` rows scanned (default
- * 200, max 200); `truncated` is true when more rows exist beyond the scanned
- * window, in which case all returned counts describe only that recent window.
- */
-export async function countWebhookDeliveriesByOrgStatus(
-  ctx: DbCtx,
-  args: CountWebhookDeliveriesByOrgStatusArgs,
-): Promise<WebhookDeliveryStatusCounts> {
-  const scanLimit = resolveFailureScanLimit(args.scanLimit);
-  const scan = await scanRecentWebhookDeliveriesForOrg(
-    ctx,
-    args.organizationId,
-    scanLimit,
-  );
-  let pending = 0;
-  let delivered = 0;
-  let failed = 0;
-  let deadLetter = 0;
-  for (const row of scan.rows) {
-    switch (row.status) {
-      case "pending":
-        pending++;
-        break;
-      case "delivered":
-        delivered++;
-        break;
-      case "failed":
-        failed++;
-        break;
-      case "deadLetter":
-        deadLetter++;
-        break;
-    }
-  }
-  return {
-    total: scan.scanned,
-    pending,
-    delivered,
-    failed,
-    deadLetter,
-    scanned: scan.scanned,
-    truncated: scan.truncated,
   };
 }

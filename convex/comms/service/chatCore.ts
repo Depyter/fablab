@@ -394,7 +394,7 @@ export async function listAddableMembersForActor(
     existingMembers.map((row) => row.userProfileId),
   );
 
-  const roleRows = [];
+  const roleRows: Array<Doc<"memberships">> = [];
   const roles = ["owner", "admin", "staff", "member"] as const;
   for (const role of roles) {
     const rows = await listOrgMembershipsByRole(

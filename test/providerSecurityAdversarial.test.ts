@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { moderateMessageAction } from "../convex/comms/service/chatMessages";
-import { createDohResolver } from "../convex/lib/providers/doh";
 import {
   PermanentProviderError,
   ProviderError,
@@ -9,11 +7,7 @@ import {
 } from "../convex/lib/providers/errors";
 import { moderateInputs } from "../convex/lib/providers/openai";
 import { processEmailEvent } from "../convex/notify/service/emailEvents";
-import {
-  isBlockedResolvedIpAddress,
-  validateResolvedAddresses,
-  validateWebhookUrl,
-} from "../shared/webhook";
+import { validateWebhookUrl } from "../shared/webhook";
 
 const SECRET = "SECRET_MARKER_DO_NOT_LEAK_123456";
 
@@ -49,7 +43,7 @@ function expectNoSecret(error: unknown): ProviderError {
 }
 
 describe("IPv6 SSRF fail-closed outside 2000::/3", () => {
-  it("blocks non-global-unicast literals and resolved addresses", () => {
+  it("blocks non-global-unicast literals", () => {
     for (const url of [
       "https://[4000::1]/hook",
       "https://[f000::1]/hook",
@@ -58,24 +52,12 @@ describe("IPv6 SSRF fail-closed outside 2000::/3", () => {
     ]) {
       expect(() => validateWebhookUrl(url), url).toThrow();
     }
-    for (const address of [
-      "4000::1",
-      "f000::1",
-      "fe00::1",
-      "::ffff:1:7f00:1",
-    ]) {
-      expect(isBlockedResolvedIpAddress(address), address).toBe(true);
-      expect(() => validateResolvedAddresses("example.com", [address])).toThrow(
-        /blocked/,
-      );
-    }
   });
 
-  it("allows public global unicast and strips all trailing dots for checks", () => {
+  it("allows public global unicast and rejects double trailing dots", () => {
     expect(validateWebhookUrl("https://[2001:4860:4860::8888]/hook")).toBe(
       "https://[2001:4860:4860::8888]/hook",
     );
-    expect(isBlockedResolvedIpAddress("2001:4860:4860::8888")).toBe(false);
     for (const url of [
       "https://printer.local../hook",
       "https://server.test.../hook",
@@ -84,8 +66,11 @@ describe("IPv6 SSRF fail-closed outside 2000::/3", () => {
     ]) {
       expect(() => validateWebhookUrl(url), url).toThrow();
     }
-    expect(validateWebhookUrl("https://example.com../hook")).toBe(
-      "https://example.com../hook",
+    expect(() => validateWebhookUrl("https://example.com../hook")).toThrow(
+      /empty labels/,
+    );
+    expect(validateWebhookUrl("https://example.com./hook")).toBe(
+      "https://example.com./hook",
     );
   });
 });
@@ -216,6 +201,7 @@ describe("OpenAI fetchImpl error sanitization", () => {
       fetchImpl: async () => {
         attempts += 1;
         if (attempts === 1) {
+          // biome-ignore lint/style/useThrowOnlyError: intentionally throws non-Error object to verify secret redaction
           throw { status: 503, message: SECRET };
         }
         return new Response(
@@ -253,395 +239,6 @@ describe("OpenAI fetchImpl error sanitization", () => {
     expect(error).toBeInstanceOf(TransientProviderError);
     expect(error.message).toContain("timed out");
     expect(error.code).toBe("timeout");
-  });
-});
-
-function makeModerationCtx(runMutationImpl?: () => Promise<unknown>) {
-  const scheduled: unknown[][] = [];
-  const mutations: unknown[] = [];
-  const ctx = {
-    runQuery: async () => ({
-      _id: "msg_1",
-      content: "hello",
-      moderationStatus: "pending",
-    }),
-    runMutation: async (_ref: unknown, args: unknown) => {
-      mutations.push(args);
-      if (runMutationImpl) return await runMutationImpl();
-      return undefined;
-    },
-    scheduler: {
-      runAfter: async (...args: unknown[]) => {
-        scheduled.push(args);
-      },
-    },
-  };
-  return { ctx, scheduled, mutations };
-}
-
-const secretClient = {
-  moderations: {
-    create: async () => {
-      throw Object.assign(new Error(`provider ${SECRET}`), {
-        status: 503,
-        cause: new Error(SECRET),
-      });
-    },
-  },
-};
-
-describe("chat moderation action logging", () => {
-  it("logs only sanitized provider messages, never the raw error object", async () => {
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const { ctx, scheduled } = makeModerationCtx();
-    await moderateMessageAction(
-      ctx as never,
-      { messageId: "msg_1" as never, attempt: 0 },
-      { client: secretClient },
-    );
-    const logged = errorSpy.mock.calls.map((call) => call.join(" ")).join("\n");
-    expect(logged).not.toContain(SECRET);
-    expect(logged).toContain(
-      "OpenAI moderation request failed with status 503",
-    );
-    expect(scheduled).toHaveLength(1);
-    for (const call of errorSpy.mock.calls) {
-      for (const arg of call) {
-        expect(arg).not.toBeInstanceOf(Error);
-        expect(typeof arg).toBe("string");
-      }
-    }
-  });
-
-  it("does not leak secrets when marking moderation failed also fails", async () => {
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const { ctx } = makeModerationCtx(async () => {
-      throw new Error(`db exploded ${SECRET}`);
-    });
-    await moderateMessageAction(
-      ctx as never,
-      { messageId: "msg_1" as never, attempt: 2 },
-      { client: secretClient },
-    );
-    const logged = errorSpy.mock.calls.map((call) => call.join(" ")).join("\n");
-    expect(logged).not.toContain(SECRET);
-    expect(logged).toContain("unexpected moderation error");
-    for (const call of errorSpy.mock.calls) {
-      for (const arg of call) {
-        expect(arg).not.toBeInstanceOf(Error);
-      }
-    }
-  });
-});
-
-const DOH_HOST = "webhook.example.com";
-
-function validDohPayload(type: "A" | "AAAA"): unknown {
-  return type === "A"
-    ? {
-        Status: 0,
-        Answer: [{ name: DOH_HOST, type: 1, TTL: 300, data: "93.184.216.34" }],
-      }
-    : {
-        Status: 0,
-        Answer: [
-          { name: DOH_HOST, type: 28, TTL: 300, data: "2606:4700:4700::1111" },
-        ],
-      };
-}
-
-function dohResolverFor(payloadForType: (type: "A" | "AAAA") => unknown) {
-  return createDohResolver({
-    fetchImpl: async (input) => {
-      const type = new URL(String(input)).searchParams.get("type") as
-        | "A"
-        | "AAAA";
-      return new Response(JSON.stringify(payloadForType(type)), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    },
-  });
-}
-
-describe("DoH strict response validation", () => {
-  it("accepts valid A/AAAA with case and trailing-dot normalized names", async () => {
-    const resolver = dohResolverFor((type) => {
-      const payload = validDohPayload(type) as {
-        Answer: Array<{ name: string }>;
-      };
-      const first = payload.Answer[0];
-      if (first) {
-        first.name =
-          type === "A" ? "WEBHOOK.EXAMPLE.COM." : "Webhook.Example.Com..";
-      }
-      return payload;
-    });
-    await expect(resolver.resolve("Webhook.Example.Com...")).resolves.toEqual([
-      "93.184.216.34",
-      "2606:4700:4700::1111",
-    ]);
-  });
-
-  it("ignores CNAME records themselves but follows a chained CNAME target", async () => {
-    const resolver = dohResolverFor((type) =>
-      type === "A"
-        ? {
-            Status: 0,
-            Answer: [
-              { name: DOH_HOST, type: 5, data: "canonical.example.com." },
-              { name: "canonical.example.com", type: 1, data: "93.184.216.34" },
-            ],
-          }
-        : {
-            Status: 0,
-            Answer: [
-              { name: DOH_HOST, type: 5, data: "canonical.example.com" },
-              {
-                name: "CANONICAL.EXAMPLE.COM.",
-                type: 28,
-                data: "2606:4700:4700::1111",
-              },
-            ],
-          },
-    );
-    await expect(resolver.resolve(DOH_HOST)).resolves.toEqual([
-      "93.184.216.34",
-      "2606:4700:4700::1111",
-    ]);
-  });
-
-  it("returns no addresses for a CNAME-only Status 0 answer", async () => {
-    const resolver = dohResolverFor(() => ({
-      Status: 0,
-      Answer: [{ name: DOH_HOST, type: 5, data: "canonical.example.com" }],
-    }));
-    await expect(resolver.resolve(DOH_HOST)).resolves.toEqual([]);
-  });
-
-  it("keeps DNS status classification for SERVFAIL and NXDOMAIN", async () => {
-    const servfail = dohResolverFor(() => ({ Status: 2 }));
-    const servfailError = await captureError(() => servfail.resolve(DOH_HOST));
-    expect(servfailError).toBeInstanceOf(TransientProviderError);
-
-    const nxdomain = dohResolverFor(() => ({ Status: 3 }));
-    const nxdomainError = await captureError(() => nxdomain.resolve(DOH_HOST));
-    expect(nxdomainError).toBeInstanceOf(PermanentProviderError);
-  });
-
-  const malformedCases: Array<{
-    label: string;
-    payload: (type: "A" | "AAAA") => unknown;
-  }> = [
-    { label: "null payload", payload: () => null },
-    { label: "string payload", payload: () => "ok" },
-    { label: "array payload", payload: () => [] },
-    { label: "missing Status", payload: () => ({ Answer: [] }) },
-    {
-      label: "string Status",
-      payload: () => ({ Status: "0", Answer: [] }),
-    },
-    { label: "missing Answer", payload: () => ({ Status: 0 }) },
-    {
-      label: "non-array Answer",
-      payload: () => ({ Status: 0, Answer: { name: DOH_HOST } }),
-    },
-    {
-      label: "null answer entry",
-      payload: () => ({ Status: 0, Answer: [null] }),
-    },
-    {
-      label: "array answer entry",
-      payload: () => ({ Status: 0, Answer: [[]] }),
-    },
-    {
-      label: "missing entry name",
-      payload: (type) => ({
-        Status: 0,
-        Answer: [
-          type === "A"
-            ? { type: 1, data: "93.184.216.34" }
-            : { type: 28, data: "2606:4700:4700::1111" },
-        ],
-      }),
-    },
-    {
-      label: "mismatched entry name",
-      payload: (type) => ({
-        Status: 0,
-        Answer: [
-          type === "A"
-            ? { name: "other.example.com", type: 1, data: "93.184.216.34" }
-            : {
-                name: "other.example.com",
-                type: 28,
-                data: "2606:4700:4700::1111",
-              },
-        ],
-      }),
-    },
-    {
-      label: "canonical name without preceding CNAME",
-      payload: (type) => ({
-        Status: 0,
-        Answer: [
-          type === "A"
-            ? {
-                name: "canonical.example.com",
-                type: 1,
-                data: "93.184.216.34",
-              }
-            : {
-                name: "canonical.example.com",
-                type: 28,
-                data: "2606:4700:4700::1111",
-              },
-        ],
-      }),
-    },
-    {
-      label: "non-string entry name",
-      payload: (type) => ({
-        Status: 0,
-        Answer: [
-          type === "A"
-            ? { name: 42, type: 1, data: "93.184.216.34" }
-            : { name: 42, type: 28, data: "2606:4700:4700::1111" },
-        ],
-      }),
-    },
-    {
-      label: "missing entry type",
-      payload: (type) => ({
-        Status: 0,
-        Answer: [
-          type === "A"
-            ? { name: DOH_HOST, data: "93.184.216.34" }
-            : { name: DOH_HOST, data: "2606:4700:4700::1111" },
-        ],
-      }),
-    },
-    {
-      label: "wrong-family entry type",
-      payload: (type) => ({
-        Status: 0,
-        Answer: [
-          type === "A"
-            ? { name: DOH_HOST, type: 28, data: "2606:4700:4700::1111" }
-            : { name: DOH_HOST, type: 1, data: "93.184.216.34" },
-        ],
-      }),
-    },
-    {
-      label: "non-address entry type",
-      payload: (type) => ({
-        Status: 0,
-        Answer: [
-          type === "A"
-            ? { name: DOH_HOST, type: 16, data: "93.184.216.34" }
-            : { name: DOH_HOST, type: 16, data: "2606:4700:4700::1111" },
-        ],
-      }),
-    },
-    {
-      label: "missing entry data",
-      payload: (type) => ({
-        Status: 0,
-        Answer: [
-          type === "A"
-            ? { name: DOH_HOST, type: 1 }
-            : { name: DOH_HOST, type: 28 },
-        ],
-      }),
-    },
-    {
-      label: "non-string entry data",
-      payload: (type) => ({
-        Status: 0,
-        Answer: [
-          type === "A"
-            ? { name: DOH_HOST, type: 1, data: 123 }
-            : { name: DOH_HOST, type: 28, data: 123 },
-        ],
-      }),
-    },
-    {
-      label: "empty entry data",
-      payload: (type) => ({
-        Status: 0,
-        Answer: [
-          type === "A"
-            ? { name: DOH_HOST, type: 1, data: "  " }
-            : { name: DOH_HOST, type: 28, data: "" },
-        ],
-      }),
-    },
-    {
-      label: "address data in wrong family",
-      payload: (type) => ({
-        Status: 0,
-        Answer: [
-          type === "A"
-            ? { name: DOH_HOST, type: 1, data: "::1" }
-            : { name: DOH_HOST, type: 28, data: "93.184.216.34" },
-        ],
-      }),
-    },
-    {
-      label: "malformed IP data",
-      payload: (type) => ({
-        Status: 0,
-        Answer: [
-          type === "A"
-            ? { name: DOH_HOST, type: 1, data: "999.1.1.1" }
-            : { name: DOH_HOST, type: 28, data: "gggg::1" },
-        ],
-      }),
-    },
-    {
-      label: "CNAME chain to unauthorized name",
-      payload: (type) => ({
-        Status: 0,
-        Answer: [
-          { name: DOH_HOST, type: 5, data: "canonical.example.com" },
-          type === "A"
-            ? { name: "other.example.com", type: 1, data: "93.184.216.34" }
-            : {
-                name: "other.example.com",
-                type: 28,
-                data: "2606:4700:4700::1111",
-              },
-        ],
-      }),
-    },
-    {
-      label: "CNAME with mismatched name",
-      payload: () => ({
-        Status: 0,
-        Answer: [
-          { name: "other.example.com", type: 5, data: "canonical.example.com" },
-        ],
-      }),
-    },
-  ];
-
-  for (const malformed of malformedCases) {
-    it(`rejects malformed DoH payload: ${malformed.label}`, async () => {
-      const resolver = dohResolverFor(malformed.payload);
-      const error = await captureError(() => resolver.resolve(DOH_HOST));
-      expect(error, malformed.label).toBeInstanceOf(PermanentProviderError);
-    });
-  }
-
-  it("rejects invalid JSON without leaking the body in message or cause", async () => {
-    const resolver = createDohResolver({
-      fetchImpl: async () =>
-        new Response(`not json ${SECRET}`, { status: 200 }),
-    });
-    const error = await captureError(() => resolver.resolve(DOH_HOST));
-    const providerError = expectNoSecret(error);
-    expect(providerError).toBeInstanceOf(PermanentProviderError);
-    expect(providerError.message).toContain("invalid JSON");
   });
 });
 

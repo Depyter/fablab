@@ -18,7 +18,7 @@ import {
   User,
   Users,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { ThemeToggle } from "@/components/theme-toggle";
 import {
@@ -663,18 +663,55 @@ function RadioGroupDemo() {
   );
 }
 
+const emptySubscribe = () => () => {};
+
+const getClientToday = (() => {
+  let cached: Date | null = null;
+  return () => {
+    if (cached === null) cached = new Date();
+    return cached;
+  };
+})();
+
+function getServerToday(): Date | undefined {
+  return undefined;
+}
+
+function subscribeHash(callback: () => void) {
+  window.addEventListener("hashchange", callback);
+  return () => window.removeEventListener("hashchange", callback);
+}
+
+function getHashSection(): string | null {
+  const hashId = window.location.hash.replace("#", "");
+  return SECTIONS.some((section) => section.id === hashId) ? hashId : null;
+}
+
+function getServerHashSection(): string | null {
+  return null;
+}
+
 function CalendarDemo() {
-  const [date, setDate] = useState<Date | undefined>(undefined);
-  useEffect(() => {
-    setDate(new Date());
-  }, []);
+  const defaultDate = useSyncExternalStore(
+    emptySubscribe,
+    getClientToday,
+    getServerToday,
+  );
+  const [selectedDate, setSelectedDate] = useState<Date | undefined | null>(
+    null,
+  );
+  const date = selectedDate === null ? defaultDate : selectedDate;
   return (
     <div className="flex flex-wrap items-start gap-6">
-      <Calendar mode="single" selected={date} onSelect={setDate} />
+      <Calendar mode="single" selected={date} onSelect={setSelectedDate} />
       <div className="grid gap-2 pt-2">
         <h3 className="text-sm font-semibold">Selected date</h3>
         <Badge variant="secondary">{formatDate(date)}</Badge>
-        <Button variant="outline" size="sm" onClick={() => setDate(new Date())}>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => setSelectedDate(new Date())}
+        >
           Jump to today
         </Button>
       </div>
@@ -762,10 +799,7 @@ function DropdownMenuDemo() {
             <Copy /> Copy link <DropdownMenuShortcut>⌘C</DropdownMenuShortcut>
           </DropdownMenuItem>
           <DropdownMenuSeparator />
-          <DropdownMenuCheckboxItem
-            checked={bold}
-            onCheckedChange={(checked) => setBold(checked === true)}
-          >
+          <DropdownMenuCheckboxItem checked={bold} onCheckedChange={setBold}>
             Bold labels
           </DropdownMenuCheckboxItem>
           <DropdownMenuSeparator />
@@ -1256,17 +1290,18 @@ function ShowcaseSidebarNav({
 }
 
 function ShowcasePage() {
-  const [activeSection, setActiveSection] = useState(
-    SECTIONS[0]?.id ?? "button",
+  const hashSection = useSyncExternalStore(
+    subscribeHash,
+    getHashSection,
+    getServerHashSection,
   );
+  const [scrolledSection, setScrolledSection] = useState<string | null>(null);
+  const activeSection =
+    scrolledSection ?? hashSection ?? SECTIONS[0]?.id ?? "button";
 
   // Scroll-spy: track which section cards cross a band below the sticky
   // header (rootMargin top accounts for the h-14 header + scroll-mt-24).
   useEffect(() => {
-    const hashId = window.location.hash.replace("#", "");
-    if (SECTIONS.some((section) => section.id === hashId)) {
-      setActiveSection(hashId);
-    }
     const sectionElements = SECTIONS.map((section) =>
       document.getElementById(section.id),
     ).filter((element): element is HTMLElement => element !== null);
@@ -1287,7 +1322,7 @@ function ShowcasePage() {
           visibleIds.has(section.id),
         );
         if (firstVisible) {
-          setActiveSection(firstVisible.id);
+          setScrolledSection(firstVisible.id);
         }
       },
       { root: null, rootMargin: "-96px 0px -60% 0px", threshold: 0 },
@@ -1295,11 +1330,18 @@ function ShowcasePage() {
     for (const element of sectionElements) {
       observer.observe(element);
     }
-    return () => observer.disconnect();
+    const onHashChange = () => {
+      setScrolledSection(null);
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("hashchange", onHashChange);
+    };
   }, []);
 
   const navigateToSection = (id: string) => {
-    setActiveSection(id);
+    setScrolledSection(id);
     document
       .getElementById(id)
       ?.scrollIntoView({ behavior: "smooth", block: "start" });

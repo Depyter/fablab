@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Pencil, Plus } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
+import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -49,7 +50,7 @@ import {
   wallPartsAt,
   wallTimeToEpoch,
 } from "../../../../shared/zonedTime";
-import { errorMessage, parsePositiveInt } from "./format";
+import { parsePositiveInt } from "./format";
 import {
   type EventTypeRow,
   type PriceBookLike,
@@ -79,15 +80,21 @@ type OccurrenceRow = {
   status: string;
 };
 
-function formatOccurrenceWhen(occurrence: OccurrenceRow): string {
+function formatOccurrenceWhen(
+  occurrence: OccurrenceRow,
+  timeZone: string | undefined,
+): string {
+  const zoneOption = timeZone ? { timeZone } : {};
   const date = new Intl.DateTimeFormat("en-PH", {
     weekday: "short",
     month: "short",
     day: "numeric",
+    ...zoneOption,
   }).format(new Date(occurrence.startsAt));
   const time = new Intl.DateTimeFormat("en-PH", {
     hour: "numeric",
     minute: "2-digit",
+    ...zoneOption,
   });
   return `${date} · ${time.format(new Date(occurrence.startsAt))} – ${time.format(new Date(occurrence.endsAt))}`;
 }
@@ -196,7 +203,7 @@ function CreateOccurrenceDialog({
     }
   }
 
-  async function handleSubmit(event: React.FormEvent) {
+  async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!eventTypeId) {
       toast.error("Pick a service");
@@ -271,7 +278,12 @@ function CreateOccurrenceDialog({
             the server will say so if you pick one.
           </DialogDescription>
         </DialogHeader>
-        <form onSubmit={handleSubmit} className="grid gap-4">
+        <form
+          onSubmit={(event) => {
+            void handleSubmit(event);
+          }}
+          className="grid gap-4"
+        >
           <FieldGroup>
             <Field>
               <FieldLabel htmlFor="occurrence-type">Service</FieldLabel>
@@ -345,9 +357,11 @@ function CreateOccurrenceDialog({
 
 function CancelOccurrenceButton({
   occurrence,
+  timeZone,
   onCancelled,
 }: {
   occurrence: OccurrenceRow;
+  timeZone?: string;
   onCancelled?: () => void;
 }) {
   const queryClient = useQueryClient();
@@ -383,9 +397,10 @@ function CancelOccurrenceButton({
         <AlertDialogHeader>
           <AlertDialogTitle>Cancel this occurrence?</AlertDialogTitle>
           <AlertDialogDescription>
-            {occurrence.eventTypeName} on {formatOccurrenceWhen(occurrence)}{" "}
-            will be cancelled and registrations released. Occurrences with paid
-            bookings cannot be cancelled until payments are refunded or voided.
+            {occurrence.eventTypeName} on{" "}
+            {formatOccurrenceWhen(occurrence, timeZone)} will be cancelled and
+            registrations released. Occurrences with paid bookings cannot be
+            cancelled until payments are refunded or voided.
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
@@ -413,7 +428,7 @@ function DetailItem({
   return (
     <div className="grid gap-0.5">
       <dt className="text-xs font-medium text-muted-foreground">{label}</dt>
-      <dd className="text-sm font-medium break-words">{children}</dd>
+      <dd className="text-sm font-medium wrap-break-word">{children}</dd>
     </div>
   );
 }
@@ -421,11 +436,13 @@ function DetailItem({
 function OccurrenceEditForm({
   occurrence,
   timeZone,
+  timeZonePending = false,
   onDone,
   onCancel,
 }: {
   occurrence: OccurrenceRow;
   timeZone: string | undefined;
+  timeZonePending?: boolean;
   onDone: () => void;
   onCancel: () => void;
 }) {
@@ -435,17 +452,37 @@ function OccurrenceEditForm({
   );
   const [submitting, setSubmitting] = React.useState(false);
   const [startsAtValue, setStartsAtValue] = React.useState(() =>
-    epochToWallInput(occurrence.startsAt, timeZone),
+    timeZonePending ? "" : epochToWallInput(occurrence.startsAt, timeZone),
   );
   const [endsAtValue, setEndsAtValue] = React.useState(() =>
-    epochToWallInput(occurrence.endsAt, timeZone),
+    timeZonePending ? "" : epochToWallInput(occurrence.endsAt, timeZone),
   );
   const [capacityValue, setCapacityValue] = React.useState(
     String(occurrence.capacity),
   );
+  const dirtyTimeRef = React.useRef(false);
+  const syncedKeyRef = React.useRef<string>(
+    timeZonePending ? "__pending__" : (timeZone ?? "__local__"),
+  );
 
-  async function handleSubmit(event: React.FormEvent) {
+  // Re-sync wall-clock inputs once the org/service time zone resolves
+  // asynchronously so submitting never shifts timestamps by browser-vs-org
+  // offset delta.
+  React.useEffect(() => {
+    if (timeZonePending || dirtyTimeRef.current) return;
+    const nextKey = timeZone ?? "__local__";
+    if (syncedKeyRef.current === nextKey) return;
+    syncedKeyRef.current = nextKey;
+    setStartsAtValue(epochToWallInput(occurrence.startsAt, timeZone));
+    setEndsAtValue(epochToWallInput(occurrence.endsAt, timeZone));
+  }, [occurrence.endsAt, occurrence.startsAt, timeZone, timeZonePending]);
+
+  async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (timeZonePending) {
+      toast.error("Still loading time zone — please wait a moment");
+      return;
+    }
     const startsAt = wallInputToEpoch(startsAtValue, timeZone);
     if (startsAt === null) {
       toast.error(
@@ -487,7 +524,12 @@ function OccurrenceEditForm({
   }
 
   return (
-    <form onSubmit={handleSubmit} className="grid gap-4">
+    <form
+      onSubmit={(event) => {
+        void handleSubmit(event);
+      }}
+      className="grid gap-4"
+    >
       <FieldGroup>
         <Field>
           <FieldLabel htmlFor="edit-occurrence-start">Starts</FieldLabel>
@@ -495,7 +537,11 @@ function OccurrenceEditForm({
             id="edit-occurrence-start"
             type="datetime-local"
             value={startsAtValue}
-            onChange={(event) => setStartsAtValue(event.target.value)}
+            disabled={timeZonePending}
+            onChange={(event) => {
+              dirtyTimeRef.current = true;
+              setStartsAtValue(event.target.value);
+            }}
           />
         </Field>
         <Field>
@@ -504,9 +550,16 @@ function OccurrenceEditForm({
             id="edit-occurrence-end"
             type="datetime-local"
             value={endsAtValue}
-            onChange={(event) => setEndsAtValue(event.target.value)}
+            disabled={timeZonePending}
+            onChange={(event) => {
+              dirtyTimeRef.current = true;
+              setEndsAtValue(event.target.value);
+            }}
           />
         </Field>
+        {timeZonePending ? (
+          <p className="text-xs text-muted-foreground">Loading time zone…</p>
+        ) : null}
         <Field>
           <FieldLabel htmlFor="edit-occurrence-capacity">Capacity</FieldLabel>
           <Input
@@ -526,7 +579,7 @@ function OccurrenceEditForm({
         >
           Cancel
         </Button>
-        <Button type="submit" disabled={submitting}>
+        <Button type="submit" disabled={submitting || timeZonePending}>
           {submitting ? "Saving…" : "Save changes"}
         </Button>
       </div>
@@ -537,11 +590,13 @@ function OccurrenceEditForm({
 function OccurrenceSheet({
   occurrence,
   timeZone,
+  timeZonePending = false,
   onOpenChange,
   onCancelled,
 }: {
   occurrence: OccurrenceRow | null;
   timeZone: string | undefined;
+  timeZonePending?: boolean;
   onOpenChange: (open: boolean) => void;
   onCancelled: () => void;
 }) {
@@ -570,6 +625,7 @@ function OccurrenceSheet({
                 <OccurrenceEditForm
                   occurrence={occurrence}
                   timeZone={timeZone}
+                  timeZonePending={timeZonePending}
                   onDone={() => setEditing(false)}
                   onCancel={() => setEditing(false)}
                 />
@@ -582,12 +638,13 @@ function OccurrenceSheet({
                     </Button>
                     <CancelOccurrenceButton
                       occurrence={occurrence}
+                      timeZone={timeZone}
                       onCancelled={onCancelled}
                     />
                   </div>
                   <dl className="grid gap-x-6 gap-y-4 sm:grid-cols-2">
                     <DetailItem label="When">
-                      {formatOccurrenceWhen(occurrence)}
+                      {formatOccurrenceWhen(occurrence, timeZone)}
                     </DetailItem>
                     <DetailItem label="Registered">
                       {occurrence.registeredCount} / {occurrence.capacity}
@@ -640,11 +697,18 @@ export function OccurrencesSection() {
     () => eventTypesQuery.data ?? [],
     [eventTypesQuery.data],
   );
+  const timeZoneByTypeId = React.useMemo(() => {
+    const map = new Map<string, string>();
+    for (const type of eventTypes) {
+      if (type.timeZone) map.set(type._id, type.timeZone);
+    }
+    return map;
+  }, [eventTypes]);
   const groupedById = React.useMemo(() => {
     const groups = new Map<string, OccurrenceRow[]>();
     for (const occurrence of occurrencesQuery.data ?? []) {
       const list = groups.get(occurrence.eventTypeId) ?? [];
-      list.push(occurrence as OccurrenceRow);
+      list.push(occurrence);
       groups.set(occurrence.eventTypeId, list);
     }
     return groups;
@@ -659,7 +723,7 @@ export function OccurrencesSection() {
   // Workshops container = flat-priced services, one card per workshop
   // service (even with no upcoming sessions, so it stays editable).
   const workshopServices = React.useMemo(() => {
-    const typed = (eventTypesQuery.data ?? []) as unknown as EventTypeRow[];
+    const typed = eventTypesQuery.data ?? [];
     return typed.filter((service) => {
       const book = service.priceBookId
         ? bookById.get(service.priceBookId)
@@ -680,9 +744,12 @@ export function OccurrencesSection() {
       (row) => row._id === selectedOccurrenceId,
     ) ?? null;
   const selectedTimeZone = selectedOccurrence
-    ? eventTypes.find((type) => type._id === selectedOccurrence.eventTypeId)
-        ?.timeZone
+    ? (timeZoneByTypeId.get(selectedOccurrence.eventTypeId) ?? orgTimeZone)
     : undefined;
+  const selectedTimeZonePending =
+    selectedOccurrence !== null &&
+    !selectedTimeZone &&
+    (eventTypesQuery.isPending || organizationQuery.isPending);
 
   return (
     <div className="grid gap-4">
@@ -747,42 +814,52 @@ export function OccurrencesSection() {
                 </p>
               ) : (
                 <ul className="divide-y divide-border">
-                  {occurrences.map((occurrence) => (
-                    // biome-ignore lint/a11y/useKeyWithClickEvents: Row click is a pointer enhancement; the when <button> below is the keyboard path.
-                    <li
-                      key={occurrence._id}
-                      onClick={() => setSelectedOccurrenceId(occurrence._id)}
-                      className="flex cursor-pointer flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 hover:bg-muted/50 sm:px-5"
-                    >
-                      <button
-                        type="button"
-                        aria-haspopup="dialog"
+                  {occurrences.map((occurrence) => {
+                    const occurrenceTimeZone =
+                      timeZoneByTypeId.get(occurrence.eventTypeId) ??
+                      orgTimeZone;
+                    return (
+                      // biome-ignore lint/a11y/useKeyWithClickEvents: Row click is a pointer enhancement; the when <button> below is the keyboard path.
+                      <li
+                        key={occurrence._id}
                         onClick={() => setSelectedOccurrenceId(occurrence._id)}
-                        className="cursor-pointer text-left text-xs text-muted-foreground tabular-nums hover:underline"
+                        className="flex cursor-pointer flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 hover:bg-muted/50 sm:px-5"
                       >
-                        {formatOccurrenceWhen(occurrence)}
-                      </button>
-                      <span className="text-sm tabular-nums">
-                        {occurrence.registeredCount} / {occurrence.capacity}{" "}
-                        registered
-                      </span>
-                      {occurrence.remainingCapacity <= 0 ? (
-                        <Badge variant="destructive">Full</Badge>
-                      ) : (
-                        <Badge variant="secondary">
-                          {occurrence.remainingCapacity} left
-                        </Badge>
-                      )}
-                      {/* biome-ignore lint/a11y/noStaticElementInteractions: Click shield only; the cancel button inside is the interactive element. */}
-                      {/* biome-ignore lint/a11y/useKeyWithClickEvents: Click shield only; the cancel button inside is the interactive element. */}
-                      <span
-                        className="ml-auto"
-                        onClick={(event) => event.stopPropagation()}
-                      >
-                        <CancelOccurrenceButton occurrence={occurrence} />
-                      </span>
-                    </li>
-                  ))}
+                        <button
+                          type="button"
+                          aria-haspopup="dialog"
+                          onClick={() =>
+                            setSelectedOccurrenceId(occurrence._id)
+                          }
+                          className="cursor-pointer text-left text-xs text-muted-foreground tabular-nums hover:underline"
+                        >
+                          {formatOccurrenceWhen(occurrence, occurrenceTimeZone)}
+                        </button>
+                        <span className="text-sm tabular-nums">
+                          {occurrence.registeredCount} / {occurrence.capacity}{" "}
+                          registered
+                        </span>
+                        {occurrence.remainingCapacity <= 0 ? (
+                          <Badge variant="destructive">Full</Badge>
+                        ) : (
+                          <Badge variant="secondary">
+                            {occurrence.remainingCapacity} left
+                          </Badge>
+                        )}
+                        {/* biome-ignore lint/a11y/noStaticElementInteractions: Click shield only; the cancel button inside is the interactive element. */}
+                        {/* biome-ignore lint/a11y/useKeyWithClickEvents: Click shield only; the cancel button inside is the interactive element. */}
+                        <span
+                          className="ml-auto"
+                          onClick={(event) => event.stopPropagation()}
+                        >
+                          <CancelOccurrenceButton
+                            occurrence={occurrence}
+                            timeZone={occurrenceTimeZone}
+                          />
+                        </span>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>
@@ -814,8 +891,9 @@ export function OccurrencesSection() {
 
       <OccurrenceSheet
         key={selectedOccurrence?._id ?? "occurrence-none"}
-        occurrence={selectedOccurrence as OccurrenceRow | null}
+        occurrence={selectedOccurrence}
         timeZone={selectedTimeZone}
+        timeZonePending={selectedTimeZonePending}
         onOpenChange={(open) => {
           if (!open) setSelectedOccurrenceId(null);
         }}

@@ -6,15 +6,18 @@
 // return `undefined` and required secrets go through explicit require helpers.
 
 function readEnv(name: string): string | undefined {
-  if (typeof process === "undefined" || process.env === undefined) {
+  if (typeof process === "undefined") {
     return undefined;
   }
-  return process.env[name];
+  const proc: { env?: Record<string, string | undefined> } = process;
+  return proc.env?.[name];
 }
 
 function readNonEmptyEnv(name: string): string | undefined {
   const value = readEnv(name);
-  return value !== undefined && value.length > 0 ? value : undefined;
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 /** Raw VITE_ENV value, if set. */
@@ -35,7 +38,53 @@ export function isDevelopmentEnvironment(): boolean {
 
 /** Current site URL (Better Auth baseURL), if configured. */
 export function getSiteUrl(): string | undefined {
-  return readEnv("CURRENT_SITE_URL");
+  return readNonEmptyEnv("CURRENT_SITE_URL");
+}
+
+export interface ResolvedAuthOrigin {
+  siteUrl: string | undefined;
+  trustedOrigins: string[];
+  isHttps: boolean;
+}
+
+/**
+ * Resolve Better Auth `baseURL`, explicit `trustedOrigins`, and protocol flag
+ * from `CURRENT_SITE_URL`. Matches `isPreviewEnvironment()`'s fail-closed
+ * posture: any non-preview/non-development environment (including self-hosted
+ * production where `VITE_ENV` and `CONVEX_DEPLOYMENT` may both be unset) fails
+ * closed if `CURRENT_SITE_URL` is missing, malformed, or not `https://`.
+ */
+export function resolveAuthSiteOrigin(): ResolvedAuthOrigin {
+  const raw = readNonEmptyEnv("CURRENT_SITE_URL");
+  const isProd = !isPreviewEnvironment() || isProductionDeployment();
+
+  if (raw === undefined || raw.length === 0) {
+    if (isProd) {
+      throw new Error("CURRENT_SITE_URL is not configured for production");
+    }
+    return { siteUrl: undefined, trustedOrigins: [], isHttps: false };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("CURRENT_SITE_URL must be a valid absolute URL");
+  }
+
+  const isHttps = parsed.protocol === "https:";
+  if (!isHttps && parsed.protocol !== "http:") {
+    throw new Error("CURRENT_SITE_URL must use http:// or https://");
+  }
+  if (isProd && !isHttps) {
+    throw new Error("CURRENT_SITE_URL must use https:// in production");
+  }
+
+  return {
+    siteUrl: raw,
+    trustedOrigins: [parsed.origin],
+    isHttps,
+  };
 }
 
 export interface GoogleAuthEnv {

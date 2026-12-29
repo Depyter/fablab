@@ -4,8 +4,9 @@ import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
 import { Pencil, Plus } from "lucide-react";
-import { useState } from "react";
+import { type SubmitEvent, useState } from "react";
 import { toast } from "sonner";
+import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
 import { ErrorState } from "@/components/admin/shared/states";
 import {
   AlertDialog,
@@ -49,7 +50,6 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { errorMessage } from "./errors";
 
 type TemplateChannel = "email" | "inApp";
 
@@ -161,7 +161,7 @@ export function TemplatesSection() {
     setDialogOpen(true);
   };
 
-  const handleSave = async (event: React.FormEvent) => {
+  const handleSave = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     setBusy(true);
     try {
@@ -322,7 +322,12 @@ export function TemplatesSection() {
               organization.
             </DialogDescription>
           </DialogHeader>
-          <form onSubmit={handleSave} className="grid gap-4">
+          <form
+            onSubmit={(event) => {
+              void handleSave(event);
+            }}
+            className="grid gap-4"
+          >
             <FieldGroup>
               <Field>
                 <FieldLabel htmlFor="tpl-key">Event key</FieldLabel>

@@ -147,13 +147,22 @@ export default defineSchema({
   })
     .index("by_org_slug", ["organizationId", "slug"])
     // Needed for status-only scans ordered by creation time (catalog/calendar
-    // listings); by_org_status_visibility serves visibility-filtered queries.
+    // listings); by_org_status_visibility serves publishing/discovery queries,
+    // and by_org_status_visibility_moderation serves indexed non-staff clean
+    // listings without scanning hidden rows.
     // eslint-disable-next-line @convex-dev/no-duplicate-indexes
     .index("by_org_status", ["organizationId", "status"])
+    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
     .index("by_org_status_visibility", [
       "organizationId",
       "status",
       "visibility",
+    ])
+    .index("by_org_status_visibility_moderation", [
+      "organizationId",
+      "status",
+      "visibility",
+      "moderationStatus",
     ]),
 
   eventSeries: defineTable({
@@ -279,7 +288,13 @@ export default defineSchema({
     ),
     moderationCategory: v.optional(v.string()),
     moderationTaskId: v.optional(v.id("moderationTasks")),
-  }).index("by_org_status", ["organizationId", "status"]),
+  })
+    .index("by_org_status", ["organizationId", "status"])
+    .index("by_org_moderation_status", [
+      "organizationId",
+      "moderationStatus",
+      "status",
+    ]),
 
   catalogMaterials: defineTable({
     organizationId: v.id("organizations"),
@@ -302,7 +317,13 @@ export default defineSchema({
     ),
     moderationCategory: v.optional(v.string()),
     moderationTaskId: v.optional(v.id("moderationTasks")),
-  }).index("by_org_category", ["organizationId", "category"]),
+  })
+    .index("by_org_category", ["organizationId", "category"])
+    .index("by_org_moderation_category", [
+      "organizationId",
+      "moderationStatus",
+      "category",
+    ]),
 
   stockMovements: defineTable({
     organizationId: v.id("organizations"),
@@ -317,7 +338,11 @@ export default defineSchema({
     actorProfileId: v.optional(v.id("userProfile")),
     referenceId: v.optional(v.string()),
   })
+    // Needed for chronological material ledger scans; by_material_reference
+    // serves O(1) idempotency lookups by (materialId, referenceId).
+    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
     .index("by_material", ["materialId"])
+    .index("by_material_reference", ["materialId", "referenceId"])
     .index("by_org", ["organizationId"]),
 
   priceBooks: defineTable({
@@ -371,7 +396,8 @@ export default defineSchema({
     // by_org_status serves status-filtered moderation/reconciliation reads.
     // eslint-disable-next-line @convex-dev/no-duplicate-indexes
     .index("by_org", ["organizationId"])
-    .index("by_org_status", ["organizationId", "status"]),
+    .index("by_org_status", ["organizationId", "status"])
+    .index("by_claimed_entity", ["claimedByType", "claimedById"]),
 
   // Two-phase upload intents: phase 1 of trackUpload (an action) records the
   // untracked storage blob here in its own committed mutation, so phase 2 can
@@ -500,8 +526,12 @@ export default defineSchema({
     rateCents: v.number(),
     unitName: v.string(),
     durationMinutes: v.number(),
+    // Internal zero-priced occupancy rows for secondary event-type resources
+    // point to the priced source line they mirror; absent on ordinary lines.
+    occupancySourceLineId: v.optional(v.id("bookingLines")),
   })
     .index("by_booking", ["bookingId"])
+    .index("by_occupancy_source", ["occupancySourceLineId"])
     .index("by_resource_start", ["resourceId", "startsAt"])
     .index("by_org_start", ["organizationId", "startsAt"]),
 
@@ -714,6 +744,7 @@ export default defineSchema({
     expiresAt: v.number(),
   })
     .index("by_conversation_user", ["conversationId", "userProfileId"])
+    .index("by_conversation_expiresAt", ["conversationId", "expiresAt"])
     .index("by_expiresAt", ["expiresAt"]),
 
   notificationTemplates: defineTable({
@@ -736,6 +767,9 @@ export default defineSchema({
     quietHoursStartMinute: v.number(),
     quietHoursEndMinute: v.number(),
     reminderOffsetsMinutes: v.array(v.number()),
+    // Bumped on quiet-hours changes so older scheduled recompute continuation
+    // chains become stale and exit instead of overlapping newer scans.
+    quietRecomputeGeneration: v.optional(v.number()),
     updatedBy: v.optional(v.id("userProfile")),
   }).index("by_org", ["organizationId"]),
 
@@ -758,6 +792,9 @@ export default defineSchema({
     ),
     idempotencyKey: v.string(),
     fireAt: v.number(),
+    // Original requested schedule time when quiet hours deferred `fireAt`, so
+    // later settings changes can pull the row earlier; absent means `fireAt`.
+    requestedFireAt: v.optional(v.number()),
     nextAttemptAt: v.number(),
     attempts: v.number(),
     lastError: v.optional(v.string()),
@@ -823,8 +860,9 @@ export default defineSchema({
     nextAttemptAt: v.optional(v.number()),
   })
     .index("by_org_idempotency", ["organizationId", "idempotencyKey"])
-    .index("by_status_fire", ["status", "fireAt"])
-    .index("by_status_next_attempt", ["status", "nextAttemptAt"])
+    // Covers numeric nextAttemptAt due scans and explicit missing-nextAttemptAt
+    // legacy rows filtered by fireAt due time.
+    .index("by_status_next_fire", ["status", "nextAttemptAt", "fireAt"])
     // Needed for org-wide newest-first reminder listing.
     // eslint-disable-next-line @convex-dev/no-duplicate-indexes
     .index("by_org_created", ["organizationId"])

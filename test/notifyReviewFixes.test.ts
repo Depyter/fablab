@@ -204,6 +204,98 @@ describe("Notify review fixes", () => {
     expect(deliveries[0]?.error).toBe(oversizedDelivery.slice(0, 500));
   });
 
+  test("missing or invalid recipient emails dead-letter immediately without calling Resend", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await setupFixture(ctx);
+    const now = Date.now() + 60_000;
+    const insertRecipient = async (userId: string, email: string) =>
+      await ctx.t.run(async (c) => {
+        const profileId = await c.db.insert("userProfile", {
+          userId,
+          name: userId,
+          email,
+          privileges: [],
+          accountStatus: "active",
+        });
+        await c.db.insert("memberships", {
+          organizationId,
+          userProfileId: profileId,
+          role: "member",
+          status: "active",
+        });
+        return profileId;
+      });
+    const blankProfileId = await insertRecipient("notify-blank-email", "");
+    const invalidProfileId = await insertRecipient(
+      "notify-invalid-email",
+      "not-an-email",
+    );
+    const notificationIds = await ctx.t.run(async (c) => {
+      const ids: Array<Id<"notifications">> = [];
+      for (const [index, recipientProfileId] of [
+        blankProfileId,
+        invalidProfileId,
+      ].entries()) {
+        ids.push(
+          await c.db.insert("notifications", {
+            organizationId,
+            recipientProfileId,
+            channel: "email",
+            templateKey: "booking.created",
+            eventType: "booking.created",
+            subject: "Subject",
+            body: "Body",
+            payload: "{}",
+            status: "pending",
+            idempotencyKey: `notify-review-local-invalid-${index}`,
+            fireAt: now,
+            nextAttemptAt: now,
+            attempts: 0,
+          }),
+        );
+      }
+      return ids;
+    });
+    let providerCalls = 0;
+    const adapter: ResendComponentAdapter = {
+      sender: {
+        sendEmail: async () => {
+          providerCalls++;
+          return "re_should_not_send";
+        },
+      },
+      statusReader: { status: async () => null },
+    };
+
+    const result = await ctx.t.run((c) =>
+      deliverDueNotifications(c, { now, limit: 10 }, { resend: adapter }),
+    );
+    expect(result).toMatchObject({
+      processed: 2,
+      sent: 0,
+      retried: 0,
+      deadLettered: 2,
+    });
+    expect(providerCalls).toBe(0);
+    const rows = await ctx.t.run((c) =>
+      Promise.all(notificationIds.map((id) => c.db.get("notifications", id))),
+    );
+    expect(rows[0]).toMatchObject({
+      status: "deadLetter",
+      attempts: 1,
+    });
+    expect(rows[0]?.lastError).toMatch(
+      /^dead-lettered after 1 attempts: Recipient email is missing/,
+    );
+    expect(rows[1]).toMatchObject({
+      status: "deadLetter",
+      attempts: 1,
+    });
+    expect(rows[1]?.lastError).toMatch(
+      /^dead-lettered after 1 attempts: Recipient email is invalid/,
+    );
+  });
+
   test("transient Resend errors still retry with bounded stored errors", async () => {
     const ctx = await setupUsers();
     const organizationId = await setupFixture(ctx);

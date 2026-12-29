@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
+import { getStaffInboxFilesAttentionProjection } from "../convex/filesGateway/service";
 import {
   flushScheduledFunctions,
   resolveTestSubject,
@@ -529,12 +530,13 @@ describe("filesGateway/admin moderation queue", () => {
     );
     expect(defaultRows.map((row) => row.fileId)).toContain(uploadId);
 
-    // Platform admins retain visibility even outside the default org.
+    // Platform-admins follow the same uploader default-org scope for untagged
+    // uploads; they cannot browse or adopt another org's untagged upload.
     const adminRows = await ctx.tAera.query(
       api.filesGateway.admin.listModeratableFiles,
       { organizationId: otherOrg },
     );
-    expect(adminRows.map((row) => row.fileId)).toContain(uploadId);
+    expect(adminRows.map((row) => row.fileId)).not.toContain(uploadId);
 
     // Uploader resolves its own untagged file through the gateway status API.
     const uploaderStatuses = await uploader.t.query(
@@ -613,6 +615,48 @@ describe("filesGateway/admin moderation queue", () => {
           row.action === "files.moderationSkipped" && row.targetId === failedId,
       ),
     ).toBeDefined();
+  });
+
+  test("files attention scan cap uses +1 look-ahead: exact scanLimit is not capped, overflow is", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await createOrg(ctx, "Files Attention Cap Org");
+    const uploaderId = await profileIdBySubject(ctx.t, "3");
+    const insertFlagged = async (name: string): Promise<void> => {
+      await insertFile(ctx.t, {
+        uploadedBy: uploaderId,
+        organizationId,
+        name,
+        moderationStatus: "flagged",
+      });
+    };
+
+    await insertFlagged("cap-1.png");
+    await insertFlagged("cap-2.png");
+    const exact = await ctx.t.run((c) =>
+      getStaffInboxFilesAttentionProjection(c, {
+        organizationId,
+        actorIsPlatformAdmin: false,
+        scanLimit: 2,
+        recentLimit: 10,
+      }),
+    );
+    expect(exact.countsCapped).toBe(false);
+    expect(exact.truncated).toBe(false);
+    expect(exact.flaggedCount).toBe(2);
+
+    await insertFlagged("cap-3.png");
+    const over = await ctx.t.run((c) =>
+      getStaffInboxFilesAttentionProjection(c, {
+        organizationId,
+        actorIsPlatformAdmin: false,
+        scanLimit: 2,
+        recentLimit: 10,
+      }),
+    );
+    expect(over.countsCapped).toBe(true);
+    expect(over.truncated).toBe(true);
+    // Bounded sample keeps at most scanLimit rows.
+    expect(over.flaggedCount).toBe(2);
   });
 
   test("retry of a deleted record throws not-found", async () => {

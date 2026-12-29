@@ -1,19 +1,17 @@
 import { describe, expect, test } from "vitest";
+import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import {
   applyMaterialModerationState,
   applyResourceModerationState,
   clearMaterialModerationTaskReference,
   clearResourceModerationTaskReference,
-  getMaterialsByIds,
+  getMaterialById,
   getPriceBookById,
   getResourceById,
-  getResourcesByIds,
-  listMaterialsByIds,
   listPriceBookDocsByOrg,
-  listResourcesByIds,
   listStockMovementDocsByMaterial,
-  sumStockMovementsForMaterial,
+  sumStockMovementsForMaterialWithStats,
 } from "../convex/catalog/service";
 import { setupUsers } from "./helper";
 
@@ -128,19 +126,15 @@ async function insertMovement(
 }
 
 describe("catalog service API", () => {
-  test("scoped getters and bulk id helpers return null/filter cross-org rows and preserve order", async () => {
+  test("scoped getters filter cross-org rows", async () => {
     const ctx = await setupUsers();
     const orgA = await insertOrg(ctx.t, "Catalog API A");
     const orgB = await insertOrg(ctx.t, "Catalog API B");
 
     const resourceA1 = await insertResource(ctx.t, orgA, "A1");
-    const resourceA2 = await insertResource(ctx.t, orgA, "A2");
     const resourceB = await insertResource(ctx.t, orgB, "B");
-    const resourceDeleted = await insertResource(ctx.t, orgA, "Deleted");
-    await ctx.t.run((c) => c.db.delete("catalogResources", resourceDeleted));
 
     const materialA1 = await insertMaterial(ctx.t, orgA, "M A1");
-    const materialA2 = await insertMaterial(ctx.t, orgA, "M A2");
     const materialB = await insertMaterial(ctx.t, orgB, "M B");
 
     const activeBookA = await insertPriceBook(ctx.t, orgA, "Active A");
@@ -166,42 +160,18 @@ describe("catalog service API", () => {
         }),
       ).toMatchObject({ _id: resourceA1 });
 
-      const aligned = await getResourcesByIds(c, {
-        organizationId: orgA,
-        resourceIds: [
-          resourceA2,
-          resourceB,
-          resourceDeleted,
-          resourceA1,
-          resourceA2,
-        ],
-      });
-      expect(aligned.map((row) => row?._id ?? null)).toEqual([
-        resourceA2,
-        null,
-        null,
-        resourceA1,
-        resourceA2,
-      ]);
-
-      const listed = await listResourcesByIds(c, {
-        organizationId: orgA,
-        resourceIds: [resourceA2, resourceB, resourceA1, resourceA2],
-      });
-      expect(listed.map((row) => row._id)).toEqual([resourceA2, resourceA1]);
-
       expect(
-        await getMaterialsByIds(c, {
+        await getMaterialById(c, {
           organizationId: orgA,
-          materialIds: [materialA2, materialB, materialA1],
-        }).then((rows) => rows.map((row) => row?._id ?? null)),
-      ).toEqual([materialA2, null, materialA1]);
+          materialId: materialB,
+        }),
+      ).toBeNull();
       expect(
-        await listMaterialsByIds(c, {
+        await getMaterialById(c, {
           organizationId: orgA,
-          materialIds: [materialA2, materialB, materialA1, materialA2],
-        }).then((rows) => rows.map((row) => row._id)),
-      ).toEqual([materialA2, materialA1]);
+          materialId: materialA1,
+        }),
+      ).toMatchObject({ _id: materialA1 });
 
       expect(
         await getPriceBookById(c, {
@@ -230,41 +200,9 @@ describe("catalog service API", () => {
     });
   });
 
-  test("bulk id getters and price book listings fail closed or cap at their bounds", async () => {
+  test("price book listings cap at their bounds", async () => {
     const ctx = await setupUsers();
     const org = await insertOrg(ctx.t, "Catalog Bounds Org");
-    const resourceId = await insertResource(ctx.t, org, "Bound resource");
-    const materialId = await insertMaterial(ctx.t, org, "Bound material");
-
-    const tooManyResourceIds = Array.from({ length: 501 }, () => resourceId);
-    const tooManyMaterialIds = Array.from({ length: 501 }, () => materialId);
-
-    await ctx.t.run(async (c) => {
-      await expect(
-        getResourcesByIds(c, {
-          organizationId: org,
-          resourceIds: tooManyResourceIds,
-        }),
-      ).rejects.toThrow(/at most 500/);
-      await expect(
-        listResourcesByIds(c, {
-          organizationId: org,
-          resourceIds: tooManyResourceIds,
-        }),
-      ).rejects.toThrow(/at most 500/);
-      await expect(
-        getMaterialsByIds(c, {
-          organizationId: org,
-          materialIds: tooManyMaterialIds,
-        }),
-      ).rejects.toThrow(/at most 500/);
-      await expect(
-        listMaterialsByIds(c, {
-          organizationId: org,
-          materialIds: tooManyMaterialIds,
-        }),
-      ).rejects.toThrow(/at most 500/);
-    });
 
     await ctx.t.run(async (c) => {
       for (let index = 0; index < 501; index += 1) {
@@ -548,23 +486,23 @@ describe("catalog service API", () => {
       ).rejects.toThrow(/limit must be an integer in \[1, 2000\]/);
 
       await expect(
-        sumStockMovementsForMaterial(c, { materialId: materialA }),
-      ).resolves.toBe(80);
+        sumStockMovementsForMaterialWithStats(c, { materialId: materialA }),
+      ).resolves.toMatchObject({ total: 80 });
       await expect(
-        sumStockMovementsForMaterial(c, {
+        sumStockMovementsForMaterialWithStats(c, {
           materialId: materialA,
           organizationId: orgA,
         }),
-      ).resolves.toBe(80);
+      ).resolves.toMatchObject({ total: 80 });
       await expect(
-        sumStockMovementsForMaterial(c, {
+        sumStockMovementsForMaterialWithStats(c, {
           materialId: materialA,
           organizationId: orgB,
         }),
       ).rejects.toThrow(/organization mismatch/);
       await expect(
-        sumStockMovementsForMaterial(c, { materialId: materialB }),
-      ).resolves.toBe(50);
+        sumStockMovementsForMaterialWithStats(c, { materialId: materialB }),
+      ).resolves.toMatchObject({ total: 50 });
       expect(otherMovement).toBeDefined();
     });
 
@@ -594,8 +532,51 @@ describe("catalog service API", () => {
         }),
       ).toHaveLength(2);
       await expect(
-        sumStockMovementsForMaterial(c, { materialId: cappedMaterial }),
+        sumStockMovementsForMaterialWithStats(c, {
+          materialId: cappedMaterial,
+        }),
       ).rejects.toThrow(/Too many stock movements to sum/);
     });
+  });
+
+  test("listStockMovements preserves org-scoped ledger access after deleteMaterial while denying other orgs", async () => {
+    const ctx = await setupUsers();
+    const orgA = (
+      await ctx.tMaker.mutation(api.identity.organizations.createOrganization, {
+        name: "Deleted Material Ledger Org A",
+      })
+    ).organizationId as Id<"organizations">;
+    const orgB = (
+      await ctx.tMaker.mutation(api.identity.organizations.createOrganization, {
+        name: "Deleted Material Ledger Org B",
+      })
+    ).organizationId as Id<"organizations">;
+
+    const { materialId } = await ctx.tMaker.mutation(
+      api.catalog.materials.createMaterial,
+      {
+        organizationId: orgA,
+        name: "Transient Filament",
+        category: "Filament",
+        unit: "g",
+        initialStockMilli: 5000,
+      },
+    );
+    await ctx.tMaker.mutation(api.catalog.materials.deleteMaterial, {
+      organizationId: orgA,
+      materialId,
+    });
+
+    const deletedLedger = await ctx.tMaker.query(
+      api.catalog.materials.listStockMovements,
+      { organizationId: orgA, materialId },
+    );
+    expect(deletedLedger).toHaveLength(1);
+    await expect(
+      ctx.tMaker.query(api.catalog.materials.listStockMovements, {
+        organizationId: orgB,
+        materialId,
+      }),
+    ).rejects.toThrow(/not found in this organization/);
   });
 });

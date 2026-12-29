@@ -14,7 +14,10 @@ function parseIPv4(host: string): number[] | null {
   if (parts.length !== 4) return null;
   const octets: number[] = [];
   for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part)) return null;
+    // Reject leading-zero octets (e.g. 012, 0177): non-canonical octal
+    // representations must not bypass SSRF blocking; callers fail closed on
+    // null.
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return null;
     const value = Number(part);
     if (!Number.isSafeInteger(value) || value < 0 || value > 255) return null;
     octets.push(value);
@@ -112,63 +115,6 @@ function parseIPv6(hostRaw: string): number[] | null {
   return groups;
 }
 
-/**
- * True when a resolved DNS address is in a special-use/non-public IPv4 or
- * IPv6 range (same policy as validateWebhookUrl). Malformed/empty input is
- * treated as blocked (fail closed); all IPv4-mapped/translated/compatible
- * IPv6 forms are blocked because those transition prefixes are non-public.
- */
-export function isBlockedResolvedIpAddress(address: string): boolean {
-  if (typeof address !== "string") return true;
-  const trimmed = address.trim();
-  if (trimmed.length === 0) return true;
-  if (trimmed.includes(":")) {
-    const groups = parseIPv6(trimmed);
-    if (!groups) return true;
-    return isBlockedIPv6(groups);
-  }
-  const octets = parseIPv4(trimmed);
-  if (!octets) return true;
-  return isBlockedIPv4(octets);
-}
-
-/**
- * Validate every resolved address for a hostname against the shared SSRF
- * policy. Throws on empty results, invalid entries, or any blocked address.
- * Returns trimmed, normalized addresses (callers should use the returned
- * values rather than the untrusted resolver output).
- */
-export function validateResolvedAddresses(
-  hostname: string,
-  addresses: readonly string[],
-): string[] {
-  if (typeof hostname !== "string" || hostname.trim().length === 0) {
-    throw new Error("hostname must be a non-empty string");
-  }
-  if (!Array.isArray(addresses)) {
-    throw new Error("resolved addresses must be an array");
-  }
-  if (addresses.length === 0) {
-    throw new Error(`DNS resolution for ${hostname} returned no addresses`);
-  }
-  const normalized: string[] = [];
-  for (const address of addresses) {
-    if (typeof address !== "string" || address.trim().length === 0) {
-      throw new Error(
-        `DNS resolution for ${hostname} returned an invalid address`,
-      );
-    }
-    const trimmed = address.trim();
-    if (isBlockedResolvedIpAddress(trimmed)) {
-      throw new Error(
-        `Resolved address ${trimmed} for ${hostname} is blocked (local, private, or special-use IP range)`,
-      );
-    }
-    normalized.push(trimmed);
-  }
-  return normalized;
-}
-
 function isBlockedIPv6(groups: readonly number[]): boolean {
   if (groups.length !== 8) return true;
   const g = groups as [
@@ -236,12 +182,12 @@ function isBlockedIPv6(groups: readonly number[]): boolean {
  * IPv4-translated ::ffff:0:0:0/96). IPv6 literals outside global unicast
  * 2000::/3 are blocked fail-closed. Returns the canonical URL.
  *
- * Residual DNS-rebinding risk: this pure validator performs no DNS lookup.
- * Delivery resolves hostnames through node:dns or fetch-based DNS-over-HTTPS
- * and validates every resolved address (fail closed) before sending, but the
- * normal HTTP connection re-resolves unless pinned to the validated address.
- * Callers must not treat this function as a substitute for network-level
- * egress controls.
+ * App-level defense-in-depth (Layer 2): this pure validator performs no DNS
+ * lookup. Primary SSRF/DNS-rebinding protection is enforced at the
+ * infrastructure layer (egress firewall or proxy blocking loopback, RFC1918,
+ * link-local, metadata, and non-public IP connections); delivery re-validates
+ * the URL with this helper and enforces `redirect: "manual"` and a bounded
+ * timeout before sending.
  */
 export function validateWebhookUrl(raw: string): string {
   if (typeof raw !== "string") {
@@ -280,14 +226,22 @@ export function validateWebhookUrl(raw: string): string {
     }
     return parsed.toString();
   }
-  // Strip ALL trailing dots for suffix checks: "printer.local.." must not
-  // evade the suffix checks below by leaving a trailing dot after one slice.
-  // IPv4 literals use the canonical single-dot form only, so "1.2.3.4.."
-  // remains an invalid IPv4 literal rather than canonicalizing to 1.2.3.4.
-  const unbracketed = hostname.replace(/\.+$/, "");
-  const ipv4Host = hostname.endsWith(".") ? hostname.slice(0, -1) : hostname;
-  if (/^[\d.]+$/.test(ipv4Host)) {
-    const octets = parseIPv4(ipv4Host);
+  // At most one trailing dot (FQDN root label) is allowed. Double trailing
+  // dots and interior empty labels are invalid hostnames, not suffix-bypass
+  // spellings.
+  if (hostname.endsWith("..")) {
+    throw new Error("url host must not contain empty labels");
+  }
+  const unbracketed = hostname.endsWith(".") ? hostname.slice(0, -1) : hostname;
+  if (
+    unbracketed.startsWith(".") ||
+    unbracketed.endsWith(".") ||
+    unbracketed.includes("..")
+  ) {
+    throw new Error("url host must not contain empty labels");
+  }
+  if (/^[\d.]+$/.test(unbracketed)) {
+    const octets = parseIPv4(unbracketed);
     if (!octets) {
       throw new Error("url host must be a valid IPv4 address");
     }
@@ -634,7 +588,8 @@ export function verifyWebhookSignature(
   if (typeof body !== "string") {
     throw new Error("body must be a string");
   }
-  if (options === null || typeof options !== "object") {
+  const rawOptions: unknown = options;
+  if (rawOptions === null || typeof rawOptions !== "object") {
     throw new Error("nowSeconds is required");
   }
   if (

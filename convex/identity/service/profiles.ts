@@ -28,17 +28,29 @@ import {
   type DisplayLegacyRole,
   displayLegacyRoleForActor,
 } from "../../lib/displayRole";
+import { assertEpochMs, MAX_DATE_MS } from "../../lib/invariants";
 import {
   getSafeProfilePicUrl,
   isSuspendedProfile,
 } from "../../lib/profileHelpers";
+import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 type ProfileReadCtx = Pick<QueryCtx, "db" | "storage">;
 type MirrorBanCtx = Pick<MutationCtx, "runMutation">;
-type ProfileMutationCtx = Pick<MutationCtx, "db" | "runMutation">;
+type BanSchedulerCtx = {
+  scheduler?: Pick<MutationCtx["scheduler"], "runAt" | "runAfter">;
+};
+type ProfileMutationCtx = Pick<MutationCtx, "db" | "runMutation"> &
+  Partial<Pick<MutationCtx, "scheduler">>;
 
 const MAX_PROFILE_NAME_LENGTH = 200;
+/** Hard ceiling for temporary ban durations (10 years) keeps expiry arithmetic safe. */
+export const MAX_BAN_EXPIRES_IN_SECONDS = 10 * 365 * 24 * 60 * 60;
+/** Base delay for exponential backoff when a timed-ban lift mirror fails. */
+export const BAN_LIFT_RETRY_DELAY_MS = 60_000;
+/** Maximum timed-ban lift attempts (initial + 4 retries) before stopping. */
+export const MAX_BAN_LIFT_ATTEMPTS = 5;
 
 /**
  * Fail-closed ceiling for the indexed platform-admin candidate query used by
@@ -418,20 +430,94 @@ async function mirrorBanState(
   if (args.suspended) {
     let cursor: string | null = null;
     for (;;) {
-      const result: {
-        isDone: boolean;
-        continueCursor: string;
-      } = await ctx.runMutation(components.betterAuth.adapter.deleteMany, {
-        input: {
-          model: "session",
-          where: [{ field: "userId", value: args.authUserId }],
+      const rawResult: unknown = await ctx.runMutation(
+        components.betterAuth.adapter.deleteMany,
+        {
+          input: {
+            model: "session",
+            where: [{ field: "userId", value: args.authUserId }],
+          },
+          paginationOpts: { cursor, numItems: 100 },
         },
-        paginationOpts: { cursor, numItems: 100 },
-      });
-      if (result.isDone) break;
-      cursor = result.continueCursor;
+      );
+      if (rawResult === null || typeof rawResult !== "object") {
+        throw new Error("Unexpected Better Auth deleteMany result");
+      }
+      const record = rawResult as Record<string, unknown>;
+      if (record.isDone === true) break;
+      if (typeof record.continueCursor !== "string") {
+        throw new Error("Unexpected Better Auth deleteMany cursor");
+      }
+      cursor = record.continueCursor;
     }
   }
+}
+
+function validateBanLiftAttempt(attempt: number | undefined): number {
+  if (attempt === undefined) return 1;
+  if (
+    !Number.isSafeInteger(attempt) ||
+    attempt < 1 ||
+    attempt > MAX_BAN_LIFT_ATTEMPTS
+  ) {
+    throw new ConvexError(
+      `attempt must be an integer between 1 and ${MAX_BAN_LIFT_ATTEMPTS}`,
+    );
+  }
+  return attempt;
+}
+
+/**
+ * Single scheduling helper for timed-ban expiry lifts. Every timed-ban writer
+ * schedules through here with the exact stored expiry so `liftExpiredBan`
+ * remains a strict OCC-guarded no-op when superseded. Early fires and failed
+ * mirrors use the same helper (with an optional retry delay and next attempt
+ * number) instead of dropping the lift; `attempt` is omitted from scheduled
+ * args when not supplied so initial schedules and early-fire reschedules stay
+ * unchanged. Returns `true` when a job was scheduled, `false` when no
+ * scheduler was provided.
+ */
+async function scheduleBanExpiryLift(
+  ctx: BanSchedulerCtx,
+  args: {
+    profileId: Id<"userProfile">;
+    expectedBanExpiresAt: number;
+    retryDelayMs?: number;
+    attempt?: number;
+  },
+): Promise<boolean> {
+  const expectedBanExpiresAt = assertEpochMs(
+    args.expectedBanExpiresAt,
+    "expectedBanExpiresAt",
+  );
+  if (args.attempt !== undefined) {
+    validateBanLiftAttempt(args.attempt);
+  }
+  if (args.retryDelayMs !== undefined) {
+    if (!Number.isSafeInteger(args.retryDelayMs) || args.retryDelayMs < 0) {
+      throw new ConvexError("retryDelayMs must be a non-negative safe integer");
+    }
+  }
+  if (!ctx.scheduler) return false;
+  const scheduledArgs = {
+    profileId: args.profileId,
+    expectedBanExpiresAt,
+    ...(args.attempt !== undefined ? { attempt: args.attempt } : {}),
+  };
+  if (args.retryDelayMs !== undefined) {
+    await ctx.scheduler.runAfter(
+      args.retryDelayMs,
+      internal.identity.profiles.liftExpiredBanInternal,
+      scheduledArgs,
+    );
+    return true;
+  }
+  await ctx.scheduler.runAt(
+    expectedBanExpiresAt,
+    internal.identity.profiles.liftExpiredBanInternal,
+    scheduledArgs,
+  );
+  return true;
 }
 
 type AutoJoinCursor = {
@@ -439,7 +525,8 @@ type AutoJoinCursor = {
   id: Id<"organizations">;
 };
 
-type AutoJoinMutationCtx = Pick<MutationCtx, "db" | "scheduler">;
+type AutoJoinMutationCtx = Pick<MutationCtx, "db"> &
+  Partial<Pick<MutationCtx, "scheduler">>;
 
 /**
  * One auto-join scan invocation: keyset-batches over active organizations
@@ -636,7 +723,7 @@ export async function continueAutoJoinProfile(
  * invocation and defers any remainder via `continueAutoJoinProfile`.
  */
 export async function upsertProfileFromAuthUser(
-  ctx: Pick<MutationCtx, "db" | "scheduler">,
+  ctx: AutoJoinMutationCtx,
   args: UpsertProfileFromAuthUserArgs,
 ): Promise<Id<"userProfile">> {
   const existing = await getProfileByUserId(ctx, args.authUserId);
@@ -807,10 +894,11 @@ export async function backfillProfilePlatformAdminFlags(
  * suspension state; unbanning is driven by guarded Convex mutations. Also
  * heals the derived `platformAdmin` index flag on legacy rows it touches.
  * Handles a missing profile as a no-op, defaults nullish ban reasons to
- * "No reason provided", and treats null/undefined expiry as permanent.
+ * "No reason provided", treats null/undefined expiry as permanent, and
+ * schedules the expiry lift for BA-originated timed bans (except tombstones).
  */
 export async function syncProfileFromAuthUpdate(
-  ctx: Pick<MutationCtx, "db">,
+  ctx: Pick<MutationCtx, "db"> & BanSchedulerCtx,
   args: SyncProfileFromAuthUpdateArgs,
 ): Promise<void> {
   const profile = await getProfileByUserId(ctx, args.authUserId);
@@ -833,16 +921,33 @@ export async function syncProfileFromAuthUpdate(
   if (profile.platformAdmin !== nextPlatformAdmin) {
     patch.platformAdmin = nextPlatformAdmin;
   }
-  if (args.banned === true) {
+  if (
+    args.banned === true &&
+    args.banExpiresAt !== undefined &&
+    args.banExpiresAt !== null
+  ) {
+    assertEpochMs(args.banExpiresAt, "banExpiresAt");
+  }
+  if (args.banned === true && profile.accountDeletedAt === undefined) {
     patch.accountStatus = "suspended";
     patch.banReason = args.banReason ?? "No reason provided";
     // null/undefined expiry means permanent: explicitly clear any stored
-    // expiry instead of coalescing to the old value.
+    // expiry instead of coalescing to the old value. Tombstoned profiles
+    // remain terminal and are not rewritten by Better Auth ban updates.
     patch.banExpiresAt = args.banExpiresAt ?? undefined;
   }
   // banned === false is intentionally ignored here.
   if (Object.keys(patch).length > 0) {
     await ctx.db.patch("userProfile", profile._id, patch);
+  }
+  if (
+    patch.banExpiresAt !== undefined &&
+    profile.accountDeletedAt === undefined
+  ) {
+    await scheduleBanExpiryLift(ctx, {
+      profileId: profile._id,
+      expectedBanExpiresAt: patch.banExpiresAt,
+    });
   }
 }
 
@@ -901,18 +1006,28 @@ export async function applyProfileBanState(
     throw new ConvexError("Cannot change ban state for a deleted account");
   }
   if (args.suspended) {
+    const expiresAt =
+      args.expiresAt !== undefined
+        ? assertEpochMs(args.expiresAt, "expiresAt")
+        : undefined;
     const reason = args.reason ?? "No reason provided";
     await ctx.db.patch("userProfile", args.profileId, {
       accountStatus: "suspended",
       banReason: reason,
-      banExpiresAt: args.expiresAt,
+      banExpiresAt: expiresAt,
     });
     await mirrorBanState(ctx, {
       authUserId: profile.userId,
       suspended: true,
       reason,
-      expiresAt: args.expiresAt,
+      expiresAt,
     });
+    if (expiresAt !== undefined) {
+      await scheduleBanExpiryLift(ctx, {
+        profileId: args.profileId,
+        expectedBanExpiresAt: expiresAt,
+      });
+    }
   } else {
     await ctx.db.patch("userProfile", args.profileId, {
       accountStatus: "active",
@@ -1075,10 +1190,14 @@ export async function updateMyProfile(
   let targetRecord: Doc<"fileRecords"> | null = null;
   if (args.profilePicFileId !== undefined) {
     targetRecord = await getFileRecordById(ctx, args.profilePicFileId);
-    if (!targetRecord) throw new ConvexError("File not found");
+    if (!targetRecord || targetRecord.uploadedBy !== args.profileId) {
+      throw new ConvexError("File not found");
+    }
   } else if (args.profilePic !== undefined) {
     targetRecord = await getFileRecordByStorageId(ctx, args.profilePic);
-    if (!targetRecord) throw new ConvexError("File not found");
+    if (!targetRecord || targetRecord.uploadedBy !== args.profileId) {
+      throw new ConvexError("File not found");
+    }
   }
   if (targetRecord) {
     const claimed = await claimGatewayFileIds(ctx, {
@@ -1105,7 +1224,7 @@ export async function updateMyProfile(
   if (Object.keys(patch).length > 0) {
     await ctx.db.patch("userProfile", args.profileId, patch);
     if (patch.name !== undefined) {
-      await ctx.runMutation(internal.identity.profiles.syncAuthUserName, {
+      await syncAuthUserName(ctx, {
         authUserId: args.authUserId,
         name: patch.name,
       });
@@ -1121,12 +1240,14 @@ export async function updateMyProfile(
 }
 
 /**
- * Platform-admin ban: rejects self-ban, requires a positive integer
- * `expiresInSeconds` when supplied, rejects missing targets, prevents banning
- * the last effective platform admin (active unsuspended admin other than the
- * target), patches suspended state, mirrors the ban + revokes Better Auth
- * sessions via `syncBanToBetterAuth`, and writes the `profile.ban` audit row.
- * Privilege gating is enforced by the endpoint authz boundary.
+ * Platform-admin ban: rejects self-ban, requires a safe positive integer
+ * `expiresInSeconds` within `MAX_BAN_EXPIRES_IN_SECONDS` when supplied,
+ * rejects missing targets, prevents banning the last effective platform admin
+ * (active unsuspended admin other than the target), patches suspended state,
+ * mirrors the ban + revokes Better Auth sessions via `syncBanToBetterAuth`,
+ * schedules automatic expiry lifting through the shared scheduling helper when
+ * `expiresAt` is set, and writes the `profile.ban` audit row. Privilege gating
+ * is enforced by the endpoint authz boundary.
  */
 export async function requestBanUser(
   ctx: ProfileMutationCtx,
@@ -1137,9 +1258,13 @@ export async function requestBanUser(
   }
   if (
     args.expiresInSeconds !== undefined &&
-    (!Number.isInteger(args.expiresInSeconds) || args.expiresInSeconds <= 0)
+    (!Number.isSafeInteger(args.expiresInSeconds) ||
+      args.expiresInSeconds <= 0 ||
+      args.expiresInSeconds > MAX_BAN_EXPIRES_IN_SECONDS)
   ) {
-    throw new ConvexError("expiresInSeconds must be a positive integer");
+    throw new ConvexError(
+      `expiresInSeconds must be a positive integer no greater than ${MAX_BAN_EXPIRES_IN_SECONDS}`,
+    );
   }
   const target = await getProfileById(ctx, args.profileId);
   if (!target) throw new ConvexError("User profile not found");
@@ -1157,7 +1282,7 @@ export async function requestBanUser(
   }
   const expiresAt =
     args.expiresInSeconds !== undefined
-      ? Date.now() + args.expiresInSeconds * 1000
+      ? assertEpochMs(Date.now() + args.expiresInSeconds * 1000, "banExpiresAt")
       : undefined;
   const reason = args.reason ?? "No reason provided";
   await ctx.db.patch("userProfile", args.profileId, {
@@ -1165,12 +1290,18 @@ export async function requestBanUser(
     banReason: reason,
     banExpiresAt: expiresAt,
   });
-  await ctx.runMutation(internal.identity.profiles.syncBanToBetterAuth, {
+  await syncBanToBetterAuth(ctx, {
     authUserId: target.userId,
     suspended: true,
     reason,
     expiresAt,
   });
+  if (expiresAt !== undefined) {
+    await scheduleBanExpiryLift(ctx, {
+      profileId: args.profileId,
+      expectedBanExpiresAt: expiresAt,
+    });
+  }
   await writeAudit(ctx, {
     actorProfileId: args.actorProfileId,
     action: "profile.ban",
@@ -1178,6 +1309,95 @@ export async function requestBanUser(
     targetId: args.profileId,
     details: reason,
   });
+}
+
+/**
+ * Scheduled ban-expiry lift: transitions a timed suspension back to `"active"`
+ * when `expectedBanExpiresAt` still matches the stored `banExpiresAt` and the
+ * profile is not tombstoned. Early fires reschedule for the stored expiry
+ * preserving the current attempt; a failed Better Auth mirror retries with
+ * exponential backoff up to `MAX_BAN_LIFT_ATTEMPTS` and then fails closed
+ * (profile stays suspended) with a sanitized `profile.banExpiryFailed` audit
+ * instead of looping forever. A superseded/expired-mismatched job no-ops under
+ * the OCC guard. Timed-ban authz paths still consult the clock when evaluating
+ * a stored expiry; the scheduled write ensures reactive query subscribers
+ * observe the transition without relying on polling.
+ */
+export async function liftExpiredBan(
+  ctx: ProfileMutationCtx,
+  args: {
+    profileId: Id<"userProfile">;
+    expectedBanExpiresAt: number;
+    attempt?: number;
+  },
+): Promise<{ lifted: boolean; rescheduled: boolean }> {
+  const attempt = validateBanLiftAttempt(args.attempt);
+  const target = await getProfileById(ctx, args.profileId);
+  if (!target || target.accountDeletedAt !== undefined) {
+    return { lifted: false, rescheduled: false };
+  }
+  if (
+    target.accountStatus !== "suspended" ||
+    target.banExpiresAt !== args.expectedBanExpiresAt
+  ) {
+    return { lifted: false, rescheduled: false };
+  }
+  const now = Date.now();
+  if (target.banExpiresAt > now) {
+    const rescheduled = await scheduleBanExpiryLift(ctx, {
+      profileId: args.profileId,
+      expectedBanExpiresAt: target.banExpiresAt,
+      ...(args.attempt !== undefined ? { attempt: args.attempt } : {}),
+    });
+    return { lifted: false, rescheduled };
+  }
+  try {
+    await syncBanToBetterAuth(ctx, {
+      authUserId: target.userId,
+      suspended: false,
+    });
+  } catch (error) {
+    const remainingMs = MAX_DATE_MS - now;
+    if (attempt >= MAX_BAN_LIFT_ATTEMPTS || remainingMs <= 0) {
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      const sanitizedError = sanitizeProviderErrorMessage(rawMessage, {
+        fallback: "Ban expiry lift failed",
+        maxLength: 500,
+      });
+      await writeAudit(ctx, {
+        action: "profile.banExpiryFailed",
+        targetType: "userProfile",
+        targetId: args.profileId,
+        details: `attempt=${attempt};maxAttempts=${MAX_BAN_LIFT_ATTEMPTS};expectedBanExpiresAt=${args.expectedBanExpiresAt};error=${sanitizedError}`,
+      });
+      return { lifted: false, rescheduled: false };
+    }
+    if (!ctx.scheduler) throw error;
+    const retryDelayMs = Math.min(
+      BAN_LIFT_RETRY_DELAY_MS * 2 ** (attempt - 1),
+      remainingMs,
+    );
+    await scheduleBanExpiryLift(ctx, {
+      profileId: args.profileId,
+      expectedBanExpiresAt: args.expectedBanExpiresAt,
+      retryDelayMs,
+      attempt: attempt + 1,
+    });
+    return { lifted: false, rescheduled: true };
+  }
+  const previousReason = target.banReason;
+  await ctx.db.patch("userProfile", args.profileId, {
+    accountStatus: "active",
+    banReason: undefined,
+    banExpiresAt: undefined,
+  });
+  await writeAudit(ctx, {
+    action: "profile.banExpired",
+    targetType: "userProfile",
+    targetId: args.profileId,
+    ...(previousReason !== undefined ? { details: previousReason } : {}),
+  });
+  return { lifted: true, rescheduled: false };
 }
 
 /**
@@ -1210,7 +1430,7 @@ export async function requestUnbanUser(
     banReason: undefined,
     banExpiresAt: undefined,
   });
-  await ctx.runMutation(internal.identity.profiles.syncBanToBetterAuth, {
+  await syncBanToBetterAuth(ctx, {
     authUserId: target.userId,
     suspended: false,
   });

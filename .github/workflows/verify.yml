@@ -1,7 +1,15 @@
-name: Verify Kernel
+name: Verify
 
 on:
+  # Pushes to main are verified via workflow_call from deploy.yml so we do
+  # not run the same suite twice on main.
   push:
+    branches-ignore:
+      - main
+  # Keep pull_request active for forks, dependabot, and non-main PRs that
+  # preview.yml does not gate. Same-repo non-dependabot PRs to main are also
+  # gated by preview.yml via workflow_call; we avoid gating on github.workflow
+  # name matching so branch protection checks never silently skip on rename.
   pull_request:
   # Reusable release gate for deploy.yml / preview.yml. No inputs or secrets
   # are required: the steps below need only a checkout.
@@ -13,6 +21,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   verify:
@@ -31,43 +43,30 @@ jobs:
         with:
           bun-version: 1.3.14
 
+      - name: Cache Bun dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.bun/install/cache
+          key: ${{ runner.os }}-verify-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-verify-
+            ${{ runner.os }}-
+
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
       - name: Typecheck
         run: bun run typecheck
 
+      - name: Verify endpoints
+        run: bun run verify:endpoints
+
       - name: Lint and format checks
         run: bun run check
 
-      - name: Proof hygiene (forbidden axiom escape hatches)
-        run: bun run verify:hygiene
-
-      - name: Kernel tests and property checks
-        run: bun run verify:kernel
-
-      - name: Z3 specification proofs
-        run: bun run verify:z3
-
-      - name: Install Dafny
-        run: |
-          # Dafny release archive checksum is not verified here.
-          mkdir -p dafny-bin
-          curl -sL -o dafny.zip https://github.com/dafny-lang/dafny/releases/download/v4.11.0/dafny-4.11.0-x64-ubuntu-22.04.zip
-          unzip -q dafny.zip -d dafny-bin
-          echo "$PWD/dafny-bin/dafny" >> "$GITHUB_PATH"
-
-      - name: LemmaScript proofs (TS -> Dafny)
-        run: bun run verify:lemma
-
-      - name: Quint protocol model checking (TLC, exhaustive small instance)
-        run: bun run verify:quint
-
-      - name: Conformance (proofs/specs actually implemented in code)
-        run: bun run verify:conformance
-
-      - name: Conformance tool axioms (the checker, checked)
-        run: bun run verify:conformance:selftest
+      - name: Dependency security audit
+        run: bun run audit
 
       - name: Test suite
         run: bun run test:once

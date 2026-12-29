@@ -37,12 +37,10 @@ import {
 } from "../../events/service";
 import { getStaffInboxFilesAttentionProjection } from "../../filesGateway/service";
 import { getProfileDisplayName } from "../../identity/service";
+import { compareStrings } from "../../lib/invariants";
 import { listNotificationFailureProjectionForOrg } from "../../notify/service";
 import { listDomainEventFailureProjectionForOrg } from "../../outbox/service";
 import { getWebhookDeliveryFailureProjection } from "../../webhooks/service";
-
-export { isDeadLetteredDomainEvent } from "../../outbox/service";
-export { isFailedWebhookDelivery } from "../../webhooks/service";
 
 type ReadCtx = Pick<QueryCtx, "db">;
 
@@ -51,8 +49,12 @@ const EXPIRING_WINDOW_MS = 10 * 60 * 1000;
 const EXPIRING_SCAN_LIMIT = 500;
 const SCAN_LIMIT = 200;
 const NOTIFICATION_SCAN_LIMIT = 100;
-/** Lookback before todayStart for span-over-midnight today rows. */
-const TODAY_SPAN_LOOKBACK_MS = 24 * 60 * 60 * 1000;
+/**
+ * Lookback before todayStart for span-over-midnight rows. Booking lines and
+ * occurrences may each span up to 31 days, so the scan window must cover the
+ * maximum target duration rather than only the previous day.
+ */
+const TODAY_SPAN_LOOKBACK_MS = 31 * 24 * 60 * 60 * 1000;
 const TODAY_LINE_SCAN_LIMIT = 200;
 const TODAY_OCCURRENCE_SCAN_LIMIT = 50;
 const TODAY_OCCURRENCE_BOOKINGS_LIMIT = 25;
@@ -61,9 +63,7 @@ const DOMAIN_EVENT_RECENT_LIMIT = 10;
 const WEBHOOK_RECENT_LIMIT = 10;
 const NOTIFICATION_RECENT_LIMIT = 5;
 
-function compareIds(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
+const compareIds = compareStrings;
 
 interface ScheduleWindow {
   startsAt: number;
@@ -454,11 +454,12 @@ export async function getStaffInbox(
   // (already-expired holds included), soonest expiry first. The scan walks
   // newest-created-first so a long tail of old requiresAction rows cannot
   // crowd out recently-created holds about to expire.
-  const openIntents = await listOpenPaymentIntentsForOrg(ctx, {
+  const openIntentsScan = await listOpenPaymentIntentsForOrg(ctx, {
     organizationId,
-    limit: EXPIRING_SCAN_LIMIT,
+    limit: EXPIRING_SCAN_LIMIT + 1,
   });
-  const expiringScanCapped = openIntents.length >= EXPIRING_SCAN_LIMIT;
+  const expiringScanCapped = openIntentsScan.length > EXPIRING_SCAN_LIMIT;
+  const openIntents = openIntentsScan.slice(0, EXPIRING_SCAN_LIMIT);
   const soonExpiringCandidates = openIntents
     .filter((intent) => intent.expiresAt <= now + EXPIRING_WINDOW_MS)
     .sort((a, b) => a.expiresAt - b.expiresAt);
@@ -477,13 +478,13 @@ export async function getStaffInbox(
 
   // Happening today: bookings whose lines (or linked occurrence) overlap
   // today in the org timezone (endsAt > dayStart && startsAt < dayEnd),
-  // including span-over-midnight rows that started yesterday. The scan
-  // window therefore starts 24h before dayStart (lookback, existing caps
-  // and truncation flags preserved); rows ending at/before dayStart or
-  // starting at/after dayEnd are filtered out below. Deduped per booking
-  // and sorted by start. Cancelled / rejected bookings are dropped;
-  // completion/payment state rides along so the UI can derive the single
-  // next step per row.
+  // including long span-over-midnight rows that started up to 31 days
+  // earlier. The scan window therefore starts 31 days before dayStart
+  // (lookback, existing caps and truncation flags preserved); rows ending
+  // at/before dayStart or starting at/after dayEnd are filtered out below.
+  // Deduped per booking and sorted by start. Cancelled / rejected bookings
+  // are dropped; completion/payment state rides along so the UI can derive
+  // the single next step per row.
   const todayBounds = zonedDayBounds(timeZone, now);
   const todayScanStart = todayBounds.startMs - TODAY_SPAN_LOOKBACK_MS;
   const overlapsToday = (startsAt: number, endsAt: number): boolean =>
@@ -502,11 +503,13 @@ export async function getStaffInbox(
     existing.startsAt = Math.min(existing.startsAt, startsAt);
     existing.endsAt = Math.max(existing.endsAt, endsAt);
   };
+  // Scan newest-first inside the 31-day overlap window so historical rows at
+  // the start of the lookback cannot consume the cap and starve today's rows.
   const todayLines = await listBookingLineDocsByOrgWindow(ctx, {
     organizationId,
     rangeStart: todayScanStart,
     rangeEndExclusive: todayBounds.endMs,
-    order: "asc",
+    order: "desc",
     limit: TODAY_LINE_SCAN_LIMIT,
   });
   let todayScheduleScanCapped = todayLines.truncated;
@@ -518,7 +521,7 @@ export async function getStaffInbox(
     organizationId,
     rangeStart: todayScanStart,
     rangeEndExclusive: todayBounds.endMs,
-    order: "asc",
+    order: "desc",
     limit: TODAY_OCCURRENCE_SCAN_LIMIT,
   });
   if (todayOccurrences.truncated) {
@@ -545,11 +548,7 @@ export async function getStaffInbox(
   );
   const todayScheduleItems: StaffInboxTodayScheduleItemDto[] = [];
   let todayScheduleCutByLimit = false;
-  for (const [index, [bookingId, window]] of sortedSchedule.entries()) {
-    if (todayScheduleItems.length >= SECTION_LIMIT) {
-      todayScheduleCutByLimit = index < sortedSchedule.length;
-      break;
-    }
+  for (const [bookingId, window] of sortedSchedule) {
     const booking = await getBookingById(ctx, {
       bookingId,
       organizationId,
@@ -557,6 +556,12 @@ export async function getStaffInbox(
     if (!booking) continue;
     if (booking.status === "cancelled" || booking.status === "rejected") {
       continue;
+    }
+    if (todayScheduleItems.length >= SECTION_LIMIT) {
+      // Only an actual visible row beyond the cap counts as cut; hidden
+      // cancelled/rejected/missing joins must not report truncation.
+      todayScheduleCutByLimit = true;
+      break;
     }
     const participantName = await profileName(booking.participantProfileId);
     const assignedStaffName = booking.assignedStaffProfileId

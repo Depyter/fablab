@@ -1556,4 +1556,375 @@ describe("events review regressions", () => {
     ).rejects.toThrow(/not found/);
     await flushScheduledFunctions(ctx.t);
   });
+
+  test("setEventTypeResources/Materials audit deduplicated link counts", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await createOrg(ctx, "Join Audit Dedupe Lab");
+    const resourceA = await createResource(ctx, organizationId, "Dedupe A");
+    const resourceB = await createResource(ctx, organizationId, "Dedupe B");
+    const { materialId: materialA } = await ctx.tMaker.mutation(
+      api.catalog.materials.createMaterial,
+      {
+        organizationId,
+        name: "Dedupe Material",
+        category: "Filament",
+        unit: "g",
+        initialStockMilli: 1000,
+      },
+    );
+    const { eventTypeId } = await ctx.tMaker.mutation(
+      api.events.eventTypes.createEventType,
+      {
+        organizationId,
+        name: "Dedupe Audit Workshop",
+        slug: "dedupe-audit-workshop",
+        description: "x",
+        timeZone: "Asia/Manila",
+        durationMinutes: 60,
+        capacity: 5,
+      },
+    );
+    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
+      organizationId,
+      eventTypeId,
+      resourceIds: [resourceA, resourceA, resourceB, resourceA],
+    });
+    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeMaterials, {
+      organizationId,
+      eventTypeId,
+      materialIds: [materialA, materialA, materialA],
+    });
+    const audits = await ctx.t.run((c) =>
+      c.db
+        .query("auditEvents")
+        .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
+        .collect(),
+    );
+    expect(
+      audits.find(
+        (row) =>
+          row.action === "eventType.resourcesUpdated" &&
+          row.targetId === eventTypeId,
+      )?.details,
+    ).toBe("resources=2");
+    expect(
+      audits.find(
+        (row) =>
+          row.action === "eventType.materialsUpdated" &&
+          row.targetId === eventTypeId,
+      )?.details,
+    ).toBe("materials=1");
+  });
+
+  test("materializeOccurrences scales to 60 recurring occurrences with an attached resource under transactionLimits and detects conflicts", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await createOrg(ctx, "Materialize 60 Scale Lab");
+    const resourceId = await createResource(
+      ctx,
+      organizationId,
+      "Shared Laser",
+      1,
+    );
+    const { eventTypeId } = await ctx.tMaker.mutation(
+      api.events.eventTypes.createEventType,
+      {
+        organizationId,
+        name: "Weekly 60 Lab",
+        slug: "weekly-60-lab",
+        description: "x",
+        timeZone: "Asia/Manila",
+        durationMinutes: 60,
+        capacity: 4,
+        recurrenceFreq: "weekly",
+        recurrenceInterval: 1,
+        recurrenceCount: 60,
+        byWeekday: [1],
+      },
+    );
+    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
+      organizationId,
+      eventTypeId,
+      resourceIds: [resourceId],
+    });
+
+    const firstStart = nextMonday9am();
+    const conflictWeekStart = firstStart + 9 * 7 * DAY;
+    const { eventTypeId: blockerTypeId } = await ctx.tMaker.mutation(
+      api.events.eventTypes.createEventType,
+      {
+        organizationId,
+        name: "Conflict Blocker",
+        slug: "conflict-blocker",
+        description: "x",
+        timeZone: "Asia/Manila",
+        durationMinutes: 60,
+        capacity: 2,
+      },
+    );
+    const { occurrenceId: blockerOccId } = await ctx.tMaker.mutation(
+      api.events.occurrences.createOccurrence,
+      {
+        organizationId,
+        eventTypeId: blockerTypeId,
+        startsAt: conflictWeekStart,
+        endsAt: conflictWeekStart + HOUR,
+        resourceIds: [resourceId],
+      },
+    );
+
+    const created = await ctx.tMaker.mutation(
+      api.events.occurrences.createEventSeries,
+      {
+        organizationId,
+        eventTypeId,
+        firstStartTime: firstStart,
+        firstEndTime: firstStart + HOUR,
+      },
+    );
+    expect(created.inserted).toBe(59);
+    expect(created.skipped).toBe(1);
+    expect(created.conflicts).toHaveLength(1);
+    expect(created.conflicts[0]).toContain("over capacity");
+
+    // Cancel the conflicting occurrence and materialize the missing slot.
+    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
+      organizationId,
+      occurrenceId: blockerOccId,
+    });
+    const rematerialized = await ctx.tMaker.mutation(
+      api.events.occurrences.materializeOccurrences,
+      {
+        organizationId,
+        seriesId: created.seriesId,
+      },
+    );
+    expect(rematerialized).toMatchObject({
+      inserted: 1,
+      skipped: 59,
+      conflicts: [],
+    });
+
+    // Self-overlapping windows in the same batch (25h daily occurrence with
+    // quantityTotal=1) must still be caught in memory.
+    const { eventTypeId: overlapTypeId } = await ctx.tMaker.mutation(
+      api.events.eventTypes.createEventType,
+      {
+        organizationId,
+        name: "Self Overlap 25h",
+        slug: "self-overlap-25h",
+        description: "x",
+        timeZone: "Asia/Manila",
+        durationMinutes: 25 * 60,
+        capacity: 2,
+        recurrenceFreq: "daily",
+        recurrenceInterval: 1,
+        recurrenceCount: 4,
+      },
+    );
+    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
+      organizationId,
+      eventTypeId: overlapTypeId,
+      resourceIds: [resourceId],
+    });
+    const overlapStart = firstStart + 450 * DAY;
+    const selfOverlap = await ctx.tMaker.mutation(
+      api.events.occurrences.createEventSeries,
+      {
+        organizationId,
+        eventTypeId: overlapTypeId,
+        firstStartTime: overlapStart,
+        firstEndTime: overlapStart + 25 * HOUR,
+      },
+    );
+    // Day 1 (0..25h) inserts; Day 2 (24..49h) conflicts with Day 1; Day 3
+    // (48..73h) inserts; Day 4 (72..97h) conflicts with Day 3.
+    expect(selfOverlap.inserted).toBe(2);
+    expect(selfOverlap.skipped).toBe(2);
+    expect(selfOverlap.conflicts).toHaveLength(2);
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("updateOccurrence accounts for excess quantity and multiple linked moving lines on an owned resource", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await createOrg(
+      ctx,
+      "Owned Resource Moving Excess Lab",
+    );
+    const harleyId = await profileIdBySubject(ctx, "1");
+    await addMember(ctx, organizationId, harleyId);
+    const dana = await createExtraUser(
+      ctx,
+      "p2-6-dana",
+      "Dana Excess",
+      "delivered+p2-6-dana@resend.dev",
+    );
+    await addMember(ctx, organizationId, dana.id);
+    const priceBookId = await createFlatBook(
+      ctx,
+      organizationId,
+      "Excess Book",
+    );
+    const resourceTwo = await createResource(
+      ctx,
+      organizationId,
+      "Two Unit Mill",
+      2,
+    );
+    const resourceOne = await createResource(
+      ctx,
+      organizationId,
+      "One Unit Lathe",
+      1,
+    );
+    const { eventTypeId } = await ctx.tMaker.mutation(
+      api.events.eventTypes.createEventType,
+      {
+        organizationId,
+        name: "Excess Quantity Workshop",
+        slug: "excess-quantity-workshop",
+        description: "x",
+        timeZone: "Asia/Manila",
+        durationMinutes: 60,
+        capacity: 5,
+        priceBookId,
+      },
+    );
+    const start = nextMonday9am();
+    const newStart = start + 2 * DAY;
+
+    // Case A: single linked moving line with quantity=2 on a 2-unit owned
+    // resource (total 2 units), moved to a window already using 1 unit.
+    const { occurrenceId: occA } = await ctx.tMaker.mutation(
+      api.events.occurrences.createOccurrence,
+      {
+        organizationId,
+        eventTypeId,
+        startsAt: start,
+        endsAt: start + HOUR,
+        resourceIds: [resourceTwo],
+      },
+    );
+    const bookingA = await ctx.tHarley.mutation(
+      api.bookings.bookings.createBooking,
+      {
+        organizationId,
+        kind: "event",
+        eventTypeId,
+        occurrenceId: occA,
+        title: "Qty 2 booking",
+        description: "x",
+        lines: [
+          {
+            itemId: "ticket",
+            startsAt: start,
+            endsAt: start + HOUR,
+            resourceId: resourceTwo,
+            quantity: 2,
+          },
+        ],
+      },
+    );
+    await dana.t.mutation(api.bookings.bookings.createBooking, {
+      organizationId,
+      kind: "event",
+      eventTypeId,
+      title: "Competing booking at newStart",
+      description: "x",
+      lines: [
+        {
+          itemId: "ticket",
+          startsAt: newStart,
+          endsAt: newStart + HOUR,
+          resourceId: resourceTwo,
+          quantity: 1,
+        },
+      ],
+    });
+    await expect(
+      ctx.tMaker.mutation(api.events.occurrences.updateOccurrence, {
+        organizationId,
+        occurrenceId: occA,
+        startsAt: newStart,
+        endsAt: newStart + HOUR,
+      }),
+    ).rejects.toThrow(/over capacity/);
+    const linesA = await bookingLinesFor(ctx, bookingA.bookingId);
+    expect(linesA[0]).toMatchObject({
+      startsAt: start,
+      endsAt: start + HOUR,
+    });
+
+    // Case B: two separate linked moving lines (qty=1 each) on a 1-unit owned resource.
+    const startB = start + 4 * DAY;
+    const newStartB = start + 5 * DAY;
+    const { occurrenceId: occB } = await ctx.tMaker.mutation(
+      api.events.occurrences.createOccurrence,
+      {
+        organizationId,
+        eventTypeId,
+        startsAt: startB,
+        endsAt: startB + HOUR,
+        resourceIds: [resourceOne],
+      },
+    );
+    const bookingB1 = await ctx.tHarley.mutation(
+      api.bookings.bookings.createBooking,
+      {
+        organizationId,
+        kind: "event",
+        eventTypeId,
+        occurrenceId: occB,
+        title: "Line 1",
+        description: "x",
+        lines: [
+          {
+            itemId: "ticket",
+            startsAt: startB,
+            endsAt: startB + HOUR,
+            resourceId: resourceOne,
+            quantity: 1,
+          },
+        ],
+      },
+    );
+    const bookingB2 = await dana.t.mutation(
+      api.bookings.bookings.createBooking,
+      {
+        organizationId,
+        kind: "event",
+        eventTypeId,
+        occurrenceId: occB,
+        title: "Line 2",
+        description: "x",
+        lines: [
+          {
+            itemId: "ticket",
+            startsAt: startB,
+            endsAt: startB + HOUR,
+            resourceId: resourceOne,
+            quantity: 1,
+          },
+        ],
+      },
+    );
+    // Regression: each booking absorbs the occurrence-owned unit independently;
+    // two qty-1 bookings must not be mistaken for excess pool occupancy.
+    await expect(
+      ctx.tMaker.mutation(api.events.occurrences.updateOccurrence, {
+        organizationId,
+        occurrenceId: occB,
+        startsAt: newStartB,
+        endsAt: newStartB + HOUR,
+      }),
+    ).resolves.toMatchObject({ changed: true });
+    for (const bookingId of [bookingB1.bookingId, bookingB2.bookingId]) {
+      const lines = await bookingLinesFor(ctx, bookingId);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({
+        startsAt: newStartB,
+        endsAt: newStartB + HOUR,
+      });
+    }
+    await flushScheduledFunctions(ctx.t);
+  });
 });

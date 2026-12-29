@@ -8,11 +8,7 @@
 // emails or internal fields to non-staff.
 import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
-import {
-  internalAction,
-  internalMutation,
-  internalQuery,
-} from "../_generated/server";
+import { internalMutation, internalQuery } from "../_generated/server";
 import { authzMutation, authzQuery } from "../lib/authz";
 import {
   addConversationMemberForActor,
@@ -32,7 +28,6 @@ import {
   getMessageInternal as getMessageInternalService,
   getMessagesPaginatedForActor,
   listMessagesForActor,
-  moderateMessageAction,
   sendMessageForActor,
 } from "./service/chatMessages";
 import { archiveConversationForBooking as archiveConversationForBookingService } from "./service/chatSystem";
@@ -191,14 +186,6 @@ export const applyMessageModeration = internalMutation({
   handler: async (ctx, args) => {
     await applyMessageModerationService(ctx, args);
   },
-});
-
-export const moderateMessage = internalAction({
-  args: {
-    messageId: v.id("commsMessages"),
-    attempt: v.optional(v.number()),
-  },
-  handler: async (ctx, args) => await moderateMessageAction(ctx, args),
 });
 
 export const archiveConversationForBooking = internalMutation({

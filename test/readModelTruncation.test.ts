@@ -305,7 +305,7 @@ describe("read-model truncation contracts", () => {
     expect(scanned.every((row) => row.truncated === true)).toBe(true);
   }, 30_000);
 
-  test("calendar frame surfaces 500-row caps and calendar items fail closed on cap overflow", async () => {
+  test("calendar frame uses exact +1 look-ahead and calendar items return bounded truncated results without crashing", async () => {
     const ctx = await setupUsers();
     const typesOrg = await insertOrg(ctx, {
       name: "Frame Types Cap Lab",
@@ -355,12 +355,33 @@ describe("read-model truncation contracts", () => {
         });
       }
     });
-    const resourcesFrame = await ctx.tMaker.query(
+    // Exact 500-resource cap must report truncated=false (+1 look-ahead, no >= false positive).
+    const resourcesExactFrame = await ctx.tMaker.query(
       api.calendar.booking.getCalendarFrame,
       { organizationId: resourcesOrg },
     );
-    expect(resourcesFrame.resources).toHaveLength(500);
-    expect(resourcesFrame.truncated).toBe(true);
+    expect(resourcesExactFrame.resources).toHaveLength(500);
+    expect(resourcesExactFrame.truncated).toBe(false);
+
+    // 501st resource flips truncated to true while preserving the 500-item page.
+    await ctx.t.run((c) =>
+      c.db.insert("catalogResources", {
+        organizationId: resourcesOrg,
+        name: "Frame Resource 500",
+        category: "room",
+        type: "space",
+        description: "cap fixture",
+        status: "available",
+        quantityTotal: 1,
+        imageFileIds: [],
+      }),
+    );
+    const resourcesOverflowFrame = await ctx.tMaker.query(
+      api.calendar.booking.getCalendarFrame,
+      { organizationId: resourcesOrg },
+    );
+    expect(resourcesOverflowFrame.resources).toHaveLength(500);
+    expect(resourcesOverflowFrame.truncated).toBe(true);
 
     const bookingsOrg = await insertOrg(ctx, {
       name: "Calendar Item Cap Lab",
@@ -369,9 +390,33 @@ describe("read-model truncation contracts", () => {
     });
     const bookingStart = Date.now() + 10 * DAY;
     await ctx.t.run(async (c) => {
+      const eventTypeId = await c.db.insert("eventTypes", {
+        organizationId: bookingsOrg,
+        name: "Cap Service",
+        slug: "cap-item",
+        description: "cap fixture",
+        timeZone: "Asia/Manila",
+        durationMinutes: 60,
+        capacity: 5,
+        visibility: "public",
+        status: "active",
+        moderationStatus: "clean",
+      });
+      const resourceId = await c.db.insert("catalogResources", {
+        organizationId: bookingsOrg,
+        name: "Cap Machine",
+        category: "machine",
+        type: "printer",
+        description: "cap fixture",
+        status: "available",
+        quantityTotal: 1,
+        imageFileIds: [],
+        moderationStatus: "clean",
+      });
       const bookingId = await c.db.insert("bookings", {
         organizationId: bookingsOrg,
         kind: "event",
+        eventTypeId,
         participantProfileId: ctx.makerId,
         title: "Cap Booking",
         description: "cap fixture",
@@ -391,6 +436,7 @@ describe("read-model truncation contracts", () => {
           description: "cap",
           startsAt,
           endsAt: startsAt + 1_000,
+          resourceId,
           quantity: 1,
           setupFeeCents: 0,
           timeCostCents: 0,
@@ -402,15 +448,30 @@ describe("read-model truncation contracts", () => {
         });
       }
     });
-    for (const tab of ["services", "resources"] as const) {
-      await expect(
-        ctx.tMaker.query(api.calendar.booking.getCalendarBookings, {
-          organizationId: bookingsOrg,
-          startTime: bookingStart - HOUR,
-          endTime: bookingStart + 2 * DAY,
-          tab,
-        }),
-      ).rejects.toThrow(/Calendar range has too many items/);
-    }
+    const serviceRes = await ctx.tMaker.query(
+      api.calendar.booking.getCalendarBookings,
+      {
+        organizationId: bookingsOrg,
+        startTime: bookingStart - HOUR,
+        endTime: bookingStart + 2 * DAY,
+        tab: "services",
+      },
+    );
+    expect(serviceRes.items).toHaveLength(1);
+    expect(serviceRes.truncated).toBe(true);
+    expect(serviceRes.items[0]).not.toHaveProperty("truncated");
+
+    const resourceRes = await ctx.tMaker.query(
+      api.calendar.booking.getCalendarBookings,
+      {
+        organizationId: bookingsOrg,
+        startTime: bookingStart - HOUR,
+        endTime: bookingStart + 2 * DAY,
+        tab: "resources",
+      },
+    );
+    expect(resourceRes.items).toHaveLength(1_000);
+    expect(resourceRes.truncated).toBe(true);
+    expect(resourceRes.items[0]).not.toHaveProperty("truncated");
   }, 60_000);
 });

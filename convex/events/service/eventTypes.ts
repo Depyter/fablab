@@ -37,9 +37,20 @@ import { getOrganizationById } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
 import {
+  compareByCreationAsc,
+  compareStrings,
+  MAX_DATE_MS,
+  resolveScanLimit,
+} from "../../lib/invariants";
+import {
   isModerationVisible,
   type ModerationStatus,
 } from "../../lib/moderationState";
+import {
+  decodeTimeIdCursor,
+  encodeTimeIdCursor,
+  type TimeIdCursor,
+} from "../../lib/pagination";
 import { cancelOccurrenceRecord } from "./occurrences";
 import { countSeatHolding, recountAndPromote } from "./registrations";
 
@@ -62,7 +73,6 @@ const RESERVED_FORM_FIELD_KEYS = new Set([
 ]);
 
 const MAX_EVENT_DURATION_MINUTES = 31 * 24 * 60;
-const MAX_DATE_MS = 8_640_000_000_000_000;
 // Lazy accessors keep the content-service moderation limits out of module
 // initialization order: barrel cycles can load eventTypes before
 // content/moderation has evaluated its exported MODERATION_LIMITS binding.
@@ -90,14 +100,6 @@ function maxEventRequirementLength(): number {
 
 /** Hard cap for bounded event-type document scans. */
 export const MAX_EVENT_TYPE_SCAN = 500;
-/**
- * Absolute scanned-row safety bound for the non-staff viewer list. The
- * viewer cap above limits returned rows; this bound limits how many raw
- * (mostly moderation-hidden) rows a single non-staff listing may scan
- * before it fails closed instead of scanning without limit.
- */
-export const MAX_EVENT_TYPE_VIEWER_SCAN = 10000;
-const EVENT_TYPE_VIEWER_BATCH = 100;
 /** Hard cap for bounded event-type resource/material join scans. */
 export const MAX_EVENT_TYPE_LINK_SCAN = 1000;
 /** Per-status cap used by price-book reference guards (active/archived). */
@@ -109,34 +111,6 @@ export const MAX_EVENT_TYPE_PRICE_BOOK_REF_SCAN = 500;
  */
 const MAX_ARCHIVE_OCCURRENCE_SCAN = 2000;
 const MAX_ARCHIVE_SERIES_SCAN = 2000;
-
-function resolveEventTypeScanLimit(limit: number | undefined): number {
-  const resolved = limit ?? MAX_EVENT_TYPE_SCAN;
-  if (
-    !Number.isSafeInteger(resolved) ||
-    resolved < 1 ||
-    resolved > MAX_EVENT_TYPE_SCAN
-  ) {
-    throw new ConvexError(
-      `limit must be an integer in [1, ${MAX_EVENT_TYPE_SCAN}]`,
-    );
-  }
-  return resolved;
-}
-
-function resolveEventTypeLinkLimit(limit: number | undefined): number {
-  const resolved = limit ?? MAX_EVENT_TYPE_LINK_SCAN;
-  if (
-    !Number.isSafeInteger(resolved) ||
-    resolved < 1 ||
-    resolved > MAX_EVENT_TYPE_LINK_SCAN
-  ) {
-    throw new ConvexError(
-      `limit must be an integer in [1, ${MAX_EVENT_TYPE_LINK_SCAN}]`,
-    );
-  }
-  return resolved;
-}
 
 /** Moderation text source shape accepted by `getEventTypeModerationTexts`. */
 export type EventTypeModerationTextSource = Parameters<
@@ -181,6 +155,23 @@ export interface ListEventTypesForViewerArgs {
   organizationId: Id<"organizations">;
   /** Staff tier (owner/admin/staff or platform.admin) sees all states + fields. */
   viewerIsStaff: boolean;
+  /** Optional page cap in `[1, MAX_EVENT_TYPE_SCAN]`; defaults to max. */
+  limit?: number;
+}
+
+/** Arguments for cursor-paginated `listEventTypesForViewerPage`. */
+export interface ListEventTypesForViewerPageArgs
+  extends ListEventTypesForViewerArgs {
+  /** Opaque continuation cursor from a previous page's `nextCursor`. */
+  cursor?: string;
+}
+
+/** Bounded cursor-paginated result for viewer event-type listings. */
+export interface ListEventTypesForViewerPageResult {
+  items: EventTypeBaseDto[];
+  truncated: boolean;
+  hasMore: boolean;
+  nextCursor?: string;
 }
 
 /** Arguments for `getEventTypeForViewer`. */
@@ -490,12 +481,6 @@ function normalizeAvailableDays(days: number[]): number[] {
   return days;
 }
 
-function compareStrings(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
-}
-
 function resolvedFileDtos(
   refs: Array<{
     fileId: Id<"fileRecords">;
@@ -690,31 +675,6 @@ export async function loadEventType(
   return eventType;
 }
 
-/**
- * List every active event type doc for an organization (org-scoped raw rows
- * ordered by the `by_org_status` index). Cross-domain staff/org helpers should
- * use this instead of querying `eventTypes` directly; callers apply their own
- * viewer visibility gates. Bounded to `MAX_EVENT_TYPE_SCAN` rows and fails
- * closed with a `ConvexError` when an organization exceeds the cap.
- */
-export async function listActiveEventTypeDocsForOrg(
-  ctx: DbCtx,
-  args: { organizationId: Id<"organizations"> },
-): Promise<Doc<"eventTypes">[]> {
-  const rows = await ctx.db
-    .query("eventTypes")
-    .withIndex("by_org_status", (q) =>
-      q.eq("organizationId", args.organizationId).eq("status", "active"),
-    )
-    .take(MAX_EVENT_TYPE_SCAN + 1);
-  if (rows.length > MAX_EVENT_TYPE_SCAN) {
-    throw new ConvexError(
-      `Too many active event types in this organization (max ${MAX_EVENT_TYPE_SCAN})`,
-    );
-  }
-  return rows;
-}
-
 /** Arguments for `listEventTypeDocsForOrgByStatus`. */
 export interface ListEventTypeDocsForOrgByStatusArgs {
   organizationId: Id<"organizations">;
@@ -735,7 +695,7 @@ export async function listEventTypeDocsForOrgByStatus(
   ctx: DbCtx,
   args: ListEventTypeDocsForOrgByStatusArgs,
 ): Promise<{ rows: Array<Doc<"eventTypes">>; truncated: boolean }> {
-  const limit = resolveEventTypeScanLimit(args.limit);
+  const limit = resolveScanLimit(args.limit, MAX_EVENT_TYPE_SCAN);
   const raw = await ctx.db
     .query("eventTypes")
     .withIndex("by_org_status", (q) =>
@@ -766,7 +726,7 @@ export async function listEventTypeDocsByOrgStatusVisibility(
   ctx: DbCtx,
   args: ListEventTypeDocsByOrgStatusVisibilityArgs,
 ): Promise<{ rows: Array<Doc<"eventTypes">>; truncated: boolean }> {
-  const limit = resolveEventTypeScanLimit(args.limit);
+  const limit = resolveScanLimit(args.limit, MAX_EVENT_TYPE_SCAN);
   const raw = await ctx.db
     .query("eventTypes")
     .withIndex("by_org_status_visibility", (q) =>
@@ -793,7 +753,7 @@ export async function listEventTypeDocsByOrgStatusVisibilityPage(
   ctx: DbCtx,
   args: ListEventTypeDocsByOrgStatusVisibilityArgs,
 ): Promise<{ rows: Array<Doc<"eventTypes">>; truncated: boolean }> {
-  const limit = resolveEventTypeScanLimit(args.limit);
+  const limit = resolveScanLimit(args.limit, MAX_EVENT_TYPE_SCAN);
   const raw = await ctx.db
     .query("eventTypes")
     .withIndex("by_org_status_visibility", (q) =>
@@ -845,7 +805,7 @@ export async function listEventTypeResourceDocs(
   ctx: DbCtx,
   args: ListEventTypeResourceDocsArgs,
 ): Promise<{ rows: Array<Doc<"eventTypeResources">>; truncated: boolean }> {
-  const limit = resolveEventTypeLinkLimit(args.limit);
+  const limit = resolveScanLimit(args.limit, MAX_EVENT_TYPE_LINK_SCAN);
   const raw = await ctx.db
     .query("eventTypeResources")
     .withIndex("by_type", (q) => q.eq("eventTypeId", args.eventTypeId))
@@ -870,7 +830,7 @@ export async function listEventTypeResourceDocsByResource(
   ctx: DbCtx,
   args: ListEventTypeResourceDocsByResourceArgs,
 ): Promise<{ rows: Array<Doc<"eventTypeResources">>; truncated: boolean }> {
-  const limit = resolveEventTypeLinkLimit(args.limit);
+  const limit = resolveScanLimit(args.limit, MAX_EVENT_TYPE_LINK_SCAN);
   const raw = await ctx.db
     .query("eventTypeResources")
     .withIndex("by_resource", (q) => q.eq("resourceId", args.resourceId))
@@ -894,7 +854,7 @@ export async function listEventTypeMaterialDocs(
   ctx: DbCtx,
   args: ListEventTypeMaterialDocsArgs,
 ): Promise<{ rows: Array<Doc<"eventTypeMaterials">>; truncated: boolean }> {
-  const limit = resolveEventTypeLinkLimit(args.limit);
+  const limit = resolveScanLimit(args.limit, MAX_EVENT_TYPE_LINK_SCAN);
   const raw = await ctx.db
     .query("eventTypeMaterials")
     .withIndex("by_type", (q) => q.eq("eventTypeId", args.eventTypeId))
@@ -919,45 +879,13 @@ export async function listEventTypeMaterialDocsByMaterial(
   ctx: DbCtx,
   args: ListEventTypeMaterialDocsByMaterialArgs,
 ): Promise<{ rows: Array<Doc<"eventTypeMaterials">>; truncated: boolean }> {
-  const limit = resolveEventTypeLinkLimit(args.limit);
+  const limit = resolveScanLimit(args.limit, MAX_EVENT_TYPE_LINK_SCAN);
   const raw = await ctx.db
     .query("eventTypeMaterials")
     .withIndex("by_material", (q) => q.eq("materialId", args.materialId))
     .take(limit + 1);
   const truncated = raw.length > limit;
   return { rows: truncated ? raw.slice(0, limit) : raw, truncated };
-}
-
-/**
- * Deduplicated catalog resource ids linked to an event type in join index
- * order (first occurrence preserved), bounded by `MAX_EVENT_TYPE_LINK_SCAN`
- * with an explicit `truncated` flag.
- */
-export async function getEventTypeResourceIds(
-  ctx: DbCtx,
-  args: ListEventTypeResourceDocsArgs,
-): Promise<{ ids: Array<Id<"catalogResources">>; truncated: boolean }> {
-  const scan = await listEventTypeResourceDocs(ctx, args);
-  return {
-    ids: [...new Set(scan.rows.map((row) => row.resourceId))],
-    truncated: scan.truncated,
-  };
-}
-
-/**
- * Deduplicated catalog material ids linked to an event type in join index
- * order (first occurrence preserved), bounded by `MAX_EVENT_TYPE_LINK_SCAN`
- * with an explicit `truncated` flag.
- */
-export async function getEventTypeMaterialIds(
-  ctx: DbCtx,
-  args: ListEventTypeMaterialDocsArgs,
-): Promise<{ ids: Array<Id<"catalogMaterials">>; truncated: boolean }> {
-  const scan = await listEventTypeMaterialDocs(ctx, args);
-  return {
-    ids: [...new Set(scan.rows.map((row) => row.materialId))],
-    truncated: scan.truncated,
-  };
 }
 
 /**
@@ -1074,52 +1002,38 @@ export async function clearEventTypeModerationTaskReference(
   return true;
 }
 
-interface EventTypeViewerCursor {
-  creationTime: number;
-  id: Id<"eventTypes">;
-}
-
-function compareEventTypeCreation(
-  a: Pick<Doc<"eventTypes">, "_creationTime" | "_id">,
-  b: Pick<Doc<"eventTypes">, "_creationTime" | "_id">,
-): number {
-  if (a._creationTime !== b._creationTime) {
-    return a._creationTime - b._creationTime;
-  }
-  if (a._id < b._id) return -1;
-  if (a._id > b._id) return 1;
-  return 0;
-}
-
-async function listEventTypeVisibilityBatch(
+async function listCleanEventTypeVisibilityPage(
   ctx: DbCtx,
   args: {
     organizationId: Id<"organizations">;
     visibility: "public" | "unlisted";
-    cursor: EventTypeViewerCursor | null;
+    cursor: TimeIdCursor<Id<"eventTypes">> | null;
     limit: number;
   },
 ): Promise<Array<Doc<"eventTypes">>> {
+  const limit = resolveScanLimit(args.limit, MAX_EVENT_TYPE_SCAN);
   if (args.cursor === null) {
     return await ctx.db
       .query("eventTypes")
-      .withIndex("by_org_status_visibility", (q) =>
+      .withIndex("by_org_status_visibility_moderation", (q) =>
         q
           .eq("organizationId", args.organizationId)
           .eq("status", "active")
-          .eq("visibility", args.visibility),
+          .eq("visibility", args.visibility)
+          .eq("moderationStatus", "clean"),
       )
       .order("asc")
-      .take(args.limit);
+      .take(limit + 1);
   }
   const cursor = args.cursor;
   return await ctx.db
     .query("eventTypes")
-    .withIndex("by_org_status_visibility", (q) =>
+    .withIndex("by_org_status_visibility_moderation", (q) =>
       q
         .eq("organizationId", args.organizationId)
         .eq("status", "active")
         .eq("visibility", args.visibility)
+        .eq("moderationStatus", "clean")
         .gte("_creationTime", cursor.creationTime),
     )
     .order("asc")
@@ -1135,110 +1049,161 @@ async function listEventTypeVisibilityBatch(
         ),
       ),
     )
-    .take(args.limit);
+    .take(limit + 1);
 }
 
 /**
- * Collect up to `MAX_EVENT_TYPE_SCAN` moderation-visible active event types
- * for a non-staff viewer by merging the `public` and `unlisted` visibility
- * buckets (`by_org_status_visibility`) in creation order. Batches are
- * fetched on demand per bucket (keyset by `_creationTime`/`_id`), so hidden
- * pending/flagged rows never consume the returned-row cap. Scanning more
- * than `MAX_EVENT_TYPE_VIEWER_SCAN` raw rows fails closed.
+ * Bounded active public clean event-type scan for public discovery/read
+ * models. Uses `by_org_status_visibility_moderation` so moderation-hidden rows
+ * cannot consume the scan window and starve visible public types.
  */
-async function listVisibleActiveEventTypeDocsForViewer(
+export async function listCleanActivePublicEventTypeDocs(
   ctx: DbCtx,
-  args: { organizationId: Id<"organizations"> },
-): Promise<Array<Doc<"eventTypes">>> {
-  interface Bucket {
-    visibility: "public" | "unlisted";
-    cursor: EventTypeViewerCursor | null;
-    buffer: Array<Doc<"eventTypes">>;
-    exhausted: boolean;
-  }
-  const buckets: Bucket[] = [
-    { visibility: "public", cursor: null, buffer: [], exhausted: false },
-    { visibility: "unlisted", cursor: null, buffer: [], exhausted: false },
-  ];
-  let scanned = 0;
-  const fillBucket = async (bucket: Bucket): Promise<void> => {
-    if (bucket.buffer.length > 0 || bucket.exhausted) return;
-    const rows = await listEventTypeVisibilityBatch(ctx, {
-      organizationId: args.organizationId,
-      visibility: bucket.visibility,
-      cursor: bucket.cursor,
-      limit: EVENT_TYPE_VIEWER_BATCH,
-    });
-    scanned += rows.length;
-    if (scanned > MAX_EVENT_TYPE_VIEWER_SCAN) {
-      throw new ConvexError(
-        `Too many active event types to list for viewer (max ${MAX_EVENT_TYPE_VIEWER_SCAN} scanned)`,
-      );
-    }
-    if (rows.length < EVENT_TYPE_VIEWER_BATCH) {
-      bucket.exhausted = true;
-    }
-    if (rows.length > 0) {
-      bucket.buffer = rows;
-      const last = rows[rows.length - 1];
-      if (last !== undefined) {
-        bucket.cursor = { creationTime: last._creationTime, id: last._id };
-      }
-    }
-  };
-  const visible: Array<Doc<"eventTypes">> = [];
-  const [firstBucket, secondBucket] = buckets;
-  if (firstBucket === undefined || secondBucket === undefined) {
-    return visible;
-  }
-  while (visible.length < MAX_EVENT_TYPE_SCAN) {
-    await fillBucket(firstBucket);
-    await fillBucket(secondBucket);
-    const firstHead = firstBucket.buffer[0];
-    const secondHead = secondBucket.buffer[0];
-    if (firstHead === undefined && secondHead === undefined) break;
-    const chosen =
-      firstHead === undefined ||
-      (secondHead !== undefined &&
-        compareEventTypeCreation(secondHead, firstHead) < 0)
-        ? secondBucket
-        : firstBucket;
-    const row = chosen.buffer.shift();
-    if (row === undefined) break;
-    if (isModerationVisible(row.moderationStatus)) {
-      visible.push(row);
-    }
-  }
-  return visible;
+  args: { organizationId: Id<"organizations">; limit?: number },
+): Promise<{ rows: Array<Doc<"eventTypes">>; truncated: boolean }> {
+  const limit = resolveScanLimit(args.limit, MAX_EVENT_TYPE_SCAN);
+  const raw = await listCleanEventTypeVisibilityPage(ctx, {
+    organizationId: args.organizationId,
+    visibility: "public",
+    cursor: null,
+    limit,
+  });
+  return { rows: raw, truncated: raw.length > limit };
 }
 
 /**
- * List active event types visible to a viewer DTO.
+ * Cursor-paginated active event-type listing for a viewer with honest `+1`
+ * look-ahead truncation for both staff and non-staff.
  *
- * Staff keep the existing behavior: the full bounded org list (including
- * private types and moderation metadata, fail-closed above
- * `MAX_EVENT_TYPE_SCAN` raw active rows). Non-staff collect only
- * moderation-visible (`clean`) public/unlisted active rows up to the same
- * returned-row cap via merged visibility-bucket keyset batches, so hidden
- * rows cannot displace visible ones; moderation metadata and storage ids
- * are stripped from the returned DTOs.
+ * Staff paginate `by_org_status` (`status: "active"`) in creation order with
+ * full metadata and never crash past `MAX_EVENT_TYPE_SCAN`. Non-staff merge
+ * the indexed `public` and `unlisted` clean buckets via
+ * `by_org_status_visibility_moderation` in creation order, reading O(limit)
+ * rows without ever scanning pending/flagged/private entries.
+ */
+export async function listEventTypesForViewerPage(
+  ctx: DbCtx,
+  args: ListEventTypesForViewerPageArgs,
+): Promise<ListEventTypesForViewerPageResult> {
+  const limit = resolveScanLimit(args.limit, MAX_EVENT_TYPE_SCAN);
+  const cursor =
+    args.cursor !== undefined
+      ? decodeTimeIdCursor<"eventTypes">(args.cursor, {
+          label: "event type page cursor",
+        })
+      : null;
+  if (args.viewerIsStaff) {
+    const raw =
+      cursor === null
+        ? await ctx.db
+            .query("eventTypes")
+            .withIndex("by_org_status", (q) =>
+              q
+                .eq("organizationId", args.organizationId)
+                .eq("status", "active"),
+            )
+            .order("asc")
+            .take(limit + 1)
+        : await ctx.db
+            .query("eventTypes")
+            .withIndex("by_org_status", (q) =>
+              q
+                .eq("organizationId", args.organizationId)
+                .eq("status", "active")
+                .gte("_creationTime", cursor.creationTime),
+            )
+            .order("asc")
+            // Keyset tie-break skips same-time rows at/before the cursor id.
+            // eslint-disable-next-line @convex-dev/no-filter-in-query
+            .filter((q) =>
+              q.or(
+                q.gt(q.field("_creationTime"), cursor.creationTime),
+                q.and(
+                  q.eq(q.field("_creationTime"), cursor.creationTime),
+                  q.gt(q.field("_id"), cursor.id),
+                ),
+              ),
+            )
+            .take(limit + 1);
+    const truncated = raw.length > limit;
+    const pageRows = truncated ? raw.slice(0, limit) : raw;
+    const last = pageRows[pageRows.length - 1];
+    return {
+      items: pageRows.map((r) => stripEventTypeStorageIds(r)),
+      truncated,
+      hasMore: truncated,
+      ...(truncated && last !== undefined
+        ? { nextCursor: encodeTimeIdCursor(last) }
+        : {}),
+    };
+  }
+
+  const [publicRows, unlistedRows] = await Promise.all([
+    listCleanEventTypeVisibilityPage(ctx, {
+      organizationId: args.organizationId,
+      visibility: "public",
+      cursor,
+      limit,
+    }),
+    listCleanEventTypeVisibilityPage(ctx, {
+      organizationId: args.organizationId,
+      visibility: "unlisted",
+      cursor,
+      limit,
+    }),
+  ]);
+  const merged: Array<Doc<"eventTypes">> = [];
+  let publicIdx = 0;
+  let unlistedIdx = 0;
+  while (
+    merged.length <= limit &&
+    (publicIdx < publicRows.length || unlistedIdx < unlistedRows.length)
+  ) {
+    const publicRow = publicRows[publicIdx];
+    const unlistedRow = unlistedRows[unlistedIdx];
+    let chosen: Doc<"eventTypes"> | undefined;
+    if (
+      publicRow === undefined ||
+      (unlistedRow !== undefined &&
+        compareByCreationAsc(unlistedRow, publicRow) < 0)
+    ) {
+      chosen = unlistedRow;
+      unlistedIdx += 1;
+    } else {
+      chosen = publicRow;
+      publicIdx += 1;
+    }
+    if (chosen !== undefined && isModerationVisible(chosen.moderationStatus)) {
+      merged.push(chosen);
+    }
+  }
+  const truncated = merged.length > limit;
+  const pageRows = truncated ? merged.slice(0, limit) : merged;
+  const last = pageRows[pageRows.length - 1];
+  return {
+    items: pageRows.map((r) =>
+      stripModerationMetadata(stripEventTypeStorageIds(r)),
+    ),
+    truncated,
+    hasMore: truncated,
+    ...(truncated && last !== undefined
+      ? { nextCursor: encodeTimeIdCursor(last) }
+      : {}),
+  };
+}
+
+/**
+ * List active event types visible to a viewer DTO. Returns a bounded first
+ * page of up to `limit` (default `MAX_EVENT_TYPE_SCAN`) rows without crashing
+ * or scanning hidden rows for non-staff. Callers needing truncation metadata
+ * or subsequent pages should use `listEventTypesForViewerPage`.
  */
 export async function listEventTypesForViewer(
   ctx: DbCtx,
   args: ListEventTypesForViewerArgs,
 ): Promise<EventTypeBaseDto[]> {
-  if (args.viewerIsStaff) {
-    const rows = await listActiveEventTypeDocsForOrg(ctx, {
-      organizationId: args.organizationId,
-    });
-    return rows.map((r) => stripEventTypeStorageIds(r));
-  }
-  const visible = await listVisibleActiveEventTypeDocsForViewer(ctx, {
-    organizationId: args.organizationId,
-  });
-  return visible.map((r) =>
-    stripModerationMetadata(stripEventTypeStorageIds(r)),
-  );
+  const page = await listEventTypesForViewerPage(ctx, args);
+  return page.items;
 }
 
 /**
@@ -1343,11 +1308,22 @@ export async function getEventTypeBySlug(
   const materialIds = [
     ...new Set(materialScan.rows.map((row) => row.materialId)),
   ];
+  const fileResolveOptions = {
+    expectedOrganizationId: eventType.organizationId,
+  };
   const images = resolvedFileDtos(
-    await resolveFileRefsForStorageIds(ctx, eventType.imagesStorageIds ?? []),
+    await resolveFileRefsForStorageIds(
+      ctx,
+      eventType.imagesStorageIds ?? [],
+      fileResolveOptions,
+    ),
   );
   const samples = resolvedFileDtos(
-    await resolveFileRefsForStorageIds(ctx, eventType.sampleStorageIds ?? []),
+    await resolveFileRefsForStorageIds(
+      ctx,
+      eventType.sampleStorageIds ?? [],
+      fileResolveOptions,
+    ),
   );
   return {
     ...stripEventTypeStorageIds(eventType),
@@ -1766,7 +1742,7 @@ export async function archiveEventType(
  * Replace an event type's linked catalog resources after validating every
  * resource exists and belongs to the organization. Deduplicated join rows are
  * inserted in input order; writes `eventType.resourcesUpdated` audit with the
- * raw input count.
+ * deduplicated count that actually landed.
  */
 export async function setEventTypeResources(
   ctx: WriteCtx,
@@ -1783,7 +1759,7 @@ export async function setEventTypeResources(
       `resourceIds must contain at most ${MAX_EVENT_TYPE_LINK_SCAN} distinct ids`,
     );
   }
-  for (const resourceId of args.resourceIds) {
+  for (const resourceId of distinctResourceIds) {
     const resource = await getResourceById(ctx, {
       organizationId: args.organizationId,
       resourceId,
@@ -1815,7 +1791,7 @@ export async function setEventTypeResources(
     action: "eventType.resourcesUpdated",
     targetType: "eventType",
     targetId: eventType._id,
-    details: `resources=${args.resourceIds.length}`,
+    details: `resources=${distinctResourceIds.length}`,
   });
 }
 
@@ -1823,7 +1799,7 @@ export async function setEventTypeResources(
  * Replace an event type's linked catalog materials after validating every
  * material exists and belongs to the organization. Deduplicated join rows are
  * inserted in input order; writes `eventType.materialsUpdated` audit with the
- * raw input count.
+ * deduplicated count that actually landed.
  */
 export async function setEventTypeMaterials(
   ctx: WriteCtx,
@@ -1840,7 +1816,7 @@ export async function setEventTypeMaterials(
       `materialIds must contain at most ${MAX_EVENT_TYPE_LINK_SCAN} distinct ids`,
     );
   }
-  for (const materialId of args.materialIds) {
+  for (const materialId of distinctMaterialIds) {
     const material = await getMaterialById(ctx, {
       organizationId: args.organizationId,
       materialId,
@@ -1872,6 +1848,6 @@ export async function setEventTypeMaterials(
     action: "eventType.materialsUpdated",
     targetType: "eventType",
     targetId: eventType._id,
-    details: `materials=${args.materialIds.length}`,
+    details: `materials=${distinctMaterialIds.length}`,
   });
 }

@@ -4,6 +4,7 @@ import { useConvexMutation } from "@convex-dev/react-query";
 import { useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 import { toast } from "sonner";
+import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -29,7 +30,6 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  errorMessage,
   milliToUnits,
   parsePesosToCents,
   parsePositiveInt,
@@ -58,7 +58,7 @@ export function CreateResourceDialog({
   const [quantityTotal, setQuantityTotal] = React.useState("1");
   const [status, setStatus] = React.useState<ResourceStatus>("available");
 
-  async function handleSubmit(event: React.FormEvent) {
+  async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!name.trim() || !category.trim() || !type.trim()) {
       toast.error("Name, category, and type are required");
@@ -103,7 +103,12 @@ export function CreateResourceDialog({
             A bookable machine, room, or tool with a quantity pool.
           </DialogDescription>
         </DialogHeader>
-        <form onSubmit={handleSubmit} className="grid gap-4">
+        <form
+          onSubmit={(event) => {
+            void handleSubmit(event);
+          }}
+          className="grid gap-4"
+        >
           <FieldGroup>
             <Field>
               <FieldLabel htmlFor="resource-name">Name</FieldLabel>
@@ -211,7 +216,7 @@ export function CreateMaterialDialog({
   const [unitPrice, setUnitPrice] = React.useState("");
   const [cost, setCost] = React.useState("");
 
-  async function handleSubmit(event: React.FormEvent) {
+  async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!name.trim() || !category.trim() || !unit.trim()) {
       toast.error("Name, category, and unit are required");
@@ -223,19 +228,15 @@ export function CreateMaterialDialog({
       toast.error("Initial stock must be a non-negative amount");
       return;
     }
-    const reorderMilli =
-      reorderThreshold.trim() === ""
-        ? undefined
-        : parseUnitsToMilli(reorderThreshold);
-    if (
-      reorderMilli === null ||
-      reorderMilli === undefined ||
-      reorderMilli < 0
-    ) {
-      if (reorderThreshold.trim() !== "") {
+    const reorderText = reorderThreshold.trim();
+    let reorderMilli: number | undefined;
+    if (reorderText !== "") {
+      const parsed = parseUnitsToMilli(reorderText);
+      if (parsed === null || parsed < 0) {
         toast.error("Reorder threshold must be a non-negative amount");
         return;
       }
+      reorderMilli = parsed;
     }
     const unitPriceCents =
       unitPrice.trim() === "" ? undefined : parsePesosToCents(unitPrice);
@@ -287,7 +288,12 @@ export function CreateMaterialDialog({
             Stock is tracked in thousandths of the unit you enter.
           </DialogDescription>
         </DialogHeader>
-        <form onSubmit={handleSubmit} className="grid gap-4">
+        <form
+          onSubmit={(event) => {
+            void handleSubmit(event);
+          }}
+          className="grid gap-4"
+        >
           <FieldGroup>
             <Field>
               <FieldLabel htmlFor="material-name">Name</FieldLabel>
@@ -386,16 +392,18 @@ export function CreateMaterialDialog({
   );
 }
 
-export function AdjustStockDialog({
+type AdjustStockMaterial = {
+  _id: string;
+  name: string;
+  unit: string;
+  currentStockMilli: number;
+};
+
+function AdjustStockDialogBody({
   material,
   onOpenChange,
 }: {
-  material: {
-    _id: string;
-    name: string;
-    unit: string;
-    currentStockMilli: number;
-  } | null;
+  material: AdjustStockMaterial;
   onOpenChange: (open: boolean) => void;
 }) {
   const queryClient = useQueryClient();
@@ -404,18 +412,8 @@ export function AdjustStockDialog({
   const [delta, setDelta] = React.useState("");
   const [reason, setReason] = React.useState<StockReason>("adjustment");
 
-  const materialId = material?._id ?? null;
-  const isOpen = material !== null;
-  React.useEffect(() => {
-    if (isOpen && materialId !== null) {
-      setDelta("");
-      setReason("adjustment");
-    }
-  }, [isOpen, materialId]);
-
-  async function handleSubmit(event: React.FormEvent) {
+  async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!material) return;
     const deltaMilli = parseUnitsToMilli(delta);
     if (deltaMilli === null || deltaMilli === 0) {
       toast.error("Enter a non-zero stock change");
@@ -440,69 +438,113 @@ export function AdjustStockDialog({
   }
 
   return (
+    <>
+      <DialogHeader>
+        <DialogTitle>Adjust stock</DialogTitle>
+        <DialogDescription>
+          {`${material.name} — currently ${milliToUnits(material.currentStockMilli)} ${material.unit} in stock.`}
+        </DialogDescription>
+      </DialogHeader>
+      <form
+        onSubmit={(event) => {
+          void handleSubmit(event);
+        }}
+        className="grid gap-4"
+      >
+        <FieldGroup>
+          <Field>
+            <FieldLabel htmlFor="stock-delta">
+              Change ({material.unit})
+            </FieldLabel>
+            <Input
+              id="stock-delta"
+              inputMode="decimal"
+              value={delta}
+              onChange={(event) => setDelta(event.target.value)}
+              placeholder="e.g. 2.5 or -1"
+            />
+            <FieldDescription>
+              Positive adds stock, negative uses it. Smallest step is 0.001.
+            </FieldDescription>
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="stock-reason">Reason</FieldLabel>
+            <Select
+              value={reason}
+              onValueChange={(value) => setReason(value as StockReason)}
+            >
+              <SelectTrigger id="stock-reason">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="adjustment">Adjustment</SelectItem>
+                <SelectItem value="usage">Usage</SelectItem>
+                <SelectItem value="restore">Restore</SelectItem>
+              </SelectContent>
+            </Select>
+          </Field>
+        </FieldGroup>
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => onOpenChange(false)}
+            disabled={submitting}
+          >
+            Cancel
+          </Button>
+          <Button type="submit" disabled={submitting}>
+            {submitting ? "Applying…" : "Apply change"}
+          </Button>
+        </DialogFooter>
+      </form>
+    </>
+  );
+}
+
+export function AdjustStockDialog({
+  material,
+  onOpenChange,
+}: {
+  material: AdjustStockMaterial | null;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const [prevOpen, setPrevOpen] = React.useState(material !== null);
+  const [lastMaterial, setLastMaterial] =
+    React.useState<AdjustStockMaterial | null>(material);
+  const [sessionKey, setSessionKey] = React.useState(0);
+
+  const isOpen = material !== null;
+  if (isOpen !== prevOpen) {
+    setPrevOpen(isOpen);
+    if (isOpen) {
+      setSessionKey((k) => k + 1);
+    }
+  }
+  if (material !== null && material !== lastMaterial) {
+    if (lastMaterial !== null && lastMaterial._id !== material._id) {
+      setSessionKey((k) => k + 1);
+    }
+    setLastMaterial(material);
+  }
+
+  const activeMaterial = material ?? lastMaterial;
+
+  return (
     <Dialog
-      open={material !== null}
+      open={isOpen}
       onOpenChange={(open) => {
         if (!open) onOpenChange(false);
       }}
     >
       <DialogContent>
-        <DialogHeader>
-          <DialogTitle>Adjust stock</DialogTitle>
-          <DialogDescription>
-            {material
-              ? `${material.name} — currently ${milliToUnits(material.currentStockMilli)} ${material.unit} in stock.`
-              : ""}
-          </DialogDescription>
-        </DialogHeader>
-        <form onSubmit={handleSubmit} className="grid gap-4">
-          <FieldGroup>
-            <Field>
-              <FieldLabel htmlFor="stock-delta">
-                Change ({material?.unit})
-              </FieldLabel>
-              <Input
-                id="stock-delta"
-                inputMode="decimal"
-                value={delta}
-                onChange={(event) => setDelta(event.target.value)}
-                placeholder="e.g. 2.5 or -1"
-              />
-              <FieldDescription>
-                Positive adds stock, negative uses it. Smallest step is 0.001.
-              </FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="stock-reason">Reason</FieldLabel>
-              <Select
-                value={reason}
-                onValueChange={(value) => setReason(value as StockReason)}
-              >
-                <SelectTrigger id="stock-reason">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="adjustment">Adjustment</SelectItem>
-                  <SelectItem value="usage">Usage</SelectItem>
-                  <SelectItem value="restore">Restore</SelectItem>
-                </SelectContent>
-              </Select>
-            </Field>
-          </FieldGroup>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => onOpenChange(false)}
-              disabled={submitting}
-            >
-              Cancel
-            </Button>
-            <Button type="submit" disabled={submitting}>
-              {submitting ? "Applying…" : "Apply change"}
-            </Button>
-          </DialogFooter>
-        </form>
+        {activeMaterial ? (
+          <AdjustStockDialogBody
+            key={`${sessionKey}:${activeMaterial._id}`}
+            material={activeMaterial}
+            onOpenChange={onOpenChange}
+          />
+        ) : null}
       </DialogContent>
     </Dialog>
   );

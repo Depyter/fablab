@@ -22,6 +22,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { cleanErrorMessage as chatErrorMessage } from "@/components/admin/shared/errors";
 import { initialsOf } from "@/components/admin/shared/format";
 import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -38,7 +39,6 @@ import {
   visibilityLabel,
 } from "./chat-utils";
 import { ConversationSettingsSheet } from "./conversation-settings-sheet";
-import { chatErrorMessage } from "./errors";
 import type { ChatThreadDto, ConversationDto, PresenceDto } from "./types";
 
 const PRESENCE_TTL_SECONDS = 45;
@@ -127,13 +127,13 @@ class ThreadErrorBoundary extends Component<
   { children: ReactNode },
   { error: unknown }
 > {
-  state: { error: unknown } = { error: null };
+  override state: { error: unknown } = { error: null };
 
   static getDerivedStateFromError(error: unknown) {
     return { error };
   }
 
-  render() {
+  override render() {
     if (this.state.error !== null) {
       return (
         <div className="flex min-h-0 min-w-0 flex-1 items-center justify-center p-4 sm:p-6">

@@ -29,6 +29,11 @@ import {
   isProfileSuspendedProfile,
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
+import {
+  assertEpochMs,
+  MAX_DATE_MS,
+  resolveScanLimit,
+} from "../../lib/invariants";
 import { isPermanentProviderError } from "../../lib/providers/errors";
 import {
   createResendComponentAdapter,
@@ -40,6 +45,7 @@ import {
   type ResendEmailMessage,
   shouldAdvanceProviderStatus,
 } from "../../lib/providers/resend";
+import { truncateUtf16Safe } from "../../lib/text";
 import {
   createResendClient,
   sendResendMessage as sendValidatedResendMessage,
@@ -68,8 +74,6 @@ const MAX_NOTIFICATION_FAILURE_SCAN_LIMIT = 200;
 const DEFAULT_NOTIFICATION_FAILURE_RECENT_LIMIT = 5;
 const DEFAULT_NOTIFICATION_STATUS_SCAN_LIMIT = 2000;
 export const MAX_NOTIFICATION_STATUS_SCAN_ROWS = 2000;
-const DEFAULT_STUCK_SENT_SCAN_LIMIT = 100;
-const MAX_STUCK_SENT_SCAN_LIMIT = 200;
 const DEFAULT_PROVIDER_RECONCILIATION_LIMIT = 50;
 const MAX_PROVIDER_RECONCILIATION_LIMIT = 200;
 const PROVIDER_RECONCILE_DAY_MS = 86_400_000;
@@ -92,29 +96,81 @@ const TERMINAL_PROVIDER_STATUS_SET: ReadonlySet<string> = new Set(
 const DEFAULT_PENDING_AGGREGATE_CANCEL_LIMIT = 500;
 const MAX_PENDING_AGGREGATE_CANCEL_LIMIT = 500;
 const MAX_CANCEL_REASON_LENGTH = 500;
+const MIN_WAKE_DELAY_MS = 1_000;
+const CONTINUATION_DELAY_MS = 1_000;
 
 type PayloadValue = string | number | boolean;
+
+/**
+ * Clamp a scheduling timestamp into the representable epoch-ms Date range.
+ * Never returns NaN/Infinity; callers that need a strictly future instant use
+ * {@link resolveFutureScheduleTime} or {@link resolveSafeWakeAt}.
+ */
+export function clampScheduledTimestamp(value: number): number {
+  if (!Number.isFinite(value)) return MAX_DATE_MS;
+  return Math.max(-MAX_DATE_MS, Math.min(MAX_DATE_MS, Math.trunc(value)));
+}
+
+/**
+ * Resolve a persisted retry/deferral timestamp that must be strictly in the
+ * future relative to `now`. Returns null when no representable future instant
+ * exists (at/above MAX_DATE_MS) so callers can terminate the row instead of
+ * leaving it due forever at the same `now`.
+ */
+export function resolveFutureScheduleTime(
+  now: number,
+  timestamp: number,
+): number | null {
+  if (!Number.isFinite(now) || !Number.isFinite(timestamp)) return null;
+  if (now >= MAX_DATE_MS) return null;
+  const clamped = Math.min(MAX_DATE_MS, Math.trunc(timestamp));
+  return clamped > now ? clamped : null;
+}
+
+/**
+ * Resolve a safe scheduler `runAt` timestamp: at least 1s after `now` (or the
+ * Date upper bound when `now` is within 1s of it) and never beyond
+ * MAX_DATE_MS. Returns null when no strictly future timestamp is
+ * representable, preventing out-of-range schedules and non-progressing wakes.
+ */
+export function resolveSafeWakeAt(now: number, target: number): number | null {
+  if (!Number.isFinite(now) || !Number.isFinite(target)) return null;
+  if (now >= MAX_DATE_MS) return null;
+  const floor = Math.min(now + MIN_WAKE_DELAY_MS, MAX_DATE_MS);
+  const desired = Math.max(
+    -MAX_DATE_MS,
+    Math.min(MAX_DATE_MS, Math.trunc(target)),
+  );
+  const wake = Math.max(floor, desired);
+  return wake > now ? wake : null;
+}
+
+/** Recover the originally requested fire time, falling back to stored fireAt. */
+function readRequestedFireAt(row: {
+  fireAt: number;
+  requestedFireAt?: number;
+}): number {
+  const value = row.requestedFireAt;
+  if (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    Math.abs(value) <= MAX_DATE_MS
+  ) {
+    return value;
+  }
+  return row.fireAt;
+}
 
 /** JSON-serializable payload values rendered into notification templates. */
 export type NotificationPayload = Record<string, PayloadValue>;
 
 type NotificationStatus = Doc<"notifications">["status"];
 
-type WriteDbCtx = { db: MutationCtx["db"] };
+type WriteDbCtx = {
+  db: MutationCtx["db"];
+  scheduler?: MutationCtx["scheduler"];
+};
 type ReadDbCtx = { db: QueryCtx["db"] };
-
-function assertLimit(limit: number, max: number, min = 1): void {
-  if (!Number.isSafeInteger(limit) || limit < min || limit > max) {
-    throw new ConvexError(`limit must be an integer in [${min}, ${max}]`);
-  }
-}
-
-function assertEpochMs(now: number, field = "now"): number {
-  if (!Number.isSafeInteger(now)) {
-    throw new ConvexError(`${field} must be an epoch-ms safe integer`);
-  }
-  return now;
-}
 
 function assertCancelReason(reason: string): string {
   const trimmed = reason.trim();
@@ -130,7 +186,7 @@ function assertCancelReason(reason: string): string {
 }
 
 function boundProviderError(message: string): string {
-  return message.slice(0, MAX_PROVIDER_ERROR_LENGTH);
+  return truncateUtf16Safe(message, MAX_PROVIDER_ERROR_LENGTH);
 }
 
 /**
@@ -215,8 +271,12 @@ function normalizeTemplateFilter(
   return filter;
 }
 
-async function quietDeferredAt(
-  ctx: WriteDbCtx,
+/**
+ * Return `ts` deferred past the organization's configured quiet hours window
+ * when enabled, or `ts` unchanged otherwise.
+ */
+export async function quietDeferredAt(
+  ctx: ReadDbCtx,
   organizationId: Id<"organizations">,
   ts: number,
 ): Promise<number> {
@@ -237,16 +297,20 @@ const QUIET_RECOMPUTE_MAX_BATCHES = 20; // up to 2000 pending rows per call
 /** Arguments for {@link recomputeQuietDeferredNotificationsForOrg}. */
 export interface RecomputeQuietDeferredNotificationsForOrgArgs {
   organizationId: Id<"organizations">;
+  /** Continuation cursor from a previous truncated recompute pass. */
+  cursor?: string;
 }
 
 /** Outcome of a quiet-hours retroactive recompute pass. */
-export interface RecomputeQuietDeferredNotificationsResult {
+export interface RecomputeQuietDeferredNotificationsForOrgResult {
   /** Pending notification rows scanned (within the bounded batches). */
   scanned: number;
   /** Rows whose `nextAttemptAt` was pulled earlier under the new settings. */
   pulledEarlier: number;
   /** True when more pending rows remain beyond the bounded batches. */
   truncated: boolean;
+  /** Continuation cursor when truncated; absent when the pending set is done. */
+  nextCursor?: string;
 }
 
 /**
@@ -255,23 +319,28 @@ export interface RecomputeQuietDeferredNotificationsResult {
  * (L7). Streams keyset batches (100-row pages over `by_org_status`,
  * pending only, at most 2000 rows) and, for each never-attempted row
  * (`attempts === 0`, so retry backoff rows are never pulled earlier),
- * recomputes the deferral from the row's stored intended `fireAt` under
- * the *current* settings via `quietDeferredAt`. A row is patched only
- * when the recomputed time is strictly earlier than its current
- * `nextAttemptAt` (loosened settings pull delivery earlier — e.g. to
- * `fireAt` itself when quiet hours are disabled — while tightened
- * settings leave rows unchanged; the delivery worker's recheck still
- * defers at send time). Returns scan/pull counts plus `truncated` when
- * the bounded batches stopped before the pending set was exhausted.
+ * recomputes the deferral from the row's originally requested fire time
+ * (recovered from internal payload metadata when quiet hours deferred it at
+ * enqueue, else stored `fireAt`) under the *current* settings via
+ * `quietDeferredAt`. A row is patched only when the recomputed time is
+ * strictly earlier than its current `nextAttemptAt` (loosened settings pull
+ * delivery earlier — e.g. back to the original requested time when quiet
+ * hours are disabled — while tightened settings leave rows unchanged; the
+ * delivery worker's recheck still defers at send time), and the earliest
+ * newly-pulled row schedules a delivery wake when a scheduler is available.
+ * Returns scan/pull counts plus `truncated` when the bounded batches stopped
+ * before the pending set was exhausted.
  */
 export async function recomputeQuietDeferredNotificationsForOrg(
   ctx: WriteDbCtx,
   args: RecomputeQuietDeferredNotificationsForOrgArgs,
-): Promise<RecomputeQuietDeferredNotificationsResult> {
+): Promise<RecomputeQuietDeferredNotificationsForOrgResult> {
   let scanned = 0;
   let pulledEarlier = 0;
-  let cursor: string | null = null;
+  let earliestPulledAt: number | null = null;
+  let cursor: string | null = args.cursor ?? null;
   let truncated = false;
+  let nextCursor: string | undefined;
   for (let batch = 0; batch < QUIET_RECOMPUTE_MAX_BATCHES; batch++) {
     const page = await ctx.db
       .query("notifications")
@@ -284,28 +353,54 @@ export async function recomputeQuietDeferredNotificationsForOrg(
       // Retry-backoff rows (attempts >= 1) have a provider-failure
       // schedule, not a quiet deferral; never pull them earlier here.
       if (row.attempts !== 0) continue;
-      const candidate = await quietDeferredAt(
-        ctx,
-        args.organizationId,
-        row.fireAt,
+      const requestedFireAt = readRequestedFireAt(row);
+      if (
+        !Number.isFinite(requestedFireAt) ||
+        Math.abs(requestedFireAt) > MAX_DATE_MS
+      ) {
+        continue;
+      }
+      const candidate = clampScheduledTimestamp(
+        await quietDeferredAt(ctx, args.organizationId, requestedFireAt),
       );
       if (candidate < row.nextAttemptAt) {
         await ctx.db.patch("notifications", row._id, {
           nextAttemptAt: candidate,
         });
         pulledEarlier++;
+        earliestPulledAt =
+          earliestPulledAt === null
+            ? candidate
+            : Math.min(earliestPulledAt, candidate);
       }
     }
     if (page.isDone) {
       cursor = null;
+      nextCursor = undefined;
       break;
     }
     cursor = page.continueCursor;
     if (batch === QUIET_RECOMPUTE_MAX_BATCHES - 1) {
       truncated = true;
+      nextCursor = page.continueCursor;
     }
   }
-  return { scanned, pulledEarlier, truncated };
+  if (earliestPulledAt !== null && ctx.scheduler) {
+    const wakeAt = resolveSafeWakeAt(Date.now(), earliestPulledAt);
+    if (wakeAt !== null) {
+      await ctx.scheduler.runAt(
+        wakeAt,
+        internal.notify.queue.deliverDueNotifications,
+        {},
+      );
+    }
+  }
+  return {
+    scanned,
+    pulledEarlier,
+    truncated,
+    ...(truncated && nextCursor !== undefined ? { nextCursor } : {}),
+  };
 }
 
 const CANCEL_DRAIN_PAGE_SIZE = 100;
@@ -319,7 +414,7 @@ export interface CancelNotificationsForAggregateArgs {
 }
 
 async function drainPendingNotificationsForAggregate(
-  ctx: WriteDbCtx,
+  ctx: { db: MutationCtx["db"] },
   args: CancelNotificationsForAggregateArgs,
   reason: string,
   cursor?: string | null,
@@ -354,7 +449,7 @@ async function drainPendingNotificationsForAggregate(
 }
 
 async function auditAggregateNotificationCancellation(
-  ctx: WriteDbCtx,
+  ctx: { db: MutationCtx["db"] },
   args: CancelNotificationsForAggregateArgs,
   cancelled: number,
   reason: string,
@@ -374,19 +469,18 @@ type CancelCtx = {
   scheduler?: Pick<MutationCtx["scheduler"], "runAfter">;
 };
 
-/**
- * Cancels all pending notifications for a cancelled/rejected aggregate.
- * Drains up to 2000 rows inline (paginated in 100-row pages) and schedules
- * continuation batches when a scheduler is available, falling back to an
- * inline drain otherwise; audits the total cancelled count once.
- */
-export async function cancelNotificationsForAggregate(
+async function runAggregateNotificationCancellation(
   ctx: CancelCtx,
-  args: CancelNotificationsForAggregateArgs & { reason?: string },
-  options?: { reason?: string },
+  args: CancelNotificationsForAggregateArgs,
+  reason: string,
+  cursor?: string | null,
 ): Promise<number> {
-  const reason = options?.reason ?? args.reason ?? "Aggregate cancelled";
-  const result = await drainPendingNotificationsForAggregate(ctx, args, reason);
+  const result = await drainPendingNotificationsForAggregate(
+    ctx,
+    args,
+    reason,
+    cursor,
+  );
   let total = result.cancelled;
   if (result.nextCursor !== null) {
     if (ctx.scheduler) {
@@ -403,21 +497,36 @@ export async function cancelNotificationsForAggregate(
       );
     } else {
       // Defensive fallback for callers without a scheduler: keep draining.
-      let cursor: string | null = result.nextCursor;
-      while (cursor !== null) {
+      let nextCursor: string | null = result.nextCursor;
+      while (nextCursor !== null) {
         const more = await drainPendingNotificationsForAggregate(
           ctx,
           args,
           reason,
-          cursor,
+          nextCursor,
         );
         total += more.cancelled;
-        cursor = more.nextCursor;
+        nextCursor = more.nextCursor;
       }
     }
   }
   await auditAggregateNotificationCancellation(ctx, args, total, reason);
   return total;
+}
+
+/**
+ * Cancels all pending notifications for a cancelled/rejected aggregate.
+ * Drains up to 2000 rows inline (paginated in 100-row pages) and schedules
+ * continuation batches when a scheduler is available, falling back to an
+ * inline drain otherwise; audits the total cancelled count once.
+ */
+export async function cancelNotificationsForAggregate(
+  ctx: CancelCtx,
+  args: CancelNotificationsForAggregateArgs & { reason?: string },
+  options?: { reason?: string },
+): Promise<number> {
+  const reason = options?.reason ?? args.reason ?? "Aggregate cancelled";
+  return await runAggregateNotificationCancellation(ctx, args, reason);
 }
 
 /** Arguments for a scheduled continuation of aggregate notification cancellation. */
@@ -439,32 +548,13 @@ export async function cancelNotificationsForAggregateBatch(
   },
   args: CancelNotificationsForAggregateBatchArgs,
 ): Promise<{ cancelled: number }> {
-  const result = await drainPendingNotificationsForAggregate(
+  const cancelled = await runAggregateNotificationCancellation(
     ctx,
     args,
     args.reason,
     args.cursor ?? null,
   );
-  if (result.nextCursor !== null) {
-    await ctx.scheduler.runAfter(
-      0,
-      internal.notify.queue.cancelNotificationsForAggregateBatch,
-      {
-        organizationId: args.organizationId,
-        aggregateType: args.aggregateType,
-        aggregateId: args.aggregateId,
-        reason: args.reason,
-        cursor: result.nextCursor,
-      },
-    );
-  }
-  await auditAggregateNotificationCancellation(
-    ctx,
-    args,
-    result.cancelled,
-    args.reason,
-  );
-  return { cancelled: result.cancelled };
+  return { cancelled };
 }
 
 /** Arguments for selectively cancelling pending aggregate notifications. */
@@ -498,8 +588,11 @@ export async function cancelPendingNotificationsForAggregate(
   ctx: WriteDbCtx,
   args: CancelPendingNotificationsForAggregateArgs,
 ): Promise<number> {
-  const limit = args.limit ?? DEFAULT_PENDING_AGGREGATE_CANCEL_LIMIT;
-  assertLimit(limit, MAX_PENDING_AGGREGATE_CANCEL_LIMIT);
+  const limit = resolveScanLimit(
+    args.limit,
+    MAX_PENDING_AGGREGATE_CANCEL_LIMIT,
+    { defaultLimit: DEFAULT_PENDING_AGGREGATE_CANCEL_LIMIT },
+  );
   const reason = assertCancelReason(args.reason);
   const templateFilter = normalizeTemplateFilter(args.templateKeys);
   const cancellableIds: Array<Id<"notifications">> = [];
@@ -538,15 +631,7 @@ export async function cancelPendingNotificationsForAggregate(
     });
     cancelled++;
   }
-  if (cancelled > 0) {
-    await writeAudit(ctx, {
-      organizationId: args.organizationId,
-      action: "notifications.cancelledForAggregate",
-      targetType: "notificationBatch",
-      targetId: args.aggregateId,
-      details: `cancelled=${cancelled} reason=${reason}`,
-    });
-  }
+  await auditAggregateNotificationCancellation(ctx, args, cancelled, reason);
   return cancelled;
 }
 
@@ -563,15 +648,31 @@ export interface EnqueueNotificationInput {
   /** Required caller-supplied idempotency key (so same-shape events don't collapse). */
   idempotencyKey: string;
   now?: number;
+  /**
+   * Optional pre-rendered subject/body/fireAt to avoid repeated lookups during
+   * fanout. `fireAt` is the effective (quiet-hours-adjusted) schedule; when
+   * quiet hours moved it later, pass the original requested time as
+   * `requestedFireAt` so later settings changes can pull it earlier.
+   */
+  preRendered?: {
+    subject: string;
+    body: string;
+    fireAt: number;
+    requestedFireAt?: number;
+  };
+  /** When true, skip scheduling a `deliverDueNotifications` wake-up (batch callers schedule once). */
+  skipSchedule?: boolean;
 }
 
 /**
  * Idempotently enqueue a notification for an organization/recipient key:
  * validates epoch-ms `now` and trimmed idempotency key length, returns the
  * existing row when the key already exists, resolves the active/custom or
- * default template, renders subject/body through the strict template kernel,
- * applies quiet-hours zoned deferral to `fireAt`/`nextAttemptAt`, and inserts
- * a pending notification row with zero attempts.
+ * default template (unless `preRendered` is supplied), renders subject/body
+ * through the strict template kernel, applies quiet-hours zoned deferral to
+ * `fireAt`/`nextAttemptAt`, inserts a pending notification row with zero
+ * attempts, and schedules a wake-up via `ctx.scheduler` unless `skipSchedule`
+ * is true.
  */
 export async function enqueueNotification(
   ctx: WriteDbCtx,
@@ -595,18 +696,39 @@ export async function enqueueNotification(
   if (existing) {
     return { notificationId: existing._id, deduplicated: true };
   }
-  const template = await resolveTemplate(
-    ctx,
-    input.organizationId,
-    input.templateKey,
-    input.channel,
-  );
-  const subject = renderNotificationSubject(
-    template.subjectTemplate,
-    input.payload,
-  );
-  const body = renderTemplate(template.bodyTemplate, input.payload);
-  const fireAt = await quietDeferredAt(ctx, input.organizationId, now);
+  let subject: string;
+  let body: string;
+  let requestedFireAt: number;
+  let fireAt: number;
+  if (input.preRendered !== undefined) {
+    subject = input.preRendered.subject;
+    body = input.preRendered.body;
+    fireAt = clampScheduledTimestamp(
+      assertEpochMs(input.preRendered.fireAt, "fireAt"),
+    );
+    requestedFireAt =
+      input.preRendered.requestedFireAt !== undefined
+        ? clampScheduledTimestamp(
+            assertEpochMs(input.preRendered.requestedFireAt, "requestedFireAt"),
+          )
+        : fireAt;
+  } else {
+    const template = await resolveTemplate(
+      ctx,
+      input.organizationId,
+      input.templateKey,
+      input.channel,
+    );
+    subject = renderNotificationSubject(
+      template.subjectTemplate,
+      input.payload,
+    );
+    body = renderTemplate(template.bodyTemplate, input.payload);
+    requestedFireAt = now;
+    fireAt = clampScheduledTimestamp(
+      await quietDeferredAt(ctx, input.organizationId, requestedFireAt),
+    );
+  }
   const notificationId = await ctx.db.insert("notifications", {
     organizationId: input.organizationId,
     recipientProfileId: input.recipientProfileId,
@@ -621,9 +743,20 @@ export async function enqueueNotification(
     status: "pending",
     idempotencyKey: dedupKey,
     fireAt,
+    ...(requestedFireAt !== fireAt ? { requestedFireAt } : {}),
     nextAttemptAt: fireAt,
     attempts: 0,
   });
+  if (!input.skipSchedule && ctx.scheduler) {
+    const wakeAt = resolveSafeWakeAt(now, fireAt);
+    if (wakeAt !== null) {
+      await ctx.scheduler.runAt(
+        wakeAt,
+        internal.notify.queue.deliverDueNotifications,
+        {},
+      );
+    }
+  }
   return { notificationId, deduplicated: false };
 }
 
@@ -677,7 +810,9 @@ function resolveResendAdapter(
  * validation/classification that avoids the provider adapter's `setTimeout`
  * timeout wrapper (prohibited inside Convex mutations). Delivery retries /
  * backoff remain owned by the queue, which fails permanent provider errors
- * immediately instead of retrying them.
+ * immediately instead of retrying them. The production component adapter is
+ * not abortable inside a mutation; injected tests/fakes may honor the optional
+ * cooperative signal.
  */
 async function sendResendMessage(
   adapter: ResendComponentAdapter,
@@ -764,6 +899,15 @@ async function reconcileDeliveryWithProvider(
   ) {
     return null;
   }
+  // Already-terminal/done deliveries are settled forever: never spend an
+  // outbound Resend status call on them (even when this hook is invoked
+  // directly outside the sweep's candidate filter).
+  if (
+    delivery.providerReconcileDone === true ||
+    hasTerminalProviderStatus(delivery.providerStatus)
+  ) {
+    return null;
+  }
   const providerMessageId = delivery.providerMessageId;
   let rawStatus: unknown;
   try {
@@ -820,8 +964,7 @@ export async function deliverDueNotifications(
   args: DeliverDueNotificationsArgs = {},
   options: QueueProviderOptions = {},
 ): Promise<DeliverDueNotificationsResult> {
-  const limit = args.limit ?? 50;
-  assertLimit(limit, 200);
+  const limit = resolveScanLimit(args.limit, 200, { defaultLimit: 50 });
   const now = assertEpochMs(args.now ?? Date.now());
   const due = await ctx.db
     .query("notifications")
@@ -835,6 +978,10 @@ export async function deliverDueNotifications(
   let deadLettered = 0;
   let cancelled = 0;
   let deferred = 0;
+  const nextWake: { at: number | null } = { at: null };
+  const trackNextWake = (ts: number) => {
+    nextWake.at = nextWake.at === null ? ts : Math.min(nextWake.at, ts);
+  };
   const byOrg = new Map<Id<"organizations">, OrgBatchCounts>();
   const bump = (
     organizationId: Id<"organizations">,
@@ -953,9 +1100,25 @@ export async function deliverDueNotifications(
       continue;
     }
     if (deferredTo > now) {
+      const deferredTarget = resolveFutureScheduleTime(now, deferredTo);
+      if (deferredTarget === null) {
+        await ctx.db.patch("notifications", notification._id, {
+          status: "deadLetter",
+          attempts: attemptNumber,
+          nextAttemptAt: now,
+          lastError: deadLetterError(
+            attemptNumber,
+            "Quiet-hours deferral exceeds maximum Date range",
+          ),
+        });
+        deadLettered++;
+        bump(notification.organizationId, "deadLettered");
+        continue;
+      }
       await ctx.db.patch("notifications", notification._id, {
-        nextAttemptAt: deferredTo,
+        nextAttemptAt: deferredTarget,
       });
+      trackNextWake(deferredTarget);
       deferred++;
       bump(notification.organizationId, "deferred");
       continue;
@@ -970,12 +1133,17 @@ export async function deliverDueNotifications(
     if (notification.channel === "email") {
       if (!recipient) {
         error = "Recipient profile not found";
+        permanentFailure = true;
       } else if (!recipient.email.trim()) {
         error = "Recipient email is missing";
+        // Locally invalid/missing recipient data cannot be fixed by retrying
+        // the same notification row: dead-letter immediately.
+        permanentFailure = true;
       } else {
         toEmail = normalizeRecipientEmail(recipient.email);
         if (toEmail === null) {
           error = "Recipient email is invalid";
+          permanentFailure = true;
         }
       }
     }
@@ -1050,11 +1218,24 @@ export async function deliverDueNotifications(
         bump(notification.organizationId, "deadLettered");
       } else {
         const backoffMs = retryBackoffSeconds(notification.attempts) * 1000;
+        const nextAttemptAt = resolveFutureScheduleTime(now, now + backoffMs);
+        if (nextAttemptAt === null) {
+          await ctx.db.patch("notifications", notification._id, {
+            status: "deadLetter",
+            attempts: attemptNumber,
+            nextAttemptAt: now,
+            lastError: deadLetterError(attemptNumber, failure),
+          });
+          deadLettered++;
+          bump(notification.organizationId, "deadLettered");
+          continue;
+        }
         await ctx.db.patch("notifications", notification._id, {
           attempts: attemptNumber,
-          nextAttemptAt: now + backoffMs,
+          nextAttemptAt,
           lastError: failure,
         });
+        trackNextWake(nextAttemptAt);
         retried++;
         bump(notification.organizationId, "retried");
       }
@@ -1068,6 +1249,28 @@ export async function deliverDueNotifications(
       targetId: organizationId,
       details: `sent=${counts.sent} retried=${counts.retried} deadLetter=${counts.deadLettered} cancelled=${counts.cancelled} deferred=${counts.deferred}`,
     });
+  }
+  if (ctx.scheduler) {
+    if (nextWake.at !== null) {
+      const wakeAt = resolveSafeWakeAt(now, nextWake.at);
+      if (wakeAt !== null) {
+        await ctx.scheduler.runAt(
+          wakeAt,
+          internal.notify.queue.deliverDueNotifications,
+          {},
+        );
+      }
+    }
+    const hasMore =
+      due.length === limit &&
+      sent + retried + deadLettered + cancelled + deferred > 0;
+    if (hasMore) {
+      await ctx.scheduler.runAfter(
+        CONTINUATION_DELAY_MS,
+        internal.notify.queue.deliverDueNotifications,
+        {},
+      );
+    }
   }
   return {
     processed: due.length,
@@ -1114,8 +1317,7 @@ export async function listNotificationsForOrg(
   ctx: ReadDbCtx,
   args: ListNotificationsForOrgArgs,
 ): Promise<NotificationListEntry[]> {
-  const limit = args.limit ?? 100;
-  assertLimit(limit, 200);
+  const limit = resolveScanLimit(args.limit, 200, { defaultLimit: 100 });
   const status = args.status;
   const rows =
     status === undefined
@@ -1197,8 +1399,11 @@ export async function listNotificationFailureProjectionForOrg(
   ctx: ReadDbCtx,
   args: ListNotificationFailureProjectionForOrgArgs,
 ): Promise<NotificationFailureProjection> {
-  const limit = args.limit ?? DEFAULT_NOTIFICATION_FAILURE_SCAN_LIMIT;
-  assertLimit(limit, MAX_NOTIFICATION_FAILURE_SCAN_LIMIT);
+  const limit = resolveScanLimit(
+    args.limit,
+    MAX_NOTIFICATION_FAILURE_SCAN_LIMIT,
+    { defaultLimit: DEFAULT_NOTIFICATION_FAILURE_SCAN_LIMIT },
+  );
   if (args.now !== undefined) assertEpochMs(args.now);
   const recentLimit =
     args.recentLimit ??
@@ -1260,8 +1465,13 @@ export async function getNotificationStatusCountsForOrg(
   ctx: ReadDbCtx,
   args: GetNotificationStatusCountsForOrgArgs,
 ): Promise<NotificationStatusCountsResult> {
-  const limit = args.limit ?? DEFAULT_NOTIFICATION_STATUS_SCAN_LIMIT;
-  assertLimit(limit, MAX_NOTIFICATION_STATUS_SCAN_ROWS);
+  const limit = resolveScanLimit(
+    args.limit,
+    MAX_NOTIFICATION_STATUS_SCAN_ROWS,
+    {
+      defaultLimit: DEFAULT_NOTIFICATION_STATUS_SCAN_LIMIT,
+    },
+  );
   const rows = await ctx.db
     .query("notifications")
     .withIndex("by_org_created", (q) =>
@@ -1280,94 +1490,6 @@ export async function getNotificationStatusCountsForOrg(
     counts[row.status]++;
   }
   return { counts, total: sample.length, truncated };
-}
-
-/**
- * Alias for `getNotificationStatusCountsForOrg` with the same bounded scan,
- * org scoping, and truncation contract.
- */
-export async function countNotificationsByOrgStatus(
-  ctx: ReadDbCtx,
-  args: GetNotificationStatusCountsForOrgArgs,
-): Promise<NotificationStatusCountsResult> {
-  return await getNotificationStatusCountsForOrg(ctx, args);
-}
-
-/** Arguments for bounded sent-notification reconciliation listing. */
-export interface ListStuckSentNotificationsForOrgArgs {
-  organizationId: Id<"organizations">;
-  /** Maximum sent rows scanned/returned (default 100, max 200). */
-  limit?: number;
-  /** Optional epoch-ms cutoff; keeps only rows whose sentAt (or creation) is <= cutoff. */
-  sentBefore?: number;
-}
-
-/** Privacy-minimal sent notification row for provider reconciliation. */
-export interface StuckSentNotificationEntry {
-  notificationId: Id<"notifications">;
-  recipientProfileId: Id<"userProfile">;
-  channel: Doc<"notifications">["channel"];
-  templateKey: string;
-  eventType: string;
-  sentAt: number | null;
-  createdAt: number;
-}
-
-/** Bounded sent-notification reconciliation projection. */
-export interface StuckSentNotificationProjection {
-  entries: StuckSentNotificationEntry[];
-  count: number;
-  truncated: boolean;
-}
-
-/**
- * List an organization's sent notifications oldest-first via the
- * `by_org_status` index, bounded to `limit + 1` scanned rows (default 100,
- * max 200) so reconciliation workers can find provider-status candidates and
- * call `reconcileNotificationProviderStatuses` per notification id. When
- * `sentBefore` (epoch-ms safe integer) is supplied, rows whose `sentAt` (or
- * creation time fallback) is at or before that cutoff are returned. Sets
- * `truncated` when more sent rows exist beyond the scan window; never returns
- * payload/body or idempotency keys.
- */
-export async function listStuckSentNotificationsForOrg(
-  ctx: ReadDbCtx,
-  args: ListStuckSentNotificationsForOrgArgs,
-): Promise<StuckSentNotificationProjection> {
-  const limit = args.limit ?? DEFAULT_STUCK_SENT_SCAN_LIMIT;
-  assertLimit(limit, MAX_STUCK_SENT_SCAN_LIMIT);
-  const sentBefore =
-    args.sentBefore === undefined
-      ? undefined
-      : assertEpochMs(args.sentBefore, "sentBefore");
-  const rows = await ctx.db
-    .query("notifications")
-    .withIndex("by_org_status", (q) =>
-      q.eq("organizationId", args.organizationId).eq("status", "sent"),
-    )
-    .order("asc")
-    .take(limit + 1);
-  const truncated = rows.length > limit;
-  const bounded = truncated ? rows.slice(0, limit) : rows;
-  const filtered =
-    sentBefore === undefined
-      ? bounded
-      : bounded.filter(
-          (row) => (row.sentAt ?? row._creationTime) <= sentBefore,
-        );
-  return {
-    entries: filtered.map((row) => ({
-      notificationId: row._id,
-      recipientProfileId: row.recipientProfileId,
-      channel: row.channel,
-      templateKey: row.templateKey,
-      eventType: row.eventType,
-      sentAt: row.sentAt ?? null,
-      createdAt: row._creationTime,
-    })),
-    count: filtered.length,
-    truncated,
-  };
 }
 
 /** Arguments for the caller's own notification list DTO query. */
@@ -1399,8 +1521,7 @@ export async function listMyNotificationsForOrg(
   ctx: ReadDbCtx,
   args: ListMyNotificationsForOrgArgs,
 ): Promise<MyNotificationListEntry[]> {
-  const limit = args.limit ?? 50;
-  assertLimit(limit, 100);
+  const limit = resolveScanLimit(args.limit, 100, { defaultLimit: 50 });
   const rows = await ctx.db
     .query("notifications")
     .withIndex("by_org_recipient", (q) =>
@@ -1501,7 +1622,12 @@ function providerStatusAuditAction(
       return "notification.emailBounced";
     case "complained":
       return "notification.emailComplained";
-    default:
+    case "waiting":
+    case "queued":
+    case "sent":
+    case "delivery_delayed":
+    case "delivered":
+    case "cancelled":
       return undefined;
   }
 }
@@ -1749,8 +1875,11 @@ export async function reconcileProviderNotificationStatuses(
   args: ReconcileProviderNotificationStatusesArgs = {},
   options: QueueProviderOptions = {},
 ): Promise<ReconcileProviderNotificationStatusesResult> {
-  const limit = args.limit ?? DEFAULT_PROVIDER_RECONCILIATION_LIMIT;
-  assertLimit(limit, MAX_PROVIDER_RECONCILIATION_LIMIT);
+  const limit = resolveScanLimit(
+    args.limit,
+    MAX_PROVIDER_RECONCILIATION_LIMIT,
+    { defaultLimit: DEFAULT_PROVIDER_RECONCILIATION_LIMIT },
+  );
   const now = assertEpochMs(args.now ?? Date.now());
   const page = await ctx.db
     .query("notificationDeliveries")
@@ -1779,7 +1908,14 @@ export async function reconcileProviderNotificationStatuses(
       await parkProviderReconciliationRow(ctx, delivery);
       continue;
     }
-    if (notification.status !== "sent") continue;
+    if (notification.status !== "sent") {
+      // Parent notification is not sent (e.g. pending/cancelled/deadLetter):
+      // cannot reconcile against provider truth yet. Age/backoff the delivery
+      // like any other non-advancing outcome so it cannot occupy the head of
+      // the due index and starve valid pending reconciliations.
+      await recordProviderReconcileMiss(ctx, delivery, now);
+      continue;
+    }
     checked++;
     try {
       const result = await reconcileNotificationDeliveryProviderStatus(
@@ -1814,4 +1950,19 @@ export async function reconcileProviderNotificationStatuses(
     hasMore,
     nextCursor,
   };
+}
+
+/** O(1) due probe used by the hourly recovery sweep (single-row index peek). */
+export async function hasDueNotifications(
+  ctx: ReadDbCtx,
+  now: number,
+): Promise<boolean> {
+  assertEpochMs(now, "now");
+  const rows = await ctx.db
+    .query("notifications")
+    .withIndex("by_status_next", (q) =>
+      q.eq("status", "pending").lte("nextAttemptAt", now),
+    )
+    .take(1);
+  return rows.length > 0;
 }

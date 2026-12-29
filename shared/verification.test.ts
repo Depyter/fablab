@@ -1,21 +1,21 @@
 // Property-based verification of the Phase 0 kernel invariants.
 // These are sampled checks (fast-check shrinks failures to minimal cases);
-// the exhaustive finite-space checks live in kernel.test.ts, and machine
-// proofs of the arithmetic specs live in verification/z3-proofs.mjs.
-// The tax/rounding properties below link the TS implementations to Z3
-// theorems T1 and T5; the boundary tests assert unsafe overflow paths throw
-// instead of returning non-safe integers.
+// the exhaustive finite-space checks live in kernel.test.ts.
+// The tax/rounding properties below verify exact round-half-up basis-point
+// arithmetic; the boundary tests assert unsafe overflow paths throw instead
+// of returning non-safe integers.
 import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   allocateCents,
+  applyBasisPoints,
   assertCents,
   type Coupon,
   computeRefund,
-  expandRecurrence,
   isCents,
   overlaps,
   quotePriceBook,
+  taxExclusiveCents,
 } from "./index";
 import {
   derivePricing,
@@ -23,7 +23,6 @@ import {
   labDayKey,
   parseLabDayKey,
 } from "./presets/fablab/index";
-import { applyBasisPoints, taxExclusiveCents } from "./verified/basisPoints";
 
 const RUNS = { numRuns: 250, seed: 20260502 };
 const BOUNDARY_RUNS = { numRuns: 150, seed: 20261224 };
@@ -31,6 +30,13 @@ const MAX = Number.MAX_SAFE_INTEGER;
 
 const isSafeNonNegInt = (value: number): boolean =>
   Number.isSafeInteger(value) && value >= 0;
+
+/** Exact non-negative round-half-up rational oracle using BigInt. */
+function roundHalfUpRational(numerator: bigint, denominator: bigint): number {
+  const quotient = numerator / denominator;
+  const remainder = numerator % denominator;
+  return Number(quotient + (remainder * 2n >= denominator ? 1n : 0n));
+}
 
 const flatBook = (amountCents: number) => ({
   id: "t",
@@ -68,8 +74,8 @@ function quoteNumbersAreSafe(q: ReturnType<typeof quotePriceBook>): boolean {
 }
 
 describe("kernel properties (fast-check)", () => {
-  it("lab day bounds always contain the instant and round-trip the key", () => {
-    fc.assert(
+  it("lab day bounds always contain the instant and round-trip the key", async () => {
+    await fc.assert(
       fc.property(fc.integer({ min: 0, max: 2 ** 41 }), (ts) => {
         const { start, endExclusive } = labDayBounds(ts);
         return (
@@ -83,8 +89,8 @@ describe("kernel properties (fast-check)", () => {
     );
   });
 
-  it("pricing: total = setup + time + materials, all safe non-negative integers", () => {
-    fc.assert(
+  it("pricing: total = setup + time + materials, all safe non-negative integers", async () => {
+    await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000 }),
         fc.integer({ min: 0, max: 1_000_000 }),
@@ -118,8 +124,8 @@ describe("kernel properties (fast-check)", () => {
     );
   });
 
-  it("quote engine: discount/deposit never exceed their bases; balances reconcile", () => {
-    fc.assert(
+  it("quote engine: discount/deposit never exceed their bases; balances reconcile", async () => {
+    await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000 }),
         fc.integer({ min: 0, max: 10_000 }),
@@ -148,8 +154,8 @@ describe("kernel properties (fast-check)", () => {
     );
   });
 
-  it("overlap is symmetric and matches the half-open definition", () => {
-    fc.assert(
+  it("overlap is symmetric and matches the half-open definition", async () => {
+    await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 100_000 }),
         fc.integer({ min: 1, max: 100_000 }),
@@ -176,37 +182,6 @@ describe("kernel properties (fast-check)", () => {
       overlaps({ startTime: 10, endTime: 21 }, { startTime: 20, endTime: 30 }),
     ).toBe(true);
   });
-
-  it("daily recurrence: count respected and occurrences spaced exactly by interval days", () => {
-    fc.assert(
-      fc.property(
-        fc.integer({ min: 1, max: 5 }),
-        fc.integer({ min: 1, max: 12 }),
-        (interval, count) => {
-          const first = parseLabDayKey("2026-05-02") + 9 * 3600_000;
-          const occ = expandRecurrence({
-            rule: { freq: "daily", interval, count },
-            firstStartTime: first,
-            firstEndTime: first + 3600_000,
-          });
-          if (occ.length !== count) return false;
-          return occ.every((o, i) => {
-            if (i === 0) return true;
-            const prev = occ[i - 1];
-            return (
-              prev !== undefined &&
-              o.startTime - prev.startTime === interval * 86_400_000
-            );
-          });
-        },
-      ),
-      { numRuns: 120, seed: 99 },
-    );
-  });
-
-  it("sanity: expect used so lint understands this file is a test suite", () => {
-    expect(RUNS.numRuns).toBeGreaterThan(0);
-  });
 });
 
 describe("money rounding primitives (Z3 T1/T5 linkage)", () => {
@@ -225,8 +200,8 @@ describe("money rounding primitives (Z3 T1/T5 linkage)", () => {
     expect(taxExclusiveCents(100, 100_000)).toBe(1_000);
   });
 
-  it("property: applyBasisPoints satisfies the Z3 T1 rounding characterization", () => {
-    fc.assert(
+  it("property: applyBasisPoints satisfies the Z3 T1 rounding characterization", async () => {
+    await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000_000 }),
         fc.integer({ min: 0, max: 10_000 }),
@@ -246,8 +221,8 @@ describe("money rounding primitives (Z3 T1/T5 linkage)", () => {
     );
   });
 
-  it("property: taxExclusiveCents is non-negative and matches the rounding characterization", () => {
-    fc.assert(
+  it("property: taxExclusiveCents is non-negative and matches the rounding characterization", async () => {
+    await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000_000 }),
         fc.integer({ min: 0, max: 100_000 }),
@@ -267,8 +242,8 @@ describe("money rounding primitives (Z3 T1/T5 linkage)", () => {
     );
   });
 
-  it("property: inclusive tax stays in [0, net]; exclusive adds tax on top (T5)", () => {
-    fc.assert(
+  it("property: inclusive tax stays in [0, net]; exclusive adds tax on top (T5)", async () => {
+    await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000 }),
         fc.integer({ min: 0, max: 100_000 }),
@@ -277,15 +252,16 @@ describe("money rounding primitives (Z3 T1/T5 linkage)", () => {
             selections: [{ itemId: "x" }],
             tax: { rateBp: taxBp, inclusive: true },
           });
-          const expectedInclusiveTax = Math.round(
-            (inclusive.netCents * taxBp) / (10_000 + taxBp),
-          );
+          const product = inclusive.netCents * taxBp;
+          const denominator = 10_000 + taxBp;
+          const scaled = inclusive.taxCents * denominator;
           return (
             quoteNumbersAreSafe(inclusive) &&
             inclusive.taxBp === taxBp &&
             inclusive.taxCents >= 0 &&
             inclusive.taxCents <= inclusive.netCents &&
-            inclusive.taxCents === expectedInclusiveTax &&
+            2 * product >= 2 * scaled - denominator &&
+            2 * product < 2 * scaled + denominator &&
             inclusive.totalCents === inclusive.netCents
           );
         },
@@ -293,7 +269,7 @@ describe("money rounding primitives (Z3 T1/T5 linkage)", () => {
       RUNS,
     );
 
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000 }),
         fc.integer({ min: 0, max: 100_000 }),
@@ -302,12 +278,14 @@ describe("money rounding primitives (Z3 T1/T5 linkage)", () => {
             selections: [{ itemId: "x" }],
             tax: { rateBp: taxBp },
           });
-          const expectedTax = Math.round((exclusive.netCents * taxBp) / 10_000);
+          const product = exclusive.netCents * taxBp;
+          const scaled = exclusive.taxCents * 10_000;
           return (
             quoteNumbersAreSafe(exclusive) &&
             exclusive.taxBp === taxBp &&
             exclusive.taxCents >= 0 &&
-            exclusive.taxCents === expectedTax &&
+            2 * product >= 2 * scaled - 10_000 &&
+            2 * product < 2 * scaled + 10_000 &&
             exclusive.totalCents === exclusive.netCents + exclusive.taxCents
           );
         },
@@ -424,8 +402,8 @@ describe("money rounding primitives (Z3 T1/T5 linkage)", () => {
 });
 
 describe("pricing engine properties and boundaries", () => {
-  it("property: flat quantity line totals sum to subtotal", () => {
-    fc.assert(
+  it("property: flat quantity line totals sum to subtotal", async () => {
+    await fc.assert(
       fc.property(
         fc.array(
           fc.tuple(
@@ -479,8 +457,8 @@ describe("pricing engine properties and boundaries", () => {
     );
   });
 
-  it("property: flat/time quote lines decompose and sum into subtotal", () => {
-    fc.assert(
+  it("property: flat/time quote lines decompose and sum into subtotal", async () => {
+    await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000 }),
         fc.integer({ min: 1, max: 20 }),
@@ -534,7 +512,11 @@ describe("pricing engine properties and boundaries", () => {
           if (!quoteNumbersAreSafe(q)) return false;
           const expectedMaterial = materials.reduce(
             (sum, m) =>
-              sum + Math.round((m.unitPriceCents * m.quantityMilli) / 1_000),
+              sum +
+              roundHalfUpRational(
+                BigInt(m.unitPriceCents) * BigInt(m.quantityMilli),
+                1_000n,
+              ),
             0,
           );
           const flatLine = q.lines[0];
@@ -560,8 +542,8 @@ describe("pricing engine properties and boundaries", () => {
     );
   });
 
-  it("property: material costs sum per selection and remain safe", () => {
-    fc.assert(
+  it("property: material costs sum per selection and remain safe", async () => {
+    await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000 }),
         fc.array(
@@ -583,7 +565,11 @@ describe("pricing engine properties and boundaries", () => {
           });
           const expected = materials.reduce(
             (sum, m) =>
-              sum + Math.round((m.unitPriceCents * m.quantityMilli) / 1_000),
+              sum +
+              roundHalfUpRational(
+                BigInt(m.unitPriceCents) * BigInt(m.quantityMilli),
+                1_000n,
+              ),
             0,
           );
           const line = q.lines[0];
@@ -600,7 +586,7 @@ describe("pricing engine properties and boundaries", () => {
     );
   });
 
-  it("property: coupons never exceed subtotal; stacked sum is capped sum of singles", () => {
+  it("property: coupons never exceed subtotal; stacked sum is capped sum of singles", async () => {
     const couponSpec = fc.record({
       kind: fc.constantFrom("percent" as const, "fixed" as const),
       percentBp: fc.integer({ min: 0, max: 10_000 }),
@@ -610,7 +596,7 @@ describe("pricing engine properties and boundaries", () => {
         nil: undefined,
       }),
     });
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000 }),
         fc.array(couponSpec, { minLength: 1, maxLength: 4 }),
@@ -815,12 +801,14 @@ describe("pricing engine properties and boundaries", () => {
         tax: { rateBp: 1 },
       }),
     ).toThrow();
-    expect(() =>
+    // Exact BigInt basis-point math no longer overflows on intermediate
+    // MAX * bp products when the rounded result fits in a safe integer.
+    expect(
       quotePriceBook(flatBook(MAX), {
         selections: [{ itemId: "x" }],
         discountBp: 10_000,
-      }),
-    ).toThrow();
+      }).discountCents,
+    ).toBe(MAX);
     expect(() =>
       quotePriceBook(
         {
@@ -870,21 +858,22 @@ describe("pricing engine properties and boundaries", () => {
       }),
     ).toThrow();
 
-    // refunds/allocation: unsafe inputs or products reject rather than round.
-    expect(() =>
+    // refunds/allocation: BigInt basis-point math handles MAX * 10_000 cleanly;
+    // unsafe inputs still reject.
+    expect(
       computeRefund({
         paidCents: MAX,
         eventStartTime: 0,
         now: 0,
         tiers: [{ minMinutesBefore: 0, refundBp: 10_000 }],
       }),
-    ).toThrow();
+    ).toMatchObject({ refundCents: MAX, forfeitCents: 0 });
     expect(() => allocateCents(MAX + 1, [1])).toThrow();
     expect(() => allocateCents(10, [MAX + 1])).toThrow();
   });
 
-  it("property: quote outputs are safe non-negative integers or throw on huge inputs", () => {
-    fc.assert(
+  it("property: quote outputs are safe non-negative integers or throw on huge inputs", async () => {
+    await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: MAX }),
         fc.integer({ min: 1, max: 16 }),
@@ -909,8 +898,16 @@ describe("pricing engine properties and boundaries", () => {
               ],
             });
             return quoteNumbersAreSafe(q);
-          } catch {
-            return true;
+          } catch (error) {
+            // Only the documented safe-integer overflow guards may throw;
+            // any other error is a defect and must surface.
+            if (
+              error instanceof Error &&
+              /exceeds safe integer range/.test(error.message)
+            ) {
+              return true;
+            }
+            throw error;
           }
         },
       ),
@@ -918,13 +915,13 @@ describe("pricing engine properties and boundaries", () => {
     );
   });
 
-  it("property: refunds stay within [0, paid] and decompose paid = refund + forfeit", () => {
+  it("property: refunds stay within [0, paid] and decompose paid = refund + forfeit", async () => {
     const tiers = [
       { minMinutesBefore: 0, refundBp: 2_500 },
       { minMinutesBefore: 60, refundBp: 5_000 },
       { minMinutesBefore: 1_440, refundBp: 10_000 },
     ];
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000_000 }),
         fc.integer({ min: -100_000, max: 1_000_000 }),
@@ -1014,8 +1011,8 @@ describe("pricing engine properties and boundaries", () => {
     }
   });
 
-  it("property: allocateCents is exact, deterministic and maps zero weights to zero", () => {
-    fc.assert(
+  it("property: allocateCents is exact, deterministic and maps zero weights to zero", async () => {
+    await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000_000 }),
         fc.array(fc.integer({ min: 0, max: 1_000_000 }), {

@@ -40,6 +40,7 @@ function isEligibleFileRef(
 export async function resolveProofFiles(
   ctx: FileResolveCtx,
   storageIds: Array<Id<"_storage">>,
+  expectedOrganizationId?: Id<"organizations">,
 ): Promise<{
   proofFileIds: Array<Id<"fileRecords">>;
   proofFiles: Array<PaymentProofFileDto>;
@@ -47,7 +48,11 @@ export async function resolveProofFiles(
   const proofFiles: Array<PaymentProofFileDto> = [];
   const seen = new Set<string>();
   for (const storageId of storageIds) {
-    const ref = await resolveFileRefForStorageId(ctx, storageId);
+    const ref = await resolveFileRefForStorageId(
+      ctx,
+      storageId,
+      expectedOrganizationId !== undefined ? { expectedOrganizationId } : {},
+    );
     if (!isEligibleFileRef(ref)) continue;
     if (seen.has(ref.fileId)) continue;
     seen.add(ref.fileId);
@@ -95,7 +100,11 @@ export async function buildPaymentDto(
   ctx: FileResolveCtx,
   payment: Doc<"payments">,
 ): Promise<PaymentDto> {
-  const resolved = await resolveProofFiles(ctx, payment.proofFileIds);
+  const resolved = await resolveProofFiles(
+    ctx,
+    payment.proofFileIds,
+    payment.organizationId,
+  );
   const recorder = await getProfileById(ctx, payment.recordedBy);
   return {
     _id: payment._id,

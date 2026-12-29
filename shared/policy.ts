@@ -165,7 +165,8 @@ export function evaluatePolicy(
   input: PolicyInput,
   action: PolicyAction,
 ): PolicyDecision {
-  if (typeof input !== "object" || input === null) {
+  const rawInput: unknown = input;
+  if (typeof rawInput !== "object" || rawInput === null) {
     throw new Error("Policy input must be an object");
   }
   if (!isOneOf(input.actorStatus, ACTOR_STATUSES)) {

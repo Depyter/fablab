@@ -19,7 +19,7 @@ import {
   requeueDeadLetterEventService,
 } from "../outbox/service";
 
-export { emitDomainEvent } from "./events";
+export { emitDomainEvent } from "../outbox/service";
 
 export const listDueDomainEventIds = internalQuery({
   args: { limit: v.number(), now: v.number() },

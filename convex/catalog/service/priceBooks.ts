@@ -6,7 +6,6 @@
 import { ConvexError } from "convex/values";
 import { isCents, type TimeUnit } from "../../../shared/money";
 import {
-  type Coupon,
   type PriceBook as KernelPriceBook,
   type PriceItem as KernelPriceItem,
   quotePriceBook,
@@ -15,6 +14,7 @@ import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { hasEventTypesReferencingPriceBook } from "../../events/service";
 import { writeAudit } from "../../lib/audit";
+import { resolveScanLimit } from "../../lib/invariants";
 
 const MAX_PRICE_ITEMS_PER_BOOK = 500;
 const MAX_PRICE_BOOKS_LIST = 500;
@@ -88,21 +88,13 @@ export async function listPriceBookRowsPage(
   priceBookId: Id<"priceBooks">,
   limit: number = MAX_PRICE_ITEMS_PER_BOOK,
 ): Promise<{ rows: Array<Doc<"priceItems">>; truncated: boolean }> {
-  if (
-    !Number.isSafeInteger(limit) ||
-    limit < 1 ||
-    limit > MAX_PRICE_ITEMS_PER_BOOK
-  ) {
-    throw new ConvexError(
-      `limit must be an integer in [1, ${MAX_PRICE_ITEMS_PER_BOOK}]`,
-    );
-  }
+  const resolvedLimit = resolveScanLimit(limit, MAX_PRICE_ITEMS_PER_BOOK);
   const raw = await ctx.db
     .query("priceItems")
     .withIndex("by_book", (q) => q.eq("priceBookId", priceBookId))
-    .take(limit + 1);
-  const truncated = raw.length > limit;
-  return { rows: truncated ? raw.slice(0, limit) : raw, truncated };
+    .take(resolvedLimit + 1);
+  const truncated = raw.length > resolvedLimit;
+  return { rows: truncated ? raw.slice(0, resolvedLimit) : raw, truncated };
 }
 
 export interface PriceItemInput {
@@ -713,7 +705,7 @@ function assertStoredCents(value: number | undefined, label: string): number {
 
 function assertStoredKind(value: string, label: string): "flat" | "time" {
   if (value !== "flat" && value !== "time") {
-    throw new ConvexError(`${label} has unknown kind: ${String(value)}`);
+    throw new ConvexError(`${label} has unknown kind: ${value}`);
   }
   return value;
 }
@@ -959,7 +951,7 @@ export async function quote(
       args.taxRateBp !== undefined
         ? { rateBp: args.taxRateBp, inclusive: args.taxInclusive }
         : undefined,
-    coupons: args.coupons as Coupon[] | undefined,
+    coupons: args.coupons,
     couponsStack: args.couponsStack,
   });
 }

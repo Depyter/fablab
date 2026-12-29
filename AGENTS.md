@@ -22,16 +22,16 @@ work.
 ## Project rules (read before writing code)
 
 Full canonical rulebook: `docs/rules.md` — generic-first architecture,
-kernel purity, Convex-specific rules, testing requirements, formal
-verification requirements (Z3 / LemmaScript / Quint per phase), review
-checklist, and commit conventions. Progress + open questions for the user
+kernel purity, Convex-specific rules, bounded-context rules, testing
+requirements, review checklist, and commit conventions. Test architecture
+and harness conventions live in `docs/testing.md`. Open product questions
 live in `docs/rebuild-progress.md`. The current backend guide is
-`convex/README.md`; current architecture is `docs/system-diagram.md`. The
-pre-rebuild backend map is archived at `docs/archive/legacy-backend.md`.
+`convex/README.md`; current architecture is `docs/system-diagram.md`;
+bounded-context ownership lives in `docs/contexts.md`.
 For frontend UI work, read `docs/shadcn.md` (and use the `shadcn` skill):
 `src/components/ui/` is stock shadcn/ui (radix-maia, 24 components, gray
 Tailwind v4 theme, unified `radix-ui` + `cn` packages); regenerate with
 the CLI instead of hand-restyling primitives.
-Review posture is pessimistic and harsh (docs/rules.md §6.5): assume the
+Review posture is pessimistic and harsh (docs/rules.md §5.5): assume the
 work is flawed until proven otherwise, lead with defects and evidence,
 never praise without criteria.

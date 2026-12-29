@@ -1560,4 +1560,350 @@ describe("Phase 7.2 payments review regression fixes", () => {
     ).toHaveLength(1);
     await flushScheduledFunctions(ctx.t);
   });
+
+  test("refund after paid service_job repairs booking status to completed", async () => {
+    const ctx = await setupUsers();
+    const { organizationId } = await setupOrg(ctx, "Refund After Paid Lab");
+    const { eventTypeId } = await setupFlatEvent(
+      ctx,
+      organizationId,
+      "Ticket",
+      "ticket-refund-repair",
+    );
+    const start = nextMonday9am();
+    const created = await ctx.tHarley.mutation(
+      api.bookings.bookings.createBooking,
+      {
+        organizationId,
+        kind: "service_job",
+        eventTypeId,
+        title: "Refund job",
+        description: "x",
+        lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR }],
+      },
+    );
+    await ctx.tMaker.mutation(api.bookings.bookings.assignStaff, {
+      organizationId,
+      bookingId: created.bookingId,
+      staffProfileId: ctx.makerId,
+    });
+    await ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
+      organizationId,
+      bookingId: created.bookingId,
+      to: "approved",
+    });
+    await ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
+      organizationId,
+      bookingId: created.bookingId,
+      to: "completed",
+    });
+    const paid = await ctx.tMaker.mutation(
+      api.bookings.payments.recordPayment,
+      {
+        organizationId,
+        bookingId: created.bookingId,
+        amountCents: created.totalCents,
+        mode: "cash",
+        reference: "refund-repair-full-1",
+      },
+    );
+    expect(paid.bookingStatus).toBe("paid");
+    await ctx.tMaker.mutation(api.bookings.payments.refundPayment, {
+      organizationId,
+      paymentId: paid.paymentId,
+      amountCents: 1000,
+      reference: "refund-repair-1",
+    });
+    const afterRefund = await ctx.tMaker.query(
+      api.bookings.bookings.getBooking,
+      {
+        organizationId,
+        bookingId: created.bookingId,
+      },
+    );
+    expect(afterRefund.totalPaidCents).toBeLessThan(afterRefund.totalCents);
+    expect(afterRefund.status).toBe("completed");
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("listPayments deduplicates duplicate proof storageIds without leaking storageId and falls back to Unknown for deleted recorders", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await createOrg(ctx, "Proof Dedupe Lab");
+    await inviteMember(
+      ctx,
+      organizationId,
+      "delivered+harley@resend.dev",
+      "member",
+      ctx.tHarley,
+    );
+    const start = nextMonday9am();
+    const { eventTypeId } = await setupFlatEvent(
+      ctx,
+      organizationId,
+      "Proof Dedupe Event",
+      "proof-dedupe-event",
+    );
+    const created = await ctx.tHarley.mutation(
+      api.bookings.bookings.createBooking,
+      {
+        organizationId,
+        kind: "service_job",
+        eventTypeId,
+        title: "Proof Dedupe Job",
+        description: "x",
+        lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR }],
+      },
+    );
+    const proof = await insertCleanFile(
+      ctx.t,
+      ctx.harleyId,
+      "dto-proof.png",
+      organizationId,
+    );
+    const valid = await ctx.tMaker.mutation(
+      api.bookings.payments.recordPayment,
+      {
+        organizationId,
+        bookingId: created.bookingId,
+        amountCents: 1000,
+        mode: "cash",
+        reference: "DTO-PROOF-DEDUPE",
+        proofNote: "proof note",
+        proofFileIds: [proof.fileId],
+      },
+    );
+    const paymentDoc = await ctx.t.run((c) =>
+      c.db.get("payments", valid.paymentId),
+    );
+    if (!paymentDoc) throw new Error("payment doc missing");
+    await ctx.t.run((c) =>
+      c.db.patch("payments", valid.paymentId, {
+        proofFileIds: [
+          paymentDoc.proofFileIds[0] as Id<"_storage">,
+          paymentDoc.proofFileIds[0] as Id<"_storage">,
+        ],
+      }),
+    );
+
+    const deletedRecorder = await createExtraUser(
+      ctx,
+      "deleted-recorder-dto",
+      "Deleted Recorder",
+      "deleted-recorder-dto@example.test",
+    );
+    const unknownRecorderPayment = await ctx.t.run((c) =>
+      c.db.insert("payments", {
+        organizationId,
+        bookingId: created.bookingId,
+        kind: "payment",
+        amountCents: 500,
+        mode: "cash",
+        reference: "DTO-UNKNOWN-RECORDER",
+        status: "recorded",
+        recordedBy: deletedRecorder.id,
+        proofFileIds: [],
+      }),
+    );
+    await ctx.t.run((c) => c.db.delete("userProfile", deletedRecorder.id));
+
+    const list = await ctx.tHarley.query(api.bookings.payments.listPayments, {
+      organizationId,
+      bookingId: created.bookingId,
+    });
+    expect(list).toHaveLength(2);
+    const validDto = list.find((p) => p._id === valid.paymentId);
+    expect(validDto?.proofFiles).toHaveLength(1);
+    expect(validDto?.proofFileIds).toEqual([proof.fileId]);
+    expect(validDto?.proofFiles[0]).not.toHaveProperty("storageId");
+    const unknownDto = list.find((p) => p._id === unknownRecorderPayment);
+    expect(unknownDto?.recordedByName).toBe("Unknown");
+    expect(unknownDto?.proofFiles).toEqual([]);
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("refund after paid resource_booking reverts to approved without stockConsumed and frees resource capacity on cancel", async () => {
+    const ctx = await setupUsers();
+    const { organizationId, dana } = await setupOrg(ctx, "Resource Refund Lab");
+    const { eventTypeId } = await setupFlatEvent(
+      ctx,
+      organizationId,
+      "Printer Slot",
+      "printer-slot-refund",
+    );
+    const { resourceId } = await ctx.tMaker.mutation(
+      api.catalog.resources.createResource,
+      {
+        organizationId,
+        name: "Single Printer",
+        category: "printer",
+        type: "machine",
+        description: "One unit",
+        quantityTotal: 1,
+      },
+    );
+    const start = nextMonday9am();
+    const end = start + HOUR;
+
+    const b1 = await ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+      organizationId,
+      kind: "resource_booking",
+      eventTypeId,
+      title: "Resource Booking 1",
+      description: "Print slot",
+      lines: [
+        {
+          itemId: "ticket",
+          startsAt: start,
+          endsAt: end,
+          resourceId,
+        },
+      ],
+    });
+    await dana.t.mutation(api.bookings.bookings.transitionBookingStatus, {
+      organizationId,
+      bookingId: b1.bookingId,
+      to: "approved",
+    });
+
+    // Window is occupied while B1 is active.
+    await expect(
+      ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+        organizationId,
+        kind: "resource_booking",
+        eventTypeId,
+        title: "Resource Booking 2 Blocked",
+        description: "Overlap",
+        lines: [
+          {
+            itemId: "ticket",
+            startsAt: start,
+            endsAt: end,
+            resourceId,
+          },
+        ],
+      }),
+    ).rejects.toThrow(/over capacity/);
+
+    // Pay B1 in full -> approved -> paid.
+    const paid = await dana.t.mutation(api.bookings.payments.recordPayment, {
+      organizationId,
+      bookingId: b1.bookingId,
+      amountCents: b1.totalCents,
+      mode: "cash",
+      reference: "RES-FULL-1",
+    });
+    expect(paid.bookingStatus).toBe("paid");
+
+    // Partial refund reverts resource_booking cleanly to approved (not completed, stockConsumed not set).
+    await dana.t.mutation(api.bookings.payments.refundPayment, {
+      organizationId,
+      paymentId: paid.paymentId,
+      amountCents: 2000,
+      reference: "RES-REFUND-1",
+    });
+    const afterRefundDoc = await ctx.t.run((c) =>
+      c.db.get("bookings", b1.bookingId),
+    );
+    expect(afterRefundDoc?.status).toBe("approved");
+    expect(afterRefundDoc?.stockConsumed).not.toBe(true);
+    expect(afterRefundDoc?.totalPaidCents).toBe(b1.totalCents - 2000);
+
+    // Staff can cancel the refunded resource_booking and free capacity for B2.
+    await dana.t.mutation(api.bookings.bookings.transitionBookingStatus, {
+      organizationId,
+      bookingId: b1.bookingId,
+      to: "cancelled",
+    });
+    const b2 = await ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+      organizationId,
+      kind: "resource_booking",
+      eventTypeId,
+      title: "Resource Booking 2 Freed",
+      description: "Freed slot",
+      lines: [
+        {
+          itemId: "ticket",
+          startsAt: start,
+          endsAt: end,
+          resourceId,
+        },
+      ],
+    });
+    expect(b2.bookingId).toBeTypeOf("string");
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("staff recordPayment and amendPaymentMetadata cannot squat an open paymentIntent reserved externalRef", async () => {
+    const ctx = await setupUsers();
+    const { organizationId, dana } = await setupOrg(
+      ctx,
+      "Intent Ref Guard Lab",
+    );
+    const { eventTypeId } = await setupFlatEvent(
+      ctx,
+      organizationId,
+      "Intent Guard Event",
+      "intent-guard-event",
+    );
+    const start = nextMonday9am();
+    const created = await ctx.tHarley.mutation(
+      api.bookings.bookings.createBooking,
+      {
+        organizationId,
+        kind: "event",
+        eventTypeId,
+        title: "Intent Guard Booking",
+        description: "x",
+        lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR }],
+      },
+    );
+    const intent = await ctx.tHarley.mutation(
+      api.bookings.paymentIntents.createPaymentIntent,
+      {
+        organizationId,
+        bookingId: created.bookingId,
+        amountCents: 4000,
+        provider: "stub",
+      },
+    );
+
+    // Staff recorded payment cannot hijack the open intent's externalRef.
+    await expect(
+      dana.t.mutation(api.bookings.payments.recordPayment, {
+        organizationId,
+        bookingId: created.bookingId,
+        amountCents: 1000,
+        mode: "cash",
+        reference: intent.externalRef,
+      }),
+    ).rejects.toThrow(/reserved payment intent/);
+
+    // Record a legitimate partial payment, then try amending its reference to the intent's externalRef.
+    const legit = await dana.t.mutation(api.bookings.payments.recordPayment, {
+      organizationId,
+      bookingId: created.bookingId,
+      amountCents: 1000,
+      mode: "cash",
+      reference: "LEGIT-PARTIAL-1",
+    });
+    await expect(
+      dana.t.mutation(api.bookings.payments.amendPaymentMetadata, {
+        organizationId,
+        paymentId: legit.paymentId,
+        reference: intent.externalRef,
+      }),
+    ).rejects.toThrow(/reserved payment intent/);
+
+    // The intent itself can still settle cleanly using its reserved reference.
+    const settled = await ctx.t.mutation(
+      internal.bookings.paymentIntents.settlePaymentIntent,
+      {
+        intentId: intent.intentId,
+        actorProfileId: dana.id,
+      },
+    );
+    expect(settled.status).toBe("succeeded");
+    expect(settled.totalPaidCents).toBe(5000);
+    await flushScheduledFunctions(ctx.t);
+  });
 });

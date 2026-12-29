@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
@@ -1237,5 +1237,700 @@ describe("outbox ordered log + lanes", () => {
     // Process the booking cascade events emitted by the legacy state step.
     await ctx.t.action(internal.bookings.outbox.processDomainEvents, {});
     await flushScheduledFunctions(ctx.t);
+  });
+
+  test("missing organization and archived organization skip events with distinct reasons and audit rows", async () => {
+    const ctx = await setupUsers();
+    const now = Date.now() + 1000;
+    const { missingOrgId, archivedOrgId, missingEventId, archivedEventId } =
+      await ctx.t.run(async (c) => {
+        const missingOrgId = await c.db.insert("organizations", {
+          name: "Deleted Outbox Org",
+          slug: "deleted-outbox-org",
+          timeZone: "Asia/Manila",
+          currency: "PHP",
+          status: "active",
+        });
+        const archivedOrgId = await c.db.insert("organizations", {
+          name: "Archived Outbox Org",
+          slug: "archived-outbox-org",
+          timeZone: "Asia/Manila",
+          currency: "PHP",
+          status: "archived",
+        });
+        const insertEvent = async (organizationId: Id<"organizations">) =>
+          await c.db.insert("domainEvents", {
+            organizationId,
+            aggregateType: "booking",
+            aggregateId: "org-check",
+            eventType: "booking.updated",
+            payload: "{}",
+            consumedAt: 0,
+            attempts: 0,
+            nextAttemptAt: 0,
+            sequence: 1,
+            lane: "effect",
+          });
+        const missingEventId = await insertEvent(missingOrgId);
+        const archivedEventId = await insertEvent(archivedOrgId);
+        await c.db.delete("organizations", missingOrgId);
+        return {
+          missingOrgId,
+          archivedOrgId,
+          missingEventId,
+          archivedEventId,
+        };
+      });
+
+    await expect(
+      ctx.t.mutation(internal.bookings.outbox.applyDomainEventInternal, {
+        eventId: missingEventId,
+        now,
+      }),
+    ).resolves.toEqual({ status: "skipped" });
+    await expect(
+      ctx.t.mutation(internal.bookings.outbox.applyDomainEventInternal, {
+        eventId: archivedEventId,
+        now,
+      }),
+    ).resolves.toEqual({ status: "skipped" });
+
+    const rows = await ctx.t.run((c) =>
+      Promise.all([
+        c.db.get("domainEvents", missingEventId),
+        c.db.get("domainEvents", archivedEventId),
+      ]),
+    );
+    expect(rows[0]).toMatchObject({
+      consumedAt: now,
+      lastError: "organization not found (skipped)",
+    });
+    expect(rows[1]).toMatchObject({
+      consumedAt: now,
+      lastError: "organization archived (skipped)",
+    });
+    const audits = await ctx.t.run((c) => c.db.query("auditEvents").collect());
+    const missingAudit = audits.find(
+      (row) =>
+        row.action === "domainEvent.skipped" && row.targetId === missingEventId,
+    );
+    expect(missingAudit).toMatchObject({ organizationId: missingOrgId });
+    expect(missingAudit?.details).toBe(
+      "booking.updated: organization not found (skipped)",
+    );
+    const archivedAudit = audits.find(
+      (row) =>
+        row.action === "domainEvent.skipped" &&
+        row.targetId === archivedEventId,
+    );
+    expect(archivedAudit).toMatchObject({ organizationId: archivedOrgId });
+    expect(archivedAudit?.details).toBe(
+      "booking.updated: organization archived (skipped)",
+    );
+  });
+
+  test("P0: dead-lettered state aggregate parks blocked effect rows so other orgs are not starved, and requeue unparks them", async () => {
+    const ctx = await setupUsers();
+    const shopA = await createLaneShop(ctx, "Outbox Starvation Org A");
+    const createdOrgB = await ctx.tMaker.mutation(
+      api.identity.organizations.createOrganization,
+      { name: "Outbox Starvation Org B" },
+    );
+    const orgBId = createdOrgB.organizationId as Id<"organizations">;
+    const start = nextMonday9am();
+    const occA = await createOccurrence(ctx, shopA, start);
+    const now = Date.now() + 1_000;
+
+    const { deadStateId, blockedEffectIds, orgBEffectIds } = await ctx.t.run(
+      async (c) => {
+        await c.db.patch("occurrences", occA, { status: "cancelled" });
+        const deadStateId = await c.db.insert("domainEvents", {
+          organizationId: shopA.organizationId,
+          aggregateType: "occurrence",
+          aggregateId: occA,
+          eventType: "occurrence.cancelled",
+          payload: JSON.stringify({
+            occurrenceId: occA,
+            eventTypeId: shopA.eventTypeId,
+            actorProfileId: "not-an-id",
+            notifyProfileIds: [],
+          }),
+          consumedAt: now,
+          attempts: 5,
+          nextAttemptAt: now,
+          lastError: "dead-lettered test state",
+          deadLetteredAt: now,
+          sequence: 1,
+          lane: "state",
+        });
+
+        const blockedEffectIds: Array<Id<"domainEvents">> = [];
+        for (let index = 0; index < 55; index++) {
+          blockedEffectIds.push(
+            await c.db.insert("domainEvents", {
+              organizationId: shopA.organizationId,
+              aggregateType: "occurrence",
+              aggregateId: occA,
+              eventType: "occurrence.cancelled",
+              payload: JSON.stringify({
+                occurrenceId: occA,
+                eventTypeId: shopA.eventTypeId,
+                actorProfileId: ctx.makerId,
+                notifyProfileIds: [],
+              }),
+              consumedAt: 0,
+              attempts: 0,
+              nextAttemptAt: 0,
+              sequence: index + 1,
+              lane: "effect",
+            }),
+          );
+        }
+
+        const orgBBookingId = await c.db.insert("bookings", {
+          organizationId: orgBId,
+          kind: "event",
+          participantProfileId: ctx.harleyId,
+          title: "Org B healthy booking",
+          description: "x",
+          notes: "",
+          status: "pending",
+          totalCents: 0,
+          totalPaidCents: 0,
+          stockAllocated: false,
+          moderationStatus: "clean",
+        });
+        const orgBEffectIds: Array<Id<"domainEvents">> = [];
+        for (let index = 0; index < 3; index++) {
+          orgBEffectIds.push(
+            await c.db.insert("domainEvents", {
+              organizationId: orgBId,
+              aggregateType: "booking",
+              aggregateId: orgBBookingId,
+              eventType: "booking.updated",
+              payload: JSON.stringify({ bookingId: orgBBookingId }),
+              consumedAt: 0,
+              attempts: 0,
+              nextAttemptAt: 0,
+              sequence: index + 1,
+              lane: "effect",
+            }),
+          );
+        }
+        return { deadStateId, blockedEffectIds, orgBBookingId, orgBEffectIds };
+      },
+    );
+
+    // Run 1 with default limit (50): parks the first 50 blocked Org A effect rows
+    // instead of leaving them at nextAttemptAt === 0.
+    const run1 = await ctx.t.action(
+      internal.bookings.outbox.processDomainEvents,
+      { now },
+    );
+    expect(run1).toMatchObject({
+      processed: 0,
+      failed: 0,
+      deadLettered: 0,
+    });
+
+    // Run 2 with default limit (50): parks the remaining 5 Org A rows AND
+    // processes all 3 fresh Org B effect rows without starvation.
+    const run2 = await ctx.t.action(
+      internal.bookings.outbox.processDomainEvents,
+      { now },
+    );
+    expect(run2).toMatchObject({
+      processed: 3,
+      failed: 0,
+      deadLettered: 0,
+      pending: 0,
+    });
+
+    const orgBRows = await ctx.t.run((c) =>
+      Promise.all(orgBEffectIds.map((id) => c.db.get("domainEvents", id))),
+    );
+    expect(orgBRows.every((row) => (row?.consumedAt ?? 0) > 0)).toBe(true);
+    expect(orgBRows.every((row) => row?.attempts === 1)).toBe(true);
+    const orgBMessages = await ctx.t.run((c) =>
+      c.db
+        .query("commsMessages")
+        .filter((q) => q.eq(q.field("organizationId"), orgBId))
+        .collect(),
+    );
+    expect(
+      orgBMessages.filter((m) => m.content === "Booking details updated."),
+    ).toHaveLength(3);
+
+    const orgARowsParked = await ctx.t.run((c) =>
+      Promise.all(blockedEffectIds.map((id) => c.db.get("domainEvents", id))),
+    );
+    expect(
+      orgARowsParked.every(
+        (row) =>
+          row?.consumedAt === 0 &&
+          row.attempts === 0 &&
+          row.deadLetteredAt === undefined &&
+          row.nextAttemptAt === now + 60 * 60 * 1000,
+      ),
+    ).toBe(true);
+
+    // Repair Org A's dead-lettered state row and requeue it as staff:
+    // deferred Org A effect rows must be unparked back to nextAttemptAt === 0.
+    await ctx.t.run((c) =>
+      c.db.patch("domainEvents", deadStateId, {
+        payload: JSON.stringify({
+          occurrenceId: occA,
+          eventTypeId: shopA.eventTypeId,
+          actorProfileId: ctx.makerId,
+          notifyProfileIds: [],
+        }),
+      }),
+    );
+    await ctx.tMaker.mutation(api.bookings.outbox.requeueDeadLetterEvent, {
+      eventId: deadStateId,
+    });
+
+    const orgARowsUnparked = await ctx.t.run((c) =>
+      Promise.all(blockedEffectIds.map((id) => c.db.get("domainEvents", id))),
+    );
+    expect(orgARowsUnparked.every((row) => row?.nextAttemptAt === 0)).toBe(
+      true,
+    );
+
+    const drain1 = await ctx.t.action(
+      internal.bookings.outbox.processDomainEvents,
+      { now: now + 2_000 },
+    );
+    expect(drain1).toMatchObject({
+      processed: 50,
+      failed: 0,
+      deadLettered: 0,
+      pending: 6,
+    });
+    const drain2 = await ctx.t.action(
+      internal.bookings.outbox.processDomainEvents,
+      { now: now + 3_000 },
+    );
+    expect(drain2).toMatchObject({
+      processed: 6,
+      failed: 0,
+      deadLettered: 0,
+      pending: 0,
+    });
+
+    const orgAStateFinal = await ctx.t.run((c) =>
+      c.db.get("domainEvents", deadStateId),
+    );
+    const orgAEffectsFinal = await ctx.t.run((c) =>
+      Promise.all(blockedEffectIds.map((id) => c.db.get("domainEvents", id))),
+    );
+    expect(orgAStateFinal?.consumedAt).toBeGreaterThan(0);
+    expect(orgAStateFinal?.attempts).toBe(1);
+    expect(
+      orgAEffectsFinal.every(
+        (row) => (row?.consumedAt ?? 0) > 0 && row?.attempts === 1,
+      ),
+    ).toBe(true);
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("P0: transient deferral parks forward and unparks immediately when blocker completes", async () => {
+    const ctx = await setupUsers();
+    const shop = await createLaneShop(ctx, "Outbox Transient Defer Lab");
+    const start = nextMonday9am();
+    const bookingId = await createBooking(ctx, shop, {
+      title: "Transient defer booking",
+      startsAt: start,
+    });
+    await ctx.t.action(internal.bookings.outbox.processDomainEvents, {});
+
+    const now = Date.now() + 1_000;
+    const { blockerId, deferredId } = await ctx.t.run(async (c) => {
+      const blockerId = await c.db.insert("domainEvents", {
+        organizationId: shop.organizationId,
+        aggregateType: "booking",
+        aggregateId: bookingId,
+        eventType: "booking.updated",
+        payload: JSON.stringify({ bookingId }),
+        consumedAt: 0,
+        attempts: 0,
+        nextAttemptAt: 0,
+        sequence: 2,
+        lane: "effect",
+      });
+      const deferredId = await c.db.insert("domainEvents", {
+        organizationId: shop.organizationId,
+        aggregateType: "booking",
+        aggregateId: bookingId,
+        eventType: "booking.updated",
+        payload: JSON.stringify({ bookingId }),
+        consumedAt: 0,
+        attempts: 0,
+        nextAttemptAt: 0,
+        sequence: 3,
+        lane: "effect",
+      });
+      return { blockerId, deferredId };
+    });
+
+    const skipped = await ctx.t.mutation(
+      internal.bookings.outbox.applyDomainEventInternal,
+      { eventId: deferredId, now },
+    );
+    expect(skipped).toEqual({ status: "skipped" });
+    const parked = await ctx.t.run((c) => c.db.get("domainEvents", deferredId));
+    expect(parked).toMatchObject({
+      attempts: 0,
+      consumedAt: 0,
+      nextAttemptAt: now + 15_000,
+    });
+
+    const blockerProcessed = await ctx.t.mutation(
+      internal.bookings.outbox.applyDomainEventInternal,
+      { eventId: blockerId, now },
+    );
+    expect(blockerProcessed).toEqual({ status: "processed" });
+    const unparked = await ctx.t.run((c) =>
+      c.db.get("domainEvents", deferredId),
+    );
+    expect(unparked?.nextAttemptAt).toBe(0);
+
+    const followerProcessed = await ctx.t.mutation(
+      internal.bookings.outbox.applyDomainEventInternal,
+      { eventId: deferredId, now },
+    );
+    expect(followerProcessed).toEqual({ status: "processed" });
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("P1: occurrence.cancelled and occurrence.rescheduled succeed with 505 linked bookings", async () => {
+    const ctx = await setupUsers();
+    const shop = await createLaneShop(ctx, "Outbox 505 Linked Bookings Lab");
+    const start = nextMonday9am();
+    const occCancelId = await createOccurrence(ctx, shop, start);
+    const occReschedId = await createOccurrence(ctx, shop, start + DAY);
+
+    const { approvedCancelIds, reschedPayload } = await ctx.t.run(async (c) => {
+      const approvedCancelIds: Array<Id<"bookings">> = [];
+      for (let index = 0; index < 505; index++) {
+        const isApproved = index < 5;
+        const bookingId = await c.db.insert("bookings", {
+          organizationId: shop.organizationId,
+          kind: "event",
+          eventTypeId: shop.eventTypeId,
+          occurrenceId: occCancelId,
+          participantProfileId: ctx.harleyId,
+          title: `Linked cancel booking ${index}`,
+          description: "x",
+          notes: "",
+          status: isApproved ? "approved" : "cancelled",
+          totalCents: 0,
+          totalPaidCents: 0,
+          stockAllocated: false,
+          moderationStatus: "clean",
+        });
+        if (isApproved) approvedCancelIds.push(bookingId);
+      }
+
+      for (let index = 0; index < 505; index++) {
+        await c.db.insert("bookings", {
+          organizationId: shop.organizationId,
+          kind: "event",
+          eventTypeId: shop.eventTypeId,
+          occurrenceId: occReschedId,
+          participantProfileId: ctx.harleyId,
+          title: `Linked reschedule booking ${index}`,
+          description: "x",
+          notes: "",
+          status: "cancelled",
+          totalCents: 0,
+          totalPaidCents: 0,
+          stockAllocated: false,
+          moderationStatus: "clean",
+        });
+      }
+      const newStart = start + DAY + HOUR;
+      const newEnd = start + DAY + 2 * HOUR;
+      await c.db.patch("occurrences", occReschedId, {
+        startsAt: newStart,
+        endsAt: newEnd,
+      });
+      await c.db.insert("domainEvents", {
+        organizationId: shop.organizationId,
+        aggregateType: "occurrence",
+        aggregateId: occReschedId,
+        eventType: "occurrence.rescheduled",
+        payload: JSON.stringify({
+          occurrenceId: occReschedId,
+          eventTypeId: shop.eventTypeId,
+          startsAt: newStart,
+          endsAt: newEnd,
+          previousStartsAt: start + DAY,
+          previousEndsAt: start + DAY + HOUR,
+          changed: ["startsAt", "endsAt"],
+        }),
+        consumedAt: 0,
+        attempts: 0,
+        nextAttemptAt: 0,
+        sequence: 1,
+        lane: "effect",
+      });
+
+      return {
+        approvedCancelIds,
+        reschedPayload: { newStart, newEnd },
+      };
+    });
+    expect(reschedPayload.newEnd).toBeGreaterThan(reschedPayload.newStart);
+
+    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
+      organizationId: shop.organizationId,
+      occurrenceId: occCancelId,
+    });
+
+    const firstPass = await ctx.t.action(
+      internal.bookings.outbox.processDomainEvents,
+      {},
+    );
+    expect(firstPass).toMatchObject({
+      failed: 0,
+      deadLettered: 0,
+    });
+    // Drain cascade booking.statusChanged/booking.cancelled events emitted by state lane.
+    await ctx.t.action(internal.bookings.outbox.processDomainEvents, {});
+
+    const cancelEvents = await eventsForAggregate(
+      ctx,
+      "occurrence",
+      occCancelId,
+    );
+    expect(cancelEvents).toHaveLength(2);
+    expect(
+      cancelEvents.every(
+        (row) => (row.consumedAt ?? 0) > 0 && row.deadLetteredAt === undefined,
+      ),
+    ).toBe(true);
+
+    const reschedEvents = await eventsForAggregate(
+      ctx,
+      "occurrence",
+      occReschedId,
+    );
+    expect(reschedEvents).toHaveLength(1);
+    expect(reschedEvents[0]?.consumedAt).toBeGreaterThan(0);
+    expect(reschedEvents[0]?.deadLetteredAt).toBeUndefined();
+
+    const approvedAfter = await ctx.t.run((c) =>
+      Promise.all(approvedCancelIds.map((id) => c.db.get("bookings", id))),
+    );
+    expect(approvedAfter.every((b) => b?.status === "cancelled")).toBe(true);
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("event-driven scheduler wakeups trigger after 1000ms, continue backlogs, and retry/requeue without idle loops", async () => {
+    const ctx = await setupUsers();
+    const shop = await createLaneShop(ctx, "Outbox Scheduler Wakeup Lab");
+    const bookingId = await ctx.t.run((c) =>
+      c.db.insert("bookings", {
+        organizationId: shop.organizationId,
+        kind: "event",
+        participantProfileId: ctx.harleyId,
+        title: "Wakeup booking",
+        description: "x",
+        notes: "",
+        status: "pending",
+        totalCents: 0,
+        totalPaidCents: 0,
+        stockAllocated: false,
+        moderationStatus: "clean",
+      }),
+    );
+
+    // 1_000ms delay prevents flushScheduledFunctions (no-op advance) from
+    // consuming newly emitted events prematurely under real timers.
+    await ctx.tHarley.mutation(api.bookings.bookings.updateBookingDetails, {
+      organizationId: shop.organizationId,
+      bookingId,
+      notes: "real-timer check",
+    });
+    await flushScheduledFunctions(ctx.t);
+    const beforeManualDrain = await eventsForAggregate(
+      ctx,
+      "booking",
+      bookingId,
+    );
+    expect(beforeManualDrain).toHaveLength(1);
+    expect(beforeManualDrain[0]?.consumedAt).toBe(0);
+    await ctx.t.action(internal.bookings.outbox.processDomainEvents, {});
+
+    vi.useFakeTimers();
+    try {
+      await ctx.tHarley.mutation(api.bookings.bookings.updateBookingDetails, {
+        organizationId: shop.organizationId,
+        bookingId,
+        notes: "fake-timer wakeup check",
+      });
+      await ctx.t.finishAllScheduledFunctions(() => {});
+      const beforeTimer = await eventsForAggregate(ctx, "booking", bookingId);
+      expect(beforeTimer[1]?.consumedAt).toBe(0);
+
+      // Advancing fake timers drains the 1_000ms scheduled wakeup automatically.
+      await ctx.t.finishAllScheduledFunctions(() => {
+        vi.runAllTimers();
+      });
+      const afterTimer = await eventsForAggregate(ctx, "booking", bookingId);
+      expect(afterTimer[1]?.consumedAt).toBeGreaterThan(0);
+
+      // Backlog > 50 (55 events): running processDomainEvents once (limit 50)
+      // schedules a 1_000ms continuation wakeup that drains the remaining 5.
+      const bulkIds = await ctx.t.run(async (c) => {
+        const ids: Array<Id<"domainEvents">> = [];
+        for (let index = 0; index < 55; index++) {
+          ids.push(
+            await c.db.insert("domainEvents", {
+              organizationId: shop.organizationId,
+              aggregateType: "booking",
+              aggregateId: bookingId,
+              eventType: "booking.updated",
+              payload: JSON.stringify({ bookingId }),
+              consumedAt: 0,
+              attempts: 0,
+              nextAttemptAt: 0,
+              sequence: index + 3,
+              lane: "effect",
+            }),
+          );
+        }
+        return ids;
+      });
+      const batch1 = await ctx.t.action(
+        internal.bookings.outbox.processDomainEvents,
+        {},
+      );
+      expect(batch1).toMatchObject({
+        processed: 50,
+        failed: 0,
+        pending: 5,
+      });
+      await ctx.t.finishAllScheduledFunctions(() => {
+        vi.runAllTimers();
+      });
+      const bulkRows = await ctx.t.run((c) =>
+        Promise.all(bulkIds.map((id) => c.db.get("domainEvents", id))),
+      );
+      expect(bulkRows.every((row) => (row?.consumedAt ?? 0) > 0)).toBe(true);
+
+      // Retryable failure schedules backoff wakeups until dead-lettering;
+      // requeue schedules a 1_000ms wakeup to consume the repaired event.
+      const failingId = await ctx.t.run((c) =>
+        c.db.insert("domainEvents", {
+          organizationId: shop.organizationId,
+          aggregateType: "booking",
+          aggregateId: bookingId,
+          eventType: "booking.statusChanged",
+          payload: JSON.stringify({ bookingId }),
+          consumedAt: 0,
+          attempts: 0,
+          nextAttemptAt: 0,
+          sequence: 58,
+          lane: "effect",
+        }),
+      );
+      await ctx.t.action(internal.bookings.outbox.processDomainEvents, {});
+      const afterFirstFail = await ctx.t.run((c) =>
+        c.db.get("domainEvents", failingId),
+      );
+      expect(afterFirstFail?.attempts).toBe(1);
+
+      await ctx.t.finishAllScheduledFunctions(() => {
+        vi.runAllTimers();
+      });
+      const deadRow = await ctx.t.run((c) =>
+        c.db.get("domainEvents", failingId),
+      );
+      expect(deadRow?.attempts).toBe(5);
+      expect(deadRow?.deadLetteredAt).toBeTypeOf("number");
+
+      await ctx.t.run((c) =>
+        c.db.patch("domainEvents", failingId, {
+          eventType: "booking.updated",
+          payload: JSON.stringify({ bookingId }),
+        }),
+      );
+      await ctx.tMaker.mutation(api.bookings.outbox.requeueDeadLetterEvent, {
+        eventId: failingId,
+      });
+      await ctx.t.finishAllScheduledFunctions(() => {
+        vi.runAllTimers();
+      });
+      const requeuedFinal = await ctx.t.run((c) =>
+        c.db.get("domainEvents", failingId),
+      );
+      expect(requeuedFinal?.consumedAt).toBeGreaterThan(0);
+      expect(requeuedFinal?.attempts).toBe(1);
+
+      // Regression: a full batch of order-deferred rows still makes progress,
+      // so continuation drains later due rows instead of waiting for the sweep.
+      const blockedAggId = "deferred-progress-agg";
+      const now = Date.now();
+      const { secondBlockedId } = await ctx.t.run(async (c) => {
+        await c.db.insert("domainEvents", {
+          organizationId: shop.organizationId,
+          aggregateType: "occurrence",
+          aggregateId: blockedAggId,
+          eventType: "occurrence.cancelled",
+          payload: "{}",
+          consumedAt: now,
+          attempts: 5,
+          nextAttemptAt: now,
+          deadLetteredAt: now,
+          sequence: 1,
+          lane: "state",
+        });
+        await c.db.insert("domainEvents", {
+          organizationId: shop.organizationId,
+          aggregateType: "occurrence",
+          aggregateId: blockedAggId,
+          eventType: "occurrence.cancelled",
+          payload: "{}",
+          consumedAt: 0,
+          attempts: 0,
+          nextAttemptAt: 0,
+          sequence: 1,
+          lane: "effect",
+        });
+        const secondBlockedId = await c.db.insert("domainEvents", {
+          organizationId: shop.organizationId,
+          aggregateType: "occurrence",
+          aggregateId: blockedAggId,
+          eventType: "occurrence.cancelled",
+          payload: "{}",
+          consumedAt: 0,
+          attempts: 0,
+          nextAttemptAt: 0,
+          sequence: 2,
+          lane: "effect",
+        });
+        return { secondBlockedId };
+      });
+      const zeroProcessedRun = await ctx.t.action(
+        internal.bookings.outbox.processDomainEvents,
+        { limit: 1, now },
+      );
+      expect(zeroProcessedRun).toMatchObject({
+        processed: 0,
+        failed: 0,
+        pending: 1,
+      });
+      await ctx.t.finishAllScheduledFunctions(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      const secondBlockedAfter = await ctx.t.run((c) =>
+        c.db.get("domainEvents", secondBlockedId),
+      );
+      expect(secondBlockedAfter?.nextAttemptAt).toBeGreaterThan(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

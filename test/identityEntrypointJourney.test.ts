@@ -27,7 +27,7 @@ type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 
 // PLATFORM_ADMIN_EMAILS / CURRENT_SITE_URL / BETTER_AUTH_SECRET are outside
 // the curated testEnv fixture surface, so this file uses a small local
-// saver/restorer for them (mirroring subsystem-identity-auth-calendar).
+// saver/restorer for them.
 async function withAuthEnv<T>(
   values: Record<string, string | undefined>,
   fn: () => Promise<T>,

@@ -651,6 +651,60 @@ describe("admin inbox (getStaffInbox)", () => {
     expect(expiries).toEqual([...expiries].sort((a, b) => a - b));
   });
 
+  test("expiringIntents uses +1 look-ahead: exact 500-row cap is not truncated, 501 is", async () => {
+    const ctx = await setupUsers();
+    const org = await setupInboxOrg(ctx);
+    const bookingId = await insertBooking(
+      ctx.t,
+      org.organizationId,
+      org.eve.id,
+      "Expiring Cap Booking",
+    );
+    const now = Date.now();
+    const insertIntent = async (expiresAt: number): Promise<void> => {
+      await ctx.t.run(async (c) => {
+        await c.db.insert("paymentIntents", {
+          organizationId: org.organizationId,
+          bookingId,
+          provider: "stub",
+          amountCents: 5_000,
+          status: "requiresAction",
+          createdBy: org.eve.id,
+          expiresAt,
+        });
+      });
+    };
+    const insertManyIntents = async (count: number): Promise<void> => {
+      await ctx.t.run(async (c) => {
+        for (let index = 0; index < count; index += 1) {
+          await c.db.insert("paymentIntents", {
+            organizationId: org.organizationId,
+            bookingId,
+            provider: "stub",
+            amountCents: 5_000,
+            status: "requiresAction",
+            createdBy: org.eve.id,
+            expiresAt: now + 60 * 60_000,
+          });
+        }
+      });
+    };
+
+    await insertManyIntents(499);
+    await insertIntent(now + 5 * 60_000); // 500 total: within the 10m window.
+    const exact = await org.dana.t.query(api.admin.inbox.getStaffInbox, {
+      organizationId: org.organizationId,
+    });
+    expect(exact.truncated.expiringIntents).toBe(false);
+    expect(exact.expiringIntents).toHaveLength(1);
+
+    await insertManyIntents(1); // 501 total: overflow past the 500-row scan cap.
+    const over = await org.dana.t.query(api.admin.inbox.getStaffInbox, {
+      organizationId: org.organizationId,
+    });
+    expect(over.truncated.expiringIntents).toBe(true);
+  }, 30_000);
+
   test("filesAttention counts untagged uploads by active non-suspended members only", async () => {
     const ctx = await setupUsers();
     const org = await setupInboxOrg(ctx);
@@ -838,7 +892,7 @@ describe("admin inbox (getStaffInbox)", () => {
     expect(otherOrgInbox.filesAttention.pendingCount).toBe(1);
   });
 
-  test("platform admins retain visibility of untagged uploads from active uploaders", async () => {
+  test("platform admins cannot see untagged uploads outside the uploader default org", async () => {
     const ctx = await setupUsers();
     const org = await setupInboxOrg(ctx);
     const outsider = await createExtraUser(
@@ -903,11 +957,9 @@ describe("admin inbox (getStaffInbox)", () => {
     const adminInbox = await ctx.tAera.query(api.admin.inbox.getStaffInbox, {
       organizationId: org.organizationId,
     });
-    expect(adminInbox.filesAttention.flaggedCount).toBe(1);
-    expect(adminInbox.filesAttention.flagged[0]?.originalName).toBe(
-      "outsider-pa-flagged.png",
-    );
-    expect(adminInbox.filesAttention.pendingCount).toBe(1);
+    expect(adminInbox.filesAttention.flaggedCount).toBe(0);
+    expect(adminInbox.filesAttention.flagged).toEqual([]);
+    expect(adminInbox.filesAttention.pendingCount).toBe(0);
   });
 
   test("todaySchedule lists today's bookings deduped, sorted, without cancelled/tomorrow rows", async () => {

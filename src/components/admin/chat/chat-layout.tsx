@@ -1,15 +1,14 @@
 import { api } from "@convex/_generated/api";
-import type { Id } from "@convex/_generated/dataModel";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
+import { cleanErrorMessage as chatErrorMessage } from "@/components/admin/shared/errors";
 import { ErrorState } from "@/components/admin/shared/states";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { ChatLayoutContext } from "./chat-context";
 import { ChatSidebar } from "./chat-sidebar";
-import { chatErrorMessage } from "./errors";
 import { NewConversationSheet } from "./new-conversation-sheet";
 
 export function ChatLayout() {
@@ -31,26 +30,32 @@ export function ChatLayout() {
     convexQuery(api.identity.profiles.getMyProfile, {}),
   );
 
+  const {
+    data: conversations,
+    isPending: conversationsPending,
+    isError: conversationsIsError,
+    error: conversationsError,
+    refetch: refetchConversationsQuery,
+  } = conversationsQuery;
+
   const contextValue = useMemo(
     () => ({
-      conversations: conversationsQuery.data,
-      conversationsPending: conversationsQuery.isPending,
-      conversationsError: conversationsQuery.isError
-        ? conversationsQuery.error
-        : null,
+      conversations,
+      conversationsPending,
+      conversationsError: conversationsIsError ? conversationsError : null,
       refetchConversations: () => {
-        void conversationsQuery.refetch();
+        void refetchConversationsQuery();
       },
       members: membersQuery.data,
       profile: profileQuery.data,
       openNewConversation: () => setNewConversationOpen(true),
     }),
     [
-      conversationsQuery.data,
-      conversationsQuery.isPending,
-      conversationsQuery.isError,
-      conversationsQuery.error,
-      conversationsQuery.refetch,
+      conversations,
+      conversationsPending,
+      conversationsIsError,
+      conversationsError,
+      refetchConversationsQuery,
       membersQuery.data,
       profileQuery.data,
     ],
@@ -100,8 +105,8 @@ export function ChatLayout() {
           void navigate({
             to: "/admin/chat/$conversationId/$threadId",
             params: {
-              conversationId: conversationId as Id<"commsConversations">,
-              threadId: threadId as Id<"commsThreads">,
+              conversationId,
+              threadId,
             },
           });
         }}

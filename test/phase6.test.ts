@@ -714,11 +714,29 @@ describe("Phase 6 announcements + notification preferences", () => {
       startsAt: new Date(referenceTime).toISOString(),
     });
     const reminderIds = await ctx.t.run(async (c) => {
+      const insertActiveBooking = (
+        title: string,
+        participantProfileId: Id<"userProfile">,
+      ) =>
+        c.db.insert("bookings", {
+          organizationId,
+          kind: "service_job",
+          participantProfileId,
+          title,
+          description: "",
+          notes: "",
+          status: "approved",
+          totalCents: 0,
+          totalPaidCents: 0,
+          stockAllocated: false,
+        });
+      const harleyBookingId = await insertActiveBooking("Harley", harleyId);
+      const danaBookingId = await insertActiveBooking("Dana", dana.id);
       const harleyReminder = await c.db.insert("reminders", {
         organizationId,
         recipientProfileId: harleyId,
         aggregateType: "booking",
-        aggregateId: "pref-rem-harley",
+        aggregateId: harleyBookingId,
         reminderKey: "booking.upcoming",
         referenceTime,
         offsetMinutesBefore: 0,
@@ -733,7 +751,7 @@ describe("Phase 6 announcements + notification preferences", () => {
         organizationId,
         recipientProfileId: dana.id,
         aggregateType: "booking",
-        aggregateId: "pref-rem-dana",
+        aggregateId: danaBookingId,
         reminderKey: "booking.upcoming",
         referenceTime,
         offsetMinutesBefore: 0,
@@ -1669,6 +1687,10 @@ describe("Phase 6 webhooks", () => {
       }
     });
 
+    // Flush any background scheduled tasks from prior setup mutations before
+    // intercepting globalThis.fetch so unrelated notification calls don't race.
+    await flushScheduledFunctions(ctx.t);
+
     // Delivery action with a stubbed fetch: verifies signed envelope/headers
     // and records one success + one HTTP 500 failure.
     const originalFetch = globalThis.fetch;
@@ -2601,9 +2623,8 @@ describe("Phase 6 review regression fixes", () => {
       priceBookId,
     });
 
-    // Unverified -> staff confirms; replaying the same unverified request now
-    // conflicts with the recorded payment state (must not silently dedupe a
-    // stale unverified retry as if it were still unverified).
+    // Unverified -> staff confirms; replaying the same unverified request is
+    // idempotent and returns the recorded payment instead of duplicating.
     const b1 = await bookingWithTicket(ctx.tHarley, {
       organizationId,
       eventTypeId,
@@ -2633,7 +2654,11 @@ describe("Phase 6 review regression fixes", () => {
         mode: "gcash",
         reference: "replay-confirm-1",
       }),
-    ).rejects.toThrow(/Duplicate payment reference.*recorded/);
+    ).resolves.toMatchObject({
+      paymentId: first.paymentId,
+      paymentStatus: "recorded",
+      deduplicated: true,
+    });
     expect(
       await ctx.t.run((c) =>
         c.db

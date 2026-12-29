@@ -2,7 +2,7 @@ import type { api } from "@convex/_generated/api";
 import type { FunctionReturnType } from "convex/server";
 import { LogOut, Monitor, Moon, Sun } from "lucide-react";
 import { useTheme } from "next-themes";
-import { useEffect, useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { initialsOf } from "@/components/admin/shared/format";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -43,6 +43,8 @@ const THEME_OPTIONS = [
   { value: "system", label: "System", icon: Monitor },
 ] as const;
 
+const emptySubscribe = () => () => {};
+
 /**
  * General user settings: account summary, theme preference (Light / Dark /
  * System via next-themes), and sign out. Opened from the sidebar user tile or
@@ -58,16 +60,16 @@ export function UserSettingsDialog({
   profile?: UserSettingsProfile | null;
 }) {
   const { theme, setTheme } = useTheme();
-  const [mounted, setMounted] = useState(false);
+  const mounted = useSyncExternalStore(
+    emptySubscribe,
+    () => true,
+    () => false,
+  );
   const [signingOut, setSigningOut] = useState(false);
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
 
   const activeTheme = mounted ? (theme ?? "system") : "system";
   const roleCaption = profile
-    ? (profile.orgRole ?? profile.role ?? "member").toUpperCase()
+    ? (profile.orgRole ?? profile.role).toUpperCase()
     : null;
 
   async function handleSignOut() {

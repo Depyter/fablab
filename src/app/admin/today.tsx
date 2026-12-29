@@ -7,9 +7,10 @@ import { TodayInbox } from "@/components/admin/today/today-inbox";
 export const Route = createFileRoute("/admin/today")({
   loader: async ({ context }) => {
     await Promise.allSettled([
-      context.queryClient.ensureQueryData(
-        convexQuery(api.admin.inbox.getStaffInbox, {}),
-      ),
+      context.queryClient.query({
+        ...convexQuery(api.admin.inbox.getStaffInbox, {}),
+        staleTime: "static",
+      }),
     ]);
   },
   head: () => ({

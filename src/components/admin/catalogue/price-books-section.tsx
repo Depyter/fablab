@@ -3,6 +3,7 @@ import type { Id } from "@convex/_generated/dataModel";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import * as React from "react";
+import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -15,7 +16,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { errorMessage, formatCents, formatPeso } from "./format";
+import { formatCents, formatPeso } from "./format";
 import { EmptyState, ErrorState, LoadingRows, MicroLabel } from "./shared";
 
 type PriceItemRow = {
@@ -252,7 +253,7 @@ export function PriceBooksSection() {
     convexQuery(api.catalog.priceBooks.listPriceBooks, {}),
   );
   const books = React.useMemo<PriceBookRow[]>(
-    () => (query.data ?? []) as PriceBookRow[],
+    () => query.data ?? [],
     [query.data],
   );
 

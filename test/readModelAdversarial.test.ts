@@ -77,14 +77,14 @@ async function insertEventType(
 }
 
 describe("read-model adversarial contracts", () => {
-  test("calendar resources tab fails closed when one occurrence expands past the item cap", async () => {
+  test("calendar resources tab bounds and marks truncated=true when one occurrence expands past the item cap", async () => {
     const ctx = await setupUsers();
     const org = await insertOrg(ctx, {
       name: "Calendar Placeholder Cap Lab",
       slug: "calendar-placeholder-cap-lab",
     });
     const base = Date.now() + 2 * DAY;
-    await ctx.t.run(async (c) => {
+    const occurrenceId = await ctx.t.run(async (c) => {
       const eventTypeId = await c.db.insert("eventTypes", {
         organizationId: org,
         name: "Placeholder Workshop",
@@ -106,7 +106,7 @@ describe("read-model adversarial contracts", () => {
         status: "active",
       });
       const resourceIds: Array<Id<"catalogResources">> = [];
-      for (let index = 0; index < 1001; index += 1) {
+      for (let index = 0; index < 1000; index += 1) {
         resourceIds.push(
           await c.db.insert("catalogResources", {
             organizationId: org,
@@ -120,7 +120,7 @@ describe("read-model adversarial contracts", () => {
           }),
         );
       }
-      await c.db.insert("occurrences", {
+      return await c.db.insert("occurrences", {
         organizationId: org,
         eventSeriesId,
         eventTypeId,
@@ -134,17 +134,54 @@ describe("read-model adversarial contracts", () => {
       });
     });
 
-    await expect(
-      ctx.tMaker.query(api.calendar.booking.getCalendarBookings, {
+    // Exact 1000 placeholders => truncated: false at response envelope, 9-key items.
+    const exact = await ctx.tMaker.query(
+      api.calendar.booking.getCalendarBookings,
+      {
         organizationId: org,
         startTime: base - DAY,
         endTime: base + DAY,
         tab: "resources",
-      }),
-    ).rejects.toThrow(/Calendar range has too many items/);
+      },
+    );
+    expect(exact.items).toHaveLength(1000);
+    expect(exact.truncated).toBe(false);
+    expect(exact.items[0]).not.toHaveProperty("truncated");
+
+    // 1001st resource placeholder => bounded 1000 items with truncated: true (never crashes).
+    await ctx.t.run(async (c) => {
+      const extraResourceId = await c.db.insert("catalogResources", {
+        organizationId: org,
+        name: "Placeholder Resource 1000",
+        category: "room",
+        type: "space",
+        description: "cap fixture",
+        status: "available",
+        quantityTotal: 1,
+        imageFileIds: [],
+      });
+      const occ = await c.db.get("occurrences", occurrenceId);
+      if (!occ) throw new Error("occurrence missing");
+      await c.db.patch("occurrences", occurrenceId, {
+        resourceIds: [...occ.resourceIds, extraResourceId],
+      });
+    });
+
+    const capped = await ctx.tMaker.query(
+      api.calendar.booking.getCalendarBookings,
+      {
+        organizationId: org,
+        startTime: base - DAY,
+        endTime: base + DAY,
+        tab: "resources",
+      },
+    );
+    expect(capped.items).toHaveLength(1000);
+    expect(capped.truncated).toBe(true);
+    expect(capped.items[0]).not.toHaveProperty("truncated");
   }, 60_000);
 
-  test("calendar services tab counts bookings plus placeholders against the item cap", async () => {
+  test("calendar services tab bounds bookings plus placeholders with honest truncation instead of crashing", async () => {
     const ctx = await setupUsers();
     const org = await insertOrg(ctx, {
       name: "Calendar Services Cap Lab",
@@ -213,14 +250,114 @@ describe("read-model adversarial contracts", () => {
       }
     });
 
-    await expect(
-      ctx.tMaker.query(api.calendar.booking.getCalendarBookings, {
+    const result = await ctx.tMaker.query(
+      api.calendar.booking.getCalendarBookings,
+      {
         organizationId: org,
         startTime: base - DAY,
         endTime: base + DAY,
         tab: "services",
-      }),
-    ).rejects.toThrow(/Calendar range has too many items/);
+      },
+    );
+    expect(result.items).toHaveLength(1000);
+    expect(result.truncated).toBe(true);
+    expect(result.items[0]).not.toHaveProperty("truncated");
+  }, 60_000);
+
+  test("calendar returns { items: [], truncated: true } when >1000 hidden/other-participant candidates yield zero visible items", async () => {
+    const ctx = await setupUsers();
+    const org = await insertOrg(ctx, {
+      name: "Calendar Empty Truncated Lab",
+      slug: "calendar-empty-truncated-lab",
+    });
+    const base = Date.now() + 2 * DAY;
+    await ctx.t.run(async (c) => {
+      await c.db.insert("memberships", {
+        organizationId: org,
+        userProfileId: ctx.harleyId,
+        role: "member",
+        status: "active",
+      });
+      const eventTypeId = await c.db.insert("eventTypes", {
+        organizationId: org,
+        name: "Private Hidden Service",
+        slug: "private-hidden-service",
+        description: "empty truncated fixture",
+        timeZone: "Asia/Manila",
+        durationMinutes: 60,
+        capacity: 5,
+        visibility: "private",
+        status: "active",
+        moderationStatus: "clean",
+      });
+      const resourceId = await c.db.insert("catalogResources", {
+        organizationId: org,
+        name: "Hidden Machine",
+        category: "machine",
+        type: "printer",
+        description: "empty truncated fixture",
+        status: "available",
+        quantityTotal: 1,
+        imageFileIds: [],
+        moderationStatus: "clean",
+      });
+      const otherBookingId = await c.db.insert("bookings", {
+        organizationId: org,
+        kind: "event",
+        eventTypeId,
+        participantProfileId: ctx.makerId,
+        title: "Other Participant Booking",
+        description: "hidden from member",
+        notes: "",
+        status: "pending",
+        totalCents: 0,
+        totalPaidCents: 0,
+        stockAllocated: false,
+        moderationStatus: "clean",
+      });
+      for (let index = 0; index < 1_001; index += 1) {
+        const startsAt = base + index * 1_000;
+        await c.db.insert("bookingLines", {
+          organizationId: org,
+          bookingId: otherBookingId,
+          itemId: "private-hidden-service",
+          description: "hidden line",
+          startsAt,
+          endsAt: startsAt + 1_000,
+          resourceId,
+          quantity: 1,
+          setupFeeCents: 0,
+          timeCostCents: 0,
+          materialCostCents: 0,
+          lineTotalCents: 0,
+          rateCents: 0,
+          unitName: "unit",
+          durationMinutes: 1,
+        });
+      }
+    });
+
+    const memberServices = await ctx.tHarley.query(
+      api.calendar.booking.getCalendarBookings,
+      {
+        organizationId: org,
+        startTime: base - HOUR,
+        endTime: base + DAY,
+        tab: "services",
+      },
+    );
+    expect(memberServices).toEqual({ items: [], truncated: true });
+
+    const memberResources = await ctx.tHarley.query(
+      api.calendar.booking.getCalendarBookings,
+      {
+        organizationId: org,
+        startTime: base - HOUR,
+        endTime: base + DAY,
+        tab: "resources",
+      },
+    );
+    expect(memberResources).toEqual({ items: [], truncated: true });
   }, 60_000);
 
   test("calendar frame succeeds with truncated=true when a price book exceeds 500 rows", async () => {
@@ -534,7 +671,9 @@ describe("read-model adversarial contracts", () => {
       api.publishing.discovery.getPublicOrganization,
       { orgSlug: "discovery-count-lab" },
     );
-    expect(orgDto?.truncated).toBe(true);
+    // The clean-only index skips the 500 hidden rows entirely, so the scan
+    // reaches the visible type without truncating or starving it.
+    expect(orgDto?.truncated).toBe(false);
     expect(orgDto?.publicEventTypeCount).toBe(1);
 
     const listed = await ctx.t.query(
@@ -543,5 +682,106 @@ describe("read-model adversarial contracts", () => {
     );
     expect(listed.map((row) => row.slug)).toEqual(["visible-last"]);
     expect(listed).toHaveLength(orgDto?.publicEventTypeCount ?? -1);
+  }, 60_000);
+
+  test("public getBookedTimeSlots rejects cross-tenant and deleted resourceId before scanning bookingLines", async () => {
+    const ctx = await setupUsers();
+    const orgA = await insertOrg(ctx, {
+      name: "Availability Tenant A",
+      slug: "availability-tenant-a",
+    });
+    const orgB = await insertOrg(ctx, {
+      name: "Availability Tenant B",
+      slug: "availability-tenant-b",
+    });
+    const eventTypeA = await insertEventType(ctx, orgA, {
+      name: "Tenant A Service",
+      slug: "tenant-a-service",
+    });
+    const eventTypeB = await insertEventType(ctx, orgB, {
+      name: "Tenant B Service",
+      slug: "tenant-b-service",
+    });
+    // Noon in Asia/Manila keeps every fixture line inside the requested day.
+    const base = Math.floor((Date.now() + 2 * DAY) / DAY) * DAY + 4 * HOUR;
+    const { resourceB, deletedResourceId } = await ctx.t.run(async (c) => {
+      const resourceB = await c.db.insert("catalogResources", {
+        organizationId: orgB,
+        name: "Foreign Resource",
+        category: "room",
+        type: "space",
+        description: "cross-tenant oracle fixture",
+        status: "available",
+        quantityTotal: 1,
+        imageFileIds: [],
+        moderationStatus: "clean",
+      });
+      const deletedResourceId = await c.db.insert("catalogResources", {
+        organizationId: orgA,
+        name: "Deleted Resource",
+        category: "room",
+        type: "space",
+        description: "deleted resource fixture",
+        status: "available",
+        quantityTotal: 1,
+        imageFileIds: [],
+      });
+      await c.db.delete("catalogResources", deletedResourceId);
+      const bookingB = await c.db.insert("bookings", {
+        organizationId: orgB,
+        kind: "event",
+        eventTypeId: eventTypeB,
+        participantProfileId: ctx.makerId,
+        title: "Tenant B Overflow Booking",
+        description: "cardinality oracle fixture",
+        notes: "",
+        status: "pending",
+        totalCents: 0,
+        totalPaidCents: 0,
+        stockAllocated: false,
+        moderationStatus: "clean",
+      });
+      for (let index = 0; index < 1_001; index += 1) {
+        const startsAt = base + index * 1_000;
+        await c.db.insert("bookingLines", {
+          organizationId: orgB,
+          bookingId: bookingB,
+          itemId: "ticket",
+          description: "foreign line",
+          startsAt,
+          endsAt: startsAt + HOUR,
+          resourceId: resourceB,
+          quantity: 1,
+          setupFeeCents: 0,
+          timeCostCents: 0,
+          materialCostCents: 0,
+          lineTotalCents: 0,
+          rateCents: 0,
+          unitName: "unit",
+          durationMinutes: 60,
+        });
+      }
+      return { resourceB, deletedResourceId };
+    });
+
+    // With the old pre-check scan order, orgB's 1001 lines trip the candidate
+    // cap and throw "Too many booked lines for the requested day".
+    await expect(
+      ctx.t.query(api.bookings.availability.getBookedTimeSlots, {
+        orgSlug: "availability-tenant-a",
+        eventTypeId: eventTypeA,
+        date: base,
+        resourceId: resourceB,
+      }),
+    ).resolves.toEqual([]);
+
+    await expect(
+      ctx.t.query(api.bookings.availability.getBookedTimeSlots, {
+        orgSlug: "availability-tenant-a",
+        eventTypeId: eventTypeA,
+        date: base,
+        resourceId: deletedResourceId,
+      }),
+    ).resolves.toEqual([]);
   }, 60_000);
 });

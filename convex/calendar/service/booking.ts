@@ -13,16 +13,15 @@
 // and occupied window. Moderation gates use the shared fail-closed
 // `isModerationVisible` predicate (only `clean` is visible to non-staff).
 //
-// Bounded scans preserve the existing response shapes: frame queries scan at
-// most 500 services/resources (and a 500-row price-book page per service,
-// whose overflow also surfaces in `truncated`) and surface an explicit
-// top-level `truncated` flag when a cap is reached; calendar item queries
-// scan at most 1000 candidate rows and 500 lines per booking and fail closed
-// by throwing "Calendar range has too many items" on any cap overrun —
-// including output items, so staff workshop placeholders (one per occurrence
-// on the services tab, one per deduped occurrence resource on the resources
-// tab) count against the same 1000-item cap (never a silent truncation; item
-// responses stay fixed-key arrays with no cursor field).
+// Bounded scans surface explicit top-level truncation flags without crashing:
+// frame queries scan at most 500 services/resources (and a 500-row price-book
+// page per service, whose overflow also surfaces in `truncated`); calendar
+// booking queries return `{ items, truncated }` where every item stays an
+// exact 9-key allowlisted DTO, candidate scans are bounded to 1000 rows (500
+// lines per booking), ineligible (cancelled/rejected/invisible) bookings are
+// skipped before filling the in-memory candidate map, and any raw index scan
+// overrun or 1000-item output cap (including staff workshop placeholders) sets
+// `truncated: true` — even when `items` is empty `[]`.
 // Read-model caches are per-call only and keep org-scoped negative entries.
 //
 // Boundary routing: cross-domain reads go through the owning domain service
@@ -40,7 +39,10 @@ import {
   listBookingLineDocsByBooking,
   listBookingLineDocsByOrgWindow,
 } from "../../bookings/service";
-import { listPriceBookRowsPage, listResourceDocs } from "../../catalog/service";
+import {
+  listPriceBookRowsPage,
+  listResourceDocsPage,
+} from "../../catalog/service";
 import {
   getEventTypeById,
   getEventTypeBySlugRaw,
@@ -62,9 +64,9 @@ const MAX_CANDIDATE_ROWS = 1_000;
 const MAX_BOOKING_LINES = 500;
 const MAX_FRAME_SERVICES = 500;
 /**
- * Mirrors the catalog provider `listResourceDocs` 500-row cap. That helper
- * does not return an overflow probe, so reaching this cap is reported
- * conservatively through the frame's `truncated` flag.
+ * Mirrors the catalog provider `listResourceDocsPage` 500-row page cap with
+ * exact `+1` look-ahead so 500 resources returns `truncated: false` and 501
+ * resources returns `truncated: true`.
  */
 const MAX_FRAME_RESOURCES = 500;
 /**
@@ -120,7 +122,7 @@ export interface CalendarFrameDto {
   truncated: boolean;
 }
 
-/** Allowlisted calendar item (booking row, redacted slot, or placeholder). */
+/** Allowlisted 9-key calendar item (booking row, redacted slot, or placeholder). */
 export interface CalendarBookingItemDto {
   _id: string;
   startTime: number;
@@ -131,6 +133,16 @@ export interface CalendarBookingItemDto {
   clientName: string;
   serviceId: Id<"eventTypes"> | null;
   resourceId: Id<"catalogResources"> | null;
+}
+
+/**
+ * Response envelope returned by `getCalendarBookingsForViewer`: sorted 9-key
+ * items plus a response-level `truncated` flag that stays honest even when
+ * every scanned candidate was filtered out (`{ items: [], truncated: true }`).
+ */
+export interface CalendarBookingsResult {
+  items: Array<CalendarBookingItemDto>;
+  truncated: boolean;
 }
 
 /** Arguments for `getCalendarFrameForViewer`. */
@@ -172,6 +184,26 @@ function isMemberVisibleEventType(
 /** Member-visible bookings must have completed moderation cleanly. */
 function isMemberVisibleBooking(booking: Doc<"bookings">): boolean {
   return isModerationVisible(booking.moderationStatus);
+}
+
+/**
+ * Pre-filter ineligible bookings (cancelled/rejected, or hidden/foreign for
+ * non-staff viewers) before inserting into the bounded in-memory candidate
+ * map so already-scanned invisible rows cannot crowd out or trip the cap.
+ */
+function isServiceTabCandidateEligible(
+  booking: Doc<"bookings">,
+  actorProfileId: Id<"userProfile">,
+  staffTier: boolean,
+): boolean {
+  if (booking.status === "cancelled" || booking.status === "rejected") {
+    return false;
+  }
+  if (!staffTier) {
+    if (booking.participantProfileId !== actorProfileId) return false;
+    if (!isMemberVisibleBooking(booking)) return false;
+  }
+  return true;
 }
 
 function compareNameThenCreation(
@@ -288,19 +320,21 @@ type PriceBookCategoryCacheEntry = {
 };
 
 /**
- * Append one output item under the shared item cap. Both calendar loaders —
- * booking rows and staff workshop placeholders alike — route every `push`
- * through here so expansion (e.g. one placeholder per occurrence resource)
- * fails closed once output exceeds `MAX_CANDIDATE_ROWS`.
+ * Append one output item under the shared item cap. When output would exceed
+ * `MAX_CANDIDATE_ROWS`, marks `truncationState.truncated = true` and preserves
+ * the partial items instead of crashing the calendar view.
  */
 function pushCalendarItem(
   items: Array<CalendarBookingItemDto>,
   item: CalendarBookingItemDto,
-): void {
-  items.push(item);
-  if (items.length > MAX_CANDIDATE_ROWS) {
-    throw new ConvexError("Calendar range has too many items");
+  truncationState: { truncated: boolean },
+): boolean {
+  if (items.length >= MAX_CANDIDATE_ROWS) {
+    truncationState.truncated = true;
+    return false;
   }
+  items.push(item);
+  return true;
 }
 
 async function serviceCategoryTypeFor(
@@ -409,6 +443,7 @@ async function getBookingLinesCached(
   cache: CalendarCaches,
   bookingId: Id<"bookings">,
   organizationId: Id<"organizations">,
+  truncationState: { truncated: boolean },
 ): Promise<Array<Doc<"bookingLines">>> {
   const cached = cache.linesByBooking.get(bookingId);
   if (cached) return cached;
@@ -418,7 +453,7 @@ async function getBookingLinesCached(
     limit: MAX_BOOKING_LINES,
   });
   if (scan.truncated) {
-    throw new ConvexError("Calendar range has too many items");
+    truncationState.truncated = true;
   }
   cache.linesByBooking.set(bookingId, scan.rows);
   return scan.rows;
@@ -456,10 +491,11 @@ async function loadServiceCalendarBookings(
   staffTier: boolean,
   rangeStart: number,
   rangeEnd: number,
-): Promise<Array<CalendarBookingItemDto>> {
+): Promise<CalendarBookingsResult> {
   const scanStart = rangeStart - LOOKBACK_MS;
   const now = Date.now();
   const caches = createCalendarCaches();
+  const truncationState = { truncated: false };
 
   const occurrenceScan = await listOccurrenceDocsByOrgWindow(ctx, {
     organizationId,
@@ -468,7 +504,7 @@ async function loadServiceCalendarBookings(
     limit: MAX_CANDIDATE_ROWS,
   });
   if (occurrenceScan.truncated) {
-    throw new ConvexError("Calendar range has too many items");
+    truncationState.truncated = true;
   }
   const occurrenceRows = occurrenceScan.rows;
   for (const occurrence of occurrenceRows) {
@@ -485,21 +521,30 @@ async function loadServiceCalendarBookings(
     Id<"bookings">,
     { booking: Doc<"bookings">; occurrence: Doc<"occurrences"> | null }
   >();
+  let candidateCapHit = false;
   for (const occurrence of overlappingOccurrences) {
+    if (candidateCapHit) break;
     const bookingScan = await listBookingDocsByOccurrence(ctx, {
       occurrenceId: occurrence._id,
       organizationId,
       limit: MAX_CANDIDATE_ROWS,
     });
     if (bookingScan.truncated) {
-      throw new ConvexError("Calendar range has too many items");
+      truncationState.truncated = true;
     }
     for (const booking of bookingScan.rows) {
       if (booking.organizationId !== organizationId) continue;
       caches.bookings.set(booking._id, booking);
-      candidates.set(booking._id, { booking, occurrence });
-      if (candidates.size > MAX_CANDIDATE_ROWS) {
-        throw new ConvexError("Calendar range has too many items");
+      if (!isServiceTabCandidateEligible(booking, actorProfileId, staffTier)) {
+        continue;
+      }
+      if (!candidates.has(booking._id)) {
+        if (candidates.size >= MAX_CANDIDATE_ROWS) {
+          truncationState.truncated = true;
+          candidateCapHit = true;
+          break;
+        }
+        candidates.set(booking._id, { booking, occurrence });
       }
     }
   }
@@ -511,22 +556,28 @@ async function loadServiceCalendarBookings(
     limit: MAX_CANDIDATE_ROWS,
   });
   if (lineScan.truncated) {
-    throw new ConvexError("Calendar range has too many items");
+    truncationState.truncated = true;
   }
-  for (const line of lineScan.rows) {
-    if (line.organizationId !== organizationId) continue;
-    if (!(line.startsAt < rangeEnd && line.endsAt > rangeStart)) continue;
-    const booking = await getBookingCached(
-      ctx,
-      caches,
-      line.bookingId,
-      organizationId,
-    );
-    if (!booking) continue;
-    if (!candidates.has(booking._id)) {
-      candidates.set(booking._id, { booking, occurrence: null });
-      if (candidates.size > MAX_CANDIDATE_ROWS) {
-        throw new ConvexError("Calendar range has too many items");
+  if (!candidateCapHit) {
+    for (const line of lineScan.rows) {
+      if (line.organizationId !== organizationId) continue;
+      if (!(line.startsAt < rangeEnd && line.endsAt > rangeStart)) continue;
+      const booking = await getBookingCached(
+        ctx,
+        caches,
+        line.bookingId,
+        organizationId,
+      );
+      if (!booking) continue;
+      if (!isServiceTabCandidateEligible(booking, actorProfileId, staffTier)) {
+        continue;
+      }
+      if (!candidates.has(booking._id)) {
+        if (candidates.size >= MAX_CANDIDATE_ROWS) {
+          truncationState.truncated = true;
+          break;
+        }
+        candidates.set(booking._id, { booking, occurrence: null });
       }
     }
   }
@@ -534,13 +585,7 @@ async function loadServiceCalendarBookings(
   const items: Array<CalendarBookingItemDto> = [];
   for (const candidate of candidates.values()) {
     const booking = candidate.booking;
-    if (booking.status === "cancelled" || booking.status === "rejected") {
-      continue;
-    }
-    const visible =
-      staffTier || booking.participantProfileId === actorProfileId;
-    if (!visible) continue;
-    if (!staffTier && !isMemberVisibleBooking(booking)) {
+    if (!isServiceTabCandidateEligible(booking, actorProfileId, staffTier)) {
       continue;
     }
 
@@ -567,6 +612,7 @@ async function loadServiceCalendarBookings(
         caches,
         booking._id,
         organizationId,
+        truncationState,
       );
       const first = lines[0];
       if (!first) continue;
@@ -605,20 +651,25 @@ async function loadServiceCalendarBookings(
       caches,
       booking.participantProfileId,
     );
-    pushCalendarItem(
-      items,
-      buildCalendarBookingItemDto({
-        _id: booking._id,
-        startTime,
-        endTime,
-        projectId: booking._id,
-        projectAlias: booking.title,
-        projectStatus: booking.status,
-        clientName,
-        serviceId,
-        resourceId: null,
-      }),
-    );
+    if (
+      !pushCalendarItem(
+        items,
+        buildCalendarBookingItemDto({
+          _id: booking._id,
+          startTime,
+          endTime,
+          projectId: booking._id,
+          projectAlias: booking.title,
+          projectStatus: booking.status,
+          clientName,
+          serviceId,
+          resourceId: null,
+        }),
+        truncationState,
+      )
+    ) {
+      break;
+    }
   }
 
   if (staffTier) {
@@ -639,25 +690,33 @@ async function loadServiceCalendarBookings(
         0,
         occurrence.capacity - occurrence.registeredCount,
       );
-      pushCalendarItem(
-        items,
-        buildCalendarBookingItemDto({
-          _id: `available-ws-${occurrence._id}`,
-          startTime: occurrence.startsAt,
-          endTime: occurrence.endsAt,
-          projectId: null,
-          projectAlias: eventType.name,
-          projectStatus: "approved",
-          clientName: availableSlotLabel(remaining),
-          serviceId: occurrence.eventTypeId,
-          resourceId: null,
-        }),
-      );
+      if (
+        !pushCalendarItem(
+          items,
+          buildCalendarBookingItemDto({
+            _id: `available-ws-${occurrence._id}`,
+            startTime: occurrence.startsAt,
+            endTime: occurrence.endsAt,
+            projectId: null,
+            projectAlias: eventType.name,
+            projectStatus: "approved",
+            clientName: availableSlotLabel(remaining),
+            serviceId: occurrence.eventTypeId,
+            resourceId: null,
+          }),
+          truncationState,
+        )
+      ) {
+        break;
+      }
     }
   }
 
   items.sort(compareCalendarItems);
-  return items;
+  return {
+    items,
+    truncated: truncationState.truncated,
+  };
 }
 
 async function loadResourceCalendarBookings(
@@ -667,10 +726,11 @@ async function loadResourceCalendarBookings(
   staffTier: boolean,
   rangeStart: number,
   rangeEnd: number,
-): Promise<Array<CalendarBookingItemDto>> {
+): Promise<CalendarBookingsResult> {
   const scanStart = rangeStart - LOOKBACK_MS;
   const now = Date.now();
   const caches = createCalendarCaches();
+  const truncationState = { truncated: false };
   const items: Array<CalendarBookingItemDto> = [];
   let redactedIndex = 0;
 
@@ -681,7 +741,7 @@ async function loadResourceCalendarBookings(
     limit: MAX_CANDIDATE_ROWS,
   });
   if (lineScan.truncated) {
-    throw new ConvexError("Calendar range has too many items");
+    truncationState.truncated = true;
   }
   for (const line of lineScan.rows) {
     if (line.organizationId !== organizationId) continue;
@@ -733,42 +793,52 @@ async function loadResourceCalendarBookings(
     const canSeeDetails =
       staffTier || booking.participantProfileId === actorProfileId;
     if (canSeeDetails) {
-      pushCalendarItem(
-        items,
-        buildCalendarBookingItemDto({
-          _id: line._id,
-          startTime: line.startsAt,
-          endTime: line.endsAt,
-          projectId: booking._id,
-          projectAlias: booking.title,
-          projectStatus: booking.status,
-          clientName: await getClientNameCached(
-            ctx,
-            caches,
-            booking.participantProfileId,
-          ),
-          serviceId,
-          resourceId: line.resourceId,
-        }),
-      );
+      if (
+        !pushCalendarItem(
+          items,
+          buildCalendarBookingItemDto({
+            _id: line._id,
+            startTime: line.startsAt,
+            endTime: line.endsAt,
+            projectId: booking._id,
+            projectAlias: booking.title,
+            projectStatus: booking.status,
+            clientName: await getClientNameCached(
+              ctx,
+              caches,
+              booking.participantProfileId,
+            ),
+            serviceId,
+            resourceId: line.resourceId,
+          }),
+          truncationState,
+        )
+      ) {
+        break;
+      }
     } else {
       // Redacted slot: expose only an opaque synthetic id, the booked time
       // window, and the resource occupied — never service, client, booking,
       // status, or raw line ids.
-      pushCalendarItem(
-        items,
-        buildCalendarBookingItemDto({
-          _id: `reserved-slot-${redactedIndex++}`,
-          startTime: line.startsAt,
-          endTime: line.endsAt,
-          projectId: null,
-          projectAlias: "Reserved Slot",
-          projectStatus: "pending",
-          clientName: "Reserved Slot",
-          serviceId: null,
-          resourceId: line.resourceId,
-        }),
-      );
+      if (
+        !pushCalendarItem(
+          items,
+          buildCalendarBookingItemDto({
+            _id: `reserved-slot-${redactedIndex++}`,
+            startTime: line.startsAt,
+            endTime: line.endsAt,
+            projectId: null,
+            projectAlias: "Reserved Slot",
+            projectStatus: "pending",
+            clientName: "Reserved Slot",
+            serviceId: null,
+            resourceId: line.resourceId,
+          }),
+          truncationState,
+        )
+      ) {
+        break;
+      }
     }
   }
 
@@ -780,9 +850,11 @@ async function loadResourceCalendarBookings(
       limit: MAX_CANDIDATE_ROWS,
     });
     if (occurrenceScan.truncated) {
-      throw new ConvexError("Calendar range has too many items");
+      truncationState.truncated = true;
     }
+    let outputCapped = false;
     for (const occurrence of occurrenceScan.rows) {
+      if (outputCapped) break;
       if (occurrence.organizationId !== organizationId) continue;
       if (occurrence.status !== "scheduled") continue;
       if (occurrence.startsAt < rangeStart || occurrence.startsAt >= rangeEnd) {
@@ -802,29 +874,35 @@ async function loadResourceCalendarBookings(
       );
       const label = availableSlotLabel(remaining);
       for (const resourceId of [...new Set(occurrence.resourceIds)]) {
-        // Placeholder expansion counts against the same output cap: one
-        // occurrence carrying many resources must fail closed, not emit
-        // more than `MAX_CANDIDATE_ROWS` items.
-        pushCalendarItem(
-          items,
-          buildCalendarBookingItemDto({
-            _id: `available-ws-${occurrence._id}-${resourceId}`,
-            startTime: occurrence.startsAt,
-            endTime: occurrence.endsAt,
-            projectId: null,
-            projectAlias: eventType.name,
-            projectStatus: "approved",
-            clientName: label,
-            serviceId: occurrence.eventTypeId,
-            resourceId,
-          }),
-        );
+        if (
+          !pushCalendarItem(
+            items,
+            buildCalendarBookingItemDto({
+              _id: `available-ws-${occurrence._id}-${resourceId}`,
+              startTime: occurrence.startsAt,
+              endTime: occurrence.endsAt,
+              projectId: null,
+              projectAlias: eventType.name,
+              projectStatus: "approved",
+              clientName: label,
+              serviceId: occurrence.eventTypeId,
+              resourceId,
+            }),
+            truncationState,
+          )
+        ) {
+          outputCapped = true;
+          break;
+        }
       }
     }
   }
 
   items.sort(compareCalendarItems);
-  return items;
+  return {
+    items,
+    truncated: truncationState.truncated,
+  };
 }
 
 /**
@@ -886,11 +964,14 @@ export async function getCalendarFrameForViewer(
 
   let resources: Array<CalendarFrameResourceDto> = [];
   if (staffTier) {
-    const resourceRows = await listResourceDocs(ctx, { organizationId });
-    if (resourceRows.length >= MAX_FRAME_RESOURCES) {
+    const resourceScan = await listResourceDocsPage(ctx, {
+      organizationId,
+      limit: MAX_FRAME_RESOURCES,
+    });
+    if (resourceScan.truncated) {
       truncated = true;
     }
-    resources = [...resourceRows]
+    resources = [...resourceScan.rows]
       .filter((resource) => resource.organizationId === organizationId)
       .sort(compareNameThenCreation)
       .map(buildCalendarFrameResourceDto);
@@ -906,22 +987,25 @@ export async function getCalendarFrameForViewer(
 }
 
 /**
- * Project bounded calendar items for an authorized viewer. Validates the
- * requested range (finite safe integers, end after start, at most 366 days)
- * before scanning. The services tab scans occurrences + bookings + booking
- * lines within the 31-day lookback window and includes staff-only available
- * workshop placeholders; the resources tab scans resource-bearing booking
- * lines and staff-only workshop resource placeholders, redacting non-owner
- * member slots to opaque synthetic ids. Both tabs enforce the candidate/line
- * caps in `MAX_CANDIDATE_ROWS`/`MAX_BOOKING_LINES` fail-closed: any scan
- * overflow throws `Calendar range has too many items` rather than returning a
- * silently truncated array, and items stay strict fixed-key DTOs sorted by
- * startTime then `_id` (no cursor field is exposed).
+ * Project bounded calendar items for an authorized viewer inside an explicit
+ * `{ items, truncated }` envelope. Validates the requested range (finite safe
+ * integers, end after start, at most 366 days) before scanning. The services
+ * tab scans occurrences + bookings + booking lines within the 31-day lookback
+ * window (pre-filtering cancelled/rejected/invisible bookings before filling
+ * the in-memory candidate map) and includes staff-only available workshop
+ * placeholders; the resources tab scans resource-bearing booking lines and
+ * staff-only workshop resource placeholders, redacting non-owner member slots
+ * to opaque synthetic ids. Both tabs enforce bounded candidate, line, and
+ * output caps (`MAX_CANDIDATE_ROWS`/`MAX_BOOKING_LINES`) with honest
+ * scan-cap semantics: any underlying `+1` index scan cap or 1000-item output
+ * cap sets `truncated: true` on the response envelope — even when `items` is
+ * empty `[]` after filtering — while every entry in `items` remains a strict
+ * 9-key allowlisted DTO sorted by `startTime` then `_id`.
  */
 export async function getCalendarBookingsForViewer(
   ctx: ReadCtx,
   args: GetCalendarBookingsArgs,
-): Promise<Array<CalendarBookingItemDto>> {
+): Promise<CalendarBookingsResult> {
   assertCalendarRange(args.startTime, args.endTime);
   if (args.tab === "services") {
     return await loadServiceCalendarBookings(

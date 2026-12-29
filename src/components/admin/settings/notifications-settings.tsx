@@ -2,8 +2,9 @@ import { api } from "@convex/_generated/api";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
-import { useEffect, useRef, useState } from "react";
+import { type SubmitEvent, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
 import { ErrorState } from "@/components/admin/shared/states";
 import { Button } from "@/components/ui/button";
 import {
@@ -21,7 +22,6 @@ import {
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
-import { errorMessage } from "./errors";
 
 function minutesToTime(minutes: number): string {
   const safe = Math.min(Math.max(Math.trunc(minutes), 0), 1439);
@@ -100,7 +100,7 @@ export function NotificationSettingsForm() {
     );
   }
 
-  if (settingsQuery.isError || !settings) {
+  if (settingsQuery.isError) {
     return (
       <Card>
         <CardHeader>
@@ -114,11 +114,7 @@ export function NotificationSettingsForm() {
           <FieldGroup>
             <ErrorState
               title="Couldn’t load notification settings"
-              message={
-                settingsQuery.isError
-                  ? errorMessage(settingsQuery.error)
-                  : "Notification settings unavailable."
-              }
+              message={errorMessage(settingsQuery.error)}
               onRetry={() => void settingsQuery.refetch()}
             />
           </FieldGroup>
@@ -127,7 +123,7 @@ export function NotificationSettingsForm() {
     );
   }
 
-  const handleSave = async (event: React.FormEvent) => {
+  const handleSave = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     const startMinute = timeToMinutes(startTime);
     const endMinute = timeToMinutes(endTime);
@@ -157,7 +153,11 @@ export function NotificationSettingsForm() {
   };
 
   return (
-    <form onSubmit={handleSave}>
+    <form
+      onSubmit={(event) => {
+        void handleSave(event);
+      }}
+    >
       <Card>
         <CardHeader>
           <CardTitle>
@@ -289,7 +289,7 @@ export function MyNotificationPreferences() {
     );
   }
 
-  if (prefsQuery.isError || !prefs) {
+  if (prefsQuery.isError) {
     return (
       <Card>
         <CardHeader>
@@ -303,11 +303,7 @@ export function MyNotificationPreferences() {
           <FieldGroup>
             <ErrorState
               title="Couldn’t load preferences"
-              message={
-                prefsQuery.isError
-                  ? errorMessage(prefsQuery.error)
-                  : "Preferences unavailable."
-              }
+              message={errorMessage(prefsQuery.error)}
               onRetry={() => void prefsQuery.refetch()}
             />
           </FieldGroup>
@@ -316,7 +312,7 @@ export function MyNotificationPreferences() {
     );
   }
 
-  const handleSave = async (event: React.FormEvent) => {
+  const handleSave = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     setBusy(true);
     try {
@@ -330,7 +326,11 @@ export function MyNotificationPreferences() {
   };
 
   return (
-    <form onSubmit={handleSave}>
+    <form
+      onSubmit={(event) => {
+        void handleSave(event);
+      }}
+    >
       <Card>
         <CardHeader>
           <CardTitle>

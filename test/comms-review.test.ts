@@ -1,11 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import {
-  applyQuietHours,
-  idempotencyKey,
-  retryBackoffSeconds,
-} from "../shared/notifications";
+import { idempotencyKey, retryBackoffSeconds } from "../shared/notifications";
 import {
   flushScheduledFunctions,
   resolveTestSubject,
@@ -278,35 +274,7 @@ describe("comms-review shared notifications kernel", () => {
     );
   });
 
-  test("quiethours and retry backoff validate inputs and document start===end", () => {
-    const quiet = {
-      startMinuteOfDay: 600,
-      endMinuteOfDay: 600,
-      offsetMinutes: 0,
-    };
-    const dayStart = Date.UTC(2026, 4, 2, 0, 0, 0);
-    expect(applyQuietHours(dayStart + 8 * 3_600_000, quiet)).toBe(
-      dayStart + 10 * 3_600_000,
-    );
-    expect(applyQuietHours(dayStart + 12 * 3_600_000, quiet)).toBe(
-      dayStart + 24 * 3_600_000 + 10 * 3_600_000,
-    );
-    expect(() =>
-      applyQuietHours(dayStart, { ...quiet, startMinuteOfDay: 1440 }),
-    ).toThrow(/startMinuteOfDay/);
-    expect(() =>
-      applyQuietHours(dayStart, { ...quiet, endMinuteOfDay: -1 }),
-    ).toThrow(/endMinuteOfDay/);
-    expect(() =>
-      applyQuietHours(dayStart, { ...quiet, offsetMinutes: 1000 }),
-    ).toThrow(/offsetMinutes/);
-    expect(() =>
-      applyQuietHours(Number.NaN, {
-        ...quiet,
-        startMinuteOfDay: 0,
-        endMinuteOfDay: 60,
-      }),
-    ).toThrow(/ts/);
+  test("retry backoff validates inputs", () => {
     expect(retryBackoffSeconds(0)).toBe(30);
     expect(retryBackoffSeconds(2, { baseSeconds: 10, maxSeconds: 25 })).toBe(
       25,
@@ -495,63 +463,73 @@ describe("comms-review chat moderation fail-closed", () => {
             visibleList.find((m) => m._id === cleanSent.messageId),
           ).toMatchObject({ content: "clean message" });
 
-          // Direct provider action: flagged hides; empty/short results retry
+          // Production worker: flagged hides; empty/short results retry
           // hidden and finally transition to failed on the final attempt.
-          const flaggedId = await ctx.t.run((c) =>
-            c.db.insert("commsMessages", {
+          responseKind = "flagged";
+          const flaggedSent = await ctx.tMaker.mutation(
+            api.comms.chat.sendMessage,
+            {
               organizationId,
               conversationId,
               threadId,
-              senderKind: "user",
-              senderProfileId: harleyId,
               content: "flag me",
-              moderationStatus: "pending",
-              createdAt: Date.now(),
-            }),
+            },
           );
-          responseKind = "flagged";
-          await ctx.t.action(internal.comms.chat.moderateMessage, {
-            messageId: flaggedId,
-            attempt: 0,
-          });
+          await flushScheduledFunctions(ctx.t);
           const flaggedRow = await ctx.t.run((c) =>
-            c.db.get("commsMessages", flaggedId),
+            c.db.get("commsMessages", flaggedSent.messageId),
           );
           expect(flaggedRow?.moderationStatus).toBe("flagged");
           expect(flaggedRow?.moderationCategory).toBeTruthy();
 
           for (const kind of ["empty", "malformed"] as const) {
             responseKind = kind;
-            const badId = await ctx.t.run((c) =>
-              c.db.insert("commsMessages", {
+            const badSent = await ctx.tMaker.mutation(
+              api.comms.chat.sendMessage,
+              {
                 organizationId,
                 conversationId,
                 threadId,
-                senderKind: "user",
-                senderProfileId: harleyId,
                 content: `bad ${kind}`,
-                moderationStatus: "pending",
-                createdAt: Date.now(),
-              }),
+              },
             );
-            await ctx.t.action(internal.comms.chat.moderateMessage, {
-              messageId: badId,
-              attempt: 0,
-            });
-            let row = await ctx.t.run((c) => c.db.get("commsMessages", badId));
+            const findTask = async () => {
+              const task = await ctx.t.run((c) =>
+                c.db
+                  .query("moderationTasks")
+                  .withIndex("by_target_status", (q) =>
+                    q
+                      .eq("targetType", "commsMessage")
+                      .eq("targetId", badSent.messageId),
+                  )
+                  .first(),
+              );
+              if (!task) throw new Error("missing chat moderation task");
+              return task;
+            };
+            const firstTask = await findTask();
+            await ctx.t.action(
+              internal.content.moderationQueue.processModerationTask,
+              { taskId: firstTask._id },
+            );
+            let row = await ctx.t.run((c) =>
+              c.db.get("commsMessages", badSent.messageId),
+            );
             expect(row?.moderationStatus).toBe("pending");
-            await ctx.t.action(internal.comms.chat.moderateMessage, {
-              messageId: badId,
-              attempt: 1,
-            });
-            row = await ctx.t.run((c) => c.db.get("commsMessages", badId));
-            expect(row?.moderationStatus).toBe("pending");
-            await ctx.t.action(internal.comms.chat.moderateMessage, {
-              messageId: badId,
-              attempt: 2,
-            });
-            row = await ctx.t.run((c) => c.db.get("commsMessages", badId));
-            expect(row?.moderationStatus).toBe("failed");
+            for (const expected of ["pending", "failed"] as const) {
+              const task = await findTask();
+              await ctx.t.run((c) =>
+                c.db.patch("moderationTasks", task._id, { nextAttemptAt: 0 }),
+              );
+              await ctx.t.action(
+                internal.content.moderationQueue.processModerationTask,
+                { taskId: task._id },
+              );
+              row = await ctx.t.run((c) =>
+                c.db.get("commsMessages", badSent.messageId),
+              );
+              expect(row?.moderationStatus).toBe(expected);
+            }
           }
         });
       });
@@ -844,7 +822,8 @@ describe("comms-review presence listing and purge", () => {
     expect(remaining[0]?.userProfileId).toBe(harleyId);
     expect(remaining[0]?.expiresAt).toBeGreaterThan(purgeNow);
 
-    // Heartbeat opportunistically purges expired rows too.
+    // Heartbeat must not purge unrelated expired rows on the hot write path,
+    // and listing still excludes expired rows; the dedicated purge clears them.
     await ctx.t.run(async (c) => {
       for (let i = 0; i < 8; i++) {
         await c.db.insert("commsPresence", {
@@ -856,7 +835,7 @@ describe("comms-review presence listing and purge", () => {
         });
       }
     });
-    await ctx.tMaker.mutation(api.comms.presence.heartbeat, {
+    await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
       organizationId,
       conversationId,
     });
@@ -867,7 +846,19 @@ describe("comms-review presence listing and purge", () => {
         .collect();
       return rows.length;
     });
-    expect(expiredAfterHeartbeat).toBe(0);
+    expect(expiredAfterHeartbeat).toBe(8);
+    const listedAfterHeartbeat = await ctx.tMaker.query(
+      api.comms.presence.listPresence,
+      { organizationId, conversationId },
+    );
+    expect(listedAfterHeartbeat.map((row) => row.userProfileId)).toEqual([
+      harleyId,
+    ]);
+    const purgedAfterHeartbeat = await ctx.t.mutation(
+      internal.comms.presence.purgeExpiredPresence,
+      { now: Date.now(), limit: 500 },
+    );
+    expect(purgedAfterHeartbeat.removed).toBe(8);
   });
 });
 

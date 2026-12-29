@@ -9,15 +9,18 @@ import {
 export const Route = createFileRoute("/admin/chat")({
   loader: async ({ context }) => {
     await Promise.allSettled([
-      context.queryClient.ensureQueryData(
-        convexQuery(api.comms.chat.listConversations, {}),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.identity.memberships.listMembers, {}),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.identity.profiles.getMyProfile, {}),
-      ),
+      context.queryClient.query({
+        ...convexQuery(api.comms.chat.listConversations, {}),
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.identity.memberships.listMembers, {}),
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.identity.profiles.getMyProfile, {}),
+        staleTime: "static",
+      }),
     ]);
   },
   head: () => ({

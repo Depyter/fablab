@@ -283,8 +283,9 @@ describe("notify provider-status reconciliation sweep", () => {
       await ctx.t.run((c) => c.db.query("auditEvents").collect()),
     ).toHaveLength(2);
 
-    // Terminal stored status must never regress even if the provider reports
-    // a later success status when the single-delivery hook is called directly.
+    // Terminal stored status is short-circuited BEFORE any provider status
+    // call when the single-delivery hook is invoked directly: no Resend I/O,
+    // no regression.
     const { adapter: terminalAdapter, calls: terminalCalls } =
       makeStatusAdapter(() => ({ status: "delivered" }));
     const terminalResult = await ctx.t.run((c) =>
@@ -294,8 +295,8 @@ describe("notify provider-status reconciliation sweep", () => {
         { resend: terminalAdapter },
       ),
     );
-    expect(terminalResult?.updated).toBe(false);
-    expect(terminalCalls).toEqual(["re_msg_terminal"]);
+    expect(terminalResult).toBeNull();
+    expect(terminalCalls).toEqual([]);
     expect(
       await ctx.t.run((c) =>
         c.db.get("notificationDeliveries", terminalDelivery),

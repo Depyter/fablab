@@ -9,6 +9,7 @@
     "ignoreUnknown": false,
     "includes": [
       "**",
+      "!!.cloudflare",
       "!!.output",
       "!!.vinxi",
       "!!(private)old",
@@ -21,6 +22,29 @@
       "!!node_modules"
     ]
   },
+  "plugins": [
+    {
+      "path": "./biome-plugins/no-shared-nondeterminism.grit",
+      "includes": ["shared/**/*.{ts,tsx}", "!shared/**/*.test.{ts,tsx}"]
+    },
+    {
+      "path": "./biome-plugins/no-direct-storage.grit",
+      "includes": [
+        "convex/**/*.{ts,tsx}",
+        "!convex/filesGateway/service/**/*.{ts,tsx}",
+        "!convex/admin/dummyData.ts"
+      ]
+    },
+    {
+      "path": "./biome-plugins/no-double-cast.grit",
+      "includes": [
+        "convex/**/*.{ts,tsx}",
+        "shared/**/*.{ts,tsx}",
+        "src/**/*.{ts,tsx}",
+        "!**/*.test.{ts,tsx}"
+      ]
+    }
+  ],
   "formatter": {
     "enabled": true,
     "formatWithErrors": false,
@@ -38,15 +62,47 @@
     "enabled": true,
     "rules": {
       "preset": "recommended",
-      "correctness": {
-        "noChildrenProp": "off"
+      "complexity": {
+        "noForEach": "error"
       },
-      "suspicious": {
-        "noExplicitAny": "error",
-        "noTsIgnore": "error"
+      "correctness": {
+        "noInvalidUseBeforeDeclaration": "error",
+        "noNestedComponentDefinitions": "error",
+        "noUndeclaredDependencies": "error",
+        "noUnusedFunctionParameters": "error",
+        "noUnusedPrivateClassMembers": "error"
+      },
+      "nursery": {
+        "noFloatingPromises": "error",
+        "noMisusedPromises": "error",
+        "noTailwindConflictingClasses": "error",
+        "noTailwindLegacyUtilities": "error",
+        "noUselessAwait": "error",
+        "useExhaustiveSwitchCases": "error",
+        "useReactCompiler": "error"
       },
       "style": {
-        "noNonNullAssertion": "error"
+        "noNonNullAssertion": "error",
+        "noParameterAssign": "error",
+        "useThrowNewError": "error",
+        "useThrowOnlyError": "error"
+      },
+      "suspicious": {
+        "noConsole": {
+          "level": "error",
+          "options": {
+            "allow": ["warn", "error"]
+          }
+        },
+        "noDuplicateTestHooks": "error",
+        "noEvolvingTypes": "error",
+        "noExplicitAny": "error",
+        "noExportsInTest": "error",
+        "noFocusedTests": "error",
+        "noLeakedRender": "error",
+        "noSkippedTests": "error",
+        "noTsIgnore": "error",
+        "noVar": "error"
       }
     }
   },
@@ -84,6 +140,26 @@
   },
   "overrides": [
     {
+      "includes": ["shared/**/*.{ts,tsx}", "src/**/*.{ts,tsx}"],
+      "linter": {
+        "rules": {
+          "suspicious": {
+            "noImportCycles": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["scripts/**/*.{js,mjs,cjs,ts}"],
+      "linter": {
+        "rules": {
+          "suspicious": {
+            "noConsole": "off"
+          }
+        }
+      }
+    },
+    {
       "includes": ["convex/**/*.{ts,tsx}"],
       "linter": {
         "rules": {
@@ -93,9 +169,9 @@
               "options": {
                 "patterns": [
                   {
-                    "group": ["*/_generated/server"],
-                    "importNamePattern": "query|mutation",
-                    "message": "Use authz wrappers from convex/lib/authz.ts for queries and mutations."
+                    "group": ["**/_generated/server", "*/_generated/server"],
+                    "importNamePattern": "query|mutation|action",
+                    "message": "Use authz wrappers from convex/lib/authz.ts for queries, mutations, and actions."
                   }
                 ]
               }
@@ -121,11 +197,17 @@
           "suspicious": {
             "noDocumentCookie": "off",
             "noDoubleEquals": "off",
-            "noArrayIndexKey": "off"
+            "noArrayIndexKey": "off",
+            "noLeakedRender": "off"
           },
           "correctness": {
             "noComponentHookFactories": "off",
+            "noNestedComponentDefinitions": "off",
             "useExhaustiveDependencies": "off"
+          },
+          "nursery": {
+            "noTailwindLegacyUtilities": "off",
+            "useReactCompiler": "off"
           },
           "a11y": {
             "useSemanticElements": "off",

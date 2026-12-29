@@ -31,20 +31,17 @@ import {
 } from "../../filesGateway/service";
 import { writeAudit } from "../../lib/audit";
 import {
+  compareByCreationDesc,
+  resolveScanLimit,
+  resolveSortOrder,
+} from "../../lib/invariants";
+import {
   isModerationVisible,
   type ModerationStatus,
 } from "../../lib/moderationState";
+import { decodeJsonCursorObject } from "../../lib/pagination";
 
 const MAX_CATALOG_LIST = 500;
-/**
- * Absolute scanned-row safety bound for non-staff viewer lists. The
- * returned-row cap is `MAX_CATALOG_LIST`; this bound caps how many raw
- * (mostly moderation-hidden) rows one listing may scan before failing
- * closed.
- */
-const MAX_CATALOG_VIEWER_SCAN = 10000;
-const CATALOG_VIEWER_BATCH = 100;
-const MAX_CATALOG_BULK_IDS = 500;
 /** Hard cap for bounded stock ledger scans/counts. */
 export const MAX_STOCK_MOVEMENT_SCAN = 2000;
 const MAX_STOCK_MOVEMENT_LIST_SCAN = 500;
@@ -124,7 +121,9 @@ async function resolveMaterialImage(
   material: Doc<"catalogMaterials">,
 ): Promise<MaterialImageDto | null> {
   if (!material.imageFileId) return null;
-  const ref = await resolveFileRefForStorageId(ctx, material.imageFileId);
+  const ref = await resolveFileRefForStorageId(ctx, material.imageFileId, {
+    expectedOrganizationId: material.organizationId,
+  });
   if (!ref || ref.url === null) return null;
   return {
     fileId: ref.fileId,
@@ -198,24 +197,6 @@ async function requireMaterialInOrganization(
   return material;
 }
 
-/**
- * List raw catalog material documents for an organization using the bounded
- * `by_org_category` scan (max 500 rows). Intended as a source helper for other
- * domains; moderation visibility filtering, DTO projection, and image URLs are
- * applied by `listMaterialsForViewer`.
- */
-export async function listMaterialDocs(
-  ctx: ReadCtx,
-  args: { organizationId: Id<"organizations"> },
-): Promise<Array<Doc<"catalogMaterials">>> {
-  return await ctx.db
-    .query("catalogMaterials")
-    .withIndex("by_org_category", (q) =>
-      q.eq("organizationId", args.organizationId),
-    )
-    .take(MAX_CATALOG_LIST);
-}
-
 /** Arguments for bounded material page scans. */
 export interface ListMaterialDocsPageArgs {
   organizationId: Id<"organizations">;
@@ -240,16 +221,7 @@ interface MaterialPageCursor {
 }
 
 function decodeMaterialPageCursor(raw: string): MaterialPageCursor {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new ConvexError("Invalid material page cursor");
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new ConvexError("Invalid material page cursor");
-  }
-  const obj = parsed as Record<string, unknown>;
+  const obj = decodeJsonCursorObject(raw, "material page cursor");
   if (
     typeof obj.category !== "string" ||
     typeof obj.creationTime !== "number" ||
@@ -283,12 +255,7 @@ export async function listMaterialDocsPage(
   ctx: ReadCtx,
   args: ListMaterialDocsPageArgs,
 ): Promise<ListMaterialDocsPageResult> {
-  const limit = args.limit ?? MAX_CATALOG_LIST;
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_CATALOG_LIST) {
-    throw new ConvexError(
-      `limit must be an integer in [1, ${MAX_CATALOG_LIST}]`,
-    );
-  }
+  const limit = resolveScanLimit(args.limit, MAX_CATALOG_LIST);
   const cursor =
     args.cursor !== undefined ? decodeMaterialPageCursor(args.cursor) : null;
   let raw: Array<Doc<"catalogMaterials">>;
@@ -351,69 +318,6 @@ export async function listMaterialDocsPage(
       ? { nextCursor: encodeMaterialPageCursor(last) }
       : {}),
   };
-}
-
-/**
- * Load multiple catalog materials scoped to an organization.
- *
- * The result is positionally aligned with `materialIds`; entries are `null`
- * when the material is missing or belongs to another organization. Input is
- * bounded to 500 ids with fail-closed overflow. Cross-domain callers should
- * use this source helper instead of reading `catalogMaterials` directly.
- */
-export async function getMaterialsByIds(
-  ctx: ReadCtx,
-  args: {
-    organizationId: Id<"organizations">;
-    materialIds: ReadonlyArray<Id<"catalogMaterials">>;
-  },
-): Promise<Array<Doc<"catalogMaterials"> | null>> {
-  if (args.materialIds.length > MAX_CATALOG_BULK_IDS) {
-    throw new ConvexError(
-      `materialIds must contain at most ${MAX_CATALOG_BULK_IDS} ids`,
-    );
-  }
-  const out: Array<Doc<"catalogMaterials"> | null> = [];
-  for (const materialId of args.materialIds) {
-    out.push(
-      await getMaterialById(ctx, {
-        organizationId: args.organizationId,
-        materialId,
-      }),
-    );
-  }
-  return out;
-}
-
-/**
- * Load existing catalog materials for multiple ids scoped to an organization,
- * in deduped input order, omitting missing or cross-organization rows. Input
- * is bounded to 500 ids with fail-closed overflow.
- */
-export async function listMaterialsByIds(
-  ctx: ReadCtx,
-  args: {
-    organizationId: Id<"organizations">;
-    materialIds: ReadonlyArray<Id<"catalogMaterials">>;
-  },
-): Promise<Array<Doc<"catalogMaterials">>> {
-  if (args.materialIds.length > MAX_CATALOG_BULK_IDS) {
-    throw new ConvexError(
-      `materialIds must contain at most ${MAX_CATALOG_BULK_IDS} ids`,
-    );
-  }
-  const seen = new Set<Id<"catalogMaterials">>();
-  const out: Array<Doc<"catalogMaterials">> = [];
-  for (const materialId of args.materialIds) {
-    if (seen.has(materialId)) continue;
-    seen.add(materialId);
-    const material = await getMaterialById(ctx, {
-      organizationId: args.organizationId,
-      materialId,
-    });
-    if (material) out.push(material);
-  }
-  return out;
 }
 
 /** Arguments for `applyMaterialModerationState`. */
@@ -700,7 +604,9 @@ export async function applyStockDelta(
   args: ApplyStockDeltaArgs,
 ): Promise<number> {
   if (!Number.isSafeInteger(args.deltaMilli) || args.deltaMilli === 0) {
-    throw new ConvexError("deltaMilli must be a non-zero safe integer");
+    throw new ConvexError(
+      "Stock adjustment amount must be a non-zero whole number",
+    );
   }
   if (args.referenceId !== undefined) {
     if (
@@ -712,21 +618,20 @@ export async function applyStockDelta(
         `referenceId must be a non-empty string of at most ${MAX_REFERENCE_ID_LENGTH} characters`,
       );
     }
-    const prior = await ctx.db
+    const existing = await ctx.db
       .query("stockMovements")
-      .withIndex("by_material", (q) => q.eq("materialId", args.material._id))
-      .take(MAX_STOCK_MOVEMENT_SCAN + 1);
-    if (prior.length > MAX_STOCK_MOVEMENT_SCAN) {
-      throw new ConvexError(
-        `Too many stock movements to verify referenceId (max ${MAX_STOCK_MOVEMENT_SCAN})`,
-      );
-    }
-    if (prior.some((m) => m.referenceId === args.referenceId)) {
+      .withIndex("by_material_reference", (q) =>
+        q
+          .eq("materialId", args.material._id)
+          .eq("referenceId", args.referenceId),
+      )
+      .first();
+    if (existing) {
       throw new ConvexError(`Duplicate stock reference: ${args.referenceId}`);
     }
   }
   if (!Number.isSafeInteger(args.material.currentStockMilli)) {
-    throw new ConvexError("Material currentStockMilli must be a safe integer");
+    throw new ConvexError("Current stock balance is invalid");
   }
   let next: number;
   try {
@@ -781,22 +686,10 @@ export async function listStockMovementDocsByMaterial(
   ctx: ReadCtx,
   args: ListStockMovementDocsByMaterialArgs,
 ): Promise<Array<Doc<"stockMovements">>> {
-  const order = args.order ?? "desc";
-  if (order !== "asc" && order !== "desc") {
-    throw new ConvexError("order must be asc or desc");
-  }
+  const order = resolveSortOrder(args.order, "desc");
   let rows: Array<Doc<"stockMovements">>;
   if (args.limit !== undefined) {
-    const limit = args.limit;
-    if (
-      !Number.isSafeInteger(limit) ||
-      limit < 1 ||
-      limit > MAX_STOCK_MOVEMENT_SCAN
-    ) {
-      throw new ConvexError(
-        `limit must be an integer in [1, ${MAX_STOCK_MOVEMENT_SCAN}]`,
-      );
-    }
+    const limit = resolveScanLimit(args.limit, MAX_STOCK_MOVEMENT_SCAN);
     rows = await ctx.db
       .query("stockMovements")
       .withIndex("by_material", (q) => q.eq("materialId", args.materialId))
@@ -878,23 +771,6 @@ export async function sumStockMovementsForMaterialWithStats(
     );
   }
   return { total: Number(totalBig), scanned: movements.length };
-}
-
-/**
- * Sum a material's stock ledger deltas, failing closed on >2000 movements,
- * cross-material rows, non-safe-integer deltas, or summed totals outside the
- * safe-integer range. When `organizationId` is provided, any ledger row owned
- * by another organization also fails closed instead of being silently ignored.
- */
-export async function sumStockMovementsForMaterial(
-  ctx: ReadCtx,
-  args: {
-    materialId: Id<"catalogMaterials">;
-    organizationId?: Id<"organizations">;
-  },
-): Promise<number> {
-  const result = await sumStockMovementsForMaterialWithStats(ctx, args);
-  return result.total;
 }
 
 export interface AdjustStockArgs {
@@ -1070,75 +946,150 @@ export async function deleteMaterial(
 export interface ListMaterialsForViewerArgs {
   organizationId: Id<"organizations">;
   viewerIsStaff: boolean;
+  /** Optional page cap in [1, 500]; defaults to 500. */
+  limit?: number;
+}
+
+/** Arguments for cursor-paginated viewer material listings. */
+export interface ListMaterialsForViewerPageArgs
+  extends ListMaterialsForViewerArgs {
+  /** Opaque continuation cursor from a previous page's `nextCursor`. */
+  cursor?: string;
+}
+
+/** Bounded cursor-paginated result for viewer material listings. */
+export interface ListMaterialsForViewerPageResult {
+  items: MaterialDto[];
+  truncated: boolean;
+  hasMore: boolean;
+  nextCursor?: string;
 }
 
 /**
- * Collect up to `MAX_CATALOG_LIST` moderation-visible materials for a
- * non-staff viewer by paging the `by_org_category` index with the
- * `listMaterialDocsPage` keyset (category, creation time, id) in batches,
- * so hidden pending/flagged rows never consume the returned-row cap and
- * the category/creation order matches the raw list order. Scanning more
- * than `MAX_CATALOG_VIEWER_SCAN` raw rows fails closed.
+ * Bounded indexed page of moderation-visible (`clean`) materials for a
+ * non-staff viewer using `by_org_moderation_category`, preserving
+ * `(category, _creationTime, _id)` ascending order with `+1` look-ahead and
+ * O(limit) reads regardless of how many hidden/pending rows exist.
  */
-async function listVisibleMaterialDocsForViewer(
+async function listVisibleMaterialDocsPage(
   ctx: ReadCtx,
-  args: { organizationId: Id<"organizations"> },
-): Promise<Array<Doc<"catalogMaterials">>> {
-  const visible: Array<Doc<"catalogMaterials">> = [];
-  let scanned = 0;
-  let cursor: string | undefined;
-  while (visible.length < MAX_CATALOG_LIST) {
-    const page = await listMaterialDocsPage(ctx, {
-      organizationId: args.organizationId,
-      limit: CATALOG_VIEWER_BATCH,
-      ...(cursor !== undefined ? { cursor } : {}),
-    });
-    scanned += page.rows.length;
-    if (scanned > MAX_CATALOG_VIEWER_SCAN) {
-      throw new ConvexError(
-        `Too many catalog materials to list for viewer (max ${MAX_CATALOG_VIEWER_SCAN} scanned)`,
-      );
+  args: ListMaterialDocsPageArgs,
+): Promise<ListMaterialDocsPageResult> {
+  const limit = resolveScanLimit(args.limit, MAX_CATALOG_LIST);
+  const cursor =
+    args.cursor !== undefined ? decodeMaterialPageCursor(args.cursor) : null;
+  let raw: Array<Doc<"catalogMaterials">>;
+  if (cursor === null) {
+    raw = await ctx.db
+      .query("catalogMaterials")
+      .withIndex("by_org_moderation_category", (q) =>
+        q
+          .eq("organizationId", args.organizationId)
+          .eq("moderationStatus", "clean"),
+      )
+      .order("asc")
+      .take(limit + 1);
+  } else {
+    const sameCategory = await ctx.db
+      .query("catalogMaterials")
+      .withIndex("by_org_moderation_category", (q) =>
+        q
+          .eq("organizationId", args.organizationId)
+          .eq("moderationStatus", "clean")
+          .eq("category", cursor.category)
+          .gte("_creationTime", cursor.creationTime),
+      )
+      .order("asc")
+      // Keyset cursor tie-break skips same-time rows at/before the cursor id.
+      // eslint-disable-next-line @convex-dev/no-filter-in-query
+      .filter((q) =>
+        q.or(
+          q.gt(q.field("_creationTime"), cursor.creationTime),
+          q.and(
+            q.eq(q.field("_creationTime"), cursor.creationTime),
+            q.gt(q.field("_id"), cursor.id),
+          ),
+        ),
+      )
+      .take(limit + 1);
+    if (sameCategory.length > limit) {
+      raw = sameCategory;
+    } else {
+      const remaining = Math.min(limit - sameCategory.length, MAX_CATALOG_LIST);
+      const laterCategories = await ctx.db
+        .query("catalogMaterials")
+        .withIndex("by_org_moderation_category", (q) =>
+          q
+            .eq("organizationId", args.organizationId)
+            .eq("moderationStatus", "clean")
+            .gt("category", cursor.category),
+        )
+        .order("asc")
+        .take(remaining + 1);
+      raw = [...sameCategory, ...laterCategories];
     }
-    for (const row of page.rows) {
-      if (isModerationVisible(row.moderationStatus)) {
-        visible.push(row);
-        if (visible.length >= MAX_CATALOG_LIST) break;
-      }
-    }
-    if (!page.truncated) break;
-    if (page.nextCursor === undefined) {
-      throw new ConvexError(
-        "Catalog material page is truncated without a continuation cursor",
-      );
-    }
-    cursor = page.nextCursor;
   }
-  return visible;
+  const visible = raw.filter((row) =>
+    isModerationVisible(row.moderationStatus),
+  );
+  const truncated = visible.length > limit;
+  const rows = truncated ? visible.slice(0, limit) : visible;
+  const last = rows[rows.length - 1];
+  return {
+    rows,
+    truncated,
+    ...(truncated && last !== undefined
+      ? { nextCursor: encodeMaterialPageCursor(last) }
+      : {}),
+  };
 }
 
 /**
- * Bounded list query for a viewer: staff keep the existing documented cap
- * (first `MAX_CATALOG_LIST` raw rows, all moderation states, metadata plus
- * stock/cost/threshold fields); non-staff collect only publicly visible
- * materials up to the same returned-row cap via keyset batches, so hidden
- * rows cannot displace visible ones, with the reduced DTO and metadata
- * stripped. Image references resolve through the files gateway.
+ * Cursor-paginated viewer material list with honest `+1` look-ahead
+ * truncation for both staff (`by_org_category`) and non-staff
+ * (`by_org_moderation_category`). Non-staff never scan hidden rows and never
+ * starve behind pending/flagged entries.
+ */
+export async function listMaterialsForViewerPage(
+  ctx: ReadStorageCtx,
+  args: ListMaterialsForViewerPageArgs,
+): Promise<ListMaterialsForViewerPageResult> {
+  const page = args.viewerIsStaff
+    ? await listMaterialDocsPage(ctx, {
+        organizationId: args.organizationId,
+        limit: args.limit,
+        cursor: args.cursor,
+      })
+    : await listVisibleMaterialDocsPage(ctx, {
+        organizationId: args.organizationId,
+        limit: args.limit,
+        cursor: args.cursor,
+      });
+  const items: MaterialDto[] = [];
+  for (const r of page.rows) {
+    const image = await resolveMaterialImage(ctx, r);
+    items.push(toDto(r, args.viewerIsStaff, image));
+  }
+  return {
+    items,
+    truncated: page.truncated,
+    hasMore: page.truncated,
+    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
+  };
+}
+
+/**
+ * Bounded list query for a viewer: returns the first page (up to `limit`,
+ * default `MAX_CATALOG_LIST`) of viewer-visible materials without crashing or
+ * scanning hidden rows for non-staff. Callers needing truncation metadata or
+ * subsequent pages should use `listMaterialsForViewerPage`.
  */
 export async function listMaterialsForViewer(
   ctx: ReadStorageCtx,
   args: ListMaterialsForViewerArgs,
 ): Promise<MaterialDto[]> {
-  const visible = args.viewerIsStaff
-    ? await listMaterialDocs(ctx, { organizationId: args.organizationId })
-    : await listVisibleMaterialDocsForViewer(ctx, {
-        organizationId: args.organizationId,
-      });
-  const out = [];
-  for (const r of visible) {
-    const image = await resolveMaterialImage(ctx, r);
-    out.push(toDto(r, args.viewerIsStaff, image));
-  }
-  return out;
+  const page = await listMaterialsForViewerPage(ctx, args);
+  return page.items;
 }
 
 export interface GetMaterialForViewerArgs {
@@ -1204,7 +1155,7 @@ export async function listStockMovements(
   }
   return movements
     .filter((m) => m.organizationId === args.organizationId)
-    .sort((a, b) => b._creationTime - a._creationTime)
+    .sort(compareByCreationDesc)
     .slice(0, 100);
 }
 

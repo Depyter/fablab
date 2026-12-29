@@ -1,6 +1,6 @@
-// Pure notification-scheduling math: reminder times, quiet hours,
-// batching/coalescing windows, retry backoff, idempotency keys.
-// Sending (email/SMS/push) is an adapter concern outside the kernel.
+// Pure notification-scheduling math: reminder times, retry backoff, and
+// idempotency keys. Sending (email/SMS/push) is an adapter concern outside
+// the kernel.
 
 export interface ReminderSpec {
   /** Fire this many minutes before the event/reference time. */
@@ -39,73 +39,6 @@ export function computeReminderTimes(
     out.push({ ...r, fireAt });
   }
   return out.sort((a, b) => a.fireAt - b.fireAt);
-}
-
-export interface QuietHours {
-  startMinuteOfDay: number; // local, 0..1439
-  endMinuteOfDay: number; // local, 0..1439 (may be <= start for overnight windows)
-  offsetMinutes: number; // fixed zone offset for the recipient/org
-}
-
-const DAY_MS = 86_400_000;
-
-/**
- * If `ts` falls inside quiet hours (local time at the fixed offset),
- * returns the instant quiet hours end; otherwise returns `ts` unchanged.
- * Overnight windows (end <= start) wrap past midnight.
- */
-export function applyQuietHours(ts: number, quiet: QuietHours): number {
-  if (typeof ts !== "number" || !Number.isSafeInteger(ts)) {
-    throw new Error("ts must be an integer epoch-ms timestamp");
-  }
-  if (quiet === null || typeof quiet !== "object") {
-    throw new Error("quiet hours must be an object");
-  }
-  const { startMinuteOfDay: s, endMinuteOfDay: e, offsetMinutes } = quiet;
-  if (!Number.isSafeInteger(s) || s < 0 || s > 1439) {
-    throw new Error("startMinuteOfDay must be an integer in [0, 1439]");
-  }
-  if (!Number.isSafeInteger(e) || e < 0 || e > 1439) {
-    throw new Error("endMinuteOfDay must be an integer in [0, 1439]");
-  }
-  if (
-    !Number.isSafeInteger(offsetMinutes) ||
-    offsetMinutes < -14 * 60 ||
-    offsetMinutes > 14 * 60
-  ) {
-    throw new Error("offsetMinutes must be an integer in [-840, 840]");
-  }
-  const off = offsetMinutes * 60_000;
-  const local = ts + off;
-  const dayStart = Math.floor(local / DAY_MS) * DAY_MS;
-  const minuteOfDay = Math.floor((local - dayStart) / 60_000);
-  // Policy: start === end means a full-day quiet window (everything defers
-  // to the next occurrence of that boundary), never "disabled".
-  const inQuiet =
-    s === e
-      ? true
-      : e > s
-        ? minuteOfDay >= s && minuteOfDay < e
-        : minuteOfDay >= s || minuteOfDay < e;
-  if (!inQuiet) return ts;
-
-  let endDayStart = dayStart;
-  if (e > s && s !== e) {
-    // same-day window: ends today at e (minuteOfDay >= s guaranteed when inQuiet)
-  } else if (minuteOfDay >= s) {
-    endDayStart = dayStart + DAY_MS; // ends tomorrow at the boundary
-  }
-  return endDayStart + e * 60_000 - off;
-}
-
-/** Groups event timestamps by key + fixed-size time bucket (for digest/coalescing decisions). */
-export function coalesceBucket(ts: number, windowMinutes: number): number {
-  if (!Number.isInteger(windowMinutes) || windowMinutes < 1) {
-    throw new Error(
-      `windowMinutes must be a positive integer, got ${windowMinutes}`,
-    );
-  }
-  return Math.floor(ts / (windowMinutes * 60_000));
 }
 
 /** Deterministic exponential backoff in seconds: base * 2^attempt, capped. No jitter (caller adds it). */
@@ -149,12 +82,11 @@ export function idempotencyKey(parts: string[]): string {
     };
     mix(0xffff); // stream header
     for (const part of parts) {
-      const text = String(part);
-      const length = text.length;
+      const length = part.length;
       mix(0x0001); // part marker
       mix(length & 0xffff);
       mix(Math.floor(length / 0x10000) & 0xffff);
-      for (let i = 0; i < text.length; i++) mix(text.charCodeAt(i));
+      for (let i = 0; i < part.length; i++) mix(part.charCodeAt(i));
     }
     out += hash.toString(16).padStart(8, "0");
   }

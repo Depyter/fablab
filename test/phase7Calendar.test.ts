@@ -406,7 +406,7 @@ describe("Phase 7.2 calendar read model", () => {
 
     const rangeStart = start - HOUR;
     const rangeEnd = start + 5 * DAY;
-    const ownerServices = await ctx.tMaker.query(
+    const ownerServicesRes = await ctx.tMaker.query(
       api.calendar.booking.getCalendarBookings,
       {
         organizationId,
@@ -415,6 +415,8 @@ describe("Phase 7.2 calendar read model", () => {
         tab: "services",
       },
     );
+    expect(ownerServicesRes.truncated).toBe(false);
+    const ownerServices = ownerServicesRes.items;
     expect(ownerServices.map((i) => i._id).sort()).toEqual(
       [
         bookA.bookingId,
@@ -464,7 +466,7 @@ describe("Phase 7.2 calendar read model", () => {
 
     // Staff (maker) services tab: all bookings + placeholder (staff tier
     // sees the full lab calendar, same as owner/admin).
-    const staffServices = await sofia.t.query(
+    const staffServicesRes = await sofia.t.query(
       api.calendar.booking.getCalendarBookings,
       {
         organizationId,
@@ -473,6 +475,8 @@ describe("Phase 7.2 calendar read model", () => {
         tab: "services",
       },
     );
+    expect(staffServicesRes.truncated).toBe(false);
+    const staffServices = staffServicesRes.items;
     expect(staffServices.map((i) => i._id).sort()).toEqual(
       [
         bookA.bookingId,
@@ -482,7 +486,7 @@ describe("Phase 7.2 calendar read model", () => {
       ].sort(),
     );
     // Member services tab: own bookings only, no placeholders.
-    const harleyServices = await ctx.tHarley.query(
+    const harleyServicesRes = await ctx.tHarley.query(
       api.calendar.booking.getCalendarBookings,
       {
         organizationId,
@@ -491,9 +495,11 @@ describe("Phase 7.2 calendar read model", () => {
         tab: "services",
       },
     );
+    expect(harleyServicesRes.truncated).toBe(false);
+    const harleyServices = harleyServicesRes.items;
     expect(harleyServices.map((i) => i._id)).toEqual([bookA.bookingId]);
     expect(JSON.stringify(harleyServices)).not.toContain("Dana");
-    const danaServices = await dana.t.query(
+    const danaServicesRes = await dana.t.query(
       api.calendar.booking.getCalendarBookings,
       {
         organizationId,
@@ -502,6 +508,8 @@ describe("Phase 7.2 calendar read model", () => {
         tab: "services",
       },
     );
+    expect(danaServicesRes.truncated).toBe(false);
+    const danaServices = danaServicesRes.items;
     expect(danaServices.map((i) => i._id)).toEqual([bookB.bookingId]);
     expect(JSON.stringify(danaServices)).not.toContain("Harley Booking A");
     expect(JSON.stringify(danaServices)).not.toContain("Carl Booking C");
@@ -564,7 +572,7 @@ describe("Phase 7.2 calendar read model", () => {
       to: "cancelled",
     });
 
-    const ownerResources = await ctx.tMaker.query(
+    const ownerResourcesRes = await ctx.tMaker.query(
       api.calendar.booking.getCalendarBookings,
       {
         organizationId,
@@ -573,6 +581,8 @@ describe("Phase 7.2 calendar read model", () => {
         tab: "resources",
       },
     );
+    expect(ownerResourcesRes.truncated).toBe(false);
+    const ownerResources = ownerResourcesRes.items;
     const ownerResDana = ownerResources.find(
       (i) => i.projectId === resDana.bookingId,
     );
@@ -602,7 +612,7 @@ describe("Phase 7.2 calendar read model", () => {
       resourceId: r1,
     });
 
-    const harleyResources = await ctx.tHarley.query(
+    const harleyResourcesRes = await ctx.tHarley.query(
       api.calendar.booking.getCalendarBookings,
       {
         organizationId,
@@ -611,6 +621,8 @@ describe("Phase 7.2 calendar read model", () => {
         tab: "resources",
       },
     );
+    expect(harleyResourcesRes.truncated).toBe(false);
+    const harleyResources = harleyResourcesRes.items;
     const ownResourceItem = harleyResources.find(
       (i) => i.projectId === resHarley.bookingId,
     );
@@ -1042,7 +1054,7 @@ describe("Phase 7.2 calendar read model", () => {
       "Unlisted Active Service",
     ]);
 
-    const creatorServices = await creator.t.query(
+    const creatorServicesRes = await creator.t.query(
       api.calendar.booking.getCalendarBookings,
       {
         organizationId,
@@ -1051,12 +1063,14 @@ describe("Phase 7.2 calendar read model", () => {
         tab: "services",
       },
     );
+    expect(creatorServicesRes.truncated).toBe(false);
+    const creatorServices = creatorServicesRes.items;
     expect(creatorServices.map((i) => i._id)).toEqual([ownClean.bookingId]);
     expect(JSON.stringify(creatorServices)).not.toContain("Own Pending");
     expect(JSON.stringify(creatorServices)).not.toContain("Own Private");
     expect(JSON.stringify(creatorServices)).not.toContain("Own Archived");
 
-    const creatorResources = await creator.t.query(
+    const creatorResourcesRes = await creator.t.query(
       api.calendar.booking.getCalendarBookings,
       {
         organizationId,
@@ -1065,6 +1079,8 @@ describe("Phase 7.2 calendar read model", () => {
         tab: "resources",
       },
     );
+    expect(creatorResourcesRes.truncated).toBe(false);
+    const creatorResources = creatorResourcesRes.items;
     // Only the public clean booking yields an opaque redacted slot.
     expect(creatorResources).toHaveLength(1);
     expect(creatorResources[0]).toMatchObject({
@@ -1108,7 +1124,7 @@ describe("Phase 7.2 calendar read model", () => {
           "Moderated Service",
         ]),
       );
-      const services = await actor.query(
+      const servicesRes = await actor.query(
         api.calendar.booking.getCalendarBookings,
         {
           organizationId,
@@ -1117,6 +1133,8 @@ describe("Phase 7.2 calendar read model", () => {
           tab: "services",
         },
       );
+      expect(servicesRes.truncated).toBe(false);
+      const services = servicesRes.items;
       expect(services.map((i) => i._id)).toEqual(
         expect.arrayContaining([
           ownClean.bookingId,
@@ -1126,7 +1144,7 @@ describe("Phase 7.2 calendar read model", () => {
           ownArchived.bookingId,
         ]),
       );
-      const resources = await actor.query(
+      const resourcesRes = await actor.query(
         api.calendar.booking.getCalendarBookings,
         {
           organizationId,
@@ -1135,6 +1153,8 @@ describe("Phase 7.2 calendar read model", () => {
           tab: "resources",
         },
       );
+      expect(resourcesRes.truncated).toBe(false);
+      const resources = resourcesRes.items;
       for (const visible of [
         resPublic,
         resPrivate,
@@ -1158,7 +1178,7 @@ describe("Phase 7.2 calendar read model", () => {
       14,
       { resource: true },
     );
-    const creatorResourcesAfterOwn = await creator.t.query(
+    const creatorResourcesAfterOwnRes = await creator.t.query(
       api.calendar.booking.getCalendarBookings,
       {
         organizationId,
@@ -1167,6 +1187,8 @@ describe("Phase 7.2 calendar read model", () => {
         tab: "resources",
       },
     );
+    expect(creatorResourcesAfterOwnRes.truncated).toBe(false);
+    const creatorResourcesAfterOwn = creatorResourcesAfterOwnRes.items;
     const ownDetailed = creatorResourcesAfterOwn.find(
       (i) => i.projectId === ownResource.bookingId,
     );

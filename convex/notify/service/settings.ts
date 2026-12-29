@@ -5,12 +5,18 @@
 // exported query/upsert helpers instead of reading or writing the
 // notificationSettings table directly.
 import { ConvexError } from "convex/values";
+import { internal } from "../../_generated/api";
 import type { Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { writeAudit } from "../../lib/audit";
-import { recomputeQuietDeferredNotificationsForOrg } from "./queue";
+import {
+  type RecomputeQuietDeferredNotificationsForOrgResult,
+  recomputeQuietDeferredNotificationsForOrg,
+} from "./queue";
 
 type SettingsDbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
+type SettingsWriteCtx = Pick<MutationCtx, "db"> &
+  Partial<Pick<MutationCtx, "scheduler">>;
 
 /** Org notification settings DTO (quiet hours + reminder offsets). */
 export interface OrgNotificationSettings {
@@ -66,6 +72,51 @@ export async function getNotificationSettingsForOrg(
   };
 }
 
+/**
+ * Run a quiet-hours recompute pass and, when the bounded batch scan is
+ * truncated, schedule a continuation mutation with its pagination cursor.
+ */
+export async function continueQuietDeferredRecompute(
+  ctx: SettingsWriteCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    cursor?: string;
+    generation?: number;
+  },
+): Promise<RecomputeQuietDeferredNotificationsForOrgResult> {
+  if (args.generation !== undefined) {
+    const current = await ctx.db
+      .query("notificationSettings")
+      .withIndex("by_org", (q) => q.eq("organizationId", args.organizationId))
+      .first();
+    if ((current?.quietRecomputeGeneration ?? 0) !== args.generation) {
+      return { scanned: 0, pulledEarlier: 0, truncated: false };
+    }
+  }
+  const result = await recomputeQuietDeferredNotificationsForOrg(ctx, {
+    organizationId: args.organizationId,
+    ...(args.cursor !== undefined ? { cursor: args.cursor } : {}),
+  });
+  if (
+    result.truncated &&
+    result.nextCursor !== undefined &&
+    ctx.scheduler !== undefined
+  ) {
+    await ctx.scheduler.runAfter(
+      0,
+      internal.notify.settings.continueQuietDeferredRecompute,
+      {
+        organizationId: args.organizationId,
+        cursor: result.nextCursor,
+        ...(args.generation !== undefined
+          ? { generation: args.generation }
+          : {}),
+      },
+    );
+  }
+  return result;
+}
+
 /** Arguments for `upsertNotificationSettingsForOrg`. */
 export interface UpsertNotificationSettingsForOrgArgs {
   organizationId: Id<"organizations">;
@@ -84,7 +135,7 @@ export interface UpsertNotificationSettingsForOrgArgs {
  * DTO (with sorted reminder offsets).
  */
 export async function upsertNotificationSettingsForOrg(
-  ctx: Pick<MutationCtx, "db">,
+  ctx: SettingsWriteCtx,
   args: UpsertNotificationSettingsForOrgArgs,
 ): Promise<OrgNotificationSettings> {
   assertMinuteOfDay(args.quietHoursStartMinute, "quietHoursStartMinute");
@@ -117,11 +168,19 @@ export async function upsertNotificationSettingsForOrg(
     .query("notificationSettings")
     .withIndex("by_org", (q) => q.eq("organizationId", args.organizationId))
     .first();
+  const previousQuiet = existing ?? DEFAULT_NOTIFICATION_SETTINGS;
+  const quietChanged =
+    previousQuiet.quietHoursEnabled !== args.quietHoursEnabled ||
+    previousQuiet.quietHoursStartMinute !== args.quietHoursStartMinute ||
+    previousQuiet.quietHoursEndMinute !== args.quietHoursEndMinute;
+  const quietRecomputeGeneration =
+    (existing?.quietRecomputeGeneration ?? 0) + (quietChanged ? 1 : 0);
   const values = {
     quietHoursEnabled: args.quietHoursEnabled,
     quietHoursStartMinute: args.quietHoursStartMinute,
     quietHoursEndMinute: args.quietHoursEndMinute,
     reminderOffsetsMinutes,
+    quietRecomputeGeneration,
     updatedBy: args.actorProfileId,
   };
   if (existing) {
@@ -136,15 +195,12 @@ export async function upsertNotificationSettingsForOrg(
   // or the defaults when no row existed), pull already-deferred pending
   // notifications earlier under the new window. Tightened windows leave
   // rows unchanged (patch-only-if-earlier); the delivery recheck still
-  // defers at send time.
-  const previousQuiet = existing ?? DEFAULT_NOTIFICATION_SETTINGS;
-  const quietChanged =
-    previousQuiet.quietHoursEnabled !== args.quietHoursEnabled ||
-    previousQuiet.quietHoursStartMinute !== args.quietHoursStartMinute ||
-    previousQuiet.quietHoursEndMinute !== args.quietHoursEndMinute;
+  // defers at send time. The generation bump makes any older scheduled
+  // continuation chain exit without scanning.
   if (quietChanged) {
-    await recomputeQuietDeferredNotificationsForOrg(ctx, {
+    await continueQuietDeferredRecompute(ctx, {
       organizationId: args.organizationId,
+      generation: quietRecomputeGeneration,
     });
   }
   await writeAudit(ctx, {

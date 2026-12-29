@@ -26,7 +26,8 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../../lib/authz";
-import { assertBoundedRows } from "../../lib/boundedRows";
+import { resolveScanLimit, resolveSortOrder } from "../../lib/invariants";
+import { truncateUtf16Safe } from "../../lib/text";
 import { loadBooking, MAX_BOOKING_CHILD_ROWS } from "./bookingsManage";
 import {
   isPaymentIntentExpired,
@@ -106,11 +107,14 @@ export async function getPaymentIntentById(
  * optional exact status filter and ascending/descending index order (defaults
  * to ascending). Cross-domain callers should use this helper instead of
  * querying the `paymentIntents` table directly; callers apply their own
- * expiry/reservation semantics where needed. `limit` caps returned rows after
- * organization/status filtering. The raw booking scan is itself capped at
- * `MAX_BOOKING_CHILD_ROWS` and fails closed when exceeded. Listing helper
- * only: internal reservation aggregates stream via
- * `sumReservedIntentCentsByBooking` instead of using this capped list.
+ * expiry/reservation semantics where needed. `limit` (in
+ * `[1, MAX_BOOKING_CHILD_ROWS]`) caps returned rows after organization/status
+ * filtering. Returns a bounded first page without failing closed when a
+ * booking has >`MAX_BOOKING_CHILD_ROWS` historical/terminal intents; callers
+ * needing subsequent pages or explicit truncation metadata should use
+ * `listPaymentIntentDocsPageByBooking`. Listing helper only: internal
+ * reservation aggregates stream via `sumReservedIntentCentsByBooking` instead
+ * of using this bounded list.
  */
 export interface ListPaymentIntentDocsByBookingArgs {
   organizationId: Id<"organizations">;
@@ -120,39 +124,238 @@ export interface ListPaymentIntentDocsByBookingArgs {
   limit?: number;
 }
 
+/** Arguments for cursor-paginated {@link listPaymentIntentDocsPageByBooking}. */
+export interface ListPaymentIntentDocsPageByBookingArgs
+  extends ListPaymentIntentDocsByBookingArgs {
+  /** Opaque pagination cursor from a previous page's `nextCursor`. */
+  cursor?: string;
+}
+
+/** Bounded cursor-paginated payment intent page result. */
+export interface ListPaymentIntentDocsPageByBookingResult {
+  rows: Array<Doc<"paymentIntents">>;
+  items: Array<Doc<"paymentIntents">>;
+  truncated: boolean;
+  hasMore: boolean;
+  nextCursor?: string;
+}
+
+const PAYMENT_INTENT_LOOKAHEAD_BATCH = 64;
+const PAYMENT_INTENT_PROBE_LIMIT = 32;
+
+interface PaymentIntentPageCursor {
+  order: "asc" | "desc";
+  status: Doc<"paymentIntents">["status"] | null;
+  creationTime: number;
+  id: Id<"paymentIntents">;
+}
+
+function decodePaymentIntentPageCursor(
+  raw: string,
+  expectedOrder: "asc" | "desc",
+  expectedStatus: Doc<"paymentIntents">["status"] | undefined,
+): PaymentIntentPageCursor {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ConvexError("Invalid payment intent page cursor");
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ConvexError("Invalid payment intent page cursor");
+  }
+  const obj = parsed as Record<string, unknown>;
+  const expectedCursorStatus = expectedStatus ?? null;
+  if (
+    Object.keys(obj).length !== 4 ||
+    (obj.order !== "asc" && obj.order !== "desc") ||
+    obj.order !== expectedOrder ||
+    obj.status !== expectedCursorStatus ||
+    typeof obj.creationTime !== "number" ||
+    !Number.isFinite(obj.creationTime) ||
+    typeof obj.id !== "string" ||
+    obj.id.length === 0
+  ) {
+    throw new ConvexError("Invalid payment intent page cursor");
+  }
+  return {
+    order: obj.order,
+    status: expectedCursorStatus,
+    creationTime: obj.creationTime,
+    id: obj.id as Id<"paymentIntents">,
+  };
+}
+
+function encodePaymentIntentPageCursor(
+  intent: Doc<"paymentIntents">,
+  order: "asc" | "desc",
+  status: Doc<"paymentIntents">["status"] | undefined,
+): string {
+  return JSON.stringify({
+    order,
+    status: status ?? null,
+    creationTime: intent._creationTime,
+    id: intent._id,
+  });
+}
+
+async function queryPaymentIntentBatchByBooking(
+  ctx: DbCtx,
+  bookingId: Id<"bookings">,
+  order: "asc" | "desc",
+  cursor: { creationTime: number; id: Id<"paymentIntents"> } | null,
+  batchSize: number,
+): Promise<Array<Doc<"paymentIntents">>> {
+  const asc = order === "asc";
+  return await ctx.db
+    .query("paymentIntents")
+    .withIndex("by_booking", (q) => {
+      const base = q.eq("bookingId", bookingId);
+      if (cursor === null) return base;
+      return asc
+        ? base.gte("_creationTime", cursor.creationTime)
+        : base.lte("_creationTime", cursor.creationTime);
+    })
+    .order(order)
+    // Keyset cursor tie-break skips rows at or before the cursor.
+    // eslint-disable-next-line @convex-dev/no-filter-in-query
+    .filter((q) => {
+      if (cursor === null) return true;
+      if (asc) {
+        return q.or(
+          q.gt(q.field("_creationTime"), cursor.creationTime),
+          q.and(
+            q.eq(q.field("_creationTime"), cursor.creationTime),
+            q.gt(q.field("_id"), cursor.id),
+          ),
+        );
+      }
+      return q.or(
+        q.lt(q.field("_creationTime"), cursor.creationTime),
+        q.and(
+          q.eq(q.field("_creationTime"), cursor.creationTime),
+          q.lt(q.field("_id"), cursor.id),
+        ),
+      );
+    })
+    .take(batchSize);
+}
+
+/**
+ * Cursor-paginated scan of payment intents for one booking through
+ * `by_booking` in ascending or descending `(_creationTime, _id)` keyset order,
+ * scoped to `organizationId` and optional `status`. Cursors encode `order` and
+ * `status` (rejecting mismatched cursor reuse) and advance past skipped
+ * non-matching rows so subsequent pages never re-scan skipped blocks. Uses
+ * bounded look-ahead + probe (up to `MAX_BOOKING_CHILD_ROWS` scan budget per
+ * page) and never fails closed when a booking has >1,000 terminal/historical
+ * intents.
+ */
+export async function listPaymentIntentDocsPageByBooking(
+  ctx: DbCtx,
+  args: ListPaymentIntentDocsPageByBookingArgs,
+): Promise<ListPaymentIntentDocsPageByBookingResult> {
+  const order = resolveSortOrder(args.order);
+  const limit = resolveScanLimit(args.limit, MAX_BOOKING_CHILD_ROWS);
+  const decodedCursor =
+    args.cursor !== undefined
+      ? decodePaymentIntentPageCursor(args.cursor, order, args.status)
+      : null;
+  let scanCursor: { creationTime: number; id: Id<"paymentIntents"> } | null =
+    decodedCursor
+      ? { creationTime: decodedCursor.creationTime, id: decodedCursor.id }
+      : null;
+
+  const matchesIntent = (intent: Doc<"paymentIntents">): boolean =>
+    intent.organizationId === args.organizationId &&
+    (args.status === undefined || intent.status === args.status);
+
+  const items: Array<Doc<"paymentIntents">> = [];
+  let scanned = 0;
+  let truncated = false;
+  let lastConsumed: Doc<"paymentIntents"> | undefined;
+
+  while (scanned < MAX_BOOKING_CHILD_ROWS) {
+    const remainingBudget = MAX_BOOKING_CHILD_ROWS - scanned;
+    const desired =
+      scanned === 0
+        ? Math.min(limit + 1, MAX_BOOKING_CHILD_ROWS)
+        : Math.max(limit - items.length + 1, PAYMENT_INTENT_LOOKAHEAD_BATCH);
+    const batchSize = Math.min(Math.max(desired, 1), remainingBudget);
+    const batch = await queryPaymentIntentBatchByBooking(
+      ctx,
+      args.bookingId,
+      order,
+      scanCursor,
+      batchSize,
+    );
+    if (batch.length === 0) break;
+
+    for (const intent of batch) {
+      scanned += 1;
+      if (!matchesIntent(intent)) {
+        lastConsumed = intent;
+        continue;
+      }
+      if (items.length >= limit) {
+        truncated = true;
+        break;
+      }
+      items.push(intent);
+      lastConsumed = intent;
+    }
+
+    if (truncated) break;
+    const batchLast = batch[batch.length - 1];
+    if (batchLast === undefined || batch.length < batchSize) break;
+    scanCursor = { creationTime: batchLast._creationTime, id: batchLast._id };
+    if (scanned >= MAX_BOOKING_CHILD_ROWS) {
+      const probe = await queryPaymentIntentBatchByBooking(
+        ctx,
+        args.bookingId,
+        order,
+        scanCursor,
+        PAYMENT_INTENT_PROBE_LIMIT,
+      );
+      let foundMatch = false;
+      for (const intent of probe) {
+        if (!matchesIntent(intent)) {
+          lastConsumed = intent;
+          continue;
+        }
+        foundMatch = true;
+        break;
+      }
+      if (foundMatch || probe.length >= PAYMENT_INTENT_PROBE_LIMIT) {
+        truncated = true;
+      }
+      break;
+    }
+  }
+
+  return {
+    rows: items,
+    items,
+    truncated,
+    hasMore: truncated,
+    ...(truncated && lastConsumed !== undefined
+      ? {
+          nextCursor: encodePaymentIntentPageCursor(
+            lastConsumed,
+            order,
+            args.status,
+          ),
+        }
+      : {}),
+  };
+}
+
 export async function listPaymentIntentDocsByBooking(
   ctx: DbCtx,
   args: ListPaymentIntentDocsByBookingArgs,
 ): Promise<Array<Doc<"paymentIntents">>> {
-  const order = args.order ?? "asc";
-  if (order !== "asc" && order !== "desc") {
-    throw new ConvexError("order must be asc or desc");
-  }
-  const limit =
-    args.limit === undefined ? undefined : resolvePaymentScanLimit(args.limit);
-  const rawRows =
-    order === "desc"
-      ? await ctx.db
-          .query("paymentIntents")
-          .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
-          .order("desc")
-          .take(MAX_BOOKING_CHILD_ROWS + 1)
-      : await ctx.db
-          .query("paymentIntents")
-          .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
-          .order("asc")
-          .take(MAX_BOOKING_CHILD_ROWS + 1);
-  const rows = assertBoundedRows(
-    rawRows,
-    MAX_BOOKING_CHILD_ROWS,
-    "Payment intents for booking",
-  );
-  const scoped = rows.filter(
-    (intent) =>
-      intent.organizationId === args.organizationId &&
-      (args.status === undefined || intent.status === args.status),
-  );
-  return limit === undefined ? scoped : scoped.slice(0, limit);
+  const page = await listPaymentIntentDocsPageByBooking(ctx, args);
+  return page.rows;
 }
 
 /** Backward-compatible alias for {@link listPaymentIntentDocsByBooking}. */
@@ -217,10 +420,7 @@ export async function listPaymentIntentDocsByOrg(
   args: ListPaymentIntentDocsByOrgArgs,
 ): Promise<Array<Doc<"paymentIntents">>> {
   const limit = resolvePaymentScanLimit(args.limit);
-  const order = args.order ?? "asc";
-  if (order !== "asc" && order !== "desc") {
-    throw new ConvexError("order must be asc or desc");
-  }
+  const order = resolveSortOrder(args.order);
   const status = args.status;
   if (status !== undefined) {
     return await ctx.db
@@ -267,11 +467,16 @@ export async function listOpenPaymentIntentsForOrg(
 
 async function committedPaymentCents(
   ctx: WriteDbCtx,
-  bookingId: Id<"bookings">,
+  booking: Doc<"bookings">,
 ): Promise<number> {
   // Streamed committed aggregate: void history of any size is skipped in
-  // batches instead of failing closed at the listing cap.
-  return await sumCommittedPaymentsByBooking(ctx, { bookingId });
+  // batches instead of failing closed at the listing cap. Tenant scope must
+  // match every other payment aggregate so corrupt foreign rows cannot
+  // reduce the remaining reservable balance.
+  return await sumCommittedPaymentsByBooking(ctx, {
+    bookingId: booking._id,
+    organizationId: booking.organizationId,
+  });
 }
 
 /**
@@ -319,7 +524,7 @@ export async function createPaymentIntent(
       );
     }
   }
-  const committedCents = await committedPaymentCents(ctx, booking._id);
+  const committedCents = await committedPaymentCents(ctx, booking);
   const reservedCents = await reservedIntentCents(ctx, {
     organizationId: org._id,
     bookingId: booking._id,
@@ -561,7 +766,8 @@ export async function failPaymentIntent(
     );
   }
   const reason =
-    args.reason?.trim().slice(0, 500) || "Provider reported failure";
+    truncateUtf16Safe(args.reason?.trim() ?? "", 500) ||
+    "Provider reported failure";
   await ctx.db.patch("paymentIntents", intent._id, {
     status: "failed",
     lastError: reason,

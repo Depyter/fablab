@@ -2176,7 +2176,13 @@ describe("Phase 5 feedback surveys", () => {
       organizationId,
       occurrenceId: occurrence._id,
     });
-    expect(listed.summary).toEqual({ count: 2, averageRating: 4.5 });
+    expect(listed.summary).toEqual({
+      count: 2,
+      averageRating: 4.5,
+      truncated: false,
+    });
+    expect(listed.truncated).toBe(false);
+    expect(listed.hasMore).toBe(false);
     expect(listed.rows).toHaveLength(2);
     const harleyRow = listed.rows.find((r) => r.participantName === "Harley");
     expect(harleyRow).toMatchObject({
@@ -2205,7 +2211,9 @@ describe("Phase 5 feedback surveys", () => {
     });
     expect(empty).toEqual({
       rows: [],
-      summary: { count: 0, averageRating: null },
+      summary: { count: 0, averageRating: null, truncated: false },
+      truncated: false,
+      hasMore: false,
     });
 
     const actions = await auditActions(ctx.t, organizationId);

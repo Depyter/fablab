@@ -8,7 +8,18 @@ import {
   validateForm,
   validateWorkflowDefinition,
 } from "./index";
-import { WORKFLOWS } from "./presets/fablab/index";
+import {
+  DEFAULT_STATUS_LABELS,
+  FABRICATION_WORKFLOW,
+  getStatusLabel,
+  getWorkflow,
+  isKnownType,
+  isPayableStatus,
+  isValidTransition,
+  PROJECT_STATUSES,
+  WORKFLOWS,
+  WORKSHOP_WORKFLOW,
+} from "./presets/fablab/index";
 
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 
@@ -533,20 +544,20 @@ describe("pricingEngine", () => {
         tax: { rateBp: 1 },
       }),
     ).toThrow(/safe integer/);
-    // exclusive tax product overflow
+    // exclusive tax result overflow (tax alone exceeds safe integer)
     expect(() =>
       quotePriceBook(flatBook(MAX_SAFE), {
         selections: [{ itemId: "x" }],
-        tax: { rateBp: 2 },
+        tax: { rateBp: 10_001 },
       }),
     ).toThrow(/safe integer/);
-    // basis-point product overflow (verified conformance path)
-    expect(() =>
+    // BigInt basis-point math avoids spurious intermediate overflow for discountBp
+    expect(
       quotePriceBook(flatBook(MAX_SAFE), {
         selections: [{ itemId: "x" }],
         discountBp: 10_000,
-      }),
-    ).toThrow(/safe integer/);
+      }).discountCents,
+    ).toBe(MAX_SAFE);
   });
 });
 
@@ -599,6 +610,69 @@ describe("workflowEngine", () => {
       ),
     ).toBe(true);
     expect(canTransition(fabDef, "paid", "claimed")).toBe(true);
+  });
+
+  it("fablab workflow preset exports maintain status, label, and transition invariants", () => {
+    expect(isKnownType("WORKSHOP")).toBe(true);
+    expect(isKnownType("FABRICATION")).toBe(true);
+    expect(isKnownType("workshop")).toBe(false);
+    expect(isKnownType("GIG")).toBe(false);
+    expect(getWorkflow("WORKSHOP")).toBe(WORKSHOP_WORKFLOW);
+    expect(getWorkflow("FABRICATION")).toBe(FABRICATION_WORKFLOW);
+    expect(() => getWorkflow("UNKNOWN")).toThrow(/Unknown project type/);
+    expect(WORKFLOWS).toEqual({
+      WORKSHOP: WORKSHOP_WORKFLOW,
+      FABRICATION: FABRICATION_WORKFLOW,
+    });
+    expect(PROJECT_STATUSES).toEqual([
+      "pending",
+      "approved",
+      "rejected",
+      "completed",
+      "cancelled",
+      "paid",
+      "claimed",
+    ]);
+    expect(Object.keys(DEFAULT_STATUS_LABELS).sort()).toEqual(
+      [...PROJECT_STATUSES].sort(),
+    );
+    for (const status of PROJECT_STATUSES) {
+      expect(DEFAULT_STATUS_LABELS[status].length).toBeGreaterThan(0);
+    }
+    for (const workflow of [WORKSHOP_WORKFLOW, FABRICATION_WORKFLOW]) {
+      expect(Object.keys(workflow.transitions).sort()).toEqual(
+        [...PROJECT_STATUSES].sort(),
+      );
+      expect(workflow.steps.every((s) => PROJECT_STATUSES.includes(s))).toBe(
+        true,
+      );
+      expect(
+        workflow.payableStatuses.every((s) => PROJECT_STATUSES.includes(s)),
+      ).toBe(true);
+      for (const targets of Object.values(workflow.transitions)) {
+        expect(targets.every((s) => PROJECT_STATUSES.includes(s))).toBe(true);
+      }
+    }
+    expect(WORKSHOP_WORKFLOW.type).toBe("WORKSHOP");
+    expect(WORKSHOP_WORKFLOW.approvalRequiresMaker).toBe(false);
+    expect(FABRICATION_WORKFLOW.type).toBe("FABRICATION");
+    expect(FABRICATION_WORKFLOW.approvalRequiresMaker).toBe(true);
+    expect(getStatusLabel(WORKSHOP_WORKFLOW, "approved")).toBe("Confirmed");
+    expect(getStatusLabel(WORKSHOP_WORKFLOW, "completed")).toBe("Attended");
+    expect(getStatusLabel(WORKSHOP_WORKFLOW, "pending")).toBe("Review");
+    expect(getStatusLabel(FABRICATION_WORKFLOW, "approved")).toBe(
+      "Fabrication",
+    );
+    expect(getStatusLabel(FABRICATION_WORKFLOW, "completed")).toBe("Payment");
+    expect(getStatusLabel(FABRICATION_WORKFLOW, "paid")).toBe("Claim");
+    expect(isValidTransition(WORKSHOP_WORKFLOW, "claimed", "pending")).toBe(
+      false,
+    );
+    expect(isValidTransition(FABRICATION_WORKFLOW, "claimed", "paid")).toBe(
+      true,
+    );
+    expect(isPayableStatus(WORKSHOP_WORKFLOW, "pending")).toBe(false);
+    expect(isPayableStatus(FABRICATION_WORKFLOW, "claimed")).toBe(true);
   });
 });
 

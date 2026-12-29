@@ -962,7 +962,7 @@ describe("Phase 7 Resend delivery-event webhook", () => {
     );
     expect(second).toMatchObject({ sent: 1 });
     const providerIds = await ctx.t.run(async (c) => {
-      const deliveries = [];
+      const deliveries: string[] = [];
       for (const id of [notificationId, secondNotificationId]) {
         const rows = await c.db
           .query("notificationDeliveries")
@@ -1009,5 +1009,53 @@ describe("Phase 7 Resend delivery-event webhook", () => {
       expect(text).not.toMatch(/stack|resend|svix|duplicate|unique/i);
     });
     await flushScheduledFunctions(ctx.t);
+  });
+
+  test("POST /resend-webhook rejects bodyless requests, validly-signed malformed JSON, and stale Svix timestamps with 400", async () => {
+    const ctx = await setupUsers();
+    const webhook = new Webhook(VALID_WEBHOOK_SECRET);
+
+    await withWebhookSecret(VALID_WEBHOOK_SECRET, async () => {
+      const bodyless = await ctx.t.fetch("/resend-webhook", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+      });
+      expect(bodyless.status).toBe(400);
+      expect(await bodyless.text()).toBe("Invalid webhook request");
+
+      const badJson = "{not-json";
+      const badJsonId = "msg_signed_bad_json";
+      const nowDate = new Date();
+      const badJsonSig = webhook.sign(badJsonId, nowDate, badJson);
+      const badJsonRes = await ctx.t.fetch("/resend-webhook", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "svix-id": badJsonId,
+          "svix-timestamp": String(Math.floor(nowDate.getTime() / 1000)),
+          "svix-signature": badJsonSig,
+        },
+        body: badJson,
+      });
+      expect(badJsonRes.status).toBe(400);
+      expect(await badJsonRes.text()).toBe("Invalid webhook request");
+
+      const staleRaw = "{}";
+      const staleId = "msg_stale_ts";
+      const staleWhen = new Date(Date.now() - 10 * 60_000);
+      const staleSig = webhook.sign(staleId, staleWhen, staleRaw);
+      const staleRes = await ctx.t.fetch("/resend-webhook", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "svix-id": staleId,
+          "svix-timestamp": String(Math.floor(staleWhen.getTime() / 1000)),
+          "svix-signature": staleSig,
+        },
+        body: staleRaw,
+      });
+      expect(staleRes.status).toBe(400);
+      expect(await staleRes.text()).toBe("Invalid webhook request");
+    });
   });
 });

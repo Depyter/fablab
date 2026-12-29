@@ -108,7 +108,8 @@ export function isValidTransition(
   from: ProjectStatus,
   to: ProjectStatus,
 ): boolean {
-  return workflow.transitions[from]?.includes(to) ?? false;
+  if (!Object.hasOwn(workflow.transitions, from)) return false;
+  return workflow.transitions[from].includes(to);
 }
 
 export function isPayableStatus(

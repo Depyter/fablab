@@ -2,12 +2,10 @@ import { describe, expect, test } from "vitest";
 import type { Id } from "../convex/_generated/dataModel";
 import {
   claimDueWebhookDeliveries,
-  countWebhookDeliveriesByOrgStatus,
   enqueueWebhookDeliveriesForEvent,
   getWebhookDeliveryFailureProjection,
   isFailedWebhookDelivery,
   listActiveWebhookEndpointsForOrg,
-  listFailedWebhookDeliveriesForOrg,
   sanitizeWebhookEventPayload,
   WEBHOOK_DELIVERY_CONFIG,
 } from "../convex/webhooks/service";
@@ -179,31 +177,6 @@ describe("webhooks service API", () => {
       expect(row).not.toHaveProperty("url");
     }
 
-    const counts = await ctx.t.run((c) =>
-      countWebhookDeliveriesByOrgStatus(c, { organizationId: orgA }),
-    );
-    expect(counts).toEqual({
-      total: 5,
-      pending: 1,
-      delivered: 1,
-      failed: 2,
-      deadLetter: 1,
-      scanned: 5,
-      truncated: false,
-    });
-    const orgBCounts = await ctx.t.run((c) =>
-      countWebhookDeliveriesByOrgStatus(c, { organizationId: orgB }),
-    );
-    expect(orgBCounts).toEqual({
-      total: 1,
-      pending: 0,
-      delivered: 0,
-      failed: 1,
-      deadLetter: 0,
-      scanned: 1,
-      truncated: false,
-    });
-
     // Truncation semantics on a dedicated org: five failures total.
     const orgC = await insertOrg(ctx, "Webhooks API Org C");
     const endpointC = await insertEndpoint(ctx, {
@@ -243,60 +216,6 @@ describe("webhooks service API", () => {
       cappedProjection.byStatus.failed + cappedProjection.byStatus.deadLetter,
     ).toBe(2);
 
-    const boundedList = await ctx.t.run((c) =>
-      listFailedWebhookDeliveriesForOrg(c, {
-        organizationId: orgC,
-        limit: 1,
-        scanLimit: 2,
-      }),
-    );
-    expect(boundedList.deliveries).toHaveLength(1);
-    expect(boundedList.count).toBe(2);
-    expect(boundedList.scanned).toBe(2);
-    expect(boundedList.scanTruncated).toBe(true);
-    expect(boundedList.truncated).toBe(true);
-
-    const listCappedByLimit = await ctx.t.run((c) =>
-      listFailedWebhookDeliveriesForOrg(c, {
-        organizationId: orgC,
-        limit: 2,
-        scanLimit: 200,
-      }),
-    );
-    expect(listCappedByLimit.deliveries).toHaveLength(2);
-    expect(listCappedByLimit.count).toBe(5);
-    expect(listCappedByLimit.scanned).toBe(5);
-    expect(listCappedByLimit.scanTruncated).toBe(false);
-    expect(listCappedByLimit.truncated).toBe(true);
-    expect(listCappedByLimit.byStatus).toEqual({ failed: 3, deadLetter: 2 });
-
-    const fullList = await ctx.t.run((c) =>
-      listFailedWebhookDeliveriesForOrg(c, { organizationId: orgC }),
-    );
-    expect(fullList.deliveries).toHaveLength(5);
-    expect(fullList.truncated).toBe(false);
-    expect(new Set(fullList.deliveries.map((row) => row.deliveryId))).toEqual(
-      new Set(failuresC),
-    );
-
-    const cappedCounts = await ctx.t.run((c) =>
-      countWebhookDeliveriesByOrgStatus(c, {
-        organizationId: orgC,
-        scanLimit: 3,
-      }),
-    );
-    expect(cappedCounts).toMatchObject({
-      total: 3,
-      scanned: 3,
-      truncated: true,
-    });
-    expect(
-      cappedCounts.pending +
-        cappedCounts.delivered +
-        cappedCounts.failed +
-        cappedCounts.deadLetter,
-    ).toBe(3);
-
     expect(isFailedWebhookDelivery({ status: "failed" })).toBe(true);
     expect(isFailedWebhookDelivery({ status: "deadLetter" })).toBe(true);
     expect(isFailedWebhookDelivery({ status: "delivered" })).toBe(false);
@@ -321,14 +240,6 @@ describe("webhooks service API", () => {
           }),
         ),
       ).rejects.toThrow(/recentLimit must be an integer in \[1, 200\]/);
-      await expect(
-        ctx.t.run((c) =>
-          listFailedWebhookDeliveriesForOrg(c, {
-            organizationId: orgC,
-            limit: recentLimit,
-          }),
-        ),
-      ).rejects.toThrow(/limit must be an integer in \[1, 200\]/);
     }
   });
 

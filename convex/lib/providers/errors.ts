@@ -1,6 +1,8 @@
-// Shared provider error classification for moderation/email/egress adapters.
+// Shared provider error classification and sanitization for moderation,
+// email, and outbound webhook adapters.
 // Transient errors are safe to retry with backoff; permanent errors must fail
 // closed without retrying (bad config, invalid request, malformed response).
+import { truncateUtf16Safe } from "../text";
 
 export type ProviderErrorKind = "transient" | "permanent";
 
@@ -145,7 +147,9 @@ export function sanitizeProviderErrorMessage(
     options.maxLength > 0
       ? options.maxLength
       : 500;
-  const boundedFallback = fallback.slice(0, maxLength) || "Provider error";
+  const boundedFallback =
+    truncateUtf16Safe(fallback, maxLength) ||
+    truncateUtf16Safe("Provider error", maxLength);
   if (typeof value !== "string") return boundedFallback;
   const redacted = value
     .replace(/\p{Cc}/gu, " ")
@@ -161,7 +165,8 @@ export function sanitizeProviderErrorMessage(
     )
     .replace(/\s+/g, " ")
     .trim();
-  return (redacted || boundedFallback).slice(0, maxLength);
+  if (!redacted) return boundedFallback;
+  return truncateUtf16Safe(redacted, maxLength) || boundedFallback;
 }
 
 export function classifyProviderError(

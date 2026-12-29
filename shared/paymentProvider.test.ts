@@ -4,6 +4,7 @@ import {
   canTransitionPaymentIntent,
   nextPaymentIntentStatus,
   PAYMENT_INTENT_STATUSES,
+  PAYMENT_INTENT_TRANSITIONS,
   PAYMENT_PROVIDERS,
   paymentModeForProvider,
   providerExternalRef,
@@ -58,6 +59,28 @@ describe("payment provider kernel", () => {
         reservedCents: 3_000,
       }),
     ).toBe(5_000);
+    // Overcommitted balances return the exact negative remainder.
+    expect(
+      remainingPayableCents({
+        totalCents: 100,
+        committedCents: 80,
+        reservedCents: 90,
+      }),
+    ).toBe(-70);
+    expect(
+      remainingPayableCents({
+        totalCents: Number.MAX_SAFE_INTEGER,
+        committedCents: Number.MAX_SAFE_INTEGER,
+        reservedCents: 0,
+      }),
+    ).toBe(0);
+    expect(() =>
+      remainingPayableCents({
+        totalCents: 0,
+        committedCents: Number.MAX_SAFE_INTEGER,
+        reservedCents: Number.MAX_SAFE_INTEGER,
+      }),
+    ).toThrow(/remaining balance is not a safe integer/);
     expect(
       assertPaymentAmountWithinRemaining({
         amountCents: 5_000,
@@ -128,5 +151,27 @@ describe("payment provider kernel", () => {
       /Unknown payment provider/,
     );
     expect(() => providerExternalRef("stub", "  ")).toThrow(/intentId/);
+  });
+
+  it("enforces PAYMENT_INTENT_TRANSITIONS table invariants", () => {
+    expect(Object.keys(PAYMENT_INTENT_TRANSITIONS).sort()).toEqual(
+      [...PAYMENT_INTENT_STATUSES].sort(),
+    );
+    for (const status of PAYMENT_INTENT_STATUSES) {
+      const targets = PAYMENT_INTENT_TRANSITIONS[status];
+      expect(new Set(targets).size).toBe(targets.length);
+      expect(targets).not.toContain(status);
+      for (const target of targets) {
+        expect(PAYMENT_INTENT_STATUSES).toContain(target);
+      }
+    }
+    expect(PAYMENT_INTENT_TRANSITIONS.requiresAction).toEqual([
+      "succeeded",
+      "failed",
+      "cancelled",
+    ]);
+    expect(PAYMENT_INTENT_TRANSITIONS.succeeded).toEqual([]);
+    expect(PAYMENT_INTENT_TRANSITIONS.failed).toEqual([]);
+    expect(PAYMENT_INTENT_TRANSITIONS.cancelled).toEqual([]);
   });
 });

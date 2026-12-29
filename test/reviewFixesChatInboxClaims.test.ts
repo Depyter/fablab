@@ -1,21 +1,16 @@
 // Regression coverage for review fixes:
-// - chat moderation accepts an injected provider client without OPENAI_API_KEY
 // - admin inbox truncation flags account for capped recent arrays
 // - storage-id file claims create fileClaims rows; entity release handles legacy
 //   claimed fileRecords rows that predate fileClaims rows
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
-import type { ActionCtx } from "../convex/_generated/server";
-import { moderateMessageAction } from "../convex/comms/service/chatMessages";
 import {
   listFileClaimsForEntity,
   releaseFileClaimsForEntity,
 } from "../convex/filesGateway/claims";
 import { claimGatewayFiles } from "../convex/filesGateway/files";
-import type { OpenAiModerationClient } from "../convex/lib/providers/openai";
 import { setupUsers } from "./helper";
-import { withEnv } from "./testEnv";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 
@@ -80,78 +75,6 @@ async function getFile(
 ): Promise<Doc<"fileRecords"> | null> {
   return await ctx.t.run((c) => c.db.get("fileRecords", fileId));
 }
-
-describe("review fixes: chat moderation injected client", () => {
-  test("moderateMessageAction uses an injected client when OPENAI_API_KEY is unset", async () => {
-    await withEnv(
-      { ALLOW_UNMODERATED_TEXT: undefined, OPENAI_API_KEY: undefined },
-      async () => {
-        const messageId = "review-message-1" as Id<"commsMessages">;
-        const message: Doc<"commsMessages"> = {
-          _id: messageId,
-          _creationTime: 1,
-          organizationId: "review-org" as Id<"organizations">,
-          conversationId: "review-conversation" as Id<"commsConversations">,
-          threadId: "review-thread" as Id<"commsThreads">,
-          senderKind: "system",
-          content: "client moderation regression",
-          moderationStatus: "pending",
-          createdAt: 1,
-        };
-        const applied: Array<{ status: string; category?: string }> = [];
-        const clientCalls: Array<{ model: string; input: unknown }> = [];
-        let scheduled = 0;
-        const fakeCtx = {
-          runQuery: async () => ({ ...message }),
-          runMutation: async (
-            _ref: unknown,
-            args: {
-              messageId: Id<"commsMessages">;
-              status: string;
-              category?: string;
-            },
-          ) => {
-            applied.push({ status: args.status, category: args.category });
-          },
-          scheduler: {
-            runAfter: async () => {
-              scheduled += 1;
-            },
-          },
-        } as unknown as ActionCtx;
-        const client: OpenAiModerationClient = {
-          moderations: {
-            create: async (params) => {
-              clientCalls.push({
-                model: params.model,
-                input: params.input,
-              });
-              return {
-                results: [{ flagged: true, categories: { violence: true } }],
-              };
-            },
-          },
-        };
-
-        await moderateMessageAction(
-          fakeCtx,
-          { messageId, attempt: 0 },
-          { client },
-        );
-
-        expect(clientCalls).toHaveLength(1);
-        expect(clientCalls[0]?.model).toBe("omni-moderation-latest");
-        expect(clientCalls[0]?.input).toEqual([
-          { type: "text", text: "client moderation regression" },
-        ]);
-        expect(applied).toEqual([
-          { status: "flagged", category: "violent content" },
-        ]);
-        expect(scheduled).toBe(0);
-      },
-    );
-  });
-});
 
 describe("review fixes: admin inbox truncation flags", () => {
   test("deliveryFailures is truncated when recent failure arrays are capped under scan caps", async () => {

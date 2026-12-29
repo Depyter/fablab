@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Pencil, Plus, Trash2 } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
+import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -43,7 +44,6 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  errorMessage,
   formatPeso,
   milliToUnits,
   parsePesosToCents,
@@ -230,7 +230,7 @@ function DetailItem({
   return (
     <div className={className ?? "grid gap-0.5"}>
       <dt className="text-xs font-medium text-muted-foreground">{label}</dt>
-      <dd className="text-sm font-medium break-words">{children}</dd>
+      <dd className="text-sm font-medium wrap-break-word">{children}</dd>
     </div>
   );
 }
@@ -264,7 +264,7 @@ function ResourceEditForm({
     resource.status,
   );
 
-  async function handleSubmit(event: React.FormEvent) {
+  async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!name.trim() || !category.trim() || !type.trim()) {
       toast.error("Name, category, and type are required");
@@ -297,7 +297,12 @@ function ResourceEditForm({
   }
 
   return (
-    <form onSubmit={handleSubmit} className="grid gap-4">
+    <form
+      onSubmit={(event) => {
+        void handleSubmit(event);
+      }}
+      className="grid gap-4"
+    >
       <FieldGroup>
         <Field>
           <FieldLabel htmlFor="edit-resource-name">Name</FieldLabel>
@@ -415,7 +420,7 @@ function MaterialEditForm({
       : "",
   );
 
-  async function handleSubmit(event: React.FormEvent) {
+  async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!name.trim() || !category.trim() || !unit.trim()) {
       toast.error("Name, category, and unit are required");
@@ -467,7 +472,12 @@ function MaterialEditForm({
   }
 
   return (
-    <form onSubmit={handleSubmit} className="grid gap-4">
+    <form
+      onSubmit={(event) => {
+        void handleSubmit(event);
+      }}
+      className="grid gap-4"
+    >
       <FieldGroup>
         <Field>
           <FieldLabel htmlFor="edit-material-name">Name</FieldLabel>
@@ -786,7 +796,7 @@ export function InventorySection() {
             message={errorMessage(resourcesQuery.error)}
             onRetry={() => void resourcesQuery.refetch()}
           />
-        ) : (resourcesQuery.data?.length ?? 0) === 0 ? (
+        ) : resourcesQuery.data.length === 0 ? (
           <EmptyState
             title="No resources yet"
             description="Add a machine or room that members can book."
@@ -799,7 +809,7 @@ export function InventorySection() {
               </h2>
             </div>
             <ul className="divide-y divide-border">
-              {(resourcesQuery.data ?? []).map((resource) => {
+              {resourcesQuery.data.map((resource) => {
                 const row = resource as ResourceRow;
                 return (
                   // biome-ignore lint/a11y/useKeyWithClickEvents: Row click is a pointer enhancement; the name <button> below is the keyboard path.
@@ -820,7 +830,7 @@ export function InventorySection() {
                         </button>
                         {resourceStatusBadge(row.status)}
                       </div>
-                      <p className="text-xs break-words text-muted-foreground">
+                      <p className="text-xs wrap-break-word text-muted-foreground">
                         {row.category} · {row.type} · qty {row.quantityTotal}
                       </p>
                       <p className="line-clamp-1 text-sm text-muted-foreground">
@@ -863,7 +873,7 @@ export function InventorySection() {
             message={errorMessage(materialsQuery.error)}
             onRetry={() => void materialsQuery.refetch()}
           />
-        ) : (materialsQuery.data?.length ?? 0) === 0 ? (
+        ) : materialsQuery.data.length === 0 ? (
           <EmptyState
             title="No materials yet"
             description="Track sheet goods, filaments, and other consumables here."
@@ -876,7 +886,7 @@ export function InventorySection() {
               </h2>
             </div>
             <ul className="divide-y divide-border">
-              {(materialsQuery.data ?? []).map((material) => {
+              {materialsQuery.data.map((material) => {
                 const row = material as MaterialRow;
                 return (
                   // biome-ignore lint/a11y/useKeyWithClickEvents: Row click is a pointer enhancement; the name <button> below is the keyboard path.
@@ -897,7 +907,7 @@ export function InventorySection() {
                         </button>
                         {materialStatusBadge(row.status)}
                       </div>
-                      <p className="text-xs break-words text-muted-foreground">
+                      <p className="text-xs wrap-break-word text-muted-foreground">
                         {row.category} ·{" "}
                         {row.currentStockMilli !== undefined
                           ? `${milliToUnits(row.currentStockMilli)} ${row.unit}`
@@ -958,7 +968,7 @@ export function InventorySection() {
       />
       <ResourceSheet
         key={selectedResource?._id ?? "resource-none"}
-        resource={selectedResource as ResourceRow | null}
+        resource={selectedResource}
         onOpenChange={(open) => {
           if (!open) setSelectedResourceId(null);
         }}
@@ -966,7 +976,7 @@ export function InventorySection() {
       />
       <MaterialSheet
         key={selectedMaterial?._id ?? "material-none"}
-        material={selectedMaterial as MaterialRow | null}
+        material={selectedMaterial}
         onOpenChange={(open) => {
           if (!open) setSelectedMaterialId(null);
         }}

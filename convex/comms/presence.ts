@@ -7,6 +7,7 @@ import { v } from "convex/values";
 import { internalMutation } from "../_generated/server";
 import { authzMutation, authzQuery } from "../lib/authz";
 import {
+  expirePresence as expirePresenceService,
   heartbeatPresence,
   listPresenceForConversation,
   purgeExpiredPresence as purgeExpiredPresenceService,
@@ -32,4 +33,13 @@ export const purgeExpiredPresence = internalMutation({
     now: v.optional(v.number()),
   },
   handler: async (ctx, args) => await purgeExpiredPresenceService(ctx, args),
+});
+
+/** Scheduled expected-expiry deletion for one presence row (TTL invalidation). */
+export const expirePresence = internalMutation({
+  args: {
+    presenceId: v.id("commsPresence"),
+    expectedExpiresAt: v.number(),
+  },
+  handler: async (ctx, args) => await expirePresenceService(ctx, args),
 });

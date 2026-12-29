@@ -144,7 +144,7 @@ async function resolveActorContext(
   ctx: DbCtx,
   profile: Doc<"userProfile">,
   organizationId: Id<"organizations"> | undefined,
-  now: number,
+  getNow: () => number,
 ): Promise<ResolvedActorContext> {
   // Tombstone gate: a deleted account is rejected centrally regardless of
   // ban expiry/status, so an expired timed ban (or a cleared ban row) can
@@ -152,8 +152,13 @@ async function resolveActorContext(
   if (profile.accountDeletedAt !== undefined) {
     throw new ConvexError("Account deleted");
   }
-  if (isProfileSuspendedProfile(profile, now)) {
-    throw new ConvexError("Account suspended");
+  // Avoid invoking `getNow()` for active users and indefinite bans so all
+  // authzQuery subscriptions remain deterministic and cacheable in Convex.
+  if (profile.accountStatus === "suspended") {
+    const checkNow = profile.banExpiresAt === undefined ? 0 : getNow();
+    if (isProfileSuspendedProfile(profile, checkNow)) {
+      throw new ConvexError("Account suspended");
+    }
   }
 
   if (!organizationId) {
@@ -196,7 +201,7 @@ async function resolveAuthenticatedActor(
     ctx,
     base.profile,
     organizationId,
-    Date.now(),
+    () => Date.now(),
   );
   return { user: base.user, context };
 }
@@ -452,8 +457,11 @@ export const authzQuery = customQuery(query, {
   }),
 });
 
-/** Public (unauthenticated) query wrapper for rebuilt modules. */
-export const publicQuery = query;
+/** Public (unauthenticated) query wrapper requiring object syntax & args validator. */
+export const publicQuery = customQuery(query, {
+  args: {},
+  input: (_ctx, args) => ({ ctx: {}, args }),
+});
 
 /** Internal actor-context lookup used by authzAction (actions have no db). */
 export const getActorContextInternal = internalQuery({
@@ -471,7 +479,7 @@ export const getActorContextInternal = internalQuery({
       ctx,
       profile,
       args.organizationId,
-      args.now,
+      () => args.now,
     );
   },
 });
@@ -492,7 +500,7 @@ const actorContextRef = makeFunctionReference<
 
 export const authzAction = customAction(action, {
   args: orgIdArg,
-  input: async (ctx, args, opts: { rateLimit?: RateLimitName } = {}) => {
+  input: async (ctx, args, opts: { rateLimit?: RateLimitName }) => {
     const user = await ctx.auth.getUserIdentity();
     if (!user) throw new ConvexError("Unauthenticated call");
     const context = await ctx.runQuery(actorContextRef, {
@@ -519,7 +527,7 @@ export const authzAction = customAction(action, {
 
 export const authzMutation = customMutation(mutation, {
   args: orgIdArg,
-  input: async (ctx, args, opts: { rateLimit?: RateLimitName } = {}) => {
+  input: async (ctx, args, opts: { rateLimit?: RateLimitName }) => {
     const { user, context } = await resolveAuthenticatedActor(
       ctx,
       args.organizationId,

@@ -113,13 +113,20 @@ function compareStrings(a: string, b: string): number {
 }
 
 function validateEvent(event: IcalEvent, index: number): IcalEvent {
-  if (typeof event !== "object" || event === null) {
+  const rawEvent: unknown = event;
+  if (typeof rawEvent !== "object" || rawEvent === null) {
     throw new Error(`events[${index}] must be an object`);
   }
-  if (typeof event.uid !== "string" || event.uid.trim() === "") {
+  if (
+    typeof event.uid !== "string" ||
+    stripForbiddenIcalControls(event.uid).trim() === ""
+  ) {
     throw new Error(`events[${index}].uid must be a non-empty string`);
   }
-  if (typeof event.summary !== "string" || event.summary.trim() === "") {
+  if (
+    typeof event.summary !== "string" ||
+    stripForbiddenIcalControls(event.summary).trim() === ""
+  ) {
     throw new Error(`events[${index}].summary must be a non-empty string`);
   }
   if (
@@ -150,12 +157,13 @@ function validateEvent(event: IcalEvent, index: number): IcalEvent {
 }
 
 export function buildIcalFeed(input: IcalFeedInput): string {
-  if (typeof input !== "object" || input === null) {
+  const rawInput: unknown = input;
+  if (typeof rawInput !== "object" || rawInput === null) {
     throw new Error("ical feed input must be an object");
   }
   if (
     typeof input.calendarName !== "string" ||
-    input.calendarName.trim() === ""
+    stripForbiddenIcalControls(input.calendarName).trim() === ""
   ) {
     throw new Error("calendarName must be a non-empty string");
   }
@@ -170,10 +178,14 @@ export function buildIcalFeed(input: IcalFeedInput): string {
   const seenUids = new Set<string>();
   const events = input.events.map((event, index) => {
     const validated = validateEvent(event, index);
-    if (seenUids.has(validated.uid)) {
-      throw new Error(`Duplicate event uid: ${validated.uid}`);
+    // Compare the canonical emitted UID (after control stripping and TEXT
+    // escaping), so variants differing only by forbidden controls or CR/LF/CRLF
+    // cannot produce duplicate UID lines.
+    const uidKey = escapeIcalText(validated.uid, "uid");
+    if (seenUids.has(uidKey)) {
+      throw new Error(`Duplicate event uid: ${uidKey}`);
     }
-    seenUids.add(validated.uid);
+    seenUids.add(uidKey);
     return validated;
   });
   events.sort(

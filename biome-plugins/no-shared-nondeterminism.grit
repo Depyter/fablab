@@ -1,0 +1,40 @@
+language js(typescript)
+
+or {
+  `Date.now()` as $call where {
+    register_diagnostic(span=$call, message="Pure shared kernel modules must not call Date.now(); accept `now` as an explicit parameter.", severity="error")
+  },
+  `Date()` as $call where {
+    register_diagnostic(span=$call, message="Pure shared kernel modules must not call Date(); accept timestamps as parameters.", severity="error")
+  },
+  `Date["now"]` as $call where {
+    register_diagnostic(span=$call, message="Pure shared kernel modules must not access Date.now; accept `now` as an explicit parameter.", severity="error")
+  },
+  `Date['now']` as $call where {
+    register_diagnostic(span=$call, message="Pure shared kernel modules must not access Date.now; accept `now` as an explicit parameter.", severity="error")
+  },
+  `Math.random()` as $call where {
+    register_diagnostic(span=$call, message="Pure shared kernel modules must not call Math.random(); inject randomness or derive deterministically.", severity="error")
+  },
+  `Math["random"]` as $call where {
+    register_diagnostic(span=$call, message="Pure shared kernel modules must not access Math.random; inject randomness or derive deterministically.", severity="error")
+  },
+  `Math['random']` as $call where {
+    register_diagnostic(span=$call, message="Pure shared kernel modules must not access Math.random; inject randomness or derive deterministically.", severity="error")
+  },
+  `performance.now()` as $call where {
+    register_diagnostic(span=$call, message="Pure shared kernel modules must not call performance.now(); accept timestamps as parameters.", severity="error")
+  },
+  `crypto.randomUUID()` as $call where {
+    register_diagnostic(span=$call, message="Pure shared kernel modules must not call crypto.randomUUID(); pass IDs explicitly.", severity="error")
+  },
+  `crypto.getRandomValues($_)` as $call where {
+    register_diagnostic(span=$call, message="Pure shared kernel modules must not call crypto.getRandomValues(); inject randomness explicitly.", severity="error")
+  },
+  `new Date()` as $call where {
+    register_diagnostic(span=$call, message="Pure shared kernel modules must not call new Date() without an explicit timestamp argument.", severity="error")
+  },
+  `new Date` as $call where {
+    register_diagnostic(span=$call, message="Pure shared kernel modules must not call new Date without an explicit timestamp argument.", severity="error")
+  }
+}

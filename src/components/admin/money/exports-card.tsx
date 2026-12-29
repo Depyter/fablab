@@ -3,6 +3,7 @@ import { useConvex } from "convex/react";
 import { Download } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -10,15 +11,15 @@ import {
   CardDescription,
   CardHeader,
 } from "@/components/ui/card";
-import { errorMessage } from "./errors";
 
 function sanitizeFilename(filename: string): string {
-  const withoutControls = [...filename]
-    .filter((ch) => {
-      const code = ch.codePointAt(0) ?? 0;
-      return code >= 0x20 && code !== 0x7f;
-    })
-    .join("");
+  let withoutControls = "";
+  for (const ch of filename) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code >= 0x20 && code !== 0x7f) {
+      withoutControls += ch;
+    }
+  }
   const cleaned = withoutControls
     .split(/[/\\]/)
     .pop()

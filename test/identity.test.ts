@@ -1,15 +1,25 @@
 import { convexTest } from "convex-test";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { api, components, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
+import type { MutationCtx } from "../convex/_generated/server";
+import { createAuthOptions, createAuthSchemaOptions } from "../convex/auth";
 import betterAuthSchema from "../convex/betterAuth/schema";
-import { MAX_PLATFORM_ADMIN_ROWS } from "../convex/identity/service/profiles";
+import {
+  BAN_LIFT_RETRY_DELAY_MS,
+  liftExpiredBan,
+  MAX_BAN_LIFT_ATTEMPTS,
+  MAX_PLATFORM_ADMIN_ROWS,
+} from "../convex/identity/service/profiles";
+import { MAX_DATE_MS } from "../convex/lib/invariants";
 import schema from "../convex/schema";
 import {
   flushScheduledFunctions,
   resolveTestSubject,
   setupUsers,
+  withFakeClock,
 } from "./helper";
+import { withEnv } from "./testEnv";
 
 const betterAuthModules = import.meta.glob(
   "../convex/betterAuth/**/*.{ts,tsx}",
@@ -1004,7 +1014,28 @@ describe("Phase 1 review regressions", () => {
       tHarley.mutation(api.identity.profiles.updateMyProfile, {
         profilePic: storageId,
       }),
-    ).rejects.toThrow(/do not own/);
+    ).rejects.toThrow(/File not found/);
+
+    const foreignFlaggedStorageId = await t.run((ctx) =>
+      ctx.storage.store(new Blob(["foreign-flagged"], { type: "image/png" })),
+    );
+    const foreignFlaggedFileId = await t.run((ctx) =>
+      ctx.db.insert("fileRecords", {
+        originalName: "foreign-flagged.png",
+        storageId: foreignFlaggedStorageId,
+        mimeType: "image/png",
+        status: "pending",
+        moderationStatus: "flagged",
+        uploadedBy: makerId,
+      }),
+    );
+    // Cross-tenant file oracle regression: passing another user's flagged
+    // file returns the exact same generic error as a missing file.
+    await expect(
+      tHarley.mutation(api.identity.profiles.updateMyProfile, {
+        profilePicFileId: foreignFlaggedFileId,
+      }),
+    ).rejects.toThrow(/File not found/);
 
     const sharedStorageId = await t.run((ctx) =>
       ctx.storage.store(new Blob(["shared"], { type: "image/png" })),
@@ -1850,5 +1881,797 @@ describe("Phase 1 review regressions", () => {
     ).rejects.toThrow(
       /Platform admin candidate query exceeds the maximum of 1000 rows/,
     );
+  });
+
+  test("Better Auth onUpdate/onDelete triggers mirror profile fields, preserve local suspensions, and tombstone deletes", async () => {
+    const ctx = await setupUsers();
+    const authId = await createBetterAuthUser(ctx.t, {
+      name: "Trigger User",
+      email: "trigger@example.test",
+    });
+    const profileId = await ctx.t.run((c) =>
+      c.db.insert("userProfile", {
+        userId: authId,
+        name: "Trigger User",
+        email: "trigger@example.test",
+        privileges: [],
+        accountStatus: "active",
+      }),
+    );
+    const futureExpiry = Date.now() + 3_600_000;
+
+    await ctx.t.mutation(internal.auth.onUpdate, {
+      model: "user",
+      oldDoc: { _id: authId },
+      newDoc: {
+        _id: authId,
+        name: "Renamed Trigger",
+        email: "renamed-trigger@example.test",
+        banned: true,
+        banReason: "trigger ban",
+        banExpires: futureExpiry,
+      },
+    });
+    let profile = await ctx.t.run((c) => c.db.get("userProfile", profileId));
+    expect(profile).toMatchObject({
+      name: "Renamed Trigger",
+      email: "renamed-trigger@example.test",
+      accountStatus: "suspended",
+      banReason: "trigger ban",
+      banExpiresAt: futureExpiry,
+    });
+
+    // Local suspension stays authoritative: BA banned:false cannot clear it.
+    await ctx.t.mutation(internal.identity.profiles.setProfileBanState, {
+      profileId,
+      suspended: true,
+      reason: "local suspension",
+      expiresAt: futureExpiry,
+    });
+    await ctx.t.mutation(internal.auth.onUpdate, {
+      model: "user",
+      oldDoc: {},
+      newDoc: {
+        _id: authId,
+        name: "Renamed Trigger",
+        email: "renamed-trigger@example.test",
+        banned: false,
+        banReason: null,
+        banExpires: null,
+      },
+    });
+    profile = await ctx.t.run((c) => c.db.get("userProfile", profileId));
+    expect(profile).toMatchObject({
+      accountStatus: "suspended",
+      banReason: "local suspension",
+      banExpiresAt: futureExpiry,
+    });
+
+    // onUpdate for a missing profile is a no-op.
+    await ctx.t.mutation(internal.auth.onUpdate, {
+      model: "user",
+      oldDoc: {},
+      newDoc: {
+        _id: "missing-trigger-auth",
+        name: "Ghost",
+        email: "ghost-trigger@example.test",
+        banned: true,
+      },
+    });
+
+    // onDelete tombstones the profile and blocks unban.
+    await ctx.t.mutation(internal.auth.onDelete, {
+      model: "user",
+      doc: { _id: authId },
+    });
+    profile = await ctx.t.run((c) => c.db.get("userProfile", profileId));
+    expect(profile).toMatchObject({
+      accountStatus: "suspended",
+      banReason: "Account deleted",
+    });
+    expect(profile?.banExpiresAt).toBeUndefined();
+    expect(profile?.accountDeletedAt).toEqual(expect.any(Number));
+    await expect(
+      ctx.tAera.mutation(api.identity.profiles.requestUnbanUser, {
+        profileId,
+      }),
+    ).rejects.toThrow(/deleted account/);
+
+    // onDelete for an unknown user is a no-op.
+    await ctx.t.mutation(internal.auth.onDelete, {
+      model: "user",
+      doc: { _id: "missing-delete-auth" },
+    });
+  });
+
+  test("getProfileByAuthSubjectInternal and getActorContextInternal enforce subject lookup, org bounds, and exact ban expiry", async () => {
+    const ctx = await setupUsers();
+    expect(
+      await ctx.t.query(
+        internal.identity.profiles.getProfileByAuthSubjectInternal,
+        { subject: "missing-subject" },
+      ),
+    ).toBeNull();
+    const found = await ctx.t.query(
+      internal.identity.profiles.getProfileByAuthSubjectInternal,
+      { subject: ctx.makerAuthId },
+    );
+    expect(found?._id).toBe(ctx.makerId);
+
+    const org = (
+      await ctx.tMaker.mutation(api.identity.organizations.createOrganization, {
+        name: "Internal Actor Lab",
+      })
+    ).organizationId as Id<"organizations">;
+    const deletedOrg = (
+      await ctx.tMaker.mutation(api.identity.organizations.createOrganization, {
+        name: "Internal Actor Deleted",
+      })
+    ).organizationId as Id<"organizations">;
+    await ctx.t.run((c) => c.db.delete("organizations", deletedOrg));
+    const archivedOrg = (
+      await ctx.tMaker.mutation(api.identity.organizations.createOrganization, {
+        name: "Internal Actor Archived",
+      })
+    ).organizationId as Id<"organizations">;
+    await ctx.t.run((c) =>
+      c.db.patch("organizations", archivedOrg, { status: "archived" }),
+    );
+    const now = Date.now();
+
+    expect(
+      await ctx.t.query(internal.lib.authz.getActorContextInternal, {
+        subject: "ghost-action-subject",
+        now,
+      }),
+    ).toBeNull();
+    await expect(
+      ctx.t.query(internal.lib.authz.getActorContextInternal, {
+        subject: ctx.makerAuthId,
+        organizationId: deletedOrg,
+        now,
+      }),
+    ).rejects.toThrow(/Organization not found/);
+    await expect(
+      ctx.t.query(internal.lib.authz.getActorContextInternal, {
+        subject: ctx.makerAuthId,
+        organizationId: archivedOrg,
+        now,
+      }),
+    ).rejects.toThrow(/Organization archived/);
+    await expect(
+      ctx.t.query(internal.lib.authz.getActorContextInternal, {
+        subject: ctx.harleyAuthId,
+        organizationId: org,
+        now,
+      }),
+    ).rejects.toThrow(/Not a member of this organization/);
+
+    const defaultContext = await ctx.t.query(
+      internal.lib.authz.getActorContextInternal,
+      { subject: ctx.makerAuthId, now },
+    );
+    expect(defaultContext?.organization?._id).toBe(org);
+    expect(defaultContext?.membership?.role).toBe("owner");
+
+    const suspendedProfileId = await ctx.t.run((c) =>
+      c.db.insert("userProfile", {
+        userId: "action-suspended-profile",
+        name: "Suspended Action",
+        email: "suspended-action@example.test",
+        privileges: [],
+        accountStatus: "suspended",
+        banExpiresAt: now + 10_000,
+      }),
+    );
+    await expect(
+      ctx.t.query(internal.lib.authz.getActorContextInternal, {
+        subject: "action-suspended-profile",
+        now: now + 9_999,
+      }),
+    ).rejects.toThrow(/suspended/i);
+    const afterExpiry = await ctx.t.query(
+      internal.lib.authz.getActorContextInternal,
+      { subject: "action-suspended-profile", now: now + 10_000 },
+    );
+    expect(afterExpiry?.profile._id).toBe(suspendedProfileId);
+  });
+
+  test("createAuthSchemaOptions works without app secrets for isolated component schema generation", async () => {
+    await withEnv(
+      {
+        BETTER_AUTH_SECRET: undefined,
+        CURRENT_SITE_URL: undefined,
+        VITE_ENV: undefined,
+        CONVEX_DEPLOYMENT: undefined,
+      },
+      () => {
+        const schemaOptions = createAuthSchemaOptions({} as never);
+        expect(schemaOptions.rateLimit.enabled).toBe(true);
+        expect(schemaOptions.rateLimit.storage).toBe("database");
+        expect(schemaOptions.plugins).toHaveLength(1);
+      },
+    );
+  });
+
+  test("createAuthOptions enforces BETTER_AUTH_SECRET, origin/cookie policy, and non-blocking rateLimit rules", async () => {
+    await withEnv({ BETTER_AUTH_SECRET: undefined }, () => {
+      expect(() => createAuthOptions({} as never)).toThrow(
+        /BETTER_AUTH_SECRET is not configured/,
+      );
+    });
+    await withEnv({ BETTER_AUTH_SECRET: "" }, () => {
+      expect(() => createAuthOptions({} as never)).toThrow(
+        /BETTER_AUTH_SECRET is not configured/,
+      );
+    });
+    await withEnv(
+      {
+        BETTER_AUTH_SECRET: "test-secret-value-0123456789",
+        CURRENT_SITE_URL: "HTTPS://AUTH-REVIEW.EXAMPLE.TEST",
+        VITE_ENV: "production",
+        GOOGLE_CLIENT_ID: "google-id",
+        GOOGLE_CLIENT_SECRET: "google-secret",
+      },
+      () => {
+        const options = createAuthOptions({} as never) as {
+          baseURL?: string;
+          trustedOrigins?: string[];
+          secret?: string;
+          emailVerification?: unknown;
+          emailAndPassword?: {
+            enabled?: boolean;
+            requireEmailVerification?: boolean;
+          };
+          socialProviders?: Record<string, unknown>;
+          onAPIError?: { errorURL?: string };
+          rateLimit?: {
+            enabled?: boolean;
+            storage?: string;
+            customRules?: Record<string, unknown>;
+          };
+          advanced?: {
+            useSecureCookies?: boolean;
+            ipAddress?: unknown;
+          };
+        };
+        expect(options.secret).toBe("test-secret-value-0123456789");
+        expect(options.baseURL).toBe("HTTPS://AUTH-REVIEW.EXAMPLE.TEST");
+        expect(options.trustedOrigins).toEqual([
+          "https://auth-review.example.test",
+        ]);
+        expect(options.onAPIError?.errorURL).toBe("/admin");
+        expect(options.rateLimit?.enabled).toBe(true);
+        expect(options.rateLimit?.storage).toBe("database");
+        expect(options.rateLimit?.customRules?.["/convex/token"]).toBe(false);
+        expect(options.rateLimit?.customRules?.["/convex/jwks"]).toBe(false);
+        expect(
+          options.rateLimit?.customRules?.[
+            "/convex/.well-known/openid-configuration"
+          ],
+        ).toBe(false);
+        expect(options.rateLimit?.customRules?.["/get-session"]).toBe(false);
+        expect(options.rateLimit?.customRules?.["/jwks"]).toBe(false);
+        expect(options.rateLimit?.customRules?.["/sign-out"]).toBe(false);
+        expect(options.advanced?.useSecureCookies).toBe(true);
+        expect(options.advanced?.ipAddress).toBeUndefined();
+        expect(options.emailVerification).toBeUndefined();
+        expect(options.emailAndPassword?.enabled).toBe(false);
+        expect(options.emailAndPassword?.requireEmailVerification).toBe(false);
+      },
+    );
+
+    // Production deployment fails closed against VITE_ENV=preview misconfiguration.
+    await withEnv(
+      {
+        BETTER_AUTH_SECRET: "test-secret-value-0123456789",
+        CURRENT_SITE_URL: "https://fablab.example.test",
+        VITE_ENV: "preview",
+        CONVEX_DEPLOYMENT: "prod:fablab-live",
+        GOOGLE_CLIENT_ID: "google-id",
+        GOOGLE_CLIENT_SECRET: "google-secret",
+      },
+      () => {
+        const options = createAuthOptions({} as never) as {
+          emailAndPassword?: { enabled?: boolean };
+          socialProviders?: Record<string, unknown>;
+          rateLimit?: { customRules?: Record<string, unknown> };
+        };
+        expect(options.emailAndPassword?.enabled).toBe(false);
+        expect(options.socialProviders?.google).toBeDefined();
+        expect(options.rateLimit?.customRules?.["/sign-in/social"]).toEqual({
+          window: 60,
+          max: 120,
+        });
+      },
+    );
+
+    // Production (and self-hosted deployments with unset VITE_ENV &
+    // CONVEX_DEPLOYMENT) fail closed when CURRENT_SITE_URL is missing or HTTP.
+    await withEnv(
+      {
+        BETTER_AUTH_SECRET: "test-secret-value-0123456789",
+        CURRENT_SITE_URL: undefined,
+        VITE_ENV: "production",
+      },
+      () => {
+        expect(() => createAuthOptions({} as never)).toThrow(
+          /CURRENT_SITE_URL is not configured for production/,
+        );
+      },
+    );
+    await withEnv(
+      {
+        BETTER_AUTH_SECRET: "test-secret-value-0123456789",
+        CURRENT_SITE_URL: undefined,
+        VITE_ENV: undefined,
+        CONVEX_DEPLOYMENT: undefined,
+      },
+      () => {
+        expect(() => createAuthOptions({} as never)).toThrow(
+          /CURRENT_SITE_URL is not configured for production/,
+        );
+      },
+    );
+    await withEnv(
+      {
+        BETTER_AUTH_SECRET: "test-secret-value-0123456789",
+        CURRENT_SITE_URL: "http://insecure.example.test",
+        VITE_ENV: "production",
+      },
+      () => {
+        expect(() => createAuthOptions({} as never)).toThrow(
+          /CURRENT_SITE_URL must use https:\/\/ in production/,
+        );
+      },
+    );
+    await withEnv(
+      {
+        BETTER_AUTH_SECRET: "test-secret-value-0123456789",
+        CURRENT_SITE_URL: undefined,
+        VITE_ENV: undefined,
+        CONVEX_DEPLOYMENT: "prod:fablab-live",
+      },
+      () => {
+        expect(() => createAuthOptions({} as never)).toThrow(
+          /CURRENT_SITE_URL is not configured for production/,
+        );
+      },
+    );
+
+    // Local HTTP development sets trustedOrigins and disables Secure cookie prefix.
+    await withEnv(
+      {
+        BETTER_AUTH_SECRET: "test-secret-value-0123456789",
+        CURRENT_SITE_URL: "http://localhost:3000/callback-base",
+        VITE_ENV: "development",
+      },
+      () => {
+        const options = createAuthOptions({} as never) as {
+          baseURL?: string;
+          trustedOrigins?: string[];
+          advanced?: { useSecureCookies?: boolean };
+        };
+        expect(options.baseURL).toBe("http://localhost:3000/callback-base");
+        expect(options.trustedOrigins).toEqual(["http://localhost:3000"]);
+        expect(options.advanced?.useSecureCookies).toBe(false);
+      },
+    );
+  });
+
+  test("betterAuth local schema includes the rateLimit table for database-backed rate limiting", async () => {
+    expect("rateLimit" in betterAuthSchema.tables).toBe(true);
+    const tFresh = convexTest(
+      schema,
+      import.meta.glob("../convex/**/*.{ts,tsx}"),
+    );
+    tFresh.registerComponent("betterAuth", betterAuthSchema, betterAuthModules);
+
+    const bucketKey = "198.51.100.1:/sign-in/social";
+    const now = Date.now();
+    // Directly exercise the Better Auth rateLimit schema + indexes via component adapter.
+    const created = (await tFresh.run(async (ctx) =>
+      ctx.runMutation(components.betterAuth.adapter.create, {
+        input: {
+          model: "rateLimit",
+          data: { key: bucketKey, count: 1, lastRequest: now },
+        },
+      }),
+    )) as { key: string; count: number; lastRequest: number };
+    expect(created).toMatchObject({ key: bucketKey, count: 1 });
+
+    const incremented = (await tFresh.run(async (ctx) =>
+      ctx.runMutation(components.betterAuth.adapter.incrementOne, {
+        input: {
+          model: "rateLimit",
+          where: [
+            { field: "key", value: bucketKey },
+            { field: "count", operator: "lt", value: 2 },
+          ],
+          increment: { count: 1 },
+          set: { lastRequest: now + 100 },
+        },
+      }),
+    )) as { count: number } | null;
+    expect(incremented?.count).toBe(2);
+
+    // Guard blocks further increments once count reaches max (2).
+    const blocked = await tFresh.run(async (ctx) =>
+      ctx.runMutation(components.betterAuth.adapter.incrementOne, {
+        input: {
+          model: "rateLimit",
+          where: [
+            { field: "key", value: bucketKey },
+            { field: "count", operator: "lt", value: 2 },
+          ],
+          increment: { count: 1 },
+          set: { lastRequest: now + 200 },
+        },
+      }),
+    );
+    expect(blocked).toBeNull();
+
+    // Verify jwks table accepts Better Auth 1.7's `alg` and `crv` fields
+    // without triggering Convex validator 500s on fresh deployments/rotations.
+    const jwk = (await tFresh.run(async (ctx) =>
+      ctx.runMutation(components.betterAuth.adapter.create, {
+        input: {
+          model: "jwks",
+          data: {
+            publicKey: '{"kty":"OKP","crv":"Ed25519","x":"test"}',
+            privateKey: '{"kty":"OKP","crv":"Ed25519","d":"test"}',
+            createdAt: now,
+            alg: "EdDSA",
+            crv: "Ed25519",
+          },
+        },
+      }),
+    )) as { alg?: string; crv?: string };
+    expect(jwk).toMatchObject({ alg: "EdDSA", crv: "Ed25519" });
+  });
+
+  test("authzQuery avoids Date.now() for active users and timed bans schedule liftExpiredBanInternal", async () => {
+    const { t, tHarley, tMaker, harleyId, makerId } = await setupUsers();
+    const { loadActor } = await import("../convex/lib/authz");
+    await t.run((ctx) =>
+      ctx.db.patch("userProfile", harleyId, {
+        privileges: ["platform.admin"],
+        platformAdmin: true,
+      }),
+    );
+
+    // Active user actor resolution must not call Date.now() so Convex query
+    // caching works across all authzQuery endpoints. (Test loadActor directly
+    // inside t.run to isolate our code from convex-test's outer wrapper.)
+    const makerProfile = await t.run((ctx) =>
+      ctx.db.get("userProfile", makerId),
+    );
+    if (!makerProfile) throw new Error("expected maker profile");
+    const makerSubject = makerProfile.userId;
+    await t.run(async (ctx) => {
+      const dateNowSpy = vi.spyOn(Date, "now");
+      try {
+        const actor = await loadActor({
+          db: ctx.db,
+          auth: {
+            getUserIdentity: () =>
+              Promise.resolve({
+                subject: makerSubject,
+                tokenIdentifier: `test|${makerSubject}`,
+                issuer: "test",
+              }),
+          },
+        });
+        expect(actor.profile._id).toBe(makerId);
+        expect(dateNowSpy).not.toHaveBeenCalled();
+      } finally {
+        dateNowSpy.mockRestore();
+      }
+    });
+
+    // Indefinite suspension also rejects without calling Date.now().
+    await tHarley.mutation(api.identity.profiles.requestBanUser, {
+      profileId: makerId,
+      reason: "indefinite",
+    });
+    await t.run(async (ctx) => {
+      const indefiniteSpy = vi.spyOn(Date, "now");
+      try {
+        await expect(
+          loadActor({
+            db: ctx.db,
+            auth: {
+              getUserIdentity: () =>
+                Promise.resolve({
+                  subject: makerSubject,
+                  tokenIdentifier: `test|${makerSubject}`,
+                  issuer: "test",
+                }),
+            },
+          }),
+        ).rejects.toThrow(/Account suspended/);
+        expect(indefiniteSpy).not.toHaveBeenCalled();
+      } finally {
+        indefiniteSpy.mockRestore();
+      }
+    });
+    await expect(
+      tMaker.query(api.identity.profiles.getMyProfile, {}),
+    ).rejects.toThrow(/Account suspended/);
+
+    // Timed ban schedules automatic expiry lifting and lifts cleanly after expiry.
+    await tHarley.mutation(api.identity.profiles.requestUnbanUser, {
+      profileId: makerId,
+    });
+    await tHarley.mutation(api.identity.profiles.requestBanUser, {
+      profileId: makerId,
+      reason: "timed",
+      expiresInSeconds: 60,
+    });
+    const bannedProfile = await t.run((ctx) =>
+      ctx.db.get("userProfile", makerId),
+    );
+    expect(bannedProfile?.accountStatus).toBe("suspended");
+    const expiresAt = bannedProfile?.banExpiresAt;
+    expect(expiresAt).toBeTypeOf("number");
+    if (expiresAt === undefined) throw new Error("expected banExpiresAt");
+
+    // Calling before expiry is a safe no-op.
+    const early = await t.mutation(
+      internal.identity.profiles.liftExpiredBanInternal,
+      { profileId: makerId, expectedBanExpiresAt: expiresAt },
+    );
+    expect(early.lifted).toBe(false);
+
+    // Calling with a mismatched expectedBanExpiresAt (e.g. superseded re-ban) is a no-op.
+    const mismatched = await t.mutation(
+      internal.identity.profiles.liftExpiredBanInternal,
+      { profileId: makerId, expectedBanExpiresAt: expiresAt - 1 },
+    );
+    expect(mismatched.lifted).toBe(false);
+
+    // Once expired, liftExpiredBanInternal restores active status cleanly.
+    const pastExpiresAt = Date.now() - 1_000;
+    await t.run((ctx) =>
+      ctx.db.patch("userProfile", makerId, { banExpiresAt: pastExpiresAt }),
+    );
+    const lifted = await t.mutation(
+      internal.identity.profiles.liftExpiredBanInternal,
+      { profileId: makerId, expectedBanExpiresAt: pastExpiresAt },
+    );
+    expect(lifted.lifted).toBe(true);
+    const activeAfter = await t.run((ctx) =>
+      ctx.db.get("userProfile", makerId),
+    );
+    expect(activeAfter?.accountStatus).toBe("active");
+    expect(activeAfter?.banExpiresAt).toBeUndefined();
+    expect(activeAfter?.banReason).toBeUndefined();
+  });
+
+  test("liftExpiredBan backs off exponentially, stops at the attempt cap, and audits exhaustion", async () => {
+    const { t, makerId } = await setupUsers();
+    const base = Date.now();
+    const expiredAt = base - 1_000;
+    await t.run((c) =>
+      c.db.patch("userProfile", makerId, {
+        accountStatus: "suspended",
+        banReason: "retry target",
+        banExpiresAt: expiredAt,
+      }),
+    );
+    const makeSchedulerSpy = () => {
+      const runAt: Array<{ ts: number; fn: unknown; args: unknown }> = [];
+      const runAfter: Array<{ delay: number; fn: unknown; args: unknown }> = [];
+      const scheduler = {
+        runAt: async (ts: number, fn: unknown, args?: unknown) => {
+          runAt.push({ ts, fn, args });
+          return "sched_at" as Id<"_scheduled_functions">;
+        },
+        runAfter: async (delay: number, fn: unknown, args?: unknown) => {
+          runAfter.push({ delay, fn, args });
+          return "sched_after" as Id<"_scheduled_functions">;
+        },
+        cancel: async () => undefined,
+      } as unknown as MutationCtx["scheduler"];
+      return { scheduler, runAt, runAfter };
+    };
+
+    // Attempts 1..4 fail and schedule exponential backoff toward attempts 2..5.
+    const expectedDelays = [
+      BAN_LIFT_RETRY_DELAY_MS,
+      BAN_LIFT_RETRY_DELAY_MS * 2,
+      BAN_LIFT_RETRY_DELAY_MS * 4,
+      BAN_LIFT_RETRY_DELAY_MS * 8,
+    ];
+    for (let attempt = 1; attempt <= MAX_BAN_LIFT_ATTEMPTS - 1; attempt++) {
+      const spy = makeSchedulerSpy();
+      const result = await t.run((c) =>
+        liftExpiredBan(
+          {
+            ...c,
+            scheduler: spy.scheduler,
+            runMutation: async () => {
+              throw new Error("mirror unavailable");
+            },
+          },
+          {
+            profileId: makerId,
+            expectedBanExpiresAt: expiredAt,
+            ...(attempt === 1 ? {} : { attempt }),
+          },
+        ),
+      );
+      expect(result).toEqual({ lifted: false, rescheduled: true });
+      expect(spy.runAfter).toHaveLength(1);
+      expect(spy.runAfter[0]?.delay).toBe(expectedDelays[attempt - 1]);
+      expect(spy.runAfter[0]?.args).toMatchObject({
+        profileId: makerId,
+        expectedBanExpiresAt: expiredAt,
+        attempt: attempt + 1,
+      });
+      expect(spy.runAt).toHaveLength(0);
+    }
+
+    // Attempt 5 fails closed: no further retry, profile stays suspended, and a
+    // sanitized audit row records the exhaustion.
+    const exhaustedSpy = makeSchedulerSpy();
+    const exhausted = await t.run((c) =>
+      liftExpiredBan(
+        {
+          ...c,
+          scheduler: exhaustedSpy.scheduler,
+          runMutation: async () => {
+            throw new Error(
+              "mirror broke token=supersecret for user@example.com",
+            );
+          },
+        },
+        {
+          profileId: makerId,
+          expectedBanExpiresAt: expiredAt,
+          attempt: MAX_BAN_LIFT_ATTEMPTS,
+        },
+      ),
+    );
+    expect(exhausted).toEqual({ lifted: false, rescheduled: false });
+    expect(exhaustedSpy.runAfter).toHaveLength(0);
+    expect(exhaustedSpy.runAt).toHaveLength(0);
+    const stillSuspended = await t.run((c) => c.db.get("userProfile", makerId));
+    expect(stillSuspended).toMatchObject({
+      accountStatus: "suspended",
+      banReason: "retry target",
+      banExpiresAt: expiredAt,
+    });
+    const audits = await t.run(async (c) => {
+      const rows = await c.db.query("auditEvents").collect();
+      return rows.filter(
+        (row) =>
+          row.action === "profile.banExpiryFailed" && row.targetId === makerId,
+      );
+    });
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({
+      action: "profile.banExpiryFailed",
+      targetType: "userProfile",
+      targetId: makerId,
+    });
+    expect(audits[0]?.actorProfileId).toBeUndefined();
+    const details = audits[0]?.details ?? "";
+    expect(details).toContain(`attempt=${MAX_BAN_LIFT_ATTEMPTS}`);
+    expect(details).toContain(`maxAttempts=${MAX_BAN_LIFT_ATTEMPTS}`);
+    expect(details).toContain(`expectedBanExpiresAt=${expiredAt}`);
+    expect(details).toContain("token=[redacted]");
+    expect(details).not.toContain("supersecret");
+    expect(details).not.toContain("user@example.com");
+
+    // Early-fire reschedule preserves attempt (without incrementing) and omits
+    // it when the original schedule did not carry one.
+    const futureExpiry = base + 60_000;
+    await t.run((c) =>
+      c.db.patch("userProfile", makerId, { banExpiresAt: futureExpiry }),
+    );
+    const earlySpy = makeSchedulerSpy();
+    await withFakeClock(base, async () => {
+      const early = await t.run((c) =>
+        liftExpiredBan(
+          { ...c, scheduler: earlySpy.scheduler },
+          {
+            profileId: makerId,
+            expectedBanExpiresAt: futureExpiry,
+            attempt: 3,
+          },
+        ),
+      );
+      expect(early).toEqual({ lifted: false, rescheduled: true });
+    });
+    expect(earlySpy.runAt).toHaveLength(1);
+    expect(earlySpy.runAt[0]?.ts).toBe(futureExpiry);
+    expect(earlySpy.runAt[0]?.args).toMatchObject({
+      profileId: makerId,
+      expectedBanExpiresAt: futureExpiry,
+      attempt: 3,
+    });
+    expect(earlySpy.runAfter).toHaveLength(0);
+
+    const initialSpy = makeSchedulerSpy();
+    await withFakeClock(base, async () => {
+      const early = await t.run((c) =>
+        liftExpiredBan(
+          { ...c, scheduler: initialSpy.scheduler },
+          { profileId: makerId, expectedBanExpiresAt: futureExpiry },
+        ),
+      );
+      expect(early).toEqual({ lifted: false, rescheduled: true });
+    });
+    expect(initialSpy.runAt).toHaveLength(1);
+    expect(initialSpy.runAt[0]?.args).not.toHaveProperty("attempt");
+
+    // Early-fire without a scheduler reports rescheduled: false honestly.
+    await withFakeClock(base, async () => {
+      const earlyNoSched = await t.run((c) =>
+        liftExpiredBan(
+          { db: c.db, runMutation: c.runMutation },
+          { profileId: makerId, expectedBanExpiresAt: futureExpiry },
+        ),
+      );
+      expect(earlyNoSched).toEqual({ lifted: false, rescheduled: false });
+    });
+
+    // Near MAX_DATE_MS, retry delay clamps to remaining representable time;
+    // at MAX_DATE_MS itself, retry cannot be scheduled and fails closed with audit.
+    const maxEdgeExpiry = MAX_DATE_MS - 20_000;
+    await t.run((c) =>
+      c.db.patch("userProfile", makerId, {
+        accountStatus: "suspended",
+        banExpiresAt: maxEdgeExpiry,
+      }),
+    );
+    const clampSpy = makeSchedulerSpy();
+    await withFakeClock(MAX_DATE_MS - 10_000, async () => {
+      const clamped = await t.run((c) =>
+        liftExpiredBan(
+          {
+            ...c,
+            scheduler: clampSpy.scheduler,
+            runMutation: async () => {
+              throw new Error("mirror down at boundary");
+            },
+          },
+          { profileId: makerId, expectedBanExpiresAt: maxEdgeExpiry },
+        ),
+      );
+      expect(clamped).toEqual({ lifted: false, rescheduled: true });
+    });
+    expect(clampSpy.runAfter).toHaveLength(1);
+    expect(clampSpy.runAfter[0]?.delay).toBe(10_000);
+
+    const atCapSpy = makeSchedulerSpy();
+    await withFakeClock(MAX_DATE_MS, async () => {
+      const atCap = await t.run((c) =>
+        liftExpiredBan(
+          {
+            ...c,
+            scheduler: atCapSpy.scheduler,
+            runMutation: async () => {
+              throw new Error("mirror down at MAX_DATE_MS");
+            },
+          },
+          { profileId: makerId, expectedBanExpiresAt: maxEdgeExpiry },
+        ),
+      );
+      expect(atCap).toEqual({ lifted: false, rescheduled: false });
+    });
+    expect(atCapSpy.runAfter).toHaveLength(0);
+
+    // Invalid attempt values (including > MAX_BAN_LIFT_ATTEMPTS) are rejected.
+    for (const invalidAttempt of [0, -1, 1.5, MAX_BAN_LIFT_ATTEMPTS + 1]) {
+      await expect(
+        t.mutation(internal.identity.profiles.liftExpiredBanInternal, {
+          profileId: makerId,
+          expectedBanExpiresAt: futureExpiry,
+          attempt: invalidAttempt,
+        }),
+      ).rejects.toThrow(/attempt must be an integer between 1 and 5/);
+    }
   });
 });

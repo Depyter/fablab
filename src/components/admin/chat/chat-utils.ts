@@ -56,6 +56,7 @@ export function formatOrgRole(role: string): string {
 }
 
 export function formatLegacyRole(role: string | null): string {
+  if (role === null) return "Member";
   switch (role) {
     case "admin":
       return "Admin";
@@ -87,6 +88,7 @@ export function roleBadgeVariant(
 export function legacyRoleBadgeVariant(
   role: string | null,
 ): "default" | "outline" | "secondary" {
+  if (role === null) return "secondary";
   switch (role) {
     case "admin":
       return "default";

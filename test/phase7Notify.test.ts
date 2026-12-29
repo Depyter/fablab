@@ -4,8 +4,15 @@ import type { Id } from "../convex/_generated/dataModel";
 import {
   buildNotificationEmailHtml,
   DEFAULT_NOTIFICATION_TEMPLATES,
+  escapeHtml,
+  extractTemplatePlaceholders,
   normalizeRecipientEmail,
+  renderNotificationSubject,
   renderTemplate,
+  renderTemplateText,
+  sanitizeHeaderText,
+  TEMPLATE_VARIABLES,
+  unescapeHtml,
 } from "../convex/notify/templateData";
 import {
   applyQuietHoursZoned,
@@ -573,7 +580,7 @@ describe("Phase 7.2 notify resend + template gaps", () => {
     await flushScheduledFunctions(ctx.t);
   });
 
-  test("rendering escapes once, subjects are plain single-line, and invalid recipient emails backoff", async () => {
+  test("rendering escapes once, subjects are plain single-line, and invalid recipient emails dead-letter immediately", async () => {
     const ctx = await setupUsers();
     const organizationId = await setupOrg(ctx, "Notify Rendering Lab");
     const harleyId = await ctx.t.run(async (c) => {
@@ -699,17 +706,159 @@ describe("Phase 7.2 notify resend + template gaps", () => {
     expect(attempted).toMatchObject({
       processed: 3,
       sent: 2,
-      retried: 1,
+      retried: 0,
+      deadLettered: 1,
     });
     const badRow = await ctx.t.run((c) =>
       c.db.get("notifications", badQueued.notificationId),
     );
     expect(badRow).toMatchObject({
-      status: "pending",
+      status: "deadLetter",
       attempts: 1,
-      nextAttemptAt: badNow + 30_000,
     });
     expect(badRow?.lastError).toMatch(/invalid/i);
     await flushScheduledFunctions(ctx.t);
+  });
+});
+
+describe("notification template data helpers", () => {
+  test("escapes/unescapes HTML, sanitizes headers, builds email HTML, and validates recipients", () => {
+    expect(escapeHtml(`<a href="x" title='y'>&</a>`)).toBe(
+      "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;&lt;/a&gt;",
+    );
+    expect(unescapeHtml(escapeHtml(`<a href="x" title='y'>&</a>`))).toBe(
+      `<a href="x" title='y'>&</a>`,
+    );
+    expect(unescapeHtml("&amp;lt; &unknown; &#39; &#x27;")).toBe(
+      "&lt; &unknown; ' &#x27;",
+    );
+    expect(escapeHtml("")).toBe("");
+    expect(unescapeHtml("")).toBe("");
+
+    expect(sanitizeHeaderText("  A\r\n\tB\u0000C\u007fD\u0085E\u009fF  ")).toBe(
+      "A B C D E F",
+    );
+    expect(sanitizeHeaderText("no controls")).toBe("no controls");
+    expect(sanitizeHeaderText("  \r\n  ")).toBe("");
+
+    expect(buildNotificationEmailHtml("a<br/>b\nc\r\nd\re")).toBe(
+      "<!doctype html><html><body><p>a<br/>b<br/>c<br/>d<br/>e</p></body></html>",
+    );
+    expect(buildNotificationEmailHtml("&lt;b&gt; &amp;")).toContain(
+      "&lt;b&gt; &amp;",
+    );
+
+    expect(normalizeRecipientEmail("  delivered+a@resend.dev  ")).toBe(
+      "delivered+a@resend.dev",
+    );
+    expect(normalizeRecipientEmail("USER.Name+tag@Sub.Example.CO.UK")).toBe(
+      "USER.Name+tag@Sub.Example.CO.UK",
+    );
+    expect(normalizeRecipientEmail("a@b.c")).toBe("a@b.c");
+    const atMax = `${"a".repeat(249)}@b.co`;
+    expect(atMax.length).toBe(254);
+    expect(normalizeRecipientEmail(atMax)).toBe(atMax);
+    const invalidEmails = [
+      "",
+      "   ",
+      "not-an-email",
+      "a@b",
+      "a@b.",
+      "a@.b.co",
+      "a@b..co",
+      "a@-b.co",
+      "a@b-.co",
+      "@b.co",
+      "a b@c.co",
+      " a@b.co\r\nBcc: x@y.z",
+      "a\u0000@b.co",
+      "a\u0085@b.co",
+      `${"a".repeat(250)}@b.co`, // 255 chars
+    ];
+    for (const raw of invalidEmails) {
+      expect(normalizeRecipientEmail(raw), raw).toBeNull();
+    }
+  });
+
+  test("renders templates strictly: malformed braces, missing/empty vars, escaping", () => {
+    expect(extractTemplatePlaceholders("a{{x}}b{{ y }}c{{x}}")).toEqual([
+      "x",
+      "y",
+      "x",
+    ]);
+    expect(extractTemplatePlaceholders("plain {brace} text")).toEqual([]);
+    expect(renderTemplate("", {})).toBe("");
+    expect(
+      renderTemplate("{{ a }}-{{b}}-{{c}}", { a: "<&>", b: 1, c: true }),
+    ).toBe("&lt;&amp;&gt;-1-true");
+    expect(renderTemplateText("{{a}}", { a: "<&>" })).toBe("<&>");
+    expect(
+      renderNotificationSubject("Subject {{x}}", { x: "A\r\nB\u0000C" }),
+    ).toBe("Subject A B C");
+
+    const malformed = [
+      ["{{a", /unclosed/],
+      ["{{", /unclosed/],
+      ["a}}b", /unexpected closing/],
+      ["a}}b{{a}}", /unexpected closing/],
+      ["{{}}", /Malformed notification template placeholder/],
+      ["{{ }}", /Malformed notification template placeholder/],
+      ["{{a b}}", /Malformed notification template placeholder/],
+      ["{{a-b}}", /Malformed notification template placeholder/],
+      ["{{a}}{{b", /unclosed/],
+      ["{{a}}{{}}", /Malformed notification template placeholder/],
+    ] as const;
+    for (const [template, pattern] of malformed) {
+      expect(() => extractTemplatePlaceholders(template), template).toThrow(
+        pattern,
+      );
+      expect(
+        () => renderTemplate(template, { a: "x", b: "y" }),
+        template,
+      ).toThrow(pattern);
+    }
+    expect(() => renderTemplate("{{missing}}", {})).toThrow(
+      /Missing notification template variable: missing/,
+    );
+    expect(() => renderTemplate("{{toString}}", {})).toThrow(/Missing/);
+    expect(() => renderTemplate("{{constructor}}", {})).toThrow(/Missing/);
+    expect(() =>
+      renderTemplate("{{a}}", { a: undefined as unknown as string }),
+    ).toThrow(/Empty notification template variable: a/);
+    expect(() =>
+      renderTemplate("{{a}}", { a: null as unknown as string }),
+    ).toThrow(/Empty notification template variable: a/);
+    expect(() =>
+      renderTemplate("{{a}}", { a: undefined as unknown as number }),
+    ).toThrow(/Empty/);
+    expect(renderTemplate("{{a}}{{b}}{{c}}", { a: "", b: 0, c: false })).toBe(
+      "0false",
+    );
+  });
+
+  test("ships valid default templates whose placeholders are all declared allowed vars", () => {
+    const keys = Object.keys(DEFAULT_NOTIFICATION_TEMPLATES);
+    expect(new Set(keys)).toEqual(new Set(Object.keys(TEMPLATE_VARIABLES)));
+    for (const key of keys) {
+      const tpl = DEFAULT_NOTIFICATION_TEMPLATES[key];
+      const allowed = TEMPLATE_VARIABLES[key];
+      if (!tpl || !allowed) throw new Error(`missing template ${key}`);
+      expect(tpl.subjectTemplate.trim().length).toBeGreaterThan(0);
+      expect(tpl.bodyTemplate.trim().length).toBeGreaterThan(0);
+      const placeholders = [
+        ...extractTemplatePlaceholders(tpl.subjectTemplate),
+        ...extractTemplatePlaceholders(tpl.bodyTemplate),
+      ];
+      for (const placeholder of placeholders) {
+        expect(allowed, `${key}:${placeholder}`).toContain(placeholder);
+      }
+      const vars: Record<string, string> = {};
+      for (const allowedKey of allowed) vars[allowedKey] = `v-${allowedKey}`;
+      expect(renderTemplate(tpl.subjectTemplate, vars)).not.toContain("{{");
+      expect(renderTemplate(tpl.bodyTemplate, vars)).not.toContain("{{");
+      expect(renderNotificationSubject(tpl.subjectTemplate, vars)).not.toMatch(
+        /[\r\n]/,
+      );
+    }
   });
 });

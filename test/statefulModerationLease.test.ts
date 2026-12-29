@@ -10,6 +10,7 @@ import * as fc from "fast-check";
 import { describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
+import { MODERATION_RETRY_DELAYS_MS } from "../convex/lib/moderationState";
 import { setupUsers } from "./helper";
 import { withEnv } from "./testEnv";
 
@@ -129,7 +130,7 @@ const opsArb = fc.array(opArb, { minLength: 6, maxLength: 18 });
 // bucket (10/min, capacity 5) refills between retries; explicit `advance`
 // actions still exercise lease expiry and retry backoff boundaries.
 const ACTION_TICK_MS = 7_000;
-const LEASE_RETRY_DELAYS = [30_000, 120_000] as const;
+const LEASE_RETRY_DELAYS = MODERATION_RETRY_DELAYS_MS;
 
 function expectRejects(
   promise: Promise<unknown>,
@@ -173,6 +174,7 @@ async function taskDocsForTarget(
 
 describe("stateful moderation lease model (fast-check)", () => {
   test("generated enqueue/claim/apply/fail/retry/purge traces obey the lease state machine", async () => {
+    expect(MODERATION_RETRY_DELAYS_MS).toEqual([30_000, 120_000]);
     await withEnv(
       {
         OPENAI_API_KEY: "test-key",
@@ -708,21 +710,10 @@ describe("stateful moderation lease model (fast-check)", () => {
                     task.previousLeaseUntil = task.leaseUntil;
                     task.leaseUntil = leaseUntil;
                     const attempts = task.attempts + 1;
-                    const nextAttemptAt =
+                    const expectedNextAttemptAt =
                       attempts >= 3
                         ? task.nextAttemptAt
                         : clock + LEASE_RETRY_DELAYS[attempts === 1 ? 0 : 1];
-                    if (attempts >= 3) {
-                      expect(
-                        nextAttemptAt,
-                        `${where}: terminal failure keeps due timestamp`,
-                      ).toBe(task.nextAttemptAt);
-                    } else {
-                      expect(
-                        nextAttemptAt,
-                        `${where}: failure retryAt matches delay schedule`,
-                      ).toBe(clock + (attempts === 1 ? 30_000 : 120_000));
-                    }
                     const result = await ctx.t.mutation(
                       internal.content.moderationQueue.recordModerationFailure,
                       { taskId: task.id, error: op.error, leaseUntil },
@@ -731,6 +722,13 @@ describe("stateful moderation lease model (fast-check)", () => {
                       attempts,
                       status: attempts >= 3 ? "failed" : "pending",
                     });
+                    const persistedAfterFailure = await ctx.t.run((c) =>
+                      c.db.get("moderationTasks", task.id),
+                    );
+                    expect(
+                      persistedAfterFailure?.nextAttemptAt,
+                      `${where}: persisted nextAttemptAt matches backoff schedule`,
+                    ).toBe(expectedNextAttemptAt);
                     task.attempts = attempts;
                     task.lastError = op.error;
                     task.leaseUntil = undefined;
@@ -744,7 +742,7 @@ describe("stateful moderation lease model (fast-check)", () => {
                       }
                     } else {
                       coverage.failureRetry++;
-                      task.nextAttemptAt = nextAttemptAt;
+                      task.nextAttemptAt = expectedNextAttemptAt;
                     }
                   }
                 } else if (op.kind === "retry") {
@@ -884,9 +882,25 @@ describe("stateful moderation lease model (fast-check)", () => {
                     result.deleted,
                     `${where}: purge deletes at least this run's expired rows`,
                   ).toBeGreaterThanOrEqual(purgedIds.size);
+                  // Verify every expired task was physically deleted from DB
+                  // while every non-expired model task survived untouched.
+                  for (const id of purgedIds) {
+                    expect(
+                      await ctx.t.run((c) => c.db.get("moderationTasks", id)),
+                      `${where}: purged task ${id} removed from DB`,
+                    ).toBeNull();
+                  }
                   modelTasks = modelTasks.filter(
                     (task) => !purgedIds.has(task.id),
                   );
+                  for (const surviving of modelTasks) {
+                    expect(
+                      await ctx.t.run((c) =>
+                        c.db.get("moderationTasks", surviving.id),
+                      ),
+                      `${where}: surviving task ${surviving.id} preserved in DB`,
+                    ).not.toBeNull();
+                  }
                   if (
                     modelTarget.moderationTaskId !== undefined &&
                     purgedIds.has(modelTarget.moderationTaskId)

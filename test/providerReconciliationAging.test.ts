@@ -527,6 +527,82 @@ describe("provider reconciliation aging", () => {
     expect(calls).toHaveLength(2);
   });
 
+  test("non-sent parent notifications age deliveries out of the due head so they cannot starve valid rows", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await insertOrg(ctx, "Aging Parent Org");
+    const approxNow = Date.now();
+    const pendingNotificationId = await ctx.t.run((c) =>
+      c.db.insert("notifications", {
+        organizationId,
+        recipientProfileId: ctx.makerId,
+        channel: "email",
+        templateKey: "booking.created",
+        eventType: "booking.created",
+        subject: "Pending fixture",
+        body: "Body",
+        payload: JSON.stringify({}),
+        status: "pending",
+        idempotencyKey: "aging-non-sent-parent",
+        fireAt: approxNow,
+        nextAttemptAt: approxNow,
+        attempts: 0,
+      }),
+    );
+    const sentNotificationId = await insertNotification(ctx, {
+      organizationId,
+      idempotencyKey: "aging-sent-parent",
+      sentAt: approxNow,
+    });
+    const nonSentDelivery = await insertDelivery(ctx, {
+      organizationId,
+      notificationId: pendingNotificationId,
+      providerMessageId: "re_non_sent_parent",
+      providerStatus: "sent",
+      nextProviderReconcileAt: 1,
+    });
+    const validDelivery = await insertDelivery(ctx, {
+      organizationId,
+      notificationId: sentNotificationId,
+      providerMessageId: "re_valid_parent",
+      providerStatus: "sent",
+      nextProviderReconcileAt: 2,
+    });
+    const created = await creationTimeOf(ctx, nonSentDelivery);
+    const { adapter, calls } = makeStatusAdapter(() => ({
+      status: "delivered",
+    }));
+
+    // Limit 1: the non-sent-parent delivery is at the due head. It is aged
+    // (1d backoff) instead of polling the provider or blocking page two.
+    const firstPage = await sweep(ctx, created, adapter, { limit: 1 });
+    expect(firstPage).toMatchObject({
+      checked: 0,
+      updated: 0,
+      errors: 0,
+      hasMore: true,
+    });
+    expect(calls).toEqual([]);
+    expect(await getDelivery(ctx, nonSentDelivery)).toMatchObject({
+      providerReconcileMisses: 1,
+      providerReconcileDone: false,
+      nextProviderReconcileAt: created + DAY,
+    });
+
+    // Same sweep time: the backed-off non-sent row no longer occupies the due
+    // head, so the valid sent-parent delivery is reached.
+    const secondPage = await sweep(ctx, created, adapter, { limit: 1 });
+    expect(secondPage).toMatchObject({
+      checked: 1,
+      updated: 1,
+      errors: 0,
+    });
+    expect(calls).toEqual(["re_valid_parent"]);
+    expect(await getDelivery(ctx, validDelivery)).toMatchObject({
+      providerStatus: "delivered",
+      providerReconcileMisses: 0,
+    });
+  });
+
   test("fresh rows are reached ahead of aged due rows and behind no done/future rows", async () => {
     const ctx = await setupUsers();
     const organizationId = await insertOrg(ctx, "Aging Fresh Org");

@@ -2,8 +2,9 @@ import { api } from "@convex/_generated/api";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
-import { useState } from "react";
+import { type SubmitEvent, useState } from "react";
 import { toast } from "sonner";
+import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -26,7 +27,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { errorMessage } from "./errors";
 
 type InviteRole = "admin" | "staff" | "member";
 
@@ -45,7 +45,7 @@ export function InviteForm() {
   const [role, setRole] = useState<InviteRole>("member");
   const [busy, setBusy] = useState(false);
 
-  const handleSubmit = async (event: React.FormEvent) => {
+  const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     const trimmed = email.trim();
     if (!trimmed) {
@@ -104,7 +104,12 @@ export function InviteForm() {
       </CardHeader>
       <CardContent>
         <FieldGroup>
-          <form onSubmit={handleSubmit} className="grid gap-4">
+          <form
+            onSubmit={(event) => {
+              void handleSubmit(event);
+            }}
+            className="grid gap-4"
+          >
             <FieldGroup>
               <Field>
                 <FieldLabel htmlFor="invite-email">Email address</FieldLabel>

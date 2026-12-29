@@ -373,10 +373,11 @@ async function loadOrgScopedDocument<TDoc>(
 }
 
 /**
- * Org-scoped document load for loadState: like loadOrgScopedDocument, but a
- * row that exists only under a different organization rejects with the
- * shared mismatch error instead of leaking the foreign document/state, so
- * queue callers keep distinguishing missing targets from cross-org ones.
+ * Org-scoped document load for loadState when no raw by-id service loader is
+ * available. A supplied organization performs only the single scoped lookup:
+ * a miss fails closed with the shared mismatch error instead of scanning up
+ * to 500 active organizations. Omitted-organization legacy reads still probe
+ * active orgs to resolve the owning organization.
  */
 async function loadOrgScopedDocumentForState<TDoc>(
   ctx: ModerationReadCtx,
@@ -388,14 +389,8 @@ async function loadOrgScopedDocumentForState<TDoc>(
 ): Promise<TDoc | null> {
   if (organizationId !== undefined) {
     const scoped = await fetchForOrganization(ctx, organizationId);
-    if (scoped) return scoped;
-    const foreign = await probeOrgScopedDocument(
-      ctx,
-      organizationId,
-      fetchForOrganization,
-    );
-    if (foreign) throw targetOrganizationMismatchError();
-    return null;
+    if (!scoped) throw targetOrganizationMismatchError();
+    return scoped;
   }
   return await probeOrgScopedDocument(ctx, undefined, fetchForOrganization);
 }
@@ -421,21 +416,21 @@ async function loadOrgScopedTexts(
   return null;
 }
 
-function buildStatePatchArgs(patch: ModerationTargetStatePatch): {
+type StatePatchArgs = {
   moderationStatus: ModerationStatus;
   moderationCategory: string | undefined;
   moderationTaskId?: Id<"moderationTasks"> | undefined;
-} {
+};
+
+function buildStatePatchArgs(
+  patch: ModerationTargetStatePatch,
+): StatePatchArgs {
   if (!isModerationStatus(patch.moderationStatus)) {
     throw new ConvexError(
-      `Unsupported content moderation status: ${String(patch.moderationStatus)}`,
+      `Unsupported content moderation status: ${patch.moderationStatus}`,
     );
   }
-  const next: {
-    moderationStatus: ModerationStatus;
-    moderationCategory: string | undefined;
-    moderationTaskId?: Id<"moderationTasks"> | undefined;
-  } = {
+  const next: StatePatchArgs = {
     moderationStatus: patch.moderationStatus,
     moderationCategory: patch.moderationCategory,
   };
@@ -459,10 +454,7 @@ function assertTargetTransition(
 ): void {
   if (from === undefined || from === to) return;
   if (targetType === "fileRecord") {
-    assertFileModerationAdapterTransition(
-      from as FileModerationStatus,
-      to as FileModerationStatus,
-    );
+    assertFileModerationAdapterTransition(from, to);
     return;
   }
   assertModerationAdapterTransition(
@@ -471,341 +463,274 @@ function assertTargetTransition(
   );
 }
 
+type OrgScopedTextDoc = ModerationTargetDoc & {
+  organizationId: Id<"organizations">;
+  moderationTaskId?: Id<"moderationTasks">;
+  moderationStatus?: ModerationStatus;
+};
+
+type TextModerationTableName =
+  | "eventTypes"
+  | "catalogResources"
+  | "catalogMaterials"
+  | "bookings"
+  | "commsMessages";
+
+type TextModerationTextLoader<
+  TTable extends TextModerationTableName,
+  TDoc extends OrgScopedTextDoc,
+> =
+  | {
+      loadTextsScoped: (
+        ctx: ModerationReadCtx,
+        id: Id<TTable>,
+        organizationId: Id<"organizations">,
+      ) => Promise<string[] | null>;
+      extractTexts?: never;
+    }
+  | {
+      loadTextsScoped?: never;
+      extractTexts: (doc: TDoc) => string[];
+    };
+
+type TextModerationAdapterDescriptor<
+  TTable extends TextModerationTableName,
+  TDoc extends OrgScopedTextDoc,
+> = {
+  targetType: Exclude<ModerationTargetType, "fileRecord">;
+  table: TTable;
+  loadScoped: (
+    ctx: ModerationReadCtx,
+    id: Id<TTable>,
+    organizationId: Id<"organizations">,
+  ) => Promise<TDoc | null>;
+  loadUnscoped?: (
+    ctx: ModerationReadCtx,
+    id: Id<TTable>,
+  ) => Promise<TDoc | null>;
+  apply: (
+    ctx: ModerationWriteCtx,
+    id: Id<TTable>,
+    patch: StatePatchArgs,
+    organizationId: Id<"organizations">,
+  ) => Promise<boolean>;
+  clearTaskReference: (
+    ctx: ModerationWriteCtx,
+    id: Id<TTable>,
+    taskId: Id<"moderationTasks">,
+  ) => Promise<boolean>;
+} & TextModerationTextLoader<TTable, TDoc>;
+
 /**
- * Pre-write guard shared by the text adapters: loads the target through the
- * unscoped legacy read (so the real owning organization is visible to the
- * guard), then fails closed as a no-op when the row is missing or the write
- * organization does not match the tagged row (supplied mismatch or omitted
- * organization). Legal-transition violations still throw via the strict
- * adapter matrix. Returns true only when the caller may forward the write
- * to the owning domain helper (which re-checks the organization itself).
+ * Shared adapter factory for org-scoped text moderation targets.
+ *
+ * `applyState` is strictly O(1) and never scans active organizations: an
+ * omitted `organizationId` fails closed with zero DB reads, and a supplied
+ * `organizationId` performs a single scoped lookup (returning `false` on
+ * missing or cross-org targets while still throwing on illegal status
+ * transitions when found in `organizationId`).
  */
-async function checkAdapterApplyAllowed(
-  ctx: ModerationWriteCtx,
-  targetType: ModerationTargetType,
-  targetId: string,
-  nextStatus: ModerationTargetStatus,
-  organizationId?: Id<"organizations">,
-): Promise<boolean> {
-  const state = await getModerationTargetAdapter(targetType).loadState(
-    ctx,
-    targetId,
-  );
-  if (!state.exists) return false;
-  if (!writeOrganizationMatches(organizationId, state.organizationId)) {
-    return false;
-  }
-  assertTargetTransition(targetType, state.moderationStatus, nextStatus);
-  return true;
-}
-
-const eventTypeTargetAdapter: ModerationTargetAdapter<Doc<"eventTypes">> = {
-  moderationTargetType: "eventType",
-  supportsGenericTextQueue: true,
-  visibilityGate: (status) => isModerationVisible(status),
-  async loadState(ctx, targetId, organizationId) {
-    const id = ctx.db.normalizeId("eventTypes", targetId);
-    if (!id) return { exists: false };
-    const doc = await loadOrgScopedDocumentForState(
-      ctx,
-      organizationId,
-      async (readCtx, scopedOrganizationId) =>
-        await getEventTypeById(readCtx, {
-          organizationId: scopedOrganizationId,
-          eventTypeId: id,
-        }),
-    );
-    return doc ? stateFromDoc(doc) : { exists: false };
-  },
-  async gatherTexts(ctx, targetId, organizationId) {
-    const id = ctx.db.normalizeId("eventTypes", targetId);
-    if (!id) return null;
-    return await loadOrgScopedTexts(
-      ctx,
-      organizationId,
-      async (readCtx, scopedOrganizationId) =>
-        await getEventTypeModerationTextsById(readCtx, {
-          organizationId: scopedOrganizationId,
-          eventTypeId: id,
-        }),
-    );
-  },
-  async applyState(ctx, targetId, patch, organizationId) {
-    const id = ctx.db.normalizeId("eventTypes", targetId);
-    if (!id) return false;
-    const statePatch = buildStatePatchArgs(patch);
-    if (
-      !(await checkAdapterApplyAllowed(
-        ctx,
-        "eventType",
-        targetId,
-        statePatch.moderationStatus,
-        organizationId,
-      ))
-    ) {
-      return false;
-    }
-    return await applyEventTypeModerationState(ctx, {
-      eventTypeId: id,
-      ...statePatch,
-      ...(organizationId !== undefined ? { organizationId } : {}),
-    });
-  },
-  async clearTaskReference(ctx, targetId, taskId) {
-    const id = ctx.db.normalizeId("eventTypes", targetId);
-    if (!id) return false;
-    return await clearEventTypeModerationTaskReference(ctx, {
-      eventTypeId: id,
-      moderationTaskId: taskId,
-    });
-  },
-};
-
-const catalogResourceTargetAdapter: ModerationTargetAdapter<
-  Doc<"catalogResources">
-> = {
-  moderationTargetType: "catalogResource",
-  supportsGenericTextQueue: true,
-  visibilityGate: (status) => isModerationVisible(status),
-  async loadState(ctx, targetId, organizationId) {
-    const id = ctx.db.normalizeId("catalogResources", targetId);
-    if (!id) return { exists: false };
-    const doc = await loadOrgScopedDocumentForState(
-      ctx,
-      organizationId,
-      async (readCtx, scopedOrganizationId) =>
-        await getResourceById(readCtx, {
-          organizationId: scopedOrganizationId,
-          resourceId: id,
-        }),
-    );
-    return doc ? stateFromDoc(doc) : { exists: false };
-  },
-  async gatherTexts(ctx, targetId, organizationId) {
-    const id = ctx.db.normalizeId("catalogResources", targetId);
-    if (!id) return null;
-    const doc = await loadOrgScopedDocument(
-      ctx,
-      organizationId,
-      async (readCtx, scopedOrganizationId) =>
-        await getResourceById(readCtx, {
-          organizationId: scopedOrganizationId,
-          resourceId: id,
-        }),
-    );
-    return doc ? catalogResourceModerationTexts(doc) : null;
-  },
-  async applyState(ctx, targetId, patch, organizationId) {
-    const id = ctx.db.normalizeId("catalogResources", targetId);
-    if (!id) return false;
-    const statePatch = buildStatePatchArgs(patch);
-    if (
-      !(await checkAdapterApplyAllowed(
-        ctx,
-        "catalogResource",
-        targetId,
-        statePatch.moderationStatus,
-        organizationId,
-      ))
-    ) {
-      return false;
-    }
-    return await applyResourceModerationState(ctx, {
-      resourceId: id,
-      ...statePatch,
-      ...(organizationId !== undefined ? { organizationId } : {}),
-    });
-  },
-  async clearTaskReference(ctx, targetId, taskId) {
-    const id = ctx.db.normalizeId("catalogResources", targetId);
-    if (!id) return false;
-    return await clearResourceModerationTaskReference(ctx, {
-      resourceId: id,
-      moderationTaskId: taskId,
-    });
-  },
-};
-
-const catalogMaterialTargetAdapter: ModerationTargetAdapter<
-  Doc<"catalogMaterials">
-> = {
-  moderationTargetType: "catalogMaterial",
-  supportsGenericTextQueue: true,
-  visibilityGate: (status) => isModerationVisible(status),
-  async loadState(ctx, targetId, organizationId) {
-    const id = ctx.db.normalizeId("catalogMaterials", targetId);
-    if (!id) return { exists: false };
-    const doc = await loadOrgScopedDocumentForState(
-      ctx,
-      organizationId,
-      async (readCtx, scopedOrganizationId) =>
-        await getMaterialById(readCtx, {
-          organizationId: scopedOrganizationId,
-          materialId: id,
-        }),
-    );
-    return doc ? stateFromDoc(doc) : { exists: false };
-  },
-  async gatherTexts(ctx, targetId, organizationId) {
-    const id = ctx.db.normalizeId("catalogMaterials", targetId);
-    if (!id) return null;
-    const doc = await loadOrgScopedDocument(
-      ctx,
-      organizationId,
-      async (readCtx, scopedOrganizationId) =>
-        await getMaterialById(readCtx, {
-          organizationId: scopedOrganizationId,
-          materialId: id,
-        }),
-    );
-    return doc ? catalogMaterialModerationTexts(doc) : null;
-  },
-  async applyState(ctx, targetId, patch, organizationId) {
-    const id = ctx.db.normalizeId("catalogMaterials", targetId);
-    if (!id) return false;
-    const statePatch = buildStatePatchArgs(patch);
-    if (
-      !(await checkAdapterApplyAllowed(
-        ctx,
-        "catalogMaterial",
-        targetId,
-        statePatch.moderationStatus,
-        organizationId,
-      ))
-    ) {
-      return false;
-    }
-    return await applyMaterialModerationState(ctx, {
-      materialId: id,
-      ...statePatch,
-      ...(organizationId !== undefined ? { organizationId } : {}),
-    });
-  },
-  async clearTaskReference(ctx, targetId, taskId) {
-    const id = ctx.db.normalizeId("catalogMaterials", targetId);
-    if (!id) return false;
-    return await clearMaterialModerationTaskReference(ctx, {
-      materialId: id,
-      moderationTaskId: taskId,
-    });
-  },
-};
-
-const bookingTargetAdapter: ModerationTargetAdapter<Doc<"bookings">> = {
-  moderationTargetType: "booking",
-  supportsGenericTextQueue: true,
-  visibilityGate: (status) => isModerationVisible(status),
-  async loadState(ctx, targetId, organizationId) {
-    const id = ctx.db.normalizeId("bookings", targetId);
-    if (!id) return { exists: false };
-    const doc = await getBookingById(ctx, { bookingId: id });
-    if (!doc) return { exists: false };
-    if (!readOrganizationMatches(organizationId, doc.organizationId)) {
-      throw targetOrganizationMismatchError();
-    }
-    return stateFromDoc(doc);
-  },
-  async gatherTexts(ctx, targetId, organizationId) {
-    const id = ctx.db.normalizeId("bookings", targetId);
-    if (!id) return null;
-    const doc = await getBookingById(ctx, {
-      bookingId: id,
-      ...(organizationId !== undefined ? { organizationId } : {}),
-    });
-    return doc ? bookingModerationTexts(doc) : null;
-  },
-  async applyState(ctx, targetId, patch, organizationId) {
-    const id = ctx.db.normalizeId("bookings", targetId);
-    if (!id) return false;
-    const statePatch = buildStatePatchArgs(patch);
-    if (
-      !(await checkAdapterApplyAllowed(
-        ctx,
-        "booking",
-        targetId,
-        statePatch.moderationStatus,
-        organizationId,
-      ))
-    ) {
-      return false;
-    }
-    return await applyBookingModerationState(ctx, {
-      bookingId: id,
-      ...statePatch,
-      ...(organizationId !== undefined ? { organizationId } : {}),
-    });
-  },
-  async clearTaskReference(ctx, targetId, taskId) {
-    const id = ctx.db.normalizeId("bookings", targetId);
-    if (!id) return false;
-    return await clearBookingModerationTaskReference(ctx, {
-      bookingId: id,
-      moderationTaskId: taskId,
-    });
-  },
-};
-
-const commsMessageTargetAdapter: ModerationTargetAdapter<Doc<"commsMessages">> =
-  {
-    moderationTargetType: "commsMessage",
+function createTextModerationAdapter<
+  TTable extends TextModerationTableName,
+  TDoc extends OrgScopedTextDoc,
+>(
+  descriptor: TextModerationAdapterDescriptor<TTable, TDoc>,
+): ModerationTargetAdapter<TDoc> {
+  return {
+    moderationTargetType: descriptor.targetType,
     supportsGenericTextQueue: true,
     visibilityGate: (status) => isModerationVisible(status),
     async loadState(ctx, targetId, organizationId) {
-      const id = ctx.db.normalizeId("commsMessages", targetId);
+      const id = ctx.db.normalizeId(descriptor.table, targetId);
       if (!id) return { exists: false };
-      const doc = await getMessageInternal(ctx, { messageId: id });
-      if (!doc) return { exists: false };
-      if (!readOrganizationMatches(organizationId, doc.organizationId)) {
-        throw targetOrganizationMismatchError();
+      if (descriptor.loadUnscoped) {
+        const doc = await descriptor.loadUnscoped(ctx, id);
+        if (!doc) return { exists: false };
+        if (!readOrganizationMatches(organizationId, doc.organizationId)) {
+          throw targetOrganizationMismatchError();
+        }
+        return stateFromDoc(doc);
       }
-      return stateFromDoc(doc);
+      const doc = await loadOrgScopedDocumentForState(
+        ctx,
+        organizationId,
+        async (readCtx, scopedOrganizationId) =>
+          await descriptor.loadScoped(readCtx, id, scopedOrganizationId),
+      );
+      return doc ? stateFromDoc(doc) : { exists: false };
     },
     async gatherTexts(ctx, targetId, organizationId) {
-      const id = ctx.db.normalizeId("commsMessages", targetId);
+      const id = ctx.db.normalizeId(descriptor.table, targetId);
       if (!id) return null;
-      const doc = await getMessageInternal(ctx, { messageId: id });
-      if (
-        !doc ||
-        !readOrganizationMatches(organizationId, doc.organizationId)
-      ) {
-        return null;
+      const loadTextsScoped = descriptor.loadTextsScoped;
+      if (loadTextsScoped) {
+        return await loadOrgScopedTexts(
+          ctx,
+          organizationId,
+          async (readCtx, scopedOrganizationId) =>
+            await loadTextsScoped(readCtx, id, scopedOrganizationId),
+        );
       }
-      return commsMessageModerationTexts(doc);
+      if (descriptor.loadUnscoped) {
+        const doc = await descriptor.loadUnscoped(ctx, id);
+        if (
+          !doc ||
+          !readOrganizationMatches(organizationId, doc.organizationId)
+        ) {
+          return null;
+        }
+        return descriptor.extractTexts(doc);
+      }
+      const doc = await loadOrgScopedDocument(
+        ctx,
+        organizationId,
+        async (readCtx, scopedOrganizationId) =>
+          await descriptor.loadScoped(readCtx, id, scopedOrganizationId),
+      );
+      return doc ? descriptor.extractTexts(doc) : null;
     },
     async applyState(ctx, targetId, patch, organizationId) {
-      const id = ctx.db.normalizeId("commsMessages", targetId);
+      const id = ctx.db.normalizeId(descriptor.table, targetId);
       if (!id) return false;
       const statePatch = buildStatePatchArgs(patch);
+      if (organizationId === undefined) return false;
+      const doc = await descriptor.loadScoped(ctx, id, organizationId);
       if (
-        !(await checkAdapterApplyAllowed(
-          ctx,
-          "commsMessage",
-          targetId,
-          statePatch.moderationStatus,
-          organizationId,
-        ))
+        !doc ||
+        !writeOrganizationMatches(organizationId, doc.organizationId)
       ) {
         return false;
       }
-      return await applyMessageModerationState(ctx, {
-        messageId: id,
-        moderationStatus: statePatch.moderationStatus,
-        moderationCategory: statePatch.moderationCategory,
-        ...(Object.hasOwn(statePatch, "moderationTaskId")
-          ? { moderationTaskId: statePatch.moderationTaskId }
-          : {}),
-        ...(organizationId !== undefined ? { organizationId } : {}),
-      });
+      assertTargetTransition(
+        descriptor.targetType,
+        doc.moderationStatus,
+        statePatch.moderationStatus,
+      );
+      return await descriptor.apply(ctx, id, statePatch, organizationId);
     },
     async clearTaskReference(ctx, targetId, taskId) {
-      const id = ctx.db.normalizeId("commsMessages", targetId);
+      const id = ctx.db.normalizeId(descriptor.table, targetId);
       if (!id) return false;
-      return await clearMessageModerationTaskReference(ctx, {
-        messageId: id,
-        moderationTaskId: taskId,
-      });
+      return await descriptor.clearTaskReference(ctx, id, taskId);
     },
   };
+}
+
+const eventTypeTargetAdapter = createTextModerationAdapter<
+  "eventTypes",
+  Doc<"eventTypes">
+>({
+  targetType: "eventType",
+  table: "eventTypes",
+  loadScoped: (ctx, id, organizationId) =>
+    getEventTypeById(ctx, { organizationId, eventTypeId: id }),
+  loadTextsScoped: (ctx, id, organizationId) =>
+    getEventTypeModerationTextsById(ctx, { organizationId, eventTypeId: id }),
+  apply: (ctx, id, statePatch, organizationId) =>
+    applyEventTypeModerationState(ctx, {
+      eventTypeId: id,
+      ...statePatch,
+      organizationId,
+    }),
+  clearTaskReference: (ctx, id, taskId) =>
+    clearEventTypeModerationTaskReference(ctx, {
+      eventTypeId: id,
+      moderationTaskId: taskId,
+    }),
+});
+
+const catalogResourceTargetAdapter = createTextModerationAdapter<
+  "catalogResources",
+  Doc<"catalogResources">
+>({
+  targetType: "catalogResource",
+  table: "catalogResources",
+  loadScoped: (ctx, id, organizationId) =>
+    getResourceById(ctx, { organizationId, resourceId: id }),
+  extractTexts: catalogResourceModerationTexts,
+  apply: (ctx, id, statePatch, organizationId) =>
+    applyResourceModerationState(ctx, {
+      resourceId: id,
+      ...statePatch,
+      organizationId,
+    }),
+  clearTaskReference: (ctx, id, taskId) =>
+    clearResourceModerationTaskReference(ctx, {
+      resourceId: id,
+      moderationTaskId: taskId,
+    }),
+});
+
+const catalogMaterialTargetAdapter = createTextModerationAdapter<
+  "catalogMaterials",
+  Doc<"catalogMaterials">
+>({
+  targetType: "catalogMaterial",
+  table: "catalogMaterials",
+  loadScoped: (ctx, id, organizationId) =>
+    getMaterialById(ctx, { organizationId, materialId: id }),
+  extractTexts: catalogMaterialModerationTexts,
+  apply: (ctx, id, statePatch, organizationId) =>
+    applyMaterialModerationState(ctx, {
+      materialId: id,
+      ...statePatch,
+      organizationId,
+    }),
+  clearTaskReference: (ctx, id, taskId) =>
+    clearMaterialModerationTaskReference(ctx, {
+      materialId: id,
+      moderationTaskId: taskId,
+    }),
+});
+
+const bookingTargetAdapter = createTextModerationAdapter<
+  "bookings",
+  Doc<"bookings">
+>({
+  targetType: "booking",
+  table: "bookings",
+  loadScoped: (ctx, id, organizationId) =>
+    getBookingById(ctx, { bookingId: id, organizationId }),
+  loadUnscoped: (ctx, id) => getBookingById(ctx, { bookingId: id }),
+  extractTexts: bookingModerationTexts,
+  apply: (ctx, id, statePatch, organizationId) =>
+    applyBookingModerationState(ctx, {
+      bookingId: id,
+      ...statePatch,
+      organizationId,
+    }),
+  clearTaskReference: (ctx, id, taskId) =>
+    clearBookingModerationTaskReference(ctx, {
+      bookingId: id,
+      moderationTaskId: taskId,
+    }),
+});
+
+const commsMessageTargetAdapter = createTextModerationAdapter<
+  "commsMessages",
+  Doc<"commsMessages">
+>({
+  targetType: "commsMessage",
+  table: "commsMessages",
+  loadScoped: (ctx, id) => getMessageInternal(ctx, { messageId: id }),
+  loadUnscoped: (ctx, id) => getMessageInternal(ctx, { messageId: id }),
+  extractTexts: commsMessageModerationTexts,
+  apply: (ctx, id, statePatch, organizationId) =>
+    applyMessageModerationState(ctx, {
+      messageId: id,
+      moderationStatus: statePatch.moderationStatus,
+      moderationCategory: statePatch.moderationCategory,
+      ...(Object.hasOwn(statePatch, "moderationTaskId")
+        ? { moderationTaskId: statePatch.moderationTaskId }
+        : {}),
+      organizationId,
+    }),
+  clearTaskReference: (ctx, id, taskId) =>
+    clearMessageModerationTaskReference(ctx, {
+      messageId: id,
+      moderationTaskId: taskId,
+    }),
+});
 
 const fileRecordTargetAdapter: ModerationTargetAdapter<Doc<"fileRecords">> = {
   moderationTargetType: "fileRecord",

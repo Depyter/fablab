@@ -2,8 +2,9 @@ import { api } from "@convex/_generated/api";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
-import { useEffect, useRef, useState } from "react";
+import { type SubmitEvent, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
 import { ErrorState } from "@/components/admin/shared/states";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -23,7 +24,6 @@ import {
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { errorMessage } from "./errors";
 
 const COMMON_TIMEZONES = [
   "Asia/Manila",
@@ -66,11 +66,11 @@ export function OrganizationSettings() {
   useEffect(() => {
     if (!org || initializedRef.current) return;
     initializedRef.current = true;
-    setName(org.name ?? "");
+    setName(org.name);
     setDescription(org.description ?? "");
     setWebsiteUrl(org.websiteUrl ?? "");
-    setTimeZone(org.timeZone ?? "Asia/Manila");
-    setCurrency(org.currency ?? "PHP");
+    setTimeZone(org.timeZone);
+    setCurrency(org.currency);
   }, [org]);
 
   if (orgQuery.isPending) {
@@ -94,7 +94,7 @@ export function OrganizationSettings() {
     );
   }
 
-  if (orgQuery.isError || !org) {
+  if (orgQuery.isError) {
     return (
       <Card>
         <CardHeader>
@@ -108,11 +108,7 @@ export function OrganizationSettings() {
           <FieldGroup>
             <ErrorState
               title="Couldn’t load organization settings"
-              message={
-                orgQuery.isError
-                  ? errorMessage(orgQuery.error)
-                  : "Organization unavailable."
-              }
+              message={errorMessage(orgQuery.error)}
               onRetry={() => void orgQuery.refetch()}
             />
           </FieldGroup>
@@ -121,7 +117,9 @@ export function OrganizationSettings() {
     );
   }
 
-  const handleSave = async (event: React.FormEvent) => {
+  const orgData = orgQuery.data;
+
+  const handleSave = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     setBusy(true);
     try {
@@ -141,7 +139,11 @@ export function OrganizationSettings() {
   };
 
   return (
-    <form onSubmit={handleSave}>
+    <form
+      onSubmit={(event) => {
+        void handleSave(event);
+      }}
+    >
       <Card>
         <CardHeader>
           <CardTitle>
@@ -156,11 +158,11 @@ export function OrganizationSettings() {
         <CardContent>
           <FieldGroup>
             <div className="flex flex-wrap items-center gap-2">
-              <Badge variant="secondary">Slug · {org.slug}</Badge>
+              <Badge variant="secondary">Slug · {orgData.slug}</Badge>
               <Badge
-                variant={org.status === "active" ? "outline" : "secondary"}
+                variant={orgData.status === "active" ? "outline" : "secondary"}
               >
-                {org.status === "active" ? "Active" : "Archived"}
+                {orgData.status === "active" ? "Active" : "Archived"}
               </Badge>
             </div>
             <FieldGroup>

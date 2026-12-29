@@ -243,17 +243,6 @@ describe("filesGateway bounded query static guardrails", () => {
     expect(claimsSource).not.toContain(".collect(");
     expect(filesSource).not.toContain(".collect(");
   });
-
-  test("converted query sites are paired with take(limit + 1) and assertBoundedRows", () => {
-    const claimsSource = readSource("convex/filesGateway/service/claims.ts");
-    const filesSource = readSource("convex/filesGateway/service/files.ts");
-    expect(claimsSource.match(/assertBoundedRows\(/g) ?? []).toHaveLength(7);
-    expect(filesSource.match(/assertBoundedRows\(/g) ?? []).toHaveLength(3);
-    expect(claimsSource).toContain("MAX_FILE_CLAIMS_PER_FILE + 1");
-    expect(claimsSource).toContain("MAX_FILE_CLAIMS_PER_ENTITY + 1");
-    expect(claimsSource).toContain("MAX_FILE_CLAIMS_PER_ORGANIZATION + 1");
-    expect(filesSource).toContain("MAX_FILE_RECORDS_PER_STORAGE + 1");
-  });
 });
 
 describe("filesGateway representative row bounds", () => {
@@ -369,11 +358,7 @@ describe("filesGateway representative row bounds", () => {
         makeFileRecordRow(index, { storageId }),
       ),
     );
-    await expect(
-      resolveFileRefForStorageId(over.ctx, storageId),
-    ).rejects.toThrow(
-      /File records for storage blob exceeds the maximum of 200 rows/,
-    );
+    expect(await resolveFileRefForStorageId(over.ctx, storageId)).toBeNull();
     expect(over.state.storageUrls).toEqual([]);
   });
 

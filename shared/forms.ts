@@ -120,7 +120,8 @@ export function validateForm(
       throw new Error(`field key is reserved: ${f.key}`);
     }
     if (!FIELD_TYPES.includes(f.type)) {
-      throw new Error(`unknown field type: ${String(f.type)}`);
+      const unknownType: unknown = f.type;
+      throw new Error(`unknown field type: ${String(unknownType)}`);
     }
     if (seen.has(f.key)) throw new Error(`duplicate field key: ${f.key}`);
     seen.add(f.key);
@@ -129,6 +130,42 @@ export function validateForm(
       (!f.options || f.options.length === 0)
     ) {
       throw new Error(`${f.type} field '${f.key}' must declare options`);
+    }
+  }
+  for (const rule of options?.rules ?? []) {
+    switch (rule.kind) {
+      case "fieldOrder": {
+        if (!seen.has(rule.before)) {
+          throw new Error(
+            `fieldOrder before references unknown field: ${rule.before}`,
+          );
+        }
+        if (!seen.has(rule.after)) {
+          throw new Error(
+            `fieldOrder after references unknown field: ${rule.after}`,
+          );
+        }
+        break;
+      }
+      case "requiredIf": {
+        if (!seen.has(rule.field)) {
+          throw new Error(
+            `requiredIf field references unknown field: ${rule.field}`,
+          );
+        }
+        if (!seen.has(rule.whenField)) {
+          throw new Error(
+            `requiredIf whenField references unknown field: ${rule.whenField}`,
+          );
+        }
+        break;
+      }
+      default: {
+        const exhaustive: never = rule;
+        throw new Error(
+          `unknown cross-field rule kind: ${String((exhaustive as { kind?: unknown }).kind)}`,
+        );
+      }
     }
   }
 
@@ -149,9 +186,7 @@ export function validateForm(
       Array.isArray(raw) &&
       raw.every((v) => typeof v === "string")
     ) {
-      textListItems = (raw as string[])
-        .map((v) => v.trim())
-        .filter((v) => v.length > 0);
+      textListItems = raw.map((v) => v.trim()).filter((v) => v.length > 0);
     }
     const missing =
       raw === undefined ||
@@ -262,7 +297,15 @@ export function validateForm(
         break;
       }
       case "select": {
-        if (typeof raw !== "string" || !(field.options ?? []).includes(raw)) {
+        if (typeof raw !== "string") {
+          errors.push({
+            key: field.key,
+            code: "type",
+            message: `${field.label} must be text`,
+          });
+          break;
+        }
+        if (!(field.options ?? []).includes(raw)) {
           errors.push({
             key: field.key,
             code: "option",
@@ -274,7 +317,15 @@ export function validateForm(
         break;
       }
       case "date": {
-        if (typeof raw !== "string" || !isValidCalendarDate(raw)) {
+        if (typeof raw !== "string") {
+          errors.push({
+            key: field.key,
+            code: "type",
+            message: `${field.label} must be text`,
+          });
+          break;
+        }
+        if (!isValidCalendarDate(raw)) {
           errors.push({
             key: field.key,
             code: "format",
@@ -286,12 +337,23 @@ export function validateForm(
         break;
       }
       case "multiSelect": {
-        if (
-          !Array.isArray(raw) ||
-          raw.some(
-            (v) => typeof v !== "string" || !(field.options ?? []).includes(v),
-          )
-        ) {
+        if (!Array.isArray(raw)) {
+          errors.push({
+            key: field.key,
+            code: "type",
+            message: `${field.label} must be a list`,
+          });
+          break;
+        }
+        if (raw.some((v) => typeof v !== "string")) {
+          errors.push({
+            key: field.key,
+            code: "type",
+            message: `${field.label} must be a list of text values`,
+          });
+          break;
+        }
+        if (raw.some((v) => !(field.options ?? []).includes(v as string))) {
           errors.push({
             key: field.key,
             code: "option",
@@ -312,17 +374,27 @@ export function validateForm(
           break;
         }
         const items = textListItems ?? [];
+        const minLength = field.minLength;
+        const maxLength = field.maxLength;
         if (
-          items.some(
-            (v) =>
-              (field.minLength !== undefined && v.length < field.minLength) ||
-              (field.maxLength !== undefined && v.length > field.maxLength),
-          )
+          minLength !== undefined &&
+          items.some((v) => v.length < minLength)
         ) {
           errors.push({
             key: field.key,
             code: "minLength",
-            message: `${field.label} items must be ${field.minLength ?? 1}..${field.maxLength ?? "∞"} characters`,
+            message: `${field.label} items must be ${minLength}..${maxLength ?? "∞"} characters`,
+          });
+          break;
+        }
+        if (
+          maxLength !== undefined &&
+          items.some((v) => v.length > maxLength)
+        ) {
+          errors.push({
+            key: field.key,
+            code: "maxLength",
+            message: `${field.label} items must be ${minLength ?? 1}..${maxLength} characters`,
           });
           break;
         }
@@ -371,10 +443,7 @@ export function validateForm(
           continue;
         }
         const present = cleaned[rule.field] !== undefined;
-        if (
-          !present &&
-          !errors.some((e) => e.key === rule.field && e.code === "required")
-        ) {
+        if (!present && !errors.some((e) => e.key === rule.field)) {
           errors.push({
             key: rule.field,
             code: "required",

@@ -7,6 +7,7 @@ import { ConvexError } from "convex/values";
 import { providerExternalRef } from "../../../shared/paymentProvider";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
+import { assertEpochMs } from "../../lib/invariants";
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 
@@ -164,7 +165,7 @@ export async function streamPaymentsByBooking(
   visit: (row: Doc<"payments">) => boolean | undefined,
 ): Promise<void> {
   let cursor: PaymentStreamCursor<Id<"payments">> | null = null;
-  while (true) {
+  for (;;) {
     const batch = await ctx.db
       .query("payments")
       .withIndex("by_booking", (q) => {
@@ -224,7 +225,7 @@ export async function streamPaymentIntentsByBooking(
   visit: (row: Doc<"paymentIntents">) => boolean | undefined,
 ): Promise<void> {
   let cursor: PaymentStreamCursor<Id<"paymentIntents">> | null = null;
-  while (true) {
+  for (;;) {
     const batch = await ctx.db
       .query("paymentIntents")
       .withIndex("by_booking", (q) => {
@@ -381,7 +382,7 @@ export async function sumReservedIntentCentsByBooking(
     excludeIntentId?: Id<"paymentIntents">;
   },
 ): Promise<number> {
-  const now = args.now ?? Date.now();
+  const now = assertEpochMs(args.now ?? Date.now(), "now");
   let total = 0n;
   await streamPaymentIntentsByBooking(
     ctx,
@@ -410,15 +411,18 @@ export async function sumReservedIntentCentsByBooking(
 export interface BookingRefundGuardScan {
   alreadyRefundedCents: number;
   recordedRefundCount: number;
+  recordedRefundAmounts: ReadonlySet<number>;
   hasPartialCandidate: boolean;
+  partialCandidateCount: number;
   partialReplayMatch: Doc<"payments"> | null;
 }
 
 /**
  * One streaming pass over a booking's payments computing the refund guard
- * for one recorded payment: the sum/count of its recorded refunds plus the
- * partial-key replay probe (earliest recorded refund in the payment's mode
- * whose reference matches the caller's explicit/client-derived keys, and
+ * for one recorded payment: the sum/count/amounts of its recorded refunds plus
+ * the partial-key replay probe (earliest recorded refund in the payment's mode
+ * whose reference matches the caller's explicit/client-derived keys, total
+ * partial candidate count so ambiguous partial keys can be rejected, and
  * whether that earliest probe match also satisfies the replay predicate of
  * same related payment and, when supplied, same amount). Rows for other
  * payments are never amount-validated or retained.
@@ -427,6 +431,8 @@ export async function scanBookingRefundGuard(
   ctx: DbCtx,
   args: {
     bookingId: Id<"bookings">;
+    /** When provided, only rows in the booking's organization count/probe. */
+    organizationId?: Id<"organizations">;
     paymentId: Id<"payments">;
     mode: Doc<"payments">["mode"];
     explicitReference?: string;
@@ -436,43 +442,60 @@ export async function scanBookingRefundGuard(
 ): Promise<BookingRefundGuardScan> {
   let alreadyRefunded = 0n;
   let recordedRefundCount = 0;
+  const recordedRefundAmounts = new Set<number>();
   let hasPartialCandidate = false;
+  let partialCandidateCount = 0;
   let partialReplayMatch: Doc<"payments"> | null = null;
-  await streamPaymentsByBooking(ctx, { bookingId: args.bookingId }, (row) => {
-    if (row.kind !== "refund" || row.status !== "recorded") return;
-    const isForPayment = row.relatedPaymentId === args.paymentId;
-    if (isForPayment) {
-      alreadyRefunded += assertLedgerAmountCents(
-        row.amountCents,
-        "amountCents",
-      );
-      recordedRefundCount += 1;
-    }
-    if (row.mode !== args.mode) return;
-    const isPartialCandidate =
-      (args.clientDerivedReference !== undefined &&
-        (row.reference === args.clientDerivedReference ||
-          row.reference.endsWith(`::${args.clientDerivedReference}`))) ||
-      (args.explicitReference !== undefined &&
-        row.reference.startsWith(`${args.explicitReference}::refund-request:`));
-    if (!isPartialCandidate) return;
-    hasPartialCandidate = true;
-    if (
-      partialReplayMatch === null &&
-      isForPayment &&
-      (args.expectedAmountCents === undefined ||
-        row.amountCents === args.expectedAmountCents)
-    ) {
-      partialReplayMatch = row;
-    }
-  });
+  await streamPaymentsByBooking(
+    ctx,
+    {
+      bookingId: args.bookingId,
+      ...(args.organizationId !== undefined
+        ? { organizationId: args.organizationId }
+        : {}),
+    },
+    (row) => {
+      if (row.kind !== "refund" || row.status !== "recorded") return;
+      const isForPayment = row.relatedPaymentId === args.paymentId;
+      if (isForPayment) {
+        alreadyRefunded += assertLedgerAmountCents(
+          row.amountCents,
+          "amountCents",
+        );
+        recordedRefundCount += 1;
+        recordedRefundAmounts.add(row.amountCents);
+      }
+      if (row.mode !== args.mode) return;
+      const isPartialCandidate =
+        (args.clientDerivedReference !== undefined &&
+          (row.reference === args.clientDerivedReference ||
+            row.reference.endsWith(`::${args.clientDerivedReference}`))) ||
+        (args.explicitReference !== undefined &&
+          row.reference.startsWith(
+            `${args.explicitReference}::refund-request:`,
+          ));
+      if (!isPartialCandidate) return;
+      hasPartialCandidate = true;
+      partialCandidateCount += 1;
+      if (
+        partialReplayMatch === null &&
+        isForPayment &&
+        (args.expectedAmountCents === undefined ||
+          row.amountCents === args.expectedAmountCents)
+      ) {
+        partialReplayMatch = row;
+      }
+    },
+  );
   return {
     alreadyRefundedCents: bigintToSafeCents(
       alreadyRefunded,
       "Recorded refunds",
     ),
     recordedRefundCount,
+    recordedRefundAmounts,
     hasPartialCandidate,
+    partialCandidateCount,
     partialReplayMatch,
   };
 }
@@ -534,19 +557,20 @@ export async function assertReferenceNotReservedByIntent(
     allowedIntentId?: Id<"paymentIntents">;
   },
 ): Promise<void> {
-  let reservedMatch = false;
+  const state = { reservedMatch: false };
   await streamPaymentIntentsByBooking(
     ctx,
     { bookingId: args.bookingId, organizationId: args.organizationId },
     (intent) => {
-      if (intent._id === args.allowedIntentId) return;
+      if (intent._id === args.allowedIntentId) return undefined;
       if (paymentIntentReferenceMatches(intent, args.reference)) {
-        reservedMatch = true;
+        state.reservedMatch = true;
         return false;
       }
+      return undefined;
     },
   );
-  if (reservedMatch) {
+  if (state.reservedMatch) {
     throw new ConvexError(
       "Payment reference matches a reserved payment intent reference",
     );

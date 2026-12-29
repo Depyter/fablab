@@ -38,6 +38,7 @@ const BOOKING_DETAIL_KEYS = [
   "description",
   "notes",
   "lines",
+  "truncated",
 ];
 
 const BOOKING_LINE_KEYS = [
@@ -107,6 +108,27 @@ const MY_REGISTRATION_KEYS = [
   "occurrenceStartsAt",
   "occurrenceStatus",
   "eventTypeName",
+];
+
+const BOOKING_DETAILS_TRUNCATION_KEYS = [
+  "eventTypeLinks",
+  "lines",
+  "materials",
+  "payments",
+];
+
+const CALENDAR_BOOKINGS_ENVELOPE_KEYS = ["items", "truncated"];
+
+const CALENDAR_BOOKING_ITEM_KEYS = [
+  "_id",
+  "clientName",
+  "endTime",
+  "projectAlias",
+  "projectId",
+  "projectStatus",
+  "resourceId",
+  "serviceId",
+  "startTime",
 ];
 
 const REGISTRATION_FORBIDDEN_KEYS = [
@@ -341,6 +363,7 @@ describe("strict allowlist DTO boundary", () => {
     expect(Number.isInteger(memberDetail.totalPaidCents)).toBe(true);
     expect(memberDetail.createdAt).toBe(fixture.createdAt);
     expect(memberDetail.archivalDeadline).toBe(fixture.archivalDeadline);
+    expect(memberDetail.truncated).toBe(false);
 
     const memberLine = memberDetail.lines[0];
     if (!memberLine) throw new Error("member booking line missing");
@@ -380,6 +403,7 @@ describe("strict allowlist DTO boundary", () => {
     expect(staffDetail).toMatchObject({
       moderationStatus: "pending",
       moderationCategory: "spam",
+      truncated: false,
     });
     const staffLine = staffDetail.lines[0];
     if (!staffLine) throw new Error("staff booking line missing");
@@ -540,5 +564,88 @@ describe("strict allowlist DTO boundary", () => {
       occurrenceStatus: "scheduled",
       eventTypeName: "DTO Workshop",
     });
+  });
+
+  test("getBookingDetails exposes exact truncation object shape and getCalendarBookings exposes { items, truncated } with 9-key items", async () => {
+    const ctx = await setupUsers();
+    const fixture = await setupDtoFixture(ctx);
+
+    const memberDetails = await ctx.tHarley.query(
+      api.bookings.queries.getBookingDetails,
+      { organizationId: fixture.organizationId, bookingId: fixture.bookingId },
+    );
+    expect(memberDetails.truncated).toBe(false);
+    expect(sorted(Object.keys(memberDetails.truncation))).toEqual(
+      sorted(BOOKING_DETAILS_TRUNCATION_KEYS),
+    );
+    expect(memberDetails.truncation).toEqual({
+      lines: false,
+      materials: false,
+      payments: false,
+      eventTypeLinks: false,
+    });
+    assertForbiddenKeysAbsent(
+      memberDetails as unknown as Record<string, unknown>,
+      BOOKING_FORBIDDEN_KEYS,
+    );
+
+    const staffDetails = await ctx.tMaker.query(
+      api.bookings.queries.getBookingDetails,
+      { organizationId: fixture.organizationId, bookingId: fixture.bookingId },
+    );
+    expect(staffDetails.truncated).toBe(false);
+    expect(sorted(Object.keys(staffDetails.truncation))).toEqual(
+      sorted(BOOKING_DETAILS_TRUNCATION_KEYS),
+    );
+    expect(staffDetails.truncation).toEqual({
+      lines: false,
+      materials: false,
+      payments: false,
+      eventTypeLinks: false,
+    });
+
+    // Make booking moderation clean so non-staff calendar also projects it.
+    await ctx.t.run((c) =>
+      c.db.patch("bookings", fixture.bookingId, { moderationStatus: "clean" }),
+    );
+    const range = {
+      organizationId: fixture.organizationId,
+      startTime: fixture.startsAt - HOUR,
+      endTime: fixture.endsAt + HOUR,
+    };
+
+    for (const tab of ["services", "resources"] as const) {
+      const staffCal = await ctx.tMaker.query(
+        api.calendar.booking.getCalendarBookings,
+        { ...range, tab },
+      );
+      expect(sorted(Object.keys(staffCal))).toEqual(
+        sorted(CALENDAR_BOOKINGS_ENVELOPE_KEYS),
+      );
+      expect(staffCal.truncated).toBe(false);
+      expect(staffCal.items.length).toBeGreaterThan(0);
+      for (const item of staffCal.items) {
+        expect(sorted(Object.keys(item))).toEqual(
+          sorted(CALENDAR_BOOKING_ITEM_KEYS),
+        );
+        expect(item).not.toHaveProperty("truncated");
+      }
+
+      const memberCal = await ctx.tHarley.query(
+        api.calendar.booking.getCalendarBookings,
+        { ...range, tab },
+      );
+      expect(sorted(Object.keys(memberCal))).toEqual(
+        sorted(CALENDAR_BOOKINGS_ENVELOPE_KEYS),
+      );
+      expect(memberCal.truncated).toBe(false);
+      expect(memberCal.items.length).toBeGreaterThan(0);
+      for (const item of memberCal.items) {
+        expect(sorted(Object.keys(item))).toEqual(
+          sorted(CALENDAR_BOOKING_ITEM_KEYS),
+        );
+        expect(item).not.toHaveProperty("truncated");
+      }
+    }
   });
 });

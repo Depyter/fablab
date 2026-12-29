@@ -10,6 +10,7 @@
 // writes and notificationPreferences reads remain owned by the notify service.
 import { ConvexError } from "convex/values";
 import { idempotencyKey as buildIdempotencyKey } from "../../../shared/notifications";
+import { internal } from "../../_generated/api";
 import type { Id } from "../../_generated/dataModel";
 import type { MutationCtx } from "../../_generated/server";
 import {
@@ -23,8 +24,16 @@ import {
   isProfileSuspendedProfile,
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
+import { assertNoControlChars } from "../../lib/invariants";
+import { renderNotificationSubject, renderTemplate } from "../templateData";
 import { getPreferencesFor } from "./preferences";
-import { enqueueNotification } from "./queue";
+import {
+  clampScheduledTimestamp,
+  enqueueNotification,
+  quietDeferredAt,
+  resolveSafeWakeAt,
+} from "./queue";
+import { resolveTemplate } from "./templates";
 
 const MAX_TITLE_LENGTH = 200;
 const MAX_MESSAGE_LENGTH = 4000;
@@ -35,18 +44,6 @@ const ANNOUNCEMENT_RECIPIENT_STATUSES = [
   "checkedIn",
   "attended",
 ] as const;
-
-function assertNoDisallowedControlChars(value: string, field: string): void {
-  for (const char of value) {
-    const code = char.codePointAt(0) ?? 0;
-    // Newline and tab are allowed in announcement body/title text; all other
-    // C0/C1 control characters are rejected.
-    if (code === 0x09 || code === 0x0a) continue;
-    if ((code >= 0x00 && code <= 0x1f) || (code >= 0x7f && code <= 0x9f)) {
-      throw new ConvexError(`${field} must not contain control characters`);
-    }
-  }
-}
 
 /** Arguments for sending one occurrence announcement within an organization. */
 export interface SendAnnouncementForOrgArgs {
@@ -78,16 +75,16 @@ export interface SendAnnouncementResult {
  * allowed and each creates a new row/recipient keys.
  */
 export async function sendAnnouncementForOrg(
-  ctx: { db: MutationCtx["db"] },
+  ctx: { db: MutationCtx["db"]; scheduler?: MutationCtx["scheduler"] },
   args: SendAnnouncementForOrgArgs,
 ): Promise<SendAnnouncementResult> {
   const title = args.title.trim();
-  assertNoDisallowedControlChars(title, "title");
+  assertNoControlChars(title, "title", { allowNewlinesAndTabs: true });
   if (title.length < 1 || title.length > MAX_TITLE_LENGTH) {
     throw new ConvexError(`title must be 1-${MAX_TITLE_LENGTH} characters`);
   }
   const message = args.message.trim();
-  assertNoDisallowedControlChars(message, "message");
+  assertNoControlChars(message, "message", { allowNewlinesAndTabs: true });
   if (message.length < 1 || message.length > MAX_MESSAGE_LENGTH) {
     throw new ConvexError(`message must be 1-${MAX_MESSAGE_LENGTH} characters`);
   }
@@ -134,6 +131,32 @@ export async function sendAnnouncementForOrg(
     }
   }
 
+  const now = Date.now();
+  const payload = { title, message };
+  let preRendered:
+    | {
+        subject: string;
+        body: string;
+        fireAt: number;
+        requestedFireAt: number;
+      }
+    | undefined;
+  if (recipientIds.length > 0) {
+    const template = await resolveTemplate(
+      ctx,
+      args.organizationId,
+      "announcement.generic",
+      "email",
+    );
+    const quietDeferred = await quietDeferredAt(ctx, args.organizationId, now);
+    preRendered = {
+      subject: renderNotificationSubject(template.subjectTemplate, payload),
+      body: renderTemplate(template.bodyTemplate, payload),
+      fireAt: clampScheduledTimestamp(quietDeferred),
+      requestedFireAt: now,
+    };
+  }
+
   const announcementId = await ctx.db.insert("commsAnnouncements", {
     organizationId: args.organizationId,
     occurrenceId: occurrence._id,
@@ -145,7 +168,7 @@ export async function sendAnnouncementForOrg(
   let recipientCount = 0;
   for (const participantId of recipientIds) {
     const profile = await getProfileById(ctx, participantId);
-    if (!profile || isProfileSuspendedProfile(profile)) continue;
+    if (!profile || isProfileSuspendedProfile(profile, now)) continue;
     const membership = await getMembershipForOrgUser(
       ctx,
       args.organizationId,
@@ -167,14 +190,28 @@ export async function sendAnnouncementForOrg(
       eventType: "announcement",
       aggregateType: "occurrence",
       aggregateId: occurrence._id,
-      payload: { title, message },
+      payload,
       idempotencyKey: buildIdempotencyKey([
         "announcement",
         String(announcementId),
         String(participantId),
       ]),
+      now,
+      preRendered,
+      skipSchedule: true,
     });
     recipientCount++;
+  }
+
+  if (recipientCount > 0 && ctx.scheduler && preRendered !== undefined) {
+    const wakeAt = resolveSafeWakeAt(now, preRendered.fireAt);
+    if (wakeAt !== null) {
+      await ctx.scheduler.runAt(
+        wakeAt,
+        internal.notify.queue.deliverDueNotifications,
+        {},
+      );
+    }
   }
 
   await writeAudit(ctx, {

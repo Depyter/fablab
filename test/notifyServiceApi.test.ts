@@ -1,15 +1,16 @@
+import { ConvexError } from "convex/values";
 import { describe, expect, test } from "vitest";
 import type { Doc, Id } from "../convex/_generated/dataModel";
+import { assertBoundedRows } from "../convex/lib/boundedRows";
 import * as notifyService from "../convex/notify/service";
 import {
   cancelPendingNotificationsForAggregate,
   cancelScheduledRemindersForAggregate,
-  countNotificationsByOrgStatus,
   getNotificationStatusCountsForOrg,
   listNotificationFailureProjectionForOrg,
   listNotificationsForOrg,
-  listStuckSentNotificationsForOrg,
 } from "../convex/notify/service";
+import { processEmailEvent } from "../convex/notify/service/emailEvents";
 import { setupUsers } from "./helper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
@@ -265,10 +266,10 @@ describe("notify service API additions", () => {
           now: 1.5,
         }),
       ),
-    ).rejects.toThrow(/now must be an epoch-ms safe integer/);
+    ).rejects.toThrow(/now must be a safe-integer epoch-ms timestamp/);
   });
 
-  test("notification status counts are bounded, org-scoped, and expose the alias", async () => {
+  test("notification status counts are bounded and org-scoped", async () => {
     const ctx = await setupUsers();
     const orgA = await insertOrg(ctx, "Notify Counts Org A");
     const orgB = await insertOrg(ctx, "Notify Counts Org B");
@@ -312,13 +313,6 @@ describe("notify service API additions", () => {
       total: 10,
       truncated: false,
     });
-    const alias = await ctx.t.run((c) =>
-      countNotificationsByOrgStatus(c, {
-        organizationId: orgA,
-        limit: 2000,
-      }),
-    );
-    expect(alias).toEqual(full);
 
     const truncated = await ctx.t.run((c) =>
       getNotificationStatusCountsForOrg(c, {
@@ -365,115 +359,6 @@ describe("notify service API additions", () => {
         ),
       ).rejects.toThrow(/limit must be an integer in \[1, 2000\]/);
     }
-  });
-
-  test("stuck sent notification listing is org-scoped, bounded, and supports sentBefore", async () => {
-    const ctx = await setupUsers();
-    const orgA = await insertOrg(ctx, "Notify Sent Org A");
-    const orgB = await insertOrg(ctx, "Notify Sent Org B");
-
-    const olderSent = await insertNotification(ctx, {
-      organizationId: orgA,
-      status: "sent",
-      templateKey: "booking.created",
-      idempotencyKey: "sent-a-1",
-      sentAt: BASE_TIME - 2000,
-    });
-    const newerSent = await insertNotification(ctx, {
-      organizationId: orgA,
-      status: "sent",
-      templateKey: "booking.cancelled",
-      idempotencyKey: "sent-a-2",
-      sentAt: BASE_TIME - 1000,
-    });
-    await insertNotification(ctx, {
-      organizationId: orgA,
-      status: "pending",
-      templateKey: "booking.created",
-      idempotencyKey: "sent-a-pending",
-    });
-    await insertNotification(ctx, {
-      organizationId: orgA,
-      status: "deadLetter",
-      templateKey: "booking.created",
-      idempotencyKey: "sent-a-dead",
-    });
-    await insertNotification(ctx, {
-      organizationId: orgB,
-      status: "sent",
-      templateKey: "booking.created",
-      idempotencyKey: "sent-b-1",
-      sentAt: BASE_TIME - 2000,
-    });
-
-    const full = await ctx.t.run((c) =>
-      listStuckSentNotificationsForOrg(c, {
-        organizationId: orgA,
-        limit: 100,
-      }),
-    );
-    expect(full.count).toBe(2);
-    expect(full.truncated).toBe(false);
-    expect(full.entries.map((entry) => entry.notificationId).sort()).toEqual(
-      [olderSent, newerSent].sort(),
-    );
-    for (const entry of full.entries) {
-      expect(entry.channel).toBe("email");
-      expect(typeof entry.sentAt).toBe("number");
-      expect(typeof entry.createdAt).toBe("number");
-      expect("payload" in entry).toBe(false);
-      expect("body" in entry).toBe(false);
-      expect("idempotencyKey" in entry).toBe(false);
-    }
-
-    const bounded = await ctx.t.run((c) =>
-      listStuckSentNotificationsForOrg(c, {
-        organizationId: orgA,
-        limit: 1,
-      }),
-    );
-    expect(bounded.count).toBe(1);
-    expect(bounded.entries).toHaveLength(1);
-    expect(bounded.truncated).toBe(true);
-
-    const before = await ctx.t.run((c) =>
-      listStuckSentNotificationsForOrg(c, {
-        organizationId: orgA,
-        limit: 10,
-        sentBefore: BASE_TIME - 2000,
-      }),
-    );
-    expect(before.count).toBe(1);
-    expect(before.entries[0]?.notificationId).toBe(olderSent);
-    expect(before.truncated).toBe(false);
-
-    const otherOrg = await ctx.t.run((c) =>
-      listStuckSentNotificationsForOrg(c, {
-        organizationId: orgB,
-        limit: 10,
-      }),
-    );
-    expect(otherOrg.count).toBe(1);
-    expect(otherOrg.entries[0]?.templateKey).toBe("booking.created");
-
-    for (const badLimit of [0, 201, 1.5]) {
-      await expect(
-        ctx.t.run((c) =>
-          listStuckSentNotificationsForOrg(c, {
-            organizationId: orgA,
-            limit: badLimit,
-          }),
-        ),
-      ).rejects.toThrow(/limit must be an integer in \[1, 200\]/);
-    }
-    await expect(
-      ctx.t.run((c) =>
-        listStuckSentNotificationsForOrg(c, {
-          organizationId: orgA,
-          sentBefore: Number.NaN,
-        }),
-      ),
-    ).rejects.toThrow(/sentBefore must be an epoch-ms safe integer/);
   });
 
   test("pending aggregate cancellation respects template filters, caps, org scope, and audits once", async () => {
@@ -835,10 +720,6 @@ describe("notify service API additions", () => {
     expect(typeof notifyService.getNotificationStatusCountsForOrg).toBe(
       "function",
     );
-    expect(typeof notifyService.countNotificationsByOrgStatus).toBe("function");
-    expect(typeof notifyService.listStuckSentNotificationsForOrg).toBe(
-      "function",
-    );
     expect(
       typeof notifyService.reconcileNotificationDeliveryProviderStatus,
     ).toBe("function");
@@ -879,5 +760,66 @@ describe("notify service API additions", () => {
     expect(notifyService.MAX_NOTIFICATION_STATUS_SCAN_ROWS).toBe(2000);
     expect(typeof notifyService.buildNotificationEmailHtml).toBe("function");
     expect(typeof notifyService.normalizeRecipientEmail).toBe("function");
+  });
+
+  test("assertBoundedRows enforces caps and rejects non-positive limits", () => {
+    const rows = [{ id: 1 }, { id: 2 }];
+    expect(assertBoundedRows(rows, 2, "Fixture rows")).toBe(rows);
+    expect(assertBoundedRows([], 1, "Fixture rows")).toEqual([]);
+    const overflow = Array.from({ length: 4 }, (_, index) => ({ index }));
+    expect(() => assertBoundedRows(overflow, 3, "Fixture rows")).toThrowError(
+      ConvexError,
+    );
+    expect(() => assertBoundedRows(overflow, 3, "Fixture rows")).toThrow(
+      /Fixture rows exceeds the maximum of 3 rows/,
+    );
+    for (const limit of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => assertBoundedRows([], limit, "Fixture rows")).toThrow(
+        /positive safe integer/,
+      );
+    }
+  });
+
+  test("processEmailEvent bounds provider-message delivery rows at 501", async () => {
+    let requestedTable = "";
+    let requestedIndex = "";
+    let requestedTake = 0;
+    const rows = Array.from({ length: 501 }, (_, index) => ({ index }));
+    const fakeDb = {
+      query(table: string) {
+        requestedTable = table;
+        return {
+          withIndex(
+            index: string,
+            callback: (q: {
+              eq(field: string, value: string): unknown;
+            }) => unknown,
+          ) {
+            requestedIndex = index;
+            callback({ eq: () => undefined });
+            return {
+              async take(limit: number) {
+                requestedTake = limit;
+                return rows.slice(0, limit);
+              },
+            };
+          },
+        };
+      },
+    };
+    const ctx = { db: fakeDb } as unknown as Parameters<
+      typeof processEmailEvent
+    >[0];
+    const args = {
+      id: "email-provider-message-1",
+      event: { type: "email.delivered", data: {} },
+    } as unknown as Parameters<typeof processEmailEvent>[1];
+
+    await expect(processEmailEvent(ctx, args)).rejects.toThrow(
+      /Notification deliveries for provider message exceeds the maximum of 500 rows/,
+    );
+    expect(requestedTable).toBe("notificationDeliveries");
+    expect(requestedIndex).toBe("by_provider_message");
+    expect(requestedTake).toBe(501);
   });
 });

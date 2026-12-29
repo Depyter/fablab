@@ -97,7 +97,7 @@ export function BookingPaymentsList({
                       </span>
                     ) : null}
                   </p>
-                  <p className="text-sm break-words text-muted-foreground">
+                  <p className="text-sm wrap-break-word text-muted-foreground">
                     {MODE_LABELS[payment.mode] ?? payment.mode} · ref{" "}
                     <span className="font-mono text-xs break-all">
                       {payment.reference}
@@ -106,7 +106,7 @@ export function BookingPaymentsList({
                     {formatDateTime(payment.createdAt)}
                   </p>
                   {payment.proofNote ? (
-                    <p className="text-sm break-words text-muted-foreground">
+                    <p className="text-sm wrap-break-word text-muted-foreground">
                       {payment.proofNote}
                     </p>
                   ) : null}

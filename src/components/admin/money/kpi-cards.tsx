@@ -1,6 +1,7 @@
 import { api } from "@convex/_generated/api";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
+import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
 import { formatPHP } from "@/components/admin/shared/format";
 import { ErrorState } from "@/components/admin/shared/states";
 import { Badge } from "@/components/ui/badge";
@@ -11,7 +12,6 @@ import {
   CardHeader,
 } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { errorMessage } from "./errors";
 
 const BOOKING_STATUS_LABELS = [
   ["pending", "Pending"],
@@ -58,7 +58,6 @@ export function KpiCards() {
   const summaryQuery = useQuery(
     convexQuery(api.reporting.exports.getOrgAnalyticsSummary, {}),
   );
-  const summary = summaryQuery.data;
 
   if (summaryQuery.isPending) {
     return (
@@ -70,19 +69,17 @@ export function KpiCards() {
     );
   }
 
-  if (summaryQuery.isError || !summary) {
+  if (summaryQuery.isError) {
     return (
       <ErrorState
         title="Couldn’t load the money summary"
-        message={
-          summaryQuery.isError
-            ? errorMessage(summaryQuery.error)
-            : "Analytics summary unavailable."
-        }
+        message={errorMessage(summaryQuery.error)}
         onRetry={() => void summaryQuery.refetch()}
       />
     );
   }
+
+  const summary = summaryQuery.data;
 
   return (
     <div className="grid gap-4">

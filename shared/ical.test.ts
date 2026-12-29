@@ -127,6 +127,109 @@ describe("ical kernel", () => {
     expect(unfold(ics)).not.toContain("LOCATION");
   });
 
+  it("formats year 0000 and 9999 boundaries and rejects out-of-range years", () => {
+    const year0 = new Date(0);
+    year0.setUTCFullYear(0, 0, 1);
+    year0.setUTCHours(0, 0, 0, 0);
+    expect(formatIcalUtc(year0.getTime())).toBe("00000101T000000Z");
+    const year9999 = new Date(0);
+    year9999.setUTCFullYear(9999, 11, 31);
+    year9999.setUTCHours(23, 59, 59, 0);
+    expect(formatIcalUtc(year9999.getTime())).toBe("99991231T235959Z");
+    const year10000 = new Date(0);
+    year10000.setUTCFullYear(10000, 0, 1);
+    year10000.setUTCHours(0, 0, 0, 0);
+    expect(() => formatIcalUtc(year10000.getTime())).toThrow(
+      /year must be in \[0, 9999\]/,
+    );
+    const yearNeg1 = new Date(0);
+    yearNeg1.setUTCFullYear(-1, 11, 31);
+    yearNeg1.setUTCHours(23, 59, 59, 0);
+    expect(() => formatIcalUtc(yearNeg1.getTime())).toThrow(/year/);
+    expect(() => formatIcalUtc(8.64e15 + 1)).toThrow(/not a valid date/);
+    expect(() => formatIcalUtc(8.64e15)).toThrow(/year/);
+  });
+
+  it("rejects control-char-only required text and duplicate UIDs after stripping", () => {
+    const base = {
+      uid: "u1",
+      startTime: start,
+      endTime: end,
+      summary: "S",
+    };
+    expect(() =>
+      buildIcalFeed({
+        calendarName: "\u0000\u000B\u000C\u007F",
+        dtstamp,
+        events: [],
+      }),
+    ).toThrow(/calendarName/);
+    expect(() =>
+      buildIcalFeed({
+        calendarName: "\u0000   ",
+        dtstamp,
+        events: [],
+      }),
+    ).toThrow(/calendarName/);
+    expect(() =>
+      buildIcalFeed({
+        calendarName: "Cal",
+        dtstamp,
+        events: [{ ...base, summary: "\u0000\u000B\u000C\u007F" }],
+      }),
+    ).toThrow(/summary/);
+    expect(() =>
+      buildIcalFeed({
+        calendarName: "Cal",
+        dtstamp,
+        events: [{ ...base, summary: "\u0000   " }],
+      }),
+    ).toThrow(/summary/);
+    expect(() =>
+      buildIcalFeed({
+        calendarName: "Cal",
+        dtstamp,
+        events: [{ ...base, uid: "\u0001" }],
+      }),
+    ).toThrow(/uid/);
+    expect(() =>
+      buildIcalFeed({
+        calendarName: "Cal",
+        dtstamp,
+        events: [
+          { ...base, uid: "evt-1" },
+          {
+            ...base,
+            uid: "evt-\u00011",
+            startTime: start + 1,
+            endTime: end + 1,
+          },
+        ],
+      }),
+    ).toThrow(/Duplicate event uid: evt-1/);
+    for (const [firstUid, secondUid] of [
+      ["a\nb", "a\rb"],
+      ["a\nb", "a\r\nb"],
+      ["a\rb", "a\r\nb"],
+    ] as const) {
+      expect(() =>
+        buildIcalFeed({
+          calendarName: "Cal",
+          dtstamp,
+          events: [
+            { ...base, uid: firstUid },
+            {
+              ...base,
+              uid: secondUid,
+              startTime: start + 1,
+              endTime: end + 1,
+            },
+          ],
+        }),
+      ).toThrow(/Duplicate event uid: a\\nb/);
+    }
+  });
+
   it("folds physical lines at 75 UTF-8 octets with space continuations", () => {
     const encoder = new TextEncoder();
     const longSummary = `${"A".repeat(70)} éé 😀 ${"B".repeat(120)}`;
@@ -224,13 +327,31 @@ describe("ical kernel", () => {
     ).toThrow(/Duplicate event uid/);
   });
 
-  it("property: every physical line is <= 75 UTF-8 octets and unfoldable", () => {
+  it("property: every physical line is <= 75 UTF-8 octets and unfoldable", async () => {
     const encoder = new TextEncoder();
-    fc.assert(
+    const referenceStrip = (value: string) =>
+      [...value]
+        .filter((char) => {
+          const code = char.codePointAt(0) ?? 0;
+          return !(
+            (code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+            code === 0x7f
+          );
+        })
+        .join("");
+    const referenceEscape = (value: string) =>
+      referenceStrip(value)
+        .replace(/\\/g, "\\\\")
+        .replace(/;/g, "\\;")
+        .replace(/,/g, "\\,")
+        .replace(/\r\n|\r|\n/g, "\\n");
+    await fc.assert(
       fc.property(
         fc.string({ minLength: 1, maxLength: 200 }),
         fc.string({ maxLength: 200 }),
         (summary, description) => {
+          const expectedSummary =
+            referenceStrip(summary).trim() === "" ? "Fallback" : summary;
           const ics = buildIcalFeed({
             calendarName: "Cal",
             dtstamp,
@@ -239,7 +360,7 @@ describe("ical kernel", () => {
                 uid: `uid-${summary.length}`,
                 startTime: start,
                 endTime: end,
-                summary: summary.trim() === "" ? "Fallback" : summary,
+                summary: expectedSummary,
                 description,
                 location: "Loc, 1",
               },
@@ -254,9 +375,12 @@ describe("ical kernel", () => {
             if (encoder.encode(line).length > 75) return false;
           }
           const unfolded = unfold(ics);
-          const expectedSummary = summary.trim() === "" ? "Fallback" : summary;
-          return unfolded.includes(
-            `SUMMARY:${escapeIcalText(expectedSummary)}`,
+          const logicalSummary = unfolded
+            .split("\r\n")
+            .find((line) => line.startsWith("SUMMARY:"));
+          if (!logicalSummary) return false;
+          return (
+            logicalSummary === `SUMMARY:${referenceEscape(expectedSummary)}`
           );
         },
       ),

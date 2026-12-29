@@ -49,7 +49,7 @@ async function collectBoundedPages<T>(
 ): Promise<Array<T>> {
   const rows: Array<T> = [];
   let cursor: string | null = null;
-  while (true) {
+  for (;;) {
     const page = await fetchPage(cursor);
     rows.push(...page.page);
     if (rows.length > MAX_ENTITY_SYNC_ROWS) {
@@ -395,14 +395,14 @@ export async function postSystemMessage(
     thread.organizationId !== args.organizationId ||
     thread.conversationId !== args.conversationId
   ) {
-    throw new Error("System message target thread not found");
+    throw new ConvexError("System message target thread not found");
   }
   const conversation = await ctx.db.get(
     "commsConversations",
     args.conversationId,
   );
   if (!conversation || conversation.organizationId !== args.organizationId) {
-    throw new Error("System message target conversation not found");
+    throw new ConvexError("System message target conversation not found");
   }
   const now = Date.now();
   const messageId = await ctx.db.insert("commsMessages", {

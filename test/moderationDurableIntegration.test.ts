@@ -433,6 +433,55 @@ describe("durable moderation integration: production chat send path", () => {
     });
   });
 
+  test("recordModerationFailure schedules retries from the injected now clock", async () => {
+    await withEnv(DURABLE_ENV, async () => {
+      const ctx = await setupUsers();
+      const { organizationId, conversationId, threadId } = await createChat(
+        ctx,
+        "Durable Moderation Clock Org",
+      );
+      const sent = await ctx.tMaker.mutation(api.comms.chat.sendMessage, {
+        organizationId,
+        conversationId,
+        threadId,
+        content: "clock-injected moderation task",
+      });
+      const task = requireRow(
+        requireRow(
+          await tasksForTarget(ctx, "commsMessage", sent.messageId),
+          "clock chat tasks",
+        )[0],
+        "clock chat task",
+      );
+      const claimNow = 1_800_000_000_000;
+      const claim = await ctx.t.mutation(
+        internal.content.moderationQueue.claimModerationTask,
+        { taskId: task._id, now: claimNow, leaseMs: 60_000 },
+      );
+      if (!claim.claimed) throw new Error("expected clock claim");
+      const failureNow = claimNow + 5_000;
+      await expect(
+        ctx.t.mutation(
+          internal.content.moderationQueue.recordModerationFailure,
+          {
+            taskId: task._id,
+            error: "provider 503",
+            leaseUntil: claim.leaseUntil,
+            now: failureNow,
+          },
+        ),
+      ).resolves.toEqual({ attempts: 1, status: "pending" });
+      const after = requireRow(
+        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
+          taskId: task._id,
+        }),
+        "clock task after failure",
+      );
+      // First retry delay is 30s from the injected failure clock, not wall time.
+      expect(after.nextAttemptAt).toBe(failureNow + 30_000);
+    });
+  });
+
   test("ALLOW_UNMODERATED_TEXT bypass marks clean directly; missing key stays fail-closed without queued work", async () => {
     const ctx = await setupUsers();
     const { organizationId, conversationId, threadId } = await createChat(

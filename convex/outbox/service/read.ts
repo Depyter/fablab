@@ -4,9 +4,9 @@
 // rows) in the outbox context so other domains never query `domainEvents`
 // directly. Projections are privacy-safe: they expose event metadata and the
 // error string only, never payload or snapshot contents.
-import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
+import { resolveScanLimit } from "../../lib/invariants";
 
 type ReadCtx = Pick<QueryCtx, "db">;
 
@@ -15,34 +15,6 @@ const MAX_DOMAIN_EVENT_FAILURE_SCAN_LIMIT = 200;
 const DEFAULT_DOMAIN_EVENT_FAILURE_RECENT_LIMIT = 10;
 const MAX_DOMAIN_EVENT_FAILURE_RECENT_LIMIT = 200;
 const DOMAIN_EVENT_DEAD_LETTER_ATTEMPTS = 5;
-
-function resolveFailureScanLimit(scanLimit: number | undefined): number {
-  const resolved = scanLimit ?? DEFAULT_DOMAIN_EVENT_FAILURE_SCAN_LIMIT;
-  if (
-    !Number.isSafeInteger(resolved) ||
-    resolved < 1 ||
-    resolved > MAX_DOMAIN_EVENT_FAILURE_SCAN_LIMIT
-  ) {
-    throw new ConvexError(
-      `scanLimit must be an integer in [1, ${MAX_DOMAIN_EVENT_FAILURE_SCAN_LIMIT}]`,
-    );
-  }
-  return resolved;
-}
-
-function resolveFailureRecentLimit(recentLimit: number | undefined): number {
-  const resolved = recentLimit ?? DEFAULT_DOMAIN_EVENT_FAILURE_RECENT_LIMIT;
-  if (
-    !Number.isSafeInteger(resolved) ||
-    resolved < 1 ||
-    resolved > MAX_DOMAIN_EVENT_FAILURE_RECENT_LIMIT
-  ) {
-    throw new ConvexError(
-      `recentLimit must be an integer in [1, ${MAX_DOMAIN_EVENT_FAILURE_RECENT_LIMIT}]`,
-    );
-  }
-  return resolved;
-}
 
 /**
  * Single shared dead-letter predicate for domain events, used by this read
@@ -119,8 +91,22 @@ export async function listDomainEventFailureProjectionForOrg(
   ctx: ReadCtx,
   args: ListDomainEventFailureProjectionForOrgArgs,
 ): Promise<DomainEventFailureProjection> {
-  const scanLimit = resolveFailureScanLimit(args.scanLimit);
-  const recentLimit = resolveFailureRecentLimit(args.recentLimit);
+  const scanLimit = resolveScanLimit(
+    args.scanLimit,
+    MAX_DOMAIN_EVENT_FAILURE_SCAN_LIMIT,
+    {
+      defaultLimit: DEFAULT_DOMAIN_EVENT_FAILURE_SCAN_LIMIT,
+      field: "scanLimit",
+    },
+  );
+  const recentLimit = resolveScanLimit(
+    args.recentLimit,
+    MAX_DOMAIN_EVENT_FAILURE_RECENT_LIMIT,
+    {
+      defaultLimit: DEFAULT_DOMAIN_EVENT_FAILURE_RECENT_LIMIT,
+      field: "recentLimit",
+    },
+  );
   const raw = await ctx.db
     .query("domainEvents")
     .withIndex("by_org", (q) => q.eq("organizationId", args.organizationId))

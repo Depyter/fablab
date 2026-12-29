@@ -199,7 +199,7 @@ export function ChatMessages({
                       {flagged ? (
                         <RemovedNotice />
                       ) : hasContent ? (
-                        <p className="text-sm leading-relaxed break-words whitespace-pre-wrap">
+                        <p className="text-sm leading-relaxed wrap-break-word whitespace-pre-wrap">
                           {message.content}
                         </p>
                       ) : null}
@@ -265,7 +265,7 @@ export function ChatMessages({
                     {flagged ? (
                       <RemovedNotice />
                     ) : hasContent ? (
-                      <p className="text-sm leading-relaxed break-words whitespace-pre-wrap">
+                      <p className="text-sm leading-relaxed wrap-break-word whitespace-pre-wrap">
                         {message.content}
                       </p>
                     ) : null}

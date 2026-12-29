@@ -12,8 +12,11 @@ import {
   cancelScheduledRemindersForAggregate,
   deliverDueNotifications,
   dispatchDueReminders,
+  enqueueNotification,
   formatReminderDispatchError,
   listRemindersForOrg,
+  scheduleReminders,
+  sendAnnouncementForOrg,
 } from "../convex/notify/service";
 import { idempotencyKey as buildSharedIdempotencyKey } from "../shared/notifications";
 import { setupUsers } from "./helper";
@@ -733,6 +736,74 @@ describe("notify tenant adversarial fixes", () => {
     expect(after.audits).toHaveLength(0);
   });
 
+  test("corrupt reminder aggregate ids fail closed by cancelling without dispatching", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await insertOrg(
+      ctx,
+      "Reminder Corrupt Aggregate Lab",
+      "reminder-corrupt-aggregate-lab",
+    );
+    await addMakerMembership(ctx, organizationId);
+    const reminderIds = await ctx.t.run(async (c) => {
+      const ids: Array<Id<"reminders">> = [];
+      for (const [index, aggregateType] of [
+        "booking",
+        "occurrence",
+      ].entries()) {
+        ids.push(
+          await c.db.insert("reminders", {
+            organizationId,
+            recipientProfileId: ctx.makerId,
+            aggregateType,
+            aggregateId: "not-a-valid-convex-id",
+            reminderKey: "booking.upcoming",
+            referenceTime: BASE_TIME + 3_600_000,
+            offsetMinutesBefore: 60,
+            fireAt: BASE_TIME - 60_000,
+            channel: "email",
+            status: "scheduled",
+            idempotencyKey: `corrupt-aggregate-${index}`,
+            context: JSON.stringify({ bookingTitle: "Fixture" }),
+            attempts: 0,
+            nextAttemptAt: BASE_TIME - 60_000,
+          }),
+        );
+      }
+      return ids;
+    });
+
+    const result = await ctx.t.run((c) =>
+      dispatchDueReminders(c, { now: BASE_TIME, limit: 10 }),
+    );
+    expect(result).toEqual({
+      dispatched: 0,
+      notificationsCreated: 0,
+      failed: 0,
+      cancelled: 2,
+    });
+    const rows = await ctx.t.run((c) =>
+      Promise.all(reminderIds.map((id) => c.db.get("reminders", id))),
+    );
+    for (const row of rows) {
+      expect(row).toMatchObject({
+        status: "cancelled",
+        lastError: "Reminder aggregate id is invalid",
+      });
+      expect(row?.dispatchedAt).toBeUndefined();
+    }
+    expect(
+      await ctx.t.run((c) => c.db.query("notifications").collect()),
+    ).toEqual([]);
+    const audits = await ctx.t.run((c) => c.db.query("auditEvents").collect());
+    expect(
+      audits.filter(
+        (row) =>
+          row.action === "reminder.cancelled" &&
+          row.details === "Reminder aggregate id is invalid",
+      ),
+    ).toHaveLength(2);
+  });
+
   test("scheduled reminder aggregate cancellation ignores >500 historical rows", async () => {
     const ctx = await setupUsers();
     const orgA = await insertOrg(ctx, "Rem Cancel Hist Org", "rem-cancel-hist");
@@ -855,5 +926,310 @@ describe("notify tenant adversarial fixes", () => {
     expect(after.rows).toHaveLength(501);
     expect(after.rows.every((r) => r.status === "scheduled")).toBe(true);
     expect(after.audits).toHaveLength(0);
+  });
+
+  test("dispatchDueReminders cancels deleted-organization reminders immediately without retrying", async () => {
+    const ctx = await setupUsers();
+    const orgId = await insertOrg(ctx, "Deleted Org", "deleted-org-reminder");
+    await addMakerMembership(ctx, orgId);
+    const now = BASE_TIME;
+    const reminderId = await ctx.t.run(async (c) => {
+      const id = await c.db.insert("reminders", {
+        organizationId: orgId,
+        recipientProfileId: ctx.makerId,
+        aggregateType: "booking",
+        aggregateId: "deleted-org-booking",
+        reminderKey: "booking.upcoming",
+        referenceTime: now + 3_600_000,
+        offsetMinutesBefore: 60,
+        fireAt: now - 1_000,
+        channel: "email",
+        status: "scheduled",
+        idempotencyKey: "deleted-org-rem-1",
+        context: JSON.stringify({ bookingTitle: "Deleted Org Booking" }),
+        attempts: 0,
+        nextAttemptAt: now - 1_000,
+      });
+      await c.db.delete("organizations", orgId);
+      return id;
+    });
+
+    const result = await ctx.t.run((c) =>
+      dispatchDueReminders(c, { now, limit: 10 }),
+    );
+    expect(result).toEqual({
+      dispatched: 0,
+      notificationsCreated: 0,
+      failed: 0,
+      cancelled: 1,
+    });
+
+    const stored = await ctx.t.run((c) => c.db.get("reminders", reminderId));
+    expect(stored).toMatchObject({
+      status: "cancelled",
+      lastError: "organization_not_found",
+      attempts: 0,
+    });
+  });
+
+  test("event-driven scheduler wake-ups coalesce for enqueue, retry, reminders, and announcements", async () => {
+    const ctx = await setupUsers();
+    const orgId = await insertOrg(ctx, "Schedule Org", "schedule-org");
+    await addMakerMembership(ctx, orgId);
+    const now = BASE_TIME;
+
+    // Helper: capture runAt / runAfter calls without needing real timers.
+    const makeSchedulerSpy = () => {
+      const runAt: Array<{ ts: number; fn: unknown }> = [];
+      const runAfter: Array<{ delay: number; fn: unknown }> = [];
+      const scheduler = {
+        runAt: async (ts: number, fn: unknown) => {
+          runAt.push({ ts, fn });
+          return "sched_at" as Id<"_scheduled_functions">;
+        },
+        runAfter: async (delay: number, fn: unknown) => {
+          runAfter.push({ delay, fn });
+          return "sched_after" as Id<"_scheduled_functions">;
+        },
+        cancel: async () => undefined,
+      } as unknown as Parameters<typeof enqueueNotification>[0]["scheduler"];
+      return { scheduler, runAt, runAfter };
+    };
+
+    // 1. enqueueNotification schedules once with >= 1s floor; dedup and skipSchedule do not schedule.
+    const enqueueSpy = makeSchedulerSpy();
+    await ctx.t.run(async (c) => {
+      const withSpy = { ...c, scheduler: enqueueSpy.scheduler };
+      const first = await enqueueNotification(withSpy, {
+        organizationId: orgId,
+        recipientProfileId: ctx.makerId,
+        channel: "inApp",
+        templateKey: "booking.created",
+        eventType: "booking.created",
+        payload: {
+          bookingTitle: "Wake Test",
+          participantName: "Maker",
+          totalCents: 0,
+        },
+        idempotencyKey: "wake-enqueue-1",
+        now,
+      });
+      expect(first.deduplicated).toBe(false);
+      const dup = await enqueueNotification(withSpy, {
+        organizationId: orgId,
+        recipientProfileId: ctx.makerId,
+        channel: "inApp",
+        templateKey: "booking.created",
+        eventType: "booking.created",
+        payload: {
+          bookingTitle: "Wake Test",
+          participantName: "Maker",
+          totalCents: 0,
+        },
+        idempotencyKey: "wake-enqueue-1",
+        now,
+      });
+      expect(dup.deduplicated).toBe(true);
+      await enqueueNotification(withSpy, {
+        organizationId: orgId,
+        recipientProfileId: ctx.makerId,
+        channel: "inApp",
+        templateKey: "booking.created",
+        eventType: "booking.created",
+        payload: {
+          bookingTitle: "Wake Test",
+          participantName: "Maker",
+          totalCents: 0,
+        },
+        idempotencyKey: "wake-enqueue-skip",
+        now,
+        skipSchedule: true,
+      });
+    });
+    expect(enqueueSpy.runAt).toHaveLength(1);
+    expect(enqueueSpy.runAt[0]?.ts).toBe(now + 1_000);
+
+    // 2. deliverDueNotifications coalesces multiple retries into a single wake-up.
+    await insertNotification(ctx, {
+      organizationId: orgId,
+      status: "pending",
+      templateKey: "booking.created",
+      idempotencyKey: "wake-retry-1",
+      now: now - 1_000,
+    });
+    await insertNotification(ctx, {
+      organizationId: orgId,
+      status: "pending",
+      templateKey: "booking.created",
+      idempotencyKey: "wake-retry-2",
+      now: now - 1_000,
+    });
+    const retrySpy = makeSchedulerSpy();
+    const failingAdapter: ResendComponentAdapter = {
+      sender: {
+        sendEmail: async () => {
+          throw Object.assign(new Error("upstream 503"), { status: 503 });
+        },
+      },
+      statusReader: { status: async () => null },
+    };
+    const retryResult = await ctx.t.run((c) =>
+      deliverDueNotifications(
+        { ...c, scheduler: retrySpy.scheduler },
+        { now, limit: 10 },
+        { resend: failingAdapter },
+      ),
+    );
+    expect(retryResult.retried).toBe(2);
+    expect(retrySpy.runAt).toHaveLength(1);
+    expect(retrySpy.runAt[0]?.ts).toBe(now + 30_000);
+
+    // 3. sendAnnouncementForOrg schedules ONE wake-up for multiple recipients.
+    const secondProfileId = await ctx.t.run(async (c) => {
+      const profileId = await c.db.insert("userProfile", {
+        userId: "wake-announce-user-2",
+        name: "Second Member",
+        email: "second@example.com",
+        privileges: [],
+        accountStatus: "active",
+      });
+      await c.db.insert("memberships", {
+        organizationId: orgId,
+        userProfileId: profileId,
+        role: "member",
+        status: "active",
+      });
+      return profileId;
+    });
+    const occurrenceId = await ctx.t.run(async (c) => {
+      const eventTypeId = await c.db.insert("eventTypes", {
+        organizationId: orgId,
+        name: "Announcement Wake Event",
+        slug: "announcement-wake-event",
+        description: "Test",
+        timeZone: "UTC",
+        durationMinutes: 60,
+        capacity: 10,
+        visibility: "public",
+        status: "active",
+      });
+      const eventSeriesId = await c.db.insert("eventSeries", {
+        organizationId: orgId,
+        eventTypeId,
+        firstStartTime: now + 86_400_000,
+        firstEndTime: now + 90_000_000,
+        status: "active",
+      });
+      const occId = await c.db.insert("occurrences", {
+        organizationId: orgId,
+        eventSeriesId,
+        eventTypeId,
+        startsAt: now + 86_400_000,
+        endsAt: now + 90_000_000,
+        status: "scheduled",
+        capacity: 10,
+        registeredCount: 2,
+        resourceIds: [],
+        materialIds: [],
+      });
+      await c.db.insert("registrations", {
+        organizationId: orgId,
+        occurrenceId: occId,
+        eventTypeId,
+        participantProfileId: ctx.makerId,
+        status: "registered",
+      });
+      await c.db.insert("registrations", {
+        organizationId: orgId,
+        occurrenceId: occId,
+        eventTypeId,
+        participantProfileId: secondProfileId,
+        status: "registered",
+      });
+      return occId;
+    });
+    const announceSpy = makeSchedulerSpy();
+    const beforeAnnounce = Date.now();
+    const announceResult = await ctx.t.run((c) =>
+      sendAnnouncementForOrg(
+        { ...c, scheduler: announceSpy.scheduler },
+        {
+          organizationId: orgId,
+          occurrenceId,
+          actorProfileId: ctx.makerId,
+          title: "Heads up",
+          message: "Room moved",
+        },
+      ),
+    );
+    expect(announceResult.recipientCount).toBe(2);
+    expect(announceSpy.runAt).toHaveLength(1);
+    expect(announceSpy.runAt[0]?.ts).toBeGreaterThanOrEqual(
+      beforeAnnounce + 1_000,
+    );
+
+    // 4. scheduleReminders wakes per distinct clamped fireAt; dispatchDueReminders coalesces retries.
+    await ctx.t.run((c) =>
+      c.db.insert("notificationSettings", {
+        organizationId: orgId,
+        quietHoursEnabled: false,
+        quietHoursStartMinute: 22 * 60,
+        quietHoursEndMinute: 7 * 60,
+        reminderOffsetsMinutes: [60, 1440],
+      }),
+    );
+    const schedRemSpy = makeSchedulerSpy();
+    const refTime = now + 2 * 86_400_000;
+    const schedResult = await ctx.t.run((c) =>
+      scheduleReminders(
+        { ...c, scheduler: schedRemSpy.scheduler },
+        {
+          organizationId: orgId,
+          recipientProfileId: ctx.makerId,
+          aggregateType: "custom",
+          aggregateId: "agg-wake-1",
+          reminderKey: "custom.upcoming",
+          referenceTime: refTime,
+          context: { title: "Wake" },
+          now,
+        },
+      ),
+    );
+    expect(schedResult.scheduled).toBe(2);
+    expect(schedRemSpy.runAt.map((call) => call.ts).sort()).toEqual([
+      refTime - 1440 * 60_000,
+      refTime - 60 * 60_000,
+    ]);
+
+    await ctx.t.run(async (c) => {
+      for (const suffix of ["a", "b"]) {
+        await c.db.insert("reminders", {
+          organizationId: orgId,
+          recipientProfileId: ctx.makerId,
+          aggregateType: "custom",
+          aggregateId: `bad-${suffix}`,
+          reminderKey: "custom.upcoming",
+          referenceTime: now + 3_600_000,
+          offsetMinutesBefore: 60,
+          fireAt: now - 1_000,
+          channel: "email",
+          status: "scheduled",
+          idempotencyKey: `wake-bad-rem-${suffix}`,
+          context: "not-json",
+          attempts: 0,
+          nextAttemptAt: now - 1_000,
+        });
+      }
+    });
+    const remRetrySpy = makeSchedulerSpy();
+    const remRetryResult = await ctx.t.run((c) =>
+      dispatchDueReminders(
+        { ...c, scheduler: remRetrySpy.scheduler },
+        { now, limit: 10 },
+      ),
+    );
+    expect(remRetryResult.failed).toBe(2);
+    expect(remRetrySpy.runAt).toHaveLength(1);
+    expect(remRetrySpy.runAt[0]?.ts).toBe(now + 30_000);
   });
 });

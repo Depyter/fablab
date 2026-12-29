@@ -4,8 +4,9 @@ import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
 import { Check, Copy, KeyRound, Plus, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { type SubmitEvent, useState } from "react";
 import { toast } from "sonner";
+import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
 import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import {
   AlertDialog,
@@ -42,7 +43,6 @@ import {
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { errorMessage } from "./errors";
 
 type WebhookEndpoint = {
   _id: Id<"webhookEndpoints">;
@@ -151,7 +151,7 @@ function DeliveriesList({
                     {formatWhen(delivery.createdAt)}
                   </span>
                   {delivery.lastError ? (
-                    <span className="w-full text-xs break-words text-destructive">
+                    <span className="w-full text-xs wrap-break-word text-destructive">
                       {delivery.lastError}
                     </span>
                   ) : null}
@@ -216,7 +216,7 @@ export function WebhooksSection() {
     setSecretInput("");
   };
 
-  const handleCreate = async (event: React.FormEvent) => {
+  const handleCreate = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     const events = eventsText
       .split(",")
@@ -386,7 +386,7 @@ export function WebhooksSection() {
                           {endpoint.url}
                         </span>
                         {endpoint.description ? (
-                          <span className="text-sm break-words text-muted-foreground">
+                          <span className="text-sm wrap-break-word text-muted-foreground">
                             {endpoint.description}
                           </span>
                         ) : null}
@@ -400,28 +400,26 @@ export function WebhooksSection() {
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {canManage ? (
-                        <Button
-                          size="sm"
-                          variant={endpoint.active ? "secondary" : "outline"}
-                          aria-pressed={endpoint.active}
-                          disabled={rowBusy}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            void handleToggleActive(endpoint);
-                          }}
-                        >
-                          <span
-                            aria-hidden="true"
-                            className={
-                              endpoint.active
-                                ? "size-1.5 rounded-full bg-primary"
-                                : "size-1.5 rounded-full bg-muted-foreground/60"
-                            }
-                          />
-                          {endpoint.active ? "Active" : "Paused"}
-                        </Button>
-                      ) : null}
+                      <Button
+                        size="sm"
+                        variant={endpoint.active ? "secondary" : "outline"}
+                        aria-pressed={endpoint.active}
+                        disabled={rowBusy}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void handleToggleActive(endpoint);
+                        }}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={
+                            endpoint.active
+                              ? "size-1.5 rounded-full bg-primary"
+                              : "size-1.5 rounded-full bg-muted-foreground/60"
+                          }
+                        />
+                        {endpoint.active ? "Active" : "Paused"}
+                      </Button>
                       <Button
                         size="sm"
                         variant="outline"
@@ -435,32 +433,28 @@ export function WebhooksSection() {
                       >
                         Deliveries
                       </Button>
-                      {canManage ? (
-                        <>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={rowBusy}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              setRotateTarget(endpoint);
-                            }}
-                          >
-                            <KeyRound aria-hidden="true" /> Rotate secret
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="destructive"
-                            disabled={rowBusy}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              setDeleteTarget(endpoint);
-                            }}
-                          >
-                            <Trash2 aria-hidden="true" /> Delete
-                          </Button>
-                        </>
-                      ) : null}
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={rowBusy}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setRotateTarget(endpoint);
+                        }}
+                      >
+                        <KeyRound aria-hidden="true" /> Rotate secret
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="destructive"
+                        disabled={rowBusy}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setDeleteTarget(endpoint);
+                        }}
+                      >
+                        <Trash2 aria-hidden="true" /> Delete
+                      </Button>
                     </div>
                   </div>
                 );
@@ -493,7 +487,12 @@ export function WebhooksSection() {
               secret to verify them.
             </DialogDescription>
           </DialogHeader>
-          <form onSubmit={handleCreate} className="grid gap-4">
+          <form
+            onSubmit={(event) => {
+              void handleCreate(event);
+            }}
+            className="grid gap-4"
+          >
             <FieldGroup>
               <Field>
                 <FieldLabel htmlFor="wh-url">URL</FieldLabel>
@@ -590,7 +589,12 @@ export function WebhooksSection() {
             onFocus={(event) => event.currentTarget.select()}
           />
           <DialogFooter>
-            <Button variant="outline" onClick={handleCopySecret}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                void handleCopySecret();
+              }}
+            >
               <Copy /> Copy secret
             </Button>
             <Button onClick={() => setSecretState(null)}>

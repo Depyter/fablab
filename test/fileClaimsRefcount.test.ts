@@ -1,4 +1,6 @@
+import * as fc from "fast-check";
 import { describe, expect, test } from "vitest";
+import { api } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import {
   claimGatewayFileIds,
@@ -11,7 +13,20 @@ import {
   releaseGatewayFileClaimsByStorageIds,
   resolveFileRef,
 } from "../convex/filesGateway/claims";
+import {
+  canStaffSeeRecord,
+  getStaffInboxFilesAttentionProjection,
+} from "../convex/filesGateway/service/admin";
+import {
+  getFileRecordByStorageId,
+  setFileModeration,
+} from "../convex/filesGateway/service/files";
+import {
+  getSafeProfilePicUrl,
+  isStorageFlagged,
+} from "../convex/lib/profileHelpers";
 import { setupUsers } from "./helper";
+import { withEnv } from "./testEnv";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 const PNG_BYTES = new Uint8Array([
@@ -215,7 +230,7 @@ describe("filesGateway ref-counted fileClaims lifecycle", () => {
     expect(await getClaimRows(ctx, fileId)).toHaveLength(1);
 
     // Legacy claimed record without a claim row is adopted by a matching
-    // same-entity claim, including organization adoption.
+    // same-entity claim by its uploader, including organization adoption.
     const legacyStorage = await storeBlob(ctx);
     const legacyFileId = await insertFile(ctx, {
       storageId: legacyStorage,
@@ -224,12 +239,24 @@ describe("filesGateway ref-counted fileClaims lifecycle", () => {
       claimedByType: "legacyEntity",
       claimedById: "legacy-1",
     });
+    // A non-uploader cannot adopt an untagged legacy record.
+    await expect(
+      ctx.t.run((c) =>
+        claimGatewayFileIds(c, {
+          fileIds: [legacyFileId],
+          claimedByType: "legacyEntity",
+          claimedById: "legacy-1",
+          actorProfileId: ctx.harleyId,
+          organizationId: org,
+        }),
+      ),
+    ).rejects.toThrow(/Unauthorized/);
     await ctx.t.run((c) =>
       claimGatewayFileIds(c, {
         fileIds: [legacyFileId],
         claimedByType: "legacyEntity",
         claimedById: "legacy-1",
-        actorProfileId: ctx.harleyId,
+        actorProfileId: owner,
         organizationId: org,
       }),
     );
@@ -811,5 +838,549 @@ describe("filesGateway ref-counted fileClaims lifecycle", () => {
       status: "claimed",
       moderationStatus: "clean",
     });
+  });
+
+  test("files inbox projection preserves scan caps, recent truncation, and privacy-safe DTO fields", async () => {
+    const ctx = await setupUsers();
+    const org = await insertOrg(ctx, "Files Inbox Projection Org");
+    const uploaderId = await ctx.t.run((c) =>
+      c.db.insert("userProfile", {
+        userId: "files-inbox-uploader",
+        name: "Files Inbox Uploader",
+        email: "files-inbox-uploader@example.test",
+        privileges: [],
+        accountStatus: "active",
+      }),
+    );
+    for (let i = 0; i < 2; i += 1) {
+      await insertFile(ctx, {
+        storageId: await storeBlob(ctx),
+        uploadedBy: uploaderId,
+        organizationId: org,
+        originalName: `flagged-${i}.png`,
+        status: "flagged",
+        moderationStatus: "flagged",
+      });
+    }
+
+    const projection = await ctx.t.run((c) =>
+      getStaffInboxFilesAttentionProjection(c, {
+        organizationId: org,
+        actorIsPlatformAdmin: false,
+        scanLimit: 2,
+        recentLimit: 1,
+      }),
+    );
+    expect(projection.flaggedCount).toBe(2);
+    expect(projection.flagged).toHaveLength(1);
+    expect(projection.countsCapped).toBe(false);
+    expect(projection.truncated).toBe(true);
+    expect(projection.flagged[0]).toEqual({
+      fileId: expect.any(String),
+      originalName: expect.stringMatching(/^flagged-/),
+      mimeType: "image/png",
+      uploadedByName: "Files Inbox Uploader",
+      createdAt: expect.any(Number),
+    });
+    expect(projection.flagged[0]).not.toHaveProperty("storageId");
+
+    // Adding a 3rd row trips the scanLimit + 1 lookahead cap.
+    await insertFile(ctx, {
+      storageId: await storeBlob(ctx),
+      uploadedBy: uploaderId,
+      organizationId: org,
+      originalName: "flagged-2.png",
+      status: "flagged",
+      moderationStatus: "flagged",
+    });
+    const capped = await ctx.t.run((c) =>
+      getStaffInboxFilesAttentionProjection(c, {
+        organizationId: org,
+        actorIsPlatformAdmin: false,
+        scanLimit: 2,
+        recentLimit: 1,
+      }),
+    );
+    expect(capped.countsCapped).toBe(true);
+    expect(capped.truncated).toBe(true);
+  });
+
+  test("admin visibility resolves untagged uploads via identity default-org semantics and suspension state", async () => {
+    const ctx = await setupUsers();
+    const fixture = await ctx.t.run(async (c) => {
+      const orgDefault = await c.db.insert("organizations", {
+        name: "Files Default Org",
+        slug: "files-default-org",
+        timeZone: "Asia/Manila",
+        currency: "PHP",
+        status: "active",
+      });
+      const orgOther = await c.db.insert("organizations", {
+        name: "Files Other Org",
+        slug: "files-other-org",
+        timeZone: "Asia/Manila",
+        currency: "PHP",
+        status: "active",
+      });
+      const orgArchived = await c.db.insert("organizations", {
+        name: "Files Archived Org",
+        slug: "files-archived-org",
+        timeZone: "Asia/Manila",
+        currency: "PHP",
+        status: "archived",
+      });
+      const uploaderId = await c.db.insert("userProfile", {
+        userId: "files-vis-uploader",
+        name: "Files Vis Uploader",
+        email: "files-vis-uploader@example.test",
+        privileges: [],
+        accountStatus: "active",
+      });
+      await c.db.insert("memberships", {
+        organizationId: orgArchived,
+        userProfileId: uploaderId,
+        role: "member",
+        status: "active",
+      });
+      await c.db.insert("memberships", {
+        organizationId: orgDefault,
+        userProfileId: uploaderId,
+        role: "member",
+        status: "active",
+      });
+      await c.db.insert("memberships", {
+        organizationId: orgOther,
+        userProfileId: uploaderId,
+        role: "member",
+        status: "active",
+      });
+      const untaggedId = await c.db.insert("fileRecords", {
+        storageId: await c.storage.store(
+          new Blob(["u"], { type: "image/png" }),
+        ),
+        originalName: "u.png",
+        mimeType: "image/png",
+        status: "pending",
+        moderationStatus: "pending",
+        uploadedBy: uploaderId,
+      });
+      const taggedId = await c.db.insert("fileRecords", {
+        organizationId: orgOther,
+        storageId: await c.storage.store(
+          new Blob(["t"], { type: "image/png" }),
+        ),
+        originalName: "t.png",
+        mimeType: "image/png",
+        status: "pending",
+        moderationStatus: "pending",
+        uploadedBy: uploaderId,
+      });
+      const suspendedId = await c.db.insert("userProfile", {
+        userId: "files-vis-suspended",
+        name: "Suspended",
+        email: "files-vis-suspended@example.test",
+        privileges: [],
+        accountStatus: "suspended",
+        banExpiresAt: Date.now() + 60_000,
+      });
+      await c.db.insert("memberships", {
+        organizationId: orgDefault,
+        userProfileId: suspendedId,
+        role: "member",
+        status: "active",
+      });
+      const suspendedFileId = await c.db.insert("fileRecords", {
+        storageId: await c.storage.store(
+          new Blob(["s"], { type: "image/png" }),
+        ),
+        originalName: "s.png",
+        mimeType: "image/png",
+        status: "pending",
+        moderationStatus: "pending",
+        uploadedBy: suspendedId,
+      });
+      const expiredBanId = await c.db.insert("userProfile", {
+        userId: "files-vis-expired",
+        name: "Expired",
+        email: "files-vis-expired@example.test",
+        privileges: [],
+        accountStatus: "suspended",
+        banExpiresAt: Date.now() - 60_000,
+      });
+      await c.db.insert("memberships", {
+        organizationId: orgDefault,
+        userProfileId: expiredBanId,
+        role: "member",
+        status: "active",
+      });
+      const expiredFileId = await c.db.insert("fileRecords", {
+        storageId: await c.storage.store(
+          new Blob(["e"], { type: "image/png" }),
+        ),
+        originalName: "e.png",
+        mimeType: "image/png",
+        status: "pending",
+        moderationStatus: "pending",
+        uploadedBy: expiredBanId,
+      });
+      const untagged = await c.db.get("fileRecords", untaggedId);
+      const tagged = await c.db.get("fileRecords", taggedId);
+      const suspendedFile = await c.db.get("fileRecords", suspendedFileId);
+      const expiredFile = await c.db.get("fileRecords", expiredFileId);
+      if (!untagged || !tagged || !suspendedFile || !expiredFile) {
+        throw new Error("missing file fixtures");
+      }
+      return {
+        orgDefault,
+        orgOther,
+        untagged,
+        tagged,
+        suspendedFile,
+        expiredFile,
+      };
+    });
+
+    const checks = await ctx.t.run(async (c) => ({
+      defaultStaff: await canStaffSeeRecord(c, {
+        organizationId: fixture.orgDefault,
+        actorIsPlatformAdmin: false,
+        record: fixture.untagged,
+      }),
+      otherStaff: await canStaffSeeRecord(c, {
+        organizationId: fixture.orgOther,
+        actorIsPlatformAdmin: false,
+        record: fixture.untagged,
+      }),
+      platformAdmin: await canStaffSeeRecord(c, {
+        organizationId: fixture.orgOther,
+        actorIsPlatformAdmin: true,
+        record: fixture.untagged,
+      }),
+      taggedOwn: await canStaffSeeRecord(c, {
+        organizationId: fixture.orgOther,
+        actorIsPlatformAdmin: false,
+        record: fixture.tagged,
+      }),
+      taggedOther: await canStaffSeeRecord(c, {
+        organizationId: fixture.orgDefault,
+        actorIsPlatformAdmin: false,
+        record: fixture.tagged,
+      }),
+      suspendedStaff: await canStaffSeeRecord(c, {
+        organizationId: fixture.orgDefault,
+        actorIsPlatformAdmin: false,
+        record: fixture.suspendedFile,
+      }),
+      suspendedAdmin: await canStaffSeeRecord(c, {
+        organizationId: fixture.orgDefault,
+        actorIsPlatformAdmin: true,
+        record: fixture.suspendedFile,
+      }),
+      expiredBanStaff: await canStaffSeeRecord(c, {
+        organizationId: fixture.orgDefault,
+        actorIsPlatformAdmin: false,
+        record: fixture.expiredFile,
+      }),
+    }));
+    expect(checks).toEqual({
+      defaultStaff: true,
+      otherStaff: false,
+      // Platform admins are scoped identically to staff for untagged uploads.
+      platformAdmin: false,
+      taggedOwn: true,
+      taggedOther: false,
+      suspendedStaff: false,
+      suspendedAdmin: false,
+      expiredBanStaff: true,
+    });
+  });
+
+  test("profileHelpers storage lookups enforce flagged and eligibility gates", async () => {
+    const ctx = await setupUsers();
+    const missing = await storeBlob(ctx);
+    const clean = await storeBlob(ctx);
+    const pending = await storeBlob(ctx);
+    const flaggedMod = await storeBlob(ctx);
+    const flaggedStatus = await storeBlob(ctx);
+    const skipped = await storeBlob(ctx);
+    await insertFile(ctx, {
+      storageId: clean,
+      uploadedBy: ctx.makerId,
+      moderationStatus: "clean",
+    });
+    await insertFile(ctx, {
+      storageId: pending,
+      uploadedBy: ctx.makerId,
+      moderationStatus: "pending",
+    });
+    await insertFile(ctx, {
+      storageId: flaggedMod,
+      uploadedBy: ctx.makerId,
+      moderationStatus: "flagged",
+    });
+    await insertFile(ctx, {
+      storageId: flaggedStatus,
+      uploadedBy: ctx.makerId,
+      status: "flagged",
+      moderationStatus: "clean",
+    });
+    await insertFile(ctx, {
+      storageId: skipped,
+      uploadedBy: ctx.makerId,
+      moderationStatus: "skipped",
+    });
+
+    expect(await ctx.t.run((c) => isStorageFlagged(c, missing))).toBe(false);
+    expect(await ctx.t.run((c) => isStorageFlagged(c, clean))).toBe(false);
+    expect(await ctx.t.run((c) => isStorageFlagged(c, flaggedMod))).toBe(true);
+    expect(await ctx.t.run((c) => isStorageFlagged(c, flaggedStatus))).toBe(
+      true,
+    );
+    expect(
+      await ctx.t.run((c) => getSafeProfilePicUrl(c, undefined)),
+    ).toBeNull();
+    expect(await ctx.t.run((c) => getSafeProfilePicUrl(c, missing))).toBeNull();
+    expect(await ctx.t.run((c) => getSafeProfilePicUrl(c, clean))).toEqual(
+      expect.any(String),
+    );
+    expect(await ctx.t.run((c) => getSafeProfilePicUrl(c, pending))).toBeNull();
+    expect(
+      await ctx.t.run((c) => getSafeProfilePicUrl(c, flaggedStatus)),
+    ).toBeNull();
+    await withEnv({ ALLOW_UNMODERATED_FILES: "true" }, async () => {
+      expect(await ctx.t.run((c) => getSafeProfilePicUrl(c, skipped))).toEqual(
+        expect.any(String),
+      );
+    });
+    expect(
+      await ctx.t.run(
+        async (c) => (await getFileRecordByStorageId(c, clean))?._id,
+      ),
+    ).toEqual(expect.any(String));
+  });
+
+  test("stateful fileClaims refcount, legacy projection, getFileStatuses DTO, and sole-owner blob safety hold across random claim/release/flag interleavings", async () => {
+    type FileOp =
+      | { kind: "claim"; fileIdx: number; entityIdx: number }
+      | { kind: "release"; fileIdx: number; entityIdx: number }
+      | { kind: "flag"; fileIdx: number };
+
+    const opArb: fc.Arbitrary<FileOp> = fc.oneof(
+      fc.record({
+        kind: fc.constant("claim" as const),
+        fileIdx: fc.integer({ min: 0, max: 2 }),
+        entityIdx: fc.integer({ min: 0, max: 2 }),
+      }),
+      fc.record({
+        kind: fc.constant("release" as const),
+        fileIdx: fc.integer({ min: 0, max: 2 }),
+        entityIdx: fc.integer({ min: 0, max: 2 }),
+      }),
+      fc.record({
+        kind: fc.constant("flag" as const),
+        fileIdx: fc.integer({ min: 0, max: 2 }),
+      }),
+    );
+
+    let soleOwnerDeletions = 0;
+    let sharedBlobPreserved = 0;
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(opArb, { minLength: 8, maxLength: 16 }),
+        async (ops) => {
+          const ctx = await setupUsers();
+          const org = await insertOrg(ctx, "Stateful Claims Org");
+          await ctx.t.run((c) =>
+            c.db.insert("memberships", {
+              organizationId: org,
+              userProfileId: ctx.makerId,
+              role: "owner",
+              status: "active",
+            }),
+          );
+          const sharedStorageId = await storeBlob(ctx);
+          const soleStorageId = await storeBlob(ctx);
+          // Files 0 and 1 share a storage blob (testing shared-blob retention);
+          // File 2 has a sole-owner blob (testing sole-owner deletion on flag).
+          const fileIds = [
+            await insertFile(ctx, {
+              storageId: sharedStorageId,
+              uploadedBy: ctx.makerId,
+              organizationId: org,
+              originalName: "shared-a.png",
+              moderationStatus: "clean",
+            }),
+            await insertFile(ctx, {
+              storageId: sharedStorageId,
+              uploadedBy: ctx.makerId,
+              organizationId: org,
+              originalName: "shared-b.png",
+              moderationStatus: "clean",
+            }),
+            await insertFile(ctx, {
+              storageId: soleStorageId,
+              uploadedBy: ctx.makerId,
+              organizationId: org,
+              originalName: "sole.png",
+              moderationStatus: "clean",
+            }),
+          ];
+          const entities = ["ent-0", "ent-1", "ent-2"];
+
+          const assertInvariants = async (where: string) => {
+            const statuses = await ctx.tMaker.query(
+              api.filesGateway.files.getFileStatuses,
+              { fileIds },
+            );
+            expect(statuses, `${where}: all status rows`).toHaveLength(
+              fileIds.length,
+            );
+            const records: Array<Doc<"fileRecords">> = [];
+            for (const fileId of fileIds) {
+              const rec = await getFile(ctx, fileId);
+              if (!rec) throw new Error(`${where}: missing file ${fileId}`);
+              records.push(rec);
+            }
+            const recordsByStorage = new Map<
+              Id<"_storage">,
+              Array<Doc<"fileRecords">>
+            >();
+            for (const rec of records) {
+              const siblings = recordsByStorage.get(rec.storageId) ?? [];
+              siblings.push(rec);
+              recordsByStorage.set(rec.storageId, siblings);
+            }
+            for (const fileId of fileIds) {
+              const rec = records.find((row) => row._id === fileId);
+              if (!rec) throw new Error(`${where}: missing file ${fileId}`);
+              const siblings = recordsByStorage.get(rec.storageId) ?? [rec];
+              const siblingsEligible = siblings.every(
+                (sibling) =>
+                  sibling.status !== "flagged" &&
+                  sibling.moderationStatus === "clean",
+              );
+              const dto = statuses.find((s) => s.fileId === fileId);
+              expect(dto, `${where}: status DTO`).toMatchObject({
+                fileId,
+                status: rec.status,
+                moderationStatus: rec.moderationStatus,
+                eligible:
+                  rec.status !== "flagged" &&
+                  rec.moderationStatus === "clean" &&
+                  siblingsEligible,
+              });
+
+              const claims = (await getClaimRows(ctx, fileId)).sort(
+                (a, b) =>
+                  a._creationTime - b._creationTime ||
+                  (a._id < b._id ? -1 : a._id > b._id ? 1 : 0),
+              );
+              const uniqueHolders = new Set(
+                claims.map((c) => `${c.claimedByType}\0${c.claimedById}`),
+              );
+              expect(uniqueHolders.size, `${where}: unique claim holders`).toBe(
+                claims.length,
+              );
+              if (rec.status !== "flagged") {
+                expect(
+                  rec.status === "claimed",
+                  `${where}: claimed iff >= 1 claim`,
+                ).toBe(claims.length >= 1);
+                if (claims.length > 0) {
+                  expect(rec.claimedByType).toBe(claims[0]?.claimedByType);
+                  expect(rec.claimedById).toBe(claims[0]?.claimedById);
+                } else {
+                  expect(rec.claimedByType).toBeUndefined();
+                  expect(rec.claimedById).toBeUndefined();
+                }
+              }
+            }
+
+            // Blob safety: missing storage blob is ONLY legal if EVERY record
+            // referencing that storageId is flagged.
+            const byStorage = new Map<
+              Id<"_storage">,
+              Array<Doc<"fileRecords">>
+            >();
+            for (const rec of records) {
+              const group = byStorage.get(rec.storageId) ?? [];
+              group.push(rec);
+              byStorage.set(rec.storageId, group);
+            }
+            for (const [storageId, group] of byStorage) {
+              const url = await ctx.t.run((c) => c.storage.getUrl(storageId));
+              if (url === null) {
+                for (const rec of group) {
+                  expect(
+                    rec.status === "flagged" &&
+                      rec.moderationStatus === "flagged",
+                    `${where}: missing blob only when all siblings flagged`,
+                  ).toBe(true);
+                }
+                if (group.length === 1) soleOwnerDeletions++;
+              } else if (
+                group.length > 1 &&
+                group.some((r) => r.status === "flagged") &&
+                group.some((r) => r.status !== "flagged")
+              ) {
+                sharedBlobPreserved++;
+              }
+            }
+          };
+
+          for (const [step, op] of ops.entries()) {
+            const fileId = fileIds[op.fileIdx];
+            if (!fileId) continue;
+            if (op.kind === "claim") {
+              const entityId = entities[op.entityIdx];
+              if (!entityId) continue;
+              const rec = await getFile(ctx, fileId);
+              if (rec && rec.status !== "flagged") {
+                try {
+                  await ctx.t.run((c) =>
+                    claimGatewayFileIds(c, {
+                      fileIds: [fileId],
+                      claimedByType: "catalogResource",
+                      claimedById: entityId,
+                      actorProfileId: ctx.makerId,
+                      organizationId: org,
+                    }),
+                  );
+                } catch (err) {
+                  expect(String(err)).toMatch(/already been claimed/i);
+                }
+              }
+            } else if (op.kind === "release") {
+              const entityId = entities[op.entityIdx];
+              if (!entityId) continue;
+              await ctx.t.run((c) =>
+                releaseGatewayFileClaims(c, {
+                  fileIds: [fileId],
+                  claimedByType: "catalogResource",
+                  claimedById: entityId,
+                }),
+              );
+            } else {
+              const rec = await getFile(ctx, fileId);
+              if (rec && rec.status !== "flagged") {
+                await ctx.t.run((c) =>
+                  setFileModeration(c, {
+                    fileId,
+                    status: "flagged",
+                    categories: "violence",
+                  }),
+                );
+              }
+            }
+            await assertInvariants(`step#${step}:${op.kind}`);
+          }
+        },
+      ),
+      { seed: 20261225, numRuns: 15 },
+    );
+
+    expect(soleOwnerDeletions).toBeGreaterThan(0);
+    expect(sharedBlobPreserved).toBeGreaterThan(0);
   });
 });

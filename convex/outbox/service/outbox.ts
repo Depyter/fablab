@@ -23,6 +23,8 @@ import {
   requirePolicy,
   requireStaffTier,
 } from "../../lib/authz";
+import { MAX_DATE_MS, resolveScanLimit } from "../../lib/invariants";
+import { truncateUtf16Safe } from "../../lib/text";
 import {
   type DomainEventHandler,
   getEffectHandler,
@@ -31,9 +33,9 @@ import {
 } from "./handlers";
 import {
   compareEventRows,
+  inspectEventOrderDeferral,
   normalizeLane,
   normalizeSequence,
-  shouldDeferEventForOrder,
 } from "./lanes";
 import { createOutboxProviders } from "./providers";
 import { isDeadLetteredDomainEvent } from "./read";
@@ -41,14 +43,19 @@ import { isDeadLetteredDomainEvent } from "./read";
 const MAX_EVENT_ATTEMPTS = 5;
 const MAX_AGGREGATE_ORDER_SCAN = 500;
 const MAX_DUE_COUNT_SCAN = 200;
+const TRANSIENT_DEFER_MS = 15_000;
+const DEAD_LETTER_DEFER_MS = 60 * 60 * 1000;
+const OUTBOX_WAKEUP_DELAY_MS = 1_000;
+const MAX_UNPARK_BATCH = 200;
+/**
+ * Marker stored in `lastError` when an attempts>0 row is parked by per-
+ * aggregate ordering (not a handler failure), so unpark can distinguish it
+ * from genuine retry backoff without a schema change.
+ */
+const ORDER_DEFERRAL_LAST_ERROR =
+  "deferred: waiting for earlier aggregate event";
 /** Hard cap for the newest-first org event list returned by `listDomainEventsService`. */
 export const LIST_DOMAIN_EVENTS_MAX = 100;
-
-function assertLimit(limit: number): void {
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
-    throw new ConvexError("limit must be an integer in [1, 200]");
-  }
-}
 
 function assertNow(now: number): void {
   if (!Number.isSafeInteger(now)) {
@@ -56,22 +63,78 @@ function assertNow(now: number): void {
   }
 }
 
+function clampNextAttemptAt(timestamp: number): number {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return 0;
+  return Math.min(MAX_DATE_MS, Math.trunc(timestamp));
+}
+
+function resolveNextAttemptAt(now: number, desired: number): number | null {
+  if (!Number.isFinite(now) || !Number.isFinite(desired)) return null;
+  if (now >= MAX_DATE_MS) return null;
+  const clamped = clampNextAttemptAt(desired);
+  return clamped > now ? clamped : null;
+}
+
 /**
- * Merge a lane's fresh and retry due rows into the selection order consumed
- * by the fair-lane allocator below. Each subgroup is creation-sorted; the
- * merged list alternates retry/fresh (retry first) and dedupes by id, so any
- * lane prefix of length n drawn from a lane holding both subgroups contains
- * the oldest retry row and, by saturation of the smaller subgroup's share,
- * roughly half retry rows — neither subgroup can starve the other across
- * repeated runs under sustained inflow in one subgroup. Output ordering is
- * not this list: selected rows are re-sorted by creation before emission.
+ * Unpark order-deferred pending `effect` rows for an aggregate so once a
+ * blocking state/effect row completes or a dead-lettered state row is
+ * requeued they become immediately eligible. Order deferrals never burn an
+ * attempt (`attempts === 0`) and mark `lastError` when they park an already-
+ * attempted row; genuine retry backoff keeps its own error and timestamp.
+ */
+async function unparkDeferredEffectEvents(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    aggregateType: string;
+    aggregateId: string;
+    organizationId: Doc<"domainEvents">["organizationId"];
+  },
+): Promise<void> {
+  const pendingEffects = await ctx.db
+    .query("domainEvents")
+    .withIndex("by_aggregate_lane_consumed_sequence", (q) =>
+      q
+        .eq("aggregateType", args.aggregateType)
+        .eq("aggregateId", args.aggregateId)
+        .eq("lane", "effect")
+        .eq("consumedAt", 0),
+    )
+    .order("asc")
+    .take(MAX_AGGREGATE_ORDER_SCAN);
+  let unparked = 0;
+  for (const row of pendingEffects) {
+    if (row.organizationId !== args.organizationId) continue;
+    if ((row.nextAttemptAt ?? 0) <= 0) continue;
+    const isOrderDeferred =
+      row.attempts === 0 || row.lastError === ORDER_DEFERRAL_LAST_ERROR;
+    if (!isOrderDeferred) continue;
+    await ctx.db.patch("domainEvents", row._id, {
+      nextAttemptAt: 0,
+      ...(row.lastError === ORDER_DEFERRAL_LAST_ERROR
+        ? { lastError: undefined }
+        : {}),
+    });
+    unparked++;
+    if (unparked >= MAX_UNPARK_BATCH) break;
+  }
+}
+
+/**
+ * Merge a lane's due subgroups (retry, missing-nextAttemptAt legacy, fresh)
+ * into the selection order consumed by the fair-lane allocator below. Each
+ * subgroup is creation-sorted; the merged list round-robins across subgroups
+ * (retry first) and dedupes by id, so any lane prefix of length n contains
+ * the oldest retry row and each subgroup's share scales with the smaller
+ * subgroups' sizes — neither retries nor legacy missing-field rows can be
+ * starved by fresh inflow. Output ordering is not this list: selected rows
+ * are re-sorted by creation before emission.
  */
 function mergeLaneSubgroupsByPriority(
-  retryRows: Array<Doc<"domainEvents">>,
-  freshRows: Array<Doc<"domainEvents">>,
+  subgroups: ReadonlyArray<ReadonlyArray<Doc<"domainEvents">>>,
 ): Array<Doc<"domainEvents">> {
-  const retrySorted = retryRows.slice().sort(compareEventRows);
-  const freshSorted = freshRows.slice().sort(compareEventRows);
+  const sortedGroups = subgroups.map((rows) =>
+    rows.slice().sort(compareEventRows),
+  );
   const seen = new Set<Id<"domainEvents">>();
   const merged: Array<Doc<"domainEvents">> = [];
   const push = (row: Doc<"domainEvents"> | undefined) => {
@@ -79,10 +142,14 @@ function mergeLaneSubgroupsByPriority(
     seen.add(row._id);
     merged.push(row);
   };
-  const longest = Math.max(retrySorted.length, freshSorted.length);
+  let longest = 0;
+  for (const group of sortedGroups) {
+    longest = Math.max(longest, group.length);
+  }
   for (let index = 0; index < longest; index++) {
-    push(retrySorted[index]);
-    push(freshSorted[index]);
+    for (const group of sortedGroups) {
+      push(group[index]);
+    }
   }
   return merged;
 }
@@ -93,15 +160,16 @@ function mergeLaneSubgroupsByPriority(
  * match an `undefined` lane equality) so no lane can be crowded out by a
  * bounded scan or a sustained backlog in another lane.
  *
- * Within a lane, fresh rows (`nextAttemptAt` 0) and due retry rows
- * (`nextAttemptAt` in (0, now]) are queried as separate bounded ranges, each
- * `take(limit)`. A single `nextAttemptAt <= now` range ordered ascending
- * would place every fresh row (0) ahead of every retry row (> 0), so under
- * sustained fresh inflow an older failed row — often the per-aggregate
- * blocker deferring all newer fresh rows behind it — would never be selected
- * (livelock). Separate subgroup queries make retries discoverable within the
- * bounded take, and `mergeLaneSubgroupsByPriority` reserves about half of
- * any lane's early picks for retries while fresh rows keep progressing.
+ * Within a lane, fresh rows (`nextAttemptAt` 0), due retry rows
+ * (`nextAttemptAt` in (0, now]), and legacy rows with missing/undefined
+ * `nextAttemptAt` are queried as separate bounded ranges, each `take(limit)`.
+ * A single `nextAttemptAt <= now` range ordered ascending would place every
+ * fresh row (0) ahead of every retry row (> 0), so under sustained fresh
+ * inflow an older failed row — often the per-aggregate blocker deferring all
+ * newer fresh rows behind it — would never be selected (livelock). Separate
+ * subgroup queries make retries and missing-field legacy rows discoverable
+ * within the bounded take, and `mergeLaneSubgroupsByPriority` round-robins
+ * across the subgroups so no subgroup can starve.
  *
  * Slots are divided evenly across lanes that still have due rows, with unused
  * quota from drained lanes redistributed to the remaining lanes. Selected
@@ -113,7 +181,7 @@ export async function listDueDomainEventIdsService(
   ctx: Pick<QueryCtx, "db">,
   args: { limit: number; now: number },
 ): Promise<Array<Id<"domainEvents">>> {
-  assertLimit(args.limit);
+  const limit = resolveScanLimit(args.limit, 200);
   assertNow(args.now);
   const queryLaneSubgroups = async (
     lane: Doc<"domainEvents">["lane"],
@@ -124,7 +192,7 @@ export async function listDueDomainEventIdsService(
         q.eq("lane", lane).eq("consumedAt", 0).eq("nextAttemptAt", 0),
       )
       .order("asc")
-      .take(args.limit);
+      .take(limit);
     const retryRows = await ctx.db
       .query("domainEvents")
       .withIndex("by_lane_due", (q) =>
@@ -135,8 +203,22 @@ export async function listDueDomainEventIdsService(
           .lte("nextAttemptAt", args.now),
       )
       .order("asc")
-      .take(args.limit);
-    return mergeLaneSubgroupsByPriority(retryRows, freshRows);
+      .take(limit);
+    // Legacy rows may omit `nextAttemptAt` entirely; they are indexed as
+    // undefined and match neither eq(0) nor gt(0). Query that subgroup
+    // explicitly so due selection never starves rows that countDue sees.
+    const missingNextAttemptRows = await ctx.db
+      .query("domainEvents")
+      .withIndex("by_lane_due", (q) =>
+        q.eq("lane", lane).eq("consumedAt", 0).eq("nextAttemptAt", undefined),
+      )
+      .order("asc")
+      .take(limit);
+    return mergeLaneSubgroupsByPriority([
+      retryRows,
+      missingNextAttemptRows,
+      freshRows,
+    ]);
   };
   const stateLane = {
     rows: await queryLaneSubgroups("state"),
@@ -161,7 +243,7 @@ export async function listDueDomainEventIdsService(
   // Reserve a fair share for every lane with due rows before filling any
   // leftover capacity. This prevents a continuous state inflow (or any other
   // lane backlog) from starving effect/legacy work across repeated runs.
-  let slotsLeft = args.limit;
+  let slotsLeft = limit;
   while (slotsLeft > 0) {
     const available = lanes.filter((lane) => lane.offset < lane.rows.length);
     if (available.length === 0) break;
@@ -253,21 +335,34 @@ export async function applyDomainEventInternalService(
       ctx,
       event.organizationId,
     );
-    if (!organization || organization.status === "archived") {
+    if (!organization) {
+      await ctx.db.patch("domainEvents", event._id, {
+        consumedAt: now,
+        nextAttemptAt: 0,
+        lastError: "organization not found (skipped)",
+      });
+      await writeAudit(ctx, {
+        organizationId: event.organizationId,
+        action: "domainEvent.skipped",
+        targetType: "domainEvent",
+        targetId: event._id,
+        details: `${event.eventType}: organization not found (skipped)`,
+      });
+      return { status: "skipped" };
+    }
+    if (organization.status === "archived") {
       await ctx.db.patch("domainEvents", event._id, {
         consumedAt: now,
         nextAttemptAt: 0,
         lastError: "organization archived (skipped)",
       });
-      if (organization) {
-        await writeAudit(ctx, {
-          organizationId: event.organizationId,
-          action: "domainEvent.skipped",
-          targetType: "domainEvent",
-          targetId: event._id,
-          details: `${event.eventType}: organization archived (skipped)`,
-        });
-      }
+      await writeAudit(ctx, {
+        organizationId: event.organizationId,
+        action: "domainEvent.skipped",
+        targetType: "domainEvent",
+        targetId: event._id,
+        details: `${event.eventType}: organization archived (skipped)`,
+      });
       return { status: "skipped" };
     }
   }
@@ -346,7 +441,44 @@ export async function applyDomainEventInternalService(
     deadLetteredStateRows.length > MAX_AGGREGATE_ORDER_SCAN ||
     pendingEffectRows.length > MAX_AGGREGATE_ORDER_SCAN ||
     pendingLegacyRows.length > MAX_AGGREGATE_ORDER_SCAN;
-  if (orderScanTruncated || shouldDeferEventForOrder(event, aggregateRows)) {
+  const deferral = inspectEventOrderDeferral(event, aggregateRows);
+  if (orderScanTruncated || deferral.defer) {
+    // Push deferred rows past nextAttemptAt=0 without burning attempts so
+    // globally blocked aggregates cannot crowd out other orgs in freshRows.
+    const desiredTarget = deferral.blockedByDeadLetterState
+      ? now + DEAD_LETTER_DEFER_MS
+      : Math.max(now + TRANSIENT_DEFER_MS, deferral.maxBlockingNextAttemptAt);
+    const targetNextAttemptAt = resolveNextAttemptAt(now, desiredTarget);
+    if (targetNextAttemptAt === null) {
+      const lastError = `dead-lettered: order deferral exceeds maximum Date range (${event.eventType})`;
+      await ctx.db.patch("domainEvents", event._id, {
+        consumedAt: now,
+        nextAttemptAt: now,
+        deadLetteredAt: now,
+        lastError,
+      });
+      await writeAudit(ctx, {
+        organizationId: event.organizationId,
+        action: "domainEvent.deadLettered",
+        targetType: "domainEvent",
+        targetId: event._id,
+        details: truncateUtf16Safe(lastError, 500),
+      });
+      console.error(
+        `Domain event ${event._id} (${event.eventType}) dead-lettered: order deferral exceeds maximum Date range`,
+      );
+      return { status: "skipped" };
+    }
+    const markOrderDeferral = event.attempts > 0;
+    const nextChanged = (event.nextAttemptAt ?? 0) !== targetNextAttemptAt;
+    const markerChanged =
+      markOrderDeferral && event.lastError !== ORDER_DEFERRAL_LAST_ERROR;
+    if (nextChanged || markerChanged) {
+      await ctx.db.patch("domainEvents", event._id, {
+        ...(nextChanged ? { nextAttemptAt: targetNextAttemptAt } : {}),
+        ...(markOrderDeferral ? { lastError: ORDER_DEFERRAL_LAST_ERROR } : {}),
+      });
+    }
     return { status: "skipped" };
   }
   const { handler, enqueueWebhooks } = resolveHandler(event);
@@ -373,16 +505,21 @@ export async function applyDomainEventInternalService(
   }
   await ctx.db.patch("domainEvents", event._id, {
     consumedAt: now,
-    attempts: (event.attempts ?? 0) + 1,
+    attempts: event.attempts + 1,
     nextAttemptAt: 0,
     lastError: undefined,
     deadLetteredAt: undefined,
+  });
+  await unparkDeferredEffectEvents(ctx, {
+    aggregateType: event.aggregateType,
+    aggregateId: event.aggregateId,
+    organizationId: event.organizationId,
   });
   return { status: "processed" };
 }
 
 export async function recordDomainEventFailureService(
-  ctx: Pick<MutationCtx, "db">,
+  ctx: Pick<MutationCtx, "db"> & Partial<Pick<MutationCtx, "scheduler">>,
   args: { eventId: Id<"domainEvents">; error: string; now: number },
 ): Promise<{
   recorded: boolean;
@@ -398,17 +535,21 @@ export async function recordDomainEventFailureService(
       deadLettered: false,
     };
   }
-  const attempts = (event.attempts ?? 0) + 1;
-  const dead = attempts >= MAX_EVENT_ATTEMPTS;
+  const attempts = event.attempts + 1;
+  const backoffMs = retryBackoffSeconds(attempts - 1) * 1000;
+  const retryAt =
+    attempts >= MAX_EVENT_ATTEMPTS
+      ? null
+      : resolveNextAttemptAt(args.now, args.now + backoffMs);
+  const dead = attempts >= MAX_EVENT_ATTEMPTS || retryAt === null;
   const lastError = dead
     ? `dead-lettered after ${attempts} attempts: ${args.error}`
     : args.error;
+  const nextAttemptAt = retryAt === null ? args.now : retryAt;
   await ctx.db.patch("domainEvents", event._id, {
     consumedAt: dead ? args.now : 0,
     attempts,
-    nextAttemptAt: dead
-      ? args.now
-      : args.now + retryBackoffSeconds(attempts - 1) * 1000,
+    nextAttemptAt: dead ? args.now : nextAttemptAt,
     lastError,
     ...(dead ? { deadLetteredAt: args.now } : {}),
   });
@@ -418,17 +559,24 @@ export async function recordDomainEventFailureService(
       action: "domainEvent.deadLettered",
       targetType: "domainEvent",
       targetId: event._id,
-      details: `${event.eventType}: ${args.error}`.slice(0, 500),
+      details: truncateUtf16Safe(`${event.eventType}: ${args.error}`, 500),
     });
     console.error(
       `Domain event ${event._id} (${event.eventType}) dead-lettered after ${attempts} attempts: ${args.error}`,
+    );
+  } else if (ctx.scheduler) {
+    await ctx.scheduler.runAfter(
+      Math.max(OUTBOX_WAKEUP_DELAY_MS, backoffMs),
+      internal.bookings.outbox.processDomainEvents,
+      {},
     );
   }
   return { recorded: true, attempts, deadLettered: dead };
 }
 
 export async function requeueDeadLetterEventService(
-  ctx: Pick<MutationCtx, "db"> & { actor: Actor },
+  ctx: Pick<MutationCtx, "db"> &
+    Partial<Pick<MutationCtx, "scheduler">> & { actor: Actor },
   args: { eventId: Id<"domainEvents">; organizationId?: Id<"organizations"> },
 ): Promise<{ eventId: Id<"domainEvents">; requeued: true }> {
   const org = requireOrganization(ctx.actor);
@@ -447,6 +595,13 @@ export async function requeueDeadLetterEventService(
     lastError: undefined,
     deadLetteredAt: undefined,
   });
+  if (normalizeLane(event.lane) === "state") {
+    await unparkDeferredEffectEvents(ctx, {
+      aggregateType: event.aggregateType,
+      aggregateId: event.aggregateId,
+      organizationId: event.organizationId,
+    });
+  }
   await writeAudit(ctx, {
     organizationId: org._id,
     actorProfileId: ctx.actor.profile._id,
@@ -455,6 +610,13 @@ export async function requeueDeadLetterEventService(
     targetId: event._id,
     details: event.eventType,
   });
+  if (ctx.scheduler) {
+    await ctx.scheduler.runAfter(
+      OUTBOX_WAKEUP_DELAY_MS,
+      internal.bookings.outbox.processDomainEvents,
+      {},
+    );
+  }
   return { eventId: event._id, requeued: true };
 }
 
@@ -467,8 +629,7 @@ export async function processDomainEventsService(
   deadLettered: number;
   pending: number;
 }> {
-  const limit = args.limit ?? 50;
-  assertLimit(limit);
+  const limit = resolveScanLimit(args.limit, 200, { defaultLimit: 50 });
   const now = args.now ?? Date.now();
   assertNow(now);
   const dueIds: Array<Id<"domainEvents">> = await ctx.runQuery(
@@ -478,6 +639,8 @@ export async function processDomainEventsService(
   let processed = 0;
   let failed = 0;
   let deadLettered = 0;
+  let skipped = 0;
+  let missing = 0;
   for (const eventId of dueIds) {
     try {
       const result: { status: "processed" | "skipped" | "missing" } =
@@ -486,6 +649,8 @@ export async function processDomainEventsService(
           { eventId, now },
         );
       if (result.status === "processed") processed++;
+      else if (result.status === "skipped") skipped++;
+      else missing++;
     } catch (e) {
       failed++;
       const message = e instanceof Error ? e.message : String(e);
@@ -504,6 +669,21 @@ export async function processDomainEventsService(
     internal.bookings.outbox.countDueDomainEvents,
     { now },
   );
+  // A full bounded scan whose rows all moved (processed, failed/retried,
+  // blocked/deferred, or already gone) must keep draining even when nothing
+  // counted as `processed`: later currently-due orgs/rows would otherwise be
+  // stranded until the hourly sweep. Rows that did not move (e.g. a
+  // fully-leased patch) never satisfy this because no full batch left the due
+  // set.
+  const fullBatchConsumed = dueIds.length === limit;
+  const batchProgressed = processed + failed + skipped + missing > 0;
+  if (pending > 0 && fullBatchConsumed && batchProgressed) {
+    await ctx.scheduler.runAfter(
+      OUTBOX_WAKEUP_DELAY_MS,
+      internal.bookings.outbox.processDomainEvents,
+      {},
+    );
+  }
   return { processed, failed, deadLettered, pending };
 }
 

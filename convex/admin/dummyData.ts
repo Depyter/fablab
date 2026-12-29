@@ -1237,7 +1237,7 @@ export const seedDummyData = authzMutation({
           type: DUMMY_IMAGE_MIME,
         }),
       );
-    const flaggedFileId = await ctx.db.insert("fileRecords", {
+    await ctx.db.insert("fileRecords", {
       organizationId: org._id,
       storageId: await storeImage(
         "Flagged Upload",
@@ -1252,7 +1252,6 @@ export const seedDummyData = authzMutation({
       moderationCategories: "spam",
       uploadedBy: mayaId,
     });
-    void flaggedFileId;
     await ctx.db.insert("fileRecords", {
       organizationId: org._id,
       storageId: await storeImage(
@@ -1481,7 +1480,7 @@ export const seedDummyData = authzMutation({
         title: spec.title,
         description: `Dummy booking: ${spec.title}.`,
         notes: "",
-        status: spec.status as never,
+        status: spec.status,
         totalCents: spec.totalCents,
         totalPaidCents: spec.totalPaidCents,
         stockAllocated: false,

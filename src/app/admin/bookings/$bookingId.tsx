@@ -9,15 +9,18 @@ export const Route = createFileRoute("/admin/bookings/$bookingId")({
   loader: async ({ context, params }) => {
     const bookingId = params.bookingId as Id<"bookings">;
     await Promise.allSettled([
-      context.queryClient.ensureQueryData(
-        convexQuery(api.bookings.queries.getBookingDetails, { bookingId }),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.bookings.outbox.listDomainEvents, {}),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.identity.memberships.listAssignableStaff, {}),
-      ),
+      context.queryClient.query({
+        ...convexQuery(api.bookings.queries.getBookingDetails, { bookingId }),
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.bookings.outbox.listDomainEvents, {}),
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.identity.memberships.listAssignableStaff, {}),
+        staleTime: "static",
+      }),
     ]);
   },
   head: () => ({

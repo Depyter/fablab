@@ -24,9 +24,15 @@ import { isFileEligible, moderationBypassEnabled } from "../moderationPolicy";
 const MAX_FILE_CLAIMS_PER_FILE = 500;
 const MAX_MATCHING_FILE_CLAIMS = 500;
 const MAX_FILE_CLAIMS_PER_ENTITY = 1000;
+const MAX_ENTITY_CLAIM_SCAN = 1000;
 const MAX_FILE_CLAIMS_PER_ORGANIZATION = 5000;
 const MAX_FILE_RECORDS_PER_STORAGE = 200;
 const FILE_RECORDS_FOR_STORAGE_LABEL = "File records for storage blob";
+const ENTITY_CLAIM_RECORDS_LABEL = "File records for entity claim release";
+// Single opaque client-visible error for missing, foreign-organization, and
+// unauthorized claim attempts so callers cannot probe record existence/owner.
+const CLAIM_FILE_UNAVAILABLE_MESSAGE =
+  "Unauthorized: file not found, belongs to a different organization, or you did not upload this file (you do not own this file).";
 
 export interface ClaimGatewayFileIdsArgs {
   fileIds: Id<"fileRecords">[];
@@ -53,6 +59,15 @@ export interface ResolvedFileRef {
   mimeType: string;
   status: Doc<"fileRecords">["status"];
   moderationStatus: Doc<"fileRecords">["moderationStatus"];
+}
+
+/** Options for raw-storage resolution helpers. */
+export interface ResolveFileRefOptions {
+  /**
+   * When provided, every gateway record bound to the storage blob must belong
+   * to this organization; any missing/foreign organization tag fails closed.
+   */
+  expectedOrganizationId?: Id<"organizations">;
 }
 
 type ReadCtx = Pick<QueryCtx, "db" | "storage">;
@@ -180,6 +195,13 @@ async function loadFileClaims(
     "File claims for file",
   );
   return [...rows].sort(compareClaims);
+}
+
+function isFileClaimsOverflowError(error: unknown): boolean {
+  return (
+    error instanceof ConvexError &&
+    error.message.includes("File claims for file exceeds")
+  );
 }
 
 async function loadMatchingClaims(
@@ -351,7 +373,57 @@ export async function claimGatewayFileIds(
 
   for (const fileId of orderedFileIds) {
     const record = await ctx.db.get("fileRecords", fileId);
-    if (!record) throw new ConvexError(`File not found: ${fileId}`);
+    if (!record) {
+      throw new ConvexError(CLAIM_FILE_UNAVAILABLE_MESSAGE);
+    }
+    const isUntagged = record.organizationId === undefined;
+
+    // Tenant and ownership gates run before moderation-state errors so
+    // cross-tenant/non-owner callers cannot probe flagged/failed/pending/
+    // skipped outcomes as an oracle. Missing, foreign-org, and unauthorized
+    // attempts share one opaque client-visible error.
+    if (!isUntagged) {
+      if (
+        !args.organizationId ||
+        record.organizationId !== args.organizationId
+      ) {
+        throw new ConvexError(CLAIM_FILE_UNAVAILABLE_MESSAGE);
+      }
+    }
+
+    const actorIsActualUploader = record.uploadedBy === args.actorProfileId;
+    const actorIsAuthorizedUploader = allowedUploaders.has(record.uploadedBy);
+    // Untagged pre-claim uploads require the ACTING uploader (not merely a
+    // delegated allowed-uploader such as a booking participant) so a staff
+    // member can never adopt another user's untagged file into their org.
+    if (isUntagged && !actorIsActualUploader) {
+      throw new ConvexError(CLAIM_FILE_UNAVAILABLE_MESSAGE);
+    }
+
+    const matchingClaims = await loadMatchingClaims(
+      ctx,
+      record._id,
+      args.claimedByType,
+      args.claimedById,
+    );
+    const legacySameClaim =
+      record.status === "claimed" &&
+      record.claimedByType === args.claimedByType &&
+      record.claimedById === args.claimedById;
+
+    // Idempotent re-claim by the same entity is allowed even when the actor
+    // is a different authorized editor (e.g. another staff member editing an
+    // event type that already references the image). Any other non-owner is
+    // rejected before moderation-state details are disclosed.
+    if (
+      !actorIsAuthorizedUploader &&
+      !args.actorIsPlatformAdmin &&
+      matchingClaims.length === 0 &&
+      !legacySameClaim
+    ) {
+      throw new ConvexError(CLAIM_FILE_UNAVAILABLE_MESSAGE);
+    }
+
     if (record.status === "flagged" || record.moderationStatus === "flagged") {
       throw new ConvexError(
         "This file is flagged and was removed for violating content policies.",
@@ -376,28 +448,7 @@ export async function claimGatewayFileIds(
       );
     }
 
-    if (record.organizationId !== undefined) {
-      if (!args.organizationId) {
-        throw new ConvexError(
-          "Organization context required to claim this file",
-        );
-      }
-      if (record.organizationId !== args.organizationId) {
-        throw new ConvexError("File belongs to a different organization");
-      }
-    }
-
-    const matchingClaims = await loadMatchingClaims(
-      ctx,
-      record._id,
-      args.claimedByType,
-      args.claimedById,
-    );
     const existingClaims = await loadFileClaims(ctx, record._id);
-    const legacySameClaim =
-      record.status === "claimed" &&
-      record.claimedByType === args.claimedByType &&
-      record.claimedById === args.claimedById;
 
     // Idempotent re-claim by the same entity is allowed even when the actor
     // is a different authorized editor (e.g. another staff member editing an
@@ -449,15 +500,6 @@ export async function claimGatewayFileIds(
       continue;
     }
 
-    if (
-      !args.actorIsPlatformAdmin &&
-      !allowedUploaders.has(record.uploadedBy)
-    ) {
-      throw new ConvexError(
-        "Unauthorized: you did not upload this file (you do not own this file).",
-      );
-    }
-
     // Preserve the existing exclusive-claim contract: one entity owns a
     // fileRecord; different-entity claims fail once claimed. Any existing
     // fileClaims row also blocks a different entity even if the legacy
@@ -495,15 +537,14 @@ export async function claimGatewayFileIds(
   return claimed;
 }
 
-async function toResolvedFileRef(
-  ctx: ReadCtx,
+function isFlaggedRecord(record: Doc<"fileRecords">): boolean {
+  return record.status === "flagged" || record.moderationStatus === "flagged";
+}
+
+function buildResolvedFileRef(
   record: Doc<"fileRecords">,
-): Promise<ResolvedFileRef | null> {
-  if (record.status === "flagged" || record.moderationStatus === "flagged") {
-    return null;
-  }
-  const eligible = isFileEligible(record);
-  const url = eligible ? await ctx.storage.getUrl(record.storageId) : null;
+  url: string | null,
+): ResolvedFileRef {
   return {
     fileId: record._id,
     storageId: record.storageId,
@@ -515,44 +556,115 @@ async function toResolvedFileRef(
   };
 }
 
+async function toResolvedFileRef(
+  ctx: ReadCtx,
+  record: Doc<"fileRecords">,
+): Promise<ResolvedFileRef | null> {
+  if (isFlaggedRecord(record)) return null;
+  const eligible = isFileEligible(record);
+  const url = eligible ? await ctx.storage.getUrl(record.storageId) : null;
+  return buildResolvedFileRef(record, url);
+}
+
 /**
- * Resolve a gateway file record. Returns null when missing or flagged; for
- * an existing but ineligible record (pending/skipped without bypass), the
- * ref is returned with `url: null`.
+ * Load every gateway record bound to one storage blob, capped at
+ * `MAX_FILE_RECORDS_PER_STORAGE`. Returns `null` when the blob has no
+ * gateway binding or exceeds the cap (fail closed).
+ */
+async function loadStorageRecords(
+  ctx: DbCtx,
+  storageId: Id<"_storage">,
+): Promise<Array<Doc<"fileRecords">> | null> {
+  const records = await ctx.db
+    .query("fileRecords")
+    .withIndex("by_storage", (q) => q.eq("storageId", storageId))
+    .take(MAX_FILE_RECORDS_PER_STORAGE + 1);
+  if (records.length === 0 || records.length > MAX_FILE_RECORDS_PER_STORAGE) {
+    return null;
+  }
+  return [...records].sort(compareRecords);
+}
+
+/**
+ * True when a storage blob is actually resolvable to a URL: it has at least
+ * one gateway record within the per-storage cap, no flagged sibling, and every
+ * sibling is eligible (`isFileEligible`). Used to keep status DTO `eligible`
+ * aligned with resolver behavior without performing storage I/O.
+ */
+export async function isFileStorageResolvable(
+  ctx: DbCtx,
+  storageId: Id<"_storage">,
+): Promise<boolean> {
+  const records = await loadStorageRecords(ctx, storageId);
+  if (records === null) return false;
+  if (records.some(isFlaggedRecord)) return false;
+  return records.every((record) => isFileEligible(record));
+}
+
+/**
+ * Resolve a gateway file record. Returns null when missing, over the bounded
+ * per-storage sibling cap, or when the record or ANY sibling bound to the same
+ * storage blob is flagged. When any sibling is ineligible (pending/failed/
+ * skipped without bypass), returns the requested record with `url: null` so a
+ * clean record can never serve a blob that also has a non-eligible binding.
  */
 export async function resolveFileRef(
   ctx: ReadCtx,
   fileId: Id<"fileRecords">,
+  options?: ResolveFileRefOptions,
 ): Promise<ResolvedFileRef | null> {
   const record = await ctx.db.get("fileRecords", fileId);
   if (!record) return null;
-  return toResolvedFileRef(ctx, record);
+  if (
+    options?.expectedOrganizationId !== undefined &&
+    record.organizationId !== options.expectedOrganizationId
+  ) {
+    return null;
+  }
+  const siblings = await loadStorageRecords(ctx, record.storageId);
+  if (siblings === null) return null;
+  if (
+    options?.expectedOrganizationId !== undefined &&
+    siblings.some(
+      (sibling) => sibling.organizationId !== options.expectedOrganizationId,
+    )
+  ) {
+    return null;
+  }
+  if (siblings.some(isFlaggedRecord)) return null;
+  if (siblings.some((sibling) => !isFileEligible(sibling))) {
+    return buildResolvedFileRef(record, null);
+  }
+  return await toResolvedFileRef(ctx, record);
 }
 
 /**
- * Resolve a storage blob via its gateway record(s). Deterministic: prefers an
- * eligible record, otherwise the oldest non-flagged record; returns null when
- * no non-flagged record exists.
+ * Resolve a storage blob via its gateway record(s). Fail-closed across all
+ * sibling bindings on the same `storageId`: returns `null` when missing, over
+ * the bounded per-storage cap, when ANY sibling is flagged, or when an
+ * expected organization is supplied and ANY sibling is not tagged with that
+ * organization; when any sibling is ineligible (pending/failed/skipped without
+ * bypass), returns that ineligible sibling (so `url` is `null`) rather than
+ * serving a clean sibling's download URL.
  */
 export async function resolveFileRefForStorageId(
   ctx: ReadCtx,
   storageId: Id<"_storage">,
+  options?: ResolveFileRefOptions,
 ): Promise<ResolvedFileRef | null> {
-  const records = assertBoundedRows(
-    await ctx.db
-      .query("fileRecords")
-      .withIndex("by_storage", (q) => q.eq("storageId", storageId))
-      .take(MAX_FILE_RECORDS_PER_STORAGE + 1),
-    MAX_FILE_RECORDS_PER_STORAGE,
-    FILE_RECORDS_FOR_STORAGE_LABEL,
-  );
-  if (records.length === 0) return null;
-  const sorted = [...records].sort(compareRecords);
-  const nonFlagged = sorted.filter(
-    (r) => r.status !== "flagged" && r.moderationStatus !== "flagged",
-  );
-  if (nonFlagged.length === 0) return null;
-  const chosen = nonFlagged.find((r) => isFileEligible(r)) ?? nonFlagged[0];
+  const sorted = await loadStorageRecords(ctx, storageId);
+  if (sorted === null) return null;
+  if (
+    options?.expectedOrganizationId !== undefined &&
+    sorted.some(
+      (record) => record.organizationId !== options.expectedOrganizationId,
+    )
+  ) {
+    return null;
+  }
+  if (sorted.some(isFlaggedRecord)) return null;
+  const ineligible = sorted.find((r) => !isFileEligible(r));
+  const chosen = ineligible ?? sorted[0];
   if (!chosen) return null;
   return await toResolvedFileRef(ctx, chosen);
 }
@@ -742,68 +854,45 @@ export async function releaseFileClaimsForEntity(
     fileIds.add(row.fileId);
   }
   // Legacy claimed records without a matching fileClaims row still mirror
-  // their owner in fileRecords fields. Scan claimed records in bounded
-  // indexed keyset pages so this stays bounded instead of a global collect.
-  const LEGACY_RECORD_PAGE_SIZE = 200;
-  let legacyCursor: TimeIdCursor | null = null;
-  for (;;) {
-    const raw = await ctx.db
+  // their owner in fileRecords fields. Query only the entity's own records
+  // via the bounded by_claimed_entity index (O(entity claims), never a global
+  // status scan), filtering to status "claimed" before applying the +1 bound
+  // so stale flagged/pending legacy projection rows for the entity cannot
+  // consume the bound or block releasing live claims. All candidates are
+  // collected before any mutation; overflow fails closed before writes.
+  const legacyRecords = assertBoundedRows(
+    await ctx.db
       .query("fileRecords")
-      .withIndex("by_status", (q) => {
-        const base = q.eq("status", "claimed");
-        return legacyCursor !== null
-          ? base.gte("_creationTime", legacyCursor.creationTime)
-          : base;
-      })
-      .order("asc")
-      // Keyset cursor tie-break skips same-key rows after the cursor;
-      // the index range already seeks to the cursor key.
+      .withIndex("by_claimed_entity", (q) =>
+        q
+          .eq("claimedByType", args.claimedByType)
+          .eq("claimedById", args.claimedById),
+      )
+      // Presence filter for status on the entity-scoped index; no compound
+      // index exists and stale non-claimed projection rows must not block
+      // release.
       // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) => {
-        if (legacyCursor === null) return true;
-        return q.or(
-          q.gt(q.field("_creationTime"), legacyCursor.creationTime),
-          q.and(
-            q.eq(q.field("_creationTime"), legacyCursor.creationTime),
-            q.gt(q.field("_id"), legacyCursor.id as Id<"fileRecords">),
-          ),
-        );
-      })
-      .take(LEGACY_RECORD_PAGE_SIZE + 1);
-    const pageRows =
-      raw.length > LEGACY_RECORD_PAGE_SIZE
-        ? raw.slice(0, LEGACY_RECORD_PAGE_SIZE)
-        : raw;
-    for (const record of pageRows) {
-      if (
-        record.claimedByType !== args.claimedByType ||
-        record.claimedById !== args.claimedById
-      ) {
-        continue;
-      }
-      if (
-        args.organizationId !== undefined &&
-        record.organizationId !== args.organizationId
-      ) {
-        continue;
-      }
-      if (fileIds.has(record._id)) continue;
-      const matchingClaims = await loadMatchingClaims(
-        ctx,
-        record._id,
-        args.claimedByType,
-        args.claimedById,
-      );
-      if (matchingClaims.length > 0) continue;
-      fileIds.add(record._id);
+      .filter((q) => q.eq(q.field("status"), "claimed"))
+      .take(MAX_ENTITY_CLAIM_SCAN + 1),
+    MAX_ENTITY_CLAIM_SCAN,
+    ENTITY_CLAIM_RECORDS_LABEL,
+  );
+  for (const record of legacyRecords) {
+    if (
+      args.organizationId !== undefined &&
+      record.organizationId !== args.organizationId
+    ) {
+      continue;
     }
-    if (raw.length <= LEGACY_RECORD_PAGE_SIZE) break;
-    const last = pageRows[pageRows.length - 1];
-    if (last === undefined) break;
-    legacyCursor = {
-      creationTime: last._creationTime,
-      id: last._id,
-    };
+    if (fileIds.has(record._id)) continue;
+    const matchingClaims = await loadMatchingClaims(
+      ctx,
+      record._id,
+      args.claimedByType,
+      args.claimedById,
+    );
+    if (matchingClaims.length > 0) continue;
+    fileIds.add(record._id);
   }
   let released = 0;
   for (const fileId of [...fileIds].sort(compareIds)) {
@@ -830,10 +919,11 @@ export async function releaseFileClaimsForEntity(
 export async function resolveFileRefsForStorageIds(
   ctx: ReadCtx,
   storageIds: Id<"_storage">[],
+  options?: ResolveFileRefOptions,
 ): Promise<ResolvedFileRef[]> {
   const refs: ResolvedFileRef[] = [];
   for (const storageId of storageIds) {
-    const ref = await resolveFileRefForStorageId(ctx, storageId);
+    const ref = await resolveFileRefForStorageId(ctx, storageId, options);
     if (ref !== null) refs.push(ref);
   }
   return refs;
@@ -842,8 +932,15 @@ export async function resolveFileRefsForStorageIds(
 export const DEFAULT_FILE_CLAIMS_RECONCILE_LIMIT = 500;
 export const MAX_FILE_CLAIMS_RECONCILE_LIMIT = 500;
 
+export type FileClaimLivenessTarget = Pick<
+  Doc<"fileClaims">,
+  "fileId" | "organizationId" | "claimedByType" | "claimedById"
+> & {
+  _id: Id<"fileClaims"> | Id<"fileRecords">;
+};
+
 export type FileClaimEntityLiveness = (
-  claim: Doc<"fileClaims">,
+  claim: FileClaimLivenessTarget,
 ) => boolean | Promise<boolean>;
 
 /** Detected (would-repair) claim drift counts, populated in dry-run/stats mode. */
@@ -1270,7 +1367,16 @@ export async function reconcileFileClaims(
     }
 
     for (const [fileId, filePageRows] of rowsByFile) {
-      const allClaims = await loadFileClaims(ctx, fileId);
+      let allClaims: Array<Doc<"fileClaims">>;
+      try {
+        allClaims = await loadFileClaims(ctx, fileId);
+      } catch (error) {
+        // A poison file with an unscanable >500-claim backlog must not abort
+        // the whole reconciliation page or block later files; skip its group
+        // and leave its claims untouched for manual remediation.
+        if (isFileClaimsOverflowError(error)) continue;
+        throw error;
+      }
       const record = await ctx.db.get("fileRecords", fileId);
       const scopedClaims =
         scopeOrg !== undefined
@@ -1405,19 +1511,17 @@ export async function reconcileFileClaims(
   delete cursorState.recordsPendingDone;
 
   for (const recordStatus of ["claimed", "pending"] as const) {
-    const cursorKey =
-      recordStatus === "claimed"
-        ? "recordsClaimedCursor"
-        : "recordsPendingCursor";
-    const doneKey =
-      recordStatus === "claimed" ? "recordsClaimedDone" : "recordsPendingDone";
     const statusDone =
       recordStatus === "claimed" ? recordsClaimedDone : recordsPendingDone;
     if (statusDone) {
-      delete cursorState[cursorKey];
+      if (recordStatus === "claimed") delete cursorState.recordsClaimedCursor;
+      else delete cursorState.recordsPendingCursor;
       continue;
     }
-    const rawRecordsCursor = cursorState[cursorKey];
+    const rawRecordsCursor =
+      recordStatus === "claimed"
+        ? cursorState.recordsClaimedCursor
+        : cursorState.recordsPendingCursor;
     const recordsPageCursor =
       rawRecordsCursor !== undefined
         ? decodeTimeIdCursor(rawRecordsCursor, "file claims records")
@@ -1478,18 +1582,35 @@ export async function reconcileFileClaims(
     const pageRows = recordsTruncated ? rawRecords.slice(0, limit) : rawRecords;
     const lastRecord = pageRows[pageRows.length - 1];
     if (recordsTruncated && lastRecord !== undefined) {
-      if (recordStatus === "claimed") recordsClaimedDone = false;
-      else recordsPendingDone = false;
-      delete cursorState[doneKey];
-      cursorState[cursorKey] = encodeTimeIdCursor(lastRecord);
+      const encoded = encodeTimeIdCursor(lastRecord);
+      if (recordStatus === "claimed") {
+        recordsClaimedDone = false;
+        delete cursorState.recordsClaimedDone;
+        cursorState.recordsClaimedCursor = encoded;
+      } else {
+        recordsPendingDone = false;
+        delete cursorState.recordsPendingDone;
+        cursorState.recordsPendingCursor = encoded;
+      }
     } else {
-      if (recordStatus === "claimed") recordsClaimedDone = true;
-      else recordsPendingDone = true;
-      cursorState[doneKey] = true;
-      delete cursorState[cursorKey];
+      if (recordStatus === "claimed") {
+        recordsClaimedDone = true;
+        cursorState.recordsClaimedDone = true;
+        delete cursorState.recordsClaimedCursor;
+      } else {
+        recordsPendingDone = true;
+        cursorState.recordsPendingDone = true;
+        delete cursorState.recordsPendingCursor;
+      }
     }
     for (const record of pageRows) {
-      const existingClaims = await loadFileClaims(ctx, record._id);
+      let existingClaims: Array<Doc<"fileClaims">>;
+      try {
+        existingClaims = await loadFileClaims(ctx, record._id);
+      } catch (error) {
+        if (isFileClaimsOverflowError(error)) continue;
+        throw error;
+      }
       if (existingClaims.length > 0) continue;
       const ownerType = record.claimedByType;
       const ownerId = record.claimedById;
@@ -1511,7 +1632,7 @@ export async function reconcileFileClaims(
           });
           const inserted = await ctx.db.get("fileClaims", insertedId);
           if (!inserted) {
-            throw new Error("Failed to adopt legacy file claim");
+            throw new ConvexError("Failed to adopt legacy file claim");
           }
           const alive = acc.isEntityAlive
             ? await acc.isEntityAlive(inserted)
@@ -1533,17 +1654,15 @@ export async function reconcileFileClaims(
           acc.actionRemovedDeadEntities += 1;
           recordOrgChange(acc, record.organizationId, "removedDeadEntities");
         } else {
-          const candidate = {
-            _id: record._id as unknown as Id<"fileClaims">,
-            _creationTime: record._creationTime,
+          const candidate: FileClaimLivenessTarget = {
+            _id: record._id,
             fileId: record._id,
             ...(record.organizationId !== undefined
               ? { organizationId: record.organizationId }
               : {}),
             claimedByType: ownerType,
             claimedById: ownerId,
-            createdAt: Date.now(),
-          } as Doc<"fileClaims">;
+          };
           const alive = acc.isEntityAlive
             ? await acc.isEntityAlive(candidate)
             : true;
@@ -1625,14 +1744,4 @@ export async function reconcileFileClaims(
       .map(([, bucket]) => ({ ...bucket }));
   }
   return result;
-}
-
-/**
- * Alias for `reconcileFileClaims` emphasizing orphaned/dead-entity cleanup.
- */
-export async function reconcileOrphanedClaims(
-  ctx: Pick<MutationCtx, "db">,
-  args: ReconcileFileClaimsArgs = {},
-): Promise<ReconcileFileClaimsResult> {
-  return await reconcileFileClaims(ctx, args);
 }

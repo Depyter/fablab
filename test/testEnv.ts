@@ -5,21 +5,10 @@
 // environment stays fail-closed: no moderation bypass, no inherited developer
 // provider key, and no hidden global override.
 
-export type TestEnvKey =
-  | "ALLOW_UNMODERATED_TEXT"
-  | "ALLOW_UNMODERATED_FILES"
-  | "OPENAI_API_KEY"
-  | "RESEND_TEST_MODE"
-  | "RESEND_API_KEY"
-  | "RESEND_WEBHOOK_SECRET"
-  | "DISABLE_SCHEDULED_EMAILS"
-  | "VITE_ENV";
-
-export type TestEnvOverrides = Partial<Record<TestEnvKey, string | undefined>>;
-
-type TestEnvironment = Record<string, string | undefined>;
-
-const TEST_ENV_KEYS = [
+// Every environment-managed key (fixture surface plus auth/deployment config
+// read by convex/lib/config.ts). Shell/CI values are stripped before tests,
+// and every key can be safely overridden via `withEnv`.
+export const SANITIZED_TEST_ENV_KEYS = [
   "ALLOW_UNMODERATED_TEXT",
   "ALLOW_UNMODERATED_FILES",
   "OPENAI_API_KEY",
@@ -28,12 +17,6 @@ const TEST_ENV_KEYS = [
   "RESEND_WEBHOOK_SECRET",
   "DISABLE_SCHEDULED_EMAILS",
   "VITE_ENV",
-] as const satisfies readonly TestEnvKey[];
-
-// Every environment-managed key (fixture surface plus auth/deployment config
-// read by convex/lib/config.ts). Shell/CI values are stripped before tests.
-const SANITIZED_TEST_ENV_KEYS = [
-  ...TEST_ENV_KEYS,
   "PLATFORM_ADMIN_EMAILS",
   "ENABLE_DUMMY_SEEDER",
   "CONVEX_DEPLOYMENT",
@@ -43,7 +26,12 @@ const SANITIZED_TEST_ENV_KEYS = [
   "GOOGLE_CLIENT_SECRET",
 ] as const;
 
-type SanitizedTestEnvKey = (typeof SANITIZED_TEST_ENV_KEYS)[number];
+export type TestEnvKey = (typeof SANITIZED_TEST_ENV_KEYS)[number];
+type SanitizedTestEnvKey = TestEnvKey;
+
+export type TestEnvOverrides = Partial<Record<TestEnvKey, string | undefined>>;
+
+type TestEnvironment = Record<string, string | undefined>;
 
 // Values inherited from the developer shell / CI environment are captured
 // once, before any test code runs, so fail-closed sanitization can tell them
@@ -151,11 +139,34 @@ export function isUnmoderatedTextForTestsEnabled(): boolean {
   return unmoderatedTextFixtureActive;
 }
 
-/** Explicit opt-in for email component test mode (never sends real mail). */
-export function enableResendTestModeForTests(): void {
+/**
+ * Strip inherited shell/CI provider secrets and deployment flags, then install
+ * deterministic test defaults (Resend test mode, deterministic Better Auth
+ * secret, disabled scheduled email crons). Idempotent across setupTestEnv and
+ * helper imports.
+ */
+export function installDeterministicTestEnvDefaults(): void {
+  sanitizeInheritedTestEnvironment();
   process.env.RESEND_TEST_MODE = "true";
   process.env.RESEND_API_KEY = "test-api-key";
+  if (!process.env.BETTER_AUTH_SECRET) {
+    process.env.BETTER_AUTH_SECRET = "test-secret-0123456789abcdefghijklmnop";
+  }
   process.env.DISABLE_SCHEDULED_EMAILS = "true";
+}
+
+/**
+ * Scope the non-production unmoderated-text bypass to a single test body and
+ * restore the prior environment on exit. Prefer this over file-wide opt-in for
+ * new tests so fail-closed moderation remains the default.
+ */
+export async function withUnmoderatedText<T>(
+  fn: () => T | Promise<T>,
+): Promise<T> {
+  return await withEnv(
+    { ALLOW_UNMODERATED_TEXT: "true", OPENAI_API_KEY: undefined },
+    fn,
+  );
 }
 
 /**

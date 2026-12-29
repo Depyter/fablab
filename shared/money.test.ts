@@ -3,6 +3,7 @@ import {
   assertCents,
   assertSafeMoney,
   currencyExponent,
+  durationMinutes,
   durationUnitsFromMinutes,
   isCents,
   mulDivRoundHalfUp,
@@ -10,6 +11,7 @@ import {
   safeAddMoney,
   safeMulMoney,
   timeRateCostCents,
+  timeRateCostCentsForMs,
   unitToMinutes,
 } from "./money";
 
@@ -70,6 +72,8 @@ describe("timeRateCostCents", () => {
   });
 
   it("handles minute and day units exactly", () => {
+    expect(durationMinutes(0, 30_000)).toBe(0.5);
+    expect(durationMinutes(1_000, 61_000)).toBe(1);
     expect(timeRateCostCents(150, 11, "minute")).toBe(1650);
     expect(timeRateCostCents(100_000, 1440, "day")).toBe(100_000);
     expect(timeRateCostCents(100_000, 60, "day")).toBe(4167);
@@ -77,6 +81,47 @@ describe("timeRateCostCents", () => {
     expect(timeRateCostCents(100, 0.01, "minute")).toBe(1);
     expect(timeRateCostCents(100, 1.1, "minute")).toBe(110);
     expect(timeRateCostCents(100, 0, "day")).toBe(0);
+    // Regression: IEEE-754 float64 round-trip for exact integer-ms durations
+    // such as 31_000ms and 2.05min (123_000ms) must not fail whole-ms checks.
+    expect(timeRateCostCents(6000, 31_000 / 60_000, "hour")).toBe(52);
+    expect(timeRateCostCents(6000, 2.05, "hour")).toBe(205);
+    expect(timeRateCostCentsForMs(6000, 31_000, "hour")).toBe(52);
+    expect(timeRateCostCentsForMs(6000, 123_000, "hour")).toBe(205);
+  });
+
+  it("does not round up one millisecond below each exact half-cent tie", () => {
+    expect(timeRateCostCents(1, (30 * 60_000 - 1) / 60_000, "hour")).toBe(0);
+    expect(timeRateCostCents(3, (10 * 60_000 - 1) / 60_000, "hour")).toBe(0);
+    expect(timeRateCostCents(1, (720 * 60_000 - 1) / 60_000, "day")).toBe(0);
+    expect(timeRateCostCents(3, (240 * 60_000 - 1) / 60_000, "day")).toBe(0);
+    expect(timeRateCostCents(1, 30, "hour")).toBe(1);
+    expect(timeRateCostCents(3, 10, "hour")).toBe(1);
+    expect(timeRateCostCents(1, 720, "day")).toBe(1);
+    expect(timeRateCostCents(3, 240, "day")).toBe(1);
+  });
+
+  it("recovers whole-millisecond durations at large magnitudes through the float round-trip", () => {
+    // Regression: ms=4349036275025675 round-tripped through durationMinutes
+    // became 4349036275025675.5 and Math.round chose the wrong neighbor.
+    const largeMs = 4_349_036_275_025_675;
+    for (const rate of [1, 3, 150, 100_000]) {
+      for (const unit of ["minute", "hour", "day"] as const) {
+        expect(timeRateCostCents(rate, largeMs / 60_000, unit)).toBe(
+          timeRateCostCentsForMs(rate, largeMs, unit),
+        );
+      }
+    }
+    const maxSafeMs = Number.MAX_SAFE_INTEGER;
+    for (const ms of [0, 1, 1000, 31_000, 123_000, maxSafeMs - 1, maxSafeMs]) {
+      for (const unit of ["minute", "hour", "day"] as const) {
+        expect(timeRateCostCents(6000, ms / 60_000, unit)).toBe(
+          timeRateCostCentsForMs(6000, ms, unit),
+        );
+      }
+    }
+    expect(timeRateCostCents(6000, maxSafeMs / 60_000, "hour")).toBe(
+      timeRateCostCentsForMs(6000, maxSafeMs, "hour"),
+    );
   });
 
   it("rejects fractional minutes that do not resolve to whole milliseconds", () => {
@@ -86,6 +131,15 @@ describe("timeRateCostCents", () => {
     expect(() => timeRateCostCents(100, 0.000001, "hour")).toThrow(
       /whole milliseconds/,
     );
+    expect(() => timeRateCostCents(100, 0.5 / 60_000, "hour")).toThrow(
+      /whole milliseconds/,
+    );
+    expect(() => timeRateCostCents(100, 1000.25 / 60_000, "hour")).toThrow(
+      /whole milliseconds/,
+    );
+    expect(() =>
+      timeRateCostCents(1, (Number.MAX_SAFE_INTEGER + 1) / 60_000, "hour"),
+    ).toThrow(/safe integer/);
   });
 
   it("rejects bad rates, durations, unknown units, and overflow", () => {

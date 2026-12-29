@@ -11,12 +11,14 @@ import { AdminRouteSkeleton } from "@/components/admin/shared/route-skeleton";
 export const Route = createFileRoute("/admin/bookings")({
   loader: async ({ context }) => {
     await Promise.allSettled([
-      context.queryClient.ensureQueryData(
-        convexQuery(api.bookings.bookings.listBookings, {}),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.identity.memberships.listMembers, {}),
-      ),
+      context.queryClient.query({
+        ...convexQuery(api.bookings.bookings.listBookings, {}),
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.identity.memberships.listMembers, {}),
+        staleTime: "static",
+      }),
     ]);
   },
   head: () => ({

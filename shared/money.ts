@@ -123,17 +123,42 @@ export function durationUnitsFromMinutes(
 }
 
 /**
+ * Exact time cost in minor units for a rate per `unitName` and an exact
+ * integer millisecond duration. Rounding is round-half-up via
+ * mulDivRoundHalfUp.
+ */
+export function timeRateCostCentsForMs(
+  rateCents: number,
+  durationMs: number,
+  unitName: string,
+): number {
+  const rate = assertSafeMoney(rateCents, "rateCents");
+  if (
+    typeof durationMs !== "number" ||
+    !Number.isSafeInteger(durationMs) ||
+    durationMs < 0
+  ) {
+    throw new Error(
+      `durationMs must be a non-negative safe integer, got ${durationMs}`,
+    );
+  }
+  const minutesPerUnit = unitToMinutes(unitName);
+  return mulDivRoundHalfUp(rate, durationMs, minutesPerUnit * 60_000);
+}
+
+/**
  * Exact time cost in minor units for a rate per `unitName`.
  * Requires durationMinutes to resolve to whole milliseconds (e.g. 0.5 min,
- * 1.1 min, integer minutes); finer fractions are rejected rather than rounded
- * in floating point. Rounding is round-half-up via mulDivRoundHalfUp.
+ * 2.05 min, `(endsAt - startsAt) / 60_000`); finer fractions are rejected
+ * rather than rounded in floating point. Rounding is round-half-up via
+ * mulDivRoundHalfUp.
  */
 export function timeRateCostCents(
   rateCents: number,
   durationMinutes: number,
   unitName: string,
 ): number {
-  const rate = assertSafeMoney(rateCents, "rateCents");
+  assertSafeMoney(rateCents, "rateCents");
   if (
     typeof durationMinutes !== "number" ||
     !Number.isFinite(durationMinutes) ||
@@ -143,15 +168,51 @@ export function timeRateCostCents(
       `durationMinutes must be a finite number >= 0, got ${durationMinutes}`,
     );
   }
-  const minutesPerUnit = unitToMinutes(unitName);
-  const durationMs = durationMinutes * 60_000;
-  if (!Number.isFinite(durationMs) || durationMs > Number.MAX_SAFE_INTEGER) {
+  const rawDurationMs = durationMinutes * 60_000;
+  if (
+    !Number.isFinite(rawDurationMs) ||
+    rawDurationMs > Number.MAX_SAFE_INTEGER
+  ) {
     throw new Error("duration cost exceeds safe integer range");
   }
-  if (!Number.isInteger(durationMs)) {
-    throw new Error("durationMinutes must resolve to whole milliseconds");
+  let exactMs: number;
+  if (
+    Number.isInteger(rawDurationMs) &&
+    rawDurationMs / 60_000 === durationMinutes
+  ) {
+    exactMs = rawDurationMs;
+  } else {
+    // `durationMinutes` is often derived as `ms / 60_000`; at large
+    // magnitudes the float64 round-trip can land on a half-integer (e.g.
+    // 4349036275025675.5 for 4349036275025675 ms), so Math.round can pick
+    // the wrong integer neighbor. Recover the candidate whole-millisecond
+    // value whose division reproduces the input duration exactly.
+    const floorMs = Math.floor(rawDurationMs);
+    let recovered: number | null = null;
+    for (let delta = -2; delta <= 3; delta += 1) {
+      const candidate = floorMs + delta;
+      if (
+        Number.isSafeInteger(candidate) &&
+        candidate >= 0 &&
+        candidate / 60_000 === durationMinutes &&
+        (recovered === null ||
+          Math.abs(candidate - rawDurationMs) <
+            Math.abs(recovered - rawDurationMs))
+      ) {
+        recovered = candidate;
+      }
+    }
+    if (recovered === null) {
+      if (Number.isInteger(rawDurationMs)) {
+        exactMs = rawDurationMs;
+      } else {
+        throw new Error("durationMinutes must resolve to whole milliseconds");
+      }
+    } else {
+      exactMs = recovered;
+    }
   }
-  return mulDivRoundHalfUp(rate, durationMs, minutesPerUnit * 60_000);
+  return timeRateCostCentsForMs(rateCents, exactMs, unitName);
 }
 
 /** "Default"/empty variant means the base price. Unknown variants fall back to base (legacy FabLab behavior; generic by convention). */

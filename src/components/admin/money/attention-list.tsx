@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ArrowRight } from "lucide-react";
 import { BookingTypeBadge } from "@/components/admin/shared/badges";
+import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
 import { formatPHP } from "@/components/admin/shared/format";
 import { ErrorState } from "@/components/admin/shared/states";
 import { Badge } from "@/components/ui/badge";
@@ -14,7 +15,6 @@ import {
   CardHeader,
 } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { errorMessage } from "./errors";
 
 const DISPLAY_LIMIT = 10;
 
@@ -67,7 +67,7 @@ export function AttentionList() {
     ...(pendingQuery.data ?? []),
     ...(completedQuery.data ?? []),
   ]) {
-    byId.set(row._id, row as BookingRow);
+    byId.set(row._id, row);
   }
   const withDue = [...byId.values()]
     .map((booking) => ({
@@ -128,7 +128,7 @@ export function AttentionList() {
                 className="group -mx-2 flex min-h-11 items-center gap-3 rounded-xl px-2 py-2.5 transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
               >
                 <span className="min-w-0 flex-1">
-                  <span className="block font-medium break-words group-hover:underline">
+                  <span className="block font-medium wrap-break-word group-hover:underline">
                     {booking.title}
                   </span>
                   <span className="mt-1.5 flex flex-wrap items-center gap-1.5">

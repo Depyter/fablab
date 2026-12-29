@@ -3,10 +3,10 @@ import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
 import * as React from "react";
+import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { BOOKING_TYPE_COLORS, workshopAccent } from "@/lib/type-colors";
-import { errorMessage } from "./format";
 import {
   type EventTypeRow,
   type PriceBookLike,
@@ -94,16 +94,14 @@ export function ServicesSection() {
   const visibleServices = React.useMemo(() => {
     const books = new Map<string, PriceBookLike>();
     for (const book of priceBooksQuery.data ?? []) books.set(book._id, book);
-    return ((servicesQuery.data ?? []) as unknown as EventTypeRow[]).filter(
-      (service) => {
-        const book = service.priceBookId
-          ? books.get(service.priceBookId)
-          : undefined;
-        const base =
-          book?.items.find((item) => !item.variantName) ?? book?.items[0];
-        return !book || !base || base.kind === "time";
-      },
-    );
+    return (servicesQuery.data ?? []).filter((service) => {
+      const book = service.priceBookId
+        ? books.get(service.priceBookId)
+        : undefined;
+      const base =
+        book?.items.find((item) => !item.variantName) ?? book?.items[0];
+      return !book || !base || base.kind === "time";
+    });
   }, [servicesQuery.data, priceBooksQuery.data]);
 
   const bookById = React.useMemo(() => {
@@ -147,7 +145,7 @@ export function ServicesSection() {
           message={errorMessage(servicesQuery.error)}
           onRetry={() => void servicesQuery.refetch()}
         />
-      ) : (servicesQuery.data?.length ?? 0) === 0 ? (
+      ) : servicesQuery.data.length === 0 ? (
         <EmptyState
           title="No services yet"
           description="Create the first service to start offering bookings and workshops."

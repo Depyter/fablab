@@ -28,6 +28,7 @@ import {
   summarizeFeedbackForOrg,
 } from "../../events/service";
 import { getProfileDisplayName } from "../../identity/service";
+import { assertEpochMs, compareByCreationAsc } from "../../lib/invariants";
 import { getNotificationStatusCountsForOrg } from "../../notify/service";
 
 type ReadCtx = Pick<QueryCtx, "db">;
@@ -36,8 +37,12 @@ type ReadCtx = Pick<QueryCtx, "db">;
 export const MAX_ANALYTICS_ROWS = 2000;
 /** Maximum rows a CSV export will serialize; exceeding it throws. */
 export const MAX_EXPORT_ROWS = 5000;
-
-const MAX_DATE_MS = 8_640_000_000_000_000;
+/**
+ * Maximum unique participant profile lookups in a single booking CSV export.
+ * Keeps `db.get` calls safely below Convex's 4,096 per-query index/get limit.
+ */
+export const MAX_EXPORT_UNIQUE_PROFILES = 3500;
+const PROFILE_LOOKUP_BATCH_SIZE = 100;
 
 const UNKNOWN_PARTICIPANT_NAME = "Unknown";
 
@@ -140,26 +145,6 @@ export interface OrgAnalyticsSummary {
   notificationsByStatus: Record<Doc<"notifications">["status"], number>;
   openPaymentIntents: number;
   truncated: boolean;
-}
-
-function assertEpochMs(value: number, field: string): void {
-  if (!Number.isSafeInteger(value) || Math.abs(value) > MAX_DATE_MS) {
-    throw new ConvexError(
-      `${field} must be a safe-integer epoch-ms timestamp within Date range`,
-    );
-  }
-}
-
-function compareByCreation(
-  a: { _creationTime: number; _id: string },
-  b: { _creationTime: number; _id: string },
-): number {
-  if (a._creationTime !== b._creationTime) {
-    return a._creationTime - b._creationTime;
-  }
-  if (a._id < b._id) return -1;
-  if (a._id > b._id) return 1;
-  return 0;
 }
 
 /**
@@ -399,21 +384,52 @@ export async function exportBookingsCsvForOrg(
       `Booking export exceeds the maximum of ${MAX_EXPORT_ROWS} rows`,
     );
   }
-  const sorted = [...bookingScan.rows].sort(compareByCreation);
-  const participantNames = new Map<Id<"userProfile">, string>();
-  const csvRows: BookingCsvRow[] = [];
+  const sorted = [...bookingScan.rows].sort(compareByCreationAsc);
+  const uniqueProfileIds: Array<Id<"userProfile">> = [];
+  const seenProfileIds = new Set<Id<"userProfile">>();
   for (const booking of sorted) {
-    let participantName = participantNames.get(booking.participantProfileId);
-    if (participantName === undefined) {
-      participantName = await getProfileDisplayName(
-        ctx,
-        booking.participantProfileId,
-        UNKNOWN_PARTICIPANT_NAME,
-      );
-      participantNames.set(booking.participantProfileId, participantName);
+    if (!seenProfileIds.has(booking.participantProfileId)) {
+      seenProfileIds.add(booking.participantProfileId);
+      uniqueProfileIds.push(booking.participantProfileId);
     }
-    csvRows.push(buildBookingCsvRow(booking, participantName));
   }
+  if (uniqueProfileIds.length > MAX_EXPORT_UNIQUE_PROFILES) {
+    throw new ConvexError(
+      `Booking export exceeds the maximum of ${MAX_EXPORT_UNIQUE_PROFILES} unique participants`,
+    );
+  }
+  const participantNames = new Map<Id<"userProfile">, string>();
+  for (
+    let offset = 0;
+    offset < uniqueProfileIds.length;
+    offset += PROFILE_LOOKUP_BATCH_SIZE
+  ) {
+    const batch = uniqueProfileIds.slice(
+      offset,
+      offset + PROFILE_LOOKUP_BATCH_SIZE,
+    );
+    const resolved = await Promise.all(
+      batch.map((profileId) =>
+        getProfileDisplayName(ctx, profileId, UNKNOWN_PARTICIPANT_NAME),
+      ),
+    );
+    for (let i = 0; i < batch.length; i += 1) {
+      const profileId = batch[i];
+      if (profileId !== undefined) {
+        participantNames.set(
+          profileId,
+          resolved[i] ?? UNKNOWN_PARTICIPANT_NAME,
+        );
+      }
+    }
+  }
+  const csvRows: BookingCsvRow[] = sorted.map((booking) =>
+    buildBookingCsvRow(
+      booking,
+      participantNames.get(booking.participantProfileId) ??
+        UNKNOWN_PARTICIPANT_NAME,
+    ),
+  );
   const csv = toCsv(csvRows, BOOKING_CSV_COLUMNS);
   return { filename: `bookings-${organizationId}.csv`, csv };
 }
@@ -441,7 +457,7 @@ export async function exportPaymentsCsvForOrg(
       `Payment export exceeds the maximum of ${MAX_EXPORT_ROWS} rows`,
     );
   }
-  const sorted = [...rows].sort(compareByCreation);
+  const sorted = [...rows].sort(compareByCreationAsc);
   const csvRows: PaymentCsvRow[] = sorted.map(buildPaymentCsvRow);
   const csv = toCsv(csvRows, PAYMENT_CSV_COLUMNS);
   return { filename: `payments-${organizationId}.csv`, csv };

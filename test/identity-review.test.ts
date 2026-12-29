@@ -186,7 +186,10 @@ describe("identity + auth review regressions (P1/P2)", () => {
     expect(source).not.toMatch(/\badmin\(\)/);
     expect(source).not.toContain("databaseHooks");
 
-    const options = createAuthOptions({} as never) as {
+    const options = (await withEnv(
+      { CURRENT_SITE_URL: "https://auth-review.example.test" },
+      () => createAuthOptions({} as never),
+    )) as {
       plugins?: Array<{ id?: string }>;
       databaseHooks?: unknown;
     };

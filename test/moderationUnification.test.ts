@@ -80,7 +80,7 @@ describe("moderation unification: schema, registry, and single visibility gate",
     expect(fileFields.validator.fields).toHaveProperty("moderationTaskId");
   });
 
-  test("registry exposes all six target adapters with pooled clean-only visibility", () => {
+  test("registry exposes all six target adapters with pooled clean-only visibility", async () => {
     expect([...MODERATION_TARGET_TYPES]).toEqual([
       "eventType",
       "catalogResource",
@@ -93,7 +93,7 @@ describe("moderation unification: schema, registry, and single visibility gate",
       [...MODERATION_TARGET_TYPES].sort(),
     );
 
-    withEnv({ ALLOW_UNMODERATED_FILES: undefined }, () => {
+    await withEnv({ ALLOW_UNMODERATED_FILES: undefined }, () => {
       for (const targetType of MODERATION_TARGET_TYPES) {
         const adapter = getModerationTargetAdapter(targetType);
         expect(adapter.moderationTargetType).toBe(targetType);
@@ -128,7 +128,7 @@ describe("moderation unification: schema, registry, and single visibility gate",
     expect(isFileModerationVisible("skipped")).toBe(false);
     expect(isModerationVisible("skipped")).toBe(false);
     expect(isModerationVisible(undefined)).toBe(false);
-    withEnv({ ALLOW_UNMODERATED_FILES: "true" }, () => {
+    await withEnv({ ALLOW_UNMODERATED_FILES: "true" }, () => {
       expect(moderationBypassEnabled()).toBe(true);
       expect(isModerationTargetVisible("fileRecord", "skipped")).toBe(true);
       expect(
@@ -141,7 +141,7 @@ describe("moderation unification: schema, registry, and single visibility gate",
     });
   });
 
-  test("file eligibility uses the shared gate with skipped bypass and flagged status", () => {
+  test("file eligibility uses the shared gate with skipped bypass and flagged status", async () => {
     const recordStatuses: Array<Doc<"fileRecords">["status"]> = [
       "pending",
       "claimed",
@@ -152,7 +152,7 @@ describe("moderation unification: schema, registry, and single visibility gate",
     > = ["pending", "clean", "flagged", "failed", "skipped", undefined];
 
     for (const bypass of [undefined, "true"]) {
-      withEnv({ ALLOW_UNMODERATED_FILES: bypass }, () => {
+      await withEnv({ ALLOW_UNMODERATED_FILES: bypass }, () => {
         for (const status of recordStatuses) {
           for (const moderationStatus of moderationStatuses) {
             const record = {
@@ -589,7 +589,7 @@ describe("moderation unification: fileRecord fail-closed adapter and shared pipe
       expect(
         isFileEligible({ status: "claimed", moderationStatus: "skipped" }),
       ).toBe(false);
-      withEnv({ ALLOW_UNMODERATED_FILES: "true" }, () => {
+      await withEnv({ ALLOW_UNMODERATED_FILES: "true" }, () => {
         expect(
           isFileEligible({ status: "claimed", moderationStatus: "skipped" }),
         ).toBe(true);

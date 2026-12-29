@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Release gate: preview deploy runs only after the reusable Verify Kernel
+  # Release gate: preview deploy runs only after the reusable Verify
   # workflow passes on this PR. The called workflow declares no
   # inputs/secrets and its token is capped by this caller's permissions;
   # it needs only `contents: read` for checkout. This workflow's top-level
@@ -61,7 +61,7 @@ jobs:
       - name: Deploy Convex preview and build worker
         run: bunx convex deploy --cmd "bun run build:preview"
         env:
-          CLOUDFLARE_ENV: ${{ github.ref == 'refs/heads/main' && 'production' || 'preview' }}
+          CLOUDFLARE_ENV: preview
           CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_PREVIEW_DEPLOY_KEY }}
           VITE_ENV: preview
 

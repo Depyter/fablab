@@ -16,7 +16,6 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../lib/authz";
-import { actorKindFor, type BookingActorKind } from "./lifecycle";
 import {
   createBookingFromService as createBookingFromServiceService,
   createBooking as createBookingService,
@@ -30,6 +29,7 @@ import {
   updateBookingDetails as updateBookingDetailsService,
   updateBookingStatus as updateBookingStatusService,
 } from "./service/bookingsManage";
+import { actorKindFor, type BookingActorKind } from "./service/lifecycle";
 
 // Compatibility re-export for existing cross-domain callers; the canonical
 // implementation lives in service/bookingsManage.ts.
@@ -232,7 +232,7 @@ export const updateBookingDetails = authzMutation({
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
-    return await updateBookingDetailsService(ctx, {
+    await updateBookingDetailsService(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
       actorIsStaffTier: actorIsStaffTier(ctx.actor),

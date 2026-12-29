@@ -512,7 +512,7 @@ describe("booking creation cardinality, line timestamps, participant list scan",
     expect(line2MaterialsAfterTotalReject).toEqual([]);
   }, 60_000);
 
-  test("bookings at the child-row cap remain readable; legacy over-cap lines fail closed", async () => {
+  test("bookings at and above the child-row cap remain readable with honest truncation", async () => {
     const ctx = await setupUsers();
     const shop = await setupFabShop(ctx, "At Cap Read Lab");
     const start = nextMonday9am();
@@ -569,12 +569,14 @@ describe("booking creation cardinality, line timestamps, participant list scan",
       bookingId: fixture.bookingId,
     });
     expect(detail.lines).toHaveLength(MAX_BOOKING_CHILD_ROWS);
+    expect(detail.truncated).toBe(false);
     const firstLine = detail.lines.find(
       (line) => line._id === fixture.firstLineId,
     );
     expect(firstLine?.materials).toHaveLength(MAX_BOOKING_CHILD_ROWS);
 
-    // A legacy 1001st line fails closed instead of silently truncating.
+    // A legacy 1001st line never crashes getBooking or getBookingDetails;
+    // both return bounded 1000 rows with honest truncated=true.
     await ctx.t.run((c) =>
       c.db.insert("bookingLines", {
         organizationId: shop.organizationId,
@@ -593,12 +595,27 @@ describe("booking creation cardinality, line timestamps, participant list scan",
         durationMinutes: 60,
       }),
     );
-    await expect(
-      ctx.tHarley.query(api.bookings.bookings.getBooking, {
+    const overCapBooking = await ctx.tHarley.query(
+      api.bookings.bookings.getBooking,
+      {
         organizationId: shop.organizationId,
         bookingId: fixture.bookingId,
-      }),
-    ).rejects.toThrow(/exceeds the maximum of 1000 rows/);
+      },
+    );
+    expect(overCapBooking.lines).toHaveLength(MAX_BOOKING_CHILD_ROWS);
+    expect(overCapBooking.truncated).toBe(true);
+
+    const overCapDetails = await ctx.tHarley.query(
+      api.bookings.queries.getBookingDetails,
+      {
+        organizationId: shop.organizationId,
+        bookingId: fixture.bookingId,
+      },
+    );
+    expect(overCapDetails.lines).toHaveLength(MAX_BOOKING_CHILD_ROWS);
+    expect(overCapDetails.truncated).toBe(true);
+    expect(overCapDetails.truncation.lines).toBe(true);
+    expect(overCapDetails.truncation.materials).toBe(false);
   }, 60_000);
 
   test("non-staff listBookings status filter finds older paid booking behind 201 newer pending rows", async () => {

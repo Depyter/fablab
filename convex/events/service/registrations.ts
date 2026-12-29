@@ -27,21 +27,39 @@ import {
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
+import {
+  compareByCreationAsc,
+  compareByCreationDesc,
+  resolveScanLimit,
+  resolveSortOrder,
+} from "../../lib/invariants";
 import { isModerationVisible } from "../../lib/moderationState";
+import {
+  decodeCursorTimeFields,
+  decodeJsonCursorObject,
+  encodeCursorTimeFields,
+} from "../../lib/pagination";
 
 type ReadCtx = Pick<QueryCtx, "db">;
 type WriteCtx = Pick<MutationCtx, "db">;
 type DbCtx = ReadCtx | WriteCtx;
 
 const MAX_LINKED_BOOKINGS_SCAN = 200;
-const MAX_PROMOTION_SCAN = 500;
+const PROMOTION_BATCH_SIZE = 200;
 /**
  * Absolute safety bound for waitlist promotion across batches. Promotion
- * continues in `MAX_PROMOTION_SCAN` batches past the first batch so a long
- * run of ineligible waitlisted rows cannot silently strand eligible rows
- * behind them, but a single transaction never scans unboundedly.
+ * continues in `PROMOTION_BATCH_SIZE` batches so a long run of ineligible
+ * waitlisted rows cannot silently strand eligible rows behind them without
+ * issuing per-row index queries, and a single transaction never scans
+ * unboundedly.
  */
 const MAX_PROMOTION_ABSOLUTE_SCAN = 5000;
+/**
+ * Maximum unique participant profile lookups in a single occurrence CSV
+ * export. Keeps `db.get` calls safely below Convex's 4,096 per-query limit.
+ */
+export const MAX_EXPORT_UNIQUE_PROFILES = 3500;
+const PROFILE_LOOKUP_BATCH_SIZE = 100;
 /** Hard cap for registrations keyed by one occurrence+participant pair. */
 export const MAX_OCCURRENCE_PARTICIPANT_REGS = 100;
 /**
@@ -56,30 +74,6 @@ export const MAX_LIST_SCAN = 1000;
 
 /** Hard cap for bounded registration document scans and counts. */
 export const MAX_REGISTRATION_SCAN = 2000;
-
-function resolveRegistrationScanLimit(limit: number | undefined): number {
-  const resolved = limit ?? MAX_REGISTRATION_SCAN;
-  if (
-    !Number.isSafeInteger(resolved) ||
-    resolved < 1 ||
-    resolved > MAX_REGISTRATION_SCAN
-  ) {
-    throw new ConvexError(
-      `limit must be an integer in [1, ${MAX_REGISTRATION_SCAN}]`,
-    );
-  }
-  return resolved;
-}
-
-function resolveRegistrationOrder(
-  order: "asc" | "desc" | undefined,
-): "asc" | "desc" {
-  const resolved = order ?? "asc";
-  if (resolved !== "asc" && resolved !== "desc") {
-    throw new ConvexError("order must be asc or desc");
-  }
-  return resolved;
-}
 
 /** Registration statuses that hold a seat and count toward capacity. */
 export const SEAT_HOLDING = [
@@ -150,31 +144,6 @@ export async function countSeatHolding(
   return (await countSeatHoldingWithStats(ctx, occurrenceId)).total;
 }
 
-/**
- * Count attended registrations for an occurrence using the
- * `by_occurrence_status` index. Bounded to `MAX_REGISTRATION_SCAN` rows and
- * fails closed with a `ConvexError` on overflow rather than returning a
- * truncated attendance count. Cross-domain callers should use this instead of
- * querying `registrations` directly.
- */
-export async function countAttended(
-  ctx: DbCtx,
-  occurrenceId: Id<"occurrences">,
-): Promise<number> {
-  const rows = await ctx.db
-    .query("registrations")
-    .withIndex("by_occurrence_status", (q) =>
-      q.eq("occurrenceId", occurrenceId).eq("status", "attended"),
-    )
-    .take(MAX_REGISTRATION_SCAN + 1);
-  if (rows.length > MAX_REGISTRATION_SCAN) {
-    throw new ConvexError(
-      `Too many registrations to count attendance (max ${MAX_REGISTRATION_SCAN})`,
-    );
-  }
-  return rows.length;
-}
-
 /** Arguments for `listRegistrationDocsByOrgStatus`. */
 export interface ListRegistrationDocsByOrgStatusArgs {
   organizationId: Id<"organizations">;
@@ -202,27 +171,22 @@ export async function listRegistrationDocsByOrgStatus(
   ctx: DbCtx,
   args: ListRegistrationDocsByOrgStatusArgs,
 ): Promise<{ rows: Array<Doc<"registrations">>; truncated: boolean }> {
-  const limit = resolveRegistrationScanLimit(args.limit);
-  const order = resolveRegistrationOrder(args.order);
+  const limit = resolveScanLimit(args.limit, MAX_REGISTRATION_SCAN);
+  const order = resolveSortOrder(args.order);
   const status = args.status;
-  let raw: Array<Doc<"registrations">>;
-  if (status !== undefined) {
-    raw = await ctx.db
-      .query("registrations")
-      .withIndex("by_org_status", (q) =>
-        q.eq("organizationId", args.organizationId).eq("status", status),
-      )
-      .order(order)
-      .take(limit + 1);
-  } else {
-    raw = await ctx.db
-      .query("registrations")
-      .withIndex("by_org_status", (q) =>
-        q.eq("organizationId", args.organizationId),
-      )
-      .order(order)
-      .take(limit + 1);
-  }
+  const indexed =
+    status !== undefined
+      ? ctx.db
+          .query("registrations")
+          .withIndex("by_org_status", (q) =>
+            q.eq("organizationId", args.organizationId).eq("status", status),
+          )
+      : ctx.db
+          .query("registrations")
+          .withIndex("by_org_status", (q) =>
+            q.eq("organizationId", args.organizationId),
+          );
+  const raw = await indexed.order(order).take(limit + 1);
   const truncated = raw.length > limit;
   return { rows: truncated ? raw.slice(0, limit) : raw, truncated };
 }
@@ -255,55 +219,112 @@ export async function listRegistrationDocsByOccurrence(
   ctx: DbCtx,
   args: ListRegistrationDocsByOccurrenceArgs,
 ): Promise<{ rows: Array<Doc<"registrations">>; truncated: boolean }> {
-  const limit = resolveRegistrationScanLimit(args.limit);
-  const order = resolveRegistrationOrder(args.order);
+  const limit = resolveScanLimit(args.limit, MAX_REGISTRATION_SCAN);
+  const order = resolveSortOrder(args.order);
   const status = args.status;
-  let raw: Array<Doc<"registrations">>;
-  if (status !== undefined) {
-    raw = await ctx.db
-      .query("registrations")
-      .withIndex("by_occurrence_status", (q) =>
-        q.eq("occurrenceId", args.occurrenceId).eq("status", status),
-      )
-      .order(order)
-      .take(limit + 1);
-  } else {
-    raw = await ctx.db
-      .query("registrations")
-      .withIndex("by_occurrence_status", (q) =>
-        q.eq("occurrenceId", args.occurrenceId),
-      )
-      .order(order)
-      .take(limit + 1);
-  }
+  const indexed =
+    status !== undefined
+      ? ctx.db
+          .query("registrations")
+          .withIndex("by_occurrence_status", (q) =>
+            q.eq("occurrenceId", args.occurrenceId).eq("status", status),
+          )
+      : ctx.db
+          .query("registrations")
+          .withIndex("by_occurrence_status", (q) =>
+            q.eq("occurrenceId", args.occurrenceId),
+          );
+  const raw = await indexed.order(order).take(limit + 1);
   const truncated = raw.length > limit;
   return { rows: truncated ? raw.slice(0, limit) : raw, truncated };
 }
 
-/**
- * Bounded list of attended registration ids for an occurrence through
- * `by_occurrence_status` (`status: "attended"`), preserving index order.
- * Returns `{ registrationIds, truncated }` with `limit` in
- * `[1, MAX_REGISTRATION_SCAN]`.
- */
-export async function listAttendedRegistrationIds(
-  ctx: DbCtx,
-  args: {
-    occurrenceId: Id<"occurrences">;
-    limit?: number;
-  },
-): Promise<{
-  registrationIds: Array<Id<"registrations">>;
+/** Arguments for `listRegistrationDocsPageByOccurrenceStatus`. */
+export interface ListRegistrationDocsPageByOccurrenceStatusArgs {
+  occurrenceId: Id<"occurrences">;
+  status: Doc<"registrations">["status"];
+  limit: number;
+  cursor?: string;
+}
+
+/** Bounded keyset page of one status bucket for an occurrence. */
+export interface ListRegistrationDocsPageByOccurrenceStatusResult {
+  rows: Array<Doc<"registrations">>;
   truncated: boolean;
-}> {
-  const scan = await listRegistrationDocsByOccurrence(ctx, {
-    occurrenceId: args.occurrenceId,
-    status: "attended",
-    limit: args.limit,
-  });
+  nextCursor?: string;
+}
+
+/**
+ * Bounded ascending keyset page over one `(occurrenceId, status)` bucket via
+ * `by_occurrence_status`. Used by reconciliation to page large seat-holding
+ * registration buckets across transaction budgets without an unbounded read.
+ */
+export async function listRegistrationDocsPageByOccurrenceStatus(
+  ctx: DbCtx,
+  args: ListRegistrationDocsPageByOccurrenceStatusArgs,
+): Promise<ListRegistrationDocsPageByOccurrenceStatusResult> {
+  const limit = resolveScanLimit(args.limit, MAX_REGISTRATION_SCAN);
+  let cursor: { creationTime: number; id: Id<"registrations"> } | null = null;
+  if (args.cursor !== undefined) {
+    const record = decodeJsonCursorObject(
+      args.cursor,
+      "registration page cursor",
+    );
+    const creationTime = decodeCursorTimeFields(
+      record,
+      "Invalid registration page cursor",
+    );
+    if (
+      typeof record.id !== "string" ||
+      record.id.length === 0 ||
+      ctx.db.normalizeId("registrations", record.id) === null
+    ) {
+      throw new ConvexError("Invalid registration page cursor");
+    }
+    cursor = {
+      creationTime,
+      id: record.id as Id<"registrations">,
+    };
+  }
+  const raw = await ctx.db
+    .query("registrations")
+    .withIndex("by_occurrence_status", (q) => {
+      const base = q
+        .eq("occurrenceId", args.occurrenceId)
+        .eq("status", args.status);
+      return cursor !== null
+        ? base.gte("_creationTime", cursor.creationTime)
+        : base;
+    })
+    .order("asc")
+    // Keyset tie-break skips rows at/before the cursor; the index range
+    // already seeks to cursor.creationTime.
+    // eslint-disable-next-line @convex-dev/no-filter-in-query
+    .filter((q) => {
+      if (cursor === null) return true;
+      return q.or(
+        q.gt(q.field("_creationTime"), cursor.creationTime),
+        q.and(
+          q.eq(q.field("_creationTime"), cursor.creationTime),
+          q.gt(q.field("_id"), cursor.id),
+        ),
+      );
+    })
+    .take(limit + 1);
+  const truncated = raw.length > limit;
+  const rows = truncated ? raw.slice(0, limit) : raw;
+  const last = rows[rows.length - 1];
   return {
-    registrationIds: scan.rows.map((row) => row._id),
-    truncated: scan.truncated,
+    rows,
+    truncated,
+    ...(truncated && last !== undefined
+      ? {
+          nextCursor: JSON.stringify({
+            ...encodeCursorTimeFields(last._creationTime),
+            id: last._id,
+          }),
+        }
+      : {}),
   };
 }
 
@@ -466,15 +487,14 @@ export async function recountAndPromote(
     occurrence.status === "scheduled" &&
     occurrence.startsAt > Date.now()
   ) {
+    const eligibilityCache = new Map<Id<"userProfile">, boolean>();
     let scanned = 0;
-    let exhausted = false;
-    // Promote in bounded batches: reaching one batch's scan cap while seats
-    // remain must continue to the next batch (each processed row leaves the
-    // waitlisted bucket, so FIFO `first()` advances) instead of silently
-    // returning with eligible rows stranded behind >500 ineligible rows.
+    // Promote in bounded `.take(batchSize)` FIFO batches: each processed row
+    // leaves the waitlisted bucket, so the next batch advances cleanly without
+    // per-row `.first()` queries that blow through Convex's query-count limit.
     // The absolute bound fails closed (rolling back this transaction) rather
     // than scanning unboundedly.
-    while (seatCount < occurrence.capacity && !exhausted) {
+    while (seatCount < occurrence.capacity) {
       if (scanned >= MAX_PROMOTION_ABSOLUTE_SCAN) {
         const more = await ctx.db
           .query("registrations")
@@ -490,32 +510,31 @@ export async function recountAndPromote(
         }
         break;
       }
-      let batchScanned = 0;
-      while (
-        seatCount < occurrence.capacity &&
-        batchScanned < MAX_PROMOTION_SCAN &&
-        scanned < MAX_PROMOTION_ABSOLUTE_SCAN
-      ) {
-        const next = await ctx.db
-          .query("registrations")
-          .withIndex("by_occurrence_status", (q) =>
-            q.eq("occurrenceId", occurrence._id).eq("status", "waitlisted"),
-          )
-          .order("asc")
-          .first();
-        if (!next) {
-          exhausted = true;
-          break;
-        }
+      const batchSize = Math.min(
+        PROMOTION_BATCH_SIZE,
+        MAX_PROMOTION_ABSOLUTE_SCAN - scanned,
+      );
+      const batch = await ctx.db
+        .query("registrations")
+        .withIndex("by_occurrence_status", (q) =>
+          q.eq("occurrenceId", occurrence._id).eq("status", "waitlisted"),
+        )
+        .order("asc")
+        .take(batchSize);
+      if (batch.length === 0) break;
+      for (const next of batch) {
+        if (seatCount >= occurrence.capacity) break;
         scanned++;
-        batchScanned++;
-        if (
-          !(await isEligibleParticipant(
+        let eligible = eligibilityCache.get(next.participantProfileId);
+        if (eligible === undefined) {
+          eligible = await isEligibleParticipant(
             ctx,
             occurrence.organizationId,
             next.participantProfileId,
-          ))
-        ) {
+          );
+          eligibilityCache.set(next.participantProfileId, eligible);
+        }
+        if (!eligible) {
           await ctx.db.patch("registrations", next._id, {
             status: "cancelled",
           });
@@ -527,6 +546,7 @@ export async function recountAndPromote(
         promoted.push(next._id);
         seatCount++;
       }
+      if (batch.length < batchSize) break;
     }
   }
   await ctx.db.patch("occurrences", occurrence._id, {
@@ -599,20 +619,22 @@ export async function createRegistrationRecord(
   if (eventType.formFields && eventType.formFields.length > 0) {
     let parsed: Record<string, unknown> = {};
     if (normalizedFormResponses) {
+      let rawParsed: unknown;
       try {
-        parsed = JSON.parse(normalizedFormResponses) as Record<string, unknown>;
+        rawParsed = JSON.parse(normalizedFormResponses) as unknown;
       } catch {
         throw new ConvexError("formResponses must be valid JSON");
       }
       if (
-        parsed === null ||
-        typeof parsed !== "object" ||
-        Array.isArray(parsed)
+        rawParsed === null ||
+        typeof rawParsed !== "object" ||
+        Array.isArray(rawParsed)
       ) {
         throw new ConvexError(
           "Invalid registration form: formResponses must be a JSON object",
         );
       }
+      parsed = rawParsed as Record<string, unknown>;
     }
     const result = validateForm(eventType.formFields, parsed);
     if (!result.valid) {
@@ -803,21 +825,6 @@ export async function listRegistrationsForOccurrenceParticipant(
     );
   }
   return rows;
-}
-
-/**
- * List registration rows explicitly linked to a booking via
- * `registrations.bookingId` (bounded to 100 rows). Cross-domain callers
- * should prefer this helper over querying registrations directly.
- */
-export async function listRegistrationsForBooking(
-  ctx: DbCtx,
-  bookingId: Id<"bookings">,
-): Promise<Array<Doc<"registrations">>> {
-  return await ctx.db
-    .query("registrations")
-    .withIndex("by_booking", (q) => q.eq("bookingId", bookingId))
-    .take(MAX_OCCURRENCE_PARTICIPANT_REGS);
 }
 
 /**
@@ -1474,20 +1481,6 @@ export interface MyRegistrationDto {
   eventTypeName: string;
 }
 
-function compareRegistrationsAsc(
-  a: { _creationTime: number; _id: string },
-  b: { _creationTime: number; _id: string },
-): number {
-  return a._creationTime - b._creationTime || a._id.localeCompare(b._id);
-}
-
-function compareRegistrationsDesc(
-  a: { _creationTime: number; _id: string },
-  b: { _creationTime: number; _id: string },
-): number {
-  return b._creationTime - a._creationTime || b._id.localeCompare(a._id);
-}
-
 function buildOccurrenceRegistrationDto(
   registration: Doc<"registrations">,
   participant: Doc<"userProfile"> | null,
@@ -1525,14 +1518,278 @@ function buildMyRegistrationDto(
   };
 }
 
+interface OccurrenceRegistrationStaffCursor {
+  scope: "staff";
+  status: Doc<"registrations">["status"];
+  creationTime: number;
+  id: Id<"registrations">;
+}
+
+interface OccurrenceRegistrationParticipantCursor {
+  scope: "participant";
+  creationTime: number;
+  id: Id<"registrations">;
+}
+
+type OccurrenceRegistrationCursor =
+  OccurrenceRegistrationStaffCursor | OccurrenceRegistrationParticipantCursor;
+
+const REGISTRATION_STATUS_SET = new Set<string>([
+  "registered",
+  "waitlisted",
+  "confirmed",
+  "checkedIn",
+  "attended",
+  "cancelled",
+  "noShow",
+  "pendingApproval",
+]);
+
+function decodeOccurrenceRegistrationCursor(
+  raw: string,
+  expectedScope: "staff" | "participant",
+): OccurrenceRegistrationCursor {
+  const obj = decodeJsonCursorObject(raw, "registration page cursor");
+  if (
+    obj.scope !== expectedScope ||
+    typeof obj.creationTime !== "number" ||
+    !Number.isFinite(obj.creationTime) ||
+    typeof obj.id !== "string" ||
+    obj.id.length === 0
+  ) {
+    throw new ConvexError("Invalid registration page cursor");
+  }
+  if (expectedScope === "staff") {
+    if (
+      typeof obj.status !== "string" ||
+      !REGISTRATION_STATUS_SET.has(obj.status)
+    ) {
+      throw new ConvexError("Invalid registration page cursor");
+    }
+    return {
+      scope: "staff",
+      status: obj.status as Doc<"registrations">["status"],
+      creationTime: obj.creationTime,
+      id: obj.id as Id<"registrations">,
+    };
+  }
+  return {
+    scope: "participant",
+    creationTime: obj.creationTime,
+    id: obj.id as Id<"registrations">,
+  };
+}
+
+function encodeOccurrenceRegistrationCursor(
+  registration: Doc<"registrations">,
+  scope: "staff" | "participant",
+): string {
+  if (scope === "staff") {
+    return JSON.stringify({
+      scope: "staff",
+      status: registration.status,
+      creationTime: registration._creationTime,
+      id: registration._id,
+    });
+  }
+  return JSON.stringify({
+    scope: "participant",
+    creationTime: registration._creationTime,
+    id: registration._id,
+  });
+}
+
+interface ParticipantRegistrationCursor {
+  scope: "myRegistrations";
+  creationTime: number;
+  id: Id<"registrations">;
+}
+
+function decodeParticipantRegistrationCursor(
+  raw: string,
+): ParticipantRegistrationCursor {
+  const obj = decodeJsonCursorObject(
+    raw,
+    "participant registration page cursor",
+  );
+  if (
+    Object.keys(obj).length !== 3 ||
+    obj.scope !== "myRegistrations" ||
+    typeof obj.creationTime !== "number" ||
+    !Number.isFinite(obj.creationTime) ||
+    typeof obj.id !== "string" ||
+    obj.id.length === 0
+  ) {
+    throw new ConvexError("Invalid participant registration page cursor");
+  }
+  return {
+    scope: "myRegistrations",
+    creationTime: obj.creationTime,
+    id: obj.id as Id<"registrations">,
+  };
+}
+
+function encodeParticipantRegistrationCursor(
+  registration: Doc<"registrations">,
+): string {
+  return JSON.stringify({
+    scope: "myRegistrations",
+    creationTime: registration._creationTime,
+    id: registration._id,
+  });
+}
+
+/** Arguments for `listRegistrationsForOccurrencePage`. */
+export interface ListRegistrationsForOccurrencePageArgs {
+  organizationId: Id<"organizations">;
+  occurrenceId: Id<"occurrences">;
+  viewerProfileId: Id<"userProfile">;
+  viewerIsStaff: boolean;
+  /** Requested page size in `[1, MAX_LIST_SCAN]`; defaults to `MAX_LIST_SCAN`. */
+  limit?: number;
+  /** Opaque continuation cursor from a previous page's `nextCursor`. */
+  cursor?: string;
+}
+
+/** Bounded cursor-paginated result for `listRegistrationsForOccurrencePage`. */
+export interface ListRegistrationsForOccurrencePageResult {
+  items: Array<OccurrenceRegistrationDto>;
+  truncated: boolean;
+  hasMore: boolean;
+  nextCursor?: string;
+}
+
+/**
+ * Cursor-paginated list of registrations for an occurrence as seen by a
+ * viewer, projected field-by-field to a strict allowlist DTO. Staff-tier
+ * viewers paginate `by_occurrence_status` in `(status, _creationTime, _id)`
+ * keyset order; non-staff viewers paginate their own rows directly through
+ * `by_occurrence_participant` so other attendees never hide or starve them.
+ * Never crashes past `MAX_LIST_SCAN` rows.
+ */
+export async function listRegistrationsForOccurrencePage(
+  ctx: ReadCtx,
+  args: ListRegistrationsForOccurrencePageArgs,
+): Promise<ListRegistrationsForOccurrencePageResult> {
+  const limit = resolveScanLimit(args.limit, MAX_LIST_SCAN);
+  const scope = args.viewerIsStaff ? "staff" : "participant";
+  const cursor =
+    args.cursor !== undefined
+      ? decodeOccurrenceRegistrationCursor(args.cursor, scope)
+      : null;
+  const occurrence = await loadOccurrence(
+    ctx,
+    args.occurrenceId,
+    args.organizationId,
+  );
+  let raw: Array<Doc<"registrations">>;
+  if (!args.viewerIsStaff) {
+    const participantCursor =
+      cursor !== null && cursor.scope === "participant" ? cursor : null;
+    raw = await ctx.db
+      .query("registrations")
+      .withIndex("by_occurrence_participant", (q) => {
+        const base = q
+          .eq("occurrenceId", occurrence._id)
+          .eq("participantProfileId", args.viewerProfileId);
+        return participantCursor !== null
+          ? base.gte("_creationTime", participantCursor.creationTime)
+          : base;
+      })
+      .order("asc")
+      // Keyset cursor tie-break skips rows at or before the cursor.
+      // eslint-disable-next-line @convex-dev/no-filter-in-query
+      .filter((q) => {
+        if (participantCursor === null) return true;
+        return q.or(
+          q.gt(q.field("_creationTime"), participantCursor.creationTime),
+          q.and(
+            q.eq(q.field("_creationTime"), participantCursor.creationTime),
+            q.gt(q.field("_id"), participantCursor.id),
+          ),
+        );
+      })
+      .take(limit + 1);
+  } else if (cursor === null || cursor.scope !== "staff") {
+    raw = await ctx.db
+      .query("registrations")
+      .withIndex("by_occurrence_status", (q) =>
+        q.eq("occurrenceId", occurrence._id),
+      )
+      .order("asc")
+      .take(limit + 1);
+  } else {
+    const staffCursor = cursor;
+    const sameStatus = await ctx.db
+      .query("registrations")
+      .withIndex("by_occurrence_status", (q) =>
+        q
+          .eq("occurrenceId", occurrence._id)
+          .eq("status", staffCursor.status)
+          .gte("_creationTime", staffCursor.creationTime),
+      )
+      .order("asc")
+      // Keyset cursor tie-break skips same-time rows at/before the cursor id.
+      // eslint-disable-next-line @convex-dev/no-filter-in-query
+      .filter((q) =>
+        q.or(
+          q.gt(q.field("_creationTime"), staffCursor.creationTime),
+          q.and(
+            q.eq(q.field("_creationTime"), staffCursor.creationTime),
+            q.gt(q.field("_id"), staffCursor.id),
+          ),
+        ),
+      )
+      .take(limit + 1);
+    if (sameStatus.length > limit) {
+      raw = sameStatus;
+    } else {
+      const remaining = Math.min(limit - sameStatus.length, MAX_LIST_SCAN);
+      const laterStatuses = await ctx.db
+        .query("registrations")
+        .withIndex("by_occurrence_status", (q) =>
+          q.eq("occurrenceId", occurrence._id).gt("status", staffCursor.status),
+        )
+        .order("asc")
+        .take(remaining + 1);
+      raw = [...sameStatus, ...laterStatuses];
+    }
+  }
+  const truncated = raw.length > limit;
+  const pageRows = truncated ? raw.slice(0, limit) : raw;
+  const items: Array<OccurrenceRegistrationDto> = [];
+  for (const registration of pageRows) {
+    const participant = await getProfileById(
+      ctx,
+      registration.participantProfileId,
+    );
+    items.push(
+      buildOccurrenceRegistrationDto(
+        registration,
+        participant,
+        args.viewerIsStaff,
+      ),
+    );
+  }
+  const last = pageRows[pageRows.length - 1];
+  return {
+    items,
+    truncated,
+    hasMore: truncated,
+    ...(truncated && last !== undefined
+      ? { nextCursor: encodeOccurrenceRegistrationCursor(last, scope) }
+      : {}),
+  };
+}
+
 /**
  * List registrations for an occurrence as seen by a viewer, projected field-
  * by-field to a strict allowlist DTO (no raw document spread). Staff-tier
  * viewers see every row plus participant emails; non-staff viewers see only
- * their own rows and never emails. Participant display names fall back to
- * `Unknown`. Internal fields (form responses, check-in codes, booking/task
- * pointers) are never exposed. Bounded to `MAX_LIST_SCAN` rows through
- * `by_occurrence_status` and fails closed when an occurrence exceeds the cap.
+ * their own rows and never emails. Returns a bounded first page of up to
+ * `limit` (default `MAX_LIST_SCAN`) rows sorted chronologically without
+ * crashing past `MAX_LIST_SCAN`; use `listRegistrationsForOccurrencePage` for
+ * multi-page cursor traversal.
  */
 export async function listRegistrationsForOccurrence(
   ctx: ReadCtx,
@@ -1541,100 +1798,199 @@ export async function listRegistrationsForOccurrence(
     occurrenceId: Id<"occurrences">;
     viewerProfileId: Id<"userProfile">;
     viewerIsStaff: boolean;
+    limit?: number;
   },
 ): Promise<Array<OccurrenceRegistrationDto>> {
-  const occurrence = await loadOccurrence(
-    ctx,
-    args.occurrenceId,
-    args.organizationId,
-  );
-  const rows = await ctx.db
+  const page = await listRegistrationsForOccurrencePage(ctx, args);
+  return [...page.items].sort(compareByCreationAsc);
+}
+
+/** Arguments for `getMyRegistrationsPage`. */
+export interface GetMyRegistrationsPageArgs {
+  organizationId: Id<"organizations">;
+  participantProfileId: Id<"userProfile">;
+  /** Requested page size in `[1, MAX_LIST_SCAN]`; defaults to `MAX_LIST_SCAN`. */
+  limit?: number;
+  /** Opaque continuation cursor from a previous page's `nextCursor`. */
+  cursor?: string;
+}
+
+/** Bounded cursor-paginated result for `getMyRegistrationsPage`. */
+export interface GetMyRegistrationsPageResult {
+  items: Array<MyRegistrationDto>;
+  truncated: boolean;
+  hasMore: boolean;
+  nextCursor?: string;
+}
+
+const MY_REGISTRATIONS_LOOKAHEAD_BATCH = 64;
+const MY_REGISTRATIONS_PROBE_LIMIT = 32;
+
+async function queryParticipantRegistrationBatch(
+  ctx: ReadCtx,
+  participantProfileId: Id<"userProfile">,
+  cursor: ParticipantRegistrationCursor | null,
+  batchSize: number,
+): Promise<Array<Doc<"registrations">>> {
+  return await ctx.db
     .query("registrations")
-    .withIndex("by_occurrence_status", (q) =>
-      q.eq("occurrenceId", occurrence._id),
-    )
-    .take(MAX_LIST_SCAN + 1);
-  if (rows.length > MAX_LIST_SCAN) {
-    throw new ConvexError(
-      `Too many registrations for this occurrence (max ${MAX_LIST_SCAN})`,
+    .withIndex("by_participant", (q) => {
+      const base = q.eq("participantProfileId", participantProfileId);
+      return cursor !== null
+        ? base.lte("_creationTime", cursor.creationTime)
+        : base;
+    })
+    .order("desc")
+    // Keyset cursor tie-break skips rows at or before the cursor.
+    // eslint-disable-next-line @convex-dev/no-filter-in-query
+    .filter((q) => {
+      if (cursor === null) return true;
+      return q.or(
+        q.lt(q.field("_creationTime"), cursor.creationTime),
+        q.and(
+          q.eq(q.field("_creationTime"), cursor.creationTime),
+          q.lt(q.field("_id"), cursor.id),
+        ),
+      );
+    })
+    .take(batchSize);
+}
+
+/**
+ * Cursor-paginated list of a participant's own organization-scoped
+ * registrations newest-first (`by_participant` descending) as strict allowlist
+ * DTOs. Scans in bounded keyset batches up to `MAX_LIST_SCAN` raw rows per
+ * page call, advancing the scan cursor past skipped non-matching rows and
+ * using a bounded probe so trailing non-matching rows do not falsely claim
+ * `hasMore: true`. Never crashes when a participant has >`MAX_LIST_SCAN`
+ * total registrations.
+ */
+export async function getMyRegistrationsPage(
+  ctx: ReadCtx,
+  args: GetMyRegistrationsPageArgs,
+): Promise<GetMyRegistrationsPageResult> {
+  const limit = resolveScanLimit(args.limit, MAX_LIST_SCAN);
+  let scanCursor =
+    args.cursor !== undefined
+      ? decodeParticipantRegistrationCursor(args.cursor)
+      : null;
+  const items: Array<MyRegistrationDto> = [];
+  let scanned = 0;
+  let truncated = false;
+  let lastConsumedRow: Doc<"registrations"> | undefined;
+
+  const resolveMatchingOccurrence = async (
+    registration: Doc<"registrations">,
+  ): Promise<Doc<"occurrences"> | null> => {
+    if (registration.organizationId !== args.organizationId) return null;
+    const occurrence = await ctx.db.get(
+      "occurrences",
+      registration.occurrenceId,
     );
-  }
-  const visible = (
-    args.viewerIsStaff
-      ? rows
-      : rows.filter((r) => r.participantProfileId === args.viewerProfileId)
-  ).sort(compareRegistrationsAsc);
-  const out: Array<OccurrenceRegistrationDto> = [];
-  for (const registration of visible) {
-    const participant = await getProfileById(
+    if (!occurrence || occurrence.organizationId !== args.organizationId) {
+      return null;
+    }
+    return occurrence;
+  };
+
+  while (scanned < MAX_LIST_SCAN) {
+    const remainingBudget = MAX_LIST_SCAN - scanned;
+    const desired =
+      scanned === 0
+        ? Math.min(limit + 1, MAX_LIST_SCAN)
+        : Math.max(limit - items.length + 1, MY_REGISTRATIONS_LOOKAHEAD_BATCH);
+    const batchSize = Math.min(Math.max(desired, 1), remainingBudget);
+    const batch = await queryParticipantRegistrationBatch(
       ctx,
-      registration.participantProfileId,
+      args.participantProfileId,
+      scanCursor,
+      batchSize,
     );
-    out.push(
-      buildOccurrenceRegistrationDto(
-        registration,
-        participant,
-        args.viewerIsStaff,
-      ),
-    );
+
+    if (batch.length === 0) break;
+
+    for (const registration of batch) {
+      scanned += 1;
+      const occurrence = await resolveMatchingOccurrence(registration);
+      if (!occurrence) {
+        lastConsumedRow = registration;
+        continue;
+      }
+      if (items.length >= limit) {
+        truncated = true;
+        break;
+      }
+      const eventType = await ctx.db.get("eventTypes", occurrence.eventTypeId);
+      items.push(
+        buildMyRegistrationDto(
+          registration,
+          occurrence,
+          eventType?.name ?? "Unknown event",
+        ),
+      );
+      lastConsumedRow = registration;
+    }
+
+    if (truncated) break;
+    const batchLast = batch[batch.length - 1];
+    if (batchLast === undefined || batch.length < batchSize) break;
+    scanCursor = {
+      scope: "myRegistrations",
+      creationTime: batchLast._creationTime,
+      id: batchLast._id,
+    };
+    if (scanned >= MAX_LIST_SCAN) {
+      const probe = await queryParticipantRegistrationBatch(
+        ctx,
+        args.participantProfileId,
+        scanCursor,
+        MY_REGISTRATIONS_PROBE_LIMIT,
+      );
+      let foundMatch = false;
+      for (const registration of probe) {
+        const occurrence = await resolveMatchingOccurrence(registration);
+        if (!occurrence) {
+          lastConsumedRow = registration;
+          continue;
+        }
+        foundMatch = true;
+        break;
+      }
+      if (foundMatch || probe.length >= MY_REGISTRATIONS_PROBE_LIMIT) {
+        truncated = true;
+      }
+      break;
+    }
   }
-  return out;
+
+  items.sort(compareByCreationDesc);
+  return {
+    items,
+    truncated,
+    hasMore: truncated,
+    ...(truncated && lastConsumedRow !== undefined
+      ? { nextCursor: encodeParticipantRegistrationCursor(lastConsumedRow) }
+      : {}),
+  };
 }
 
 /**
  * List a participant's own organization-scoped registrations newest-first as
- * strict allowlist DTOs, joined with occurrence start/status and event type
- * name, skipping rows whose occurrence is missing or belongs to another
- * organization. Internal fields (form responses, check-in codes, booking
- * pointers) are never exposed. Bounded to `MAX_LIST_SCAN` participant rows
- * through `by_participant` and fails closed when the participant exceeds the
- * cap (before org filtering).
+ * strict allowlist DTOs. Returns a bounded first page of up to `limit`
+ * (default `MAX_LIST_SCAN`) rows without crashing past `MAX_LIST_SCAN`; use
+ * `getMyRegistrationsPage` for multi-page cursor traversal.
  */
 export async function getMyRegistrations(
   ctx: ReadCtx,
   args: {
     organizationId: Id<"organizations">;
     participantProfileId: Id<"userProfile">;
+    limit?: number;
   },
 ): Promise<Array<MyRegistrationDto>> {
-  const allRows = await ctx.db
-    .query("registrations")
-    .withIndex("by_participant", (q) =>
-      q.eq("participantProfileId", args.participantProfileId),
-    )
-    .order("desc")
-    .take(MAX_LIST_SCAN + 1);
-  if (allRows.length > MAX_LIST_SCAN) {
-    throw new ConvexError(
-      `Too many registrations for this participant (max ${MAX_LIST_SCAN})`,
-    );
-  }
-  const rows = allRows
-    .filter((r) => r.organizationId === args.organizationId)
-    .sort(compareRegistrationsDesc);
-  const out: Array<MyRegistrationDto> = [];
-  for (const registration of rows) {
-    const occurrence = await ctx.db.get(
-      "occurrences",
-      registration.occurrenceId,
-    );
-    if (!occurrence || occurrence.organizationId !== args.organizationId) {
-      continue;
-    }
-    const eventType = await ctx.db.get("eventTypes", occurrence.eventTypeId);
-    out.push(
-      buildMyRegistrationDto(
-        registration,
-        occurrence,
-        eventType?.name ?? "Unknown event",
-      ),
-    );
-  }
-  return out;
+  const page = await getMyRegistrationsPage(ctx, args);
+  return page.items;
 }
-
-/** Alias for `getMyRegistrations` as a participant list helper. */
-export const listMyRegistrations = getMyRegistrations;
 
 const ATTENDEE_CSV_COLUMNS = [
   "registrationId",
@@ -1647,9 +2003,10 @@ const ATTENDEE_CSV_COLUMNS = [
 
 /**
  * Staff CSV export for an occurrence: loads all registrations, sorts by
- * creation time then id, resolves participant names/emails, emits blank
- * check-in codes for legacy rows missing one, and applies formula-safe CSV
- * escaping via `toCsv`. Throws when the occurrence is not in the organization.
+ * creation time then id, resolves participant names/emails in bounded batches,
+ * emits blank check-in codes for legacy rows missing one, and applies
+ * formula-safe CSV escaping via `toCsv`. Throws when the occurrence is not in
+ * the organization or unique participants exceed `MAX_EXPORT_UNIQUE_PROFILES`.
  */
 export async function exportOccurrenceCsv(
   ctx: ReadCtx,
@@ -1673,26 +2030,54 @@ export async function exportOccurrenceCsv(
     MAX_OCCURRENCE_REGISTRATION_SCAN,
     "Registrations for CSV export",
   );
-  const sorted = [...regs].sort((a, b) => {
-    if (a._creationTime !== b._creationTime) {
-      return a._creationTime - b._creationTime;
-    }
-    if (a._id < b._id) return -1;
-    if (a._id > b._id) return 1;
-    return 0;
-  });
-  const rows: Array<Record<string, string>> = [];
+  const sorted = [...regs].sort(compareByCreationAsc);
+  const uniqueProfileIds: Array<Id<"userProfile">> = [];
+  const seenProfileIds = new Set<Id<"userProfile">>();
   for (const r of sorted) {
-    const profile = await getProfileById(ctx, r.participantProfileId);
-    rows.push({
+    if (!seenProfileIds.has(r.participantProfileId)) {
+      seenProfileIds.add(r.participantProfileId);
+      uniqueProfileIds.push(r.participantProfileId);
+    }
+  }
+  if (uniqueProfileIds.length > MAX_EXPORT_UNIQUE_PROFILES) {
+    throw new ConvexError(
+      `Occurrence CSV export exceeds the maximum of ${MAX_EXPORT_UNIQUE_PROFILES} unique participants`,
+    );
+  }
+  const profilesById = new Map<
+    Id<"userProfile">,
+    Awaited<ReturnType<typeof getProfileById>>
+  >();
+  for (
+    let offset = 0;
+    offset < uniqueProfileIds.length;
+    offset += PROFILE_LOOKUP_BATCH_SIZE
+  ) {
+    const batch = uniqueProfileIds.slice(
+      offset,
+      offset + PROFILE_LOOKUP_BATCH_SIZE,
+    );
+    const resolved = await Promise.all(
+      batch.map((profileId) => getProfileById(ctx, profileId)),
+    );
+    for (let i = 0; i < batch.length; i += 1) {
+      const profileId = batch[i];
+      if (profileId !== undefined) {
+        profilesById.set(profileId, resolved[i] ?? null);
+      }
+    }
+  }
+  const rows: Array<Record<string, string>> = sorted.map((r) => {
+    const profile = profilesById.get(r.participantProfileId) ?? null;
+    return {
       registrationId: r._id,
       participantName: profile?.name ?? "Unknown",
       participantEmail: profile?.email ?? "",
       status: r.status,
       checkInCode: r.checkInCode ?? "",
       registrationCreatedAt: new Date(r._creationTime).toISOString(),
-    });
-  }
+    };
+  });
   const csv = toCsv(rows, ATTENDEE_CSV_COLUMNS);
   return { filename: `occurrence-${occurrence._id}.csv`, csv };
 }

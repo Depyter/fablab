@@ -228,9 +228,16 @@ function renderTemplateWith(
     if (!Object.hasOwn(vars, key)) {
       throw new Error(`Missing notification template variable: ${key}`);
     }
-    const value = vars[key];
+    const value: unknown = vars[key];
     if (value === undefined || value === null) {
       throw new Error(`Empty notification template variable: ${key}`);
+    }
+    if (
+      typeof value !== "string" &&
+      typeof value !== "number" &&
+      typeof value !== "boolean"
+    ) {
+      throw new Error(`Invalid notification template variable: ${key}`);
     }
     out += transform(String(value));
   }

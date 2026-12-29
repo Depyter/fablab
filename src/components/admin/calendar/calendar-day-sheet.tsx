@@ -45,10 +45,12 @@ function DayItemRow({
   item,
   tab,
   serviceById,
+  timeZone,
 }: {
   item: CalendarItemLike;
   tab: "services" | "resources";
   serviceById: ReadonlyMap<string, FrameServiceLike>;
+  timeZone?: string;
 }) {
   if (isRedactedSlot(item)) {
     return (
@@ -58,7 +60,7 @@ function DayItemRow({
           <Badge variant="secondary">Reserved</Badge>
         </div>
         <span className="text-xs text-muted-foreground tabular-nums">
-          {formatTimeRange(item.startTime, item.endTime)}
+          {formatTimeRange(item.startTime, item.endTime, timeZone)}
         </span>
       </li>
     );
@@ -83,7 +85,7 @@ function DayItemRow({
           <Badge variant={accent.badgeVariant}>Workshop slot</Badge>
         </div>
         <span className="text-xs text-muted-foreground tabular-nums">
-          {formatTimeRange(item.startTime, item.endTime)}
+          {formatTimeRange(item.startTime, item.endTime, timeZone)}
         </span>
         <span className="text-sm text-muted-foreground">{item.clientName}</span>
       </li>
@@ -109,7 +111,7 @@ function DayItemRow({
         </span>
       </div>
       <span className="text-xs text-muted-foreground tabular-nums">
-        {formatTimeRange(item.startTime, item.endTime)}
+        {formatTimeRange(item.startTime, item.endTime, timeZone)}
       </span>
       {item.clientName ? (
         <span className="text-sm text-muted-foreground">
@@ -127,6 +129,7 @@ export function CalendarDaySheet({
   items,
   tab,
   serviceById,
+  timeZone,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -134,12 +137,15 @@ export function CalendarDaySheet({
   items: ReadonlyArray<CalendarItemLike>;
   tab: "services" | "resources";
   serviceById: ReadonlyMap<string, FrameServiceLike>;
+  timeZone?: string;
 }) {
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right">
         <SheetHeader>
-          <SheetTitle>{day ? formatDayHeading(day) : "Day details"}</SheetTitle>
+          <SheetTitle>
+            {day ? formatDayHeading(day, timeZone) : "Day details"}
+          </SheetTitle>
           <SheetDescription>
             {items.length === 0
               ? "Nothing scheduled on this day."
@@ -160,6 +166,7 @@ export function CalendarDaySheet({
                     item={item}
                     tab={tab}
                     serviceById={serviceById}
+                    timeZone={timeZone}
                   />
                 ))}
               </ul>

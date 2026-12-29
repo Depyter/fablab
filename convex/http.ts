@@ -8,7 +8,9 @@ const MAX_RESEND_WEBHOOK_BYTES = 262_144;
 
 const http = httpRouter();
 
-authComponent.registerRoutes(http, createAuth);
+// Register auth routes lazily so Convex module analysis does not require
+// runtime secrets (`BETTER_AUTH_SECRET`, `CURRENT_SITE_URL`) during deploy.
+authComponent.registerRoutesLazy(http, createAuth);
 
 async function readBodyWithinLimit(
   req: Request,
@@ -21,10 +23,10 @@ async function readBodyWithinLimit(
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
-    while (true) {
+    for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (!value || value.byteLength === 0) continue;
+      if (value.byteLength === 0) continue;
       total += value.byteLength;
       if (total > maxBytes) {
         try {

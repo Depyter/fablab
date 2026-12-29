@@ -2,12 +2,35 @@ import { ConvexQueryClient } from "@convex-dev/react-query";
 import { notifyManager, QueryClient } from "@tanstack/react-query";
 import { createRouter } from "@tanstack/react-router";
 import { setupRouterSsrQueryIntegration } from "@tanstack/react-router-ssr-query";
+import { getGlobalStartContext } from "@tanstack/react-start";
 import { AdminRouteSkeleton } from "./components/admin/shared/route-skeleton";
+import { DefaultErrorComponent } from "./components/default-error-component";
 import { routeTree } from "./routeTree.gen";
+
+function readSsrNonce(): string | undefined {
+  if (typeof document !== "undefined") return undefined;
+  try {
+    const startContext: unknown = getGlobalStartContext();
+    if (
+      typeof startContext === "object" &&
+      startContext !== null &&
+      "nonce" in startContext &&
+      typeof startContext.nonce === "string" &&
+      startContext.nonce.length > 0
+    ) {
+      return startContext.nonce;
+    }
+  } catch {
+    // getRouter() called outside TanStack Start request middleware (e.g., tests).
+  }
+  return undefined;
+}
 
 export function getRouter() {
   if (typeof document !== "undefined") {
-    notifyManager.setScheduler(window.requestAnimationFrame);
+    notifyManager.setScheduler((cb) => {
+      window.requestAnimationFrame(cb);
+    });
   }
 
   const convexUrl = import.meta.env.VITE_CONVEX_URL;
@@ -29,18 +52,19 @@ export function getRouter() {
   });
   convexQueryClient.connect(queryClient);
 
+  const ssrNonce = readSsrNonce();
+
   const router = createRouter({
     routeTree,
+    ...(ssrNonce !== undefined ? { ssr: { nonce: ssrNonce } } : {}),
     defaultPreload: "viewport",
     defaultPreloadDelay: 25,
     defaultPreloadStaleTime: 30_000,
     defaultPendingComponent: AdminRouteSkeleton,
     context: { queryClient, convexQueryClient },
     scrollRestoration: true,
-    defaultErrorComponent: (err) => (
-      <p>{err.error instanceof Error ? err.error.stack : String(err.error)}</p>
-    ),
-    defaultNotFoundComponent: () => <p>not found</p>,
+    defaultErrorComponent: DefaultErrorComponent,
+    defaultNotFoundComponent: () => <p>Page not found</p>,
   });
 
   setupRouterSsrQueryIntegration({

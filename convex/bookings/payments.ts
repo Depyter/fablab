@@ -189,7 +189,10 @@ export const refundPayment = authzMutation({
 });
 
 export const listPayments = authzQuery({
-  args: { bookingId: v.id("bookings") },
+  args: {
+    bookingId: v.id("bookings"),
+    limit: v.optional(v.number()),
+  },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     const booking = await getPaymentBookingForOrganization(ctx, {
@@ -206,6 +209,7 @@ export const listPayments = authzQuery({
     return await listPaymentsForBooking(ctx, {
       organizationId: org._id,
       booking,
+      limit: args.limit,
     });
   },
 });

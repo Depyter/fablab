@@ -48,20 +48,18 @@ import {
 import {
   getEventTypeById,
   getEventTypeBySlugRaw,
-  listEventTypeDocsByOrgStatusVisibilityPage,
+  listCleanActivePublicEventTypeDocs,
   listEventTypeMaterialDocs,
   listEventTypeResourceDocs,
   listOccurrenceDocsByOrgWindow,
   listOccurrenceDocsByTypeWindow,
 } from "../../events/service";
-import {
-  resolveFileRefForStorageId,
-  resolveFileRefsForStorageIds,
-} from "../../filesGateway/service";
+import { resolveFileRefForStorageId } from "../../filesGateway/service";
 import {
   getActiveOrganizationBySlug,
   getOldestActiveOrganization,
 } from "../../identity/service";
+import { compareStrings } from "../../lib/invariants";
 import { isModerationVisible } from "../../lib/moderationState";
 
 const MAX_SEARCH_LENGTH = 200;
@@ -70,7 +68,13 @@ const MAX_TAG_LENGTH = 50;
 const MAX_PUBLIC_TYPES_SCAN = 500;
 const MAX_DEFAULT_ORG_SCAN = 500;
 const MAX_PRICE_ITEMS_HYDRATION = 500;
-const MAX_EVENT_TYPE_LINKS_HYDRATION = 500;
+const MAX_EVENT_TYPE_LINKS_HYDRATION = 200;
+// Response-wide budget on hydrated DB reads so multi-event public responses
+// fail closed with `truncated` instead of exceeding Convex's 4,096 index-range
+// or 16,000 document-read transaction limits. Uncached storage resolution can
+// scan up to 200 sibling records, so it reserves that worst-case cost.
+const MAX_PUBLIC_RESPONSE_HYDRATION_READS = 2_000;
+const FILE_SIBLING_HYDRATION_READS = 201;
 const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 100;
 const MAX_UPCOMING_RETURN = 50;
@@ -265,12 +269,6 @@ function normalizeFilter(
   return normalized === "" ? undefined : normalized;
 }
 
-function compareStrings(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
-}
-
 async function loadActiveOrganization(
   ctx: DbCtx,
   orgSlug?: string,
@@ -283,10 +281,15 @@ async function loadActiveOrganization(
 }
 
 interface PublicDtoCache {
+  organizationId: Id<"organizations">;
   books: Map<Id<"priceBooks">, Doc<"priceBooks"> | null>;
   items: Map<Id<"priceBooks">, Doc<"priceItems">[]>;
+  truncatedPriceBooks: Set<Id<"priceBooks">>;
   materials: Map<Id<"catalogMaterials">, Doc<"catalogMaterials"> | null>;
   resources: Map<Id<"catalogResources">, Doc<"catalogResources"> | null>;
+  fileUrls: Map<Id<"_storage">, string | null>;
+  fileUrlInFlight: Map<Id<"_storage">, Promise<string | null>>;
+  hydrationReadsRemaining: number;
   truncated: boolean;
 }
 
@@ -295,17 +298,42 @@ interface PublicDtoCtx {
   cache: PublicDtoCache;
 }
 
-function createPublicDtoCtx(ctx: ReadCtx): PublicDtoCtx {
+function createPublicDtoCtx(
+  ctx: ReadCtx,
+  organizationId: Id<"organizations">,
+): PublicDtoCtx {
   return {
     ctx,
     cache: {
+      organizationId,
       books: new Map(),
       items: new Map(),
+      truncatedPriceBooks: new Set(),
       materials: new Map(),
       resources: new Map(),
+      fileUrls: new Map(),
+      fileUrlInFlight: new Map(),
+      hydrationReadsRemaining: MAX_PUBLIC_RESPONSE_HYDRATION_READS,
       truncated: false,
     },
   };
+}
+
+function reserveHydrationReads(dtoCtx: PublicDtoCtx, count: number): boolean {
+  if (dtoCtx.cache.hydrationReadsRemaining < count) {
+    dtoCtx.cache.truncated = true;
+    return false;
+  }
+  dtoCtx.cache.hydrationReadsRemaining -= count;
+  return true;
+}
+
+function spendHydrationReads(dtoCtx: PublicDtoCtx, count: number): void {
+  const spend = Math.max(
+    0,
+    Math.min(count, dtoCtx.cache.hydrationReadsRemaining),
+  );
+  dtoCtx.cache.hydrationReadsRemaining -= spend;
 }
 
 /** Canonical primary/base-row order shared with booking pricing. */
@@ -350,6 +378,7 @@ async function getCachedBook(
   if (dtoCtx.cache.books.has(priceBookId)) {
     return dtoCtx.cache.books.get(priceBookId) ?? null;
   }
+  if (!reserveHydrationReads(dtoCtx, 1)) return null;
   const book = await getPriceBookById(dtoCtx.ctx, {
     organizationId,
     priceBookId,
@@ -364,13 +393,20 @@ async function getCachedPriceItems(
 ): Promise<Doc<"priceItems">[]> {
   const cached = dtoCtx.cache.items.get(priceBookId);
   if (cached) return cached;
-  const scan = await listPriceBookRowsPage(
-    dtoCtx.ctx,
-    priceBookId,
-    MAX_PRICE_ITEMS_HYDRATION,
+  const remaining = dtoCtx.cache.hydrationReadsRemaining;
+  if (remaining < 2) {
+    dtoCtx.cache.truncated = true;
+    return [];
+  }
+  const itemLimit = Math.min(MAX_PRICE_ITEMS_HYDRATION, remaining - 1);
+  const scan = await listPriceBookRowsPage(dtoCtx.ctx, priceBookId, itemLimit);
+  spendHydrationReads(
+    dtoCtx,
+    Math.max(1, scan.rows.length + (scan.truncated ? 1 : 0)),
   );
   if (scan.truncated) {
     dtoCtx.cache.truncated = true;
+    dtoCtx.cache.truncatedPriceBooks.add(priceBookId);
   }
   dtoCtx.cache.items.set(priceBookId, scan.rows);
   return scan.rows;
@@ -393,9 +429,10 @@ function buildPricingDto(
   const baselineRows = sorted.filter((r) => !r.variantName);
   const primary = baselineRows[0] ?? null;
   if (!primary) return null;
-  if (primary.kind !== "flat" && primary.kind !== "time") return null;
+  const primaryKind: unknown = primary.kind;
+  if (primaryKind !== "flat" && primaryKind !== "time") return null;
   const kind: EventTypeKind =
-    primary.kind === "flat" ? "WORKSHOP" : "FABRICATION";
+    primaryKind === "flat" ? "WORKSHOP" : "FABRICATION";
 
   const groups = new Map<string, Doc<"priceItems">[]>();
   for (const row of sorted) {
@@ -411,10 +448,11 @@ function buildPricingDto(
     if (bases.length !== 1) return null;
     const base = bases[0];
     if (!base) return null;
-    if (base.kind !== "flat" && base.kind !== "time") return null;
-    if (group.some((r) => r.variantName && r.kind !== base.kind)) return null;
+    const baseKind: unknown = base.kind;
+    if (baseKind !== "flat" && baseKind !== "time") return null;
+    if (group.some((r) => r.variantName && r.kind !== baseKind)) return null;
     const itemKind: EventTypeKind =
-      base.kind === "flat" ? "WORKSHOP" : "FABRICATION";
+      baseKind === "flat" ? "WORKSHOP" : "FABRICATION";
     const variants = group
       .filter((r) => r.variantName !== undefined && r.variantName !== "")
       .sort(
@@ -458,15 +496,50 @@ function buildPricingDto(
   return pricing;
 }
 
+async function resolveCachedFileUrl(
+  dtoCtx: PublicDtoCtx,
+  storageId: Id<"_storage">,
+): Promise<string | null> {
+  const cached = dtoCtx.cache.fileUrls.get(storageId);
+  if (cached !== undefined) return cached;
+  const inFlight = dtoCtx.cache.fileUrlInFlight.get(storageId);
+  if (inFlight !== undefined) return await inFlight;
+  // Key resolved URLs by storageId and memoize the in-flight promise so
+  // overlapping hydration never races on the shared cache. Budget-exhausted
+  // lookups return null without caching a fabricated null for a real blob.
+  const task = (async (): Promise<string | null> => {
+    // Reserve the bounded per-storage sibling scan cost so uncached file
+    // resolution cannot blow the transaction document-read limit.
+    if (!reserveHydrationReads(dtoCtx, FILE_SIBLING_HYDRATION_READS)) {
+      return null;
+    }
+    const ref = await resolveFileRefForStorageId(dtoCtx.ctx, storageId, {
+      expectedOrganizationId: dtoCtx.cache.organizationId,
+    });
+    const url = ref?.url ?? null;
+    dtoCtx.cache.fileUrls.set(storageId, url);
+    return url;
+  })();
+  dtoCtx.cache.fileUrlInFlight.set(storageId, task);
+  try {
+    return await task;
+  } finally {
+    dtoCtx.cache.fileUrlInFlight.delete(storageId);
+  }
+}
+
 async function resolveImageUrls(
-  ctx: ReadCtx,
+  dtoCtx: PublicDtoCtx,
   storageIds: Id<"_storage">[] | undefined,
 ): Promise<string[]> {
   if (!storageIds || storageIds.length === 0) return [];
-  const refs = await resolveFileRefsForStorageIds(ctx, storageIds);
   const urls: string[] = [];
-  for (const ref of refs) {
-    if (ref.url !== null) urls.push(ref.url);
+  for (const id of storageIds) {
+    const url = await resolveCachedFileUrl(dtoCtx, id);
+    if (url !== null) urls.push(url);
+    // A missing cache entry means resolution was skipped for budget, not a
+    // genuinely absent/ineligible blob; stop instead of guessing.
+    if (!dtoCtx.cache.fileUrls.has(id)) break;
   }
   return urls;
 }
@@ -475,10 +548,20 @@ async function loadPublicMaterials(
   dtoCtx: PublicDtoCtx,
   eventType: Doc<"eventTypes">,
 ): Promise<PublicMaterialDto[]> {
+  const joinBudget = dtoCtx.cache.hydrationReadsRemaining;
+  if (joinBudget < 2) {
+    dtoCtx.cache.truncated = true;
+    return [];
+  }
+  const joinLimit = Math.min(MAX_EVENT_TYPE_LINKS_HYDRATION, joinBudget - 1);
   const joinScan = await listEventTypeMaterialDocs(dtoCtx.ctx, {
     eventTypeId: eventType._id,
-    limit: MAX_EVENT_TYPE_LINKS_HYDRATION,
+    limit: joinLimit,
   });
+  spendHydrationReads(
+    dtoCtx,
+    Math.max(1, joinScan.rows.length + (joinScan.truncated ? 1 : 0)),
+  );
   if (joinScan.truncated) {
     dtoCtx.cache.truncated = true;
   }
@@ -489,6 +572,7 @@ async function loadPublicMaterials(
     seen.add(join.materialId);
     let material = dtoCtx.cache.materials.get(join.materialId);
     if (material === undefined) {
+      if (!reserveHydrationReads(dtoCtx, 1)) break;
       material = await getMaterialById(dtoCtx.ctx, {
         organizationId: eventType.organizationId,
         materialId: join.materialId,
@@ -501,11 +585,13 @@ async function loadPublicMaterials(
     if (!isModerationVisible(material.moderationStatus)) continue;
     let imageUrl: string | null = null;
     if (material.imageFileId) {
-      const ref = await resolveFileRefForStorageId(
-        dtoCtx.ctx,
-        material.imageFileId,
-      );
-      imageUrl = ref?.url ?? null;
+      imageUrl = await resolveCachedFileUrl(dtoCtx, material.imageFileId);
+      if (
+        imageUrl === null &&
+        !dtoCtx.cache.fileUrls.has(material.imageFileId)
+      ) {
+        break;
+      }
     }
     out.push({
       _id: material._id,
@@ -527,10 +613,20 @@ async function loadPublicResources(
   dtoCtx: PublicDtoCtx,
   eventType: Doc<"eventTypes">,
 ): Promise<PublicResourceDto[]> {
+  const joinBudget = dtoCtx.cache.hydrationReadsRemaining;
+  if (joinBudget < 2) {
+    dtoCtx.cache.truncated = true;
+    return [];
+  }
+  const joinLimit = Math.min(MAX_EVENT_TYPE_LINKS_HYDRATION, joinBudget - 1);
   const joinScan = await listEventTypeResourceDocs(dtoCtx.ctx, {
     eventTypeId: eventType._id,
-    limit: MAX_EVENT_TYPE_LINKS_HYDRATION,
+    limit: joinLimit,
   });
+  spendHydrationReads(
+    dtoCtx,
+    Math.max(1, joinScan.rows.length + (joinScan.truncated ? 1 : 0)),
+  );
   if (joinScan.truncated) {
     dtoCtx.cache.truncated = true;
   }
@@ -541,6 +637,7 @@ async function loadPublicResources(
     seen.add(join.resourceId);
     let resource = dtoCtx.cache.resources.get(join.resourceId);
     if (resource === undefined) {
+      if (!reserveHydrationReads(dtoCtx, 1)) break;
       resource = await getResourceById(dtoCtx.ctx, {
         organizationId: eventType.organizationId,
         resourceId: join.resourceId,
@@ -609,11 +706,10 @@ async function buildPublicEventTypeDto(
     }
   }
   const kind = pricing ? pricing.kind : null;
-  const images = await resolveImageUrls(dtoCtx.ctx, eventType.imagesStorageIds);
-  const samples = await resolveImageUrls(
-    dtoCtx.ctx,
-    eventType.sampleStorageIds,
-  );
+  // Hydrate sequentially so the response-wide read budget is consumed in a
+  // deterministic order and shared DTO caches are never mutated concurrently.
+  const images = await resolveImageUrls(dtoCtx, eventType.imagesStorageIds);
+  const samples = await resolveImageUrls(dtoCtx, eventType.sampleStorageIds);
   const materials = await loadPublicMaterials(dtoCtx, eventType);
   const resources = await loadPublicResources(dtoCtx, eventType);
   const pricingUnavailable =
@@ -660,15 +756,12 @@ async function scanActivePublicTypes(
   ctx: DbCtx,
   organizationId: Id<"organizations">,
 ): Promise<BoundedScan<Doc<"eventTypes">>> {
-  // Keep the overflow look-ahead row so a visible row behind a full page of
-  // moderation-hidden public rows is still found; `truncated` stays true.
-  const scan = await listEventTypeDocsByOrgStatusVisibilityPage(ctx, {
+  // Indexed clean-only scan so moderation-hidden public rows can never
+  // consume the page and starve visible event types.
+  return await listCleanActivePublicEventTypeDocs(ctx, {
     organizationId,
-    status: "active",
-    visibility: "public",
     limit: MAX_PUBLIC_TYPES_SCAN,
   });
-  return { rows: scan.rows, truncated: scan.truncated };
 }
 
 export async function getPublicOrganization(
@@ -742,19 +835,25 @@ export async function listPublicEventTypes(
     );
   const limitTruncated = visibleSorted.length > limit;
   const page = visibleSorted.slice(0, limit);
-  const dtoCtx = createPublicDtoCtx(ctx);
+  const dtoCtx = createPublicDtoCtx(ctx, org._id);
   const out: PublicEventTypeDto[] = [];
   for (const row of page) {
-    out.push(
-      await buildPublicEventTypeDto(dtoCtx, row, "public", {
-        truncated: scanned.truncated || limitTruncated,
-      }),
-    );
-  }
-  const truncated =
-    scanned.truncated || limitTruncated || dtoCtx.cache.truncated;
-  for (const row of out) {
-    row.truncated = truncated;
+    // Track hydration truncation per listed event type rather than letting a
+    // sibling row's truncated materials/resources/price hydration smear onto
+    // every other row in the same response.
+    dtoCtx.cache.truncated = false;
+    const dto = await buildPublicEventTypeDto(dtoCtx, row, "public", {
+      truncated: scanned.truncated || limitTruncated,
+    });
+    const priceBookTruncated =
+      row.priceBookId !== undefined &&
+      dtoCtx.cache.truncatedPriceBooks.has(row.priceBookId);
+    dto.truncated =
+      scanned.truncated ||
+      limitTruncated ||
+      dtoCtx.cache.truncated ||
+      priceBookTruncated;
+    out.push(dto);
   }
   return out;
 }
@@ -796,7 +895,7 @@ export async function getPublicEventType(
       remainingCapacity: Math.max(0, o.capacity - o.registeredCount),
       truncated: upcomingTruncated,
     }));
-  const dtoCtx = createPublicDtoCtx(ctx);
+  const dtoCtx = createPublicDtoCtx(ctx, org._id);
   const dto = await buildPublicEventTypeDto(
     dtoCtx,
     eventType,

@@ -17,6 +17,7 @@ import {
   moderateTexts,
   type OpenAiModerationClient,
 } from "../../lib/providers/openai";
+import { truncateUtf16Safe } from "../../lib/text";
 
 export { textModerationBypassEnabled };
 
@@ -222,7 +223,7 @@ export function sanitizeModerationErrorMessage(
   }
   const normalized = stripControlCharacters(raw).replace(/\s+/g, " ").trim();
   const bounded = normalized || "Unknown moderation error";
-  return bounded.slice(0, maxLength);
+  return truncateUtf16Safe(bounded, maxLength);
 }
 
 /**
@@ -240,7 +241,7 @@ export async function moderateTextItems(
 ): Promise<{ flagged: boolean; categories: string }> {
   const { apiKey } = getOpenAiConfig();
   if (!apiKey) {
-    throw new Error("OPENAI_API_KEY is not configured");
+    throw new ConvexError("OPENAI_API_KEY is not configured");
   }
   if (!texts.some((text) => text.trim().length > 0)) {
     return { flagged: false, categories: "" };

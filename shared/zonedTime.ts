@@ -240,11 +240,11 @@ export function wallTimeToEpoch(
     onAmbiguous?: "earlier" | "later" | "reject";
   },
 ): WallTimeResult {
-  const onGap = options?.onGap ?? "reject";
+  const onGap: unknown = options?.onGap ?? "reject";
   if (onGap !== "reject" && onGap !== "shift-forward") {
     throw new Error(`Invalid onGap option: ${String(onGap)}`);
   }
-  const onAmbiguous = options?.onAmbiguous ?? "earlier";
+  const onAmbiguous: unknown = options?.onAmbiguous ?? "earlier";
   if (
     onAmbiguous !== "earlier" &&
     onAmbiguous !== "later" &&

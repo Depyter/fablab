@@ -12,6 +12,8 @@ import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { getProfileDisplayName } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
+import { resolveScanLimit } from "../../lib/invariants";
+import { decodeJsonCursorObject } from "../../lib/pagination";
 import {
   MAX_LIST_SCAN,
   MAX_OCCURRENCE_PARTICIPANT_REGS,
@@ -22,22 +24,11 @@ type WriteCtx = Pick<MutationCtx, "db">;
 
 const MAX_FEEDBACK_SUMMARY_ROWS = 2000;
 
+/** Hard cap for bounded occurrence feedback summary scans (`+1` look-ahead). */
+export const MAX_FEEDBACK_SUMMARY_SCAN = MAX_FEEDBACK_SUMMARY_ROWS;
+
 /** Hard cap for bounded feedback document scans (same as summary cap). */
 export const MAX_FEEDBACK_SCAN = MAX_FEEDBACK_SUMMARY_ROWS;
-
-function resolveFeedbackScanLimit(limit: number | undefined): number {
-  const resolved = limit ?? MAX_FEEDBACK_SCAN;
-  if (
-    !Number.isSafeInteger(resolved) ||
-    resolved < 1 ||
-    resolved > MAX_FEEDBACK_SCAN
-  ) {
-    throw new ConvexError(
-      `limit must be an integer in [1, ${MAX_FEEDBACK_SCAN}]`,
-    );
-  }
-  return resolved;
-}
 
 /** Privacy-safe staff feedback row DTO (no participant ids or emails). */
 export interface FeedbackListRow {
@@ -48,13 +39,26 @@ export interface FeedbackListRow {
   createdAt: number;
 }
 
-/** Staff feedback listing plus aggregate summary. */
+/** Bounded aggregate summary for an occurrence's feedback submissions. */
+export interface FeedbackSummary {
+  count: number;
+  averageRating: number | null;
+  /** True when more than `MAX_FEEDBACK_SUMMARY_SCAN` rows exist for the occurrence. */
+  truncated: boolean;
+}
+
+/** Staff feedback listing plus bounded aggregate summary and cursor metadata. */
 export interface FeedbackListResult {
   rows: FeedbackListRow[];
-  summary: {
-    count: number;
-    averageRating: number | null;
-  };
+  /**
+   * Bounded occurrence summary on page 1 (or when `includeSummary: true`);
+   * `null` on continuation cursor pages (unless `includeSummary: true`) or
+   * when `includeSummary: false` to avoid O(N^2) re-scans across pages.
+   */
+  summary: FeedbackSummary | null;
+  truncated: boolean;
+  hasMore: boolean;
+  nextCursor?: string;
 }
 
 /** Participant-facing feedback DTO for their own submission. */
@@ -117,8 +121,7 @@ export async function submitFeedback(
     throw new ConvexError("Feedback is closed for this occurrence");
   }
   const isOver =
-    occurrence.status === "completed" ||
-    (occurrence.status === "scheduled" && occurrence.endsAt <= Date.now());
+    occurrence.status === "completed" || occurrence.endsAt <= Date.now();
   if (!isOver) {
     throw new ConvexError("Feedback opens after the occurrence ends");
   }
@@ -172,51 +175,145 @@ export async function submitFeedback(
   return { feedbackId };
 }
 
+interface FeedbackPageCursor {
+  scope: "occurrenceFeedback";
+  creationTime: number;
+  id: Id<"eventFeedback">;
+}
+
+function decodeFeedbackPageCursor(raw: string): FeedbackPageCursor {
+  const obj = decodeJsonCursorObject(raw, "feedback page cursor");
+  if (
+    Object.keys(obj).length !== 3 ||
+    obj.scope !== "occurrenceFeedback" ||
+    typeof obj.creationTime !== "number" ||
+    !Number.isFinite(obj.creationTime) ||
+    typeof obj.id !== "string" ||
+    obj.id.length === 0
+  ) {
+    throw new ConvexError("Invalid feedback page cursor");
+  }
+  return {
+    scope: "occurrenceFeedback",
+    creationTime: obj.creationTime,
+    id: obj.id as Id<"eventFeedback">,
+  };
+}
+
+function encodeFeedbackPageCursor(row: Doc<"eventFeedback">): string {
+  return JSON.stringify({
+    scope: "occurrenceFeedback",
+    creationTime: row._creationTime,
+    id: row._id,
+  });
+}
+
 /**
- * List feedback rows and aggregate summary for an organization-scoped
- * occurrence, newest first (creation time then id descending). Rows expose
- * only the participant display name — never participant profile ids,
- * registration ids, or emails. Bounded to `MAX_LIST_SCAN` rows through
- * `by_occurrence` and fails closed when an occurrence exceeds the cap so the
- * aggregate summary is never silently truncated.
+ * Bounded aggregate summary over `by_occurrence` capped at
+ * `MAX_FEEDBACK_SUMMARY_SCAN` rows with exact `+1` look-ahead. Never runs an
+ * unbounded loop over arbitrarily large feedback histories.
  */
-export async function listFeedbackForOccurrence(
+async function computeOccurrenceFeedbackSummary(
   ctx: ReadCtx,
-  args: {
-    organizationId: Id<"organizations">;
-    occurrenceId: Id<"occurrences">;
-  },
-): Promise<FeedbackListResult> {
+  occurrenceId: Id<"occurrences">,
+): Promise<FeedbackSummary> {
+  const raw = await ctx.db
+    .query("eventFeedback")
+    .withIndex("by_occurrence", (q) => q.eq("occurrenceId", occurrenceId))
+    .take(MAX_FEEDBACK_SUMMARY_SCAN + 1);
+  const truncated = raw.length > MAX_FEEDBACK_SUMMARY_SCAN;
+  const sample = truncated ? raw.slice(0, MAX_FEEDBACK_SUMMARY_SCAN) : raw;
+  let totalRating = 0;
+  for (const row of sample) {
+    totalRating += row.rating;
+  }
+  return {
+    count: sample.length,
+    averageRating: sample.length === 0 ? null : totalRating / sample.length,
+    truncated,
+  };
+}
+
+/** Arguments for `listFeedbackForOccurrencePage`. */
+export interface ListFeedbackForOccurrencePageArgs {
+  organizationId: Id<"organizations">;
+  occurrenceId: Id<"occurrences">;
+  /** Requested page size in `[1, MAX_LIST_SCAN]`; defaults to `MAX_LIST_SCAN`. */
+  limit?: number;
+  /** Opaque continuation cursor from a previous page's `nextCursor`. */
+  cursor?: string;
+  /**
+   * Whether to compute the bounded occurrence summary (`MAX_FEEDBACK_SUMMARY_SCAN`
+   * cap). Defaults to `true` on the first page (`cursor` omitted) and `false`
+   * on continuation cursor pages to prevent O(N^2) re-scans across pages.
+   */
+  includeSummary?: boolean;
+}
+
+/** Bounded cursor-paginated feedback result with occurrence summary. */
+export interface FeedbackListPageResult extends FeedbackListResult {
+  items: FeedbackListRow[];
+}
+
+/**
+ * Cursor-paginated list of feedback rows and bounded aggregate summary for an
+ * organization-scoped occurrence, newest first (creation time then id
+ * descending). Rows expose only the participant display name — never
+ * participant profile ids, registration ids, or emails. Never crashes past
+ * `MAX_LIST_SCAN` rows; summary scans are strictly capped at
+ * `MAX_FEEDBACK_SUMMARY_SCAN` (reporting `summary.truncated`) and skipped by
+ * default on cursor continuation pages (`summary: null`) unless
+ * `includeSummary: true` is explicitly requested.
+ */
+export async function listFeedbackForOccurrencePage(
+  ctx: ReadCtx,
+  args: ListFeedbackForOccurrencePageArgs,
+): Promise<FeedbackListPageResult> {
+  const limit = resolveScanLimit(args.limit, MAX_LIST_SCAN);
+  const cursor =
+    args.cursor !== undefined ? decodeFeedbackPageCursor(args.cursor) : null;
   const occurrence = await loadOccurrence(
     ctx,
     args.occurrenceId,
     args.organizationId,
   );
-  const rows = await ctx.db
+  const raw = await ctx.db
     .query("eventFeedback")
-    .withIndex("by_occurrence", (q) => q.eq("occurrenceId", occurrence._id))
-    .take(MAX_LIST_SCAN + 1);
-  if (rows.length > MAX_LIST_SCAN) {
-    throw new ConvexError(
-      `Too many feedback entries for this occurrence (max ${MAX_LIST_SCAN})`,
-    );
-  }
-  rows.sort((a, b) => {
-    if (a._creationTime !== b._creationTime) {
-      return b._creationTime - a._creationTime;
-    }
-    if (a._id < b._id) return 1;
-    if (a._id > b._id) return -1;
-    return 0;
-  });
+    .withIndex("by_occurrence", (q) => {
+      const base = q.eq("occurrenceId", occurrence._id);
+      return cursor !== null
+        ? base.lte("_creationTime", cursor.creationTime)
+        : base;
+    })
+    .order("desc")
+    // Keyset cursor tie-break skips rows at or before the cursor.
+    // eslint-disable-next-line @convex-dev/no-filter-in-query
+    .filter((q) => {
+      if (cursor === null) return true;
+      return q.or(
+        q.lt(q.field("_creationTime"), cursor.creationTime),
+        q.and(
+          q.eq(q.field("_creationTime"), cursor.creationTime),
+          q.lt(q.field("_id"), cursor.id),
+        ),
+      );
+    })
+    .take(limit + 1);
+  const truncated = raw.length > limit;
+  const pageRows = truncated ? raw.slice(0, limit) : raw;
+  const profileNameCache = new Map<Id<"userProfile">, string>();
   const out: FeedbackListRow[] = [];
-  let totalRating = 0;
-  for (const row of rows) {
-    const participantName = await getProfileDisplayName(
-      ctx,
-      row.participantProfileId,
-    );
-    totalRating += row.rating;
+  let pageTotalRating = 0;
+  for (const row of pageRows) {
+    let participantName = profileNameCache.get(row.participantProfileId);
+    if (participantName === undefined) {
+      participantName = await getProfileDisplayName(
+        ctx,
+        row.participantProfileId,
+      );
+      profileNameCache.set(row.participantProfileId, participantName);
+    }
+    pageTotalRating += row.rating;
     out.push({
       _id: row._id,
       participantName,
@@ -225,12 +322,50 @@ export async function listFeedbackForOccurrence(
       createdAt: row._creationTime,
     });
   }
+  const shouldIncludeSummary = args.includeSummary ?? cursor === null;
+  // When the entire occurrence fits on this un-cursored page, reuse the
+  // page sum without an extra scan; otherwise run the bounded summary scan
+  // only when requested (defaults to true on page 1, false on cursor pages).
+  const summary: FeedbackSummary | null = !shouldIncludeSummary
+    ? null
+    : cursor === null && !truncated
+      ? {
+          count: pageRows.length,
+          averageRating:
+            pageRows.length === 0 ? null : pageTotalRating / pageRows.length,
+          truncated: false,
+        }
+      : await computeOccurrenceFeedbackSummary(ctx, occurrence._id);
+  const last = pageRows[pageRows.length - 1];
   return {
+    items: out,
     rows: out,
-    summary: {
-      count: rows.length,
-      averageRating: rows.length === 0 ? null : totalRating / rows.length,
-    },
+    summary,
+    truncated,
+    hasMore: truncated,
+    ...(truncated && last !== undefined
+      ? { nextCursor: encodeFeedbackPageCursor(last) }
+      : {}),
+  };
+}
+
+/**
+ * List feedback rows and bounded aggregate summary for an organization-scoped
+ * occurrence, newest first (creation time then id descending), with explicit
+ * cursor pagination (`limit`, `cursor`, `includeSummary`) and honest
+ * `{ rows, summary, truncated, hasMore, nextCursor }` envelope.
+ */
+export async function listFeedbackForOccurrence(
+  ctx: ReadCtx,
+  args: ListFeedbackForOccurrencePageArgs,
+): Promise<FeedbackListResult> {
+  const page = await listFeedbackForOccurrencePage(ctx, args);
+  return {
+    rows: page.rows,
+    summary: page.summary,
+    truncated: page.truncated,
+    hasMore: page.hasMore,
+    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
   };
 }
 
@@ -309,40 +444,4 @@ export async function summarizeFeedbackForOrg(
     averageRating: sample.length === 0 ? null : totalRating / sample.length,
     truncated,
   };
-}
-
-/** Arguments for `listFeedbackDocsByOrg`. */
-export interface ListFeedbackDocsByOrgArgs {
-  organizationId: Id<"organizations">;
-  /** Sort direction by creation time; defaults to ascending index order. */
-  order?: "asc" | "desc";
-  /** Requested row cap in `[1, MAX_FEEDBACK_SCAN]`; defaults to max. */
-  limit?: number;
-}
-
-/**
- * Bounded raw organization feedback document scan through the `by_org` index,
- * newest or oldest first by creation time (`order`, default asc; index order on
- * creation time). Returns at most `limit` rows plus `truncated: true` when more
- * rows exist past the cap; invalid limits/order throw. Reporters/surveys that
- * need raw docs should use this helper, while aggregate consumers should
- * prefer `summarizeFeedbackForOrg`; raw rows still carry participant/registration
- * ids and must not be exposed directly to participant-facing DTOs.
- */
-export async function listFeedbackDocsByOrg(
-  ctx: ReadCtx,
-  args: ListFeedbackDocsByOrgArgs,
-): Promise<{ rows: Array<Doc<"eventFeedback">>; truncated: boolean }> {
-  const limit = resolveFeedbackScanLimit(args.limit);
-  const order = args.order ?? "asc";
-  if (order !== "asc" && order !== "desc") {
-    throw new ConvexError("order must be asc or desc");
-  }
-  const raw = await ctx.db
-    .query("eventFeedback")
-    .withIndex("by_org", (q) => q.eq("organizationId", args.organizationId))
-    .order(order)
-    .take(limit + 1);
-  const truncated = raw.length > limit;
-  return { rows: truncated ? raw.slice(0, limit) : raw, truncated };
 }

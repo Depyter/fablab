@@ -10,7 +10,9 @@ import { authzQuery } from "./lib/authz";
 import {
   getAuthEnv,
   isPreviewEnvironment,
+  isProductionDeployment,
   requireBetterAuthSecret,
+  resolveAuthSiteOrigin,
 } from "./lib/config";
 
 const authfunctions: AuthFunctions = internal.auth;
@@ -66,42 +68,92 @@ export const authComponent = createClient<DataModel, typeof authSchema>(
   },
 );
 
+/**
+ * Pure, env-free Better Auth options used only for schema/adapter generation
+ * inside the isolated `convex/betterAuth` component (where app secrets like
+ * `BETTER_AUTH_SECRET` are intentionally unavailable). Keeps
+ * `rateLimit.storage: "database"` and `convex({ authConfig })` so
+ * `getAuthTables` preserves the exact schema and unique `rateLimit.key` index.
+ */
+export const createAuthSchemaOptions = (ctx: GenericCtx<DataModel>) => {
+  return {
+    database: authComponent.adapter(ctx),
+    rateLimit: {
+      enabled: true,
+      storage: "database" as const,
+    },
+    emailAndPassword: {
+      enabled: true,
+      requireEmailVerification: false,
+      autoSignIn: true,
+      minPasswordLength: 8,
+    },
+    socialProviders: {
+      google: {
+        clientId: "",
+        prompt: "select_account" as const,
+      },
+    },
+    plugins: [convex({ authConfig })],
+  } satisfies BetterAuthOptions;
+};
+
 export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
   const authEnv = getAuthEnv();
   const secret = requireBetterAuthSecret();
-  const isPreview = isPreviewEnvironment();
-  // Better Auth's option type requires a string clientId, but existing
-  // deployments/tests intentionally pass undefined when Google OAuth env is
-  // absent (production misconfiguration must still surface via OAuth flow).
+  const { siteUrl, trustedOrigins, isHttps } = resolveAuthSiteOrigin();
+  // Fail closed on production deployments even if VITE_ENV is misconfigured.
+  const isPreview = isPreviewEnvironment() && !isProductionDeployment();
+  const useSecureCookies = siteUrl !== undefined ? isHttps : !isPreview;
+  // Better Auth's option type requires a string clientId; passing an empty
+  // string when GOOGLE_CLIENT_ID is absent keeps Google registered so
+  // production misconfiguration still surfaces via OAuth flow (Better Auth
+  // treats "" identically to undefined via getPrimaryClientId).
   const googleProvider = {
-    clientId: authEnv.google.clientId,
+    clientId: authEnv.google.clientId ?? "",
     clientSecret: authEnv.google.clientSecret,
     prompt: "select_account" as const,
-  } as unknown as {
-    clientId: string;
-    clientSecret: string | undefined;
-    prompt: "select_account";
   };
 
   return {
-    baseURL: authEnv.siteUrl,
+    baseURL: siteUrl,
+    ...(trustedOrigins.length > 0 ? { trustedOrigins } : {}),
     secret,
+    advanced: {
+      useSecureCookies,
+    },
     rateLimit: {
       enabled: true,
+      // Persist rate-limit buckets in Convex via Better Auth's atomic
+      // `incrementOne` adapter mutation so limits hold across serverless
+      // isolate cold starts. Per-client-IP limits run at the Cloudflare Worker
+      // edge (src/app/api/auth/$.ts) where `cf-connecting-ip` is authentic;
+      // these Convex DB limits act as a deployment-wide backstop against direct
+      // `*.convex.site` floods while excluding high-frequency read endpoints
+      // (SSR `/convex/token`, `/get-session`, JWKS) to avoid hot-row OCC writes.
+      storage: "database" as const,
       customRules: {
+        "/convex/token": false,
+        "/convex/jwks": false,
+        "/convex/.well-known/openid-configuration": false,
+        "/get-session": false,
+        "/jwks": false,
+        "/sign-out": false,
         ...(isPreview
           ? {
-              "/sign-in/email": { window: 60, max: 5 },
-              "/sign-up/email": { window: 60, max: 3 },
+              "/sign-in/email": { window: 60, max: 30 },
+              "/sign-up/email": { window: 60, max: 20 },
             }
           : {
-              "/sign-in/social": { window: 60, max: 10 },
+              "/sign-in/social": { window: 60, max: 120 },
             }),
-        "/callback/*": { window: 60, max: 10 },
+        "/callback/*": { window: 60, max: 120 },
       },
     },
     onAPIError: {
-      errorURL: "/login",
+      // Redirect OAuth/auth errors to `/admin` where `SignInPanel` renders
+      // (there is no `/login` route).
+      errorURL: "/admin",
     },
     database: authComponent.adapter(ctx),
 
@@ -140,7 +192,7 @@ export const createAuth = (ctx: GenericCtx<DataModel>) => {
 
 export const getCurrentUser = authzQuery({
   args: {},
-  handler: async (ctx) => {
+  handler: (ctx) => {
     return ctx.actor.user;
   },
 });

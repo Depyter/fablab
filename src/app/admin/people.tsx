@@ -9,9 +9,10 @@ import { AdminRouteSkeleton } from "@/components/admin/shared/route-skeleton";
 export const Route = createFileRoute("/admin/people")({
   loader: async ({ context }) => {
     await Promise.allSettled([
-      context.queryClient.ensureQueryData(
-        convexQuery(api.identity.memberships.listMembers, {}),
-      ),
+      context.queryClient.query({
+        ...convexQuery(api.identity.memberships.listMembers, {}),
+        staleTime: "static",
+      }),
     ]);
   },
   head: () => ({

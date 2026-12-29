@@ -2,9 +2,10 @@ import { api } from "@convex/_generated/api";
 import type { Id } from "@convex/_generated/dataModel";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight } from "lucide-react";
 import * as React from "react";
 import { BookingPeekSheet } from "@/components/admin/bookings/booking-peek-sheet";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import { ErrorState } from "@/components/admin/shared/states";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -28,9 +29,12 @@ import { bookingTypeColor, workshopAccent } from "@/lib/type-colors";
 import { CalendarDaySheet, resolveItemKind } from "./calendar-day-sheet";
 import type { CalendarItemLike, FrameServiceLike } from "./calendar-utils";
 import {
+  addCalendarDays,
+  calendarWeekDays,
+  computeTimelinePlacement,
   dayBounds,
   dayKey,
-  errorMessage,
+  formatCompactTimeRange,
   formatTimeRange,
   isAvailableSlot,
   isRedactedSlot,
@@ -41,48 +45,12 @@ import {
 type CalendarTab = "services" | "resources";
 type CalendarView = "week" | "day";
 
-type PlacedItem = {
-  item: CalendarItemLike;
-  lane: number;
-  laneCount: number;
-  topPct: number;
-  heightPct: number;
-  durationMinutes: number;
-  showTime: boolean;
-  segmentStart: number;
-  segmentEnd: number;
-};
-
-const DAY_MS = 86_400_000;
-const hourFormatter = new Intl.DateTimeFormat("en-PH", { hour: "numeric" });
-const blockTimeFormatter = new Intl.DateTimeFormat("en-PH", {
+// Wall-clock hour labels in the timeline (independent of browser/org zone;
+// each label represents the displayed wall hour itself).
+const hourFormatter = new Intl.DateTimeFormat("en-PH", {
   hour: "numeric",
-  minute: "2-digit",
+  timeZone: "UTC",
 });
-
-/** Compact segment range for narrow blocks, e.g. "10a – 12p" or
- * "3:30 – 5p" (full range stays in the aria-label and day sheet). */
-function compactTimeRange(startTime: number, endTime: number): string {
-  const formatPart = (ts: number) => {
-    const formatted = blockTimeFormatter.format(new Date(ts));
-    const meridiem = formatted.endsWith(" AM")
-      ? "a"
-      : formatted.endsWith(" PM")
-        ? "p"
-        : "";
-    const core = formatted
-      .replace(/:00(?= |$)/, "")
-      .replace(/ [AP]M$/, "")
-      .trim();
-    return { core, meridiem };
-  };
-  const start = formatPart(startTime);
-  const end = formatPart(endTime);
-  if (start.meridiem && start.meridiem === end.meridiem) {
-    return `${start.core} – ${end.core}${end.meridiem}`;
-  }
-  return `${start.core}${start.meridiem} – ${end.core}${end.meridiem}`;
-}
 
 const DEFAULT_START_HOUR = 8;
 const DEFAULT_END_HOUR = 18;
@@ -175,26 +143,14 @@ export function AdminCalendarPage() {
   const weekDays = React.useMemo(() => {
     if (view === "day") {
       if (frameTimeZone) {
-        return [new Date(dayBounds(anchor, frameTimeZone).start)];
+        return [addCalendarDays(anchor, 0, frameTimeZone)];
       }
       return [
         new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate()),
       ];
     }
-    if (frameTimeZone) {
-      // Zone-day midnights: each entry is an instant inside its zone day so
-      // `dayBounds`/`itemsForDay` grouping lands on the intended day.
-      return Array.from({ length: 7 }, (_, offset) =>
-        dayBounds(new Date(startTime + offset * DAY_MS), frameTimeZone),
-      ).map((bounds) => new Date(bounds.start));
-    }
-    const weekStart = new Date(startTime);
-    return Array.from({ length: 7 }, (_, offset) => {
-      const day = new Date(weekStart);
-      day.setDate(weekStart.getDate() + offset);
-      return day;
-    });
-  }, [anchor, frameTimeZone, startTime, view]);
+    return calendarWeekDays(anchor, frameTimeZone);
+  }, [anchor, frameTimeZone, view]);
 
   const bookingsQuery = useQuery(
     convexQuery(api.calendar.booking.getCalendarBookings, {
@@ -204,9 +160,12 @@ export function AdminCalendarPage() {
     }),
   );
   const items = React.useMemo<CalendarItemLike[]>(
-    () => bookingsQuery.data ?? [],
+    () => bookingsQuery.data?.items ?? [],
     [bookingsQuery.data],
   );
+  const frameTruncated = frameQuery.data?.truncated === true;
+  const bookingsTruncated = bookingsQuery.data?.truncated === true;
+  const isTruncated = frameTruncated || bookingsTruncated;
 
   const serviceById = React.useMemo(() => {
     const map = new Map<string, FrameServiceLike>();
@@ -221,91 +180,17 @@ export function AdminCalendarPage() {
     [frameTimeZone, items, weekDays],
   );
 
-  // Week timeline geometry: hour window derived from the week's items
-  // (clipped per day), at least 08:00–18:00, ~52px per hour (shrinking
-  // only for very wide windows), with greedy first-fit lanes per day.
-  const timeline = React.useMemo(() => {
-    let minMinutes = DEFAULT_START_HOUR * 60;
-    let maxMinutes = DEFAULT_END_HOUR * 60;
-
-    const clippedByDay = itemsByDay.map((dayItems, index) => {
-      const day = weekDays[index] ?? new Date(startTime);
-      const bounds = dayBounds(day, frameTimeZone);
-      return dayItems.map((item) => {
-        const clippedStart = Math.max(item.startTime, bounds.start);
-        const clippedEnd = Math.min(item.endTime, bounds.end);
-        const startMinutes = (clippedStart - bounds.start) / 60_000;
-        const endMinutes = (clippedEnd - bounds.start) / 60_000;
-        if (clippedEnd >= clippedStart) {
-          minMinutes = Math.min(minMinutes, startMinutes);
-          maxMinutes = Math.max(maxMinutes, endMinutes);
-        }
-        return { item, clippedStart, clippedEnd, startMinutes, endMinutes };
-      });
-    });
-
-    const windowStartHour = Math.max(
-      0,
-      Math.min(DEFAULT_START_HOUR, Math.floor(minMinutes / 60)),
-    );
-    const windowEndHour = Math.min(
-      24,
-      Math.max(DEFAULT_END_HOUR, Math.ceil(maxMinutes / 60)),
-    );
-    const spanHours = Math.max(windowEndHour - windowStartHour, 1);
-    const spanMinutes = spanHours * 60;
-    const windowStartMinutes = windowStartHour * 60;
-
-    const placedByDay: PlacedItem[][] = clippedByDay.map((clipped) => {
-      const laneEnds: Array<number> = [];
-      const placed: PlacedItem[] = [];
-      for (const entry of clipped) {
-        let lane = laneEnds.findIndex((end) => end <= entry.clippedStart);
-        if (lane === -1) {
-          lane = laneEnds.length;
-          laneEnds.push(entry.clippedEnd);
-        } else {
-          laneEnds[lane] = entry.clippedEnd;
-        }
-        const topPct =
-          ((entry.startMinutes - windowStartMinutes) / spanMinutes) * 100;
-        const durationMinutes = entry.endMinutes - entry.startMinutes;
-        placed.push({
-          item: entry.item,
-          lane,
-          laneCount: 1,
-          topPct,
-          heightPct: Math.min(
-            Math.max((durationMinutes / spanMinutes) * 100, 4),
-            Math.max(100 - topPct, 0),
-          ),
-          durationMinutes,
-          showTime: durationMinutes >= 50,
-          segmentStart: entry.clippedStart,
-          segmentEnd: entry.clippedEnd,
-        });
-      }
-      const laneCount = Math.max(laneEnds.length, 1);
-      for (const entry of placed) {
-        entry.laneCount = laneCount;
-        entry.showTime = entry.showTime && laneCount === 1;
-      }
-      return placed;
-    });
-
-    const hours = Array.from(
-      { length: spanHours + 1 },
-      (_, offset) => windowStartHour + offset,
-    );
-
-    return {
-      windowStartHour,
-      windowEndHour,
-      spanHours,
-      hours,
-      placedByDay,
-    };
-  }, [frameTimeZone, itemsByDay, startTime, weekDays]);
+  // Week timeline geometry: wall-clock hour window derived from the week's
+  // items (clipped per day), at least 08:00–18:00, with greedy first-fit
+  // lanes per day. Wall-clock minutes keep DST days (23h/25h) aligned.
+  const timeline = React.useMemo(
+    () =>
+      computeTimelinePlacement(weekDays, itemsByDay, frameTimeZone, {
+        defaultStartHour: DEFAULT_START_HOUR,
+        defaultEndHour: DEFAULT_END_HOUR,
+      }),
+    [frameTimeZone, itemsByDay, weekDays],
+  );
 
   const weekTitle = React.useMemo(() => {
     if (view === "day") {
@@ -345,17 +230,7 @@ export function AdminCalendarPage() {
 
   const shiftWeek = React.useCallback(
     (days: number) => {
-      setAnchor((current) => {
-        if (frameTimeZone) {
-          const dayStart = dayBounds(current, frameTimeZone).start;
-          return new Date(
-            dayBounds(new Date(dayStart + days * DAY_MS), frameTimeZone).start,
-          );
-        }
-        const next = new Date(current);
-        next.setDate(current.getDate() + days);
-        return next;
-      });
+      setAnchor((current) => addCalendarDays(current, days, frameTimeZone));
     },
     [frameTimeZone],
   );
@@ -386,7 +261,7 @@ export function AdminCalendarPage() {
         <div className="p-4 sm:p-5">
           <ErrorState
             title="Couldn’t load the calendar"
-            message={errorMessage(bookingsQuery.error)}
+            message={cleanErrorMessage(bookingsQuery.error)}
             onRetry={() => void bookingsQuery.refetch()}
           />
         </div>
@@ -447,6 +322,25 @@ export function AdminCalendarPage() {
             </Button>
           </div>
         </div>
+
+        {isTruncated ? (
+          <div
+            role="status"
+            className="flex items-start gap-2 border-b border-border bg-muted/50 px-4 py-2 text-xs text-muted-foreground sm:px-5"
+          >
+            <AlertTriangle
+              aria-hidden="true"
+              className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-500"
+            />
+            <p className="min-w-0">
+              {bookingsTruncated && frameTruncated
+                ? "Some services, resources, and scheduled items in this range were omitted due to display limits. Switch to Day view to narrow the range."
+                : bookingsTruncated
+                  ? "Showing a partial set of scheduled items for this range due to display limits. Switch to Day view to narrow the range."
+                  : "Some services or resources were omitted from the calendar metadata due to display limits."}
+            </p>
+          </div>
+        ) : null}
 
         <ScrollArea className="min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:h-full">
           <div className="flex h-full min-h-[420px] min-w-[640px] flex-col px-3 py-3 sm:px-4 sm:py-4">
@@ -527,7 +421,9 @@ export function AdminCalendarPage() {
                       <span
                         className={`absolute top-0 w-12 pr-2 text-right text-xs text-muted-foreground tabular-nums ${labelOffset}`}
                       >
-                        {hourFormatter.format(new Date(2026, 0, 1, hour))}
+                        {hourFormatter.format(
+                          new Date(Date.UTC(2026, 0, 1, hour)),
+                        )}
                       </span>
                       <span className="absolute top-0 right-0 left-12 h-px bg-border" />
                     </div>
@@ -591,7 +487,7 @@ export function AdminCalendarPage() {
                             key={placed.item._id}
                             type="button"
                             aria-haspopup="dialog"
-                            aria-label={`${presentation.title}, ${fullLabel}, ${formatTimeRange(placed.segmentStart, placed.segmentEnd)}`}
+                            aria-label={`${presentation.title}, ${fullLabel}, ${formatTimeRange(placed.segmentStart, placed.segmentEnd, frameTimeZone)}`}
                             onClick={() =>
                               placed.item.projectId
                                 ? setPeekBookingId(
@@ -630,9 +526,10 @@ export function AdminCalendarPage() {
                                     : "w-full truncate text-xs leading-4 opacity-70 tabular-nums"
                                 }
                               >
-                                {compactTimeRange(
+                                {formatCompactTimeRange(
                                   placed.segmentStart,
                                   placed.segmentEnd,
+                                  frameTimeZone,
                                 )}
                               </span>
                             ) : null}
@@ -693,7 +590,11 @@ export function AdminCalendarPage() {
                       Time
                     </dt>
                     <dd className="text-sm font-medium tabular-nums">
-                      {formatTimeRange(slotItem.startTime, slotItem.endTime)}
+                      {formatTimeRange(
+                        slotItem.startTime,
+                        slotItem.endTime,
+                        frameTimeZone,
+                      )}
                     </dd>
                   </div>
                   {slotItem.serviceId ? (
@@ -746,6 +647,7 @@ export function AdminCalendarPage() {
         items={selectedItems}
         tab={tab}
         serviceById={serviceById}
+        timeZone={frameTimeZone}
       />
     </div>
   );

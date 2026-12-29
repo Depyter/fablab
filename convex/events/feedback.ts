@@ -35,13 +35,21 @@ export const submitFeedback = authzMutation({
 });
 
 export const listFeedback = authzQuery({
-  args: { occurrenceId: v.id("occurrences") },
+  args: {
+    occurrenceId: v.id("occurrences"),
+    limit: v.optional(v.number()),
+    cursor: v.optional(v.string()),
+    includeSummary: v.optional(v.boolean()),
+  },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "session.manage");
     return await listFeedbackForOccurrence(ctx, {
       organizationId: org._id,
       occurrenceId: args.occurrenceId,
+      limit: args.limit,
+      cursor: args.cursor,
+      includeSummary: args.includeSummary,
     });
   },
 });

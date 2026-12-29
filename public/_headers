@@ -1,4 +1,12 @@
 # https://developers.cloudflare.com/workers/static-assets/headers
+# Applies to Cloudflare static assets (Worker SSR/API responses set their own
+# per-request CSP/HSTS/security headers in src/start.ts).
+/*
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=()
+
 # Vite emits hashed static assets under /assets.
 /assets/*
   Cache-Control: public,max-age=31536000,immutable

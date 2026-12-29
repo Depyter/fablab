@@ -5,6 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
 import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import {
   AlertDialog,
@@ -50,7 +51,6 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
-import { errorMessage } from "./errors";
 
 type MemberRole = "owner" | "admin" | "staff" | "member";
 
@@ -310,7 +310,7 @@ export function MembersTable() {
                       <button
                         type="button"
                         aria-haspopup="dialog"
-                        className="text-left font-medium break-words"
+                        className="text-left font-medium wrap-break-word"
                         onClick={(event) => {
                           event.stopPropagation();
                           setSelectedMember(member);
@@ -380,7 +380,7 @@ export function MembersTable() {
                             <button
                               type="button"
                               aria-haspopup="dialog"
-                              className="text-left font-medium break-words"
+                              className="text-left font-medium wrap-break-word"
                               onClick={(event) => {
                                 event.stopPropagation();
                                 setSelectedMember(member);
@@ -450,7 +450,9 @@ export function MembersTable() {
               Cancel
             </Button>
             <Button
-              onClick={handleRoleSave}
+              onClick={() => {
+                void handleRoleSave();
+              }}
               disabled={
                 busyId !== null ||
                 roleTarget === null ||
@@ -560,7 +562,7 @@ export function MembersTable() {
                   <dl className="grid gap-3">
                     <div className="grid gap-1">
                       <dt className="text-xs text-muted-foreground">Name</dt>
-                      <dd className="break-words">{selectedMember.name}</dd>
+                      <dd className="wrap-break-word">{selectedMember.name}</dd>
                     </div>
                     <div className="grid gap-1">
                       <dt className="text-xs text-muted-foreground">Email</dt>

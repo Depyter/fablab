@@ -7,23 +7,28 @@ import { AdminRouteSkeleton } from "@/components/admin/shared/route-skeleton";
 export const Route = createFileRoute("/admin/catalogue")({
   loader: async ({ context }) => {
     await Promise.allSettled([
-      context.queryClient.ensureQueryData(
-        convexQuery(api.events.eventTypes.listEventTypes, {}),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.catalog.priceBooks.listPriceBooks, {}),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.catalog.resources.listResources, {}),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.catalog.materials.listMaterials, {}),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.events.occurrences.listUpcomingOccurrences, {
+      context.queryClient.query({
+        ...convexQuery(api.events.eventTypes.listEventTypes, {}),
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.catalog.priceBooks.listPriceBooks, {}),
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.catalog.resources.listResources, {}),
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.catalog.materials.listMaterials, {}),
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.events.occurrences.listUpcomingOccurrences, {
           limit: 100,
         }),
-      ),
+        staleTime: "static",
+      }),
     ]);
   },
   head: () => ({

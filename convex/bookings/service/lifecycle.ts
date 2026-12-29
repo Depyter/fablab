@@ -10,6 +10,10 @@
 // events service barrel.
 import { ConvexError } from "convex/values";
 import {
+  canFitQuantity,
+  type QuantifiedWindow,
+} from "../../../shared/availability";
+import {
   buildWorkflow,
   evaluateTransition,
   type WorkflowDefinition,
@@ -19,10 +23,12 @@ import type { MutationCtx } from "../../_generated/server";
 import {
   applyStockDelta,
   getMaterialById,
+  getResourceById,
   listStockMovementDocsByMaterial,
 } from "../../catalog/service";
 import {
   getOccurrenceById,
+  listOccurrenceDocsByOrgWindow,
   listRegistrationsForOccurrenceParticipant,
   syncOccurrenceSeat,
 } from "../../events/service";
@@ -32,11 +38,20 @@ import {
   actorEffectiveOrgRole,
   orgActorKindForRole,
 } from "../../lib/authz";
-import { emitDomainEvent } from "../events";
+import { emitDomainEvent } from "../../outbox/service";
+import { getBookingById } from "./bookingsManage";
+import {
+  listActiveBookingLinesForResourceWindow,
+  listBookingLineDocsByBooking,
+} from "./lines";
 import { sumRecordedPaymentsByBooking } from "./paymentMath";
 
 const ARCHIVE_TERMINAL_STATUSES = new Set(["cancelled", "rejected", "claimed"]);
 const ARCHIVAL_DELAY_MS = 24 * 60 * 60 * 1000;
+const DAY_MS = 86_400_000;
+const MAX_LINE_DURATION_MS = 31 * DAY_MS;
+const MAX_CAPACITY_WINDOWS = 1000;
+const MAX_OVERLAP_LINES = 1000;
 
 /** Booking kind discriminant from the bookings table. */
 export type BookingKind = Doc<"bookings">["kind"];
@@ -155,7 +170,7 @@ export const EVENT_WORKFLOW: WorkflowDefinition = buildWorkflow({
     rejected: ["pending"],
     completed: ["approved", "paid"],
     cancelled: ["pending"],
-    paid: ["completed"],
+    paid: ["approved", "completed"],
     claimed: [],
   },
   paymentStates: ["approved", "paid", "completed"],
@@ -184,7 +199,13 @@ export const EVENT_WORKFLOW: WorkflowDefinition = buildWorkflow({
         { to: "paid", actors: ["system"] },
       ],
     ],
-    ["paid", [{ to: "completed", actors: STAFF_ACTORS }]],
+    [
+      "paid",
+      [
+        { to: "approved", actors: STAFF_ACTORS },
+        { to: "completed", actors: STAFF_ACTORS },
+      ],
+    ],
     ["rejected", [{ to: "pending", actors: STAFF_ACTORS }]],
     ["cancelled", [{ to: "pending", actors: STAFF_ACTORS }]],
   ]),
@@ -208,9 +229,9 @@ export const RESOURCE_BOOKING_WORKFLOW: WorkflowDefinition = buildWorkflow({
     pending: ["approved", "rejected", "cancelled"],
     approved: ["completed", "cancelled", "paid"],
     rejected: ["pending"],
-    completed: ["paid"],
+    completed: ["approved", "paid"],
     cancelled: ["pending"],
-    paid: ["completed"],
+    paid: ["approved", "completed"],
   },
   paymentStates: ["approved", "paid"],
   transitionRules: rules([
@@ -230,8 +251,20 @@ export const RESOURCE_BOOKING_WORKFLOW: WorkflowDefinition = buildWorkflow({
         { to: "paid", actors: ["system"] },
       ],
     ],
-    ["completed", [{ to: "paid", actors: ["system"] }]],
-    ["paid", [{ to: "completed", actors: STAFF_ACTORS }]],
+    [
+      "completed",
+      [
+        { to: "approved", actors: STAFF_ACTORS },
+        { to: "paid", actors: ["system"] },
+      ],
+    ],
+    [
+      "paid",
+      [
+        { to: "approved", actors: STAFF_ACTORS },
+        { to: "completed", actors: STAFF_ACTORS },
+      ],
+    ],
     ["rejected", [{ to: "pending", actors: STAFF_ACTORS }]],
     ["cancelled", [{ to: "pending", actors: STAFF_ACTORS }]],
   ]),
@@ -415,6 +448,223 @@ async function releaseStock(
   }
 }
 
+async function assertReactivationCapacity(
+  ctx: Pick<MutationCtx, "db">,
+  booking: Doc<"bookings">,
+): Promise<void> {
+  const linesScan = await listBookingLineDocsByBooking(ctx, {
+    bookingId: booking._id,
+    organizationId: booking.organizationId,
+  });
+  if (linesScan.truncated) {
+    throw new ConvexError("Too many booking lines to reactivate booking");
+  }
+  const ownLineIds = new Set(linesScan.rows.map((line) => line._id));
+  const scheduledOccurrence = booking.occurrenceId
+    ? await getOccurrenceById(ctx, {
+        organizationId: booking.organizationId,
+        occurrenceId: booking.occurrenceId,
+      })
+    : null;
+  const activeOccurrence =
+    scheduledOccurrence?.status === "scheduled" ? scheduledOccurrence : null;
+  const occurrenceCreditUsed = new Set<Id<"catalogResources">>();
+  const reactivatedByResource = new Map<
+    Id<"catalogResources">,
+    QuantifiedWindow[]
+  >();
+  const ownerCache = new Map<Id<"bookings">, Doc<"bookings"> | null>();
+  const loadOwner = async (bookingId: Id<"bookings">) => {
+    let owner = ownerCache.get(bookingId);
+    if (owner === undefined) {
+      owner = await getBookingById(ctx, {
+        bookingId,
+        organizationId: booking.organizationId,
+      });
+      ownerCache.set(bookingId, owner);
+    }
+    return owner;
+  };
+
+  for (const line of linesScan.rows) {
+    if (line.resourceId !== undefined) {
+      const resourceId = line.resourceId;
+      const resource = await getResourceById(ctx, {
+        organizationId: booking.organizationId,
+        resourceId,
+      });
+      if (!resource) {
+        throw new ConvexError("Resource not found in this organization");
+      }
+      if (resource.status !== "available") {
+        throw new ConvexError(
+          `Resource ${resource.name} is ${resource.status}`,
+        );
+      }
+      let ownedOccurrence: Doc<"occurrences"> | null = null;
+      if (
+        activeOccurrence?.resourceIds.includes(resource._id) &&
+        line.startsAt === activeOccurrence.startsAt &&
+        line.endsAt === activeOccurrence.endsAt
+      ) {
+        ownedOccurrence = activeOccurrence;
+      }
+      const occurrenceOwnsResource = ownedOccurrence !== null;
+      const credit =
+        occurrenceOwnsResource && !occurrenceCreditUsed.has(resource._id)
+          ? 1
+          : 0;
+      if (credit > 0) {
+        occurrenceCreditUsed.add(resource._id);
+      }
+      const unitsToValidate = Math.max(0, line.quantity - credit);
+      if (!occurrenceOwnsResource || unitsToValidate > 0) {
+        const activeLines = await listActiveBookingLinesForResourceWindow(ctx, {
+          organizationId: booking.organizationId,
+          resourceId: resource._id,
+          rangeStart: line.startsAt - 32 * DAY_MS,
+          rangeEndExclusive: line.endsAt,
+          excludeLineIds: ownLineIds,
+          limit: MAX_CAPACITY_WINDOWS,
+        });
+        if (activeLines.truncated) {
+          throw new ConvexError(
+            "Too many resource bookings to validate capacity for this window",
+          );
+        }
+        const quantified: QuantifiedWindow[] = [];
+        // One occurrence-owned unit is absorbed at most once per
+        // (bookingId, resourceId) within this capacity check, not per line.
+        const occurrenceCreditedBookings = new Set<Id<"bookings">>();
+        for (const existingLine of activeLines.rows) {
+          if (
+            existingLine.startsAt >= line.endsAt ||
+            existingLine.endsAt <= line.startsAt
+          ) {
+            continue;
+          }
+          if (
+            ownedOccurrence &&
+            existingLine.quantity > 0 &&
+            !occurrenceCreditedBookings.has(existingLine.bookingId)
+          ) {
+            const owner = await loadOwner(existingLine.bookingId);
+            if (
+              owner?.occurrenceId === ownedOccurrence._id &&
+              existingLine.startsAt === ownedOccurrence.startsAt &&
+              existingLine.endsAt === ownedOccurrence.endsAt
+            ) {
+              occurrenceCreditedBookings.add(existingLine.bookingId);
+              const excess = existingLine.quantity - 1;
+              if (excess > 0) {
+                quantified.push({
+                  startTime: existingLine.startsAt,
+                  endTime: existingLine.endsAt,
+                  quantity: excess,
+                });
+              }
+              continue;
+            }
+          }
+          quantified.push({
+            startTime: existingLine.startsAt,
+            endTime: existingLine.endsAt,
+            quantity: existingLine.quantity,
+          });
+        }
+        for (const priorWindow of reactivatedByResource.get(resource._id) ??
+          []) {
+          quantified.push(priorWindow);
+        }
+        const occurrenceScan = await listOccurrenceDocsByOrgWindow(ctx, {
+          organizationId: booking.organizationId,
+          rangeStart: line.startsAt - 32 * DAY_MS,
+          rangeEndExclusive: line.endsAt,
+          limit: MAX_CAPACITY_WINDOWS,
+        });
+        if (occurrenceScan.truncated) {
+          throw new ConvexError(
+            "Too many occurrence windows to validate resource capacity",
+          );
+        }
+        for (const occ of occurrenceScan.rows) {
+          if (
+            occ.status === "scheduled" &&
+            occ.resourceIds.includes(resource._id) &&
+            occ.startsAt < line.endsAt &&
+            line.startsAt < occ.endsAt
+          ) {
+            quantified.push({
+              startTime: occ.startsAt,
+              endTime: occ.endsAt,
+              quantity: 1,
+            });
+          }
+        }
+        if (
+          !canFitQuantity(
+            quantified,
+            { startTime: line.startsAt, endTime: line.endsAt },
+            unitsToValidate,
+            resource.quantityTotal,
+          )
+        ) {
+          throw new ConvexError(
+            `Resource ${resource.name} is over capacity for the requested window`,
+          );
+        }
+      }
+      const arr = reactivatedByResource.get(resource._id) ?? [];
+      arr.push({
+        startTime: line.startsAt,
+        endTime: line.endsAt,
+        quantity: unitsToValidate,
+      });
+      reactivatedByResource.set(resource._id, arr);
+    }
+    if (
+      booking.kind === "service_job" &&
+      booking.eventTypeId !== undefined &&
+      (line.kind === "time" ||
+        (line.kind === undefined &&
+          (line.unitName !== "unit" || line.rateCents > 0)))
+    ) {
+      const candidateLines = await ctx.db
+        .query("bookingLines")
+        .withIndex("by_org_start", (q) =>
+          q
+            .eq("organizationId", booking.organizationId)
+            .gte("startsAt", line.startsAt - MAX_LINE_DURATION_MS)
+            .lt("startsAt", line.endsAt),
+        )
+        .take(MAX_OVERLAP_LINES + 1);
+      if (candidateLines.length > MAX_OVERLAP_LINES) {
+        throw new ConvexError(
+          "Too many booking lines in this window to verify availability",
+        );
+      }
+      for (const other of candidateLines) {
+        if (other.organizationId !== booking.organizationId) continue;
+        if (other.bookingId === booking._id) continue;
+        if (other.startsAt >= line.endsAt || other.endsAt <= line.startsAt) {
+          continue;
+        }
+        const owner = await loadOwner(other.bookingId);
+        if (
+          !owner ||
+          owner.organizationId !== booking.organizationId ||
+          owner.eventTypeId !== booking.eventTypeId ||
+          owner.status === "cancelled" ||
+          owner.status === "rejected"
+        ) {
+          continue;
+        }
+        throw new ConvexError("This timeslot is already booked.");
+      }
+    }
+  }
+}
+
 /** Inputs for {@link transitionBooking}. */
 export interface TransitionBookingArgs {
   booking: Doc<"bookings">;
@@ -422,6 +672,7 @@ export interface TransitionBookingArgs {
   actorKind: BookingActorKind;
   actorProfileId: Id<"userProfile">;
   actorIsOrgAdmin?: boolean;
+  knownTotalPaidCents?: number;
 }
 
 /** Result of {@link transitionBooking}. */
@@ -492,10 +743,14 @@ export async function transitionBooking(
     );
   }
   if (to === "paid" && booking.totalCents > 0) {
-    const paid = await totalPaidCents(ctx, booking);
+    const paid =
+      args.knownTotalPaidCents ?? (await totalPaidCents(ctx, booking));
     if (paid < booking.totalCents) {
       throw new ConvexError("Booking is not fully paid");
     }
+  }
+  if (from === "cancelled" || from === "rejected") {
+    await assertReactivationCapacity(ctx, booking);
   }
 
   // Stock is allocated at APPROVAL for service jobs only (their workflow
@@ -579,16 +834,19 @@ export async function transitionBooking(
       registrationStatus = seat.status;
     }
   }
-  // Entering completed consumes any allocated stock permanently: clear the
-  // flag without a restore movement so later rewind+cancel cannot resurrect it.
+  // Entering completed from a non-paid state consumes any allocated stock
+  // permanently: clear the flag without a restore movement so later
+  // rewind+cancel cannot resurrect it. Refund reversals from paid must never
+  // newly mark stockConsumed.
   const finalStockAllocated = to === "completed" ? false : stockAllocated;
+  const consumesStock = to === "completed" && from !== "paid";
   const now = Date.now();
   const entersTerminal = ARCHIVE_TERMINAL_STATUSES.has(to);
   const leavesTerminal = ARCHIVE_TERMINAL_STATUSES.has(from) && !entersTerminal;
   await ctx.db.patch("bookings", booking._id, {
     status: to,
     stockAllocated: finalStockAllocated,
-    ...(to === "completed" ? { stockConsumed: true } : {}),
+    ...(consumesStock ? { stockConsumed: true } : {}),
     ...(entersTerminal
       ? { archivalDeadline: now + ARCHIVAL_DELAY_MS }
       : leavesTerminal
@@ -639,6 +897,7 @@ export async function transitionBooking(
             to: "paid",
             actorKind: "system",
             actorProfileId: args.actorProfileId,
+            knownTotalPaidCents: paid,
           });
           return {
             from,

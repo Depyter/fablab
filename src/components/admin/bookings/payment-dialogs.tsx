@@ -7,7 +7,7 @@ import type { Id } from "@convex/_generated/dataModel";
 import { useQueryClient } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
 import { LoaderCircle } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, type SubmitEvent, useState } from "react";
 import { toast } from "sonner";
 import { parsePesosToCents } from "@/components/admin/catalogue/format";
 import { cleanErrorMessage } from "@/components/admin/shared/errors";
@@ -52,7 +52,7 @@ export function RecordPaymentDialog({
   const [proofNote, setProofNote] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  async function handleSubmit(event: React.FormEvent) {
+  async function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     const amountCents = parsePesosToCents(amount);
     if (amountCents === null || amountCents <= 0) {
@@ -90,7 +90,12 @@ export function RecordPaymentDialog({
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>{trigger}</DialogTrigger>
       <DialogContent>
-        <form onSubmit={handleSubmit} className="grid gap-4">
+        <form
+          onSubmit={(event) => {
+            void handleSubmit(event);
+          }}
+          className="grid gap-4"
+        >
           <DialogHeader>
             <DialogTitle>Record payment</DialogTitle>
             <DialogDescription>
@@ -191,7 +196,7 @@ export function MarkPaidDialog({
   const [proof, setProof] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  async function handleSubmit(event: React.FormEvent) {
+  async function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!receiptString.trim()) {
       setError("A receipt number is required.");
@@ -230,7 +235,12 @@ export function MarkPaidDialog({
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>{trigger}</DialogTrigger>
       <DialogContent>
-        <form onSubmit={handleSubmit} className="grid gap-4">
+        <form
+          onSubmit={(event) => {
+            void handleSubmit(event);
+          }}
+          className="grid gap-4"
+        >
           <DialogHeader>
             <DialogTitle>Mark paid</DialogTitle>
             <DialogDescription>

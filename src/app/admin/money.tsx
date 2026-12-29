@@ -7,24 +7,28 @@ import { AdminRouteSkeleton } from "@/components/admin/shared/route-skeleton";
 export const Route = createFileRoute("/admin/money")({
   loader: async ({ context }) => {
     await Promise.allSettled([
-      context.queryClient.ensureQueryData(
-        convexQuery(api.reporting.exports.getOrgAnalyticsSummary, {}),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.bookings.bookings.listBookings, {
+      context.queryClient.query({
+        ...convexQuery(api.reporting.exports.getOrgAnalyticsSummary, {}),
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.bookings.bookings.listBookings, {
           status: "approved",
         }),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.bookings.bookings.listBookings, {
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.bookings.bookings.listBookings, {
           status: "pending",
         }),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.bookings.bookings.listBookings, {
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.bookings.bookings.listBookings, {
           status: "completed",
         }),
-      ),
+        staleTime: "static",
+      }),
     ]);
   },
   head: () => ({

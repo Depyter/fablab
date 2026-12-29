@@ -7,26 +7,32 @@ import { AdminRouteSkeleton } from "@/components/admin/shared/route-skeleton";
 export const Route = createFileRoute("/admin/settings")({
   loader: async ({ context }) => {
     await Promise.allSettled([
-      context.queryClient.ensureQueryData(
-        convexQuery(api.identity.organizations.getOrganization, {}),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.notify.settings.getNotificationSettings, {}),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.notify.templates.listNotificationTemplates, {}),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.notify.preferences.getMyNotificationPreferences, {}),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.webhooks.endpoints.listWebhookEndpoints, {}),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.events.occurrences.listUpcomingOccurrences, {
+      context.queryClient.query({
+        ...convexQuery(api.identity.organizations.getOrganization, {}),
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.notify.settings.getNotificationSettings, {}),
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.notify.templates.listNotificationTemplates, {}),
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.notify.preferences.getMyNotificationPreferences, {}),
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.webhooks.endpoints.listWebhookEndpoints, {}),
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.events.occurrences.listUpcomingOccurrences, {
           limit: 50,
         }),
-      ),
+        staleTime: "static",
+      }),
     ]);
   },
   head: () => ({

@@ -18,21 +18,6 @@ export function overlaps(a: TimeWindow, b: TimeWindow): boolean {
   return a.startTime < b.endTime && b.startTime < a.endTime;
 }
 
-export function overlapsAny(
-  candidate: TimeWindow,
-  existing: ReadonlyArray<TimeWindow>,
-): boolean {
-  return existing.some((w) => overlaps(candidate, w));
-}
-
-/** Returns the subset of `existing` windows conflicting with `candidate`. */
-export function findConflicts(
-  candidate: TimeWindow,
-  existing: ReadonlyArray<TimeWindow>,
-): TimeWindow[] {
-  return existing.filter((w) => overlaps(candidate, w));
-}
-
 /**
  * Weekday gate. Weekday is 0=Sunday..6=Saturday in lab time.
  * Undefined/empty `availableDays` means every day is allowed (legacy semantics).
@@ -62,17 +47,6 @@ export function remainingCapacity(capacity: number, used: number): number {
   assertCount(capacity, "capacity");
   assertCount(used, "used");
   return Math.max(0, capacity - used);
-}
-
-export function canAccept(
-  capacity: number,
-  used: number,
-  additional = 1,
-): boolean {
-  assertCount(capacity, "capacity");
-  assertCount(used, "used");
-  assertCount(additional, "additional");
-  return used + additional <= capacity;
 }
 
 // ---------------------------------------------------------------------------

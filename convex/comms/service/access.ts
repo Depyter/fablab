@@ -58,7 +58,7 @@ export async function removeOrgMemberCommsAccess(
   },
 ): Promise<{ removedMemberRows: number }> {
   let removedMemberRows = 0;
-  while (true) {
+  for (;;) {
     const rows = await ctx.db
       .query("commsMembers")
       .withIndex("by_org_user", (q) =>
@@ -306,7 +306,7 @@ export async function deleteMemberTraces(
   // Drain every presence row for this member/conversation and every read
   // cursor across every thread (not a capped sample). Loops are bounded per
   // query (100 rows) but continue until no matching rows remain.
-  while (true) {
+  for (;;) {
     const presenceRows = await ctx.db
       .query("commsPresence")
       .withIndex("by_conversation_user", (q) =>
@@ -323,7 +323,7 @@ export async function deleteMemberTraces(
 
   const threadIds = new Set<Id<"commsThreads">>(knownThreadIds ?? []);
   let cursor: string | null = null;
-  while (true) {
+  for (;;) {
     const page = await ctx.db
       .query("commsThreads")
       .withIndex("by_conversation", (q) =>
@@ -335,7 +335,7 @@ export async function deleteMemberTraces(
     cursor = page.continueCursor;
   }
   for (const threadId of threadIds) {
-    while (true) {
+    for (;;) {
       const readRows = await ctx.db
         .query("commsReads")
         .withIndex("by_thread_user", (q) =>

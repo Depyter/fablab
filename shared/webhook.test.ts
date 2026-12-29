@@ -5,7 +5,6 @@ import {
   sha256Hex,
   sha256HexBytes,
   signWebhookPayload,
-  validateResolvedAddresses,
   validateWebhookUrl,
   verifyWebhookSignature,
 } from "./webhook";
@@ -286,13 +285,17 @@ describe("webhook crypto kernel", () => {
       "https://[f000::1]/hook",
       "https://[fe00::1]/hook",
       "https://[::ffff:1:7f00:1]/hook",
-      // ALL trailing dots are stripped before literal/suffix checks.
+      // Double trailing dots and empty labels are invalid hostnames.
       "https://printer.local../hook",
       "https://localhost../hook",
       "https://foo.localhost.../hook",
       "https://server.test../hook",
       "https://127.0.0.1../hook",
       "https://metadata.google.internal../hook",
+      "https://example.com../hook",
+      "https://1..2/hook",
+      "https://.example.com/hook",
+      "https://example..com/hook",
       "https://example.localdomain/hook",
       "https://example.home.arpa/hook",
       "https://printer.lan/hook",
@@ -335,34 +338,32 @@ describe("webhook crypto kernel", () => {
     expect(validateWebhookUrl("https://192.175.49.1/hook")).toBe(
       "https://192.175.49.1/hook",
     );
-    expect(
-      validateResolvedAddresses("example.com", [
-        " 93.184.216.34 ",
-        " 2606:4700:4700::1111 ",
-      ]),
-    ).toEqual(["93.184.216.34", "2606:4700:4700::1111"]);
-    expect(() =>
-      validateResolvedAddresses("example.com", ["192.175.48.1"]),
-    ).toThrow(/blocked/);
-    // Resolved non-global-unicast IPv6 is blocked; public 2001:4860… is not.
+    expect(() => validateWebhookUrl("https://192.175.48.1/hook")).toThrow();
     for (const blocked of [
-      "4000::1",
-      "f000::1",
-      "fe00::1",
-      "::ffff:1:7f00:1",
+      "https://[4000::1]/hook",
+      "https://[f000::1]/hook",
+      "https://[fe00::1]/hook",
+      "https://[::ffff:1:7f00:1]/hook",
     ]) {
-      expect(
-        () => validateResolvedAddresses("example.com", [blocked]),
-        blocked,
-      ).toThrow(/blocked/);
+      expect(() => validateWebhookUrl(blocked), blocked).toThrow();
     }
-    expect(
-      validateResolvedAddresses("example.com", ["2001:4860:4860::8888"]),
-    ).toEqual(["2001:4860:4860::8888"]);
-    // A public host with trailing dots still validates (dots stripped for checks).
-    expect(validateWebhookUrl("https://example.com../hook")).toBe(
-      "https://example.com../hook",
+    expect(validateWebhookUrl("https://example.com./hook")).toBe(
+      "https://example.com./hook",
     );
+    expect(() => validateWebhookUrl("https://example.com../hook")).toThrow(
+      /empty labels/,
+    );
+  });
+
+  it("rejects non-canonical/octal/hex IPv4 literals fail-closed", () => {
+    for (const blocked of [
+      "https://0177.0.0.1/hook",
+      "https://012.000.000.001/hook",
+      "https://0x7f000001/hook",
+      "https://192.168.001.001/hook",
+    ]) {
+      expect(() => validateWebhookUrl(blocked), blocked).toThrow();
+    }
   });
 
   it("throws on invalid signing inputs", () => {

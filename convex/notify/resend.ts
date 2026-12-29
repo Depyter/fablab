@@ -97,39 +97,41 @@ function classifyResendError(error: unknown): ProviderError {
 }
 
 export function validateResendMessage(message: ResendEmailMessage): void {
-  if (typeof message !== "object" || message === null) {
+  const raw: unknown = message;
+  if (typeof raw !== "object" || raw === null) {
     throw new PermanentProviderError("Resend message is malformed", {
       provider: "resend",
     });
   }
-  if (typeof message.from !== "string" || message.from.length === 0) {
+  const record = raw as Record<string, unknown>;
+  if (typeof record.from !== "string" || record.from.length === 0) {
     throw new PermanentProviderError("Resend message requires a from address", {
       provider: "resend",
     });
   }
-  if (typeof message.to !== "string" || message.to.length === 0) {
+  if (typeof record.to !== "string" || record.to.length === 0) {
     throw new PermanentProviderError("Resend message requires a to address", {
       provider: "resend",
     });
   }
-  if (typeof message.subject !== "string") {
+  if (typeof record.subject !== "string") {
     throw new PermanentProviderError("Resend message requires a subject", {
       provider: "resend",
     });
   }
-  if (message.html !== undefined && typeof message.html !== "string") {
+  if (record.html !== undefined && typeof record.html !== "string") {
     throw new PermanentProviderError("Resend html must be a string", {
       provider: "resend",
     });
   }
-  if (message.text !== undefined && typeof message.text !== "string") {
+  if (record.text !== undefined && typeof record.text !== "string") {
     throw new PermanentProviderError("Resend text must be a string", {
       provider: "resend",
     });
   }
   if (
-    message.idempotencyKey !== undefined &&
-    typeof message.idempotencyKey !== "string"
+    record.idempotencyKey !== undefined &&
+    typeof record.idempotencyKey !== "string"
   ) {
     throw new PermanentProviderError("Resend idempotencyKey must be a string", {
       provider: "resend",
@@ -146,10 +148,11 @@ export async function sendResendMessage(
   sender: ResendSender,
   message: ResendEmailMessage,
 ): Promise<string> {
+  const rawSender: unknown = sender;
   if (
-    typeof sender !== "object" ||
-    sender === null ||
-    typeof sender.sendEmail !== "function"
+    typeof rawSender !== "object" ||
+    rawSender === null ||
+    typeof (rawSender as { sendEmail?: unknown }).sendEmail !== "function"
   ) {
     throw new PermanentProviderError("Resend sender is not configured", {
       provider: "resend",

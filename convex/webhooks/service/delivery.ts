@@ -2,11 +2,11 @@
 // access and delivery business rules (lease-based claim with fair pending/
 // failed quotas, endpoint/org/event eligibility, pre-send authorization,
 // cancellation, result recording with backoff/dead-letter/audit, and the
-// dispatch loop with signed HTTP POST + egress policy integration). Convex
-// endpoints in ../delivery.ts stay thin validator/delegation wrappers over
-// these functions; other domains should call the exported cross-domain
-// claim/record/authorize/cancel helpers instead of reading or writing
-// webhookDeliveries directly.
+// dispatch loop with signed HTTP POST, URL validation, manual redirects,
+// bounded timeout, and sanitized errors). Convex endpoints in ../delivery.ts
+// stay thin validator/delegation wrappers over these functions; other domains
+// should call the exported cross-domain claim/record/authorize/cancel helpers
+// instead of reading or writing webhookDeliveries directly.
 import { ConvexError } from "convex/values";
 import { retryBackoffSeconds } from "../../../shared/notifications";
 import {
@@ -25,27 +25,25 @@ import {
   isOrganizationActive,
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
-import {
-  createDefaultEgressResolver,
-  DEFAULT_EGRESS_DNS_TIMEOUT_MS,
-  type EgressFetchImpl,
-  fetchWithEgressPolicy,
-  type HostResolver,
-} from "../../lib/providers/egress";
+import { MAX_DATE_MS } from "../../lib/invariants";
+import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
+import { truncateUtf16Safe } from "../../lib/text";
 import {
   getWebhookEndpointForDelivery,
   webhookDeliveryRevision,
   webhookEndpointSubscribesToEvent,
 } from "./endpoints";
 
-type WriteDbCtx = Pick<MutationCtx, "db">;
-type ActionRunnerCtx = Pick<ActionCtx, "runMutation">;
+type WriteDbCtx = Pick<MutationCtx, "db"> &
+  Partial<Pick<MutationCtx, "scheduler">>;
+type ActionRunnerCtx = Pick<ActionCtx, "runMutation"> &
+  Partial<Pick<ActionCtx, "scheduler">>;
 
 /**
  * Typed webhook delivery worker configuration. Defaults preserve the
- * historical lease, retry, timeout, clock-grace, limit, and DNS-timeout
- * semantics; tests/operations can inspect these constants instead of relying
- * on scattered magic numbers.
+ * historical lease, retry, timeout, clock-grace, and limit semantics;
+ * tests/operations can inspect these constants instead of relying on
+ * scattered magic numbers.
  */
 export interface WebhookDeliveryConfig {
   readonly maxDeliveryAttempts: number;
@@ -56,7 +54,6 @@ export interface WebhookDeliveryConfig {
   readonly injectedClockGraceMs: number;
   readonly defaultLimit: number;
   readonly maxLimit: number;
-  readonly egressDnsTimeoutMs: number;
 }
 
 export const WEBHOOK_DELIVERY_CONFIG: WebhookDeliveryConfig = Object.freeze({
@@ -68,7 +65,6 @@ export const WEBHOOK_DELIVERY_CONFIG: WebhookDeliveryConfig = Object.freeze({
   injectedClockGraceMs: 1_000,
   defaultLimit: 50,
   maxLimit: 200,
-  egressDnsTimeoutMs: DEFAULT_EGRESS_DNS_TIMEOUT_MS,
 });
 
 /**
@@ -81,6 +77,21 @@ export const WEBHOOK_DELIVERY_CONFIG: WebhookDeliveryConfig = Object.freeze({
  */
 const CLAIM_SCAN_BATCH_SIZE = 100;
 const CLAIM_SCAN_MAX_ROWS_PER_STATUS = 10_000;
+/**
+ * Maximum leased rows parked forward per claim mutation so a leased due
+ * prefix cannot sit in front of later eligible rows forever while keeping
+ * write volume bounded. Parked rows are moved to their `leaseUntil` (the
+ * instant they become reclaimable anyway) and never past it.
+ */
+const CLAIM_LEASE_PARK_BATCH_SIZE = 1_000;
+const WEBHOOK_CONTINUATION_DELAY_MS = 1_000;
+
+function resolveFutureTimestamp(now: number, timestamp: number): number | null {
+  if (!Number.isFinite(now) || !Number.isFinite(timestamp)) return null;
+  if (now >= MAX_DATE_MS) return null;
+  const clamped = Math.min(MAX_DATE_MS, Math.trunc(timestamp));
+  return clamped > now ? clamped : null;
+}
 
 export interface ClaimedWebhookDelivery {
   _id: Id<"webhookDeliveries">;
@@ -116,6 +127,17 @@ export interface ClaimedWebhookDeliveries {
   deliveries: ClaimedWebhookDelivery[];
   endpoints: WebhookEndpointSecret[];
   cancelled?: number;
+  /**
+   * True when a bounded due scan stopped before proving no further due rows
+   * exist (candidate pool filled or scan cap reached), so callers should
+   * continue bounded work instead of waiting for the next wake/sweep.
+   */
+  truncated?: boolean;
+  /**
+   * Leased rows parked forward to their lease expiry so this claim could
+   * advance past a bounded leased prefix without busy-spinning it.
+   */
+  parkedLeased?: number;
 }
 
 export type RecordedDeliveryStatus =
@@ -148,47 +170,33 @@ export interface WebhookDeliveryDispatchResult {
   cancelled: number;
 }
 
+export type WebhookFetchImpl = (
+  input: string | URL | Request,
+  init?: RequestInit,
+) => Promise<Response>;
+
 /**
- * Optional egress transport/DNS injection for delivery dispatch. Every send
- * runs through `fetchWithEgressPolicy` (pure URL validation + DNS resolution
- * timeout + resolved-address special-use IP checks) before the HTTP request,
- * regardless of whether a resolver is supplied.
+ * Optional transport override for webhook delivery dispatch. Every send
+ * re-validates the URL via `validateWebhookUrl`, enforces `redirect: "manual"`,
+ * and bounds requests with `AbortSignal.timeout(webhookTimeoutMs)` as
+ * app-level defense-in-depth behind the infrastructure egress firewall/proxy.
  */
-export interface WebhookDeliveryEgressOptions {
-  resolver?: HostResolver;
-  fetchImpl?: EgressFetchImpl;
-  dnsTimeoutMs?: number;
+export interface WebhookDeliveryTransportOptions {
+  fetchImpl?: WebhookFetchImpl;
 }
 
-let testEgressOverride: WebhookDeliveryEgressOptions | null = null;
+let testFetchOverride: WebhookFetchImpl | null = null;
 
 /**
- * Test-only override for the dispatch action's egress resolver/fetch/DNS
- * timeout. Pass `null` to clear it and fall back to the production default.
- * The test harness in `test/helper.ts` explicitly installs a deterministic
- * resolver for suites that mock fetch; production code never installs one
- * based on NODE_ENV/VITEST or any other environment flag. Server callers that
- * invoke the service helper directly should pass `options` instead of
- * mutating this.
+ * Test-only override for the dispatch action's `fetch` transport. Pass `null`
+ * to clear it and fall back to global `fetch`. Server callers that invoke the
+ * service helper directly should pass `options.fetchImpl` instead of mutating
+ * this.
  */
-export function setWebhookDeliveryEgressForTests(
-  options: WebhookDeliveryEgressOptions | null,
+export function setWebhookDeliveryFetchForTests(
+  fetchImpl: WebhookFetchImpl | null,
 ): void {
-  testEgressOverride = options;
-}
-
-/**
- * Production/default resolver selection: always Node DNS when available, else
- * fetch-based DoH (see createDefaultEgressResolver). Deliberately no
- * environment-based test shortcut, so a leaked NODE_ENV=test/VITEST flag cannot
- * substitute a fixed public address for real resolution of internal hostnames.
- * A resolver failure fails closed — there is no URL-only bypass for hostname
- * endpoints. Residual DNS rebinding remains because the HTTP connection
- * re-resolves unless a pinned fetchImpl/proxy is used, so platform-level
- * outbound egress controls remain required.
- */
-function defaultEgressResolver(): HostResolver {
-  return createDefaultEgressResolver();
+  testFetchOverride = fetchImpl;
 }
 
 function claimLeaseDuration(limit: number): number {
@@ -239,7 +247,7 @@ async function cancelDeliveryRow(
     action: "webhookDelivery.cancelled",
     targetType: "webhookDelivery",
     targetId: delivery._id,
-    details: `${delivery.eventType} ${reason}`.slice(0, 500),
+    details: truncateUtf16Safe(`${delivery.eventType} ${reason}`, 500),
   });
 }
 
@@ -254,10 +262,15 @@ async function cancelDeliveryRow(
 export async function claimDueWebhookDeliveries(
   ctx: WriteDbCtx,
   args: { limit: number; now: number },
+  options: { scanMaxRows?: number } = {},
 ): Promise<ClaimedWebhookDeliveries> {
   assertLimit(args.limit);
   if (!Number.isSafeInteger(args.now)) {
     throw new ConvexError("now must be an epoch-ms safe integer");
+  }
+  const scanMaxRows = options.scanMaxRows ?? CLAIM_SCAN_MAX_ROWS_PER_STATUS;
+  if (!Number.isSafeInteger(scanMaxRows) || scanMaxRows < 1) {
+    throw new ConvexError("scanMaxRows must be a positive safe integer");
   }
   // Candidate pool size per status (unchanged from the former single-scan
   // `scanLimit`): enough unleased rows to absorb eligibility cancellations
@@ -269,8 +282,15 @@ export async function claimDueWebhookDeliveries(
     1000,
     Math.max(args.limit * 4, args.limit + 50),
   );
-  const loadEligible = async (status: "pending" | "failed") => {
+  const loadEligible = async (
+    status: "pending" | "failed",
+  ): Promise<{
+    rows: Array<Doc<"webhookDeliveries">>;
+    truncated: boolean;
+    parkedLeased: number;
+  }> => {
     const collected: Array<Doc<"webhookDeliveries">> = [];
+    const parkCandidates: Array<Doc<"webhookDeliveries">> = [];
     // Belt-and-suspenders dedupe: the strictly-advancing cursor already
     // guarantees each row is scanned once, and leases are only patched
     // after both status scans complete, so a row leased by this claim can
@@ -282,14 +302,10 @@ export async function claimDueWebhookDeliveries(
       id: Id<"webhookDeliveries">;
     } | null = null;
     let scanned = 0;
-    while (
-      scanned < CLAIM_SCAN_MAX_ROWS_PER_STATUS &&
-      collected.length < candidateTarget
-    ) {
-      const batchSize = Math.min(
-        CLAIM_SCAN_BATCH_SIZE,
-        CLAIM_SCAN_MAX_ROWS_PER_STATUS - scanned,
-      );
+    let truncated = false;
+    let exhausted = false;
+    while (scanned < scanMaxRows && collected.length < candidateTarget) {
+      const batchSize = Math.min(CLAIM_SCAN_BATCH_SIZE, scanMaxRows - scanned);
       let batch: Array<Doc<"webhookDeliveries">>;
       if (cursor === null) {
         batch = await ctx.db
@@ -341,30 +357,83 @@ export async function claimDueWebhookDeliveries(
           batch.push(...laterNext);
         }
       }
-      if (batch.length === 0) break;
+      if (batch.length === 0) {
+        exhausted = true;
+        break;
+      }
       scanned += batch.length;
+      let reachedTarget = false;
       for (const row of batch) {
         if (seenIds.has(row._id)) continue;
         seenIds.add(row._id);
         if (row.leaseUntil !== undefined && row.leaseUntil > args.now) {
+          if (parkCandidates.length < CLAIM_LEASE_PARK_BATCH_SIZE) {
+            parkCandidates.push(row);
+          }
           continue;
         }
         collected.push(row);
-        if (collected.length >= candidateTarget) break;
+        if (collected.length >= candidateTarget) {
+          reachedTarget = true;
+          break;
+        }
       }
       const lastRow = batch[batch.length - 1];
-      if (lastRow === undefined) break;
+      if (lastRow === undefined) {
+        exhausted = true;
+        break;
+      }
       cursor = {
         nextAttemptAt: lastRow.nextAttemptAt,
         creationTime: lastRow._creationTime,
         id: lastRow._id,
       };
-      if (batch.length < batchSize) break;
+      if (reachedTarget) {
+        truncated = true;
+        break;
+      }
+      if (batch.length < batchSize) {
+        exhausted = true;
+        break;
+      }
+      if (scanned >= scanMaxRows) {
+        truncated = true;
+        break;
+      }
     }
-    return collected.sort(compareDue);
+    if (!exhausted && !truncated) {
+      truncated = true;
+    }
+    // Advance past a leased prefix only when the bounded scan was blocked
+    // before reaching enough eligible rows. Parking to `leaseUntil` keeps
+    // rows out of the due scan until they are reclaimable anyway without
+    // touching their active lease token; each call moves a bounded batch so
+    // repeated calls make forward progress instead of spinning on row 1.
+    let parkedLeased = 0;
+    if (truncated && collected.length < candidateTarget) {
+      for (const row of parkCandidates) {
+        const leaseUntil = row.leaseUntil;
+        if (leaseUntil === undefined || leaseUntil <= args.now) continue;
+        const parkedAt = Math.min(MAX_DATE_MS, Math.trunc(leaseUntil));
+        if (parkedAt <= args.now || row.nextAttemptAt === parkedAt) continue;
+        await ctx.db.patch("webhookDeliveries", row._id, {
+          nextAttemptAt: parkedAt,
+        });
+        parkedLeased++;
+      }
+    }
+    return {
+      rows: collected.sort(compareDue),
+      truncated,
+      parkedLeased,
+    };
   };
-  const pendingRows = await loadEligible("pending");
-  const failedRows = await loadEligible("failed");
+  const pendingScan = await loadEligible("pending");
+  const failedScan = await loadEligible("failed");
+  const pendingRows = pendingScan.rows;
+  const failedRows = failedScan.rows;
+  const truncated = pendingScan.truncated || failedScan.truncated;
+  const parkedLeased = pendingScan.parkedLeased + failedScan.parkedLeased;
 
   const orgCache = new Map<
     Id<"organizations">,
@@ -494,7 +563,10 @@ export async function claimDueWebhookDeliveries(
   }
   selected.sort(compareDue);
 
-  const leaseUntil = args.now + claimLeaseDuration(args.limit);
+  const leaseUntil = Math.min(
+    MAX_DATE_MS,
+    args.now + claimLeaseDuration(args.limit),
+  );
   for (const row of selected) {
     await ctx.db.patch("webhookDeliveries", row._id, { leaseUntil });
   }
@@ -526,6 +598,8 @@ export async function claimDueWebhookDeliveries(
     })),
     endpoints,
     cancelled,
+    ...(truncated ? { truncated: true } : {}),
+    ...(parkedLeased > 0 ? { parkedLeased } : {}),
   };
 }
 
@@ -640,7 +714,7 @@ export async function cancelWebhookDelivery(
   await cancelDeliveryRow(
     ctx,
     delivery,
-    args.reason.trim().slice(0, 300) || "Cancelled",
+    truncateUtf16Safe(args.reason.trim(), 300) || "Cancelled",
   );
   return { cancelled: true };
 }
@@ -735,13 +809,23 @@ export async function recordWebhookDeliveryResult(
       stale: false,
     };
   }
-  const baseError = (
+  const baseError = truncateUtf16Safe(
     args.error?.trim() ||
-    (args.statusCode !== undefined
-      ? `HTTP ${args.statusCode}`
-      : "Webhook delivery failed")
-  ).slice(0, 500);
-  if (attempt >= WEBHOOK_DELIVERY_CONFIG.maxDeliveryAttempts) {
+      (args.statusCode !== undefined
+        ? `HTTP ${args.statusCode}`
+        : "Webhook delivery failed"),
+    500,
+  );
+  const backoffMs =
+    attempt >= WEBHOOK_DELIVERY_CONFIG.maxDeliveryAttempts
+      ? null
+      : retryBackoffSeconds(delivery.attempts) * 1000;
+  const retryAt =
+    backoffMs === null ? null : resolveFutureTimestamp(now, now + backoffMs);
+  if (
+    attempt >= WEBHOOK_DELIVERY_CONFIG.maxDeliveryAttempts ||
+    retryAt === null
+  ) {
     const lastError = `dead-lettered after ${attempt} attempts: ${baseError}`;
     await ctx.db.patch("webhookDeliveries", delivery._id, {
       status: "deadLetter",
@@ -755,8 +839,8 @@ export async function recordWebhookDeliveryResult(
       action: "webhookDelivery.deadLettered",
       targetType: "webhookDelivery",
       targetId: delivery._id,
-      details: `${delivery.eventType} attempts=${attempt} ${baseError}`.slice(
-        0,
+      details: truncateUtf16Safe(
+        `${delivery.eventType} attempts=${attempt} ${baseError}`,
         500,
       ),
     });
@@ -768,21 +852,27 @@ export async function recordWebhookDeliveryResult(
       stale: false,
     };
   }
-  const backoffMs = retryBackoffSeconds(delivery.attempts) * 1000;
   await ctx.db.patch("webhookDeliveries", delivery._id, {
     status: "failed",
     attempts: attempt,
     lastError: baseError,
-    nextAttemptAt: now + backoffMs,
+    nextAttemptAt: retryAt,
     leaseUntil: undefined,
   });
+  if (ctx.scheduler && backoffMs !== null) {
+    await ctx.scheduler.runAfter(
+      Math.max(1_000, backoffMs),
+      internal.webhooks.delivery.dispatchDueWebhookDeliveries,
+      {},
+    );
+  }
   await writeAudit(ctx, {
     organizationId: delivery.organizationId,
     action: "webhookDelivery.failed",
     targetType: "webhookDelivery",
     targetId: delivery._id,
-    details: `${delivery.eventType} attempt=${attempt} ${baseError}`.slice(
-      0,
+    details: truncateUtf16Safe(
+      `${delivery.eventType} attempt=${attempt} ${baseError}`,
       500,
     ),
   });
@@ -795,38 +885,17 @@ export async function recordWebhookDeliveryResult(
   };
 }
 
-async function postWebhookDelivery(params: {
-  url: string;
-  init: RequestInit;
-  resolver: HostResolver;
-  fetchImpl?: EgressFetchImpl;
-  dnsTimeoutMs: number;
-}): Promise<Response> {
-  // Always enforce resolved-IP validation before the outbound request. There
-  // is deliberately no URL-only fallback for hostname endpoints: resolver or
-  // DoH failures reject before fetchImpl is invoked.
-  return await fetchWithEgressPolicy(params.url, params.resolver, {
-    init: params.init,
-    timeoutMs: params.dnsTimeoutMs,
-    ...(params.fetchImpl !== undefined ? { fetchImpl: params.fetchImpl } : {}),
-  });
-}
-
 /**
  * Dispatch due webhook deliveries: claim leased rows, authorize each against
- * the current endpoint snapshot, validate URL + DNS egress policy, POST the
- * signed envelope with event/id/delivery/signature headers, and record each
- * attempt with fresh per-delivery clock semantics. Resolver/fetch injection
- * is available through `options` or the test hook above; when no resolver is
- * configured, Node runtimes use node:dns and non-Node Convex isolates use
- * fetch-based DNS-over-HTTPS. Environment flags never select a test resolver;
- * mocked-fetch suites install the deterministic test resolver explicitly via
- * test/helper.ts (or per test through setWebhookDeliveryEgressForTests).
+ * the current endpoint snapshot, re-validate the target URL as app-level
+ * defense-in-depth (behind infrastructure egress controls), POST the signed
+ * envelope with `redirect: "manual"` and a bounded timeout, and record each
+ * attempt with fresh per-delivery clock semantics and sanitized errors.
  */
 export async function dispatchDueWebhookDeliveries(
   ctx: ActionRunnerCtx,
   args: { limit?: number; now?: number },
-  options: WebhookDeliveryEgressOptions = {},
+  options: WebhookDeliveryTransportOptions = {},
 ): Promise<WebhookDeliveryDispatchResult> {
   const limit = args.limit ?? WEBHOOK_DELIVERY_CONFIG.defaultLimit;
   assertLimit(limit);
@@ -849,13 +918,12 @@ export async function dispatchDueWebhookDeliveries(
     { limit, now: claimNow },
   );
 
-  const egress: WebhookDeliveryEgressOptions = {
-    ...(testEgressOverride ?? {}),
-    ...options,
-  };
-  const resolver = egress.resolver ?? defaultEgressResolver();
-  const dnsTimeoutMs =
-    egress.dnsTimeoutMs ?? WEBHOOK_DELIVERY_CONFIG.egressDnsTimeoutMs;
+  const fetchImpl: WebhookFetchImpl | undefined =
+    options.fetchImpl ??
+    testFetchOverride ??
+    (typeof fetch === "function"
+      ? (input, init) => fetch(input, init)
+      : undefined);
 
   const endpointById = new Map(
     claimed.endpoints.map((endpoint) => [endpoint._id, endpoint]),
@@ -924,28 +992,23 @@ export async function dispatchDueWebhookDeliveries(
             timestamp,
             body,
           );
-          const response = await postWebhookDelivery({
-            url: targetUrl,
-            init: {
-              method: "POST",
-              headers: {
-                "content-type": "application/json",
-                [WEBHOOK_SIGNATURE_HEADER]: signature,
-                [WEBHOOK_EVENT_HEADER]: delivery.eventType,
-                [WEBHOOK_EVENT_ID_HEADER]: delivery.eventId,
-                [WEBHOOK_DELIVERY_HEADER]: delivery._id,
-              },
-              body,
-              redirect: "manual",
-              signal: AbortSignal.timeout(
-                WEBHOOK_DELIVERY_CONFIG.webhookTimeoutMs,
-              ),
+          if (fetchImpl === undefined) {
+            throw new Error("fetch is not available");
+          }
+          const response = await fetchImpl(targetUrl, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              [WEBHOOK_SIGNATURE_HEADER]: signature,
+              [WEBHOOK_EVENT_HEADER]: delivery.eventType,
+              [WEBHOOK_EVENT_ID_HEADER]: delivery.eventId,
+              [WEBHOOK_DELIVERY_HEADER]: delivery._id,
             },
-            resolver,
-            ...(egress.fetchImpl !== undefined
-              ? { fetchImpl: egress.fetchImpl }
-              : {}),
-            dnsTimeoutMs,
+            body,
+            redirect: "manual",
+            signal: AbortSignal.timeout(
+              WEBHOOK_DELIVERY_CONFIG.webhookTimeoutMs,
+            ),
           });
           statusCode = response.status;
           const okStatus = statusCode >= 200 && statusCode < 300;
@@ -957,7 +1020,10 @@ export async function dispatchDueWebhookDeliveries(
                 : `HTTP ${statusCode}`;
           }
         } catch (e) {
-          error = e instanceof Error ? e.message : String(e);
+          error = sanitizeProviderErrorMessage(
+            e instanceof Error ? e.message : String(e),
+            { fallback: "Webhook delivery failed", maxLength: 500 },
+          );
         }
       }
     }
@@ -978,6 +1044,22 @@ export async function dispatchDueWebhookDeliveries(
     else if (result.status === "deadLetter") deadLettered++;
     else failed++;
   }
+  const madeProgress = delivered + failed + deadLettered + cancelled > 0;
+  const fullBatch = claimed.deliveries.length >= limit;
+  const truncated = claimed.truncated === true;
+  const parkedLeased = claimed.parkedLeased ?? 0;
+  const continuedBoundedScan = truncated && (madeProgress || parkedLeased > 0);
+  if (
+    ctx.scheduler &&
+    (madeProgress || parkedLeased > 0) &&
+    (fullBatch || continuedBoundedScan)
+  ) {
+    await ctx.scheduler.runAfter(
+      WEBHOOK_CONTINUATION_DELAY_MS,
+      internal.webhooks.delivery.dispatchDueWebhookDeliveries,
+      {},
+    );
+  }
   return {
     processed: claimed.deliveries.length,
     delivered,
@@ -985,4 +1067,25 @@ export async function dispatchDueWebhookDeliveries(
     deadLettered,
     cancelled,
   };
+}
+
+/** O(1) due probe used by the hourly recovery sweep (single-row index peeks). */
+export async function hasDueWebhookDeliveries(
+  ctx: { db: MutationCtx["db"] },
+  now: number,
+): Promise<boolean> {
+  const pending = await ctx.db
+    .query("webhookDeliveries")
+    .withIndex("by_status_next", (q) =>
+      q.eq("status", "pending").lte("nextAttemptAt", now),
+    )
+    .take(1);
+  if (pending.length > 0) return true;
+  const failed = await ctx.db
+    .query("webhookDeliveries")
+    .withIndex("by_status_next", (q) =>
+      q.eq("status", "failed").lte("nextAttemptAt", now),
+    )
+    .take(1);
+  return failed.length > 0;
 }

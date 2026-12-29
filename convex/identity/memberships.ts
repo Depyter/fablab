@@ -60,7 +60,7 @@ export const revokeInvitation = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "member.invite");
-    return await revokeInvitationService(ctx, {
+    await revokeInvitationService(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
       invitationId: args.invitationId,
@@ -106,7 +106,7 @@ export const updateMemberRole = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "member.role");
-    return await updateMemberRoleService(ctx, {
+    await updateMemberRoleService(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
       actorIsOwner: actorIsOwner(ctx.actor),
@@ -123,7 +123,7 @@ export const removeMember = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "member.remove");
-    return await removeMemberService(ctx, {
+    await removeMemberService(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
       actorIsOwner: actorIsOwner(ctx.actor),
@@ -139,7 +139,7 @@ export const suspendMember = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "member.suspend");
-    return await suspendMemberService(ctx, {
+    await suspendMemberService(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
       actorIsOwner: actorIsOwner(ctx.actor),
@@ -155,7 +155,7 @@ export const unsuspendMember = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "member.unsuspend");
-    return await unsuspendMemberService(ctx, {
+    await unsuspendMemberService(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
       actorIsOwner: actorIsOwner(ctx.actor),

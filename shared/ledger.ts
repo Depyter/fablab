@@ -1,5 +1,5 @@
-// Pure ledger/integrity primitives: stock movements over integer
-// milli-units, idempotency-key retention, and shallow audit diffs.
+// Pure ledger primitives: stock movements over integer milli-units and
+// derived stock status.
 
 export type StockStatus = "IN_STOCK" | "LOW_STOCK" | "OUT_OF_STOCK";
 
@@ -34,6 +34,14 @@ export function deriveStockStatus(
   stockMilli: number,
   reorderThresholdMilli?: number,
 ): StockStatus {
+  if (
+    reorderThresholdMilli !== undefined &&
+    (!Number.isSafeInteger(reorderThresholdMilli) || reorderThresholdMilli < 0)
+  ) {
+    throw new Error(
+      `reorderThresholdMilli must be a non-negative safe integer, got ${reorderThresholdMilli}`,
+    );
+  }
   if (stockMilli <= 0) return "OUT_OF_STOCK";
   if (
     reorderThresholdMilli !== undefined &&
@@ -41,42 +49,4 @@ export function deriveStockStatus(
   )
     return "LOW_STOCK";
   return "IN_STOCK";
-}
-
-export interface SeenKey {
-  key: string;
-  seenAt: number;
-}
-
-/** Retains idempotency keys younger than the TTL (for replay-safe handlers). */
-export function pruneIdempotencyKeys(
-  keys: SeenKey[],
-  now: number,
-  ttlMs: number,
-): SeenKey[] {
-  if (!Number.isInteger(ttlMs) || ttlMs < 0)
-    throw new Error("ttlMs must be a non-negative integer");
-  return keys.filter((k) => now - k.seenAt < ttlMs);
-}
-
-export interface FieldChange {
-  key: string;
-  from: unknown;
-  to: unknown;
-}
-
-/** Shallow diff over own enumerable keys, for audit events. Missing keys read as undefined. */
-export function diffObjects(
-  before: Record<string, unknown>,
-  after: Record<string, unknown>,
-): FieldChange[] {
-  const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
-  const changes: FieldChange[] = [];
-  for (const key of [...keys].sort()) {
-    const from = before[key];
-    const to = after[key];
-    if (JSON.stringify(from) !== JSON.stringify(to))
-      changes.push({ key, from, to });
-  }
-  return changes;
 }

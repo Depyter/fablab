@@ -11,6 +11,10 @@ import {
   resolveUploadMetadata,
   validateUploadMetadata,
 } from "../convex/filesGateway/files";
+import {
+  getEligibleStorageUrl,
+  resolveFileRefForStorageId,
+} from "../convex/filesGateway/service";
 import { flushScheduledFunctions, setupUsers } from "./helper";
 
 const openaiMock = vi.hoisted(() => ({
@@ -937,6 +941,119 @@ describe("files gateway moderation action", () => {
   });
 });
 
+describe("files gateway storage URL eligibility sibling safety", () => {
+  test("a clean record cannot leak a storage URL when a flagged or pending sibling shares the blob", async () => {
+    const ctx = await setupUsers();
+    const cleanStorage = await storeBlob(ctx, PNG_BYTES, "image/png");
+    await insertFile(ctx, {
+      storageId: cleanStorage,
+      uploadedBy: ctx.makerId,
+      originalName: "clean.png",
+      moderationStatus: "clean",
+    });
+    expect(
+      await ctx.t.run((c) =>
+        getEligibleStorageUrl(c, { storageId: cleanStorage }),
+      ),
+    ).toEqual(expect.any(String));
+
+    // Older clean record first, then a flagged sibling on the same blob: the
+    // old `.first()` lookup served the clean record and leaked the blob.
+    await insertFile(ctx, {
+      storageId: cleanStorage,
+      uploadedBy: ctx.makerId,
+      originalName: "clean.png",
+      status: "flagged",
+      moderationStatus: "flagged",
+    });
+    expect(
+      await ctx.t.run((c) =>
+        getEligibleStorageUrl(c, { storageId: cleanStorage }),
+      ),
+    ).toBeNull();
+
+    // Any ineligible sibling (pending, failed, skipped without bypass) also
+    // blocks the blob for both getEligibleStorageUrl and resolveFileRefForStorageId.
+    const pendingStorage = await storeBlob(ctx, PNG_BYTES, "image/png");
+    await insertFile(ctx, {
+      storageId: pendingStorage,
+      uploadedBy: ctx.makerId,
+      originalName: "clean-2.png",
+      moderationStatus: "clean",
+    });
+    await insertFile(ctx, {
+      storageId: pendingStorage,
+      uploadedBy: ctx.makerId,
+      originalName: "pending-2.png",
+      moderationStatus: "pending",
+    });
+    expect(
+      await ctx.t.run((c) =>
+        getEligibleStorageUrl(c, { storageId: pendingStorage }),
+      ),
+    ).toBeNull();
+    const pendingRef = await ctx.t.run((c) =>
+      resolveFileRefForStorageId(c, pendingStorage),
+    );
+    expect(pendingRef).not.toBeNull();
+    expect(pendingRef?.url).toBeNull();
+
+    // Clean + flagged sibling fails closed (returns null) in resolveFileRefForStorageId too.
+    expect(
+      await ctx.t.run((c) => resolveFileRefForStorageId(c, cleanStorage)),
+    ).toBeNull();
+
+    // Failed and skipped (without bypass) siblings also block URL serving.
+    for (const badStatus of ["failed", "skipped"] as const) {
+      const storage = await storeBlob(ctx, PNG_BYTES, "image/png");
+      await insertFile(ctx, {
+        storageId: storage,
+        uploadedBy: ctx.makerId,
+        originalName: `clean-${badStatus}.png`,
+        moderationStatus: "clean",
+      });
+      await insertFile(ctx, {
+        storageId: storage,
+        uploadedBy: ctx.makerId,
+        originalName: `bad-${badStatus}.png`,
+        moderationStatus: badStatus,
+      });
+      expect(
+        await ctx.t.run((c) =>
+          getEligibleStorageUrl(c, { storageId: storage }),
+        ),
+      ).toBeNull();
+      const ref = await ctx.t.run((c) =>
+        resolveFileRefForStorageId(c, storage),
+      );
+      expect(ref?.url).toBeNull();
+    }
+
+    // Overflow (>200 siblings) fails closed by returning null (never throwing).
+    const overflowStorage = await storeBlob(ctx, PNG_BYTES, "image/png");
+    await ctx.t.run(async (c) => {
+      for (let i = 0; i < 201; i++) {
+        await c.db.insert("fileRecords", {
+          storageId: overflowStorage,
+          uploadedBy: ctx.makerId,
+          originalName: `copy-${i}.png`,
+          mimeType: "image/png",
+          status: "pending",
+          moderationStatus: "clean",
+        });
+      }
+    });
+    expect(
+      await ctx.t.run((c) =>
+        getEligibleStorageUrl(c, { storageId: overflowStorage }),
+      ),
+    ).toBeNull();
+    expect(
+      await ctx.t.run((c) => resolveFileRefForStorageId(c, overflowStorage)),
+    ).toBeNull();
+  });
+});
+
 describe("files gateway claim release helpers", () => {
   test("releaseGatewayFileClaims releases matching claims idempotently and allows re-claim by another entity", async () => {
     const ctx = await setupUsers();
@@ -1084,6 +1201,77 @@ describe("files gateway claim release helpers", () => {
     expect(await getFile(ctx, fileA)).toMatchObject({ status: "pending" });
     expect(await getFile(ctx, fileB)).toMatchObject({ status: "pending" });
     expect(await blobExists(ctx, storageId)).toBe(true);
+  });
+});
+
+describe("files gateway cross-tenant platform-admin access", () => {
+  test("platform.admin outside the record org cannot read URL or metadata despite privilege", async () => {
+    const ctx = await setupUsers();
+    const orgA = await createOrg(ctx, "Files Admin Org A");
+    const orgB = await createOrg(ctx, "Files Admin Org B");
+    const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
+    const fileId = await insertFile(ctx, {
+      storageId,
+      uploadedBy: ctx.harleyId,
+      organizationId: orgB,
+      originalName: "org-b-secret.png",
+      moderationStatus: "clean",
+    });
+    const unauthorized = /Unauthorized: you do not have access to this file\./;
+
+    // Orgless platform.admin: no membership on the target record's org.
+    await expect(
+      ctx.tAera.query(api.filesGateway.files.getFileUrl, { fileId }),
+    ).rejects.toThrow(unauthorized);
+    expect(
+      await ctx.tAera.query(api.filesGateway.files.getFileStatuses, {
+        fileIds: [fileId],
+      }),
+    ).toEqual([]);
+
+    // Platform admin who is a member of Org A only: still denied Org B data.
+    await inviteMember(
+      ctx,
+      orgA,
+      "delivered+aera@resend.dev",
+      "member",
+      ctx.tAera,
+    );
+    await expect(
+      ctx.tAera.query(api.filesGateway.files.getFileUrl, { fileId }),
+    ).rejects.toThrow(unauthorized);
+    expect(
+      await ctx.tAera.query(api.filesGateway.files.getFileStatuses, {
+        fileIds: [fileId],
+      }),
+    ).toEqual([]);
+
+    // Active membership in Org B restores platform-admin access to Org B files.
+    await inviteMember(
+      ctx,
+      orgB,
+      "delivered+aera@resend.dev",
+      "member",
+      ctx.tAera,
+    );
+    await expect(
+      ctx.tAera.query(api.filesGateway.files.getFileUrl, {
+        organizationId: orgB,
+        fileId,
+      }),
+    ).resolves.toEqual(expect.any(String));
+    expect(
+      await ctx.tAera.query(api.filesGateway.files.getFileStatuses, {
+        organizationId: orgB,
+        fileIds: [fileId],
+      }),
+    ).toEqual([
+      expect.objectContaining({
+        fileId,
+        fileName: "org-b-secret.png",
+        moderationStatus: "clean",
+      }),
+    ]);
   });
 });
 

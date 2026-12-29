@@ -7,7 +7,8 @@
 // Visibility: files tagged with the staff organization, plus untagged
 // (pre-claim) uploads by active, unsuspended members whose DEFAULT active
 // organization (oldest active membership in an active org, mirroring authz)
-// is the staff organization. Platform admins retain visibility. Untagged
+// is the staff organization. Platform admins follow the same uploader
+// default-org rule for untagged uploads (no foreign-org bypass). Untagged
 // uploads whose uploader belongs to multiple orgs are therefore not visible
 // to staff of a non-default org. Files tagged with another organization are
 // never visible.
@@ -85,14 +86,14 @@ export interface StaffRecordVisibilityArgs {
  * True when staff of `organizationId` may see `record` in the moderation
  * queue. Org-tagged records are visible only to their own organization.
  * Untagged pre-claim uploads are hidden when the uploader profile is missing
- * or currently suspended, visible to platform admins, and otherwise visible
- * only to staff of the uploader's default active organization.
+ * or currently suspended, and visible only to staff of the uploader's default
+ * active organization (platform admins included; no foreign-org bypass).
  */
 export async function canStaffSeeRecord(
   ctx: DbCtx,
   args: StaffRecordVisibilityArgs,
 ): Promise<boolean> {
-  const { organizationId, actorIsPlatformAdmin, record } = args;
+  const { organizationId, record } = args;
   if (record.organizationId !== undefined) {
     return record.organizationId === organizationId;
   }
@@ -103,12 +104,10 @@ export async function canStaffSeeRecord(
   if (!uploader || isProfileSuspendedProfile(uploader)) {
     return false;
   }
-  if (actorIsPlatformAdmin) {
-    return true;
-  }
   // Untagged upload visibility is pinned to the uploader's default active
   // organization so staff of one org cannot browse another org's untagged
-  // uploads merely because the uploader is also a member there.
+  // uploads merely because the uploader is also a member there. Platform
+  // admins are scoped identically for untagged records.
   const defaultMembership =
     await resolveDefaultOrganizationMembershipForProfile(
       ctx,
@@ -259,12 +258,12 @@ export interface StaffInboxFilesAttentionProjection {
  * through `by_org` plus untagged pre-claim uploads through `by_status`
  * (`flagged` and `pending`), each capped at `scanLimit` rows (default 200).
  * Counts describe the bounded scan windows and `countsCapped` flags a hit cap
- * (`length >= scanLimit`); `truncated` also reports when the combined visible
+ * (`rows.length > scanLimit` via `+1` look-ahead); `truncated` also reports when the combined visible
  * flagged set exceeds `recentLimit` rows (default 10). Untagged uploads are
  * included only when staff can see the record via the files-gateway visibility
- * rule (uploader exists/unsuspended, uploader default active org matches the
- * queried org, or platform admin). Tagged files from another organization are
- * never included. Returned rows never expose storage ids.
+ * rule (uploader exists/unsuspended and uploader default active org matches
+ * the queried org, including for platform admins). Tagged files from another
+ * organization are never included. Returned rows never expose storage ids.
  */
 export async function getStaffInboxFilesAttentionProjection(
   ctx: DbCtx,
@@ -282,25 +281,28 @@ export async function getStaffInboxFilesAttentionProjection(
     "recentLimit",
     MAX_INBOX_FLAGGED_RECENT_LIMIT,
   );
-  const taggedFiles = await ctx.db
+  const taggedFileRows = await ctx.db
     .query("fileRecords")
     .withIndex("by_org", (q) => q.eq("organizationId", args.organizationId))
     .order("desc")
-    .take(scanLimit);
-  const untaggedFlaggedCandidates = await ctx.db
+    .take(scanLimit + 1);
+  const untaggedFlaggedRows = await ctx.db
     .query("fileRecords")
     .withIndex("by_status", (q) => q.eq("status", "flagged"))
     .order("desc")
-    .take(scanLimit);
-  const untaggedPendingCandidates = await ctx.db
+    .take(scanLimit + 1);
+  const untaggedPendingRows = await ctx.db
     .query("fileRecords")
     .withIndex("by_status", (q) => q.eq("status", "pending"))
     .order("desc")
-    .take(scanLimit);
+    .take(scanLimit + 1);
   const countsCapped =
-    taggedFiles.length >= scanLimit ||
-    untaggedFlaggedCandidates.length >= scanLimit ||
-    untaggedPendingCandidates.length >= scanLimit;
+    taggedFileRows.length > scanLimit ||
+    untaggedFlaggedRows.length > scanLimit ||
+    untaggedPendingRows.length > scanLimit;
+  const taggedFiles = taggedFileRows.slice(0, scanLimit);
+  const untaggedFlaggedCandidates = untaggedFlaggedRows.slice(0, scanLimit);
+  const untaggedPendingCandidates = untaggedPendingRows.slice(0, scanLimit);
 
   const visibilityCache = new Map<Id<"userProfile">, boolean>();
   const canStaffSeeUntaggedUpload = async (

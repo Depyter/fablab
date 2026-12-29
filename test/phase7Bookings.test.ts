@@ -3195,4 +3195,392 @@ describe("Phase 7.2 bookings review regression fixes", () => {
     expect(slots.some((s) => s.usageId === targetLineId)).toBe(true);
     await flushScheduledFunctions(ctx.t);
   });
+
+  test("reactivating cancelled bookings rejects resource capacity conflicts, maintenance resources, and overlapping time service_jobs", async () => {
+    const ctx = await setupUsers();
+    const shop = await setupShop(ctx, "Reactivation Guard Lab");
+    const start = nextMonday9am();
+    const end = start + HOUR;
+
+    const { resourceId: singleResourceId } = await ctx.tMaker.mutation(
+      api.catalog.resources.createResource,
+      {
+        organizationId: shop.organizationId,
+        name: "Solo Laser",
+        category: "laser",
+        type: "machine",
+        description: "Qty 1",
+        quantityTotal: 1,
+      },
+    );
+
+    // 1. Resource booking B1 -> cancel -> B2 takes slot -> B1 reactivation rejected.
+    const b1 = await ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+      organizationId: shop.organizationId,
+      kind: "resource_booking",
+      eventTypeId: shop.flatEventTypeId,
+      title: "B1",
+      description: "x",
+      lines: [
+        {
+          itemId: "ticket",
+          startsAt: start,
+          endsAt: end,
+          resourceId: singleResourceId,
+        },
+      ],
+    });
+    await shop.dana.t.mutation(api.bookings.bookings.transitionBookingStatus, {
+      organizationId: shop.organizationId,
+      bookingId: b1.bookingId,
+      to: "cancelled",
+    });
+    await ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+      organizationId: shop.organizationId,
+      kind: "resource_booking",
+      eventTypeId: shop.flatEventTypeId,
+      title: "B2",
+      description: "x",
+      lines: [
+        {
+          itemId: "ticket",
+          startsAt: start,
+          endsAt: end,
+          resourceId: singleResourceId,
+        },
+      ],
+    });
+    await expect(
+      shop.dana.t.mutation(api.bookings.bookings.transitionBookingStatus, {
+        organizationId: shop.organizationId,
+        bookingId: b1.bookingId,
+        to: "pending",
+      }),
+    ).rejects.toThrow(/over capacity/);
+
+    // 2. Resource in maintenance -> reactivation rejected.
+    const { resourceId: maintResourceId } = await ctx.tMaker.mutation(
+      api.catalog.resources.createResource,
+      {
+        organizationId: shop.organizationId,
+        name: "Maint Laser",
+        category: "laser",
+        type: "machine",
+        description: "Qty 1",
+        quantityTotal: 1,
+      },
+    );
+    const b3Start = start + 2 * HOUR;
+    const b3End = b3Start + HOUR;
+    const b3 = await ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+      organizationId: shop.organizationId,
+      kind: "resource_booking",
+      eventTypeId: shop.flatEventTypeId,
+      title: "B3",
+      description: "x",
+      lines: [
+        {
+          itemId: "ticket",
+          startsAt: b3Start,
+          endsAt: b3End,
+          resourceId: maintResourceId,
+        },
+      ],
+    });
+    await shop.dana.t.mutation(api.bookings.bookings.transitionBookingStatus, {
+      organizationId: shop.organizationId,
+      bookingId: b3.bookingId,
+      to: "cancelled",
+    });
+    await ctx.tMaker.mutation(api.catalog.resources.updateResource, {
+      organizationId: shop.organizationId,
+      resourceId: maintResourceId,
+      status: "maintenance",
+    });
+    await expect(
+      shop.dana.t.mutation(api.bookings.bookings.transitionBookingStatus, {
+        organizationId: shop.organizationId,
+        bookingId: b3.bookingId,
+        to: "pending",
+      }),
+    ).rejects.toThrow(/maintenance/);
+
+    // 3. Time-based service_job without resourceId -> cancel -> S2 takes timeslot -> S1 reactivation rejected.
+    const sStart = start + 4 * HOUR;
+    const sEnd = sStart + HOUR;
+    const s1 = await ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+      organizationId: shop.organizationId,
+      kind: "service_job",
+      eventTypeId: shop.fabEventTypeId,
+      title: "S1",
+      description: "x",
+      lines: [{ itemId: "fab", startsAt: sStart, endsAt: sEnd }],
+    });
+    await shop.dana.t.mutation(api.bookings.bookings.transitionBookingStatus, {
+      organizationId: shop.organizationId,
+      bookingId: s1.bookingId,
+      to: "cancelled",
+    });
+    await ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+      organizationId: shop.organizationId,
+      kind: "service_job",
+      eventTypeId: shop.fabEventTypeId,
+      title: "S2",
+      description: "x",
+      lines: [{ itemId: "fab", startsAt: sStart, endsAt: sEnd }],
+    });
+    await expect(
+      shop.dana.t.mutation(api.bookings.bookings.transitionBookingStatus, {
+        organizationId: shop.organizationId,
+        bookingId: s1.bookingId,
+        to: "pending",
+      }),
+    ).rejects.toThrow(/already booked/);
+
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("createBooking validates line.quantity and resource status even when occurrenceOwnsResource is true", async () => {
+    const ctx = await setupUsers();
+    const shop = await setupShop(ctx, "Occurrence Resource Qty Lab");
+    const start = nextMonday9am();
+    const end = start + HOUR;
+
+    const { resourceId: singleResId } = await ctx.tMaker.mutation(
+      api.catalog.resources.createResource,
+      {
+        organizationId: shop.organizationId,
+        name: "Workshop Bench",
+        category: "bench",
+        type: "space",
+        description: "Qty 1",
+        quantityTotal: 1,
+      },
+    );
+    const { occurrenceId } = await ctx.tMaker.mutation(
+      api.events.occurrences.createOccurrence,
+      {
+        organizationId: shop.organizationId,
+        eventTypeId: shop.flatEventTypeId,
+        startsAt: start,
+        endsAt: end,
+        capacity: 5,
+        resourceIds: [singleResId],
+      },
+    );
+
+    // quantity: 5 on quantityTotal: 1 resource must be rejected even though occurrence owns resource.
+    await expect(
+      ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+        organizationId: shop.organizationId,
+        kind: "event",
+        eventTypeId: shop.flatEventTypeId,
+        occurrenceId,
+        title: "Excess qty",
+        description: "x",
+        lines: [
+          {
+            itemId: "ticket",
+            startsAt: start,
+            endsAt: end,
+            resourceId: singleResId,
+            quantity: 5,
+          },
+        ],
+      }),
+    ).rejects.toThrow(/over capacity/);
+
+    // Cumulative quantity across two lines in the same request (>1 on qty 1) must be rejected.
+    await expect(
+      ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+        organizationId: shop.organizationId,
+        kind: "event",
+        eventTypeId: shop.flatEventTypeId,
+        occurrenceId,
+        title: "Cumulative excess",
+        description: "x",
+        lines: [
+          {
+            itemId: "ticket",
+            startsAt: start,
+            endsAt: end,
+            resourceId: singleResId,
+            quantity: 1,
+          },
+          {
+            itemId: "ticket",
+            startsAt: start,
+            endsAt: end,
+            resourceId: singleResId,
+            quantity: 1,
+          },
+        ],
+      }),
+    ).rejects.toThrow(/over capacity/);
+
+    // quantity: 1 shares the occurrence's 1 unit and succeeds.
+    const ok = await ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+      organizationId: shop.organizationId,
+      kind: "event",
+      eventTypeId: shop.flatEventTypeId,
+      occurrenceId,
+      title: "Valid single qty",
+      description: "x",
+      lines: [
+        {
+          itemId: "ticket",
+          startsAt: start,
+          endsAt: end,
+          resourceId: singleResId,
+          quantity: 1,
+        },
+      ],
+    });
+    expect(ok.bookingId).toBeTypeOf("string");
+
+    // If the resource enters maintenance, even quantity: 1 is rejected.
+    await ctx.t.run(async (c) => {
+      await c.db.patch("catalogResources", singleResId, {
+        status: "maintenance",
+      });
+    });
+    await expect(
+      shop.eve.t.mutation(api.bookings.bookings.createBooking, {
+        organizationId: shop.organizationId,
+        kind: "event",
+        eventTypeId: shop.flatEventTypeId,
+        occurrenceId,
+        title: "Maintenance resource",
+        description: "x",
+        lines: [
+          {
+            itemId: "ticket",
+            startsAt: start,
+            endsAt: end,
+            resourceId: singleResId,
+            quantity: 1,
+          },
+        ],
+      }),
+    ).rejects.toThrow(/maintenance/);
+
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("createBookingFromService validates eventTypeResources capacity across services and persists resourceId on time lines", async () => {
+    const ctx = await setupUsers();
+    const shop = await setupShop(ctx, "Cross Service Resource Lab");
+    const start = nextMonday9am();
+    const end = start + HOUR;
+
+    const { resourceId: sharedPrinterId } = await ctx.tMaker.mutation(
+      api.catalog.resources.createResource,
+      {
+        organizationId: shop.organizationId,
+        name: "Shared Resin Printer",
+        category: "printer",
+        type: "machine",
+        description: "Shared across two services",
+        quantityTotal: 1,
+      },
+    );
+    const { eventTypeId: secondFabEventTypeId } = await ctx.tMaker.mutation(
+      api.events.eventTypes.createEventType,
+      {
+        organizationId: shop.organizationId,
+        name: "Fab Service Two",
+        slug: "fab-service-two",
+        description: "Second fabrication service",
+        timeZone: "Asia/Manila",
+        durationMinutes: 60,
+        capacity: 5,
+        priceBookId: shop.fabPriceBookId,
+      },
+    );
+    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
+      eventTypeId: shop.fabEventTypeId,
+      resourceIds: [sharedPrinterId],
+    });
+    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
+      eventTypeId: secondFabEventTypeId,
+      resourceIds: [sharedPrinterId],
+    });
+
+    const first = await ctx.tHarley.mutation(
+      api.bookings.bookings.createBookingFromService,
+      {
+        organizationId: shop.organizationId,
+        eventTypeId: shop.fabEventTypeId,
+        name: "Service A Print",
+        description: "Print A",
+        notes: "",
+        fulfillmentMode: "self-service",
+        material: "provide-own",
+        pricing: "Default",
+        booking: { startTime: start, endTime: end },
+      },
+    );
+    const lines = await ctx.t.run(async (c) =>
+      c.db
+        .query("bookingLines")
+        .withIndex("by_booking", (q) => q.eq("bookingId", first.bookingId))
+        .collect(),
+    );
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.resourceId).toBe(sharedPrinterId);
+
+    // Cross-service booking via createBookingFromService on the same window must fail.
+    await expect(
+      shop.eve.t.mutation(api.bookings.bookings.createBookingFromService, {
+        organizationId: shop.organizationId,
+        eventTypeId: secondFabEventTypeId,
+        name: "Service B Print",
+        description: "Print B",
+        notes: "",
+        fulfillmentMode: "self-service",
+        material: "provide-own",
+        pricing: "Default",
+        booking: { startTime: start, endTime: end },
+      }),
+    ).rejects.toThrow(/over capacity/);
+
+    // Direct createBooking targeting the same resource also sees the reservation.
+    await expect(
+      shop.eve.t.mutation(api.bookings.bookings.createBooking, {
+        organizationId: shop.organizationId,
+        kind: "resource_booking",
+        eventTypeId: shop.flatEventTypeId,
+        title: "Direct Overlap",
+        description: "x",
+        lines: [
+          {
+            itemId: "ticket",
+            startsAt: start,
+            endsAt: end,
+            resourceId: sharedPrinterId,
+          },
+        ],
+      }),
+    ).rejects.toThrow(/over capacity/);
+
+    // Also verify exact integer durationMs pricing (100ms span would lose precision via durationMinutes).
+    const subMinuteStart = start + 3 * HOUR;
+    const subMinute = await ctx.tHarley.mutation(
+      api.bookings.bookings.createBookingFromService,
+      {
+        organizationId: shop.organizationId,
+        eventTypeId: shop.fabEventTypeId,
+        name: "Exact Ms Print",
+        description: "Exact ms",
+        notes: "",
+        fulfillmentMode: "self-service",
+        material: "provide-own",
+        pricing: "Default",
+        booking: { startTime: subMinuteStart, endTime: subMinuteStart + 100 },
+      },
+    );
+    expect(subMinute.totalCents).toBe(1);
+
+    await flushScheduledFunctions(ctx.t);
+  });
 });

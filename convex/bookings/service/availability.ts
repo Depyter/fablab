@@ -11,18 +11,19 @@ import { ConvexError } from "convex/values";
 import { zonedDayBounds } from "../../../shared/zonedTime";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
+import { getResourceById } from "../../catalog/service";
 import {
   getEventTypeById,
-  listOccurrenceDocsByOrgWindow,
+  listOccurrenceDocsByTypeWindow,
 } from "../../events/service";
 import {
   getActiveOrganizationBySlug,
   getOldestActiveOrganization,
 } from "../../identity/service";
+import { assertEpochMs, MAX_DATE_MS } from "../../lib/invariants";
 import { isModerationVisible } from "../../lib/moderationState";
 
 const DAY_MS = 86_400_000;
-const MAX_DATE_MS = 8_640_000_000_000_000;
 const LOOKBACK_MS = 31 * DAY_MS;
 const MAX_CANDIDATE_LINES = 1000;
 const MAX_CANDIDATE_OCCURRENCES = 1000;
@@ -56,14 +57,6 @@ async function resolveOrganization(
   return await getOldestActiveOrganization(ctx);
 }
 
-function assertValidEpochMs(value: number, field: string): void {
-  if (!Number.isSafeInteger(value) || Math.abs(value) > MAX_DATE_MS) {
-    throw new ConvexError(
-      `${field} must be a safe integer epoch-ms timestamp within Date range`,
-    );
-  }
-}
-
 /**
  * Booked/occupied slots for an event type on the calendar day containing
  * `date` (zoned to the event type's time zone). Public visibility is
@@ -75,7 +68,7 @@ export async function getBookedTimeSlots(
   ctx: ReadCtx,
   args: GetBookedTimeSlotsArgs,
 ): Promise<Array<BookedSlot>> {
-  assertValidEpochMs(args.date, "date");
+  assertEpochMs(args.date, "date");
   const org = await resolveOrganization(ctx, args.orgSlug);
   if (!org) return [];
   const eventType = await getEventTypeById(ctx, {
@@ -90,9 +83,18 @@ export async function getBookedTimeSlots(
   if (eventType.visibility === "private") return [];
   if (!isModerationVisible(eventType.moderationStatus)) return [];
 
+  const resourceId = args.resourceId;
+  if (resourceId !== undefined) {
+    const resource = await getResourceById(ctx, {
+      organizationId: org._id,
+      resourceId,
+    });
+    if (!resource || resource.organizationId !== org._id) return [];
+  }
+
   const bounds = zonedDayBounds(eventType.timeZone, args.date);
-  assertValidEpochMs(bounds.startMs, "day window start");
-  assertValidEpochMs(bounds.endMs, "day window end");
+  assertEpochMs(bounds.startMs, "day window start");
+  assertEpochMs(bounds.endMs, "day window end");
   const slots: BookedSlot[] = [];
   const seenWindows = new Set<string>();
   const addSlot = (slot: BookedSlot) => {
@@ -102,17 +104,22 @@ export async function getBookedTimeSlots(
     slots.push(slot);
   };
 
-  // Booking lines overlapping the day: window-scoped by_org_start scan
-  // covering the 31-day max line duration, then validate owning bookings.
-  const lineRows = await ctx.db
-    .query("bookingLines")
-    .withIndex("by_org_start", (q) =>
-      q
-        .eq("organizationId", org._id)
-        .gte("startsAt", bounds.startMs - LOOKBACK_MS)
-        .lt("startsAt", bounds.endMs),
-    )
-    .take(MAX_CANDIDATE_LINES + 1);
+  // Booking lines overlapping the day: when resourceId is supplied, scope to
+  // that resource via by_resource_start instead of scanning the whole org.
+  const lineRows = await (resourceId !== undefined
+    ? ctx.db.query("bookingLines").withIndex("by_resource_start", (q) =>
+        q
+          .eq("resourceId", resourceId)
+          .gte("startsAt", bounds.startMs - LOOKBACK_MS)
+          .lt("startsAt", bounds.endMs),
+      )
+    : ctx.db.query("bookingLines").withIndex("by_org_start", (q) =>
+        q
+          .eq("organizationId", org._id)
+          .gte("startsAt", bounds.startMs - LOOKBACK_MS)
+          .lt("startsAt", bounds.endMs),
+      )
+  ).take(MAX_CANDIDATE_LINES + 1);
   if (lineRows.length > MAX_CANDIDATE_LINES) {
     throw new ConvexError("Too many booked lines for the requested day");
   }
@@ -145,8 +152,9 @@ export async function getBookedTimeSlots(
     });
   }
 
-  const occurrenceScan = await listOccurrenceDocsByOrgWindow(ctx, {
-    organizationId: org._id,
+  const occurrenceScan = await listOccurrenceDocsByTypeWindow(ctx, {
+    eventTypeId: args.eventTypeId,
+    status: "scheduled",
     rangeStart: Math.max(bounds.startMs - LOOKBACK_MS, -MAX_DATE_MS),
     rangeEndExclusive: bounds.endMs,
     limit: MAX_CANDIDATE_OCCURRENCES,

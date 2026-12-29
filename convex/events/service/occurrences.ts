@@ -24,14 +24,20 @@ import {
   listActiveBookingLinesForResourceWindow,
   listBookingDocsByOccurrence,
   listBookingLineDocsByBooking,
-  listPaymentDocsByBooking,
   moveBookingLinesForOccurrenceReschedule,
-  sumRecordedPayments,
+  sumRecordedPaymentsByBooking,
 } from "../../bookings/service";
 import { getMaterialById, getResourceById } from "../../catalog/service";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
+import {
+  assertEpochMs,
+  MAX_DATE_MS,
+  resolveScanLimit,
+  resolveSortOrder,
+} from "../../lib/invariants";
 import { isModerationVisible } from "../../lib/moderationState";
+import { decodeJsonCursorObject } from "../../lib/pagination";
 import {
   cancelNotificationsForAggregate,
   cancelRemindersForAggregate,
@@ -48,7 +54,6 @@ import {
 const DAY_MS = 86_400_000;
 const DEFAULT_HORIZON_MS = 366 * DAY_MS;
 const MAX_OCCURRENCE_DURATION_MS = 31 * DAY_MS;
-const MAX_DATE_MS = 8_640_000_000_000_000;
 const MAX_CAPACITY_SCAN = 1000;
 /** Bounded look-ahead scan cap for `listUpcomingOccurrences` (500+1). */
 const MAX_UPCOMING_OCCURRENCE_SCAN = 500;
@@ -66,37 +71,13 @@ const MAX_SERIES_OCCURRENCE_SCAN = 2000;
 /** Hard cap for bounded occurrence document scans. */
 export const MAX_OCCURRENCE_SCAN = 2000;
 
-function resolveOccurrenceScanLimit(limit: number | undefined): number {
-  const resolved = limit ?? MAX_OCCURRENCE_SCAN;
-  if (
-    !Number.isSafeInteger(resolved) ||
-    resolved < 1 ||
-    resolved > MAX_OCCURRENCE_SCAN
-  ) {
-    throw new ConvexError(
-      `limit must be an integer in [1, ${MAX_OCCURRENCE_SCAN}]`,
-    );
-  }
-  return resolved;
-}
-
-function resolveOccurrenceOrder(
-  order: "asc" | "desc" | undefined,
-): "asc" | "desc" {
-  const resolved = order ?? "asc";
-  if (resolved !== "asc" && resolved !== "desc") {
-    throw new ConvexError("order must be asc or desc");
-  }
-  return resolved;
-}
-
 function validateOccurrenceRange(
   rangeStart: number | undefined,
   rangeEndExclusive: number | undefined,
 ): void {
-  if (rangeStart !== undefined) assertTimestampMs(rangeStart, "rangeStart");
+  if (rangeStart !== undefined) assertEpochMs(rangeStart, "rangeStart");
   if (rangeEndExclusive !== undefined) {
-    assertTimestampMs(rangeEndExclusive, "rangeEndExclusive");
+    assertEpochMs(rangeEndExclusive, "rangeEndExclusive");
   }
   if (
     rangeStart !== undefined &&
@@ -111,22 +92,13 @@ type DbCtx = Pick<MutationCtx, "db">;
 type SchedulerCtx = Pick<MutationCtx, "db" | "scheduler">;
 type ReadCtx = Pick<QueryCtx, "db">;
 
-function assertTimestampMs(value: number, field: string): number {
-  if (!Number.isSafeInteger(value) || Math.abs(value) > MAX_DATE_MS) {
-    throw new ConvexError(
-      `${field} must be a safe-integer epoch-ms timestamp within Date range`,
-    );
-  }
-  return value;
-}
-
 function assertOptionalRange(value: number | undefined, field: string): void {
-  if (value !== undefined) assertTimestampMs(value, field);
+  if (value !== undefined) assertEpochMs(value, field);
 }
 
 function assertOccurrenceWindow(startsAt: number, endsAt: number): void {
-  assertTimestampMs(startsAt, "startsAt");
-  assertTimestampMs(endsAt, "endsAt");
+  assertEpochMs(startsAt, "startsAt");
+  assertEpochMs(endsAt, "endsAt");
   if (endsAt <= startsAt) {
     throw new ConvexError("endsAt must be after startsAt");
   }
@@ -186,6 +158,74 @@ async function joinedMaterialIds(
   return joins.map((j) => j.materialId);
 }
 
+interface OwnedByOccurrenceTracker {
+  bookingIds: ReadonlySet<Id<"bookings">>;
+  window: { startTime: number; endTime: number };
+  resourceIds: ReadonlySet<Id<"catalogResources">>;
+  /**
+   * Bookings that already absorbed this occurrence's single unit for the
+   * resource currently being validated (credit is per bookingId/resourceId,
+   * matching creation semantics; excess quantities always count).
+   */
+  creditedBookingIds: Set<Id<"bookings">>;
+}
+
+async function tryBookingLineWindowsForResource(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    organizationId: Id<"organizations">;
+    resourceId: Id<"catalogResources">;
+    window: { startTime: number; endTime: number };
+    excludeLineIds?: ReadonlySet<Id<"bookingLines">>;
+    ownedByOccurrence?: OwnedByOccurrenceTracker;
+  },
+): Promise<{ windows: QuantifiedWindow[]; truncated: boolean }> {
+  const activeLines = await listActiveBookingLinesForResourceWindow(ctx, {
+    organizationId: args.organizationId,
+    resourceId: args.resourceId,
+    rangeStart: args.window.startTime - 32 * DAY_MS,
+    rangeEndExclusive: args.window.endTime,
+    excludeLineIds: args.excludeLineIds,
+    limit: MAX_CAPACITY_SCAN,
+  });
+  if (activeLines.truncated) {
+    return { windows: [], truncated: true };
+  }
+  const out: QuantifiedWindow[] = [];
+  for (const line of activeLines.rows) {
+    if (line.startsAt >= args.window.endTime) continue;
+    if (line.endsAt <= args.window.startTime) continue;
+    if (
+      args.ownedByOccurrence?.resourceIds.has(args.resourceId) &&
+      args.ownedByOccurrence.bookingIds.has(line.bookingId) &&
+      line.startsAt === args.ownedByOccurrence.window.startTime &&
+      line.endsAt === args.ownedByOccurrence.window.endTime &&
+      line.quantity > 0 &&
+      !args.ownedByOccurrence.creditedBookingIds.has(line.bookingId)
+    ) {
+      // Absorb at most the occurrence's single unit once per booking on this
+      // resource; excess quantity on that line and any subsequent lines still
+      // count toward pool capacity.
+      args.ownedByOccurrence.creditedBookingIds.add(line.bookingId);
+      const excess = line.quantity - 1;
+      if (excess > 0) {
+        out.push({
+          startTime: line.startsAt,
+          endTime: line.endsAt,
+          quantity: excess,
+        });
+      }
+      continue;
+    }
+    out.push({
+      startTime: line.startsAt,
+      endTime: line.endsAt,
+      quantity: line.quantity,
+    });
+  }
+  return { windows: out, truncated: false };
+}
+
 /**
  * Active bookingLine windows (excluding lines whose booking is cancelled/
  * rejected) occupying a resource, window-scoped via by_resource_start.
@@ -197,45 +237,16 @@ async function bookingLineWindowsForResource(
     resourceId: Id<"catalogResources">;
     window: { startTime: number; endTime: number };
     excludeLineIds?: ReadonlySet<Id<"bookingLines">>;
-    ownedByOccurrence?: {
-      bookingIds: ReadonlySet<Id<"bookings">>;
-      window: { startTime: number; endTime: number };
-      resourceIds: ReadonlySet<Id<"catalogResources">>;
-    };
+    ownedByOccurrence?: OwnedByOccurrenceTracker;
   },
 ): Promise<QuantifiedWindow[]> {
-  const activeLines = await listActiveBookingLinesForResourceWindow(ctx, {
-    organizationId: args.organizationId,
-    resourceId: args.resourceId,
-    rangeStart: args.window.startTime - 32 * DAY_MS,
-    rangeEndExclusive: args.window.endTime,
-    excludeLineIds: args.excludeLineIds,
-    limit: MAX_CAPACITY_SCAN,
-  });
-  if (activeLines.truncated) {
+  const result = await tryBookingLineWindowsForResource(ctx, args);
+  if (result.truncated) {
     throw new ConvexError(
       "Too many booking lines to validate resource capacity for this window",
     );
   }
-  const out: QuantifiedWindow[] = [];
-  for (const line of activeLines.rows) {
-    if (
-      args.ownedByOccurrence?.resourceIds.has(args.resourceId) &&
-      args.ownedByOccurrence.bookingIds.has(line.bookingId) &&
-      line.startsAt === args.ownedByOccurrence.window.startTime &&
-      line.endsAt === args.ownedByOccurrence.window.endTime
-    ) {
-      continue;
-    }
-    if (line.startsAt >= args.window.endTime) continue;
-    if (line.endsAt <= args.window.startTime) continue;
-    out.push({
-      startTime: line.startsAt,
-      endTime: line.endsAt,
-      quantity: line.quantity,
-    });
-  }
-  return out;
+  return result.windows;
 }
 
 async function validateOccurrenceResources(
@@ -432,12 +443,128 @@ async function expandAndInsert(
     existingStarts.add(o.originalStartsAt ?? o.startsAt);
   }
 
+  for (const w of windows) {
+    assertOccurrenceWindow(w.startTime, w.endTime);
+  }
+  const pendingWindows = windows.filter(
+    (w) => !existingStarts.has(w.startTime),
+  );
+  const resourceById = new Map<
+    Id<"catalogResources">,
+    Doc<"catalogResources"> | null
+  >();
+  const materialById = new Map<
+    Id<"catalogMaterials">,
+    Doc<"catalogMaterials"> | null
+  >();
+  if (pendingWindows.length > 0) {
+    const [resources, materials] = await Promise.all([
+      Promise.all(
+        resourceIds.map((resourceId) =>
+          getResourceById(ctx, {
+            organizationId: args.organizationId,
+            resourceId,
+          }),
+        ),
+      ),
+      Promise.all(
+        materialIds.map((materialId) =>
+          getMaterialById(ctx, {
+            organizationId: args.organizationId,
+            materialId,
+          }),
+        ),
+      ),
+    ]);
+    for (let i = 0; i < resourceIds.length; i++) {
+      const id = resourceIds[i];
+      if (id !== undefined) resourceById.set(id, resources[i] ?? null);
+    }
+    for (let i = 0; i < materialIds.length; i++) {
+      const id = materialIds[i];
+      if (id !== undefined) materialById.set(id, materials[i] ?? null);
+    }
+  }
+
+  // Hoist a single union capacity scan across all pending windows so
+  // materializing W occurrences with R resources is O(R) queries instead of
+  // O(W * R * O). Fall back to per-window queries only when the union span
+  // itself exceeds MAX_CAPACITY_SCAN.
+  let occurrencesByResource: Map<
+    Id<"catalogResources">,
+    QuantifiedWindow[]
+  > | null = null;
+  const unionBookingLinesByResource = new Map<
+    Id<"catalogResources">,
+    QuantifiedWindow[] | null
+  >();
+  const firstBadResourceIdx = resourceIds.findIndex((resourceId) => {
+    const resource = resourceById.get(resourceId);
+    return resource?.status !== "available";
+  });
+  const firstPending = pendingWindows[0];
+  if (
+    resourceIds.length > 0 &&
+    firstPending !== undefined &&
+    firstBadResourceIdx !== 0
+  ) {
+    let minStart = firstPending.startTime;
+    let maxEnd = firstPending.endTime;
+    for (const pw of pendingWindows) {
+      if (pw.startTime < minStart) minStart = pw.startTime;
+      if (pw.endTime > maxEnd) maxEnd = pw.endTime;
+    }
+    const unionOccScan = await ctx.db
+      .query("occurrences")
+      .withIndex("by_org_start", (q) =>
+        q
+          .eq("organizationId", args.organizationId)
+          .gte("startsAt", minStart - 32 * DAY_MS)
+          .lt("startsAt", maxEnd),
+      )
+      .take(MAX_CAPACITY_SCAN + 1);
+    if (unionOccScan.length <= MAX_CAPACITY_SCAN) {
+      occurrencesByResource = new Map();
+      for (const resourceId of resourceIds) {
+        occurrencesByResource.set(resourceId, []);
+      }
+      for (const o of unionOccScan) {
+        if (o.status !== "scheduled") continue;
+        const entry: QuantifiedWindow = {
+          startTime: o.startsAt,
+          endTime: o.endsAt,
+          quantity: 1,
+        };
+        for (const resourceId of resourceIds) {
+          if (o.resourceIds.includes(resourceId)) {
+            occurrencesByResource.get(resourceId)?.push(entry);
+          }
+        }
+      }
+      const unionWindow = { startTime: minStart, endTime: maxEnd };
+      const checkCount =
+        firstBadResourceIdx === -1 ? resourceIds.length : firstBadResourceIdx;
+      for (let i = 0; i < checkCount; i++) {
+        const resourceId = resourceIds[i];
+        if (!resourceId) continue;
+        const lineScan = await tryBookingLineWindowsForResource(ctx, {
+          organizationId: args.organizationId,
+          resourceId,
+          window: unionWindow,
+        });
+        unionBookingLinesByResource.set(
+          resourceId,
+          lineScan.truncated ? null : lineScan.windows,
+        );
+      }
+    }
+  }
+
   let inserted = 0;
   let skipped = 0;
   const conflicts: string[] = [];
 
   for (const w of windows) {
-    assertOccurrenceWindow(w.startTime, w.endTime);
     if (existingStarts.has(w.startTime)) {
       skipped++;
       continue;
@@ -446,10 +573,7 @@ async function expandAndInsert(
     // resource; overlapping occurrences must not exceed quantityTotal.
     let conflict: string | null = null;
     for (const resourceId of resourceIds) {
-      const resource = await getResourceById(ctx, {
-        organizationId: args.organizationId,
-        resourceId,
-      });
+      const resource = resourceById.get(resourceId) ?? null;
       if (!resource) {
         conflict = `resource ${resourceId} not found (deleted)`;
         break;
@@ -458,40 +582,60 @@ async function expandAndInsert(
         conflict = `resource ${resource.name} is ${resource.status}`;
         break;
       }
-      const overlapping = await ctx.db
-        .query("occurrences")
-        .withIndex("by_org_start", (q) =>
-          q
-            .eq("organizationId", args.organizationId)
-            .gte("startsAt", w.startTime - 32 * DAY_MS)
-            .lt("startsAt", w.endTime),
-        )
-        .take(MAX_CAPACITY_SCAN + 1);
-      if (overlapping.length > MAX_CAPACITY_SCAN) {
-        throw new ConvexError(
-          "Too many overlapping occurrences to validate resource capacity",
+      let quantified: QuantifiedWindow[];
+      const cachedOccurrences = occurrencesByResource?.get(resourceId);
+      if (cachedOccurrences !== undefined) {
+        quantified = cachedOccurrences.filter(
+          (q) => q.startTime < w.endTime && w.startTime < q.endTime,
+        );
+      } else {
+        const overlapping = await ctx.db
+          .query("occurrences")
+          .withIndex("by_org_start", (q) =>
+            q
+              .eq("organizationId", args.organizationId)
+              .gte("startsAt", w.startTime - 32 * DAY_MS)
+              .lt("startsAt", w.endTime),
+          )
+          .take(MAX_CAPACITY_SCAN + 1);
+        if (overlapping.length > MAX_CAPACITY_SCAN) {
+          throw new ConvexError(
+            "Too many overlapping occurrences to validate resource capacity",
+          );
+        }
+        quantified = overlapping
+          .filter(
+            (o) =>
+              o.status === "scheduled" &&
+              o.resourceIds.includes(resourceId) &&
+              o.startsAt < w.endTime &&
+              w.startTime < o.endsAt,
+          )
+          .map((o) => ({
+            startTime: o.startsAt,
+            endTime: o.endsAt,
+            quantity: 1,
+          }));
+      }
+      const cachedBookingLines = unionBookingLinesByResource.get(resourceId);
+      if (cachedBookingLines !== undefined && cachedBookingLines !== null) {
+        for (const lineWindow of cachedBookingLines) {
+          if (
+            lineWindow.startTime < w.endTime &&
+            w.startTime < lineWindow.endTime
+          ) {
+            quantified.push(lineWindow);
+          }
+        }
+      } else {
+        quantified.push(
+          ...(await bookingLineWindowsForResource(ctx, {
+            organizationId: args.organizationId,
+            resourceId,
+            window: w,
+          })),
         );
       }
-      const quantified: QuantifiedWindow[] = overlapping
-        .filter(
-          (o) =>
-            o.status === "scheduled" &&
-            o.resourceIds.includes(resourceId) &&
-            o.startsAt < w.endTime &&
-            w.startTime < o.endsAt,
-        )
-        .map((o) => ({
-          startTime: o.startsAt,
-          endTime: o.endsAt,
-          quantity: 1,
-        }));
-      quantified.push(
-        ...(await bookingLineWindowsForResource(ctx, {
-          organizationId: args.organizationId,
-          resourceId,
-          window: w,
-        })),
-      );
       if (!canFitQuantity(quantified, w, 1, resource.quantityTotal)) {
         conflict = `resource ${resource.name} over capacity at ${new Date(w.startTime).toISOString()}`;
         break;
@@ -499,10 +643,7 @@ async function expandAndInsert(
     }
     if (!conflict) {
       for (const materialId of materialIds) {
-        const material = await getMaterialById(ctx, {
-          organizationId: args.organizationId,
-          materialId,
-        });
+        const material = materialById.get(materialId) ?? null;
         if (!material) {
           conflict = `material ${materialId} not found (deleted)`;
           break;
@@ -536,6 +677,16 @@ async function expandAndInsert(
       resourceIds,
       materialIds,
     });
+    if (occurrencesByResource !== null) {
+      const insertedWindow: QuantifiedWindow = {
+        startTime: w.startTime,
+        endTime: w.endTime,
+        quantity: 1,
+      };
+      for (const resourceId of resourceIds) {
+        occurrencesByResource.get(resourceId)?.push(insertedWindow);
+      }
+    }
     existingStarts.add(w.startTime);
     inserted++;
   }
@@ -604,23 +755,16 @@ interface OccurrencePageCursor {
 }
 
 function decodeOccurrencePageCursor(raw: string): OccurrencePageCursor {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new ConvexError("Invalid occurrence page cursor");
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new ConvexError("Invalid occurrence page cursor");
-  }
-  const obj = parsed as Record<string, unknown>;
+  const obj = decodeJsonCursorObject(raw, "occurrence page cursor");
   if (
+    Object.keys(obj).length !== 3 ||
     typeof obj.startsAt !== "number" ||
     !Number.isSafeInteger(obj.startsAt) ||
     Math.abs(obj.startsAt) > MAX_DATE_MS ||
     typeof obj.creationTime !== "number" ||
     !Number.isFinite(obj.creationTime) ||
-    typeof obj.id !== "string"
+    typeof obj.id !== "string" ||
+    obj.id.length === 0
   ) {
     throw new ConvexError("Invalid occurrence page cursor");
   }
@@ -639,6 +783,49 @@ function encodeOccurrencePageCursor(occurrence: Doc<"occurrences">): string {
   });
 }
 
+function applyOccurrenceWindowRange<R>(
+  base: {
+    gte(
+      field: "startsAt",
+      value: number,
+    ): {
+      lt(field: "startsAt", value: number): R;
+      lte(field: "startsAt", value: number): R;
+    };
+  },
+  opts: {
+    asc: boolean;
+    cursor: OccurrencePageCursor | null;
+    lowerBound: number;
+    rangeEndExclusive: number | undefined;
+  },
+): R {
+  if (opts.asc) {
+    return base
+      .gte("startsAt", opts.lowerBound)
+      .lt("startsAt", opts.rangeEndExclusive ?? MAX_DATE_MS + 1);
+  }
+  if (opts.cursor !== null) {
+    // Descending cursor: clamp the index upper bound to the exclusive
+    // range end so a cursor past `rangeEndExclusive` cannot leak rows
+    // at/after the bound through the keyset filter below.
+    if (
+      opts.rangeEndExclusive !== undefined &&
+      opts.rangeEndExclusive <= opts.cursor.startsAt
+    ) {
+      return base
+        .gte("startsAt", opts.lowerBound)
+        .lt("startsAt", opts.rangeEndExclusive);
+    }
+    return base
+      .gte("startsAt", opts.lowerBound)
+      .lte("startsAt", opts.cursor.startsAt);
+  }
+  return base
+    .gte("startsAt", opts.lowerBound)
+    .lt("startsAt", opts.rangeEndExclusive ?? MAX_DATE_MS + 1);
+}
+
 /**
  * Bounded raw occurrence doc scan for an organization over a `startsAt`
  * window, ordered by the index (`by_org_status_start` when `status` is
@@ -653,8 +840,8 @@ export async function listOccurrenceDocsByOrgWindow(
   ctx: ReadCtx,
   args: ListOccurrenceDocsByOrgWindowArgs,
 ): Promise<ListOccurrenceDocsResult> {
-  const limit = resolveOccurrenceScanLimit(args.limit);
-  const order = resolveOccurrenceOrder(args.order);
+  const limit = resolveScanLimit(args.limit, MAX_OCCURRENCE_SCAN);
+  const order = resolveSortOrder(args.order);
   validateOccurrenceRange(args.rangeStart, args.rangeEndExclusive);
   const rangeStart = args.rangeStart;
   const rangeEndExclusive = args.rangeEndExclusive;
@@ -669,142 +856,62 @@ export async function listOccurrenceDocsByOrgWindow(
         : Math.max(rangeStart, cursor.startsAt)
       : rangeStart;
   const lowerBound = ascLower ?? -MAX_DATE_MS - 1;
-  let raw: Array<Doc<"occurrences">>;
-  if (status !== undefined) {
-    const query = ctx.db
-      .query("occurrences")
-      .withIndex("by_org_status_start", (q) => {
-        const base = q
-          .eq("organizationId", args.organizationId)
-          .eq("status", status);
-        if (asc) {
-          return base
-            .gte("startsAt", lowerBound)
-            .lt("startsAt", rangeEndExclusive ?? MAX_DATE_MS + 1);
-        }
-        if (cursor !== null) {
-          // Descending cursor: clamp the index upper bound to the exclusive
-          // range end so a cursor past `rangeEndExclusive` cannot leak rows
-          // at/after the bound through the keyset filter below.
-          if (
-            rangeEndExclusive !== undefined &&
-            rangeEndExclusive <= cursor.startsAt
-          ) {
-            return base
-              .gte("startsAt", lowerBound)
-              .lt("startsAt", rangeEndExclusive);
-          }
-          return base
-            .gte("startsAt", lowerBound)
-            .lte("startsAt", cursor.startsAt);
-        }
-        return base
-          .gte("startsAt", lowerBound)
-          .lt("startsAt", rangeEndExclusive ?? MAX_DATE_MS + 1);
-      })
-      .order(order)
-      // Keyset cursor tie-break skips same-key rows after the cursor;
-      // the index range already seeks to the cursor key.
-      // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) => {
-        if (cursor === null) return true;
-        if (asc) {
-          return q.or(
-            q.gt(q.field("startsAt"), cursor.startsAt),
-            q.and(
-              q.eq(q.field("startsAt"), cursor.startsAt),
-              q.or(
-                q.gt(q.field("_creationTime"), cursor.creationTime),
-                q.and(
-                  q.eq(q.field("_creationTime"), cursor.creationTime),
-                  q.gt(q.field("_id"), cursor.id),
-                ),
-              ),
+  const rangeOpts = { asc, cursor, lowerBound, rangeEndExclusive };
+  const indexed =
+    status !== undefined
+      ? ctx.db
+          .query("occurrences")
+          .withIndex("by_org_status_start", (q) =>
+            applyOccurrenceWindowRange(
+              q.eq("organizationId", args.organizationId).eq("status", status),
+              rangeOpts,
+            ),
+          )
+      : ctx.db
+          .query("occurrences")
+          .withIndex("by_org_start", (q) =>
+            applyOccurrenceWindowRange(
+              q.eq("organizationId", args.organizationId),
+              rangeOpts,
             ),
           );
-        }
+  const raw = await indexed
+    .order(order)
+    // Keyset cursor tie-break skips same-key rows after the cursor;
+    // the index range already seeks to the cursor key.
+    // eslint-disable-next-line @convex-dev/no-filter-in-query
+    .filter((q) => {
+      if (cursor === null) return true;
+      if (asc) {
         return q.or(
-          q.lt(q.field("startsAt"), cursor.startsAt),
+          q.gt(q.field("startsAt"), cursor.startsAt),
           q.and(
             q.eq(q.field("startsAt"), cursor.startsAt),
             q.or(
-              q.lt(q.field("_creationTime"), cursor.creationTime),
+              q.gt(q.field("_creationTime"), cursor.creationTime),
               q.and(
                 q.eq(q.field("_creationTime"), cursor.creationTime),
-                q.lt(q.field("_id"), cursor.id),
+                q.gt(q.field("_id"), cursor.id),
               ),
             ),
           ),
         );
-      });
-    raw = await query.take(limit + 1);
-  } else {
-    const query = ctx.db
-      .query("occurrences")
-      .withIndex("by_org_start", (q) => {
-        const base = q.eq("organizationId", args.organizationId);
-        if (asc) {
-          return base
-            .gte("startsAt", lowerBound)
-            .lt("startsAt", rangeEndExclusive ?? MAX_DATE_MS + 1);
-        }
-        if (cursor !== null) {
-          // Descending cursor: clamp the index upper bound to the exclusive
-          // range end so a cursor past `rangeEndExclusive` cannot leak rows
-          // at/after the bound through the keyset filter below.
-          if (
-            rangeEndExclusive !== undefined &&
-            rangeEndExclusive <= cursor.startsAt
-          ) {
-            return base
-              .gte("startsAt", lowerBound)
-              .lt("startsAt", rangeEndExclusive);
-          }
-          return base
-            .gte("startsAt", lowerBound)
-            .lte("startsAt", cursor.startsAt);
-        }
-        return base
-          .gte("startsAt", lowerBound)
-          .lt("startsAt", rangeEndExclusive ?? MAX_DATE_MS + 1);
-      })
-      .order(order)
-      // Keyset cursor tie-break skips same-key rows after the cursor;
-      // the index range already seeks to the cursor key.
-      // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) => {
-        if (cursor === null) return true;
-        if (asc) {
-          return q.or(
-            q.gt(q.field("startsAt"), cursor.startsAt),
+      }
+      return q.or(
+        q.lt(q.field("startsAt"), cursor.startsAt),
+        q.and(
+          q.eq(q.field("startsAt"), cursor.startsAt),
+          q.or(
+            q.lt(q.field("_creationTime"), cursor.creationTime),
             q.and(
-              q.eq(q.field("startsAt"), cursor.startsAt),
-              q.or(
-                q.gt(q.field("_creationTime"), cursor.creationTime),
-                q.and(
-                  q.eq(q.field("_creationTime"), cursor.creationTime),
-                  q.gt(q.field("_id"), cursor.id),
-                ),
-              ),
-            ),
-          );
-        }
-        return q.or(
-          q.lt(q.field("startsAt"), cursor.startsAt),
-          q.and(
-            q.eq(q.field("startsAt"), cursor.startsAt),
-            q.or(
-              q.lt(q.field("_creationTime"), cursor.creationTime),
-              q.and(
-                q.eq(q.field("_creationTime"), cursor.creationTime),
-                q.lt(q.field("_id"), cursor.id),
-              ),
+              q.eq(q.field("_creationTime"), cursor.creationTime),
+              q.lt(q.field("_id"), cursor.id),
             ),
           ),
-        );
-      });
-    raw = await query.take(limit + 1);
-  }
+        ),
+      );
+    })
+    .take(limit + 1);
   const truncated = raw.length > limit;
   const rows = truncated ? raw.slice(0, limit) : raw;
   const last = rows[rows.length - 1];
@@ -817,13 +924,15 @@ export async function listOccurrenceDocsByOrgWindow(
   };
 }
 
-/** Alias for `listOccurrenceDocsByOrgWindow`. */
-export const listOccurrenceDocsByOrg = listOccurrenceDocsByOrgWindow;
-
 /** Arguments for `listOccurrenceDocsByTypeWindow`. */
 export interface ListOccurrenceDocsByTypeWindowArgs
   extends OccurrenceDocWindowArgs {
   eventTypeId: Id<"eventTypes">;
+  /**
+   * Optional organization scope check; when supplied, foreign-org rows are
+   * filtered out of the returned slice.
+   */
+  organizationId?: Id<"organizations">;
   /**
    * Optional exact status filter. Supplying it selects the
    * `by_type_status_start` index; omitting it scans all statuses through
@@ -832,97 +941,78 @@ export interface ListOccurrenceDocsByTypeWindowArgs
   status?: Doc<"occurrences">["status"];
 }
 
+function applyOptionalStartsAtBounds<
+  Q extends {
+    gte(
+      field: "startsAt",
+      value: number,
+    ): { lt(field: "startsAt", value: number): R } & R;
+    lt(field: "startsAt", value: number): R;
+  },
+  R,
+>(
+  base: Q,
+  rangeStart: number | undefined,
+  rangeEndExclusive: number | undefined,
+): Q | R {
+  if (rangeStart !== undefined && rangeEndExclusive !== undefined) {
+    return base.gte("startsAt", rangeStart).lt("startsAt", rangeEndExclusive);
+  }
+  if (rangeStart !== undefined) {
+    return base.gte("startsAt", rangeStart);
+  }
+  if (rangeEndExclusive !== undefined) {
+    return base.lt("startsAt", rangeEndExclusive);
+  }
+  return base;
+}
+
 /**
  * Bounded raw occurrence doc scan for one event type over a `startsAt` window
  * ordered by `by_type_status_start` (with `status`) or `by_type_start`
  * (without). Same inclusive/exclusive window, validation, deterministic index
  * order, and `{ rows, truncated }` cap contract as
- * `listOccurrenceDocsByOrgWindow`; callers validate event-type ownership.
+ * `listOccurrenceDocsByOrgWindow`; when `organizationId` is supplied, foreign
+ * rows are ignored.
  */
 export async function listOccurrenceDocsByTypeWindow(
   ctx: ReadCtx,
   args: ListOccurrenceDocsByTypeWindowArgs,
 ): Promise<{ rows: Array<Doc<"occurrences">>; truncated: boolean }> {
-  const limit = resolveOccurrenceScanLimit(args.limit);
-  const order = resolveOccurrenceOrder(args.order);
+  const limit = resolveScanLimit(args.limit, MAX_OCCURRENCE_SCAN);
+  const order = resolveSortOrder(args.order);
   validateOccurrenceRange(args.rangeStart, args.rangeEndExclusive);
   const rangeStart = args.rangeStart;
   const rangeEndExclusive = args.rangeEndExclusive;
   const status = args.status;
-  let raw: Array<Doc<"occurrences">>;
-  if (status !== undefined) {
-    raw = await ctx.db
-      .query("occurrences")
-      .withIndex("by_type_status_start", (q) => {
-        const base = q.eq("eventTypeId", args.eventTypeId).eq("status", status);
-        if (rangeStart !== undefined && rangeEndExclusive !== undefined) {
-          return base
-            .gte("startsAt", rangeStart)
-            .lt("startsAt", rangeEndExclusive);
-        }
-        if (rangeStart !== undefined) {
-          return base.gte("startsAt", rangeStart);
-        }
-        if (rangeEndExclusive !== undefined) {
-          return base.lt("startsAt", rangeEndExclusive);
-        }
-        return base;
-      })
-      .order(order)
-      .take(limit + 1);
-  } else {
-    raw = await ctx.db
-      .query("occurrences")
-      .withIndex("by_type_start", (q) => {
-        const base = q.eq("eventTypeId", args.eventTypeId);
-        if (rangeStart !== undefined && rangeEndExclusive !== undefined) {
-          return base
-            .gte("startsAt", rangeStart)
-            .lt("startsAt", rangeEndExclusive);
-        }
-        if (rangeStart !== undefined) {
-          return base.gte("startsAt", rangeStart);
-        }
-        if (rangeEndExclusive !== undefined) {
-          return base.lt("startsAt", rangeEndExclusive);
-        }
-        return base;
-      })
-      .order(order)
-      .take(limit + 1);
-  }
+  const indexed =
+    status !== undefined
+      ? ctx.db
+          .query("occurrences")
+          .withIndex("by_type_status_start", (q) =>
+            applyOptionalStartsAtBounds(
+              q.eq("eventTypeId", args.eventTypeId).eq("status", status),
+              rangeStart,
+              rangeEndExclusive,
+            ),
+          )
+      : ctx.db
+          .query("occurrences")
+          .withIndex("by_type_start", (q) =>
+            applyOptionalStartsAtBounds(
+              q.eq("eventTypeId", args.eventTypeId),
+              rangeStart,
+              rangeEndExclusive,
+            ),
+          );
+  const raw = await indexed.order(order).take(limit + 1);
   const truncated = raw.length > limit;
-  return { rows: truncated ? raw.slice(0, limit) : raw, truncated };
-}
-
-/**
- * Bounded count of scheduled occurrences for an organization within an
- * optional `[rangeStart, rangeEndExclusive)` startsAt window, using the
- * `by_org_status_start` index. Validates range bounds and `limit` (default and
- * max `MAX_OCCURRENCE_SCAN`); returns `count` capped at `limit` and
- * `truncated: true` when more scheduled rows exist past the cap (fail-closed
- * callers throw on truncation rather than treating the sample as exact).
- */
-export async function countScheduledOccurrencesForOrg(
-  ctx: ReadCtx,
-  args: {
-    organizationId: Id<"organizations">;
-    /** Inclusive lower bound on `startsAt`. */
-    rangeStart?: number;
-    /** Exclusive upper bound on `startsAt`. */
-    rangeEndExclusive?: number;
-    /** Maximum rows to count in `[1, MAX_OCCURRENCE_SCAN]`. */
-    limit?: number;
-  },
-): Promise<{ count: number; truncated: boolean }> {
-  const scan = await listOccurrenceDocsByOrgWindow(ctx, {
-    organizationId: args.organizationId,
-    status: "scheduled",
-    rangeStart: args.rangeStart,
-    rangeEndExclusive: args.rangeEndExclusive,
-    limit: args.limit,
-  });
-  return { count: scan.rows.length, truncated: scan.truncated };
+  const pageRows = truncated ? raw.slice(0, limit) : raw;
+  const rows =
+    args.organizationId !== undefined
+      ? pageRows.filter((o) => o.organizationId === args.organizationId)
+      : pageRows;
+  return { rows, truncated };
 }
 
 /**
@@ -941,8 +1031,8 @@ export async function countScheduledFutureOccurrencesForOrg(
     limit?: number;
   },
 ): Promise<{ count: number; truncated: boolean }> {
-  assertTimestampMs(args.now, "now");
-  const limit = resolveOccurrenceScanLimit(args.limit);
+  assertEpochMs(args.now, "now");
+  const limit = resolveScanLimit(args.limit, MAX_OCCURRENCE_SCAN);
   const raw = await ctx.db
     .query("occurrences")
     .withIndex("by_org_status_start", (q) =>
@@ -1237,12 +1327,13 @@ export async function updateOccurrence(
       if (line.resourceId) scope.add(line.resourceId);
     }
     const movingLineIds = new Set(movingLines.map((line) => line._id));
-    const ownedByOccurrence = {
-      bookingIds: linkedBookingIds,
-      window: nextWindow,
-      resourceIds: nextResourceSet,
-    };
     for (const resourceId of scope) {
+      const ownedByOccurrence: OwnedByOccurrenceTracker = {
+        bookingIds: linkedBookingIds,
+        window: nextWindow,
+        resourceIds: nextResourceSet,
+        creditedBookingIds: new Set<Id<"bookings">>(),
+      };
       const resource = await getResourceById(ctx, {
         organizationId,
         resourceId,
@@ -1294,14 +1385,24 @@ export async function updateOccurrence(
       );
       for (const line of movingLines) {
         if (line.resourceId !== resourceId) continue;
-        // If the occurrence itself owns this resource at the new window it
-        // is counted once below; otherwise the moved line uses the resource
-        // independently at the new window.
-        if (nextResourceSet.has(resourceId)) continue;
+        // If the occurrence itself owns this resource at the new window, its
+        // single unit is absorbed once per (bookingId, resourceId); excess
+        // quantity on that line and any subsequent lines still consume pool
+        // capacity.
+        let lineQuantity = line.quantity;
+        if (
+          nextResourceSet.has(resourceId) &&
+          lineQuantity > 0 &&
+          !ownedByOccurrence.creditedBookingIds.has(line.bookingId)
+        ) {
+          ownedByOccurrence.creditedBookingIds.add(line.bookingId);
+          lineQuantity -= 1;
+          if (lineQuantity <= 0) continue;
+        }
         quantified.push({
           startTime: newStartsAt,
           endTime: newEndsAt,
-          quantity: line.quantity,
+          quantity: lineQuantity,
         });
       }
       const occurrenceUnits = nextResourceSet.has(resourceId) ? 1 : 0;
@@ -1420,8 +1521,8 @@ export async function createEventSeries(
   skipped: number;
   conflicts: string[];
 }> {
-  assertTimestampMs(args.firstStartTime, "firstStartTime");
-  assertTimestampMs(args.firstEndTime, "firstEndTime");
+  assertEpochMs(args.firstStartTime, "firstStartTime");
+  assertEpochMs(args.firstEndTime, "firstEndTime");
   const eventType = await loadEventType(
     ctx,
     args.eventTypeId,
@@ -1468,7 +1569,7 @@ export async function createEventSeries(
     status: "active",
   });
   const series = await ctx.db.get("eventSeries", seriesId);
-  if (!series) throw new Error("series insert failed");
+  if (!series) throw new ConvexError("series insert failed");
   const summary = await expandAndInsert(ctx, {
     organizationId: args.organizationId,
     series,
@@ -1621,11 +1722,16 @@ export async function listUpcomingOccurrences(
     limit: MAX_UPCOMING_OCCURRENCE_SCAN,
   });
   const isStaffTier = args.viewerIsStaff;
+  const eventTypeCache = new Map<Id<"eventTypes">, Doc<"eventTypes"> | null>();
   const out: OccurrenceListEntry[] = [];
   let limitTruncated = false;
   for (const o of scan.rows) {
     if (o.status !== "scheduled") continue;
-    const eventType = await ctx.db.get("eventTypes", o.eventTypeId);
+    let eventType = eventTypeCache.get(o.eventTypeId);
+    if (eventType === undefined) {
+      eventType = await ctx.db.get("eventTypes", o.eventTypeId);
+      eventTypeCache.set(o.eventTypeId, eventType);
+    }
     if (
       !isStaffTier &&
       (!eventType || !isModerationVisible(eventType.moderationStatus))
@@ -1645,24 +1751,44 @@ export async function listUpcomingOccurrences(
   return out.map((entry) => ({ ...entry, truncated }));
 }
 
+/** Arguments for `listOccurrencesBySeriesPage`. */
+export interface ListOccurrencesBySeriesPageArgs {
+  organizationId: Id<"organizations">;
+  viewerIsStaff: boolean;
+  seriesId: Id<"eventSeries">;
+  /** Requested page size in `[1, MAX_LIST_SCAN]`; defaults to `MAX_LIST_SCAN`. */
+  limit?: number;
+  /** Opaque continuation cursor from a previous page's `nextCursor`. */
+  cursor?: string;
+}
+
+/** Bounded cursor-paginated result for `listOccurrencesBySeriesPage`. */
+export interface ListOccurrencesBySeriesPageResult {
+  items: OccurrenceListEntry[];
+  truncated: boolean;
+  hasMore: boolean;
+  /** Continuation cursor when `hasMore` is true. */
+  nextCursor?: string;
+}
+
 /**
- * List occurrences for an organization-scoped event series, ascending by
- * start time, enriched with event-type metadata and remaining capacity.
+ * Cursor-paginated list of occurrences for an organization-scoped event series,
+ * ascending by `(startsAt, _creationTime, _id)`, enriched with event-type
+ * metadata and remaining capacity.
  *
  * Validates series ownership and requires non-staff viewers to see only
  * active, non-private, moderation-visible event types (otherwise throws
  * `Forbidden: this event is not visible to you`). Staff tier sees all states.
- * Bounded to `MAX_LIST_SCAN` rows through `by_series_start` and fails closed
- * when a series exceeds the cap.
+ * Uses `+1` look-ahead keyset pagination so series with >`MAX_LIST_SCAN` rows
+ * traverse cleanly across disjoint pages without ever crashing.
  */
-export async function listOccurrencesBySeries(
+export async function listOccurrencesBySeriesPage(
   ctx: ReadCtx,
-  args: {
-    organizationId: Id<"organizations">;
-    viewerIsStaff: boolean;
-    seriesId: Id<"eventSeries">;
-  },
-): Promise<OccurrenceListEntry[]> {
+  args: ListOccurrencesBySeriesPageArgs,
+): Promise<ListOccurrencesBySeriesPageResult> {
+  const limit = resolveScanLimit(args.limit, MAX_LIST_SCAN);
+  const cursor =
+    args.cursor !== undefined ? decodeOccurrencePageCursor(args.cursor) : null;
   const series = await ctx.db.get("eventSeries", args.seriesId);
   if (!series || series.organizationId !== args.organizationId) {
     throw new ConvexError("Series not found in this organization");
@@ -1677,19 +1803,68 @@ export async function listOccurrencesBySeries(
   ) {
     throw new ConvexError("Forbidden: this event is not visible to you");
   }
-  const rows = await ctx.db
+  const raw = await ctx.db
     .query("occurrences")
-    .withIndex("by_series_start", (q) => q.eq("eventSeriesId", series._id))
+    .withIndex("by_series_start", (q) => {
+      const base = q.eq("eventSeriesId", series._id);
+      return cursor !== null ? base.gte("startsAt", cursor.startsAt) : base;
+    })
     .order("asc")
-    .take(MAX_LIST_SCAN + 1);
-  if (rows.length > MAX_LIST_SCAN) {
-    throw new ConvexError(
-      `Too many occurrences for this series (max ${MAX_LIST_SCAN})`,
-    );
+    // Keyset cursor tie-break skips rows at or before the cursor; the index
+    // range already seeks to cursor.startsAt.
+    // eslint-disable-next-line @convex-dev/no-filter-in-query
+    .filter((q) => {
+      if (cursor === null) return true;
+      return q.or(
+        q.gt(q.field("startsAt"), cursor.startsAt),
+        q.and(
+          q.eq(q.field("startsAt"), cursor.startsAt),
+          q.gt(q.field("_creationTime"), cursor.creationTime),
+        ),
+        q.and(
+          q.eq(q.field("startsAt"), cursor.startsAt),
+          q.eq(q.field("_creationTime"), cursor.creationTime),
+          q.gt(q.field("_id"), cursor.id),
+        ),
+      );
+    })
+    .take(limit + 1);
+  const truncated = raw.length > limit;
+  const pageRows = truncated ? raw.slice(0, limit) : raw;
+  const items: OccurrenceListEntry[] = [];
+  for (const o of pageRows) {
+    items.push(await withTypeName(ctx, o, eventType));
   }
-  const out: OccurrenceListEntry[] = [];
-  for (const o of rows) out.push(await withTypeName(ctx, o));
-  return out;
+  const last = pageRows[pageRows.length - 1];
+  return {
+    items,
+    truncated,
+    hasMore: truncated,
+    ...(truncated && last !== undefined
+      ? { nextCursor: encodeOccurrencePageCursor(last) }
+      : {}),
+  };
+}
+
+/**
+ * List occurrences for an organization-scoped event series, ascending by
+ * start time, enriched with event-type metadata and remaining capacity.
+ *
+ * Returns a bounded first page of up to `limit` (default `MAX_LIST_SCAN`) rows
+ * without crashing when a series has more rows; callers needing subsequent
+ * pages should use `listOccurrencesBySeriesPage`.
+ */
+export async function listOccurrencesBySeries(
+  ctx: ReadCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    viewerIsStaff: boolean;
+    seriesId: Id<"eventSeries">;
+    limit?: number;
+  },
+): Promise<OccurrenceListEntry[]> {
+  const page = await listOccurrencesBySeriesPage(ctx, args);
+  return page.items;
 }
 
 /**
@@ -1728,11 +1903,10 @@ export async function cancelOccurrenceRecord(
         "Refund/void linked payments before cancelling this occurrence",
       );
     }
-    const payments = await listPaymentDocsByBooking(ctx, {
+    const netRecordedCents = await sumRecordedPaymentsByBooking(ctx, {
       organizationId,
       bookingId: booking._id,
     });
-    const netRecordedCents = sumRecordedPayments(payments);
     if (netRecordedCents > 0) {
       throw new ConvexError(
         "Refund/void linked payments before cancelling this occurrence",

@@ -8,7 +8,6 @@
 //
 // Cross-domain reads route through the events, catalog, identity, comms, and
 // files-gateway service APIs; only bookings-domain tables are read directly.
-import { ConvexError } from "convex/values";
 import { unitToMinutes } from "../../../shared/money";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
@@ -19,7 +18,6 @@ import {
   getOccurrenceById,
   listEventTypeMaterialDocs,
   listEventTypeResourceDocs,
-  MAX_EVENT_TYPE_LINK_SCAN,
 } from "../../events/service";
 import {
   getEligibleStorageUrl,
@@ -27,9 +25,9 @@ import {
   resolveFileRefForStorageId,
 } from "../../filesGateway/service";
 import { getProfileById } from "../../identity/service";
-import { assertBoundedRows } from "../../lib/boundedRows";
 import { loadBooking, MAX_BOOKING_CHILD_ROWS } from "./bookingsManage";
-import { buildPaymentDto } from "./paymentDto";
+import { buildPaymentDto, type PaymentDto } from "./paymentDto";
+import { scanBookingPaymentLedger } from "./paymentMath";
 import {
   buildServiceCategoryDto,
   type LoadedBookingPriceBook,
@@ -105,11 +103,12 @@ export async function getBookingForOrganization(
 async function resolveEligibleFiles(
   ctx: FileResolveCtx,
   fileIds: ReadonlyArray<Id<"fileRecords">>,
+  expectedOrganizationId: Id<"organizations">,
 ): Promise<Array<BookingFileDto>> {
   const out: Array<BookingFileDto> = [];
   const seen = new Set<string>();
   for (const fileId of fileIds) {
-    const ref = await resolveFileRef(ctx, fileId);
+    const ref = await resolveFileRef(ctx, fileId, { expectedOrganizationId });
     if (
       !ref ||
       seen.has(ref.fileId) ||
@@ -233,15 +232,20 @@ export async function getBookingDetailsForViewer(
     }
   }
 
-  const lineDocs = assertBoundedRows(
-    await ctx.db
-      .query("bookingLines")
-      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-      .take(MAX_BOOKING_CHILD_ROWS + 1),
-    MAX_BOOKING_CHILD_ROWS,
-    "Booking detail lines",
+  const rawLineDocs = await ctx.db
+    .query("bookingLines")
+    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+    .take(MAX_BOOKING_CHILD_ROWS + 1);
+  const linesTruncated = rawLineDocs.length > MAX_BOOKING_CHILD_ROWS;
+  const lineDocs = linesTruncated
+    ? rawLineDocs.slice(0, MAX_BOOKING_CHILD_ROWS)
+    : rawLineDocs;
+  // Internal occupancy rows (secondary event-type resources) participate in
+  // capacity/availability scans but are not customer-visible pricing lines.
+  const visibleLineDocs = lineDocs.filter(
+    (line) => line.occupancySourceLineId === undefined,
   );
-  const sortedLineDocs = [...lineDocs].sort(
+  const sortedLineDocs = [...visibleLineDocs].sort(
     (a, b) =>
       a.startsAt - b.startsAt ||
       a._creationTime - b._creationTime ||
@@ -302,7 +306,9 @@ export async function getBookingDetailsForViewer(
     }
     let url: string | null = null;
     try {
-      const ref = await resolveFileRefForStorageId(ctx, material.imageFileId);
+      const ref = await resolveFileRefForStorageId(ctx, material.imageFileId, {
+        expectedOrganizationId: organizationId,
+      });
       if (
         ref &&
         ref.status !== "flagged" &&
@@ -364,16 +370,19 @@ export async function getBookingDetailsForViewer(
   }
 
   const lines: Array<LineDto> = [];
+  let materialsTruncated = false;
   for (const line of sortedLineDocs) {
     if (line.organizationId !== organizationId) continue;
-    const materialRows = assertBoundedRows(
-      await ctx.db
-        .query("bookingMaterials")
-        .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
-        .take(MAX_BOOKING_CHILD_ROWS + 1),
-      MAX_BOOKING_CHILD_ROWS,
-      "Booking detail line materials",
-    );
+    const rawMaterialRows = await ctx.db
+      .query("bookingMaterials")
+      .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
+      .take(MAX_BOOKING_CHILD_ROWS + 1);
+    const lineMaterialsTruncated =
+      rawMaterialRows.length > MAX_BOOKING_CHILD_ROWS;
+    if (lineMaterialsTruncated) materialsTruncated = true;
+    const materialRows = lineMaterialsTruncated
+      ? rawMaterialRows.slice(0, MAX_BOOKING_CHILD_ROWS)
+      : rawMaterialRows;
     const materialsDto: Array<LineMaterialDto> = [];
     for (const row of materialRows) {
       if (row.organizationId !== organizationId) continue;
@@ -479,20 +488,14 @@ export async function getBookingDetailsForViewer(
 
   let eventTypeMaterialIds: Array<Id<"catalogMaterials">> = [];
   let eventTypeResourceIds: Array<Id<"catalogResources">> = [];
+  let eventTypeLinksTruncated = false;
   if (validEventType) {
     const [materialScan, resourceScan] = await Promise.all([
       listEventTypeMaterialDocs(ctx, { eventTypeId: validEventType._id }),
       listEventTypeResourceDocs(ctx, { eventTypeId: validEventType._id }),
     ]);
-    if (materialScan.truncated) {
-      throw new ConvexError(
-        `Too many event type material links (max ${MAX_EVENT_TYPE_LINK_SCAN})`,
-      );
-    }
-    if (resourceScan.truncated) {
-      throw new ConvexError(
-        `Too many event type resource links (max ${MAX_EVENT_TYPE_LINK_SCAN})`,
-      );
+    if (materialScan.truncated || resourceScan.truncated) {
+      eventTypeLinksTruncated = true;
     }
     eventTypeMaterialIds = materialScan.rows.map((j) => j.materialId);
     eventTypeResourceIds = resourceScan.rows.map((j) => j.resourceId);
@@ -725,27 +728,42 @@ export async function getBookingDetailsForViewer(
   }
 
   const attachmentIds = booking.attachmentFileIds ?? [];
-  const resolvedFiles = await resolveEligibleFiles(ctx, attachmentIds);
-
-  const paymentDocs = assertBoundedRows(
-    await ctx.db
-      .query("payments")
-      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-      .order("asc")
-      .take(MAX_BOOKING_CHILD_ROWS + 1),
-    MAX_BOOKING_CHILD_ROWS,
-    "Booking detail payments",
+  const resolvedFiles = await resolveEligibleFiles(
+    ctx,
+    attachmentIds,
+    organizationId,
   );
-  const payments = [];
+
+  const rawPaymentDocs = await ctx.db
+    .query("payments")
+    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+    .order("asc")
+    .take(MAX_BOOKING_CHILD_ROWS + 1);
+  const paymentsTruncated = rawPaymentDocs.length > MAX_BOOKING_CHILD_ROWS;
+  const paymentDocs = paymentsTruncated
+    ? rawPaymentDocs.slice(0, MAX_BOOKING_CHILD_ROWS)
+    : rawPaymentDocs;
+  const payments: Array<PaymentDto> = [];
   for (const payment of paymentDocs) {
     if (payment.organizationId !== organizationId) continue;
     payments.push(await buildPaymentDto(ctx, payment));
   }
-  const latestRecordedPayment = [...payments]
+  let latestRecordedPayment = [...payments]
     .filter(
       (payment) => payment.kind === "payment" && payment.status === "recorded",
     )
     .sort((a, b) => b.createdAt - a.createdAt || b._id.localeCompare(a._id))[0];
+  if (paymentsTruncated) {
+    // Stream the full payment ledger so receipt stays accurate even when
+    // >MAX_BOOKING_CHILD_ROWS void/unverified rows precede the latest receipt.
+    const ledger = await scanBookingPaymentLedger(ctx, {
+      bookingId: booking._id,
+      organizationId,
+    });
+    latestRecordedPayment = ledger.latestRecordedPayment
+      ? await buildPaymentDto(ctx, ledger.latestRecordedPayment)
+      : undefined;
+  }
   const receipt = latestRecordedPayment
     ? {
         paymentId: latestRecordedPayment._id,
@@ -766,6 +784,12 @@ export async function getBookingDetailsForViewer(
     organizationId,
     bookingId: booking._id,
   });
+
+  const truncated =
+    linesTruncated ||
+    materialsTruncated ||
+    paymentsTruncated ||
+    eventTypeLinksTruncated;
 
   return {
     _id: booking._id,
@@ -806,5 +830,12 @@ export async function getBookingDetailsForViewer(
     threadId: conversation?.threadId ?? null,
     roomId: conversation?.conversationId ?? null,
     archivalDeadline: booking.archivalDeadline ?? null,
+    truncated,
+    truncation: {
+      lines: linesTruncated,
+      materials: materialsTruncated,
+      payments: paymentsTruncated,
+      eventTypeLinks: eventTypeLinksTruncated,
+    },
   };
 }

@@ -17,9 +17,12 @@ import type { ModerationStatus } from "../../lib/moderationState";
 import type { OutboxProviders } from "./providers";
 
 const ARCHIVAL_DELAY_MS = 24 * 60 * 60 * 1000;
-const MAX_BOOKING_LINES_SCAN = 500;
-const MAX_LINKED_BOOKINGS_SCAN = 500;
-const MAX_OCCURRENCE_REGISTRATIONS_SCAN = 1000;
+const MAX_BOOKING_LINES_SCAN = 2000;
+// Matches `MAX_OCCURRENCE_BOOKING_SCAN` (2000) in `bookingsManage.ts` and
+// `MAX_REGISTRATION_SCAN` (2000) in `registrations.ts` so occurrences allowed by
+// cancel/update mutations never exceed outbox handler scan bounds.
+const MAX_LINKED_BOOKINGS_SCAN = 2000;
+const MAX_OCCURRENCE_REGISTRATIONS_SCAN = 2000;
 const CLOSED_BOOKING_STATUSES = new Set(["cancelled", "rejected", "claimed"]);
 const BOOKING_STATUSES = new Set([
   "pending",

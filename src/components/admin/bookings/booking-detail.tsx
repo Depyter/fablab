@@ -12,11 +12,13 @@ import { BookingActions } from "@/components/admin/bookings/booking-actions";
 import { BookingLinesTable } from "@/components/admin/bookings/booking-lines-table";
 import { BookingMoneyCard } from "@/components/admin/bookings/booking-money-card";
 import { BookingPaymentsList } from "@/components/admin/bookings/booking-payments-list";
+import { getOutboxDeliveryState } from "@/components/admin/bookings/ui-helpers";
 import { FileAttachmentGallery } from "@/components/admin/shared/attachments";
 import {
   BookingStatusPill,
   BookingTypeBadge,
 } from "@/components/admin/shared/badges";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import { formatDateTime } from "@/components/admin/shared/format";
 import { ErrorState } from "@/components/admin/shared/states";
 import { Badge } from "@/components/ui/badge";
@@ -52,7 +54,7 @@ function MetaItem({
   return (
     <div className={className ?? "grid gap-0.5"}>
       <dt className="text-xs font-medium text-muted-foreground">{label}</dt>
-      <dd className="text-sm font-medium break-words">{children}</dd>
+      <dd className="text-sm font-medium wrap-break-word">{children}</dd>
     </div>
   );
 }
@@ -85,17 +87,13 @@ export function BookingDetail({
     );
   }
 
-  if (detailQuery.isError || !detailQuery.data) {
+  if (detailQuery.isError) {
     return (
       <div className="grid gap-4">
         {inPeek ? null : <BackLink />}
         <ErrorState
           title="Couldn’t load this booking"
-          message={
-            detailQuery.error instanceof Error
-              ? detailQuery.error.message
-              : "It may have been removed, or you may not have access to it."
-          }
+          message={cleanErrorMessage(detailQuery.error)}
           onRetry={() => void detailQuery.refetch()}
         />
       </div>
@@ -137,6 +135,9 @@ export function BookingDetail({
             </h1>
             <BookingTypeBadge kind={detail.kind} />
             <BookingStatusPill status={detail.status} />
+            {detail.truncated ? (
+              <Badge variant="secondary">Partial details</Badge>
+            ) : null}
           </div>
           <p className="text-[13px] text-muted-foreground tabular-nums">
             Created {formatDateTime(detail.createdAt)}
@@ -251,38 +252,50 @@ export function BookingDetail({
               <Skeleton className="h-4 w-48" />
               <Skeleton className="h-4 w-64" />
             </div>
+          ) : eventsQuery.isError ? (
+            <ErrorState
+              title="Couldn’t load timeline events"
+              message={cleanErrorMessage(eventsQuery.error)}
+              onRetry={() => void eventsQuery.refetch()}
+              className="m-4"
+            />
           ) : bookingEvents.length === 0 ? (
             <p className="px-5 py-6 text-sm text-muted-foreground">
               No system events recorded for this booking yet.
             </p>
           ) : (
             <ul className="divide-y divide-border">
-              {bookingEvents.map((event) => (
-                <li
-                  key={event._id}
-                  className="flex flex-wrap items-center gap-x-3 gap-y-1 px-5 py-3"
-                >
-                  <span className="font-mono text-xs font-medium">
-                    {event.eventType}
-                  </span>
-                  <span className="text-sm text-muted-foreground tabular-nums">
-                    {formatDateTime(event._creationTime)}
-                  </span>
-                  {event.attempts > 1 ? (
-                    <Badge variant="secondary">{event.attempts} attempts</Badge>
-                  ) : null}
-                  {event.consumedAt === 0 && event.attempts >= 5 ? (
-                    <Badge variant="default">Dead-lettered</Badge>
-                  ) : event.consumedAt === 0 ? (
-                    <Badge variant="outline">Waiting to run</Badge>
-                  ) : null}
-                  {event.lastError ? (
-                    <span className="w-full text-sm break-words text-destructive">
-                      {event.lastError}
+              {bookingEvents.map((event) => {
+                const deliveryState = getOutboxDeliveryState(event);
+                return (
+                  <li
+                    key={event._id}
+                    className="flex flex-wrap items-center gap-x-3 gap-y-1 px-5 py-3"
+                  >
+                    <span className="font-mono text-xs font-medium">
+                      {event.eventType}
                     </span>
-                  ) : null}
-                </li>
-              ))}
+                    <span className="text-sm text-muted-foreground tabular-nums">
+                      {formatDateTime(event._creationTime)}
+                    </span>
+                    {event.attempts > 1 ? (
+                      <Badge variant="secondary">
+                        {event.attempts} attempts
+                      </Badge>
+                    ) : null}
+                    {deliveryState === "dead_letter" ? (
+                      <Badge variant="destructive">Dead-lettered</Badge>
+                    ) : deliveryState === "pending" ? (
+                      <Badge variant="outline">Waiting to run</Badge>
+                    ) : null}
+                    {event.lastError ? (
+                      <span className="w-full text-sm wrap-break-word text-destructive">
+                        {event.lastError}
+                      </span>
+                    ) : null}
+                  </li>
+                );
+              })}
             </ul>
           )}
           {(eventsQuery.data?.length ?? 0) >= 100 ? (

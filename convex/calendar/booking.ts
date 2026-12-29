@@ -15,6 +15,7 @@ import {
 
 export type {
   CalendarBookingItemDto,
+  CalendarBookingsResult,
   CalendarFrameDto,
   CalendarFrameResourceDto,
   CalendarFrameResourceStatus,

@@ -49,7 +49,7 @@ export function BookingLinesTable({
               {lines.map((line) => (
                 <li key={line._id} className="grid gap-1.5 px-5 py-4">
                   <div className="flex items-start justify-between gap-3">
-                    <p className="min-w-0 font-medium break-words">
+                    <p className="min-w-0 font-medium wrap-break-word">
                       {line.description}
                     </p>
                     <p className="shrink-0 font-medium tabular-nums">

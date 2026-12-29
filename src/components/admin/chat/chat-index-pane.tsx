@@ -1,10 +1,34 @@
 import { useNavigate } from "@tanstack/react-router";
 import { MessagesSquare } from "lucide-react";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useRef } from "react";
 import { EmptyState } from "@/components/admin/shared/states";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useChatLayout } from "./chat-context";
+
+import type { ConversationDto } from "./types";
+
+function findFirstThread(conversations: Array<ConversationDto> | undefined) {
+  const items = conversations ?? [];
+  // Prefer an unread active thread, then any active thread, then archived.
+  for (const conversation of items) {
+    for (const thread of conversation.threads) {
+      if (!thread.archived && thread.unreadCount > 0) {
+        return { conversation, thread };
+      }
+    }
+  }
+  for (const conversation of items) {
+    for (const thread of conversation.threads) {
+      if (!thread.archived) return { conversation, thread };
+    }
+  }
+  for (const conversation of items) {
+    const thread = conversation.threads[0];
+    if (thread) return { conversation, thread };
+  }
+  return null;
+}
 
 export function ChatIndexPane() {
   const navigate = useNavigate();
@@ -12,42 +36,31 @@ export function ChatIndexPane() {
     useChatLayout();
   const attemptedRef = useRef(false);
 
-  const firstThread = useMemo(() => {
-    const items = conversations ?? [];
-    // Prefer an unread active thread, then any active thread, then archived.
-    for (const conversation of items) {
-      for (const thread of conversation.threads) {
-        if (!thread.archived && thread.unreadCount > 0) {
-          return { conversation, thread };
-        }
-      }
-    }
-    for (const conversation of items) {
-      for (const thread of conversation.threads) {
-        if (!thread.archived) return { conversation, thread };
-      }
-    }
-    for (const conversation of items) {
-      const thread = conversation.threads[0];
-      if (thread) return { conversation, thread };
-    }
-    return null;
-  }, [conversations]);
+  const firstThread = findFirstThread(conversations);
+  const firstConversationId = firstThread?.conversation._id ?? null;
+  const firstThreadId = firstThread?.thread._id ?? null;
 
   useEffect(() => {
-    if (attemptedRef.current || conversationsPending || !firstThread) return;
+    if (
+      attemptedRef.current ||
+      conversationsPending ||
+      firstConversationId === null ||
+      firstThreadId === null
+    ) {
+      return;
+    }
     if (typeof window === "undefined") return;
     if (!window.matchMedia("(min-width: 768px)").matches) return;
     attemptedRef.current = true;
     void navigate({
       to: "/admin/chat/$conversationId/$threadId",
       params: {
-        conversationId: firstThread.conversation._id,
-        threadId: firstThread.thread._id,
+        conversationId: firstConversationId,
+        threadId: firstThreadId,
       },
       replace: true,
     });
-  }, [conversationsPending, firstThread, navigate]);
+  }, [conversationsPending, firstConversationId, firstThreadId, navigate]);
 
   if (conversationsPending) {
     return (

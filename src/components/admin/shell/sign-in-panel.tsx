@@ -2,7 +2,7 @@
 // Google OAuth (production) both land on /admin/today. On email success
 // we reload so the Convex query re-runs with the new session.
 import { Globe, LoaderCircle } from "lucide-react";
-import { useState } from "react";
+import { type SubmitEvent, useState } from "react";
 import { toast } from "sonner";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
@@ -28,7 +28,7 @@ export function SignInPanel({ reason }: { reason?: string }) {
   const [busy, setBusy] = useState<"email" | "google" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  async function signInWithEmail(event: React.FormEvent) {
+  async function signInWithEmail(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     setBusy("email");
     setError(null);
@@ -99,7 +99,12 @@ export function SignInPanel({ reason }: { reason?: string }) {
           </CardHeader>
           <CardContent>
             <div className="grid gap-4">
-              <form onSubmit={signInWithEmail} className="grid gap-4">
+              <form
+                onSubmit={(event) => {
+                  void signInWithEmail(event);
+                }}
+                className="grid gap-4"
+              >
                 <FieldGroup>
                   <Field>
                     <FieldLabel htmlFor="admin-email">Email</FieldLabel>
@@ -143,7 +148,9 @@ export function SignInPanel({ reason }: { reason?: string }) {
                 type="button"
                 variant="outline"
                 disabled={busy !== null}
-                onClick={signInWithGoogle}
+                onClick={() => {
+                  void signInWithGoogle();
+                }}
               >
                 {busy === "google" ? (
                   <LoaderCircle className="animate-spin" />

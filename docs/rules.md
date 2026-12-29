@@ -1,9 +1,9 @@
-# FabLab Rebuild — Rules for Writing, Reviewing, Testing & Formal Verification
+# FabLab Engineering Rules
 
-> Canonical rulebook for the backend rebuild (Phases 0–7, originally on `rebuild/backend-v2`); current branch is `backend-review`.
-> Referenced from `AGENTS.md` and `docs/rebuild-progress.md`. When a rule here
-> conflicts with an older doc, this file wins for process (the code + tests win
-> for facts). Update this file whenever a rule changes; record why in the commit.
+> Canonical rulebook for architecture, Convex conventions, testing, review, and
+> commits. When a rule here conflicts with an older doc, this file wins for
+> process (code + tests win for facts). Update this file whenever a rule
+> changes; record why in the commit.
 
 ---
 
@@ -37,13 +37,13 @@
    outbox / scheduler (sole pinned transport exemption: root `http.ts →
    notify/resend`). Enforced statically by `test/contextBoundaries.test.ts`.
 6. **Schema changes are forward migrations.** Additive first (new tables,
-   optional fields), backfill on the deployment, then drop (see Phase 1 role
-   migration). Verify index usage before dropping/adding indexes; every index
-   must have a querying call site or be removed.
-7. **New Convex code uses explicit table ids** (`db.get("table", id)`,
-   `db.patch("table", id, …)`) and the `authz*` wrappers. All rebuilt
-   `convex/` modules follow this; legacy modules are removed.
-8. **Storage only through the files gateway**: claims are ref-counted in
+   optional fields), backfill on the deployment, then drop. Verify index usage
+   before dropping/adding indexes; every index must have a querying call site or
+   be removed.
+7. **Explicit table ids.** New Convex code uses explicit table ids
+   (`db.get("table", id)`, `db.patch("table", id, …)`) and the `authz*`
+   wrappers.
+8. **Storage only through the files gateway.** Claims are ref-counted in
    `fileClaims` (keyed by file + claiming entity), check ownership +
    moderation-clean in the same transaction, and feature modules resolve user
    uploads through `filesGateway/service` helpers rather than direct
@@ -57,220 +57,152 @@
    insert), so rejected-blob cleanup is durable instead of rolled back with a
    throwing mutation.
 9. **Money is integer minor units** (centavos for PHP). No float money
-   anywhere. Rounding is round-half-up via the verified basis-point helpers;
-   any new rounding site needs a stated policy + test.
+   anywhere. Rounding is round-half-up via `mulDivRoundHalfUp` (BigInt); any
+   new rounding site needs a stated policy + test.
 10. **Time:** store epoch ms. Day/week boundaries use the kernel
-    (`schedule.ts` fixed-offset or `zonedTime.ts` IANA — pick one per domain
-    entity and never mix). No ad-hoc `Date` weekday/day math in handlers.
+    (`schedule.ts` fixed-offset or `zonedTime.ts` IANA — pick one per concern
+    and never mix within a computation; see `docs/contexts.md` for the
+    intentional eventType vs organization zone split). No ad-hoc `Date`
+    weekday/day math in handlers.
 
 ## 2. Kernel coding rules
 
 - Validate aggressively: throw on invalid money (non-integer/unsafe/negative
   where disallowed), unknown enums/units, invalid windows, duplicate keys.
-  Never silently fall back (the old `getWorkflow` FABRICATION fallback and
-  `unitToMinutes` default-to-minute are anti-patterns not to repeat).
-- Safe-integer guards on every multiplication of money/quantities.
+  Never silently fall back.
+- Safe-integer guards on every multiplication/addition of money and quantities.
 - Deterministic output ordering (sort by explicit keys); no `Math.random`,
   no locale-dependent formatting inside kernel logic (formatting is UI layer).
-- Every exported kernel function has unit tests; every invariant below (§4)
-  has a property or exhaustive test; non-trivial arithmetic gets a proof (§5).
+- Every exported kernel function has unit tests; invariants have property-based
+  (`fast-check`) or exhaustive finite checks where the domain is small.
 - Keep functions small enough to be specifiable in one or two sentences;
   if a function needs a paragraph to explain, split it.
 
 ## 3. Convex-specific rules
 
 - **Check the installed docs first** (`node_modules/convex/docs/`, esp.
-  `what-to-use-when.md` and the relevant guide) before using any Convex API
-  that isn't already used in this codebase. This version differs from training
-  data — e.g. explicit-table db APIs, typed `env`, component changes per release.
+  `what-to-use-when.md` and `database/pagination.mdx`) before using any Convex
+  API that isn't already used in this codebase. This version differs from
+  training data — e.g. explicit-table db APIs, typed `env`, component changes
+  per release.
 - **Runtime-verify uncertain behaviour** with a temporary probe deployed to the
   real deployment (deploy → `convex run` → delete probe → re-sync), not by
-  assumption. Record probe results in `docs/rebuild-progress.md`.
-- Auth: all new endpoints go through `convex/lib/authz.ts` wrappers
-  (suspension + membership enforced pre-handler) producing the canonical
-  `Actor` (`effectiveOrgRole`, derived `platformAdmin`) and use the shared
-  policy helpers (`requirePolicy`, `requireStaffTier`, `actorIsPlatformAdmin`,
-  …) for fine-grained decisions; do not add ad-hoc role checks. Domain
-  handlers must additionally check ownership/relationship from the actual
-  resource. The legacy display role (`admin`/`maker`/`client`) lives only in
-  `convex/lib/displayRole.ts` for UI DTO compatibility and must never gate
-  authorization. Every client-callable wrapper must be represented in
-  `test/authMatrixContract.ts` with `test/generatedAuthMatrix.test.ts`
-  regenerated (`bun run verify:auth-matrix`); `test/endpointInventory.test.ts`
-  independently cross-checks the public surface derived from the checked-in
-  generated `api.d.ts` (a new module appears there only after codegen). No raw
-  component-API client exports: destructured/raw `clientApi()`/`triggersApi()`
-  exports fail the scanner (sole suppression: the internal Better Auth trigger
-  allowlist in `convex/auth.ts`; the raw `getAuthUser` export was removed —
-  `getCurrentUser` is the supported surface). Better Auth is authentication
-  only: never register Better Auth's admin plugin or grant app privileges
-  from Better Auth roles; platform-admin bootstrap is the explicit
-  `PLATFORM_ADMIN_EMAILS` allowlist of **verified** emails (`emailVerified ===
-  true` threaded from the Better Auth `onCreate` trigger; fail closed when
-  unset/empty or unverified) and every bootstrap is audited. The derived
-  `userProfile.platformAdmin` flag + `by_platformAdmin` index back the bounded
-  effective-admin count; legacy rows are healed on touch, with a paginated
-  re-runnable internal backfill mutation.
-- **Bounded reads & explicit DTOs.** Every production `db.query` chain is
-  indexed and bounded via `.take(limit + 1)` + `assertBoundedRows` (or cursor
-  pagination); production has no unindexed scans and no unbounded `.collect()`
-  calls (`docs/contexts.md`). The semantic AST guard additionally checks
-  table-qualified dead indexes (3 removed, 4 pinned exemptions with documented
-  non-production consumers), proves `.take()` bounds via query-builder
-  dataflow (variable-bound collects/huge takes are never exemptible; unproved
-  takes are pinned by file/function/table/argument), and keeps production
-  storage access inside `convex/filesGateway/service/**` (other contexts route
-  through `getEligibleStorageUrl`). Read models and endpoints return strict allowlist
-  DTOs only (no raw documents, outbox payload/snapshot, storage IDs, moderation
-  metadata to non-staff, or cross-org fields).
+  assumption.
+- **Auth & endpoint surface:** all endpoints go through `convex/lib/authz.ts`
+  wrappers (suspension + membership enforced pre-handler) producing the
+  canonical `Actor` (`effectiveOrgRole`, derived `platformAdmin`) and use the
+  shared policy helpers (`requirePolicy`, `requireStaffTier`,
+  `actorIsPlatformAdmin`, …) for fine-grained decisions; do not add ad-hoc role
+  checks. Domain handlers must additionally check ownership/relationship from
+  the actual resource. The legacy display role (`admin`/`maker`/`client`) lives
+  only in `convex/lib/displayRole.ts` for UI DTO compatibility and must never
+  gate authorization. Every client-callable endpoint exported in
+  `convex/_generated/api.d.ts` must have a matching entry in
+  `test/authMatrixContract.ts`, enforced by `bun run verify:endpoints`
+  (`scripts/verify-endpoints.mjs`). No raw component-API client exports.
+  Better Auth is authentication only: never register Better Auth's admin plugin
+  or grant app privileges from Better Auth roles; platform-admin bootstrap is
+  the explicit `PLATFORM_ADMIN_EMAILS` allowlist of **verified** emails
+  (`emailVerified === true` threaded from the Better Auth `onCreate` trigger;
+  fail closed when unset/empty or unverified) and every bootstrap is audited.
+  The derived `userProfile.platformAdmin` flag + `by_platformAdmin` index back
+  bounded admin counting.
+- **Bounded reads, keyset pagination & explicit DTOs.** Every production
+  `db.query` chain is indexed and bounded — production has no unindexed scans
+  and no unbounded `.collect()` calls (`docs/contexts.md`). For list and
+  read-model endpoints, prefer Convex cursor pagination (`database/pagination.mdx`)
+  or bounded keyset pagination with `+1` look-ahead truncation envelopes
+  (`{ items, truncated, hasMore, nextCursor }`) rather than crashing with a
+  hard error when a table grows past a display cap. Reserve throwing guards
+  (`convex/lib/boundedRows.ts`) strictly for internal mutations/aggregates
+  where silent truncation would corrupt a ledger write or cascade. Read models
+  and endpoints return strict allowlist DTOs only (no raw documents, outbox
+  payload/snapshot, storage IDs, moderation metadata to non-staff, or cross-org
+  fields).
 - **Configuration & providers.** Read environment values through the typed
-  call-time accessors in `convex/lib/config.ts`; put provider/egress logic
-  behind adapters in `convex/lib/providers/` (OpenAI, Resend, error
-  classification, DNS-over-HTTPS/egress resolved-IP validation). Outbound URL
-  callers must not bypass the egress policy, and tests inject deterministic
-  resolvers rather than environment-detecting test mode.
-- Dev dummy data (`convex/admin/dummyData.ts`) is gated by
+  call-time accessors in `convex/lib/config.ts`; put external provider logic
+  behind adapters in `convex/lib/providers/` (OpenAI, Resend, timeout, and
+  error classification/sanitization). Outbound webhook callers re-validate URLs
+  with `validateWebhookUrl`, enforce `redirect: "manual"`, and pair with
+  infrastructure-level egress controls.
+- **Dev dummy data** (`convex/admin/dummyData.ts`) is gated by
   `VITE_ENV=development`, a non-prod deployment, `ENABLE_DUMMY_SEEDER=true`,
   and an owner or platform-admin caller — never relax this gate.
-- Capacity/stock/ledger mutations must check-and-write in the **same**
+- **Capacity/stock/ledger mutations** must check-and-write in the **same**
   transaction (rely on OCC; re-read the authoritative count inside the handler).
-- Side effects (chat messages, emails, archival) are emitted via scheduler /
+- **Side effects** (chat messages, emails, archival) are emitted via scheduler /
   outbox consumers, never fire-and-forget promises inside handlers. All
   `claimFiles`-style helpers must be **awaited**.
-- Crons must not run at minute 0 (top-of-hour ban); migrations/backfills are
-  internal mutations run deliberately via CLI, then deleted after cutover
-  (the Phase 7 migration tooling has been removed; no migration code remains).
-- Component/generated code (`_generated/`, `betterAuth/_generated/`) is never
+- **Crons** must not run at minute 0 (top-of-hour ban); migrations/backfills are
+  internal mutations run deliberately via CLI, then deleted after cutover.
+- **Generated code** (`_generated/`, `betterAuth/_generated/`) is never
   hand-edited; regenerate via `bunx convex dev --once`.
 
 ## 4. Testing requirements
 
-Every phase, without exception:
+Tests exist to catch subtle logic bugs and prevent regressions — never to
+enshrine faulty behavior or pin volatile doc counts. See `docs/testing.md` for
+the full harness layout.
 
-1. **Kernel unit tests** for each new/changed pure function (happy path +
-   boundary + invalid inputs throw).
-2. **Property tests** (fast-check, fixed seeds in `shared/verification.test.ts`
-   style) for every stated invariant: money sums/bounds, allocation exactness,
-   overlap symmetry, day-bound containment, recurrence spacing, refund bounds.
-3. **Exhaustive finite checks** where the input space is finite (workflow
-   transition matrix 7×7×types, policy matrix 2,040 combos, weekday gates).
-4. **Convex integration tests** (`convex-test`, `test/*.test.ts`) for every new
-   endpoint: happy path, auth failures (anon/other-user/suspended/non-member),
-   guard rejections (last-owner, insufficient stock, capacity), and audit rows
-   where applicable. Auth-matrix coverage is two-layered: the generated
-   contract covers all client-callable endpoints/modules (freshness-checked by
-   `bun run verify:auth-matrix`), and the runtime matrix exercises
-   representative tier/actor states across modules (`runtimeCovered`), not
-   every endpoint. New endpoints require updating `test/authMatrixContract.ts`
-   and regenerating `test/generatedAuthMatrix.test.ts`.
-5. **Invariant tests at the protocol level:** capacity never exceeded incl.
-   promotion, stock never negative, invoice = Σ frozen lines, flagged files
-   never claimable/servable, suspended actors denied by wrappers.
-6. **Regression tests** for every bug found during review (name the bug in the
-   test title or a comment).
-7. **No time-bomb fixtures:** dates relative to `Date.now()`, never hard-coded
-   calendar dates. Flush scheduled functions
-   (`flushScheduledFunctions`) in tests that schedule jobs.
-8. Before marking done: `bun run typecheck`, `bun run verify:auth-matrix`,
-   `bun run verify:kernel`, `bun run verify:z3`, `bun run verify:lemma`
-   (where applicable), `bun run verify:quint`, `bun run verify:conformance`,
-   `bun run verify:conformance:selftest`, `bun run test:once`,
-   `bun run verify:hygiene`, `bun run check`, `bun run build`,
-   `bunx convex dev --once` — all green, output quoted in the phase summary.
-   Per-subsystem regression coverage is mapped in `docs/testing.md`; measure
-   with `bun run test:coverage` (keep that matrix in sync when adding
-   suites/endpoints; coverage needs `--testTimeout=180000` — the
-   endpoint-inventory TS-checker test is slow under instrumentation and
-   carries an explicit 180s timeout). Architecture guardrails live in
-   `test/contextBoundaries.test.ts`; update `docs/contexts.md` and its
-   ownership map when adding tables/services/endpoints. Test env is
-   fail-closed via Vitest `setupFiles` (`test/setupTestEnv.ts`) plus
-   `test/helper.ts` sanitization, and `test/envInventory.test.ts` pins
-   `convex/lib/config.ts` env readers against `.env.example` (update both
-   together). Scale/interleaving/liveness regressions belong in named
-   adversarial suites (booking/payment/events/catalog/files/moderation/
-   notify/webhook/provider/read-model caps and journeys); label them sampled
-   testing, never proofs, and keep stateful models sampled/fixed-seed.
+1. **Pure kernel tests** (`shared/*.test.ts`): unit tests for each new/changed
+   pure function (happy path + boundary + invalid inputs throw), `fast-check`
+   property tests (fixed seeds) for stated invariants (money sums/bounds,
+   allocation exactness, overlap symmetry, day-bound containment, recurrence
+   spacing, refund bounds), and exhaustive finite checks where the input space
+   is small (workflow transitions, policy matrix, weekday gates).
+2. **Pure frontend unit tests** (`src/**/*.test.ts`): test UI helpers,
+   formatting, timezone math, error mapping, and moderation-display predicates
+   directly without spinning up Convex.
+3. **Convex integration tests** (`test/*.test.ts`, `convex-test` with
+   `transactionLimits: true`): cover happy paths, auth failures
+   (anon/other-user/suspended/non-member/cross-org), guard rejections
+   (last-owner, insufficient stock, capacity), bounded pagination & truncation
+   envelopes, and audit rows where applicable. Keep `test/authMatrixContract.ts`
+   in sync with every new client-callable endpoint (`bun run verify:endpoints`)
+   and extend `test/authMatrix.test.ts` when adding new authorization tiers or
+   patterns.
+4. **Stateful property models** (`fast-check`): model multi-step protocols
+   (bookings/stock/seats/payments, moderation leases) with fixed seeds and
+   assert invariants after every step. Label sampled testing honestly — never
+   call it a proof.
+5. **Regression tests** for every bug found during review (name the bug in the
+   test title or a comment). Fix the root cause if a test exposes broken
+   behavior; never weaken an assertion to match a bug.
+6. **No time-bomb fixtures:** dates relative to `Date.now()`, never hard-coded
+   calendar dates. Flush scheduled functions (`flushScheduledFunctions`) in
+   tests that schedule jobs.
+7. **Test environment hygiene:** inherited provider/moderation/deployment env
+   vars are stripped fail-closed by `test/setupTestEnv.ts` (Vitest `setupFiles`)
+   and `test/testEnv.ts`. Opt in explicitly per suite/test (`withEnv`,
+   `withUnmoderatedText`, `enableUnmoderatedTextForTests`). Keep
+   `convex/lib/config.ts` env readers in sync with `.env.example`
+   (`test/envInventory.test.ts`).
+8. **CI gates:** before marking work done, run `bun run ci:checks`
+   (`typecheck` + `verify:endpoints` + `check` + `test:once`) and
+   `bun run build` (plus `bunx convex dev --once` when schema/functions
+   change). `typecheck` runs `bun run cf-typegen` first, so `typecheck`,
+   `ci:checks`, and `ci` generate the gitignored Cloudflare Worker types
+   (`.cloudflare/types/`) on a fresh checkout; run `bun run cf-typegen` before
+   invoking `tsc` directly. `.github/workflows/verify.yml` runs those gates on
+   pushes/PRs and acts as the reusable release gate (`workflow_call`) for
+   `preview.yml` and `deploy.yml`.
 9. **Mobile viewport verification for every frontend/UI change:** in
    addition to desktop checks, verify each touched page/state at a mobile
    viewport (~390×844) — screenshot every touched page (and key states:
    sidebar open/collapsed, dialogs/sheets/menus open), exercise core
    interactions (nav/sheet toggle, menu buttons, form submit paths), and
-   confirm no horizontal page overflow, clipped borders, stray
-   scrollbars, or sheet/dialog artifacts. Tables must scroll inside their
-   cards (`overflow-x-auto`), the sidebar becomes a sheet under `md`, and
-   dialogs/sheets fit the viewport. When device emulation is unavailable
-   in the tooling, do a responsive code audit (breakpoints, `min-w-0`
-   flex children, overflow wrappers, sheet/dialog widths) and say so
-   explicitly in the summary — never silently skip mobile. Quote mobile
-   results alongside desktop results in the phase summary.
+   confirm no horizontal page overflow, clipped borders, stray scrollbars, or
+   sheet/dialog artifacts. Tables must scroll inside their cards
+   (`overflow-x-auto`), the sidebar becomes a sheet under `md`, and
+   dialogs/sheets fit the viewport. When device emulation is unavailable, do a
+   responsive code audit (`min-w-0` flex children, overflow wrappers,
+   sheet/dialog widths) and state that explicitly.
 
-## 5. Formal verification requirements
+## 5. Review rules
 
-Label every claim honestly: **proved** (machine-checked for all inputs) vs
-**exhaustively checked** (finite domain fully enumerated) vs **property-tested**
-(sampled). Never call the latter two "proof".
-
-Per phase:
-
-1. **Pure arithmetic** (money, tax, discount, allocation, time bounds):
-   add/extend Z3 spec proofs in `verification/z3-proofs.mjs` (T-numbered,
-   unsat = proved) and/or LemmaScript-verified functions in
-   `shared/verified/` (generated `.dfy` + `.dfy.gen` committed, additions-only
-   proof edits, `LemmaScript-files.txt` updated). CI greps must fail on
-   `assume {:axiom}` / `//@ assume` escape hatches.
-2. **Stateful protocols** (registrations, lifecycles, ledgers, file states,
-   payments): write/extend a Quint spec in `spec/` modeling the phase's
-   actions and invariants; typecheck + simulate (`quint run`), model-check
-   (`quint verify`, TLC small instances and/or Apalache bounds) as far as the
-   tooling allows in the environment. Record commands + results (including
-   honest tooling blockers) in the phase commit/PR description. Counterexamples
-   found are bugs: fix code or spec intentionally, never weaken an invariant
-   silently.
-3. **Finite decision spaces** (policy, workflow): exhaustive enumeration tests
-   count as proof over that abstraction — state the abstraction explicitly.
-4. **Trust assumptions** are listed per phase in the progress log (platform,
-   components, externals, translators/compilers, spec correctness).
-5. CI: `.github/workflows/ci.yml` runs `bun run ci:checks` (`typecheck` —
-   `tsc --noEmit` with `strict` + `noUncheckedIndexedAccess`,
-   `verify:auth-matrix`, `check` (Biome + ESLint rules banning `any`,
-   non-null assertions, and `@ts-ignore`, plus Convex authz-import
-   restrictions), `test:once`, and `verify:hygiene` (forbidden
-   `assume {:axiom}` / `//@ assume` grep + `LemmaScript-files.txt` coverage)).
-   `.github/workflows/verify.yml` runs `typecheck`, `check`, `verify:hygiene`,
-   `verify:kernel`, `verify:z3`, LemmaScript (installs Dafny 4.11.0),
-   `verify:quint`, `verify:conformance`, `verify:conformance:selftest`,
-   `test:once`, and `build` on every push/PR — a red workflow blocks merges.
-   `verify.yml` is also the reusable release gate (`workflow_call`, no
-   inputs/secrets): `deploy.yml`/`preview.yml` invoke it before deploying,
-   and Bun is pinned to **1.3.14** in verify/deploy/preview.
-6. **Conformance (proofs must be implemented in code).** `bun run
-   verify:conformance` (`@fablab/verify-conformance`, a standalone internal
-   package from `Depyter/fablab-verify-conformance` installed from the
-   vendored tarball `vendor/fablab-verify-conformance-0.1.1.tgz`; shim
-   `tools/verify-conformance.mjs` + `test/conformance.test.ts`) audits the links between artifacts and code:
-   Z3 theorems map to tested TS symbols, verified functions are imported by
-   real code with `.dfy` artifacts in sync and no `assume` escape hatches,
-   Quint specs are wired into package/CI and simulated (`quint run`, seeded),
-   spec constants (workflow edges, seat-holding statuses) match code
-   constants, every client endpoint has a test reference or an allowlisted
-   reason (`tools/verify-allowlist.json`), and doc-claimed test/state counts
-   match `verification/results.json` (refresh with
-   `bun run verify:conformance:heavy`). A phase is not done while
-   `verify:conformance` is red. The tool's own guarantees are axiomatised
-   in `verification/tool-axioms.md` (A1–A24; killing mutants for every FAIL-capable check plus presence axioms for WARN-only checks) and enforced by
-   `bun run verify:conformance:selftest` (52 axioms in FabLab: fixture
-   killing mutants for every emitted FAIL-capable check, clean/determinism/
-   read-only baselines, an injected tautological Z3 fixture proving A5 still
-   WARNs, and in-process parser/config/library/manifest/skip/empty/CLI/
-   WARN-presence probes) — changes to the tool must keep its axioms green.
-
-## 6. Review rules
-
-1. **Two sub-agent reviews per phase** (parallel): logic/correctness and
-   security/policy. Findings are fixed, or explicitly accepted with rationale
-   recorded in the progress log. The implementing agent does not grade its
-   own work alone.
+1. **Two sub-agent reviews per major change** (parallel): logic/correctness and
+   security/policy. Findings are fixed, or explicitly accepted with rationale.
+   The implementing agent does not grade its own work alone.
 2. **Self-review the diff** before committing: `git diff --cached --stat` +
    skim every hunk; check for stray debug code, TODOs, generated-file noise,
    and scope creep.
@@ -278,8 +210,8 @@ Per phase:
    unverified API assumptions are treated as bugs waiting to happen.
 4. Reviewers check: org isolation on every query/mutation, DTO privacy
    (no secret/internal fields leak to members/public), guard completeness,
-   audit writes on mutations, and whether invariants (§4.5) can be violated
-   by any interleaving the handlers allow.
+   bounded pagination/truncation behavior, audit writes on mutations, and
+   whether invariants can be violated by any interleaving the handlers allow.
 5. **Pessimistic, harsh posture (standing convention).** Default assumption:
    the work is flawed until proven otherwise. Reviewers try to construct
    counterexamples and failure views first (screenshots judged critically,
@@ -294,36 +226,77 @@ Per phase:
    break and why it held — silence is not approval. The agent presenting
    work must present its weakest points proactively, not only its wins.
 
-## 7. Commit & progress rules
+## 6. Commit rules
 
-- One logical commit per completed phase (smaller commits for fixes within a
-  phase when they are independently meaningful). Message: `feat(<area>): …`
-  with a body listing invariants/proofs evidenced.
-- A phase is done only when §4.8 gates are green **and** §5/§6 artifacts exist.
-- Update `docs/rebuild-progress.md` in the same commit: status checkbox,
-  evidence (test counts, proof results, probe results), decisions made,
-  questions for the user.
-- Intermediary files (`docs/*`, `spec/*`) are committable artifacts, not scratch.
+- One logical commit per completed task/fix. Message: `feat(<area>): …` /
+  `fix(<area>): …` / `docs(<area>): …` with a concise body explaining why and
+  what was verified.
+- Don't commit scratch or unrequested edits; `git status` and `git diff` must
+  be clean of stray files before handoff.
 
-## 8. Lint posture
+## 7. Lint & compiler posture
 
-- The legacy pre-rebuild `convex/` modules and legacy tables have been removed
-  (Phase 7 cutover complete). There are no blanket legacy rule downgrades or
-  file exemptions for old code.
-- `bun run check` / lint are expected to be clean; any remaining warning must
-  be fixed or covered by a narrowly justified config change documented in the
-  commit. Do not reintroduce broad legacy exclusions.
-- `@convex-dev/explicit-table-ids` applies to all rebuilt `convex/` code.
-  `@convex-dev/no-process-env` is intentionally **off** for `convex/` because
-  environment access is centralized in `convex/lib/config.ts` typed call-time
-  getters (which read `process.env` for deployment/test-mode flags, provider
-  keys, allowlists, and gates); feature code should use those accessors, not
-  raw `process.env`. This is a deliberate, documented config choice, not a
-  legacy carry-over.
-- `convex/lib/authz.ts` is the intentional wrapper file allowed to import raw
-  Convex `query`/`mutation` helpers (the authz wrappers live there).
-- `convex/betterAuth/schema.ts` (vendor-generated component schema):
-  duplicate-index rule off because indexes mirror the adapter's query patterns.
-- Generated outputs (`routeTree.gen.ts`, `convex/_generated/`,
-  `convex/betterAuth/_generated/`, `.cloudflare/`, `docs/**/*.svg`) are
-  lint-excluded; fix generators, not outputs.
+- **TypeScript 6 (`tsconfig.base.json`)**: `strict`, `noUncheckedIndexedAccess`,
+  `verbatimModuleSyntax`, `noFallthroughCasesInSwitch`, `noUnusedLocals`,
+  `noUnusedParameters`, `noUncheckedSideEffectImports`,
+  `forceConsistentCasingInFileNames`, `erasableSyntaxOnly`, `noImplicitReturns`,
+  `noImplicitOverride`, `allowUnreachableCode: false`, and
+  `allowUnusedLabels: false` apply uniformly across root (`tsconfig.json`),
+  Convex (`convex/tsconfig.json`, `lib: ["ES2023", "dom"]`, no frontend `@/*`
+  path alias), and the pure kernel (`shared/tsconfig.json`, `types: []` to
+  block Node/React/Convex types).
+- **Zero-warning gates (`bun run check`)**: runs
+  `biome check --error-on-warnings .` and `eslint --max-warnings=0 .` (with
+  `reportUnusedDisableDirectives: "error"`). Fix violations rather than adding
+  broad exclusions.
+- **Biome 2.6.11 (`biome.json`)**: enforces `recommended` plus strict rules
+  including `noUndeclaredDependencies`, `noFloatingPromises`,
+  `noMisusedPromises`, `noUselessAwait`, `useExhaustiveSwitchCases`,
+  `useReactCompiler`, `noNestedComponentDefinitions`, `noLeakedRender`,
+  `noTailwindLegacyUtilities`, `noTailwindConflictingClasses`, `noConsole`
+  (allowing only `warn`/`error`; `scripts/**` exempt), `noEvolvingTypes`,
+  `noParameterAssign`, `useThrowOnlyError`, `noForEach`, `noImportCycles` (on
+  `shared/` and `src/`; `convex/` barrel cycles remain an accepted gap covered
+  for schema by `@convex-dev/no-schema-import-cycle`), and test guards
+  (`noFocusedTests`, `noSkippedTests`, `noDuplicateTestHooks`,
+  `noExportsInTest`).
+- **Custom Biome GritQL plugins (`biome-plugins/*.grit`)**: enforce sub-second
+  repo invariants:
+  - `no-shared-nondeterminism.grit`: bans `Date.now()`, `Date()`,
+    `Math.random()`, `performance.now()`, `crypto.randomUUID()`,
+    `crypto.getRandomValues()`, and argumentless `new Date` / `new Date()` in
+    non-test `shared/**/*.{ts,tsx}` (paired with ESLint `no-restricted-globals`
+    and `no-restricted-properties` blocking browser/ambient globals).
+  - `no-direct-storage.grit`: bans `ctx.storage` / `ctx["storage"]` / storage
+    method calls outside `convex/filesGateway/service/**/*.{ts,tsx}` (and
+    `convex/admin/dummyData.ts`; paired with ESLint `no-restricted-syntax` for
+    `const { storage } = ctx`).
+  - `no-double-cast.grit`: bans `as unknown as` and `as never as` (including
+    parenthesized forms) in non-test production code (`convex/`, `shared/`,
+    `src/`; paired with ESLint `@typescript-eslint/consistent-type-assertions`
+    banning `<T>x` angle-bracket casts).
+- **Scoped type-aware ESLint (`eslint.config.mjs`)**: runs
+  `typescript-eslint` `strictTypeChecked` (`projectService: true`) plus
+  `consistent-type-assertions`, `consistent-type-exports`, and
+  `switch-exhaustiveness-check` across production `convex/`, `shared/`, and
+  `src/` (tests and scripts are linted by Biome).
+- **Convex ESLint & custom-wrapper checks**: all 12 `@convex-dev/*` rules are
+  enabled at `"error"` (`convex/lib/config.ts` exempt from `no-process-env`;
+  `convex/admin/dummyData.ts` exempt from `no-collect-in-query`;
+  `convex/betterAuth/schema.ts` exempt from `no-duplicate-indexes`). Because
+  upstream `@convex-dev/eslint-plugin` only inspects raw `query`/`mutation`/
+  `action`/`internal*` registrars, `scripts/verify-endpoints.mjs`
+  (`bun run verify:endpoints`) enforces object syntax `{ args, handler }`,
+  explicit `args` validators, and `Math.random()` / `publicQuery` `Date.now()`
+  bans on all `authzQuery`/`authzMutation`/`authzAction`/`publicQuery` exports.
+- **TanStack ESLint rules (all 12 at `"error"` on `src/`)**: all 4
+  `@tanstack/router/*` and all 8 `@tanstack/query/*` rules.
+- `convex/lib/authz.ts` is the sole wrapper file allowed to import raw Convex
+  `query`/`mutation`/`action` helpers from `_generated/server` (enforced at all
+  directory depths via `**/_generated/server` in both Biome and ESLint).
+- Stock shadcn/ui primitives (`src/components/ui/**`) carry selective rule
+  exemptions (regenerate via CLI instead of hand-editing); generated outputs
+  (`routeTree.gen.ts`, `convex/_generated/`, `convex/**/_generated/`,
+  `.cloudflare/`) are lint-excluded.
+- **Supply-chain security (`bun run audit`)**: `bun audit --audit-level=high`
+  is gated in `.github/workflows/verify.yml`.

@@ -1,20 +1,10 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import {
-  AUTH_TRIGGER_EXPORT_ALLOWLIST,
-  compareCodePoints,
-  resolveRepoRoot,
-  scanClientEndpoints,
-  scanRawExportsInSource,
-  scanRawWrapperExports,
-} from "../scripts/generate-auth-matrix.mjs";
-import {
   AUTH_MATRIX_CONTRACT,
   type AuthTier,
-  isStaticallyReferenced,
+  compareCodePoints,
   PUBLIC_ENDPOINT_ALLOWLIST,
 } from "./authMatrixContract";
 import { resolveTestSubject, setupUsers } from "./helper";
@@ -2337,98 +2327,5 @@ describe("runtime authz wrapper matrix", () => {
       c.db.get("organizations", fxPlatformAdmin.organizationId),
     );
     expect(archivedByPlatformAdmin?.status).toBe("archived");
-  });
-});
-
-// --- static endpoint coverage / raw wrapper inventory ----------------------
-
-describe("static endpoint coverage", () => {
-  test("every client-callable endpoint is referenced in tests/src or allowlisted", () => {
-    const endpoints = scanClientEndpoints(resolveRepoRoot());
-    expect(endpoints.length).toBeGreaterThan(100);
-
-    const allowlist = JSON.parse(
-      readFileSync(path.resolve("tools/verify-allowlist.json"), "utf8"),
-    ) as { endpoints?: Record<string, string> };
-    const allowlisted = allowlist.endpoints ?? {};
-
-    const missing = endpoints.filter(
-      (endpoint) =>
-        !isStaticallyReferenced(endpoint.ref) &&
-        !Object.hasOwn(allowlisted, endpoint.ref),
-    );
-
-    expect(
-      missing.map((endpoint) => `${endpoint.ref} (${endpoint.wrapper})`),
-      // Fail loudly with the exact uncovered endpoints.
-      "client-callable endpoints missing from test/shared/src references and allowlist",
-    ).toEqual([]);
-  });
-
-  test("no raw exports outside authz.ts and generated/vendor code (auth.ts included)", () => {
-    const violations = scanRawWrapperExports(resolveRepoRoot()).map(
-      (entry) => `${entry.file}: ${entry.exportName} = ${entry.wrapper}(`,
-    );
-    expect(violations).toEqual([]);
-  });
-
-  test("raw scanner flags destructured and plain clientApi exports, including in auth.ts", () => {
-    expect(
-      scanRawExportsInSource(
-        "export const { getAuthUser } = authComponent.clientApi();",
-        "auth.ts",
-      ),
-    ).toEqual([{ exportName: "getAuthUser", wrapper: "clientApi" }]);
-    expect(
-      scanRawExportsInSource(
-        "export const { getAuthUser: rawUser } = c.clientApi();",
-        "auth.ts",
-      ),
-    ).toEqual([{ exportName: "rawUser", wrapper: "clientApi" }]);
-    expect(
-      scanRawExportsInSource(
-        "export const getAuthUser = c.clientApi().getAuthUser;",
-        "auth.ts",
-      ),
-    ).toEqual([{ exportName: "getAuthUser", wrapper: "clientApi" }]);
-    // auth.ts is no longer blanket-excluded: a raw wrapper there is flagged.
-    expect(
-      scanRawExportsInSource(
-        "export const raw = mutation({ handler: async () => null });",
-        "auth.ts",
-      ),
-    ).toEqual([{ exportName: "raw", wrapper: "mutation" }]);
-  });
-
-  test("raw scanner allowlists only the internal Better Auth triggers in auth.ts", () => {
-    expect(AUTH_TRIGGER_EXPORT_ALLOWLIST).toEqual({
-      "auth.ts": ["onCreate", "onDelete", "onUpdate"],
-    });
-    expect(
-      scanRawExportsInSource(
-        "export const { onCreate, onUpdate, onDelete } = authComponent.triggersApi();",
-        "auth.ts",
-      ),
-    ).toEqual([]);
-    // The same names anywhere else, or any other trigger export, stay raw.
-    expect(
-      scanRawExportsInSource(
-        "export const { onCreate } = c.triggersApi();",
-        "other.ts",
-      ),
-    ).toEqual([{ exportName: "onCreate", wrapper: "triggersApi" }]);
-    expect(
-      scanRawExportsInSource(
-        "export const { onSomethingElse } = c.triggersApi();",
-        "auth.ts",
-      ),
-    ).toEqual([{ exportName: "onSomethingElse", wrapper: "triggersApi" }]);
-    // Comments and string contents cannot manufacture (or hide) an export.
-    expect(
-      scanRawExportsInSource(
-        '// export const { getAuthUser } = c.clientApi();\nconst s = "clientApi()";',
-        "auth.ts",
-      ),
-    ).toEqual([]);
   });
 });

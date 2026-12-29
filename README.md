@@ -52,9 +52,9 @@ The generic-first backend rebuild and legacy cutover are complete (originally on
 
 - **Phase 0–6**: shared pure kernel + presets, generic tenancy/identity/authz, events/registrations, catalog/stock ledger/price books, files gateway, bookings/payments/outbox, comms/notify, publishing/discovery, reporting/exports, webhooks.
 - **Phase 7**: frontend migrated to the rebuilt API; legacy Convex modules and legacy tables removed; dev legacy data migrated and reconciled exactly (8 projects / 3,897,000 cents; second run idempotent); temporary backfill/reconciliation tooling deleted; pre-existing legacy dangling references reported for manual follow-up. No migration code remains.
-- **Backend hardening (`backend-review`, 2026-12-25)**: per-context service barrels with AST-enforced table ownership/import/collect guards, two-lane ordered outbox, daily reconciliation + provider-status reconciliation, unified moderation target registry with durable tasks and a strict clean-only visibility gate, ref-counted file claims, typed config/provider/egress adapters, and a generated auth-matrix contract (156 endpoints across 37 modules, 6 publicQuery; `trackUpload` is now an `authzAction`). Adversarial follow-up: independent endpoint inventory from the checked-in generated `api.d.ts` (wrapper scanner hardened; raw `getAuthUser` removed), semantic AST guards (table-qualified dead indexes — 3 removed/4 pinned — query-builder dataflow, storage guard via `getEligibleStorageUrl`), Vitest `setupFiles` env sanitization + env-inventory guard (`.env.example` rewritten to match), deploy/preview gating on the reusable verify workflow (Bun pinned 1.3.14), two-phase `uploadIntents` rejected-upload cleanup, webhook `revision` fields, aging-bounded provider reconciliation (`nextProviderReconcileAt`/misses/`done`), streaming payment aggregates (listing helpers still capped), and adversarial scale/interleaving/liveness suites across bookings/payments/events/catalog/files/moderation/notify/webhooks/providers/read-models. Current suite: **143 files / 1548 tests** (`test:once`), kernel **23/355**; coverage 93.99/89.35/98.57/95.31 (convex+shared).
+- **Backend hardening**: per-context service barrels with AST-enforced table ownership/import/collect guards, two-lane ordered outbox, daily reconciliation + provider-status reconciliation, unified moderation target registry with durable tasks and a strict clean-only visibility gate, ref-counted file claims, typed config/provider/egress adapters, standalone endpoint-contract verification (`verify:endpoints` against checked-in `api.d.ts`), Vitest `setupFiles` env sanitization + env-inventory guard, deploy/preview gating on the reusable verify workflow (Bun pinned 1.3.14), two-phase `uploadIntents` rejected-upload cleanup, webhook `revision` fields, aging-bounded provider reconciliation, and streaming payment aggregates.
 
-See [`docs/rebuild-progress.md`](docs/rebuild-progress.md) for the phase log, [`docs/contexts.md`](docs/contexts.md) for the canonical context ownership/import map, and [`convex/README.md`](convex/README.md) for the current backend guide. The pre-rebuild backend map is archived at [`docs/archive/legacy-backend.md`](docs/archive/legacy-backend.md).
+See [`docs/rebuild-progress.md`](docs/rebuild-progress.md) for current status and open product questions, [`docs/contexts.md`](docs/contexts.md) for the canonical context ownership/import map, [`docs/testing.md`](docs/testing.md) for test conventions, and [`convex/README.md`](convex/README.md) for the backend guide.
 
 ---
 
@@ -143,11 +143,10 @@ convex/
   crons.ts                # Purges (files/moderation/presence), outbox, notifications, reminders, webhooks, moderation tasks, reconciliation
   constants.ts            # Compatibility enums/labels/MIME allowlists
   convex.config.ts        # betterAuth + rateLimiter + resend components
-shared/                   # Pure TS kernel + shared/presets/fablab/ + shared/verified/
-spec/                     # Quint protocol specs phase1-protocol.qnt … phase7-protocol.qnt
-verification/             # Z3 proof script (verification/z3-proofs.mjs)
-test/                     # convex-test integration + domain tests
-docs/                     # system-diagram, rules, formal-verification, rebuild-progress, archive/
+shared/                   # Pure TS kernel + shared/presets/fablab/ + pure unit/property tests
+scripts/                  # verify-endpoints.mjs (api.d.ts vs authMatrixContract.ts)
+test/                     # convex-test integration, adversarial, stateful model, and guard suites
+docs/                     # contexts, testing, system-diagram, rules, shadcn, rebuild-progress
 public/                   # Static assets
 ```
 
@@ -189,50 +188,43 @@ bun run dev:convex   # convex dev --start 'vite dev' → http://localhost:3000
 
 ## Scripts
 
-| Command                               | Description                                                                   |
-| ------------------------------------- | ----------------------------------------------------------------------------- |
-| `bun run dev`                         | Start Vite frontend dev server                                                |
-| `bun run dev:convex`                  | Start Convex dev with Vite (`convex dev --start 'vite dev'`)                  |
-| `bun run convex`                      | Push Convex schema/functions once (`convex dev --once`)                       |
-| `bun run build`                       | Build TanStack Start app for Cloudflare Workers                               |
-| `bun run build:preview`               | Build preview mode (`vite build --mode preview`)                              |
-| `bun run preview` / `preview:cf`      | Preview build locally                                                         |
-| `bun run deploy` / `deploy:preview`   | Deploy to Cloudflare Workers (production / preview version)                   |
-| `bun run start`                       | Run built server (`node .output/server/index.mjs`)                            |
-| `bun run test` / `test:once`          | Vitest watch / single run                                                     |
-| `bun run test:coverage`               | Tests with coverage report                                                    |
-| `bun run check`                       | Biome check + ESLint                                                          |
-| `bun run check:fix` / `format`        | Format/fix with Biome (`format:check` for CI)                                 |
-| `bun run verify:kernel`               | Shared kernel tests + fast-check properties                                   |
-| `bun run verify:z3`                   | Z3 specification proofs (T1–T5)                                               |
-| `bun run verify:lemma`                | LemmaScript → Dafny proof (`lsc check --backend=dafny`)                       |
-| `bun run verify:quint`                | Quint/TLC protocol model checking                                             |
-| `bun run verify:auth-matrix`          | Check generated auth-matrix contract/test freshness                           |
-| `bun run generate:auth-matrix`        | Regenerate `test/generatedAuthMatrix.test.ts`                                 |
-| `bun run verify:conformance`          | Proof/spec/endpoint/doc conformance audit                                     |
-| `bun run verify:conformance:selftest` | Conformance-tool axiom self-test (52/52)                                      |
-| `bun run ci:checks`                   | `typecheck` + `verify:auth-matrix` + `check` + `test:once` + `verify:hygiene` |
-| `bun run ci`                          | `ci:checks` + `build`                                                         |
+| Command                             | Description                                                    |
+| ----------------------------------- | -------------------------------------------------------------- |
+| `bun run dev`                       | Start Vite frontend dev server                                 |
+| `bun run dev:convex`                | Start Convex dev with Vite (`convex dev --start 'vite dev'`)   |
+| `bun run convex`                    | Push Convex schema/functions once (`convex dev --once`)        |
+| `bun run build`                     | Build TanStack Start app for Cloudflare Workers                |
+| `bun run build:preview`             | Build preview mode (`vite build --mode preview`)               |
+| `bun run preview` / `preview:cf`    | Preview build locally                                          |
+| `bun run deploy` / `deploy:preview` | Deploy to Cloudflare Workers (production / preview version)    |
+| `bun run start`                     | Run built server (`node .output/server/index.mjs`)             |
+| `bun run test` / `test:once`        | Vitest watch / single run (`shared/`, `src/`, `test/`)         |
+| `bun run test:coverage`             | Tests with coverage report                                     |
+| `bun run typecheck`                 | TypeScript check (app + `convex/tsconfig.json`)                |
+| `bun run verify:endpoints`          | Verify `convex/_generated/api.d.ts` vs `authMatrixContract.ts` |
+| `bun run check`                     | Biome check + ESLint                                           |
+| `bun run check:fix` / `format`      | Format/fix with Biome (`format:check` for CI)                  |
+| `bun run ci:checks`                 | `typecheck` + `verify:endpoints` + `check` + `test:once`       |
+| `bun run ci`                        | `ci:checks` + `build`                                          |
 
 ---
 
 ## Verification & Quality
 
-- **Canonical rules**: [`docs/rules.md`](docs/rules.md) — generic-first architecture, kernel purity, Convex/schema/security rules, testing/formal verification, reviews, commits.
-- **Context boundaries**: [`docs/contexts.md`](docs/contexts.md) — canonical table ownership map, service-barrel import rule, collect discipline, and static guardrails enforced by `test/contextBoundaries.test.ts`.
-- **Formal verification**: [`docs/formal-verification.md`](docs/formal-verification.md) — layered approach: pure kernel proofs (Z3, LemmaScript→Dafny in `shared/verified/`), stateful protocols (Quint specs in `spec/phase1-protocol.qnt` … `phase7-protocol.qnt`), and `convex-test` integration tests in `test/`.
-- **CI**: `.github/workflows/ci.yml` runs `bun run ci:checks` (`typecheck`, `verify:auth-matrix`, `check`, `test:once`, `verify:hygiene`); `.github/workflows/verify.yml` runs `typecheck`, `check`, `verify:hygiene`, `verify:kernel`, `verify:z3`, Dafny/LemmaScript (`verify:lemma`), `verify:quint`, `verify:conformance`, `verify:conformance:selftest`, `test:once`, and `build` on pushes and pull requests, and is the reusable release gate (`workflow_call`; Bun pinned 1.3.14) that deploy/preview invoke before deploying.
+- **Canonical rules**: [`docs/rules.md`](docs/rules.md) — generic-first architecture, kernel purity, Convex/schema/security rules, testing, reviews, commits.
+- **Context boundaries**: [`docs/contexts.md`](docs/contexts.md) — canonical table ownership map, service-barrel import rule, bounded-read discipline, and static guardrails enforced by `test/contextBoundaries.test.ts`.
+- **Testing**: [`docs/testing.md`](docs/testing.md) — pure kernel tests (`shared/`), frontend helper unit tests (`src/`), `convex-test` integration/adversarial/stateful model suites (`test/`), and `bun run verify:endpoints`.
+- **CI**: `.github/workflows/verify.yml` runs `typecheck`, `verify:endpoints`, `check`, `test:once`, and `build` on pushes and pull requests, and is the reusable release gate (`workflow_call`; Bun pinned 1.3.14) that `preview.yml` and `deploy.yml` invoke before deploying.
 
 ---
 
 ## Deployment
 
-Four GitHub Actions workflows manage delivery:
+Three GitHub Actions workflows manage delivery:
 
-- **CI** — runs `bun run ci:checks` (`typecheck`, `verify:auth-matrix`, `check`, `test:once`, `verify:hygiene`) for pushes and pull requests.
-- **Verify Kernel** — runs `typecheck`, `check`, `verify:hygiene`, `verify:kernel`, `verify:z3`, installs Dafny for `verify:lemma`, and runs `verify:quint`, `verify:conformance`, `verify:conformance:selftest`, `test:once`, and `build`. It is also the reusable release gate (`workflow_call`, no inputs/secrets; callers grant `contents: read`): Preview and Production Deploy invoke it and deploy only after it passes (Bun pinned 1.3.14 in verify/deploy/preview).
-- **Preview Deploy** — gated on the reusable Verify Kernel workflow, then for same-repo pull requests: creates a Convex preview deployment (`CONVEX_PREVIEW_DEPLOY_KEY`), builds with `bun run build:preview`, sets preview `CURRENT_SITE_URL`/`VITE_ENV`, uploads a Cloudflare preview Worker version via `bun run deploy:preview --preview-alias pr-<number>`, and comments the preview URL on the PR.
-- **Production Deploy** — gated on the reusable Verify Kernel workflow, then on pushes to `main`: deploys the self-hosted Convex production backend (`CONVEX_SELF_HOSTED_ADMIN_KEY`, `CONVEX_SELF_HOSTED_URL`), builds with `bun run build`, then deploys the Cloudflare Worker via `bun run deploy`.
+- **Verify** (`.github/workflows/verify.yml`) — runs `typecheck`, `verify:endpoints`, `check`, `test:once`, and `build` for pushes and pull requests. It is also the reusable release gate (`workflow_call`, no inputs/secrets; callers grant `contents: read`): Preview and Production Deploy invoke it and deploy only after it passes (Bun pinned 1.3.14 in verify/deploy/preview).
+- **Preview Deploy** (`.github/workflows/preview.yml`) — gated on the reusable Verify workflow, then for same-repo pull requests: creates a Convex preview deployment (`CONVEX_PREVIEW_DEPLOY_KEY`), builds with `bun run build:preview`, sets preview `CURRENT_SITE_URL`/`VITE_ENV`, uploads a Cloudflare preview Worker version via `bun run deploy:preview --preview-alias pr-<number>`, and comments the preview URL on the PR.
+- **Production Deploy** (`.github/workflows/deploy.yml`) — gated on the reusable Verify workflow, then on pushes to `main`: deploys the self-hosted Convex production backend (`CONVEX_SELF_HOSTED_ADMIN_KEY`, `CONVEX_SELF_HOSTED_URL`), builds with `bun run build`, then deploys the Cloudflare Worker via `bun run deploy`.
 
 Deployment configuration lives in `cloudflare.config.ts` (Workers `fablab` production / `fablab-preview`), with Cloudflare deployment driven by `cf` and Vite-based builds/previews. Required GitHub repository secrets:
 
@@ -248,9 +240,8 @@ Configure the same `BETTER_AUTH_SECRET` across production and preview/staging Co
 
 - [`convex/README.md`](convex/README.md) — current backend architecture, modules/endpoints, schema tables, invariants, testing.
 - [`docs/contexts.md`](docs/contexts.md) — canonical bounded-context ownership map, service-barrel import rules, and static guardrails.
-- [`docs/testing.md`](docs/testing.md) — subsystem → module → regression-suite matrix and test conventions.
+- [`docs/testing.md`](docs/testing.md) — test suite architecture, harness hygiene, and verification commands.
 - [`docs/system-diagram.md`](docs/system-diagram.md) — current system diagrams, data model, lifecycle/invariants, and completed rebuild plan.
-- [`docs/formal-verification.md`](docs/formal-verification.md) — formal verification methodology and implementation status.
 - [`docs/rules.md`](docs/rules.md) — canonical engineering rules.
-- [`docs/rebuild-progress.md`](docs/rebuild-progress.md) — phase-by-phase progress log and open questions.
-- [`docs/archive/legacy-backend.md`](docs/archive/legacy-backend.md) — archived pre-rebuild backend map and issue register (historical reference only).
+- [`docs/shadcn.md`](docs/shadcn.md) — frontend UI primitive conventions.
+- [`docs/rebuild-progress.md`](docs/rebuild-progress.md) — current status and open product questions.

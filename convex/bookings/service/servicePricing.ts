@@ -5,7 +5,11 @@
 //
 // Price book and price item reads route through the catalog service barrel.
 import { ConvexError } from "convex/values";
-import { resolveVariantName, timeRateCostCents } from "../../../shared/money";
+import {
+  resolveVariantName,
+  timeRateCostCents,
+  timeRateCostCentsForMs,
+} from "../../../shared/money";
 import type {
   PriceBook as KernelPriceBook,
   PriceItem as KernelPriceItem,
@@ -185,12 +189,20 @@ export function flatAmountForSelection(loaded: LoadedBookingPriceBook): number {
 export function timeCostCentsFor(args: {
   rateCents: number;
   unitName: string;
-  durationMinutes: number;
+  durationMinutes?: number;
+  durationMs?: number;
 }): number {
   try {
+    if (args.durationMs !== undefined) {
+      return timeRateCostCentsForMs(
+        args.rateCents,
+        args.durationMs,
+        args.unitName,
+      );
+    }
     return timeRateCostCents(
       args.rateCents,
-      args.durationMinutes,
+      args.durationMinutes ?? 0,
       args.unitName,
     );
   } catch (e) {

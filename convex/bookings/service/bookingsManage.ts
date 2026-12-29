@@ -26,7 +26,6 @@ import {
 import { getEventTypeById } from "../../events/service";
 import {
   claimGatewayFileIds,
-  getFileRecordById,
   releaseGatewayFileClaims,
 } from "../../filesGateway/service";
 import {
@@ -35,9 +34,9 @@ import {
   isProfileSuspendedProfile,
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
-import { assertBoundedRows } from "../../lib/boundedRows";
+import { resolveScanLimit, resolveSortOrder } from "../../lib/invariants";
 import type { ModerationStatus } from "../../lib/moderationState";
-import { emitDomainEvent } from "../events";
+import { emitDomainEvent } from "../../outbox/service";
 import {
   type BookingActorKind,
   type BookingStatus,
@@ -51,10 +50,12 @@ const MAX_BOOKING_SCAN = 5000;
 const MAX_OCCURRENCE_BOOKING_SCAN = 2000;
 
 /**
- * Hard cap on child rows read for one parent booking/line relationship
- * (booking lines, line materials, booking payments, booking payment intents).
- * Exceeding it fails closed instead of truncating detail DTOs, cascades, or
- * money aggregates.
+ * Hard cap on child rows per parent booking/line relationship (booking lines,
+ * line materials, booking payments, booking payment intents). Mutation/creation
+ * guards and cascades enforce this cap fail-closed to protect ledger writes,
+ * while read models (`getBooking`, `getBookingDetails`, and payment/intent list
+ * pages) return bounded pages with honest `+1` look-ahead `truncated` flags or
+ * continuation cursors and money aggregates stream via `paymentMath.ts`.
  */
 export const MAX_BOOKING_CHILD_ROWS = 1000;
 
@@ -77,27 +78,6 @@ export const MAX_BOOKING_LIST_PAGE_SIZE = 200;
  * history in a single query.
  */
 export const MAX_PARTICIPANT_BOOKING_SCAN = 10000;
-
-function resolveBookingScanLimit(
-  limit: number | undefined,
-  max: number = MAX_BOOKING_SCAN,
-): number {
-  const resolved = limit ?? max;
-  if (!Number.isSafeInteger(resolved) || resolved < 1 || resolved > max) {
-    throw new ConvexError(`limit must be an integer in [1, ${max}]`);
-  }
-  return resolved;
-}
-
-function resolveBookingOrder(
-  order: "asc" | "desc" | undefined,
-): "asc" | "desc" {
-  const resolved = order ?? "asc";
-  if (resolved !== "asc" && resolved !== "desc") {
-    throw new ConvexError("order must be asc or desc");
-  }
-  return resolved;
-}
 
 function isActiveStaffTierMembership(
   membership: Doc<"memberships"> | null,
@@ -266,6 +246,19 @@ export interface ListBookingDocsByOrgResult {
   nextCursor?: string;
 }
 
+/**
+ * Bounded booking page paired with conservative raw-read telemetry used by
+ * reconciliation's byte/read budget (raw rows include lookahead rows sliced
+ * off the page and rows that subsequent organization/status filtering skips).
+ */
+export interface ListBookingDocsByOrgWithStatsResult
+  extends ListBookingDocsByOrgResult {
+  /** Raw booking documents read from the index for this page. */
+  rawScanned: number;
+  /** Conservative estimated bytes read for those raw documents. */
+  rawBytes: number;
+}
+
 interface BookingPageCursor {
   status: Doc<"bookings">["status"];
   creationTime: number;
@@ -306,6 +299,63 @@ function encodeBookingPageCursor(booking: Doc<"bookings">): string {
   });
 }
 
+const DOCUMENT_READ_OVERHEAD_BYTES = 1024;
+
+function utf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      index += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function estimateConvexValueBytes(value: unknown): number {
+  if (value === undefined) return 0;
+  if (value === null) return 1;
+  if (typeof value === "boolean") return 1;
+  if (typeof value === "number" || typeof value === "bigint") return 9;
+  if (typeof value === "string") return 2 + utf8ByteLength(value);
+  if (Array.isArray(value)) {
+    let size = 2;
+    for (const item of value) size += estimateConvexValueBytes(item);
+    return size;
+  }
+  if (typeof value === "object") {
+    let size = 2;
+    for (const [key, entry] of Object.entries(value)) {
+      if (entry !== undefined) {
+        size += utf8ByteLength(key) + 1 + estimateConvexValueBytes(entry);
+      }
+    }
+    return size;
+  }
+  return 9;
+}
+
+/**
+ * Conservative per-document byte estimate for raw rows read by pagination
+ * helpers. Adds fixed overhead headroom for system fields/index metadata so
+ * callers can enforce a byte-aware transaction budget below Convex's 16 MiB
+ * read limit.
+ */
+function estimateRawRowsBytes(rows: ReadonlyArray<unknown>): number {
+  let total = 0;
+  for (const row of rows) {
+    total += estimateConvexValueBytes(row) + DOCUMENT_READ_OVERHEAD_BYTES;
+  }
+  return total;
+}
+
 /**
  * Bounded raw booking doc scan for an organization through `by_org_status`,
  * with optional exact status filtering and index order. Returns at most
@@ -322,13 +372,33 @@ export async function listBookingDocsByOrg(
   ctx: DbCtx,
   args: ListBookingDocsByOrgArgs,
 ): Promise<ListBookingDocsByOrgResult> {
-  const limit = resolveBookingScanLimit(args.limit);
-  const order = resolveBookingOrder(args.order);
+  const page = await listBookingDocsByOrgWithStats(ctx, args);
+  return {
+    rows: page.rows,
+    truncated: page.truncated,
+    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
+  };
+}
+
+/**
+ * Same bounded booking page as {@link listBookingDocsByOrg} plus raw scanned
+ * row/byte telemetry for reconciliation's byte-aware budget. Raw telemetry
+ * counts every fetched document including lookahead rows and filtered rows
+ * before the page slice, not only the returned `rows`.
+ */
+export async function listBookingDocsByOrgWithStats(
+  ctx: DbCtx,
+  args: ListBookingDocsByOrgArgs,
+): Promise<ListBookingDocsByOrgWithStatsResult> {
+  const limit = resolveScanLimit(args.limit, MAX_BOOKING_SCAN);
+  const order = resolveSortOrder(args.order);
   const asc = order === "asc";
   const status = args.status;
   const cursor =
     args.cursor !== undefined ? decodeBookingPageCursor(args.cursor) : null;
   let raw: Array<Doc<"bookings">>;
+  let rawScanned = 0;
+  let rawBytes = 0;
   if (status !== undefined || cursor === null) {
     raw = await ctx.db
       .query("bookings")
@@ -379,6 +449,8 @@ export async function listBookingDocsByOrg(
         );
       })
       .take(limit + 1);
+    rawScanned = raw.length;
+    rawBytes = estimateRawRowsBytes(raw);
   } else {
     // Unfiltered status order walks the org's status buckets lexically. A
     // status-wide range (`gte`/`lte status`) would re-scan every earlier row
@@ -420,6 +492,8 @@ export async function listBookingDocsByOrg(
         );
       })
       .take(limit + 1);
+    rawScanned = sameStatus.length;
+    rawBytes = estimateRawRowsBytes(sameStatus);
     if (sameStatus.length > limit) {
       raw = sameStatus;
     } else {
@@ -434,6 +508,8 @@ export async function listBookingDocsByOrg(
         })
         .order(order)
         .take(remaining + 1);
+      rawScanned += laterStatuses.length;
+      rawBytes += estimateRawRowsBytes(laterStatuses);
       raw = [...sameStatus, ...laterStatuses];
     }
   }
@@ -446,6 +522,8 @@ export async function listBookingDocsByOrg(
     ...(truncated && last !== undefined
       ? { nextCursor: encodeBookingPageCursor(last) }
       : {}),
+    rawScanned,
+    rawBytes,
   };
 }
 
@@ -472,11 +550,8 @@ export async function listBookingDocsByOccurrence(
   ctx: DbCtx,
   args: ListBookingDocsByOccurrenceArgs,
 ): Promise<{ rows: Array<Doc<"bookings">>; truncated: boolean }> {
-  const limit = resolveBookingScanLimit(
-    args.limit,
-    MAX_OCCURRENCE_BOOKING_SCAN,
-  );
-  const order = resolveBookingOrder(args.order);
+  const limit = resolveScanLimit(args.limit, MAX_OCCURRENCE_BOOKING_SCAN);
+  const order = resolveSortOrder(args.order);
   const raw = await ctx.db
     .query("bookings")
     .withIndex("by_occurrence", (q) => q.eq("occurrenceId", args.occurrenceId))
@@ -518,12 +593,25 @@ export interface ListPaymentDocsPageByBookingResult {
   nextCursor?: string;
 }
 
+/** Payment page plus conservative raw-read telemetry for budgeting. */
+export interface ListPaymentDocsPageByBookingWithStatsResult
+  extends ListPaymentDocsPageByBookingResult {
+  /** Raw payment documents read from `by_booking` (foreign rows + lookahead). */
+  rawScanned: number;
+  /** Conservative estimated bytes read for those raw documents. */
+  rawBytes: number;
+}
+
 interface PaymentPageCursor {
+  order: "asc" | "desc";
   creationTime: number;
   id: Id<"payments">;
 }
 
-function decodePaymentPageCursor(raw: string): PaymentPageCursor {
+function decodePaymentPageCursor(
+  raw: string,
+  expectedOrder: "asc" | "desc",
+): PaymentPageCursor {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -535,20 +623,29 @@ function decodePaymentPageCursor(raw: string): PaymentPageCursor {
   }
   const obj = parsed as Record<string, unknown>;
   if (
+    Object.keys(obj).length !== 3 ||
+    (obj.order !== "asc" && obj.order !== "desc") ||
+    obj.order !== expectedOrder ||
     typeof obj.creationTime !== "number" ||
     !Number.isFinite(obj.creationTime) ||
-    typeof obj.id !== "string"
+    typeof obj.id !== "string" ||
+    obj.id.length === 0
   ) {
     throw new ConvexError("Invalid payment page cursor");
   }
   return {
+    order: obj.order,
     creationTime: obj.creationTime,
     id: obj.id as Id<"payments">,
   };
 }
 
-function encodePaymentPageCursor(payment: Doc<"payments">): string {
+function encodePaymentPageCursor(
+  payment: Doc<"payments">,
+  order: "asc" | "desc",
+): string {
   return JSON.stringify({
+    order,
     creationTime: payment._creationTime,
     id: payment._id,
   });
@@ -557,19 +654,41 @@ function encodePaymentPageCursor(payment: Doc<"payments">): string {
 /**
  * Bounded paginated scan of payments for one booking through `by_booking`,
  * filtered to the requested organization, with optional continuation cursor.
- * Cursors advance in creation-time/id keyset order even when a page contains
- * only foreign-organization rows. Used by reconciliation to inspect payment
+ * Cursors encode `order` and advance in creation-time/id keyset order even
+ * when a page contains only foreign-organization rows; reusing a cursor with
+ * a mismatched `order` is rejected. Used by reconciliation to inspect payment
  * ledgers past a single page cap.
  */
 export async function listPaymentDocsPageByBooking(
   ctx: DbCtx,
   args: ListPaymentDocsPageByBookingArgs,
 ): Promise<ListPaymentDocsPageByBookingResult> {
-  const limit = resolveBookingScanLimit(args.limit);
-  const order = resolveBookingOrder(args.order);
+  const page = await listPaymentDocsPageByBookingWithStats(ctx, args);
+  return {
+    rows: page.rows,
+    truncated: page.truncated,
+    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
+  };
+}
+
+/**
+ * Same paginated booking payment ledger page as
+ * {@link listPaymentDocsPageByBooking} plus raw scan telemetry: `rawScanned`
+ * and `rawBytes` count every document fetched from `by_booking` including
+ * lookahead rows and foreign-organization rows filtered out of `rows`, so
+ * callers cannot undercharge scans dominated by foreign rows.
+ */
+export async function listPaymentDocsPageByBookingWithStats(
+  ctx: DbCtx,
+  args: ListPaymentDocsPageByBookingArgs,
+): Promise<ListPaymentDocsPageByBookingWithStatsResult> {
+  const limit = resolveScanLimit(args.limit, MAX_BOOKING_SCAN);
+  const order = resolveSortOrder(args.order);
   const asc = order === "asc";
   const cursor =
-    args.cursor !== undefined ? decodePaymentPageCursor(args.cursor) : null;
+    args.cursor !== undefined
+      ? decodePaymentPageCursor(args.cursor, order)
+      : null;
   const raw = await ctx.db
     .query("payments")
     .withIndex("by_booking", (q) => {
@@ -603,6 +722,8 @@ export async function listPaymentDocsPageByBooking(
       );
     })
     .take(limit + 1);
+  const rawScanned = raw.length;
+  const rawBytes = estimateRawRowsBytes(raw);
   const truncated = raw.length > limit;
   const rows = truncated ? raw.slice(0, limit) : raw;
   const last = rows[rows.length - 1];
@@ -612,8 +733,10 @@ export async function listPaymentDocsPageByBooking(
     ),
     truncated,
     ...(truncated && last !== undefined
-      ? { nextCursor: encodePaymentPageCursor(last) }
+      ? { nextCursor: encodePaymentPageCursor(last, order) }
       : {}),
+    rawScanned,
+    rawBytes,
   };
 }
 
@@ -768,6 +891,8 @@ export interface BookingDetailDto extends BookingSummaryDto {
   description: string;
   notes: string;
   lines: Array<BookingLineDto>;
+  /** True when lines or any line's materials exceeded the bounded read cap. */
+  truncated: boolean;
 }
 
 function compareDtoRowsAsc(
@@ -891,32 +1016,47 @@ export interface GetBookingArgs {
  * Project a strict allowlist booking detail DTO for an authenticated viewer
  * after endpoint policy checks: explicit booking/line/material fields only,
  * deterministic line/material ordering, staff-only internal `costPerUnitCents`
- * and moderation status/category, and no internal pointers or raw payloads.
+ * and moderation status/category, honest `+1` look-ahead `truncated` flag
+ * instead of failing closed on legacy over-cap child rows, and no internal
+ * pointers or raw payloads.
  */
 export async function getBooking(
   ctx: Pick<QueryCtx, "db">,
   args: GetBookingArgs,
 ): Promise<BookingDetailDto> {
   const { booking } = args;
-  const lines = assertBoundedRows(
-    await ctx.db
-      .query("bookingLines")
-      .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
-      .take(MAX_BOOKING_CHILD_ROWS + 1),
-    MAX_BOOKING_CHILD_ROWS,
-    "Booking lines for booking",
+  // Allow up to MAX child visible rows plus internal secondary-resource
+  // occupancy rows (bounded by event-type resource joins) without leaking or
+  // undercounting visible rows; corrupt foreign-org children are skipped too.
+  const maxRawChildRows = MAX_BOOKING_CHILD_ROWS * 2 + 1;
+  const rawLines = await ctx.db
+    .query("bookingLines")
+    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+    .take(maxRawChildRows);
+  const visibleLines = rawLines.filter(
+    (line) =>
+      line.organizationId === booking.organizationId &&
+      line.occupancySourceLineId === undefined,
   );
+  let truncated =
+    rawLines.length >= maxRawChildRows ||
+    visibleLines.length > MAX_BOOKING_CHILD_ROWS;
+  const lines = visibleLines.slice(0, MAX_BOOKING_CHILD_ROWS);
   const sortedLines = [...lines].sort(compareDtoRowsAsc);
   const linesDto: Array<BookingLineDto> = [];
   for (const line of sortedLines) {
-    const materials = assertBoundedRows(
-      await ctx.db
-        .query("bookingMaterials")
-        .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
-        .take(MAX_BOOKING_CHILD_ROWS + 1),
-      MAX_BOOKING_CHILD_ROWS,
-      "Booking materials for line",
+    const rawMaterials = await ctx.db
+      .query("bookingMaterials")
+      .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
+      .take(maxRawChildRows);
+    const visibleMaterials = rawMaterials.filter(
+      (row) => row.organizationId === booking.organizationId,
     );
+    const materialsTruncated =
+      rawMaterials.length >= maxRawChildRows ||
+      visibleMaterials.length > MAX_BOOKING_CHILD_ROWS;
+    if (materialsTruncated) truncated = true;
+    const materials = visibleMaterials.slice(0, MAX_BOOKING_CHILD_ROWS);
     const sortedMaterials = [...materials].sort(compareDtoRowsAsc);
     linesDto.push(
       buildBookingLineDto(line, sortedMaterials, args.viewerIsStaff),
@@ -927,6 +1067,7 @@ export async function getBooking(
     description: booking.description,
     notes: booking.notes,
     lines: linesDto,
+    truncated,
   };
 }
 
@@ -1370,17 +1511,6 @@ export async function updateBookingDetails(
           (category) => FILE_CATEGORIES[category] ?? [category],
         )
       : null;
-    for (const fileId of fileIds) {
-      const record = await getFileRecordById(ctx, fileId);
-      if (!record) {
-        throw new ConvexError("Uploaded file not found");
-      }
-      if (allowedMimes && !allowedMimes.includes(record.mimeType)) {
-        throw new ConvexError(
-          `File type "${record.mimeType}" is not allowed for this service.`,
-        );
-      }
-    }
     const claimed = await claimGatewayFileIds(ctx, {
       fileIds,
       claimedByType: "booking",
@@ -1392,6 +1522,15 @@ export async function updateBookingDetails(
       actorIsPlatformAdmin: args.actorIsPlatformAdmin,
       organizationId: args.organizationId,
     });
+    if (allowedMimes) {
+      for (const entry of claimed) {
+        if (!allowedMimes.includes(entry.mimeType)) {
+          throw new ConvexError(
+            `File type "${entry.mimeType}" is not allowed for this service.`,
+          );
+        }
+      }
+    }
     const nextFileIds = claimed.map((entry) => entry.fileId);
     const previousFileIds = booking.attachmentFileIds ?? [];
     const removedFileIds = previousFileIds.filter(

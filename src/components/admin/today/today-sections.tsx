@@ -2,12 +2,63 @@
 // buttons — workers retry automatically and dead-letter after 5 attempts).
 // Returns null when clear.
 import { AlertTriangle, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 import { relativeLabel } from "@/components/admin/shared/format";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
 const DELIVERY_DISMISSED_KEY = "today-delivery-dismissed-signature";
+
+const dismissalListeners = new Set<() => void>();
+let usingMemoryFallback = false;
+let memoryDismissedSignature: string | null = null;
+
+function subscribeDismissedSignature(onStoreChange: () => void) {
+  dismissalListeners.add(onStoreChange);
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === null || event.key === DELIVERY_DISMISSED_KEY) {
+      usingMemoryFallback = false;
+      memoryDismissedSignature = null;
+      onStoreChange();
+    }
+  };
+  window.addEventListener("storage", onStorage);
+  return () => {
+    dismissalListeners.delete(onStoreChange);
+    window.removeEventListener("storage", onStorage);
+  };
+}
+
+function getDismissedSignatureSnapshot(): string | null {
+  if (usingMemoryFallback) {
+    return memoryDismissedSignature;
+  }
+  try {
+    return localStorage.getItem(DELIVERY_DISMISSED_KEY);
+  } catch {
+    return memoryDismissedSignature;
+  }
+}
+
+function getServerDismissedSignatureSnapshot(): string | null {
+  return null;
+}
+
+function setStoredDismissedSignature(signature: string) {
+  try {
+    localStorage.setItem(DELIVERY_DISMISSED_KEY, signature);
+    usingMemoryFallback = false;
+    memoryDismissedSignature = null;
+  } catch {
+    // Storage unavailable or full: fall back to session-only dismissal so the
+    // Dismiss button still works even when an older key already exists.
+    usingMemoryFallback = true;
+    memoryDismissedSignature = signature;
+  }
+  for (const listener of dismissalListeners) {
+    listener();
+  }
+}
 
 type DeliveryFailures = {
   countsCapped?: boolean;
@@ -93,23 +144,13 @@ export function DeliveryIssuesSection({
     ...failures.webhooks.recent.map((delivery) => delivery.deliveryId),
     ...failures.notifications.recent.map((n) => n.notificationId),
   ].join("|");
-  const [dismissedSignature, setDismissedSignature] = useState<string | null>(
-    null,
+  const dismissedSignature = useSyncExternalStore(
+    subscribeDismissedSignature,
+    getDismissedSignatureSnapshot,
+    getServerDismissedSignatureSnapshot,
   );
-  useEffect(() => {
-    try {
-      setDismissedSignature(localStorage.getItem(DELIVERY_DISMISSED_KEY));
-    } catch {
-      setDismissedSignature(null);
-    }
-  }, []);
   const dismiss = () => {
-    setDismissedSignature(signature);
-    try {
-      localStorage.setItem(DELIVERY_DISMISSED_KEY, signature);
-    } catch {
-      // Storage unavailable: session-only dismissal via state above.
-    }
+    setStoredDismissedSignature(signature);
   };
 
   if (total === 0 || dismissedSignature === signature) return null;

@@ -13,6 +13,7 @@ import {
   getMyProfile as getMyProfileService,
   getMyRole as getMyRoleService,
   getProfileByUserId,
+  liftExpiredBan as liftExpiredBanService,
   requestBanUser as requestBanUserService,
   requestUnbanUser as requestUnbanUserService,
   suspendProfileOnAuthDelete as suspendProfileOnAuthDeleteService,
@@ -156,7 +157,7 @@ export const getMyProfile = authzQuery({
 
 export const getMyRole = authzQuery({
   args: {},
-  handler: async (ctx) => {
+  handler: (ctx) => {
     return getMyRoleService(ctx.actor);
   },
 });
@@ -169,7 +170,7 @@ export const updateMyProfile = authzMutation({
     profilePicFileId: v.optional(v.id("fileRecords")),
   },
   handler: async (ctx, args) => {
-    return await updateMyProfileService(ctx, {
+    await updateMyProfileService(ctx, {
       profileId: ctx.actor.profile._id,
       authUserId: ctx.actor.profile.userId,
       previousProfilePic: ctx.actor.profile.profilePic,
@@ -188,7 +189,7 @@ export const requestBanUser = authzMutation({
     if (!actorIsPlatformAdmin(ctx.actor)) {
       throw new ConvexError("Forbidden: platform.admin required");
     }
-    return await requestBanUserService(ctx, {
+    await requestBanUserService(ctx, {
       actorProfileId: ctx.actor.profile._id,
       ...args,
     });
@@ -201,10 +202,25 @@ export const requestUnbanUser = authzMutation({
     if (!actorIsPlatformAdmin(ctx.actor)) {
       throw new ConvexError("Forbidden: platform.admin required");
     }
-    return await requestUnbanUserService(ctx, {
+    await requestUnbanUserService(ctx, {
       actorProfileId: ctx.actor.profile._id,
       profileId: args.profileId,
     });
+  },
+});
+
+/**
+ * Scheduled ban-expiry lift (scheduled by every timed-ban writer through the
+ * shared scheduling helper in service/profiles.ts).
+ */
+export const liftExpiredBanInternal = internalMutation({
+  args: {
+    profileId: v.id("userProfile"),
+    expectedBanExpiresAt: v.number(),
+    attempt: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    return await liftExpiredBanService(ctx, args);
   },
 });
 

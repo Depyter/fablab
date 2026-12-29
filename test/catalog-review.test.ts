@@ -1434,7 +1434,7 @@ describe("Catalog review: resources and materials", () => {
 
     for (const bad of [0, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
       await expect(callDelta({ deltaMilli: bad })).rejects.toThrow(
-        /deltaMilli must be a non-zero safe integer/,
+        /Stock adjustment amount must be a non-zero whole number/,
       );
     }
     for (const badRef of ["", "   ", "x".repeat(201)]) {
@@ -1467,7 +1467,9 @@ describe("Catalog review: resources and materials", () => {
         deltaMilli: 1.5,
         reason: "adjustment",
       }),
-    ).rejects.toThrow(/deltaMilli/);
+    ).rejects.toThrow(
+      /Stock adjustment amount must be a non-zero whole number/,
+    );
     await expect(
       ctx.tMaker.mutation(api.catalog.materials.adjustStock, {
         organizationId,
@@ -1854,7 +1856,7 @@ describe("Catalog review: publishing discovery", () => {
     expect(detail?.truncated).toBe(true);
   });
 
-  test("moderation-hidden public types are post-filtered and flagged when scan truncates", async () => {
+  test("moderation-hidden public types do not consume the clean-indexed discovery scan", async () => {
     await withEnv(
       { ALLOW_UNMODERATED_TEXT: undefined, OPENAI_API_KEY: undefined },
       async () => {
@@ -1893,12 +1895,15 @@ describe("Catalog review: publishing discovery", () => {
           { orgSlug: "discovery-moderation-cap" },
         );
         expect(listed.map((row) => row.slug)).toEqual(["clean-visible"]);
-        expect(listed[0]?.truncated).toBe(true);
+        expect(listed[0]?.truncated).toBe(false);
         const org = await ctx.t.query(
           api.publishing.discovery.getPublicOrganization,
           { orgSlug: "discovery-moderation-cap" },
         );
-        expect(org).toMatchObject({ publicEventTypeCount: 1, truncated: true });
+        expect(org).toMatchObject({
+          publicEventTypeCount: 1,
+          truncated: false,
+        });
       },
     );
   });

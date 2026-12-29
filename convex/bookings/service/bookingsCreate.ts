@@ -45,14 +45,12 @@ import {
   createRegistrationRecord,
   getEventTypeById,
   getOccurrenceById,
+  listEventTypeResourceDocs,
   listOccurrenceDocsByOrgWindow,
   listOccurrenceDocsByTypeWindow,
   listRegistrationsForOccurrenceParticipant,
 } from "../../events/service";
-import {
-  claimGatewayFileIds,
-  getFileRecordById,
-} from "../../filesGateway/service";
+import { claimGatewayFileIds } from "../../filesGateway/service";
 import {
   getMembership,
   getProfileById,
@@ -60,13 +58,17 @@ import {
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
 import { isModerationVisible } from "../../lib/moderationState";
-import { emitDomainEvent } from "../events";
+import { emitDomainEvent } from "../../outbox/service";
+import { MAX_BOOKING_CHILD_ROWS } from "./bookingsManage";
+import {
+  assertAttachedResourcesCovered,
+  loadAttachedEventResourceIds,
+} from "./resourceCoverage";
 import {
   loadBookingPriceBook,
   pricingVariantForStorage,
   timeTermsForSelection,
-} from "../servicePricing";
-import { MAX_BOOKING_CHILD_ROWS } from "./bookingsManage";
+} from "./servicePricing";
 
 const DAY_MS = 86_400_000;
 const MAX_LINE_DURATION_MS = 31 * DAY_MS;
@@ -295,7 +297,7 @@ function safeQuote(
   args: {
     itemId: string;
     variant: string | null;
-    durationMinutes: number;
+    durationMs: number;
   },
 ) {
   try {
@@ -305,16 +307,155 @@ function safeQuote(
           itemId: args.itemId,
           variant: args.variant ?? undefined,
           quantity: 1,
-          durationMinutes: args.durationMinutes,
+          durationMs: args.durationMs,
         },
       ],
     });
     const line = quote.lines[0];
-    if (!line) throw new Error("Pricing failed for booking line");
+    if (!line) throw new ConvexError("Pricing failed for booking line");
     return line;
   } catch (e) {
+    if (e instanceof ConvexError) throw e;
     throw new ConvexError(
       `Pricing failed: ${e instanceof Error ? e.message : String(e)}`,
+    );
+  }
+}
+
+async function validateResourceCapacityForWindow(
+  ctx: { db: MutationCtx["db"] },
+  args: {
+    organizationId: Id<"organizations">;
+    resourceId: Id<"catalogResources">;
+    window: { startTime: number; endTime: number };
+    unitsToValidate: number;
+    skipCapacityWhenZero?: boolean;
+    ownedOccurrenceId?: Id<"occurrences">;
+    priorWindows?: ReadonlyArray<QuantifiedWindow>;
+    bookingMetaCache: Map<
+      Id<"bookings">,
+      { status: string; occurrenceId?: Id<"occurrences"> } | null
+    >;
+  },
+): Promise<void> {
+  const resource = await getResourceById(ctx, {
+    organizationId: args.organizationId,
+    resourceId: args.resourceId,
+  });
+  if (!resource) {
+    throw new ConvexError("Resource not found in this organization");
+  }
+  if (resource.status !== "available") {
+    throw new ConvexError(`Resource ${resource.name} is ${resource.status}`);
+  }
+  if (args.skipCapacityWhenZero && args.unitsToValidate <= 0) {
+    return;
+  }
+  const existingLines = await ctx.db
+    .query("bookingLines")
+    .withIndex("by_resource_start", (q) =>
+      q
+        .eq("resourceId", resource._id)
+        .gte("startsAt", args.window.startTime - 32 * DAY_MS)
+        .lt("startsAt", args.window.endTime),
+    )
+    .take(MAX_CAPACITY_WINDOWS + 1);
+  if (existingLines.length > MAX_CAPACITY_WINDOWS) {
+    throw new ConvexError(
+      "Too many resource bookings to validate capacity for this window",
+    );
+  }
+  const quantified: QuantifiedWindow[] = [];
+  // The occurrence owns one unit per resource; absorb it at most once per
+  // (bookingId, resourceId), not once per linked booking line.
+  const occurrenceCreditedBookings = new Set<Id<"bookings">>();
+  for (const existingLine of existingLines) {
+    if (existingLine.organizationId !== args.organizationId) continue;
+    if (
+      existingLine.startsAt >= args.window.endTime ||
+      existingLine.endsAt <= args.window.startTime
+    ) {
+      continue;
+    }
+    let ownerMeta = args.bookingMetaCache.get(existingLine.bookingId);
+    if (ownerMeta === undefined) {
+      const owner = await ctx.db.get("bookings", existingLine.bookingId);
+      ownerMeta =
+        owner && owner.organizationId === args.organizationId
+          ? { status: owner.status, occurrenceId: owner.occurrenceId }
+          : null;
+      args.bookingMetaCache.set(existingLine.bookingId, ownerMeta);
+    }
+    if (
+      ownerMeta === null ||
+      ownerMeta.status === "cancelled" ||
+      ownerMeta.status === "rejected"
+    ) {
+      continue;
+    }
+    if (
+      args.ownedOccurrenceId !== undefined &&
+      ownerMeta.occurrenceId === args.ownedOccurrenceId &&
+      existingLine.startsAt === args.window.startTime &&
+      existingLine.endsAt === args.window.endTime &&
+      existingLine.quantity > 0 &&
+      !occurrenceCreditedBookings.has(existingLine.bookingId)
+    ) {
+      occurrenceCreditedBookings.add(existingLine.bookingId);
+      const excess = existingLine.quantity - 1;
+      if (excess > 0) {
+        quantified.push({
+          startTime: existingLine.startsAt,
+          endTime: existingLine.endsAt,
+          quantity: excess,
+        });
+      }
+      continue;
+    }
+    quantified.push({
+      startTime: existingLine.startsAt,
+      endTime: existingLine.endsAt,
+      quantity: existingLine.quantity,
+    });
+  }
+  for (const priorWindow of args.priorWindows ?? []) {
+    quantified.push(priorWindow);
+  }
+  const occurrenceScan = await listOccurrenceDocsByOrgWindow(ctx, {
+    organizationId: args.organizationId,
+    rangeStart: args.window.startTime - 32 * DAY_MS,
+    rangeEndExclusive: args.window.endTime,
+    limit: MAX_CAPACITY_WINDOWS,
+  });
+  if (occurrenceScan.truncated) {
+    throw new ConvexError(
+      "Too many occurrence windows to validate resource capacity",
+    );
+  }
+  for (const o of occurrenceScan.rows) {
+    if (
+      o.status === "scheduled" &&
+      o.resourceIds.includes(resource._id) &&
+      o.startsAt < args.window.endTime &&
+      args.window.startTime < o.endsAt
+    ) {
+      quantified.push({
+        startTime: o.startsAt,
+        endTime: o.endsAt,
+        quantity: 1,
+      });
+    }
+  }
+  if (
+    !canFitQuantity(
+      quantified,
+      args.window,
+      args.unitsToValidate,
+      resource.quantityTotal,
+    )
+  ) {
+    throw new ConvexError(
+      `Resource ${resource.name} is over capacity for the requested window`,
     );
   }
 }
@@ -551,6 +692,31 @@ export async function createBooking(
     );
   }
 
+  // Generic createBooking must not bypass service-level attached-resource
+  // occupancy: for any non-occurrence-backed booking whose event type has
+  // attached resources (service_job, resource_booking, or occurrence-less
+  // event), every booked window must explicitly include a line for each
+  // attached resource (and lines may not reference unjoined resources).
+  const enforceAttachedResourceCoverage =
+    eventType !== null &&
+    (args.kind !== "event" || args.occurrenceId === undefined);
+  let serviceAttachedResourceIds: Array<Id<"catalogResources">> = [];
+  if (enforceAttachedResourceCoverage && eventType) {
+    serviceAttachedResourceIds = await loadAttachedEventResourceIds(
+      ctx,
+      eventType._id,
+    );
+  }
+  const serviceAttachedResourceSet = new Set(serviceAttachedResourceIds);
+  const coveredResourcesByWindow = new Map<
+    string,
+    {
+      startsAt: number;
+      endsAt: number;
+      resources: Set<Id<"catalogResources">>;
+    }
+  >();
+
   interface PreparedLine {
     itemId: string;
     variant?: string;
@@ -578,7 +744,11 @@ export async function createBooking(
     Id<"catalogResources">,
     QuantifiedWindow[]
   >();
-  const bookingStatusCache = new Map<Id<"bookings">, string | null>();
+  const occurrenceCreditUsed = new Set<Id<"catalogResources">>();
+  const bookingMetaCache = new Map<
+    Id<"bookings">,
+    { status: string; occurrenceId?: Id<"occurrences"> } | null
+  >();
 
   for (const line of args.lines) {
     if (
@@ -620,6 +790,24 @@ export async function createBooking(
       );
     }
     const durationMinutes = durationMs / 60_000;
+    const windowKey = `${line.startsAt}:${line.endsAt}`;
+    let windowCoverage = coveredResourcesByWindow.get(windowKey);
+    if (!windowCoverage) {
+      windowCoverage = {
+        startsAt: line.startsAt,
+        endsAt: line.endsAt,
+        resources: new Set<Id<"catalogResources">>(),
+      };
+      coveredResourcesByWindow.set(windowKey, windowCoverage);
+    }
+    if (
+      line.resourceId &&
+      serviceAttachedResourceSet.size > 0 &&
+      !serviceAttachedResourceSet.has(line.resourceId)
+    ) {
+      throw new ConvexError("Resource is not available for this service.");
+    }
+    if (line.resourceId) windowCoverage.resources.add(line.resourceId);
     const seenMaterials = new Set<Id<"catalogMaterials">>();
     for (const m of line.materials ?? []) {
       if (!Number.isSafeInteger(m.quantityMilli) || m.quantityMilli < 1) {
@@ -663,107 +851,27 @@ export async function createBooking(
       !!occurrence &&
       !!line.resourceId &&
       occurrence.resourceIds.includes(line.resourceId);
-    if (line.resourceId && !occurrenceOwnsResource) {
-      const resource = await getResourceById(ctx, {
+    const requestedQty = line.quantity ?? 1;
+    let validatedUnits = requestedQty;
+    if (line.resourceId) {
+      const credit =
+        occurrenceOwnsResource && !occurrenceCreditUsed.has(line.resourceId)
+          ? 1
+          : 0;
+      if (credit > 0) {
+        occurrenceCreditUsed.add(line.resourceId);
+      }
+      validatedUnits = requestedQty - credit;
+      await validateResourceCapacityForWindow(ctx, {
         organizationId: orgId,
         resourceId: line.resourceId,
+        window: { startTime: line.startsAt, endTime: line.endsAt },
+        unitsToValidate: validatedUnits,
+        skipCapacityWhenZero: occurrenceOwnsResource,
+        ownedOccurrenceId: occurrenceOwnsResource ? occurrence?._id : undefined,
+        priorWindows: preparedQuantifiedByResource.get(line.resourceId),
+        bookingMetaCache,
       });
-      if (!resource) {
-        throw new ConvexError("Resource not found in this organization");
-      }
-      if (resource.status !== "available") {
-        throw new ConvexError(
-          `Resource ${resource.name} is ${resource.status}`,
-        );
-      }
-      const window = { startTime: line.startsAt, endTime: line.endsAt };
-      const existingLines = await ctx.db
-        .query("bookingLines")
-        .withIndex("by_resource_start", (q) =>
-          q
-            .eq("resourceId", resource._id)
-            .gte("startsAt", line.startsAt - 32 * 86_400_000)
-            .lt("startsAt", line.endsAt),
-        )
-        .take(MAX_CAPACITY_WINDOWS + 1);
-      if (existingLines.length > MAX_CAPACITY_WINDOWS) {
-        throw new ConvexError(
-          "Too many resource bookings to validate capacity for this window",
-        );
-      }
-      const quantified: QuantifiedWindow[] = [];
-      for (const existingLine of existingLines) {
-        if (existingLine.organizationId !== orgId) continue;
-        if (
-          existingLine.startsAt >= line.endsAt ||
-          existingLine.endsAt <= line.startsAt
-        ) {
-          continue;
-        }
-        let ownerStatus = bookingStatusCache.get(existingLine.bookingId);
-        if (ownerStatus === undefined) {
-          const owner = await ctx.db.get("bookings", existingLine.bookingId);
-          ownerStatus =
-            owner && owner.organizationId === orgId ? owner.status : null;
-          bookingStatusCache.set(existingLine.bookingId, ownerStatus);
-        }
-        if (
-          ownerStatus === null ||
-          ownerStatus === "cancelled" ||
-          ownerStatus === "rejected"
-        ) {
-          continue;
-        }
-        quantified.push({
-          startTime: existingLine.startsAt,
-          endTime: existingLine.endsAt,
-          quantity: existingLine.quantity,
-        });
-      }
-      // Earlier lines in this same request also consume capacity.
-      for (const priorWindow of preparedQuantifiedByResource.get(
-        resource._id,
-      ) ?? []) {
-        quantified.push(priorWindow);
-      }
-      // Occurrences using this resource also consume pool capacity.
-      const occurrenceScan = await listOccurrenceDocsByOrgWindow(ctx, {
-        organizationId: orgId,
-        rangeStart: line.startsAt - 32 * 86_400_000,
-        rangeEndExclusive: line.endsAt,
-        limit: MAX_CAPACITY_WINDOWS,
-      });
-      if (occurrenceScan.truncated) {
-        throw new ConvexError(
-          "Too many occurrence windows to validate resource capacity",
-        );
-      }
-      for (const o of occurrenceScan.rows) {
-        if (
-          o.status === "scheduled" &&
-          o.resourceIds.includes(resource._id) &&
-          o.startsAt < line.endsAt &&
-          line.startsAt < o.endsAt
-        ) {
-          quantified.push({
-            startTime: o.startsAt,
-            endTime: o.endsAt,
-            quantity: 1,
-          });
-        }
-      }
-      if (
-        !canFitQuantity(
-          quantified,
-          window,
-          line.quantity ?? 1,
-          resource.quantityTotal,
-        )
-      ) {
-        throw new ConvexError(
-          `Resource ${resource.name} is over capacity for the requested window`,
-        );
-      }
     }
 
     if (!kernelBook)
@@ -801,7 +909,7 @@ export async function createBooking(
             itemId: line.itemId,
             variant: line.variant,
             quantity: line.quantity,
-            durationMinutes,
+            durationMs,
             materials: materials.map((m) => ({
               unitPriceCents: m.unitPriceCents,
               quantityMilli: m.quantityMilli,
@@ -821,7 +929,7 @@ export async function createBooking(
       arr.push({
         startTime: line.startsAt,
         endTime: line.endsAt,
-        quantity: qLine.quantity,
+        quantity: validatedUnits,
       });
       preparedQuantifiedByResource.set(line.resourceId, arr);
     }
@@ -889,6 +997,12 @@ export async function createBooking(
       durationMinutes,
       materials,
     });
+  }
+
+  if (serviceAttachedResourceIds.length > 0) {
+    assertAttachedResourcesCovered(serviceAttachedResourceIds, [
+      ...coveredResourcesByWindow.values(),
+    ]);
   }
 
   const totalCents = prepared.reduce(
@@ -1030,23 +1144,24 @@ export async function createBookingFromService(
     args.clientRequestId !== undefined
       ? args.clientRequestId.trim() || undefined
       : undefined;
+  const rawFormResponses: unknown = args.formResponses;
   let formResponses: string | undefined;
-  if (typeof args.formResponses === "string") {
+  if (typeof rawFormResponses === "string") {
     formResponses = normalizeBoundedText(
-      args.formResponses,
+      rawFormResponses,
       "formResponses",
       MODERATION_LIMITS.maxFormResponsesLength,
     );
-  } else if (args.formResponses !== undefined) {
+  } else if (rawFormResponses !== undefined) {
     if (
-      args.formResponses === null ||
-      typeof args.formResponses !== "object" ||
-      Array.isArray(args.formResponses)
+      rawFormResponses === null ||
+      typeof rawFormResponses !== "object" ||
+      Array.isArray(rawFormResponses)
     ) {
       throw new ConvexError("formResponses must be a string or JSON object");
     }
     formResponses = normalizeBoundedText(
-      JSON.stringify(args.formResponses),
+      JSON.stringify(rawFormResponses),
       "formResponses",
       MODERATION_LIMITS.maxFormResponsesLength,
     );
@@ -1126,24 +1241,11 @@ export async function createBookingFromService(
   }
 
   const fileIds = [...new Set(args.fileIds ?? [])];
-  if (fileIds.length > 0) {
-    const allowedMimes = eventType.fileTypes?.length
-      ? eventType.fileTypes.flatMap(
-          (category) => FILE_CATEGORIES[category] ?? [category],
-        )
-      : null;
-    for (const fileId of fileIds) {
-      const record = await getFileRecordById(ctx, fileId);
-      if (!record) {
-        throw new ConvexError("Uploaded file not found");
-      }
-      if (allowedMimes && !allowedMimes.includes(record.mimeType)) {
-        throw new ConvexError(
-          `File type "${record.mimeType}" is not allowed for this service.`,
-        );
-      }
-    }
-  }
+  const allowedMimes = eventType.fileTypes?.length
+    ? eventType.fileTypes.flatMap(
+        (category) => FILE_CATEGORIES[category] ?? [category],
+      )
+    : null;
 
   const materialIds = [...new Set(args.materialIds ?? [])];
   const materialDocs: Array<Doc<"catalogMaterials">> = [];
@@ -1172,6 +1274,15 @@ export async function createBookingFromService(
       actorIsPlatformAdmin,
       organizationId: orgId,
     });
+    if (allowedMimes) {
+      for (const entry of claimed) {
+        if (!allowedMimes.includes(entry.mimeType)) {
+          throw new ConvexError(
+            `File type "${entry.mimeType}" is not allowed for this service.`,
+          );
+        }
+      }
+    }
     await ctx.db.patch("bookings", bookingId, {
       attachmentFileIds: claimed.map((entry) => entry.fileId),
     });
@@ -1247,7 +1358,7 @@ export async function createBookingFromService(
     const qLine = safeQuote(priceBook.kernelBook, {
       itemId: priceBook.primaryItemId,
       variant: priceBook.normalizedVariant,
-      durationMinutes,
+      durationMs: requestedDurationMs,
     });
     const setupFeeCents = requireSafeCents(qLine.baseFeeCents, "setupFeeCents");
     const lineTotalCents = requireSafeCents(
@@ -1354,11 +1465,41 @@ export async function createBookingFromService(
     startTime,
     endTime,
   });
+  const resourceJoinScan = await listEventTypeResourceDocs(ctx, {
+    eventTypeId: eventType._id,
+  });
+  if (resourceJoinScan.truncated) {
+    throw new ConvexError(
+      "Too many event type resources to validate resource availability",
+    );
+  }
+  const attachedResourceIds = [
+    ...new Set(resourceJoinScan.rows.map((row) => row.resourceId)),
+  ];
+  const serviceBookingMetaCache = new Map<
+    Id<"bookings">,
+    { status: string; occurrenceId?: Id<"occurrences"> } | null
+  >();
+  for (const resourceId of attachedResourceIds) {
+    await validateResourceCapacityForWindow(ctx, {
+      organizationId: orgId,
+      resourceId,
+      window: { startTime, endTime },
+      unitsToValidate: 1,
+      bookingMetaCache: serviceBookingMetaCache,
+    });
+  }
+  const primaryResourceId = attachedResourceIds[0];
+  const occupancyResourceIds = attachedResourceIds.slice(1);
+  assertBookingCreationCardinality({
+    lineCount: 1 + occupancyResourceIds.length,
+    distinctMaterialIdsPerLine: [],
+  });
   const terms = timeTermsForSelection(priceBook);
   const qLine = safeQuote(priceBook.kernelBook, {
     itemId: priceBook.primaryItemId,
     variant: priceBook.normalizedVariant,
-    durationMinutes,
+    durationMs: requestedDurationMs,
   });
   const setupFeeCents = requireSafeCents(
     args.fulfillmentMode === "self-service" ? 0 : qLine.baseFeeCents,
@@ -1400,6 +1541,9 @@ export async function createBookingFromService(
     description: eventType.name,
     startsAt: startTime,
     endsAt: endTime,
+    ...(primaryResourceId !== undefined
+      ? { resourceId: primaryResourceId }
+      : {}),
     quantity: 1,
     setupFeeCents,
     timeCostCents,
@@ -1409,6 +1553,36 @@ export async function createBookingFromService(
     unitName: terms.unitName,
     durationMinutes,
   });
+  // Secondary event-type resources are persisted as internal zero-priced
+  // occupancy rows so every capacity/availability scan sees the full resource
+  // footprint while the priced line and booking totals stay unchanged. The
+  // rows omit `kind`, use `unit`/zero rate/duration, carry zero material rows,
+  // and link back to the priced source line for DTO filtering and cascade
+  // updates/deletes.
+  for (const resourceId of occupancyResourceIds) {
+    const resource = await getResourceById(ctx, {
+      organizationId: orgId,
+      resourceId,
+    });
+    await ctx.db.insert("bookingLines", {
+      organizationId: orgId,
+      bookingId,
+      itemId: priceBook.primaryItemId,
+      description: `Resource occupancy: ${resource?.name ?? resourceId}`,
+      startsAt: startTime,
+      endsAt: endTime,
+      resourceId,
+      quantity: 1,
+      setupFeeCents: 0,
+      timeCostCents: 0,
+      materialCostCents: 0,
+      lineTotalCents: 0,
+      rateCents: 0,
+      unitName: "unit",
+      durationMinutes: 0,
+      occupancySourceLineId: lineId,
+    });
+  }
   await insertLineMaterials(lineId);
   await claimAndAttachFiles(bookingId);
   await emitDomainEvent(ctx, {

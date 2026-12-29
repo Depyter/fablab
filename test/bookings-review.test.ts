@@ -675,7 +675,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     expect(
       (await ctx.t.run((c) => c.db.get("bookings", booking1.bookingId)))
         ?.status,
-    ).toBe("completed");
+    ).toBe("approved");
 
     // Pending booking can still be approved without creating any bogus seat.
     await ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {

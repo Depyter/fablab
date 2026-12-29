@@ -440,6 +440,62 @@ describe("Phase 7.2 public discovery + extended public DTOs", () => {
     ).rejects.toThrow(/not found/);
   });
 
+  test("listPublicEventTypes does not smear one event type's hydration truncation onto siblings", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await createOrg(ctx, "Discovery Sibling Cap Lab");
+    const triggerId = await ctx.tMaker.mutation(
+      api.events.eventTypes.createEventType,
+      {
+        organizationId,
+        name: "A Truncated Materials",
+        slug: "a-truncated-materials",
+        description: "x",
+        timeZone: "Asia/Manila",
+        durationMinutes: 60,
+        capacity: 5,
+      },
+    );
+    await ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
+      organizationId,
+      name: "B Healthy Materials",
+      slug: "b-healthy-materials",
+      description: "x",
+      timeZone: "Asia/Manila",
+      durationMinutes: 60,
+      capacity: 5,
+    });
+    const { materialId } = await ctx.tMaker.mutation(
+      api.catalog.materials.createMaterial,
+      {
+        organizationId,
+        name: "Sibling Material",
+        category: "Filament",
+        unit: "g",
+        initialStockMilli: 1000,
+      },
+    );
+    await ctx.t.run(async (c) => {
+      for (let index = 0; index < 501; index += 1) {
+        await c.db.insert("eventTypeMaterials", {
+          eventTypeId: triggerId.eventTypeId,
+          materialId,
+        });
+      }
+    });
+
+    const listed = await ctx.t.query(
+      api.publishing.discovery.listPublicEventTypes,
+      { orgSlug: "discovery-sibling-cap-lab" },
+    );
+    const truncatedRow = listed.find(
+      (row) => row.slug === "a-truncated-materials",
+    );
+    const healthyRow = listed.find((row) => row.slug === "b-healthy-materials");
+    expect(truncatedRow?.truncated).toBe(true);
+    expect(healthyRow?.truncated).toBe(false);
+    expect(listed.filter((row) => row.truncated)).toHaveLength(1);
+  });
+
   test("listPublicOccurrences filters visibility/future/cancelled and validates limit", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Occurrence Discovery Lab");

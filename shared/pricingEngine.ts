@@ -11,21 +11,37 @@ import {
   safeMulMoney,
   type TimeUnit,
   timeRateCostCents,
+  timeRateCostCentsForMs,
   unitToMinutes,
 } from "./money";
-import { applyBasisPoints, taxExclusiveCents } from "./verified/basisPoints";
 
-/** Basis-point amount with the safe-product guard (verified core is applyBasisPoints). */
-function bpAmount(amountCents: number, bp: number): number {
+/**
+ * Exact basis-point amount: round-half-up(amountCents * bp / 10_000) using BigInt.
+ * Avoids float64 precision drift and intermediate overflow for safe integer inputs.
+ */
+export function applyBasisPoints(amountCents: number, bp: number): number {
   const amount = assertSafeMoney(amountCents, "amountCents");
-  safeMulMoney(amount, bp, "basis-point amount");
-  return applyBasisPoints(amount, bp);
+  assertBp(bp, "bp");
+  return mulDivRoundHalfUp(amount, bp, 10_000);
+}
+
+/**
+ * Exact tax-exclusive amount: round-half-up(netCents * bp / 10_000) using BigInt.
+ * Allows tax basis points in [0, 100_000] and throws only if the rounded result
+ * exceeds the safe integer range.
+ */
+export function taxExclusiveCents(netCents: number, bp: number): number {
+  const net = assertSafeMoney(netCents, "netCents");
+  assertTaxBp(bp);
+  return mulDivRoundHalfUp(net, bp, 10_000);
+}
+
+function bpAmount(amountCents: number, bp: number): number {
+  return applyBasisPoints(amountCents, bp);
 }
 
 function taxAmount(netCents: number, taxBp: number): number {
-  const net = assertSafeMoney(netCents, "netCents");
-  safeMulMoney(net, taxBp, "tax amount");
-  return taxExclusiveCents(net, taxBp);
+  return taxExclusiveCents(netCents, taxBp);
 }
 
 export interface FlatPriceItem {
@@ -69,7 +85,9 @@ export interface QuoteSelection {
   variant?: string | null;
   /** Participants/tickets for this line (default 1). Multiplies base+time; materials are totals as given. */
   quantity?: number;
-  durationMinutes?: number; // required for "time" items
+  durationMinutes?: number; // required for "time" items unless durationMs is supplied
+  /** Exact integer duration in milliseconds (preferred over durationMinutes for epoch spans). */
+  durationMs?: number;
   materials?: MaterialLine[];
 }
 
@@ -179,19 +197,24 @@ function evaluateCoupons(
     let value:
       | { kind: "percent"; valueBp: number }
       | { kind: "fixed"; amountCents: number };
-    if (coupon.kind === "percent") {
-      value = {
-        kind: "percent",
-        valueBp: assertBp(coupon.valueBp, "coupon valueBp"),
-      };
-    } else if (coupon.kind === "fixed") {
-      value = {
-        kind: "fixed",
-        amountCents: assertCents(coupon.amountCents, "coupon amountCents"),
-      };
-    } else {
-      const unknownKind: unknown = (coupon as { kind?: unknown }).kind;
-      throw new Error(`unknown coupon kind: ${String(unknownKind)}`);
+    switch (coupon.kind) {
+      case "percent":
+        value = {
+          kind: "percent",
+          valueBp: assertBp(coupon.valueBp, "coupon valueBp"),
+        };
+        break;
+      case "fixed":
+        value = {
+          kind: "fixed",
+          amountCents: assertCents(coupon.amountCents, "coupon amountCents"),
+        };
+        break;
+      default: {
+        const exhaustive: never = coupon;
+        const unknownKind: unknown = (exhaustive as { kind?: unknown }).kind;
+        throw new Error(`unknown coupon kind: ${String(unknownKind)}`);
+      }
     }
     const min = coupon.minSubtotalCents ?? 0;
     assertCents(min, "minSubtotalCents");
@@ -320,17 +343,27 @@ export function quotePriceBook(
     unitToMinutes(item.unitName);
     if (variant?.unitName !== undefined) unitToMinutes(variant.unitName);
     const effectiveUnitName = variant?.unitName ?? item.unitName;
-    const minutes = sel.durationMinutes ?? 0;
-    if (!Number.isFinite(minutes) || minutes < 0) {
-      throw new Error(
-        `durationMinutes must be >= 0 for time item '${item.id}'`,
+    let timeCostCents: number;
+    if (sel.durationMs !== undefined) {
+      if (!Number.isSafeInteger(sel.durationMs) || sel.durationMs < 0) {
+        throw new Error(
+          `durationMs must be a non-negative safe integer for time item '${item.id}'`,
+        );
+      }
+      timeCostCents = timeRateCostCentsForMs(
+        rateCents,
+        sel.durationMs,
+        effectiveUnitName,
       );
+    } else {
+      const minutes = sel.durationMinutes ?? 0;
+      if (!Number.isFinite(minutes) || minutes < 0) {
+        throw new Error(
+          `durationMinutes must be >= 0 for time item '${item.id}'`,
+        );
+      }
+      timeCostCents = timeRateCostCents(rateCents, minutes, effectiveUnitName);
     }
-    const timeCostCents = timeRateCostCents(
-      rateCents,
-      minutes,
-      effectiveUnitName,
-    );
     const perUnitCents = safeAddMoney(
       setupFeeCents,
       timeCostCents,
@@ -379,12 +412,7 @@ export function quotePriceBook(
   let totalCents = netCents;
   if (request.tax && taxBp > 0) {
     if (request.tax.inclusive) {
-      const inclusiveProduct = safeMulMoney(
-        netCents,
-        taxBp,
-        "inclusive tax product",
-      );
-      taxCents = mulDivRoundHalfUp(inclusiveProduct, 1, 10_000 + taxBp);
+      taxCents = mulDivRoundHalfUp(netCents, taxBp, 10_000 + taxBp);
     } else {
       taxCents = taxAmount(netCents, taxBp);
       totalCents = safeAddMoney(netCents, taxCents, "tax-exclusive total");

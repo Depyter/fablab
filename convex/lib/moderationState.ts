@@ -1,6 +1,7 @@
 // Pure moderation gate, state machine, and retry/lease helpers.
 // No ctx/db/env/clock reads: callers pass `now` explicitly. Domain handlers
 // keep ownership of persistence/audit; this module is the shared policy kernel.
+import { ConvexError } from "convex/values";
 
 export const MODERATION_STATUSES = [
   "pending",
@@ -38,7 +39,7 @@ export function assertModerationStatus(
   value: unknown,
 ): asserts value is ModerationStatus {
   if (!isModerationStatus(value)) {
-    throw new Error(`Unknown moderation status: ${String(value)}`);
+    throw new ConvexError(`Unknown moderation status: ${String(value)}`);
   }
 }
 
@@ -46,7 +47,7 @@ export function assertFileModerationStatus(
   value: unknown,
 ): asserts value is FileModerationStatus {
   if (!isFileModerationStatus(value)) {
-    throw new Error(`Unknown moderation status: ${String(value)}`);
+    throw new ConvexError(`Unknown moderation status: ${String(value)}`);
   }
 }
 
@@ -115,29 +116,59 @@ export const FILE_MODERATION_ADAPTER_TRANSITIONS: Readonly<
   skipped: ["pending"],
 };
 
+function canTransitionWithMatrix<T extends string>(
+  isValid: (value: unknown) => value is T,
+  matrix: Readonly<Record<T, readonly T[]>>,
+  from: T | undefined,
+  to: T,
+): boolean {
+  if (!isValid(to)) return false;
+  if (from === undefined) return true;
+  if (!isValid(from)) return false;
+  return matrix[from].includes(to);
+}
+
+function assertTransitionWithMatrix<T extends string>(
+  isValid: (value: unknown) => value is T,
+  assertValid: (value: unknown) => asserts value is T,
+  matrix: Readonly<Record<T, readonly T[]>>,
+  from: T | undefined,
+  to: T,
+): void {
+  if (from !== undefined) assertValid(from);
+  assertValid(to);
+  if (from === undefined) return;
+  if (!canTransitionWithMatrix(isValid, matrix, from, to)) {
+    throw new ConvexError(
+      `Invalid moderation status transition: ${from} -> ${to}`,
+    );
+  }
+}
+
 /** Generic content moderation transition check (`skipped` is invalid). */
 export function canModerationTransition(
   from: ModerationStatus | undefined,
   to: ModerationStatus,
 ): boolean {
-  if (!isModerationStatus(to)) return false;
-  if (from === undefined) return true;
-  if (!isModerationStatus(from)) return false;
-  return MODERATION_TRANSITIONS[from].includes(to);
+  return canTransitionWithMatrix(
+    isModerationStatus,
+    MODERATION_TRANSITIONS,
+    from,
+    to,
+  );
 }
 
 export function assertModerationTransition(
   from: ModerationStatus | undefined,
   to: ModerationStatus,
 ): void {
-  if (from !== undefined) {
-    assertModerationStatus(from);
-  }
-  assertModerationStatus(to);
-  if (from === undefined) return;
-  if (!canModerationTransition(from, to)) {
-    throw new Error(`Invalid moderation status transition: ${from} -> ${to}`);
-  }
+  assertTransitionWithMatrix(
+    isModerationStatus,
+    assertModerationStatus,
+    MODERATION_TRANSITIONS,
+    from,
+    to,
+  );
 }
 
 /** File moderation transition check (`skipped` allowed for fileRecords). */
@@ -145,24 +176,25 @@ export function canFileModerationTransition(
   from: FileModerationStatus | undefined,
   to: FileModerationStatus,
 ): boolean {
-  if (!isFileModerationStatus(to)) return false;
-  if (from === undefined) return true;
-  if (!isFileModerationStatus(from)) return false;
-  return FILE_MODERATION_TRANSITIONS[from].includes(to);
+  return canTransitionWithMatrix(
+    isFileModerationStatus,
+    FILE_MODERATION_TRANSITIONS,
+    from,
+    to,
+  );
 }
 
 export function assertFileModerationTransition(
   from: FileModerationStatus | undefined,
   to: FileModerationStatus,
 ): void {
-  if (from !== undefined) {
-    assertFileModerationStatus(from);
-  }
-  assertFileModerationStatus(to);
-  if (from === undefined) return;
-  if (!canFileModerationTransition(from, to)) {
-    throw new Error(`Invalid moderation status transition: ${from} -> ${to}`);
-  }
+  assertTransitionWithMatrix(
+    isFileModerationStatus,
+    assertFileModerationStatus,
+    FILE_MODERATION_TRANSITIONS,
+    from,
+    to,
+  );
 }
 
 /** Strict generic adapter transition check (terminal outcomes reopen via pending only). */
@@ -170,24 +202,25 @@ export function canModerationAdapterTransition(
   from: ModerationStatus | undefined,
   to: ModerationStatus,
 ): boolean {
-  if (!isModerationStatus(to)) return false;
-  if (from === undefined) return true;
-  if (!isModerationStatus(from)) return false;
-  return MODERATION_ADAPTER_TRANSITIONS[from].includes(to);
+  return canTransitionWithMatrix(
+    isModerationStatus,
+    MODERATION_ADAPTER_TRANSITIONS,
+    from,
+    to,
+  );
 }
 
 export function assertModerationAdapterTransition(
   from: ModerationStatus | undefined,
   to: ModerationStatus,
 ): void {
-  if (from !== undefined) {
-    assertModerationStatus(from);
-  }
-  assertModerationStatus(to);
-  if (from === undefined) return;
-  if (!canModerationAdapterTransition(from, to)) {
-    throw new Error(`Invalid moderation status transition: ${from} -> ${to}`);
-  }
+  assertTransitionWithMatrix(
+    isModerationStatus,
+    assertModerationStatus,
+    MODERATION_ADAPTER_TRANSITIONS,
+    from,
+    to,
+  );
 }
 
 /** Strict file adapter transition check including `skipped`. */
@@ -195,24 +228,25 @@ export function canFileModerationAdapterTransition(
   from: FileModerationStatus | undefined,
   to: FileModerationStatus,
 ): boolean {
-  if (!isFileModerationStatus(to)) return false;
-  if (from === undefined) return true;
-  if (!isFileModerationStatus(from)) return false;
-  return FILE_MODERATION_ADAPTER_TRANSITIONS[from].includes(to);
+  return canTransitionWithMatrix(
+    isFileModerationStatus,
+    FILE_MODERATION_ADAPTER_TRANSITIONS,
+    from,
+    to,
+  );
 }
 
 export function assertFileModerationAdapterTransition(
   from: FileModerationStatus | undefined,
   to: FileModerationStatus,
 ): void {
-  if (from !== undefined) {
-    assertFileModerationStatus(from);
-  }
-  assertFileModerationStatus(to);
-  if (from === undefined) return;
-  if (!canFileModerationAdapterTransition(from, to)) {
-    throw new Error(`Invalid moderation status transition: ${from} -> ${to}`);
-  }
+  assertTransitionWithMatrix(
+    isFileModerationStatus,
+    assertFileModerationStatus,
+    FILE_MODERATION_ADAPTER_TRANSITIONS,
+    from,
+    to,
+  );
 }
 
 /**

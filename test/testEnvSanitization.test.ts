@@ -4,25 +4,12 @@
 // never restore sanitized or inherited values.
 import { afterEach, describe, expect, test, vi } from "vitest";
 import "./helper";
-import { sanitizeInheritedTestEnvironment } from "./testEnv";
+import {
+  SANITIZED_TEST_ENV_KEYS,
+  sanitizeInheritedTestEnvironment,
+} from "./testEnv";
 
-const SENSITIVE_ENV_KEYS = [
-  "ALLOW_UNMODERATED_TEXT",
-  "ALLOW_UNMODERATED_FILES",
-  "OPENAI_API_KEY",
-  "RESEND_TEST_MODE",
-  "RESEND_API_KEY",
-  "RESEND_WEBHOOK_SECRET",
-  "DISABLE_SCHEDULED_EMAILS",
-  "VITE_ENV",
-  "PLATFORM_ADMIN_EMAILS",
-  "ENABLE_DUMMY_SEEDER",
-  "CONVEX_DEPLOYMENT",
-  "BETTER_AUTH_SECRET",
-  "CURRENT_SITE_URL",
-  "GOOGLE_CLIENT_ID",
-  "GOOGLE_CLIENT_SECRET",
-] as const;
+const SENSITIVE_ENV_KEYS = SANITIZED_TEST_ENV_KEYS;
 
 const SEEDED_INHERITED_ENV: Record<
   (typeof SENSITIVE_ENV_KEYS)[number],

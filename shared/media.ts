@@ -13,7 +13,20 @@ function startsWith(
 }
 
 function asciiAt(bytes: Uint8Array, text: string, offset: number): boolean {
-  return [...text].every((ch, i) => bytes[offset + i] === ch.charCodeAt(0));
+  for (let i = 0; i < text.length; i += 1) {
+    if (bytes[offset + i] !== text.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function isPrintableText(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 && code !== 0x0a && code !== 0x0d && code !== 0x09) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -46,13 +59,61 @@ function clippedUtf8Length(bytes: Uint8Array): number {
 }
 
 /**
+ * Find the index just past the closing `>` of a leading `<!DOCTYPE ...>`
+ * declaration, respecting quotes, `[...]` internal subsets, XML comments, and
+ * processing instructions. Returns -1 when unclosed so the caller stops safely.
+ */
+function skipDoctype(text: string): number {
+  let i = "<!DOCTYPE".length;
+  let bracketDepth = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      const close = text.indexOf(ch, i + 1);
+      if (close === -1) return -1;
+      i = close + 1;
+      continue;
+    }
+    if (bracketDepth > 0 && text.startsWith("<!--", i)) {
+      const close = text.indexOf("-->", i + 4);
+      if (close === -1) return -1;
+      i = close + 3;
+      continue;
+    }
+    if (bracketDepth > 0 && text.startsWith("<?", i)) {
+      const close = text.indexOf("?>", i + 2);
+      if (close === -1) return -1;
+      i = close + 2;
+      continue;
+    }
+    if (ch === "[") {
+      bracketDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "]") {
+      if (bracketDepth > 0) bracketDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ">" && bracketDepth === 0) {
+      return i + 1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
  * Skip an optional UTF-8 BOM, leading whitespace, XML declaration, processing
  * instructions, comments and doctype before checking for an SVG root element.
  * Case-insensitive so `<SVG>` cannot slip past the SVG moderation path.
+ * Loops to a fixed point over arbitrarily many prolog tokens (each branch
+ * advances past a delimiter, so the loop always terminates).
  */
 function stripSvgProlog(text: string): string {
   let rest = text.replace(/^\uFEFF/, "").trimStart();
-  for (let guard = 0; guard < 16; guard += 1) {
+  for (;;) {
     if (rest.startsWith("<?")) {
       const end = rest.indexOf("?>");
       if (end === -1) return rest;
@@ -66,9 +127,9 @@ function stripSvgProlog(text: string): string {
       continue;
     }
     if (/^<!DOCTYPE/i.test(rest)) {
-      const end = rest.indexOf(">");
+      const end = skipDoctype(rest);
       if (end === -1) return rest;
-      rest = rest.slice(end + 1).trimStart();
+      rest = rest.slice(end).trimStart();
       continue;
     }
     break;
@@ -79,6 +140,134 @@ function stripSvgProlog(text: string): string {
 function isSvgDocument(text: string): boolean {
   return /^<svg(?=[\s/>:])/i.test(stripSvgProlog(text));
 }
+
+function readUint16LE(bytes: Uint8Array, offset: number): number {
+  return (bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8);
+}
+
+function readUint32LE(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] ?? 0) |
+      ((bytes[offset + 1] ?? 0) << 8) |
+      ((bytes[offset + 2] ?? 0) << 16) |
+      ((bytes[offset + 3] ?? 0) << 24)) >>>
+    0
+  );
+}
+
+function findNextLocalHeader(
+  bytes: Uint8Array,
+  from: number,
+  limit: number,
+): number {
+  for (let i = from; i + 30 <= limit; i += 1) {
+    if (
+      bytes[i] === 0x50 &&
+      bytes[i + 1] === 0x4b &&
+      bytes[i + 2] === 0x03 &&
+      bytes[i + 3] === 0x04
+    ) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Parse ZIP local-file headers sequentially within the sample window and
+ * return the exact entry names. Per PKWARE APPNOTE §4.3.7, the file name
+ * begins immediately at offset 30, followed by the extra field, then the
+ * compressed data. Streamed entries (general purpose bit 3 with
+ * compressedSize === 0) scan forward within the sniff window for the next
+ * local-file header signature.
+ */
+function zipEntryNames(bytes: Uint8Array): Set<string> {
+  const names = new Set<string>();
+  const limit = Math.min(bytes.length, MEDIA_SNIFF_WINDOW_BYTES);
+  let pos = 0;
+  while (pos + 30 <= limit) {
+    if (!startsWith(bytes.subarray(pos, pos + 4), [0x50, 0x4b, 0x03, 0x04])) {
+      break;
+    }
+    const flags = readUint16LE(bytes, pos + 6);
+    const compressedSize = readUint32LE(bytes, pos + 18);
+    const nameLength = readUint16LE(bytes, pos + 26);
+    const extraLength = readUint16LE(bytes, pos + 28);
+    if (nameLength === 0) break;
+    const nameStart = pos + 30;
+    const nameEnd = nameStart + nameLength;
+    if (nameEnd > limit) break;
+    let name = "";
+    let printable = true;
+    for (let index = nameStart; index < nameEnd; index += 1) {
+      const byte = bytes[index] as number;
+      if (byte < 0x20 || byte > 0x7e) {
+        printable = false;
+        break;
+      }
+      name += String.fromCharCode(byte);
+    }
+    if (printable) names.add(name);
+    const dataStart = nameEnd + extraLength;
+    if ((flags & 0x08) !== 0 && compressedSize === 0) {
+      const scanFrom = Math.max(dataStart, pos + 1);
+      const next = findNextLocalHeader(bytes, scanFrom, limit);
+      if (next === -1 || next <= pos) break;
+      pos = next;
+      continue;
+    }
+    const next = dataStart + compressedSize;
+    if (next <= pos) break;
+    pos = next;
+  }
+  return names;
+}
+
+/** Check only that a JSON object/array starts with a structurally valid token. */
+function looksLikeJsonStart(trimmed: string): boolean {
+  if (trimmed.startsWith("{")) {
+    const next = trimmed.slice(1).trimStart();
+    return next.startsWith('"') || next.startsWith("}");
+  }
+  if (trimmed.startsWith("[")) {
+    const next = trimmed.slice(1).trimStart();
+    return (
+      next.startsWith("]") ||
+      next.startsWith("{") ||
+      next.startsWith("[") ||
+      next.startsWith('"') ||
+      /^-?\d/.test(next) ||
+      /^(?:true|false|null)\b/.test(next)
+    );
+  }
+  return false;
+}
+
+const ISO_BMFF_BRANDS: Readonly<Record<string, string>> = {
+  avif: "image/avif",
+  avis: "image/avif",
+  "qt  ": "video/quicktime",
+  heic: "image/heic",
+  heix: "image/heic",
+  hevc: "image/heic",
+  hevx: "image/heic",
+  mif1: "image/heif",
+  msf1: "image/heif",
+  heif: "image/heif",
+  isom: "video/mp4",
+  iso2: "video/mp4",
+  iso3: "video/mp4",
+  iso4: "video/mp4",
+  iso5: "video/mp4",
+  iso6: "video/mp4",
+  mp41: "video/mp4",
+  mp42: "video/mp4",
+  mp71: "video/mp4",
+  avc1: "video/mp4",
+  dash: "video/mp4",
+  "M4V ": "video/mp4",
+  MSNV: "video/mp4",
+};
 
 /** Detect common formats from magic bytes. Returns null when unrecognized. */
 export function sniffMimeType(bytes: Uint8Array): string | null {
@@ -104,30 +293,30 @@ export function sniffMimeType(bytes: Uint8Array): string | null {
   if (bytes.length >= 5 && asciiAt(bytes, "%PDF-", 0)) return "application/pdf";
   if (bytes.length >= 4 && startsWith(bytes, [0x50, 0x4b, 0x03, 0x04])) {
     // OOXML containers keep part names in plaintext local-file headers.
-    const sample = new TextDecoder("iso-8859-1").decode(
-      bytes.subarray(0, MEDIA_SNIFF_WINDOW_BYTES),
-    );
-    if (sample.includes("word/document.xml")) {
+    const names = zipEntryNames(bytes);
+    if (names.has("word/document.xml")) {
       return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
     }
-    if (sample.includes("xl/workbook.xml")) {
+    if (names.has("xl/workbook.xml")) {
       return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
     }
-    if (sample.includes("ppt/presentation.xml")) {
+    if (names.has("ppt/presentation.xml")) {
       return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
     }
-    if (sample.includes("3D/3dmodel.model")) {
+    if (names.has("3D/3dmodel.model")) {
       return "application/vnd.ms-3mfdocument";
     }
     return "application/zip";
   }
   if (bytes.length >= 12 && asciiAt(bytes, "ftyp", 4)) {
-    // ISO-BMFF major brand at offset 8 discriminates AVIF/QuickTime from MP4.
-    if (asciiAt(bytes, "avif", 8) || asciiAt(bytes, "avis", 8)) {
-      return "image/avif";
-    }
-    if (asciiAt(bytes, "qt  ", 8)) return "video/quicktime";
-    return "video/mp4";
+    // ISO-BMFF major brand at offset 8 discriminates AVIF/HEIF/QuickTime/MP4.
+    const brand = String.fromCharCode(
+      bytes[8] as number,
+      bytes[9] as number,
+      bytes[10] as number,
+      bytes[11] as number,
+    );
+    return ISO_BMFF_BRANDS[brand] ?? null;
   }
   if (bytes.length >= 4 && asciiAt(bytes, "ID3", 0)) return "audio/mpeg";
   if (
@@ -151,15 +340,10 @@ export function sniffMimeType(bytes: Uint8Array): string | null {
     } catch {
       return null;
     }
-    if (
-      !text.includes("\u0000") &&
-      [...text].every(
-        (ch) => ch >= " " || ch === "\n" || ch === "\r" || ch === "\t",
-      )
-    ) {
+    if (isPrintableText(text)) {
       if (isSvgDocument(text)) return "image/svg+xml";
       const trimmed = text.replace(/^\uFEFF/, "").trimStart();
-      if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      if (looksLikeJsonStart(trimmed)) {
         return "application/json";
       }
       if (trimmed.startsWith("ISO-10303-21")) {
@@ -268,9 +452,15 @@ export function assertModerationResultsComplete(
       // enumerable keys.
       const categoryRecord = candidate.categories as Record<string, unknown>;
       for (const categoryKey of Object.getOwnPropertyNames(categoryRecord)) {
-        if (typeof categoryRecord[categoryKey] !== "boolean") {
+        const categoryValue = categoryRecord[categoryKey];
+        if (typeof categoryValue !== "boolean") {
           throw new Error(
             `Moderation result ${index} is malformed: category ${categoryKey} must be boolean`,
+          );
+        }
+        if (!candidate.flagged && categoryValue) {
+          throw new Error(
+            `Moderation result ${index} is malformed: flagged is false but category ${categoryKey} is true`,
           );
         }
       }

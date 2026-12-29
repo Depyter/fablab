@@ -3,12 +3,13 @@
 // Today). Pricing is read-only here — price books are versioned and
 // managed from the Price books tab; edits save via updateEventType.
 import { api } from "@convex/_generated/api";
-import type { Id } from "@convex/_generated/dataModel";
 import { useConvexMutation } from "@convex-dev/react-query";
 import { useQueryClient } from "@tanstack/react-query";
+import type { FunctionReturnType } from "convex/server";
 import { Pencil } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
+import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
@@ -30,7 +31,6 @@ import {
 } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  errorMessage,
   formatMinutes,
   formatPeso,
   parsePesosToCents,
@@ -55,20 +55,9 @@ export type PriceBookLike = {
   items: PriceItemLike[];
 };
 
-export type EventTypeRow = {
-  _id: Id<"eventTypes">;
-  name: string;
-  slug: string;
-  description: string;
-  durationMinutes: number;
-  capacity: number;
-  visibility: string;
-  timeZone?: string;
-  availability?: string;
-  status: string;
-  recurrenceFreq?: string;
-  priceBookId?: Id<"priceBooks">;
-};
+export type EventTypeRow = FunctionReturnType<
+  typeof api.events.eventTypes.listEventTypes
+>[number];
 
 type PriceKind = "flat" | "time";
 type Visibility = "public" | "unlisted" | "private";
@@ -105,7 +94,7 @@ function DetailItem({
   return (
     <div className={className ?? "grid gap-0.5"}>
       <dt className="text-xs font-medium text-muted-foreground">{label}</dt>
-      <dd className="text-sm font-medium break-words">{children}</dd>
+      <dd className="text-sm font-medium wrap-break-word">{children}</dd>
     </div>
   );
 }
@@ -235,7 +224,7 @@ function ServiceForm({
     service ? String(service.capacity) : "12",
   );
   const [visibility, setVisibility] = React.useState<Visibility>(
-    (service?.visibility as Visibility | undefined) ?? "public",
+    service?.visibility ?? "public",
   );
   const [kind, setKind] = React.useState<PriceKind>("flat");
   const [amountPesos, setAmountPesos] = React.useState("");
@@ -243,7 +232,7 @@ function ServiceForm({
   const [timeRatePesos, setTimeRatePesos] = React.useState("");
   const [unitName, setUnitName] = React.useState<TimeUnit>("hour");
 
-  async function handleSubmit(event: React.FormEvent) {
+  async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmedName = name.trim();
     if (!trimmedName) {
@@ -351,7 +340,12 @@ function ServiceForm({
   }
 
   return (
-    <form onSubmit={handleSubmit} className="grid gap-4">
+    <form
+      onSubmit={(event) => {
+        void handleSubmit(event);
+      }}
+      className="grid gap-4"
+    >
       <FieldGroup>
         <Field>
           <FieldLabel htmlFor="service-name">Name</FieldLabel>

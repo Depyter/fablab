@@ -7,10 +7,11 @@
 //    reactivated and cancelled/reserved must leave R2 untouched).
 // 2. Refund idempotency: replaying `refundPayment` with the same explicit
 //    reference (or the same `clientRequestId`) must return the original
-//    refund instead of double-inserting a ledger row, while reusing the key
-//    with a conflicting amount/payment is rejected and distinct keys (or
-//    keyless calls, which get a unique generated reference) still create
-//    sequential partial refunds.
+//    refund marked `deduplicated: true` instead of double-inserting a ledger
+//    row, while reusing the key with a conflicting amount/payment is
+//    rejected. Keyless calls with a repeated amount on the same payment are
+//    rejected as accidental double-refunds; distinct amounts (or explicit
+//    references) still create sequential partial refunds.
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
@@ -554,8 +555,10 @@ describe("booking integrity adversarial regressions", () => {
       },
     );
     expect(refund1.totalPaidCents).toBe(8000);
+    expect(refund1.deduplicated).toBe(false);
 
-    // Identical replay: same refund id, ledger and audit unchanged.
+    // Identical replay: same refund id, warning flag, ledger and audit
+    // unchanged.
     const replay = await shop.dana.t.mutation(
       api.bookings.payments.refundPayment,
       {
@@ -565,7 +568,7 @@ describe("booking integrity adversarial regressions", () => {
         reference: "ADV-REF-1",
       },
     );
-    expect(replay).toEqual(refund1);
+    expect(replay).toEqual({ ...refund1, deduplicated: true });
     expect(
       (await paymentsForBooking(ctx, bookingId)).filter(
         (row) => row.kind === "refund",
@@ -633,6 +636,7 @@ describe("booking integrity adversarial regressions", () => {
       },
     );
     expect(refundByClient.totalPaidCents).toBe(8500);
+    expect(refundByClient.deduplicated).toBe(false);
     expect((await paymentDoc(ctx, refundByClient.refundId)).reference).toBe(
       "refund-request:adv-client-1",
     );
@@ -645,7 +649,10 @@ describe("booking integrity adversarial regressions", () => {
         clientRequestId: "adv-client-1",
       },
     );
-    expect(clientReplay).toEqual(refundByClient);
+    expect(clientReplay).toEqual({
+      ...refundByClient,
+      deduplicated: true,
+    });
     await expect(
       shop.dana3.t.mutation(api.bookings.payments.refundPayment, {
         organizationId: shop.organizationId,
@@ -668,6 +675,7 @@ describe("booking integrity adversarial regressions", () => {
       },
     );
     expect(refundBoth.totalPaidCents).toBe(8100);
+    expect(refundBoth.deduplicated).toBe(false);
     const bothReplay = await shop.dana2.t.mutation(
       api.bookings.payments.refundPayment,
       {
@@ -678,11 +686,11 @@ describe("booking integrity adversarial regressions", () => {
         clientRequestId: "adv-client-2",
       },
     );
-    expect(bothReplay).toEqual(refundBoth);
+    expect(bothReplay).toEqual({ ...refundBoth, deduplicated: true });
 
-    // Keyless calls get a unique generated reference per call, so two
-    // legitimate sequential partials of the same amount both land. Callers
-    // who need network-retry safety must supply a reference/clientRequestId.
+    // Keyless calls get a unique generated reference per call, and an
+    // accidental repeated keyless amount on the same payment is rejected
+    // instead of double-refunding; a distinct amount still works.
     const keyless1 = await shop.dana3.t.mutation(
       api.bookings.payments.refundPayment,
       {
@@ -691,22 +699,51 @@ describe("booking integrity adversarial regressions", () => {
         amountCents: 300,
       },
     );
+    expect(keyless1.totalPaidCents).toBe(7800);
+    expect(keyless1.deduplicated).toBe(false);
+    await expect(
+      shop.dana3.t.mutation(api.bookings.payments.refundPayment, {
+        organizationId: shop.organizationId,
+        paymentId: pay1.paymentId,
+        amountCents: 300,
+      }),
+    ).rejects.toThrow(/Duplicate keyless refund/);
+    expect((await bookingDoc(ctx, bookingId)).totalPaidCents).toBe(7800);
     const keyless2 = await shop.dana3.t.mutation(
       api.bookings.payments.refundPayment,
       {
         organizationId: shop.organizationId,
         paymentId: pay1.paymentId,
-        amountCents: 300,
+        amountCents: 200,
       },
     );
     expect(keyless2.refundId).not.toBe(keyless1.refundId);
-    expect(keyless1.totalPaidCents).toBe(7800);
-    expect(keyless2.totalPaidCents).toBe(7500);
+    expect(keyless2.totalPaidCents).toBe(7600);
+    // A repeated earlier keyless amount is also refused, not only an
+    // immediately consecutive duplicate.
+    await expect(
+      shop.dana3.t.mutation(api.bookings.payments.refundPayment, {
+        organizationId: shop.organizationId,
+        paymentId: pay1.paymentId,
+        amountCents: 300,
+      }),
+    ).rejects.toThrow(/Duplicate keyless refund/);
+    expect((await bookingDoc(ctx, bookingId)).totalPaidCents).toBe(7600);
     const keyless1Doc = await paymentDoc(ctx, keyless1.refundId);
     const keyless2Doc = await paymentDoc(ctx, keyless2.refundId);
     expect(keyless1Doc.reference).toMatch(/^refund:ADV-PAY-1:/);
     expect(keyless2Doc.reference).toMatch(/^refund:ADV-PAY-1:/);
     expect(keyless2Doc.reference).not.toBe(keyless1Doc.reference);
+
+    // Over-refund errors are human-readable while preserving the bound.
+    await expect(
+      shop.dana2.t.mutation(api.bookings.payments.refundPayment, {
+        organizationId: shop.organizationId,
+        paymentId: pay1.paymentId,
+        amountCents: 99_999,
+        reference: "ADV-REF-TOO-MUCH",
+      }),
+    ).rejects.toThrow(/remaining refundable balance/);
 
     // Blank keys are rejected instead of silently becoming keyless.
     await expect(
@@ -725,7 +762,7 @@ describe("booking integrity adversarial regressions", () => {
         clientRequestId: "   ",
       }),
     ).rejects.toThrow(/clientRequestId must not be empty/);
-    expect((await bookingDoc(ctx, bookingId)).totalPaidCents).toBe(7500);
+    expect((await bookingDoc(ctx, bookingId)).totalPaidCents).toBe(7600);
 
     // Full-refund replay with omitted amount + explicit reference: the
     // refundable balance is now 0, but the replay must still return the
@@ -762,6 +799,7 @@ describe("booking integrity adversarial regressions", () => {
       },
     );
     expect(fullRefund.totalPaidCents).toBe(0);
+    expect(fullRefund.deduplicated).toBe(false);
     const fullReplay = await shop.dana3.t.mutation(
       api.bookings.payments.refundPayment,
       {
@@ -770,7 +808,7 @@ describe("booking integrity adversarial regressions", () => {
         reference: "ADV-REF-FULL",
       },
     );
-    expect(fullReplay).toEqual(fullRefund);
+    expect(fullReplay).toEqual({ ...fullRefund, deduplicated: true });
     expect(
       (await paymentsForBooking(ctx, fullBookingId)).filter(
         (row) => row.kind === "refund",

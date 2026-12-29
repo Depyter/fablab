@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  findConflicts,
-  isWeekdayAllowed,
-  overlaps,
-  unitToMinutes,
-} from "./index";
+import { isWeekdayAllowed, overlaps, unitToMinutes } from "./index";
 import {
   addLabDays,
   derivePricing,
@@ -422,17 +417,7 @@ describe("availability", () => {
     ).toBe(true);
   });
 
-  it("findConflicts returns only overlapping windows; weekday gate", () => {
-    const existing = [
-      { startTime: 0, endTime: 10 },
-      { startTime: 20, endTime: 30 },
-    ];
-    expect(findConflicts({ startTime: 5, endTime: 25 }, existing)).toHaveLength(
-      2,
-    );
-    expect(
-      findConflicts({ startTime: 10, endTime: 20 }, existing),
-    ).toHaveLength(0);
+  it("weekday gate", () => {
     expect(isWeekdayAllowed(6, undefined)).toBe(true);
     expect(isWeekdayAllowed(6, [])).toBe(true);
     expect(isWeekdayAllowed(6, [6])).toBe(true);

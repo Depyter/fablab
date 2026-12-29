@@ -115,13 +115,14 @@ export const deleteMaterial = authzMutation({
 });
 
 export const listMaterials = authzQuery({
-  args: {},
-  handler: async (ctx) => {
+  args: { limit: v.optional(v.number()) },
+  handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
     return listMaterialsForViewer(ctx, {
       organizationId: org._id,
       viewerIsStaff: actorIsStaffTier(ctx.actor),
+      limit: args.limit,
     });
   },
 });

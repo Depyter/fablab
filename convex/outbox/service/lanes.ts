@@ -78,8 +78,15 @@ function isOlderByCreation(
   return row._id < event._id;
 }
 
+/** Outcome of per-aggregate ordering inspection for one event. */
+export interface EventOrderDeferral {
+  defer: boolean;
+  blockedByDeadLetterState: boolean;
+  maxBlockingNextAttemptAt: number;
+}
+
 /**
- * Per-aggregate ordering gate:
+ * Inspect per-aggregate ordering blockers for one event:
  * - state lane waits for older unconsumed state rows (never blocked by effects
  *   or dead-lettered state rows, so state projection can continue past a
  *   permanently failed older state row)
@@ -92,6 +99,90 @@ function isOlderByCreation(
  *
  * This keeps effect retries/dead-letters from blocking newer state projection
  * while still enforcing ordered state and ordered effects per aggregate.
+ */
+export function inspectEventOrderDeferral(
+  event: Pick<
+    Doc<"domainEvents">,
+    | "_id"
+    | "_creationTime"
+    | "organizationId"
+    | "consumedAt"
+    | "deadLetteredAt"
+    | "lane"
+    | "sequence"
+  >,
+  aggregateRows: ReadonlyArray<
+    Pick<
+      Doc<"domainEvents">,
+      | "_id"
+      | "_creationTime"
+      | "organizationId"
+      | "consumedAt"
+      | "deadLetteredAt"
+      | "lane"
+      | "sequence"
+    > & { nextAttemptAt?: number }
+  >,
+): EventOrderDeferral {
+  const eventLane = normalizeLane(event.lane);
+  const eventSequence = normalizeSequence(event.sequence);
+  let defer = false;
+  let blockedByDeadLetterState = false;
+  let maxBlockingNextAttemptAt = 0;
+  for (const row of aggregateRows) {
+    if (row._id === event._id) continue;
+    if (row.organizationId !== event.organizationId) continue;
+    const rowLane = normalizeLane(row.lane);
+    const rowSequence = normalizeSequence(row.sequence);
+    if (eventLane === "state") {
+      if (row.consumedAt !== 0 || rowLane !== "state") continue;
+      if (
+        rowSequence < eventSequence ||
+        (rowSequence === eventSequence && isOlderByCreation(row, event))
+      ) {
+        defer = true;
+        maxBlockingNextAttemptAt = Math.max(
+          maxBlockingNextAttemptAt,
+          row.nextAttemptAt ?? 0,
+        );
+      }
+      continue;
+    }
+    // Effect lane depends on state projection at or before its version.
+    // Pending and dead-lettered state rows both block dependent effects:
+    // dead-lettered state rows never completed their business-state projection.
+    if (rowLane === "state") {
+      if (rowSequence <= eventSequence) {
+        if (row.deadLetteredAt !== undefined) {
+          defer = true;
+          blockedByDeadLetterState = true;
+        } else if (row.consumedAt === 0) {
+          defer = true;
+          maxBlockingNextAttemptAt = Math.max(
+            maxBlockingNextAttemptAt,
+            row.nextAttemptAt ?? 0,
+          );
+        }
+      }
+      continue;
+    }
+    if (row.consumedAt !== 0) continue;
+    if (
+      rowSequence < eventSequence ||
+      (rowSequence === eventSequence && isOlderByCreation(row, event))
+    ) {
+      defer = true;
+      maxBlockingNextAttemptAt = Math.max(
+        maxBlockingNextAttemptAt,
+        row.nextAttemptAt ?? 0,
+      );
+    }
+  }
+  return { defer, blockedByDeadLetterState, maxBlockingNextAttemptAt };
+}
+
+/**
+ * Boolean convenience wrapper around {@link inspectEventOrderDeferral}.
  */
 export function shouldDeferEventForOrder(
   event: Pick<
@@ -117,43 +208,5 @@ export function shouldDeferEventForOrder(
     >
   >,
 ): boolean {
-  const eventLane = normalizeLane(event.lane);
-  const eventSequence = normalizeSequence(event.sequence);
-  for (const row of aggregateRows) {
-    if (row._id === event._id) continue;
-    if (row.organizationId !== event.organizationId) continue;
-    const rowLane = normalizeLane(row.lane);
-    const rowSequence = normalizeSequence(row.sequence);
-    if (eventLane === "state") {
-      if (row.consumedAt !== 0) continue;
-      if (rowLane !== "state") continue;
-      if (
-        rowSequence < eventSequence ||
-        (rowSequence === eventSequence && isOlderByCreation(row, event))
-      ) {
-        return true;
-      }
-      continue;
-    }
-    // Effect lane depends on state projection at or before its version.
-    // Pending and dead-lettered state rows both block dependent effects:
-    // dead-lettered state rows never completed their business-state projection.
-    if (rowLane === "state") {
-      if (
-        rowSequence <= eventSequence &&
-        (row.consumedAt === 0 || row.deadLetteredAt !== undefined)
-      ) {
-        return true;
-      }
-      continue;
-    }
-    if (row.consumedAt !== 0) continue;
-    if (
-      rowSequence < eventSequence ||
-      (rowSequence === eventSequence && isOlderByCreation(row, event))
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return inspectEventOrderDeferral(event, aggregateRows).defer;
 }

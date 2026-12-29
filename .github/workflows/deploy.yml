@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   # Release gate: production deploy runs only after the reusable Verify
-  # Kernel workflow passes on this push. The called workflow declares no
+  # workflow passes on this push. The called workflow declares no
   # inputs/secrets and its token is capped by this caller's permissions
   # (`contents: read` above), which is all its checkout needs.
   verify:

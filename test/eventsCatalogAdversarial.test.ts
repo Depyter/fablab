@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import { listOccurrenceDocsByOrgWindow } from "../convex/events/service/occurrences";
+import { checkInCodeFor } from "../shared/checkin";
 import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
 import {
   flushScheduledFunctions,
@@ -900,5 +901,116 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
         }),
       ),
     ).rejects.toThrow(/Invalid occurrence page cursor/);
+  });
+
+  test("checkInByCode fails closed on colliding codes and trims valid codes", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await createOrg(ctx, "Checkin Collision Lab");
+    const harleyId = await profileIdBySubject(ctx, "1");
+    await addMember(ctx, organizationId, harleyId);
+    const dana = await createExtraUser(
+      ctx,
+      "chk-collision-dana",
+      "Dana Checkin",
+      "chk-collision-dana@example.test",
+    );
+    await addMember(ctx, organizationId, dana.id);
+
+    const start = nextMonday9am();
+    const eventTypeId = await createEventType(ctx, organizationId, {
+      name: "Checkin Collision Class",
+      slug: "checkin-collision-class",
+      capacity: 5,
+    });
+    const occurrenceId = await makeOccurrence(
+      ctx,
+      organizationId,
+      eventTypeId,
+      start,
+    );
+    const regA = await ctx.tHarley.mutation(
+      api.events.registrations.registerForOccurrence,
+      { organizationId, occurrenceId },
+    );
+    const regB = await dana.t.mutation(
+      api.events.registrations.registerForOccurrence,
+      { organizationId, occurrenceId },
+    );
+    const codeA = checkInCodeFor(regA.registrationId, harleyId);
+    const collision = "deadbeefdeadbeef";
+    await ctx.t.run(async (c) => {
+      await c.db.patch("registrations", regA.registrationId, {
+        checkInCode: collision,
+      });
+      await c.db.patch("registrations", regB.registrationId, {
+        checkInCode: collision,
+      });
+    });
+
+    await expect(
+      ctx.tMaker.mutation(api.events.registrations.checkInByCode, {
+        organizationId,
+        code: collision,
+      }),
+    ).rejects.toThrow(/Check-in code is ambiguous/);
+
+    await ctx.t.run((c) =>
+      c.db.patch("registrations", regA.registrationId, {
+        checkInCode: codeA,
+      }),
+    );
+    const checked = await ctx.tMaker.mutation(
+      api.events.registrations.checkInByCode,
+      { organizationId, code: `  ${codeA}  ` },
+    );
+    expect(checked).toEqual({
+      registrationId: regA.registrationId,
+      occurrenceId,
+    });
+    await expect(
+      ctx.tMaker.mutation(api.events.registrations.checkInByCode, {
+        organizationId,
+        code: codeA,
+      }),
+    ).rejects.toThrow(/Cannot move registration from checkedIn to checkedIn/);
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("updateEventType allows timeZone change before series creation and locks it afterward", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await createOrg(ctx, "Timezone Lock Lab");
+    const eventTypeId = await createEventType(ctx, organizationId, {
+      name: "Timezone Lock Class",
+      slug: "timezone-lock-class",
+      capacity: 5,
+    });
+
+    await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
+      organizationId,
+      eventTypeId,
+      timeZone: "UTC",
+    });
+    const start = nextMonday9am();
+    await ctx.tMaker.mutation(api.events.occurrences.createEventSeries, {
+      organizationId,
+      eventTypeId,
+      firstStartTime: start,
+      firstEndTime: start + 60 * 60_000,
+    });
+    await expect(
+      ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
+        organizationId,
+        eventTypeId,
+        timeZone: "Asia/Tokyo",
+      }),
+    ).rejects.toThrow(/timeZone cannot be changed after series/);
+
+    // No-op update keeping the existing timeZone still succeeds.
+    await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
+      organizationId,
+      eventTypeId,
+      timeZone: "UTC",
+    });
+    await flushScheduledFunctions(ctx.t);
   });
 });

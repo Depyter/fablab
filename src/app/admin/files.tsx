@@ -8,24 +8,27 @@ export const Route = createFileRoute("/admin/files")({
   loader: async ({ context }) => {
     // Initial filter is "attention": flagged + pending + skipped queues.
     await Promise.allSettled([
-      context.queryClient.ensureQueryData(
-        convexQuery(api.filesGateway.admin.listModeratableFiles, {
+      context.queryClient.query({
+        ...convexQuery(api.filesGateway.admin.listModeratableFiles, {
           moderationStatus: "flagged",
           limit: 100,
         }),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.filesGateway.admin.listModeratableFiles, {
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.filesGateway.admin.listModeratableFiles, {
           moderationStatus: "pending",
           limit: 100,
         }),
-      ),
-      context.queryClient.ensureQueryData(
-        convexQuery(api.filesGateway.admin.listModeratableFiles, {
+        staleTime: "static",
+      }),
+      context.queryClient.query({
+        ...convexQuery(api.filesGateway.admin.listModeratableFiles, {
           moderationStatus: "skipped",
           limit: 100,
         }),
-      ),
+        staleTime: "static",
+      }),
     ]);
   },
   head: () => ({

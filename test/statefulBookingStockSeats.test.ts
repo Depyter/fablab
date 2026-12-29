@@ -16,16 +16,29 @@ import { enableUnmoderatedTextForTests } from "./testEnv";
 enableUnmoderatedTextForTests();
 
 const HOUR = 3_600_000;
+const DAY = 86_400_000;
 const SEAT_HOLDING = new Set<Doc<"registrations">["status"]>([
   "registered",
   "confirmed",
   "checkedIn",
   "attended",
 ]);
-// Deterministic future weekday-morning fixture time (2035-01-01 09:00
-// Asia/Manila) so property traces never depend on the wall clock crossing a
-// Monday 09:00 boundary.
-const FIXED_FUTURE_BASE_START = Date.UTC(2035, 0, 1, 1, 0, 0);
+// Future-safe relative weekday-morning fixture time (no hard-coded calendar
+// year time-bomb) so property traces stay in the future regardless of date.
+function futureWeekdayMorning(): number {
+  const base = Date.now() + 30 * DAY;
+  const d = new Date(base);
+  const utcDay = d.getUTCDay();
+  const daysToMonday = (1 - utcDay + 7) % 7 || 7;
+  return Date.UTC(
+    d.getUTCFullYear(),
+    d.getUTCMonth(),
+    d.getUTCDate() + daysToMonday,
+    1,
+    0,
+    0,
+  );
+}
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 type Actor = ReturnType<Ctx["t"]["withIdentity"]>;
@@ -457,7 +470,7 @@ function serviceInvalidTarget(from: BookingStatus): BookingStatus {
 }
 
 type ServiceOp =
-  | { kind: "createJob"; quantityMilli: number }
+  | { kind: "createJob"; quantityMilli: number; assignMaker: boolean }
   | { kind: "assign"; bookingRef: number }
   | { kind: "transition"; bookingRef: number; choice: number }
   | {
@@ -483,6 +496,7 @@ const serviceOpArb: fc.Arbitrary<ServiceOp> = fc.oneof(
     arbitrary: fc.record({
       kind: fc.constant("createJob" as const),
       quantityMilli: fc.constantFrom(1_000, 2_000, 3_000),
+      assignMaker: fc.boolean(),
     }),
   },
   {
@@ -911,6 +925,7 @@ const seatOpsArb = fc.array(seatOpArb, { minLength: 12, maxLength: 20 });
 
 describe("stateful booking stock and seats (fast-check)", () => {
   test("service-job lifecycle, stock ledger, payments and refunds preserve invariants", async () => {
+    rejectionCounts.clear();
     const ctx = await setupUsers();
     let nextRun = 0;
     let nextBookingTitle = 0;
@@ -988,11 +1003,12 @@ describe("stateful booking stock and seats (fast-check)", () => {
           },
         );
         const eventTypeId = eventType.eventTypeId as Id<"eventTypes">;
-        const baseStart = FIXED_FUTURE_BASE_START;
+        const baseStart = futureWeekdayMorning();
         let slotIndex = 0;
 
         const createJob = async (
           quantityMilli: number,
+          assignMaker: boolean,
         ): Promise<{
           bookingId: Id<"bookings">;
           totalCents: number;
@@ -1023,21 +1039,18 @@ describe("stateful booking stock and seats (fast-check)", () => {
           expect(created.totalCents, "created booking total").toBe(
             expectedTotal,
           );
-          await owner.mutation(api.bookings.bookings.assignStaff, {
-            organizationId,
-            bookingId,
-            staffProfileId: org.owner.profileId,
-          });
+          if (assignMaker) {
+            await owner.mutation(api.bookings.bookings.assignStaff, {
+              organizationId,
+              bookingId,
+              staffProfileId: org.owner.profileId,
+            });
+          }
           coverage.createdJobs++;
           return { bookingId, totalCents: created.totalCents };
         };
 
-        const initialBooking = await createJob(2_000);
-        await owner.mutation(api.bookings.bookings.assignStaff, {
-          organizationId,
-          bookingId: initialBooking.bookingId,
-          staffProfileId: org.owner.profileId,
-        });
+        await createJob(2_000, true);
 
         const assertAll = async (where: string) => {
           const snapshot = await loadServiceSnapshot(
@@ -1061,7 +1074,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
           assertServiceInvariants(snapshot, organizationId, materialId, where);
 
           if (op.kind === "createJob") {
-            const created = await createJob(op.quantityMilli);
+            const created = await createJob(op.quantityMilli, op.assignMaker);
             expect(created.totalCents).toBeGreaterThan(0);
           } else if (op.kind === "assign") {
             const booking = findBooking(snapshot, op.bookingRef);
@@ -1168,17 +1181,12 @@ describe("stateful booking stock and seats (fast-check)", () => {
               }
               if (to === "completed") coverage.completions++;
               if (
-                (from === "approved" && to === "completed") ||
-                (from === "pending" && to === "rejected") ||
-                (from === "pending" && to === "cancelled") ||
-                (from === "approved" && to === "cancelled")
+                (from === "completed" && to === "approved") ||
+                (from === "rejected" && to === "pending") ||
+                (from === "cancelled" && to === "pending") ||
+                (from === "approved" && to === "pending")
               ) {
-                if (
-                  expectedFinal === "approved" ||
-                  expectedFinal === "completed"
-                ) {
-                  coverage.rewinds++;
-                }
+                coverage.rewinds++;
               }
               if (expectedFinal === "paid" && to !== "paid") {
                 coverage.autoPaid++;
@@ -1413,7 +1421,12 @@ describe("stateful booking stock and seats (fast-check)", () => {
               } else {
                 const result = await owner.mutation(
                   api.bookings.payments.refundPayment,
-                  { organizationId, paymentId: payment._id, amountCents },
+                  {
+                    organizationId,
+                    paymentId: payment._id,
+                    amountCents,
+                    reference: `stateful-refund-${runId}-${index}-${nextPaymentReference++}`,
+                  },
                 );
                 expect(result.totalPaidCents, `${where}: refund ledger`).toBe(
                   totals.recordedNet - amountCents,
@@ -1579,6 +1592,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
                 organizationId,
                 paymentId: refundPayment._id,
                 amountCents: refundable,
+                reference: `stateful-cycle-refund-${runId}-${index}-${nextPaymentReference++}`,
               },
             );
             expect(refund.totalPaidCents, `${where}: cycle refund ledger`).toBe(
@@ -1644,6 +1658,8 @@ describe("stateful booking stock and seats (fast-check)", () => {
     expect(coverage.autoPaid).toBeGreaterThan(0);
     expect(coverage.refundReverts).toBeGreaterThan(0);
     expect(coverage.completions + coverage.autoPaid).toBeGreaterThan(0);
+    expect(coverage.rewinds).toBeGreaterThan(0);
+    expect(expectedRejectionCount(/makerAssigned/)).toBeGreaterThan(0);
     expect(expectedRejectionCount(/Insufficient stock/)).toBeGreaterThan(0);
     expect(
       expectedRejectionCount(/Payment exceeds the remaining booking balance/),
@@ -1654,10 +1670,11 @@ describe("stateful booking stock and seats (fast-check)", () => {
   }, 60_000);
 
   test("event occurrence seats, waitlist promotion, transfer and direct mutation guards preserve invariants", async () => {
+    rejectionCounts.clear();
     const ctx = await setupUsers();
     let nextRun = 0;
     let nextTitle = 0;
-    const baseStart = FIXED_FUTURE_BASE_START;
+    const baseStart = futureWeekdayMorning();
     const coverage = {
       registrations: 0,
       waitlistedRegistrations: 0,

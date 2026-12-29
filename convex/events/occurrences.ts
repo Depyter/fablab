@@ -112,7 +112,10 @@ export const listUpcomingOccurrences = authzQuery({
 });
 
 export const listOccurrencesBySeries = authzQuery({
-  args: { seriesId: v.id("eventSeries") },
+  args: {
+    seriesId: v.id("eventSeries"),
+    limit: v.optional(v.number()),
+  },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
@@ -120,6 +123,7 @@ export const listOccurrencesBySeries = authzQuery({
       organizationId: org._id,
       viewerIsStaff: actorIsStaffTier(ctx.actor),
       seriesId: args.seriesId,
+      limit: args.limit,
     });
   },
 });

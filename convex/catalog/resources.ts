@@ -107,13 +107,14 @@ export const deleteResource = authzMutation({
 });
 
 export const listResources = authzQuery({
-  args: {},
-  handler: async (ctx) => {
+  args: { limit: v.optional(v.number()) },
+  handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
     return listResourcesService(ctx, {
       organizationId: org._id,
       viewerIsStaff: actorIsStaffTier(ctx.actor),
+      limit: args.limit,
     });
   },
 });

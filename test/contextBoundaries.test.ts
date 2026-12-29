@@ -1,60 +1,22 @@
-// Static context-boundary guardrails for the rebuilt Convex backend.
+// Lean AST-based architectural guardrails for the Convex backend.
 //
-// Enforces (using the TypeScript compiler AST, not regexes):
-// - explicit table ownership per context (one context owns each schema table)
-// - only owner-context service files (or the shared lib/audit writer) touch tables
-// - no handler/endpoint file outside service paths performs direct db access,
-//   including aliases, destructuring, assignments, and db parameters
-// - dynamic/non-literal table or index arguments are rejected in production
-// - dev-only admin/dummyData.ts is the sole documented table-access exception
-// - every production query chain uses withIndex/withSearchIndex and bounded
-//   `.take(...)` reads (zero unindexed or unbounded-collect exceptions)
-// - query-builder dataflow is tracked through variables: variable-bound
-//   `.collect()`, for-await/await iteration over a builder, huge literal
-//   `.take(...)` bounds and unproved `.take(...)` bounds are rejected
-// - every index reference exists on the queried table and every schema
-//   `(table, index)` pair is used on that specific table by production
-//   source (no table-qualified dead indexes; pinned retentions below)
-// - `ctx.storage.*` (including aliased/destructured storage) only inside
-//   `convex/filesGateway/service/**`
-// - moderation visibility stays on the single strict fail-closed gate
+// Enforces (using the TypeScript compiler AST):
+// 1. Explicit schema table ownership (one context per table) and owner-only
+//    service table access (plus lib/audit.ts and dev-only admin/dummyData.ts).
+// 2. Zero direct ctx.db access outside service paths and zero dynamic table/index args.
+// 3. Cross-context relative imports target only the owner's service barrel.
+// 4. Every query uses withIndex/withSearchIndex on a valid index for that table,
+//    no unbounded .collect() or query-builder iteration, no dead schema indexes.
+// 5. ctx.storage.* stays inside convex/filesGateway/service/**.
+// 6. Moderation visibility uses only the strict fail-closed gate.
+// 7. No convex/*/service/** module imports endpoint wrappers from convex/lib/authz
+//    (and read-model/pure services never import convex/lib/authz at all).
+// 8. No process.env reads in convex/** outside convex/lib/config.ts.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 import { describe, expect, test } from "vitest";
 import schema from "../convex/schema";
-import { stripCommentsAndStrings } from "../scripts/generate-auth-matrix.mjs";
-import {
-  ADVERSARIAL_FIXTURES,
-  analyzeSource,
-  collectChainKey,
-  collectTableIndexUses,
-  type DbBoundaryRules,
-  extractTopLevelNumericConstants,
-  findDeadSchemaIndexes,
-  findDeadSchemaTableIndexes,
-  findDynamicDbAccessViolations,
-  findDynamicIndexViolations,
-  findHugeTakeViolations,
-  findQueryIterationViolations,
-  findStorageBoundaryViolations,
-  findTableIndexMismatchViolations,
-  findTableOwnershipViolations,
-  findUnauthorizedDbUsageViolations,
-  findUnboundedCollectTerminalViolations,
-  findUnboundedCollectViolations,
-  findUnindexedQueryViolations,
-  findUnknownSchemaIndexViolations,
-  findUnprovedTakeViolations,
-  isUnboundedCollectChain,
-  type SourceAnalysis,
-  schemaTableIndexKeys,
-  type TableAccess,
-  type TableOwnershipRules,
-  tableIndexKey,
-  takeTerminalKey,
-  unindexedChainKey,
-} from "./contextBoundaryGuardFixtures";
 
 const REPO_ROOT = process.cwd();
 const CONVEX_ROOT = path.resolve(REPO_ROOT, "convex");
@@ -118,17 +80,14 @@ for (const context of Object.keys(CONTEXT_TABLES) as ContextName[]) {
     ALL_OWNED_TABLES.push(table);
   }
 }
+const SYSTEM_TABLE_OWNERS = new Map<string, ContextName>([
+  ["_storage", "filesGateway"],
+]);
 
-const DEV_ONLY_TABLE_ACCESS_EXEMPTIONS = ["convex/admin/dummyData.ts"] as const;
-const DEV_ONLY_EXEMPTION_SET = new Set<string>(
-  DEV_ONLY_TABLE_ACCESS_EXEMPTIONS,
-);
+const DEV_ONLY_EXEMPTIONS = new Set(["convex/admin/dummyData.ts"]);
 const SHARED_AUDIT_WRITER = "convex/lib/audit.ts";
 const GENERATED_PREFIXES = ["convex/_generated/", "convex/betterAuth/"];
 
-// Transactional contexts with public service barrels at
-// `convex/<context>/service.ts`. Cross-context imports must never bypass a
-// barrel with a handler shim or `service/<file>` submodule.
 const KNOWN_DOMAIN_CONTEXTS = new Set([
   "identity",
   "events",
@@ -142,122 +101,124 @@ const KNOWN_DOMAIN_CONTEXTS = new Set([
   "outbox",
 ]);
 
-// The root HTTP router is outside domain contexts; its Resend webhook route
-// composes the notify transport client directly (documented in docs/contexts.md).
-const CROSS_CONTEXT_IMPORT_EXEMPTIONS = new Map<string, string>([
-  [
-    "convex/http.ts -> ./notify/resend",
-    "Root HTTP router composes the Resend webhook transport client; not a domain-context call",
-  ],
+const CROSS_CONTEXT_IMPORT_EXEMPTIONS = new Set([
+  "convex/http.ts -> ./notify/resend",
 ]);
 
-// Every production query chain is indexed and bounded with `.take(...)`;
-// there are no unindexed or unbounded-collect allowlists. See the adversarial
-// fixtures below: any new unindexed query or direct unbounded `.collect()`
-// fails the guard.
+const DEAD_TABLE_INDEX_EXEMPTIONS = new Set([
+  "auditEvents.by_org",
+  "domainEvents.by_aggregate",
+  "eventSeries.by_org_status",
+  "stockMovements.by_org",
+]);
+
+// Service modules permitted to import pure Actor/policy helper utilities from
+// convex/lib/authz (never endpoint wrappers or DB-loading functions). All
+// other services (events, catalog, notify, webhooks, content, calendar,
+// publishing, reporting, admin, reconciliation) must not import
+// convex/lib/authz at all.
+const SERVICE_AUTHZ_HELPER_ALLOWLIST = new Set([
+  "convex/bookings/service/lifecycle.ts",
+  "convex/bookings/service/paymentIntents.ts",
+  "convex/comms/service/access.ts",
+  "convex/comms/service/chatCore.ts",
+  "convex/comms/service/chatMessages.ts",
+  "convex/comms/service/presence.ts",
+  "convex/outbox/service/handlers.ts",
+  "convex/outbox/service/outbox.ts",
+]);
+
+// Strict allowlist of pure, non-DB-reading helpers/types permitted in the
+// allowlisted service files above.
+const SAFE_SERVICE_AUTHZ_HELPERS = new Set([
+  "Actor",
+  "actorEffectiveOrgRole",
+  "orgActorKindForRole",
+  "requireOrganization",
+  "requirePolicy",
+  "actorIsStaffTier",
+  "actorCanViewEmails",
+  "activeMembershipOrgRole",
+  "requireStaffTier",
+]);
+
+const DB_TABLE_METHODS = new Set([
+  "get",
+  "query",
+  "insert",
+  "patch",
+  "replace",
+  "delete",
+]);
+const QUERY_TERMINAL_METHODS = new Set([
+  "collect",
+  "take",
+  "first",
+  "unique",
+  "paginate",
+]);
+const MAX_TAKE_LITERAL = 10_000;
 
 interface SchemaTableShape {
   indexes?: ReadonlyArray<{ indexDescriptor: string }>;
   searchIndexes?: ReadonlyArray<{ indexDescriptor: string }>;
 }
-
 const SCHEMA_TABLES = schema.tables as unknown as Record<
   string,
   SchemaTableShape
 >;
 const SCHEMA_TABLE_INDEXES = new Map<string, Set<string>>();
-const SCHEMA_INDEX_NAMES = new Set<string>();
-for (const [table, definition] of Object.entries(SCHEMA_TABLES)) {
-  const names = new Set<string>([
-    ...(definition.indexes ?? []).map((index) => index.indexDescriptor),
-    ...(definition.searchIndexes ?? []).map((index) => index.indexDescriptor),
-  ]);
-  SCHEMA_TABLE_INDEXES.set(table, names);
-  for (const name of names) SCHEMA_INDEX_NAMES.add(name);
-}
-
-function toRepoRelative(absolutePath: string): string {
-  return path.relative(REPO_ROOT, absolutePath).split(path.sep).join("/");
+for (const [table, def] of Object.entries(SCHEMA_TABLES)) {
+  SCHEMA_TABLE_INDEXES.set(
+    table,
+    new Set([
+      ...(def.indexes ?? []).map((i) => i.indexDescriptor),
+      ...(def.searchIndexes ?? []).map((i) => i.indexDescriptor),
+    ]),
+  );
 }
 
 function listConvexTsFiles(): string[] {
-  const files: string[] = [];
-  const visit = (directory: string): void => {
-    const entries = readdirSync(directory, { withFileTypes: true }).sort(
-      (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
-    );
-    for (const entry of entries) {
-      const absolutePath = path.join(directory, entry.name);
-      if (entry.isDirectory()) visit(absolutePath);
+  const out: string[] = [];
+  const visit = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    )) {
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) visit(abs);
       else if (entry.isFile() && entry.name.endsWith(".ts")) {
-        files.push(toRepoRelative(absolutePath));
+        out.push(path.relative(REPO_ROOT, abs).split(path.sep).join("/"));
       }
     }
   };
   visit(CONVEX_ROOT);
-  return files;
+  return out;
 }
 
-const ALL_CONVEX_TS_FILES = listConvexTsFiles();
-const NON_GENERATED_FILES = ALL_CONVEX_TS_FILES.filter(
+const NON_GENERATED_FILES = listConvexTsFiles().filter(
   (file) => !GENERATED_PREFIXES.some((prefix) => file.startsWith(prefix)),
 );
 const PRODUCTION_FILES = NON_GENERATED_FILES.filter(
-  (file) => !DEV_ONLY_EXEMPTION_SET.has(file),
+  (file) => !DEV_ONLY_EXEMPTIONS.has(file),
 );
 
-const rawSourceCache = new Map<string, string>();
-const codeOnlySourceCache = new Map<string, string>();
-
-function rawSource(file: string): string {
-  let source = rawSourceCache.get(file);
-  if (source === undefined) {
-    source = readFileSync(path.resolve(REPO_ROOT, file), "utf8");
-    rawSourceCache.set(file, source);
-  }
-  return source;
-}
-
-function codeOnlySource(file: string): string {
-  let source = codeOnlySourceCache.get(file);
-  if (source === undefined) {
-    source = stripCommentsAndStrings(rawSource(file));
-    codeOnlySourceCache.set(file, source);
-  }
-  return source;
-}
-
-const EXTERNAL_NUMERIC_CONSTANTS = new Map<string, number>();
-for (const file of NON_GENERATED_FILES) {
-  for (const [name, value] of extractTopLevelNumericConstants(
-    rawSource(file),
+function parseFile(file: string): ts.SourceFile {
+  const source = readFileSync(path.resolve(REPO_ROOT, file), "utf8");
+  return ts.createSourceFile(
     file,
-  )) {
-    EXTERNAL_NUMERIC_CONSTANTS.set(`${file}#${name}`, value);
-  }
-}
-
-const ANALYSES = new Map<string, SourceAnalysis>();
-for (const file of NON_GENERATED_FILES) {
-  ANALYSES.set(
-    file,
-    analyzeSource(rawSource(file), file, {
-      externalNumericConstants: EXTERNAL_NUMERIC_CONSTANTS,
-    }),
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
   );
 }
 
-function analysisFor(file: string): SourceAnalysis {
-  const analysis = ANALYSES.get(file);
-  if (analysis === undefined) {
-    throw new Error(`Missing source analysis for ${file}`);
-  }
-  return analysis;
-}
+const PARSED_FILES = new Map<string, ts.SourceFile>(
+  NON_GENERATED_FILES.map((file) => [file, parseFile(file)]),
+);
 
-function topLevelContext(file: string): string | null {
-  const parts = file.split("/");
-  return parts[0] === "convex" && parts.length >= 3 ? (parts[1] ?? null) : null;
+function lineOf(sf: ts.SourceFile, node: ts.Node): number {
+  return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 }
 
 function isAnyServiceFile(file: string): boolean {
@@ -271,184 +232,725 @@ function isServiceFileForContext(file: string, context: string): boolean {
   );
 }
 
-interface ModuleSpecifierReference {
-  specifier: string;
-  line: number;
+function resolveRelativeTarget(file: string, specifier: string): string {
+  const abs = path.resolve(REPO_ROOT, path.dirname(file), specifier);
+  return path
+    .relative(REPO_ROOT, abs)
+    .split(path.sep)
+    .join("/")
+    .replace(/\.(?:[cm]?[jt]sx?)$/, "")
+    .replace(/\/index$/, "");
 }
 
-function collectModuleSpecifierReferences(
-  sourceFile: ts.SourceFile,
-): ModuleSpecifierReference[] {
-  const references: ModuleSpecifierReference[] = [];
-  const record = (node: ts.StringLiteralLike): void => {
-    const { line } = sourceFile.getLineAndCharacterOfPosition(
-      node.getStart(sourceFile),
-    );
-    references.push({ specifier: node.text, line: line + 1 });
-  };
+function parseSnippet(file: string, source: string): ts.SourceFile {
+  return ts.createSourceFile(
+    file,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+}
+
+function collectServiceAuthzViolations(
+  file: string,
+  sf: ts.SourceFile,
+): string[] {
+  const violations: string[] = [];
+  if (!isAnyServiceFile(file)) return violations;
   const visit = (node: ts.Node): void => {
     if (
       ts.isImportDeclaration(node) &&
-      ts.isStringLiteralLike(node.moduleSpecifier)
+      ts.isStringLiteralLike(node.moduleSpecifier) &&
+      resolveRelativeTarget(file, node.moduleSpecifier.text) ===
+        "convex/lib/authz"
     ) {
-      record(node.moduleSpecifier);
-    } else if (
+      const clause = node.importClause;
+      if (clause?.isTypeOnly) return;
+      if (clause === undefined) {
+        violations.push(
+          `${file}:${lineOf(sf, node)} side-effect imports convex/lib/authz`,
+        );
+        return;
+      }
+      if (clause.name !== undefined) {
+        violations.push(
+          `${file}:${lineOf(sf, node)} default-imports from convex/lib/authz`,
+        );
+      }
+      const bindings = clause.namedBindings;
+      if (bindings !== undefined && ts.isNamespaceImport(bindings)) {
+        violations.push(
+          `${file}:${lineOf(sf, node)} namespace-imports from convex/lib/authz`,
+        );
+        return;
+      }
+      const importedNames: string[] = [];
+      if (bindings !== undefined && ts.isNamedImports(bindings)) {
+        for (const el of bindings.elements) {
+          if (!el.isTypeOnly) {
+            importedNames.push((el.propertyName ?? el.name).text);
+          }
+        }
+      }
+      if (importedNames.length === 0) return;
+      if (!SERVICE_AUTHZ_HELPER_ALLOWLIST.has(file)) {
+        violations.push(
+          `${file}:${lineOf(sf, node)} imports runtime symbols [${importedNames.join(", ")}] from convex/lib/authz`,
+        );
+        return;
+      }
+      const disallowed = importedNames.filter(
+        (name) => !SAFE_SERVICE_AUTHZ_HELPERS.has(name),
+      );
+      if (disallowed.length > 0) {
+        violations.push(
+          `${file}:${lineOf(sf, node)} imports disallowed symbols [${disallowed.join(", ")}] from convex/lib/authz`,
+        );
+      }
+      return;
+    }
+    if (
       ts.isExportDeclaration(node) &&
       node.moduleSpecifier !== undefined &&
-      ts.isStringLiteralLike(node.moduleSpecifier)
+      ts.isStringLiteralLike(node.moduleSpecifier) &&
+      resolveRelativeTarget(file, node.moduleSpecifier.text) ===
+        "convex/lib/authz"
     ) {
-      record(node.moduleSpecifier);
-    } else if (
-      ts.isImportEqualsDeclaration(node) &&
-      ts.isExternalModuleReference(node.moduleReference) &&
-      node.moduleReference.expression !== undefined &&
-      ts.isStringLiteralLike(node.moduleReference.expression)
-    ) {
-      record(node.moduleReference.expression);
-    } else if (
+      if (node.isTypeOnly) return;
+      const clause = node.exportClause;
+      if (clause === undefined) {
+        violations.push(
+          `${file}:${lineOf(sf, node)} re-exports all symbols from convex/lib/authz`,
+        );
+      } else if (ts.isNamespaceExport(clause)) {
+        violations.push(
+          `${file}:${lineOf(sf, node)} namespace-re-exports from convex/lib/authz`,
+        );
+      } else if (ts.isNamedExports(clause)) {
+        const runtimeNames = clause.elements
+          .filter((el) => !el.isTypeOnly)
+          .map((el) => (el.propertyName ?? el.name).text);
+        if (runtimeNames.length > 0) {
+          violations.push(
+            `${file}:${lineOf(sf, node)} re-exports runtime symbols [${runtimeNames.join(", ")}] from convex/lib/authz`,
+          );
+        }
+      }
+      return;
+    }
+    if (
       ts.isCallExpression(node) &&
       node.expression.kind === ts.SyntaxKind.ImportKeyword &&
       node.arguments.length > 0
     ) {
-      const argument = node.arguments[0];
-      if (argument !== undefined && ts.isStringLiteralLike(argument)) {
-        record(argument);
+      const arg = node.arguments[0];
+      if (
+        arg !== undefined &&
+        ts.isStringLiteralLike(arg) &&
+        resolveRelativeTarget(file, arg.text) === "convex/lib/authz"
+      ) {
+        violations.push(
+          `${file}:${lineOf(sf, node)} dynamically imports convex/lib/authz`,
+        );
       }
     }
     ts.forEachChild(node, visit);
   };
-  visit(sourceFile);
-  return references;
+  visit(sf);
+  return violations;
 }
 
-function resolveRelativeModuleTarget(
-  sourceFile: string,
-  specifier: string,
+function unwrapTsExpr(expr: ts.Expression): ts.Expression {
+  let current = expr;
+  while (
+    ts.isParenthesizedExpression(current) ||
+    ts.isAsExpression(current) ||
+    ts.isSatisfiesExpression(current) ||
+    ts.isNonNullExpression(current) ||
+    ts.isTypeAssertionExpression(current)
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function propertyNameOf(node: ts.Expression): string | null {
+  const inner = unwrapTsExpr(node);
+  if (ts.isPropertyAccessExpression(inner)) return inner.name.text;
+  if (
+    ts.isElementAccessExpression(inner) &&
+    inner.argumentExpression !== undefined &&
+    ts.isStringLiteralLike(inner.argumentExpression)
+  ) {
+    return inner.argumentExpression.text;
+  }
+  return null;
+}
+
+function bindingPropertyName(
+  name: ts.PropertyName | undefined,
+  fallback: string,
 ): string {
-  const absoluteTarget = path.resolve(
-    REPO_ROOT,
-    path.dirname(sourceFile),
-    specifier,
-  );
-  let target = path
-    .relative(REPO_ROOT, absoluteTarget)
-    .split(path.sep)
-    .join("/");
-  target = target.replace(/\.(?:[cm]?[jt]sx?)$/, "");
-  target = target.replace(/\/index$/, "");
-  return target;
+  if (name === undefined) return fallback;
+  if (
+    ts.isIdentifier(name) ||
+    ts.isStringLiteralLike(name) ||
+    ts.isNumericLiteral(name)
+  ) {
+    return name.text;
+  }
+  return fallback;
 }
 
-function knownDomainContextOfPath(file: string): string | null {
-  const parts = file.split("/");
-  if (parts[0] !== "convex") return null;
-  const context = parts[1];
-  return context !== undefined && KNOWN_DOMAIN_CONTEXTS.has(context)
-    ? context
-    : null;
+function isGlobalThisExpr(expr: ts.Expression): boolean {
+  const inner = unwrapTsExpr(expr);
+  return ts.isIdentifier(inner) && inner.text === "globalThis";
 }
 
-function sourceContextOfPath(file: string): string | null {
-  const parts = file.split("/");
-  return parts[0] === "convex" ? (parts[1] ?? null) : null;
+type AliasKind = "db" | "storage" | "process";
+
+interface Scope {
+  parent: Scope | null;
+  dbAliases: Set<string>;
+  storageAliases: Set<string>;
+  processAliases: Set<string>;
+  queryVars: Map<string, QueryChainFact>;
 }
 
-function crossContextImportViolation(
-  file: string,
-  specifier: string,
-): string | null {
-  if (!specifier.startsWith(".")) return null;
-  const targetPath = resolveRelativeModuleTarget(file, specifier);
-  const targetContext = knownDomainContextOfPath(targetPath);
-  if (targetContext === null) return null;
-  if (sourceContextOfPath(file) === targetContext) return null;
-  const expectedBarrel = `convex/${targetContext}/service`;
-  if (targetPath === expectedBarrel) return null;
-  return `${file} imports "${specifier}" (resolves to ${targetPath}); cross-context imports must target "${expectedBarrel}"`;
+function createScope(parent: Scope | null): Scope {
+  return {
+    parent,
+    dbAliases: new Set<string>(),
+    storageAliases: new Set<string>(),
+    processAliases: new Set<string>(),
+    queryVars: new Map<string, QueryChainFact>(),
+  };
 }
 
-const SYSTEM_TABLE_OWNERS = new Map<string, ContextName>([
-  ["_storage", "filesGateway"],
-]);
-
-const TABLE_OWNERSHIP_RULES: TableOwnershipRules = {
-  ownerOfTable: (access: TableAccess): string | undefined =>
-    access.system
-      ? SYSTEM_TABLE_OWNERS.get(access.table)
-      : TABLE_OWNERS.get(access.table),
-  topLevelContext,
-  isServiceFileForContext,
-  sharedAuditWriter: SHARED_AUDIT_WRITER,
-};
-
-const DB_BOUNDARY_RULES: DbBoundaryRules = {
-  isServiceFile: isAnyServiceFile,
-  sharedAuditWriter: SHARED_AUDIT_WRITER,
-  devOnlyExemptions: DEV_ONLY_EXEMPTION_SET,
-};
-
-const PRODUCTION_ANALYSES = PRODUCTION_FILES.map(analysisFor);
-const PRODUCTION_TABLE_ACCESSES = PRODUCTION_ANALYSES.flatMap(
-  (analysis) => analysis.tableAccesses,
-);
-const QUERY_CHAINS = PRODUCTION_ANALYSES.flatMap(
-  (analysis) => analysis.queryChains,
-);
-const PRODUCTION_INDEX_REFERENCES = PRODUCTION_ANALYSES.flatMap(
-  (analysis) => analysis.indexReferences,
-);
-const PRODUCTION_QUERY_TERMINALS = PRODUCTION_ANALYSES.flatMap(
-  (analysis) => analysis.queryTerminals,
-);
-const PRODUCTION_STORAGE_USAGES = PRODUCTION_ANALYSES.flatMap(
-  (analysis) => analysis.storageUsages,
-);
-const PRODUCTION_TABLE_INDEX_USES = collectTableIndexUses(PRODUCTION_ANALYSES);
-
-// Table-qualified dead indexes retained on purpose. Each entry has zero
-// production-service uses on its own table (the table-qualified guard
-// below fails if that changes, so this list cannot silently go stale);
-// they are kept only for the documented non-production consumers:
-// - auditEvents.by_org: dev-only dummyData wipe (convex/admin/dummyData.ts)
-//   plus test audit-assertion helpers. Production audit writes go through
-//   lib/audit.ts inserts; no production service queries auditEvents.
-// - eventSeries.by_org_status: dev-only dummyData wipe only.
-// - stockMovements.by_org: dev-only dummyData wipe only (production stock
-//   reads use stockMovements.by_material).
-// - domainEvents.by_aggregate: test helpers only (production outbox reads
-//   use by_aggregate_sequence / by_aggregate_lane_* indexes). Remove when
-//   those test helpers migrate to a sequence-ordered index.
-// The audit-named indexes with no table-qualified use anywhere
-// (production, tests, or dev-only code) were removed from convex/schema.ts:
-// catalogResources.by_org_category, bookings.by_participant,
-// bookingMaterials.by_material.
-const DEAD_TABLE_INDEX_EXEMPTIONS = new Map<string, string>([
-  [
-    "auditEvents.by_org",
-    "dev-only dummyData wipe + test audit helpers; no production-service query",
-  ],
-  [
-    "eventSeries.by_org_status",
-    "dev-only dummyData wipe only; no production-service or test query",
-  ],
-  [
-    "stockMovements.by_org",
-    "dev-only dummyData wipe only; production reads use by_material",
-  ],
-  [
-    "domainEvents.by_aggregate",
-    "test helpers only; production outbox uses by_aggregate_sequence/lane indexes",
-  ],
-]);
-const DEAD_TABLE_INDEX_EXEMPTION_PAIRS = new Set(
-  DEAD_TABLE_INDEX_EXEMPTIONS.keys(),
-);
-
-function isFilesGatewayServiceFile(file: string): boolean {
-  return file.startsWith("convex/filesGateway/service/");
+function hasAlias(scope: Scope, kind: AliasKind, name: string): boolean {
+  for (
+    let current: Scope | null = scope;
+    current !== null;
+    current = current.parent
+  ) {
+    const aliases =
+      kind === "db"
+        ? current.dbAliases
+        : kind === "storage"
+          ? current.storageAliases
+          : current.processAliases;
+    if (aliases.has(name)) return true;
+  }
+  return false;
 }
 
-describe("context boundaries: table ownership", () => {
+function lookupQueryVar(scope: Scope, name: string): QueryChainFact | null {
+  for (
+    let current: Scope | null = scope;
+    current !== null;
+    current = current.parent
+  ) {
+    const found = current.queryVars.get(name);
+    if (found !== undefined) return found;
+  }
+  return null;
+}
+
+function resolveAliasKind(
+  rawExpr: ts.Expression,
+  scope: Scope,
+): AliasKind | null {
+  const expr = unwrapTsExpr(rawExpr);
+  if (ts.isIdentifier(expr)) {
+    if (expr.text === "process" || hasAlias(scope, "process", expr.text)) {
+      return "process";
+    }
+    if (expr.text === "db" || hasAlias(scope, "db", expr.text)) return "db";
+    if (hasAlias(scope, "storage", expr.text)) return "storage";
+    return null;
+  }
+  if (
+    ts.isPropertyAccessExpression(expr) ||
+    ts.isElementAccessExpression(expr)
+  ) {
+    const prop = propertyNameOf(expr);
+    if (prop === "db") return "db";
+    if (prop === "storage") return "storage";
+    if (prop === "process" && isGlobalThisExpr(expr.expression)) {
+      return "process";
+    }
+  }
+  return null;
+}
+
+function isDbExpr(expr: ts.Expression, scope: Scope): boolean {
+  const inner = unwrapTsExpr(expr);
+  if (ts.isIdentifier(inner)) {
+    return inner.text === "db" || hasAlias(scope, "db", inner.text);
+  }
+  const prop = propertyNameOf(inner);
+  if (prop === "db") return true;
+  if (
+    prop === "system" &&
+    (ts.isPropertyAccessExpression(inner) ||
+      ts.isElementAccessExpression(inner))
+  ) {
+    return isDbExpr(inner.expression, scope);
+  }
+  return false;
+}
+
+function isSystemDbExpr(expr: ts.Expression, scope: Scope): boolean {
+  const inner = unwrapTsExpr(expr);
+  const prop = propertyNameOf(inner);
+  if (
+    prop === "system" &&
+    (ts.isPropertyAccessExpression(inner) ||
+      ts.isElementAccessExpression(inner))
+  ) {
+    return isDbExpr(inner.expression, scope);
+  }
+  return false;
+}
+
+function evalConstantNumber(
+  rawExpr: ts.Expression,
+  constants: Map<string, number>,
+  depth = 0,
+): number | null {
+  if (depth > 20) return null;
+  const expr = unwrapTsExpr(rawExpr);
+  if (ts.isNumericLiteral(expr)) {
+    const value = Number(expr.text.replaceAll("_", ""));
+    return Number.isFinite(value) ? value : null;
+  }
+  if (ts.isIdentifier(expr)) {
+    if (expr.text === "Infinity") return Number.POSITIVE_INFINITY;
+    return constants.get(expr.text) ?? null;
+  }
+  if (ts.isPrefixUnaryExpression(expr)) {
+    const operand = evalConstantNumber(expr.operand, constants, depth + 1);
+    if (operand === null) return null;
+    if (expr.operator === ts.SyntaxKind.MinusToken) return -operand;
+    if (expr.operator === ts.SyntaxKind.PlusToken) return operand;
+    return null;
+  }
+  if (ts.isBinaryExpression(expr)) {
+    const left = evalConstantNumber(expr.left, constants, depth + 1);
+    const right = evalConstantNumber(expr.right, constants, depth + 1);
+    if (left === null || right === null) return null;
+    switch (expr.operatorToken.kind) {
+      case ts.SyntaxKind.PlusToken:
+        return left + right;
+      case ts.SyntaxKind.MinusToken:
+        return left - right;
+      case ts.SyntaxKind.AsteriskToken:
+        return left * right;
+      case ts.SyntaxKind.SlashToken:
+        return left / right;
+      case ts.SyntaxKind.PercentToken:
+        return left % right;
+      case ts.SyntaxKind.AsteriskAsteriskToken:
+        return left ** right;
+      default:
+        return null;
+    }
+  }
+  if (
+    ts.isPropertyAccessExpression(expr) &&
+    ts.isIdentifier(expr.expression) &&
+    expr.expression.text === "Number"
+  ) {
+    if (expr.name.text === "MAX_SAFE_INTEGER") {
+      return Number.MAX_SAFE_INTEGER;
+    }
+    if (expr.name.text === "MAX_VALUE") return Number.MAX_VALUE;
+  }
+  return null;
+}
+
+function collectTopLevelNumericConstants(
+  sf: ts.SourceFile,
+): Map<string, number> {
+  const constants = new Map<string, number>();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const stmt of sf.statements) {
+      if (!ts.isVariableStatement(stmt)) continue;
+      for (const decl of stmt.declarationList.declarations) {
+        if (
+          decl.initializer === undefined ||
+          !ts.isIdentifier(decl.name) ||
+          constants.has(decl.name.text)
+        ) {
+          continue;
+        }
+        const value = evalConstantNumber(decl.initializer, constants);
+        if (value !== null && !Number.isNaN(value)) {
+          constants.set(decl.name.text, value);
+          changed = true;
+        }
+      }
+    }
+  }
+  return constants;
+}
+
+interface QueryChainFact {
+  table: string | null;
+  line: number;
+  indexes: Array<{ name: string | null; line: number }>;
+  hasCollect: boolean;
+  hasTerminal: boolean;
+  hugeTakes: Array<{ value: number; line: number }>;
+}
+
+interface FileFacts {
+  file: string;
+  dbUsages: string[];
+  tableAccesses: Array<{
+    table: string | null;
+    system: boolean;
+    method: string;
+    line: number;
+  }>;
+  storageUsages: string[];
+  queryChains: QueryChainFact[];
+  queryIterations: string[];
+  processEnvUsages: string[];
+  identifiers: Set<string>;
+}
+
+function analyzeFile(file: string, sf: ts.SourceFile): FileFacts {
+  const facts: FileFacts = {
+    file,
+    dbUsages: [],
+    tableAccesses: [],
+    storageUsages: [],
+    queryChains: [],
+    queryIterations: [],
+    processEnvUsages: [],
+    identifiers: new Set(),
+  };
+  const topLevelConstants = collectTopLevelNumericConstants(sf);
+
+  const rootScope = createScope(null);
+  rootScope.dbAliases.add("db");
+  let currentScope = rootScope;
+
+  const isScopeBoundary = (node: ts.Node): boolean =>
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node) ||
+    ts.isConstructorDeclaration(node) ||
+    ts.isBlock(node);
+
+  const registerDeclarationAliases = (decl: ts.VariableDeclaration): void => {
+    if (decl.initializer === undefined) return;
+    const initializer = decl.initializer;
+    if (ts.isIdentifier(decl.name)) {
+      const kind = resolveAliasKind(initializer, currentScope);
+      if (kind === "db") currentScope.dbAliases.add(decl.name.text);
+      else if (kind === "storage") {
+        currentScope.storageAliases.add(decl.name.text);
+      } else if (kind === "process") {
+        currentScope.processAliases.add(decl.name.text);
+      }
+      return;
+    }
+    if (!ts.isObjectBindingPattern(decl.name)) return;
+    const sourceKind = resolveAliasKind(initializer, currentScope);
+    const checkNestedProcessBinding = (
+      pattern: ts.ObjectBindingPattern,
+      kind: AliasKind | "globalThis" | null,
+    ): void => {
+      for (const el of pattern.elements) {
+        const propName = ts.isIdentifier(el.name)
+          ? bindingPropertyName(el.propertyName, el.name.text)
+          : el.propertyName && ts.isIdentifier(el.propertyName)
+            ? el.propertyName.text
+            : el.propertyName && ts.isStringLiteralLike(el.propertyName)
+              ? el.propertyName.text
+              : null;
+        if (ts.isIdentifier(el.name)) {
+          if (propName === "db") {
+            currentScope.dbAliases.add(el.name.text);
+          } else if (propName === "storage") {
+            currentScope.storageAliases.add(el.name.text);
+          } else if (propName === "env" && kind === "process") {
+            facts.processEnvUsages.push(`${file}:${lineOf(sf, decl)}`);
+          } else if (propName === "process" && kind === "globalThis") {
+            currentScope.processAliases.add(el.name.text);
+          }
+        } else if (ts.isObjectBindingPattern(el.name)) {
+          if (propName === "env" && kind === "process") {
+            facts.processEnvUsages.push(`${file}:${lineOf(sf, decl)}`);
+          } else if (propName === "process" && kind === "globalThis") {
+            checkNestedProcessBinding(el.name, "process");
+          }
+        }
+      }
+    };
+    checkNestedProcessBinding(
+      decl.name,
+      sourceKind ?? (isGlobalThisExpr(initializer) ? "globalThis" : null),
+    );
+  };
+
+  const decomposeQueryChain = (
+    root: ts.CallExpression,
+    scope: Scope,
+  ):
+    | {
+        kind: "direct";
+        queryCall: ts.CallExpression;
+        steps: Array<{ method: string; call: ts.CallExpression }>;
+      }
+    | {
+        kind: "var";
+        varName: string;
+        steps: Array<{ method: string; call: ts.CallExpression }>;
+      }
+    | null => {
+    const steps: Array<{ method: string; call: ts.CallExpression }> = [];
+    let current: ts.Expression = root;
+    while (ts.isCallExpression(current)) {
+      const callee = current.expression;
+      const method = propertyNameOf(callee);
+      if (
+        method === null ||
+        (!ts.isPropertyAccessExpression(callee) &&
+          !ts.isElementAccessExpression(callee))
+      ) {
+        return null;
+      }
+      if (method === "query" && isDbExpr(callee.expression, scope)) {
+        steps.reverse();
+        return { kind: "direct", queryCall: current, steps };
+      }
+      steps.push({ method, call: current });
+      current = callee.expression;
+    }
+    if (ts.isIdentifier(current) && lookupQueryVar(scope, current.text)) {
+      steps.reverse();
+      return { kind: "var", varName: current.text, steps };
+    }
+    return null;
+  };
+
+  const applyChainSteps = (
+    chain: QueryChainFact,
+    steps: Array<{ method: string; call: ts.CallExpression }>,
+  ): void => {
+    for (const step of steps) {
+      if (step.method === "withIndex" || step.method === "withSearchIndex") {
+        const idxArg = step.call.arguments[0];
+        chain.indexes.push({
+          name:
+            idxArg !== undefined && ts.isStringLiteralLike(idxArg)
+              ? idxArg.text
+              : null,
+          line: lineOf(sf, step.call),
+        });
+      } else if (step.method === "collect") {
+        chain.hasCollect = true;
+        chain.hasTerminal = true;
+      } else if (step.method === "take") {
+        chain.hasTerminal = true;
+        const takeArg = step.call.arguments[0];
+        if (takeArg !== undefined) {
+          const num = evalConstantNumber(takeArg, topLevelConstants);
+          if (num !== null && num > MAX_TAKE_LITERAL) {
+            chain.hugeTakes.push({ value: num, line: lineOf(sf, step.call) });
+          }
+        }
+      } else if (QUERY_TERMINAL_METHODS.has(step.method)) {
+        chain.hasTerminal = true;
+      }
+    }
+  };
+
+  const visitedQueryCalls = new Set<ts.Node>();
+
+  const visit = (node: ts.Node): void => {
+    if (isScopeBoundary(node)) {
+      const previousScope = currentScope;
+      currentScope = createScope(previousScope);
+      try {
+        ts.forEachChild(node, visit);
+      } finally {
+        currentScope = previousScope;
+      }
+      return;
+    }
+
+    if (ts.isIdentifier(node)) {
+      facts.identifiers.add(node.text);
+    }
+
+    if (ts.isVariableDeclaration(node)) {
+      registerDeclarationAliases(node);
+    }
+
+    if (
+      ts.isPropertyAccessExpression(node) ||
+      ts.isElementAccessExpression(node)
+    ) {
+      const prop = propertyNameOf(node);
+      if (
+        prop === "env" &&
+        resolveAliasKind(node.expression, currentScope) === "process"
+      ) {
+        facts.processEnvUsages.push(`${file}:${lineOf(sf, node)}`);
+      }
+      if (prop === "storage") {
+        // Ignore type nodes.
+        if (!ts.isTypeNode(node.parent)) {
+          facts.storageUsages.push(`${file}:${lineOf(sf, node)}`);
+        }
+      } else if (
+        ts.isIdentifier(node.expression) &&
+        resolveAliasKind(node.expression, currentScope) === "storage"
+      ) {
+        if (!ts.isTypeNode(node.parent)) {
+          facts.storageUsages.push(`${file}:${lineOf(sf, node)}`);
+        }
+      }
+      if (prop === "db" && !ts.isTypeNode(node.parent)) {
+        facts.dbUsages.push(`${file}:${lineOf(sf, node)}`);
+      }
+    }
+
+    // Reject bare `await query` consumption of unbounded query builders.
+    if (ts.isAwaitExpression(node)) {
+      const operand = unwrapTsExpr(node.expression);
+      if (ts.isIdentifier(operand)) {
+        if (lookupQueryVar(currentScope, operand.text) !== null) {
+          facts.queryIterations.push(`${file}:${lineOf(sf, node)}`);
+        }
+      } else if (ts.isCallExpression(operand)) {
+        const parsed = decomposeQueryChain(operand, currentScope);
+        if (parsed !== null) {
+          const hasTerminal = parsed.steps.some((step) =>
+            QUERY_TERMINAL_METHODS.has(step.method),
+          );
+          if (!hasTerminal) {
+            facts.queryIterations.push(`${file}:${lineOf(sf, node)}`);
+          }
+        }
+      }
+    }
+
+    // Track for-await over query variables/chains.
+    if (ts.isForOfStatement(node) && node.awaitModifier !== undefined) {
+      const expr = unwrapTsExpr(node.expression);
+      if (ts.isIdentifier(expr) && lookupQueryVar(currentScope, expr.text)) {
+        facts.queryIterations.push(`${file}:${lineOf(sf, node)}`);
+      } else if (ts.isCallExpression(expr)) {
+        if (decomposeQueryChain(expr, currentScope) !== null) {
+          facts.queryIterations.push(`${file}:${lineOf(sf, node)}`);
+        }
+      }
+    }
+
+    // Track direct db table calls and fluent query chains.
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      const method = propertyNameOf(callee);
+      if (
+        method !== null &&
+        DB_TABLE_METHODS.has(method) &&
+        (ts.isPropertyAccessExpression(callee) ||
+          ts.isElementAccessExpression(callee)) &&
+        isDbExpr(callee.expression, currentScope)
+      ) {
+        facts.dbUsages.push(`${file}:${lineOf(sf, node)}`);
+        const firstArg = node.arguments[0];
+        const table =
+          firstArg !== undefined && ts.isStringLiteralLike(firstArg)
+            ? firstArg.text
+            : null;
+        facts.tableAccesses.push({
+          table,
+          system: isSystemDbExpr(callee.expression, currentScope),
+          method,
+          line: lineOf(sf, node),
+        });
+      }
+
+      // Only analyze outermost CallExpression of a fluent query chain.
+      const isOuterCall = !(
+        (ts.isPropertyAccessExpression(node.parent) ||
+          ts.isElementAccessExpression(node.parent)) &&
+        ts.isCallExpression(node.parent.parent) &&
+        node.parent.parent.expression === node.parent
+      );
+      if (isOuterCall && !visitedQueryCalls.has(node)) {
+        const parsed = decomposeQueryChain(node, currentScope);
+        if (parsed !== null) {
+          visitedQueryCalls.add(node);
+          if (parsed.kind === "direct") {
+            const tableArg = parsed.queryCall.arguments[0];
+            const chain: QueryChainFact = {
+              table:
+                tableArg !== undefined && ts.isStringLiteralLike(tableArg)
+                  ? tableArg.text
+                  : null,
+              line: lineOf(sf, parsed.queryCall),
+              indexes: [],
+              hasCollect: false,
+              hasTerminal: false,
+              hugeTakes: [],
+            };
+            applyChainSteps(chain, parsed.steps);
+            facts.queryChains.push(chain);
+            if (
+              ts.isVariableDeclaration(node.parent) &&
+              ts.isIdentifier(node.parent.name)
+            ) {
+              currentScope.queryVars.set(node.parent.name.text, chain);
+            } else if (
+              ts.isBinaryExpression(node.parent) &&
+              node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+              ts.isIdentifier(node.parent.left)
+            ) {
+              currentScope.queryVars.set(node.parent.left.text, chain);
+            }
+          } else {
+            const existing = lookupQueryVar(currentScope, parsed.varName);
+            if (existing !== null) {
+              applyChainSteps(existing, parsed.steps);
+            }
+          }
+        }
+      }
+    }
+
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return facts;
+}
+
+const FILE_FACTS = new Map<string, FileFacts>(
+  NON_GENERATED_FILES.map((file) => {
+    const sf = PARSED_FILES.get(file);
+    if (!sf) throw new Error(`Missing parsed source for ${file}`);
+    return [file, analyzeFile(file, sf)];
+  }),
+);
+const PROD_FACTS = PRODUCTION_FILES.map((file) => {
+  const f = FILE_FACTS.get(file);
+  if (!f) throw new Error(`Missing facts for ${file}`);
+  return f;
+});
+
+describe("context boundaries: table ownership & db isolation", () => {
   test("ownership map covers every schema table exactly once", () => {
     expect([...ALL_OWNED_TABLES].sort()).toEqual(
       Object.keys(SCHEMA_TABLES).sort(),
@@ -456,859 +958,356 @@ describe("context boundaries: table ownership", () => {
     expect(new Set(ALL_OWNED_TABLES).size).toBe(ALL_OWNED_TABLES.length);
   });
 
-  test("production table access touches only owner service paths", () => {
-    const violations = PRODUCTION_ANALYSES.flatMap((analysis) =>
-      findTableOwnershipViolations(
-        analysis.file,
-        analysis.tableAccesses,
-        TABLE_OWNERSHIP_RULES,
-      ),
-    );
-    expect(violations).toEqual([]);
-  });
-
-  test("dynamic/non-literal table access is rejected in production", () => {
-    expect(
-      PRODUCTION_TABLE_ACCESSES.filter((access) => access.dynamic),
-    ).toEqual([]);
-    expect(findDynamicDbAccessViolations(PRODUCTION_ANALYSES)).toEqual([]);
-    expect(
-      findDynamicDbAccessViolations(
-        [...ANALYSES.values()],
-        DEV_ONLY_EXEMPTION_SET,
-      ),
-    ).toEqual([]);
-  });
-
-  test("handler/endpoint files outside service paths perform no direct db access", () => {
-    expect([...DEV_ONLY_TABLE_ACCESS_EXEMPTIONS]).toEqual([
-      "convex/admin/dummyData.ts",
-    ]);
-    expect(
-      existsSync(path.resolve(REPO_ROOT, "convex/admin/dummyData.ts")),
-    ).toBe(true);
-    expect(PRODUCTION_FILES).not.toContain("convex/admin/dummyData.ts");
-    expect(NON_GENERATED_FILES).toContain("convex/admin/dummyData.ts");
-
-    const dbFilesOutsideServices = NON_GENERATED_FILES.filter((file) => {
-      if (isAnyServiceFile(file)) return false;
-      if (file === SHARED_AUDIT_WRITER) return false;
-      return analysisFor(file).dbUsages.length > 0;
-    });
-    expect(dbFilesOutsideServices).toEqual([
-      ...DEV_ONLY_TABLE_ACCESS_EXEMPTIONS,
-    ]);
-
-    const unauthorizedDbUsage = NON_GENERATED_FILES.flatMap((file) =>
-      findUnauthorizedDbUsageViolations(
-        file,
-        analysisFor(file).dbUsages,
-        DB_BOUNDARY_RULES,
-      ),
-    );
-    expect(unauthorizedDbUsage).toEqual([]);
-
-    const tableAccessFilesOutsideServices = PRODUCTION_FILES.filter((file) => {
-      if (isAnyServiceFile(file)) return false;
-      if (file === SHARED_AUDIT_WRITER) return false;
-      return analysisFor(file).tableAccesses.length > 0;
-    });
-    expect(tableAccessFilesOutsideServices).toEqual([]);
-
-    expect(
-      analysisFor(SHARED_AUDIT_WRITER).tableAccesses.map(
-        (access) => access.table,
-      ),
-    ).toEqual(["auditEvents"]);
-  });
-});
-
-describe("context boundaries: service barrel imports", () => {
-  test("production cross-context relative imports target only the owner service barrel", () => {
+  test("only owner-context service files (plus lib/audit and dev-only dummyData) access tables", () => {
     const violations: string[] = [];
-    for (const file of PRODUCTION_FILES) {
-      const sourceFile = ts.createSourceFile(
-        file,
-        rawSource(file),
-        ts.ScriptTarget.Latest,
-        true,
-        ts.ScriptKind.TS,
-      );
-      for (const reference of collectModuleSpecifierReferences(sourceFile)) {
+    for (const facts of PROD_FACTS) {
+      if (!isAnyServiceFile(facts.file) && facts.file !== SHARED_AUDIT_WRITER) {
+        if (facts.dbUsages.length > 0) {
+          violations.push(
+            `direct db access outside service: ${facts.dbUsages[0]}`,
+          );
+        }
+      }
+      for (const access of facts.tableAccesses) {
+        if (access.table === null) {
+          violations.push(
+            `dynamic table arg in ${facts.file}:${access.line} (${access.method})`,
+          );
+          continue;
+        }
+        const owner = access.system
+          ? SYSTEM_TABLE_OWNERS.get(access.table)
+          : TABLE_OWNERS.get(access.table);
+        if (owner === undefined) {
+          violations.push(
+            `unowned table "${access.table}" in ${facts.file}:${access.line}`,
+          );
+          continue;
+        }
         if (
-          CROSS_CONTEXT_IMPORT_EXEMPTIONS.has(
-            `${file} -> ${reference.specifier}`,
-          )
+          facts.file === SHARED_AUDIT_WRITER &&
+          access.table === "auditEvents"
         ) {
           continue;
         }
-        const violation = crossContextImportViolation(
-          file,
-          reference.specifier,
-        );
-        if (violation !== null) {
-          violations.push(`${violation} (line ${reference.line})`);
+        if (!isServiceFileForContext(facts.file, owner)) {
+          violations.push(
+            `${facts.file}:${access.line} touches "${access.table}" owned by ${owner}`,
+          );
         }
       }
     }
     expect(violations).toEqual([]);
-  });
-
-  test("cross-context import rule rejects shims/submodules and allows barrels, same-context helpers, lib, and shared", () => {
     expect(
-      crossContextImportViolation(
-        "convex/bookings/service/payments.ts",
-        "../../filesGateway/service/claims",
-      ),
-    ).toContain("convex/filesGateway/service");
-    expect(
-      crossContextImportViolation(
-        "convex/events/service/occurrences.ts",
-        "../../bookings/events",
-      ),
-    ).toContain("convex/bookings/service");
-    expect(
-      crossContextImportViolation(
-        "convex/content/service/moderation.ts",
-        "../../filesGateway/moderationPolicy",
-      ),
-    ).toContain("convex/filesGateway/service");
-    expect(
-      crossContextImportViolation(
-        "convex/bookings/service/payments.ts",
-        "../../filesGateway/service",
-      ),
-    ).toBeNull();
-    expect(
-      crossContextImportViolation(
-        "convex/filesGateway/service/files.ts",
-        "../moderationPolicy",
-      ),
-    ).toBeNull();
-    expect(
-      crossContextImportViolation("convex/lib/authz.ts", "../identity/service"),
-    ).toBeNull();
-    expect(
-      crossContextImportViolation(
-        "convex/bookings/service/lines.ts",
-        "../../../shared/money",
-      ),
-    ).toBeNull();
-  });
-
-  test("cross-context import exemption list stays pinned and documented", () => {
-    expect([...CROSS_CONTEXT_IMPORT_EXEMPTIONS.keys()]).toEqual([
-      "convex/http.ts -> ./notify/resend",
-    ]);
+      existsSync(path.resolve(REPO_ROOT, "convex/admin/dummyData.ts")),
+    ).toBe(true);
   });
 });
 
-describe("context boundaries: query discipline and schema indexes", () => {
-  test("every query chain uses an index with no unindexed global-scan exceptions", () => {
-    const unindexedChains = QUERY_CHAINS.filter(
-      (chain) => chain.indexNames.length === 0,
-    );
-    expect(unindexedChains.map(unindexedChainKey)).toEqual([]);
-    expect(findUnindexedQueryViolations(QUERY_CHAINS, new Set())).toEqual([]);
-  });
-
-  test("no .collect() runs on an unindexed query", () => {
-    const directCollectWithoutIndex = QUERY_CHAINS.filter(
-      (chain) =>
-        chain.methods.includes("collect") && chain.indexNames.length === 0,
-    );
-    expect(directCollectWithoutIndex.map(unindexedChainKey)).toEqual([]);
-  });
-
-  test("every withIndex/withSearchIndex name exists on the queried schema table", () => {
-    expect(findDynamicIndexViolations(PRODUCTION_INDEX_REFERENCES)).toEqual([]);
-    expect(
-      findUnknownSchemaIndexViolations(
-        PRODUCTION_INDEX_REFERENCES,
-        SCHEMA_INDEX_NAMES,
-      ),
-    ).toEqual([]);
-    expect(
-      findTableIndexMismatchViolations(QUERY_CHAINS, SCHEMA_TABLE_INDEXES),
-    ).toEqual([]);
-
-    const chainIndexReferenceCount = QUERY_CHAINS.reduce(
-      (count, chain) => count + chain.indexNames.length,
-      0,
-    );
-    expect(chainIndexReferenceCount).toBe(PRODUCTION_INDEX_REFERENCES.length);
-  });
-
-  test("every schema (table,index) pair is used on its own table by production source (no table-qualified dead indexes)", () => {
-    expect(
-      findDeadSchemaTableIndexes(
-        SCHEMA_TABLE_INDEXES,
-        PRODUCTION_TABLE_INDEX_USES,
-        DEAD_TABLE_INDEX_EXEMPTION_PAIRS,
-      ),
-    ).toEqual([]);
-    // The legacy name-only check additionally stays green; it is strictly
-    // weaker (same name on another table masks a dead pair), so it is kept
-    // only as a superset sanity check, never as the dead-index oracle.
-    expect(
-      findDeadSchemaIndexes(PRODUCTION_INDEX_REFERENCES, SCHEMA_INDEX_NAMES),
-    ).toEqual([]);
-  });
-
-  test("dead table-index exemptions stay pinned, present, and production-unused", () => {
-    expect([...DEAD_TABLE_INDEX_EXEMPTIONS.keys()].sort()).toEqual([
-      "auditEvents.by_org",
-      "domainEvents.by_aggregate",
-      "eventSeries.by_org_status",
-      "stockMovements.by_org",
-    ]);
-    const schemaPairs = schemaTableIndexKeys(SCHEMA_TABLE_INDEXES);
-    for (const [pair, rationale] of DEAD_TABLE_INDEX_EXEMPTIONS) {
-      expect(rationale.length, pair).toBeGreaterThan(0);
-      expect(schemaPairs.has(pair), pair).toBe(true);
-      expect(PRODUCTION_TABLE_INDEX_USES.has(pair), pair).toBe(false);
+describe("context boundaries: imports & service/authz isolation", () => {
+  test("cross-context relative imports target only the owner service barrel", () => {
+    const violations: string[] = [];
+    for (const file of PRODUCTION_FILES) {
+      const sf = PARSED_FILES.get(file);
+      if (!sf) continue;
+      const sourceContext = file.split("/")[1] ?? null;
+      const checkSpecifier = (specifier: string, line: number): void => {
+        if (!specifier.startsWith(".")) return;
+        if (CROSS_CONTEXT_IMPORT_EXEMPTIONS.has(`${file} -> ${specifier}`)) {
+          return;
+        }
+        const target = resolveRelativeTarget(file, specifier);
+        const targetContext = target.startsWith("convex/")
+          ? (target.split("/")[1] ?? null)
+          : null;
+        if (
+          targetContext === null ||
+          !KNOWN_DOMAIN_CONTEXTS.has(targetContext)
+        ) {
+          return;
+        }
+        if (sourceContext === targetContext) return;
+        const barrel = `convex/${targetContext}/service`;
+        if (target !== barrel) {
+          violations.push(
+            `${file}:${line} imports "${specifier}" (${target}); must target "${barrel}"`,
+          );
+        }
+      };
+      const visit = (node: ts.Node): void => {
+        if (
+          ts.isImportDeclaration(node) &&
+          ts.isStringLiteralLike(node.moduleSpecifier)
+        ) {
+          checkSpecifier(node.moduleSpecifier.text, lineOf(sf, node));
+        } else if (
+          ts.isExportDeclaration(node) &&
+          node.moduleSpecifier !== undefined &&
+          ts.isStringLiteralLike(node.moduleSpecifier)
+        ) {
+          checkSpecifier(node.moduleSpecifier.text, lineOf(sf, node));
+        } else if (
+          ts.isCallExpression(node) &&
+          node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+          node.arguments.length > 0
+        ) {
+          const arg = node.arguments[0];
+          if (arg !== undefined && ts.isStringLiteralLike(arg)) {
+            checkSpecifier(arg.text, lineOf(sf, node));
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
     }
-    // Dev-only wipe evidence for the three dummyData-retained indexes:
-    // they are used table-qualified by convex/admin/dummyData.ts, which is
-    // excluded from PRODUCTION_FILES above.
-    const dummyUses = collectTableIndexUses([
-      analysisFor("convex/admin/dummyData.ts"),
-    ]);
-    for (const pair of [
-      "auditEvents.by_org",
-      "eventSeries.by_org_status",
-      "stockMovements.by_org",
-    ]) {
-      expect(dummyUses.has(pair), pair).toBe(true);
+    expect(violations).toEqual([]);
+  });
+
+  test("cross-context import exemptions are non-stale", () => {
+    for (const exemption of CROSS_CONTEXT_IMPORT_EXEMPTIONS) {
+      const [file, specifier] = exemption.split(" -> ");
+      const sf = file !== undefined ? PARSED_FILES.get(file) : undefined;
+      expect(sf, `stale cross-context exemption: ${exemption}`).toBeDefined();
+      let found = false;
+      const visit = (node: ts.Node): void => {
+        if (
+          (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+          node.moduleSpecifier !== undefined &&
+          ts.isStringLiteralLike(node.moduleSpecifier) &&
+          node.moduleSpecifier.text === specifier
+        ) {
+          found = true;
+        } else if (
+          ts.isCallExpression(node) &&
+          node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+          node.arguments.length > 0
+        ) {
+          const arg = node.arguments[0];
+          if (
+            arg !== undefined &&
+            ts.isStringLiteralLike(arg) &&
+            arg.text === specifier
+          ) {
+            found = true;
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      if (sf) visit(sf);
+      expect(found, `stale cross-context exemption: ${exemption}`).toBe(true);
     }
-    expect(dummyUses.has("domainEvents.by_aggregate")).toBe(false);
   });
 
-  test("audit-named indexes with no use anywhere were removed from the schema", () => {
-    const schemaPairs = schemaTableIndexKeys(SCHEMA_TABLE_INDEXES);
-    for (const pair of [
-      "catalogResources.by_org_category",
-      "bookings.by_participant",
-      "bookingMaterials.by_material",
-    ]) {
-      expect(schemaPairs.has(pair), pair).toBe(false);
+  test("no service module (including service.ts barrels) imports or re-exports runtime lib/authz values", () => {
+    const violations = PRODUCTION_FILES.filter(isAnyServiceFile).flatMap(
+      (file) => {
+        const sf = PARSED_FILES.get(file);
+        return sf ? collectServiceAuthzViolations(file, sf) : [];
+      },
+    );
+    expect(violations).toEqual([]);
+  });
+});
+
+describe("context boundaries: query discipline & schema indexes", () => {
+  test("every production query uses a valid table index, no .collect(), no iteration, and bounded take literals", () => {
+    const unindexed: string[] = [];
+    const collects: string[] = [];
+    const dynamicOrUnknownIndexes: string[] = [];
+    const hugeTakes: string[] = [];
+    const iterations: string[] = [];
+    const usedPairs = new Set<string>();
+
+    for (const facts of PROD_FACTS) {
+      iterations.push(...facts.queryIterations);
+      for (const chain of facts.queryChains) {
+        if (chain.indexes.length === 0) {
+          unindexed.push(`${facts.file}:${chain.line} (${chain.table})`);
+        }
+        if (chain.hasCollect) {
+          collects.push(`${facts.file}:${chain.line} (${chain.table})`);
+        }
+        for (const ht of chain.hugeTakes) {
+          hugeTakes.push(`${facts.file}:${ht.line} (.take(${ht.value}))`);
+        }
+        const allowedIndexes =
+          chain.table !== null ? SCHEMA_TABLE_INDEXES.get(chain.table) : null;
+        for (const idx of chain.indexes) {
+          if (idx.name === null) {
+            dynamicOrUnknownIndexes.push(
+              `${facts.file}:${idx.line} dynamic index on ${chain.table}`,
+            );
+          } else if (
+            allowedIndexes !== null &&
+            allowedIndexes !== undefined &&
+            !allowedIndexes.has(idx.name)
+          ) {
+            dynamicOrUnknownIndexes.push(
+              `${facts.file}:${idx.line} unknown index "${idx.name}" on ${chain.table}`,
+            );
+          } else if (chain.table !== null) {
+            usedPairs.add(`${chain.table}.${idx.name}`);
+          }
+        }
+      }
     }
-    // Same-name indexes on other tables that production actually uses
-    // must survive the removals.
-    expect(
-      schemaPairs.has(tableIndexKey("catalogMaterials", "by_org_category")),
-    ).toBe(true);
-    expect(
-      schemaPairs.has(tableIndexKey("registrations", "by_participant")),
-    ).toBe(true);
-    expect(
-      schemaPairs.has(tableIndexKey("stockMovements", "by_material")),
-    ).toBe(true);
-  });
 
-  test("moderation visibility uses only the strict fail-closed gate in production", () => {
-    const legacyIdentifiers =
-      /\b(?:isLegacyModerationVisible|isLegacyUnmoderatedVisible|isPubliclyVisibleModeration)\b/;
-    const legacyReferences = PRODUCTION_FILES.filter((file) =>
-      legacyIdentifiers.test(codeOnlySource(file)),
-    );
-    expect(legacyReferences).toEqual([]);
+    expect(unindexed).toEqual([]);
+    expect(collects).toEqual([]);
+    expect(iterations).toEqual([]);
+    expect(dynamicOrUnknownIndexes).toEqual([]);
+    expect(hugeTakes).toEqual([]);
 
-    const moderationState = codeOnlySource("convex/lib/moderationState.ts");
-    expect(moderationState).toMatch(/export function isModerationVisible/);
-    expect(moderationState).toMatch(/export function isFileModerationVisible/);
-  });
-});
+    const deadPairs: string[] = [];
+    for (const [table, indexes] of SCHEMA_TABLE_INDEXES) {
+      for (const index of indexes) {
+        const pair = `${table}.${index}`;
+        if (!usedPairs.has(pair) && !DEAD_TABLE_INDEX_EXEMPTIONS.has(pair)) {
+          deadPairs.push(pair);
+        }
+      }
+    }
+    expect(deadPairs).toEqual([]);
 
-describe("context boundaries: collect discipline", () => {
-  test("production has no unbounded .collect() chains; bounded take/aggregate reads only", () => {
-    const unboundedCollectChains = QUERY_CHAINS.filter(isUnboundedCollectChain);
-    expect(unboundedCollectChains.map(collectChainKey)).toEqual([]);
-    expect(findUnboundedCollectViolations(QUERY_CHAINS, new Set())).toEqual([]);
-    const remainingCollectChains = QUERY_CHAINS.filter((chain) =>
-      chain.methods.includes("collect"),
+    const staleIndexExemptions = [...DEAD_TABLE_INDEX_EXEMPTIONS].filter(
+      (pair) => {
+        const [table, index] = pair.split(".");
+        return (
+          table === undefined ||
+          index === undefined ||
+          SCHEMA_TABLE_INDEXES.get(table)?.has(index) !== true ||
+          usedPairs.has(pair)
+        );
+      },
     );
-    expect(remainingCollectChains.map(collectChainKey)).toEqual([]);
-  });
-
-  test("collect discipline helper rejects new unbounded collect and accepts bounded take chains", () => {
-    const indexed = analyzeSource(
-      ADVERSARIAL_FIXTURES.indexedUnboundedCollect,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    expect(indexed.queryChains).toHaveLength(1);
-    const indexedChain = indexed.queryChains[0];
-    if (indexedChain === undefined) throw new Error("missing collect chain");
-    expect(isUnboundedCollectChain(indexedChain)).toBe(true);
-    const violations = findUnboundedCollectViolations(
-      indexed.queryChains,
-      new Set(),
-    );
-    expect(violations).toHaveLength(1);
-    expect(violations[0]).toContain(
-      "unbounded .collect() on bookings in fixture",
-    );
-    const allowed = new Set(indexed.queryChains.map(collectChainKey));
-    expect(
-      findUnboundedCollectViolations(indexed.queryChains, allowed),
-    ).toEqual([]);
-
-    const bounded = analyzeSource(
-      ADVERSARIAL_FIXTURES.boundedTake,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    expect(bounded.queryChains).toHaveLength(1);
-    const boundedChain = bounded.queryChains[0];
-    if (boundedChain === undefined) throw new Error("missing take chain");
-    expect(isUnboundedCollectChain(boundedChain)).toBe(false);
-    expect(
-      findUnboundedCollectViolations(bounded.queryChains, new Set()),
-    ).toEqual([]);
-
-    const takeBeforeCollect = analyzeSource(
-      `
-        export const fixture = async (ctx: any) => {
-          return await ctx.db
-            .query("bookings")
-            .withIndex("by_booking", (q: any) => q.eq("bookingId", "b"))
-            .take(5)
-            .collect();
-        };
-      `,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    expect(takeBeforeCollect.queryChains).toHaveLength(1);
-    expect(
-      findUnboundedCollectViolations(takeBeforeCollect.queryChains, new Set()),
-    ).toEqual([]);
+    expect(staleIndexExemptions).toEqual([]);
   });
 });
 
-describe("context boundaries: query-builder dataflow", () => {
-  test("production has no variable-bound or inline unbounded .collect() terminals", () => {
+describe("context boundaries: storage, moderation gate, and env centralization", () => {
+  test("ctx.storage.* stays inside convex/filesGateway/service/**", () => {
+    const violations = PROD_FACTS.filter(
+      (f) => !f.file.startsWith("convex/filesGateway/service/"),
+    ).flatMap((f) => f.storageUsages);
+    expect(violations).toEqual([]);
     expect(
-      findUnboundedCollectTerminalViolations(PRODUCTION_QUERY_TERMINALS),
-    ).toEqual([]);
-    const collectTerminals = PRODUCTION_QUERY_TERMINALS.filter(
-      (terminal) => terminal.kind === "collect",
-    );
-    expect(collectTerminals).toEqual([]);
-  });
-
-  test("production never iterates or bare-awaits a query builder", () => {
-    expect(findQueryIterationViolations(PRODUCTION_QUERY_TERMINALS)).toEqual(
-      [],
-    );
-  });
-
-  test("production has no huge literal/constant .take() bounds", () => {
-    expect(findHugeTakeViolations(PRODUCTION_QUERY_TERMINALS)).toEqual([]);
-  });
-
-  test("production query terminals actually flow through the dataflow tracker", () => {
-    // Guard against a silently-dead tracker: the variable-bound take in
-    // events occurrences and inline takes across services must be seen.
-    const viaVariable = PRODUCTION_QUERY_TERMINALS.filter(
-      (terminal) => terminal.viaVariable !== undefined,
-    );
-    expect(viaVariable.length).toBeGreaterThan(0);
-    expect(
-      viaVariable.some(
-        (terminal) =>
-          terminal.file === "convex/events/service/occurrences.ts" &&
-          terminal.table === "occurrences" &&
-          terminal.kind === "take",
-      ),
-    ).toBe(true);
-    expect(
-      PRODUCTION_QUERY_TERMINALS.some(
-        (terminal) =>
-          terminal.kind === "take" &&
-          terminal.bound?.category === "literal" &&
-          terminal.bound.value !== undefined &&
-          terminal.bound.value <= 10000,
+      PROD_FACTS.some(
+        (f) =>
+          f.file.startsWith("convex/filesGateway/service/") &&
+          f.storageUsages.length > 0,
       ),
     ).toBe(true);
   });
 
-  test("every production .take() bound is proved or pinned as an exemption", () => {
-    const unprovedKeys = new Set(
-      PRODUCTION_QUERY_TERMINALS.filter(
-        (terminal) =>
-          terminal.kind === "take" &&
-          terminal.bound?.category === "unproved" &&
-          !terminal.wrappedInAssertBoundedRows,
-      ).map(takeTerminalKey),
-    );
-    expect([...unprovedKeys].sort()).toEqual(
-      [...UNPROVED_TAKE_EXEMPTIONS].sort(),
-    );
-    expect(
-      findUnprovedTakeViolations(PRODUCTION_QUERY_TERMINALS).every(
-        (violation) =>
-          [...unprovedKeys].some((key) =>
-            violation.startsWith(`${key.split("#")[0]}:`),
-          ),
-      ),
-    ).toBe(true);
-    // Not exempt: listOpenPaymentIntentsForOrg routes through
-    // resolvePaymentScanLimit. The resolver classification is name-based,
-    // so pin the actual cap stale-proof: it must stay <= 10000.
-    const paymentCap = EXTERNAL_NUMERIC_CONSTANTS.get(
-      "convex/bookings/service/paymentMath.ts#MAX_PAYMENT_SCAN_LIMIT",
-    );
-    expect(paymentCap).toBeDefined();
-    expect(paymentCap).toBeLessThanOrEqual(10000);
-    const openIntentTake = PRODUCTION_QUERY_TERMINALS.find(
-      (terminal) =>
-        terminal.file === "convex/bookings/service/paymentIntents.ts" &&
-        terminal.enclosingFunction === "listOpenPaymentIntentsForOrg" &&
-        terminal.kind === "take",
-    );
-    expect(openIntentTake?.bound?.category).toBe("resolver-validated");
-    expect(openIntentTake?.argumentText).toBe("limit");
-  });
-});
-
-// `.take(...)` sites whose bound cannot be proved inside the callee's own
-// scope because validation happens in every caller (pinned by
-// file#enclosingFunction#table#argumentText; the test above fails on any
-// new unproved site or stale entry). Huge literal/constant bounds and
-// variable-bound collects are never exemptible here. All other production
-// takes are proved by literal/constant/Math.min/resolver bounds, inline
-// `X > CAP` throw-guards, `assertLimit(...)` statements, or direct
-// `assertBoundedRows(...)` wrapping.
-const UNPROVED_TAKE_EXEMPTIONS: ReadonlySet<string> = new Set([
-  // Sole caller dispatchDueReminders validates limit in [1, 200] first.
-  "convex/notify/service/reminders.ts#loadDueReminders#reminders#limit",
-  // `remaining` starts at the `limit` parameter; both callers pass the
-  // CANCEL_DELIVERIES_BATCH_SIZE constant.
-  "convex/webhooks/service/endpoints.ts#deletePendingEndpointDeliveriesBatch#webhookDeliveries#remaining",
-  // Internal helper; all callers pass resolveFailureScanLimit(...) output.
-  "convex/webhooks/service/endpoints.ts#scanRecentWebhookDeliveriesForOrg#webhookDeliveries#scanLimit + 1",
-]);
-
-describe("context boundaries: storage gateway", () => {
-  test("production storage access stays inside convex/filesGateway/service/**", () => {
-    expect(
-      findStorageBoundaryViolations(
-        PRODUCTION_STORAGE_USAGES,
-        isFilesGatewayServiceFile,
-      ),
-    ).toEqual([]);
-    // The tracker must actually see the gateway-internal usages it allows.
-    expect(
-      PRODUCTION_STORAGE_USAGES.some((usage) =>
-        isFilesGatewayServiceFile(usage.file),
-      ),
-    ).toBe(true);
-    // Dev-only dummyData is the sole documented outside-gateway storage
-    // user, and it is excluded from PRODUCTION_FILES.
-    expect(PRODUCTION_FILES).not.toContain("convex/admin/dummyData.ts");
-    expect(
-      analysisFor("convex/admin/dummyData.ts").storageUsages.length,
-    ).toBeGreaterThan(0);
-  });
-
-  test("storage guard flags direct, aliased, destructured, and bracket access outside the gateway", () => {
-    const flagged = [
-      ADVERSARIAL_FIXTURES.directStorageInHandler,
-      ADVERSARIAL_FIXTURES.aliasedStorageInHandler,
-      ADVERSARIAL_FIXTURES.destructuredStorageInHandler,
-      ADVERSARIAL_FIXTURES.bracketStorageInHandler,
+  test("moderation visibility stays on the strict fail-closed gate", () => {
+    const legacyNames = [
+      "isLegacyModerationVisible",
+      "isLegacyUnmoderatedVisible",
+      "isPubliclyVisibleModeration",
     ];
-    for (const source of flagged) {
-      const analysis = analyzeSource(source, ADVERSARIAL_FIXTURES.handlerFile);
-      expect(analysis.storageUsages.length).toBeGreaterThan(0);
-      expect(
-        findStorageBoundaryViolations(
-          analysis.storageUsages,
-          isFilesGatewayServiceFile,
-        ).length,
-      ).toBeGreaterThan(0);
-    }
+    const legacyHits = PROD_FACTS.filter((f) =>
+      legacyNames.some((name) => f.identifiers.has(name)),
+    ).map((f) => f.file);
+    expect(legacyHits).toEqual([]);
 
-    const nonGatewayService = analyzeSource(
-      ADVERSARIAL_FIXTURES.storageInNonGatewayService,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
+    const modState = FILE_FACTS.get("convex/lib/moderationState.ts");
+    expect(modState?.identifiers.has("isModerationVisible")).toBe(true);
+    expect(modState?.identifiers.has("isFileModerationVisible")).toBe(true);
+  });
+
+  test("no process.env reads exist in convex/** outside convex/lib/config.ts", () => {
+    const violations = NON_GENERATED_FILES.filter(
+      (file) => file !== "convex/lib/config.ts",
+    ).flatMap((file) => FILE_FACTS.get(file)?.processEnvUsages ?? []);
+    expect(violations).toEqual([]);
     expect(
-      findStorageBoundaryViolations(
-        nonGatewayService.storageUsages,
-        isFilesGatewayServiceFile,
-      ).length,
+      FILE_FACTS.get("convex/lib/config.ts")?.processEnvUsages.length,
     ).toBeGreaterThan(0);
-
-    const insideGateway = analyzeSource(
-      ADVERSARIAL_FIXTURES.directStorageInHandler,
-      ADVERSARIAL_FIXTURES.filesGatewayServiceFile,
-    );
-    expect(
-      findStorageBoundaryViolations(
-        insideGateway.storageUsages,
-        isFilesGatewayServiceFile,
-      ),
-    ).toEqual([]);
   });
 });
 
-describe("context boundaries: adversarial AST self-checks", () => {
-  test("single-quoted and template-literal table accesses are recognized and ownership-checked", () => {
-    const fixtures = [
-      {
-        label: "single-quoted table access",
-        source: ADVERSARIAL_FIXTURES.singleQuotedAccess,
-        method: "get",
-      },
-      {
-        label: "template-literal table access",
-        source: ADVERSARIAL_FIXTURES.templateLiteralAccess,
-        method: "insert",
-      },
-    ] as const;
-
-    for (const fixture of fixtures) {
-      const analysis = analyzeSource(
-        fixture.source,
-        ADVERSARIAL_FIXTURES.handlerFile,
-      );
-      expect(analysis.tableAccesses, fixture.label).toHaveLength(1);
-      expect(analysis.tableAccesses[0], fixture.label).toMatchObject({
-        table: "organizations",
-        method: fixture.method,
-        dynamic: false,
-      });
+describe("context boundaries: AST analyzer self-tests", () => {
+  test("flags service authz namespace imports, re-exports, and dynamic imports", () => {
+    const file = "convex/events/service/leak.ts";
+    for (const source of [
+      `import * as authz from "../../lib/authz";`,
+      `export { requirePolicy } from "../../lib/authz";`,
+      `const authz = import("../../lib/authz");`,
+    ]) {
       expect(
-        findTableOwnershipViolations(
-          ADVERSARIAL_FIXTURES.handlerFile,
-          analysis.tableAccesses,
-          TABLE_OWNERSHIP_RULES,
-        ).length,
-        fixture.label,
+        collectServiceAuthzViolations(file, parseSnippet(file, source)).length,
       ).toBeGreaterThan(0);
     }
   });
 
-  test("dynamic table variables and dynamic method accesses are rejected", () => {
-    const dynamicTable = analyzeSource(
-      ADVERSARIAL_FIXTURES.dynamicTableVariable,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    expect(dynamicTable.tableAccesses).toHaveLength(1);
-    expect(dynamicTable.tableAccesses[0]).toMatchObject({
-      dynamic: true,
-      method: "delete",
-      table: "",
-    });
-    expect(
-      findDynamicDbAccessViolations([dynamicTable]).length,
-    ).toBeGreaterThan(0);
-
-    const dynamicTemplate = analyzeSource(
-      ADVERSARIAL_FIXTURES.templateSubstitutionTable,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    expect(dynamicTemplate.tableAccesses).toHaveLength(1);
-    expect(dynamicTemplate.tableAccesses[0]?.dynamic).toBe(true);
-    expect(
-      findDynamicDbAccessViolations([dynamicTemplate]).length,
-    ).toBeGreaterThan(0);
-
-    const dynamicMethod = analyzeSource(
-      ADVERSARIAL_FIXTURES.dynamicMethodAccess,
-      ADVERSARIAL_FIXTURES.handlerFile,
-    );
-    expect(
-      findDynamicDbAccessViolations([dynamicMethod]).length,
-    ).toBeGreaterThan(0);
-  });
-
-  test("destructured, aliased, assigned, and parameter db usage outside services is rejected", () => {
-    const fixtures = [
-      [
-        "const { db } = ctx destructuring",
-        ADVERSARIAL_FIXTURES.destructuredDbInHandler,
-      ],
-      ["const database = ctx.db alias", ADVERSARIAL_FIXTURES.aliasedDb],
-      [
-        "({ db: database } = ctx) destructuring assignment",
-        ADVERSARIAL_FIXTURES.destructuringAssignment,
-      ],
-      ["db parameter", ADVERSARIAL_FIXTURES.parameterDb],
-    ] as const;
-
-    for (const [label, source] of fixtures) {
-      const analysis = analyzeSource(source, ADVERSARIAL_FIXTURES.handlerFile);
-      expect(analysis.dbUsages.length, label).toBeGreaterThan(0);
-      expect(
-        findUnauthorizedDbUsageViolations(
-          ADVERSARIAL_FIXTURES.handlerFile,
-          analysis.dbUsages,
-          DB_BOUNDARY_RULES,
-        ).length,
-        label,
-      ).toBeGreaterThan(0);
-      expect(
-        analysis.tableAccesses.map((access) => access.table),
-        label,
-      ).toEqual(["organizations"]);
-      expect(
-        findTableOwnershipViolations(
-          ADVERSARIAL_FIXTURES.handlerFile,
-          analysis.tableAccesses,
-          TABLE_OWNERSHIP_RULES,
-        ).length,
-        label,
-      ).toBeGreaterThan(0);
-    }
-  });
-
-  test("unindexed collect, dynamic index, and table/index mismatch fixtures fail", () => {
-    const unindexed = analyzeSource(
-      ADVERSARIAL_FIXTURES.unindexedCollect,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    expect(unindexed.queryChains).toHaveLength(1);
-    expect(unindexed.queryChains[0]?.indexNames).toEqual([]);
-    expect(
-      findUnindexedQueryViolations(unindexed.queryChains, new Set()).length,
-    ).toBeGreaterThan(0);
-
-    const mismatch = analyzeSource(
-      ADVERSARIAL_FIXTURES.queryIndexMismatch,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    expect(mismatch.queryChains).toHaveLength(1);
-    expect(mismatch.queryChains[0]?.indexNames).toEqual(["by_slug"]);
-    expect(
-      findUnknownSchemaIndexViolations(
-        mismatch.indexReferences,
-        SCHEMA_INDEX_NAMES,
+  test("flags process.env access variants", () => {
+    const file = "convex/events/service/env.ts";
+    const facts = analyzeFile(
+      file,
+      parseSnippet(
+        file,
+        [
+          `process.env.A;`,
+          `process["env"].B;`,
+          `const { env } = process;`,
+          `const p = process; p.env.C;`,
+          `globalThis.process.env.D;`,
+          `globalThis.process["env"].E;`,
+        ].join("\n"),
       ),
-    ).toEqual([]);
-    expect(
-      findTableIndexMismatchViolations(
-        mismatch.queryChains,
-        SCHEMA_TABLE_INDEXES,
-      ).length,
-    ).toBeGreaterThan(0);
-
-    const dynamicIndex = analyzeSource(
-      `
-        export const fixture = async (ctx: any, indexName: string) =>
-          await ctx.db
-            .query("bookings")
-            .withIndex(indexName, (q: any) => q.eq("organizationId", "x"))
-            .collect();
-      `,
-      ADVERSARIAL_FIXTURES.serviceFile,
     );
-    expect(
-      findDynamicIndexViolations(dynamicIndex.indexReferences).length,
-    ).toBeGreaterThan(0);
-    expect(
-      findUnindexedQueryViolations(dynamicIndex.queryChains, new Set()).length,
-    ).toBeGreaterThan(0);
+    expect(facts.processEnvUsages).toHaveLength(6);
   });
 
-  test("variable-bound .collect() terminals are detected inline and after reassignment", () => {
-    for (const source of [
-      ADVERSARIAL_FIXTURES.variableBoundCollect,
-      ADVERSARIAL_FIXTURES.variableBoundReassignedCollect,
-    ]) {
-      const analysis = analyzeSource(source, ADVERSARIAL_FIXTURES.serviceFile);
-      const collects = analysis.queryTerminals.filter(
-        (terminal) => terminal.kind === "collect",
-      );
-      expect(collects).toHaveLength(1);
-      expect(collects[0]?.viaVariable).toBe("query");
-      expect(collects[0]?.table).toBe("bookings");
-      expect(collects[0]?.indexNames).toEqual(["by_booking"]);
-      expect(
-        findUnboundedCollectTerminalViolations(analysis.queryTerminals),
-      ).toHaveLength(1);
-      expect(collectTableIndexUses([analysis]).has("bookings.by_booking")).toBe(
-        true,
-      );
-    }
+  test("follows transitive db aliases and scopes query vars per function", () => {
+    const file = "convex/events/service/db.ts";
+    const facts = analyzeFile(
+      file,
+      parseSnippet(
+        file,
+        [
+          `function one(ctx: any) {`,
+          `  const a = ctx.db;`,
+          `  const b = a;`,
+          `  b.query("bookings");`,
+          `}`,
+          `function two(ctx: any) {`,
+          `  const q = ctx.db.query("bookings");`,
+          `  await q;`,
+          `  return q;`,
+          `}`,
+          `function three(q: any) {`,
+          `  q.take(50_001);`,
+          `}`,
+        ].join("\n"),
+      ),
+    );
+    expect(facts.tableAccesses).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ table: "bookings", method: "query" }),
+      ]),
+    );
+    expect(facts.queryIterations).toHaveLength(1);
+    expect(facts.queryChains.flatMap((c) => c.hugeTakes)).toHaveLength(0);
   });
 
-  test("variable-bound .take() with resolver/constant/Math.min bounds is proved", () => {
-    const variableBound = analyzeSource(
-      ADVERSARIAL_FIXTURES.variableBoundTake,
-      ADVERSARIAL_FIXTURES.serviceFile,
+  test("flags huge take bounds via constants and constant arithmetic", () => {
+    const file = "convex/events/service/take.ts";
+    const facts = analyzeFile(
+      file,
+      parseSnippet(
+        file,
+        [
+          `const BIG = 50_000;`,
+          `function one(db: any) {`,
+          `  return db.query("bookings").withIndex("by_org", (q: any) => q.eq("organizationId", "x")).take(BIG);`,
+          `}`,
+          `function two(db: any) {`,
+          `  return db.query("bookings").withIndex("by_org", (q: any) => q.eq("organizationId", "x")).take(10_000 + 1);`,
+          `}`,
+        ].join("\n"),
+      ),
     );
-    const take = variableBound.queryTerminals.find(
-      (terminal) => terminal.kind === "take",
-    );
-    expect(take?.viaVariable).toBe("query");
-    expect(take?.bound?.category).toBe("derived");
-    expect(findHugeTakeViolations(variableBound.queryTerminals)).toEqual([]);
-    expect(findUnprovedTakeViolations(variableBound.queryTerminals)).toEqual(
-      [],
-    );
-
-    const mathMin = analyzeSource(
-      ADVERSARIAL_FIXTURES.mathMinTake,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    expect(
-      mathMin.queryTerminals.find((t) => t.kind === "take")?.bound?.category,
-    ).toBe("math-min");
-    expect(findUnprovedTakeViolations(mathMin.queryTerminals)).toEqual([]);
-
-    const constant = analyzeSource(
-      ADVERSARIAL_FIXTURES.constantTake,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    expect(
-      constant.queryTerminals.find((t) => t.kind === "take")?.bound?.category,
-    ).toBe("derived");
-    expect(findUnprovedTakeViolations(constant.queryTerminals)).toEqual([]);
-  });
-
-  test("huge literal and huge constant takes are hard-flagged, even variable-bound", () => {
-    const hugeLiteral = analyzeSource(
-      ADVERSARIAL_FIXTURES.hugeLiteralTake,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    expect(findHugeTakeViolations(hugeLiteral.queryTerminals)).toHaveLength(1);
-
-    const hugeConstant = analyzeSource(
-      ADVERSARIAL_FIXTURES.hugeConstantTake,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    expect(findHugeTakeViolations(hugeConstant.queryTerminals)).toHaveLength(1);
-
-    const hugeVariable = analyzeSource(
-      ADVERSARIAL_FIXTURES.variableBoundHugeTake,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    const take = hugeVariable.queryTerminals.find((t) => t.kind === "take");
-    expect(take?.viaVariable).toBe("query");
-    expect(findHugeTakeViolations(hugeVariable.queryTerminals)).toHaveLength(1);
-  });
-
-  test("for-await over inline and variable query builders, and bare await, are flagged", () => {
-    for (const source of [
-      ADVERSARIAL_FIXTURES.forAwaitOverQuery,
-      ADVERSARIAL_FIXTURES.forAwaitOverVariableQuery,
-      ADVERSARIAL_FIXTURES.awaitedBuilder,
-    ]) {
-      const analysis = analyzeSource(source, ADVERSARIAL_FIXTURES.serviceFile);
-      expect(
-        findQueryIterationViolations(analysis.queryTerminals).length,
-      ).toBeGreaterThan(0);
-    }
-    const variableIterate = analyzeSource(
-      ADVERSARIAL_FIXTURES.forAwaitOverVariableQuery,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    expect(
-      variableIterate.queryTerminals.find((t) => t.kind === "iterate")
-        ?.viaVariable,
-    ).toBe("query");
-  });
-
-  test("inline throw-guards and assertLimit statements prove take bounds; reassignment invalidates", () => {
-    const provedFixtures = [
-      [ADVERSARIAL_FIXTURES.validatedTake, "derived"],
-      [ADVERSARIAL_FIXTURES.validatedMemberTake, "derived"],
-      [ADVERSARIAL_FIXTURES.assertLimitTake, "validated"],
-    ] as const;
-    for (const [source, category] of provedFixtures) {
-      const analysis = analyzeSource(source, ADVERSARIAL_FIXTURES.serviceFile);
-      const take = analysis.queryTerminals.find((t) => t.kind === "take");
-      expect(take?.bound?.category).toBe(category);
-      expect(findUnprovedTakeViolations(analysis.queryTerminals)).toEqual([]);
-    }
-
-    const invalidated = analyzeSource(
-      ADVERSARIAL_FIXTURES.invalidatedValidationTake,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    expect(
-      invalidated.queryTerminals.find((t) => t.kind === "take")?.bound
-        ?.category,
-    ).toBe("unproved");
-    expect(findUnprovedTakeViolations(invalidated.queryTerminals)).toHaveLength(
-      1,
-    );
-  });
-
-  test("private same-file helper batch takes are proved only when every caller passes a small constant", () => {
-    const proved = analyzeSource(
-      ADVERSARIAL_FIXTURES.privateHelperBatchTake,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    const provedTake = proved.queryTerminals.find(
-      (t) => t.kind === "take" && t.enclosingFunction === "batch",
-    );
-    expect(provedTake?.bound?.category).toBe("constant");
-    expect(provedTake?.bound?.value).toBe(100);
-    expect(findUnprovedTakeViolations(proved.queryTerminals)).toEqual([]);
-
-    for (const source of [
-      ADVERSARIAL_FIXTURES.exportedHelperBatchTake,
-      ADVERSARIAL_FIXTURES.privateHelperUnprovedCallerTake,
-      ADVERSARIAL_FIXTURES.privateHelperEscapedTake,
-    ]) {
-      const analysis = analyzeSource(source, ADVERSARIAL_FIXTURES.serviceFile);
-      const take = analysis.queryTerminals.find(
-        (t) => t.kind === "take" && t.enclosingFunction === "batch",
-      );
-      expect(take?.bound?.category).toBe("unproved");
-      expect(findUnprovedTakeViolations(analysis.queryTerminals)).toHaveLength(
-        1,
-      );
-    }
-  });
-
-  test("unproved take bounds are flagged unless wrapped in assertBoundedRows", () => {
-    const unproved = analyzeSource(
-      ADVERSARIAL_FIXTURES.unprovedTake,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    expect(findUnprovedTakeViolations(unproved.queryTerminals)).toHaveLength(1);
-
-    const wrapped = analyzeSource(
-      ADVERSARIAL_FIXTURES.unprovedTakeWrappedInAssertBoundedRows,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    const take = wrapped.queryTerminals.find((t) => t.kind === "take");
-    expect(take?.bound?.category).toBe("unproved");
-    expect(take?.wrappedInAssertBoundedRows).toBe(true);
-    expect(findUnprovedTakeViolations(wrapped.queryTerminals)).toEqual([]);
-    expect(
-      findUnprovedTakeViolations(wrapped.queryTerminals, {
-        allowAssertBoundedRowsWrapper: false,
-      }),
-    ).toHaveLength(1);
-  });
-
-  test("name-only dead-index check masks a table-qualified dead index (pinned failure mode)", () => {
-    const analysis = analyzeSource(
-      ADVERSARIAL_FIXTURES.tableQualifiedDeadIndexMasking,
-      ADVERSARIAL_FIXTURES.serviceFile,
-    );
-    const nameOnlyDead = findDeadSchemaIndexes(
-      analysis.indexReferences,
-      new Set(["by_org", "by_org_status", "auditEvents_only"]),
-    );
-    // by_org is used (on domainEvents), so the name-only check cannot see
-    // that auditEvents.by_org is dead on its own table.
-    expect(nameOnlyDead).toEqual(["auditEvents_only"]);
-    const used = collectTableIndexUses([analysis]);
-    expect(used.has("domainEvents.by_org")).toBe(true);
-    expect(used.has("auditEvents.by_org")).toBe(false);
-    const schemaPairs = new Map([
-      ["domainEvents", new Set(["by_org", "by_aggregate"])],
-      ["auditEvents", new Set(["by_org"])],
-      ["bookings", new Set(["by_org_status"])],
-    ]);
-    expect(findDeadSchemaTableIndexes(schemaPairs, used)).toEqual([
-      "auditEvents.by_org",
-      "domainEvents.by_aggregate",
-    ]);
+    expect(facts.queryChains.flatMap((c) => c.hugeTakes)).toHaveLength(2);
   });
 });

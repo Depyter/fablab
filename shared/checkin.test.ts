@@ -31,9 +31,9 @@ describe("checkin kernel", () => {
     expect(checkInCodeFor("a\u001fb", "c")).toMatch(/^[0-9a-f]{16}$/);
   });
 
-  it("handles full-range UTF-16 inputs deterministically", () => {
+  it("handles full-range UTF-16 inputs deterministically", async () => {
     const nonBlank = fc.string({ maxLength: 32 }).map((suffix) => `x${suffix}`);
-    fc.assert(
+    await fc.assert(
       fc.property(
         nonBlank,
         nonBlank,

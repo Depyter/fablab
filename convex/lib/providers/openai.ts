@@ -19,6 +19,7 @@ import {
   ProviderError,
   TransientProviderError,
 } from "./errors";
+import { withAbortableTimeout } from "./timeout";
 
 export const OPENAI_MODERATION_MODEL = "omni-moderation-latest";
 export const OPENAI_MODERATION_ENDPOINT =
@@ -165,10 +166,11 @@ function resolveOptions(
   if (typeof endpoint !== "string" || endpoint.trim().length === 0) {
     throw new Error("endpoint must be a non-empty string");
   }
+  const trimmedApiKey = options.apiKey?.trim();
   const apiKey =
     options.apiKey !== undefined
-      ? options.apiKey.length > 0
-        ? options.apiKey
+      ? trimmedApiKey && trimmedApiKey.length > 0
+        ? trimmedApiKey
         : undefined
       : getOpenAiConfig().apiKey;
   return {
@@ -296,9 +298,10 @@ export function parseModerationResponse(
       .map(([key]) => labels[key] ?? key);
     const deduped = [...new Set(categories)].sort();
     return {
-      // Fail closed even if the provider's flagged bit disagrees with active
-      // category labels (`flagged: false` + enabled category => flagged).
-      flagged: result.flagged === true || deduped.length > 0,
+      // assertModerationResultsComplete already failed closed on any
+      // `flagged: false` + active category contradiction, so the provider's
+      // validated flagged bit is authoritative here.
+      flagged: result.flagged,
       categories: deduped,
     };
   });
@@ -311,36 +314,16 @@ export function parseModerationResponse(
   };
 }
 
-async function withTimeout<T>(
+function withTimeout<T>(
   timeoutMs: number,
   operation: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
-  const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      const timeoutError = new TransientProviderError(
-        `OpenAI moderation request timed out after ${timeoutMs}ms`,
-        { provider: "openai", code: "timeout" },
-      );
-      // Reject before aborting so a listener-triggered rejection cannot win
-      // the race against the timeout classification.
-      reject(timeoutError);
-      try {
-        controller.abort();
-      } catch {
-        // Ignore synchronous abort listener failures; timeout still wins.
-      }
-    }, timeoutMs);
+  return withAbortableTimeout({
+    provider: "openai",
+    timeoutMs,
+    message: `OpenAI moderation request timed out after ${timeoutMs}ms`,
+    operation,
   });
-  try {
-    const operationPromise = Promise.resolve().then(() =>
-      operation(controller.signal),
-    );
-    return await Promise.race([operationPromise, timeoutPromise]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
 }
 
 interface ModerationRequest {

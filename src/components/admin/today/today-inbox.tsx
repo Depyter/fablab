@@ -10,7 +10,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useMutation } from "convex/react";
 import { ArrowRight, Check, ChevronRight, LoaderCircle } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { BookingPeekSheet } from "@/components/admin/bookings/booking-peek-sheet";
 import { BookingTypeBadge } from "@/components/admin/shared/badges";
@@ -179,7 +179,19 @@ export function TodayInbox() {
     }
   }
 
-  const now = Date.now();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const refreshNow = () => setNow(Date.now());
+    const interval = window.setInterval(refreshNow, 60_000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") refreshNow();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
   const todayDate = new Date(now);
   const dayLine = todayDate.toLocaleDateString(undefined, {
     weekday: "long",
@@ -237,17 +249,13 @@ export function TodayInbox() {
     );
   }
 
-  if (inboxQuery.isError || !inboxQuery.data) {
+  if (inboxQuery.isError) {
     return (
       <div className="grid gap-4">
         {header}
         <ErrorState
           title="Couldn't load your inbox"
-          message={
-            inboxQuery.error
-              ? cleanErrorMessage(inboxQuery.error)
-              : "The staff inbox is only available to FabLab staff, owners and admins."
-          }
+          message={cleanErrorMessage(inboxQuery.error)}
           onRetry={() => {
             void inboxQuery.refetch();
           }}
@@ -486,8 +494,8 @@ export function TodayInbox() {
     data.deliveryFailures.webhooks.count +
     data.deliveryFailures.notifications.count;
   const hasDelivery = deliveryTotal > 0;
-  const scheduleItems = data.todaySchedule?.items ?? [];
-  const scheduleTimeZone = data.todaySchedule?.timeZone;
+  const scheduleItems = data.todaySchedule.items;
+  const scheduleTimeZone = data.todaySchedule.timeZone;
 
   const formatScheduleTime = (ts: number) =>
     new Intl.DateTimeFormat(undefined, {

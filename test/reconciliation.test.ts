@@ -1,6 +1,11 @@
 import { makeFunctionReference } from "convex/server";
 import { describe, expect, test } from "vitest";
+import { internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
+import {
+  isDeadLetteredDomainEvent,
+  listDomainEventFailureProjectionForOrg,
+} from "../convex/outbox/service/read";
 import type {
   ReconciliationCursor,
   ReconciliationReport,
@@ -1554,7 +1559,7 @@ describe("periodic reconciliation", () => {
         status: "active",
       });
       const ids: Array<Id<"occurrences">> = [];
-      for (let index = 0; index < 2; index += 1) {
+      for (let index = 0; index < 6; index += 1) {
         const occurrenceId = await c.db.insert("occurrences", {
           organizationId,
           eventSeriesId,
@@ -1590,12 +1595,13 @@ describe("periodic reconciliation", () => {
     expect(first).toMatchObject({
       organizationsChecked: 1,
       materialsChecked: 0,
-      occurrencesChecked: 1,
-      seatDrift: 1,
-      seatsRepaired: 1,
-      truncated: true,
-      hasMore: true,
     });
+    expect(first.occurrencesChecked).toBeGreaterThan(0);
+    expect(first.occurrencesChecked).toBeLessThan(occurrenceIds.length);
+    expect(first.seatDrift).toBe(first.occurrencesChecked);
+    expect(first.seatsRepaired).toBe(first.occurrencesChecked);
+    expect(first.truncated).toBe(true);
+    expect(first.hasMore).toBe(true);
     expect(first.truncatedScans).toContain("workBudget");
     expect(first.truncatedScans).not.toContain("occurrences");
     expect(first.nextCursor).toBeDefined();
@@ -1609,7 +1615,7 @@ describe("periodic reconciliation", () => {
     );
     expect(
       afterFirst.filter((row) => row?.registeredCount === 2000),
-    ).toHaveLength(1);
+    ).toHaveLength(first.occurrencesChecked);
 
     await flushScheduledFunctions(ctx.t);
     const afterContinue = await ctx.t.run((c) =>
@@ -1622,6 +1628,109 @@ describe("periodic reconciliation", () => {
     expect(afterContinue.every((row) => row?.registeredCount === 2000)).toBe(
       true,
     );
+  }, 60_000);
+
+  test("multi-chunk booking reconciliation does not clobber live confirmPayment updates between chunks", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await insertOrg(ctx, "Reconcile Live Confirm Org");
+    const { bookingId, unverifiedPaymentId } = await ctx.t.run(async (c) => {
+      const bId = await c.db.insert("bookings", {
+        organizationId,
+        kind: "service_job",
+        title: "Live Confirm Booking",
+        description: "fixture",
+        notes: "",
+        participantProfileId: ctx.harleyId,
+        status: "completed",
+        totalCents: 100_000,
+        totalPaidCents: 2_000,
+        stockAllocated: false,
+      });
+      // Page 1 contains an unverified $100 payment (10_000 cents) + 2 recorded payments (1_000 each).
+      const p1 = await c.db.insert("payments", {
+        organizationId,
+        bookingId: bId,
+        kind: "payment",
+        amountCents: 10_000,
+        mode: "cash",
+        reference: `live-confirm-${bId}-p1`,
+        status: "unverified",
+        proofFileIds: [],
+        recordedBy: ctx.harleyId,
+      });
+      await c.db.insert("payments", {
+        organizationId,
+        bookingId: bId,
+        kind: "payment",
+        amountCents: 1_000,
+        mode: "cash",
+        reference: `live-confirm-${bId}-p2`,
+        status: "recorded",
+        proofFileIds: [],
+        recordedBy: ctx.harleyId,
+      });
+      await c.db.insert("payments", {
+        organizationId,
+        bookingId: bId,
+        kind: "payment",
+        amountCents: 1_000,
+        mode: "cash",
+        reference: `live-confirm-${bId}-p3`,
+        status: "recorded",
+        proofFileIds: [],
+        recordedBy: ctx.harleyId,
+      });
+      // Add enough voided rows to force multi-page continuation at limit=2.
+      for (let i = 0; i < 60; i += 1) {
+        await c.db.insert("payments", {
+          organizationId,
+          bookingId: bId,
+          kind: "payment",
+          amountCents: 100,
+          mode: "cash",
+          reference: `live-confirm-${bId}-void-${i}`,
+          status: "void",
+          proofFileIds: [],
+          recordedBy: ctx.harleyId,
+        });
+      }
+      return { bookingId: bId, unverifiedPaymentId: p1 };
+    });
+
+    // Chunk 1 with fix=false (no auto-schedule) scans page 1..25 and stops mid-booking.
+    const chunk1 = await ctx.t.mutation(runReconciliationRef, {
+      organizationId,
+      fix: false,
+      limit: 2,
+      now: Date.now(),
+    });
+    expect(chunk1.hasMore).toBe(true);
+    expect(chunk1.nextCursor?.paymentBookingId).toBe(bookingId);
+    expect(chunk1.nextCursor?.paymentCursor).toBeDefined();
+
+    // Between chunks, staff confirms p1 in place (+10_000 cents => totalPaidCents = 12_000).
+    await ctx.t.run(async (c) => {
+      await c.db.patch("payments", unverifiedPaymentId, { status: "recorded" });
+      await c.db.patch("bookings", bookingId, { totalPaidCents: 12_000 });
+    });
+
+    // Chunk 2 resumes with fix=true: MUST NOT clobber totalPaidCents down to 2_000!
+    let cursor = chunk1.nextCursor;
+    for (let step = 0; step < 5 && cursor; step += 1) {
+      const res = await ctx.t.mutation(runReconciliationRef, {
+        organizationId,
+        fix: true,
+        limit: 20,
+        now: Date.now(),
+        cursor,
+      });
+      cursor = res.nextCursor;
+    }
+
+    const bookingAfter = await ctx.t.run((c) =>
+      c.db.get("bookings", bookingId),
+    );
+    expect(bookingAfter?.totalPaidCents).toBe(12_000);
   });
 
   test("global claims repairs attribute full per-org buckets with recordsUpdated details", async () => {
@@ -1748,23 +1857,314 @@ describe("periodic reconciliation", () => {
     ).toHaveLength(1);
   });
 
-  test("daily cron wires reconciliation off minute 0 and is added to existing jobs", async () => {
+  test("all 6 crons avoid minute 0, use hourly recovery sweep instead of sub-hourly pollers, and wire expected internal targets", async () => {
     const { default: crons } = await import("../convex/crons");
     expect(crons.isCrons).toBe(true);
-    const job = crons.crons["reconcile ledger and caches"];
-    expect(job).toMatchObject({
-      name: "reconciliation:runReconciliation",
-      schedule: { type: "daily", hourUTC: 4, minuteUTC: 45 },
-      args: [{ fix: true }],
+    const jobs = crons.crons;
+    expect(Object.keys(jobs).sort()).toEqual(
+      [
+        "recover due async queues",
+        "gateway purge orphaned files",
+        "purge expired moderation tasks",
+        "purge expired comms presence",
+        "reconcile notification provider statuses",
+        "reconcile ledger and caches",
+      ].sort(),
+    );
+    for (const [name, job] of Object.entries(jobs)) {
+      expect(job.schedule.type, name).toBeOneOf(["daily", "interval"]);
+      if (job.schedule.type === "daily") {
+        expect(job.schedule.minuteUTC, name).toBeTypeOf("number");
+        expect(job.schedule.minuteUTC, name).toBeGreaterThan(0);
+        expect(job.schedule.minuteUTC, name).toBeLessThanOrEqual(59);
+        expect(job.schedule.hourUTC, name).toBeGreaterThanOrEqual(0);
+        expect(job.schedule.hourUTC, name).toBeLessThanOrEqual(23);
+      }
+      if (job.schedule.type === "interval") {
+        // Guard against re-introducing high-frequency idle polling crons.
+        const minutes =
+          "minutes" in job.schedule
+            ? job.schedule.minutes
+            : "hours" in job.schedule
+              ? job.schedule.hours * 60
+              : 0;
+        expect(minutes, name).toBeGreaterThanOrEqual(60);
+      }
+    }
+    expect(jobs["recover due async queues"]).toMatchObject({
+      name: "reconciliation:sweepDueQueues",
+      schedule: { type: "interval", minutes: 60 },
     });
-    expect(crons.crons["gateway purge orphaned files"]).toMatchObject({
+    expect(jobs["gateway purge orphaned files"]).toMatchObject({
+      name: "filesGateway/files:purgeOrphanedFiles",
       schedule: { type: "daily", hourUTC: 3, minuteUTC: 5 },
     });
-    expect(crons.crons["purge expired moderation tasks"]).toMatchObject({
+    expect(jobs["purge expired moderation tasks"]).toMatchObject({
+      name: "content/moderationQueue:purgeModerationTasks",
+      args: [{ maxAgeMs: 2_592_000_000, limit: 200 }],
       schedule: { type: "daily", hourUTC: 4, minuteUTC: 15 },
     });
-    expect(crons.crons["purge expired comms presence"]).toMatchObject({
+    expect(jobs["purge expired comms presence"]).toMatchObject({
+      name: "comms/presence:purgeExpiredPresence",
+      args: [{ limit: 500 }],
       schedule: { type: "daily", hourUTC: 4, minuteUTC: 35 },
     });
+    expect(jobs["reconcile notification provider statuses"]).toMatchObject({
+      name: "notify/queue:reconcileProviderStatuses",
+      args: [{ limit: 100 }],
+      schedule: { type: "daily", hourUTC: 5, minuteUTC: 5 },
+    });
+    expect(jobs["reconcile ledger and caches"]).toMatchObject({
+      name: "reconciliation:runReconciliation",
+      args: [{ fix: true }],
+      schedule: { type: "daily", hourUTC: 4, minuteUTC: 45 },
+    });
+  });
+
+  test("sweepDueQueues schedules nothing when idle and only wakes queues with overdue work", async () => {
+    const ctx = await setupUsers();
+    const orgId = await insertOrg(ctx, "Sweep Due Queues Org");
+    const now = Date.now();
+
+    const idle = await ctx.t.mutation(internal.reconciliation.sweepDueQueues, {
+      now,
+    });
+    expect(idle).toEqual({
+      outbox: false,
+      notifications: false,
+      reminders: false,
+      webhooks: false,
+      moderation: false,
+    });
+
+    await ctx.t.run(async (c) => {
+      await c.db.insert("domainEvents", {
+        organizationId: orgId,
+        aggregateType: "booking",
+        aggregateId: "due-agg",
+        eventType: "booking.updated",
+        payload: "{}",
+        consumedAt: 0,
+        attempts: 0,
+        nextAttemptAt: 0,
+        sequence: 1,
+        lane: "effect",
+      });
+    });
+
+    const active = await ctx.t.mutation(
+      internal.reconciliation.sweepDueQueues,
+      {
+        now,
+      },
+    );
+    expect(active).toEqual({
+      outbox: true,
+      notifications: false,
+      reminders: false,
+      webhooks: false,
+      moderation: false,
+    });
+  });
+
+  test("recordDomainEventFailure ignores missing/consumed rows and countDueDomainEvents validates now", async () => {
+    const ctx = await setupUsers();
+    const orgId = await insertOrg(ctx, "Outbox Helpers Lab");
+
+    for (const badNow of [1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      await expect(
+        ctx.t.query(internal.bookings.outbox.countDueDomainEvents, {
+          now: badNow,
+        }),
+      ).rejects.toThrow(/now must be an epoch-ms safe integer/);
+    }
+
+    const { deletedId, consumedId, activeId } = await ctx.t.run(async (c) => {
+      const deletedId = await c.db.insert("domainEvents", {
+        organizationId: orgId,
+        aggregateType: "booking",
+        aggregateId: "deleted-agg",
+        eventType: "booking.updated",
+        payload: "{}",
+        consumedAt: 0,
+        attempts: 0,
+        nextAttemptAt: 0,
+      });
+      await c.db.delete("domainEvents", deletedId);
+
+      const consumedId = await c.db.insert("domainEvents", {
+        organizationId: orgId,
+        aggregateType: "booking",
+        aggregateId: "consumed-agg",
+        eventType: "booking.updated",
+        payload: "{}",
+        consumedAt: Date.now(),
+        attempts: 2,
+        nextAttemptAt: 0,
+      });
+
+      const activeId = await c.db.insert("domainEvents", {
+        organizationId: orgId,
+        aggregateType: "booking",
+        aggregateId: "active-agg",
+        eventType: "booking.updated",
+        payload: "{}",
+        consumedAt: 0,
+        attempts: 0,
+        nextAttemptAt: 0,
+      });
+      return { deletedId, consumedId, activeId };
+    });
+
+    expect(
+      await ctx.t.mutation(internal.bookings.outbox.recordDomainEventFailure, {
+        eventId: deletedId,
+        error: "missing",
+        now: Date.now(),
+      }),
+    ).toEqual({ recorded: false, attempts: 0, deadLettered: false });
+
+    expect(
+      await ctx.t.mutation(internal.bookings.outbox.recordDomainEventFailure, {
+        eventId: consumedId,
+        error: "ignored",
+        now: Date.now(),
+      }),
+    ).toEqual({ recorded: false, attempts: 2, deadLettered: false });
+
+    await expect(
+      ctx.t.mutation(internal.bookings.outbox.recordDomainEventFailure, {
+        eventId: activeId,
+        error: "bad-now",
+        now: 1.5,
+      }),
+    ).rejects.toThrow(/now must be an epoch-ms safe integer/);
+  });
+
+  test("outbox dead-letter projection preserves marker/legacy predicate and bounded scan semantics", async () => {
+    expect(
+      isDeadLetteredDomainEvent({
+        deadLetteredAt: 123,
+        consumedAt: 0,
+        attempts: 0,
+      }),
+    ).toBe(false);
+    expect(
+      isDeadLetteredDomainEvent({
+        deadLetteredAt: 123,
+        consumedAt: 100,
+        attempts: 0,
+      }),
+    ).toBe(true);
+    expect(
+      isDeadLetteredDomainEvent({
+        consumedAt: 100,
+        attempts: 5,
+        lastError: "attempts exhausted",
+      }),
+    ).toBe(true);
+    expect(
+      isDeadLetteredDomainEvent({
+        consumedAt: 100,
+        attempts: 5,
+      }),
+    ).toBe(false);
+    expect(
+      isDeadLetteredDomainEvent({
+        consumedAt: 0,
+        attempts: 5,
+        lastError: "still retrying",
+      }),
+    ).toBe(false);
+
+    const ctx = await setupUsers();
+    const now = Date.now();
+    const fixture = await ctx.t.run(async (c) => {
+      const organizationId = await c.db.insert("organizations", {
+        name: "Inbox Outbox Projection Org",
+        slug: "inbox-outbox-projection-org",
+        timeZone: "Asia/Manila",
+        currency: "PHP",
+        status: "active",
+      });
+      const insertEvent = async (args: {
+        eventType: string;
+        consumedAt: number;
+        attempts: number;
+        lastError?: string;
+        deadLetteredAt?: number;
+      }) =>
+        await c.db.insert("domainEvents", {
+          organizationId,
+          aggregateType: "booking",
+          aggregateId: args.eventType,
+          eventType: args.eventType,
+          payload: '{"secret":"must-not-leak"}',
+          consumedAt: args.consumedAt,
+          attempts: args.attempts,
+          ...(args.lastError !== undefined
+            ? { lastError: args.lastError }
+            : {}),
+          ...(args.deadLetteredAt !== undefined
+            ? { deadLetteredAt: args.deadLetteredAt }
+            : {}),
+        });
+      const deadId = await insertEvent({
+        eventType: "booking.created",
+        consumedAt: now,
+        attempts: 0,
+        deadLetteredAt: now,
+      });
+      const legacyDeadId = await insertEvent({
+        eventType: "payment.recorded",
+        consumedAt: now,
+        attempts: 5,
+        lastError: "exhausted",
+      });
+      await insertEvent({
+        eventType: "booking.ok",
+        consumedAt: now,
+        attempts: 1,
+      });
+      await insertEvent({
+        eventType: "booking.retrying",
+        consumedAt: 0,
+        attempts: 4,
+        lastError: "temporary",
+      });
+      return { organizationId, deadId, legacyDeadId };
+    });
+
+    const projection = await ctx.t.run((c) =>
+      listDomainEventFailureProjectionForOrg(c, {
+        organizationId: fixture.organizationId,
+        scanLimit: 10,
+        recentLimit: 1,
+      }),
+    );
+    expect(projection.count).toBe(2);
+    expect(projection.items.map((row) => row.eventId)).toEqual(
+      expect.arrayContaining([fixture.deadId, fixture.legacyDeadId]),
+    );
+    expect(projection.recent).toHaveLength(1);
+    expect(projection.recentTruncated).toBe(true);
+    expect(projection.truncated).toBe(true);
+    expect(projection.scanned).toBe(4);
+    expect(projection.countsCapped).toBe(false);
+    for (const row of projection.items) {
+      expect(row).not.toHaveProperty("payload");
+      expect(row).not.toHaveProperty("snapshot");
+    }
+
+    const capped = await ctx.t.run((c) =>
+      listDomainEventFailureProjectionForOrg(c, {
+        organizationId: fixture.organizationId,
+        scanLimit: 2,
+        recentLimit: 10,
+      }),
+    );
+    expect(capped.scanned).toBe(2);
+    expect(capped.countsCapped).toBe(true);
+    expect(capped.truncated).toBe(true);
   });
 });

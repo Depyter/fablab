@@ -4,9 +4,12 @@
 // (legacy rows missing sequence count as 0) and writes one row per lane from
 // `lanesForEventType`. Mixed events are lane-split into rows sharing the same
 // sequence so state projection and best-effort effects can fail independently.
+import { internal } from "../../_generated/api";
 import type { Id } from "../../_generated/dataModel";
 import type { MutationCtx } from "../../_generated/server";
 import { lanesForEventType } from "./lanes";
+
+const OUTBOX_WAKEUP_DELAY_MS = 1_000;
 
 /** Input accepted by `emitDomainEvent`. */
 export interface EmitDomainEventInput {
@@ -40,7 +43,7 @@ async function nextAggregateSequence(
  * treated as sequence 0 so the next emitted version starts at 1.
  */
 export async function emitDomainEvent(
-  ctx: Pick<MutationCtx, "db">,
+  ctx: Pick<MutationCtx, "db"> & Partial<Pick<MutationCtx, "scheduler">>,
   event: EmitDomainEventInput,
 ): Promise<void> {
   const payload = JSON.stringify(event.payload);
@@ -63,5 +66,12 @@ export async function emitDomainEvent(
       sequence,
       lane,
     });
+  }
+  if (ctx.scheduler) {
+    await ctx.scheduler.runAfter(
+      OUTBOX_WAKEUP_DELAY_MS,
+      internal.bookings.outbox.processDomainEvents,
+      {},
+    );
   }
 }

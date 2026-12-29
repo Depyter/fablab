@@ -36,17 +36,18 @@ export const createOrganization = authzMutation({
 });
 
 export const listMyOrganizations = authzQuery({
-  args: {},
-  handler: async (ctx) => {
+  args: { limit: v.optional(v.number()) },
+  handler: async (ctx, args) => {
     return await listMyOrganizationsService(ctx, {
       userProfileId: ctx.actor.profile._id,
+      limit: args.limit,
     });
   },
 });
 
 export const getOrganization = authzQuery({
   args: {},
-  handler: async (ctx) => {
+  handler: (ctx) => {
     return getOrganizationForActor(ctx.actor);
   },
 });
@@ -62,7 +63,7 @@ export const updateOrganization = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.update");
-    return await updateOrganizationService(ctx, {
+    await updateOrganizationService(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
       ...args,
@@ -75,7 +76,7 @@ export const archiveOrganization = authzMutation({
   handler: async (ctx) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.archive");
-    return await archiveOrganizationService(ctx, {
+    await archiveOrganizationService(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
     });

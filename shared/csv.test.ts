@@ -97,14 +97,25 @@ describe("csv kernel", () => {
           tab: "\tcell",
           cr: "\rcell",
           negativeNumber: -5,
+          negativeDecimal: -12.34,
           safe: "plain",
         },
       ],
-      ["eq", "plus", "minus", "at", "tab", "cr", "negativeNumber", "safe"],
+      [
+        "eq",
+        "plus",
+        "minus",
+        "at",
+        "tab",
+        "cr",
+        "negativeNumber",
+        "negativeDecimal",
+        "safe",
+      ],
     );
     expect(csv).toBe(
-      "eq,plus,minus,at,tab,cr,negativeNumber,safe\r\n" +
-        "'=1+1,'+cmd,'-2+3,'@SUM(A1),'\tcell,\"'\rcell\",'-5,plain\r\n",
+      "eq,plus,minus,at,tab,cr,negativeNumber,negativeDecimal,safe\r\n" +
+        "'=1+1,'+cmd,'-2+3,'@SUM(A1),'\tcell,\"'\rcell\",-5,-12.34,plain\r\n",
     );
     const parsed = parseCsv(csv);
     expect(parsed[1]).toEqual([
@@ -114,9 +125,68 @@ describe("csv kernel", () => {
       "'@SUM(A1)",
       "'\tcell",
       "'\rcell",
-      "'-5",
+      "-5",
+      "-12.34",
       "plain",
     ]);
+  });
+
+  it("keeps plain negative numeric literals while neutralizing numeric-prefixed formulas", () => {
+    const csv = toCsv(
+      [
+        {
+          number: -5,
+          stringNumber: "-12.34",
+          negSciLarge: -1e21,
+          negSciSmall: -1e-7,
+          negSciString: "-1e5",
+          negSciBad: "-1e+cmd",
+          minusCommand: "-1+cmd",
+          minusAt: "-@A1",
+          eqSci: "=1e5",
+          plusSci: "+1e5",
+          spacedCommand: " -cmd",
+          spacedFormula: " =1",
+        },
+      ],
+      [
+        "number",
+        "stringNumber",
+        "negSciLarge",
+        "negSciSmall",
+        "negSciString",
+        "negSciBad",
+        "minusCommand",
+        "minusAt",
+        "eqSci",
+        "plusSci",
+        "spacedCommand",
+        "spacedFormula",
+      ],
+    );
+    expect(csv).toBe(
+      "number,stringNumber,negSciLarge,negSciSmall,negSciString,negSciBad,minusCommand,minusAt,eqSci,plusSci,spacedCommand,spacedFormula\r\n" +
+        "-5,-12.34,-1e+21,-1e-7,-1e5,'-1e+cmd,'-1+cmd,'-@A1,'=1e5,'+1e5,' -cmd,' =1\r\n",
+    );
+  });
+
+  it("applies formula mitigation to headers and handles prototype-named keys safely", () => {
+    expect(toCsv([], ["=evil"])).toBe("'=evil\r\n");
+    expect(toCsv([], [" =evil", "\t=evil"])).toBe("' =evil,'\t=evil\r\n");
+    expect(toCsv([], ["a,b", 'q"q', "line\nbreak"])).toBe(
+      '"a,b","q""q","line\nbreak"\r\n',
+    );
+    const inherited = Object.create({ a: "inherited" }) as Record<
+      string,
+      CsvCell
+    >;
+    inherited.b = "own";
+    expect(toCsv([inherited], ["a", "b"])).toBe("a,b\r\n,own\r\n");
+    const ownProto = JSON.parse('{"__proto__":"own"}') as Record<
+      string,
+      CsvCell
+    >;
+    expect(toCsv([ownProto], ["__proto__"])).toBe("__proto__\r\nown\r\n");
   });
 
   it("mitigates formulas after leading whitespace/control and unicode", () => {
@@ -171,9 +241,10 @@ describe("csv kernel", () => {
     ).toThrow(/must be an object/);
   });
 
-  it("property: parser round-trip preserves mitigated cell strings", () => {
+  it("property: parser round-trip preserves mitigated cell strings", async () => {
     const expectsFormulaPrefix = (text: string): boolean => {
       if (text.length === 0) return false;
+      if (/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(text)) return false;
       for (const char of text) {
         if (char === "\t" || char === "\r" || char === "\n") return true;
         if (/^[\s\p{Cc}\p{Cf}]$/u.test(char)) continue;
@@ -188,7 +259,7 @@ describe("csv kernel", () => {
       fc.constant(null),
       fc.constant(undefined),
     );
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.array(fc.record({ a: cell, b: cell, c: cell }), { maxLength: 8 }),
         (rows) => {

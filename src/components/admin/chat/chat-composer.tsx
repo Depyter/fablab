@@ -1,7 +1,7 @@
 import { api } from "@convex/_generated/api";
 import type { Id } from "@convex/_generated/dataModel";
 import { convexQuery } from "@convex-dev/react-query";
-import { useQuery } from "@tanstack/react-query";
+import { useQueries } from "@tanstack/react-query";
 import { useAction, useMutation } from "convex/react";
 import {
   File as FileIcon,
@@ -11,8 +11,22 @@ import {
   Send,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type SubmitEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
+import { cleanErrorMessage as chatErrorMessage } from "@/components/admin/shared/errors";
+import {
+  COMPOSER_STATUS_CHECK_ERROR_MESSAGE,
+  canSendComposer,
+  resolveComposerModeration,
+  shouldShowComposerStatusError,
+} from "@/components/admin/shared/moderation-ui";
 import { Button } from "@/components/ui/button";
 import {
   InputGroup,
@@ -22,7 +36,6 @@ import {
 } from "@/components/ui/input-group";
 import { cn } from "@/lib/utils";
 import { formatFileSize, resolveUploadType } from "./chat-utils";
-import { chatErrorMessage } from "./errors";
 
 const MAX_ATTACHMENTS = 10;
 const MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024;
@@ -78,9 +91,9 @@ function uploadToStorage(
             typeof parsed === "object" &&
             parsed !== null &&
             "storageId" in parsed &&
-            typeof (parsed as { storageId: unknown }).storageId === "string"
+            typeof parsed.storageId === "string"
           ) {
-            resolve((parsed as { storageId: string }).storageId);
+            resolve(parsed.storageId);
           } else {
             reject(new Error("Upload response missing storageId"));
           }
@@ -222,9 +235,12 @@ export function ChatComposer({
     [pending],
   );
 
-  const statusesQuery = useQuery({
-    ...convexQuery(api.filesGateway.files.getFileStatuses, { fileIds }),
-    enabled: fileIds.length > 0,
+  const statusQueries = useQueries({
+    queries: fileIds.map((fileId) =>
+      convexQuery(api.filesGateway.files.getFileStatuses, {
+        fileIds: [fileId],
+      }),
+    ),
   });
 
   const releasePreview = useCallback((url: string | null) => {
@@ -245,36 +261,42 @@ export function ChatComposer({
     };
   }, []);
 
-  useEffect(() => {
-    const statuses = statusesQuery.data;
-    if (!statuses || statuses.length === 0) return;
-    const byId = new Map(statuses.map((status) => [status.fileId, status]));
-    setPending((prev) => {
-      let changed = false;
-      const next = prev.map((attachment) => {
-        if (!attachment.fileId || attachment.status !== "moderating") {
-          return attachment;
-        }
-        const status = byId.get(attachment.fileId);
-        if (!status) return attachment;
-        if (status.eligible && status.moderationStatus !== "flagged") {
-          changed = true;
-          return { ...attachment, status: "ready" as const };
-        }
-        if (status.moderationStatus === "pending") return attachment;
-        changed = true;
-        return {
-          ...attachment,
-          status: "blocked" as const,
-          error:
-            status.moderationStatus === "flagged"
-              ? "Removed by content moderation."
-              : "Attachments aren’t available because moderation isn’t configured on this deployment.",
-        };
-      });
-      return changed ? next : prev;
+  const statusQueryByFileId = new Map(
+    fileIds.map((fileId, index) => [fileId, statusQueries[index]]),
+  );
+  const anyStatusQueryFailed = statusQueries.some((query) => query.isError);
+  const attachments: Array<PendingAttachment> = pending.map((attachment) => {
+    if (!attachment.fileId || attachment.status !== "moderating") {
+      return attachment;
+    }
+    const query = statusQueryByFileId.get(attachment.fileId);
+    if (!query) {
+      return attachment;
+    }
+    const statusQueryLoaded = !query.isPending && query.data !== undefined;
+    if (!query.isError && !statusQueryLoaded) {
+      return attachment;
+    }
+    const status = query.data?.find((row) => row.fileId === attachment.fileId);
+    const hasResolvedModeration =
+      status !== undefined && status.moderationStatus !== "pending";
+    const outcome = resolveComposerModeration({
+      statusQueryFailed: query.isError && !hasResolvedModeration,
+      statusQueryLoaded,
+      status,
     });
-  }, [statusesQuery.data]);
+    if (outcome.state === "ready") {
+      return { ...attachment, status: "ready" };
+    }
+    if (outcome.state === "pending") {
+      return attachment;
+    }
+    return {
+      ...attachment,
+      status: "blocked",
+      error: outcome.message,
+    };
+  });
 
   const uploadFile = useCallback(
     async (file: File) => {
@@ -376,25 +398,26 @@ export function ChatComposer({
     );
   };
 
-  const uploadingOrModerating = pending.some(
+  const uploadingOrModerating = attachments.some(
     (attachment) =>
       attachment.status === "uploading" || attachment.status === "moderating",
   );
-  const readyAttachments = pending.filter(
-    (attachment) =>
-      attachment.status === "ready" && attachment.fileId !== undefined,
+  const readyAttachmentFileIds = attachments.flatMap((attachment) =>
+    attachment.status === "ready" && attachment.fileId !== undefined
+      ? [attachment.fileId]
+      : [],
   );
-  const canSend =
-    !sending &&
-    !uploadingOrModerating &&
-    (text.trim().length > 0 || readyAttachments.length > 0);
+  const canSend = canSendComposer({
+    sending,
+    uploadingOrModerating,
+    hasText: text.trim().length > 0,
+    readyAttachmentCount: readyAttachmentFileIds.length,
+  });
 
   const handleSend = async () => {
     if (!canSend) return;
     const content = text.trim();
-    const attachmentFileIds = readyAttachments.map(
-      (attachment) => attachment.fileId,
-    ) as Array<Id<"fileRecords">>;
+    const attachmentFileIds = readyAttachmentFileIds;
     const attemptKey = `${content}|${attachmentFileIds.join(",")}`;
     if (lastAttemptRef.current?.key !== attemptKey) {
       lastAttemptRef.current = { key: attemptKey, requestId: requestId() };
@@ -429,7 +452,7 @@ export function ChatComposer({
     }
   };
 
-  const handleSubmit = (event: React.FormEvent) => {
+  const handleSubmit = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     void handleSend();
   };
@@ -464,12 +487,12 @@ export function ChatComposer({
       onDrop={handledDrop}
       className="grid gap-2 border-t border-border bg-card px-3 py-2.5 sm:px-4 sm:py-3"
     >
-      {pending.length > 0 ? (
+      {attachments.length > 0 ? (
         <ul
           aria-label="Pending attachments"
           className="grid max-h-40 gap-2 overflow-y-auto sm:grid-cols-2"
         >
-          {pending.map((attachment) => (
+          {attachments.map((attachment) => (
             <AttachmentChip
               key={attachment.localId}
               attachment={attachment}
@@ -553,6 +576,13 @@ export function ChatComposer({
       {uploadingOrModerating ? (
         <p className="text-xs text-muted-foreground" role="status">
           Waiting for attachments to finish before sending…
+        </p>
+      ) : shouldShowComposerStatusError({
+          statusQueryFailed: anyStatusQueryFailed,
+          attachments,
+        }) ? (
+        <p className="text-xs text-destructive" role="alert">
+          {COMPOSER_STATUS_CHECK_ERROR_MESSAGE}
         </p>
       ) : null}
     </form>

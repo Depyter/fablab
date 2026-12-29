@@ -2,15 +2,11 @@ import { afterEach, describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import {
-  createDohResolver,
-  type HostResolver,
-} from "../convex/lib/providers/egress";
-import {
   authorizeWebhookDelivery,
   cancelWebhookDelivery,
   claimDueWebhookDeliveries,
   recordWebhookDeliveryResult,
-  setWebhookDeliveryEgressForTests,
+  setWebhookDeliveryFetchForTests,
   WEBHOOK_DELIVERY_CONFIG,
 } from "../convex/webhooks/service/delivery";
 import {
@@ -20,10 +16,7 @@ import {
   WEBHOOK_EVENT_ID_HEADER,
   WEBHOOK_SIGNATURE_HEADER,
 } from "../shared/webhook";
-import {
-  installDeterministicWebhookEgressForTests,
-  setupUsers,
-} from "./helper";
+import { setupUsers } from "./helper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 
@@ -62,6 +55,7 @@ async function seedDelivery(
     eventId: string;
     nextAttemptAt: number;
     payload?: string;
+    leaseUntil?: number;
   },
 ): Promise<Id<"webhookDeliveries">> {
   return await ctx.t.run((c) =>
@@ -74,12 +68,13 @@ async function seedDelivery(
       status: "pending",
       attempts: 0,
       nextAttemptAt: args.nextAttemptAt,
+      ...(args.leaseUntil !== undefined ? { leaseUntil: args.leaseUntil } : {}),
     }),
   );
 }
 
 afterEach(() => {
-  installDeterministicWebhookEgressForTests();
+  setWebhookDeliveryFetchForTests(null);
 });
 
 describe("webhooks delivery service contract", () => {
@@ -210,34 +205,31 @@ describe("webhooks delivery service contract", () => {
     ).toBe("booking.created operator cancelled");
   });
 
-  test("dispatch runs URL/DNS egress gate at send time and blocks private resolved addresses", async () => {
+  test("dispatch re-validates endpoint URL at send time and skips fetch for blocked private literals", async () => {
     const ctx = await setupUsers();
     const now = Date.now() + 2_000_000;
     const { organizationId, endpointId } = await setupWebhookFixture(
       ctx,
-      "W1ab Egress Contract Org",
+      "W1ab URL Defense-in-Depth Org",
       "https://webhook.example.com/w1ab",
+    );
+    // Simulate a legacy/corrupted private URL stored in DB: dispatch must fail
+    // closed via validateWebhookUrl before invoking fetch.
+    await ctx.t.run((c) =>
+      c.db.patch("webhookEndpoints", endpointId, {
+        url: "https://127.0.0.1/internal",
+      }),
     );
     const deliveryId = await seedDelivery(ctx, {
       organizationId,
       endpointId,
-      eventId: "w1ab-egress-evt",
+      eventId: "w1ab-url-blocked-evt",
       nextAttemptAt: now,
     });
-    const resolvedHosts: string[] = [];
     let fetchCalls = 0;
-    const blockedResolver: HostResolver = {
-      resolve: async (hostname) => {
-        resolvedHosts.push(hostname);
-        return ["93.184.216.34", "10.0.0.5"];
-      },
-    };
-    setWebhookDeliveryEgressForTests({
-      resolver: blockedResolver,
-      fetchImpl: async () => {
-        fetchCalls++;
-        return new Response("should not send", { status: 200 });
-      },
+    setWebhookDeliveryFetchForTests(async () => {
+      fetchCalls++;
+      return new Response("should not send", { status: 200 });
     });
 
     const result = await ctx.t.action(
@@ -251,16 +243,15 @@ describe("webhooks delivery service contract", () => {
       deadLettered: 0,
       cancelled: 0,
     });
-    expect(resolvedHosts).toEqual(["webhook.example.com"]);
     expect(fetchCalls).toBe(0);
     const row = await ctx.t.run((c) =>
       c.db.get("webhookDeliveries", deliveryId),
     );
     expect(row).toMatchObject({ status: "failed", attempts: 1 });
-    expect(row?.lastError).toMatch(/blocked/);
+    expect(row?.lastError).toMatch(/Invalid webhook URL/);
   });
 
-  test("dispatch uses injected resolver for public addresses and sends the signed envelope", async () => {
+  test("dispatch sends signed envelope with manual redirects and sanitizes transport errors", async () => {
     const ctx = await setupUsers();
     const now = Date.now() + 3_000_000;
     const endpointUrl = "https://webhook.example.com/w1ab-success";
@@ -275,19 +266,10 @@ describe("webhooks delivery service contract", () => {
       eventId: "w1ab-egress-success",
       nextAttemptAt: now,
     });
-    const resolvedHosts: string[] = [];
     let captured: { url: string; init: RequestInit | undefined } | undefined;
-    setWebhookDeliveryEgressForTests({
-      resolver: {
-        resolve: async (hostname) => {
-          resolvedHosts.push(hostname);
-          return ["93.184.216.34"];
-        },
-      },
-      fetchImpl: async (input, init) => {
-        captured = { url: String(input), init };
-        return new Response(null, { status: 204 });
-      },
+    setWebhookDeliveryFetchForTests(async (input, init) => {
+      captured = { url: String(input), init };
+      return new Response(null, { status: 204 });
     });
 
     const result = await ctx.t.action(
@@ -301,7 +283,6 @@ describe("webhooks delivery service contract", () => {
       deadLettered: 0,
       cancelled: 0,
     });
-    expect(resolvedHosts).toEqual(["webhook.example.com"]);
     expect(
       await ctx.t.run((c) => c.db.get("webhookDeliveries", deliveryId)),
     ).toMatchObject({ status: "delivered", attempts: 1 });
@@ -357,121 +338,272 @@ describe("webhooks delivery service contract", () => {
       }),
       "signature rejects a tampered body",
     ).toBe(false);
-  });
 
-  test("dispatch with a DoH resolver blocks private answers and skips target fetch", async () => {
-    const ctx = await setupUsers();
-    const now = Date.now() + 4_000_000;
-    const { organizationId, endpointId } = await setupWebhookFixture(
-      ctx,
-      "W1ab DoH Blocked Org",
-      "https://webhook.example.com/w1ab-doh-blocked",
-    );
-    const deliveryId = await seedDelivery(ctx, {
+    // 3xx redirects are rejected without following, and thrown errors carrying
+    // tokens/emails are sanitized before persistence and audit.
+    const redirectDeliveryId = await seedDelivery(ctx, {
       organizationId,
       endpointId,
-      eventId: "w1ab-doh-blocked-evt",
-      nextAttemptAt: now,
+      eventId: "w1ab-redirect-evt",
+      nextAttemptAt: now + 10_000,
     });
-    let dohCalls = 0;
-    let targetFetchCalls = 0;
-    const dohResolver = createDohResolver({
-      fetchImpl: async (input) => {
-        dohCalls++;
-        const type = new URL(String(input)).searchParams.get("type");
-        return new Response(
-          JSON.stringify({
-            Status: 0,
-            Answer:
-              type === "A"
-                ? [
-                    {
-                      name: "webhook.example.com",
-                      type: 1,
-                      data: "192.168.1.10",
-                    },
-                  ]
-                : [],
-          }),
-          { status: 200 },
-        );
-      },
-    });
-    setWebhookDeliveryEgressForTests({
-      resolver: dohResolver,
-      fetchImpl: async () => {
-        targetFetchCalls++;
-        return new Response("should not send", { status: 200 });
-      },
-    });
-
-    const result = await ctx.t.action(
-      internal.webhooks.delivery.dispatchDueWebhookDeliveries,
-      { limit: 5, now },
+    setWebhookDeliveryFetchForTests(
+      async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: "https://127.0.0.1/secret" },
+        }),
     );
-    expect(result).toMatchObject({
+    const redirectResult = await ctx.t.action(
+      internal.webhooks.delivery.dispatchDueWebhookDeliveries,
+      { limit: 5, now: now + 10_000 },
+    );
+    expect(redirectResult).toMatchObject({
       processed: 1,
       delivered: 0,
       failed: 1,
-      deadLettered: 0,
-      cancelled: 0,
     });
-    expect(dohCalls).toBe(2);
-    expect(targetFetchCalls).toBe(0);
-    const row = await ctx.t.run((c) =>
-      c.db.get("webhookDeliveries", deliveryId),
+    const redirectRow = await ctx.t.run((c) =>
+      c.db.get("webhookDeliveries", redirectDeliveryId),
     );
-    expect(row).toMatchObject({ status: "failed", attempts: 1 });
-    expect(row?.lastError).toMatch(/blocked/);
+    expect(redirectRow?.lastError).toBe("Redirect not allowed (HTTP 302)");
+
+    const secretErrDeliveryId = await seedDelivery(ctx, {
+      organizationId,
+      endpointId,
+      eventId: "w1ab-secret-err-evt",
+      nextAttemptAt: now + 20_000,
+    });
+    setWebhookDeliveryFetchForTests(async () => {
+      throw new Error(
+        "connect failed token=TOPSECRET123 for admin@example.com",
+      );
+    });
+    await ctx.t.action(
+      internal.webhooks.delivery.dispatchDueWebhookDeliveries,
+      { limit: 5, now: now + 20_000 },
+    );
+    const errRow = await ctx.t.run((c) =>
+      c.db.get("webhookDeliveries", secretErrDeliveryId),
+    );
+    expect(errRow?.lastError).toContain("token=[redacted]");
+    expect(errRow?.lastError).not.toContain("TOPSECRET123");
+    expect(errRow?.lastError).not.toContain("admin@example.com");
   });
 
-  test("dispatch fails closed without target fetch when DoH resolution fails", async () => {
+  test("cancelWebhookDelivery clamps blank and overlong reasons and rejects missing or mismatched lease tokens", async () => {
     const ctx = await setupUsers();
     const now = Date.now() + 5_000_000;
     const { organizationId, endpointId } = await setupWebhookFixture(
       ctx,
-      "W1ab DoH Failure Org",
-      "https://webhook.example.com/w1ab-doh-failure",
+      "Cancel Reason Clamping Org",
     );
-    const deliveryId = await seedDelivery(ctx, {
+
+    const missingDeliveryId = await seedDelivery(ctx, {
       organizationId,
       endpointId,
-      eventId: "w1ab-doh-failure-evt",
+      eventId: "cancel-missing",
       nextAttemptAt: now,
     });
-    let dohCalls = 0;
-    let targetFetchCalls = 0;
-    const dohResolver = createDohResolver({
-      fetchImpl: async () => {
-        dohCalls++;
-        throw new Error("doh network unavailable");
-      },
-    });
-    setWebhookDeliveryEgressForTests({
-      resolver: dohResolver,
-      fetchImpl: async () => {
-        targetFetchCalls++;
-        return new Response("should not send", { status: 200 });
-      },
-    });
+    await ctx.t.run((c) => c.db.delete("webhookDeliveries", missingDeliveryId));
 
-    const result = await ctx.t.action(
-      internal.webhooks.delivery.dispatchDueWebhookDeliveries,
-      { limit: 5, now },
-    );
-    expect(result).toMatchObject({
-      processed: 1,
-      delivered: 0,
-      failed: 1,
-      deadLettered: 0,
-      cancelled: 0,
+    expect(
+      await ctx.t.mutation(internal.webhooks.delivery.cancelWebhookDelivery, {
+        deliveryId: missingDeliveryId,
+        leaseToken: 1,
+        reason: "missing",
+      }),
+    ).toEqual({ cancelled: false });
+
+    const mismatchId = await seedDelivery(ctx, {
+      organizationId,
+      endpointId,
+      eventId: "cancel-mismatch",
+      nextAttemptAt: now,
+      leaseUntil: 8100,
     });
-    expect(dohCalls).toBeGreaterThan(0);
-    expect(targetFetchCalls).toBe(0);
-    const row = await ctx.t.run((c) =>
-      c.db.get("webhookDeliveries", deliveryId),
+    expect(
+      await ctx.t.mutation(internal.webhooks.delivery.cancelWebhookDelivery, {
+        deliveryId: mismatchId,
+        leaseToken: 8199,
+        reason: "mismatch",
+      }),
+    ).toEqual({ cancelled: false });
+
+    const blankReasonId = await seedDelivery(ctx, {
+      organizationId,
+      endpointId,
+      eventId: "cancel-blank",
+      nextAttemptAt: now,
+      leaseUntil: 8200,
+    });
+    expect(
+      await ctx.t.mutation(internal.webhooks.delivery.cancelWebhookDelivery, {
+        deliveryId: blankReasonId,
+        leaseToken: 8200,
+        reason: "   ",
+      }),
+    ).toEqual({ cancelled: true });
+
+    const longReasonId = await seedDelivery(ctx, {
+      organizationId,
+      endpointId,
+      eventId: "cancel-long",
+      nextAttemptAt: now,
+      leaseUntil: 8300,
+    });
+    expect(
+      await ctx.t.mutation(internal.webhooks.delivery.cancelWebhookDelivery, {
+        deliveryId: longReasonId,
+        leaseToken: 8300,
+        reason: "r".repeat(400),
+      }),
+    ).toEqual({ cancelled: true });
+
+    const audits = await ctx.t.run((c) =>
+      c.db
+        .query("auditEvents")
+        .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
+        .collect(),
     );
-    expect(row).toMatchObject({ status: "failed", attempts: 1 });
-    expect(row?.lastError).toMatch(/doh network unavailable/);
+    expect(
+      audits.find(
+        (a) =>
+          a.action === "webhookDelivery.cancelled" &&
+          a.targetId === blankReasonId,
+      )?.details,
+    ).toBe("booking.created Cancelled");
+    expect(
+      audits.find(
+        (a) =>
+          a.action === "webhookDelivery.cancelled" &&
+          a.targetId === longReasonId,
+      )?.details,
+    ).toBe(`booking.created ${"r".repeat(300)}`);
+  });
+
+  test("claim and authorize cancel archived-org and missing-org deliveries with exact reasons and audits", async () => {
+    const ctx = await setupUsers();
+    const now = Date.now() + 2_000_000;
+
+    // 1. Claim cancels archived-org delivery.
+    const archivedOrgFixture = await setupWebhookFixture(
+      ctx,
+      "Archived Claim Org",
+    );
+    const archivedClaimDelivery = await seedDelivery(ctx, {
+      organizationId: archivedOrgFixture.organizationId,
+      endpointId: archivedOrgFixture.endpointId,
+      eventId: "archived-claim",
+      nextAttemptAt: now,
+    });
+    await ctx.t.run((c) =>
+      c.db.patch("organizations", archivedOrgFixture.organizationId, {
+        status: "archived",
+      }),
+    );
+    expect(
+      await ctx.t.run((c) => claimDueWebhookDeliveries(c, { limit: 5, now })),
+    ).toEqual({ deliveries: [], endpoints: [], cancelled: 1 });
+    expect(
+      await ctx.t.run((c) =>
+        c.db.get("webhookDeliveries", archivedClaimDelivery),
+      ),
+    ).toBeNull();
+    const archivedAudits = await ctx.t.run((c) =>
+      c.db
+        .query("auditEvents")
+        .withIndex("by_org", (q) =>
+          q.eq("organizationId", archivedOrgFixture.organizationId),
+        )
+        .collect(),
+    );
+    expect(
+      archivedAudits.find(
+        (row) =>
+          row.action === "webhookDelivery.cancelled" &&
+          row.targetId === archivedClaimDelivery,
+      )?.details,
+    ).toBe("booking.created Organization archived");
+
+    // 2. Claim cancels missing-org delivery.
+    const missingOrgFixture = await setupWebhookFixture(
+      ctx,
+      "Missing Claim Org",
+    );
+    const missingClaimDelivery = await seedDelivery(ctx, {
+      organizationId: missingOrgFixture.organizationId,
+      endpointId: missingOrgFixture.endpointId,
+      eventId: "missing-claim",
+      nextAttemptAt: now,
+    });
+    await ctx.t.run((c) =>
+      c.db.delete("organizations", missingOrgFixture.organizationId),
+    );
+    expect(
+      await ctx.t.run((c) => claimDueWebhookDeliveries(c, { limit: 5, now })),
+    ).toEqual({ deliveries: [], endpoints: [], cancelled: 1 });
+    const missingAudits = await ctx.t.run((c) =>
+      c.db
+        .query("auditEvents")
+        .withIndex("by_org", (q) =>
+          q.eq("organizationId", missingOrgFixture.organizationId),
+        )
+        .collect(),
+    );
+    expect(
+      missingAudits.find(
+        (row) =>
+          row.action === "webhookDelivery.cancelled" &&
+          row.targetId === missingClaimDelivery,
+      )?.details,
+    ).toBe("booking.created Organization not found");
+
+    // 3. Authorize cancels archived-org and missing-org deliveries after claim.
+    for (const mode of ["archived", "missing"] as const) {
+      const f = await setupWebhookFixture(ctx, `Authorize ${mode} Org`);
+      const deliveryId = await seedDelivery(ctx, {
+        organizationId: f.organizationId,
+        endpointId: f.endpointId,
+        eventId: `auth-${mode}`,
+        nextAttemptAt: now,
+      });
+      const claimed = await ctx.t.run((c) =>
+        claimDueWebhookDeliveries(c, { limit: 5, now }),
+      );
+      const lease = claimed.deliveries[0]?.leaseUntil;
+      if (lease === undefined) throw new Error("claimed delivery missing");
+      if (mode === "archived") {
+        await ctx.t.run((c) =>
+          c.db.patch("organizations", f.organizationId, { status: "archived" }),
+        );
+      } else {
+        await ctx.t.run((c) => c.db.delete("organizations", f.organizationId));
+      }
+      const expectedReason =
+        mode === "archived"
+          ? "Organization archived"
+          : "Organization not found";
+      expect(
+        await ctx.t.run((c) =>
+          authorizeWebhookDelivery(c, {
+            deliveryId,
+            endpointId: f.endpointId,
+            eventType: "booking.created",
+            snapshotUrl: "https://example.org/w1ab-hook",
+            snapshotSecret: SECRET,
+            leaseToken: lease,
+          }),
+        ),
+      ).toEqual({
+        proceed: false,
+        cancelled: true,
+        stale: false,
+        reason: expectedReason,
+      });
+      expect(
+        await ctx.t.run((c) => c.db.get("webhookDeliveries", deliveryId)),
+      ).toBeNull();
+    }
   });
 });

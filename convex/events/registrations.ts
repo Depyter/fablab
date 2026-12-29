@@ -149,7 +149,7 @@ export const confirmRegistration = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "session.manage");
-    return await confirmRegistrationService(ctx, {
+    await confirmRegistrationService(ctx, {
       organizationId: org._id,
       registrationId: args.registrationId,
       actorProfileId: ctx.actor.profile._id,
@@ -162,7 +162,7 @@ export const checkInRegistration = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "session.manage");
-    return await checkInRegistrationService(ctx, {
+    await checkInRegistrationService(ctx, {
       organizationId: org._id,
       registrationId: args.registrationId,
       actorProfileId: ctx.actor.profile._id,
@@ -175,7 +175,7 @@ export const markAttendedRegistration = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "session.manage");
-    return await markAttendedRegistrationService(ctx, {
+    await markAttendedRegistrationService(ctx, {
       organizationId: org._id,
       registrationId: args.registrationId,
       actorProfileId: ctx.actor.profile._id,
@@ -188,7 +188,7 @@ export const markNoShowRegistration = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "session.manage");
-    return await markNoShowRegistrationService(ctx, {
+    await markNoShowRegistrationService(ctx, {
       organizationId: org._id,
       registrationId: args.registrationId,
       actorProfileId: ctx.actor.profile._id,
@@ -197,7 +197,10 @@ export const markNoShowRegistration = authzMutation({
 });
 
 export const listRegistrationsForOccurrence = authzQuery({
-  args: { occurrenceId: v.id("occurrences") },
+  args: {
+    occurrenceId: v.id("occurrences"),
+    limit: v.optional(v.number()),
+  },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     return await listRegistrationsForOccurrenceService(ctx, {
@@ -205,18 +208,20 @@ export const listRegistrationsForOccurrence = authzQuery({
       occurrenceId: args.occurrenceId,
       viewerProfileId: ctx.actor.profile._id,
       viewerIsStaff: actorIsStaffTier(ctx.actor),
+      limit: args.limit,
     });
   },
 });
 
 export const getMyRegistrations = authzQuery({
-  args: {},
-  handler: async (ctx) => {
+  args: { limit: v.optional(v.number()) },
+  handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
     return await getMyRegistrationsService(ctx, {
       organizationId: org._id,
       participantProfileId: ctx.actor.profile._id,
+      limit: args.limit,
     });
   },
 });

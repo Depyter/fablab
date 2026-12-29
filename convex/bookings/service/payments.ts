@@ -10,7 +10,7 @@
 // files-gateway service, and booking lookups through the bookings service.
 // Bookings, payments, and payment-intent table access stays local to bookings.
 import { ConvexError } from "convex/values";
-import { assertCents } from "../../../shared/money";
+import { assertCents, currencyExponent } from "../../../shared/money";
 import { assertPaymentAmountWithinRemaining } from "../../../shared/paymentProvider";
 import { evaluateTransition } from "../../../shared/workflowEngine";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -20,27 +20,33 @@ import {
   claimGatewayFileIds,
   releaseGatewayFileClaimsByStorageIds,
 } from "../../filesGateway/service";
+import { getOrganizationById } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
-import { emitDomainEvent } from "../events";
+import { resolveSortOrder } from "../../lib/invariants";
+import { emitDomainEvent } from "../../outbox/service";
 import {
+  listPaymentDocsPageByBooking,
   loadBooking,
   MAX_BOOKING_CHILD_ROWS,
   MAX_BOOKING_REFERENCE_ROWS,
 } from "./bookingsManage";
 import { BOOKING_WORKFLOWS, transitionBooking } from "./lifecycle";
-import { buildPaymentDto } from "./paymentDto";
+import { buildPaymentDto, type PaymentDto } from "./paymentDto";
 import {
   assertReferenceNotReservedByIntent,
   resolvePaymentScanLimit,
   scanBookingPaymentLedger,
   scanBookingRefundGuard,
-  sumCommittedPaymentsByBooking,
   sumRecordedPaymentsByBooking,
   sumReservedIntentCentsByBooking,
 } from "./paymentMath";
 
-export { sumCommittedPayments, sumRecordedPayments } from "./paymentMath";
+export {
+  sumCommittedPayments,
+  sumRecordedPayments,
+  sumRecordedPaymentsByBooking,
+} from "./paymentMath";
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 type ReadStorageCtx = Pick<QueryCtx, "db" | "storage">;
@@ -89,10 +95,7 @@ export async function listPaymentDocsByOrg(
   args: ListPaymentDocsByOrgArgs,
 ): Promise<Array<Doc<"payments">>> {
   const limit = resolvePaymentScanLimit(args.limit);
-  const order = args.order ?? "asc";
-  if (order !== "asc" && order !== "desc") {
-    throw new ConvexError("order must be asc or desc");
-  }
+  const order = resolveSortOrder(args.order);
   const status = args.status;
   const kind = args.kind;
   if (status === undefined && kind !== undefined) {
@@ -164,31 +167,30 @@ export async function listUnverifiedPaymentDocsForOrg(
 
 /**
  * List raw payment/refund rows for a booking, scoped to its organization and
- * ordered ascending by creation/index order. Cross-domain callers should use
- * this source helper instead of querying the `payments` table directly.
- * Listing helper only: it fails closed past `MAX_BOOKING_CHILD_ROWS` because
- * callers materialize DTOs. Internal money aggregates must NOT use it; they
- * stream via the paymentMath booking scans instead.
+ * ordered ascending by creation/index order. Returns a bounded first page of
+ * up to `MAX_BOOKING_CHILD_ROWS` rows without crashing past the cap; callers
+ * needing subsequent pages should use `listPaymentDocsPageByBooking`, and
+ * money aggregates should stream via `paymentMath` helpers.
  */
 export async function listPaymentsByBooking(
   ctx: DbCtx,
   args: {
     organizationId: Id<"organizations">;
     bookingId: Id<"bookings">;
+    limit?: number;
   },
 ): Promise<Array<Doc<"payments">>> {
-  const rows = assertBoundedRows(
-    await ctx.db
-      .query("payments")
-      .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
-      .order("asc")
-      .take(MAX_BOOKING_CHILD_ROWS + 1),
-    MAX_BOOKING_CHILD_ROWS,
-    "Booking payments",
-  );
-  return rows.filter(
-    (payment) => payment.organizationId === args.organizationId,
-  );
+  const limit =
+    args.limit === undefined
+      ? MAX_BOOKING_CHILD_ROWS
+      : Math.min(resolvePaymentScanLimit(args.limit), MAX_BOOKING_CHILD_ROWS);
+  const page = await listPaymentDocsPageByBooking(ctx, {
+    organizationId: args.organizationId,
+    bookingId: args.bookingId,
+    order: "asc",
+    limit,
+  });
+  return page.rows;
 }
 
 /**
@@ -203,13 +205,7 @@ export async function listPaymentDocsByBooking(
     limit?: number;
   },
 ): Promise<Array<Doc<"payments">>> {
-  const limit =
-    args.limit === undefined ? undefined : resolvePaymentScanLimit(args.limit);
-  const rows = await listPaymentsByBooking(ctx, {
-    organizationId: args.organizationId,
-    bookingId: args.bookingId,
-  });
-  return limit === undefined ? rows : rows.slice(0, limit);
+  return await listPaymentsByBooking(ctx, args);
 }
 
 /**
@@ -298,10 +294,12 @@ async function recomputeTotalPaid(
   ctx: { db: MutationCtx["db"] },
   booking: Doc<"bookings">,
 ): Promise<number> {
-  // Streamed recorded-only aggregate: void/unverified history of any size
-  // is skipped in batches and cannot brick the recorded total.
+  // Streamed recorded-only aggregate scoped to the booking's organization:
+  // void/unverified history of any size is skipped in batches and foreign-org
+  // corruption rows sharing the bookingId can never affect the total.
   const total = await sumRecordedPaymentsByBooking(ctx, {
     bookingId: booking._id,
+    organizationId: booking.organizationId,
   });
   await ctx.db.patch("bookings", booking._id, { totalPaidCents: total });
   return total;
@@ -331,6 +329,7 @@ async function maybeTransitionPaid(
         to: "paid",
         actorKind: "system",
         actorProfileId,
+        knownTotalPaidCents: totalPaidCents,
       });
       return transitioned.to;
     }
@@ -431,6 +430,14 @@ async function updatePaymentMetadataRecord(
     if (!nextReference) {
       throw new ConvexError("reference must not be empty");
     }
+    await assertReferenceNotReservedByIntent(ctx, {
+      organizationId: args.organizationId,
+      bookingId: booking._id,
+      reference: nextReference,
+      ...(payment.paymentIntentId !== undefined
+        ? { allowedIntentId: payment.paymentIntentId }
+        : {}),
+    });
     patch.reference = nextReference;
   }
   const nextMode = args.mode ?? payment.mode;
@@ -548,7 +555,10 @@ export async function recordPaymentRecord(
     ) {
       throw new ConvexError(`Duplicate payment reference: ${reference}`);
     }
-    if (duplicate.status !== input.status) {
+    const statusCompatible =
+      duplicate.status === input.status ||
+      (input.status === "unverified" && duplicate.status === "recorded");
+    if (!statusCompatible) {
       throw new ConvexError(
         `Duplicate payment reference: ${reference} (existing payment is ${duplicate.status})`,
       );
@@ -562,11 +572,11 @@ export async function recordPaymentRecord(
       );
     }
     const totalPaidCents = await recomputeTotalPaid(ctx, booking);
-    const currentBooking = await ctx.db.get("bookings", booking._id);
+    const freshBooking = await ctx.db.get("bookings", booking._id);
     return {
       paymentId: duplicate._id,
       totalPaidCents,
-      bookingStatus: currentBooking?.status ?? booking.status,
+      bookingStatus: freshBooking?.status ?? booking.status,
       paymentStatus: duplicate.status,
       deduplicated: true,
       ...(duplicate.paymentIntentId !== undefined
@@ -585,9 +595,9 @@ export async function recordPaymentRecord(
     );
   }
 
-  // Untrusted participant submissions must not squat a reserved provider
-  // external reference (settlement passes its own paymentIntentId).
-  if (input.status === "unverified" && input.paymentIntentId === undefined) {
+  // Direct/unverified submissions and staff payments must not squat a reserved
+  // provider external reference (settlement passes its own paymentIntentId).
+  if (input.paymentIntentId === undefined) {
     await assertReferenceNotReservedByIntent(ctx, {
       organizationId: input.organizationId,
       bookingId: booking._id,
@@ -598,16 +608,17 @@ export async function recordPaymentRecord(
   // Remaining-balance caps (recorded + pending-unverified count toward the
   // cap so a payment cannot be double-submitted past the total; unexpired
   // open payment intents also reserve balance).
-  // Streamed aggregates: void payments / terminal or expired intents of
-  // any history size are skipped in batches and cannot cap-poison the
-  // remaining-balance calculation.
-  const committedCents = await sumCommittedPaymentsByBooking(ctx, {
+  // Single streamed pass computes both committedCents and recordedCents;
+  // void/terminal/expired rows of any history size are skipped in batches.
+  const ledger = await scanBookingPaymentLedger(ctx, {
     bookingId: booking._id,
+    organizationId: booking.organizationId,
   });
+  const committedCents = ledger.committedCents;
   const reservedIntentsCents = await sumReservedIntentCentsByBooking(ctx, {
     bookingId: booking._id,
     now: Date.now(),
-    organizationId: input.organizationId,
+    organizationId: booking.organizationId,
     ...(input.excludePaymentIntentId !== undefined
       ? { excludeIntentId: input.excludePaymentIntentId }
       : {}),
@@ -660,7 +671,15 @@ export async function recordPaymentRecord(
     });
   }
 
-  const totalPaidCents = await recomputeTotalPaid(ctx, booking);
+  const totalPaidCents =
+    ledger.recordedCents +
+    (input.status === "recorded" ? input.amountCents : 0);
+  if (!Number.isSafeInteger(totalPaidCents)) {
+    throw new ConvexError("Recorded payment total exceeds safe integer range");
+  }
+  if (booking.totalPaidCents !== totalPaidCents) {
+    await ctx.db.patch("bookings", booking._id, { totalPaidCents });
+  }
   await emitDomainEvent(ctx, {
     organizationId: input.organizationId,
     aggregateType: "booking",
@@ -907,7 +926,7 @@ export async function markBookingPaid(
   // recorded payment; long void/unverified history cannot brick mark-paid.
   const ledger = await scanBookingPaymentLedger(ctx, {
     bookingId: booking._id,
-    organizationId: args.organizationId,
+    organizationId: booking.organizationId,
   });
   const committedCents = ledger.committedCents;
   if (booking.totalCents === 0) {
@@ -1151,6 +1170,16 @@ export async function voidPayment(
   };
 }
 
+function formatMinorUnits(
+  amountCents: number,
+  currency: string | undefined,
+): string {
+  if (!currency) return `${amountCents} minor units`;
+  const code = currency.toUpperCase();
+  const exponent = currencyExponent(code);
+  return `${(amountCents / 10 ** exponent).toFixed(exponent)} ${code}`;
+}
+
 /**
  * Refund a recorded payment up to its remaining refundable balance. Inserts a
  * recorded refund row, recomputes the booking ledger, reverts a fully covered
@@ -1161,15 +1190,17 @@ export async function voidPayment(
  * status/balance guards): when the caller supplies an explicit `reference`
  * and/or a `clientRequestId`, an existing recorded refund with the same
  * organization/mode/reference key is returned instead of inserting a second
- * ledger row. Reusing a key with a different booking, related payment, or
- * (when supplied) amount is rejected as a duplicate. The `clientRequestId`
- * is encoded into the stored refund `reference`
- * (`refund-request:<clientRequestId>`, or `<reference>::refund-request:…`
- * when both keys are supplied) because the payments table has no dedicated
- * idempotency column. With neither key, a unique reference is generated per
- * call so keyless sequential partial refunds keep working — but then a
- * network retry cannot be recognized as a replay, so callers that need
- * retry safety must supply `reference` or `clientRequestId`.
+ * ledger row, with `deduplicated: true`. Reusing a key with a different
+ * booking, related payment, or (when supplied) amount is rejected as a
+ * duplicate. The `clientRequestId` is encoded into the stored refund
+ * `reference` (`refund-request:<clientRequestId>`, or
+ * `<reference>::refund-request:…` when both keys are supplied) because the
+ * payments table has no dedicated idempotency column. With neither key, a
+ * unique reference is generated per call so keyless sequential partial
+ * refunds keep working, but a keyless refund matching an existing recorded
+ * refund amount on the same payment is rejected as a likely double-click/
+ * retry: callers must supply `reference` or `clientRequestId` to confirm an
+ * intentional repeat of the same amount.
  */
 export async function refundPayment(
   ctx: MutationCtx,
@@ -1181,7 +1212,11 @@ export async function refundPayment(
     reference?: string;
     clientRequestId?: string;
   },
-): Promise<{ refundId: Id<"payments">; totalPaidCents: number }> {
+): Promise<{
+  refundId: Id<"payments">;
+  totalPaidCents: number;
+  deduplicated: boolean;
+}> {
   const payment = await requirePaymentInOrganization(ctx, {
     organizationId: args.organizationId,
     paymentId: args.paymentId,
@@ -1221,6 +1256,7 @@ export async function refundPayment(
   // history cannot brick refunds.
   const refundScan = await scanBookingRefundGuard(ctx, {
     bookingId: booking._id,
+    organizationId: booking.organizationId,
     paymentId: payment._id,
     mode: payment.mode,
     ...(explicitReference !== undefined ? { explicitReference } : {}),
@@ -1279,8 +1315,12 @@ export async function refundPayment(
   if (!existingRefund && (explicitReference || clientDerivedReference)) {
     // Partial-key replay within this booking: the original call may have
     // stored the composite reference while the retry supplies only one key.
-    // `refundScan` already probed this in its streamed pass (earliest
-    // candidate in ascending ledger order wins, matching the old sort).
+    // Reject ambiguous partial keys when multiple composite refunds match.
+    if (refundScan.partialCandidateCount > 1) {
+      throw new ConvexError(
+        `Duplicate refund reference: ${explicitReference ?? clientDerivedReference}`,
+      );
+    }
     if (refundScan.partialReplayMatch !== null) {
       existingRefund = refundScan.partialReplayMatch;
     } else if (refundScan.hasPartialCandidate) {
@@ -1291,7 +1331,11 @@ export async function refundPayment(
   }
   if (existingRefund) {
     const totalPaidCents = await recomputeTotalPaid(ctx, booking);
-    return { refundId: existingRefund._id, totalPaidCents };
+    return {
+      refundId: existingRefund._id,
+      totalPaidCents,
+      deduplicated: true,
+    };
   }
 
   if (booking.status === "claimed") {
@@ -1302,7 +1346,20 @@ export async function refundPayment(
   const amountCents = args.amountCents ?? refundable;
   assertCents(amountCents, "amountCents");
   if (amountCents <= 0 || amountCents > refundable) {
-    throw new ConvexError(`Refund amount must be in (0, ${refundable}]`);
+    const organization = await getOrganizationById(ctx, args.organizationId);
+    const formatted = formatMinorUnits(refundable, organization?.currency);
+    throw new ConvexError(
+      `Refund amount must be in (0, ${refundable}]: this payment has ${formatted} (${refundable} minor units) remaining refundable balance`,
+    );
+  }
+  if (!explicitReference && !clientDerivedReference) {
+    if (refundScan.recordedRefundAmounts.has(amountCents)) {
+      const organization = await getOrganizationById(ctx, args.organizationId);
+      const formatted = formatMinorUnits(amountCents, organization?.currency);
+      throw new ConvexError(
+        `Duplicate keyless refund amount (${formatted}) for this payment; supply a reference or clientRequestId to confirm an intentional repeat refund`,
+      );
+    }
   }
 
   const reference =
@@ -1326,9 +1383,10 @@ export async function refundPayment(
   if (booking.status === "paid" && totalPaidCents < booking.totalCents) {
     const fresh = await ctx.db.get("bookings", booking._id);
     if (fresh) {
+      const revertTo = fresh.kind === "service_job" ? "completed" : "approved";
       await transitionBooking(ctx, {
         booking: fresh,
-        to: "completed",
+        to: revertTo,
         actorKind: "staff",
         actorProfileId: args.actorProfileId,
       });
@@ -1349,28 +1407,62 @@ export async function refundPayment(
     targetId: refundId,
     details: `${amountCents} of ${payment._id} booking=${booking._id} ref=${payment.reference}`,
   });
-  return { refundId, totalPaidCents };
+  return { refundId, totalPaidCents, deduplicated: false };
+}
+
+/**
+ * Cursor-paginated list of payments for a booking as privacy-safe DTOs with
+ * honest `+1` look-ahead truncation and continuation cursor. Never crashes
+ * when a booking has >`MAX_BOOKING_CHILD_ROWS` payment rows.
+ */
+export async function listPaymentsForBookingPage(
+  ctx: ReadStorageCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    booking: Doc<"bookings">;
+    limit?: number;
+    cursor?: string;
+    order?: "asc" | "desc";
+  },
+) {
+  const limit =
+    args.limit === undefined
+      ? MAX_BOOKING_CHILD_ROWS
+      : Math.min(resolvePaymentScanLimit(args.limit), MAX_BOOKING_CHILD_ROWS);
+  const page = await listPaymentDocsPageByBooking(ctx, {
+    organizationId: args.organizationId,
+    bookingId: args.booking._id,
+    limit,
+    cursor: args.cursor,
+    order: args.order ?? "asc",
+  });
+  const items: Array<PaymentDto> = [];
+  for (const payment of page.rows) {
+    items.push(await buildPaymentDto(ctx, payment));
+  }
+  return {
+    items,
+    truncated: page.truncated,
+    hasMore: page.truncated,
+    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
+  };
 }
 
 /**
  * List payments for a booking in ascending ledger order as privacy-safe DTOs
  * (gateway-resolved proof files without raw storage ids; flagged proof files
  * omitted). Callers must have authorized `booking.read` for the booking.
+ * Returns a bounded first page of up to `limit` (default `MAX_BOOKING_CHILD_ROWS`)
+ * rows without crashing past the cap.
  */
 export async function listPaymentsForBooking(
   ctx: ReadStorageCtx,
   args: {
     organizationId: Id<"organizations">;
     booking: Doc<"bookings">;
+    limit?: number;
   },
 ) {
-  const rows = await listPaymentsByBooking(ctx, {
-    organizationId: args.organizationId,
-    bookingId: args.booking._id,
-  });
-  const out = [];
-  for (const payment of rows) {
-    out.push(await buildPaymentDto(ctx, payment));
-  }
-  return out;
+  const page = await listPaymentsForBookingPage(ctx, args);
+  return page.items;
 }

@@ -44,8 +44,8 @@ describe("feedback kernel", () => {
     ).toThrow(/comment/);
   });
 
-  it("property: accepted payloads round-trip unchanged; invalid ratings throw", () => {
-    fc.assert(
+  it("property: accepted payloads round-trip unchanged; invalid ratings throw", async () => {
+    await fc.assert(
       fc.property(
         fc.integer({ min: 1, max: 5 }),
         fc.string({ maxLength: MAX_FEEDBACK_COMMENT_LENGTH }),
@@ -56,7 +56,7 @@ describe("feedback kernel", () => {
       ),
       { numRuns: 150, seed: 20261221 },
     );
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.oneof(fc.integer({ max: 0 }), fc.integer({ min: 6 })),
         fc.string(),

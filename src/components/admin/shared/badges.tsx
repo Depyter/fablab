@@ -32,11 +32,17 @@ const BOOKING_STATUS_META: Record<
   cancelled: { label: "Cancelled", variant: "secondary" },
 };
 
+function isBookingStatus(status: string): status is BookingStatus {
+  return Object.hasOwn(BOOKING_STATUS_META, status);
+}
+
 export function BookingStatusPill({ status }: { status: string }) {
-  const meta = BOOKING_STATUS_META[status as BookingStatus] ?? {
-    label: status,
-    variant: "secondary" as const,
-  };
+  const meta = isBookingStatus(status)
+    ? BOOKING_STATUS_META[status]
+    : {
+        label: status,
+        variant: "secondary" as const,
+      };
   return <Badge variant={meta.variant}>{meta.label}</Badge>;
 }
 

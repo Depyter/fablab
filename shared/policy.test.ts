@@ -4,7 +4,10 @@ import {
   type DenyReason,
   evaluatePolicy,
   hasPlatformPrivilege,
+  isAdminRole,
   isAllowed,
+  isOwnerRole,
+  isStaffRole,
   isStaffTierRole,
   legacyToOrgRole,
   ORG_ROLES,
@@ -17,7 +20,13 @@ import {
 
 const STATUSES: ActorStatus[] = ["anonymous", "active", "suspended"];
 const ROLES: ReadonlyArray<OrgRole | null> = [null, ...ORG_ROLES];
-const RELATIONSHIPS: Relationship[] = ["owner", "assignee", "member", "none"];
+const RELATIONSHIPS: Array<Relationship | undefined> = [
+  "owner",
+  "assignee",
+  "member",
+  "none",
+  undefined,
+];
 const PLATFORM_ADMIN_FLAGS = [false, true] as const;
 
 type Expected = { allowed: boolean; reason: "ok" | DenyReason };
@@ -65,12 +74,13 @@ const EXPECTED_ACTION_SPEC: Record<PolicyAction, ActionSpec> = {
 function expectedDecision(
   actorStatus: ActorStatus,
   orgRole: OrgRole | null,
-  relationship: Relationship,
+  relationshipInput: Relationship | undefined,
   action: PolicyAction,
   platformAdmin: boolean,
 ): Expected {
   if (actorStatus === "anonymous") return NO("anonymous");
   if (actorStatus === "suspended") return NO("suspended");
+  const relationship = relationshipInput ?? "none";
   const spec = EXPECTED_ACTION_SPEC[action];
   if (spec.kind === "profileSelf") return OK;
   if (orgRole === null) return NO("not-a-member");
@@ -115,7 +125,7 @@ describe("policy engine (exhaustive finite space)", () => {
                 platformAdmin,
               };
               const label =
-                `${actorStatus}/${String(orgRole)}/${relationship}/${action}` +
+                `${actorStatus}/${String(orgRole)}/${String(relationship)}/${action}` +
                 `/${platformAdmin ? "platformAdmin" : "noPlatformAdmin"}`;
               const expected = expectedDecision(
                 actorStatus,
@@ -131,8 +141,8 @@ describe("policy engine (exhaustive finite space)", () => {
         }
       }
     }
-    expect(checked).toBe(3 * 5 * 4 * POLICY_ACTIONS.length * 2);
-    expect(checked).toBe(2040);
+    expect(checked).toBe(3 * 5 * 5 * POLICY_ACTIONS.length * 2);
+    expect(checked).toBe(2550);
   });
 
   it("new member suspension actions are owner/admin gated", () => {
@@ -286,6 +296,11 @@ describe("policy engine (exhaustive finite space)", () => {
     expect(isStaffTierRole("admin")).toBe(true);
     expect(isStaffTierRole("staff")).toBe(true);
     expect(isStaffTierRole("member")).toBe(false);
+    for (const role of ORG_ROLES) {
+      expect(isStaffRole(role)).toBe(role !== "member");
+      expect(isAdminRole(role)).toBe(role === "owner" || role === "admin");
+      expect(isOwnerRole(role)).toBe(role === "owner");
+    }
     expect(hasPlatformPrivilege(undefined, "platform.admin")).toBe(false);
     expect(hasPlatformPrivilege([], "platform.admin")).toBe(false);
     expect(

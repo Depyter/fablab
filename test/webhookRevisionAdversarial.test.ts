@@ -1,17 +1,13 @@
 import { afterEach, describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
-import { setWebhookDeliveryEgressForTests } from "../convex/webhooks/service/delivery";
+import { setWebhookDeliveryFetchForTests } from "../convex/webhooks/service/delivery";
 import { enqueueWebhookDeliveriesForEvent } from "../convex/webhooks/service/endpoints";
 import {
   verifyWebhookSignature,
   WEBHOOK_SIGNATURE_HEADER,
 } from "../shared/webhook";
-import {
-  flushScheduledFunctions,
-  installDeterministicWebhookEgressForTests,
-  setupUsers,
-} from "./helper";
+import { flushScheduledFunctions, setupUsers } from "./helper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 
@@ -114,24 +110,19 @@ async function endpointRow(
 
 function installFetchCapture(): CapturedFetch[] {
   const calls: CapturedFetch[] = [];
-  setWebhookDeliveryEgressForTests({
-    resolver: {
-      resolve: async () => ["93.184.216.34"],
-    },
-    fetchImpl: async (input, init) => {
-      calls.push({
-        url: String(input),
-        body: init?.body === undefined ? "" : String(init.body),
-        headers: new Headers(init?.headers),
-      });
-      return new Response(null, { status: 204 });
-    },
+  setWebhookDeliveryFetchForTests(async (input, init) => {
+    calls.push({
+      url: String(input),
+      body: init?.body === undefined ? "" : String(init.body),
+      headers: new Headers(init?.headers),
+    });
+    return new Response(null, { status: 204 });
   });
   return calls;
 }
 
 afterEach(() => {
-  installDeterministicWebhookEgressForTests();
+  setWebhookDeliveryFetchForTests(null);
 });
 
 describe("webhook endpoint revision adversarial interleavings", () => {

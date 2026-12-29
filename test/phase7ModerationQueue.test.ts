@@ -2097,26 +2097,28 @@ describe("Phase 7 queued server-side text moderation", () => {
           ...calendarRange,
           tab: "services",
         }),
-      ).toEqual([]);
+      ).toEqual({ items: [], truncated: false });
       expect(
         await ctx.tHarley.query(api.calendar.booking.getCalendarBookings, {
           ...calendarRange,
           tab: "resources",
         }),
-      ).toEqual([]);
-      const staffServiceItems = await ctx.tMaker.query(
+      ).toEqual({ items: [], truncated: false });
+      const staffServiceRes = await ctx.tMaker.query(
         api.calendar.booking.getCalendarBookings,
         { ...calendarRange, tab: "services" },
       );
+      expect(staffServiceRes.truncated).toBe(false);
       expect(
-        staffServiceItems.some((i) => i.projectId === booking.bookingId),
+        staffServiceRes.items.some((i) => i.projectId === booking.bookingId),
       ).toBe(true);
-      const staffResourceItems = await ctx.tMaker.query(
+      const staffResourceRes = await ctx.tMaker.query(
         api.calendar.booking.getCalendarBookings,
         { ...calendarRange, tab: "resources" },
       );
+      expect(staffResourceRes.truncated).toBe(false);
       expect(
-        staffResourceItems.some((i) => i.projectId === booking.bookingId),
+        staffResourceRes.items.some((i) => i.projectId === booking.bookingId),
       ).toBe(true);
 
       // Flagged state: registration transfer also rejects.

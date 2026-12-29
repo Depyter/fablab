@@ -7,17 +7,10 @@
 // their domain service APIs; only comms table access lives in this module.
 import type { PaginationOptions, PaginationResult } from "convex/server";
 import { ConvexError } from "convex/values";
-import {
-  idempotencyKey as buildIdempotencyKey,
-  retryBackoffSeconds,
-} from "../../../shared/notifications";
-import { internal } from "../../_generated/api";
+import { idempotencyKey as buildIdempotencyKey } from "../../../shared/notifications";
 import type { Doc, Id } from "../../_generated/dataModel";
-import type { ActionCtx, MutationCtx } from "../../_generated/server";
-import {
-  enqueueTargetModeration,
-  sanitizeModerationErrorMessage,
-} from "../../content/service";
+import type { MutationCtx } from "../../_generated/server";
+import { enqueueTargetModeration } from "../../content/service";
 import {
   claimGatewayFileIds,
   resolveFileRef,
@@ -41,16 +34,10 @@ import {
 import {
   assertModerationStatus,
   assertModerationTransition,
-  isModerationAttemptExhausted,
   isModerationVisible,
   type ModerationStatus,
 } from "../../lib/moderationState";
 import { getSafeProfilePicUrl } from "../../lib/profileHelpers";
-import { ProviderError } from "../../lib/providers/errors";
-import {
-  moderateInputs,
-  type OpenAiModerationClient,
-} from "../../lib/providers/openai";
 import {
   type ActorReadStorageCtx,
   assertConversationWritable,
@@ -64,7 +51,6 @@ import {
 
 const MAX_CLIENT_REQUEST_ID_LENGTH = 200;
 const MAX_ATTACHMENTS_PER_MESSAGE = 10;
-const MODERATION_TIMEOUT_MS = 10_000;
 const MAX_PAGINATED_MESSAGES = 100;
 const MAX_PAGINATION_ROWS_READ = 1000;
 const MAX_PAGINATION_BYTES_READ = 2_000_000;
@@ -172,18 +158,19 @@ async function resolveMessageFileCached(
   ctx: MessageDtoContext,
   cache: MessageDtoCache,
   fileId: Id<"fileRecords">,
+  expectedOrganizationId: Id<"organizations">,
 ): Promise<MessageDtoFile | null> {
   if (cache.files.has(fileId)) {
     return cache.files.get(fileId) ?? null;
   }
-  const ref = await resolveFileRef(ctx, fileId);
+  const ref = await resolveFileRef(ctx, fileId, { expectedOrganizationId });
   let resolved: MessageDtoFile | null = null;
   if (ref?.url) {
     resolved = {
       fileId: ref.fileId,
       fileUrl: ref.url,
-      fileType: ref.mimeType ?? null,
-      originalName: ref.originalName ?? null,
+      fileType: ref.mimeType,
+      originalName: ref.originalName,
     };
   }
   cache.files.set(fileId, resolved);
@@ -224,7 +211,12 @@ async function buildMessageDto(
       MAX_ATTACHMENTS_PER_MESSAGE,
     );
     for (const fileId of uniqueIds) {
-      const resolved = await resolveMessageFileCached(ctx, cache, fileId);
+      const resolved = await resolveMessageFileCached(
+        ctx,
+        cache,
+        fileId,
+        organizationId,
+      );
       if (resolved) files.push(resolved);
     }
   }
@@ -686,106 +678,4 @@ export async function applyMessageModeration(
     patch.moderationTaskId = undefined;
   }
   await ctx.db.patch("commsMessages", message._id, patch);
-}
-
-/** Optional injectable OpenAI moderation client override for worker tests. */
-export interface ModerateMessageOptions {
-  client?: OpenAiModerationClient;
-}
-
-/**
- * Legacy/direct durable message moderation action for compatibility and
- * retry callers (the production sendMessage path now enqueues a shared
- * moderationTasks row and uses the generic processModerationTask worker):
- * validates the attempt index, loads the message, early-returns for
- * missing/non-pending rows, marks blank content clean, otherwise calls the
- * shared OpenAI provider adapter (single provider request per invocation;
- * adapter validates/normalizes all-results and uses the same fetch path as
- * global fetch for configurable endpoints) and applies flagged/clean.
- * Failures retry with scheduler backoff (`retryBackoffSeconds`) and transition
- * to `failed` after three attempts.
- */
-export async function moderateMessageAction(
-  ctx: ActionCtx,
-  args: {
-    messageId: Id<"commsMessages">;
-    attempt?: number;
-  },
-  options?: ModerateMessageOptions,
-): Promise<void> {
-  const attempt = args.attempt ?? 0;
-  if (!Number.isSafeInteger(attempt) || attempt < 0) return;
-  try {
-    const message = await ctx.runQuery(internal.comms.chat.getMessageInternal, {
-      messageId: args.messageId,
-    });
-    if (!message) return;
-    if (
-      message.moderationStatus !== undefined &&
-      message.moderationStatus !== "pending"
-    ) {
-      return;
-    }
-    const { apiKey } = getOpenAiConfig();
-    if (!apiKey && !options?.client) {
-      throw new Error("OPENAI_API_KEY not configured");
-    }
-    if (!message.content.trim()) {
-      await ctx.runMutation(internal.comms.chat.applyMessageModeration, {
-        messageId: args.messageId,
-        status: "clean",
-      });
-      return;
-    }
-    // Single provider attempt per durable action invocation: the scheduler
-    // owns retries/backoff; the shared adapter validates/normalizes complete
-    // results and sanitizes provider errors.
-    const aggregated = await moderateInputs(
-      [{ type: "text", text: message.content }],
-      {
-        ...(apiKey !== undefined ? { apiKey } : {}),
-        ...(options?.client !== undefined ? { client: options.client } : {}),
-        maxAttempts: 1,
-        timeoutMs: MODERATION_TIMEOUT_MS,
-      },
-    );
-    const category = aggregated.categories.join(", ");
-    await ctx.runMutation(internal.comms.chat.applyMessageModeration, {
-      messageId: args.messageId,
-      status: aggregated.flagged ? "flagged" : "clean",
-      ...(aggregated.flagged && category ? { category } : {}),
-    });
-  } catch (e) {
-    // Log only the sanitized ProviderError message — never the raw error
-    // object, whose message/cause could carry provider bodies or secrets.
-    // Non-provider errors collapse to a fixed generic string.
-    const safeMessage =
-      e instanceof ProviderError
-        ? sanitizeModerationErrorMessage(e)
-        : "unexpected moderation error";
-    console.error("Message moderation failed:", safeMessage);
-    const failures = attempt + 1;
-    if (!isModerationAttemptExhausted(failures)) {
-      const retryDelayMs = retryBackoffSeconds(attempt) * 1000;
-      await ctx.scheduler.runAfter(
-        retryDelayMs,
-        internal.comms.chat.moderateMessage,
-        { messageId: args.messageId, attempt: attempt + 1 },
-      );
-    } else {
-      try {
-        await ctx.runMutation(internal.comms.chat.applyMessageModeration, {
-          messageId: args.messageId,
-          status: "failed",
-        });
-      } catch (applyError) {
-        console.error(
-          "Failed to mark message moderation failed:",
-          applyError instanceof ProviderError
-            ? sanitizeModerationErrorMessage(applyError)
-            : "unexpected moderation error",
-        );
-      }
-    }
-  }
 }

@@ -12,8 +12,9 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { type SubmitEvent, useState } from "react";
 import { toast } from "sonner";
+import { cleanErrorMessage as chatErrorMessage } from "@/components/admin/shared/errors";
 import { initialsOf } from "@/components/admin/shared/format";
 import { ErrorState } from "@/components/admin/shared/states";
 import {
@@ -54,7 +55,6 @@ import {
   roleBadgeVariant,
   visibilityLabel,
 } from "./chat-utils";
-import { chatErrorMessage } from "./errors";
 import type { ChatMemberDto, ConversationDto } from "./types";
 
 function MemberRow({
@@ -137,7 +137,7 @@ function ConversationSettingsContent({
   const trimmedTitle = title.trim();
   const titleChanged = trimmedTitle.length > 0 && trimmedTitle !== live.title;
 
-  const handleRename = async (event: React.FormEvent) => {
+  const handleRename = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!titleChanged || busyKey !== null) return;
     setBusyKey("title");
@@ -234,7 +234,12 @@ function ConversationSettingsContent({
 
           <section className="grid gap-3">
             <h3 className="text-sm font-semibold">Conversation title</h3>
-            <form className="grid gap-3" onSubmit={handleRename}>
+            <form
+              className="grid gap-3"
+              onSubmit={(event) => {
+                void handleRename(event);
+              }}
+            >
               <Field>
                 <FieldLabel htmlFor="conversation-settings-title">
                   Title

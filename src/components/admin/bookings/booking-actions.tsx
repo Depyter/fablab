@@ -15,6 +15,12 @@ import {
   RecordPaymentDialog,
 } from "@/components/admin/bookings/payment-dialogs";
 import {
+  canStaffAct as canStaffActOnBooking,
+  viewerIsOrgAdmin as profileIsOrgAdmin,
+} from "@/components/admin/bookings/ui-helpers";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { ErrorState } from "@/components/admin/shared/states";
+import {
   AlertDialog,
   AlertDialogAction,
   AlertDialogCancel,
@@ -213,12 +219,6 @@ function statusActions(kind: string, status: string): Array<StatusAction> {
   }
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Something went wrong.";
-}
-
-const STAFF_ROLES = new Set(["owner", "admin", "staff"]);
-
 export function BookingActions({
   bookingId,
   kind,
@@ -252,8 +252,7 @@ export function BookingActions({
   const profile = profileQuery.data;
   const viewerId = profile?._id;
   const isParticipant = viewerId === participantProfileId;
-  const canStaffAct =
-    !!profile && !isParticipant && STAFF_ROLES.has(profile.orgRole ?? "");
+  const canStaffAct = canStaffActOnBooking(profile, participantProfileId);
 
   const staffQuery = useQuery({
     ...convexQuery(api.identity.memberships.listAssignableStaff, {}),
@@ -277,6 +276,23 @@ export function BookingActions({
     );
   }
 
+  if (profileQuery.isError) {
+    const errorState = (
+      <ErrorState
+        title="Couldn’t load your account permissions"
+        message={cleanErrorMessage(profileQuery.error)}
+        onRetry={() => void profileQuery.refetch()}
+      />
+    );
+    return embedded ? (
+      errorState
+    ) : (
+      <Card>
+        <CardContent>{errorState}</CardContent>
+      </Card>
+    );
+  }
+
   if (!canStaffAct) {
     const message = (
       <p className="text-sm text-muted-foreground">
@@ -295,8 +311,7 @@ export function BookingActions({
   }
 
   const actions = statusActions(kind, status);
-  const viewerIsOrgAdmin =
-    profile?.orgRole === "owner" || profile?.orgRole === "admin";
+  const viewerIsOrgAdmin = profileIsOrgAdmin(profile);
   const viewerIsAssignee = viewerId === assignedStaffProfileId;
   const makerAssigned = assignedStaffProfileId !== null;
 
@@ -349,7 +364,7 @@ export function BookingActions({
       toast.success(action.toast);
       void queryClient.invalidateQueries();
     } catch (error) {
-      toast.error(errorMessage(error));
+      toast.error(cleanErrorMessage(error));
     } finally {
       setBusy(null);
     }
@@ -362,7 +377,7 @@ export function BookingActions({
       toast.success(makerId ? "Maker assigned" : "Maker unassigned");
       void queryClient.invalidateQueries();
     } catch (error) {
-      toast.error(errorMessage(error));
+      toast.error(cleanErrorMessage(error));
     } finally {
       setBusy(null);
     }
@@ -381,9 +396,7 @@ export function BookingActions({
               <Button
                 variant={action.variant}
                 disabled={busy !== null || blocked}
-                title={
-                  blocked ? (approveBlockedReason ?? undefined) : undefined
-                }
+                title={blocked ? approveBlockedReason : undefined}
               >
                 {busy === action.to ? (
                   <LoaderCircle className="animate-spin" />
@@ -427,9 +440,7 @@ export function BookingActions({
                 <Button
                   variant={action.variant}
                   disabled={busy !== null || blocked}
-                  title={
-                    blocked ? (approveBlockedReason ?? undefined) : undefined
-                  }
+                  title={blocked ? approveBlockedReason : undefined}
                   onClick={() => {
                     void runTransition(action);
                   }}

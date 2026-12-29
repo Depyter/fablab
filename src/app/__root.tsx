@@ -9,6 +9,7 @@ import {
   Outlet,
   Scripts,
   useRouteContext,
+  useRouter,
 } from "@tanstack/react-router";
 import { createServerFn } from "@tanstack/react-start";
 import { ThemeProvider } from "next-themes";
@@ -19,9 +20,7 @@ import { authClient } from "@/lib/auth-client";
 import { getToken } from "@/lib/auth-server";
 import appCss from "./globals.css?url";
 
-const getAuth = createServerFn({ method: "GET" }).handler(async () => {
-  return await getToken();
-});
+const getAuth = createServerFn({ method: "GET" }).handler(() => getToken());
 
 export const Route = createRootRouteWithContext<{
   queryClient: QueryClient;
@@ -77,6 +76,7 @@ export const Route = createRootRouteWithContext<{
     ],
   }),
 
+  shellComponent: RootDocument,
   notFoundComponent: () => {
     return (
       <main
@@ -106,31 +106,41 @@ export const Route = createRootRouteWithContext<{
 
 function RootComponent() {
   const context = useRouteContext({ from: Route.id });
+  const posthogToken = import.meta.env.VITE_POSTHOG_TOKEN?.trim() || "";
+  const posthogHost = import.meta.env.VITE_POSTHOG_HOST?.trim() || undefined;
+  const app = (
+    <ConvexBetterAuthProvider
+      client={context.convexQueryClient.convexClient}
+      authClient={authClient}
+      initialToken={context.token}
+    >
+      <TooltipProvider>
+        <Outlet />
+      </TooltipProvider>
+    </ConvexBetterAuthProvider>
+  );
+
+  if (!posthogToken) {
+    return app;
+  }
+
   return (
     <PostHogProvider
-      apiKey={import.meta.env.VITE_POSTHOG_TOKEN}
+      apiKey={posthogToken}
       options={{
-        api_host: import.meta.env.VITE_POSTHOG_HOST,
+        ...(posthogHost !== undefined ? { api_host: posthogHost } : {}),
         defaults: "2026-01-30",
         capture_exceptions: true,
       }}
     >
-      <ConvexBetterAuthProvider
-        client={context.convexQueryClient.convexClient}
-        authClient={authClient}
-        initialToken={context.token}
-      >
-        <RootDocument>
-          <TooltipProvider>
-            <Outlet />
-          </TooltipProvider>
-        </RootDocument>
-      </ConvexBetterAuthProvider>
+      {app}
     </PostHogProvider>
   );
 }
 
 function RootDocument({ children }: { children: React.ReactNode }) {
+  const router = useRouter();
+  const ssrNonce = router.options.ssr?.nonce;
   return (
     <html lang="en" className="h-full" suppressHydrationWarning>
       <head>
@@ -142,6 +152,7 @@ function RootDocument({ children }: { children: React.ReactNode }) {
           defaultTheme="system"
           enableSystem
           disableTransitionOnChange
+          {...(ssrNonce !== undefined ? { nonce: ssrNonce } : {})}
         >
           {children}
           <Toaster />

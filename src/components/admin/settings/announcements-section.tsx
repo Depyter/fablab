@@ -6,6 +6,7 @@ import { useMutation } from "convex/react";
 import { Megaphone } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
 import { ErrorState } from "@/components/admin/shared/states";
 import {
   AlertDialog,
@@ -37,7 +38,6 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { errorMessage } from "./errors";
 
 type UpcomingOccurrence = {
   _id: Id<"occurrences">;

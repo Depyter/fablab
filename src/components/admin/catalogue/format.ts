@@ -1,4 +1,4 @@
-// Formatting/parsing helpers for admin catalogue money, stock, and errors.
+// Formatting/parsing helpers for admin catalogue money and stock.
 
 export function formatCents(cents: number, currency = "PHP"): string {
   return new Intl.NumberFormat("en-PH", {
@@ -38,13 +38,31 @@ export function milliToUnits(milli: number): string {
   }).format(milli / 1000);
 }
 
-/** Parse a (possibly fractional, possibly signed) units input into milli. */
+const MAX_SAFE_MILLI = BigInt(Number.MAX_SAFE_INTEGER);
+
+/**
+ * Parse a signed units input (e.g. "1,250.5", "-1.25") into integer milli.
+ * Strict: after validating optional thousands separators the text must be a
+ * plain signed decimal with at most 3 fraction digits — exponents, Infinity,
+ * junk suffixes, and >3 decimals are rejected instead of coerced by Number().
+ * Returns null for invalid/unsafe values.
+ */
 export function parseUnitsToMilli(value: string): number | null {
-  const trimmed = value.trim().replace(/,/g, "");
-  if (!trimmed) return null;
-  const units = Number(trimmed);
-  if (!Number.isFinite(units)) return null;
-  return Math.round(units * 1000);
+  const trimmed = value.replace(/^[\t ]+|[\t ]+$/g, "");
+  if (!/^[+-]?(?:[1-9]\d{0,2}(?:,\d{3})+|\d+)(?:\.\d{1,3})?$/.test(trimmed)) {
+    return null;
+  }
+  const match = /^([+-])?(\d+)(?:\.(\d{1,3}))?$/.exec(
+    trimmed.replace(/,/g, ""),
+  );
+  if (!match) return null;
+  const whole = BigInt(match[2] ?? "0");
+  const fractionText = (match[3] ?? "").padEnd(3, "0");
+  const magnitude = whole * 1000n + BigInt(fractionText);
+  if (magnitude > MAX_SAFE_MILLI) return null;
+  const parsed = Number(magnitude);
+  if (match[1] === "-" && parsed !== 0) return -parsed;
+  return parsed;
 }
 
 export function parsePositiveInt(value: string): number | null {
@@ -59,19 +77,4 @@ export function formatMinutes(minutes: number): string {
     return `${minutes / 60} h`;
   }
   return `${minutes} min`;
-}
-
-export function errorMessage(error: unknown): string {
-  if (error instanceof Error && error.message) {
-    return error.message;
-  }
-  if (
-    typeof error === "object" &&
-    error !== null &&
-    "message" in error &&
-    typeof (error as { message: unknown }).message === "string"
-  ) {
-    return (error as { message: string }).message;
-  }
-  return "Something went wrong. Please try again.";
 }
