@@ -8,6 +8,9 @@ import { assertBoundedRows } from "../../lib/boundedRows";
 import { resolveScanLimit } from "../../lib/invariants";
 import {
   createScopedTimeIdCursorCodec,
+  decodeJsonCursorObject,
+  decodeLegacyCursorTimeFields,
+  normalizeCursorIdWithFakeFallback,
   timeIdTieBreakFilter,
   toLookaheadRowsPage,
 } from "../../lib/pagination";
@@ -112,15 +115,46 @@ export async function submitFeedback(
   });
   return { feedbackId };
 }
-function decodeFeedbackPageCursor(ctx: ReadCtx, raw: string) {
-  if (typeof ctx.db.normalizeId !== "function")
-    return feedbackCursor.decodeScoped(raw, "occurrenceFeedback");
-  return feedbackCursor.decodeScoped(raw, "occurrenceFeedback", {
-    normalizeId: (id) => {
-      if (typeof ctx.db.normalizeId !== "function") return null;
-      return ctx.db.normalizeId("eventFeedback", id);
+const FEEDBACK_CURSOR_KEYS: ReadonlySet<string> = new Set([
+  "scope",
+  "creationTime",
+  "creationTimeFraction",
+  "id",
+]);
+async function decodeFeedbackPageCursor(ctx: ReadCtx, raw: string) {
+  const message = "Invalid feedback page cursor";
+  const obj = decodeJsonCursorObject(raw, "feedback page cursor");
+  const keys = Object.keys(obj);
+  if (
+    keys.length < 3 ||
+    keys.length > 4 ||
+    keys.some((key) => !FEEDBACK_CURSOR_KEYS.has(key)) ||
+    obj.scope !== "occurrenceFeedback"
+  ) {
+    fail(message);
+  }
+  const creationTime = decodeLegacyCursorTimeFields(obj, message);
+  const rawId = obj.id;
+  if (typeof rawId !== "string" || rawId.length === 0) fail(message);
+  const id = await normalizeCursorIdWithFakeFallback<Id<"eventFeedback">>(
+    rawId,
+    message,
+    {
+      ...(typeof ctx.db.normalizeId === "function"
+        ? {
+            normalizeId: (value: string) =>
+              ctx.db.normalizeId("eventFeedback", value),
+          }
+        : {}),
+      ...(typeof ctx.db.get === "function"
+        ? {
+            lookup: (value: Id<"eventFeedback">) =>
+              ctx.db.get("eventFeedback", value),
+          }
+        : {}),
     },
-  });
+  );
+  return { scope: "occurrenceFeedback" as const, creationTime, id };
 }
 function summarizeFeedbackRows(
   rows: ReadonlyArray<Pick<Doc<"eventFeedback">, "rating">>,
@@ -161,7 +195,7 @@ export async function listFeedbackForOccurrencePage(
   const limit = resolveScanLimit(args.limit, MAX_LIST_SCAN);
   const cursor =
     args.cursor !== undefined
-      ? decodeFeedbackPageCursor(ctx, args.cursor)
+      ? await decodeFeedbackPageCursor(ctx, args.cursor)
       : null;
   const occurrence = await loadOccurrenceInOrg(
     ctx,

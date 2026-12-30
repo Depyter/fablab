@@ -6,12 +6,17 @@ import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { removeOrgMemberCommsAccess } from "../../comms/service";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
-import { compareStrings, resolveScanLimit } from "../../lib/invariants";
+import {
+  compareStrings,
+  resolveRequiredScanLimit,
+  resolveScanLimit,
+} from "../../lib/invariants";
 import {
   collectFilteredKeysetPage,
   decodeCursorTimeFields,
   decodeJsonCursorObject,
   encodeCursorTimeFields,
+  normalizeCursorIdWithFakeFallback,
   timeIdTieBreakFilter,
   toLookaheadItemsPage,
 } from "../../lib/pagination";
@@ -25,6 +30,7 @@ import {
   getProfileById,
   isProfileSuspendedProfile,
   normalizeEmail,
+  normalizeStoredEmail,
 } from "./profiles";
 
 const INVITE_TTL_MS = 7 * 24 * 3600_000;
@@ -136,44 +142,52 @@ const ORG_MEMBER_PROFILE_IDS_CURSOR_KEYS: ReadonlySet<string> = new Set([
   ...ORG_MEMBERSHIP_PAGE_CURSOR_KEYS,
   "lastEmittedProfileId",
 ]);
-function decodeCursorId<TableName extends "userProfile" | "memberships">(
+async function decodeCursorId<TableName extends "userProfile" | "memberships">(
   ctx: DbCtx,
   table: TableName,
   value: unknown,
   message: string,
-): Id<TableName> {
+): Promise<Id<TableName>> {
   if (typeof value !== "string" || value.length === 0) {
     throw new ConvexError(message);
   }
-  if (typeof ctx.db.normalizeId === "function") {
-    const normalized = ctx.db.normalizeId(table, value);
-    if (normalized === null) {
-      throw new ConvexError(message);
-    }
-    return normalized;
-  }
-  // Minimal unit-test db fakes omit normalizeId; production always provides it.
-  return value as Id<TableName>;
+  return await normalizeCursorIdWithFakeFallback<Id<TableName>>(
+    value,
+    message,
+    {
+      ...(typeof ctx.db.normalizeId === "function"
+        ? { normalizeId: (id: string) => ctx.db.normalizeId(table, id) }
+        : {}),
+      ...(typeof ctx.db.get === "function"
+        ? {
+            lookup: (id: Id<TableName>) =>
+              table === "userProfile"
+                ? ctx.db.get("userProfile", id as Id<"userProfile">)
+                : ctx.db.get("memberships", id as Id<"memberships">),
+          }
+        : {}),
+    },
+  );
 }
-function decodeOrgMembershipCursorFields(
+async function decodeOrgMembershipCursorFields(
   ctx: DbCtx,
   obj: Record<string, unknown>,
   message: string,
-): OrgMembershipPageCursor {
-  const userProfileId = decodeCursorId(
+): Promise<OrgMembershipPageCursor> {
+  const userProfileId = await decodeCursorId(
     ctx,
     "userProfile",
     obj.userProfileId,
     message,
   );
-  const id = decodeCursorId(ctx, "memberships", obj.id, message);
+  const id = await decodeCursorId(ctx, "memberships", obj.id, message);
   const creationTime = decodeCursorTimeFields(obj, message);
   return { userProfileId, creationTime, id };
 }
-function decodeOrgMembershipPageCursor(
+async function decodeOrgMembershipPageCursor(
   ctx: DbCtx,
   raw: string,
-): OrgMembershipPageCursor {
+): Promise<OrgMembershipPageCursor> {
   const message = "Invalid organization membership page cursor";
   const obj = decodeJsonCursorObject(raw, message);
   const keys = Object.keys(obj);
@@ -184,7 +198,7 @@ function decodeOrgMembershipPageCursor(
   ) {
     throw new ConvexError(message);
   }
-  return decodeOrgMembershipCursorFields(ctx, obj, message);
+  return await decodeOrgMembershipCursorFields(ctx, obj, message);
 }
 function encodeOrgMembershipPageCursor(membership: Doc<"memberships">): string {
   return JSON.stringify({
@@ -215,7 +229,7 @@ export async function listOrgMembershipsPage(
   const limit = resolveOrgMembershipListLimit(args.limit);
   const cursor =
     args.cursor !== undefined
-      ? decodeOrgMembershipPageCursor(ctx, args.cursor)
+      ? await decodeOrgMembershipPageCursor(ctx, args.cursor)
       : null;
   const raw = await queryOrgMembershipBatch(
     ctx,
@@ -247,7 +261,10 @@ export async function listOrgMembershipsByRole(
   role: MembershipRole,
   limit: number,
 ): Promise<Array<Doc<"memberships">>> {
-  const resolvedLimit = resolveScanLimit(limit, MAX_ORG_MEMBERSHIP_LIST_LIMIT);
+  const resolvedLimit = resolveRequiredScanLimit(
+    limit,
+    MAX_ORG_MEMBERSHIP_LIST_LIMIT,
+  );
   return await ctx.db
     .query("memberships")
     .withIndex("by_org_role", (q) =>
@@ -387,10 +404,10 @@ const ORG_MEMBER_PROFILE_IDS_PROBE_LIMIT = 32;
 interface OrgMemberProfileIdsCursor extends OrgMembershipPageCursor {
   lastEmittedProfileId: Id<"userProfile"> | null;
 }
-function decodeOrgMemberProfileIdsCursor(
+async function decodeOrgMemberProfileIdsCursor(
   ctx: DbCtx,
   raw: string,
-): OrgMemberProfileIdsCursor {
+): Promise<OrgMemberProfileIdsCursor> {
   const message = "Invalid organization member profile ids cursor";
   const obj = decodeJsonCursorObject(raw, message);
   const keys = Object.keys(obj);
@@ -401,11 +418,16 @@ function decodeOrgMemberProfileIdsCursor(
   ) {
     throw new ConvexError(message);
   }
-  const base = decodeOrgMembershipCursorFields(ctx, obj, message);
+  const base = await decodeOrgMembershipCursorFields(ctx, obj, message);
   const lastEmittedProfileId =
     obj.lastEmittedProfileId === null
       ? null
-      : decodeCursorId(ctx, "userProfile", obj.lastEmittedProfileId, message);
+      : await decodeCursorId(
+          ctx,
+          "userProfile",
+          obj.lastEmittedProfileId,
+          message,
+        );
   return { ...base, lastEmittedProfileId };
 }
 function encodeOrgMemberProfileIdsCursor(
@@ -475,7 +497,7 @@ export async function listOrgMemberProfileIdsPage(
   const limit = resolveOrgMembershipListLimit(args.limit);
   const decoded =
     args.cursor !== undefined
-      ? decodeOrgMemberProfileIdsCursor(ctx, args.cursor)
+      ? await decodeOrgMemberProfileIdsCursor(ctx, args.cursor)
       : null;
   let lastEmittedProfileId: Id<"userProfile"> | null =
     decoded?.lastEmittedProfileId ?? null;
@@ -539,7 +561,7 @@ export async function inviteMember(
     .withSearchIndex("search_email", (q) => q.search("email", email))
     .take(INVITE_PROFILE_SEARCH_WINDOW);
   const matchingProfiles = candidates.filter(
-    (p) => normalizeEmail(p.email) === email,
+    (p) => normalizeStoredEmail(p.email) === email,
   );
   if (candidates.length >= INVITE_PROFILE_SEARCH_WINDOW) {
     throw new ConvexError(
@@ -608,8 +630,8 @@ export async function acceptInvitation(
   if (invitation.expiresAt <= Date.now()) {
     throw new ConvexError("Invitation has expired");
   }
-  const invitationEmail = normalizeEmail(invitation.email);
-  if (normalizeEmail(actorProfile.email) !== invitationEmail) {
+  const invitationEmail = normalizeStoredEmail(invitation.email);
+  if (normalizeStoredEmail(actorProfile.email) !== invitationEmail) {
     throw new ConvexError("Invitation email does not match your account");
   }
   const authUser: unknown = await ctx.runQuery(
@@ -630,7 +652,7 @@ export async function acceptInvitation(
   }
   const authEmail =
     typeof authRecord.email === "string"
-      ? normalizeEmail(authRecord.email)
+      ? normalizeStoredEmail(authRecord.email)
       : "";
   if (authEmail !== invitationEmail) {
     throw new ConvexError("Invitation email does not match your account");
@@ -866,7 +888,9 @@ export async function removeMember(
     organizationId: args.organizationId,
     userProfileId: target.userProfileId,
   });
-  const targetEmail = targetProfile ? normalizeEmail(targetProfile.email) : "";
+  const targetEmail = targetProfile
+    ? normalizeStoredEmail(targetProfile.email)
+    : "";
   if (targetEmail !== "") {
     const orgEmailInvitations = assertBoundedRows(
       await ctx.db

@@ -1,10 +1,13 @@
+import { ConvexError } from "convex/values";
 import { describe, expect, test } from "vitest";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import type { QueryCtx } from "../convex/_generated/server";
 import {
   type ListBookingDocsByOrgArgs,
   listBookingDocsByOrg,
+  listPaymentDocsPageByBooking,
 } from "../convex/bookings/service/bookingsManage";
+import { listPaymentIntentDocsPageByBooking } from "../convex/bookings/service/paymentIntents";
 import { insertBooking, insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 
@@ -180,6 +183,10 @@ function fakeCtx(
 
   return {
     db: {
+      normalizeId(tableName: string, rawId: string) {
+        if (tableName !== "bookings") return null;
+        return docs.some((doc) => doc._id === rawId) ? rawId : null;
+      },
       query(tableName: string) {
         if (tableName !== "bookings")
           throw new Error(`Unexpected table query: ${tableName}`);
@@ -491,5 +498,383 @@ describe("listBookingDocsByOrg two-phase seek pagination", () => {
       );
       expect(new Set(filteredFlat).size).toBe(4);
     }
+  });
+});
+
+describe("legacy cursor wire-format compatibility (T03-01)", () => {
+  test("baseline booking {status, creationTime, id} cursors with fractional times resume page 2", async () => {
+    const docs = [
+      makeBookingDoc("bookings_legacy_a", "pending", 1000.5),
+      makeBookingDoc("bookings_legacy_b", "pending", 1000.75),
+      makeBookingDoc("bookings_legacy_c", "approved", 1001.25),
+    ];
+    for (const order of ["asc", "desc"] as const) {
+      const sortedIds = expectedIds(docs, { organizationId: ORG_A, order });
+      const firstId = sortedIds[0];
+      const secondId = sortedIds[1];
+      if (!firstId || !secondId) throw new Error("missing expected booking");
+      const firstDoc = docs.find((doc) => doc._id === firstId);
+      if (!firstDoc) throw new Error("missing first booking doc");
+      const logs: Array<QueryLog> = [];
+      const page1 = await listBookingDocsByOrg(fakeCtx(docs, logs), {
+        organizationId: ORG_A,
+        order,
+        limit: 1,
+      });
+      expect(page1.rows.map((row) => row._id)).toEqual([firstId]);
+      const page2 = await listBookingDocsByOrg(fakeCtx(docs, logs), {
+        organizationId: ORG_A,
+        order,
+        limit: 1,
+        cursor: JSON.stringify({
+          status: firstDoc.status,
+          creationTime: firstDoc._creationTime,
+          id: firstDoc._id,
+        }),
+      });
+      expect(page2.rows.map((row) => row._id)).toEqual([secondId]);
+    }
+
+    const filteredDocs = docs.filter((doc) => doc.status === "pending");
+    const filteredExpected = expectedIds(docs, {
+      organizationId: ORG_A,
+      status: "pending",
+      order: "asc",
+    });
+    const filteredFirstId = filteredExpected[0];
+    if (!filteredFirstId) throw new Error("missing filtered booking");
+    const filteredFirst = filteredDocs.find(
+      (doc) => doc._id === filteredFirstId,
+    );
+    if (!filteredFirst) throw new Error("missing filtered first booking");
+    const filteredPage2 = await listBookingDocsByOrg(fakeCtx(docs, []), {
+      organizationId: ORG_A,
+      status: "pending",
+      order: "asc",
+      limit: 1,
+      cursor: JSON.stringify({
+        status: filteredFirst.status,
+        creationTime: filteredFirst._creationTime,
+        id: filteredFirst._id,
+      }),
+    });
+    expect(filteredPage2.rows.map((row) => row._id)).toEqual([
+      filteredExpected[1],
+    ]);
+  });
+
+  test("baseline payment and payment-intent cursors with fractional times resume page 2", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await insertOrg(
+      ctx.t,
+      "Legacy Booking Cursor Org",
+      "legacy-booking-cursor-org",
+    );
+    const bookingId = await insertBooking(ctx.t, {
+      organizationId,
+      participantProfileId: ctx.harleyId,
+      title: "Legacy Cursor Booking",
+      status: "pending",
+    });
+    const seeded = await ctx.t.run(async (c) => {
+      const paymentOneId = await c.db.insert("payments", {
+        organizationId,
+        bookingId,
+        kind: "payment",
+        amountCents: 100,
+        mode: "cash",
+        reference: "legacy-payment-1",
+        status: "recorded",
+        proofFileIds: [],
+        recordedBy: ctx.harleyId,
+      });
+      const paymentTwoId = await c.db.insert("payments", {
+        organizationId,
+        bookingId,
+        kind: "payment",
+        amountCents: 200,
+        mode: "cash",
+        reference: "legacy-payment-2",
+        status: "recorded",
+        proofFileIds: [],
+        recordedBy: ctx.harleyId,
+      });
+      const intentOneId = await c.db.insert("paymentIntents", {
+        organizationId,
+        bookingId,
+        provider: "manual",
+        amountCents: 100,
+        status: "requiresAction",
+        createdBy: ctx.harleyId,
+        expiresAt: Date.now() + 3_600_000,
+      });
+      const intentTwoId = await c.db.insert("paymentIntents", {
+        organizationId,
+        bookingId,
+        provider: "manual",
+        amountCents: 200,
+        status: "requiresAction",
+        createdBy: ctx.harleyId,
+        expiresAt: Date.now() + 3_600_000,
+      });
+      const paymentOne = await c.db.get("payments", paymentOneId);
+      const paymentTwo = await c.db.get("payments", paymentTwoId);
+      const intentOne = await c.db.get("paymentIntents", intentOneId);
+      const intentTwo = await c.db.get("paymentIntents", intentTwoId);
+      if (!paymentOne || !paymentTwo || !intentOne || !intentTwo) {
+        throw new Error("missing payment cursor docs");
+      }
+      const paymentDelta = paymentTwo._creationTime - paymentOne._creationTime;
+      const intentDelta = intentTwo._creationTime - intentOne._creationTime;
+      const paymentLegacyTime =
+        paymentOne._creationTime + Math.min(paymentDelta / 2, 0.0005);
+      const intentLegacyTime =
+        intentOne._creationTime + Math.min(intentDelta / 2, 0.0005);
+      expect(paymentDelta).toBeGreaterThan(0);
+      expect(intentDelta).toBeGreaterThan(0);
+      expect(Number.isInteger(paymentLegacyTime)).toBe(false);
+      expect(Number.isInteger(intentLegacyTime)).toBe(false);
+      return {
+        paymentOne,
+        paymentTwo,
+        paymentLegacyTime,
+        intentOne,
+        intentTwo,
+        intentLegacyTime,
+      };
+    });
+
+    const paymentAsc = await ctx.t.run((c) =>
+      listPaymentDocsPageByBooking(c, {
+        organizationId,
+        bookingId,
+        order: "asc",
+        limit: 1,
+        cursor: JSON.stringify({
+          order: "asc",
+          creationTime: seeded.paymentLegacyTime,
+          id: seeded.paymentOne._id,
+        }),
+      }),
+    );
+    expect(paymentAsc.rows.map((row) => row._id)).toEqual([
+      seeded.paymentTwo._id,
+    ]);
+    const paymentDesc = await ctx.t.run((c) =>
+      listPaymentDocsPageByBooking(c, {
+        organizationId,
+        bookingId,
+        order: "desc",
+        limit: 1,
+        cursor: JSON.stringify({
+          order: "desc",
+          creationTime: seeded.paymentLegacyTime,
+          id: seeded.paymentTwo._id,
+        }),
+      }),
+    );
+    expect(paymentDesc.rows.map((row) => row._id)).toEqual([
+      seeded.paymentOne._id,
+    ]);
+
+    const intentNullStatus = await ctx.t.run((c) =>
+      listPaymentIntentDocsPageByBooking(c, {
+        organizationId,
+        bookingId,
+        order: "asc",
+        limit: 1,
+        cursor: JSON.stringify({
+          order: "asc",
+          status: null,
+          creationTime: seeded.intentLegacyTime,
+          id: seeded.intentOne._id,
+        }),
+      }),
+    );
+    expect(intentNullStatus.rows.map((row) => row._id)).toEqual([
+      seeded.intentTwo._id,
+    ]);
+    const intentWithStatus = await ctx.t.run((c) =>
+      listPaymentIntentDocsPageByBooking(c, {
+        organizationId,
+        bookingId,
+        order: "asc",
+        status: "requiresAction",
+        limit: 1,
+        cursor: JSON.stringify({
+          order: "asc",
+          status: "requiresAction",
+          creationTime: seeded.intentLegacyTime,
+          id: seeded.intentOne._id,
+        }),
+      }),
+    );
+    expect(intentWithStatus.rows.map((row) => row._id)).toEqual([
+      seeded.intentTwo._id,
+    ]);
+    const intentDesc = await ctx.t.run((c) =>
+      listPaymentIntentDocsPageByBooking(c, {
+        organizationId,
+        bookingId,
+        order: "desc",
+        status: "requiresAction",
+        limit: 1,
+        cursor: JSON.stringify({
+          order: "desc",
+          status: "requiresAction",
+          creationTime: seeded.intentLegacyTime,
+          id: seeded.intentTwo._id,
+        }),
+      }),
+    );
+    expect(intentDesc.rows.map((row) => row._id)).toEqual([
+      seeded.intentOne._id,
+    ]);
+
+    await expect(
+      ctx.t.run((c) =>
+        listPaymentDocsPageByBooking(c, {
+          organizationId,
+          bookingId,
+          order: "asc",
+          limit: 1,
+          cursor: JSON.stringify({
+            order: "desc",
+            creationTime: seeded.paymentLegacyTime,
+            id: seeded.paymentOne._id,
+          }),
+        }),
+      ),
+    ).rejects.toThrow(/Invalid payment page cursor/);
+    await expect(
+      ctx.t.run((c) =>
+        listPaymentIntentDocsPageByBooking(c, {
+          organizationId,
+          bookingId,
+          order: "asc",
+          status: "requiresAction",
+          limit: 1,
+          cursor: JSON.stringify({
+            order: "asc",
+            status: null,
+            creationTime: seeded.intentLegacyTime,
+            id: seeded.intentOne._id,
+          }),
+        }),
+      ),
+    ).rejects.toThrow(/Invalid payment intent page cursor/);
+  });
+});
+
+describe("booking and payment cursor decoders fail closed without normalizeId (R2-02-02)", () => {
+  async function expectCursorConvexError(
+    promise: Promise<unknown>,
+    pattern: RegExp,
+  ): Promise<void> {
+    let caught: unknown;
+    try {
+      await promise;
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ConvexError);
+    expect(caught).not.toBeInstanceOf(TypeError);
+    expect((caught as Error).message).toMatch(pattern);
+  }
+
+  test("booking, payment, and payment-intent cursors reject missing normalizeId with ConvexError", async () => {
+    const missingNormalizeCtx = {
+      db: {},
+    } as unknown as TestDbCtx;
+    const bookingId = "bookings_forged" as Id<"bookings">;
+
+    const bookingLegacy = JSON.stringify({
+      status: "pending",
+      creationTime: 1,
+      id: "bookings_forged",
+    });
+    const bookingModern = JSON.stringify({
+      scope: "pending",
+      creationTime: 1,
+      id: "bookings_forged",
+    });
+    for (const cursor of [bookingLegacy, bookingModern]) {
+      await expectCursorConvexError(
+        listBookingDocsByOrg(missingNormalizeCtx, {
+          organizationId: ORG_A,
+          status: "pending",
+          order: "asc",
+          limit: 1,
+          cursor,
+        }),
+        /Invalid booking page cursor/,
+      );
+    }
+
+    const paymentLegacy = JSON.stringify({
+      order: "asc",
+      creationTime: 1,
+      id: "payments_forged",
+    });
+    const paymentModern = JSON.stringify({
+      scope: "asc",
+      creationTime: 1,
+      id: "payments_forged",
+    });
+    for (const cursor of [paymentLegacy, paymentModern]) {
+      await expectCursorConvexError(
+        listPaymentDocsPageByBooking(missingNormalizeCtx, {
+          organizationId: ORG_A,
+          bookingId,
+          order: "asc",
+          limit: 1,
+          cursor,
+        }),
+        /Invalid payment page cursor/,
+      );
+    }
+
+    const intentLegacy = JSON.stringify({
+      order: "asc",
+      status: null,
+      creationTime: 1,
+      id: "paymentIntents_forged",
+    });
+    const intentModern = JSON.stringify({
+      scope: "asc:",
+      creationTime: 1,
+      id: "paymentIntents_forged",
+    });
+    for (const cursor of [intentLegacy, intentModern]) {
+      await expectCursorConvexError(
+        listPaymentIntentDocsPageByBooking(missingNormalizeCtx, {
+          organizationId: ORG_A,
+          bookingId,
+          order: "asc",
+          limit: 1,
+          cursor,
+        }),
+        /Invalid payment intent page cursor/,
+      );
+    }
+  });
+
+  test("fake booking normalizer rejects forged cursor ids with ConvexError", async () => {
+    const docs = [makeBookingDoc("bookings_known", "pending", 1_000)];
+    const forgedCursor = JSON.stringify({
+      status: "pending",
+      creationTime: 1_000,
+      id: "bookings_forged",
+    });
+    await expectCursorConvexError(
+      listBookingDocsByOrg(fakeCtx(docs, []), {
+        organizationId: ORG_A,
+        status: "pending",
+        order: "asc",
+        limit: 1,
+        cursor: forgedCursor,
+      }),
+      /Invalid booking page cursor/,
+    );
   });
 });

@@ -55,6 +55,10 @@ const REG_FORBIDDEN =
     " ",
   );
 
+function expectNoKeys(row: object, forbidden: readonly string[]) {
+  for (const key of forbidden) expect(row).not.toHaveProperty(key);
+}
+
 function expectDto(
   row: object,
   keys: readonly string[],
@@ -62,7 +66,7 @@ function expectDto(
   match?: object,
 ) {
   expect(Object.keys(row).sort()).toEqual([...keys].sort());
-  for (const k of forbidden) expect(row).not.toHaveProperty(k);
+  expectNoKeys(row, forbidden);
   if (match) expect(row).toMatchObject(match);
 }
 
@@ -221,15 +225,15 @@ async function setupDtoFixture(ctx: TestSetup) {
 describe("strict allowlist DTO boundary", () => {
   test("getBooking/listBookings project explicit booking, line, and material fields and hide internal pointers", async () => {
     const ctx = await setupUsers();
-    const f = await setupDtoFixture(ctx);
+    const fixture = await setupDtoFixture(ctx);
     const getBook = (a: TestActor) =>
       a.query(api.bookings.bookings.getBooking, {
-        organizationId: f.organizationId,
-        bookingId: f.bookingId,
+        organizationId: fixture.organizationId,
+        bookingId: fixture.bookingId,
       });
     const listBooks = (a: TestActor, status?: "pending") =>
       a.query(api.bookings.bookings.listBookings, {
-        organizationId: f.organizationId,
+        organizationId: fixture.organizationId,
         ...(status ? { status } : {}),
       });
 
@@ -241,8 +245,8 @@ describe("strict allowlist DTO boundary", () => {
       {
         totalCents: 12_345,
         totalPaidCents: 2_500,
-        createdAt: f.createdAt,
-        archivalDeadline: f.archivalDeadline,
+        createdAt: fixture.createdAt,
+        archivalDeadline: fixture.archivalDeadline,
         truncated: false,
       },
     );
@@ -252,8 +256,8 @@ describe("strict allowlist DTO boundary", () => {
     const mLine = mDetail.lines[0];
     if (!mLine) throw new Error("member booking line missing");
     expectDto(mLine, LINE_KEYS, [], {
-      startsAt: f.startsAt,
-      endsAt: f.endsAt,
+      startsAt: fixture.startsAt,
+      endsAt: fixture.endsAt,
       lineTotalCents: 4_900,
     });
     expect(Number.isInteger(mLine.lineTotalCents)).toBe(true);
@@ -300,7 +304,7 @@ describe("strict allowlist DTO boundary", () => {
         "lines",
       ],
       {
-        _id: f.bookingId,
+        _id: fixture.bookingId,
         title: "DTO Booking",
         status: "pending",
         participantProfileId: ctx.harleyId,
@@ -323,7 +327,7 @@ describe("strict allowlist DTO boundary", () => {
     );
 
     const sPending = await listBooks(ctx.tMaker, "pending");
-    expect(sPending.map((r) => r._id)).toEqual([f.bookingId]);
+    expect(sPending.map((r) => r._id)).toEqual([fixture.bookingId]);
     expectDto(
       sPending[0] ?? {},
       [...SUMMARY_KEYS, "moderationStatus", "moderationCategory"],
@@ -333,21 +337,21 @@ describe("strict allowlist DTO boundary", () => {
 
   test("listRegistrationsForOccurrence/getMyRegistrations project explicit registration fields without internal pointers", async () => {
     const ctx = await setupUsers();
-    const f = await setupDtoFixture(ctx);
+    const fixture = await setupDtoFixture(ctx);
     const listRegs = (a: TestActor) =>
       a.query(api.events.registrations.listRegistrationsForOccurrence, {
-        organizationId: f.organizationId,
-        occurrenceId: f.occurrenceId,
+        organizationId: fixture.organizationId,
+        occurrenceId: fixture.occurrenceId,
       });
 
     const mList = await listRegs(ctx.tHarley);
     expect(mList).toHaveLength(1);
     if (!mList[0]) throw new Error("member registration row missing");
     expectDto(mList[0], OCC_REG_KEYS, REG_FORBIDDEN, {
-      _id: f.registrationId,
-      organizationId: f.organizationId,
-      occurrenceId: f.occurrenceId,
-      eventTypeId: f.eventTypeId,
+      _id: fixture.registrationId,
+      organizationId: fixture.organizationId,
+      occurrenceId: fixture.occurrenceId,
+      eventTypeId: fixture.eventTypeId,
       participantProfileId: ctx.harleyId,
       status: "registered",
       participantName: "Harley",
@@ -360,11 +364,13 @@ describe("strict allowlist DTO boundary", () => {
       expectDto(r, OCC_REG_KEYS, REG_FORBIDDEN);
       expect(typeof r.participantEmail).toBe("string");
     }
-    expect(sList.find((r) => r._id === f.registrationId)).toMatchObject({
+    expect(sList.find((r) => r._id === fixture.registrationId)).toMatchObject({
       participantName: "Harley",
       participantEmail: "delivered+harley@resend.dev",
     });
-    expect(sList.find((r) => r._id === f.staffRegistrationId)).toMatchObject({
+    expect(
+      sList.find((r) => r._id === fixture.staffRegistrationId),
+    ).toMatchObject({
       participantName: "Maker",
       participantEmail: "delivered+maker@resend.dev",
       status: "confirmed",
@@ -377,13 +383,13 @@ describe("strict allowlist DTO boundary", () => {
     expect(mine).toHaveLength(1);
     if (!mine[0]) throw new Error("my registration row missing");
     expectDto(mine[0], MY_REG_KEYS, REG_FORBIDDEN, {
-      _id: f.registrationId,
-      organizationId: f.organizationId,
-      occurrenceId: f.occurrenceId,
-      eventTypeId: f.eventTypeId,
+      _id: fixture.registrationId,
+      organizationId: fixture.organizationId,
+      occurrenceId: fixture.occurrenceId,
+      eventTypeId: fixture.eventTypeId,
       participantProfileId: ctx.harleyId,
       status: "registered",
-      occurrenceStartsAt: f.startsAt,
+      occurrenceStartsAt: fixture.startsAt,
       occurrenceStatus: "scheduled",
       eventTypeName: "DTO Workshop",
     });
@@ -391,12 +397,15 @@ describe("strict allowlist DTO boundary", () => {
 
   test("getBookingDetails exposes exact truncation object shape and getCalendarBookings exposes { items, truncated } with 9-key items", async () => {
     const ctx = await setupUsers();
-    const f = await setupDtoFixture(ctx);
+    const fixture = await setupDtoFixture(ctx);
 
     for (const actor of [ctx.tHarley, ctx.tMaker]) {
       const details = await actor.query(
         api.bookings.queries.getBookingDetails,
-        { organizationId: f.organizationId, bookingId: f.bookingId },
+        {
+          organizationId: fixture.organizationId,
+          bookingId: fixture.bookingId,
+        },
       );
       expect(details.truncated).toBe(false);
       expectDto(details.truncation, TRUNC_KEYS, [], {
@@ -405,17 +414,16 @@ describe("strict allowlist DTO boundary", () => {
         payments: false,
         eventTypeLinks: false,
       });
-      if (actor === ctx.tHarley)
-        expectDto(details, Object.keys(details), BOOKING_FORBIDDEN);
+      if (actor === ctx.tHarley) expectNoKeys(details, BOOKING_FORBIDDEN);
     }
 
     await ctx.t.run((c) =>
-      c.db.patch("bookings", f.bookingId, { moderationStatus: "clean" }),
+      c.db.patch("bookings", fixture.bookingId, { moderationStatus: "clean" }),
     );
     const range = {
-      organizationId: f.organizationId,
-      startTime: f.startsAt - HOUR_MS,
-      endTime: f.endsAt + HOUR_MS,
+      organizationId: fixture.organizationId,
+      startTime: fixture.startsAt - HOUR_MS,
+      endTime: fixture.endsAt + HOUR_MS,
     };
     for (const tab of ["services", "resources"] as const) {
       for (const actor of [ctx.tMaker, ctx.tHarley]) {

@@ -64,7 +64,7 @@ const ALL_STATES = [
   "paid",
   "claimed",
 ] as const;
-const SERVICE_JOB_WORKFLOW: WorkflowDefinition = buildWorkflow({
+export const SERVICE_JOB_WORKFLOW: WorkflowDefinition = buildWorkflow({
   id: "service-job",
   states: [...ALL_STATES],
   initial: "pending",
@@ -114,7 +114,7 @@ const SERVICE_JOB_WORKFLOW: WorkflowDefinition = buildWorkflow({
     rejected: ["release-resources"],
   },
 });
-const EVENT_WORKFLOW: WorkflowDefinition = buildWorkflow({
+export const EVENT_WORKFLOW: WorkflowDefinition = buildWorkflow({
   id: "event-booking",
   states: [...ALL_STATES],
   initial: "pending",
@@ -155,7 +155,7 @@ const EVENT_WORKFLOW: WorkflowDefinition = buildWorkflow({
     rejected: ["release-resources"],
   },
 });
-const RESOURCE_BOOKING_WORKFLOW: WorkflowDefinition = buildWorkflow({
+export const RESOURCE_BOOKING_WORKFLOW: WorkflowDefinition = buildWorkflow({
   id: "resource-booking",
   states: ["pending", "approved", "rejected", "completed", "cancelled", "paid"],
   initial: "pending",
@@ -195,6 +195,9 @@ export const BOOKING_WORKFLOWS: Record<BookingKind, WorkflowDefinition> = {
   event: EVENT_WORKFLOW,
   resource_booking: RESOURCE_BOOKING_WORKFLOW,
 };
+export function getBookingWorkflow(kind: BookingKind): WorkflowDefinition {
+  return BOOKING_WORKFLOWS[kind];
+}
 function fail(message: string): never {
   throw new ConvexError(message);
 }

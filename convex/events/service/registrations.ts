@@ -27,9 +27,10 @@ import { isModerationVisible } from "../../lib/moderationState";
 import {
   collectFilteredKeysetPage,
   createScopedTimeIdCursorCodec,
-  decodeCursorTimeFields,
   decodeJsonCursorObject,
+  decodeLegacyCursorTimeFields,
   encodeCursorTimeFields,
+  normalizeCursorId,
   type TimeIdCursor,
   timeIdTieBreakFilter,
   toLookaheadRowsPage,
@@ -68,22 +69,23 @@ const participantRegistrationCursor =
   createScopedTimeIdCursorCodec<"registrations">(
     "participant registration page cursor",
   );
-function registrationNormalizer(
-  ctx: ReadCtx,
-): ((id: string) => Id<"registrations"> | null) | undefined {
-  if (typeof ctx.db.normalizeId !== "function") return undefined;
-  return (id) => {
-    if (typeof ctx.db.normalizeId !== "function") return null;
-    return ctx.db.normalizeId("registrations", id);
-  };
+function registrationNormalizer(ctx: ReadCtx) {
+  if (typeof ctx.db.normalizeId !== "function") {
+    return (): Id<"registrations"> | null => null;
+  }
+  return (id: string): Id<"registrations"> | null =>
+    ctx.db.normalizeId("registrations", id);
 }
 function decodeRegistrationCursor(
   ctx: ReadCtx,
   raw: string,
   scope?: "participant",
+  allowLegacyRawTime = false,
 ) {
-  const normalizeId = registrationNormalizer(ctx);
-  const options = normalizeId !== undefined ? { normalizeId } : {};
+  const options = {
+    normalizeId: registrationNormalizer(ctx),
+    ...(allowLegacyRawTime ? { allowLegacyRawTime: true } : {}),
+  };
   return scope === undefined
     ? registrationCursor.decode(raw, options)
     : registrationCursor.decodeScoped(raw, scope, options);
@@ -1104,7 +1106,7 @@ function decodeOccurrenceRegistrationCursor(
   if (expectedScope === "participant")
     return {
       scope: "participant",
-      ...decodeRegistrationCursor(ctx, raw, "participant"),
+      ...decodeRegistrationCursor(ctx, raw, "participant", true),
     };
   const message = "Invalid registration page cursor";
   const obj = decodeJsonCursorObject(raw, "registration page cursor");
@@ -1117,20 +1119,21 @@ function decodeOccurrenceRegistrationCursor(
     !isRegistrationStatus(obj.status)
   )
     fail(message);
-  const creationTime = decodeCursorTimeFields(obj, message);
+  const creationTime = decodeLegacyCursorTimeFields(obj, message);
   const rawId = obj.id;
-  if (
-    typeof rawId !== "string" ||
-    rawId.length === 0 ||
-    (typeof ctx.db.normalizeId === "function" &&
-      ctx.db.normalizeId("registrations", rawId) === null)
-  )
-    fail(message);
+  if (typeof rawId !== "string" || rawId.length === 0) fail(message);
+  const id = normalizeCursorId(
+    rawId,
+    message,
+    typeof ctx.db.normalizeId === "function"
+      ? (value) => ctx.db.normalizeId("registrations", value)
+      : undefined,
+  );
   return {
     scope: "staff",
     status: obj.status,
     creationTime,
-    id: rawId,
+    id,
   };
 }
 function encodeOccurrenceRegistrationCursor(
@@ -1147,12 +1150,10 @@ function encodeOccurrenceRegistrationCursor(
   return encodeRegistrationCursor(registration, "participant");
 }
 function decodeParticipantRegistrationCursor(ctx: ReadCtx, raw: string) {
-  const normalizeId = registrationNormalizer(ctx);
-  return participantRegistrationCursor.decodeScoped(
-    raw,
-    "myRegistrations",
-    normalizeId !== undefined ? { normalizeId } : {},
-  );
+  return participantRegistrationCursor.decodeScoped(raw, "myRegistrations", {
+    normalizeId: registrationNormalizer(ctx),
+    allowLegacyRawTime: true,
+  });
 }
 export interface ListRegistrationsForOccurrencePageArgs {
   organizationId: Id<"organizations">;

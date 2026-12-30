@@ -102,8 +102,16 @@ function ConversationSettingsContent({
     successMessage: string,
   ) => {
     if (busy) return;
+    const pending = run(action, {
+      actionKey: key,
+      successMessage,
+      invalidate: true,
+    });
+    if (!pending) return;
     setBusyKey(key);
-    void run(action, { successMessage }).finally(() => setBusyKey(null));
+    const clearBusy = () =>
+      setBusyKey((current) => (current === key ? null : current));
+    void pending.then(clearBusy, clearBusy);
   };
 
   const handleRename = (event: SubmitEvent<HTMLFormElement>) => {
@@ -323,6 +331,7 @@ function ConversationSettingsContent({
         confirmLabel="Remove"
         pendingLabel="Remove"
         variant="destructive"
+        invalidate
         disabled={removeTarget === null}
         onConfirm={async () => {
           if (!removeTarget) return;
@@ -333,7 +342,7 @@ function ConversationSettingsContent({
               userProfileId: removeTarget.userProfileId,
             });
           } finally {
-            setBusyKey(null);
+            setBusyKey((current) => (current === "remove" ? null : current));
           }
         }}
         successMessage={

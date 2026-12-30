@@ -2,6 +2,22 @@ import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import {
+  DEFAULT_PAYMENT_SCAN_LIMIT,
+  EVENT_WORKFLOW,
+  getBookingWorkflow,
+  getPaymentIntentById,
+  kernelBookWithRowUnits,
+  listBookingMaterialsByLine,
+  normalizePricingVariant,
+  PAYMENT_INTENT_PROVIDER_PREFIXES,
+  parseProviderPaymentIntentReference,
+  paymentIntentReferenceMatches,
+  RESOURCE_BOOKING_WORKFLOW,
+  resolveProofFiles,
+  SERVICE_JOB_WORKFLOW,
+  sumReservedIntentCents,
+} from "../convex/bookings/service";
+import {
   addMember,
   auditActions,
   createEventType,
@@ -1718,5 +1734,87 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       ),
     ).toBeUndefined();
     await flushScheduledFunctions(ctx.t);
+  });
+});
+
+describe("WS-I2 bookings regression coverage (T03-02/T03-03)", () => {
+  test("addBookingLine and updateBookingLine preserve baseline line-window error messages", async () => {
+    const ctx = await setupUsers();
+    const shop = await setupShop(ctx, "Line Window Message Lab");
+    const e = env(ctx, shop.organizationId, shop.fabTypeId);
+    const start = nextMonday9am();
+    const created = await e.book(e.h, "Window message booking", {
+      kind: "service_job",
+      itemId: "fab",
+      startsAt: start,
+      endsAt: start + HOUR_MS,
+    });
+
+    await rejects(
+      e.m.mutation(api.bookings.lines.addBookingLine, {
+        organizationId: shop.organizationId,
+        bookingId: created.bookingId,
+        startsAt: 1.5,
+        endsAt: start + HOUR_MS,
+      }),
+      /startsAt and endsAt must be epoch-ms safe integers within Date range/,
+    );
+
+    const line = (await e.lines(created.bookingId))[0];
+    if (!line) throw new Error("booking line missing");
+    await rejects(
+      e.m.mutation(api.bookings.lines.updateBookingLine, {
+        organizationId: shop.organizationId,
+        bookingId: created.bookingId,
+        lineId: line._id,
+        startsAt: -MAX_DATE_MS,
+        endsAt: MAX_DATE_MS,
+      }),
+      /Booking line duration must not exceed 31 days/,
+    );
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("bookings service barrel restores the baseline public symbols", () => {
+    expect(getBookingWorkflow("service_job")).toBe(SERVICE_JOB_WORKFLOW);
+    expect(getBookingWorkflow("event")).toBe(EVENT_WORKFLOW);
+    expect(getBookingWorkflow("resource_booking")).toBe(
+      RESOURCE_BOOKING_WORKFLOW,
+    );
+    expect(PAYMENT_INTENT_PROVIDER_PREFIXES).toEqual(["manual", "stub"]);
+    expect(DEFAULT_PAYMENT_SCAN_LIMIT).toBe(200);
+    expect(typeof getPaymentIntentById).toBe("function");
+    expect(typeof listBookingMaterialsByLine).toBe("function");
+    expect(typeof resolveProofFiles).toBe("function");
+    expect(typeof normalizePricingVariant).toBe("function");
+    expect(typeof kernelBookWithRowUnits).toBe("function");
+    expect(parseProviderPaymentIntentReference("stub:intent_1")).toEqual({
+      prefix: "stub",
+      rawId: "intent_1",
+    });
+    expect(
+      paymentIntentReferenceMatches(
+        {
+          _id: "intent_1" as Id<"paymentIntents">,
+          provider: "manual",
+          externalRef: "ref_1",
+        },
+        "ref_1",
+      ),
+    ).toBe(true);
+    expect(
+      sumReservedIntentCents(
+        [
+          {
+            _id: "intent_1" as Id<"paymentIntents">,
+            organizationId: "org_1" as Id<"organizations">,
+            status: "requiresAction",
+            expiresAt: 100,
+            amountCents: 250,
+          },
+        ],
+        { now: 50 },
+      ),
+    ).toBe(250);
   });
 });

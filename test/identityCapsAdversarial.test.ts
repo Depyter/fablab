@@ -1,3 +1,12 @@
+// Adversarial regression tests for the identity profile caps that used to
+// brick onboarding: `upsertProfileFromAuthUser` threw when >1,000 active
+// organizations existed (even non-auto-join ones), and `getMyProfile`
+// threw when a user had >1,000 total memberships (even if nearly all
+// pointed at archived orgs). Both paths now keyset-paginate in batches.
+//
+// Seeding note: convex-test assigns strictly increasing `_creationTime`
+// and zero-padded sortable `_id`s per insert, so rows inserted in a loop
+// in one `t.run` are in deterministic index order.
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";

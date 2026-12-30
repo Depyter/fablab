@@ -344,6 +344,39 @@ describe("webhooks delivery service contract", () => {
     });
     expect(domErr.row?.lastError).toBe("TimeoutError");
   });
+  test("T06-03 regression: HTTP 200 with response.ok=false is recorded failed and retried", async () => {
+    const ctx = await setupUsers();
+    const now = Date.now() + 3_200_000;
+    const { org, ep } = await setup(
+      ctx,
+      "W1ab Response Ok Contract Org",
+      "https://webhook.example.com/w1ab-ok-false",
+    );
+    const id = await seed(ctx, org, ep, "w1ab-ok-false-evt", now);
+    setWebhookDeliveryFetchForTests(
+      async () => ({ status: 200, ok: false }) as Response,
+    );
+    const result = await ctx.t.action(
+      internal.webhooks.delivery.dispatchDueWebhookDeliveries,
+      { limit: 5, now },
+    );
+    expect(result).toMatchObject({
+      processed: 1,
+      delivered: 0,
+      failed: 1,
+      deadLettered: 0,
+      cancelled: 0,
+    });
+    expect(await getRow(ctx, id)).toMatchObject({
+      status: "failed",
+      attempts: 1,
+      lastError: "HTTP 200",
+      nextAttemptAt: now + 30_000,
+    });
+    const actions = (await auditActions(ctx, org)).map((row) => row.action);
+    expect(actions).toContain("webhookDelivery.failed");
+    expect(actions).not.toContain("webhookDelivery.delivered");
+  });
   test("dispatch hard-times-out non-cooperative fetch hangs and aborts signal", async () => {
     const ctx = await setupUsers();
     const now = Date.now() + 3_500_000;

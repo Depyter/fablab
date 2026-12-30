@@ -27,9 +27,10 @@ import {
   type ModerationStatus,
 } from "../../lib/moderationState";
 import {
-  decodeCursorTimeFields,
   decodeJsonCursorObject,
+  decodeLegacyCursorTimeFields,
   encodeCursorTimeFields,
+  normalizeCursorId,
   timeIdTieBreakFilter,
   toLookaheadRowsPage,
 } from "../../lib/pagination";
@@ -162,6 +163,12 @@ interface ResourcePageCursor {
   creationTime: number;
   id: Id<"catalogResources">;
 }
+const RESOURCE_PAGE_CURSOR_KEYS: ReadonlySet<string> = new Set([
+  "status",
+  "creationTime",
+  "creationTimeFraction",
+  "id",
+]);
 function isCatalogResourceStatus(
   value: unknown,
 ): value is CatalogResourceStatus {
@@ -173,21 +180,30 @@ function decodeResourcePageCursor(
 ): ResourcePageCursor {
   const message = "Invalid resource page cursor";
   const record = decodeJsonCursorObject(raw, "resource page cursor");
+  const keys = Object.keys(record);
   const status = record.status;
-  if (!isCatalogResourceStatus(status)) {
+  if (
+    keys.length < 3 ||
+    keys.length > 4 ||
+    keys.some((key) => !RESOURCE_PAGE_CURSOR_KEYS.has(key)) ||
+    !isCatalogResourceStatus(status)
+  ) {
     throw new ConvexError(message);
   }
   const rawId = record.id;
-  if (typeof rawId !== "string") {
+  if (typeof rawId !== "string" || rawId.length === 0) {
     throw new ConvexError(message);
   }
-  const id = ctx.db.normalizeId("catalogResources", rawId);
-  if (id === null) {
-    throw new ConvexError(message);
-  }
+  const id = normalizeCursorId(
+    rawId,
+    message,
+    typeof ctx.db.normalizeId === "function"
+      ? (value) => ctx.db.normalizeId("catalogResources", value)
+      : undefined,
+  );
   return {
     status,
-    creationTime: decodeCursorTimeFields(record, message),
+    creationTime: decodeLegacyCursorTimeFields(record, message),
     id,
   };
 }

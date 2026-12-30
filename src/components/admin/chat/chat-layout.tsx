@@ -2,7 +2,7 @@ import { api } from "@convex/_generated/api";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
-import { useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import { ErrorState } from "@/components/admin/shared/states";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -32,17 +32,28 @@ export function ChatLayout() {
 
   const { data: conversations, isPending: conversationsPending } =
     conversationsQuery;
+  const openNewConversation = useCallback(() => {
+    setNewConversationOpen(true);
+  }, []);
+  const contextValue = useMemo(
+    () => ({
+      conversations,
+      conversationsPending,
+      members: membersQuery.data,
+      profile: profileQuery.data,
+      openNewConversation,
+    }),
+    [
+      conversations,
+      conversationsPending,
+      membersQuery.data,
+      profileQuery.data,
+      openNewConversation,
+    ],
+  );
 
   return (
-    <ChatLayoutContext.Provider
-      value={{
-        conversations,
-        conversationsPending,
-        members: membersQuery.data,
-        profile: profileQuery.data,
-        openNewConversation: () => setNewConversationOpen(true),
-      }}
-    >
+    <ChatLayoutContext.Provider value={contextValue}>
       <div className="flex h-svh min-w-0 flex-col">
         <h1 className="sr-only">Chat</h1>
         {conversationsQuery.isError ? (

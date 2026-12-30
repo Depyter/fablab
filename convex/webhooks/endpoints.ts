@@ -19,6 +19,7 @@ import {
 } from "./service/endpoints";
 
 export const createWebhookEndpoint = authzMutation({
+  rateLimit: "webhookEndpointWrite",
   args: {
     url: v.string(),
     description: v.optional(v.string()),
@@ -48,6 +49,7 @@ export const listWebhookEndpoints = authzQuery({
 });
 
 export const updateWebhookEndpoint = authzMutation({
+  rateLimit: "webhookEndpointWrite",
   args: {
     endpointId: v.id("webhookEndpoints"),
     url: v.optional(v.string()),
@@ -81,6 +83,7 @@ export const rotateWebhookSecret = authzMutation({
 });
 
 export const deleteWebhookEndpoint = authzMutation({
+  rateLimit: "webhookEndpointWrite",
   args: { endpointId: v.id("webhookEndpoints") },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);

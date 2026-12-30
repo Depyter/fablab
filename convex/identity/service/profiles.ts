@@ -219,13 +219,18 @@ export function isProfileSuspendedProfile(
   if (profile.accountDeletedAt !== undefined) return true;
   return isSuspendedProfile(profile, now);
 }
+/** Strict email normalization for new input; rejects control characters. */
 export function normalizeEmail(email: string): string {
   assertNoControlChars(email, "email");
   return email.trim().toLowerCase();
 }
+/** Lenient normalization for already-stored email values; never throws. */
+export function normalizeStoredEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
 /** Verified-email PLATFORM_ADMIN_EMAILS allowlist; unset/empty fails closed. */
 function isAllowlistedPlatformAdminEmail(email: string): boolean {
-  const normalizedEmail = normalizeEmail(email);
+  const normalizedEmail = normalizeStoredEmail(email);
   if (!normalizedEmail) return false;
   return getPlatformAdminEmails().includes(normalizedEmail);
 }
@@ -489,6 +494,9 @@ export async function continueAutoJoinProfile(
     if (!Number.isFinite(creationTime) || creationTime < 0) {
       throw new ConvexError("cursorCreationTime must be a finite number >= 0");
     }
+    if (typeof ctx.db.normalizeId !== "function") {
+      throw new ConvexError("Invalid cursorId");
+    }
     const cursorId = ctx.db.normalizeId("organizations", args.cursorId);
     if (cursorId === null) {
       throw new ConvexError("Invalid cursorId");
@@ -513,7 +521,7 @@ async function auditBootstrapAdmin(
   email: string,
 ): Promise<void> {
   await audit(ctx, "profile.bootstrapAdmin", "userProfile", targetId, {
-    details: normalizeEmail(email),
+    details: normalizeStoredEmail(email),
   });
 }
 export async function upsertProfileFromAuthUser(

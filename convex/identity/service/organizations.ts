@@ -13,6 +13,7 @@ import {
 import {
   collectFilteredKeysetPage,
   createScopedTimeIdCursorCodec,
+  normalizeCursorId,
   type TimeIdCursor,
   timeIdTieBreakFilter,
   toLookaheadRowsPage,
@@ -79,7 +80,14 @@ export async function listActiveOrganizations(
   const cursor =
     args.cursor !== undefined
       ? organizationCursorCodec.decode(args.cursor, {
-          normalizeId: (id) => ctx.db.normalizeId("organizations", id),
+          normalizeId: (id) =>
+            normalizeCursorId(
+              id,
+              "Invalid organization page cursor",
+              typeof ctx.db.normalizeId === "function"
+                ? (value) => ctx.db.normalizeId("organizations", value)
+                : undefined,
+            ),
         })
       : null;
   const raw = await ctx.db
@@ -273,7 +281,14 @@ export async function listMyOrganizationsPage(
           args.cursor,
           "myOrganizations",
           {
-            normalizeId: (id) => ctx.db.normalizeId("memberships", id),
+            normalizeId: (id) =>
+              normalizeCursorId(
+                id,
+                "Invalid my-organizations page cursor",
+                typeof ctx.db.normalizeId === "function"
+                  ? (value) => ctx.db.normalizeId("memberships", value)
+                  : undefined,
+              ),
           },
         )
       : null;

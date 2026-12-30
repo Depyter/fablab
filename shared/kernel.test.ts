@@ -6,10 +6,14 @@ import {
   getStatusLabel,
   getWorkflow,
   isPayableStatus,
+  isSameLabDay,
   isValidTransition,
+  LAB_OFFSET_MS,
+  LAB_TIME_ZONE,
   labDayBounds,
   labDayKey,
   labWeekday,
+  MS_PER_DAY,
   parseLabDayKey,
   startOfLabDay,
   WORKFLOWS,
@@ -99,6 +103,15 @@ describe("labTime", () => {
     expect(() => addLabDays(parseLabDayKey("2026-05-02"), 1.5)).toThrow(
       /days must be a safe integer/,
     );
+  });
+  it("exports lab constants and groups instants by lab day", () => {
+    expect(LAB_TIME_ZONE).toBe("Asia/Manila");
+    expect(LAB_OFFSET_MS).toBe(8 * 60 * 60 * 1000);
+    expect(MS_PER_DAY).toBe(86_400_000);
+    const start = parseLabDayKey("2026-05-02");
+    expect(isSameLabDay(start - 1, start)).toBe(false);
+    expect(isSameLabDay(start, start + MS_PER_DAY - 1)).toBe(true);
+    expect(isSameLabDay(start, start + MS_PER_DAY)).toBe(false);
   });
   it("property: bounds contain ts, are exactly one day, weekday matches key", () => {
     const rand = rng(42);

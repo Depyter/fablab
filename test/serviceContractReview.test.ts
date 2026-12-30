@@ -84,7 +84,7 @@ async function insertFeedbackFixture(
     slug,
     description: "x",
     capacity: 10,
-    moderationStatus: undefined,
+    moderationStatus: "clean",
   });
   await t.run(async (c) => {
     const eventSeriesId = await c.db.insert("eventSeries", {
@@ -196,26 +196,26 @@ describe("service contract review (P3)", () => {
   test("resolveTemplate returns a defensive copy of built-in defaults", async () => {
     const ctx = await setupUsers();
     const org = await insertOrg(ctx.t, "Contract Template Org");
-    const def = DEFAULT_NOTIFICATION_TEMPLATES["booking.created"];
-    if (!def) throw new Error("default template missing");
+    const defaultTemplate = DEFAULT_NOTIFICATION_TEMPLATES["booking.created"];
+    if (!defaultTemplate) throw new Error("default template missing");
 
     const first = await ctx.t.run((c) =>
       resolveTemplate(c, org, "booking.created", "email"),
     );
-    expect(first).toEqual(def);
-    expect(first).not.toBe(def);
+    expect(first).toEqual(defaultTemplate);
+    expect(first).not.toBe(defaultTemplate);
 
     first.subjectTemplate = "MUTATED SUBJECT";
     first.bodyTemplate = "MUTATED BODY";
-    expect(def.subjectTemplate).not.toBe("MUTATED SUBJECT");
-    expect(def.bodyTemplate).not.toBe("MUTATED BODY");
+    expect(defaultTemplate.subjectTemplate).not.toBe("MUTATED SUBJECT");
+    expect(defaultTemplate.bodyTemplate).not.toBe("MUTATED BODY");
 
     const second = await ctx.t.run((c) =>
       resolveTemplate(c, org, "booking.created", "email"),
     );
-    expect(second).toEqual(def);
+    expect(second).toEqual(defaultTemplate);
     expect(second).not.toBe(first);
-    expect(second.subjectTemplate).toBe(def.subjectTemplate);
+    expect(second.subjectTemplate).toBe(defaultTemplate.subjectTemplate);
   });
 
   test("identity source helpers: raw org/membership reads and active-only member profile ids", async () => {
@@ -261,7 +261,7 @@ describe("service contract review (P3)", () => {
       await c.db.delete("organizations", missingOrgId);
     });
 
-    const r = await ctx.t.run(async (c) => ({
+    const identityResult = await ctx.t.run(async (c) => ({
       activeDoc: await getOrganizationById(c, activeOrg),
       archivedDoc: await getOrganizationById(c, archivedOrg),
       missingDoc: await getOrganizationById(c, missingOrgId),
@@ -273,31 +273,34 @@ describe("service contract review (P3)", () => {
       archivedMemberIds: await listOrgMemberProfileIds(c, archivedOrg),
     }));
 
-    expect(r.activeDoc?._id).toBe(activeOrg);
-    expect(isOrganizationActive(r.activeDoc)).toBe(true);
-    expect(r.archivedDoc?._id).toBe(archivedOrg);
-    expect(r.archivedDoc?.status).toBe("archived");
-    expect(isOrganizationActive(r.archivedDoc)).toBe(false);
-    expect(r.missingDoc).toBeNull();
-    expect(isOrganizationActive(r.missingDoc)).toBe(false);
+    expect(identityResult.activeDoc?._id).toBe(activeOrg);
+    expect(isOrganizationActive(identityResult.activeDoc)).toBe(true);
+    expect(identityResult.archivedDoc?._id).toBe(archivedOrg);
+    expect(identityResult.archivedDoc?.status).toBe("archived");
+    expect(isOrganizationActive(identityResult.archivedDoc)).toBe(false);
+    expect(identityResult.missingDoc).toBeNull();
+    expect(isOrganizationActive(identityResult.missingDoc)).toBe(false);
 
-    expect(r.harleyM).toMatchObject({
+    expect(identityResult.harleyM).toMatchObject({
       organizationId: activeOrg,
       userProfileId: ctx.harleyId,
       role: "staff",
       status: "active",
     });
-    expect(isActiveOrgMembership(r.harleyM)).toBe(true);
-    expect(r.suspendedM).toMatchObject({ role: "member", status: "suspended" });
-    expect(isActiveOrgMembership(r.suspendedM)).toBe(false);
-    expect(r.crossM).toBeNull();
-    expect(r.noM).toBeNull();
+    expect(isActiveOrgMembership(identityResult.harleyM)).toBe(true);
+    expect(identityResult.suspendedM).toMatchObject({
+      role: "member",
+      status: "suspended",
+    });
+    expect(isActiveOrgMembership(identityResult.suspendedM)).toBe(false);
+    expect(identityResult.crossM).toBeNull();
+    expect(identityResult.noM).toBeNull();
     expect(isActiveOrgMembership(null)).toBe(false);
 
-    expect(r.activeMemberIds).toEqual(
+    expect(identityResult.activeMemberIds).toEqual(
       [ghost.id, ctx.harleyId, suspended.id].sort(compareIds),
     );
-    expect(r.archivedMemberIds).toEqual([ctx.aeraId]);
+    expect(identityResult.archivedMemberIds).toEqual([ctx.aeraId]);
   });
 
   test("catalog source helpers scope by organization/book and fail closed above 500 rows", async () => {
@@ -407,8 +410,8 @@ describe("service contract review (P3)", () => {
 
     expect(results.same).toEqual([resourceA, materialA, bookA]);
     for (const miss of results.misses) expect(miss).toBeNull();
-    expect(results.rows.map((r) => r._id)).toEqual([itemA1, itemA2]);
-    expect(results.rows.every((r) => r.priceBookId === bookA)).toBe(true);
+    expect(results.rows.map((row) => row._id)).toEqual([itemA1, itemA2]);
+    expect(results.rows.every((row) => row.priceBookId === bookA)).toBe(true);
 
     const overflowBookId = await insertPriceBook(ctx.t, orgA, "Book Overflow");
     await ctx.t.run(async (c) => {
@@ -481,16 +484,19 @@ describe("service contract review (P3)", () => {
       });
 
     const memberResources = await listRes(ctx.tHarley);
-    expect(memberResources.map((r) => r._id)).toEqual([resourceVisible]);
+    expect(memberResources.map((resource) => resource._id)).toEqual([
+      resourceVisible,
+    ]);
     expect(memberResources[0]).not.toHaveProperty("moderationStatus");
 
     for (const actor of [ctx.tMaker, ctx.tAera]) {
       const resources = await listRes(actor);
-      expect(resources.map((r) => r._id).sort()).toEqual(
+      expect(resources.map((resource) => resource._id).sort()).toEqual(
         [resourceHidden, resourceVisible].sort(),
       );
       expect(
-        resources.find((r) => r._id === resourceHidden)?.moderationStatus,
+        resources.find((resource) => resource._id === resourceHidden)
+          ?.moderationStatus,
       ).toBe("pending");
       const materials = await listMat(actor);
       expect(materials.map((m) => m._id).sort()).toEqual(

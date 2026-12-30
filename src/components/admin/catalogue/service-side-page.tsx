@@ -243,6 +243,7 @@ function ServiceForm({
         {
           successMessage: "Service updated",
           successDescription: trimmedName,
+          invalidate: true,
           onSuccess: onDone,
         },
       );
@@ -296,6 +297,7 @@ function ServiceForm({
       {
         successMessage: "Service created",
         successDescription: trimmedName,
+        invalidate: true,
         onSuccess: () => {
           setName("");
           setSlug("");

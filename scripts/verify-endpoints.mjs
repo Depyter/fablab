@@ -218,6 +218,15 @@ function deriveTypedPublicInventory() {
 const SAFE_CLASS = { kind: "safe" };
 const UNVERIFIED_CLASS = { kind: "unverified" };
 const MAX_EXPR_DEPTH = 12;
+const MAX_HANDLER_DEPTH = 16;
+const isComponentName = (name) =>
+  name === "clientApi" || name === "triggersApi";
+const FUNCTION_LIKE_NODES = [
+  ts.isArrowFunction,
+  ts.isFunctionExpression,
+  ts.isMethodDeclaration,
+  ts.isFunctionDeclaration,
+];
 const lineOf = (sf, node) =>
   sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 const hasExportModifier = (node) =>
@@ -255,9 +264,7 @@ const keyName = (node) =>
 function wrapperClass(name) {
   if (RAW_WRAPPERS.has(name)) return { kind: "raw-fn", name };
   if (CLIENT_WRAPPERS.has(name)) return { kind: "client-fn", name };
-  return name === "clientApi" || name === "triggersApi"
-    ? { kind: "component-fn", name }
-    : null;
+  return isComponentName(name) ? { kind: "component-fn", name } : null;
 }
 
 function classifyExpr(rawExpr, bindings, depth = 0) {
@@ -266,18 +273,22 @@ function classifyExpr(rawExpr, bindings, depth = 0) {
     return UNVERIFIED_CLASS;
   }
   const expr = unwrapExpr(rawExpr);
-  if (ts.isIdentifier(expr))
+  if (ts.isIdentifier(expr)) {
+    if (isComponentName(expr.text))
+      return { kind: "component-fn", name: expr.text };
     return bindings.get(expr.text) ?? wrapperClass(expr.text) ?? SAFE_CLASS;
+  }
   if (
     ts.isPropertyAccessExpression(expr) ||
     ts.isElementAccessExpression(expr)
   ) {
     const prop = propertyNameOfExpr(expr);
     if (prop === null) return SAFE_CLASS;
-    if (prop === "clientApi" || prop === "triggersApi")
-      return { kind: "component-fn", name: prop };
+    if (isComponentName(prop)) return { kind: "component-fn", name: prop };
     const base = classifyExpr(expr.expression, bindings, depth + 1);
     if (base.kind === "component") return { ...base, member: prop };
+    if (base.kind === "component-fn")
+      return { kind: "component", component: base.name, member: prop };
     if (base.kind === "raw-fn" || base.kind === "client-fn") return base;
     return base.kind === "unverified" ? UNVERIFIED_CLASS : SAFE_CLASS;
   }
@@ -296,12 +307,57 @@ function classifyExpr(rawExpr, bindings, depth = 0) {
   if (name === null) return SAFE_CLASS;
   if (CLIENT_WRAPPERS.has(name))
     return { kind: "client", wrapper: name, callNode: expr };
-  return RAW_WRAPPERS.has(name) ? { kind: "raw", callee: name } : SAFE_CLASS;
+  if (RAW_WRAPPERS.has(name)) return { kind: "raw", callee: name };
+  if (isComponentName(name)) return { kind: "component", component: name };
+  return SAFE_CLASS;
 }
 
 function visitAst(node, visitor) {
   visitor(node);
   ts.forEachChild(node, (child) => visitAst(child, visitor));
+}
+
+function callTargetName(rawCallee) {
+  const parts = [];
+  let node = unwrapExpr(rawCallee);
+  while (true) {
+    if (ts.isPropertyAccessExpression(node)) {
+      parts.unshift(node.name.text);
+      node = unwrapExpr(node.expression);
+    } else if (ts.isElementAccessExpression(node)) {
+      const arg = unwrapExpr(node.argumentExpression);
+      if (!arg || !ts.isStringLiteralLike(arg)) return null;
+      parts.unshift(arg.text);
+      node = unwrapExpr(node.expression);
+    } else if (ts.isIdentifier(node)) {
+      return [node.text, ...parts].join(".");
+    } else {
+      return null;
+    }
+  }
+}
+
+function resolveHandlerNode(handler, sf, visited = new Set(), depth = 0) {
+  if (depth > MAX_HANDLER_DEPTH) return null;
+  const node = unwrapExpr(handler);
+  if (anyKind(node, FUNCTION_LIKE_NODES)) return node;
+  if (!ts.isIdentifier(node)) return null;
+  if (visited.has(node.text)) return null;
+  visited.add(node.text);
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === node.text) {
+      return stmt;
+    }
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.name.text === node.text) {
+          if (!decl.initializer) return null;
+          return resolveHandlerNode(decl.initializer, sf, visited, depth + 1);
+        }
+      }
+    }
+  }
+  return null;
 }
 
 function validateClientEndpointCall(ref, wrapper, callNode, file, sf) {
@@ -323,17 +379,21 @@ function validateClientEndpointCall(ref, wrapper, callNode, file, sf) {
   if (!hasArgs) fail(`${at(arg)} must declare an explicit args validator`);
   if (!handlerProp) return fail(`${at(arg)} must declare a handler`);
   const handler = handlerProp.initializer ?? handlerProp;
-  if (wrapper !== "authzQuery" && wrapper !== "publicQuery") return;
-  visitAst(handler, (node) => {
+  const resolvedHandler = resolveHandlerNode(handler, sf);
+  if (resolvedHandler === null) {
+    return fail(
+      `${at(handler)} handler must be an inline function or a locally declared reference`,
+    );
+  }
+  visitAst(resolvedHandler, (node) => {
     if (!ts.isCallExpression(node)) return;
-    const callee = unwrapExpr(node.expression);
-    if (!ts.isPropertyAccessExpression(callee)) return;
-    const obj = unwrapExpr(callee.expression);
-    const call = ts.isIdentifier(obj) ? `${obj.text}.${callee.name.text}` : "";
+    const call = callTargetName(node.expression);
+    if (call === null) return;
+    const canonical = call.replace(/^(?:globalThis|window)\./, "");
     const banned =
-      call === "Math.random" ||
-      (wrapper === "publicQuery" && call === "Date.now");
-    if (banned) fail(`${at(node)} handler must not call ${call}()`);
+      canonical === "Math.random" ||
+      (wrapper === "publicQuery" && canonical === "Date.now");
+    if (banned) fail(`${at(node)} handler must not call ${canonical}()`);
   });
 }
 
@@ -366,8 +426,9 @@ function collectBindings(sf, b) {
           for (const el of decl.name.elements) {
             if (!ts.isIdentifier(el.name)) continue;
             const member = keyName(el.propertyName) ?? el.name.text;
-            const value =
-              cls.kind === "component"
+            const value = isComponentName(member)
+              ? { kind: "component-fn", name: member }
+              : cls.kind === "component"
                 ? { kind: "component", component: cls.component, member }
                 : SAFE_CLASS;
             b.set(el.name.text, value);
@@ -441,8 +502,7 @@ function collectExports(sf, b, direct, reexports) {
   }
 }
 
-function scanConvexSourceExports() {
-  const convexDir = path.join(ROOT, "convex");
+function scanConvexSourceExports(convexDir = path.join(ROOT, "convex")) {
   const modules = new Map();
   for (const file of walkFiles(convexDir, (f) => /\.tsx?$/.test(f))) {
     const rel = path.relative(convexDir, file).split(path.sep).join("/");
@@ -695,4 +755,15 @@ function verifyAll() {
   );
 }
 
-verifyAll();
+export function verifyConvexSourceFixture(convexDir) {
+  errors.length = 0;
+  const endpoints = scanConvexSourceExports(convexDir);
+  return { errors: [...errors], endpoints };
+}
+
+if (
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  verifyAll();
+}

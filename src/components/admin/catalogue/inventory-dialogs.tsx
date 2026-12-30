@@ -47,6 +47,7 @@ export function CreateResourceDialog({
     void run(() => createResource(values), {
       successMessage: "Resource created",
       successDescription: values.name,
+      invalidate: true,
       onSuccess: () => onOpenChange(false),
     });
   }
@@ -113,6 +114,7 @@ export function CreateMaterialDialog({
               {
                 successMessage: "Material created",
                 successDescription: values.name,
+                invalidate: true,
                 onSuccess: () => onOpenChange(false),
               },
             );
@@ -152,6 +154,7 @@ function AdjustStockDialogBody({
       {
         successMessage: "Stock adjusted",
         successDescription: material.name,
+        invalidate: true,
         onSuccess: () => onOpenChange(false),
       },
     );

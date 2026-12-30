@@ -8,6 +8,10 @@ import {
   startOfDayWithOffset,
   weekdayWithOffset,
 } from "../../schedule";
+
+export { MS_PER_DAY };
+export const LAB_TIME_ZONE = "Asia/Manila" as const;
+export const LAB_OFFSET_MS = 8 * 60 * 60 * 1000;
 /** Start (00:00 lab time) of the lab day containing `ts`, as epoch ms. */
 export function startOfLabDay(ts: number): number {
   return startOfDayWithOffset(ts, DEFAULT_OFFSET_MINUTES);
@@ -40,4 +44,7 @@ export function addLabDays(ts: number, days: number): number {
 /** Weekday (0 = Sunday … 6 = Saturday) in lab time. */
 export function labWeekday(ts: number): number {
   return weekdayWithOffset(ts, DEFAULT_OFFSET_MINUTES);
+}
+export function isSameLabDay(a: number, b: number): boolean {
+  return startOfLabDay(a) === startOfLabDay(b);
 }

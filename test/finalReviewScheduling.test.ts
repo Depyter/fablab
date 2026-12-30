@@ -434,8 +434,9 @@ describe("final review scheduling regressions", () => {
     }
     const spy = makeSchedulerSpy();
     await upsertQuiet(ctx, orgId, false, spy);
-    const continuationArgs = spy.runAfter.find((call) => call.delay === 0)
-      ?.args as
+    const continuation = spy.runAfter.find((call) => call.delay === 0);
+    expect(continuation).toBeDefined();
+    const continuationArgs = continuation?.args as
       | {
           organizationId: Id<"organizations">;
           cursor: string;

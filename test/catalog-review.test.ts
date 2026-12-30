@@ -4,7 +4,13 @@ import type { Doc, Id } from "../convex/_generated/dataModel";
 import { applyStockDelta } from "../convex/catalog/materials";
 import { toKernelBook } from "../convex/catalog/priceBooks";
 import { listMaterialDocsPage } from "../convex/catalog/service/materials";
-import { encodeCursorTimeFields } from "../convex/lib/pagination";
+import { listResourceDocsPage } from "../convex/catalog/service/resources";
+import { MAX_DATE_MS } from "../convex/lib/invariants";
+import {
+  decodeLegacyCursorTimeFields,
+  decodeTimeIdCursor,
+  encodeCursorTimeFields,
+} from "../convex/lib/pagination";
 import {
   addMember,
   auditActions,
@@ -1110,7 +1116,7 @@ describe("Catalog review: resources and materials", () => {
     ).rejects.toThrow(/referenceId/);
   });
 
-  test("regression: legacy category/creationTime/id material page cursor is accepted and validated", async () => {
+  test("regression: legacy raw-float category/creationTime/id material page cursor is accepted and validated", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Legacy Material Cursor Lab");
     const seeded = await ctx.t.run(async (c) => {
@@ -1123,28 +1129,48 @@ describe("Catalog review: resources and materials", () => {
       });
       const second = await c.db.insert("catalogMaterials", {
         organizationId,
-        name: "Legacy Resin",
-        category: "Resin",
-        unit: "kg",
+        name: "Legacy Acrylic Two",
+        category: "Acrylic",
+        unit: "sheet",
         currentStockMilli: 0,
       });
       const firstDoc = await c.db.get("catalogMaterials", first);
-      if (!firstDoc) throw new Error("missing first material");
-      return { firstDoc, second };
+      const secondDoc = await c.db.get("catalogMaterials", second);
+      if (!firstDoc || !secondDoc) throw new Error("missing materials");
+      return { firstDoc, secondDoc, second };
     });
-    const page = await ctx.t.run((c) =>
+    const delta =
+      seeded.secondDoc._creationTime - seeded.firstDoc._creationTime;
+    expect(delta).toBeGreaterThan(0);
+    const legacyTime =
+      seeded.firstDoc._creationTime + Math.min(delta / 2, 0.0005);
+    expect(Number.isInteger(legacyTime)).toBe(false);
+    const legacyPage = await ctx.t.run((c) =>
       listMaterialDocsPage(c, {
         organizationId,
         limit: 1,
         cursor: JSON.stringify({
           category: seeded.firstDoc.category,
-          ...encodeCursorTimeFields(seeded.firstDoc._creationTime),
+          creationTime: legacyTime,
           id: seeded.firstDoc._id,
         }),
       }),
     );
-    expect(page.rows.map((row) => row._id)).toEqual([seeded.second]);
-    expect(page.truncated).toBe(false);
+    expect(legacyPage.rows.map((row) => row._id)).toEqual([seeded.second]);
+    expect(legacyPage.truncated).toBe(false);
+
+    const splitPage = await ctx.t.run((c) =>
+      listMaterialDocsPage(c, {
+        organizationId,
+        limit: 1,
+        cursor: JSON.stringify({
+          category: seeded.firstDoc.category,
+          ...encodeCursorTimeFields(legacyTime),
+          id: seeded.firstDoc._id,
+        }),
+      }),
+    );
+    expect(splitPage.rows.map((row) => row._id)).toEqual([seeded.second]);
 
     for (const badCursor of [
       JSON.stringify({
@@ -1168,6 +1194,160 @@ describe("Catalog review: resources and materials", () => {
           }),
         ),
       ).rejects.toThrow(/Invalid material page cursor/);
+    }
+
+    await expect(
+      listMaterialDocsPage(
+        { db: {} } as unknown as Parameters<typeof listMaterialDocsPage>[0],
+        {
+          organizationId,
+          limit: 1,
+          cursor: JSON.stringify({
+            category: seeded.firstDoc.category,
+            creationTime: 1,
+            id: "forged-material-id",
+          }),
+        },
+      ),
+    ).rejects.toThrow(/Invalid material page cursor/);
+  });
+
+  test("regression: legacy raw-float resource cursor accepted; extra keys and forged ids rejected (T04-01/T04-02/T04-03)", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await createOrg(ctx, "Legacy Resource Cursor Lab");
+    const firstId = await makeResource(ctx, organizationId, "Legacy Room One");
+    const secondId = await makeResource(ctx, organizationId, "Legacy Room Two");
+    const seeded = await ctx.t.run(async (c) => {
+      const first = await c.db.get("catalogResources", firstId);
+      const second = await c.db.get("catalogResources", secondId);
+      if (!first || !second) throw new Error("missing resources");
+      return { first, second };
+    });
+    const delta = seeded.second._creationTime - seeded.first._creationTime;
+    expect(delta).toBeGreaterThan(0);
+    const legacyTime = seeded.first._creationTime + Math.min(delta / 2, 0.0005);
+    expect(Number.isInteger(legacyTime)).toBe(false);
+
+    const legacyPage = await ctx.t.run((c) =>
+      listResourceDocsPage(c, {
+        organizationId,
+        limit: 1,
+        cursor: JSON.stringify({
+          status: seeded.first.status,
+          creationTime: legacyTime,
+          id: seeded.first._id,
+        }),
+      }),
+    );
+    expect(legacyPage.rows.map((row) => row._id)).toEqual([secondId]);
+
+    const splitPage = await ctx.t.run((c) =>
+      listResourceDocsPage(c, {
+        organizationId,
+        limit: 1,
+        cursor: JSON.stringify({
+          status: seeded.first.status,
+          ...encodeCursorTimeFields(legacyTime),
+          id: seeded.first._id,
+        }),
+      }),
+    );
+    expect(splitPage.rows.map((row) => row._id)).toEqual([secondId]);
+
+    for (const badCursor of [
+      JSON.stringify({
+        status: seeded.first.status,
+        creationTime: seeded.first._creationTime,
+        id: seeded.first._id,
+        extra: true,
+      }),
+      JSON.stringify({
+        status: seeded.first.status,
+        creationTime: seeded.first._creationTime,
+        id: seeded.first._id,
+        scope: "staff",
+        admin: true,
+      }),
+      JSON.stringify({
+        status: seeded.first.status,
+        creationTime: seeded.first._creationTime,
+        id: "forged-resource-id",
+      }),
+    ]) {
+      await expect(
+        ctx.t.run((c) =>
+          listResourceDocsPage(c, {
+            organizationId,
+            limit: 1,
+            cursor: badCursor,
+          }),
+        ),
+      ).rejects.toThrow(/Invalid resource page cursor/);
+    }
+
+    await expect(
+      listResourceDocsPage(
+        { db: {} } as unknown as Parameters<typeof listResourceDocsPage>[0],
+        {
+          organizationId,
+          limit: 1,
+          cursor: JSON.stringify({
+            status: "available",
+            creationTime: 1,
+            id: "forged-resource-id",
+          }),
+        },
+      ),
+    ).rejects.toThrow(/Invalid resource page cursor/);
+  });
+
+  test("legacy cursor time helper accepts raw fractional floats while the split path stays strict", () => {
+    const highPrecisionFractional = 1_700_000_000_000 + 0.123456;
+    for (const legacyTime of [
+      0,
+      MAX_DATE_MS,
+      1_700_000_000_000.5,
+      highPrecisionFractional,
+    ]) {
+      expect(
+        decodeLegacyCursorTimeFields(
+          { creationTime: legacyTime },
+          "Invalid test cursor",
+        ),
+      ).toBe(legacyTime);
+      expect(
+        decodeTimeIdCursor(
+          JSON.stringify({ creationTime: legacyTime, id: "id_1" }),
+          { allowLegacyRawTime: true },
+        ),
+      ).toEqual({ creationTime: legacyTime, id: "id_1" });
+    }
+    expect(
+      decodeLegacyCursorTimeFields(
+        { creationTime: 1_700_000_000_000, creationTimeFraction: 0.5 },
+        "Invalid test cursor",
+      ),
+    ).toBe(1_700_000_000_000.5);
+    expect(() =>
+      decodeTimeIdCursor(
+        JSON.stringify({ creationTime: 1_700_000_000_000.5, id: "id_1" }),
+      ),
+    ).toThrow(/Invalid cursor/);
+
+    for (const badRecord of [
+      { creationTime: -1 },
+      { creationTime: MAX_DATE_MS + 1 },
+      { creationTime: Number.NaN },
+      { creationTime: Number.POSITIVE_INFINITY },
+      { creationTime: "1700000000000" },
+      { creationTime: null },
+      { creationTime: 1_700_000_000_000, creationTimeFraction: 0 },
+      { creationTime: 1_700_000_000_000, creationTimeFraction: 1 },
+      { creationTime: 1_700_000_000_000.5, creationTimeFraction: 0.5 },
+    ]) {
+      expect(() =>
+        decodeLegacyCursorTimeFields(badRecord, "Invalid test cursor"),
+      ).toThrow(/Invalid test cursor/);
     }
   });
 

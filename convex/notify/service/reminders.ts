@@ -573,18 +573,10 @@ function parseReminderContext(reminder: Doc<"reminders">): NotificationPayload {
     ) {
       throw new ConvexError("Reminder context is not an object");
     }
-    const context: NotificationPayload = {};
-    for (const [key, value] of Object.entries(parsed)) {
-      if (
-        typeof value !== "string" &&
-        typeof value !== "number" &&
-        typeof value !== "boolean"
-      ) {
-        throw new ConvexError(`Reminder context value is invalid: ${key}`);
-      }
-      context[key] = value;
-    }
-    return context;
+    // Only enforce that the stored context is a JSON object here; scalar
+    // validation belongs to renderTemplateWith for keys the template actually
+    // references, so legacy rows with unreferenced extra keys still dispatch.
+    return parsed as NotificationPayload;
   } catch {
     throw new ConvexError(`Reminder ${reminder._id} has invalid context`);
   }

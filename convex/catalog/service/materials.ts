@@ -29,8 +29,9 @@ import {
 } from "../../lib/moderationState";
 import {
   createScopedTimeIdCursorCodec,
-  decodeCursorTimeFields,
   decodeJsonCursorObject,
+  decodeLegacyCursorTimeFields,
+  normalizeCursorId,
   timeIdTieBreakFilter,
   toLookaheadRowsPage,
 } from "../../lib/pagination";
@@ -188,7 +189,14 @@ function decodeMaterialPageCursor(
     }
     const cursor = materialCursorCodec.decode(raw, {
       scope: category,
-      normalizeId: (id) => ctx.db.normalizeId("catalogMaterials", id),
+      normalizeId: (id) =>
+        normalizeCursorId(
+          id,
+          message,
+          typeof ctx.db.normalizeId === "function"
+            ? (value) => ctx.db.normalizeId("catalogMaterials", value)
+            : undefined,
+        ),
     });
     return { category, ...cursor };
   }
@@ -203,15 +211,18 @@ function decodeMaterialPageCursor(
   ) {
     throw new ConvexError(message);
   }
-  const creationTime = decodeCursorTimeFields(record, message);
+  const creationTime = decodeLegacyCursorTimeFields(record, message);
   const rawId = record.id;
   if (typeof rawId !== "string" || rawId.length === 0) {
     throw new ConvexError(message);
   }
-  const id = ctx.db.normalizeId("catalogMaterials", rawId);
-  if (id === null) {
-    throw new ConvexError(message);
-  }
+  const id = normalizeCursorId(
+    rawId,
+    message,
+    typeof ctx.db.normalizeId === "function"
+      ? (value) => ctx.db.normalizeId("catalogMaterials", value)
+      : undefined,
+  );
   return { category, creationTime, id };
 }
 function encodeMaterialPageCursor(material: Doc<"catalogMaterials">): string {

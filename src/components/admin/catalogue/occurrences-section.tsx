@@ -111,6 +111,7 @@ function WorkshopCard({
                     occurrence,
                     occurrenceTimeZone,
                   )}
+                  invalidate
                   onConfirm={() =>
                     cancelOccurrence({ occurrenceId: occurrence._id })
                   }

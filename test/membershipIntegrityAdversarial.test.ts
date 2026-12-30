@@ -7,10 +7,15 @@ import { createOrg } from "./fixtures";
 import { setupUsers, type TestConvex } from "./helper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-type MC = MutationCtx;
+type MutationContext = MutationCtx;
 type OrgId = Id<"organizations">;
 type OrgStatus = "active" | "archived";
-const insertProfile = (ctx: MC, userId: string, name: string, email: string) =>
+const insertProfile = (
+  ctx: MutationContext,
+  userId: string,
+  name: string,
+  email: string,
+) =>
   ctx.db.insert("userProfile", {
     userId,
     name,
@@ -55,7 +60,12 @@ async function seedDecoys(
     });
   });
 }
-const orgRow = (ctx: MC, name: string, slug: string, status: OrgStatus) =>
+const orgRow = (
+  ctx: MutationContext,
+  name: string,
+  slug: string,
+  status: OrgStatus,
+) =>
   ctx.db.insert("organizations", {
     name,
     slug,
@@ -64,7 +74,7 @@ const orgRow = (ctx: MC, name: string, slug: string, status: OrgStatus) =>
     status,
   });
 async function seedCrowdedMemberships(
-  ctx: MC,
+  ctx: MutationContext,
   organizationId: OrgId,
   userProfileId: Id<"userProfile">,
 ) {

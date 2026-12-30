@@ -42,6 +42,7 @@ const RATE_LIMITS = {
   createPaymentIntent: tokenBucket(60, 20),
   setMyNotificationPreferences: tokenBucket(30, 10),
   rotateWebhookSecret: tokenBucket(10, 5),
+  webhookEndpointWrite: tokenBucket(20, 10),
   // Staff moderation retries: occasional by design, so a tight bucket is
   // fine and stops retry spam against the moderation worker.
   retryFileModeration: tokenBucket(10, 5),

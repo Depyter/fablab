@@ -28,6 +28,20 @@ export function resolveScanLimit(
   return resolved;
 }
 
+/** Resolve a required limit (rejecting `undefined`/`null` instead of defaulting). */
+export function resolveRequiredScanLimit(
+  limit: number | null | undefined,
+  max: number,
+  options: { min?: number; field?: string } = {},
+): number {
+  const min = options.min ?? 1;
+  const field = options.field ?? "limit";
+  if (limit === undefined || limit === null) {
+    throw new ConvexError(`${field} must be an integer in [${min}, ${max}]`);
+  }
+  return resolveScanLimit(limit, max, { ...options, min, field });
+}
+
 export function resolveSortOrder(
   order: "asc" | "desc" | undefined,
   fallback: "asc" | "desc" = "asc",

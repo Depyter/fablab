@@ -22,7 +22,7 @@ function isEligibleFileRef(
   );
 }
 /** Resolve proof-file storage ids through the files gateway and project them to privacy-safe DTOs (flagged/unresolvable omitted, deduped, st... */
-async function resolveProofFiles(
+export async function resolveProofFiles(
   ctx: FileResolveCtx,
   storageIds: Array<Id<"_storage">>,
   expectedOrganizationId?: Id<"organizations">,

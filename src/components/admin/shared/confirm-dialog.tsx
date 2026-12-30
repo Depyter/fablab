@@ -1,3 +1,4 @@
+import type { QueryKey } from "@tanstack/react-query";
 import { type ReactElement, type ReactNode, useState } from "react";
 import {
   AlertDialog,
@@ -29,6 +30,7 @@ export interface ConfirmActionDialogProps {
   successMessage?: string;
   successDescription?: string;
   onSuccess?: () => unknown;
+  invalidate?: boolean | ReadonlyArray<QueryKey>;
   disabled?: boolean;
 }
 
@@ -52,6 +54,7 @@ export function ConfirmActionDialog({
   successMessage,
   successDescription,
   onSuccess,
+  invalidate,
   disabled = false,
 }: ConfirmActionDialogProps) {
   const [internalOpen, setInternalOpen] = useState(false);
@@ -74,6 +77,7 @@ export function ConfirmActionDialog({
       {
         successMessage,
         successDescription,
+        invalidate,
         onSuccess: async () => {
           handleOpenChange(false);
           await onSuccess?.();

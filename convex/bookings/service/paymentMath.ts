@@ -11,8 +11,12 @@ type PaymentLedgerRow = Pick<
   Doc<"payments">,
   "status" | "kind" | "amountCents"
 >;
-const PAYMENT_INTENT_PROVIDER_PREFIXES = ["manual", "stub"] as const;
-const DEFAULT_PAYMENT_SCAN_LIMIT = 200;
+type PaymentIntentReservationRow = Pick<
+  Doc<"paymentIntents">,
+  "_id" | "organizationId" | "status" | "expiresAt" | "amountCents"
+>;
+export const PAYMENT_INTENT_PROVIDER_PREFIXES = ["manual", "stub"] as const;
+export const DEFAULT_PAYMENT_SCAN_LIMIT = 200;
 export const MAX_PAYMENT_SCAN_LIMIT = 10_000;
 export const PAYMENT_STREAM_BATCH_SIZE = 500;
 export function resolvePaymentScanLimit(limit: number | undefined): number {
@@ -40,6 +44,34 @@ export function sumCommittedPayments(
     if (p.status === "void") return sum;
     return sum + (p.kind === "payment" ? p.amountCents : -p.amountCents);
   }, 0);
+}
+export function sumReservedIntentCents(
+  intents: ReadonlyArray<PaymentIntentReservationRow>,
+  args: {
+    now: number;
+    organizationId?: Id<"organizations">;
+    excludeIntentId?: Id<"paymentIntents">;
+  },
+): number {
+  let total = 0;
+  for (const intent of intents) {
+    if (intent.status !== "requiresAction") continue;
+    if (intent.expiresAt <= args.now) continue;
+    if (
+      args.organizationId !== undefined &&
+      intent.organizationId !== args.organizationId
+    ) {
+      continue;
+    }
+    if (
+      args.excludeIntentId !== undefined &&
+      intent._id === args.excludeIntentId
+    ) {
+      continue;
+    }
+    total += intent.amountCents;
+  }
+  return total;
 }
 function assertLedgerAmountCents(value: number, label: string): bigint {
   if (!Number.isSafeInteger(value) || value < 0) {
@@ -338,7 +370,7 @@ export function isPaymentIntentExpired(
 ): boolean {
   return intent.status === "requiresAction" && intent.expiresAt <= now;
 }
-function paymentIntentReferenceMatches(
+export function paymentIntentReferenceMatches(
   intent: Pick<Doc<"paymentIntents">, "_id" | "provider" | "externalRef">,
   reference: string,
 ): boolean {
@@ -347,7 +379,7 @@ function paymentIntentReferenceMatches(
     providerExternalRef(intent.provider, intent._id) === reference
   );
 }
-function parseProviderPaymentIntentReference(reference: string): {
+export function parseProviderPaymentIntentReference(reference: string): {
   prefix: (typeof PAYMENT_INTENT_PROVIDER_PREFIXES)[number];
   rawId: string;
 } | null {

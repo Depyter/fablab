@@ -277,4 +277,145 @@ describe("dummy data seeder safety", () => {
       ).toBe(priyaId);
     });
   });
+
+  test("T05-01 regression: keyset-paged wipe deletes only this org's moderationTasks past >500 interleaved foreign rows", async () => {
+    const ctx = await setupUsers();
+    await withEnv(SEEDER_ENV, async () => {
+      const orgA = await createOrg(ctx, "Tasks Wipe Org");
+      const orgB = await createOrg(ctx, "Foreign Tasks Org");
+      const ownIndexes = new Set([0, 120, 340, 520, 610]);
+      const foreignIds: Array<Id<"moderationTasks">> = [];
+      await ctx.t.run(async (c) => {
+        for (let i = 0; i < 620; i++) {
+          const isOwn = ownIndexes.has(i);
+          const taskId = await c.db.insert("moderationTasks", {
+            organizationId: isOwn ? orgA : orgB,
+            targetType: "booking",
+            targetId: `task-${i}`,
+            texts: ["moderation task"],
+            status: "pending",
+            attempts: 0,
+            nextAttemptAt: 0,
+          });
+          if (!isOwn) foreignIds.push(taskId);
+        }
+      });
+      expect(foreignIds.length).toBeGreaterThan(500);
+
+      const cleared = await ctx.tMaker.mutation(
+        api.admin.dummyData.clearDummyData,
+        { organizationId: orgA },
+      );
+      expect(cleared.deleted.moderationTasks).toBe(ownIndexes.size);
+
+      const remaining = await ctx.t.run((c) =>
+        c.db.query("moderationTasks").collect(),
+      );
+      expect(remaining).toHaveLength(foreignIds.length);
+      expect(remaining.every((task) => task.organizationId === orgB)).toBe(
+        true,
+      );
+      expect(new Set(remaining.map((task) => task._id))).toEqual(
+        new Set(foreignIds),
+      );
+    });
+  });
+
+  test("T05-03 regression: wipe deletes org-tagged and dummy-uploader untagged uploadIntents only", async () => {
+    const ctx = await setupUsers();
+    await withEnv(SEEDER_ENV, async () => {
+      const orgA = await createOrg(ctx, "Intents Wipe Org A");
+      const orgB = await createOrg(ctx, "Intents Wipe Org B");
+      await ctx.tMaker.mutation(api.admin.dummyData.seedDummyData, {
+        organizationId: orgA,
+      });
+      const mayaId = await findProfileId(ctx, "dummy-member-maya");
+      if (!mayaId) throw new Error("dummy maya profile missing");
+      const storageId = await ctx.t.run((c) =>
+        c.storage.store(new Blob(["intent"], { type: "text/plain" })),
+      );
+      const base = Date.now();
+      const expectedDeleted = 4;
+      const inserted = await ctx.t.run(async (c) => {
+        const insertIntent = (args: {
+          organizationId?: Id<"organizations">;
+          uploadedBy: Id<"userProfile">;
+          status: "pending" | "tracked" | "rejected" | "expired";
+          createdAt: number;
+        }) =>
+          c.db.insert("uploadIntents", {
+            storageId,
+            originalName: "intent.png",
+            ...args,
+          });
+        // >500 foreign rows ahead of later rows exercise the keyset paging.
+        for (let i = 0; i < 505; i++) {
+          await insertIntent({
+            organizationId: orgB,
+            uploadedBy: ctx.makerId,
+            status: "tracked",
+            createdAt: base + i,
+          });
+        }
+        const orgATracked = await insertIntent({
+          organizationId: orgA,
+          uploadedBy: ctx.makerId,
+          status: "tracked",
+          createdAt: base + 600,
+        });
+        const orgAPending = await insertIntent({
+          organizationId: orgA,
+          uploadedBy: ctx.makerId,
+          status: "pending",
+          createdAt: base + 601,
+        });
+        const dummyUntaggedTracked = await insertIntent({
+          uploadedBy: mayaId,
+          status: "tracked",
+          createdAt: base + 700,
+        });
+        const dummyUntaggedRejected = await insertIntent({
+          uploadedBy: mayaId,
+          status: "rejected",
+          createdAt: base + 701,
+        });
+        const realUntagged = await insertIntent({
+          uploadedBy: ctx.makerId,
+          status: "expired",
+          createdAt: base + 702,
+        });
+        return {
+          deletedIds: [
+            orgATracked,
+            orgAPending,
+            dummyUntaggedTracked,
+            dummyUntaggedRejected,
+          ],
+          realUntagged,
+        };
+      });
+
+      const cleared = await ctx.tMaker.mutation(
+        api.admin.dummyData.clearDummyData,
+        { organizationId: orgA },
+      );
+      expect(cleared.deleted.uploadIntents).toBe(expectedDeleted);
+
+      const remaining = await ctx.t.run((c) =>
+        c.db.query("uploadIntents").collect(),
+      );
+      const remainingIds = new Set(remaining.map((intent) => intent._id));
+      for (const deletedId of inserted.deletedIds) {
+        expect(remainingIds.has(deletedId)).toBe(false);
+      }
+      expect(remainingIds.has(inserted.realUntagged)).toBe(true);
+      expect(remaining).toHaveLength(506);
+      expect(
+        remaining.filter(
+          (intent) =>
+            intent.organizationId === orgB && intent.uploadedBy === ctx.makerId,
+        ),
+      ).toHaveLength(505);
+    });
+  });
 });

@@ -58,7 +58,10 @@ export function NewThreadDialog({
     setFormError(null);
     const created = await run(
       () => createThread({ conversationId: conversation._id, title: trimmed }),
-      { onError: (error) => setFormError(cleanErrorMessage(error)) },
+      {
+        onError: (error) => setFormError(cleanErrorMessage(error)),
+        invalidate: true,
+      },
     );
     if (!created) return;
     setTitle("");

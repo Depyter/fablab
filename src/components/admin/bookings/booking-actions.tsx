@@ -219,6 +219,7 @@ export function BookingActions({
     try {
       await run(() => updateBookingStatus({ bookingId, makerId }), {
         successMessage: makerId ? "Maker assigned" : "Maker unassigned",
+        invalidate: true,
       });
     } finally {
       setBusy(null);
@@ -242,6 +243,7 @@ export function BookingActions({
                     : () => {
                         void run(() => performTransition(action), {
                           successMessage: action.toast,
+                          invalidate: true,
                         });
                       }
                 }
@@ -272,6 +274,7 @@ export function BookingActions({
                   action.variant === "destructive" ? "destructive" : "default"
                 }
                 successMessage={action.toast}
+                invalidate
                 onConfirm={() => performTransition(action)}
               />
             );

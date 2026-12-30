@@ -1901,3 +1901,94 @@ describe("Phase 1 review regressions", () => {
     }
   });
 });
+
+describe("WS-I2 stored-email normalization regressions (T02-01)", () => {
+  test("control characters in a stored profile email do not block inviting the clean address", async () => {
+    const ctx = await setupUsers();
+    const { t, tMaker } = ctx;
+    const orgId = await createOrg(ctx, "Control Email Invite Lab");
+    await insertUser(
+      t,
+      "corrupt-invite-target",
+      "Corrupt Target",
+      "clean-invite@example.test\u0001",
+    );
+    const inviteResult = await invite(
+      tMaker,
+      orgId,
+      "clean-invite@example.test",
+    );
+    expect((await getInvite(t, inviteResult.invitationId))?.email).toBe(
+      "clean-invite@example.test",
+    );
+  });
+
+  test("removing a member whose stored profile email contains a control character succeeds and audits", async () => {
+    const ctx = await setupUsers();
+    const { t, tMaker } = ctx;
+    const orgId = await createOrg(ctx, "Control Email Remove Lab");
+    const targetId = await insertUser(
+      t,
+      "corrupt-remove-target",
+      "Corrupt Remove Target",
+      "remove-target@example.test\u0001",
+    );
+    await addMember(ctx, orgId, targetId, "member");
+    const membership = await t.run((c) =>
+      c.db
+        .query("memberships")
+        .withIndex("by_org_user", (q) =>
+          q.eq("organizationId", orgId).eq("userProfileId", targetId),
+        )
+        .first(),
+    );
+    if (!membership) throw new Error("membership missing");
+    await tMaker.mutation(api.identity.memberships.removeMember, {
+      organizationId: orgId,
+      membershipId: membership._id,
+    });
+    expect(
+      await t.run((c) => c.db.get("memberships", membership._id)),
+    ).toBeNull();
+    expect(await auditsOf(t, "member.removed", membership._id)).toHaveLength(1);
+  });
+
+  test("upsertProfileFromAuthUser tolerates a control-character email without bootstrapping platform admin", async () => {
+    const t = freshBaTest();
+    await withEnv(
+      { PLATFORM_ADMIN_EMAILS: "control-bootstrap@example.test" },
+      async () => {
+        const profileId = await upsert(
+          t,
+          "control-bootstrap-auth",
+          "Control Bootstrap",
+          "control-bootstrap@example.test\u0001",
+          true,
+        );
+        expect(await getUser(t, profileId)).toMatchObject({
+          email: "control-bootstrap@example.test\u0001",
+          privileges: [],
+          platformAdmin: false,
+        });
+        expect(
+          await auditsOf(t, "profile.bootstrapAdmin", profileId),
+        ).toHaveLength(0);
+      },
+    );
+  });
+
+  test("strict invite argument validation still rejects controls, overlong emails, and bad formats", async () => {
+    const ctx = await setupUsers();
+    const { tMaker } = ctx;
+    const orgId = await createOrg(ctx, "Strict Invite Email Lab");
+    await expect(
+      invite(tMaker, orgId, "strict@example.test\u0001"),
+    ).rejects.toThrow(/control characters/);
+    await expect(
+      invite(tMaker, orgId, `${"a".repeat(320)}@example.test`),
+    ).rejects.toThrow(/Invalid email/);
+    await expect(invite(tMaker, orgId, "not-an-email")).rejects.toThrow(
+      /Invalid email/,
+    );
+  });
+});

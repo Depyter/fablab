@@ -109,6 +109,74 @@ export function decodeCursorTimeFields(
   return total;
 }
 
+/**
+ * Decode a cursor time that may use the pre-split legacy wire shape: a raw
+ * finite epoch-ms float in `[0, MAX_DATE_MS]` without `creationTimeFraction`.
+ * Modern split cursors (fraction key present) still take the strict path.
+ */
+export function decodeLegacyCursorTimeFields(
+  record: Record<string, unknown>,
+  message: string,
+): number {
+  if (Object.hasOwn(record, "creationTimeFraction")) {
+    return decodeCursorTimeFields(record, message);
+  }
+  const creationTime = record.creationTime;
+  if (
+    typeof creationTime !== "number" ||
+    !Number.isFinite(creationTime) ||
+    creationTime < 0 ||
+    creationTime > MAX_DATE_MS
+  ) {
+    throw new ConvexError(message);
+  }
+  return creationTime;
+}
+
+/** Fail-closed cursor ID normalization: missing normalizer is invalid. */
+export function normalizeCursorId<TId extends string>(
+  rawId: string,
+  message: string,
+  normalizeId?: (id: string) => TId | null,
+): TId {
+  if (normalizeId === undefined) {
+    throw new ConvexError(message);
+  }
+  const normalized = normalizeId(rawId);
+  if (normalized === null) {
+    throw new ConvexError(message);
+  }
+  return normalized;
+}
+
+/**
+ * Normalize a cursor ID, failing closed when no normalizer is available.
+ * Minimal fake dbs used by unit tests may omit `normalizeId`; when such a db
+ * also exposes `get`, existence of the cursor row is required so arbitrary
+ * forged IDs cannot slip through.
+ */
+export async function normalizeCursorIdWithFakeFallback<TId extends string>(
+  rawId: string,
+  message: string,
+  options: {
+    normalizeId?: (id: string) => TId | null;
+    lookup?: (id: TId) => Promise<unknown>;
+  },
+): Promise<TId> {
+  if (typeof options.normalizeId === "function") {
+    return normalizeCursorId(rawId, message, options.normalizeId);
+  }
+  if (typeof options.lookup === "function") {
+    const id = rawId as TId;
+    const row = await options.lookup(id);
+    if (row === null || row === undefined) {
+      throw new ConvexError(message);
+    }
+    return id;
+  }
+  throw new ConvexError(message);
+}
+
 /** Encode a `(_creationTime, _id)` keyset cursor (optionally scoped). */
 export function encodeTimeIdCursor(
   row:
@@ -130,13 +198,18 @@ export function encodeTimeIdCursor(
  * Decode a `(_creationTime, _id)` cursor. `scope` rejects cross-endpoint
  * reuse and `normalizeId` fails forged/foreign-table IDs.
  */
+export interface TimeIdCursorDecodeOptions<TableName extends TableNames> {
+  scope?: string;
+  normalizeId?: (id: string) => Id<TableName> | null;
+  /** Accept legacy raw-float `creationTime` when no fraction key is present. */
+  allowLegacyRawTime?: boolean;
+}
+
 export function decodeTimeIdCursor<TableName extends TableNames>(
   raw: string,
   options: {
     label?: string;
-    scope?: string;
-    normalizeId?: (id: string) => Id<TableName> | null;
-  } = {},
+  } & TimeIdCursorDecodeOptions<TableName> = {},
 ): TimeIdCursor<Id<TableName>> {
   const message = formatCursorErrorMessage(options.label ?? "cursor");
   const record = decodeJsonCursorObject(raw, message);
@@ -152,7 +225,10 @@ export function decodeTimeIdCursor<TableName extends TableNames>(
   ) {
     throw new ConvexError(message);
   }
-  const creationTime = decodeCursorTimeFields(record, message);
+  const creationTime =
+    options.allowLegacyRawTime === true
+      ? decodeLegacyCursorTimeFields(record, message)
+      : decodeCursorTimeFields(record, message);
   const id = record.id;
   if (typeof id !== "string" || id.length === 0) {
     throw new ConvexError(message);
@@ -177,15 +253,12 @@ export interface TimeIdCursorCodec<TableName extends TableNames> {
   ): string;
   decode(
     raw: string,
-    options?: {
-      scope?: string;
-      normalizeId?: (id: string) => Id<TableName> | null;
-    },
+    options?: TimeIdCursorDecodeOptions<TableName>,
   ): TimeIdCursor<Id<TableName>>;
   decodeScoped(
     raw: string,
     scope: string,
-    options?: { normalizeId?: (id: string) => Id<TableName> | null },
+    options?: Omit<TimeIdCursorDecodeOptions<TableName>, "scope">,
   ): TimeIdCursor<Id<TableName>>;
 }
 
@@ -195,10 +268,7 @@ export function createScopedTimeIdCursorCodec<TableName extends TableNames>(
 ): TimeIdCursorCodec<TableName> {
   const decodeWith = (
     raw: string,
-    extra: {
-      scope?: string;
-      normalizeId?: (id: string) => Id<TableName> | null;
-    },
+    extra: TimeIdCursorDecodeOptions<TableName>,
   ): TimeIdCursor<Id<TableName>> =>
     decodeTimeIdCursor<TableName>(raw, { label, ...extra });
   return {
@@ -385,17 +455,24 @@ export async function collectFilteredKeysetPage<
       return { creationTime, id } as TCursor;
     });
 
+  // Reserve a tail probe inside the inclusive maxScan read budget whenever the
+  // limit leaves room. When `limit === maxScan` there is no budget left for a
+  // probe without either dropping below `limit` items or reading past
+  // `maxScan`; in that exact-boundary case a full batch is conservatively
+  // reported as truncated (the caller may observe one trailing empty page at
+  // EOF). A `maxScan` of 1 has the same degenerate zero-probe edge.
+  const mainScanLimit = Math.max(limit, maxScan - probeLimit);
   let scanCursor: TCursor | null = args.initialCursor ?? null;
   const items: TItem[] = [];
   let scanned = 0;
   let truncated = false;
   let lastConsumed: TRow | undefined;
 
-  while (scanned < maxScan) {
-    const remainingBudget = maxScan - scanned;
+  while (scanned < mainScanLimit) {
+    const remainingBudget = mainScanLimit - scanned;
     const desired =
       scanned === 0
-        ? Math.min(limit + 1, maxScan)
+        ? Math.min(limit + 1, mainScanLimit)
         : Math.max(limit - items.length + 1, batchSize);
     const take = Math.min(Math.max(desired, 1), remainingBudget);
     const batch = await args.fetchBatch(scanCursor, take);
@@ -419,8 +496,14 @@ export async function collectFilteredKeysetPage<
     const batchLast = batch[batch.length - 1];
     if (batchLast === undefined || batch.length < take) break;
     scanCursor = toCursor(batchLast);
-    if (scanned >= maxScan) {
-      const probe = await args.fetchBatch(scanCursor, probeLimit);
+    if (scanned >= mainScanLimit) {
+      const probeBudget = maxScan - scanned;
+      if (probeBudget <= 0) {
+        truncated = true;
+        break;
+      }
+      const probeTake = Math.min(probeLimit, probeBudget);
+      const probe = await args.fetchBatch(scanCursor, probeTake);
       let foundMatch = false;
       for (const row of probe) {
         if (!(await args.predicate(row))) {
@@ -430,7 +513,7 @@ export async function collectFilteredKeysetPage<
         foundMatch = true;
         break;
       }
-      if (foundMatch || probe.length >= probeLimit) {
+      if (foundMatch || probe.length >= probeTake) {
         truncated = true;
       }
       break;

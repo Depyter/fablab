@@ -601,7 +601,7 @@ describe("Phase 7.2 comms chat gaps", () => {
     expect(page2.page.map((m) => m._id)).toEqual([m4.messageId, m3.messageId]);
     expect(page2.page[0]).toMatchObject({
       content: "",
-      moderationStatus: "flagged",
+      moderationStatus: null,
       files: [],
       fileUrl: null,
       fileType: null,
@@ -764,41 +764,58 @@ describe("Phase 7.2 comms chat gaps", () => {
     const expectBlocked = async (
       pattern: RegExp,
       includeCreateThread: boolean,
+      conversationPattern: RegExp = pattern,
     ) => {
-      const checks: Array<Promise<unknown>> = [
-        ctx.tHarley.mutation(api.comms.chat.sendMessage, {
-          organizationId,
-          conversationId: bookingConversationId,
-          threadId: bookingThreadId,
-          content: "Blocked",
-        }),
-        ctx.tMaker.mutation(api.comms.chat.updateConversationTitle, {
-          organizationId,
-          conversationId: bookingConversationId,
-          title: "Blocked rename",
-        }),
-        ctx.tMaker.mutation(api.comms.chat.addConversationMember, {
-          organizationId,
-          conversationId: bookingConversationId,
-          userProfileId: ctx.makerId,
-        }),
-        ctx.tMaker.mutation(api.comms.chat.removeConversationMember, {
-          organizationId,
-          conversationId: bookingConversationId,
-          userProfileId: ctx.makerId,
-        }),
+      const checks: Array<{ promise: Promise<unknown>; pattern: RegExp }> = [
+        {
+          promise: ctx.tHarley.mutation(api.comms.chat.sendMessage, {
+            organizationId,
+            conversationId: bookingConversationId,
+            threadId: bookingThreadId,
+            content: "Blocked",
+          }),
+          pattern: conversationPattern,
+        },
+        {
+          promise: ctx.tMaker.mutation(api.comms.chat.updateConversationTitle, {
+            organizationId,
+            conversationId: bookingConversationId,
+            title: "Blocked rename",
+          }),
+          pattern,
+        },
+        {
+          promise: ctx.tMaker.mutation(api.comms.chat.addConversationMember, {
+            organizationId,
+            conversationId: bookingConversationId,
+            userProfileId: ctx.makerId,
+          }),
+          pattern,
+        },
+        {
+          promise: ctx.tMaker.mutation(
+            api.comms.chat.removeConversationMember,
+            {
+              organizationId,
+              conversationId: bookingConversationId,
+              userProfileId: ctx.makerId,
+            },
+          ),
+          pattern,
+        },
       ];
       if (includeCreateThread) {
-        checks.push(
-          ctx.tHarley.mutation(api.comms.chat.createThread, {
+        checks.push({
+          promise: ctx.tHarley.mutation(api.comms.chat.createThread, {
             organizationId,
             conversationId: bookingConversationId,
             title: "Archived thread",
           }),
-        );
+          pattern: conversationPattern,
+        });
       }
-      for (const promise of checks) {
-        await expect(promise).rejects.toThrow(pattern);
+      for (const check of checks) {
+        await expect(check.promise).rejects.toThrow(check.pattern);
       }
     };
 
@@ -832,7 +849,7 @@ describe("Phase 7.2 comms chat gaps", () => {
       ).toBe(archived);
     };
     await expectArchivedState(true);
-    await expectBlocked(/archived/i, true);
+    await expectBlocked(/archived/, true, /Conversation is archived/);
 
     expect(
       await ctx.t.mutation(internal.comms.chat.archiveConversationForBooking, {

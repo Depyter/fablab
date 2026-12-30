@@ -53,6 +53,11 @@ import {
 
 const MAX_BOOKING_LINE_SCAN = 2000;
 const MAX_BOOKING_MATERIAL_SCAN = 2000;
+const BOOKING_LINE_WINDOW_OPTIONS = {
+  timestampMessage:
+    "startsAt and endsAt must be epoch-ms safe integers within Date range",
+  durationOutOfRange: "Booking line duration must not exceed 31 days",
+} as const;
 const TERMINAL_BOOKING_STATUSES = new Set<Doc<"bookings">["status"]>([
   "completed",
   "paid",
@@ -203,6 +208,24 @@ export async function listBookingLinesByBooking(
     "Booking lines for booking",
   );
   return rows.filter((line) => line.organizationId === args.organizationId);
+}
+/** List raw booking material rows for a booking line scoped to an organization. */
+export async function listBookingMaterialsByLine(
+  ctx: DbCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    bookingLineId: Id<"bookingLines">;
+  },
+): Promise<Array<Doc<"bookingMaterials">>> {
+  const rows = assertBoundedRows(
+    await ctx.db
+      .query("bookingMaterials")
+      .withIndex("by_line", (q) => q.eq("bookingLineId", args.bookingLineId))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    "Booking materials for line",
+  );
+  return rows.filter((row) => row.organizationId === args.organizationId);
 }
 function resolveLineWindowBounds(
   rawStart: number | undefined,
@@ -432,7 +455,7 @@ export async function moveBookingLinesForOccurrenceReschedule(
   ctx: WriteCtx,
   args: MoveBookingLinesForOccurrenceRescheduleArgs,
 ): Promise<{ movedLineIds: Array<Id<"bookingLines">>; movedCount: number }> {
-  assertLineWindow(args.startsAt, args.endsAt);
+  assertLineWindow(args.startsAt, args.endsAt, BOOKING_LINE_WINDOW_OPTIONS);
   let candidates: Array<ReschedulableLine>;
   if (args.movingLines && args.movingLines.length > 0) {
     for (const line of args.movingLines) {
@@ -504,6 +527,9 @@ export async function listBookingMaterialsByOrgMaterial(
   return sliceLookaheadPage(raw, limit);
 }
 export const listBookingMaterialDocsByOrgMaterial =
+  listBookingMaterialsByOrgMaterial;
+/** Alias for {@link listBookingMaterialsByOrgMaterial}. */
+export const listBookingMaterialDocsByMaterial =
   listBookingMaterialsByOrgMaterial;
 function assertBookingLinesEditable(booking: Doc<"bookings">): void {
   if (booking.stockConsumed) {
@@ -791,7 +817,7 @@ export async function addBookingLine(
 ): Promise<BookingLineResult> {
   const booking = await loadBooking(ctx, args.bookingId, args.organizationId);
   assertBookingLinesEditable(booking);
-  assertLineWindow(args.startsAt, args.endsAt);
+  assertLineWindow(args.startsAt, args.endsAt, BOOKING_LINE_WINDOW_OPTIONS);
   assertNotPast(args.startsAt, args.allowPastBooking);
   const existingLines = assertBoundedRows(
     await ctx.db
@@ -900,7 +926,7 @@ export async function updateBookingLine(
     args.resourceId !== undefined &&
     (args.resourceId ?? undefined) !== line.resourceId;
   if (!windowChanged && !resourceChanged) return { ...line, lineId: line._id };
-  assertLineWindow(nextStartsAt, nextEndsAt);
+  assertLineWindow(nextStartsAt, nextEndsAt, BOOKING_LINE_WINDOW_OPTIONS);
   if (windowChanged) assertNotPast(nextStartsAt, args.allowPastBooking);
   const occupancyRows = await listOccupancyRowsForSourceLine(
     ctx,

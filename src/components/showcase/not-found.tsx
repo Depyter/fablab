@@ -1,12 +1,8 @@
 import { Button } from "@/components/ui/button";
 
-/** Shared styled 404 screen for the root route and router fallback. */
-export function NotFoundComponent() {
+function NotFoundContent() {
   return (
-    <main
-      id="main-content"
-      className="relative flex min-h-svh flex-col items-center justify-center overflow-hidden bg-background px-6 py-12 text-center"
-    >
+    <>
       <p
         aria-hidden="true"
         className="text-xs font-semibold tracking-[0.2em] text-muted-foreground uppercase"
@@ -22,6 +18,30 @@ export function NotFoundComponent() {
       <Button asChild className="mt-8">
         <a href="/">Back to home</a>
       </Button>
+    </>
+  );
+}
+
+/** Full-page styled 404 screen for the root route. */
+export function NotFoundComponent() {
+  return (
+    <main
+      id="main-content"
+      className="relative flex min-h-svh flex-col items-center justify-center overflow-hidden bg-background px-6 py-12 text-center"
+    >
+      <NotFoundContent />
     </main>
+  );
+}
+
+/**
+ * Landmark-free 404 for router fallbacks rendered inside shells that already
+ * provide the page's `<main id="main-content">`.
+ */
+export function NestedNotFoundComponent() {
+  return (
+    <div className="flex min-w-0 flex-1 flex-col items-center justify-center bg-background px-4 py-12 text-center sm:px-6">
+      <NotFoundContent />
+    </div>
   );
 }

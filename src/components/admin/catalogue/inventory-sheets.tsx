@@ -74,6 +74,7 @@ export function DeleteInventoryButton({
       cancelLabel="Keep it"
       successMessage={`${labelTitle} deleted`}
       successDescription={target.name}
+      invalidate
       onConfirm={async () => {
         if (target.kind === "resource") {
           await deleteResource({ resourceId: target.id });
@@ -131,6 +132,7 @@ export function ResourceSheet({
                 {
                   successMessage: "Resource updated",
                   successDescription: values.name,
+                  invalidate: true,
                   onSuccess: finishEditing,
                 },
               );
@@ -237,6 +239,7 @@ export function MaterialSheet({
                 {
                   successMessage: "Material updated",
                   successDescription: values.name,
+                  invalidate: true,
                   onSuccess: finishEditing,
                 },
               );

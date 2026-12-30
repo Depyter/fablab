@@ -71,6 +71,7 @@ export function OccurrenceSheet({
                   }),
                 {
                   successMessage: "Occurrence updated",
+                  invalidate: true,
                   onSuccess: finishEditing,
                 },
               );
@@ -91,6 +92,7 @@ export function OccurrenceSheet({
                 }
                 {...CANCEL_OCCURRENCE_PROPS}
                 description={cancelOccurrenceDescription(occurrence, timeZone)}
+                invalidate
                 onConfirm={() =>
                   cancelOccurrence({ occurrenceId: occurrence._id })
                 }

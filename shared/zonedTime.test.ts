@@ -105,7 +105,9 @@ describe("zonedDayBounds", () => {
   });
   it("rejects non-finite timestamps", () => {
     for (const bad of [Number.NaN, Number.POSITIVE_INFINITY]) {
-      expect(() => zonedDayBounds("UTC", bad)).toThrow(/finite/);
+      expect(() => zonedDayBounds("UTC", bad)).toThrow(
+        /safe-integer epoch-ms timestamp within Date range/,
+      );
     }
   });
 });

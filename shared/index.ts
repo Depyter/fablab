@@ -17,6 +17,7 @@ export * from "./paymentProvider";
 export * from "./platformConfig";
 export * from "./policy";
 export * from "./pricingEngine";
+export * from "./primitives";
 export * from "./schedule";
 export * from "./webhook";
 export * from "./workflowEngine";

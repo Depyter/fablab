@@ -5,7 +5,7 @@ import { setupRouterSsrQueryIntegration } from "@tanstack/react-router-ssr-query
 import { getGlobalStartContext } from "@tanstack/react-start";
 import { AdminRouteSkeleton } from "./components/admin/shared/route-skeleton";
 import { DefaultErrorComponent } from "./components/default-error-component";
-import { NotFoundComponent } from "./components/showcase/not-found";
+import { NestedNotFoundComponent } from "./components/showcase/not-found";
 import { routeTree } from "./routeTree.gen";
 
 function readSsrNonce(): string | undefined {
@@ -65,7 +65,7 @@ export function getRouter() {
     context: { queryClient, convexQueryClient },
     scrollRestoration: true,
     defaultErrorComponent: DefaultErrorComponent,
-    defaultNotFoundComponent: NotFoundComponent,
+    defaultNotFoundComponent: NestedNotFoundComponent,
   });
 
   setupRouterSsrQueryIntegration({

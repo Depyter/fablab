@@ -138,7 +138,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
       }>,
     ) => collectAllPages((cursor) => t.run((ctx) => fn(ctx, cursor)));
 
-    const fx = await t.run(async (ctx) => {
+    const fixture = await t.run(async (ctx) => {
       const { organizationId, eventTypeId, eventSeriesId, occurrenceIds } =
         await seedEventGraph(ctx, {
           name: "Pagination Org Primary",
@@ -178,6 +178,9 @@ describe("bounded cursor-paginated client-facing lists", () => {
         );
       }
 
+      // 15 memberships in the primary org across distinct profiles + 15 orgs
+      // for makerId so both listOrgMembershipsPage and listMyOrganizationsPage
+      // span multiple pages.
       const orgMembershipIds: Array<Id<"memberships">> = [];
       const myOrgIds: Array<Id<"organizations">> = [];
       for (let i = 0; i < total; i += 1) {
@@ -218,8 +221,9 @@ describe("bounded cursor-paginated client-facing lists", () => {
       feedbackIds,
       orgMembershipIds,
       myOrgIds,
-    } = fx;
+    } = fixture;
 
+    // 1. listOccurrencesBySeriesPage
     const occPages = await allPages((ctx, cursor) =>
       listOccurrencesBySeriesPage(ctx, {
         organizationId,
@@ -243,6 +247,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
     expect(occExact.hasMore).toBe(false);
     expect(occExact.truncated).toBe(false);
 
+    // 2. listRegistrationsForOccurrencePage (staff across mixed statuses)
     const regPages = await allPages((ctx, cursor) =>
       listRegistrationsForOccurrencePage(ctx, {
         organizationId,
@@ -259,6 +264,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
     );
     expect(regPages.items).toHaveLength(total);
 
+    // Non-staff sees only their own rows via by_occurrence_participant.
     const harleyRegPages = await allPages((ctx, cursor) =>
       listRegistrationsForOccurrencePage(ctx, {
         organizationId,
@@ -277,6 +283,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
       true,
     );
 
+    // 3. getMyRegistrationsPage
     const myRegPages = await allPages((ctx, cursor) =>
       getMyRegistrationsPage(ctx, {
         organizationId,
@@ -288,6 +295,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
     expect(myRegPages.items).toHaveLength(8);
     expect(new Set(myRegPages.items.map((r) => r._id)).size).toBe(8);
 
+    // 4. listFeedbackForOccurrencePage
     const fbPages = await allPages((ctx, cursor) =>
       listFeedbackForOccurrencePage(ctx, {
         organizationId,
@@ -297,7 +305,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
       }),
     );
     expect(fbPages.pageCount).toBe(4);
-    expect(new Set(fbPages.items.map((f) => f._id))).toEqual(
+    expect(new Set(fbPages.items.map((feedback) => feedback._id))).toEqual(
       new Set(feedbackIds),
     );
     const fbPage = (cursor?: string, includeSummary?: boolean) =>
@@ -323,6 +331,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
       truncated: false,
     });
 
+    // 5. listOrgMembershipsPage
     const orgMemberPages = await allPages((ctx, cursor) =>
       listOrgMembershipsPage(ctx, {
         organizationId,
@@ -335,6 +344,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
       new Set(orgMembershipIds),
     );
 
+    // 6. listMyOrganizationsPage
     const myOrgPages = await allPages((ctx, cursor) =>
       listMyOrganizationsPage(ctx, {
         userProfileId: makerId,
@@ -386,6 +396,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
             comment: `feedback-${i}`,
           });
         }
+        // Already inserted 1 owner membership above; add total - 1 more so total rows exist.
         for (let i = 1; i < total; i += 1) {
           await insertMem(ctx, graph.organizationId, makerId);
         }
@@ -423,6 +434,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
       }
     };
 
+    // 1. listOccurrencesBySeries (endpoint + paginated traversal)
     await assertBoundedAndPaged({
       endpoint: () =>
         tMaker.query(api.events.occurrences.listOccurrencesBySeries, {
@@ -444,6 +456,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
         }),
     });
 
+    // 2. listRegistrationsForOccurrence
     await assertBoundedAndPaged({
       endpoint: () =>
         tMaker.query(api.events.registrations.listRegistrationsForOccurrence, {
@@ -467,6 +480,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
         }),
     });
 
+    // 3. getMyRegistrations
     await assertBoundedAndPaged({
       endpoint: () =>
         tMaker.query(api.events.registrations.getMyRegistrations, {
@@ -485,6 +499,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
         }),
     });
 
+    // 4. listFeedbackForOccurrence (public endpoint cursor + bounded summary)
     const fbFirst = await tMaker.query(api.events.feedback.listFeedback, {
       organizationId,
       occurrenceId,
@@ -519,7 +534,9 @@ describe("bounded cursor-paginated client-facing lists", () => {
     );
     expect(fbAll.pageCount).toBe(2);
     expect(fbAll.items).toHaveLength(total);
-    expect(new Set(fbAll.items.map((f) => f._id)).size).toBe(total);
+    expect(new Set(fbAll.items.map((feedback) => feedback._id)).size).toBe(
+      total,
+    );
     await expect(
       t.run((ctx) =>
         listFeedbackForOccurrence(ctx, { organizationId, occurrenceId }),
@@ -530,11 +547,13 @@ describe("bounded cursor-paginated client-facing lists", () => {
       hasMore: true,
     });
 
+    // 5. listOrgMemberships
     await assertBoundedAndPaged({
       unpaged: (ctx) => listOrgMemberships(ctx, organizationId),
       paged: (ctx, cursor) =>
         listOrgMembershipsPage(ctx, { organizationId, cursor }),
     });
+    // 6. listMyOrganizations
     await assertBoundedAndPaged({
       endpoint: () =>
         tMaker.query(api.identity.organizations.listMyOrganizations, {}),
@@ -644,10 +663,12 @@ describe("bounded cursor-paginated client-facing lists", () => {
           `member-id-${i}@example.test`,
         );
         if (i % 3 === 0) {
+          // Suspended rows must be skipped without stalling pagination.
           await insertMem(ctx, id, pid, "member", "suspended");
         } else {
           activeIds.push(pid);
           await insertMem(ctx, id, pid);
+          // Duplicate active membership for same profile must be deduplicated across pages.
           if (i % 2 === 0) await insertMem(ctx, id, pid, "staff");
         }
       }
@@ -672,6 +693,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
     expect(paged.items).toEqual(expected);
     expect(new Set(paged.items).size).toBe(expected.length);
 
+    // Past cap (>1000 memberships): listOrgMemberProfileIds fails closed instead of silently dropping.
     const bigOrgId = await t.run(async (ctx) => {
       const id = await insertActiveOrg(
         ctx,
@@ -705,7 +727,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
 
   test("getMyRegistrationsPage and listMyOrganizationsPage advance cursor past skipped rows and avoid false hasMore", async () => {
     const { t, makerId } = await setupUsers();
-    const fx = await t.run(async (ctx) => {
+    const fixture = await t.run(async (ctx) => {
       const target = await seedEventGraph(ctx, {
         name: "Target Reg Org",
         slug: "target-reg-org",
@@ -726,12 +748,15 @@ describe("bounded cursor-paginated client-facing lists", () => {
           status: "registered",
         });
 
+      // Descending order will visit newest -> oldest:
+      // 3 trailing foreign rows (oldest), then 1 target match, then 10 foreign rows, then 2 target matches (newest).
       for (let i = 0; i < 3; i += 1) await addReg(other, otherOcc);
       const matchOldest = await addReg(target, targetOcc);
       for (let i = 0; i < 10; i += 1) await addReg(other, otherOcc);
       const matchMid = await addReg(target, targetOcc);
       const matchNewest = await addReg(target, targetOcc);
 
+      // listMyOrganizationsPage: interleave deleted-org dangling memberships and trailing dangling memberships.
       const myUser = await insertUser(
         ctx,
         "dangling-org-user",
@@ -740,6 +765,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
       );
       const liveOrg1 = await insertActiveOrg(ctx, "Live Org 1", "live-org-1");
       await insertMem(ctx, liveOrg1, myUser);
+      // Dangling middle memberships (org deleted)
       const deletedOrg = await insertActiveOrg(
         ctx,
         "Deleted Org",
@@ -749,6 +775,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
       for (let i = 0; i < 8; i += 1) await insertMem(ctx, deletedOrg, myUser);
       const liveOrg2 = await insertActiveOrg(ctx, "Live Org 2", "live-org-2");
       await insertMem(ctx, liveOrg2, myUser);
+      // Trailing dangling memberships after the last live org
       for (let i = 0; i < 5; i += 1) await insertMem(ctx, deletedOrg, myUser);
 
       return {
@@ -759,47 +786,51 @@ describe("bounded cursor-paginated client-facing lists", () => {
       };
     });
 
+    // getMyRegistrationsPage: page 1 (limit 2) skips the 10 middle foreign rows,
+    // page 2 immediately gets matchOldest and skips the 3 trailing foreign rows => hasMore: false.
     const regP1 = await t.run((ctx) =>
       getMyRegistrationsPage(ctx, {
-        organizationId: fx.targetOrg,
+        organizationId: fixture.targetOrg,
         participantProfileId: makerId,
         limit: 2,
       }),
     );
     expect(regP1.items.map((r) => r._id)).toEqual(
-      fx.expectedRegIds.slice(0, 2),
+      fixture.expectedRegIds.slice(0, 2),
     );
     expect(regP1.hasMore).toBe(true);
     expect(regP1.nextCursor).toBeDefined();
 
     const regP2 = await t.run((ctx) =>
       getMyRegistrationsPage(ctx, {
-        organizationId: fx.targetOrg,
+        organizationId: fixture.targetOrg,
         participantProfileId: makerId,
         limit: 2,
         cursor: regP1.nextCursor,
       }),
     );
-    expect(regP2.items.map((r) => r._id)).toEqual([fx.expectedRegIds[2]]);
+    expect(regP2.items.map((r) => r._id)).toEqual([fixture.expectedRegIds[2]]);
     expect(regP2.hasMore).toBe(false);
     expect(regP2.truncated).toBe(false);
     expect(regP2.nextCursor).toBeUndefined();
 
+    // listMyOrganizationsPage: page 1 (limit 1) skips the 8 dangling middle rows,
+    // page 2 gets liveOrg2 and sees only 5 trailing dangling rows => hasMore: false.
     const orgP1 = await t.run((ctx) =>
-      listMyOrganizationsPage(ctx, { userProfileId: fx.myUser, limit: 1 }),
+      listMyOrganizationsPage(ctx, { userProfileId: fixture.myUser, limit: 1 }),
     );
-    expect(orgP1.items.map((o) => o._id)).toEqual([fx.expectedOrgIds[0]]);
+    expect(orgP1.items.map((o) => o._id)).toEqual([fixture.expectedOrgIds[0]]);
     expect(orgP1.hasMore).toBe(true);
     expect(orgP1.nextCursor).toBeDefined();
 
     const orgP2 = await t.run((ctx) =>
       listMyOrganizationsPage(ctx, {
-        userProfileId: fx.myUser,
+        userProfileId: fixture.myUser,
         limit: 1,
         cursor: orgP1.nextCursor,
       }),
     );
-    expect(orgP2.items.map((o) => o._id)).toEqual([fx.expectedOrgIds[1]]);
+    expect(orgP2.items.map((o) => o._id)).toEqual([fixture.expectedOrgIds[1]]);
     expect(orgP2.hasMore).toBe(false);
     expect(orgP2.truncated).toBe(false);
     expect(orgP2.nextCursor).toBeUndefined();
@@ -807,7 +838,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
 
   test("malformed/tampered cursors, wrong scope, and invalid limits reject across all *Page helpers", async () => {
     const { t, makerId, harleyId } = await setupUsers();
-    const fx = await t.run(async (ctx) => {
+    const fixture = await t.run(async (ctx) => {
       const g = await seedEventGraph(ctx, {
         name: "Cursor Validation Org",
         slug: "cursor-validation-org",
@@ -839,14 +870,15 @@ describe("bounded cursor-paginated client-facing lists", () => {
     ) =>
       t.run((ctx) =>
         listRegistrationsForOccurrencePage(ctx, {
-          organizationId: fx.organizationId,
-          occurrenceId: fx.occurrenceId,
+          organizationId: fixture.organizationId,
+          occurrenceId: fixture.occurrenceId,
           viewerProfileId,
           viewerIsStaff,
           limit: 1,
           cursor,
         }),
       );
+    // Capture a valid staff cursor and valid participant cursor to verify scope rejection.
     const staffRegPage = await regPage(makerId, true);
     const participantRegPage = await regPage(harleyId, false);
     expect(staffRegPage.nextCursor).toBeDefined();
@@ -869,9 +901,9 @@ describe("bounded cursor-paginated client-facing lists", () => {
         cursorError: /Invalid occurrence page cursor/,
         call: (ctx, opts) =>
           listOccurrencesBySeriesPage(ctx, {
-            organizationId: fx.organizationId,
+            organizationId: fixture.organizationId,
             viewerIsStaff: true,
-            seriesId: fx.seriesId,
+            seriesId: fixture.seriesId,
             ...opts,
           }),
       },
@@ -879,8 +911,8 @@ describe("bounded cursor-paginated client-facing lists", () => {
         cursorError: /Invalid registration page cursor/,
         call: (ctx, opts) =>
           listRegistrationsForOccurrencePage(ctx, {
-            organizationId: fx.organizationId,
-            occurrenceId: fx.occurrenceId,
+            organizationId: fixture.organizationId,
+            occurrenceId: fixture.occurrenceId,
             viewerProfileId: makerId,
             viewerIsStaff: true,
             ...opts,
@@ -890,7 +922,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
         cursorError: /Invalid participant registration page cursor/,
         call: (ctx, opts) =>
           getMyRegistrationsPage(ctx, {
-            organizationId: fx.organizationId,
+            organizationId: fixture.organizationId,
             participantProfileId: harleyId,
             ...opts,
           }),
@@ -899,8 +931,8 @@ describe("bounded cursor-paginated client-facing lists", () => {
         cursorError: /Invalid feedback page cursor/,
         call: (ctx, opts) =>
           listFeedbackForOccurrencePage(ctx, {
-            organizationId: fx.organizationId,
-            occurrenceId: fx.occurrenceId,
+            organizationId: fixture.organizationId,
+            occurrenceId: fixture.occurrenceId,
             ...opts,
           }),
       },
@@ -908,7 +940,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
         cursorError: /Invalid organization membership page cursor/,
         call: (ctx, opts) =>
           listOrgMembershipsPage(ctx, {
-            organizationId: fx.organizationId,
+            organizationId: fixture.organizationId,
             ...opts,
           }),
       },
@@ -916,7 +948,7 @@ describe("bounded cursor-paginated client-facing lists", () => {
         cursorError: /Invalid organization member profile ids cursor/,
         call: (ctx, opts) =>
           listOrgMemberProfileIdsPage(ctx, {
-            organizationId: fx.organizationId,
+            organizationId: fixture.organizationId,
             ...opts,
           }),
       },
@@ -948,22 +980,24 @@ describe("bounded cursor-paginated client-facing lists", () => {
       }),
     ];
     for (const cursor of badCursors) {
-      for (const h of pageHelpers) {
-        await expect(t.run((ctx) => h.call(ctx, { cursor }))).rejects.toThrow(
-          h.cursorError,
-        );
+      for (const helper of pageHelpers) {
+        await expect(
+          t.run((ctx) => helper.call(ctx, { cursor })),
+        ).rejects.toThrow(helper.cursorError);
       }
     }
     for (const limit of [0, -1, 1.5, EVENTS_MAX_LIST_SCAN + 1]) {
-      for (const h of pageHelpers) {
-        await expect(t.run((ctx) => h.call(ctx, { limit }))).rejects.toThrow(
-          /limit must be an integer/,
-        );
+      for (const helper of pageHelpers) {
+        await expect(
+          t.run((ctx) => helper.call(ctx, { limit })),
+        ).rejects.toThrow(/limit must be an integer/);
       }
     }
   });
 });
 
+// Deterministic fake-context unit tests for equal-timestamp / equal-key tie-breaking
+// across page boundaries (follows the test/bookingPaginationSeek.test.ts pattern).
 type TieCompOp = "eq" | "gt" | "gte" | "lt" | "lte";
 type TieVal = string | number;
 type TieFilterVal = { kind: "field"; name: string } | TieVal | boolean;
@@ -976,7 +1010,9 @@ const tieCmp = (left: unknown, right: unknown): number => {
   if (typeof left === "number" && typeof right === "number") {
     return left < right ? -1 : 1;
   }
-  return String(left) < String(right) ? -1 : 1;
+  const s = String(left);
+  const t = String(right);
+  return s < t ? -1 : s > t ? 1 : 0;
 };
 
 const tieMatch = (op: TieCompOp, cmp: number): boolean =>
@@ -1076,8 +1112,11 @@ function createFakeMultiTableCtx(args: {
               const dir = order === "asc" ? 1 : -1;
               const docs = (args.tables[table] ?? [])
                 .filter((doc) =>
-                  builder.filters.every((f) =>
-                    tieMatch(f.op, tieCmp(doc[f.field], f.value)),
+                  builder.filters.every((filter) =>
+                    tieMatch(
+                      filter.op,
+                      tieCmp(doc[filter.field], filter.value),
+                    ),
                   ),
                 )
                 .sort((a, b) => {
@@ -1144,6 +1183,8 @@ describe("equal-timestamp / equal-key tie-breaking across page boundaries", () =
             status: "active",
           },
         ],
+        // Equal startsAt=5000 AND equal _creationTime=100 across 4 distinct _ids,
+        // plus another tie at startsAt=5000 with _creationTime=200.
         occurrences: [
           "occ_004",
           "occ_002",
@@ -1164,6 +1205,7 @@ describe("equal-timestamp / equal-key tie-breaking across page boundaries", () =
           resourceIds: [],
           materialIds: [],
         })),
+        // Equal _creationTime=500 across 5 feedback rows with distinct _ids.
         eventFeedback: ["fb_003", "fb_001", "fb_005", "fb_002", "fb_004"].map(
           (id) => ({
             _id: id as Id<"eventFeedback">,
@@ -1176,6 +1218,7 @@ describe("equal-timestamp / equal-key tie-breaking across page boundaries", () =
             comment: `comment-${id}`,
           }),
         ),
+        // Equal userProfileId AND equal _creationTime=300 across 3 rows + 2 rows for profileB.
         memberships: [
           ["mem_003", profileA],
           ["mem_001", profileA],
@@ -1246,7 +1289,8 @@ describe("equal-timestamp / equal-key tie-breaking across page boundaries", () =
           cursor,
         }),
       );
-      expect(fbPaged.items.map((f) => f._id)).toEqual([
+      // Descending by (_creationTime, _id)
+      expect(fbPaged.items.map((feedback) => feedback._id)).toEqual([
         "fb_005",
         "fb_004",
         "fb_003",

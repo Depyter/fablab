@@ -239,7 +239,7 @@ describe("stateful moderation lease model (fast-check)", () => {
 
           let runBase = 1_800_000_000_000;
           let runIdSeq = 0;
-          const cov = {
+          const coverage = {
             duplicateClaimRejected: 0,
             expiredLeaseReclaimed: 0,
             staleLeaseRejected: 0,
@@ -384,7 +384,7 @@ describe("stateful moderation lease model (fast-check)", () => {
                 task.lastError = error;
                 task.leaseUntil = undefined;
                 if (attempts >= 3) {
-                  cov.failureExhausted++;
+                  coverage.failureExhausted++;
                   task.status = "failed";
                   task.texts = [];
                   if (targetModel.moderationTaskId === task.id) {
@@ -392,7 +392,7 @@ describe("stateful moderation lease model (fast-check)", () => {
                     targetModel.moderationCategory = undefined;
                   }
                 } else {
-                  cov.failureRetry++;
+                  coverage.failureRetry++;
                   if (!verifyPersisted) {
                     expect(nextAttemptAt, w).toBeGreaterThanOrEqual(
                       task.nextAttemptAt,
@@ -512,7 +512,7 @@ describe("stateful moderation lease model (fast-check)", () => {
                   );
                   for (const task of tasks) {
                     if (task.status === "pending" || task.status === "failed") {
-                      cov.superseded++;
+                      coverage.superseded++;
                       task.status = "superseded";
                       task.texts = [];
                       task.leaseUntil = undefined;
@@ -548,8 +548,8 @@ describe("stateful moderation lease model (fast-check)", () => {
                     task.status === "pending" &&
                     task.leaseUntil !== undefined
                   ) {
-                    if (active) cov.duplicateClaimRejected++;
-                    else cov.expiredLeaseReclaimed++;
+                    if (active) coverage.duplicateClaimRejected++;
+                    else coverage.expiredLeaseReclaimed++;
                   }
                   const result = await claim(task.id, clock, op.leaseMs);
                   expect(result.claimed, w).toBe(expectedClaimed);
@@ -567,7 +567,7 @@ describe("stateful moderation lease model (fast-check)", () => {
                   const task = pick(op.taskRef);
                   const token = leaseToken(task, op.token);
                   if (task.status !== "pending") {
-                    cov.staleAppliedIgnored++;
+                    coverage.staleAppliedIgnored++;
                     expect(
                       await apply(task.id, token, op.flagged, op.category),
                       w,
@@ -576,14 +576,14 @@ describe("stateful moderation lease model (fast-check)", () => {
                     task.leaseUntil === undefined ||
                     token !== task.leaseUntil
                   ) {
-                    cov.staleLeaseRejected++;
+                    coverage.staleLeaseRejected++;
                     await rej(
                       apply(task.id, token, op.flagged, op.category),
                       /stale/i,
                       w,
                     );
                   } else if (task.leaseUntil <= clock) {
-                    cov.expiredLeaseRejected++;
+                    coverage.expiredLeaseRejected++;
                     await rej(
                       apply(task.id, token, op.flagged, op.category),
                       /expired/i,
@@ -591,8 +591,8 @@ describe("stateful moderation lease model (fast-check)", () => {
                     );
                   } else {
                     const status = op.flagged ? "flagged" : "clean";
-                    if (op.flagged) cov.flaggedApplied++;
-                    else cov.cleanApplied++;
+                    if (op.flagged) coverage.flaggedApplied++;
+                    else coverage.cleanApplied++;
                     const applied = targetModel.moderationTaskId === task.id;
                     expect(
                       await apply(task.id, token, op.flagged, op.category),
@@ -623,10 +623,10 @@ describe("stateful moderation lease model (fast-check)", () => {
                     task.leaseUntil === undefined ||
                     token !== task.leaseUntil
                   ) {
-                    cov.staleLeaseRejected++;
+                    coverage.staleLeaseRejected++;
                     await rej(recFail(task.id, token, op.error), /stale/i, w);
                   } else if (task.leaseUntil <= clock) {
-                    cov.expiredLeaseRejected++;
+                    coverage.expiredLeaseRejected++;
                     await rej(recFail(task.id, token, op.error), /expired/i, w);
                   } else {
                     await failModel(task, token, op.error, w, false);
@@ -687,7 +687,7 @@ describe("stateful moderation lease model (fast-check)", () => {
                   } else if (activeLease) {
                     await rej(retry(), /currently leased/i, w);
                   } else {
-                    cov.retried++;
+                    coverage.retried++;
                     const preferred = tasks.find(
                       (t) =>
                         t.id === targetModel.moderationTaskId &&
@@ -713,7 +713,7 @@ describe("stateful moderation lease model (fast-check)", () => {
                           (task.status === "pending" ||
                             task.status === "failed")
                         ) {
-                          cov.superseded++;
+                          coverage.superseded++;
                           task.status = "superseded";
                           task.texts = [];
                           task.leaseUntil = undefined;
@@ -767,7 +767,7 @@ describe("stateful moderation lease model (fast-check)", () => {
                       t.creationTime < cutoff,
                   );
                   const purgedIds = new Set(purged.map((t) => t.id));
-                  cov.purgedTasks += purged.length;
+                  coverage.purgedTasks += purged.length;
                   expect(result.deleted, w).toBeGreaterThanOrEqual(
                     purgedIds.size,
                   );
@@ -800,9 +800,21 @@ describe("stateful moderation lease model (fast-check)", () => {
             { seed: 20261225, numRuns: 60 },
           );
 
-          for (const key of Object.keys(cov) as Array<keyof typeof cov>) {
-            expect(cov[key], key).toBeGreaterThan(0);
-          }
+          // Fixed seed + fixed numRuns make these coverage assertions
+          // deterministic: they fail if the generated traces stop exercising
+          // the critical lease/retry/supersede/purge branches.
+          expect(coverage.duplicateClaimRejected).toBeGreaterThan(0);
+          expect(coverage.expiredLeaseReclaimed).toBeGreaterThan(0);
+          expect(coverage.staleLeaseRejected).toBeGreaterThan(0);
+          expect(coverage.expiredLeaseRejected).toBeGreaterThan(0);
+          expect(coverage.cleanApplied).toBeGreaterThan(0);
+          expect(coverage.flaggedApplied).toBeGreaterThan(0);
+          expect(coverage.failureRetry).toBeGreaterThan(0);
+          expect(coverage.failureExhausted).toBeGreaterThan(0);
+          expect(coverage.superseded).toBeGreaterThan(0);
+          expect(coverage.staleAppliedIgnored).toBeGreaterThan(0);
+          expect(coverage.retried).toBeGreaterThan(0);
+          expect(coverage.purgedTasks).toBeGreaterThan(0);
         } finally {
           vi.useRealTimers();
         }

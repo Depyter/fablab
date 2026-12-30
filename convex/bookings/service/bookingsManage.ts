@@ -33,6 +33,9 @@ import type { ModerationStatus } from "../../lib/moderationState";
 import {
   createScopedTimeIdCursorCodec,
   decodeJsonCursorObject,
+  decodeLegacyCursorTimeFields,
+  normalizeCursorId,
+  normalizeCursorIdWithFakeFallback,
   timeIdTieBreakFilter,
   toLookaheadRowsPage,
 } from "../../lib/pagination";
@@ -157,22 +160,24 @@ export interface ListBookingDocsByOrgWithStatsResult
   rawScanned: number;
   rawBytes: number;
 }
-function normalizeCursorId<TableName extends "bookings" | "payments">(
+function normalizeCursorIdForTable<TableName extends "bookings" | "payments">(
   ctx: DbCtx,
   table: TableName,
   rawId: string,
   message: string,
 ): Id<TableName> {
-  if (typeof ctx.db.normalizeId === "function") {
-    const normalized = ctx.db.normalizeId(table, rawId);
-    if (normalized === null) fail(message);
-    return normalized;
-  }
-  return rawId as Id<TableName>;
+  return normalizeCursorId(
+    rawId,
+    message,
+    typeof ctx.db.normalizeId === "function"
+      ? (id) => ctx.db.normalizeId(table, id)
+      : undefined,
+  );
 }
 function decodeBookingPageCursor(
   ctx: DbCtx,
   raw: string,
+  expectedStatus?: Doc<"bookings">["status"],
 ): {
   status: Doc<"bookings">["status"];
   creationTime: number;
@@ -180,12 +185,39 @@ function decodeBookingPageCursor(
 } {
   const message = "Invalid booking page cursor";
   const record = decodeJsonCursorObject(raw, message);
+  if (!Object.hasOwn(record, "scope")) {
+    const keys = Object.keys(record);
+    const status = record.status;
+    if (
+      keys.length !== 3 ||
+      keys.some(
+        (key) => key !== "status" && key !== "creationTime" && key !== "id",
+      ) ||
+      !isBookingStatus(status) ||
+      (expectedStatus !== undefined && status !== expectedStatus)
+    ) {
+      fail(message);
+    }
+    const rawId = record.id;
+    if (typeof rawId !== "string" || rawId.length === 0) fail(message);
+    return {
+      status,
+      creationTime: decodeLegacyCursorTimeFields(record, message),
+      id: normalizeCursorIdForTable(ctx, "bookings", rawId, message),
+    };
+  }
   const status = record.scope;
-  if (!isBookingStatus(status)) fail(message);
+  if (
+    !isBookingStatus(status) ||
+    (expectedStatus !== undefined && status !== expectedStatus)
+  ) {
+    fail(message);
+  }
   return {
     status,
     ...BOOKING_PAGE_CURSOR.decodeScoped(raw, status, {
-      normalizeId: (id) => normalizeCursorId(ctx, "bookings", id, message),
+      normalizeId: (id) =>
+        normalizeCursorIdForTable(ctx, "bookings", id, message),
     }),
   };
 }
@@ -213,7 +245,7 @@ export async function listBookingDocsByOrgWithStats(
   const status = args.status;
   const cursor =
     args.cursor !== undefined
-      ? decodeBookingPageCursor(ctx, args.cursor)
+      ? decodeBookingPageCursor(ctx, args.cursor, args.status)
       : null;
   let raw: Array<Doc<"bookings">>;
   let rawScanned = 0;
@@ -338,15 +370,75 @@ export interface ListPaymentDocsPageByBookingWithStatsResult
   rawScanned: number;
   rawBytes: number;
 }
-function decodePaymentPageCursor(
+async function normalizePaymentCursorId(
   ctx: DbCtx,
+  bookingId: Id<"bookings">,
+  rawId: string,
+  message: string,
+): Promise<Id<"payments">> {
+  const normalizeId =
+    typeof ctx.db.normalizeId === "function"
+      ? (id: string) => ctx.db.normalizeId("payments", id)
+      : undefined;
+  // Fake dbs in unit tests may omit `normalizeId`; require the cursor row to
+  // exist via `get`/query so forged IDs still fail closed.
+  const lookup =
+    normalizeId === undefined && typeof ctx.db.query === "function"
+      ? async (id: Id<"payments">): Promise<unknown> => {
+          if (typeof ctx.db.get === "function") {
+            return await ctx.db.get("payments", id);
+          }
+          try {
+            const rows = await ctx.db
+              .query("payments")
+              .withIndex("by_booking", (q) => q.eq("bookingId", bookingId))
+              // eslint-disable-next-line @convex-dev/no-filter-in-query
+              .filter((q) => q.eq(q.field("_id"), id))
+              .take(1);
+            return rows[0] ?? null;
+          } catch {
+            return null;
+          }
+        }
+      : undefined;
+  return await normalizeCursorIdWithFakeFallback(rawId, message, {
+    ...(normalizeId !== undefined ? { normalizeId } : {}),
+    ...(lookup !== undefined ? { lookup } : {}),
+  });
+}
+async function decodePaymentPageCursor(
+  ctx: DbCtx,
+  bookingId: Id<"bookings">,
   raw: string,
   order: "asc" | "desc",
 ) {
-  return PAYMENT_PAGE_CURSOR.decodeScoped(raw, order, {
-    normalizeId: (id) =>
-      normalizeCursorId(ctx, "payments", id, "Invalid payment page cursor"),
-  });
+  const message = "Invalid payment page cursor";
+  const record = decodeJsonCursorObject(raw, message);
+  if (!Object.hasOwn(record, "scope")) {
+    const keys = Object.keys(record);
+    const recordOrder = record.order;
+    if (
+      keys.length !== 3 ||
+      keys.some(
+        (key) => key !== "order" && key !== "creationTime" && key !== "id",
+      ) ||
+      (recordOrder !== "asc" && recordOrder !== "desc") ||
+      recordOrder !== order
+    ) {
+      fail(message);
+    }
+    const rawId = record.id;
+    if (typeof rawId !== "string" || rawId.length === 0) fail(message);
+    return {
+      creationTime: decodeLegacyCursorTimeFields(record, message),
+      id: await normalizePaymentCursorId(ctx, bookingId, rawId, message),
+    };
+  }
+  const cursor = PAYMENT_PAGE_CURSOR.decodeScoped(raw, order);
+  return {
+    creationTime: cursor.creationTime,
+    id: await normalizePaymentCursorId(ctx, bookingId, cursor.id, message),
+  };
 }
 function encodePaymentPageCursor(
   payment: Doc<"payments">,
@@ -374,7 +466,7 @@ export async function listPaymentDocsPageByBookingWithStats(
   const asc = order === "asc";
   const cursor =
     args.cursor !== undefined
-      ? decodePaymentPageCursor(ctx, args.cursor, order)
+      ? await decodePaymentPageCursor(ctx, args.bookingId, args.cursor, order)
       : null;
   const raw = await ctx.db
     .query("payments")

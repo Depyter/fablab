@@ -782,7 +782,7 @@ async function attemptWebhookDelivery(
             }),
         });
         statusCode = response.status;
-        success = statusCode >= 200 && statusCode < 300;
+        success = response.ok && statusCode >= 200 && statusCode < 300;
         if (!success) {
           error =
             statusCode >= 300 && statusCode < 400

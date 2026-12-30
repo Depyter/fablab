@@ -47,9 +47,6 @@ export function isPlatformAdmin(
     | null
     | undefined,
 ): boolean {
-  if (typeof profile?.platformAdmin === "boolean") {
-    return profile.platformAdmin;
-  }
   return isViewerPlatformAdmin(profile);
 }
 /** Mirrors backend `actorIsStaffTier`: non-participant staff or platform admin with org membership. */

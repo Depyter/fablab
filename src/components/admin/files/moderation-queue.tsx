@@ -92,7 +92,7 @@ type FilePeekSheetProps = {
 };
 type QueueSectionProps = QueueSectionSpec & {
   timeZone?: string;
-  busyId: string | null;
+  busyIds: ReadonlySet<string>;
   onRetryFile: FileHandler;
   onOpen: FileHandler;
 };
@@ -222,7 +222,7 @@ function QueueSection({
   query,
   files,
   timeZone,
-  busyId,
+  busyIds,
   onRetryFile,
   onOpen,
 }: QueueSectionProps) {
@@ -256,7 +256,7 @@ function QueueSection({
                   key={file.fileId}
                   file={file}
                   timeZone={timeZone}
-                  busy={busyId === file.fileId}
+                  busy={busyIds.has(file.fileId)}
                   onRetry={onRetryFile}
                   onOpen={onOpen}
                 />
@@ -271,14 +271,29 @@ function QueueSection({
 function useRetry() {
   const retryFileModeration = useMutation(fileAdminApi.retryFileModeration);
   const { run } = useAdminAction();
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const handleRetry = (file: ModeratableFile) => {
-    setBusyId(file.fileId);
-    void run(() => retryFileModeration({ fileId: file.fileId }), {
-      successMessage: `Moderation retry scheduled for ${file.originalName}`,
-    }).then(() => setBusyId(null));
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
+  const markBusy = (fileId: string, busy: boolean) => {
+    setBusyIds((current) => {
+      const next = new Set(current);
+      if (busy) {
+        next.add(fileId);
+      } else {
+        next.delete(fileId);
+      }
+      return next;
+    });
   };
-  return { busyId, handleRetry };
+  const handleRetry = (file: ModeratableFile) => {
+    const pending = run(() => retryFileModeration({ fileId: file.fileId }), {
+      actionKey: file.fileId,
+      successMessage: `Moderation retry scheduled for ${file.originalName}`,
+    });
+    if (!pending) return;
+    markBusy(file.fileId, true);
+    const clearBusy = () => markBusy(file.fileId, false);
+    void pending.then(clearBusy, clearBusy);
+  };
+  return { busyIds, handleRetry };
 }
 function useStatusQuery(
   moderationStatus: ModeratableFile["moderationStatus"] | undefined,
@@ -301,7 +316,7 @@ export function ModerationQueue() {
     convexQuery(api.identity.organizations.getOrganization, {}),
   );
   const orgTimeZone = organizationQuery.data?.timeZone;
-  const { busyId, handleRetry } = useRetry();
+  const { busyIds, handleRetry } = useRetry();
   const isAttention = filter === "attention";
   const singleConfig = isAttention
     ? null
@@ -399,7 +414,7 @@ export function ModerationQueue() {
               query={spec.query}
               files={spec.files}
               timeZone={orgTimeZone}
-              busyId={busyId}
+              busyIds={busyIds}
               onRetryFile={handleRetry}
               onOpen={handleOpenFile}
             />
@@ -408,7 +423,7 @@ export function ModerationQueue() {
         <FilePeekSheet
           file={selectedFile}
           timeZone={orgTimeZone}
-          busy={selectedFile ? busyId === selectedFile.fileId : false}
+          busy={selectedFile ? busyIds.has(selectedFile.fileId) : false}
           onRetry={handleRetry}
           onOpenChange={handlePeekOpenChange}
         />

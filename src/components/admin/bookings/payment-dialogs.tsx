@@ -84,6 +84,7 @@ function PaymentDialog({
     const options = {
       onSuccess: () => handleOpenChange(false),
       onError: (caught: unknown) => setError(cleanErrorMessage(caught)),
+      invalidate: true,
     };
     if (isRecord) {
       const amountCents = parsePesosToCents(form.amount);

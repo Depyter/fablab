@@ -44,7 +44,13 @@ const USER_ROW =
   "group flex items-start gap-3 px-4 transition-colors hover:bg-muted/30 sm:px-5";
 const MSG_TEXT = "text-sm leading-relaxed wrap-break-word whitespace-pre-wrap";
 
-function MessageFiles(files: Array<MessageFile>, onLoad?: () => void) {
+function MessageFiles({
+  files,
+  onLoad,
+}: {
+  files: Array<MessageFile>;
+  onLoad?: () => void;
+}) {
   if (files.length === 0) return null;
   const images = files.filter((f) => isImageMime(f.fileType));
   const videos = files.filter((f) => isVideoMime(f.fileType));
@@ -110,11 +116,15 @@ function MessageFiles(files: Array<MessageFile>, onLoad?: () => void) {
   );
 }
 
-function MessageContent(
-  message: ChatMessageDto,
-  onMediaLoaded: (() => void) | undefined,
-  className: string,
-) {
+function MessageContent({
+  message,
+  onMediaLoaded,
+  className,
+}: {
+  message: ChatMessageDto;
+  onMediaLoaded: (() => void) | undefined;
+  className: string;
+}) {
   const flagged = message.moderationStatus === "flagged";
   return (
     <div className={className}>
@@ -125,7 +135,7 @@ function MessageContent(
       ) : message.content.trim().length > 0 ? (
         <p className={MSG_TEXT}>{message.content}</p>
       ) : null}
-      {MessageFiles(message.files, onMediaLoaded)}
+      <MessageFiles files={message.files} onLoad={onMediaLoaded} />
     </div>
   );
 }
@@ -210,7 +220,11 @@ export function ChatMessages({
                       </time>
                     </div>
                   ) : null}
-                  {MessageContent(m, onMediaLoaded, "mt-0.5 max-w-3xl")}
+                  <MessageContent
+                    message={m}
+                    onMediaLoaded={onMediaLoaded}
+                    className="mt-0.5 max-w-3xl"
+                  />
                 </div>
               </div>
             ) : (
@@ -221,11 +235,11 @@ export function ChatMessages({
                     <p className="text-xs font-medium text-muted-foreground">
                       System · {formatMessageTime(m.createdAt)}
                     </p>
-                    {MessageContent(
-                      m,
-                      onMediaLoaded,
-                      "mt-0.5 text-muted-foreground",
-                    )}
+                    <MessageContent
+                      message={m}
+                      onMediaLoaded={onMediaLoaded}
+                      className="mt-0.5 text-muted-foreground"
+                    />
                   </div>
                 </div>
               </div>

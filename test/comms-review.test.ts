@@ -389,6 +389,80 @@ describe("comms-review chat moderation fail-closed", () => {
     );
     await flushScheduledFunctions(ctx.t);
   });
+
+  test("T05-02 regression: non-staff viewers do not see another user's moderationStatus", async () => {
+    const ctx = await setupUsers();
+    const { org, conv, th } = await setupChat(
+      ctx,
+      "Review DTO Privacy Lab",
+      "Privacy",
+    );
+    const rows = await ctx.t.run(async (c) => ({
+      pending: await c.db.insert("commsMessages", {
+        organizationId: org,
+        conversationId: conv,
+        threadId: th,
+        senderKind: "user",
+        senderProfileId: ctx.makerId,
+        content: "pending from maker",
+        moderationStatus: "pending",
+        createdAt: Date.now(),
+      }),
+      flagged: await c.db.insert("commsMessages", {
+        organizationId: org,
+        conversationId: conv,
+        threadId: th,
+        senderKind: "user",
+        senderProfileId: ctx.makerId,
+        content: "flagged from maker",
+        moderationStatus: "flagged",
+        createdAt: Date.now() + 1,
+      }),
+      ownPending: await c.db.insert("commsMessages", {
+        organizationId: org,
+        conversationId: conv,
+        threadId: th,
+        senderKind: "user",
+        senderProfileId: ctx.harleyId,
+        content: "pending from harley",
+        moderationStatus: "pending",
+        createdAt: Date.now() + 2,
+      }),
+    }));
+
+    const harleyList = await ctx.tHarley.query(api.comms.chat.listMessages, {
+      organizationId: org,
+      threadId: th,
+    });
+    const harleyPending = harleyList.find((m) => m._id === rows.pending);
+    const harleyFlagged = harleyList.find((m) => m._id === rows.flagged);
+    const harleyOwn = harleyList.find((m) => m._id === rows.ownPending);
+    expect(harleyPending).toMatchObject({
+      content: "",
+      moderationStatus: null,
+    });
+    expect(harleyFlagged).toMatchObject({
+      content: "",
+      moderationStatus: null,
+    });
+    expect(harleyOwn).toMatchObject({
+      content: "",
+      moderationStatus: "pending",
+    });
+
+    const staffList = await ctx.tMaker.query(api.comms.chat.listMessages, {
+      organizationId: org,
+      threadId: th,
+    });
+    expect(staffList.find((m) => m._id === rows.pending)).toMatchObject({
+      content: "",
+      moderationStatus: "pending",
+    });
+    expect(staffList.find((m) => m._id === rows.flagged)).toMatchObject({
+      content: "",
+      moderationStatus: "flagged",
+    });
+  });
 });
 
 describe("comms-review conversation lifecycle", () => {

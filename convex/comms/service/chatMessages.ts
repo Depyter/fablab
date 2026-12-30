@@ -5,7 +5,10 @@ import { ConvexError } from "convex/values";
 import { idempotencyKey as buildIdempotencyKey } from "../../../shared/notifications";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx } from "../../_generated/server";
-import { enqueueTargetModeration } from "../../content/service";
+import {
+  enqueueTargetModeration,
+  isModerationStaff,
+} from "../../content/service";
 import {
   claimGatewayFileIds,
   resolveFileRef,
@@ -134,10 +137,29 @@ async function resolveMessageFileCached(
   return ref;
 }
 
+type MessageDtoViewer = {
+  profileId: Id<"userProfile">;
+  isModerationStaffViewer: boolean;
+};
+
+function moderationStatusForViewer(
+  viewer: MessageDtoViewer,
+  message: Doc<"commsMessages">,
+): ModerationStatus | null {
+  if (
+    viewer.isModerationStaffViewer ||
+    message.senderProfileId === viewer.profileId
+  ) {
+    return message.moderationStatus ?? null;
+  }
+  return null;
+}
+
 async function buildMessageDto(
   ctx: MessageDtoContext,
   organizationId: Id<"organizations">,
   cache: MessageDtoCache,
+  viewer: MessageDtoViewer,
   message: Doc<"commsMessages">,
 ) {
   const hidden = !isModerationVisible(message.moderationStatus);
@@ -204,7 +226,7 @@ async function buildMessageDto(
     senderRole,
     senderProfilePicUrl,
     content: hidden ? "" : message.content,
-    moderationStatus: message.moderationStatus ?? null,
+    moderationStatus: moderationStatusForViewer(viewer, message),
     files,
     fileUrl: files[0]?.fileUrl ?? null,
     fileType: files[0]?.fileType ?? null,
@@ -230,8 +252,12 @@ export async function listMessagesForActor(
     .order("desc")
     .take(limit);
   const cache = createMessageDtoCache();
+  const viewer: MessageDtoViewer = {
+    profileId: ctx.actor.profile._id,
+    isModerationStaffViewer: isModerationStaff(ctx.actor),
+  };
   return await mapSequential([...rows].reverse(), (message) =>
-    buildMessageDto(ctx, org._id, cache, message),
+    buildMessageDto(ctx, org._id, cache, viewer, message),
   );
 }
 
@@ -305,6 +331,10 @@ export async function getMessagesPaginatedForActor(
     .order("desc")
     .paginate(paginationOpts);
   const cache = createMessageDtoCache();
+  const viewer: MessageDtoViewer = {
+    profileId: ctx.actor.profile._id,
+    isModerationStaffViewer: isModerationStaff(ctx.actor),
+  };
   const page = await mapSequential(result.page, async (message) => {
     if (
       message.organizationId !== org._id ||
@@ -312,7 +342,7 @@ export async function getMessagesPaginatedForActor(
     ) {
       return null;
     }
-    return await buildMessageDto(ctx, org._id, cache, message);
+    return await buildMessageDto(ctx, org._id, cache, viewer, message);
   });
   return { ...result, page };
 }

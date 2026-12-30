@@ -239,13 +239,27 @@ describe("booking-derived moderation gating (outbox effects)", () => {
 
     const threadId = rows.threads[0]?._id;
     if (!threadId) throw new Error("booking thread missing after clean retry");
-    const listed = await ctx.tHarley.query(api.comms.chat.listMessages, {
+    const listedForMember = await ctx.tHarley.query(
+      api.comms.chat.listMessages,
+      {
+        organizationId: orgId,
+        threadId,
+      },
+    );
+    expect(
+      listedForMember.find((r) => r.content === `Booking created: ${title}.`),
+    ).toMatchObject({
+      content: `Booking created: ${title}.`,
+      moderationStatus: null,
+    });
+    const listedForStaff = await ctx.tMaker.query(api.comms.chat.listMessages, {
       organizationId: orgId,
       threadId,
     });
     expect(
-      listed.find((r) => r.content === `Booking created: ${title}.`),
+      listedForStaff.find((r) => r.content === `Booking created: ${title}.`),
     ).toMatchObject({
+      content: `Booking created: ${title}.`,
       moderationStatus: "clean",
     });
   });

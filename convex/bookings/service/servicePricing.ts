@@ -30,7 +30,7 @@ export interface LoadedBookingPriceBook {
   normalizedVariant: string | null;
   selectedRow: Doc<"priceItems">;
 }
-function normalizePricingVariant(
+export function normalizePricingVariant(
   pricingVariant?: string | null,
 ): string | null {
   return resolveVariantName(pricingVariant);
@@ -40,7 +40,7 @@ export function pricingVariantForStorage(
 ): string | undefined {
   return normalizePricingVariant(pricingVariant) ?? undefined;
 }
-function kernelBookWithRowUnits(
+export function kernelBookWithRowUnits(
   book: Doc<"priceBooks">,
   rows: Array<Doc<"priceItems">>,
 ): KernelPriceBook {

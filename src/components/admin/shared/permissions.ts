@@ -1,5 +1,6 @@
-// Viewer-permission predicates mirroring backend Actor derivation: honor both
-// the explicit `platformAdmin` flag and the `platform.admin` privilege.
+// Viewer-permission predicates mirroring backend Actor derivation: the
+// explicit `platformAdmin` boolean wins, falling back to the
+// `platform.admin` privilege when the boolean is absent.
 
 interface ViewerAccessProfile {
   orgRole?: string | null;
@@ -16,10 +17,10 @@ export function isViewerPlatformAdmin(
     | null
     | undefined,
 ): boolean {
-  return (
-    profile?.platformAdmin === true ||
-    profile?.privileges?.includes("platform.admin") === true
-  );
+  if (typeof profile?.platformAdmin === "boolean") {
+    return profile.platformAdmin;
+  }
+  return profile?.privileges?.includes("platform.admin") === true;
 }
 
 /** True when the viewer is a platform admin or holds one of the allowed roles. */

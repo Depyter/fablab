@@ -27,9 +27,10 @@ import {
 } from "../../lib/invariants";
 import { isModerationVisible } from "../../lib/moderationState";
 import {
-  decodeCursorTimeFields,
   decodeJsonCursorObject,
+  decodeLegacyCursorTimeFields,
   encodeCursorTimeFields,
+  normalizeCursorIdWithFakeFallback,
   timeIdTieBreakFilter,
   toLookaheadRowsPage,
 } from "../../lib/pagination";
@@ -732,7 +733,7 @@ type OccurrencePageCursor = {
   creationTime: number;
   id: string;
 };
-function decodeOccurrencePageCursor(ctx: ReadCtx, raw: string) {
+async function decodeOccurrencePageCursor(ctx: ReadCtx, raw: string) {
   const message = "Invalid occurrence page cursor";
   const obj = decodeJsonCursorObject(raw, "occurrence page cursor");
   const keys = Object.keys(obj);
@@ -746,15 +747,28 @@ function decodeOccurrencePageCursor(ctx: ReadCtx, raw: string) {
     Math.abs(startsAt) > MAX_DATE_MS
   )
     fail(message);
-  const creationTime = decodeCursorTimeFields(obj, message);
+  const creationTime = decodeLegacyCursorTimeFields(obj, message);
   const rawId = obj.id;
   if (typeof rawId !== "string" || rawId.length === 0) fail(message);
-  if (
-    typeof ctx.db.normalizeId === "function" &&
-    ctx.db.normalizeId("occurrences", rawId) === null
-  )
-    fail(message);
-  return { startsAt, creationTime, id: rawId };
+  const id = await normalizeCursorIdWithFakeFallback<Id<"occurrences">>(
+    rawId,
+    message,
+    {
+      ...(typeof ctx.db.normalizeId === "function"
+        ? {
+            normalizeId: (value: string) =>
+              ctx.db.normalizeId("occurrences", value),
+          }
+        : {}),
+      ...(typeof ctx.db.get === "function"
+        ? {
+            lookup: (value: Id<"occurrences">) =>
+              ctx.db.get("occurrences", value),
+          }
+        : {}),
+    },
+  );
+  return { startsAt, creationTime, id };
 }
 function encodeOccurrencePageCursor(occurrence: Doc<"occurrences">) {
   return JSON.stringify({
@@ -812,7 +826,7 @@ export async function listOccurrenceDocsByOrgWindow(
   const status = args.status;
   const cursor =
     args.cursor !== undefined
-      ? decodeOccurrencePageCursor(ctx, args.cursor)
+      ? await decodeOccurrencePageCursor(ctx, args.cursor)
       : null;
   const asc = order === "asc";
   const ascLower =
@@ -1497,7 +1511,7 @@ export async function listOccurrencesBySeriesPage(
   const limit = resolveScanLimit(args.limit, MAX_LIST_SCAN);
   const cursor =
     args.cursor !== undefined
-      ? decodeOccurrencePageCursor(ctx, args.cursor)
+      ? await decodeOccurrencePageCursor(ctx, args.cursor)
       : null;
   const series = await ctx.db.get("eventSeries", args.seriesId);
   if (!series || series.organizationId !== args.organizationId)

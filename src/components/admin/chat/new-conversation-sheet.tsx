@@ -133,7 +133,10 @@ export function NewConversationSheet({
           };
         }
       },
-      { onError: (error) => setFormError(cleanErrorMessage(error)) },
+      {
+        onError: (error) => setFormError(cleanErrorMessage(error)),
+        invalidate: true,
+      },
     );
     if (!outcome) return;
     if (outcome.kind === "created") {

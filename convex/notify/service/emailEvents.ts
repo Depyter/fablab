@@ -39,7 +39,9 @@ export async function processEmailEvent(
   ctx: { db: MutationCtx["db"] },
   args: { id: EmailId; event: EmailEvent },
 ) {
-  const providerStatus = EVENT_STATUS[args.event.type];
+  const providerStatus = Object.hasOwn(EVENT_STATUS, args.event.type)
+    ? EVENT_STATUS[args.event.type]
+    : undefined;
   if (providerStatus === undefined) {
     return { updated: 0, ignored: true };
   }

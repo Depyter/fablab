@@ -4,7 +4,7 @@ import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import type { FunctionReturnType } from "convex/server";
 import { AlertTriangle, ChevronLeft, ChevronRight } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { BookingPeekSheet } from "@/components/admin/bookings/booking-peek-sheet";
 import { DetailItem } from "@/components/admin/shared/detail-item";
 import { cleanErrorMessage } from "@/components/admin/shared/errors";
@@ -351,8 +351,14 @@ export function AdminCalendarPage() {
   );
   const frameTimeZone = frameQuery.data?.timeZone;
 
-  const { startTime, endTime } = viewRange(anchor, view, frameTimeZone);
-  const weekDays = visibleWeekDays(anchor, view, frameTimeZone);
+  const { startTime, endTime } = useMemo(
+    () => viewRange(anchor, view, frameTimeZone),
+    [anchor, view, frameTimeZone],
+  );
+  const weekDays = useMemo(
+    () => visibleWeekDays(anchor, view, frameTimeZone),
+    [anchor, view, frameTimeZone],
+  );
 
   const bookingsQuery = useQuery(
     convexQuery(api.calendar.booking.getCalendarBookings, {
@@ -361,36 +367,49 @@ export function AdminCalendarPage() {
       tab,
     }),
   );
-  const items = bookingsQuery.data?.items ?? [];
+  const items = useMemo(
+    () => bookingsQuery.data?.items ?? [],
+    [bookingsQuery.data],
+  );
   const frameTruncated = frameQuery.data?.truncated === true;
   const bookingsTruncated = bookingsQuery.data?.truncated === true;
   const isTruncated = frameTruncated || bookingsTruncated;
 
-  const serviceById = new Map<string, FrameServiceLike>();
-  for (const service of frameQuery.data?.services ?? []) {
-    serviceById.set(service._id, service);
-  }
+  const serviceById = useMemo(() => {
+    const map = new Map<string, FrameServiceLike>();
+    for (const service of frameQuery.data?.services ?? []) {
+      map.set(service._id, service);
+    }
+    return map;
+  }, [frameQuery.data]);
 
-  const itemsByDay = weekDays.map((day) =>
-    itemsForDay(items, day, frameTimeZone),
+  const itemsByDay = useMemo(
+    () => weekDays.map((day) => itemsForDay(items, day, frameTimeZone)),
+    [weekDays, items, frameTimeZone],
   );
-  const counts = itemsByDay.map((dayItems) => dayItems.length);
-  const timeline = computeTimelinePlacement(
-    weekDays,
-    itemsByDay,
-    frameTimeZone,
-    {
-      defaultStartHour: DEFAULT_START_HOUR,
-      defaultEndHour: DEFAULT_END_HOUR,
-    },
+  const counts = useMemo(
+    () => itemsByDay.map((dayItems) => dayItems.length),
+    [itemsByDay],
+  );
+  const timeline = useMemo(
+    () =>
+      computeTimelinePlacement(weekDays, itemsByDay, frameTimeZone, {
+        defaultStartHour: DEFAULT_START_HOUR,
+        defaultEndHour: DEFAULT_END_HOUR,
+      }),
+    [weekDays, itemsByDay, frameTimeZone],
   );
   const { windowStartHour, windowEndHour, spanHours, hours, placedByDay } =
     timeline;
 
-  const weekTitle = calendarTitle(view, anchor, weekDays, frameTimeZone);
-  const selectedItems = selectedDay
-    ? itemsForDay(items, selectedDay, frameTimeZone)
-    : [];
+  const weekTitle = useMemo(
+    () => calendarTitle(view, anchor, weekDays, frameTimeZone),
+    [view, anchor, weekDays, frameTimeZone],
+  );
+  const selectedItems = useMemo(
+    () => (selectedDay ? itemsForDay(items, selectedDay, frameTimeZone) : []),
+    [selectedDay, items, frameTimeZone],
+  );
   const todayKey = dayKey(today, frameTimeZone);
   const weekdayFmt = weekdayFormatter(frameTimeZone);
   const slotPresentation = slotItem

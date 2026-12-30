@@ -19,6 +19,9 @@ import { resolveScanLimit, resolveSortOrder } from "../../lib/invariants";
 import {
   collectFilteredKeysetPage,
   createScopedTimeIdCursorCodec,
+  decodeJsonCursorObject,
+  decodeLegacyCursorTimeFields,
+  normalizeCursorIdWithFakeFallback,
   timeIdTieBreakFilter,
 } from "../../lib/pagination";
 import { truncateUtf16Safe } from "../../lib/text";
@@ -82,6 +85,19 @@ export interface ListPaymentIntentDocsPageByBookingResult {
   hasMore: boolean;
   nextCursor?: string;
 }
+export async function getPaymentIntentById(
+  ctx: DbCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    intentId: Id<"paymentIntents">;
+  },
+): Promise<Doc<"paymentIntents"> | null> {
+  const intent = await ctx.db.get("paymentIntents", args.intentId);
+  if (!intent || intent.organizationId !== args.organizationId) {
+    return null;
+  }
+  return intent;
+}
 const PAYMENT_INTENT_LOOKAHEAD_BATCH = 64;
 const PAYMENT_INTENT_PROBE_LIMIT = 32;
 const PAYMENT_INTENT_PAGE_CURSOR =
@@ -97,28 +113,90 @@ function paymentIntentCursorScope(
 ): string {
   return `${order}:${status ?? ""}`;
 }
-function decodePaymentIntentPageCursor(
+async function normalizePaymentIntentCursorId(
   ctx: DbCtx,
+  bookingId: Id<"bookings">,
+  rawId: string,
+  message: string,
+): Promise<Id<"paymentIntents">> {
+  const normalizeId =
+    typeof ctx.db.normalizeId === "function"
+      ? (id: string) => ctx.db.normalizeId("paymentIntents", id)
+      : undefined;
+  // Fake dbs in unit tests may omit `normalizeId`; require the cursor row to
+  // exist via `get`/query so forged IDs still fail closed.
+  const lookup =
+    normalizeId === undefined && typeof ctx.db.query === "function"
+      ? async (id: Id<"paymentIntents">): Promise<unknown> => {
+          if (typeof ctx.db.get === "function") {
+            return await ctx.db.get("paymentIntents", id);
+          }
+          try {
+            const rows = await ctx.db
+              .query("paymentIntents")
+              .withIndex("by_booking", (q) => q.eq("bookingId", bookingId))
+              // eslint-disable-next-line @convex-dev/no-filter-in-query
+              .filter((q) => q.eq(q.field("_id"), id))
+              .take(1);
+            return rows[0] ?? null;
+          } catch {
+            return null;
+          }
+        }
+      : undefined;
+  return await normalizeCursorIdWithFakeFallback(rawId, message, {
+    ...(normalizeId !== undefined ? { normalizeId } : {}),
+    ...(lookup !== undefined ? { lookup } : {}),
+  });
+}
+async function decodePaymentIntentPageCursor(
+  ctx: DbCtx,
+  bookingId: Id<"bookings">,
   raw: string,
   order: "asc" | "desc",
   status: Doc<"paymentIntents">["status"] | undefined,
-): { creationTime: number; id: Id<"paymentIntents"> } {
-  return PAYMENT_INTENT_PAGE_CURSOR.decodeScoped(
+): Promise<{ creationTime: number; id: Id<"paymentIntents"> }> {
+  const message = "Invalid payment intent page cursor";
+  const record = decodeJsonCursorObject(raw, message);
+  if (!Object.hasOwn(record, "scope")) {
+    const expectedCursorStatus = status ?? null;
+    const keys = Object.keys(record);
+    const recordOrder = record.order;
+    if (
+      keys.length !== 4 ||
+      keys.some(
+        (key) =>
+          key !== "order" &&
+          key !== "status" &&
+          key !== "creationTime" &&
+          key !== "id",
+      ) ||
+      (recordOrder !== "asc" && recordOrder !== "desc") ||
+      recordOrder !== order ||
+      record.status !== expectedCursorStatus
+    ) {
+      fail(message);
+    }
+    const rawId = record.id;
+    if (typeof rawId !== "string" || rawId.length === 0) fail(message);
+    return {
+      creationTime: decodeLegacyCursorTimeFields(record, message),
+      id: await normalizePaymentIntentCursorId(ctx, bookingId, rawId, message),
+    };
+  }
+  const cursor = PAYMENT_INTENT_PAGE_CURSOR.decodeScoped(
     raw,
     paymentIntentCursorScope(order, status),
-    {
-      normalizeId: (id) => {
-        if (typeof ctx.db.normalizeId !== "function") {
-          return id as Id<"paymentIntents">;
-        }
-        const normalized = ctx.db.normalizeId("paymentIntents", id);
-        if (normalized === null) {
-          fail("Invalid payment intent page cursor");
-        }
-        return normalized;
-      },
-    },
   );
+  return {
+    creationTime: cursor.creationTime,
+    id: await normalizePaymentIntentCursorId(
+      ctx,
+      bookingId,
+      cursor.id,
+      message,
+    ),
+  };
 }
 function encodePaymentIntentPageCursor(
   intent: Doc<"paymentIntents">,
@@ -162,7 +240,13 @@ export async function listPaymentIntentDocsPageByBooking(
   const limit = resolveScanLimit(args.limit, MAX_BOOKING_CHILD_ROWS);
   const initialCursor =
     args.cursor !== undefined
-      ? decodePaymentIntentPageCursor(ctx, args.cursor, order, args.status)
+      ? await decodePaymentIntentPageCursor(
+          ctx,
+          args.bookingId,
+          args.cursor,
+          order,
+          args.status,
+        )
       : null;
   const page = await collectFilteredKeysetPage<
     Doc<"paymentIntents">,

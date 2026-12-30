@@ -100,6 +100,13 @@ describe("policy engine (exhaustive finite space)", () => {
     expect(legacyToOrgRole("maker")).toBe("staff");
     expect(legacyToOrgRole("client")).toBe("member");
   });
+  it("rejects unknown or missing legacy roles instead of falling back to member", () => {
+    for (const bad of ["bogus", "", null, undefined, 1]) {
+      expect(() => legacyToOrgRole(bad as never)).toThrow(
+        /Unknown legacy role/,
+      );
+    }
+  });
   it("matches the independent expectation table for every combination", () => {
     let checked = 0;
     for (const actorStatus of STATUSES) {

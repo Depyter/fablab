@@ -285,8 +285,7 @@ export function validateForm(
   validateCrossFieldRules(rules, fieldsByKey);
   const errors: FormError[] = [];
   // Null-prototype bag so user keys never touch Object.prototype.
-  const cleaned: Record<string, CleanedValue> = {};
-  Object.setPrototypeOf(cleaned, null);
+  const cleaned = Object.create(null) as Record<string, CleanedValue>;
   const cleanedKeys = new Set<string>();
   for (const field of fields) {
     if (

@@ -39,25 +39,36 @@ export function TodayInbox() {
     api.events.registrations.approveRegistration,
   );
   const { run } = useAdminAction();
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
   const [filter, setFilter] = useState<FilterKey>("all");
   const [peekBookingId, setPeekBookingId] = useState<Id<"bookings"> | null>(
     null,
   );
+  function markRowBusy(key: string, busy: boolean) {
+    setBusyIds((current) => {
+      const next = new Set(current);
+      if (busy) {
+        next.add(key);
+      } else {
+        next.delete(key);
+      }
+      return next;
+    });
+  }
   function runRowAction(
     key: string,
     action: () => Promise<unknown>,
     message: string,
   ) {
-    setBusyId(key);
-    const clearBusy = () => {
-      setBusyId(null);
-    };
-    void run(action, {
+    const pending = run(action, {
+      actionKey: key,
       successMessage: message,
-      onSuccess: clearBusy,
-      onError: clearBusy,
+      invalidate: true,
     });
+    if (!pending) return;
+    markRowBusy(key, true);
+    const clearBusy = () => markRowBusy(key, false);
+    void pending.then(clearBusy, clearBusy);
   }
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -144,7 +155,7 @@ export function TodayInbox() {
           key={row.paymentId}
           row={row}
           now={now}
-          busy={busyId === row.paymentId}
+          busy={busyIds.has(row.paymentId)}
           onConfirm={(paymentId) =>
             runRowAction(
               paymentId,
@@ -166,7 +177,7 @@ export function TodayInbox() {
           key={row.registrationId}
           row={row}
           now={now}
-          busy={busyId === row.registrationId}
+          busy={busyIds.has(row.registrationId)}
           blockedReason={approvalBlockedReason(row, currentProfileId, now)}
           onApprove={(registrationId) =>
             runRowAction(

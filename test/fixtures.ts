@@ -17,7 +17,10 @@ const PNG = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
 const asConvex = (target: Target): TestConvex =>
   "t" in target ? target.t : target;
 const slugify = (s: string): string =>
-  s.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  s
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
 export function nextMonday9am(offsetMinutes = 480): number {
   const now = Date.now();
   const today = startOfDayWithOffset(now, offsetMinutes);
@@ -52,6 +55,7 @@ export async function createExtraUser(
       userId,
       name,
       email,
+      privileges: [],
       accountStatus: "active",
       ...overrides,
     }),
@@ -111,6 +115,7 @@ export const inviteMember = async (
   role: OrgRole,
   _accepter?: TestActor,
 ): Promise<void> => {
+  // Direct-insert fixture (not the invite mutation); idempotent per org+user.
   const profileId = await ctx.t.run(async (c) => {
     const lower = email.trim().toLowerCase();
     const rows = await c.db.query("userProfile").collect();
@@ -118,6 +123,15 @@ export const inviteMember = async (
     if (!profile) throw new Error(`profile missing for ${email}`);
     return profile._id;
   });
+  const existing = await ctx.t.run((c) =>
+    c.db
+      .query("memberships")
+      .withIndex("by_org_user", (q) =>
+        q.eq("organizationId", organizationId).eq("userProfileId", profileId),
+      )
+      .first(),
+  );
+  if (existing) return;
   await addMember(ctx, organizationId, profileId, role);
 };
 export const setupOrg = async (
@@ -291,6 +305,11 @@ export const insertModerationTask = async (
 export type InsertNotificationArgs = Partial<NewDoc<"notifications">> & {
   organizationId: Id<"organizations">;
 };
+let notificationFixtureSequence = 0;
+const nextNotificationFixtureKey = () => {
+  notificationFixtureSequence += 1;
+  return `fixture-notification-${notificationFixtureSequence}`;
+};
 export const insertNotification = async (
   ctx: TestSetup,
   args: InsertNotificationArgs,
@@ -309,7 +328,7 @@ export const insertNotification = async (
       body: args.body ?? "Body",
       payload: args.payload ?? "{}",
       status,
-      idempotencyKey: args.idempotencyKey ?? `fixture-${Math.random()}`,
+      idempotencyKey: args.idempotencyKey ?? nextNotificationFixtureKey(),
       fireAt,
       nextAttemptAt: args.nextAttemptAt ?? fireAt,
       attempts: args.attempts ?? (status === "pending" ? 0 : 1),
@@ -360,21 +379,4 @@ export const collectAllPages = async <T>(
       throw new Error("pagination loop exceeded safety guard");
     }
   }
-};
-export const setupShop = async (ctx: TestSetup, name = "Review Lab") => {
-  const organizationId = await createOrg(ctx, name);
-  const harleyId = await profileIdBySubject(ctx.t, "1");
-  await addMember(ctx, organizationId, harleyId);
-  const dana = await createExtraUser(ctx, "dana", "Dana", "dana@shop.test");
-  const eve = await createExtraUser(ctx, "eve", "Eve", "eve@shop.test");
-  await addMember(ctx, organizationId, dana.id, "staff");
-  await addMember(ctx, organizationId, eve.id);
-  const priceBookId = await insertPriceBook(ctx.t, organizationId, "Shop Book");
-  const eventTypeId = await insertEventType(ctx.t, {
-    organizationId,
-    name: `${name} Service`,
-    slug: `${slugify(name)}-service`,
-    priceBookId,
-  });
-  return { organizationId, harleyId, dana, eve, priceBookId, eventTypeId };
 };

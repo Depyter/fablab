@@ -232,6 +232,7 @@ export function CreateOccurrenceDialog({
     if (!("eventTypeId" in values)) return;
     void run(() => createOccurrence(values), {
       successMessage: "Occurrence created",
+      invalidate: true,
       onSuccess: () => onOpenChange(false),
     });
   }

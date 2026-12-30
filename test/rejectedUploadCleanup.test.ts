@@ -46,19 +46,22 @@ const intentsFor = (
       .collect(),
   );
 
-const patchStorageSize = (
+const patchStorageSize = async (
   ctx: TestSetup,
   storageId: Id<"_storage">,
   size: number,
-) =>
-  ctx.t.run(
-    (c) =>
-      Reflect.apply(c.db.patch, c.db, [
-        "_storage",
-        storageId,
-        { size },
-      ]) as Promise<void>,
-  );
+): Promise<void> => {
+  await ctx.t.run(async (c) => {
+    const writable = c.db as unknown as {
+      patch: (
+        table: string,
+        id: string,
+        value: Record<string, unknown>,
+      ) => Promise<void>;
+    };
+    await writable.patch("_storage", storageId, { size });
+  });
+};
 
 const insertIntent = (
   ctx: TestSetup,

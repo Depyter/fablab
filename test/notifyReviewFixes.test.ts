@@ -13,6 +13,7 @@ import {
   listNotificationDeliveriesForOrg,
   listNotificationFailureProjectionForOrg,
   listNotificationsForOrg,
+  processEmailEvent,
 } from "../convex/notify/service";
 import {
   addMember,
@@ -383,5 +384,128 @@ describe("Notify review fixes", () => {
       ).catch((caught: unknown) => caught);
       expect(err).toBeInstanceOf(Expected);
     }
+  });
+
+  test("T06-01 regression: unreferenced non-scalar reminder context keys still dispatch", async () => {
+    const ctx = await setupUsers();
+    const orgId = await setupFixture(ctx);
+    const now = Date.now() + 60_000;
+    await ctx.t.run(async (c) => {
+      await c.db.insert("notificationTemplates", {
+        organizationId: orgId,
+        key: "reminder.upcoming",
+        channel: "email",
+        subjectTemplate: "Reminder: {{bookingTitle}}",
+        bodyTemplate: "Hello {{participantName}}: {{bookingTitle}}",
+        status: "active",
+        updatedBy: ctx.makerId,
+      });
+      await c.db.insert("reminders", {
+        organizationId: orgId,
+        recipientProfileId: ctx.makerId,
+        aggregateType: "review",
+        aggregateId: "legacy-non-scalar-context",
+        reminderKey: "booking.upcoming",
+        referenceTime: now + 3_600_000,
+        offsetMinutesBefore: 60,
+        fireAt: now,
+        channel: "email",
+        status: "scheduled",
+        idempotencyKey: "notify-review-unreferenced-context",
+        context: JSON.stringify({
+          bookingTitle: "Trip",
+          participantName: "Maker",
+          meta: { source: "legacy" },
+          tags: ["legacy", "row"],
+        }),
+        attempts: 0,
+        nextAttemptAt: now,
+      });
+    });
+
+    const result = await ctx.t.mutation(
+      internal.notify.reminders.dispatchDueReminders,
+      { now },
+    );
+    expect(result).toMatchObject({
+      dispatched: 1,
+      notificationsCreated: 1,
+      failed: 0,
+      cancelled: 0,
+    });
+    const reminder = await ctx.t.run((c) =>
+      c.db
+        .query("reminders")
+        .withIndex("by_org_created", (q) => q.eq("organizationId", orgId))
+        .first(),
+    );
+    expect(reminder).toMatchObject({
+      status: "dispatched",
+      attempts: 0,
+    });
+    const notification = await ctx.t.run((c) =>
+      c.db
+        .query("notifications")
+        .withIndex("by_org_created", (q) => q.eq("organizationId", orgId))
+        .first(),
+    );
+    expect(notification).toMatchObject({
+      subject: "Reminder: Trip",
+      body: "Hello Maker: Trip",
+    });
+    const auditActions = await ctx.t.run((c) =>
+      c.db
+        .query("auditEvents")
+        .collect()
+        .then((rows) => rows.map((row) => row.action)),
+    );
+    expect(auditActions).toEqual(["reminder.dispatched"]);
+  });
+
+  test("T06-02 regression: prototype-key event types are ignored without writes", async () => {
+    const ctx = await setupUsers();
+    const orgId = await setupFixture(ctx);
+    const notificationId = await insertPendingEmail(
+      ctx,
+      orgId,
+      Date.now(),
+      "notify-review-prototype-event",
+    );
+    const providerMessageId = "re_review_prototype_guard" as EmailId;
+    const deliveryId = await ctx.t.run((c) =>
+      c.db.insert("notificationDeliveries", {
+        organizationId: orgId,
+        notificationId,
+        attempt: 1,
+        provider: "resend",
+        status: "sent",
+        providerMessageId,
+        providerStatus: "sent",
+      }),
+    );
+
+    for (const type of ["toString", "constructor", "__proto__"]) {
+      const result = await ctx.t.run((c) =>
+        processEmailEvent(c, {
+          id: providerMessageId,
+          event: { type } as never,
+        }),
+      );
+      expect(result).toEqual({ updated: 0, ignored: true });
+    }
+
+    expect(
+      await ctx.t.run((c) => c.db.get("notificationDeliveries", deliveryId)),
+    ).toMatchObject({
+      status: "sent",
+      providerStatus: "sent",
+    });
+    expect(
+      (await ctx.t.run((c) => c.db.get("notificationDeliveries", deliveryId)))
+        ?.providerStatusUpdatedAt,
+    ).toBeUndefined();
+    expect(await ctx.t.run((c) => c.db.query("auditEvents").collect())).toEqual(
+      [],
+    );
   });
 });

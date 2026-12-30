@@ -33,14 +33,28 @@ export function BookingPaymentsList({
 }) {
   const confirmPayment = useMutation(api.bookings.payments.confirmPayment);
   const { run } = useAdminAction();
-  const [busyId, setBusyId] = useState<string | null>(null);
-  function handleConfirm(paymentId: Id<"payments">) {
-    setBusyId(paymentId);
-    void run(() => confirmPayment({ paymentId }), {
-      successMessage: "Payment confirmed",
-      onSuccess: () => setBusyId(null),
-      onError: () => setBusyId(null),
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
+  function markPaymentBusy(paymentId: string, busy: boolean) {
+    setBusyIds((current) => {
+      const next = new Set(current);
+      if (busy) {
+        next.add(paymentId);
+      } else {
+        next.delete(paymentId);
+      }
+      return next;
     });
+  }
+  function handleConfirm(paymentId: Id<"payments">) {
+    const pending = run(() => confirmPayment({ paymentId }), {
+      actionKey: paymentId,
+      successMessage: "Payment confirmed",
+      invalidate: true,
+    });
+    if (!pending) return;
+    markPaymentBusy(paymentId, true);
+    const clearBusy = () => markPaymentBusy(paymentId, false);
+    void pending.then(clearBusy, clearBusy);
   }
   return (
     <Card>
@@ -97,10 +111,10 @@ export function BookingPaymentsList({
                   <PaymentStatusPill status={payment.status} />
                   {canConfirm && isUnverifiedPayment ? (
                     <Button
-                      disabled={busyId === payment._id}
+                      disabled={busyIds.has(payment._id)}
                       onClick={() => handleConfirm(payment._id)}
                     >
-                      {busyId === payment._id ? (
+                      {busyIds.has(payment._id) ? (
                         <LoaderCircle className="animate-spin" />
                       ) : null}
                       Confirm {formatPHP(payment.amountCents)}

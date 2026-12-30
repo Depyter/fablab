@@ -241,47 +241,71 @@ function checkSvc(
   s: ServiceSnapshot,
   organizationId: Id<"organizations">,
   materialId: Id<"catalogMaterials">,
-  w: string,
+  where: string,
 ): void {
   const { material } = s;
-  if (!material) throw new Error(w);
-  expect(material.organizationId, w).toBe(organizationId);
-  expect(Number.isSafeInteger(material.currentStockMilli), w).toBe(true);
-  expect(material.currentStockMilli, w).toBeGreaterThanOrEqual(0);
+  if (!material) throw new Error(`${where}: material disappeared`);
+  expect(material.organizationId, `${where}: material org`).toBe(
+    organizationId,
+  );
+  expect(
+    Number.isSafeInteger(material.currentStockMilli),
+    `${where}: stock is safe integer`,
+  ).toBe(true);
+  expect(
+    material.currentStockMilli,
+    `${where}: stock >= 0`,
+  ).toBeGreaterThanOrEqual(0);
 
   let ledgerTotal = 0n;
   for (const m of s.movements) {
-    expect(m.materialId, w).toBe(materialId);
-    expect(m.organizationId, w).toBe(organizationId);
-    expect(Number.isSafeInteger(m.deltaMilli), w).toBe(true);
+    expect(m.materialId, `${where}: movement material`).toBe(materialId);
+    expect(m.organizationId, `${where}: movement org`).toBe(organizationId);
+    expect(
+      Number.isSafeInteger(m.deltaMilli),
+      `${where}: movement delta safe integer`,
+    ).toBe(true);
     ledgerTotal += BigInt(m.deltaMilli);
   }
-  expect(ledgerTotal, w).toBe(BigInt(material.currentStockMilli));
+  expect(ledgerTotal, `${where}: cached stock == sum(stockMovements)`).toBe(
+    BigInt(material.currentStockMilli),
+  );
 
   for (const booking of s.bookings) {
-    expect(booking.organizationId, w).toBe(organizationId);
-    expect(booking.kind, w).toBe("service_job");
+    expect(booking.organizationId, `${where}: booking org`).toBe(
+      organizationId,
+    );
+    expect(booking.kind, `${where}: booking kind`).toBe("service_job");
     expect(
       Number.isSafeInteger(booking.totalCents) && booking.totalCents >= 0,
-      w,
+      `${where}: booking total non-negative safe integer`,
     ).toBe(true);
 
     const lines = s.lines.filter((l) => l.bookingId === booking._id);
     let invoiceTotal = 0;
     for (const line of lines) {
-      expect(line.organizationId, w).toBe(organizationId);
+      expect(line.organizationId, `${where}: line org`).toBe(organizationId);
       expect(
         line.setupFeeCents + line.timeCostCents + line.materialCostCents,
-        w,
+        `${where}: line components == line total`,
       ).toBe(line.lineTotalCents);
-      expect(line.lineTotalCents, w).toBeGreaterThanOrEqual(0);
+      expect(
+        line.lineTotalCents,
+        `${where}: line total non-negative`,
+      ).toBeGreaterThanOrEqual(0);
       invoiceTotal += line.lineTotalCents;
       const matCost = s.lineMaterials
         .filter((r) => r.bookingLineId === line._id)
         .reduce((sum, r) => sum + r.lineCostCents, 0);
-      expect(matCost, w).toBe(line.materialCostCents);
+      expect(
+        matCost,
+        `${where}: line material rows sum == line material cost`,
+      ).toBe(line.materialCostCents);
     }
-    expect(invoiceTotal, w).toBe(booking.totalCents);
+    expect(
+      invoiceTotal,
+      `${where}: booking.totalCents == sum(bookingLines.lineTotalCents)`,
+    ).toBe(booking.totalCents);
 
     const bookingPayments = s.payments.filter(
       (p) => p.bookingId === booking._id,
@@ -294,39 +318,63 @@ function checkSvc(
     let recordedNet = 0;
     let committedNet = 0;
     for (const p of bookingPayments) {
-      expect(p.organizationId, w).toBe(organizationId);
-      expect(Number.isSafeInteger(p.amountCents) && p.amountCents > 0, w).toBe(
-        true,
-      );
+      expect(p.organizationId, `${where}: payment org`).toBe(organizationId);
+      expect(
+        Number.isSafeInteger(p.amountCents) && p.amountCents > 0,
+        `${where}: payment amount positive safe integer`,
+      ).toBe(true);
       if (p.kind === "refund") {
-        expect(p.status, w).toBe("recorded");
+        expect(p.status, `${where}: refunds recorded`).toBe("recorded");
         if (p.relatedPaymentId === undefined) {
-          throw new Error(w);
+          throw new Error(`${where}: refund missing related payment`);
         }
         const original = paymentsById.get(p.relatedPaymentId);
-        if (!original) throw new Error(w);
-        expect(original.bookingId, w).toBe(booking._id);
+        if (!original) {
+          throw new Error(`${where}: refund references non-payment`);
+        }
+        expect(original.bookingId, `${where}: refund same booking`).toBe(
+          booking._id,
+        );
       }
       const signed = p.kind === "payment" ? p.amountCents : -p.amountCents;
       if (p.status === "recorded") recordedNet += signed;
       if (p.status !== "void") committedNet += signed;
     }
     for (const [paymentId, p] of paymentsById) {
-      expect(refunded(bookingPayments, paymentId), w).toBeLessThanOrEqual(
-        p.amountCents,
-      );
+      expect(
+        refunded(bookingPayments, paymentId),
+        `${where}: refunds <= original payment`,
+      ).toBeLessThanOrEqual(p.amountCents);
     }
-    expect(booking.totalPaidCents, w).toBe(recordedNet);
-    expect(booking.totalPaidCents, w).toBeGreaterThanOrEqual(0);
-    expect(booking.totalPaidCents, w).toBeLessThanOrEqual(booking.totalCents);
-    expect(committedNet, w).toBeGreaterThanOrEqual(0);
-    expect(committedNet, w).toBeLessThanOrEqual(booking.totalCents);
-    if (booking.status === "paid" || booking.status === "claimed") {
-      expect(booking.totalPaidCents, w).toBe(booking.totalCents);
-    }
-    expect(booking.stockAllocated && booking.stockConsumed === true, w).toBe(
-      false,
+    expect(
+      booking.totalPaidCents,
+      `${where}: booking.totalPaidCents == recorded payments - refunds`,
+    ).toBe(recordedNet);
+    expect(
+      booking.totalPaidCents,
+      `${where}: totalPaid >= 0`,
+    ).toBeGreaterThanOrEqual(0);
+    expect(
+      booking.totalPaidCents,
+      `${where}: totalPaid <= totalCents (never overpaid)`,
+    ).toBeLessThanOrEqual(booking.totalCents);
+    expect(committedNet, `${where}: committed net >= 0`).toBeGreaterThanOrEqual(
+      0,
     );
+    expect(
+      committedNet,
+      `${where}: committed net <= totalCents`,
+    ).toBeLessThanOrEqual(booking.totalCents);
+    if (booking.status === "paid" || booking.status === "claimed") {
+      expect(
+        booking.totalPaidCents,
+        `${where}: paid/claimed booking fully covered`,
+      ).toBe(booking.totalCents);
+    }
+    expect(
+      booking.stockAllocated && booking.stockConsumed === true,
+      `${where}: stockAllocated and stockConsumed exclusive`,
+    ).toBe(false);
 
     const qty = matQty(s, booking._id);
     const expectedAllocation =
@@ -335,11 +383,23 @@ function checkSvc(
     const actualAllocation = s.movements
       .filter((m) => (m.referenceId ?? "").includes(marker))
       .reduce((sum, m) => sum + m.deltaMilli, 0);
-    expect(actualAllocation, w).toBe(expectedAllocation);
+    expect(
+      actualAllocation,
+      `${where}: booking stock allocation matches flags (qty=${qty})`,
+    ).toBe(expectedAllocation);
     if (booking.status === "cancelled" || booking.status === "rejected") {
-      expect(booking.stockAllocated, w).toBe(false);
-      expect(booking.stockConsumed, w).not.toBe(true);
-      expect(actualAllocation, w).toBe(0);
+      expect(
+        booking.stockAllocated,
+        `${where}: cancelled/rejected booking has stockAllocated false`,
+      ).toBe(false);
+      expect(
+        booking.stockConsumed,
+        `${where}: cancelled/rejected booking must not have consumed stock`,
+      ).not.toBe(true);
+      expect(
+        actualAllocation,
+        `${where}: cancelled/rejected booking net allocation movements are 0 (stock released)`,
+      ).toBe(0);
     }
   }
 }
@@ -569,61 +629,90 @@ const own = (r: Doc<"registrations">) => ({
 function checkSeat(
   s: SeatSnapshot,
   organizationId: Id<"organizations">,
-  w: string,
+  where: string,
 ): void {
   const { occurrence, registrations, bookings, lines } = s;
-  expect(occurrence.organizationId, w).toBe(organizationId);
+  expect(occurrence.organizationId, `${where}: occurrence org`).toBe(
+    organizationId,
+  );
   expect(
     occurrence.status === "scheduled" ||
       occurrence.status === "cancelled" ||
       occurrence.status === "completed",
-    w,
+    `${where}: valid occurrence status`,
   ).toBe(true);
   expect(
     Number.isSafeInteger(occurrence.capacity) && occurrence.capacity >= 1,
-    w,
+    `${where}: capacity positive integer`,
   ).toBe(true);
   const liveSeats = registrations.filter((r) => SEAT_HOLDING.has(r.status));
-  expect(occurrence.registeredCount, w).toBe(liveSeats.length);
-  expect(liveSeats.length, w).toBeLessThanOrEqual(occurrence.capacity);
-  expect(occurrence.registeredCount, w).toBeLessThanOrEqual(
+  expect(
+    occurrence.registeredCount,
+    `${where}: registeredCount == live seat-holding registrations`,
+  ).toBe(liveSeats.length);
+  expect(liveSeats.length, `${where}: seats <= capacity`).toBeLessThanOrEqual(
     occurrence.capacity,
   );
+  expect(
+    occurrence.registeredCount,
+    `${where}: registeredCount <= capacity`,
+  ).toBeLessThanOrEqual(occurrence.capacity);
 
   const bookingsById = new Map(bookings.map((b) => [b._id, b]));
   for (const reg of registrations) {
-    expect(reg.occurrenceId, w).toBe(occurrence._id);
-    expect(reg.organizationId, w).toBe(organizationId);
-    expect(reg.eventTypeId, w).toBe(occurrence.eventTypeId);
+    expect(reg.occurrenceId, `${where}: reg occurrence`).toBe(occurrence._id);
+    expect(reg.organizationId, `${where}: reg org`).toBe(organizationId);
+    expect(reg.eventTypeId, `${where}: reg event type`).toBe(
+      occurrence.eventTypeId,
+    );
     if (reg.bookingId !== undefined) {
       const booking = bookingsById.get(reg.bookingId);
-      if (!booking) throw new Error(w);
-      expect(booking.occurrenceId, w).toBe(occurrence._id);
+      if (!booking) {
+        throw new Error(`${where}: registration references missing booking`);
+      }
+      expect(booking.occurrenceId, `${where}: linked booking occurrence`).toBe(
+        occurrence._id,
+      );
       if (
         booking.status !== "cancelled" &&
         booking.status !== "rejected" &&
         reg.status !== "cancelled"
       ) {
-        expect(reg.participantProfileId, w).toBe(booking.participantProfileId);
+        expect(
+          reg.participantProfileId,
+          `${where}: active linked reg matches booking participant`,
+        ).toBe(booking.participantProfileId);
       }
     }
   }
 
   for (const booking of bookings) {
-    expect(booking.organizationId, w).toBe(organizationId);
-    expect(booking.kind, w).toBe("event");
-    expect(booking.occurrenceId, w).toBe(occurrence._id);
+    expect(booking.organizationId, `${where}: booking org`).toBe(
+      organizationId,
+    );
+    expect(booking.kind, `${where}: booking kind`).toBe("event");
+    expect(booking.occurrenceId, `${where}: booking occurrence`).toBe(
+      occurrence._id,
+    );
     const invoice = lines
       .filter((l) => l.bookingId === booking._id)
       .reduce((sum, l) => sum + l.lineTotalCents, 0);
-    expect(invoice, w).toBe(booking.totalCents);
+    expect(invoice, `${where}: booking invoice == sum(lines)`).toBe(
+      booking.totalCents,
+    );
     const activeLinked = registrations.filter(
       (r) => r.bookingId === booking._id && r.status !== "cancelled",
     );
-    expect(activeLinked.length, w).toBeLessThanOrEqual(1);
+    expect(
+      activeLinked.length,
+      `${where}: at most one active registration per booking`,
+    ).toBeLessThanOrEqual(1);
     if (booking.status !== "cancelled" && booking.status !== "rejected") {
       for (const reg of activeLinked) {
-        expect(reg.participantProfileId, w).toBe(booking.participantProfileId);
+        expect(
+          reg.participantProfileId,
+          `${where}: active linked registration owned by booking participant`,
+        ).toBe(booking.participantProfileId);
       }
     }
   }
@@ -634,7 +723,10 @@ function checkSeat(
     liveSeats.length < occurrence.capacity
   ) {
     const waitlisted = registrations.filter((r) => r.status === "waitlisted");
-    expect(waitlisted.length, w).toBe(0);
+    expect(
+      waitlisted.length,
+      `${where}: no waitlisted registration while a seat is open`,
+    ).toBe(0);
   }
 }
 
@@ -1204,7 +1296,9 @@ describe("stateful booking stock and seats (fast-check)", () => {
             if (!paid) {
               const remaining = cycleBooking.totalCents - totals.committedNet;
               if (remaining <= 0) {
-                throw new Error(w);
+                throw new Error(
+                  `${w}: unpaid completed booking has no balance`,
+                );
               }
               const res = await owner.mutation(
                 api.bookings.payments.recordPayment,
@@ -1240,7 +1334,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
               }))
               .find((x) => x.available > 0);
             if (!refundablePair) {
-              throw new Error(w);
+              throw new Error(`${w}: no refundable payment on paid booking`);
             }
             const refund = await refundPay(
               refundablePair.payment._id,

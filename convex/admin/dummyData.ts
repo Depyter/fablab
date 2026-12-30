@@ -251,19 +251,60 @@ async function wipeOrganizationData(
   await wipe("reminders", "by_org_created", "organizationId", org);
   await wipe("webhookDeliveries", "by_org", "organizationId", org);
   await wipe("webhookEndpoints", "by_org", "organizationId", org);
-  for (const status of "pending clean flagged failed skipped superseded".split(
-    " ",
-  ) as Array<
-    "pending" | "clean" | "flagged" | "failed" | "skipped" | "superseded"
-  >) {
-    const tasks = await ctx.db
-      .query("moderationTasks")
-      .withIndex("by_status", (q) => q.eq("status", status))
-      .collect();
-    await del(
-      "moderationTasks",
-      tasks.filter((task) => task.organizationId === org),
-    );
+  // moderationTasks has no by_org_status index, so page per status with a
+  // creation-time keyset cursor over by_status (bounded batches, no
+  // collect) and filter by org inside each page. Paging past other-org rows
+  // keeps >500 foreign tasks of one status from starving this org's tasks
+  // behind a fixed take() cap. Every schema status is included (notably
+  // "skipped", which terminal-task retention also sweeps).
+  const MODERATION_TASK_PAGE_SIZE = 500;
+  for (const status of [
+    "pending",
+    "clean",
+    "flagged",
+    "failed",
+    "skipped",
+    "superseded",
+  ] as const) {
+    let cursor: { creationTime: number; id: Id<"moderationTasks"> } | null =
+      null;
+    for (;;) {
+      const raw = await ctx.db
+        .query("moderationTasks")
+        .withIndex("by_status", (q) => {
+          const base = q.eq("status", status);
+          return cursor !== null
+            ? base.gte("_creationTime", cursor.creationTime)
+            : base;
+        })
+        .order("asc")
+        // Keyset cursor tie-break skips same-key rows after the cursor; the
+        // index range already seeks to the cursor key.
+        // eslint-disable-next-line @convex-dev/no-filter-in-query
+        .filter((q) => {
+          if (cursor === null) return true;
+          return q.or(
+            q.gt(q.field("_creationTime"), cursor.creationTime),
+            q.and(
+              q.eq(q.field("_creationTime"), cursor.creationTime),
+              q.gt(q.field("_id"), cursor.id),
+            ),
+          );
+        })
+        .take(MODERATION_TASK_PAGE_SIZE + 1);
+      const pageRows =
+        raw.length > MODERATION_TASK_PAGE_SIZE
+          ? raw.slice(0, MODERATION_TASK_PAGE_SIZE)
+          : raw;
+      await del(
+        "moderationTasks",
+        pageRows.filter((task) => task.organizationId === org),
+      );
+      if (raw.length <= MODERATION_TASK_PAGE_SIZE) break;
+      const last = pageRows[pageRows.length - 1];
+      if (last === undefined) break;
+      cursor = { creationTime: last._creationTime, id: last._id };
+    }
   }
   await wipe("auditEvents", "by_org", "organizationId", org);
   // Files (rows + blobs).
@@ -379,6 +420,67 @@ async function wipeOrganizationData(
       }
     }
     await del("memberships", dummyRows);
+  }
+  // uploadIntents has no org/uploader index; page the status index with a
+  // (createdAt, _creationTime, _id) keyset cursor and delete org-tagged rows
+  // plus untagged rows owned by candidate dummy profiles before those profiles
+  // disappear.
+  const UPLOAD_INTENT_PAGE_SIZE = 500;
+  for (const status of ["pending", "tracked", "rejected", "expired"] as const) {
+    let cursor: {
+      createdAt: number;
+      creationTime: number;
+      id: Id<"uploadIntents">;
+    } | null = null;
+    for (;;) {
+      const raw = await ctx.db
+        .query("uploadIntents")
+        .withIndex("by_status_createdAt", (q) => {
+          const base = q.eq("status", status);
+          return cursor !== null
+            ? base.gte("createdAt", cursor.createdAt)
+            : base;
+        })
+        .order("asc")
+        // eslint-disable-next-line @convex-dev/no-filter-in-query
+        .filter((q) => {
+          if (cursor === null) return true;
+          return q.or(
+            q.gt(q.field("createdAt"), cursor.createdAt),
+            q.and(
+              q.eq(q.field("createdAt"), cursor.createdAt),
+              q.gt(q.field("_creationTime"), cursor.creationTime),
+            ),
+            q.and(
+              q.eq(q.field("createdAt"), cursor.createdAt),
+              q.eq(q.field("_creationTime"), cursor.creationTime),
+              q.gt(q.field("_id"), cursor.id),
+            ),
+          );
+        })
+        .take(UPLOAD_INTENT_PAGE_SIZE + 1);
+      const pageRows =
+        raw.length > UPLOAD_INTENT_PAGE_SIZE
+          ? raw.slice(0, UPLOAD_INTENT_PAGE_SIZE)
+          : raw;
+      await del(
+        "uploadIntents",
+        pageRows.filter(
+          (intent) =>
+            intent.organizationId === org ||
+            (intent.organizationId === undefined &&
+              candidateDummyProfileIds.has(intent.uploadedBy)),
+        ),
+      );
+      if (raw.length <= UPLOAD_INTENT_PAGE_SIZE) break;
+      const last = pageRows[pageRows.length - 1];
+      if (last === undefined) break;
+      cursor = {
+        createdAt: last.createdAt,
+        creationTime: last._creationTime,
+        id: last._id,
+      };
+    }
   }
   const referencedProfileIds =
     candidateDummyProfileIds.size > 0

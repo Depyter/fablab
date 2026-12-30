@@ -41,7 +41,7 @@ import { setupUsers, type TestActor, type TestSetup } from "./helper";
 import { withEnv } from "./testEnv";
 
 type OId = Id<"organizations">;
-type D = DisplayLegacyRole;
+type DisplayRole = DisplayLegacyRole;
 const ROLES: ReadonlyArray<OrgRole | null> = [null, ...ORG_ROLES];
 const RELS: ReadonlyArray<Relationship> = [
   "owner",
@@ -127,18 +127,18 @@ function expectGates(
 
 describe("shared policy role predicates", () => {
   test("isStaffRole / isStaffTierRole / isAdminRole / isOwnerRole", () => {
-    const exp: Record<OrgRole, [boolean, boolean, boolean]> = {
+    const expectedRoles: Record<OrgRole, [boolean, boolean, boolean]> = {
       owner: [true, true, true],
       admin: [true, true, false],
       staff: [true, false, false],
       member: [false, false, false],
     };
-    for (const r of ORG_ROLES) {
-      const [staff, admin, owner] = exp[r];
-      expect(isStaffRole(r), r).toBe(staff);
-      expect(isStaffTierRole(r), r).toBe(staff);
-      expect(isAdminRole(r), r).toBe(admin);
-      expect(isOwnerRole(r), r).toBe(owner);
+    for (const role of ORG_ROLES) {
+      const [staff, admin, owner] = expectedRoles[role];
+      expect(isStaffRole(role), role).toBe(staff);
+      expect(isStaffTierRole(role), role).toBe(staff);
+      expect(isAdminRole(role), role).toBe(admin);
+      expect(isOwnerRole(role), role).toBe(owner);
     }
     expect(isStaffRole("member")).toBe(false);
     expect(isAdminRole("staff")).toBe(false);
@@ -156,7 +156,7 @@ describe("convex/lib/authz core helpers", () => {
         for (const rel of RELS) {
           for (const action of POLICY_ACTIONS) {
             checked++;
-            const exp = evaluatePolicy(
+            const expectedAllowed = evaluatePolicy(
               {
                 actorStatus: "active",
                 orgRole,
@@ -168,7 +168,7 @@ describe("convex/lib/authz core helpers", () => {
             expect(
               actorCan(actor, action, rel),
               `${String(orgRole)}/${platformAdmin}/${rel}/${action}`,
-            ).toBe(exp);
+            ).toBe(expectedAllowed);
           }
         }
         for (const action of POLICY_ACTIONS)
@@ -360,12 +360,14 @@ describe("convex/lib/authz core helpers", () => {
       member: "participant",
     };
     expect(orgActorKindForRole(null)).toBe("participant");
-    for (const r of ORG_ROLES) {
-      expect(orgActorKindForRole(r), r).toBe(kinds[r]);
-      expect(activeMembershipOrgRole({ role: r, status: "active" }), r).toBe(r);
+    for (const role of ORG_ROLES) {
+      expect(orgActorKindForRole(role), role).toBe(kinds[role]);
+      expect(activeMembershipOrgRole({ role, status: "active" }), role).toBe(
+        role,
+      );
       expect(
-        activeMembershipOrgRole({ role: r, status: "suspended" }),
-        r,
+        activeMembershipOrgRole({ role, status: "suspended" }),
+        role,
       ).toBeNull();
     }
     expect(activeMembershipOrgRole(null)).toBeNull();
@@ -373,7 +375,7 @@ describe("convex/lib/authz core helpers", () => {
   });
 
   test("staff-tier and org-admin gates match policy, including platformAdmin and org.create", () => {
-    for (const [role, pa, staff, admin] of [
+    for (const [role, platformAdmin, staff, admin] of [
       [null, false, false, false],
       [null, true, false, false],
       ["member", false, false, false],
@@ -385,8 +387,8 @@ describe("convex/lib/authz core helpers", () => {
       ["owner", false, true, true],
       ["owner", true, true, true],
     ] as const) {
-      const actor = fakeActor(role, pa);
-      expectGates(actor, staff, admin, `${String(role)}/${pa}`);
+      const actor = fakeActor(role, platformAdmin);
+      expectGates(actor, staff, admin, `${String(role)}/${platformAdmin}`);
       expect(actorIsStaffTier(actor)).toBe(actorCan(actor, "session.manage"));
       expect(actorIsOrgAdmin(actor)).toBe(actorCan(actor, "org.update"));
     }
@@ -395,15 +397,21 @@ describe("convex/lib/authz core helpers", () => {
 });
 
 describe("convex/lib/displayRole (display-only legacy mapping)", () => {
-  const roles = (n: D, m: D, s: D, a: D, o: D): Record<string, D> => ({
-    null: n,
-    member: m,
-    staff: s,
-    admin: a,
-    owner: o,
+  const roles = (
+    nullRole: DisplayRole,
+    memberRole: DisplayRole,
+    staffRole: DisplayRole,
+    adminRole: DisplayRole,
+    ownerRole: DisplayRole,
+  ): Record<string, DisplayRole> => ({
+    null: nullRole,
+    member: memberRole,
+    staff: staffRole,
+    admin: adminRole,
+    owner: ownerRole,
   });
   const expectedByPrivs: Array<
-    [ReadonlyArray<string> | undefined, Record<string, D>]
+    [ReadonlyArray<string> | undefined, Record<string, DisplayRole>]
   > = [
     [undefined, roles("client", "client", "maker", "admin", "admin")],
     [[], roles("client", "client", "maker", "admin", "admin")],
@@ -417,10 +425,10 @@ describe("convex/lib/displayRole (display-only legacy mapping)", () => {
 
   test("matches booking/chat/profiles legacyRoleFor semantics for every role and privilege case", () => {
     for (const [privs, map] of expectedByPrivs) {
-      for (const r of ROLES) {
-        const key = r === null ? "null" : r;
+      for (const role of ROLES) {
+        const key = role === null ? "null" : role;
         expect(
-          displayLegacyRoleFor(r, privs),
+          displayLegacyRoleFor(role, privs),
           `${key}/${JSON.stringify(privs)}`,
         ).toBe(map[key]);
       }
@@ -443,11 +451,11 @@ describe("convex/lib/displayRole (display-only legacy mapping)", () => {
     ] as const) {
       expect(displayLegacyRoleForActor(actor)).toBe(expected);
     }
-    for (const r of ROLES) {
-      for (const pa of [false, true]) {
-        const actor = fakeActor(r, pa);
+    for (const role of ROLES) {
+      for (const platformAdmin of [false, true]) {
+        const actor = fakeActor(role, platformAdmin);
         expect(displayLegacyRoleForActor(actor)).toBe(
-          displayLegacyRoleFor(r, actor.profile.privileges),
+          displayLegacyRoleFor(role, actor.profile.privileges),
         );
       }
     }
@@ -653,7 +661,7 @@ describe("convex-test authz wrapper parity", () => {
           status,
         }),
       );
-      await new Promise((r) => setTimeout(r, 5));
+      await new Promise((resolve) => setTimeout(resolve, 5));
     }
 
     await expectAllReject(ctx.tHarley, archOrg, /Organization archived/);

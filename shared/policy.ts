@@ -9,10 +9,25 @@ export type OrgRole = (typeof ORG_ROLES)[number];
 /** Legacy global roles (userProfile.role) mapped into org roles. */
 export type LegacyRole = "admin" | "maker" | "client";
 export function legacyToOrgRole(legacy: LegacyRole): OrgRole {
-  return legacy === "admin" ? "admin" : legacy === "maker" ? "staff" : "member";
+  switch (legacy) {
+    case "admin":
+      return "admin";
+    case "maker":
+      return "staff";
+    case "client":
+      return "member";
+    default: {
+      const unknown: never = legacy;
+      throw new Error(`Unknown legacy role: ${String(unknown)}`);
+    }
+  }
 }
-/** `platform.admin` implies every other privilege. */
-export type PlatformPrivilege = "platform.admin" | "org.create";
+/**
+ * Platform privileges (deployment-wide capabilities on the profile).
+ * `platform.admin` implies every other privilege.
+ */
+export const PLATFORM_PRIVILEGES = ["platform.admin", "org.create"] as const;
+export type PlatformPrivilege = (typeof PLATFORM_PRIVILEGES)[number];
 export function hasPlatformPrivilege(
   privileges: ReadonlyArray<string> | undefined,
   privilege: PlatformPrivilege,

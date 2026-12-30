@@ -18,6 +18,7 @@ import {
   type ReactNode,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -50,7 +51,13 @@ const BANNER_BASE =
 const ARCHIVED_BANNER = `${BANNER_BASE} border-border bg-muted/40 text-muted-foreground`;
 const BOOKING_BANNER = `${BANNER_BASE} border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200`;
 
-function PresenceIndicator(presence: Array<PresenceDto>, pending: boolean) {
+function PresenceIndicator({
+  presence,
+  pending,
+}: {
+  presence: Array<PresenceDto>;
+  pending: boolean;
+}) {
   if (pending) {
     return (
       <div className="flex items-center gap-2" aria-hidden>
@@ -171,7 +178,7 @@ function ChatThreadView({
     }),
   );
 
-  const messages = [...results].reverse();
+  const messages = useMemo(() => [...results].reverse(), [results]);
   const newestMessageId = results[0]?._id;
   const threadStatus: ThreadStatusDto | null = threadStatusQuery.data ?? null;
 
@@ -322,7 +329,10 @@ function ChatThreadView({
             {c.title} · {kindLabel(c.kind)} · {visibilityLabel(c.visibility)}
           </p>
         </div>
-        {PresenceIndicator(presence, presenceQuery.isPending)}
+        <PresenceIndicator
+          presence={presence}
+          pending={presenceQuery.isPending}
+        />
         <Button {...OUTLINE_SM} onClick={() => setSettingsOpen(true)}>
           <Users />
           Details

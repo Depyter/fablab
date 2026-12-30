@@ -128,7 +128,7 @@ const opsArb = fc.array(
 describe("stateful outbox ordering, moderation gating, and reconciliation", () => {
   test("interleaved multi-tick mutations, outbox processing, and reconciliation preserve ordering, zero leak while pending, dead-letter blocking, and zero drift", async () => {
     const startClock = Date.now() + 30 * DAY_MS;
-    const cov = {
+    const coverage = {
       jobsCreated: 0,
       approved: 0,
       paidFull: 0,
@@ -367,7 +367,7 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
             const blocked = allEvents.find((e) => e._id === deadEffectId);
             expect(blocked?.consumedAt, `${where}: blocked effect`).toBe(0);
             expect(blocked?.attempts, `${where}: blocked attempts`).toBe(0);
-            cov.deadLetterBlocks++;
+            coverage.deadLetterBlocks++;
 
             if (!pendingFlipped) {
               const leaked = await ctx.t.run((c) =>
@@ -385,7 +385,7 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
                 leaked,
                 `${where}: no notification leak while pending moderation`,
               ).toHaveLength(0);
-              cov.pendingNoLeakChecks++;
+              coverage.pendingNoLeakChecks++;
             }
           };
 
@@ -410,7 +410,7 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
                 id: created.bookingId,
                 totalCents: created.totalCents,
               });
-              cov.jobsCreated++;
+              coverage.jobsCreated++;
             } else if (op.kind === "approve") {
               const doc = await getBooking(op.ref);
               if (doc?.status === "pending") {
@@ -422,7 +422,7 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
                   });
                 }
                 await setStatus(doc._id, "approved");
-                cov.approved++;
+                coverage.approved++;
               }
             } else if (op.kind === "pay") {
               const doc = await getBooking(op.ref);
@@ -446,7 +446,7 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
                       reference: `ob-pay-${paySeq++}`,
                     },
                   );
-                  if (op.full) cov.paidFull++;
+                  if (op.full) coverage.paidFull++;
                 }
               }
             } else if (op.kind === "cancel") {
@@ -456,7 +456,7 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
                 (doc.status === "pending" || doc.status === "approved")
               ) {
                 await setStatus(doc._id, "cancelled");
-                cov.cancelled++;
+                coverage.cancelled++;
               }
             } else if (op.kind === "rescheduleOccurrence") {
               const nextStart = base + (2 + occShift++) * DAY_MS;
@@ -469,7 +469,7 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
                   endsAt: nextStart + HOUR_MS,
                 },
               );
-              cov.rescheduled++;
+              coverage.rescheduled++;
             } else {
               await runTick(where);
             }
@@ -500,7 +500,7 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
           );
           expect(archivedRow?.consumedAt).toBeGreaterThan(0);
           expect(archivedRow?.attempts).toBe(0);
-          cov.archivedSkipped++;
+          coverage.archivedSkipped++;
           const deadState = finalEvents.find(
             (e) => e.aggregateId === deadAggId && e.lane === "state",
           );
@@ -531,7 +531,13 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
       );
     });
 
-    for (const k of Object.keys(cov) as Array<keyof typeof cov>)
-      expect(cov[k], k).toBeGreaterThan(0);
+    expect(coverage.jobsCreated).toBeGreaterThan(0);
+    expect(coverage.approved).toBeGreaterThan(0);
+    expect(coverage.paidFull).toBeGreaterThan(0);
+    expect(coverage.cancelled).toBeGreaterThan(0);
+    expect(coverage.rescheduled).toBeGreaterThan(0);
+    expect(coverage.archivedSkipped).toBeGreaterThan(0);
+    expect(coverage.pendingNoLeakChecks).toBeGreaterThan(0);
+    expect(coverage.deadLetterBlocks).toBeGreaterThan(0);
   }, 60_000);
 });
