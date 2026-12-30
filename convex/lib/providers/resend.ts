@@ -150,7 +150,7 @@ export function createResendComponentAdapter<Ctx>(
   // accept an AbortSignal, so this production adapter cannot cancel an
   // already-started component RPC. The optional signal remains cooperative for
   // injectable/HTTP senders; withAbortableTimeout still stops waiting and
-  // aborts shared child requests (e.g., DoH siblings).
+  // aborts shared child requests on settlement.
   return {
     sender: {
       sendEmail: (message) => client.sendEmail(ctx, message),

@@ -245,10 +245,14 @@ describe("OpenAI fetchImpl error sanitization", () => {
 describe("Resend email.failed reason redaction", () => {
   it("sanitizeProviderErrorMessage redacts secrets/PII/controls and bounds length", () => {
     const sanitized = sanitizeProviderErrorMessage(
-      `to victim@example.com Bearer abc.def-123 api_key=${SECRET} sk-proj-abcdefghij\u0000\u0007\nend\u007f`,
+      `to victim@example.com Authorization: Basic dXNlcjpwYXNz Bearer abc.def-123 https://u:p@hooks.example.com/wh?key=${SECRET}&sig=1 api_key=${SECRET} sk-proj-abcdefghij\u0000\u0007\nend\u007f`,
       { fallback: "Email failed", maxLength: 500 },
     );
     expect(sanitized).not.toContain(SECRET);
+    expect(sanitized).not.toContain("dXNlcjpwYXNz");
+    expect(sanitized).not.toContain("u:p@");
+    expect(sanitized).not.toContain("sig=1");
+    expect(sanitized).toContain("https://hooks.example.com/wh");
     expect(sanitized).not.toContain("victim@example.com");
     expect(sanitized).not.toContain("abc.def-123");
     expect(sanitized).not.toContain("sk-proj-abcdefghij");

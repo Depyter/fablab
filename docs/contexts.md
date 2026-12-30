@@ -288,8 +288,8 @@ egress controls (Docker/host firewall or egress proxy on self-hosted Convex)
 block loopback, RFC1918, link-local, metadata, and non-public IP connections
 including DNS rebinding; app-level defense-in-depth re-validates every webhook
 URL via `validateWebhookUrl` (`shared/webhook.ts`), enforces
-`redirect: "manual"`, bounds requests with `AbortSignal.timeout`, and sanitizes
-thrown transport errors.
+`redirect: "manual"`, bounds requests with `withAbortableTimeout`, and
+sanitizes thrown transport errors.
 
 Additive ownership notes (changed fields, same owners): `notify` owns the
 `notificationDeliveries` provider-reconciliation aging fields

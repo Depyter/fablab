@@ -27,6 +27,7 @@ import {
 import { writeAudit } from "../../lib/audit";
 import { MAX_DATE_MS } from "../../lib/invariants";
 import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
+import { withAbortableTimeout } from "../../lib/providers/timeout";
 import { truncateUtf16Safe } from "../../lib/text";
 import {
   getWebhookEndpointForDelivery,
@@ -178,11 +179,13 @@ export type WebhookFetchImpl = (
 /**
  * Optional transport override for webhook delivery dispatch. Every send
  * re-validates the URL via `validateWebhookUrl`, enforces `redirect: "manual"`,
- * and bounds requests with `AbortSignal.timeout(webhookTimeoutMs)` as
- * app-level defense-in-depth behind the infrastructure egress firewall/proxy.
+ * and bounds requests with `withAbortableTimeout` (clearing timers and
+ * aborting on settlement) as app-level defense-in-depth behind the
+ * infrastructure egress firewall/proxy.
  */
 export interface WebhookDeliveryTransportOptions {
   fetchImpl?: WebhookFetchImpl;
+  timeoutMs?: number;
 }
 
 let testFetchOverride: WebhookFetchImpl | null = null;
@@ -980,8 +983,8 @@ export async function dispatchDueWebhookDeliveries(
           deliveryId: delivery._id,
           data: parsedPayload,
         });
-      } catch (e) {
-        error = `Invalid delivery payload: ${e instanceof Error ? e.message : String(e)}`;
+      } catch {
+        error = "Invalid delivery payload: malformed JSON";
       }
       if (body !== null) {
         try {
@@ -995,20 +998,28 @@ export async function dispatchDueWebhookDeliveries(
           if (fetchImpl === undefined) {
             throw new Error("fetch is not available");
           }
-          const response = await fetchImpl(targetUrl, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              [WEBHOOK_SIGNATURE_HEADER]: signature,
-              [WEBHOOK_EVENT_HEADER]: delivery.eventType,
-              [WEBHOOK_EVENT_ID_HEADER]: delivery.eventId,
-              [WEBHOOK_DELIVERY_HEADER]: delivery._id,
-            },
-            body,
-            redirect: "manual",
-            signal: AbortSignal.timeout(
-              WEBHOOK_DELIVERY_CONFIG.webhookTimeoutMs,
-            ),
+          const timeoutMs =
+            options.timeoutMs ?? WEBHOOK_DELIVERY_CONFIG.webhookTimeoutMs;
+          const requestBody = body;
+          const requestUrl = targetUrl;
+          const response = await withAbortableTimeout({
+            provider: "webhooks",
+            timeoutMs,
+            message: `Webhook delivery timed out after ${timeoutMs}ms`,
+            operation: (signal) =>
+              fetchImpl(requestUrl, {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  [WEBHOOK_SIGNATURE_HEADER]: signature,
+                  [WEBHOOK_EVENT_HEADER]: delivery.eventType,
+                  [WEBHOOK_EVENT_ID_HEADER]: delivery.eventId,
+                  [WEBHOOK_DELIVERY_HEADER]: delivery._id,
+                },
+                body: requestBody,
+                redirect: "manual",
+                signal,
+              }),
           });
           statusCode = response.status;
           const okStatus = statusCode >= 200 && statusCode < 300;
@@ -1020,10 +1031,16 @@ export async function dispatchDueWebhookDeliveries(
                 : `HTTP ${statusCode}`;
           }
         } catch (e) {
-          error = sanitizeProviderErrorMessage(
-            e instanceof Error ? e.message : String(e),
-            { fallback: "Webhook delivery failed", maxLength: 500 },
-          );
+          const rawError =
+            e instanceof Error
+              ? e.message || e.name
+              : typeof e === "string"
+                ? e
+                : undefined;
+          error = sanitizeProviderErrorMessage(rawError, {
+            fallback: "Webhook delivery failed",
+            maxLength: 500,
+          });
         }
       }
     }

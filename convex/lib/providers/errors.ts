@@ -136,6 +136,25 @@ export interface SanitizeProviderErrorMessageOptions {
  * is preserved verbatim apart from whitespace/control normalization. Empty or
  * non-string input yields the fallback (default "Provider error").
  */
+function redactUrlSecrets(raw: string): string {
+  const trailingMatch = /[.,;)\]}]+$/.exec(raw);
+  const trailing = trailingMatch ? trailingMatch[0] : "";
+  const candidate = trailing ? raw.slice(0, -trailing.length) : raw;
+  try {
+    const parsed = new URL(candidate);
+    return `${parsed.origin}${parsed.pathname}${trailing}`;
+  } catch {
+    return (
+      candidate.replace(/\/\/[^/\s@]+@/, "//").replace(/[?#].*$/, "") + trailing
+    );
+  }
+}
+
+/**
+ * Redact secrets/tokens/PII, URL credentials/query params, and control
+ * characters from provider error text, then bound the UTF-16 length before
+ * persisting to DB/audits or logging.
+ */
 export function sanitizeProviderErrorMessage(
   value: unknown,
   options: SanitizeProviderErrorMessageOptions = {},
@@ -153,10 +172,15 @@ export function sanitizeProviderErrorMessage(
   if (typeof value !== "string") return boundedFallback;
   const redacted = value
     .replace(/\p{Cc}/gu, " ")
+    .replace(/\bhttps?:\/\/[^\s"'<>]+/gi, (match) => redactUrlSecrets(match))
     .replace(/\b(?:re|sk|rk|pk|whsec)[_-][A-Za-z0-9_-]{4,}\b/gi, "[redacted]")
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
     .replace(
-      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|authorization|password)\b(\s*[:=]\s*)[^\s,;]+/gi,
+      /\b(authorization)(\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?[^\s,;]+/gi,
+      "$1$2[redacted]",
+    )
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [redacted]")
+    .replace(
+      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password)\b(\s*[:=]\s*)[^\s,;]+/gi,
       "$1$2[redacted]",
     )
     .replace(

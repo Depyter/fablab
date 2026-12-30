@@ -1,5 +1,5 @@
 // Shared provider timeout validation and AbortController race helper used by
-// OpenAI, Resend, Egress, and DoH adapters.
+// OpenAI, Resend, and outbound webhook adapters.
 import { TransientProviderError } from "./errors";
 
 /** Validate an optional positive finite timeout in milliseconds. */

@@ -5,6 +5,7 @@ import {
   authorizeWebhookDelivery,
   cancelWebhookDelivery,
   claimDueWebhookDeliveries,
+  dispatchDueWebhookDeliveries,
   recordWebhookDeliveryResult,
   setWebhookDeliveryFetchForTests,
   WEBHOOK_DELIVERY_CONFIG,
@@ -376,7 +377,7 @@ describe("webhooks delivery service contract", () => {
     });
     setWebhookDeliveryFetchForTests(async () => {
       throw new Error(
-        "connect failed token=TOPSECRET123 for admin@example.com",
+        "connect failed Authorization: Basic dXNlcjpwYXNz token=TOPSECRET123 https://user:pass@hooks.example.com/wh?key=QUERYSECRET999 for admin@example.com",
       );
     });
     await ctx.t.action(
@@ -386,9 +387,109 @@ describe("webhooks delivery service contract", () => {
     const errRow = await ctx.t.run((c) =>
       c.db.get("webhookDeliveries", secretErrDeliveryId),
     );
+    expect(errRow?.lastError).toContain("Authorization: [redacted]");
     expect(errRow?.lastError).toContain("token=[redacted]");
+    expect(errRow?.lastError).toContain("https://hooks.example.com/wh");
+    expect(errRow?.lastError).not.toContain("dXNlcjpwYXNz");
     expect(errRow?.lastError).not.toContain("TOPSECRET123");
+    expect(errRow?.lastError).not.toContain("QUERYSECRET999");
+    expect(errRow?.lastError).not.toContain("user:pass");
     expect(errRow?.lastError).not.toContain("admin@example.com");
+
+    // Malformed JSON delivery payload never leaks raw payload content.
+    const badPayloadId = await seedDelivery(ctx, {
+      organizationId,
+      endpointId,
+      eventId: "w1ab-bad-json-evt",
+      nextAttemptAt: now + 30_000,
+      payload: "secret=PAYLOAD_SECRET_999 victim@example.com \u0007 broken",
+    });
+    await ctx.t.action(
+      internal.webhooks.delivery.dispatchDueWebhookDeliveries,
+      { limit: 5, now: now + 30_000 },
+    );
+    const badPayloadRow = await ctx.t.run((c) =>
+      c.db.get("webhookDeliveries", badPayloadId),
+    );
+    expect(badPayloadRow?.lastError).toBe(
+      "Invalid delivery payload: malformed JSON",
+    );
+
+    // Non-string object throws use the clean fallback (never "[object Object]"),
+    // and empty-message DOMException preserves its error name ("TimeoutError").
+    const objThrowId = await seedDelivery(ctx, {
+      organizationId,
+      endpointId,
+      eventId: "w1ab-obj-throw-evt",
+      nextAttemptAt: now + 40_000,
+    });
+    setWebhookDeliveryFetchForTests(() =>
+      Promise.reject({ toString: () => "RAW_INTERNAL_DETAIL" }),
+    );
+    await ctx.t.action(
+      internal.webhooks.delivery.dispatchDueWebhookDeliveries,
+      { limit: 5, now: now + 40_000 },
+    );
+    const objThrowRow = await ctx.t.run((c) =>
+      c.db.get("webhookDeliveries", objThrowId),
+    );
+    expect(objThrowRow?.lastError).toBe("Webhook delivery failed");
+
+    const domErrId = await seedDelivery(ctx, {
+      organizationId,
+      endpointId,
+      eventId: "w1ab-dom-err-evt",
+      nextAttemptAt: now + 50_000,
+    });
+    setWebhookDeliveryFetchForTests(async () => {
+      throw new DOMException("", "TimeoutError");
+    });
+    await ctx.t.action(
+      internal.webhooks.delivery.dispatchDueWebhookDeliveries,
+      { limit: 5, now: now + 50_000 },
+    );
+    const domErrRow = await ctx.t.run((c) =>
+      c.db.get("webhookDeliveries", domErrId),
+    );
+    expect(domErrRow?.lastError).toBe("TimeoutError");
+  });
+
+  test("dispatch hard-times-out non-cooperative fetch hangs and aborts signal", async () => {
+    const ctx = await setupUsers();
+    const now = Date.now() + 3_500_000;
+    const { organizationId, endpointId } = await setupWebhookFixture(
+      ctx,
+      "W1ab Timeout Org",
+      "https://webhook.example.com/w1ab-hang",
+    );
+    const hangId = await seedDelivery(ctx, {
+      organizationId,
+      endpointId,
+      eventId: "w1ab-hang-evt",
+      nextAttemptAt: now,
+    });
+    let hangSignalAborted = false;
+    const hangResult = await ctx.t.action((actionCtx) =>
+      dispatchDueWebhookDeliveries(
+        actionCtx,
+        { limit: 5, now },
+        {
+          timeoutMs: 15,
+          fetchImpl: (_input, init) => {
+            init?.signal?.addEventListener("abort", () => {
+              hangSignalAborted = true;
+            });
+            return new Promise<Response>(() => undefined);
+          },
+        },
+      ),
+    );
+    expect(hangResult).toMatchObject({ processed: 1, delivered: 0, failed: 1 });
+    expect(hangSignalAborted).toBe(true);
+    const hangRow = await ctx.t.run((c) =>
+      c.db.get("webhookDeliveries", hangId),
+    );
+    expect(hangRow?.lastError).toMatch(/timed out after 15ms/);
   });
 
   test("cancelWebhookDelivery clamps blank and overlong reasons and rejects missing or mismatched lease tokens", async () => {
