@@ -86,7 +86,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          bun run deploy:preview --preview-alias "$PREVIEW_ALIAS" | tee upload.log
+          bun run deploy:preview --preview-alias "$PREVIEW_ALIAS" 2>&1 | tee upload.log
           preview_url="https://${PREVIEW_ALIAS}-${PREVIEW_HOST_SUFFIX}"
           if ! grep -Fq "Version Preview Alias URL: ${preview_url}" upload.log; then
             echo "::error::Expected Cloudflare preview alias URL ${preview_url} was not emitted in upload.log"
