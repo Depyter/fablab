@@ -5,8 +5,8 @@ import { useMutation } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
 import { type SubmitEvent, useState } from "react";
 import { toast } from "sonner";
-import { cleanErrorMessage } from "@/components/admin/shared/errors";
-import { viewerHasRole } from "@/components/admin/shared/permissions";
+import { FormActions } from "@/components/admin/shared/form-controls";
+import { useAdminAction } from "@/components/admin/shared/use-admin-action";
 import { Button } from "@/components/ui/button";
 import {
   Field,
@@ -15,29 +15,33 @@ import {
   FieldLabel,
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { SettingsQueryCard } from "./settings-card";
+import { SettingsQueryCard, useCanManageSettings } from "./settings-card";
 
+const notifyApi = api.notify;
 type NotificationSettingsData = FunctionReturnType<
-  typeof api.notify.settings.getNotificationSettings
+  typeof notifyApi.settings.getNotificationSettings
 >;
-
 type NotificationPreferencesData = FunctionReturnType<
-  typeof api.notify.preferences.getMyNotificationPreferences
+  typeof notifyApi.preferences.getMyNotificationPreferences
 >;
-
+type CheckboxFieldProps = {
+  id: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  disabled?: boolean;
+  title: string;
+  description: string;
+};
 function minutesToTime(minutes: number): string {
   const safe = Math.min(Math.max(Math.trunc(minutes), 0), 1439);
   const hh = String(Math.floor(safe / 60)).padStart(2, "0");
   const mm = String(safe % 60).padStart(2, "0");
   return `${hh}:${mm}`;
 }
-
 function timeToMinutes(value: string): number | null {
   const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(value.trim());
-  if (!match) return null;
-  return Number(match[1]) * 60 + Number(match[2]);
+  return match ? Number(match[1]) * 60 + Number(match[2]) : null;
 }
-
 function parseOffsets(text: string): Array<number> | null {
   const tokens = text.split(/[,\s]+/).filter((part) => part.length > 0);
   const offsets: Array<number> = [];
@@ -49,7 +53,34 @@ function parseOffsets(text: string): Array<number> | null {
   }
   return offsets;
 }
-
+function CheckboxField({
+  id,
+  checked,
+  onChange,
+  disabled = false,
+  title,
+  description,
+}: CheckboxFieldProps) {
+  return (
+    <label
+      htmlFor={id}
+      className="flex min-h-11 cursor-pointer items-start gap-3"
+    >
+      <input
+        id={id}
+        type="checkbox"
+        className="mt-0.5 size-5 shrink-0 accent-primary disabled:opacity-50"
+        checked={checked}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.checked)}
+      />
+      <span className="grid gap-0.5">
+        <span className="text-sm font-medium">{title}</span>
+        <span className="text-sm text-muted-foreground">{description}</span>
+      </span>
+    </label>
+  );
+}
 function NotificationSettingsFields({
   settings,
   canManage,
@@ -58,8 +89,9 @@ function NotificationSettingsFields({
   canManage: boolean;
 }) {
   const upsertSettings = useMutation(
-    api.notify.settings.upsertNotificationSettings,
+    notifyApi.settings.upsertNotificationSettings,
   );
+  const { pending, run } = useAdminAction();
   const [enabled, setEnabled] = useState(settings.quietHoursEnabled);
   const [startTime, setStartTime] = useState(
     minutesToTime(settings.quietHoursStartMinute),
@@ -70,8 +102,6 @@ function NotificationSettingsFields({
   const [offsetsText, setOffsetsText] = useState(
     settings.reminderOffsetsMinutes.join(", "),
   );
-  const [busy, setBusy] = useState(false);
-
   const handleSave = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     const startMinute = timeToMinutes(startTime);
@@ -85,22 +115,17 @@ function NotificationSettingsFields({
       toast.error("Reminder offsets must be positive whole minutes");
       return;
     }
-    setBusy(true);
-    try {
-      await upsertSettings({
-        quietHoursEnabled: enabled,
-        quietHoursStartMinute: startMinute,
-        quietHoursEndMinute: endMinute,
-        reminderOffsetsMinutes: offsets,
-      });
-      toast.success("Notification settings saved");
-    } catch (err) {
-      toast.error(cleanErrorMessage(err));
-    } finally {
-      setBusy(false);
-    }
+    await run(
+      () =>
+        upsertSettings({
+          quietHoursEnabled: enabled,
+          quietHoursStartMinute: startMinute,
+          quietHoursEndMinute: endMinute,
+          reminderOffsetsMinutes: offsets,
+        }),
+      { successMessage: "Notification settings saved" },
+    );
   };
-
   return (
     <form
       onSubmit={(event) => {
@@ -108,26 +133,14 @@ function NotificationSettingsFields({
       }}
     >
       <FieldGroup>
-        <label
-          htmlFor="quiet-enabled"
-          className="flex min-h-11 cursor-pointer items-start gap-3"
-        >
-          <input
-            id="quiet-enabled"
-            type="checkbox"
-            className="mt-0.5 size-5 shrink-0 accent-primary disabled:opacity-50"
-            checked={enabled}
-            disabled={!canManage}
-            onChange={(event) => setEnabled(event.target.checked)}
-          />
-          <span className="grid gap-0.5">
-            <span className="text-sm font-medium">Enable quiet hours</span>
-            <span className="text-sm text-muted-foreground">
-              Notifications are held during quiet hours and delivered when they
-              end.
-            </span>
-          </span>
-        </label>
+        <CheckboxField
+          id="quiet-enabled"
+          checked={enabled}
+          onChange={setEnabled}
+          disabled={!canManage}
+          title="Enable quiet hours"
+          description="Notifications are held during quiet hours and delivered when they end."
+        />
         <FieldGroup>
           <Field>
             <FieldLabel htmlFor="quiet-start">Quiet hours start</FieldLabel>
@@ -171,76 +184,60 @@ function NotificationSettingsFields({
             Only owners and admins can change notification settings.
           </p>
         ) : null}
-        <div>
-          <Button type="submit" disabled={busy || !canManage}>
-            {busy ? "Saving…" : "Save notification settings"}
-          </Button>
-        </div>
+        <FormActions
+          className="justify-start"
+          pending={pending}
+          submitLabel="Save notification settings"
+          pendingLabel="Saving…"
+          disabled={!canManage}
+        />
       </FieldGroup>
     </form>
   );
 }
-
 export function NotificationSettingsForm() {
-  const settingsQuery = useQuery(
-    convexQuery(api.notify.settings.getNotificationSettings, {}),
+  const query = useQuery(
+    convexQuery(notifyApi.settings.getNotificationSettings, {}),
   );
-  const profileQuery = useQuery(
-    convexQuery(api.identity.profiles.getMyProfile, {}),
-  );
-  const canManage = viewerHasRole(profileQuery.data, ["owner", "admin"]);
-  const settings = settingsQuery.data;
-
+  const canManage = useCanManageSettings();
   return (
     <SettingsQueryCard
       title="Notification settings"
       description="Organization-wide quiet hours and reminder timing. Defaults apply until you save."
-      isPending={settingsQuery.isPending}
-      isError={settingsQuery.isError}
-      error={settingsQuery.error}
+      query={query}
       errorTitle="Couldn’t load notification settings"
-      onRetry={() => void settingsQuery.refetch()}
     >
-      {settings ? (
+      {query.data ? (
         <NotificationSettingsFields
           key="default"
-          settings={settings}
+          settings={query.data}
           canManage={canManage}
         />
       ) : null}
     </SettingsQueryCard>
   );
 }
-
 function MyNotificationPreferencesFields({
   preferences,
 }: {
   preferences: NotificationPreferencesData;
 }) {
   const setPrefs = useMutation(
-    api.notify.preferences.setMyNotificationPreferences,
+    notifyApi.preferences.setMyNotificationPreferences,
   );
+  const { pending, run } = useAdminAction();
   const [remindersOptOut, setRemindersOptOut] = useState(
     preferences.remindersOptOut,
   );
   const [announcementsOptOut, setAnnouncementsOptOut] = useState(
     preferences.announcementsOptOut,
   );
-  const [busy, setBusy] = useState(false);
-
   const handleSave = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    setBusy(true);
-    try {
-      await setPrefs({ remindersOptOut, announcementsOptOut });
-      toast.success("Your notification preferences saved");
-    } catch (err) {
-      toast.error(cleanErrorMessage(err));
-    } finally {
-      setBusy(false);
-    }
+    await run(() => setPrefs({ remindersOptOut, announcementsOptOut }), {
+      successMessage: "Your notification preferences saved",
+    });
   };
-
   return (
     <form
       onSubmit={(event) => {
@@ -249,79 +246,43 @@ function MyNotificationPreferencesFields({
     >
       <FieldGroup>
         <div className="grid gap-4">
-          <label
-            htmlFor="pref-reminders"
-            className="flex min-h-11 cursor-pointer items-start gap-3"
-          >
-            <input
-              id="pref-reminders"
-              type="checkbox"
-              className="mt-0.5 size-5 shrink-0 accent-primary"
-              checked={remindersOptOut}
-              onChange={(event) => setRemindersOptOut(event.target.checked)}
-            />
-            <span className="grid gap-0.5">
-              <span className="text-sm font-medium">
-                Opt out of booking reminders
-              </span>
-              <span className="text-sm text-muted-foreground">
-                You won&apos;t receive upcoming-booking reminder notifications.
-              </span>
-            </span>
-          </label>
-          <label
-            htmlFor="pref-announcements"
-            className="flex min-h-11 cursor-pointer items-start gap-3"
-          >
-            <input
-              id="pref-announcements"
-              type="checkbox"
-              className="mt-0.5 size-5 shrink-0 accent-primary"
-              checked={announcementsOptOut}
-              onChange={(event) => setAnnouncementsOptOut(event.target.checked)}
-            />
-            <span className="grid gap-0.5">
-              <span className="text-sm font-medium">
-                Opt out of announcements
-              </span>
-              <span className="text-sm text-muted-foreground">
-                Organizers&apos; announcements about occurrences you joined
-                won&apos;t be sent to you.
-              </span>
-            </span>
-          </label>
+          <CheckboxField
+            id="pref-reminders"
+            checked={remindersOptOut}
+            onChange={setRemindersOptOut}
+            title="Opt out of booking reminders"
+            description="You won't receive upcoming-booking reminder notifications."
+          />
+          <CheckboxField
+            id="pref-announcements"
+            checked={announcementsOptOut}
+            onChange={setAnnouncementsOptOut}
+            title="Opt out of announcements"
+            description="Organizers' announcements about occurrences you joined won't be sent to you."
+          />
         </div>
         <div>
-          <Button type="submit" variant="outline" disabled={busy}>
-            {busy ? "Saving…" : "Save my preferences"}
+          <Button type="submit" variant="outline" disabled={pending}>
+            {pending ? "Saving…" : "Save my preferences"}
           </Button>
         </div>
       </FieldGroup>
     </form>
   );
 }
-
 export function MyNotificationPreferences() {
-  const prefsQuery = useQuery(
-    convexQuery(api.notify.preferences.getMyNotificationPreferences, {}),
+  const query = useQuery(
+    convexQuery(notifyApi.preferences.getMyNotificationPreferences, {}),
   );
-  const preferences = prefsQuery.data;
-
   return (
     <SettingsQueryCard
       title="My notification preferences"
       description="Only affects notifications sent to you, in this organization."
-      isPending={prefsQuery.isPending}
-      isError={prefsQuery.isError}
-      error={prefsQuery.error}
+      query={query}
       errorTitle="Couldn’t load preferences"
-      onRetry={() => void prefsQuery.refetch()}
     >
-      {preferences ? (
-        <MyNotificationPreferencesFields
-          key="prefs"
-          preferences={preferences}
-        />
+      {query.data ? (
+        <MyNotificationPreferencesFields key="prefs" preferences={query.data} />
       ) : null}
     </SettingsQueryCard>
   );

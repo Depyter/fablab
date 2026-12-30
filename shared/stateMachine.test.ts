@@ -28,13 +28,9 @@ const valid: WorkflowDefinition = {
       { to: "rejected", actors: ["staff", "owner"] },
     ],
   },
-  effects: {
-    "new->review": ["notify-review"],
-    "review->done": ["archive"],
-  },
+  effects: { "new->review": ["notify-review"], "review->done": ["archive"] },
   compensations: { rejected: ["release-hold"] },
 };
-
 describe("shared workflowEngine transition state machine", () => {
   test("terminal state rejects authoritative transitionRules exits", () => {
     const def: WorkflowDefinition = {
@@ -54,20 +50,22 @@ describe("shared workflowEngine transition state machine", () => {
       "transitionRules target 'a' (from 'b') is not in transitions",
     );
   });
-
   test("canTransition enforces rules and fails closed on omitted actor", () => {
-    expect(canTransition(valid, "new", "review")).toBe(false);
-    expect(canTransition(valid, "new", "review", "staff")).toBe(true);
-    expect(canTransition(valid, "new", "review", "owner")).toBe(false);
-    expect(canTransition(valid, "new", "rejected", "owner")).toBe(true);
-    expect(canTransition(valid, "new", "rejected", "member")).toBe(false);
+    for (const [from, to, actor, expected] of [
+      ["new", "review", undefined, false],
+      ["new", "review", "staff", true],
+      ["new", "review", "owner", false],
+      ["new", "rejected", "owner", true],
+      ["new", "rejected", "member", false],
+      ["new", "done", "staff", false],
+      ["review", "done", undefined, true],
+      ["ghost", "done", undefined, false],
+    ] as const) {
+      expect(canTransition(valid, from, to, actor)).toBe(expected);
+    }
     expect(
       evaluateTransition(valid, { from: "new", to: "review" }).reasons,
     ).toEqual(["actor-not-allowed"]);
-    // Sources with rules are authoritative over the transitions graph.
-    expect(canTransition(valid, "new", "done", "staff")).toBe(false);
-    expect(canTransition(valid, "review", "done")).toBe(true);
-    expect(canTransition(valid, "ghost", "done")).toBe(false);
     const openRule: WorkflowDefinition = {
       id: "open",
       states: ["a", "b"],
@@ -77,7 +75,6 @@ describe("shared workflowEngine transition state machine", () => {
     };
     expect(canTransition(openRule, "a", "b")).toBe(true);
   });
-
   test("evaluateTransition returns defensive copies of effects and compensations", () => {
     const allowed = evaluateTransition(valid, {
       from: "new",
@@ -93,7 +90,6 @@ describe("shared workflowEngine transition state machine", () => {
     });
     allowed.effects.push("mutated");
     expect(valid.effects?.["new->review"]).toEqual(["notify-review"]);
-
     const compensated = evaluateTransition(valid, {
       from: "new",
       to: "rejected",
@@ -102,46 +98,44 @@ describe("shared workflowEngine transition state machine", () => {
     expect(compensated.compensations).toEqual(["release-hold"]);
     compensated.compensations.push("mutated");
     expect(valid.compensations?.rejected).toEqual(["release-hold"]);
-
     expect(
-      evaluateTransition(valid, {
-        from: "new",
-        to: "review",
-        actor: "staff",
-      }).reasons,
+      evaluateTransition(valid, { from: "new", to: "review", actor: "staff" })
+        .reasons,
     ).toEqual(["guard-failed:assigned"]);
   });
-
   test("transitionOrThrow returns the target or throws an invalid-transition error", () => {
-    expect(transitionOrThrow(valid, "new", "review", "staff")).toBe("review");
-    expect(transitionOrThrow(valid, "new", "rejected", "owner")).toBe(
-      "rejected",
-    );
-    expect(transitionOrThrow(valid, "review", "done")).toBe("done");
-    expect(() => transitionOrThrow(valid, "new", "review")).toThrow(
-      "Invalid transition in workflow 'intake': new -> review",
-    );
-    expect(() => transitionOrThrow(valid, "new", "done")).toThrow(
-      "Invalid transition in workflow 'intake': new -> done",
-    );
+    for (const [from, to, actor, expected] of [
+      ["new", "review", "staff", "review"],
+      ["new", "rejected", "owner", "rejected"],
+      ["review", "done", undefined, "done"],
+    ] as const) {
+      expect(transitionOrThrow(valid, from, to, actor)).toBe(expected);
+    }
+    for (const [from, to, message] of [
+      [
+        "new",
+        "review",
+        "Invalid transition in workflow 'intake': new -> review",
+      ],
+      ["new", "done", "Invalid transition in workflow 'intake': new -> done"],
+    ] as const) {
+      expect(() => transitionOrThrow(valid, from, to)).toThrow(message);
+    }
     expect(() => transitionOrThrow(valid, "ghost", "done")).toThrow(
       /Invalid transition in workflow 'intake': ghost -> done/,
     );
   });
-
   test("isTerminalState and isPaymentState respect optional declarations", () => {
-    expect(isTerminalState(valid, "done")).toBe(true);
-    expect(isTerminalState(valid, "rejected")).toBe(true);
-    expect(isTerminalState(valid, "new")).toBe(false);
-    expect(isTerminalState(valid, "review")).toBe(false);
-    expect(isTerminalState(valid, "ghost")).toBe(false);
-
-    expect(isPaymentState(valid, "done")).toBe(true);
-    expect(isPaymentState(valid, "new")).toBe(false);
-    expect(isPaymentState(valid, "review")).toBe(false);
-    expect(isPaymentState(valid, "rejected")).toBe(false);
-    expect(isPaymentState(valid, "ghost")).toBe(false);
-
+    for (const [state, terminal, payment] of [
+      ["done", true, true],
+      ["rejected", true, false],
+      ["new", false, false],
+      ["review", false, false],
+      ["ghost", false, false],
+    ] as const) {
+      expect(isTerminalState(valid, state)).toBe(terminal);
+      expect(isPaymentState(valid, state)).toBe(payment);
+    }
     const minimal: WorkflowDefinition = {
       id: "cyclic",
       states: ["a", "b"],
@@ -151,7 +145,6 @@ describe("shared workflowEngine transition state machine", () => {
     expect(isTerminalState(minimal, "a")).toBe(false);
     expect(isPaymentState(minimal, "a")).toBe(false);
   });
-
   test("warns on unreachable states and non-terminal dead ends while staying valid", () => {
     const def: WorkflowDefinition = {
       id: "warnings",
@@ -163,15 +156,13 @@ describe("shared workflowEngine transition state machine", () => {
     const v = validateWorkflowDefinition(def);
     expect(v.valid).toBe(true);
     expect(v.errors).toEqual([]);
-    expect(v.warnings).toContain(
+    for (const warning of [
       "state 'orphan' is unreachable from initial 'start'",
-    );
-    expect(v.warnings).toContain(
       "state 'dead' has no outgoing transitions and is not declared terminal",
-    );
-    expect(v.warnings).toContain(
       "state 'orphan' has no outgoing transitions and is not declared terminal",
-    );
+    ]) {
+      expect(v.warnings).toContain(warning);
+    }
     expect(buildWorkflow(def)).toBe(def);
   });
 });

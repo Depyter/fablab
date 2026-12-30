@@ -3,9 +3,7 @@ import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
 import { useState } from "react";
-import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import { plural } from "@/components/admin/shared/format";
-import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import { Button } from "@/components/ui/button";
 import { formatPeso, milliToUnits } from "./format";
 import {
@@ -26,7 +24,7 @@ import {
   materialCostPerUnitCents,
   materialStockMilli,
 } from "./inventory-types";
-import { LoadingRows } from "./shared";
+import { ListCard, ListState, ListToolbar } from "./shared";
 
 function ResourceInventoryPanel() {
   const [createOpen, setCreateOpen] = useState(false);
@@ -38,37 +36,29 @@ function ResourceInventoryPanel() {
 
   return (
     <div className="grid content-start gap-4">
-      <div className="flex items-center justify-between gap-3">
-        <p className="min-w-0 text-sm text-muted-foreground">
-          {query.data
+      <ListToolbar
+        summary={
+          query.data
             ? plural(resources.length, "resource")
-            : "Machines, rooms, and tools."}
-        </p>
-        <Button onClick={() => setCreateOpen(true)}>
-          <Plus aria-hidden="true" /> New resource
-        </Button>
-      </div>
-      {query.isPending ? (
-        <LoadingRows rows={4} />
-      ) : query.error ? (
-        <ErrorState
-          title="Couldn’t load this list"
-          message={cleanErrorMessage(query.error)}
-          onRetry={() => void query.refetch()}
-        />
-      ) : resources.length === 0 ? (
-        <EmptyState
-          framed
-          title="No resources yet"
-          description="Add a machine or room that members can book."
-        />
-      ) : (
-        <div className="overflow-hidden rounded-2xl border border-border bg-card">
-          <div className="border-b border-border px-4 pt-4 pb-3.5 sm:px-5">
-            <h2 className="text-base font-semibold tracking-tight">
-              Resources
-            </h2>
-          </div>
+            : "Machines, rooms, and tools."
+        }
+        action={
+          <Button onClick={() => setCreateOpen(true)}>
+            <Plus aria-hidden="true" /> New resource
+          </Button>
+        }
+      />
+      <ListState
+        isPending={query.isPending}
+        error={query.error}
+        onRetry={() => void query.refetch()}
+        isEmpty={resources.length === 0}
+        empty={{
+          title: "No resources yet",
+          description: "Add a machine or room that members can book.",
+        }}
+      >
+        <ListCard title="Resources">
           <ul className="divide-y divide-border">
             {resources.map((resource) => (
               <li
@@ -107,8 +97,8 @@ function ResourceInventoryPanel() {
               </li>
             ))}
           </ul>
-        </div>
-      )}
+        </ListCard>
+      </ListState>
 
       <CreateResourceDialog open={createOpen} onOpenChange={setCreateOpen} />
       <ResourceSheet
@@ -145,37 +135,30 @@ function MaterialInventoryPanel() {
 
   return (
     <div className="grid content-start gap-4">
-      <div className="flex items-center justify-between gap-3">
-        <p className="min-w-0 text-sm text-muted-foreground">
-          {query.data
+      <ListToolbar
+        summary={
+          query.data
             ? plural(materials.length, "material")
-            : "Consumables with stock levels."}
-        </p>
-        <Button onClick={() => setCreateOpen(true)}>
-          <Plus aria-hidden="true" /> New material
-        </Button>
-      </div>
-      {query.isPending ? (
-        <LoadingRows rows={4} />
-      ) : query.error ? (
-        <ErrorState
-          title="Couldn’t load this list"
-          message={cleanErrorMessage(query.error)}
-          onRetry={() => void query.refetch()}
-        />
-      ) : materials.length === 0 ? (
-        <EmptyState
-          framed
-          title="No materials yet"
-          description="Track sheet goods, filaments, and other consumables here."
-        />
-      ) : (
-        <div className="overflow-hidden rounded-2xl border border-border bg-card">
-          <div className="border-b border-border px-4 pt-4 pb-3.5 sm:px-5">
-            <h2 className="text-base font-semibold tracking-tight">
-              Materials
-            </h2>
-          </div>
+            : "Consumables with stock levels."
+        }
+        action={
+          <Button onClick={() => setCreateOpen(true)}>
+            <Plus aria-hidden="true" /> New material
+          </Button>
+        }
+      />
+      <ListState
+        isPending={query.isPending}
+        error={query.error}
+        onRetry={() => void query.refetch()}
+        isEmpty={materials.length === 0}
+        empty={{
+          title: "No materials yet",
+          description:
+            "Track sheet goods, filaments, and other consumables here.",
+        }}
+      >
+        <ListCard title="Materials">
           <ul className="divide-y divide-border">
             {materials.map((material) => {
               const currentStock = materialStockMilli(material);
@@ -231,8 +214,8 @@ function MaterialInventoryPanel() {
               );
             })}
           </ul>
-        </div>
-      )}
+        </ListCard>
+      </ListState>
 
       <CreateMaterialDialog open={createOpen} onOpenChange={setCreateOpen} />
       <AdjustStockDialog

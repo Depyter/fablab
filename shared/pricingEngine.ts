@@ -1,7 +1,5 @@
-// Generic price-book quoting in integer centavos.
-// A price book is data (items + variants); quotePriceBook is a pure function
-// with exact integer arithmetic (rounding only where documented).
-
+// Generic price-book quoting in integer centavos. A price book is data
+// (items + variants); quotePriceBook is pure exact-integer arithmetic.
 import {
   assertCents,
   assertSafeMoney,
@@ -15,36 +13,29 @@ import {
   timeRateCostCentsForMs,
   unitToMinutes,
 } from "./money";
-
-/**
- * Exact basis-point amount: round-half-up(amountCents * bp / 10_000) using BigInt.
- * Avoids float64 precision drift and intermediate overflow for safe integer inputs.
- */
+import { findNamedVariant } from "./primitives";
 export function applyBasisPoints(amountCents: number, bp: number): number {
-  const amount = assertSafeMoney(amountCents, "amountCents");
-  assertBp(bp, "bp");
-  return mulDivRoundHalfUp(amount, bp, 10_000);
+  return mulDivRoundHalfUp(
+    assertSafeMoney(amountCents, "amountCents"),
+    assertBp(bp, "bp"),
+    10_000,
+  );
 }
-
-/**
- * Exact tax-exclusive amount: round-half-up(netCents * bp / 10_000) using BigInt.
- * Allows tax basis points in [0, 100_000] and throws only if the rounded result
- * exceeds the safe integer range.
- */
+/** Tax-exclusive amount; allows tax bp in [0, 100_000]. */
 export function taxExclusiveCents(netCents: number, bp: number): number {
-  const net = assertSafeMoney(netCents, "netCents");
-  assertTaxBp(bp);
-  return mulDivRoundHalfUp(net, bp, 10_000);
+  return mulDivRoundHalfUp(
+    assertSafeMoney(netCents, "netCents"),
+    assertTaxBp(bp),
+    10_000,
+  );
 }
-
-export interface FlatPriceItem {
+export type FlatPriceItem = {
   id: string;
   kind: "flat";
   amountCents: number;
   variants?: Array<{ name: string; amountCents: number }>;
-}
-
-export interface TimePriceItem {
+};
+export type TimePriceItem = {
   id: string;
   kind: "time";
   setupFeeCents: number;
@@ -56,50 +47,36 @@ export interface TimePriceItem {
     timeRateCents: number;
     unitName?: TimeUnit;
   }>;
-}
-
+};
 export type PriceItem = FlatPriceItem | TimePriceItem;
-
-export interface PriceBook {
-  id: string;
-  currency: string; // e.g. "PHP" — amounts are always minor units (centavos for PHP)
-  items: PriceItem[];
-}
-
-export interface MaterialLine {
-  /** Price per one whole unit, in centavos. */
+export type PriceBook = { id: string; currency: string; items: PriceItem[] };
+export type MaterialLine = {
   unitPriceCents: number;
-  /** Quantity in thousandths of a unit (e.g. 1500 = 1.5 units) — keeps math integral. */
+  /** Thousandths of a unit (1500 = 1.5 units). */
   quantityMilli: number;
-}
-
-export interface QuoteSelection {
+};
+export type QuoteSelection = {
   itemId: string;
   variant?: string | null;
-  /** Participants/tickets for this line (default 1). Multiplies base+time; materials are totals as given. */
   quantity?: number;
-  durationMinutes?: number; // required for "time" items unless durationMs is supplied
-  /** Exact integer duration in milliseconds (preferred over durationMinutes for epoch spans). */
+  durationMinutes?: number;
   durationMs?: number;
   materials?: MaterialLine[];
-}
-
-export interface QuoteLine {
+};
+export type QuoteLine = {
   itemId: string;
   variant: string | null;
   quantity: number;
-  baseFeeCents: number; // per-unit flat amount, or setup fee for time items
-  timeCostCents: number; // per-unit time cost
-  materialCostCents: number; // total for the selection (not per-unit)
+  baseFeeCents: number;
+  timeCostCents: number;
+  materialCostCents: number;
   lineTotalCents: number;
-}
-
-export interface TaxSpec {
+};
+export type TaxSpec = {
   rateBp: number;
-  /** true: prices already include tax (tax portion carved out). false: tax added on top. */
+  /** true: prices include tax; false: tax added on top. */
   inclusive?: boolean;
-}
-
+};
 export type Coupon =
   | {
       code: string;
@@ -115,10 +92,8 @@ export type Coupon =
       minSubtotalCents?: number;
       maxDiscountCents?: number;
     };
-
-export interface Quote {
+export type Quote = {
   currency: string;
-  /** Minor-unit exponent of the currency (PHP=2, JPY=0, KWD=3). */
   exponent: number;
   lines: QuoteLine[];
   subtotalCents: number;
@@ -127,17 +102,14 @@ export interface Quote {
   skippedCoupons: Array<{ code: string; reason: "below-minimum" }>;
   discountBp: number;
   discountCents: number;
-  /** Subtotal after coupons and bp discount, before tax. */
   netCents: number;
   taxBp: number;
   taxCents: number;
-  /** Grand total: net + tax (exclusive) or net (inclusive, tax carved out). */
   totalCents: number;
   depositBp: number;
   depositCents: number;
   balanceDueCents: number;
-}
-
+};
 function assertBpValue(value: number, field: string, max: number): number {
   if (!Number.isInteger(value) || value < 0 || value > max) {
     throw new Error(
@@ -146,15 +118,10 @@ function assertBpValue(value: number, field: string, max: number): number {
   }
   return value;
 }
-
-function assertBp(value: number, field: string): number {
-  return assertBpValue(value, field, 10_000);
-}
-
-function assertTaxBp(value: number): number {
-  return assertBpValue(value, "tax rateBp", 100_000);
-}
-
+const assertBp = (value: number, field: string) =>
+  assertBpValue(value, field, 10_000);
+const assertTaxBp = (value: number) =>
+  assertBpValue(value, "tax rateBp", 100_000);
 function materialCostCents(materials: MaterialLine[] | undefined): number {
   let total = 0;
   for (const m of materials ?? []) {
@@ -165,12 +132,14 @@ function materialCostCents(materials: MaterialLine[] | undefined): number {
       );
     }
     const product = safeMulMoney(unitPrice, m.quantityMilli, "material cost");
-    const lineCost = mulDivRoundHalfUp(product, 1, 1000);
-    total = safeAddMoney(total, lineCost, "material cost total");
+    total = safeAddMoney(
+      total,
+      mulDivRoundHalfUp(product, 1, 1000),
+      "material cost total",
+    );
   }
   return total;
 }
-
 function evaluateCoupons(
   subtotalCents: number,
   coupons: Coupon[],
@@ -183,8 +152,9 @@ function evaluateCoupons(
     if (typeof coupon.code !== "string" || coupon.code.trim().length === 0) {
       throw new Error("coupon code must be a non-empty string");
     }
-    if (seen.has(coupon.code))
+    if (seen.has(coupon.code)) {
       throw new Error(`duplicate coupon code: ${coupon.code}`);
+    }
     seen.add(coupon.code);
     let value:
       | { kind: "percent"; valueBp: number }
@@ -210,8 +180,9 @@ function evaluateCoupons(
     }
     const min = coupon.minSubtotalCents ?? 0;
     assertCents(min, "minSubtotalCents");
-    if (coupon.maxDiscountCents !== undefined)
+    if (coupon.maxDiscountCents !== undefined) {
       assertCents(coupon.maxDiscountCents, "maxDiscountCents");
+    }
     if (subtotalCents < min) {
       skippedCoupons.push({ code: coupon.code, reason: "below-minimum" });
       continue;
@@ -220,8 +191,9 @@ function evaluateCoupons(
       value.kind === "percent"
         ? applyBasisPoints(subtotalCents, value.valueBp)
         : value.amountCents;
-    if (coupon.maxDiscountCents !== undefined)
+    if (coupon.maxDiscountCents !== undefined) {
       discount = Math.min(discount, coupon.maxDiscountCents);
+    }
     evaluated.push({
       code: coupon.code,
       discountCents: Math.min(discount, subtotalCents),
@@ -244,30 +216,18 @@ function evaluateCoupons(
     (sum, e) => safeAddMoney(sum, e.discountCents, "stacked coupon discount"),
     0,
   );
-  const couponDiscountCents = Math.min(subtotalCents, stackedTotal);
   return {
-    couponDiscountCents,
+    couponDiscountCents: Math.min(subtotalCents, stackedTotal),
     appliedCoupons: evaluated.map((e) => e.code),
     skippedCoupons,
   };
 }
-
 function assertKnownItemKind(item: PriceItem): void {
   const kind: unknown = (item as { kind?: unknown }).kind;
   if (kind !== "flat" && kind !== "time") {
     throw new Error(`unknown price item kind: ${String(kind)}`);
   }
 }
-
-function findVariant<T extends { name: string }>(
-  variants: ReadonlyArray<T> | undefined,
-  variantName: string | null,
-): T | undefined {
-  return variantName
-    ? variants?.find((variant) => variant.name === variantName)
-    : undefined;
-}
-
 function timeCostCentsForSelection(
   selection: QuoteSelection,
   itemId: string,
@@ -291,7 +251,6 @@ function timeCostCentsForSelection(
   }
   return timeRateCostCents(rateCents, minutes, unitName);
 }
-
 function priceSelection(
   selection: QuoteSelection,
   byId: Map<string, PriceItem>,
@@ -306,17 +265,11 @@ function priceSelection(
     );
   }
   const matCost = materialCostCents(selection.materials);
-
   if (item.kind === "flat") {
-    const variant = findVariant(item.variants, variantName);
+    const variant = findNamedVariant(item.variants, variantName);
     const baseFeeCents = assertCents(
       variant ? variant.amountCents : item.amountCents,
       "amountCents",
-    );
-    const lineTotalCents = safeAddMoney(
-      safeMulMoney(baseFeeCents, quantity, "flat line total"),
-      matCost,
-      "flat line total",
     );
     return {
       itemId: item.id,
@@ -325,13 +278,14 @@ function priceSelection(
       baseFeeCents,
       timeCostCents: 0,
       materialCostCents: matCost,
-      lineTotalCents,
+      lineTotalCents: safeAddMoney(
+        safeMulMoney(baseFeeCents, quantity, "flat line total"),
+        matCost,
+        "flat line total",
+      ),
     };
   }
-
-  // Unknown/non-Default variant names fall back to base (legacy behavior);
-  // when a variant is found its shape/fields are validated below.
-  const variant = findVariant(item.variants, variantName);
+  const variant = findNamedVariant(item.variants, variantName);
   const setupFeeCents = assertCents(
     variant ? variant.setupFeeCents : item.setupFeeCents,
     "setupFeeCents",
@@ -342,22 +296,16 @@ function priceSelection(
   );
   unitToMinutes(item.unitName);
   if (variant?.unitName !== undefined) unitToMinutes(variant.unitName);
-  const effectiveUnitName = variant?.unitName ?? item.unitName;
   const timeCostCents = timeCostCentsForSelection(
     selection,
     item.id,
     rateCents,
-    effectiveUnitName,
+    variant?.unitName ?? item.unitName,
   );
   const perUnitCents = safeAddMoney(
     setupFeeCents,
     timeCostCents,
     "time line unit total",
-  );
-  const lineTotalCents = safeAddMoney(
-    safeMulMoney(perUnitCents, quantity, "time line total"),
-    matCost,
-    "time line total",
   );
   return {
     itemId: item.id,
@@ -366,79 +314,13 @@ function priceSelection(
     baseFeeCents: setupFeeCents,
     timeCostCents,
     materialCostCents: matCost,
-    lineTotalCents,
+    lineTotalCents: safeAddMoney(
+      safeMulMoney(perUnitCents, quantity, "time line total"),
+      matCost,
+      "time line total",
+    ),
   };
 }
-
-function finalizeQuote(
-  book: PriceBook,
-  request: {
-    coupons?: Coupon[];
-    couponsStack?: boolean;
-    tax?: TaxSpec;
-  },
-  lines: QuoteLine[],
-  discountBp: number,
-  depositBp: number,
-): Quote {
-  let subtotalCents = 0;
-  for (const line of lines) {
-    subtotalCents = safeAddMoney(
-      subtotalCents,
-      line.lineTotalCents,
-      "subtotalCents",
-    );
-  }
-  // Order: subtotal -> coupons -> bp discount -> tax -> deposit (on grand total).
-  const couponEval = evaluateCoupons(
-    subtotalCents,
-    request.coupons ?? [],
-    request.couponsStack ?? false,
-  );
-  const afterCoupons = assertSafeMoney(
-    subtotalCents - couponEval.couponDiscountCents,
-    "afterCoupons",
-  );
-  const discountCents = applyBasisPoints(afterCoupons, discountBp);
-  const netCents = assertSafeMoney(afterCoupons - discountCents, "netCents");
-
-  const taxBp = request.tax ? assertTaxBp(request.tax.rateBp) : 0;
-  let taxCents = 0;
-  let totalCents = netCents;
-  if (request.tax && taxBp > 0) {
-    if (request.tax.inclusive) {
-      taxCents = mulDivRoundHalfUp(netCents, taxBp, 10_000 + taxBp);
-    } else {
-      taxCents = taxExclusiveCents(netCents, taxBp);
-      totalCents = safeAddMoney(netCents, taxCents, "tax-exclusive total");
-    }
-  }
-  const depositCents = applyBasisPoints(totalCents, depositBp);
-  const balanceDueCents = assertSafeMoney(
-    totalCents - depositCents,
-    "balanceDueCents",
-  );
-
-  return {
-    currency: book.currency,
-    exponent: currencyExponent(book.currency),
-    lines,
-    subtotalCents,
-    couponDiscountCents: couponEval.couponDiscountCents,
-    appliedCoupons: couponEval.appliedCoupons,
-    skippedCoupons: couponEval.skippedCoupons,
-    discountBp,
-    discountCents,
-    netCents,
-    taxBp,
-    taxCents,
-    totalCents,
-    depositBp,
-    depositCents,
-    balanceDueCents,
-  };
-}
-
 export function quotePriceBook(
   book: PriceBook,
   request: {
@@ -458,26 +340,62 @@ export function quotePriceBook(
   const discountBp = assertBp(request.discountBp ?? 0, "discountBp");
   const depositBp = assertBp(request.depositBp ?? 0, "depositBp");
   const byId = new Map(book.items.map((i) => [i.id, i]));
-  if (byId.size !== book.items.length)
+  if (byId.size !== book.items.length) {
     throw new Error(`price book '${book.id}' has duplicate item ids`);
+  }
   for (const item of book.items) assertKnownItemKind(item);
-
-  const lines = request.selections.map((selection) =>
-    priceSelection(selection, byId),
+  const lines = request.selections.map((s) => priceSelection(s, byId));
+  const subtotalCents = lines.reduce(
+    (sum, line) => safeAddMoney(sum, line.lineTotalCents, "subtotalCents"),
+    0,
   );
-  return finalizeQuote(book, request, lines, discountBp, depositBp);
+  // Order: subtotal -> coupons -> bp discount -> tax -> deposit (on grand total).
+  const couponEval = evaluateCoupons(
+    subtotalCents,
+    request.coupons ?? [],
+    request.couponsStack ?? false,
+  );
+  const afterCoupons = assertSafeMoney(
+    subtotalCents - couponEval.couponDiscountCents,
+    "afterCoupons",
+  );
+  const discountCents = applyBasisPoints(afterCoupons, discountBp);
+  const netCents = assertSafeMoney(afterCoupons - discountCents, "netCents");
+  const taxBp = request.tax ? assertTaxBp(request.tax.rateBp) : 0;
+  let taxCents = 0;
+  let totalCents = netCents;
+  if (request.tax && taxBp > 0) {
+    if (request.tax.inclusive) {
+      taxCents = mulDivRoundHalfUp(netCents, taxBp, 10_000 + taxBp);
+    } else {
+      taxCents = taxExclusiveCents(netCents, taxBp);
+      totalCents = safeAddMoney(netCents, taxCents, "tax-exclusive total");
+    }
+  }
+  const depositCents = applyBasisPoints(totalCents, depositBp);
+  return {
+    currency: book.currency,
+    exponent: currencyExponent(book.currency),
+    lines,
+    subtotalCents,
+    couponDiscountCents: couponEval.couponDiscountCents,
+    appliedCoupons: couponEval.appliedCoupons,
+    skippedCoupons: couponEval.skippedCoupons,
+    discountBp,
+    discountCents,
+    netCents,
+    taxBp,
+    taxCents,
+    totalCents,
+    depositBp,
+    depositCents,
+    balanceDueCents: assertSafeMoney(
+      totalCents - depositCents,
+      "balanceDueCents",
+    ),
+  };
 }
-
-// ---------------------------------------------------------------------------
-// Refunds and allocation
-// ---------------------------------------------------------------------------
-
-export interface RefundTier {
-  /** Tier applies while now is at least this many minutes before the event start. */
-  minMinutesBefore: number;
-  refundBp: number;
-}
-
+export type RefundTier = { minMinutesBefore: number; refundBp: number };
 function assertSafeTimestamp(value: number, field: string): number {
   if (!Number.isSafeInteger(value)) {
     throw new Error(
@@ -486,7 +404,6 @@ function assertSafeTimestamp(value: number, field: string): number {
   }
   return value;
 }
-
 export function computeRefund(args: {
   paidCents: number;
   eventStartTime: number;
@@ -507,29 +424,26 @@ export function computeRefund(args: {
       );
     }
     assertBp(t.refundBp, "refundBp");
-    if (seen.has(t.minMinutesBefore))
+    if (seen.has(t.minMinutesBefore)) {
       throw new Error(`duplicate refund tier threshold ${t.minMinutesBefore}`);
+    }
     seen.add(t.minMinutesBefore);
   }
-  const sorted = [...args.tiers].sort(
-    (a, b) => b.minMinutesBefore - a.minMinutesBefore,
-  );
   const minutesBefore = (eventStartTime - now) / 60_000;
-  const tier = sorted.find((t) => minutesBefore >= t.minMinutesBefore) ?? null;
+  const tier =
+    [...args.tiers]
+      .sort((a, b) => b.minMinutesBefore - a.minMinutesBefore)
+      .find((t) => minutesBefore >= t.minMinutesBefore) ?? null;
   const refundCents = tier
     ? applyBasisPoints(args.paidCents, tier.refundBp)
     : 0;
-  const forfeitCents = assertSafeMoney(
-    args.paidCents - refundCents,
-    "forfeitCents",
-  );
-  return { refundCents, forfeitCents, tier };
+  return {
+    refundCents,
+    forfeitCents: assertSafeMoney(args.paidCents - refundCents, "forfeitCents"),
+    tier,
+  };
 }
-
-/**
- * Split `totalCents` across weights by largest remainder (exact, deterministic;
- * ties go to the lowest index). Result always sums to totalCents.
- */
+/** Split `totalCents` by largest remainder; ties go to the lowest index. */
 export function allocateCents(
   totalCents: number,
   weights: ReadonlyArray<number>,
@@ -537,8 +451,9 @@ export function allocateCents(
   assertCents(totalCents, "totalCents");
   if (weights.length === 0) throw new Error("weights must not be empty");
   for (const w of weights) {
-    if (!Number.isSafeInteger(w) || w < 0)
+    if (!Number.isSafeInteger(w) || w < 0) {
       throw new Error(`weights must be non-negative safe integers, got ${w}`);
+    }
   }
   const totalWeight = weights.reduce((s, w) => s + BigInt(w), 0n);
   if (totalWeight === 0n)
@@ -562,9 +477,8 @@ export function allocateCents(
   for (const { i } of order) {
     if (allocated >= total) break;
     const current = result[i];
-    if (current === undefined) {
+    if (current === undefined)
       throw new Error(`allocation index out of range: ${i}`);
-    }
     result[i] = current + 1n;
     allocated += 1n;
   }

@@ -5,11 +5,9 @@ import { getResendConfig } from "./lib/config";
 import { createResendClient } from "./notify/resend";
 
 const MAX_RESEND_WEBHOOK_BYTES = 262_144;
-
 const http = httpRouter();
 
-// Register auth routes lazily so Convex module analysis does not require
-// runtime secrets (`BETTER_AUTH_SECRET`, `CURRENT_SITE_URL`) during deploy.
+// Lazy auth route registration so deploy analysis needs no runtime secrets.
 authComponent.registerRoutesLazy(http, createAuth);
 
 async function readBodyWithinLimit(
@@ -50,13 +48,8 @@ async function readBodyWithinLimit(
   return { ok: true, raw: new TextDecoder().decode(combined) };
 }
 
-/**
- * The Resend component verifies Svix signatures through `standardwebhooks`
- * and then runs its mutation callback. Signature/header/timestamp failures and
- * malformed JSON bodies are verification errors (400); failures after a valid
- * verified payload (e.g. the component mutation or callback failing) are
- * internal errors (500).
- */
+// Resend/Svix verification failures and malformed JSON are 400; failures after
+// a verified payload (component mutation/callback) are 500.
 function isWebhookVerificationError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   if (
@@ -75,10 +68,7 @@ function isWebhookVerificationError(error: unknown): boolean {
   );
 }
 
-// Resend delivery-event webhook. Verification and parsing happen inside the
-// Resend component; return generic errors without leaking configuration or
-// verification details. A fresh client is built per request so the current
-// webhook secret is used (rotation does not require an isolate reload).
+// Fresh client per request so webhook secret rotation takes effect immediately.
 http.route({
   path: "/resend-webhook",
   method: "POST",
@@ -87,8 +77,7 @@ http.route({
       return new Response("Not found", { status: 404 });
     }
 
-    // Fast path for a valid content-length; malformed/negative/missing headers
-    // are ignored and the actual streamed body is still enforced below.
+    // Content-length fast path; streamed body is still enforced below.
     const contentLength = req.headers.get("content-length");
     if (contentLength !== null) {
       const trimmedLength = contentLength.trim();

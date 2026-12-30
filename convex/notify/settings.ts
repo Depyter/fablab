@@ -1,7 +1,4 @@
-// Notify: org notification settings as data (quiet hours, reminder
-// offsets). Defaults are used when an org has not configured rows yet.
-// Thin endpoints: authz + args validators; domain logic and table access live
-// in service/settings.ts.
+// Notify org settings endpoints (thin wrappers over service).
 import { v } from "convex/values";
 import { internalMutation } from "../_generated/server";
 import {
@@ -17,7 +14,6 @@ import {
   upsertNotificationSettingsForOrg,
 } from "./service/settings";
 
-export type { OrgNotificationSettings } from "./service/settings";
 export {
   DEFAULT_NOTIFICATION_SETTINGS,
   getNotificationSettingsForOrg as getSettingsOrDefaults,
@@ -33,7 +29,6 @@ export const getNotificationSettings = authzQuery({
   },
 });
 
-/** Internal continuation for truncated quiet-hours retroactive recompute. */
 export const continueQuietDeferredRecompute = internalMutation({
   args: {
     organizationId: v.id("organizations"),

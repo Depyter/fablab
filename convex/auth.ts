@@ -22,34 +22,33 @@ import {
 
 type BetterAuthPlugin = NonNullable<BetterAuthOptions["plugins"]>[number];
 
-const RATE_LIMIT_DATABASE = {
-  enabled: true,
-  storage: "database" as const,
-};
-
+const RATE_LIMIT_DATABASE = { enabled: true, storage: "database" as const };
 const EMAIL_PASSWORD_COMMON = {
   requireEmailVerification: false,
   autoSignIn: true,
   minPasswordLength: 8,
 };
+const RATE_LIMIT_EXEMPT = {
+  "/convex/token": false,
+  "/convex/jwks": false,
+  "/convex/.well-known/openid-configuration": false,
+  "/get-session": false,
+  "/jwks": false,
+  "/sign-out": false,
+} as const;
 
 const authfunctions: AuthFunctions = internal.auth;
 
 export const authComponent = createClient<DataModel, typeof authSchema>(
   components.betterAuth,
   {
-    local: {
-      schema: authSchema,
-    },
+    local: { schema: authSchema },
     authFunctions: authfunctions,
     triggers: {
       user: {
+        // Sync userProfile idempotently. Platform-admin bootstrap is an explicit
+        // verified-email allowlist server-side; Better Auth roles grant nothing.
         onCreate: async (ctx, user) => {
-          // Sync the Convex userProfile (idempotent upsert). Platform admin
-          // bootstrap is explicit, email-allowlisted, and requires a verified
-          // email (`emailVerified === true`) server-side inside the mutation
-          // (PLATFORM_ADMIN_EMAILS); Better Auth roles never grant app
-          // privileges.
           await ctx.runMutation(
             internal.identity.profiles.upsertProfileFromAuthUser,
             {
@@ -76,9 +75,7 @@ export const authComponent = createClient<DataModel, typeof authSchema>(
         onDelete: async (ctx, user) => {
           await ctx.runMutation(
             internal.identity.profiles.suspendProfileOnAuthDelete,
-            {
-              authUserId: user._id,
-            },
+            { authUserId: user._id },
           );
         },
       },
@@ -86,71 +83,56 @@ export const authComponent = createClient<DataModel, typeof authSchema>(
   },
 );
 
-/**
- * Pure, env-free Better Auth options used only for schema/adapter generation
- * inside the isolated `convex/betterAuth` component (where app secrets like
- * `BETTER_AUTH_SECRET` are intentionally unavailable). Keeps
- * `rateLimit.storage: "database"` and `convex({ authConfig })` so
- * `getAuthTables` preserves the exact schema and unique `rateLimit.key` index.
- */
-export const createAuthSchemaOptions = (ctx: GenericCtx<DataModel>) => {
-  return {
+// Env-free options for schema/adapter generation inside convex/betterAuth.
+// Keeps rateLimit.storage "database" and convex({ authConfig }) so getAuthTables
+// preserves the schema and unique rateLimit.key index.
+export const createAuthSchemaOptions = (ctx: GenericCtx<DataModel>) =>
+  ({
     database: authComponent.adapter(ctx),
     rateLimit: RATE_LIMIT_DATABASE,
-    emailAndPassword: {
-      enabled: true,
-      ...EMAIL_PASSWORD_COMMON,
-    },
+    emailAndPassword: { enabled: true, ...EMAIL_PASSWORD_COMMON },
     socialProviders: {
-      google: {
-        clientId: "",
-        prompt: "select_account" as const,
-      },
+      google: { clientId: "", prompt: "select_account" as const },
     },
     plugins: [convex({ authConfig })],
-  } satisfies BetterAuthOptions;
-};
+  }) satisfies BetterAuthOptions;
 
-/**
- * Match a candidate redirect origin against an origin pattern (exact origin or
- * `*` wildcard within host labels, e.g.
- * `https://pr-*-fablab-preview.acabalharleyvan.workers.dev`). Wildcards never
- * cross `.` or `/` boundaries so a subdomain wildcard cannot match arbitrary
- * external hosts.
- */
+// Exact origin or `*` wildcard within host labels (e.g. pr-*-x.workers.dev).
+// Wildcards never cross `.` or `/`, so they cannot match arbitrary hosts.
 function matchesAllowedProxyOrigin(
   candidateOrigin: string,
   pattern: string,
 ): boolean {
-  const normalizedPattern = pattern.trim().replace(/\/+$/u, "");
-  if (!normalizedPattern) return false;
-  if (!normalizedPattern.includes("*")) {
+  const normalized = pattern.trim().replace(/\/+$/u, "");
+  if (!normalized) return false;
+  if (!normalized.includes("*")) {
     try {
-      return new URL(normalizedPattern).origin === candidateOrigin;
+      return new URL(normalized).origin === candidateOrigin;
     } catch {
       return false;
     }
   }
-  const schemeSplit = normalizedPattern.indexOf("://");
-  if (schemeSplit <= 0) return false;
-  const patternScheme = normalizedPattern.slice(0, schemeSplit).toLowerCase();
-  const patternHost = normalizedPattern.slice(schemeSplit + 3).toLowerCase();
-  if (patternHost.includes("/")) return false;
+  const split = normalized.indexOf("://");
+  if (split <= 0) return false;
+  const host = normalized.slice(split + 3).toLowerCase();
+  if (host.includes("/")) return false;
   let parsed: URL;
   try {
     parsed = new URL(candidateOrigin);
   } catch {
     return false;
   }
-  if (parsed.protocol !== `${patternScheme}:`) return false;
-  const regexBody = patternHost
+  if (parsed.protocol !== `${normalized.slice(0, split).toLowerCase()}:`) {
+    return false;
+  }
+  const body = host
     .split("*")
     .map((segment) => segment.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"))
     .join("[^./]*");
-  return new RegExp(`^${regexBody}$`, "u").test(parsed.host.toLowerCase());
+  return new RegExp(`^${body}$`, "u").test(parsed.host.toLowerCase());
 }
 
-function isAllowedProxyRedirectLocation(
+function isAllowedProxyRedirect(
   location: string,
   allowedOrigins: ReadonlyArray<string>,
 ): boolean {
@@ -160,20 +142,16 @@ function isAllowedProxyRedirectLocation(
   } catch {
     return false;
   }
-  if (allowedOrigins.length > 0) {
-    return allowedOrigins.some((pattern) =>
-      matchesAllowedProxyOrigin(parsed.origin, pattern),
-    );
-  }
-  return parsed.protocol === "https:";
+  if (allowedOrigins.length === 0) return parsed.protocol === "https:";
+  return allowedOrigins.some((pattern) =>
+    matchesAllowedProxyOrigin(parsed.origin, pattern),
+  );
 }
 
-function readRedirectLocationFromError(error: unknown): string | null {
+function readRedirectFromError(error: unknown): string | null {
   if (typeof error !== "object" || error === null) return null;
   if (!("statusCode" in error) || error.statusCode !== 302) return null;
-  if (!("headers" in error) || !(error.headers instanceof Headers)) {
-    return null;
-  }
+  if (!("headers" in error) || !(error.headers instanceof Headers)) return null;
   return error.headers.get("location");
 }
 
@@ -184,37 +162,31 @@ function createHardenedOAuthProxyPlugin(options: {
   secret?: string;
   allowedOrigins: ReadonlyArray<string>;
 }): BetterAuthPlugin {
-  const basePlugin = oAuthProxy({
+  const base = oAuthProxy({
     productionURL: options.productionURL,
     currentURL: options.currentOrigin,
     maxAge: 30,
     ...(options.secret !== undefined ? { secret: options.secret } : {}),
   });
-
-  // Never expose the deprecated `/oauth-proxy-callback` alias anywhere.
-  // On production (`!isPreview`), strip ALL completion endpoints so production
-  // acts strictly as a stateless OAuth passthrough and can NEVER mint a
-  // production session from an encrypted proxy profile.
+  // Never expose the deprecated `/oauth-proxy-callback` alias. Production strips
+  // all completion endpoints so it stays a stateless passthrough and can never
+  // mint a production session from an encrypted proxy profile.
   const endpoints: BetterAuthPlugin["endpoints"] = options.isPreview
-    ? { oAuthProxyCompletion: basePlugin.endpoints.oAuthProxyCompletion }
+    ? { oAuthProxyCompletion: base.endpoints.oAuthProxyCompletion }
     : {};
-
-  // On production, validate any outgoing OAuth proxy redirect target before
-  // returning the 302 with the encrypted profile payload.
-  const beforeHooks = options.isPreview
-    ? basePlugin.hooks.before
-    : basePlugin.hooks.before.map((hook) => ({
+  // Production validates outgoing redirect targets before returning the 302.
+  const before = options.isPreview
+    ? base.hooks.before
+    : base.hooks.before.map((hook) => ({
         ...hook,
-        handler: async (
-          ctx: Parameters<typeof hook.handler>[0],
-        ): Promise<void> => {
+        handler: async (ctx: Parameters<typeof hook.handler>[0]) => {
           try {
             await hook.handler(ctx);
           } catch (error) {
-            const location = readRedirectLocationFromError(error);
+            const location = readRedirectFromError(error);
             if (
               location?.includes("/oauth-proxy") &&
-              !isAllowedProxyRedirectLocation(location, options.allowedOrigins)
+              !isAllowedProxyRedirect(location, options.allowedOrigins)
             ) {
               throw new APIError(
                 "FOUND",
@@ -226,14 +198,10 @@ function createHardenedOAuthProxyPlugin(options: {
           }
         },
       }));
-
   return {
-    ...basePlugin,
+    ...base,
     endpoints,
-    hooks: {
-      ...basePlugin.hooks,
-      before: beforeHooks,
-    },
+    hooks: { ...base.hooks, before },
   };
 }
 
@@ -241,117 +209,80 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
   const authEnv = getAuthEnv();
   const secret = requireBetterAuthSecret();
   const { siteUrl, trustedOrigins, isHttps } = resolveAuthSiteOrigin();
-  // Fail closed on production deployments even if VITE_ENV is misconfigured.
+  // Fail closed on production even if VITE_ENV is misconfigured.
   const isPreview = isPreviewEnvironment() && !isProductionDeployment();
   const useSecureCookies = siteUrl !== undefined ? isHttps : !isPreview;
-  const oauthProxyProductionUrl = resolveOAuthProxyProductionUrl(
-    siteUrl,
-    isPreview,
-  );
-  if (oauthProxyProductionUrl !== undefined && siteUrl === undefined) {
+  const proxyProductionUrl = resolveOAuthProxyProductionUrl(siteUrl, isPreview);
+  if (proxyProductionUrl !== undefined && siteUrl === undefined) {
     throw new Error(
       "CURRENT_SITE_URL must be configured when OAUTH_PROXY_PRODUCTION_URL is set",
     );
   }
-  const canonicalCurrentOrigin =
+  const currentOrigin =
     siteUrl !== undefined ? new URL(siteUrl).origin : undefined;
-  const oauthProxySecret = getOAuthProxySecret();
-  const oauthProxyAllowedOrigins = getOAuthProxyAllowedOrigins();
-  const hasGoogleCredentials =
+  const proxySecret = getOAuthProxySecret();
+  const googleConfigured =
     authEnv.google.clientId !== undefined &&
     authEnv.google.clientSecret !== undefined;
-  const googleOAuthEnabled =
-    !isPreview || oauthProxyProductionUrl !== undefined || hasGoogleCredentials;
-  // Better Auth's option type requires a string clientId; passing an empty
-  // string when GOOGLE_CLIENT_ID is absent keeps Google registered so
-  // production misconfiguration still surfaces via OAuth flow (Better Auth
-  // treats "" identically to undefined via getPrimaryClientId).
-  const googleProvider = {
-    clientId: authEnv.google.clientId ?? "",
-    clientSecret: authEnv.google.clientSecret,
-    prompt: "select_account" as const,
-  };
-
+  const googleEnabled =
+    !isPreview || proxyProductionUrl !== undefined || googleConfigured;
   return {
     baseURL: siteUrl,
     ...(trustedOrigins.length > 0 ? { trustedOrigins } : {}),
     secret,
-    advanced: {
-      useSecureCookies,
-      disableOriginCheck: false,
-    },
+    advanced: { useSecureCookies, disableOriginCheck: false },
     rateLimit: {
       ...RATE_LIMIT_DATABASE,
-      // Persist rate-limit buckets in Convex via Better Auth's atomic
-      // `incrementOne` adapter mutation so limits hold across serverless
-      // isolate cold starts. Per-client-IP limits run at the Cloudflare Worker
-      // edge (src/app/api/auth/$.ts) where `cf-connecting-ip` is authentic;
-      // these Convex DB limits act as a deployment-wide backstop against direct
-      // `*.convex.site` floods while excluding high-frequency read endpoints
-      // (SSR `/convex/token`, `/get-session`, JWKS) to avoid hot-row OCC writes.
+      // Persist buckets in Convex (atomic incrementOne) across serverless cold
+      // starts. Per-IP limits run at the Worker edge; DB limits are a deployment
+      // backstop against direct *.convex.site floods and skip hot read paths.
       customRules: {
-        "/convex/token": false,
-        "/convex/jwks": false,
-        "/convex/.well-known/openid-configuration": false,
-        "/get-session": false,
-        "/jwks": false,
-        "/sign-out": false,
+        ...RATE_LIMIT_EXEMPT,
         ...(isPreview
           ? {
               "/sign-in/email": { window: 60, max: 30 },
               "/sign-up/email": { window: 60, max: 20 },
             }
           : {}),
-        ...(googleOAuthEnabled
-          ? {
-              "/sign-in/social": { window: 60, max: 120 },
-            }
+        ...(googleEnabled
+          ? { "/sign-in/social": { window: 60, max: 120 } }
           : {}),
-        // Double-wildcard matches both `/callback/:id` and multi-segment
-        // `/callback/:id/oauth-proxy` completion callbacks.
+        // Double-wildcard covers /callback/:id and /callback/:id/oauth-proxy.
         "/callback/**": { window: 60, max: 120 },
       },
     },
-    onAPIError: {
-      // Redirect OAuth/auth errors to `/admin` where `SignInPanel` renders
-      // (there is no `/login` route).
-      errorURL: "/admin",
-    },
+    // No /login route: OAuth/auth errors redirect to /admin's SignInPanel.
+    onAPIError: { errorURL: "/admin" },
     database: authComponent.adapter(ctx),
-
-    // Email/password auth is only enabled in preview environments.
-    // In production we rely on OAuth (Google), keeping the surface area small.
-    emailAndPassword: {
-      enabled: isPreview,
-      ...EMAIL_PASSWORD_COMMON,
-    },
-
-    // Enable Google OAuth in production and whenever OAuth proxy / Google
-    // credentials are configured on preview or development deployments.
-    socialProviders: googleOAuthEnabled ? { google: googleProvider } : {},
-
+    // Email/password is preview-only; production relies on Google OAuth.
+    emailAndPassword: { enabled: isPreview, ...EMAIL_PASSWORD_COMMON },
+    socialProviders: googleEnabled
+      ? {
+          // Empty clientId keeps Google registered so prod misconfiguration
+          // surfaces through OAuth flow rather than disappearing silently.
+          google: {
+            clientId: authEnv.google.clientId ?? "",
+            clientSecret: authEnv.google.clientSecret,
+            prompt: "select_account" as const,
+          },
+        }
+      : {},
     plugins: [
-      // Route preview OAuth through production's registered callback URI and
-      // return an encrypted profile back to the preview origin. Production
+      // Preview OAuth proxies through production's callback URI; production
       // exposes no completion endpoints and validates outgoing redirect hosts.
-      ...(oauthProxyProductionUrl !== undefined &&
-      canonicalCurrentOrigin !== undefined
+      ...(proxyProductionUrl !== undefined && currentOrigin !== undefined
         ? [
             createHardenedOAuthProxyPlugin({
-              productionURL: oauthProxyProductionUrl,
-              currentOrigin: canonicalCurrentOrigin,
+              productionURL: proxyProductionUrl,
+              currentOrigin,
               isPreview,
-              ...(oauthProxySecret !== undefined
-                ? { secret: oauthProxySecret }
-                : {}),
-              allowedOrigins: oauthProxyAllowedOrigins,
+              ...(proxySecret !== undefined ? { secret: proxySecret } : {}),
+              allowedOrigins: getOAuthProxyAllowedOrigins(),
             }),
           ]
         : []),
-      // The Convex plugin is required for Convex compatibility. Do not add
-      // Better Auth's admin plugin: its /api/auth/admin/* surface is not part
-      // of the app's authorization model (platform privileges live in the
-      // Convex userProfile only).
+      // Never add Better Auth's admin plugin: app privileges live in Convex
+      // userProfile only.
       convex({ authConfig }),
     ],
   } satisfies BetterAuthOptions;
@@ -359,17 +290,12 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
 
 export const { onCreate, onUpdate, onDelete } = authComponent.triggersApi();
 
-export const createAuth = (ctx: GenericCtx<DataModel>) => {
-  return betterAuth(createAuthOptions(ctx));
-};
+export const createAuth = (ctx: GenericCtx<DataModel>) =>
+  betterAuth(createAuthOptions(ctx));
 
-// No raw authComponent.clientApi() export: the Better Auth client API
-// returns the full auth user record without the authz profile/suspension
-// gate. getCurrentUser below is the supported current-user surface.
-
+// No raw authComponent.clientApi() export: it bypasses the profile/suspension
+// authz gate. This is the supported current-user surface.
 export const getCurrentUser = authzQuery({
   args: {},
-  handler: (ctx) => {
-    return ctx.actor.user;
-  },
+  handler: (ctx) => ctx.actor.user,
 });

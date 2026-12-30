@@ -3,13 +3,17 @@ import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import { isFileEligible } from "../convex/filesGateway/moderationPolicy";
 import { isModerationVisible } from "../convex/lib/moderationState";
-import { flushScheduledFunctions, setupUsers } from "./helper";
+import {
+  auditActions,
+  createOrg,
+  getFile,
+  moderationResponse,
+  storeBlob,
+} from "./fixtures";
+import { flushScheduledFunctions, setupUsers, type TestActor } from "./helper";
 import { withEnv } from "./testEnv";
 
-const openaiMock = vi.hoisted(() => ({
-  create: vi.fn(),
-}));
-
+const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
 vi.mock("openai", () => ({
   default: class MockOpenAI {
     moderations = { create: openaiMock.create };
@@ -17,37 +21,31 @@ vi.mock("openai", () => ({
 }));
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-
 const DURABLE_ENV = {
   OPENAI_API_KEY: "test-key",
   ALLOW_UNMODERATED_TEXT: undefined,
   ALLOW_UNMODERATED_FILES: undefined,
 } as const;
-
 const PNG_BYTES = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00,
 ]);
 
 function requireRow<T>(row: T | null | undefined, label: string): T {
-  if (row === null || row === undefined) {
-    throw new Error(`Missing ${label}`);
-  }
+  if (row === null || row === undefined) throw new Error(`Missing ${label}`);
   return row;
 }
 
-async function createOrg(ctx: Ctx, name: string): Promise<Id<"organizations">> {
-  const created = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
-    { name },
-  );
-  return created.organizationId as Id<"organizations">;
-}
+const getTask = (ctx: Ctx, taskId: Id<"moderationTasks">) =>
+  ctx.t.query(internal.content.moderationQueue.getModerationTask, { taskId });
 
-async function tasksForTarget(
+const getMsg = (ctx: Ctx, id: Id<"commsMessages">) =>
+  ctx.t.run((c) => c.db.get("commsMessages", id));
+
+const tasksForTarget = async (
   ctx: Ctx,
   targetType: Doc<"moderationTasks">["targetType"],
   targetId: string,
-): Promise<Array<Doc<"moderationTasks">>> {
+) => {
   const rows = await ctx.t.run((c) =>
     c.db
       .query("moderationTasks")
@@ -57,44 +55,105 @@ async function tasksForTarget(
       .collect(),
   );
   return rows.sort((a, b) => a._creationTime - b._creationTime);
-}
+};
 
-async function scheduledJobNames(ctx: Ctx): Promise<string[]> {
-  return await ctx.t.run(async (c) => {
-    const jobs = await c.db.system.query("_scheduled_functions").collect();
-    return jobs.map((job) => String(job.name));
-  });
-}
+const firstTask = async (
+  ctx: Ctx,
+  targetType: Doc<"moderationTasks">["targetType"],
+  targetId: string,
+  label: string,
+) => {
+  const tasks = await tasksForTarget(ctx, targetType, targetId);
+  expect(tasks).toHaveLength(1);
+  return requireRow(tasks[0], label);
+};
 
-async function storeBlob(ctx: Ctx, bytes: Uint8Array | string, type: string) {
-  return await ctx.t.run((c) =>
-    c.storage.store(
-      new Blob([typeof bytes === "string" ? bytes : bytes.slice().buffer], {
-        type,
-      }),
+const scheduledJobNames = (ctx: Ctx) =>
+  ctx.t.run(async (c) =>
+    (await c.db.system.query("_scheduled_functions").collect()).map((j) =>
+      String(j.name),
     ),
   );
-}
 
-afterEach(() => {
-  vi.restoreAllMocks();
-});
+const claimTask = (
+  ctx: Ctx,
+  taskId: Id<"moderationTasks">,
+  now: number,
+  leaseMs = 60_000,
+) =>
+  ctx.t.mutation(internal.content.moderationQueue.claimModerationTask, {
+    taskId,
+    now,
+    leaseMs,
+  });
 
-function moderationResponse(
-  entries: Array<{
-    flagged: boolean;
-    categories?: Record<string, boolean>;
-  }>,
-) {
-  return {
-    results: entries.map((entry) => ({
-      flagged: entry.flagged,
-      categories: entry.categories ?? {},
-    })),
-  };
-}
+const recordFailure = (
+  ctx: Ctx,
+  taskId: Id<"moderationTasks">,
+  error: string,
+  leaseUntil: number,
+  now?: number,
+) =>
+  ctx.t.mutation(internal.content.moderationQueue.recordModerationFailure, {
+    taskId,
+    error,
+    leaseUntil,
+    ...(now !== undefined ? { now } : {}),
+  });
 
-async function createChat(ctx: Ctx, orgName: string) {
+const listMsgs = (
+  ctx: Ctx,
+  organizationId: Id<"organizations">,
+  threadId: Id<"commsThreads">,
+) =>
+  ctx.tMaker.query(api.comms.chat.listMessages, {
+    organizationId,
+    threadId,
+    limit: 100,
+  });
+
+const sendMsg = (
+  ctx: Ctx,
+  organizationId: Id<"organizations">,
+  conversationId: Id<"commsConversations">,
+  threadId: Id<"commsThreads">,
+  content: string,
+) =>
+  ctx.tMaker.mutation(api.comms.chat.sendMessage, {
+    organizationId,
+    conversationId,
+    threadId,
+    content,
+  });
+
+const uploadFile = async (
+  ctx: Ctx,
+  actor: TestActor,
+  originalName: string,
+  bytes: Uint8Array | string = PNG_BYTES,
+  size?: number,
+) => {
+  const storageId = await storeBlob(ctx.t, bytes, "image/png");
+  const tracked = await actor.action(api.filesGateway.files.trackUpload, {
+    originalName,
+    upload: storageId,
+    size: size ?? (typeof bytes === "string" ? bytes.length : bytes.length),
+    type: "image/png",
+  });
+  return { fileId: tracked.fileId as Id<"fileRecords">, storageId };
+};
+
+const moderateFile = (
+  ctx: Ctx,
+  fileId: Id<"fileRecords">,
+  taskId: Id<"moderationTasks">,
+) =>
+  ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
+    fileId,
+    taskId,
+  });
+
+const createChat = async (ctx: Ctx, orgName: string) => {
   const organizationId = await createOrg(ctx, orgName);
   const { conversationId } = await ctx.tMaker.mutation(
     api.comms.chat.createConversation,
@@ -106,7 +165,19 @@ async function createChat(ctx: Ctx, orgName: string) {
     title: "Durable Moderation Thread",
   });
   return { organizationId, conversationId, threadId };
-}
+};
+
+const mockCleanOpenAI = () =>
+  openaiMock.create.mockResolvedValue(
+    moderationResponse([
+      { flagged: false },
+      { flagged: false, categories: { violence: false } },
+    ]),
+  );
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("durable moderation integration: production chat send path", () => {
   const originalFetch = globalThis.fetch;
@@ -136,19 +207,19 @@ describe("durable moderation integration: production chat send path", () => {
         } as Response;
       }) as typeof fetch;
 
-      const sent = await ctx.tMaker.mutation(api.comms.chat.sendMessage, {
+      const sent = await sendMsg(
+        ctx,
         organizationId,
         conversationId,
         threadId,
-        content: "durable chat message",
-      });
-      const message = requireRow(
-        await ctx.t.run((c) => c.db.get("commsMessages", sent.messageId)),
-        "sent message",
+        "durable chat message",
       );
-      const tasks = await tasksForTarget(ctx, "commsMessage", sent.messageId);
-      expect(tasks).toHaveLength(1);
-      const task = requireRow(tasks[0], "chat moderation task");
+      const task = await firstTask(
+        ctx,
+        "commsMessage",
+        sent.messageId,
+        "chat moderation task",
+      );
       expect(task).toMatchObject({
         organizationId,
         targetType: "commsMessage",
@@ -157,57 +228,44 @@ describe("durable moderation integration: production chat send path", () => {
         status: "pending",
         attempts: 0,
       });
-      expect(message).toMatchObject({
+      expect(
+        requireRow(await getMsg(ctx, sent.messageId), "sent message"),
+      ).toMatchObject({
         moderationStatus: "pending",
         moderationTaskId: task._id,
       });
       const jobNames = await scheduledJobNames(ctx);
-      expect(
-        jobNames.some((name) => name.includes("processModerationTask")),
-      ).toBe(true);
-      expect(jobNames.some((name) => name.includes("moderateMessage"))).toBe(
-        false,
+      expect(jobNames.some((n) => n.includes("processModerationTask"))).toBe(
+        true,
       );
+      expect(jobNames.some((n) => n.includes("moderateMessage"))).toBe(false);
 
-      // Fail-closed DTO: pending content is hidden.
-      const hidden = await ctx.tMaker.query(api.comms.chat.listMessages, {
-        organizationId,
-        threadId,
-        limit: 100,
-      });
-      expect(hidden.find((row) => row._id === sent.messageId)).toMatchObject({
-        content: "",
-        moderationStatus: "pending",
-      });
+      expect(
+        (await listMsgs(ctx, organizationId, threadId)).find(
+          (r) => r._id === sent.messageId,
+        ),
+      ).toMatchObject({ content: "", moderationStatus: "pending" });
 
       await flushScheduledFunctions(ctx.t);
       expect(fetchCalls).toBe(1);
-      const cleanMessage = requireRow(
-        await ctx.t.run((c) => c.db.get("commsMessages", sent.messageId)),
-        "clean message",
-      );
-      expect(cleanMessage).toMatchObject({
+      expect(
+        requireRow(await getMsg(ctx, sent.messageId), "clean message"),
+      ).toMatchObject({
         moderationStatus: "clean",
         moderationTaskId: task._id,
       });
-      const cleanTask = requireRow(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId: task._id,
-        }),
-        "clean task",
-      );
+      const cleanTask = requireRow(await getTask(ctx, task._id), "clean task");
       expect(cleanTask).toMatchObject({
         status: "clean",
         texts: [],
         attempts: 0,
       });
       expect(cleanTask.leaseUntil).toBeUndefined();
-      const visible = await ctx.tMaker.query(api.comms.chat.listMessages, {
-        organizationId,
-        threadId,
-        limit: 100,
-      });
-      expect(visible.find((row) => row._id === sent.messageId)).toMatchObject({
+      expect(
+        (await listMsgs(ctx, organizationId, threadId)).find(
+          (r) => r._id === sent.messageId,
+        ),
+      ).toMatchObject({
         content: "durable chat message",
         moderationStatus: "clean",
       });
@@ -217,14 +275,9 @@ describe("durable moderation integration: production chat send path", () => {
         internal.content.moderationQueue.purgeModerationTasks,
         { maxAgeMs: 0, limit: 100 },
       );
+      expect(await getTask(ctx, task._id)).toBeNull();
       expect(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId: task._id,
-        }),
-      ).toBeNull();
-      expect(
-        (await ctx.t.run((c) => c.db.get("commsMessages", sent.messageId)))
-          ?.moderationTaskId,
+        (await getMsg(ctx, sent.messageId))?.moderationTaskId,
       ).toBeUndefined();
     });
   });
@@ -236,33 +289,26 @@ describe("durable moderation integration: production chat send path", () => {
         ctx,
         "Durable Chat Retry Org",
       );
-      const sent = await ctx.tMaker.mutation(api.comms.chat.sendMessage, {
+      const sent = await sendMsg(
+        ctx,
         organizationId,
         conversationId,
         threadId,
-        content: "lease managed chat",
-      });
-      const task = requireRow(
-        requireRow(
-          await tasksForTarget(ctx, "commsMessage", sent.messageId),
-          "chat tasks",
-        )[0],
+        "lease managed chat",
+      );
+      const task = await firstTask(
+        ctx,
+        "commsMessage",
+        sent.messageId,
         "chat task",
       );
 
-      // Lease exclusivity and stale lease rejection on the production task.
       const claimNow = Date.now() + 1_000_000;
-      const claim = await ctx.t.mutation(
-        internal.content.moderationQueue.claimModerationTask,
-        { taskId: task._id, now: claimNow, leaseMs: 60_000 },
-      );
+      const claim = await claimTask(ctx, task._id, claimNow);
       if (!claim.claimed) throw new Error("expected initial claim");
-      expect(
-        await ctx.t.mutation(
-          internal.content.moderationQueue.claimModerationTask,
-          { taskId: task._id, now: claimNow + 1_000, leaseMs: 60_000 },
-        ),
-      ).toEqual({ claimed: false });
+      expect(await claimTask(ctx, task._id, claimNow + 1_000)).toEqual({
+        claimed: false,
+      });
       await expect(
         ctx.t.mutation(
           internal.content.moderationQueue.applyModerationTaskResult,
@@ -275,86 +321,39 @@ describe("durable moderation integration: production chat send path", () => {
         ),
       ).rejects.toThrow(/stale/);
 
-      const beforeFirst = Date.now();
-      expect(
-        await ctx.t.mutation(
-          internal.content.moderationQueue.recordModerationFailure,
-          {
-            taskId: task._id,
-            error: "provider 503",
-            leaseUntil: claim.leaseUntil,
-          },
-        ),
-      ).toEqual({ attempts: 1, status: "pending" });
-      let taskAfter = requireRow(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId: task._id,
-        }),
-        "task after first failure",
-      );
-      expect(taskAfter).toMatchObject({
-        status: "pending",
-        attempts: 1,
-      });
-      expect(taskAfter.leaseUntil).toBeUndefined();
-      expect(taskAfter.nextAttemptAt).toBeGreaterThanOrEqual(
-        beforeFirst + 29_000,
-      );
+      let activeClaim = claim;
+      for (const [idx, minDelay] of [29_000, 119_000].entries()) {
+        const before = Date.now();
+        expect(
+          await recordFailure(
+            ctx,
+            task._id,
+            "provider 503",
+            activeClaim.leaseUntil,
+          ),
+        ).toEqual({ attempts: idx + 1, status: "pending" });
+        const after = requireRow(
+          await getTask(ctx, task._id),
+          `task after failure ${idx + 1}`,
+        );
+        expect(after).toMatchObject({ status: "pending", attempts: idx + 1 });
+        expect(after.leaseUntil).toBeUndefined();
+        expect(after.nextAttemptAt).toBeGreaterThanOrEqual(before + minDelay);
+        const nextClaim = await claimTask(ctx, task._id, after.nextAttemptAt);
+        if (!nextClaim.claimed) throw new Error(`expected claim ${idx + 2}`);
+        activeClaim = nextClaim;
+      }
 
-      const claim2 = await ctx.t.mutation(
-        internal.content.moderationQueue.claimModerationTask,
-        {
-          taskId: task._id,
-          now: taskAfter.nextAttemptAt,
-          leaseMs: 60_000,
-        },
-      );
-      if (!claim2.claimed) throw new Error("expected second claim");
-      const beforeSecond = Date.now();
       expect(
-        await ctx.t.mutation(
-          internal.content.moderationQueue.recordModerationFailure,
-          {
-            taskId: task._id,
-            error: "provider 503",
-            leaseUntil: claim2.leaseUntil,
-          },
-        ),
-      ).toEqual({ attempts: 2, status: "pending" });
-      taskAfter = requireRow(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId: task._id,
-        }),
-        "task after second failure",
-      );
-      expect(taskAfter).toMatchObject({ status: "pending", attempts: 2 });
-      expect(taskAfter.nextAttemptAt).toBeGreaterThanOrEqual(
-        beforeSecond + 119_000,
-      );
-
-      const claim3 = await ctx.t.mutation(
-        internal.content.moderationQueue.claimModerationTask,
-        {
-          taskId: task._id,
-          now: taskAfter.nextAttemptAt,
-          leaseMs: 60_000,
-        },
-      );
-      if (!claim3.claimed) throw new Error("expected third claim");
-      expect(
-        await ctx.t.mutation(
-          internal.content.moderationQueue.recordModerationFailure,
-          {
-            taskId: task._id,
-            error: "provider 503",
-            leaseUntil: claim3.leaseUntil,
-          },
+        await recordFailure(
+          ctx,
+          task._id,
+          "provider 503",
+          activeClaim.leaseUntil,
         ),
       ).toEqual({ attempts: 3, status: "failed" });
       const failedTask = requireRow(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId: task._id,
-        }),
+        await getTask(ctx, task._id),
         "failed chat task",
       );
       expect(failedTask).toMatchObject({
@@ -363,36 +362,27 @@ describe("durable moderation integration: production chat send path", () => {
         texts: [],
       });
       expect(failedTask.leaseUntil).toBeUndefined();
-      expect(
-        await ctx.t.run((c) => c.db.get("commsMessages", sent.messageId)),
-      ).toMatchObject({
+      expect(await getMsg(ctx, sent.messageId)).toMatchObject({
         moderationStatus: "failed",
         moderationTaskId: task._id,
       });
-      const failedList = await ctx.tMaker.query(api.comms.chat.listMessages, {
-        organizationId,
-        threadId,
-        limit: 100,
-      });
       expect(
-        failedList.find((row) => row._id === sent.messageId),
-      ).toMatchObject({
-        content: "",
-        moderationStatus: "failed",
-      });
+        (await listMsgs(ctx, organizationId, threadId)).find(
+          (r) => r._id === sent.messageId,
+        ),
+      ).toMatchObject({ content: "", moderationStatus: "failed" });
 
-      // Stale internal action after a manual verdict must not overwrite it.
-      const manualSent = await ctx.tMaker.mutation(api.comms.chat.sendMessage, {
+      const manualSent = await sendMsg(
+        ctx,
         organizationId,
         conversationId,
         threadId,
-        content: "manually flagged",
-      });
-      const manualTask = requireRow(
-        requireRow(
-          await tasksForTarget(ctx, "commsMessage", manualSent.messageId),
-          "manual chat tasks",
-        )[0],
+        "manually flagged",
+      );
+      const manualTask = await firstTask(
+        ctx,
+        "commsMessage",
+        manualSent.messageId,
         "manual chat task",
       );
       await ctx.t.mutation(internal.comms.chat.applyMessageModeration, {
@@ -419,17 +409,14 @@ describe("durable moderation integration: production chat send path", () => {
         applied: false,
       });
       expect(staleFetchCalls).toBe(1);
-      expect(
-        await ctx.t.run((c) => c.db.get("commsMessages", manualSent.messageId)),
-      ).toMatchObject({
+      expect(await getMsg(ctx, manualSent.messageId)).toMatchObject({
         moderationStatus: "flagged",
         moderationCategory: "violence",
       });
-      expect(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId: manualTask._id,
-        }),
-      ).toMatchObject({ status: "clean", texts: [] });
+      expect(await getTask(ctx, manualTask._id)).toMatchObject({
+        status: "clean",
+        texts: [],
+      });
     });
   });
 
@@ -440,44 +427,36 @@ describe("durable moderation integration: production chat send path", () => {
         ctx,
         "Durable Moderation Clock Org",
       );
-      const sent = await ctx.tMaker.mutation(api.comms.chat.sendMessage, {
+      const sent = await sendMsg(
+        ctx,
         organizationId,
         conversationId,
         threadId,
-        content: "clock-injected moderation task",
-      });
-      const task = requireRow(
-        requireRow(
-          await tasksForTarget(ctx, "commsMessage", sent.messageId),
-          "clock chat tasks",
-        )[0],
+        "clock-injected moderation task",
+      );
+      const task = await firstTask(
+        ctx,
+        "commsMessage",
+        sent.messageId,
         "clock chat task",
       );
       const claimNow = 1_800_000_000_000;
-      const claim = await ctx.t.mutation(
-        internal.content.moderationQueue.claimModerationTask,
-        { taskId: task._id, now: claimNow, leaseMs: 60_000 },
-      );
+      const claim = await claimTask(ctx, task._id, claimNow);
       if (!claim.claimed) throw new Error("expected clock claim");
       const failureNow = claimNow + 5_000;
       await expect(
-        ctx.t.mutation(
-          internal.content.moderationQueue.recordModerationFailure,
-          {
-            taskId: task._id,
-            error: "provider 503",
-            leaseUntil: claim.leaseUntil,
-            now: failureNow,
-          },
+        recordFailure(
+          ctx,
+          task._id,
+          "provider 503",
+          claim.leaseUntil,
+          failureNow,
         ),
       ).resolves.toEqual({ attempts: 1, status: "pending" });
       const after = requireRow(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId: task._id,
-        }),
+        await getTask(ctx, task._id),
         "clock task after failure",
       );
-      // First retry delay is 30s from the injected failure clock, not wall time.
       expect(after.nextAttemptAt).toBe(failureNow + 30_000);
     });
   });
@@ -492,62 +471,54 @@ describe("durable moderation integration: production chat send path", () => {
     await withEnv(
       { ALLOW_UNMODERATED_TEXT: "true", OPENAI_API_KEY: undefined },
       async () => {
-        const sent = await ctx.tMaker.mutation(api.comms.chat.sendMessage, {
+        const sent = await sendMsg(
+          ctx,
           organizationId,
           conversationId,
           threadId,
-          content: "bypass chat",
-        });
-        const row = await ctx.t.run((c) =>
-          c.db.get("commsMessages", sent.messageId),
+          "bypass chat",
         );
+        const row = await getMsg(ctx, sent.messageId);
         expect(row?.moderationStatus).toBe("clean");
         expect(row?.moderationTaskId).toBeUndefined();
         expect(
           await tasksForTarget(ctx, "commsMessage", sent.messageId),
         ).toHaveLength(0);
-        const jobs = await scheduledJobNames(ctx);
         expect(
-          jobs.some((name) => name.includes("processModerationTask")),
+          (await scheduledJobNames(ctx)).some((n) =>
+            n.includes("processModerationTask"),
+          ),
         ).toBe(false);
-        const listed = await ctx.tMaker.query(api.comms.chat.listMessages, {
-          organizationId,
-          threadId,
-          limit: 100,
-        });
-        expect(listed.find((m) => m._id === sent.messageId)?.content).toBe(
-          "bypass chat",
-        );
+        expect(
+          (await listMsgs(ctx, organizationId, threadId)).find(
+            (m) => m._id === sent.messageId,
+          )?.content,
+        ).toBe("bypass chat");
       },
     );
 
     await withEnv(
       { ALLOW_UNMODERATED_TEXT: undefined, OPENAI_API_KEY: undefined },
       async () => {
-        const sent = await ctx.tMaker.mutation(api.comms.chat.sendMessage, {
+        const sent = await sendMsg(
+          ctx,
           organizationId,
           conversationId,
           threadId,
-          content: "no key chat",
-        });
-        const row = await ctx.t.run((c) =>
-          c.db.get("commsMessages", sent.messageId),
+          "no key chat",
         );
+        const row = await getMsg(ctx, sent.messageId);
         expect(row?.moderationStatus).toBe("failed");
         expect(row?.moderationTaskId).toBeUndefined();
         expect(isModerationVisible(row?.moderationStatus)).toBe(false);
         expect(
           await tasksForTarget(ctx, "commsMessage", sent.messageId),
         ).toHaveLength(0);
-        const listed = await ctx.tMaker.query(api.comms.chat.listMessages, {
-          organizationId,
-          threadId,
-          limit: 100,
-        });
-        expect(listed.find((m) => m._id === sent.messageId)).toMatchObject({
-          content: "",
-          moderationStatus: "failed",
-        });
+        expect(
+          (await listMsgs(ctx, organizationId, threadId)).find(
+            (m) => m._id === sent.messageId,
+          ),
+        ).toMatchObject({ content: "", moderationStatus: "failed" });
       },
     );
   });
@@ -562,30 +533,15 @@ describe("durable moderation integration: production file upload path", () => {
     await withEnv(DURABLE_ENV, async () => {
       const ctx = await setupUsers();
       const organizationId = await createOrg(ctx, "Durable File Queue Org");
-      const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
-      openaiMock.create.mockResolvedValue(
-        moderationResponse([
-          { flagged: false },
-          { flagged: false, categories: { violence: false } },
-        ]),
+      mockCleanOpenAI();
+      const { fileId } = await uploadFile(ctx, ctx.tMaker, "durable.png");
+      const record = requireRow(await getFile(ctx.t, fileId), "uploaded file");
+      const task = await firstTask(
+        ctx,
+        "fileRecord",
+        fileId,
+        "file moderation task",
       );
-      const tracked = await ctx.tMaker.action(
-        api.filesGateway.files.trackUpload,
-        {
-          originalName: "durable.png",
-          upload: storageId,
-          size: PNG_BYTES.length,
-          type: "image/png",
-        },
-      );
-      const fileId = tracked.fileId as Id<"fileRecords">;
-      const record = requireRow(
-        await ctx.t.run((c) => c.db.get("fileRecords", fileId)),
-        "uploaded file",
-      );
-      const tasks = await tasksForTarget(ctx, "fileRecord", fileId);
-      expect(tasks).toHaveLength(1);
-      const task = requireRow(tasks[0], "file moderation task");
       expect(task).toMatchObject({
         organizationId: record.organizationId,
         targetType: "fileRecord",
@@ -601,19 +557,19 @@ describe("durable moderation integration: production file upload path", () => {
       });
       expect(isFileEligible(record)).toBe(false);
       expect(
-        (await scheduledJobNames(ctx)).some((name) =>
-          name.includes("moderateFileRecord"),
+        (await scheduledJobNames(ctx)).some((n) =>
+          n.includes("moderateFileRecord"),
         ),
       ).toBe(true);
 
       await expect(
         ctx.tMaker.query(api.filesGateway.files.getFileUrl, { fileId }),
       ).rejects.toThrow(/moderation incomplete/);
-      const pendingStatuses = await ctx.tMaker.query(
-        api.filesGateway.files.getFileStatuses,
-        { fileIds: [fileId] },
-      );
-      expect(pendingStatuses).toEqual([
+      expect(
+        await ctx.tMaker.query(api.filesGateway.files.getFileStatuses, {
+          fileIds: [fileId],
+        }),
+      ).toEqual([
         expect.objectContaining({
           fileId,
           moderationStatus: "pending",
@@ -624,7 +580,7 @@ describe("durable moderation integration: production file upload path", () => {
       await flushScheduledFunctions(ctx.t);
       expect(openaiMock.create).toHaveBeenCalledTimes(1);
       const cleanRecord = requireRow(
-        await ctx.t.run((c) => c.db.get("fileRecords", fileId)),
+        await getFile(ctx.t, fileId),
         "clean file",
       );
       expect(cleanRecord).toMatchObject({
@@ -632,11 +588,9 @@ describe("durable moderation integration: production file upload path", () => {
         mimeType: "image/png",
         moderationTaskId: task._id,
       });
-      expect(cleanRecord?.moderatedAt).toBeTypeOf("number");
+      expect(cleanRecord.moderatedAt).toBeTypeOf("number");
       const cleanFileTask = requireRow(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId: task._id,
-        }),
+        await getTask(ctx, task._id),
         "clean file task",
       );
       expect(cleanFileTask).toMatchObject({
@@ -649,16 +603,10 @@ describe("durable moderation integration: production file upload path", () => {
       await expect(
         ctx.tMaker.query(api.filesGateway.files.getFileUrl, { fileId }),
       ).resolves.toEqual(expect.any(String));
-      const audits = await ctx.t.run((c) =>
-        c.db
-          .query("auditEvents")
-          .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
-          .collect(),
-      );
+      const audits = await auditActions(ctx.t, organizationId);
       expect(
         audits.some(
-          (row) =>
-            row.action === "files.moderationClean" && row.targetId === fileId,
+          (r) => r.action === "files.moderationClean" && r.targetId === fileId,
         ),
       ).toBe(true);
 
@@ -667,15 +615,8 @@ describe("durable moderation integration: production file upload path", () => {
         internal.content.moderationQueue.purgeModerationTasks,
         { maxAgeMs: 0, limit: 100 },
       );
-      expect(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId: task._id,
-        }),
-      ).toBeNull();
-      expect(
-        (await ctx.t.run((c) => c.db.get("fileRecords", fileId)))
-          ?.moderationTaskId,
-      ).toBeUndefined();
+      expect(await getTask(ctx, task._id)).toBeNull();
+      expect((await getFile(ctx.t, fileId))?.moderationTaskId).toBeUndefined();
     });
   });
 
@@ -684,33 +625,19 @@ describe("durable moderation integration: production file upload path", () => {
     await withEnv(DURABLE_ENV, async () => {
       const ctx = await setupUsers();
       const organizationId = await createOrg(ctx, "Durable File Retry Org");
-      const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
-      const tracked = await ctx.tMaker.action(
-        api.filesGateway.files.trackUpload,
-        {
-          originalName: "retry.png",
-          upload: storageId,
-          size: PNG_BYTES.length,
-          type: "image/png",
-        },
-      );
-      const fileId = tracked.fileId as Id<"fileRecords">;
-      const task = requireRow(
-        requireRow(
-          await tasksForTarget(ctx, "fileRecord", fileId),
-          "retry file tasks",
-        )[0],
+      const { fileId } = await uploadFile(ctx, ctx.tMaker, "retry.png");
+      const task = await firstTask(
+        ctx,
+        "fileRecord",
+        fileId,
         "retry file task",
       );
       openaiMock.create.mockRejectedValue(new Error("provider 503"));
 
-      // The upload's immediate scheduled worker runs the first attempt.
       const beforeFirst = Date.now();
       await flushScheduledFunctions(ctx.t);
       let taskAfter = requireRow(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId: task._id,
-        }),
+        await getTask(ctx, task._id),
         "task after first failure",
       );
       expect(taskAfter).toMatchObject({
@@ -722,33 +649,22 @@ describe("durable moderation integration: production file upload path", () => {
       expect(taskAfter.nextAttemptAt).toBeGreaterThanOrEqual(
         beforeFirst + 29_000,
       );
-      expect(
-        await ctx.t.run((c) => c.db.get("fileRecords", fileId)),
-      ).toMatchObject({
+      expect(await getFile(ctx.t, fileId)).toMatchObject({
         moderationStatus: "pending",
         moderationTaskId: task._id,
       });
 
-      // Simulate retry time elapsed without waiting: second failure retries.
       await ctx.t.run((c) =>
         c.db.patch("moderationTasks", task._id, {
           nextAttemptAt: Date.now() - 1,
         }),
       );
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId,
-        taskId: task._id,
-      });
+      await moderateFile(ctx, fileId, task._id);
       taskAfter = requireRow(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId: task._id,
-        }),
+        await getTask(ctx, task._id),
         "task after second failure",
       );
-      expect(taskAfter).toMatchObject({
-        status: "pending",
-        attempts: 2,
-      });
+      expect(taskAfter).toMatchObject({ status: "pending", attempts: 2 });
       expect(taskAfter.leaseUntil).toBeUndefined();
 
       await ctx.t.run((c) =>
@@ -756,18 +672,13 @@ describe("durable moderation integration: production file upload path", () => {
           nextAttemptAt: Date.now() - 1,
         }),
       );
-      const retryJobsBefore = (await scheduledJobNames(ctx)).filter((name) =>
-        name.includes("moderateFileRecord"),
+      const retryJobsBefore = (await scheduledJobNames(ctx)).filter((n) =>
+        n.includes("moderateFileRecord"),
       ).length;
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId,
-        taskId: task._id,
-      });
+      await moderateFile(ctx, fileId, task._id);
       expect(openaiMock.create).toHaveBeenCalledTimes(3);
       const deadFileTask = requireRow(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId: task._id,
-        }),
+        await getTask(ctx, task._id),
         "dead file task",
       );
       expect(deadFileTask).toMatchObject({
@@ -777,77 +688,42 @@ describe("durable moderation integration: production file upload path", () => {
         texts: [],
       });
       expect(deadFileTask.leaseUntil).toBeUndefined();
-      expect(
-        await ctx.t.run((c) => c.db.get("fileRecords", fileId)),
-      ).toMatchObject({
+      expect(await getFile(ctx.t, fileId)).toMatchObject({
         moderationStatus: "failed",
         moderationCategories: "moderation-unavailable",
         moderationTaskId: task._id,
         status: "pending",
       });
-      const retryJobsAfter = (await scheduledJobNames(ctx)).filter((name) =>
-        name.includes("moderateFileRecord"),
+      const retryJobsAfter = (await scheduledJobNames(ctx)).filter((n) =>
+        n.includes("moderateFileRecord"),
       ).length;
       expect(retryJobsAfter).toBe(retryJobsBefore);
-      const audits = await ctx.t.run((c) =>
-        c.db
-          .query("auditEvents")
-          .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
-          .collect(),
-      );
-      expect(
-        audits.some(
-          (row) =>
-            row.action === "files.moderationFailed" && row.targetId === fileId,
-        ),
-      ).toBe(true);
-      expect(
-        audits.some(
-          (row) =>
-            row.action === "moderation.failed" && row.targetId === fileId,
-        ),
-      ).toBe(true);
+      const audits = await auditActions(ctx.t, organizationId);
+      for (const action of ["files.moderationFailed", "moderation.failed"]) {
+        expect(
+          audits.some((r) => r.action === action && r.targetId === fileId),
+        ).toBe(true);
+      }
 
-      // Active lease blocks duplicate claims and rejects stale lease tokens;
-      // an expired lease is reclaimed by the upload's scheduled worker and
-      // processed cleanly.
       openaiMock.create.mockReset();
-      openaiMock.create.mockResolvedValue(
-        moderationResponse([
-          { flagged: false },
-          { flagged: false, categories: { violence: false } },
-        ]),
+      mockCleanOpenAI();
+      const { fileId: fileId2 } = await uploadFile(
+        ctx,
+        ctx.tMaker,
+        "reclaim.png",
       );
-      const storageId2 = await storeBlob(ctx, PNG_BYTES, "image/png");
-      const tracked2 = await ctx.tMaker.action(
-        api.filesGateway.files.trackUpload,
-        {
-          originalName: "reclaim.png",
-          upload: storageId2,
-          size: PNG_BYTES.length,
-          type: "image/png",
-        },
-      );
-      const fileId2 = tracked2.fileId as Id<"fileRecords">;
-      const task2 = requireRow(
-        requireRow(
-          await tasksForTarget(ctx, "fileRecord", fileId2),
-          "reclaim file tasks",
-        )[0],
+      const task2 = await firstTask(
+        ctx,
+        "fileRecord",
+        fileId2,
         "reclaim file task",
       );
       const claimNow = Date.now();
-      const shortClaim = await ctx.t.mutation(
-        internal.content.moderationQueue.claimModerationTask,
-        { taskId: task2._id, now: claimNow, leaseMs: 1 },
-      );
+      const shortClaim = await claimTask(ctx, task2._id, claimNow, 1);
       if (!shortClaim.claimed) throw new Error("expected short claim");
-      expect(
-        await ctx.t.mutation(
-          internal.content.moderationQueue.claimModerationTask,
-          { taskId: task2._id, now: claimNow, leaseMs: 60_000 },
-        ),
-      ).toEqual({ claimed: false });
+      expect(await claimTask(ctx, task2._id, claimNow, 60_000)).toEqual({
+        claimed: false,
+      });
       await expect(
         ctx.t.mutation(
           internal.content.moderationQueue.applyModerationTaskResult,
@@ -861,21 +737,14 @@ describe("durable moderation integration: production file upload path", () => {
         ),
       ).rejects.toThrow(/stale/);
       await new Promise((resolve) => setTimeout(resolve, 5));
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId: fileId2,
-        taskId: task2._id,
-      });
+      await moderateFile(ctx, fileId2, task2._id);
       expect(openaiMock.create).toHaveBeenCalledTimes(1);
-      expect(
-        await ctx.t.run((c) => c.db.get("fileRecords", fileId2)),
-      ).toMatchObject({
+      expect(await getFile(ctx.t, fileId2)).toMatchObject({
         moderationStatus: "clean",
         moderationTaskId: task2._id,
       });
       const cleanReclaimedTask = requireRow(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId: task2._id,
-        }),
+        await getTask(ctx, task2._id),
         "clean reclaimed task",
       );
       expect(cleanReclaimedTask.status).toBe("clean");
@@ -888,37 +757,23 @@ describe("durable moderation integration: production file upload path", () => {
     await withEnv(DURABLE_ENV, async () => {
       const ctx = await setupUsers();
       const organizationId = await createOrg(ctx, "Durable File Policy Org");
-      const mismatchStorage = await storeBlob(
+      const { fileId: mismatchId } = await uploadFile(
         ctx,
+        ctx.tMaker,
+        "mismatch.png",
         "plain text disguised as png",
-        "image/png",
+        30,
       );
-      const mismatchTracked = await ctx.tMaker.action(
-        api.filesGateway.files.trackUpload,
-        {
-          originalName: "mismatch.png",
-          upload: mismatchStorage,
-          size: 30,
-          type: "image/png",
-        },
-      );
-      const mismatchId = mismatchTracked.fileId as Id<"fileRecords">;
-      const mismatchTask = requireRow(
-        requireRow(
-          await tasksForTarget(ctx, "fileRecord", mismatchId),
-          "mismatch tasks",
-        )[0],
+      const mismatchTask = await firstTask(
+        ctx,
+        "fileRecord",
+        mismatchId,
         "mismatch task",
       );
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId: mismatchId,
-        taskId: mismatchTask._id,
-      });
+      await moderateFile(ctx, mismatchId, mismatchTask._id);
       expect(openaiMock.create).not.toHaveBeenCalled();
       const mismatchTaskAfter = requireRow(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId: mismatchTask._id,
-        }),
+        await getTask(ctx, mismatchTask._id),
         "mismatch task after",
       );
       expect(mismatchTaskAfter).toMatchObject({
@@ -928,33 +783,22 @@ describe("durable moderation integration: production file upload path", () => {
         texts: [],
       });
       expect(mismatchTaskAfter.leaseUntil).toBeUndefined();
-      expect(
-        await ctx.t.run((c) => c.db.get("fileRecords", mismatchId)),
-      ).toMatchObject({
+      expect(await getFile(ctx.t, mismatchId)).toMatchObject({
         moderationStatus: "failed",
         moderationCategories: "mime-mismatch",
         moderationTaskId: mismatchTask._id,
         status: "pending",
       });
 
-      // Stale internal task after a manual staff verdict is abandoned without
-      // overwriting the verdict and clears its target pointer.
-      const staleStorage = await storeBlob(ctx, PNG_BYTES, "image/png");
-      const staleTracked = await ctx.tMaker.action(
-        api.filesGateway.files.trackUpload,
-        {
-          originalName: "stale.png",
-          upload: staleStorage,
-          size: PNG_BYTES.length,
-          type: "image/png",
-        },
+      const { fileId: staleId } = await uploadFile(
+        ctx,
+        ctx.tMaker,
+        "stale.png",
       );
-      const staleId = staleTracked.fileId as Id<"fileRecords">;
-      const staleTask = requireRow(
-        requireRow(
-          await tasksForTarget(ctx, "fileRecord", staleId),
-          "stale tasks",
-        )[0],
+      const staleTask = await firstTask(
+        ctx,
+        "fileRecord",
+        staleId,
         "stale task",
       );
       await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
@@ -962,81 +806,48 @@ describe("durable moderation integration: production file upload path", () => {
         status: "flagged",
         categories: "violence",
       });
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId: staleId,
-        taskId: staleTask._id,
-      });
+      await moderateFile(ctx, staleId, staleTask._id);
       expect(openaiMock.create).not.toHaveBeenCalled();
       const staleTaskAfter = requireRow(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId: staleTask._id,
-        }),
+        await getTask(ctx, staleTask._id),
         "stale task after",
       );
-      expect(staleTaskAfter).toMatchObject({
-        status: "superseded",
-        texts: [],
-      });
+      expect(staleTaskAfter).toMatchObject({ status: "superseded", texts: [] });
       expect(staleTaskAfter.leaseUntil).toBeUndefined();
-      expect(
-        await ctx.t.run((c) => c.db.get("fileRecords", staleId)),
-      ).toMatchObject({
+      const staleFile = await getFile(ctx.t, staleId);
+      expect(staleFile).toMatchObject({
         moderationStatus: "flagged",
         moderationCategories: "violence",
       });
-      expect(
-        (await ctx.t.run((c) => c.db.get("fileRecords", staleId)))
-          ?.moderationTaskId,
-      ).toBeUndefined();
+      expect(staleFile?.moderationTaskId).toBeUndefined();
 
-      // Untagged upload (no organizationId) still gets a real durable task row
-      // with omitted organizationId and runs through the shared state machine.
-      const untaggedStorage = await storeBlob(ctx, PNG_BYTES, "image/png");
-      const untagged = await ctx.tHarley.action(
-        api.filesGateway.files.trackUpload,
-        {
-          originalName: "untagged.png",
-          upload: untaggedStorage,
-          size: PNG_BYTES.length,
-          type: "image/png",
-        },
+      const { fileId: untaggedId } = await uploadFile(
+        ctx,
+        ctx.tHarley,
+        "untagged.png",
       );
-      const untaggedId = untagged.fileId as Id<"fileRecords">;
       const untaggedRecord = requireRow(
-        await ctx.t.run((c) => c.db.get("fileRecords", untaggedId)),
+        await getFile(ctx.t, untaggedId),
         "untagged file",
       );
       expect(untaggedRecord.organizationId).toBeUndefined();
-      const untaggedTask = requireRow(
-        requireRow(
-          await tasksForTarget(ctx, "fileRecord", untaggedId),
-          "untagged tasks",
-        )[0],
+      const untaggedTask = await firstTask(
+        ctx,
+        "fileRecord",
+        untaggedId,
         "untagged task",
       );
       expect(untaggedTask.organizationId).toBeUndefined();
       expect(untaggedRecord.moderationTaskId).toBe(untaggedTask._id);
       expect(organizationId).toBeDefined();
-      openaiMock.create.mockResolvedValue(
-        moderationResponse([
-          { flagged: false },
-          { flagged: false, categories: { violence: false } },
-        ]),
-      );
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId: untaggedId,
-        taskId: untaggedTask._id,
-      });
-      expect(
-        await ctx.t.run((c) => c.db.get("fileRecords", untaggedId)),
-      ).toMatchObject({
+      mockCleanOpenAI();
+      await moderateFile(ctx, untaggedId, untaggedTask._id);
+      expect(await getFile(ctx.t, untaggedId)).toMatchObject({
         moderationStatus: "clean",
         moderationTaskId: untaggedTask._id,
       });
       const cleanUntaggedTask = requireRow(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId: untaggedTask._id,
-        }),
+        await getTask(ctx, untaggedTask._id),
         "clean untagged task",
       );
       expect(cleanUntaggedTask.status).toBe("clean");
@@ -1050,73 +861,42 @@ describe("durable moderation integration: production file upload path", () => {
     await withEnv(
       { OPENAI_API_KEY: undefined, ALLOW_UNMODERATED_FILES: undefined },
       async () => {
-        const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
-        const tracked = await ctx.tMaker.action(
-          api.filesGateway.files.trackUpload,
-          {
-            originalName: "skipped.png",
-            upload: storageId,
-            size: PNG_BYTES.length,
-            type: "image/png",
-          },
-        );
-        const fileId = tracked.fileId as Id<"fileRecords">;
+        const { fileId } = await uploadFile(ctx, ctx.tMaker, "skipped.png");
         const record = requireRow(
-          await ctx.t.run((c) => c.db.get("fileRecords", fileId)),
+          await getFile(ctx.t, fileId),
           "skipped upload",
         );
         expect(record.moderationStatus).toBe("skipped");
         expect(record.moderationTaskId).toBeUndefined();
         expect(await tasksForTarget(ctx, "fileRecord", fileId)).toHaveLength(0);
         expect(
-          (await scheduledJobNames(ctx)).some((name) =>
-            name.includes("moderateFileRecord"),
+          (await scheduledJobNames(ctx)).some((n) =>
+            n.includes("moderateFileRecord"),
           ),
         ).toBe(false);
         expect(isFileEligible(record)).toBe(false);
       },
     );
 
-    // Queued while a key existed, then processed without one: task settles
-    // skipped (not clean/failed) and the file stays ineligible.
     await withEnv(DURABLE_ENV, async () => {
-      const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
-      const tracked = await ctx.tMaker.action(
-        api.filesGateway.files.trackUpload,
-        {
-          originalName: "queued-skip.png",
-          upload: storageId,
-          size: PNG_BYTES.length,
-          type: "image/png",
-        },
-      );
-      const fileId = tracked.fileId as Id<"fileRecords">;
-      const task = requireRow(
-        requireRow(
-          await tasksForTarget(ctx, "fileRecord", fileId),
-          "queued skip tasks",
-        )[0],
+      const { fileId } = await uploadFile(ctx, ctx.tMaker, "queued-skip.png");
+      const task = await firstTask(
+        ctx,
+        "fileRecord",
+        fileId,
         "queued skip task",
       );
       await withEnv({ OPENAI_API_KEY: undefined }, async () => {
-        await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-          fileId,
-          taskId: task._id,
-        });
+        await moderateFile(ctx, fileId, task._id);
       });
       const skippedTask = requireRow(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId: task._id,
-        }),
+        await getTask(ctx, task._id),
         "skipped task",
       );
-      expect(skippedTask).toMatchObject({
-        status: "skipped",
-        texts: [],
-      });
+      expect(skippedTask).toMatchObject({ status: "skipped", texts: [] });
       expect(skippedTask.leaseUntil).toBeUndefined();
       const record = requireRow(
-        await ctx.t.run((c) => c.db.get("fileRecords", fileId)),
+        await getFile(ctx.t, fileId),
         "queued skipped file",
       );
       expect(record).toMatchObject({
@@ -1132,7 +912,7 @@ describe("durable moderation integration: production file upload path", () => {
       const ctx = await setupUsers();
       const organizationId = await createOrg(ctx, "Durable File Dispatch Org");
       const storageId = await storeBlob(
-        ctx,
+        ctx.t,
         "plain text disguised as png",
         "image/png",
       );
@@ -1165,23 +945,14 @@ describe("durable moderation integration: production file upload path", () => {
         ctx.t.action(internal.content.moderationQueue.processModerationTask, {
           taskId,
         }),
-      ).resolves.toMatchObject({
-        processed: true,
-        status: "failed",
-      });
+      ).resolves.toMatchObject({ processed: true, status: "failed" });
       expect(openaiMock.create).not.toHaveBeenCalled();
-      expect(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
-          taskId,
-        }),
-      ).toMatchObject({
+      expect(await getTask(ctx, taskId)).toMatchObject({
         status: "failed",
         categories: "mime-mismatch",
         texts: [],
       });
-      expect(
-        await ctx.t.run((c) => c.db.get("fileRecords", fileId)),
-      ).toMatchObject({
+      expect(await getFile(ctx.t, fileId)).toMatchObject({
         moderationStatus: "failed",
         moderationCategories: "mime-mismatch",
       });

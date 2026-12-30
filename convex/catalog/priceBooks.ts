@@ -1,9 +1,6 @@
-// Catalog price books stored as rows, quoted through the
-// generic kernel pricing engine (shared/pricingEngine.ts).
-// Thin endpoints: authz + args validators; domain logic lives in
-// catalog/service/priceBooks.ts.
 import { v } from "convex/values";
 import {
+  type Actor,
   actorIsStaffTier,
   authzMutation,
   authzQuery,
@@ -23,145 +20,104 @@ import {
 
 export { toKernelBook } from "./service/priceBooks";
 
+const priceItemKind = v.union(v.literal("flat"), v.literal("time"));
+const unitNameArg = v.optional(
+  v.union(v.literal("minute"), v.literal("hour"), v.literal("day")),
+);
+const priceItemFields = {
+  itemId: v.string(),
+  variantName: v.optional(v.string()),
+  kind: priceItemKind,
+  amountCents: v.optional(v.number()),
+  setupFeeCents: v.optional(v.number()),
+  timeRateCents: v.optional(v.number()),
+  unitName: unitNameArg,
+};
+const priceItemOptionalFields = {
+  variantName: v.optional(v.string()),
+  kind: v.optional(priceItemKind),
+  amountCents: v.optional(v.number()),
+  setupFeeCents: v.optional(v.number()),
+  timeRateCents: v.optional(v.number()),
+  unitName: unitNameArg,
+};
+const materialLineArg = v.object({
+  unitPriceCents: v.number(),
+  quantityMilli: v.number(),
+});
+const couponDiscountFields = {
+  code: v.string(),
+  minSubtotalCents: v.optional(v.number()),
+  maxDiscountCents: v.optional(v.number()),
+};
+function actorScope(actor: Actor, policy: "catalog.manage" | "org.read") {
+  const org = requireOrganization(actor);
+  requirePolicy(actor, policy);
+  return { organizationId: org._id, actorProfileId: actor.profile._id };
+}
 export const createPriceBook = authzMutation({
   rateLimit: "catalogTextWrite",
   args: { name: v.string(), currency: v.string() },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "catalog.manage");
-    return createPriceBookService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
+  handler: async (ctx, args) =>
+    createPriceBookService(ctx, {
+      ...actorScope(ctx.actor, "catalog.manage"),
       ...args,
-    });
-  },
+    }),
 });
-
-/**
- * Atomic create: inserts the price book and all of its items in ONE
- * mutation (validated up front, so a bad row can never leave an orphan
- * book or a partial item set), then audits once. Used by the admin
- * "new service" flow instead of createPriceBook + addPriceItem calls.
- */
 export const createPriceBookWithItem = authzMutation({
   rateLimit: "catalogTextWrite",
   args: {
     name: v.string(),
     currency: v.string(),
-    items: v.array(
-      v.object({
-        itemId: v.string(),
-        variantName: v.optional(v.string()),
-        kind: v.union(v.literal("flat"), v.literal("time")),
-        amountCents: v.optional(v.number()),
-        setupFeeCents: v.optional(v.number()),
-        timeRateCents: v.optional(v.number()),
-        unitName: v.optional(
-          v.union(v.literal("minute"), v.literal("hour"), v.literal("day")),
-        ),
-      }),
-    ),
+    items: v.array(v.object(priceItemFields)),
   },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "catalog.manage");
-    return createPriceBookWithItemService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
+  handler: async (ctx, args) =>
+    createPriceBookWithItemService(ctx, {
+      ...actorScope(ctx.actor, "catalog.manage"),
       ...args,
-    });
-  },
+    }),
 });
-
 export const archivePriceBook = authzMutation({
   args: { priceBookId: v.id("priceBooks") },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "catalog.manage");
-    return archivePriceBookService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
+  handler: async (ctx, args) =>
+    archivePriceBookService(ctx, {
+      ...actorScope(ctx.actor, "catalog.manage"),
       ...args,
-    });
-  },
+    }),
 });
-
 export const addPriceItem = authzMutation({
   rateLimit: "catalogTextWrite",
-  args: {
-    priceBookId: v.id("priceBooks"),
-    itemId: v.string(),
-    variantName: v.optional(v.string()),
-    kind: v.union(v.literal("flat"), v.literal("time")),
-    amountCents: v.optional(v.number()),
-    setupFeeCents: v.optional(v.number()),
-    timeRateCents: v.optional(v.number()),
-    unitName: v.optional(
-      v.union(v.literal("minute"), v.literal("hour"), v.literal("day")),
-    ),
-  },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "catalog.manage");
-    return addPriceItemService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
+  args: { priceBookId: v.id("priceBooks"), ...priceItemFields },
+  handler: async (ctx, args) =>
+    addPriceItemService(ctx, {
+      ...actorScope(ctx.actor, "catalog.manage"),
       ...args,
-    });
-  },
+    }),
 });
-
 export const updatePriceItem = authzMutation({
   rateLimit: "catalogTextWrite",
-  args: {
-    priceItemId: v.id("priceItems"),
-    variantName: v.optional(v.string()),
-    kind: v.optional(v.union(v.literal("flat"), v.literal("time"))),
-    amountCents: v.optional(v.number()),
-    setupFeeCents: v.optional(v.number()),
-    timeRateCents: v.optional(v.number()),
-    unitName: v.optional(
-      v.union(v.literal("minute"), v.literal("hour"), v.literal("day")),
-    ),
-  },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "catalog.manage");
-    return updatePriceItemService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
+  args: { priceItemId: v.id("priceItems"), ...priceItemOptionalFields },
+  handler: async (ctx, args) =>
+    updatePriceItemService(ctx, {
+      ...actorScope(ctx.actor, "catalog.manage"),
       ...args,
-    });
-  },
+    }),
 });
-
 export const deletePriceItem = authzMutation({
   args: { priceItemId: v.id("priceItems") },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "catalog.manage");
-    return deletePriceItemService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
+  handler: async (ctx, args) =>
+    deletePriceItemService(ctx, {
+      ...actorScope(ctx.actor, "catalog.manage"),
       ...args,
-    });
-  },
+    }),
 });
-
 export const listPriceBooks = authzQuery({
   args: {},
   handler: async (ctx) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "org.read");
-    return listPriceBooksService(ctx, { organizationId: org._id });
+    const { organizationId } = actorScope(ctx.actor, "org.read");
+    return listPriceBooksService(ctx, { organizationId });
   },
 });
-
-const materialLineArg = v.object({
-  unitPriceCents: v.number(),
-  quantityMilli: v.number(),
-});
-
 export const quote = authzQuery({
   args: {
     priceBookId: v.id("priceBooks"),
@@ -182,18 +138,14 @@ export const quote = authzQuery({
       v.array(
         v.union(
           v.object({
-            code: v.string(),
+            ...couponDiscountFields,
             kind: v.literal("percent"),
             valueBp: v.number(),
-            minSubtotalCents: v.optional(v.number()),
-            maxDiscountCents: v.optional(v.number()),
           }),
           v.object({
-            code: v.string(),
+            ...couponDiscountFields,
             kind: v.literal("fixed"),
             amountCents: v.number(),
-            minSubtotalCents: v.optional(v.number()),
-            maxDiscountCents: v.optional(v.number()),
           }),
         ),
       ),
@@ -201,10 +153,9 @@ export const quote = authzQuery({
     couponsStack: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "org.read");
+    const { organizationId } = actorScope(ctx.actor, "org.read");
     return quoteService(ctx, {
-      organizationId: org._id,
+      organizationId,
       actorIsStaffTier: actorIsStaffTier(ctx.actor),
       ...args,
     });

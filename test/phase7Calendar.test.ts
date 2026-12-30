@@ -1,122 +1,109 @@
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
 import {
-  createBetterAuthUser,
+  addMember,
+  createEventType,
+  createExtraUser,
+  createOrg,
+  DAY_MS,
+  HOUR_MS,
+  nextMonday9am,
+  setupOrg,
+} from "./fixtures";
+import {
   flushScheduledFunctions,
-  resolveTestSubject,
   setupUsers,
+  type TestActor,
+  type TestSetup,
 } from "./helper";
 import { enableUnmoderatedTextForTests } from "./testEnv";
 
-// Calendar fixtures create benign event/booking content; text moderation is
-// covered fail-closed in phase7ModerationQueue.test.ts.
 enableUnmoderatedTextForTests();
 
-const HOUR = 3_600_000;
-const DAY = 86_400_000;
+const getFrame = (actor: TestActor, organizationId: Id<"organizations">) =>
+  actor.query(api.calendar.booking.getCalendarFrame, { organizationId });
 
-function nextMonday9am(offsetMinutes = 480): number {
-  const today = startOfDayWithOffset(Date.now(), offsetMinutes);
-  const dow = weekdayWithOffset(today, offsetMinutes);
-  const diff = (1 - dow + 7) % 7;
-  let candidate = today + diff * DAY + 9 * HOUR;
-  if (candidate <= Date.now()) candidate += 7 * DAY;
-  return candidate;
-}
-
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-
-async function bindSetupUser(
-  ctx: Ctx,
-  subject: string,
-  name: string,
-  _email: string,
-): Promise<ReturnType<Ctx["t"]["withIdentity"]>> {
-  return ctx.t.withIdentity({
-    subject: resolveTestSubject(ctx.t, subject),
-    name,
-  });
-}
-
-async function createExtraUser(
-  ctx: Ctx,
-  userId: string,
-  name: string,
-  email: string,
-) {
-  const authId = await createBetterAuthUser(ctx.t, { name, email });
-  const id = await ctx.t.run(async (c) =>
-    c.db.insert("userProfile", {
-      userId: authId,
-      name,
-      email,
-      privileges: [],
-      platformAdmin: false,
-      accountStatus: "active",
-    }),
-  );
-  return { id, t: ctx.t.withIdentity({ subject: authId, name }), userId };
-}
-
-async function createOrg(ctx: Ctx, name: string): Promise<Id<"organizations">> {
-  const created = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
-    { name },
-  );
-  return created.organizationId as Id<"organizations">;
-}
-
-async function inviteMember(
-  ctx: Ctx,
+async function calQuery(
+  actor: TestActor,
   organizationId: Id<"organizations">,
-  email: string,
-  role: "member" | "staff",
-  accepter:
-    | Ctx["tHarley"]
-    | Ctx["tAera"]
-    | Ctx["tMaker"]
-    | ReturnType<Ctx["t"]["withIdentity"]>,
+  startTime: number,
+  endTime: number,
+  tab: "services" | "resources",
 ) {
-  const { invitationId } = await ctx.tMaker.mutation(
-    api.identity.memberships.inviteMember,
-    { organizationId, email, role },
-  );
-  await accepter.mutation(api.identity.memberships.acceptInvitation, {
-    invitationId,
+  const res = await actor.query(api.calendar.booking.getCalendarBookings, {
+    organizationId,
+    startTime,
+    endTime,
+    tab,
   });
+  expect(res.truncated).toBe(false);
+  return res.items;
 }
+
+async function createPriceBookWithTicket(
+  ctx: TestSetup,
+  organizationId: Id<"organizations">,
+  name: string,
+) {
+  const { priceBookId } = await ctx.tMaker.mutation(
+    api.catalog.priceBooks.createPriceBook,
+    { organizationId, name, currency: "PHP" },
+  );
+  await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+    organizationId,
+    priceBookId,
+    itemId: "ticket",
+    kind: "flat",
+    amountCents: 10_000,
+  });
+  return priceBookId;
+}
+
+const addResource = async (
+  ctx: TestSetup,
+  organizationId: Id<"organizations">,
+  name: string,
+  extra: Partial<{
+    category: string;
+    type: string;
+    description: string;
+    quantityTotal: number;
+    status: "unavailable" | "maintenance";
+  }> = {},
+) =>
+  (
+    await ctx.tMaker.mutation(api.catalog.resources.createResource, {
+      organizationId,
+      name,
+      category: extra.category ?? "room",
+      type: extra.type ?? "space",
+      description: extra.description ?? "x",
+      quantityTotal: extra.quantityTotal ?? 1,
+      ...(extra.status ? { status: extra.status } : {}),
+    })
+  ).resourceId;
+
+const cancelBooking = (
+  actor: TestActor,
+  organizationId: Id<"organizations">,
+  bookingId: Id<"bookings">,
+) =>
+  actor.mutation(api.bookings.bookings.transitionBookingStatus, {
+    organizationId,
+    bookingId,
+    to: "cancelled",
+  });
 
 describe("Phase 7.2 calendar read model", () => {
   test("getCalendarFrame + getCalendarBookings role visibility, placeholders, redaction, sorting, validation", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Calendar Gap Lab");
-    ctx.tHarley = await bindSetupUser(
-      ctx,
-      "1",
-      "Harley",
-      "delivered+harley@resend.dev",
-    );
-    await inviteMember(
-      ctx,
-      organizationId,
-      "delivered+harley@resend.dev",
-      "member",
-      ctx.tHarley,
-    );
+    const organizationId = await setupOrg(ctx, "Calendar Gap Lab");
     const sofia = await createExtraUser(
       ctx,
       "sofia-staff",
       "Sofia Staff",
       "delivered+sofia@resend.dev",
-    );
-    await inviteMember(
-      ctx,
-      organizationId,
-      "delivered+sofia@resend.dev",
-      "staff",
-      sofia.t,
     );
     const dana = await createExtraUser(
       ctx,
@@ -124,40 +111,28 @@ describe("Phase 7.2 calendar read model", () => {
       "Dana Calendar",
       "delivered+danacal@resend.dev",
     );
-    await inviteMember(
-      ctx,
-      organizationId,
-      "delivered+danacal@resend.dev",
-      "member",
-      dana.t,
-    );
     const carl = await createExtraUser(
       ctx,
       "carl-cal",
       "Carl Calendar",
       "delivered+carlcal@resend.dev",
     );
-    await inviteMember(
+    await addMember(ctx, organizationId, sofia.id, "staff");
+    await addMember(ctx, organizationId, dana.id);
+    await addMember(ctx, organizationId, carl.id);
+
+    const flatBookId = await createPriceBookWithTicket(
       ctx,
       organizationId,
-      "delivered+carlcal@resend.dev",
-      "member",
-      carl.t,
+      "Cal Flat",
     );
-    const { priceBookId: flatBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
-      { organizationId, name: "Cal Flat", currency: "PHP" },
-    );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
-      organizationId,
-      priceBookId: flatBookId,
-      itemId: "ticket",
-      kind: "flat",
-      amountCents: 10_000,
-    });
     const { priceBookId: timeBookId } = await ctx.tMaker.mutation(
       api.catalog.priceBooks.createPriceBook,
-      { organizationId, name: "Cal Time", currency: "PHP" },
+      {
+        organizationId,
+        name: "Cal Time",
+        currency: "PHP",
+      },
     );
     await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
       organizationId,
@@ -168,81 +143,39 @@ describe("Phase 7.2 calendar read model", () => {
       timeRateCents: 20_000,
       unitName: "hour",
     });
-    const { eventTypeId: alphaTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Alpha Workshop",
-        slug: "alpha-workshop",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        priceBookId: flatBookId,
-      },
-    );
-    await ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
-      organizationId,
+
+    const alphaTypeId = await createEventType(ctx, organizationId, {
+      name: "Alpha Workshop",
+      slug: "alpha-workshop",
+      priceBookId: flatBookId,
+    });
+    await createEventType(ctx, organizationId, {
       name: "Beta Fab",
       slug: "beta-fab",
-      description: "x",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 5,
       priceBookId: timeBookId,
     });
-    await ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
-      organizationId,
+    await createEventType(ctx, organizationId, {
       name: "Gamma Unavailable",
       slug: "gamma-unavailable",
-      description: "x",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 5,
       availability: "unavailable",
     });
 
-    const { resourceId: r1 } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      {
-        organizationId,
-        name: "Room One",
-        category: "room",
-        type: "space",
-        description: "first",
-        quantityTotal: 3,
-      },
-    );
-    const { resourceId: r2 } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      {
-        organizationId,
-        name: "Room Two",
-        category: "room",
-        type: "space",
-        description: "second",
-        quantityTotal: 1,
-        status: "unavailable",
-      },
-    );
-    const { resourceId: r3 } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      {
-        organizationId,
-        name: "Laser Three",
-        category: "machine",
-        type: "laser",
-        description: "third",
-        quantityTotal: 1,
-        status: "maintenance",
-      },
-    );
+    const r1 = await addResource(ctx, organizationId, "Room One", {
+      description: "first",
+      quantityTotal: 3,
+    });
+    const r2 = await addResource(ctx, organizationId, "Room Two", {
+      description: "second",
+      status: "unavailable",
+    });
+    const r3 = await addResource(ctx, organizationId, "Laser Three", {
+      category: "machine",
+      type: "laser",
+      description: "third",
+      status: "maintenance",
+    });
 
-    // Frame: role mapping + serviceCategoryType + staff-only resources.
-    const ownerFrame = await ctx.tMaker.query(
-      api.calendar.booking.getCalendarFrame,
-      { organizationId },
-    );
+    const ownerFrame = await getFrame(ctx.tMaker, organizationId);
     expect(ownerFrame.role).toBe("admin");
     expect(ownerFrame.services.map((s) => s.name)).toEqual([
       "Alpha Workshop",
@@ -289,47 +222,23 @@ describe("Phase 7.2 calendar read model", () => {
         status: "Unavailable",
       },
     ]);
-    const staffFrame = await sofia.t.query(
-      api.calendar.booking.getCalendarFrame,
-      {
-        organizationId,
-      },
-    );
+    const staffFrame = await getFrame(sofia.t, organizationId);
     expect(staffFrame.role).toBe("maker");
     expect(staffFrame.resources).toHaveLength(3);
-    const memberFrame = await ctx.tHarley.query(
-      api.calendar.booking.getCalendarFrame,
-      { organizationId },
-    );
+    const memberFrame = await getFrame(ctx.tHarley, organizationId);
     expect(memberFrame.role).toBe("client");
     expect(memberFrame.resources).toEqual([]);
     expect(memberFrame.services).toHaveLength(3);
 
-    // Range validation.
-    await expect(
-      ctx.tHarley.query(api.calendar.booking.getCalendarBookings, {
-        organizationId,
-        startTime: 1000,
-        endTime: 1000,
-        tab: "services",
-      }),
-    ).rejects.toThrow(/endTime must be after startTime/);
-    await expect(
-      ctx.tHarley.query(api.calendar.booking.getCalendarBookings, {
-        organizationId,
-        startTime: 0,
-        endTime: 400 * DAY,
-        tab: "services",
-      }),
-    ).rejects.toThrow(/must not exceed 366 days/);
-    await expect(
-      ctx.tHarley.query(api.calendar.booking.getCalendarBookings, {
-        organizationId,
-        startTime: 1.5,
-        endTime: 1000,
-        tab: "services",
-      }),
-    ).rejects.toThrow(/safe integer/);
+    for (const [startTime, endTime, pattern] of [
+      [1000, 1000, /endTime must be after startTime/],
+      [0, 400 * DAY_MS, /must not exceed 366 days/],
+      [1.5, 1000, /safe integer/],
+    ] as const) {
+      await expect(
+        calQuery(ctx.tHarley, organizationId, startTime, endTime, "services"),
+      ).rejects.toThrow(pattern);
+    }
 
     const start = nextMonday9am();
     const { occurrenceId } = await ctx.tMaker.mutation(
@@ -338,40 +247,45 @@ describe("Phase 7.2 calendar read model", () => {
         organizationId,
         eventTypeId: alphaTypeId,
         startsAt: start,
-        endsAt: start + HOUR,
+        endsAt: start + HOUR_MS,
         resourceIds: [r1],
       },
     );
 
-    const bookA = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
-      {
+    const bookEvent = (
+      actor: TestActor,
+      title: string,
+      startsAt = start,
+      extra: {
+        occurrenceId?: Id<"occurrences">;
+        resourceId?: Id<"catalogResources">;
+      } = {},
+    ) =>
+      actor.mutation(api.bookings.bookings.createBooking, {
         organizationId,
         kind: "event",
         eventTypeId: alphaTypeId,
-        occurrenceId,
-        title: "Harley Booking A",
+        ...(extra.occurrenceId ? { occurrenceId: extra.occurrenceId } : {}),
+        title,
         description: "x",
-        lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR }],
-      },
-    );
-    const bookB = await dana.t.mutation(api.bookings.bookings.createBooking, {
-      organizationId,
-      kind: "event",
-      eventTypeId: alphaTypeId,
+        lines: [
+          {
+            itemId: "ticket",
+            startsAt,
+            endsAt: startsAt + HOUR_MS,
+            ...(extra.resourceId ? { resourceId: extra.resourceId } : {}),
+          },
+        ],
+      });
+
+    const bookA = await bookEvent(ctx.tHarley, "Harley Booking A", start, {
       occurrenceId,
-      title: "Dana Booking B",
-      description: "x",
-      lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR }],
     });
-    const bookC = await carl.t.mutation(api.bookings.bookings.createBooking, {
-      organizationId,
-      kind: "event",
-      eventTypeId: alphaTypeId,
+    const bookB = await bookEvent(dana.t, "Dana Booking B", start, {
       occurrenceId,
-      title: "Carl Booking C",
-      description: "x",
-      lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR }],
+    });
+    const bookC = await bookEvent(carl.t, "Carl Booking C", start, {
+      occurrenceId,
     });
     for (const bookingId of [bookA.bookingId, bookB.bookingId]) {
       await ctx.tMaker.mutation(api.bookings.bookings.updateBookingStatus, {
@@ -380,58 +294,36 @@ describe("Phase 7.2 calendar read model", () => {
         makerId: sofia.id,
       });
     }
-    // Cancelled booking excluded from calendar.
-    const bookCancelled = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId,
-        kind: "event",
-        eventTypeId: alphaTypeId,
-        title: "Harley Cancelled",
-        description: "x",
-        lines: [
-          {
-            itemId: "ticket",
-            startsAt: start + DAY,
-            endsAt: start + DAY + HOUR,
-          },
-        ],
-      },
+    const bookCancelled = await bookEvent(
+      ctx.tHarley,
+      "Harley Cancelled",
+      start + DAY_MS,
     );
-    await ctx.tHarley.mutation(api.bookings.bookings.transitionBookingStatus, {
-      organizationId,
-      bookingId: bookCancelled.bookingId,
-      to: "cancelled",
-    });
+    await cancelBooking(ctx.tHarley, organizationId, bookCancelled.bookingId);
 
-    const rangeStart = start - HOUR;
-    const rangeEnd = start + 5 * DAY;
-    const ownerServicesRes = await ctx.tMaker.query(
-      api.calendar.booking.getCalendarBookings,
-      {
-        organizationId,
-        startTime: rangeStart,
-        endTime: rangeEnd,
-        tab: "services",
-      },
+    const rangeStart = start - HOUR_MS;
+    const rangeEnd = start + 5 * DAY_MS;
+    const expectedStaffIds = [
+      bookA.bookingId,
+      bookB.bookingId,
+      bookC.bookingId,
+      `available-ws-${occurrenceId}`,
+    ].sort();
+
+    const ownerServices = await calQuery(
+      ctx.tMaker,
+      organizationId,
+      rangeStart,
+      rangeEnd,
+      "services",
     );
-    expect(ownerServicesRes.truncated).toBe(false);
-    const ownerServices = ownerServicesRes.items;
-    expect(ownerServices.map((i) => i._id).sort()).toEqual(
-      [
-        bookA.bookingId,
-        bookB.bookingId,
-        bookC.bookingId,
-        `available-ws-${occurrenceId}`,
-      ].sort(),
-    );
-    const placeholder = ownerServices.find(
-      (i) => i._id === `available-ws-${occurrenceId}`,
-    );
-    expect(placeholder).toEqual({
+    expect(ownerServices.map((i) => i._id).sort()).toEqual(expectedStaffIds);
+    expect(
+      ownerServices.find((i) => i._id === `available-ws-${occurrenceId}`),
+    ).toEqual({
       _id: `available-ws-${occurrenceId}`,
       startTime: start,
-      endTime: start + HOUR,
+      endTime: start + HOUR_MS,
       projectId: null,
       projectAlias: "Alpha Workshop",
       projectStatus: "approved",
@@ -439,10 +331,9 @@ describe("Phase 7.2 calendar read model", () => {
       serviceId: alphaTypeId,
       resourceId: null,
     });
-    const ownerA = ownerServices.find((i) => i._id === bookA.bookingId);
-    expect(ownerA).toMatchObject({
+    expect(ownerServices.find((i) => i._id === bookA.bookingId)).toMatchObject({
       startTime: start,
-      endTime: start + HOUR,
+      endTime: start + HOUR_MS,
       projectId: bookA.bookingId,
       projectAlias: "Harley Booking A",
       projectStatus: "pending",
@@ -453,140 +344,79 @@ describe("Phase 7.2 calendar read model", () => {
     expect(ownerServices.some((i) => i._id === bookCancelled.bookingId)).toBe(
       false,
     );
-    // Deterministic sort by startTime then _id.
     for (let i = 1; i < ownerServices.length; i++) {
       const prev = ownerServices[i - 1];
       const cur = ownerServices[i];
-      if (!prev || !cur) continue;
-      expect(
-        prev.startTime < cur.startTime ||
-          (prev.startTime === cur.startTime && prev._id < cur._id),
-      ).toBe(true);
+      if (prev && cur)
+        expect(
+          prev.startTime < cur.startTime ||
+            (prev.startTime === cur.startTime && prev._id < cur._id),
+        ).toBe(true);
     }
 
-    // Staff (maker) services tab: all bookings + placeholder (staff tier
-    // sees the full lab calendar, same as owner/admin).
-    const staffServicesRes = await sofia.t.query(
-      api.calendar.booking.getCalendarBookings,
-      {
-        organizationId,
-        startTime: rangeStart,
-        endTime: rangeEnd,
-        tab: "services",
-      },
+    expect(
+      (
+        await calQuery(
+          sofia.t,
+          organizationId,
+          rangeStart,
+          rangeEnd,
+          "services",
+        )
+      )
+        .map((i) => i._id)
+        .sort(),
+    ).toEqual(expectedStaffIds);
+    const harleyServices = await calQuery(
+      ctx.tHarley,
+      organizationId,
+      rangeStart,
+      rangeEnd,
+      "services",
     );
-    expect(staffServicesRes.truncated).toBe(false);
-    const staffServices = staffServicesRes.items;
-    expect(staffServices.map((i) => i._id).sort()).toEqual(
-      [
-        bookA.bookingId,
-        bookB.bookingId,
-        bookC.bookingId,
-        `available-ws-${occurrenceId}`,
-      ].sort(),
-    );
-    // Member services tab: own bookings only, no placeholders.
-    const harleyServicesRes = await ctx.tHarley.query(
-      api.calendar.booking.getCalendarBookings,
-      {
-        organizationId,
-        startTime: rangeStart,
-        endTime: rangeEnd,
-        tab: "services",
-      },
-    );
-    expect(harleyServicesRes.truncated).toBe(false);
-    const harleyServices = harleyServicesRes.items;
     expect(harleyServices.map((i) => i._id)).toEqual([bookA.bookingId]);
     expect(JSON.stringify(harleyServices)).not.toContain("Dana");
-    const danaServicesRes = await dana.t.query(
-      api.calendar.booking.getCalendarBookings,
-      {
-        organizationId,
-        startTime: rangeStart,
-        endTime: rangeEnd,
-        tab: "services",
-      },
+    const danaServices = await calQuery(
+      dana.t,
+      organizationId,
+      rangeStart,
+      rangeEnd,
+      "services",
     );
-    expect(danaServicesRes.truncated).toBe(false);
-    const danaServices = danaServicesRes.items;
     expect(danaServices.map((i) => i._id)).toEqual([bookB.bookingId]);
     expect(JSON.stringify(danaServices)).not.toContain("Harley Booking A");
     expect(JSON.stringify(danaServices)).not.toContain("Carl Booking C");
 
-    // Resources tab: resource-usage bookings + staff occurrence placeholders.
-    const resDana = await dana.t.mutation(api.bookings.bookings.createBooking, {
-      organizationId,
-      kind: "event",
-      eventTypeId: alphaTypeId,
-      title: "Dana Resource Booking",
-      description: "x",
-      lines: [
-        {
-          itemId: "ticket",
-          startsAt: start + 2 * DAY,
-          endsAt: start + 2 * DAY + HOUR,
-          resourceId: r1,
-        },
-      ],
-    });
-    const resHarley = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId,
-        kind: "event",
-        eventTypeId: alphaTypeId,
-        title: "Harley Resource Booking",
-        description: "x",
-        lines: [
-          {
-            itemId: "ticket",
-            startsAt: start + 3 * DAY,
-            endsAt: start + 3 * DAY + HOUR,
-            resourceId: r1,
-          },
-        ],
-      },
+    const resDana = await bookEvent(
+      dana.t,
+      "Dana Resource Booking",
+      start + 2 * DAY_MS,
+      { resourceId: r1 },
     );
-    const resCancelled = await dana.t.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId,
-        kind: "event",
-        eventTypeId: alphaTypeId,
-        title: "Dana Cancelled Resource",
-        description: "x",
-        lines: [
-          {
-            itemId: "ticket",
-            startsAt: start + 4 * DAY,
-            endsAt: start + 4 * DAY + HOUR,
-            resourceId: r1,
-          },
-        ],
-      },
+    const resHarley = await bookEvent(
+      ctx.tHarley,
+      "Harley Resource Booking",
+      start + 3 * DAY_MS,
+      { resourceId: r1 },
     );
-    await dana.t.mutation(api.bookings.bookings.transitionBookingStatus, {
-      organizationId,
-      bookingId: resCancelled.bookingId,
-      to: "cancelled",
-    });
+    const resCancelled = await bookEvent(
+      dana.t,
+      "Dana Cancelled Resource",
+      start + 4 * DAY_MS,
+      { resourceId: r1 },
+    );
+    await cancelBooking(dana.t, organizationId, resCancelled.bookingId);
 
-    const ownerResourcesRes = await ctx.tMaker.query(
-      api.calendar.booking.getCalendarBookings,
-      {
-        organizationId,
-        startTime: rangeStart,
-        endTime: rangeEnd,
-        tab: "resources",
-      },
+    const ownerResources = await calQuery(
+      ctx.tMaker,
+      organizationId,
+      rangeStart,
+      rangeEnd,
+      "resources",
     );
-    expect(ownerResourcesRes.truncated).toBe(false);
-    const ownerResources = ownerResourcesRes.items;
-    const ownerResDana = ownerResources.find(
-      (i) => i.projectId === resDana.bookingId,
-    );
-    expect(ownerResDana).toMatchObject({
+    expect(
+      ownerResources.find((i) => i.projectId === resDana.bookingId),
+    ).toMatchObject({
       projectId: resDana.bookingId,
       projectAlias: "Dana Resource Booking",
       projectStatus: "pending",
@@ -597,13 +427,14 @@ describe("Phase 7.2 calendar read model", () => {
     expect(
       ownerResources.some((i) => i.projectId === resCancelled.bookingId),
     ).toBe(false);
-    const occResourcePlaceholder = ownerResources.find(
-      (i) => i._id === `available-ws-${occurrenceId}-${r1}`,
-    );
-    expect(occResourcePlaceholder).toEqual({
+    expect(
+      ownerResources.find(
+        (i) => i._id === `available-ws-${occurrenceId}-${r1}`,
+      ),
+    ).toEqual({
       _id: `available-ws-${occurrenceId}-${r1}`,
       startTime: start,
-      endTime: start + HOUR,
+      endTime: start + HOUR_MS,
       projectId: null,
       projectAlias: "Alpha Workshop",
       projectStatus: "approved",
@@ -612,21 +443,16 @@ describe("Phase 7.2 calendar read model", () => {
       resourceId: r1,
     });
 
-    const harleyResourcesRes = await ctx.tHarley.query(
-      api.calendar.booking.getCalendarBookings,
-      {
-        organizationId,
-        startTime: rangeStart,
-        endTime: rangeEnd,
-        tab: "resources",
-      },
+    const harleyResources = await calQuery(
+      ctx.tHarley,
+      organizationId,
+      rangeStart,
+      rangeEnd,
+      "resources",
     );
-    expect(harleyResourcesRes.truncated).toBe(false);
-    const harleyResources = harleyResourcesRes.items;
-    const ownResourceItem = harleyResources.find(
-      (i) => i.projectId === resHarley.bookingId,
-    );
-    expect(ownResourceItem).toMatchObject({
+    expect(
+      harleyResources.find((i) => i.projectId === resHarley.bookingId),
+    ).toMatchObject({
       projectAlias: "Harley Resource Booking",
       clientName: "Harley",
       projectStatus: "pending",
@@ -636,7 +462,7 @@ describe("Phase 7.2 calendar read model", () => {
       (i) =>
         i.projectId === null &&
         i.resourceId === r1 &&
-        i.startTime === start + 2 * DAY,
+        i.startTime === start + 2 * DAY_MS,
     );
     expect(redactedDana).toMatchObject({
       projectId: null,
@@ -646,17 +472,14 @@ describe("Phase 7.2 calendar read model", () => {
       serviceId: null,
       resourceId: r1,
     });
-    // Redacted slot uses an opaque synthetic id, never the raw line id.
     expect(redactedDana?._id).toMatch(/^reserved-slot-/);
-    const danaResourceLines = await ctx.t.run(async (c) =>
+    const danaLines = await ctx.t.run((c) =>
       c.db
         .query("bookingLines")
         .withIndex("by_booking", (q) => q.eq("bookingId", resDana.bookingId))
         .collect(),
     );
-    for (const line of danaResourceLines) {
-      expect(redactedDana?._id).not.toBe(line._id);
-    }
+    for (const line of danaLines) expect(redactedDana?._id).not.toBe(line._id);
     expect(harleyResources.some((i) => i._id.startsWith("available-ws-"))).toBe(
       false,
     );
@@ -670,77 +493,31 @@ describe("Phase 7.2 calendar read model", () => {
 
   test("getCalendarFrame hides private types for non-staff and derives platform admin role", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Calendar Visibility Lab");
-    ctx.tHarley = await bindSetupUser(
-      ctx,
-      "1",
-      "Harley",
-      "delivered+harley@resend.dev",
-    );
-    await inviteMember(
-      ctx,
-      organizationId,
-      "delivered+harley@resend.dev",
-      "member",
-      ctx.tHarley,
-    );
+    const organizationId = await setupOrg(ctx, "Calendar Visibility Lab");
     const platformAdmin = await createExtraUser(
       ctx,
       "platform-cal-admin",
       "Platform Cal Admin",
       "delivered+platformcal@resend.dev",
-    );
-    await ctx.t.run((c) =>
-      c.db.patch("userProfile", platformAdmin.id, {
+      {
         privileges: ["platform.admin"],
         platformAdmin: true,
-      }),
+      },
     );
-    await inviteMember(
-      ctx,
-      organizationId,
-      "delivered+platformcal@resend.dev",
-      "member",
-      platformAdmin.t,
-    );
-    const base = {
-      organizationId,
-      description: "x",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 5,
-    };
-    await ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
-      ...base,
-      name: "Public Type",
-      slug: "public-type",
-      visibility: "public",
-    });
-    await ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
-      ...base,
-      name: "Unlisted Type",
-      slug: "unlisted-type",
-      visibility: "unlisted",
-    });
-    await ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
-      ...base,
-      name: "Private Type",
-      slug: "private-type",
-      visibility: "private",
-    });
-    await ctx.tMaker.mutation(api.catalog.resources.createResource, {
-      organizationId,
-      name: "Visibility Room",
-      category: "room",
-      type: "space",
-      description: "x",
+    await addMember(ctx, organizationId, platformAdmin.id);
+
+    for (const [name, slug, visibility] of [
+      ["Public Type", "public-type", "public"],
+      ["Unlisted Type", "unlisted-type", "unlisted"],
+      ["Private Type", "private-type", "private"],
+    ] as const) {
+      await createEventType(ctx, organizationId, { name, slug, visibility });
+    }
+    await addResource(ctx, organizationId, "Visibility Room", {
       quantityTotal: 2,
     });
 
-    const memberFrame = await ctx.tHarley.query(
-      api.calendar.booking.getCalendarFrame,
-      { organizationId },
-    );
+    const memberFrame = await getFrame(ctx.tHarley, organizationId);
     expect(memberFrame.role).toBe("client");
     expect(memberFrame.services.map((s) => s.name)).toEqual([
       "Public Type",
@@ -748,10 +525,7 @@ describe("Phase 7.2 calendar read model", () => {
     ]);
     expect(memberFrame.resources).toEqual([]);
 
-    const adminFrame = await platformAdmin.t.query(
-      api.calendar.booking.getCalendarFrame,
-      { organizationId },
-    );
+    const adminFrame = await getFrame(platformAdmin.t, organizationId);
     expect(adminFrame.role).toBe("admin");
     expect(adminFrame.services.map((s) => s.name)).toEqual([
       "Private Type",
@@ -760,10 +534,7 @@ describe("Phase 7.2 calendar read model", () => {
     ]);
     expect(adminFrame.resources).toHaveLength(1);
 
-    const ownerFrame = await ctx.tMaker.query(
-      api.calendar.booking.getCalendarFrame,
-      { organizationId },
-    );
+    const ownerFrame = await getFrame(ctx.tMaker, organizationId);
     expect(ownerFrame.role).toBe("admin");
     expect(ownerFrame.services.map((s) => s.name)).toContain("Private Type");
   });
@@ -776,12 +547,10 @@ describe("Phase 7.2 calendar read model", () => {
       "cal-creator",
       "Creator Member",
       "cal-creator@example.test",
-    );
-    await ctx.t.run((c) =>
-      c.db.patch("userProfile", creator.id, {
+      {
         privileges: ["org.create"],
         platformAdmin: false,
-      }),
+      },
     );
     const staff = await createExtraUser(
       ctx,
@@ -800,118 +569,64 @@ describe("Phase 7.2 calendar read model", () => {
       "cal-platform-admin",
       "Calendar Platform Admin",
       "cal-platform-admin@example.test",
-    );
-    await ctx.t.run((c) =>
-      c.db.patch("userProfile", platformAdmin.id, {
+      {
         privileges: ["platform.admin"],
         platformAdmin: true,
-      }),
+      },
     );
-    const addMembership = async (
-      profileId: Id<"userProfile">,
-      role: "admin" | "staff" | "member",
-    ) =>
-      await ctx.t.run((c) =>
-        c.db.insert("memberships", {
-          organizationId,
-          userProfileId: profileId,
-          role,
-          status: "active",
-        }),
-      );
-    await addMembership(creator.id, "member");
-    await addMembership(staff.id, "staff");
-    await addMembership(admin.id, "admin");
-    await addMembership(platformAdmin.id, "member");
+    await addMember(ctx, organizationId, creator.id, "member");
+    await addMember(ctx, organizationId, staff.id, "staff");
+    await addMember(ctx, organizationId, admin.id, "admin");
+    await addMember(ctx, organizationId, platformAdmin.id, "member");
 
-    const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
-      { organizationId, name: "Cal Authz Book", currency: "PHP" },
-    );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+    const priceBookId = await createPriceBookWithTicket(
+      ctx,
       organizationId,
-      priceBookId,
-      itemId: "ticket",
-      kind: "flat",
-      amountCents: 10_000,
+      "Cal Authz Book",
+    );
+    const makeType = (
+      name: string,
+      slug: string,
+      visibility: "public" | "unlisted" | "private" = "public",
+    ) =>
+      createEventType(ctx, organizationId, {
+        name,
+        slug,
+        visibility,
+        priceBookId,
+      });
+
+    const publicTypeId = await makeType(
+      "Public Active Service",
+      "public-active-service",
+    );
+    expect(
+      await makeType(
+        "Unlisted Active Service",
+        "unlisted-active-service",
+        "unlisted",
+      ),
+    ).toBeDefined();
+    const privateTypeId = await makeType(
+      "Private Service",
+      "private-service",
+      "private",
+    );
+    const archivedTypeId = await makeType(
+      "Archived Service",
+      "archived-service",
+    );
+    const moderatedTypeId = await makeType(
+      "Moderated Service",
+      "moderated-service",
+    );
+    const resourceId = await addResource(ctx, organizationId, "Authz Room", {
+      quantityTotal: 2,
     });
-    const eventBase = {
-      organizationId,
-      description: "x",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 5,
-      priceBookId,
-    };
-    const { eventTypeId: publicTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        ...eventBase,
-        name: "Public Active Service",
-        slug: "public-active-service",
-        visibility: "public",
-      },
-    );
-    const { eventTypeId: unlistedTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        ...eventBase,
-        name: "Unlisted Active Service",
-        slug: "unlisted-active-service",
-        visibility: "unlisted",
-      },
-    );
-    expect(unlistedTypeId).toBeDefined();
-    const { eventTypeId: privateTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        ...eventBase,
-        name: "Private Service",
-        slug: "private-service",
-        visibility: "private",
-      },
-    );
-    const { eventTypeId: archivedTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        ...eventBase,
-        name: "Archived Service",
-        slug: "archived-service",
-        visibility: "public",
-      },
-    );
-    const { eventTypeId: moderatedTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        ...eventBase,
-        name: "Moderated Service",
-        slug: "moderated-service",
-        visibility: "public",
-      },
-    );
-    const { resourceId } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      {
-        organizationId,
-        name: "Authz Room",
-        category: "room",
-        type: "space",
-        description: "x",
-        quantityTotal: 2,
-      },
-    );
 
     const start = nextMonday9am();
-    const linesAt = (offsetDays: number, withResource: boolean) => [
-      {
-        itemId: "ticket",
-        startsAt: start + offsetDays * DAY,
-        endsAt: start + offsetDays * DAY + HOUR,
-        ...(withResource ? { resourceId } : {}),
-      },
-    ];
-    const book = async (
-      actor: ReturnType<Ctx["t"]["withIdentity"]>,
+    const book = (
+      actor: TestActor,
       eventTypeId: Id<"eventTypes">,
       title: string,
       offsetDays: number,
@@ -920,7 +635,7 @@ describe("Phase 7.2 calendar read model", () => {
         resource?: boolean;
       } = {},
     ) =>
-      await actor.mutation(api.bookings.bookings.createBooking, {
+      actor.mutation(api.bookings.bookings.createBooking, {
         organizationId,
         kind: "event" as const,
         eventTypeId,
@@ -929,10 +644,16 @@ describe("Phase 7.2 calendar read model", () => {
         ...(options.participantProfileId
           ? { participantProfileId: options.participantProfileId }
           : {}),
-        lines: linesAt(offsetDays, options.resource ?? false),
+        lines: [
+          {
+            itemId: "ticket",
+            startsAt: start + offsetDays * DAY_MS,
+            endsAt: start + offsetDays * DAY_MS + HOUR_MS,
+            ...(options.resource ? { resourceId } : {}),
+          },
+        ],
       });
 
-    // Member-owned services bookings covering each hidden condition.
     const ownClean = await book(
       creator.t,
       publicTypeId,
@@ -968,7 +689,6 @@ describe("Phase 7.2 calendar read model", () => {
       { participantProfileId: creator.id },
     );
 
-    // Resource bookings for redaction/hiding coverage.
     const resPublic = await book(
       ctx.tMaker,
       publicTypeId,
@@ -1019,7 +739,6 @@ describe("Phase 7.2 calendar read model", () => {
       { resource: true },
     );
 
-    // Apply moderation/archived states after creating bookings.
     await ctx.t.run(async (c) => {
       await c.db.patch("eventTypes", archivedTypeId, { status: "archived" });
       await c.db.patch("eventTypes", moderatedTypeId, {
@@ -1039,49 +758,35 @@ describe("Phase 7.2 calendar read model", () => {
       });
     });
 
-    const rangeStart = start - HOUR;
-    const rangeEnd = start + 20 * DAY;
+    const rangeStart = start - HOUR_MS;
+    const rangeEnd = start + 20 * DAY_MS;
 
-    // org.create privilege with orgRole member is display-only: no staff frame
-    // resources, no private/archived/moderated event types.
-    const creatorFrame = await creator.t.query(
-      api.calendar.booking.getCalendarFrame,
-      { organizationId },
-    );
+    const creatorFrame = await getFrame(creator.t, organizationId);
     expect(creatorFrame.resources).toEqual([]);
     expect(creatorFrame.services.map((s) => s.name)).toEqual([
       "Public Active Service",
       "Unlisted Active Service",
     ]);
 
-    const creatorServicesRes = await creator.t.query(
-      api.calendar.booking.getCalendarBookings,
-      {
-        organizationId,
-        startTime: rangeStart,
-        endTime: rangeEnd,
-        tab: "services",
-      },
+    const creatorServices = await calQuery(
+      creator.t,
+      organizationId,
+      rangeStart,
+      rangeEnd,
+      "services",
     );
-    expect(creatorServicesRes.truncated).toBe(false);
-    const creatorServices = creatorServicesRes.items;
     expect(creatorServices.map((i) => i._id)).toEqual([ownClean.bookingId]);
-    expect(JSON.stringify(creatorServices)).not.toContain("Own Pending");
-    expect(JSON.stringify(creatorServices)).not.toContain("Own Private");
-    expect(JSON.stringify(creatorServices)).not.toContain("Own Archived");
+    for (const hiddenTitle of ["Own Pending", "Own Private", "Own Archived"]) {
+      expect(JSON.stringify(creatorServices)).not.toContain(hiddenTitle);
+    }
 
-    const creatorResourcesRes = await creator.t.query(
-      api.calendar.booking.getCalendarBookings,
-      {
-        organizationId,
-        startTime: rangeStart,
-        endTime: rangeEnd,
-        tab: "resources",
-      },
+    const creatorResources = await calQuery(
+      creator.t,
+      organizationId,
+      rangeStart,
+      rangeEnd,
+      "resources",
     );
-    expect(creatorResourcesRes.truncated).toBe(false);
-    const creatorResources = creatorResourcesRes.items;
-    // Only the public clean booking yields an opaque redacted slot.
     expect(creatorResources).toHaveLength(1);
     expect(creatorResources[0]).toMatchObject({
       projectId: null,
@@ -1089,7 +794,7 @@ describe("Phase 7.2 calendar read model", () => {
       clientName: "Reserved Slot",
       serviceId: null,
       resourceId,
-      startTime: start + 7 * DAY,
+      startTime: start + 7 * DAY_MS,
     });
     expect(creatorResources[0]?._id).toMatch(/^reserved-slot-/);
     for (const hidden of [
@@ -1105,16 +810,11 @@ describe("Phase 7.2 calendar read model", () => {
       ).toBe(false);
     }
     const creatorResourceTimes = creatorResources.map((i) => i.startTime);
-    for (const offsetDays of [8, 9, 10, 11, 12, 13]) {
-      expect(creatorResourceTimes).not.toContain(start + offsetDays * DAY);
-    }
+    for (const offsetDays of [8, 9, 10, 11, 12, 13])
+      expect(creatorResourceTimes).not.toContain(start + offsetDays * DAY_MS);
 
-    // Staff/admin/owner/platform.admin org member all get the full staff view.
-    const staffActors = [staff.t, admin.t, ctx.tMaker, platformAdmin.t];
-    for (const actor of staffActors) {
-      const frame = await actor.query(api.calendar.booking.getCalendarFrame, {
-        organizationId,
-      });
+    for (const actor of [staff.t, admin.t, ctx.tMaker, platformAdmin.t]) {
+      const frame = await getFrame(actor, organizationId);
       expect(frame.resources).toHaveLength(1);
       expect(frame.services.map((s) => s.name)).toEqual(
         expect.arrayContaining([
@@ -1124,17 +824,13 @@ describe("Phase 7.2 calendar read model", () => {
           "Moderated Service",
         ]),
       );
-      const servicesRes = await actor.query(
-        api.calendar.booking.getCalendarBookings,
-        {
-          organizationId,
-          startTime: rangeStart,
-          endTime: rangeEnd,
-          tab: "services",
-        },
+      const services = await calQuery(
+        actor,
+        organizationId,
+        rangeStart,
+        rangeEnd,
+        "services",
       );
-      expect(servicesRes.truncated).toBe(false);
-      const services = servicesRes.items;
       expect(services.map((i) => i._id)).toEqual(
         expect.arrayContaining([
           ownClean.bookingId,
@@ -1144,17 +840,13 @@ describe("Phase 7.2 calendar read model", () => {
           ownArchived.bookingId,
         ]),
       );
-      const resourcesRes = await actor.query(
-        api.calendar.booking.getCalendarBookings,
-        {
-          organizationId,
-          startTime: rangeStart,
-          endTime: rangeEnd,
-          tab: "resources",
-        },
+      const resources = await calQuery(
+        actor,
+        organizationId,
+        rangeStart,
+        rangeEnd,
+        "resources",
       );
-      expect(resourcesRes.truncated).toBe(false);
-      const resources = resourcesRes.items;
       for (const visible of [
         resPublic,
         resPrivate,
@@ -1170,7 +862,6 @@ describe("Phase 7.2 calendar read model", () => {
       }
     }
 
-    // Nonstaff own resource booking stays detailed when its booking is clean.
     const ownResource = await book(
       creator.t,
       publicTypeId,
@@ -1178,21 +869,18 @@ describe("Phase 7.2 calendar read model", () => {
       14,
       { resource: true },
     );
-    const creatorResourcesAfterOwnRes = await creator.t.query(
-      api.calendar.booking.getCalendarBookings,
-      {
-        organizationId,
-        startTime: rangeStart,
-        endTime: rangeEnd,
-        tab: "resources",
-      },
+    const creatorResourcesAfterOwn = await calQuery(
+      creator.t,
+      organizationId,
+      rangeStart,
+      rangeEnd,
+      "resources",
     );
-    expect(creatorResourcesAfterOwnRes.truncated).toBe(false);
-    const creatorResourcesAfterOwn = creatorResourcesAfterOwnRes.items;
-    const ownDetailed = creatorResourcesAfterOwn.find(
-      (i) => i.projectId === ownResource.bookingId,
-    );
-    expect(ownDetailed).toMatchObject({
+    expect(
+      creatorResourcesAfterOwn.find(
+        (i) => i.projectId === ownResource.bookingId,
+      ),
+    ).toMatchObject({
       projectAlias: "Own Resource Booking",
       clientName: "Creator Member",
       resourceId,

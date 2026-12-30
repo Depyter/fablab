@@ -1,91 +1,75 @@
 import { describe, expect, test } from "vitest";
-import type { Id } from "../convex/_generated/dataModel";
+import type { Doc, Id } from "../convex/_generated/dataModel";
 import type { ResendComponentAdapter } from "../convex/lib/providers/resend";
 import { reconcileProviderNotificationStatuses } from "../convex/notify/service";
+import { DAY_MS, insertNotification, insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-const DAY = 86_400_000;
 const PARKED_AT = Number.MAX_SAFE_INTEGER;
+type DeliveryArgs = {
+  organizationId: Id<"organizations">;
+  notificationId: Id<"notifications">;
+  providerMessageId: string;
+  providerStatus?: string;
+  providerStatusUpdatedAt?: number;
+  nextProviderReconcileAt?: number;
+  providerReconcileMisses?: number;
+  providerReconcileDone?: boolean;
+};
 
-async function insertOrg(ctx: Ctx, name: string): Promise<Id<"organizations">> {
-  return await ctx.t.run((c) =>
-    c.db.insert("organizations", {
-      name,
-      slug: name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
-      timeZone: "UTC",
-      currency: "USD",
-      status: "active",
-    }),
-  );
-}
-
-async function insertNotification(
+const insertSent = (
   ctx: Ctx,
-  args: {
-    organizationId: Id<"organizations">;
-    idempotencyKey: string;
-    sentAt: number;
-  },
-): Promise<Id<"notifications">> {
-  return await ctx.t.run((c) =>
-    c.db.insert("notifications", {
-      organizationId: args.organizationId,
-      recipientProfileId: ctx.makerId,
-      channel: "email",
-      templateKey: "booking.created",
-      eventType: "booking.created",
-      subject: "Aging fixture",
-      body: "Body",
-      payload: JSON.stringify({}),
-      status: "sent",
-      idempotencyKey: args.idempotencyKey,
-      fireAt: args.sentAt,
-      nextAttemptAt: args.sentAt,
-      attempts: 1,
-      sentAt: args.sentAt,
-    }),
-  );
-}
+  organizationId: Id<"organizations">,
+  idempotencyKey: string,
+  sentAt = Date.now(),
+) =>
+  insertNotification(ctx, {
+    organizationId,
+    idempotencyKey,
+    status: "sent",
+    subject: "Aging fixture",
+    fireAt: sentAt,
+    sentAt,
+  });
 
-async function insertDelivery(
-  ctx: Ctx,
-  args: {
-    organizationId: Id<"organizations">;
-    notificationId: Id<"notifications">;
-    providerMessageId: string;
-    providerStatus?: string;
-    providerStatusUpdatedAt?: number;
-    nextProviderReconcileAt?: number;
-    providerReconcileMisses?: number;
-    providerReconcileDone?: boolean;
-  },
-): Promise<Id<"notificationDeliveries">> {
-  return await ctx.t.run((c) =>
+const insertDelivery = (ctx: Ctx, args: DeliveryArgs) =>
+  ctx.t.run((c) =>
     c.db.insert("notificationDeliveries", {
-      organizationId: args.organizationId,
-      notificationId: args.notificationId,
       attempt: 1,
       provider: "resend",
       status: "sent",
-      providerMessageId: args.providerMessageId,
-      ...(args.providerStatus !== undefined
-        ? { providerStatus: args.providerStatus }
-        : {}),
-      ...(args.providerStatusUpdatedAt !== undefined
-        ? { providerStatusUpdatedAt: args.providerStatusUpdatedAt }
-        : {}),
-      ...(args.nextProviderReconcileAt !== undefined
-        ? { nextProviderReconcileAt: args.nextProviderReconcileAt }
-        : {}),
-      ...(args.providerReconcileMisses !== undefined
-        ? { providerReconcileMisses: args.providerReconcileMisses }
-        : {}),
-      ...(args.providerReconcileDone !== undefined
-        ? { providerReconcileDone: args.providerReconcileDone }
-        : {}),
+      ...args,
     }),
   );
+
+const getDelivery = (ctx: Ctx, id: Id<"notificationDeliveries">) =>
+  ctx.t.run((c) => c.db.get("notificationDeliveries", id));
+
+async function creationTimeOf(ctx: Ctx, id: Id<"notificationDeliveries">) {
+  const row = await getDelivery(ctx, id);
+  if (!row) throw new Error("delivery missing");
+  return Math.floor(row._creationTime);
+}
+
+async function setupAging(
+  ctx: Ctx,
+  orgName: string,
+  key: string,
+  delivery: Omit<DeliveryArgs, "organizationId" | "notificationId">,
+) {
+  const organizationId = await insertOrg(ctx, orgName);
+  const notificationId = await insertSent(ctx, organizationId, key);
+  const deliveryId = await insertDelivery(ctx, {
+    organizationId,
+    notificationId,
+    ...delivery,
+  });
+  return {
+    organizationId,
+    deliveryId,
+    created: await creationTimeOf(ctx, deliveryId),
+  };
 }
 
 function makeStatusAdapter(
@@ -110,365 +94,295 @@ function makeStatusAdapter(
   };
 }
 
-async function getDelivery(ctx: Ctx, deliveryId: Id<"notificationDeliveries">) {
-  return await ctx.t.run((c) => c.db.get("notificationDeliveries", deliveryId));
-}
-
-/** Floored creation time (convex-test timestamps can be fractional). */
-async function creationTimeOf(
-  ctx: Ctx,
-  deliveryId: Id<"notificationDeliveries">,
-): Promise<number> {
-  const row = await getDelivery(ctx, deliveryId);
-  if (!row) throw new Error("delivery missing");
-  return Math.floor(row._creationTime);
-}
-
-async function sweep(
+const sweep = (
   ctx: Ctx,
   now: number,
   adapter: ResendComponentAdapter,
   args: { limit?: number; cursor?: string | null } = {},
-) {
-  return await ctx.t.run((c) =>
+) =>
+  ctx.t.run((c) =>
     reconcileProviderNotificationStatuses(
       c,
-      { now, ...args },
+      { now, limit: 10, ...args },
       { resend: adapter },
     ),
   );
-}
 
-async function failureAudits(ctx: Ctx) {
-  const rows = await ctx.t.run((c) => c.db.query("auditEvents").collect());
-  return rows.filter(
+const expectSweep = async (
+  ctx: Ctx,
+  now: number,
+  adapter: ResendComponentAdapter,
+  expected: Record<string, unknown>,
+  args: { limit?: number; cursor?: string | null } = {},
+) => {
+  const res = await sweep(ctx, now, adapter, args);
+  expect(res).toMatchObject(expected);
+  return res;
+};
+
+const expectState = async (
+  ctx: Ctx,
+  deliveryId: Id<"notificationDeliveries">,
+  expected: Partial<Doc<"notificationDeliveries">>,
+) => expect(await getDelivery(ctx, deliveryId)).toMatchObject(expected);
+
+const failureAudits = async (ctx: Ctx) =>
+  (await ctx.t.run((c) => c.db.query("auditEvents").collect())).filter(
     (row) => row.action === "notification.providerReconcileFailed",
   );
-}
 
 describe("provider reconciliation aging", () => {
   test("null provider record: bounded calls (<=3) with 1d/7d backoff, then done", async () => {
     const ctx = await setupUsers();
-    const organizationId = await insertOrg(ctx, "Aging Null Org");
-    const notificationId = await insertNotification(ctx, {
-      organizationId,
-      idempotencyKey: "aging-null-1",
-      sentAt: Date.now(),
-    });
-    const deliveryId = await insertDelivery(ctx, {
-      organizationId,
-      notificationId,
-      providerMessageId: "re_null_1",
-    });
-    const created = await creationTimeOf(ctx, deliveryId);
+    const { deliveryId, created } = await setupAging(
+      ctx,
+      "Aging Null Org",
+      "aging-null-1",
+      {
+        providerMessageId: "re_null_1",
+      },
+    );
     const { adapter, calls } = makeStatusAdapter(() => null);
 
-    const day0 = await sweep(ctx, created, adapter, { limit: 10 });
-    expect(day0).toMatchObject({ checked: 1, updated: 0, errors: 0 });
+    await expectSweep(ctx, created, adapter, {
+      checked: 1,
+      updated: 0,
+      errors: 0,
+    });
     expect(calls).toEqual(["re_null_1"]);
-    expect(await getDelivery(ctx, deliveryId)).toMatchObject({
+    await expectState(ctx, deliveryId, {
       providerReconcileMisses: 1,
       providerReconcileDone: false,
-      nextProviderReconcileAt: created + DAY,
+      nextProviderReconcileAt: created + DAY_MS,
     });
 
-    // Backed off: a same-day re-sweep must not call the provider again.
-    expect(await sweep(ctx, created, adapter, { limit: 10 })).toMatchObject({
-      checked: 0,
-    });
+    await expectSweep(ctx, created, adapter, { checked: 0 });
     expect(calls).toHaveLength(1);
 
-    expect(
-      await sweep(ctx, created + DAY, adapter, { limit: 10 }),
-    ).toMatchObject({
-      checked: 1,
-    });
+    await expectSweep(ctx, created + DAY_MS, adapter, { checked: 1 });
     expect(calls).toHaveLength(2);
-    expect(await getDelivery(ctx, deliveryId)).toMatchObject({
+    await expectState(ctx, deliveryId, {
       providerReconcileMisses: 2,
       providerReconcileDone: false,
-      nextProviderReconcileAt: created + DAY + 7 * DAY,
+      nextProviderReconcileAt: created + 8 * DAY_MS,
     });
 
-    expect(
-      await sweep(ctx, created + 2 * DAY, adapter, { limit: 10 }),
-    ).toMatchObject({ checked: 0 });
+    await expectSweep(ctx, created + 2 * DAY_MS, adapter, { checked: 0 });
     expect(calls).toHaveLength(2);
 
-    expect(
-      await sweep(ctx, created + 8 * DAY, adapter, { limit: 10 }),
-    ).toMatchObject({
-      checked: 1,
-    });
+    await expectSweep(ctx, created + 8 * DAY_MS, adapter, { checked: 1 });
     expect(calls).toHaveLength(3);
-    expect(await getDelivery(ctx, deliveryId)).toMatchObject({
+    await expectState(ctx, deliveryId, {
       providerReconcileMisses: 3,
       providerReconcileDone: true,
       nextProviderReconcileAt: PARKED_AT,
     });
 
-    // Done rows are never polled again, however far time advances.
-    expect(
-      await sweep(ctx, created + 38 * DAY, adapter, { limit: 10 }),
-    ).toMatchObject({ checked: 0 });
-    expect(
-      await sweep(ctx, created + 180 * DAY, adapter, { limit: 10 }),
-    ).toMatchObject({ checked: 0 });
+    for (const d of [38, 180]) {
+      await expectSweep(ctx, created + d * DAY_MS, adapter, { checked: 0 });
+    }
     expect(calls).toHaveLength(3);
     expect(await failureAudits(ctx)).toHaveLength(0);
   });
 
   test("equal delivered status: misses/backoff accumulate, then done after the cutoff", async () => {
     const ctx = await setupUsers();
-    const organizationId = await insertOrg(ctx, "Aging Equal Org");
-    const notificationId = await insertNotification(ctx, {
-      organizationId,
-      idempotencyKey: "aging-equal-1",
-      sentAt: Date.now(),
-    });
-    const deliveryId = await insertDelivery(ctx, {
-      organizationId,
-      notificationId,
-      providerMessageId: "re_equal_1",
-      providerStatus: "delivered",
-      providerStatusUpdatedAt: 123,
-    });
-    const created = await creationTimeOf(ctx, deliveryId);
+    const { deliveryId, created } = await setupAging(
+      ctx,
+      "Aging Equal Org",
+      "aging-equal-1",
+      {
+        providerMessageId: "re_equal_1",
+        providerStatus: "delivered",
+        providerStatusUpdatedAt: 123,
+      },
+    );
     const { adapter, calls } = makeStatusAdapter(() => ({
       status: "delivered",
     }));
 
-    expect(await sweep(ctx, created, adapter, { limit: 10 })).toMatchObject({
+    await expectSweep(ctx, created, adapter, {
       checked: 1,
       updated: 0,
       errors: 0,
     });
-    // Equal status is a miss: stored status/timestamp are untouched.
-    expect(await getDelivery(ctx, deliveryId)).toMatchObject({
+    await expectState(ctx, deliveryId, {
       providerStatus: "delivered",
       providerStatusUpdatedAt: 123,
       providerReconcileMisses: 1,
       providerReconcileDone: false,
-      nextProviderReconcileAt: created + DAY,
+      nextProviderReconcileAt: created + DAY_MS,
     });
 
-    expect(
-      await sweep(ctx, created + DAY, adapter, { limit: 10 }),
-    ).toMatchObject({
+    await expectSweep(ctx, created + DAY_MS, adapter, {
       checked: 1,
       updated: 0,
     });
-    expect(await getDelivery(ctx, deliveryId)).toMatchObject({
+    await expectState(ctx, deliveryId, {
       providerReconcileMisses: 2,
-      nextProviderReconcileAt: created + DAY + 7 * DAY,
+      nextProviderReconcileAt: created + 8 * DAY_MS,
     });
 
-    expect(
-      await sweep(ctx, created + 8 * DAY, adapter, { limit: 10 }),
-    ).toMatchObject({
+    await expectSweep(ctx, created + 8 * DAY_MS, adapter, {
       checked: 1,
       updated: 0,
     });
-    expect(await getDelivery(ctx, deliveryId)).toMatchObject({
+    await expectState(ctx, deliveryId, {
       providerReconcileMisses: 3,
       providerReconcileDone: true,
       nextProviderReconcileAt: PARKED_AT,
     });
     expect(calls).toEqual(["re_equal_1", "re_equal_1", "re_equal_1"]);
 
-    expect(
-      await sweep(ctx, created + 100 * DAY, adapter, { limit: 10 }),
-    ).toMatchObject({ checked: 0 });
+    await expectSweep(ctx, created + 100 * DAY_MS, adapter, { checked: 0 });
     expect(calls).toHaveLength(3);
   });
 
   test("erroring provider: bounded calls and at most first-failure + done-transition audits", async () => {
     const ctx = await setupUsers();
-    const organizationId = await insertOrg(ctx, "Aging Error Org");
-    const notificationId = await insertNotification(ctx, {
-      organizationId,
-      idempotencyKey: "aging-error-1",
-      sentAt: Date.now(),
-    });
-    const deliveryId = await insertDelivery(ctx, {
-      organizationId,
-      notificationId,
-      providerMessageId: "re_error_1",
-    });
-    const created = await creationTimeOf(ctx, deliveryId);
+    const { deliveryId, created } = await setupAging(
+      ctx,
+      "Aging Error Org",
+      "aging-error-1",
+      {
+        providerMessageId: "re_error_1",
+      },
+    );
     const { adapter, calls } = makeStatusAdapter(() => {
       throw new Error("provider down");
     });
 
-    expect(await sweep(ctx, created, adapter, { limit: 10 })).toMatchObject({
+    await expectSweep(ctx, created, adapter, {
       checked: 1,
       updated: 0,
       errors: 1,
     });
-    expect(await getDelivery(ctx, deliveryId)).toMatchObject({
+    await expectState(ctx, deliveryId, {
       providerReconcileMisses: 1,
       providerReconcileDone: false,
-      nextProviderReconcileAt: created + DAY,
+      nextProviderReconcileAt: created + DAY_MS,
     });
-    expect(await failureAudits(ctx)).toHaveLength(1);
-    expect((await failureAudits(ctx))[0]?.details).toContain(
+    const audits = await failureAudits(ctx);
+    expect(audits).toHaveLength(1);
+    expect(audits[0]?.details).toContain(
       "providerStatus reconciliation failed: provider down",
     );
 
-    // Backed off: no call, no error, and crucially no fresh audit.
-    expect(await sweep(ctx, created, adapter, { limit: 10 })).toMatchObject({
-      checked: 0,
-      errors: 0,
-    });
+    await expectSweep(ctx, created, adapter, { checked: 0, errors: 0 });
     expect(calls).toHaveLength(1);
     expect(await failureAudits(ctx)).toHaveLength(1);
 
-    expect(
-      await sweep(ctx, created + DAY, adapter, { limit: 10 }),
-    ).toMatchObject({
+    await expectSweep(ctx, created + DAY_MS, adapter, {
       checked: 1,
       errors: 1,
     });
     expect(calls).toHaveLength(2);
-    expect(await getDelivery(ctx, deliveryId)).toMatchObject({
+    await expectState(ctx, deliveryId, {
       providerReconcileMisses: 2,
-      nextProviderReconcileAt: created + DAY + 7 * DAY,
+      nextProviderReconcileAt: created + 8 * DAY_MS,
     });
-    // Second consecutive failure is not a transition: still one audit.
     expect(await failureAudits(ctx)).toHaveLength(1);
 
-    expect(
-      await sweep(ctx, created + 8 * DAY, adapter, { limit: 10 }),
-    ).toMatchObject({
+    await expectSweep(ctx, created + 8 * DAY_MS, adapter, {
       checked: 1,
       errors: 1,
     });
     expect(calls).toHaveLength(3);
-    expect(await getDelivery(ctx, deliveryId)).toMatchObject({
+    await expectState(ctx, deliveryId, {
       providerReconcileMisses: 3,
       providerReconcileDone: true,
       nextProviderReconcileAt: PARKED_AT,
     });
-    // Done transition audits once; total stays bounded at 2.
     expect(await failureAudits(ctx)).toHaveLength(2);
 
-    expect(
-      await sweep(ctx, created + 90 * DAY, adapter, { limit: 10 }),
-    ).toMatchObject({ checked: 0, errors: 0 });
+    await expectSweep(ctx, created + 90 * DAY_MS, adapter, {
+      checked: 0,
+      errors: 0,
+    });
     expect(calls).toHaveLength(3);
     expect(await failureAudits(ctx)).toHaveLength(2);
   });
 
   test("advancing delivered -> complained still works before the cutoff and resets misses", async () => {
     const ctx = await setupUsers();
-    const organizationId = await insertOrg(ctx, "Aging Advance Org");
-    const notificationId = await insertNotification(ctx, {
-      organizationId,
-      idempotencyKey: "aging-advance-1",
-      sentAt: Date.now(),
-    });
-    const deliveryId = await insertDelivery(ctx, {
-      organizationId,
-      notificationId,
-      providerMessageId: "re_advance_1",
-      providerStatus: "sent",
-      providerStatusUpdatedAt: 7,
-    });
-    const created = await creationTimeOf(ctx, deliveryId);
+    const { deliveryId, created } = await setupAging(
+      ctx,
+      "Aging Advance Org",
+      "aging-advance-1",
+      {
+        providerMessageId: "re_advance_1",
+        providerStatus: "sent",
+        providerStatusUpdatedAt: 7,
+      },
+    );
     let current: unknown = { status: "delivered" };
     const { adapter, calls } = makeStatusAdapter(() => current);
 
-    expect(await sweep(ctx, created, adapter, { limit: 10 })).toMatchObject({
-      checked: 1,
-      updated: 1,
-    });
-    expect(await getDelivery(ctx, deliveryId)).toMatchObject({
+    await expectSweep(ctx, created, adapter, { checked: 1, updated: 1 });
+    await expectState(ctx, deliveryId, {
       providerStatus: "delivered",
       providerStatusUpdatedAt: created,
       providerReconcileMisses: 0,
       providerReconcileDone: false,
-      nextProviderReconcileAt: created + 7 * DAY,
+      nextProviderReconcileAt: created + 7 * DAY_MS,
     });
 
-    // Non-terminal advance rechecks in 7 days, not sooner.
-    expect(
-      await sweep(ctx, created + DAY, adapter, { limit: 10 }),
-    ).toMatchObject({ checked: 0 });
+    await expectSweep(ctx, created + DAY_MS, adapter, { checked: 0 });
     expect(calls).toHaveLength(1);
 
-    // The provider reports complaints as a flag on the raw status, which
-    // normalization maps to the ranked "complained" status.
     current = { status: "delivered", complained: true };
-    expect(
-      await sweep(ctx, created + 7 * DAY, adapter, { limit: 10 }),
-    ).toMatchObject({
+    await expectSweep(ctx, created + 7 * DAY_MS, adapter, {
       checked: 1,
       updated: 1,
     });
-    expect(await getDelivery(ctx, deliveryId)).toMatchObject({
+    await expectState(ctx, deliveryId, {
       providerStatus: "complained",
-      providerStatusUpdatedAt: created + 7 * DAY,
+      providerStatusUpdatedAt: created + 7 * DAY_MS,
       providerReconcileMisses: 0,
       providerReconcileDone: false,
-      nextProviderReconcileAt: created + 14 * DAY,
+      nextProviderReconcileAt: created + 14 * DAY_MS,
     });
 
-    // After the advance, equal complained statuses age out in 1d/7d/done.
-    expect(
-      await sweep(ctx, created + 14 * DAY, adapter, { limit: 10 }),
-    ).toMatchObject({
+    await expectSweep(ctx, created + 14 * DAY_MS, adapter, {
       checked: 1,
       updated: 0,
     });
-    expect(await getDelivery(ctx, deliveryId)).toMatchObject({
+    await expectState(ctx, deliveryId, {
       providerReconcileMisses: 1,
-      nextProviderReconcileAt: created + 15 * DAY,
+      nextProviderReconcileAt: created + 15 * DAY_MS,
     });
-    expect(
-      await sweep(ctx, created + 15 * DAY, adapter, { limit: 10 }),
-    ).toMatchObject({
+    await expectSweep(ctx, created + 15 * DAY_MS, adapter, {
       checked: 1,
       updated: 0,
     });
-    expect(
-      await sweep(ctx, created + 22 * DAY, adapter, { limit: 10 }),
-    ).toMatchObject({
+    await expectSweep(ctx, created + 22 * DAY_MS, adapter, {
       checked: 1,
       updated: 0,
     });
-    expect(await getDelivery(ctx, deliveryId)).toMatchObject({
+    await expectState(ctx, deliveryId, {
       providerStatus: "complained",
       providerReconcileMisses: 3,
       providerReconcileDone: true,
       nextProviderReconcileAt: PARKED_AT,
     });
-    expect(
-      await sweep(ctx, created + 60 * DAY, adapter, { limit: 10 }),
-    ).toMatchObject({ checked: 0 });
+    await expectSweep(ctx, created + 60 * DAY_MS, adapter, { checked: 0 });
     expect(calls).toHaveLength(5);
   });
 
   test("advancing to a terminal status marks the row done immediately", async () => {
     const ctx = await setupUsers();
-    const organizationId = await insertOrg(ctx, "Aging Terminal Org");
-    const notificationId = await insertNotification(ctx, {
-      organizationId,
-      idempotencyKey: "aging-terminal-1",
-      sentAt: Date.now(),
-    });
-    const deliveryId = await insertDelivery(ctx, {
-      organizationId,
-      notificationId,
-      providerMessageId: "re_terminal_1",
-    });
-    const created = await creationTimeOf(ctx, deliveryId);
+    const { deliveryId, created } = await setupAging(
+      ctx,
+      "Aging Terminal Org",
+      "aging-terminal-1",
+      {
+        providerMessageId: "re_terminal_1",
+      },
+    );
     const { adapter, calls } = makeStatusAdapter(() => ({ status: "bounced" }));
 
-    expect(await sweep(ctx, created, adapter, { limit: 10 })).toMatchObject({
-      checked: 1,
-      updated: 1,
-    });
-    expect(await getDelivery(ctx, deliveryId)).toMatchObject({
+    await expectSweep(ctx, created, adapter, { checked: 1, updated: 1 });
+    await expectState(ctx, deliveryId, {
       status: "failed",
       error: "Email bounced",
       providerStatus: "bounced",
@@ -476,54 +390,36 @@ describe("provider reconciliation aging", () => {
       providerReconcileDone: true,
       nextProviderReconcileAt: PARKED_AT,
     });
-    expect(
-      await sweep(ctx, created + 30 * DAY, adapter, { limit: 10 }),
-    ).toMatchObject({ checked: 0 });
+    await expectSweep(ctx, created + 30 * DAY_MS, adapter, { checked: 0 });
     expect(calls).toEqual(["re_terminal_1"]);
   });
 
   test("age cutoff: a delivery older than 90d is done on its next miss even with misses left", async () => {
     const ctx = await setupUsers();
-    const organizationId = await insertOrg(ctx, "Aging Age Org");
-    const notificationId = await insertNotification(ctx, {
-      organizationId,
-      idempotencyKey: "aging-age-1",
-      sentAt: Date.now(),
-    });
-    const deliveryId = await insertDelivery(ctx, {
-      organizationId,
-      notificationId,
-      providerMessageId: "re_age_1",
-    });
-    const created = await creationTimeOf(ctx, deliveryId);
+    const { deliveryId, created } = await setupAging(
+      ctx,
+      "Aging Age Org",
+      "aging-age-1",
+      {
+        providerMessageId: "re_age_1",
+      },
+    );
     const { adapter, calls } = makeStatusAdapter(() => null);
 
-    // Exactly 90d old: not yet over the cutoff, normal 1d backoff.
-    expect(
-      await sweep(ctx, created + 90 * DAY, adapter, { limit: 10 }),
-    ).toMatchObject({
-      checked: 1,
-    });
-    expect(await getDelivery(ctx, deliveryId)).toMatchObject({
+    await expectSweep(ctx, created + 90 * DAY_MS, adapter, { checked: 1 });
+    await expectState(ctx, deliveryId, {
       providerReconcileMisses: 1,
       providerReconcileDone: false,
-      nextProviderReconcileAt: created + 91 * DAY,
+      nextProviderReconcileAt: created + 91 * DAY_MS,
     });
 
-    // Over 90d: this miss marks done despite misses (2) being below 3.
-    expect(
-      await sweep(ctx, created + 91 * DAY, adapter, { limit: 10 }),
-    ).toMatchObject({
-      checked: 1,
-    });
-    expect(await getDelivery(ctx, deliveryId)).toMatchObject({
+    await expectSweep(ctx, created + 91 * DAY_MS, adapter, { checked: 1 });
+    await expectState(ctx, deliveryId, {
       providerReconcileMisses: 2,
       providerReconcileDone: true,
       nextProviderReconcileAt: PARKED_AT,
     });
-    expect(
-      await sweep(ctx, created + 200 * DAY, adapter, { limit: 10 }),
-    ).toMatchObject({ checked: 0 });
+    await expectSweep(ctx, created + 200 * DAY_MS, adapter, { checked: 0 });
     expect(calls).toHaveLength(2);
   });
 
@@ -531,73 +427,60 @@ describe("provider reconciliation aging", () => {
     const ctx = await setupUsers();
     const organizationId = await insertOrg(ctx, "Aging Parent Org");
     const approxNow = Date.now();
-    const pendingNotificationId = await ctx.t.run((c) =>
-      c.db.insert("notifications", {
-        organizationId,
-        recipientProfileId: ctx.makerId,
-        channel: "email",
-        templateKey: "booking.created",
-        eventType: "booking.created",
-        subject: "Pending fixture",
-        body: "Body",
-        payload: JSON.stringify({}),
-        status: "pending",
-        idempotencyKey: "aging-non-sent-parent",
-        fireAt: approxNow,
-        nextAttemptAt: approxNow,
-        attempts: 0,
-      }),
-    );
-    const sentNotificationId = await insertNotification(ctx, {
+    const pendingId = await insertNotification(ctx, {
       organizationId,
-      idempotencyKey: "aging-sent-parent",
-      sentAt: approxNow,
+      subject: "Pending fixture",
+      idempotencyKey: "aging-non-sent-parent",
+      fireAt: approxNow,
     });
-    const nonSentDelivery = await insertDelivery(ctx, {
+    const sentId = await insertSent(
+      ctx,
       organizationId,
-      notificationId: pendingNotificationId,
+      "aging-sent-parent",
+      approxNow,
+    );
+    const nonSent = await insertDelivery(ctx, {
+      organizationId,
+      notificationId: pendingId,
       providerMessageId: "re_non_sent_parent",
       providerStatus: "sent",
       nextProviderReconcileAt: 1,
     });
-    const validDelivery = await insertDelivery(ctx, {
+    const valid = await insertDelivery(ctx, {
       organizationId,
-      notificationId: sentNotificationId,
+      notificationId: sentId,
       providerMessageId: "re_valid_parent",
       providerStatus: "sent",
       nextProviderReconcileAt: 2,
     });
-    const created = await creationTimeOf(ctx, nonSentDelivery);
+    const created = await creationTimeOf(ctx, nonSent);
     const { adapter, calls } = makeStatusAdapter(() => ({
       status: "delivered",
     }));
 
-    // Limit 1: the non-sent-parent delivery is at the due head. It is aged
-    // (1d backoff) instead of polling the provider or blocking page two.
-    const firstPage = await sweep(ctx, created, adapter, { limit: 1 });
-    expect(firstPage).toMatchObject({
-      checked: 0,
-      updated: 0,
-      errors: 0,
-      hasMore: true,
-    });
+    await expectSweep(
+      ctx,
+      created,
+      adapter,
+      { checked: 0, updated: 0, errors: 0, hasMore: true },
+      { limit: 1 },
+    );
     expect(calls).toEqual([]);
-    expect(await getDelivery(ctx, nonSentDelivery)).toMatchObject({
+    await expectState(ctx, nonSent, {
       providerReconcileMisses: 1,
       providerReconcileDone: false,
-      nextProviderReconcileAt: created + DAY,
+      nextProviderReconcileAt: created + DAY_MS,
     });
 
-    // Same sweep time: the backed-off non-sent row no longer occupies the due
-    // head, so the valid sent-parent delivery is reached.
-    const secondPage = await sweep(ctx, created, adapter, { limit: 1 });
-    expect(secondPage).toMatchObject({
-      checked: 1,
-      updated: 1,
-      errors: 0,
-    });
+    await expectSweep(
+      ctx,
+      created,
+      adapter,
+      { checked: 1, updated: 1, errors: 0 },
+      { limit: 1 },
+    );
     expect(calls).toEqual(["re_valid_parent"]);
-    expect(await getDelivery(ctx, validDelivery)).toMatchObject({
+    await expectState(ctx, valid, {
       providerStatus: "delivered",
       providerReconcileMisses: 0,
     });
@@ -607,105 +490,91 @@ describe("provider reconciliation aging", () => {
     const ctx = await setupUsers();
     const organizationId = await insertOrg(ctx, "Aging Fresh Org");
     const approxNow = Date.now();
+    const seed = async (
+      key: string,
+      delivery: Omit<DeliveryArgs, "organizationId" | "notificationId">,
+    ) => {
+      const notificationId = await insertSent(
+        ctx,
+        organizationId,
+        key,
+        approxNow,
+      );
+      return await insertDelivery(ctx, {
+        organizationId,
+        notificationId,
+        ...delivery,
+      });
+    };
 
-    const freshNotification = await insertNotification(ctx, {
-      organizationId,
-      idempotencyKey: "aging-fresh-1",
-      sentAt: approxNow,
-    });
-    const agedDueNotification = await insertNotification(ctx, {
-      organizationId,
-      idempotencyKey: "aging-fresh-aged",
-      sentAt: approxNow,
-    });
-    const futureNotification = await insertNotification(ctx, {
-      organizationId,
-      idempotencyKey: "aging-fresh-future",
-      sentAt: approxNow,
-    });
-    const doneNotification = await insertNotification(ctx, {
-      organizationId,
-      idempotencyKey: "aging-fresh-done",
-      sentAt: approxNow,
-    });
-
-    // Fresh: legacy undefined next (due, sorts first). Aged-due: numeric
-    // past next with 2 misses. Future: backed off 30d. Done: parked.
-    const freshDelivery = await insertDelivery(ctx, {
-      organizationId,
-      notificationId: freshNotification,
+    const fresh = await seed("aging-fresh-1", {
       providerMessageId: "re_fresh",
       providerStatus: "sent",
     });
-    const agedDelivery = await insertDelivery(ctx, {
-      organizationId,
-      notificationId: agedDueNotification,
+    const aged = await seed("aging-fresh-aged", {
       providerMessageId: "re_aged_due",
       providerStatus: "delivered",
       providerReconcileMisses: 2,
       nextProviderReconcileAt: 1,
     });
-    await insertDelivery(ctx, {
-      organizationId,
-      notificationId: futureNotification,
+    await seed("aging-fresh-future", {
       providerMessageId: "re_future",
       providerStatus: "delivered",
       providerReconcileMisses: 1,
-      nextProviderReconcileAt: approxNow + 30 * DAY,
+      nextProviderReconcileAt: approxNow + 30 * DAY_MS,
     });
-    await insertDelivery(ctx, {
-      organizationId,
-      notificationId: doneNotification,
+    await seed("aging-fresh-done", {
       providerMessageId: "re_done",
       providerStatus: "delivered",
       providerReconcileMisses: 3,
       providerReconcileDone: true,
       nextProviderReconcileAt: PARKED_AT,
     });
-    const created = await creationTimeOf(ctx, freshDelivery);
+
+    const created = await creationTimeOf(ctx, fresh);
     const { adapter, calls } = makeStatusAdapter(() => ({
       status: "delivered",
     }));
 
-    // Limit 1: the fresh (undefined-next) row is reached first, ahead of
-    // the aged due row, and done/future rows consume no slots.
-    const firstPage = await sweep(ctx, created, adapter, { limit: 1 });
-    expect(firstPage).toMatchObject({
-      notificationsScanned: 1,
-      checked: 1,
-      updated: 1,
-      hasMore: true,
-    });
+    const firstPage = await expectSweep(
+      ctx,
+      created,
+      adapter,
+      { notificationsScanned: 1, checked: 1, updated: 1, hasMore: true },
+      { limit: 1 },
+    );
     expect(calls).toEqual(["re_fresh"]);
-    expect(await getDelivery(ctx, freshDelivery)).toMatchObject({
+    await expectState(ctx, fresh, {
       providerStatus: "delivered",
       providerReconcileMisses: 0,
-      nextProviderReconcileAt: created + 7 * DAY,
+      nextProviderReconcileAt: created + 7 * DAY_MS,
     });
 
-    const secondPage = await sweep(ctx, created, adapter, {
-      limit: 1,
-      cursor: firstPage.nextCursor,
-    });
-    expect(secondPage).toMatchObject({
-      notificationsScanned: 1,
-      checked: 1,
-      updated: 0,
-      hasMore: false,
-      nextCursor: null,
-    });
+    await expectSweep(
+      ctx,
+      created,
+      adapter,
+      {
+        notificationsScanned: 1,
+        checked: 1,
+        updated: 0,
+        hasMore: false,
+        nextCursor: null,
+      },
+      { limit: 1, cursor: firstPage.nextCursor },
+    );
     expect(calls).toEqual(["re_fresh", "re_aged_due"]);
-    // Aged row's third miss marks it done.
-    expect(await getDelivery(ctx, agedDelivery)).toMatchObject({
+    await expectState(ctx, aged, {
       providerReconcileMisses: 3,
       providerReconcileDone: true,
       nextProviderReconcileAt: PARKED_AT,
     });
 
-    // At +30d the future row and the fresh row (recheck at +7d) are due;
-    // the done rows are still never called.
-    const later = await sweep(ctx, created + 30 * DAY, adapter, { limit: 10 });
-    expect(later).toMatchObject({ checked: 2, updated: 0, errors: 0 });
+    await expectSweep(ctx, created + 30 * DAY_MS, adapter, {
+      checked: 2,
+      updated: 0,
+      errors: 0,
+    });
     expect(calls.slice(2)).toEqual(["re_fresh", "re_future"]);
     expect(calls).not.toContain("re_done");
   });

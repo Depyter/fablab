@@ -1,13 +1,7 @@
 // Pure scheduling predicates over half-open intervals [start, end).
 // Touching intervals ([10,20) and [20,30)) do NOT overlap.
-
 import { assertNonNegativeSafeInt } from "./primitives";
-
-export interface TimeWindow {
-  startTime: number;
-  endTime: number;
-}
-
+export type TimeWindow = { startTime: number; endTime: number };
 export function isValidWindow(w: TimeWindow): boolean {
   return (
     Number.isFinite(w.startTime) &&
@@ -15,51 +9,33 @@ export function isValidWindow(w: TimeWindow): boolean {
     w.endTime > w.startTime
   );
 }
-
 export function overlaps(a: TimeWindow, b: TimeWindow): boolean {
   return a.startTime < b.endTime && b.startTime < a.endTime;
 }
-
-/**
- * Weekday gate. Weekday is 0=Sunday..6=Saturday in lab time.
- * Undefined/empty `availableDays` means every day is allowed (legacy semantics).
- */
+/** Weekday 0=Sunday..6=Saturday; undefined/empty `availableDays` allows every day. */
 export function isWeekdayAllowed(
   weekday: number,
   availableDays?: ReadonlyArray<number>,
 ): boolean {
-  if (!availableDays || availableDays.length === 0) return true;
-  return availableDays.includes(weekday);
+  return !availableDays?.length || availableDays.includes(weekday);
 }
-
-// ---------------------------------------------------------------------------
-// Capacity (seats/slots). Capacity 0 means closed — not unlimited.
-// ---------------------------------------------------------------------------
-
+/** Capacity 0 means closed — not unlimited. */
 export function remainingCapacity(capacity: number, used: number): number {
   assertNonNegativeSafeInt(capacity, "capacity");
   assertNonNegativeSafeInt(used, "used");
   return Math.max(0, capacity - used);
 }
-
-// ---------------------------------------------------------------------------
-// Quantity pools: many units of a resource (e.g. 3 projectors).
-// Usage at time t = sum of quantities covering t (half-open).
-// ---------------------------------------------------------------------------
-
-export interface QuantifiedWindow extends TimeWindow {
-  quantity: number;
-}
-
-/** Peak simultaneous usage over all quantified windows (sweep line; ends before starts at equal times). */
+export type QuantifiedWindow = TimeWindow & { quantity: number };
+/** Peak simultaneous usage (sweep line; ends before starts at equal times). */
 export function maxConcurrentUsage(
   windows: ReadonlyArray<QuantifiedWindow>,
 ): number {
   const events: Array<{ time: number; delta: number }> = [];
   for (const w of windows) {
     assertNonNegativeSafeInt(w.quantity, "quantity");
-    if (!isValidWindow(w))
+    if (!isValidWindow(w)) {
       throw new Error("quantified window must satisfy start < end");
+    }
     events.push({ time: w.startTime, delta: w.quantity });
     events.push({ time: w.endTime, delta: -w.quantity });
   }
@@ -72,7 +48,6 @@ export function maxConcurrentUsage(
   }
   return peak;
 }
-
 /** Peak existing usage at any instant inside `window`. */
 export function peakUsageDuring(
   existing: ReadonlyArray<QuantifiedWindow>,
@@ -91,8 +66,7 @@ export function peakUsageDuring(
   ];
   return Math.max(0, ...points.map(usageAt));
 }
-
-/** True iff adding `candidateQuantity` keeps peak usage within `totalCapacity` throughout the window. */
+/** True iff adding `candidateQuantity` keeps peak usage within `totalCapacity`. */
 export function canFitQuantity(
   existing: ReadonlyArray<QuantifiedWindow>,
   candidate: TimeWindow,

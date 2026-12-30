@@ -1,8 +1,4 @@
-// Text moderation endpoint: thin authenticated preflight wrapper over
-// the content moderation service. Preflight is fail-closed: it throws when the
-// provider key is missing or the provider call fails. The explicit
-// ALLOW_UNMODERATED_TEXT=true flag is the only text-moderation bypass (separate
-// from ALLOW_UNMODERATED_FILES).
+// Text moderation preflight endpoint: thin authz wrapper over service/moderation.
 import { v } from "convex/values";
 import { authzAction, requireOrganization, requirePolicy } from "../lib/authz";
 import { rateLimiter } from "../ratelimit";
@@ -18,15 +14,9 @@ export {
   stripModerationMetadata,
   textModerationBypassEnabled,
 } from "./service/moderation";
-
 export const validateTextContent = authzAction({
   args: { texts: v.array(v.string()) },
-  handler: async (
-    ctx,
-    args,
-  ): Promise<{ flagged: boolean; categories: string }> => {
-    // Require an active organization membership before consuming provider or
-    // rate-limit quota or bypassing moderation.
+  handler: async (ctx, args) => {
     requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
     await rateLimiter.limit(ctx, "validateTextContent", {

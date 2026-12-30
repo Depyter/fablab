@@ -54,7 +54,6 @@ function parseCsv(csv: string): string[][] {
   }
   return records;
 }
-
 describe("csv kernel", () => {
   it("emits deterministic header order, CRLF endings, and typed values", () => {
     const csv = toCsv(
@@ -67,7 +66,6 @@ describe("csv kernel", () => {
     expect(csv).toBe("a,b,c,d,e\r\nx,2,true,,\r\ny,0,false,z,\r\n");
     expect(csv.endsWith("\r\n")).toBe(true);
   });
-
   it("escapes commas, quotes, CR and LF per RFC 4180", () => {
     const csv = toCsv(
       [
@@ -85,7 +83,6 @@ describe("csv kernel", () => {
       'plain,comma,quote,newline,crlf\r\nhello,"a,b","he said ""hi""","line1\nline2","a\r\nb"\r\n',
     );
   });
-
   it("mitigates formula prefixes = + - @ TAB and CR with a leading quote", () => {
     const csv = toCsv(
       [
@@ -117,8 +114,7 @@ describe("csv kernel", () => {
       "eq,plus,minus,at,tab,cr,negativeNumber,negativeDecimal,safe\r\n" +
         "'=1+1,'+cmd,'-2+3,'@SUM(A1),'\tcell,\"'\rcell\",-5,-12.34,plain\r\n",
     );
-    const parsed = parseCsv(csv);
-    expect(parsed[1]).toEqual([
+    expect(parseCsv(csv)[1]).toEqual([
       "'=1+1",
       "'+cmd",
       "'-2+3",
@@ -130,7 +126,6 @@ describe("csv kernel", () => {
       "plain",
     ]);
   });
-
   it("keeps plain negative numeric literals while neutralizing numeric-prefixed formulas", () => {
     const csv = toCsv(
       [
@@ -169,7 +164,6 @@ describe("csv kernel", () => {
         "-5,-12.34,-1e+21,-1e-7,-1e5,'-1e+cmd,'-1+cmd,'-@A1,'=1e5,'+1e5,' -cmd,' =1\r\n",
     );
   });
-
   it("applies formula mitigation to headers and handles prototype-named keys safely", () => {
     expect(toCsv([], ["=evil"])).toBe("'=evil\r\n");
     expect(toCsv([], [" =evil", "\t=evil"])).toBe("' =evil,'\t=evil\r\n");
@@ -188,7 +182,6 @@ describe("csv kernel", () => {
     >;
     expect(toCsv([ownProto], ["__proto__"])).toBe("__proto__\r\nown\r\n");
   });
-
   it("mitigates formulas after leading whitespace/control and unicode", () => {
     const csv = toCsv(
       [
@@ -203,8 +196,7 @@ describe("csv kernel", () => {
       ],
       ["space", "lf", "nbsp", "zwsp", "safe", "emoji"],
     );
-    const parsed = parseCsv(csv);
-    expect(parsed[1]).toEqual([
+    expect(parseCsv(csv)[1]).toEqual([
       "' =1+1",
       "'\n=cmd",
       "'\u00a0=cmd",
@@ -213,12 +205,10 @@ describe("csv kernel", () => {
       "😀=1",
     ]);
   });
-
   it("quotes formula-mitigated fields that also contain commas/quotes", () => {
     const csv = toCsv([{ name: '=HYPERLINK("http://x","click")' }], ["name"]);
     expect(csv).toBe('name\r\n"\'=HYPERLINK(""http://x"",""click"")"\r\n');
   });
-
   it("handles header-only rows and missing keys (including prototype keys)", () => {
     expect(toCsv([], ["a", "b"])).toBe("a,b\r\n");
     expect(toCsv([{ a: 1 }], ["a", "b"])).toBe("a,b\r\n1,\r\n");
@@ -226,21 +216,18 @@ describe("csv kernel", () => {
       toCsv([{ a: "x" }], ["a", "toString", "__proto__", "constructor"]),
     ).toBe("a,toString,__proto__,constructor\r\nx,,,\r\n");
   });
-
   it("rejects invalid columns, rows and values", () => {
     expect(() => toCsv([], [])).toThrow(/columns/);
     expect(() => toCsv([], ["a", "a"])).toThrow(/Duplicate column/);
     expect(() => toCsv([], [""])).toThrow(/column names/);
-    expect(() => toCsv([{ a: Number.NaN }], ["a"])).toThrow(/finite/);
-    expect(() => toCsv([{ a: Infinity }], ["a"])).toThrow(/finite/);
-    expect(() => toCsv([{ a: {} as unknown as CsvCell }], ["a"])).toThrow(
+    for (const value of [Number.NaN, Infinity]) {
+      expect(() => toCsv([{ a: value }], ["a"])).toThrow(/finite/);
+    }
+    expect(() => toCsv([{ a: {} as never }], ["a"])).toThrow(
       /unsupported value type/,
     );
-    expect(() =>
-      toCsv([null as unknown as Record<string, CsvCell>], ["a"]),
-    ).toThrow(/must be an object/);
+    expect(() => toCsv([null as never], ["a"])).toThrow(/must be an object/);
   });
-
   it("property: parser round-trip preserves mitigated cell strings", async () => {
     const expectsFormulaPrefix = (text: string): boolean => {
       if (text.length === 0) return false;
@@ -279,9 +266,7 @@ describe("csv kernel", () => {
               if (raw === null || raw === undefined) expected = "";
               else if (typeof raw === "boolean") expected = String(raw);
               else expected = String(raw);
-              if (expectsFormulaPrefix(expected)) {
-                expected = `'${expected}`;
-              }
+              if (expectsFormulaPrefix(expected)) expected = `'${expected}`;
               if (parsed[r + 1]?.[c] !== expected) return false;
             }
           }

@@ -1,6 +1,6 @@
-// Notify: default notification templates as plain data plus strict placeholder
-// rendering (no silent fallback for missing variables, malformed placeholders
-// rejected, interpolation values HTML-escaped).
+// Default notification templates as data plus strict placeholder rendering
+// (no silent fallback for missing variables, malformed placeholders rejected,
+// interpolation values HTML-escaped).
 import { stripControlCharacters } from "../lib/invariants";
 
 export interface NotificationTemplateData {
@@ -103,18 +103,19 @@ export function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
+const HTML_ENTITIES: Record<string, string> = {
+  "&amp;": "&",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&#39;": "'",
+};
+
 /** Reverses escapeHtml for plain-text email bodies/list consumers. */
 export function unescapeHtml(value: string): string {
-  const entities: Record<string, string> = {
-    "&amp;": "&",
-    "&lt;": "<",
-    "&gt;": ">",
-    "&quot;": '"',
-    "&#39;": "'",
-  };
   return value.replace(
     /&(?:amp|lt|gt|quot|#39);/g,
-    (entity) => entities[entity] ?? entity,
+    (entity) => HTML_ENTITIES[entity] ?? entity,
   );
 }
 
@@ -124,8 +125,8 @@ export function sanitizeHeaderText(value: string): string {
 }
 
 /**
- * `escapedBody` is stored HTML-escaped (variables escaped by renderTemplate),
- * so embed it as-is after newline conversion — never escape it a second time.
+ * `escapedBody` is already HTML-escaped; embed it after newline conversion
+ * without escaping a second time.
  */
 export function buildNotificationEmailHtml(escapedBody: string): string {
   const bodyHtml = escapedBody.replace(/\r\n|\r|\n/g, "<br/>");
@@ -235,11 +236,7 @@ function renderTemplateWith(
   return out;
 }
 
-/**
- * Replaces {{key}} placeholders from `vars`. Unknown/empty placeholders and
- * malformed/unclosed placeholders throw rather than silently rendering a
- * partial notification. Rendered values are HTML-escaped.
- */
+/** Replaces {{key}} placeholders, throwing on unknown/empty/malformed ones. */
 export function renderTemplate(
   template: string,
   vars: Record<string, string | number | boolean>,
@@ -247,10 +244,7 @@ export function renderTemplate(
   return renderTemplateWith(template, vars, escapeHtml);
 }
 
-/**
- * Plain-text variant with the same strict placeholder validation, without
- * HTML escaping. Used for email subjects (and sanitized before storage/send).
- */
+/** Plain-text variant with the same strict placeholder validation. */
 export function renderTemplateText(
   template: string,
   vars: Record<string, string | number | boolean>,

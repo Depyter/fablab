@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import type { Id } from "../convex/_generated/dataModel";
+import type { Doc, Id } from "../convex/_generated/dataModel";
 import * as eventsService from "../convex/events/service";
 import {
   applyEventTypeModerationState,
@@ -33,239 +33,97 @@ import {
   MAX_REGISTRATION_SCAN,
 } from "../convex/events/service/registrations";
 import { listWorkshopEventsForViewer } from "../convex/events/service/workshopEvents";
-import { setupUsers } from "./helper";
+import {
+  DAY_MS,
+  HOUR_MS,
+  type InsertEventTypeArgs,
+  insertEventType,
+  insertModerationTask,
+  insertOrg,
+  insertPriceBook,
+} from "./fixtures";
+import { setupUsers, type TestConvex } from "./helper";
 
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
+const BASE = Date.now() + 7 * DAY_MS;
 
-const HOUR = 3_600_000;
-const DAY = 86_400_000;
-const BASE = Date.now() + 7 * DAY;
+const seedEventType = (t: TestConvex, args: InsertEventTypeArgs) =>
+  insertEventType(t, { capacity: 10, ...args });
 
-async function insertOrg(
-  t: Ctx["t"],
-  name: string,
-): Promise<Id<"organizations">> {
-  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-  return await t.run((c) =>
-    c.db.insert("organizations", {
-      name,
-      slug,
-      timeZone: "Asia/Manila",
-      currency: "PHP",
-      status: "active",
-    }),
-  );
-}
-
-async function insertEventType(
-  t: Ctx["t"],
-  args: {
-    organizationId: Id<"organizations">;
-    slug: string;
-    status?: "active" | "archived";
-    visibility?: "public" | "unlisted" | "private";
-    priceBookId?: Id<"priceBooks">;
-    moderationStatus?: "pending" | "clean" | "flagged" | "failed";
-    moderationCategory?: string;
-    moderationTaskId?: Id<"moderationTasks">;
-    name?: string;
-  },
-): Promise<Id<"eventTypes">> {
-  return await t.run((c) =>
-    c.db.insert("eventTypes", {
-      organizationId: args.organizationId,
-      name: args.name ?? `Event ${args.slug}`,
-      slug: args.slug,
-      description: `Description for ${args.slug}`,
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 10,
-      visibility: args.visibility ?? "public",
-      status: args.status ?? "active",
-      ...(args.priceBookId !== undefined
-        ? { priceBookId: args.priceBookId }
-        : {}),
-      ...(args.moderationStatus !== undefined
-        ? { moderationStatus: args.moderationStatus }
-        : {}),
-      ...(args.moderationCategory !== undefined
-        ? { moderationCategory: args.moderationCategory }
-        : {}),
-      ...(args.moderationTaskId !== undefined
-        ? { moderationTaskId: args.moderationTaskId }
-        : {}),
-    }),
-  );
-}
-
-async function insertPriceBook(
-  t: Ctx["t"],
-  organizationId: Id<"organizations">,
-  name: string,
-): Promise<Id<"priceBooks">> {
-  return await t.run((c) =>
-    c.db.insert("priceBooks", {
-      organizationId,
-      name,
-      currency: "PHP",
-      version: 1,
-      status: "active",
-    }),
-  );
-}
-
-async function insertModerationTask(
-  t: Ctx["t"],
-  organizationId: Id<"organizations">,
-  targetId: string,
-): Promise<Id<"moderationTasks">> {
-  return await t.run((c) =>
-    c.db.insert("moderationTasks", {
-      organizationId,
-      targetType: "eventType",
-      targetId,
-      texts: ["moderation text"],
-      status: "pending",
-      attempts: 0,
-      nextAttemptAt: Date.now(),
-    }),
-  );
-}
-
-async function insertCatalogResource(
-  t: Ctx["t"],
-  organizationId: Id<"organizations">,
-  name: string,
-): Promise<Id<"catalogResources">> {
-  return await t.run((c) =>
-    c.db.insert("catalogResources", {
-      organizationId,
-      name,
-      category: "Fabrication",
-      type: "Machine",
-      description: `${name} description`,
-      status: "available",
-      quantityTotal: 2,
-      imageFileIds: [],
-    }),
-  );
-}
-
-async function insertCatalogMaterial(
-  t: Ctx["t"],
-  organizationId: Id<"organizations">,
-  name: string,
-): Promise<Id<"catalogMaterials">> {
-  return await t.run((c) =>
-    c.db.insert("catalogMaterials", {
-      organizationId,
-      name,
-      category: "Supplies",
-      unit: "sheet",
-      currentStockMilli: 10_000,
-    }),
-  );
-}
-
-async function insertOccurrence(
-  t: Ctx["t"],
+const insertOccurrence = (
+  t: TestConvex,
   args: {
     organizationId: Id<"organizations">;
     eventTypeId: Id<"eventTypes">;
     startsAt: number;
-    status?: "scheduled" | "cancelled" | "completed";
-    durationMs?: number;
-    capacity?: number;
-    registeredCount?: number;
+    status?: Doc<"occurrences">["status"];
   },
-): Promise<Id<"occurrences">> {
-  return await t.run(async (c) => {
-    const durationMs = args.durationMs ?? HOUR;
-    const seriesId = await c.db.insert("eventSeries", {
+) =>
+  t.run(async (c) => {
+    const eventSeriesId = await c.db.insert("eventSeries", {
       organizationId: args.organizationId,
       eventTypeId: args.eventTypeId,
       firstStartTime: args.startsAt,
-      firstEndTime: args.startsAt + durationMs,
+      firstEndTime: args.startsAt + HOUR_MS,
       mode: "single",
       status: "active",
     });
     return await c.db.insert("occurrences", {
       organizationId: args.organizationId,
-      eventSeriesId: seriesId,
+      eventSeriesId,
       eventTypeId: args.eventTypeId,
       startsAt: args.startsAt,
-      endsAt: args.startsAt + durationMs,
-      capacity: args.capacity ?? 10,
-      registeredCount: args.registeredCount ?? 0,
+      endsAt: args.startsAt + HOUR_MS,
+      capacity: 10,
+      registeredCount: 0,
       status: args.status ?? "scheduled",
       resourceIds: [],
       materialIds: [],
     });
   });
-}
 
-async function insertRegistration(
-  t: Ctx["t"],
+const insertRegistration = (
+  t: TestConvex,
   args: {
     organizationId: Id<"organizations">;
     occurrenceId: Id<"occurrences">;
     eventTypeId: Id<"eventTypes">;
     participantProfileId: Id<"userProfile">;
-    status:
-      | "registered"
-      | "waitlisted"
-      | "confirmed"
-      | "checkedIn"
-      | "attended"
-      | "cancelled"
-      | "noShow"
-      | "pendingApproval";
+    status: Doc<"registrations">["status"];
   },
-): Promise<Id<"registrations">> {
-  return await t.run((c) =>
-    c.db.insert("registrations", {
-      organizationId: args.organizationId,
-      occurrenceId: args.occurrenceId,
-      eventTypeId: args.eventTypeId,
-      participantProfileId: args.participantProfileId,
-      status: args.status,
-    }),
-  );
-}
+) => t.run((c) => c.db.insert("registrations", args));
+
+const expectInvalidLimits = async (
+  badValues: ReadonlyArray<number>,
+  run: (limit: number) => Promise<unknown>,
+) => {
+  for (const bad of badValues) {
+    await expect(run(bad)).rejects.toThrow(/limit must be an integer/);
+  }
+};
 
 describe("events service barrel", () => {
   test("re-exports event type, occurrence, registration, feedback, and workshop APIs", () => {
-    expect(typeof eventsService.getEventTypeById).toBe("function");
-    expect(typeof eventsService.applyEventTypeModerationState).toBe("function");
-    expect(typeof eventsService.listEventTypeDocsForOrgByStatus).toBe(
-      "function",
-    );
-    expect(typeof eventsService.listEventTypeDocsByOrgStatusVisibility).toBe(
-      "function",
-    );
-    expect(typeof eventsService.getEventTypeBySlugRaw).toBe("function");
-    expect(typeof eventsService.hasEventTypesReferencingPriceBook).toBe(
-      "function",
-    );
-    expect(typeof eventsService.getOccurrenceById).toBe("function");
-    expect(typeof eventsService.listOccurrenceDocsByOrgWindow).toBe("function");
-    expect(typeof eventsService.listOccurrenceDocsByTypeWindow).toBe(
-      "function",
-    );
-    expect(typeof eventsService.countScheduledFutureOccurrencesForOrg).toBe(
-      "function",
-    );
-    expect(typeof eventsService.getRegistrationById).toBe("function");
-    expect(typeof eventsService.listRegistrationDocsByOrgStatus).toBe(
-      "function",
-    );
-    expect(typeof eventsService.listRegistrationDocsByOccurrence).toBe(
-      "function",
-    );
-    expect(typeof eventsService.countSeatHolding).toBe("function");
-    expect(typeof eventsService.submitFeedback).toBe("function");
-    expect(typeof eventsService.summarizeFeedbackForOrg).toBe("function");
-    expect(typeof eventsService.listWorkshopEventsForViewer).toBe("function");
+    for (const fn of [
+      eventsService.getEventTypeById,
+      eventsService.applyEventTypeModerationState,
+      eventsService.listEventTypeDocsForOrgByStatus,
+      eventsService.listEventTypeDocsByOrgStatusVisibility,
+      eventsService.getEventTypeBySlugRaw,
+      eventsService.hasEventTypesReferencingPriceBook,
+      eventsService.getOccurrenceById,
+      eventsService.listOccurrenceDocsByOrgWindow,
+      eventsService.listOccurrenceDocsByTypeWindow,
+      eventsService.countScheduledFutureOccurrencesForOrg,
+      eventsService.getRegistrationById,
+      eventsService.listRegistrationDocsByOrgStatus,
+      eventsService.listRegistrationDocsByOccurrence,
+      eventsService.countSeatHolding,
+      eventsService.submitFeedback,
+      eventsService.summarizeFeedbackForOrg,
+      eventsService.listWorkshopEventsForViewer,
+    ]) {
+      expect(typeof fn).toBe("function");
+    }
     expect(eventsService.MAX_EVENT_TYPE_SCAN).toBe(MAX_EVENT_TYPE_SCAN);
     expect(eventsService.MAX_OCCURRENCE_SCAN).toBe(MAX_OCCURRENCE_SCAN);
     expect(eventsService.MAX_REGISTRATION_SCAN).toBe(MAX_REGISTRATION_SCAN);
@@ -278,195 +136,156 @@ describe("events service event type APIs", () => {
     const ctx = await setupUsers();
     const org = await insertOrg(ctx.t, "API EventTypes Org");
     const otherOrg = await insertOrg(ctx.t, "API EventTypes Other");
-    const publicOne = await insertEventType(ctx.t, {
-      organizationId: org,
-      slug: "public-one",
-      visibility: "public",
-    });
-    const publicTwo = await insertEventType(ctx.t, {
-      organizationId: org,
-      slug: "public-two",
-      visibility: "public",
-    });
-    const privateOne = await insertEventType(ctx.t, {
-      organizationId: org,
-      slug: "private-one",
-      visibility: "private",
-    });
-    await insertEventType(ctx.t, {
-      organizationId: org,
-      slug: "archived-one",
-      status: "archived",
-      visibility: "public",
-    });
-    await insertEventType(ctx.t, {
-      organizationId: otherOrg,
-      slug: "other-org-public",
-      visibility: "public",
-    });
-
-    const active = await ctx.t.run((c) =>
-      listEventTypeDocsForOrgByStatus(c, {
+    const [publicOne, publicTwo, privateOne] = await Promise.all([
+      seedEventType(ctx.t, {
         organizationId: org,
-        status: "active",
+        slug: "public-one",
+        visibility: "public",
       }),
-    );
+      seedEventType(ctx.t, {
+        organizationId: org,
+        slug: "public-two",
+        visibility: "public",
+      }),
+      seedEventType(ctx.t, {
+        organizationId: org,
+        slug: "private-one",
+        visibility: "private",
+      }),
+      seedEventType(ctx.t, {
+        organizationId: org,
+        slug: "archived-one",
+        status: "archived",
+        visibility: "public",
+      }),
+      seedEventType(ctx.t, {
+        organizationId: otherOrg,
+        slug: "other-org-public",
+        visibility: "public",
+      }),
+    ]);
+
+    const listByStatus = (status: "active" | "archived", limit?: number) =>
+      ctx.t.run((c) =>
+        listEventTypeDocsForOrgByStatus(c, {
+          organizationId: org,
+          status,
+          ...(limit !== undefined ? { limit } : {}),
+        }),
+      );
+    const listByVis = (visibility: "public" | "private", limit?: number) =>
+      ctx.t.run((c) =>
+        listEventTypeDocsByOrgStatusVisibility(c, {
+          organizationId: org,
+          status: "active",
+          visibility,
+          ...(limit !== undefined ? { limit } : {}),
+        }),
+      );
+
+    const active = await listByStatus("active");
     expect(active.truncated).toBe(false);
-    expect(active.rows.map((row) => row._id).sort()).toEqual(
+    expect(active.rows.map((r) => r._id).sort()).toEqual(
       [publicOne, publicTwo, privateOne].sort(),
     );
 
-    const activeLimited = await ctx.t.run((c) =>
-      listEventTypeDocsForOrgByStatus(c, {
-        organizationId: org,
-        status: "active",
-        limit: 2,
-      }),
-    );
+    const activeLimited = await listByStatus("active", 2);
     expect(activeLimited.rows).toHaveLength(2);
     expect(activeLimited.truncated).toBe(true);
 
-    const archived = await ctx.t.run((c) =>
-      listEventTypeDocsForOrgByStatus(c, {
-        organizationId: org,
-        status: "archived",
-      }),
-    );
+    const archived = await listByStatus("archived");
     expect(archived.rows).toHaveLength(1);
     expect(archived.truncated).toBe(false);
 
-    const publicActive = await ctx.t.run((c) =>
-      listEventTypeDocsByOrgStatusVisibility(c, {
-        organizationId: org,
-        status: "active",
-        visibility: "public",
-      }),
-    );
-    expect(publicActive.rows.map((row) => row._id).sort()).toEqual(
+    const publicActive = await listByVis("public");
+    expect(publicActive.rows.map((r) => r._id).sort()).toEqual(
       [publicOne, publicTwo].sort(),
     );
     expect(publicActive.truncated).toBe(false);
 
-    const publicLimited = await ctx.t.run((c) =>
-      listEventTypeDocsByOrgStatusVisibility(c, {
-        organizationId: org,
-        status: "active",
-        visibility: "public",
-        limit: 1,
-      }),
-    );
+    const publicLimited = await listByVis("public", 1);
     expect(publicLimited.rows).toHaveLength(1);
     expect(publicLimited.truncated).toBe(true);
 
-    const privateActive = await ctx.t.run((c) =>
-      listEventTypeDocsByOrgStatusVisibility(c, {
-        organizationId: org,
-        status: "active",
-        visibility: "private",
-      }),
-    );
-    expect(privateActive.rows.map((row) => row._id)).toEqual([privateOne]);
+    expect((await listByVis("private")).rows.map((r) => r._id)).toEqual([
+      privateOne,
+    ]);
 
-    for (const bad of [0, -1, 1.5, Number.NaN, MAX_EVENT_TYPE_SCAN + 1]) {
-      await expect(
-        ctx.t.run((c) =>
-          listEventTypeDocsForOrgByStatus(c, {
-            organizationId: org,
-            status: "active",
-            limit: bad,
-          }),
-        ),
-      ).rejects.toThrow(/limit must be an integer/);
-      await expect(
-        ctx.t.run((c) =>
-          listEventTypeDocsByOrgStatusVisibility(c, {
-            organizationId: org,
-            status: "active",
-            visibility: "public",
-            limit: bad,
-          }),
-        ),
-      ).rejects.toThrow(/limit must be an integer/);
-    }
+    const badLimits = [0, -1, 1.5, Number.NaN, MAX_EVENT_TYPE_SCAN + 1];
+    await expectInvalidLimits(badLimits, (limit) =>
+      listByStatus("active", limit),
+    );
+    await expectInvalidLimits(badLimits, (limit) => listByVis("public", limit));
   });
 
   test("raw slug lookup trims and stays organization-scoped and status-neutral", async () => {
     const ctx = await setupUsers();
     const org = await insertOrg(ctx.t, "API Slug Org");
     const otherOrg = await insertOrg(ctx.t, "API Slug Other");
-    const activeId = await insertEventType(ctx.t, {
-      organizationId: org,
-      slug: "slug-active",
-    });
-    const archivedId = await insertEventType(ctx.t, {
-      organizationId: org,
-      slug: "slug-archived",
-      status: "archived",
-    });
-    await insertEventType(ctx.t, {
-      organizationId: otherOrg,
-      slug: "slug-other",
-    });
-
-    const active = await ctx.t.run((c) =>
-      getEventTypeBySlugRaw(c, {
-        organizationId: org,
-        slug: "  slug-active  ",
-      }),
-    );
-    expect(active?._id).toBe(activeId);
-    const archived = await ctx.t.run((c) =>
-      getEventTypeBySlugRaw(c, {
+    const [activeId, archivedId] = await Promise.all([
+      seedEventType(ctx.t, { organizationId: org, slug: "slug-active" }),
+      seedEventType(ctx.t, {
         organizationId: org,
         slug: "slug-archived",
+        status: "archived",
       }),
-    );
-    expect(archived?._id).toBe(archivedId);
-
-    const missing = await ctx.t.run(async (c) => [
-      await getEventTypeBySlugRaw(c, { organizationId: org, slug: "  " }),
-      await getEventTypeBySlugRaw(c, { organizationId: org, slug: "missing" }),
-      await getEventTypeBySlugRaw(c, {
-        organizationId: org,
-        slug: "slug-other",
-      }),
+      seedEventType(ctx.t, { organizationId: otherOrg, slug: "slug-other" }),
     ]);
-    expect(missing).toEqual([null, null, null]);
+
+    const getRaw = (slug: string) =>
+      ctx.t.run((c) => getEventTypeBySlugRaw(c, { organizationId: org, slug }));
+    expect((await getRaw("  slug-active  "))?._id).toBe(activeId);
+    expect((await getRaw("slug-archived"))?._id).toBe(archivedId);
+    expect(
+      await Promise.all([
+        getRaw("  "),
+        getRaw("missing"),
+        getRaw("slug-other"),
+      ]),
+    ).toEqual([null, null, null]);
   });
 
   test("join doc helpers are bounded, ordered, and dedupe ids without reordering", async () => {
     const ctx = await setupUsers();
     const org = await insertOrg(ctx.t, "API Links Org");
-    const eventTypeId = await insertEventType(ctx.t, {
+    const eventTypeId = await seedEventType(ctx.t, {
       organizationId: org,
       slug: "links-event",
     });
-    const resourceOne = await insertCatalogResource(ctx.t, org, "Laser");
-    const resourceTwo = await insertCatalogResource(ctx.t, org, "Printer");
-    const materialOne = await insertCatalogMaterial(ctx.t, org, "Plywood");
-    const materialTwo = await insertCatalogMaterial(ctx.t, org, "Acrylic");
-    await ctx.t.run(async (c) => {
-      await c.db.insert("eventTypeResources", {
-        eventTypeId,
-        resourceId: resourceOne,
-      });
-      await c.db.insert("eventTypeResources", {
-        eventTypeId,
-        resourceId: resourceTwo,
-      });
-      await c.db.insert("eventTypeResources", {
-        eventTypeId,
-        resourceId: resourceOne,
-      });
-      await c.db.insert("eventTypeMaterials", {
-        eventTypeId,
-        materialId: materialOne,
-      });
-      await c.db.insert("eventTypeMaterials", {
-        eventTypeId,
-        materialId: materialTwo,
-      });
-    });
+    const { resourceOne, materialOne, materialTwo } = await ctx.t.run(
+      async (c) => {
+        const mkRes = (name: string) =>
+          c.db.insert("catalogResources", {
+            organizationId: org,
+            name,
+            category: "Fabrication",
+            type: "Machine",
+            description: `${name} description`,
+            status: "available",
+            quantityTotal: 2,
+            imageFileIds: [],
+          });
+        const mkMat = (name: string) =>
+          c.db.insert("catalogMaterials", {
+            organizationId: org,
+            name,
+            category: "Supplies",
+            unit: "sheet",
+            currentStockMilli: 10_000,
+          });
+        const resourceOne = await mkRes("Laser");
+        const resourceTwo = await mkRes("Printer");
+        const materialOne = await mkMat("Plywood");
+        const materialTwo = await mkMat("Acrylic");
+        for (const resourceId of [resourceOne, resourceTwo, resourceOne]) {
+          await c.db.insert("eventTypeResources", { eventTypeId, resourceId });
+        }
+        for (const materialId of [materialOne, materialTwo]) {
+          await c.db.insert("eventTypeMaterials", { eventTypeId, materialId });
+        }
+        return { resourceOne, materialOne, materialTwo };
+      },
+    );
 
     const resources = await ctx.t.run((c) =>
       listEventTypeResourceDocs(c, { eventTypeId }),
@@ -474,13 +293,13 @@ describe("events service event type APIs", () => {
     expect(resources.rows).toHaveLength(3);
     expect(resources.truncated).toBe(false);
 
-    const resourceByResource = await ctx.t.run((c) =>
+    const resourceByRes = await ctx.t.run((c) =>
       listEventTypeResourceDocsByResource(c, { resourceId: resourceOne }),
     );
-    expect(resourceByResource.rows).toHaveLength(2);
-    expect(
-      resourceByResource.rows.every((row) => row.resourceId === resourceOne),
-    ).toBe(true);
+    expect(resourceByRes.rows).toHaveLength(2);
+    expect(resourceByRes.rows.every((r) => r.resourceId === resourceOne)).toBe(
+      true,
+    );
 
     const resourceLimited = await ctx.t.run((c) =>
       listEventTypeResourceDocs(c, { eventTypeId, limit: 2 }),
@@ -494,28 +313,23 @@ describe("events service event type APIs", () => {
     expect(materials.rows).toHaveLength(2);
     expect(materials.truncated).toBe(false);
 
-    const materialByMaterial = await ctx.t.run((c) =>
+    const materialByMat = await ctx.t.run((c) =>
       listEventTypeMaterialDocsByMaterial(c, { materialId: materialTwo }),
     );
-    expect(materialByMaterial.rows.map((row) => row.materialId)).toEqual([
-      materialTwo,
-    ]);
+    expect(materialByMat.rows.map((r) => r.materialId)).toEqual([materialTwo]);
 
-    for (const bad of [0, 1.5, MAX_EVENT_TYPE_LINK_SCAN + 1]) {
-      await expect(
-        ctx.t.run((c) =>
-          listEventTypeResourceDocs(c, { eventTypeId, limit: bad }),
-        ),
-      ).rejects.toThrow(/limit must be an integer/);
-      await expect(
-        ctx.t.run((c) =>
-          listEventTypeMaterialDocsByMaterial(c, {
-            materialId: materialOne,
-            limit: bad,
-          }),
-        ),
-      ).rejects.toThrow(/limit must be an integer/);
-    }
+    const badLinkLimits = [0, 1.5, MAX_EVENT_TYPE_LINK_SCAN + 1];
+    await expectInvalidLimits(badLinkLimits, (limit) =>
+      ctx.t.run((c) => listEventTypeResourceDocs(c, { eventTypeId, limit })),
+    );
+    await expectInvalidLimits(badLinkLimits, (limit) =>
+      ctx.t.run((c) =>
+        listEventTypeMaterialDocsByMaterial(c, {
+          materialId: materialOne,
+          limit,
+        }),
+      ),
+    );
     expect(MAX_EVENT_TYPE_LINK_SCAN).toBe(1000);
   });
 
@@ -523,50 +337,47 @@ describe("events service event type APIs", () => {
     const ctx = await setupUsers();
     const org = await insertOrg(ctx.t, "API PriceBook Org");
     const otherOrg = await insertOrg(ctx.t, "API PriceBook Other");
-    const activeBook = await insertPriceBook(ctx.t, org, "Active Ref Book");
-    const archivedBook = await insertPriceBook(ctx.t, org, "Archived Ref Book");
-    const otherBook = await insertPriceBook(ctx.t, otherOrg, "Other Ref Book");
-    const unusedBook = await insertPriceBook(ctx.t, org, "Unused Book");
-    await insertEventType(ctx.t, {
-      organizationId: org,
-      slug: "active-book-ref",
-      priceBookId: activeBook,
-    });
-    await insertEventType(ctx.t, {
-      organizationId: org,
-      slug: "archived-book-ref",
-      status: "archived",
-      priceBookId: archivedBook,
-    });
-    await insertEventType(ctx.t, {
-      organizationId: otherOrg,
-      slug: "other-org-book-ref",
-      priceBookId: otherBook,
-    });
-
-    const results = await ctx.t.run(async (c) => ({
-      active: await hasEventTypesReferencingPriceBook(c, {
+    const [activeBook, archivedBook, otherBook, unusedBook] = await Promise.all(
+      [
+        insertPriceBook(ctx.t, org, "Active Ref Book"),
+        insertPriceBook(ctx.t, org, "Archived Ref Book"),
+        insertPriceBook(ctx.t, otherOrg, "Other Ref Book"),
+        insertPriceBook(ctx.t, org, "Unused Book"),
+      ],
+    );
+    await Promise.all([
+      seedEventType(ctx.t, {
         organizationId: org,
+        slug: "active-book-ref",
         priceBookId: activeBook,
       }),
-      archived: await hasEventTypesReferencingPriceBook(c, {
+      seedEventType(ctx.t, {
         organizationId: org,
+        slug: "archived-book-ref",
+        status: "archived",
         priceBookId: archivedBook,
       }),
-      otherFromOrg: await hasEventTypesReferencingPriceBook(c, {
-        organizationId: org,
-        priceBookId: otherBook,
-      }),
-      otherFromOtherOrg: await hasEventTypesReferencingPriceBook(c, {
+      seedEventType(ctx.t, {
         organizationId: otherOrg,
+        slug: "other-org-book-ref",
         priceBookId: otherBook,
       }),
-      unused: await hasEventTypesReferencingPriceBook(c, {
-        organizationId: org,
-        priceBookId: unusedBook,
-      }),
-    }));
-    expect(results).toEqual({
+    ]);
+
+    const hasRef = (
+      organizationId: Id<"organizations">,
+      priceBookId: Id<"priceBooks">,
+    ) =>
+      ctx.t.run((c) =>
+        hasEventTypesReferencingPriceBook(c, { organizationId, priceBookId }),
+      );
+    expect({
+      active: await hasRef(org, activeBook),
+      archived: await hasRef(org, archivedBook),
+      otherFromOrg: await hasRef(org, otherBook),
+      otherFromOtherOrg: await hasRef(otherOrg, otherBook),
+      unused: await hasRef(org, unusedBook),
+    }).toEqual({
       active: true,
       archived: true,
       otherFromOrg: false,
@@ -580,99 +391,102 @@ describe("events service event type APIs", () => {
     const ctx = await setupUsers();
     const org = await insertOrg(ctx.t, "API Moderation Org");
     const otherOrg = await insertOrg(ctx.t, "API Moderation Other");
-    const taskOne = await insertModerationTask(ctx.t, org, "pending-target");
-    const taskTwo = await insertModerationTask(ctx.t, org, "pending-target");
-    const eventTypeId = await insertEventType(ctx.t, {
+    const taskOne = await insertModerationTask(ctx.t, {
+      organizationId: org,
+      targetId: "pending-target",
+      texts: ["moderation text"],
+    });
+    const taskTwo = await insertModerationTask(ctx.t, {
+      organizationId: org,
+      targetId: "pending-target",
+      texts: ["moderation text"],
+    });
+    const eventTypeId = await seedEventType(ctx.t, {
       organizationId: org,
       slug: "moderated-event",
       moderationStatus: "pending",
       moderationTaskId: taskOne,
     });
 
-    const wrongOrg = await ctx.t.run((c) =>
-      applyEventTypeModerationState(c, {
+    const applyMod = (
+      args: Omit<
+        Parameters<typeof applyEventTypeModerationState>[1],
+        "eventTypeId"
+      >,
+    ) =>
+      ctx.t.run((c) =>
+        applyEventTypeModerationState(c, { eventTypeId, ...args }),
+      );
+    const getDoc = () => ctx.t.run((c) => c.db.get("eventTypes", eventTypeId));
+
+    expect(
+      await applyMod({
         organizationId: otherOrg,
-        eventTypeId,
         moderationStatus: "clean",
         moderationCategory: "safe",
       }),
-    );
-    expect(wrongOrg).toBe(false);
-    const unchanged = await ctx.t.run((c) =>
-      c.db.get("eventTypes", eventTypeId),
-    );
-    expect(unchanged?.moderationStatus).toBe("pending");
-    expect(unchanged?.moderationTaskId).toBe(taskOne);
+    ).toBe(false);
+    expect(await getDoc()).toMatchObject({
+      moderationStatus: "pending",
+      moderationTaskId: taskOne,
+    });
 
-    const keptTask = await ctx.t.run((c) =>
-      applyEventTypeModerationState(c, {
+    expect(
+      await applyMod({
         organizationId: org,
-        eventTypeId,
         moderationStatus: "flagged",
         moderationCategory: "violence",
       }),
-    );
-    expect(keptTask).toBe(true);
-    const flagged = await ctx.t.run((c) => c.db.get("eventTypes", eventTypeId));
-    expect(flagged?.moderationStatus).toBe("flagged");
-    expect(flagged?.moderationCategory).toBe("violence");
-    expect(flagged?.moderationTaskId).toBe(taskOne);
+    ).toBe(true);
+    expect(await getDoc()).toMatchObject({
+      moderationStatus: "flagged",
+      moderationCategory: "violence",
+      moderationTaskId: taskOne,
+    });
 
-    await ctx.t.run((c) =>
-      applyEventTypeModerationState(c, {
-        organizationId: org,
-        eventTypeId,
-        moderationStatus: "clean",
-        moderationCategory: undefined,
-        moderationTaskId: taskTwo,
-      }),
-    );
-    const retasked = await ctx.t.run((c) =>
-      c.db.get("eventTypes", eventTypeId),
-    );
+    await applyMod({
+      organizationId: org,
+      moderationStatus: "clean",
+      moderationCategory: undefined,
+      moderationTaskId: taskTwo,
+    });
+    const retasked = await getDoc();
     expect(retasked?.moderationStatus).toBe("clean");
     expect(retasked?.moderationCategory).toBeUndefined();
     expect(retasked?.moderationTaskId).toBe(taskTwo);
 
-    const wrongTaskClear = await ctx.t.run((c) =>
-      clearEventTypeModerationTaskReference(c, {
-        eventTypeId,
-        moderationTaskId: taskOne,
-      }),
-    );
-    expect(wrongTaskClear).toBe(false);
-    const rightTaskClear = await ctx.t.run((c) =>
-      clearEventTypeModerationTaskReference(c, {
-        eventTypeId,
-        moderationTaskId: taskTwo,
-      }),
-    );
-    expect(rightTaskClear).toBe(true);
-    const cleared = await ctx.t.run((c) => c.db.get("eventTypes", eventTypeId));
-    expect(cleared?.moderationTaskId).toBeUndefined();
+    expect(
+      await ctx.t.run((c) =>
+        clearEventTypeModerationTaskReference(c, {
+          eventTypeId,
+          moderationTaskId: taskOne,
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      await ctx.t.run((c) =>
+        clearEventTypeModerationTaskReference(c, {
+          eventTypeId,
+          moderationTaskId: taskTwo,
+        }),
+      ),
+    ).toBe(true);
+    expect((await getDoc())?.moderationTaskId).toBeUndefined();
 
-    await ctx.t.run((c) =>
-      applyEventTypeModerationState(c, {
-        eventTypeId,
-        moderationStatus: "failed",
-        moderationCategory: undefined,
-        moderationTaskId: taskOne,
-      }),
-    );
-    const clearedExplicitly = await ctx.t.run((c) =>
-      applyEventTypeModerationState(c, {
+    await applyMod({
+      moderationStatus: "failed",
+      moderationCategory: undefined,
+      moderationTaskId: taskOne,
+    });
+    expect(
+      await applyMod({
         organizationId: org,
-        eventTypeId,
         moderationStatus: "clean",
         moderationCategory: "safe",
         moderationTaskId: undefined,
       }),
-    );
-    expect(clearedExplicitly).toBe(true);
-    const finalDoc = await ctx.t.run((c) =>
-      c.db.get("eventTypes", eventTypeId),
-    );
-    expect(finalDoc?.moderationTaskId).toBeUndefined();
+    ).toBe(true);
+    expect((await getDoc())?.moderationTaskId).toBeUndefined();
 
     const texts = await ctx.t.run(async (c) => ({
       own: await getEventTypeModerationTextsById(c, {
@@ -684,9 +498,7 @@ describe("events service event type APIs", () => {
         eventTypeId,
       }),
     }));
-    expect(texts.own?.some((text) => text.includes("moderated-event"))).toBe(
-      true,
-    );
+    expect(texts.own?.some((t) => t.includes("moderated-event"))).toBe(true);
     expect(texts.other).toBeNull();
   });
 });
@@ -696,204 +508,177 @@ describe("events service occurrence APIs", () => {
     const ctx = await setupUsers();
     const org = await insertOrg(ctx.t, "API Occurrence Org");
     const otherOrg = await insertOrg(ctx.t, "API Occurrence Other");
-    const typeOne = await insertEventType(ctx.t, {
-      organizationId: org,
-      slug: "occ-type-one",
-    });
-    const typeTwo = await insertEventType(ctx.t, {
-      organizationId: org,
-      slug: "occ-type-two",
-    });
-    const otherType = await insertEventType(ctx.t, {
-      organizationId: otherOrg,
-      slug: "occ-other-type",
-    });
-    const scheduledOne = await insertOccurrence(ctx.t, {
-      organizationId: org,
-      eventTypeId: typeOne,
-      startsAt: BASE + 1000,
-    });
-    const scheduledTwo = await insertOccurrence(ctx.t, {
-      organizationId: org,
-      eventTypeId: typeTwo,
-      startsAt: BASE + 1500,
-    });
-    const scheduledThree = await insertOccurrence(ctx.t, {
-      organizationId: org,
-      eventTypeId: typeOne,
-      startsAt: BASE + 2000,
-    });
-    const cancelled = await insertOccurrence(ctx.t, {
-      organizationId: org,
-      eventTypeId: typeOne,
-      startsAt: BASE + 3000,
-      status: "cancelled",
-    });
-    const completed = await insertOccurrence(ctx.t, {
-      organizationId: org,
-      eventTypeId: typeOne,
-      startsAt: BASE + 4000,
-      status: "completed",
-    });
-    const otherScheduled = await insertOccurrence(ctx.t, {
-      organizationId: otherOrg,
-      eventTypeId: otherType,
-      startsAt: BASE + 2500,
-    });
-
-    const found = await ctx.t.run((c) =>
-      getOccurrenceById(c, { organizationId: org, occurrenceId: scheduledOne }),
-    );
-    expect(found?._id).toBe(scheduledOne);
-    const crossOrg = await ctx.t.run((c) =>
-      getOccurrenceById(c, {
-        organizationId: org,
-        occurrenceId: otherScheduled,
+    const [typeOne, typeTwo, otherType] = await Promise.all([
+      seedEventType(ctx.t, { organizationId: org, slug: "occ-type-one" }),
+      seedEventType(ctx.t, { organizationId: org, slug: "occ-type-two" }),
+      seedEventType(ctx.t, {
+        organizationId: otherOrg,
+        slug: "occ-other-type",
       }),
-    );
-    expect(crossOrg).toBeNull();
-
-    const window = await ctx.t.run((c) =>
-      listOccurrenceDocsByOrgWindow(c, {
+    ]);
+    const [
+      scheduledOne,
+      scheduledTwo,
+      scheduledThree,
+      cancelled,
+      completed,
+      otherScheduled,
+    ] = await Promise.all([
+      insertOccurrence(ctx.t, {
         organizationId: org,
-        rangeStart: BASE + 1000,
-        rangeEndExclusive: BASE + 3000,
+        eventTypeId: typeOne,
+        startsAt: BASE + 1000,
       }),
-    );
-    expect(window.rows.map((row) => row._id)).toEqual([
+      insertOccurrence(ctx.t, {
+        organizationId: org,
+        eventTypeId: typeTwo,
+        startsAt: BASE + 1500,
+      }),
+      insertOccurrence(ctx.t, {
+        organizationId: org,
+        eventTypeId: typeOne,
+        startsAt: BASE + 2000,
+      }),
+      insertOccurrence(ctx.t, {
+        organizationId: org,
+        eventTypeId: typeOne,
+        startsAt: BASE + 3000,
+        status: "cancelled",
+      }),
+      insertOccurrence(ctx.t, {
+        organizationId: org,
+        eventTypeId: typeOne,
+        startsAt: BASE + 4000,
+        status: "completed",
+      }),
+      insertOccurrence(ctx.t, {
+        organizationId: otherOrg,
+        eventTypeId: otherType,
+        startsAt: BASE + 2500,
+      }),
+    ]);
+
+    expect(
+      (
+        await ctx.t.run((c) =>
+          getOccurrenceById(c, {
+            organizationId: org,
+            occurrenceId: scheduledOne,
+          }),
+        )
+      )?._id,
+    ).toBe(scheduledOne);
+    expect(
+      await ctx.t.run((c) =>
+        getOccurrenceById(c, {
+          organizationId: org,
+          occurrenceId: otherScheduled,
+        }),
+      ),
+    ).toBeNull();
+
+    const listOrgWin = (
+      args: Omit<
+        Parameters<typeof listOccurrenceDocsByOrgWindow>[1],
+        "organizationId"
+      >,
+    ) =>
+      ctx.t.run((c) =>
+        listOccurrenceDocsByOrgWindow(c, { organizationId: org, ...args }),
+      );
+    const listTypeWin = (
+      args: Omit<
+        Parameters<typeof listOccurrenceDocsByTypeWindow>[1],
+        "eventTypeId"
+      >,
+    ) =>
+      ctx.t.run((c) =>
+        listOccurrenceDocsByTypeWindow(c, { eventTypeId: typeOne, ...args }),
+      );
+
+    const win = await listOrgWin({
+      rangeStart: BASE + 1000,
+      rangeEndExclusive: BASE + 3000,
+    });
+    expect(win.rows.map((r) => r._id)).toEqual([
       scheduledOne,
       scheduledTwo,
       scheduledThree,
     ]);
-    expect(window.truncated).toBe(false);
+    expect(win.truncated).toBe(false);
 
-    const descWindow = await ctx.t.run((c) =>
-      listOccurrenceDocsByOrgWindow(c, {
-        organizationId: org,
-        rangeStart: BASE + 1000,
-        rangeEndExclusive: BASE + 3000,
-        order: "desc",
-      }),
-    );
-    expect(descWindow.rows.map((row) => row.startsAt)).toEqual([
-      BASE + 2000,
-      BASE + 1500,
-      BASE + 1000,
-    ]);
+    expect(
+      (
+        await listOrgWin({
+          rangeStart: BASE + 1000,
+          rangeEndExclusive: BASE + 3000,
+          order: "desc",
+        })
+      ).rows.map((r) => r.startsAt),
+    ).toEqual([BASE + 2000, BASE + 1500, BASE + 1000]);
 
-    const limitedWindow = await ctx.t.run((c) =>
-      listOccurrenceDocsByOrgWindow(c, {
-        organizationId: org,
-        rangeStart: BASE + 1000,
-        rangeEndExclusive: BASE + 3000,
-        limit: 2,
-      }),
-    );
-    expect(limitedWindow.rows.map((row) => row.startsAt)).toEqual([
+    const limitedWindow = await listOrgWin({
+      rangeStart: BASE + 1000,
+      rangeEndExclusive: BASE + 3000,
+      limit: 2,
+    });
+    expect(limitedWindow.rows.map((r) => r.startsAt)).toEqual([
       BASE + 1000,
       BASE + 1500,
     ]);
     expect(limitedWindow.truncated).toBe(true);
 
-    const cancelledWindow = await ctx.t.run((c) =>
-      listOccurrenceDocsByOrgWindow(c, {
-        organizationId: org,
-        status: "cancelled",
-      }),
-    );
-    expect(cancelledWindow.rows.map((row) => row._id)).toEqual([cancelled]);
+    expect(
+      (await listOrgWin({ status: "cancelled" })).rows.map((r) => r._id),
+    ).toEqual([cancelled]);
 
-    const typeWindow = await ctx.t.run((c) =>
-      listOccurrenceDocsByTypeWindow(c, {
-        eventTypeId: typeOne,
-        organizationId: org,
-        status: "scheduled",
-        rangeStart: BASE,
-        rangeEndExclusive: BASE + 3000,
-      }),
-    );
-    expect(typeWindow.rows.map((row) => row._id)).toEqual([
+    const typeWindow = await listTypeWin({
+      organizationId: org,
+      status: "scheduled",
+      rangeStart: BASE,
+      rangeEndExclusive: BASE + 3000,
+    });
+    expect(typeWindow.rows.map((r) => r._id)).toEqual([
       scheduledOne,
       scheduledThree,
     ]);
     expect(typeWindow.truncated).toBe(false);
 
-    const typeWrongOrg = await ctx.t.run((c) =>
-      listOccurrenceDocsByTypeWindow(c, {
-        eventTypeId: typeOne,
-        organizationId: otherOrg,
-        status: "scheduled",
-      }),
-    );
-    expect(typeWrongOrg.rows).toEqual([]);
-
-    const typeAllStatuses = await ctx.t.run((c) =>
-      listOccurrenceDocsByTypeWindow(c, { eventTypeId: typeOne }),
-    );
-    expect(typeAllStatuses.rows.map((row) => row._id).sort()).toEqual(
+    expect(
+      (await listTypeWin({ organizationId: otherOrg, status: "scheduled" }))
+        .rows,
+    ).toEqual([]);
+    expect((await listTypeWin({})).rows.map((r) => r._id).sort()).toEqual(
       [scheduledOne, scheduledThree, cancelled, completed].sort(),
     );
 
-    const typeLimited = await ctx.t.run((c) =>
-      listOccurrenceDocsByTypeWindow(c, { eventTypeId: typeOne, limit: 1 }),
-    );
+    const typeLimited = await listTypeWin({ limit: 1 });
     expect(typeLimited.rows).toHaveLength(1);
     expect(typeLimited.truncated).toBe(true);
 
     await expect(
-      ctx.t.run((c) =>
-        listOccurrenceDocsByOrgWindow(c, {
-          organizationId: org,
-          rangeStart: BASE + 2000,
-          rangeEndExclusive: BASE + 2000,
-        }),
-      ),
+      listOrgWin({ rangeStart: BASE + 2000, rangeEndExclusive: BASE + 2000 }),
     ).rejects.toThrow(/rangeStart must be before rangeEndExclusive/);
-    await expect(
-      ctx.t.run((c) =>
-        listOccurrenceDocsByOrgWindow(c, {
-          organizationId: org,
-          rangeStart: 1.5,
-        }),
-      ),
-    ).rejects.toThrow(/rangeStart must be a safe-integer/);
-    for (const bad of [0, -1, 1.5, MAX_OCCURRENCE_SCAN + 1]) {
-      await expect(
-        ctx.t.run((c) =>
-          listOccurrenceDocsByOrgWindow(c, {
-            organizationId: org,
-            limit: bad,
-          }),
-        ),
-      ).rejects.toThrow(/limit must be an integer/);
-      await expect(
-        ctx.t.run((c) =>
-          listOccurrenceDocsByTypeWindow(c, {
-            eventTypeId: typeOne,
-            limit: bad,
-          }),
-        ),
-      ).rejects.toThrow(/limit must be an integer/);
-    }
-    await expect(
-      ctx.t.run((c) =>
-        listOccurrenceDocsByOrgWindow(c, {
-          organizationId: org,
-          order: "sideways" as "asc",
-        }),
-      ),
-    ).rejects.toThrow(/order must be asc or desc/);
+    await expect(listOrgWin({ rangeStart: 1.5 })).rejects.toThrow(
+      /rangeStart must be a safe-integer/,
+    );
+    const badOccLimits = [0, -1, 1.5, MAX_OCCURRENCE_SCAN + 1];
+    await expectInvalidLimits(badOccLimits, (limit) => listOrgWin({ limit }));
+    await expectInvalidLimits(badOccLimits, (limit) => listTypeWin({ limit }));
+    await expect(listOrgWin({ order: "sideways" as "asc" })).rejects.toThrow(
+      /order must be asc or desc/,
+    );
   });
 
   test("scheduled occurrence counts enforce window bounds, strict future semantics, and caps", async () => {
     const ctx = await setupUsers();
     const org = await insertOrg(ctx.t, "API Occurrence Count Org");
     const otherOrg = await insertOrg(ctx.t, "API Occurrence Count Other");
-    const eventTypeId = await insertEventType(ctx.t, {
+    const eventTypeId = await seedEventType(ctx.t, {
       organizationId: org,
       slug: "count-event",
     });
-    const otherTypeId = await insertEventType(ctx.t, {
+    const otherTypeId = await seedEventType(ctx.t, {
       organizationId: otherOrg,
       slug: "count-event-other",
     });
@@ -904,60 +689,46 @@ describe("events service occurrence APIs", () => {
         startsAt: BASE + offset,
       });
     }
-    await insertOccurrence(ctx.t, {
-      organizationId: org,
-      eventTypeId,
-      startsAt: BASE + 2500,
-      status: "cancelled",
-    });
-    await insertOccurrence(ctx.t, {
-      organizationId: org,
-      eventTypeId,
-      startsAt: BASE + 3500,
-      status: "completed",
-    });
-    await insertOccurrence(ctx.t, {
-      organizationId: otherOrg,
-      eventTypeId: otherTypeId,
-      startsAt: BASE + 1500,
-    });
-
-    const strictFuture = await ctx.t.run((c) =>
-      countScheduledFutureOccurrencesForOrg(c, {
+    await Promise.all([
+      insertOccurrence(ctx.t, {
         organizationId: org,
-        now: BASE + 2000,
+        eventTypeId,
+        startsAt: BASE + 2500,
+        status: "cancelled",
       }),
-    );
-    expect(strictFuture).toEqual({ count: 1, truncated: false });
-
-    const cappedFuture = await ctx.t.run((c) =>
-      countScheduledFutureOccurrencesForOrg(c, {
+      insertOccurrence(ctx.t, {
         organizationId: org,
-        now: BASE,
-        limit: 2,
+        eventTypeId,
+        startsAt: BASE + 3500,
+        status: "completed",
       }),
-    );
-    expect(cappedFuture).toEqual({ count: 2, truncated: true });
+      insertOccurrence(ctx.t, {
+        organizationId: otherOrg,
+        eventTypeId: otherTypeId,
+        startsAt: BASE + 1500,
+      }),
+    ]);
 
-    await expect(
+    const countFuture = (now: number, limit?: number) =>
       ctx.t.run((c) =>
         countScheduledFutureOccurrencesForOrg(c, {
           organizationId: org,
-          now: 1.5,
+          now,
+          ...(limit !== undefined ? { limit } : {}),
         }),
-      ),
-    ).rejects.toThrow(/now must be a safe-integer/);
-    for (const bad of [0, 1.5, MAX_OCCURRENCE_SCAN + 1]) {
-      await expect(
-        ctx.t.run((c) =>
-          countScheduledFutureOccurrencesForOrg(c, {
-            organizationId: org,
-            now: BASE,
-            limit: bad,
-          }),
-        ),
-      ).rejects.toThrow(/limit must be an integer/);
-    }
+      );
+    expect(await countFuture(BASE + 2000)).toEqual({
+      count: 1,
+      truncated: false,
+    });
+    expect(await countFuture(BASE, 2)).toEqual({ count: 2, truncated: true });
+
+    await expect(countFuture(1.5)).rejects.toThrow(
+      /now must be a safe-integer/,
+    );
+    await expectInvalidLimits([0, 1.5, MAX_OCCURRENCE_SCAN + 1], (limit) =>
+      countFuture(BASE, limit),
+    );
   });
 });
 
@@ -966,25 +737,28 @@ describe("events service registration APIs", () => {
     const ctx = await setupUsers();
     const org = await insertOrg(ctx.t, "API Registration Org");
     const otherOrg = await insertOrg(ctx.t, "API Registration Other");
-    const eventTypeId = await insertEventType(ctx.t, {
+    const eventTypeId = await seedEventType(ctx.t, {
       organizationId: org,
       slug: "registration-event",
     });
-    const occurrenceOne = await insertOccurrence(ctx.t, {
-      organizationId: org,
-      eventTypeId,
-      startsAt: BASE,
-    });
-    const occurrenceTwo = await insertOccurrence(ctx.t, {
-      organizationId: org,
-      eventTypeId,
-      startsAt: BASE + HOUR,
-    });
-    const otherOccurrence = await insertOccurrence(ctx.t, {
-      organizationId: otherOrg,
-      eventTypeId,
-      startsAt: BASE,
-    });
+    const [occurrenceOne, occurrenceTwo, otherOccurrence] = await Promise.all([
+      insertOccurrence(ctx.t, {
+        organizationId: org,
+        eventTypeId,
+        startsAt: BASE,
+      }),
+      insertOccurrence(ctx.t, {
+        organizationId: org,
+        eventTypeId,
+        startsAt: BASE + HOUR_MS,
+      }),
+      insertOccurrence(ctx.t, {
+        organizationId: otherOrg,
+        eventTypeId,
+        startsAt: BASE,
+      }),
+    ]);
+
     const regRegistered = await insertRegistration(ctx.t, {
       organizationId: org,
       occurrenceId: occurrenceOne,
@@ -992,258 +766,142 @@ describe("events service registration APIs", () => {
       participantProfileId: ctx.harleyId,
       status: "registered",
     });
-    await insertRegistration(ctx.t, {
-      organizationId: org,
-      occurrenceId: occurrenceOne,
-      eventTypeId,
-      participantProfileId: ctx.aeraId,
-      status: "confirmed",
-    });
-    await insertRegistration(ctx.t, {
-      organizationId: org,
-      occurrenceId: occurrenceOne,
-      eventTypeId,
-      participantProfileId: ctx.makerId,
-      status: "checkedIn",
-    });
-    await insertRegistration(ctx.t, {
-      organizationId: org,
-      occurrenceId: occurrenceOne,
-      eventTypeId,
-      participantProfileId: ctx.harleyId,
-      status: "attended",
-    });
-    await insertRegistration(ctx.t, {
-      organizationId: org,
-      occurrenceId: occurrenceOne,
-      eventTypeId,
-      participantProfileId: ctx.aeraId,
-      status: "attended",
-    });
-    await insertRegistration(ctx.t, {
-      organizationId: org,
-      occurrenceId: occurrenceOne,
-      eventTypeId,
-      participantProfileId: ctx.makerId,
-      status: "waitlisted",
-    });
-    await insertRegistration(ctx.t, {
-      organizationId: org,
-      occurrenceId: occurrenceOne,
-      eventTypeId,
-      participantProfileId: ctx.harleyId,
-      status: "cancelled",
-    });
-    await insertRegistration(ctx.t, {
-      organizationId: org,
-      occurrenceId: occurrenceOne,
-      eventTypeId,
-      participantProfileId: ctx.aeraId,
-      status: "pendingApproval",
-    });
-    await insertRegistration(ctx.t, {
-      organizationId: org,
-      occurrenceId: occurrenceOne,
-      eventTypeId,
-      participantProfileId: ctx.makerId,
-      status: "noShow",
-    });
-    const regOtherOccurrence = await insertRegistration(ctx.t, {
-      organizationId: org,
-      occurrenceId: occurrenceTwo,
-      eventTypeId,
-      participantProfileId: ctx.harleyId,
-      status: "registered",
-    });
-    const regOtherOrg = await insertRegistration(ctx.t, {
-      organizationId: otherOrg,
-      occurrenceId: otherOccurrence,
-      eventTypeId,
-      participantProfileId: ctx.harleyId,
-      status: "registered",
-    });
-
-    const pendingApprovals = await ctx.t.run((c) =>
-      listRegistrationDocsByOrgStatus(c, {
+    for (const [participantProfileId, status] of [
+      [ctx.aeraId, "confirmed"],
+      [ctx.makerId, "checkedIn"],
+      [ctx.harleyId, "attended"],
+      [ctx.aeraId, "attended"],
+      [ctx.makerId, "waitlisted"],
+      [ctx.harleyId, "cancelled"],
+      [ctx.aeraId, "pendingApproval"],
+      [ctx.makerId, "noShow"],
+    ] as const) {
+      await insertRegistration(ctx.t, {
         organizationId: org,
-        status: "pendingApproval",
+        occurrenceId: occurrenceOne,
+        eventTypeId,
+        participantProfileId,
+        status,
+      });
+    }
+    const [regOtherOccurrence, regOtherOrg] = await Promise.all([
+      insertRegistration(ctx.t, {
+        organizationId: org,
+        occurrenceId: occurrenceTwo,
+        eventTypeId,
+        participantProfileId: ctx.harleyId,
+        status: "registered",
       }),
-    );
+      insertRegistration(ctx.t, {
+        organizationId: otherOrg,
+        occurrenceId: otherOccurrence,
+        eventTypeId,
+        participantProfileId: ctx.harleyId,
+        status: "registered",
+      }),
+    ]);
+
+    const listOrgRegs = (
+      args: Omit<
+        Parameters<typeof listRegistrationDocsByOrgStatus>[1],
+        "organizationId"
+      >,
+    ) =>
+      ctx.t.run((c) =>
+        listRegistrationDocsByOrgStatus(c, { organizationId: org, ...args }),
+      );
+    const listOccRegs = (
+      args: Omit<
+        Parameters<typeof listRegistrationDocsByOccurrence>[1],
+        "occurrenceId"
+      >,
+    ) =>
+      ctx.t.run((c) =>
+        listRegistrationDocsByOccurrence(c, {
+          occurrenceId: occurrenceOne,
+          ...args,
+        }),
+      );
+
+    const pendingApprovals = await listOrgRegs({ status: "pendingApproval" });
     expect(pendingApprovals.rows).toHaveLength(1);
     expect(pendingApprovals.rows[0]?.status).toBe("pendingApproval");
 
-    const registeredOrg = await ctx.t.run((c) =>
-      listRegistrationDocsByOrgStatus(c, {
-        organizationId: org,
-        status: "registered",
-      }),
-    );
-    expect(registeredOrg.rows.map((row) => row._id).sort()).toEqual(
+    const registeredOrg = await listOrgRegs({ status: "registered" });
+    expect(registeredOrg.rows.map((r) => r._id).sort()).toEqual(
       [regRegistered, regOtherOccurrence].sort(),
     );
     expect(registeredOrg.truncated).toBe(false);
 
-    const allOrg = await ctx.t.run((c) =>
-      listRegistrationDocsByOrgStatus(c, { organizationId: org }),
-    );
+    const allOrg = await listOrgRegs({});
     expect(allOrg.rows).toHaveLength(10);
-    expect(allOrg.rows.some((row) => row._id === regOtherOrg)).toBe(false);
-    expect(allOrg.rows.every((row) => row.organizationId === org)).toBe(true);
-    const ascStatuses = allOrg.rows.map((row) => row.status);
+    expect(allOrg.rows.some((r) => r._id === regOtherOrg)).toBe(false);
+    expect(allOrg.rows.every((r) => r.organizationId === org)).toBe(true);
+    const ascStatuses = allOrg.rows.map((r) => r.status);
     expect(ascStatuses).toEqual([...ascStatuses].sort());
 
-    const descOrg = await ctx.t.run((c) =>
-      listRegistrationDocsByOrgStatus(c, {
-        organizationId: org,
-        order: "desc",
-      }),
+    const descStatuses = (await listOrgRegs({ order: "desc" })).rows.map(
+      (r) => r.status,
     );
-    const descStatuses = descOrg.rows.map((row) => row.status);
     expect(descStatuses).toEqual([...descStatuses].sort().reverse());
 
-    const limitedOrg = await ctx.t.run((c) =>
-      listRegistrationDocsByOrgStatus(c, {
-        organizationId: org,
-        status: "registered",
-        limit: 1,
-      }),
-    );
+    const limitedOrg = await listOrgRegs({ status: "registered", limit: 1 });
     expect(limitedOrg.rows).toHaveLength(1);
     expect(limitedOrg.truncated).toBe(true);
 
-    const occurrenceRegs = await ctx.t.run((c) =>
-      listRegistrationDocsByOccurrence(c, { occurrenceId: occurrenceOne }),
-    );
+    const occurrenceRegs = await listOccRegs({});
     expect(occurrenceRegs.rows).toHaveLength(9);
     expect(occurrenceRegs.truncated).toBe(false);
     expect(
-      occurrenceRegs.rows.every((row) => row.occurrenceId === occurrenceOne),
+      occurrenceRegs.rows.every((r) => r.occurrenceId === occurrenceOne),
     ).toBe(true);
+    expect(
+      (await listOccRegs({ status: "registered" })).rows.map((r) => r._id),
+    ).toEqual([regRegistered]);
 
-    const occurrenceRegistered = await ctx.t.run((c) =>
-      listRegistrationDocsByOccurrence(c, {
-        occurrenceId: occurrenceOne,
-        status: "registered",
-      }),
-    );
-    expect(occurrenceRegistered.rows.map((row) => row._id)).toEqual([
-      regRegistered,
-    ]);
-
-    const occurrenceLimited = await ctx.t.run((c) =>
-      listRegistrationDocsByOccurrence(c, {
-        occurrenceId: occurrenceOne,
-        limit: 3,
-      }),
-    );
+    const occurrenceLimited = await listOccRegs({ limit: 3 });
     expect(occurrenceLimited.rows).toHaveLength(3);
     expect(occurrenceLimited.truncated).toBe(true);
 
-    const occurrenceDesc = await ctx.t.run((c) =>
-      listRegistrationDocsByOccurrence(c, {
-        occurrenceId: occurrenceOne,
-        order: "desc",
-      }),
+    const occDescStatuses = (await listOccRegs({ order: "desc" })).rows.map(
+      (r) => r.status,
     );
-    const occurrenceDescStatuses = occurrenceDesc.rows.map((row) => row.status);
-    expect(occurrenceDescStatuses).toEqual(
-      [...occurrenceDescStatuses].sort().reverse(),
-    );
+    expect(occDescStatuses).toEqual([...occDescStatuses].sort().reverse());
 
-    const seatCount = await ctx.t.run((c) =>
-      countSeatHolding(c, occurrenceOne),
-    );
-    expect(seatCount).toBe(5);
+    expect(await ctx.t.run((c) => countSeatHolding(c, occurrenceOne))).toBe(5);
 
-    for (const bad of [0, -1, 1.5, MAX_REGISTRATION_SCAN + 1]) {
-      await expect(
-        ctx.t.run((c) =>
-          listRegistrationDocsByOrgStatus(c, {
-            organizationId: org,
-            limit: bad,
-          }),
-        ),
-      ).rejects.toThrow(/limit must be an integer/);
-      await expect(
-        ctx.t.run((c) =>
-          listRegistrationDocsByOccurrence(c, {
-            occurrenceId: occurrenceOne,
-            limit: bad,
-          }),
-        ),
-      ).rejects.toThrow(/limit must be an integer/);
-    }
-    await expect(
-      ctx.t.run((c) =>
-        listRegistrationDocsByOrgStatus(c, {
-          organizationId: org,
-          order: "sideways" as "asc",
-        }),
-      ),
-    ).rejects.toThrow(/order must be asc or desc/);
-    await expect(
-      ctx.t.run((c) =>
-        listRegistrationDocsByOccurrence(c, {
-          occurrenceId: occurrenceOne,
-          order: "sideways" as "asc",
-        }),
-      ),
-    ).rejects.toThrow(/order must be asc or desc/);
+    const badRegLimits = [0, -1, 1.5, MAX_REGISTRATION_SCAN + 1];
+    await expectInvalidLimits(badRegLimits, (limit) => listOrgRegs({ limit }));
+    await expectInvalidLimits(badRegLimits, (limit) => listOccRegs({ limit }));
+    await expect(listOrgRegs({ order: "sideways" as "asc" })).rejects.toThrow(
+      /order must be asc or desc/,
+    );
+    await expect(listOccRegs({ order: "sideways" as "asc" })).rejects.toThrow(
+      /order must be asc or desc/,
+    );
   });
 });
 
 describe("events service feedback APIs", () => {
   test("getEventTypeBySlug hydrates org-scoped price book and hides foreign price books", async () => {
     const ctx = await setupUsers();
+    const org = await insertOrg(ctx.t, "Events Hydration Lab");
+    const otherOrg = await insertOrg(ctx.t, "Events Other Lab");
+    const book = await insertPriceBook(ctx.t, org, "Hydration Book");
+    const foreignBook = await insertPriceBook(ctx.t, otherOrg, "Foreign Book");
+
     const fixture = await ctx.t.run(async (c) => {
-      const org = await c.db.insert("organizations", {
-        name: "Events Hydration Lab",
-        slug: "events-hydration-lab",
-        timeZone: "Asia/Manila",
-        currency: "PHP",
-        status: "active",
-      });
-      const otherOrg = await c.db.insert("organizations", {
-        name: "Events Other Lab",
-        slug: "events-other-lab",
-        timeZone: "Asia/Manila",
-        currency: "PHP",
-        status: "active",
-      });
-      const book = await c.db.insert("priceBooks", {
-        organizationId: org,
-        name: "Hydration Book",
-        currency: "PHP",
-        version: 1,
-        status: "active",
-      });
-      await c.db.insert("priceItems", {
-        priceBookId: book,
-        itemId: "z-item",
-        kind: "flat",
-        amountCents: 500,
-      });
-      await c.db.insert("priceItems", {
-        priceBookId: book,
-        itemId: "a-item",
-        variantName: "B",
-        kind: "flat",
-        amountCents: 600,
-      });
-      await c.db.insert("priceItems", {
-        priceBookId: book,
-        itemId: "a-item",
-        variantName: "A",
-        kind: "flat",
-        amountCents: 700,
-      });
-      const foreignBook = await c.db.insert("priceBooks", {
-        organizationId: otherOrg,
-        name: "Foreign Book",
-        currency: "PHP",
-        version: 1,
-        status: "active",
-      });
+      for (const item of [
+        { itemId: "z-item", amountCents: 500 },
+        { itemId: "a-item", variantName: "B", amountCents: 600 },
+        { itemId: "a-item", variantName: "A", amountCents: 700 },
+      ]) {
+        await c.db.insert("priceItems", {
+          priceBookId: book,
+          kind: "flat",
+          ...item,
+        });
+      }
       const resourceId = await c.db.insert("catalogResources", {
         organizationId: org,
         name: "Hydration Kiln",
@@ -1263,44 +921,37 @@ describe("events service feedback APIs", () => {
         currentStockMilli: 5_000,
         moderationStatus: "clean",
       });
-      const eventTypeId = await c.db.insert("eventTypes", {
+      const baseType = {
         organizationId: org,
-        name: "Hydration Event",
-        slug: "hydration-event",
         description: "hydration",
         timeZone: "Asia/Manila",
         durationMinutes: 60,
         capacity: 5,
+        visibility: "public" as const,
+        status: "active" as const,
+        moderationStatus: "clean" as const,
+      };
+      const eventTypeId = await c.db.insert("eventTypes", {
+        ...baseType,
+        name: "Hydration Event",
+        slug: "hydration-event",
         priceBookId: book,
-        visibility: "public",
-        status: "active",
-        moderationStatus: "clean",
       });
       await c.db.insert("eventTypeResources", { eventTypeId, resourceId });
       await c.db.insert("eventTypeMaterials", { eventTypeId, materialId });
       await c.db.insert("eventTypes", {
-        organizationId: org,
+        ...baseType,
         name: "Foreign Book Event",
         slug: "foreign-book-event",
-        description: "hydration",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
         priceBookId: foreignBook,
-        visibility: "public",
-        status: "active",
-        moderationStatus: "clean",
       });
-      return { org, book, resourceId, materialId };
+      return { resourceId, materialId };
     });
 
     const detail = await ctx.t.run((c) =>
-      getEventTypeBySlug(c, {
-        organizationId: fixture.org,
-        slug: "hydration-event",
-      }),
+      getEventTypeBySlug(c, { organizationId: org, slug: "hydration-event" }),
     );
-    expect(detail.priceBook?._id).toBe(fixture.book);
+    expect(detail.priceBook?._id).toBe(book);
     expect(
       detail.priceBook?.items.map((item) => [
         item.itemId,
@@ -1316,7 +967,7 @@ describe("events service feedback APIs", () => {
 
     const foreignBookDetail = await ctx.t.run((c) =>
       getEventTypeBySlug(c, {
-        organizationId: fixture.org,
+        organizationId: org,
         slug: "foreign-book-event",
       }),
     );
@@ -1325,29 +976,27 @@ describe("events service feedback APIs", () => {
 
   test("listWorkshopEventsForViewer resolves attendees, locators, and catalog names", async () => {
     const ctx = await setupUsers();
+    const org = await insertOrg(ctx.t, "Workshop View Lab");
     const now = Date.now();
     const fixture = await ctx.t.run(async (c) => {
-      const org = await c.db.insert("organizations", {
-        name: "Workshop View Lab",
-        slug: "workshop-view-lab",
-        timeZone: "Asia/Manila",
-        currency: "PHP",
-        status: "active",
-      });
-      const staffId = await c.db.insert("userProfile", {
-        userId: "workshop-view-staff",
-        name: "Workshop Staff",
-        email: "workshop-staff@example.test",
-        privileges: [],
-        accountStatus: "active",
-      });
-      const participantId = await c.db.insert("userProfile", {
-        userId: "workshop-view-participant",
-        name: "Workshop Participant",
-        email: "workshop-participant@example.test",
-        privileges: [],
-        accountStatus: "active",
-      });
+      const addUser = (userId: string, name: string, email: string) =>
+        c.db.insert("userProfile", {
+          userId,
+          name,
+          email,
+          privileges: [],
+          accountStatus: "active",
+        });
+      const staffId = await addUser(
+        "workshop-view-staff",
+        "Workshop Staff",
+        "workshop-staff@example.test",
+      );
+      const participantId = await addUser(
+        "workshop-view-participant",
+        "Workshop Participant",
+        "workshop-participant@example.test",
+      );
       const resourceId = await c.db.insert("catalogResources", {
         organizationId: org,
         name: "Workshop Kiln",
@@ -1379,8 +1028,8 @@ describe("events service feedback APIs", () => {
         status: "active",
         moderationStatus: "clean",
       });
-      const startsAt = now + DAY;
-      const endsAt = startsAt + HOUR;
+      const startsAt = now + DAY_MS;
+      const endsAt = startsAt + HOUR_MS;
       const eventSeriesId = await c.db.insert("eventSeries", {
         organizationId: org,
         eventTypeId,
@@ -1433,7 +1082,6 @@ describe("events service feedback APIs", () => {
         messageCount: 0,
       });
       return {
-        org,
         staffId,
         participantId,
         resourceId,
@@ -1447,7 +1095,7 @@ describe("events service feedback APIs", () => {
 
     const view = await ctx.t.run((c) =>
       listWorkshopEventsForViewer(c, {
-        organizationId: fixture.org,
+        organizationId: org,
         organizationTimeZone: "Asia/Manila",
         viewerProfileId: fixture.staffId,
         viewerIsStaff: true,

@@ -6,84 +6,57 @@ import {
   reconcileNotificationDeliveryProviderStatus,
   reconcileProviderNotificationStatuses,
 } from "../convex/notify/service";
+import { insertNotification, insertOrg } from "./fixtures";
 import { flushScheduledFunctions, setupUsers } from "./helper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 const BASE_TIME = 1_800_000_000_000;
 
-async function insertOrg(ctx: Ctx, name: string): Promise<Id<"organizations">> {
-  return await ctx.t.run((c) =>
-    c.db.insert("organizations", {
-      name,
-      slug: name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
-      timeZone: "UTC",
-      currency: "USD",
-      status: "active",
-    }),
-  );
-}
+const getDelivery = (ctx: Ctx, id: Id<"notificationDeliveries">) =>
+  ctx.t.run((c) => c.db.get("notificationDeliveries", id));
 
-async function insertNotification(
-  ctx: Ctx,
-  args: {
-    organizationId: Id<"organizations">;
-    status?: "pending" | "sent";
-    idempotencyKey: string;
-    nextAttemptAt: number;
-  },
-): Promise<Id<"notifications">> {
-  const status = args.status ?? "sent";
-  return await ctx.t.run((c) =>
-    c.db.insert("notifications", {
-      organizationId: args.organizationId,
-      recipientProfileId: ctx.makerId,
-      channel: "email",
-      templateKey: "booking.created",
-      eventType: "booking.created",
-      subject: "Reconciliation fixture",
-      body: "Body",
-      payload: JSON.stringify({}),
-      status,
-      idempotencyKey: args.idempotencyKey,
-      fireAt: args.nextAttemptAt,
-      nextAttemptAt: args.nextAttemptAt,
-      attempts: status === "sent" ? 1 : 0,
-      ...(status === "sent" ? { sentAt: args.nextAttemptAt } : {}),
-    }),
-  );
-}
+const allAudits = (ctx: Ctx) =>
+  ctx.t.run((c) => c.db.query("auditEvents").collect());
 
-async function insertDelivery(
+const addNotif = (
   ctx: Ctx,
-  args: {
-    organizationId: Id<"organizations">;
-    notificationId: Id<"notifications">;
-    provider?: string;
-    status?: "sent" | "failed";
-    providerMessageId?: string;
-    providerStatus?: string;
-    providerStatusUpdatedAt?: number;
-  },
-): Promise<Id<"notificationDeliveries">> {
-  return await ctx.t.run((c) =>
+  organizationId: Id<"organizations">,
+  idempotencyKey: string,
+  nextAttemptAt: number,
+  status: "pending" | "sent" = "sent",
+) =>
+  insertNotification(ctx, {
+    organizationId,
+    status,
+    idempotencyKey,
+    fireAt: nextAttemptAt,
+    nextAttemptAt,
+    attempts: status === "sent" ? 1 : 0,
+    ...(status === "sent" ? { sentAt: nextAttemptAt } : {}),
+  });
+
+const addDeliv = (
+  ctx: Ctx,
+  organizationId: Id<"organizations">,
+  notificationId: Id<"notifications">,
+  extra: Partial<{
+    provider: string;
+    status: "sent" | "failed";
+    providerMessageId: string;
+    providerStatus: string;
+    providerStatusUpdatedAt: number;
+  }> = {},
+) =>
+  ctx.t.run((c) =>
     c.db.insert("notificationDeliveries", {
-      organizationId: args.organizationId,
-      notificationId: args.notificationId,
+      organizationId,
+      notificationId,
       attempt: 1,
-      provider: args.provider ?? "resend",
-      status: args.status ?? "sent",
-      ...(args.providerMessageId !== undefined
-        ? { providerMessageId: args.providerMessageId }
-        : {}),
-      ...(args.providerStatus !== undefined
-        ? { providerStatus: args.providerStatus }
-        : {}),
-      ...(args.providerStatusUpdatedAt !== undefined
-        ? { providerStatusUpdatedAt: args.providerStatusUpdatedAt }
-        : {}),
+      provider: "resend",
+      status: "sent",
+      ...extra,
     }),
   );
-}
 
 function makeStatusAdapter(
   handler: (emailId: string) => unknown | Promise<unknown>,
@@ -107,347 +80,243 @@ function makeStatusAdapter(
   };
 }
 
+function expectSweepPage(
+  page: Awaited<ReturnType<typeof reconcileProviderNotificationStatuses>>,
+  expected: {
+    scanned: number;
+    checked: number;
+    updated: number;
+    errors: number;
+    hasMore: boolean;
+  },
+) {
+  expect(page).toEqual({
+    notificationsScanned: expected.scanned,
+    checked: expected.checked,
+    updated: expected.updated,
+    errors: expected.errors,
+    truncated: expected.hasMore,
+    hasMore: expected.hasMore,
+    nextCursor: expected.hasMore ? expect.any(String) : null,
+  });
+}
+
 describe("notify provider-status reconciliation sweep", () => {
   test("bounded pages update non-terminal Resend deliveries, skip terminal/inApp/missing-id/pending rows, and expose cursor", async () => {
     const ctx = await setupUsers();
-    const organizationId = await insertOrg(ctx, "Notify Reconcile Cursor Org");
+    const orgId = await insertOrg(ctx.t, "Notify Reconcile Cursor Org");
+    const n1 = await addNotif(ctx, orgId, "reconcile-cursor-1", BASE_TIME);
+    const n2 = await addNotif(ctx, orgId, "reconcile-cursor-2", BASE_TIME + 1);
+    const n3 = await addNotif(ctx, orgId, "reconcile-cursor-3", BASE_TIME + 2);
+    const nPending = await addNotif(
+      ctx,
+      orgId,
+      "reconcile-cursor-pending",
+      BASE_TIME + 3,
+      "pending",
+    );
 
-    const first = await insertNotification(ctx, {
-      organizationId,
-      idempotencyKey: "reconcile-cursor-1",
-      nextAttemptAt: BASE_TIME,
-    });
-    const second = await insertNotification(ctx, {
-      organizationId,
-      idempotencyKey: "reconcile-cursor-2",
-      nextAttemptAt: BASE_TIME + 1,
-    });
-    const third = await insertNotification(ctx, {
-      organizationId,
-      idempotencyKey: "reconcile-cursor-3",
-      nextAttemptAt: BASE_TIME + 2,
-    });
-    const pending = await insertNotification(ctx, {
-      organizationId,
-      status: "pending",
-      idempotencyKey: "reconcile-cursor-pending",
-      nextAttemptAt: BASE_TIME + 3,
-    });
-
-    const firstDelivery = await insertDelivery(ctx, {
-      organizationId,
-      notificationId: first,
+    const d1 = await addDeliv(ctx, orgId, n1, {
       providerMessageId: "re_msg_1",
     });
-    const terminalDelivery = await insertDelivery(ctx, {
-      organizationId,
-      notificationId: second,
+    const dTerminal = await addDeliv(ctx, orgId, n2, {
       providerMessageId: "re_msg_terminal",
       status: "failed",
       providerStatus: "failed",
       providerStatusUpdatedAt: 10,
     });
-    const thirdDelivery = await insertDelivery(ctx, {
-      organizationId,
-      notificationId: third,
+    const d3 = await addDeliv(ctx, orgId, n3, {
       providerMessageId: "re_msg_3",
       providerStatus: "sent",
       providerStatusUpdatedAt: 5,
     });
-    await insertDelivery(ctx, {
-      organizationId,
-      notificationId: first,
+    await addDeliv(ctx, orgId, n1, {
       provider: "inApp",
       providerMessageId: "inapp_1",
     });
-    await insertDelivery(ctx, {
-      organizationId,
-      notificationId: second,
-    });
-    const pendingDelivery = await insertDelivery(ctx, {
-      organizationId,
-      notificationId: pending,
+    await addDeliv(ctx, orgId, n2);
+    const dPending = await addDeliv(ctx, orgId, nPending, {
       providerMessageId: "re_msg_pending",
     });
 
-    const { adapter, calls } = makeStatusAdapter((emailId) => {
-      if (emailId === "re_msg_1" || emailId === "re_msg_3") {
-        return { status: "delivered" };
-      }
-      return { status: "delivered" };
-    });
+    const { adapter, calls } = makeStatusAdapter(() => ({
+      status: "delivered",
+    }));
+    const sweep = (now: number, cursor?: string | null) =>
+      ctx.t.run((c) =>
+        reconcileProviderNotificationStatuses(
+          c,
+          { now, limit: 2, ...(cursor ? { cursor } : {}) },
+          { resend: adapter },
+        ),
+      );
 
-    const firstPage = await ctx.t.run((c) =>
-      reconcileProviderNotificationStatuses(
-        c,
-        { now: BASE_TIME + 1000, limit: 2 },
-        { resend: adapter },
-      ),
-    );
-    expect(firstPage).toEqual({
-      notificationsScanned: 2,
+    const p1 = await sweep(BASE_TIME + 1000);
+    expectSweepPage(p1, {
+      scanned: 2,
       checked: 1,
       updated: 1,
       errors: 0,
-      truncated: true,
       hasMore: true,
-      nextCursor: expect.any(String),
     });
     expect(calls).toEqual(["re_msg_1"]);
-
-    const firstRow = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", firstDelivery),
-    );
-    expect(firstRow).toMatchObject({
+    expect(await getDelivery(ctx, d1)).toMatchObject({
       providerStatus: "delivered",
       providerStatusUpdatedAt: BASE_TIME + 1000,
       status: "sent",
     });
-    const terminalRow = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", terminalDelivery),
-    );
-    expect(terminalRow).toMatchObject({
+    expect(await getDelivery(ctx, dTerminal)).toMatchObject({
       providerStatus: "failed",
       providerStatusUpdatedAt: 10,
     });
-    const auditsAfterFirst = await ctx.t.run((c) =>
-      c.db.query("auditEvents").collect(),
-    );
-    expect(auditsAfterFirst).toHaveLength(1);
-    expect(auditsAfterFirst[0]).toMatchObject({
+    const audits1 = await allAudits(ctx);
+    expect(audits1).toHaveLength(1);
+    expect(audits1[0]).toMatchObject({
       action: "notification.providerReconcileTruncated",
       targetType: "notificationBatch",
       targetId: "providerStatuses",
     });
-    expect(auditsAfterFirst[0]?.organizationId).toBeUndefined();
-    expect(auditsAfterFirst[0]?.details).toContain("truncated=true");
+    expect(audits1[0]?.organizationId).toBeUndefined();
+    expect(audits1[0]?.details).toContain("truncated=true");
 
-    const secondPage = await ctx.t.run((c) =>
-      reconcileProviderNotificationStatuses(
-        c,
-        {
-          now: BASE_TIME + 2000,
-          limit: 2,
-          cursor: firstPage.nextCursor,
-        },
-        { resend: adapter },
-      ),
-    );
-    // Delivery-centric paging: page two scans the third delivery plus the
-    // inApp delivery for the first notification (2 distinct notifications),
-    // and the missing-id/pending deliveries remain for a third page.
-    expect(secondPage).toEqual({
-      notificationsScanned: 2,
+    const p2 = await sweep(BASE_TIME + 2000, p1.nextCursor);
+    expectSweepPage(p2, {
+      scanned: 2,
       checked: 1,
       updated: 1,
       errors: 0,
-      truncated: true,
       hasMore: true,
-      nextCursor: expect.any(String),
     });
     expect(calls).toEqual(["re_msg_1", "re_msg_3"]);
-    const thirdRow = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", thirdDelivery),
-    );
-    expect(thirdRow).toMatchObject({
+    expect(await getDelivery(ctx, d3)).toMatchObject({
       providerStatus: "delivered",
       providerStatusUpdatedAt: BASE_TIME + 2000,
     });
 
-    const thirdPage = await ctx.t.run((c) =>
-      reconcileProviderNotificationStatuses(
-        c,
-        {
-          now: BASE_TIME + 3000,
-          limit: 2,
-          cursor: secondPage.nextCursor,
-        },
-        { resend: adapter },
-      ),
-    );
-    expect(thirdPage).toEqual({
-      notificationsScanned: 2,
+    const p3 = await sweep(BASE_TIME + 3000, p2.nextCursor);
+    expectSweepPage(p3, {
+      scanned: 2,
       checked: 0,
       updated: 0,
       errors: 0,
-      truncated: false,
       hasMore: false,
-      nextCursor: null,
     });
     expect(calls).toEqual(["re_msg_1", "re_msg_3"]);
-    const pendingRow = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", pendingDelivery),
-    );
-    expect(pendingRow?.providerStatus).toBeUndefined();
-    expect(
-      await ctx.t.run((c) => c.db.query("auditEvents").collect()),
-    ).toHaveLength(2);
+    expect((await getDelivery(ctx, dPending))?.providerStatus).toBeUndefined();
+    expect(await allAudits(ctx)).toHaveLength(2);
 
-    // Terminal stored status is short-circuited BEFORE any provider status
-    // call when the single-delivery hook is invoked directly: no Resend I/O,
-    // no regression.
-    const { adapter: terminalAdapter, calls: terminalCalls } =
-      makeStatusAdapter(() => ({ status: "delivered" }));
-    const terminalResult = await ctx.t.run((c) =>
-      reconcileNotificationDeliveryProviderStatus(
-        c,
-        { deliveryId: terminalDelivery, now: BASE_TIME + 3000 },
-        { resend: terminalAdapter },
-      ),
+    const { adapter: termAdapter, calls: termCalls } = makeStatusAdapter(
+      () => ({
+        status: "delivered",
+      }),
     );
-    expect(terminalResult).toBeNull();
-    expect(terminalCalls).toEqual([]);
     expect(
       await ctx.t.run((c) =>
-        c.db.get("notificationDeliveries", terminalDelivery),
+        reconcileNotificationDeliveryProviderStatus(
+          c,
+          { deliveryId: dTerminal, now: BASE_TIME + 3000 },
+          { resend: termAdapter },
+        ),
       ),
-    ).toMatchObject({
+    ).toBeNull();
+    expect(termCalls).toEqual([]);
+    expect(await getDelivery(ctx, dTerminal)).toMatchObject({
       providerStatus: "failed",
       providerStatusUpdatedAt: 10,
     });
 
-    for (const badLimit of [0, 201, 1.5]) {
+    for (const limit of [0, 201, 1.5]) {
       await expect(
-        ctx.t.run((c) =>
-          reconcileProviderNotificationStatuses(c, { limit: badLimit }),
-        ),
+        ctx.t.run((c) => reconcileProviderNotificationStatuses(c, { limit })),
       ).rejects.toThrow(/limit must be an integer in \[1, 200\]/);
     }
   });
 
   test("isolates per-delivery provider failures, continues the sweep, and bounds/redacts audit details", async () => {
     const ctx = await setupUsers();
-    const organizationId = await insertOrg(ctx, "Notify Reconcile Error Org");
+    const orgId = await insertOrg(ctx.t, "Notify Reconcile Error Org");
     const secret = "super-secret-token-value";
-    const message = `Resend failed api_key=${secret} Bearer bearer-secret-123 sk-live-abcdef123456 ${"x".repeat(700)}`;
+    const msg = `Resend failed api_key=${secret} Bearer bearer-secret-123 sk-live-abcdef123456 ${"x".repeat(700)}`;
 
-    const failingNotification = await insertNotification(ctx, {
-      organizationId,
-      idempotencyKey: "reconcile-error-1",
-      nextAttemptAt: BASE_TIME,
-    });
-    const healthyNotification = await insertNotification(ctx, {
-      organizationId,
-      idempotencyKey: "reconcile-error-2",
-      nextAttemptAt: BASE_TIME + 1,
-    });
-    const failingDelivery = await insertDelivery(ctx, {
-      organizationId,
-      notificationId: failingNotification,
+    const nFail = await addNotif(ctx, orgId, "reconcile-error-1", BASE_TIME);
+    const nOk = await addNotif(ctx, orgId, "reconcile-error-2", BASE_TIME + 1);
+    const dFail = await addDeliv(ctx, orgId, nFail, {
       providerMessageId: "re_msg_bad",
     });
-    const healthyDelivery = await insertDelivery(ctx, {
-      organizationId,
-      notificationId: healthyNotification,
+    const dOk = await addDeliv(ctx, orgId, nOk, {
       providerMessageId: "re_msg_ok",
     });
 
     const { adapter, calls } = makeStatusAdapter((emailId) => {
-      if (emailId === "re_msg_bad") {
-        throw new Error(message);
-      }
+      if (emailId === "re_msg_bad") throw new Error(msg);
       return { status: "delivered" };
     });
 
-    const result = await ctx.t.run((c) =>
-      reconcileProviderNotificationStatuses(
-        c,
-        { now: BASE_TIME + 500, limit: 10 },
-        { resend: adapter },
+    expectSweepPage(
+      await ctx.t.run((c) =>
+        reconcileProviderNotificationStatuses(
+          c,
+          { now: BASE_TIME + 500, limit: 10 },
+          { resend: adapter },
+        ),
       ),
+      { scanned: 2, checked: 2, updated: 1, errors: 1, hasMore: false },
     );
-    expect(result).toEqual({
-      notificationsScanned: 2,
-      checked: 2,
-      updated: 1,
-      errors: 1,
-      truncated: false,
-      hasMore: false,
-      nextCursor: null,
-    });
     expect(calls).toEqual(["re_msg_bad", "re_msg_ok"]);
 
-    expect(
-      await ctx.t.run((c) =>
-        c.db.get("notificationDeliveries", failingDelivery),
-      ),
-    ).toMatchObject({
+    const failedRow = await getDelivery(ctx, dFail);
+    expect(failedRow).toMatchObject({
       status: "sent",
       providerMessageId: "re_msg_bad",
     });
-    expect(
-      (
-        await ctx.t.run((c) =>
-          c.db.get("notificationDeliveries", failingDelivery),
-        )
-      )?.providerStatus,
-    ).toBeUndefined();
-    expect(
-      await ctx.t.run((c) =>
-        c.db.get("notificationDeliveries", healthyDelivery),
-      ),
-    ).toMatchObject({
+    expect(failedRow?.providerStatus).toBeUndefined();
+    expect(await getDelivery(ctx, dOk)).toMatchObject({
       providerStatus: "delivered",
       providerStatusUpdatedAt: BASE_TIME + 500,
     });
 
-    const audits = await ctx.t.run((c) => c.db.query("auditEvents").collect());
+    const audits = await allAudits(ctx);
     expect(audits).toHaveLength(1);
-    const failureAudit = audits[0];
-    expect(failureAudit).toMatchObject({
-      organizationId,
+    expect(audits[0]).toMatchObject({
+      organizationId: orgId,
       action: "notification.providerReconcileFailed",
       targetType: "notificationDelivery",
-      targetId: String(failingDelivery),
+      targetId: String(dFail),
     });
-    expect(failureAudit?.details).toContain("[redacted]");
-    expect(failureAudit?.details).not.toContain(secret);
-    expect(failureAudit?.details).not.toContain("bearer-secret-123");
-    expect(failureAudit?.details).not.toContain("sk-live-abcdef123456");
-    expect(failureAudit?.details?.length).toBeLessThanOrEqual(500);
+    expect(audits[0]?.details).toContain("[redacted]");
+    expect(audits[0]?.details).not.toContain(secret);
+    expect(audits[0]?.details).not.toContain("bearer-secret-123");
+    expect(audits[0]?.details).not.toContain("sk-live-abcdef123456");
+    expect(audits[0]?.details?.length).toBeLessThanOrEqual(500);
   });
 
   test("internal endpoint wrapper scans bounded pages and schedules cursor continuation", async () => {
     const ctx = await setupUsers();
-    const organizationId = await insertOrg(
-      ctx,
-      "Notify Reconcile Endpoint Org",
-    );
-    for (let index = 0; index < 3; index++) {
-      const notificationId = await insertNotification(ctx, {
-        organizationId,
-        idempotencyKey: `reconcile-endpoint-${index}`,
-        nextAttemptAt: BASE_TIME + index,
-      });
-      await insertDelivery(ctx, {
-        organizationId,
-        notificationId,
+    const orgId = await insertOrg(ctx.t, "Notify Reconcile Endpoint Org");
+    for (let i = 0; i < 3; i++) {
+      const nid = await addNotif(
+        ctx,
+        orgId,
+        `reconcile-endpoint-${i}`,
+        BASE_TIME + i,
+      );
+      await addDeliv(ctx, orgId, nid, {
         provider: "inApp",
-        providerMessageId: `inapp-endpoint-${index}`,
+        providerMessageId: `inapp-endpoint-${i}`,
       });
     }
 
-    const first = await ctx.t.mutation(
-      internal.notify.queue.reconcileProviderStatuses,
-      { now: BASE_TIME + 1000, limit: 1 },
+    expectSweepPage(
+      await ctx.t.mutation(internal.notify.queue.reconcileProviderStatuses, {
+        now: BASE_TIME + 1000,
+        limit: 1,
+      }),
+      { scanned: 1, checked: 0, updated: 0, errors: 0, hasMore: true },
     );
-    expect(first).toEqual({
-      notificationsScanned: 1,
-      checked: 0,
-      updated: 0,
-      errors: 0,
-      truncated: true,
-      hasMore: true,
-      nextCursor: expect.any(String),
-    });
-
     await flushScheduledFunctions(ctx.t);
-    const audits = await ctx.t.run((c) => c.db.query("auditEvents").collect());
-    // Pages one and two are truncated and schedule the next chunk; page three
-    // completes the sweep without another truncation audit.
     expect(
-      audits.filter(
-        (audit) => audit.action === "notification.providerReconcileTruncated",
+      (await allAudits(ctx)).filter(
+        (a) => a.action === "notification.providerReconcileTruncated",
       ),
     ).toHaveLength(2);
   });
@@ -455,8 +324,9 @@ describe("notify provider-status reconciliation sweep", () => {
   test("daily cron wires provider reconciliation off minute 0", async () => {
     const { default: crons } = await import("../convex/crons");
     expect(crons.isCrons).toBe(true);
-    const job = crons.crons["reconcile notification provider statuses"];
-    expect(job).toMatchObject({
+    expect(
+      crons.crons["reconcile notification provider statuses"],
+    ).toMatchObject({
       name: "notify/queue:reconcileProviderStatuses",
       args: [{ limit: 100 }],
       schedule: { type: "daily", hourUTC: 5, minuteUTC: 5 },

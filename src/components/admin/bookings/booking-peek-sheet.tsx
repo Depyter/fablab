@@ -1,6 +1,4 @@
-// Notion-style booking side peek: full booking detail in a wide sheet
-// over the current page, with Open full page pinned in the header.
-// Shared by Today queue rows and Calendar timeline blocks.
+// Booking side peek sheet shared by Today rows and Calendar timeline.
 import type { Id } from "@convex/_generated/dataModel";
 import { Link } from "@tanstack/react-router";
 import { ExternalLink } from "lucide-react";

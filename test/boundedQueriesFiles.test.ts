@@ -18,42 +18,15 @@ import {
 } from "../convex/filesGateway/service/files";
 import { assertBoundedRows } from "../convex/lib/boundedRows";
 
-const REPO_ROOT = process.cwd();
-
-function readSource(relativePath: string): string {
-  return readFileSync(path.resolve(REPO_ROOT, relativePath), "utf8");
-}
-
-interface RecordedQuery {
-  table: string;
-  index: string;
-  eqs: Record<string, unknown>;
-  take: number;
-}
-
-interface StubState {
-  queries: RecordedQuery[];
-  patches: Array<{ table: string; id: string; value: unknown }>;
-  deletes: Array<{ table: string; id: string }>;
-  inserts: Array<{ table: string; value: unknown }>;
-  storageDeletes: string[];
-  storageUrls: string[];
-}
-
+type Row = Record<string, unknown>;
 type QueryRows = (
   table: string,
   index: string,
   eqs: Record<string, unknown>,
-) => Array<Record<string, unknown>>;
-
-interface StubOptions {
-  getRecord?: (table: string, id: string) => Record<string, unknown> | null;
-}
-
+) => Row[];
 interface StubQueryBuilder {
   eq(field: string, value: unknown): StubQueryBuilder;
 }
-
 interface StubQueryChain {
   withIndex(
     index: string,
@@ -61,150 +34,118 @@ interface StubQueryChain {
   ): StubQueryChain;
   order(direction: "asc" | "desc"): StubQueryChain;
   filter(...args: unknown[]): StubQueryChain;
-  take(count: number): Promise<Array<Record<string, unknown>>>;
-  first(): Promise<Record<string, unknown> | null>;
-  collect(): Promise<Array<Record<string, unknown>>>;
+  take(count: number): Promise<Row[]>;
+  first(): Promise<Row | null>;
+  collect(): Promise<Row[]>;
 }
 
 function createStubCtx<T>(
   queryRows: QueryRows,
-  options: StubOptions = {},
-): { ctx: T; state: StubState } {
-  const state: StubState = {
-    queries: [],
-    patches: [],
-    deletes: [],
-    inserts: [],
-    storageDeletes: [],
-    storageUrls: [],
+  getRecord?: (table: string, id: string) => Row | null,
+) {
+  const state = {
+    queries: [] as Array<{
+      table: string;
+      index: string;
+      eqs: Record<string, unknown>;
+      take: number;
+    }>,
+    patches: [] as Array<{ table: string; id: string; value: unknown }>,
+    deletes: [] as Array<{ table: string; id: string }>,
+    inserts: [] as Array<{ table: string; value: unknown }>,
+    storageDeletes: [] as string[],
+    storageUrls: [] as string[],
   };
-
   const makeChain = (
     table: string,
     index: string,
     eqs: Record<string, unknown>,
   ): StubQueryChain => {
     const chain: StubQueryChain = {
-      withIndex(_index) {
-        return chain;
-      },
-      order() {
-        return chain;
-      },
-      filter() {
-        return chain;
-      },
-      async take(count) {
+      withIndex: () => chain,
+      order: () => chain,
+      filter: () => chain,
+      take: async (count) => {
         state.queries.push({ table, index, eqs: { ...eqs }, take: count });
         return queryRows(table, index, eqs).slice(0, count);
       },
-      async first() {
+      first: async () => {
         state.queries.push({ table, index, eqs: { ...eqs }, take: 1 });
         return queryRows(table, index, eqs)[0] ?? null;
       },
-      async collect() {
+      collect: async () => {
         throw new Error(`Unexpected unbounded .collect() on ${table}#${index}`);
       },
     };
     return chain;
   };
-
-  const makeQuery = (
-    table: string,
-  ): StubQueryChain & {
-    withIndex(
-      index: string,
-      cb?: (q: StubQueryBuilder) => unknown,
-    ): StubQueryChain;
-  } => {
-    const root: StubQueryChain & {
-      withIndex(
-        index: string,
-        cb?: (q: StubQueryBuilder) => unknown,
-      ): StubQueryChain;
-    } = {
-      ...makeChain(table, "", {}),
-      withIndex(index, cb) {
-        const eqs: Record<string, unknown> = {};
-        const builder: StubQueryBuilder = {
-          eq(field, value) {
-            eqs[field] = value;
-            return builder;
-          },
-        };
-        cb?.(builder);
-        return makeChain(table, index, eqs);
-      },
-    };
-    return root;
-  };
-
   const db = {
-    query(table: string) {
-      return makeQuery(table);
+    query(table: string): StubQueryChain {
+      const root = makeChain(table, "", {});
+      return {
+        ...root,
+        withIndex(index, cb) {
+          const eqs: Record<string, unknown> = {};
+          const builder: StubQueryBuilder = {
+            eq: (field, value) => {
+              eqs[field] = value;
+              return builder;
+            },
+          };
+          cb?.(builder);
+          return makeChain(table, index, eqs);
+        },
+      };
     },
-    async get(table: string, id: string) {
-      return options.getRecord?.(table, id) ?? null;
-    },
-    async patch(table: string, id: string, value: unknown) {
+    get: async (table: string, id: string) => getRecord?.(table, id) ?? null,
+    patch: async (table: string, id: string, value: unknown) => {
       state.patches.push({ table, id, value });
     },
-    async delete(table: string, id: string) {
+    delete: async (table: string, id: string) => {
       state.deletes.push({ table, id });
     },
-    async insert(table: string, value: unknown) {
+    insert: async (table: string, value: unknown) => {
       state.inserts.push({ table, value });
       return `${table}-inserted-${state.inserts.length}`;
     },
   };
-
   const storage = {
-    async delete(storageId: string) {
-      state.storageDeletes.push(storageId);
+    delete: async (id: string) => {
+      state.storageDeletes.push(id);
     },
-    async getUrl(storageId: string) {
-      state.storageUrls.push(storageId);
+    getUrl: async (id: string) => {
+      state.storageUrls.push(id);
       return "https://example.test/blob";
     },
   };
-
-  return {
-    ctx: { db, storage } as unknown as T,
-    state,
-  };
+  return { ctx: { db, storage } as unknown as T, state };
 }
 
-function makeClaimRow(
-  index: number,
-  overrides: Record<string, unknown> = {},
-): Record<string, unknown> {
-  return {
-    _id: `claim-${String(index).padStart(4, "0")}`,
-    _creationTime: index + 1,
-    fileId: `file-${String(index).padStart(4, "0")}`,
-    claimedByType: "booking",
-    claimedById: "entity-1",
-    createdAt: index + 1,
-    ...overrides,
-  };
-}
-
-function makeFileRecordRow(
-  index: number,
-  overrides: Record<string, unknown> = {},
-): Record<string, unknown> {
-  return {
-    _id: `file-${String(index).padStart(4, "0")}`,
-    _creationTime: index + 1,
-    storageId: "storage-1",
-    originalName: `file-${String(index).padStart(4, "0")}.png`,
-    mimeType: "image/png",
-    status: "pending",
-    moderationStatus: "clean",
-    uploadedBy: "user-1",
-    ...overrides,
-  };
-}
+const pad = (index: number) => String(index).padStart(4, "0");
+const makeClaim = (i: number, overrides: Row = {}): Row => ({
+  _id: `claim-${pad(i)}`,
+  _creationTime: i + 1,
+  fileId: `file-${pad(i)}`,
+  claimedByType: "booking",
+  claimedById: "entity-1",
+  createdAt: i + 1,
+  ...overrides,
+});
+const makeFile = (i: number, overrides: Row = {}): Row => ({
+  _id: `file-${pad(i)}`,
+  _creationTime: i + 1,
+  storageId: "storage-1",
+  originalName: `file-${pad(i)}.png`,
+  mimeType: "image/png",
+  status: "pending",
+  moderationStatus: "clean",
+  uploadedBy: "user-1",
+  ...overrides,
+});
+const claimRows = (count: number, fn?: (i: number) => Row) =>
+  Array.from({ length: count }, (_, i) => makeClaim(i, fn?.(i)));
+const fileRows = (count: number, fn?: (i: number) => Row) =>
+  Array.from({ length: count }, (_, i) => makeFile(i, fn?.(i)));
 
 describe("assertBoundedRows shared helper", () => {
   test("returns rows at or below the limit and throws on a lookahead row", () => {
@@ -220,15 +161,14 @@ describe("assertBoundedRows shared helper", () => {
   });
 
   test("rejects non-positive, fractional, non-finite, and unsafe limits", () => {
-    const invalidLimits = [
+    for (const limit of [
       0,
       -1,
       1.5,
       Number.NaN,
       Number.POSITIVE_INFINITY,
       Number.MAX_SAFE_INTEGER + 1,
-    ];
-    for (const limit of invalidLimits) {
+    ]) {
       expect(() => assertBoundedRows([], limit, "Test rows")).toThrow(
         "Bounded row limit must be a positive safe integer",
       );
@@ -238,36 +178,33 @@ describe("assertBoundedRows shared helper", () => {
 
 describe("filesGateway bounded query static guardrails", () => {
   test("claims.ts and files.ts contain no unbounded .collect() call sites", () => {
-    const claimsSource = readSource("convex/filesGateway/service/claims.ts");
-    const filesSource = readSource("convex/filesGateway/service/files.ts");
-    expect(claimsSource).not.toContain(".collect(");
-    expect(filesSource).not.toContain(".collect(");
+    for (const rel of [
+      "convex/filesGateway/service/claims.ts",
+      "convex/filesGateway/service/files.ts",
+    ]) {
+      expect(
+        readFileSync(path.resolve(process.cwd(), rel), "utf8"),
+      ).not.toContain(".collect(");
+    }
   });
 });
 
 describe("filesGateway representative row bounds", () => {
   test("listFileRecordsByStorageId caps blobs at 200 records and sorts oldest first", async () => {
-    const records = Array.from({ length: 200 }, (_, index) =>
-      makeFileRecordRow(index),
-    );
+    const storageId = "storage-1" as Id<"_storage">;
     const ok = createStubCtx<Parameters<typeof listFileRecordsByStorageId>[0]>(
-      () => [...records].reverse(),
+      () => [...fileRows(200)].reverse(),
     );
-    const result = await listFileRecordsByStorageId(
-      ok.ctx,
-      "storage-1" as Id<"_storage">,
-    );
+    const result = await listFileRecordsByStorageId(ok.ctx, storageId);
     expect(result).toHaveLength(200);
     expect(result[0]?._id).toBe("file-0000");
     expect(ok.state.queries[0]?.take).toBe(201);
 
     const over = createStubCtx<
       Parameters<typeof listFileRecordsByStorageId>[0]
-    >(() =>
-      Array.from({ length: 201 }, (_, index) => makeFileRecordRow(index)),
-    );
+    >(() => fileRows(201));
     await expect(
-      listFileRecordsByStorageId(over.ctx, "storage-1" as Id<"_storage">),
+      listFileRecordsByStorageId(over.ctx, storageId),
     ).rejects.toThrow(
       /File records for storage blob exceeds the maximum of 200 rows/,
     );
@@ -275,25 +212,17 @@ describe("filesGateway representative row bounds", () => {
   });
 
   test("listFileClaimsForEntity caps entity claims at 1000 rows", async () => {
-    const atLimit = createStubCtx<
-      Parameters<typeof listFileClaimsForEntity>[0]
-    >(() => Array.from({ length: 1000 }, (_, index) => makeClaimRow(index)));
-    const rows = await listFileClaimsForEntity(atLimit.ctx, {
-      claimedByType: "booking",
-      claimedById: "entity-1",
-    });
-    expect(rows).toHaveLength(1000);
-    expect(atLimit.state.queries[0]?.take).toBe(1001);
+    const entity = { claimedByType: "booking", claimedById: "entity-1" };
+    const ok = createStubCtx<Parameters<typeof listFileClaimsForEntity>[0]>(
+      () => claimRows(1000),
+    );
+    expect(await listFileClaimsForEntity(ok.ctx, entity)).toHaveLength(1000);
+    expect(ok.state.queries[0]?.take).toBe(1001);
 
     const over = createStubCtx<Parameters<typeof listFileClaimsForEntity>[0]>(
-      () => Array.from({ length: 1001 }, (_, index) => makeClaimRow(index)),
+      () => claimRows(1001),
     );
-    await expect(
-      listFileClaimsForEntity(over.ctx, {
-        claimedByType: "booking",
-        claimedById: "entity-1",
-      }),
-    ).rejects.toThrow(
+    await expect(listFileClaimsForEntity(over.ctx, entity)).rejects.toThrow(
       /File claims for entity exceeds the maximum of 1000 rows/,
     );
     expect(over.state.queries[0]?.take).toBe(1001);
@@ -301,22 +230,16 @@ describe("filesGateway representative row bounds", () => {
 
   test("listFileClaimsForFile caps per-file claims at 500 rows", async () => {
     const fileId = "file-0000" as Id<"fileRecords">;
-    const atLimit = createStubCtx<Parameters<typeof listFileClaimsForFile>[0]>(
-      () =>
-        Array.from({ length: 500 }, (_, index) =>
-          makeClaimRow(index, { fileId, createdAt: 500 - index }),
-        ),
+    const ok = createStubCtx<Parameters<typeof listFileClaimsForFile>[0]>(() =>
+      claimRows(500, (i) => ({ fileId, createdAt: 500 - i })),
     );
-    const rows = await listFileClaimsForFile(atLimit.ctx, fileId);
+    const rows = await listFileClaimsForFile(ok.ctx, fileId);
     expect(rows).toHaveLength(500);
     expect(rows[0]?._creationTime).toBe(500);
-    expect(atLimit.state.queries[0]?.take).toBe(501);
+    expect(ok.state.queries[0]?.take).toBe(501);
 
     const over = createStubCtx<Parameters<typeof listFileClaimsForFile>[0]>(
-      () =>
-        Array.from({ length: 501 }, (_, index) =>
-          makeClaimRow(index, { fileId }),
-        ),
+      () => claimRows(501, () => ({ fileId })),
     );
     await expect(listFileClaimsForFile(over.ctx, fileId)).rejects.toThrow(
       /File claims for file exceeds the maximum of 500 rows/,
@@ -326,7 +249,7 @@ describe("filesGateway representative row bounds", () => {
   test("listFileClaimsForOrganization caps organization claims at 5000 rows", async () => {
     const over = createStubCtx<
       Parameters<typeof listFileClaimsForOrganization>[0]
-    >(() => Array.from({ length: 5001 }, (_, index) => makeClaimRow(index)));
+    >(() => claimRows(5001));
     await expect(
       listFileClaimsForOrganization(over.ctx, {
         organizationId: "org-1" as Id<"organizations">,
@@ -339,25 +262,18 @@ describe("filesGateway representative row bounds", () => {
 
   test("resolveFileRefForStorageId caps storage records at 200 rows", async () => {
     const storageId = "storage-1" as Id<"_storage">;
-    const atLimit = createStubCtx<
-      Parameters<typeof resolveFileRefForStorageId>[0]
-    >(() =>
-      Array.from({ length: 200 }, (_, index) =>
-        makeFileRecordRow(index, { storageId }),
-      ),
+    const ok = createStubCtx<Parameters<typeof resolveFileRefForStorageId>[0]>(
+      () => fileRows(200, () => ({ storageId })),
     );
-    const resolved = await resolveFileRefForStorageId(atLimit.ctx, storageId);
-    expect(resolved?.fileId).toBe("file-0000");
-    expect(atLimit.state.storageUrls).toEqual([storageId]);
-    expect(atLimit.state.queries[0]?.take).toBe(201);
+    expect((await resolveFileRefForStorageId(ok.ctx, storageId))?.fileId).toBe(
+      "file-0000",
+    );
+    expect(ok.state.storageUrls).toEqual([storageId]);
+    expect(ok.state.queries[0]?.take).toBe(201);
 
     const over = createStubCtx<
       Parameters<typeof resolveFileRefForStorageId>[0]
-    >(() =>
-      Array.from({ length: 201 }, (_, index) =>
-        makeFileRecordRow(index, { storageId }),
-      ),
-    );
+    >(() => fileRows(201, () => ({ storageId })));
     expect(await resolveFileRefForStorageId(over.ctx, storageId)).toBeNull();
     expect(over.state.storageUrls).toEqual([]);
   });
@@ -365,7 +281,7 @@ describe("filesGateway representative row bounds", () => {
   test("releaseFileClaimsForEntity fails closed before mutation when entity claims exceed 1000", async () => {
     const over = createStubCtx<
       Parameters<typeof releaseFileClaimsForEntity>[0]
-    >(() => Array.from({ length: 1001 }, (_, index) => makeClaimRow(index)));
+    >(() => claimRows(1001));
     await expect(
       releaseFileClaimsForEntity(over.ctx, {
         claimedByType: "booking",
@@ -382,15 +298,13 @@ describe("filesGateway representative row bounds", () => {
   test("releaseGatewayFileClaimsByStorageIds preflights all blobs before deleting claims", async () => {
     const storageOne = "storage-1" as Id<"_storage">;
     const storageTwo = "storage-2" as Id<"_storage">;
-    const firstRecord = makeFileRecordRow(0, {
+    const firstRecord = makeFile(0, {
       storageId: storageOne,
       status: "claimed",
       claimedByType: "booking",
       claimedById: "entity-1",
     });
-    const secondRecords = Array.from({ length: 201 }, (_, index) =>
-      makeFileRecordRow(index, { storageId: storageTwo }),
-    );
+    const secondRecords = fileRows(201, () => ({ storageId: storageTwo }));
     const stub = createStubCtx<
       Parameters<typeof releaseGatewayFileClaimsByStorageIds>[0]
     >((table, index, eqs) => {
@@ -398,7 +312,7 @@ describe("filesGateway representative row bounds", () => {
         return eqs.storageId === storageTwo ? secondRecords : [firstRecord];
       }
       if (table === "fileClaims" && index === "by_file_entity") {
-        return [makeClaimRow(0, { fileId: firstRecord._id })];
+        return [makeClaim(0, { fileId: firstRecord._id })];
       }
       return [];
     });
@@ -414,13 +328,12 @@ describe("filesGateway representative row bounds", () => {
     );
     expect(stub.state.deletes).toEqual([]);
     expect(stub.state.patches).toEqual([]);
-    expect(stub.state.queries).toHaveLength(2);
-    expect(stub.state.queries.map((query) => query.take)).toEqual([201, 201]);
+    expect(stub.state.queries.map((q) => q.take)).toEqual([201, 201]);
   });
 
   test("trackUpload fails closed before validation or insert when blob has >200 records", async () => {
     const over = createStubCtx<Parameters<typeof trackUpload>[0]>(() =>
-      Array.from({ length: 201 }, (_, index) => makeFileRecordRow(index)),
+      fileRows(201),
     );
     await expect(
       trackUpload(over.ctx, {
@@ -438,22 +351,14 @@ describe("filesGateway representative row bounds", () => {
   test("applyFileModeration fails closed before patch or storage delete when blob has >200 records", async () => {
     const fileId = "file-0000" as Id<"fileRecords">;
     const over = createStubCtx<Parameters<typeof applyFileModeration>[0]>(
-      () => Array.from({ length: 201 }, (_, index) => makeFileRecordRow(index)),
-      {
-        getRecord: (table, id) =>
-          table === "fileRecords" && id === fileId
-            ? makeFileRecordRow(0, {
-                status: "claimed",
-                moderationStatus: "clean",
-              })
-            : null,
-      },
+      () => fileRows(201),
+      (table, id) =>
+        table === "fileRecords" && id === fileId
+          ? makeFile(0, { status: "claimed", moderationStatus: "clean" })
+          : null,
     );
     await expect(
-      applyFileModeration(over.ctx, {
-        fileId,
-        status: "flagged",
-      }),
+      applyFileModeration(over.ctx, { fileId, status: "flagged" }),
     ).rejects.toThrow(
       /File records for storage blob exceeds the maximum of 200 rows/,
     );

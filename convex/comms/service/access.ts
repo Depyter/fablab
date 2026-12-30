@@ -1,12 +1,5 @@
-// Comms chat access domain service: owns shared conversation/thread access
-// gates, active organization-member checks, member trace cleanup, and title
-// validation used by the chat endpoints and cross-domain consumers. The
-// compatible convex/comms/chat.ts module re-exports the cross-domain helpers
-// (`requireConversationForActor`, `isActiveOrgMemberProfile`) for
-// presence/outbox callers.
-//
-// Cross-domain booking and identity reads route through the bookings and
-// identity service APIs; only comms table access lives in this module.
+// Comms chat access service: shared conversation/thread/member access gates,
+// org-member checks, member trace cleanup, and title validation.
 import { ConvexError } from "convex/values";
 import type { Relationship } from "../../../shared/policy";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -17,37 +10,36 @@ import {
   isActiveProfileAndMember,
 } from "../../identity/service";
 import { type Actor, actorIsStaffTier, requirePolicy } from "../../lib/authz";
+import { assertBoundedRows } from "../../lib/boundedRows";
 
 const CLOSED_BOOKING_STATUSES = new Set(["cancelled", "rejected", "claimed"]);
 
-/** Maximum conversation members read/scanned by chat listings and syncs. */
 export const MAX_MEMBERS = 500;
 
-/** Minimal db context for chat read helpers and access gates. */
 export type ReadCtx = { db: QueryCtx["db"] };
-
-/** Minimal db context for chat write helpers and access gates. */
 export type WriteCtx = { db: MutationCtx["db"] };
-
-/** Read context carrying the authz-resolved actor. */
 export type ActorReadCtx = ReadCtx & { actor: Actor };
-
-/** Write context carrying the authz-resolved actor. */
 export type ActorWriteCtx = WriteCtx & { actor: Actor };
-
-/** Query context with storage access for DTO profile-picture resolution. */
 export type ActorReadStorageCtx = Pick<QueryCtx, "db" | "storage"> & {
   actor: Actor;
 };
 
-/**
- * Remove every direct comms membership row for an organization member during
- * identity offboarding. Queries `by_org_user` in bounded batches (100 rows per
- * query, draining until no rows remain) and deletes only `commsMembers` rows;
- * presence/read-cursor traces are intentionally left untouched to match the
- * existing offboarding behavior (they grant no conversation access once the
- * membership rows are gone). Returns the number of member rows removed.
- */
+export async function mapSequential<T, R>(
+  items: ReadonlyArray<T>,
+  project: (item: T) => Promise<R | null>,
+): Promise<R[]> {
+  const out: R[] = [];
+  for (const item of items) {
+    const value = await project(item);
+    if (value !== null) out.push(value);
+  }
+  return out;
+}
+
+export function isClosedBookingStatus(status: string): boolean {
+  return CLOSED_BOOKING_STATUSES.has(status);
+}
+
 export async function removeOrgMemberCommsAccess(
   ctx: WriteCtx,
   args: {
@@ -74,12 +66,6 @@ export async function removeOrgMemberCommsAccess(
   return { removedMemberRows };
 }
 
-/**
- * Load a conversation by id scoped to an organization. Throws
- * `Conversation not found in this organization` when missing or owned by
- * another organization. Cross-domain callers should use this source helper
- * instead of reading `commsConversations` directly.
- */
 export async function loadConversation(
   ctx: ReadCtx,
   conversationId: Id<"commsConversations">,
@@ -92,12 +78,6 @@ export async function loadConversation(
   return conversation;
 }
 
-/**
- * Load a thread by id scoped to an organization. Throws
- * `Thread not found in this organization` when missing or owned by another
- * organization. Cross-domain callers should use this source helper instead of
- * reading `commsThreads` directly.
- */
 export async function loadThread(
   ctx: ReadCtx,
   threadId: Id<"commsThreads">,
@@ -110,46 +90,89 @@ export async function loadThread(
   return thread;
 }
 
-async function isConversationMember(
+export async function findConversationMember(
   ctx: ReadCtx,
   conversationId: Id<"commsConversations">,
   userProfileId: Id<"userProfile">,
-): Promise<boolean> {
-  const row = await ctx.db
+): Promise<Doc<"commsMembers"> | null> {
+  return await ctx.db
     .query("commsMembers")
     .withIndex("by_conversation_user", (q) =>
       q.eq("conversationId", conversationId).eq("userProfileId", userProfileId),
     )
     .first();
-  return row !== null;
 }
 
-/**
- * Require `chat.participate` for the actor on an already-loaded conversation:
- * explicit conversation membership or org-visible conversations give policy
- * relationship `member`; staff tier / platform admins are allowed by the
- * shared policy engine. Private non-member callers fail with
- * `Forbidden: not-a-room-member`.
- */
+export async function loadConversationMemberRows(
+  ctx: ReadCtx,
+  conversationId: Id<"commsConversations">,
+) {
+  return assertBoundedRows(
+    await ctx.db
+      .query("commsMembers")
+      .withIndex("by_conversation_user", (q) =>
+        q.eq("conversationId", conversationId),
+      )
+      .take(MAX_MEMBERS + 1),
+    MAX_MEMBERS,
+    "Conversation member rows",
+  );
+}
+
+export async function writeReadCursor(
+  ctx: WriteCtx,
+  existing: Doc<"commsReads"> | null,
+  args: {
+    organizationId: Id<"organizations">;
+    threadId: Id<"commsThreads">;
+    userProfileId: Id<"userProfile">;
+    count: number;
+    now: number;
+  },
+): Promise<void> {
+  if (existing) {
+    await ctx.db.patch("commsReads", existing._id, {
+      lastReadMessageCount: args.count,
+      lastReadAt: args.now,
+    });
+    return;
+  }
+  await ctx.db.insert("commsReads", {
+    organizationId: args.organizationId,
+    threadId: args.threadId,
+    userProfileId: args.userProfileId,
+    lastReadMessageCount: args.count,
+    lastReadAt: args.now,
+  });
+}
+
+export async function findReadRow(
+  ctx: ReadCtx,
+  threadId: Id<"commsThreads">,
+  userProfileId: Id<"userProfile">,
+): Promise<Doc<"commsReads"> | null> {
+  return await ctx.db
+    .query("commsReads")
+    .withIndex("by_thread_user", (q) =>
+      q.eq("threadId", threadId).eq("userProfileId", userProfileId),
+    )
+    .first();
+}
+
 export async function requireConversationAccess(
   ctx: { db: QueryCtx["db"]; actor: Actor },
   conversation: Doc<"commsConversations">,
 ): Promise<void> {
-  const member = await isConversationMember(
+  const member = await findConversationMember(
     ctx,
     conversation._id,
     ctx.actor.profile._id,
   );
   const relationship: Relationship =
-    member || conversation.visibility === "org" ? "member" : "none";
+    member !== null || conversation.visibility === "org" ? "member" : "none";
   requirePolicy(ctx.actor, "chat.participate", relationship);
 }
 
-/**
- * Throw when a conversation is archived, or when it is linked to a booking in
- * a closed (`cancelled`/`rejected`/`claimed`) status inside the same
- * organization. Booking reads route through the bookings service API.
- */
 export async function assertConversationWritable(
   ctx: Pick<ReadCtx, "db">,
   conversation: Doc<"commsConversations">,
@@ -164,22 +187,13 @@ export async function assertConversationWritable(
         bookingId,
         organizationId: conversation.organizationId,
       });
-      if (booking && CLOSED_BOOKING_STATUSES.has(booking.status)) {
+      if (booking && isClosedBookingStatus(booking.status)) {
         throw new ConvexError("Conversation is closed for this booking");
       }
     }
   }
 }
 
-/**
- * Load a conversation scoped to the organization and enforce awaited
- * `chat.participate` access for the actor (explicit member or org-visible via
- * relationship `member`; staff-tier/platform-admin policy allowed). Throws
- * `Conversation not found in this organization` for missing or cross-org ids
- * and `Forbidden: not-a-room-member` when denied. Exported as the cross-domain
- * conversation access API and re-exported from `convex/comms/chat.ts` for
- * presence/outbox callers.
- */
 export async function requireConversationForActor(
   ctx: { db: QueryCtx["db"]; actor: Actor },
   conversationId: Id<"commsConversations">,
@@ -194,29 +208,6 @@ export async function requireConversationForActor(
   return conversation;
 }
 
-/**
- * Load the unsuspended profile and active membership for a profile id inside
- * an organization; returns `null` when the profile is missing or suspended, or
- * when the membership is absent/non-active. Identity reads route through the
- * identity service API.
- */
-export async function loadActiveOrgMember(
-  ctx: ReadCtx,
-  organizationId: Id<"organizations">,
-  profileId: Id<"userProfile">,
-): Promise<{
-  profile: Doc<"userProfile">;
-  membership: Doc<"memberships">;
-} | null> {
-  return await getActiveOrgMember(ctx, organizationId, profileId);
-}
-
-/**
- * Return the profile when the organization is active and the profile is an
- * active, non-suspended member, otherwise `null`. Cross-domain API
- * re-exported from `convex/comms/chat.ts` (presence uses it to filter listings
- * to active org members).
- */
 export async function isActiveOrgMemberProfile(
   ctx: ReadCtx,
   organizationId: Id<"organizations">,
@@ -232,18 +223,11 @@ export async function isActiveOrgMemberProfile(
   return eligible ? active.profile : null;
 }
 
-/**
- * Require an active, unsuspended organization member for a target profile;
- * throws a single non-distinguishing error for missing/suspended profiles,
- * non-members, and suspended memberships.
- */
 export async function requireActiveOrgMember(
   ctx: ReadCtx,
   organizationId: Id<"organizations">,
   profileId: Id<"userProfile">,
 ): Promise<Doc<"userProfile">> {
-  // Non-distinguishing error oracle: missing profile, suspended profile,
-  // non-member and suspended membership all return the same message.
   const profile = await isActiveOrgMemberProfile(
     ctx,
     organizationId,
@@ -255,11 +239,6 @@ export async function requireActiveOrgMember(
   return profile;
 }
 
-/**
- * Require conversation management rights: staff tier (owner/admin/staff or
- * platform.admin via `actorIsStaffTier`) or the conversation creator. Throws
- * `Forbidden: insufficient-role` otherwise.
- */
 export function requireConversationManagement(
   actor: Actor,
   conversation: Doc<"commsConversations">,
@@ -274,10 +253,6 @@ export function requireConversationManagement(
   throw new ConvexError("Forbidden: insufficient-role");
 }
 
-/**
- * Trim and validate a conversation/thread title: must be non-empty and at
- * most 200 characters; throws `ConvexError` naming the supplied field.
- */
 export function assertTitle(title: string, field: string): string {
   const trimmed = title.trim();
   if (!trimmed) throw new ConvexError(`${field} must not be empty`);
@@ -287,21 +262,13 @@ export function assertTitle(title: string, field: string): string {
   return trimmed;
 }
 
-/**
- * Delete all presence rows for the member/conversation and every read cursor
- * across every thread in the conversation (bounded 100-row loops draining
- * until no matching rows remain; the thread scan paginates past old caps).
- * Used on member removal and entity conversation member synchronization.
- */
+/** Delete all presence rows and read cursors for a member in a conversation. */
 export async function deleteMemberTraces(
   ctx: WriteCtx,
   conversationId: Id<"commsConversations">,
   userProfileId: Id<"userProfile">,
   knownThreadIds?: Array<Id<"commsThreads">>,
 ): Promise<void> {
-  // Drain every presence row for this member/conversation and every read
-  // cursor across every thread (not a capped sample). Loops are bounded per
-  // query (100 rows) but continue until no matching rows remain.
   for (;;) {
     const presenceRows = await ctx.db
       .query("commsPresence")

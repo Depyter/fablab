@@ -1,14 +1,8 @@
 // Pure ledger primitives: stock movements over integer milli-units and
 // derived stock status.
-
 import { assertNonNegativeSafeInt } from "./primitives";
-
 export type StockStatus = "IN_STOCK" | "LOW_STOCK" | "OUT_OF_STOCK";
-
-/**
- * Apply a stock movement. Quantities are integer milli-units.
- * Throws if the result would go below `minimum` unless allowNegative.
- */
+/** Apply a stock movement; throws if below `minimum` unless allowNegative. */
 export function applyStockMovement(args: {
   currentMilli: number;
   deltaMilli: number;
@@ -33,8 +27,7 @@ export function applyStockMovement(args: {
   }
   return next;
 }
-
-/** Derived status (never stored from client input): 0=OUT, <=threshold=LOW, else IN. */
+/** 0=OUT, <=threshold=LOW, else IN. */
 export function deriveStockStatus(
   stockMilli: number,
   reorderThresholdMilli?: number,
@@ -49,7 +42,8 @@ export function deriveStockStatus(
   if (
     reorderThresholdMilli !== undefined &&
     stockMilli <= reorderThresholdMilli
-  )
+  ) {
     return "LOW_STOCK";
+  }
   return "IN_STOCK";
 }

@@ -1,6 +1,5 @@
-// Pure moderation gate, state machine, and retry/lease helpers.
-// No ctx/db/env/clock reads: callers pass `now` explicitly. Domain handlers
-// keep ownership of persistence/audit; this module is the shared policy kernel.
+// Pure moderation state machine, visibility gate, and retry/lease helpers.
+// No ctx/db/env/clock reads: callers pass `now` explicitly.
 import { ConvexError } from "convex/values";
 
 export const MODERATION_STATUSES = [
@@ -43,7 +42,7 @@ export function assertModerationStatus(
   }
 }
 
-export function assertFileModerationStatus(
+function assertFileModerationStatus(
   value: unknown,
 ): asserts value is FileModerationStatus {
   if (!isFileModerationStatus(value)) {
@@ -52,22 +51,10 @@ export function assertFileModerationStatus(
 }
 
 /**
- * Direct-helper transition matrices. `undefined` represents initial/legacy
- * rows without a stored status and may enter any status on first write.
- * These permissive matrices cover the dedicated domain apply helpers and
- * explicit manual override/test correction paths (e.g. staff flagging a clean
- * message, file corrections, direct event/catalog state helper tests), so they
- * accept every non-self transition. Self-transitions are rejected (callers
- * should no-op instead of re-patching).
- *
- * Queue/worker target adapters do NOT use these permissive matrices: they call
- * the stricter `MODERATION_ADAPTER_TRANSITIONS` /
- * `FILE_MODERATION_ADAPTER_TRANSITIONS` helpers below (or through
- * `content/service/moderationTargets`) so terminal outcomes can only reopen
- * through `pending`.
- *
- * Generic content statuses exclude `skipped`; only the `*File*` helpers accept
- * `skipped` (the unmoderated file marker) and use FILE_MODERATION_TRANSITIONS.
+ * Permissive direct-helper matrices (`undefined` legacy rows enter any status;
+ * every non-self transition allowed). Queue/worker adapters use the strict
+ * `MODERATION_ADAPTER_TRANSITIONS` / `FILE_MODERATION_ADAPTER_TRANSITIONS`
+ * matrices below so terminal outcomes only reopen through `pending`.
  */
 export const MODERATION_TRANSITIONS: Readonly<
   Record<ModerationStatus, readonly ModerationStatus[]>
@@ -88,15 +75,7 @@ export const FILE_MODERATION_TRANSITIONS: Readonly<
   skipped: ["pending", "clean", "flagged", "failed"],
 };
 
-/**
- * Strict queue/worker target adapter transition matrices:
- * - pending -> any outcome status (worker verdict/dead-letter/skip)
- * - any terminal status -> pending only (explicit re-moderation on content
- *   edit/enqueue, staff retry, or bypass via pending then clean)
- * - outcome -> outcome transitions are illegal (e.g. clean -> flagged);
- *   same-status metadata/pointer patches are idempotent and handled by the
- *   adapter before consulting the matrix.
- */
+/** Strict adapter matrices: pending -> outcome; outcome -> pending only. */
 export const MODERATION_ADAPTER_TRANSITIONS: Readonly<
   Record<ModerationStatus, readonly ModerationStatus[]>
 > = {
@@ -137,15 +116,16 @@ function assertTransitionWithMatrix<T extends string>(
 ): void {
   if (from !== undefined) assertValid(from);
   assertValid(to);
-  if (from === undefined) return;
-  if (!canTransitionWithMatrix(isValid, matrix, from, to)) {
+  if (
+    from !== undefined &&
+    !canTransitionWithMatrix(isValid, matrix, from, to)
+  ) {
     throw new ConvexError(
       `Invalid moderation status transition: ${from} -> ${to}`,
     );
   }
 }
 
-/** Generic content moderation transition check (`skipped` is invalid). */
 export function canModerationTransition(
   from: ModerationStatus | undefined,
   to: ModerationStatus,
@@ -171,7 +151,6 @@ export function assertModerationTransition(
   );
 }
 
-/** File moderation transition check (`skipped` allowed for fileRecords). */
 export function canFileModerationTransition(
   from: FileModerationStatus | undefined,
   to: FileModerationStatus,
@@ -197,7 +176,6 @@ export function assertFileModerationTransition(
   );
 }
 
-/** Strict generic adapter transition check (terminal outcomes reopen via pending only). */
 export function assertModerationAdapterTransition(
   from: ModerationStatus | undefined,
   to: ModerationStatus,
@@ -211,7 +189,6 @@ export function assertModerationAdapterTransition(
   );
 }
 
-/** Strict file adapter transition check including `skipped`. */
 export function assertFileModerationAdapterTransition(
   from: FileModerationStatus | undefined,
   to: FileModerationStatus,
@@ -226,12 +203,8 @@ export function assertFileModerationAdapterTransition(
 }
 
 /**
- * Shared visibility gate core (fail-closed): content is visible ONLY when
- * moderation completed `clean`. Pending, flagged, failed, skipped, unknown,
- * and legacy undefined all stay hidden. File eligibility may additionally
- * allow the explicit `skipped` bypass when the deployment opted into
- * `ALLOW_UNMODERATED_FILES=true`; that opt-in is passed by the file policy,
- * never inferred from the status alone.
+ * Fail-closed visibility gate: only `clean` is visible. `skipped` is visible
+ * only through the explicit `allowSkipped` file bypass (opt-in, never inferred).
  */
 export function isFileModerationVisible(
   status: unknown,
@@ -243,11 +216,6 @@ export function isFileModerationVisible(
   );
 }
 
-/**
- * Public visibility gate (fail-closed): content/files are visible ONLY when
- * moderation completed `clean`. Pending, flagged, failed, skipped, unknown,
- * and legacy undefined all stay hidden.
- */
 export function isModerationVisible(status: unknown): boolean {
   return isFileModerationVisible(status);
 }
@@ -259,10 +227,6 @@ const TERMINAL_MODERATION_STATUSES: ReadonlySet<string> = new Set([
   "skipped",
 ]);
 
-/**
- * True when moderation work is finished (success, terminal failure, or file
- * skip). Explicit re-moderation/retry transitions may still reopen `pending`.
- */
 export function isTerminalModerationStatus(status: unknown): boolean {
   return typeof status === "string" && TERMINAL_MODERATION_STATUSES.has(status);
 }
@@ -282,7 +246,6 @@ function assertSafeInteger(value: number, name: string, min: number): void {
   }
 }
 
-/** Compute a bounded lease deadline, validating both inputs. */
 export function moderationLeaseUntil(
   now: number,
   leaseMs: number = MODERATION_LEASE_MS,
@@ -300,28 +263,16 @@ export function isModerationLeaseActive(
   leaseUntil: number | undefined,
   now: number,
 ): boolean {
-  if (leaseUntil === undefined) return false;
-  return leaseUntil > now;
+  return leaseUntil !== undefined && leaseUntil > now;
 }
 
 export function isModerationAttemptExhausted(attempts: number): boolean {
   return attempts >= MODERATION_MAX_ATTEMPTS;
 }
 
-/**
- * Moderation failure backoff schedule in milliseconds, matching
- * moderationQueue's existing FAILURE_BACKOFF_MS semantics: first failure
- * (attempts=1) retries after 30s; second failure (attempts=2, the final
- * retryable one with MODERATION_MAX_ATTEMPTS=3) retries after 120s.
- */
+/** Failure backoff delays: first failure +30s, later failures +120s. */
 export const MODERATION_RETRY_DELAYS_MS = [30_000, 120_000] as const;
 
-/**
- * Earliest retry timestamp after a moderation failure. `attempts` is the
- * 1-based count of failures already recorded (matching moderationQueue, which
- * increments task.attempts before scheduling): attempts=1 => +30s, attempts>=2
- * => +120s. Attempts must be a positive safe integer.
- */
 export function moderationRetryAt(now: number, attempts: number): number {
   assertSafeInteger(now, "now", 0);
   assertSafeInteger(attempts, "attempts", 1);
@@ -339,12 +290,7 @@ export function moderationRetryAt(now: number, attempts: number): number {
 export const FILE_MODERATION_RETRY_BASE_MS = 30_000;
 export const FILE_MODERATION_RETRY_MAX_MS = 3_600_000;
 
-/**
- * File-gateway retry schedule in milliseconds (30s, 60s, ... capped at 1h),
- * preserving the existing gateway worker backoff while centralizing the
- * timing policy alongside the rest of the moderation state helpers.
- * `attempt` is the zero-based retry attempt index passed to `moderateFileRecord`.
- */
+/** File-gateway retry schedule: 30s * 2^attempt, capped at 1h. */
 export function fileModerationRetryAt(now: number, attempt: number): number {
   assertSafeInteger(now, "now", 0);
   assertSafeInteger(attempt, "attempt", 0);

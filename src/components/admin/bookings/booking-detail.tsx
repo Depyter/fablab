@@ -1,13 +1,11 @@
-// Booking detail ("Booking 360"): header, money equation, meta grid,
-// legal actions, frozen lines, payments, attachments, and the outbox
-// timeline for this booking.
-
+// Booking detail ("Booking 360"): header, money, actions, lines, and timeline.
 import { api } from "@convex/_generated/api";
 import type { Id } from "@convex/_generated/dataModel";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ArrowLeft } from "lucide-react";
+import type { ReactNode } from "react";
 import { BookingActions } from "@/components/admin/bookings/booking-actions";
 import { BookingLinesTable } from "@/components/admin/bookings/booking-lines-table";
 import { BookingMoneyCard } from "@/components/admin/bookings/booking-money-card";
@@ -31,6 +29,11 @@ import {
 } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 
+const KIND_LABELS: Record<string, string> = {
+  service_job: "Service job",
+  event: "Event booking",
+  resource_booking: "Resource booking",
+};
 function BackLink() {
   return (
     <Link
@@ -42,7 +45,25 @@ function BackLink() {
     </Link>
   );
 }
-
+function SectionCard({
+  title,
+  description,
+  children,
+}: {
+  title: string;
+  description?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <Card>
+      <CardHeader>
+        <h2 className="text-base font-semibold tracking-tight">{title}</h2>
+        {description ? <CardDescription>{description}</CardDescription> : null}
+      </CardHeader>
+      <CardContent>{children}</CardContent>
+    </Card>
+  );
+}
 export function BookingDetail({
   bookingId,
   inPeek = false,
@@ -58,7 +79,6 @@ export function BookingDetail({
     ...convexQuery(api.bookings.outbox.listDomainEvents, {}),
     retry: false,
   });
-
   if (detailQuery.isPending) {
     return (
       <div className="grid gap-6">
@@ -70,7 +90,6 @@ export function BookingDetail({
       </div>
     );
   }
-
   if (detailQuery.isError) {
     return (
       <div className="grid gap-4">
@@ -83,31 +102,45 @@ export function BookingDetail({
       </div>
     );
   }
-
   const detail = detailQuery.data;
-  const unverifiedCents = detail.payments
-    .filter(
-      (payment) =>
-        payment.kind === "payment" && payment.status === "unverified",
-    )
-    .reduce((sum, payment) => sum + payment.amountCents, 0);
+  const unverifiedCents = detail.payments.reduce(
+    (sum, payment) =>
+      payment.kind === "payment" && payment.status === "unverified"
+        ? sum + payment.amountCents
+        : sum,
+    0,
+  );
   const dueCents = detail.totalCents - detail.totalPaidCents;
-  const canConfirmPayments =
-    detail.status !== "cancelled" &&
-    detail.status !== "rejected" &&
-    detail.status !== "claimed";
-
+  const canConfirmPayments = !["cancelled", "rejected", "claimed"].includes(
+    detail.status,
+  );
   const bookingEvents = (eventsQuery.data ?? []).filter(
     (event) =>
       event.aggregateType === "booking" &&
       event.aggregateId === String(bookingId),
   );
-
   const windowText =
     detail.bookingStartTime !== null && detail.bookingEndTime !== null
       ? `${formatDateTime(detail.bookingStartTime)} – ${formatDateTime(detail.bookingEndTime)}`
       : "—";
-
+  const detailItems: Array<[string, ReactNode, string?]> = [
+    [
+      "Participant",
+      <>
+        {detail.client.name}
+        {detail.client.email ? (
+          <span className="block text-sm font-normal text-muted-foreground break-all">
+            {detail.client.email}
+          </span>
+        ) : null}
+      </>,
+    ],
+    ["Assignee", detail.assignedMaker?.name ?? "Unassigned"],
+    ["Event type", detail.eventType?.name ?? detail.service?.name ?? "—"],
+    ["Kind", KIND_LABELS[detail.kind] ?? "Resource booking"],
+    ["Window", windowText, "sm:col-span-2"],
+    ["Created", formatDateTime(detail.createdAt)],
+  ];
   return (
     <div className="grid gap-6">
       <div className="grid gap-3">
@@ -139,7 +172,6 @@ export function BookingDetail({
           ) : null}
         </header>
       </div>
-
       <BookingMoneyCard
         totalCents={detail.totalCents}
         totalPaidCents={detail.totalPaidCents}
@@ -156,153 +188,96 @@ export function BookingDetail({
           unverifiedCents={unverifiedCents}
         />
       </BookingMoneyCard>
-
-      <Card>
-        <CardHeader>
-          <h2 className="text-base font-semibold tracking-tight">Details</h2>
-        </CardHeader>
-        <CardContent>
-          <dl className="grid gap-x-6 gap-y-4 sm:grid-cols-2 lg:grid-cols-3">
+      <SectionCard title="Details">
+        <dl className="grid gap-x-6 gap-y-4 sm:grid-cols-2 lg:grid-cols-3">
+          {detailItems.map(([label, value, className]) => (
             <DetailItem
-              label="Participant"
-              value={
-                <>
-                  {detail.client.name}
-                  {detail.client.email ? (
-                    <span className="block text-sm font-normal text-muted-foreground break-all">
-                      {detail.client.email}
-                    </span>
-                  ) : null}
-                </>
-              }
+              key={label}
+              label={label}
+              value={value}
+              className={className}
             />
-            <DetailItem
-              label="Assignee"
-              value={detail.assignedMaker?.name ?? "Unassigned"}
-            />
-            <DetailItem
-              label="Event type"
-              value={detail.eventType?.name ?? detail.service?.name ?? "—"}
-            />
-            <DetailItem
-              label="Kind"
-              value={
-                detail.kind === "service_job"
-                  ? "Service job"
-                  : detail.kind === "event"
-                    ? "Event booking"
-                    : "Resource booking"
-              }
-            />
-            <DetailItem
-              label="Window"
-              className="sm:col-span-2"
-              value={windowText}
-            />
-            <DetailItem
-              label="Created"
-              value={formatDateTime(detail.createdAt)}
-            />
-          </dl>
-        </CardContent>
-      </Card>
-
+          ))}
+        </dl>
+      </SectionCard>
       <BookingLinesTable lines={detail.lines} />
-
       <BookingPaymentsList
         payments={detail.payments}
         canConfirm={canConfirmPayments}
         bookingStatus={detail.status}
       />
-
-      <Card>
-        <CardHeader>
-          <h2 className="text-base font-semibold tracking-tight">
-            Files &amp; attachments
-          </h2>
-          <CardDescription>
-            Uploads attached to this booking, resolved through the files
-            gateway.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          {detail.files.length === 0 ? (
-            <p className="text-sm text-muted-foreground">
-              No files attached to this booking.
-            </p>
-          ) : (
-            <FileAttachmentGallery files={detail.files} />
-          )}
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <h2 className="text-base font-semibold tracking-tight">Timeline</h2>
-          <CardDescription>
-            Automated booking and system events for this booking, newest first.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          {eventsQuery.isPending ? (
-            <div className="grid gap-3 px-5 py-4">
-              <Skeleton className="h-4 w-48" />
-              <Skeleton className="h-4 w-64" />
-            </div>
-          ) : eventsQuery.isError ? (
-            <ErrorState
-              title="Couldn’t load timeline events"
-              message={cleanErrorMessage(eventsQuery.error)}
-              onRetry={() => void eventsQuery.refetch()}
-              className="m-4"
-            />
-          ) : bookingEvents.length === 0 ? (
-            <p className="px-5 py-6 text-sm text-muted-foreground">
-              No system events recorded for this booking yet.
-            </p>
-          ) : (
-            <ul className="divide-y divide-border">
-              {bookingEvents.map((event) => {
-                const deliveryState = getOutboxDeliveryState(event);
-                return (
-                  <li
-                    key={event._id}
-                    className="flex flex-wrap items-center gap-x-3 gap-y-1 px-5 py-3"
-                  >
-                    <span className="font-mono text-xs font-medium">
-                      {event.eventType}
+      <SectionCard
+        title="Files & attachments"
+        description="Uploads attached to this booking, resolved through the files gateway."
+      >
+        {detail.files.length === 0 ? (
+          <p className="text-sm text-muted-foreground">
+            No files attached to this booking.
+          </p>
+        ) : (
+          <FileAttachmentGallery files={detail.files} />
+        )}
+      </SectionCard>
+      <SectionCard
+        title="Timeline"
+        description="Automated booking and system events for this booking, newest first."
+      >
+        {eventsQuery.isPending ? (
+          <div className="grid gap-3 px-5 py-4">
+            <Skeleton className="h-4 w-48" />
+            <Skeleton className="h-4 w-64" />
+          </div>
+        ) : eventsQuery.isError ? (
+          <ErrorState
+            title="Couldn’t load timeline events"
+            message={cleanErrorMessage(eventsQuery.error)}
+            onRetry={() => void eventsQuery.refetch()}
+            className="m-4"
+          />
+        ) : bookingEvents.length === 0 ? (
+          <p className="px-5 py-6 text-sm text-muted-foreground">
+            No system events recorded for this booking yet.
+          </p>
+        ) : (
+          <ul className="divide-y divide-border">
+            {bookingEvents.map((event) => {
+              const deliveryState = getOutboxDeliveryState(event);
+              return (
+                <li
+                  key={event._id}
+                  className="flex flex-wrap items-center gap-x-3 gap-y-1 px-5 py-3"
+                >
+                  <span className="font-mono text-xs font-medium">
+                    {event.eventType}
+                  </span>
+                  <span className="text-sm text-muted-foreground tabular-nums">
+                    {formatDateTime(event._creationTime)}
+                  </span>
+                  {event.attempts > 1 ? (
+                    <Badge variant="secondary">{event.attempts} attempts</Badge>
+                  ) : null}
+                  {deliveryState === "dead_letter" ? (
+                    <Badge variant="destructive">Dead-lettered</Badge>
+                  ) : deliveryState === "pending" ? (
+                    <Badge variant="outline">Waiting to run</Badge>
+                  ) : null}
+                  {event.lastError ? (
+                    <span className="w-full text-sm wrap-break-word text-destructive">
+                      {event.lastError}
                     </span>
-                    <span className="text-sm text-muted-foreground tabular-nums">
-                      {formatDateTime(event._creationTime)}
-                    </span>
-                    {event.attempts > 1 ? (
-                      <Badge variant="secondary">
-                        {event.attempts} attempts
-                      </Badge>
-                    ) : null}
-                    {deliveryState === "dead_letter" ? (
-                      <Badge variant="destructive">Dead-lettered</Badge>
-                    ) : deliveryState === "pending" ? (
-                      <Badge variant="outline">Waiting to run</Badge>
-                    ) : null}
-                    {event.lastError ? (
-                      <span className="w-full text-sm wrap-break-word text-destructive">
-                        {event.lastError}
-                      </span>
-                    ) : null}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-          {(eventsQuery.data?.length ?? 0) >= 100 ? (
-            <p className="border-t border-border px-5 py-3 text-sm text-muted-foreground">
-              Showing newest 100 organization events — older entries may not
-              appear.
-            </p>
-          ) : null}
-        </CardContent>
-      </Card>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {(eventsQuery.data?.length ?? 0) >= 100 ? (
+          <p className="border-t border-border px-5 py-3 text-sm text-muted-foreground">
+            Showing newest 100 organization events — older entries may not
+            appear.
+          </p>
+        ) : null}
+      </SectionCard>
     </div>
   );
 }

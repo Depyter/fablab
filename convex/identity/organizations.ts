@@ -1,8 +1,6 @@
-// Organizations endpoints: organization creation (privilege-gated), membership
-// listing, update, and archival. Thin endpoints: authz + args validators;
-// domain logic lives in service/organizations.ts.
 import { ConvexError, v } from "convex/values";
 import {
+  type Actor,
   actorHasPlatformPrivilege,
   authzMutation,
   authzQuery,
@@ -17,6 +15,14 @@ import {
   updateOrganization as updateOrganizationService,
 } from "./service/organizations";
 
+function orgMutationScope(actor: Actor, policy: "org.update" | "org.archive") {
+  const org = requireOrganization(actor);
+  requirePolicy(actor, policy);
+  return {
+    organizationId: org._id,
+    actorProfileId: actor.profile._id,
+  };
+}
 export const createOrganization = authzMutation({
   args: {
     name: v.string(),
@@ -34,24 +40,18 @@ export const createOrganization = authzMutation({
     });
   },
 });
-
 export const listMyOrganizations = authzQuery({
   args: { limit: v.optional(v.number()) },
-  handler: async (ctx, args) => {
-    return await listMyOrganizationsService(ctx, {
+  handler: async (ctx, args) =>
+    await listMyOrganizationsService(ctx, {
       userProfileId: ctx.actor.profile._id,
       limit: args.limit,
-    });
-  },
+    }),
 });
-
 export const getOrganization = authzQuery({
   args: {},
-  handler: (ctx) => {
-    return getOrganizationForActor(ctx.actor);
-  },
+  handler: (ctx) => getOrganizationForActor(ctx.actor),
 });
-
 export const updateOrganization = authzMutation({
   args: {
     name: v.optional(v.string()),
@@ -60,25 +60,16 @@ export const updateOrganization = authzMutation({
     description: v.optional(v.string()),
     websiteUrl: v.optional(v.string()),
   },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "org.update");
+  handler: async (ctx, args) =>
     await updateOrganizationService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
+      ...orgMutationScope(ctx.actor, "org.update"),
       ...args,
-    });
-  },
+    }),
 });
-
 export const archiveOrganization = authzMutation({
   args: {},
-  handler: async (ctx) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "org.archive");
+  handler: async (ctx) =>
     await archiveOrganizationService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
-    });
-  },
+      ...orgMutationScope(ctx.actor, "org.archive"),
+    }),
 });

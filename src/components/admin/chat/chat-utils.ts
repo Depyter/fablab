@@ -3,41 +3,52 @@
 // DTO values.
 import { relativeLabel } from "@/components/admin/shared/format";
 
+const TIME_FMT: Intl.DateTimeFormatOptions = {
+  hour: "numeric",
+  minute: "2-digit",
+};
+const DAY_FMT: Intl.DateTimeFormatOptions = {
+  weekday: "long",
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+};
+
 export function formatMessageTime(ts: number): string {
-  return new Date(ts).toLocaleTimeString([], {
-    hour: "numeric",
-    minute: "2-digit",
-  });
+  return new Date(ts).toLocaleTimeString([], TIME_FMT);
 }
 
 export function formatDayDivider(ts: number): string {
-  return new Date(ts).toLocaleDateString([], {
-    weekday: "long",
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  });
+  return new Date(ts).toLocaleDateString([], DAY_FMT);
 }
 
 export function formatThreadActivity(
   lastMessageAt: number | null,
   now: number,
 ): string {
-  if (lastMessageAt === null) return "No messages";
-  return relativeLabel(lastMessageAt, now);
+  return lastMessageAt === null
+    ? "No messages"
+    : relativeLabel(lastMessageAt, now);
 }
 
+const KIND_LABELS: Record<string, string> = {
+  channel: "Channel",
+  direct: "Direct",
+  linked: "Linked",
+};
+const LEGACY_ROLE_LABELS: Record<string, string> = {
+  admin: "Admin",
+  maker: "Maker",
+  client: "Client",
+};
+const THREAD_STATUS_LABELS: Record<string, string> = {
+  cancelled: "Cancelled",
+  rejected: "Rejected",
+  claimed: "Claimed",
+};
+
 export function kindLabel(kind: string): string {
-  switch (kind) {
-    case "channel":
-      return "Channel";
-    case "direct":
-      return "Direct";
-    case "linked":
-      return "Linked";
-    default:
-      return kind;
-  }
+  return KIND_LABELS[kind] ?? kind;
 }
 
 export function visibilityLabel(visibility: string): string {
@@ -49,59 +60,28 @@ export function formatOrgRole(role: string): string {
 }
 
 export function formatLegacyRole(role: string | null): string {
-  if (role === null) return "Member";
-  switch (role) {
-    case "admin":
-      return "Admin";
-    case "maker":
-      return "Maker";
-    case "client":
-      return "Client";
-    default:
-      return "Member";
-  }
+  return role === null ? "Member" : (LEGACY_ROLE_LABELS[role] ?? "Member");
 }
 
 export function roleBadgeVariant(
   role: string,
 ): "default" | "outline" | "secondary" {
-  switch (role) {
-    case "owner":
-    case "admin":
-      return "default";
-    case "staff":
-    case "maker":
-      return "outline";
-    default:
-      return "secondary";
-  }
+  if (role === "owner" || role === "admin") return "default";
+  return role === "staff" || role === "maker" ? "outline" : "secondary";
 }
 
 export function legacyRoleBadgeVariant(
   role: string | null,
 ): "default" | "outline" | "secondary" {
-  if (role === null) return "secondary";
-  switch (role) {
-    case "admin":
-      return "default";
-    case "maker":
-      return "outline";
-    default:
-      return "secondary";
-  }
+  if (role === "admin") return "default";
+  return role === "maker" ? "outline" : "secondary";
 }
 
 export function threadStatusLabel(status: string): string {
-  switch (status) {
-    case "cancelled":
-      return "Cancelled";
-    case "rejected":
-      return "Rejected";
-    case "claimed":
-      return "Claimed";
-    default:
-      return status.charAt(0).toUpperCase() + status.slice(1);
-  }
+  return (
+    THREAD_STATUS_LABELS[status] ??
+    status.charAt(0).toUpperCase() + status.slice(1)
+  );
 }
 
 export function formatFileSize(bytes: number): string {
@@ -117,47 +97,46 @@ export function formatFileSize(bytes: number): string {
 
 export function fileExtension(name: string): string {
   const parts = name.split(".");
-  if (parts.length < 2) return "";
-  return (parts.pop() ?? "").toLowerCase();
+  return parts.length < 2 ? "" : (parts.pop() ?? "").toLowerCase();
 }
 
 // Resolve a MIME type for uploads: explicit map first (some Linux browsers
 // report an empty file.type), then browser value, then octet-stream.
-const EXT_MIME: Record<string, string> = {
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  png: "image/png",
-  gif: "image/gif",
-  webp: "image/webp",
-  bmp: "image/bmp",
-  tiff: "image/tiff",
-  tif: "image/tiff",
-  avif: "image/avif",
-  svg: "image/svg+xml",
-  ico: "image/x-icon",
-  mp4: "video/mp4",
-  webm: "video/webm",
-  mov: "video/quicktime",
-  avi: "video/x-msvideo",
-  mkv: "video/x-matroska",
-  stl: "model/stl",
-  obj: "model/obj",
-  glb: "model/gltf-binary",
-  gltf: "model/gltf+json",
-  "3mf": "application/vnd.ms-3mfdocument",
-  step: "application/step",
-  stp: "application/step",
-  pdf: "application/pdf",
-  dxf: "image/vnd.dxf",
-  dwg: "image/vnd.dwg",
-  ai: "application/postscript",
-  eps: "application/postscript",
-  psd: "image/vnd.adobe.photoshop",
-};
+const EXT_MIME: Record<string, string> = Object.fromEntries(
+  `jpg:image/jpeg jpeg:image/jpeg png:image/png gif:image/gif webp:image/webp
+   bmp:image/bmp tiff:image/tiff tif:image/tiff avif:image/avif svg:image/svg+xml
+   ico:image/x-icon mp4:video/mp4 webm:video/webm mov:video/quicktime
+   avi:video/x-msvideo mkv:video/x-matroska stl:model/stl obj:model/obj
+   glb:model/gltf-binary gltf:model/gltf+json 3mf:application/vnd.ms-3mfdocument
+   step:application/step stp:application/step pdf:application/pdf dxf:image/vnd.dxf
+   dwg:image/vnd.dwg ai:application/postscript eps:application/postscript
+   psd:image/vnd.adobe.photoshop`
+    .split(/\s+/)
+    .map((entry) => entry.split(":") as [string, string]),
+);
 
 export function resolveUploadType(file: File): string {
   return (
     EXT_MIME[fileExtension(file.name)] ??
     (file.type || "application/octet-stream")
   );
+}
+
+export function matchesMemberSearch(
+  member: { name: string; email?: string | null },
+  search: string,
+): boolean {
+  const query = search.trim().toLowerCase();
+  if (!query) return true;
+  return (
+    member.name.toLowerCase().includes(query) ||
+    (member.email?.toLowerCase().includes(query) ?? false)
+  );
+}
+
+export function toggleInSet<T>(set: ReadonlySet<T>, value: T): Set<T> {
+  const next = new Set(set);
+  if (next.has(value)) next.delete(value);
+  else next.add(value);
+  return next;
 }

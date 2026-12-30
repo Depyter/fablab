@@ -9,44 +9,31 @@ import {
 import { type RecurrenceRule, validateRecurrenceRule } from "./schedule";
 
 const MAX_DATE_MS = 8_640_000_000_000_000;
-
 describe("shared/availability time windows", () => {
   test("isValidWindow rejects reversed, equal, non-finite and unsafe bounds", () => {
-    expect(isValidWindow({ startTime: 0, endTime: 1 })).toBe(true);
-    expect(isValidWindow({ startTime: -5, endTime: -4 })).toBe(true);
-    expect(isValidWindow({ startTime: 10, endTime: 10 })).toBe(false);
-    expect(isValidWindow({ startTime: 11, endTime: 10 })).toBe(false);
-    for (const bad of [
-      { startTime: 0, endTime: Number.NaN },
-      { startTime: Number.NaN, endTime: 10 },
-      { startTime: 0, endTime: Number.POSITIVE_INFINITY },
-      { startTime: Number.NEGATIVE_INFINITY, endTime: 0 },
-    ]) {
-      expect(isValidWindow(bad)).toBe(false);
+    for (const [startTime, endTime, expected] of [
+      [0, 1, true],
+      [-5, -4, true],
+      [10, 10, false],
+      [11, 10, false],
+      [Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER, true],
+      [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, false],
+      [0, Number.NaN, false],
+      [Number.NaN, 10, false],
+      [0, Number.POSITIVE_INFINITY, false],
+      [Number.NEGATIVE_INFINITY, 0, false],
+    ] as const) {
+      expect(isValidWindow({ startTime, endTime })).toBe(expected);
     }
-    expect(
-      isValidWindow({
-        startTime: Number.MAX_SAFE_INTEGER - 1,
-        endTime: Number.MAX_SAFE_INTEGER,
-      }),
-    ).toBe(true);
-    expect(
-      isValidWindow({
-        startTime: Number.MAX_SAFE_INTEGER,
-        endTime: Number.MAX_SAFE_INTEGER,
-      }),
-    ).toBe(false);
   });
-
   test("overlaps treats touching half-open windows as disjoint", () => {
-    expect(
-      overlaps({ startTime: 10, endTime: 20 }, { startTime: 20, endTime: 30 }),
-    ).toBe(false);
-    expect(
-      overlaps({ startTime: 10, endTime: 20 }, { startTime: 10, endTime: 20 }),
-    ).toBe(true);
+    for (const [a, b, expected] of [
+      [{ startTime: 10, endTime: 20 }, { startTime: 20, endTime: 30 }, false],
+      [{ startTime: 10, endTime: 20 }, { startTime: 10, endTime: 20 }, true],
+    ] as const) {
+      expect(overlaps(a, b)).toBe(expected);
+    }
   });
-
   test("maxConcurrentUsage is exact over a small exhaustive pool", () => {
     expect(maxConcurrentUsage([])).toBe(0);
     expect(
@@ -59,7 +46,6 @@ describe("shared/availability time windows", () => {
         { startTime: 10, endTime: 20, quantity: 3 },
       ]),
     ).toBe(5);
-
     const pairs: Array<[number, number]> = [];
     for (let start = 0; start <= 3; start++) {
       for (let end = start + 1; end <= 4; end++) pairs.push([start, end]);
@@ -101,7 +87,6 @@ describe("shared/availability time windows", () => {
       maxConcurrentUsage([{ startTime: 0, endTime: 1, quantity: -1 }]),
     ).toThrow(/quantity/);
   });
-
   test("peakUsageDuring handles half-open boundaries and matches brute force", () => {
     expect(peakUsageDuring([], { startTime: 0, endTime: 10 })).toBe(0);
     const existing: QuantifiedWindow[] = [
@@ -110,11 +95,14 @@ describe("shared/availability time windows", () => {
       { startTime: 4, endTime: 6, quantity: 1 },
       { startTime: 10, endTime: 12, quantity: 5 },
     ];
-    expect(peakUsageDuring(existing, { startTime: 0, endTime: 3 })).toBe(3);
-    expect(peakUsageDuring(existing, { startTime: 0, endTime: 2 })).toBe(2);
-    expect(peakUsageDuring(existing, { startTime: 2, endTime: 4 })).toBe(3);
-    expect(peakUsageDuring(existing, { startTime: 6, endTime: 10 })).toBe(0);
-
+    for (const [startTime, endTime, expected] of [
+      [0, 3, 3],
+      [0, 2, 2],
+      [2, 4, 3],
+      [6, 10, 0],
+    ] as const) {
+      expect(peakUsageDuring(existing, { startTime, endTime })).toBe(expected);
+    }
     const sample: QuantifiedWindow[] = [
       { startTime: 1, endTime: 3, quantity: 2 },
       { startTime: 2, endTime: 4, quantity: 1 },
@@ -138,7 +126,6 @@ describe("shared/availability time windows", () => {
     }
   });
 });
-
 describe("shared/schedule validateRecurrenceRule", () => {
   test("accepts valid daily, weekly, monthly, and yearly rules", () => {
     const validRules: RecurrenceRule[] = [
@@ -160,117 +147,79 @@ describe("shared/schedule validateRecurrenceRule", () => {
           { weekday: 5, ordinal: -1 },
         ],
       },
-      {
-        freq: "yearly",
-        interval: 1,
-        byMonth: [1, 6, 12],
-        byMonthDay: [15],
-      },
+      { freq: "yearly", interval: 1, byMonth: [1, 6, 12], byMonthDay: [15] },
     ];
     for (const rule of validRules) {
       expect(() => validateRecurrenceRule(rule)).not.toThrow();
     }
   });
-
   test("rejects malformed recurrence rules across all fields", () => {
+    const r = (freq: string, extra: Record<string, unknown> = {}) => ({
+      freq,
+      interval: 1,
+      ...extra,
+    });
+    const ord = (weekday: number, ordinal: number) => ({
+      weekday,
+      ordinal,
+    });
     const cases: Array<[unknown, RegExp]> = [
       [null, /must be an object/],
-      [{ freq: "hourly", interval: 1 }, /Unknown recurrence freq/],
-      [{ freq: "daily", interval: 0 }, /interval must be a positive integer/],
-      [{ freq: "daily", interval: 1.5 }, /interval must be a positive integer/],
+      [r("hourly"), /Unknown recurrence freq/],
+      [r("daily", { interval: 0 }), /interval must be a positive integer/],
+      [r("daily", { interval: 1.5 }), /interval must be a positive integer/],
+      [r("daily", { count: 0 }), /count must be a positive integer/],
       [
-        { freq: "daily", interval: 1, count: 0 },
-        /count must be a positive integer/,
-      ],
-      [
-        { freq: "daily", interval: 1, until: MAX_DATE_MS + 1 },
+        r("daily", { until: MAX_DATE_MS + 1 }),
         /until must be a finite safe-integer/,
       ],
+      [r("daily", { exdates: "not-array" }), /exdates must be an array/],
       [
-        { freq: "daily", interval: 1, exdates: "not-array" },
-        /exdates must be an array/,
-      ],
-      [
-        { freq: "daily", interval: 1, exdates: [MAX_DATE_MS + 1] },
+        r("daily", { exdates: [MAX_DATE_MS + 1] }),
         /exdates must contain safe-integer/,
       ],
+      [r("weekly", { byWeekday: [] }), /byWeekday must not be empty/],
+      [r("weekly", { byWeekday: [7] }), /byWeekday values must be 0\.\.6/],
+      [r("weekly", { byWeekday: [1, 1] }), /byWeekday has duplicates/],
+      [r("monthly", { byMonthDay: [] }), /byMonthDay must not be empty/],
       [
-        { freq: "weekly", interval: 1, byWeekday: [] },
-        /byWeekday must not be empty/,
+        r("monthly", { byMonthDay: [0] }),
+        /byMonthDay values must be in \[-31\.\.-1\] or \[1\.\.31\]/,
       ],
       [
-        { freq: "weekly", interval: 1, byWeekday: [7] },
-        /byWeekday values must be 0..6/,
+        r("monthly", { byMonthDay: [-32] }),
+        /byMonthDay values must be in \[-31\.\.-1\] or \[1\.\.31\]/,
+      ],
+      [r("monthly", { byMonthDay: [5, 5] }), /byMonthDay has duplicates/],
+      [
+        r("monthly", { byMonthDay: [], byWeekdayOrdinal: [ord(7, 1)] }),
+        /byWeekdayOrdinal weekday must be 0\.\.6/,
       ],
       [
-        { freq: "weekly", interval: 1, byWeekday: [1, 1] },
-        /byWeekday has duplicates/,
+        r("monthly", { byMonthDay: [], byWeekdayOrdinal: [ord(1, 0)] }),
+        /byWeekdayOrdinal ordinal must be in \[-5\.\.-1\] or \[1\.\.5\]/,
       ],
       [
-        { freq: "monthly", interval: 1, byMonthDay: [] },
-        /byMonthDay must not be empty/,
+        r("monthly", { byMonthDay: [], byWeekdayOrdinal: [ord(1, 6)] }),
+        /byWeekdayOrdinal ordinal must be in \[-5\.\.-1\] or \[1\.\.5\]/,
       ],
       [
-        { freq: "monthly", interval: 1, byMonthDay: [0] },
-        /byMonthDay values must be in \[-31..-1\] or \[1..31\]/,
-      ],
-      [
-        { freq: "monthly", interval: 1, byMonthDay: [-32] },
-        /byMonthDay values must be in \[-31..-1\] or \[1..31\]/,
-      ],
-      [
-        { freq: "monthly", interval: 1, byMonthDay: [5, 5] },
-        /byMonthDay has duplicates/,
-      ],
-      [
-        {
-          freq: "monthly",
-          interval: 1,
+        r("monthly", {
           byMonthDay: [],
-          byWeekdayOrdinal: [{ weekday: 7, ordinal: 1 }],
-        },
-        /byWeekdayOrdinal weekday must be 0..6/,
-      ],
-      [
-        {
-          freq: "monthly",
-          interval: 1,
-          byMonthDay: [],
-          byWeekdayOrdinal: [{ weekday: 1, ordinal: 0 }],
-        },
-        /byWeekdayOrdinal ordinal must be in \[-5..-1\] or \[1..5\]/,
-      ],
-      [
-        {
-          freq: "monthly",
-          interval: 1,
-          byMonthDay: [],
-          byWeekdayOrdinal: [{ weekday: 1, ordinal: 6 }],
-        },
-        /byWeekdayOrdinal ordinal must be in \[-5..-1\] or \[1..5\]/,
-      ],
-      [
-        {
-          freq: "monthly",
-          interval: 1,
-          byMonthDay: [],
-          byWeekdayOrdinal: [
-            { weekday: 1, ordinal: 2 },
-            { weekday: 1, ordinal: 2 },
-          ],
-        },
+          byWeekdayOrdinal: [ord(1, 2), ord(1, 2)],
+        }),
         /byWeekdayOrdinal has duplicates/,
       ],
       [
-        { freq: "yearly", interval: 1, byMonthDay: [1], byMonth: [] },
+        r("yearly", { byMonthDay: [1], byMonth: [] }),
         /byMonth must not be empty/,
       ],
       [
-        { freq: "yearly", interval: 1, byMonthDay: [1], byMonth: [13] },
-        /byMonth values must be 1..12/,
+        r("yearly", { byMonthDay: [1], byMonth: [13] }),
+        /byMonth values must be 1\.\.12/,
       ],
       [
-        { freq: "yearly", interval: 1, byMonthDay: [1], byMonth: [3, 3] },
+        r("yearly", { byMonthDay: [1], byMonth: [3, 3] }),
         /byMonth has duplicates/,
       ],
     ];

@@ -1,17 +1,25 @@
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
-import type { Id } from "../convex/_generated/dataModel";
+import type { Doc, Id } from "../convex/_generated/dataModel";
 import {
   AUTH_MATRIX_CONTRACT,
   type AuthTier,
   compareCodePoints,
   PUBLIC_ENDPOINT_ALLOWLIST,
 } from "./authMatrixContract";
-import { resolveTestSubject, setupUsers } from "./helper";
+import {
+  addMember,
+  createEventType,
+  createExtraUser,
+  DAY_MS,
+  HOUR_MS,
+  insertFile,
+  insertOrg,
+  storeBlob,
+} from "./fixtures";
+import { setupUsers } from "./helper";
 import { enableUnmoderatedTextForTests, withEnv } from "./testEnv";
 
-// Auth-matrix fixtures create benign event/catalog/booking content; text
-// moderation itself is exercised fail-closed in phase7ModerationQueue.test.ts.
 enableUnmoderatedTextForTests();
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
@@ -20,19 +28,19 @@ type Actor = {
   mutation: Ctx["t"]["mutation"];
   action: Ctx["t"]["action"];
 };
-
-type MatrixActors = {
-  anon: Actor;
-  member: Actor;
-  owner: Actor;
-  orgAdmin: Actor;
-  platformAdminMember: Actor;
-  staff: Actor;
-  suspendedProfile: Actor;
-  expiredBan: Actor;
-  nonMember: Actor;
-  otherOrgMember: Actor;
-};
+type MatrixActors = Record<
+  | "anon"
+  | "member"
+  | "owner"
+  | "orgAdmin"
+  | "platformAdminMember"
+  | "staff"
+  | "suspendedProfile"
+  | "expiredBan"
+  | "nonMember"
+  | "otherOrgMember",
+  Actor
+>;
 
 type MatrixFixture = {
   ctx: Ctx;
@@ -80,166 +88,111 @@ type EndpointCase = {
   resourceScoped?: boolean;
 };
 
-async function profileBySubject(
-  ctx: Ctx["t"],
-  subject: string,
-): Promise<Id<"userProfile">> {
-  const profile = await ctx.run(async (c) =>
-    c.db
-      .query("userProfile")
-      .withIndex("by_userId", (q) =>
-        q.eq("userId", resolveTestSubject(ctx, subject)),
-      )
-      .first(),
-  );
-  if (!profile) throw new Error(`Missing profile ${subject}`);
-  return profile._id;
-}
-
 async function setupMatrix(): Promise<MatrixFixture> {
   const ctx = await setupUsers();
   const { organizationId } = await ctx.tMaker.mutation(
     api.identity.organizations.createOrganization,
     { name: "Auth Matrix Lab", slug: "auth-matrix-lab" },
   );
+  await addMember(ctx, organizationId, ctx.harleyId, "member");
+  await addMember(ctx, organizationId, ctx.aeraId, "member");
 
-  const inviteAndAccept = async (
-    accepter: Pick<Actor, "mutation">,
-    email: string,
-  ) => {
-    const { invitationId } = await ctx.tMaker.mutation(
-      api.identity.memberships.inviteMember,
-      { organizationId, email, role: "member" },
-    );
-    await accepter.mutation(api.identity.memberships.acceptInvitation, {
-      invitationId,
-    });
-  };
-  await inviteAndAccept(ctx.tHarley, "delivered+harley@resend.dev");
-  await inviteAndAccept(ctx.tAera, "delivered+aera@resend.dev");
-
-  const seeded = await ctx.t.run(async (c) => {
-    const makerId = await c.db
-      .query("userProfile")
-      .withIndex("by_userId", (q) =>
-        q.eq("userId", resolveTestSubject(ctx.t, "3")),
-      )
-      .first()
-      .then((p) => {
-        if (!p) throw new Error("Missing maker profile");
-        return p._id;
-      });
-    const staffId = await c.db.insert("userProfile", {
-      userId: "ws-d-staff",
+  const extraSpecs: Array<{
+    key: string;
+    name: string;
+    email: string;
+    role?: Doc<"memberships">["role"];
+    overrides?: Partial<Omit<Doc<"userProfile">, "_id" | "_creationTime">>;
+  }> = [
+    {
+      key: "ws-d-staff",
       name: "Matrix Staff",
       email: "matrix-staff@example.test",
-      privileges: [],
-      platformAdmin: false,
-      accountStatus: "active",
-    });
-    const suspendedId = await c.db.insert("userProfile", {
-      userId: "ws-d-suspended",
+      role: "staff",
+    },
+    {
+      key: "ws-d-suspended",
       name: "Matrix Suspended",
       email: "matrix-suspended@example.test",
-      privileges: [],
-      platformAdmin: false,
-      accountStatus: "suspended",
-    });
-    const expiredId = await c.db.insert("userProfile", {
-      userId: "ws-d-expired-ban",
+      role: "member",
+      overrides: { accountStatus: "suspended" },
+    },
+    {
+      key: "ws-d-expired-ban",
       name: "Matrix Expired Ban",
       email: "matrix-expired@example.test",
-      privileges: [],
-      platformAdmin: false,
-      accountStatus: "suspended",
-      banExpiresAt: Date.now() - 60_000,
-    });
-    await c.db.insert("userProfile", {
-      userId: "ws-d-non-member",
+      role: "member",
+      overrides: {
+        accountStatus: "suspended",
+        banExpiresAt: Date.now() - 60_000,
+      },
+    },
+    {
+      key: "ws-d-non-member",
       name: "Matrix Non Member",
       email: "matrix-nonmember@example.test",
-      privileges: [],
-      platformAdmin: false,
-      accountStatus: "active",
-    });
-    await c.db.insert("userProfile", {
-      userId: "ws-d-other-org",
+    },
+    {
+      key: "ws-d-other-org",
       name: "Matrix Other Org",
       email: "matrix-other@example.test",
-      privileges: ["org.create"],
-      platformAdmin: false,
-      accountStatus: "active",
-    });
-    const victimId = await c.db.insert("userProfile", {
-      userId: "ws-d-victim",
+      overrides: { privileges: ["org.create"] },
+    },
+    {
+      key: "ws-d-victim",
       name: "Matrix Victim",
       email: "matrix-victim@example.test",
-      privileges: [],
-      platformAdmin: false,
-      accountStatus: "active",
-    });
-    const adminId = await c.db.insert("userProfile", {
-      userId: "ws-d-admin",
+      role: "member",
+    },
+    {
+      key: "ws-d-admin",
       name: "Matrix Admin",
       email: "matrix-admin@example.test",
+      role: "admin",
+    },
+  ];
+  const extras = new Map<string, Awaited<ReturnType<typeof createExtraUser>>>();
+  for (const spec of extraSpecs) {
+    const user = await createExtraUser(ctx, spec.key, spec.name, spec.email, {
       privileges: [],
       platformAdmin: false,
-      accountStatus: "active",
+      ...spec.overrides,
     });
-    for (const userProfileId of [
-      staffId,
-      suspendedId,
-      expiredId,
-      victimId,
-      adminId,
-    ]) {
-      await c.db.insert("memberships", {
-        organizationId,
-        userProfileId,
-        role:
-          userProfileId === staffId
-            ? "staff"
-            : userProfileId === adminId
-              ? "admin"
-              : "member",
-        status: "active",
-      });
-    }
-    const victimMembership = await c.db
+    extras.set(spec.key, user);
+    if (spec.role) await addMember(ctx, organizationId, user.id, spec.role);
+  }
+  const mustExtra = (key: string) => {
+    const u = extras.get(key);
+    if (!u) throw new Error(`Missing extra ${key}`);
+    return u;
+  };
+  const staffUser = mustExtra("ws-d-staff");
+  const victimUser = mustExtra("ws-d-victim");
+  const victimMembership = await ctx.t.run((c) =>
+    c.db
       .query("memberships")
       .withIndex("by_org_user", (q) =>
-        q.eq("organizationId", organizationId).eq("userProfileId", victimId),
+        q
+          .eq("organizationId", organizationId)
+          .eq("userProfileId", victimUser.id),
       )
-      .first();
-    if (!victimMembership) throw new Error("Missing victim membership");
-    return {
-      makerId,
-      staffId,
-      adminId,
-      victimMembershipId: victimMembership._id,
-    };
-  });
+      .first(),
+  );
+  if (!victimMembership) throw new Error("Missing victim membership");
 
-  const harleyId = await profileBySubject(ctx.t, "1");
-  const aeraId = await profileBySubject(ctx.t, "2");
-
-  const tOther = ctx.t.withIdentity({
-    subject: "ws-d-other-org",
-    name: "Matrix Other Org",
-  });
+  const tOther = mustExtra("ws-d-other-org").t;
   const { organizationId: otherOrganizationId } = await tOther.mutation(
     api.identity.organizations.createOrganization,
     { name: "Auth Matrix Other Org", slug: "auth-matrix-other-org" },
   );
   const archivedOrgSlug = "auth-matrix-archived-org";
+  const archivedOrgId = await insertOrg(
+    ctx,
+    "Auth Matrix Archived Org",
+    archivedOrgSlug,
+  );
   await ctx.t.run((c) =>
-    c.db.insert("organizations", {
-      name: "Auth Matrix Archived Org",
-      slug: archivedOrgSlug,
-      timeZone: "Asia/Manila",
-      currency: "PHP",
-      status: "archived",
-    }),
+    c.db.patch("organizations", archivedOrgId, { status: "archived" }),
   );
 
   const { priceBookId } = await ctx.tMaker.mutation(
@@ -253,124 +206,84 @@ async function setupMatrix(): Promise<MatrixFixture> {
   );
 
   const eventTypeSlug = "auth-matrix-workshop";
-  const { eventTypeId } = await ctx.tMaker.mutation(
-    api.events.eventTypes.createEventType,
-    {
-      organizationId,
-      name: "Auth Matrix Workshop",
-      slug: eventTypeSlug,
-      description: "Auth matrix workshop",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 10,
-      priceBookId,
-      category: "Workshop",
-      tags: ["matrix"],
-    },
-  );
   const privateEventTypeSlug = "auth-matrix-private";
-  const { eventTypeId: privateEventTypeId } = await ctx.tMaker.mutation(
-    api.events.eventTypes.createEventType,
-    {
-      organizationId,
-      name: "Auth Matrix Private Workshop",
-      slug: privateEventTypeSlug,
-      description: "Private auth matrix workshop",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 4,
-      visibility: "private",
-      priceBookId,
-    },
-  );
   const unlistedEventTypeSlug = "auth-matrix-unlisted";
-  const { eventTypeId: unlistedEventTypeId } = await ctx.tMaker.mutation(
-    api.events.eventTypes.createEventType,
-    {
-      organizationId,
-      name: "Auth Matrix Unlisted Workshop",
-      slug: unlistedEventTypeSlug,
-      description: "Unlisted auth matrix workshop",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 6,
-      visibility: "unlisted",
-      priceBookId,
-    },
-  );
   const hiddenEventTypeSlug = "auth-matrix-hidden";
-  const { eventTypeId: hiddenEventTypeId } = await ctx.tMaker.mutation(
-    api.events.eventTypes.createEventType,
-    {
-      organizationId,
-      name: "Auth Matrix Hidden Workshop",
-      slug: hiddenEventTypeSlug,
-      description: "Moderation-hidden auth matrix workshop",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 6,
-      visibility: "public",
-    },
-  );
+  const archivedEventTypeSlug = "auth-matrix-archived";
+  const eventTypeId = await createEventType(ctx, {
+    organizationId,
+    name: "Auth Matrix Workshop",
+    slug: eventTypeSlug,
+    description: "Auth matrix workshop",
+    capacity: 10,
+    priceBookId,
+    category: "Workshop",
+    tags: ["matrix"],
+  });
+  const privateEventTypeId = await createEventType(ctx, {
+    organizationId,
+    name: "Auth Matrix Private Workshop",
+    slug: privateEventTypeSlug,
+    description: "Private auth matrix workshop",
+    capacity: 4,
+    visibility: "private",
+    priceBookId,
+  });
+  const unlistedEventTypeId = await createEventType(ctx, {
+    organizationId,
+    name: "Auth Matrix Unlisted Workshop",
+    slug: unlistedEventTypeSlug,
+    description: "Unlisted auth matrix workshop",
+    capacity: 6,
+    visibility: "unlisted",
+    priceBookId,
+  });
+  const hiddenEventTypeId = await createEventType(ctx, {
+    organizationId,
+    name: "Auth Matrix Hidden Workshop",
+    slug: hiddenEventTypeSlug,
+    description: "Moderation-hidden auth matrix workshop",
+    capacity: 6,
+    visibility: "public",
+  });
   await ctx.t.run((c) =>
     c.db.patch("eventTypes", hiddenEventTypeId, {
       moderationStatus: "pending",
       moderationCategory: "spam",
     }),
   );
-  const archivedEventTypeSlug = "auth-matrix-archived";
-  const { eventTypeId: archivedEventTypeId } = await ctx.tMaker.mutation(
-    api.events.eventTypes.createEventType,
-    {
-      organizationId,
-      name: "Auth Matrix Archived Workshop",
-      slug: archivedEventTypeSlug,
-      description: "Archived auth matrix workshop",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 6,
-      visibility: "public",
-    },
-  );
+  const archivedEventTypeId = await createEventType(ctx, {
+    organizationId,
+    name: "Auth Matrix Archived Workshop",
+    slug: archivedEventTypeSlug,
+    description: "Archived auth matrix workshop",
+    capacity: 6,
+    visibility: "public",
+  });
   await ctx.tMaker.mutation(api.events.eventTypes.archiveEventType, {
     organizationId,
     eventTypeId: archivedEventTypeId,
   });
-  const startTime = Date.now() + 7 * 86_400_000;
-  const occurrenceEndsAt = startTime + 3_600_000;
-  const { occurrenceId } = await ctx.tMaker.mutation(
-    api.events.occurrences.createOccurrence,
-    {
-      organizationId,
-      eventTypeId,
-      startsAt: startTime,
-      endsAt: occurrenceEndsAt,
-    },
-  );
-  const { occurrenceId: unlistedOccurrenceId } = await ctx.tMaker.mutation(
-    api.events.occurrences.createOccurrence,
-    {
-      organizationId,
-      eventTypeId: unlistedEventTypeId,
-      startsAt: startTime,
-      endsAt: occurrenceEndsAt,
-    },
-  );
-  const { occurrenceId: hiddenOccurrenceId } = await ctx.tMaker.mutation(
-    api.events.occurrences.createOccurrence,
-    {
-      organizationId,
-      eventTypeId: hiddenEventTypeId,
-      startsAt: startTime,
-      endsAt: occurrenceEndsAt,
-    },
-  );
-  await ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
-    organizationId,
-    eventTypeId: privateEventTypeId,
-    startsAt: startTime,
-    endsAt: occurrenceEndsAt,
-  });
+
+  const startTime = Date.now() + 7 * DAY_MS;
+  const occurrenceEndsAt = startTime + HOUR_MS;
+  const makeOcc = async (etId: Id<"eventTypes">) =>
+    (
+      await ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
+        organizationId,
+        eventTypeId: etId,
+        startsAt: startTime,
+        endsAt: occurrenceEndsAt,
+      })
+    ).occurrenceId;
+  const [occurrenceId, unlistedOccurrenceId, hiddenOccurrenceId] =
+    await Promise.all([
+      makeOcc(eventTypeId),
+      makeOcc(unlistedEventTypeId),
+      makeOcc(hiddenEventTypeId),
+    ]);
+  await makeOcc(privateEventTypeId);
+
   const { bookingId: memberBookingId } = await ctx.tHarley.mutation(
     api.bookings.bookings.createBooking,
     {
@@ -382,8 +295,8 @@ async function setupMatrix(): Promise<MatrixFixture> {
       lines: [
         {
           itemId: "ticket",
-          startsAt: startTime + 7_200_000,
-          endsAt: startTime + 10_800_000,
+          startsAt: startTime + 2 * HOUR_MS,
+          endsAt: startTime + 3 * HOUR_MS,
         },
       ],
     },
@@ -395,6 +308,7 @@ async function setupMatrix(): Promise<MatrixFixture> {
       .first(),
   );
   if (!memberBookingLine) throw new Error("Missing member booking line");
+
   const { materialId } = await ctx.tMaker.mutation(
     api.catalog.materials.createMaterial,
     {
@@ -417,22 +331,22 @@ async function setupMatrix(): Promise<MatrixFixture> {
       title: "Auth Matrix Chat",
       kind: "channel",
       visibility: "private",
-      createdBy: seeded.makerId,
+      createdBy: ctx.makerId,
       archived: false,
     });
     const threadId = await c.db.insert("commsThreads", {
       organizationId,
       conversationId,
       title: "General",
-      createdBy: seeded.makerId,
+      createdBy: ctx.makerId,
       archived: false,
       messageCount: 0,
     });
     for (const userProfileId of [
-      seeded.makerId,
-      harleyId,
-      aeraId,
-      seeded.staffId,
+      ctx.makerId,
+      ctx.harleyId,
+      ctx.aeraId,
+      staffUser.id,
     ]) {
       await c.db.insert("commsMembers", {
         organizationId,
@@ -440,59 +354,19 @@ async function setupMatrix(): Promise<MatrixFixture> {
         userProfileId,
       });
     }
-    const uploadStorageId = await c.storage.store(
-      new Blob(["matrix upload"], { type: "image/png" }),
-    );
-    const memberStorageId = await c.storage.store(
-      new Blob(["member clean"], { type: "image/png" }),
-    );
-    const memberFileId = await c.db.insert("fileRecords", {
-      organizationId,
-      storageId: memberStorageId,
-      originalName: "member-clean.png",
-      mimeType: "image/png",
-      status: "pending",
-      moderationStatus: "clean",
-      uploadedBy: harleyId,
-    });
-    return {
-      conversationId,
-      threadId,
-      uploadStorageId,
-      memberStorageId,
-      memberFileId,
-    };
+    return { conversationId, threadId };
+  });
+  const uploadStorageId = await storeBlob(ctx, "matrix upload", "image/png");
+  const memberStorageId = await storeBlob(ctx, "member clean", "image/png");
+  const memberFileId = await insertFile(ctx, {
+    organizationId,
+    storageId: memberStorageId,
+    originalName: "member-clean.png",
+    uploadedBy: ctx.harleyId,
+    moderationStatus: "clean",
   });
 
   let sequence = 0;
-  const actors: MatrixActors = {
-    anon: ctx.t,
-    member: ctx.tHarley,
-    owner: ctx.tMaker,
-    orgAdmin: ctx.t.withIdentity({
-      subject: "ws-d-admin",
-      name: "Matrix Admin",
-    }),
-    platformAdminMember: ctx.tAera,
-    staff: ctx.t.withIdentity({
-      subject: "ws-d-staff",
-      name: "Matrix Staff",
-    }),
-    suspendedProfile: ctx.t.withIdentity({
-      subject: "ws-d-suspended",
-      name: "Matrix Suspended",
-    }),
-    expiredBan: ctx.t.withIdentity({
-      subject: "ws-d-expired-ban",
-      name: "Matrix Expired Ban",
-    }),
-    nonMember: ctx.t.withIdentity({
-      subject: "ws-d-non-member",
-      name: "Matrix Non Member",
-    }),
-    otherOrgMember: tOther,
-  };
-
   return {
     ctx,
     organizationId,
@@ -512,169 +386,71 @@ async function setupMatrix(): Promise<MatrixFixture> {
     priceBookId,
     memberBookingId,
     memberBookingLineId: memberBookingLine._id,
-    victimMembershipId: seeded.victimMembershipId,
+    victimMembershipId: victimMembership._id,
     occurrenceId,
     occurrenceStartsAt: startTime,
     occurrenceEndsAt,
     unlistedOccurrenceId,
     hiddenOccurrenceId,
-    memberProfileId: harleyId,
+    memberProfileId: ctx.harleyId,
     materialId,
     conversationId: chatAndFiles.conversationId,
     threadId: chatAndFiles.threadId,
-    uploadStorageId: chatAndFiles.uploadStorageId,
-    memberStorageId: chatAndFiles.memberStorageId,
-    memberFileId: chatAndFiles.memberFileId,
+    uploadStorageId,
+    memberStorageId,
+    memberFileId,
     nextUnique: (prefix) => `${prefix}-${++sequence}`,
-    actors,
+    actors: {
+      anon: ctx.t,
+      member: ctx.tHarley,
+      owner: ctx.tMaker,
+      orgAdmin: mustExtra("ws-d-admin").t,
+      platformAdminMember: ctx.tAera,
+      staff: staffUser.t,
+      suspendedProfile: mustExtra("ws-d-suspended").t,
+      expiredBan: mustExtra("ws-d-expired-ban").t,
+      nonMember: mustExtra("ws-d-non-member").t,
+      otherOrgMember: tOther,
+    },
   };
 }
 
-const PUBLIC_FORBIDDEN_KEYS = new Set([
-  "moderationStatus",
-  "moderationCategory",
-  "moderationCategories",
-  "moderationTaskId",
-  "moderatedAt",
-  "createdBy",
-  "createdByProfileId",
-  "updatedBy",
-  "uploadedBy",
-  "recordedBy",
-  "senderProfileId",
-  "sentBy",
-  "organizationId",
-  "participantProfileId",
-  "assignedStaffProfileId",
-  "targetProfileId",
-  "profileId",
-  "userId",
-  "priceBookId",
-  "storageId",
-  "uploadStorageId",
-  "memberStorageId",
-  "imagesStorageIds",
-  "sampleStorageIds",
-  "fileId",
-  "email",
-  "originalName",
-  "mimeType",
-  "costPerUnitCents",
-  "currentStockMilli",
-  "costCents",
-  "lineCostCents",
-  "membershipId",
-  "memberships",
-  "privileges",
-  "banReason",
-  "banExpiresAt",
-  "accountStatus",
-]);
-// The public pricing DTO intentionally exposes the active price book id for
-// client-side quote/booking correlation; every other location must stay hidden.
-const PUBLIC_FORBIDDEN_ALLOWED_PATHS = new Set(["pricing.priceBookId"]);
-
-const PUBLIC_ORGANIZATION_KEYS = [
-  "description",
-  "name",
-  "publicEventTypeCount",
-  "slug",
-  "timeZone",
-  "truncated",
-  "websiteUrl",
-].sort(compareCodePoints);
-const PUBLIC_EVENT_TYPE_BASE_KEYS = [
-  "_id",
-  "availableDays",
-  "capacity",
-  "category",
-  "description",
-  "durationMinutes",
-  "fileTypes",
-  "images",
-  "kind",
-  "materials",
-  "name",
-  "pricing",
-  "requirements",
-  "resources",
-  "samples",
-  "slug",
-  "status",
-  "tags",
-  "visibility",
-];
-const PUBLIC_EVENT_TYPE_LIST_KEYS = [
-  ...PUBLIC_EVENT_TYPE_BASE_KEYS,
-  "truncated",
-].sort(compareCodePoints);
-const PUBLIC_EVENT_TYPE_DETAIL_KEYS = [
-  ...PUBLIC_EVENT_TYPE_BASE_KEYS,
-  "truncated",
-  "upcomingOccurrences",
-].sort(compareCodePoints);
-const PUBLIC_UPCOMING_OCCURRENCE_KEYS = [
-  "_id",
-  "capacity",
-  "endsAt",
-  "remainingCapacity",
-  "startsAt",
-  "truncated",
-].sort(compareCodePoints);
-const PUBLIC_OCCURRENCE_KEYS = [
-  "_id",
-  "capacity",
-  "endsAt",
-  "eventTypeId",
-  "registeredCount",
-  "remainingCapacity",
-  "startsAt",
-  "status",
-  "truncated",
-].sort(compareCodePoints);
-const PUBLIC_BOOKED_SLOT_KEYS = [
-  "endTime",
-  "source",
-  "startTime",
-  "usageId",
-].sort(compareCodePoints);
-const PUBLIC_ICAL_KEYS = ["filename", "ics", "truncated"].sort(
-  compareCodePoints,
+const PUBLIC_FORBIDDEN_KEYS = new Set(
+  "moderationStatus moderationCategory moderationCategories moderationTaskId moderatedAt createdBy createdByProfileId updatedBy uploadedBy recordedBy senderProfileId sentBy organizationId participantProfileId assignedStaffProfileId targetProfileId profileId userId priceBookId storageId uploadStorageId memberStorageId imagesStorageIds sampleStorageIds fileId email originalName mimeType costPerUnitCents currentStockMilli costCents lineCostCents membershipId memberships privileges banReason banExpiresAt accountStatus".split(
+    " ",
+  ),
 );
-const PUBLIC_PRICING_KEYS = [
-  "amountCents",
-  "currency",
-  "items",
-  "kind",
-  "priceBookId",
-  "primaryItemId",
-  "variants",
-  "version",
-].sort(compareCodePoints);
-const PUBLIC_MATERIAL_KEYS = [
-  "_id",
-  "category",
-  "color",
-  "imageUrl",
-  "name",
-  "unit",
-  "unitPriceCents",
-].sort(compareCodePoints);
-const DOMAIN_EVENT_LIST_KEYS = [
-  "_id",
-  "_creationTime",
-  "organizationId",
-  "aggregateType",
-  "aggregateId",
-  "eventType",
-  "sequence",
-  "lane",
-  "attempts",
-  "consumedAt",
-  "nextAttemptAt",
-  "lastError",
-  "deadLetteredAt",
-].sort(compareCodePoints);
+const PUBLIC_FORBIDDEN_ALLOWED_PATHS = new Set(["pricing.priceBookId"]);
+const sortedKeys = (s: string) => s.split(" ").sort(compareCodePoints);
+
+const PUBLIC_ORGANIZATION_KEYS = sortedKeys(
+  "description name publicEventTypeCount slug timeZone truncated websiteUrl",
+);
+const PUBLIC_EVENT_TYPE_BASE =
+  "_id availableDays capacity category description durationMinutes fileTypes images kind materials name pricing requirements resources samples slug status tags visibility";
+const PUBLIC_EVENT_TYPE_LIST_KEYS = sortedKeys(
+  `${PUBLIC_EVENT_TYPE_BASE} truncated`,
+);
+const PUBLIC_EVENT_TYPE_DETAIL_KEYS = sortedKeys(
+  `${PUBLIC_EVENT_TYPE_BASE} truncated upcomingOccurrences`,
+);
+const PUBLIC_UPCOMING_OCCURRENCE_KEYS = sortedKeys(
+  "_id capacity endsAt remainingCapacity startsAt truncated",
+);
+const PUBLIC_OCCURRENCE_KEYS = sortedKeys(
+  "_id capacity endsAt eventTypeId registeredCount remainingCapacity startsAt status truncated",
+);
+const PUBLIC_BOOKED_SLOT_KEYS = sortedKeys("endTime source startTime usageId");
+const PUBLIC_ICAL_KEYS = sortedKeys("filename ics truncated");
+const PUBLIC_PRICING_KEYS = sortedKeys(
+  "amountCents currency items kind priceBookId primaryItemId variants version",
+);
+const PUBLIC_MATERIAL_KEYS = sortedKeys(
+  "_id category color imageUrl name unit unitPriceCents",
+);
+const DOMAIN_EVENT_LIST_KEYS = sortedKeys(
+  "_id _creationTime organizationId aggregateType aggregateId eventType sequence lane attempts consumedAt nextAttemptAt lastError deadLetteredAt",
+);
 
 function sortedObjectKeys(value: unknown): string[] {
   if (!value || typeof value !== "object" || Array.isArray(value)) return [];
@@ -734,17 +510,20 @@ const ORG_SCOPED_TIERS: ReadonlyArray<AuthTier> = [
   "platform-admin",
 ];
 
+const orgArg = (fx: MatrixFixture) => ({ organizationId: fx.organizationId });
+const expectId = (k: string) => (r: unknown) =>
+  expect(r).toMatchObject({ [k]: expect.any(String) });
+const expectArr = (r: unknown) => expect(Array.isArray(r)).toBe(true);
+const expectNull = (r: unknown) => expect(r).toBeNull();
+
 const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.admin.dummyData.clearDummyData",
     access: "owner",
     isolated: true,
-    call: (actor, fx) =>
-      actor.mutation(api.admin.dummyData.clearDummyData, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result, fx) =>
-      expect(result).toMatchObject({
+    call: (a, fx) => a.mutation(api.admin.dummyData.clearDummyData, orgArg(fx)),
+    assertAllowed: (r, fx) =>
+      expect(r).toMatchObject({
         organizationId: fx.organizationId,
         deleted: expect.any(Object),
       }),
@@ -752,12 +531,9 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.admin.inbox.getStaffInbox",
     access: "staff",
-    call: (actor, fx) =>
-      actor.query(api.admin.inbox.getStaffInbox, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({
+    call: (a, fx) => a.query(api.admin.inbox.getStaffInbox, orgArg(fx)),
+    assertAllowed: (r) =>
+      expect(r).toMatchObject({
         decisions: expect.any(Array),
         moneyToVerify: expect.any(Array),
         generatedAt: expect.any(Number),
@@ -766,31 +542,29 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.auth.getCurrentUser",
     access: "authenticated",
-    call: (actor) => actor.query(api.auth.getCurrentUser, {}),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({ subject: expect.any(String) }),
+    call: (a) => a.query(api.auth.getCurrentUser, {}),
+    assertAllowed: expectId("subject"),
   },
   {
     ref: "api.bookings.availability.getBookedTimeSlots",
     access: "public",
-    call: (actor, fx) =>
-      actor.query(api.bookings.availability.getBookedTimeSlots, {
+    call: (a, fx) =>
+      a.query(api.bookings.availability.getBookedTimeSlots, {
         orgSlug: fx.orgSlug,
         eventTypeId: fx.eventTypeId,
         date: fx.occurrenceStartsAt,
       }),
-    assertAllowed: (result, fx) => {
-      expect(Array.isArray(result)).toBe(true);
-      const slots = result as Array<Record<string, unknown>>;
+    assertAllowed: (r, fx) => {
+      expectArr(r);
+      const slots = r as Array<Record<string, unknown>>;
       expect(
         slots.some(
-          (slot) =>
-            slot.usageId === fx.occurrenceId && slot.source === "occurrence",
+          (s) => s.usageId === fx.occurrenceId && s.source === "occurrence",
         ),
       ).toBe(true);
-      for (const slot of slots) {
-        expect(sortedObjectKeys(slot)).toEqual(PUBLIC_BOOKED_SLOT_KEYS);
-        expectPublicPayloadSafe(slot, fx, "getBookedTimeSlots endpoint");
+      for (const s of slots) {
+        expect(sortedObjectKeys(s)).toEqual(PUBLIC_BOOKED_SLOT_KEYS);
+        expectPublicPayloadSafe(s, fx, "getBookedTimeSlots endpoint");
       }
     },
   },
@@ -798,27 +572,26 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     ref: "api.bookings.bookings.createBooking",
     access: "member",
     expiredBanAllowed: true,
-    call: (actor, fx) =>
-      actor.mutation(api.bookings.bookings.createBooking, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.bookings.bookings.createBooking, {
+        ...orgArg(fx),
         kind: "resource_booking",
         title: "Auth matrix booking",
         description: "Matrix booking",
         lines: [],
       }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({ bookingId: expect.any(String) }),
+    assertAllowed: expectId("bookingId"),
   },
   {
     ref: "api.bookings.bookings.getBooking",
     access: "member",
-    call: (actor, fx) =>
-      actor.query(api.bookings.bookings.getBooking, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.query(api.bookings.bookings.getBooking, {
+        ...orgArg(fx),
         bookingId: fx.memberBookingId,
       }),
-    assertAllowed: (result, fx) =>
-      expect(result).toMatchObject({
+    assertAllowed: (r, fx) =>
+      expect(r).toMatchObject({
         _id: fx.memberBookingId,
         title: "Auth Matrix Member Booking",
       }),
@@ -826,36 +599,33 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.bookings.bookings.updateBookingDetails",
     access: "member",
-    call: (actor, fx) =>
-      actor.mutation(api.bookings.bookings.updateBookingDetails, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.bookings.bookings.updateBookingDetails, {
+        ...orgArg(fx),
         bookingId: fx.memberBookingId,
         notes: `Auth matrix notes ${fx.nextUnique("notes")}`,
       }),
-    assertAllowed: (result) => expect(result).toBeNull(),
+    assertAllowed: expectNull,
   },
   {
     ref: "api.bookings.lines.updateBookingLine",
     access: "staff",
-    call: (actor, fx) =>
-      actor.mutation(api.bookings.lines.updateBookingLine, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.bookings.lines.updateBookingLine, {
+        ...orgArg(fx),
         bookingId: fx.memberBookingId,
         lineId: fx.memberBookingLineId,
       }),
-    assertAllowed: (result, fx) =>
-      expect(result).toMatchObject({ lineId: fx.memberBookingLineId }),
+    assertAllowed: (r, fx) =>
+      expect(r).toMatchObject({ lineId: fx.memberBookingLineId }),
   },
   {
     ref: "api.bookings.outbox.listDomainEvents",
     access: "staff",
-    call: (actor, fx) =>
-      actor.query(api.bookings.outbox.listDomainEvents, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result, fx) => {
-      expect(Array.isArray(result)).toBe(true);
-      const rows = result as Array<Record<string, unknown>>;
+    call: (a, fx) => a.query(api.bookings.outbox.listDomainEvents, orgArg(fx)),
+    assertAllowed: (r, fx) => {
+      expectArr(r);
+      const rows = r as Array<Record<string, unknown>>;
       expect(rows.length).toBeGreaterThan(0);
       expect(rows.length).toBeLessThanOrEqual(100);
       for (const row of rows) {
@@ -869,15 +639,15 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.bookings.paymentIntents.createPaymentIntent",
     access: "member",
-    call: (actor, fx) =>
-      actor.mutation(api.bookings.paymentIntents.createPaymentIntent, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.bookings.paymentIntents.createPaymentIntent, {
+        ...orgArg(fx),
         bookingId: fx.memberBookingId,
         amountCents: 100,
         provider: "stub",
       }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({
+    assertAllowed: (r) =>
+      expect(r).toMatchObject({
         intentId: expect.any(String),
         status: "requiresAction",
         externalRef: expect.any(String),
@@ -886,23 +656,23 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.bookings.payments.listPayments",
     access: "member",
-    call: (actor, fx) =>
-      actor.query(api.bookings.payments.listPayments, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.query(api.bookings.payments.listPayments, {
+        ...orgArg(fx),
         bookingId: fx.memberBookingId,
       }),
-    assertAllowed: (result) => expect(Array.isArray(result)).toBe(true),
+    assertAllowed: expectArr,
   },
   {
     ref: "api.bookings.queries.getBookingDetails",
     access: "member",
-    call: (actor, fx) =>
-      actor.query(api.bookings.queries.getBookingDetails, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.query(api.bookings.queries.getBookingDetails, {
+        ...orgArg(fx),
         bookingId: fx.memberBookingId,
       }),
-    assertAllowed: (result, fx) =>
-      expect(result).toMatchObject({
+    assertAllowed: (r, fx) =>
+      expect(r).toMatchObject({
         _id: fx.memberBookingId,
         bookingId: fx.memberBookingId,
         title: "Auth Matrix Member Booking",
@@ -912,51 +682,42 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     ref: "api.calendar.booking.getCalendarFrame",
     access: "member",
     expiredBanAllowed: true,
-    call: (actor, fx) =>
-      actor.query(api.calendar.booking.getCalendarFrame, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) => {
-      expect(result).toMatchObject({
+    call: (a, fx) => a.query(api.calendar.booking.getCalendarFrame, orgArg(fx)),
+    assertAllowed: (r) => {
+      expect(r).toMatchObject({
         services: expect.any(Array),
         resources: expect.any(Array),
       });
       expect(["client", "maker", "admin"]).toContain(
-        (result as { role?: unknown }).role,
+        (r as { role?: unknown }).role,
       );
     },
   },
   {
     ref: "api.catalog.materials.adjustStock",
     access: "staff",
-    call: (actor, fx) =>
-      actor.mutation(api.catalog.materials.adjustStock, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.catalog.materials.adjustStock, {
+        ...orgArg(fx),
         materialId: fx.materialId,
         deltaMilli: 100,
         reason: "adjustment",
       }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({ currentStockMilli: expect.any(Number) }),
+    assertAllowed: (r) =>
+      expect(r).toMatchObject({ currentStockMilli: expect.any(Number) }),
   },
   {
     ref: "api.catalog.materials.listMaterials",
     access: "member",
-    call: (actor, fx) =>
-      actor.query(api.catalog.materials.listMaterials, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) => expect(Array.isArray(result)).toBe(true),
+    call: (a, fx) => a.query(api.catalog.materials.listMaterials, orgArg(fx)),
+    assertAllowed: expectArr,
   },
   {
     ref: "api.catalog.priceBooks.listPriceBooks",
     access: "member",
-    call: (actor, fx) =>
-      actor.query(api.catalog.priceBooks.listPriceBooks, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) =>
-      expect(result).toEqual(
+    call: (a, fx) => a.query(api.catalog.priceBooks.listPriceBooks, orgArg(fx)),
+    assertAllowed: (r) =>
+      expect(r).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ name: "Auth Matrix Pricing" }),
         ]),
@@ -965,50 +726,45 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.catalog.resources.createResource",
     access: "staff",
-    call: (actor, fx) =>
-      actor.mutation(api.catalog.resources.createResource, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.catalog.resources.createResource, {
+        ...orgArg(fx),
         name: "Auth Matrix Resource",
         category: "machine",
         type: "laser",
         description: "Matrix resource",
         quantityTotal: 1,
       }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({ resourceId: expect.any(String) }),
+    assertAllowed: expectId("resourceId"),
   },
   {
     ref: "api.catalog.resources.listResources",
     access: "member",
-    call: (actor, fx) =>
-      actor.query(api.catalog.resources.listResources, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) => expect(Array.isArray(result)).toBe(true),
+    call: (a, fx) => a.query(api.catalog.resources.listResources, orgArg(fx)),
+    assertAllowed: expectArr,
   },
   {
     ref: "api.comms.chat.createConversation",
     access: "member",
-    call: (actor, fx) =>
-      actor.mutation(api.comms.chat.createConversation, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.comms.chat.createConversation, {
+        ...orgArg(fx),
         title: "Auth Matrix Conversation",
       }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({ conversationId: expect.any(String) }),
+    assertAllowed: expectId("conversationId"),
   },
   {
     ref: "api.comms.chat.sendMessage",
     access: "member",
-    call: (actor, fx) =>
-      actor.mutation(api.comms.chat.sendMessage, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.comms.chat.sendMessage, {
+        ...orgArg(fx),
         conversationId: fx.conversationId,
         threadId: fx.threadId,
         content: "Auth matrix message",
       }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({
+    assertAllowed: (r) =>
+      expect(r).toMatchObject({
         messageId: expect.any(String),
         deduplicated: false,
       }),
@@ -1016,30 +772,29 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.comms.presence.heartbeat",
     access: "member",
-    call: (actor, fx) =>
-      actor.mutation(api.comms.presence.heartbeat, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.comms.presence.heartbeat, {
+        ...orgArg(fx),
         conversationId: fx.conversationId,
       }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({ expiresAt: expect.any(Number) }),
+    assertAllowed: (r) =>
+      expect(r).toMatchObject({ expiresAt: expect.any(Number) }),
   },
   {
     ref: "api.content.moderation.validateTextContent",
     access: "member",
     expiredBanAllowed: true,
-    call: (actor, fx) =>
-      actor.action(api.content.moderation.validateTextContent, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.action(api.content.moderation.validateTextContent, {
+        ...orgArg(fx),
         texts: ["auth matrix text"],
       }),
-    assertAllowed: (result) =>
-      expect(result).toEqual({ flagged: false, categories: "" }),
+    assertAllowed: (r) => expect(r).toEqual({ flagged: false, categories: "" }),
   },
   {
     ref: "api.content.moderationQueue.retryTargetModeration",
     access: "staff",
-    call: async (actor, fx) => {
+    call: async (a, fx) => {
       await fx.ctx.t.run((c) =>
         c.db.patch("eventTypes", fx.privateEventTypeId, {
           moderationStatus: "failed",
@@ -1047,25 +802,25 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
           moderationTaskId: undefined,
         }),
       );
-      return actor.mutation(api.content.moderationQueue.retryTargetModeration, {
-        organizationId: fx.organizationId,
+      return a.mutation(api.content.moderationQueue.retryTargetModeration, {
+        ...orgArg(fx),
         targetType: "eventType",
         targetId: fx.privateEventTypeId,
       });
     },
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({ taskId: null, bypassed: true }),
+    assertAllowed: (r) =>
+      expect(r).toMatchObject({ taskId: null, bypassed: true }),
   },
   {
     ref: "api.events.eventTypes.getEventTypeBySlug",
     access: "staff",
-    call: (actor, fx) =>
-      actor.query(api.events.eventTypes.getEventTypeBySlug, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.query(api.events.eventTypes.getEventTypeBySlug, {
+        ...orgArg(fx),
         slug: fx.eventTypeSlug,
       }),
-    assertAllowed: (result, fx) =>
-      expect(result).toMatchObject({
+    assertAllowed: (r, fx) =>
+      expect(r).toMatchObject({
         _id: fx.eventTypeId,
         slug: fx.eventTypeSlug,
       }),
@@ -1073,12 +828,9 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.events.eventTypes.listEventTypes",
     access: "member",
-    call: (actor, fx) =>
-      actor.query(api.events.eventTypes.listEventTypes, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result, fx) =>
-      expect(result).toEqual(
+    call: (a, fx) => a.query(api.events.eventTypes.listEventTypes, orgArg(fx)),
+    assertAllowed: (r, fx) =>
+      expect(r).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ _id: fx.eventTypeId }),
         ]),
@@ -1087,22 +839,20 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.events.feedback.getMyFeedback",
     access: "member",
-    call: (actor, fx) =>
-      actor.query(api.events.feedback.getMyFeedback, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.query(api.events.feedback.getMyFeedback, {
+        ...orgArg(fx),
         occurrenceId: fx.occurrenceId,
       }),
-    assertAllowed: (result) => expect(result).toBeNull(),
+    assertAllowed: expectNull,
   },
   {
     ref: "api.events.occurrences.listUpcomingOccurrences",
     access: "member",
-    call: (actor, fx) =>
-      actor.query(api.events.occurrences.listUpcomingOccurrences, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result, fx) =>
-      expect(result).toEqual(
+    call: (a, fx) =>
+      a.query(api.events.occurrences.listUpcomingOccurrences, orgArg(fx)),
+    assertAllowed: (r, fx) =>
+      expect(r).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ _id: fx.occurrenceId }),
         ]),
@@ -1111,13 +861,13 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.events.registrations.exportOccurrenceCsv",
     access: "staff",
-    call: (actor, fx) =>
-      actor.query(api.events.registrations.exportOccurrenceCsv, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.query(api.events.registrations.exportOccurrenceCsv, {
+        ...orgArg(fx),
         occurrenceId: fx.occurrenceId,
       }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({
+    assertAllowed: (r) =>
+      expect(r).toMatchObject({
         filename: expect.stringContaining(".csv"),
         csv: expect.any(String),
       }),
@@ -1126,13 +876,13 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     ref: "api.events.registrations.registerForOccurrence",
     access: "member",
     expiredBanAllowed: true,
-    call: (actor, fx) =>
-      actor.mutation(api.events.registrations.registerForOccurrence, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.events.registrations.registerForOccurrence, {
+        ...orgArg(fx),
         occurrenceId: fx.occurrenceId,
       }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({
+    assertAllowed: (r) =>
+      expect(r).toMatchObject({
         registrationId: expect.any(String),
         status: "registered",
       }),
@@ -1140,12 +890,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.events.workshopEvents.listWorkshopEvents",
     access: "member",
-    call: (actor, fx) =>
-      actor.query(api.events.workshopEvents.listWorkshopEvents, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({
+    call: (a, fx) =>
+      a.query(api.events.workshopEvents.listWorkshopEvents, orgArg(fx)),
+    assertAllowed: (r) =>
+      expect(r).toMatchObject({
         upcoming: expect.any(Array),
         past: expect.any(Array),
       }),
@@ -1153,110 +901,90 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.filesGateway.admin.listModeratableFiles",
     access: "staff",
-    call: (actor, fx) =>
-      actor.query(api.filesGateway.admin.listModeratableFiles, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) => expect(Array.isArray(result)).toBe(true),
+    call: (a, fx) =>
+      a.query(api.filesGateway.admin.listModeratableFiles, orgArg(fx)),
+    assertAllowed: expectArr,
   },
   {
     ref: "api.filesGateway.files.generateUploadUrl",
     access: "authenticated",
-    call: (actor) =>
-      actor.mutation(api.filesGateway.files.generateUploadUrl, {}),
-    assertAllowed: (result) => expect(typeof result).toBe("string"),
+    call: (a) => a.mutation(api.filesGateway.files.generateUploadUrl, {}),
+    assertAllowed: (r) => expect(typeof r).toBe("string"),
   },
   {
     ref: "api.filesGateway.files.getFileUrl",
     access: "authenticated",
     resourceScoped: true,
-    call: (actor, fx) =>
-      actor.query(api.filesGateway.files.getFileUrl, {
-        fileId: fx.memberFileId,
-      }),
-    assertAllowed: (result) => expect(typeof result).toBe("string"),
+    call: (a, fx) =>
+      a.query(api.filesGateway.files.getFileUrl, { fileId: fx.memberFileId }),
+    assertAllowed: (r) => expect(typeof r).toBe("string"),
   },
   {
     ref: "api.filesGateway.files.trackUpload",
     access: "authenticated",
-    call: async (actor, fx) => {
-      const upload = await fx.ctx.t.run((c) =>
-        c.storage.store(
-          new Blob(["auth matrix upload"], { type: "image/png" }),
-        ),
-      );
-      return actor.action(api.filesGateway.files.trackUpload, {
+    call: async (a, fx) =>
+      a.action(api.filesGateway.files.trackUpload, {
         originalName: `${fx.nextUnique("matrix-upload")}.png`,
-        upload,
+        upload: await storeBlob(fx.ctx, "auth matrix upload", "image/png"),
         size: 18,
         type: "image/png",
-      });
-    },
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({ fileId: expect.any(String) }),
+      }),
+    assertAllowed: expectId("fileId"),
   },
   {
     ref: "api.identity.memberships.inviteMember",
     access: "admin",
-    call: (actor, fx) =>
-      actor.mutation(api.identity.memberships.inviteMember, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.identity.memberships.inviteMember, {
+        ...orgArg(fx),
         email: `${fx.nextUnique("invite")}@example.test`,
         role: "member",
       }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({ invitationId: expect.any(String) }),
+    assertAllowed: expectId("invitationId"),
   },
   {
     ref: "api.identity.memberships.listAssignableStaff",
     access: "staff",
-    call: (actor, fx) =>
-      actor.query(api.identity.memberships.listAssignableStaff, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) => expect(Array.isArray(result)).toBe(true),
+    call: (a, fx) =>
+      a.query(api.identity.memberships.listAssignableStaff, orgArg(fx)),
+    assertAllowed: expectArr,
   },
   {
     ref: "api.identity.memberships.listMembers",
     access: "member",
-    call: (actor, fx) =>
-      actor.query(api.identity.memberships.listMembers, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) => expect(Array.isArray(result)).toBe(true),
+    call: (a, fx) => a.query(api.identity.memberships.listMembers, orgArg(fx)),
+    assertAllowed: expectArr,
   },
   {
     ref: "api.identity.memberships.suspendMember",
     access: "admin",
-    call: (actor, fx) =>
-      actor.mutation(api.identity.memberships.suspendMember, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.identity.memberships.suspendMember, {
+        ...orgArg(fx),
         membershipId: fx.victimMembershipId,
       }),
-    assertAllowed: (result) => expect(result).toBeNull(),
+    assertAllowed: expectNull,
   },
   {
     ref: "api.identity.organizations.archiveOrganization",
     access: "owner",
     isolated: true,
-    call: (actor, fx) =>
-      actor.mutation(api.identity.organizations.archiveOrganization, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) => expect(result).toBeNull(),
+    call: (a, fx) =>
+      a.mutation(api.identity.organizations.archiveOrganization, orgArg(fx)),
+    assertAllowed: expectNull,
   },
   {
     ref: "api.identity.organizations.createOrganization",
     access: "org-create",
-    call: (actor, fx) => {
+    call: (a, fx) => {
       const suffix = fx.nextUnique("org");
-      return actor.mutation(api.identity.organizations.createOrganization, {
+      return a.mutation(api.identity.organizations.createOrganization, {
         name: `Auth Matrix Created ${suffix}`,
         slug: `auth-matrix-created-${suffix}`,
       });
     },
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({
+    assertAllowed: (r) =>
+      expect(r).toMatchObject({
         organizationId: expect.any(String),
         slug: expect.stringContaining("auth-matrix-created-"),
       }),
@@ -1264,32 +992,27 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.identity.organizations.getOrganization",
     access: "member",
-    call: (actor, fx) =>
-      actor.query(api.identity.organizations.getOrganization, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result, fx) =>
-      expect(result).toMatchObject({
-        _id: fx.organizationId,
-        slug: fx.orgSlug,
-      }),
+    call: (a, fx) =>
+      a.query(api.identity.organizations.getOrganization, orgArg(fx)),
+    assertAllowed: (r, fx) =>
+      expect(r).toMatchObject({ _id: fx.organizationId, slug: fx.orgSlug }),
   },
   {
     ref: "api.identity.organizations.updateOrganization",
     access: "admin",
-    call: (actor, fx) =>
-      actor.mutation(api.identity.organizations.updateOrganization, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.identity.organizations.updateOrganization, {
+        ...orgArg(fx),
         description: "Auth matrix update",
       }),
-    assertAllowed: (result) => expect(result).toBeNull(),
+    assertAllowed: expectNull,
   },
   {
     ref: "api.identity.profiles.getMyProfile",
     access: "authenticated",
-    call: (actor) => actor.query(api.identity.profiles.getMyProfile, {}),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({
+    call: (a) => a.query(api.identity.profiles.getMyProfile, {}),
+    assertAllowed: (r) =>
+      expect(r).toMatchObject({
         role: expect.any(String),
         memberships: expect.any(Array),
       }),
@@ -1297,36 +1020,36 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.identity.profiles.requestBanUser",
     access: "platform-admin",
-    call: (actor, fx) =>
-      actor.mutation(api.identity.profiles.requestBanUser, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.identity.profiles.requestBanUser, {
+        ...orgArg(fx),
         profileId: fx.memberProfileId,
         reason: "auth matrix probe",
       }),
-    assertAllowed: (result) => expect(result).toBeNull(),
+    assertAllowed: expectNull,
   },
   {
     ref: "api.identity.profiles.requestUnbanUser",
     access: "platform-admin",
-    call: (actor, fx) =>
-      actor.mutation(api.identity.profiles.requestUnbanUser, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.identity.profiles.requestUnbanUser, {
+        ...orgArg(fx),
         profileId: fx.memberProfileId,
       }),
-    assertAllowed: (result) => expect(result).toBeNull(),
+    assertAllowed: expectNull,
   },
   {
     ref: "api.notify.announcements.sendAnnouncement",
     access: "staff",
-    call: (actor, fx) =>
-      actor.mutation(api.notify.announcements.sendAnnouncement, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.notify.announcements.sendAnnouncement, {
+        ...orgArg(fx),
         occurrenceId: fx.occurrenceId,
         title: `Auth Matrix Announcement ${fx.nextUnique("announcement")}`,
         message: "Auth matrix announcement body",
       }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({
+    assertAllowed: (r) =>
+      expect(r).toMatchObject({
         announcementId: expect.any(String),
         recipientCount: expect.any(Number),
       }),
@@ -1334,12 +1057,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.notify.preferences.getMyNotificationPreferences",
     access: "member",
-    call: (actor, fx) =>
-      actor.query(api.notify.preferences.getMyNotificationPreferences, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) =>
-      expect(result).toEqual({
+    call: (a, fx) =>
+      a.query(api.notify.preferences.getMyNotificationPreferences, orgArg(fx)),
+    assertAllowed: (r) =>
+      expect(r).toEqual({
         remindersOptOut: false,
         announcementsOptOut: false,
       }),
@@ -1348,54 +1069,40 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     ref: "api.notify.preferences.setMyNotificationPreferences",
     access: "member",
     expiredBanAllowed: true,
-    call: (actor, fx) =>
-      actor.mutation(api.notify.preferences.setMyNotificationPreferences, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.notify.preferences.setMyNotificationPreferences, {
+        ...orgArg(fx),
         remindersOptOut: true,
         announcementsOptOut: false,
       }),
-    assertAllowed: (result) =>
-      expect(result).toEqual({
-        remindersOptOut: true,
-        announcementsOptOut: false,
-      }),
+    assertAllowed: (r) =>
+      expect(r).toEqual({ remindersOptOut: true, announcementsOptOut: false }),
   },
   {
     ref: "api.notify.queue.listMyNotifications",
     access: "member",
-    call: (actor, fx) =>
-      actor.query(api.notify.queue.listMyNotifications, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) => expect(Array.isArray(result)).toBe(true),
+    call: (a, fx) => a.query(api.notify.queue.listMyNotifications, orgArg(fx)),
+    assertAllowed: expectArr,
   },
   {
     ref: "api.notify.queue.listNotifications",
     access: "staff",
-    call: (actor, fx) =>
-      actor.query(api.notify.queue.listNotifications, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) => expect(Array.isArray(result)).toBe(true),
+    call: (a, fx) => a.query(api.notify.queue.listNotifications, orgArg(fx)),
+    assertAllowed: expectArr,
   },
   {
     ref: "api.notify.reminders.listReminders",
     access: "staff",
-    call: (actor, fx) =>
-      actor.query(api.notify.reminders.listReminders, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) => expect(Array.isArray(result)).toBe(true),
+    call: (a, fx) => a.query(api.notify.reminders.listReminders, orgArg(fx)),
+    assertAllowed: expectArr,
   },
   {
     ref: "api.notify.settings.getNotificationSettings",
     access: "staff",
-    call: (actor, fx) =>
-      actor.query(api.notify.settings.getNotificationSettings, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({
+    call: (a, fx) =>
+      a.query(api.notify.settings.getNotificationSettings, orgArg(fx)),
+    assertAllowed: (r) =>
+      expect(r).toMatchObject({
         quietHoursEnabled: expect.any(Boolean),
         reminderOffsetsMinutes: expect.any(Array),
       }),
@@ -1403,16 +1110,16 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.notify.settings.upsertNotificationSettings",
     access: "admin",
-    call: (actor, fx) =>
-      actor.mutation(api.notify.settings.upsertNotificationSettings, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.notify.settings.upsertNotificationSettings, {
+        ...orgArg(fx),
         quietHoursEnabled: false,
         quietHoursStartMinute: 1320,
         quietHoursEndMinute: 420,
         reminderOffsetsMinutes: [30],
       }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({
+    assertAllowed: (r) =>
+      expect(r).toMatchObject({
         quietHoursEnabled: false,
         reminderOffsetsMinutes: [30],
       }),
@@ -1420,99 +1127,92 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.notify.templates.listNotificationTemplates",
     access: "staff",
-    call: (actor, fx) =>
-      actor.query(api.notify.templates.listNotificationTemplates, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) => expect(Array.isArray(result)).toBe(true),
+    call: (a, fx) =>
+      a.query(api.notify.templates.listNotificationTemplates, orgArg(fx)),
+    assertAllowed: expectArr,
   },
   {
     ref: "api.notify.templates.upsertNotificationTemplate",
     access: "admin",
-    call: (actor, fx) =>
-      actor.mutation(api.notify.templates.upsertNotificationTemplate, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.notify.templates.upsertNotificationTemplate, {
+        ...orgArg(fx),
         key: "booking.created",
         channel: "email",
         subjectTemplate: "Auth matrix template",
         bodyTemplate: "Auth matrix template body",
       }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({ templateId: expect.any(String) }),
+    assertAllowed: expectId("templateId"),
   },
   {
     ref: "api.publishing.discovery.getPublicOrganization",
     access: "public",
-    call: (actor, fx) =>
-      actor.query(api.publishing.discovery.getPublicOrganization, {
+    call: (a, fx) =>
+      a.query(api.publishing.discovery.getPublicOrganization, {
         orgSlug: fx.orgSlug,
       }),
-    assertAllowed: (result, fx) => {
-      const org = result as Record<string, unknown>;
-      expect(org).toMatchObject({
+    assertAllowed: (r, fx) => {
+      expect(r).toMatchObject({
         name: "Auth Matrix Lab",
         slug: "auth-matrix-lab",
         publicEventTypeCount: 1,
       });
-      expect(sortedObjectKeys(org)).toEqual(PUBLIC_ORGANIZATION_KEYS);
-      expectPublicPayloadSafe(org, fx, "getPublicOrganization endpoint");
+      expect(sortedObjectKeys(r)).toEqual(PUBLIC_ORGANIZATION_KEYS);
+      expectPublicPayloadSafe(r, fx, "getPublicOrganization endpoint");
     },
   },
   {
     ref: "api.publishing.discovery.listPublicEventTypes",
     access: "public",
-    call: (actor, fx) =>
-      actor.query(api.publishing.discovery.listPublicEventTypes, {
+    call: (a, fx) =>
+      a.query(api.publishing.discovery.listPublicEventTypes, {
         orgSlug: fx.orgSlug,
       }),
-    assertAllowed: (result, fx) => {
-      expect(Array.isArray(result)).toBe(true);
-      const types = result as Array<Record<string, unknown>>;
-      expect(types.map((type) => type.slug)).toEqual([fx.eventTypeSlug]);
+    assertAllowed: (r, fx) => {
+      expectArr(r);
+      const types = r as Array<Record<string, unknown>>;
+      expect(types.map((t) => t.slug)).toEqual([fx.eventTypeSlug]);
       expect(types).toMatchObject([
         { visibility: "public", name: "Auth Matrix Workshop" },
       ]);
-      for (const type of types) {
-        expect(sortedObjectKeys(type)).toEqual(PUBLIC_EVENT_TYPE_LIST_KEYS);
-        expectPublicPayloadSafe(type, fx, "listPublicEventTypes endpoint");
+      for (const t of types) {
+        expect(sortedObjectKeys(t)).toEqual(PUBLIC_EVENT_TYPE_LIST_KEYS);
+        expectPublicPayloadSafe(t, fx, "listPublicEventTypes endpoint");
       }
     },
   },
   {
     ref: "api.publishing.discovery.getPublicEventType",
     access: "public",
-    call: (actor, fx) =>
-      actor.query(api.publishing.discovery.getPublicEventType, {
+    call: (a, fx) =>
+      a.query(api.publishing.discovery.getPublicEventType, {
         orgSlug: fx.orgSlug,
         slug: fx.eventTypeSlug,
       }),
-    assertAllowed: (result, fx) => {
-      expect(result).toMatchObject({
+    assertAllowed: (r, fx) => {
+      expect(r).toMatchObject({
         _id: fx.eventTypeId,
         slug: fx.eventTypeSlug,
         visibility: "public",
         name: "Auth Matrix Workshop",
-        upcomingOccurrences: expect.any(Array),
-      });
-      expect(sortedObjectKeys(result)).toEqual(PUBLIC_EVENT_TYPE_DETAIL_KEYS);
-      expectPublicPayloadSafe(result, fx, "getPublicEventType endpoint");
-      expect(result).toMatchObject({
         upcomingOccurrences: expect.arrayContaining([
           expect.objectContaining({ _id: fx.occurrenceId }),
         ]),
       });
+      expect(sortedObjectKeys(r)).toEqual(PUBLIC_EVENT_TYPE_DETAIL_KEYS);
+      expectPublicPayloadSafe(r, fx, "getPublicEventType endpoint");
     },
   },
   {
     ref: "api.publishing.discovery.listPublicOccurrences",
     access: "public",
-    call: (actor, fx) =>
-      actor.query(api.publishing.discovery.listPublicOccurrences, {
+    call: (a, fx) =>
+      a.query(api.publishing.discovery.listPublicOccurrences, {
         orgSlug: fx.orgSlug,
       }),
-    assertAllowed: (result, fx) => {
-      expect(Array.isArray(result)).toBe(true);
-      const rows = result as Array<Record<string, unknown>>;
+    assertAllowed: (r, fx) => {
+      expectArr(r);
+      const rows = r as Array<Record<string, unknown>>;
       expect(rows).toMatchObject([
         { _id: fx.occurrenceId, eventTypeId: fx.eventTypeId },
       ]);
@@ -1525,17 +1225,13 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.publishing.discovery.getPublicEventIcal",
     access: "public",
-    call: (actor, fx) =>
-      actor.query(api.publishing.discovery.getPublicEventIcal, {
+    call: (a, fx) =>
+      a.query(api.publishing.discovery.getPublicEventIcal, {
         orgSlug: fx.orgSlug,
         eventTypeSlug: fx.eventTypeSlug,
       }),
-    assertAllowed: (result, fx) => {
-      const ical = result as {
-        filename: string;
-        ics: string;
-        truncated: boolean;
-      };
+    assertAllowed: (r, fx) => {
+      const ical = r as { filename: string; ics: string; truncated: boolean };
       expect(sortedObjectKeys(ical)).toEqual(PUBLIC_ICAL_KEYS);
       expect(ical.filename).toBe(`${fx.orgSlug}-${fx.eventTypeSlug}.ics`);
       expect(ical.truncated).toBe(false);
@@ -1547,12 +1243,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.reporting.exports.exportBookingsCsv",
     access: "staff",
-    call: (actor, fx) =>
-      actor.query(api.reporting.exports.exportBookingsCsv, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({
+    call: (a, fx) =>
+      a.query(api.reporting.exports.exportBookingsCsv, orgArg(fx)),
+    assertAllowed: (r) =>
+      expect(r).toMatchObject({
         filename: expect.any(String),
         csv: expect.any(String),
       }),
@@ -1560,12 +1254,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.reporting.exports.getOrgAnalyticsSummary",
     access: "staff",
-    call: (actor, fx) =>
-      actor.query(api.reporting.exports.getOrgAnalyticsSummary, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({
+    call: (a, fx) =>
+      a.query(api.reporting.exports.getOrgAnalyticsSummary, orgArg(fx)),
+    assertAllowed: (r) =>
+      expect(r).toMatchObject({
         totalBookings: expect.any(Number),
         totalRevenueCents: expect.any(Number),
         truncated: expect.any(Boolean),
@@ -1574,14 +1266,14 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.webhooks.endpoints.createWebhookEndpoint",
     access: "admin",
-    call: (actor, fx) =>
-      actor.mutation(api.webhooks.endpoints.createWebhookEndpoint, {
-        organizationId: fx.organizationId,
+    call: (a, fx) =>
+      a.mutation(api.webhooks.endpoints.createWebhookEndpoint, {
+        ...orgArg(fx),
         url: `https://example.org/auth-matrix-${fx.nextUnique("hook")}`,
         secret: "auth-matrix-secret-0123456789abcdefghijkl",
       }),
-    assertAllowed: (result) =>
-      expect(result).toMatchObject({
+    assertAllowed: (r) =>
+      expect(r).toMatchObject({
         endpointId: expect.any(String),
         secret: expect.any(String),
       }),
@@ -1589,37 +1281,25 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
   {
     ref: "api.webhooks.endpoints.listWebhookEndpoints",
     access: "admin",
-    call: (actor, fx) =>
-      actor.query(api.webhooks.endpoints.listWebhookEndpoints, {
-        organizationId: fx.organizationId,
-      }),
-    assertAllowed: (result) => expect(Array.isArray(result)).toBe(true),
+    call: (a, fx) =>
+      a.query(api.webhooks.endpoints.listWebhookEndpoints, orgArg(fx)),
+    assertAllowed: expectArr,
   },
 ];
 
-function isOrgScoped(endpoint: EndpointCase): boolean {
-  return ORG_SCOPED_TIERS.includes(endpoint.access);
-}
-
-function sharedEndpoints(): EndpointCase[] {
-  return MATRIX_ENDPOINTS.filter((endpoint) => !endpoint.isolated);
-}
-
-function endpointByRef(ref: string): EndpointCase {
-  const found = MATRIX_ENDPOINTS.find((endpoint) => endpoint.ref === ref);
+const isOrgScoped = (e: EndpointCase) => ORG_SCOPED_TIERS.includes(e.access);
+const sharedEndpoints = () => MATRIX_ENDPOINTS.filter((e) => !e.isolated);
+const endpointByRef = (ref: string) => {
+  const found = MATRIX_ENDPOINTS.find((e) => e.ref === ref);
   if (!found) throw new Error(`Missing runtime auth matrix endpoint: ${ref}`);
   return found;
-}
-
-function rejectionPattern(endpoint: EndpointCase): RegExp {
-  if (endpoint.access === "platform-admin") {
-    return /Forbidden: platform\.admin required/;
-  }
-  if (endpoint.access === "org-create") {
-    return /Forbidden: org\.create privilege required/;
-  }
-  return /Forbidden: insufficient-role/;
-}
+};
+const rejectionPattern = (e: EndpointCase) =>
+  e.access === "platform-admin"
+    ? /Forbidden: platform\.admin required/
+    : e.access === "org-create"
+      ? /Forbidden: org\.create privilege required/
+      : /Forbidden: insufficient-role/;
 
 async function expectRejected(
   ref: string,
@@ -1635,6 +1315,25 @@ async function expectRejected(
   expect(caught, `${ref} should reject`).toBeInstanceOf(Error);
   expect((caught as Error).message, ref).toMatch(pattern);
 }
+
+const isolatedOwnerRejections = (fx: MatrixFixture) =>
+  [
+    ["anonymous", fx.actors.anon, /Unauthenticated call/],
+    ["suspended profile", fx.actors.suspendedProfile, /Account suspended/],
+    [
+      "non-member explicit org",
+      fx.actors.nonMember,
+      /Not a member of this organization/,
+    ],
+    [
+      "member of another org",
+      fx.actors.otherOrgMember,
+      /Not a member of this organization/,
+    ],
+    ["plain member", fx.actors.member, /Forbidden: insufficient-role/],
+    ["staff", fx.actors.staff, /Forbidden: insufficient-role/],
+    ["org admin", fx.actors.orgAdmin, /Forbidden: insufficient-role/],
+  ] as const;
 
 describe("runtime authz wrapper matrix", () => {
   test("runtime matrix matches the curated contract for every endpoint and module", () => {
@@ -1670,7 +1369,7 @@ describe("runtime authz wrapper matrix", () => {
   test("publicQuery endpoints allow anonymous access and return public-only DTOs", async () => {
     const fx = await setupMatrix();
     const anon = fx.actors.anon;
-    const publicCases = PUBLIC_ENDPOINT_ALLOWLIST.map((ref) => {
+    for (const ref of PUBLIC_ENDPOINT_ALLOWLIST) {
       const contract = AUTH_MATRIX_CONTRACT[ref];
       expect(
         contract,
@@ -1680,42 +1379,34 @@ describe("runtime authz wrapper matrix", () => {
       expect(contract.wrapper, `${ref} wrapper`).toBe("publicQuery");
       expect(contract.tier, `${ref} tier`).toBe("public");
       expect(contract.runtimeCovered, `${ref} runtimeCovered`).toBe(true);
-      return endpointByRef(ref);
-    });
-    for (const endpoint of publicCases) {
+      const endpoint = endpointByRef(ref);
       expect(endpoint.access, `${endpoint.ref} runtime tier`).toBe("public");
-      const result = await endpoint.call(anon, fx);
-      endpoint.assertAllowed?.(result, fx);
+      endpoint.assertAllowed?.(await endpoint.call(anon, fx), fx);
     }
     expect(
       sharedEndpoints()
-        .filter((endpoint) => endpoint.access === "public")
-        .map((endpoint) => endpoint.ref)
+        .filter((e) => e.access === "public")
+        .map((e) => e.ref)
         .sort(compareCodePoints),
     ).toEqual([...PUBLIC_ENDPOINT_ALLOWLIST]);
 
-    // Public organization DTO: exact key set, public count only.
-    const publicOrganization = await anon.query(
+    const publicOrg = await anon.query(
       api.publishing.discovery.getPublicOrganization,
       { orgSlug: fx.orgSlug },
     );
-    expect(sortedObjectKeys(publicOrganization)).toEqual(
-      PUBLIC_ORGANIZATION_KEYS,
-    );
-    expect(publicOrganization).toMatchObject({
+    expect(sortedObjectKeys(publicOrg)).toEqual(PUBLIC_ORGANIZATION_KEYS);
+    expect(publicOrg).toMatchObject({
       name: "Auth Matrix Lab",
       slug: fx.orgSlug,
       publicEventTypeCount: 1,
     });
-    expectPublicPayloadSafe(publicOrganization, fx, "getPublicOrganization");
+    expectPublicPayloadSafe(publicOrg, fx, "getPublicOrganization");
 
-    // Public listing DTO: exact row and nested material/pricing key sets;
-    // only the public moderation-visible event type is returned.
     const publicTypes = await anon.query(
       api.publishing.discovery.listPublicEventTypes,
       { orgSlug: fx.orgSlug },
     );
-    expect(publicTypes.map((type) => type.slug)).toEqual([fx.eventTypeSlug]);
+    expect(publicTypes.map((t) => t.slug)).toEqual([fx.eventTypeSlug]);
     const publicType = publicTypes[0];
     if (!publicType) throw new Error("Missing listed public event type");
     expect(sortedObjectKeys(publicType)).toEqual(PUBLIC_EVENT_TYPE_LIST_KEYS);
@@ -1732,7 +1423,6 @@ describe("runtime authz wrapper matrix", () => {
     );
     expectPublicPayloadSafe(publicType, fx, "listPublicEventTypes row");
 
-    // Public detail DTO plus upcoming occurrence projection.
     const publicDetail = await anon.query(
       api.publishing.discovery.getPublicEventType,
       { orgSlug: fx.orgSlug, slug: fx.eventTypeSlug },
@@ -1754,8 +1444,6 @@ describe("runtime authz wrapper matrix", () => {
     expect(sortedObjectKeys(upcoming)).toEqual(PUBLIC_UPCOMING_OCCURRENCE_KEYS);
     expectPublicPayloadSafe(publicDetail, fx, "getPublicEventType public");
 
-    // Unlisted visibility is reachable only by explicit slug/id, never from
-    // listing/counts; private, moderation-hidden and archived are not exposed.
     const unlistedDetail = await anon.query(
       api.publishing.discovery.getPublicEventType,
       { orgSlug: fx.orgSlug, slug: fx.unlistedEventTypeSlug },
@@ -1769,15 +1457,17 @@ describe("runtime authz wrapper matrix", () => {
       visibility: "unlisted",
       name: "Auth Matrix Unlisted Workshop",
     });
-    expect(
-      unlistedDetail?.upcomingOccurrences.map((occurrence) => occurrence._id),
-    ).toContain(fx.unlistedOccurrenceId);
+    expect(unlistedDetail?.upcomingOccurrences.map((o) => o._id)).toContain(
+      fx.unlistedOccurrenceId,
+    );
     expectPublicPayloadSafe(unlistedDetail, fx, "getPublicEventType unlisted");
-    for (const slug of [
+
+    const hiddenSlugs = [
       fx.privateEventTypeSlug,
       fx.hiddenEventTypeSlug,
       fx.archivedEventTypeSlug,
-    ]) {
+    ];
+    for (const slug of hiddenSlugs) {
       expect(
         await anon.query(api.publishing.discovery.getPublicEventType, {
           orgSlug: fx.orgSlug,
@@ -1787,29 +1477,35 @@ describe("runtime authz wrapper matrix", () => {
       ).toBeNull();
     }
 
-    // Public occurrences: unfiltered list exposes only public visible types;
-    // explicit unlisted filter works; private/hidden/archived return nothing.
     const publicOccurrences = await anon.query(
       api.publishing.discovery.listPublicOccurrences,
       { orgSlug: fx.orgSlug },
     );
-    expect(publicOccurrences.map((row) => row._id)).toEqual([fx.occurrenceId]);
-    const publicOccurrence = publicOccurrences[0];
-    if (!publicOccurrence) throw new Error("Missing public occurrence");
-    expect(sortedObjectKeys(publicOccurrence)).toEqual(PUBLIC_OCCURRENCE_KEYS);
-    expectPublicPayloadSafe(publicOccurrence, fx, "listPublicOccurrences row");
-    const unlistedOccurrences = await anon.query(
-      api.publishing.discovery.listPublicOccurrences,
-      { orgSlug: fx.orgSlug, eventTypeId: fx.unlistedEventTypeId },
+    expect(publicOccurrences.map((r) => r._id)).toEqual([fx.occurrenceId]);
+    if (!publicOccurrences[0]) throw new Error("Missing public occurrence");
+    expect(sortedObjectKeys(publicOccurrences[0])).toEqual(
+      PUBLIC_OCCURRENCE_KEYS,
     );
-    expect(unlistedOccurrences.map((row) => row._id)).toEqual([
-      fx.unlistedOccurrenceId,
-    ]);
-    for (const eventTypeId of [
+    expectPublicPayloadSafe(
+      publicOccurrences[0],
+      fx,
+      "listPublicOccurrences row",
+    );
+    expect(
+      (
+        await anon.query(api.publishing.discovery.listPublicOccurrences, {
+          orgSlug: fx.orgSlug,
+          eventTypeId: fx.unlistedEventTypeId,
+        })
+      ).map((r) => r._id),
+    ).toEqual([fx.unlistedOccurrenceId]);
+
+    const hiddenIds = [
       fx.privateEventTypeId,
       fx.hiddenEventTypeId,
       fx.archivedEventTypeId,
-    ]) {
+    ];
+    for (const eventTypeId of hiddenIds) {
       expect(
         await anon.query(api.publishing.discovery.listPublicOccurrences, {
           orgSlug: fx.orgSlug,
@@ -1817,34 +1513,6 @@ describe("runtime authz wrapper matrix", () => {
         }),
         `listPublicOccurrences hides ${eventTypeId}`,
       ).toEqual([]);
-    }
-
-    // Public availability: explicit unlisted id is readable, while private,
-    // moderation-hidden and archived event types never expose slots.
-    const unlistedSlots = await anon.query(
-      api.bookings.availability.getBookedTimeSlots,
-      {
-        orgSlug: fx.orgSlug,
-        eventTypeId: fx.unlistedEventTypeId,
-        date: fx.occurrenceStartsAt,
-      },
-    );
-    expect(Array.isArray(unlistedSlots)).toBe(true);
-    expect(
-      unlistedSlots.some(
-        (slot) =>
-          slot.usageId === fx.unlistedOccurrenceId &&
-          slot.source === "occurrence",
-      ),
-    ).toBe(true);
-    for (const slot of unlistedSlots) {
-      expect(sortedObjectKeys(slot)).toEqual(PUBLIC_BOOKED_SLOT_KEYS);
-    }
-    for (const eventTypeId of [
-      fx.privateEventTypeId,
-      fx.hiddenEventTypeId,
-      fx.archivedEventTypeId,
-    ]) {
       expect(
         await anon.query(api.bookings.availability.getBookedTimeSlots, {
           orgSlug: fx.orgSlug,
@@ -1855,34 +1523,42 @@ describe("runtime authz wrapper matrix", () => {
       ).toEqual([]);
     }
 
-    // Public iCal: explicit public/unlisted feed works; private, hidden and
-    // archived slugs fail closed; all-types feed omits non-public types.
-    const publicIcal = await anon.query(
-      api.publishing.discovery.getPublicEventIcal,
-      { orgSlug: fx.orgSlug, eventTypeSlug: fx.eventTypeSlug },
+    const unlistedSlots = await anon.query(
+      api.bookings.availability.getBookedTimeSlots,
+      {
+        orgSlug: fx.orgSlug,
+        eventTypeId: fx.unlistedEventTypeId,
+        date: fx.occurrenceStartsAt,
+      },
     );
-    expect(sortedObjectKeys(publicIcal)).toEqual(PUBLIC_ICAL_KEYS);
-    expect(publicIcal).toMatchObject({
-      filename: `${fx.orgSlug}-${fx.eventTypeSlug}.ics`,
-      truncated: false,
-    });
-    expect(publicIcal.ics).toContain("Auth Matrix Workshop");
-    expectPublicPayloadSafe(publicIcal, fx, "getPublicEventIcal public");
-    const unlistedIcal = await anon.query(
-      api.publishing.discovery.getPublicEventIcal,
-      { orgSlug: fx.orgSlug, eventTypeSlug: fx.unlistedEventTypeSlug },
-    );
-    expect(sortedObjectKeys(unlistedIcal)).toEqual(PUBLIC_ICAL_KEYS);
-    expect(unlistedIcal.filename).toBe(
-      `${fx.orgSlug}-${fx.unlistedEventTypeSlug}.ics`,
-    );
-    expect(unlistedIcal.ics).toContain("Auth Matrix Unlisted Workshop");
-    expectPublicPayloadSafe(unlistedIcal, fx, "getPublicEventIcal unlisted");
-    for (const slug of [
-      fx.privateEventTypeSlug,
-      fx.hiddenEventTypeSlug,
-      fx.archivedEventTypeSlug,
-    ]) {
+    expectArr(unlistedSlots);
+    expect(
+      unlistedSlots.some(
+        (s) =>
+          s.usageId === fx.unlistedOccurrenceId && s.source === "occurrence",
+      ),
+    ).toBe(true);
+    for (const s of unlistedSlots) {
+      expect(sortedObjectKeys(s)).toEqual(PUBLIC_BOOKED_SLOT_KEYS);
+    }
+
+    for (const [slug, name, label] of [
+      [fx.eventTypeSlug, "Auth Matrix Workshop", "public"],
+      [fx.unlistedEventTypeSlug, "Auth Matrix Unlisted Workshop", "unlisted"],
+    ] as const) {
+      const ical = await anon.query(
+        api.publishing.discovery.getPublicEventIcal,
+        { orgSlug: fx.orgSlug, eventTypeSlug: slug },
+      );
+      expect(sortedObjectKeys(ical)).toEqual(PUBLIC_ICAL_KEYS);
+      expect(ical).toMatchObject({
+        filename: `${fx.orgSlug}-${slug}.ics`,
+        truncated: false,
+      });
+      expect(ical.ics).toContain(name);
+      expectPublicPayloadSafe(ical, fx, `getPublicEventIcal ${label}`);
+    }
+    for (const slug of hiddenSlugs) {
       await expectRejected(
         `hidden event ical ${slug}`,
         anon.query(api.publishing.discovery.getPublicEventIcal, {
@@ -1904,7 +1580,6 @@ describe("runtime authz wrapper matrix", () => {
     );
     expectPublicPayloadSafe(allIcal, fx, "getPublicEventIcal all");
 
-    // Unknown and archived organizations expose no data and cannot be probed.
     for (const orgSlug of ["missing-auth-matrix-org", fx.archivedOrgSlug]) {
       expect(
         await anon.query(api.publishing.discovery.getPublicOrganization, {
@@ -1958,61 +1633,44 @@ describe("runtime authz wrapper matrix", () => {
         endpoint.call(fx.actors.suspendedProfile, fx),
         /Account suspended/,
       );
-    }
-
-    for (const endpoint of endpoints) {
-      if (!isOrgScoped(endpoint)) continue;
-      for (const [label, actor] of [
-        ["non-member explicit org", fx.actors.nonMember],
-        ["member of another org", fx.actors.otherOrgMember],
-      ] as const) {
-        await expectRejected(
-          `${endpoint.ref} (${label})`,
-          endpoint.call(actor, fx),
-          /Not a member of this organization/,
-        );
+      if (isOrgScoped(endpoint)) {
+        for (const [label, actor] of [
+          ["non-member explicit org", fx.actors.nonMember],
+          ["member of another org", fx.actors.otherOrgMember],
+        ] as const) {
+          await expectRejected(
+            `${endpoint.ref} (${label})`,
+            endpoint.call(actor, fx),
+            /Not a member of this organization/,
+          );
+        }
+      }
+      if (endpoint.access === "authenticated") {
+        for (const [label, actor] of [
+          ["non-member", fx.actors.nonMember],
+          ["other-org member", fx.actors.otherOrgMember],
+        ] as const) {
+          if (endpoint.resourceScoped) {
+            await expectRejected(
+              `${endpoint.ref} (${label} resource gate)`,
+              endpoint.call(actor, fx),
+              /Unauthorized: you do not have access to this file/,
+            );
+          } else {
+            endpoint.assertAllowed?.(await endpoint.call(actor, fx), fx);
+          }
+        }
       }
     }
 
-    // Active profiles without org membership can use self/identity endpoints.
-    for (const endpoint of endpoints) {
-      if (endpoint.access !== "authenticated" || endpoint.resourceScoped) {
-        continue;
-      }
-      for (const actor of [fx.actors.nonMember, fx.actors.otherOrgMember]) {
-        const result = await endpoint.call(actor, fx);
-        endpoint.assertAllowed?.(result, fx);
-      }
-    }
-
-    // Resource-scoped authenticated endpoints still deny unrelated active
-    // profiles at the handler ownership gate.
-    for (const endpoint of endpoints) {
-      if (endpoint.access !== "authenticated" || !endpoint.resourceScoped) {
-        continue;
-      }
-      for (const [label, actor] of [
-        ["non-member", fx.actors.nonMember],
-        ["other-org member", fx.actors.otherOrgMember],
-      ] as const) {
-        await expectRejected(
-          `${endpoint.ref} (${label} resource gate)`,
-          endpoint.call(actor, fx),
-          /Unauthorized: you do not have access to this file/,
-        );
-      }
-    }
-
-    // org.create is a profile privilege, not org membership: the other-org
-    // owner fixture (privilege org.create) is allowed, a plain member is not.
-    const createOrg = endpointByRef(
+    const createOrgEp = endpointByRef(
       "api.identity.organizations.createOrganization",
     );
-    const created = await createOrg.call(fx.actors.otherOrgMember, fx);
-    createOrg.assertAllowed?.(created, fx);
+    createOrgEp.assertAllowed?.(
+      await createOrgEp.call(fx.actors.otherOrgMember, fx),
+      fx,
+    );
 
-    // A platform.admin org member still needs membership in the target org:
-    // explicit otherOrganizationId is denied on every org-scoped endpoint.
     const foreignFx = { ...fx, organizationId: fx.otherOrganizationId };
     for (const endpoint of endpoints) {
       if (!isOrgScoped(endpoint)) continue;
@@ -2039,113 +1697,56 @@ describe("runtime authz wrapper matrix", () => {
     const fx = await setupMatrix();
     const endpoints = sharedEndpoints();
 
-    // Plain member: member/authenticated endpoints allowed; all privileged
-    // tiers rejected with the tier's specific gate.
-    for (const endpoint of endpoints) {
-      if (endpoint.access === "public") continue;
-      if (endpoint.access === "member" || endpoint.access === "authenticated") {
-        const result = await endpoint.call(fx.actors.member, fx);
-        endpoint.assertAllowed?.(result, fx);
-      } else {
-        await expectRejected(
-          `${endpoint.ref} (member)`,
-          endpoint.call(fx.actors.member, fx),
-          rejectionPattern(endpoint),
-        );
+    const tiers: Array<[string, Actor, ReadonlyArray<AuthTier>, boolean]> = [
+      ["member", fx.actors.member, ["member", "authenticated"], false],
+      ["staff", fx.actors.staff, ["member", "authenticated", "staff"], true],
+      [
+        "org admin",
+        fx.actors.orgAdmin,
+        ["member", "authenticated", "staff", "admin"],
+        true,
+      ],
+      [
+        "owner",
+        fx.actors.owner,
+        ["member", "authenticated", "staff", "admin", "owner", "org-create"],
+        true,
+      ],
+    ];
+    for (const [label, actor, allowed, checkPrivileged] of tiers) {
+      for (const endpoint of endpoints) {
+        if (endpoint.access === "public") continue;
+        if (allowed.includes(endpoint.access)) {
+          if (
+            checkPrivileged &&
+            (endpoint.access === "member" ||
+              endpoint.access === "authenticated")
+          ) {
+            expect(
+              AUTH_MATRIX_CONTRACT[endpoint.ref]?.platformAdminAllowed,
+              `${endpoint.ref} privileged actor on ${endpoint.access}`,
+            ).toBe(true);
+          }
+          endpoint.assertAllowed?.(await endpoint.call(actor, fx), fx);
+        } else {
+          await expectRejected(
+            `${endpoint.ref} (${label})`,
+            endpoint.call(actor, fx),
+            rejectionPattern(endpoint),
+          );
+        }
       }
     }
 
-    // Staff allowed on member/authenticated/staff tiers; rejected on admin,
-    // owner, platform-admin and org-create tiers.
-    for (const endpoint of endpoints) {
-      if (endpoint.access === "public") continue;
-      if (endpoint.access === "member" || endpoint.access === "authenticated") {
-        const contract = AUTH_MATRIX_CONTRACT[endpoint.ref];
-        expect(
-          contract?.platformAdminAllowed,
-          `${endpoint.ref} privileged actor on ${endpoint.access}`,
-        ).toBe(true);
-        const result = await endpoint.call(fx.actors.staff, fx);
-        endpoint.assertAllowed?.(result, fx);
-      } else if (endpoint.access === "staff") {
-        const result = await endpoint.call(fx.actors.staff, fx);
-        endpoint.assertAllowed?.(result, fx);
-      } else {
-        await expectRejected(
-          `${endpoint.ref} (staff)`,
-          endpoint.call(fx.actors.staff, fx),
-          rejectionPattern(endpoint),
-        );
-      }
-    }
-
-    // Org admin allowed on member/authenticated/staff/admin tiers; rejected on
-    // owner-only and privilege-gated tiers (org.create/platform.admin).
-    for (const endpoint of endpoints) {
-      if (endpoint.access === "public") continue;
-      if (endpoint.access === "member" || endpoint.access === "authenticated") {
-        const contract = AUTH_MATRIX_CONTRACT[endpoint.ref];
-        expect(
-          contract?.platformAdminAllowed,
-          `${endpoint.ref} privileged actor on ${endpoint.access}`,
-        ).toBe(true);
-        const result = await endpoint.call(fx.actors.orgAdmin, fx);
-        endpoint.assertAllowed?.(result, fx);
-      } else if (endpoint.access === "staff" || endpoint.access === "admin") {
-        const result = await endpoint.call(fx.actors.orgAdmin, fx);
-        endpoint.assertAllowed?.(result, fx);
-      } else {
-        await expectRejected(
-          `${endpoint.ref} (org admin)`,
-          endpoint.call(fx.actors.orgAdmin, fx),
-          rejectionPattern(endpoint),
-        );
-      }
-    }
-
-    // Owner allowed on member/authenticated/staff/admin/owner/org-create
-    // tiers; rejected on platform-admin-only endpoints.
-    for (const endpoint of endpoints) {
-      if (endpoint.access === "public") continue;
-      if (endpoint.access === "member" || endpoint.access === "authenticated") {
-        const contract = AUTH_MATRIX_CONTRACT[endpoint.ref];
-        expect(
-          contract?.platformAdminAllowed,
-          `${endpoint.ref} privileged actor on ${endpoint.access}`,
-        ).toBe(true);
-        const result = await endpoint.call(fx.actors.owner, fx);
-        endpoint.assertAllowed?.(result, fx);
-      } else if (
-        endpoint.access === "staff" ||
-        endpoint.access === "admin" ||
-        endpoint.access === "owner" ||
-        endpoint.access === "org-create"
-      ) {
-        const result = await endpoint.call(fx.actors.owner, fx);
-        endpoint.assertAllowed?.(result, fx);
-      } else if (endpoint.access === "platform-admin") {
-        await expectRejected(
-          `${endpoint.ref} (owner)`,
-          endpoint.call(fx.actors.owner, fx),
-          rejectionPattern(endpoint),
-        );
-      }
-    }
-
-    // Expired ban is logically lifted by isSuspendedProfile(now), so flagged
-    // active-member endpoints succeed for the expired-ban actor.
-    const expiredEndpoints = endpoints.filter(
-      (endpoint) => endpoint.expiredBanAllowed,
-    );
+    const expiredEndpoints = endpoints.filter((e) => e.expiredBanAllowed);
     expect(expiredEndpoints.length).toBeGreaterThan(0);
     for (const endpoint of expiredEndpoints) {
-      const result = await endpoint.call(fx.actors.expiredBan, fx);
-      endpoint.assertAllowed?.(result, fx);
+      endpoint.assertAllowed?.(
+        await endpoint.call(fx.actors.expiredBan, fx),
+        fx,
+      );
     }
 
-    // Platform-admin org member: allowed on every member/authenticated tier
-    // (and wherever the contract records a platform-admin bypass); denied only
-    // on role-only staff checks; allowed on privilege-required endpoints.
     for (const endpoint of endpoints) {
       if (endpoint.access === "public") continue;
       const contract = AUTH_MATRIX_CONTRACT[endpoint.ref];
@@ -2156,8 +1757,10 @@ describe("runtime authz wrapper matrix", () => {
           contract.platformAdminAllowed,
           `${endpoint.ref} platform.admin allowed on ${endpoint.access}`,
         ).toBe(true);
-        const result = await endpoint.call(fx.actors.platformAdminMember, fx);
-        endpoint.assertAllowed?.(result, fx);
+        endpoint.assertAllowed?.(
+          await endpoint.call(fx.actors.platformAdminMember, fx),
+          fx,
+        );
       } else if (
         endpoint.access === "staff" &&
         !contract.platformAdminAllowed
@@ -2172,8 +1775,10 @@ describe("runtime authz wrapper matrix", () => {
           contract.platformAdminAllowed,
           `${endpoint.ref} platformAdminAllowed must allow bypass`,
         ).toBe(true);
-        const result = await endpoint.call(fx.actors.platformAdminMember, fx);
-        endpoint.assertAllowed?.(result, fx);
+        endpoint.assertAllowed?.(
+          await endpoint.call(fx.actors.platformAdminMember, fx),
+          fx,
+        );
       }
     }
   });
@@ -2207,40 +1812,16 @@ describe("runtime authz wrapper matrix", () => {
         CONVEX_DEPLOYMENT: undefined,
       },
       async () => {
-        for (const [label, actor, pattern] of [
-          ["anonymous", fx.actors.anon, /Unauthenticated call/],
-          [
-            "suspended profile",
-            fx.actors.suspendedProfile,
-            /Account suspended/,
-          ],
-          [
-            "non-member explicit org",
-            fx.actors.nonMember,
-            /Not a member of this organization/,
-          ],
-          [
-            "member of another org",
-            fx.actors.otherOrgMember,
-            /Not a member of this organization/,
-          ],
-          ["plain member", fx.actors.member, /Forbidden: insufficient-role/],
-          ["staff", fx.actors.staff, /Forbidden: insufficient-role/],
-          ["org admin", fx.actors.orgAdmin, /Forbidden: insufficient-role/],
-        ] as const) {
+        for (const [label, actor, pattern] of isolatedOwnerRejections(fx)) {
           await expectRejected(
             `${endpoint.ref} (${label})`,
             endpoint.call(actor, fx),
             pattern,
           );
         }
-        const ownerResult = await endpoint.call(fx.actors.owner, fx);
-        endpoint.assertAllowed?.(ownerResult, fx);
-        const platformAdminResult = await endpoint.call(
-          fx.actors.platformAdminMember,
-          fx,
-        );
-        endpoint.assertAllowed?.(platformAdminResult, fx);
+        for (const actor of [fx.actors.owner, fx.actors.platformAdminMember]) {
+          endpoint.assertAllowed?.(await endpoint.call(actor, fx), fx);
+        }
       },
     );
   });
@@ -2250,46 +1831,33 @@ describe("runtime authz wrapper matrix", () => {
       "api.identity.organizations.archiveOrganization",
     );
     const fx = await setupMatrix();
-    for (const [label, actor, pattern] of [
-      ["anonymous", fx.actors.anon, /Unauthenticated call/],
-      ["suspended profile", fx.actors.suspendedProfile, /Account suspended/],
-      [
-        "non-member explicit org",
-        fx.actors.nonMember,
-        /Not a member of this organization/,
-      ],
-      [
-        "member of another org",
-        fx.actors.otherOrgMember,
-        /Not a member of this organization/,
-      ],
-      ["plain member", fx.actors.member, /Forbidden: insufficient-role/],
-      ["staff", fx.actors.staff, /Forbidden: insufficient-role/],
-      ["org admin", fx.actors.orgAdmin, /Forbidden: insufficient-role/],
-    ] as const) {
+    for (const [label, actor, pattern] of isolatedOwnerRejections(fx)) {
       await expectRejected(
         `${endpoint.ref} (${label})`,
         endpoint.call(actor, fx),
         pattern,
       );
     }
-    const ownerResult = await endpoint.call(fx.actors.owner, fx);
-    endpoint.assertAllowed?.(ownerResult, fx);
-    const archived = await fx.ctx.t.run((c) =>
-      c.db.get("organizations", fx.organizationId),
-    );
-    expect(archived?.status).toBe("archived");
+    endpoint.assertAllowed?.(await endpoint.call(fx.actors.owner, fx), fx);
+    expect(
+      (await fx.ctx.t.run((c) => c.db.get("organizations", fx.organizationId)))
+        ?.status,
+    ).toBe("archived");
 
-    // platform.admin org member retains the owner-tier bypass.
     const fxPlatformAdmin = await setupMatrix();
-    const platformResult = await endpoint.call(
-      fxPlatformAdmin.actors.platformAdminMember,
+    endpoint.assertAllowed?.(
+      await endpoint.call(
+        fxPlatformAdmin.actors.platformAdminMember,
+        fxPlatformAdmin,
+      ),
       fxPlatformAdmin,
     );
-    endpoint.assertAllowed?.(platformResult, fxPlatformAdmin);
-    const archivedByPlatformAdmin = await fxPlatformAdmin.ctx.t.run((c) =>
-      c.db.get("organizations", fxPlatformAdmin.organizationId),
-    );
-    expect(archivedByPlatformAdmin?.status).toBe("archived");
+    expect(
+      (
+        await fxPlatformAdmin.ctx.t.run((c) =>
+          c.db.get("organizations", fxPlatformAdmin.organizationId),
+        )
+      )?.status,
+    ).toBe("archived");
   });
 });

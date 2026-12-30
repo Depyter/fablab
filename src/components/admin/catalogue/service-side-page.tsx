@@ -1,37 +1,15 @@
-// Service side page: full-height sheet for creating a service, viewing
-// its details, and editing it in place (mirrors the booking peek on
-// Today). Pricing is read-only here — price books are versioned and
-// managed from the Price books tab; edits save via updateEventType.
 import { api } from "@convex/_generated/api";
 import { useConvexMutation } from "@convex-dev/react-query";
-import { useQueryClient } from "@tanstack/react-query";
 import type { FunctionReturnType } from "convex/server";
 import { Pencil } from "lucide-react";
 import { type SubmitEvent, useState } from "react";
 import { toast } from "sonner";
 import { DetailItem } from "@/components/admin/shared/detail-item";
-import { cleanErrorMessage } from "@/components/admin/shared/errors";
-import { parseSelectValue } from "@/components/admin/shared/select-utils";
+import { FormActions } from "@/components/admin/shared/form-controls";
+import { useAdminAction } from "@/components/admin/shared/use-admin-action";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
-import { ScrollArea } from "@/components/ui/scroll-area";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet";
-import { Textarea } from "@/components/ui/textarea";
+import { FieldGroup } from "@/components/ui/field";
 import {
   basePriceItem,
   formatMinutes,
@@ -39,6 +17,7 @@ import {
   parsePesosToCents,
   parsePositiveInt,
 } from "./format";
+import { DetailSheet, SelectField, TextAreaField, TextField } from "./shared";
 
 export type PriceBookRow = FunctionReturnType<
   typeof api.catalog.priceBooks.listPriceBooks
@@ -50,14 +29,25 @@ export type EventTypeRow = FunctionReturnType<
   typeof api.events.eventTypes.listEventTypes
 >[number];
 
-const VISIBILITY_OPTIONS = ["public", "unlisted", "private"] as const;
-type Visibility = (typeof VISIBILITY_OPTIONS)[number];
+const VISIBILITY_CHOICES = [
+  { value: "public", label: "Public" },
+  { value: "unlisted", label: "Unlisted" },
+  { value: "private", label: "Private" },
+] as const;
+type Visibility = (typeof VISIBILITY_CHOICES)[number]["value"];
 
-const PRICE_KIND_OPTIONS = ["flat", "time"] as const;
-type PriceKind = (typeof PRICE_KIND_OPTIONS)[number];
+const PRICE_KIND_CHOICES = [
+  { value: "flat", label: "Flat (workshop)" },
+  { value: "time", label: "Time-based (fabrication)" },
+] as const;
+type PriceKind = (typeof PRICE_KIND_CHOICES)[number]["value"];
 
-const TIME_UNIT_OPTIONS = ["minute", "hour", "day"] as const;
-type TimeUnit = (typeof TIME_UNIT_OPTIONS)[number];
+const TIME_UNIT_CHOICES = [
+  { value: "minute", label: "Minute" },
+  { value: "hour", label: "Hour" },
+  { value: "day", label: "Day" },
+] as const;
+type TimeUnit = (typeof TIME_UNIT_CHOICES)[number]["value"];
 
 type NewPriceItem =
   | { itemId: string; kind: "flat"; amountCents: number }
@@ -164,13 +154,6 @@ function ServiceDetails({
   );
 }
 
-/**
- * Last-resort time zone for new/edited services. Preferences, in order:
- * the service's own zone, then the organization zone threaded in via
- * `orgTimeZone`. "Asia/Manila" is used only when neither is available
- * (a caller with no organization context) — it must not silently override
- * an organization's configured zone.
- */
 const FALLBACK_SERVICE_TIME_ZONE = "Asia/Manila";
 
 function ServiceForm({
@@ -182,7 +165,6 @@ function ServiceForm({
 }: {
   service: EventTypeRow | null;
   book: PriceBookRow | undefined;
-  /** Organization IANA zone from the caller, when available. */
   orgTimeZone?: string;
   onDone: () => void;
   onCancel: () => void;
@@ -190,7 +172,6 @@ function ServiceForm({
   const defaultTimeZone = orgTimeZone?.trim()
     ? orgTimeZone.trim()
     : FALLBACK_SERVICE_TIME_ZONE;
-  const queryClient = useQueryClient();
   const createPriceBookWithItem = useConvexMutation(
     api.catalog.priceBooks.createPriceBookWithItem,
   );
@@ -200,14 +181,12 @@ function ServiceForm({
   const updateEventType = useConvexMutation(
     api.events.eventTypes.updateEventType,
   );
+  const { pending, run } = useAdminAction();
   const isEdit = service !== null;
 
-  const [submitting, setSubmitting] = useState(false);
   const [name, setName] = useState(service?.name ?? "");
   const [slug, setSlug] = useState("");
   const [description, setDescription] = useState(service?.description ?? "");
-  // `null` means the user hasn't edited the field, so it follows the
-  // resolved default (allowing a late-loading org timezone to apply).
   const [timeZoneOverride, setTimeZoneOverride] = useState<string | null>(
     service?.timeZone ?? null,
   );
@@ -227,79 +206,7 @@ function ServiceForm({
   const [timeRatePesos, setTimeRatePesos] = useState("");
   const [unitName, setUnitName] = useState<TimeUnit>("hour");
 
-  async function saveEdit(input: {
-    trimmedName: string;
-    descriptionText: string;
-    duration: number;
-    capacity: number;
-  }) {
-    if (!service) return;
-    setSubmitting(true);
-    try {
-      await updateEventType({
-        eventTypeId: service._id,
-        name: input.trimmedName,
-        description: input.descriptionText,
-        timeZone: timeZone.trim() || defaultTimeZone,
-        durationMinutes: input.duration,
-        capacity: input.capacity,
-        visibility,
-      });
-      toast.success("Service updated", { description: input.trimmedName });
-      void queryClient.invalidateQueries();
-      onDone();
-    } catch (error) {
-      toast.error(cleanErrorMessage(error));
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function saveCreate(input: {
-    trimmedName: string;
-    descriptionText: string;
-    duration: number;
-    capacity: number;
-    resolvedSlug: string;
-    sendSlug: boolean;
-    priceItem: NewPriceItem;
-  }) {
-    setSubmitting(true);
-    try {
-      const { priceBookId } = await createPriceBookWithItem({
-        name: `${input.trimmedName} price book`,
-        currency: "PHP",
-        items: [input.priceItem],
-      });
-      await createEventType({
-        name: input.trimmedName,
-        slug: input.sendSlug ? input.resolvedSlug : undefined,
-        description: input.descriptionText,
-        timeZone: timeZone.trim() || defaultTimeZone,
-        durationMinutes: input.duration,
-        capacity: input.capacity,
-        visibility,
-        priceBookId,
-      });
-      toast.success("Service created", {
-        description: input.trimmedName,
-      });
-      void queryClient.invalidateQueries();
-      setName("");
-      setSlug("");
-      setDescription("");
-      setAmountPesos("");
-      setSetupFeePesos("");
-      setTimeRatePesos("");
-      onDone();
-    } catch (error) {
-      toast.error(cleanErrorMessage(error));
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
+  function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmedName = name.trim();
     if (!trimmedName) {
@@ -321,14 +228,24 @@ function ServiceForm({
       toast.error("Capacity must be a positive whole number");
       return;
     }
-
-    if (isEdit) {
-      await saveEdit({
-        trimmedName,
-        descriptionText,
-        duration,
-        capacity: cap,
-      });
+    if (service) {
+      void run(
+        () =>
+          updateEventType({
+            eventTypeId: service._id,
+            name: trimmedName,
+            description: descriptionText,
+            timeZone: timeZone.trim() || defaultTimeZone,
+            durationMinutes: duration,
+            capacity: cap,
+            visibility,
+          }),
+        {
+          successMessage: "Service updated",
+          successDescription: trimmedName,
+          onSuccess: onDone,
+        },
+      );
       return;
     }
 
@@ -358,112 +275,97 @@ function ServiceForm({
       };
     }
 
-    await saveCreate({
-      trimmedName,
-      descriptionText,
-      duration,
-      capacity: cap,
-      resolvedSlug,
-      sendSlug: slug.trim().length > 0,
-      priceItem,
-    });
-  }
-
-  let submitLabel = "Create service";
-  if (isEdit) {
-    submitLabel = submitting ? "Saving…" : "Save changes";
-  } else if (submitting) {
-    submitLabel = "Creating…";
+    void run(
+      async () => {
+        const { priceBookId } = await createPriceBookWithItem({
+          name: `${trimmedName} price book`,
+          currency: "PHP",
+          items: [priceItem],
+        });
+        await createEventType({
+          name: trimmedName,
+          slug: slug.trim() ? resolvedSlug : undefined,
+          description: descriptionText,
+          timeZone: timeZone.trim() || defaultTimeZone,
+          durationMinutes: duration,
+          capacity: cap,
+          visibility,
+          priceBookId,
+        });
+      },
+      {
+        successMessage: "Service created",
+        successDescription: trimmedName,
+        onSuccess: () => {
+          setName("");
+          setSlug("");
+          setDescription("");
+          setAmountPesos("");
+          setSetupFeePesos("");
+          setTimeRatePesos("");
+          onDone();
+        },
+      },
+    );
   }
 
   return (
-    <form
-      onSubmit={(event) => {
-        void handleSubmit(event);
-      }}
-      className="grid gap-4"
-    >
+    <form onSubmit={handleSubmit} className="grid gap-4">
       <FieldGroup>
-        <Field>
-          <FieldLabel htmlFor="service-name">Name</FieldLabel>
-          <Input
-            id="service-name"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            placeholder="Intro to laser cutting"
-          />
-        </Field>
+        <TextField
+          id="service-name"
+          label="Name"
+          value={name}
+          onChange={setName}
+          placeholder="Intro to laser cutting"
+        />
         {isEdit ? null : (
-          <Field>
-            <FieldLabel htmlFor="service-slug">Slug (optional)</FieldLabel>
-            <Input
-              id="service-slug"
-              value={slug}
-              onChange={(event) => setSlug(event.target.value)}
-              placeholder="Auto-generated from name"
-            />
-          </Field>
-        )}
-        <Field>
-          <FieldLabel htmlFor="service-description">Description</FieldLabel>
-          <Textarea
-            id="service-description"
-            value={description}
-            onChange={(event) => setDescription(event.target.value)}
-            placeholder="What participants get and make…"
+          <TextField
+            id="service-slug"
+            label="Slug (optional)"
+            value={slug}
+            onChange={setSlug}
+            placeholder="Auto-generated from name"
           />
-        </Field>
+        )}
+        <TextAreaField
+          id="service-description"
+          label="Description"
+          value={description}
+          onChange={setDescription}
+          placeholder="What participants get and make…"
+        />
         <div className="grid grid-cols-2 gap-3">
-          <Field>
-            <FieldLabel htmlFor="service-duration">
-              Duration (minutes)
-            </FieldLabel>
-            <Input
-              id="service-duration"
-              inputMode="numeric"
-              value={durationMinutes}
-              onChange={(event) => setDurationMinutes(event.target.value)}
-            />
-          </Field>
-          <Field>
-            <FieldLabel htmlFor="service-capacity">Capacity</FieldLabel>
-            <Input
-              id="service-capacity"
-              inputMode="numeric"
-              value={capacity}
-              onChange={(event) => setCapacity(event.target.value)}
-            />
-          </Field>
+          <TextField
+            id="service-duration"
+            label="Duration (minutes)"
+            inputMode="numeric"
+            value={durationMinutes}
+            onChange={setDurationMinutes}
+          />
+          <TextField
+            id="service-capacity"
+            label="Capacity"
+            inputMode="numeric"
+            value={capacity}
+            onChange={setCapacity}
+          />
         </div>
         <div className="grid grid-cols-2 gap-3">
-          <Field>
-            <FieldLabel htmlFor="service-timezone">Time zone</FieldLabel>
-            <Input
-              id="service-timezone"
-              value={timeZone}
-              onChange={(event) => setTimeZoneOverride(event.target.value)}
-            />
-          </Field>
-          <Field>
-            <FieldLabel htmlFor="service-visibility">Visibility</FieldLabel>
-            <Select
-              value={visibility}
-              onValueChange={(value) =>
-                setVisibility(
-                  parseSelectValue(value, VISIBILITY_OPTIONS, "public"),
-                )
-              }
-            >
-              <SelectTrigger id="service-visibility">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="public">Public</SelectItem>
-                <SelectItem value="unlisted">Unlisted</SelectItem>
-                <SelectItem value="private">Private</SelectItem>
-              </SelectContent>
-            </Select>
-          </Field>
+          <TextField
+            id="service-timezone"
+            label="Time zone"
+            value={timeZone}
+            onChange={setTimeZoneOverride}
+          />
+          <SelectField
+            id="service-visibility"
+            label="Visibility"
+            value={visibility}
+            onValueChange={setVisibility}
+            options={VISIBILITY_CHOICES}
+            fallback="public"
+          />
         </div>
         {isEdit ? (
           <p className="text-sm text-muted-foreground">
@@ -472,122 +374,64 @@ function ServiceForm({
           </p>
         ) : (
           <>
-            <Field>
-              <FieldLabel htmlFor="service-kind">Price kind</FieldLabel>
-              <Select
-                value={kind}
-                onValueChange={(value) =>
-                  setKind(parseSelectValue(value, PRICE_KIND_OPTIONS, "flat"))
-                }
-              >
-                <SelectTrigger id="service-kind">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="flat">Flat (workshop)</SelectItem>
-                  <SelectItem value="time">Time-based (fabrication)</SelectItem>
-                </SelectContent>
-              </Select>
-            </Field>
+            <SelectField
+              id="service-kind"
+              label="Price kind"
+              value={kind}
+              onValueChange={setKind}
+              options={PRICE_KIND_CHOICES}
+              fallback="flat"
+            />
             {kind === "flat" ? (
-              <Field>
-                <FieldLabel htmlFor="service-amount">Amount (₱)</FieldLabel>
-                <Input
-                  id="service-amount"
-                  inputMode="decimal"
-                  value={amountPesos}
-                  onChange={(event) => setAmountPesos(event.target.value)}
-                  placeholder="500.00"
-                />
-              </Field>
+              <TextField
+                id="service-amount"
+                label="Amount (₱)"
+                inputMode="decimal"
+                value={amountPesos}
+                onChange={setAmountPesos}
+                placeholder="500.00"
+              />
             ) : (
               <>
                 <div className="grid grid-cols-2 gap-3">
-                  <Field>
-                    <FieldLabel htmlFor="service-setup">
-                      Setup fee (₱)
-                    </FieldLabel>
-                    <Input
-                      id="service-setup"
-                      inputMode="decimal"
-                      value={setupFeePesos}
-                      onChange={(event) => setSetupFeePesos(event.target.value)}
-                      placeholder="100.00"
-                    />
-                  </Field>
-                  <Field>
-                    <FieldLabel htmlFor="service-rate">Rate (₱)</FieldLabel>
-                    <Input
-                      id="service-rate"
-                      inputMode="decimal"
-                      value={timeRatePesos}
-                      onChange={(event) => setTimeRatePesos(event.target.value)}
-                      placeholder="250.00"
-                    />
-                  </Field>
+                  <TextField
+                    id="service-setup"
+                    label="Setup fee (₱)"
+                    inputMode="decimal"
+                    value={setupFeePesos}
+                    onChange={setSetupFeePesos}
+                    placeholder="100.00"
+                  />
+                  <TextField
+                    id="service-rate"
+                    label="Rate (₱)"
+                    inputMode="decimal"
+                    value={timeRatePesos}
+                    onChange={setTimeRatePesos}
+                    placeholder="250.00"
+                  />
                 </div>
-                <Field>
-                  <FieldLabel htmlFor="service-unit">Rate per</FieldLabel>
-                  <Select
-                    value={unitName}
-                    onValueChange={(value) =>
-                      setUnitName(
-                        parseSelectValue(value, TIME_UNIT_OPTIONS, "hour"),
-                      )
-                    }
-                  >
-                    <SelectTrigger id="service-unit">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="minute">Minute</SelectItem>
-                      <SelectItem value="hour">Hour</SelectItem>
-                      <SelectItem value="day">Day</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </Field>
+                <SelectField
+                  id="service-unit"
+                  label="Rate per"
+                  value={unitName}
+                  onValueChange={setUnitName}
+                  options={TIME_UNIT_CHOICES}
+                  fallback="hour"
+                />
               </>
             )}
           </>
         )}
       </FieldGroup>
-      <div className="flex flex-wrap justify-end gap-2">
-        <Button
-          type="button"
-          variant="outline"
-          onClick={onCancel}
-          disabled={submitting}
-        >
-          Cancel
-        </Button>
-        <Button type="submit" disabled={submitting}>
-          {submitLabel}
-        </Button>
-      </div>
+      <FormActions
+        pending={pending}
+        submitLabel={isEdit ? "Save changes" : "Create service"}
+        pendingLabel={isEdit ? "Saving…" : "Creating…"}
+        onCancel={onCancel}
+      />
     </form>
   );
-}
-
-function serviceSheetTitle(
-  service: EventTypeRow | null | undefined,
-  editing: boolean,
-): string {
-  if (!service) return "New service";
-  if (editing) return "Edit service";
-  return service.name;
-}
-
-function serviceSheetDescription(
-  service: EventTypeRow | null | undefined,
-  editing: boolean,
-): string {
-  if (!service) {
-    return "Creates a price book with one price item, then the service linked to it. Images are not supported in this version yet.";
-  }
-  if (editing) {
-    return "Update the service details. Pricing is managed from the Price books tab.";
-  }
-  return "Service details and pricing.";
 }
 
 export function ServiceSidePage({
@@ -601,11 +445,6 @@ export function ServiceSidePage({
   onOpenChange: (open: boolean) => void;
   service?: EventTypeRow | null;
   book?: PriceBookRow;
-  /**
-   * Organization IANA zone used as the default for a service without its
-   * own zone. Optional: when unavailable the form keeps its documented
-   * "Asia/Manila" last-resort fallback.
-   */
   orgTimeZone?: string;
 }) {
   const [editing, setEditing] = useState(false);
@@ -617,41 +456,42 @@ export function ServiceSidePage({
     else setEditing(false);
   }
 
+  const title = !service
+    ? "New service"
+    : isEditing
+      ? "Edit service"
+      : service.name;
+  const description = !service
+    ? "Creates a price book with one price item, then the service linked to it. Images are not supported in this version yet."
+    : isEditing
+      ? "Update the service details. Pricing is managed from the Price books tab."
+      : "Service details and pricing.";
+
   return (
-    <Sheet
+    <DetailSheet
       open={open}
       onOpenChange={(next) => {
         if (!next) setEditing(false);
         onOpenChange(next);
       }}
+      title={title}
+      description={description}
     >
-      <SheetContent side="right" wide className="flex flex-col">
-        <SheetHeader>
-          <SheetTitle>{serviceSheetTitle(service, isEditing)}</SheetTitle>
-          <SheetDescription>
-            {serviceSheetDescription(service, isEditing)}
-          </SheetDescription>
-        </SheetHeader>
-        <ScrollArea className="min-h-0 flex-1">
-          <div className="px-4 pb-4 sm:px-6 sm:pb-6">
-            {service && !isEditing ? (
-              <ServiceDetails
-                service={service}
-                book={book}
-                onEdit={() => setEditing(true)}
-              />
-            ) : (
-              <ServiceForm
-                service={service ?? null}
-                book={book}
-                orgTimeZone={orgTimeZone}
-                onDone={closeForm}
-                onCancel={closeForm}
-              />
-            )}
-          </div>
-        </ScrollArea>
-      </SheetContent>
-    </Sheet>
+      {service && !isEditing ? (
+        <ServiceDetails
+          service={service}
+          book={book}
+          onEdit={() => setEditing(true)}
+        />
+      ) : (
+        <ServiceForm
+          service={service ?? null}
+          book={book}
+          orgTimeZone={orgTimeZone}
+          onDone={closeForm}
+          onCancel={closeForm}
+        />
+      )}
+    </DetailSheet>
   );
 }

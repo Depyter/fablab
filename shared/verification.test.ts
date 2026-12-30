@@ -1,9 +1,5 @@
-// Property-based verification of the Phase 0 kernel invariants.
-// These are sampled checks (fast-check shrinks failures to minimal cases);
-// the exhaustive finite-space checks live in kernel.test.ts.
-// The tax/rounding properties below verify exact round-half-up basis-point
-// arithmetic; the boundary tests assert unsafe overflow paths throw instead
-// of returning non-safe integers.
+// Property-based verification of Phase 0 kernel invariants (fast-check
+// shrinks failures; exhaustive finite-space checks live in kernel.test.ts).
 import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
@@ -13,8 +9,13 @@ import {
   type Coupon,
   computeRefund,
   isCents,
+  type MaterialLine,
   overlaps,
+  type PriceBook,
+  type PriceItem,
+  type QuoteSelection,
   quotePriceBook,
+  type TimeUnit,
   taxExclusiveCents,
 } from "./index";
 import {
@@ -27,23 +28,54 @@ import {
 const RUNS = { numRuns: 250, seed: 20260502 };
 const BOUNDARY_RUNS = { numRuns: 150, seed: 20261224 };
 const MAX = Number.MAX_SAFE_INTEGER;
-
-const isSafeNonNegInt = (value: number): boolean =>
-  Number.isSafeInteger(value) && value >= 0;
-
-/** Exact non-negative round-half-up rational oracle using BigInt. */
-function roundHalfUpRational(numerator: bigint, denominator: bigint): number {
-  const quotient = numerator / denominator;
-  const remainder = numerator % denominator;
-  return Number(quotient + (remainder * 2n >= denominator ? 1n : 0n));
+const safeNonNeg = (v: number) => Number.isSafeInteger(v) && v >= 0;
+const eq = (actual: unknown, expected: unknown) =>
+  expect(actual).toEqual(expected);
+const throws = (fn: () => unknown, pattern?: RegExp | string) =>
+  expect(fn).toThrow(pattern);
+function roundHalfUp(numerator: bigint, denominator: bigint): number {
+  const q = numerator / denominator;
+  return Number(q + ((numerator % denominator) * 2n >= denominator ? 1n : 0n));
 }
-
-const flatBook = (amountCents: number) => ({
+const mat = (unitPriceCents: number, quantityMilli: number): MaterialLine => ({
+  unitPriceCents,
+  quantityMilli,
+});
+const sel = (
+  itemId: string,
+  extra: Partial<Omit<QuoteSelection, "itemId">> = {},
+): QuoteSelection => ({ itemId, ...extra });
+const book = (items: PriceItem[]): PriceBook => ({
   id: "t",
   currency: "PHP",
-  items: [{ id: "x", kind: "flat" as const, amountCents }],
+  items,
 });
-
+const flatItem = (amountCents: number, id = "x"): PriceItem => ({
+  id,
+  kind: "flat",
+  amountCents,
+});
+const timeItem = (
+  setupFeeCents: number,
+  timeRateCents: number,
+  unitName: TimeUnit = "hour",
+  id = "t",
+): PriceItem => ({ id, kind: "time", setupFeeCents, timeRateCents, unitName });
+const flatBook = (amountCents: number) => book([flatItem(amountCents)]);
+const timeBook = (rateCents: number) =>
+  book([timeItem(0, rateCents, "hour", "x")]);
+type Request = Parameters<typeof quotePriceBook>[1];
+const quoteFlat = (amountCents: number, request: Partial<Request> = {}) =>
+  quotePriceBook(flatBook(amountCents), {
+    selections: [sel("x")],
+    ...request,
+  });
+const refund = (
+  paidCents: number,
+  eventStartTime: number,
+  now: number,
+  tiers: Array<{ minMinutesBefore: number; refundBp: number }>,
+) => computeRefund({ paidCents, eventStartTime, now, tiers });
 function quoteNumbersAreSafe(q: ReturnType<typeof quotePriceBook>): boolean {
   const scalar = [
     q.exponent,
@@ -59,22 +91,23 @@ function quoteNumbersAreSafe(q: ReturnType<typeof quotePriceBook>): boolean {
     q.depositCents,
     q.balanceDueCents,
   ];
-  if (!scalar.every(isSafeNonNegInt)) return false;
-  return q.lines.every(
-    (l) =>
-      Number.isSafeInteger(l.quantity) &&
-      l.quantity >= 1 &&
-      [
-        l.baseFeeCents,
-        l.timeCostCents,
-        l.materialCostCents,
-        l.lineTotalCents,
-      ].every(isSafeNonNegInt),
+  return (
+    scalar.every(safeNonNeg) &&
+    q.lines.every(
+      (l) =>
+        Number.isSafeInteger(l.quantity) &&
+        l.quantity >= 1 &&
+        [
+          l.baseFeeCents,
+          l.timeCostCents,
+          l.materialCostCents,
+          l.lineTotalCents,
+        ].every(safeNonNeg),
+    )
   );
 }
-
 describe("kernel properties (fast-check)", () => {
-  it("lab day bounds always contain the instant and round-trip the key", async () => {
+  it("lab day bounds, pricing total, discount/deposit, and overlap invariants", async () => {
     await fc.assert(
       fc.property(fc.integer({ min: 0, max: 2 ** 41 }), (ts) => {
         const { start, endExclusive } = labDayBounds(ts);
@@ -87,9 +120,6 @@ describe("kernel properties (fast-check)", () => {
       }),
       RUNS,
     );
-  });
-
-  it("pricing: total = setup + time + materials, all safe non-negative integers", async () => {
     await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000 }),
@@ -107,35 +137,27 @@ describe("kernel properties (fast-check)", () => {
             bookingDurationMinutes: minutes,
             materialCostCents: material,
           });
-          const parts = [
-            r.setupFeeCents,
-            r.timeCostCents,
-            r.materialCostCents,
-            r.totalCents,
-          ];
           return (
             r.totalCents ===
               r.setupFeeCents + r.timeCostCents + r.materialCostCents &&
-            parts.every((v) => Number.isSafeInteger(v) && v >= 0)
+            [
+              r.setupFeeCents,
+              r.timeCostCents,
+              r.materialCostCents,
+              r.totalCents,
+            ].every(safeNonNeg)
           );
         },
       ),
       RUNS,
     );
-  });
-
-  it("quote engine: discount/deposit never exceed their bases; balances reconcile", async () => {
     await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000 }),
         fc.integer({ min: 0, max: 10_000 }),
         fc.integer({ min: 0, max: 10_000 }),
         (amount, discountBp, depositBp) => {
-          const q = quotePriceBook(flatBook(amount), {
-            selections: [{ itemId: "x" }],
-            discountBp,
-            depositBp,
-          });
+          const q = quoteFlat(amount, { discountBp, depositBp });
           return (
             q.discountBp === discountBp &&
             q.depositBp === depositBp &&
@@ -152,9 +174,6 @@ describe("kernel properties (fast-check)", () => {
       ),
       RUNS,
     );
-  });
-
-  it("overlap is symmetric and matches the half-open definition", async () => {
     await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 100_000 }),
@@ -173,8 +192,7 @@ describe("kernel properties (fast-check)", () => {
       ),
       RUNS,
     );
-    // T4 concrete boundary: touching half-open intervals are disjoint, while
-    // sharing one integer point is an overlap.
+    // T4 concrete boundary: touching half-open intervals are disjoint.
     expect(
       overlaps({ startTime: 10, endTime: 20 }, { startTime: 20, endTime: 30 }),
     ).toBe(false);
@@ -183,24 +201,28 @@ describe("kernel properties (fast-check)", () => {
     ).toBe(true);
   });
 });
-
 describe("money rounding primitives (Z3 T1/T5 linkage)", () => {
-  it("applyBasisPoints/taxExclusiveCents: round-half-up examples and bounds", () => {
-    expect(applyBasisPoints(0, 0)).toBe(0);
-    expect(applyBasisPoints(1, 5_000)).toBe(1); // 0.5 rounds up
-    expect(applyBasisPoints(3, 5_000)).toBe(2); // 1.5 rounds up
-    expect(applyBasisPoints(9_999, 5_000)).toBe(5_000); // 4999.5 -> 5000
-    expect(applyBasisPoints(123_456, 0)).toBe(0);
-    expect(applyBasisPoints(123_456, 10_000)).toBe(123_456);
-    expect(taxExclusiveCents(0, 100_000)).toBe(0);
-    expect(taxExclusiveCents(1, 5_000)).toBe(1);
-    expect(taxExclusiveCents(100, 1_200)).toBe(12);
-    expect(taxExclusiveCents(50, 500)).toBe(3); // 2.5 rounds up
-    expect(taxExclusiveCents(100, 10_000)).toBe(100);
-    expect(taxExclusiveCents(100, 100_000)).toBe(1_000);
-  });
-
-  it("property: applyBasisPoints satisfies the Z3 T1 rounding characterization", async () => {
+  it("basis-point examples and exact rounding properties", async () => {
+    for (const [amount, bp, expected] of [
+      [0, 0, 0],
+      [1, 5_000, 1],
+      [3, 5_000, 2],
+      [9_999, 5_000, 5_000],
+      [123_456, 0, 0],
+      [123_456, 10_000, 123_456],
+    ] as const) {
+      expect(applyBasisPoints(amount, bp)).toBe(expected);
+    }
+    for (const [net, bp, expected] of [
+      [0, 100_000, 0],
+      [1, 5_000, 1],
+      [100, 1_200, 12],
+      [50, 500, 3],
+      [100, 10_000, 100],
+      [100, 100_000, 1_000],
+    ] as const) {
+      expect(taxExclusiveCents(net, bp)).toBe(expected);
+    }
     await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000_000 }),
@@ -210,7 +232,7 @@ describe("money rounding primitives (Z3 T1/T5 linkage)", () => {
           const product = amount * bp;
           const scaled = d * 10_000;
           return (
-            isSafeNonNegInt(d) &&
+            safeNonNeg(d) &&
             d <= amount &&
             product >= scaled - 5_000 &&
             product < scaled + 5_000
@@ -219,9 +241,6 @@ describe("money rounding primitives (Z3 T1/T5 linkage)", () => {
       ),
       RUNS,
     );
-  });
-
-  it("property: taxExclusiveCents is non-negative and matches the rounding characterization", async () => {
     await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000_000 }),
@@ -231,7 +250,7 @@ describe("money rounding primitives (Z3 T1/T5 linkage)", () => {
           const product = net * bp;
           const scaled = tax * 10_000;
           return (
-            isSafeNonNegInt(tax) &&
+            safeNonNeg(tax) &&
             product >= scaled - 5_000 &&
             product < scaled + 5_000 &&
             (bp > 10_000 || tax <= net)
@@ -240,16 +259,12 @@ describe("money rounding primitives (Z3 T1/T5 linkage)", () => {
       ),
       RUNS,
     );
-  });
-
-  it("property: inclusive tax stays in [0, net]; exclusive adds tax on top (T5)", async () => {
     await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000 }),
         fc.integer({ min: 0, max: 100_000 }),
         (net, taxBp) => {
-          const inclusive = quotePriceBook(flatBook(net), {
-            selections: [{ itemId: "x" }],
+          const inclusive = quoteFlat(net, {
             tax: { rateBp: taxBp, inclusive: true },
           });
           const product = inclusive.netCents * taxBp;
@@ -268,16 +283,12 @@ describe("money rounding primitives (Z3 T1/T5 linkage)", () => {
       ),
       RUNS,
     );
-
     await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000 }),
         fc.integer({ min: 0, max: 100_000 }),
         (net, taxBp) => {
-          const exclusive = quotePriceBook(flatBook(net), {
-            selections: [{ itemId: "x" }],
-            tax: { rateBp: taxBp },
-          });
+          const exclusive = quoteFlat(net, { tax: { rateBp: taxBp } });
           const product = exclusive.netCents * taxBp;
           const scaled = exclusive.taxCents * 10_000;
           return (
@@ -293,116 +304,74 @@ describe("money rounding primitives (Z3 T1/T5 linkage)", () => {
       { numRuns: 200, seed: 20261225 },
     );
   });
-
-  it("explicit: tax/discount/deposit basis-point boundaries and T5 edge cases", () => {
-    const inclusive = quotePriceBook(flatBook(10_000), {
-      selections: [{ itemId: "x" }],
+  it("tax/discount/deposit boundaries and time rounding regression", () => {
+    const inclusive = quoteFlat(10_000, {
       tax: { rateBp: 1_200, inclusive: true },
     });
-    expect(inclusive.netCents).toBe(10_000);
-    expect(inclusive.taxCents).toBe(1_071);
-    expect(inclusive.totalCents).toBe(10_000);
-
-    const exclusive = quotePriceBook(flatBook(10_000), {
-      selections: [{ itemId: "x" }],
-      tax: { rateBp: 1_200 },
+    expect(inclusive).toMatchObject({
+      netCents: 10_000,
+      taxCents: 1_071,
+      totalCents: 10_000,
     });
-    expect(exclusive.netCents).toBe(10_000);
-    expect(exclusive.taxCents).toBe(1_200);
-    expect(exclusive.totalCents).toBe(11_200);
-
-    // taxBp domain is [0, 100000]; 100000 is valid and inclusive stays <= net.
-    const maxInclusive = quotePriceBook(flatBook(100), {
-      selections: [{ itemId: "x" }],
+    expect(quoteFlat(10_000, { tax: { rateBp: 1_200 } })).toMatchObject({
+      netCents: 10_000,
+      taxCents: 1_200,
+      totalCents: 11_200,
+    });
+    const maxInclusive = quoteFlat(100, {
       tax: { rateBp: 100_000, inclusive: true },
     });
-    expect(maxInclusive.taxCents).toBe(91); // round(100 * 100000 / 110000)
+    expect(maxInclusive.taxCents).toBe(91);
     expect(maxInclusive.taxCents).toBeLessThanOrEqual(maxInclusive.netCents);
     expect(maxInclusive.totalCents).toBe(100);
-
-    const maxExclusive = quotePriceBook(flatBook(100), {
-      selections: [{ itemId: "x" }],
-      tax: { rateBp: 100_000 },
+    expect(quoteFlat(100, { tax: { rateBp: 100_000 } })).toMatchObject({
+      taxCents: 1_000,
+      totalCents: 1_100,
     });
-    expect(maxExclusive.taxCents).toBe(1_000);
-    expect(maxExclusive.totalCents).toBe(1_100);
-
     expect(
-      quotePriceBook(flatBook(100), {
-        selections: [{ itemId: "x" }],
-        discountBp: 10_000,
-        depositBp: 10_000,
-      }).discountCents,
+      quoteFlat(100, { discountBp: 10_000, depositBp: 10_000 }).discountCents,
     ).toBe(100);
-
     for (const badTax of [-1, 100_001, 1.5, Number.NaN]) {
-      expect(() =>
-        quotePriceBook(flatBook(100), {
-          selections: [{ itemId: "x" }],
-          tax: { rateBp: badTax },
-        }),
-      ).toThrow(/tax rateBp/);
+      throws(() => quoteFlat(100, { tax: { rateBp: badTax } }), /tax rateBp/);
     }
     for (const badBp of [-1, 10_001, 1.5]) {
-      expect(() =>
-        quotePriceBook(flatBook(100), {
-          selections: [{ itemId: "x" }],
-          discountBp: badBp,
-        }),
-      ).toThrow(/discountBp/);
-      expect(() =>
-        quotePriceBook(flatBook(100), {
-          selections: [{ itemId: "x" }],
-          depositBp: badBp,
-        }),
-      ).toThrow(/depositBp/);
+      throws(() => quoteFlat(100, { discountBp: badBp }), /discountBp/);
+      throws(() => quoteFlat(100, { depositBp: badBp }), /depositBp/);
+    }
+    for (const [rate, minutes, expected] of [
+      [150, 11, 28],
+      [90, 21, 32],
+    ] as const) {
+      expect(
+        derivePricing({
+          servicePricing: {
+            type: "FABRICATION",
+            setupFeeCents: 0,
+            unitName: "hour",
+            timeRateCents: rate,
+          },
+          bookingDurationMinutes: minutes,
+        }).timeCostCents,
+      ).toBe(expected);
+      const q = quotePriceBook(timeBook(rate), {
+        selections: [sel("x", { durationMinutes: minutes })],
+      });
+      expect(q.lines[0]?.timeCostCents).toBe(expected);
+      expect(q.totalCents).toBe(expected);
     }
   });
-
-  it("explicit: time rounding regression (11 min @150/hr = 28, 21 min @90/hr = 32)", () => {
-    const fab = (rateCents: number) => ({
-      type: "FABRICATION" as const,
-      setupFeeCents: 0,
-      unitName: "hour" as const,
-      timeRateCents: rateCents,
-    });
-    expect(
-      derivePricing({ servicePricing: fab(150), bookingDurationMinutes: 11 })
-        .timeCostCents,
-    ).toBe(28);
-    expect(
-      derivePricing({ servicePricing: fab(90), bookingDurationMinutes: 21 })
-        .timeCostCents,
-    ).toBe(32);
-
-    const timeBook = (rateCents: number) => ({
-      id: "t",
-      currency: "PHP",
-      items: [
-        {
-          id: "x",
-          kind: "time" as const,
-          setupFeeCents: 0,
-          timeRateCents: rateCents,
-          unitName: "hour" as const,
-        },
-      ],
-    });
-    const q11 = quotePriceBook(timeBook(150), {
-      selections: [{ itemId: "x", durationMinutes: 11 }],
-    });
-    const q21 = quotePriceBook(timeBook(90), {
-      selections: [{ itemId: "x", durationMinutes: 21 }],
-    });
-    expect(q11.lines[0]?.timeCostCents).toBe(28);
-    expect(q11.totalCents).toBe(28);
-    expect(q21.lines[0]?.timeCostCents).toBe(32);
-    expect(q21.totalCents).toBe(32);
-  });
 });
-
 describe("pricing engine properties and boundaries", () => {
-  it("property: flat quantity line totals sum to subtotal", async () => {
+  const couponSpec = fc.record({
+    kind: fc.constantFrom("percent" as const, "fixed" as const),
+    percentBp: fc.integer({ min: 0, max: 10_000 }),
+    fixedCents: fc.integer({ min: 0, max: 1_000_000 }),
+    minSubtotalCents: fc.integer({ min: 0, max: 1_000_000 }),
+    maxDiscountCents: fc.option(fc.integer({ min: 0, max: 1_000_000 }), {
+      nil: undefined,
+    }),
+  });
+  it("flat/time/material/coupon/refund/allocation properties", async () => {
     await fc.assert(
       fc.property(
         fc.array(
@@ -413,21 +382,16 @@ describe("pricing engine properties and boundaries", () => {
           { minLength: 1, maxLength: 6 },
         ),
         (specs) => {
-          const book = {
-            id: "t",
-            currency: "PHP",
-            items: specs.map(([amountCents], i) => ({
-              id: `i${i}`,
-              kind: "flat" as const,
-              amountCents,
-            })),
-          };
-          const q = quotePriceBook(book, {
-            selections: specs.map(([, quantity], i) => ({
-              itemId: `i${i}`,
-              quantity,
-            })),
-          });
+          const q = quotePriceBook(
+            book(
+              specs.map(([amountCents], i) => flatItem(amountCents, `i${i}`)),
+            ),
+            {
+              selections: specs.map(([, quantity], i) =>
+                sel(`i${i}`, { quantity }),
+              ),
+            },
+          );
           const expectedTotal = specs.reduce(
             (sum, [amountCents, quantity]) => sum + amountCents * quantity,
             0,
@@ -455,9 +419,6 @@ describe("pricing engine properties and boundaries", () => {
       ),
       RUNS,
     );
-  });
-
-  it("property: flat/time quote lines decompose and sum into subtotal", async () => {
     await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000 }),
@@ -474,53 +435,34 @@ describe("pricing engine properties and boundaries", () => {
           { maxLength: 4 },
         ),
         (flatAmount, flatQty, setup, rate, minutes, timeQty, materialSpecs) => {
-          const materials = materialSpecs.map(
-            ([unitPriceCents, quantityMilli]) => ({
-              unitPriceCents,
-              quantityMilli,
-            }),
+          const materials = materialSpecs.map(([u, q]) => mat(u, q));
+          const q = quotePriceBook(
+            book([
+              flatItem(flatAmount, "flat"),
+              timeItem(setup, rate, "hour", "time"),
+            ]),
+            {
+              selections: [
+                sel("flat", { quantity: flatQty, materials }),
+                sel("time", {
+                  quantity: timeQty,
+                  durationMinutes: minutes,
+                  materials,
+                }),
+              ],
+            },
           );
-          const book = {
-            id: "t",
-            currency: "PHP",
-            items: [
-              {
-                id: "flat",
-                kind: "flat" as const,
-                amountCents: flatAmount,
-              },
-              {
-                id: "time",
-                kind: "time" as const,
-                setupFeeCents: setup,
-                timeRateCents: rate,
-                unitName: "hour" as const,
-              },
-            ],
-          };
-          const q = quotePriceBook(book, {
-            selections: [
-              { itemId: "flat", quantity: flatQty, materials },
-              {
-                itemId: "time",
-                quantity: timeQty,
-                durationMinutes: minutes,
-                materials,
-              },
-            ],
-          });
           if (!quoteNumbersAreSafe(q)) return false;
           const expectedMaterial = materials.reduce(
             (sum, m) =>
               sum +
-              roundHalfUpRational(
+              roundHalfUp(
                 BigInt(m.unitPriceCents) * BigInt(m.quantityMilli),
                 1_000n,
               ),
             0,
           );
-          const flatLine = q.lines[0];
-          const timeLine = q.lines[1];
+          const [flatLine, timeLine] = q.lines;
           if (!flatLine || !timeLine || q.lines.length !== 2) return false;
           return (
             flatLine.itemId === "flat" &&
@@ -540,9 +482,6 @@ describe("pricing engine properties and boundaries", () => {
       ),
       RUNS,
     );
-  });
-
-  it("property: material costs sum per selection and remain safe", async () => {
     await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000 }),
@@ -554,19 +493,14 @@ describe("pricing engine properties and boundaries", () => {
           { minLength: 0, maxLength: 6 },
         ),
         (amount, materialSpecs) => {
-          const materials = materialSpecs.map(
-            ([unitPriceCents, quantityMilli]) => ({
-              unitPriceCents,
-              quantityMilli,
-            }),
-          );
-          const q = quotePriceBook(flatBook(amount), {
-            selections: [{ itemId: "x", materials }],
+          const materials = materialSpecs.map(([u, q]) => mat(u, q));
+          const q = quoteFlat(amount, {
+            selections: [sel("x", { materials })],
           });
           const expected = materials.reduce(
             (sum, m) =>
               sum +
-              roundHalfUpRational(
+              roundHalfUp(
                 BigInt(m.unitPriceCents) * BigInt(m.quantityMilli),
                 1_000n,
               ),
@@ -584,18 +518,6 @@ describe("pricing engine properties and boundaries", () => {
       ),
       { numRuns: 200, seed: 20261226 },
     );
-  });
-
-  it("property: coupons never exceed subtotal; stacked sum is capped sum of singles", async () => {
-    const couponSpec = fc.record({
-      kind: fc.constantFrom("percent" as const, "fixed" as const),
-      percentBp: fc.integer({ min: 0, max: 10_000 }),
-      fixedCents: fc.integer({ min: 0, max: 1_000_000 }),
-      minSubtotalCents: fc.integer({ min: 0, max: 1_000_000 }),
-      maxDiscountCents: fc.option(fc.integer({ min: 0, max: 1_000_000 }), {
-        nil: undefined,
-      }),
-    });
     await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000 }),
@@ -613,23 +535,18 @@ describe("pricing engine properties and boundaries", () => {
               ? { ...common, kind: "percent", valueBp: spec.percentBp }
               : { ...common, kind: "fixed", amountCents: spec.fixedCents };
           });
-          const book = flatBook(amount);
+          const b = flatBook(amount);
           const singleDiscounts = coupons.map(
             (coupon) =>
-              quotePriceBook(book, {
-                selections: [{ itemId: "x" }],
-                coupons: [coupon],
-              }).couponDiscountCents,
+              quotePriceBook(b, { selections: [sel("x")], coupons: [coupon] })
+                .couponDiscountCents,
           );
-          const stacked = quotePriceBook(book, {
-            selections: [{ itemId: "x" }],
+          const stacked = quotePriceBook(b, {
+            selections: [sel("x")],
             coupons,
             couponsStack: true,
           });
-          const best = quotePriceBook(book, {
-            selections: [{ itemId: "x" }],
-            coupons,
-          });
+          const best = quotePriceBook(b, { selections: [sel("x")], coupons });
           const singleSum = singleDiscounts.reduce((sum, d) => sum + d, 0);
           const singleMax = Math.max(...singleDiscounts);
           return (
@@ -648,279 +565,6 @@ describe("pricing engine properties and boundaries", () => {
       ),
       { numRuns: 200, seed: 20261227 },
     );
-  });
-
-  it("explicit: invalid coupon fields throw", () => {
-    const quoteWith = (coupons: Coupon[]) =>
-      quotePriceBook(flatBook(10_000), {
-        selections: [{ itemId: "x" }],
-        coupons,
-      });
-    expect(() =>
-      quoteWith([{ code: "", kind: "fixed", amountCents: 100 }]),
-    ).toThrow(/coupon code/);
-    expect(() =>
-      quoteWith([
-        { code: "DUP", kind: "fixed", amountCents: 100 },
-        { code: "DUP", kind: "fixed", amountCents: 200 },
-      ]),
-    ).toThrow(/duplicate coupon code/);
-    for (const badBp of [-1, 10_001, 1.5]) {
-      expect(() =>
-        quoteWith([{ code: "P", kind: "percent", valueBp: badBp }]),
-      ).toThrow(/coupon valueBp/);
-    }
-    for (const badAmount of [-1, 1.5, MAX + 1, Number.NaN]) {
-      expect(() =>
-        quoteWith([{ code: "F", kind: "fixed", amountCents: badAmount }]),
-      ).toThrow(/coupon amountCents/);
-    }
-    expect(() =>
-      quoteWith([
-        { code: "M", kind: "fixed", amountCents: 100, minSubtotalCents: -1 },
-      ]),
-    ).toThrow(/minSubtotalCents/);
-    expect(() =>
-      quoteWith([
-        { code: "M", kind: "fixed", amountCents: 100, minSubtotalCents: 1.5 },
-      ]),
-    ).toThrow(/minSubtotalCents/);
-    expect(() =>
-      quoteWith([
-        { code: "X", kind: "fixed", amountCents: 100, maxDiscountCents: -1 },
-      ]),
-    ).toThrow(/maxDiscountCents/);
-    expect(() =>
-      quoteWith([
-        {
-          code: "X",
-          kind: "fixed",
-          amountCents: 100,
-          maxDiscountCents: 2 ** 53,
-        },
-      ]),
-    ).toThrow(/maxDiscountCents/);
-  });
-
-  it("explicit: quote validates quantities, durations and currencies", () => {
-    expect(() =>
-      quotePriceBook(flatBook(100), {
-        selections: [{ itemId: "unknown" }],
-      }),
-    ).toThrow(/unknown price item/);
-    for (const badQty of [0, -1, 1.5, MAX + 1]) {
-      expect(() =>
-        quotePriceBook(flatBook(100), {
-          selections: [{ itemId: "x", quantity: badQty }],
-        }),
-      ).toThrow(/quantity/);
-    }
-    const timeItem = {
-      id: "t",
-      currency: "PHP",
-      items: [
-        {
-          id: "time",
-          kind: "time" as const,
-          setupFeeCents: 100,
-          timeRateCents: 1_000,
-          unitName: "hour" as const,
-        },
-      ],
-    };
-    for (const badMinutes of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
-      expect(() =>
-        quotePriceBook(timeItem, {
-          selections: [{ itemId: "time", durationMinutes: badMinutes }],
-        }),
-      ).toThrow(/durationMinutes/);
-    }
-    expect(() =>
-      quotePriceBook(
-        { ...flatBook(100), currency: "php" },
-        { selections: [{ itemId: "x" }] },
-      ),
-    ).toThrow(/currency/);
-  });
-
-  it("explicit: MAX_SAFE boundaries and overflow guards throw, never return unsafe ints", () => {
-    expect(isCents(0)).toBe(true);
-    expect(isCents(MAX)).toBe(true);
-    expect(isCents(MAX + 1)).toBe(false);
-    expect(isCents(-1)).toBe(false);
-    expect(isCents(1.5)).toBe(false);
-    expect(isCents(Number.NaN)).toBe(false);
-    expect(assertCents(MAX, "x")).toBe(MAX);
-    for (const bad of [-1, 1.5, MAX + 1, Number.NaN]) {
-      expect(() => assertCents(bad, "x")).toThrow(/minor units/);
-    }
-
-    // quotePriceBook: line multiplication, material product, subtotal sum,
-    // tax addition and discount product must all throw on overflow.
-    expect(() =>
-      quotePriceBook(flatBook(MAX), {
-        selections: [{ itemId: "x", quantity: 2 }],
-      }),
-    ).toThrow();
-    expect(() =>
-      quotePriceBook(flatBook(MAX), {
-        selections: [
-          {
-            itemId: "x",
-            materials: [{ unitPriceCents: 1, quantityMilli: 1_000 }],
-          },
-        ],
-      }),
-    ).toThrow();
-    expect(() =>
-      quotePriceBook(flatBook(MAX), {
-        selections: [
-          {
-            itemId: "x",
-            materials: [{ unitPriceCents: MAX, quantityMilli: 1_000 }],
-          },
-        ],
-      }),
-    ).toThrow();
-    expect(() =>
-      quotePriceBook(
-        {
-          id: "t",
-          currency: "PHP",
-          items: [
-            { id: "a", kind: "flat", amountCents: MAX },
-            { id: "b", kind: "flat", amountCents: MAX },
-          ],
-        },
-        { selections: [{ itemId: "a" }, { itemId: "b" }] },
-      ),
-    ).toThrow();
-    expect(() =>
-      quotePriceBook(flatBook(MAX), {
-        selections: [{ itemId: "x" }],
-        tax: { rateBp: 1 },
-      }),
-    ).toThrow();
-    // Exact BigInt basis-point math no longer overflows on intermediate
-    // MAX * bp products when the rounded result fits in a safe integer.
-    expect(
-      quotePriceBook(flatBook(MAX), {
-        selections: [{ itemId: "x" }],
-        discountBp: 10_000,
-      }).discountCents,
-    ).toBe(MAX);
-    expect(() =>
-      quotePriceBook(
-        {
-          id: "t",
-          currency: "PHP",
-          items: [
-            {
-              id: "time",
-              kind: "time",
-              setupFeeCents: MAX,
-              timeRateCents: 1,
-              unitName: "hour",
-            },
-          ],
-        },
-        { selections: [{ itemId: "time", durationMinutes: 60 }] },
-      ),
-    ).toThrow();
-
-    // derivePricing: component and total sums must reject unsafe results.
-    expect(() =>
-      derivePricing({
-        servicePricing: { type: "WORKSHOP", amountCents: MAX },
-        materialCostCents: 1,
-      }),
-    ).toThrow();
-    expect(() =>
-      derivePricing({
-        servicePricing: {
-          type: "FABRICATION",
-          setupFeeCents: MAX,
-          unitName: "hour",
-          timeRateCents: 1,
-        },
-        bookingDurationMinutes: 60,
-      }),
-    ).toThrow();
-    expect(() =>
-      derivePricing({
-        servicePricing: {
-          type: "FABRICATION",
-          setupFeeCents: 0,
-          unitName: "hour",
-          timeRateCents: 1_000_000_000,
-        },
-        bookingDurationMinutes: 1_000_000_000,
-      }),
-    ).toThrow();
-
-    // refunds/allocation: BigInt basis-point math handles MAX * 10_000 cleanly;
-    // unsafe inputs still reject.
-    expect(
-      computeRefund({
-        paidCents: MAX,
-        eventStartTime: 0,
-        now: 0,
-        tiers: [{ minMinutesBefore: 0, refundBp: 10_000 }],
-      }),
-    ).toMatchObject({ refundCents: MAX, forfeitCents: 0 });
-    expect(() => allocateCents(MAX + 1, [1])).toThrow();
-    expect(() => allocateCents(10, [MAX + 1])).toThrow();
-  });
-
-  it("property: quote outputs are safe non-negative integers or throw on huge inputs", async () => {
-    await fc.assert(
-      fc.property(
-        fc.integer({ min: 0, max: MAX }),
-        fc.integer({ min: 1, max: 16 }),
-        fc.integer({ min: 0, max: 1_000 }),
-        (amount, quantity, materialPrice) => {
-          try {
-            const q = quotePriceBook(flatBook(amount), {
-              selections: [
-                {
-                  itemId: "x",
-                  quantity,
-                  materials:
-                    materialPrice > 0
-                      ? [
-                          {
-                            unitPriceCents: materialPrice,
-                            quantityMilli: 1_000,
-                          },
-                        ]
-                      : [],
-                },
-              ],
-            });
-            return quoteNumbersAreSafe(q);
-          } catch (error) {
-            // Only the documented safe-integer overflow guards may throw;
-            // any other error is a defect and must surface.
-            if (
-              error instanceof Error &&
-              /exceeds safe integer range/.test(error.message)
-            ) {
-              return true;
-            }
-            throw error;
-          }
-        },
-      ),
-      BOUNDARY_RUNS,
-    );
-  });
-
-  it("property: refunds stay within [0, paid] and decompose paid = refund + forfeit", async () => {
-    const tiers = [
-      { minMinutesBefore: 0, refundBp: 2_500 },
-      { minMinutesBefore: 60, refundBp: 5_000 },
-      { minMinutesBefore: 1_440, refundBp: 10_000 },
-    ];
     await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000_000 }),
@@ -928,15 +572,14 @@ describe("pricing engine properties and boundaries", () => {
         (paidCents, minutesBefore) => {
           const eventStartTime = 10_000_000_000;
           const now = eventStartTime - minutesBefore * 60_000;
-          const r = computeRefund({
-            paidCents,
-            eventStartTime,
-            now,
-            tiers,
-          });
+          const r = refund(paidCents, eventStartTime, now, [
+            { minMinutesBefore: 0, refundBp: 2_500 },
+            { minMinutesBefore: 60, refundBp: 5_000 },
+            { minMinutesBefore: 1_440, refundBp: 10_000 },
+          ]);
           return (
-            isSafeNonNegInt(r.refundCents) &&
-            isSafeNonNegInt(r.forfeitCents) &&
+            safeNonNeg(r.refundCents) &&
+            safeNonNeg(r.forfeitCents) &&
             r.refundCents >= 0 &&
             r.refundCents <= paidCents &&
             r.forfeitCents === paidCents - r.refundCents &&
@@ -946,72 +589,6 @@ describe("pricing engine properties and boundaries", () => {
       ),
       { numRuns: 200, seed: 20261228 },
     );
-  });
-
-  it("explicit: refund tier monotonicity in minutes-before and validation", () => {
-    const eventStartTime = 10_000_000_000;
-    const tiers = [
-      { minMinutesBefore: 0, refundBp: 2_500 },
-      { minMinutesBefore: 60, refundBp: 5_000 },
-      { minMinutesBefore: 1_440, refundBp: 10_000 },
-    ];
-    const minutesList = [-1, 0, 30, 59, 60, 120, 1_439, 1_440, 2_000];
-    const refunds = minutesList.map(
-      (minutesBefore) =>
-        computeRefund({
-          paidCents: 10_000,
-          eventStartTime,
-          now: eventStartTime - minutesBefore * 60_000,
-          tiers,
-        }).refundCents,
-    );
-    expect(refunds).toEqual([
-      0, 2_500, 2_500, 2_500, 5_000, 5_000, 5_000, 10_000, 10_000,
-    ]);
-    for (let i = 1; i < refunds.length; i++) {
-      expect(refunds[i] ?? -1).toBeGreaterThanOrEqual(refunds[i - 1] ?? -1);
-    }
-
-    expect(() =>
-      computeRefund({
-        paidCents: -1,
-        eventStartTime,
-        now: eventStartTime,
-        tiers,
-      }),
-    ).toThrow(/paidCents/);
-    expect(() =>
-      computeRefund({
-        paidCents: 100,
-        eventStartTime,
-        now: eventStartTime,
-        tiers: [
-          { minMinutesBefore: 0, refundBp: 5_000 },
-          { minMinutesBefore: 0, refundBp: 2_500 },
-        ],
-      }),
-    ).toThrow(/duplicate refund tier/);
-    expect(() =>
-      computeRefund({
-        paidCents: 100,
-        eventStartTime,
-        now: eventStartTime,
-        tiers: [{ minMinutesBefore: -1, refundBp: 5_000 }],
-      }),
-    ).toThrow(/minMinutesBefore/);
-    for (const badBp of [-1, 10_001, 1.5]) {
-      expect(() =>
-        computeRefund({
-          paidCents: 100,
-          eventStartTime,
-          now: eventStartTime,
-          tiers: [{ minMinutesBefore: 0, refundBp: badBp }],
-        }),
-      ).toThrow(/refundBp/);
-    }
-  });
-
-  it("property: allocateCents is exact, deterministic and maps zero weights to zero", async () => {
     await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 1_000_000_000 }),
@@ -1027,7 +604,7 @@ describe("pricing engine properties and boundaries", () => {
             parts.length === weights.length &&
             parts.every(
               (part, i) =>
-                isSafeNonNegInt(part) &&
+                safeNonNeg(part) &&
                 part <= total &&
                 (weights[i] === 0 ? part === 0 : true),
             ) &&
@@ -1039,20 +616,238 @@ describe("pricing engine properties and boundaries", () => {
       { numRuns: 200, seed: 20261229 },
     );
   });
-
-  it("explicit: allocateCents boundary, tie-break and invalid-input behavior", () => {
-    expect(allocateCents(1, [1, 1, 1])).toEqual([1, 0, 0]);
-    expect(allocateCents(101, [1, 0, 1])).toEqual([51, 0, 50]);
-    expect(allocateCents(0, [1, 2])).toEqual([0, 0]);
-    expect(allocateCents(10, [1, 2, 0])).toEqual([3, 7, 0]);
-
-    expect(() => allocateCents(10, [])).toThrow(/weights/);
-    expect(() => allocateCents(10, [0, 0])).toThrow(/positive/);
+  it("invalid coupon fields, quantities, durations and currencies", () => {
+    const quoteWith = (coupons: Coupon[]) => quoteFlat(10_000, { coupons });
+    const invalidCoupons: Array<[Coupon, RegExp]> = [
+      [{ code: "", kind: "fixed", amountCents: 100 }, /coupon code/],
+      [{ code: "P", kind: "percent", valueBp: 10_001 }, /coupon valueBp/],
+      [{ code: "P", kind: "percent", valueBp: -1 }, /coupon valueBp/],
+      [{ code: "P", kind: "percent", valueBp: 1.5 }, /coupon valueBp/],
+      [{ code: "F", kind: "fixed", amountCents: -1 }, /coupon amountCents/],
+      [{ code: "F", kind: "fixed", amountCents: 1.5 }, /coupon amountCents/],
+      [
+        { code: "F", kind: "fixed", amountCents: MAX + 1 },
+        /coupon amountCents/,
+      ],
+      [
+        { code: "F", kind: "fixed", amountCents: Number.NaN },
+        /coupon amountCents/,
+      ],
+      [
+        { code: "M", kind: "fixed", amountCents: 100, minSubtotalCents: -1 },
+        /minSubtotalCents/,
+      ],
+      [
+        { code: "M", kind: "fixed", amountCents: 100, minSubtotalCents: 1.5 },
+        /minSubtotalCents/,
+      ],
+      [
+        { code: "X", kind: "fixed", amountCents: 100, maxDiscountCents: -1 },
+        /maxDiscountCents/,
+      ],
+      [
+        {
+          code: "X",
+          kind: "fixed",
+          amountCents: 100,
+          maxDiscountCents: 2 ** 53,
+        },
+        /maxDiscountCents/,
+      ],
+    ];
+    for (const [coupon, pattern] of invalidCoupons)
+      throws(() => quoteWith([coupon]), pattern);
+    throws(
+      () =>
+        quoteWith([
+          { code: "DUP", kind: "fixed", amountCents: 100 },
+          { code: "DUP", kind: "fixed", amountCents: 200 },
+        ]),
+      /duplicate coupon code/,
+    );
+    throws(
+      () => quoteFlat(100, { selections: [sel("unknown")] }),
+      /unknown price item/,
+    );
+    for (const badQty of [0, -1, 1.5, MAX + 1]) {
+      throws(
+        () => quoteFlat(100, { selections: [sel("x", { quantity: badQty })] }),
+        /quantity/,
+      );
+    }
+    for (const badMinutes of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      throws(
+        () =>
+          quotePriceBook(book([timeItem(100, 1_000, "hour", "time")]), {
+            selections: [sel("time", { durationMinutes: badMinutes })],
+          }),
+        /durationMinutes/,
+      );
+    }
+    throws(
+      () =>
+        quotePriceBook(
+          { ...flatBook(100), currency: "php" },
+          { selections: [sel("x")] },
+        ),
+      /currency/,
+    );
+  });
+  it("MAX_SAFE boundaries and overflow guards throw, never return unsafe ints", () => {
+    expect(isCents(0)).toBe(true);
+    expect(isCents(MAX)).toBe(true);
+    for (const bad of [MAX + 1, -1, 1.5, Number.NaN])
+      expect(isCents(bad)).toBe(false);
+    expect(assertCents(MAX, "x")).toBe(MAX);
+    for (const bad of [-1, 1.5, MAX + 1, Number.NaN])
+      throws(() => assertCents(bad, "x"), /minor units/);
+    const overflowing: Array<() => unknown> = [
+      () => quoteFlat(MAX, { selections: [sel("x", { quantity: 2 })] }),
+      () =>
+        quoteFlat(MAX, {
+          selections: [sel("x", { materials: [mat(1, 1_000)] })],
+        }),
+      () =>
+        quoteFlat(MAX, {
+          selections: [sel("x", { materials: [mat(MAX, 1_000)] })],
+        }),
+      () =>
+        quotePriceBook(book([flatItem(MAX, "a"), flatItem(MAX, "b")]), {
+          selections: [sel("a"), sel("b")],
+        }),
+      () => quoteFlat(MAX, { tax: { rateBp: 1 } }),
+      () =>
+        quotePriceBook(book([timeItem(MAX, 1, "hour", "time")]), {
+          selections: [sel("time", { durationMinutes: 60 })],
+        }),
+      () =>
+        derivePricing({
+          servicePricing: { type: "WORKSHOP", amountCents: MAX },
+          materialCostCents: 1,
+        }),
+      () =>
+        derivePricing({
+          servicePricing: {
+            type: "FABRICATION",
+            setupFeeCents: MAX,
+            unitName: "hour",
+            timeRateCents: 1,
+          },
+          bookingDurationMinutes: 60,
+        }),
+      () =>
+        derivePricing({
+          servicePricing: {
+            type: "FABRICATION",
+            setupFeeCents: 0,
+            unitName: "hour",
+            timeRateCents: 1_000_000_000,
+          },
+          bookingDurationMinutes: 1_000_000_000,
+        }),
+    ];
+    for (const run of overflowing) throws(run);
+    expect(quoteFlat(MAX, { discountBp: 10_000 }).discountCents).toBe(MAX);
+    expect(
+      refund(MAX, 0, 0, [{ minMinutesBefore: 0, refundBp: 10_000 }]),
+    ).toMatchObject({ refundCents: MAX, forfeitCents: 0 });
+    throws(() => allocateCents(MAX + 1, [1]));
+    throws(() => allocateCents(10, [MAX + 1]));
+  });
+  it("quote outputs are safe non-negative integers or throw only on documented overflow", async () => {
+    await fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: MAX }),
+        fc.integer({ min: 1, max: 16 }),
+        fc.integer({ min: 0, max: 1_000 }),
+        (amount, quantity, materialPrice) => {
+          try {
+            const q = quoteFlat(amount, {
+              selections: [
+                sel("x", {
+                  quantity,
+                  materials:
+                    materialPrice > 0 ? [mat(materialPrice, 1_000)] : [],
+                }),
+              ],
+            });
+            return quoteNumbersAreSafe(q);
+          } catch (error) {
+            if (
+              error instanceof Error &&
+              /exceeds safe integer range/.test(error.message)
+            )
+              return true;
+            throw error;
+          }
+        },
+      ),
+      BOUNDARY_RUNS,
+    );
+  });
+  it("refund monotonicity, validation, and allocation boundaries", () => {
+    const eventStartTime = 10_000_000_000;
+    const tiers = [
+      { minMinutesBefore: 0, refundBp: 2_500 },
+      { minMinutesBefore: 60, refundBp: 5_000 },
+      { minMinutesBefore: 1_440, refundBp: 10_000 },
+    ];
+    const refunds = [-1, 0, 30, 59, 60, 120, 1_439, 1_440, 2_000].map(
+      (minutesBefore) =>
+        refund(
+          10_000,
+          eventStartTime,
+          eventStartTime - minutesBefore * 60_000,
+          tiers,
+        ).refundCents,
+    );
+    eq(refunds, [0, 2_500, 2_500, 2_500, 5_000, 5_000, 5_000, 10_000, 10_000]);
+    for (let i = 1; i < refunds.length; i++) {
+      expect(refunds[i] ?? -1).toBeGreaterThanOrEqual(refunds[i - 1] ?? -1);
+    }
+    throws(
+      () => refund(-1, eventStartTime, eventStartTime, tiers),
+      /paidCents/,
+    );
+    throws(
+      () =>
+        refund(100, eventStartTime, eventStartTime, [
+          { minMinutesBefore: 0, refundBp: 5_000 },
+          { minMinutesBefore: 0, refundBp: 2_500 },
+        ]),
+      /duplicate refund tier/,
+    );
+    throws(
+      () =>
+        refund(100, eventStartTime, eventStartTime, [
+          { minMinutesBefore: -1, refundBp: 5_000 },
+        ]),
+      /minMinutesBefore/,
+    );
+    for (const badBp of [-1, 10_001, 1.5]) {
+      throws(
+        () =>
+          refund(100, eventStartTime, eventStartTime, [
+            { minMinutesBefore: 0, refundBp: badBp },
+          ]),
+        /refundBp/,
+      );
+    }
+    for (const [total, weights, expected] of [
+      [1, [1, 1, 1], [1, 0, 0]],
+      [101, [1, 0, 1], [51, 0, 50]],
+      [0, [1, 2], [0, 0]],
+      [10, [1, 2, 0], [3, 7, 0]],
+    ] as const) {
+      eq(allocateCents(total, weights), expected);
+    }
+    throws(() => allocateCents(10, []), /weights/);
+    throws(() => allocateCents(10, [0, 0]), /positive/);
     for (const badWeight of [-1, 1.5, MAX + 1, Number.NaN]) {
-      expect(() => allocateCents(10, [1, badWeight])).toThrow(/weights/);
+      throws(() => allocateCents(10, [1, badWeight]), /weights/);
     }
     for (const badTotal of [-1, 1.5, MAX + 1, Number.NaN]) {
-      expect(() => allocateCents(badTotal, [1])).toThrow(/totalCents/);
+      throws(() => allocateCents(badTotal, [1]), /totalCents/);
     }
   });
 });

@@ -1,8 +1,6 @@
-// Memberships endpoints: email invitations, role management with last-owner
-// guards, org-scoped suspension, and member listing. Thin endpoints: authz +
-// args validators; domain logic lives in service/memberships.ts.
 import { v } from "convex/values";
 import {
+  type Actor,
   actorCanViewEmails,
   actorIsOwner,
   actorIsPlatformAdmin,
@@ -24,73 +22,74 @@ import {
   updateMemberRole as updateMemberRoleService,
 } from "./service/memberships";
 
+type MemberPolicy =
+  | "member.invite"
+  | "member.role"
+  | "member.remove"
+  | "member.suspend"
+  | "member.unsuspend";
+function memberScope(actor: Actor, policy: MemberPolicy) {
+  const org = requireOrganization(actor);
+  requirePolicy(actor, policy);
+  return {
+    organizationId: org._id,
+    actorProfileId: actor.profile._id,
+    actorIsOwner: actorIsOwner(actor),
+    actorIsPlatformAdmin: actorIsPlatformAdmin(actor),
+  };
+}
+function readOrgScope(actor: Actor) {
+  const org = requireOrganization(actor);
+  requirePolicy(actor, "org.read");
+  return org._id;
+}
 export const inviteMember = authzMutation({
   rateLimit: "memberManagement",
   args: {
     email: v.string(),
     role: v.union(v.literal("admin"), v.literal("staff"), v.literal("member")),
   },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "member.invite");
-    return await inviteMemberService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
+  handler: async (ctx, args) =>
+    inviteMemberService(ctx, {
+      ...memberScope(ctx.actor, "member.invite"),
       email: args.email,
       role: args.role,
-    });
-  },
+    }),
 });
-
 export const acceptInvitation = authzMutation({
   rateLimit: "memberManagement",
   args: { invitationId: v.id("invitations") },
-  handler: async (ctx, args) => {
-    return await acceptInvitationService(ctx, {
+  handler: async (ctx, args) =>
+    acceptInvitationService(ctx, {
       invitationId: args.invitationId,
       actorProfile: ctx.actor.profile,
-    });
-  },
+    }),
 });
-
 export const revokeInvitation = authzMutation({
   rateLimit: "memberManagement",
   args: { invitationId: v.id("invitations") },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "member.invite");
-    await revokeInvitationService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
+  handler: async (ctx, args) =>
+    revokeInvitationService(ctx, {
+      ...memberScope(ctx.actor, "member.invite"),
       invitationId: args.invitationId,
-    });
-  },
+    }),
 });
-
 export const listMembers = authzQuery({
   args: {},
-  handler: async (ctx) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "org.read");
-    return await listMembersService(ctx, {
-      organizationId: org._id,
+  handler: async (ctx) =>
+    listMembersService(ctx, {
+      organizationId: readOrgScope(ctx.actor),
       includeEmails: actorCanViewEmails(ctx.actor),
-    });
-  },
+    }),
 });
-
 export const listAssignableStaff = authzQuery({
   args: {},
   handler: async (ctx) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "org.read");
+    const organizationId = readOrgScope(ctx.actor);
     requireStaffTier(ctx.actor);
-    return await listAssignableStaffService(ctx, {
-      organizationId: org._id,
-    });
+    return listAssignableStaffService(ctx, { organizationId });
   },
 });
-
 export const updateMemberRole = authzMutation({
   rateLimit: "memberManagement",
   args: {
@@ -102,64 +101,36 @@ export const updateMemberRole = authzMutation({
       v.literal("member"),
     ),
   },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "member.role");
-    await updateMemberRoleService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
-      actorIsOwner: actorIsOwner(ctx.actor),
-      actorIsPlatformAdmin: actorIsPlatformAdmin(ctx.actor),
-      membershipId: args.membershipId,
-      role: args.role,
-    });
-  },
+  handler: async (ctx, args) =>
+    updateMemberRoleService(ctx, {
+      ...memberScope(ctx.actor, "member.role"),
+      ...args,
+    }),
 });
-
 export const removeMember = authzMutation({
   rateLimit: "memberManagement",
   args: { membershipId: v.id("memberships") },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "member.remove");
-    await removeMemberService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
-      actorIsOwner: actorIsOwner(ctx.actor),
-      actorIsPlatformAdmin: actorIsPlatformAdmin(ctx.actor),
-      membershipId: args.membershipId,
-    });
-  },
+  handler: async (ctx, args) =>
+    removeMemberService(ctx, {
+      ...memberScope(ctx.actor, "member.remove"),
+      ...args,
+    }),
 });
-
 export const suspendMember = authzMutation({
   rateLimit: "memberManagement",
   args: { membershipId: v.id("memberships") },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "member.suspend");
-    await suspendMemberService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
-      actorIsOwner: actorIsOwner(ctx.actor),
-      actorIsPlatformAdmin: actorIsPlatformAdmin(ctx.actor),
-      membershipId: args.membershipId,
-    });
-  },
+  handler: async (ctx, args) =>
+    suspendMemberService(ctx, {
+      ...memberScope(ctx.actor, "member.suspend"),
+      ...args,
+    }),
 });
-
 export const unsuspendMember = authzMutation({
   rateLimit: "memberManagement",
   args: { membershipId: v.id("memberships") },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "member.unsuspend");
-    await unsuspendMemberService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
-      actorIsOwner: actorIsOwner(ctx.actor),
-      actorIsPlatformAdmin: actorIsPlatformAdmin(ctx.actor),
-      membershipId: args.membershipId,
-    });
-  },
+  handler: async (ctx, args) =>
+    unsuspendMemberService(ctx, {
+      ...memberScope(ctx.actor, "member.unsuspend"),
+      ...args,
+    }),
 });

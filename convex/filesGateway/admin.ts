@@ -1,11 +1,4 @@
-// Staff moderation queue for the files gateway (admin /admin/files page).
-// Thin endpoints: authz + args validators; table access and domain logic live
-// in service/admin.ts.
-//
-// Listing is staff-tier only (org.read plus owner/admin/staff, mirroring
-// isModerationStaff in content/moderation.ts). Storage ids are never
-// returned: flagged blobs are deleted at flag time and must never be
-// resolvable from this queue.
+// Thin staff moderation endpoints over service/admin.ts (never expose storage ids).
 import { v } from "convex/values";
 import { internalMutation } from "../_generated/server";
 import {
@@ -21,20 +14,22 @@ import {
 } from "./service/admin";
 import { applyLegacyFileModeration } from "./service/files";
 
+const moderationStatusArg = v.union(
+  v.literal("pending"),
+  v.literal("clean"),
+  v.literal("flagged"),
+  v.literal("failed"),
+  v.literal("skipped"),
+);
+const fileStatusArg = v.union(
+  v.literal("pending"),
+  v.literal("claimed"),
+  v.literal("flagged"),
+);
 export const listModeratableFiles = authzQuery({
   args: {
-    moderationStatus: v.optional(
-      v.union(
-        v.literal("pending"),
-        v.literal("clean"),
-        v.literal("flagged"),
-        v.literal("failed"),
-        v.literal("skipped"),
-      ),
-    ),
-    status: v.optional(
-      v.union(v.literal("pending"), v.literal("claimed"), v.literal("flagged")),
-    ),
+    moderationStatus: v.optional(moderationStatusArg),
+    status: v.optional(fileStatusArg),
     limit: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
@@ -42,12 +37,11 @@ export const listModeratableFiles = authzQuery({
     requirePolicy(ctx.actor, "org.read");
     requireStaffTier(ctx.actor);
     return await listModeratableFilesService(ctx, {
-      organizationId: org._id,
       ...args,
+      organizationId: org._id,
     });
   },
 });
-
 export const retryFileModeration = authzMutation({
   rateLimit: "retryFileModeration",
   args: { fileId: v.id("fileRecords") },
@@ -56,32 +50,18 @@ export const retryFileModeration = authzMutation({
     requirePolicy(ctx.actor, "org.read");
     requireStaffTier(ctx.actor);
     return await retryFileModerationService(ctx, {
+      ...args,
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
-      fileId: args.fileId,
     });
   },
 });
-
-/**
- * Internal guarded apply used only by the legacy direct-mode file moderation
- * worker (no taskId). Task-managed verdicts flow through the shared
- * moderationQueue state machine instead.
- */
 export const applyLegacyModerationInternal = internalMutation({
   args: {
     fileId: v.id("fileRecords"),
-    status: v.union(
-      v.literal("clean"),
-      v.literal("flagged"),
-      v.literal("failed"),
-      v.literal("skipped"),
-      v.literal("pending"),
-    ),
+    status: moderationStatusArg,
     categories: v.optional(v.string()),
     mimeType: v.optional(v.string()),
   },
-  handler: async (ctx, args) => {
-    return await applyLegacyFileModeration(ctx, args);
-  },
+  handler: async (ctx, args) => await applyLegacyFileModeration(ctx, args),
 });

@@ -50,30 +50,27 @@ import {
 } from "@/components/ui/sidebar";
 import { Skeleton } from "@/components/ui/skeleton";
 import { authClient } from "@/lib/auth-client";
-
 export const Route = createFileRoute("/admin")({
-  head: () => ({
-    meta: [{ title: "Admin · FabLab" }],
-  }),
+  head: () => ({ meta: [{ title: "Admin · FabLab" }] }),
   component: AdminLayout,
 });
-
-type NavItem = {
-  label: string;
-  icon: LucideIcon;
-  /** Typed TanStack route so links preload (viewport) like any other Link. */
-  to:
-    | "/admin/today"
-    | "/admin/chat"
-    | "/admin/calendar"
-    | "/admin/bookings"
-    | "/admin/catalogue"
-    | "/admin/people"
-    | "/admin/money"
-    | "/admin/files"
-    | "/admin/settings";
+type NavTo =
+  | "/admin/today"
+  | "/admin/chat"
+  | "/admin/calendar"
+  | "/admin/bookings"
+  | "/admin/catalogue"
+  | "/admin/people"
+  | "/admin/money"
+  | "/admin/files"
+  | "/admin/settings";
+type NavItem = { label: string; icon: LucideIcon; to: NavTo };
+type AdminNavProps = { todayBadge?: string; chatBadge?: string };
+type AdminMessagePanelProps = {
+  title: string;
+  description: string;
+  actions: ReactNode;
 };
-
 const NAV_ITEMS: Array<NavItem> = [
   { label: "Today", to: "/admin/today", icon: Inbox },
   { label: "Chat", to: "/admin/chat", icon: MessagesSquare },
@@ -85,36 +82,31 @@ const NAV_ITEMS: Array<NavItem> = [
   { label: "Files", to: "/admin/files", icon: FolderOpen },
   { label: "Settings", to: "/admin/settings", icon: Settings },
 ];
-
 const BADGE_CAP = 75;
-
+const myProfileQuery = api.identity.profiles.getMyProfile;
+const staffInboxQuery = api.admin.inbox.getStaffInbox;
+const chatConversationsQuery = api.comms.chat.listConversations;
 function isNavActive(item: NavItem, pathname: string): boolean {
   if (item.to === "/admin/today") {
     return pathname === "/admin/today" || pathname === "/admin";
   }
   return pathname === item.to || pathname.startsWith(`${item.to}/`);
 }
-
 function navLabelForPath(pathname: string): string {
   if (pathname.startsWith("/admin/bookings/")) return "Booking";
-  const item = NAV_ITEMS.find((entry) => isNavActive(entry, pathname));
-  return item?.label ?? "Admin";
+  return (
+    NAV_ITEMS.find((entry) => isNavActive(entry, pathname))?.label ?? "Admin"
+  );
 }
-
 function formatBadgeCount(count: number | undefined): string | undefined {
   if (count === undefined || count <= 0) return undefined;
   return count >= BADGE_CAP ? `${BADGE_CAP}+` : String(count);
 }
-
 function AdminMessagePanel({
   title,
   description,
   actions,
-}: {
-  title: string;
-  description: string;
-  actions: ReactNode;
-}) {
+}: AdminMessagePanelProps) {
   return (
     <div className="flex min-h-svh items-center justify-center bg-background p-4">
       <div className="grid w-full max-w-sm gap-3 rounded-2xl border border-border bg-card p-6 text-center">
@@ -125,7 +117,6 @@ function AdminMessagePanel({
     </div>
   );
 }
-
 function SignOutButton() {
   return (
     <Button
@@ -138,23 +129,9 @@ function SignOutButton() {
     </Button>
   );
 }
-
-function AdminNav({
-  todayBadge,
-  chatBadge,
-}: {
-  todayBadge?: string;
-  chatBadge?: string;
-}) {
-  const pathname = useRouterState({
-    select: (state) => state.location.pathname,
-  });
+function AdminNav({ todayBadge, chatBadge }: AdminNavProps) {
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { isMobile, setOpenMobile } = useSidebar();
-
-  const closeOnMobile = () => {
-    if (isMobile) setOpenMobile(false);
-  };
-
   return (
     <SidebarMenu>
       {NAV_ITEMS.map((item) => {
@@ -171,7 +148,9 @@ function AdminNav({
               <Link
                 to={item.to}
                 aria-current={active || undefined}
-                onClick={closeOnMobile}
+                onClick={() => {
+                  if (isMobile) setOpenMobile(false);
+                }}
               >
                 <item.icon />
                 <span>{item.label}</span>
@@ -184,37 +163,32 @@ function AdminNav({
     </SidebarMenu>
   );
 }
-
 function AdminLayout() {
   const [userSettingsOpen, setUserSettingsOpen] = useState(false);
   const currentPathname = useRouterState({
-    select: (state) => state.location.pathname,
+    select: (s) => s.location.pathname,
   });
   // Gate on the Better Auth session first: Convex queries stay pending
   // indefinitely when there is no signed-in session (expectAuth client),
   // so signed-out visitors must not wait on getMyProfile to see sign-in.
   const session = authClient.useSession();
   const profileQuery = useQuery({
-    ...convexQuery(api.identity.profiles.getMyProfile, {}),
+    ...convexQuery(myProfileQuery, {}),
     retry: false,
   });
   // Quiet by default: the badge only renders when the staff inbox has
   // decisions, unverified money, or pending approvals waiting.
   const inboxQuery = useQuery({
-    ...convexQuery(api.admin.inbox.getStaffInbox, {}),
+    ...convexQuery(staffInboxQuery, {}),
     retry: false,
   });
   const chatUnreadQuery = useQuery({
-    ...convexQuery(api.comms.chat.listConversations, {}),
+    ...convexQuery(chatConversationsQuery, {}),
     retry: false,
   });
-
   if (!session.isPending && !session.data?.user) {
-    return (
-      <SignInPanel reason="Sign in with a FabLab staff account to open the admin dashboard." />
-    );
+    return <SignInPanel />;
   }
-
   if (session.isPending || profileQuery.isPending) {
     return (
       <div className="flex min-h-svh items-center justify-center bg-background p-4">
@@ -232,7 +206,6 @@ function AdminLayout() {
       </div>
     );
   }
-
   const profileErrorMessage =
     profileQuery.error instanceof Error ? profileQuery.error.message : "";
   if (profileQuery.isError && /suspend/i.test(profileErrorMessage)) {
@@ -244,13 +217,9 @@ function AdminLayout() {
       />
     );
   }
-
   if (profileQuery.isError) {
-    return (
-      <SignInPanel reason="Sign in with a FabLab staff account to open the admin dashboard." />
-    );
+    return <SignInPanel />;
   }
-
   const profile = profileQuery.data;
   if (!isViewerStaffTier(profile) || !profile.defaultOrganizationId) {
     return (
@@ -268,7 +237,6 @@ function AdminLayout() {
       />
     );
   }
-
   const roleCaption = (profile.orgRole ?? profile.role).toUpperCase();
   const inbox = inboxQuery.data;
   const todayBadge = formatBadgeCount(
@@ -284,12 +252,10 @@ function AdminLayout() {
     0,
   );
   const chatBadge = formatBadgeCount(chatUnread);
-
   const isChatRoute =
     currentPathname === "/admin/chat" ||
     currentPathname.startsWith("/admin/chat/");
   const isEdgeToEdge = currentPathname === "/admin/calendar" || isChatRoute;
-
   return (
     <SidebarProvider>
       <SkipLink />

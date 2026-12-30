@@ -1,10 +1,10 @@
-// Shared opaque keyset cursor codecs for Convex bounded pagination helpers.
-// Replaces ~20 per-service JSON.parse cursor copies with one validated encoder
-// and decoder that always rejects malformed inputs with `ConvexError`.
+// Shared opaque keyset cursor codecs and bounded pagination helpers.
+import type { Expression, ExpressionOrValue } from "convex/server";
+import type { GenericId, Value } from "convex/values";
 import { ConvexError } from "convex/values";
 import { isRecord } from "../../shared/primitives";
 import type { Id, TableNames } from "../_generated/dataModel";
-import { MAX_DATE_MS } from "./invariants";
+import { MAX_DATE_MS, sliceLookaheadPage } from "./invariants";
 
 export interface TimeIdCursor<TId extends string = string> {
   creationTime: number;
@@ -20,19 +20,14 @@ const ALLOWED_KEYS: ReadonlySet<string> = new Set([
 ]);
 const ALLOWED_SCOPED_KEYS: ReadonlySet<string> = new Set([
   "scope",
-  "creationTime",
-  "creationTimeFraction",
-  "id",
+  ...ALLOWED_KEYS,
 ]);
 
 function formatCursorErrorMessage(label: string): string {
   return label.startsWith("Invalid ") ? label : `Invalid ${label}`;
 }
 
-/**
- * Parse and validate a JSON object cursor string, failing closed with
- * `ConvexError` on oversized, non-JSON, non-object, or array inputs.
- */
+/** Parse a JSON object cursor, failing closed with `ConvexError`. */
 export function decodeJsonCursorObject(
   raw: string,
   label = "cursor",
@@ -58,12 +53,8 @@ export function decodeJsonCursorObject(
 }
 
 /**
- * Encode an epoch-ms row timestamp for a cursor. Convex `_creationTime` is a
- * Float64 millisecond value (sub-millisecond fractions can appear within a
- * transaction), while cursor `creationTime` is required to be a safe-integer
- * epoch-ms value. Integer timestamps encode directly; fractional timestamps
- * encode their floor as the safe-integer `creationTime` plus the exact
- * sub-millisecond remainder so keyset comparison remains bit-exact.
+ * Encode epoch-ms `_creationTime` for a cursor. Fractional (sub-ms) values
+ * encode their floor plus exact remainder so keyset comparisons stay bit-exact.
  */
 export function encodeCursorTimeFields(creationTime: number): {
   creationTime: number;
@@ -85,11 +76,7 @@ export function encodeCursorTimeFields(creationTime: number): {
   return { creationTime: base, creationTimeFraction: fraction };
 }
 
-/**
- * Decode and validate cursor time fields. `creationTime` must be a
- * safe-integer epoch-ms value in `[0, MAX_DATE_MS]`; the optional exact
- * fractional remainder (from `encodeCursorTimeFields`) must be in `(0, 1)`.
- */
+/** Decode cursor time fields: safe-integer epoch-ms plus optional fraction. */
 export function decodeCursorTimeFields(
   record: Record<string, unknown>,
   message: string,
@@ -140,9 +127,8 @@ export function encodeTimeIdCursor(
 }
 
 /**
- * Decode a `(_creationTime, _id)` keyset cursor. Callers may pass
- * `scope` to reject cursors from another endpoint and `normalizeId` so forged
- * or foreign-table IDs fail immediately with `ConvexError`.
+ * Decode a `(_creationTime, _id)` cursor. `scope` rejects cross-endpoint
+ * reuse and `normalizeId` fails forged/foreign-table IDs.
  */
 export function decodeTimeIdCursor<TableName extends TableNames>(
   raw: string,
@@ -181,11 +167,289 @@ export function decodeTimeIdCursor<TableName extends TableNames>(
   return { creationTime, id: id as Id<TableName> };
 }
 
+/** Reusable codec bundling one cursor label's encode/decode paths. */
+export interface TimeIdCursorCodec<TableName extends TableNames> {
+  encode(
+    row:
+      | { _creationTime: number; _id: string }
+      | { creationTime: number; id: string },
+    scope?: string,
+  ): string;
+  decode(
+    raw: string,
+    options?: {
+      scope?: string;
+      normalizeId?: (id: string) => Id<TableName> | null;
+    },
+  ): TimeIdCursor<Id<TableName>>;
+  decodeScoped(
+    raw: string,
+    scope: string,
+    options?: { normalizeId?: (id: string) => Id<TableName> | null },
+  ): TimeIdCursor<Id<TableName>>;
+}
+
+/** Build a reusable codec for one cursor label (optional scope per call). */
+export function createScopedTimeIdCursorCodec<TableName extends TableNames>(
+  label: string,
+): TimeIdCursorCodec<TableName> {
+  const decodeWith = (
+    raw: string,
+    extra: {
+      scope?: string;
+      normalizeId?: (id: string) => Id<TableName> | null;
+    },
+  ): TimeIdCursor<Id<TableName>> =>
+    decodeTimeIdCursor<TableName>(raw, { label, ...extra });
+  return {
+    encode: encodeTimeIdCursor,
+    decode: (raw, options = {}) => decodeWith(raw, options),
+    decodeScoped: (raw, scope, options = {}) =>
+      decodeWith(raw, { ...options, scope }),
+  };
+}
+
 /**
- * Encode a kind-tagged JSON envelope cursor. Used for multi-stage continuation
- * payloads (e.g. reconciliation queues and file-claims sweeps) while keeping
- * legacy raw page cursors distinguishable.
+ * Structural subset of Convex `FilterBuilder` needed by the time/id tie-break
+ * filter (zero casts required at call sites).
  */
+interface TimeIdFilterBuilder {
+  field(fieldPath: "_creationTime"): Expression<number>;
+  field(fieldPath: "_id"): Expression<GenericId<string>>;
+  eq<T extends Value | undefined>(
+    l: ExpressionOrValue<T>,
+    r: ExpressionOrValue<T>,
+  ): Expression<boolean>;
+  gt<T extends Value>(
+    l: ExpressionOrValue<T>,
+    r: ExpressionOrValue<T>,
+  ): Expression<boolean>;
+  lt<T extends Value>(
+    l: ExpressionOrValue<T>,
+    r: ExpressionOrValue<T>,
+  ): Expression<boolean>;
+  and(...exprs: Array<ExpressionOrValue<boolean>>): Expression<boolean>;
+  or(...exprs: Array<ExpressionOrValue<boolean>>): Expression<boolean>;
+}
+
+/**
+ * Keyset tie-break predicate for `(_creationTime, _id)` order: asc selects rows
+ * strictly after the cursor, desc selects rows strictly before it.
+ */
+export function timeIdTieBreakFilter(
+  q: TimeIdFilterBuilder,
+  cursor: TimeIdCursor,
+  direction: "asc" | "desc" = "asc",
+): ExpressionOrValue<boolean> {
+  const creationTime = q.field("_creationTime");
+  const idField = q.field("_id");
+  const afterTime =
+    direction === "asc"
+      ? q.gt(creationTime, cursor.creationTime)
+      : q.lt(creationTime, cursor.creationTime);
+  const tie =
+    direction === "asc" ? q.gt(idField, cursor.id) : q.lt(idField, cursor.id);
+  return q.or(afterTime, q.and(q.eq(creationTime, cursor.creationTime), tie));
+}
+
+export interface LookaheadRowsPage<T> {
+  rows: T[];
+  truncated: boolean;
+  nextCursor?: string;
+}
+
+export interface LookaheadItemsPage<T> {
+  items: T[];
+  truncated: boolean;
+  hasMore: boolean;
+  nextCursor?: string;
+}
+
+function sliceLookaheadWithCursor<T>(
+  raw: ReadonlyArray<T>,
+  limit: number,
+  encodeCursor?: (row: T) => string,
+): { rows: T[]; truncated: boolean; nextCursor?: string } {
+  const { rows, truncated } = sliceLookaheadPage(raw, limit);
+  const last = rows[rows.length - 1];
+  return {
+    rows,
+    truncated,
+    ...(truncated && last !== undefined && encodeCursor !== undefined
+      ? { nextCursor: encodeCursor(last) }
+      : {}),
+  };
+}
+
+/** Slice a `+1` look-ahead result into the canonical rows-page envelope. */
+export function toLookaheadRowsPage<T>(
+  raw: ReadonlyArray<T>,
+  limit: number,
+  encodeCursor?: (row: T) => string,
+): LookaheadRowsPage<T> {
+  return sliceLookaheadWithCursor(raw, limit, encodeCursor);
+}
+
+/** Slice a `+1` look-ahead result into the canonical items-page envelope. */
+export function toLookaheadItemsPage<T>(
+  raw: ReadonlyArray<T>,
+  limit: number,
+  encodeCursor?: (item: T) => string,
+): LookaheadItemsPage<T> {
+  const { rows, truncated, nextCursor } = sliceLookaheadWithCursor(
+    raw,
+    limit,
+    encodeCursor,
+  );
+  return {
+    items: rows,
+    truncated,
+    hasMore: truncated,
+    ...(nextCursor !== undefined ? { nextCursor } : {}),
+  };
+}
+
+export interface FilteredKeysetPage<TItem> {
+  items: TItem[];
+  truncated: boolean;
+  hasMore: boolean;
+  nextCursor?: string;
+}
+
+export interface CollectFilteredKeysetPageArgs<
+  TRow,
+  TCursor extends TimeIdCursor = TimeIdCursor,
+  TItem = TRow,
+> {
+  initialCursor?: TCursor | null;
+  limit: number;
+  /** Raw-row read cap per page call (inclusive of skipped/probed rows). */
+  maxScan: number;
+  /** Minimum batch size after the first batch. */
+  batchSize: number;
+  probeLimit: number;
+  fetchBatch: (
+    cursor: TCursor | null,
+    take: number,
+  ) => Promise<ReadonlyArray<TRow>>;
+  predicate: (row: TRow) => boolean | Promise<boolean>;
+  /** Projects accepted rows into items (identity when no projection is needed). */
+  map: (row: TRow) => TItem | Promise<TItem>;
+  /** Advances the scan cursor; defaults to `_creationTime`/`_id`. */
+  toCursor?: (row: TRow) => TCursor;
+  encodeCursor?: (lastConsumedRow: TRow) => string;
+}
+
+/**
+ * Bounded multi-batch filtered keyset pagination. Advances past skipped rows
+ * so they are never rescanned, and probes trailing non-matching rows at the
+ * scan-budget edge so `hasMore` reflects real matches rather than row count.
+ */
+export async function collectFilteredKeysetPage<
+  TRow,
+  TItem = TRow,
+  TCursor extends TimeIdCursor = TimeIdCursor,
+>(
+  args: CollectFilteredKeysetPageArgs<TRow, TCursor, TItem>,
+): Promise<FilteredKeysetPage<TItem>> {
+  const { limit, maxScan, batchSize, probeLimit } = args;
+  for (const [name, value] of [
+    ["limit", limit],
+    ["maxScan", maxScan],
+    ["batchSize", batchSize],
+    ["probeLimit", probeLimit],
+  ] as const) {
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw new Error(`${name} must be a positive safe integer`);
+    }
+  }
+  if (limit > maxScan) {
+    throw new Error("limit must be at most maxScan");
+  }
+
+  const toCursor =
+    args.toCursor ??
+    ((row: TRow): TCursor => {
+      if (!isRecord(row)) {
+        throw new Error(
+          "collectFilteredKeysetPage requires toCursor for non-object rows",
+        );
+      }
+      const creationTime = row._creationTime;
+      const id = row._id;
+      if (typeof creationTime !== "number" || typeof id !== "string") {
+        throw new Error(
+          "collectFilteredKeysetPage requires toCursor for rows without _creationTime/_id",
+        );
+      }
+      return { creationTime, id } as TCursor;
+    });
+
+  let scanCursor: TCursor | null = args.initialCursor ?? null;
+  const items: TItem[] = [];
+  let scanned = 0;
+  let truncated = false;
+  let lastConsumed: TRow | undefined;
+
+  while (scanned < maxScan) {
+    const remainingBudget = maxScan - scanned;
+    const desired =
+      scanned === 0
+        ? Math.min(limit + 1, maxScan)
+        : Math.max(limit - items.length + 1, batchSize);
+    const take = Math.min(Math.max(desired, 1), remainingBudget);
+    const batch = await args.fetchBatch(scanCursor, take);
+    if (batch.length === 0) break;
+
+    for (const row of batch) {
+      scanned += 1;
+      if (!(await args.predicate(row))) {
+        lastConsumed = row;
+        continue;
+      }
+      if (items.length >= limit) {
+        truncated = true;
+        break;
+      }
+      items.push(await args.map(row));
+      lastConsumed = row;
+    }
+
+    if (truncated) break;
+    const batchLast = batch[batch.length - 1];
+    if (batchLast === undefined || batch.length < take) break;
+    scanCursor = toCursor(batchLast);
+    if (scanned >= maxScan) {
+      const probe = await args.fetchBatch(scanCursor, probeLimit);
+      let foundMatch = false;
+      for (const row of probe) {
+        if (!(await args.predicate(row))) {
+          lastConsumed = row;
+          continue;
+        }
+        foundMatch = true;
+        break;
+      }
+      if (foundMatch || probe.length >= probeLimit) {
+        truncated = true;
+      }
+      break;
+    }
+  }
+
+  return {
+    items,
+    truncated,
+    hasMore: truncated,
+    ...(truncated &&
+    lastConsumed !== undefined &&
+    args.encodeCursor !== undefined
+      ? { nextCursor: args.encodeCursor(lastConsumed) }
+      : {}),
+  };
+}
+
+/** Encode a kind-tagged JSON envelope cursor for multi-stage continuations. */
 export function encodeEnvelopeCursor(
   kind: string,
   fields: Record<string, unknown> = {},
@@ -194,9 +458,8 @@ export function encodeEnvelopeCursor(
 }
 
 /**
- * Decode a kind-tagged JSON envelope cursor. Returns `null` when `raw` is not
- * a JSON object carrying the expected `kind` (so callers can fall back to a
- * legacy raw page cursor); otherwise returns the validated record.
+ * Decode a kind-tagged envelope cursor; returns `null` when not an object with
+ * the expected `kind` so callers can fall back to legacy raw page cursors.
  */
 export function decodeEnvelopeCursor(
   raw: string,

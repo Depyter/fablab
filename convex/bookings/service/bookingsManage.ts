@@ -1,15 +1,4 @@
-// Bookings management domain service: owns booking detail and list read
-// models (line/material projection with cost and moderation privacy), staff
-// assignment, legacy status updates + lifecycle transitions, detail edits
-// (bounded text/form validation, attachment claims/release, moderation
-// enqueue), `booking.updated` outbox emission, and audit rows. Convex
-// endpoints in ../bookings.ts stay thin authz/validator wrappers over these
-// functions.
-//
-// Other-domain reads/writes (event types, file records, identity profiles and
-// memberships, and moderation targets) route through the provider context
-// service APIs; only bookings/bookingLines/bookingMaterials table access lives
-// here.
+// Bookings management domain service: booking detail/list read models, staff
 import { ConvexError } from "convex/values";
 import { validateForm } from "../../../shared/forms";
 import { evaluatePolicy, hasPlatformPrivilege } from "../../../shared/policy";
@@ -34,22 +23,21 @@ import {
   getProfileById,
   isProfileSuspendedProfile,
 } from "../../identity/service";
-import { writeAudit } from "../../lib/audit";
 import {
   compareByCreationAsc,
   compareByCreationDesc,
   resolveScanLimit,
   resolveSortOrder,
-  sliceLookaheadPage,
 } from "../../lib/invariants";
 import type { ModerationStatus } from "../../lib/moderationState";
 import {
-  decodeCursorTimeFields,
+  createScopedTimeIdCursorCodec,
   decodeJsonCursorObject,
-  encodeCursorTimeFields,
+  timeIdTieBreakFilter,
+  toLookaheadRowsPage,
 } from "../../lib/pagination";
 import { estimateRowsReadBytes } from "../../lib/readBudget";
-import { emitDomainEvent } from "../../outbox/service";
+import { emitBookingEvent, writeBookingAudit } from "./bookingAudit";
 import {
   type BookingActorKind,
   type BookingStatus,
@@ -58,40 +46,21 @@ import {
 } from "./lifecycle";
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
-
 const MAX_BOOKING_SCAN = 5000;
 const MAX_OCCURRENCE_BOOKING_SCAN = 2000;
-
-/**
- * Hard cap on child rows per parent booking/line relationship (booking lines,
- * line materials, booking payments, booking payment intents). Mutation/creation
- * guards and cascades enforce this cap fail-closed to protect ledger writes,
- * while read models (`getBooking`, `getBookingDetails`, and payment/intent list
- * pages) return bounded pages with honest `+1` look-ahead `truncated` flags or
- * continuation cursors and money aggregates stream via `paymentMath.ts`.
- */
 export const MAX_BOOKING_CHILD_ROWS = 1000;
-
-/**
- * Hard cap for org/mode/reference uniqueness and replay scans over payments.
- * Larger than the child-row cap because voided/legacy rows can accumulate for
- * a reused reference; overflow still fails closed.
- */
 export const MAX_BOOKING_REFERENCE_ROWS = 2000;
-
-/** Page size of the non-staff `listBookings` scan (matches the staff cap). */
 export const MAX_BOOKING_LIST_PAGE_SIZE = 200;
-
-/**
- * Absolute scan bound for the non-staff, status-filtered `listBookings`
- * keyset scan over `by_org_participant`. The scan reads batches of
- * `MAX_BOOKING_LIST_PAGE_SIZE` newest-first rows and collects matching
- * statuses until the page is full or rows are exhausted; scanning more than
- * this many participant rows fails closed instead of walking an unbounded
- * history in a single query.
- */
 export const MAX_PARTICIPANT_BOOKING_SCAN = 10000;
-
+const BOOKING_PAGE_CURSOR = createScopedTimeIdCursorCodec<"bookings">(
+  "Invalid booking page cursor",
+);
+const PAYMENT_PAGE_CURSOR = createScopedTimeIdCursorCodec<"payments">(
+  "Invalid payment page cursor",
+);
+function fail(message: string): never {
+  throw new ConvexError(message);
+}
 function isActiveStaffTierMembership(
   membership: Doc<"memberships"> | null,
   privileges: ReadonlyArray<string> | undefined,
@@ -107,7 +76,6 @@ function isActiveStaffTierMembership(
     "session.manage",
   ).allowed;
 }
-
 const BOOKING_STATUS_ORDER = [
   "pending",
   "approved",
@@ -117,57 +85,20 @@ const BOOKING_STATUS_ORDER = [
   "paid",
   "claimed",
 ] as const;
-
 const BOOKING_STATUS_SET: ReadonlySet<string> = new Set(BOOKING_STATUS_ORDER);
-
 function isBookingStatus(value: unknown): value is BookingStatus {
   return typeof value === "string" && BOOKING_STATUS_SET.has(value);
 }
-
 function normalizeLegacyBookingStatus(status: string): BookingStatus {
   const normalized = status.trim().toLowerCase();
-  if (
-    normalized === "pending" ||
-    normalized === "approved" ||
-    normalized === "rejected" ||
-    normalized === "completed" ||
-    normalized === "cancelled" ||
-    normalized === "paid" ||
-    normalized === "claimed"
-  ) {
-    return normalized;
-  }
-  throw new ConvexError(`Unknown booking status: ${status}`);
+  if (isBookingStatus(normalized)) return normalized;
+  fail(`Unknown booking status: ${status}`);
 }
-
-/**
- * Load a booking by id. When an `organizationId` is supplied the read is
- * organization-scoped and returns `null` for missing or foreign bookings;
- * without it the raw booking row (or `null`) is returned. Accepts either
- * `(ctx, bookingId, organizationId?)` or `(ctx, { bookingId, organizationId? })`.
- * Cross-domain callers should use this source helper instead of reading the
- * `bookings` table directly.
- */
-export async function getBookingById(
-  ctx: DbCtx,
-  bookingId: Id<"bookings">,
-  organizationId?: Id<"organizations">,
-): Promise<Doc<"bookings"> | null>;
-export async function getBookingById(
-  ctx: DbCtx,
-  args: {
-    bookingId: Id<"bookings">;
-    organizationId?: Id<"organizations">;
-  },
-): Promise<Doc<"bookings"> | null>;
 export async function getBookingById(
   ctx: DbCtx,
   bookingOrArgs:
     | Id<"bookings">
-    | {
-        bookingId: Id<"bookings">;
-        organizationId?: Id<"organizations">;
-      },
+    | { bookingId: Id<"bookings">; organizationId?: Id<"organizations"> },
   organizationId?: Id<"organizations">,
 ): Promise<Doc<"bookings"> | null> {
   const bookingId =
@@ -186,33 +117,11 @@ export async function getBookingById(
   }
   return booking;
 }
-
-/**
- * Load a booking by id scoped to an organization. Throws
- * `Booking not found in this organization` when missing or belonging to a
- * different organization. Cross-domain callers should use this source helper
- * instead of reading the `bookings` table directly.
- */
-export async function loadBooking(
-  ctx: DbCtx,
-  bookingId: Id<"bookings">,
-  organizationId: Id<"organizations">,
-): Promise<Doc<"bookings">>;
-export async function loadBooking(
-  ctx: DbCtx,
-  args: {
-    bookingId: Id<"bookings">;
-    organizationId: Id<"organizations">;
-  },
-): Promise<Doc<"bookings">>;
 export async function loadBooking(
   ctx: DbCtx,
   bookingOrArgs:
     | Id<"bookings">
-    | {
-        bookingId: Id<"bookings">;
-        organizationId: Id<"organizations">;
-      },
+    | { bookingId: Id<"bookings">; organizationId: Id<"organizations"> },
   organizationId?: Id<"organizations">,
 ): Promise<Doc<"bookings">> {
   const bookingId =
@@ -222,65 +131,32 @@ export async function loadBooking(
       ? organizationId
       : bookingOrArgs.organizationId;
   if (scopedOrganizationId === undefined) {
-    throw new ConvexError("Booking not found in this organization");
+    fail("Booking not found in this organization");
   }
   const booking = await getBookingById(ctx, {
     bookingId,
     organizationId: scopedOrganizationId,
   });
-  if (!booking) {
-    throw new ConvexError("Booking not found in this organization");
-  }
+  if (!booking) fail("Booking not found in this organization");
   return booking;
 }
-
-/** Arguments for {@link listBookingDocsByOrg}. */
 export interface ListBookingDocsByOrgArgs {
   organizationId: Id<"organizations">;
-  /** Optional exact status filter; selects the org+status index prefix. */
   status?: Doc<"bookings">["status"];
-  /** Sort direction over the queried index; defaults to ascending. */
   order?: "asc" | "desc";
-  /** Requested row cap in `[1, ${MAX_BOOKING_SCAN}]`; defaults to max. */
   limit?: number;
-  /** Opaque pagination cursor from a previous page's `nextCursor`. */
   cursor?: string;
 }
-
-/** Bounded booking scan result with optional continuation cursor. */
 export interface ListBookingDocsByOrgResult {
   rows: Array<Doc<"bookings">>;
   truncated: boolean;
-  /** Continuation cursor when `truncated` is true. */
   nextCursor?: string;
 }
-
-/**
- * Bounded booking page paired with conservative raw-read telemetry used by
- * reconciliation's byte/read budget (raw rows include lookahead rows sliced
- * off the page and rows that subsequent organization/status filtering skips).
- */
 export interface ListBookingDocsByOrgWithStatsResult
   extends ListBookingDocsByOrgResult {
-  /** Raw booking documents read from the index for this page. */
   rawScanned: number;
-  /** Conservative estimated bytes read for those raw documents. */
   rawBytes: number;
 }
-
-interface BookingPageCursor {
-  status: Doc<"bookings">["status"];
-  creationTime: number;
-  id: Id<"bookings">;
-}
-
-const BOOKING_CURSOR_KEYS: ReadonlySet<string> = new Set([
-  "status",
-  "creationTime",
-  "creationTimeFraction",
-  "id",
-]);
-
 function normalizeCursorId<TableName extends "bookings" | "payments">(
   ctx: DbCtx,
   table: TableName,
@@ -289,52 +165,33 @@ function normalizeCursorId<TableName extends "bookings" | "payments">(
 ): Id<TableName> {
   if (typeof ctx.db.normalizeId === "function") {
     const normalized = ctx.db.normalizeId(table, rawId);
-    if (normalized === null) {
-      throw new ConvexError(message);
-    }
+    if (normalized === null) fail(message);
     return normalized;
   }
   return rawId as Id<TableName>;
 }
-
-function decodeBookingPageCursor(ctx: DbCtx, raw: string): BookingPageCursor {
+function decodeBookingPageCursor(
+  ctx: DbCtx,
+  raw: string,
+): {
+  status: Doc<"bookings">["status"];
+  creationTime: number;
+  id: Id<"bookings">;
+} {
   const message = "Invalid booking page cursor";
   const record = decodeJsonCursorObject(raw, message);
-  if (
-    Object.keys(record).some((key) => !BOOKING_CURSOR_KEYS.has(key)) ||
-    !isBookingStatus(record.status) ||
-    typeof record.id !== "string" ||
-    record.id.length === 0
-  ) {
-    throw new ConvexError(message);
-  }
+  const status = record.scope;
+  if (!isBookingStatus(status)) fail(message);
   return {
-    status: record.status,
-    creationTime: decodeCursorTimeFields(record, message),
-    id: normalizeCursorId(ctx, "bookings", record.id, message),
+    status,
+    ...BOOKING_PAGE_CURSOR.decodeScoped(raw, status, {
+      normalizeId: (id) => normalizeCursorId(ctx, "bookings", id, message),
+    }),
   };
 }
-
 function encodeBookingPageCursor(booking: Doc<"bookings">): string {
-  return JSON.stringify({
-    status: booking.status,
-    ...encodeCursorTimeFields(booking._creationTime),
-    id: booking._id,
-  });
+  return BOOKING_PAGE_CURSOR.encode(booking, booking.status);
 }
-
-/**
- * Bounded raw booking doc scan for an organization through `by_org_status`,
- * with optional exact status filtering and index order. Returns at most
- * `limit` rows past `cursor` (status/creationTime/id keyset) plus
- * `truncated: true` and `nextCursor` when more rows exist past the cap.
- * Without a status filter, cursor pages seek the cursor's status bucket and
- * the remaining status buckets separately so earlier rows in the cursor's
- * bucket are not rescanned on every page.
- * Cross-domain callers (admin inbox, reporting, exports, reconciliation)
- * should use this instead of querying the `bookings` table directly and must
- * honor `truncated` (surface it, fail closed, or paginate).
- */
 export async function listBookingDocsByOrg(
   ctx: DbCtx,
   args: ListBookingDocsByOrgArgs,
@@ -346,13 +203,6 @@ export async function listBookingDocsByOrg(
     ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
   };
 }
-
-/**
- * Same bounded booking page as {@link listBookingDocsByOrg} plus raw scanned
- * row/byte telemetry for reconciliation's byte-aware budget. Raw telemetry
- * counts every fetched document including lookahead rows and filtered rows
- * before the page slice, not only the returned `rows`.
- */
 export async function listBookingDocsByOrgWithStats(
   ctx: DbCtx,
   args: ListBookingDocsByOrgArgs,
@@ -383,37 +233,17 @@ export async function listBookingDocsByOrgWithStats(
         return base;
       })
       .order(order)
-      // Keyset cursor tie-break skips same-key rows after the cursor;
-      // the index range already seeks to the cursor key.
       // eslint-disable-next-line @convex-dev/no-filter-in-query
       .filter((q) => {
         if (cursor === null) return true;
-        if (asc) {
-          return q.or(
-            q.gt(q.field("status"), cursor.status),
-            q.and(
-              q.eq(q.field("status"), cursor.status),
-              q.or(
-                q.gt(q.field("_creationTime"), cursor.creationTime),
-                q.and(
-                  q.eq(q.field("_creationTime"), cursor.creationTime),
-                  q.gt(q.field("_id"), cursor.id),
-                ),
-              ),
-            ),
-          );
-        }
+        const beyond = asc
+          ? q.gt(q.field("status"), cursor.status)
+          : q.lt(q.field("status"), cursor.status);
         return q.or(
-          q.lt(q.field("status"), cursor.status),
+          beyond,
           q.and(
             q.eq(q.field("status"), cursor.status),
-            q.or(
-              q.lt(q.field("_creationTime"), cursor.creationTime),
-              q.and(
-                q.eq(q.field("_creationTime"), cursor.creationTime),
-                q.lt(q.field("_id"), cursor.id),
-              ),
-            ),
+            timeIdTieBreakFilter(q, cursor, order),
           ),
         );
       })
@@ -421,13 +251,9 @@ export async function listBookingDocsByOrgWithStats(
     rawScanned = raw.length;
     rawBytes = estimateRowsReadBytes(raw);
   } else {
-    // Unfiltered status order walks the org's status buckets lexically. A
-    // status-wide range (`gte`/`lte status`) would re-scan every earlier row
-    // in the cursor's bucket on each page (quadratic read volume), so seek
-    // the two phases separately and combine them in index order:
-    //   1. same status bucket from the cursor creation-time boundary, with a
-    //      keyset tie-break skipping rows at or before the cursor id;
-    //   2. remaining status buckets strictly past the cursor status.
+    // Unfiltered status order walks status buckets lexically: seek the cursor
+    // bucket separately so earlier rows are never rescanned, then remaining
+    // status buckets strictly past the cursor status.
     const sameStatus = await ctx.db
       .query("bookings")
       .withIndex("by_org_status", (q) => {
@@ -439,27 +265,8 @@ export async function listBookingDocsByOrgWithStats(
           : withStatus.lte("_creationTime", cursor.creationTime);
       })
       .order(order)
-      // Keyset cursor tie-break skips same-key rows after the cursor;
-      // the index range already seeks to the cursor key.
       // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) => {
-        if (asc) {
-          return q.or(
-            q.gt(q.field("_creationTime"), cursor.creationTime),
-            q.and(
-              q.eq(q.field("_creationTime"), cursor.creationTime),
-              q.gt(q.field("_id"), cursor.id),
-            ),
-          );
-        }
-        return q.or(
-          q.lt(q.field("_creationTime"), cursor.creationTime),
-          q.and(
-            q.eq(q.field("_creationTime"), cursor.creationTime),
-            q.lt(q.field("_id"), cursor.id),
-          ),
-        );
-      })
+      .filter((q) => timeIdTieBreakFilter(q, cursor, order))
       .take(limit + 1);
     rawScanned = sameStatus.length;
     rawBytes = estimateRowsReadBytes(sameStatus);
@@ -482,147 +289,71 @@ export async function listBookingDocsByOrgWithStats(
       raw = [...sameStatus, ...laterStatuses];
     }
   }
-  const { rows, truncated } = sliceLookaheadPage(raw, limit);
-  const last = rows.at(-1);
   return {
-    rows,
-    truncated,
-    ...(truncated && last !== undefined
-      ? { nextCursor: encodeBookingPageCursor(last) }
-      : {}),
+    ...toLookaheadRowsPage(raw, limit, encodeBookingPageCursor),
     rawScanned,
     rawBytes,
   };
 }
-
-/** Arguments for {@link listBookingDocsByOccurrence}. */
 export interface ListBookingDocsByOccurrenceArgs {
   occurrenceId: Id<"occurrences">;
-  /** When provided, rows are filtered to this organization. */
   organizationId?: Id<"organizations">;
-  /** Sort direction over the queried index; defaults to ascending. */
   order?: "asc" | "desc";
-  /** Requested row cap in `[1, ${MAX_OCCURRENCE_BOOKING_SCAN}]`. */
   limit?: number;
 }
-
-/**
- * Bounded raw booking doc scan for one occurrence through `by_occurrence`,
- * optionally filtered to an organization. Returns `{ rows, truncated }` using
- * the same cap contract as the events/catalog source helpers so callers can
- * fail closed with their own error messages. Cross-domain callers (events,
- * calendar, admin inbox, outbox) should use this instead of querying the
- * `bookings` table directly.
- */
 export async function listBookingDocsByOccurrence(
   ctx: DbCtx,
   args: ListBookingDocsByOccurrenceArgs,
 ): Promise<{ rows: Array<Doc<"bookings">>; truncated: boolean }> {
   const limit = resolveScanLimit(args.limit, MAX_OCCURRENCE_BOOKING_SCAN);
-  const order = resolveSortOrder(args.order);
   const raw = await ctx.db
     .query("bookings")
     .withIndex("by_occurrence", (q) => q.eq("occurrenceId", args.occurrenceId))
-    .order(order)
+    .order(resolveSortOrder(args.order))
     .take(limit + 1);
-  const { rows, truncated } = sliceLookaheadPage(raw, limit);
+  const { rows, truncated } = toLookaheadRowsPage(raw, limit);
   return {
     rows:
       args.organizationId === undefined
         ? rows
-        : rows.filter(
-            (booking) => booking.organizationId === args.organizationId,
-          ),
+        : rows.filter((b) => b.organizationId === args.organizationId),
     truncated,
   };
 }
-
-/** Alias for {@link listBookingDocsByOccurrence}. */
 export const listBookingsByOccurrence = listBookingDocsByOccurrence;
-
-/** Arguments for {@link listPaymentDocsPageByBooking}. */
 export interface ListPaymentDocsPageByBookingArgs {
   organizationId: Id<"organizations">;
   bookingId: Id<"bookings">;
-  /** Requested row cap in `[1, ${MAX_BOOKING_SCAN}]`; defaults to max. */
   limit?: number;
-  /** Opaque pagination cursor from a previous page's `nextCursor`. */
   cursor?: string;
-  /** Sort direction over `by_booking`; defaults to ascending. */
   order?: "asc" | "desc";
 }
-
-/** Bounded payment page result with optional continuation cursor. */
 export interface ListPaymentDocsPageByBookingResult {
   rows: Array<Doc<"payments">>;
   truncated: boolean;
-  /** Continuation cursor when `truncated` is true. */
   nextCursor?: string;
 }
-
-/** Payment page plus conservative raw-read telemetry for budgeting. */
 export interface ListPaymentDocsPageByBookingWithStatsResult
   extends ListPaymentDocsPageByBookingResult {
-  /** Raw payment documents read from `by_booking` (foreign rows + lookahead). */
   rawScanned: number;
-  /** Conservative estimated bytes read for those raw documents. */
   rawBytes: number;
 }
-
-interface PaymentPageCursor {
-  order: "asc" | "desc";
-  creationTime: number;
-  id: Id<"payments">;
-}
-
-const PAYMENT_CURSOR_KEYS: ReadonlySet<string> = new Set([
-  "order",
-  "creationTime",
-  "creationTimeFraction",
-  "id",
-]);
-
 function decodePaymentPageCursor(
   ctx: DbCtx,
   raw: string,
-  expectedOrder: "asc" | "desc",
-): PaymentPageCursor {
-  const message = "Invalid payment page cursor";
-  const record = decodeJsonCursorObject(raw, message);
-  if (
-    Object.keys(record).some((key) => !PAYMENT_CURSOR_KEYS.has(key)) ||
-    record.order !== expectedOrder ||
-    typeof record.id !== "string" ||
-    record.id.length === 0
-  ) {
-    throw new ConvexError(message);
-  }
-  return {
-    order: expectedOrder,
-    creationTime: decodeCursorTimeFields(record, message),
-    id: normalizeCursorId(ctx, "payments", record.id, message),
-  };
+  order: "asc" | "desc",
+) {
+  return PAYMENT_PAGE_CURSOR.decodeScoped(raw, order, {
+    normalizeId: (id) =>
+      normalizeCursorId(ctx, "payments", id, "Invalid payment page cursor"),
+  });
 }
-
 function encodePaymentPageCursor(
   payment: Doc<"payments">,
   order: "asc" | "desc",
 ): string {
-  return JSON.stringify({
-    order,
-    ...encodeCursorTimeFields(payment._creationTime),
-    id: payment._id,
-  });
+  return PAYMENT_PAGE_CURSOR.encode(payment, order);
 }
-
-/**
- * Bounded paginated scan of payments for one booking through `by_booking`,
- * filtered to the requested organization, with optional continuation cursor.
- * Cursors encode `order` and advance in creation-time/id keyset order even
- * when a page contains only foreign-organization rows; reusing a cursor with
- * a mismatched `order` is rejected. Used by reconciliation to inspect payment
- * ledgers past a single page cap.
- */
 export async function listPaymentDocsPageByBooking(
   ctx: DbCtx,
   args: ListPaymentDocsPageByBookingArgs,
@@ -634,14 +365,6 @@ export async function listPaymentDocsPageByBooking(
     ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
   };
 }
-
-/**
- * Same paginated booking payment ledger page as
- * {@link listPaymentDocsPageByBooking} plus raw scan telemetry: `rawScanned`
- * and `rawBytes` count every document fetched from `by_booking` including
- * lookahead rows and foreign-organization rows filtered out of `rows`, so
- * callers cannot undercharge scans dominated by foreign rows.
- */
 export async function listPaymentDocsPageByBookingWithStats(
   ctx: DbCtx,
   args: ListPaymentDocsPageByBookingArgs,
@@ -663,72 +386,28 @@ export async function listPaymentDocsPageByBookingWithStats(
         : base.lte("_creationTime", cursor.creationTime);
     })
     .order(order)
-    // Keyset cursor tie-break skips same-key rows after the cursor;
-    // the index range already seeks to the cursor key.
     // eslint-disable-next-line @convex-dev/no-filter-in-query
-    .filter((q) => {
-      if (cursor === null) return true;
-      if (asc) {
-        return q.or(
-          q.gt(q.field("_creationTime"), cursor.creationTime),
-          q.and(
-            q.eq(q.field("_creationTime"), cursor.creationTime),
-            q.gt(q.field("_id"), cursor.id),
-          ),
-        );
-      }
-      return q.or(
-        q.lt(q.field("_creationTime"), cursor.creationTime),
-        q.and(
-          q.eq(q.field("_creationTime"), cursor.creationTime),
-          q.lt(q.field("_id"), cursor.id),
-        ),
-      );
-    })
+    .filter((q) =>
+      cursor === null ? true : timeIdTieBreakFilter(q, cursor, order),
+    )
     .take(limit + 1);
-  const rawScanned = raw.length;
-  const rawBytes = estimateRowsReadBytes(raw);
-  const { rows, truncated } = sliceLookaheadPage(raw, limit);
-  const last = rows.at(-1);
+  const page = toLookaheadRowsPage(raw, limit, (payment) =>
+    encodePaymentPageCursor(payment, order),
+  );
   return {
-    rows: rows.filter(
-      (payment) => payment.organizationId === args.organizationId,
-    ),
-    truncated,
-    ...(truncated && last !== undefined
-      ? { nextCursor: encodePaymentPageCursor(last, order) }
-      : {}),
-    rawScanned,
-    rawBytes,
+    ...page,
+    rows: page.rows.filter((p) => p.organizationId === args.organizationId),
+    rawScanned: raw.length,
+    rawBytes: estimateRowsReadBytes(raw),
   };
 }
-
-/** Arguments for {@link applyBookingModerationState}. */
 export interface ApplyBookingModerationStateArgs {
   bookingId: Id<"bookings">;
   moderationStatus: ModerationStatus;
-  /**
-   * Written on every call; pass `undefined` (or omit) to clear the stored
-   * moderation category.
-   */
   moderationCategory?: string | undefined;
-  /**
-   * Pass `moderationTaskId: undefined` explicitly to clear the task pointer;
-   * omit the property to leave it untouched (matching moderation queue
-   * result/failure patches).
-   */
   moderationTaskId?: Id<"moderationTasks"> | undefined;
-  /** When provided, the patch only applies to the org-owned booking. */
   organizationId?: Id<"organizations">;
 }
-
-/**
- * Apply a moderation status/category (and optionally a task pointer) to an
- * existing booking. Returns `false` when the booking is missing or an
- * `organizationId` was supplied and does not match. Explicitly passing
- * `moderationTaskId: undefined` clears the task pointer; omitting the property
- * leaves it unchanged. Cross-domain boundary helper for the moderation queue.
- */
 export async function applyBookingModerationState(
   ctx: Pick<MutationCtx, "db">,
   args: ApplyBookingModerationStateArgs,
@@ -755,12 +434,6 @@ export async function applyBookingModerationState(
   await ctx.db.patch("bookings", booking._id, patch);
   return true;
 }
-
-/**
- * Clear a booking's moderation task pointer when it still references the
- * given task. Returns `true` when the pointer was cleared. Cross-domain
- * boundary helper for moderation task deletion/retention.
- */
 export async function clearBookingModerationTaskReference(
   ctx: Pick<MutationCtx, "db">,
   args: {
@@ -779,13 +452,9 @@ export async function clearBookingModerationTaskReference(
   ) {
     return false;
   }
-  await ctx.db.patch("bookings", booking._id, {
-    moderationTaskId: undefined,
-  });
+  await ctx.db.patch("bookings", booking._id, { moderationTaskId: undefined });
   return true;
 }
-
-/** Allowlisted booking material row DTO for `getBooking`. */
 export interface BookingLineMaterialDto {
   _id: Id<"bookingMaterials">;
   _creationTime: number;
@@ -795,11 +464,8 @@ export interface BookingLineMaterialDto {
   quantityMilli: number;
   unitPriceCents: number;
   lineCostCents: number;
-  /** Internal unit cost, included only for staff-tier viewers. */
   costPerUnitCents?: number;
 }
-
-/** Allowlisted booking line row DTO for `getBooking`. */
 export interface BookingLineDto {
   _id: Id<"bookingLines">;
   _creationTime: number;
@@ -822,8 +488,6 @@ export interface BookingLineDto {
   durationMinutes: number;
   materials: Array<BookingLineMaterialDto>;
 }
-
-/** Allowlisted booking summary DTO returned by `listBookings`. */
 export interface BookingSummaryDto {
   _id: Id<"bookings">;
   _creationTime: number;
@@ -844,25 +508,20 @@ export interface BookingSummaryDto {
   pricingVariant?: string;
   createdAt?: number;
   archivalDeadline?: number;
-  /** Staff-tier-only moderation metadata; task pointers are never exposed. */
   moderationStatus?: Doc<"bookings">["moderationStatus"];
   moderationCategory?: string;
 }
-
-/** Allowlisted booking detail DTO returned by `getBooking`. */
 export interface BookingDetailDto extends BookingSummaryDto {
   description: string;
   notes: string;
   lines: Array<BookingLineDto>;
-  /** True when lines or any line's materials exceeded the bounded read cap. */
   truncated: boolean;
 }
-
 function buildBookingSummaryDto(
   booking: Doc<"bookings">,
   viewerIsStaff: boolean,
 ): BookingSummaryDto {
-  return {
+  const dto: BookingSummaryDto = {
     _id: booking._id,
     _creationTime: booking._creationTime,
     organizationId: booking.organizationId,
@@ -873,42 +532,36 @@ function buildBookingSummaryDto(
     totalCents: booking.totalCents,
     totalPaidCents: booking.totalPaidCents,
     stockAllocated: booking.stockAllocated,
-    ...(booking.eventTypeId !== undefined
-      ? { eventTypeId: booking.eventTypeId }
-      : {}),
-    ...(booking.occurrenceId !== undefined
-      ? { occurrenceId: booking.occurrenceId }
-      : {}),
-    ...(booking.assignedStaffProfileId !== undefined
-      ? { assignedStaffProfileId: booking.assignedStaffProfileId }
-      : {}),
-    ...(booking.stockConsumed !== undefined
-      ? { stockConsumed: booking.stockConsumed }
-      : {}),
-    ...(booking.fulfillmentMode !== undefined
-      ? { fulfillmentMode: booking.fulfillmentMode }
-      : {}),
-    ...(booking.materialMode !== undefined
-      ? { materialMode: booking.materialMode }
-      : {}),
-    ...(booking.pricingVariant !== undefined
-      ? { pricingVariant: booking.pricingVariant }
-      : {}),
-    ...(booking.createdAt !== undefined
-      ? { createdAt: booking.createdAt }
-      : {}),
-    ...(booking.archivalDeadline !== undefined
-      ? { archivalDeadline: booking.archivalDeadline }
-      : {}),
-    ...(viewerIsStaff && booking.moderationStatus !== undefined
-      ? { moderationStatus: booking.moderationStatus }
-      : {}),
-    ...(viewerIsStaff && booking.moderationCategory !== undefined
-      ? { moderationCategory: booking.moderationCategory }
-      : {}),
   };
+  if (booking.eventTypeId !== undefined) dto.eventTypeId = booking.eventTypeId;
+  if (booking.occurrenceId !== undefined)
+    dto.occurrenceId = booking.occurrenceId;
+  if (booking.assignedStaffProfileId !== undefined) {
+    dto.assignedStaffProfileId = booking.assignedStaffProfileId;
+  }
+  if (booking.stockConsumed !== undefined) {
+    dto.stockConsumed = booking.stockConsumed;
+  }
+  if (booking.fulfillmentMode !== undefined) {
+    dto.fulfillmentMode = booking.fulfillmentMode;
+  }
+  if (booking.materialMode !== undefined)
+    dto.materialMode = booking.materialMode;
+  if (booking.pricingVariant !== undefined) {
+    dto.pricingVariant = booking.pricingVariant;
+  }
+  if (booking.createdAt !== undefined) dto.createdAt = booking.createdAt;
+  if (booking.archivalDeadline !== undefined) {
+    dto.archivalDeadline = booking.archivalDeadline;
+  }
+  if (viewerIsStaff && booking.moderationStatus !== undefined) {
+    dto.moderationStatus = booking.moderationStatus;
+  }
+  if (viewerIsStaff && booking.moderationCategory !== undefined) {
+    dto.moderationCategory = booking.moderationCategory;
+  }
+  return dto;
 }
-
 function buildBookingLineMaterialDto(
   row: Doc<"bookingMaterials">,
   viewerIsStaff: boolean,
@@ -927,7 +580,6 @@ function buildBookingLineMaterialDto(
       : {}),
   };
 }
-
 function buildBookingLineDto(
   line: Doc<"bookingLines">,
   materials: Array<Doc<"bookingMaterials">>,
@@ -960,30 +612,15 @@ function buildBookingLineDto(
     ),
   };
 }
-
-/** Arguments for {@link getBooking}. */
 export interface GetBookingArgs {
   booking: Doc<"bookings">;
-  /** Staff tier from authz policy (`actorIsStaffTier`). */
   viewerIsStaff: boolean;
 }
-
-/**
- * Project a strict allowlist booking detail DTO for an authenticated viewer
- * after endpoint policy checks: explicit booking/line/material fields only,
- * deterministic line/material ordering, staff-only internal `costPerUnitCents`
- * and moderation status/category, honest `+1` look-ahead `truncated` flag
- * instead of failing closed on legacy over-cap child rows, and no internal
- * pointers or raw payloads.
- */
 export async function getBooking(
   ctx: Pick<QueryCtx, "db">,
   args: GetBookingArgs,
 ): Promise<BookingDetailDto> {
   const { booking } = args;
-  // Allow up to MAX child visible rows plus internal secondary-resource
-  // occupancy rows (bounded by event-type resource joins) without leaking or
-  // undercounting visible rows; corrupt foreign-org children are skipped too.
   const maxRawChildRows = MAX_BOOKING_CHILD_ROWS * 2 + 1;
   const rawLines = await ctx.db
     .query("bookingLines")
@@ -1008,14 +645,19 @@ export async function getBooking(
     const visibleMaterials = rawMaterials.filter(
       (row) => row.organizationId === booking.organizationId,
     );
-    const materialsTruncated =
+    if (
       rawMaterials.length >= maxRawChildRows ||
-      visibleMaterials.length > MAX_BOOKING_CHILD_ROWS;
-    if (materialsTruncated) truncated = true;
+      visibleMaterials.length > MAX_BOOKING_CHILD_ROWS
+    ) {
+      truncated = true;
+    }
     const materials = visibleMaterials.slice(0, MAX_BOOKING_CHILD_ROWS);
-    const sortedMaterials = [...materials].sort(compareByCreationAsc);
     linesDto.push(
-      buildBookingLineDto(line, sortedMaterials, args.viewerIsStaff),
+      buildBookingLineDto(
+        line,
+        [...materials].sort(compareByCreationAsc),
+        args.viewerIsStaff,
+      ),
     );
   }
   return {
@@ -1026,28 +668,12 @@ export async function getBooking(
     truncated,
   };
 }
-
-/** Arguments for {@link listBookings}. */
 export interface ListBookingsArgs {
   organizationId: Id<"organizations">;
   viewerProfileId: Id<"userProfile">;
   status?: string;
   viewerIsStaffTier: boolean;
 }
-
-/**
- * List bookings visible to an authenticated viewer after endpoint policy
- * checks as strict allowlist summary DTOs. Staff tier gets up to 200 org
- * bookings merged newest-first across all status buckets (or one
- * exact-status bucket); other viewers get only their own participant bookings
- * newest-first with moderation metadata omitted, filtered by exact status
- * string when provided. The non-staff status filter keyset-scans
- * `by_org_participant` newest-first in batches of 200 (cursor on
- * `_creationTime`/`_id`) collecting matching rows until 200 are collected or
- * rows are exhausted, so an older matching booking is not hidden behind 200
- * newer non-matching rows; scanning past
- * {@link MAX_PARTICIPANT_BOOKING_SCAN} rows fails closed.
- */
 export async function listBookings(
   ctx: Pick<QueryCtx, "db">,
   args: ListBookingsArgs,
@@ -1068,9 +694,6 @@ export async function listBookings(
         .sort(compareByCreationDesc)
         .map((booking) => buildBookingSummaryDto(booking, true));
     }
-    // No status filter: newest-first across every status bucket. Querying
-    // by_org_status without a status equality walks lexically by status and
-    // would truncate other statuses behind 200 rows of one status.
     const perStatus = await Promise.all(
       BOOKING_STATUS_ORDER.map((status) =>
         ctx.db
@@ -1102,47 +725,29 @@ export async function listBookings(
       .sort(compareByCreationDesc)
       .map((booking) => buildBookingSummaryDto(booking, false));
   }
-  // Status-filtered: keyset-batch newest-first over by_org_participant
-  // instead of taking the newest 200 rows and filtering in memory (which hid
-  // older matching bookings behind 200 newer non-matching ones). Batches of
-  // 200 advance a (_creationTime, _id) cursor; scanning more than
-  // MAX_PARTICIPANT_BOOKING_SCAN rows fails closed.
   const status = args.status;
   const collected: Array<Doc<"bookings">> = [];
   let scanned = 0;
   let cursor: { creationTime: number; id: Id<"bookings"> } | null = null;
   while (collected.length < MAX_BOOKING_LIST_PAGE_SIZE) {
     if (scanned >= MAX_PARTICIPANT_BOOKING_SCAN) {
-      throw new ConvexError(
-        "Too many participant bookings to filter by status",
-      );
+      fail("Too many participant bookings to filter by status");
     }
-    const currentCursor: { creationTime: number; id: Id<"bookings"> } | null =
-      cursor;
     const batch: Array<Doc<"bookings">> = await ctx.db
       .query("bookings")
       .withIndex("by_org_participant", (q) => {
         const base = q
           .eq("organizationId", args.organizationId)
           .eq("participantProfileId", args.viewerProfileId);
-        return currentCursor === null
+        return cursor === null
           ? base
-          : base.lte("_creationTime", currentCursor.creationTime);
+          : base.lte("_creationTime", cursor.creationTime);
       })
       .order("desc")
-      // Keyset cursor tie-break skips rows at/before the cursor id;
-      // the index range already seeks to the cursor key.
       // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) => {
-        if (currentCursor === null) return true;
-        return q.or(
-          q.lt(q.field("_creationTime"), currentCursor.creationTime),
-          q.and(
-            q.eq(q.field("_creationTime"), currentCursor.creationTime),
-            q.lt(q.field("_id"), currentCursor.id),
-          ),
-        );
-      })
+      .filter((q) =>
+        cursor === null ? true : timeIdTieBreakFilter(q, cursor, "desc"),
+      )
       .take(MAX_BOOKING_LIST_PAGE_SIZE);
     if (batch.length === 0) break;
     scanned += batch.length;
@@ -1163,43 +768,29 @@ export async function listBookings(
     .sort(compareByCreationDesc)
     .map((booking) => buildBookingSummaryDto(booking, false));
 }
-
-/** Arguments for {@link assignStaff}. */
 export interface AssignStaffArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
   bookingId: Id<"bookings">;
   staffProfileId: Id<"userProfile">;
 }
-
 async function assertAssignableStaff(
   ctx: Pick<MutationCtx, "db">,
-  args: {
-    organizationId: Id<"organizations">;
-    booking: Pick<Doc<"bookings">, "_id" | "participantProfileId">;
-    staffProfileId: Id<"userProfile">;
-  },
+  organizationId: Id<"organizations">,
+  booking: Pick<Doc<"bookings">, "_id" | "participantProfileId">,
+  staffProfileId: Id<"userProfile">,
 ): Promise<void> {
-  if (args.staffProfileId === args.booking.participantProfileId) {
-    throw new ConvexError("Cannot assign a booking to its participant");
+  if (staffProfileId === booking.participantProfileId) {
+    fail("Cannot assign a booking to its participant");
   }
-  const assigneeProfile = await getProfileById(ctx, args.staffProfileId);
-  if (!assigneeProfile) {
-    throw new ConvexError("Assignee profile not found");
-  }
-  if (isProfileSuspendedProfile(assigneeProfile)) {
-    throw new ConvexError("Assignee account is suspended");
-  }
-  const membership = await getMembership(
-    ctx,
-    args.organizationId,
-    args.staffProfileId,
-  );
-  if (!isActiveStaffTierMembership(membership, assigneeProfile.privileges)) {
-    throw new ConvexError("Assignee must be an active staff-tier member");
+  const profile = await getProfileById(ctx, staffProfileId);
+  if (!profile) fail("Assignee profile not found");
+  if (isProfileSuspendedProfile(profile)) fail("Assignee account is suspended");
+  const membership = await getMembership(ctx, organizationId, staffProfileId);
+  if (!isActiveStaffTierMembership(membership, profile.privileges)) {
+    fail("Assignee must be an active staff-tier member");
   }
 }
-
 async function assignBookingStaff(
   ctx: Pick<MutationCtx, "db">,
   args: {
@@ -1212,32 +803,27 @@ async function assignBookingStaff(
   await ctx.db.patch("bookings", args.bookingId, {
     assignedStaffProfileId: args.staffProfileId ?? undefined,
   });
-  await writeAudit(ctx, {
-    organizationId: args.organizationId,
-    actorProfileId: args.actorProfileId,
-    action: "booking.assigned",
-    targetType: "booking",
-    targetId: args.bookingId,
-    details: args.staffProfileId ?? "unassigned",
-  });
+  await writeBookingAudit(
+    ctx,
+    args.organizationId,
+    args.actorProfileId,
+    "booking.assigned",
+    "booking",
+    args.bookingId,
+    args.staffProfileId ?? "unassigned",
+  );
 }
-
-/**
- * Assign an active, non-suspended staff-tier org member to a booking after
- * endpoint policy checks. Rejects assigning the booking's participant,
- * suspended profiles, missing profiles, and non-active or non-staff-tier
- * memberships; patches the booking and writes a `booking.assigned` audit row.
- */
 export async function assignStaff(
   ctx: Pick<MutationCtx, "db">,
   args: AssignStaffArgs,
 ): Promise<void> {
   const booking = await loadBooking(ctx, args.bookingId, args.organizationId);
-  await assertAssignableStaff(ctx, {
-    organizationId: args.organizationId,
+  await assertAssignableStaff(
+    ctx,
+    args.organizationId,
     booking,
-    staffProfileId: args.staffProfileId,
-  });
+    args.staffProfileId,
+  );
   await assignBookingStaff(ctx, {
     organizationId: args.organizationId,
     actorProfileId: args.actorProfileId,
@@ -1245,8 +831,6 @@ export async function assignStaff(
     staffProfileId: args.staffProfileId,
   });
 }
-
-/** Arguments for {@link updateBookingStatus}. */
 export interface UpdateBookingStatusArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
@@ -1256,23 +840,12 @@ export interface UpdateBookingStatusArgs {
   status?: string;
   makerId?: Id<"userProfile"> | null;
 }
-
-/** Result of {@link updateBookingStatus}. */
 export interface UpdateBookingStatusResult {
   from: BookingStatus;
   to: BookingStatus;
   changed: boolean;
   registrationStatus: string | null;
 }
-
-/**
- * Staff booking update after endpoint policy checks: optionally assigns,
- * reassigns, or unassigns the maker (validating participant/suspension/active
- * staff-tier membership and auditing `booking.assigned`), then optionally
- * normalizes a legacy-cased status alias and runs the lifecycle transition
- * engine. Returns the from/to statuses, whether anything changed (including
- * assignment), and the lifecycle registration status.
- */
 export async function updateBookingStatus(
   ctx: Pick<MutationCtx, "db">,
   args: UpdateBookingStatusArgs,
@@ -1292,11 +865,12 @@ export async function updateBookingStatus(
         makerChanged = true;
       }
     } else {
-      await assertAssignableStaff(ctx, {
-        organizationId: args.organizationId,
+      await assertAssignableStaff(
+        ctx,
+        args.organizationId,
         booking,
-        staffProfileId: args.makerId,
-      });
+        args.makerId,
+      );
       if (booking.assignedStaffProfileId !== args.makerId) {
         await assignBookingStaff(ctx, {
           organizationId: args.organizationId,
@@ -1319,7 +893,7 @@ export async function updateBookingStatus(
   }
   const to = normalizeLegacyBookingStatus(args.status);
   const fresh = await ctx.db.get("bookings", booking._id);
-  if (!fresh) throw new ConvexError("Booking not found in this organization");
+  if (!fresh) fail("Booking not found in this organization");
   if (fresh.status === to) {
     return {
       from,
@@ -1342,12 +916,9 @@ export async function updateBookingStatus(
     registrationStatus: transitioned.registrationStatus,
   };
 }
-
-/** Arguments for {@link updateBookingDetails}. */
 export interface UpdateBookingDetailsArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
-  /** Staff tier from authz policy (`actorIsStaffTier`). */
   actorIsStaffTier: boolean;
   actorIsPlatformAdmin: boolean;
   bookingId: Id<"bookings">;
@@ -1359,16 +930,6 @@ export interface UpdateBookingDetailsArgs {
   fulfillmentMode?: "self-service" | "full-service";
   attachmentFileIds?: Array<Id<"fileRecords">>;
 }
-
-/**
- * Edit mutable booking details (bounded text, validated registration form
- * responses, material/fulfillment modes, and gateway-claimed attachments with
- * MIME allow-list + old-claim release) as the own-booking participant while
- * pending or as a staff-tier actor. Rejects closed bookings and non-pending
- * participant edits, patches only changed fields, re-queues moderation when
- * moderation texts changed, emits `booking.updated`, and audits the changed
- * keys. Returns early with no writes when the patch is empty.
- */
 export async function updateBookingDetails(
   ctx: MutationCtx,
   args: UpdateBookingDetailsArgs,
@@ -1376,18 +937,16 @@ export async function updateBookingDetails(
   const booking = await loadBooking(ctx, args.bookingId, args.organizationId);
   const isSelf = booking.participantProfileId === args.actorProfileId;
   const isStaffTier = args.actorIsStaffTier;
-  if (!isSelf && !isStaffTier) {
-    throw new ConvexError("Forbidden: insufficient-role");
-  }
+  if (!isSelf && !isStaffTier) fail("Forbidden: insufficient-role");
   if (!isStaffTier && booking.status !== "pending") {
-    throw new ConvexError("Participants can only edit bookings while pending");
+    fail("Participants can only edit bookings while pending");
   }
   if (
     booking.status === "claimed" ||
     booking.status === "cancelled" ||
     booking.status === "rejected"
   ) {
-    throw new ConvexError("Booking is closed");
+    fail("Booking is closed");
   }
   const validEventType = booking.eventTypeId
     ? await getEventTypeById(ctx, {
@@ -1430,19 +989,16 @@ export async function updateBookingDetails(
           const rawParsed: unknown = JSON.parse(boundedRaw);
           parsed = rawParsed;
         } catch {
-          throw new ConvexError("formResponses must be valid JSON");
+          fail("formResponses must be valid JSON");
         }
       }
       if (!isRecord(parsed)) {
-        throw new ConvexError(
-          "Invalid registration form: formResponses must be a JSON object",
-        );
+        fail("Invalid registration form: formResponses must be a JSON object");
       }
       const result = validateForm(validEventType.formFields, parsed);
       if (!result.valid) {
-        const first = result.errors[0];
-        throw new ConvexError(
-          `Invalid registration form: ${first?.message ?? "validation failed"}`,
+        fail(
+          `Invalid registration form: ${result.errors[0]?.message ?? "validation failed"}`,
         );
       }
       patch.formResponses = normalizeBoundedText(
@@ -1454,9 +1010,7 @@ export async function updateBookingDetails(
       patch.formResponses = boundedRaw;
     }
   }
-  if (args.materialMode !== undefined) {
-    patch.materialMode = args.materialMode;
-  }
+  if (args.materialMode !== undefined) patch.materialMode = args.materialMode;
   if (args.fulfillmentMode !== undefined) {
     patch.fulfillmentMode = args.fulfillmentMode;
   }
@@ -1464,7 +1018,7 @@ export async function updateBookingDetails(
     const fileIds = [...new Set(args.attachmentFileIds)];
     const allowedMimes = validEventType?.fileTypes?.length
       ? validEventType.fileTypes.flatMap(
-          (category) => FILE_CATEGORIES[category] ?? [category],
+          (category: string) => FILE_CATEGORIES[category] ?? [category],
         )
       : null;
     const claimed = await claimGatewayFileIds(ctx, {
@@ -1481,7 +1035,7 @@ export async function updateBookingDetails(
     if (allowedMimes) {
       for (const entry of claimed) {
         if (!allowedMimes.includes(entry.mimeType)) {
-          throw new ConvexError(
+          fail(
             `File type "${entry.mimeType}" is not allowed for this service.`,
           );
         }
@@ -1517,28 +1071,27 @@ export async function updateBookingDetails(
       texts: bookingModerationTexts(finalBooking),
     });
   }
-  await emitDomainEvent(ctx, {
-    organizationId: args.organizationId,
-    aggregateType: "booking",
-    aggregateId: booking._id,
-    eventType: "booking.updated",
-    payload: {
+  await emitBookingEvent(
+    ctx,
+    args.organizationId,
+    booking._id,
+    "booking.updated",
+    {
       bookingId: booking._id,
       changed: Object.keys(patch),
       actorProfileId: args.actorProfileId,
     },
-  });
-  await writeAudit(ctx, {
-    organizationId: args.organizationId,
-    actorProfileId: args.actorProfileId,
-    action: "booking.updated",
-    targetType: "booking",
-    targetId: booking._id,
-    details: Object.keys(patch).join(","),
-  });
+  );
+  await writeBookingAudit(
+    ctx,
+    args.organizationId,
+    args.actorProfileId,
+    "booking.updated",
+    "booking",
+    booking._id,
+    Object.keys(patch).join(","),
+  );
 }
-
-/** Arguments for {@link transitionBookingStatus}. */
 export interface TransitionBookingStatusArgs {
   booking: Doc<"bookings">;
   to: BookingStatus;
@@ -1546,12 +1099,6 @@ export interface TransitionBookingStatusArgs {
   actorProfileId: Id<"userProfile">;
   actorIsOrgAdmin: boolean;
 }
-
-/**
- * Apply a booking lifecycle transition for an authenticated actor after
- * endpoint policy/relationship checks, delegating to the lifecycle engine
- * with the resolved actor kind and org-admin flag.
- */
 export async function transitionBookingStatus(
   ctx: Pick<MutationCtx, "db">,
   args: TransitionBookingStatusArgs,

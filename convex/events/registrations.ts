@@ -1,9 +1,7 @@
-// Events registration endpoints (capacity, waitlist promotion, check-in,
-// attendance) and bookings-facing record helpers. Thin endpoints: authz +
-// args validators; all table access and business rules live in
-// service/registrations.ts.
 import { v } from "convex/values";
+import type { Id } from "../_generated/dataModel";
 import {
+  type Actor,
   actorIsStaffTier,
   authzMutation,
   authzQuery,
@@ -11,20 +9,20 @@ import {
   requirePolicy,
 } from "../lib/authz";
 import {
-  approveRegistration as approveRegistrationService,
-  cancelRegistration as cancelRegistrationService,
-  checkInByCode as checkInByCodeService,
-  checkInRegistration as checkInRegistrationService,
-  confirmRegistration as confirmRegistrationService,
-  exportOccurrenceCsv as exportOccurrenceCsvService,
-  getMyRegistrations as getMyRegistrationsService,
-  getRegistrationForOrganization,
-  listRegistrationsForOccurrence as listRegistrationsForOccurrenceService,
-  markAttendedRegistration as markAttendedRegistrationService,
-  markNoShowRegistration as markNoShowRegistrationService,
-  registerForOccurrence as registerForOccurrenceService,
-  rejectRegistration as rejectRegistrationService,
-  transferRegistration as transferRegistrationService,
+  approveRegistration as approve,
+  markAttendedRegistration as attend,
+  checkInByCode as byCode,
+  cancelRegistration as cancel,
+  checkInRegistration as checkIn,
+  confirmRegistration as confirm,
+  exportOccurrenceCsv as exportCsv,
+  getRegistrationForOrganization as getReg,
+  listRegistrationsForOccurrence as listRegs,
+  getMyRegistrations as myRegistrations,
+  markNoShowRegistration as noShow,
+  registerForOccurrence as register,
+  rejectRegistration as reject,
+  transferRegistration as transfer,
 } from "./service/registrations";
 
 export {
@@ -36,6 +34,38 @@ export {
   SEAT_HOLDING,
 } from "./service/registrations";
 
+const registrationIdArgs = { registrationId: v.id("registrations") };
+const orgReadLimitArgs = { limit: v.optional(v.number()) };
+type Ctx = Parameters<typeof confirm>[0];
+async function staff<T>(
+  ctx: Ctx,
+  actor: Actor,
+  registrationId: Id<"registrations">,
+  run: (ctx: Ctx, args: Parameters<typeof confirm>[1]) => Promise<T>,
+): Promise<T> {
+  const org = requireOrganization(actor);
+  requirePolicy(actor, "session.manage");
+  return await run(ctx, {
+    organizationId: org._id,
+    registrationId,
+    actorProfileId: actor.profile._id,
+  });
+}
+async function loadReg(
+  ctx: Ctx,
+  actor: Actor,
+  registrationId: Id<"registrations">,
+) {
+  const org = requireOrganization(actor);
+  const registration = await getReg(ctx, {
+    organizationId: org._id,
+    registrationId,
+  });
+  const relationship =
+    registration.participantProfileId === actor.profile._id ? "owner" : "none";
+  requirePolicy(actor, "booking.manage", relationship);
+  return { organizationId: org._id, registration };
+}
 export const registerForOccurrence = authzMutation({
   rateLimit: "registerForOccurrence",
   args: {
@@ -45,7 +75,7 @@ export const registerForOccurrence = authzMutation({
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "booking.create");
-    return await registerForOccurrenceService(ctx, {
+    return await register(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
       actorIsStaffTier: actorIsStaffTier(ctx.actor),
@@ -54,74 +84,44 @@ export const registerForOccurrence = authzMutation({
     });
   },
 });
-
 export const cancelRegistration = authzMutation({
   rateLimit: "registerForOccurrence",
-  args: { registrationId: v.id("registrations") },
+  args: registrationIdArgs,
   handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    const registration = await getRegistrationForOrganization(ctx, {
-      organizationId: org._id,
-      registrationId: args.registrationId,
-    });
-    const relationship =
-      registration.participantProfileId === ctx.actor.profile._id
-        ? "owner"
-        : "none";
-    requirePolicy(ctx.actor, "booking.manage", relationship);
-    return await cancelRegistrationService(ctx, {
-      organizationId: org._id,
+    const { organizationId, registration } = await loadReg(
+      ctx,
+      ctx.actor,
+      args.registrationId,
+    );
+    return await cancel(ctx, {
+      organizationId,
       registration,
       actorProfileId: ctx.actor.profile._id,
     });
   },
 });
-
 export const approveRegistration = authzMutation({
-  args: { registrationId: v.id("registrations") },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "session.manage");
-    return await approveRegistrationService(ctx, {
-      organizationId: org._id,
-      registrationId: args.registrationId,
-      actorProfileId: ctx.actor.profile._id,
-    });
-  },
+  args: registrationIdArgs,
+  handler: (ctx, args) => staff(ctx, ctx.actor, args.registrationId, approve),
 });
-
 export const rejectRegistration = authzMutation({
-  args: { registrationId: v.id("registrations") },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "session.manage");
-    return await rejectRegistrationService(ctx, {
-      organizationId: org._id,
-      registrationId: args.registrationId,
-      actorProfileId: ctx.actor.profile._id,
-    });
-  },
+  args: registrationIdArgs,
+  handler: (ctx, args) => staff(ctx, ctx.actor, args.registrationId, reject),
 });
-
 export const transferRegistration = authzMutation({
   rateLimit: "transferRegistration",
   args: {
-    registrationId: v.id("registrations"),
+    ...registrationIdArgs,
     targetProfileId: v.id("userProfile"),
   },
   handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    const registration = await getRegistrationForOrganization(ctx, {
-      organizationId: org._id,
-      registrationId: args.registrationId,
-    });
-    const relationship =
-      registration.participantProfileId === ctx.actor.profile._id
-        ? "owner"
-        : "none";
-    requirePolicy(ctx.actor, "booking.manage", relationship);
-    return await transferRegistrationService(ctx, {
-      organizationId: org._id,
+    const { organizationId, registration } = await loadReg(
+      ctx,
+      ctx.actor,
+      args.registrationId,
+    );
+    return await transfer(ctx, {
+      organizationId,
       registration,
       actorProfileId: ctx.actor.profile._id,
       actorIsStaffTier: actorIsStaffTier(ctx.actor),
@@ -129,81 +129,40 @@ export const transferRegistration = authzMutation({
     });
   },
 });
-
 export const checkInByCode = authzMutation({
   rateLimit: "checkInByCode",
   args: { code: v.string() },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "session.manage");
-    return await checkInByCodeService(ctx, {
+    return await byCode(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
       code: args.code,
     });
   },
 });
-
 export const confirmRegistration = authzMutation({
-  args: { registrationId: v.id("registrations") },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "session.manage");
-    await confirmRegistrationService(ctx, {
-      organizationId: org._id,
-      registrationId: args.registrationId,
-      actorProfileId: ctx.actor.profile._id,
-    });
-  },
+  args: registrationIdArgs,
+  handler: (ctx, args) => staff(ctx, ctx.actor, args.registrationId, confirm),
 });
-
 export const checkInRegistration = authzMutation({
-  args: { registrationId: v.id("registrations") },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "session.manage");
-    await checkInRegistrationService(ctx, {
-      organizationId: org._id,
-      registrationId: args.registrationId,
-      actorProfileId: ctx.actor.profile._id,
-    });
-  },
+  args: registrationIdArgs,
+  handler: (ctx, args) => staff(ctx, ctx.actor, args.registrationId, checkIn),
 });
-
 export const markAttendedRegistration = authzMutation({
-  args: { registrationId: v.id("registrations") },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "session.manage");
-    await markAttendedRegistrationService(ctx, {
-      organizationId: org._id,
-      registrationId: args.registrationId,
-      actorProfileId: ctx.actor.profile._id,
-    });
-  },
+  args: registrationIdArgs,
+  handler: (ctx, args) => staff(ctx, ctx.actor, args.registrationId, attend),
 });
-
 export const markNoShowRegistration = authzMutation({
-  args: { registrationId: v.id("registrations") },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "session.manage");
-    await markNoShowRegistrationService(ctx, {
-      organizationId: org._id,
-      registrationId: args.registrationId,
-      actorProfileId: ctx.actor.profile._id,
-    });
-  },
+  args: registrationIdArgs,
+  handler: (ctx, args) => staff(ctx, ctx.actor, args.registrationId, noShow),
 });
-
 export const listRegistrationsForOccurrence = authzQuery({
-  args: {
-    occurrenceId: v.id("occurrences"),
-    limit: v.optional(v.number()),
-  },
+  args: { occurrenceId: v.id("occurrences"), ...orgReadLimitArgs },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
-    return await listRegistrationsForOccurrenceService(ctx, {
+    return await listRegs(ctx, {
       organizationId: org._id,
       occurrenceId: args.occurrenceId,
       viewerProfileId: ctx.actor.profile._id,
@@ -212,26 +171,24 @@ export const listRegistrationsForOccurrence = authzQuery({
     });
   },
 });
-
 export const getMyRegistrations = authzQuery({
-  args: { limit: v.optional(v.number()) },
+  args: orgReadLimitArgs,
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "org.read");
-    return await getMyRegistrationsService(ctx, {
+    return await myRegistrations(ctx, {
       organizationId: org._id,
       participantProfileId: ctx.actor.profile._id,
       limit: args.limit,
     });
   },
 });
-
 export const exportOccurrenceCsv = authzQuery({
   args: { occurrenceId: v.id("occurrences") },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "session.manage");
-    return await exportOccurrenceCsvService(ctx, {
+    return await exportCsv(ctx, {
       organizationId: org._id,
       occurrenceId: args.occurrenceId,
     });

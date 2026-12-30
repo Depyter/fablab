@@ -1,9 +1,4 @@
-// Notify settings domain service: owns notificationSettings table
-// access and business rules (defaults, quiet-hours/reminder-offset validation,
-// sorted upsert, and audit). Convex endpoints in ../settings.ts stay thin
-// authz/validator wrappers over these functions; other domains should call the
-// exported query/upsert helpers instead of reading or writing the
-// notificationSettings table directly.
+// Notify settings service: notificationSettings ownership + quiet recompute.
 import { ConvexError } from "convex/values";
 import { internal } from "../../_generated/api";
 import type { Id } from "../../_generated/dataModel";
@@ -18,20 +13,7 @@ type SettingsDbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 type SettingsWriteCtx = Pick<MutationCtx, "db"> &
   Partial<Pick<MutationCtx, "scheduler">>;
 
-/** Org notification settings DTO (quiet hours + reminder offsets). */
-export interface OrgNotificationSettings {
-  quietHoursEnabled: boolean;
-  quietHoursStartMinute: number;
-  quietHoursEndMinute: number;
-  reminderOffsetsMinutes: number[];
-}
-
-/**
- * Default org notification settings used when an org has no
- * `notificationSettings` row yet: quiet hours disabled, 22:00–07:00 window,
- * and a single 60-minute reminder offset.
- */
-export const DEFAULT_NOTIFICATION_SETTINGS: OrgNotificationSettings = {
+export const DEFAULT_NOTIFICATION_SETTINGS = {
   quietHoursEnabled: false,
   quietHoursStartMinute: 22 * 60,
   quietHoursEndMinute: 7 * 60,
@@ -44,18 +26,21 @@ function assertMinuteOfDay(value: number, field: string): void {
   }
 }
 
-/**
- * Return the notification settings for an organization, falling back to a
- * defensive copy of `DEFAULT_NOTIFICATION_SETTINGS` when no row exists yet.
- */
-export async function getNotificationSettingsForOrg(
+async function findSettingsRow(
   ctx: SettingsDbCtx,
   organizationId: Id<"organizations">,
-): Promise<OrgNotificationSettings> {
-  const row = await ctx.db
+) {
+  return await ctx.db
     .query("notificationSettings")
     .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
     .first();
+}
+
+export async function getNotificationSettingsForOrg(
+  ctx: SettingsDbCtx,
+  organizationId: Id<"organizations">,
+) {
+  const row = await findSettingsRow(ctx, organizationId);
   if (!row) {
     return {
       ...DEFAULT_NOTIFICATION_SETTINGS,
@@ -72,10 +57,6 @@ export async function getNotificationSettingsForOrg(
   };
 }
 
-/**
- * Run a quiet-hours recompute pass and, when the bounded batch scan is
- * truncated, schedule a continuation mutation with its pagination cursor.
- */
 export async function continueQuietDeferredRecompute(
   ctx: SettingsWriteCtx,
   args: {
@@ -85,10 +66,7 @@ export async function continueQuietDeferredRecompute(
   },
 ): Promise<RecomputeQuietDeferredNotificationsForOrgResult> {
   if (args.generation !== undefined) {
-    const current = await ctx.db
-      .query("notificationSettings")
-      .withIndex("by_org", (q) => q.eq("organizationId", args.organizationId))
-      .first();
+    const current = await findSettingsRow(ctx, args.organizationId);
     if ((current?.quietRecomputeGeneration ?? 0) !== args.generation) {
       return { scanned: 0, pulledEarlier: 0, truncated: false };
     }
@@ -117,40 +95,12 @@ export async function continueQuietDeferredRecompute(
   return result;
 }
 
-/** Arguments for `upsertNotificationSettingsForOrg`. */
-export interface UpsertNotificationSettingsForOrgArgs {
-  organizationId: Id<"organizations">;
-  actorProfileId: Id<"userProfile">;
-  quietHoursEnabled: boolean;
-  quietHoursStartMinute: number;
-  quietHoursEndMinute: number;
-  reminderOffsetsMinutes: number[];
-}
-
-/**
- * Validate and upsert an organization's notification settings: minute-of-day
- * bounds, quiet-hours window differ when enabled, at most 10 unique positive
- * reminder offsets in [1, 10080] sorted ascending, one row per org, and a
- * `notificationSettings.updated` audit row. Returns the persisted settings
- * DTO (with sorted reminder offsets).
- */
-export async function upsertNotificationSettingsForOrg(
-  ctx: SettingsWriteCtx,
-  args: UpsertNotificationSettingsForOrgArgs,
-): Promise<OrgNotificationSettings> {
-  assertMinuteOfDay(args.quietHoursStartMinute, "quietHoursStartMinute");
-  assertMinuteOfDay(args.quietHoursEndMinute, "quietHoursEndMinute");
-  if (
-    args.quietHoursEnabled &&
-    args.quietHoursStartMinute === args.quietHoursEndMinute
-  ) {
-    throw new ConvexError("Quiet hours start and end must differ when enabled");
-  }
-  if (args.reminderOffsetsMinutes.length > 10) {
+function normalizeReminderOffsets(offsets: ReadonlyArray<number>): number[] {
+  if (offsets.length > 10) {
     throw new ConvexError("At most 10 reminder offsets are supported");
   }
   const seen = new Set<number>();
-  for (const offset of args.reminderOffsetsMinutes) {
+  for (const offset of offsets) {
     if (!Number.isSafeInteger(offset) || offset < 1 || offset > 7 * 24 * 60) {
       throw new ConvexError(
         "reminderOffsetsMinutes entries must be positive integers in [1, 10080]",
@@ -161,18 +111,37 @@ export async function upsertNotificationSettingsForOrg(
     }
     seen.add(offset);
   }
-  const reminderOffsetsMinutes = [...args.reminderOffsetsMinutes].sort(
-    (a, b) => a - b,
+  return [...offsets].sort((a, b) => a - b);
+}
+
+export async function upsertNotificationSettingsForOrg(
+  ctx: SettingsWriteCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    quietHoursEnabled: boolean;
+    quietHoursStartMinute: number;
+    quietHoursEndMinute: number;
+    reminderOffsetsMinutes: number[];
+  },
+) {
+  assertMinuteOfDay(args.quietHoursStartMinute, "quietHoursStartMinute");
+  assertMinuteOfDay(args.quietHoursEndMinute, "quietHoursEndMinute");
+  if (
+    args.quietHoursEnabled &&
+    args.quietHoursStartMinute === args.quietHoursEndMinute
+  ) {
+    throw new ConvexError("Quiet hours start and end must differ when enabled");
+  }
+  const reminderOffsetsMinutes = normalizeReminderOffsets(
+    args.reminderOffsetsMinutes,
   );
-  const existing = await ctx.db
-    .query("notificationSettings")
-    .withIndex("by_org", (q) => q.eq("organizationId", args.organizationId))
-    .first();
-  const previousQuiet = existing ?? DEFAULT_NOTIFICATION_SETTINGS;
+  const existing = await findSettingsRow(ctx, args.organizationId);
+  const previous = existing ?? DEFAULT_NOTIFICATION_SETTINGS;
   const quietChanged =
-    previousQuiet.quietHoursEnabled !== args.quietHoursEnabled ||
-    previousQuiet.quietHoursStartMinute !== args.quietHoursStartMinute ||
-    previousQuiet.quietHoursEndMinute !== args.quietHoursEndMinute;
+    previous.quietHoursEnabled !== args.quietHoursEnabled ||
+    previous.quietHoursStartMinute !== args.quietHoursStartMinute ||
+    previous.quietHoursEndMinute !== args.quietHoursEndMinute;
   const quietRecomputeGeneration =
     (existing?.quietRecomputeGeneration ?? 0) + (quietChanged ? 1 : 0);
   const values = {
@@ -191,12 +160,7 @@ export async function upsertNotificationSettingsForOrg(
       ...values,
     });
   }
-  // L7 retroactivity: when quiet-hours fields changed (vs the prior row,
-  // or the defaults when no row existed), pull already-deferred pending
-  // notifications earlier under the new window. Tightened windows leave
-  // rows unchanged (patch-only-if-earlier); the delivery recheck still
-  // defers at send time. The generation bump makes any older scheduled
-  // continuation chain exit without scanning.
+  // Patch-only-if-earlier; generation bump makes stale continuations exit.
   if (quietChanged) {
     await continueQuietDeferredRecompute(ctx, {
       organizationId: args.organizationId,

@@ -14,7 +14,6 @@ function hasLoneSurrogate(text: string): boolean {
   }
   return false;
 }
-
 describe("slugifyGeneric", () => {
   it("keeps existing normalized outputs", () => {
     expect(slugifyGeneric("José Rizal — Café!")).toBe("jose-rizal-cafe");
@@ -22,7 +21,6 @@ describe("slugifyGeneric", () => {
     expect(slugifyGeneric("  Café  ")).toBe("cafe");
     expect(slugifyGeneric("ABC DEF", 4)).toBe("abc");
   });
-
   it("truncates by Unicode code points without lone surrogates", () => {
     const astral = "\u{20000}\u{20001}\u{20002}";
     const truncated = slugifyGeneric(astral, 2);
@@ -30,12 +28,10 @@ describe("slugifyGeneric", () => {
     expect(Array.from(truncated)).toHaveLength(2);
     expect(truncated).toHaveLength(4);
     expect(hasLoneSurrogate(truncated)).toBe(false);
-
     const single = slugifyGeneric(astral, 1);
     expect(single).toBe("\u{20000}");
     expect(hasLoneSurrogate(single)).toBe(false);
   });
-
   it("rejects invalid maxLength values", () => {
     for (const maxLength of [
       -1,

@@ -1,13 +1,4 @@
-// Notify occurrence announcement domain service. Owns `commsAnnouncements`
-// writes, occurrence/registration eligibility reads, recipient
-// bounds/deduplication, suspended-member and membership/opt-out filtering,
-// per-announcement notification idempotency keys, and audit. Convex endpoint in
-// ../announcements.ts stays a thin authz/validator wrapper over
-// `sendAnnouncementForOrg`.
-//
-// Cross-domain reads route through the events service (occurrences,
-// registrations) and identity service (userProfile, memberships); announcement
-// writes and notificationPreferences reads remain owned by the notify service.
+// Notify occurrence announcements service: commsAnnouncements ownership.
 import { ConvexError } from "convex/values";
 import { idempotencyKey as buildIdempotencyKey } from "../../../shared/notifications";
 import { internal } from "../../_generated/api";
@@ -43,50 +34,73 @@ const ANNOUNCEMENT_RECIPIENT_STATUSES = [
   "attended",
 ] as const;
 
-/** Arguments for sending one occurrence announcement within an organization. */
-export interface SendAnnouncementForOrgArgs {
-  organizationId: Id<"organizations">;
-  occurrenceId: Id<"occurrences">;
-  actorProfileId: Id<"userProfile">;
-  title: string;
-  message: string;
+function normalizeAnnouncementField(
+  raw: string,
+  field: string,
+  maxLength: number,
+): string {
+  const value = raw.trim();
+  assertNoControlChars(value, field, { allowNewlinesAndTabs: true });
+  if (value.length < 1 || value.length > maxLength) {
+    throw new ConvexError(`${field} must be 1-${maxLength} characters`);
+  }
+  return value;
 }
 
-/** Result of a successful announcement send: created row id + notified count. */
-export interface SendAnnouncementResult {
-  announcementId: Id<"commsAnnouncements">;
-  recipientCount: number;
+async function collectAnnouncementRecipients(
+  ctx: { db: MutationCtx["db"] },
+  organizationId: Id<"organizations">,
+  occurrenceId: Id<"occurrences">,
+): Promise<Array<Id<"userProfile">>> {
+  const seen = new Set<Id<"userProfile">>();
+  const recipientIds: Array<Id<"userProfile">> = [];
+  for (const status of ANNOUNCEMENT_RECIPIENT_STATUSES) {
+    const { rows, truncated } = await listRegistrationDocsByOccurrence(ctx, {
+      occurrenceId,
+      status,
+      limit: MAX_ANNOUNCEMENT_RECIPIENTS,
+    });
+    if (truncated) {
+      throw new ConvexError(
+        "Occurrence has too many recipients for a single announcement",
+      );
+    }
+    for (const registration of rows) {
+      if (registration.organizationId !== organizationId) continue;
+      const participantId = registration.participantProfileId;
+      if (seen.has(participantId)) continue;
+      if (seen.size >= MAX_ANNOUNCEMENT_RECIPIENTS) {
+        throw new ConvexError(
+          "Occurrence has too many recipients for a single announcement",
+        );
+      }
+      seen.add(participantId);
+      recipientIds.push(participantId);
+    }
+  }
+  return recipientIds;
 }
 
-/**
- * Send an organization-scoped announcement for an occurrence: trims and
- * validates title/message (control chars, non-empty, length bounds:
- * title 1-200, message 1-4000), requires the occurrence to exist in the
- * organization and not be cancelled, scans at most 500 unique seat-holding
- * registrants (registered/confirmed/checkedIn/attended, org-scoped) and
- * rejects before writing anything when the cap is exceeded, inserts the
- * `commsAnnouncements` row with the actor as sender, enqueues one
- * `announcement.generic` email notification per eligible active org member
- * who is not suspended and has not opted out (idempotency key scoped to
- * announcement+recipient), and writes the `announcement.sent` audit row with
- * occurrence and recipient-count details. Repeated identical announcements are
- * allowed and each creates a new row/recipient keys.
- */
 export async function sendAnnouncementForOrg(
   ctx: { db: MutationCtx["db"]; scheduler?: MutationCtx["scheduler"] },
-  args: SendAnnouncementForOrgArgs,
-): Promise<SendAnnouncementResult> {
-  const title = args.title.trim();
-  assertNoControlChars(title, "title", { allowNewlinesAndTabs: true });
-  if (title.length < 1 || title.length > MAX_TITLE_LENGTH) {
-    throw new ConvexError(`title must be 1-${MAX_TITLE_LENGTH} characters`);
-  }
-  const message = args.message.trim();
-  assertNoControlChars(message, "message", { allowNewlinesAndTabs: true });
-  if (message.length < 1 || message.length > MAX_MESSAGE_LENGTH) {
-    throw new ConvexError(`message must be 1-${MAX_MESSAGE_LENGTH} characters`);
-  }
-
+  args: {
+    organizationId: Id<"organizations">;
+    occurrenceId: Id<"occurrences">;
+    actorProfileId: Id<"userProfile">;
+    title: string;
+    message: string;
+  },
+) {
+  const title = normalizeAnnouncementField(
+    args.title,
+    "title",
+    MAX_TITLE_LENGTH,
+  );
+  const message = normalizeAnnouncementField(
+    args.message,
+    "message",
+    MAX_MESSAGE_LENGTH,
+  );
   const occurrence = await getOccurrenceById(ctx, {
     organizationId: args.organizationId,
     occurrenceId: args.occurrenceId,
@@ -97,37 +111,11 @@ export async function sendAnnouncementForOrg(
   if (occurrence.status === "cancelled") {
     throw new ConvexError("Occurrence is cancelled");
   }
-
-  // Bounded fanout: scan at most cap+1 registrations per seat-holding
-  // status and reject before writing anything if there are too many unique
-  // recipients for a single transactional announcement.
-  const seenRecipients = new Set<Id<"userProfile">>();
-  const recipientIds: Array<Id<"userProfile">> = [];
-  for (const status of ANNOUNCEMENT_RECIPIENT_STATUSES) {
-    const { rows: registrations, truncated } =
-      await listRegistrationDocsByOccurrence(ctx, {
-        occurrenceId: occurrence._id,
-        status,
-        limit: MAX_ANNOUNCEMENT_RECIPIENTS,
-      });
-    if (truncated) {
-      throw new ConvexError(
-        "Occurrence has too many recipients for a single announcement",
-      );
-    }
-    for (const registration of registrations) {
-      if (registration.organizationId !== args.organizationId) continue;
-      const participantId = registration.participantProfileId;
-      if (seenRecipients.has(participantId)) continue;
-      if (seenRecipients.size >= MAX_ANNOUNCEMENT_RECIPIENTS) {
-        throw new ConvexError(
-          "Occurrence has too many recipients for a single announcement",
-        );
-      }
-      seenRecipients.add(participantId);
-      recipientIds.push(participantId);
-    }
-  }
+  const recipientIds = await collectAnnouncementRecipients(
+    ctx,
+    args.organizationId,
+    occurrence._id,
+  );
 
   const now = Date.now();
   const payload = { title, message };
@@ -141,7 +129,6 @@ export async function sendAnnouncementForOrg(
           now,
         })
       : undefined;
-
   const announcementId = await ctx.db.insert("commsAnnouncements", {
     organizationId: args.organizationId,
     occurrenceId: occurrence._id,
@@ -166,7 +153,6 @@ export async function sendAnnouncementForOrg(
       participantId,
     );
     if (preferences.announcementsOptOut) continue;
-
     await enqueueNotification(ctx, {
       organizationId: args.organizationId,
       recipientProfileId: participantId,
@@ -198,7 +184,6 @@ export async function sendAnnouncementForOrg(
       );
     }
   }
-
   await writeAudit(ctx, {
     organizationId: args.organizationId,
     actorProfileId: args.actorProfileId,

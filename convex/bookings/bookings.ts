@@ -1,9 +1,4 @@
 // Bookings: generic booking creation (priced lines frozen at booking time,
-// optional occurrence seat via sessionId FK), read models, staff assignment,
-// and detail edits. Lifecycle transitions live in
-// lifecycle.ts; payments in payments.ts. Thin endpoints: authz + args
-// validators; domain logic and table access live in service/bookingsCreate.ts
-// and service/bookingsManage.ts.
 import { v } from "convex/values";
 import type { Doc } from "../_generated/dataModel";
 import {
@@ -45,12 +40,10 @@ function actorKindForBooking(
   if (!actorIsStaffTier(actor)) return kind;
   return actorIsOrgAdmin(actor) ? "admin" : "staff";
 }
-
 const materialLineArg = v.object({
   materialId: v.id("catalogMaterials"),
   quantityMilli: v.number(),
 });
-
 export const createBooking = authzMutation({
   rateLimit: "createBooking",
   args: {
@@ -90,7 +83,6 @@ export const createBooking = authzMutation({
     });
   },
 });
-
 const legacyBookingStatusArg = v.union(
   v.literal("pending"),
   v.literal("Pending"),
@@ -107,7 +99,6 @@ const legacyBookingStatusArg = v.union(
   v.literal("claimed"),
   v.literal("Claimed"),
 );
-
 export const createBookingFromService = authzMutation({
   rateLimit: "createServiceBooking",
   args: {
@@ -146,7 +137,6 @@ export const createBookingFromService = authzMutation({
     });
   },
 });
-
 export const getBooking = authzQuery({
   args: { bookingId: v.id("bookings") },
   handler: async (ctx, args) => {
@@ -161,7 +151,6 @@ export const getBooking = authzQuery({
     });
   },
 });
-
 export const listBookings = authzQuery({
   args: { status: v.optional(v.string()) },
   handler: async (ctx, args) => {
@@ -175,12 +164,8 @@ export const listBookings = authzQuery({
     });
   },
 });
-
 export const assignStaff = authzMutation({
-  args: {
-    bookingId: v.id("bookings"),
-    staffProfileId: v.id("userProfile"),
-  },
+  args: { bookingId: v.id("bookings"), staffProfileId: v.id("userProfile") },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "booking.manage", "none");
@@ -191,7 +176,6 @@ export const assignStaff = authzMutation({
     });
   },
 });
-
 export const updateBookingStatus = authzMutation({
   args: {
     bookingId: v.id("bookings"),
@@ -213,7 +197,6 @@ export const updateBookingStatus = authzMutation({
     });
   },
 });
-
 export const updateBookingDetails = authzMutation({
   rateLimit: "updateBookingDetails",
   args: {
@@ -241,7 +224,6 @@ export const updateBookingDetails = authzMutation({
     });
   },
 });
-
 export const transitionBookingStatus = authzMutation({
   args: {
     bookingId: v.id("bookings"),

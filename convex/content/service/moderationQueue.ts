@@ -1,25 +1,7 @@
-// Content moderation queue domain service: owns moderationTasks table
-// access and business rules (text bounds/normalization, target text
-// extraction, target moderation state adapters, enqueue/supersede, lease
-// claim, result application, retry/backoff/dead-letter, retention purge,
-// retry orchestration, audits, and queued worker provider calls). Convex
-// endpoints in ../moderationQueue.ts stay thin authz/internal/validator
-// wrappers over these functions; cross-domain callers should use the exported
-// enqueue/gather/text helpers instead of reading or writing moderationTasks or
-// target moderation fields directly.
-//
-// Cross-domain target-table reads/writes route through the moderation target
-// registry in ./moderationTargets, which in turn calls the owning domain
-// service APIs (events/catalog/bookings/comms/files). Generic text queueing
-// covers event types, catalog resources/materials, bookings, and comms
-// messages. File uploads enqueue fileRecord tasks via
-// enqueueFileModerationTask; the dedicated files gateway worker claims/leases
-// those task rows and routes clean/flagged/failed/skipped outcomes through the
-// same claim/apply/failure/retry/purge state machine while keeping its
-// magic-byte/MIME/image pipeline. fileRecord targets still fail closed for
-// generic text queueing/retry. Public visibility always uses the strict
-// fail-closed `isModerationVisible` gate (only `clean` is visible; file records
-// may additionally use the explicit skipped bypass).
+// Content moderation queue service: owns `moderationTasks` and its state
+// machine (bounds, enqueue/supersede, lease claim, outcomes, retry/backoff/
+// dead-letter, retention purge, retry orchestration, audits, provider calls).
+// Target table access routes exclusively through ./moderationTargets.
 import { ConvexError } from "convex/values";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -66,9 +48,7 @@ export { purgeModerationTasks };
 const MAX_AUDIT_ERROR_LENGTH = 300;
 const DEFAULT_DUE_LIMIT = 25;
 const MAX_DUE_LIMIT = 200;
-/** Max tasks attempted per due-sweep action invocation. */
 const MAX_DUE_BATCH_TASKS = 10;
-/** Wall-clock budget before a due-sweep action schedules continuation. */
 const MAX_DUE_BATCH_WALL_CLOCK_MS = 50_000;
 const MAX_SUPERSEDE_FAILED = 50;
 const TARGET_NOT_FOUND_MESSAGE =
@@ -77,6 +57,7 @@ const MALFORMED_MISSING_ORG_MESSAGE =
   "Moderation task is malformed: missing organizationId";
 const MALFORMED_INVALID_TARGET_MESSAGE =
   "Moderation task is malformed: invalid targetId";
+const COMMS_MODERATION_TIMEOUT_MS = 10_000;
 const TARGET_ID_TABLES = {
   eventType: "eventTypes",
   catalogResource: "catalogResources",
@@ -85,25 +66,16 @@ const TARGET_ID_TABLES = {
   commsMessage: "commsMessages",
   fileRecord: "fileRecords",
 } as const satisfies Record<ModerationTargetType, string>;
-
 type ReadDbCtx = ModerationReadCtx;
-// Adapter write paths delegate to domain service APIs that take full
-// mutation contexts (e.g. events/service apply/clear helpers).
 type WriteDbCtx = ModerationWriteCtx;
-
-/** Stored moderationTasks status union (includes terminal `superseded`). */
 export type ModerationTaskStatus = Doc<"moderationTasks">["status"];
-
-/** Result shape returned by the durable single-task moderation worker. */
-export interface ModerationTaskProcessResult {
+export type ModerationTaskProcessResult = {
   processed: boolean;
   status: ModerationTaskStatus | "missing" | "skipped";
   flagged?: boolean;
   applied?: boolean;
   error?: string;
-}
-
-/** Result of claiming a pending moderation task lease. */
+};
 export type ClaimModerationTaskResult =
   | { claimed: false }
   | {
@@ -112,33 +84,23 @@ export type ClaimModerationTaskResult =
       fileRecordTargetId?: Id<"fileRecords">;
       task: Doc<"moderationTasks"> & { leaseUntil: number };
     };
-
-/** Result of a staff retry request for a moderation target. */
-export interface RetryTargetModerationResult {
+export type RetryTargetModerationResult = {
   taskId: Id<"moderationTasks"> | null;
   bypassed?: true;
-}
-
-/** Result counters for the due-task sweep worker. */
-export interface ProcessDueModerationTasksResult {
+};
+export type ProcessDueModerationTasksResult = {
   processed: number;
   skipped: number;
   errors: number;
-}
-
-/**
- * Validate and normalize queued text values: enforce max item count, per-item
- * length, and total length bounds, then trim and drop blank entries while
- * preserving order.
- */
+};
+/** Validate count/per-item/total bounds, then trim and drop blank entries. */
 export function normalizeModerationTexts(texts: string[]): string[] {
-  const maxTexts = MODERATION_LIMITS.maxTexts;
-  const maxTextLength = MODERATION_LIMITS.maxTextLength;
-  const maxTotalTextLength = MODERATION_LIMITS.maxTotalTextLength;
+  const { maxTexts, maxTextLength, maxTotalTextLength } = MODERATION_LIMITS;
   if (texts.length > maxTexts) {
     throw new ConvexError(`texts must contain at most ${maxTexts} values`);
   }
   let totalLength = 0;
+  const out: string[] = [];
   for (const raw of texts) {
     if (typeof raw !== "string") {
       throw new ConvexError("texts must be strings");
@@ -154,24 +116,16 @@ export function normalizeModerationTexts(texts: string[]): string[] {
         `texts must contain at most ${maxTotalTextLength} characters in total`,
       );
     }
-  }
-  const out: string[] = [];
-  for (const raw of texts) {
     const trimmed = raw.trim();
     if (trimmed) out.push(trimmed);
   }
   return out;
 }
-
 function isValidOrganizationId(value: unknown): value is Id<"organizations"> {
   return typeof value === "string" && value.length > 0;
 }
-
-/**
- * Text moderation tasks always require an organization and a normalizable
- * target id; only untagged fileRecord tasks (pre-claim uploads) may omit the
- * organization. Malformed rows fail closed without reaching a provider call.
- */
+// Text tasks require org + normalizable target id; untagged pre-claim
+// fileRecord tasks may omit org. Malformed rows fail without provider calls.
 function malformedTextModerationReason(
   ctx: Pick<ReadDbCtx, "db">,
   task: Pick<
@@ -188,12 +142,10 @@ function malformedTextModerationReason(
     return MALFORMED_MISSING_ORG_MESSAGE;
   }
   const table = TARGET_ID_TABLES[task.targetType];
-  if (ctx.db.normalizeId(table, task.targetId) === null) {
-    return MALFORMED_INVALID_TARGET_MESSAGE;
-  }
-  return null;
+  return ctx.db.normalizeId(table, task.targetId) === null
+    ? MALFORMED_INVALID_TARGET_MESSAGE
+    : null;
 }
-
 async function failMalformedTextModerationTask(
   ctx: WriteDbCtx,
   task: Doc<"moderationTasks">,
@@ -209,29 +161,16 @@ async function failMalformedTextModerationTask(
   await ctx.db.patch("moderationTasks", task._id, patch);
   return { ...task, ...patch };
 }
-
 function isTargetOrganizationMismatchError(error: unknown): boolean {
   return (
     error instanceof ConvexError &&
     error.message.includes("organization mismatch")
   );
 }
-
-/**
- * Target types whose owning domains expose direct raw-by-id service loaders,
- * so a mismatch error from loadState can be attributed to a real foreign row.
- * catalog/eventTypes currently lack raw loaders; their scoped miss maps to the
- * same mismatch error, so worker apply/failure treats it as a missing target
- * (no target mutation, no lease-retry loop) until raw loaders are added.
- */
+// Only these targets expose raw by-id loaders, so a mismatch error means a real
+// foreign row; scoped-only loaders map scoped misses to missing in worker paths.
 const TARGET_TYPES_WITH_DIRECT_RAW_LOADERS: ReadonlySet<ModerationTargetType> =
   new Set(["booking", "commsMessage", "fileRecord"]);
-
-/**
- * Shared queue target-state loader: maps adapter mismatch errors (foreign or
- * scoped-miss rows) and missing/foreign states to the single uniform
- * not-found contract before any task/org probing occurs.
- */
 async function loadModerationTargetStateOrNotFound(
   ctx: ModerationReadCtx,
   adapter: ModerationTargetAdapter,
@@ -252,40 +191,10 @@ async function loadModerationTargetStateOrNotFound(
   }
   return state;
 }
-
-function resolveLeaseCheckNow(now: number | undefined): number {
-  const resolved = now ?? Date.now();
-  if (typeof resolved !== "number" || !Number.isFinite(resolved)) {
-    throw new ConvexError("now must be a finite timestamp");
-  }
-  return resolved;
-}
-
-function assertActiveLease(
-  task: { leaseUntil?: number },
-  leaseUntil: number,
-  now: number | undefined,
-): void {
-  if (task.leaseUntil !== leaseUntil) {
-    throw new ConvexError("Moderation task lease is stale");
-  }
-  if (!isModerationLeaseActive(task.leaseUntil, resolveLeaseCheckNow(now))) {
-    throw new ConvexError("Moderation task lease has expired");
-  }
-}
-
-/** Shared terminal-task patch: clear texts/lease/error, then apply extras. */
 function clearTaskLeasePatch(
   status: ModerationTaskStatus,
   extra: { categories?: string; attempts?: number } = {},
-): {
-  status: ModerationTaskStatus;
-  texts: string[];
-  leaseUntil: undefined;
-  lastError: undefined;
-  categories?: string;
-  attempts?: number;
-} {
+) {
   return {
     status,
     texts: [],
@@ -294,44 +203,49 @@ function clearTaskLeasePatch(
     ...extra,
   };
 }
-
-const COMMS_MODERATION_TIMEOUT_MS = 10_000;
-
-/**
- * Chat messages retain the existing fetch-based shared provider adapter path
- * (`moderateInputs` without an injected SDK client) while using the same
- * durable task state machine. Blank attachment-only messages settle clean
- * without a provider call.
- */
-async function moderateCommsMessageTexts(
-  texts: string[],
-): Promise<{ flagged: boolean; categories: string }> {
-  const inputs = texts
-    .filter((text) => text.trim().length > 0)
-    .map((text) => ({ type: "text" as const, text }));
-  if (inputs.length === 0) {
-    return { flagged: false, categories: "" };
-  }
-  const { apiKey } = getOpenAiConfig();
-  if (!apiKey) {
-    throw new ConvexError("OPENAI_API_KEY is not configured");
-  }
-  const aggregated = await moderateInputs(inputs, {
-    apiKey,
-    maxAttempts: 1,
-    timeoutMs: COMMS_MODERATION_TIMEOUT_MS,
-  });
-  return {
-    flagged: aggregated.flagged,
-    categories: aggregated.categories.join(", "),
-  };
+async function queryTargetTasks(
+  ctx: ReadDbCtx,
+  targetType: ModerationTargetType,
+  targetId: string,
+  status: ModerationTaskStatus,
+  limit: number,
+): Promise<Array<Doc<"moderationTasks">>> {
+  return await ctx.db
+    .query("moderationTasks")
+    .withIndex("by_target_status", (q) =>
+      q
+        .eq("targetType", targetType)
+        .eq("targetId", targetId)
+        .eq("status", status),
+    )
+    .take(limit);
 }
-
-/**
- * Rebuild the current moderation text list for a target, or return null when
- * the target id is invalid or the row no longer exists. Routes through the
- * target adapter registry (events/catalog/bookings domain service APIs).
- */
+async function writeModerationAudit(
+  ctx: MutationCtx,
+  target: {
+    organizationId?: Id<"organizations">;
+    actorProfileId?: Id<"userProfile">;
+    targetType: ModerationTargetType;
+    targetId: string;
+  },
+  action:
+    | "moderation.flagged"
+    | "moderation.bypassed"
+    | "moderation.failed"
+    | "moderation.retried",
+  details?: string,
+): Promise<void> {
+  await writeAudit(ctx, {
+    organizationId: target.organizationId,
+    ...(target.actorProfileId !== undefined
+      ? { actorProfileId: target.actorProfileId }
+      : {}),
+    action,
+    targetType: target.targetType,
+    targetId: target.targetId,
+    ...(details !== undefined ? { details } : {}),
+  });
+}
 export async function gatherTargetTexts(
   ctx: ReadDbCtx,
   targetType: ModerationTargetType,
@@ -344,26 +258,20 @@ export async function gatherTargetTexts(
     organizationId,
   );
 }
-
 function assertGenericTextQueueSupported(
   adapter: ModerationTargetAdapter,
   targetType: ModerationTargetType,
   operation: "enqueue" | "retry",
 ): void {
-  if (!adapter.supportsGenericTextQueue) {
-    throw new ConvexError(
-      operation === "retry"
-        ? `${targetType} targets use the files gateway moderation pipeline and do not support generic text moderation retry; use retryFileModeration instead`
-        : `${targetType} targets use the files gateway moderation pipeline and do not support generic text moderation enqueue; use the files gateway moderation pipeline instead`,
-    );
-  }
+  if (adapter.supportsGenericTextQueue) return;
+  throw new ConvexError(
+    operation === "retry"
+      ? `${targetType} targets use the files gateway moderation pipeline and do not support generic text moderation retry; use retryFileModeration instead`
+      : `${targetType} targets use the files gateway moderation pipeline and do not support generic text moderation enqueue; use the files gateway moderation pipeline instead`,
+  );
 }
-
-/**
- * Apply the explicit text-moderation bypass verdict (clean + clear task
- * pointer) through legal transitions only: terminal outcome states reopen to
- * `pending` first (enqueue/edit or failed retry), then settle `clean`.
- */
+// Bypass settles clean through legal transitions: terminal outcome states
+// reopen to pending first.
 async function applyModerationBypassClean(
   ctx: WriteDbCtx,
   adapter: ModerationTargetAdapter,
@@ -375,10 +283,7 @@ async function applyModerationBypassClean(
     await adapter.applyState(
       ctx,
       targetId,
-      {
-        moderationStatus: "pending",
-        moderationCategory: undefined,
-      },
+      { moderationStatus: "pending", moderationCategory: undefined },
       organizationId,
     );
   }
@@ -393,50 +298,83 @@ async function applyModerationBypassClean(
     organizationId,
   );
 }
-
 async function supersedePendingAndFailedTasks(
   ctx: WriteDbCtx,
   targetType: ModerationTargetType,
   targetId: string,
   exceptTaskId?: Id<"moderationTasks">,
 ): Promise<void> {
-  const pending = await ctx.db
-    .query("moderationTasks")
-    .withIndex("by_target_status", (q) =>
-      q
-        .eq("targetType", targetType)
-        .eq("targetId", targetId)
-        .eq("status", "pending"),
-    )
-    .take(MAX_SUPERSEDE_FAILED);
-  const failed = await ctx.db
-    .query("moderationTasks")
-    .withIndex("by_target_status", (q) =>
-      q
-        .eq("targetType", targetType)
-        .eq("targetId", targetId)
-        .eq("status", "failed"),
-    )
-    .take(MAX_SUPERSEDE_FAILED);
+  const pending = await queryTargetTasks(
+    ctx,
+    targetType,
+    targetId,
+    "pending",
+    MAX_SUPERSEDE_FAILED,
+  );
+  const failed = await queryTargetTasks(
+    ctx,
+    targetType,
+    targetId,
+    "failed",
+    MAX_SUPERSEDE_FAILED,
+  );
   for (const task of [...pending, ...failed]) {
-    if (task._id === exceptTaskId) continue;
-    await ctx.db.patch("moderationTasks", task._id, {
-      status: "superseded",
-      texts: [],
-      leaseUntil: undefined,
-      lastError: undefined,
-    });
+    if (task._id !== exceptTaskId) {
+      await ctx.db.patch(
+        "moderationTasks",
+        task._id,
+        clearTaskLeasePatch("superseded"),
+      );
+    }
   }
 }
-
-/**
- * Cross-domain service entry point: enqueue text moderation for an owned
- * target. Validates org ownership and queue text bounds, supersedes existing
- * pending/failed tasks for the target, honors the explicit
- * ALLOW_UNMODERATED_TEXT=true bypass (marking the target clean and returning
- * undefined), otherwise inserts a fresh pending task, marks the target pending
- * with its task id, and schedules immediate worker processing.
- */
+async function provisionPendingTask(
+  ctx: MutationCtx,
+  args: {
+    organizationId?: Id<"organizations">;
+    targetType: ModerationTargetType;
+    targetId: string;
+    texts: string[];
+    fileId?: Id<"fileRecords">;
+  },
+  adapter: ModerationTargetAdapter,
+): Promise<Id<"moderationTasks">> {
+  const taskId = await ctx.db.insert("moderationTasks", {
+    ...(args.organizationId !== undefined
+      ? { organizationId: args.organizationId }
+      : {}),
+    targetType: args.targetType,
+    targetId: args.targetId,
+    texts: args.texts,
+    status: "pending",
+    attempts: 0,
+    nextAttemptAt: Date.now(),
+  });
+  await adapter.applyState(
+    ctx,
+    args.targetId,
+    {
+      moderationStatus: "pending",
+      moderationCategory: undefined,
+      moderationTaskId: taskId,
+    },
+    args.organizationId,
+  );
+  if (args.fileId !== undefined) {
+    await ctx.scheduler.runAfter(
+      0,
+      internal.filesGateway.files.moderateFileRecord,
+      { fileId: args.fileId, taskId },
+    );
+  } else {
+    await ctx.scheduler.runAfter(
+      0,
+      internal.content.moderationQueue.processModerationTask,
+      { taskId },
+    );
+  }
+  return taskId;
+}
 export async function enqueueTargetModeration(
   ctx: MutationCtx,
   args: {
@@ -460,8 +398,8 @@ export async function enqueueTargetModeration(
     args.targetId,
     args.organizationId,
   );
+  await supersedePendingAndFailedTasks(ctx, args.targetType, args.targetId);
   if (textModerationBypassEnabled()) {
-    await supersedePendingAndFailedTasks(ctx, args.targetType, args.targetId);
     await applyModerationBypassClean(
       ctx,
       adapter,
@@ -471,46 +409,12 @@ export async function enqueueTargetModeration(
     );
     return undefined;
   }
-
-  await supersedePendingAndFailedTasks(ctx, args.targetType, args.targetId);
-
-  const taskId = await ctx.db.insert("moderationTasks", {
-    organizationId: args.organizationId,
-    targetType: args.targetType,
-    targetId: args.targetId,
-    texts: normalizedTexts,
-    status: "pending",
-    attempts: 0,
-    nextAttemptAt: Date.now(),
-  });
-  await adapter.applyState(
+  return await provisionPendingTask(
     ctx,
-    args.targetId,
-    {
-      moderationStatus: "pending",
-      moderationCategory: undefined,
-      moderationTaskId: taskId,
-    },
-    args.organizationId,
+    { ...args, texts: normalizedTexts },
+    adapter,
   );
-  await ctx.scheduler.runAfter(
-    0,
-    internal.content.moderationQueue.processModerationTask,
-    { taskId },
-  );
-  return taskId;
 }
-
-/**
- * Cross-domain service entry point for file uploads: enqueue the dedicated
- * files-gateway moderation pipeline on a durable moderationTasks row. Unlike
- * generic text queueing this never inspects/moderates `texts` (file moderation
- * keeps the magic-byte/MIME/image pipeline in the files worker), but shares the
- * same task row, target pointer, lease/retry/dead-letter state machine, and
- * retention cleanup. `organizationId` is optional because pre-claim uploads
- * may be untagged. Schedules the dedicated file worker with the durable task
- * id (never the attempt-only legacy path).
- */
 export async function enqueueFileModerationTask(
   ctx: MutationCtx,
   args: {
@@ -521,50 +425,27 @@ export async function enqueueFileModerationTask(
   const adapter = getModerationTargetAdapter("fileRecord");
   const state = await adapter.loadState(ctx, args.fileId, args.organizationId);
   if (!state.exists || state.organizationId !== args.organizationId) {
-    throw new ConvexError("Moderation target not found in this organization");
+    throw new ConvexError(TARGET_NOT_FOUND_MESSAGE);
   }
   await supersedePendingAndFailedTasks(ctx, "fileRecord", args.fileId);
-  const taskId = await ctx.db.insert("moderationTasks", {
-    ...(args.organizationId !== undefined
-      ? { organizationId: args.organizationId }
-      : {}),
-    targetType: "fileRecord",
-    targetId: args.fileId,
-    texts: [],
-    status: "pending",
-    attempts: 0,
-    nextAttemptAt: Date.now(),
-  });
-  await adapter.applyState(
+  return await provisionPendingTask(
     ctx,
-    args.fileId,
     {
-      moderationStatus: "pending",
-      moderationCategory: undefined,
-      moderationTaskId: taskId,
+      organizationId: args.organizationId,
+      targetType: "fileRecord",
+      targetId: args.fileId,
+      texts: [],
+      fileId: args.fileId,
     },
-    args.organizationId,
+    adapter,
   );
-  await ctx.scheduler.runAfter(
-    0,
-    internal.filesGateway.files.moderateFileRecord,
-    { fileId: args.fileId, taskId },
-  );
-  return taskId;
 }
-
-/** Load a moderation task row by id (internal query/debug support). */
 export async function getModerationTask(
   ctx: ReadDbCtx,
   args: { taskId: Id<"moderationTasks"> },
 ): Promise<Doc<"moderationTasks"> | null> {
   return await ctx.db.get("moderationTasks", args.taskId);
 }
-
-/**
- * Load due pending moderation tasks ordered by nextAttemptAt, validating the
- * limit into [1, MAX_DUE_LIMIT] (default DEFAULT_DUE_LIMIT).
- */
 export async function getDueModerationTasks(
   ctx: ReadDbCtx,
   args: { now: number; limit?: number },
@@ -572,8 +453,7 @@ export async function getDueModerationTasks(
   const limit = resolveScanLimit(args.limit, MAX_DUE_LIMIT, {
     defaultLimit: DEFAULT_DUE_LIMIT,
   });
-  // Scan a bounded look-ahead window and skip actively leased rows so a
-  // leased prefix cannot fill the due list and starve unleased work.
+  // Bounded look-ahead skips leased rows so a leased prefix cannot starve work.
   const scanLimit = Math.min(
     MAX_DUE_LIMIT * 4,
     Math.max(limit * 4, limit + 50),
@@ -589,12 +469,6 @@ export async function getDueModerationTasks(
     .filter((task) => !isModerationLeaseActive(task.leaseUntil, args.now))
     .slice(0, limit);
 }
-
-/**
- * Claim a pending moderation task by writing a lease deadline. Validates
- * `now` and `leaseMs`; refuses non-pending tasks, tasks not yet due, and
- * tasks with an active lease. Returns the leased task snapshot on success.
- */
 export async function claimModerationTask(
   ctx: WriteDbCtx,
   args: {
@@ -610,18 +484,16 @@ export async function claimModerationTask(
     throw new ConvexError("leaseMs must be a positive integer");
   }
   const task = await ctx.db.get("moderationTasks", args.taskId);
-  if (task?.status !== "pending") {
-    return { claimed: false as const };
-  }
+  if (task?.status !== "pending") return { claimed: false as const };
   const malformedReason = malformedTextModerationReason(ctx, task);
   if (malformedReason !== null) {
     await failMalformedTextModerationTask(ctx, task, malformedReason);
     return { claimed: false as const };
   }
-  if (task.nextAttemptAt > args.now) {
-    return { claimed: false as const };
-  }
-  if (isModerationLeaseActive(task.leaseUntil, args.now)) {
+  if (
+    task.nextAttemptAt > args.now ||
+    isModerationLeaseActive(task.leaseUntil, args.now)
+  ) {
     return { claimed: false as const };
   }
   const leaseUntil = moderationLeaseUntil(args.now, args.leaseMs);
@@ -637,15 +509,6 @@ export async function claimModerationTask(
     task: { ...task, leaseUntil },
   };
 }
-
-type OwnedActiveLeaseContext = {
-  ready: true;
-  task: Doc<"moderationTasks">;
-  adapter: ModerationTargetAdapter;
-  state: ModerationTargetState;
-  now: number;
-};
-
 async function loadOwnedActiveLeaseTaskAndTarget(
   ctx: WriteDbCtx,
   args: {
@@ -654,16 +517,21 @@ async function loadOwnedActiveLeaseTaskAndTarget(
     now?: number | undefined;
     assertTask?: (task: Doc<"moderationTasks">) => void;
   },
-): Promise<
-  | { ready: false; task: Doc<"moderationTasks"> | null }
-  | OwnedActiveLeaseContext
-> {
+) {
   const task = await ctx.db.get("moderationTasks", args.taskId);
   if (task?.status !== "pending") {
-    return { ready: false, task };
+    return { ready: false as const, task };
   }
-  const now = resolveLeaseCheckNow(args.now);
-  assertActiveLease(task, args.leaseUntil, now);
+  const now = args.now ?? Date.now();
+  if (!Number.isFinite(now)) {
+    throw new ConvexError("now must be a finite timestamp");
+  }
+  if (task.leaseUntil !== args.leaseUntil) {
+    throw new ConvexError("Moderation task lease is stale");
+  }
+  if (!isModerationLeaseActive(task.leaseUntil, now)) {
+    throw new ConvexError("Moderation task lease has expired");
+  }
   args.assertTask?.(task);
   const malformedReason = malformedTextModerationReason(ctx, task);
   if (malformedReason !== null) {
@@ -672,7 +540,7 @@ async function loadOwnedActiveLeaseTaskAndTarget(
       task,
       malformedReason,
     );
-    return { ready: false, task: failed };
+    return { ready: false as const, task: failed };
   }
   const adapter = getModerationTargetAdapter(task.targetType);
   let state: ModerationTargetState;
@@ -683,9 +551,8 @@ async function loadOwnedActiveLeaseTaskAndTarget(
       isTargetOrganizationMismatchError(error) &&
       !TARGET_TYPES_WITH_DIRECT_RAW_LOADERS.has(task.targetType)
     ) {
-      // Scoped-only loaders without a raw by-id API cannot distinguish a
-      // deleted target from a foreign one; settle without applying to the
-      // target instead of leaving the task leased for repeated retries.
+      // Scoped-only loaders cannot distinguish deleted from foreign; settle
+      // without applying instead of cycling retries.
       state = { exists: false };
     } else {
       throw error;
@@ -694,9 +561,8 @@ async function loadOwnedActiveLeaseTaskAndTarget(
   if (state.exists && state.organizationId !== task.organizationId) {
     throw new ConvexError("Moderation target organization mismatch");
   }
-  return { ready: true, task, adapter, state, now };
+  return { ready: true as const, task, adapter, state, now };
 }
-
 function canApplyTaskOutcomeToTarget(
   task: Doc<"moderationTasks">,
   state: ModerationTargetState,
@@ -707,13 +573,6 @@ function canApplyTaskOutcomeToTarget(
     (task.targetType !== "fileRecord" || state.moderationStatus === "pending")
   );
 }
-
-/**
- * Apply a worker moderation outcome to a leased task. Rejects stale leases and
- * target organization mismatches, marks the task clean/flagged and clears
- * texts/lease/error, patches the target only when it still points at this
- * task, and audits flagged or bypassed applications.
- */
 export async function applyModerationTaskResult(
   ctx: WriteDbCtx,
   args: {
@@ -722,16 +581,12 @@ export async function applyModerationTaskResult(
     categories: string;
     leaseUntil: number;
     bypassed?: boolean;
-    /** Effective MIME for fileRecord outcomes (fail-closed clean guard). */
     mimeType?: string;
-    /** Clock used for lease-expiry validation (defaults to Date.now()). */
     now?: number;
   },
 ): Promise<{ applied: boolean }> {
   const loaded = await loadOwnedActiveLeaseTaskAndTarget(ctx, args);
-  if (!loaded.ready) {
-    return { applied: false };
-  }
+  if (!loaded.ready) return { applied: false };
   const { task, adapter, state } = loaded;
   const isFileTarget = task.targetType === "fileRecord";
   const status: ModerationStatus = args.flagged ? "flagged" : "clean";
@@ -741,58 +596,42 @@ export async function applyModerationTaskResult(
     task._id,
     clearTaskLeasePatch(status, { categories, attempts: 0 }),
   );
-  let applied = false;
-  if (canApplyTaskOutcomeToTarget(task, state)) {
-    applied = await adapter.applyState(
-      ctx,
-      task.targetId,
-      {
-        moderationStatus: status,
-        moderationCategory: isFileTarget
-          ? categories || undefined
-          : args.flagged
-            ? categories || undefined
-            : undefined,
-        ...(isFileTarget && args.mimeType !== undefined
-          ? { mimeType: args.mimeType }
-          : {}),
-      },
-      task.organizationId,
-    );
-  }
+  if (!canApplyTaskOutcomeToTarget(task, state)) return { applied: false };
+  const applied = await adapter.applyState(
+    ctx,
+    task.targetId,
+    {
+      moderationStatus: status,
+      moderationCategory:
+        isFileTarget || args.flagged ? categories || undefined : undefined,
+      ...(isFileTarget && args.mimeType !== undefined
+        ? { mimeType: args.mimeType }
+        : {}),
+    },
+    task.organizationId,
+  );
   if (applied && args.flagged) {
-    await writeAudit(ctx, {
-      organizationId: task.organizationId,
-      action: "moderation.flagged",
-      targetType: task.targetType,
-      targetId: task.targetId,
-      details: `categories=${categories}`,
-    });
+    await writeModerationAudit(
+      ctx,
+      task,
+      "moderation.flagged",
+      `categories=${categories}`,
+    );
   } else if (applied && args.bypassed) {
-    await writeAudit(ctx, {
-      organizationId: task.organizationId,
-      action: "moderation.bypassed",
-      targetType: task.targetType,
-      targetId: task.targetId,
-      details: "ALLOW_UNMODERATED_TEXT=true",
-    });
+    await writeModerationAudit(
+      ctx,
+      task,
+      "moderation.bypassed",
+      "ALLOW_UNMODERATED_TEXT=true",
+    );
   }
   return { applied };
 }
-
-/**
- * Settle a fileRecord moderation task without a provider verdict (missing
- * provider key after enqueue): marks the lease-matched task `skipped` and
- * applies the explicit `skipped` file moderation status (which still remains
- * ineligible unless ALLOW_UNMODERATED_FILES=true). Non-file targets are
- * rejected because their status machine has no skipped state.
- */
 export async function applyModerationTaskSkip(
   ctx: WriteDbCtx,
   args: {
     taskId: Id<"moderationTasks">;
     leaseUntil: number;
-    /** Clock used for lease-expiry validation (defaults to Date.now()). */
     now?: number;
   },
 ): Promise<{ applied: boolean }> {
@@ -806,49 +645,32 @@ export async function applyModerationTaskSkip(
       }
     },
   });
-  if (!loaded.ready) {
-    return { applied: false };
-  }
+  if (!loaded.ready) return { applied: false };
   const { task, adapter, state } = loaded;
   await ctx.db.patch(
     "moderationTasks",
     task._id,
     clearTaskLeasePatch("skipped", { attempts: 0 }),
   );
-  let applied = false;
-  if (canApplyTaskOutcomeToTarget(task, state)) {
-    applied = await adapter.applyState(
-      ctx,
-      task.targetId,
-      {
-        moderationStatus: "skipped",
-        moderationCategory: undefined,
-      },
-      task.organizationId,
-    );
-  }
+  if (!canApplyTaskOutcomeToTarget(task, state)) return { applied: false };
+  const applied = await adapter.applyState(
+    ctx,
+    task.targetId,
+    { moderationStatus: "skipped", moderationCategory: undefined },
+    task.organizationId,
+  );
   return { applied };
 }
-
-/**
- * Abandon a lease-matched task whose target is no longer pending (stale
- * internal action after a manual/staff verdict): marks the task terminal
- * `superseded`, clears its lease/texts, and clears the target pointer iff it
- * still refers to this task. Never overwrites the target's moderation verdict.
- */
 export async function abandonModerationTask(
   ctx: WriteDbCtx,
   args: {
     taskId: Id<"moderationTasks">;
     leaseUntil: number;
-    /** Clock used for lease-expiry validation (defaults to Date.now()). */
     now?: number;
   },
 ): Promise<{ abandoned: boolean }> {
   const loaded = await loadOwnedActiveLeaseTaskAndTarget(ctx, args);
-  if (!loaded.ready) {
-    return { abandoned: false };
-  }
+  if (!loaded.ready) return { abandoned: false };
   const { task, adapter, state } = loaded;
   await ctx.db.patch(
     "moderationTasks",
@@ -860,28 +682,14 @@ export async function abandonModerationTask(
   }
   return { abandoned: true };
 }
-
-/**
- * Record a worker failure for a leased task. Rejects stale leases and target
- * organization mismatches; increments attempts and either marks the task and
- * target failed (dead-letter, or immediately when `permanent`) with a
- * truncated redacted error audit, or schedules a retry using the shared backoff
- * schedule (routing fileRecord retries to the dedicated files worker).
- */
 export async function recordModerationFailure(
   ctx: MutationCtx,
   args: {
     taskId: Id<"moderationTasks">;
     error: string;
     leaseUntil: number;
-    /** Terminal failure immediately (permanent policy/provider rejection). */
     permanent?: boolean;
-    /**
-     * Outcome category stored on terminal failure (and applied to the target).
-     * Omitted for generic text targets to preserve existing undefined category.
-     */
     failureCategory?: string;
-    /** Clock used for lease-expiry validation (defaults to Date.now()). */
     now?: number;
   },
 ): Promise<{ attempts: number; status: ModerationTaskStatus }> {
@@ -894,22 +702,10 @@ export async function recordModerationFailure(
   }
   const { task, adapter, state, now } = loaded;
   const attempts = task.attempts + 1;
-  const fileTargetId =
-    task.targetType === "fileRecord"
-      ? ctx.db.normalizeId("fileRecords", task.targetId)
-      : null;
-  const malformedFileTarget =
-    task.targetType === "fileRecord" && fileTargetId === null;
-  const lastError = malformedFileTarget
-    ? MALFORMED_INVALID_TARGET_MESSAGE
-    : sanitizeModerationErrorMessage(args.error);
-  const terminal =
-    args.permanent === true ||
-    isModerationAttemptExhausted(attempts) ||
-    malformedFileTarget;
-  if (terminal) {
+  const lastError = sanitizeModerationErrorMessage(args.error);
+  if (args.permanent === true || isModerationAttemptExhausted(attempts)) {
     await ctx.db.patch("moderationTasks", task._id, {
-      status: "failed",
+      status: "failed" as const,
       attempts,
       lastError,
       texts: [],
@@ -929,116 +725,85 @@ export async function recordModerationFailure(
         task.organizationId,
       );
     }
-    await writeAudit(ctx, {
-      organizationId: task.organizationId,
-      action: "moderation.failed",
-      targetType: task.targetType,
-      targetId: task.targetId,
-      details: `error=${sanitizeModerationErrorMessage(
-        malformedFileTarget ? MALFORMED_INVALID_TARGET_MESSAGE : args.error,
+    await writeModerationAudit(
+      ctx,
+      task,
+      "moderation.failed",
+      `error=${sanitizeModerationErrorMessage(
+        args.error,
         MAX_AUDIT_ERROR_LENGTH,
       )}`,
-    });
+    );
     return { attempts, status: "failed" };
   }
   const retryAt = moderationRetryAt(now, attempts);
-  const delay = retryAt - now;
   await ctx.db.patch("moderationTasks", task._id, {
     attempts,
     lastError,
     nextAttemptAt: retryAt,
     leaseUntil: undefined,
   });
+  const fileTargetId =
+    task.targetType === "fileRecord"
+      ? ctx.db.normalizeId("fileRecords", task.targetId)
+      : null;
   if (fileTargetId !== null) {
     await ctx.scheduler.runAfter(
-      delay,
+      retryAt - now,
       internal.filesGateway.files.moderateFileRecord,
       { fileId: fileTargetId, taskId: task._id },
     );
-    return { attempts, status: "pending" };
+  } else {
+    await ctx.scheduler.runAfter(
+      retryAt - now,
+      internal.content.moderationQueue.processModerationTask,
+      { taskId: task._id },
+    );
   }
-  await ctx.scheduler.runAfter(
-    delay,
-    internal.content.moderationQueue.processModerationTask,
-    { taskId: task._id },
-  );
   return { attempts, status: "pending" };
 }
-
-/**
- * Durable worker action for a single moderation task: fileRecord tasks are
- * dispatched to the dedicated files-gateway pipeline (magic-byte/MIME/image,
- * never generic text moderation). Text tasks claim a lease, honor the explicit
- * text-moderation bypass (applying clean without a provider call), call the
- * shared OpenAI adapter (chat keeps its fetch-based adapter path; content uses
- * moderateTextItems), and apply the result. Provider failures are redacted and
- * recorded through recordModerationFailure, preserving retry/dead-letter
- * semantics; a failed failure-recording attempt returns skipped.
- */
+function skippedTask(error?: string): ModerationTaskProcessResult {
+  return {
+    processed: false,
+    status: "skipped",
+    ...(error !== undefined ? { error } : {}),
+  };
+}
 export async function processModerationTask(
   ctx: ActionCtx,
   args: { taskId: Id<"moderationTasks"> },
 ): Promise<ModerationTaskProcessResult> {
-  // File records keep the dedicated magic-byte/MIME/image pipeline: route due
-  // fileRecord tasks to the files worker without claiming them as text tasks.
   const taskRef = await ctx.runQuery(
     internal.content.moderationQueue.getModerationTask,
     { taskId: args.taskId },
   );
-  if (!taskRef) {
-    return { processed: false, status: "skipped" };
-  }
+  if (!taskRef) return skippedTask();
   if (taskRef.targetType === "fileRecord") {
-    if (taskRef.status !== "pending") {
-      return { processed: false, status: "skipped" };
-    }
-    // Run the dedicated files worker in-process so cron sweeps/direct
-    // callers observe the lease-managed outcome; it never runs text
-    // moderation. Claiming validates/normalizes the fileRecord target id and
-    // terminal-fails malformed rows without a provider call. Wrap unexpected
-    // errors like text-task failures instead of propagating or scheduling an
-    // immediate retry loop.
+    if (taskRef.status !== "pending") return skippedTask();
+    // Dedicated file pipeline runs in-process so callers observe the lease outcome.
     try {
       const outcome = await runFileModerationTask(ctx, {
         fileId: taskRef.targetId,
         taskId: taskRef._id,
       });
-      if (!outcome.processed) {
-        return {
-          processed: false,
-          status: "skipped",
-          ...(outcome.error !== undefined ? { error: outcome.error } : {}),
-        };
-      }
+      if (!outcome.processed) return skippedTask(outcome.error);
       return {
         processed: true,
         status: outcome.status,
         ...(outcome.flagged !== undefined ? { flagged: outcome.flagged } : {}),
       };
     } catch (error) {
-      return {
-        processed: false,
-        status: "skipped",
-        error: sanitizeModerationErrorMessage(error),
-      };
+      return skippedTask(sanitizeModerationErrorMessage(error));
     }
   }
   const claim = await ctx.runMutation(
     internal.content.moderationQueue.claimModerationTask,
-    {
-      taskId: args.taskId,
-      now: Date.now(),
-      leaseMs: MODERATION_LEASE_MS,
-    },
+    { taskId: args.taskId, now: Date.now(), leaseMs: MODERATION_LEASE_MS },
   );
-  if (!claim.claimed) {
-    return { processed: false, status: "skipped" };
-  }
+  if (!claim.claimed) return skippedTask();
   const task = claim.task;
   try {
     if (textModerationBypassEnabled()) {
-      // Flag flipped on after enqueue: apply clean without touching the
-      // provider (no key or network call needed).
       const applied = await ctx.runMutation(
         internal.content.moderationQueue.applyModerationTaskResult,
         {
@@ -1057,10 +822,30 @@ export async function processModerationTask(
         applied: applied.applied,
       };
     }
-    const result =
-      task.targetType === "commsMessage"
-        ? await moderateCommsMessageTexts(task.texts)
-        : await moderateTextItems(task.texts);
+    let result: { flagged: boolean; categories: string };
+    if (task.targetType === "commsMessage") {
+      const inputs = task.texts
+        .filter((text) => text.trim().length > 0)
+        .map((text) => ({ type: "text" as const, text }));
+      const apiKey = getOpenAiConfig().apiKey;
+      if (inputs.length === 0) {
+        result = { flagged: false, categories: "" };
+      } else if (!apiKey) {
+        throw new ConvexError("OPENAI_API_KEY is not configured");
+      } else {
+        const aggregated = await moderateInputs(inputs, {
+          apiKey,
+          maxAttempts: 1,
+          timeoutMs: COMMS_MODERATION_TIMEOUT_MS,
+        });
+        result = {
+          flagged: aggregated.flagged,
+          categories: aggregated.categories.join(", "),
+        };
+      }
+    } else {
+      result = await moderateTextItems(task.texts);
+    }
     const applied = await ctx.runMutation(
       internal.content.moderationQueue.applyModerationTaskResult,
       {
@@ -1089,26 +874,12 @@ export async function processModerationTask(
           now: Date.now(),
         },
       );
-      return {
-        processed: false,
-        status: failure.status,
-        error: message,
-      };
+      return { processed: false, status: failure.status, error: message };
     } catch (recordError) {
-      return {
-        processed: false,
-        status: "skipped",
-        error: sanitizeModerationErrorMessage(recordError),
-      };
+      return skippedTask(sanitizeModerationErrorMessage(recordError));
     }
   }
 }
-
-/**
- * Cron sweep action: loads due pending tasks via getDueModerationTasks and
- * processes each through processModerationTask, counting processed/skipped/
- * error outcomes and logging per-task exceptions without aborting the sweep.
- */
 export async function processDueModerationTasks(
   ctx: ActionCtx,
   args: { limit?: number; now?: number },
@@ -1128,7 +899,7 @@ export async function processDueModerationTasks(
   let errors = 0;
   let attempted = 0;
   let stoppedEarly = false;
-  for (let index = 0; index < due.length; index += 1) {
+  for (const task of due) {
     if (
       attempted >= MAX_DUE_BATCH_TASKS ||
       Date.now() - startedAt >= MAX_DUE_BATCH_WALL_CLOCK_MS
@@ -1136,21 +907,14 @@ export async function processDueModerationTasks(
       stoppedEarly = true;
       break;
     }
-    const task = due[index];
-    if (!task) continue;
-    // A concurrently leased task is skipped without consuming task budget or
-    // scheduling a tight continuation loop.
+    // Actively leased tasks are skipped without consuming budget.
     if (isModerationLeaseActive(task.leaseUntil, sweepNow)) continue;
     attempted += 1;
     try {
       const result = await processModerationTask(ctx, { taskId: task._id });
-      if (result.processed) {
-        processed++;
-      } else if (result.error) {
-        errors++;
-      } else {
-        skipped++;
-      }
+      if (result.processed) processed++;
+      else if (result.error) errors++;
+      else skipped++;
     } catch (error) {
       errors++;
       console.error(
@@ -1174,87 +938,6 @@ export async function processDueModerationTasks(
   }
   return { processed, skipped, errors };
 }
-
-async function findLatestRetryableTask(
-  ctx: ReadDbCtx,
-  args: {
-    organizationId: Id<"organizations">;
-    targetType: ModerationTargetType;
-    targetId: string;
-    preferredTaskId?: Id<"moderationTasks">;
-  },
-): Promise<Doc<"moderationTasks"> | null> {
-  if (args.preferredTaskId) {
-    const preferred = await ctx.db.get("moderationTasks", args.preferredTaskId);
-    if (
-      preferred &&
-      preferred.organizationId === args.organizationId &&
-      // A corrupt/stale target pointer must never revive a task owned by a
-      // different target (same org included): fall through to the
-      // target-scoped search below (or a fresh enqueue) in that case.
-      preferred.targetType === args.targetType &&
-      preferred.targetId === args.targetId &&
-      (preferred.status === "failed" || preferred.status === "pending")
-    ) {
-      return preferred;
-    }
-  }
-  const pending = await ctx.db
-    .query("moderationTasks")
-    .withIndex("by_target_status", (q) =>
-      q
-        .eq("targetType", args.targetType)
-        .eq("targetId", args.targetId)
-        .eq("status", "pending"),
-    )
-    .take(1);
-  const failed = await ctx.db
-    .query("moderationTasks")
-    .withIndex("by_target_status", (q) =>
-      q
-        .eq("targetType", args.targetType)
-        .eq("targetId", args.targetId)
-        .eq("status", "failed"),
-    )
-    .take(MAX_SUPERSEDE_FAILED);
-  const candidates = [...pending, ...failed]
-    .filter((task) => task.organizationId === args.organizationId)
-    .sort((a, b) => b._creationTime - a._creationTime);
-  return candidates[0] ?? null;
-}
-
-async function findActiveTaskLease(
-  ctx: ReadDbCtx,
-  targetType: ModerationTargetType,
-  targetId: string,
-  now: number,
-): Promise<Id<"moderationTasks"> | null> {
-  const pending = await ctx.db
-    .query("moderationTasks")
-    .withIndex("by_target_status", (q) =>
-      q
-        .eq("targetType", targetType)
-        .eq("targetId", targetId)
-        .eq("status", "pending"),
-    )
-    .take(MAX_SUPERSEDE_FAILED);
-  for (const task of pending) {
-    if (isModerationLeaseActive(task.leaseUntil, now)) {
-      return task._id;
-    }
-  }
-  return null;
-}
-
-/**
- * Staff retry orchestration for a failed/pending moderation target: verifies
- * org ownership and retryable state, honors the explicit bypass (marking the
- * target clean and auditing bypassed retry), rejects active leases, rebuilds
- * texts, revives the latest retryable task (or enqueues a fresh one after
- * retention purge), supersedes other pending/failed tasks, patches target
- * state, schedules processing, and audits the retry. Authorization checks stay
- * in the endpoint wrapper; the caller passes the authenticated org/profile ids.
- */
 export async function retryTargetModeration(
   ctx: MutationCtx,
   args: {
@@ -1294,18 +977,23 @@ export async function retryTargetModeration(
       state.moderationStatus,
       args.organizationId,
     );
-    await writeAudit(ctx, {
-      organizationId: args.organizationId,
-      actorProfileId: args.actorProfileId,
-      action: "moderation.retried",
-      targetType: args.targetType,
-      targetId: args.targetId,
-      details: "bypassed=ALLOW_UNMODERATED_TEXT",
-    });
+    await writeModerationAudit(
+      ctx,
+      args,
+      "moderation.retried",
+      "bypassed=ALLOW_UNMODERATED_TEXT",
+    );
     return { taskId: null, bypassed: true };
   }
   const now = Date.now();
-  if (await findActiveTaskLease(ctx, args.targetType, args.targetId, now)) {
+  const pendingTasks = await queryTargetTasks(
+    ctx,
+    args.targetType,
+    args.targetId,
+    "pending",
+    MAX_SUPERSEDE_FAILED,
+  );
+  if (pendingTasks.some((t) => isModerationLeaseActive(t.leaseUntil, now))) {
     throw new ConvexError(
       "Moderation task is currently leased for processing; wait for the lease to expire before retrying",
     );
@@ -1316,40 +1004,58 @@ export async function retryTargetModeration(
     args.targetId,
     args.organizationId,
   );
-  if (!texts) {
-    throw new ConvexError("Moderation target not found in this organization");
-  }
+  if (!texts) throw new ConvexError(TARGET_NOT_FOUND_MESSAGE);
   const normalizedTexts = normalizeModerationTexts(texts);
-  const task = await findLatestRetryableTask(ctx, {
-    organizationId: args.organizationId,
-    targetType: args.targetType,
-    targetId: args.targetId,
-    preferredTaskId: state.moderationTaskId,
-  });
+  let task: Doc<"moderationTasks"> | null = null;
+  if (state.moderationTaskId) {
+    const preferred = await ctx.db.get(
+      "moderationTasks",
+      state.moderationTaskId,
+    );
+    if (
+      preferred &&
+      preferred.organizationId === args.organizationId &&
+      // A corrupt pointer must never revive a task owned by another target.
+      preferred.targetType === args.targetType &&
+      preferred.targetId === args.targetId &&
+      (preferred.status === "failed" || preferred.status === "pending")
+    ) {
+      task = preferred;
+    }
+  }
   if (!task) {
-    // Retention purge may have deleted the failed task while the target
-    // stayed failed. Enqueue a fresh task from current texts (superseding is
-    // handled inside enqueueTargetModeration).
+    const pending = await queryTargetTasks(
+      ctx,
+      args.targetType,
+      args.targetId,
+      "pending",
+      1,
+    );
+    const failed = await queryTargetTasks(
+      ctx,
+      args.targetType,
+      args.targetId,
+      "failed",
+      MAX_SUPERSEDE_FAILED,
+    );
+    const candidates = [...pending, ...failed]
+      .filter((candidate) => candidate.organizationId === args.organizationId)
+      .sort((a, b) => b._creationTime - a._creationTime);
+    task = candidates[0] ?? null;
+  }
+  if (!task) {
+    // Retention purge may have deleted the failed task; enqueue a fresh one.
     const freshTaskId = await enqueueTargetModeration(ctx, {
       organizationId: args.organizationId,
       targetType: args.targetType,
       targetId: args.targetId,
       texts,
     });
-    if (!freshTaskId) {
+    if (!freshTaskId)
       throw new ConvexError("Unable to enqueue moderation task");
-    }
-    await writeAudit(ctx, {
-      organizationId: args.organizationId,
-      actorProfileId: args.actorProfileId,
-      action: "moderation.retried",
-      targetType: args.targetType,
-      targetId: args.targetId,
-    });
+    await writeModerationAudit(ctx, args, "moderation.retried");
     return { taskId: freshTaskId };
   }
-  // Keep one active task per target: supersede any other pending/failed
-  // tasks before reviving the chosen one.
   await supersedePendingAndFailedTasks(
     ctx,
     args.targetType,
@@ -1357,7 +1063,7 @@ export async function retryTargetModeration(
     task._id,
   );
   await ctx.db.patch("moderationTasks", task._id, {
-    status: "pending",
+    status: "pending" as const,
     attempts: 0,
     nextAttemptAt: now,
     leaseUntil: undefined,
@@ -1380,12 +1086,6 @@ export async function retryTargetModeration(
     internal.content.moderationQueue.processModerationTask,
     { taskId: task._id },
   );
-  await writeAudit(ctx, {
-    organizationId: args.organizationId,
-    actorProfileId: args.actorProfileId,
-    action: "moderation.retried",
-    targetType: args.targetType,
-    targetId: args.targetId,
-  });
+  await writeModerationAudit(ctx, args, "moderation.retried");
   return { taskId: task._id };
 }

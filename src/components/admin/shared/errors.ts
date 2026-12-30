@@ -7,23 +7,27 @@ import {
   type Value,
 } from "convex/values";
 
-// Turn a thrown Convex/React error into a short toast-safe message.
-//
-// Convex errors are observed in several shapes: rate-limit errors, plain
-// Error/string messages, nested objects (`{ message }`, `{ data }`, `{ cause }`),
-// and transport envelopes such as
-//   "[CONVEX M(bookings:update)] [Request ID: ...] Server Error
-//    Uncaught ConvexError: Booking not found\n at handler (...)"
-// This single cleaner strips every leading envelope variant, handles multiline
-// JSON payloads, drops stack/client noise, keeps the first meaningful line, and
-// caps the result length.
-
 const FALLBACK_MESSAGE = "Something went wrong. Please try again.";
 const MAX_ERROR_LENGTH = 220;
 const MAX_EXTRACT_DEPTH = 4;
 
+const ENVELOPE_PREFIXES = [
+  /^\[CONVEX[^\]]*\]\s*/i,
+  /^\[Request ID:[^\]]*\]\s*/i,
+  /^Server Error:?\s*/i,
+  /^Uncaught\s+(?:Error|ConvexError):?\s*/i,
+  /^ConvexError:\s*/i,
+  /^Error:\s*/i,
+];
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function collectMessageCandidates(
@@ -37,12 +41,8 @@ function collectMessageCandidates(
     return;
   }
   if (value instanceof Error) {
-    if (typeof value.message === "string" && value.message.trim().length > 0) {
-      out.push(value.message);
-    }
-    // ConvexError stores user-facing payloads in `data` separately from the
-    // transport message; collect it so an empty/envelope-only message can
-    // still fall back to the payload.
+    if (value.message.trim().length > 0) out.push(value.message);
+    // ConvexError carries user-facing payloads in `data`.
     if (isRecord(value) && "data" in value && value.data !== undefined) {
       collectMessageCandidates(value.data, depth + 1, out);
     }
@@ -65,44 +65,41 @@ function collectMessageCandidates(
   }
 }
 
+function extractCandidates(err: unknown): string[] {
+  const candidates: string[] = [];
+  collectMessageCandidates(err, 0, candidates);
+  return candidates;
+}
+
 type JsonParseResult =
   { kind: "message"; value: string } | { kind: "unusable" } | { kind: "none" };
 
 function parseJsonMessage(text: string): JsonParseResult {
   if (text === "null" || text === "undefined") return { kind: "unusable" };
   if (!text.startsWith('"') && !text.startsWith("{")) return { kind: "none" };
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(text);
-    if (typeof parsed === "string") {
-      const trimmed = parsed.trim();
-      return trimmed
-        ? { kind: "message", value: trimmed }
-        : { kind: "unusable" };
-    }
-    if (isRecord(parsed)) {
-      if (typeof parsed.message === "string" && parsed.message.trim()) {
-        return { kind: "message", value: parsed.message.trim() };
-      }
-      if (typeof parsed.error === "string" && parsed.error.trim()) {
-        return { kind: "message", value: parsed.error.trim() };
-      }
-      if (isRecord(parsed.error) && typeof parsed.error.message === "string") {
-        const nested = parsed.error.message.trim();
-        if (nested) return { kind: "message", value: nested };
-      }
-      return { kind: "unusable" };
-    }
+    parsed = JSON.parse(text);
   } catch {
-    if (text.startsWith("{")) return { kind: "unusable" };
-    return { kind: "none" };
+    return text.startsWith("{") ? { kind: "unusable" } : { kind: "none" };
+  }
+  const direct = nonEmptyString(parsed);
+  if (direct !== null) return { kind: "message", value: direct };
+  if (isRecord(parsed)) {
+    const message =
+      nonEmptyString(parsed.message) ?? nonEmptyString(parsed.error);
+    if (message !== null) return { kind: "message", value: message };
+    if (isRecord(parsed.error)) {
+      const nested = nonEmptyString(parsed.error.message);
+      if (nested !== null) return { kind: "message", value: nested };
+    }
   }
   return { kind: "unusable" };
 }
 
 function stripStackNoise(raw: string): string {
-  const lines = raw.split(/\r?\n/);
   const kept: string[] = [];
-  for (const line of lines) {
+  for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (/^at\s+\S/i.test(trimmed) || /^Called by client\b/i.test(trimmed)) {
       break;
@@ -115,38 +112,26 @@ function stripStackNoise(raw: string): string {
 function cleanEnvelope(raw: string): string | null {
   let text = raw.trim();
   if (!text) return null;
-
-  // Strip ONLY leading transport prefixes ("[CONVEX ...]", "[Request ID: ...]",
-  // "Server Error", "Uncaught Error/ConvexError:", "ConvexError:", "Error:")
-  // so mid-sentence mentions like "Failed to parse ConvexError: ..." stay intact.
   for (let step = 0; step < 8; step++) {
     const before = text;
-    text = text
-      .replace(/^\[CONVEX[^\]]*\]\s*/i, "")
-      .replace(/^\[Request ID:[^\]]*\]\s*/i, "")
-      .replace(/^Server Error:?\s*/i, "")
-      .replace(/^Uncaught\s+(?:Error|ConvexError):?\s*/i, "")
-      .replace(/^ConvexError:\s*/i, "")
-      .replace(/^Error:\s*/i, "")
-      .trimStart();
+    for (const prefix of ENVELOPE_PREFIXES) {
+      text = text.replace(prefix, "");
+    }
+    text = text.trimStart();
     if (text === before) break;
   }
-
   text = stripStackNoise(text);
   if (!text) return null;
 
-  const jsonResult = parseJsonMessage(text);
-  if (jsonResult.kind === "unusable") return null;
-
+  const parsed = parseJsonMessage(text);
+  if (parsed.kind === "unusable") return null;
   const candidate =
-    jsonResult.kind === "message"
-      ? jsonResult.value
+    parsed.kind === "message"
+      ? parsed.value
       : (text
           .split(/\r?\n/)
           .map((line) => line.trim())
           .find((line) => line.length > 0) ?? "");
-  if (!candidate) return null;
-
   const cleaned = candidate.replace(/\s+/g, " ").trim();
   if (!cleaned) return null;
   return cleaned.length > MAX_ERROR_LENGTH
@@ -159,29 +144,19 @@ function isSafeRateLimitError(err: unknown): err is ConvexError<{
   name: string;
   retryAfter: number;
 }> {
-  // @convex-dev/rate-limiter's `isRateLimitError` reads `err.data.kind`
-  // without checking `err.data != null`, throwing on `new ConvexError(null)`.
+  // `isRateLimitError` reads `err.data.kind` without a null check.
   return (
-    err instanceof ConvexError &&
-    typeof err.data === "object" &&
-    err.data !== null &&
-    isRateLimitError(err)
+    err instanceof ConvexError && isRecord(err.data) && isRateLimitError(err)
   );
 }
 
-/**
- * Canonical admin error formatter: surfaces rate-limit retry windows,
- * strips leading envelopes, unwraps JSON payloads, drops stack noise,
- * keeps one line, and caps at 220 characters.
- */
+/** Canonical admin error formatter: one cleaned line capped at 220 chars. */
 export function cleanErrorMessage(err: unknown): string {
   if (isSafeRateLimitError(err)) {
     const seconds = Math.max(1, Math.ceil(err.data.retryAfter / 1000));
     return `Too many requests. Please wait ${seconds}s before trying again.`;
   }
-  const candidates: string[] = [];
-  collectMessageCandidates(err, 0, candidates);
-  for (const candidate of candidates) {
+  for (const candidate of extractCandidates(err)) {
     const cleaned = cleanEnvelope(candidate);
     if (cleaned) return cleaned;
   }
@@ -190,14 +165,9 @@ export function cleanErrorMessage(err: unknown): string {
 
 const REQUEST_ID_PATTERN = /\[Request ID:\s*([A-Za-z0-9._-]{1,128})\]/i;
 
-/**
- * Extract an optional Convex request ID from an error envelope for support
- * correlation without exposing stack traces or internal frames.
- */
+/** Extract an optional Convex request ID for support correlation. */
 export function extractErrorRequestId(err: unknown): string | null {
-  const candidates: string[] = [];
-  collectMessageCandidates(err, 0, candidates);
-  for (const candidate of candidates) {
+  for (const candidate of extractCandidates(err)) {
     const match = REQUEST_ID_PATTERN.exec(candidate);
     if (match?.[1]) return match[1];
   }
@@ -211,13 +181,8 @@ export interface ErrorBoundaryDisplay {
 }
 
 /**
- * Resolve what the root error boundary may display.
- * - In production (`isDev === false`), only explicit user-facing errors
- *   (`ConvexError` or Convex rate-limit errors) surface cleaned copy; raw
- *   network/runtime failures (`fetch failed`, `ECONNREFUSED`, internal crashes)
- *   collapse to the generic fallback so internal details never leak.
- * - In local development (`isDev === true`), cleaned messages and stack traces
- *   are shown to aid debugging.
+ * Resolve what the root error boundary may display: production collapses raw
+ * runtime failures to the fallback; development shows cleaned copy + stacks.
  */
 export function resolveErrorBoundaryDisplay(
   err: unknown,
@@ -239,20 +204,12 @@ export function resolveErrorBoundaryDisplay(
   };
 }
 
-/**
- * Sanitize an `Error` message before TanStack Start serializes it into SSR
- * dehydration `<script>` tags or server-function responses. Preserves the
- * original message in local development; in production collapses non-Convex
- * runtime failures to the generic fallback while retaining any safe opaque
- * Convex Request ID for hydration parity and support correlation.
- */
+/** Sanitize an `Error` message before SSR dehydration / server-function output. */
 export function formatSerializedErrorMessage(
   err: Error,
   isDev: boolean,
 ): string {
-  if (isDev) {
-    return err.message;
-  }
+  if (isDev) return err.message;
   const requestId = extractErrorRequestId(err);
   return requestId !== null
     ? `[Request ID: ${requestId}] ${FALLBACK_MESSAGE}`
@@ -261,42 +218,28 @@ export function formatSerializedErrorMessage(
 
 const SAFE_REQUEST_ID_VALUE = /^[A-Za-z0-9._-]{1,128}$/;
 
-/**
- * Safely serialize a `ConvexError` for TanStack Start SSR dehydration and
- * server-function responses while preserving any opaque `[Request ID: ...]`
- * correlation token so client hydration matches SSR output identically.
- * Falls back to cleaned message text if `err.data` is not a valid Convex value.
- */
+/** Safely serialize a `ConvexError` payload while preserving its request ID. */
 export function serializeConvexErrorPayload(err: ConvexError<Value>): string {
   const requestId = extractErrorRequestId(err);
   try {
-    const jsonData = convexToJson(err.data);
-    return JSON.stringify({ d: jsonData, r: requestId });
+    return JSON.stringify({ d: convexToJson(err.data), r: requestId });
   } catch {
     return JSON.stringify({ d: cleanErrorMessage(err), r: requestId });
   }
 }
 
-/**
- * Safely deserialize a `ConvexError` payload (including untrusted client
- * server-function inputs) without throwing on malformed JSON or invalid Convex
- * values, restoring the optional `[Request ID: ...]` onto `err.message`.
- */
+/** Safely deserialize a `ConvexError` payload from untrusted JSON input. */
 export function deserializeConvexErrorPayload(
   raw: unknown,
 ): ConvexError<Value> {
-  if (typeof raw !== "string") {
-    return new ConvexError(FALLBACK_MESSAGE);
-  }
+  if (typeof raw !== "string") return new ConvexError(FALLBACK_MESSAGE);
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
     return new ConvexError(FALLBACK_MESSAGE);
   }
-  if (!isRecord(parsed)) {
-    return new ConvexError(FALLBACK_MESSAGE);
-  }
+  if (!isRecord(parsed)) return new ConvexError(FALLBACK_MESSAGE);
   let data: Value = FALLBACK_MESSAGE;
   if ("d" in parsed && parsed.d !== undefined) {
     try {
@@ -312,10 +255,7 @@ export function deserializeConvexErrorPayload(
   return err;
 }
 
-/**
- * Safely deserialize a sanitized `Error` payload (defending against forged
- * non-string seroval payloads on `/_serverFn/*`).
- */
+/** Safely deserialize a sanitized `Error` payload from untrusted input. */
 export function deserializeSafeErrorPayload(raw: unknown): Error {
   return new Error(typeof raw === "string" ? raw : FALLBACK_MESSAGE);
 }

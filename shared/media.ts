@@ -1,25 +1,16 @@
 // Pure media helpers: magic-byte MIME sniffing (never trust client claims)
 // and moderation-result aggregation policy.
 import { isRecord } from "./primitives";
-
-/** Maximum prefix inspected by `sniffMimeType` for text/SVG/OOXML markers. */
 export const MEDIA_SNIFF_WINDOW_BYTES = 64 * 1024;
-
-function startsWith(
-  bytes: Uint8Array,
-  signature: number[],
-  offset = 0,
-): boolean {
-  return signature.every((b, i) => bytes[offset + i] === b);
+function startsWith(bytes: Uint8Array, sig: number[], offset = 0): boolean {
+  return sig.every((b, i) => bytes[offset + i] === b);
 }
-
 function asciiAt(bytes: Uint8Array, text: string, offset: number): boolean {
   for (let i = 0; i < text.length; i += 1) {
     if (bytes[offset + i] !== text.charCodeAt(i)) return false;
   }
   return true;
 }
-
 function isPrintableText(text: string): boolean {
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);
@@ -29,41 +20,32 @@ function isPrintableText(text: string): boolean {
   }
   return true;
 }
-
-/**
- * When a sample window clips a UTF-8 byte stream in the middle of a multi-byte
- * code point, return the length excluding that incomplete trailing sequence.
- * Invalid bytes elsewhere in the window are left for the fatal decoder to
- * reject; we never shrink the window to accept a shorter valid prefix.
- */
+/** Drop only an incomplete multi-byte UTF-8 sequence clipped by the window end. */
 function clippedUtf8Length(bytes: Uint8Array): number {
   if (bytes.length <= MEDIA_SNIFF_WINDOW_BYTES) return bytes.length;
   const window = bytes.subarray(0, MEDIA_SNIFF_WINDOW_BYTES);
   let index = window.length - 1;
   let continuation = 0;
   while (index >= 0 && continuation < 3) {
-    const byte = window[index];
-    if (byte === undefined || (byte & 0xc0) !== 0x80) break;
+    if (((window[index] ?? 0) & 0xc0) !== 0x80) break;
     index -= 1;
     continuation += 1;
   }
   if (index < 0) return window.length;
-  const lead = window[index];
-  if (lead === undefined) return window.length;
-  let expected = 0;
-  if (lead >= 0xc2 && lead <= 0xdf) expected = 2;
-  else if (lead >= 0xe0 && lead <= 0xef) expected = 3;
-  else if (lead >= 0xf0 && lead <= 0xf4) expected = 4;
-  const available = window.length - index;
-  if (expected > 0 && available < expected) return index;
-  return window.length;
+  const lead = window[index] ?? 0;
+  const expected =
+    lead >= 0xc2 && lead <= 0xdf
+      ? 2
+      : lead >= 0xe0 && lead <= 0xef
+        ? 3
+        : lead >= 0xf0 && lead <= 0xf4
+          ? 4
+          : 0;
+  return expected > 0 && window.length - index < expected
+    ? index
+    : window.length;
 }
-
-/**
- * Find the index just past the closing `>` of a leading `<!DOCTYPE ...>`
- * declaration, respecting quotes, `[...]` internal subsets, XML comments, and
- * processing instructions. Returns -1 when unclosed so the caller stops safely.
- */
+/** Index past a leading DOCTYPE's closing `>`, respecting quotes/subset/PI/comments. */
 function skipDoctype(text: string): number {
   let i = "<!DOCTYPE".length;
   let bracketDepth = 0;
@@ -87,31 +69,14 @@ function skipDoctype(text: string): number {
       i = close + 2;
       continue;
     }
-    if (ch === "[") {
-      bracketDepth += 1;
-      i += 1;
-      continue;
-    }
-    if (ch === "]") {
-      if (bracketDepth > 0) bracketDepth -= 1;
-      i += 1;
-      continue;
-    }
-    if (ch === ">" && bracketDepth === 0) {
-      return i + 1;
-    }
+    if (ch === "[") bracketDepth += 1;
+    else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (ch === ">" && bracketDepth === 0) return i + 1;
     i += 1;
   }
   return -1;
 }
-
-/**
- * Skip an optional UTF-8 BOM, leading whitespace, XML declaration, processing
- * instructions, comments and doctype before checking for an SVG root element.
- * Case-insensitive so `<SVG>` cannot slip past the SVG moderation path.
- * Loops to a fixed point over arbitrarily many prolog tokens (each branch
- * advances past a delimiter, so the loop always terminates).
- */
+/** Skip BOM, whitespace, XML declarations, PIs, comments, and DOCTYPE prolog. */
 function stripSvgProlog(text: string): string {
   let rest = text.replace(/^\uFEFF/, "").trimStart();
   for (;;) {
@@ -119,43 +84,27 @@ function stripSvgProlog(text: string): string {
       const end = rest.indexOf("?>");
       if (end === -1) return rest;
       rest = rest.slice(end + 2).trimStart();
-      continue;
-    }
-    if (rest.startsWith("<!--")) {
+    } else if (rest.startsWith("<!--")) {
       const end = rest.indexOf("-->");
       if (end === -1) return rest;
       rest = rest.slice(end + 3).trimStart();
-      continue;
-    }
-    if (/^<!DOCTYPE/i.test(rest)) {
+    } else if (/^<!DOCTYPE/i.test(rest)) {
       const end = skipDoctype(rest);
       if (end === -1) return rest;
       rest = rest.slice(end).trimStart();
-      continue;
+    } else {
+      return rest;
     }
-    break;
   }
-  return rest;
 }
-
-function isSvgDocument(text: string): boolean {
-  return /^<svg(?=[\s/>:])/i.test(stripSvgProlog(text));
-}
-
-function readUint16LE(bytes: Uint8Array, offset: number): number {
-  return (bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8);
-}
-
-function readUint32LE(bytes: Uint8Array, offset: number): number {
-  return (
-    ((bytes[offset] ?? 0) |
-      ((bytes[offset + 1] ?? 0) << 8) |
-      ((bytes[offset + 2] ?? 0) << 16) |
-      ((bytes[offset + 3] ?? 0) << 24)) >>>
-    0
-  );
-}
-
+const readUint16LE = (bytes: Uint8Array, o: number) =>
+  (bytes[o] ?? 0) | ((bytes[o + 1] ?? 0) << 8);
+const readUint32LE = (bytes: Uint8Array, o: number) =>
+  ((bytes[o] ?? 0) |
+    ((bytes[o + 1] ?? 0) << 8) |
+    ((bytes[o + 2] ?? 0) << 16) |
+    ((bytes[o + 3] ?? 0) << 24)) >>>
+  0;
 function findNextLocalHeader(
   bytes: Uint8Array,
   from: number,
@@ -173,15 +122,7 @@ function findNextLocalHeader(
   }
   return -1;
 }
-
-/**
- * Parse ZIP local-file headers sequentially within the sample window and
- * return the exact entry names. Per PKWARE APPNOTE §4.3.7, the file name
- * begins immediately at offset 30, followed by the extra field, then the
- * compressed data. Streamed entries (general purpose bit 3 with
- * compressedSize === 0) scan forward within the sniff window for the next
- * local-file header signature.
- */
+/** Parse sequential ZIP local headers within the sample window. */
 function zipEntryNames(bytes: Uint8Array): Set<string> {
   const names = new Set<string>();
   const limit = Math.min(bytes.length, MEDIA_SNIFF_WINDOW_BYTES);
@@ -201,8 +142,8 @@ function zipEntryNames(bytes: Uint8Array): Set<string> {
     let name = "";
     let printable = true;
     for (let index = nameStart; index < nameEnd; index += 1) {
-      const byte = bytes[index];
-      if (byte === undefined || byte < 0x20 || byte > 0x7e) {
+      const byte = bytes[index] ?? 0;
+      if (byte < 0x20 || byte > 0x7e) {
         printable = false;
         break;
       }
@@ -211,39 +152,37 @@ function zipEntryNames(bytes: Uint8Array): Set<string> {
     if (printable) names.add(name);
     const dataStart = nameEnd + extraLength;
     if ((flags & 0x08) !== 0 && compressedSize === 0) {
-      const scanFrom = Math.max(dataStart, pos + 1);
-      const next = findNextLocalHeader(bytes, scanFrom, limit);
+      const next = findNextLocalHeader(
+        bytes,
+        Math.max(dataStart, pos + 1),
+        limit,
+      );
       if (next === -1 || next <= pos) break;
       pos = next;
-      continue;
+    } else {
+      const next = dataStart + compressedSize;
+      if (next <= pos) break;
+      pos = next;
     }
-    const next = dataStart + compressedSize;
-    if (next <= pos) break;
-    pos = next;
   }
   return names;
 }
-
-/** Check only that a JSON object/array starts with a structurally valid token. */
 function looksLikeJsonStart(trimmed: string): boolean {
   if (trimmed.startsWith("{")) {
     const next = trimmed.slice(1).trimStart();
     return next.startsWith('"') || next.startsWith("}");
   }
-  if (trimmed.startsWith("[")) {
-    const next = trimmed.slice(1).trimStart();
-    return (
-      next.startsWith("]") ||
-      next.startsWith("{") ||
-      next.startsWith("[") ||
-      next.startsWith('"') ||
-      /^-?\d/.test(next) ||
-      /^(?:true|false|null)\b/.test(next)
-    );
-  }
-  return false;
+  if (!trimmed.startsWith("[")) return false;
+  const next = trimmed.slice(1).trimStart();
+  return (
+    next.startsWith("]") ||
+    next.startsWith("{") ||
+    next.startsWith("[") ||
+    next.startsWith('"') ||
+    /^-?\d/.test(next) ||
+    /^(?:true|false|null)\b/.test(next)
+  );
 }
-
 const ISO_BMFF_BRANDS: Readonly<Record<string, string>> = {
   avif: "image/avif",
   avis: "image/avif",
@@ -269,62 +208,50 @@ const ISO_BMFF_BRANDS: Readonly<Record<string, string>> = {
   "M4V ": "video/mp4",
   MSNV: "video/mp4",
 };
-
+const ZIP_MARKERS: ReadonlyArray<readonly [string, string]> = [
+  [
+    "word/document.xml",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ],
+  [
+    "xl/workbook.xml",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ],
+  [
+    "ppt/presentation.xml",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ],
+  ["3D/3dmodel.model", "application/vnd.ms-3mfdocument"],
+];
 function detectZipMime(bytes: Uint8Array): string {
-  // OOXML containers keep part names in plaintext local-file headers.
   const names = zipEntryNames(bytes);
-  if (names.has("word/document.xml")) {
-    return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-  }
-  if (names.has("xl/workbook.xml")) {
-    return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
-  }
-  if (names.has("ppt/presentation.xml")) {
-    return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
-  }
-  if (names.has("3D/3dmodel.model")) {
-    return "application/vnd.ms-3mfdocument";
+  for (const [entry, mime] of ZIP_MARKERS) {
+    if (names.has(entry)) return mime;
   }
   return "application/zip";
 }
-
 function detectTextMime(bytes: Uint8Array): string | null {
   if (bytes.length === 0) return null;
-  // Text formats: printable ASCII/UTF-8 (tabs/newlines allowed), no NULs.
-  // Validate the bounded window once; invalid UTF-8 anywhere in the window is
-  // binary (never retry with a shorter prefix). The only permitted trimming is
-  // an incomplete UTF-8 sequence split by the 64 KiB sample boundary.
-  const decodeLength = clippedUtf8Length(bytes);
   let text: string;
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(
-      bytes.subarray(0, decodeLength),
+      bytes.subarray(0, clippedUtf8Length(bytes)),
     );
   } catch {
     return null;
   }
   if (!isPrintableText(text)) return null;
-  if (isSvgDocument(text)) return "image/svg+xml";
+  if (/^<svg(?=[\s/>:])/i.test(stripSvgProlog(text))) return "image/svg+xml";
   const trimmed = text.replace(/^\uFEFF/, "").trimStart();
-  if (looksLikeJsonStart(trimmed)) {
-    return "application/json";
-  }
+  if (looksLikeJsonStart(trimmed)) return "application/json";
   if (trimmed.startsWith("ISO-10303-21")) {
     const next = trimmed.charAt("ISO-10303-21".length);
-    if (
-      next === "" ||
-      next === ";" ||
-      next === " " ||
-      next === "\t" ||
-      next === "\n" ||
-      next === "\r"
-    ) {
+    if (next === "" || next === ";" || /\s/.test(next)) {
       return "application/step";
     }
   }
   return "text/plain";
 }
-
 /** Detect common formats from magic bytes. Returns null when unrecognized. */
 export function sniffMimeType(bytes: Uint8Array): string | null {
   if (
@@ -333,25 +260,27 @@ export function sniffMimeType(bytes: Uint8Array): string | null {
   ) {
     return "image/png";
   }
-  if (bytes.length >= 3 && startsWith(bytes, [0xff, 0xd8, 0xff]))
+  if (bytes.length >= 3 && startsWith(bytes, [0xff, 0xd8, 0xff])) {
     return "image/jpeg";
+  }
   if (
     bytes.length >= 6 &&
     (asciiAt(bytes, "GIF87a", 0) || asciiAt(bytes, "GIF89a", 0))
-  )
+  ) {
     return "image/gif";
+  }
   if (
     bytes.length >= 12 &&
     asciiAt(bytes, "RIFF", 0) &&
     asciiAt(bytes, "WEBP", 8)
-  )
+  ) {
     return "image/webp";
+  }
   if (bytes.length >= 5 && asciiAt(bytes, "%PDF-", 0)) return "application/pdf";
   if (bytes.length >= 4 && startsWith(bytes, [0x50, 0x4b, 0x03, 0x04])) {
     return detectZipMime(bytes);
   }
   if (bytes.length >= 12 && asciiAt(bytes, "ftyp", 4)) {
-    // ISO-BMFF major brand at offset 8 discriminates AVIF/HEIF/QuickTime/MP4.
     const brand = String.fromCharCode(
       bytes[8] ?? 0,
       bytes[9] ?? 0,
@@ -370,20 +299,10 @@ export function sniffMimeType(bytes: Uint8Array): string | null {
   }
   return detectTextMime(bytes);
 }
-
-export interface ModerationResult {
-  flagged: boolean;
-  categories: string[];
-}
-
+export type ModerationResult = { flagged: boolean; categories: string[] };
 export type ModerationItemResult = ModerationResult;
 export type ModerationAggregation = ModerationResult;
-
-/**
- * Aggregate per-item moderation results. Policy: flagged iff ANY item is
- * flagged (optionally restricted to `onlyCategories`); categories are the
- * sorted union of contributing labels.
- */
+/** Flagged iff ANY item is flagged; categories are the sorted union. */
 export function aggregateModerationResults(
   results: ModerationItemResult[],
   options?: { onlyCategories?: string[] },
@@ -395,61 +314,14 @@ export function aggregateModerationResults(
     const relevant = only
       ? r.categories.filter((c) => only.has(c))
       : r.categories;
-    // Trust the API's flagged bit even with no category labels, unless an
-    // onlyCategories allowlist filter applies.
     if (r.flagged && (!only || relevant.length > 0)) flagged = true;
     if (r.flagged) for (const c of relevant) categories.add(c);
   }
   return { flagged, categories: [...categories].sort() };
 }
-
-function assertModerationCategories(
-  categories: unknown,
-  flagged: boolean,
-  index: number,
-): void {
-  if (!isRecord(categories)) {
-    throw new Error(
-      `Moderation result ${index} is malformed: categories must be an object`,
-    );
-  }
-  // Fail closed on any non-boolean category verdict; provider payloads
-  // are untrusted and numeric/null/string values must not be silently
-  // treated as "not flagged". Check every own property, not just
-  // enumerable keys.
-  for (const categoryKey of Object.getOwnPropertyNames(categories)) {
-    const categoryValue = categories[categoryKey];
-    if (typeof categoryValue !== "boolean") {
-      throw new Error(
-        `Moderation result ${index} is malformed: category ${categoryKey} must be boolean`,
-      );
-    }
-    if (!flagged && categoryValue) {
-      throw new Error(
-        `Moderation result ${index} is malformed: flagged is false but category ${categoryKey} is true`,
-      );
-    }
-  }
-}
-
-function assertModerationResultEntry(entry: unknown, index: number): void {
-  if (!isRecord(entry)) {
-    throw new Error(`Moderation result ${index} is malformed`);
-  }
-  if (typeof entry.flagged !== "boolean") {
-    throw new Error(
-      `Moderation result ${index} is malformed: flagged must be boolean`,
-    );
-  }
-  if (entry.categories !== undefined) {
-    assertModerationCategories(entry.categories, entry.flagged, index);
-  }
-}
-
 /**
- * Fail closed unless the provider returned one well-formed result per input
- * item. Prevents empty/partial/malformed responses from being aggregated into
- * an empty-array "not flagged" clean verdict (provider cardinality bug).
+ * Fail closed unless the provider returned one well-formed result per item.
+ * Any non-boolean category verdict or flagged=false with true category throws.
  */
 export function assertModerationResultsComplete(
   results: unknown,
@@ -473,11 +345,36 @@ export function assertModerationResultsComplete(
   }
   for (let index = 0; index < results.length; index += 1) {
     const entry: unknown = results[index];
-    assertModerationResultEntry(entry, index);
+    if (!isRecord(entry)) {
+      throw new Error(`Moderation result ${index} is malformed`);
+    }
+    if (typeof entry.flagged !== "boolean") {
+      throw new Error(
+        `Moderation result ${index} is malformed: flagged must be boolean`,
+      );
+    }
+    if (entry.categories === undefined) continue;
+    if (!isRecord(entry.categories)) {
+      throw new Error(
+        `Moderation result ${index} is malformed: categories must be an object`,
+      );
+    }
+    for (const categoryKey of Object.getOwnPropertyNames(entry.categories)) {
+      const categoryValue = entry.categories[categoryKey];
+      if (typeof categoryValue !== "boolean") {
+        throw new Error(
+          `Moderation result ${index} is malformed: category ${categoryKey} must be boolean`,
+        );
+      }
+      if (!entry.flagged && categoryValue) {
+        throw new Error(
+          `Moderation result ${index} is malformed: flagged is false but category ${categoryKey} is true`,
+        );
+      }
+    }
   }
 }
-
-/** Submission gate: content may proceed only when moderation completed clean (fail-closed). */
+/** Content may proceed only when moderation completed clean (fail-closed). */
 export function canSubmitWithModeration(moderation: {
   status: "pending" | "clean" | "flagged" | "skipped-no-key";
 }): {

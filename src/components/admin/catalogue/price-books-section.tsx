@@ -4,22 +4,19 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import { plural } from "@/components/admin/shared/format";
-import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
-import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { FieldGroup } from "@/components/ui/field";
 import { formatCents, itemPriceLabel } from "./format";
 import type { PriceBookRow } from "./service-side-page";
-import { LoadingRows, MicroLabel } from "./shared";
+import {
+  ListCard,
+  ListState,
+  MicroLabel,
+  SelectField,
+  TextField,
+} from "./shared";
 
 type QuoteArgs = {
   priceBookId: PriceBookRow["_id"];
@@ -43,8 +40,6 @@ function QuoteTester({ books }: { books: PriceBookRow[] }) {
   const [durationMinutes, setDurationMinutes] = useState("60");
   const [quoteArgs, setQuoteArgs] = useState<QuoteArgs | null>(null);
 
-  // The tester only quotes active books; archived books stay listed (with
-  // their pill) above but cannot be picked here.
   const activeBooks = books.filter((book) => book.status === "active");
   const selectedBook =
     activeBooks.find((book) => book._id === bookId) ?? activeBooks[0];
@@ -96,83 +91,58 @@ function QuoteTester({ books }: { books: PriceBookRow[] }) {
       <CardContent>
         <FieldGroup>
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field>
-              <FieldLabel htmlFor="quote-book">Price book</FieldLabel>
-              <Select
-                value={selectedBook?._id ?? ""}
-                onValueChange={handleBookChange}
-              >
-                <SelectTrigger id="quote-book">
-                  <SelectValue placeholder="Pick a price book" />
-                </SelectTrigger>
-                <SelectContent>
-                  {activeBooks.map((book) => (
-                    <SelectItem key={book._id} value={book._id}>
-                      {book.name} (v{book.version})
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="quote-item">Item</FieldLabel>
-              <Select
-                value={
-                  selectedItem
-                    ? `${selectedItem.itemId}|${selectedItem.variantName ?? ""}`
-                    : ""
-                }
-                onValueChange={(value) => {
-                  setItemKey(value);
-                  setQuoteArgs(null);
-                }}
-              >
-                <SelectTrigger id="quote-item">
-                  <SelectValue placeholder="Pick an item" />
-                </SelectTrigger>
-                <SelectContent>
-                  {(selectedBook?.items ?? []).map((item) => (
-                    <SelectItem
-                      key={item._id}
-                      value={`${item.itemId}|${item.variantName ?? ""}`}
-                    >
-                      {item.itemId}
-                      {item.variantName ? ` — ${item.variantName}` : ""} (
-                      {item.kind})
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
+            <SelectField
+              id="quote-book"
+              label="Price book"
+              value={selectedBook?._id ?? ""}
+              onValueChange={handleBookChange}
+              options={activeBooks.map((book) => ({
+                value: book._id,
+                label: `${book.name} (v${book.version})`,
+              }))}
+              placeholder="Pick a price book"
+            />
+            <SelectField
+              id="quote-item"
+              label="Item"
+              value={
+                selectedItem
+                  ? `${selectedItem.itemId}|${selectedItem.variantName ?? ""}`
+                  : ""
+              }
+              onValueChange={(value) => {
+                setItemKey(value);
+                setQuoteArgs(null);
+              }}
+              options={(selectedBook?.items ?? []).map((item) => ({
+                value: `${item.itemId}|${item.variantName ?? ""}`,
+                label: `${item.itemId}${item.variantName ? ` — ${item.variantName}` : ""} (${item.kind})`,
+              }))}
+              placeholder="Pick an item"
+            />
           </div>
           <div className="grid grid-cols-2 gap-3">
-            <Field>
-              <FieldLabel htmlFor="quote-quantity">Quantity</FieldLabel>
-              <Input
-                id="quote-quantity"
-                inputMode="numeric"
-                value={quantity}
-                onChange={(event) => {
-                  setQuantity(event.target.value);
-                  setQuoteArgs(null);
-                }}
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="quote-duration">
-                Duration (minutes)
-              </FieldLabel>
-              <Input
-                id="quote-duration"
-                inputMode="numeric"
-                value={durationMinutes}
-                disabled={selectedItem?.kind !== "time"}
-                onChange={(event) => {
-                  setDurationMinutes(event.target.value);
-                  setQuoteArgs(null);
-                }}
-              />
-            </Field>
+            <TextField
+              id="quote-quantity"
+              label="Quantity"
+              inputMode="numeric"
+              value={quantity}
+              onChange={(value) => {
+                setQuantity(value);
+                setQuoteArgs(null);
+              }}
+            />
+            <TextField
+              id="quote-duration"
+              label="Duration (minutes)"
+              inputMode="numeric"
+              value={durationMinutes}
+              disabled={selectedItem?.kind !== "time"}
+              onChange={(value) => {
+                setDurationMinutes(value);
+                setQuoteArgs(null);
+              }}
+            />
           </div>
         </FieldGroup>
         <Button onClick={handleQuote} disabled={!selectedBook || !selectedItem}>
@@ -233,77 +203,63 @@ export function PriceBooksSection() {
   );
   const books = query.data ?? [];
 
-  if (query.isPending) return <LoadingRows rows={4} />;
-  if (query.error) {
-    return (
-      <ErrorState
-        title="Couldn’t load this list"
-        message={cleanErrorMessage(query.error)}
-        onRetry={() => void query.refetch()}
-      />
-    );
-  }
-  if (books.length === 0) {
-    return (
-      <EmptyState
-        framed
-        title="No price books yet"
-        description="Price books are created when you add a new service."
-      />
-    );
-  }
-
   return (
-    <div className="grid gap-4">
-      <div className="overflow-hidden rounded-2xl border border-border bg-card">
-        <div className="border-b border-border px-4 pt-4 pb-3.5 sm:px-5">
-          <h2 className="text-base font-semibold tracking-tight">
-            Price books
-          </h2>
-        </div>
-        <ul className="divide-y divide-border">
-          {books.map((book) => (
-            <li key={book._id} className="grid gap-2 px-4 py-3 sm:px-5">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-medium">{book.name}</span>
-                {book.status === "active" ? (
-                  <Badge variant="outline">Active</Badge>
+    <ListState
+      isPending={query.isPending}
+      error={query.error}
+      onRetry={() => void query.refetch()}
+      isEmpty={books.length === 0}
+      empty={{
+        title: "No price books yet",
+        description: "Price books are created when you add a new service.",
+      }}
+    >
+      <div className="grid gap-4">
+        <ListCard title="Price books">
+          <ul className="divide-y divide-border">
+            {books.map((book) => (
+              <li key={book._id} className="grid gap-2 px-4 py-3 sm:px-5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium">{book.name}</span>
+                  {book.status === "active" ? (
+                    <Badge variant="outline">Active</Badge>
+                  ) : (
+                    <Badge variant="secondary">Archived</Badge>
+                  )}
+                  <span className="text-xs text-muted-foreground tabular-nums">
+                    {book.currency} · v{book.version} ·{" "}
+                    {plural(book.items.length, "item")}
+                  </span>
+                </div>
+                {book.items.length > 0 ? (
+                  <ul className="grid gap-1">
+                    {book.items.map((item) => (
+                      <li
+                        key={item._id}
+                        className="flex flex-wrap items-baseline gap-x-2 text-xs text-muted-foreground"
+                      >
+                        <span className="font-mono break-all text-foreground">
+                          {item.itemId}
+                        </span>
+                        {item.variantName ? (
+                          <span>{item.variantName}</span>
+                        ) : null}
+                        <Badge variant="outline">{item.kind}</Badge>
+                        <span>{itemPriceLabel(item, book.currency)}</span>
+                      </li>
+                    ))}
+                  </ul>
                 ) : (
-                  <Badge variant="secondary">Archived</Badge>
+                  <p className="text-sm text-muted-foreground">
+                    No price items yet.
+                  </p>
                 )}
-                <span className="text-xs text-muted-foreground tabular-nums">
-                  {book.currency} · v{book.version} ·{" "}
-                  {plural(book.items.length, "item")}
-                </span>
-              </div>
-              {book.items.length > 0 ? (
-                <ul className="grid gap-1">
-                  {book.items.map((item) => (
-                    <li
-                      key={item._id}
-                      className="flex flex-wrap items-baseline gap-x-2 text-xs text-muted-foreground"
-                    >
-                      <span className="font-mono break-all text-foreground">
-                        {item.itemId}
-                      </span>
-                      {item.variantName ? (
-                        <span>{item.variantName}</span>
-                      ) : null}
-                      <Badge variant="outline">{item.kind}</Badge>
-                      <span>{itemPriceLabel(item, book.currency)}</span>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="text-sm text-muted-foreground">
-                  No price items yet.
-                </p>
-              )}
-            </li>
-          ))}
-        </ul>
+              </li>
+            ))}
+          </ul>
+        </ListCard>
+        <QuoteTester books={books} />
       </div>
-      <QuoteTester books={books} />
-    </div>
+    </ListState>
   );
 }

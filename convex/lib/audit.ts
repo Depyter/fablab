@@ -2,10 +2,10 @@ import type { Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { truncateUtf16SafeWithSuffix } from "./text";
 
-const MAX_AUDIT_ACTION_LENGTH = 128;
-const MAX_AUDIT_TARGET_TYPE_LENGTH = 64;
-const MAX_AUDIT_TARGET_ID_LENGTH = 256;
-const MAX_AUDIT_DETAILS_LENGTH = 2_000;
+const MAX_ACTION = 128;
+const MAX_TARGET_TYPE = 64;
+const MAX_TARGET_ID = 256;
+const MAX_DETAILS = 2_000;
 const TRUNCATION_SUFFIX = "...[truncated]";
 
 function boundAuditField(value: string, maxLength: number): string {
@@ -30,14 +30,11 @@ export async function writeAudit(
     ...(record.actorProfileId !== undefined
       ? { actorProfileId: record.actorProfileId }
       : {}),
-    action: boundAuditField(record.action, MAX_AUDIT_ACTION_LENGTH),
-    targetType: boundAuditField(
-      record.targetType,
-      MAX_AUDIT_TARGET_TYPE_LENGTH,
-    ),
-    targetId: boundAuditField(record.targetId, MAX_AUDIT_TARGET_ID_LENGTH),
+    action: boundAuditField(record.action, MAX_ACTION),
+    targetType: boundAuditField(record.targetType, MAX_TARGET_TYPE),
+    targetId: boundAuditField(record.targetId, MAX_TARGET_ID),
     ...(record.details !== undefined
-      ? { details: boundAuditField(record.details, MAX_AUDIT_DETAILS_LENGTH) }
+      ? { details: boundAuditField(record.details, MAX_DETAILS) }
       : {}),
   });
 }

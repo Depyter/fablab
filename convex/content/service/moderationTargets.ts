@@ -1,20 +1,8 @@
-// Unified moderation target registry. Each supported moderation target type
-// (event type, catalog resource, catalog material, booking, comms message,
-// file record) is described by a single adapter/state-machine interface that
-// routes all target-table reads and writes through the owning domain service
-// APIs and pools the moderation visibility gate. Text queueing is supported by
-// the content targets + commsMessage; fileRecord uses the dedicated
-// magic-byte/blob/image files gateway pipeline and fail-closes generic text
-// queue enqueue/retry while still exposing loadState/applyState pointer/clear
-// hooks for the shared state machine.
-//
-// Organization enforcement: when a caller supplies an organizationId, every
-// adapter rejects (loadState) or no-ops without touching the target row
-// (gatherTexts -> null, applyState -> false) when the loaded target belongs
-// to a different organization. Reads with an omitted organizationId keep the
-// legacy unscoped/probe behavior (queue worker paths always pass the task
-// organization and equality-check it above the adapter), but writes to
-// org-tagged targets require an explicit matching organizationId.
+// Unified moderation target registry: one adapter contract per target type over
+// its owning domain service API. Content owns only `moderationTasks`; target
+// reads/writes route through owner barrels. Supplied orgs reject/limit cross-org
+// reads and fail closed on cross-org or omitted-org writes to tagged rows;
+// omitted reads keep legacy unscoped/probe behavior.
 import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
@@ -62,8 +50,6 @@ import {
   isModerationVisible,
   type ModerationStatus,
 } from "../../lib/moderationState";
-
-/** Supported moderation target types in the unified registry. */
 export const MODERATION_TARGET_TYPES = [
   "eventType",
   "catalogResource",
@@ -72,9 +58,7 @@ export const MODERATION_TARGET_TYPES = [
   "commsMessage",
   "fileRecord",
 ] as const;
-
 export type ModerationTargetType = (typeof MODERATION_TARGET_TYPES)[number];
-
 export type ModerationTargetDoc =
   | Doc<"eventTypes">
   | Doc<"catalogResources">
@@ -82,43 +66,25 @@ export type ModerationTargetDoc =
   | Doc<"bookings">
   | Doc<"commsMessages">
   | Doc<"fileRecords">;
-
 export type ModerationReadCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 export type ModerationWriteCtx = MutationCtx;
-
 export type ModerationTargetStatus = ModerationStatus | FileModerationStatus;
-
-export interface ModerationTargetState<TDoc = ModerationTargetDoc> {
+export type ModerationTargetState<TDoc = ModerationTargetDoc> = {
   exists: boolean;
   organizationId?: Id<"organizations">;
   moderationTaskId?: Id<"moderationTasks">;
   moderationStatus?: ModerationTargetStatus;
   doc?: TDoc;
-}
-
-export interface ModerationTargetStatePatch {
+};
+export type ModerationTargetStatePatch = {
   moderationStatus: ModerationTargetStatus;
   moderationCategory: string | undefined;
   moderationTaskId?: Id<"moderationTasks"> | undefined;
-  /**
-   * Effective sniffed/declared MIME for fileRecord outcomes. Passed through to
-   * the files gateway fail-closed clean guard; ignored by text targets.
-   */
   mimeType?: string;
-}
-
-/**
- * Single target adapter/state-machine contract shared by every moderation
- * target type. `loadState`/`gatherTexts` are read paths; `applyState`/
- * `clearTaskReference` are write paths; `visibilityGate` pools the shared
- * fail-closed moderation visibility check (only `clean` is visible, plus the
- * explicit file-gateway `skipped` bypass when enabled). `supportsGenericTextQueue`
- * marks whether the generic text moderation queue may enqueue/retry targets
- * of this type; fileRecord is intentionally false (fail closed).
- */
-export interface ModerationTargetAdapter<
+};
+export type ModerationTargetAdapter<
   TDoc extends ModerationTargetDoc = ModerationTargetDoc,
-> {
+> = {
   readonly moderationTargetType: ModerationTargetType;
   readonly supportsGenericTextQueue: boolean;
   loadState(
@@ -143,42 +109,29 @@ export interface ModerationTargetAdapter<
     taskId: Id<"moderationTasks">,
   ): Promise<boolean>;
   visibilityGate(status: unknown): boolean;
-}
-
+};
 export type ModerationTargetStateMachine<
   TDoc extends ModerationTargetDoc = ModerationTargetDoc,
 > = ModerationTargetAdapter<TDoc>;
-
 const MAX_QUEUE_TEXT_LENGTH = 10_000;
-
 function chunkJoinedLines(items: string[]): string[] {
-  const joined = items.join("\n");
-  if (joined.length <= MAX_QUEUE_TEXT_LENGTH) return [joined];
   const chunks: string[] = [];
   let current: string[] = [];
-  let currentLength = 0;
+  let length = 0;
   for (const item of items) {
     const addition = current.length === 0 ? item.length : item.length + 1;
-    if (
-      current.length > 0 &&
-      currentLength + addition > MAX_QUEUE_TEXT_LENGTH
-    ) {
+    if (current.length > 0 && length + addition > MAX_QUEUE_TEXT_LENGTH) {
       chunks.push(current.join("\n"));
       current = [item];
-      currentLength = item.length;
+      length = item.length;
     } else {
       current.push(item);
-      currentLength += addition;
+      length += addition;
     }
   }
   if (current.length > 0) chunks.push(current.join("\n"));
   return chunks.length > 0 ? chunks : [""];
 }
-
-/**
- * Extract moderation text items for an event type into bounded chunks
- * (name, description, requirements, tags, category, form fields, file types).
- */
 export function eventTypeModerationTexts(eventType: {
   name: string;
   description: string;
@@ -210,14 +163,12 @@ export function eventTypeModerationTexts(eventType: {
       : []),
   ];
 }
-
-/** Extract moderation text items for a catalog resource. */
-export function catalogResourceModerationTexts(resource: {
-  name: string;
-  description: string;
-  category: string;
-  type: string;
-}): string[] {
+export function catalogResourceModerationTexts(
+  resource: Pick<
+    Doc<"catalogResources">,
+    "name" | "description" | "category" | "type"
+  >,
+): string[] {
   return [
     resource.name,
     resource.description,
@@ -225,14 +176,12 @@ export function catalogResourceModerationTexts(resource: {
     resource.type,
   ];
 }
-
-/** Extract moderation text items for a catalog material. */
-export function catalogMaterialModerationTexts(material: {
-  name: string;
-  category: string;
-  unit: string;
-  color?: string;
-}): string[] {
+export function catalogMaterialModerationTexts(
+  material: Pick<
+    Doc<"catalogMaterials">,
+    "name" | "category" | "unit" | "color"
+  >,
+): string[] {
   return [
     material.name,
     material.category,
@@ -240,14 +189,12 @@ export function catalogMaterialModerationTexts(material: {
     material.color ?? "",
   ];
 }
-
-/** Extract moderation text items for a booking. */
-export function bookingModerationTexts(booking: {
-  title: string;
-  description: string;
-  notes: string;
-  formResponses?: string;
-}): string[] {
+export function bookingModerationTexts(
+  booking: Pick<
+    Doc<"bookings">,
+    "title" | "description" | "notes" | "formResponses"
+  >,
+): string[] {
   return [
     booking.title,
     booking.description,
@@ -255,18 +202,11 @@ export function bookingModerationTexts(booking: {
     booking.formResponses ?? "",
   ];
 }
-
-/**
- * Extract moderation text items for a comms message. Only the message content
- * is text-moderated by the generic queue; attachment files are governed by the
- * files gateway eligibility gate.
- */
-export function commsMessageModerationTexts(message: {
-  content: string;
-}): string[] {
+export function commsMessageModerationTexts(
+  message: Pick<Doc<"commsMessages">, "content">,
+): string[] {
   return [message.content];
 }
-
 function stateFromDoc<
   TDoc extends {
     organizationId?: Id<"organizations">;
@@ -282,65 +222,42 @@ function stateFromDoc<
     doc,
   };
 }
-
-/**
- * Single error contract for a supplied-organization mismatch on loadState.
- * The message intentionally contains both substrings queue callers already
- * match on: enqueue/retry surface `not found in this organization`, while
- * worker apply/failure paths surface `organization mismatch`. The foreign
- * document is never returned or attached to the error.
- */
+// Both substrings queue callers match on: enqueue/retry see `not found in this
+// organization`; worker paths see `organization mismatch`.
 const TARGET_ORGANIZATION_MISMATCH_MESSAGE =
   "Moderation target not found in this organization (organization mismatch)";
-
-function targetOrganizationMismatchError(): ConvexError<string> {
-  return new ConvexError(TARGET_ORGANIZATION_MISMATCH_MESSAGE);
-}
-
-/**
- * Read-side organization match. An omitted organizationId is a legacy
- * unscoped read and matches any tagged row. A supplied organizationId only
- * mismatches a row that is itself tagged with a different organization:
- * untagged rows (pre-claim fileRecords) are not a mismatch at the adapter
- * level, although queue callers additionally equality-check the loaded
- * organization against the enqueue/task organization above the adapter.
- */
 function readOrganizationMatches(
   expected: Id<"organizations"> | undefined,
   actual: Id<"organizations"> | undefined,
 ): boolean {
-  if (expected === undefined || actual === undefined) return true;
-  return expected === actual;
+  return expected === undefined || actual === undefined || expected === actual;
 }
-
-/**
- * Write-side organization guard for applyState. Org-tagged targets require
- * an explicit matching organizationId: a supplied mismatch and an omitted
- * organization both fail closed as a no-op (the target row is left
- * byte-identical). Untagged rows — only pre-claim fileRecords — may be
- * written with either no organization context (untagged queue tasks) or a
- * supplied one (the record adopts the organization when claimed later);
- * a mismatch is only possible when both sides are defined.
- */
+// Tagged targets fail closed on omitted/mismatched writes; untagged pre-claim
+// fileRecords accept either.
 function writeOrganizationMatches(
   expected: Id<"organizations"> | undefined,
   actual: Id<"organizations"> | undefined,
 ): boolean {
-  if (actual === undefined) return true;
-  return expected !== undefined && expected === actual;
+  return (
+    actual === undefined || (expected !== undefined && expected === actual)
+  );
 }
-
-async function probeActiveOrgs<TResult>(
+async function loadOrgScoped<T>(
   ctx: ModerationReadCtx,
+  organizationId: Id<"organizations"> | undefined,
   fetchForOrganization: (
     ctx: ModerationReadCtx,
     organizationId: Id<"organizations">,
-  ) => Promise<TResult | null>,
-): Promise<TResult | null> {
-  // Provider lookup helpers are org-scoped, while legacy moderation paths
-  // accept a raw target id and need to distinguish missing rows from rows
-  // owned by another org. Probe active orgs through the identity service API
-  // instead of reading target tables directly.
+  ) => Promise<T | null>,
+  requireFound = false,
+): Promise<T | null> {
+  if (organizationId !== undefined) {
+    const scoped = await fetchForOrganization(ctx, organizationId);
+    if (!scoped && requireFound) {
+      throw new ConvexError(TARGET_ORGANIZATION_MISMATCH_MESSAGE);
+    }
+    return scoped;
+  }
   const { organizations } = await listActiveOrganizations(ctx, {
     limit: MAX_ACTIVE_ORGANIZATIONS_LIST,
   });
@@ -350,69 +267,11 @@ async function probeActiveOrgs<TResult>(
   }
   return null;
 }
-
-/**
- * Org-scoped document load for text gathering: a supplied organizationId
- * only ever returns that organization's row (never a foreign row), while an
- * omitted organizationId keeps the legacy probe across active orgs.
- */
-async function loadOrgScopedDocument<TDoc>(
-  ctx: ModerationReadCtx,
-  organizationId: Id<"organizations"> | undefined,
-  fetchForOrganization: (
-    ctx: ModerationReadCtx,
-    organizationId: Id<"organizations">,
-  ) => Promise<TDoc | null>,
-): Promise<TDoc | null> {
-  if (organizationId !== undefined) {
-    return await fetchForOrganization(ctx, organizationId);
-  }
-  return await probeActiveOrgs(ctx, fetchForOrganization);
-}
-
-/**
- * Org-scoped document load for loadState when no raw by-id service loader is
- * available. A supplied organization performs only the single scoped lookup:
- * a miss fails closed with the shared mismatch error instead of scanning up
- * to 500 active organizations. Omitted-organization legacy reads still probe
- * active orgs to resolve the owning organization.
- */
-async function loadOrgScopedDocumentForState<TDoc>(
-  ctx: ModerationReadCtx,
-  organizationId: Id<"organizations"> | undefined,
-  fetchForOrganization: (
-    ctx: ModerationReadCtx,
-    organizationId: Id<"organizations">,
-  ) => Promise<TDoc | null>,
-): Promise<TDoc | null> {
-  if (organizationId !== undefined) {
-    const scoped = await fetchForOrganization(ctx, organizationId);
-    if (!scoped) throw targetOrganizationMismatchError();
-    return scoped;
-  }
-  return await probeActiveOrgs(ctx, fetchForOrganization);
-}
-
-async function loadOrgScopedTexts(
-  ctx: ModerationReadCtx,
-  organizationId: Id<"organizations"> | undefined,
-  fetchForOrganization: (
-    ctx: ModerationReadCtx,
-    organizationId: Id<"organizations">,
-  ) => Promise<string[] | null>,
-): Promise<string[] | null> {
-  if (organizationId !== undefined) {
-    return await fetchForOrganization(ctx, organizationId);
-  }
-  return await probeActiveOrgs(ctx, fetchForOrganization);
-}
-
 type StatePatchArgs = {
   moderationStatus: ModerationStatus;
   moderationCategory: string | undefined;
   moderationTaskId?: Id<"moderationTasks"> | undefined;
 };
-
 function buildStatePatchArgs(
   patch: ModerationTargetStatePatch,
 ): StatePatchArgs {
@@ -430,14 +289,8 @@ function buildStatePatchArgs(
   }
   return next;
 }
-
-/**
- * Shared target-adapter transition guard: every adapter rejects illegal
- * status changes with the strict adapter matrix (`pending -> outcomes`,
- * terminal -> `pending` only), while allowing same-status patches
- * (pointer/category updates) and initial/legacy undefined rows. File records
- * use the file adapter matrix so `skipped` is only valid there.
- */
+// pending -> outomes, terminal -> pending only; same status and undefined rows
+// allowed. Only fileRecord accepts skipped.
 function assertTargetTransition(
   targetType: ModerationTargetType,
   from: ModerationTargetStatus | undefined,
@@ -460,20 +313,17 @@ function assertTargetTransition(
   }
   assertModerationAdapterTransition(from, to);
 }
-
 type OrgScopedTextDoc = ModerationTargetDoc & {
   organizationId: Id<"organizations">;
   moderationTaskId?: Id<"moderationTasks">;
   moderationStatus?: ModerationStatus;
 };
-
 type TextModerationTableName =
   | "eventTypes"
   | "catalogResources"
   | "catalogMaterials"
   | "bookings"
   | "commsMessages";
-
 type TextModerationTextLoader<
   TTable extends TextModerationTableName,
   TDoc extends OrgScopedTextDoc,
@@ -486,11 +336,7 @@ type TextModerationTextLoader<
       ) => Promise<string[] | null>;
       extractTexts?: never;
     }
-  | {
-      loadTextsScoped?: never;
-      extractTexts: (doc: TDoc) => string[];
-    };
-
+  | { loadTextsScoped?: never; extractTexts: (doc: TDoc) => string[] };
 type TextModerationAdapterDescriptor<
   TTable extends TextModerationTableName,
   TDoc extends OrgScopedTextDoc,
@@ -509,7 +355,7 @@ type TextModerationAdapterDescriptor<
   apply: (
     ctx: ModerationWriteCtx,
     id: Id<TTable>,
-    patch: StatePatchArgs,
+    statePatch: StatePatchArgs,
     organizationId: Id<"organizations">,
   ) => Promise<boolean>;
   clearTaskReference: (
@@ -518,16 +364,8 @@ type TextModerationAdapterDescriptor<
     taskId: Id<"moderationTasks">,
   ) => Promise<boolean>;
 } & TextModerationTextLoader<TTable, TDoc>;
-
-/**
- * Shared adapter factory for org-scoped text moderation targets.
- *
- * `applyState` is strictly O(1) and never scans active organizations: an
- * omitted `organizationId` fails closed with zero DB reads, and a supplied
- * `organizationId` performs a single scoped lookup (returning `false` on
- * missing or cross-org targets while still throwing on illegal status
- * transitions when found in `organizationId`).
- */
+// applyState is O(1): omitted org fails closed with zero DB reads; supplied org
+// does one scoped lookup (false on miss/mismatch, throws illegal transitions).
 function createTextModerationAdapter<
   TTable extends TextModerationTableName,
   TDoc extends OrgScopedTextDoc,
@@ -545,15 +383,15 @@ function createTextModerationAdapter<
         const doc = await descriptor.loadUnscoped(ctx, id);
         if (!doc) return { exists: false };
         if (!readOrganizationMatches(organizationId, doc.organizationId)) {
-          throw targetOrganizationMismatchError();
+          throw new ConvexError(TARGET_ORGANIZATION_MISMATCH_MESSAGE);
         }
         return stateFromDoc(doc);
       }
-      const doc = await loadOrgScopedDocumentForState(
+      const doc = await loadOrgScoped(
         ctx,
         organizationId,
-        async (readCtx, scopedOrganizationId) =>
-          await descriptor.loadScoped(readCtx, id, scopedOrganizationId),
+        (readCtx, orgId) => descriptor.loadScoped(readCtx, id, orgId),
+        true,
       );
       return doc ? stateFromDoc(doc) : { exists: false };
     },
@@ -562,11 +400,8 @@ function createTextModerationAdapter<
       if (!id) return null;
       const loadTextsScoped = descriptor.loadTextsScoped;
       if (loadTextsScoped) {
-        return await loadOrgScopedTexts(
-          ctx,
-          organizationId,
-          async (readCtx, scopedOrganizationId) =>
-            await loadTextsScoped(readCtx, id, scopedOrganizationId),
+        return await loadOrgScoped(ctx, organizationId, (readCtx, orgId) =>
+          loadTextsScoped(readCtx, id, orgId),
         );
       }
       if (descriptor.loadUnscoped) {
@@ -579,11 +414,8 @@ function createTextModerationAdapter<
         }
         return descriptor.extractTexts(doc);
       }
-      const doc = await loadOrgScopedDocument(
-        ctx,
-        organizationId,
-        async (readCtx, scopedOrganizationId) =>
-          await descriptor.loadScoped(readCtx, id, scopedOrganizationId),
+      const doc = await loadOrgScoped(ctx, organizationId, (readCtx, orgId) =>
+        descriptor.loadScoped(readCtx, id, orgId),
       );
       return doc ? descriptor.extractTexts(doc) : null;
     },
@@ -613,7 +445,6 @@ function createTextModerationAdapter<
     },
   };
 }
-
 const eventTypeTargetAdapter = createTextModerationAdapter<
   "eventTypes",
   Doc<"eventTypes">
@@ -636,7 +467,6 @@ const eventTypeTargetAdapter = createTextModerationAdapter<
       moderationTaskId: taskId,
     }),
 });
-
 const catalogResourceTargetAdapter = createTextModerationAdapter<
   "catalogResources",
   Doc<"catalogResources">
@@ -658,7 +488,6 @@ const catalogResourceTargetAdapter = createTextModerationAdapter<
       moderationTaskId: taskId,
     }),
 });
-
 const catalogMaterialTargetAdapter = createTextModerationAdapter<
   "catalogMaterials",
   Doc<"catalogMaterials">
@@ -680,7 +509,6 @@ const catalogMaterialTargetAdapter = createTextModerationAdapter<
       moderationTaskId: taskId,
     }),
 });
-
 const bookingTargetAdapter = createTextModerationAdapter<
   "bookings",
   Doc<"bookings">
@@ -703,7 +531,6 @@ const bookingTargetAdapter = createTextModerationAdapter<
       moderationTaskId: taskId,
     }),
 });
-
 const commsMessageTargetAdapter = createTextModerationAdapter<
   "commsMessages",
   Doc<"commsMessages">
@@ -716,11 +543,7 @@ const commsMessageTargetAdapter = createTextModerationAdapter<
   apply: (ctx, id, statePatch, organizationId) =>
     applyMessageModerationState(ctx, {
       messageId: id,
-      moderationStatus: statePatch.moderationStatus,
-      moderationCategory: statePatch.moderationCategory,
-      ...(Object.hasOwn(statePatch, "moderationTaskId")
-        ? { moderationTaskId: statePatch.moderationTaskId }
-        : {}),
+      ...statePatch,
       organizationId,
     }),
   clearTaskReference: (ctx, id, taskId) =>
@@ -729,13 +552,11 @@ const commsMessageTargetAdapter = createTextModerationAdapter<
       moderationTaskId: taskId,
     }),
 });
-
+// Files use the dedicated magic-byte/blob/image pipeline in filesGateway;
+// filename-only text moderation is forbidden (fail closed). State/pointer hooks
+// remain for shared bookkeeping and retention cleanup.
 const fileRecordTargetAdapter: ModerationTargetAdapter<Doc<"fileRecords">> = {
   moderationTargetType: "fileRecord",
-  // Files are moderated by the dedicated magic-byte/blob/image pipeline in
-  // filesGateway/service/files.ts; filename-only generic text moderation is
-  // forbidden (fail closed). The state/pointer hooks stay available for shared
-  // target bookkeeping and retention cleanup.
   supportsGenericTextQueue: false,
   visibilityGate: (status) =>
     isFileModerationVisible(status, {
@@ -746,12 +567,8 @@ const fileRecordTargetAdapter: ModerationTargetAdapter<Doc<"fileRecords">> = {
     if (!id) return { exists: false };
     const doc = await getFileRecordById(ctx, id);
     if (!doc) return { exists: false };
-    // Mismatch only when both sides are defined: an untagged pre-claim
-    // record loaded with a supplied organization still loads here, while
-    // queue enqueue/task application equality-checks the loaded
-    // organization above the adapter before any write is forwarded.
     if (!readOrganizationMatches(organizationId, doc.organizationId)) {
-      throw targetOrganizationMismatchError();
+      throw new ConvexError(TARGET_ORGANIZATION_MISMATCH_MESSAGE);
     }
     return stateFromDoc(doc);
   },
@@ -759,8 +576,7 @@ const fileRecordTargetAdapter: ModerationTargetAdapter<Doc<"fileRecords">> = {
     const id = ctx.db.normalizeId("fileRecords", targetId);
     if (!id) return null;
     const doc = await getFileRecordById(ctx, id);
-    if (!doc) return null;
-    if (!readOrganizationMatches(organizationId, doc.organizationId)) {
+    if (!doc || !readOrganizationMatches(organizationId, doc.organizationId)) {
       return null;
     }
     throw new ConvexError(
@@ -776,12 +592,10 @@ const fileRecordTargetAdapter: ModerationTargetAdapter<Doc<"fileRecords">> = {
       );
     }
     const record = await getFileRecordById(ctx, id);
-    if (!record) return false;
-    // applyFileModeration has no organization parameter, so the adapter is
-    // the org guard here: both-defined mismatches and omitted-organization
-    // writes to tagged records no-op; untagged records accept either the
-    // untagged queue context or a supplied organization (see loadState).
-    if (!writeOrganizationMatches(organizationId, record.organizationId)) {
+    if (
+      !record ||
+      !writeOrganizationMatches(organizationId, record.organizationId)
+    ) {
       return false;
     }
     assertTargetTransition(
@@ -809,7 +623,6 @@ const fileRecordTargetAdapter: ModerationTargetAdapter<Doc<"fileRecords">> = {
     });
   },
 };
-
 export const MODERATION_TARGET_ADAPTERS = {
   eventType: eventTypeTargetAdapter,
   catalogResource: catalogResourceTargetAdapter,
@@ -818,23 +631,16 @@ export const MODERATION_TARGET_ADAPTERS = {
   commsMessage: commsMessageTargetAdapter,
   fileRecord: fileRecordTargetAdapter,
 } as const satisfies Record<ModerationTargetType, ModerationTargetAdapter>;
-
 export function getModerationTargetAdapter(
   targetType: ModerationTargetType,
 ): ModerationTargetAdapter {
   return MODERATION_TARGET_ADAPTERS[targetType];
 }
-
 export function getModerationTargetStateMachine(
   targetType: ModerationTargetType,
 ): ModerationTargetStateMachine {
   return getModerationTargetAdapter(targetType);
 }
-
-/**
- * Shared visibility gate used by moderation target adapters and unified
- * readers: only `clean` moderation is visible (fail-closed).
- */
 export function isModerationTargetVisible(
   targetType: ModerationTargetType,
   status: unknown,

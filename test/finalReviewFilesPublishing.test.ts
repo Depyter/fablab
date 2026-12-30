@@ -1,12 +1,4 @@
-// Regression coverage for the final review fixes spanning files gateway,
-// publishing discovery, chat/booking file resolution, and claim release:
-// - untagged upload adoption exploit / platform-admin visibility scoping
-// - opaque claim access errors with authorized moderation outcomes preserved
-// - discovery file URL cache poisoning, overlap/race, and cross-org refs
-// - sibling fail-closed file resolution for chat, bookings, and statuses
-// - response-wide public discovery hydration budget
-// - getFileStatuses input dedupe/cap
-// - stale flagged legacy rows not blocking entity claim release
+// Regression coverage for files gateway, publishing discovery, chat/booking file resolution, and claim release.
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
@@ -17,6 +9,19 @@ import {
   resolveFileRefForStorageId,
 } from "../convex/filesGateway/claims";
 import { canStaffSeeRecord } from "../convex/filesGateway/service/admin";
+import {
+  addMember,
+  captureError,
+  createOrg,
+  DAY_MS,
+  getFile,
+  HOUR_MS,
+  type InsertFileArgs,
+  insertCleanFile,
+  insertFile,
+  insertOrg,
+  storeBlob,
+} from "./fixtures";
 import { setupUsers } from "./helper";
 import { enableUnmoderatedTextForTests } from "./testEnv";
 
@@ -24,99 +29,21 @@ enableUnmoderatedTextForTests();
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 
-async function insertOrg(
-  ctx: Ctx,
-  name: string,
-  slug: string,
-  status: "active" | "archived" = "active",
-): Promise<Id<"organizations">> {
-  return await ctx.t.run((c) =>
-    c.db.insert("organizations", {
-      name,
-      slug,
-      timeZone: "Asia/Manila",
-      currency: "PHP",
-      status,
-    }),
+const seedFile = (ctx: Ctx, args: InsertFileArgs) =>
+  insertFile(ctx, { originalName: "review.png", ...args });
+
+const errMsg = async (run: () => Promise<unknown>) => {
+  const err = await captureError(run);
+  return err instanceof Error ? err.message : String(err);
+};
+
+const claimsFor = (ctx: Ctx, fileId: Id<"fileRecords">) =>
+  ctx.t.run((c) =>
+    c.db
+      .query("fileClaims")
+      .withIndex("by_file", (q) => q.eq("fileId", fileId))
+      .collect(),
   );
-}
-
-async function addMembership(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  userProfileId: Id<"userProfile">,
-  role: "owner" | "admin" | "staff" | "member" = "member",
-): Promise<void> {
-  await ctx.t.run((c) =>
-    c.db.insert("memberships", {
-      organizationId,
-      userProfileId,
-      role,
-      status: "active",
-    }),
-  );
-}
-
-async function storeBlob(
-  ctx: Ctx,
-  content: string,
-  type = "image/png",
-): Promise<Id<"_storage">> {
-  return await ctx.t.run((c) => c.storage.store(new Blob([content], { type })));
-}
-
-async function insertFileRecord(
-  ctx: Ctx,
-  args: {
-    storageId: Id<"_storage">;
-    uploadedBy: Id<"userProfile">;
-    organizationId?: Id<"organizations">;
-    originalName?: string;
-    mimeType?: string;
-    status?: Doc<"fileRecords">["status"];
-    moderationStatus?: Doc<"fileRecords">["moderationStatus"];
-    claimedByType?: string;
-    claimedById?: string;
-  },
-): Promise<Id<"fileRecords">> {
-  return await ctx.t.run((c) =>
-    c.db.insert("fileRecords", {
-      storageId: args.storageId,
-      uploadedBy: args.uploadedBy,
-      originalName: args.originalName ?? "review.png",
-      mimeType: args.mimeType ?? "image/png",
-      status:
-        args.status ??
-        (args.moderationStatus === "flagged" ? "flagged" : "pending"),
-      moderationStatus: args.moderationStatus ?? "clean",
-      ...(args.organizationId !== undefined
-        ? { organizationId: args.organizationId }
-        : {}),
-      ...(args.claimedByType !== undefined
-        ? { claimedByType: args.claimedByType }
-        : {}),
-      ...(args.claimedById !== undefined
-        ? { claimedById: args.claimedById }
-        : {}),
-    }),
-  );
-}
-
-async function captureErrorMessage(
-  run: () => Promise<unknown>,
-): Promise<string> {
-  try {
-    await run();
-  } catch (error) {
-    if (error instanceof Error) return error.message;
-    return String(error);
-  }
-  throw new Error("Expected call to throw");
-}
-
-function sortedKeys(value: object): string[] {
-  return Object.keys(value).sort();
-}
 
 describe("final review: untagged upload adoption and visibility", () => {
   test("platform admins cannot see or adopt another user's untagged upload into their org", async () => {
@@ -131,67 +58,50 @@ describe("final review: untagged upload adoption and visibility", () => {
       "Untagged Attacker",
       "untagged-attacker",
     );
-    await addMembership(ctx, victimOrg, ctx.harleyId, "member");
-    // Victim uploader's oldest membership (default active org) is victimOrg.
-    await addMembership(ctx, victimOrg, ctx.makerId, "staff");
-    // Platform admin Aera belongs to the attacker org, not the victim org.
-    await addMembership(ctx, attackerOrg, ctx.aeraId, "owner");
+    await addMember(ctx, victimOrg, ctx.harleyId, "member");
+    await addMember(ctx, victimOrg, ctx.makerId, "staff");
+    await addMember(ctx, attackerOrg, ctx.aeraId, "owner");
 
-    const storageId = await storeBlob(ctx, "victim-untagged");
-    const fileId = await insertFileRecord(ctx, {
-      storageId,
-      uploadedBy: ctx.harleyId,
-      originalName: "victim-untagged.png",
-      moderationStatus: "clean",
-    });
-    const record = await ctx.t.run((c) => c.db.get("fileRecords", fileId));
+    const { fileId } = await insertCleanFile(
+      ctx,
+      ctx.harleyId,
+      "victim-untagged.png",
+    );
+    const record = await getFile(ctx, fileId);
     if (!record) throw new Error("file fixture missing");
 
-    const visibility = await ctx.t.run(async (c) => ({
-      victimStaff: await canStaffSeeRecord(c, {
-        organizationId: victimOrg,
-        actorIsPlatformAdmin: false,
-        record,
-      }),
-      attackerStaff: await canStaffSeeRecord(c, {
-        organizationId: attackerOrg,
-        actorIsPlatformAdmin: false,
-        record,
-      }),
-      attackerPlatformAdmin: await canStaffSeeRecord(c, {
-        organizationId: attackerOrg,
-        actorIsPlatformAdmin: true,
-        record,
-      }),
-      victimPlatformAdmin: await canStaffSeeRecord(c, {
-        organizationId: victimOrg,
-        actorIsPlatformAdmin: true,
-        record,
-      }),
-    }));
-    expect(visibility).toEqual({
+    const see = (organizationId: Id<"organizations">, admin: boolean) =>
+      ctx.t.run((c) =>
+        canStaffSeeRecord(c, {
+          organizationId,
+          actorIsPlatformAdmin: admin,
+          record,
+        }),
+      );
+    expect({
+      victimStaff: await see(victimOrg, false),
+      attackerStaff: await see(attackerOrg, false),
+      attackerPlatformAdmin: await see(attackerOrg, true),
+      victimPlatformAdmin: await see(victimOrg, true),
+    }).toEqual({
       victimStaff: true,
       attackerStaff: false,
       attackerPlatformAdmin: false,
       victimPlatformAdmin: true,
     });
 
-    // Same-org staff moderation still sees the untagged pre-claim upload.
     const staffRows = await ctx.tMaker.query(
       api.filesGateway.admin.listModeratableFiles,
       { organizationId: victimOrg },
     );
     expect(staffRows.map((row) => row.fileId)).toContain(fileId);
 
-    // Platform admin in a foreign org cannot list it either.
     const adminRows = await ctx.tAera.query(
       api.filesGateway.admin.listModeratableFiles,
       { organizationId: attackerOrg },
     );
     expect(adminRows.map((row) => row.fileId)).not.toContain(fileId);
 
-    // Complete adoption exploit: the platform admin attempts to claim the
-    // untagged upload into the attacker organization.
     await expect(
       ctx.t.run((c) =>
         claimGatewayFileIds(c, {
@@ -207,20 +117,12 @@ describe("final review: untagged upload adoption and visibility", () => {
       /not found|different organization|do not own|Unauthorized/i,
     );
 
-    const afterExploit = await ctx.t.run(async (c) => ({
-      record: await c.db.get("fileRecords", fileId),
-      claims: await c.db
-        .query("fileClaims")
-        .withIndex("by_file", (q) => q.eq("fileId", fileId))
-        .collect(),
-    }));
-    expect(afterExploit.record?.organizationId).toBeUndefined();
-    expect(afterExploit.record?.status).toBe("pending");
-    expect(afterExploit.record?.claimedByType).toBeUndefined();
-    expect(afterExploit.claims).toEqual([]);
+    const afterRecord = await getFile(ctx, fileId);
+    expect(afterRecord?.organizationId).toBeUndefined();
+    expect(afterRecord?.status).toBe("pending");
+    expect(afterRecord?.claimedByType).toBeUndefined();
+    expect(await claimsFor(ctx, fileId)).toEqual([]);
 
-    // Because the record was not adopted into the attacker org, the platform
-    // admin cannot obtain its URL through the gateway.
     await expect(
       ctx.tAera.query(api.filesGateway.files.getFileUrl, {
         organizationId: attackerOrg,
@@ -228,15 +130,11 @@ describe("final review: untagged upload adoption and visibility", () => {
       }),
     ).rejects.toThrow(/Unauthorized: you do not have access/);
 
-    // Legitimate uploader pre-claim flow still works for an untagged upload,
-    // including an authorized uploader who is a platform admin.
-    const ownStorage = await storeBlob(ctx, "legit-upload");
-    const ownFileId = await insertFileRecord(ctx, {
-      storageId: ownStorage,
-      uploadedBy: ctx.aeraId,
-      originalName: "legit-upload.png",
-      moderationStatus: "clean",
-    });
+    const { fileId: ownFileId } = await insertCleanFile(
+      ctx,
+      ctx.aeraId,
+      "legit-upload.png",
+    );
     const ownClaim = await ctx.t.run((c) =>
       claimGatewayFileIds(c, {
         fileIds: [ownFileId],
@@ -248,10 +146,7 @@ describe("final review: untagged upload adoption and visibility", () => {
       }),
     );
     expect(ownClaim).toHaveLength(1);
-    const legitRecord = await ctx.t.run((c) =>
-      c.db.get("fileRecords", ownFileId),
-    );
-    expect(legitRecord).toMatchObject({
+    expect(await getFile(ctx, ownFileId)).toMatchObject({
       organizationId: attackerOrg,
       status: "claimed",
       claimedByType: "catalogResource",
@@ -264,24 +159,23 @@ describe("final review: untagged upload adoption and visibility", () => {
     const orgA = await insertOrg(ctx, "Error Org A", "error-org-a");
     const orgB = await insertOrg(ctx, "Error Org B", "error-org-b");
 
-    const sharedStorage = await storeBlob(ctx, "errors-blob");
-    const foreignFileId = await insertFileRecord(ctx, {
-      storageId: sharedStorage,
-      uploadedBy: ctx.harleyId,
-      organizationId: orgB,
-      moderationStatus: "clean",
-    });
-    const untaggedOtherFileId = await insertFileRecord(ctx, {
-      storageId: await storeBlob(ctx, "untagged-other"),
-      uploadedBy: ctx.harleyId,
-      moderationStatus: "clean",
-    });
-    const foreignOwnUploadFileId = await insertFileRecord(ctx, {
-      storageId: await storeBlob(ctx, "foreign-own"),
-      uploadedBy: ctx.makerId,
-      organizationId: orgB,
-      moderationStatus: "clean",
-    });
+    const { fileId: foreignFileId } = await insertCleanFile(
+      ctx,
+      ctx.harleyId,
+      "errors-blob",
+      { organizationId: orgB },
+    );
+    const { fileId: untaggedOtherFileId } = await insertCleanFile(
+      ctx,
+      ctx.harleyId,
+      "untagged-other",
+    );
+    const { fileId: foreignOwnUploadFileId } = await insertCleanFile(
+      ctx,
+      ctx.makerId,
+      "foreign-own",
+      { organizationId: orgB },
+    );
     const missingId = await ctx.t.run(async (c) => {
       const id = await c.db.insert("fileRecords", {
         storageId: await c.storage.store(new Blob(["missing"])),
@@ -295,92 +189,45 @@ describe("final review: untagged upload adoption and visibility", () => {
       return id;
     });
 
-    const messages = [
-      await captureErrorMessage(() =>
-        ctx.t.run((c) =>
-          claimGatewayFileIds(c, {
-            fileIds: [missingId],
-            claimedByType: "catalogResource",
-            claimedById: "r-missing",
-            actorProfileId: ctx.makerId,
-            organizationId: orgA,
-          }),
-        ),
-      ),
-      await captureErrorMessage(() =>
-        ctx.t.run((c) =>
-          claimGatewayFileIds(c, {
-            fileIds: [foreignFileId],
-            claimedByType: "catalogResource",
-            claimedById: "r-foreign",
-            actorProfileId: ctx.makerId,
-            organizationId: orgA,
-          }),
-        ),
-      ),
-      await captureErrorMessage(() =>
-        ctx.t.run((c) =>
-          claimGatewayFileIds(c, {
-            fileIds: [untaggedOtherFileId],
-            claimedByType: "catalogResource",
-            claimedById: "r-untagged",
-            actorProfileId: ctx.makerId,
-            organizationId: orgA,
-          }),
-        ),
-      ),
-      await captureErrorMessage(() =>
-        ctx.t.run((c) =>
-          claimGatewayFileIds(c, {
-            fileIds: [foreignOwnUploadFileId],
-            claimedByType: "catalogResource",
-            claimedById: "r-own-foreign",
-            actorProfileId: ctx.makerId,
-            organizationId: orgA,
-          }),
-        ),
-      ),
-    ];
-    expect(new Set(messages).size).toBe(1);
-    expect(messages[0]).toMatch(
-      /not found|different organization|did not upload|do not own/i,
-    );
-
-    // Authorized uploader still receives explicit moderation outcomes.
-    const moderationCases: Array<{
-      moderationStatus: Doc<"fileRecords">["moderationStatus"];
-      status?: Doc<"fileRecords">["status"];
-      pattern: RegExp;
-    }> = [
-      { moderationStatus: "pending", pattern: /moderation pending/i },
-      {
-        moderationStatus: "flagged",
-        status: "flagged",
-        pattern: /flagged/i,
-      },
-      { moderationStatus: "failed", pattern: /moderation failed/i },
-      { moderationStatus: "skipped", pattern: /moderation was skipped/i },
-    ];
-    for (const [index, testCase] of moderationCases.entries()) {
-      const fileId = await insertFileRecord(ctx, {
-        storageId: await storeBlob(ctx, `moderation-${index}`),
-        uploadedBy: ctx.makerId,
-        organizationId: orgA,
-        moderationStatus: testCase.moderationStatus,
-        ...(testCase.status !== undefined ? { status: testCase.status } : {}),
-      });
-      const message = await captureErrorMessage(() =>
+    const claimAsMaker = (fileId: Id<"fileRecords">, claimedById: string) =>
+      errMsg(() =>
         ctx.t.run((c) =>
           claimGatewayFileIds(c, {
             fileIds: [fileId],
             claimedByType: "catalogResource",
-            claimedById: `r-moderation-${index}`,
+            claimedById,
             actorProfileId: ctx.makerId,
             organizationId: orgA,
           }),
         ),
       );
-      expect(message).toMatch(testCase.pattern);
+
+    const messages = await Promise.all([
+      claimAsMaker(missingId, "r-missing"),
+      claimAsMaker(foreignFileId, "r-foreign"),
+      claimAsMaker(untaggedOtherFileId, "r-untagged"),
+      claimAsMaker(foreignOwnUploadFileId, "r-own-foreign"),
+    ]);
+    expect(new Set(messages).size).toBe(1);
+    expect(messages[0]).toMatch(
+      /not found|different organization|did not upload|do not own/i,
+    );
+
+    const modCases: Array<[Doc<"fileRecords">["moderationStatus"], RegExp]> = [
+      ["pending", /moderation pending/i],
+      ["flagged", /flagged/i],
+      ["failed", /moderation failed/i],
+      ["skipped", /moderation was skipped/i],
+    ];
+    for (const [index, [moderationStatus, pattern]] of modCases.entries()) {
+      const { fileId } = await insertCleanFile(
+        ctx,
+        ctx.makerId,
+        `moderation-${index}`,
+        { organizationId: orgA, moderationStatus },
+      );
+      const message = await claimAsMaker(fileId, `r-moderation-${index}`);
+      expect(message).toMatch(pattern);
       expect(message).not.toBe(messages[0]);
     }
   });
@@ -392,63 +239,52 @@ describe("final review: discovery cache poisoning, races, and org scoping", () =
     const orgA = await insertOrg(ctx, "Poison Lab A", "poison-lab-a");
     const orgB = await insertOrg(ctx, "Poison Lab B", "poison-lab-b");
 
-    const flaggedStorage = await storeBlob(ctx, "flagged-content");
-    const pendingStorage = await storeBlob(ctx, "pending-content");
-    const cleanStorage = await storeBlob(ctx, "clean-content");
-    const foreignStorage = await storeBlob(ctx, "foreign-content");
-    const expectedCleanUrl = await ctx.t.run((c) =>
-      c.storage.getUrl(cleanStorage),
-    );
-    const expectedForeignUrl = await ctx.t.run((c) =>
-      c.storage.getUrl(foreignStorage),
-    );
+    const [flaggedStorage, pendingStorage, cleanStorage, foreignStorage] =
+      await Promise.all([
+        storeBlob(ctx, "flagged-content"),
+        storeBlob(ctx, "pending-content"),
+        storeBlob(ctx, "clean-content"),
+        storeBlob(ctx, "foreign-content"),
+      ]);
+    const [expectedCleanUrl, expectedForeignUrl] = await Promise.all([
+      ctx.t.run((c) => c.storage.getUrl(cleanStorage)),
+      ctx.t.run((c) => c.storage.getUrl(foreignStorage)),
+    ]);
     if (!expectedCleanUrl || !expectedForeignUrl) {
       throw new Error("storage URL fixture missing");
     }
     expect(expectedForeignUrl).not.toBe(expectedCleanUrl);
 
-    await insertFileRecord(ctx, {
-      storageId: flaggedStorage,
-      uploadedBy: ctx.makerId,
-      organizationId: orgA,
-      originalName: "flagged.png",
-      status: "flagged",
-      moderationStatus: "flagged",
-    });
-    await insertFileRecord(ctx, {
-      storageId: pendingStorage,
-      uploadedBy: ctx.makerId,
-      organizationId: orgA,
-      originalName: "pending.png",
-      moderationStatus: "pending",
-    });
-    await insertFileRecord(ctx, {
-      storageId: cleanStorage,
-      uploadedBy: ctx.makerId,
-      organizationId: orgA,
-      originalName: "clean.png",
-      moderationStatus: "clean",
-    });
-    await insertFileRecord(ctx, {
-      storageId: foreignStorage,
-      uploadedBy: ctx.makerId,
-      organizationId: orgB,
-      originalName: "foreign.png",
-      moderationStatus: "clean",
-    });
+    for (const [storageId, organizationId, originalName, moderationStatus] of [
+      [flaggedStorage, orgA, "flagged.png", "flagged"],
+      [pendingStorage, orgA, "pending.png", "pending"],
+      [cleanStorage, orgA, "clean.png", "clean"],
+      [foreignStorage, orgB, "foreign.png", "clean"],
+    ] as const) {
+      await seedFile(ctx, {
+        storageId,
+        uploadedBy: ctx.makerId,
+        organizationId,
+        originalName,
+        moderationStatus,
+      });
+    }
 
-    const seeded = await ctx.t.run(async (c) => {
-      const alphaId = await c.db.insert("eventTypes", {
+    await ctx.t.run(async (c) => {
+      const baseEvent = {
         organizationId: orgA,
-        name: "Alpha Poison",
-        slug: "alpha-poison",
         description: "x",
         timeZone: "Asia/Manila",
         durationMinutes: 60,
         capacity: 5,
-        visibility: "public",
-        status: "active",
-        moderationStatus: "clean",
+        visibility: "public" as const,
+        status: "active" as const,
+        moderationStatus: "clean" as const,
+      };
+      const alphaId = await c.db.insert("eventTypes", {
+        ...baseEvent,
+        name: "Alpha Poison",
+        slug: "alpha-poison",
         imagesStorageIds: [
           flaggedStorage,
           pendingStorage,
@@ -457,20 +293,12 @@ describe("final review: discovery cache poisoning, races, and org scoping", () =
         ],
         sampleStorageIds: [cleanStorage],
       });
-      const betaId = await c.db.insert("eventTypes", {
-        organizationId: orgA,
+      await c.db.insert("eventTypes", {
+        ...baseEvent,
         name: "Beta After Poison",
         slug: "beta-after-poison",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        visibility: "public",
-        status: "active",
-        moderationStatus: "clean",
         imagesStorageIds: [cleanStorage],
       });
-      const materialIds: Record<string, Id<"catalogMaterials">> = {};
       for (const [name, storageId] of [
         ["flagged", flaggedStorage],
         ["pending", pendingStorage],
@@ -486,35 +314,27 @@ describe("final review: discovery cache poisoning, races, and org scoping", () =
           imageFileId: storageId,
           moderationStatus: "clean",
         });
-        materialIds[name] = materialId;
         await c.db.insert("eventTypeMaterials", {
           eventTypeId: alphaId,
           materialId,
         });
       }
-      return { materialIds, betaId };
     });
-    void seeded.betaId;
 
-    // Direct resolver enforces the expected organization on raw storage refs.
-    const foreignForA = await ctx.t.run((c) =>
-      resolveFileRefForStorageId(c, foreignStorage, {
-        expectedOrganizationId: orgA,
-      }),
+    const resolveStorage = (
+      storageId: Id<"_storage">,
+      expectedOrganizationId: Id<"organizations">,
+    ) =>
+      ctx.t.run((c) =>
+        resolveFileRefForStorageId(c, storageId, { expectedOrganizationId }),
+      );
+    expect(await resolveStorage(foreignStorage, orgA)).toBeNull();
+    expect((await resolveStorage(foreignStorage, orgB))?.url).toBe(
+      expectedForeignUrl,
     );
-    expect(foreignForA).toBeNull();
-    const foreignForB = await ctx.t.run((c) =>
-      resolveFileRefForStorageId(c, foreignStorage, {
-        expectedOrganizationId: orgB,
-      }),
+    expect((await resolveStorage(cleanStorage, orgA))?.url).toBe(
+      expectedCleanUrl,
     );
-    expect(foreignForB?.url).toBe(expectedForeignUrl);
-    const cleanForA = await ctx.t.run((c) =>
-      resolveFileRefForStorageId(c, cleanStorage, {
-        expectedOrganizationId: orgA,
-      }),
-    );
-    expect(cleanForA?.url).toBe(expectedCleanUrl);
 
     const first = await ctx.t.query(
       api.publishing.discovery.listPublicEventTypes,
@@ -529,28 +349,23 @@ describe("final review: discovery cache poisoning, races, and org scoping", () =
     expect(alpha.images).not.toContain(expectedForeignUrl);
     expect(beta.images).toEqual([expectedCleanUrl]);
 
-    const materialsByName = new Map(
-      alpha.materials.map((material) => [material.name, material]),
-    );
+    const materialsByName = new Map(alpha.materials.map((m) => [m.name, m]));
     expect(materialsByName.get("Material flagged")?.imageUrl).toBeNull();
     expect(materialsByName.get("Material pending")?.imageUrl).toBeNull();
     expect(materialsByName.get("Material clean")?.imageUrl).toBe(
       expectedCleanUrl,
     );
     expect(materialsByName.get("Material foreign")?.imageUrl).toBeNull();
-    // No poisoned URL may be exposed under the flagged/pending/foreign IDs.
     expect(JSON.stringify(alpha)).not.toContain(expectedForeignUrl);
-
-    // Overlapping images/samples/material references share the same URL and
-    // repeat queries produce identical deterministic DTOs.
     expect(
       alpha.materials.find((m) => m.name === "Material clean")?.imageUrl,
     ).toBe(alpha.images[0]);
-    const second = await ctx.t.query(
-      api.publishing.discovery.listPublicEventTypes,
-      { orgSlug: "poison-lab-a" },
-    );
-    expect(second).toEqual(first);
+
+    expect(
+      await ctx.t.query(api.publishing.discovery.listPublicEventTypes, {
+        orgSlug: "poison-lab-a",
+      }),
+    ).toEqual(first);
   });
 
   test("flagged/pending sibling records block chat, booking, status, and direct file resolution", async () => {
@@ -560,11 +375,11 @@ describe("final review: discovery cache poisoning, races, and org scoping", () =
       "Sibling Exposure Lab",
       "sibling-exposure",
     );
-    await addMembership(ctx, org, ctx.harleyId, "member");
-    await addMembership(ctx, org, ctx.makerId, "owner");
+    await addMember(ctx, org, ctx.harleyId, "member");
+    await addMember(ctx, org, ctx.makerId, "owner");
 
     const sharedStorage = await storeBlob(ctx, "shared-chat-booking");
-    const cleanFileId = await insertFileRecord(ctx, {
+    const cleanFileId = await seedFile(ctx, {
       storageId: sharedStorage,
       uploadedBy: ctx.harleyId,
       organizationId: org,
@@ -582,11 +397,7 @@ describe("final review: discovery cache poisoning, races, and org scoping", () =
     );
     const { threadId } = await ctx.tMaker.mutation(
       api.comms.chat.createThread,
-      {
-        organizationId: org,
-        conversationId,
-        title: "Sibling Thread",
-      },
+      { organizationId: org, conversationId, title: "Sibling Thread" },
     );
     await ctx.tHarley.mutation(api.comms.chat.sendMessage, {
       organizationId: org,
@@ -602,9 +413,7 @@ describe("final review: discovery cache poisoning, races, and org scoping", () =
     expect(beforeSibling[0]?.files).toHaveLength(1);
     expect(typeof beforeSibling[0]?.fileUrl).toBe("string");
 
-    // Add a flagged sibling bound to the same storage blob; both chat and
-    // booking DTO resolution must fail closed.
-    await insertFileRecord(ctx, {
+    await seedFile(ctx, {
       storageId: sharedStorage,
       uploadedBy: ctx.makerId,
       organizationId: org,
@@ -640,88 +449,75 @@ describe("final review: discovery cache poisoning, races, and org scoping", () =
       api.bookings.queries.getBookingDetails,
       { organizationId: org, bookingId },
     );
-    // Existing flagged sibling already blocks the attachment.
     expect(bookingBefore.files).toEqual([]);
     expect(bookingBefore.resolvedFiles).toEqual([]);
 
-    // getFileStatuses.eligible reflects actual resolvability (blocked sibling).
-    const blockedStatus = await ctx.tHarley.query(
-      api.filesGateway.files.getFileStatuses,
-      { organizationId: org, fileIds: [cleanFileId] },
-    );
+    const checkStatus = (fileId: Id<"fileRecords">) =>
+      ctx.tHarley.query(api.filesGateway.files.getFileStatuses, {
+        organizationId: org,
+        fileIds: [fileId],
+      });
+    const blockedStatus = await checkStatus(cleanFileId);
     expect(blockedStatus).toHaveLength(1);
     expect(blockedStatus[0]).toMatchObject({
       fileId: cleanFileId,
       eligible: false,
     });
 
-    // Standalone clean file remains eligible.
-    const standaloneStorage = await storeBlob(ctx, "standalone-clean");
-    const standaloneFileId = await insertFileRecord(ctx, {
-      storageId: standaloneStorage,
-      uploadedBy: ctx.harleyId,
-      organizationId: org,
-      originalName: "standalone.png",
-      moderationStatus: "clean",
-    });
-    const standaloneStatus = await ctx.tHarley.query(
-      api.filesGateway.files.getFileStatuses,
-      { organizationId: org, fileIds: [standaloneFileId] },
+    const { fileId: standaloneFileId } = await insertCleanFile(
+      ctx,
+      ctx.harleyId,
+      "standalone.png",
+      { organizationId: org },
     );
-    expect(standaloneStatus[0]).toMatchObject({
+    expect((await checkStatus(standaloneFileId))[0]).toMatchObject({
       fileId: standaloneFileId,
       eligible: true,
     });
 
-    // Pending sibling also blocks resolveFileRef URLs (bounded fail-closed).
     const pendingSharedStorage = await storeBlob(ctx, "pending-sibling-blob");
-    const cleanWithPending = await insertFileRecord(ctx, {
+    const cleanWithPending = await seedFile(ctx, {
       storageId: pendingSharedStorage,
       uploadedBy: ctx.harleyId,
       organizationId: org,
       originalName: "clean-with-pending.png",
       moderationStatus: "clean",
     });
-    await insertFileRecord(ctx, {
+    await seedFile(ctx, {
       storageId: pendingSharedStorage,
       uploadedBy: ctx.makerId,
       organizationId: org,
       originalName: "pending-sibling.png",
       moderationStatus: "pending",
     });
-    const pendingResolved = await ctx.t.run((c) =>
-      resolveFileRef(c, cleanWithPending),
-    );
-    expect(pendingResolved?.url).toBeNull();
+    expect(
+      (await ctx.t.run((c) => resolveFileRef(c, cleanWithPending)))?.url,
+    ).toBeNull();
 
-    // >200 siblings fails closed for resolveFileRef as well.
     const overflowStorage = await storeBlob(ctx, "overflow-siblings");
-    const overflowIds: Array<Id<"fileRecords">> = [];
-    await ctx.t.run(async (c) => {
-      for (let index = 0; index < 201; index += 1) {
-        overflowIds.push(
+    const overflowIds = await ctx.t.run(async (c) => {
+      const ids: Array<Id<"fileRecords">> = [];
+      for (let i = 0; i < 201; i += 1) {
+        ids.push(
           await c.db.insert("fileRecords", {
             storageId: overflowStorage,
             uploadedBy: ctx.harleyId,
             organizationId: org,
-            originalName: `overflow-${index}.png`,
+            originalName: `overflow-${i}.png`,
             mimeType: "image/png",
             status: "pending",
             moderationStatus: "clean",
           }),
         );
       }
+      return ids;
     });
     const overflowFileId = overflowIds[0];
     if (!overflowFileId) throw new Error("overflow fixture missing");
     expect(
       await ctx.t.run((c) => resolveFileRef(c, overflowFileId)),
     ).toBeNull();
-    const overflowStatus = await ctx.tHarley.query(
-      api.filesGateway.files.getFileStatuses,
-      { organizationId: org, fileIds: [overflowFileId] },
-    );
-    expect(overflowStatus[0]).toMatchObject({
+    expect((await checkStatus(overflowFileId))[0]).toMatchObject({
       fileId: overflowFileId,
       eligible: false,
     });
@@ -795,10 +591,7 @@ describe("final review: public discovery hydration budget", () => {
             imageFileId: storageId,
             moderationStatus: "clean",
           });
-          await c.db.insert("eventTypeMaterials", {
-            eventTypeId,
-            materialId,
-          });
+          await c.db.insert("eventTypeMaterials", { eventTypeId, materialId });
         }
       });
     }
@@ -809,44 +602,41 @@ describe("final review: public discovery hydration budget", () => {
     );
     expect(listed).toHaveLength(5);
     expect(listed.every((row) => row.truncated)).toBe(true);
-    const totalMaterials = listed.reduce(
-      (sum, row) => sum + row.materials.length,
-      0,
-    );
+    const totalMaterials = listed.reduce((s, r) => s + r.materials.length, 0);
     expect(totalMaterials).toBeGreaterThan(0);
     expect(totalMaterials).toBeLessThan(2_500);
+    const expectedKeys = [
+      "_id",
+      "availableDays",
+      "capacity",
+      "category",
+      "description",
+      "durationMinutes",
+      "fileTypes",
+      "images",
+      "kind",
+      "materials",
+      "name",
+      "pricing",
+      "requirements",
+      "resources",
+      "samples",
+      "slug",
+      "status",
+      "tags",
+      "truncated",
+      "visibility",
+    ].sort();
     for (const row of listed) {
-      expect(sortedKeys(row)).toEqual(
-        [
-          "_id",
-          "availableDays",
-          "capacity",
-          "category",
-          "description",
-          "durationMinutes",
-          "fileTypes",
-          "images",
-          "kind",
-          "materials",
-          "name",
-          "pricing",
-          "requirements",
-          "resources",
-          "samples",
-          "slug",
-          "status",
-          "tags",
-          "truncated",
-          "visibility",
-        ].sort(),
-      );
+      expect(Object.keys(row).sort()).toEqual(expectedKeys);
     }
 
-    const repeat = await ctx.t.query(
-      api.publishing.discovery.listPublicEventTypes,
-      { orgSlug: "hydration-budget", limit: 100 },
-    );
-    expect(repeat).toEqual(listed);
+    expect(
+      await ctx.t.query(api.publishing.discovery.listPublicEventTypes, {
+        orgSlug: "hydration-budget",
+        limit: 100,
+      }),
+    ).toEqual(listed);
   }, 60_000);
 });
 
@@ -854,9 +644,9 @@ describe("final review: getFileStatuses input bounds", () => {
   test("dedupes duplicate ids before reading and rejects >500 unique ids with ConvexError", async () => {
     const ctx = await setupUsers();
     const org = await insertOrg(ctx, "Status Cap Lab", "status-cap");
-    await addMembership(ctx, org, ctx.harleyId, "member");
+    await addMember(ctx, org, ctx.harleyId, "member");
     const storageId = await storeBlob(ctx, "status-file");
-    const fileId = await insertFileRecord(ctx, {
+    const fileId = await seedFile(ctx, {
       storageId,
       uploadedBy: ctx.harleyId,
       organizationId: org,
@@ -872,20 +662,17 @@ describe("final review: getFileStatuses input bounds", () => {
       },
     );
     expect(duplicated).toHaveLength(1);
-    expect(duplicated[0]).toMatchObject({
-      fileId,
-      eligible: true,
-    });
+    expect(duplicated[0]).toMatchObject({ fileId, eligible: true });
 
     const uniqueIds: Array<Id<"fileRecords">> = [fileId];
     await ctx.t.run(async (c) => {
-      for (let index = 0; index < 500; index += 1) {
+      for (let i = 0; i < 500; i += 1) {
         uniqueIds.push(
           await c.db.insert("fileRecords", {
             storageId,
             uploadedBy: ctx.harleyId,
             organizationId: org,
-            originalName: `status-${index}.png`,
+            originalName: `status-${i}.png`,
             mimeType: "image/png",
             status: "pending",
             moderationStatus: "clean",
@@ -895,23 +682,19 @@ describe("final review: getFileStatuses input bounds", () => {
     });
     expect(uniqueIds).toHaveLength(501);
 
-    const tooManyMessage = await captureErrorMessage(() =>
-      ctx.tHarley.query(api.filesGateway.files.getFileStatuses, {
-        organizationId: org,
-        fileIds: uniqueIds,
-      }),
-    );
-    expect(tooManyMessage).toMatch(/at most 500 unique/i);
+    expect(
+      await errMsg(() =>
+        ctx.tHarley.query(api.filesGateway.files.getFileStatuses, {
+          organizationId: org,
+          fileIds: uniqueIds,
+        }),
+      ),
+    ).toMatch(/at most 500 unique/i);
 
-    // Deduping happens before the cap: 500 unique ids repeated to 1000 remain
-    // accepted and return one row per unique id in first-seen order.
     const fiveHundred = uniqueIds.slice(0, 500);
     const deduped = await ctx.tHarley.query(
       api.filesGateway.files.getFileStatuses,
-      {
-        organizationId: org,
-        fileIds: [...fiveHundred, ...fiveHundred],
-      },
+      { organizationId: org, fileIds: [...fiveHundred, ...fiveHundred] },
     );
     expect(deduped).toHaveLength(500);
     expect(deduped.map((row) => row.fileId)).toEqual(fiveHundred);
@@ -924,11 +707,11 @@ describe("final review: releaseFileClaimsForEntity legacy scan", () => {
     const org = await insertOrg(ctx, "Legacy Release Lab", "legacy-release");
     const sharedStorage = await storeBlob(ctx, "legacy-release-blob");
     const released = await ctx.t.run(async (c) => {
-      for (let index = 0; index < 1_001; index += 1) {
+      for (let i = 0; i < 1_001; i += 1) {
         await c.db.insert("fileRecords", {
           organizationId: org,
           storageId: sharedStorage,
-          originalName: `stale-flagged-${index}.png`,
+          originalName: `stale-flagged-${i}.png`,
           mimeType: "image/png",
           status: "flagged",
           moderationStatus: "flagged",
@@ -950,22 +733,21 @@ describe("final review: releaseFileClaimsForEntity legacy scan", () => {
       });
     });
 
-    const count = await ctx.t.run((c) =>
-      releaseFileClaimsForEntity(c, {
-        claimedByType: "booking",
-        claimedById: "legacy-entity",
-        organizationId: org,
-      }),
-    );
-    expect(count).toBe(1);
-    const releasedRecord = await ctx.t.run((c) =>
-      c.db.get("fileRecords", released),
-    );
+    expect(
+      await ctx.t.run((c) =>
+        releaseFileClaimsForEntity(c, {
+          claimedByType: "booking",
+          claimedById: "legacy-entity",
+          organizationId: org,
+        }),
+      ),
+    ).toBe(1);
+    const releasedRecord = await getFile(ctx, released);
     expect(releasedRecord).toMatchObject({ status: "pending" });
     expect(releasedRecord?.claimedByType).toBeUndefined();
     expect(releasedRecord?.claimedById).toBeUndefined();
 
-    const remainingClaimedFields = await ctx.t.run((c) =>
+    const remaining = await ctx.t.run((c) =>
       c.db
         .query("fileRecords")
         .withIndex("by_claimed_entity", (q) =>
@@ -973,10 +755,8 @@ describe("final review: releaseFileClaimsForEntity legacy scan", () => {
         )
         .take(1_100),
     );
-    expect(
-      remainingClaimedFields.filter((row) => row.status === "claimed"),
-    ).toEqual([]);
-    expect(remainingClaimedFields.length).toBeGreaterThan(1_000);
+    expect(remaining.filter((row) => row.status === "claimed")).toEqual([]);
+    expect(remaining.length).toBeGreaterThan(1_000);
   });
 });
 
@@ -988,12 +768,11 @@ describe("final review: delegated untagged upload claim bypass", () => {
       "Delegated Claim Attacker",
       "delegated-claim-attacker",
     );
-    const fileId = await insertFileRecord(ctx, {
-      storageId: await storeBlob(ctx, "delegated-untagged"),
-      uploadedBy: ctx.makerId,
-      originalName: "victim-delegated.png",
-      moderationStatus: "clean",
-    });
+    const { fileId } = await insertCleanFile(
+      ctx,
+      ctx.makerId,
+      "victim-delegated.png",
+    );
     await expect(
       ctx.t.run((c) =>
         claimGatewayFileIds(c, {
@@ -1006,33 +785,21 @@ describe("final review: delegated untagged upload claim bypass", () => {
         }),
       ),
     ).rejects.toThrow(/Unauthorized/);
-    const after = await ctx.t.run((c) => c.db.get("fileRecords", fileId));
-    expect(after?.organizationId).toBeUndefined();
-    expect(
-      await ctx.t.run((c) =>
-        c.db
-          .query("fileClaims")
-          .withIndex("by_file", (q) => q.eq("fileId", fileId))
-          .collect(),
-      ),
-    ).toEqual([]);
+    expect((await getFile(ctx, fileId))?.organizationId).toBeUndefined();
+    expect(await claimsFor(ctx, fileId)).toEqual([]);
   });
 });
 
 describe("final review: booking attachment precheck oracle", () => {
   test("foreign/unauthorized attachment errors do not reveal existence or MIME type", async () => {
     const ctx = await setupUsers();
-    const orgA = await ctx.tMaker.mutation(
-      api.identity.organizations.createOrganization,
-      { name: "Mime Oracle Org A" },
-    );
-    const organizationId = orgA.organizationId as Id<"organizations">;
+    const organizationId = await createOrg(ctx, "Mime Oracle Org A");
     const foreignOrg = await insertOrg(
       ctx,
       "Mime Oracle Org B",
       "mime-oracle-b",
     );
-    await addMembership(ctx, organizationId, ctx.harleyId, "member");
+    await addMember(ctx, organizationId, ctx.harleyId, "member");
 
     const { priceBookId } = await ctx.tMaker.mutation(
       api.catalog.priceBooks.createPriceBook,
@@ -1062,26 +829,21 @@ describe("final review: booking attachment precheck oracle", () => {
       },
     );
 
-    const foreignPdf = await insertFileRecord(ctx, {
-      storageId: await storeBlob(ctx, "foreign-pdf", "application/pdf"),
-      uploadedBy: ctx.makerId,
-      organizationId: foreignOrg,
-      originalName: "foreign.pdf",
-      mimeType: "application/pdf",
-      moderationStatus: "clean",
-    });
-    const foreignImage = await insertFileRecord(ctx, {
-      storageId: await storeBlob(ctx, "foreign-image", "image/png"),
-      uploadedBy: ctx.makerId,
-      organizationId: foreignOrg,
-      originalName: "foreign.png",
-      mimeType: "image/png",
-      moderationStatus: "clean",
-    });
-    const start =
-      Math.floor(Date.now() / 3_600_000) * 3_600_000 + 7 * 86_400_000;
+    const { fileId: foreignPdf } = await insertCleanFile(
+      ctx,
+      ctx.makerId,
+      "foreign.pdf",
+      { mimeType: "application/pdf", organizationId: foreignOrg },
+    );
+    const { fileId: foreignImage } = await insertCleanFile(
+      ctx,
+      ctx.makerId,
+      "foreign.png",
+      { mimeType: "image/png", organizationId: foreignOrg },
+    );
+    const start = Math.floor(Date.now() / HOUR_MS) * HOUR_MS + 7 * DAY_MS;
     const attempt = (fileId: Id<"fileRecords">) =>
-      captureErrorMessage(() =>
+      errMsg(() =>
         ctx.tHarley.mutation(api.bookings.bookings.createBookingFromService, {
           organizationId,
           eventTypeId,
@@ -1091,7 +853,7 @@ describe("final review: booking attachment precheck oracle", () => {
           fulfillmentMode: "self-service",
           material: "provide-own",
           pricing: "Default",
-          booking: { startTime: start, endTime: start + 3_600_000 },
+          booking: { startTime: start, endTime: start + HOUR_MS },
           fileIds: [fileId],
         }),
       );

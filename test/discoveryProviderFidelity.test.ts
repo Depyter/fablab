@@ -1,6 +1,5 @@
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
-import type { Id } from "../convex/_generated/dataModel";
 import {
   listPriceBookRows,
   listPriceBookRowsPage,
@@ -9,77 +8,11 @@ import {
   listEventTypeDocsByOrgStatusVisibility,
   listEventTypeDocsByOrgStatusVisibilityPage,
 } from "../convex/events/service";
+import { insertEventType, insertOrg, insertPriceBook } from "./fixtures";
 import { setupUsers } from "./helper";
 
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
-async function insertOrg(
-  t: Ctx["t"],
-  name: string,
-  slug: string,
-): Promise<Id<"organizations">> {
-  return await t.run((c) =>
-    c.db.insert("organizations", {
-      name,
-      slug,
-      timeZone: "Asia/Manila",
-      currency: "PHP",
-      status: "active",
-    }),
-  );
-}
-
-async function insertPriceBook(
-  t: Ctx["t"],
-  organizationId: Id<"organizations">,
-  name: string,
-): Promise<Id<"priceBooks">> {
-  return await t.run((c) =>
-    c.db.insert("priceBooks", {
-      organizationId,
-      name,
-      currency: "PHP",
-      version: 1,
-      status: "active",
-    }),
-  );
-}
-
-async function insertEventType(
-  t: Ctx["t"],
-  args: {
-    organizationId: Id<"organizations">;
-    name: string;
-    slug: string;
-    visibility?: "public" | "unlisted" | "private";
-    moderationStatus?: "pending" | "clean" | "flagged" | "failed";
-    priceBookId?: Id<"priceBooks">;
-  },
-): Promise<Id<"eventTypes">> {
-  return await t.run((c) =>
-    c.db.insert("eventTypes", {
-      organizationId: args.organizationId,
-      name: args.name,
-      slug: args.slug,
-      description: args.name,
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 5,
-      visibility: args.visibility ?? "public",
-      status: "active",
-      moderationStatus: args.moderationStatus ?? "clean",
-      ...(args.priceBookId !== undefined
-        ? { priceBookId: args.priceBookId }
-        : {}),
-    }),
-  );
-}
+const sleep = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 describe("discovery provider fidelity", () => {
   test("price book rows page preserves bounded discovery hydration past 500 items", async () => {
@@ -111,6 +44,7 @@ describe("discovery provider fidelity", () => {
       organizationId: org,
       name: "Overflow Hydration Event",
       slug: "overflow-hydration-event",
+      description: "Overflow Hydration Event",
       priceBookId: book,
     });
 
@@ -178,6 +112,7 @@ describe("discovery provider fidelity", () => {
       organizationId: org,
       name: "Visible Last",
       slug: "visible-last",
+      description: "Visible Last",
       moderationStatus: "clean",
     });
 

@@ -1,62 +1,46 @@
 import { api } from "@convex/_generated/api";
-import { convexQuery } from "@convex-dev/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { SettingsPage } from "@/components/admin/settings/settings-page";
 import { viewerHasRole } from "@/components/admin/shared/permissions";
-import { AdminRouteSkeleton } from "@/components/admin/shared/route-skeleton";
-
+import { pendingRoute, prefetchStatic } from "./-queries";
 export const Route = createFileRoute("/admin/settings")({
   loader: async ({ context }) => {
-    const profile = await context.queryClient
-      .query({
-        ...convexQuery(api.identity.profiles.getMyProfile, {}),
-        staleTime: "static",
-      })
-      .catch(() => null);
-
+    const profile = await prefetchStatic(
+      context,
+      api.identity.profiles.getMyProfile,
+      {},
+    ).catch(() => null);
     const requests: Array<Promise<unknown>> = [
-      context.queryClient.query({
-        ...convexQuery(api.identity.organizations.getOrganization, {}),
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...convexQuery(api.notify.settings.getNotificationSettings, {}),
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...convexQuery(api.notify.templates.listNotificationTemplates, {}),
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...convexQuery(api.notify.preferences.getMyNotificationPreferences, {}),
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...convexQuery(api.events.occurrences.listUpcomingOccurrences, {
-          limit: 50,
-        }),
-        staleTime: "static",
+      prefetchStatic(context, api.identity.organizations.getOrganization, {}),
+      prefetchStatic(context, api.notify.settings.getNotificationSettings, {}),
+      prefetchStatic(
+        context,
+        api.notify.templates.listNotificationTemplates,
+        {},
+      ),
+      prefetchStatic(
+        context,
+        api.notify.preferences.getMyNotificationPreferences,
+        {},
+      ),
+      prefetchStatic(context, api.events.occurrences.listUpcomingOccurrences, {
+        limit: 50,
       }),
     ];
-
     // Webhook endpoints are admin/owner-only; skip the doomed prefetch for the
     // staff who cannot see the webhooks section at all.
     if (viewerHasRole(profile, ["owner", "admin"])) {
       requests.push(
-        context.queryClient.query({
-          ...convexQuery(api.webhooks.endpoints.listWebhookEndpoints, {}),
-          staleTime: "static",
-        }),
+        prefetchStatic(
+          context,
+          api.webhooks.endpoints.listWebhookEndpoints,
+          {},
+        ),
       );
     }
-
     await Promise.allSettled(requests);
   },
-  head: () => ({
-    meta: [{ title: "Settings · FabLab Admin" }],
-  }),
-  pendingComponent: AdminRouteSkeleton,
-  pendingMs: 0,
-  pendingMinMs: 200,
+  head: () => ({ meta: [{ title: "Settings · FabLab Admin" }] }),
+  ...pendingRoute,
   component: SettingsPage,
 });

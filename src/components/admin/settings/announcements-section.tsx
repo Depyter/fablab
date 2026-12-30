@@ -6,41 +6,22 @@ import type { FunctionReturnType } from "convex/server";
 import { Megaphone } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { ConfirmActionDialog } from "@/components/admin/shared/confirm-dialog";
+import { EnumSelect } from "@/components/admin/shared/form-controls";
 import { formatShortDateTime, plural } from "@/components/admin/shared/format";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { SettingsQueryCard } from "./settings-card";
 
+const occurrencesApi = api.events.occurrences;
 type UpcomingOccurrence = FunctionReturnType<
-  typeof api.events.occurrences.listUpcomingOccurrences
+  typeof occurrencesApi.listUpcomingOccurrences
 >[number];
-
 export function AnnouncementsSection() {
-  const occurrencesQuery = useQuery(
-    convexQuery(api.events.occurrences.listUpcomingOccurrences, {
-      limit: 50,
-    }),
+  const query = useQuery(
+    convexQuery(occurrencesApi.listUpcomingOccurrences, { limit: 50 }),
   );
   const organizationQuery = useQuery(
     convexQuery(api.identity.organizations.getOrganization, {}),
@@ -48,53 +29,20 @@ export function AnnouncementsSection() {
   const sendAnnouncement = useMutation(
     api.notify.announcements.sendAnnouncement,
   );
-
-  const [occurrenceId, setOccurrenceId] = useState<string>("");
+  const [occurrenceId, setOccurrenceId] = useState("");
   const [title, setTitle] = useState("");
   const [message, setMessage] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [confirmOpen, setConfirmOpen] = useState(false);
-
   const timeZone = organizationQuery.data?.timeZone;
-  const occurrences: Array<UpcomingOccurrence> = occurrencesQuery.data ?? [];
+  const occurrences: Array<UpcomingOccurrence> = query.data ?? [];
   const selected = occurrences.find((o) => o._id === occurrenceId);
   const canSend =
-    !busy &&
-    selected !== undefined &&
-    title.trim() !== "" &&
-    message.trim() !== "";
-
-  const handleSend = async () => {
-    if (!selected) return;
-    setBusy(true);
-    try {
-      const result = await sendAnnouncement({
-        occurrenceId: selected._id,
-        title: title.trim(),
-        message: message.trim(),
-      });
-      toast.success(
-        `Announcement queued for ${plural(result.recipientCount, "recipient")}`,
-      );
-      setTitle("");
-      setMessage("");
-      setConfirmOpen(false);
-    } catch (err) {
-      toast.error(cleanErrorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
+    selected !== undefined && title.trim() !== "" && message.trim() !== "";
   return (
     <SettingsQueryCard
       title="Announcements"
       description="Message everyone registered for an upcoming occurrence (excluding members who opted out)."
-      isPending={occurrencesQuery.isPending}
-      isError={occurrencesQuery.isError}
-      error={occurrencesQuery.error}
+      query={query}
       errorTitle="Couldn’t load upcoming occurrences"
-      onRetry={() => void occurrencesQuery.refetch()}
       skeletonRows={3}
     >
       <FieldGroup>
@@ -107,21 +55,23 @@ export function AnnouncementsSection() {
             <FieldGroup>
               <Field>
                 <FieldLabel htmlFor="ann-occurrence">Occurrence</FieldLabel>
-                <Select value={occurrenceId} onValueChange={setOccurrenceId}>
-                  <SelectTrigger id="ann-occurrence">
-                    <SelectValue placeholder="Pick an upcoming occurrence" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {occurrences.map((occurrence) => (
-                      <SelectItem key={occurrence._id} value={occurrence._id}>
+                <EnumSelect
+                  id="ann-occurrence"
+                  value={occurrenceId}
+                  onValueChange={setOccurrenceId}
+                  placeholder="Pick an upcoming occurrence"
+                  options={occurrences.map((occurrence) => ({
+                    value: occurrence._id,
+                    label: (
+                      <>
                         {occurrence.eventTypeName} ·{" "}
                         {formatShortDateTime(occurrence.startsAt, timeZone)} ·{" "}
                         {occurrence.registeredCount}/{occurrence.capacity}{" "}
                         registered
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                      </>
+                    ),
+                  }))}
+                />
               </Field>
               <Field>
                 <FieldLabel htmlFor="ann-title">Title</FieldLabel>
@@ -145,32 +95,35 @@ export function AnnouncementsSection() {
                 />
               </Field>
             </FieldGroup>
-            <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
-              <AlertDialogTrigger asChild>
+            <ConfirmActionDialog
+              trigger={
                 <Button disabled={!canSend}>
                   <Megaphone aria-hidden="true" /> Send announcement
                 </Button>
-              </AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>Send this announcement?</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    {selected
-                      ? `“${title.trim()}” will be emailed to registered participants of ${selected.eventTypeName} on ${formatShortDateTime(selected.startsAt, timeZone)}, except anyone who opted out of announcements.`
-                      : null}
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
-                  <AlertDialogAction
-                    disabled={!canSend}
-                    onClick={() => void handleSend()}
-                  >
-                    {busy ? "Sending…" : "Send announcement"}
-                  </AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
+              }
+              title="Send this announcement?"
+              description={
+                selected
+                  ? `“${title.trim()}” will be emailed to registered participants of ${selected.eventTypeName} on ${formatShortDateTime(selected.startsAt, timeZone)}, except anyone who opted out of announcements.`
+                  : null
+              }
+              confirmLabel="Send announcement"
+              pendingLabel="Sending…"
+              variant="default"
+              onConfirm={async () => {
+                if (!selected) return;
+                const result = await sendAnnouncement({
+                  occurrenceId: selected._id,
+                  title: title.trim(),
+                  message: message.trim(),
+                });
+                toast.success(
+                  `Announcement queued for ${plural(result.recipientCount, "recipient")}`,
+                );
+                setTitle("");
+                setMessage("");
+              }}
+            />
           </>
         )}
       </FieldGroup>

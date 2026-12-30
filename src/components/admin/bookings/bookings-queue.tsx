@@ -1,5 +1,4 @@
-// Bookings queue: staff-wide list with status filter chips and a
-// client-side title/participant search. Rows link to the booking detail.
+// Bookings queue: status filter chips and client-side search.
 import { api } from "@convex/_generated/api";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
@@ -38,14 +37,19 @@ const STATUS_FILTERS = [
   { value: "rejected", label: "Rejected" },
   { value: "claimed", label: "Claimed" },
 ] as const;
-
 type StatusFilter = (typeof STATUS_FILTERS)[number]["value"];
-
+const TABLE_COLUMNS = [
+  { label: "Booking", align: "" },
+  { label: "Participant", align: "" },
+  { label: "Created", align: "" },
+  { label: "Total", align: "text-right" },
+  { label: "Status", align: "" },
+] as const;
+const SKELETON_ROWS = ["a", "b", "c", "d"] as const;
 export function BookingsQueue() {
   const navigate = useNavigate();
   const [filter, setFilter] = useState<StatusFilter>("all");
   const [search, setSearch] = useState("");
-
   const bookingsQuery = useQuery(
     convexQuery(
       api.bookings.bookings.listBookings,
@@ -55,12 +59,10 @@ export function BookingsQueue() {
   const membersQuery = useQuery(
     convexQuery(api.identity.memberships.listMembers, {}),
   );
-
   const nameByProfileId = new Map<string, string>();
   for (const member of membersQuery.data ?? []) {
     nameByProfileId.set(member.userProfileId, member.name);
   }
-
   const bookings = bookingsQuery.data ?? [];
   const query = search.trim().toLowerCase();
   const visibleBookings = query
@@ -73,24 +75,16 @@ export function BookingsQueue() {
         );
       })
     : bookings;
-
   const participantName = (participantProfileId: string): string =>
     nameByProfileId.get(participantProfileId) ??
     (membersQuery.data ? "Former member" : "—");
-
   const filterLabel =
     STATUS_FILTERS.find((item) => item.value === filter)?.label ?? "All";
-  const hasActiveFilter = filter !== "all" || search.trim() !== "";
-
+  const searching = search.trim() !== "";
+  const hasActiveFilter = filter !== "all" || searching;
   const meta = bookingsQuery.isPending
     ? "Loading bookings…"
     : `${plural(visibleBookings.length, "booking")} shown${filter !== "all" ? ` · ${filterLabel}` : ""}`;
-
-  const clearFilters = () => {
-    setFilter("all");
-    setSearch("");
-  };
-
   return (
     <div className="mx-auto w-full max-w-6xl py-2 sm:py-4">
       <PageHeader
@@ -98,7 +92,6 @@ export function BookingsQueue() {
         description="Review, approve, and track every booking in the lab."
         meta={meta}
       />
-
       <div className="mb-4 grid gap-3">
         <fieldset className="min-w-0">
           <legend className="sr-only">Filter bookings by status</legend>
@@ -139,15 +132,13 @@ export function BookingsQueue() {
           </InputGroup>
         </div>
       </div>
-
       <section aria-label="Bookings list" aria-live="polite">
         {bookingsQuery.isPending ? (
           <div className="overflow-hidden rounded-2xl border border-border bg-card">
             <div className="grid gap-3 p-4 sm:p-5">
-              <Skeleton className="h-14 rounded-xl" />
-              <Skeleton className="h-14 rounded-xl" />
-              <Skeleton className="h-14 rounded-xl" />
-              <Skeleton className="h-14 rounded-xl" />
+              {SKELETON_ROWS.map((key) => (
+                <Skeleton key={key} className="h-14 rounded-xl" />
+              ))}
             </div>
           </div>
         ) : bookingsQuery.isError ? (
@@ -160,12 +151,12 @@ export function BookingsQueue() {
           <div className="overflow-hidden rounded-2xl border border-border bg-card">
             <EmptyState
               title={
-                search.trim()
+                searching
                   ? "No bookings match your search"
                   : "No bookings here yet"
               }
               description={
-                search.trim()
+                searching
                   ? "Try a different search, or clear the status filter."
                   : filter === "all"
                     ? "New bookings will show up here as they come in."
@@ -173,7 +164,13 @@ export function BookingsQueue() {
               }
               action={
                 hasActiveFilter ? (
-                  <Button variant="outline" onClick={clearFilters}>
+                  <Button
+                    variant="outline"
+                    onClick={() => {
+                      setFilter("all");
+                      setSearch("");
+                    }}
+                  >
                     Clear filters
                   </Button>
                 ) : undefined
@@ -217,7 +214,6 @@ export function BookingsQueue() {
                 </li>
               ))}
             </ul>
-
             {/* Desktop: table */}
             <div className="hidden overflow-x-auto md:block">
               <table className="w-full text-sm">
@@ -226,36 +222,15 @@ export function BookingsQueue() {
                 </caption>
                 <thead>
                   <tr className="border-b border-border text-left">
-                    <th
-                      scope="col"
-                      className="px-4 py-3 text-xs font-semibold text-muted-foreground"
-                    >
-                      Booking
-                    </th>
-                    <th
-                      scope="col"
-                      className="px-4 py-3 text-xs font-semibold text-muted-foreground"
-                    >
-                      Participant
-                    </th>
-                    <th
-                      scope="col"
-                      className="px-4 py-3 text-xs font-semibold text-muted-foreground"
-                    >
-                      Created
-                    </th>
-                    <th
-                      scope="col"
-                      className="px-4 py-3 text-right text-xs font-semibold text-muted-foreground"
-                    >
-                      Total
-                    </th>
-                    <th
-                      scope="col"
-                      className="px-4 py-3 text-xs font-semibold text-muted-foreground"
-                    >
-                      Status
-                    </th>
+                    {TABLE_COLUMNS.map((column) => (
+                      <th
+                        key={column.label}
+                        scope="col"
+                        className={`px-4 py-3 text-xs font-semibold text-muted-foreground ${column.align}`}
+                      >
+                        {column.label}
+                      </th>
+                    ))}
                   </tr>
                 </thead>
                 <tbody>

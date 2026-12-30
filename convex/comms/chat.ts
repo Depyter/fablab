@@ -1,11 +1,5 @@
-// Comms endpoints: generic org-scoped conversations, threads, messages and
-// read cursors. All table access and business rules live in service modules
-// (service/access.ts, service/chatCore.ts, service/chatMessages.ts,
-// service/chatSystem.ts); handlers in this module are thin authz/validator
-// wrappers and cross-domain helper re-exports. Every endpoint awaits an org +
-// conversation membership check (staff tier may participate via policy;
-// private conversations are member-only for non-staff). DTOs never expose
-// emails or internal fields to non-staff.
+// Comms endpoints: org-scoped conversations, threads, messages, and read
+// cursors. Thin authz/validator wrappers over the comms service modules.
 import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
 import { internalMutation, internalQuery } from "../_generated/server";

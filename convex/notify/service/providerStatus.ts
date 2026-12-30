@@ -1,6 +1,4 @@
-// Shared provider-status helpers for notification deliveries: monotonic status
-// patches, failure-message normalization, and audit action classification used
-// by both the delivery reconciliation sweep and the Resend webhook handler.
+// Shared notification delivery provider-status helpers.
 import type { EmailEvent } from "@convex-dev/resend";
 import type { Doc } from "../../_generated/dataModel";
 import type { MutationCtx } from "../../_generated/server";
@@ -10,7 +8,6 @@ import type { ProviderEmailStatus } from "../../lib/providers/resend";
 
 export const MAX_PROVIDER_ERROR_LENGTH = 500;
 
-/** Audit action for provider statuses that need staff-visible failure records. */
 function providerStatusAuditAction(status: string): string | undefined {
   switch (status) {
     case "failed":
@@ -24,7 +21,6 @@ function providerStatusAuditAction(status: string): string | undefined {
   }
 }
 
-/** Normalize a provider failure status into a bounded, redacted error message. */
 export function providerFailureMessage(
   status: ProviderEmailStatus,
 ): string | null {
@@ -39,7 +35,6 @@ export function providerFailureMessage(
   return null;
 }
 
-/** Failure message for a verified Resend webhook event, or null otherwise. */
 export function deliveryErrorForEvent(event: EmailEvent): string | null {
   if (event.type === "email.failed") {
     const data: { failed?: { reason?: unknown } } = event.data;
@@ -48,10 +43,7 @@ export function deliveryErrorForEvent(event: EmailEvent): string | null {
       maxLength: MAX_PROVIDER_ERROR_LENGTH,
     });
   }
-  if (event.type === "email.bounced") {
-    return "Email bounced";
-  }
-  return null;
+  return event.type === "email.bounced" ? "Email bounced" : null;
 }
 
 interface ProviderStatusUpdate {
@@ -69,10 +61,6 @@ type DeliveryAgingExtras = Partial<
   >
 >;
 
-/**
- * Apply a monotonic provider-status patch to one delivery row and write the
- * matching failure audit when the new status warrants one.
- */
 export async function applyProviderStatusUpdate(
   ctx: { db: MutationCtx["db"] },
   delivery: Pick<Doc<"notificationDeliveries">, "_id" | "organizationId">,

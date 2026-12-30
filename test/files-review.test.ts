@@ -15,11 +15,21 @@ import {
   getEligibleStorageUrl,
   resolveFileRefForStorageId,
 } from "../convex/filesGateway/service";
+import {
+  addMember,
+  auditActions,
+  blobExists,
+  createOrg,
+  getFile,
+  type InsertFileArgs,
+  insertFile,
+  moderationResponse,
+  storeBlob,
+} from "./fixtures";
 import { flushScheduledFunctions, setupUsers } from "./helper";
+import { withEnv } from "./testEnv";
 
-const openaiMock = vi.hoisted(() => ({
-  create: vi.fn(),
-}));
+const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
 
 vi.mock("openai", () => ({
   default: class MockOpenAI {
@@ -28,133 +38,40 @@ vi.mock("openai", () => ({
 }));
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-
-function restoreEnv(name: string, previous: string | undefined): void {
-  if (previous === undefined) delete process.env[name];
-  else process.env[name] = previous;
-}
-
-async function withOpenAiKey<T>(
-  value: string | undefined,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const previous = process.env.OPENAI_API_KEY;
-  try {
-    if (value === undefined) delete process.env.OPENAI_API_KEY;
-    else process.env.OPENAI_API_KEY = value;
-    return await fn();
-  } finally {
-    restoreEnv("OPENAI_API_KEY", previous);
-  }
-}
-
-async function storeBlob(
-  ctx: Ctx,
-  content: string | Uint8Array,
-  type?: string,
-): Promise<Id<"_storage">> {
-  const part: BlobPart =
-    typeof content === "string"
-      ? content
-      : (content.slice().buffer as ArrayBuffer);
-  return await ctx.t.run((c) =>
-    c.storage.store(
-      new Blob([part], type !== undefined ? { type } : undefined),
-    ),
-  );
-}
-
-async function createOrg(
-  ctx: Ctx,
-  name: string,
-  owner: Ctx["tMaker"] = ctx.tMaker,
-): Promise<Id<"organizations">> {
-  const created = await owner.mutation(
-    api.identity.organizations.createOrganization,
-    { name },
-  );
-  return created.organizationId as Id<"organizations">;
-}
-
-async function inviteMember(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  email: string,
-  role: "member" | "staff",
-  accepter:
-    | Ctx["tHarley"]
-    | Ctx["tMaker"]
-    | Ctx["tAera"]
-    | ReturnType<Ctx["t"]["withIdentity"]>,
-): Promise<void> {
-  const { invitationId } = await ctx.tMaker.mutation(
-    api.identity.memberships.inviteMember,
-    { organizationId, email, role },
-  );
-  await accepter.mutation(api.identity.memberships.acceptInvitation, {
-    invitationId,
-  });
-}
-
-async function insertFile(
-  ctx: Ctx,
-  args: {
-    storageId: Id<"_storage">;
-    uploadedBy: Id<"userProfile">;
-    originalName?: string;
-    mimeType?: string;
-    organizationId?: Id<"organizations">;
-    status?: "pending" | "claimed" | "flagged";
-    moderationStatus?: "pending" | "clean" | "flagged" | "failed" | "skipped";
-    claimedByType?: string;
-    claimedById?: string;
-  },
-): Promise<Id<"fileRecords">> {
-  return await ctx.t.run((c) =>
-    c.db.insert("fileRecords", {
-      ...(args.organizationId ? { organizationId: args.organizationId } : {}),
-      storageId: args.storageId,
-      originalName: args.originalName ?? "review-file.png",
-      mimeType: args.mimeType ?? "image/png",
-      status: args.status ?? "pending",
-      moderationStatus: args.moderationStatus ?? "pending",
-      uploadedBy: args.uploadedBy,
-      ...(args.claimedByType ? { claimedByType: args.claimedByType } : {}),
-      ...(args.claimedById ? { claimedById: args.claimedById } : {}),
-    }),
-  );
-}
-
-async function blobExists(
-  ctx: Ctx,
-  storageId: Id<"_storage">,
-): Promise<boolean> {
-  return await ctx.t.run(
-    async (c) => (await c.storage.get(storageId)) !== null,
-  );
-}
-
-async function getFile(ctx: Ctx, fileId: Id<"fileRecords">) {
-  return await ctx.t.run((c) => c.db.get("fileRecords", fileId));
-}
-
-function moderationResponse(
-  entries: Array<{
-    flagged: boolean;
-    categories?: Record<string, boolean>;
-  }>,
-) {
-  return {
-    results: entries.map((entry) => ({
-      flagged: entry.flagged,
-      categories: entry.categories ?? {},
-    })),
-  };
-}
-
 const PNG_BYTES = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00,
 ]);
+
+const insertReviewFile = (ctx: Ctx, args: InsertFileArgs) =>
+  insertFile(ctx, {
+    originalName: "review-file.png",
+    moderationStatus: "pending",
+    ...args,
+  });
+
+const moderateFile = (ctx: Ctx, fileId: Id<"fileRecords">, attempt?: number) =>
+  withEnv({ OPENAI_API_KEY: "test-key" }, () =>
+    ctx.t.action(
+      internal.filesGateway.files.moderateFileRecord,
+      attempt === undefined ? { fileId } : { fileId, attempt },
+    ),
+  );
+
+const expectNoRecordsForStorage = async (ctx: Ctx, storageId: Id<"_storage">) =>
+  expect(
+    await ctx.t.run((c) =>
+      c.db
+        .query("fileRecords")
+        .withIndex("by_storage", (q) => q.eq("storageId", storageId))
+        .collect(),
+    ),
+  ).toEqual([]);
+
+const lastModerationInput = () =>
+  openaiMock.create.mock.calls[0]?.[0] as {
+    model: string;
+    input: Array<{ type: string; text?: string }>;
+  };
 
 describe("files gateway trackUpload hardening", () => {
   beforeEach(() => {
@@ -163,46 +80,52 @@ describe("files gateway trackUpload hardening", () => {
 
   test("resolveUploadMetadata fails closed on generic getMetadata errors, only falls back for convex-test unsupported syscall", async () => {
     const storageId = "storage-id" as Id<"_storage">;
-    const genericCtx = {
-      storage: {
-        getMetadata: async () => {
-          throw new Error("storage backend exploded");
-        },
-      },
-      db: {
-        system: {
-          get: async () => {
+    type ResolveCtx = Parameters<typeof resolveUploadMetadata>[0];
+    const mockCtx = (
+      getMetadata: () => Promise<unknown>,
+      getSystem: () => Promise<unknown>,
+    ) =>
+      ({
+        storage: { getMetadata },
+        db: { system: { get: getSystem } },
+      }) as unknown as ResolveCtx;
+
+    await expect(
+      resolveUploadMetadata(
+        mockCtx(
+          async () => {
+            throw new Error("storage backend exploded");
+          },
+          async () => {
             throw new Error("must not fall back to system table");
           },
-        },
-      },
-    } as unknown as Parameters<typeof resolveUploadMetadata>[0];
-    await expect(resolveUploadMetadata(genericCtx, storageId)).rejects.toThrow(
-      /Unable to verify uploaded file metadata/,
-    );
+        ),
+        storageId,
+      ),
+    ).rejects.toThrow(/Unable to verify uploaded file metadata/);
 
-    const nullCtx = {
-      storage: { getMetadata: async () => null },
-      db: { system: { get: async () => null } },
-    } as unknown as Parameters<typeof resolveUploadMetadata>[0];
-    await expect(resolveUploadMetadata(nullCtx, storageId)).resolves.toBeNull();
-
-    const testFallbackCtx = {
-      storage: {
-        getMetadata: async () => {
-          throw new Error(
-            '`convexTest` does not support async syscall: "1.0/storageGetMetadata"',
-          );
-        },
-      },
-      db: {
-        system: {
-          get: async () => ({ size: 12, contentType: "image/svg+xml" }),
-        },
-      },
-    } as unknown as Parameters<typeof resolveUploadMetadata>[0];
     await expect(
-      resolveUploadMetadata(testFallbackCtx, storageId),
+      resolveUploadMetadata(
+        mockCtx(
+          async () => null,
+          async () => null,
+        ),
+        storageId,
+      ),
+    ).resolves.toBeNull();
+
+    await expect(
+      resolveUploadMetadata(
+        mockCtx(
+          async () => {
+            throw new Error(
+              '`convexTest` does not support async syscall: "1.0/storageGetMetadata"',
+            );
+          },
+          async () => ({ size: 12, contentType: "image/svg+xml" }),
+        ),
+        storageId,
+      ),
     ).resolves.toEqual({ size: 12, contentType: "image/svg+xml" });
   });
 
@@ -219,23 +142,16 @@ describe("files gateway trackUpload hardening", () => {
         contentType: "image/png",
       }),
     ).toThrow(/100 MB/);
-    for (const badSize of [
-      0,
-      -1,
-      1.5,
-      Number.NaN,
-      Number.MAX_SAFE_INTEGER + 1,
-    ]) {
+    for (const size of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
       expect(() =>
-        validateUploadMetadata({ size: badSize, contentType: "image/png" }),
+        validateUploadMetadata({ size, contentType: "image/png" }),
       ).toThrow(/size is invalid/i);
     }
-    expect(() =>
-      validateUploadMetadata({ size: 10, contentType: null }),
-    ).toThrow(/content type could not be verified/i);
-    expect(() =>
-      validateUploadMetadata({ size: 10, contentType: "   " }),
-    ).toThrow(/content type could not be verified/i);
+    for (const contentType of [null, "   "]) {
+      expect(() => validateUploadMetadata({ size: 10, contentType })).toThrow(
+        /content type could not be verified/i,
+      );
+    }
     expect(() =>
       validateUploadMetadata({
         size: 10,
@@ -255,8 +171,9 @@ describe("files gateway trackUpload hardening", () => {
         type: "image/png",
       }),
     ).rejects.toThrow(/content type could not be verified/i);
-    const rows = await ctx.t.run((c) => c.db.query("fileRecords").collect());
-    expect(rows).toEqual([]);
+    expect(await ctx.t.run((c) => c.db.query("fileRecords").collect())).toEqual(
+      [],
+    );
   });
 
   test("trackUpload rejects disallowed authoritative server type without tracking it", async () => {
@@ -274,30 +191,28 @@ describe("files gateway trackUpload hardening", () => {
         type: "image/png",
       }),
     ).rejects.toThrow(/File type not allowed: application\/x-msdownload/);
-    const rows = await ctx.t.run((c) => c.db.query("fileRecords").collect());
-    expect(rows).toEqual([]);
+    expect(await ctx.t.run((c) => c.db.query("fileRecords").collect())).toEqual(
+      [],
+    );
   });
 
   test("trackUpload enforces exact max size boundary from server metadata and rejects +1", async () => {
     const ctx = await setupUsers();
-    const patchStorageSize = async (
-      storageId: Id<"_storage">,
-      size: number,
-    ) => {
-      await ctx.t.run(async (c) => {
-        const writable = c.db as unknown as {
-          patch: (
-            table: string,
-            id: string,
-            value: Record<string, unknown>,
-          ) => Promise<void>;
-        };
-        await writable.patch("_storage", storageId, { size });
-      });
-    };
+    const patchSize = (storageId: Id<"_storage">, size: number) =>
+      ctx.t.run((c) =>
+        (
+          c.db as unknown as {
+            patch: (
+              t: string,
+              id: string,
+              v: Record<string, unknown>,
+            ) => Promise<void>;
+          }
+        ).patch("_storage", storageId, { size }),
+      );
 
     const allowedStorage = await storeBlob(ctx, "ok", "image/png");
-    await patchStorageSize(allowedStorage, MAX_FILE_SIZE_BYTES);
+    await patchSize(allowedStorage, MAX_FILE_SIZE_BYTES);
     const tracked = await ctx.tMaker.action(
       api.filesGateway.files.trackUpload,
       {
@@ -309,88 +224,39 @@ describe("files gateway trackUpload hardening", () => {
     expect((await getFile(ctx, tracked.fileId))?.mimeType).toBe("image/png");
 
     const tooLargeStorage = await storeBlob(ctx, "no", "image/png");
-    await patchStorageSize(tooLargeStorage, MAX_FILE_SIZE_BYTES + 1);
+    await patchSize(tooLargeStorage, MAX_FILE_SIZE_BYTES + 1);
     await expect(
       ctx.tMaker.action(api.filesGateway.files.trackUpload, {
         originalName: "too-large.png",
         upload: tooLargeStorage,
       }),
     ).rejects.toThrow(/100 MB/);
-    const rows = await ctx.t.run((c) =>
-      c.db
-        .query("fileRecords")
-        .withIndex("by_storage", (q) => q.eq("storageId", tooLargeStorage))
-        .collect(),
-    );
-    expect(rows).toEqual([]);
+    await expectNoRecordsForStorage(ctx, tooLargeStorage);
   });
 
   test("trackUpload rejects overlong/control filenames and invalid type/size hints", async () => {
     const ctx = await setupUsers();
-    const cases: Array<{
-      args: {
-        originalName: string;
-        type?: string;
-        size?: number;
-      };
-      expected: RegExp;
-    }> = [
-      {
-        args: {
-          originalName: `${"a".repeat(256)}.png`,
-          size: 3,
-          type: "image/png",
-        },
-        expected: /at most 255/,
-      },
-      {
-        args: { originalName: "bad\u0000name.png", size: 3, type: "image/png" },
-        expected: /control characters/,
-      },
-      {
-        args: { originalName: "bad\r\nname.png", size: 3, type: "image/png" },
-        expected: /control characters/,
-      },
-      {
-        args: { originalName: "   ", size: 3, type: "image/png" },
-        expected: /non-empty/,
-      },
-      {
-        args: { originalName: "ok.png", size: 3, type: "image/".repeat(100) },
-        expected: /type must be at most 255/,
-      },
-      {
-        args: { originalName: "ok.png", size: 3, type: "image/png\n" },
-        expected: /type must not contain control characters/,
-      },
-      {
-        args: { originalName: "ok.png", size: 0, type: "image/png" },
-        expected: /positive safe integer/,
-      },
-      {
-        args: {
-          originalName: "ok.png",
-          size: MAX_FILE_SIZE_BYTES + 1,
-          type: "image/png",
-        },
-        expected: /100 MB/,
-      },
+    const cases: Array<[string, number, string, RegExp]> = [
+      [`${"a".repeat(256)}.png`, 3, "image/png", /at most 255/],
+      ["bad\u0000name.png", 3, "image/png", /control characters/],
+      ["bad\r\nname.png", 3, "image/png", /control characters/],
+      ["   ", 3, "image/png", /non-empty/],
+      ["ok.png", 3, "image/".repeat(100), /type must be at most 255/],
+      ["ok.png", 3, "image/png\n", /type must not contain control characters/],
+      ["ok.png", 0, "image/png", /positive safe integer/],
+      ["ok.png", MAX_FILE_SIZE_BYTES + 1, "image/png", /100 MB/],
     ];
-    for (const testCase of cases) {
-      const storageId = await storeBlob(ctx, "abc", "image/png");
+    for (const [originalName, size, type, expected] of cases) {
+      const upload = await storeBlob(ctx, "abc", "image/png");
       await expect(
         ctx.tMaker.action(api.filesGateway.files.trackUpload, {
-          ...testCase.args,
-          upload: storageId,
+          originalName,
+          upload,
+          size,
+          type,
         }),
-      ).rejects.toThrow(testCase.expected);
-      const rows = await ctx.t.run((c) =>
-        c.db
-          .query("fileRecords")
-          .withIndex("by_storage", (q) => q.eq("storageId", storageId))
-          .collect(),
-      );
-      expect(rows).toEqual([]);
+      ).rejects.toThrow(expected);
+      await expectNoRecordsForStorage(ctx, upload);
     }
 
     const boundaryStorage = await storeBlob(ctx, "abc", "image/png");
@@ -412,64 +278,32 @@ describe("files gateway trackUpload hardening", () => {
   test("trackUpload tags uploads with resolved actor org and leaves org-less users untagged", async () => {
     const ctx = await setupUsers();
     const orgA = await createOrg(ctx, "Tagging Org A");
-    await inviteMember(
-      ctx,
-      orgA,
-      "delivered+harley@resend.dev",
-      "member",
-      ctx.tHarley,
-    );
     const orgB = await createOrg(ctx, "Tagging Org B");
-    await inviteMember(
-      ctx,
-      orgB,
-      "delivered+harley@resend.dev",
-      "staff",
-      ctx.tHarley,
-    );
+    await addMember(ctx, orgA, ctx.harleyId, "member");
+    await addMember(ctx, orgB, ctx.harleyId, "staff");
 
-    const defaultStorage = await storeBlob(ctx, "a", "image/png");
-    const defaultTagged = await ctx.tHarley.action(
-      api.filesGateway.files.trackUpload,
-      {
-        originalName: "default.png",
-        upload: defaultStorage,
+    const checkTag = async (
+      actor: Ctx["tHarley"],
+      name: string,
+      expectedOrg: Id<"organizations"> | undefined,
+      organizationId?: Id<"organizations">,
+    ) => {
+      const upload = await storeBlob(ctx, name, "image/png");
+      const res = await actor.action(api.filesGateway.files.trackUpload, {
+        ...(organizationId ? { organizationId } : {}),
+        originalName: name,
+        upload,
         size: 1,
         type: "image/png",
-      },
-    );
-    expect((await getFile(ctx, defaultTagged.fileId))?.organizationId).toBe(
-      orgA,
-    );
+      });
+      expect((await getFile(ctx, res.fileId))?.organizationId).toBe(
+        expectedOrg,
+      );
+    };
 
-    const explicitStorage = await storeBlob(ctx, "b", "image/png");
-    const explicitTagged = await ctx.tHarley.action(
-      api.filesGateway.files.trackUpload,
-      {
-        organizationId: orgB,
-        originalName: "explicit.png",
-        upload: explicitStorage,
-        size: 1,
-        type: "image/png",
-      },
-    );
-    expect((await getFile(ctx, explicitTagged.fileId))?.organizationId).toBe(
-      orgB,
-    );
-
-    const noOrgStorage = await storeBlob(ctx, "c", "image/png");
-    const untagged = await ctx.tAera.action(
-      api.filesGateway.files.trackUpload,
-      {
-        originalName: "untagged.png",
-        upload: noOrgStorage,
-        size: 1,
-        type: "image/png",
-      },
-    );
-    expect(
-      (await getFile(ctx, untagged.fileId))?.organizationId,
-    ).toBeUndefined();
+    await checkTag(ctx.tHarley, "default.png", orgA);
+    await checkTag(ctx.tHarley, "explicit.png", orgB, orgB);
+    await checkTag(ctx.tAera, "untagged.png", undefined);
   });
 });
 
@@ -483,7 +317,7 @@ describe("files gateway moderation action", () => {
     const org = await createOrg(ctx, "SVG Moderation Org");
     const content = `${" ".repeat(5000)}<SVG xmlns="http://www.w3.org/2000/svg"><text>SAFE SVG MARKER</text></SVG>`;
     const storageId = await storeBlob(ctx, content, "image/svg+xml");
-    const fileId = await insertFile(ctx, {
+    const fileId = await insertReviewFile(ctx, {
       storageId,
       uploadedBy: ctx.makerId,
       organizationId: org,
@@ -497,17 +331,10 @@ describe("files gateway moderation action", () => {
       ]),
     );
 
-    await withOpenAiKey("test-key", async () => {
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId,
-      });
-    });
+    await moderateFile(ctx, fileId);
 
     expect(openaiMock.create).toHaveBeenCalledTimes(1);
-    const request = openaiMock.create.mock.calls[0]?.[0] as {
-      model: string;
-      input: Array<{ type: string; text?: string }>;
-    };
+    const request = lastModerationInput();
     expect(request.model).toBe("omni-moderation-latest");
     expect(request.input).toHaveLength(2);
     expect(request.input[0]).toMatchObject({
@@ -524,16 +351,10 @@ describe("files gateway moderation action", () => {
       mimeType: "image/svg+xml",
     });
     expect(record?.moderatedAt).toBeTypeOf("number");
-    const audits = await ctx.t.run((c) =>
-      c.db
-        .query("auditEvents")
-        .withIndex("by_org", (q) => q.eq("organizationId", org))
-        .collect(),
-    );
+    const audits = await auditActions(ctx, org);
     expect(
       audits.find(
-        (row) =>
-          row.action === "files.moderationClean" && row.targetId === fileId,
+        (r) => r.action === "files.moderationClean" && r.targetId === fileId,
       ),
     ).toBeDefined();
   });
@@ -544,7 +365,7 @@ describe("files gateway moderation action", () => {
     const content =
       '<svg xmlns="http://www.w3.org/2000/svg"><text>policy bypass</text></svg>';
     const storageId = await storeBlob(ctx, content, "image/png");
-    const fileId = await insertFile(ctx, {
+    const fileId = await insertReviewFile(ctx, {
       storageId,
       uploadedBy: ctx.makerId,
       organizationId: org,
@@ -558,19 +379,12 @@ describe("files gateway moderation action", () => {
       ]),
     );
 
-    await withOpenAiKey("test-key", async () => {
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId,
-      });
-    });
+    await moderateFile(ctx, fileId);
 
-    const request = openaiMock.create.mock.calls[0]?.[0] as {
-      input: Array<{ type: string; text?: string }>;
-    };
+    const request = lastModerationInput();
     expect(request.input).toHaveLength(2);
     expect(request.input[1]).toMatchObject({ type: "text", text: content });
-    const record = await getFile(ctx, fileId);
-    expect(record).toMatchObject({
+    expect(await getFile(ctx, fileId)).toMatchObject({
       status: "flagged",
       moderationStatus: "flagged",
       moderationCategories: "violent content",
@@ -583,28 +397,19 @@ describe("files gateway moderation action", () => {
     const ctx = await setupUsers();
     const content = "legacy text upload content";
     const storageId = await storeBlob(ctx, content, "text/plain");
-    const fileId = await insertFile(ctx, {
+    const fileId = await insertReviewFile(ctx, {
       storageId,
       uploadedBy: ctx.makerId,
       originalName: "notes.txt",
       mimeType: "text/plain",
     });
     openaiMock.create.mockResolvedValue(
-      moderationResponse([
-        { flagged: false },
-        { flagged: false, categories: {} },
-      ]),
+      moderationResponse([{ flagged: false }, { flagged: false }]),
     );
 
-    await withOpenAiKey("test-key", async () => {
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId,
-      });
-    });
+    await moderateFile(ctx, fileId);
 
-    const request = openaiMock.create.mock.calls[0]?.[0] as {
-      input: Array<{ type: string; text?: string }>;
-    };
+    const request = lastModerationInput();
     expect(request.input).toHaveLength(2);
     expect(request.input[1]?.text).toBe(content);
     expect(await getFile(ctx, fileId)).toMatchObject({
@@ -616,11 +421,9 @@ describe("files gateway moderation action", () => {
   test("declared SVG is never downgraded to filename-only; flagged verdict deletes blob and audits without content", async () => {
     const ctx = await setupUsers();
     const org = await createOrg(ctx, "SVG Flag Org");
-    // Non-SVG-looking text with declared SVG exercises the declared-SVG OR
-    // branch rather than relying on the sniffed type.
     const content = "declared svg payload with bad words";
     const storageId = await storeBlob(ctx, content, "image/svg+xml");
-    const fileId = await insertFile(ctx, {
+    const fileId = await insertReviewFile(ctx, {
       storageId,
       uploadedBy: ctx.makerId,
       organizationId: org,
@@ -634,34 +437,20 @@ describe("files gateway moderation action", () => {
       ]),
     );
 
-    await withOpenAiKey("test-key", async () => {
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId,
-      });
-    });
+    await moderateFile(ctx, fileId);
 
-    const request = openaiMock.create.mock.calls[0]?.[0] as {
-      input: Array<{ type: string; text?: string }>;
-    };
+    const request = lastModerationInput();
     expect(request.input).toHaveLength(2);
     expect(request.input[1]?.text).toBe(content);
 
-    const record = await getFile(ctx, fileId);
-    expect(record).toMatchObject({
+    expect(await getFile(ctx, fileId)).toMatchObject({
       status: "flagged",
       moderationStatus: "flagged",
       moderationCategories: "violent content",
     });
     expect(await blobExists(ctx, storageId)).toBe(false);
-    const audits = await ctx.t.run((c) =>
-      c.db
-        .query("auditEvents")
-        .withIndex("by_org", (q) => q.eq("organizationId", org))
-        .collect(),
-    );
-    const flagAudit = audits.find(
-      (row) =>
-        row.action === "files.moderationFlagged" && row.targetId === fileId,
+    const flagAudit = (await auditActions(ctx, org)).find(
+      (r) => r.action === "files.moderationFlagged" && r.targetId === fileId,
     );
     expect(flagAudit?.details).toContain("blobDeleted=true");
     expect(flagAudit?.details).not.toContain(content);
@@ -670,9 +459,12 @@ describe("files gateway moderation action", () => {
 
   test("fails closed on oversized text samples and MIME mismatch without calling the provider", async () => {
     const ctx = await setupUsers();
-    const oversized = `<svg>${"a".repeat(10_001)}</svg>`;
-    const oversizedStorage = await storeBlob(ctx, oversized, "image/svg+xml");
-    const oversizedId = await insertFile(ctx, {
+    const oversizedStorage = await storeBlob(
+      ctx,
+      `<svg>${"a".repeat(10_001)}</svg>`,
+      "image/svg+xml",
+    );
+    const oversizedId = await insertReviewFile(ctx, {
       storageId: oversizedStorage,
       uploadedBy: ctx.makerId,
       originalName: "huge.svg",
@@ -683,21 +475,15 @@ describe("files gateway moderation action", () => {
       "plain text as png",
       "image/png",
     );
-    const mismatchId = await insertFile(ctx, {
+    const mismatchId = await insertReviewFile(ctx, {
       storageId: mismatchStorage,
       uploadedBy: ctx.makerId,
       originalName: "fake.png",
       mimeType: "image/png",
     });
 
-    await withOpenAiKey("test-key", async () => {
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId: oversizedId,
-      });
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId: mismatchId,
-      });
-    });
+    await moderateFile(ctx, oversizedId);
+    await moderateFile(ctx, mismatchId);
 
     expect(openaiMock.create).not.toHaveBeenCalled();
     expect(await getFile(ctx, oversizedId)).toMatchObject({
@@ -705,18 +491,19 @@ describe("files gateway moderation action", () => {
       moderationCategories: "content-too-large",
     });
     expect(await blobExists(ctx, oversizedStorage)).toBe(true);
-    expect(await getFile(ctx, mismatchId)).toMatchObject({
+    const mismatch = await getFile(ctx, mismatchId);
+    expect(mismatch).toMatchObject({
       moderationStatus: "failed",
       moderationCategories: "mime-mismatch",
+      status: "pending",
     });
-    expect((await getFile(ctx, mismatchId))?.moderatedAt).toBeTypeOf("number");
-    expect((await getFile(ctx, mismatchId))?.status).toBe("pending");
+    expect(mismatch?.moderatedAt).toBeTypeOf("number");
   });
 
   test("failed/exhausted files stay ineligible and claims reject them explicitly", async () => {
     const ctx = await setupUsers();
     const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
-    const fileId = await insertFile(ctx, {
+    const fileId = await insertReviewFile(ctx, {
       storageId,
       uploadedBy: ctx.makerId,
       originalName: "image.png",
@@ -758,7 +545,7 @@ describe("files gateway moderation action", () => {
     const ctx = await setupUsers();
     const org = await createOrg(ctx, "Retry Files Org");
     const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
-    const fileId = await insertFile(ctx, {
+    const fileId = await insertReviewFile(ctx, {
       storageId,
       uploadedBy: ctx.makerId,
       organizationId: org,
@@ -767,39 +554,25 @@ describe("files gateway moderation action", () => {
     });
     openaiMock.create.mockRejectedValue(new Error("provider 503"));
 
-    await withOpenAiKey("test-key", async () => {
-      const before = Date.now();
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId,
-        attempt: 0,
-      });
-      expect(await getFile(ctx, fileId)).toMatchObject({
-        moderationStatus: "pending",
-      });
-      const jobsAfterFirst = await ctx.t.run((c) =>
-        c.db.system.query("_scheduled_functions").collect(),
-      );
-      const fileRetryJob = jobsAfterFirst.find((job) =>
-        String(job.name).includes("moderateFileRecord"),
-      );
-      expect(fileRetryJob).toBeTruthy();
-      expect(fileRetryJob?.scheduledTime).toBeGreaterThanOrEqual(
-        before + 29_000,
-      );
-
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId,
-        attempt: 1,
-      });
-      expect(await getFile(ctx, fileId)).toMatchObject({
-        moderationStatus: "pending",
-      });
-
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId,
-        attempt: 2,
-      });
+    const before = Date.now();
+    await moderateFile(ctx, fileId, 0);
+    expect(await getFile(ctx, fileId)).toMatchObject({
+      moderationStatus: "pending",
     });
+    const jobs = await ctx.t.run((c) =>
+      c.db.system.query("_scheduled_functions").collect(),
+    );
+    const retryJob = jobs.find((j) =>
+      String(j.name).includes("moderateFileRecord"),
+    );
+    expect(retryJob).toBeTruthy();
+    expect(retryJob?.scheduledTime).toBeGreaterThanOrEqual(before + 29_000);
+
+    await moderateFile(ctx, fileId, 1);
+    expect(await getFile(ctx, fileId)).toMatchObject({
+      moderationStatus: "pending",
+    });
+    await moderateFile(ctx, fileId, 2);
 
     const exhausted = await getFile(ctx, fileId);
     expect(exhausted).toMatchObject({
@@ -809,16 +582,9 @@ describe("files gateway moderation action", () => {
     });
     expect(exhausted?.moderatedAt).toBeTypeOf("number");
     expect(await blobExists(ctx, storageId)).toBe(true);
-    const audits = await ctx.t.run((c) =>
-      c.db
-        .query("auditEvents")
-        .withIndex("by_org", (q) => q.eq("organizationId", org))
-        .collect(),
-    );
     expect(
-      audits.find(
-        (row) =>
-          row.action === "files.moderationFailed" && row.targetId === fileId,
+      (await auditActions(ctx, org)).find(
+        (r) => r.action === "files.moderationFailed" && r.targetId === fileId,
       ),
     ).toBeDefined();
   });
@@ -827,19 +593,14 @@ describe("files gateway moderation action", () => {
     const ctx = await setupUsers();
     const missingStorage = await storeBlob(ctx, PNG_BYTES, "image/png");
     await ctx.t.run((c) => c.storage.delete(missingStorage));
-    const storageFailureId = await insertFile(ctx, {
+    const storageFailureId = await insertReviewFile(ctx, {
       storageId: missingStorage,
       uploadedBy: ctx.makerId,
       originalName: "missing.png",
       mimeType: "image/png",
     });
 
-    await withOpenAiKey("test-key", async () => {
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId: storageFailureId,
-        attempt: 0,
-      });
-    });
+    await moderateFile(ctx, storageFailureId, 0);
     expect(await getFile(ctx, storageFailureId)).toMatchObject({
       moderationStatus: "pending",
     });
@@ -847,71 +608,47 @@ describe("files gateway moderation action", () => {
       c.db.system.query("_scheduled_functions").collect(),
     );
     expect(
-      jobs.some((job) => String(job.name).includes("moderateFileRecord")),
+      jobs.some((j) => String(j.name).includes("moderateFileRecord")),
     ).toBe(true);
 
-    const emptyResponseStorage = await storeBlob(ctx, PNG_BYTES, "image/png");
-    const emptyResponseId = await insertFile(ctx, {
-      storageId: emptyResponseStorage,
-      uploadedBy: ctx.makerId,
-      originalName: "empty-response.png",
-      mimeType: "image/png",
-    });
-    const malformedResponseStorage = await storeBlob(
-      ctx,
-      PNG_BYTES,
-      "image/png",
-    );
-    const malformedResponseId = await insertFile(ctx, {
-      storageId: malformedResponseStorage,
-      uploadedBy: ctx.makerId,
-      originalName: "malformed-response.png",
-      mimeType: "image/png",
-    });
+    const makePng = async (name: string) =>
+      insertReviewFile(ctx, {
+        storageId: await storeBlob(ctx, PNG_BYTES, "image/png"),
+        uploadedBy: ctx.makerId,
+        originalName: name,
+        mimeType: "image/png",
+      });
+    const emptyResponseId = await makePng("empty-response.png");
+    const malformedResponseId = await makePng("malformed-response.png");
 
-    await withOpenAiKey("test-key", async () => {
-      openaiMock.create.mockResolvedValueOnce({ results: [] });
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId: emptyResponseId,
-        attempt: 2,
-      });
-      openaiMock.create.mockResolvedValueOnce({
-        results: [
-          { flagged: false, categories: {} },
-          { flagged: "no", categories: {} },
-        ],
-      });
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId: malformedResponseId,
-        attempt: 2,
-      });
+    openaiMock.create.mockResolvedValueOnce({ results: [] });
+    await moderateFile(ctx, emptyResponseId, 2);
+    openaiMock.create.mockResolvedValueOnce({
+      results: [
+        { flagged: false, categories: {} },
+        { flagged: "no", categories: {} },
+      ],
     });
+    await moderateFile(ctx, malformedResponseId, 2);
 
-    expect(await getFile(ctx, emptyResponseId)).toMatchObject({
-      moderationStatus: "failed",
-    });
-    expect(await getFile(ctx, malformedResponseId)).toMatchObject({
-      moderationStatus: "failed",
-    });
-    expect((await getFile(ctx, emptyResponseId))?.moderationStatus).not.toBe(
-      "clean",
-    );
-    expect(
-      (await getFile(ctx, malformedResponseId))?.moderationStatus,
-    ).not.toBe("clean");
+    for (const id of [emptyResponseId, malformedResponseId]) {
+      const rec = await getFile(ctx, id);
+      expect(rec).toMatchObject({ moderationStatus: "failed" });
+      expect(rec?.moderationStatus).not.toBe("clean");
+    }
   });
 
   test("purgeOrphanedFiles sweeps stale failed rows, deleting unclaimed blobs only", async () => {
     const ctx = await setupUsers();
     const unclaimedStorage = await storeBlob(ctx, PNG_BYTES, "image/png");
-    const unclaimedFailed = await insertFile(ctx, {
+    const unclaimedFailed = await insertReviewFile(ctx, {
       storageId: unclaimedStorage,
       uploadedBy: ctx.makerId,
       originalName: "failed-unclaimed.png",
       moderationStatus: "failed",
     });
     const sharedStorage = await storeBlob(ctx, PNG_BYTES, "image/png");
-    const claimedOwner = await insertFile(ctx, {
+    const claimedOwner = await insertReviewFile(ctx, {
       storageId: sharedStorage,
       uploadedBy: ctx.makerId,
       originalName: "claimed-owner.png",
@@ -920,7 +657,7 @@ describe("files gateway moderation action", () => {
       claimedByType: "catalogResource",
       claimedById: "live-resource",
     });
-    const sharedFailed = await insertFile(ctx, {
+    const sharedFailed = await insertReviewFile(ctx, {
       storageId: sharedStorage,
       uploadedBy: ctx.makerId,
       originalName: "failed-shared.png",
@@ -944,88 +681,47 @@ describe("files gateway moderation action", () => {
 describe("files gateway storage URL eligibility sibling safety", () => {
   test("a clean record cannot leak a storage URL when a flagged or pending sibling shares the blob", async () => {
     const ctx = await setupUsers();
+    const urlFor = (storageId: Id<"_storage">) =>
+      ctx.t.run((c) => getEligibleStorageUrl(c, { storageId }));
+    const refFor = (storageId: Id<"_storage">) =>
+      ctx.t.run((c) => resolveFileRefForStorageId(c, storageId));
+
     const cleanStorage = await storeBlob(ctx, PNG_BYTES, "image/png");
-    await insertFile(ctx, {
+    await insertReviewFile(ctx, {
       storageId: cleanStorage,
       uploadedBy: ctx.makerId,
       originalName: "clean.png",
       moderationStatus: "clean",
     });
-    expect(
-      await ctx.t.run((c) =>
-        getEligibleStorageUrl(c, { storageId: cleanStorage }),
-      ),
-    ).toEqual(expect.any(String));
+    expect(await urlFor(cleanStorage)).toEqual(expect.any(String));
 
-    // Older clean record first, then a flagged sibling on the same blob: the
-    // old `.first()` lookup served the clean record and leaked the blob.
-    await insertFile(ctx, {
+    await insertReviewFile(ctx, {
       storageId: cleanStorage,
       uploadedBy: ctx.makerId,
       originalName: "clean.png",
       status: "flagged",
       moderationStatus: "flagged",
     });
-    expect(
-      await ctx.t.run((c) =>
-        getEligibleStorageUrl(c, { storageId: cleanStorage }),
-      ),
-    ).toBeNull();
+    expect(await urlFor(cleanStorage)).toBeNull();
+    expect(await refFor(cleanStorage)).toBeNull();
 
-    // Any ineligible sibling (pending, failed, skipped without bypass) also
-    // blocks the blob for both getEligibleStorageUrl and resolveFileRefForStorageId.
-    const pendingStorage = await storeBlob(ctx, PNG_BYTES, "image/png");
-    await insertFile(ctx, {
-      storageId: pendingStorage,
-      uploadedBy: ctx.makerId,
-      originalName: "clean-2.png",
-      moderationStatus: "clean",
-    });
-    await insertFile(ctx, {
-      storageId: pendingStorage,
-      uploadedBy: ctx.makerId,
-      originalName: "pending-2.png",
-      moderationStatus: "pending",
-    });
-    expect(
-      await ctx.t.run((c) =>
-        getEligibleStorageUrl(c, { storageId: pendingStorage }),
-      ),
-    ).toBeNull();
-    const pendingRef = await ctx.t.run((c) =>
-      resolveFileRefForStorageId(c, pendingStorage),
-    );
-    expect(pendingRef).not.toBeNull();
-    expect(pendingRef?.url).toBeNull();
-
-    // Clean + flagged sibling fails closed (returns null) in resolveFileRefForStorageId too.
-    expect(
-      await ctx.t.run((c) => resolveFileRefForStorageId(c, cleanStorage)),
-    ).toBeNull();
-
-    // Failed and skipped (without bypass) siblings also block URL serving.
-    for (const badStatus of ["failed", "skipped"] as const) {
-      const storage = await storeBlob(ctx, PNG_BYTES, "image/png");
-      await insertFile(ctx, {
-        storageId: storage,
+    for (const badStatus of ["pending", "failed", "skipped"] as const) {
+      const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
+      await insertReviewFile(ctx, {
+        storageId,
         uploadedBy: ctx.makerId,
         originalName: `clean-${badStatus}.png`,
         moderationStatus: "clean",
       });
-      await insertFile(ctx, {
-        storageId: storage,
+      await insertReviewFile(ctx, {
+        storageId,
         uploadedBy: ctx.makerId,
         originalName: `bad-${badStatus}.png`,
         moderationStatus: badStatus,
       });
-      expect(
-        await ctx.t.run((c) =>
-          getEligibleStorageUrl(c, { storageId: storage }),
-        ),
-      ).toBeNull();
-      const ref = await ctx.t.run((c) =>
-        resolveFileRefForStorageId(c, storage),
-      );
+      expect(await urlFor(storageId)).toBeNull();
+      const ref = await refFor(storageId);
+      expect(ref).not.toBeNull();
       expect(ref?.url).toBeNull();
     }
 
@@ -1043,14 +739,8 @@ describe("files gateway storage URL eligibility sibling safety", () => {
         });
       }
     });
-    expect(
-      await ctx.t.run((c) =>
-        getEligibleStorageUrl(c, { storageId: overflowStorage }),
-      ),
-    ).toBeNull();
-    expect(
-      await ctx.t.run((c) => resolveFileRefForStorageId(c, overflowStorage)),
-    ).toBeNull();
+    expect(await urlFor(overflowStorage)).toBeNull();
+    expect(await refFor(overflowStorage)).toBeNull();
   });
 });
 
@@ -1058,12 +748,20 @@ describe("files gateway claim release helpers", () => {
   test("releaseGatewayFileClaims releases matching claims idempotently and allows re-claim by another entity", async () => {
     const ctx = await setupUsers();
     const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
-    const fileId = await insertFile(ctx, {
+    const fileId = await insertReviewFile(ctx, {
       storageId,
       uploadedBy: ctx.makerId,
       originalName: "claim.png",
       moderationStatus: "clean",
     });
+    const release = (
+      fileIds: Id<"fileRecords">[],
+      claimedByType: string,
+      claimedById: string,
+    ) =>
+      ctx.t.run((c) =>
+        releaseGatewayFileClaims(c, { fileIds, claimedByType, claimedById }),
+      );
 
     await ctx.t.run((c) =>
       claimGatewayFileIds(c, {
@@ -1079,49 +777,21 @@ describe("files gateway claim release helpers", () => {
       claimedById: "res-1",
     });
 
-    // Mismatched entity does not release.
-    expect(
-      await ctx.t.run((c) =>
-        releaseGatewayFileClaims(c, {
-          fileIds: [fileId],
-          claimedByType: "catalogResource",
-          claimedById: "other-entity",
-        }),
-      ),
-    ).toBe(0);
+    expect(await release([fileId], "catalogResource", "other-entity")).toBe(0);
     expect(await getFile(ctx, fileId)).toMatchObject({
       status: "claimed",
       claimedById: "res-1",
     });
 
-    // Matching release (duplicate ids deduped) resets to pending and clears fields.
-    expect(
-      await ctx.t.run((c) =>
-        releaseGatewayFileClaims(c, {
-          fileIds: [fileId, fileId],
-          claimedByType: "catalogResource",
-          claimedById: "res-1",
-        }),
-      ),
-    ).toBe(1);
+    expect(await release([fileId, fileId], "catalogResource", "res-1")).toBe(1);
     const released = await getFile(ctx, fileId);
     expect(released).toMatchObject({ status: "pending" });
     expect(released?.claimedByType).toBeUndefined();
     expect(released?.claimedById).toBeUndefined();
     expect(await blobExists(ctx, storageId)).toBe(true);
 
-    // Idempotent repeat is a no-op.
-    expect(
-      await ctx.t.run((c) =>
-        releaseGatewayFileClaims(c, {
-          fileIds: [fileId],
-          claimedByType: "catalogResource",
-          claimedById: "res-1",
-        }),
-      ),
-    ).toBe(0);
+    expect(await release([fileId], "catalogResource", "res-1")).toBe(0);
 
-    // Another entity can now claim the released file.
     await ctx.t.run((c) =>
       claimGatewayFileIds(c, {
         fileIds: [fileId],
@@ -1141,7 +811,7 @@ describe("files gateway claim release helpers", () => {
   test("releaseGatewayFileClaimsByStorageIds releases all matching records for deduped storage ids only", async () => {
     const ctx = await setupUsers();
     const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
-    const fileA = await insertFile(ctx, {
+    const fileA = await insertReviewFile(ctx, {
       storageId,
       uploadedBy: ctx.makerId,
       originalName: "a.png",
@@ -1150,54 +820,33 @@ describe("files gateway claim release helpers", () => {
       claimedByType: "chatMessage",
       claimedById: "message-1",
     });
-    // Second record on the same blob (legacy duplicate storage binding).
-    const fileB = await ctx.t.run((c) =>
-      c.db.insert("fileRecords", {
-        storageId,
-        originalName: "b.png",
-        mimeType: "image/png",
-        status: "claimed",
-        moderationStatus: "clean",
-        uploadedBy: ctx.makerId,
-        claimedByType: "chatMessage",
-        claimedById: "message-2",
-      }),
-    );
-
-    expect(
-      await ctx.t.run((c) =>
+    const fileB = await insertReviewFile(ctx, {
+      storageId,
+      uploadedBy: ctx.makerId,
+      originalName: "b.png",
+      moderationStatus: "clean",
+      status: "claimed",
+      claimedByType: "chatMessage",
+      claimedById: "message-2",
+    });
+    const releaseByStorage = (ids: Id<"_storage">[], claimedById: string) =>
+      ctx.t.run((c) =>
         releaseGatewayFileClaimsByStorageIds(c, {
-          storageIds: [storageId, storageId],
+          storageIds: ids,
           claimedByType: "chatMessage",
-          claimedById: "message-1",
+          claimedById,
         }),
-      ),
-    ).toBe(1);
+      );
+
+    expect(await releaseByStorage([storageId, storageId], "message-1")).toBe(1);
     expect(await getFile(ctx, fileA)).toMatchObject({ status: "pending" });
     expect(await getFile(ctx, fileB)).toMatchObject({
       status: "claimed",
       claimedById: "message-2",
     });
 
-    // Release second claim; repeated storageIds call is idempotent.
-    expect(
-      await ctx.t.run((c) =>
-        releaseGatewayFileClaimsByStorageIds(c, {
-          storageIds: [storageId],
-          claimedByType: "chatMessage",
-          claimedById: "message-2",
-        }),
-      ),
-    ).toBe(1);
-    expect(
-      await ctx.t.run((c) =>
-        releaseGatewayFileClaimsByStorageIds(c, {
-          storageIds: [storageId],
-          claimedByType: "chatMessage",
-          claimedById: "message-2",
-        }),
-      ),
-    ).toBe(0);
+    expect(await releaseByStorage([storageId], "message-2")).toBe(1);
+    expect(await releaseByStorage([storageId], "message-2")).toBe(0);
     expect(await getFile(ctx, fileA)).toMatchObject({ status: "pending" });
     expect(await getFile(ctx, fileB)).toMatchObject({ status: "pending" });
     expect(await blobExists(ctx, storageId)).toBe(true);
@@ -1210,7 +859,7 @@ describe("files gateway cross-tenant platform-admin access", () => {
     const orgA = await createOrg(ctx, "Files Admin Org A");
     const orgB = await createOrg(ctx, "Files Admin Org B");
     const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
-    const fileId = await insertFile(ctx, {
+    const fileId = await insertReviewFile(ctx, {
       storageId,
       uploadedBy: ctx.harleyId,
       organizationId: orgB,
@@ -1219,7 +868,6 @@ describe("files gateway cross-tenant platform-admin access", () => {
     });
     const unauthorized = /Unauthorized: you do not have access to this file\./;
 
-    // Orgless platform.admin: no membership on the target record's org.
     await expect(
       ctx.tAera.query(api.filesGateway.files.getFileUrl, { fileId }),
     ).rejects.toThrow(unauthorized);
@@ -1229,14 +877,7 @@ describe("files gateway cross-tenant platform-admin access", () => {
       }),
     ).toEqual([]);
 
-    // Platform admin who is a member of Org A only: still denied Org B data.
-    await inviteMember(
-      ctx,
-      orgA,
-      "delivered+aera@resend.dev",
-      "member",
-      ctx.tAera,
-    );
+    await addMember(ctx, orgA, ctx.aeraId, "member");
     await expect(
       ctx.tAera.query(api.filesGateway.files.getFileUrl, { fileId }),
     ).rejects.toThrow(unauthorized);
@@ -1246,14 +887,7 @@ describe("files gateway cross-tenant platform-admin access", () => {
       }),
     ).toEqual([]);
 
-    // Active membership in Org B restores platform-admin access to Org B files.
-    await inviteMember(
-      ctx,
-      orgB,
-      "delivered+aera@resend.dev",
-      "member",
-      ctx.tAera,
-    );
+    await addMember(ctx, orgB, ctx.aeraId, "member");
     await expect(
       ctx.tAera.query(api.filesGateway.files.getFileUrl, {
         organizationId: orgB,

@@ -16,14 +16,12 @@ describe("payment provider kernel", () => {
     expect([...PAYMENT_PROVIDERS]).toEqual(["manual", "stub"]);
     expect(paymentModeForProvider("manual")).toBe("other");
     expect(paymentModeForProvider("stub")).toBe("card");
-    expect(() => paymentModeForProvider("paypal")).toThrow(
-      /Unknown payment provider/,
-    );
-    expect(() => paymentModeForProvider("")).toThrow(
-      /Unknown payment provider/,
-    );
+    for (const bad of ["paypal", ""]) {
+      expect(() => paymentModeForProvider(bad)).toThrow(
+        /Unknown payment provider/,
+      );
+    }
   });
-
   it("exhaustively allows only requiresAction -> succeeded|failed|cancelled", () => {
     let allowed = 0;
     for (const from of PAYMENT_INTENT_STATUSES) {
@@ -50,30 +48,24 @@ describe("payment provider kernel", () => {
       /Unknown to status/,
     );
   });
-
   it("computes remaining payable balance and validates amounts at boundaries", () => {
-    expect(
-      remainingPayableCents({
-        totalCents: 10_000,
-        committedCents: 2_000,
-        reservedCents: 3_000,
-      }),
-    ).toBe(5_000);
-    // Overcommitted balances return the exact negative remainder.
-    expect(
-      remainingPayableCents({
-        totalCents: 100,
-        committedCents: 80,
-        reservedCents: 90,
-      }),
-    ).toBe(-70);
-    expect(
-      remainingPayableCents({
-        totalCents: Number.MAX_SAFE_INTEGER,
-        committedCents: Number.MAX_SAFE_INTEGER,
-        reservedCents: 0,
-      }),
-    ).toBe(0);
+    for (const [args, expected] of [
+      [
+        { totalCents: 10_000, committedCents: 2_000, reservedCents: 3_000 },
+        5_000,
+      ],
+      [{ totalCents: 100, committedCents: 80, reservedCents: 90 }, -70],
+      [
+        {
+          totalCents: Number.MAX_SAFE_INTEGER,
+          committedCents: Number.MAX_SAFE_INTEGER,
+          reservedCents: 0,
+        },
+        0,
+      ],
+    ] as const) {
+      expect(remainingPayableCents(args)).toBe(expected);
+    }
     expect(() =>
       remainingPayableCents({
         totalCents: 0,
@@ -121,29 +113,26 @@ describe("payment provider kernel", () => {
         }),
       ).toThrow(/amountCents/);
     }
-    expect(() =>
-      remainingPayableCents({
-        totalCents: -1,
-        committedCents: 0,
-        reservedCents: 0,
-      }),
-    ).toThrow(/totalCents/);
-    expect(() =>
-      remainingPayableCents({
-        totalCents: 10,
-        committedCents: 1.5,
-        reservedCents: 0,
-      }),
-    ).toThrow(/committedCents/);
-    expect(() =>
-      remainingPayableCents({
-        totalCents: 10,
-        committedCents: 0,
-        reservedCents: -1,
-      }),
-    ).toThrow(/reservedCents/);
+    for (const [field, args, pattern] of [
+      [
+        "totalCents",
+        { totalCents: -1, committedCents: 0, reservedCents: 0 },
+        /totalCents/,
+      ],
+      [
+        "committedCents",
+        { totalCents: 10, committedCents: 1.5, reservedCents: 0 },
+        /committedCents/,
+      ],
+      [
+        "reservedCents",
+        { totalCents: 10, committedCents: 0, reservedCents: -1 },
+        /reservedCents/,
+      ],
+    ] as const) {
+      expect(() => remainingPayableCents(args), field).toThrow(pattern);
+    }
   });
-
   it("builds deterministic provider external references", () => {
     expect(providerExternalRef("stub", "intent_123")).toBe("stub:intent_123");
     expect(providerExternalRef("manual", " intent_1 ")).toBe("manual:intent_1");
@@ -152,7 +141,6 @@ describe("payment provider kernel", () => {
     );
     expect(() => providerExternalRef("stub", "  ")).toThrow(/intentId/);
   });
-
   it("enforces PAYMENT_INTENT_TRANSITIONS table invariants", () => {
     expect(Object.keys(PAYMENT_INTENT_TRANSITIONS).sort()).toEqual(
       [...PAYMENT_INTENT_STATUSES].sort(),
@@ -165,13 +153,11 @@ describe("payment provider kernel", () => {
         expect(PAYMENT_INTENT_STATUSES).toContain(target);
       }
     }
-    expect(PAYMENT_INTENT_TRANSITIONS.requiresAction).toEqual([
-      "succeeded",
-      "failed",
-      "cancelled",
-    ]);
-    expect(PAYMENT_INTENT_TRANSITIONS.succeeded).toEqual([]);
-    expect(PAYMENT_INTENT_TRANSITIONS.failed).toEqual([]);
-    expect(PAYMENT_INTENT_TRANSITIONS.cancelled).toEqual([]);
+    expect(PAYMENT_INTENT_TRANSITIONS).toEqual({
+      requiresAction: ["succeeded", "failed", "cancelled"],
+      succeeded: [],
+      failed: [],
+      cancelled: [],
+    });
   });
 });

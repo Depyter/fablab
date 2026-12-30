@@ -1,8 +1,3 @@
-// Events feedback endpoints: attendees with a checked-in or attended
-// registration submit one rating + comment per occurrence; staff list
-// aggregated results without exposing participant emails.
-// Thin endpoints: authz + args validators; domain logic and table access live
-// in service/feedback.ts.
 import { v } from "convex/values";
 import {
   authzMutation,
@@ -33,7 +28,6 @@ export const submitFeedback = authzMutation({
     });
   },
 });
-
 export const listFeedback = authzQuery({
   args: {
     occurrenceId: v.id("occurrences"),
@@ -53,7 +47,6 @@ export const listFeedback = authzQuery({
     });
   },
 });
-
 export const getMyFeedback = authzQuery({
   args: { occurrenceId: v.id("occurrences") },
   handler: async (ctx, args) => {

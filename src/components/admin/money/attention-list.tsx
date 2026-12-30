@@ -2,6 +2,7 @@ import { api } from "@convex/_generated/api";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import type { FunctionReturnType } from "convex/server";
 import { ArrowRight } from "lucide-react";
 import {
   BookingStatusPill,
@@ -19,17 +20,9 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 
 const DISPLAY_LIMIT = 10;
-
-type BookingRow = {
-  _id: string;
-  title: string;
-  kind: string;
-  status: string;
-  totalCents: number;
-  totalPaidCents: number;
-  _creationTime: number;
-};
-
+type BookingRow = FunctionReturnType<
+  typeof api.bookings.bookings.listBookings
+>[number];
 export function AttentionList() {
   const approvedQuery = useQuery(
     convexQuery(api.bookings.bookings.listBookings, { status: "approved" }),
@@ -40,28 +33,16 @@ export function AttentionList() {
   const completedQuery = useQuery(
     convexQuery(api.bookings.bookings.listBookings, { status: "completed" }),
   );
-
-  const isPending =
-    approvedQuery.isPending ||
-    pendingQuery.isPending ||
-    completedQuery.isPending;
-  const error =
-    approvedQuery.isError || pendingQuery.isError || completedQuery.isError
-      ? (approvedQuery.error ?? pendingQuery.error ?? completedQuery.error)
-      : null;
+  const queries = [approvedQuery, pendingQuery, completedQuery];
+  const isPending = queries.some((query) => query.isPending);
+  const error = queries.find((query) => query.isError)?.error ?? null;
   // listBookings caps each status at its newest 200 rows.
-  const anyListCapped =
-    (approvedQuery.data?.length ?? 0) >= 200 ||
-    (pendingQuery.data?.length ?? 0) >= 200 ||
-    (completedQuery.data?.length ?? 0) >= 200;
-
+  const anyListCapped = queries.some(
+    (query) => (query.data?.length ?? 0) >= 200,
+  );
   const byId = new Map<string, BookingRow>();
-  for (const row of [
-    ...(approvedQuery.data ?? []),
-    ...(pendingQuery.data ?? []),
-    ...(completedQuery.data ?? []),
-  ]) {
-    byId.set(row._id, row);
+  for (const query of queries) {
+    for (const row of query.data ?? []) byId.set(row._id, row);
   }
   const withDue = [...byId.values()]
     .map((booking) => ({
@@ -76,7 +57,6 @@ export function AttentionList() {
     );
   const shown = withDue.slice(0, DISPLAY_LIMIT);
   const totalDueCents = withDue.reduce((sum, e) => sum + e.dueCents, 0);
-
   return (
     <Card size="sm">
       <CardHeader>
@@ -102,9 +82,7 @@ export function AttentionList() {
             title="Couldn’t load outstanding balances"
             message={cleanErrorMessage(error)}
             onRetry={() => {
-              void approvedQuery.refetch();
-              void pendingQuery.refetch();
-              void completedQuery.refetch();
+              for (const query of queries) void query.refetch();
             }}
           />
         ) : shown.length === 0 ? (

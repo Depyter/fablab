@@ -2,16 +2,13 @@
 // types/validation. Default offset is Asia/Manila (+08:00); organizations may
 // carry their own fixed offset. All functions are deterministic arithmetic on
 // epoch-ms.
-
 import {
   assertEpochMs,
   MAX_DATE_MS,
   MS_PER_DAY,
   parseCalendarDateParts,
 } from "./primitives";
-
 export const DEFAULT_OFFSET_MINUTES = 480; // Asia/Manila
-
 function assertOffset(offsetMinutes: number): number {
   if (
     !Number.isInteger(offsetMinutes) ||
@@ -24,20 +21,6 @@ function assertOffset(offsetMinutes: number): number {
   }
   return offsetMinutes;
 }
-
-interface DayKeyParts {
-  year: number;
-  month: number;
-  day: number;
-  utcMs: number;
-}
-
-function parseDayKeyParts(key: string): DayKeyParts {
-  const parts = parseCalendarDateParts(key);
-  if (!parts) throw new Error(`Invalid day key: ${key}`);
-  return parts;
-}
-
 function shiftedTimestamp(ts: number, offsetMinutes: number): number {
   const shifted =
     assertEpochMs(ts, "ts") + assertOffset(offsetMinutes) * 60_000;
@@ -46,7 +29,6 @@ function shiftedTimestamp(ts: number, offsetMinutes: number): number {
   }
   return shifted;
 }
-
 export function startOfDayWithOffset(
   ts: number,
   offsetMinutes = DEFAULT_OFFSET_MINUTES,
@@ -55,35 +37,31 @@ export function startOfDayWithOffset(
   const off = assertOffset(offsetMinutes) * 60_000;
   return Math.floor((ts + off) / MS_PER_DAY) * MS_PER_DAY - off;
 }
-
 export function dayKeyWithOffset(
   ts: number,
   offsetMinutes = DEFAULT_OFFSET_MINUTES,
 ): string {
-  const shifted = shiftedTimestamp(ts, offsetMinutes);
-  return new Date(shifted).toISOString().slice(0, 10);
+  return new Date(shiftedTimestamp(ts, offsetMinutes))
+    .toISOString()
+    .slice(0, 10);
 }
-
 export function weekdayWithOffset(
   ts: number,
   offsetMinutes = DEFAULT_OFFSET_MINUTES,
 ): number {
   return new Date(shiftedTimestamp(ts, offsetMinutes)).getUTCDay();
 }
-
 export function parseDayKeyWithOffset(
   key: string,
   offsetMinutes = DEFAULT_OFFSET_MINUTES,
 ): number {
-  const { utcMs } = parseDayKeyParts(key);
-  const result = utcMs - assertOffset(offsetMinutes) * 60_000;
-  return assertEpochMs(result, "parsed day key");
+  const parts = parseCalendarDateParts(key);
+  if (!parts) throw new Error(`Invalid day key: ${key}`);
+  return assertEpochMs(
+    parts.utcMs - assertOffset(offsetMinutes) * 60_000,
+    "parsed day key",
+  );
 }
-
-// ---------------------------------------------------------------------------
-// Recurrence (RRULE-lite): daily / weekly / monthly, anchored at first occurrence
-// ---------------------------------------------------------------------------
-
 export type RecurrenceRule =
   | {
       freq: "daily";
@@ -120,14 +98,13 @@ export type RecurrenceRule =
       until?: number;
       exdates?: number[];
     };
-
 function assertPositiveInt(value: number, field: string): number {
-  if (!Number.isSafeInteger(value) || value < 1)
+  if (!Number.isSafeInteger(value) || value < 1) {
     throw new Error(`${field} must be a positive integer`);
+  }
   return value;
 }
-
-function assertUniqueIntegersInRange(
+function assertUniqueInRange(
   values: ReadonlyArray<number>,
   field: string,
   rangeDescription: string,
@@ -144,7 +121,6 @@ function assertUniqueIntegersInRange(
     throw new Error(`${field} has duplicates`);
   }
 }
-
 export function validateRecurrenceRule(rule: RecurrenceRule): void {
   const rawRule: unknown = rule;
   if (typeof rawRule !== "object" || rawRule === null) {
@@ -181,9 +157,10 @@ export function validateRecurrenceRule(rule: RecurrenceRule): void {
     }
   }
   if (rule.freq === "weekly") {
-    if (!Array.isArray(rule.byWeekday) || rule.byWeekday.length === 0)
+    if (!Array.isArray(rule.byWeekday) || rule.byWeekday.length === 0) {
       throw new Error("byWeekday must not be empty");
-    assertUniqueIntegersInRange(
+    }
+    assertUniqueInRange(
       rule.byWeekday,
       "byWeekday",
       "0..6",
@@ -194,22 +171,22 @@ export function validateRecurrenceRule(rule: RecurrenceRule): void {
     if (!Array.isArray(rule.byMonthDay)) {
       throw new Error("byMonthDay must be an array");
     }
-    if (rule.byMonthDay.length === 0 && !rule.byWeekdayOrdinal?.length)
+    if (rule.byMonthDay.length === 0 && !rule.byWeekdayOrdinal?.length) {
       throw new Error(
         "byMonthDay must not be empty (unless byWeekdayOrdinal is used)",
       );
-    assertUniqueIntegersInRange(
+    }
+    assertUniqueInRange(
       rule.byMonthDay,
       "byMonthDay",
       "in [-31..-1] or [1..31]",
       (value) => (value >= -31 && value <= -1) || (value >= 1 && value <= 31),
     );
-  }
-  if (rule.freq === "monthly" || rule.freq === "yearly") {
-    if (rule.byWeekdayOrdinal !== undefined) {
-      if (!Array.isArray(rule.byWeekdayOrdinal)) {
-        throw new Error("byWeekdayOrdinal must be an array");
-      }
+    if (
+      rule.byWeekdayOrdinal !== undefined &&
+      !Array.isArray(rule.byWeekdayOrdinal)
+    ) {
+      throw new Error("byWeekdayOrdinal must be an array");
     }
     const seenOrdinals = new Set<string>();
     for (const o of rule.byWeekdayOrdinal ?? []) {
@@ -236,9 +213,10 @@ export function validateRecurrenceRule(rule: RecurrenceRule): void {
     }
   }
   if (rule.freq === "yearly" && rule.byMonth) {
-    if (!Array.isArray(rule.byMonth) || rule.byMonth.length === 0)
+    if (!Array.isArray(rule.byMonth) || rule.byMonth.length === 0) {
       throw new Error("byMonth must not be empty");
-    assertUniqueIntegersInRange(
+    }
+    assertUniqueInRange(
       rule.byMonth,
       "byMonth",
       "1..12",

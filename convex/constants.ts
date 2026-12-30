@@ -1,4 +1,4 @@
-/** User-facing labels for each moderation category returned by the OpenAI Moderation API. */
+/** User-facing labels for OpenAI moderation categories. */
 export const MODERATION_CATEGORY_LABELS: Record<string, string> = {
   harassment: "harassing content",
   "harassment/threatening": "threatening harassment",
@@ -14,10 +14,6 @@ export const MODERATION_CATEGORY_LABELS: Record<string, string> = {
   violence: "violent content",
   "violence/graphic": "graphic violence",
 };
-
-// ---------------------------------------------------------------------------
-// File validation constants
-// ---------------------------------------------------------------------------
 
 export const FILE_CATEGORIES: Record<string, string[]> = {
   Images: [

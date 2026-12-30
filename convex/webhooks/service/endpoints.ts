@@ -1,16 +1,4 @@
-// Webhooks domain service: owns webhookEndpoints and webhookDeliveries table
-// access and business rules (URL/description/event/secret validation, one-time
-// secret creation/rotation, org-scoped CRUD, pending/failed delivery
-// cancellation, batched delete cascade, bounded delivery listing, failure read
-// projections for admin/reporting, webhook payload sanitization, audit, and
-// cross-domain delivery/outbox helpers). Convex endpoints in ../endpoints.ts
-// stay thin authz/validator wrappers over these functions; other domains
-// should call the exported helpers instead of reading or writing webhook
-// tables directly.
-//
-// No cross-domain table writes exist in this module: both webhookEndpoints and
-// webhookDeliveries belong to the webhooks domain and audit rows go through
-// the shared writeAudit helper.
+// Webhooks endpoints service: webhookEndpoints ownership + delivery cascade.
 import { ConvexError } from "convex/values";
 import { isRecord } from "../../../shared/primitives";
 import { validateWebhookUrl } from "../../../shared/webhook";
@@ -50,9 +38,7 @@ function normalizeWebhookUrl(raw: string): string {
     throw new ConvexError("url must not contain control characters");
   }
   const trimmed = raw.trim();
-  if (!trimmed) {
-    throw new ConvexError("url must not be empty");
-  }
+  if (!trimmed) throw new ConvexError("url must not be empty");
   if (trimmed.length > MAX_WEBHOOK_URL_LENGTH) {
     throw new ConvexError(
       `url must be at most ${MAX_WEBHOOK_URL_LENGTH} characters`,
@@ -93,15 +79,7 @@ function normalizeEvents(events: string[] | undefined): string[] {
         `events entries must be 1-${MAX_EVENT_LENGTH} characters`,
       );
     }
-    if (trimmed === "*") {
-      if (seen.has("*")) {
-        throw new ConvexError("duplicate webhook event: *");
-      }
-      seen.add("*");
-      out.push("*");
-      continue;
-    }
-    if (!/^[a-zA-Z0-9._-]+$/.test(trimmed)) {
+    if (trimmed !== "*" && !/^[a-zA-Z0-9._-]+$/.test(trimmed)) {
       throw new ConvexError(
         `events entries must be event types or '*': ${trimmed}`,
       );
@@ -149,155 +127,35 @@ function generateWebhookSecret(): string {
     );
   }
   const cryptoWithUuid = webCrypto as { randomUUID: () => string };
-  return `whsec_${cryptoWithUuid.randomUUID().replaceAll("-", "")}${cryptoWithUuid
-    .randomUUID()
-    .replaceAll("-", "")}`;
+  const id = () => cryptoWithUuid.randomUUID().replaceAll("-", "");
+  return `whsec_${id()}${id()}`;
 }
 
-/** Management DTO for a webhook endpoint (never includes the signing secret). */
-export interface WebhookEndpointDto {
-  _id: Id<"webhookEndpoints">;
-  url: string;
-  description: string | null;
-  active: boolean;
-  events: string[];
-  createdAt: number;
-}
+type FailedWebhookDeliveryStatus = "failed" | "deadLetter";
 
-/** Management DTO for a webhook delivery (never includes the payload). */
-export interface WebhookDeliveryDto {
-  _id: Id<"webhookDeliveries">;
-  endpointId: Id<"webhookEndpoints">;
-  eventId: string;
-  eventType: string;
-  status: Doc<"webhookDeliveries">["status"];
-  attempts: number;
-  lastError: string | null;
-  nextAttemptAt: number;
-  createdAt: number;
-}
-
-/** Webhook delivery statuses treated as delivery failures by reporting/UI. */
-export type FailedWebhookDeliveryStatus = "failed" | "deadLetter";
-
-/**
- * Privacy-safe failed/dead-lettered delivery projection shared by admin inbox
- * and reporting. Mirrors the staff inbox webhook failure fields exactly and
- * never exposes payload, endpoint URL, or signing secret.
- */
-export interface WebhookDeliveryFailureDto {
-  deliveryId: Id<"webhookDeliveries">;
-  eventId: string;
-  eventType: string;
-  status: FailedWebhookDeliveryStatus;
-  attempts: number;
-  lastError: string | null;
-  createdAt: number;
-}
-
-/** Per-status counts for failed and dead-lettered webhook deliveries. */
-export interface WebhookDeliveryFailureStatusCounts {
-  failed: number;
-  deadLetter: number;
-}
-
-/** Arguments for `getWebhookDeliveryFailureProjection`. */
-export interface GetWebhookDeliveryFailureProjectionArgs {
-  organizationId: Id<"organizations">;
-  scanLimit?: number;
-  recentLimit?: number;
-}
-
-/** Bounded failed/dead-lettered webhook delivery projection for one org. */
-export interface WebhookDeliveryFailureProjection {
-  count: number;
-  recent: WebhookDeliveryFailureDto[];
-  byStatus: WebhookDeliveryFailureStatusCounts;
-  scanned: number;
-  truncated: boolean;
-  recentTruncated: boolean;
-}
-
-/**
- * True when a webhook delivery is in a failed/dead-lettered reporting state.
- * Type guard narrows the row's status while preserving the input row shape.
- */
 export function isFailedWebhookDelivery<
   T extends Pick<Doc<"webhookDeliveries">, "status">,
 >(delivery: T): delivery is T & { status: FailedWebhookDeliveryStatus } {
   return delivery.status === "failed" || delivery.status === "deadLetter";
 }
 
-/**
- * Effective revision of a webhook endpoint row. Legacy rows written before
- * revisioning have no `revision` field and are treated as revision 0; the
- * first delivery-affecting update bumps the stored revision to 1.
- */
-export function webhookEndpointRevision(
+function webhookEndpointRevision(
   endpoint: Pick<Doc<"webhookEndpoints">, "revision">,
 ): number {
   return endpoint.revision ?? 0;
 }
 
-/**
- * Effective revision captured by a webhook delivery row. Legacy rows written
- * before revisioning (or seeded without one) are treated as revision 0, so
- * they become stale as soon as their endpoint's revision is bumped.
- */
 export function webhookDeliveryRevision(
   delivery: Pick<Doc<"webhookDeliveries">, "revision">,
 ): number {
   return delivery.revision ?? 0;
 }
 
-/**
- * Delivery worker projection of a webhook endpoint, including the signing
- * secret. Internal-only; never return this shape to clients.
- */
-export interface WebhookEndpointForDelivery {
-  _id: Id<"webhookEndpoints">;
-  organizationId: Id<"organizations">;
-  url: string;
-  secret: string;
-  active: boolean;
-  events: string[];
-  revision: number;
-}
-
-/**
- * Secret-free endpoint projection used for outbox fanout routing.
- */
-export interface WebhookEndpointRoutingRecord {
-  _id: Id<"webhookEndpoints">;
-  organizationId: Id<"organizations">;
-  active: boolean;
-  events: string[];
-  revision: number;
-}
-
-/**
- * Load a webhook endpoint by id. Returns `null` when the endpoint does not
- * exist. Cross-domain callers should use this source helper instead of reading
- * the `webhookEndpoints` table directly.
- */
-export async function getWebhookEndpointById(
-  ctx: DbCtx,
-  endpointId: Id<"webhookEndpoints">,
-): Promise<Doc<"webhookEndpoints"> | null> {
-  return await ctx.db.get("webhookEndpoints", endpointId);
-}
-
-/**
- * Load the delivery worker projection (including signing secret) for an
- * endpoint id. Returns `null` when the endpoint does not exist. Delivery
- * claim/authorization code should call this instead of reading the
- * `webhookEndpoints` table directly.
- */
 export async function getWebhookEndpointForDelivery(
   ctx: DbCtx,
   endpointId: Id<"webhookEndpoints">,
-): Promise<WebhookEndpointForDelivery | null> {
-  const endpoint = await getWebhookEndpointById(ctx, endpointId);
+) {
+  const endpoint = await ctx.db.get("webhookEndpoints", endpointId);
   if (!endpoint) return null;
   return {
     _id: endpoint._id,
@@ -310,11 +168,6 @@ export async function getWebhookEndpointForDelivery(
   };
 }
 
-/**
- * True when an endpoint's event subscription matches `eventType` (either the
- * `"*"` wildcard or an exact event-type entry). Shared by outbox fanout and
- * delivery authorization checks.
- */
 export function webhookEndpointSubscribesToEvent(
   endpoint: Pick<Doc<"webhookEndpoints">, "events">,
   eventType: string,
@@ -322,16 +175,10 @@ export function webhookEndpointSubscribesToEvent(
   return endpoint.events.includes("*") || endpoint.events.includes(eventType);
 }
 
-/**
- * List active webhook endpoints for an organization using the bounded
- * `by_org` scan (first 200 rows, preserving the outbox fanout bound). Rows are
- * projected without secrets. Outbox fanout should use this helper instead of
- * reading the `webhookEndpoints` table directly.
- */
 export async function listActiveWebhookEndpointsForOrg(
   ctx: DbCtx,
   organizationId: Id<"organizations">,
-): Promise<WebhookEndpointRoutingRecord[]> {
+) {
   const rows = await ctx.db
     .query("webhookEndpoints")
     .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
@@ -348,15 +195,6 @@ export async function listActiveWebhookEndpointsForOrg(
     }));
 }
 
-/**
- * Sanitize a serialized domain-event payload for webhook consumers. Internal
- * routing hints must never leak: `occurrence.cancelled` payloads have the
- * `notifyProfileIds` field stripped from the parsed JSON object. Other event
- * types pass through unchanged, and malformed JSON or non-object JSON payloads
- * are returned verbatim so delivery validation surfaces the original error.
- * The transform is idempotent (re-sanitizing an already sanitized payload is a
- * no-op apart from JSON key ordering stability of the original serialization).
- */
 export function sanitizeWebhookEventPayload(
   eventType: string,
   payload: string,
@@ -375,34 +213,16 @@ export function sanitizeWebhookEventPayload(
   return payload;
 }
 
-/** Arguments for `enqueueWebhookDeliveriesForEvent`. */
-export interface EnqueueWebhookDeliveriesForEventArgs {
-  organizationId: Id<"organizations">;
-  eventId: string;
-  eventType: string;
-  payload: string;
-  now: number;
-}
-
-/**
- * Fan out one domain event to active, subscribed organization endpoints by
- * inserting pending `webhookDeliveries` rows. Deduplicates per
- * `(eventId, endpointId)` through the `by_event_endpoint` index so replays are
- * idempotent. Sanitizes internal routing hints via
- * `sanitizeWebhookEventPayload` before insert, requires `now` to be an epoch-ms
- * safe integer, and returns the number of rows inserted.
- *
- * Outbox call sites should pass
- * `{ organizationId: event.organizationId, eventId: String(event._id),
- * eventType: event.eventType, payload: event.payload, now }` (skipping events
- * without an organization) instead of writing `webhookDeliveries` directly.
- * Endpoint selection is the bounded 200-row active org scan from
- * `listActiveWebhookEndpointsForOrg`.
- */
 export async function enqueueWebhookDeliveriesForEvent(
   ctx: WriteDbCtx,
-  args: EnqueueWebhookDeliveriesForEventArgs,
-): Promise<number> {
+  args: {
+    organizationId: Id<"organizations">;
+    eventId: string;
+    eventType: string;
+    payload: string;
+    now: number;
+  },
+) {
   if (!Number.isSafeInteger(args.now)) {
     throw new ConvexError("now must be an epoch-ms safe integer");
   }
@@ -432,9 +252,6 @@ export async function enqueueWebhookDeliveriesForEvent(
       status: "pending",
       attempts: 0,
       nextAttemptAt: args.now,
-      // Capture the endpoint revision at enqueue: if the endpoint's URL,
-      // events, active state, or secret changes afterwards the revision
-      // bump makes this row stale before it can ever be sent.
       revision: endpoint.revision,
     });
     enqueued++;
@@ -449,28 +266,17 @@ export async function enqueueWebhookDeliveriesForEvent(
   return enqueued;
 }
 
-/** Arguments for `createWebhookEndpointForOrg`. */
-export interface CreateWebhookEndpointForOrgArgs {
-  organizationId: Id<"organizations">;
-  actorProfileId: Id<"userProfile">;
-  url: string;
-  description?: string;
-  secret?: string;
-  events?: string[];
-}
-
-/**
- * Validate URL/description/event/secret inputs, enforce the per-organization
- * endpoint cap (50), insert an active endpoint, and write the
- * `webhookEndpoint.created` audit row (sanitized URL and sorted events only,
- * never the secret). Returns the new endpoint id and the plaintext secret once;
- * generated secrets use `whsec_` + two dashless UUIDs and fail closed when
- * secure randomness is unavailable.
- */
 export async function createWebhookEndpointForOrg(
   ctx: WriteDbCtx,
-  args: CreateWebhookEndpointForOrgArgs,
-): Promise<{ endpointId: Id<"webhookEndpoints">; secret: string }> {
+  args: {
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    url: string;
+    description?: string;
+    secret?: string;
+    events?: string[];
+  },
+) {
   const url = normalizeWebhookUrl(args.url);
   const description = normalizeOptionalDescription(args.description, {
     maxLength: MAX_DESCRIPTION_LENGTH,
@@ -510,14 +316,10 @@ export async function createWebhookEndpointForOrg(
   return { endpointId, secret };
 }
 
-/**
- * List an organization's webhook endpoints (bounded 200-row `by_org` scan in
- * ascending order) as secret-free management DTOs.
- */
 export async function listWebhookEndpointsForOrg(
   ctx: DbCtx,
   args: { organizationId: Id<"organizations"> },
-): Promise<WebhookEndpointDto[]> {
+) {
   const rows = await ctx.db
     .query("webhookEndpoints")
     .withIndex("by_org", (q) => q.eq("organizationId", args.organizationId))
@@ -539,38 +341,20 @@ async function requireWebhookEndpointInOrg(
     organizationId: Id<"organizations">;
     endpointId: Id<"webhookEndpoints">;
   },
-): Promise<Doc<"webhookEndpoints">> {
-  const endpoint = await getWebhookEndpointById(ctx, args.endpointId);
+) {
+  const endpoint = await ctx.db.get("webhookEndpoints", args.endpointId);
   if (!endpoint || endpoint.organizationId !== args.organizationId) {
     throw new ConvexError("Webhook endpoint not found in this organization");
   }
   return endpoint;
 }
 
-interface PendingDeliveriesBatchResult {
-  removed: number;
-  scanned: number;
-}
-
-/**
- * Delete pending/failed deliveries for one endpoint whose captured revision
- * is below `cutoffRevision` (i.e. enqueued before the revision bump that
- * scheduled this cleanup), using the `by_status_endpoint` index so terminal
- * delivered/deadLetter rows are never scanned. The scan stays bounded:
- * at most `limit` rows are read via `take`, with the revision filter applied
- * in memory, so rows enqueued after the update (revision >= cutoff, in
- * particular rows at the endpoint's current revision) are never deleted by
- * a stale continuation. Callers reschedule a continuation only when this
- * batch both removed rows and filled its scan budget, so continuations
- * always make progress and terminate. Only rows belonging to `endpointId`
- * are considered.
- */
 async function deletePendingEndpointDeliveriesBatch(
   ctx: WriteDbCtx,
   endpointId: Id<"webhookEndpoints">,
   limit: number,
   cutoffRevision: number,
-): Promise<PendingDeliveriesBatchResult> {
+) {
   let remaining = limit;
   let removed = 0;
   let scanned = 0;
@@ -593,13 +377,6 @@ async function deletePendingEndpointDeliveriesBatch(
   return { removed, scanned };
 }
 
-function batchNeedsContinuation(
-  batch: PendingDeliveriesBatchResult,
-  limit: number,
-): boolean {
-  return batch.removed > 0 && batch.scanned >= limit;
-}
-
 async function scheduleEndpointDeliveryCleanupContinuation(
   ctx: DeliveryCascadeCtx,
   endpointId: Id<"webhookEndpoints">,
@@ -618,42 +395,18 @@ async function scheduleEndpointDeliveryCleanupContinuation(
   );
 }
 
-/** Arguments for `updateWebhookEndpointForOrg`. */
-export interface UpdateWebhookEndpointForOrgArgs {
-  organizationId: Id<"organizations">;
-  actorProfileId: Id<"userProfile">;
-  endpointId: Id<"webhookEndpoints">;
-  url?: string;
-  description?: string;
-  active?: boolean;
-  events?: string[];
-}
-
-/**
- * Org-scoped endpoint update. Validates the existing endpoint ownership and
- * each provided field, returns `{ endpointId }` without writes when the patch
- * is empty (omitted description is a no-op; blank description clears it).
- * Patches the row, incrementing the endpoint `revision` whenever the update
- * changes delivery-relevant configuration (URL, event subscription, or
- * active state — deactivation and reactivation both bump, so rows queued
- * before either transition stay stale afterwards). Then removes
- * pending/failed deliveries from before the bump in a bounded batch
- * (max 100 rows scanned via `by_status_endpoint`, revision-filtered in
- * memory, never scanning delivered/deadLetter terminals) when the URL or
- * events changed or the active state was affected, leaving terminal rows
- * and rows enqueued at/after the new revision intact. When the bounded
- * batch is full, a scheduled continuation (`deleteWebhookEndpointDeliveriesBatch`
- * carrying the `beforeRevision` cutoff) drains the remaining pre-bump rows
- * while this mutation still returns immediately. Writes the
- * `webhookEndpoint.updated` audit row with changed keys, sanitized effective
- * URL, effective events/active state, and the inline `cancelledDeliveries`
- * count; continuation batches audit their own cancelled counts under
- * `webhookEndpoint.deliveriesCancelled`.
- */
 export async function updateWebhookEndpointForOrg(
   ctx: DeliveryCascadeCtx,
-  args: UpdateWebhookEndpointForOrgArgs,
-): Promise<{ endpointId: Id<"webhookEndpoints"> }> {
+  args: {
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    endpointId: Id<"webhookEndpoints">;
+    url?: string;
+    description?: string;
+    active?: boolean;
+    events?: string[];
+  },
+) {
   const endpoint = await requireWebhookEndpointInOrg(ctx, {
     organizationId: args.organizationId,
     endpointId: args.endpointId,
@@ -679,15 +432,11 @@ export async function updateWebhookEndpointForOrg(
     patch.events !== undefined &&
     (patch.events.length !== endpoint.events.length ||
       patch.events.some((event, index) => event !== endpoint.events[index]));
-  const deactivated = patch.active === false;
-  const activeChanged =
-    patch.active !== undefined && patch.active !== endpoint.active;
-  // URL/event/active changes invalidate queued deliveries: bump the
-  // revision first so every row enqueued before this update is stale
-  // (claim/authorize reject it even if cleanup has not reached it yet),
-  // then remove a bounded pre-bump batch inline.
   const invalidatesQueuedDeliveries =
-    urlChanged || eventsChanged || deactivated || activeChanged;
+    urlChanged ||
+    eventsChanged ||
+    patch.active === false ||
+    (patch.active !== undefined && patch.active !== endpoint.active);
   const newRevision = webhookEndpointRevision(endpoint) + 1;
   await ctx.db.patch("webhookEndpoints", endpoint._id, {
     ...patch,
@@ -695,10 +444,6 @@ export async function updateWebhookEndpointForOrg(
   });
   let cancelledDeliveries = 0;
   if (invalidatesQueuedDeliveries) {
-    // URL/event subscription changes and active-state transitions invalidate
-    // queued deliveries; remove a bounded pending/failed batch immediately
-    // so this update/deactivation returns promptly, then drain larger
-    // backlogs via scheduled continuation batches carrying the cutoff.
     const batch = await deletePendingEndpointDeliveriesBatch(
       ctx,
       endpoint._id,
@@ -706,7 +451,7 @@ export async function updateWebhookEndpointForOrg(
       newRevision,
     );
     cancelledDeliveries = batch.removed;
-    if (batchNeedsContinuation(batch, CANCEL_DELIVERIES_BATCH_SIZE)) {
+    if (batch.removed > 0 && batch.scanned >= CANCEL_DELIVERIES_BATCH_SIZE) {
       await scheduleEndpointDeliveryCleanupContinuation(
         ctx,
         endpoint._id,
@@ -728,25 +473,14 @@ export async function updateWebhookEndpointForOrg(
   return { endpointId: endpoint._id };
 }
 
-/** Arguments for `rotateWebhookSecretForOrg`. */
-export interface RotateWebhookSecretForOrgArgs {
-  organizationId: Id<"organizations">;
-  actorProfileId: Id<"userProfile">;
-  endpointId: Id<"webhookEndpoints">;
-}
-
-/**
- * Rotate an org-scoped endpoint's signing secret, bump the endpoint
- * revision, persist it, and write the `webhookEndpoint.secretRotated` audit
- * row containing only the sanitized URL (never either secret). Returns the
- * new plaintext secret once. Pending deliveries are not cancelled here;
- * rows enqueued before the bump are stale-revision and are rejected later
- * by delivery claim/authorization (as are stale secret snapshots).
- */
 export async function rotateWebhookSecretForOrg(
   ctx: WriteDbCtx,
-  args: RotateWebhookSecretForOrgArgs,
-): Promise<{ endpointId: Id<"webhookEndpoints">; secret: string }> {
+  args: {
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    endpointId: Id<"webhookEndpoints">;
+  },
+) {
   const endpoint = await requireWebhookEndpointInOrg(ctx, {
     organizationId: args.organizationId,
     endpointId: args.endpointId,
@@ -767,24 +501,14 @@ export async function rotateWebhookSecretForOrg(
   return { endpointId: endpoint._id, secret };
 }
 
-/** Arguments for `deleteWebhookEndpointForOrg`. */
-export interface DeleteWebhookEndpointForOrgArgs {
-  organizationId: Id<"organizations">;
-  actorProfileId: Id<"userProfile">;
-  endpointId: Id<"webhookEndpoints">;
-}
-
-/**
- * Delete an org-scoped endpoint immediately, schedule the batched delivery
- * cleanup cascade (`deleteWebhookEndpointDeliveriesBatch` via the scheduler at
- * delay 0), and write the `webhookEndpoint.deleted` audit row with the
- * sanitized URL and `cascade=batch`. Returns `{ deleted: true,
- * cascadeScheduled: true }`.
- */
 export async function deleteWebhookEndpointForOrg(
   ctx: DeliveryCascadeCtx,
-  args: DeleteWebhookEndpointForOrgArgs,
-): Promise<{ deleted: true; cascadeScheduled: true }> {
+  args: {
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    endpointId: Id<"webhookEndpoints">;
+  },
+) {
   const endpoint = await requireWebhookEndpointInOrg(ctx, {
     organizationId: args.organizationId,
     endpointId: args.endpointId,
@@ -806,23 +530,12 @@ export async function deleteWebhookEndpointForOrg(
   return { deleted: true, cascadeScheduled: true };
 }
 
-/** Arguments for `deleteWebhookEndpointDeliveriesBatch`. */
-export interface DeleteWebhookEndpointDeliveriesBatchArgs {
-  endpointId: Id<"webhookEndpoints">;
-  /**
-   * Revision cutoff scheduled by the update that owns this cleanup: only
-   * pending/failed rows enqueued before this revision are deleted. Rows at
-   * or after the cutoff — in particular rows enqueued after the update at
-   * the endpoint's then-current revision — always survive. `currentRevision`
-   * is accepted as an alias for the same cutoff. When neither is supplied
-   * the endpoint's current revision is the cutoff.
-   */
-  beforeRevision?: number;
-  currentRevision?: number;
-}
-
 function resolveCleanupCutoffRevision(
-  args: DeleteWebhookEndpointDeliveriesBatchArgs,
+  args: {
+    endpointId: Id<"webhookEndpoints">;
+    beforeRevision?: number;
+    currentRevision?: number;
+  },
   currentRevision: number,
 ): number {
   const supplied = args.beforeRevision ?? args.currentRevision;
@@ -830,29 +543,17 @@ function resolveCleanupCutoffRevision(
   if (!Number.isSafeInteger(supplied) || supplied < 0) {
     throw new ConvexError("beforeRevision must be a non-negative integer");
   }
-  // Never delete rows at or after the endpoint's current revision, even if
-  // a stale continuation carries an overshooting cutoff.
   return Math.min(supplied, currentRevision);
 }
 
-/**
- * Internal bounded delivery cleanup mutation shared by both cleanup paths.
- * When the endpoint still exists this is a continuation of an endpoint
- * update cancellation: remove up to 100 scanned pending/failed rows via
- * `by_status_endpoint` (never scanning or deleting delivered/deadLetter
- * terminal rows) whose revision is below the cutoff (`beforeRevision` /
- * `currentRevision` from the scheduling update, else the endpoint's current
- * revision), reschedule with the same cutoff when the batch removed rows
- * and filled its scan budget, and audit the batch under
- * `webhookEndpoint.deliveriesCancelled`. When the endpoint no longer exists
- * this is the endpoint-delete cascade: delete up to 100 rows of any status
- * in `by_endpoint` order and reschedule when the batch was full.
- * Returns `{ removed }`.
- */
 export async function deleteWebhookEndpointDeliveriesBatch(
   ctx: DeliveryCascadeCtx,
-  args: DeleteWebhookEndpointDeliveriesBatchArgs,
-): Promise<{ removed: number }> {
+  args: {
+    endpointId: Id<"webhookEndpoints">;
+    beforeRevision?: number;
+    currentRevision?: number;
+  },
+) {
   const endpoint = await ctx.db.get("webhookEndpoints", args.endpointId);
   if (endpoint) {
     const cutoffRevision = resolveCleanupCutoffRevision(
@@ -866,7 +567,7 @@ export async function deleteWebhookEndpointDeliveriesBatch(
       cutoffRevision,
     );
     const removed = batch.removed;
-    if (batchNeedsContinuation(batch, CANCEL_DELIVERIES_BATCH_SIZE)) {
+    if (batch.removed > 0 && batch.scanned >= CANCEL_DELIVERIES_BATCH_SIZE) {
       await scheduleEndpointDeliveryCleanupContinuation(
         ctx,
         endpoint._id,
@@ -901,24 +602,14 @@ export async function deleteWebhookEndpointDeliveriesBatch(
   return { removed: batch.length };
 }
 
-/** Arguments for `listWebhookDeliveriesForOrg`. */
-export interface ListWebhookDeliveriesForOrgArgs {
-  organizationId: Id<"organizations">;
-  endpointId?: Id<"webhookEndpoints">;
-  limit?: number;
-}
-
-/**
- * List organization webhook deliveries newest-first as management DTOs
- * (never includes payload or secret). Defaults to 100 rows and validates
- * `limit` as an integer in [1, 200]; when `endpointId` is supplied the
- * endpoint must exist in the same organization or the org-scoped not-found
- * error is thrown.
- */
 export async function listWebhookDeliveriesForOrg(
   ctx: DbCtx,
-  args: ListWebhookDeliveriesForOrgArgs,
-): Promise<WebhookDeliveryDto[]> {
+  args: {
+    organizationId: Id<"organizations">;
+    endpointId?: Id<"webhookEndpoints">;
+    limit?: number;
+  },
+) {
   const limit = resolveScanLimit(args.limit, MAX_WEBHOOK_DELIVERIES_LIMIT, {
     defaultLimit: 100,
   });
@@ -953,70 +644,14 @@ export async function listWebhookDeliveriesForOrg(
   }));
 }
 
-interface OrgWebhookDeliveryScan {
-  rows: Array<Doc<"webhookDeliveries">>;
-  scanned: number;
-  truncated: boolean;
-}
-
-async function scanRecentWebhookDeliveriesForOrg(
-  ctx: DbCtx,
-  organizationId: Id<"organizations">,
-  scanLimit: number,
-): Promise<OrgWebhookDeliveryScan> {
-  const rows = await ctx.db
-    .query("webhookDeliveries")
-    .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
-    .order("desc")
-    .take(scanLimit + 1);
-  const truncated = rows.length > scanLimit;
-  const bounded = truncated ? rows.slice(0, scanLimit) : rows;
-  return { rows: bounded, scanned: bounded.length, truncated };
-}
-
-function buildWebhookDeliveryFailureDto(
-  delivery: Pick<
-    Doc<"webhookDeliveries">,
-    "_id" | "eventId" | "eventType" | "attempts" | "lastError" | "_creationTime"
-  > & { status: FailedWebhookDeliveryStatus },
-): WebhookDeliveryFailureDto {
-  return {
-    deliveryId: delivery._id,
-    eventId: delivery.eventId,
-    eventType: delivery.eventType,
-    status: delivery.status,
-    attempts: delivery.attempts,
-    lastError: delivery.lastError ?? null,
-    createdAt: delivery._creationTime,
-  };
-}
-
-function countFailedWebhookDeliveriesByStatus(
-  failures: Array<{ status: FailedWebhookDeliveryStatus }>,
-): WebhookDeliveryFailureStatusCounts {
-  let failed = 0;
-  let deadLetter = 0;
-  for (const delivery of failures) {
-    if (delivery.status === "failed") failed++;
-    else deadLetter++;
-  }
-  return { failed, deadLetter };
-}
-
-/**
- * Bounded org-scoped failed/dead-lettered webhook delivery projection for the
- * admin inbox and reporting. Uses the `by_org` index newest-first, scans at
- * most `scanLimit` rows (default 200, max 200), and filters to `failed` /
- * `deadLetter` statuses because the schema has no org+status index. `count`
- * and `byStatus` describe that bounded window; `truncated` is true when the
- * scan hit its cap (counts may omit older failures), while `recentTruncated`
- * reports whether `count` exceeds `recentLimit`. `recent` defaults to 10
- * privacy-safe rows (max 200) matching the staff inbox failure DTO fields.
- */
 export async function getWebhookDeliveryFailureProjection(
   ctx: DbCtx,
-  args: GetWebhookDeliveryFailureProjectionArgs,
-): Promise<WebhookDeliveryFailureProjection> {
+  args: {
+    organizationId: Id<"organizations">;
+    scanLimit?: number;
+    recentLimit?: number;
+  },
+) {
   const scanLimit = resolveScanLimit(
     args.scanLimit,
     MAX_WEBHOOK_FAILURE_SCAN_LIMIT,
@@ -1033,18 +668,34 @@ export async function getWebhookDeliveryFailureProjection(
       field: "recentLimit",
     },
   );
-  const scan = await scanRecentWebhookDeliveriesForOrg(
-    ctx,
-    args.organizationId,
-    scanLimit,
-  );
-  const failures = scan.rows.filter(isFailedWebhookDelivery);
+  const rows = await ctx.db
+    .query("webhookDeliveries")
+    .withIndex("by_org", (q) => q.eq("organizationId", args.organizationId))
+    .order("desc")
+    .take(scanLimit + 1);
+  const truncated = rows.length > scanLimit;
+  const bounded = truncated ? rows.slice(0, scanLimit) : rows;
+  const failures = bounded.filter(isFailedWebhookDelivery);
+  let failed = 0;
+  let deadLetter = 0;
+  for (const delivery of failures) {
+    if (delivery.status === "failed") failed++;
+    else deadLetter++;
+  }
   return {
     count: failures.length,
-    recent: failures.slice(0, recentLimit).map(buildWebhookDeliveryFailureDto),
-    byStatus: countFailedWebhookDeliveriesByStatus(failures),
-    scanned: scan.scanned,
-    truncated: scan.truncated,
+    recent: failures.slice(0, recentLimit).map((delivery) => ({
+      deliveryId: delivery._id,
+      eventId: delivery.eventId,
+      eventType: delivery.eventType,
+      status: delivery.status,
+      attempts: delivery.attempts,
+      lastError: delivery.lastError ?? null,
+      createdAt: delivery._creationTime,
+    })),
+    byStatus: { failed, deadLetter },
+    scanned: bounded.length,
+    truncated,
     recentTruncated: failures.length > recentLimit,
   };
 }

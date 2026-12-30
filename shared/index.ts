@@ -3,7 +3,6 @@
 // every function takes plain data in and returns plain data out.
 // Deployment-specific presets live under shared/presets/<name>/ and are
 // NOT exported here.
-
 export * from "./availability";
 export * from "./checkin";
 export * from "./csv";

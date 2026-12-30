@@ -1,6 +1,5 @@
-// Canonical viewer-permission predicates for the admin UI. Mirrors the
-// backend Actor derivation so every page honors both the explicit
-// `platformAdmin` flag and the `platform.admin` privilege string.
+// Viewer-permission predicates mirroring backend Actor derivation: honor both
+// the explicit `platformAdmin` flag and the `platform.admin` privilege.
 
 interface ViewerAccessProfile {
   orgRole?: string | null;
@@ -17,10 +16,9 @@ export function isViewerPlatformAdmin(
     | null
     | undefined,
 ): boolean {
-  if (!profile) return false;
   return (
-    profile.platformAdmin === true ||
-    profile.privileges?.includes("platform.admin") === true
+    profile?.platformAdmin === true ||
+    profile?.privileges?.includes("platform.admin") === true
   );
 }
 
@@ -35,8 +33,7 @@ export function viewerHasRole(
   if (!profile) return false;
   if (isViewerPlatformAdmin(profile)) return true;
   return (
-    profile.orgRole !== null &&
-    profile.orgRole !== undefined &&
+    typeof profile.orgRole === "string" &&
     allowedRoles.includes(profile.orgRole)
   );
 }

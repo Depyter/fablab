@@ -1,16 +1,5 @@
-// Reporting read-model/projection service: owns org-scoped analytics
-// aggregates, bounded scans/caps with explicit truncation/error contracts,
-// allowlist CSV row DTO builders, deterministic creation-order sorting,
-// formula-safe CSV serialization, and CSV export projections. Convex
-// endpoints in ../exports.ts stay thin authz/validator wrappers over these
-// functions; other domains should call the exported helpers instead of
-// reading these tables for reporting directly.
-//
-// Cross-domain reads route through provider context service APIs: bookings,
-// payments, and payment intents via the bookings service; occurrences,
-// registrations, and feedback via the events service; notification status
-// counts via the notify service; participant display names via the identity
-// service. This module performs no direct table access.
+// Org-scoped reporting read model: bounded analytics aggregates and
+// allowlisted, formula-safe CSV exports. No direct table access.
 import { ConvexError } from "convex/values";
 import { toCsv } from "../../../shared/csv";
 import { assertSafeMoney, safeAddMoney } from "../../../shared/money";
@@ -41,16 +30,11 @@ type ReadCtx = Pick<QueryCtx, "db">;
 export const MAX_ANALYTICS_ROWS = 2000;
 /** Maximum rows a CSV export will serialize; exceeding it throws. */
 export const MAX_EXPORT_ROWS = 5000;
-/**
- * Maximum unique participant profile lookups in a single booking CSV export.
- * Keeps `db.get` calls safely below Convex's 4,096 per-query index/get limit.
- */
+/** Keeps `db.get` lookups safely below Convex's 4,096 per-query limit. */
 export const MAX_EXPORT_UNIQUE_PROFILES = 3500;
 const PROFILE_LOOKUP_BATCH_SIZE = 100;
-
 const UNKNOWN_PARTICIPANT_NAME = "Unknown";
 
-/** Deterministic column allowlist for booking CSV exports. */
 export const BOOKING_CSV_COLUMNS = [
   "bookingId",
   "title",
@@ -62,7 +46,6 @@ export const BOOKING_CSV_COLUMNS = [
   "createdAt",
 ];
 
-/** Deterministic column allowlist for payment CSV exports. */
 export const PAYMENT_CSV_COLUMNS = [
   "paymentId",
   "bookingId",
@@ -76,7 +59,6 @@ export const PAYMENT_CSV_COLUMNS = [
   "createdAt",
 ];
 
-/** Exact source fields used by the booking CSV projection. */
 export type BookingExportSource = Pick<
   Doc<"bookings">,
   | "_id"
@@ -88,7 +70,6 @@ export type BookingExportSource = Pick<
   | "totalPaidCents"
 >;
 
-/** Strict allowlist DTO for one booking CSV row. */
 export type BookingCsvRow = {
   bookingId: Id<"bookings">;
   title: string;
@@ -100,7 +81,6 @@ export type BookingCsvRow = {
   createdAt: string;
 };
 
-/** Exact source fields used by the payment CSV projection. */
 export type PaymentExportSource = Pick<
   Doc<"payments">,
   | "_id"
@@ -115,7 +95,6 @@ export type PaymentExportSource = Pick<
   | "recordedBy"
 >;
 
-/** Strict allowlist DTO for one payment CSV row. */
 export type PaymentCsvRow = {
   paymentId: Id<"payments">;
   bookingId: Id<"bookings">;
@@ -129,13 +108,11 @@ export type PaymentCsvRow = {
   createdAt: string;
 };
 
-/** Serialized CSV download payload returned by the export endpoints. */
 export interface CsvExportResult {
   filename: string;
   csv: string;
 }
 
-/** Staff-only organization analytics summary projection. */
 export interface OrgAnalyticsSummary {
   bookingsByStatus: Record<Doc<"bookings">["status"], number>;
   totalBookings: number;
@@ -151,20 +128,17 @@ export interface OrgAnalyticsSummary {
   truncated: boolean;
 }
 
-/**
- * Accumulate one money amount with checked safe-integer arithmetic. Overflow
- * (or an unsafe individual amount) fails closed as a `ConvexError` instead of
- * silently rounding through float addition, so `{recorded,refunds,total}`
- * sums are never unsafe integers.
- */
 function addMoneyCents(
   current: number,
   amountCents: number,
   label: string,
 ): number {
   try {
-    const amount = assertSafeMoney(amountCents, `${label} amountCents`);
-    return safeAddMoney(current, amount, label);
+    return safeAddMoney(
+      current,
+      assertSafeMoney(amountCents, `${label} amountCents`),
+      label,
+    );
   } catch (error) {
     throw new ConvexError(
       error instanceof Error
@@ -174,13 +148,7 @@ function addMoneyCents(
   }
 }
 
-/**
- * Project one booking doc to the allowlisted booking CSV row. Only the
- * explicit columns listed in `BOOKING_CSV_COLUMNS` are read/written; notes,
- * form responses, client request ids, moderation fields, and internal costs
- * are never copied. Participant name is passed separately because it comes
- * from the identity projection.
- */
+/** Project one booking to the explicit CSV column allowlist. */
 export function buildBookingCsvRow(
   booking: BookingExportSource,
   participantName: string,
@@ -197,11 +165,7 @@ export function buildBookingCsvRow(
   };
 }
 
-/**
- * Project one payment doc to the allowlisted payment CSV row. Only the
- * explicit columns listed in `PAYMENT_CSV_COLUMNS` are read/written; proof
- * file ids, proof notes, intent links, and provider metadata are never copied.
- */
+/** Project one payment to the explicit CSV column allowlist. */
 export function buildPaymentCsvRow(
   payment: PaymentExportSource,
 ): PaymentCsvRow {
@@ -219,20 +183,16 @@ export function buildPaymentCsvRow(
   };
 }
 
+function throwExportCap(label: string): never {
+  throw new ConvexError(
+    `${label} export exceeds the maximum of ${MAX_EXPORT_ROWS} rows`,
+  );
+}
+
 /**
- * Bounded organization analytics summary.
- *
- * Reads each source through its provider service helper with an org-scoped,
- * bounded scan (at most `MAX_ANALYTICS_ROWS + 1` rows); any source exceeding
- * the cap is sliced to `MAX_ANALYTICS_ROWS` and sets `truncated: true` (never
- * silently claims exact totals). Revenue sums use checked safe-integer money
- * addition and throw `ConvexError` on overflow rather than returning a
- * rounded float total. Revenue is recorded payments minus recorded refunds
- * only;
- * unverified/void rows are ignored. Active registrations are seat-holding
- * statuses (registered/confirmed/checkedIn/attended). Feedback average is
- * `null` for an empty sample. Occurrences count future scheduled rows only
- * (`startsAt > now`). Open payment intents count `requiresAction` rows.
+ * Bounded analytics summary: every source scans at most
+ * `MAX_ANALYTICS_ROWS + 1` rows and sets `truncated` on overflow. Money sums
+ * fail closed on overflow; revenue is recorded payments minus refunds.
  */
 export async function getOrgAnalyticsSummaryForOrg(
   ctx: ReadCtx,
@@ -262,9 +222,7 @@ export async function getOrgAnalyticsSummaryForOrg(
     paid: 0,
     claimed: 0,
   };
-  for (const booking of bookings) {
-    bookingsByStatus[booking.status]++;
-  }
+  for (const booking of bookings) bookingsByStatus[booking.status]++;
 
   const payments = bounded(
     await listPaymentDocsByOrg(ctx, {
@@ -297,14 +255,9 @@ export async function getOrgAnalyticsSummaryForOrg(
 
   const futureOccurrenceSummary = await countScheduledFutureOccurrencesForOrg(
     ctx,
-    {
-      organizationId,
-      now: args.now,
-      limit: MAX_ANALYTICS_ROWS,
-    },
+    { organizationId, now: args.now, limit: MAX_ANALYTICS_ROWS },
   );
   if (futureOccurrenceSummary.truncated) truncated = true;
-  const upcomingScheduledOccurrences = futureOccurrenceSummary.count;
 
   const registrationScan = await listRegistrationDocsByOrgStatus(ctx, {
     organizationId,
@@ -320,15 +273,12 @@ export async function getOrgAnalyticsSummaryForOrg(
     maxRows: MAX_ANALYTICS_ROWS,
   });
   if (feedbackSummary.truncated) truncated = true;
-  const feedbackCount = feedbackSummary.count;
-  const averageFeedbackRating = feedbackSummary.averageRating;
 
   const notificationCounts = await getNotificationStatusCountsForOrg(ctx, {
     organizationId,
     limit: MAX_ANALYTICS_ROWS,
   });
   if (notificationCounts.truncated) truncated = true;
-  const notificationsByStatus = notificationCounts.counts;
 
   const openIntents = bounded(
     await listOpenPaymentIntentsForOrg(ctx, {
@@ -343,27 +293,17 @@ export async function getOrgAnalyticsSummaryForOrg(
     totalRevenueCents,
     recordedPaymentsCents,
     refundsCents,
-    upcomingScheduledOccurrences,
+    upcomingScheduledOccurrences: futureOccurrenceSummary.count,
     activeRegistrations,
-    feedbackCount,
-    averageFeedbackRating,
-    notificationsByStatus,
+    feedbackCount: feedbackSummary.count,
+    averageFeedbackRating: feedbackSummary.averageRating,
+    notificationsByStatus: notificationCounts.counts,
     openPaymentIntents: openIntents.length,
     truncated,
   };
 }
 
-/**
- * Build the org-scoped bookings CSV export (max `MAX_EXPORT_ROWS` rows).
- *
- * Rows are read through the bookings service (same `by_org_status` ordering)
- * and sorted deterministically by creation time then id ascending. Participant
- * display names are resolved through the identity service with a per-export
- * cache and fall back to "Unknown" when the profile is missing. More than
- * `MAX_EXPORT_ROWS` rows throws
- * `Booking export exceeds the maximum of 5000 rows`. CSV cells go through the
- * shared RFC 4180/formula-injection-safe serializer.
- */
+/** Org-scoped bookings CSV export (fails closed past `MAX_EXPORT_ROWS`). */
 export async function exportBookingsCsvForOrg(
   ctx: ReadCtx,
   args: { organizationId: Id<"organizations"> },
@@ -373,11 +313,7 @@ export async function exportBookingsCsvForOrg(
     organizationId,
     limit: MAX_EXPORT_ROWS,
   });
-  if (bookingScan.truncated) {
-    throw new ConvexError(
-      `Booking export exceeds the maximum of ${MAX_EXPORT_ROWS} rows`,
-    );
-  }
+  if (bookingScan.truncated) throwExportCap("Booking");
   const sorted = [...bookingScan.rows].sort(compareByCreationAsc);
   const uniqueProfileIds: Array<Id<"userProfile">> = [];
   const seenProfileIds = new Set<Id<"userProfile">>();
@@ -412,26 +348,20 @@ export async function exportBookingsCsvForOrg(
       if (name !== undefined) participantNames.set(profileId, name);
     }
   }
-  const csvRows: BookingCsvRow[] = sorted.map((booking) =>
+  const csvRows = sorted.map((booking) =>
     buildBookingCsvRow(
       booking,
       participantNames.get(booking.participantProfileId) ??
         UNKNOWN_PARTICIPANT_NAME,
     ),
   );
-  const csv = toCsv(csvRows, BOOKING_CSV_COLUMNS);
-  return { filename: `bookings-${organizationId}.csv`, csv };
+  return {
+    filename: `bookings-${organizationId}.csv`,
+    csv: toCsv(csvRows, BOOKING_CSV_COLUMNS),
+  };
 }
 
-/**
- * Build the org-scoped payments CSV export (max `MAX_EXPORT_ROWS` rows).
- *
- * Rows are read through the bookings service (same `by_org` ordering) and
- * sorted deterministically by creation time then id ascending. More than
- * `MAX_EXPORT_ROWS` rows throws
- * `Payment export exceeds the maximum of 5000 rows`. CSV cells go through the
- * shared RFC 4180/formula-injection-safe serializer.
- */
+/** Org-scoped payments CSV export (fails closed past `MAX_EXPORT_ROWS`). */
 export async function exportPaymentsCsvForOrg(
   ctx: ReadCtx,
   args: { organizationId: Id<"organizations"> },
@@ -441,13 +371,10 @@ export async function exportPaymentsCsvForOrg(
     organizationId,
     limit: MAX_EXPORT_ROWS + 1,
   });
-  if (rows.length > MAX_EXPORT_ROWS) {
-    throw new ConvexError(
-      `Payment export exceeds the maximum of ${MAX_EXPORT_ROWS} rows`,
-    );
-  }
-  const sorted = [...rows].sort(compareByCreationAsc);
-  const csvRows: PaymentCsvRow[] = sorted.map(buildPaymentCsvRow);
-  const csv = toCsv(csvRows, PAYMENT_CSV_COLUMNS);
-  return { filename: `payments-${organizationId}.csv`, csv };
+  if (rows.length > MAX_EXPORT_ROWS) throwExportCap("Payment");
+  const csvRows = [...rows].sort(compareByCreationAsc).map(buildPaymentCsvRow);
+  return {
+    filename: `payments-${organizationId}.csv`,
+    csv: toCsv(csvRows, PAYMENT_CSV_COLUMNS),
+  };
 }

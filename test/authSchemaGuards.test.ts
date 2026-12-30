@@ -3,6 +3,7 @@ import type { Doc } from "../convex/_generated/dataModel";
 import { createAuthOptions } from "../convex/auth";
 import type { ModerationTargetType as QueueModerationTargetType } from "../convex/content/moderationQueue";
 import schema from "../convex/schema";
+import { withEnv } from "./testEnv";
 
 type ModerationTargetType = Doc<"moderationTasks">["targetType"];
 
@@ -17,43 +18,13 @@ const SUPPORTED_TARGET_TYPES = [
 
 // Compile-time guards: all six unified targets are accepted by both the
 // schema-derived document type and the moderation queue helper type.
-const supportedCommsTarget: ModerationTargetType = "commsMessage";
-const supportedFileTarget: ModerationTargetType = "fileRecord";
-const supportedQueueCommsTarget: QueueModerationTargetType = "commsMessage";
-const supportedQueueFileTarget: QueueModerationTargetType = "fileRecord";
-void supportedCommsTarget;
-void supportedFileTarget;
-void supportedQueueCommsTarget;
-void supportedQueueFileTarget;
-
-type EnvKey =
-  | "BETTER_AUTH_SECRET"
-  | "CURRENT_SITE_URL"
-  | "GOOGLE_CLIENT_ID"
-  | "GOOGLE_CLIENT_SECRET"
-  | "VITE_ENV";
-
-async function withEnvValues<T>(
-  values: Partial<Record<EnvKey, string | undefined>>,
-  fn: () => T | Promise<T>,
-): Promise<T> {
-  const previous = new Map<EnvKey, string | undefined>();
-  for (const [key, value] of Object.entries(values) as Array<
-    [EnvKey, string | undefined]
-  >) {
-    previous.set(key, process.env[key]);
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
-  }
-  try {
-    return await fn();
-  } finally {
-    for (const [key, value] of previous) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  }
-}
+const targetTypeGuards: readonly [
+  ModerationTargetType,
+  ModerationTargetType,
+  QueueModerationTargetType,
+  QueueModerationTargetType,
+] = ["commsMessage", "fileRecord", "commsMessage", "fileRecord"];
+void targetTypeGuards;
 
 describe("schema moderationTasks target union", () => {
   test("schema validator accepts all six supported target types", () => {
@@ -88,16 +59,13 @@ describe("schema moderationTasks target union", () => {
     const fileRecords = schema.tables.fileRecords as unknown as {
       validator: { fields: Record<string, unknown> };
     };
-    expect(commsMessages.validator.fields.moderationTaskId).toMatchObject({
-      kind: "id",
-      isOptional: "optional",
-      tableName: "moderationTasks",
-    });
-    expect(fileRecords.validator.fields.moderationTaskId).toMatchObject({
-      kind: "id",
-      isOptional: "optional",
-      tableName: "moderationTasks",
-    });
+    for (const table of [commsMessages, fileRecords]) {
+      expect(table.validator.fields.moderationTaskId).toMatchObject({
+        kind: "id",
+        isOptional: "optional",
+        tableName: "moderationTasks",
+      });
+    }
   });
 });
 
@@ -120,20 +88,17 @@ describe("schema userProfile platformAdmin denormalization", () => {
       kind: "array",
       isOptional: "optional",
     });
-    const byUser = table.indexes.find(
-      (index) => index.indexDescriptor === "by_userId",
-    );
-    expect(byUser?.fields).toEqual(["userId"]);
-    const byPlatformAdmin = table.indexes.find(
-      (index) => index.indexDescriptor === "by_platformAdmin",
-    );
-    expect(byPlatformAdmin?.fields).toEqual(["platformAdmin"]);
+    const indexFields = (descriptor: string) =>
+      table.indexes.find((index) => index.indexDescriptor === descriptor)
+        ?.fields;
+    expect(indexFields("by_userId")).toEqual(["userId"]);
+    expect(indexFields("by_platformAdmin")).toEqual(["platformAdmin"]);
   });
 });
 
 describe("createAuthOptions email verification delivery", () => {
   test("registers no emailVerification send callback (verified bootstrap cannot be reached via signup HTTP)", async () => {
-    await withEnvValues(
+    await withEnv(
       {
         BETTER_AUTH_SECRET: "test-secret-value-0123456789",
         CURRENT_SITE_URL: "https://auth-review.example.test",
@@ -144,10 +109,8 @@ describe("createAuthOptions email verification delivery", () => {
           emailVerification?: unknown;
           emailAndPassword?: { requireEmailVerification?: boolean };
         };
-        // This is why test/identityEntrypointJourney.test.ts exercises the
-        // verified branch through the onCreate trigger handler instead of a
-        // pure HTTP verify-email journey: Better Auth only mints a
-        // verification token inside a configured send callback.
+        // Verified bootstrap is exercised through the onCreate trigger handler
+        // because Better Auth only mints a token inside a send callback.
         expect(options.emailVerification).toBeUndefined();
         expect(options.emailAndPassword?.requireEmailVerification).toBe(false);
       },
@@ -158,33 +121,19 @@ describe("createAuthOptions email verification delivery", () => {
 describe("createAuthOptions BETTER_AUTH_SECRET enforcement", () => {
   test("throws a clear error when BETTER_AUTH_SECRET is missing or empty and restores env", async () => {
     const before = process.env.BETTER_AUTH_SECRET;
-
-    await withEnvValues({ BETTER_AUTH_SECRET: undefined }, () => {
-      expect(() => createAuthOptions({} as never)).toThrow(
-        /BETTER_AUTH_SECRET is not configured/,
-      );
-    });
-    expect(process.env.BETTER_AUTH_SECRET).toBe(before);
-
-    await withEnvValues({ BETTER_AUTH_SECRET: "" }, () => {
-      expect(() => createAuthOptions({} as never)).toThrow(
-        /BETTER_AUTH_SECRET is not configured/,
-      );
-    });
-    expect(process.env.BETTER_AUTH_SECRET).toBe(before);
-
-    await withEnvValues({ BETTER_AUTH_SECRET: "   " }, () => {
-      expect(() => createAuthOptions({} as never)).toThrow(
-        /BETTER_AUTH_SECRET is not configured/,
-      );
-    });
-    expect(process.env.BETTER_AUTH_SECRET).toBe(before);
+    for (const secret of [undefined, "", "   "]) {
+      await withEnv({ BETTER_AUTH_SECRET: secret }, () => {
+        expect(() => createAuthOptions({} as never)).toThrow(
+          /BETTER_AUTH_SECRET is not configured/,
+        );
+      });
+      expect(process.env.BETTER_AUTH_SECRET).toBe(before);
+    }
   });
 
   test("succeeds with a configured secret and restores env", async () => {
     const before = process.env.BETTER_AUTH_SECRET;
-
-    await withEnvValues(
+    await withEnv(
       {
         BETTER_AUTH_SECRET: "  test-secret-value-0123456789\n",
         CURRENT_SITE_URL: "  https://auth-review.example.test  ",

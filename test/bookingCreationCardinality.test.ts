@@ -6,68 +6,38 @@ import {
   MAX_BOOKING_LIST_PAGE_SIZE,
   MAX_PARTICIPANT_BOOKING_SCAN,
 } from "../convex/bookings/service/bookingsManage";
-import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
-import { resolveTestSubject, setupUsers } from "./helper";
+import {
+  addMember,
+  createOrg,
+  HOUR_MS,
+  insertBooking,
+  insertFile,
+  nextMonday9am,
+  profileIdBySubject,
+  storeBlob,
+} from "./fixtures";
+import { setupUsers, type TestActor, type TestSetup } from "./helper";
 import { enableUnmoderatedTextForTests } from "./testEnv";
 
-// Booking fixtures create benign content; moderation is covered elsewhere.
 enableUnmoderatedTextForTests();
 
-const HOUR = 3_600_000;
-const DAY = 86_400_000;
 const MAX_EPOCH_MS = 8_640_000_000_000_000;
-
-function nextMonday9am(offsetMinutes = 480): number {
-  const today = startOfDayWithOffset(Date.now(), offsetMinutes);
-  const dow = weekdayWithOffset(today, offsetMinutes);
-  const diff = (1 - dow + 7) % 7;
-  let candidate = today + diff * DAY + 9 * HOUR;
-  if (candidate <= Date.now()) candidate += 7 * DAY;
-  return candidate;
-}
-
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-
-async function profileIdBySubject(
-  t: Ctx["t"],
-  subject: string,
-): Promise<Id<"userProfile">> {
-  const id = await t.run(async (ctx) => {
-    const profile = await ctx.db
-      .query("userProfile")
-      .withIndex("by_userId", (q) =>
-        q.eq("userId", resolveTestSubject(t, subject)),
-      )
-      .first();
-    return profile?._id;
-  });
-  if (!id) throw new Error(`no profile for subject ${subject}`);
-  return id;
-}
+type OId = Id<"organizations">;
+type BId = Id<"bookings">;
+type LId = Id<"bookingLines">;
+type MId = Id<"catalogMaterials">;
 
 interface FabShop {
-  organizationId: Id<"organizations">;
+  organizationId: OId;
   harleyId: Id<"userProfile">;
   fabEventTypeId: Id<"eventTypes">;
-  materialId: Id<"catalogMaterials">;
+  materialId: MId;
 }
 
-/** Minimal priced (time/fab) shop with Harley as an active member. */
-async function setupFabShop(ctx: Ctx, name: string): Promise<FabShop> {
-  const created = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
-    { name },
-  );
-  const organizationId = created.organizationId as Id<"organizations">;
+async function setupFabShop(ctx: TestSetup, name: string): Promise<FabShop> {
+  const organizationId = await createOrg(ctx, name);
   const harleyId = await profileIdBySubject(ctx.t, "1");
-  await ctx.t.run(async (c) => {
-    await c.db.insert("memberships", {
-      organizationId,
-      userProfileId: harleyId,
-      role: "member",
-      status: "active",
-    });
-  });
+  await addMember(ctx, organizationId, harleyId);
   const { priceBookId } = await ctx.tMaker.mutation(
     api.catalog.priceBooks.createPriceBook,
     { organizationId, name: "Fab Book", currency: "PHP" },
@@ -109,17 +79,13 @@ async function setupFabShop(ctx: Ctx, name: string): Promise<FabShop> {
   return { organizationId, harleyId, fabEventTypeId, materialId };
 }
 
-async function seedMaterialIds(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  count: number,
-): Promise<Array<Id<"catalogMaterials">>> {
-  return await ctx.t.run(async (c) => {
-    const ids: Array<Id<"catalogMaterials">> = [];
+const seedMaterials = (ctx: TestSetup, oId: OId, count: number) =>
+  ctx.t.run(async (c) => {
+    const ids: MId[] = [];
     for (let i = 0; i < count; i += 1) {
       ids.push(
         await c.db.insert("catalogMaterials", {
-          organizationId,
+          organizationId: oId,
           name: `Seed Material ${i}`,
           category: "Filament",
           unit: "g",
@@ -131,57 +97,97 @@ async function seedMaterialIds(
     }
     return ids;
   });
-}
 
-async function seedFileIds(
-  ctx: Ctx,
-  shop: FabShop,
-  count: number,
-): Promise<Array<Id<"fileRecords">>> {
-  return await ctx.t.run(async (c) => {
-    const storageId = await c.storage.store(
-      new Blob(["x"], { type: "image/png" }),
+const seedFiles = async (ctx: TestSetup, shop: FabShop, count: number) => {
+  const storageId = await storeBlob(ctx.t, "x", "image/png");
+  const ids: Id<"fileRecords">[] = [];
+  for (let i = 0; i < count; i += 1) {
+    ids.push(
+      await insertFile(ctx.t, {
+        organizationId: shop.organizationId,
+        storageId,
+        originalName: `seed-${i}.png`,
+        uploadedBy: shop.harleyId,
+      }),
     );
-    const ids: Array<Id<"fileRecords">> = [];
-    for (let i = 0; i < count; i += 1) {
-      ids.push(
-        await c.db.insert("fileRecords", {
-          organizationId: shop.organizationId,
-          storageId,
-          originalName: `seed-${i}.png`,
-          mimeType: "image/png",
-          status: "pending",
-          moderationStatus: "clean",
-          uploadedBy: shop.harleyId,
-        }),
-      );
-    }
-    return ids;
-  });
-}
+  }
+  return ids;
+};
 
-async function countOrgBookingsAndLines(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-): Promise<{ bookings: number; lines: number; materials: number }> {
-  return await ctx.t.run(async (c) => {
-    const bookings = await c.db
+const counts = (ctx: TestSetup, oId: OId) =>
+  ctx.t.run(async (c) => {
+    const bs = await c.db
       .query("bookings")
-      .withIndex("by_org_status", (q) => q.eq("organizationId", organizationId))
+      .withIndex("by_org_status", (q) => q.eq("organizationId", oId))
       .collect();
-    const bookingIds = new Set(bookings.map((b) => b._id));
-    const allLines = await c.db.query("bookingLines").collect();
-    const lines = allLines.filter((l) => bookingIds.has(l.bookingId));
-    const lineIds = new Set(lines.map((l) => l._id));
-    const allMaterials = await c.db.query("bookingMaterials").collect();
+    const bIds = new Set(bs.map((b) => b._id));
+    const ls = (await c.db.query("bookingLines").collect()).filter((l) =>
+      bIds.has(l.bookingId),
+    );
+    const lIds = new Set(ls.map((l) => l._id));
     return {
-      bookings: bookings.length,
-      lines: lines.length,
-      materials: allMaterials.filter((m) => lineIds.has(m.bookingLineId))
-        .length,
+      bookings: bs.length,
+      lines: ls.length,
+      materials: (await c.db.query("bookingMaterials").collect()).filter((m) =>
+        lIds.has(m.bookingLineId),
+      ).length,
     };
   });
-}
+
+type FabLine = {
+  itemId: string;
+  startsAt: number;
+  endsAt: number;
+  materials?: Array<{ materialId: MId; quantityMilli: number }>;
+};
+const createFab = (
+  ctx: TestSetup,
+  s: FabShop,
+  title: string,
+  lines: FabLine[],
+) =>
+  ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+    organizationId: s.organizationId,
+    kind: "service_job",
+    eventTypeId: s.fabEventTypeId,
+    title,
+    description: "x",
+    lines,
+  });
+
+const getBook = (ctx: TestSetup, s: FabShop, bookingId: BId) =>
+  ctx.tHarley.query(api.bookings.bookings.getBooking, {
+    organizationId: s.organizationId,
+    bookingId,
+  });
+const addLine = (
+  ctx: TestSetup,
+  s: FabShop,
+  bookingId: BId,
+  startsAt: number,
+  endsAt: number,
+  allowPast?: boolean,
+) =>
+  ctx.tMaker.mutation(api.bookings.lines.addBookingLine, {
+    organizationId: s.organizationId,
+    bookingId,
+    startsAt,
+    endsAt,
+    ...(allowPast ? { allowPastBooking: true } : {}),
+  });
+const lineMats = (ctx: TestSetup, lId: LId) =>
+  ctx.t.run((c) =>
+    c.db
+      .query("bookingMaterials")
+      .withIndex("by_line", (q) => q.eq("bookingLineId", lId))
+      .collect(),
+  );
+const expectEmpty = (ctx: TestSetup, oId: OId) =>
+  expect(counts(ctx, oId)).resolves.toEqual({
+    bookings: 0,
+    lines: 0,
+    materials: 0,
+  });
 
 describe("booking creation cardinality, line timestamps, participant list scan", () => {
   test("caps are the documented constants", () => {
@@ -194,51 +200,30 @@ describe("booking creation cardinality, line timestamps, participant list scan",
     const ctx = await setupUsers();
     const shop = await setupFabShop(ctx, "Cardinality Lines Lab");
     const start = nextMonday9am();
-
     const lines1001 = Array.from(
       { length: MAX_BOOKING_CHILD_ROWS + 1 },
-      () => ({ itemId: "fab", startsAt: start, endsAt: start + HOUR }),
+      () => ({ itemId: "fab", startsAt: start, endsAt: start + HOUR_MS }),
     );
     await expect(
-      ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
-        organizationId: shop.organizationId,
-        kind: "service_job",
-        eventTypeId: shop.fabEventTypeId,
-        title: "Too many lines",
-        description: "x",
-        lines: lines1001,
-      }),
+      createFab(ctx, shop, "Too many lines", lines1001),
     ).rejects.toThrow(/Booking lines exceeds the maximum of 1000 rows/);
-    await expect(
-      countOrgBookingsAndLines(ctx, shop.organizationId),
-    ).resolves.toEqual({ bookings: 0, lines: 0, materials: 0 });
+    await expectEmpty(ctx, shop.organizationId);
 
-    const accepted = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
+    const accepted = await createFab(ctx, shop, "Small booking", [
       {
-        organizationId: shop.organizationId,
-        kind: "service_job",
-        eventTypeId: shop.fabEventTypeId,
-        title: "Small booking",
-        description: "x",
-        lines: [
-          {
-            itemId: "fab",
-            startsAt: start,
-            endsAt: start + HOUR,
-            materials: [{ materialId: shop.materialId, quantityMilli: 1000 }],
-          },
-          { itemId: "fab", startsAt: start, endsAt: start + HOUR },
-        ],
+        itemId: "fab",
+        startsAt: start,
+        endsAt: start + HOUR_MS,
+        materials: [{ materialId: shop.materialId, quantityMilli: 1000 }],
       },
-    );
-    await expect(
-      countOrgBookingsAndLines(ctx, shop.organizationId),
-    ).resolves.toEqual({ bookings: 1, lines: 2, materials: 1 });
-    const detail = await ctx.tHarley.query(api.bookings.bookings.getBooking, {
-      organizationId: shop.organizationId,
-      bookingId: accepted.bookingId,
+      { itemId: "fab", startsAt: start, endsAt: start + HOUR_MS },
+    ]);
+    await expect(counts(ctx, shop.organizationId)).resolves.toEqual({
+      bookings: 1,
+      lines: 2,
+      materials: 1,
     });
+    const detail = await getBook(ctx, shop, accepted.bookingId);
     expect(detail.lines).toHaveLength(2);
     expect(detail.lines[0]?.materials).toHaveLength(1);
   });
@@ -247,81 +232,56 @@ describe("booking creation cardinality, line timestamps, participant list scan",
     const ctx = await setupUsers();
     const shop = await setupFabShop(ctx, "Cardinality Materials Lab");
     const start = nextMonday9am();
-    const seeded = await seedMaterialIds(
+    const seeded = await seedMaterials(
       ctx,
       shop.organizationId,
       MAX_BOOKING_CHILD_ROWS + 1,
     );
-    const asMaterials = (ids: Array<Id<"catalogMaterials">>) =>
+    const asMats = (ids: Array<Id<"catalogMaterials">>) =>
       ids.map((materialId) => ({ materialId, quantityMilli: 1000 }));
 
-    // Per-line: 1001 distinct materials on one line.
     await expect(
-      ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
-        organizationId: shop.organizationId,
-        kind: "service_job",
-        eventTypeId: shop.fabEventTypeId,
-        title: "Per-line overflow",
-        description: "x",
-        lines: [
-          {
-            itemId: "fab",
-            startsAt: start,
-            endsAt: start + HOUR,
-            materials: asMaterials(seeded),
-          },
-        ],
-      }),
+      createFab(ctx, shop, "Per-line overflow", [
+        {
+          itemId: "fab",
+          startsAt: start,
+          endsAt: start + HOUR_MS,
+          materials: asMats(seeded),
+        },
+      ]),
     ).rejects.toThrow(/Booking line materials exceeds the maximum of 1000/);
-    await expect(
-      countOrgBookingsAndLines(ctx, shop.organizationId),
-    ).resolves.toEqual({ bookings: 0, lines: 0, materials: 0 });
+    await expectEmpty(ctx, shop.organizationId);
 
-    // Total: 501 distinct materials on each of two lines (per-line within
-    // cap, whole-booking total 1002 over cap).
     const half = seeded.slice(0, 501);
     await expect(
-      ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
-        organizationId: shop.organizationId,
-        kind: "service_job",
-        eventTypeId: shop.fabEventTypeId,
-        title: "Total overflow",
-        description: "x",
-        lines: [
-          {
-            itemId: "fab",
-            startsAt: start,
-            endsAt: start + HOUR,
-            materials: asMaterials(half),
-          },
-          {
-            itemId: "fab",
-            startsAt: start + 2 * HOUR,
-            endsAt: start + 3 * HOUR,
-            materials: asMaterials(half),
-          },
-        ],
-      }),
+      createFab(ctx, shop, "Total overflow", [
+        {
+          itemId: "fab",
+          startsAt: start,
+          endsAt: start + HOUR_MS,
+          materials: asMats(half),
+        },
+        {
+          itemId: "fab",
+          startsAt: start + 2 * HOUR_MS,
+          endsAt: start + 3 * HOUR_MS,
+          materials: asMats(half),
+        },
+      ]),
     ).rejects.toThrow(/Booking material rows exceeds the maximum of 1000/);
-    await expect(
-      countOrgBookingsAndLines(ctx, shop.organizationId),
-    ).resolves.toEqual({ bookings: 0, lines: 0, materials: 0 });
+    await expectEmpty(ctx, shop.organizationId);
   }, 60_000);
 
   test("createBookingFromService rejects >1000 distinct materialIds/fileIds and persists nothing", async () => {
     const ctx = await setupUsers();
     const shop = await setupFabShop(ctx, "Cardinality Service Lab");
     const start = nextMonday9am();
-    const seededMaterials = await seedMaterialIds(
+    const seededMaterials = await seedMaterials(
       ctx,
       shop.organizationId,
       MAX_BOOKING_CHILD_ROWS + 1,
     );
-    const seededFiles = await seedFileIds(
-      ctx,
-      shop,
-      MAX_BOOKING_CHILD_ROWS + 1,
-    );
+    const seededFiles = await seedFiles(ctx, shop, MAX_BOOKING_CHILD_ROWS + 1);
     const baseArgs = {
       organizationId: shop.organizationId,
       eventTypeId: shop.fabEventTypeId,
@@ -331,7 +291,7 @@ describe("booking creation cardinality, line timestamps, participant list scan",
       fulfillmentMode: "self-service" as const,
       material: "buy-from-lab" as const,
       pricing: "",
-      booking: { startTime: start, endTime: start + HOUR },
+      booking: { startTime: start, endTime: start + HOUR_MS },
     };
 
     await expect(
@@ -346,276 +306,194 @@ describe("booking creation cardinality, line timestamps, participant list scan",
         fileIds: seededFiles,
       }),
     ).rejects.toThrow(/Booking files exceeds the maximum of 1000/);
-    await expect(
-      countOrgBookingsAndLines(ctx, shop.organizationId),
-    ).resolves.toEqual({ bookings: 0, lines: 0, materials: 0 });
+    await expectEmpty(ctx, shop.organizationId);
   }, 60_000);
 
   test("addBookingLine accepts MAX_EPOCH_MS boundary and rejects MAX+1 / MAX_SAFE_INTEGER; updateBookingLine rejects >MAX", async () => {
     const ctx = await setupUsers();
     const shop = await setupFabShop(ctx, "Line Timestamp Lab");
     const start = nextMonday9am();
-    const created = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId: shop.organizationId,
-        kind: "service_job",
-        eventTypeId: shop.fabEventTypeId,
-        title: "Timestamp job",
-        description: "x",
-        lines: [{ itemId: "fab", startsAt: start, endsAt: start + HOUR }],
-      },
-    );
+    const created = await createFab(ctx, shop, "Timestamp job", [
+      { itemId: "fab", startsAt: start, endsAt: start + HOUR_MS },
+    ]);
 
-    // Boundary: endsAt exactly at MAX_EPOCH_MS is within Date range.
-    const atMax = await ctx.tMaker.mutation(api.bookings.lines.addBookingLine, {
-      organizationId: shop.organizationId,
-      bookingId: created.bookingId,
-      startsAt: MAX_EPOCH_MS - HOUR,
+    const atMax = await addLine(
+      ctx,
+      shop,
+      created.bookingId,
+      MAX_EPOCH_MS - HOUR_MS,
+      MAX_EPOCH_MS,
+    );
+    expect(atMax).toMatchObject({
+      startsAt: MAX_EPOCH_MS - HOUR_MS,
       endsAt: MAX_EPOCH_MS,
     });
-    expect(atMax.startsAt).toBe(MAX_EPOCH_MS - HOUR);
-    expect(atMax.endsAt).toBe(MAX_EPOCH_MS);
 
-    await expect(
-      ctx.tMaker.mutation(api.bookings.lines.addBookingLine, {
-        organizationId: shop.organizationId,
-        bookingId: created.bookingId,
-        startsAt: MAX_EPOCH_MS + 1 - HOUR,
-        endsAt: MAX_EPOCH_MS + 1,
-      }),
-    ).rejects.toThrow(/within Date range/);
-    await expect(
-      ctx.tMaker.mutation(api.bookings.lines.addBookingLine, {
-        organizationId: shop.organizationId,
-        bookingId: created.bookingId,
-        startsAt: Number.MAX_SAFE_INTEGER - HOUR,
-        endsAt: Number.MAX_SAFE_INTEGER,
-      }),
-    ).rejects.toThrow(/within Date range/);
-    // Negative overflow is rejected by absolute value as well.
-    await expect(
-      ctx.tMaker.mutation(api.bookings.lines.addBookingLine, {
-        organizationId: shop.organizationId,
-        bookingId: created.bookingId,
-        startsAt: -MAX_EPOCH_MS - 1 - HOUR,
-        endsAt: -MAX_EPOCH_MS - 1,
-        allowPastBooking: true,
-      }),
-    ).rejects.toThrow(/within Date range/);
+    for (const [endsAt, allowPast] of [
+      [MAX_EPOCH_MS + 1, undefined],
+      [Number.MAX_SAFE_INTEGER, undefined],
+      [-MAX_EPOCH_MS - 1, true],
+    ] as const) {
+      await expect(
+        addLine(
+          ctx,
+          shop,
+          created.bookingId,
+          endsAt - HOUR_MS,
+          endsAt,
+          allowPast,
+        ),
+      ).rejects.toThrow(/within Date range/);
+    }
 
-    // Window updates go through the same guard.
     await expect(
       ctx.tMaker.mutation(api.bookings.lines.updateBookingLine, {
         organizationId: shop.organizationId,
         bookingId: created.bookingId,
         lineId: atMax.lineId,
-        startsAt: Number.MAX_SAFE_INTEGER - HOUR,
+        startsAt: Number.MAX_SAFE_INTEGER - HOUR_MS,
         endsAt: Number.MAX_SAFE_INTEGER,
       }),
     ).rejects.toThrow(/within Date range/);
-
-    await expect(
-      countOrgBookingsAndLines(ctx, shop.organizationId),
-    ).resolves.toEqual({ bookings: 1, lines: 2, materials: 0 });
+    await expect(counts(ctx, shop.organizationId)).resolves.toEqual({
+      bookings: 1,
+      lines: 2,
+      materials: 0,
+    });
   });
 
   test("updateBookingLinePricing rejects per-line and whole-booking material caps before writes", async () => {
     const ctx = await setupUsers();
     const shop = await setupFabShop(ctx, "Pricing Cardinality Lab");
     const start = nextMonday9am();
-    const created = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
+    const created = await createFab(ctx, shop, "Pricing job", [
       {
-        organizationId: shop.organizationId,
-        kind: "service_job",
-        eventTypeId: shop.fabEventTypeId,
-        title: "Pricing job",
-        description: "x",
-        lines: [
-          {
-            itemId: "fab",
-            startsAt: start,
-            endsAt: start + HOUR,
-            materials: [{ materialId: shop.materialId, quantityMilli: 2000 }],
-          },
-        ],
+        itemId: "fab",
+        startsAt: start,
+        endsAt: start + HOUR_MS,
+        materials: [{ materialId: shop.materialId, quantityMilli: 2000 }],
       },
-    );
-    const [firstLine] = await ctx.t.run(async (c) =>
+    ]);
+    const [firstLine] = await ctx.t.run((c) =>
       c.db
         .query("bookingLines")
         .withIndex("by_booking", (q) => q.eq("bookingId", created.bookingId))
         .collect(),
     );
     if (!firstLine) throw new Error("first line missing");
-    const secondLine = await ctx.tMaker.mutation(
-      api.bookings.lines.addBookingLine,
-      {
-        organizationId: shop.organizationId,
-        bookingId: created.bookingId,
-        startsAt: start + 2 * HOUR,
-        endsAt: start + 3 * HOUR,
-      },
+    const secondLine = await addLine(
+      ctx,
+      shop,
+      created.bookingId,
+      start + 2 * HOUR_MS,
+      start + 3 * HOUR_MS,
     );
-    const seeded = await seedMaterialIds(
+    const seeded = await seedMaterials(
       ctx,
       shop.organizationId,
       MAX_BOOKING_CHILD_ROWS + 1,
     );
-    const asMaterialsUsed = (ids: Array<Id<"catalogMaterials">>) =>
-      ids.map((materialId) => ({ materialId, quantityMilli: 1000 }));
-
-    // Per-line: 1001 distinct materials on line 1.
-    await expect(
+    const updPricing = (lineId: LId, ids: MId[]) =>
       ctx.tMaker.mutation(api.bookings.lines.updateBookingLinePricing, {
         organizationId: shop.organizationId,
         bookingId: created.bookingId,
-        lineId: firstLine._id,
+        lineId,
         setupFeeCents: 0,
         rateCents: 30_000,
         unitName: "hour",
-        materialsUsed: asMaterialsUsed(seeded),
-      }),
-    ).rejects.toThrow(/Booking line materials exceeds the maximum of 1000/);
-    // Original material row on line 1 is untouched (no delete happened).
-    const line1MaterialsAfterPerLineReject = await ctx.t.run(async (c) =>
-      c.db
-        .query("bookingMaterials")
-        .withIndex("by_line", (q) => q.eq("bookingLineId", firstLine._id))
-        .collect(),
-    );
-    expect(line1MaterialsAfterPerLineReject).toHaveLength(1);
-    expect(line1MaterialsAfterPerLineReject[0]?.materialId).toBe(
-      shop.materialId,
-    );
+        materialsUsed: ids.map((materialId) => ({
+          materialId,
+          quantityMilli: 1000,
+        })),
+      });
 
-    // Whole-booking: exactly 1000 distinct on line 2 (per-line at cap) plus
-    // line 1's existing row pushes the booking total to 1001.
+    await expect(updPricing(firstLine._id, seeded)).rejects.toThrow(
+      /Booking line materials exceeds the maximum of 1000/,
+    );
+    const line1After = await lineMats(ctx, firstLine._id);
+    expect(line1After).toHaveLength(1);
+    expect(line1After[0]?.materialId).toBe(shop.materialId);
+
     await expect(
-      ctx.tMaker.mutation(api.bookings.lines.updateBookingLinePricing, {
-        organizationId: shop.organizationId,
-        bookingId: created.bookingId,
-        lineId: secondLine.lineId,
-        setupFeeCents: 0,
-        rateCents: 30_000,
-        unitName: "hour",
-        materialsUsed: asMaterialsUsed(seeded.slice(0, MAX_BOOKING_CHILD_ROWS)),
-      }),
+      updPricing(secondLine.lineId, seeded.slice(0, MAX_BOOKING_CHILD_ROWS)),
     ).rejects.toThrow(/Booking material rows exceeds the maximum of 1000/);
-    const line2MaterialsAfterTotalReject = await ctx.t.run(async (c) =>
-      c.db
-        .query("bookingMaterials")
-        .withIndex("by_line", (q) => q.eq("bookingLineId", secondLine.lineId))
-        .collect(),
-    );
-    expect(line2MaterialsAfterTotalReject).toEqual([]);
+    expect(await lineMats(ctx, secondLine.lineId)).toEqual([]);
   }, 60_000);
 
   test("bookings at and above the child-row cap remain readable with honest truncation", async () => {
     const ctx = await setupUsers();
     const shop = await setupFabShop(ctx, "At Cap Read Lab");
     const start = nextMonday9am();
-    const fixture = await ctx.t.run(async (c) => {
-      const bookingId = await c.db.insert("bookings", {
-        organizationId: shop.organizationId,
-        kind: "service_job",
-        participantProfileId: shop.harleyId,
-        title: "At cap",
-        description: "x",
-        notes: "",
-        status: "pending",
-        totalCents: 0,
-        totalPaidCents: 0,
-        stockAllocated: false,
-      });
-      const lineBase = {
-        organizationId: shop.organizationId,
-        bookingId,
-        itemId: "fab",
-        description: "line",
-        startsAt: start,
-        endsAt: start + HOUR,
-        quantity: 1,
-        setupFeeCents: 0,
-        timeCostCents: 0,
-        materialCostCents: 0,
-        lineTotalCents: 0,
-        rateCents: 0,
-        unitName: "hour",
-        durationMinutes: 60,
-      };
-      let firstLineId: Id<"bookingLines"> | undefined;
+    const bookingId = await insertBooking(ctx.t, {
+      organizationId: shop.organizationId,
+      participantProfileId: shop.harleyId,
+      title: "At cap",
+      description: "x",
+      totalCents: 0,
+    });
+    const lineBase = {
+      organizationId: shop.organizationId,
+      bookingId,
+      itemId: "fab",
+      description: "line",
+      startsAt: start,
+      endsAt: start + HOUR_MS,
+      quantity: 1,
+      setupFeeCents: 0,
+      timeCostCents: 0,
+      materialCostCents: 0,
+      lineTotalCents: 0,
+      rateCents: 0,
+      unitName: "hour",
+      durationMinutes: 60,
+    };
+    const firstLineId = await ctx.t.run(async (c) => {
+      let firstId: Id<"bookingLines"> | undefined;
       for (let i = 0; i < MAX_BOOKING_CHILD_ROWS; i += 1) {
-        const lineId = await c.db.insert("bookingLines", lineBase);
-        firstLineId ??= lineId;
+        const id = await c.db.insert("bookingLines", lineBase);
+        firstId ??= id;
       }
-      if (!firstLineId) throw new Error("no line inserted");
+      if (!firstId) throw new Error("no line inserted");
       for (let i = 0; i < MAX_BOOKING_CHILD_ROWS; i += 1) {
         await c.db.insert("bookingMaterials", {
           organizationId: shop.organizationId,
-          bookingLineId: firstLineId,
+          bookingLineId: firstId,
           materialId: shop.materialId,
           quantityMilli: 1000,
           unitPriceCents: 100,
           lineCostCents: 100,
         });
       }
-      return { bookingId, firstLineId };
+      return firstId;
     });
 
-    const detail = await ctx.tHarley.query(api.bookings.bookings.getBooking, {
-      organizationId: shop.organizationId,
-      bookingId: fixture.bookingId,
-    });
+    const detail = await getBook(ctx, shop, bookingId);
     expect(detail.lines).toHaveLength(MAX_BOOKING_CHILD_ROWS);
     expect(detail.truncated).toBe(false);
-    const firstLine = detail.lines.find(
-      (line) => line._id === fixture.firstLineId,
-    );
-    expect(firstLine?.materials).toHaveLength(MAX_BOOKING_CHILD_ROWS);
+    expect(
+      detail.lines.find((l) => l._id === firstLineId)?.materials,
+    ).toHaveLength(MAX_BOOKING_CHILD_ROWS);
 
-    // A legacy 1001st line never crashes getBooking or getBookingDetails;
-    // both return bounded 1000 rows with honest truncated=true.
     await ctx.t.run((c) =>
       c.db.insert("bookingLines", {
-        organizationId: shop.organizationId,
-        bookingId: fixture.bookingId,
-        itemId: "fab",
+        ...lineBase,
         description: "legacy overflow",
-        startsAt: start,
-        endsAt: start + HOUR,
-        quantity: 1,
-        setupFeeCents: 0,
-        timeCostCents: 0,
-        materialCostCents: 0,
-        lineTotalCents: 0,
-        rateCents: 0,
-        unitName: "hour",
-        durationMinutes: 60,
       }),
     );
-    const overCapBooking = await ctx.tHarley.query(
-      api.bookings.bookings.getBooking,
-      {
-        organizationId: shop.organizationId,
-        bookingId: fixture.bookingId,
-      },
-    );
-    expect(overCapBooking.lines).toHaveLength(MAX_BOOKING_CHILD_ROWS);
-    expect(overCapBooking.truncated).toBe(true);
+    const overCap = await getBook(ctx, shop, bookingId);
+    expect(overCap.lines).toHaveLength(MAX_BOOKING_CHILD_ROWS);
+    expect(overCap.truncated).toBe(true);
 
-    const overCapDetails = await ctx.tHarley.query(
+    const overDetails = await ctx.tHarley.query(
       api.bookings.queries.getBookingDetails,
-      {
-        organizationId: shop.organizationId,
-        bookingId: fixture.bookingId,
-      },
+      { organizationId: shop.organizationId, bookingId },
     );
-    expect(overCapDetails.lines).toHaveLength(MAX_BOOKING_CHILD_ROWS);
-    expect(overCapDetails.truncated).toBe(true);
-    expect(overCapDetails.truncation.lines).toBe(true);
-    expect(overCapDetails.truncation.materials).toBe(false);
+    expect(overDetails.lines).toHaveLength(MAX_BOOKING_CHILD_ROWS);
+    expect(overDetails.truncated).toBe(true);
+    expect(overDetails.truncation).toMatchObject({
+      lines: true,
+      materials: false,
+    });
   }, 60_000);
 
   test("non-staff listBookings status filter finds older paid booking behind 201 newer pending rows", async () => {
@@ -626,61 +504,53 @@ describe("booking creation cardinality, line timestamps, participant list scan",
       kind: "event" as const,
       participantProfileId: shop.harleyId,
       description: "x",
-      notes: "",
       totalCents: 0,
-      totalPaidCents: 0,
-      stockAllocated: false,
     };
-    const paidId = await ctx.t.run((c) =>
-      c.db.insert("bookings", {
-        ...base,
-        title: "Older paid",
-        status: "paid",
-      }),
-    );
+    const paidId = await insertBooking(ctx.t, {
+      ...base,
+      title: "Older paid",
+      status: "paid",
+    });
     await ctx.t.run(async (c) => {
       for (let i = 0; i < 201; i += 1) {
         await c.db.insert("bookings", {
           ...base,
+          notes: "",
+          totalPaidCents: 0,
+          stockAllocated: false,
+          moderationStatus: "clean",
+          createdAt: Date.now(),
           title: `Newer pending ${i}`,
           status: "pending",
         });
       }
     });
 
-    const paidOnly = await ctx.tHarley.query(
-      api.bookings.bookings.listBookings,
-      { organizationId: shop.organizationId, status: "paid" },
-    );
+    const listAs = (
+      actor: TestActor,
+      status?: "paid" | "pending" | "claimed",
+    ) =>
+      actor.query(api.bookings.bookings.listBookings, {
+        organizationId: shop.organizationId,
+        ...(status ? { status } : {}),
+      });
+
+    const paidOnly = await listAs(ctx.tHarley, "paid");
     expect(paidOnly.map((b) => b._id)).toEqual([paidId]);
     expect(paidOnly.every((b) => b.status === "paid")).toBe(true);
 
-    const pendingOnly = await ctx.tHarley.query(
-      api.bookings.bookings.listBookings,
-      { organizationId: shop.organizationId, status: "pending" },
-    );
+    const pendingOnly = await listAs(ctx.tHarley, "pending");
     expect(pendingOnly).toHaveLength(MAX_BOOKING_LIST_PAGE_SIZE);
     expect(pendingOnly.every((b) => b.status === "pending")).toBe(true);
     expect(pendingOnly.some((b) => b._id === paidId)).toBe(false);
 
-    const unfiltered = await ctx.tHarley.query(
-      api.bookings.bookings.listBookings,
-      { organizationId: shop.organizationId },
-    );
+    const unfiltered = await listAs(ctx.tHarley);
     expect(unfiltered).toHaveLength(MAX_BOOKING_LIST_PAGE_SIZE);
     expect(unfiltered.some((b) => b._id === paidId)).toBe(false);
 
-    const noMatches = await ctx.tHarley.query(
-      api.bookings.bookings.listBookings,
-      { organizationId: shop.organizationId, status: "claimed" },
-    );
-    expect(noMatches).toEqual([]);
-
-    // Staff path is unchanged and still resolves the paid bucket directly.
-    const staffPaid = await ctx.tMaker.query(
-      api.bookings.bookings.listBookings,
-      { organizationId: shop.organizationId, status: "paid" },
-    );
-    expect(staffPaid.map((b) => b._id)).toEqual([paidId]);
+    expect(await listAs(ctx.tHarley, "claimed")).toEqual([]);
+    expect((await listAs(ctx.tMaker, "paid")).map((b) => b._id)).toEqual([
+      paidId,
+    ]);
   });
 });

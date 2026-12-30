@@ -1,29 +1,21 @@
 // Pure RFC 5545 iCalendar feed builder: UTC timestamp formatting, TEXT
-// escaping, CRLF line endings, 75-octet line folding (UTF-8 boundary safe),
-// and deterministic event ordering. No clocks: the caller passes dtstamp.
-
+// escaping, CRLF endings, 75-octet folding, deterministic ordering.
 import { compareStrings } from "./primitives";
-
-export interface IcalEvent {
+export type IcalEvent = {
   uid: string;
   startTime: number;
   endTime: number;
   summary: string;
   description?: string;
   location?: string;
-}
-
-export interface IcalFeedInput {
+};
+export type IcalFeedInput = {
   calendarName: string;
   dtstamp: number;
   events: IcalEvent[];
-}
-
-function pad(value: number, width: number): string {
-  return String(value).padStart(width, "0");
-}
-
-/** Formats an epoch-ms timestamp as RFC 5545 UTC DATE-TIME (YYYYMMDDTHHMMSSZ). */
+};
+const pad = (value: number, width = 2) => String(value).padStart(width, "0");
+/** RFC 5545 UTC DATE-TIME (YYYYMMDDTHHMMSSZ). */
 export function formatIcalUtc(epochMs: number, field = "timestamp"): string {
   if (!Number.isSafeInteger(epochMs)) {
     throw new Error(`${field} must be a safe integer epoch-ms timestamp`);
@@ -36,22 +28,12 @@ export function formatIcalUtc(epochMs: number, field = "timestamp"): string {
   if (year < 0 || year > 9999) {
     throw new Error(`${field} year must be in [0, 9999]`);
   }
-  return `${pad(year, 4)}${pad(date.getUTCMonth() + 1, 2)}${pad(
-    date.getUTCDate(),
-    2,
-  )}T${pad(date.getUTCHours(), 2)}${pad(date.getUTCMinutes(), 2)}${pad(
-    date.getUTCSeconds(),
-    2,
-  )}Z`;
+  return (
+    `${pad(year, 4)}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}` +
+    `T${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`
+  );
 }
-
-/**
- * Strip forbidden raw controls from iCalendar TEXT: C0 controls other than
- * tab/LF/CR, plus DEL. These are removed (never emitted raw) so VT/FF/NUL
- * and friends in user-supplied names/descriptions cannot corrupt the feed.
- * Tab is preserved; LF/CR are escaped to the `\\n` literal by the caller.
- */
-function stripForbiddenIcalControls(value: string): string {
+function stripControls(value: string): string {
   let stripped = "";
   for (const char of value) {
     const code = char.codePointAt(0) ?? 0;
@@ -62,30 +44,18 @@ function stripForbiddenIcalControls(value: string): string {
   }
   return stripped;
 }
-
 /** Escapes RFC 5545 TEXT: backslash, semicolon, comma, and newlines. */
 export function escapeIcalText(value: string, field = "text"): string {
-  if (typeof value !== "string") {
-    throw new Error(`${field} must be a string`);
-  }
-  return stripForbiddenIcalControls(value)
+  if (typeof value !== "string") throw new Error(`${field} must be a string`);
+  return stripControls(value)
     .replace(/\\/g, "\\\\")
     .replace(/;/g, "\\;")
     .replace(/,/g, "\\,")
     .replace(/\r\n|\r|\n/g, "\\n");
 }
-
 const encoder = new TextEncoder();
-
-function utf8Length(text: string): number {
-  return encoder.encode(text).length;
-}
-
-/**
- * Folds a logical content line so no physical line exceeds 75 UTF-8 octets
- * (excluding CRLF). Continuation lines begin with a single space, which counts
- * toward the 75-octet limit. Never splits a Unicode code point.
- */
+const utf8Length = (text: string) => encoder.encode(text).length;
+/** Fold a content line so no physical line exceeds 75 UTF-8 octets. */
 export function foldIcalLine(line: string, maxOctets = 75): string {
   if (!Number.isSafeInteger(maxOctets) || maxOctets < 5) {
     throw new Error("maxOctets must be an integer >= 5");
@@ -107,21 +77,17 @@ export function foldIcalLine(line: string, maxOctets = 75): string {
   parts.push(current);
   return parts.join("\r\n");
 }
-
-function validateEvent(event: IcalEvent, index: number): IcalEvent {
+function validateEvent(event: IcalEvent, index: number): void {
   const rawEvent: unknown = event;
   if (typeof rawEvent !== "object" || rawEvent === null) {
     throw new Error(`events[${index}] must be an object`);
   }
-  if (
-    typeof event.uid !== "string" ||
-    stripForbiddenIcalControls(event.uid).trim() === ""
-  ) {
+  if (typeof event.uid !== "string" || stripControls(event.uid).trim() === "") {
     throw new Error(`events[${index}].uid must be a non-empty string`);
   }
   if (
     typeof event.summary !== "string" ||
-    stripForbiddenIcalControls(event.summary).trim() === ""
+    stripControls(event.summary).trim() === ""
   ) {
     throw new Error(`events[${index}].summary must be a non-empty string`);
   }
@@ -134,24 +100,19 @@ function validateEvent(event: IcalEvent, index: number): IcalEvent {
   if (event.location !== undefined && typeof event.location !== "string") {
     throw new Error(`events[${index}].location must be a string`);
   }
-  if (!Number.isSafeInteger(event.startTime)) {
-    throw new Error(
-      `events[${index}].startTime must be a safe integer epoch-ms timestamp`,
-    );
-  }
-  if (!Number.isSafeInteger(event.endTime)) {
-    throw new Error(
-      `events[${index}].endTime must be a safe integer epoch-ms timestamp`,
-    );
+  for (const field of ["startTime", "endTime"] as const) {
+    if (!Number.isSafeInteger(event[field])) {
+      throw new Error(
+        `events[${index}].${field} must be a safe integer epoch-ms timestamp`,
+      );
+    }
   }
   if (event.endTime <= event.startTime) {
     throw new Error(`events[${index}].endTime must be after startTime`);
   }
   formatIcalUtc(event.startTime, `events[${index}].startTime`);
   formatIcalUtc(event.endTime, `events[${index}].endTime`);
-  return event;
 }
-
 function renderVEvent(event: IcalEvent, dtstampText: string): string[] {
   const lines = [
     "BEGIN:VEVENT",
@@ -172,7 +133,6 @@ function renderVEvent(event: IcalEvent, dtstampText: string): string[] {
   lines.push("END:VEVENT");
   return lines;
 }
-
 export function buildIcalFeed(input: IcalFeedInput): string {
   const rawInput: unknown = input;
   if (typeof rawInput !== "object" || rawInput === null) {
@@ -180,7 +140,7 @@ export function buildIcalFeed(input: IcalFeedInput): string {
   }
   if (
     typeof input.calendarName !== "string" ||
-    stripForbiddenIcalControls(input.calendarName).trim() === ""
+    stripControls(input.calendarName).trim() === ""
   ) {
     throw new Error("calendarName must be a non-empty string");
   }
@@ -191,22 +151,17 @@ export function buildIcalFeed(input: IcalFeedInput): string {
     throw new Error("dtstamp must be a safe integer epoch-ms timestamp");
   }
   const dtstampText = formatIcalUtc(input.dtstamp, "dtstamp");
-
   const seenUids = new Set<string>();
-  const events: IcalEvent[] = [];
   for (const [index, event] of input.events.entries()) {
-    const validated = validateEvent(event, index);
-    // Compare the canonical emitted UID (after control stripping and TEXT
-    // escaping), so variants differing only by forbidden controls or CR/LF/CRLF
-    // cannot produce duplicate UID lines.
-    const uidKey = escapeIcalText(validated.uid, "uid");
+    validateEvent(event, index);
+    // Dedupe on the canonical emitted UID so control/newline variants collide.
+    const uidKey = escapeIcalText(event.uid, "uid");
     if (seenUids.has(uidKey)) {
       throw new Error(`Duplicate event uid: ${uidKey}`);
     }
     seenUids.add(uidKey);
-    events.push(validated);
   }
-  events.sort(
+  const events = [...input.events].sort(
     (a, b) =>
       a.startTime - b.startTime ||
       compareStrings(a.uid, b.uid) ||
@@ -215,17 +170,14 @@ export function buildIcalFeed(input: IcalFeedInput): string {
       compareStrings(a.description ?? "", b.description ?? "") ||
       compareStrings(a.location ?? "", b.location ?? ""),
   );
-
-  const lines: string[] = [
+  const lines = [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
     "PRODID:-//Generic Events//EN",
     "CALSCALE:GREGORIAN",
     `X-WR-CALNAME:${escapeIcalText(input.calendarName, "calendarName")}`,
   ];
-  for (const event of events) {
-    lines.push(...renderVEvent(event, dtstampText));
-  }
+  for (const event of events) lines.push(...renderVEvent(event, dtstampText));
   lines.push("END:VCALENDAR");
   return `${lines.map((line) => foldIcalLine(line)).join("\r\n")}\r\n`;
 }

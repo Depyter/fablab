@@ -20,7 +20,6 @@ describe("feedback kernel", () => {
       comment: maxComment,
     });
   });
-
   it("rejects non-integer and out-of-range ratings", () => {
     for (const rating of [0, 6, -1, 3.5, Number.NaN, Infinity, "5", null]) {
       expect(() => validateFeedback({ rating, comment: "x" })).toThrow(
@@ -28,22 +27,15 @@ describe("feedback kernel", () => {
       );
     }
   });
-
   it("rejects non-string or over-long comments", () => {
-    expect(() =>
-      validateFeedback({ rating: 3, comment: 123 as unknown as string }),
-    ).toThrow(/comment/);
-    expect(() => validateFeedback({ rating: 3, comment: null })).toThrow(
-      /comment/,
-    );
-    expect(() =>
-      validateFeedback({
-        rating: 3,
-        comment: "x".repeat(MAX_FEEDBACK_COMMENT_LENGTH + 1),
-      }),
-    ).toThrow(/comment/);
+    for (const comment of [
+      123 as never,
+      null,
+      "x".repeat(MAX_FEEDBACK_COMMENT_LENGTH + 1),
+    ]) {
+      expect(() => validateFeedback({ rating: 3, comment })).toThrow(/comment/);
+    }
   });
-
   it("property: accepted payloads round-trip unchanged; invalid ratings throw", async () => {
     await fc.assert(
       fc.property(

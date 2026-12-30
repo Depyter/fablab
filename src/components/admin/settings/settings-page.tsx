@@ -8,7 +8,6 @@ import {
 import { OrganizationSettings } from "./organization-settings";
 import { TemplatesSection } from "./templates-section";
 import { WebhooksSection } from "./webhooks-section";
-
 export function SettingsPage() {
   return (
     <div className="mx-auto grid w-full min-w-0 max-w-6xl grid-cols-1 gap-4 py-2 sm:py-4">
@@ -16,7 +15,6 @@ export function SettingsPage() {
         title="Settings"
         description="Organization profile, notifications, announcements, and webhooks."
       />
-
       <Tabs defaultValue="organization">
         <div className="max-w-full overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           <TabsList>

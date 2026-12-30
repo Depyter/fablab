@@ -1,8 +1,6 @@
-// Catalog generic org-scoped resources (quantity pools).
-// Thin endpoints: authz + args validators; domain logic lives in
-// catalog/service/resources.ts.
 import { v } from "convex/values";
 import {
+  type Actor,
   actorIsPlatformAdmin,
   actorIsStaffTier,
   authzMutation,
@@ -19,6 +17,28 @@ import {
   updateResource as updateResourceService,
 } from "./service/resources";
 
+const resourceStatusArg = v.union(
+  v.literal("available"),
+  v.literal("unavailable"),
+  v.literal("maintenance"),
+);
+function manageScope(actor: Actor) {
+  const org = requireOrganization(actor);
+  requirePolicy(actor, "catalog.manage");
+  return {
+    organizationId: org._id,
+    actorProfileId: actor.profile._id,
+    actorIsPlatformAdmin: actorIsPlatformAdmin(actor),
+  };
+}
+function readScope(actor: Actor) {
+  const org = requireOrganization(actor);
+  requirePolicy(actor, "org.read");
+  return {
+    organizationId: org._id,
+    viewerIsStaff: actorIsStaffTier(actor),
+  };
+}
 export const createResource = authzMutation({
   rateLimit: "catalogTextWrite",
   args: {
@@ -27,27 +47,12 @@ export const createResource = authzMutation({
     type: v.string(),
     description: v.string(),
     quantityTotal: v.number(),
-    status: v.optional(
-      v.union(
-        v.literal("available"),
-        v.literal("unavailable"),
-        v.literal("maintenance"),
-      ),
-    ),
+    status: v.optional(resourceStatusArg),
     imageFileIds: v.optional(v.array(v.id("fileRecords"))),
   },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "catalog.manage");
-    return createResourceService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
-      actorIsPlatformAdmin: actorIsPlatformAdmin(ctx.actor),
-      ...args,
-    });
-  },
+  handler: async (ctx, args) =>
+    createResourceService(ctx, { ...manageScope(ctx.actor), ...args }),
 });
-
 export const updateResource = authzMutation({
   rateLimit: "catalogTextWrite",
   args: {
@@ -56,78 +61,32 @@ export const updateResource = authzMutation({
     category: v.optional(v.string()),
     type: v.optional(v.string()),
     description: v.optional(v.string()),
-    status: v.optional(
-      v.union(
-        v.literal("available"),
-        v.literal("unavailable"),
-        v.literal("maintenance"),
-      ),
-    ),
+    status: v.optional(resourceStatusArg),
     quantityTotal: v.optional(v.number()),
   },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "catalog.manage");
-    return updateResourceService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
-      ...args,
-    });
-  },
+  handler: async (ctx, args) =>
+    updateResourceService(ctx, { ...manageScope(ctx.actor), ...args }),
 });
-
 export const setResourceImages = authzMutation({
   args: {
     resourceId: v.id("catalogResources"),
     imageFileIds: v.array(v.id("fileRecords")),
   },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "catalog.manage");
-    return setResourceImagesService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
-      actorIsPlatformAdmin: actorIsPlatformAdmin(ctx.actor),
-      ...args,
-    });
-  },
+  handler: async (ctx, args) =>
+    setResourceImagesService(ctx, { ...manageScope(ctx.actor), ...args }),
 });
-
 export const deleteResource = authzMutation({
   args: { resourceId: v.id("catalogResources") },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "catalog.manage");
-    return deleteResourceService(ctx, {
-      organizationId: org._id,
-      actorProfileId: ctx.actor.profile._id,
-      ...args,
-    });
-  },
+  handler: async (ctx, args) =>
+    deleteResourceService(ctx, { ...manageScope(ctx.actor), ...args }),
 });
-
 export const listResources = authzQuery({
   args: { limit: v.optional(v.number()) },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "org.read");
-    return listResourcesService(ctx, {
-      organizationId: org._id,
-      viewerIsStaff: actorIsStaffTier(ctx.actor),
-      limit: args.limit,
-    });
-  },
+  handler: async (ctx, args) =>
+    listResourcesService(ctx, { ...readScope(ctx.actor), ...args }),
 });
-
 export const getResource = authzQuery({
   args: { resourceId: v.id("catalogResources") },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "org.read");
-    return getResourceService(ctx, {
-      organizationId: org._id,
-      viewerIsStaff: actorIsStaffTier(ctx.actor),
-      ...args,
-    });
-  },
+  handler: async (ctx, args) =>
+    getResourceService(ctx, { ...readScope(ctx.actor), ...args }),
 });

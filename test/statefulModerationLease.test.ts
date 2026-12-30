@@ -1,11 +1,6 @@
 // Stateful model test for moderation task leases, retries, supersession,
-// visibility gating, and retention purge. Generated action sequences drive
-// the real moderationQueue internal mutations / retry endpoint and compare
-// every persisted field against a pure reference model.
-//
-// Time is controlled through Vitest fake timers (`vi.setSystemTime`) so the
-// service's internal Date.now() reads (failure backoff, retry, purge cutoff)
-// stay deterministic and no worker timers are ever advanced.
+// visibility gating, and retention purge. Time uses Vitest fake timers so
+// internal Date.now() reads stay deterministic without advancing worker timers.
 import * as fc from "fast-check";
 import { describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
@@ -38,6 +33,52 @@ type TargetModel = {
   description: string;
 };
 
+const mkTask = (
+  id: Id<"moderationTasks">,
+  creationTime: number,
+  nextAttemptAt: number,
+  texts: string[],
+): TaskModel => ({
+  id,
+  creationTime,
+  status: "pending",
+  attempts: 0,
+  nextAttemptAt,
+  leaseUntil: undefined,
+  previousLeaseUntil: undefined,
+  texts,
+  categories: undefined,
+  lastError: undefined,
+});
+
+type TaskState = Pick<
+  TaskModel,
+  | "status"
+  | "attempts"
+  | "nextAttemptAt"
+  | "leaseUntil"
+  | "texts"
+  | "categories"
+  | "lastError"
+>;
+const taskState = (x: {
+  status: TaskStatus;
+  attempts: number;
+  nextAttemptAt: number;
+  leaseUntil?: number;
+  texts: string[];
+  categories?: string;
+  lastError?: string;
+}): TaskState => ({
+  status: x.status,
+  attempts: x.attempts,
+  nextAttemptAt: x.nextAttemptAt,
+  leaseUntil: x.leaseUntil,
+  texts: x.texts,
+  categories: x.categories,
+  lastError: x.lastError,
+});
+
 type Op =
   | { kind: "enqueue"; nonce: number }
   | { kind: "claim"; taskRef: number; leaseMs: number }
@@ -61,6 +102,13 @@ const TERMINAL_TASK_STATUSES = new Set<TaskStatus>([
   "superseded",
 ]);
 
+const taskRefArb = fc.integer({ min: 0, max: 7 });
+const tokenArb = fc.constantFrom("valid" as const, "stale" as const);
+const errorArb = fc.constantFrom(
+  "provider-timeout",
+  "provider-500",
+  "bad-output",
+);
 const opArb: fc.Arbitrary<Op> = fc.oneof(
   {
     weight: 1,
@@ -73,7 +121,7 @@ const opArb: fc.Arbitrary<Op> = fc.oneof(
     weight: 4,
     arbitrary: fc.record({
       kind: fc.constant("claim" as const),
-      taskRef: fc.integer({ min: 0, max: 7 }),
+      taskRef: taskRefArb,
       leaseMs: fc.constantFrom(5_000, 30_000, 60_000),
     }),
   },
@@ -88,8 +136,8 @@ const opArb: fc.Arbitrary<Op> = fc.oneof(
     weight: 4,
     arbitrary: fc.record({
       kind: fc.constant("apply" as const),
-      taskRef: fc.integer({ min: 0, max: 7 }),
-      token: fc.constantFrom("valid" as const, "stale" as const),
+      taskRef: taskRefArb,
+      token: tokenArb,
       flagged: fc.boolean(),
       category: fc.constantFrom("", "violence", "harassment"),
     }),
@@ -98,17 +146,17 @@ const opArb: fc.Arbitrary<Op> = fc.oneof(
     weight: 3,
     arbitrary: fc.record({
       kind: fc.constant("fail" as const),
-      taskRef: fc.integer({ min: 0, max: 7 }),
-      token: fc.constantFrom("valid" as const, "stale" as const),
-      error: fc.constantFrom("provider-timeout", "provider-500", "bad-output"),
+      taskRef: taskRefArb,
+      token: tokenArb,
+      error: errorArb,
     }),
   },
   {
     weight: 1,
     arbitrary: fc.record({
       kind: fc.constant("attemptFailure" as const),
-      taskRef: fc.integer({ min: 0, max: 7 }),
-      error: fc.constantFrom("provider-timeout", "provider-500", "bad-output"),
+      taskRef: taskRefArb,
+      error: errorArb,
     }),
   },
   {
@@ -125,14 +173,11 @@ const opArb: fc.Arbitrary<Op> = fc.oneof(
 );
 
 const opsArb = fc.array(opArb, { minLength: 6, maxLength: 18 });
-
-// Every action advances the clock by at least 7s so the staff retry token
-// bucket (10/min, capacity 5) refills between retries; explicit `advance`
-// actions still exercise lease expiry and retry backoff boundaries.
+// Advance >=7s per action so the staff retry token bucket (10/min, cap 5) refills.
 const ACTION_TICK_MS = 7_000;
 const LEASE_RETRY_DELAYS = MODERATION_RETRY_DELAYS_MS;
 
-function expectRejects(
+function rej(
   promise: Promise<unknown>,
   pattern: RegExp,
   label: string,
@@ -152,19 +197,18 @@ function expectRejects(
   );
 }
 
-async function taskDocsForTarget(
+async function docsFor(
   ctx: Ctx,
   targetId: string,
 ): Promise<Array<Doc<"moderationTasks">>> {
-  const rows = await ctx.t.run(async (c) => {
-    const indexed = await c.db
+  const rows = await ctx.t.run((c) =>
+    c.db
       .query("moderationTasks")
       .withIndex("by_target_status", (q) =>
         q.eq("targetType", "eventType").eq("targetId", targetId),
       )
-      .collect();
-    return indexed;
-  });
+      .collect(),
+  );
   return rows.sort(
     (a, b) =>
       a._creationTime - b._creationTime ||
@@ -193,12 +237,9 @@ describe("stateful moderation lease model (fast-check)", () => {
             },
           );
 
-          // Monotonic per-run bases keep purge retention windows meaningful
-          // across fast-check runs (and shrinking replays) while the shared
-          // org accumulates independent targets.
-          let nextRunBase = 1_800_000_000_000;
-          let nextRunId = 0;
-          const coverage = {
+          let runBase = 1_800_000_000_000;
+          let runIdSeq = 0;
+          const cov = {
             duplicateClaimRejected: 0,
             expiredLeaseReclaimed: 0,
             staleLeaseRejected: 0,
@@ -213,69 +254,88 @@ describe("stateful moderation lease model (fast-check)", () => {
             purgedTasks: 0,
           };
 
+          const claim = (
+            taskId: Id<"moderationTasks">,
+            now: number,
+            leaseMs: number,
+          ) =>
+            ctx.t.mutation(
+              internal.content.moderationQueue.claimModerationTask,
+              { taskId, now, leaseMs },
+            );
+          const apply = (
+            taskId: Id<"moderationTasks">,
+            leaseUntil: number,
+            flagged: boolean,
+            categories: string,
+          ) =>
+            ctx.t.mutation(
+              internal.content.moderationQueue.applyModerationTaskResult,
+              { taskId, flagged, categories, leaseUntil },
+            );
+          const recFail = (
+            taskId: Id<"moderationTasks">,
+            leaseUntil: number,
+            error: string,
+          ) =>
+            ctx.t.mutation(
+              internal.content.moderationQueue.recordModerationFailure,
+              { taskId, error, leaseUntil },
+            );
+
           await fc.assert(
             fc.property(opsArb, async (ops) => {
-              const runId = nextRunId++;
-              let clock = nextRunBase;
-              nextRunBase += 10_000_000;
+              const runId = runIdSeq++;
+              let clock = runBase;
+              runBase += 10_000_000;
               vi.setSystemTime(clock);
 
               const name = `Stateful Moderation ${runId}`;
               const slug = `stateful-moderation-${runId}`;
-              const initialDescription = `desc-${runId}-v0`;
+              const desc0 = `desc-${runId}-v0`;
               const created = await ctx.tMaker.mutation(
                 api.events.eventTypes.createEventType,
                 {
                   organizationId,
                   name,
                   slug,
-                  description: initialDescription,
+                  description: desc0,
                   timeZone: "Asia/Manila",
                   durationMinutes: 60,
                   capacity: 5,
                 },
               );
               const targetId = created.eventTypeId as string;
-
-              const initialTasks = await taskDocsForTarget(ctx, targetId);
-              expect(initialTasks).toHaveLength(1);
-              const initialTask = initialTasks[0];
-              if (!initialTask)
-                throw new Error("initial moderation task missing");
-              expect(initialTask).toMatchObject({
+              const initTasks = await docsFor(ctx, targetId);
+              expect(initTasks).toHaveLength(1);
+              const task0 = initTasks[0];
+              if (!task0) throw new Error("initial moderation task missing");
+              expect(task0).toMatchObject({
                 status: "pending",
                 attempts: 0,
-                texts: [name, initialDescription],
+                texts: [name, desc0],
               });
 
-              let modelTasks: Array<TaskModel> = [
-                {
-                  id: initialTask._id,
-                  creationTime: initialTask._creationTime,
-                  status: "pending",
-                  attempts: 0,
-                  nextAttemptAt: initialTask.nextAttemptAt,
-                  leaseUntil: undefined,
-                  previousLeaseUntil: undefined,
-                  texts: [name, initialDescription],
-                  categories: undefined,
-                  lastError: undefined,
-                },
+              let tasks: Array<TaskModel> = [
+                mkTask(task0._id, task0._creationTime, task0.nextAttemptAt, [
+                  name,
+                  desc0,
+                ]),
               ];
-              const modelTarget: TargetModel = {
+              const targetModel: TargetModel = {
                 moderationStatus: "pending",
-                moderationTaskId: initialTask._id,
+                moderationTaskId: task0._id,
                 moderationCategory: undefined,
-                description: initialDescription,
+                description: desc0,
               };
 
-              const pickTask = (ref: number): TaskModel => {
-                const task = modelTasks[ref % modelTasks.length];
+              const pick = (ref: number): TaskModel => {
+                const task = tasks[ref % tasks.length];
                 if (!task) throw new Error("no moderation task to select");
                 return task;
               };
 
-              const tokenFor = (
+              const leaseToken = (
                 task: TaskModel,
                 kind: "valid" | "stale",
               ): number => {
@@ -291,121 +351,154 @@ describe("stateful moderation lease model (fast-check)", () => {
                 return task.leaseUntil !== undefined ? task.leaseUntil + 1 : 1;
               };
 
-              const assertConsistent = async (where: string) => {
+              const retry = () =>
+                ctx.tMaker.mutation(
+                  api.content.moderationQueue.retryTargetModeration,
+                  { organizationId, targetType: "eventType", targetId },
+                );
+
+              const failModel = async (
+                task: TaskModel,
+                leaseUntil: number,
+                error: string,
+                w: string,
+                verifyPersisted: boolean,
+              ) => {
+                const attempts = task.attempts + 1;
+                const nextAttemptAt =
+                  attempts >= 3
+                    ? task.nextAttemptAt
+                    : clock + LEASE_RETRY_DELAYS[attempts === 1 ? 0 : 1];
+                const result = await recFail(task.id, leaseUntil, error);
+                expect(result, w).toEqual({
+                  attempts,
+                  status: attempts >= 3 ? "failed" : "pending",
+                });
+                if (verifyPersisted) {
+                  const persisted = await ctx.t.run((c) =>
+                    c.db.get("moderationTasks", task.id),
+                  );
+                  expect(persisted?.nextAttemptAt, w).toBe(nextAttemptAt);
+                }
+                task.attempts = attempts;
+                task.lastError = error;
+                task.leaseUntil = undefined;
+                if (attempts >= 3) {
+                  cov.failureExhausted++;
+                  task.status = "failed";
+                  task.texts = [];
+                  if (targetModel.moderationTaskId === task.id) {
+                    targetModel.moderationStatus = "failed";
+                    targetModel.moderationCategory = undefined;
+                  }
+                } else {
+                  cov.failureRetry++;
+                  if (!verifyPersisted) {
+                    expect(nextAttemptAt, w).toBeGreaterThanOrEqual(
+                      task.nextAttemptAt,
+                    );
+                  }
+                  task.nextAttemptAt = nextAttemptAt;
+                }
+              };
+
+              const check = async (w: string) => {
                 const target = await ctx.t.run((c) =>
                   c.db.get("eventTypes", created.eventTypeId),
                 );
-                if (!target) {
-                  throw new Error(`${where}: target disappeared`);
-                }
+                if (!target) throw new Error(w);
+                const {
+                  moderationStatus,
+                  moderationTaskId,
+                  moderationCategory,
+                  description,
+                } = target;
                 expect(
                   {
-                    moderationStatus: target.moderationStatus,
-                    moderationTaskId: target.moderationTaskId,
-                    moderationCategory: target.moderationCategory,
-                    description: target.description,
+                    moderationStatus,
+                    moderationTaskId,
+                    moderationCategory,
+                    description,
                   },
-                  `${where}: target state`,
-                ).toEqual(modelTarget);
+                  w,
+                ).toEqual(targetModel);
 
-                const docs = await taskDocsForTarget(ctx, targetId);
+                const docs = await docsFor(ctx, targetId);
                 expect(
                   docs.map((d) => d._id),
-                  `${where}: task set/order`,
-                ).toEqual(modelTasks.map((m) => m.id));
-                const modelById = new Map(modelTasks.map((m) => [m.id, m]));
+                  w,
+                ).toEqual(tasks.map((m) => m.id));
+                const byId = new Map(tasks.map((m) => [m.id, m]));
                 for (const doc of docs) {
-                  const m = modelById.get(doc._id);
-                  if (!m) throw new Error(`${where}: unexpected task`);
-                  expect(
-                    {
-                      status: doc.status,
-                      attempts: doc.attempts,
-                      nextAttemptAt: doc.nextAttemptAt,
-                      leaseUntil: doc.leaseUntil,
-                      texts: doc.texts,
-                      categories: doc.categories,
-                      lastError: doc.lastError,
-                    },
-                    `${where}: task ${m.id} state`,
-                  ).toEqual({
-                    status: m.status,
-                    attempts: m.attempts,
-                    nextAttemptAt: m.nextAttemptAt,
-                    leaseUntil: m.leaseUntil,
-                    texts: m.texts,
-                    categories: m.categories,
-                    lastError: m.lastError,
-                  });
-                  expect(
-                    doc._creationTime,
-                    `${where}: task ${m.id} creation time`,
-                  ).toBe(m.creationTime);
+                  const m = byId.get(doc._id);
+                  if (!m) throw new Error(w);
+                  expect(taskState(doc), w).toEqual(taskState(m));
+                  expect(doc._creationTime, w).toBe(m.creationTime);
                   if (m.status !== "pending") {
                     expect(
-                      doc.texts,
-                      `${where}: terminal task ${m.id} texts cleared`,
-                    ).toEqual([]);
-                    expect(
-                      doc.leaseUntil,
-                      `${where}: terminal task ${m.id} lease cleared`,
-                    ).toBeUndefined();
+                      {
+                        texts: doc.texts,
+                        leaseUntil: doc.leaseUntil,
+                        terminal: TERMINAL_TASK_STATUSES.has(doc.status),
+                      },
+                      w,
+                    ).toEqual({
+                      texts: [],
+                      leaseUntil: undefined,
+                      terminal: true,
+                    });
                   } else {
-                    expect(
-                      doc.texts,
-                      `${where}: pending task holds current target texts`,
-                    ).toEqual([name, modelTarget.description]);
+                    expect(doc.texts, w).toEqual([
+                      name,
+                      targetModel.description,
+                    ]);
                   }
                 }
 
-                // At most one pending task (and therefore at most one active
-                // lease) can exist per target under this state machine.
                 const pending = docs.filter((d) => d.status === "pending");
+                expect(pending.length, w).toBeLessThanOrEqual(1);
                 expect(
-                  pending.length,
-                  `${where}: at most one pending task per target`,
-                ).toBeLessThanOrEqual(1);
-                const activeLeases = pending.filter(
-                  (d) => d.leaseUntil !== undefined && d.leaseUntil > clock,
-                );
-                expect(
-                  activeLeases.length,
-                  `${where}: at most one active lease per target`,
+                  pending.filter(
+                    (d) => d.leaseUntil !== undefined && d.leaseUntil > clock,
+                  ).length,
+                  w,
                 ).toBeLessThanOrEqual(1);
                 if (pending.length === 0) {
                   expect(
                     docs.some(
                       (d) => d.leaseUntil !== undefined && d.leaseUntil > clock,
                     ),
-                    `${where}: no active lease without pending task`,
+                    w,
                   ).toBe(false);
                 }
-                for (const doc of docs) {
-                  if (doc.status === "pending") continue;
-                  expect(
-                    TERMINAL_TASK_STATUSES.has(doc.status),
-                    `${where}: non-pending status terminal`,
-                  ).toBe(true);
-                }
 
-                // The public visibility gate is the strict clean-only gate.
                 const publicDoc = await ctx.t.query(
                   api.publishing.discovery.getPublicEventType,
                   { slug },
                 );
-                expect(
-                  publicDoc !== null,
-                  `${where}: public visibility for ${String(modelTarget.moderationStatus)}`,
-                ).toBe(modelTarget.moderationStatus === "clean");
+                expect(publicDoc !== null, w).toBe(
+                  targetModel.moderationStatus === "clean",
+                );
               };
 
-              await assertConsistent("init");
+              await check("init");
 
-              const knownIds = new Set<string>(modelTasks.map((m) => m.id));
+              const known = new Set<string>(tasks.map((m) => m.id));
               for (const [index, op] of ops.entries()) {
-                const where = `${JSON.stringify(op)}@${index}`;
+                const w = `${JSON.stringify(op)}@${index}`;
                 clock += ACTION_TICK_MS;
                 vi.setSystemTime(clock);
+
+                if (
+                  (op.kind === "claim" ||
+                    op.kind === "apply" ||
+                    op.kind === "fail" ||
+                    op.kind === "attemptFailure") &&
+                  tasks.length === 0
+                ) {
+                  await check(w);
+                  continue;
+                }
 
                 if (op.kind === "enqueue") {
                   const newDescription = `desc-${runId}-v${index}-${op.nonce}`;
@@ -417,80 +510,52 @@ describe("stateful moderation lease model (fast-check)", () => {
                       description: newDescription,
                     },
                   );
-                  for (const task of modelTasks) {
+                  for (const task of tasks) {
                     if (task.status === "pending" || task.status === "failed") {
-                      coverage.superseded++;
+                      cov.superseded++;
                       task.status = "superseded";
                       task.texts = [];
                       task.leaseUntil = undefined;
                       task.lastError = undefined;
                     }
                   }
-                  modelTarget.description = newDescription;
-                  const docs = await taskDocsForTarget(ctx, targetId);
-                  const createdDocs = docs.filter((d) => !knownIds.has(d._id));
-                  expect(
-                    createdDocs.length,
-                    `${where}: exactly one fresh task`,
-                  ).toBe(1);
+                  targetModel.description = newDescription;
+                  const docs = await docsFor(ctx, targetId);
+                  const createdDocs = docs.filter((d) => !known.has(d._id));
+                  expect(createdDocs.length, w).toBe(1);
                   const fresh = createdDocs[0];
                   if (!fresh) throw new Error("fresh moderation task missing");
-                  expect(
-                    fresh._creationTime,
-                    `${where}: fresh task created at clock`,
-                  ).toBe(clock);
-                  knownIds.add(fresh._id);
-                  modelTasks.push({
-                    id: fresh._id,
-                    creationTime: fresh._creationTime,
-                    status: "pending",
-                    attempts: 0,
-                    nextAttemptAt: clock,
-                    leaseUntil: undefined,
-                    previousLeaseUntil: undefined,
-                    texts: [name, newDescription],
-                    categories: undefined,
-                    lastError: undefined,
-                  });
-                  modelTarget.moderationStatus = "pending";
-                  modelTarget.moderationTaskId = fresh._id;
-                  modelTarget.moderationCategory = undefined;
+                  expect(fresh._creationTime, w).toBe(clock);
+                  known.add(fresh._id);
+                  tasks.push(
+                    mkTask(fresh._id, fresh._creationTime, clock, [
+                      name,
+                      newDescription,
+                    ]),
+                  );
+                  targetModel.moderationStatus = "pending";
+                  targetModel.moderationTaskId = fresh._id;
+                  targetModel.moderationCategory = undefined;
                 } else if (op.kind === "claim") {
-                  if (modelTasks.length === 0) {
-                    await assertConsistent(where);
-                    continue;
-                  }
-                  const task = pickTask(op.taskRef);
+                  const task = pick(op.taskRef);
+                  const active =
+                    task.leaseUntil !== undefined && task.leaseUntil > clock;
                   const expectedClaimed =
                     task.status === "pending" &&
                     task.nextAttemptAt <= clock &&
-                    !(task.leaseUntil !== undefined && task.leaseUntil > clock);
+                    !active;
                   if (
                     task.status === "pending" &&
-                    task.leaseUntil !== undefined &&
-                    task.leaseUntil > clock
+                    task.leaseUntil !== undefined
                   ) {
-                    coverage.duplicateClaimRejected++;
+                    if (active) cov.duplicateClaimRejected++;
+                    else cov.expiredLeaseReclaimed++;
                   }
-                  if (
-                    task.status === "pending" &&
-                    task.leaseUntil !== undefined &&
-                    task.leaseUntil <= clock
-                  ) {
-                    coverage.expiredLeaseReclaimed++;
-                  }
-                  const result = await ctx.t.mutation(
-                    internal.content.moderationQueue.claimModerationTask,
-                    { taskId: task.id, now: clock, leaseMs: op.leaseMs },
-                  );
-                  expect(result.claimed, `${where}: claim outcome`).toBe(
-                    expectedClaimed,
-                  );
+                  const result = await claim(task.id, clock, op.leaseMs);
+                  expect(result.claimed, w).toBe(expectedClaimed);
                   if (result.claimed) {
                     const leaseUntil = clock + op.leaseMs;
-                    expect(result.leaseUntil, `${where}: lease deadline`).toBe(
-                      leaseUntil,
-                    );
+                    expect(result.leaseUntil, w).toBe(leaseUntil);
                     expect(result.task.leaseUntil).toBe(leaseUntil);
                     task.previousLeaseUntil = task.leaseUntil;
                     task.leaseUntil = leaseUntil;
@@ -499,299 +564,138 @@ describe("stateful moderation lease model (fast-check)", () => {
                   clock += op.delta;
                   vi.setSystemTime(clock);
                 } else if (op.kind === "apply") {
-                  if (modelTasks.length === 0) {
-                    await assertConsistent(where);
-                    continue;
-                  }
-                  const task = pickTask(op.taskRef);
-                  const token = tokenFor(task, op.token);
-                  if (task.status === "pending") {
-                    if (
-                      task.leaseUntil === undefined ||
-                      token !== task.leaseUntil
-                    ) {
-                      coverage.staleLeaseRejected++;
-                      await expectRejects(
-                        ctx.t.mutation(
-                          internal.content.moderationQueue
-                            .applyModerationTaskResult,
-                          {
-                            taskId: task.id,
-                            flagged: op.flagged,
-                            categories: op.category,
-                            leaseUntil: token,
-                          },
-                        ),
-                        /stale/i,
-                        `${where}: apply with stale lease`,
-                      );
-                    } else if (task.leaseUntil <= clock) {
-                      coverage.expiredLeaseRejected++;
-                      await expectRejects(
-                        ctx.t.mutation(
-                          internal.content.moderationQueue
-                            .applyModerationTaskResult,
-                          {
-                            taskId: task.id,
-                            flagged: op.flagged,
-                            categories: op.category,
-                            leaseUntil: token,
-                          },
-                        ),
-                        /expired/i,
-                        `${where}: apply with expired lease`,
-                      );
-                    } else {
-                      const status = op.flagged ? "flagged" : "clean";
-                      if (op.flagged) coverage.flaggedApplied++;
-                      else coverage.cleanApplied++;
-                      const applied = modelTarget.moderationTaskId === task.id;
-                      const result = await ctx.t.mutation(
-                        internal.content.moderationQueue
-                          .applyModerationTaskResult,
-                        {
-                          taskId: task.id,
-                          flagged: op.flagged,
-                          categories: op.category,
-                          leaseUntil: token,
-                        },
-                      );
-                      expect(result, `${where}: apply result`).toEqual({
-                        applied,
-                      });
-                      task.status = status;
-                      task.categories = op.category;
-                      task.texts = [];
-                      task.leaseUntil = undefined;
-                      task.lastError = undefined;
-                      task.attempts = 0;
-                      if (applied) {
-                        modelTarget.moderationStatus = status;
-                        modelTarget.moderationCategory = op.flagged
-                          ? op.category || undefined
-                          : undefined;
-                      }
-                    }
-                  } else {
-                    coverage.staleAppliedIgnored++;
-                    const result = await ctx.t.mutation(
-                      internal.content.moderationQueue
-                        .applyModerationTaskResult,
-                      {
-                        taskId: task.id,
-                        flagged: op.flagged,
-                        categories: op.category,
-                        leaseUntil: token,
-                      },
-                    );
-                    expect(result, `${where}: terminal apply ignored`).toEqual({
-                      applied: false,
-                    });
-                  }
-                } else if (op.kind === "fail") {
-                  if (modelTasks.length === 0) {
-                    await assertConsistent(where);
-                    continue;
-                  }
-                  const task = pickTask(op.taskRef);
-                  const token = tokenFor(task, op.token);
+                  const task = pick(op.taskRef);
+                  const token = leaseToken(task, op.token);
                   if (task.status !== "pending") {
-                    const result = await ctx.t.mutation(
-                      internal.content.moderationQueue.recordModerationFailure,
-                      { taskId: task.id, error: op.error, leaseUntil: token },
-                    );
+                    cov.staleAppliedIgnored++;
                     expect(
-                      result,
-                      `${where}: terminal failure ignored`,
-                    ).toEqual({ attempts: task.attempts, status: task.status });
+                      await apply(task.id, token, op.flagged, op.category),
+                      w,
+                    ).toEqual({ applied: false });
                   } else if (
                     task.leaseUntil === undefined ||
                     token !== task.leaseUntil
                   ) {
-                    coverage.staleLeaseRejected++;
-                    await expectRejects(
-                      ctx.t.mutation(
-                        internal.content.moderationQueue
-                          .recordModerationFailure,
-                        { taskId: task.id, error: op.error, leaseUntil: token },
-                      ),
+                    cov.staleLeaseRejected++;
+                    await rej(
+                      apply(task.id, token, op.flagged, op.category),
                       /stale/i,
-                      `${where}: failure with stale lease`,
+                      w,
                     );
                   } else if (task.leaseUntil <= clock) {
-                    coverage.expiredLeaseRejected++;
-                    await expectRejects(
-                      ctx.t.mutation(
-                        internal.content.moderationQueue
-                          .recordModerationFailure,
-                        { taskId: task.id, error: op.error, leaseUntil: token },
-                      ),
+                    cov.expiredLeaseRejected++;
+                    await rej(
+                      apply(task.id, token, op.flagged, op.category),
                       /expired/i,
-                      `${where}: failure with expired lease`,
+                      w,
                     );
                   } else {
-                    const attempts = task.attempts + 1;
-                    const nextAttemptAt =
-                      attempts >= 3
-                        ? task.nextAttemptAt
-                        : clock + LEASE_RETRY_DELAYS[attempts === 1 ? 0 : 1];
-                    const result = await ctx.t.mutation(
-                      internal.content.moderationQueue.recordModerationFailure,
-                      { taskId: task.id, error: op.error, leaseUntil: token },
-                    );
-                    expect(result, `${where}: failure result`).toEqual({
-                      attempts,
-                      status: attempts >= 3 ? "failed" : "pending",
-                    });
-                    task.attempts = attempts;
-                    task.lastError = op.error;
+                    const status = op.flagged ? "flagged" : "clean";
+                    if (op.flagged) cov.flaggedApplied++;
+                    else cov.cleanApplied++;
+                    const applied = targetModel.moderationTaskId === task.id;
+                    expect(
+                      await apply(task.id, token, op.flagged, op.category),
+                      w,
+                    ).toEqual({ applied });
+                    task.status = status;
+                    task.categories = op.category;
+                    task.texts = [];
                     task.leaseUntil = undefined;
-                    if (attempts >= 3) {
-                      coverage.failureExhausted++;
-                      task.status = "failed";
-                      task.texts = [];
-                      if (modelTarget.moderationTaskId === task.id) {
-                        modelTarget.moderationStatus = "failed";
-                        modelTarget.moderationCategory = undefined;
-                      }
-                    } else {
-                      coverage.failureRetry++;
-                      expect(
-                        nextAttemptAt,
-                        `${where}: backoff monotonic over prior schedule`,
-                      ).toBeGreaterThanOrEqual(task.nextAttemptAt);
-                      task.nextAttemptAt = nextAttemptAt;
+                    task.lastError = undefined;
+                    task.attempts = 0;
+                    if (applied) {
+                      targetModel.moderationStatus = status;
+                      targetModel.moderationCategory = op.flagged
+                        ? op.category || undefined
+                        : undefined;
                     }
+                  }
+                } else if (op.kind === "fail") {
+                  const task = pick(op.taskRef);
+                  const token = leaseToken(task, op.token);
+                  if (task.status !== "pending") {
+                    expect(await recFail(task.id, token, op.error), w).toEqual({
+                      attempts: task.attempts,
+                      status: task.status,
+                    });
+                  } else if (
+                    task.leaseUntil === undefined ||
+                    token !== task.leaseUntil
+                  ) {
+                    cov.staleLeaseRejected++;
+                    await rej(recFail(task.id, token, op.error), /stale/i, w);
+                  } else if (task.leaseUntil <= clock) {
+                    cov.expiredLeaseRejected++;
+                    await rej(recFail(task.id, token, op.error), /expired/i, w);
+                  } else {
+                    await failModel(task, token, op.error, w, false);
                   }
                 } else if (op.kind === "attemptFailure") {
-                  if (modelTasks.length === 0) {
-                    await assertConsistent(where);
-                    continue;
-                  }
-                  const task = pickTask(op.taskRef);
+                  const task = pick(op.taskRef);
                   if (task.status !== "pending") {
-                    const result = await ctx.t.mutation(
-                      internal.content.moderationQueue.recordModerationFailure,
-                      {
-                        taskId: task.id,
-                        error: op.error,
-                        leaseUntil: tokenFor(task, "valid"),
-                      },
-                    );
                     expect(
-                      result,
-                      `${where}: terminal failure ignored`,
+                      await recFail(
+                        task.id,
+                        leaseToken(task, "valid"),
+                        op.error,
+                      ),
+                      w,
                     ).toEqual({ attempts: task.attempts, status: task.status });
                   } else {
-                    if (
-                      task.leaseUntil !== undefined &&
-                      task.leaseUntil > clock
-                    ) {
-                      clock = task.leaseUntil;
-                      vi.setSystemTime(clock);
-                    }
-                    if (task.nextAttemptAt > clock) {
-                      clock = task.nextAttemptAt;
-                      vi.setSystemTime(clock);
-                    }
-                    const claimed = await ctx.t.mutation(
-                      internal.content.moderationQueue.claimModerationTask,
-                      { taskId: task.id, now: clock, leaseMs: 30_000 },
+                    const nextClock = Math.max(
+                      clock,
+                      task.leaseUntil ?? clock,
+                      task.nextAttemptAt,
                     );
-                    expect(
-                      claimed.claimed,
-                      `${where}: due task claim for failure`,
-                    ).toBe(true);
+                    if (nextClock !== clock) {
+                      clock = nextClock;
+                      vi.setSystemTime(clock);
+                    }
+                    const claimed = await claim(task.id, clock, 30_000);
+                    expect(claimed.claimed, w).toBe(true);
                     if (!claimed.claimed) {
-                      throw new Error(`${where}: claim unexpectedly failed`);
+                      throw new Error(w);
                     }
-                    const leaseUntil = claimed.leaseUntil;
-                    expect(leaseUntil).toBe(clock + 30_000);
+                    expect(claimed.leaseUntil).toBe(clock + 30_000);
                     task.previousLeaseUntil = task.leaseUntil;
-                    task.leaseUntil = leaseUntil;
-                    const attempts = task.attempts + 1;
-                    const expectedNextAttemptAt =
-                      attempts >= 3
-                        ? task.nextAttemptAt
-                        : clock + LEASE_RETRY_DELAYS[attempts === 1 ? 0 : 1];
-                    const result = await ctx.t.mutation(
-                      internal.content.moderationQueue.recordModerationFailure,
-                      { taskId: task.id, error: op.error, leaseUntil },
+                    task.leaseUntil = claimed.leaseUntil;
+                    await failModel(
+                      task,
+                      claimed.leaseUntil,
+                      op.error,
+                      w,
+                      true,
                     );
-                    expect(result, `${where}: failure result`).toEqual({
-                      attempts,
-                      status: attempts >= 3 ? "failed" : "pending",
-                    });
-                    const persistedAfterFailure = await ctx.t.run((c) =>
-                      c.db.get("moderationTasks", task.id),
-                    );
-                    expect(
-                      persistedAfterFailure?.nextAttemptAt,
-                      `${where}: persisted nextAttemptAt matches backoff schedule`,
-                    ).toBe(expectedNextAttemptAt);
-                    task.attempts = attempts;
-                    task.lastError = op.error;
-                    task.leaseUntil = undefined;
-                    if (attempts >= 3) {
-                      coverage.failureExhausted++;
-                      task.status = "failed";
-                      task.texts = [];
-                      if (modelTarget.moderationTaskId === task.id) {
-                        modelTarget.moderationStatus = "failed";
-                        modelTarget.moderationCategory = undefined;
-                      }
-                    } else {
-                      coverage.failureRetry++;
-                      task.nextAttemptAt = expectedNextAttemptAt;
-                    }
                   }
                 } else if (op.kind === "retry") {
                   const targetEligible =
-                    modelTarget.moderationStatus === "failed" ||
-                    modelTarget.moderationStatus === "pending";
-                  const activeLease = modelTasks.some(
-                    (task) =>
-                      task.status === "pending" &&
-                      task.leaseUntil !== undefined &&
-                      task.leaseUntil > clock,
+                    targetModel.moderationStatus === "failed" ||
+                    targetModel.moderationStatus === "pending";
+                  const activeLease = tasks.some(
+                    (t) =>
+                      t.status === "pending" &&
+                      t.leaseUntil !== undefined &&
+                      t.leaseUntil > clock,
                   );
                   if (!targetEligible) {
-                    await expectRejects(
-                      ctx.tMaker.mutation(
-                        api.content.moderationQueue.retryTargetModeration,
-                        {
-                          organizationId,
-                          targetType: "eventType",
-                          targetId,
-                        },
-                      ),
+                    await rej(
+                      retry(),
                       /Only pending or failed moderation targets/,
-                      `${where}: retry clean/flagged target`,
+                      w,
                     );
                   } else if (activeLease) {
-                    await expectRejects(
-                      ctx.tMaker.mutation(
-                        api.content.moderationQueue.retryTargetModeration,
-                        {
-                          organizationId,
-                          targetType: "eventType",
-                          targetId,
-                        },
-                      ),
-                      /currently leased/i,
-                      `${where}: retry under active lease`,
-                    );
+                    await rej(retry(), /currently leased/i, w);
                   } else {
-                    coverage.retried++;
-                    const preferred = modelTasks.find(
-                      (task) =>
-                        task.id === modelTarget.moderationTaskId &&
-                        (task.status === "pending" || task.status === "failed"),
+                    cov.retried++;
+                    const preferred = tasks.find(
+                      (t) =>
+                        t.id === targetModel.moderationTaskId &&
+                        (t.status === "pending" || t.status === "failed"),
                     );
-                    const candidates = modelTasks
+                    const candidates = tasks
                       .filter(
-                        (task) =>
-                          task.status === "pending" || task.status === "failed",
+                        (t) => t.status === "pending" || t.status === "failed",
                       )
                       .sort(
                         (a, b) =>
@@ -799,71 +703,57 @@ describe("stateful moderation lease model (fast-check)", () => {
                           (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
                       );
                     const selected = preferred ?? candidates[0];
-                    const result = await ctx.tMaker.mutation(
-                      api.content.moderationQueue.retryTargetModeration,
-                      {
-                        organizationId,
-                        targetType: "eventType",
-                        targetId,
-                      },
-                    );
+                    const result = await retry();
                     let retriedTask = selected;
-                    const previousIds = new Set(
-                      modelTasks.map((task) => task.id),
-                    );
+                    const previousIds = new Set(tasks.map((t) => t.id));
                     if (selected) {
-                      for (const task of modelTasks) {
+                      for (const task of tasks) {
                         if (
                           task.id !== selected.id &&
                           (task.status === "pending" ||
                             task.status === "failed")
                         ) {
-                          coverage.superseded++;
+                          cov.superseded++;
                           task.status = "superseded";
                           task.texts = [];
                           task.leaseUntil = undefined;
                           task.lastError = undefined;
                         }
                       }
-                      selected.status = "pending";
-                      selected.attempts = 0;
-                      selected.nextAttemptAt = clock;
-                      selected.leaseUntil = undefined;
-                      selected.lastError = undefined;
-                      selected.categories = undefined;
-                      selected.texts = [name, modelTarget.description];
-                    } else {
-                      const docs = await taskDocsForTarget(ctx, targetId);
-                      const freshDoc = docs.find(
-                        (d) => !previousIds.has(d._id),
-                      );
-                      if (!freshDoc) {
-                        throw new Error(`${where}: fresh retry task missing`);
-                      }
-                      knownIds.add(freshDoc._id);
-                      retriedTask = {
-                        id: freshDoc._id,
-                        creationTime: freshDoc._creationTime,
+                      Object.assign(selected, {
                         status: "pending",
                         attempts: 0,
                         nextAttemptAt: clock,
                         leaseUntil: undefined,
-                        previousLeaseUntil: undefined,
-                        texts: [name, modelTarget.description],
-                        categories: undefined,
                         lastError: undefined,
-                      };
-                      modelTasks.push(retriedTask);
+                        categories: undefined,
+                        texts: [name, targetModel.description],
+                      });
+                    } else {
+                      const freshDoc = (await docsFor(ctx, targetId)).find(
+                        (d) => !previousIds.has(d._id),
+                      );
+                      if (!freshDoc) {
+                        throw new Error(w);
+                      }
+                      known.add(freshDoc._id);
+                      retriedTask = mkTask(
+                        freshDoc._id,
+                        freshDoc._creationTime,
+                        clock,
+                        [name, targetModel.description],
+                      );
+                      tasks.push(retriedTask);
                     }
                     if (!retriedTask) {
-                      throw new Error(`${where}: retry returned no task`);
+                      throw new Error(w);
                     }
-                    expect(result, `${where}: retry result`).toEqual({
+                    expect(result, w).toEqual({
                       taskId: retriedTask.id,
                     });
-                    modelTarget.moderationStatus = "pending";
-                    modelTarget.moderationTaskId = retriedTask.id;
-                    modelTarget.moderationCategory = undefined;
+                    targetModel.moderationStatus = "pending";
+                    targetModel.moderationTaskId = retriedTask.id;
+                    targetModel.moderationCategory = undefined;
                   }
                 } else {
                   const result = await ctx.t.mutation(
@@ -871,68 +761,48 @@ describe("stateful moderation lease model (fast-check)", () => {
                     { maxAgeMs: op.maxAgeMs, limit: 1_000 },
                   );
                   const cutoff = clock - op.maxAgeMs;
-                  const purged = modelTasks.filter(
-                    (task) =>
-                      TERMINAL_TASK_STATUSES.has(task.status) &&
-                      task.creationTime < cutoff,
+                  const purged = tasks.filter(
+                    (t) =>
+                      TERMINAL_TASK_STATUSES.has(t.status) &&
+                      t.creationTime < cutoff,
                   );
-                  const purgedIds = new Set(purged.map((task) => task.id));
-                  coverage.purgedTasks += purged.length;
-                  expect(
-                    result.deleted,
-                    `${where}: purge deletes at least this run's expired rows`,
-                  ).toBeGreaterThanOrEqual(purgedIds.size);
-                  // Verify every expired task was physically deleted from DB
-                  // while every non-expired model task survived untouched.
+                  const purgedIds = new Set(purged.map((t) => t.id));
+                  cov.purgedTasks += purged.length;
+                  expect(result.deleted, w).toBeGreaterThanOrEqual(
+                    purgedIds.size,
+                  );
                   for (const id of purgedIds) {
                     expect(
                       await ctx.t.run((c) => c.db.get("moderationTasks", id)),
-                      `${where}: purged task ${id} removed from DB`,
+                      w,
                     ).toBeNull();
                   }
-                  modelTasks = modelTasks.filter(
-                    (task) => !purgedIds.has(task.id),
-                  );
-                  for (const surviving of modelTasks) {
+                  tasks = tasks.filter((t) => !purgedIds.has(t.id));
+                  for (const surviving of tasks) {
                     expect(
                       await ctx.t.run((c) =>
                         c.db.get("moderationTasks", surviving.id),
                       ),
-                      `${where}: surviving task ${surviving.id} preserved in DB`,
+                      w,
                     ).not.toBeNull();
                   }
                   if (
-                    modelTarget.moderationTaskId !== undefined &&
-                    purgedIds.has(modelTarget.moderationTaskId)
+                    targetModel.moderationTaskId !== undefined &&
+                    purgedIds.has(targetModel.moderationTaskId)
                   ) {
-                    modelTarget.moderationTaskId = undefined;
+                    targetModel.moderationTaskId = undefined;
                   }
                 }
 
-                await assertConsistent(where);
+                await check(w);
               }
             }),
-            {
-              seed: 20261225,
-              numRuns: 60,
-            },
+            { seed: 20261225, numRuns: 60 },
           );
 
-          // Fixed seed + fixed numRuns make these coverage assertions
-          // deterministic: they fail if the generated traces stop exercising
-          // the critical lease/retry/supersede/purge branches.
-          expect(coverage.duplicateClaimRejected).toBeGreaterThan(0);
-          expect(coverage.expiredLeaseReclaimed).toBeGreaterThan(0);
-          expect(coverage.staleLeaseRejected).toBeGreaterThan(0);
-          expect(coverage.expiredLeaseRejected).toBeGreaterThan(0);
-          expect(coverage.cleanApplied).toBeGreaterThan(0);
-          expect(coverage.flaggedApplied).toBeGreaterThan(0);
-          expect(coverage.failureRetry).toBeGreaterThan(0);
-          expect(coverage.failureExhausted).toBeGreaterThan(0);
-          expect(coverage.superseded).toBeGreaterThan(0);
-          expect(coverage.staleAppliedIgnored).toBeGreaterThan(0);
-          expect(coverage.retried).toBeGreaterThan(0);
-          expect(coverage.purgedTasks).toBeGreaterThan(0);
+          for (const key of Object.keys(cov) as Array<keyof typeof cov>) {
+            expect(cov[key], key).toBeGreaterThan(0);
+          }
         } finally {
           vi.useRealTimers();
         }

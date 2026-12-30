@@ -26,44 +26,38 @@ import {
   useSidebar,
 } from "@/components/ui/sidebar";
 
-const SIDEBAR_DEMO_OVERVIEW = {
-  description:
-    "Your FabLab at a glance — upcoming bookings, holds, and anything waiting on you.",
-  lines: ["2 upcoming bookings today", "1 booking needs payment verification"],
-};
+type SidebarDemoPage = { description: string; lines: Array<string> };
+const page = (description: string, lines: Array<string>): SidebarDemoPage => ({
+  description,
+  lines,
+});
 
-const SIDEBAR_DEMO_PAGES: Record<
-  string,
-  { description: string; lines: Array<string> }
-> = {
+const SIDEBAR_DEMO_OVERVIEW = page(
+  "Your FabLab at a glance — upcoming bookings, holds, and anything waiting on you.",
+  ["2 upcoming bookings today", "1 booking needs payment verification"],
+);
+
+const SIDEBAR_DEMO_PAGES: Record<string, SidebarDemoPage> = {
   Overview: SIDEBAR_DEMO_OVERVIEW,
-  Bookings: {
-    description:
-      "Reserved machines and workshop seats, from holds awaiting payment to confirmed slots.",
-    lines: ["Laser cutter — today 14:00", "Intro workshop — tomorrow 10:00"],
-  },
-  Inbox: {
-    description:
-      "Messages from the FabLab team about your bookings, files, and project visits.",
-    lines: ["3 unread booking updates", "1 reply about your mug glazing"],
-  },
-  Team: {
-    description: "The makers, staff, and operators you share projects with.",
-    lines: ["Juan Dela Cruz — Maker", "FabLab staff — Operators"],
-  },
-  Settings: {
-    description:
-      "Profile, notifications, and workspace preferences for this demo account.",
-    lines: ["Notifications on", "Theme follows system"],
-  },
+  Bookings: page(
+    "Reserved machines and workshop seats, from holds awaiting payment to confirmed slots.",
+    ["Laser cutter — today 14:00", "Intro workshop — tomorrow 10:00"],
+  ),
+  Inbox: page(
+    "Messages from the FabLab team about your bookings, files, and project visits.",
+    ["3 unread booking updates", "1 reply about your mug glazing"],
+  ),
+  Team: page("The makers, staff, and operators you share projects with.", [
+    "Juan Dela Cruz — Maker",
+    "FabLab staff — Operators",
+  ]),
+  Settings: page(
+    "Profile, notifications, and workspace preferences for this demo account.",
+    ["Notifications on", "Theme follows system"],
+  ),
 };
 
-type SidebarDemoItem = {
-  label: string;
-  icon: LucideIcon;
-  badge?: string;
-};
-
+type SidebarDemoItem = { label: string; icon: LucideIcon; badge?: string };
 const SIDEBAR_DEMO_ITEMS: Array<SidebarDemoItem> = [
   { label: "Overview", icon: Home },
   { label: "Bookings", icon: CalendarIcon, badge: "3" },
@@ -109,17 +103,12 @@ function SidebarDemoMenu({
 
 export function SidebarDemo() {
   const [active, setActive] = useState("Overview");
-  const page = SIDEBAR_DEMO_PAGES[active] ?? SIDEBAR_DEMO_OVERVIEW;
+  const current = SIDEBAR_DEMO_PAGES[active] ?? SIDEBAR_DEMO_OVERVIEW;
   return (
     <div className="grid gap-3">
       <div className="h-[420px] overflow-hidden rounded-2xl border border-border">
         <SidebarProvider className="h-full min-h-0">
-          {/*
-            Stock Sidebar renders a fixed, full-viewport container on desktop.
-            Inside this 420px frame, override it in-flow: cn/tailwind-merge lets
-            these later classes win over `fixed inset-y-0 h-svh`, while the
-            --sidebar-width / --sidebar-width-icon vars still drive icon mode.
-          */}
+          {/* Stock Sidebar is fixed/full-viewport on desktop; override it in-flow inside this 420px frame. */}
           <Sidebar collapsible="icon" className="relative inset-y-auto h-full">
             <SidebarHeader>
               <div className="flex items-center gap-2 px-2 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
@@ -168,10 +157,10 @@ export function SidebarDemo() {
             </header>
             <div className="grid gap-3 p-4">
               <p className="text-sm text-muted-foreground">
-                {page.description}
+                {current.description}
               </p>
               <ul className="grid gap-2">
-                {page.lines.map((line) => (
+                {current.lines.map((line) => (
                   <li
                     key={line}
                     className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-sm"

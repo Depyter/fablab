@@ -1,8 +1,4 @@
-// Notify: org-scoped notification queue/log, template rendering,
-// quiet-hours deferral via the shared zoned kernel, idempotent enqueue, and
-// delivery with exponential backoff + dead-lettering.
-// Thin endpoints: authz + args validators; domain logic and table access live
-// in service/queue.ts.
+// Notify queue/log endpoints and internal workers (thin wrappers over service).
 import { v } from "convex/values";
 import { internal } from "../_generated/api";
 import { internalMutation } from "../_generated/server";
@@ -23,12 +19,6 @@ import {
   reconcileProviderNotificationStatuses as reconcileProviderNotificationStatusesService,
 } from "./service/queue";
 
-export type {
-  EnqueueNotificationInput,
-  NotificationPayload,
-  ReconcileProviderNotificationStatusesArgs,
-  ReconcileProviderNotificationStatusesResult,
-} from "./service/queue";
 export {
   buildNotificationEmailHtml,
   normalizeRecipientEmail,
@@ -55,9 +45,7 @@ export const cancelNotificationsForAggregateBatch = internalMutation({
     reason: v.string(),
     cursor: v.optional(v.union(v.string(), v.null())),
   },
-  handler: async (ctx, args) => {
-    return await cancelAggregateBatchService(ctx, args);
-  },
+  handler: async (ctx, args) => await cancelAggregateBatchService(ctx, args),
 });
 
 export const enqueueNotificationInternal = internalMutation({
@@ -73,9 +61,7 @@ export const enqueueNotificationInternal = internalMutation({
     idempotencyKey: v.string(),
     now: v.optional(v.number()),
   },
-  handler: async (ctx, args) => {
-    return await enqueueNotification(ctx, args);
-  },
+  handler: async (ctx, args) => await enqueueNotification(ctx, args),
 });
 
 export const deliverDueNotifications = internalMutation({
@@ -83,9 +69,7 @@ export const deliverDueNotifications = internalMutation({
     limit: v.optional(v.number()),
     now: v.optional(v.number()),
   },
-  handler: async (ctx, args) => {
-    return await deliverDueNotificationsService(ctx, args);
-  },
+  handler: async (ctx, args) => await deliverDueNotificationsService(ctx, args),
 });
 
 export const reconcileProviderStatuses = internalMutation({

@@ -14,23 +14,14 @@ import {
 } from "./zonedTime";
 
 const H = 3_600_000;
-
 describe("forms review hardening", () => {
   it("rejects unknown field types instead of silently accepting values", () => {
     expect(() =>
-      validateForm(
-        [
-          {
-            key: "x",
-            label: "X",
-            type: "bogus" as unknown as "text",
-          },
-        ],
-        { x: "value" },
-      ),
+      validateForm([{ key: "x", label: "X", type: "bogus" as never }], {
+        x: "value",
+      }),
     ).toThrow(/unknown field type/);
   });
-
   it("rejects reserved keys and keeps cleaned/index lookups prototype-safe", () => {
     for (const key of ["__proto__", "constructor", "prototype"]) {
       expect(() =>
@@ -51,7 +42,6 @@ describe("forms review hardening", () => {
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(Object.getPrototypeOf(r.cleaned)).toBeNull();
   });
-
   it("treats whitespace-only textList as missing for required/optional", () => {
     const required = validateForm(
       [{ key: "tags", label: "Tags", type: "textList", required: true }],
@@ -74,43 +64,36 @@ describe("forms review hardening", () => {
     expect(ok.valid).toBe(true);
     expect(ok.cleaned.tags).toEqual(["a", "b"]);
   });
-
   it("validates real calendar dates including years 0000-0099", () => {
     const fields = [{ key: "d", label: "Date", type: "date" as const }];
-    expect(validateForm(fields, { d: "0099-02-28" }).valid).toBe(true);
-    expect(validateForm(fields, { d: "0000-02-29" }).valid).toBe(true);
-    expect(validateForm(fields, { d: "0099-02-29" }).valid).toBe(false);
-    expect(validateForm(fields, { d: "2026-02-29" }).valid).toBe(false);
-    expect(validateForm(fields, { d: "0099-12-31" }).valid).toBe(true);
+    for (const [date, expected] of [
+      ["0099-02-28", true],
+      ["0000-02-29", true],
+      ["0099-02-29", false],
+      ["2026-02-29", false],
+      ["0099-12-31", true],
+    ] as const) {
+      expect(validateForm(fields, { d: date }).valid).toBe(expected);
+    }
   });
 });
-
 describe("schedule review hardening", () => {
   it("rejects invalid day keys, non-safe timestamps, and bad offsets", () => {
-    expect(() => parseDayKeyWithOffset("2026-02-30")).toThrow(
-      /Invalid day key/,
-    );
-    expect(() => parseDayKeyWithOffset("2026-13-01")).toThrow(
-      /Invalid day key/,
-    );
-    expect(() => parseDayKeyWithOffset("0099-02-29")).toThrow(
-      /Invalid day key/,
-    );
-    expect(() => startOfDayWithOffset(Number.NaN)).toThrow(/safe-integer/);
-    expect(() => startOfDayWithOffset(Number.POSITIVE_INFINITY)).toThrow(
-      /safe-integer/,
-    );
+    for (const key of ["2026-02-30", "2026-13-01", "0099-02-29"]) {
+      expect(() => parseDayKeyWithOffset(key)).toThrow(/Invalid day key/);
+    }
+    for (const ts of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => startOfDayWithOffset(ts)).toThrow(/safe-integer/);
+    }
     expect(() => startOfDayWithOffset(9e15)).toThrow(/Date range/);
     expect(() => dayKeyWithOffset(9_000_000_000_000_001)).toThrow();
     expect(() => weekdayWithOffset(Number.NaN)).toThrow();
-    expect(() => parseDayKeyWithOffset("2026-05-02", Number.NaN)).toThrow(
-      /offsetMinutes/,
-    );
-    expect(() => parseDayKeyWithOffset("2026-05-02", 900)).toThrow(
-      /offsetMinutes/,
-    );
+    for (const offset of [Number.NaN, 900]) {
+      expect(() => parseDayKeyWithOffset("2026-05-02", offset)).toThrow(
+        /offsetMinutes/,
+      );
+    }
   });
-
   it("parses year 0099 without Date.UTC two-digit-year mapping", () => {
     const expected = (() => {
       const d = new Date(0);
@@ -129,7 +112,6 @@ describe("schedule review hardening", () => {
     );
   });
 });
-
 describe("zonedTime review hardening", () => {
   it("validates onGap/onAmbiguous enums and wall fields", () => {
     const wall = {
@@ -141,13 +123,11 @@ describe("zonedTime review hardening", () => {
       second: 0,
     };
     expect(() =>
-      wallTimeToEpoch(wall, "UTC", {
-        onGap: "bad" as unknown as "reject",
-      }),
+      wallTimeToEpoch(wall, "UTC", { onGap: "bad" as never }),
     ).toThrow(/onGap/);
     expect(() =>
       wallTimeToEpoch(wall, "UTC", {
-        onAmbiguous: "bad" as unknown as "earlier",
+        onAmbiguous: "bad" as never,
       }),
     ).toThrow(/onAmbiguous/);
     expect(() => wallTimeToEpoch({ ...wall, month: 13 }, "UTC")).toThrow(
@@ -160,7 +140,6 @@ describe("zonedTime review hardening", () => {
       /timestamp/,
     );
   });
-
   it("enforces shared recurrence validation in expandRecurrenceZoned", () => {
     const first = wallTimeToEpoch(
       { year: 2026, month: 5, day: 2, hour: 9, minute: 0, second: 0 },
@@ -192,7 +171,7 @@ describe("zonedTime review hardening", () => {
     expect(() =>
       expandRecurrenceZoned({
         ...base,
-        rule: { freq: "bogus" as unknown as "daily", interval: 1 },
+        rule: { freq: "bogus" as never, interval: 1 },
       }),
     ).toThrow(/Unknown recurrence freq/);
     expect(() =>
@@ -203,7 +182,6 @@ describe("zonedTime review hardening", () => {
       }),
     ).toThrow(/maxOccurrences/);
   });
-
   it("dedupes/sorts skipped-day collisions (Pacific/Apia 2011-12-30)", () => {
     const first = wallTimeToEpoch(
       { year: 2011, month: 12, day: 28, hour: 9, minute: 0, second: 0 },

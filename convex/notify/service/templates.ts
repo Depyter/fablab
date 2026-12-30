@@ -1,9 +1,4 @@
-// Notify templates domain service: owns notificationTemplates table
-// access and business rules (key/field/placeholder validation, dummy render,
-// active/default resolution, org-scoped CRUD and audit). Convex endpoints in
-// ../templates.ts stay thin authz/validator wrappers over these functions;
-// other domains should call the exported helpers instead of reading or
-// writing notificationTemplates directly.
+// Notify templates service: notificationTemplates ownership + resolution.
 import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
@@ -52,19 +47,13 @@ function validateTemplatePlaceholders(
   }
 }
 
-/**
- * Resolve the template for an organization/key/channel: an active custom row
- * wins; otherwise fall back to the built-in default for the key, throwing for
- * unknown keys. Cross-domain callers should use this helper instead of reading
- * `notificationTemplates` directly.
- */
-export async function resolveTemplate(
-  ctx: { db: QueryCtx["db"] },
+function findTemplateRow(
+  ctx: DbCtx,
   organizationId: Id<"organizations">,
   key: string,
   channel: NotificationChannel,
-): Promise<NotificationTemplateData> {
-  const row = await ctx.db
+) {
+  return ctx.db
     .query("notificationTemplates")
     .withIndex("by_org_key_channel", (q) =>
       q
@@ -73,6 +62,15 @@ export async function resolveTemplate(
         .eq("channel", channel),
     )
     .first();
+}
+
+export async function resolveTemplate(
+  ctx: { db: QueryCtx["db"] },
+  organizationId: Id<"organizations">,
+  key: string,
+  channel: NotificationChannel,
+): Promise<NotificationTemplateData> {
+  const row = await findTemplateRow(ctx, organizationId, key, channel);
   if (row && row.status === "active") {
     return {
       subjectTemplate: row.subjectTemplate,
@@ -85,48 +83,30 @@ export async function resolveTemplate(
   if (!fallback) {
     throw new ConvexError(`No notification template for key: ${key}`);
   }
-  // Defensive copy so callers mutating the result cannot corrupt the shared
-  // built-in default template.
   return { ...fallback };
 }
 
-/**
- * Load a notification template by id scoped to an organization. Returns
- * `null` when the row does not exist or belongs to another organization.
- * Cross-domain callers should use this source helper instead of reading
- * `notificationTemplates` directly.
- */
 export async function getNotificationTemplateById(
   ctx: DbCtx,
   organizationId: Id<"organizations">,
   templateId: Id<"notificationTemplates">,
 ): Promise<Doc<"notificationTemplates"> | null> {
   const template = await ctx.db.get("notificationTemplates", templateId);
-  if (!template || template.organizationId !== organizationId) {
-    return null;
-  }
+  if (!template || template.organizationId !== organizationId) return null;
   return template;
 }
 
-export interface UpsertNotificationTemplateForOrgArgs {
-  organizationId: Id<"organizations">;
-  actorProfileId: Id<"userProfile">;
-  key: string;
-  channel: NotificationChannel;
-  subjectTemplate: string;
-  bodyTemplate: string;
-}
-
-/**
- * Validate and upsert an org-scoped template by (key, channel): key charset
- * and builtin-key checks, non-empty <=5000-char subject/body, allowed
- * placeholders only, strict dummy render, patch-existing or insert-new,
- * audited once as `notificationTemplate.upserted`. Returns `{ templateId }`.
- */
 export async function upsertNotificationTemplateForOrg(
   ctx: MutationDbCtx,
-  args: UpsertNotificationTemplateForOrgArgs,
-): Promise<{ templateId: Id<"notificationTemplates"> }> {
+  args: {
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    key: string;
+    channel: NotificationChannel;
+    subjectTemplate: string;
+    bodyTemplate: string;
+  },
+) {
   const key = args.key.trim();
   if (!key || key.length > 100 || !/^[a-zA-Z0-9._-]+$/.test(key)) {
     throw new ConvexError(
@@ -146,8 +126,6 @@ export async function upsertNotificationTemplateForOrg(
   const bodyTemplate = assertTemplateField(args.bodyTemplate, "bodyTemplate");
   validateTemplatePlaceholders(subjectTemplate, "subjectTemplate", allowed);
   validateTemplatePlaceholders(bodyTemplate, "bodyTemplate", allowed);
-  // Render once against placeholder-shaped dummy values so strict parser
-  // errors surface before saving an unusable template.
   const dummyVars = Object.fromEntries(allowed.map((k) => [k, "x"]));
   try {
     renderTemplate(subjectTemplate, dummyVars);
@@ -157,34 +135,28 @@ export async function upsertNotificationTemplateForOrg(
       `Invalid notification template: ${e instanceof Error ? e.message : String(e)}`,
     );
   }
-  const existing = await ctx.db
-    .query("notificationTemplates")
-    .withIndex("by_org_key_channel", (q) =>
-      q
-        .eq("organizationId", args.organizationId)
-        .eq("key", key)
-        .eq("channel", args.channel),
-    )
-    .first();
-  let templateId: Id<"notificationTemplates">;
+  const existing = await findTemplateRow(
+    ctx,
+    args.organizationId,
+    key,
+    args.channel,
+  );
+  const values = {
+    subjectTemplate,
+    bodyTemplate,
+    status: "active" as const,
+    updatedBy: args.actorProfileId,
+  };
+  const templateId = existing
+    ? existing._id
+    : await ctx.db.insert("notificationTemplates", {
+        organizationId: args.organizationId,
+        key,
+        channel: args.channel,
+        ...values,
+      });
   if (existing) {
-    await ctx.db.patch("notificationTemplates", existing._id, {
-      subjectTemplate,
-      bodyTemplate,
-      status: "active",
-      updatedBy: args.actorProfileId,
-    });
-    templateId = existing._id;
-  } else {
-    templateId = await ctx.db.insert("notificationTemplates", {
-      organizationId: args.organizationId,
-      key,
-      channel: args.channel,
-      subjectTemplate,
-      bodyTemplate,
-      status: "active",
-      updatedBy: args.actorProfileId,
-    });
+    await ctx.db.patch("notificationTemplates", existing._id, values);
   }
   await writeAudit(ctx, {
     organizationId: args.organizationId,
@@ -197,19 +169,13 @@ export async function upsertNotificationTemplateForOrg(
   return { templateId };
 }
 
-export interface ArchiveNotificationTemplateForOrgArgs {
-  organizationId: Id<"organizations">;
-  actorProfileId: Id<"userProfile">;
-  templateId: Id<"notificationTemplates">;
-}
-
-/**
- * Archive an org-scoped template (throws "Notification template not found"
- * for missing/other-org ids) and audit `notificationTemplate.archived`.
- */
 export async function archiveNotificationTemplateForOrg(
   ctx: MutationDbCtx,
-  args: ArchiveNotificationTemplateForOrgArgs,
+  args: {
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    templateId: Id<"notificationTemplates">;
+  },
 ): Promise<void> {
   const template = await getNotificationTemplateById(
     ctx,
@@ -233,10 +199,6 @@ export async function archiveNotificationTemplateForOrg(
   });
 }
 
-/**
- * List an organization's notification templates newest-first, capped at 200
- * rows. Returns raw rows (id, org, key, channel, templates, status, updatedBy).
- */
 export async function listNotificationTemplatesForOrg(
   ctx: DbCtx,
   organizationId: Id<"organizations">,

@@ -3,47 +3,26 @@ import { Webhook } from "standardwebhooks";
 import { describe, expect, test } from "vitest";
 import { api, components, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
+import {
+  addMember,
+  insertNotification,
+  insertOrg,
+  type TestSetup,
+} from "./fixtures";
 import { flushScheduledFunctions, setupUsers } from "./helper";
+import { withEnv } from "./testEnv";
 
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-
-// Runtime-constructed fake Svix/Resend test secret (avoids literal secret
-// scanner hits for the shared `whsec_` prefix used by Stripe/Svix).
+// Runtime-constructed fake Svix/Resend test secret (avoids literal secret scanner hits).
 const VALID_WEBHOOK_SECRET = [
   "whsec",
   Buffer.from("test-webhook-secret-32-bytes").toString("base64"),
 ].join("_");
 
-function emailId(value: string): EmailId {
-  return value as EmailId;
-}
+const withSecret = <T>(secret: string | undefined, fn: () => Promise<T>) =>
+  withEnv({ RESEND_WEBHOOK_SECRET: secret }, fn);
 
-async function withWebhookSecret<T>(
-  secret: string | undefined,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const previous = process.env.RESEND_WEBHOOK_SECRET;
-  if (secret === undefined) {
-    delete process.env.RESEND_WEBHOOK_SECRET;
-  } else {
-    process.env.RESEND_WEBHOOK_SECRET = secret;
-  }
-  try {
-    return await fn();
-  } finally {
-    if (previous === undefined) {
-      delete process.env.RESEND_WEBHOOK_SECRET;
-    } else {
-      process.env.RESEND_WEBHOOK_SECRET = previous;
-    }
-  }
-}
-
-function makeEvent(
-  type: string,
-  extraData: Record<string, unknown> = {},
-): EmailEvent {
-  return {
+const makeEvent = (type: string, extra: Record<string, unknown> = {}) =>
+  ({
     type,
     created_at: "2026-12-21T00:00:00.000Z",
     data: {
@@ -52,54 +31,43 @@ function makeEvent(
       from: "Iskolab <notifications@fablab.harleyvan.com>",
       to: "delivered+maker@resend.dev",
       subject: "Test notification",
-      ...extraData,
+      ...extra,
     },
-  } as unknown as EmailEvent;
-}
+  }) as unknown as EmailEvent;
 
-async function createFixture(ctx: Ctx) {
-  return ctx.t.run(async (c) => {
-    const organizationId = await c.db.insert("organizations", {
-      name: "Resend Webhook Lab",
-      slug: "resend-webhook-lab",
-      timeZone: "UTC",
-      currency: "USD",
-      status: "active",
-    });
-    await c.db.insert("memberships", {
-      organizationId,
-      userProfileId: ctx.makerId,
-      role: "owner",
-      status: "active",
-    });
-    const notificationId = await c.db.insert("notifications", {
-      organizationId,
-      recipientProfileId: ctx.makerId,
-      channel: "email",
-      templateKey: "booking.created",
-      eventType: "booking.created",
-      subject: "Test notification",
-      body: "Test body",
-      payload: JSON.stringify({}),
-      status: "sent",
-      idempotencyKey: "resend-webhook-fixture",
-      fireAt: 1,
-      nextAttemptAt: 1,
-      attempts: 1,
-      sentAt: 1,
-    });
-    return { organizationId, notificationId };
+const bouncePayload = (message: string) => ({
+  bounce: { type: "permanent", message, subType: "no_detail" },
+});
+
+async function createFixture(ctx: TestSetup) {
+  const orgId = await insertOrg(
+    ctx,
+    "Resend Webhook Lab",
+    "resend-webhook-lab",
+  );
+  await addMember(ctx, orgId, ctx.makerId, "owner");
+  const notifId = await insertNotification(ctx, {
+    organizationId: orgId,
+    status: "sent",
+    idempotencyKey: "resend-webhook-fixture",
+    subject: "Test notification",
+    body: "Test body",
+    fireAt: 1,
+    nextAttemptAt: 1,
+    attempts: 1,
+    sentAt: 1,
   });
+  return { orgId, notifId };
 }
 
-async function addDelivery(
-  ctx: Ctx,
+const addDelivery = (
+  ctx: TestSetup,
   organizationId: Id<"organizations">,
   notificationId: Id<"notifications">,
   providerMessageId: string,
   attempt = 1,
-) {
-  return ctx.t.run((c) =>
+) =>
+  ctx.t.run((c) =>
     c.db.insert("notificationDeliveries", {
       organizationId,
       notificationId,
@@ -109,47 +77,84 @@ async function addDelivery(
       providerMessageId,
     }),
   );
-}
+
+const sendEv = (
+  ctx: TestSetup,
+  id: string,
+  type: string,
+  extra?: Record<string, unknown>,
+) =>
+  ctx.t.mutation(internal.notify.emailEvents.handleEmailEvent, {
+    id: id as EmailId,
+    event: makeEvent(type, extra),
+  });
+
+const getDel = (ctx: TestSetup, id: Id<"notificationDeliveries">) =>
+  ctx.t.run((c) => c.db.get("notificationDeliveries", id));
+
+const allAudits = (ctx: TestSetup) =>
+  ctx.t.run((c) => c.db.query("auditEvents").collect());
+
+const resetPending = (ctx: TestSetup, id: Id<"notifications">) =>
+  ctx.t.run((c) =>
+    c.db.patch("notifications", id, {
+      status: "pending",
+      attempts: 0,
+      nextAttemptAt: 0,
+      sentAt: undefined,
+    }),
+  );
+
+const delRowsFor = (ctx: TestSetup, notificationId: Id<"notifications">) =>
+  ctx.t.run((c) =>
+    c.db
+      .query("notificationDeliveries")
+      .withIndex("by_notification", (q) =>
+        q.eq("notificationId", notificationId),
+      )
+      .collect(),
+  );
+
+const markSent = (ctx: TestSetup, emailIdValue: string, resendId: string) =>
+  ctx.t.run((c) =>
+    c.runMutation(components.resend.lib.updateManualEmail, {
+      emailId: emailIdValue,
+      status: "sent",
+      resendId,
+    }),
+  );
+
+const signedHeaders = (id: string, body: string, when = new Date()) => ({
+  "content-type": "application/json",
+  "svix-id": id,
+  "svix-timestamp": String(Math.floor(when.getTime() / 1000)),
+  "svix-signature": new Webhook(VALID_WEBHOOK_SECRET).sign(id, when, body),
+});
+
+const postHook = (ctx: TestSetup, init: RequestInit) =>
+  ctx.t.fetch("/resend-webhook", { method: "POST", ...init });
 
 describe("Phase 7 Resend delivery-event webhook", () => {
   test("sent, delivered, and delivery_delayed update provider status without auditing", async () => {
     const ctx = await setupUsers();
-    const { organizationId, notificationId } = await createFixture(ctx);
+    const { orgId, notifId } = await createFixture(ctx);
 
-    const cases = [
+    for (const [eventType, expectedStatus] of [
       ["email.sent", "sent"],
       ["email.delivered", "delivered"],
       ["email.delivery_delayed", "delivery_delayed"],
-    ] as const;
-
-    for (const [eventType, expectedStatus] of cases) {
-      const providerMessageId = `re_${expectedStatus}`;
-      const deliveryId = await addDelivery(
-        ctx,
-        organizationId,
-        notificationId,
-        providerMessageId,
-      );
+    ] as const) {
+      const msgId = `re_${expectedStatus}`;
+      const delId = await addDelivery(ctx, orgId, notifId, msgId);
       const before = Date.now();
-      const result = await ctx.t.mutation(
-        internal.notify.emailEvents.handleEmailEvent,
-        {
-          id: emailId(providerMessageId),
-          event: makeEvent(eventType),
-        },
-      );
+      const result = await sendEv(ctx, msgId, eventType);
       const after = Date.now();
 
-      expect(result).toEqual({
-        updated: 1,
-        providerStatus: expectedStatus,
-      });
-      const row = await ctx.t.run((c) =>
-        c.db.get("notificationDeliveries", deliveryId),
-      );
+      expect(result).toEqual({ updated: 1, providerStatus: expectedStatus });
+      const row = await getDel(ctx, delId);
       expect(row).toMatchObject({
         status: "sent",
-        providerMessageId,
+        providerMessageId: msgId,
         providerStatus: expectedStatus,
       });
       expect(row?.error).toBeUndefined();
@@ -157,232 +162,143 @@ describe("Phase 7 Resend delivery-event webhook", () => {
       expect(row?.providerStatusUpdatedAt).toBeLessThanOrEqual(after);
     }
 
-    const audits = await ctx.t.run((c) => c.db.query("auditEvents").collect());
-    expect(audits).toEqual([]);
+    expect(await allAudits(ctx)).toEqual([]);
   });
 
   test("engagement events are ignored and do not overwrite provider status", async () => {
     const ctx = await setupUsers();
-    const { organizationId, notificationId } = await createFixture(ctx);
-
-    const untouchedId = await addDelivery(
-      ctx,
-      organizationId,
-      notificationId,
-      "re_untouched",
-    );
-    const untouchedResult = await ctx.t.mutation(
-      internal.notify.emailEvents.handleEmailEvent,
-      {
-        id: emailId("re_untouched"),
-        event: makeEvent("email.opened", {
-          open: {
-            ipAddress: "127.0.0.1",
-            timestamp: "2026-12-21T00:00:00.000Z",
-            userAgent: "test-agent",
-          },
-        }),
+    const { orgId, notifId } = await createFixture(ctx);
+    const openPayload = {
+      open: {
+        ipAddress: "127.0.0.1",
+        timestamp: "2026-12-21T00:00:00.000Z",
+        userAgent: "test-agent",
       },
-    );
-    expect(untouchedResult).toEqual({ updated: 0, ignored: true });
-    const untouched = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", untouchedId),
-    );
+    };
+
+    const untouchedId = await addDelivery(ctx, orgId, notifId, "re_untouched");
+    expect(
+      await sendEv(ctx, "re_untouched", "email.opened", openPayload),
+    ).toEqual({
+      updated: 0,
+      ignored: true,
+    });
+    const untouched = await getDel(ctx, untouchedId);
     expect(untouched).toMatchObject({ status: "sent" });
     expect(untouched?.providerStatus).toBeUndefined();
     expect(untouched?.providerStatusUpdatedAt).toBeUndefined();
 
     const deliveredId = await addDelivery(
       ctx,
-      organizationId,
-      notificationId,
+      orgId,
+      notifId,
       "re_open_after_delivered",
     );
-    await ctx.t.mutation(internal.notify.emailEvents.handleEmailEvent, {
-      id: emailId("re_open_after_delivered"),
-      event: makeEvent("email.delivered"),
-    });
-    const before = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", deliveredId),
-    );
+    await sendEv(ctx, "re_open_after_delivered", "email.delivered");
+    const before = await getDel(ctx, deliveredId);
     expect(before?.providerStatus).toBe("delivered");
 
-    const openedResult = await ctx.t.mutation(
-      internal.notify.emailEvents.handleEmailEvent,
-      {
-        id: emailId("re_open_after_delivered"),
-        event: makeEvent("email.opened", {
-          open: {
-            ipAddress: "127.0.0.1",
-            timestamp: "2026-12-21T00:00:00.000Z",
-            userAgent: "test-agent",
-          },
-        }),
-      },
-    );
-    expect(openedResult).toEqual({ updated: 0, ignored: true });
+    expect(
+      await sendEv(ctx, "re_open_after_delivered", "email.opened", openPayload),
+    ).toEqual({ updated: 0, ignored: true });
+    expect(
+      await sendEv(ctx, "re_open_after_delivered", "email.clicked", {
+        click: {
+          ipAddress: "127.0.0.1",
+          link: "https://example.test",
+          timestamp: "2026-12-21T00:00:00.000Z",
+          userAgent: "test-agent",
+        },
+      }),
+    ).toEqual({ updated: 0, ignored: true });
 
-    const clickedResult = await ctx.t.mutation(
-      internal.notify.emailEvents.handleEmailEvent,
-      {
-        id: emailId("re_open_after_delivered"),
-        event: makeEvent("email.clicked", {
-          click: {
-            ipAddress: "127.0.0.1",
-            link: "https://example.test",
-            timestamp: "2026-12-21T00:00:00.000Z",
-            userAgent: "test-agent",
-          },
-        }),
-      },
-    );
-    expect(clickedResult).toEqual({ updated: 0, ignored: true });
-
-    const after = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", deliveredId),
-    );
-    expect(after?.providerStatus).toBe("delivered");
-    expect(after?.providerStatusUpdatedAt).toBe(
-      before?.providerStatusUpdatedAt,
-    );
-    expect(after?.status).toBe("sent");
-    const audits = await ctx.t.run((c) => c.db.query("auditEvents").collect());
-    expect(audits).toEqual([]);
+    expect(await getDel(ctx, deliveredId)).toMatchObject({
+      providerStatus: "delivered",
+      providerStatusUpdatedAt: before?.providerStatusUpdatedAt,
+      status: "sent",
+    });
+    expect(await allAudits(ctx)).toEqual([]);
   });
 
   test("provider status is monotonic and terminal failures ignore later events", async () => {
     const ctx = await setupUsers();
-    const { organizationId, notificationId } = await createFixture(ctx);
-    const deliveryId = await addDelivery(
-      ctx,
-      organizationId,
-      notificationId,
-      "re_ordered",
-    );
-    const send = (type: string, extra: Record<string, unknown> = {}) =>
-      ctx.t.mutation(internal.notify.emailEvents.handleEmailEvent, {
-        id: emailId("re_ordered"),
-        event: makeEvent(type, extra),
-      });
-    const bounceData = {
-      bounce: {
-        type: "permanent",
-        message: "Mailbox does not exist",
-        subType: "no_detail",
-      },
-    };
+    const { orgId, notifId } = await createFixture(ctx);
+    const delId = await addDelivery(ctx, orgId, notifId, "re_ordered");
+    const send = (type: string, extra?: Record<string, unknown>) =>
+      sendEv(ctx, "re_ordered", type, extra);
+    const bounce = bouncePayload("Mailbox does not exist");
 
     expect(await send("email.delivered")).toEqual({
       updated: 1,
       providerStatus: "delivered",
     });
-    // Out-of-order lower-rank events do not regress providerStatus.
-    expect(await send("email.sent")).toEqual({
-      updated: 0,
-      providerStatus: "sent",
-    });
-    expect(await send("email.delivery_delayed")).toEqual({
-      updated: 0,
-      providerStatus: "delivery_delayed",
-    });
-    // Equal-rank replay is deduped.
-    expect(await send("email.delivered")).toEqual({
-      updated: 0,
-      providerStatus: "delivered",
-    });
-    // Complaint upgrades delivered.
+    for (const [type, providerStatus] of [
+      ["email.sent", "sent"],
+      ["email.delivery_delayed", "delivery_delayed"],
+      ["email.delivered", "delivered"],
+    ] as const) {
+      expect(await send(type)).toEqual({ updated: 0, providerStatus });
+    }
+
     expect(await send("email.complained")).toEqual({
       updated: 1,
       providerStatus: "complained",
     });
-    expect(await send("email.delivered")).toEqual({
-      updated: 0,
-      providerStatus: "delivered",
-    });
-    expect(await send("email.complained")).toEqual({
-      updated: 0,
-      providerStatus: "complained",
-    });
-    const complained = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", deliveryId),
-    );
+    for (const [type, providerStatus] of [
+      ["email.delivered", "delivered"],
+      ["email.complained", "complained"],
+    ] as const) {
+      expect(await send(type)).toEqual({ updated: 0, providerStatus });
+    }
+    const complained = await getDel(ctx, delId);
     expect(complained).toMatchObject({
       status: "sent",
       providerStatus: "complained",
     });
     expect(complained?.error).toBeUndefined();
 
-    // Bounce upgrades complaint and is terminal.
-    expect(await send("email.bounced", bounceData)).toEqual({
+    expect(await send("email.bounced", bounce)).toEqual({
       updated: 1,
       providerStatus: "bounced",
     });
-    expect(await send("email.delivered")).toEqual({
-      updated: 0,
-      providerStatus: "delivered",
-    });
-    expect(await send("email.sent")).toEqual({
-      updated: 0,
-      providerStatus: "sent",
-    });
-    expect(await send("email.delivery_delayed")).toEqual({
-      updated: 0,
-      providerStatus: "delivery_delayed",
-    });
-    expect(await send("email.complained")).toEqual({
-      updated: 0,
-      providerStatus: "complained",
-    });
-    expect(
-      await send("email.failed", { failed: { reason: "late failure" } }),
-    ).toEqual({ updated: 0, providerStatus: "failed" });
-    expect(await send("email.bounced", bounceData)).toEqual({
-      updated: 0,
-      providerStatus: "bounced",
-    });
+    for (const [type, providerStatus, extra] of [
+      ["email.delivered", "delivered", undefined],
+      ["email.sent", "sent", undefined],
+      ["email.delivery_delayed", "delivery_delayed", undefined],
+      ["email.complained", "complained", undefined],
+      ["email.failed", "failed", { failed: { reason: "late failure" } }],
+      ["email.bounced", "bounced", bounce],
+    ] as const) {
+      expect(await send(type, extra)).toEqual({ updated: 0, providerStatus });
+    }
 
-    const finalRow = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", deliveryId),
-    );
-    expect(finalRow).toMatchObject({
+    expect(await getDel(ctx, delId)).toMatchObject({
       status: "failed",
       error: "Email bounced",
       providerStatus: "bounced",
     });
 
-    const audits = await ctx.t.run((c) => c.db.query("auditEvents").collect());
+    const audits = await allAudits(ctx);
     expect(audits).toHaveLength(2);
-    expect(audits.map((audit) => audit.action).sort()).toEqual([
+    expect(audits.map((a) => a.action).sort()).toEqual([
       "notification.emailBounced",
       "notification.emailComplained",
     ]);
     for (const audit of audits) {
-      expect(audit.targetId).toBe(String(deliveryId));
-      const expectedStatus =
+      expect(audit.targetId).toBe(String(delId));
+      const expected =
         audit.action === "notification.emailBounced" ? "bounced" : "complained";
-      expect(audit.details).toBe(`providerStatus=${expectedStatus}`);
+      expect(audit.details).toBe(`providerStatus=${expected}`);
       expect(audit.details).not.toMatch(/resend\.dev|Test notification/);
     }
   });
 
   test("multiple deliveries skip rows with a higher current rank", async () => {
     const ctx = await setupUsers();
-    const { organizationId, notificationId } = await createFixture(ctx);
-    const providerMessageId = "re_mixed_rank";
-    const firstId = await addDelivery(
-      ctx,
-      organizationId,
-      notificationId,
-      providerMessageId,
-      1,
-    );
-    const secondId = await addDelivery(
-      ctx,
-      organizationId,
-      notificationId,
-      providerMessageId,
-      2,
-    );
+    const { orgId, notifId } = await createFixture(ctx);
+    const msgId = "re_mixed_rank";
+    const firstId = await addDelivery(ctx, orgId, notifId, msgId, 1);
+    const secondId = await addDelivery(ctx, orgId, notifId, msgId, 2);
     await ctx.t.run((c) =>
       c.db.patch("notificationDeliveries", secondId, {
         providerStatus: "delivered",
@@ -390,92 +306,52 @@ describe("Phase 7 Resend delivery-event webhook", () => {
       }),
     );
 
-    const sentResult = await ctx.t.mutation(
-      internal.notify.emailEvents.handleEmailEvent,
-      {
-        id: emailId(providerMessageId),
-        event: makeEvent("email.sent"),
-      },
-    );
-    expect(sentResult).toEqual({ updated: 1, providerStatus: "sent" });
-    const first = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", firstId),
-    );
-    expect(first?.providerStatus).toBe("sent");
-    const second = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", secondId),
-    );
-    expect(second).toMatchObject({
+    expect(await sendEv(ctx, msgId, "email.sent")).toEqual({
+      updated: 1,
+      providerStatus: "sent",
+    });
+    expect((await getDel(ctx, firstId))?.providerStatus).toBe("sent");
+    expect(await getDel(ctx, secondId)).toMatchObject({
       providerStatus: "delivered",
       providerStatusUpdatedAt: 123,
     });
 
-    const failedResult = await ctx.t.mutation(
-      internal.notify.emailEvents.handleEmailEvent,
-      {
-        id: emailId(providerMessageId),
-        event: makeEvent("email.failed", {
-          failed: { reason: "Mailbox unavailable" },
-        }),
-      },
-    );
-    expect(failedResult).toEqual({ updated: 2, providerStatus: "failed" });
-    const duplicateFailed = await ctx.t.mutation(
-      internal.notify.emailEvents.handleEmailEvent,
-      {
-        id: emailId(providerMessageId),
-        event: makeEvent("email.failed", {
-          failed: { reason: "Mailbox unavailable" },
-        }),
-      },
-    );
-    expect(duplicateFailed).toEqual({
+    const failExtra = { failed: { reason: "Mailbox unavailable" } };
+    expect(await sendEv(ctx, msgId, "email.failed", failExtra)).toEqual({
+      updated: 2,
+      providerStatus: "failed",
+    });
+    expect(await sendEv(ctx, msgId, "email.failed", failExtra)).toEqual({
       updated: 0,
       providerStatus: "failed",
     });
 
-    const audits = await ctx.t.run((c) => c.db.query("auditEvents").collect());
+    const audits = await allAudits(ctx);
     expect(audits).toHaveLength(2);
-    expect(new Set(audits.map((audit) => audit.targetId))).toEqual(
+    expect(new Set(audits.map((a) => a.targetId))).toEqual(
       new Set([String(firstId), String(secondId)]),
     );
-    expect(
-      audits.every((audit) => audit.action === "notification.emailFailed"),
-    ).toBe(true);
+    expect(audits.every((a) => a.action === "notification.emailFailed")).toBe(
+      true,
+    );
   });
 
   test("bounced, failed, and complained update deliveries and audit correctly", async () => {
     const ctx = await setupUsers();
-    const { organizationId, notificationId } = await createFixture(ctx);
+    const { orgId, notifId } = await createFixture(ctx);
 
-    const bouncedId = await addDelivery(
-      ctx,
-      organizationId,
-      notificationId,
-      "re_bounced",
-    );
+    const bouncedId = await addDelivery(ctx, orgId, notifId, "re_bounced");
     const beforeBounce = Date.now();
-    const bounceResult = await ctx.t.mutation(
-      internal.notify.emailEvents.handleEmailEvent,
-      {
-        id: emailId("re_bounced"),
-        event: makeEvent("email.bounced", {
-          bounce: {
-            type: "permanent",
-            message: "Mailbox does not exist",
-            subType: "no_detail",
-          },
-        }),
-      },
-    );
+    expect(
+      await sendEv(
+        ctx,
+        "re_bounced",
+        "email.bounced",
+        bouncePayload("Mailbox does not exist"),
+      ),
+    ).toEqual({ updated: 1, providerStatus: "bounced" });
     const afterBounce = Date.now();
-    expect(bounceResult).toEqual({
-      updated: 1,
-      providerStatus: "bounced",
-    });
-    const bounced = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", bouncedId),
-    );
+    const bounced = await getDel(ctx, bouncedId);
     expect(bounced).toMatchObject({
       status: "failed",
       error: "Email bounced",
@@ -486,29 +362,13 @@ describe("Phase 7 Resend delivery-event webhook", () => {
     );
     expect(bounced?.providerStatusUpdatedAt).toBeLessThanOrEqual(afterBounce);
 
-    const failedId = await addDelivery(
-      ctx,
-      organizationId,
-      notificationId,
-      "re_failed",
-      2,
-    );
-    const failedResult = await ctx.t.mutation(
-      internal.notify.emailEvents.handleEmailEvent,
-      {
-        id: emailId("re_failed"),
-        event: makeEvent("email.failed", {
-          failed: { reason: "Mailbox unavailable" },
-        }),
-      },
-    );
-    expect(failedResult).toEqual({
-      updated: 1,
-      providerStatus: "failed",
-    });
-    const failed = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", failedId),
-    );
+    const failedId = await addDelivery(ctx, orgId, notifId, "re_failed", 2);
+    expect(
+      await sendEv(ctx, "re_failed", "email.failed", {
+        failed: { reason: "Mailbox unavailable" },
+      }),
+    ).toEqual({ updated: 1, providerStatus: "failed" });
+    const failed = await getDel(ctx, failedId);
     expect(failed).toMatchObject({
       status: "failed",
       error: "Mailbox unavailable",
@@ -516,65 +376,39 @@ describe("Phase 7 Resend delivery-event webhook", () => {
     });
     expect(failed?.providerStatusUpdatedAt).toBeGreaterThan(0);
 
-    const longFailedId = await addDelivery(
-      ctx,
-      organizationId,
-      notificationId,
-      "re_failed_long",
-      3,
-    );
-    const longReason = "x".repeat(700);
-    await ctx.t.mutation(internal.notify.emailEvents.handleEmailEvent, {
-      id: emailId("re_failed_long"),
-      event: makeEvent("email.failed", {
-        failed: { reason: longReason },
-      }),
+    const longId = await addDelivery(ctx, orgId, notifId, "re_failed_long", 3);
+    await sendEv(ctx, "re_failed_long", "email.failed", {
+      failed: { reason: "x".repeat(700) },
     });
-    const longFailed = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", longFailedId),
-    );
-    expect(longFailed?.error).toBe("x".repeat(500));
+    expect((await getDel(ctx, longId))?.error).toBe("x".repeat(500));
 
-    const defaultFailedId = await addDelivery(
+    const defId = await addDelivery(
       ctx,
-      organizationId,
-      notificationId,
+      orgId,
+      notifId,
       "re_failed_default",
       4,
     );
-    await ctx.t.mutation(internal.notify.emailEvents.handleEmailEvent, {
-      id: emailId("re_failed_default"),
-      event: makeEvent("email.failed", { failed: { reason: "   " } }),
+    await sendEv(ctx, "re_failed_default", "email.failed", {
+      failed: { reason: "   " },
     });
-    const defaultFailed = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", defaultFailedId),
-    );
-    expect(defaultFailed).toMatchObject({
+    expect(await getDel(ctx, defId)).toMatchObject({
       status: "failed",
       error: "Email failed",
     });
 
     const complainedId = await addDelivery(
       ctx,
-      organizationId,
-      notificationId,
+      orgId,
+      notifId,
       "re_complained",
       5,
     );
-    const complainedResult = await ctx.t.mutation(
-      internal.notify.emailEvents.handleEmailEvent,
-      {
-        id: emailId("re_complained"),
-        event: makeEvent("email.complained"),
-      },
-    );
-    expect(complainedResult).toEqual({
+    expect(await sendEv(ctx, "re_complained", "email.complained")).toEqual({
       updated: 1,
       providerStatus: "complained",
     });
-    const complained = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", complainedId),
-    );
+    const complained = await getDel(ctx, complainedId);
     expect(complained).toMatchObject({
       status: "sent",
       providerStatus: "complained",
@@ -582,42 +416,24 @@ describe("Phase 7 Resend delivery-event webhook", () => {
     expect(complained?.error).toBeUndefined();
     expect(complained?.providerStatusUpdatedAt).toBeGreaterThan(0);
 
-    const audits = await ctx.t.run((c) => c.db.query("auditEvents").collect());
+    const audits = await allAudits(ctx);
     expect(audits).toHaveLength(5);
     const byTarget = new Map(audits.map((a) => [a.targetId, a]));
-    expect(byTarget.get(String(bouncedId))).toMatchObject({
-      organizationId,
-      action: "notification.emailBounced",
-      targetType: "notificationDelivery",
-      targetId: String(bouncedId),
-      details: "providerStatus=bounced",
-    });
-    expect(byTarget.get(String(failedId))).toMatchObject({
-      organizationId,
-      action: "notification.emailFailed",
-      targetType: "notificationDelivery",
-      targetId: String(failedId),
-      details: "providerStatus=failed",
-    });
-    expect(byTarget.get(String(longFailedId))).toMatchObject({
-      organizationId,
-      action: "notification.emailFailed",
-      targetType: "notificationDelivery",
-      details: "providerStatus=failed",
-    });
-    expect(byTarget.get(String(defaultFailedId))).toMatchObject({
-      organizationId,
-      action: "notification.emailFailed",
-      targetType: "notificationDelivery",
-      details: "providerStatus=failed",
-    });
-    expect(byTarget.get(String(complainedId))).toMatchObject({
-      organizationId,
-      action: "notification.emailComplained",
-      targetType: "notificationDelivery",
-      targetId: String(complainedId),
-      details: "providerStatus=complained",
-    });
+    for (const [id, action, status] of [
+      [bouncedId, "notification.emailBounced", "bounced"],
+      [failedId, "notification.emailFailed", "failed"],
+      [longId, "notification.emailFailed", "failed"],
+      [defId, "notification.emailFailed", "failed"],
+      [complainedId, "notification.emailComplained", "complained"],
+    ] as const) {
+      expect(byTarget.get(String(id))).toMatchObject({
+        organizationId: orgId,
+        action,
+        targetType: "notificationDelivery",
+        targetId: String(id),
+        details: `providerStatus=${status}`,
+      });
+    }
     for (const audit of audits) {
       expect(audit.details).not.toContain("resend.dev");
       expect(audit.details).not.toContain("Test notification");
@@ -626,78 +442,51 @@ describe("Phase 7 Resend delivery-event webhook", () => {
 
   test("unknown providerMessageId updates nothing and writes no audit", async () => {
     const ctx = await setupUsers();
-    const result = await ctx.t.mutation(
-      internal.notify.emailEvents.handleEmailEvent,
-      {
-        id: emailId("re_missing"),
-        event: makeEvent("email.bounced", {
-          bounce: {
-            type: "permanent",
-            message: "Unknown recipient",
-            subType: "no_detail",
-          },
-        }),
-      },
-    );
-    expect(result).toEqual({ updated: 0, providerStatus: "bounced" });
-    const audits = await ctx.t.run((c) => c.db.query("auditEvents").collect());
-    expect(audits).toEqual([]);
+    expect(
+      await sendEv(
+        ctx,
+        "re_missing",
+        "email.bounced",
+        bouncePayload("Unknown recipient"),
+      ),
+    ).toEqual({ updated: 0, providerStatus: "bounced" });
+    expect(await allAudits(ctx)).toEqual([]);
   });
 
   test("multiple deliveries with the same providerMessageId all update", async () => {
     const ctx = await setupUsers();
-    const { organizationId, notificationId } = await createFixture(ctx);
-    const providerMessageId = "re_shared";
-    const firstId = await addDelivery(
-      ctx,
-      organizationId,
-      notificationId,
-      providerMessageId,
-      1,
-    );
-    const secondId = await addDelivery(
-      ctx,
-      organizationId,
-      notificationId,
-      providerMessageId,
-      2,
-    );
+    const { orgId, notifId } = await createFixture(ctx);
+    const msgId = "re_shared";
+    const firstId = await addDelivery(ctx, orgId, notifId, msgId, 1);
+    const secondId = await addDelivery(ctx, orgId, notifId, msgId, 2);
 
-    const result = await ctx.t.mutation(
-      internal.notify.emailEvents.handleEmailEvent,
-      {
-        id: emailId(providerMessageId),
-        event: makeEvent("email.bounced", {
-          bounce: {
-            type: "permanent",
-            message: "Domain not found",
-            subType: "no_detail",
-          },
-        }),
-      },
-    );
-    expect(result).toEqual({ updated: 2, providerStatus: "bounced" });
+    expect(
+      await sendEv(
+        ctx,
+        msgId,
+        "email.bounced",
+        bouncePayload("Domain not found"),
+      ),
+    ).toEqual({ updated: 2, providerStatus: "bounced" });
 
-    for (const deliveryId of [firstId, secondId]) {
-      const row = await ctx.t.run((c) =>
-        c.db.get("notificationDeliveries", deliveryId),
-      );
+    for (const id of [firstId, secondId]) {
+      const row = await getDel(ctx, id);
       expect(row).toMatchObject({
         status: "failed",
         error: "Email bounced",
         providerStatus: "bounced",
-        providerMessageId,
+        providerMessageId: msgId,
       });
       expect(row?.providerStatusUpdatedAt).toBeGreaterThan(0);
     }
-    const audits = await ctx.t.run((c) => c.db.query("auditEvents").collect());
+    const audits = await allAudits(ctx);
     expect(audits).toHaveLength(2);
     expect(new Set(audits.map((a) => a.targetId))).toEqual(
       new Set([String(firstId), String(secondId)]),
     );
     for (const audit of audits) {
       expect(audit).toMatchObject({
-        organizationId,
+        organizationId: orgId,
         action: "notification.emailBounced",
         targetType: "notificationDelivery",
         details: "providerStatus=bounced",
@@ -707,21 +496,19 @@ describe("Phase 7 Resend delivery-event webhook", () => {
 
   test("POST /resend-webhook returns generic 404 when unset and 413 for oversized content-length", async () => {
     const ctx = await setupUsers();
-    await withWebhookSecret(undefined, async () => {
-      const unconfigured = await ctx.t.fetch("/resend-webhook", {
-        method: "POST",
+    await withSecret(undefined, async () => {
+      const res = await postHook(ctx, {
         headers: { "content-type": "application/json" },
         body: "{}",
       });
-      expect(unconfigured.status).toBe(404);
-      const unconfiguredText = await unconfigured.text();
-      expect(unconfiguredText).toBe("Not found");
-      expect(unconfiguredText).not.toMatch(/resend|webhook|secret/i);
+      expect(res.status).toBe(404);
+      const text = await res.text();
+      expect(text).toBe("Not found");
+      expect(text).not.toMatch(/resend|webhook|secret/i);
     });
 
-    await withWebhookSecret(VALID_WEBHOOK_SECRET, async () => {
-      const tooLarge = await ctx.t.fetch("/resend-webhook", {
-        method: "POST",
+    await withSecret(VALID_WEBHOOK_SECRET, async () => {
+      const tooLarge = await postHook(ctx, {
         headers: {
           "content-type": "application/json",
           "content-length": "262145",
@@ -735,9 +522,8 @@ describe("Phase 7 Resend delivery-event webhook", () => {
 
   test("POST /resend-webhook returns generic 400 for bad signature with secret set after module load", async () => {
     const ctx = await setupUsers();
-    await withWebhookSecret(VALID_WEBHOOK_SECRET, async () => {
-      const bad = await ctx.t.fetch("/resend-webhook", {
-        method: "POST",
+    await withSecret(VALID_WEBHOOK_SECRET, async () => {
+      const bad = await postHook(ctx, {
         headers: {
           "content-type": "application/json",
           "svix-id": "msg_bad",
@@ -755,89 +541,49 @@ describe("Phase 7 Resend delivery-event webhook", () => {
 
   test("POST /resend-webhook accepts validly signed event and onEmailEvent updates delivery", async () => {
     const ctx = await setupUsers();
-    const { organizationId, notificationId } = await createFixture(ctx);
+    const { orgId, notifId } = await createFixture(ctx);
 
-    // Make the fixture notification due so the queue worker enqueues a Resend
-    // component email and records its providerMessageId on the delivery.
-    await ctx.t.run((c) =>
-      c.db.patch("notifications", notificationId, {
-        status: "pending",
-        attempts: 0,
-        nextAttemptAt: 0,
-        sentAt: undefined,
+    await resetPending(ctx, notifId);
+    expect(
+      await ctx.t.mutation(internal.notify.queue.deliverDueNotifications, {
+        now: Date.now(),
       }),
+    ).toMatchObject({ processed: 1, sent: 1 });
+    const delivery = (await delRowsFor(ctx, notifId)).find(
+      (r) => r.providerMessageId !== undefined,
     );
-    const delivered = await ctx.t.mutation(
-      internal.notify.queue.deliverDueNotifications,
-      { now: Date.now() },
-    );
-    expect(delivered).toMatchObject({ processed: 1, sent: 1 });
-    const delivery = await ctx.t.run(async (c) => {
-      const rows = await c.db
-        .query("notificationDeliveries")
-        .withIndex("by_notification", (q) =>
-          q.eq("notificationId", notificationId),
-        )
-        .collect();
-      return rows.find((row) => row.providerMessageId !== undefined);
-    });
-    const providerMessageId = delivery?.providerMessageId;
-    if (!delivery || !providerMessageId) {
-      throw new Error("missing provider message id");
-    }
+    const msgId = delivery?.providerMessageId;
+    if (!delivery || !msgId) throw new Error("missing provider message id");
 
-    // Mark the component email as sent with a provider resendId so the
-    // verified webhook finds it and invokes onEmailEvent.
     const resendId = "re_signed_webhook_1";
-    await ctx.t.run((c) =>
-      c.runMutation(components.resend.lib.updateManualEmail, {
-        emailId: providerMessageId,
-        status: "sent",
-        resendId,
-      }),
-    );
+    await markSent(ctx, msgId, resendId);
 
     const raw = JSON.stringify(
       makeEvent("email.delivered", { email_id: resendId }),
     );
-    const webhook = new Webhook(VALID_WEBHOOK_SECRET);
-    const webhookId = "msg_signed_1";
-    const timestamp = new Date();
-    const signature = webhook.sign(webhookId, timestamp, raw);
-
-    await withWebhookSecret(VALID_WEBHOOK_SECRET, async () => {
-      const response = await ctx.t.fetch("/resend-webhook", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "svix-id": webhookId,
-          "svix-timestamp": String(Math.floor(timestamp.getTime() / 1000)),
-          "svix-signature": signature,
-        },
+    await withSecret(VALID_WEBHOOK_SECRET, async () => {
+      const res = await postHook(ctx, {
+        headers: signedHeaders("msg_signed_1", raw),
         body: raw,
       });
-      expect(response.status).toBe(201);
+      expect(res.status).toBe(201);
     });
 
     await flushScheduledFunctions(ctx.t);
-
-    const updated = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", delivery._id),
-    );
+    const updated = await getDel(ctx, delivery._id);
     expect(updated).toMatchObject({
       providerStatus: "delivered",
       status: "sent",
     });
     expect(updated?.providerStatusUpdatedAt).toBeGreaterThan(0);
 
-    // Staff-only DTO exposes provider status fields for the same org.
     const dto = await ctx.tMaker.query(
       api.notify.queue.listNotificationDeliveries,
-      { organizationId, notificationId },
+      { organizationId: orgId, notificationId: notifId },
     );
     expect(dto).toHaveLength(1);
     expect(dto[0]).toMatchObject({
-      providerMessageId,
+      providerMessageId: msgId,
       providerStatus: "delivered",
     });
     expect(dto[0]?.providerStatusUpdatedAt).toBeGreaterThan(0);
@@ -848,56 +594,31 @@ describe("Phase 7 Resend delivery-event webhook", () => {
   test("POST /resend-webhook caps actual streamed body regardless of content-length header", async () => {
     const ctx = await setupUsers();
     const oversized = "x".repeat(262_145);
-    const scenarios: Array<{ label: string; init: RequestInit }> = [
-      {
-        label: "absent content-length",
-        init: {
-          method: "POST",
-          headers: { "content-type": "application/json" },
+    const hdrs = (extra: Record<string, string> = {}) => ({
+      "content-type": "application/json",
+      ...extra,
+    });
+    const scenarios: Array<[string, RequestInit]> = [
+      ["absent content-length", { headers: hdrs(), body: oversized }],
+      [
+        "malformed content-length",
+        {
+          headers: hdrs({ "content-length": "not-a-number" }),
           body: oversized,
         },
-      },
-      {
-        label: "malformed content-length",
-        init: {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "content-length": "not-a-number",
-          },
-          body: oversized,
-        },
-      },
-      {
-        label: "negative content-length",
-        init: {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "content-length": "-1",
-          },
-          body: oversized,
-        },
-      },
-      {
-        label: "understated content-length",
-        init: {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "content-length": "1",
-          },
-          body: oversized,
-        },
-      },
-      {
-        label: "chunked stream",
-        init: {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "transfer-encoding": "chunked",
-          },
+      ],
+      [
+        "negative content-length",
+        { headers: hdrs({ "content-length": "-1" }), body: oversized },
+      ],
+      [
+        "understated content-length",
+        { headers: hdrs({ "content-length": "1" }), body: oversized },
+      ],
+      [
+        "chunked stream",
+        {
+          headers: hdrs({ "transfer-encoding": "chunked" }),
           body: new ReadableStream({
             start(controller) {
               controller.enqueue(new TextEncoder().encode(oversized));
@@ -906,105 +627,69 @@ describe("Phase 7 Resend delivery-event webhook", () => {
           }),
           duplex: "half",
         } as RequestInit,
-      },
+      ],
     ];
-    await withWebhookSecret(VALID_WEBHOOK_SECRET, async () => {
-      for (const scenario of scenarios) {
-        const response = await ctx.t.fetch("/resend-webhook", scenario.init);
-        expect(response.status, scenario.label).toBe(413);
-        expect(await response.text(), scenario.label).toBe("Payload too large");
+    await withSecret(VALID_WEBHOOK_SECRET, async () => {
+      for (const [label, init] of scenarios) {
+        const res = await postHook(ctx, init);
+        expect(res.status, label).toBe(413);
+        expect(await res.text(), label).toBe("Payload too large");
       }
     });
   });
 
   test("POST /resend-webhook returns generic 500 for post-verification internal failures", async () => {
     const ctx = await setupUsers();
-    const { organizationId, notificationId } = await createFixture(ctx);
-    await ctx.t.run((c) =>
-      c.db.patch("notifications", notificationId, {
-        status: "pending",
-        attempts: 0,
-        nextAttemptAt: 0,
-        sentAt: undefined,
-      }),
-    );
+    const { orgId, notifId } = await createFixture(ctx);
+    await resetPending(ctx, notifId);
     const now = Date.now();
-    const first = await ctx.t.mutation(
-      internal.notify.queue.deliverDueNotifications,
-      { now },
-    );
-    expect(first).toMatchObject({ sent: 1 });
-    const secondNotificationId = await ctx.t.run((c) =>
-      c.db.insert("notifications", {
-        organizationId,
-        recipientProfileId: ctx.makerId,
-        channel: "email",
-        templateKey: "booking.created",
-        eventType: "booking.created",
-        subject: "Second notification",
-        body: "Second body",
-        payload: JSON.stringify({
-          bookingTitle: "Second",
-          participantName: "Maker",
-          totalCents: 100,
-          kind: "event",
-        }),
-        status: "pending",
-        idempotencyKey: "resend-internal-failure-second",
-        fireAt: now,
-        nextAttemptAt: now,
-        attempts: 0,
+    expect(
+      await ctx.t.mutation(internal.notify.queue.deliverDueNotifications, {
+        now,
       }),
-    );
-    const second = await ctx.t.mutation(
-      internal.notify.queue.deliverDueNotifications,
-      { now: now + 1 },
-    );
-    expect(second).toMatchObject({ sent: 1 });
-    const providerIds = await ctx.t.run(async (c) => {
-      const deliveries: string[] = [];
-      for (const id of [notificationId, secondNotificationId]) {
-        const rows = await c.db
-          .query("notificationDeliveries")
-          .withIndex("by_notification", (q) => q.eq("notificationId", id))
-          .collect();
-        for (const row of rows) {
-          if (row.providerMessageId) deliveries.push(row.providerMessageId);
-        }
-      }
-      return deliveries;
+    ).toMatchObject({ sent: 1 });
+    const secondId = await insertNotification(ctx, {
+      organizationId: orgId,
+      subject: "Second notification",
+      body: "Second body",
+      payload: JSON.stringify({
+        bookingTitle: "Second",
+        participantName: "Maker",
+        totalCents: 100,
+        kind: "event",
+      }),
+      status: "pending",
+      idempotencyKey: "resend-internal-failure-second",
+      fireAt: now,
+      nextAttemptAt: now,
+      attempts: 0,
     });
+    expect(
+      await ctx.t.mutation(internal.notify.queue.deliverDueNotifications, {
+        now: now + 1,
+      }),
+    ).toMatchObject({ sent: 1 });
+
+    const providerIds = (
+      await Promise.all([delRowsFor(ctx, notifId), delRowsFor(ctx, secondId)])
+    )
+      .flat()
+      .map((r) => r.providerMessageId)
+      .filter((id): id is string => id !== undefined);
     expect(providerIds).toHaveLength(2);
+
     const duplicateResendId = "re_duplicate_internal_failure";
-    for (const emailIdValue of providerIds) {
-      await ctx.t.run((c) =>
-        c.runMutation(components.resend.lib.updateManualEmail, {
-          emailId: emailIdValue,
-          status: "sent",
-          resendId: duplicateResendId,
-        }),
-      );
-    }
+    for (const id of providerIds) await markSent(ctx, id, duplicateResendId);
     const raw = JSON.stringify(
       makeEvent("email.delivered", { email_id: duplicateResendId }),
     );
-    const webhook = new Webhook(VALID_WEBHOOK_SECRET);
-    const webhookId = "msg_internal_failure";
-    const timestamp = new Date();
-    const signature = webhook.sign(webhookId, timestamp, raw);
-    await withWebhookSecret(VALID_WEBHOOK_SECRET, async () => {
-      const response = await ctx.t.fetch("/resend-webhook", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "svix-id": webhookId,
-          "svix-timestamp": String(Math.floor(timestamp.getTime() / 1000)),
-          "svix-signature": signature,
-        },
+    await withSecret(VALID_WEBHOOK_SECRET, async () => {
+      const res = await postHook(ctx, {
+        headers: signedHeaders("msg_internal_failure", raw),
         body: raw,
       });
-      expect(response.status).toBe(500);
-      const text = await response.text();
+      expect(res.status).toBe(500);
+      const text = await res.text();
       expect(text).toBe("Webhook processing failed");
       expect(text).not.toMatch(/stack|resend|svix|duplicate|unique/i);
     });
@@ -1013,49 +698,31 @@ describe("Phase 7 Resend delivery-event webhook", () => {
 
   test("POST /resend-webhook rejects bodyless requests, validly-signed malformed JSON, and stale Svix timestamps with 400", async () => {
     const ctx = await setupUsers();
-    const webhook = new Webhook(VALID_WEBHOOK_SECRET);
-
-    await withWebhookSecret(VALID_WEBHOOK_SECRET, async () => {
-      const bodyless = await ctx.t.fetch("/resend-webhook", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-      });
-      expect(bodyless.status).toBe(400);
-      expect(await bodyless.text()).toBe("Invalid webhook request");
-
-      const badJson = "{not-json";
-      const badJsonId = "msg_signed_bad_json";
-      const nowDate = new Date();
-      const badJsonSig = webhook.sign(badJsonId, nowDate, badJson);
-      const badJsonRes = await ctx.t.fetch("/resend-webhook", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "svix-id": badJsonId,
-          "svix-timestamp": String(Math.floor(nowDate.getTime() / 1000)),
-          "svix-signature": badJsonSig,
-        },
-        body: badJson,
-      });
-      expect(badJsonRes.status).toBe(400);
-      expect(await badJsonRes.text()).toBe("Invalid webhook request");
-
-      const staleRaw = "{}";
-      const staleId = "msg_stale_ts";
-      const staleWhen = new Date(Date.now() - 10 * 60_000);
-      const staleSig = webhook.sign(staleId, staleWhen, staleRaw);
-      const staleRes = await ctx.t.fetch("/resend-webhook", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "svix-id": staleId,
-          "svix-timestamp": String(Math.floor(staleWhen.getTime() / 1000)),
-          "svix-signature": staleSig,
-        },
-        body: staleRaw,
-      });
-      expect(staleRes.status).toBe(400);
-      expect(await staleRes.text()).toBe("Invalid webhook request");
+    await withSecret(VALID_WEBHOOK_SECRET, async () => {
+      for (const [label, headers, body] of [
+        ["bodyless", { "content-type": "application/json" }, undefined],
+        [
+          "malformed json",
+          signedHeaders("msg_signed_bad_json", "{not-json"),
+          "{not-json",
+        ],
+        [
+          "stale ts",
+          signedHeaders(
+            "msg_stale_ts",
+            "{}",
+            new Date(Date.now() - 10 * 60_000),
+          ),
+          "{}",
+        ],
+      ] as const) {
+        const res = await postHook(ctx, {
+          headers,
+          ...(body !== undefined ? { body } : {}),
+        });
+        expect(res.status, label).toBe(400);
+        expect(await res.text(), label).toBe("Invalid webhook request");
+      }
     });
   });
 });

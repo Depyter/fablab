@@ -1,27 +1,17 @@
-// Pure HTTP security header and Content-Security-Policy helpers shared by
-// src/start.ts (Worker SSR/API responses) and unit tests. Uses only standard
-// Web APIs (crypto.getRandomValues, btoa, URL) so it runs identically on
-// Cloudflare workerd, Node, and Bun.
+// Pure HTTP security header and CSP helpers shared by src/start.ts and tests.
+// Uses only standard Web APIs so it runs identically on workerd, Node, Bun.
 
 export interface SecurityHeadersOptions {
-  /** Only emit Strict-Transport-Security on HTTPS requests (never localhost HTTP). */
   isHttps: boolean;
 }
 
 export interface ContentSecurityPolicyOptions {
-  /** Cryptographic per-request Base64 nonce stamped onto SSR scripts. */
   nonce: string;
-  /** True when serving over HTTPS (enables upgrade-insecure-requests in prod). */
   isHttps: boolean;
-  /**
-   * True in Vite dev mode: emits Content-Security-Policy-Report-Only so Vite
-   * HMR / React Fast Refresh inline preambles are audited without breaking dev.
-   */
   isDev: boolean;
   convexUrl?: string;
   convexSiteUrl?: string;
   posthogHost?: string;
-  /** True when PostHog telemetry is configured (VITE_POSTHOG_TOKEN non-empty). */
   posthogEnabled?: boolean;
 }
 
@@ -38,7 +28,6 @@ const POSTHOG_US_ORIGINS = [
   "https://us.i.posthog.com",
   "https://us-assets.i.posthog.com",
 ] as const;
-
 const POSTHOG_EU_ORIGINS = [
   "https://eu.i.posthog.com",
   "https://eu-assets.i.posthog.com",
@@ -52,41 +41,13 @@ const POSTHOG_ORIGIN_ALIASES: Readonly<Record<string, readonly string[]>> = {
   "https://eu.posthog.com": POSTHOG_EU_ORIGINS,
 };
 
-function resolvePostHogConnectOrigins(
-  posthogHost: string | undefined,
-  posthogEnabled: boolean,
-): string[] {
-  const trimmed = posthogHost?.trim();
-  // Relative reverse-proxy paths (e.g. "/ingest") are already covered by 'self'.
-  if (trimmed?.startsWith("/")) {
-    return [];
-  }
-  const parsed = parseHttpOrigin(trimmed);
-  if (parsed) {
-    const mapped = POSTHOG_ORIGIN_ALIASES[parsed.httpOrigin];
-    return mapped ? [...mapped] : [parsed.httpOrigin];
-  }
-  // posthog-js defaults to US Cloud when api_host is omitted/empty.
-  return posthogEnabled ? [...POSTHOG_US_ORIGINS] : [];
-}
-
-/** Generate a 128-bit cryptographic Base64 nonce via Web Crypto. */
-export function generateCspNonce(): string {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  let binary = "";
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
-  }
-  return btoa(binary);
-}
-
-function parseHttpOrigin(raw: string | undefined): {
+interface ParsedOrigin {
   httpOrigin: string;
   wsOrigin: string;
-} | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
+}
+
+function parseHttpOrigin(raw: string | undefined): ParsedOrigin | null {
+  const trimmed = raw?.trim();
   if (!trimmed) return null;
   let parsed: URL;
   try {
@@ -94,32 +55,42 @@ function parseHttpOrigin(raw: string | undefined): {
   } catch {
     return null;
   }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    return null;
-  }
-  const wsProtocol = parsed.protocol === "https:" ? "wss:" : "ws:";
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
   return {
     httpOrigin: parsed.origin,
-    wsOrigin: `${wsProtocol}//${parsed.host}`,
+    wsOrigin: `${parsed.protocol === "https:" ? "wss:" : "ws:"}//${parsed.host}`,
   };
 }
 
-function uniqueTokens(tokens: ReadonlyArray<string>): string[] {
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const token of tokens) {
-    if (!token || seen.has(token)) continue;
-    seen.add(token);
-    result.push(token);
+function resolvePostHogConnectOrigins(
+  posthogHost: string | undefined,
+  posthogEnabled: boolean,
+): string[] {
+  const trimmed = posthogHost?.trim();
+  if (trimmed?.startsWith("/")) return [];
+  const parsed = parseHttpOrigin(trimmed);
+  if (parsed) {
+    const mapped = POSTHOG_ORIGIN_ALIASES[parsed.httpOrigin];
+    return mapped ? [...mapped] : [parsed.httpOrigin];
   }
-  return result;
+  return posthogEnabled ? [...POSTHOG_US_ORIGINS] : [];
 }
 
-/**
- * Determine whether a request URL was served over HTTPS. Trusts only the
- * request URL protocol (Cloudflare terminates TLS and sets `https:` on
- * `request.url` directly, avoiding spoofable `x-forwarded-proto` headers).
- */
+/** Generate a 128-bit cryptographic Base64 nonce via Web Crypto. */
+export function generateCspNonce(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return btoa(String.fromCharCode(...bytes));
+}
+
+function uniqueTokens(tokens: ReadonlyArray<string>): string[] {
+  return [...new Set(tokens.filter((token) => token.length > 0))];
+}
+
+function matchesPrefix(path: string, prefix: string): boolean {
+  return path === prefix || path.startsWith(`${prefix}/`);
+}
+
+/** Trust only the request URL protocol (`https:`), never forwarded headers. */
 export function isHttpsRequestUrl(url: string): boolean {
   try {
     return new URL(url).protocol === "https:";
@@ -128,26 +99,15 @@ export function isHttpsRequestUrl(url: string): boolean {
   }
 }
 
-/**
- * Document/SSR requests outside `/api/` and `/_serverFn/` receive a per-request
- * CSP nonce header. API endpoints (`/api/auth/*`) and TanStack Start server
- * function RPCs (`/_serverFn/*`) still receive baseline security headers
- * without interfering with OAuth redirects or JSON payloads.
- */
+/** Apply document CSP only to GET/HEAD requests outside `/api` and `/_serverFn`. */
 export function shouldApplyDocumentCsp(request: Request): boolean {
   const method = request.method.toUpperCase();
   if (method !== "GET" && method !== "HEAD") return false;
   try {
     const pathname = new URL(request.url).pathname;
-    if (
-      pathname === "/api" ||
-      pathname.startsWith("/api/") ||
-      pathname === "/_serverFn" ||
-      pathname.startsWith("/_serverFn/")
-    ) {
-      return false;
-    }
-    return true;
+    return !["/api", "/_serverFn"].some((prefix) =>
+      matchesPrefix(pathname, prefix),
+    );
   } catch {
     return false;
   }
@@ -171,63 +131,25 @@ export function buildSecurityHeaders(
 }
 
 /**
- * Build a stack-aligned Content-Security-Policy tailored to TanStack Start,
- * React 19, next-themes, Radix UI, Google Fonts, Convex realtime + file
- * storage (images & video), and PostHog telemetry.
+ * Build a stack-aligned CSP for TanStack Start, React 19, next-themes, Radix,
+ * Google Fonts, Convex realtime/storage, and PostHog telemetry.
  */
 export function buildContentSecurityPolicy(
   options: ContentSecurityPolicyOptions,
 ): ContentSecurityPolicyHeader {
   const convex = parseHttpOrigin(options.convexUrl);
   const convexSite = parseHttpOrigin(options.convexSiteUrl);
+  const convexOrigins = [convex, convexSite].filter(
+    (origin): origin is ParsedOrigin => origin !== null,
+  );
   const posthogOrigins = resolvePostHogConnectOrigins(
     options.posthogHost,
     options.posthogEnabled ?? false,
   );
-
-  // Strict nonce-based script policy: `'strict-dynamic'` propagates trust to
-  // dynamically loaded Vite chunks / PostHog modules without loosening host
-  // allowlists in CSP2 fallback browsers.
-  const scriptSrc = uniqueTokens([
-    "'self'",
-    `'nonce-${options.nonce}'`,
-    "'strict-dynamic'",
-  ]);
-
-  // Radix UI positioning and calendar timeline slots rely on inline style
-  // attributes; keep script-src strictly nonce-gated while allowing inline
-  // styles and Google Fonts stylesheets.
-  const styleSrc = uniqueTokens([
-    "'self'",
-    "'unsafe-inline'",
-    GOOGLE_FONTS_STYLE_ORIGIN,
-  ]);
-
-  const fontSrc = uniqueTokens(["'self'", GOOGLE_FONTS_ASSET_ORIGIN, "data:"]);
-
-  const imgSrc = uniqueTokens([
-    "'self'",
-    "data:",
-    "blob:",
-    GOOGLE_AVATAR_ORIGIN,
-    ...(convex ? [convex.httpOrigin] : []),
-    ...(convexSite ? [convexSite.httpOrigin] : []),
-  ]);
-
-  // Chat messages and booking attachments render `<video>` elements backed by
-  // Convex storage URLs and local object-URL previews.
-  const mediaSrc = uniqueTokens([
-    "'self'",
-    "blob:",
-    ...(convex ? [convex.httpOrigin] : []),
-    ...(convexSite ? [convexSite.httpOrigin] : []),
-  ]);
-
-  const connectSrc = uniqueTokens([
-    "'self'",
-    ...(convex ? [convex.httpOrigin, convex.wsOrigin] : []),
-    ...(convexSite ? [convexSite.httpOrigin, convexSite.wsOrigin] : []),
-    ...posthogOrigins,
+  const httpOrigins = convexOrigins.map((origin) => origin.httpOrigin);
+  const connectOrigins = convexOrigins.flatMap((origin) => [
+    origin.httpOrigin,
+    origin.wsOrigin,
   ]);
 
   const directives = [
@@ -236,12 +158,34 @@ export function buildContentSecurityPolicy(
     "object-src 'none'",
     "frame-ancestors 'none'",
     "form-action 'self'",
-    `script-src ${scriptSrc.join(" ")}`,
-    `style-src ${styleSrc.join(" ")}`,
-    `font-src ${fontSrc.join(" ")}`,
-    `img-src ${imgSrc.join(" ")}`,
-    `media-src ${mediaSrc.join(" ")}`,
-    `connect-src ${connectSrc.join(" ")}`,
+    `script-src ${uniqueTokens([
+      "'self'",
+      `'nonce-${options.nonce}'`,
+      "'strict-dynamic'",
+    ]).join(" ")}`,
+    `style-src ${uniqueTokens([
+      "'self'",
+      "'unsafe-inline'",
+      GOOGLE_FONTS_STYLE_ORIGIN,
+    ]).join(" ")}`,
+    `font-src ${uniqueTokens([
+      "'self'",
+      GOOGLE_FONTS_ASSET_ORIGIN,
+      "data:",
+    ]).join(" ")}`,
+    `img-src ${uniqueTokens([
+      "'self'",
+      "data:",
+      "blob:",
+      GOOGLE_AVATAR_ORIGIN,
+      ...httpOrigins,
+    ]).join(" ")}`,
+    `media-src ${uniqueTokens(["'self'", "blob:", ...httpOrigins]).join(" ")}`,
+    `connect-src ${uniqueTokens([
+      "'self'",
+      ...connectOrigins,
+      ...posthogOrigins,
+    ]).join(" ")}`,
     "worker-src 'self' blob:",
     ...(options.isHttps && !options.isDev ? ["upgrade-insecure-requests"] : []),
   ];

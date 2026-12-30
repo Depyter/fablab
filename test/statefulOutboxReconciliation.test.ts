@@ -1,6 +1,5 @@
 // Stateful fast-check property test for multi-tick outbox ordering, dead-letter
-// state-lane blocking, pending-moderation effect suppression, and reconciliation
-// across bookings, occurrences, materials, and file claims.
+// state-lane blocking, pending-moderation effect suppression, and reconciliation.
 import { makeFunctionReference } from "convex/server";
 import * as fc from "fast-check";
 import { describe, expect, test, vi } from "vitest";
@@ -9,16 +8,20 @@ import type { Doc, Id } from "../convex/_generated/dataModel";
 import { claimGatewayFileIds } from "../convex/filesGateway/claims";
 import type { ReconciliationReport } from "../convex/reconciliation/service";
 import { withFakeClock } from "./clockHelper";
+import {
+  addMember,
+  createOrg,
+  DAY_MS,
+  HOUR_MS,
+  insertCleanFile,
+} from "./fixtures";
 import { flushScheduledFunctions, setupUsers } from "./helper";
 import { enableUnmoderatedTextForTests } from "./testEnv";
 
 enableUnmoderatedTextForTests();
 
-const HOUR = 3_600_000;
-const DAY = 86_400_000;
 const TICK_MS = 30_000;
 const PROCESS_LIMIT = 50;
-
 type DomainEventRow = Doc<"domainEvents">;
 
 const runReconciliationRef = makeFunctionReference<
@@ -32,23 +35,16 @@ const runReconciliationRef = makeFunctionReference<
   ReconciliationReport
 >("reconciliation:runReconciliation");
 
-function isSuccess(row: DomainEventRow): boolean {
-  return (
-    row.consumedAt > 0 && row.deadLetteredAt === undefined && row.attempts > 0
-  );
-}
+const isSuccess = (r: DomainEventRow) =>
+  r.consumedAt > 0 && r.deadLetteredAt === undefined && r.attempts > 0;
 
-function isDeadLettered(row: DomainEventRow): boolean {
-  return row.deadLetteredAt !== undefined;
-}
+const olderInLane = (a: DomainEventRow, b: DomainEventRow) =>
+  (a.sequence ?? 0) !== (b.sequence ?? 0)
+    ? (a.sequence ?? 0) < (b.sequence ?? 0)
+    : a._creationTime !== b._creationTime
+      ? a._creationTime < b._creationTime
+      : a._id < b._id;
 
-/**
- * Per-aggregate ordering invariants over one domainEvents snapshot:
- * - A successfully processed effect row implies every older effect row in the
- *   aggregate is terminal and every state row at or before its sequence
- *   succeeded (state-before-effect).
- * - A successfully processed state row implies no older state row is pending.
- */
 function assertOrdering(
   rows: Array<DomainEventRow>,
   archivedOrgId: Id<"organizations"> | undefined,
@@ -56,114 +52,83 @@ function assertOrdering(
 ): void {
   const groups = new Map<string, Array<DomainEventRow>>();
   for (const row of rows) {
-    if (archivedOrgId !== undefined && row.organizationId === archivedOrgId) {
+    if (archivedOrgId !== undefined && row.organizationId === archivedOrgId)
       continue;
-    }
     const key = `${row.aggregateType}:${row.aggregateId}`;
     const group = groups.get(key) ?? [];
     group.push(row);
     groups.set(key, group);
   }
-  const olderInLane = (a: DomainEventRow, b: DomainEventRow): boolean => {
-    const seqA = a.sequence ?? 0;
-    const seqB = b.sequence ?? 0;
-    if (seqA !== seqB) return seqA < seqB;
-    if (a._creationTime !== b._creationTime) {
-      return a._creationTime < b._creationTime;
-    }
-    return a._id < b._id;
-  };
   for (const group of groups.values()) {
-    const effects = group.filter((row) => row.lane !== "state");
-    const states = group.filter((row) => row.lane === "state");
+    const effects = group.filter((r) => r.lane !== "state");
+    const states = group.filter((r) => r.lane === "state");
     for (const row of effects) {
       if (!isSuccess(row)) continue;
       for (const older of effects) {
-        if (older._id === row._id || !olderInLane(older, row)) continue;
-        expect(
-          older.consumedAt,
-          `${where}: effect ${row.eventType}#${row.sequence ?? 0} ran before older effect ${older.eventType}#${older.sequence ?? 0}`,
-        ).toBeGreaterThan(0);
+        if (older._id !== row._id && olderInLane(older, row)) {
+          expect(
+            older.consumedAt,
+            `${where}: effect ${row.eventType}#${row.sequence ?? 0} ran before ${older.eventType}#${older.sequence ?? 0}`,
+          ).toBeGreaterThan(0);
+        }
       }
       for (const state of states) {
-        if ((state.sequence ?? 0) > (row.sequence ?? 0)) continue;
-        expect(
-          isSuccess(state),
-          `${where}: effect ${row.eventType}#${row.sequence ?? 0} ran before state ${state.eventType}#${state.sequence ?? 0} succeeded`,
-        ).toBe(true);
+        if ((state.sequence ?? 0) <= (row.sequence ?? 0)) {
+          expect(
+            isSuccess(state),
+            `${where}: effect ${row.eventType}#${row.sequence ?? 0} ran before state ${state.eventType}#${state.sequence ?? 0}`,
+          ).toBe(true);
+        }
       }
     }
     for (const row of states) {
       if (!isSuccess(row)) continue;
       for (const older of states) {
-        if (older._id === row._id || !olderInLane(older, row)) continue;
-        expect(
-          older.consumedAt,
-          `${where}: state ${row.eventType}#${row.sequence ?? 0} ran before older state ${older.eventType}#${older.sequence ?? 0}`,
-        ).toBeGreaterThan(0);
+        if (older._id !== row._id && olderInLane(older, row)) {
+          expect(
+            older.consumedAt,
+            `${where}: state ${row.eventType}#${row.sequence ?? 0} ran before ${older.eventType}#${older.sequence ?? 0}`,
+          ).toBeGreaterThan(0);
+        }
       }
     }
   }
 }
 
-type OutboxOp =
-  | { kind: "createJob"; qtyMilli: number }
-  | { kind: "approve"; ref: number }
-  | { kind: "pay"; ref: number; full: boolean }
-  | { kind: "cancel"; ref: number }
-  | { kind: "rescheduleOccurrence" }
-  | { kind: "tick" };
+const w = <T extends Record<string, unknown>>(
+  weight: number,
+  fields: { [K in keyof T]: fc.Arbitrary<T[K]> },
+) => ({ weight, arbitrary: fc.record(fields) });
 
-const opArb: fc.Arbitrary<OutboxOp> = fc.oneof(
-  {
-    weight: 2,
-    arbitrary: fc.record({
+const opsArb = fc.array(
+  fc.oneof(
+    w(2, {
       kind: fc.constant("createJob" as const),
       qtyMilli: fc.constantFrom(1_000, 2_000),
     }),
-  },
-  {
-    weight: 2,
-    arbitrary: fc.record({
+    w(2, {
       kind: fc.constant("approve" as const),
       ref: fc.integer({ min: 0, max: 5 }),
     }),
-  },
-  {
-    weight: 3,
-    arbitrary: fc.record({
+    w(3, {
       kind: fc.constant("pay" as const),
       ref: fc.integer({ min: 0, max: 5 }),
       full: fc.boolean(),
     }),
-  },
-  {
-    weight: 1,
-    arbitrary: fc.record({
+    w(1, {
       kind: fc.constant("cancel" as const),
       ref: fc.integer({ min: 0, max: 5 }),
     }),
-  },
-  {
-    weight: 1,
-    arbitrary: fc.record({
-      kind: fc.constant("rescheduleOccurrence" as const),
-    }),
-  },
-  {
-    weight: 3,
-    arbitrary: fc.record({
-      kind: fc.constant("tick" as const),
-    }),
-  },
+    w(1, { kind: fc.constant("rescheduleOccurrence" as const) }),
+    w(3, { kind: fc.constant("tick" as const) }),
+  ),
+  { minLength: 8, maxLength: 16 },
 );
-
-const opsArb = fc.array(opArb, { minLength: 8, maxLength: 16 });
 
 describe("stateful outbox ordering, moderation gating, and reconciliation", () => {
   test("interleaved multi-tick mutations, outbox processing, and reconciliation preserve ordering, zero leak while pending, dead-letter blocking, and zero drift", async () => {
-    const startClock = Date.now() + 30 * DAY;
-    const coverage = {
+    const startClock = Date.now() + 30 * DAY_MS;
+    const cov = {
       jobsCreated: 0,
       approved: 0,
       paidFull: 0,
@@ -180,28 +145,13 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
           let clock = startClock;
           vi.setSystemTime(clock);
           const ctx = await setupUsers();
+          const orgId = await createOrg(ctx, "Stateful Outbox Org");
+          await addMember(ctx, orgId, ctx.harleyId);
 
-          const createdOrg = await ctx.tMaker.mutation(
-            api.identity.organizations.createOrganization,
-            { name: "Stateful Outbox Org" },
-          );
-          const organizationId =
-            createdOrg.organizationId as Id<"organizations">;
-          await ctx.t.run((c) =>
-            c.db.insert("memberships", {
-              organizationId,
-              userProfileId: ctx.harleyId,
-              role: "member",
-              status: "active",
-            }),
-          );
-
-          // Real stocked material + real file claim so reconciliation exercises
-          // stock ledger AND fileClaims non-vacuously.
           const { materialId } = await ctx.tMaker.mutation(
             api.catalog.materials.createMaterial,
             {
-              organizationId,
+              organizationId: orgId,
               name: "Outbox Filament",
               category: "Filament",
               unit: "g",
@@ -213,7 +163,7 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
           const { resourceId } = await ctx.tMaker.mutation(
             api.catalog.resources.createResource,
             {
-              organizationId,
+              organizationId: orgId,
               name: "Outbox Printer",
               category: "printer",
               type: "machine",
@@ -221,35 +171,32 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
               quantityTotal: 2,
             },
           );
-          await ctx.t.run(async (c) => {
-            const storageId = await c.storage.store(
-              new Blob(["claim"], { type: "image/png" }),
-            );
-            const fileId = await c.db.insert("fileRecords", {
-              organizationId,
-              storageId,
-              originalName: "resource.png",
-              mimeType: "image/png",
-              status: "pending",
-              moderationStatus: "clean",
-              uploadedBy: ctx.makerId,
-            });
-            await claimGatewayFileIds(c, {
+          const { fileId } = await insertCleanFile(
+            ctx.t,
+            ctx.makerId,
+            "resource.png",
+            { organizationId: orgId },
+          );
+          await ctx.t.run((c) =>
+            claimGatewayFileIds(c, {
               fileIds: [fileId],
               claimedByType: "catalogResource",
               claimedById: String(resourceId),
               actorProfileId: ctx.makerId,
-              organizationId,
-            });
-          });
-
+              organizationId: orgId,
+            }),
+          );
           const { priceBookId } = await ctx.tMaker.mutation(
             api.catalog.priceBooks.createPriceBook,
-            { organizationId, name: "Outbox Book", currency: "PHP" },
+            {
+              organizationId: orgId,
+              name: "Outbox Book",
+              currency: "PHP",
+            },
           );
           await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
-            organizationId,
-            priceBookId: priceBookId as Id<"priceBooks">,
+            organizationId: orgId,
+            priceBookId,
             itemId: "ticket",
             kind: "flat",
             amountCents: 10_000,
@@ -257,40 +204,54 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
           const { eventTypeId } = await ctx.tMaker.mutation(
             api.events.eventTypes.createEventType,
             {
-              organizationId,
+              organizationId: orgId,
               name: "Outbox Event",
               slug: "outbox-event",
               description: "x",
               timeZone: "Asia/Manila",
               durationMinutes: 60,
               capacity: 10,
-              priceBookId: priceBookId as Id<"priceBooks">,
+              priceBookId,
             },
           );
 
-          const base = clock + 7 * DAY;
+          const base = clock + 7 * DAY_MS;
           let slotOffset = 0;
 
-          // 1. Seed a pending-moderation booking to prove zero notification
-          //    leak while moderationStatus === "pending" (only the notification
-          //    table is asserted below; chat messages are not queried here).
-          const pendingBooking = await ctx.tHarley.mutation(
-            api.bookings.bookings.createBooking,
-            {
-              organizationId,
+          const createJob = (
+            title: string,
+            startsAt: number,
+            quantityMilli: number,
+          ) =>
+            ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+              organizationId: orgId,
               kind: "service_job",
-              eventTypeId: eventTypeId as Id<"eventTypes">,
-              title: "Pending Moderation Booking",
+              eventTypeId,
+              title,
               description: "x",
               lines: [
                 {
                   itemId: "ticket",
-                  startsAt: base,
-                  endsAt: base + HOUR,
-                  materials: [{ materialId, quantityMilli: 1_000 }],
+                  startsAt,
+                  endsAt: startsAt + HOUR_MS,
+                  materials: [{ materialId, quantityMilli }],
                 },
               ],
-            },
+            });
+          const setStatus = (
+            bookingId: Id<"bookings">,
+            to: "approved" | "cancelled",
+          ) =>
+            ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
+              organizationId: orgId,
+              bookingId,
+              to,
+            });
+
+          const pendingBooking = await createJob(
+            "Pending Moderation Booking",
+            base,
+            1_000,
           );
           await ctx.t.run((c) =>
             c.db.patch("bookings", pendingBooking.bookingId, {
@@ -299,43 +260,37 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
           );
           slotOffset++;
 
-          // 2. Seed an occurrence + booking for reschedule/event-lane coverage.
           const mainOcc = await ctx.tMaker.mutation(
             api.events.occurrences.createOccurrence,
             {
-              organizationId,
-              eventTypeId: eventTypeId as Id<"eventTypes">,
-              startsAt: base + 2 * DAY,
-              endsAt: base + 2 * DAY + HOUR,
+              organizationId: orgId,
+              eventTypeId,
+              startsAt: base + 2 * DAY_MS,
+              endsAt: base + 2 * DAY_MS + HOUR_MS,
             },
           );
           const occBooking = await ctx.tHarley.mutation(
             api.bookings.bookings.createBooking,
             {
-              organizationId,
+              organizationId: orgId,
               kind: "event",
-              eventTypeId: eventTypeId as Id<"eventTypes">,
-              occurrenceId: mainOcc.occurrenceId as Id<"occurrences">,
+              eventTypeId,
+              occurrenceId: mainOcc.occurrenceId,
               title: "Main Occ Booking",
               description: "x",
               lines: [
                 {
                   itemId: "ticket",
-                  startsAt: base + 2 * DAY,
-                  endsAt: base + 2 * DAY + HOUR,
+                  startsAt: base + 2 * DAY_MS,
+                  endsAt: base + 2 * DAY_MS + HOUR_MS,
                 },
               ],
             },
           );
 
-          // 3. Seed an archived-org event to verify audited archived skip.
-          const archivedOrg = await ctx.tMaker.mutation(
-            api.identity.organizations.createOrganization,
-            { name: "Archived Outbox Org" },
-          );
-          const archivedOrgId =
-            archivedOrg.organizationId as Id<"organizations">;
-          await ctx.t.run(async (c) => {
+          const archivedOrgId = await createOrg(ctx, "Archived Outbox Org");
+          const deadAggId = "isolated-dead-occurrence";
+          const deadEffectId = await ctx.t.run(async (c) => {
             await c.db.patch("organizations", archivedOrgId, {
               status: "archived",
             });
@@ -349,15 +304,8 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
               attempts: 0,
               nextAttemptAt: clock,
             });
-          });
-
-          // 4. Seed a dead-lettered state row + dependent pending effect row
-          //    on an isolated occurrence aggregate to prove dead-letter state
-          //    permanently freezes dependent effects across live processor ticks.
-          const deadAggId = "isolated-dead-occurrence";
-          const { deadEffectId } = await ctx.t.run(async (c) => {
             await c.db.insert("domainEvents", {
-              organizationId,
+              organizationId: orgId,
               aggregateType: "occurrence",
               aggregateId: deadAggId,
               lane: "state",
@@ -373,8 +321,8 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
               lastError: "dead-lettered test state",
               nextAttemptAt: clock,
             });
-            const deadEffectId = await c.db.insert("domainEvents", {
-              organizationId,
+            return await c.db.insert("domainEvents", {
+              organizationId: orgId,
               aggregateType: "occurrence",
               aggregateId: deadAggId,
               lane: "effect",
@@ -385,18 +333,24 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
               attempts: 0,
               nextAttemptAt: clock,
             });
-            return { deadEffectId };
           });
 
           const jobs: Array<{ id: Id<"bookings">; totalCents: number }> = [
-            {
-              id: occBooking.bookingId as Id<"bookings">,
-              totalCents: occBooking.totalCents,
-            },
+            { id: occBooking.bookingId, totalCents: occBooking.totalCents },
           ];
           let paySeq = 0;
           let occShift = 1;
           let pendingFlipped = false;
+
+          const getBooking = (ref: number) => {
+            const handle = jobs[ref % jobs.length];
+            return handle
+              ? ctx.t.run((c) => c.db.get("bookings", handle.id))
+              : Promise.resolve(null);
+          };
+
+          const allEv = () =>
+            ctx.t.run((c) => c.db.query("domainEvents").collect());
 
           const runTick = async (where: string) => {
             clock += TICK_MS;
@@ -407,30 +361,21 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
             });
             await flushScheduledFunctions(ctx.t);
 
-            const allEvents = await ctx.t.run((c) =>
-              c.db.query("domainEvents").collect(),
-            );
+            const allEvents = await allEv();
             assertOrdering(allEvents, archivedOrgId, where);
 
-            // Dead-letter state must keep dependent effect untouched.
-            const blockedEffect = allEvents.find((e) => e._id === deadEffectId);
-            expect(blockedEffect?.consumedAt, `${where}: blocked effect`).toBe(
-              0,
-            );
-            expect(blockedEffect?.attempts, `${where}: blocked attempts`).toBe(
-              0,
-            );
-            coverage.deadLetterBlocks++;
+            const blocked = allEvents.find((e) => e._id === deadEffectId);
+            expect(blocked?.consumedAt, `${where}: blocked effect`).toBe(0);
+            expect(blocked?.attempts, `${where}: blocked attempts`).toBe(0);
+            cov.deadLetterBlocks++;
 
-            // While pendingBooking is still pending moderation, zero
-            // notifications may leak for it.
             if (!pendingFlipped) {
               const leaked = await ctx.t.run((c) =>
                 c.db
                   .query("notifications")
                   .withIndex("by_org_aggregate", (q) =>
                     q
-                      .eq("organizationId", organizationId)
+                      .eq("organizationId", orgId)
                       .eq("aggregateType", "booking")
                       .eq("aggregateId", pendingBooking.bookingId),
                   )
@@ -440,15 +385,13 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
                 leaked,
                 `${where}: no notification leak while pending moderation`,
               ).toHaveLength(0);
-              coverage.pendingNoLeakChecks++;
+              cov.pendingNoLeakChecks++;
             }
           };
 
           for (const [step, op] of ops.entries()) {
             const where = `step#${step}:${op.kind}`;
             if (step === 2 && !pendingFlipped) {
-              // Flip pending booking to clean after proving zero notification
-              // leak during initial ticks.
               await ctx.t.run((c) =>
                 c.db.patch("bookings", pendingBooking.bookingId, {
                   moderationStatus: "clean",
@@ -458,122 +401,75 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
             }
 
             if (op.kind === "createJob") {
-              const slotStart = base + ++slotOffset * 2 * HOUR;
-              const created = await ctx.tHarley.mutation(
-                api.bookings.bookings.createBooking,
-                {
-                  organizationId,
-                  kind: "service_job",
-                  eventTypeId: eventTypeId as Id<"eventTypes">,
-                  title: `Job ${step}`,
-                  description: "x",
-                  lines: [
-                    {
-                      itemId: "ticket",
-                      startsAt: slotStart,
-                      endsAt: slotStart + HOUR,
-                      materials: [{ materialId, quantityMilli: op.qtyMilli }],
-                    },
-                  ],
-                },
+              const created = await createJob(
+                `Job ${step}`,
+                base + ++slotOffset * 2 * HOUR_MS,
+                op.qtyMilli,
               );
               jobs.push({
-                id: created.bookingId as Id<"bookings">,
+                id: created.bookingId,
                 totalCents: created.totalCents,
               });
-              coverage.jobsCreated++;
+              cov.jobsCreated++;
             } else if (op.kind === "approve") {
-              const handle = jobs[op.ref % jobs.length];
-              if (handle) {
-                const doc = await ctx.t.run((c) =>
-                  c.db.get("bookings", handle.id),
-                );
-                if (doc?.status === "pending") {
-                  if (doc.kind === "service_job") {
-                    await ctx.tMaker.mutation(
-                      api.bookings.bookings.assignStaff,
-                      {
-                        organizationId,
-                        bookingId: handle.id,
-                        staffProfileId: ctx.makerId,
-                      },
-                    );
-                  }
-                  await ctx.tMaker.mutation(
-                    api.bookings.bookings.transitionBookingStatus,
-                    {
-                      organizationId,
-                      bookingId: handle.id,
-                      to: "approved",
-                    },
-                  );
-                  coverage.approved++;
+              const doc = await getBooking(op.ref);
+              if (doc?.status === "pending") {
+                if (doc.kind === "service_job") {
+                  await ctx.tMaker.mutation(api.bookings.bookings.assignStaff, {
+                    organizationId: orgId,
+                    bookingId: doc._id,
+                    staffProfileId: ctx.makerId,
+                  });
                 }
+                await setStatus(doc._id, "approved");
+                cov.approved++;
               }
             } else if (op.kind === "pay") {
-              const handle = jobs[op.ref % jobs.length];
-              if (handle) {
-                const doc = await ctx.t.run((c) =>
-                  c.db.get("bookings", handle.id),
-                );
-                if (
-                  doc &&
-                  (doc.status === "pending" ||
-                    doc.status === "approved" ||
-                    doc.status === "completed")
-                ) {
-                  const remaining = doc.totalCents - doc.totalPaidCents;
-                  if (remaining > 0) {
-                    const amountCents = op.full
-                      ? remaining
-                      : Math.max(1, Math.floor(remaining / 2));
-                    await ctx.tMaker.mutation(
-                      api.bookings.payments.recordPayment,
-                      {
-                        organizationId,
-                        bookingId: handle.id,
-                        amountCents,
-                        mode: "cash",
-                        reference: `ob-pay-${paySeq++}`,
-                      },
-                    );
-                    if (op.full) coverage.paidFull++;
-                  }
+              const doc = await getBooking(op.ref);
+              if (
+                doc &&
+                (doc.status === "pending" ||
+                  doc.status === "approved" ||
+                  doc.status === "completed")
+              ) {
+                const rem = doc.totalCents - doc.totalPaidCents;
+                if (rem > 0) {
+                  await ctx.tMaker.mutation(
+                    api.bookings.payments.recordPayment,
+                    {
+                      organizationId: orgId,
+                      bookingId: doc._id,
+                      amountCents: op.full
+                        ? rem
+                        : Math.max(1, Math.floor(rem / 2)),
+                      mode: "cash",
+                      reference: `ob-pay-${paySeq++}`,
+                    },
+                  );
+                  if (op.full) cov.paidFull++;
                 }
               }
             } else if (op.kind === "cancel") {
-              const handle = jobs[op.ref % jobs.length];
-              if (handle) {
-                const doc = await ctx.t.run((c) =>
-                  c.db.get("bookings", handle.id),
-                );
-                if (
-                  doc &&
-                  (doc.status === "pending" || doc.status === "approved")
-                ) {
-                  await ctx.tMaker.mutation(
-                    api.bookings.bookings.transitionBookingStatus,
-                    {
-                      organizationId,
-                      bookingId: handle.id,
-                      to: "cancelled",
-                    },
-                  );
-                  coverage.cancelled++;
-                }
+              const doc = await getBooking(op.ref);
+              if (
+                doc &&
+                (doc.status === "pending" || doc.status === "approved")
+              ) {
+                await setStatus(doc._id, "cancelled");
+                cov.cancelled++;
               }
             } else if (op.kind === "rescheduleOccurrence") {
-              const nextStart = base + (2 + occShift++) * DAY;
+              const nextStart = base + (2 + occShift++) * DAY_MS;
               await ctx.tMaker.mutation(
                 api.events.occurrences.updateOccurrence,
                 {
-                  organizationId,
-                  occurrenceId: mainOcc.occurrenceId as Id<"occurrences">,
+                  organizationId: orgId,
+                  occurrenceId: mainOcc.occurrenceId,
                   startsAt: nextStart,
-                  endsAt: nextStart + HOUR,
+                  endsAt: nextStart + HOUR_MS,
                 },
               );
-              coverage.rescheduled++;
+              cov.rescheduled++;
             } else {
               await runTick(where);
             }
@@ -588,73 +484,54 @@ describe("stateful outbox ordering, moderation gating, and reconciliation", () =
             pendingFlipped = true;
           }
 
-          // Drain all non-blocked events to quiescence.
           for (let drain = 0; drain < 12; drain++) {
             await runTick(`drain#${drain}`);
-            const remaining = await ctx.t.run((c) =>
-              c.db
-                .query("domainEvents")
-                .collect()
-                .then((rows) =>
-                  rows.filter(
-                    (r) => r.consumedAt === 0 && r._id !== deadEffectId,
-                  ),
-                ),
-            );
-            if (remaining.length === 0) break;
+            if (
+              (await allEv()).every(
+                (r) => r.consumedAt !== 0 || r._id === deadEffectId,
+              )
+            )
+              break;
           }
 
-          // Verify archived org event was skipped and dead-letter state kept blocking.
-          const finalEvents = await ctx.t.run((c) =>
-            c.db.query("domainEvents").collect(),
-          );
+          const finalEvents = await allEv();
           const archivedRow = finalEvents.find(
             (e) => e.organizationId === archivedOrgId,
           );
           expect(archivedRow?.consumedAt).toBeGreaterThan(0);
           expect(archivedRow?.attempts).toBe(0);
-          coverage.archivedSkipped++;
-          const deadStateRow = finalEvents.find(
+          cov.archivedSkipped++;
+          const deadState = finalEvents.find(
             (e) => e.aggregateId === deadAggId && e.lane === "state",
           );
-          expect(deadStateRow && isDeadLettered(deadStateRow)).toBe(true);
-          const remainingLive = finalEvents.filter(
-            (e) => e.consumedAt === 0 && e._id !== deadEffectId,
-          );
-          expect(remainingLive).toEqual([]);
+          expect(deadState?.deadLetteredAt !== undefined).toBe(true);
+          expect(
+            finalEvents.filter(
+              (e) => e.consumedAt === 0 && e._id !== deadEffectId,
+            ),
+          ).toEqual([]);
 
-          // Run reconciliation twice (repair + idempotent re-run) and verify
-          // zero drift across real stock, seats, payments, and file claims.
           for (const pass of ["first", "second"] as const) {
             const report = await ctx.t.mutation(runReconciliationRef, {
-              organizationId,
+              organizationId: orgId,
               now: clock,
               fix: true,
             });
-            expect(report.truncatedScans, `${pass}: truncatedScans`).toEqual(
-              [],
-            );
-            expect(report.stockDrift, `${pass}: stockDrift`).toBe(0);
-            expect(report.seatDrift, `${pass}: seatDrift`).toBe(0);
-            expect(report.paidDrift, `${pass}: paidDrift`).toBe(0);
-            expect(report.claimsDrift, `${pass}: claimsDrift`).toBe(0);
-            expect(
-              report.claimsLivenessUnknown,
-              `${pass}: claimsLivenessUnknown`,
-            ).toBe(0);
+            expect(report, pass).toMatchObject({
+              truncatedScans: [],
+              stockDrift: 0,
+              seatDrift: 0,
+              paidDrift: 0,
+              claimsDrift: 0,
+              claimsLivenessUnknown: 0,
+            });
           }
         }),
         { seed: 20261225, numRuns: 8 },
       );
     });
 
-    expect(coverage.jobsCreated).toBeGreaterThan(0);
-    expect(coverage.approved).toBeGreaterThan(0);
-    expect(coverage.paidFull).toBeGreaterThan(0);
-    expect(coverage.cancelled).toBeGreaterThan(0);
-    expect(coverage.rescheduled).toBeGreaterThan(0);
-    expect(coverage.archivedSkipped).toBeGreaterThan(0);
-    expect(coverage.pendingNoLeakChecks).toBeGreaterThan(0);
-    expect(coverage.deadLetterBlocks).toBeGreaterThan(0);
+    for (const k of Object.keys(cov) as Array<keyof typeof cov>)
+      expect(cov[k], k).toBeGreaterThan(0);
   }, 60_000);
 });

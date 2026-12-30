@@ -1,52 +1,37 @@
-// Generic money/time primitives for the kernel: integer minor units
-// (centavos for 2-decimal currencies; see currencyExponent for others),
-// safe-integer guards, and time-unit conversion. No currency or
-// domain assumptions beyond "amounts are integers >= 0".
-
+// Generic money/time primitives for the kernel: integer minor units,
+// safe-integer guards, exact BigInt rounding, and time-unit conversion.
 export type TimeUnit = "minute" | "hour" | "day";
-
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
-
+const ZERO_DECIMAL = ["JPY", "KRW", "VND", "CLP", "ISK", "UGX"];
+const THREE_DECIMAL = ["KWD", "BHD", "OMR", "IQD", "JOD", "LYD", "TND"];
 /** Minor-unit exponent for common currencies (digits after the decimal point). */
 export function currencyExponent(currency: string): number {
   const code = currency.toUpperCase();
-  if (["JPY", "KRW", "VND", "CLP", "ISK", "UGX"].includes(code)) return 0;
-  if (["KWD", "BHD", "OMR", "IQD", "JOD", "LYD", "TND"].includes(code))
-    return 3;
+  if (ZERO_DECIMAL.includes(code)) return 0;
+  if (THREE_DECIMAL.includes(code)) return 3;
   return 2;
 }
-
 /** A valid minor-unit amount: safe integer >= 0. */
 export function isCents(value: number): boolean {
   return Number.isSafeInteger(value) && value >= 0;
 }
-
-function assertMoneyAmount(value: number, message: string): number {
-  if (!isCents(value)) {
-    throw new Error(message);
-  }
+function assertMoney(value: number, message: string): number {
+  if (!isCents(value)) throw new Error(message);
   return value;
 }
-
 export function assertSafeMoney(value: number, label = "money amount"): number {
-  return assertMoneyAmount(
+  return assertMoney(
     value,
     `${label} must be a non-negative integer amount of minor units within the safe integer range, got ${value}`,
   );
 }
-
 export function assertCents(value: number, field: string): number {
-  return assertMoneyAmount(
+  return assertMoney(
     value,
     `${field} must be a non-negative integer amount of minor units, got ${value}`,
   );
 }
-
-/**
- * Exact round-half-up(a * b / c) over non-negative integers using BigInt.
- * Never uses float division for rounding. Throws on invalid operands or when
- * the rounded result does not fit in a safe integer.
- */
+/** Exact round-half-up(a * b / c) over non-negative integers using BigInt. */
 export function mulDivRoundHalfUp(a: number, b: number, c: number): number {
   if (!Number.isSafeInteger(a) || a < 0) {
     throw new Error(`a must be a non-negative safe integer, got ${a}`);
@@ -59,9 +44,9 @@ export function mulDivRoundHalfUp(a: number, b: number, c: number): number {
   }
   const numerator = BigInt(a) * BigInt(b);
   const denominator = BigInt(c);
-  const q = numerator / denominator;
-  const r = numerator % denominator;
-  const rounded = q + (r * 2n >= denominator ? 1n : 0n);
+  const rounded =
+    numerator / denominator +
+    ((numerator % denominator) * 2n >= denominator ? 1n : 0n);
   if (rounded > MAX_SAFE_BIGINT) {
     throw new Error(
       `rounded result exceeds safe integer range: ${rounded.toString()}`,
@@ -69,37 +54,52 @@ export function mulDivRoundHalfUp(a: number, b: number, c: number): number {
   }
   return Number(rounded);
 }
-
+function checkedMoney(
+  a: number,
+  b: number,
+  label: string,
+  left: string,
+  right: string,
+  combine: (x: bigint, y: bigint) => bigint,
+): number {
+  assertSafeMoney(a, `${label} (${left})`);
+  assertSafeMoney(b, `${label} (${right})`);
+  const result = combine(BigInt(a), BigInt(b));
+  if (result > MAX_SAFE_BIGINT) {
+    throw new Error(`${label} exceeds safe integer range`);
+  }
+  return Number(result);
+}
 /** Checked sum of two non-negative safe-integer money amounts. */
 export function safeAddMoney(
   a: number,
   b: number,
   label = "money sum",
 ): number {
-  assertSafeMoney(a, `${label} (left operand)`);
-  assertSafeMoney(b, `${label} (right operand)`);
-  const sum = BigInt(a) + BigInt(b);
-  if (sum > MAX_SAFE_BIGINT) {
-    throw new Error(`${label} exceeds safe integer range`);
-  }
-  return Number(sum);
+  return checkedMoney(
+    a,
+    b,
+    label,
+    "left operand",
+    "right operand",
+    (x, y) => x + y,
+  );
 }
-
 /** Checked product of two non-negative safe-integer money factors. */
 export function safeMulMoney(
   a: number,
   b: number,
   label = "money product",
 ): number {
-  assertSafeMoney(a, `${label} (left factor)`);
-  assertSafeMoney(b, `${label} (right factor)`);
-  const product = BigInt(a) * BigInt(b);
-  if (product > MAX_SAFE_BIGINT) {
-    throw new Error(`${label} exceeds safe integer range`);
-  }
-  return Number(product);
+  return checkedMoney(
+    a,
+    b,
+    label,
+    "left factor",
+    "right factor",
+    (x, y) => x * y,
+  );
 }
-
 export function unitToMinutes(unit: string): number {
   switch (unit) {
     case "minute":
@@ -107,29 +107,21 @@ export function unitToMinutes(unit: string): number {
     case "hour":
       return 60;
     case "day":
-      return 60 * 24;
+      return 1440;
     default:
       throw new Error(`Unknown time unit: ${unit}`);
   }
 }
-
-/** Duration in whole/fractional minutes between two epoch-ms timestamps. */
 export function durationMinutes(startTime: number, endTime: number): number {
   return (endTime - startTime) / 60000;
 }
-
 export function durationUnitsFromMinutes(
   minutes: number,
   unit: TimeUnit,
 ): number {
   return minutes / unitToMinutes(unit);
 }
-
-/**
- * Exact time cost in minor units for a rate per `unitName` and an exact
- * integer millisecond duration. Rounding is round-half-up via
- * mulDivRoundHalfUp.
- */
+/** Exact time cost for a rate per `unitName` and exact millisecond duration. */
 export function timeRateCostCentsForMs(
   rateCents: number,
   durationMs: number,
@@ -145,10 +137,8 @@ export function timeRateCostCentsForMs(
       `durationMs must be a non-negative safe integer, got ${durationMs}`,
     );
   }
-  const minutesPerUnit = unitToMinutes(unitName);
-  return mulDivRoundHalfUp(rate, durationMs, minutesPerUnit * 60_000);
+  return mulDivRoundHalfUp(rate, durationMs, unitToMinutes(unitName) * 60_000);
 }
-
 function recoverExactDurationMs(
   durationMinutes: number,
   rawDurationMs: number,
@@ -159,11 +149,8 @@ function recoverExactDurationMs(
   ) {
     return rawDurationMs;
   }
-  // `durationMinutes` is often derived as `ms / 60_000`; at large
-  // magnitudes the float64 round-trip can land on a half-integer (e.g.
-  // 4349036275025675.5 for 4349036275025675 ms), so Math.round can pick
-  // the wrong integer neighbor. Recover the candidate whole-millisecond
-  // value whose division reproduces the input duration exactly.
+  // Float64 round-trip of `ms / 60_000` can land on a half-integer at large
+  // magnitudes; recover the integer-ms neighbor whose division is exact.
   const floorMs = Math.floor(rawDurationMs);
   let recovered: number | null = null;
   for (let delta = -2; delta <= 3; delta += 1) {
@@ -183,14 +170,7 @@ function recoverExactDurationMs(
   if (Number.isInteger(rawDurationMs)) return rawDurationMs;
   throw new Error("durationMinutes must resolve to whole milliseconds");
 }
-
-/**
- * Exact time cost in minor units for a rate per `unitName`.
- * Requires durationMinutes to resolve to whole milliseconds (e.g. 0.5 min,
- * 2.05 min, `(endsAt - startsAt) / 60_000`); finer fractions are rejected
- * rather than rounded in floating point. Rounding is round-half-up via
- * mulDivRoundHalfUp.
- */
+/** Exact time cost; duration must resolve to whole milliseconds. */
 export function timeRateCostCents(
   rateCents: number,
   durationMinutes: number,
@@ -216,11 +196,11 @@ export function timeRateCostCents(
   const exactMs = recoverExactDurationMs(durationMinutes, rawDurationMs);
   return timeRateCostCentsForMs(rateCents, exactMs, unitName);
 }
-
-/** "Default"/empty variant means the base price. Unknown variants fall back to base (legacy FabLab behavior; generic by convention). */
+/** "Default"/empty means base price; unknown variants fall back to base. */
 export function resolveVariantName(
   pricingVariant?: string | null,
 ): string | null {
-  if (!pricingVariant || pricingVariant === "Default") return null;
-  return pricingVariant;
+  return !pricingVariant || pricingVariant === "Default"
+    ? null
+    : pricingVariant;
 }

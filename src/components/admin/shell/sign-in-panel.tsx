@@ -1,6 +1,5 @@
 // Sign-in gate for the admin shell. Email+password (preview/dev) and
-// Google OAuth (production) both land on /admin/today. On email success
-// we reload so the Convex query re-runs with the new session.
+// Google OAuth (production) both land on /admin/today; email success reloads.
 import { Globe, LoaderCircle } from "lucide-react";
 import { type SubmitEvent, useState } from "react";
 import { toast } from "sonner";
@@ -21,62 +20,60 @@ import {
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { authClient } from "@/lib/auth-client";
-
-function errorMessageFrom(caught: unknown, fallback: string): string {
-  return caught instanceof Error && caught.message.trim() !== ""
-    ? caught.message
-    : fallback;
-}
-
 export function SignInPanel({ reason }: { reason?: string }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState<"email" | "google" | null>(null);
   const [error, setError] = useState<string | null>(null);
-
-  async function signInWithEmail(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setBusy("email");
+  async function attempt(
+    kind: "email" | "google",
+    action: () => Promise<{ error: { message?: string } | null }>,
+    fallback: string,
+    onError?: () => void,
+  ): Promise<boolean> {
+    setBusy(kind);
     setError(null);
     try {
-      const result = await authClient.signIn.email({
-        email: email.trim(),
-        password,
-      });
+      const result = await action();
       if (result.error) {
-        setError(result.error.message ?? "Sign-in failed. Please try again.");
-        return;
+        setError(result.error.message ?? fallback);
+        onError?.();
+        return false;
       }
-      window.location.reload();
-    } catch (caught) {
-      setError(errorMessageFrom(caught, "Sign-in failed. Please try again."));
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function signInWithGoogle() {
-    setBusy("google");
-    setError(null);
-    try {
-      const result = await authClient.signIn.social({
-        provider: "google",
-        callbackURL: "/admin/today",
-        errorCallbackURL: `${window.location.origin}/admin`,
-      });
-      if (result.error) {
-        setError(result.error.message ?? "Google sign-in failed.");
-        toast.error("Google sign-in failed");
-      }
+      return true;
     } catch (caught) {
       setError(
-        errorMessageFrom(caught, "Google sign-in failed. Please try again."),
+        caught instanceof Error && caught.message.trim() !== ""
+          ? caught.message
+          : fallback,
       );
+      return false;
     } finally {
       setBusy(null);
     }
   }
-
+  async function signInWithEmail(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const ok = await attempt(
+      "email",
+      () => authClient.signIn.email({ email: email.trim(), password }),
+      "Sign-in failed. Please try again.",
+    );
+    if (ok) window.location.reload();
+  }
+  async function signInWithGoogle() {
+    await attempt(
+      "google",
+      () =>
+        authClient.signIn.social({
+          provider: "google",
+          callbackURL: "/admin/today",
+          errorCallbackURL: `${window.location.origin}/admin`,
+        }),
+      "Google sign-in failed. Please try again.",
+      () => toast.error("Google sign-in failed"),
+    );
+  }
   return (
     <div className="relative flex min-h-svh items-center justify-center bg-background p-4">
       <div className="absolute top-4 right-4">
@@ -92,7 +89,8 @@ export function SignInPanel({ reason }: { reason?: string }) {
               FabLab Admin
             </h1>
             <CardDescription>
-              {reason ?? "Sign in with a FabLab staff account to continue."}
+              {reason ??
+                "Sign in with a FabLab staff account to open the admin dashboard."}
             </CardDescription>
             <p className="text-xs font-medium text-muted-foreground">
               Main Lab · Staff

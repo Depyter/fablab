@@ -102,3 +102,18 @@ export function epochToWallInput(
   const pad = (value: number) => String(value).padStart(2, "0");
   return `${w.year}-${pad(w.month)}-${pad(w.day)}T${pad(w.hour)}:${pad(w.minute)}`;
 }
+
+export const CANCEL_OCCURRENCE_PROPS = {
+  title: "Cancel this occurrence?",
+  confirmLabel: "Cancel occurrence",
+  pendingLabel: "Cancelling…",
+  cancelLabel: "Keep it",
+  successMessage: "Occurrence cancelled",
+} as const;
+
+export function cancelOccurrenceDescription(
+  occurrence: { eventTypeName: string; startsAt: number; endsAt: number },
+  timeZone?: string,
+): string {
+  return `${occurrence.eventTypeName} on ${formatOccurrenceWhen(occurrence, timeZone)} will be cancelled and registrations released. Occurrences with paid bookings cannot be cancelled until payments are refunded or voided.`;
+}

@@ -1,56 +1,23 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
-import {
-  flushScheduledFunctions,
-  resolveTestSubject,
-  setupUsers,
-} from "./helper";
+import { createEventType, HOUR_MS, nextMonday9am, setupOrg } from "./fixtures";
+import { flushScheduledFunctions, setupUsers, type TestActor } from "./helper";
 import { enableUnmoderatedTextForTests } from "./testEnv";
 
-// Bookings tests exercise benign content; text moderation itself is covered
-// fail-closed in phase7ModerationQueue.test.ts.
 enableUnmoderatedTextForTests();
 
-const HOUR = 3600_000;
-const DAY = 86_400_000;
-
-function nextMonday9am(): number {
-  const today = startOfDayWithOffset(Date.now(), 480);
-  const dow = weekdayWithOffset(today, 480);
-  const diff = (1 - dow + 7) % 7;
-  let candidate = today + diff * DAY + 9 * HOUR;
-  if (candidate <= Date.now()) candidate += 7 * DAY;
-  return candidate;
-}
-
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
+type BookingStatus =
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "completed"
+  | "cancelled"
+  | "paid"
+  | "claimed";
 
-async function setupOrg(ctx: Ctx) {
-  const { organizationId } = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
-    { name: "Booking Lab" },
-  );
-  await ctx.t.run(async (c) => {
-    const profile = await c.db
-      .query("userProfile")
-      .withIndex("by_userId", (q) =>
-        q.eq("userId", resolveTestSubject(ctx.t, "1")),
-      )
-      .first();
-    if (!profile) throw new Error("harley profile missing");
-    await c.db.insert("memberships", {
-      organizationId,
-      userProfileId: profile._id,
-      role: "member",
-      status: "active",
-    });
-  });
-  return organizationId;
-}
-
-async function setupShop(ctx: Ctx, organizationId: Id<"organizations">) {
+async function seedShop(ctx: Ctx, organizationId: Id<"organizations">) {
   const { priceBookId } = await ctx.tMaker.mutation(
     api.catalog.priceBooks.createPriceBook,
     { organizationId, name: "Shop", currency: "PHP" },
@@ -83,33 +50,60 @@ async function setupShop(ctx: Ctx, organizationId: Id<"organizations">) {
       costPerUnitCents: 100,
     },
   );
-  const { eventTypeId } = await ctx.tMaker.mutation(
-    api.events.eventTypes.createEventType,
-    {
-      organizationId,
-      name: "Fabrication",
-      slug: "fab",
-      description: "x",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 5,
-      priceBookId,
-    },
-  );
+  const eventTypeId = await createEventType(ctx, {
+    organizationId,
+    name: "Fabrication",
+    slug: "fab",
+    priceBookId,
+  });
   return { priceBookId, materialId, eventTypeId };
 }
+
+const transition = (
+  actor: TestActor,
+  orgId: Id<"organizations">,
+  bookingId: Id<"bookings">,
+  to: BookingStatus,
+) =>
+  actor.mutation(api.bookings.bookings.transitionBookingStatus, {
+    organizationId: orgId,
+    bookingId,
+    to,
+  });
+
+const assignAndApprove = async (
+  ctx: Ctx,
+  orgId: Id<"organizations">,
+  bookingId: Id<"bookings">,
+) => {
+  await ctx.tMaker.mutation(api.bookings.bookings.assignStaff, {
+    organizationId: orgId,
+    bookingId,
+    staffProfileId: ctx.makerId,
+  });
+  await transition(ctx.tMaker, orgId, bookingId, "approved");
+};
+
+const getMaterial = (
+  ctx: Ctx,
+  orgId: Id<"organizations">,
+  materialId: Id<"catalogMaterials">,
+) =>
+  ctx.tMaker.query(api.catalog.materials.getMaterial, {
+    organizationId: orgId,
+    materialId,
+  });
 
 describe("Phase 3 bookings core", () => {
   test("service job: frozen pricing, maker guard, stock allocation, payment auto-paid, claim", async () => {
     const ctx = await setupUsers();
-    const organizationId = await setupOrg(ctx);
-    const { materialId, eventTypeId } = await setupShop(ctx, organizationId);
-
+    const orgId = await setupOrg(ctx, "Booking Lab");
+    const { materialId, eventTypeId } = await seedShop(ctx, orgId);
     const start = nextMonday9am();
     const created = await ctx.tHarley.mutation(
       api.bookings.bookings.createBooking,
       {
-        organizationId,
+        organizationId: orgId,
         kind: "service_job",
         eventTypeId,
         title: "Print a bracket",
@@ -118,17 +112,16 @@ describe("Phase 3 bookings core", () => {
           {
             itemId: "fab",
             startsAt: start,
-            endsAt: start + HOUR,
+            endsAt: start + HOUR_MS,
             materials: [{ materialId, quantityMilli: 2000 }],
           },
         ],
       },
     );
-    // setup 15000 + 1h*30000 + materials 2*200=400
     expect(created.totalCents).toBe(45_400);
 
     const booking = await ctx.tHarley.query(api.bookings.bookings.getBooking, {
-      organizationId,
+      organizationId: orgId,
       bookingId: created.bookingId,
     });
     expect(booking.totalCents).toBe(45_400);
@@ -138,213 +131,164 @@ describe("Phase 3 bookings core", () => {
       materialCostCents: 400,
       lineTotalCents: 45_400,
     });
-    // Participant view: price snapshot visible, internal cost hidden.
     expect(booking.lines[0]?.materials[0]).toMatchObject({
       unitPriceCents: 200,
       lineCostCents: 400,
     });
-    const memberMaterial = booking.lines[0]?.materials[0] as
-      | Record<string, unknown>
-      | undefined;
-    expect(memberMaterial?.costPerUnitCents).toBeUndefined();
+    expect(
+      (booking.lines[0]?.materials[0] as Record<string, unknown> | undefined)
+        ?.costPerUnitCents,
+    ).toBeUndefined();
     const staffView = await ctx.tMaker.query(api.bookings.bookings.getBooking, {
-      organizationId,
+      organizationId: orgId,
       bookingId: created.bookingId,
     });
     expect(staffView.lines[0]?.materials[0]).toMatchObject({
       costPerUnitCents: 100,
     });
 
-    // Participant cannot approve own booking.
     await expect(
-      ctx.tHarley.mutation(api.bookings.bookings.transitionBookingStatus, {
-        organizationId,
-        bookingId: created.bookingId,
-        to: "approved",
-      }),
+      transition(ctx.tHarley, orgId, created.bookingId, "approved"),
     ).rejects.toThrow(/Forbidden: participants cannot approve/);
-
-    // Staff approval blocked by makerAssigned guard until assignment.
     await expect(
-      ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
-        organizationId,
-        bookingId: created.bookingId,
-        to: "approved",
-      }),
+      transition(ctx.tMaker, orgId, created.bookingId, "approved"),
     ).rejects.toThrow(/guard-failed:makerAssigned/);
 
-    await ctx.tMaker.mutation(api.bookings.bookings.assignStaff, {
-      organizationId,
-      bookingId: created.bookingId,
-      staffProfileId: ctx.makerId,
+    await assignAndApprove(ctx, orgId, created.bookingId);
+    expect(await getMaterial(ctx, orgId, materialId)).toMatchObject({
+      currentStockMilli: 8000,
     });
-    await ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
-      organizationId,
-      bookingId: created.bookingId,
-      to: "approved",
-    });
-
-    const materialAfterApprove = await ctx.tMaker.query(
-      api.catalog.materials.getMaterial,
-      { organizationId, materialId },
-    );
-    expect(materialAfterApprove).toMatchObject({ currentStockMilli: 8000 });
 
     const partial = await ctx.tMaker.mutation(
       api.bookings.payments.recordPayment,
       {
-        organizationId,
+        organizationId: orgId,
         bookingId: created.bookingId,
         amountCents: 10_000,
         mode: "cash",
         reference: "partial-1",
       },
     );
-    expect(partial.bookingStatus).toBe("approved");
-    expect(partial.totalPaidCents).toBe(10_000);
-
-    await ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
-      organizationId,
-      bookingId: created.bookingId,
-      to: "completed",
+    expect(partial).toMatchObject({
+      bookingStatus: "approved",
+      totalPaidCents: 10_000,
     });
+
+    await transition(ctx.tMaker, orgId, created.bookingId, "completed");
     const full = await ctx.tHarley.mutation(
       api.bookings.payments.recordPayment,
       {
-        organizationId,
+        organizationId: orgId,
         bookingId: created.bookingId,
         amountCents: 35_400,
         mode: "gcash",
         reference: "full-1",
       },
     );
-    // Self-recorded participant payments are unverified until staff confirms.
-    expect(full.paymentStatus).toBe("unverified");
-    expect(full.bookingStatus).toBe("completed");
-    expect(full.totalPaidCents).toBe(10_000);
-    const confirmed = await ctx.tMaker.mutation(
-      api.bookings.payments.confirmPayment,
-      { organizationId, paymentId: full.paymentId },
-    );
-    expect(confirmed.bookingStatus).toBe("paid");
-    expect(confirmed.totalPaidCents).toBe(45_400);
-
-    await ctx.tHarley.mutation(api.bookings.bookings.transitionBookingStatus, {
-      organizationId,
-      bookingId: created.bookingId,
-      to: "claimed",
+    expect(full).toMatchObject({
+      paymentStatus: "unverified",
+      bookingStatus: "completed",
+      totalPaidCents: 10_000,
     });
 
-    const payments = await ctx.tMaker.query(
-      api.bookings.payments.listPayments,
+    const confirmed = await ctx.tMaker.mutation(
+      api.bookings.payments.confirmPayment,
       {
-        organizationId,
-        bookingId: created.bookingId,
+        organizationId: orgId,
+        paymentId: full.paymentId,
       },
     );
-    expect(payments).toHaveLength(2);
+    expect(confirmed).toMatchObject({
+      bookingStatus: "paid",
+      totalPaidCents: 45_400,
+    });
+
+    await transition(ctx.tHarley, orgId, created.bookingId, "claimed");
+    expect(
+      await ctx.tMaker.query(api.bookings.payments.listPayments, {
+        organizationId: orgId,
+        bookingId: created.bookingId,
+      }),
+    ).toHaveLength(2);
     await flushScheduledFunctions(ctx.t);
   });
 
   test("event booking reserves occurrence seat; cancelling promotes waitlist", async () => {
     const ctx = await setupUsers();
-    const organizationId = await setupOrg(ctx);
-    const { eventTypeId } = await setupShop(ctx, organizationId);
-
-    // Capacity-1 event type sharing the shop price book's ticket item.
-    const { eventTypeId: tinyTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Tiny Event",
-        slug: "tiny-event",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 1,
-        priceBookId: (
-          await ctx.tMaker.query(api.catalog.priceBooks.listPriceBooks, {
-            organizationId,
-          })
-        )[0]?._id,
-      },
-    );
-    void eventTypeId;
-
+    const orgId = await setupOrg(ctx, "Booking Lab");
+    const { priceBookId } = await seedShop(ctx, orgId);
+    const tinyTypeId = await createEventType(ctx, {
+      organizationId: orgId,
+      name: "Tiny Event",
+      slug: "tiny-event",
+      capacity: 1,
+      priceBookId,
+    });
     const firstStart = nextMonday9am();
     const { seriesId } = await ctx.tMaker.mutation(
       api.events.occurrences.createEventSeries,
       {
-        organizationId,
+        organizationId: orgId,
         eventTypeId: tinyTypeId,
         firstStartTime: firstStart,
-        firstEndTime: firstStart + HOUR,
+        firstEndTime: firstStart + HOUR_MS,
       },
     );
     const occ = (
       await ctx.tMaker.query(api.events.occurrences.listOccurrencesBySeries, {
-        organizationId,
+        organizationId: orgId,
         seriesId,
       })
     )[0];
     if (!occ) throw new Error("occurrence missing");
 
-    const harleyBooking = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId,
+    const bookSeat = (actor: TestActor, title: string) =>
+      actor.mutation(api.bookings.bookings.createBooking, {
+        organizationId: orgId,
         kind: "event",
         occurrenceId: occ._id,
-        title: "Seat",
+        title,
         description: "x",
         lines: [
-          { itemId: "ticket", startsAt: firstStart, endsAt: firstStart + HOUR },
+          {
+            itemId: "ticket",
+            startsAt: firstStart,
+            endsAt: firstStart + HOUR_MS,
+          },
         ],
-      },
-    );
-    expect(harleyBooking.registrationStatus).toBe("registered");
-    expect(harleyBooking.totalCents).toBe(10_000);
+      });
 
-    const makerBooking = await ctx.tMaker.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId,
-        kind: "event",
-        occurrenceId: occ._id,
-        title: "Seat 2",
-        description: "x",
-        lines: [
-          { itemId: "ticket", startsAt: firstStart, endsAt: firstStart + HOUR },
-        ],
-      },
-    );
-    expect(makerBooking.registrationStatus).toBe("waitlisted");
-
-    await ctx.tHarley.mutation(api.bookings.bookings.transitionBookingStatus, {
-      organizationId,
-      bookingId: harleyBooking.bookingId,
-      to: "cancelled",
+    const harleyBooking = await bookSeat(ctx.tHarley, "Seat");
+    expect(harleyBooking).toMatchObject({
+      registrationStatus: "registered",
+      totalCents: 10_000,
     });
+    expect((await bookSeat(ctx.tMaker, "Seat 2")).registrationStatus).toBe(
+      "waitlisted",
+    );
 
-    const registrations = await ctx.tMaker.query(
+    await transition(ctx.tHarley, orgId, harleyBooking.bookingId, "cancelled");
+    const regs = await ctx.tMaker.query(
       api.events.registrations.listRegistrationsForOccurrence,
-      { organizationId, occurrenceId: occ._id },
+      {
+        organizationId: orgId,
+        occurrenceId: occ._id,
+      },
     );
-    const makerReg = registrations.find(
-      (r) => r.participantProfileId === ctx.makerId,
-    );
-    expect(makerReg?.status).toBe("registered");
+    expect(
+      regs.find((r) => r.participantProfileId === ctx.makerId)?.status,
+    ).toBe("registered");
   });
 
   test("cancel from approved releases allocated stock", async () => {
     const ctx = await setupUsers();
-    const organizationId = await setupOrg(ctx);
-    const { materialId, eventTypeId } = await setupShop(ctx, organizationId);
+    const orgId = await setupOrg(ctx, "Booking Lab");
+    const { materialId, eventTypeId } = await seedShop(ctx, orgId);
     const start = nextMonday9am();
     const created = await ctx.tHarley.mutation(
       api.bookings.bookings.createBooking,
       {
-        organizationId,
+        organizationId: orgId,
         kind: "service_job",
         eventTypeId,
         title: "Stock test",
@@ -353,52 +297,34 @@ describe("Phase 3 bookings core", () => {
           {
             itemId: "fab",
             startsAt: start,
-            endsAt: start + HOUR,
+            endsAt: start + HOUR_MS,
             materials: [{ materialId, quantityMilli: 3000 }],
           },
         ],
       },
     );
-    await ctx.tMaker.mutation(api.bookings.bookings.assignStaff, {
-      organizationId,
-      bookingId: created.bookingId,
-      staffProfileId: ctx.makerId,
+    await assignAndApprove(ctx, orgId, created.bookingId);
+    expect(await getMaterial(ctx, orgId, materialId)).toMatchObject({
+      currentStockMilli: 7000,
     });
-    await ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
-      organizationId,
-      bookingId: created.bookingId,
-      to: "approved",
+    await transition(ctx.tMaker, orgId, created.bookingId, "cancelled");
+    expect(await getMaterial(ctx, orgId, materialId)).toMatchObject({
+      currentStockMilli: 10_000,
     });
-    const afterApprove = await ctx.tMaker.query(
-      api.catalog.materials.getMaterial,
-      { organizationId, materialId },
-    );
-    expect(afterApprove).toMatchObject({ currentStockMilli: 7000 });
-
-    await ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
-      organizationId,
-      bookingId: created.bookingId,
-      to: "cancelled",
-    });
-    const afterCancel = await ctx.tMaker.query(
-      api.catalog.materials.getMaterial,
-      { organizationId, materialId },
-    );
-    expect(afterCancel).toMatchObject({ currentStockMilli: 10_000 });
   });
 
   test("outbox: events emitted in-tx and consumed idempotently", async () => {
     const ctx = await setupUsers();
-    const organizationId = await setupOrg(ctx);
-    const { eventTypeId } = await setupShop(ctx, organizationId);
+    const orgId = await setupOrg(ctx, "Booking Lab");
+    const { eventTypeId } = await seedShop(ctx, orgId);
     const start = nextMonday9am();
     await ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
-      organizationId,
+      organizationId: orgId,
       kind: "service_job",
       eventTypeId,
       title: "Outbox test",
       description: "x",
-      lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR }],
+      lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR_MS }],
     });
 
     const first = await ctx.t.action(
@@ -407,16 +333,14 @@ describe("Phase 3 bookings core", () => {
     );
     expect(first.processed).toBeGreaterThanOrEqual(1);
     expect(first.failed).toBe(0);
-
-    const second = await ctx.t.action(
-      internal.bookings.outbox.processDomainEvents,
-      {},
-    );
-    expect(second.processed).toBe(0);
+    expect(
+      (await ctx.t.action(internal.bookings.outbox.processDomainEvents, {}))
+        .processed,
+    ).toBe(0);
 
     const events = await ctx.tMaker.query(
       api.bookings.outbox.listDomainEvents,
-      { organizationId },
+      { organizationId: orgId },
     );
     expect(events.length).toBeGreaterThanOrEqual(1);
     expect(events.every((e) => e.consumedAt > 0)).toBe(true);
@@ -424,13 +348,12 @@ describe("Phase 3 bookings core", () => {
 
   test("validation: maintenance resource and overlapping capacity rejected; refund recorded", async () => {
     const ctx = await setupUsers();
-    const organizationId = await setupOrg(ctx);
-    const { eventTypeId } = await setupShop(ctx, organizationId);
-
+    const orgId = await setupOrg(ctx, "Booking Lab");
+    const { eventTypeId } = await seedShop(ctx, orgId);
     const { resourceId } = await ctx.tMaker.mutation(
       api.catalog.resources.createResource,
       {
-        organizationId,
+        organizationId: orgId,
         name: "Printer",
         category: "machine",
         type: "3d-printer",
@@ -440,75 +363,48 @@ describe("Phase 3 bookings core", () => {
       },
     );
     const start = nextMonday9am();
-    await expect(
+    const book = (title: string, startsAt: number, endsAt: number) =>
       ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
-        organizationId,
+        organizationId: orgId,
         kind: "service_job",
         eventTypeId,
-        title: "Blocked",
+        title,
         description: "x",
-        lines: [
-          {
-            itemId: "fab",
-            startsAt: start,
-            endsAt: start + HOUR,
-            resourceId,
-          },
-        ],
-      }),
-    ).rejects.toThrow(/maintenance/);
+        lines: [{ itemId: "fab", startsAt, endsAt, resourceId }],
+      });
 
+    await expect(book("Blocked", start, start + HOUR_MS)).rejects.toThrow(
+      /maintenance/,
+    );
     await ctx.tMaker.mutation(api.catalog.resources.updateResource, {
-      organizationId,
+      organizationId: orgId,
       resourceId,
       status: "available",
     });
-    const first = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId,
-        kind: "service_job",
-        eventTypeId,
-        title: "First",
-        description: "x",
-        lines: [
-          { itemId: "fab", startsAt: start, endsAt: start + HOUR, resourceId },
-        ],
-      },
-    );
+    const first = await book("First", start, start + HOUR_MS);
     await expect(
-      ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
-        organizationId,
-        kind: "service_job",
-        eventTypeId,
-        title: "Overlap",
-        description: "x",
-        lines: [
-          {
-            itemId: "fab",
-            startsAt: start + 30 * 60_000,
-            endsAt: start + 90 * 60_000,
-            resourceId,
-          },
-        ],
-      }),
+      book("Overlap", start + 30 * 60_000, start + 90 * 60_000),
     ).rejects.toThrow(/over capacity/);
 
     const payment = await ctx.tMaker.mutation(
       api.bookings.payments.recordPayment,
       {
-        organizationId,
+        organizationId: orgId,
         bookingId: first.bookingId,
         amountCents: 5000,
         mode: "cash",
         reference: "r1",
       },
     );
-    const refund = await ctx.tMaker.mutation(
-      api.bookings.payments.refundPayment,
-      { organizationId, paymentId: payment.paymentId, amountCents: 2000 },
-    );
-    expect(refund.totalPaidCents).toBe(3000);
+    expect(
+      (
+        await ctx.tMaker.mutation(api.bookings.payments.refundPayment, {
+          organizationId: orgId,
+          paymentId: payment.paymentId,
+          amountCents: 2000,
+        })
+      ).totalPaidCents,
+    ).toBe(3000);
     await flushScheduledFunctions(ctx.t);
   });
 });

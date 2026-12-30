@@ -26,7 +26,9 @@ export async function flushScheduledFunctions(t: {
   await t.finishAllScheduledFunctions(() => {});
 }
 
-type TestConvex = Awaited<ReturnType<typeof setupUsers>>["t"];
+export type TestSetup = Awaited<ReturnType<typeof setupUsers>>;
+export type TestConvex = TestSetup["t"];
+export type TestActor = ReturnType<TestConvex["withIdentity"]>;
 
 // Legacy subject aliases ("1"/"2"/"3") map to the generated Better Auth user
 // ids assigned to the three seeded profiles in setupUsers().

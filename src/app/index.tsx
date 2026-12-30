@@ -50,9 +50,7 @@ function getHashSection(): string | null {
   return SECTIONS.some((section) => section.id === hashId) ? hashId : null;
 }
 
-function getServerHashSection(): string | null {
-  return null;
-}
+const getServerHashSection = (): string | null => null;
 
 function ShowcaseSidebarNav({
   activeSection,
@@ -81,14 +79,11 @@ function ShowcaseSidebarNav({
                   event.ctrlKey ||
                   event.shiftKey ||
                   event.altKey
-                ) {
+                )
                   return;
-                }
                 event.preventDefault();
                 onNavigate(section.id);
-                if (isMobile) {
-                  setOpenMobile(false);
-                }
+                if (isMobile) setOpenMobile(false);
               }}
             >
               <ComponentIcon />
@@ -111,40 +106,26 @@ function ShowcasePage() {
   const activeSection =
     scrolledSection ?? hashSection ?? SECTIONS[0]?.id ?? "button";
 
-  // Scroll-spy: track which section cards cross a band below the sticky
-  // header (rootMargin top accounts for the h-14 header + scroll-mt-24).
+  // Scroll-spy tracks section cards crossing a band below the sticky header.
   useEffect(() => {
-    const sectionElements = SECTIONS.map((section) =>
+    const elements = SECTIONS.map((section) =>
       document.getElementById(section.id),
     ).filter((element): element is HTMLElement => element !== null);
-    if (sectionElements.length === 0) {
-      return;
-    }
-    const visibleIds = new Set<string>();
+    if (elements.length === 0) return;
+    const visible = new Set<string>();
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          if (entry.isIntersecting) {
-            visibleIds.add(entry.target.id);
-          } else {
-            visibleIds.delete(entry.target.id);
-          }
+          if (entry.isIntersecting) visible.add(entry.target.id);
+          else visible.delete(entry.target.id);
         }
-        const firstVisible = SECTIONS.find((section) =>
-          visibleIds.has(section.id),
-        );
-        if (firstVisible) {
-          setScrolledSection(firstVisible.id);
-        }
+        const first = SECTIONS.find((section) => visible.has(section.id));
+        if (first) setScrolledSection(first.id);
       },
       { root: null, rootMargin: "-96px 0px -60% 0px", threshold: 0 },
     );
-    for (const element of sectionElements) {
-      observer.observe(element);
-    }
-    const onHashChange = () => {
-      setScrolledSection(null);
-    };
+    for (const element of elements) observer.observe(element);
+    const onHashChange = () => setScrolledSection(null);
     window.addEventListener("hashchange", onHashChange);
     return () => {
       observer.disconnect();
@@ -159,7 +140,6 @@ function ShowcasePage() {
       ?.scrollIntoView({ behavior: "smooth", block: "start" });
     window.history.replaceState(null, "", `#${id}`);
   };
-
   const activeSectionName =
     SECTIONS.find((section) => section.id === activeSection)?.name ??
     SECTIONS[0]?.name ??

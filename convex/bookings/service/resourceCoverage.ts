@@ -1,22 +1,15 @@
 // Shared attached-resource coverage helpers for service bookings. A service
-// booking tied to an event type with attached catalog resources must occupy
-// every attached resource in every booked window; otherwise a generic booking
-// or line edit could leave an attached resource unpinned while the booking is
-// active.
 import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { listEventTypeResourceDocs } from "../../events/service";
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
-
 export interface ResourceWindowCoverage {
   startsAt: number;
   endsAt: number;
   resources: Set<Id<"catalogResources">>;
 }
-
-/** Load bounded event-type attached resource ids (deduped). */
 export async function loadAttachedEventResourceIds(
   ctx: DbCtx,
   eventTypeId: Id<"eventTypes">,
@@ -29,8 +22,6 @@ export async function loadAttachedEventResourceIds(
   }
   return [...new Set(joinScan.rows.map((row) => row.resourceId))];
 }
-
-/** Group booking lines by their window and collect explicit resources. */
 export function coverageFromLines(
   lines: ReadonlyArray<
     Pick<
@@ -59,8 +50,6 @@ export function coverageFromLines(
   }
   return [...byWindow.values()];
 }
-
-/** Enforce every attached resource appears in every booked window. */
 export function assertAttachedResourcesCovered(
   attachedResourceIds: ReadonlyArray<Id<"catalogResources">>,
   coverages: ReadonlyArray<ResourceWindowCoverage>,

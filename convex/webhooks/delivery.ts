@@ -1,27 +1,18 @@
-// Webhook delivery worker endpoints: thin args-validator wrappers over
-// the webhooks delivery service. All table access and business rules (leases,
-// fair quotas, authorization, signed HTTP dispatch + URL/redirect checks,
-// retry/backoff/dead-letter, audits) live in service/delivery.ts.
+// Webhook delivery worker endpoints (thin wrappers over service/delivery).
 import { v } from "convex/values";
 import { internalAction, internalMutation } from "../_generated/server";
 import {
-  type AuthorizeWebhookDeliveryResult,
   authorizeWebhookDelivery as authorizeWebhookDeliveryService,
-  type CancelWebhookDeliveryResult,
-  type ClaimedWebhookDeliveries,
   cancelWebhookDelivery as cancelWebhookDeliveryService,
   claimDueWebhookDeliveries as claimDueWebhookDeliveriesService,
   dispatchDueWebhookDeliveries as dispatchDueWebhookDeliveriesService,
   recordWebhookDeliveryResult as recordWebhookDeliveryResultService,
-  type WebhookDeliveryDispatchResult,
-  type WebhookDeliveryResult,
 } from "./service/delivery";
 
 export const claimDueWebhookDeliveries = internalMutation({
   args: { limit: v.number(), now: v.number() },
-  handler: async (ctx, args): Promise<ClaimedWebhookDeliveries> => {
-    return await claimDueWebhookDeliveriesService(ctx, args);
-  },
+  handler: async (ctx, args) =>
+    await claimDueWebhookDeliveriesService(ctx, args),
 });
 
 export const authorizeWebhookDelivery = internalMutation({
@@ -34,9 +25,8 @@ export const authorizeWebhookDelivery = internalMutation({
     snapshotRevision: v.optional(v.number()),
     leaseToken: v.number(),
   },
-  handler: async (ctx, args): Promise<AuthorizeWebhookDeliveryResult> => {
-    return await authorizeWebhookDeliveryService(ctx, args);
-  },
+  handler: async (ctx, args) =>
+    await authorizeWebhookDeliveryService(ctx, args),
 });
 
 export const cancelWebhookDelivery = internalMutation({
@@ -45,9 +35,7 @@ export const cancelWebhookDelivery = internalMutation({
     leaseToken: v.number(),
     reason: v.string(),
   },
-  handler: async (ctx, args): Promise<CancelWebhookDeliveryResult> => {
-    return await cancelWebhookDeliveryService(ctx, args);
-  },
+  handler: async (ctx, args) => await cancelWebhookDeliveryService(ctx, args),
 });
 
 export const recordWebhookDeliveryResult = internalMutation({
@@ -59,14 +47,12 @@ export const recordWebhookDeliveryResult = internalMutation({
     now: v.optional(v.number()),
     leaseToken: v.optional(v.number()),
   },
-  handler: async (ctx, args): Promise<WebhookDeliveryResult | null> => {
-    return await recordWebhookDeliveryResultService(ctx, args);
-  },
+  handler: async (ctx, args) =>
+    await recordWebhookDeliveryResultService(ctx, args),
 });
 
 export const dispatchDueWebhookDeliveries = internalAction({
   args: { limit: v.optional(v.number()), now: v.optional(v.number()) },
-  handler: async (ctx, args): Promise<WebhookDeliveryDispatchResult> => {
-    return await dispatchDueWebhookDeliveriesService(ctx, args);
-  },
+  handler: async (ctx, args) =>
+    await dispatchDueWebhookDeliveriesService(ctx, args),
 });

@@ -1,6 +1,4 @@
-// Notify domain service barrel: re-exports every notify submodule's public
-// read/write API so other domains can import from `convex/notify/service`
-// instead of reaching into table handlers or individual service files.
+// Notify domain service barrel: re-exports every notify submodule's public API.
 export * from "./service/announcements";
 export * from "./service/emailEvents";
 export * from "./service/preferences";

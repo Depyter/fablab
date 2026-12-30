@@ -3,10 +3,7 @@ import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
-/**
- * Shared empty / zero state panel. Keeps copy hierarchy, icon treatment, and
- * action spacing identical on every admin list page.
- */
+/** Shared empty / zero state panel for admin list pages. */
 export function EmptyState({
   title,
   titleId,
@@ -66,19 +63,16 @@ export function EmptyState({
       ) : null}
     </div>
   );
-
-  if (!framed) return body;
-  return (
+  return framed ? (
     <div className="overflow-hidden rounded-2xl border border-border bg-card">
       {body}
     </div>
+  ) : (
+    body
   );
 }
 
-/**
- * Inline error panel with a retry action. Used when a query fails so staff
- * can recover without reloading the whole dashboard.
- */
+/** Inline error panel with an optional retry action. */
 export function ErrorState({
   title,
   message,

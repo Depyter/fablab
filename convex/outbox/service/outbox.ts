@@ -1,16 +1,7 @@
 // Outbox domain service: owns `domainEvents` table access and processing.
-//
-// Event log is ordered per `(aggregateType, aggregateId)` via `sequence` and
-// split across `state` (essential business-state projection) and `effect`
-// (best-effort notifications/messages/reminders/webhooks) lanes. The processor
-// enforces per-aggregate ordering within each lane, runs state before dependent
-// effects, retries with exponential backoff, dead-letters after 5 attempts,
-// supports staff requeue, and keeps legacy rows (undefined lane/sequence)
-// processable through the `by_due` fallback.
-//
-// Boundary routing: all reads/writes outside `domainEvents` route through the
-// provider context services in `./providers`; only `domainEvents` uses ctx.db
-// directly in this service.
+// Processing enforces per-aggregate ordering per lane, runs state before
+// dependent effects, retries with backoff, dead-letters after 5 attempts,
+// supports staff requeue, and keeps legacy rows processable through `by_due`.
 import { ConvexError } from "convex/values";
 import { retryBackoffSeconds } from "../../../shared/notifications";
 import { isRecord } from "../../../shared/primitives";
@@ -24,14 +15,10 @@ import {
   requirePolicy,
   requireStaffTier,
 } from "../../lib/authz";
-import {
-  compareByCreationAsc,
-  MAX_DATE_MS,
-  resolveScanLimit,
-} from "../../lib/invariants";
+import { compareByCreationAsc, resolveScanLimit } from "../../lib/invariants";
+import { resolveFutureScheduleTime } from "../../lib/scheduling";
 import { truncateUtf16Safe } from "../../lib/text";
 import {
-  type DomainEventHandler,
   getEffectHandler,
   getLegacyHandler,
   getStateHandler,
@@ -54,15 +41,9 @@ const MAX_DUE_COUNT_SCAN = 200;
 const TRANSIENT_DEFER_MS = 15_000;
 const DEAD_LETTER_DEFER_MS = 60 * 60 * 1000;
 const MAX_UNPARK_BATCH = 200;
-/**
- * Marker stored in `lastError` when an attempts>0 row is parked by per-
- * aggregate ordering (not a handler failure), so unpark can distinguish it
- * from genuine retry backoff without a schema change.
- */
 const ORDER_DEFERRAL_LAST_ERROR =
   "deferred: waiting for earlier aggregate event";
-/** Hard cap for the newest-first org event list returned by `listDomainEventsService`. */
-export const LIST_DOMAIN_EVENTS_MAX = 100;
+const LIST_DOMAIN_EVENTS_MAX = 100;
 
 function assertNow(now: number): void {
   if (!Number.isSafeInteger(now)) {
@@ -70,25 +51,7 @@ function assertNow(now: number): void {
   }
 }
 
-function clampNextAttemptAt(timestamp: number): number {
-  if (!Number.isFinite(timestamp) || timestamp <= 0) return 0;
-  return Math.min(MAX_DATE_MS, Math.trunc(timestamp));
-}
-
-function resolveNextAttemptAt(now: number, desired: number): number | null {
-  if (!Number.isFinite(now) || !Number.isFinite(desired)) return null;
-  if (now >= MAX_DATE_MS) return null;
-  const clamped = clampNextAttemptAt(desired);
-  return clamped > now ? clamped : null;
-}
-
-/**
- * Unpark order-deferred pending `effect` rows for an aggregate so once a
- * blocking state/effect row completes or a dead-lettered state row is
- * requeued they become immediately eligible. Order deferrals never burn an
- * attempt (`attempts === 0`) and mark `lastError` when they park an already-
- * attempted row; genuine retry backoff keeps its own error and timestamp.
- */
+/** Unpark order-deferred pending effect rows for an aggregate. */
 async function unparkDeferredEffectEvents(
   ctx: Pick<MutationCtx, "db">,
   args: {
@@ -112,9 +75,9 @@ async function unparkDeferredEffectEvents(
   for (const row of pendingEffects) {
     if (row.organizationId !== args.organizationId) continue;
     if ((row.nextAttemptAt ?? 0) <= 0) continue;
-    const isOrderDeferred =
-      row.attempts === 0 || row.lastError === ORDER_DEFERRAL_LAST_ERROR;
-    if (!isOrderDeferred) continue;
+    if (row.attempts !== 0 && row.lastError !== ORDER_DEFERRAL_LAST_ERROR) {
+      continue;
+    }
     await ctx.db.patch("domainEvents", row._id, {
       nextAttemptAt: 0,
       ...(row.lastError === ORDER_DEFERRAL_LAST_ERROR
@@ -126,16 +89,7 @@ async function unparkDeferredEffectEvents(
   }
 }
 
-/**
- * Merge a lane's due subgroups (retry, missing-nextAttemptAt legacy, fresh)
- * into the selection order consumed by the fair-lane allocator below. Each
- * subgroup is creation-sorted; the merged list round-robins across subgroups
- * (retry first) and dedupes by id, so any lane prefix of length n contains
- * the oldest retry row and each subgroup's share scales with the smaller
- * subgroups' sizes — neither retries nor legacy missing-field rows can be
- * starved by fresh inflow. Output ordering is not this list: selected rows
- * are re-sorted by creation before emission.
- */
+/** Round-robin merge of creation-sorted lane subgroups (retry-first priority). */
 function mergeLaneSubgroupsByPriority(
   subgroups: ReadonlyArray<ReadonlyArray<Doc<"domainEvents">>>,
 ): Array<Doc<"domainEvents">> {
@@ -144,45 +98,23 @@ function mergeLaneSubgroupsByPriority(
   );
   const seen = new Set<Id<"domainEvents">>();
   const merged: Array<Doc<"domainEvents">> = [];
-  const push = (row: Doc<"domainEvents"> | undefined) => {
-    if (!row || seen.has(row._id)) return;
-    seen.add(row._id);
-    merged.push(row);
-  };
-  let longest = 0;
-  for (const group of sortedGroups) {
-    longest = Math.max(longest, group.length);
-  }
+  const longest = Math.max(...sortedGroups.map((group) => group.length));
   for (let index = 0; index < longest; index++) {
     for (const group of sortedGroups) {
-      push(group[index]);
+      const row = group[index];
+      if (!row || seen.has(row._id)) continue;
+      seen.add(row._id);
+      merged.push(row);
     }
   }
   return merged;
 }
 
 /**
- * List due domain-event ids with fair per-lane slot reservations. State,
- * effect, and legacy rows are each queried through `by_lane_due` (legacy rows
- * match an `undefined` lane equality) so no lane can be crowded out by a
- * bounded scan or a sustained backlog in another lane.
- *
- * Within a lane, fresh rows (`nextAttemptAt` 0), due retry rows
- * (`nextAttemptAt` in (0, now]), and legacy rows with missing/undefined
- * `nextAttemptAt` are queried as separate bounded ranges, each `take(limit)`.
- * A single `nextAttemptAt <= now` range ordered ascending would place every
- * fresh row (0) ahead of every retry row (> 0), so under sustained fresh
- * inflow an older failed row — often the per-aggregate blocker deferring all
- * newer fresh rows behind it — would never be selected (livelock). Separate
- * subgroup queries make retries and missing-field legacy rows discoverable
- * within the bounded take, and `mergeLaneSubgroupsByPriority` round-robins
- * across the subgroups so no subgroup can starve.
- *
- * Slots are divided evenly across lanes that still have due rows, with unused
- * quota from drained lanes redistributed to the remaining lanes. Selected
- * rows are emitted in creation order within each lane, and state rows are
- * emitted before effect/legacy rows so state projection runs before
- * dependent effects.
+ * List due domain-event ids with fair per-lane slot reservations across state,
+ * effect, and legacy (undefined lane) rows. Within each lane fresh, retry, and
+ * legacy-missing-nextAttemptAt subgroups are queried separately then merged so
+ * no subgroup can starve under a bounded take.
  */
 export async function listDueDomainEventIdsService(
   ctx: Pick<QueryCtx, "db">,
@@ -190,8 +122,9 @@ export async function listDueDomainEventIdsService(
 ): Promise<Array<Id<"domainEvents">>> {
   const limit = resolveScanLimit(args.limit, 200);
   assertNow(args.now);
+  type Lane = Doc<"domainEvents">["lane"];
   const queryLaneSubgroups = async (
-    lane: Doc<"domainEvents">["lane"],
+    lane: Lane,
   ): Promise<Array<Doc<"domainEvents">>> => {
     const freshRows = await ctx.db
       .query("domainEvents")
@@ -211,9 +144,6 @@ export async function listDueDomainEventIdsService(
       )
       .order("asc")
       .take(limit);
-    // Legacy rows may omit `nextAttemptAt` entirely; they are indexed as
-    // undefined and match neither eq(0) nor gt(0). Query that subgroup
-    // explicitly so due selection never starves rows that countDue sees.
     const missingNextAttemptRows = await ctx.db
       .query("domainEvents")
       .withIndex("by_lane_due", (q) =>
@@ -227,37 +157,21 @@ export async function listDueDomainEventIdsService(
       freshRows,
     ]);
   };
-  const stateLane = {
-    rows: await queryLaneSubgroups("state"),
+  const makeLane = async (lane: Lane) => ({
+    rows: await queryLaneSubgroups(lane),
     offset: 0,
     selected: [] as Array<Doc<"domainEvents">>,
-  };
-  const effectLane = {
-    rows: await queryLaneSubgroups("effect"),
-    offset: 0,
-    selected: [] as Array<Doc<"domainEvents">>,
-  };
-  // Legacy rows have no lane field. Query them directly through the same
-  // lane index using an `undefined` equality (Convex indexes missing fields
-  // as undefined) so pre-lane pending rows cannot be crowded out by a bounded
-  // `by_due` scan over newer lane rows.
-  const legacyLane = {
-    rows: await queryLaneSubgroups(undefined),
-    offset: 0,
-    selected: [] as Array<Doc<"domainEvents">>,
-  };
+  });
+  const stateLane = await makeLane("state");
+  const effectLane = await makeLane("effect");
+  const legacyLane = await makeLane(undefined);
   const lanes = [stateLane, effectLane, legacyLane];
-  // Reserve a fair share for every lane with due rows before filling any
-  // leftover capacity. This prevents a continuous state inflow (or any other
-  // lane backlog) from starving effect/legacy work across repeated runs.
   let slotsLeft = limit;
   while (slotsLeft > 0) {
     const available = lanes.filter((lane) => lane.offset < lane.rows.length);
     if (available.length === 0) break;
     const share = Math.floor(slotsLeft / available.length);
     if (share === 0) {
-      // Fewer slots than active lanes: assign remaining slots deterministically
-      // in lane order (state, effect, legacy) without exceeding the limit.
       for (const lane of available) {
         if (slotsLeft === 0) break;
         const row = lane.rows[lane.offset];
@@ -270,8 +184,7 @@ export async function listDueDomainEventIdsService(
     }
     for (const lane of available) {
       const take = Math.min(share, lane.rows.length - lane.offset);
-      const batch = lane.rows.slice(lane.offset, lane.offset + take);
-      lane.selected.push(...batch);
+      lane.selected.push(...lane.rows.slice(lane.offset, lane.offset + take));
       lane.offset += take;
       slotsLeft -= take;
     }
@@ -297,10 +210,7 @@ export async function countDueDomainEventsService(
   return rows.length;
 }
 
-function resolveHandler(event: Doc<"domainEvents">): {
-  handler: DomainEventHandler;
-  enqueueWebhooks: boolean;
-} {
+function resolveHandler(event: Doc<"domainEvents">) {
   if (event.lane === "state") {
     const handler = getStateHandler(event.eventType);
     if (!handler) {
@@ -308,14 +218,10 @@ function resolveHandler(event: Doc<"domainEvents">): {
     }
     return { handler, enqueueWebhooks: false };
   }
-  if (event.lane === "effect") {
-    const handler = getEffectHandler(event.eventType);
-    if (!handler) {
-      throw new Error(`No handler registered for ${event.eventType}`);
-    }
-    return { handler, enqueueWebhooks: true };
-  }
-  const handler = getLegacyHandler(event.eventType);
+  const handler =
+    event.lane === "effect"
+      ? getEffectHandler(event.eventType)
+      : getLegacyHandler(event.eventType);
   if (!handler) {
     throw new Error(`No handler registered for ${event.eventType}`);
   }
@@ -343,91 +249,60 @@ async function skipEventForOrganization(
   });
 }
 
-interface LoadedOrderBlockers {
-  aggregateRows: Array<Doc<"domainEvents">>;
-  truncated: boolean;
-}
-
-/** Load bounded same-aggregate rows that can block this event's ordering. */
 async function loadOrderBlockers(
   ctx: Pick<MutationCtx, "db">,
   event: Doc<"domainEvents">,
   eventLane: "state" | "effect",
   eventSequence: number,
-): Promise<LoadedOrderBlockers> {
+): Promise<{ aggregateRows: Array<Doc<"domainEvents">>; truncated: boolean }> {
   const orderQueryLimit = MAX_AGGREGATE_ORDER_SCAN + 1;
-  const pendingStateRows = await ctx.db
+  const pendingRows = (
+    lane: "state" | "effect" | undefined,
+  ): Promise<Array<Doc<"domainEvents">>> =>
+    ctx.db
+      .query("domainEvents")
+      .withIndex("by_aggregate_lane_consumed_sequence", (q) =>
+        q
+          .eq("aggregateType", event.aggregateType)
+          .eq("aggregateId", event.aggregateId)
+          .eq("lane", lane)
+          .eq("consumedAt", 0)
+          .lte("sequence", eventSequence),
+      )
+      .order("asc")
+      .take(orderQueryLimit);
+  const pendingStateRows = await pendingRows("state");
+  if (eventLane !== "effect") {
+    return {
+      aggregateRows: pendingStateRows,
+      truncated: pendingStateRows.length > MAX_AGGREGATE_ORDER_SCAN,
+    };
+  }
+  const deadLetteredStateRows = await ctx.db
     .query("domainEvents")
-    .withIndex("by_aggregate_lane_consumed_sequence", (q) =>
+    .withIndex("by_aggregate_lane_deadletter_sequence", (q) =>
       q
         .eq("aggregateType", event.aggregateType)
         .eq("aggregateId", event.aggregateId)
         .eq("lane", "state")
-        .eq("consumedAt", 0)
-        .lte("sequence", eventSequence),
+        .gt("deadLetteredAt", undefined),
     )
     .order("asc")
     .take(orderQueryLimit);
-  const deadLetteredStateRows =
-    eventLane === "effect"
-      ? await ctx.db
-          .query("domainEvents")
-          .withIndex("by_aggregate_lane_deadletter_sequence", (q) =>
-            q
-              .eq("aggregateType", event.aggregateType)
-              .eq("aggregateId", event.aggregateId)
-              .eq("lane", "state")
-              .gt("deadLetteredAt", undefined),
-          )
-          .order("asc")
-          .take(orderQueryLimit)
-      : [];
-  const pendingEffectRows =
-    eventLane === "effect"
-      ? await ctx.db
-          .query("domainEvents")
-          .withIndex("by_aggregate_lane_consumed_sequence", (q) =>
-            q
-              .eq("aggregateType", event.aggregateType)
-              .eq("aggregateId", event.aggregateId)
-              .eq("lane", "effect")
-              .eq("consumedAt", 0)
-              .lte("sequence", eventSequence),
-          )
-          .order("asc")
-          .take(orderQueryLimit)
-      : [];
-  const pendingLegacyRows =
-    eventLane === "effect"
-      ? await ctx.db
-          .query("domainEvents")
-          .withIndex("by_aggregate_lane_consumed_sequence", (q) =>
-            q
-              .eq("aggregateType", event.aggregateType)
-              .eq("aggregateId", event.aggregateId)
-              .eq("lane", undefined)
-              .eq("consumedAt", 0)
-              .lte("sequence", eventSequence),
-          )
-          .order("asc")
-          .take(orderQueryLimit)
-      : [];
+  const pendingEffectRows = await pendingRows("effect");
+  const pendingLegacyRows = await pendingRows(undefined);
+  const rowGroups = [
+    pendingStateRows,
+    deadLetteredStateRows,
+    pendingEffectRows,
+    pendingLegacyRows,
+  ];
   return {
-    aggregateRows: [
-      ...pendingStateRows,
-      ...deadLetteredStateRows,
-      ...pendingEffectRows,
-      ...pendingLegacyRows,
-    ],
-    truncated:
-      pendingStateRows.length > MAX_AGGREGATE_ORDER_SCAN ||
-      deadLetteredStateRows.length > MAX_AGGREGATE_ORDER_SCAN ||
-      pendingEffectRows.length > MAX_AGGREGATE_ORDER_SCAN ||
-      pendingLegacyRows.length > MAX_AGGREGATE_ORDER_SCAN,
+    aggregateRows: rowGroups.flat(),
+    truncated: rowGroups.some((rows) => rows.length > MAX_AGGREGATE_ORDER_SCAN),
   };
 }
 
-/** Persist an order deferral (or dead-letter when no future date exists). */
 async function persistOrderDeferral(
   ctx: Pick<MutationCtx, "db">,
   event: Doc<"domainEvents">,
@@ -437,12 +312,13 @@ async function persistOrderDeferral(
   },
   now: number,
 ): Promise<void> {
-  // Push deferred rows past nextAttemptAt=0 without burning attempts so
-  // globally blocked aggregates cannot crowd out other orgs in freshRows.
   const desiredTarget = deferral.blockedByDeadLetterState
     ? now + DEAD_LETTER_DEFER_MS
     : Math.max(now + TRANSIENT_DEFER_MS, deferral.maxBlockingNextAttemptAt);
-  const targetNextAttemptAt = resolveNextAttemptAt(now, desiredTarget);
+  const targetNextAttemptAt = resolveFutureScheduleTime(
+    now,
+    Math.max(0, desiredTarget),
+  );
   if (targetNextAttemptAt === null) {
     const lastError = `dead-lettered: order deferral exceeds maximum Date range (${event.eventType})`;
     await ctx.db.patch("domainEvents", event._id, {
@@ -488,8 +364,6 @@ export async function applyDomainEventInternalService(
     return { status: "skipped" };
   }
   const providers = createOutboxProviders();
-  // Archived/deleted organization: never run handlers or enqueue webhooks;
-  // consume the event with an auditable skip marker.
   if (event.organizationId !== undefined) {
     const organization = await providers.identity.getOrganizationById(
       ctx,
@@ -504,11 +378,6 @@ export async function applyDomainEventInternalService(
       return { status: "skipped" };
     }
   }
-  // Per-aggregate ordering: defer this row while an older unconsumed (or
-  // dead-lettered state) row blocks it. Queries use the lane+consumed index so
-  // consumed history cannot crowd out a pending blocker past the scan cap.
-  // Deferral does not burn an attempt; if any bounded query truncates we fail
-  // closed (defer) rather than risk skipping a real blocker.
   const eventLane = normalizeLane(event.lane);
   const eventSequence = normalizeSequence(event.sequence);
   const blockers = await loadOrderBlockers(
@@ -525,17 +394,14 @@ export async function applyDomainEventInternalService(
   const { handler, enqueueWebhooks } = resolveHandler(event);
   let parsed: unknown;
   try {
-    const payload: unknown = JSON.parse(event.payload);
-    parsed = payload;
+    parsed = JSON.parse(event.payload);
   } catch {
     throw new Error("Event payload is not valid JSON");
   }
   if (!isRecord(parsed)) {
     throw new Error("Event payload must be a JSON object");
   }
-  // Handler runs inside this single mutation transaction: any throw rolls
-  // back every write the handler performed before failing.
-  await handler(parsed, ctx, event, providers);
+  await handler({ payload: parsed, ctx, event, providers });
   if (enqueueWebhooks && event.organizationId !== undefined) {
     await providers.webhooks.enqueueWebhookDeliveriesForEvent(ctx, {
       organizationId: event.organizationId,
@@ -563,11 +429,7 @@ export async function applyDomainEventInternalService(
 export async function recordDomainEventFailureService(
   ctx: Pick<MutationCtx, "db"> & Partial<Pick<MutationCtx, "scheduler">>,
   args: { eventId: Id<"domainEvents">; error: string; now: number },
-): Promise<{
-  recorded: boolean;
-  attempts: number;
-  deadLettered: boolean;
-}> {
+) {
   assertNow(args.now);
   const event = await ctx.db.get("domainEvents", args.eventId);
   if (event?.consumedAt !== 0) {
@@ -582,16 +444,15 @@ export async function recordDomainEventFailureService(
   const retryAt =
     attempts >= MAX_EVENT_ATTEMPTS
       ? null
-      : resolveNextAttemptAt(args.now, args.now + backoffMs);
+      : resolveFutureScheduleTime(args.now, Math.max(0, args.now + backoffMs));
   const dead = attempts >= MAX_EVENT_ATTEMPTS || retryAt === null;
   const lastError = dead
     ? `dead-lettered after ${attempts} attempts: ${args.error}`
     : args.error;
-  const nextAttemptAt = retryAt === null ? args.now : retryAt;
   await ctx.db.patch("domainEvents", event._id, {
     consumedAt: dead ? args.now : 0,
     attempts,
-    nextAttemptAt: dead ? args.now : nextAttemptAt,
+    nextAttemptAt: retryAt ?? args.now,
     lastError,
     ...(dead ? { deadLetteredAt: args.now } : {}),
   });
@@ -699,12 +560,6 @@ export async function processDomainEventsService(
     internal.bookings.outbox.countDueDomainEvents,
     { now },
   );
-  // A full bounded scan whose rows all moved (processed, failed/retried,
-  // blocked/deferred, or already gone) must keep draining even when nothing
-  // counted as `processed`: later currently-due orgs/rows would otherwise be
-  // stranded until the hourly sweep. Rows that did not move (e.g. a
-  // fully-leased patch) never satisfy this because no full batch left the due
-  // set.
   const fullBatchConsumed = dueIds.length === limit;
   const batchProgressed = processed + failed + skipped + missing > 0;
   if (pending > 0 && fullBatchConsumed && batchProgressed) {
@@ -713,32 +568,18 @@ export async function processDomainEventsService(
   return { processed, failed, deadLettered, pending };
 }
 
-/**
- * Privacy-safe allowlisted row returned by `listDomainEventsService`.
- * Exposes scheduling/status metadata only: `payload` and `snapshot` are never
- * included. Optional schema fields are normalized to `null` so serialization
- * is deterministic across Convex and direct calls.
- */
-export interface DomainEventListItemDto {
-  _id: Id<"domainEvents">;
-  _creationTime: number;
-  organizationId: NonNullable<Doc<"domainEvents">["organizationId"]> | null;
-  aggregateType: string;
-  aggregateId: string;
-  eventType: string;
-  sequence: number | null;
-  lane: NonNullable<Doc<"domainEvents">["lane"]> | null;
-  attempts: number;
-  consumedAt: number;
-  nextAttemptAt: number | null;
-  lastError: string | null;
-  deadLetteredAt: number | null;
-}
-
-function toDomainEventListItemDto(
-  event: Doc<"domainEvents">,
-): DomainEventListItemDto {
-  return {
+export async function listDomainEventsService(
+  ctx: Pick<QueryCtx, "db"> & { actor: Actor },
+  _args: { organizationId?: Id<"organizations"> } = {},
+) {
+  const org = requireOrganization(ctx.actor);
+  requireStaffTier(ctx.actor);
+  const rows = await ctx.db
+    .query("domainEvents")
+    .withIndex("by_org", (q) => q.eq("organizationId", org._id))
+    .order("desc")
+    .take(LIST_DOMAIN_EVENTS_MAX);
+  return rows.map((event) => ({
     _id: event._id,
     _creationTime: event._creationTime,
     organizationId: event.organizationId ?? null,
@@ -752,27 +593,5 @@ function toDomainEventListItemDto(
     nextAttemptAt: event.nextAttemptAt ?? null,
     lastError: event.lastError ?? null,
     deadLetteredAt: event.deadLetteredAt ?? null,
-  };
-}
-
-/**
- * List the newest `LIST_DOMAIN_EVENTS_MAX` (100) domain events for the caller's
- * active organization, newest first.
- *
- * Requires staff tier through the canonical `requireStaffTier` policy gate
- * (owner/admin/staff or platform.admin org member). Rows are explicit
- * allowlist DTOs and never expose `payload` or `snapshot`.
- */
-export async function listDomainEventsService(
-  ctx: Pick<QueryCtx, "db"> & { actor: Actor },
-  _args: { organizationId?: Id<"organizations"> } = {},
-): Promise<DomainEventListItemDto[]> {
-  const org = requireOrganization(ctx.actor);
-  requireStaffTier(ctx.actor);
-  const rows = await ctx.db
-    .query("domainEvents")
-    .withIndex("by_org", (q) => q.eq("organizationId", org._id))
-    .order("desc")
-    .take(LIST_DOMAIN_EVENTS_MAX);
-  return rows.map(toDomainEventListItemDto);
+  }));
 }

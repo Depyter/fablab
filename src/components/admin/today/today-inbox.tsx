@@ -1,23 +1,19 @@
-// Today inbox: everything waiting on a person, grouped by booking and
-// ordered by severity (decisions, money to verify, registration
-// approvals, expiring holds). Each row offers exactly one next legal
-// action. Delivery issues and today's schedule sit alongside the queue.
-
+// Today inbox: waiting work grouped by severity, one next action per row.
 import { api } from "@convex/_generated/api";
 import type { Id } from "@convex/_generated/dataModel";
 import { convexQuery } from "@convex-dev/react-query";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useMutation } from "convex/react";
 import { Check } from "lucide-react";
-import { type ReactNode, useEffect, useState } from "react";
-import { toast } from "sonner";
+import { useEffect, useState } from "react";
 import { BookingPeekSheet } from "@/components/admin/bookings/booking-peek-sheet";
 import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import { FilterChip } from "@/components/admin/shared/filter-chip";
 import { plural } from "@/components/admin/shared/format";
 import { PageHeader } from "@/components/admin/shared/page-header";
 import { EmptyState, ErrorState } from "@/components/admin/shared/states";
+import { useAdminAction } from "@/components/admin/shared/use-admin-action";
 import {
   DecisionRow,
   ExpiringHoldRow,
@@ -31,9 +27,8 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 
 type FilterKey = "all" | "bookings" | "payments" | "approvals" | "holds";
-
+const SKELETON_ROWS = ["a", "b", "c"] as const;
 export function TodayInbox() {
-  const queryClient = useQueryClient();
   const inboxQuery = useQuery(convexQuery(api.admin.inbox.getStaffInbox, {}));
   const profileQuery = useQuery(
     convexQuery(api.identity.profiles.getMyProfile, {}),
@@ -43,44 +38,27 @@ export function TodayInbox() {
   const approveRegistration = useMutation(
     api.events.registrations.approveRegistration,
   );
+  const { run } = useAdminAction();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterKey>("all");
   const [peekBookingId, setPeekBookingId] = useState<Id<"bookings"> | null>(
     null,
   );
-
-  const invalidate = () => {
-    void queryClient.invalidateQueries();
-  };
-
-  async function handleConfirmPayment(paymentId: Id<"payments">) {
-    setBusyId(paymentId);
-    try {
-      await confirmPayment({ paymentId });
-      toast.success("Payment confirmed");
-      invalidate();
-    } catch (error) {
-      toast.error(cleanErrorMessage(error));
-    } finally {
-      setBusyId(null);
-    }
-  }
-
-  async function handleApproveRegistration(
-    registrationId: Id<"registrations">,
+  function runRowAction(
+    key: string,
+    action: () => Promise<unknown>,
+    message: string,
   ) {
-    setBusyId(registrationId);
-    try {
-      await approveRegistration({ registrationId });
-      toast.success("Registration approved");
-      invalidate();
-    } catch (error) {
-      toast.error(cleanErrorMessage(error));
-    } finally {
+    setBusyId(key);
+    const clearBusy = () => {
       setBusyId(null);
-    }
+    };
+    void run(action, {
+      successMessage: message,
+      onSuccess: clearBusy,
+      onError: clearBusy,
+    });
   }
-
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const refreshNow = () => setNow(Date.now());
@@ -102,7 +80,6 @@ export function TodayInbox() {
     year: "numeric",
   });
   const dayIso = `${todayDate.getFullYear()}-${String(todayDate.getMonth() + 1).padStart(2, "0")}-${String(todayDate.getDate()).padStart(2, "0")}`;
-
   const header = (
     <PageHeader
       title="Today"
@@ -113,7 +90,6 @@ export function TodayInbox() {
       }
     />
   );
-
   if (inboxQuery.isPending) {
     return (
       <div className="grid gap-4">
@@ -122,15 +98,14 @@ export function TodayInbox() {
           <div className="grid gap-3 rounded-2xl border border-border bg-card p-5">
             <Skeleton className="h-5 w-40" />
             <Skeleton className="h-4 w-64 max-w-full" />
-            <Skeleton className="mt-2 h-14 rounded-xl" />
-            <Skeleton className="h-14 rounded-xl" />
-            <Skeleton className="h-14 rounded-xl" />
+            {SKELETON_ROWS.map((key) => (
+              <Skeleton key={key} className="h-14 rounded-xl" />
+            ))}
           </div>
         </div>
       </div>
     );
   }
-
   if (inboxQuery.isError) {
     return (
       <div className="grid gap-4">
@@ -138,76 +113,54 @@ export function TodayInbox() {
         <ErrorState
           title="Couldn't load your inbox"
           message={cleanErrorMessage(inboxQuery.error)}
-          onRetry={() => {
-            void inboxQuery.refetch();
-          }}
+          onRetry={() => void inboxQuery.refetch()}
         />
       </div>
     );
   }
-
   const data = inboxQuery.data;
-  const counts: Record<Exclude<FilterKey, "all">, number> = {
-    bookings: data.decisions.length,
-    payments: data.moneyToVerify.length,
-    approvals: data.pendingApprovals.length,
-    holds: data.expiringIntents.length,
-  };
-  const waitingCount =
-    counts.bookings + counts.payments + counts.approvals + counts.holds;
-
-  const groups: Array<{
-    key: Exclude<FilterKey, "all">;
-    singular: string;
-    plural: string;
-    chip: string;
-    zeroCopy: string;
-    count: number;
-    rows: Array<ReactNode>;
-  }> = [
+  const groups = [
     {
-      key: "bookings",
+      key: "bookings" as const,
       singular: "booking to review",
-      plural: "bookings to review",
       chip: "Bookings",
       zeroCopy: "No bookings are waiting for a decision.",
-      count: counts.bookings,
       rows: data.decisions.map((row) => (
         <DecisionRow
           key={row.bookingId}
           row={row}
           now={now}
-          onOpen={(bookingId) => setPeekBookingId(bookingId)}
+          onOpen={setPeekBookingId}
         />
       )),
     },
     {
-      key: "payments",
+      key: "payments" as const,
       singular: "payment to confirm",
-      plural: "payments to confirm",
       chip: "Payments",
       zeroCopy: "No payments are waiting to be confirmed.",
-      count: counts.payments,
       rows: data.moneyToVerify.map((row) => (
         <MoneyToVerifyRow
           key={row.paymentId}
           row={row}
           now={now}
           busy={busyId === row.paymentId}
-          onConfirm={(paymentId) => {
-            void handleConfirmPayment(paymentId);
-          }}
-          onOpen={(bookingId) => setPeekBookingId(bookingId)}
+          onConfirm={(paymentId) =>
+            runRowAction(
+              paymentId,
+              () => confirmPayment({ paymentId }),
+              "Payment confirmed",
+            )
+          }
+          onOpen={setPeekBookingId}
         />
       )),
     },
     {
-      key: "approvals",
+      key: "approvals" as const,
       singular: "registration to approve",
-      plural: "registrations to approve",
       chip: "Approvals",
       zeroCopy: "No registrations are waiting for approval.",
-      count: counts.approvals,
       rows: data.pendingApprovals.map((row) => (
         <PendingApprovalRow
           key={row.registrationId}
@@ -215,39 +168,43 @@ export function TodayInbox() {
           now={now}
           busy={busyId === row.registrationId}
           blockedReason={approvalBlockedReason(row, currentProfileId, now)}
-          onApprove={(registrationId) => {
-            void handleApproveRegistration(registrationId);
-          }}
+          onApprove={(registrationId) =>
+            runRowAction(
+              registrationId,
+              () => approveRegistration({ registrationId }),
+              "Registration approved",
+            )
+          }
         />
       )),
     },
     {
-      key: "holds",
+      key: "holds" as const,
       singular: "hold expiring soon",
-      plural: "holds expiring soon",
       chip: "Holds",
       zeroCopy: "No payment holds are expiring soon.",
-      count: counts.holds,
       rows: data.expiringIntents.map((row) => (
         <ExpiringHoldRow
           key={row.intentId}
           row={row}
           now={now}
-          onOpen={(bookingId) => setPeekBookingId(bookingId)}
+          onOpen={setPeekBookingId}
         />
       )),
     },
   ];
-
+  const waitingCount = groups.reduce(
+    (sum, group) => sum + group.rows.length,
+    0,
+  );
   const deliveryTotal =
     data.deliveryFailures.domainEvents.count +
     data.deliveryFailures.webhooks.count +
     data.deliveryFailures.notifications.count;
   const hasDelivery = deliveryTotal > 0;
-
   const visibleGroups =
     filter === "all"
-      ? groups.filter((group) => group.count > 0)
+      ? groups.filter((group) => group.rows.length > 0)
       : groups.filter((group) => group.key === filter);
   const activeGroup =
     filter === "all"
@@ -256,14 +213,13 @@ export function TodayInbox() {
         : null
       : (groups.find((group) => group.key === filter) ?? null);
   const queueTitle = activeGroup
-    ? plural(activeGroup.count, activeGroup.singular, activeGroup.plural)
-    : `${plural(waitingCount, "item", "items")} waiting`;
-
+    ? plural(activeGroup.rows.length, activeGroup.singular)
+    : `${plural(waitingCount, "item")} waiting`;
   const queueBody =
     waitingCount === 0 ? null : (
       <div id="queue-body" aria-live="polite">
         {visibleGroups.map((group) =>
-          group.count === 0 ? (
+          group.rows.length === 0 ? (
             <p
               key={group.key}
               className="px-5 py-9 text-center text-[13px] text-muted-foreground"
@@ -273,7 +229,7 @@ export function TodayInbox() {
           ) : (
             <section
               key={group.key}
-              aria-label={plural(group.count, group.singular, group.plural)}
+              aria-label={plural(group.rows.length, group.singular)}
               className="border-t border-border first:border-t-0"
             >
               <div className="divide-y divide-border">{group.rows}</div>
@@ -282,7 +238,6 @@ export function TodayInbox() {
         )}
       </div>
     );
-
   return (
     <div className="grid gap-4">
       {header}
@@ -291,9 +246,9 @@ export function TodayInbox() {
           {hasDelivery ? (
             <DeliveryIssuesSection failures={data.deliveryFailures} now={now} />
           ) : null}
-          {waitingCount === 0 ? (
-            <section aria-labelledby="queue-heading" className="min-w-0">
-              <div className="overflow-hidden rounded-2xl border border-border bg-card">
+          <section aria-labelledby="queue-heading" className="min-w-0">
+            <div className="overflow-hidden rounded-2xl border border-border bg-card">
+              {waitingCount === 0 ? (
                 <EmptyState
                   tone="success"
                   titleId="queue-heading"
@@ -311,57 +266,53 @@ export function TodayInbox() {
                     </>
                   }
                 />
-              </div>
-            </section>
-          ) : (
-            <section aria-labelledby="queue-heading" className="min-w-0">
-              <div className="overflow-hidden rounded-2xl border border-border bg-card">
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 pt-4 pb-3.5 sm:gap-x-5 sm:px-5 sm:pt-5 sm:pb-4">
-                  <div className="min-w-0">
-                    <h2
-                      id="queue-heading"
-                      className="text-base leading-snug font-semibold tracking-[-0.012em]"
-                    >
-                      {queueTitle}
-                    </h2>
-                  </div>
-                  <fieldset className="m-0 flex min-w-0 flex-wrap gap-1.5 border-0 p-0">
-                    <legend className="sr-only">Filter queue</legend>
-                    <FilterChip
-                      label="All"
-                      count={waitingCount}
-                      active={filter === "all"}
-                      ariaControls="queue-body"
-                      onClick={() => setFilter("all")}
-                    />
-                    {groups.map((group) => (
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 pt-4 pb-3.5 sm:gap-x-5 sm:px-5 sm:pt-5 sm:pb-4">
+                    <div className="min-w-0">
+                      <h2
+                        id="queue-heading"
+                        className="text-base leading-snug font-semibold tracking-[-0.012em]"
+                      >
+                        {queueTitle}
+                      </h2>
+                    </div>
+                    <fieldset className="m-0 flex min-w-0 flex-wrap gap-1.5 border-0 p-0">
+                      <legend className="sr-only">Filter queue</legend>
                       <FilterChip
-                        key={group.key}
-                        label={group.chip}
-                        count={group.count}
-                        active={filter === group.key}
+                        label="All"
+                        count={waitingCount}
+                        active={filter === "all"}
                         ariaControls="queue-body"
-                        onClick={() => setFilter(group.key)}
+                        onClick={() => setFilter("all")}
                       />
-                    ))}
-                  </fieldset>
-                </div>
-                {queueBody}
-              </div>
-            </section>
-          )}
+                      {groups.map((group) => (
+                        <FilterChip
+                          key={group.key}
+                          label={group.chip}
+                          count={group.rows.length}
+                          active={filter === group.key}
+                          ariaControls="queue-body"
+                          onClick={() => setFilter(group.key)}
+                        />
+                      ))}
+                    </fieldset>
+                  </div>
+                  {queueBody}
+                </>
+              )}
+            </div>
+          </section>
         </div>
-
         <div className="grid min-w-0 gap-4 sm:gap-5">
           <TodayScheduleTimeline
             items={data.todaySchedule.items}
             timeZone={data.todaySchedule.timeZone}
             now={now}
-            onSelectBooking={(bookingId) => setPeekBookingId(bookingId)}
+            onSelectBooking={setPeekBookingId}
           />
         </div>
       </div>
-
       <BookingPeekSheet
         bookingId={peekBookingId}
         onOpenChange={(open) => {

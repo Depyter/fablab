@@ -1,27 +1,28 @@
 import { api } from "@convex/_generated/api";
-import { convexQuery } from "@convex-dev/react-query";
+import { convexQuery, useConvexMutation } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { Pencil, Plus } from "lucide-react";
 import { useState } from "react";
-import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { ConfirmActionDialog } from "@/components/admin/shared/confirm-dialog";
 import { plural } from "@/components/admin/shared/format";
-import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { workshopAccent } from "@/lib/type-colors";
 import { basePriceItem } from "./format";
+import { CreateOccurrenceDialog } from "./occurrence-dialogs";
 import {
-  CancelOccurrenceButton,
-  CreateOccurrenceDialog,
-} from "./occurrence-dialogs";
-import { formatOccurrenceWhen, type OccurrenceRow } from "./occurrence-shared";
+  CANCEL_OCCURRENCE_PROPS,
+  cancelOccurrenceDescription,
+  formatOccurrenceWhen,
+  type OccurrenceRow,
+} from "./occurrence-shared";
 import { OccurrenceSheet } from "./occurrence-sheet";
 import {
   type EventTypeRow,
   type PriceBookRow,
   ServiceSidePage,
 } from "./service-side-page";
-import { LoadingRows } from "./shared";
+import { ListCard, ListState, ListToolbar } from "./shared";
 
 function WorkshopCard({
   service,
@@ -39,29 +40,31 @@ function WorkshopCard({
   onSelectOccurrence: (occurrenceId: string) => void;
 }) {
   const accent = workshopAccent(service.slug);
+  const cancelOccurrence = useConvexMutation(
+    api.events.occurrences.cancelOccurrence,
+  );
   return (
-    <div className="overflow-hidden rounded-2xl border border-border bg-card">
-      <div className="border-b border-border px-4 pt-4 pb-3.5 sm:px-5">
-        <h2 className="text-base font-semibold tracking-tight">
-          <button
-            type="button"
-            aria-haspopup="dialog"
-            onClick={() => onOpenService(service)}
-            className="flex w-full cursor-pointer items-center gap-2 rounded-sm text-left hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-          >
-            <span
-              aria-hidden
-              className="size-2.5 shrink-0 rounded-full border border-border"
-              style={{ backgroundColor: accent.hex }}
-            />
-            <span className="min-w-0 flex-1 truncate">{service.name}</span>
-            <Pencil
-              aria-hidden="true"
-              className="size-4 shrink-0 text-muted-foreground"
-            />
-          </button>
-        </h2>
-      </div>
+    <ListCard
+      title={
+        <button
+          type="button"
+          aria-haspopup="dialog"
+          onClick={() => onOpenService(service)}
+          className="flex w-full cursor-pointer items-center gap-2 rounded-sm text-left hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          <span
+            aria-hidden
+            className="size-2.5 shrink-0 rounded-full border border-border"
+            style={{ backgroundColor: accent.hex }}
+          />
+          <span className="min-w-0 flex-1 truncate">{service.name}</span>
+          <Pencil
+            aria-hidden="true"
+            className="size-4 shrink-0 text-muted-foreground"
+          />
+        </button>
+      }
+    >
       {occurrences.length === 0 ? (
         <p className="px-4 py-3 text-sm text-muted-foreground sm:px-5">
           No upcoming sessions.
@@ -97,16 +100,27 @@ function WorkshopCard({
                     </Badge>
                   )}
                 </button>
-                <CancelOccurrenceButton
-                  occurrence={occurrence}
-                  timeZone={occurrenceTimeZone}
+                <ConfirmActionDialog
+                  trigger={
+                    <Button variant="destructive" size="sm">
+                      Cancel
+                    </Button>
+                  }
+                  {...CANCEL_OCCURRENCE_PROPS}
+                  description={cancelOccurrenceDescription(
+                    occurrence,
+                    occurrenceTimeZone,
+                  )}
+                  onConfirm={() =>
+                    cancelOccurrence({ occurrenceId: occurrence._id })
+                  }
                 />
               </li>
             );
           })}
         </ul>
       )}
-    </div>
+    </ListCard>
   );
 }
 
@@ -151,8 +165,6 @@ export function OccurrencesSection() {
     bookById.set(book._id, book);
   }
 
-  // Workshops container = flat-priced services, one card per workshop
-  // service (even with no upcoming sessions, so it stays editable).
   const workshopServices = eventTypes.filter((service) => {
     const book = service.priceBookId
       ? bookById.get(service.priceBookId)
@@ -179,33 +191,31 @@ export function OccurrencesSection() {
 
   return (
     <div className="grid gap-4">
-      <div className="flex items-center justify-between gap-3">
-        <p className="text-sm text-muted-foreground">
-          {occurrencesQuery.data
+      <ListToolbar
+        summary={
+          occurrencesQuery.data
             ? plural(occurrencesQuery.data.length, "upcoming session")
-            : "Scheduled workshop sessions."}
-        </p>
-        <Button onClick={() => setCreateOpen(true)}>
-          <Plus /> New occurrence
-        </Button>
-      </div>
+            : "Scheduled workshop sessions."
+        }
+        action={
+          <Button onClick={() => setCreateOpen(true)}>
+            <Plus aria-hidden="true" /> New occurrence
+          </Button>
+        }
+      />
 
-      {occurrencesQuery.isPending ? (
-        <LoadingRows rows={4} />
-      ) : occurrencesQuery.error ? (
-        <ErrorState
-          title="Couldn’t load this list"
-          message={cleanErrorMessage(occurrencesQuery.error)}
-          onRetry={() => void occurrencesQuery.refetch()}
-        />
-      ) : workshopServices.length === 0 ? (
-        <EmptyState
-          framed
-          title="No workshops yet"
-          description="Create a workshop service (flat pricing) to schedule sessions."
-        />
-      ) : (
-        workshopServices.map((service) => (
+      <ListState
+        isPending={occurrencesQuery.isPending}
+        error={occurrencesQuery.error}
+        onRetry={() => void occurrencesQuery.refetch()}
+        isEmpty={workshopServices.length === 0}
+        empty={{
+          title: "No workshops yet",
+          description:
+            "Create a workshop service (flat pricing) to schedule sessions.",
+        }}
+      >
+        {workshopServices.map((service) => (
           <WorkshopCard
             key={service._id}
             service={service}
@@ -215,8 +225,8 @@ export function OccurrencesSection() {
             onOpenService={openService}
             onSelectOccurrence={setSelectedOccurrenceId}
           />
-        ))
-      )}
+        ))}
+      </ListState>
 
       <ServiceSidePage
         key={selectedService?._id ?? "none"}

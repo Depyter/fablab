@@ -1,7 +1,7 @@
 import { convexTest } from "convex-test";
 import { describe, expect, test, vi } from "vitest";
 import { api, components, internal } from "../convex/_generated/api";
-import type { Id } from "../convex/_generated/dataModel";
+import type { Doc, Id } from "../convex/_generated/dataModel";
 import type { MutationCtx } from "../convex/_generated/server";
 import { createAuthOptions, createAuthSchemaOptions } from "../convex/auth";
 import betterAuthSchema from "../convex/betterAuth/schema";
@@ -14,188 +14,369 @@ import {
 import { MAX_DATE_MS } from "../convex/lib/invariants";
 import schema from "../convex/schema";
 import {
+  addMember,
+  createOrg,
+  insertFile,
+  profileIdBySubject,
+  storeBlob,
+} from "./fixtures";
+import {
+  createBetterAuthUser,
   flushScheduledFunctions,
-  resolveTestSubject,
   setupUsers,
+  type TestActor,
+  type TestConvex,
   withFakeClock,
 } from "./helper";
 import { withEnv } from "./testEnv";
 
-const betterAuthModules = import.meta.glob(
-  "../convex/betterAuth/**/*.{ts,tsx}",
-);
+const convexModules = import.meta.glob("../convex/**/*.{ts,tsx}");
+const baModules = import.meta.glob("../convex/betterAuth/**/*.{ts,tsx}");
+const ADMIN_PRIVS: Array<"platform.admin" | "org.create"> = [
+  "platform.admin",
+  "org.create",
+];
+const SECRET = "test-secret-value-0123456789";
 
-async function profileIdBySubject(
-  t: Awaited<ReturnType<typeof setupUsers>>["t"],
-  subject: string,
-): Promise<Id<"userProfile">> {
-  const id = await t.run(async (ctx) => {
-    const profile = await ctx.db
-      .query("userProfile")
-      .withIndex("by_userId", (q) =>
-        q.eq("userId", resolveTestSubject(t, subject)),
-      )
-      .first();
-    return profile?._id;
-  });
-  if (!id) throw new Error(`no profile for subject ${subject}`);
-  return id;
+function freshBaTest() {
+  const t = convexTest(schema, convexModules);
+  t.registerComponent("betterAuth", betterAuthSchema, baModules);
+  return t;
 }
 
-type TestConvex = Awaited<ReturnType<typeof setupUsers>>["t"];
+type AuthOptionsShape = {
+  baseURL?: string;
+  trustedOrigins?: string[];
+  secret?: string;
+  emailVerification?: unknown;
+  emailAndPassword?: { enabled?: boolean; requireEmailVerification?: boolean };
+  socialProviders?: Record<string, unknown>;
+  onAPIError?: { errorURL?: string };
+  rateLimit?: {
+    enabled?: boolean;
+    storage?: string;
+    customRules?: Record<string, unknown>;
+  };
+  advanced?: { useSecureCookies?: boolean; ipAddress?: unknown };
+};
+const getAuthOpts = () => createAuthOptions({} as never) as AuthOptionsShape;
 
-async function createBetterAuthUser(
+const getUser = (t: TestConvex, id: Id<"userProfile">) =>
+  t.run((c) => c.db.get("userProfile", id));
+const getInvite = (t: TestConvex, id: Id<"invitations">) =>
+  t.run((c) => c.db.get("invitations", id));
+const patchUser = (
   t: TestConvex,
-  data: {
-    name: string;
-    email: string;
-    emailVerified?: boolean;
-    role?: string;
+  id: Id<"userProfile">,
+  patch: Partial<Doc<"userProfile">>,
+) => t.run((c) => c.db.patch("userProfile", id, patch));
+
+const syncAuth = (
+  t: TestConvex,
+  authUserId: string,
+  opts: {
+    banned: boolean;
+    banReason?: string;
+    banExpiresAt?: number | null;
   },
-): Promise<string> {
-  return await t.run(async (ctx) => {
-    const user = await ctx.runMutation(components.betterAuth.adapter.create, {
-      input: {
-        model: "user",
-        data: {
-          name: data.name,
-          email: data.email,
-          emailVerified: data.emailVerified ?? true,
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-          ...(data.role ? { role: data.role } : {}),
-        },
-      },
-    });
-    return (user as { _id: string })._id;
+) =>
+  t.mutation(internal.identity.profiles.syncProfileFromAuthUpdate, {
+    authUserId,
+    name: "Maker",
+    email: "delivered+maker@resend.dev",
+    ...opts,
   });
-}
 
-async function bindSetupUser(
+const onUpdate = (
+  t: TestConvex,
+  oldDoc: Record<string, unknown>,
+  newDoc: Record<string, unknown>,
+) => t.mutation(internal.auth.onUpdate, { model: "user", oldDoc, newDoc });
+
+const onDelete = (t: TestConvex, doc: Record<string, unknown>) =>
+  t.mutation(internal.auth.onDelete, { model: "user", doc });
+
+const listMems = (a: TestActor, organizationId: Id<"organizations">) =>
+  a.query(api.identity.memberships.listMembers, { organizationId });
+
+const suspMem = (
+  a: TestActor,
+  organizationId: Id<"organizations">,
+  membershipId: Id<"memberships">,
+) =>
+  a.mutation(api.identity.memberships.suspendMember, {
+    organizationId,
+    membershipId,
+  });
+
+const unsuspMem = (
+  a: TestActor,
+  organizationId: Id<"organizations">,
+  membershipId: Id<"memberships">,
+) =>
+  a.mutation(api.identity.memberships.unsuspendMember, {
+    organizationId,
+    membershipId,
+  });
+
+const archOrg = (a: TestActor, organizationId: Id<"organizations">) =>
+  a.mutation(api.identity.organizations.archiveOrganization, {
+    organizationId,
+  });
+
+const upsert = (
+  t: TestConvex,
+  authUserId: string,
+  name: string,
+  email: string,
+  emailVerified?: boolean,
+) =>
+  t.mutation(internal.identity.profiles.upsertProfileFromAuthUser, {
+    authUserId,
+    name,
+    email,
+    ...(emailVerified !== undefined ? { emailVerified } : {}),
+  });
+
+const ban = (
+  actor: TestActor,
+  profileId: Id<"userProfile">,
+  extra?: { reason?: string; expiresInSeconds?: number },
+) =>
+  actor.mutation(api.identity.profiles.requestBanUser, { profileId, ...extra });
+
+const unban = (actor: TestActor, profileId: Id<"userProfile">) =>
+  actor.mutation(api.identity.profiles.requestUnbanUser, { profileId });
+
+const invite = (
+  actor: TestActor,
+  organizationId: Id<"organizations">,
+  email: string,
+  role: "member" | "staff" = "member",
+) =>
+  actor.mutation(api.identity.memberships.inviteMember, {
+    organizationId,
+    email,
+    role,
+  });
+
+const accept = (actor: TestActor, invitationId: Id<"invitations">) =>
+  actor.mutation(api.identity.memberships.acceptInvitation, { invitationId });
+
+const setRole = (
+  actor: TestActor,
+  organizationId: Id<"organizations">,
+  membershipId: Id<"memberships">,
+  role: "owner" | "member" | "staff" | "admin",
+) =>
+  actor.mutation(api.identity.memberships.updateMemberRole, {
+    organizationId,
+    membershipId,
+    role,
+  });
+
+const banState = (
+  t: TestConvex,
+  profileId: Id<"userProfile">,
+  suspended: boolean,
+  extra?: { reason?: string; expiresAt?: number },
+) =>
+  t.mutation(internal.identity.profiles.setProfileBanState, {
+    profileId,
+    suspended,
+    ...extra,
+  });
+
+const liftBan = (
+  t: TestConvex,
+  profileId: Id<"userProfile">,
+  expectedBanExpiresAt: number,
+  attempt?: number,
+) =>
+  t.mutation(internal.identity.profiles.liftExpiredBanInternal, {
+    profileId,
+    expectedBanExpiresAt,
+    ...(attempt !== undefined ? { attempt } : {}),
+  });
+
+const actorCtx = (
   t: TestConvex,
   subject: string,
-  name: string,
-  _email: string,
-): Promise<ReturnType<TestConvex["withIdentity"]>> {
-  return t.withIdentity({
-    subject: resolveTestSubject(t, subject),
-    name,
+  now: number,
+  organizationId?: Id<"organizations">,
+) =>
+  t.query(internal.lib.authz.getActorContextInternal, {
+    subject,
+    now,
+    ...(organizationId !== undefined ? { organizationId } : {}),
   });
-}
 
-async function getBetterAuthUser(t: TestConvex, id: string) {
-  return await t.run(async (ctx) => {
-    const user = await ctx.runQuery(components.betterAuth.adapter.findOne, {
+const getOrg = (actor: TestActor, organizationId: Id<"organizations">) =>
+  actor.query(api.identity.organizations.getOrganization, { organizationId });
+
+const updateOrg = (
+  actor: TestActor,
+  organizationId: Id<"organizations">,
+  patch: { name?: string; timeZone?: string; currency?: string },
+) =>
+  actor.mutation(api.identity.organizations.updateOrganization, {
+    organizationId,
+    ...patch,
+  });
+
+const getBaUser = (t: TestConvex, id: string) =>
+  t.run(async (c) => {
+    const user = await c.runQuery(components.betterAuth.adapter.findOne, {
       model: "user",
       where: [{ field: "_id", value: id }],
     });
     return user as {
       _id: string;
       name?: string;
-      role?: string | null;
       banned?: boolean | null;
       banReason?: string | null;
       banExpires?: number | null;
     } | null;
   });
-}
 
-async function updateBetterAuthUser(
+const updateBaUser = (
   t: TestConvex,
   id: string,
   update: Record<string, unknown>,
-) {
-  await t.run(async (ctx) => {
-    await ctx.runMutation(components.betterAuth.adapter.updateOne, {
-      input: {
-        model: "user",
-        where: [{ field: "_id", value: id }],
-        update,
-      },
-    });
-  });
-}
+) =>
+  t.run((c) =>
+    c.runMutation(components.betterAuth.adapter.updateOne, {
+      input: { model: "user", where: [{ field: "_id", value: id }], update },
+    }),
+  );
 
-async function createBetterAuthSession(
-  t: TestConvex,
-  userId: string,
-  token: string,
-) {
-  await t.run(async (ctx) => {
-    await ctx.runMutation(components.betterAuth.adapter.create, {
+const createBaSession = (t: TestConvex, userId: string, token: string) =>
+  t.run((c) =>
+    c.runMutation(components.betterAuth.adapter.create, {
       input: {
         model: "session",
         data: {
           userId,
           token,
-          expiresAt: Date.now() + 3600_000,
+          expiresAt: Date.now() + 3_600_000,
           createdAt: Date.now(),
           updatedAt: Date.now(),
         },
       },
-    });
-  });
-}
+    }),
+  );
 
-async function countBetterAuthSessions(
-  t: TestConvex,
-  userId: string,
-): Promise<number> {
-  return await t.run(async (ctx) => {
-    const result = await ctx.runQuery(components.betterAuth.adapter.findMany, {
+const countBaSessions = (t: TestConvex, userId: string) =>
+  t.run(async (c) => {
+    const res = await c.runQuery(components.betterAuth.adapter.findMany, {
       model: "session",
       where: [{ field: "userId", value: userId }],
       paginationOpts: { cursor: null, numItems: 100 },
     });
-    return (result as { page: unknown[] }).page.length;
+    return (res as { page: unknown[] }).page.length;
   });
+
+const insertUser = (
+  t: TestConvex,
+  userId: string,
+  name: string,
+  email: string,
+  opts: {
+    privileges?: Array<"platform.admin" | "org.create">;
+    platformAdmin?: boolean;
+    accountStatus?: "active" | "suspended";
+  } = {},
+) =>
+  t.run((c) =>
+    c.db.insert("userProfile", {
+      userId,
+      name,
+      email,
+      privileges: opts.privileges ?? [],
+      ...(opts.platformAdmin !== undefined
+        ? { platformAdmin: opts.platformAdmin }
+        : opts.privileges?.includes("platform.admin")
+          ? { platformAdmin: true }
+          : { platformAdmin: false }),
+      accountStatus: opts.accountStatus ?? "active",
+    }),
+  );
+
+const insertRawUser = (
+  t: TestConvex,
+  userId: string,
+  name: string,
+  email: string,
+  privileges: Array<"platform.admin" | "org.create">,
+  platformAdmin?: boolean,
+) =>
+  t.run((c) =>
+    c.db.insert("userProfile", {
+      userId,
+      name,
+      email,
+      privileges,
+      accountStatus: "active",
+      ...(platformAdmin !== undefined ? { platformAdmin } : {}),
+    }),
+  );
+
+const auditsOf = (t: TestConvex, action: string, targetId?: string) =>
+  t.run(async (c) => {
+    const rows = await c.db.query("auditEvents").collect();
+    return rows.filter(
+      (r) =>
+        r.action === action &&
+        (targetId === undefined || r.targetId === targetId),
+    );
+  });
+
+async function inviteAndAccept(
+  tMaker: TestActor,
+  accepter: TestActor,
+  orgId: Id<"organizations">,
+  email: string,
+  role: "member" | "staff",
+) {
+  const { invitationId } = await invite(tMaker, orgId, email, role);
+  return await accept(accepter, invitationId);
 }
 
-async function insertProfileForSubject(
+async function seedFile(
   t: TestConvex,
-  data: {
-    userId: string;
-    name: string;
-    email: string;
-    privileges?: Array<"platform.admin" | "org.create">;
-  },
-): Promise<Id<"userProfile">> {
-  return await t.run(async (ctx) => {
-    const privileges = data.privileges ?? [];
-    return await ctx.db.insert("userProfile", {
-      userId: data.userId,
-      name: data.name,
-      email: data.email,
-      privileges,
-      platformAdmin: privileges.includes("platform.admin"),
-      accountStatus: "active",
-    });
+  uploadedBy: Id<"userProfile">,
+  name: string,
+  opts: {
+    moderationStatus?: "pending" | "clean" | "flagged";
+    status?: "pending" | "claimed" | "flagged";
+    claimedByType?: string;
+    claimedById?: string;
+  } = {},
+) {
+  const storageId = await storeBlob(t, name, "image/png");
+  const fileId = await insertFile(t, {
+    storageId,
+    uploadedBy,
+    originalName: name,
+    ...opts,
   });
+  return { fileId, storageId };
 }
 
 describe("Phase 1 identity: organizations, memberships, suspension", () => {
   test("org creation is privilege-gated; slug uniqueness enforced", async () => {
-    const { tHarley, tMaker } = await setupUsers();
-
-    await expect(
-      tHarley.mutation(api.identity.organizations.createOrganization, {
-        name: "Harley Org",
-      }),
-    ).rejects.toThrow(/org.create/);
-
-    const { organizationId } = await tMaker.mutation(
-      api.identity.organizations.createOrganization,
-      { name: "Maker Lab" },
+    const ctx = await setupUsers();
+    const create = (a: TestActor, name: string) =>
+      a.mutation(api.identity.organizations.createOrganization, { name });
+    await expect(create(ctx.tHarley, "Harley Org")).rejects.toThrow(
+      /org.create/,
     );
-    expect(organizationId).toBeDefined();
-
-    await expect(
-      tMaker.mutation(api.identity.organizations.createOrganization, {
-        name: "Maker Lab",
-      }),
-    ).rejects.toThrow(/slug already taken/);
-
-    const mine = await tMaker.query(
+    const orgId = await createOrg(ctx, "Maker Lab");
+    expect(orgId).toBeDefined();
+    await expect(create(ctx.tMaker, "Maker Lab")).rejects.toThrow(
+      /slug already taken/,
+    );
+    const mine = await ctx.tMaker.query(
       api.identity.organizations.listMyOrganizations,
       {},
     );
@@ -204,303 +385,175 @@ describe("Phase 1 identity: organizations, memberships, suspension", () => {
   });
 
   test("invite -> accept -> staff permissions; owner manages org", async () => {
-    const { t, tMaker } = await setupUsers();
-    const tHarley = await bindSetupUser(
-      t,
-      "1",
-      "Harley",
+    const ctx = await setupUsers();
+    const orgId = await createOrg(ctx, "Invite Lab");
+    const acc = await inviteAndAccept(
+      ctx.tMaker,
+      ctx.tHarley,
+      orgId,
       "delivered+harley@resend.dev",
+      "staff",
     );
-    const { organizationId } = await tMaker.mutation(
-      api.identity.organizations.createOrganization,
-      { name: "Invite Lab" },
-    );
-
-    const { invitationId } = await tMaker.mutation(
-      api.identity.memberships.inviteMember,
-      {
-        organizationId,
-        email: "delivered+harley@resend.dev",
-        role: "staff",
-      },
-    );
-    const accepted = await tHarley.mutation(
-      api.identity.memberships.acceptInvitation,
-      { invitationId },
-    );
-    expect(accepted.alreadyMember).toBe(false);
-
-    const harleyOrgs = await tHarley.query(
+    expect(acc.alreadyMember).toBe(false);
+    const orgs = await ctx.tHarley.query(
       api.identity.organizations.listMyOrganizations,
       {},
     );
-    expect(harleyOrgs[0]?.role).toBe("staff");
+    expect(orgs[0]?.role).toBe("staff");
 
-    // Staff cannot update the organization; owner can.
     await expect(
-      tHarley.mutation(api.identity.organizations.updateOrganization, {
-        organizationId,
-        name: "Hijacked",
-      }),
+      updateOrg(ctx.tHarley, orgId, { name: "Hijacked" }),
     ).rejects.toThrow(/Forbidden/);
-    await tMaker.mutation(api.identity.organizations.updateOrganization, {
-      organizationId,
-      name: "Renamed Lab",
-    });
-    const org = await tMaker.query(api.identity.organizations.getOrganization, {
-      organizationId,
-    });
-    expect(org.name).toBe("Renamed Lab");
+    await updateOrg(ctx.tMaker, orgId, { name: "Renamed Lab" });
+    expect((await getOrg(ctx.tMaker, orgId)).name).toBe("Renamed Lab");
 
-    const members = await tMaker.query(api.identity.memberships.listMembers, {
-      organizationId,
-    });
+    const members = await ctx.tMaker.query(
+      api.identity.memberships.listMembers,
+      { organizationId: orgId },
+    );
     expect(members).toHaveLength(2);
     expect(members.some((m) => m.email === "delivered+harley@resend.dev")).toBe(
       true,
     );
 
-    const myProfile = await tHarley.query(
+    const prof = await ctx.tHarley.query(
       api.identity.profiles.getMyProfile,
       {},
     );
-    expect(myProfile.memberships).toHaveLength(1);
-    expect(myProfile.memberships[0]?.organizationName).toBe("Renamed Lab");
+    expect(prof.memberships).toHaveLength(1);
+    expect(prof.memberships[0]?.organizationName).toBe("Renamed Lab");
   });
 
   test("last-owner guards on demote and remove", async () => {
-    const { t, tMaker } = await setupUsers();
-    const tHarley = await bindSetupUser(
-      t,
-      "1",
-      "Harley",
+    const ctx = await setupUsers();
+    const orgId = await createOrg(ctx, "Guard Lab");
+    await inviteAndAccept(
+      ctx.tMaker,
+      ctx.tHarley,
+      orgId,
       "delivered+harley@resend.dev",
+      "member",
     );
-    const { organizationId } = await tMaker.mutation(
-      api.identity.organizations.createOrganization,
-      { name: "Guard Lab" },
+    const members = await ctx.tMaker.query(
+      api.identity.memberships.listMembers,
+      { organizationId: orgId },
     );
-    const { invitationId } = await tMaker.mutation(
-      api.identity.memberships.inviteMember,
-      { organizationId, email: "delivered+harley@resend.dev", role: "member" },
-    );
-    await tHarley.mutation(api.identity.memberships.acceptInvitation, {
-      invitationId,
-    });
-
-    const members = await tMaker.query(api.identity.memberships.listMembers, {
-      organizationId,
-    });
-    const ownerMembership = members.find((m) => m.role === "owner");
-    const memberMembership = members.find((m) => m.role === "member");
-    if (!ownerMembership || !memberMembership)
-      throw new Error("memberships missing");
+    const ownerM = members.find((m) => m.role === "owner");
+    const memM = members.find((m) => m.role === "member");
+    if (!ownerM || !memM) throw new Error("memberships missing");
 
     await expect(
-      tMaker.mutation(api.identity.memberships.updateMemberRole, {
-        organizationId,
-        membershipId: ownerMembership.membershipId,
-        role: "member",
-      }),
+      setRole(ctx.tMaker, orgId, ownerM.membershipId, "member"),
     ).rejects.toThrow(/last owner/);
-
-    // Promote member to owner; now the original owner can be demoted by the new owner.
-    await tMaker.mutation(api.identity.memberships.updateMemberRole, {
-      organizationId,
-      membershipId: memberMembership.membershipId,
-      role: "owner",
-    });
-    await tHarley.mutation(api.identity.memberships.updateMemberRole, {
-      organizationId,
-      membershipId: ownerMembership.membershipId,
-      role: "member",
-    });
-    const after = await tHarley.query(api.identity.memberships.listMembers, {
-      organizationId,
-    });
+    await setRole(ctx.tMaker, orgId, memM.membershipId, "owner");
+    await setRole(ctx.tHarley, orgId, ownerM.membershipId, "member");
+    const after = await ctx.tHarley.query(
+      api.identity.memberships.listMembers,
+      { organizationId: orgId },
+    );
     expect(after.find((m) => m.role === "owner")?.email).toBe(
       "delivered+harley@resend.dev",
     );
   });
 
   test("global suspension blocks everything; expired suspension lifts", async () => {
-    const { t, tMaker, makerId } = await setupUsers();
-    await tMaker.mutation(api.identity.organizations.createOrganization, {
-      name: "Suspend Lab",
-    });
-
-    await t.mutation(internal.identity.profiles.setProfileBanState, {
-      profileId: makerId,
-      suspended: true,
-      reason: "abuse",
-    });
-    await expect(
-      tMaker.query(api.identity.organizations.listMyOrganizations, {}),
-    ).rejects.toThrow(/suspended/);
-
-    await t.mutation(internal.identity.profiles.setProfileBanState, {
-      profileId: makerId,
-      suspended: true,
-      expiresAt: Date.now() - 1000,
-    });
-    const orgs = await tMaker.query(
-      api.identity.organizations.listMyOrganizations,
-      {},
-    );
-    expect(orgs).toHaveLength(1);
+    const ctx = await setupUsers();
+    await createOrg(ctx, "Suspend Lab");
+    await banState(ctx.t, ctx.makerId, true, { reason: "abuse" });
+    const listOrgs = () =>
+      ctx.tMaker.query(api.identity.organizations.listMyOrganizations, {});
+    await expect(listOrgs()).rejects.toThrow(/suspended/);
+    await banState(ctx.t, ctx.makerId, true, { expiresAt: Date.now() - 1000 });
+    expect(await listOrgs()).toHaveLength(1);
   });
 
   test("org-scoped member suspension blocks org access only", async () => {
-    const { t, tMaker } = await setupUsers();
-    const tHarley = await bindSetupUser(
-      t,
-      "1",
-      "Harley",
+    const ctx = await setupUsers();
+    const orgId = await createOrg(ctx, "Member Suspend Lab");
+    await inviteAndAccept(
+      ctx.tMaker,
+      ctx.tHarley,
+      orgId,
       "delivered+harley@resend.dev",
+      "member",
     );
-    const { organizationId } = await tMaker.mutation(
-      api.identity.organizations.createOrganization,
-      { name: "Member Suspend Lab" },
+    const members = await ctx.tMaker.query(
+      api.identity.memberships.listMembers,
+      { organizationId: orgId },
     );
-    const { invitationId } = await tMaker.mutation(
-      api.identity.memberships.inviteMember,
-      { organizationId, email: "delivered+harley@resend.dev", role: "member" },
-    );
-    await tHarley.mutation(api.identity.memberships.acceptInvitation, {
-      invitationId,
-    });
-    const members = await tMaker.query(api.identity.memberships.listMembers, {
-      organizationId,
-    });
-    const harleyMembership = members.find((m) => m.role === "member");
-    if (!harleyMembership) throw new Error("harley membership missing");
+    const harleyMem = members.find((m) => m.role === "member");
+    if (!harleyMem) throw new Error("harley membership missing");
 
-    await tMaker.mutation(api.identity.memberships.suspendMember, {
-      organizationId,
-      membershipId: harleyMembership.membershipId,
+    await ctx.tMaker.mutation(api.identity.memberships.suspendMember, {
+      organizationId: orgId,
+      membershipId: harleyMem.membershipId,
     });
-    await expect(
-      tHarley.query(api.identity.organizations.getOrganization, {
-        organizationId,
-      }),
-    ).rejects.toThrow(/suspended/);
-    // Still authenticated globally:
-    const mine = await tHarley.query(
-      api.identity.organizations.listMyOrganizations,
-      {},
-    );
-    expect(mine).toHaveLength(1);
+    await expect(getOrg(ctx.tHarley, orgId)).rejects.toThrow(/suspended/);
+    expect(
+      await ctx.tHarley.query(
+        api.identity.organizations.listMyOrganizations,
+        {},
+      ),
+    ).toHaveLength(1);
 
-    await tMaker.mutation(api.identity.memberships.unsuspendMember, {
-      organizationId,
-      membershipId: harleyMembership.membershipId,
+    await ctx.tMaker.mutation(api.identity.memberships.unsuspendMember, {
+      organizationId: orgId,
+      membershipId: harleyMem.membershipId,
     });
-    const org = await tHarley.query(
-      api.identity.organizations.getOrganization,
-      {
-        organizationId,
-      },
-    );
-    expect(org._id).toBe(organizationId);
+    expect((await getOrg(ctx.tHarley, orgId))._id).toBe(orgId);
   });
 
   test("profile upsert is idempotent; platform ban guards and syncs state", async () => {
     const { t, tAera, makerId } = await setupUsers();
-
-    const first = await t.mutation(
-      internal.identity.profiles.upsertProfileFromAuthUser,
-      {
-        authUserId: "99",
-        name: "New User",
-        email: "new@example.com",
-      },
+    const first = await upsert(t, "99", "New User", "new@example.com");
+    expect(await upsert(t, "99", "Renamed User", "new@example.com")).toBe(
+      first,
     );
-    const second = await t.mutation(
-      internal.identity.profiles.upsertProfileFromAuthUser,
-      {
-        authUserId: "99",
-        name: "Renamed User",
-        email: "new@example.com",
-      },
+    const count = await t.run(
+      async (c) =>
+        (
+          await c.db
+            .query("userProfile")
+            .withIndex("by_userId", (q) => q.eq("userId", "99"))
+            .collect()
+        ).length,
     );
-    expect(second).toBe(first);
-    const count = await t.run(async (ctx) => {
-      const rows = await ctx.db
-        .query("userProfile")
-        .withIndex("by_userId", (q) => q.eq("userId", "99"))
-        .collect();
-      return rows.length;
-    });
     expect(count).toBe(1);
 
     const adminId = await profileIdBySubject(t, "2");
-    await expect(
-      tAera.mutation(api.identity.profiles.requestBanUser, {
-        profileId: adminId,
-      }),
-    ).rejects.toThrow(/yourself/);
+    await expect(ban(tAera, adminId)).rejects.toThrow(/yourself/);
 
-    await tAera.mutation(api.identity.profiles.requestBanUser, {
-      profileId: makerId,
-      reason: "testing",
-    });
+    await ban(tAera, makerId, { reason: "testing" });
     await flushScheduledFunctions(t);
-    const banned = await t.run(async (ctx) => ctx.db.get(makerId));
-    expect(banned?.accountStatus).toBe("suspended");
-    expect(banned?.banReason).toBe("testing");
-
-    await tAera.mutation(api.identity.profiles.requestUnbanUser, {
-      profileId: makerId,
+    expect(await getUser(t, makerId)).toMatchObject({
+      accountStatus: "suspended",
+      banReason: "testing",
     });
-    const restored = await t.run(async (ctx) => ctx.db.get(makerId));
-    expect(restored?.accountStatus).toBe("active");
+
+    await unban(tAera, makerId);
+    expect((await getUser(t, makerId))?.accountStatus).toBe("active");
   });
 
   test("archive by non-owner denied; archived org inaccessible", async () => {
-    const { tAera, tMaker } = await setupUsers();
-    const { organizationId } = await tMaker.mutation(
-      api.identity.organizations.createOrganization,
-      { name: "Archive Lab" },
+    const ctx = await setupUsers();
+    const orgId = await createOrg(ctx, "Archive Lab");
+    await expect(updateOrg(ctx.tAera, orgId, { name: "Nope" })).rejects.toThrow(
+      /Not a member/,
     );
-
-    await expect(
-      tAera.mutation(api.identity.organizations.updateOrganization, {
-        organizationId,
-        name: "Nope",
-      }),
-    ).rejects.toThrow(/Not a member/);
-
-    await tMaker.mutation(api.identity.organizations.archiveOrganization, {
-      organizationId,
-    });
-    await expect(
-      tMaker.query(api.identity.organizations.getOrganization, {
-        organizationId,
-      }),
-    ).rejects.toThrow(/archived/);
+    await archOrg(ctx.tMaker, orgId);
+    await expect(getOrg(ctx.tMaker, orgId)).rejects.toThrow(/archived/);
   });
 
   test("archive expires pending invitations in the same mutation", async () => {
-    const { t, tMaker } = await setupUsers();
-    const { organizationId } = await tMaker.mutation(
-      api.identity.organizations.createOrganization,
-      { name: "Archive Invites Lab" },
+    const ctx = await setupUsers();
+    const orgId = await createOrg(ctx, "Archive Invites Lab");
+    const { invitationId } = await invite(
+      ctx.tMaker,
+      orgId,
+      "pending@example.com",
     );
-    const { invitationId } = await tMaker.mutation(
-      api.identity.memberships.inviteMember,
-      {
-        organizationId,
-        email: "pending@example.com",
-        role: "member",
-      },
-    );
-    await tMaker.mutation(api.identity.organizations.archiveOrganization, {
-      organizationId,
-    });
-    const invitation = await t.run((ctx) =>
-      ctx.db.get("invitations", invitationId),
-    );
-    expect(invitation?.status).toBe("expired");
+    await archOrg(ctx.tMaker, orgId);
+    expect((await getInvite(ctx.t, invitationId))?.status).toBe("expired");
   });
 });
 
@@ -511,694 +564,339 @@ describe("Phase 1 review regressions", () => {
       name: "Ban Target",
       email: "ban-target@example.com",
     });
-    const targetId = await insertProfileForSubject(t, {
-      userId: baId,
-      name: "Ban Target",
-      email: "ban-target@example.com",
-    });
-    await createBetterAuthSession(t, baId, "session-1");
-    await createBetterAuthSession(t, baId, "session-2");
-    expect(await countBetterAuthSessions(t, baId)).toBe(2);
-
-    await tAera.mutation(api.identity.profiles.requestBanUser, {
-      profileId: targetId,
-      reason: "spam",
-      expiresInSeconds: 3600,
-    });
-    const bannedProfile = await t.run((ctx) =>
-      ctx.db.get("userProfile", targetId),
+    const targetId = await insertUser(
+      t,
+      baId,
+      "Ban Target",
+      "ban-target@example.com",
     );
-    expect(bannedProfile?.accountStatus).toBe("suspended");
-    expect(bannedProfile?.banReason).toBe("spam");
-    expect(bannedProfile?.banExpiresAt).toBeGreaterThan(Date.now());
-    const bannedAuthUser = await getBetterAuthUser(t, baId);
-    expect(bannedAuthUser?.banned).toBe(true);
-    expect(bannedAuthUser?.banReason).toBe("spam");
-    expect(bannedAuthUser?.banExpires).toBe(bannedProfile?.banExpiresAt);
-    expect(await countBetterAuthSessions(t, baId)).toBe(0);
+    await createBaSession(t, baId, "session-1");
+    await createBaSession(t, baId, "session-2");
+    expect(await countBaSessions(t, baId)).toBe(2);
 
-    // Permanent re-ban clears the earlier expiry in both stores.
-    await tAera.mutation(api.identity.profiles.requestBanUser, {
-      profileId: targetId,
-      reason: "permanent",
+    await ban(tAera, targetId, { reason: "spam", expiresInSeconds: 3600 });
+    const banned = await getUser(t, targetId);
+    expect(banned).toMatchObject({
+      accountStatus: "suspended",
+      banReason: "spam",
     });
-    const permanentProfile = await t.run((ctx) =>
-      ctx.db.get("userProfile", targetId),
+    expect(banned?.banExpiresAt).toBeGreaterThan(Date.now());
+    expect(await getBaUser(t, baId)).toMatchObject({
+      banned: true,
+      banReason: "spam",
+      banExpires: banned?.banExpiresAt,
+    });
+    expect(await countBaSessions(t, baId)).toBe(0);
+
+    await ban(tAera, targetId, { reason: "permanent" });
+    expect((await getUser(t, targetId))?.banExpiresAt).toBeUndefined();
+    expect(await getBaUser(t, baId)).toMatchObject({
+      banExpires: null,
+      banReason: "permanent",
+    });
+
+    await unban(tAera, targetId);
+    expect((await getUser(t, targetId))?.accountStatus).toBe("active");
+    expect(await getBaUser(t, baId)).toMatchObject({
+      banned: false,
+      banReason: null,
+      banExpires: null,
+    });
+
+    const unbanBefore = (await auditsOf(t, "profile.unban", targetId)).length;
+    await unban(tAera, targetId);
+    expect((await auditsOf(t, "profile.unban", targetId)).length).toBe(
+      unbanBefore,
     );
-    expect(permanentProfile?.banExpiresAt).toBeUndefined();
-    const permanentAuthUser = await getBetterAuthUser(t, baId);
-    expect(permanentAuthUser?.banExpires).toBeNull();
-    expect(permanentAuthUser?.banReason).toBe("permanent");
 
-    await tAera.mutation(api.identity.profiles.requestUnbanUser, {
-      profileId: targetId,
-    });
-    const restoredProfile = await t.run((ctx) =>
-      ctx.db.get("userProfile", targetId),
-    );
-    expect(restoredProfile?.accountStatus).toBe("active");
-    const restoredAuthUser = await getBetterAuthUser(t, baId);
-    expect(restoredAuthUser?.banned).toBe(false);
-    expect(restoredAuthUser?.banReason).toBeNull();
-    expect(restoredAuthUser?.banExpires).toBeNull();
+    for (const expiresInSeconds of [0, -5, 1.5]) {
+      await expect(ban(tAera, makerId, { expiresInSeconds })).rejects.toThrow(
+        /positive integer/,
+      );
+    }
 
-    // Second unban is a no-op (no extra audit row).
-    const unbanAuditsBefore = await t.run(async (ctx) => {
-      const rows = await ctx.db.query("auditEvents").collect();
-      return rows.filter(
-        (r) => r.action === "profile.unban" && r.targetId === targetId,
-      ).length;
-    });
-    await tAera.mutation(api.identity.profiles.requestUnbanUser, {
-      profileId: targetId,
-    });
-    const unbanAuditsAfter = await t.run(async (ctx) => {
-      const rows = await ctx.db.query("auditEvents").collect();
-      return rows.filter(
-        (r) => r.action === "profile.unban" && r.targetId === targetId,
-      ).length;
-    });
-    expect(unbanAuditsAfter).toBe(unbanAuditsBefore);
-
-    // Invalid expiry values are rejected.
-    await expect(
-      tAera.mutation(api.identity.profiles.requestBanUser, {
-        profileId: makerId,
-        expiresInSeconds: 0,
-      }),
-    ).rejects.toThrow(/positive integer/);
-    await expect(
-      tAera.mutation(api.identity.profiles.requestBanUser, {
-        profileId: makerId,
-        expiresInSeconds: -5,
-      }),
-    ).rejects.toThrow(/positive integer/);
-    await expect(
-      tAera.mutation(api.identity.profiles.requestBanUser, {
-        profileId: makerId,
-        expiresInSeconds: 1.5,
-      }),
-    ).rejects.toThrow(/positive integer/);
-
-    // Local suspension is authoritative: unrelated BA update (banned:false)
-    // cannot clear it, and banned:true with null expiry means permanent.
     const futureExpiry = Date.now() + 60_000;
-    await t.mutation(internal.identity.profiles.setProfileBanState, {
-      profileId: makerId,
-      suspended: true,
+    await banState(t, makerId, true, {
       reason: "local",
       expiresAt: futureExpiry,
     });
-    await t.mutation(internal.identity.profiles.syncProfileFromAuthUpdate, {
-      authUserId: makerAuthId,
-      name: "Maker",
-      email: "delivered+maker@resend.dev",
-      banned: false,
+    await syncAuth(t, makerAuthId, { banned: false });
+    expect(await getUser(t, makerId)).toMatchObject({
+      accountStatus: "suspended",
+      banReason: "local",
+      banExpiresAt: futureExpiry,
     });
-    const stillSuspended = await t.run((ctx) =>
-      ctx.db.get("userProfile", makerId),
-    );
-    expect(stillSuspended?.accountStatus).toBe("suspended");
-    expect(stillSuspended?.banReason).toBe("local");
-    expect(stillSuspended?.banExpiresAt).toBe(futureExpiry);
 
-    await t.mutation(internal.identity.profiles.syncProfileFromAuthUpdate, {
-      authUserId: makerAuthId,
-      name: "Maker",
-      email: "delivered+maker@resend.dev",
+    await syncAuth(t, makerAuthId, {
       banned: true,
       banReason: "ba ban",
       banExpiresAt: null,
     });
-    const baBanSynced = await t.run((ctx) =>
-      ctx.db.get("userProfile", makerId),
-    );
-    expect(baBanSynced?.accountStatus).toBe("suspended");
-    expect(baBanSynced?.banReason).toBe("ba ban");
+    const baBanSynced = await getUser(t, makerId);
+    expect(baBanSynced).toMatchObject({
+      accountStatus: "suspended",
+      banReason: "ba ban",
+    });
     expect(baBanSynced?.banExpiresAt).toBeUndefined();
 
-    // Deleted-account tombstone cannot be unbanned.
     await t.mutation(internal.identity.profiles.suspendProfileOnAuthDelete, {
       authUserId: makerAuthId,
     });
-    await expect(
-      tAera.mutation(api.identity.profiles.requestUnbanUser, {
-        profileId: makerId,
-      }),
-    ).rejects.toThrow(/deleted account/);
+    await expect(unban(tAera, makerId)).rejects.toThrow(/deleted account/);
   });
 
   test("effective owner guards count active unsuspended profiles; unsuspend owner admin denied; platform admin overrides", async () => {
-    const { t, tAera, tMaker, makerId } = await setupUsers();
+    const ctx = await setupUsers();
+    const { t, tAera, tMaker, tHarley, makerId } = ctx;
     const harleyId = await profileIdBySubject(t, "1");
-    const tHarley = await bindSetupUser(
-      t,
-      "1",
-      "Harley",
+    const orgId = await createOrg(ctx, "Owner Guard Lab");
+    await inviteAndAccept(
+      tMaker,
+      tHarley,
+      orgId,
       "delivered+harley@resend.dev",
+      "member",
     );
-    const { organizationId } = await tMaker.mutation(
-      api.identity.organizations.createOrganization,
-      { name: "Owner Guard Lab" },
-    );
-    const { invitationId } = await tMaker.mutation(
-      api.identity.memberships.inviteMember,
-      {
-        organizationId,
-        email: "delivered+harley@resend.dev",
-        role: "member",
-      },
-    );
-    await tHarley.mutation(api.identity.memberships.acceptInvitation, {
-      invitationId,
-    });
-    let members = await tMaker.query(api.identity.memberships.listMembers, {
-      organizationId,
-    });
-    const makerMembership = members.find((m) => m.userProfileId === makerId);
-    const harleyMembership = members.find((m) => m.userProfileId === harleyId);
-    if (!makerMembership || !harleyMembership) {
-      throw new Error("memberships missing");
-    }
-    await tMaker.mutation(api.identity.memberships.updateMemberRole, {
-      organizationId,
-      membershipId: harleyMembership.membershipId,
-      role: "owner",
-    });
 
-    // Suspended profile owner is not an effective owner.
-    await t.mutation(internal.identity.profiles.setProfileBanState, {
-      profileId: harleyId,
-      suspended: true,
-      reason: "owner guard",
-    });
+    let members = await listMems(tMaker, orgId);
+    const makerM = members.find((m) => m.userProfileId === makerId);
+    const harleyM = members.find((m) => m.userProfileId === harleyId);
+    if (!makerM || !harleyM) throw new Error("memberships missing");
+    await setRole(tMaker, orgId, harleyM.membershipId, "owner");
+
+    await banState(t, harleyId, true, { reason: "owner guard" });
     await expect(
-      tMaker.mutation(api.identity.memberships.updateMemberRole, {
-        organizationId,
-        membershipId: makerMembership.membershipId,
-        role: "member",
-      }),
+      setRole(tMaker, orgId, makerM.membershipId, "member"),
     ).rejects.toThrow(/last owner/);
-    await t.mutation(internal.identity.profiles.setProfileBanState, {
-      profileId: harleyId,
-      suspended: false,
-    });
+    await banState(t, harleyId, false);
 
-    // Suspended membership owner is also not an effective owner.
-    await tMaker.mutation(api.identity.memberships.suspendMember, {
-      organizationId,
-      membershipId: harleyMembership.membershipId,
-    });
+    await suspMem(tMaker, orgId, harleyM.membershipId);
     await expect(
-      tMaker.mutation(api.identity.memberships.updateMemberRole, {
-        organizationId,
-        membershipId: makerMembership.membershipId,
-        role: "member",
-      }),
+      setRole(tMaker, orgId, makerM.membershipId, "member"),
     ).rejects.toThrow(/last owner/);
 
-    // Org admin cannot unsuspend an owner-role membership.
-    const orgAdminId = await insertProfileForSubject(t, {
-      userId: "4",
-      name: "Org Admin",
-      email: "org-admin@example.com",
-    });
-    await t.run(async (ctx) => {
-      await ctx.db.insert("memberships", {
-        organizationId,
-        userProfileId: orgAdminId,
-        role: "admin",
-        status: "active",
-      });
-    });
-    const tOrgAdmin = t.withIdentity({ subject: "4", name: "Org Admin" });
+    const orgAdminId = await insertUser(
+      t,
+      "4",
+      "Org Admin",
+      "org-admin@example.com",
+    );
+    await addMember(ctx, orgId, orgAdminId, "admin");
     await expect(
-      tOrgAdmin.mutation(api.identity.memberships.unsuspendMember, {
-        organizationId,
-        membershipId: harleyMembership.membershipId,
-      }),
+      unsuspMem(
+        t.withIdentity({ subject: "4", name: "Org Admin" }),
+        orgId,
+        harleyM.membershipId,
+      ),
     ).rejects.toThrow(/Forbidden/);
 
-    await tMaker.mutation(api.identity.memberships.unsuspendMember, {
-      organizationId,
-      membershipId: harleyMembership.membershipId,
-    });
-    // No-op unsuspend on an already active membership does not audit.
-    const beforeNoop = await t.run(async (ctx) => {
-      const rows = await ctx.db.query("auditEvents").collect();
-      return rows.filter(
-        (r) =>
-          r.action === "member.unsuspended" &&
-          r.targetId === harleyMembership.membershipId,
-      ).length;
-    });
-    await tMaker.mutation(api.identity.memberships.unsuspendMember, {
-      organizationId,
-      membershipId: harleyMembership.membershipId,
-    });
-    const afterNoop = await t.run(async (ctx) => {
-      const rows = await ctx.db.query("auditEvents").collect();
-      return rows.filter(
-        (r) =>
-          r.action === "member.unsuspended" &&
-          r.targetId === harleyMembership.membershipId,
-      ).length;
-    });
-    expect(afterNoop).toBe(beforeNoop);
+    await unsuspMem(tMaker, orgId, harleyM.membershipId);
+    const beforeNoop = (
+      await auditsOf(t, "member.unsuspended", harleyM.membershipId)
+    ).length;
+    await unsuspMem(tMaker, orgId, harleyM.membershipId);
+    expect(
+      (await auditsOf(t, "member.unsuspended", harleyM.membershipId)).length,
+    ).toBe(beforeNoop);
 
-    // Platform admin with org role "member" can do owner-level operations.
-    await t.run(async (ctx) => {
-      const aeraId = await (async () => {
-        const p = await ctx.db
-          .query("userProfile")
-          .withIndex("by_userId", (q) =>
-            q.eq("userId", resolveTestSubject(t, "2")),
-          )
-          .first();
-        return p?._id;
-      })();
-      if (!aeraId) throw new Error("aera missing");
-      await ctx.db.insert("memberships", {
-        organizationId,
-        userProfileId: aeraId,
-        role: "member",
-        status: "active",
-      });
-    });
-    await tAera.mutation(api.identity.memberships.updateMemberRole, {
-      organizationId,
-      membershipId: harleyMembership.membershipId,
-      role: "member",
-    });
-    await tAera.mutation(api.identity.memberships.updateMemberRole, {
-      organizationId,
-      membershipId: harleyMembership.membershipId,
-      role: "owner",
-    });
-    await tAera.mutation(api.identity.memberships.suspendMember, {
-      organizationId,
-      membershipId: harleyMembership.membershipId,
-    });
-    await tAera.mutation(api.identity.memberships.unsuspendMember, {
-      organizationId,
-      membershipId: harleyMembership.membershipId,
-    });
+    await addMember(ctx, orgId, await profileIdBySubject(t, "2"), "member");
+    await setRole(tAera, orgId, harleyM.membershipId, "member");
+    await setRole(tAera, orgId, harleyM.membershipId, "owner");
+    await suspMem(tAera, orgId, harleyM.membershipId);
+    await unsuspMem(tAera, orgId, harleyM.membershipId);
     await tAera.mutation(api.identity.memberships.removeMember, {
-      organizationId,
-      membershipId: harleyMembership.membershipId,
+      organizationId: orgId,
+      membershipId: harleyM.membershipId,
     });
-    members = await tMaker.query(api.identity.memberships.listMembers, {
-      organizationId,
-    });
+    members = await listMems(tMaker, orgId);
     expect(members.some((m) => m.userProfileId === harleyId)).toBe(false);
   });
 
   test("invitations: exact email match, revoke, expiry leaves pending, email verification enforced", async () => {
-    const { t, tMaker } = await setupUsers();
-    const tHarley = await bindSetupUser(
-      t,
-      "1",
-      "Harley",
+    const ctx = await setupUsers();
+    const { t, tMaker, tHarley } = ctx;
+    const orgId = await createOrg(ctx, "Invite Review Lab");
+    const revoke = (
+      a: TestActor,
+      oId: Id<"organizations">,
+      iId: Id<"invitations">,
+    ) =>
+      a.mutation(api.identity.memberships.revokeInvitation, {
+        organizationId: oId,
+        invitationId: iId,
+      });
+
+    for (const email of ["foo@bar", "not-an-email"]) {
+      await expect(invite(tMaker, orgId, email)).rejects.toThrow(
+        /Invalid email/,
+      );
+    }
+
+    const norm = await invite(tMaker, orgId, "  Delivered+Harley@Resend.Dev  ");
+    expect((await getInvite(t, norm.invitationId))?.email).toBe(
       "delivered+harley@resend.dev",
     );
-    const { organizationId } = await tMaker.mutation(
-      api.identity.organizations.createOrganization,
-      { name: "Invite Review Lab" },
-    );
-    await expect(
-      tMaker.mutation(api.identity.memberships.inviteMember, {
-        organizationId,
-        email: "foo@bar",
-        role: "member",
-      }),
-    ).rejects.toThrow(/Invalid email/);
-    await expect(
-      tMaker.mutation(api.identity.memberships.inviteMember, {
-        organizationId,
-        email: "not-an-email",
-        role: "member",
-      }),
-    ).rejects.toThrow(/Invalid email/);
+    await accept(tHarley, norm.invitationId);
 
-    const normalized = await tMaker.mutation(
-      api.identity.memberships.inviteMember,
-      {
-        organizationId,
-        email: "  Delivered+Harley@Resend.Dev  ",
-        role: "member",
-      },
+    const overlap = await invite(tMaker, orgId, "other+harley@resend.dev");
+    await revoke(tMaker, orgId, overlap.invitationId);
+    expect((await getInvite(t, overlap.invitationId))?.status).toBe("revoked");
+    await expect(accept(tHarley, overlap.invitationId)).rejects.toThrow(
+      /no longer pending/,
     );
-    const stored = await t.run((ctx) =>
-      ctx.db.get("invitations", normalized.invitationId),
-    );
-    expect(stored?.email).toBe("delivered+harley@resend.dev");
-    await tHarley.mutation(api.identity.memberships.acceptInvitation, {
-      invitationId: normalized.invitationId,
-    });
 
-    // Partial email overlap does not trigger the "already a member" check.
-    const otherOverlap = await tMaker.mutation(
-      api.identity.memberships.inviteMember,
-      {
-        organizationId,
-        email: "other+harley@resend.dev",
-        role: "member",
-      },
-    );
-    await tMaker.mutation(api.identity.memberships.revokeInvitation, {
-      organizationId,
-      invitationId: otherOverlap.invitationId,
-    });
-    const revoked = await t.run((ctx) =>
-      ctx.db.get("invitations", otherOverlap.invitationId),
-    );
-    expect(revoked?.status).toBe("revoked");
+    const revokable = await invite(tMaker, orgId, "revokable@example.com");
     await expect(
-      tHarley.mutation(api.identity.memberships.acceptInvitation, {
-        invitationId: otherOverlap.invitationId,
-      }),
-    ).rejects.toThrow(/no longer pending/);
-
-    const revokable = await tMaker.mutation(
-      api.identity.memberships.inviteMember,
-      {
-        organizationId,
-        email: "revokable@example.com",
-        role: "member",
-      },
-    );
-    await expect(
-      tHarley.mutation(api.identity.memberships.revokeInvitation, {
-        organizationId,
-        invitationId: revokable.invitationId,
-      }),
+      revoke(tHarley, orgId, revokable.invitationId),
     ).rejects.toThrow(/Forbidden/);
-    const { organizationId: otherOrgId } = await tMaker.mutation(
-      api.identity.organizations.createOrganization,
-      { name: "Other Org" },
-    );
+    const otherOrgId = await createOrg(ctx, "Other Org");
     await expect(
-      tMaker.mutation(api.identity.memberships.revokeInvitation, {
-        organizationId: otherOrgId,
-        invitationId: revokable.invitationId,
-      }),
+      revoke(tMaker, otherOrgId, revokable.invitationId),
     ).rejects.toThrow(/not found in this organization/);
 
-    const expired = await tMaker.mutation(
-      api.identity.memberships.inviteMember,
-      {
-        organizationId,
-        email: "expired@example.com",
-        role: "member",
-      },
-    );
-    await t.run(async (ctx) => {
-      await ctx.db.patch("invitations", expired.invitationId, {
+    const expired = await invite(tMaker, orgId, "expired@example.com");
+    await t.run((c) =>
+      c.db.patch("invitations", expired.invitationId, {
         expiresAt: Date.now() - 1000,
-      });
-    });
-    await expect(
-      tHarley.mutation(api.identity.memberships.acceptInvitation, {
-        invitationId: expired.invitationId,
       }),
-    ).rejects.toThrow(/expired/);
-    const expiredDoc = await t.run((ctx) =>
-      ctx.db.get("invitations", expired.invitationId),
     );
-    expect(expiredDoc?.status).toBe("pending");
+    await expect(accept(tHarley, expired.invitationId)).rejects.toThrow(
+      /expired/,
+    );
+    expect((await getInvite(t, expired.invitationId))?.status).toBe("pending");
 
     const unverifiedBaId = await createBetterAuthUser(t, {
       name: "Unverified",
       email: "unverified@example.com",
       emailVerified: false,
     });
-    await insertProfileForSubject(t, {
-      userId: unverifiedBaId,
-      name: "Unverified",
-      email: "unverified@example.com",
-    });
+    await insertUser(t, unverifiedBaId, "Unverified", "unverified@example.com");
     const tUnverified = t.withIdentity({
       subject: unverifiedBaId,
       name: "Unverified",
     });
-    const unverifiedInvite = await tMaker.mutation(
-      api.identity.memberships.inviteMember,
-      {
-        organizationId,
-        email: "unverified@example.com",
-        role: "member",
-      },
+    const unvInv = await invite(tMaker, orgId, "unverified@example.com");
+    await expect(accept(tUnverified, unvInv.invitationId)).rejects.toThrow(
+      /verified/,
     );
-    await expect(
-      tUnverified.mutation(api.identity.memberships.acceptInvitation, {
-        invitationId: unverifiedInvite.invitationId,
-      }),
-    ).rejects.toThrow(/verified/);
-    await updateBetterAuthUser(t, unverifiedBaId, { emailVerified: true });
-    const accepted = await tUnverified.mutation(
-      api.identity.memberships.acceptInvitation,
-      { invitationId: unverifiedInvite.invitationId },
+    await updateBaUser(t, unverifiedBaId, { emailVerified: true });
+    expect((await accept(tUnverified, unvInv.invitationId)).alreadyMember).toBe(
+      false,
     );
-    expect(accepted.alreadyMember).toBe(false);
   });
 
   test("updateMyProfile validates file ownership/flags, syncs name, hides flagged URLs", async () => {
-    const { t, tHarley, tMaker, makerId } = await setupUsers();
-    const { organizationId } = await tMaker.mutation(
-      api.identity.organizations.createOrganization,
-      { name: "Profile Pic Lab" },
-    );
-    const storageId = await t.run((ctx) =>
-      ctx.storage.store(new Blob(["pic"], { type: "image/png" })),
-    );
-    const fileId = await t.run((ctx) =>
-      ctx.db.insert("fileRecords", {
-        originalName: "pic.png",
-        storageId,
-        mimeType: "image/png",
-        status: "pending",
-        moderationStatus: "clean",
-        uploadedBy: makerId,
-      }),
-    );
-    // Pending moderation must still be rejected before claiming.
-    const pendingStorageId = await t.run((ctx) =>
-      ctx.storage.store(new Blob(["pending"], { type: "image/png" })),
-    );
-    await t.run((ctx) =>
-      ctx.db.insert("fileRecords", {
-        originalName: "pending.png",
-        storageId: pendingStorageId,
-        mimeType: "image/png",
-        status: "pending",
-        moderationStatus: "pending",
-        uploadedBy: makerId,
-      }),
-    );
+    const ctx = await setupUsers();
+    const { t, tHarley, tMaker, makerId } = ctx;
+    const orgId = await createOrg(ctx, "Profile Pic Lab");
+    const upd = (
+      actor: TestActor,
+      args: {
+        profilePic?: Id<"_storage">;
+        profilePicFileId?: Id<"fileRecords">;
+        name?: string;
+      },
+    ) => actor.mutation(api.identity.profiles.updateMyProfile, args);
+
+    const cleanPic = await seedFile(t, makerId, "pic.png", {
+      moderationStatus: "clean",
+    });
+    const pendingPic = await seedFile(t, makerId, "pending.png", {
+      moderationStatus: "pending",
+    });
     await expect(
-      tMaker.mutation(api.identity.profiles.updateMyProfile, {
-        profilePic: pendingStorageId,
-      }),
+      upd(tMaker, { profilePic: pendingPic.storageId }),
     ).rejects.toThrow(/moderation pending/);
-    await tMaker.mutation(api.identity.profiles.updateMyProfile, {
-      profilePic: storageId,
+    await upd(tMaker, { profilePic: cleanPic.storageId });
+    expect(
+      await t.run((c) => c.db.get("fileRecords", cleanPic.fileId)),
+    ).toMatchObject({
+      status: "claimed",
+      claimedByType: "userProfile",
+      claimedById: makerId,
     });
-    const claimed = await t.run((ctx) => ctx.db.get("fileRecords", fileId));
-    expect(claimed?.status).toBe("claimed");
-    expect(claimed?.claimedByType).toBe("userProfile");
-    expect(claimed?.claimedById).toBe(makerId);
-    const makerAfter = await t.run((ctx) => ctx.db.get("userProfile", makerId));
-    expect(makerAfter?.profilePic).toBe(storageId);
+    expect((await getUser(t, makerId))?.profilePic).toBe(cleanPic.storageId);
 
     await expect(
-      tHarley.mutation(api.identity.profiles.updateMyProfile, {
-        profilePic: storageId,
-      }),
+      upd(tHarley, { profilePic: cleanPic.storageId }),
+    ).rejects.toThrow(/File not found/);
+    const foreignFlagged = await seedFile(t, makerId, "foreign-flagged.png", {
+      moderationStatus: "flagged",
+    });
+    await expect(
+      upd(tHarley, { profilePicFileId: foreignFlagged.fileId }),
     ).rejects.toThrow(/File not found/);
 
-    const foreignFlaggedStorageId = await t.run((ctx) =>
-      ctx.storage.store(new Blob(["foreign-flagged"], { type: "image/png" })),
-    );
-    const foreignFlaggedFileId = await t.run((ctx) =>
-      ctx.db.insert("fileRecords", {
-        originalName: "foreign-flagged.png",
-        storageId: foreignFlaggedStorageId,
-        mimeType: "image/png",
-        status: "pending",
-        moderationStatus: "flagged",
-        uploadedBy: makerId,
-      }),
-    );
-    // Cross-tenant file oracle regression: passing another user's flagged
-    // file returns the exact same generic error as a missing file.
-    await expect(
-      tHarley.mutation(api.identity.profiles.updateMyProfile, {
-        profilePicFileId: foreignFlaggedFileId,
-      }),
-    ).rejects.toThrow(/File not found/);
-
-    const sharedStorageId = await t.run((ctx) =>
-      ctx.storage.store(new Blob(["shared"], { type: "image/png" })),
-    );
-    await t.run((ctx) =>
-      ctx.db.insert("fileRecords", {
-        originalName: "shared.png",
-        storageId: sharedStorageId,
-        mimeType: "image/png",
-        status: "claimed",
-        moderationStatus: "clean",
-        uploadedBy: makerId,
-        claimedByType: "project",
-        claimedById: "other-project",
-      }),
-    );
-    await expect(
-      tMaker.mutation(api.identity.profiles.updateMyProfile, {
-        profilePic: sharedStorageId,
-      }),
-    ).rejects.toThrow(/already been claimed/);
-
-    const flaggedStorageId = await t.run((ctx) =>
-      ctx.storage.store(new Blob(["bad"], { type: "image/png" })),
-    );
-    await t.run(async (ctx) => {
-      await ctx.db.insert("fileRecords", {
-        originalName: "bad.png",
-        storageId: flaggedStorageId,
-        mimeType: "image/png",
-        status: "pending",
-        moderationStatus: "flagged",
-        uploadedBy: makerId,
-      });
+    const shared = await seedFile(t, makerId, "shared.png", {
+      status: "claimed",
+      moderationStatus: "clean",
+      claimedByType: "project",
+      claimedById: "other-project",
     });
-    await expect(
-      tMaker.mutation(api.identity.profiles.updateMyProfile, {
-        profilePic: flaggedStorageId,
-      }),
-    ).rejects.toThrow(/flagged/);
-
-    const flaggedStatusStorageId = await t.run((ctx) =>
-      ctx.storage.store(new Blob(["bad-status"], { type: "image/png" })),
-    );
-    await t.run(async (ctx) => {
-      await ctx.db.insert("fileRecords", {
-        originalName: "bad-status.png",
-        storageId: flaggedStatusStorageId,
-        mimeType: "image/png",
-        status: "flagged",
-        moderationStatus: "clean",
-        uploadedBy: makerId,
-      });
+    const flaggedMod = await seedFile(t, makerId, "bad.png", {
+      moderationStatus: "flagged",
     });
-    await expect(
-      tMaker.mutation(api.identity.profiles.updateMyProfile, {
-        profilePic: flaggedStatusStorageId,
-      }),
-    ).rejects.toThrow(/flagged/);
-
-    const missingStorageId = await t.run((ctx) =>
-      ctx.storage.store(new Blob(["missing"], { type: "image/png" })),
-    );
-    await expect(
-      tMaker.mutation(api.identity.profiles.updateMyProfile, {
-        profilePic: missingStorageId,
-      }),
-    ).rejects.toThrow(/File not found/);
-
-    // Flagged profile picture must not be exposed by getMyProfile/listMembers.
-    const gatewayFlaggedStorageId = await t.run((ctx) =>
-      ctx.storage.store(new Blob(["gateway-bad"], { type: "image/png" })),
-    );
-    await t.run(async (ctx) => {
-      await ctx.db.insert("fileRecords", {
-        storageId: gatewayFlaggedStorageId,
-        originalName: "gateway-bad.png",
-        mimeType: "image/png",
-        status: "flagged",
-        moderationStatus: "flagged",
-        uploadedBy: makerId,
-      });
-      await ctx.db.patch("userProfile", makerId, {
-        profilePic: gatewayFlaggedStorageId,
-      });
+    const flaggedSt = await seedFile(t, makerId, "bad-status.png", {
+      status: "flagged",
+      moderationStatus: "clean",
     });
-    const myProfileGateway = await tMaker.query(
-      api.identity.profiles.getMyProfile,
-      {},
-    );
-    expect(myProfileGateway.profilePicUrl).toBeNull();
-    expect(myProfileGateway).not.toHaveProperty("profilePic");
-    expect(JSON.stringify(myProfileGateway)).not.toContain(
-      gatewayFlaggedStorageId,
-    );
-    const members = await tMaker.query(api.identity.memberships.listMembers, {
-      organizationId,
-    });
-    const makerRow = members.find((m) => m.userProfileId === makerId);
-    expect(makerRow?.profilePicUrl).toBeNull();
+    const missingStorage = await storeBlob(t, "missing", "image/png");
 
-    // Pending profile pictures also resolve to null and never leak raw ids.
-    const pendingPicStorageId = await t.run((ctx) =>
-      ctx.storage.store(new Blob(["pending-pic"], { type: "image/png" })),
-    );
-    await t.run(async (ctx) => {
-      await ctx.db.insert("fileRecords", {
-        storageId: pendingPicStorageId,
-        originalName: "pending-pic.png",
-        mimeType: "image/png",
-        status: "pending",
-        moderationStatus: "pending",
-        uploadedBy: makerId,
-      });
-      await ctx.db.patch("userProfile", makerId, {
-        profilePic: pendingPicStorageId,
-      });
-    });
-    const myProfilePending = await tMaker.query(
-      api.identity.profiles.getMyProfile,
-      {},
-    );
-    expect(myProfilePending.profilePicUrl).toBeNull();
-    expect(myProfilePending).not.toHaveProperty("profilePic");
-    expect(JSON.stringify(myProfilePending)).not.toContain(pendingPicStorageId);
+    for (const [profilePic, err] of [
+      [shared.storageId, /already been claimed/],
+      [flaggedMod.storageId, /flagged/],
+      [flaggedSt.storageId, /flagged/],
+      [missingStorage, /File not found/],
+    ] as const) {
+      await expect(upd(tMaker, { profilePic })).rejects.toThrow(err);
+    }
 
-    // Name changes sync to Better Auth so onUpdate cannot overwrite locally.
+    for (const [name, opts] of [
+      ["gateway-bad.png", { status: "flagged", moderationStatus: "flagged" }],
+      ["pending-pic.png", { status: "pending", moderationStatus: "pending" }],
+    ] as const) {
+      const pic = await seedFile(t, makerId, name, opts);
+      await patchUser(t, makerId, { profilePic: pic.storageId });
+      const myProfile = await tMaker.query(
+        api.identity.profiles.getMyProfile,
+        {},
+      );
+      expect(myProfile.profilePicUrl).toBeNull();
+      expect(myProfile).not.toHaveProperty("profilePic");
+      expect(JSON.stringify(myProfile)).not.toContain(pic.storageId);
+      if (opts.status === "flagged") {
+        const members = await tMaker.query(
+          api.identity.memberships.listMembers,
+          { organizationId: orgId },
+        );
+        expect(
+          members.find((m) => m.userProfileId === makerId)?.profilePicUrl,
+        ).toBeNull();
+      }
+    }
+
     const baId = await createBetterAuthUser(t, {
       name: "Old Name",
       email: "name-sync@example.com",
     });
-    await insertProfileForSubject(t, {
-      userId: baId,
-      name: "Old Name",
-      email: "name-sync@example.com",
-    });
-    const tNameSync = t.withIdentity({ subject: baId, name: "Old Name" });
-    await tNameSync.mutation(api.identity.profiles.updateMyProfile, {
+    await insertUser(t, baId, "Old Name", "name-sync@example.com");
+    await upd(t.withIdentity({ subject: baId, name: "Old Name" }), {
       name: "New Name",
     });
-    expect((await getBetterAuthUser(t, baId))?.name).toBe("New Name");
+    expect((await getBaUser(t, baId))?.name).toBe("New Name");
   });
 
   test("organization validation rejects empty slug, invalid timezone/currency and returns slug", async () => {
     const { tMaker } = await setupUsers();
-    await expect(
-      tMaker.mutation(api.identity.organizations.createOrganization, {
-        name: "Bad Slug",
-        slug: "---",
-      }),
-    ).rejects.toThrow(/slug must not be empty/);
-    await expect(
-      tMaker.mutation(api.identity.organizations.createOrganization, {
-        name: "Bad TZ",
-        timeZone: "Not/AZone",
-      }),
-    ).rejects.toThrow(/Invalid time zone/);
-    await expect(
-      tMaker.mutation(api.identity.organizations.createOrganization, {
-        name: "Bad Currency",
-        currency: "php",
-      }),
-    ).rejects.toThrow(/Currency/);
+    for (const [args, err] of [
+      [{ name: "Bad Slug", slug: "---" }, /slug must not be empty/],
+      [{ name: "Bad TZ", timeZone: "Not/AZone" }, /Invalid time zone/],
+      [{ name: "Bad Currency", currency: "php" }, /Currency/],
+    ] as const) {
+      await expect(
+        tMaker.mutation(api.identity.organizations.createOrganization, args),
+      ).rejects.toThrow(err);
+    }
 
     const created = await tMaker.mutation(
       api.identity.organizations.createOrganization,
@@ -1210,641 +908,399 @@ describe("Phase 1 review regressions", () => {
       },
     );
     expect(created.slug).toBe("my-cool-lab");
-    const org = await tMaker.query(api.identity.organizations.getOrganization, {
-      organizationId: created.organizationId,
+    expect(await getOrg(tMaker, created.organizationId)).toMatchObject({
+      timeZone: "America/New_York",
+      currency: "USD",
     });
-    expect(org.timeZone).toBe("America/New_York");
-    expect(org.currency).toBe("USD");
 
-    await expect(
-      tMaker.mutation(api.identity.organizations.updateOrganization, {
-        organizationId: created.organizationId,
-        timeZone: "Invalid/Zone",
-      }),
-    ).rejects.toThrow(/Invalid time zone/);
-    await expect(
-      tMaker.mutation(api.identity.organizations.updateOrganization, {
-        organizationId: created.organizationId,
-        currency: "US",
-      }),
-    ).rejects.toThrow(/Currency/);
-    await tMaker.mutation(api.identity.organizations.updateOrganization, {
-      organizationId: created.organizationId,
-      currency: "EUR",
-    });
-    const updated = await tMaker.query(
-      api.identity.organizations.getOrganization,
-      { organizationId: created.organizationId },
-    );
-    expect(updated.currency).toBe("EUR");
+    for (const [patch, err] of [
+      [{ timeZone: "Invalid/Zone" }, /Invalid time zone/],
+      [{ currency: "US" }, /Currency/],
+    ] as const) {
+      await expect(
+        updateOrg(tMaker, created.organizationId, patch),
+      ).rejects.toThrow(err);
+    }
+    await updateOrg(tMaker, created.organizationId, { currency: "EUR" });
+    expect((await getOrg(tMaker, created.organizationId)).currency).toBe("EUR");
   });
 
   test("platform admin bootstrap is explicit allowlist-only; no first-user auto promotion", async () => {
-    const tFresh = convexTest(
-      schema,
-      import.meta.glob("../convex/**/*.{ts,tsx}"),
-    );
-    tFresh.registerComponent("betterAuth", betterAuthSchema, betterAuthModules);
+    const tFresh = freshBaTest();
     const now = Date.now();
-    const baseDoc = (id: string, name: string, email: string) => ({
-      _id: id,
-      _creationTime: now,
-      name,
-      email,
-      emailVerified: true,
-      createdAt: now,
-      updatedAt: now,
-      role: "admin",
-    });
-
-    const previousAllowlist = process.env.PLATFORM_ADMIN_EMAILS;
-    delete process.env.PLATFORM_ADMIN_EMAILS;
-    try {
-      // First user without an allowlist match gets no privileges even when the
-      // Better Auth document carries role "admin".
-      await tFresh.mutation(internal.auth.onCreate, {
-        model: "user",
-        doc: baseDoc("first-auth-id", "First", "first@example.com"),
-      });
-      const firstProfile = await tFresh.run((ctx) =>
-        ctx.db
-          .query("userProfile")
-          .withIndex("by_userId", (q) => q.eq("userId", "first-auth-id"))
-          .first(),
-      );
-      expect(firstProfile?.privileges ?? []).toEqual([]);
-      const unaudited = await tFresh.run(async (ctx) => {
-        const rows = await ctx.db.query("auditEvents").collect();
-        return rows.filter((r) => r.action === "profile.bootstrapAdmin");
-      });
-      expect(unaudited).toHaveLength(0);
-
-      // Deleting all auth users and creating a new non-allowlisted first user
-      // must not re-arm platform admin via a first-user hook.
-      await tFresh.mutation(internal.auth.onCreate, {
-        model: "user",
-        doc: baseDoc("second-auth-id", "Second", "second@example.com"),
-      });
-      const secondProfile = await tFresh.run((ctx) =>
-        ctx.db
-          .query("userProfile")
-          .withIndex("by_userId", (q) => q.eq("userId", "second-auth-id"))
-          .first(),
-      );
-      expect(secondProfile?.privileges ?? []).toEqual([]);
-    } finally {
-      if (previousAllowlist === undefined) {
-        delete process.env.PLATFORM_ADMIN_EMAILS;
-      } else {
-        process.env.PLATFORM_ADMIN_EMAILS = previousAllowlist;
+    await withEnv({ PLATFORM_ADMIN_EMAILS: undefined }, async () => {
+      for (const [id, name, email] of [
+        ["first-auth-id", "First", "first@example.com"],
+        ["second-auth-id", "Second", "second@example.com"],
+      ] as const) {
+        await tFresh.mutation(internal.auth.onCreate, {
+          model: "user",
+          doc: {
+            _id: id,
+            _creationTime: now,
+            name,
+            email,
+            emailVerified: true,
+            createdAt: now,
+            updatedAt: now,
+            role: "admin",
+          },
+        });
+        const p = await tFresh.run((c) =>
+          c.db
+            .query("userProfile")
+            .withIndex("by_userId", (q) => q.eq("userId", id))
+            .first(),
+        );
+        expect(p?.privileges ?? []).toEqual([]);
       }
-    }
+      expect(await auditsOf(tFresh, "profile.bootstrapAdmin")).toHaveLength(0);
+    });
   });
 
   test("PLATFORM_ADMIN_EMAILS allowlist is trimmed/case-insensitive, audited, and idempotent", async () => {
-    const tFresh = convexTest(
-      schema,
-      import.meta.glob("../convex/**/*.{ts,tsx}"),
+    const tFresh = freshBaTest();
+    await withEnv(
+      { PLATFORM_ADMIN_EMAILS: "  , Alice@Example.COM ,,  bob@example.com  " },
+      async () => {
+        const pid = await upsert(
+          tFresh,
+          "allowlisted-1",
+          "Alice",
+          "alice@example.com",
+          true,
+        );
+        expect((await getUser(tFresh, pid))?.privileges).toEqual(ADMIN_PRIVS);
+        expect(
+          await auditsOf(tFresh, "profile.bootstrapAdmin", pid),
+        ).toHaveLength(1);
+
+        await upsert(
+          tFresh,
+          "allowlisted-1",
+          "Alice Updated",
+          "ALICE@example.com",
+          true,
+        );
+        expect(
+          await auditsOf(tFresh, "profile.bootstrapAdmin", pid),
+        ).toHaveLength(1);
+
+        const bobId = await upsert(
+          tFresh,
+          "allowlisted-2",
+          "Bob",
+          "Bob@Example.com",
+          true,
+        );
+        expect((await getUser(tFresh, bobId))?.privileges).toEqual(ADMIN_PRIVS);
+
+        const carolId = await upsert(
+          tFresh,
+          "not-allowlisted",
+          "Carol",
+          "carol@example.com",
+        );
+        expect((await getUser(tFresh, carolId))?.privileges ?? []).toEqual([]);
+      },
     );
-    tFresh.registerComponent("betterAuth", betterAuthSchema, betterAuthModules);
-    const previousAllowlist = process.env.PLATFORM_ADMIN_EMAILS;
-    // Empty entries ignored, mixed case/whitespace normalized.
-    process.env.PLATFORM_ADMIN_EMAILS =
-      "  , Alice@Example.COM ,,  bob@example.com  ";
-    try {
-      const profileId = await tFresh.mutation(
-        internal.identity.profiles.upsertProfileFromAuthUser,
-        {
-          authUserId: "allowlisted-1",
-          name: "Alice",
-          email: "alice@example.com",
-          emailVerified: true,
-        },
-      );
-      const profile = await tFresh.run((ctx) =>
-        ctx.db.get("userProfile", profileId),
-      );
-      expect(profile?.privileges).toEqual(["platform.admin", "org.create"]);
-      const audits = await tFresh.run(async (ctx) => {
-        const rows = await ctx.db.query("auditEvents").collect();
-        return rows.filter(
-          (r) =>
-            r.action === "profile.bootstrapAdmin" && r.targetId === profileId,
-        );
-      });
-      expect(audits).toHaveLength(1);
-
-      // Replaying the idempotent upsert does not duplicate grants or audits.
-      await tFresh.mutation(
-        internal.identity.profiles.upsertProfileFromAuthUser,
-        {
-          authUserId: "allowlisted-1",
-          name: "Alice Updated",
-          email: "ALICE@example.com",
-          emailVerified: true,
-        },
-      );
-      const replayAudits = await tFresh.run(async (ctx) => {
-        const rows = await ctx.db.query("auditEvents").collect();
-        return rows.filter(
-          (r) =>
-            r.action === "profile.bootstrapAdmin" && r.targetId === profileId,
-        );
-      });
-      expect(replayAudits).toHaveLength(1);
-
-      // Second allowlist entry matches case-insensitively as well.
-      const bobId = await tFresh.mutation(
-        internal.identity.profiles.upsertProfileFromAuthUser,
-        {
-          authUserId: "allowlisted-2",
-          name: "Bob",
-          email: "Bob@Example.com",
-          emailVerified: true,
-        },
-      );
-      const bob = await tFresh.run((ctx) => ctx.db.get("userProfile", bobId));
-      expect(bob?.privileges).toEqual(["platform.admin", "org.create"]);
-
-      // Non-allowlisted email fails closed even when allowlist is configured.
-      const carolId = await tFresh.mutation(
-        internal.identity.profiles.upsertProfileFromAuthUser,
-        {
-          authUserId: "not-allowlisted",
-          name: "Carol",
-          email: "carol@example.com",
-        },
-      );
-      const carol = await tFresh.run((ctx) =>
-        ctx.db.get("userProfile", carolId),
-      );
-      expect(carol?.privileges ?? []).toEqual([]);
-    } finally {
-      if (previousAllowlist === undefined) {
-        delete process.env.PLATFORM_ADMIN_EMAILS;
-      } else {
-        process.env.PLATFORM_ADMIN_EMAILS = previousAllowlist;
-      }
-    }
   });
 
   test("platformAdmin denormalization follows auth upsert, heals legacy rows, and supports indexed lookup", async () => {
-    const tFresh = convexTest(
-      schema,
-      import.meta.glob("../convex/**/*.{ts,tsx}"),
-    );
-    tFresh.registerComponent("betterAuth", betterAuthSchema, betterAuthModules);
-    const previousAllowlist = process.env.PLATFORM_ADMIN_EMAILS;
-    process.env.PLATFORM_ADMIN_EMAILS =
-      "admin@example.com, bootstrap@example.com";
-    try {
-      const adminId = await tFresh.mutation(
-        internal.identity.profiles.upsertProfileFromAuthUser,
-        {
-          authUserId: "denorm-admin",
-          name: "Admin",
-          email: "admin@example.com",
-          emailVerified: true,
-        },
-      );
-      const nonAdminId = await tFresh.mutation(
-        internal.identity.profiles.upsertProfileFromAuthUser,
-        {
-          authUserId: "denorm-user",
-          name: "User",
-          email: "user@example.com",
-        },
-      );
-      // Existing privilege-less allowlisted profile is promoted on upsert.
-      const bootstrapId = await tFresh.run((ctx) =>
-        ctx.db.insert("userProfile", {
-          userId: "denorm-bootstrap",
-          name: "Bootstrap",
-          email: "bootstrap@example.com",
-          privileges: [],
-          accountStatus: "active",
-        }),
-      );
-      await tFresh.mutation(
-        internal.identity.profiles.upsertProfileFromAuthUser,
-        {
-          authUserId: "denorm-bootstrap",
-          name: "Bootstrap",
-          email: "bootstrap@example.com",
-          emailVerified: true,
-        },
-      );
-      // Legacy rows missing the derived flag are healed when re-synced.
-      const legacyAdminId = await tFresh.run((ctx) =>
-        ctx.db.insert("userProfile", {
-          userId: "denorm-legacy-admin",
-          name: "Legacy Admin",
-          email: "legacy-admin@example.com",
-          privileges: ["platform.admin", "org.create"],
-          accountStatus: "active",
-        }),
-      );
-      const legacyNonAdminId = await tFresh.run((ctx) =>
-        ctx.db.insert("userProfile", {
-          userId: "denorm-legacy-user",
-          name: "Legacy User",
-          email: "legacy-user@example.com",
-          privileges: ["org.create"],
-          accountStatus: "active",
-        }),
-      );
-      await tFresh.mutation(
-        internal.identity.profiles.upsertProfileFromAuthUser,
-        {
-          authUserId: "denorm-legacy-admin",
-          name: "Legacy Admin",
-          email: "legacy-admin@example.com",
-        },
-      );
-      await tFresh.mutation(
-        internal.identity.profiles.upsertProfileFromAuthUser,
-        {
-          authUserId: "denorm-legacy-user",
-          name: "Legacy User",
-          email: "legacy-user@example.com",
-        },
-      );
-      const snapshot = await tFresh.run(async (ctx) => {
-        const admin = await ctx.db.get("userProfile", adminId);
-        const nonAdmin = await ctx.db.get("userProfile", nonAdminId);
-        const bootstrap = await ctx.db.get("userProfile", bootstrapId);
-        const legacyAdmin = await ctx.db.get("userProfile", legacyAdminId);
-        const legacyNonAdmin = await ctx.db.get(
-          "userProfile",
-          legacyNonAdminId,
+    const tFresh = freshBaTest();
+    await withEnv(
+      { PLATFORM_ADMIN_EMAILS: "admin@example.com, bootstrap@example.com" },
+      async () => {
+        const adminId = await upsert(
+          tFresh,
+          "denorm-admin",
+          "Admin",
+          "admin@example.com",
+          true,
         );
-        const indexed = await ctx.db
-          .query("userProfile")
-          .withIndex("by_platformAdmin", (q) => q.eq("platformAdmin", true))
-          .collect();
-        return {
-          admin,
-          nonAdmin,
-          bootstrap,
-          legacyAdmin,
-          legacyNonAdmin,
-          indexedIds: indexed.map((profile) => profile._id),
-        };
-      });
-      expect(snapshot.admin).toMatchObject({
-        privileges: ["platform.admin", "org.create"],
-        platformAdmin: true,
-      });
-      expect(snapshot.nonAdmin).toMatchObject({
-        privileges: [],
-        platformAdmin: false,
-      });
-      expect(snapshot.bootstrap).toMatchObject({
-        privileges: ["platform.admin", "org.create"],
-        platformAdmin: true,
-      });
-      expect(snapshot.legacyAdmin?.platformAdmin).toBe(true);
-      expect(snapshot.legacyNonAdmin?.platformAdmin).toBe(false);
-      expect([...snapshot.indexedIds].sort()).toEqual(
-        [adminId, bootstrapId, legacyAdminId].sort(),
-      );
-      expect(MAX_PLATFORM_ADMIN_ROWS).toBe(1000);
-    } finally {
-      if (previousAllowlist === undefined) {
-        delete process.env.PLATFORM_ADMIN_EMAILS;
-      } else {
-        process.env.PLATFORM_ADMIN_EMAILS = previousAllowlist;
-      }
-    }
+        const nonAdminId = await upsert(
+          tFresh,
+          "denorm-user",
+          "User",
+          "user@example.com",
+        );
+        const bootId = await insertUser(
+          tFresh,
+          "denorm-bootstrap",
+          "Bootstrap",
+          "bootstrap@example.com",
+        );
+        await upsert(
+          tFresh,
+          "denorm-bootstrap",
+          "Bootstrap",
+          "bootstrap@example.com",
+          true,
+        );
+
+        const legAdmin = await insertRawUser(
+          tFresh,
+          "denorm-legacy-admin",
+          "Legacy Admin",
+          "legacy-admin@example.com",
+          ADMIN_PRIVS,
+        );
+        const legUser = await insertRawUser(
+          tFresh,
+          "denorm-legacy-user",
+          "Legacy User",
+          "legacy-user@example.com",
+          ["org.create"],
+        );
+        await upsert(
+          tFresh,
+          "denorm-legacy-admin",
+          "Legacy Admin",
+          "legacy-admin@example.com",
+        );
+        await upsert(
+          tFresh,
+          "denorm-legacy-user",
+          "Legacy User",
+          "legacy-user@example.com",
+        );
+
+        expect(await getUser(tFresh, adminId)).toMatchObject({
+          privileges: ADMIN_PRIVS,
+          platformAdmin: true,
+        });
+        expect(await getUser(tFresh, nonAdminId)).toMatchObject({
+          privileges: [],
+          platformAdmin: false,
+        });
+        expect(await getUser(tFresh, bootId)).toMatchObject({
+          privileges: ADMIN_PRIVS,
+          platformAdmin: true,
+        });
+        expect((await getUser(tFresh, legAdmin))?.platformAdmin).toBe(true);
+        expect((await getUser(tFresh, legUser))?.platformAdmin).toBe(false);
+        const indexed = await tFresh.run((c) =>
+          c.db
+            .query("userProfile")
+            .withIndex("by_platformAdmin", (q) => q.eq("platformAdmin", true))
+            .collect(),
+        );
+        expect(indexed.map((p) => p._id).sort()).toEqual(
+          [adminId, bootId, legAdmin].sort(),
+        );
+        expect(MAX_PLATFORM_ADMIN_ROWS).toBe(1000);
+      },
+    );
   });
 
   test("allowlisted bootstrap requires emailVerified===true on insert and existing promotion", async () => {
-    const tFresh = convexTest(
-      schema,
-      import.meta.glob("../convex/**/*.{ts,tsx}"),
-    );
-    tFresh.registerComponent("betterAuth", betterAuthSchema, betterAuthModules);
-    const previousAllowlist = process.env.PLATFORM_ADMIN_EMAILS;
-    process.env.PLATFORM_ADMIN_EMAILS = "verified-admin@example.com";
-    try {
-      // Unverified (explicit false) allowlisted insert: no grant, no audit.
-      const unverifiedId = await tFresh.mutation(
-        internal.identity.profiles.upsertProfileFromAuthUser,
-        {
-          authUserId: "unverified-allowlisted",
-          name: "Unverified Admin",
-          email: "verified-admin@example.com",
-          emailVerified: false,
-        },
-      );
-      const unverified = await tFresh.run((ctx) =>
-        ctx.db.get("userProfile", unverifiedId),
-      );
-      expect(unverified?.privileges ?? []).toEqual([]);
-      expect(unverified?.platformAdmin).toBe(false);
-
-      // Omitted emailVerified also fails closed for bootstrap.
-      const omittedId = await tFresh.mutation(
-        internal.identity.profiles.upsertProfileFromAuthUser,
-        {
-          authUserId: "omitted-allowlisted",
-          name: "Omitted Admin",
-          email: "verified-admin@example.com",
-        },
-      );
-      expect(
-        (await tFresh.run((ctx) => ctx.db.get("userProfile", omittedId)))
-          ?.privileges ?? [],
-      ).toEqual([]);
-      const auditsAfterUnverified = await tFresh.run(async (ctx) => {
-        const rows = await ctx.db.query("auditEvents").collect();
-        return rows.filter((r) => r.action === "profile.bootstrapAdmin");
-      });
-      expect(auditsAfterUnverified).toHaveLength(0);
-
-      // Verified replay promotes the existing privilege-less profile once.
-      await tFresh.mutation(
-        internal.identity.profiles.upsertProfileFromAuthUser,
-        {
-          authUserId: "unverified-allowlisted",
-          name: "Unverified Admin",
-          email: "verified-admin@example.com",
-          emailVerified: true,
-        },
-      );
-      const promoted = await tFresh.run((ctx) =>
-        ctx.db.get("userProfile", unverifiedId),
-      );
-      expect(promoted).toMatchObject({
-        privileges: ["platform.admin", "org.create"],
-        platformAdmin: true,
-      });
-      const auditsAfterVerified = await tFresh.run(async (ctx) => {
-        const rows = await ctx.db.query("auditEvents").collect();
-        return rows.filter(
-          (r) =>
-            r.action === "profile.bootstrapAdmin" &&
-            r.targetId === unverifiedId,
+    const tFresh = freshBaTest();
+    await withEnv(
+      { PLATFORM_ADMIN_EMAILS: "verified-admin@example.com" },
+      async () => {
+        const unvId = await upsert(
+          tFresh,
+          "unverified-allowlisted",
+          "Unverified Admin",
+          "verified-admin@example.com",
+          false,
         );
-      });
-      expect(auditsAfterVerified).toHaveLength(1);
-    } finally {
-      if (previousAllowlist === undefined) {
-        delete process.env.PLATFORM_ADMIN_EMAILS;
-      } else {
-        process.env.PLATFORM_ADMIN_EMAILS = previousAllowlist;
-      }
-    }
+        expect(await getUser(tFresh, unvId)).toMatchObject({
+          privileges: [],
+          platformAdmin: false,
+        });
+
+        const omId = await upsert(
+          tFresh,
+          "omitted-allowlisted",
+          "Omitted Admin",
+          "verified-admin@example.com",
+        );
+        expect((await getUser(tFresh, omId))?.privileges ?? []).toEqual([]);
+        expect(await auditsOf(tFresh, "profile.bootstrapAdmin")).toHaveLength(
+          0,
+        );
+
+        await upsert(
+          tFresh,
+          "unverified-allowlisted",
+          "Unverified Admin",
+          "verified-admin@example.com",
+          true,
+        );
+        expect(await getUser(tFresh, unvId)).toMatchObject({
+          privileges: ADMIN_PRIVS,
+          platformAdmin: true,
+        });
+        expect(
+          await auditsOf(tFresh, "profile.bootstrapAdmin", unvId),
+        ).toHaveLength(1);
+      },
+    );
   });
 
   test("backfillProfilePlatformAdminFlags heals legacy admins, is idempotent, and unblocks last-admin guard", async () => {
-    const tFresh = convexTest(
-      schema,
-      import.meta.glob("../convex/**/*.{ts,tsx}"),
+    const tFresh = freshBaTest();
+    const leg1 = await insertRawUser(
+      tFresh,
+      "backfill-admin-1",
+      "Backfill Admin One",
+      "backfill-admin-1@example.com",
+      ADMIN_PRIVS,
     );
-    tFresh.registerComponent("betterAuth", betterAuthSchema, betterAuthModules);
-    const seed = await tFresh.run(async (ctx) => {
-      const legacyAdmin1 = await ctx.db.insert("userProfile", {
-        userId: "backfill-admin-1",
-        name: "Backfill Admin One",
-        email: "backfill-admin-1@example.com",
-        privileges: ["platform.admin", "org.create"],
-        accountStatus: "active",
-      });
-      const legacyAdmin2 = await ctx.db.insert("userProfile", {
-        userId: "backfill-admin-2",
-        name: "Backfill Admin Two",
-        email: "backfill-admin-2@example.com",
-        privileges: ["platform.admin", "org.create"],
-        accountStatus: "active",
-      });
-      const legacyUser = await ctx.db.insert("userProfile", {
-        userId: "backfill-user",
-        name: "Backfill User",
-        email: "backfill-user@example.com",
-        privileges: ["org.create"],
-        accountStatus: "active",
-      });
-      const staleAdmin = await ctx.db.insert("userProfile", {
-        userId: "backfill-stale",
-        name: "Backfill Stale",
-        email: "backfill-stale@example.com",
-        privileges: [],
-        platformAdmin: true,
-        accountStatus: "active",
-      });
-      // Empty userId (allowed by schema `v.string()`): the backfill scan's
-      // `by_userId >= ""` bound must still include this row.
-      const emptyUserId = await ctx.db.insert("userProfile", {
-        userId: "",
-        name: "Backfill Empty Subject",
-        email: "backfill-empty@example.com",
-        privileges: [],
-        accountStatus: "active",
-      });
-      return {
-        legacyAdmin1,
-        legacyAdmin2,
-        legacyUser,
-        staleAdmin,
-        emptyUserId,
-      };
-    });
+    const leg2 = await insertRawUser(
+      tFresh,
+      "backfill-admin-2",
+      "Backfill Admin Two",
+      "backfill-admin-2@example.com",
+      ADMIN_PRIVS,
+    );
+    const legUser = await insertRawUser(
+      tFresh,
+      "backfill-user",
+      "Backfill User",
+      "backfill-user@example.com",
+      ["org.create"],
+    );
+    const stale = await insertRawUser(
+      tFresh,
+      "backfill-stale",
+      "Backfill Stale",
+      "backfill-stale@example.com",
+      [],
+      true,
+    );
+    const emptyId = await insertRawUser(
+      tFresh,
+      "",
+      "Backfill Empty Subject",
+      "backfill-empty@example.com",
+      [],
+    );
     const tAdmin1 = tFresh.withIdentity({
       subject: "backfill-admin-1",
       name: "Backfill Admin One",
     });
 
-    // Before backfill neither legacy admin is indexed, so banning the other
-    // legacy admin fails closed (no indexed effective admin remains).
-    await expect(
-      tAdmin1.mutation(api.identity.profiles.requestBanUser, {
-        profileId: seed.legacyAdmin2,
-      }),
-    ).rejects.toThrow(/Cannot ban the last platform admin/);
-
-    // An already-correct row is seeded after the fail-closed assertion so it
-    // cannot satisfy the guard early; backfill must leave it unchanged.
-    const correctAdminId = await tFresh.run((ctx) =>
-      ctx.db.insert("userProfile", {
-        userId: "backfill-correct",
-        name: "Backfill Correct",
-        email: "backfill-correct@example.com",
-        privileges: ["platform.admin"],
-        platformAdmin: true,
-        accountStatus: "active",
-      }),
+    await expect(ban(tAdmin1, leg2)).rejects.toThrow(
+      /Cannot ban the last platform admin/,
     );
-    const seedWithCorrect = { ...seed, correctAdmin: correctAdminId };
 
-    const first = await tFresh.mutation(
-      internal.identity.profiles.backfillProfilePlatformAdminFlags,
-      {},
+    const correctAdmin = await insertUser(
+      tFresh,
+      "backfill-correct",
+      "Backfill Correct",
+      "backfill-correct@example.com",
+      { privileges: ["platform.admin"], platformAdmin: true },
     );
-    expect(first.scanned).toBeGreaterThanOrEqual(5);
-    expect(first.updated).toBe(5);
-    expect(first.truncated).toBe(false);
-    expect(first.isDone).toBe(true);
 
-    const invariant = await tFresh.run(async (ctx) => {
-      const rows = await ctx.db.query("userProfile").collect();
-      return rows.map((row) => ({
-        id: row._id,
-        flag: row.platformAdmin,
-        expected: (row.privileges ?? []).includes("platform.admin"),
-      }));
-    });
-    for (const row of invariant) {
-      expect(row.flag).toBe(row.expected);
-    }
-    const afterFirst = await tFresh.run(async (ctx) => ({
-      legacyUser: await ctx.db.get("userProfile", seed.legacyUser),
-      staleAdmin: await ctx.db.get("userProfile", seed.staleAdmin),
-      correctAdmin: await ctx.db.get(
-        "userProfile",
-        seedWithCorrect.correctAdmin,
-      ),
-      emptyUserId: await ctx.db.get("userProfile", seed.emptyUserId),
-    }));
-    expect(afterFirst.emptyUserId?.platformAdmin).toBe(false);
-    expect(afterFirst.legacyUser?.platformAdmin).toBe(false);
-    expect(afterFirst.staleAdmin?.platformAdmin).toBe(false);
-    expect(afterFirst.correctAdmin?.platformAdmin).toBe(true);
-
-    // Summary audit only: exactly one row for the whole backfill.
-    const backfillAudits = await tFresh.run(async (ctx) => {
-      const rows = await ctx.db.query("auditEvents").collect();
-      return rows.filter(
-        (r) => r.action === "profile.backfillPlatformAdminFlags",
+    const backfill = () =>
+      tFresh.mutation(
+        internal.identity.profiles.backfillProfilePlatformAdminFlags,
+        {},
       );
-    });
+    const first = await backfill();
+    expect(first.scanned).toBeGreaterThanOrEqual(5);
+    expect(first).toMatchObject({ updated: 5, truncated: false, isDone: true });
+
+    for (const row of await tFresh.run((c) =>
+      c.db.query("userProfile").collect(),
+    )) {
+      expect(row.platformAdmin).toBe(
+        (row.privileges ?? []).includes("platform.admin"),
+      );
+    }
+    for (const id of [emptyId, legUser, stale]) {
+      expect((await getUser(tFresh, id))?.platformAdmin).toBe(false);
+    }
+    expect((await getUser(tFresh, correctAdmin))?.platformAdmin).toBe(true);
+
+    const backfillAudits = await auditsOf(
+      tFresh,
+      "profile.backfillPlatformAdminFlags",
+    );
     expect(backfillAudits).toHaveLength(1);
     expect(backfillAudits[0]?.details).toContain(`updated=${first.updated}`);
     expect(backfillAudits[0]?.details).toContain(`scanned=${first.scanned}`);
 
-    // Idempotent: a second run updates nothing.
-    const second = await tFresh.mutation(
-      internal.identity.profiles.backfillProfilePlatformAdminFlags,
-      {},
+    expect(await backfill()).toMatchObject({ updated: 0, truncated: false });
+
+    await ban(tAdmin1, leg2, { reason: "backfill guard check" });
+    expect((await getUser(tFresh, leg2))?.accountStatus).toBe("suspended");
+
+    await patchUser(tFresh, correctAdmin, {
+      accountStatus: "suspended",
+      banReason: "held",
+    });
+    await insertRawUser(
+      tFresh,
+      "backfill-legacy-actor",
+      "Backfill Legacy Actor",
+      "backfill-legacy-actor@example.com",
+      ADMIN_PRIVS,
     );
-    expect(second.updated).toBe(0);
-    expect(second.truncated).toBe(false);
-
-    // With flags healed, banning one of the two legacy admins succeeds
-    // (the other plus the already-correct admin remain effective).
-    await tAdmin1.mutation(api.identity.profiles.requestBanUser, {
-      profileId: seed.legacyAdmin2,
-      reason: "backfill guard check",
-    });
-    expect(
-      (await tFresh.run((ctx) => ctx.db.get("userProfile", seed.legacyAdmin2)))
-        ?.accountStatus,
-    ).toBe("suspended");
-
-    // Last-admin protection still works: an unindexed legacy-privilege actor
-    // cannot ban a remaining effective admin when no other indexed effective
-    // admin exists. Suspend the already-correct admin directly, then the
-    // sole effective admin is Backfill Admin One.
-    await tFresh.run(async (ctx) => {
-      await ctx.db.patch("userProfile", seedWithCorrect.correctAdmin, {
-        accountStatus: "suspended",
-        banReason: "held",
-      });
-      await ctx.db.insert("userProfile", {
-        userId: "backfill-legacy-actor",
-        name: "Backfill Legacy Actor",
-        email: "backfill-legacy-actor@example.com",
-        privileges: ["platform.admin", "org.create"],
-        accountStatus: "active",
-      });
-    });
-    const tLegacyActor = tFresh.withIdentity({
-      subject: "backfill-legacy-actor",
-      name: "Backfill Legacy Actor",
-    });
     await expect(
-      tLegacyActor.mutation(api.identity.profiles.requestBanUser, {
-        profileId: seed.legacyAdmin1,
-      }),
+      ban(
+        tFresh.withIdentity({
+          subject: "backfill-legacy-actor",
+          name: "Backfill Legacy Actor",
+        }),
+        leg1,
+      ),
     ).rejects.toThrow(/Cannot ban the last platform admin/);
   });
 
   test("last-admin guard counts only indexed effective admins and fails closed for legacy actors", async () => {
     const { t } = await setupUsers();
     const aeraId = await profileIdBySubject(t, "2");
-    const legacyActorId = await t.run((ctx) =>
-      ctx.db.insert("userProfile", {
-        userId: "legacy-platform-actor",
-        name: "Legacy Platform Actor",
-        email: "legacy-platform-actor@example.com",
-        privileges: ["platform.admin", "org.create"],
-        accountStatus: "active",
-      }),
+    const legActorId = await insertRawUser(
+      t,
+      "legacy-platform-actor",
+      "Legacy Platform Actor",
+      "legacy-platform-actor@example.com",
+      ADMIN_PRIVS,
     );
-    expect(legacyActorId).toBeDefined();
-    const tLegacyActor = t.withIdentity({
+    expect(legActorId).toBeDefined();
+    const tLegacy = t.withIdentity({
       subject: "legacy-platform-actor",
       name: "Legacy Platform Actor",
     });
 
-    // Legacy actor missing the indexed flag is not counted as another admin;
-    // the sole indexed admin target is excluded from its own count and the
-    // ban fails closed instead of allowing the last indexed admin to go.
-    await expect(
-      tLegacyActor.mutation(api.identity.profiles.requestBanUser, {
-        profileId: aeraId,
-      }),
-    ).rejects.toThrow(/Cannot ban the last platform admin/);
+    await expect(ban(tLegacy, aeraId)).rejects.toThrow(
+      /Cannot ban the last platform admin/,
+    );
 
-    // Suspended indexed admins are not effective and do not satisfy the guard.
-    const suspendedId = await t.run((ctx) =>
-      ctx.db.insert("userProfile", {
-        userId: "indexed-suspended-admin",
-        name: "Suspended Admin",
-        email: "suspended-admin@example.com",
-        privileges: ["platform.admin", "org.create"],
+    const suspId = await insertUser(
+      t,
+      "indexed-suspended-admin",
+      "Suspended Admin",
+      "suspended-admin@example.com",
+      {
+        privileges: ADMIN_PRIVS,
         platformAdmin: true,
         accountStatus: "suspended",
-      }),
+      },
     );
-    await expect(
-      tLegacyActor.mutation(api.identity.profiles.requestBanUser, {
-        profileId: aeraId,
-      }),
-    ).rejects.toThrow(/Cannot ban the last platform admin/);
-
-    // An expired temporary ban is not suspended, so it counts as another
-    // effective admin and allows banning the target.
-    await t.run((ctx) =>
-      ctx.db.patch("userProfile", suspendedId, {
-        banExpiresAt: Date.now() - 1_000,
-      }),
+    await expect(ban(tLegacy, aeraId)).rejects.toThrow(
+      /Cannot ban the last platform admin/,
     );
-    await tLegacyActor.mutation(api.identity.profiles.requestBanUser, {
-      profileId: aeraId,
-      reason: "guarded with expired-ban admin",
-    });
-    expect(
-      (await t.run((ctx) => ctx.db.get("userProfile", aeraId)))?.accountStatus,
-    ).toBe("suspended");
 
-    // Fresh fixture: an active indexed actor can ban another indexed admin
-    // when the actor remains as the other effective admin.
+    await patchUser(t, suspId, { banExpiresAt: Date.now() - 1_000 });
+    await ban(tLegacy, aeraId, { reason: "guarded with expired-ban admin" });
+    expect((await getUser(t, aeraId))?.accountStatus).toBe("suspended");
+
     const fresh = await setupUsers();
-    const targetId = await insertProfileForSubject(fresh.t, {
-      userId: "second-indexed-admin",
-      name: "Second Admin",
-      email: "second-admin@example.com",
-      privileges: ["platform.admin", "org.create"],
-    });
-    await fresh.tAera.mutation(api.identity.profiles.requestBanUser, {
-      profileId: targetId,
+    const targetId = await insertUser(
+      fresh.t,
+      "second-indexed-admin",
+      "Second Admin",
+      "second-admin@example.com",
+      { privileges: ADMIN_PRIVS },
+    );
+    await ban(fresh.tAera, targetId, {
       reason: "another indexed admin exists",
     });
-    expect(
-      (await fresh.t.run((ctx) => ctx.db.get("userProfile", targetId)))
-        ?.accountStatus,
-    ).toBe("suspended");
+    expect((await getUser(fresh.t, targetId))?.accountStatus).toBe("suspended");
   });
 
   test("last-admin guard fails closed when the indexed admin candidate cap is exceeded", async () => {
@@ -1855,7 +1311,7 @@ describe("Phase 1 review regressions", () => {
         userId: "cap-actor",
         name: "Cap Actor",
         email: "cap-actor@example.com",
-        privileges: ["platform.admin", "org.create"],
+        privileges: ADMIN_PRIVS,
         accountStatus: "active",
       });
       for (let i = 0; i < MAX_PLATFORM_ADMIN_ROWS; i++) {
@@ -1863,21 +1319,14 @@ describe("Phase 1 review regressions", () => {
           userId: `cap-admin-${i}`,
           name: `Cap Admin ${i}`,
           email: `cap-admin-${i}@example.com`,
-          privileges: ["platform.admin", "org.create"],
+          privileges: ADMIN_PRIVS,
           platformAdmin: true,
           accountStatus: "active",
         });
       }
     });
-    const tCapActor = t.withIdentity({
-      subject: "cap-actor",
-      name: "Cap Actor",
-    });
-    // Aera + MAX indexed candidates exceeds the cap and aborts fail-closed.
     await expect(
-      tCapActor.mutation(api.identity.profiles.requestBanUser, {
-        profileId: aeraId,
-      }),
+      ban(t.withIdentity({ subject: "cap-actor", name: "Cap Actor" }), aeraId),
     ).rejects.toThrow(
       /Platform admin candidate query exceeds the maximum of 1000 rows/,
     );
@@ -1889,21 +1338,18 @@ describe("Phase 1 review regressions", () => {
       name: "Trigger User",
       email: "trigger@example.test",
     });
-    const profileId = await ctx.t.run((c) =>
-      c.db.insert("userProfile", {
-        userId: authId,
-        name: "Trigger User",
-        email: "trigger@example.test",
-        privileges: [],
-        accountStatus: "active",
-      }),
+    const pid = await insertUser(
+      ctx.t,
+      authId,
+      "Trigger User",
+      "trigger@example.test",
     );
     const futureExpiry = Date.now() + 3_600_000;
 
-    await ctx.t.mutation(internal.auth.onUpdate, {
-      model: "user",
-      oldDoc: { _id: authId },
-      newDoc: {
+    await onUpdate(
+      ctx.t,
+      { _id: authId },
+      {
         _id: authId,
         name: "Renamed Trigger",
         email: "renamed-trigger@example.test",
@@ -1911,9 +1357,8 @@ describe("Phase 1 review regressions", () => {
         banReason: "trigger ban",
         banExpires: futureExpiry,
       },
-    });
-    let profile = await ctx.t.run((c) => c.db.get("userProfile", profileId));
-    expect(profile).toMatchObject({
+    );
+    expect(await getUser(ctx.t, pid)).toMatchObject({
       name: "Renamed Trigger",
       email: "renamed-trigger@example.test",
       accountStatus: "suspended",
@@ -1921,17 +1366,14 @@ describe("Phase 1 review regressions", () => {
       banExpiresAt: futureExpiry,
     });
 
-    // Local suspension stays authoritative: BA banned:false cannot clear it.
-    await ctx.t.mutation(internal.identity.profiles.setProfileBanState, {
-      profileId,
-      suspended: true,
+    await banState(ctx.t, pid, true, {
       reason: "local suspension",
       expiresAt: futureExpiry,
     });
-    await ctx.t.mutation(internal.auth.onUpdate, {
-      model: "user",
-      oldDoc: {},
-      newDoc: {
+    await onUpdate(
+      ctx.t,
+      {},
+      {
         _id: authId,
         name: "Renamed Trigger",
         email: "renamed-trigger@example.test",
@@ -1939,122 +1381,69 @@ describe("Phase 1 review regressions", () => {
         banReason: null,
         banExpires: null,
       },
-    });
-    profile = await ctx.t.run((c) => c.db.get("userProfile", profileId));
-    expect(profile).toMatchObject({
+    );
+    expect(await getUser(ctx.t, pid)).toMatchObject({
       accountStatus: "suspended",
       banReason: "local suspension",
       banExpiresAt: futureExpiry,
     });
 
-    // onUpdate for a missing profile is a no-op.
-    await ctx.t.mutation(internal.auth.onUpdate, {
-      model: "user",
-      oldDoc: {},
-      newDoc: {
+    await onUpdate(
+      ctx.t,
+      {},
+      {
         _id: "missing-trigger-auth",
         name: "Ghost",
         email: "ghost-trigger@example.test",
         banned: true,
       },
-    });
+    );
 
-    // onDelete tombstones the profile and blocks unban.
-    await ctx.t.mutation(internal.auth.onDelete, {
-      model: "user",
-      doc: { _id: authId },
-    });
-    profile = await ctx.t.run((c) => c.db.get("userProfile", profileId));
-    expect(profile).toMatchObject({
+    await onDelete(ctx.t, { _id: authId });
+    const tombstoned = await getUser(ctx.t, pid);
+    expect(tombstoned).toMatchObject({
       accountStatus: "suspended",
       banReason: "Account deleted",
     });
-    expect(profile?.banExpiresAt).toBeUndefined();
-    expect(profile?.accountDeletedAt).toEqual(expect.any(Number));
-    await expect(
-      ctx.tAera.mutation(api.identity.profiles.requestUnbanUser, {
-        profileId,
-      }),
-    ).rejects.toThrow(/deleted account/);
+    expect(tombstoned?.banExpiresAt).toBeUndefined();
+    expect(tombstoned?.accountDeletedAt).toEqual(expect.any(Number));
+    await expect(unban(ctx.tAera, pid)).rejects.toThrow(/deleted account/);
 
-    // onDelete for an unknown user is a no-op.
-    await ctx.t.mutation(internal.auth.onDelete, {
-      model: "user",
-      doc: { _id: "missing-delete-auth" },
-    });
+    await onDelete(ctx.t, { _id: "missing-delete-auth" });
   });
 
   test("getProfileByAuthSubjectInternal and getActorContextInternal enforce subject lookup, org bounds, and exact ban expiry", async () => {
     const ctx = await setupUsers();
-    expect(
-      await ctx.t.query(
-        internal.identity.profiles.getProfileByAuthSubjectInternal,
-        { subject: "missing-subject" },
-      ),
-    ).toBeNull();
-    const found = await ctx.t.query(
-      internal.identity.profiles.getProfileByAuthSubjectInternal,
-      { subject: ctx.makerAuthId },
-    );
-    expect(found?._id).toBe(ctx.makerId);
+    const bySub = (subject: string) =>
+      ctx.t.query(internal.identity.profiles.getProfileByAuthSubjectInternal, {
+        subject,
+      });
+    expect(await bySub("missing-subject")).toBeNull();
+    expect((await bySub(ctx.makerAuthId))?._id).toBe(ctx.makerId);
 
-    const org = (
-      await ctx.tMaker.mutation(api.identity.organizations.createOrganization, {
-        name: "Internal Actor Lab",
-      })
-    ).organizationId as Id<"organizations">;
-    const deletedOrg = (
-      await ctx.tMaker.mutation(api.identity.organizations.createOrganization, {
-        name: "Internal Actor Deleted",
-      })
-    ).organizationId as Id<"organizations">;
+    const org = await createOrg(ctx, "Internal Actor Lab");
+    const deletedOrg = await createOrg(ctx, "Internal Actor Deleted");
     await ctx.t.run((c) => c.db.delete("organizations", deletedOrg));
-    const archivedOrg = (
-      await ctx.tMaker.mutation(api.identity.organizations.createOrganization, {
-        name: "Internal Actor Archived",
-      })
-    ).organizationId as Id<"organizations">;
+    const archivedOrg = await createOrg(ctx, "Internal Actor Archived");
     await ctx.t.run((c) =>
       c.db.patch("organizations", archivedOrg, { status: "archived" }),
     );
     const now = Date.now();
 
-    expect(
-      await ctx.t.query(internal.lib.authz.getActorContextInternal, {
-        subject: "ghost-action-subject",
-        now,
-      }),
-    ).toBeNull();
-    await expect(
-      ctx.t.query(internal.lib.authz.getActorContextInternal, {
-        subject: ctx.makerAuthId,
-        organizationId: deletedOrg,
-        now,
-      }),
-    ).rejects.toThrow(/Organization not found/);
-    await expect(
-      ctx.t.query(internal.lib.authz.getActorContextInternal, {
-        subject: ctx.makerAuthId,
-        organizationId: archivedOrg,
-        now,
-      }),
-    ).rejects.toThrow(/Organization archived/);
-    await expect(
-      ctx.t.query(internal.lib.authz.getActorContextInternal, {
-        subject: ctx.harleyAuthId,
-        organizationId: org,
-        now,
-      }),
-    ).rejects.toThrow(/Not a member of this organization/);
+    expect(await actorCtx(ctx.t, "ghost-action-subject", now)).toBeNull();
+    for (const [sub, oId, err] of [
+      [ctx.makerAuthId, deletedOrg, /Organization not found/],
+      [ctx.makerAuthId, archivedOrg, /Organization archived/],
+      [ctx.harleyAuthId, org, /Not a member of this organization/],
+    ] as const) {
+      await expect(actorCtx(ctx.t, sub, now, oId)).rejects.toThrow(err);
+    }
 
-    const defaultContext = await ctx.t.query(
-      internal.lib.authz.getActorContextInternal,
-      { subject: ctx.makerAuthId, now },
-    );
-    expect(defaultContext?.organization?._id).toBe(org);
-    expect(defaultContext?.membership?.role).toBe("owner");
+    const defCtx = await actorCtx(ctx.t, ctx.makerAuthId, now);
+    expect(defCtx?.organization?._id).toBe(org);
+    expect(defCtx?.membership?.role).toBe("owner");
 
-    const suspendedProfileId = await ctx.t.run((c) =>
+    const suspId = await ctx.t.run((c) =>
       c.db.insert("userProfile", {
         userId: "action-suspended-profile",
         name: "Suspended Action",
@@ -2065,16 +1454,12 @@ describe("Phase 1 review regressions", () => {
       }),
     );
     await expect(
-      ctx.t.query(internal.lib.authz.getActorContextInternal, {
-        subject: "action-suspended-profile",
-        now: now + 9_999,
-      }),
+      actorCtx(ctx.t, "action-suspended-profile", now + 9_999),
     ).rejects.toThrow(/suspended/i);
-    const afterExpiry = await ctx.t.query(
-      internal.lib.authz.getActorContextInternal,
-      { subject: "action-suspended-profile", now: now + 10_000 },
-    );
-    expect(afterExpiry?.profile._id).toBe(suspendedProfileId);
+    expect(
+      (await actorCtx(ctx.t, "action-suspended-profile", now + 10_000))?.profile
+        ._id,
+    ).toBe(suspId);
   });
 
   test("createAuthSchemaOptions works without app secrets for isolated component schema generation", async () => {
@@ -2087,84 +1472,67 @@ describe("Phase 1 review regressions", () => {
       },
       () => {
         const schemaOptions = createAuthSchemaOptions({} as never);
-        expect(schemaOptions.rateLimit.enabled).toBe(true);
-        expect(schemaOptions.rateLimit.storage).toBe("database");
+        expect(schemaOptions.rateLimit).toMatchObject({
+          enabled: true,
+          storage: "database",
+        });
         expect(schemaOptions.plugins).toHaveLength(1);
       },
     );
   });
 
   test("createAuthOptions enforces BETTER_AUTH_SECRET, origin/cookie policy, and non-blocking rateLimit rules", async () => {
-    await withEnv({ BETTER_AUTH_SECRET: undefined }, () => {
-      expect(() => createAuthOptions({} as never)).toThrow(
-        /BETTER_AUTH_SECRET is not configured/,
-      );
-    });
-    await withEnv({ BETTER_AUTH_SECRET: "" }, () => {
-      expect(() => createAuthOptions({} as never)).toThrow(
-        /BETTER_AUTH_SECRET is not configured/,
-      );
-    });
+    for (const secret of [undefined, ""]) {
+      await withEnv({ BETTER_AUTH_SECRET: secret }, () => {
+        expect(() => getAuthOpts()).toThrow(
+          /BETTER_AUTH_SECRET is not configured/,
+        );
+      });
+    }
+
     await withEnv(
       {
-        BETTER_AUTH_SECRET: "test-secret-value-0123456789",
+        BETTER_AUTH_SECRET: SECRET,
         CURRENT_SITE_URL: "HTTPS://AUTH-REVIEW.EXAMPLE.TEST",
         VITE_ENV: "production",
         GOOGLE_CLIENT_ID: "google-id",
         GOOGLE_CLIENT_SECRET: "google-secret",
       },
       () => {
-        const options = createAuthOptions({} as never) as {
-          baseURL?: string;
-          trustedOrigins?: string[];
-          secret?: string;
-          emailVerification?: unknown;
-          emailAndPassword?: {
-            enabled?: boolean;
-            requireEmailVerification?: boolean;
-          };
-          socialProviders?: Record<string, unknown>;
-          onAPIError?: { errorURL?: string };
-          rateLimit?: {
-            enabled?: boolean;
-            storage?: string;
-            customRules?: Record<string, unknown>;
-          };
-          advanced?: {
-            useSecureCookies?: boolean;
-            ipAddress?: unknown;
-          };
-        };
-        expect(options.secret).toBe("test-secret-value-0123456789");
-        expect(options.baseURL).toBe("HTTPS://AUTH-REVIEW.EXAMPLE.TEST");
-        expect(options.trustedOrigins).toEqual([
-          "https://auth-review.example.test",
-        ]);
+        const options = getAuthOpts();
+        expect(options).toMatchObject({
+          secret: SECRET,
+          baseURL: "HTTPS://AUTH-REVIEW.EXAMPLE.TEST",
+          trustedOrigins: ["https://auth-review.example.test"],
+        });
         expect(options.onAPIError?.errorURL).toBe("/admin");
-        expect(options.rateLimit?.enabled).toBe(true);
-        expect(options.rateLimit?.storage).toBe("database");
-        expect(options.rateLimit?.customRules?.["/convex/token"]).toBe(false);
-        expect(options.rateLimit?.customRules?.["/convex/jwks"]).toBe(false);
-        expect(
-          options.rateLimit?.customRules?.[
-            "/convex/.well-known/openid-configuration"
-          ],
-        ).toBe(false);
-        expect(options.rateLimit?.customRules?.["/get-session"]).toBe(false);
-        expect(options.rateLimit?.customRules?.["/jwks"]).toBe(false);
-        expect(options.rateLimit?.customRules?.["/sign-out"]).toBe(false);
+        expect(options.rateLimit).toMatchObject({
+          enabled: true,
+          storage: "database",
+        });
+        for (const r of [
+          "/convex/token",
+          "/convex/jwks",
+          "/convex/.well-known/openid-configuration",
+          "/get-session",
+          "/jwks",
+          "/sign-out",
+        ]) {
+          expect(options.rateLimit?.customRules?.[r]).toBe(false);
+        }
         expect(options.advanced?.useSecureCookies).toBe(true);
         expect(options.advanced?.ipAddress).toBeUndefined();
         expect(options.emailVerification).toBeUndefined();
-        expect(options.emailAndPassword?.enabled).toBe(false);
-        expect(options.emailAndPassword?.requireEmailVerification).toBe(false);
+        expect(options.emailAndPassword).toMatchObject({
+          enabled: false,
+          requireEmailVerification: false,
+        });
       },
     );
 
-    // Production deployment fails closed against VITE_ENV=preview misconfiguration.
     await withEnv(
       {
-        BETTER_AUTH_SECRET: "test-secret-value-0123456789",
+        BETTER_AUTH_SECRET: SECRET,
         CURRENT_SITE_URL: "https://fablab.example.test",
         VITE_ENV: "preview",
         CONVEX_DEPLOYMENT: "prod:fablab-live",
@@ -2172,11 +1540,7 @@ describe("Phase 1 review regressions", () => {
         GOOGLE_CLIENT_SECRET: "google-secret",
       },
       () => {
-        const options = createAuthOptions({} as never) as {
-          emailAndPassword?: { enabled?: boolean };
-          socialProviders?: Record<string, unknown>;
-          rateLimit?: { customRules?: Record<string, unknown> };
-        };
+        const options = getAuthOpts();
         expect(options.emailAndPassword?.enabled).toBe(false);
         expect(options.socialProviders?.google).toBeDefined();
         expect(options.rateLimit?.customRules?.["/sign-in/social"]).toEqual({
@@ -2186,74 +1550,52 @@ describe("Phase 1 review regressions", () => {
       },
     );
 
-    // Production (and self-hosted deployments with unset VITE_ENV &
-    // CONVEX_DEPLOYMENT) fail closed when CURRENT_SITE_URL is missing or HTTP.
-    await withEnv(
-      {
-        BETTER_AUTH_SECRET: "test-secret-value-0123456789",
-        CURRENT_SITE_URL: undefined,
-        VITE_ENV: "production",
-      },
-      () => {
-        expect(() => createAuthOptions({} as never)).toThrow(
-          /CURRENT_SITE_URL is not configured for production/,
-        );
-      },
-    );
-    await withEnv(
-      {
-        BETTER_AUTH_SECRET: "test-secret-value-0123456789",
-        CURRENT_SITE_URL: undefined,
-        VITE_ENV: undefined,
-        CONVEX_DEPLOYMENT: undefined,
-      },
-      () => {
-        expect(() => createAuthOptions({} as never)).toThrow(
-          /CURRENT_SITE_URL is not configured for production/,
-        );
-      },
-    );
-    await withEnv(
-      {
-        BETTER_AUTH_SECRET: "test-secret-value-0123456789",
-        CURRENT_SITE_URL: "http://insecure.example.test",
-        VITE_ENV: "production",
-      },
-      () => {
-        expect(() => createAuthOptions({} as never)).toThrow(
-          /CURRENT_SITE_URL must use https:\/\/ in production/,
-        );
-      },
-    );
-    await withEnv(
-      {
-        BETTER_AUTH_SECRET: "test-secret-value-0123456789",
-        CURRENT_SITE_URL: undefined,
-        VITE_ENV: undefined,
-        CONVEX_DEPLOYMENT: "prod:fablab-live",
-      },
-      () => {
-        expect(() => createAuthOptions({} as never)).toThrow(
-          /CURRENT_SITE_URL is not configured for production/,
-        );
-      },
-    );
+    for (const [env, err] of [
+      [
+        { CURRENT_SITE_URL: undefined, VITE_ENV: "production" },
+        /CURRENT_SITE_URL is not configured for production/,
+      ],
+      [
+        {
+          CURRENT_SITE_URL: undefined,
+          VITE_ENV: undefined,
+          CONVEX_DEPLOYMENT: undefined,
+        },
+        /CURRENT_SITE_URL is not configured for production/,
+      ],
+      [
+        {
+          CURRENT_SITE_URL: "http://insecure.example.test",
+          VITE_ENV: "production",
+        },
+        /CURRENT_SITE_URL must use https:\/\/ in production/,
+      ],
+      [
+        {
+          CURRENT_SITE_URL: undefined,
+          VITE_ENV: undefined,
+          CONVEX_DEPLOYMENT: "prod:fablab-live",
+        },
+        /CURRENT_SITE_URL is not configured for production/,
+      ],
+    ] as const) {
+      await withEnv({ BETTER_AUTH_SECRET: SECRET, ...env }, () => {
+        expect(() => getAuthOpts()).toThrow(err);
+      });
+    }
 
-    // Local HTTP development sets trustedOrigins and disables Secure cookie prefix.
     await withEnv(
       {
-        BETTER_AUTH_SECRET: "test-secret-value-0123456789",
+        BETTER_AUTH_SECRET: SECRET,
         CURRENT_SITE_URL: "http://localhost:3000/callback-base",
         VITE_ENV: "development",
       },
       () => {
-        const options = createAuthOptions({} as never) as {
-          baseURL?: string;
-          trustedOrigins?: string[];
-          advanced?: { useSecureCookies?: boolean };
-        };
-        expect(options.baseURL).toBe("http://localhost:3000/callback-base");
-        expect(options.trustedOrigins).toEqual(["http://localhost:3000"]);
+        const options = getAuthOpts();
+        expect(options).toMatchObject({
+          baseURL: "http://localhost:3000/callback-base",
+          trustedOrigins: ["http://localhost:3000"],
+        });
         expect(options.advanced?.useSecureCookies).toBe(false);
       },
     );
@@ -2261,60 +1603,41 @@ describe("Phase 1 review regressions", () => {
 
   test("betterAuth local schema includes the rateLimit table for database-backed rate limiting", async () => {
     expect("rateLimit" in betterAuthSchema.tables).toBe(true);
-    const tFresh = convexTest(
-      schema,
-      import.meta.glob("../convex/**/*.{ts,tsx}"),
-    );
-    tFresh.registerComponent("betterAuth", betterAuthSchema, betterAuthModules);
-
-    const bucketKey = "198.51.100.1:/sign-in/social";
+    const tFresh = freshBaTest();
+    const key = "198.51.100.1:/sign-in/social";
     const now = Date.now();
-    // Directly exercise the Better Auth rateLimit schema + indexes via component adapter.
-    const created = (await tFresh.run(async (ctx) =>
-      ctx.runMutation(components.betterAuth.adapter.create, {
+
+    const created = (await tFresh.run((c) =>
+      c.runMutation(components.betterAuth.adapter.create, {
         input: {
           model: "rateLimit",
-          data: { key: bucketKey, count: 1, lastRequest: now },
+          data: { key, count: 1, lastRequest: now },
         },
       }),
-    )) as { key: string; count: number; lastRequest: number };
-    expect(created).toMatchObject({ key: bucketKey, count: 1 });
+    )) as { key: string; count: number };
+    expect(created).toMatchObject({ key, count: 1 });
 
-    const incremented = (await tFresh.run(async (ctx) =>
-      ctx.runMutation(components.betterAuth.adapter.incrementOne, {
-        input: {
-          model: "rateLimit",
-          where: [
-            { field: "key", value: bucketKey },
-            { field: "count", operator: "lt", value: 2 },
-          ],
-          increment: { count: 1 },
-          set: { lastRequest: now + 100 },
-        },
-      }),
-    )) as { count: number } | null;
-    expect(incremented?.count).toBe(2);
+    const inc = (offset: number) =>
+      tFresh.run((c) =>
+        c.runMutation(components.betterAuth.adapter.incrementOne, {
+          input: {
+            model: "rateLimit",
+            where: [
+              { field: "key", value: key },
+              { field: "count", operator: "lt", value: 2 },
+            ],
+            increment: { count: 1 },
+            set: { lastRequest: now + offset },
+          },
+        }),
+      );
+    expect((await inc(100)) as { count: number } | null).toMatchObject({
+      count: 2,
+    });
+    expect(await inc(200)).toBeNull();
 
-    // Guard blocks further increments once count reaches max (2).
-    const blocked = await tFresh.run(async (ctx) =>
-      ctx.runMutation(components.betterAuth.adapter.incrementOne, {
-        input: {
-          model: "rateLimit",
-          where: [
-            { field: "key", value: bucketKey },
-            { field: "count", operator: "lt", value: 2 },
-          ],
-          increment: { count: 1 },
-          set: { lastRequest: now + 200 },
-        },
-      }),
-    );
-    expect(blocked).toBeNull();
-
-    // Verify jwks table accepts Better Auth 1.7's `alg` and `crv` fields
-    // without triggering Convex validator 500s on fresh deployments/rotations.
-    const jwk = (await tFresh.run(async (ctx) =>
-      ctx.runMutation(components.betterAuth.adapter.create, {
+    const jwk = (await tFresh.run((c) =>
+      c.runMutation(components.betterAuth.adapter.create, {
         input: {
           model: "jwks",
           data: {
@@ -2333,116 +1656,66 @@ describe("Phase 1 review regressions", () => {
   test("authzQuery avoids Date.now() for active users and timed bans schedule liftExpiredBanInternal", async () => {
     const { t, tHarley, tMaker, harleyId, makerId } = await setupUsers();
     const { loadActor } = await import("../convex/lib/authz");
-    await t.run((ctx) =>
-      ctx.db.patch("userProfile", harleyId, {
-        privileges: ["platform.admin"],
-        platformAdmin: true,
-      }),
-    );
-
-    // Active user actor resolution must not call Date.now() so Convex query
-    // caching works across all authzQuery endpoints. (Test loadActor directly
-    // inside t.run to isolate our code from convex-test's outer wrapper.)
-    const makerProfile = await t.run((ctx) =>
-      ctx.db.get("userProfile", makerId),
-    );
+    await patchUser(t, harleyId, {
+      privileges: ["platform.admin"],
+      platformAdmin: true,
+    });
+    const makerProfile = await getUser(t, makerId);
     if (!makerProfile) throw new Error("expected maker profile");
     const makerSubject = makerProfile.userId;
-    await t.run(async (ctx) => {
-      const dateNowSpy = vi.spyOn(Date, "now");
-      try {
-        const actor = await loadActor({
-          db: ctx.db,
-          auth: {
-            getUserIdentity: () =>
-              Promise.resolve({
-                subject: makerSubject,
-                tokenIdentifier: `test|${makerSubject}`,
-                issuer: "test",
-              }),
-          },
-        });
-        expect(actor.profile._id).toBe(makerId);
-        expect(dateNowSpy).not.toHaveBeenCalled();
-      } finally {
-        dateNowSpy.mockRestore();
-      }
-    });
 
-    // Indefinite suspension also rejects without calling Date.now().
-    await tHarley.mutation(api.identity.profiles.requestBanUser, {
-      profileId: makerId,
-      reason: "indefinite",
-    });
-    await t.run(async (ctx) => {
-      const indefiniteSpy = vi.spyOn(Date, "now");
-      try {
-        await expect(
-          loadActor({
-            db: ctx.db,
-            auth: {
-              getUserIdentity: () =>
-                Promise.resolve({
-                  subject: makerSubject,
-                  tokenIdentifier: `test|${makerSubject}`,
-                  issuer: "test",
-                }),
-            },
-          }),
-        ).rejects.toThrow(/Account suspended/);
-        expect(indefiniteSpy).not.toHaveBeenCalled();
-      } finally {
-        indefiniteSpy.mockRestore();
-      }
-    });
+    const runNoClock = (
+      fn: (load: () => ReturnType<typeof loadActor>) => Promise<void>,
+    ) =>
+      t.run(async (c) => {
+        const spy = vi.spyOn(Date, "now");
+        try {
+          await fn(() =>
+            loadActor({
+              db: c.db,
+              auth: {
+                getUserIdentity: () =>
+                  Promise.resolve({
+                    subject: makerSubject,
+                    tokenIdentifier: `test|${makerSubject}`,
+                    issuer: "test",
+                  }),
+              },
+            }),
+          );
+          expect(spy).not.toHaveBeenCalled();
+        } finally {
+          spy.mockRestore();
+        }
+      });
+
+    await runNoClock(async (load) =>
+      expect((await load()).profile._id).toBe(makerId),
+    );
+
+    await ban(tHarley, makerId, { reason: "indefinite" });
+    await runNoClock(
+      async (load) => await expect(load()).rejects.toThrow(/Account suspended/),
+    );
     await expect(
       tMaker.query(api.identity.profiles.getMyProfile, {}),
     ).rejects.toThrow(/Account suspended/);
 
-    // Timed ban schedules automatic expiry lifting and lifts cleanly after expiry.
-    await tHarley.mutation(api.identity.profiles.requestUnbanUser, {
-      profileId: makerId,
-    });
-    await tHarley.mutation(api.identity.profiles.requestBanUser, {
-      profileId: makerId,
-      reason: "timed",
-      expiresInSeconds: 60,
-    });
-    const bannedProfile = await t.run((ctx) =>
-      ctx.db.get("userProfile", makerId),
-    );
+    await unban(tHarley, makerId);
+    await ban(tHarley, makerId, { reason: "timed", expiresInSeconds: 60 });
+    const bannedProfile = await getUser(t, makerId);
     expect(bannedProfile?.accountStatus).toBe("suspended");
     const expiresAt = bannedProfile?.banExpiresAt;
     expect(expiresAt).toBeTypeOf("number");
     if (expiresAt === undefined) throw new Error("expected banExpiresAt");
 
-    // Calling before expiry is a safe no-op.
-    const early = await t.mutation(
-      internal.identity.profiles.liftExpiredBanInternal,
-      { profileId: makerId, expectedBanExpiresAt: expiresAt },
-    );
-    expect(early.lifted).toBe(false);
+    expect((await liftBan(t, makerId, expiresAt)).lifted).toBe(false);
+    expect((await liftBan(t, makerId, expiresAt - 1)).lifted).toBe(false);
 
-    // Calling with a mismatched expectedBanExpiresAt (e.g. superseded re-ban) is a no-op.
-    const mismatched = await t.mutation(
-      internal.identity.profiles.liftExpiredBanInternal,
-      { profileId: makerId, expectedBanExpiresAt: expiresAt - 1 },
-    );
-    expect(mismatched.lifted).toBe(false);
-
-    // Once expired, liftExpiredBanInternal restores active status cleanly.
     const pastExpiresAt = Date.now() - 1_000;
-    await t.run((ctx) =>
-      ctx.db.patch("userProfile", makerId, { banExpiresAt: pastExpiresAt }),
-    );
-    const lifted = await t.mutation(
-      internal.identity.profiles.liftExpiredBanInternal,
-      { profileId: makerId, expectedBanExpiresAt: pastExpiresAt },
-    );
-    expect(lifted.lifted).toBe(true);
-    const activeAfter = await t.run((ctx) =>
-      ctx.db.get("userProfile", makerId),
-    );
+    await patchUser(t, makerId, { banExpiresAt: pastExpiresAt });
+    expect((await liftBan(t, makerId, pastExpiresAt)).lifted).toBe(true);
+    const activeAfter = await getUser(t, makerId);
     expect(activeAfter?.accountStatus).toBe("active");
     expect(activeAfter?.banExpiresAt).toBeUndefined();
     expect(activeAfter?.banReason).toBeUndefined();
@@ -2452,14 +1725,13 @@ describe("Phase 1 review regressions", () => {
     const { t, makerId } = await setupUsers();
     const base = Date.now();
     const expiredAt = base - 1_000;
-    await t.run((c) =>
-      c.db.patch("userProfile", makerId, {
-        accountStatus: "suspended",
-        banReason: "retry target",
-        banExpiresAt: expiredAt,
-      }),
-    );
-    const makeSchedulerSpy = () => {
+    await patchUser(t, makerId, {
+      accountStatus: "suspended",
+      banReason: "retry target",
+      banExpiresAt: expiredAt,
+    });
+
+    const makeSpy = () => {
       const runAt: Array<{ ts: number; fn: unknown; args: unknown }> = [];
       const runAfter: Array<{ delay: number; fn: unknown; args: unknown }> = [];
       const scheduler = {
@@ -2475,35 +1747,34 @@ describe("Phase 1 review regressions", () => {
       } as unknown as MutationCtx["scheduler"];
       return { scheduler, runAt, runAfter };
     };
-
-    // Attempts 1..4 fail and schedule exponential backoff toward attempts 2..5.
-    const expectedDelays = [
-      BAN_LIFT_RETRY_DELAY_MS,
-      BAN_LIFT_RETRY_DELAY_MS * 2,
-      BAN_LIFT_RETRY_DELAY_MS * 4,
-      BAN_LIFT_RETRY_DELAY_MS * 8,
-    ];
-    for (let attempt = 1; attempt <= MAX_BAN_LIFT_ATTEMPTS - 1; attempt++) {
-      const spy = makeSchedulerSpy();
-      const result = await t.run((c) =>
+    const runFail = (
+      spy: ReturnType<typeof makeSpy>,
+      msg: string,
+      args: { expectedBanExpiresAt: number; attempt?: number },
+    ) =>
+      t.run((c) =>
         liftExpiredBan(
           {
             ...c,
             scheduler: spy.scheduler,
             runMutation: async () => {
-              throw new Error("mirror unavailable");
+              throw new Error(msg);
             },
           },
-          {
-            profileId: makerId,
-            expectedBanExpiresAt: expiredAt,
-            ...(attempt === 1 ? {} : { attempt }),
-          },
+          { profileId: makerId, ...args },
         ),
       );
-      expect(result).toEqual({ lifted: false, rescheduled: true });
+
+    for (const [idx, mult] of [1, 2, 4, 8].entries()) {
+      const attempt = idx + 1;
+      const spy = makeSpy();
+      const res = await runFail(spy, "mirror unavailable", {
+        expectedBanExpiresAt: expiredAt,
+        ...(attempt === 1 ? {} : { attempt }),
+      });
+      expect(res).toEqual({ lifted: false, rescheduled: true });
       expect(spy.runAfter).toHaveLength(1);
-      expect(spy.runAfter[0]?.delay).toBe(expectedDelays[attempt - 1]);
+      expect(spy.runAfter[0]?.delay).toBe(BAN_LIFT_RETRY_DELAY_MS * mult);
       expect(spy.runAfter[0]?.args).toMatchObject({
         profileId: makerId,
         expectedBanExpiresAt: expiredAt,
@@ -2512,43 +1783,22 @@ describe("Phase 1 review regressions", () => {
       expect(spy.runAt).toHaveLength(0);
     }
 
-    // Attempt 5 fails closed: no further retry, profile stays suspended, and a
-    // sanitized audit row records the exhaustion.
-    const exhaustedSpy = makeSchedulerSpy();
-    const exhausted = await t.run((c) =>
-      liftExpiredBan(
-        {
-          ...c,
-          scheduler: exhaustedSpy.scheduler,
-          runMutation: async () => {
-            throw new Error(
-              "mirror broke token=supersecret for user@example.com",
-            );
-          },
-        },
-        {
-          profileId: makerId,
-          expectedBanExpiresAt: expiredAt,
-          attempt: MAX_BAN_LIFT_ATTEMPTS,
-        },
-      ),
+    const exhSpy = makeSpy();
+    const exhRes = await runFail(
+      exhSpy,
+      "mirror broke token=supersecret for user@example.com",
+      { expectedBanExpiresAt: expiredAt, attempt: MAX_BAN_LIFT_ATTEMPTS },
     );
-    expect(exhausted).toEqual({ lifted: false, rescheduled: false });
-    expect(exhaustedSpy.runAfter).toHaveLength(0);
-    expect(exhaustedSpy.runAt).toHaveLength(0);
-    const stillSuspended = await t.run((c) => c.db.get("userProfile", makerId));
-    expect(stillSuspended).toMatchObject({
+    expect(exhRes).toEqual({ lifted: false, rescheduled: false });
+    expect(exhSpy.runAfter).toHaveLength(0);
+    expect(exhSpy.runAt).toHaveLength(0);
+    expect(await getUser(t, makerId)).toMatchObject({
       accountStatus: "suspended",
       banReason: "retry target",
       banExpiresAt: expiredAt,
     });
-    const audits = await t.run(async (c) => {
-      const rows = await c.db.query("auditEvents").collect();
-      return rows.filter(
-        (row) =>
-          row.action === "profile.banExpiryFailed" && row.targetId === makerId,
-      );
-    });
+
+    const audits = await auditsOf(t, "profile.banExpiryFailed", makerId);
     expect(audits).toHaveLength(1);
     expect(audits[0]).toMatchObject({
       action: "profile.banExpiryFailed",
@@ -2557,22 +1807,22 @@ describe("Phase 1 review regressions", () => {
     });
     expect(audits[0]?.actorProfileId).toBeUndefined();
     const details = audits[0]?.details ?? "";
-    expect(details).toContain(`attempt=${MAX_BAN_LIFT_ATTEMPTS}`);
-    expect(details).toContain(`maxAttempts=${MAX_BAN_LIFT_ATTEMPTS}`);
-    expect(details).toContain(`expectedBanExpiresAt=${expiredAt}`);
-    expect(details).toContain("token=[redacted]");
+    for (const s of [
+      `attempt=${MAX_BAN_LIFT_ATTEMPTS}`,
+      `maxAttempts=${MAX_BAN_LIFT_ATTEMPTS}`,
+      `expectedBanExpiresAt=${expiredAt}`,
+      "token=[redacted]",
+    ]) {
+      expect(details).toContain(s);
+    }
     expect(details).not.toContain("supersecret");
     expect(details).not.toContain("user@example.com");
 
-    // Early-fire reschedule preserves attempt (without incrementing) and omits
-    // it when the original schedule did not carry one.
     const futureExpiry = base + 60_000;
-    await t.run((c) =>
-      c.db.patch("userProfile", makerId, { banExpiresAt: futureExpiry }),
-    );
-    const earlySpy = makeSchedulerSpy();
+    await patchUser(t, makerId, { banExpiresAt: futureExpiry });
+    const earlySpy = makeSpy();
     await withFakeClock(base, async () => {
-      const early = await t.run((c) =>
+      const res = await t.run((c) =>
         liftExpiredBan(
           { ...c, scheduler: earlySpy.scheduler },
           {
@@ -2582,96 +1832,72 @@ describe("Phase 1 review regressions", () => {
           },
         ),
       );
-      expect(early).toEqual({ lifted: false, rescheduled: true });
+      expect(res).toEqual({ lifted: false, rescheduled: true });
     });
     expect(earlySpy.runAt).toHaveLength(1);
-    expect(earlySpy.runAt[0]?.ts).toBe(futureExpiry);
-    expect(earlySpy.runAt[0]?.args).toMatchObject({
-      profileId: makerId,
-      expectedBanExpiresAt: futureExpiry,
-      attempt: 3,
+    expect(earlySpy.runAt[0]).toMatchObject({
+      ts: futureExpiry,
+      args: {
+        profileId: makerId,
+        expectedBanExpiresAt: futureExpiry,
+        attempt: 3,
+      },
     });
     expect(earlySpy.runAfter).toHaveLength(0);
 
-    const initialSpy = makeSchedulerSpy();
+    const initSpy = makeSpy();
     await withFakeClock(base, async () => {
-      const early = await t.run((c) =>
+      const res = await t.run((c) =>
         liftExpiredBan(
-          { ...c, scheduler: initialSpy.scheduler },
+          { ...c, scheduler: initSpy.scheduler },
           { profileId: makerId, expectedBanExpiresAt: futureExpiry },
         ),
       );
-      expect(early).toEqual({ lifted: false, rescheduled: true });
+      expect(res).toEqual({ lifted: false, rescheduled: true });
     });
-    expect(initialSpy.runAt).toHaveLength(1);
-    expect(initialSpy.runAt[0]?.args).not.toHaveProperty("attempt");
+    expect(initSpy.runAt).toHaveLength(1);
+    expect(initSpy.runAt[0]?.args).not.toHaveProperty("attempt");
 
-    // Early-fire without a scheduler reports rescheduled: false honestly.
     await withFakeClock(base, async () => {
-      const earlyNoSched = await t.run((c) =>
+      const res = await t.run((c) =>
         liftExpiredBan(
           { db: c.db, runMutation: c.runMutation },
           { profileId: makerId, expectedBanExpiresAt: futureExpiry },
         ),
       );
-      expect(earlyNoSched).toEqual({ lifted: false, rescheduled: false });
+      expect(res).toEqual({ lifted: false, rescheduled: false });
     });
 
-    // Near MAX_DATE_MS, retry delay clamps to remaining representable time;
-    // at MAX_DATE_MS itself, retry cannot be scheduled and fails closed with audit.
-    const maxEdgeExpiry = MAX_DATE_MS - 20_000;
-    await t.run((c) =>
-      c.db.patch("userProfile", makerId, {
-        accountStatus: "suspended",
-        banExpiresAt: maxEdgeExpiry,
-      }),
-    );
-    const clampSpy = makeSchedulerSpy();
+    const maxEdge = MAX_DATE_MS - 20_000;
+    await patchUser(t, makerId, {
+      accountStatus: "suspended",
+      banExpiresAt: maxEdge,
+    });
+    const clampSpy = makeSpy();
     await withFakeClock(MAX_DATE_MS - 10_000, async () => {
-      const clamped = await t.run((c) =>
-        liftExpiredBan(
-          {
-            ...c,
-            scheduler: clampSpy.scheduler,
-            runMutation: async () => {
-              throw new Error("mirror down at boundary");
-            },
-          },
-          { profileId: makerId, expectedBanExpiresAt: maxEdgeExpiry },
-        ),
-      );
-      expect(clamped).toEqual({ lifted: false, rescheduled: true });
+      expect(
+        await runFail(clampSpy, "mirror down at boundary", {
+          expectedBanExpiresAt: maxEdge,
+        }),
+      ).toEqual({ lifted: false, rescheduled: true });
     });
     expect(clampSpy.runAfter).toHaveLength(1);
     expect(clampSpy.runAfter[0]?.delay).toBe(10_000);
 
-    const atCapSpy = makeSchedulerSpy();
+    const capSpy = makeSpy();
     await withFakeClock(MAX_DATE_MS, async () => {
-      const atCap = await t.run((c) =>
-        liftExpiredBan(
-          {
-            ...c,
-            scheduler: atCapSpy.scheduler,
-            runMutation: async () => {
-              throw new Error("mirror down at MAX_DATE_MS");
-            },
-          },
-          { profileId: makerId, expectedBanExpiresAt: maxEdgeExpiry },
-        ),
-      );
-      expect(atCap).toEqual({ lifted: false, rescheduled: false });
-    });
-    expect(atCapSpy.runAfter).toHaveLength(0);
-
-    // Invalid attempt values (including > MAX_BAN_LIFT_ATTEMPTS) are rejected.
-    for (const invalidAttempt of [0, -1, 1.5, MAX_BAN_LIFT_ATTEMPTS + 1]) {
-      await expect(
-        t.mutation(internal.identity.profiles.liftExpiredBanInternal, {
-          profileId: makerId,
-          expectedBanExpiresAt: futureExpiry,
-          attempt: invalidAttempt,
+      expect(
+        await runFail(capSpy, "mirror down at MAX_DATE_MS", {
+          expectedBanExpiresAt: maxEdge,
         }),
-      ).rejects.toThrow(/attempt must be an integer between 1 and 5/);
+      ).toEqual({ lifted: false, rescheduled: false });
+    });
+    expect(capSpy.runAfter).toHaveLength(0);
+
+    for (const attempt of [0, -1, 1.5, MAX_BAN_LIFT_ATTEMPTS + 1]) {
+      await expect(liftBan(t, makerId, futureExpiry, attempt)).rejects.toThrow(
+        /attempt must be an integer between 1 and 5/,
+      );
     }
   });
 });

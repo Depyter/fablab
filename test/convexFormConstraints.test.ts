@@ -2,48 +2,19 @@ import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import type { FieldDef } from "../shared/forms";
-import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
-import { setupUsers } from "./helper";
+import {
+  createEventType,
+  createOrg,
+  HOUR_MS,
+  nextMonday9am,
+  setupOrg,
+} from "./fixtures";
+import { setupUsers, type TestSetup } from "./helper";
 import { enableUnmoderatedTextForTests } from "./testEnv";
 
-// Event fixtures create benign text content; moderation is covered elsewhere.
 enableUnmoderatedTextForTests();
 
-const HOUR = 3600_000;
-const DAY = 86_400_000;
 const TEST_TIMEOUT = 45_000;
-
-/** Next Monday 09:00 at the given UTC offset (default Manila +08). */
-function nextMonday9am(offsetMinutes = 480): number {
-  const today = startOfDayWithOffset(Date.now(), offsetMinutes);
-  const dow = weekdayWithOffset(today, offsetMinutes);
-  const diff = (1 - dow + 7) % 7;
-  let candidate = today + diff * DAY + 9 * HOUR;
-  if (candidate <= Date.now()) candidate += 7 * DAY;
-  return candidate;
-}
-
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-
-async function makerOrg(ctx: Ctx): Promise<Id<"organizations">> {
-  const { organizationId } = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
-    { name: "Form Constraints Lab" },
-  );
-  return organizationId as Id<"organizations">;
-}
-
-async function joinAsMember(ctx: Ctx): Promise<Id<"organizations">> {
-  const organizationId = await makerOrg(ctx);
-  const { invitationId } = await ctx.tMaker.mutation(
-    api.identity.memberships.inviteMember,
-    { organizationId, email: "delivered+harley@resend.dev", role: "member" },
-  );
-  await ctx.tHarley.mutation(api.identity.memberships.acceptInvitation, {
-    invitationId,
-  });
-  return organizationId;
-}
 
 const constrainedFields: FieldDef[] = [
   {
@@ -74,33 +45,11 @@ const constrainedFields: FieldDef[] = [
   },
 ];
 
-async function createConstrainedEvent(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  slug: string,
-  formFields: FieldDef[],
-): Promise<Id<"eventTypes">> {
-  const { eventTypeId } = await ctx.tMaker.mutation(
-    api.events.eventTypes.createEventType,
-    {
-      organizationId,
-      name: "Constrained Workshop",
-      slug,
-      description: "Form constraint coverage",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 10,
-      formFields,
-    },
-  );
-  return eventTypeId as Id<"eventTypes">;
-}
-
 async function firstOccurrenceId(
-  ctx: Ctx,
+  ctx: TestSetup,
   organizationId: Id<"organizations">,
   eventTypeId: Id<"eventTypes">,
-): Promise<Id<"occurrences">> {
+) {
   const firstStart = nextMonday9am();
   const { seriesId } = await ctx.tMaker.mutation(
     api.events.occurrences.createEventSeries,
@@ -108,29 +57,27 @@ async function firstOccurrenceId(
       organizationId,
       eventTypeId,
       firstStartTime: firstStart,
-      firstEndTime: firstStart + HOUR,
+      firstEndTime: firstStart + HOUR_MS,
     },
   );
-  const occurrences = await ctx.tMaker.query(
-    api.events.occurrences.listOccurrencesBySeries,
-    { organizationId, seriesId },
-  );
-  const occurrence = occurrences[0];
+  const occurrence = (
+    await ctx.tMaker.query(api.events.occurrences.listOccurrencesBySeries, {
+      organizationId,
+      seriesId,
+    })
+  )[0];
   if (!occurrence) throw new Error("occurrence missing");
   return occurrence._id as Id<"occurrences">;
 }
 
 async function storedResponses(
-  ctx: Ctx,
+  ctx: TestSetup,
   registrationId: Id<"registrations">,
-): Promise<Record<string, unknown>> {
-  const registration = await ctx.t.run(async (c) =>
-    c.db.get("registrations", registrationId),
-  );
-  if (!registration?.formResponses) {
+) {
+  const reg = await ctx.t.run((c) => c.db.get("registrations", registrationId));
+  if (!reg?.formResponses)
     throw new Error(`registration ${registrationId} missing formResponses`);
-  }
-  return JSON.parse(registration.formResponses) as Record<string, unknown>;
+  return JSON.parse(reg.formResponses) as Record<string, unknown>;
 }
 
 describe("convex form constraints end-to-end", () => {
@@ -138,60 +85,73 @@ describe("convex form constraints end-to-end", () => {
     "constrained definitions round-trip via get/storage and gate registration",
     async () => {
       const ctx = await setupUsers();
-      const organizationId = await joinAsMember(ctx);
-      const eventTypeId = await createConstrainedEvent(
-        ctx,
-        organizationId,
-        "constrained-forms",
-        constrainedFields,
-      );
-
-      // Definitions round-trip through the viewer DTO and raw storage.
-      const dto = await ctx.tMaker.query(api.events.eventTypes.getEventType, {
-        organizationId,
-        eventTypeId,
+      const organizationId = await setupOrg(ctx, "Form Constraints Lab");
+      const eventTypeId = await createEventType(ctx, organizationId, {
+        name: "Constrained Workshop",
+        slug: "constrained-forms",
+        description: "Form constraint coverage",
+        capacity: 10,
+        formFields: constrainedFields,
       });
-      expect(dto.formFields).toEqual(constrainedFields);
-      const stored = await ctx.t.run(async (c) =>
-        c.db.get("eventTypes", eventTypeId),
-      );
-      expect(stored?.formFields).toEqual(constrainedFields);
+
+      expect(
+        (
+          await ctx.tMaker.query(api.events.eventTypes.getEventType, {
+            organizationId,
+            eventTypeId,
+          })
+        ).formFields,
+      ).toEqual(constrainedFields);
+      expect(
+        (await ctx.t.run((c) => c.db.get("eventTypes", eventTypeId)))
+          ?.formFields,
+      ).toEqual(constrainedFields);
 
       const occurrenceId = await firstOccurrenceId(
         ctx,
         organizationId,
         eventTypeId,
       );
-      const register = (responses: Record<string, unknown>) =>
-        ctx.tHarley.mutation(api.events.registrations.registerForOccurrence, {
+      const register = (
+        responses: Record<string, unknown>,
+        actor = ctx.tHarley,
+      ) =>
+        actor.mutation(api.events.registrations.registerForOccurrence, {
           organizationId,
           occurrenceId,
           formResponses: JSON.stringify(responses),
         });
 
-      // integer min/max violations
-      await expect(
-        register({ seats: 0, name: "Ada", attending: false }),
-      ).rejects.toThrow(/Invalid registration form: Seats must be >= 1/);
-      await expect(
-        register({ seats: 11, name: "Ada", attending: false }),
-      ).rejects.toThrow(/Invalid registration form: Seats must be <= 10/);
-      // text minLength/maxLength violations
-      await expect(
-        register({ seats: 2, name: "A", attending: false }),
-      ).rejects.toThrow(/Invalid registration form: Name is too short/);
-      await expect(
-        register({ seats: 2, name: "toolongname", attending: false }),
-      ).rejects.toThrow(/Invalid registration form: Name is too long/);
-      // when-gated required field: applies only when attending === true
-      await expect(
-        register({ seats: 2, name: "Ada", attending: true }),
-      ).rejects.toThrow(/Invalid registration form: Meal note is required/);
-      await expect(
-        register({ seats: 2, name: "Ada", attending: true, mealNote: "x" }),
-      ).rejects.toThrow(/Invalid registration form: Meal note is too short/);
+      const invalidCases: Array<[Record<string, unknown>, RegExp]> = [
+        [
+          { seats: 0, name: "Ada", attending: false },
+          /Invalid registration form: Seats must be >= 1/,
+        ],
+        [
+          { seats: 11, name: "Ada", attending: false },
+          /Invalid registration form: Seats must be <= 10/,
+        ],
+        [
+          { seats: 2, name: "A", attending: false },
+          /Invalid registration form: Name is too short/,
+        ],
+        [
+          { seats: 2, name: "toolongname", attending: false },
+          /Invalid registration form: Name is too long/,
+        ],
+        [
+          { seats: 2, name: "Ada", attending: true },
+          /Invalid registration form: Meal note is required/,
+        ],
+        [
+          { seats: 2, name: "Ada", attending: true, mealNote: "x" },
+          /Invalid registration form: Meal note is too short/,
+        ],
+      ];
+      for (const [payload, pattern] of invalidCases) {
+        await expect(register(payload)).rejects.toThrow(pattern);
+      }
 
-      // Conforming, when-gate off: mealNote not required and not stored.
       const off = await register({ seats: 2, name: "Ada", attending: false });
       expect(off.status).toBe("registered");
       expect(await storedResponses(ctx, off.registrationId)).toEqual({
@@ -200,19 +160,14 @@ describe("convex form constraints end-to-end", () => {
         attending: false,
       });
 
-      // Conforming, when-gate on: mealNote present and stored cleaned.
-      const on = await ctx.tMaker.mutation(
-        api.events.registrations.registerForOccurrence,
+      const on = await register(
         {
-          organizationId,
-          occurrenceId,
-          formResponses: JSON.stringify({
-            seats: 3,
-            name: "Maker",
-            attending: true,
-            mealNote: "  veg please  ",
-          }),
+          seats: 3,
+          name: "Maker",
+          attending: true,
+          mealNote: "  veg please  ",
         },
+        ctx.tMaker,
       );
       expect(on.status).toBe("registered");
       expect(await storedResponses(ctx, on.registrationId)).toEqual({
@@ -229,29 +184,25 @@ describe("convex form constraints end-to-end", () => {
     "invalid constraint definitions are rejected at create and update",
     async () => {
       const ctx = await setupUsers();
-      const organizationId = await makerOrg(ctx);
+      const organizationId = await createOrg(ctx, "Form Constraints Lab");
+      const createWith = (slug: string, formFields: FieldDef[]) =>
+        createEventType(ctx, organizationId, {
+          name: "Constrained Workshop",
+          slug,
+          description: "Form constraint coverage",
+          capacity: 10,
+          formFields,
+        });
 
-      const badDefinitions: Array<{
-        slug: string;
-        formFields: FieldDef[];
-        pattern: RegExp;
-      }> = [
-        {
-          slug: "bad-min-max",
-          formFields: [
-            {
-              key: "seats",
-              label: "Seats",
-              type: "integer",
-              min: 10,
-              max: 1,
-            },
-          ],
-          pattern: /formFields min must be <= max/,
-        },
-        {
-          slug: "bad-length-order",
-          formFields: [
+      const badDefinitions: Array<[string, FieldDef[], RegExp]> = [
+        [
+          "bad-min-max",
+          [{ key: "seats", label: "Seats", type: "integer", min: 10, max: 1 }],
+          /formFields min must be <= max/,
+        ],
+        [
+          "bad-length-order",
+          [
             {
               key: "name",
               label: "Name",
@@ -260,25 +211,21 @@ describe("convex form constraints end-to-end", () => {
               maxLength: 2,
             },
           ],
-          pattern: /formFields minLength must be <= maxLength/,
-        },
-        {
-          slug: "bad-negative-length",
-          formFields: [
-            { key: "name", label: "Name", type: "text", minLength: -1 },
-          ],
-          pattern: /formFields minLength .*non-negative integer/,
-        },
-        {
-          slug: "bad-fractional-length",
-          formFields: [
-            { key: "name", label: "Name", type: "text", maxLength: 1.5 },
-          ],
-          pattern: /formFields maxLength .*non-negative integer/,
-        },
-        {
-          slug: "bad-when-unknown-field",
-          formFields: [
+          /formFields minLength must be <= maxLength/,
+        ],
+        [
+          "bad-negative-length",
+          [{ key: "name", label: "Name", type: "text", minLength: -1 }],
+          /formFields minLength .*non-negative integer/,
+        ],
+        [
+          "bad-fractional-length",
+          [{ key: "name", label: "Name", type: "text", maxLength: 1.5 }],
+          /formFields maxLength .*non-negative integer/,
+        ],
+        [
+          "bad-when-unknown-field",
+          [
             { key: "attending", label: "Attending", type: "boolean" },
             {
               key: "mealNote",
@@ -287,49 +234,29 @@ describe("convex form constraints end-to-end", () => {
               when: { field: "ghost", equals: true },
             },
           ],
-          pattern:
-            /formFields when\.field 'ghost' .*must reference a known field/,
-        },
-      ];
-
-      for (const bad of badDefinitions) {
-        await expect(
-          createConstrainedEvent(ctx, organizationId, bad.slug, bad.formFields),
-        ).rejects.toThrow(bad.pattern);
-      }
-
-      // when.equals must be a string/number/boolean literal (validator-level).
-      await expect(
-        ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
-          organizationId,
-          name: "Constrained Workshop",
-          slug: "bad-when-equals",
-          description: "Form constraint coverage",
-          timeZone: "Asia/Manila",
-          durationMinutes: 60,
-          capacity: 10,
-          formFields: [
+          /formFields when\.field 'ghost' .*must reference a known field/,
+        ],
+        [
+          "bad-when-equals",
+          [
             { key: "attending", label: "Attending", type: "boolean" },
             {
               key: "mealNote",
               label: "Meal note",
               type: "text",
-              when: {
-                field: "attending",
-                equals: { nested: true } as unknown as boolean,
-              },
+              when: { field: "attending", equals: { nested: true } as never },
             },
           ],
-        }),
-      ).rejects.toThrow(/Expected one of string, number, boolean/);
+          /Expected one of string, number, boolean/,
+        ],
+      ];
+      for (const [slug, formFields, pattern] of badDefinitions) {
+        await expect(createWith(slug, formFields)).rejects.toThrow(pattern);
+      }
 
-      // The update path enforces the same definition domains.
-      const eventTypeId = await createConstrainedEvent(
-        ctx,
-        organizationId,
-        "updatable-forms",
-        [{ key: "name", label: "Name", type: "text" }],
-      );
+      const eventTypeId = await createWith("updatable-forms", [
+        { key: "name", label: "Name", type: "text" },
+      ]);
       await expect(
         ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
           organizationId,
@@ -345,11 +272,14 @@ describe("convex form constraints end-to-end", () => {
         eventTypeId,
         formFields: constrainedFields,
       });
-      const dto = await ctx.tMaker.query(api.events.eventTypes.getEventType, {
-        organizationId,
-        eventTypeId,
-      });
-      expect(dto.formFields).toEqual(constrainedFields);
+      expect(
+        (
+          await ctx.tMaker.query(api.events.eventTypes.getEventType, {
+            organizationId,
+            eventTypeId,
+          })
+        ).formFields,
+      ).toEqual(constrainedFields);
     },
     TEST_TIMEOUT,
   );

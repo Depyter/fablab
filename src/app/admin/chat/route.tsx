@@ -1,31 +1,19 @@
 import { api } from "@convex/_generated/api";
-import { convexQuery } from "@convex-dev/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import {
   ChatLayout,
   ChatLayoutSkeleton,
 } from "@/components/admin/chat/chat-layout";
-
+import { prefetchStatic } from "../-queries";
 export const Route = createFileRoute("/admin/chat")({
   loader: async ({ context }) => {
     await Promise.allSettled([
-      context.queryClient.query({
-        ...convexQuery(api.comms.chat.listConversations, {}),
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...convexQuery(api.identity.memberships.listMembers, {}),
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...convexQuery(api.identity.profiles.getMyProfile, {}),
-        staleTime: "static",
-      }),
+      prefetchStatic(context, api.comms.chat.listConversations, {}),
+      prefetchStatic(context, api.identity.memberships.listMembers, {}),
+      prefetchStatic(context, api.identity.profiles.getMyProfile, {}),
     ]);
   },
-  head: () => ({
-    meta: [{ title: "Chat · FabLab Admin" }],
-  }),
+  head: () => ({ meta: [{ title: "Chat · FabLab Admin" }] }),
   pendingComponent: ChatLayoutSkeleton,
   pendingMs: 0,
   pendingMinMs: 200,

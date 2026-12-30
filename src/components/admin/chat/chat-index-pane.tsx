@@ -9,25 +9,16 @@ import { useChatLayout } from "./chat-context";
 import type { ConversationDto } from "./types";
 
 function findFirstThread(conversations: Array<ConversationDto> | undefined) {
-  const items = conversations ?? [];
   // Prefer an unread active thread, then any active thread, then archived.
-  for (const conversation of items) {
-    for (const thread of conversation.threads) {
-      if (!thread.archived && thread.unreadCount > 0) {
-        return { conversation, thread };
-      }
-    }
-  }
-  for (const conversation of items) {
-    for (const thread of conversation.threads) {
-      if (!thread.archived) return { conversation, thread };
-    }
-  }
-  for (const conversation of items) {
-    const thread = conversation.threads[0];
-    if (thread) return { conversation, thread };
-  }
-  return null;
+  const all = (conversations ?? []).flatMap((conversation) =>
+    conversation.threads.map((thread) => ({ conversation, thread })),
+  );
+  return (
+    all.find(({ thread }) => !thread.archived && thread.unreadCount > 0) ??
+    all.find(({ thread }) => !thread.archived) ??
+    all[0] ??
+    null
+  );
 }
 
 export function ChatIndexPane() {
@@ -44,20 +35,16 @@ export function ChatIndexPane() {
     if (
       attemptedRef.current ||
       conversationsPending ||
-      firstConversationId === null ||
-      firstThreadId === null
+      !firstConversationId ||
+      !firstThreadId ||
+      !window.matchMedia("(min-width: 768px)").matches
     ) {
       return;
     }
-    if (typeof window === "undefined") return;
-    if (!window.matchMedia("(min-width: 768px)").matches) return;
     attemptedRef.current = true;
     void navigate({
       to: "/admin/chat/$conversationId/$threadId",
-      params: {
-        conversationId: firstConversationId,
-        threadId: firstThreadId,
-      },
+      params: { conversationId: firstConversationId, threadId: firstThreadId },
       replace: true,
     });
   }, [conversationsPending, firstConversationId, firstThreadId, navigate]);

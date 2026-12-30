@@ -1,8 +1,6 @@
-// Shared provider timeout validation and AbortController race helper used by
-// OpenAI, Resend, and outbound webhook adapters.
+// Shared provider timeout validation and AbortController race helper.
 import { TransientProviderError } from "./errors";
 
-/** Validate an optional positive finite timeout in milliseconds. */
 export function resolveProviderTimeoutMs(
   timeoutMs: number | undefined,
   defaultMs: number,
@@ -22,9 +20,8 @@ function makeTimeoutError(
 }
 
 /**
- * Run an async provider operation with a bounded timeout and AbortSignal.
- * Rejects with `TransientProviderError` before aborting the controller so an
- * abort listener throwing synchronously cannot obscure the timeout error.
+ * Race an async operation against a timeout/outer abort, aborting the
+ * controller on every settlement. Timeout error wins before controller abort.
  */
 export async function withAbortableTimeout<T>(args: {
   provider: string;
@@ -42,7 +39,7 @@ export async function withAbortableTimeout<T>(args: {
     try {
       controller.abort();
     } catch {
-      // Ignore synchronous abort listener failures; the race result still wins.
+      // Ignore synchronous abort listener failures; race result still wins.
     }
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -75,8 +72,6 @@ export async function withAbortableTimeout<T>(args: {
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     args.outerSignal?.removeEventListener("abort", onOuterAbort);
-    // Abort on every settlement path (success, error, timeout, outer abort)
-    // so provider fetch siblings/listeners cancel and cannot outlive the race.
     abortController();
   }
 }

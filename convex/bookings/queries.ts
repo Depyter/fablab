@@ -1,8 +1,4 @@
 // Booking read models: full staff/participant detail projection with legacy
-// project-ui compatibility aliases, assigned-booking ids, and booking chat
-// locator. Thin endpoints: authz + args validators; table access, DTO
-// privacy/redaction, moderation/file eligibility, joins, and sorting live in
-// service/queries.ts.
 import { v } from "convex/values";
 import type { Id } from "../_generated/dataModel";
 import {
@@ -25,7 +21,6 @@ export type {
   BookingRelationship,
   GetBookingDetailsForViewerArgs,
 } from "./service/queries";
-
 export const getBookingDetails = authzQuery({
   args: { bookingId: v.id("bookings") },
   handler: async (ctx, args) => {
@@ -44,7 +39,6 @@ export const getBookingDetails = authzQuery({
     });
   },
 });
-
 export const listAssignedBookingIds = authzQuery({
   args: {},
   handler: async (ctx): Promise<Array<Id<"bookings">>> => {
@@ -56,7 +50,6 @@ export const listAssignedBookingIds = authzQuery({
     });
   },
 });
-
 export const getBookingConversation = authzQuery({
   args: { bookingId: v.id("bookings") },
   handler: async (ctx, args) => {

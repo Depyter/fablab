@@ -5,134 +5,40 @@ import { applyStockDelta } from "../convex/catalog/materials";
 import { toKernelBook } from "../convex/catalog/priceBooks";
 import { listMaterialDocsPage } from "../convex/catalog/service/materials";
 import { encodeCursorTimeFields } from "../convex/lib/pagination";
-import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
 import {
-  flushScheduledFunctions,
-  resolveTestSubject,
-  setupUsers,
-} from "./helper";
+  addMember,
+  auditActions,
+  createEventType,
+  createExtraUser,
+  createOrg,
+  DAY_MS,
+  HOUR_MS,
+  insertCleanFile,
+  nextMonday9am,
+} from "./fixtures";
+import { flushScheduledFunctions, setupUsers } from "./helper";
 import { enableUnmoderatedTextForTests, withEnv } from "./testEnv";
 
-// Catalog/publishing/reporting fixtures create benign text content; text
-// moderation itself is covered fail-closed in phase7ModerationQueue.test.ts.
 enableUnmoderatedTextForTests();
 
-const HOUR = 3_600_000;
-const DAY = 86_400_000;
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
-
-function nextMonday9am(offsetMinutes = 480): number {
-  const today = startOfDayWithOffset(Date.now(), offsetMinutes);
-  const dow = weekdayWithOffset(today, offsetMinutes);
-  const diff = (1 - dow + 7) % 7;
-  let candidate = today + diff * DAY + 9 * HOUR;
-  if (candidate <= Date.now()) candidate += 7 * DAY;
-  return candidate;
-}
-
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-type Role = "owner" | "admin" | "staff" | "member";
-
-async function createOrg(ctx: Ctx, name: string): Promise<Id<"organizations">> {
-  const created = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
-    { name },
-  );
-  return created.organizationId as Id<"organizations">;
-}
-
-async function profileIdBySubject(
-  t: Ctx["t"],
-  subject: string,
-): Promise<Id<"userProfile">> {
-  const profile = await t.run((c) =>
-    c.db
-      .query("userProfile")
-      .withIndex("by_userId", (q) =>
-        q.eq("userId", resolveTestSubject(t, subject)),
-      )
-      .first(),
-  );
-  if (!profile) throw new Error(`Missing profile ${subject}`);
-  return profile._id;
-}
-
-async function addMembership(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  userProfileId: Id<"userProfile">,
-  role: Role,
-): Promise<void> {
-  await ctx.t.run((c) =>
-    c.db.insert("memberships", {
-      organizationId,
-      userProfileId,
-      role,
-      status: "active",
-    }),
-  );
-}
-
-async function createActor(
-  ctx: Ctx,
-  userId: string,
-  name: string,
-  email: string,
-  privileges: Array<"platform.admin" | "org.create"> = [],
-) {
-  const id = await ctx.t.run((c) =>
-    c.db.insert("userProfile", {
-      userId,
-      name,
-      email,
-      privileges,
-      accountStatus: "active",
-    }),
-  );
-  return {
-    id,
-    t: ctx.t.withIdentity({ subject: userId, name }),
-  };
-}
-
-async function insertCleanFile(
-  t: Ctx["t"],
-  uploaderId: Id<"userProfile">,
-  name: string,
-  mimeType = "image/png",
-  organizationId?: Id<"organizations">,
-): Promise<{ fileId: Id<"fileRecords">; storageId: Id<"_storage"> }> {
-  return await t.run(async (c) => {
-    const storageId = await c.storage.store(
-      new Blob([name], { type: mimeType }),
-    );
-    const fileId = await c.db.insert("fileRecords", {
-      ...(organizationId ? { organizationId } : {}),
-      storageId,
-      originalName: name,
-      mimeType,
-      status: "pending",
-      moderationStatus: "clean",
-      uploadedBy: uploaderId,
-    });
-    return { fileId, storageId };
-  });
-}
+type PriceBookItemInput = {
+  itemId: string;
+  variantName?: string;
+  kind: "flat" | "time";
+  amountCents?: number;
+  setupFeeCents?: number;
+  timeRateCents?: number;
+  unitName?: "minute" | "hour" | "day";
+};
 
 async function makePriceBook(
   ctx: Ctx,
   organizationId: Id<"organizations">,
   name: string,
-  items: Array<{
-    itemId: string;
-    variantName?: string;
-    kind: "flat" | "time";
-    amountCents?: number;
-    setupFeeCents?: number;
-    timeRateCents?: number;
-    unitName?: "minute" | "hour" | "day";
-  }>,
-): Promise<Id<"priceBooks">> {
+  items: PriceBookItemInput[],
+) {
   const { priceBookId } = await ctx.tMaker.mutation(
     api.catalog.priceBooks.createPriceBookWithItem,
     { organizationId, name, currency: "PHP", items },
@@ -140,22 +46,73 @@ async function makePriceBook(
   return priceBookId;
 }
 
-async function makePublicOccurrence(
+async function makeOccurrence(
   ctx: Ctx,
   organizationId: Id<"organizations">,
   eventTypeId: Id<"eventTypes">,
   startsAt: number,
-): Promise<Id<"occurrences">> {
-  const created = await ctx.tMaker.mutation(
+  extra: { endsAt?: number; resourceIds?: Id<"catalogResources">[] } = {},
+) {
+  const { occurrenceId } = await ctx.tMaker.mutation(
     api.events.occurrences.createOccurrence,
     {
       organizationId,
       eventTypeId,
       startsAt,
-      endsAt: startsAt + HOUR,
+      endsAt: extra.endsAt ?? startsAt + HOUR_MS,
+      ...(extra.resourceIds ? { resourceIds: extra.resourceIds } : {}),
     },
   );
-  return created.occurrenceId;
+  return occurrenceId;
+}
+
+async function makeMaterial(
+  ctx: Ctx,
+  organizationId: Id<"organizations">,
+  name: string,
+  overrides: {
+    initialStockMilli?: number;
+    imageFileId?: Id<"fileRecords">;
+  } = {},
+) {
+  const { materialId } = await ctx.tMaker.mutation(
+    api.catalog.materials.createMaterial,
+    {
+      organizationId,
+      name,
+      category: "Filament",
+      unit: "g",
+      initialStockMilli: overrides.initialStockMilli ?? 1000,
+      ...(overrides.imageFileId ? { imageFileId: overrides.imageFileId } : {}),
+    },
+  );
+  return materialId;
+}
+
+async function makeResource(
+  ctx: Ctx,
+  organizationId: Id<"organizations">,
+  name: string,
+  overrides: {
+    quantityTotal?: number;
+    imageFileIds?: Id<"fileRecords">[];
+  } = {},
+) {
+  const { resourceId } = await ctx.tMaker.mutation(
+    api.catalog.resources.createResource,
+    {
+      organizationId,
+      name,
+      category: "room",
+      type: "space",
+      description: "x",
+      quantityTotal: overrides.quantityTotal ?? 1,
+      ...(overrides.imageFileIds
+        ? { imageFileIds: overrides.imageFileIds }
+        : {}),
+    },
+  );
+  return resourceId;
 }
 
 describe("Catalog review: price books", () => {
@@ -185,7 +142,6 @@ describe("Catalog review: price books", () => {
       priceBookId,
       selections: [{ itemId: "fab", variant: "Minute", durationMinutes: 120 }],
     });
-    // Old bug defaulted variant unit to base "hour": 100 * 2h = 200 instead of 100 * 120min = 12000.
     expect(variantQuote.lines[0]).toMatchObject({
       itemId: "fab",
       variant: "Minute",
@@ -206,15 +162,13 @@ describe("Catalog review: price books", () => {
       lineTotalCents: 13_000,
     });
 
-    // Direct kernel book carries variant unitName.
-    const stored = await ctx.t.run(async (c) => {
-      const book = await c.db.get("priceBooks", priceBookId);
-      const rows = await c.db
+    const stored = await ctx.t.run(async (c) => ({
+      book: await c.db.get("priceBooks", priceBookId),
+      rows: await c.db
         .query("priceItems")
         .withIndex("by_book", (q) => q.eq("priceBookId", priceBookId))
-        .collect();
-      return { book, rows };
-    });
+        .collect(),
+    }));
     if (!stored.book) throw new Error("book missing");
     const kernel = toKernelBook(stored.book, stored.rows);
     const item = kernel.items[0];
@@ -225,26 +179,14 @@ describe("Catalog review: price books", () => {
       unitName: "minute",
     });
 
-    // Public DTO exposes variant unitName on both top-level variants and items.
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Time Unit Service",
-        slug: "time-unit-service",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        priceBookId,
-      },
-    );
-    void eventTypeId;
-    const listed = await ctx.t.query(
-      api.publishing.discovery.listPublicEventTypes,
-      {},
-    );
-    const dto = listed.find((row) => row.slug === "time-unit-service");
+    await createEventType(ctx, {
+      organizationId,
+      name: "Time Unit Service",
+      priceBookId,
+    });
+    const dto = (
+      await ctx.t.query(api.publishing.discovery.listPublicEventTypes, {})
+    ).find((row) => row.slug === "time-unit-service");
     if (!dto) throw new Error("public DTO missing");
     expect(dto.pricing).toMatchObject({
       primaryItemId: "fab",
@@ -295,67 +237,47 @@ describe("Catalog review: price books", () => {
         unitName: "hour",
       },
     ]);
-    const docs = await ctx.t.run(async (c) => {
-      const flatBook = await c.db.get("priceBooks", flatBookId);
-      const flatRows = await c.db
+    const docs = await ctx.t.run(async (c) => ({
+      flatBook: await c.db.get("priceBooks", flatBookId),
+      flatRows: await c.db
         .query("priceItems")
         .withIndex("by_book", (q) => q.eq("priceBookId", flatBookId))
-        .collect();
-      const timeBook = await c.db.get("priceBooks", timeBookId);
-      const timeRows = await c.db
+        .collect(),
+      timeBook: await c.db.get("priceBooks", timeBookId),
+      timeRows: await c.db
         .query("priceItems")
         .withIndex("by_book", (q) => q.eq("priceBookId", timeBookId))
-        .collect();
-      return { flatBook, flatRows, timeBook, timeRows };
-    });
+        .collect(),
+    }));
     const { flatBook, flatRows, timeBook, timeRows } = docs;
-    if (!flatBook || !timeBook || flatRows.length < 2 || timeRows.length < 1) {
-      throw new Error("fixture missing");
-    }
     const flatBase = flatRows.find((r) => r.variantName === undefined);
     const flatVariant = flatRows.find((r) => r.variantName !== undefined);
-    if (!flatBase || !flatVariant) throw new Error("flat rows missing");
     const timeBase = timeRows[0];
-    if (!timeBase) throw new Error("time row missing");
+    if (!flatBook || !timeBook || !flatBase || !flatVariant || !timeBase) {
+      throw new Error("fixture missing");
+    }
 
-    expect(() =>
-      toKernelBook(flatBook, [{ ...flatBase, amountCents: undefined }]),
-    ).toThrow(/amountCents/);
-    expect(() => toKernelBook(flatBook, [{ ...flatVariant }])).toThrow(
-      /no base row/,
-    );
-    expect(() =>
-      toKernelBook(flatBook, [
-        { ...flatBase, _id: "duplicate-base" as Id<"priceItems"> },
-        flatBase,
-      ]),
-    ).toThrow(/multiple base rows/);
-    expect(() =>
-      toKernelBook(flatBook, [{ ...flatBase, kind: "time" }]),
-    ).toThrow(/amountCents/);
-    expect(() =>
-      toKernelBook(flatBook, [flatBase, { ...flatVariant, kind: "time" }]),
-    ).toThrow(/kind/);
-    expect(() =>
-      toKernelBook(timeBook, [{ ...timeBase, setupFeeCents: undefined }]),
-    ).toThrow(/setupFeeCents/);
-    expect(() =>
-      toKernelBook(timeBook, [{ ...timeBase, timeRateCents: undefined }]),
-    ).toThrow(/timeRateCents/);
-    expect(() =>
-      toKernelBook(timeBook, [{ ...timeBase, unitName: undefined }]),
-    ).toThrow(/unitName/);
-    expect(() =>
-      toKernelBook(timeBook, [{ ...timeBase, unitName: "week" as "hour" }]),
-    ).toThrow(/unitName/);
-    expect(() =>
-      toKernelBook(timeBook, [{ ...timeBase, kind: "week" as "time" }]),
-    ).toThrow(/kind/);
-    expect(() =>
-      toKernelBook(timeBook, [{ ...timeBase, amountCents: 5 }]),
-    ).toThrow(/amountCents/);
+    const cases: Array<[Doc<"priceBooks">, Doc<"priceItems">[], RegExp]> = [
+      [flatBook, [{ ...flatBase, amountCents: undefined }], /amountCents/],
+      [flatBook, [{ ...flatVariant }], /no base row/],
+      [
+        flatBook,
+        [{ ...flatBase, _id: "duplicate-base" as Id<"priceItems"> }, flatBase],
+        /multiple base rows/,
+      ],
+      [flatBook, [{ ...flatBase, kind: "time" }], /amountCents/],
+      [flatBook, [flatBase, { ...flatVariant, kind: "time" }], /kind/],
+      [timeBook, [{ ...timeBase, setupFeeCents: undefined }], /setupFeeCents/],
+      [timeBook, [{ ...timeBase, timeRateCents: undefined }], /timeRateCents/],
+      [timeBook, [{ ...timeBase, unitName: undefined }], /unitName/],
+      [timeBook, [{ ...timeBase, unitName: "week" as "hour" }], /unitName/],
+      [timeBook, [{ ...timeBase, kind: "week" as "time" }], /kind/],
+      [timeBook, [{ ...timeBase, amountCents: 5 }], /amountCents/],
+    ];
+    for (const [book, rows, pattern] of cases) {
+      expect(() => toKernelBook(book, rows)).toThrow(pattern);
+    }
 
-    // API quote fails closed on a corrupt stored row.
     const corruptBookId = await ctx.tMaker.mutation(
       api.catalog.priceBooks.createPriceBook,
       { organizationId, name: "Corrupt", currency: "PHP" },
@@ -379,14 +301,12 @@ describe("Catalog review: price books", () => {
   test("canonical primary base item uses creation order and matches booking pricing", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Primary Rule Lab");
-    const harleyId = await profileIdBySubject(ctx.t, "1");
-    await addMembership(ctx, organizationId, harleyId, "member");
+    await addMember(ctx, organizationId, ctx.harleyId, "member");
 
     const { priceBookId } = await ctx.tMaker.mutation(
       api.catalog.priceBooks.createPriceBook,
       { organizationId, name: "Multi Base", currency: "PHP" },
     );
-    // "zeta" created first, "alpha" created second; itemId ordering would pick alpha.
     await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
       organizationId,
       priceBookId,
@@ -402,25 +322,15 @@ describe("Catalog review: price books", () => {
       kind: "flat",
       amountCents: 8_000,
     });
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Multi Base Service",
-        slug: "multi-base-service",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        priceBookId,
-      },
-    );
+    const eventTypeId = await createEventType(ctx, {
+      organizationId,
+      name: "Multi Base Service",
+      priceBookId,
+    });
 
-    const listed = await ctx.t.query(
-      api.publishing.discovery.listPublicEventTypes,
-      {},
-    );
-    const dto = listed.find((row) => row.slug === "multi-base-service");
+    const dto = (
+      await ctx.t.query(api.publishing.discovery.listPublicEventTypes, {})
+    ).find((row) => row.slug === "multi-base-service");
     if (!dto) throw new Error("public DTO missing");
     expect(dto.pricing).toMatchObject({
       primaryItemId: "zeta",
@@ -440,14 +350,11 @@ describe("Catalog review: price books", () => {
     expect(quote.totalCents).toBe(dto.pricing?.amountCents);
 
     const start = nextMonday9am();
-    const { occurrenceId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: start,
-        endsAt: start + HOUR,
-      },
+    const occurrenceId = await makeOccurrence(
+      ctx,
+      organizationId,
+      eventTypeId,
+      start,
     );
     const booking = await ctx.tHarley.mutation(
       api.bookings.bookings.createBookingFromService,
@@ -461,7 +368,7 @@ describe("Catalog review: price books", () => {
         material: "provide-own",
         pricing: "Default",
         occurrenceId,
-        booking: { startTime: start, endTime: start + HOUR },
+        booking: { startTime: start, endTime: start + HOUR_MS },
       },
     );
     expect(booking.totalCents).toBe(12_000);
@@ -485,45 +392,32 @@ describe("Catalog review: price books", () => {
       "Referenced",
       [{ itemId: "ticket", kind: "flat", amountCents: 1000 }],
     );
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Referenced Event",
-        slug: "referenced-event",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        priceBookId: referencedBookId,
-      },
-    );
-    await expect(
+    const eventTypeId = await createEventType(ctx, {
+      organizationId,
+      name: "Referenced Event",
+      priceBookId: referencedBookId,
+    });
+    const archive = (priceBookId: Id<"priceBooks">) =>
       ctx.tMaker.mutation(api.catalog.priceBooks.archivePriceBook, {
         organizationId,
-        priceBookId: referencedBookId,
-      }),
-    ).rejects.toThrow(/referenced by an event type/);
+        priceBookId,
+      });
 
+    await expect(archive(referencedBookId)).rejects.toThrow(
+      /referenced by an event type/,
+    );
     await ctx.tMaker.mutation(api.events.eventTypes.archiveEventType, {
       organizationId,
       eventTypeId,
     });
-    // Archived event types still reference the book until reassigned.
-    await expect(
-      ctx.tMaker.mutation(api.catalog.priceBooks.archivePriceBook, {
-        organizationId,
-        priceBookId: referencedBookId,
-      }),
-    ).rejects.toThrow(/referenced by an event type/);
+    await expect(archive(referencedBookId)).rejects.toThrow(
+      /referenced by an event type/,
+    );
 
     await ctx.t.run((c) =>
       c.db.patch("eventTypes", eventTypeId, { priceBookId: undefined }),
     );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.archivePriceBook, {
-      organizationId,
-      priceBookId: referencedBookId,
-    });
+    await archive(referencedBookId);
     await expect(
       ctx.tMaker.query(api.catalog.priceBooks.quote, {
         organizationId,
@@ -535,100 +429,84 @@ describe("Catalog review: price books", () => {
     const freeBookId = await makePriceBook(ctx, organizationId, "Free", [
       { itemId: "ticket", kind: "flat", amountCents: 500 },
     ]);
-    await ctx.tMaker.mutation(api.catalog.priceBooks.archivePriceBook, {
-      organizationId,
-      priceBookId: freeBookId,
-    });
+    await archive(freeBookId);
 
-    // A linked archived book yields no active pricing DTO and Unavailable status.
     const archivedLinkedBookId = await makePriceBook(
       ctx,
       organizationId,
       "Archived Linked",
       [{ itemId: "ticket", kind: "flat", amountCents: 2000 }],
     );
-    await ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
+    await createEventType(ctx, {
       organizationId,
       name: "Archived Priced Event",
-      slug: "archived-priced-event",
-      description: "x",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 5,
       priceBookId: archivedLinkedBookId,
     });
     await ctx.t.run((c) =>
       c.db.patch("priceBooks", archivedLinkedBookId, { status: "archived" }),
     );
-    const publicList = await ctx.t.query(
-      api.publishing.discovery.listPublicEventTypes,
-      {},
-    );
-    const archivedEvent = publicList.find(
-      (row) => row.slug === "archived-priced-event",
-    );
+    const archivedEvent = (
+      await ctx.t.query(api.publishing.discovery.listPublicEventTypes, {})
+    ).find((row) => row.slug === "archived-priced-event");
     if (!archivedEvent) throw new Error("archived priced event missing");
     expect(archivedEvent).toMatchObject({
       kind: null,
       pricing: null,
       status: "Unavailable",
     });
-    const publicDetail = await ctx.t.query(
-      api.publishing.discovery.getPublicEventType,
-      { slug: "archived-priced-event" },
-    );
-    expect(publicDetail).toMatchObject({
-      kind: null,
-      pricing: null,
-      status: "Unavailable",
-    });
+    expect(
+      await ctx.t.query(api.publishing.discovery.getPublicEventType, {
+        slug: "archived-priced-event",
+      }),
+    ).toMatchObject({ kind: null, pricing: null, status: "Unavailable" });
   });
 
   test("quote commercial terms allow platform-admin org members and staff, deny plain members", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Commercial Terms Lab");
-    const aeraId = await profileIdBySubject(ctx.t, "2");
-    const harleyId = await profileIdBySubject(ctx.t, "1");
-    await addMembership(ctx, organizationId, aeraId, "member");
-    await addMembership(ctx, organizationId, harleyId, "member");
-    const staff = await createActor(
+    await addMember(ctx, organizationId, ctx.aeraId, "member");
+    await addMember(ctx, organizationId, ctx.harleyId, "member");
+    const staff = await createExtraUser(
       ctx,
       "catalog-terms-staff",
       "Terms Staff",
       "terms-staff@example.test",
+      { privileges: [] },
     );
-    await addMembership(ctx, organizationId, staff.id, "staff");
+    await addMember(ctx, organizationId, staff.id, "staff");
 
     const priceBookId = await makePriceBook(ctx, organizationId, "Terms", [
       { itemId: "ticket", kind: "flat", amountCents: 10_000 },
     ]);
     const otherOrg = await createOrg(ctx, "Commercial Terms Other");
 
-    const termsArgs = {
-      organizationId,
-      priceBookId,
-      selections: [
-        {
-          itemId: "ticket",
-          materials: [{ unitPriceCents: 1000, quantityMilli: 1000 }],
-        },
-      ],
-      discountBp: 1000,
-      taxRateBp: 1000,
-      coupons: [{ code: "SAVE", kind: "fixed" as const, amountCents: 500 }],
-    };
-    const platformAdminQuote = await ctx.tAera.query(
-      api.catalog.priceBooks.quote,
-      termsArgs,
-    );
-    expect(platformAdminQuote.totalCents).toBe(10_395);
-    const staffQuote = await staff.t.query(api.catalog.priceBooks.quote, {
-      organizationId,
-      priceBookId,
-      selections: [{ itemId: "ticket" }],
-      discountBp: 1000,
-    });
-    expect(staffQuote.totalCents).toBe(9_000);
+    expect(
+      (
+        await ctx.tAera.query(api.catalog.priceBooks.quote, {
+          organizationId,
+          priceBookId,
+          selections: [
+            {
+              itemId: "ticket",
+              materials: [{ unitPriceCents: 1000, quantityMilli: 1000 }],
+            },
+          ],
+          discountBp: 1000,
+          taxRateBp: 1000,
+          coupons: [{ code: "SAVE", kind: "fixed", amountCents: 500 }],
+        })
+      ).totalCents,
+    ).toBe(10_395);
+    expect(
+      (
+        await staff.t.query(api.catalog.priceBooks.quote, {
+          organizationId,
+          priceBookId,
+          selections: [{ itemId: "ticket" }],
+          discountBp: 1000,
+        })
+      ).totalCents,
+    ).toBe(9_000);
     await expect(
       ctx.tHarley.query(api.catalog.priceBooks.quote, {
         organizationId,
@@ -637,15 +515,15 @@ describe("Catalog review: price books", () => {
         discountBp: 1000,
       }),
     ).rejects.toThrow(/staff/);
-    const memberPlainQuote = await ctx.tHarley.query(
-      api.catalog.priceBooks.quote,
-      {
-        organizationId,
-        priceBookId,
-        selections: [{ itemId: "ticket" }],
-      },
-    );
-    expect(memberPlainQuote.totalCents).toBe(10_000);
+    expect(
+      (
+        await ctx.tHarley.query(api.catalog.priceBooks.quote, {
+          organizationId,
+          priceBookId,
+          selections: [{ itemId: "ticket" }],
+        })
+      ).totalCents,
+    ).toBe(10_000);
     await expect(
       ctx.tAera.query(api.catalog.priceBooks.quote, {
         organizationId: otherOrg,
@@ -661,8 +539,7 @@ describe("Catalog review: resources and materials", () => {
   test("updateResource blocks lowering quantityTotal or going unavailable/maintenance under committed usage", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Resource Usage Lab");
-    const harleyId = await profileIdBySubject(ctx.t, "1");
-    await addMembership(ctx, organizationId, harleyId, "member");
+    await addMember(ctx, organizationId, ctx.harleyId, "member");
 
     const priceBookId = await makePriceBook(
       ctx,
@@ -678,40 +555,21 @@ describe("Catalog review: resources and materials", () => {
         },
       ],
     );
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Resource Fab",
-        slug: "resource-fab",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        priceBookId,
-      },
-    );
-    const { resourceId } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      {
-        organizationId,
-        name: "Pooled Room",
-        category: "room",
-        type: "space",
-        description: "x",
-        quantityTotal: 3,
-      },
-    );
+    const eventTypeId = await createEventType(ctx, {
+      organizationId,
+      name: "Resource Fab",
+      priceBookId,
+    });
+    const resourceId = await makeResource(ctx, organizationId, "Pooled Room", {
+      quantityTotal: 3,
+    });
     const start = nextMonday9am();
-    const { occurrenceId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: start,
-        endsAt: start + HOUR,
-        resourceIds: [resourceId],
-      },
+    const occurrenceId = await makeOccurrence(
+      ctx,
+      organizationId,
+      eventTypeId,
+      start,
+      { resourceIds: [resourceId] },
     );
     const booking = await ctx.tHarley.mutation(
       api.bookings.bookings.createBooking,
@@ -725,7 +583,7 @@ describe("Catalog review: resources and materials", () => {
           {
             itemId: "fab",
             startsAt: start,
-            endsAt: start + 2 * HOUR,
+            endsAt: start + 2 * HOUR_MS,
             resourceId,
             quantity: 2,
           },
@@ -733,114 +591,62 @@ describe("Catalog review: resources and materials", () => {
       },
     );
 
-    // Peak committed usage is occurrence(1) + booking line(2) = 3.
-    await expect(
+    const update = (patch: {
+      quantityTotal?: number;
+      status?: "available" | "maintenance" | "unavailable";
+    }) =>
       ctx.tMaker.mutation(api.catalog.resources.updateResource, {
         organizationId,
         resourceId,
-        quantityTotal: 1,
-      }),
-    ).rejects.toThrow(/committed usage/);
-    await expect(
-      ctx.tMaker.mutation(api.catalog.resources.updateResource, {
-        organizationId,
-        resourceId,
-        quantityTotal: 2,
-      }),
-    ).rejects.toThrow(/committed usage/);
-    await expect(
-      ctx.tMaker.mutation(api.catalog.resources.updateResource, {
-        organizationId,
-        resourceId,
-        status: "maintenance",
-      }),
-    ).rejects.toThrow(/committed usage/);
-    await expect(
-      ctx.tMaker.mutation(api.catalog.resources.updateResource, {
-        organizationId,
-        resourceId,
-        status: "unavailable",
-      }),
-    ).rejects.toThrow(/committed usage/);
+        ...patch,
+      });
 
-    // Cancelling the occurrence leaves booking quantity 2, so reduction to 2 is allowed.
+    for (const patch of [
+      { quantityTotal: 1 },
+      { quantityTotal: 2 },
+      { status: "maintenance" as const },
+      { status: "unavailable" as const },
+    ]) {
+      await expect(update(patch)).rejects.toThrow(/committed usage/);
+    }
+
     await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
       organizationId,
       occurrenceId,
     });
-    await ctx.tMaker.mutation(api.catalog.resources.updateResource, {
-      organizationId,
-      resourceId,
-      quantityTotal: 2,
-    });
-    await expect(
-      ctx.tMaker.mutation(api.catalog.resources.updateResource, {
-        organizationId,
-        resourceId,
-        quantityTotal: 1,
-      }),
-    ).rejects.toThrow(/committed usage/);
-    await expect(
-      ctx.tMaker.mutation(api.catalog.resources.updateResource, {
-        organizationId,
-        resourceId,
-        status: "maintenance",
-      }),
-    ).rejects.toThrow(/committed usage/);
+    await update({ quantityTotal: 2 });
+    for (const patch of [
+      { quantityTotal: 1 },
+      { status: "maintenance" as const },
+    ]) {
+      await expect(update(patch)).rejects.toThrow(/committed usage/);
+    }
 
-    // Cancelled bookings do not count as committed usage.
     await ctx.t.run((c) =>
       c.db.patch("bookings", booking.bookingId, { status: "cancelled" }),
     );
-    await ctx.tMaker.mutation(api.catalog.resources.updateResource, {
-      organizationId,
-      resourceId,
-      quantityTotal: 1,
-    });
-    await ctx.tMaker.mutation(api.catalog.resources.updateResource, {
-      organizationId,
-      resourceId,
-      status: "maintenance",
-    });
+    await update({ quantityTotal: 1 });
+    await update({ status: "maintenance" });
     await flushScheduledFunctions(ctx.t);
   });
 
   test("ongoing scheduled occurrences block status transitions and resource deletion", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Ongoing Resource Lab");
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Ongoing Event",
-        slug: "ongoing-event",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-      },
-    );
-    const { resourceId } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      {
-        organizationId,
-        name: "Ongoing Room",
-        category: "room",
-        type: "space",
-        description: "x",
-        quantityTotal: 2,
-      },
-    );
+    const eventTypeId = await createEventType(ctx, {
+      organizationId,
+      name: "Ongoing Event",
+    });
+    const resourceId = await makeResource(ctx, organizationId, "Ongoing Room", {
+      quantityTotal: 2,
+    });
     const now = Date.now();
-    const { occurrenceId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: now - 30 * 60_000,
-        endsAt: now + 30 * 60_000,
-        resourceIds: [resourceId],
-      },
+    const occurrenceId = await makeOccurrence(
+      ctx,
+      organizationId,
+      eventTypeId,
+      now - 30 * 60_000,
+      { endsAt: now + 30 * 60_000, resourceIds: [resourceId] },
     );
     await expect(
       ctx.tMaker.mutation(api.catalog.resources.updateResource, {
@@ -874,92 +680,48 @@ describe("Catalog review: resources and materials", () => {
   test("resource/material images reject non-image MIME and release claims on replace/delete", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Image Lifecycle Lab");
-    const pdf = await insertCleanFile(
-      ctx.t,
-      ctx.makerId,
-      "spec.pdf",
-      "application/pdf",
+    const pdf = await insertCleanFile(ctx.t, ctx.makerId, "spec.pdf", {
+      mimeType: "application/pdf",
       organizationId,
-    );
-    const r1 = await insertCleanFile(
-      ctx.t,
-      ctx.makerId,
-      "r1.png",
-      "image/png",
-      organizationId,
-    );
-    const r2 = await insertCleanFile(
-      ctx.t,
-      ctx.makerId,
-      "r2.png",
-      "image/png",
-      organizationId,
-    );
-    const m1 = await insertCleanFile(
-      ctx.t,
-      ctx.makerId,
-      "m1.png",
-      "image/png",
-      organizationId,
-    );
-    const m2 = await insertCleanFile(
-      ctx.t,
-      ctx.makerId,
-      "m2.png",
-      "image/png",
-      organizationId,
-    );
+    });
+    const [r1, r2, m1, m2] = await Promise.all([
+      insertCleanFile(ctx.t, ctx.makerId, "r1.png", { organizationId }),
+      insertCleanFile(ctx.t, ctx.makerId, "r2.png", { organizationId }),
+      insertCleanFile(ctx.t, ctx.makerId, "m1.png", { organizationId }),
+      insertCleanFile(ctx.t, ctx.makerId, "m2.png", { organizationId }),
+    ]);
+    const fileDoc = (fileId: Id<"fileRecords">) =>
+      ctx.t.run((c) => c.db.get("fileRecords", fileId));
 
-    const resourceBase = {
-      organizationId,
-      name: "Image Room",
-      category: "room",
-      type: "space",
-      description: "x",
-      quantityTotal: 1,
-    };
     await expect(
-      ctx.tMaker.mutation(api.catalog.resources.createResource, {
-        ...resourceBase,
+      makeResource(ctx, organizationId, "Image Room", {
         imageFileIds: [pdf.fileId],
       }),
     ).rejects.toThrow(/image/);
-    const listedAfterPdf = await ctx.tMaker.query(
-      api.catalog.resources.listResources,
-      { organizationId },
-    );
-    expect(listedAfterPdf).toEqual([]);
-    const pdfAfterResourceReject = await ctx.t.run((c) =>
-      c.db.get("fileRecords", pdf.fileId),
-    );
-    expect(pdfAfterResourceReject).toMatchObject({ status: "pending" });
-    expect(pdfAfterResourceReject?.claimedById).toBeUndefined();
+    expect(
+      await ctx.tMaker.query(api.catalog.resources.listResources, {
+        organizationId,
+      }),
+    ).toEqual([]);
+    const pdfAfterRes = await fileDoc(pdf.fileId);
+    expect(pdfAfterRes).toMatchObject({ status: "pending" });
+    expect(pdfAfterRes?.claimedById).toBeUndefined();
 
     await expect(
-      ctx.tMaker.mutation(api.catalog.materials.createMaterial, {
-        organizationId,
-        name: "PDF Material",
-        category: "Filament",
-        unit: "g",
-        initialStockMilli: 1000,
+      makeMaterial(ctx, organizationId, "PDF Material", {
         imageFileId: pdf.fileId,
       }),
     ).rejects.toThrow(/image/);
-    const materialsAfterPdf = await ctx.tMaker.query(
-      api.catalog.materials.listMaterials,
-      { organizationId },
-    );
-    expect(materialsAfterPdf).toEqual([]);
-    const pdfAfterMaterialReject = await ctx.t.run((c) =>
-      c.db.get("fileRecords", pdf.fileId),
-    );
-    expect(pdfAfterMaterialReject?.status).toBe("pending");
+    expect(
+      await ctx.tMaker.query(api.catalog.materials.listMaterials, {
+        organizationId,
+      }),
+    ).toEqual([]);
+    expect((await fileDoc(pdf.fileId))?.status).toBe("pending");
 
-    // Resource replace releases old claim and allows another entity to claim it.
-    const { resourceId: resource1 } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      { ...resourceBase, name: "Image Room 1", imageFileIds: [r1.fileId] },
-    );
+    const resource1 = await makeResource(ctx, organizationId, "Image Room 1", {
+      imageFileIds: [r1.fileId],
+    });
     await expect(
       ctx.tMaker.mutation(api.catalog.resources.setResourceImages, {
         organizationId,
@@ -967,10 +729,7 @@ describe("Catalog review: resources and materials", () => {
         imageFileIds: [pdf.fileId],
       }),
     ).rejects.toThrow(/image/);
-    const r1StillClaimed = await ctx.t.run((c) =>
-      c.db.get("fileRecords", r1.fileId),
-    );
-    expect(r1StillClaimed).toMatchObject({
+    expect(await fileDoc(r1.fileId)).toMatchObject({
       status: "claimed",
       claimedById: resource1,
     });
@@ -979,80 +738,57 @@ describe("Catalog review: resources and materials", () => {
       resourceId: resource1,
       imageFileIds: [r2.fileId],
     });
-    const r1Released = await ctx.t.run((c) =>
-      c.db.get("fileRecords", r1.fileId),
-    );
+    const r1Released = await fileDoc(r1.fileId);
     expect(r1Released).toMatchObject({ status: "pending" });
     expect(r1Released?.claimedByType).toBeUndefined();
     expect(r1Released?.claimedById).toBeUndefined();
-    const r2Claimed = await ctx.t.run((c) =>
-      c.db.get("fileRecords", r2.fileId),
-    );
-    expect(r2Claimed).toMatchObject({
+    expect(await fileDoc(r2.fileId)).toMatchObject({
       status: "claimed",
       claimedById: resource1,
     });
 
-    const { resourceId: resource2 } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      { ...resourceBase, name: "Image Room 2", imageFileIds: [r1.fileId] },
-    );
-    const r1Reclaimed = await ctx.t.run((c) =>
-      c.db.get("fileRecords", r1.fileId),
-    );
-    expect(r1Reclaimed).toMatchObject({
+    const resource2 = await makeResource(ctx, organizationId, "Image Room 2", {
+      imageFileIds: [r1.fileId],
+    });
+    expect(await fileDoc(r1.fileId)).toMatchObject({
       status: "claimed",
       claimedById: resource2,
     });
 
-    // Removing all images releases the previous claim.
     await ctx.tMaker.mutation(api.catalog.resources.setResourceImages, {
       organizationId,
       resourceId: resource1,
       imageFileIds: [],
     });
-    const r2Released = await ctx.t.run((c) =>
-      c.db.get("fileRecords", r2.fileId),
-    );
-    expect(r2Released).toMatchObject({ status: "pending" });
-    const { resourceId: resource3 } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      { ...resourceBase, name: "Image Room 3", imageFileIds: [r2.fileId] },
-    );
-    expect(resource3).toBeTruthy();
+    expect(await fileDoc(r2.fileId)).toMatchObject({ status: "pending" });
+    expect(
+      await makeResource(ctx, organizationId, "Image Room 3", {
+        imageFileIds: [r2.fileId],
+      }),
+    ).toBeTruthy();
 
-    // Deleting a resource releases its claimed image.
     await ctx.tMaker.mutation(api.catalog.resources.deleteResource, {
       organizationId,
       resourceId: resource2,
     });
-    const r1AfterDelete = await ctx.t.run((c) =>
-      c.db.get("fileRecords", r1.fileId),
-    );
+    const r1AfterDelete = await fileDoc(r1.fileId);
     expect(r1AfterDelete).toMatchObject({ status: "pending" });
     expect(r1AfterDelete?.claimedByType).toBeUndefined();
-    const { resourceId: resource4 } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      { ...resourceBase, name: "Image Room 4", imageFileIds: [r1.fileId] },
-    );
-    expect(resource4).toBeTruthy();
+    expect(
+      await makeResource(ctx, organizationId, "Image Room 4", {
+        imageFileIds: [r1.fileId],
+      }),
+    ).toBeTruthy();
 
-    // Material create/update/delete lifecycle.
-    const { materialId: material1 } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
+    const material1 = await makeMaterial(
+      ctx,
+      organizationId,
+      "Image Material 1",
       {
-        organizationId,
-        name: "Image Material 1",
-        category: "Filament",
-        unit: "g",
-        initialStockMilli: 1000,
         imageFileId: m1.fileId,
       },
     );
-    const m1Claimed = await ctx.t.run((c) =>
-      c.db.get("fileRecords", m1.fileId),
-    );
-    expect(m1Claimed).toMatchObject({
+    expect(await fileDoc(m1.fileId)).toMatchObject({
       status: "claimed",
       claimedById: material1,
     });
@@ -1063,10 +799,7 @@ describe("Catalog review: resources and materials", () => {
         imageFileId: pdf.fileId,
       }),
     ).rejects.toThrow(/image/);
-    const m1StillClaimed = await ctx.t.run((c) =>
-      c.db.get("fileRecords", m1.fileId),
-    );
-    expect(m1StillClaimed).toMatchObject({
+    expect(await fileDoc(m1.fileId)).toMatchObject({
       status: "claimed",
       claimedById: material1,
     });
@@ -1075,14 +808,8 @@ describe("Catalog review: resources and materials", () => {
       materialId: material1,
       imageFileId: m2.fileId,
     });
-    const m1Released = await ctx.t.run((c) =>
-      c.db.get("fileRecords", m1.fileId),
-    );
-    expect(m1Released).toMatchObject({ status: "pending" });
-    const m2Claimed = await ctx.t.run((c) =>
-      c.db.get("fileRecords", m2.fileId),
-    );
-    expect(m2Claimed).toMatchObject({
+    expect(await fileDoc(m1.fileId)).toMatchObject({ status: "pending" });
+    expect(await fileDoc(m2.fileId)).toMatchObject({
       status: "claimed",
       claimedById: material1,
     });
@@ -1090,65 +817,38 @@ describe("Catalog review: resources and materials", () => {
       organizationId,
       materialId: material1,
     });
-    const m2Released = await ctx.t.run((c) =>
-      c.db.get("fileRecords", m2.fileId),
-    );
-    expect(m2Released).toMatchObject({ status: "pending" });
-    const { materialId: material2 } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
-      {
-        organizationId,
-        name: "Image Material 2",
-        category: "Filament",
-        unit: "g",
-        initialStockMilli: 1000,
+    expect(await fileDoc(m2.fileId)).toMatchObject({ status: "pending" });
+    expect(
+      await makeMaterial(ctx, organizationId, "Image Material 2", {
         imageFileId: m2.fileId,
-      },
-    );
-    expect(material2).toBeTruthy();
+      }),
+    ).toBeTruthy();
   });
 
   test("deleteMaterial ignores zero-quantity booking material rows and blocks positive ones", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Zero Qty Delete Lab");
-    const harleyId = await profileIdBySubject(ctx.t, "1");
-    await addMembership(ctx, organizationId, harleyId, "member");
+    await addMember(ctx, organizationId, ctx.harleyId, "member");
     const start = nextMonday9am();
 
     const flatBookId = await makePriceBook(ctx, organizationId, "Flat Delete", [
       { itemId: "ticket", kind: "flat", amountCents: 5000 },
     ]);
-    const { eventTypeId: flatTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Flat Delete Event",
-        slug: "flat-delete-event",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        priceBookId: flatBookId,
-      },
+    const flatTypeId = await createEventType(ctx, {
+      organizationId,
+      name: "Flat Delete Event",
+      priceBookId: flatBookId,
+    });
+    const occurrenceId = await makeOccurrence(
+      ctx,
+      organizationId,
+      flatTypeId,
+      start,
     );
-    const { occurrenceId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId: flatTypeId,
-        startsAt: start,
-        endsAt: start + HOUR,
-      },
-    );
-    const { materialId: zeroMaterial } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
-      {
-        organizationId,
-        name: "Zero Material",
-        category: "Filament",
-        unit: "g",
-        initialStockMilli: 1000,
-      },
+    const zeroMaterial = await makeMaterial(
+      ctx,
+      organizationId,
+      "Zero Material",
     );
     await ctx.tHarley.mutation(api.bookings.bookings.createBookingFromService, {
       organizationId,
@@ -1161,7 +861,7 @@ describe("Catalog review: resources and materials", () => {
       materialIds: [zeroMaterial],
       pricing: "Default",
       occurrenceId,
-      booking: { startTime: start, endTime: start + HOUR },
+      booking: { startTime: start, endTime: start + HOUR_MS },
     });
     const zeroRows = await ctx.t.run((c) =>
       c.db
@@ -1178,7 +878,6 @@ describe("Catalog review: resources and materials", () => {
       materialId: zeroMaterial,
     });
 
-    // Positive-quantity booking material row still blocks deletion.
     const timeBookId = await makePriceBook(ctx, organizationId, "Time Delete", [
       {
         itemId: "fab",
@@ -1188,28 +887,16 @@ describe("Catalog review: resources and materials", () => {
         unitName: "hour",
       },
     ]);
-    const { eventTypeId: timeTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Time Delete Event",
-        slug: "time-delete-event",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        priceBookId: timeBookId,
-      },
-    );
-    const { materialId: positiveMaterial } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
-      {
-        organizationId,
-        name: "Positive Material",
-        category: "Filament",
-        unit: "g",
-        initialStockMilli: 5000,
-      },
+    const timeTypeId = await createEventType(ctx, {
+      organizationId,
+      name: "Time Delete Event",
+      priceBookId: timeBookId,
+    });
+    const positiveMaterial = await makeMaterial(
+      ctx,
+      organizationId,
+      "Positive Material",
+      { initialStockMilli: 5000 },
     );
     await ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
       organizationId,
@@ -1221,7 +908,7 @@ describe("Catalog review: resources and materials", () => {
         {
           itemId: "fab",
           startsAt: start,
-          endsAt: start + HOUR,
+          endsAt: start + HOUR_MS,
           materials: [{ materialId: positiveMaterial, quantityMilli: 1000 }],
         },
       ],
@@ -1239,47 +926,40 @@ describe("Catalog review: resources and materials", () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Reconcile Lab");
     const otherOrg = await createOrg(ctx, "Reconcile Other");
+    const getStock = async (id: Id<"catalogMaterials">) =>
+      (await ctx.t.run((c) => c.db.get("catalogMaterials", id)))
+        ?.currentStockMilli;
+    const reconcile = (materialId: Id<"catalogMaterials">) =>
+      ctx.t.mutation(internal.catalog.materials.reconcileMaterialStock, {
+        materialId,
+      });
 
-    const { materialId } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
-      {
-        organizationId,
-        name: "Reconcile Material",
-        category: "Filament",
-        unit: "g",
-        initialStockMilli: 1000,
-      },
+    const materialId = await makeMaterial(
+      ctx,
+      organizationId,
+      "Reconcile Material",
     );
-    const clean = await ctx.t.mutation(
-      internal.catalog.materials.reconcileMaterialStock,
-      { materialId },
-    );
-    expect(clean).toEqual({ expected: 1000, actual: 1000, repaired: false });
+    expect(await reconcile(materialId)).toEqual({
+      expected: 1000,
+      actual: 1000,
+      repaired: false,
+    });
 
-    // Drift repairs to ledger sum and audits.
     await ctx.t.run((c) =>
       c.db.patch("catalogMaterials", materialId, { currentStockMilli: 777 }),
     );
-    const repaired = await ctx.t.mutation(
-      internal.catalog.materials.reconcileMaterialStock,
-      { materialId },
-    );
-    expect(repaired).toEqual({ expected: 1000, actual: 777, repaired: true });
-    const repairedDoc = await ctx.t.run((c) =>
-      c.db.get("catalogMaterials", materialId),
-    );
-    expect(repairedDoc?.currentStockMilli).toBe(1000);
-    const auditRows = await ctx.t.run((c) =>
-      c.db
-        .query("auditEvents")
-        .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
-        .collect(),
-    );
-    expect(auditRows.some((r) => r.action === "material.stockReconciled")).toBe(
-      true,
-    );
+    expect(await reconcile(materialId)).toEqual({
+      expected: 1000,
+      actual: 777,
+      repaired: true,
+    });
+    expect(await getStock(materialId)).toBe(1000);
+    expect(
+      (await auditActions(ctx, organizationId)).some(
+        (r) => r.action === "material.stockReconciled",
+      ),
+    ).toBe(true);
 
-    // Negative expected sum rejects instead of installing negative stock.
     await ctx.t.run((c) =>
       c.db.insert("stockMovements", {
         organizationId,
@@ -1288,26 +968,14 @@ describe("Catalog review: resources and materials", () => {
         reason: "adjustment",
       }),
     );
-    await expect(
-      ctx.t.mutation(internal.catalog.materials.reconcileMaterialStock, {
-        materialId,
-      }),
-    ).rejects.toThrow(/negative/);
-    const afterNegative = await ctx.t.run((c) =>
-      c.db.get("catalogMaterials", materialId),
-    );
-    expect(afterNegative?.currentStockMilli).toBe(1000);
+    await expect(reconcile(materialId)).rejects.toThrow(/negative/);
+    expect(await getStock(materialId)).toBe(1000);
 
-    // Cross-org movement rejects and never patches stock.
-    const { materialId: crossMaterialId } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
-      {
-        organizationId,
-        name: "Cross Material",
-        category: "Filament",
-        unit: "g",
-        initialStockMilli: 500,
-      },
+    const crossMaterialId = await makeMaterial(
+      ctx,
+      organizationId,
+      "Cross Material",
+      { initialStockMilli: 500 },
     );
     await ctx.t.run((c) =>
       c.db.insert("stockMovements", {
@@ -1317,26 +985,16 @@ describe("Catalog review: resources and materials", () => {
         reason: "adjustment",
       }),
     );
-    await expect(
-      ctx.t.mutation(internal.catalog.materials.reconcileMaterialStock, {
-        materialId: crossMaterialId,
-      }),
-    ).rejects.toThrow(/organization mismatch/);
-    const afterCross = await ctx.t.run((c) =>
-      c.db.get("catalogMaterials", crossMaterialId),
+    await expect(reconcile(crossMaterialId)).rejects.toThrow(
+      /organization mismatch/,
     );
-    expect(afterCross?.currentStockMilli).toBe(500);
+    expect(await getStock(crossMaterialId)).toBe(500);
 
-    // Float/unsafe movement deltas reject.
-    const { materialId: unsafeMaterialId } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
-      {
-        organizationId,
-        name: "Unsafe Material",
-        category: "Filament",
-        unit: "g",
-        initialStockMilli: 500,
-      },
+    const unsafeMaterialId = await makeMaterial(
+      ctx,
+      organizationId,
+      "Unsafe Material",
+      { initialStockMilli: 500 },
     );
     await ctx.t.run((c) =>
       c.db.insert("stockMovements", {
@@ -1346,69 +1004,39 @@ describe("Catalog review: resources and materials", () => {
         reason: "adjustment",
       }),
     );
-    await expect(
-      ctx.t.mutation(internal.catalog.materials.reconcileMaterialStock, {
-        materialId: unsafeMaterialId,
-      }),
-    ).rejects.toThrow(/safe integer/);
-    const afterUnsafe = await ctx.t.run((c) =>
-      c.db.get("catalogMaterials", unsafeMaterialId),
-    );
-    expect(afterUnsafe?.currentStockMilli).toBe(500);
+    await expect(reconcile(unsafeMaterialId)).rejects.toThrow(/safe integer/);
+    expect(await getStock(unsafeMaterialId)).toBe(500);
 
-    // Safe-integer overflow on sum rejects.
-    const { materialId: overflowMaterialId } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
-      {
-        organizationId,
-        name: "Overflow Material",
-        category: "Filament",
-        unit: "g",
-        initialStockMilli: 0,
-      },
+    const overflowMaterialId = await makeMaterial(
+      ctx,
+      organizationId,
+      "Overflow Material",
+      { initialStockMilli: 0 },
     );
     await ctx.t.run(async (c) => {
-      await c.db.insert("stockMovements", {
-        organizationId,
-        materialId: overflowMaterialId,
-        deltaMilli: MAX_SAFE,
-        reason: "adjustment",
-      });
-      await c.db.insert("stockMovements", {
-        organizationId,
-        materialId: overflowMaterialId,
-        deltaMilli: 10,
-        reason: "adjustment",
-      });
+      for (const deltaMilli of [MAX_SAFE, 10]) {
+        await c.db.insert("stockMovements", {
+          organizationId,
+          materialId: overflowMaterialId,
+          deltaMilli,
+          reason: "adjustment",
+        });
+      }
     });
-    await expect(
-      ctx.t.mutation(internal.catalog.materials.reconcileMaterialStock, {
-        materialId: overflowMaterialId,
-      }),
-    ).rejects.toThrow(/safe integer range/);
-    const afterOverflow = await ctx.t.run((c) =>
-      c.db.get("catalogMaterials", overflowMaterialId),
+    await expect(reconcile(overflowMaterialId)).rejects.toThrow(
+      /safe integer range/,
     );
-    expect(afterOverflow?.currentStockMilli).toBe(0);
+    expect(await getStock(overflowMaterialId)).toBe(0);
   });
 
   test("applyStockDelta validates delta/reference bounds and distinguishes overflow from insufficient stock", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Stock Delta Lab");
-    const { materialId } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
-      {
-        organizationId,
-        name: "Stock Delta Material",
-        category: "Filament",
-        unit: "g",
-        initialStockMilli: 1000,
-      },
+    const materialId = await makeMaterial(
+      ctx,
+      organizationId,
+      "Stock Delta Material",
     );
-    const material = await ctx.t.run((c) =>
-      c.db.get("catalogMaterials", materialId),
-    );
-    if (!material) throw new Error("material missing");
 
     const callDelta = (args: {
       deltaMilli: number;
@@ -1418,14 +1046,12 @@ describe("Catalog review: resources and materials", () => {
       ctx.t.run(async (c) => {
         const current = await c.db.get("catalogMaterials", materialId);
         if (!current) throw new Error("material missing");
-        const doc = {
-          ...current,
-          ...(args.stockOverride !== undefined
-            ? { currentStockMilli: args.stockOverride }
-            : {}),
-        } as Doc<"catalogMaterials">;
+        const material: Doc<"catalogMaterials"> =
+          args.stockOverride !== undefined
+            ? { ...current, currentStockMilli: args.stockOverride }
+            : current;
         return await applyStockDelta(c, {
-          material: doc,
+          material,
           deltaMilli: args.deltaMilli,
           reason: "adjustment",
           ...(args.referenceId !== undefined
@@ -1456,8 +1082,9 @@ describe("Catalog review: resources and materials", () => {
     );
     expect(String(overflowError)).not.toMatch(/Insufficient stock/);
 
-    const next = await callDelta({ deltaMilli: 100, referenceId: "ref-1" });
-    expect(next).toBe(1100);
+    expect(await callDelta({ deltaMilli: 100, referenceId: "ref-1" })).toBe(
+      1100,
+    );
     await expect(
       callDelta({ deltaMilli: 50, referenceId: "ref-1" }),
     ).rejects.toThrow(/Duplicate stock reference/);
@@ -1505,60 +1132,53 @@ describe("Catalog review: resources and materials", () => {
       if (!firstDoc) throw new Error("missing first material");
       return { firstDoc, second };
     });
-    const legacyCursor = JSON.stringify({
-      category: seeded.firstDoc.category,
-      ...encodeCursorTimeFields(seeded.firstDoc._creationTime),
-      id: seeded.firstDoc._id,
-    });
     const page = await ctx.t.run((c) =>
       listMaterialDocsPage(c, {
         organizationId,
         limit: 1,
-        cursor: legacyCursor,
+        cursor: JSON.stringify({
+          category: seeded.firstDoc.category,
+          ...encodeCursorTimeFields(seeded.firstDoc._creationTime),
+          id: seeded.firstDoc._id,
+        }),
       }),
     );
     expect(page.rows.map((row) => row._id)).toEqual([seeded.second]);
     expect(page.truncated).toBe(false);
 
-    await expect(
-      ctx.t.run((c) =>
-        listMaterialDocsPage(c, {
-          organizationId,
-          limit: 1,
-          cursor: JSON.stringify({
-            category: seeded.firstDoc.category,
-            creationTime: seeded.firstDoc._creationTime,
-            id: "forged-material-id",
+    for (const badCursor of [
+      JSON.stringify({
+        category: seeded.firstDoc.category,
+        creationTime: seeded.firstDoc._creationTime,
+        id: "forged-material-id",
+      }),
+      JSON.stringify({
+        category: seeded.firstDoc.category,
+        creationTime: seeded.firstDoc._creationTime,
+        id: seeded.firstDoc._id,
+        extra: true,
+      }),
+    ]) {
+      await expect(
+        ctx.t.run((c) =>
+          listMaterialDocsPage(c, {
+            organizationId,
+            limit: 1,
+            cursor: badCursor,
           }),
-        }),
-      ),
-    ).rejects.toThrow(/Invalid material page cursor/);
-    await expect(
-      ctx.t.run((c) =>
-        listMaterialDocsPage(c, {
-          organizationId,
-          limit: 1,
-          cursor: JSON.stringify({
-            category: seeded.firstDoc.category,
-            creationTime: seeded.firstDoc._creationTime,
-            id: seeded.firstDoc._id,
-            extra: true,
-          }),
-        }),
-      ),
-    ).rejects.toThrow(/Invalid material page cursor/);
+        ),
+      ).rejects.toThrow(/Invalid material page cursor/);
+    }
   });
 
   test("adjustStock is rate limited", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Adjust Rate Lab");
-    const { materialId } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
+    const materialId = await makeMaterial(
+      ctx,
+      organizationId,
+      "Rate Material",
       {
-        organizationId,
-        name: "Rate Material",
-        category: "Filament",
-        unit: "g",
         initialStockMilli: 100_000,
       },
     );
@@ -1589,11 +1209,11 @@ describe("Catalog review: resources and materials", () => {
     const bookId = await makePriceBook(ctx, organizationId, "Bounded Book", [
       { itemId: "ticket", kind: "flat", amountCents: 1000 },
     ]);
-    const listedBooks = await ctx.tMaker.query(
-      api.catalog.priceBooks.listPriceBooks,
-      { organizationId },
-    );
-    const book = listedBooks.find((row) => row._id === bookId);
+    const book = (
+      await ctx.tMaker.query(api.catalog.priceBooks.listPriceBooks, {
+        organizationId,
+      })
+    ).find((row) => row._id === bookId);
     if (!book) throw new Error("book missing");
     expect(Object.keys(book).sort()).toEqual(
       [
@@ -1609,7 +1229,6 @@ describe("Catalog review: resources and materials", () => {
     );
     expect(book.items).toHaveLength(1);
 
-    // 505 resource rows exceed the list cap (500); newest/ordered scan bounded.
     await ctx.t.run(async (c) => {
       for (let i = 0; i < 505; i++) {
         await c.db.insert("catalogResources", {
@@ -1624,11 +1243,11 @@ describe("Catalog review: resources and materials", () => {
         });
       }
     });
-    const listedResources = await ctx.tMaker.query(
-      api.catalog.resources.listResources,
-      { organizationId },
-    );
-    expect(listedResources).toHaveLength(500);
+    expect(
+      await ctx.tMaker.query(api.catalog.resources.listResources, {
+        organizationId,
+      }),
+    ).toHaveLength(500);
   });
 });
 
@@ -1652,25 +1271,17 @@ describe("Catalog review: publishing discovery", () => {
         });
       }
     });
-    await ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
+    await createEventType(ctx, {
       organizationId,
       name: "Visible Public",
-      slug: "visible-public",
-      description: "public",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 5,
       visibility: "public",
     });
 
-    const org = await ctx.t.query(
-      api.publishing.discovery.getPublicOrganization,
-      { orgSlug: "discovery-private-lab" },
-    );
-    expect(org).toMatchObject({
-      publicEventTypeCount: 1,
-      truncated: false,
-    });
+    expect(
+      await ctx.t.query(api.publishing.discovery.getPublicOrganization, {
+        orgSlug: "discovery-private-lab",
+      }),
+    ).toMatchObject({ publicEventTypeCount: 1, truncated: false });
     const listed = await ctx.t.query(
       api.publishing.discovery.listPublicEventTypes,
       { orgSlug: "discovery-private-lab" },
@@ -1685,24 +1296,15 @@ describe("Catalog review: publishing discovery", () => {
   test("cancelled occurrences no longer displace scheduled ones in detail or list", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Discovery Cancelled Lab");
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Cancelled Flood Event",
-        slug: "cancelled-flood-event",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-      },
-    );
-    const start = nextMonday9am();
-    const scheduledId = await makePublicOccurrence(
+    const eventTypeId = await createEventType(ctx, {
+      organizationId,
+      name: "Cancelled Flood Event",
+    });
+    const scheduledId = await makeOccurrence(
       ctx,
       organizationId,
       eventTypeId,
-      start,
+      nextMonday9am(),
     );
     const scheduledDoc = await ctx.t.run((c) =>
       c.db.get("occurrences", scheduledId),
@@ -1716,7 +1318,7 @@ describe("Catalog review: publishing discovery", () => {
           eventSeriesId: scheduledDoc.eventSeriesId,
           eventTypeId,
           startsAt: now + 1000 + i,
-          endsAt: now + HOUR + 1000 + i,
+          endsAt: now + HOUR_MS + 1000 + i,
           capacity: 5,
           registeredCount: 0,
           status: "cancelled",
@@ -1760,58 +1362,40 @@ describe("Catalog review: publishing discovery", () => {
   test("includePast separates past/future windows and truncates explicitly at caps", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Discovery Past Lab");
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Past Flood Event",
-        slug: "past-flood-event",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-      },
-    );
+    const eventTypeId = await createEventType(ctx, {
+      organizationId,
+      name: "Past Flood Event",
+    });
     const seriesId = await ctx.t.run((c) =>
       c.db.insert("eventSeries", {
         organizationId,
         eventTypeId,
-        firstStartTime: Date.now() - DAY,
-        firstEndTime: Date.now() - DAY + HOUR,
+        firstStartTime: Date.now() - DAY_MS,
+        firstEndTime: Date.now() - DAY_MS + HOUR_MS,
         mode: "single",
         status: "active",
       }),
     );
     const now = Date.now();
-    const futureStartsAt = now + 2 * DAY;
+    const futureStartsAt = now + 2 * DAY_MS;
     await ctx.t.run(async (c) => {
-      for (let i = 0; i < 1005; i++) {
-        const startsAt = now - 5 * DAY - i * 60_000;
-        await c.db.insert("occurrences", {
+      const insertOcc = (startsAt: number) =>
+        c.db.insert("occurrences", {
           organizationId,
           eventSeriesId: seriesId,
           eventTypeId,
           startsAt,
-          endsAt: startsAt + HOUR,
+          endsAt: startsAt + HOUR_MS,
           capacity: 5,
           registeredCount: 0,
           status: "scheduled",
           resourceIds: [],
           materialIds: [],
         });
+      for (let i = 0; i < 1005; i++) {
+        await insertOcc(now - 5 * DAY_MS - i * 60_000);
       }
-      await c.db.insert("occurrences", {
-        organizationId,
-        eventSeriesId: seriesId,
-        eventTypeId,
-        startsAt: futureStartsAt,
-        endsAt: futureStartsAt + HOUR,
-        capacity: 5,
-        registeredCount: 0,
-        status: "scheduled",
-        resourceIds: [],
-        materialIds: [],
-      });
+      await insertOcc(futureStartsAt);
     });
 
     const withPast = await ctx.t.query(
@@ -1853,58 +1437,48 @@ describe("Catalog review: publishing discovery", () => {
         });
       }
     });
-    const org = await ctx.t.query(
-      api.publishing.discovery.getPublicOrganization,
-      { orgSlug: "discovery-type-cap-lab" },
-    );
-    // Filter-then-count over the bounded look-ahead set (500-row page + 1
-    // look-ahead row); `truncated` signals rows beyond that scan window.
-    expect(org).toMatchObject({ publicEventTypeCount: 501, truncated: true });
+    expect(
+      await ctx.t.query(api.publishing.discovery.getPublicOrganization, {
+        orgSlug: "discovery-type-cap-lab",
+      }),
+    ).toMatchObject({ publicEventTypeCount: 501, truncated: true });
     const listed = await ctx.t.query(
       api.publishing.discovery.listPublicEventTypes,
       { orgSlug: "discovery-type-cap-lab", limit: 10 },
     );
     expect(listed).toHaveLength(10);
     expect(listed.every((row) => row.truncated === true)).toBe(true);
-    const ical = await ctx.t.query(
-      api.publishing.discovery.getPublicEventIcal,
-      { orgSlug: "discovery-type-cap-lab" },
-    );
-    expect(ical.truncated).toBe(true);
+    expect(
+      (
+        await ctx.t.query(api.publishing.discovery.getPublicEventIcal, {
+          orgSlug: "discovery-type-cap-lab",
+        })
+      ).truncated,
+    ).toBe(true);
 
     const upcomingOrg = await createOrg(ctx, "Discovery Upcoming Cap Lab");
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId: upcomingOrg,
-        name: "Many Upcoming",
-        slug: "many-upcoming",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-      },
-    );
-    const seriesId = await ctx.t.run((c) =>
-      c.db.insert("eventSeries", {
-        organizationId: upcomingOrg,
-        eventTypeId,
-        firstStartTime: Date.now() + DAY,
-        firstEndTime: Date.now() + DAY + HOUR,
-        mode: "single",
-        status: "active",
-      }),
-    );
+    const eventTypeId = await createEventType(ctx, {
+      organizationId: upcomingOrg,
+      name: "Many Upcoming",
+    });
     const now = Date.now();
     await ctx.t.run(async (c) => {
+      const seriesId = await c.db.insert("eventSeries", {
+        organizationId: upcomingOrg,
+        eventTypeId,
+        firstStartTime: now + DAY_MS,
+        firstEndTime: now + DAY_MS + HOUR_MS,
+        mode: "single",
+        status: "active",
+      });
       for (let i = 0; i < 55; i++) {
-        const startsAt = now + DAY + i * HOUR;
+        const startsAt = now + DAY_MS + i * HOUR_MS;
         await c.db.insert("occurrences", {
           organizationId: upcomingOrg,
           eventSeriesId: seriesId,
           eventTypeId,
           startsAt,
-          endsAt: startsAt + HOUR,
+          endsAt: startsAt + HOUR_MS,
           capacity: 5,
           registeredCount: 0,
           status: "scheduled",
@@ -1964,14 +1538,11 @@ describe("Catalog review: publishing discovery", () => {
         );
         expect(listed.map((row) => row.slug)).toEqual(["clean-visible"]);
         expect(listed[0]?.truncated).toBe(false);
-        const org = await ctx.t.query(
-          api.publishing.discovery.getPublicOrganization,
-          { orgSlug: "discovery-moderation-cap" },
-        );
-        expect(org).toMatchObject({
-          publicEventTypeCount: 1,
-          truncated: false,
-        });
+        expect(
+          await ctx.t.query(api.publishing.discovery.getPublicOrganization, {
+            orgSlug: "discovery-moderation-cap",
+          }),
+        ).toMatchObject({ publicEventTypeCount: 1, truncated: false });
       },
     );
   });
@@ -1979,66 +1550,41 @@ describe("Catalog review: publishing discovery", () => {
   test("iCal uses bounded visible org window: excludes cancelled/private/out-of-horizon", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Ical Review Lab");
-    const { eventTypeId: publicTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Ical Public",
-        slug: "ical-public",
-        description: "public",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        visibility: "public",
-      },
-    );
-    const { eventTypeId: privateTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Ical Private",
-        slug: "ical-private",
-        description: "private",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        visibility: "private",
-      },
-    );
-    const publicSeries = await ctx.t.run((c) =>
-      c.db.insert("eventSeries", {
-        organizationId,
-        eventTypeId: publicTypeId,
-        firstStartTime: Date.now() + DAY,
-        firstEndTime: Date.now() + DAY + HOUR,
-        mode: "single",
-        status: "active",
-      }),
-    );
-    const privateSeries = await ctx.t.run((c) =>
-      c.db.insert("eventSeries", {
-        organizationId,
-        eventTypeId: privateTypeId,
-        firstStartTime: Date.now() + DAY,
-        firstEndTime: Date.now() + DAY + HOUR,
-        mode: "single",
-        status: "active",
-      }),
-    );
+    const publicTypeId = await createEventType(ctx, {
+      organizationId,
+      name: "Ical Public",
+      visibility: "public",
+    });
+    const privateTypeId = await createEventType(ctx, {
+      organizationId,
+      name: "Ical Private",
+      visibility: "private",
+    });
     const now = Date.now();
     const occurrences = await ctx.t.run(async (c) => {
-      const insert = async (
+      const insertSeries = (eventTypeId: Id<"eventTypes">) =>
+        c.db.insert("eventSeries", {
+          organizationId,
+          eventTypeId,
+          firstStartTime: now + DAY_MS,
+          firstEndTime: now + DAY_MS + HOUR_MS,
+          mode: "single",
+          status: "active",
+        });
+      const publicSeries = await insertSeries(publicTypeId);
+      const privateSeries = await insertSeries(privateTypeId);
+      const insert = (
         eventTypeId: Id<"eventTypes">,
         eventSeriesId: Id<"eventSeries">,
         startsAt: number,
-        status: "scheduled" | "cancelled",
+        status: "scheduled" | "cancelled" = "scheduled",
       ) =>
-        await c.db.insert("occurrences", {
+        c.db.insert("occurrences", {
           organizationId,
           eventSeriesId,
           eventTypeId,
           startsAt,
-          endsAt: startsAt + HOUR,
+          endsAt: startsAt + HOUR_MS,
           capacity: 5,
           registeredCount: 0,
           status,
@@ -2046,31 +1592,16 @@ describe("Catalog review: publishing discovery", () => {
           materialIds: [],
         });
       return {
-        first: await insert(publicTypeId, publicSeries, now + DAY, "scheduled"),
-        second: await insert(
-          publicTypeId,
-          publicSeries,
-          now + 2 * DAY,
-          "scheduled",
-        ),
+        first: await insert(publicTypeId, publicSeries, now + DAY_MS),
+        second: await insert(publicTypeId, publicSeries, now + 2 * DAY_MS),
         cancelled: await insert(
           publicTypeId,
           publicSeries,
-          now + 3 * DAY,
+          now + 3 * DAY_MS,
           "cancelled",
         ),
-        outside: await insert(
-          publicTypeId,
-          publicSeries,
-          now + 100 * DAY,
-          "scheduled",
-        ),
-        privateOcc: await insert(
-          privateTypeId,
-          privateSeries,
-          now + DAY,
-          "scheduled",
-        ),
+        outside: await insert(publicTypeId, publicSeries, now + 100 * DAY_MS),
+        privateOcc: await insert(privateTypeId, privateSeries, now + DAY_MS),
       };
     });
 
@@ -2081,16 +1612,17 @@ describe("Catalog review: publishing discovery", () => {
     expect(feed.filename).toBe("ical-review-lab.ics");
     expect(feed.truncated).toBe(false);
     expect(feed.ics.match(/BEGIN:VEVENT/g)?.length).toBe(2);
-    expect(feed.ics).toContain(
-      `UID:ical-review-lab.ical-public.${occurrences.first}`,
-    );
-    expect(feed.ics).toContain(
-      `UID:ical-review-lab.ical-public.${occurrences.second}`,
-    );
-    expect(feed.ics).not.toContain(String(occurrences.cancelled));
-    expect(feed.ics).not.toContain(String(occurrences.outside));
-    expect(feed.ics).not.toContain(String(occurrences.privateOcc));
-    expect(feed.ics).not.toContain("Ical Private");
+    for (const id of [occurrences.first, occurrences.second]) {
+      expect(feed.ics).toContain(`UID:ical-review-lab.ical-public.${id}`);
+    }
+    for (const hidden of [
+      String(occurrences.cancelled),
+      String(occurrences.outside),
+      String(occurrences.privateOcc),
+      "Ical Private",
+    ]) {
+      expect(feed.ics).not.toContain(hidden);
+    }
 
     const singleFeed = await ctx.t.query(
       api.publishing.discovery.getPublicEventIcal,
@@ -2112,103 +1644,56 @@ describe("Catalog review: reporting staff tiers", () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Reporting Review Lab");
     const otherOrg = await createOrg(ctx, "Reporting Review Other");
-    const aeraId = await profileIdBySubject(ctx.t, "2");
-    const harleyId = await profileIdBySubject(ctx.t, "1");
-    const staff = await createActor(
+    const staff = await createExtraUser(
       ctx,
       "reporting-staff",
       "Reporting Staff",
       "reporting-staff@example.test",
+      { privileges: [] },
     );
-    await addMembership(ctx, organizationId, staff.id, "staff");
-    await addMembership(ctx, organizationId, harleyId, "member");
+    await addMember(ctx, organizationId, staff.id, "staff");
+    await addMember(ctx, organizationId, ctx.harleyId, "member");
 
-    // Platform admin outside the organization is still blocked by membership.
-    for (const call of [
-      () =>
-        ctx.tAera.query(api.reporting.exports.getOrgAnalyticsSummary, {
-          organizationId: otherOrg,
-        }),
-      () =>
-        ctx.tAera.query(api.reporting.exports.exportBookingsCsv, {
-          organizationId: otherOrg,
-        }),
-      () =>
-        ctx.tAera.query(api.reporting.exports.exportPaymentsCsv, {
-          organizationId: otherOrg,
-        }),
-    ]) {
-      await expect(call()).rejects.toThrow(/Not a member/);
+    const callAll = (
+      actor: Pick<Ctx["t"], "query">,
+      orgId: Id<"organizations">,
+    ) => [
+      actor.query(api.reporting.exports.getOrgAnalyticsSummary, {
+        organizationId: orgId,
+      }),
+      actor.query(api.reporting.exports.exportBookingsCsv, {
+        organizationId: orgId,
+      }),
+      actor.query(api.reporting.exports.exportPaymentsCsv, {
+        organizationId: orgId,
+      }),
+    ];
+
+    for (const p of callAll(ctx.tAera, otherOrg)) {
+      await expect(p).rejects.toThrow(/Not a member/);
     }
 
-    // Platform-admin org member (plain membership role) is allowed.
-    await addMembership(ctx, organizationId, aeraId, "member");
-    for (const call of [
-      () =>
-        ctx.tAera.query(api.reporting.exports.getOrgAnalyticsSummary, {
-          organizationId,
-        }),
-      () =>
-        ctx.tAera.query(api.reporting.exports.exportBookingsCsv, {
-          organizationId,
-        }),
-      () =>
-        ctx.tAera.query(api.reporting.exports.exportPaymentsCsv, {
-          organizationId,
-        }),
-    ]) {
-      await expect(call()).resolves.toBeDefined();
+    await addMember(ctx, organizationId, ctx.aeraId, "member");
+    for (const p of callAll(ctx.tAera, organizationId)) {
+      await expect(p).resolves.toBeDefined();
     }
 
-    // Staff role allowed.
-    const staffSummary = await staff.t.query(
-      api.reporting.exports.getOrgAnalyticsSummary,
-      { organizationId },
+    const [staffSummary, staffBookings, staffPayments] = await Promise.all(
+      callAll(staff.t, organizationId),
     );
-    expect(staffSummary.totalBookings).toBe(0);
-    const staffBookings = await staff.t.query(
-      api.reporting.exports.exportBookingsCsv,
-      { organizationId },
+    expect((staffSummary as { totalBookings: number }).totalBookings).toBe(0);
+    expect((staffBookings as { filename: string }).filename).toBe(
+      `bookings-${organizationId}.csv`,
     );
-    expect(staffBookings.filename).toBe(`bookings-${organizationId}.csv`);
-    const staffPayments = await staff.t.query(
-      api.reporting.exports.exportPaymentsCsv,
-      { organizationId },
+    expect((staffPayments as { filename: string }).filename).toBe(
+      `payments-${organizationId}.csv`,
     );
-    expect(staffPayments.filename).toBe(`payments-${organizationId}.csv`);
 
-    // Plain member denied all three.
-    await expect(
-      ctx.tHarley.query(api.reporting.exports.getOrgAnalyticsSummary, {
-        organizationId,
-      }),
-    ).rejects.toThrow(/insufficient-role/);
-    await expect(
-      ctx.tHarley.query(api.reporting.exports.exportBookingsCsv, {
-        organizationId,
-      }),
-    ).rejects.toThrow(/insufficient-role/);
-    await expect(
-      ctx.tHarley.query(api.reporting.exports.exportPaymentsCsv, {
-        organizationId,
-      }),
-    ).rejects.toThrow(/insufficient-role/);
-
-    // Anonymous denied.
-    await expect(
-      ctx.t.query(api.reporting.exports.getOrgAnalyticsSummary, {
-        organizationId,
-      }),
-    ).rejects.toThrow(/Unauthenticated/);
-    await expect(
-      ctx.t.query(api.reporting.exports.exportBookingsCsv, {
-        organizationId,
-      }),
-    ).rejects.toThrow(/Unauthenticated/);
-    await expect(
-      ctx.t.query(api.reporting.exports.exportPaymentsCsv, {
-        organizationId,
-      }),
-    ).rejects.toThrow(/Unauthenticated/);
+    for (const p of callAll(ctx.tHarley, organizationId)) {
+      await expect(p).rejects.toThrow(/insufficient-role/);
+    }
+    for (const p of callAll(ctx.t, organizationId)) {
+      await expect(p).rejects.toThrow(/Unauthenticated/);
+    }
   });
 });

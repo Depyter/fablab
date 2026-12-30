@@ -3,93 +3,18 @@ import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { getStaffInboxFilesAttentionProjection } from "../convex/filesGateway/service";
 import {
-  flushScheduledFunctions,
-  resolveTestSubject,
-  setupUsers,
-} from "./helper";
+  auditActions,
+  createExtraUser,
+  createOrg,
+  getFile,
+  insertFile as insertFileRow,
+  inviteMember,
+  profileIdBySubject,
+  storeBlob,
+} from "./fixtures";
+import { flushScheduledFunctions, setupUsers } from "./helper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-
-async function profileIdBySubject(
-  t: Ctx["t"],
-  subject: string,
-): Promise<Id<"userProfile">> {
-  const id = await t.run(async (ctx) => {
-    const profile = await ctx.db
-      .query("userProfile")
-      .withIndex("by_userId", (q) =>
-        q.eq("userId", resolveTestSubject(t, subject)),
-      )
-      .first();
-    return profile?._id;
-  });
-  if (!id) throw new Error(`no profile for subject ${subject}`);
-  return id;
-}
-
-async function createExtraUser(
-  ctx: Ctx,
-  userId: string,
-  name: string,
-  email: string,
-) {
-  const profileId = await ctx.t.run(async (c) =>
-    c.db.insert("userProfile", {
-      userId,
-      name,
-      email,
-      privileges: [],
-      accountStatus: "active",
-    }),
-  );
-  return {
-    id: profileId,
-    t: ctx.t.withIdentity({ subject: userId, name }),
-  };
-}
-
-async function createOrg(
-  ctx: Ctx,
-  name: string,
-  owner: Ctx["tMaker"] | Ctx["tAera"] = ctx.tMaker,
-): Promise<Id<"organizations">> {
-  const created = await owner.mutation(
-    api.identity.organizations.createOrganization,
-    { name },
-  );
-  return created.organizationId as Id<"organizations">;
-}
-
-async function inviteAs(
-  _inviter: Ctx["tMaker"],
-  organizationId: Id<"organizations">,
-  email: string,
-  role: "member" | "staff",
-  _accepter: ReturnType<Ctx["t"]["withIdentity"]>,
-) {
-  // Fixture membership: these tests exercise files moderation/admin behavior,
-  // not Better Auth invitation acceptance.
-  await _inviter.run(async (c) => {
-    const profiles = await c.db.query("userProfile").collect();
-    const profile = profiles.find(
-      (p) => p.email.trim().toLowerCase() === email.trim().toLowerCase(),
-    );
-    if (!profile) throw new Error(`profile missing for ${email}`);
-    const existing = await c.db
-      .query("memberships")
-      .withIndex("by_org_user", (q) =>
-        q.eq("organizationId", organizationId).eq("userProfileId", profile._id),
-      )
-      .first();
-    if (existing) return;
-    await c.db.insert("memberships", {
-      organizationId,
-      userProfileId: profile._id,
-      role,
-      status: "active",
-    });
-  });
-}
 
 async function insertFile(
   t: Ctx["t"],
@@ -103,27 +28,22 @@ async function insertFile(
     moderatedAt?: number;
   },
 ): Promise<Id<"fileRecords">> {
-  return await t.run(async (ctx) => {
-    const storageId = await ctx.storage.store(
-      new Blob([args.name], { type: "image/png" }),
-    );
-    return await ctx.db.insert("fileRecords", {
-      ...(args.organizationId ? { organizationId: args.organizationId } : {}),
-      storageId,
-      originalName: args.name,
-      mimeType: "image/png",
-      status:
-        args.status ??
-        (args.moderationStatus === "flagged" ? "flagged" : "pending"),
-      moderationStatus: args.moderationStatus,
-      ...(args.moderationCategories
-        ? { moderationCategories: args.moderationCategories }
-        : {}),
-      ...(args.moderatedAt !== undefined
-        ? { moderatedAt: args.moderatedAt }
-        : {}),
-      uploadedBy: args.uploadedBy,
-    });
+  const storageId = await storeBlob(t, args.name, "image/png");
+  return await insertFileRow(t, {
+    ...(args.organizationId ? { organizationId: args.organizationId } : {}),
+    storageId,
+    originalName: args.name,
+    status:
+      args.status ??
+      (args.moderationStatus === "flagged" ? "flagged" : "pending"),
+    moderationStatus: args.moderationStatus,
+    ...(args.moderationCategories
+      ? { moderationCategories: args.moderationCategories }
+      : {}),
+    ...(args.moderatedAt !== undefined
+      ? { moderatedAt: args.moderatedAt }
+      : {}),
+    uploadedBy: args.uploadedBy,
   });
 }
 
@@ -134,20 +54,14 @@ async function setupQueue() {
   const ownerId = await profileIdBySubject(ctx.t, "3");
   const aeraId = await profileIdBySubject(ctx.t, "2");
   const harleyId = await profileIdBySubject(ctx.t, "1");
-  await inviteAs(
-    ctx.tMaker,
-    orgA,
-    "delivered+harley@resend.dev",
-    "member",
-    ctx.tHarley,
-  );
+  await inviteMember(ctx, orgA, "delivered+harley@resend.dev", "member");
   const staff = await createExtraUser(
     ctx,
     "staff1",
     "Staff One",
     "staff1@example.test",
   );
-  await inviteAs(ctx.tMaker, orgA, "staff1@example.test", "staff", staff.t);
+  await inviteMember(ctx, orgA, "staff1@example.test", "staff");
   const outsider = await createExtraUser(
     ctx,
     "outsider1",
@@ -228,9 +142,7 @@ describe("filesGateway/admin moderation queue", () => {
 
     const rows = await staff.t.query(
       api.filesGateway.admin.listModeratableFiles,
-      {
-        organizationId: orgA,
-      },
+      { organizationId: orgA },
     );
     const ids = rows.map((r) => r.fileId);
     expect(ids).toContain(flaggedId);
@@ -355,32 +267,20 @@ describe("filesGateway/admin moderation queue", () => {
     );
     expect(result).toEqual({ fileId: skippedId, scheduled: true });
 
-    const auditRows = await ctx.t.run(async (c) => {
-      const rows = await c.db
-        .query("auditEvents")
-        .withIndex("by_org", (q) => q.eq("organizationId", orgA))
-        .collect();
-      return rows.filter(
-        (row) =>
-          row.action === "files.moderationRetryScheduled" &&
-          row.targetId === skippedId,
-      );
-    });
+    const auditRows = (await auditActions(ctx.t, orgA)).filter(
+      (row) =>
+        row.action === "files.moderationRetryScheduled" &&
+        row.targetId === skippedId,
+    );
     expect(auditRows).toHaveLength(1);
 
-    const afterRetry = await ctx.t.run(async (c) =>
-      c.db.get("fileRecords", skippedId),
-    );
+    const afterRetry = await getFile(ctx.t, skippedId);
     expect(afterRetry?.moderationStatus).toBe("pending");
     expect(afterRetry?.moderatedAt).toBeUndefined();
     expect(afterRetry?.moderationCategories).toBeUndefined();
 
-    // The scheduled moderateFileRecord run re-moderates; without an
-    // OPENAI_API_KEY in tests it lands back on skipped.
     await flushScheduledFunctions(ctx.t);
-    const afterFlush = await ctx.t.run(async (c) =>
-      c.db.get("fileRecords", skippedId),
-    );
+    const afterFlush = await getFile(ctx.t, skippedId);
     expect(afterFlush?.moderationStatus).toBe("skipped");
 
     await expect(
@@ -389,14 +289,12 @@ describe("filesGateway/admin moderation queue", () => {
         fileId: flaggedId,
       }),
     ).rejects.toThrow(/Flagged files cannot be re-moderated/);
-
     await expect(
       staff.t.mutation(api.filesGateway.admin.retryFileModeration, {
         organizationId: orgA,
         fileId: otherOrgId,
       }),
     ).rejects.toThrow(/File not found in this organization/);
-
     await expect(
       staff.t.mutation(api.filesGateway.admin.retryFileModeration, {
         organizationId: orgA,
@@ -417,8 +315,7 @@ describe("filesGateway/admin moderation queue", () => {
   });
 
   test("newest pending files surface first even beyond the 300-row candidate scan", async () => {
-    const queue = await setupQueue();
-    const { ctx, orgA, staff } = queue;
+    const { ctx, orgA, staff } = await setupQueue();
     const ownerId = await profileIdBySubject(ctx.t, "3");
 
     await ctx.t.run(async (c) => {
@@ -444,8 +341,7 @@ describe("filesGateway/admin moderation queue", () => {
     );
     expect(rows).toHaveLength(100);
     expect(rows[0]?.originalName).toBe("bulk-304.png");
-    const names = rows.map((r) => r.originalName);
-    expect(names).toContain("bulk-300.png");
+    expect(rows.map((r) => r.originalName)).toContain("bulk-300.png");
   });
 
   test("untagged uploads are visible only to staff of the uploader's default active organization (N1)", async () => {
@@ -459,20 +355,18 @@ describe("filesGateway/admin moderation queue", () => {
       "Multi Org Uploader",
       "multi-org-uploader@example.test",
     );
-    await inviteAs(
-      ctx.tMaker,
+    await inviteMember(
+      ctx,
       defaultOrg,
       "multi-org-uploader@example.test",
       "member",
-      uploader.t,
     );
     await new Promise((resolve) => setTimeout(resolve, 5));
-    await inviteAs(
-      ctx.tMaker,
+    await inviteMember(
+      ctx,
       otherOrg,
       "multi-org-uploader@example.test",
       "member",
-      uploader.t,
     );
 
     const defaultStaff = await createExtraUser(
@@ -481,12 +375,11 @@ describe("filesGateway/admin moderation queue", () => {
       "Default Staff",
       "default-org-staff@example.test",
     );
-    await inviteAs(
-      ctx.tMaker,
+    await inviteMember(
+      ctx,
       defaultOrg,
       "default-org-staff@example.test",
       "staff",
-      defaultStaff.t,
     );
     const otherStaff = await createExtraUser(
       ctx,
@@ -494,21 +387,8 @@ describe("filesGateway/admin moderation queue", () => {
       "Other Staff",
       "other-org-staff@example.test",
     );
-    await inviteAs(
-      ctx.tMaker,
-      otherOrg,
-      "other-org-staff@example.test",
-      "staff",
-      otherStaff.t,
-    );
-    // Platform admin with explicit membership in the non-default org.
-    await inviteAs(
-      ctx.tMaker,
-      otherOrg,
-      "delivered+aera@resend.dev",
-      "staff",
-      ctx.tAera,
-    );
+    await inviteMember(ctx, otherOrg, "other-org-staff@example.test", "staff");
+    await inviteMember(ctx, otherOrg, "delivered+aera@resend.dev", "staff");
 
     const uploadId = await insertFile(ctx.t, {
       uploadedBy: uploader.id,
@@ -516,37 +396,28 @@ describe("filesGateway/admin moderation queue", () => {
       moderationStatus: "pending",
     });
 
-    // Non-default org staff cannot see the untagged upload.
     expect(
       await otherStaff.t.query(api.filesGateway.admin.listModeratableFiles, {
         organizationId: otherOrg,
       }),
     ).toEqual([]);
-
-    // Default org staff sees it.
     const defaultRows = await defaultStaff.t.query(
       api.filesGateway.admin.listModeratableFiles,
       { organizationId: defaultOrg },
     );
     expect(defaultRows.map((row) => row.fileId)).toContain(uploadId);
-
-    // Platform-admins follow the same uploader default-org scope for untagged
-    // uploads; they cannot browse or adopt another org's untagged upload.
     const adminRows = await ctx.tAera.query(
       api.filesGateway.admin.listModeratableFiles,
       { organizationId: otherOrg },
     );
     expect(adminRows.map((row) => row.fileId)).not.toContain(uploadId);
 
-    // Uploader resolves its own untagged file through the gateway status API.
     const uploaderStatuses = await uploader.t.query(
       api.filesGateway.files.getFileStatuses,
       { fileIds: [uploadId] },
     );
     expect(uploaderStatuses.map((row) => row.fileId)).toEqual([uploadId]);
 
-    // Archiving the default org promotes the next active org to default, so
-    // staff of that org now see the untagged upload.
     await ctx.tMaker.mutation(api.identity.organizations.archiveOrganization, {
       organizationId: defaultOrg,
     });
@@ -583,24 +454,15 @@ describe("filesGateway/admin moderation queue", () => {
       { organizationId: orgA, fileId: failedId },
     );
     expect(retried).toEqual({ fileId: failedId, scheduled: true });
-    const afterRetry = await ctx.t.run((c) =>
-      c.db.get("fileRecords", failedId),
-    );
+    const afterRetry = await getFile(ctx.t, failedId);
     expect(afterRetry?.moderationStatus).toBe("pending");
     expect(afterRetry?.moderatedAt).toBeUndefined();
     expect(afterRetry?.moderationCategories).toBeUndefined();
 
     await flushScheduledFunctions(ctx.t);
-    const afterFlush = await ctx.t.run((c) =>
-      c.db.get("fileRecords", failedId),
-    );
+    const afterFlush = await getFile(ctx.t, failedId);
     expect(afterFlush?.moderationStatus).toBe("skipped");
-    const audits = await ctx.t.run(async (c) =>
-      c.db
-        .query("auditEvents")
-        .withIndex("by_org", (q) => q.eq("organizationId", orgA))
-        .collect(),
-    );
+    const audits = await auditActions(ctx.t, orgA);
     expect(
       audits.find(
         (row) =>
@@ -655,7 +517,6 @@ describe("filesGateway/admin moderation queue", () => {
     );
     expect(over.countsCapped).toBe(true);
     expect(over.truncated).toBe(true);
-    // Bounded sample keeps at most scanLimit rows.
     expect(over.flaggedCount).toBe(2);
   });
 

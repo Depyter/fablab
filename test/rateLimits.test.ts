@@ -1,66 +1,34 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { api } from "../convex/_generated/api";
-import type { Id } from "../convex/_generated/dataModel";
-import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
+import {
+  addMember,
+  createEventType,
+  createExtraUser,
+  createOrg,
+  HOUR_MS as HOUR,
+  insertFile,
+  nextMonday9am,
+  storeBlob,
+} from "./fixtures";
 import { flushScheduledFunctions, setupUsers } from "./helper";
 import { enableUnmoderatedTextForTests } from "./testEnv";
 
 enableUnmoderatedTextForTests();
 
-const HOUR = 3_600_000;
-const DAY = 86_400_000;
-
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-
-function nextMonday9am(offsetMinutes = 480): number {
-  const today = startOfDayWithOffset(Date.now(), offsetMinutes);
-  const dow = weekdayWithOffset(today, offsetMinutes);
-  const diff = (1 - dow + 7) % 7;
-  let candidate = today + diff * DAY + 9 * HOUR;
-  if (candidate <= Date.now()) candidate += 7 * DAY;
-  return candidate;
-}
-
-async function createOrg(ctx: Ctx, name: string): Promise<Id<"organizations">> {
-  const created = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
-    { name },
-  );
-  return created.organizationId as Id<"organizations">;
-}
-
-async function createExtraUser(
-  ctx: Ctx,
-  userId: string,
-  name: string,
-  email: string,
-) {
-  const id = await ctx.t.run((c) =>
-    c.db.insert("userProfile", {
-      userId,
-      name,
-      email,
-      privileges: [],
-      accountStatus: "active",
-    }),
-  );
-  return { id, t: ctx.t.withIdentity({ subject: userId, name }) };
-}
-
-async function addMember(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  userProfileId: Id<"userProfile">,
-  role: "member" | "staff" = "member",
-) {
-  await ctx.t.run((c) =>
-    c.db.insert("memberships", {
-      organizationId,
-      userProfileId,
-      role,
-      status: "active",
-    }),
-  );
+async function burst(fn: (index: number) => Promise<unknown>) {
+  let allowed = 0;
+  let limited = 0;
+  for (let i = 0; i < 30; i++) {
+    try {
+      await fn(i);
+      allowed++;
+    } catch (error) {
+      limited++;
+      expect(String(error)).toMatch(/rate|RateLimited|limit/i);
+    }
+  }
+  expect(allowed).toBeGreaterThan(0);
+  expect(limited).toBeGreaterThan(0);
 }
 
 describe("per-endpoint rate limit buckets", () => {
@@ -93,18 +61,10 @@ describe("per-endpoint rate limit buckets", () => {
     await addMember(ctx, organizationId, u2.id);
     await addMember(ctx, organizationId, staff.id, "staff");
 
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Transfer Rate Class",
-        slug: "transfer-rate-class",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-      },
-    );
+    const eventTypeId = await createEventType(ctx, organizationId, {
+      name: "Transfer Rate Class",
+      slug: "transfer-rate-class",
+    });
     const start = nextMonday9am();
     const { occurrenceId } = await ctx.tMaker.mutation(
       api.events.occurrences.createOccurrence,
@@ -147,18 +107,10 @@ describe("per-endpoint rate limit buckets", () => {
       "rl-fb@example.test",
     );
     await addMember(ctx, organizationId, limiter.id);
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Feedback Rate Class",
-        slug: "feedback-rate-class",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-      },
-    );
+    const eventTypeId = await createEventType(ctx, organizationId, {
+      name: "Feedback Rate Class",
+      slug: "feedback-rate-class",
+    });
     const start = nextMonday9am();
     for (let i = 0; i < 6; i++) {
       const { occurrenceId } = await ctx.tMaker.mutation(
@@ -204,18 +156,10 @@ describe("per-endpoint rate limit buckets", () => {
   test("sendAnnouncement enforces per-sender token bucket capacity 20", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Announce Rate Org");
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Announce Rate Class",
-        slug: "announce-rate-class",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-      },
-    );
+    const eventTypeId = await createEventType(ctx, organizationId, {
+      name: "Announce Rate Class",
+      slug: "announce-rate-class",
+    });
     const start = nextMonday9am();
     const { occurrenceId } = await ctx.tMaker.mutation(
       api.events.occurrences.createOccurrence,
@@ -250,20 +194,15 @@ describe("per-endpoint rate limit buckets", () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Retry File Rate Org");
     vi.useFakeTimers();
-    const fileId = await ctx.t.run(async (c) => {
-      const storageId = await c.storage.store(
-        new Blob(["retry"], { type: "image/png" }),
-      );
-      return await c.db.insert("fileRecords", {
-        organizationId,
-        storageId,
-        originalName: "retry.png",
-        mimeType: "image/png",
-        status: "pending",
-        moderationStatus: "failed",
-        moderationCategories: "moderation-unavailable",
-        uploadedBy: ctx.makerId,
-      });
+    const storageId = await storeBlob(ctx.t, "retry", "image/png");
+    const fileId = await insertFile(ctx.t, {
+      organizationId,
+      storageId,
+      originalName: "retry.png",
+      status: "pending",
+      moderationStatus: "failed",
+      moderationCategories: "moderation-unavailable",
+      uploadedBy: ctx.makerId,
     });
 
     for (let i = 0; i < 5; i++) {
@@ -296,46 +235,25 @@ describe("per-endpoint rate limit buckets", () => {
       },
     );
 
-    let resourceAllowed = 0;
-    let resourceLimited = 0;
-    for (let i = 0; i < 30; i++) {
-      try {
-        await ctx.tMaker.mutation(api.catalog.resources.createResource, {
-          organizationId,
-          name: `Rate Resource ${i}`,
-          category: "room",
-          type: "space",
-          description: "x",
-          quantityTotal: 1,
-        });
-        resourceAllowed++;
-      } catch (error) {
-        resourceLimited++;
-        expect(String(error)).toMatch(/rate|RateLimited|limit/i);
-      }
-    }
-    expect(resourceAllowed).toBeGreaterThan(0);
-    expect(resourceLimited).toBeGreaterThan(0);
-
-    let stockAllowed = 0;
-    let stockLimited = 0;
-    for (let i = 0; i < 30; i++) {
-      try {
-        await ctx.tMaker.mutation(api.catalog.materials.adjustStock, {
-          organizationId,
-          materialId,
-          deltaMilli: 1,
-          reason: "adjustment",
-          referenceId: `stock-rate-${i}`,
-        });
-        stockAllowed++;
-      } catch (error) {
-        stockLimited++;
-        expect(String(error)).toMatch(/rate|RateLimited|limit/i);
-      }
-    }
-    expect(stockAllowed).toBeGreaterThan(0);
-    expect(stockLimited).toBeGreaterThan(0);
+    await burst((i) =>
+      ctx.tMaker.mutation(api.catalog.resources.createResource, {
+        organizationId,
+        name: `Rate Resource ${i}`,
+        category: "room",
+        type: "space",
+        description: "x",
+        quantityTotal: 1,
+      }),
+    );
+    await burst((i) =>
+      ctx.tMaker.mutation(api.catalog.materials.adjustStock, {
+        organizationId,
+        materialId,
+        deltaMilli: 1,
+        reason: "adjustment",
+        referenceId: `stock-rate-${i}`,
+      }),
+    );
     await flushScheduledFunctions(ctx.t);
   });
 
@@ -343,23 +261,13 @@ describe("per-endpoint rate limit buckets", () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "PriceBook Rate Org");
 
-    let bookAllowed = 0;
-    let bookLimited = 0;
-    for (let i = 0; i < 30; i++) {
-      try {
-        await ctx.tMaker.mutation(api.catalog.priceBooks.createPriceBook, {
-          organizationId,
-          name: `Rate Book ${i}`,
-          currency: "PHP",
-        });
-        bookAllowed++;
-      } catch (error) {
-        bookLimited++;
-        expect(String(error)).toMatch(/rate|RateLimited|limit/i);
-      }
-    }
-    expect(bookAllowed).toBeGreaterThan(0);
-    expect(bookLimited).toBeGreaterThan(0);
+    await burst((i) =>
+      ctx.tMaker.mutation(api.catalog.priceBooks.createPriceBook, {
+        organizationId,
+        name: `Rate Book ${i}`,
+        currency: "PHP",
+      }),
+    );
     await flushScheduledFunctions(ctx.t);
   });
 });

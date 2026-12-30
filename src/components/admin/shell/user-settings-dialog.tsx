@@ -19,36 +19,24 @@ import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { useIsMounted } from "@/hooks/use-is-mounted";
 import { authClient } from "@/lib/auth-client";
-
 export type UserSettingsProfile = FunctionReturnType<
   typeof api.identity.profiles.getMyProfile
 >;
-
 /** Sign out of Better Auth and reload so the signed-out gate renders. */
 export async function signOutAndReload(): Promise<void> {
-  try {
-    const result = await authClient.signOut();
-    if (result.error) {
-      toast.error("Couldn't sign out. Please try again.");
-      return;
-    }
+  const result = await authClient.signOut().catch(() => null);
+  if (result && !result.error) {
     window.location.reload();
-  } catch {
-    toast.error("Couldn't sign out. Please try again.");
+    return;
   }
+  toast.error("Couldn't sign out. Please try again.");
 }
-
 const THEME_OPTIONS = [
   { value: "light", label: "Light", icon: Sun },
   { value: "dark", label: "Dark", icon: Moon },
   { value: "system", label: "System", icon: Monitor },
 ] as const;
-
-/**
- * General user settings: account summary, theme preference (Light / Dark /
- * System via next-themes), and sign out. Opened from the sidebar user tile or
- * the mobile header avatar.
- */
+/** Account summary, appearance (light/dark/system), and sign out. */
 export function UserSettingsDialog({
   open,
   onOpenChange,
@@ -61,21 +49,15 @@ export function UserSettingsDialog({
   const { theme, setTheme } = useTheme();
   const mounted = useIsMounted();
   const [signingOut, setSigningOut] = useState(false);
-
   const activeTheme = mounted ? (theme ?? "system") : "system";
   const roleCaption = profile
     ? (profile.orgRole ?? profile.role).toUpperCase()
     : null;
-
   async function handleSignOut() {
     setSigningOut(true);
-    try {
-      await signOutAndReload();
-    } finally {
-      setSigningOut(false);
-    }
+    await signOutAndReload();
+    setSigningOut(false);
   }
-
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md">
@@ -85,7 +67,6 @@ export function UserSettingsDialog({
             Manage your account, appearance, and session.
           </DialogDescription>
         </DialogHeader>
-
         <div className="grid gap-5">
           {profile ? (
             <div className="flex items-center gap-3 rounded-2xl border border-border bg-muted/30 p-3">
@@ -114,7 +95,6 @@ export function UserSettingsDialog({
               ) : null}
             </div>
           ) : null}
-
           <fieldset className="grid gap-2">
             <legend className="text-sm font-medium">Appearance</legend>
             <p className="text-xs text-muted-foreground">
@@ -147,7 +127,6 @@ export function UserSettingsDialog({
             </RadioGroup>
           </fieldset>
         </div>
-
         <DialogFooter>
           <Button
             type="button"

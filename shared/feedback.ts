@@ -1,28 +1,13 @@
 // Pure validation for post-event feedback surveys.
-
 export const MAX_FEEDBACK_COMMENT_LENGTH = 2000;
-
-export interface FeedbackInput {
-  rating: unknown;
-  comment: unknown;
-}
-
-export interface FeedbackValue {
-  rating: number;
-  comment: string;
-}
-
-/**
- * Validates feedback payloads: integer rating in [1, 5], string comment up to
- * MAX_FEEDBACK_COMMENT_LENGTH characters. Throws on any invalid input rather
- * than coercing or truncating.
- */
-function isObjectInput(value: unknown): boolean {
+export type FeedbackInput = { rating: unknown; comment: unknown };
+export type FeedbackValue = { rating: number; comment: string };
+function isObjectInput(value: unknown): value is FeedbackInput {
   return typeof value === "object" && value !== null;
 }
-
 export function validateFeedback(input: FeedbackInput): FeedbackValue {
-  if (!isObjectInput(input)) {
+  const rawInput: unknown = input;
+  if (!isObjectInput(rawInput)) {
     throw new Error("feedback input must be an object");
   }
   const { rating, comment } = input;

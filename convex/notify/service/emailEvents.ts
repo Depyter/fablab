@@ -1,7 +1,4 @@
-// Resend delivery-event webhook domain service: owns `notificationDeliveries`
-// status/error patches and failure-class audit writes for verified Resend
-// email events. The internal mutation in ../emailEvents.ts stays a thin
-// validator wrapper over `processEmailEvent`.
+// Resend delivery-event service: notificationDeliveries status/error patches.
 import type { EmailEvent, EmailId } from "@convex-dev/resend";
 import type { MutationCtx } from "../../_generated/server";
 import { writeAudit } from "../../lib/audit";
@@ -15,13 +12,9 @@ import {
   deliveryErrorForEvent,
 } from "./providerStatus";
 
-/**
- * Fail-closed cap for delivery rows updated by one provider message event:
- * status advancement and failure audits must cover every matching row.
- */
+/** Fail-closed cap for delivery rows updated by one provider message event. */
 const MAX_PROVIDER_MESSAGE_DELIVERIES = 500;
 
-/** Provider statuses this webhook maps from Resend email event types. */
 type EmailEventProviderStatus = Extract<
   NormalizedProviderEmailStatus,
   | "sent"
@@ -32,80 +25,28 @@ type EmailEventProviderStatus = Extract<
   | "failed"
 >;
 
-function toProviderStatus(eventType: string): EmailEventProviderStatus | null {
-  switch (eventType) {
-    case "email.sent":
-      return "sent";
-    case "email.delivered":
-      return "delivered";
-    case "email.delivery_delayed":
-      return "delivery_delayed";
-    case "email.complained":
-      return "complained";
-    case "email.bounced":
-      return "bounced";
-    case "email.failed":
-      return "failed";
-    default:
-      // Engagement events (opened/clicked) and unknown event types do not
-      // change delivery status.
-      return null;
-  }
-}
+const EVENT_STATUS: Readonly<Record<string, EmailEventProviderStatus>> = {
+  "email.sent": "sent",
+  "email.delivered": "delivered",
+  "email.delivery_delayed": "delivery_delayed",
+  "email.complained": "complained",
+  "email.bounced": "bounced",
+  "email.failed": "failed",
+};
 
-/** Input for processing one verified Resend email webhook event. */
-export interface ProcessEmailEventArgs {
-  id: EmailId;
-  event: EmailEvent;
-}
-
-/** Outcome of applying a Resend webhook event to matching delivery rows. */
-export interface ProcessEmailEventResult {
-  updated: number;
-  ignored?: boolean;
-  providerStatus?: string;
-}
-
-/**
- * Apply one verified Resend email event to every `notificationDeliveries` row
- * whose `providerMessageId` equals the event's email id (bounded by the
- * `by_provider_message` index):
- * - Engagement/unknown event types are ignored: returns
- *   `{ updated: 0, ignored: true }` and writes nothing.
- * - Mapped events resolve the provider status and advance each row only when
- *   the provider adapter's fail-closed monotonic rule allows it: undefined
- *   current always advances; unknown stored statuses fail closed (never
- *   overwritten); terminal statuses (`bounced`/`failed`/`cancelled`) are never
- *   superseded; otherwise the next status must outrank the stored status
- *   (complained upgrades delivered but not bounced/failed). Patch sets
- *   `providerStatus`, `providerStatusUpdatedAt`
- *   (single `Date.now()` for the whole event), and for bounced/failed also
- *   `status: "failed"` with a bounded PII-free error ("Email bounced" or the
- *   redacted/bounded failed reason defaulting to "Email failed", max 500).
- * - Only rows actually advanced are counted and, for failed/bounced/complained,
- *   audited once per row as `notification.emailFailed`/`Bounced`/`Complained`
- *   with `details: "providerStatus=<status>"` and no PII.
- * - Cross-organization collision safety: when matching rows span more than
- *   one `organizationId`, the event fails closed — no row is patched — and a
- *   single unattributed `notification.emailProviderMessageCollision` audit
- *   (counts/status only, no PII/emails/org ids in `details`) is written.
- *   Multiple attempts within one organization still advance together.
- * Returns `{ updated, providerStatus }` (updated may be 0 when no matching
- * rows, no rows advanced, or a cross-org collision was refused).
- */
+/** Apply a verified Resend event; unknown types ignored, cross-org fails closed. */
 export async function processEmailEvent(
   ctx: { db: MutationCtx["db"] },
-  args: ProcessEmailEventArgs,
-): Promise<ProcessEmailEventResult> {
-  const providerStatus = toProviderStatus(args.event.type);
-  if (providerStatus === null) {
+  args: { id: EmailId; event: EmailEvent },
+) {
+  const providerStatus = EVENT_STATUS[args.event.type];
+  if (providerStatus === undefined) {
     return { updated: 0, ignored: true };
   }
 
   const providerMessageId = String(args.id);
   const updatedAt = Date.now();
   const deliveryError = deliveryErrorForEvent(args.event);
-
   const deliveries = assertBoundedRows(
     await ctx.db
       .query("notificationDeliveries")
@@ -117,9 +58,7 @@ export async function processEmailEvent(
     "Notification deliveries for provider message",
   );
 
-  // Fail closed on a providerMessageId reused across tenants: patching by
-  // provider id alone would otherwise advance other organizations' rows.
-  // Audit only aggregate counts (no PII, no org ids, no provider payload).
+  // Fail closed when a providerMessageId is reused across tenants.
   const organizationIds = new Set(deliveries.map((row) => row.organizationId));
   if (organizationIds.size > 1) {
     await writeAudit(ctx, {
@@ -143,6 +82,5 @@ export async function processEmailEvent(
     });
     updated++;
   }
-
   return { updated, providerStatus };
 }

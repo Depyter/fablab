@@ -2,53 +2,32 @@ import { describe, expect, test } from "vitest";
 import { applyStockMovement, deriveStockStatus } from "./ledger";
 
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
-
 describe("shared/ledger stock primitives", () => {
   test("applyStockMovement handles defaults, positive minimums, negatives and overflow", () => {
-    expect(applyStockMovement({ currentMilli: 0, deltaMilli: 0 })).toBe(0);
-    expect(applyStockMovement({ currentMilli: 0, deltaMilli: 50 })).toBe(50);
-    expect(applyStockMovement({ currentMilli: 50, deltaMilli: -50 })).toBe(0);
-    expect(() =>
-      applyStockMovement({ currentMilli: 0, deltaMilli: -1 }),
-    ).toThrow(/below minimum: -1 < 0/);
-    expect(
-      applyStockMovement({
-        currentMilli: 100,
-        deltaMilli: -50,
-        minimumMilli: 50,
-      }),
-    ).toBe(50);
-    expect(() =>
-      applyStockMovement({
-        currentMilli: 100,
-        deltaMilli: -51,
-        minimumMilli: 50,
-      }),
-    ).toThrow(/below minimum: 49 < 50/);
-    expect(() =>
-      applyStockMovement({
-        currentMilli: 0,
-        deltaMilli: 1,
-        minimumMilli: 10,
-      }),
-    ).toThrow(/below minimum/);
-    expect(
-      applyStockMovement({
-        currentMilli: 0,
-        deltaMilli: -5,
-        allowNegative: true,
-      }),
-    ).toBe(-5);
-    expect(() =>
-      applyStockMovement({ currentMilli: MAX_SAFE, deltaMilli: 1 }),
-    ).toThrow(/stock overflow/);
-    expect(() =>
-      applyStockMovement({
-        currentMilli: -MAX_SAFE,
-        deltaMilli: -1,
-        allowNegative: true,
-      }),
-    ).toThrow(/stock overflow/);
+    for (const [args, expected] of [
+      [{ currentMilli: 0, deltaMilli: 0 }, 0],
+      [{ currentMilli: 0, deltaMilli: 50 }, 50],
+      [{ currentMilli: 50, deltaMilli: -50 }, 0],
+      [{ currentMilli: 100, deltaMilli: -50, minimumMilli: 50 }, 50],
+      [{ currentMilli: 0, deltaMilli: -5, allowNegative: true }, -5],
+    ] as const) {
+      expect(applyStockMovement(args)).toBe(expected);
+    }
+    for (const [args, pattern] of [
+      [{ currentMilli: 0, deltaMilli: -1 }, /below minimum: -1 < 0/],
+      [
+        { currentMilli: 100, deltaMilli: -51, minimumMilli: 50 },
+        /below minimum: 49 < 50/,
+      ],
+      [{ currentMilli: 0, deltaMilli: 1, minimumMilli: 10 }, /below minimum/],
+      [{ currentMilli: MAX_SAFE, deltaMilli: 1 }, /stock overflow/],
+      [
+        { currentMilli: -MAX_SAFE, deltaMilli: -1, allowNegative: true },
+        /stock overflow/,
+      ],
+    ] as const) {
+      expect(() => applyStockMovement(args)).toThrow(pattern);
+    }
     for (const bad of [
       1.5,
       Number.NaN,
@@ -63,21 +42,23 @@ describe("shared/ledger stock primitives", () => {
       ).toThrow(/safe integers/);
     }
   });
-
   test("deriveStockStatus enforces boundaries and rejects negative thresholds", () => {
-    expect(deriveStockStatus(0)).toBe("OUT_OF_STOCK");
-    expect(deriveStockStatus(-1)).toBe("OUT_OF_STOCK");
-    expect(deriveStockStatus(1)).toBe("IN_STOCK");
-    expect(deriveStockStatus(0, 0)).toBe("OUT_OF_STOCK");
-    expect(deriveStockStatus(1, 0)).toBe("IN_STOCK");
-    expect(deriveStockStatus(100, 100)).toBe("LOW_STOCK");
-    expect(deriveStockStatus(99, 100)).toBe("LOW_STOCK");
-    expect(deriveStockStatus(101, 100)).toBe("IN_STOCK");
-    expect(() => deriveStockStatus(1, -1)).toThrow(
-      /reorderThresholdMilli must be a non-negative safe integer/,
-    );
-    expect(() => deriveStockStatus(1, 1.5)).toThrow(
-      /reorderThresholdMilli must be a non-negative safe integer/,
-    );
+    for (const [stock, threshold, expected] of [
+      [0, undefined, "OUT_OF_STOCK"],
+      [-1, undefined, "OUT_OF_STOCK"],
+      [1, undefined, "IN_STOCK"],
+      [0, 0, "OUT_OF_STOCK"],
+      [1, 0, "IN_STOCK"],
+      [100, 100, "LOW_STOCK"],
+      [99, 100, "LOW_STOCK"],
+      [101, 100, "IN_STOCK"],
+    ] as const) {
+      expect(deriveStockStatus(stock, threshold)).toBe(expected);
+    }
+    for (const threshold of [-1, 1.5]) {
+      expect(() => deriveStockStatus(1, threshold)).toThrow(
+        /reorderThresholdMilli must be a non-negative safe integer/,
+      );
+    }
   });
 });

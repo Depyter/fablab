@@ -1,18 +1,18 @@
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
-import { setupUsers } from "./helper";
+import {
+  addMember,
+  createEventType,
+  createOrg,
+  HOUR_MS,
+  nextMonday9am,
+} from "./fixtures";
+import { setupUsers, type TestActor, type TestSetup } from "./helper";
 import { enableUnmoderatedTextForTests } from "./testEnv";
 
-// Fixtures below create benign text; moderation visibility is controlled by
-// patching moderationStatus directly so all strict gate states are exercised.
+// Moderation visibility is controlled by patching moderationStatus directly.
 enableUnmoderatedTextForTests();
-
-const HOUR = 3_600_000;
-const DAY = 86_400_000;
-
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 
 const STRICT_HIDDEN_STATUSES = [
   undefined,
@@ -21,142 +21,154 @@ const STRICT_HIDDEN_STATUSES = [
   "failed",
 ] as const;
 const ALL_GATE_STATUSES = [...STRICT_HIDDEN_STATUSES, "clean"] as const;
+type GateStatus = (typeof ALL_GATE_STATUSES)[number];
+type OrgId = Id<"organizations">;
 
-function nextMonday9am(): number {
-  const today = startOfDayWithOffset(Date.now(), 480);
-  const dow = weekdayWithOffset(today, 480);
-  const diff = (1 - dow + 7) % 7;
-  let candidate = today + diff * DAY + 9 * HOUR;
-  if (candidate <= Date.now()) candidate += 7 * DAY;
-  return candidate;
-}
+const throws = (p: Promise<unknown>, rx: RegExp) =>
+  expect(p).rejects.toThrow(rx);
 
-async function createOrg(ctx: Ctx, name: string): Promise<Id<"organizations">> {
-  const created = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
-    { name },
-  );
-  return created.organizationId as Id<"organizations">;
-}
+const patchMod = (
+  ctx: TestSetup,
+  table: "eventTypes" | "catalogResources" | "catalogMaterials" | "bookings",
+  id: Id<"eventTypes" | "catalogResources" | "catalogMaterials" | "bookings">,
+  moderationStatus: GateStatus,
+) => {
+  switch (table) {
+    case "eventTypes":
+      return ctx.t.run((c) =>
+        c.db.patch("eventTypes", id as Id<"eventTypes">, { moderationStatus }),
+      );
+    case "catalogResources":
+      return ctx.t.run((c) =>
+        c.db.patch("catalogResources", id as Id<"catalogResources">, {
+          moderationStatus,
+        }),
+      );
+    case "catalogMaterials":
+      return ctx.t.run((c) =>
+        c.db.patch("catalogMaterials", id as Id<"catalogMaterials">, {
+          moderationStatus,
+        }),
+      );
+    case "bookings":
+      return ctx.t.run((c) =>
+        c.db.patch("bookings", id as Id<"bookings">, { moderationStatus }),
+      );
+  }
+};
 
-async function addMember(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  userProfileId: Id<"userProfile">,
-  role: "owner" | "admin" | "staff" | "member" = "member",
-): Promise<void> {
-  await ctx.t.run((c) =>
-    c.db.insert("memberships", {
-      organizationId,
-      userProfileId,
-      role,
-      status: "active",
-    }),
-  );
-}
-
-async function createEventType(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  args: {
-    name: string;
-    slug: string;
-    priceBookId?: Id<"priceBooks">;
+const createOcc = (
+  ctx: TestSetup,
+  org: OrgId,
+  eventTypeId: Id<"eventTypes">,
+  startsAt: number,
+  extra?: {
+    resourceIds?: Array<Id<"catalogResources">>;
+    materialIds?: Array<Id<"catalogMaterials">>;
   },
-): Promise<Id<"eventTypes">> {
-  const { eventTypeId } = await ctx.tMaker.mutation(
-    api.events.eventTypes.createEventType,
+) =>
+  ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
+    organizationId: org,
+    eventTypeId,
+    startsAt,
+    endsAt: startsAt + HOUR_MS,
+    ...extra,
+  });
+
+const mkResAndMat = async (
+  ctx: TestSetup,
+  org: OrgId,
+  resName: string,
+  matName: string,
+) => {
+  const { resourceId } = await ctx.tMaker.mutation(
+    api.catalog.resources.createResource,
     {
-      organizationId,
-      name: args.name,
-      slug: args.slug,
+      organizationId: org,
+      name: resName,
+      category: "room",
+      type: "space",
       description: "x",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 5,
-      ...(args.priceBookId !== undefined
-        ? { priceBookId: args.priceBookId }
-        : {}),
+      quantityTotal: 1,
     },
   );
-  return eventTypeId;
-}
+  const { materialId } = await ctx.tMaker.mutation(
+    api.catalog.materials.createMaterial,
+    {
+      organizationId: org,
+      name: matName,
+      category: "Material",
+      unit: "kg",
+      initialStockMilli: 1000,
+    },
+  );
+  return { resourceId, materialId };
+};
 
 describe("strict moderation gate parity", () => {
   test("createBooking hides undefined/pending/flagged/failed and allows clean on event type + occurrence paths", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Strict Booking Gate Lab");
-    await addMember(ctx, organizationId, ctx.harleyId);
-    const eventTypeId = await createEventType(ctx, organizationId, {
+    const org = await createOrg(ctx, "Strict Booking Gate Lab");
+    await addMember(ctx, org, ctx.harleyId);
+    const et = await createEventType(ctx, org, {
       name: "Gate Booking Event",
       slug: "gate-booking-event",
     });
-    const start = nextMonday9am();
-    const { occurrenceId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: start,
-        endsAt: start + HOUR,
-      },
+    const { occurrenceId: occ } = await createOcc(
+      ctx,
+      org,
+      et,
+      nextMonday9am(),
     );
-
-    const callCreateBooking = (args: {
+    const callBooking = (args: {
       eventTypeId?: Id<"eventTypes">;
       occurrenceId?: Id<"occurrences">;
       title: string;
     }) =>
       ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
-        organizationId,
+        organizationId: org,
         kind: "event",
-        title: args.title,
         description: "x",
         lines: [],
-        ...(args.eventTypeId !== undefined
-          ? { eventTypeId: args.eventTypeId }
-          : {}),
-        ...(args.occurrenceId !== undefined
-          ? { occurrenceId: args.occurrenceId }
-          : {}),
+        ...args,
       });
 
     for (const status of STRICT_HIDDEN_STATUSES) {
-      await ctx.t.run((c) =>
-        c.db.patch("eventTypes", eventTypeId, { moderationStatus: status }),
+      await patchMod(ctx, "eventTypes", et, status);
+      await throws(
+        callBooking({ eventTypeId: et, title: `hidden-${String(status)}` }),
+        /Event type is not available/,
       );
-      await expect(
-        callCreateBooking({ eventTypeId, title: `hidden-${String(status)}` }),
-      ).rejects.toThrow(/Event type is not available/);
-      await expect(
-        callCreateBooking({
-          occurrenceId,
+      await throws(
+        callBooking({
+          occurrenceId: occ,
           title: `hidden-occurrence-${String(status)}`,
         }),
-      ).rejects.toThrow(/Event type is not available/);
+        /Event type is not available/,
+      );
     }
 
-    await ctx.t.run((c) =>
-      c.db.patch("eventTypes", eventTypeId, { moderationStatus: "clean" }),
-    );
-    await expect(
-      callCreateBooking({ eventTypeId, title: "clean-direct" }),
-    ).resolves.toMatchObject({ bookingId: expect.any(String) });
-    await expect(
-      callCreateBooking({ occurrenceId, title: "clean-occurrence" }),
-    ).resolves.toMatchObject({ bookingId: expect.any(String) });
+    await patchMod(ctx, "eventTypes", et, "clean");
+    for (const args of [
+      { eventTypeId: et, title: "clean-direct" },
+      { occurrenceId: occ, title: "clean-occurrence" },
+    ]) {
+      await expect(callBooking(args)).resolves.toMatchObject({
+        bookingId: expect.any(String),
+      });
+    }
   });
 
   test("createBookingFromService rejects undefined/pending/flagged/failed event types and allows clean", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Strict Service Gate Lab");
-    await addMember(ctx, organizationId, ctx.harleyId);
+    const org = await createOrg(ctx, "Strict Service Gate Lab");
+    await addMember(ctx, org, ctx.harleyId);
     const { priceBookId } = await ctx.tMaker.mutation(
       api.catalog.priceBooks.createPriceBook,
-      { organizationId, name: "Service Gate Book", currency: "PHP" },
+      { organizationId: org, name: "Service Gate Book", currency: "PHP" },
     );
     await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
-      organizationId,
+      organizationId: org,
       priceBookId,
       itemId: "fab",
       kind: "time",
@@ -164,42 +176,34 @@ describe("strict moderation gate parity", () => {
       timeRateCents: 20_000,
       unitName: "hour",
     });
-    const eventTypeId = await createEventType(ctx, organizationId, {
+    const et = await createEventType(ctx, org, {
       name: "Gate Service Event",
       slug: "gate-service-event",
       priceBookId,
     });
     const start = nextMonday9am();
-    const callService = (
-      actor: Ctx["tHarley"] | Ctx["tMaker"],
-      label: string,
-    ) =>
+    const callService = (actor: TestActor, label: string) =>
       actor.mutation(api.bookings.bookings.createBookingFromService, {
-        organizationId,
-        eventTypeId,
+        organizationId: org,
+        eventTypeId: et,
         name: `Service ${label}`,
         description: "x",
         notes: "",
         fulfillmentMode: "self-service",
         material: "provide-own",
         pricing: "",
-        booking: { startTime: start, endTime: start + HOUR },
+        booking: { startTime: start, endTime: start + HOUR_MS },
       });
 
-    // Use Harley for hidden attempts (4 calls) and Maker for the clean call to
-    // stay comfortably inside the fixed-window createServiceBooking quota.
     for (const status of STRICT_HIDDEN_STATUSES) {
-      await ctx.t.run((c) =>
-        c.db.patch("eventTypes", eventTypeId, { moderationStatus: status }),
-      );
-      await expect(callService(ctx.tHarley, String(status))).rejects.toThrow(
+      await patchMod(ctx, "eventTypes", et, status);
+      await throws(
+        callService(ctx.tHarley, String(status)),
         /Event type is not available/,
       );
     }
 
-    await ctx.t.run((c) =>
-      c.db.patch("eventTypes", eventTypeId, { moderationStatus: "clean" }),
-    );
+    await patchMod(ctx, "eventTypes", et, "clean");
     await expect(callService(ctx.tMaker, "clean")).resolves.toMatchObject({
       bookingId: expect.any(String),
     });
@@ -207,227 +211,138 @@ describe("strict moderation gate parity", () => {
 
   test("workshop events hide undefined/pending/flagged/failed event types/resource/material names from members", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Strict Workshop Gate Lab");
-    await addMember(ctx, organizationId, ctx.harleyId);
-    const { resourceId } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      {
-        organizationId,
-        name: "Gate Resource",
-        category: "room",
-        type: "space",
-        description: "x",
-        quantityTotal: 1,
-      },
+    const org = await createOrg(ctx, "Strict Workshop Gate Lab");
+    await addMember(ctx, org, ctx.harleyId);
+    const { resourceId, materialId } = await mkResAndMat(
+      ctx,
+      org,
+      "Gate Resource",
+      "Gate Material",
     );
-    const { materialId } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
-      {
-        organizationId,
-        name: "Gate Material",
-        category: "Material",
-        unit: "kg",
-        initialStockMilli: 1000,
-      },
-    );
-    const eventTypeId = await createEventType(ctx, organizationId, {
+    const et = await createEventType(ctx, org, {
       name: "Gate Workshop",
       slug: "gate-workshop",
     });
-    const start = nextMonday9am();
-    const { occurrenceId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: start,
-        endsAt: start + HOUR,
-        resourceIds: [resourceId],
-        materialIds: [materialId],
-      },
-    );
-
+    const { occurrenceId } = await createOcc(ctx, org, et, nextMonday9am(), {
+      resourceIds: [resourceId],
+      materialIds: [materialId],
+    });
     const memberView = async () => {
-      const result = await ctx.tHarley.query(
+      const res = await ctx.tHarley.query(
         api.events.workshopEvents.listWorkshopEvents,
-        { organizationId, status: "all" },
+        { organizationId: org, status: "all" },
       );
-      return [...result.upcoming, ...result.past].find(
+      return [...res.upcoming, ...res.past].find(
         (row) => row.sessionId === occurrenceId,
       );
     };
 
     for (const status of STRICT_HIDDEN_STATUSES) {
-      await ctx.t.run((c) =>
-        c.db.patch("eventTypes", eventTypeId, { moderationStatus: status }),
-      );
+      await patchMod(ctx, "eventTypes", et, status);
       expect(await memberView(), String(status)).toBeUndefined();
     }
-    await ctx.t.run((c) =>
-      c.db.patch("eventTypes", eventTypeId, { moderationStatus: "clean" }),
-    );
+    await patchMod(ctx, "eventTypes", et, "clean");
     expect(await memberView()).toBeDefined();
 
     for (const status of ALL_GATE_STATUSES) {
-      await ctx.t.run(async (c) => {
-        await c.db.patch("catalogResources", resourceId, {
-          moderationStatus: status,
-        });
-        await c.db.patch("catalogMaterials", materialId, {
-          moderationStatus: status,
-        });
-      });
+      await patchMod(ctx, "catalogResources", resourceId, status);
+      await patchMod(ctx, "catalogMaterials", materialId, status);
       const view = await memberView();
       expect(view, String(status)).toBeDefined();
-      if (status === "clean") {
-        expect(view?.resources).toEqual([
-          { _id: resourceId, name: "Gate Resource" },
-        ]);
-        expect(view?.availableMaterials).toEqual([
-          { _id: materialId, name: "Gate Material" },
-        ]);
-      } else {
-        expect(view?.resources).toEqual([]);
-        expect(view?.availableMaterials).toEqual([]);
-      }
+      expect(view?.resources).toEqual(
+        status === "clean" ? [{ _id: resourceId, name: "Gate Resource" }] : [],
+      );
+      expect(view?.availableMaterials).toEqual(
+        status === "clean" ? [{ _id: materialId, name: "Gate Material" }] : [],
+      );
     }
   });
 
   test("public discovery hides undefined/pending/flagged/failed event types/resources/materials and allows clean", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Strict Discovery Gate Lab");
-    await addMember(ctx, organizationId, ctx.harleyId);
+    const org = await createOrg(ctx, "Strict Discovery Gate Lab");
+    await addMember(ctx, org, ctx.harleyId);
     const orgSlug = await ctx.t.run(async (c) => {
-      const org = await c.db.get("organizations", organizationId);
-      if (!org) throw new Error("org missing");
-      return org.slug;
+      const row = await c.db.get("organizations", org);
+      if (!row) throw new Error("org missing");
+      return row.slug;
     });
-    const { resourceId } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      {
-        organizationId,
-        name: "Gate Studio",
-        category: "room",
-        type: "space",
-        description: "x",
-        quantityTotal: 1,
-      },
+    const { resourceId, materialId } = await mkResAndMat(
+      ctx,
+      org,
+      "Gate Studio",
+      "Gate Clay",
     );
-    const { materialId } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
-      {
-        organizationId,
-        name: "Gate Clay",
-        category: "Material",
-        unit: "kg",
-        initialStockMilli: 1000,
-      },
-    );
-    const eventTypeId = await createEventType(ctx, organizationId, {
+    const et = await createEventType(ctx, org, {
       name: "Gate Public Event",
       slug: "gate-public-event",
     });
     await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
-      organizationId,
-      eventTypeId,
+      organizationId: org,
+      eventTypeId: et,
       resourceIds: [resourceId],
     });
     await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeMaterials, {
-      organizationId,
-      eventTypeId,
+      organizationId: org,
+      eventTypeId: et,
       materialIds: [materialId],
     });
-    const start = nextMonday9am();
-    const { occurrenceId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: start,
-        endsAt: start + HOUR,
-        resourceIds: [resourceId],
-        materialIds: [materialId],
-      },
-    );
+    const { occurrenceId } = await createOcc(ctx, org, et, nextMonday9am(), {
+      resourceIds: [resourceId],
+      materialIds: [materialId],
+    });
 
+    const d = api.publishing.discovery;
+    void d;
+    const oq = { orgSlug };
+    const etQ = { orgSlug, slug: "gate-public-event" };
     for (const status of ALL_GATE_STATUSES) {
-      await ctx.t.run((c) =>
-        c.db.patch("eventTypes", eventTypeId, { moderationStatus: status }),
-      );
-      const orgDto = await ctx.t.query(
-        api.publishing.discovery.getPublicOrganization,
-        { orgSlug },
-      );
-      const listed = await ctx.t.query(
-        api.publishing.discovery.listPublicEventTypes,
-        { orgSlug },
-      );
-      const detail = await ctx.t.query(
-        api.publishing.discovery.getPublicEventType,
-        { orgSlug, slug: "gate-public-event" },
-      );
-      const occurrences = await ctx.t.query(
-        api.publishing.discovery.listPublicOccurrences,
-        { orgSlug, eventTypeId },
-      );
+      await patchMod(ctx, "eventTypes", et, status);
+      const [orgDto, listed, detail, occs, ical] = await Promise.all([
+        ctx.t.query(api.publishing.discovery.getPublicOrganization, oq),
+        ctx.t.query(api.publishing.discovery.listPublicEventTypes, oq),
+        ctx.t.query(api.publishing.discovery.getPublicEventType, etQ),
+        ctx.t.query(api.publishing.discovery.listPublicOccurrences, {
+          orgSlug,
+          eventTypeId: et,
+        }),
+        ctx.t.query(api.publishing.discovery.getPublicEventIcal, oq),
+      ]);
+      const bySlug = () =>
+        ctx.t.query(api.publishing.discovery.getPublicEventIcal, {
+          orgSlug,
+          eventTypeSlug: "gate-public-event",
+        });
       if (status === "clean") {
         expect(orgDto?.publicEventTypeCount).toBe(1);
-        expect(listed.map((row) => row._id)).toEqual([eventTypeId]);
-        expect(detail?._id).toBe(eventTypeId);
-        expect(occurrences.map((row) => row._id)).toEqual([occurrenceId]);
-        const ical = await ctx.t.query(
-          api.publishing.discovery.getPublicEventIcal,
-          { orgSlug },
-        );
+        expect(listed.map((r) => r._id)).toEqual([et]);
+        expect(detail?._id).toBe(et);
+        expect(occs.map((r) => r._id)).toEqual([occurrenceId]);
         expect(ical.ics).toContain("BEGIN:VEVENT");
-        const singleIcal = await ctx.t.query(
-          api.publishing.discovery.getPublicEventIcal,
-          { orgSlug, eventTypeSlug: "gate-public-event" },
-        );
-        expect(singleIcal.ics).toContain("BEGIN:VEVENT");
+        expect((await bySlug()).ics).toContain("BEGIN:VEVENT");
       } else {
         expect(orgDto?.publicEventTypeCount).toBe(0);
         expect(listed).toEqual([]);
         expect(detail).toBeNull();
-        expect(occurrences).toEqual([]);
-        const ical = await ctx.t.query(
-          api.publishing.discovery.getPublicEventIcal,
-          { orgSlug },
-        );
+        expect(occs).toEqual([]);
         expect(ical.ics).not.toContain("BEGIN:VEVENT");
-        await expect(
-          ctx.t.query(api.publishing.discovery.getPublicEventIcal, {
-            orgSlug,
-            eventTypeSlug: "gate-public-event",
-          }),
-        ).rejects.toThrow(/Event type not found/);
+        await throws(bySlug(), /Event type not found/);
       }
     }
 
     for (const status of ALL_GATE_STATUSES) {
-      await ctx.t.run(async (c) => {
-        await c.db.patch("catalogResources", resourceId, {
-          moderationStatus: status,
-        });
-        await c.db.patch("catalogMaterials", materialId, {
-          moderationStatus: status,
-        });
-      });
-      const publicDetail = await ctx.t.query(
+      await patchMod(ctx, "catalogResources", resourceId, status);
+      await patchMod(ctx, "catalogMaterials", materialId, status);
+      const detail = await ctx.t.query(
         api.publishing.discovery.getPublicEventType,
-        { orgSlug, slug: "gate-public-event" },
+        etQ,
       );
-      if (status === "clean") {
-        expect(publicDetail?.resources.map((row) => row._id)).toEqual([
-          resourceId,
-        ]);
-        expect(publicDetail?.materials.map((row) => row._id)).toEqual([
-          materialId,
-        ]);
-      } else {
-        expect(publicDetail?.resources).toEqual([]);
-        expect(publicDetail?.materials).toEqual([]);
-      }
+      expect(detail?.resources.map((r) => r._id)).toEqual(
+        status === "clean" ? [resourceId] : [],
+      );
+      expect(detail?.materials.map((r) => r._id)).toEqual(
+        status === "clean" ? [materialId] : [],
+      );
     }
   });
 });
@@ -435,33 +350,25 @@ describe("strict moderation gate parity", () => {
 describe("legacy registration bookingId adoption", () => {
   test("reserve adopts legacy active registration on return and pendingApproval approval", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Legacy Adoption Lab");
-    await addMember(ctx, organizationId, ctx.harleyId);
-    const eventTypeId = await createEventType(ctx, organizationId, {
+    const org = await createOrg(ctx, "Legacy Adoption Lab");
+    await addMember(ctx, org, ctx.harleyId);
+    const et = await createEventType(ctx, org, {
       name: "Adoption Event",
       slug: "adoption-event",
     });
     const start = nextMonday9am();
 
-    const setupLegacyScenario = async (
-      startsAt: number,
-      status: "registered" | "pendingApproval",
-    ) => {
-      const { occurrenceId } = await ctx.tMaker.mutation(
-        api.events.occurrences.createOccurrence,
-        {
-          organizationId,
-          eventTypeId,
-          startsAt,
-          endsAt: startsAt + HOUR,
-        },
-      );
+    for (const [offset, status] of [
+      [0, "registered"],
+      [HOUR_MS, "pendingApproval"],
+    ] as const) {
+      const { occurrenceId } = await createOcc(ctx, org, et, start + offset);
       const { bookingId } = await ctx.tHarley.mutation(
         api.bookings.bookings.createBooking,
         {
-          organizationId,
+          organizationId: org,
           kind: "event",
-          eventTypeId,
+          eventTypeId: et,
           title: `Legacy ${status}`,
           description: "x",
           lines: [],
@@ -470,117 +377,95 @@ describe("legacy registration bookingId adoption", () => {
       await ctx.t.run((c) =>
         c.db.patch("bookings", bookingId, { occurrenceId }),
       );
-      const registrationId = await ctx.t.run((c) =>
+      const regId = await ctx.t.run((c) =>
         c.db.insert("registrations", {
-          organizationId,
+          organizationId: org,
           occurrenceId,
-          eventTypeId,
+          eventTypeId: et,
           participantProfileId: ctx.harleyId,
           status,
         }),
       );
-      return { occurrenceId, bookingId, registrationId };
-    };
-
-    const returned = await setupLegacyScenario(start, "registered");
-    const approval = await setupLegacyScenario(start + HOUR, "pendingApproval");
-
-    const returnedTransition = await ctx.tMaker.mutation(
-      api.bookings.bookings.transitionBookingStatus,
-      { organizationId, bookingId: returned.bookingId, to: "approved" },
-    );
-    expect(returnedTransition.registrationStatus).toBe("registered");
-    const returnedReg = await ctx.t.run((c) =>
-      c.db.get("registrations", returned.registrationId),
-    );
-    expect(returnedReg).toMatchObject({
-      bookingId: returned.bookingId,
-      status: "registered",
-    });
-
-    const approvalTransition = await ctx.tMaker.mutation(
-      api.bookings.bookings.transitionBookingStatus,
-      { organizationId, bookingId: approval.bookingId, to: "approved" },
-    );
-    expect(approvalTransition.registrationStatus).toBe("registered");
-    const approvalReg = await ctx.t.run((c) =>
-      c.db.get("registrations", approval.registrationId),
-    );
-    expect(approvalReg).toMatchObject({
-      bookingId: approval.bookingId,
-      status: "registered",
-    });
+      const transition = await ctx.tMaker.mutation(
+        api.bookings.bookings.transitionBookingStatus,
+        { organizationId: org, bookingId, to: "approved" },
+      );
+      expect(transition.registrationStatus).toBe("registered");
+      expect(
+        await ctx.t.run((c) => c.db.get("registrations", regId)),
+      ).toMatchObject({ bookingId, status: "registered" });
+    }
   });
 });
 
 describe("moderation gate role consistency", () => {
   test("platform admin member gets staff-tier booking reads/edits/private access and org-admin maker guard", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Role Consistency Lab");
-    await addMember(ctx, organizationId, ctx.harleyId, "member");
-    await addMember(ctx, organizationId, ctx.aeraId, "member");
-    const eventTypeId = await createEventType(ctx, organizationId, {
+    const org = await createOrg(ctx, "Role Consistency Lab");
+    await addMember(ctx, org, ctx.harleyId, "member");
+    await addMember(ctx, org, ctx.aeraId, "member");
+    const et = await createEventType(ctx, org, {
       name: "Role Event",
       slug: "role-event",
     });
     const { bookingId } = await ctx.tHarley.mutation(
       api.bookings.bookings.createBooking,
       {
-        organizationId,
+        organizationId: org,
         kind: "service_job",
-        eventTypeId,
+        eventTypeId: et,
         title: "Role booking",
         description: "x",
         lines: [],
       },
     );
-    await ctx.t.run((c) =>
-      c.db.patch("bookings", bookingId, { moderationStatus: "pending" }),
-    );
+    await patchMod(ctx, "bookings", bookingId, "pending");
 
-    const adminView = await ctx.tAera.query(api.bookings.bookings.getBooking, {
-      organizationId,
-      bookingId,
-    });
-    expect(adminView.moderationStatus).toBe("pending");
-    const memberView = await ctx.tHarley.query(
-      api.bookings.bookings.getBooking,
-      { organizationId, bookingId },
-    );
-    expect(memberView).not.toHaveProperty("moderationStatus");
-    const adminList = await ctx.tAera.query(
-      api.bookings.bookings.listBookings,
-      { organizationId },
-    );
-    expect(adminList.map((row) => row._id)).toContain(bookingId);
+    const ob = { organizationId: org, bookingId };
+    expect(
+      (await ctx.tAera.query(api.bookings.bookings.getBooking, ob))
+        .moderationStatus,
+    ).toBe("pending");
+    expect(
+      await ctx.tHarley.query(api.bookings.bookings.getBooking, ob),
+    ).not.toHaveProperty("moderationStatus");
+    expect(
+      (
+        await ctx.tAera.query(api.bookings.bookings.listBookings, {
+          organizationId: org,
+        })
+      ).map((r) => r._id),
+    ).toContain(bookingId);
 
     await ctx.tAera.mutation(api.bookings.bookings.updateBookingDetails, {
-      organizationId,
-      bookingId,
+      ...ob,
       title: "Platform admin edited",
     });
-    const edited = await ctx.t.run((c) => c.db.get("bookings", bookingId));
-    expect(edited?.title).toBe("Platform admin edited");
+    expect(
+      (await ctx.t.run((c) => c.db.get("bookings", bookingId)))?.title,
+    ).toBe("Platform admin edited");
 
     await ctx.tAera.mutation(api.bookings.bookings.assignStaff, {
-      organizationId,
-      bookingId,
+      ...ob,
       staffProfileId: ctx.makerId,
     });
-    const approved = await ctx.tAera.mutation(
-      api.bookings.bookings.updateBookingStatus,
-      { organizationId, bookingId, status: "approved" },
-    );
-    expect(approved.to).toBe("approved");
+    expect(
+      (
+        await ctx.tAera.mutation(api.bookings.bookings.updateBookingStatus, {
+          ...ob,
+          status: "approved",
+        })
+      ).to,
+    ).toBe("approved");
 
     await ctx.t.run((c) =>
-      c.db.patch("eventTypes", eventTypeId, { visibility: "private" }),
+      c.db.patch("eventTypes", et, { visibility: "private" }),
     );
     await expect(
       ctx.tAera.mutation(api.bookings.bookings.createBooking, {
-        organizationId,
+        organizationId: org,
         kind: "service_job",
-        eventTypeId,
+        eventTypeId: et,
         title: "Platform private booking",
         description: "x",
         lines: [],

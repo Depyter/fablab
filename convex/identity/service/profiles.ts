@@ -1,14 +1,3 @@
-// Identity profiles domain service: owns userProfile table reads/writes and
-// business rules (Better Auth trigger sync, explicit allowlist platform-admin
-// bootstrap, platform ban/unban with Better Auth mirroring + session
-// revocation, own-profile DTOs and edits, profile picture gateway
-// claim/release, and audit rows). Convex endpoints in ../profiles.ts stay thin
-// authz/validator wrappers over these functions; other domains should call the
-// exported profile lookup helpers below instead of reading or writing the
-// userProfile table directly.
-//
-// Cross-domain file reads/claims/releases route through the files-gateway
-// domain service; this service owns only identity table access.
 import { ConvexError } from "convex/values";
 import type { OrgRole } from "../../../shared/policy";
 import { isRecord } from "../../../shared/primitives";
@@ -35,6 +24,7 @@ import {
   MAX_DATE_MS,
   resolveScanLimit,
 } from "../../lib/invariants";
+import { timeIdTieBreakFilter } from "../../lib/pagination";
 import {
   getSafeProfilePicUrl,
   isSuspendedProfile,
@@ -42,6 +32,19 @@ import {
 import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
+async function audit(
+  ctx: Pick<MutationCtx, "db">,
+  action: string,
+  targetType: string,
+  targetId: string,
+  fields: {
+    organizationId?: Id<"organizations">;
+    actorProfileId?: Id<"userProfile">;
+    details?: string;
+  } = {},
+): Promise<void> {
+  await writeAudit(ctx, { action, targetType, targetId, ...fields });
+}
 type ProfileReadCtx = Pick<QueryCtx, "db" | "storage">;
 type MirrorBanCtx = Pick<MutationCtx, "runMutation">;
 type BanSchedulerCtx = {
@@ -49,65 +52,24 @@ type BanSchedulerCtx = {
 };
 type ProfileMutationCtx = Pick<MutationCtx, "db" | "runMutation"> &
   Partial<Pick<MutationCtx, "scheduler">>;
-
 const MAX_PROFILE_NAME_LENGTH = 200;
-/** Hard ceiling for temporary ban durations (10 years) keeps expiry arithmetic safe. */
 export const MAX_BAN_EXPIRES_IN_SECONDS = 10 * 365 * 24 * 60 * 60;
-/** Base delay for exponential backoff when a timed-ban lift mirror fails. */
 export const BAN_LIFT_RETRY_DELAY_MS = 60_000;
-/** Maximum timed-ban lift attempts (initial + 4 retries) before stopping. */
 export const MAX_BAN_LIFT_ATTEMPTS = 5;
-
-/**
- * Fail-closed ceiling for the indexed platform-admin candidate query used by
- * the last-admin guard. Exceeding it aborts the ban mutation rather than
- * truncating the count and possibly allowing the last admin to be removed.
- */
 export const MAX_PLATFORM_ADMIN_ROWS = 1000;
-
-/** Batch size for keyset scans of active organizations during profile auto-join. */
 export const AUTO_JOIN_ORGANIZATION_BATCH_SIZE = 200;
-
-/**
- * Per-invocation safety bound on active organizations scanned during
- * auto-join. Profile creation never fails because the active-org count
- * exceeds this bound: when a scan stops at the bound with more rows
- * remaining, the remaining work defers to a scheduled
- * `continueAutoJoinProfile` hop (see `driveAutoJoinScan`) instead of
- * throwing or silently dropping auto-joins.
- */
 export const MAX_AUTO_JOIN_ORGANIZATION_SCAN = 10000;
-
-/** Batch size for keyset scans of memberships in the own-profile summary. */
 export const PROFILE_MEMBERSHIP_BATCH_SIZE = 200;
-
-/**
- * Safety bound on total membership rows scanned by `getMyProfile`.
- * Memberships are paginated in keyset batches, so a profile with more
- * rows than this bound fails closed rather than scanning unboundedly;
- * profiles with many inactive/archived memberships but few
- * active-organization ones are unaffected below the bound.
- */
 export const MAX_PROFILE_MEMBERSHIP_SCAN = 10000;
-
-/** Safety bound on active-organization summaries returned by `getMyProfile`. */
 export const MAX_PROFILE_MEMBERSHIP_SUMMARIES = 10000;
-
-/** Default page size for the platformAdmin-flag backfill scan. */
-export const BACKFILL_PROFILE_BATCH_SIZE = 100;
-
-/** Fail-closed ceiling for rows scanned by one backfill call (resume via cursor). */
-export const MAX_BACKFILL_PROFILE_SCAN = 1000;
-
-/** Minimal actor shape needed to build display-only profile DTOs. */
+const BACKFILL_PROFILE_BATCH_SIZE = 100;
+const MAX_BACKFILL_PROFILE_SCAN = 1000;
 export interface ProfileViewer {
   profile: Doc<"userProfile">;
   organization: Doc<"organizations"> | null;
   orgRole: OrgRole | null;
   platformAdmin?: boolean;
 }
-
-/** Organization membership summary embedded in the `getMyProfile` DTO. */
 export interface MyProfileMembershipSummary {
   organizationId: Id<"organizations">;
   organizationName: string;
@@ -115,8 +77,6 @@ export interface MyProfileMembershipSummary {
   role: Doc<"memberships">["role"];
   status: Doc<"memberships">["status"];
 }
-
-/** Default-organization summary embedded in the `getMyProfile` DTO. */
 export interface MyProfileOrganizationSummary {
   _id: Id<"organizations">;
   name: string;
@@ -126,8 +86,6 @@ export interface MyProfileOrganizationSummary {
   timeZone: string;
   currency: string;
 }
-
-/** Strict own-profile DTO returned by `getMyProfile`. */
 export type MyProfileDto = Omit<Doc<"userProfile">, "profilePic"> & {
   profilePicUrl: string | null;
   role: DisplayLegacyRole;
@@ -136,27 +94,17 @@ export type MyProfileDto = Omit<Doc<"userProfile">, "profilePic"> & {
   memberships: MyProfileMembershipSummary[];
   defaultOrganizationId: Id<"organizations"> | null;
 };
-
 export interface UpsertProfileFromAuthUserArgs {
   authUserId: string;
   name: string;
   email: string;
-  /**
-   * Better Auth `user.emailVerified` threaded from the onCreate trigger.
-   * Platform-admin bootstrap requires `emailVerified === true`; omitted or
-   * false never bootstraps (non-bootstrap upserts are unaffected).
-   */
   emailVerified?: boolean;
 }
-
 export interface ContinueAutoJoinProfileArgs {
   profileId: Id<"userProfile">;
-  /** Keyset cursor (`_creationTime` of the last scanned org); pair with `cursorId`. */
   cursorCreationTime?: number;
-  /** Keyset cursor (`_id` of the last scanned org); pair with `cursorCreationTime`. */
   cursorId?: Id<"organizations">;
 }
-
 export interface ContinueAutoJoinProfileResult {
   scanned: number;
   joined: number;
@@ -164,13 +112,11 @@ export interface ContinueAutoJoinProfileResult {
   continueCursorCreationTime: number | null;
   continueCursorId: Id<"organizations"> | null;
 }
-
 export interface BackfillProfilePlatformAdminFlagsArgs {
   cursor?: string | null;
   batchSize?: number;
   maxScan?: number;
 }
-
 export interface BackfillProfilePlatformAdminFlagsResult {
   scanned: number;
   updated: number;
@@ -178,7 +124,6 @@ export interface BackfillProfilePlatformAdminFlagsResult {
   isDone: boolean;
   continueCursor: string | null;
 }
-
 export interface SyncProfileFromAuthUpdateArgs {
   authUserId: string;
   name: string;
@@ -187,30 +132,20 @@ export interface SyncProfileFromAuthUpdateArgs {
   banReason?: string | null;
   banExpiresAt?: number | null;
 }
-
-export interface SuspendProfileOnAuthDeleteArgs {
-  authUserId: string;
-}
-
+export type SuspendProfileOnAuthDeleteArgs = { authUserId: string };
 export interface ApplyProfileBanStateArgs {
   profileId: Id<"userProfile">;
   suspended: boolean;
   reason?: string;
   expiresAt?: number;
 }
-
 export interface SyncBanToBetterAuthArgs {
   authUserId: string;
   suspended: boolean;
   reason?: string;
   expiresAt?: number;
 }
-
-export interface SyncAuthUserNameArgs {
-  authUserId: string;
-  name: string;
-}
-
+export type SyncAuthUserNameArgs = { authUserId: string; name: string };
 export interface UpdateMyProfileArgs {
   profileId: Id<"userProfile">;
   authUserId: string;
@@ -219,40 +154,23 @@ export interface UpdateMyProfileArgs {
   profilePic?: Id<"_storage">;
   profilePicFileId?: Id<"fileRecords">;
 }
-
 export interface RequestBanUserArgs {
   actorProfileId: Id<"userProfile">;
   profileId: Id<"userProfile">;
   reason?: string;
   expiresInSeconds?: number;
 }
-
 export interface RequestUnbanUserArgs {
   actorProfileId: Id<"userProfile">;
   profileId: Id<"userProfile">;
 }
-
-/**
- * Load a user profile by id. Returns `null` when the profile does not exist.
- * Cross-domain callers should use this source helper instead of reading the
- * `userProfile` table directly. Raw read caveat: suspended and
- * `accountDeletedAt` tombstoned rows are returned too; gate access with
- * `isProfileSuspendedProfile` / the active-member helpers.
- */
+/** Raw profile source helper (returns null when missing; tombstoned rows included). */
 export async function getProfileById(
   ctx: DbCtx,
   profileId: Id<"userProfile">,
 ): Promise<Doc<"userProfile"> | null> {
   return await ctx.db.get("userProfile", profileId);
 }
-
-/**
- * Load a user profile by its Better Auth subject id (`userProfile.userId`)
- * using the `by_userId` index. Returns `null` when no profile exists for the
- * subject. Cross-domain callers should use this source helper instead of
- * reading the `userProfile` table directly. Raw read: suspended/tombstoned
- * profiles are returned as stored.
- */
 export async function getProfileByUserId(
   ctx: DbCtx,
   userId: string,
@@ -262,75 +180,31 @@ export async function getProfileByUserId(
     .withIndex("by_userId", (q) => q.eq("userId", userId))
     .first();
 }
-
-/**
- * Load multiple user profiles by id. The returned array is positionally
- * aligned with `profileIds`, with `null` for ids that do not exist. Duplicate
- * inputs produce repeated lookups/docs.
- */
-async function getProfilesByIds(
-  ctx: DbCtx,
-  profileIds: ReadonlyArray<Id<"userProfile">>,
-): Promise<Array<Doc<"userProfile"> | null>> {
-  const profiles: Array<Doc<"userProfile"> | null> = [];
-  for (const profileId of profileIds) {
-    profiles.push(await getProfileById(ctx, profileId));
-  }
-  return profiles;
-}
-
-/**
- * Load multiple user profiles by Better Auth subject id using `by_userId`.
- * Returned array is positionally aligned with `userIds` and uses `null` for
- * missing subjects; duplicate inputs repeat the lookup/result.
- */
 export async function getProfilesByUserIds(
   ctx: DbCtx,
   userIds: ReadonlyArray<string>,
 ): Promise<Array<Doc<"userProfile"> | null>> {
-  const profiles: Array<Doc<"userProfile"> | null> = [];
-  for (const userId of userIds) {
-    profiles.push(await getProfileByUserId(ctx, userId));
-  }
-  return profiles;
+  return await Promise.all(
+    userIds.map((userId) => getProfileByUserId(ctx, userId)),
+  );
 }
-
-/**
- * Resolve raw profile display names for a bounded list of profile ids, in
- * input order, with `null` for missing profiles. Callers choose their own
- * fallback label ("Unknown", "Unknown Client", etc.).
- */
 export async function getProfileNamesByIds(
   ctx: DbCtx,
   profileIds: ReadonlyArray<Id<"userProfile">>,
 ): Promise<Array<string | null>> {
-  const profiles = await getProfilesByIds(ctx, profileIds);
+  const profiles = await Promise.all(
+    profileIds.map((profileId) => getProfileById(ctx, profileId)),
+  );
   return profiles.map((profile) => profile?.name ?? null);
 }
-
-/**
- * Resolve one profile's display name (`userProfile.name`) or the provided
- * fallback (default `"Unknown"`) when the profile row is missing. Does not
- * filter suspended profiles; this is display-only and never an authorization
- * decision.
- */
 export async function getProfileDisplayName(
   ctx: DbCtx,
   profileId: Id<"userProfile">,
   fallback = "Unknown",
 ): Promise<string> {
-  const profile = await getProfileById(ctx, profileId);
-  return profile?.name ?? fallback;
+  return (await getProfileById(ctx, profileId))?.name ?? fallback;
 }
-
-/**
- * Suspension check for a profile row (or missing/null profile): true when the
- * profile is tombstoned (`accountDeletedAt` set, regardless of ban expiry or
- * status), or suspended and its ban has not expired at `now`. Missing/null
- * profiles are not suspended. Tombstone semantics live here (not in
- * `lib/profileHelpers.isSuspendedProfile`) so timed-ban expiry can never
- * resurrect a deleted account.
- */
+/** Tombstoned or suspended-and-unexpired profiles are suspended; missing/null rows are not. */
 export function isProfileSuspendedProfile(
   profile:
     | Pick<
@@ -345,27 +219,16 @@ export function isProfileSuspendedProfile(
   if (profile.accountDeletedAt !== undefined) return true;
   return isSuspendedProfile(profile, now);
 }
-
-/**
- * Canonical email normalization shared by identity services: reject control
- * characters and trim/lowercase the address.
- */
 export function normalizeEmail(email: string): string {
   assertNoControlChars(email, "email");
   return email.trim().toLowerCase();
 }
-
-/**
- * Explicit bootstrap allowlist: PLATFORM_ADMIN_EMAILS is a comma-separated
- * list of email addresses (trimmed, case-insensitive, empty entries ignored).
- * Unset or empty means fail closed — no automatic platform admin promotion.
- */
+/** Verified-email PLATFORM_ADMIN_EMAILS allowlist; unset/empty fails closed. */
 function isAllowlistedPlatformAdminEmail(email: string): boolean {
   const normalizedEmail = normalizeEmail(email);
   if (!normalizedEmail) return false;
   return getPlatformAdminEmails().includes(normalizedEmail);
 }
-
 function normalizeProfileName(raw: string): string {
   const name = normalizeBoundedText(raw, "name", MAX_PROFILE_NAME_LENGTH);
   if (!name) throw new ConvexError("Name must not be empty");
@@ -374,18 +237,6 @@ function normalizeProfileName(raw: string): string {
   }
   return name;
 }
-
-/**
- * Count effective platform admins (not currently suspended, excluding
- * `excludeProfileId`) through the indexed `platformAdmin` denormalization so
- * the last-admin guard never scans the whole `userProfile` table. Candidate
- * rows are read fail-closed with a `MAX_PLATFORM_ADMIN_ROWS` cap. Legacy rows
- * missing the derived flag are not returned by the index and therefore do not
- * count as "another admin": when the indexed count is zero the guard rejects
- * the ban instead of guessing. Auth sync paths heal the flag whenever an
- * existing profile is touched, and `requestBanUser` still checks the target's
- * raw `privileges` directly.
- */
 async function countEffectivePlatformAdmins(
   ctx: DbCtx,
   excludeProfileId?: Id<"userProfile">,
@@ -407,13 +258,6 @@ async function countEffectivePlatformAdmins(
       !isSuspendedProfile(p),
   ).length;
 }
-
-/**
- * Mirrors ban state to the Better Auth component through the local component
- * adapter and revokes active sessions on ban. Failures are intentionally not
- * swallowed: the profile remains the authoritative source for app authz and
- * the whole mutation rolls back if the mirror cannot be applied.
- */
 async function mirrorBanState(
   ctx: MirrorBanCtx,
   args: {
@@ -442,32 +286,30 @@ async function mirrorBanState(
           },
     },
   });
-  if (args.suspended) {
-    let cursor: string | null = null;
-    for (;;) {
-      const rawResult: unknown = await ctx.runMutation(
-        components.betterAuth.adapter.deleteMany,
-        {
-          input: {
-            model: "session",
-            where: [{ field: "userId", value: args.authUserId }],
-          },
-          paginationOpts: { cursor, numItems: 100 },
+  if (!args.suspended) return;
+  let cursor: string | null = null;
+  for (;;) {
+    const rawResult: unknown = await ctx.runMutation(
+      components.betterAuth.adapter.deleteMany,
+      {
+        input: {
+          model: "session",
+          where: [{ field: "userId", value: args.authUserId }],
         },
-      );
-      if (!isRecord(rawResult)) {
-        throw new Error("Unexpected Better Auth deleteMany result");
-      }
-      const record = rawResult;
-      if (record.isDone === true) break;
-      if (typeof record.continueCursor !== "string") {
-        throw new Error("Unexpected Better Auth deleteMany cursor");
-      }
-      cursor = record.continueCursor;
+        paginationOpts: { cursor, numItems: 100 },
+      },
+    );
+    if (!isRecord(rawResult)) {
+      throw new Error("Unexpected Better Auth deleteMany result");
     }
+    const record = rawResult;
+    if (record.isDone === true) break;
+    if (typeof record.continueCursor !== "string") {
+      throw new Error("Unexpected Better Auth deleteMany cursor");
+    }
+    cursor = record.continueCursor;
   }
 }
-
 function validateBanLiftAttempt(attempt: number | undefined): number {
   if (attempt === undefined) return 1;
   if (
@@ -481,17 +323,6 @@ function validateBanLiftAttempt(attempt: number | undefined): number {
   }
   return attempt;
 }
-
-/**
- * Single scheduling helper for timed-ban expiry lifts. Every timed-ban writer
- * schedules through here with the exact stored expiry so `liftExpiredBan`
- * remains a strict OCC-guarded no-op when superseded. Early fires and failed
- * mirrors use the same helper (with an optional retry delay and next attempt
- * number) instead of dropping the lift; `attempt` is omitted from scheduled
- * args when not supplied so initial schedules and early-fire reschedules stay
- * unchanged. Returns `true` when a job was scheduled, `false` when no
- * scheduler was provided.
- */
 async function scheduleBanExpiryLift(
   ctx: BanSchedulerCtx,
   args: {
@@ -505,9 +336,7 @@ async function scheduleBanExpiryLift(
     args.expectedBanExpiresAt,
     "expectedBanExpiresAt",
   );
-  if (args.attempt !== undefined) {
-    validateBanLiftAttempt(args.attempt);
-  }
+  if (args.attempt !== undefined) validateBanLiftAttempt(args.attempt);
   if (args.retryDelayMs !== undefined) {
     if (!Number.isSafeInteger(args.retryDelayMs) || args.retryDelayMs < 0) {
       throw new ConvexError("retryDelayMs must be a non-negative safe integer");
@@ -534,27 +363,12 @@ async function scheduleBanExpiryLift(
   );
   return true;
 }
-
 type AutoJoinCursor = {
   creationTime: number;
   id: Id<"organizations">;
 };
-
 type AutoJoinMutationCtx = Pick<MutationCtx, "db"> &
   Partial<Pick<MutationCtx, "scheduler">>;
-
-/**
- * One auto-join scan invocation: keyset-batches over active organizations
- * (`by_status`, ascending `_creationTime`/`_id`) in
- * `AUTO_JOIN_ORGANIZATION_BATCH_SIZE` pages, joining only
- * `autoJoinRole: "member"` orgs idempotently. Stops after
- * `MAX_AUTO_JOIN_ORGANIZATION_SCAN` rows with `isDone: false` and a
- * keyset `nextCursor` when a full batch ends exactly at the bound (more
- * rows may remain); the caller defers the remainder instead of failing.
- * Keyset `.take()` batches (not `.paginate()`, which allows only one
- * paginated call per query execution) mirror
- * `resolveDefaultOrganizationMembershipForProfile` in `./memberships`.
- */
 async function runAutoJoinScan(
   ctx: Pick<MutationCtx, "db">,
   profileId: Id<"userProfile">,
@@ -578,19 +392,8 @@ async function runAutoJoinScan(
           : base;
       })
       .order("asc")
-      // Keyset cursor tie-break skips rows at or before the cursor;
-      // the index range already seeks to the cursor key.
       // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) => {
-        if (cursor === null) return true;
-        return q.or(
-          q.gt(q.field("_creationTime"), cursor.creationTime),
-          q.and(
-            q.eq(q.field("_creationTime"), cursor.creationTime),
-            q.gt(q.field("_id"), cursor.id),
-          ),
-        );
-      })
+      .filter((q) => (cursor === null ? true : timeIdTieBreakFilter(q, cursor)))
       .take(AUTO_JOIN_ORGANIZATION_BATCH_SIZE);
     if (rows.length === 0) {
       return { scanned, joined, isDone: true, nextCursor: null };
@@ -598,8 +401,6 @@ async function runAutoJoinScan(
     for (const org of rows) {
       scanned += 1;
       cursor = { creationTime: org._creationTime, id: org._id };
-      // Schema restricts autoJoinRole to the literal "member"; orgs without
-      // it are invite-only.
       if (org.autoJoinRole !== "member") continue;
       const existingMembership = await ctx.db
         .query("memberships")
@@ -615,12 +416,9 @@ async function runAutoJoinScan(
         status: "active",
       });
       joined += 1;
-      await writeAudit(ctx, {
+      await audit(ctx, "member.autoJoined", "membership", membershipId, {
         organizationId: org._id,
         actorProfileId: profileId,
-        action: "member.autoJoined",
-        targetType: "membership",
-        targetId: membershipId,
         details: `profile=${profileId}; role=member`,
       });
     }
@@ -632,17 +430,6 @@ async function runAutoJoinScan(
     }
   }
 }
-
-/**
- * Drive auto-join scans to completion without ever bricking profile
- * creation on a large active-org count. Each invocation scans at most
- * `MAX_AUTO_JOIN_ORGANIZATION_SCAN` organizations; when more remain, the
- * remainder is scheduled as a `continueAutoJoinProfile` hop keyed by the
- * last scanned org's (`_creationTime`, `_id`) cursor, preserving
- * creation-order joins across hops. When no scheduler is available
- * (direct service calls), the scan simply continues in the same mutation
- * rather than silently dropping auto-joins.
- */
 async function driveAutoJoinScan(
   ctx: AutoJoinMutationCtx,
   profileId: Id<"userProfile">,
@@ -685,15 +472,6 @@ async function driveAutoJoinScan(
     cursor = chunk.nextCursor;
   }
 }
-
-/**
- * Deferred auto-join continuation scheduled by `driveAutoJoinScan` when an
- * invocation hits `MAX_AUTO_JOIN_ORGANIZATION_SCAN`. Resumes the keyset
- * scan strictly after the cursor org, so joins stay in org creation
- * order across hops and replays are idempotent (existing memberships are
- * skipped). A missing profile is a no-op done. Cursor halves must be
- * supplied together.
- */
 export async function continueAutoJoinProfile(
   ctx: AutoJoinMutationCtx,
   args: ContinueAutoJoinProfileArgs,
@@ -729,18 +507,15 @@ export async function continueAutoJoinProfile(
   }
   return await driveAutoJoinScan(ctx, args.profileId, cursor);
 }
-
-/**
- * Idempotent profile upsert used by the Better Auth onCreate trigger. Syncs
- * name/email on repeats, bootstraps platform privileges only for explicitly
- * allowlisted *verified* emails (`emailVerified === true`) on active
- * non-deleted privilege-less profiles, audits every bootstrap, and
- * auto-joins active orgs that opt new accounts in via
- * `autoJoinRole: "member"` with deterministic ordering and idempotent
- * memberships. The auto-join scan never fails profile creation: it
- * keyset-batches up to `MAX_AUTO_JOIN_ORGANIZATION_SCAN` orgs per
- * invocation and defers any remainder via `continueAutoJoinProfile`.
- */
+async function auditBootstrapAdmin(
+  ctx: Pick<MutationCtx, "db">,
+  targetId: Id<"userProfile">,
+  email: string,
+): Promise<void> {
+  await audit(ctx, "profile.bootstrapAdmin", "userProfile", targetId, {
+    details: normalizeEmail(email),
+  });
+}
 export async function upsertProfileFromAuthUser(
   ctx: AutoJoinMutationCtx,
   args: UpsertProfileFromAuthUserArgs,
@@ -764,8 +539,6 @@ export async function upsertProfileFromAuthUser(
     if (canBootstrapExisting) {
       patch.privileges = ["platform.admin", "org.create"];
     }
-    // Keep the derived index flag consistent and heal legacy rows missing the
-    // flag whenever a profile is re-synced through the auth upsert path.
     const nextPlatformAdmin =
       canBootstrapExisting ||
       (existing.privileges ?? []).includes("platform.admin");
@@ -776,20 +549,10 @@ export async function upsertProfileFromAuthUser(
       await ctx.db.patch("userProfile", existing._id, patch);
     }
     if (canBootstrapExisting) {
-      await writeAudit(ctx, {
-        action: "profile.bootstrapAdmin",
-        targetType: "userProfile",
-        targetId: existing._id,
-        details: normalizeEmail(args.email),
-      });
+      await auditBootstrapAdmin(ctx, existing._id, args.email);
     }
     return existing._id;
   }
-  // Bootstrap platform admin only for explicitly allowlisted *verified*
-  // emails. Better Auth roles are never consulted. An active non-deleted
-  // profile with no privileges can be promoted once; replays are idempotent.
-  // Re-created auth users with an allowlisted verified email receive a fresh
-  // grant by configuration.
   const bootstrapAdmin =
     args.emailVerified === true && isAllowlistedPlatformAdminEmail(args.email);
   const privileges: Array<"platform.admin" | "org.create"> = bootstrapAdmin
@@ -804,32 +567,11 @@ export async function upsertProfileFromAuthUser(
     accountStatus: "active",
   });
   if (bootstrapAdmin) {
-    await writeAudit(ctx, {
-      action: "profile.bootstrapAdmin",
-      targetType: "userProfile",
-      targetId: profileId,
-      details: normalizeEmail(args.email),
-    });
+    await auditBootstrapAdmin(ctx, profileId, args.email);
   }
-  // Auto-join active organizations that opt new accounts in. Idempotent:
-  // skip any existing membership for (organization, profile). The scan
-  // keyset-batches in creation order and defers (never drops) any orgs
-  // beyond the per-invocation scan bound via a scheduled continuation,
-  // so a huge active-org set cannot brick profile creation.
   await driveAutoJoinScan(ctx, profileId, null);
   return profileId;
 }
-
-/**
- * Backfill the derived `platformAdmin` index flag from raw `privileges` for
- * legacy rows that predate the denormalization (missing or stale flag). Safe
- * and idempotent: only rows whose flag differs from
- * `privileges.includes("platform.admin")` are patched, in bounded pagination
- * batches. One call scans at most `maxScan` rows (default/capped by
- * `MAX_BACKFILL_PROFILE_SCAN`) starting at `cursor`; when the cap is hit at a
- * page boundary the result is `truncated` with a `continueCursor` to resume
- * from. Writes a single summary audit row per call (never per-row audits).
- */
 export async function backfillProfilePlatformAdminFlags(
   ctx: Pick<MutationCtx, "db">,
   args: BackfillProfilePlatformAdminFlagsArgs = {},
@@ -856,10 +598,6 @@ export async function backfillProfilePlatformAdminFlags(
   let truncated = false;
   let continueCursor: string | null = null;
   for (;;) {
-    // Indexed full-table scan via `by_userId`: `gte("userId", "")` covers
-    // every profile — the empty string is the minimum string bound, so it
-    // also includes a theoretically-empty userId (schema requires
-    // `v.string()` with no minimum length).
     const page = await ctx.db
       .query("userProfile")
       .withIndex("by_userId", (q) => q.gte("userId", ""))
@@ -888,12 +626,15 @@ export async function backfillProfilePlatformAdminFlags(
     }
     cursor = page.continueCursor;
   }
-  await writeAudit(ctx, {
-    action: "profile.backfillPlatformAdminFlags",
-    targetType: "userProfile",
-    targetId: "platformAdminBackfill",
-    details: `scanned=${scanned};updated=${updated};truncated=${truncated}`,
-  });
+  await audit(
+    ctx,
+    "profile.backfillPlatformAdminFlags",
+    "userProfile",
+    "platformAdminBackfill",
+    {
+      details: `scanned=${scanned};updated=${updated};truncated=${truncated}`,
+    },
+  );
   return {
     scanned,
     updated,
@@ -902,16 +643,6 @@ export async function backfillProfilePlatformAdminFlags(
     continueCursor: truncated ? continueCursor : null,
   };
 }
-
-/**
- * Better Auth onUpdate sync: only name/email (and a BA-originated ban=true).
- * An unrelated Better Auth update-user call must NEVER clear or alter local
- * suspension state; unbanning is driven by guarded Convex mutations. Also
- * heals the derived `platformAdmin` index flag on legacy rows it touches.
- * Handles a missing profile as a no-op, defaults nullish ban reasons to
- * "No reason provided", treats null/undefined expiry as permanent, and
- * schedules the expiry lift for BA-originated timed bans (except tombstones).
- */
 export async function syncProfileFromAuthUpdate(
   ctx: Pick<MutationCtx, "db"> & BanSchedulerCtx,
   args: SyncProfileFromAuthUpdateArgs,
@@ -928,8 +659,6 @@ export async function syncProfileFromAuthUpdate(
   } = {};
   if (profile.name !== args.name) patch.name = args.name;
   if (profile.email !== args.email) patch.email = args.email;
-  // Heal the derived admin index flag for legacy rows missing it whenever an
-  // auth update touches an existing profile (no privileges change here).
   const nextPlatformAdmin = (profile.privileges ?? []).includes(
     "platform.admin",
   );
@@ -946,12 +675,8 @@ export async function syncProfileFromAuthUpdate(
   if (args.banned === true && profile.accountDeletedAt === undefined) {
     patch.accountStatus = "suspended";
     patch.banReason = args.banReason ?? "No reason provided";
-    // null/undefined expiry means permanent: explicitly clear any stored
-    // expiry instead of coalescing to the old value. Tombstoned profiles
-    // remain terminal and are not rewritten by Better Auth ban updates.
     patch.banExpiresAt = args.banExpiresAt ?? undefined;
   }
-  // banned === false is intentionally ignored here.
   if (Object.keys(patch).length > 0) {
     await ctx.db.patch("userProfile", profile._id, patch);
   }
@@ -965,12 +690,6 @@ export async function syncProfileFromAuthUpdate(
     });
   }
 }
-
-/**
- * Better Auth onDelete: tombstone the profile so issued tokens stop working
- * here. Missing profiles are a no-op; sets the explicit `accountDeletedAt`
- * tombstone and clears any expiry.
- */
 export async function suspendProfileOnAuthDelete(
   ctx: Pick<MutationCtx, "db">,
   args: SuspendProfileOnAuthDeleteArgs,
@@ -984,12 +703,6 @@ export async function suspendProfileOnAuthDelete(
     accountDeletedAt: Date.now(),
   });
 }
-
-/**
- * Adapter-based Better Auth ban mirror + session revocation (no auth headers).
- * Preserved as an internal mutation endpoint for callers that need the mirror
- * without touching the local profile row.
- */
 export async function syncBanToBetterAuth(
   ctx: MirrorBanCtx,
   args: SyncBanToBetterAuthArgs,
@@ -1001,13 +714,6 @@ export async function syncBanToBetterAuth(
     expiresAt: args.expiresAt,
   });
 }
-
-/**
- * Shared ban-state writer: patch the authoritative profile row, mirror the
- * state (and revoke sessions on ban) to Better Auth, and schedule the expiry
- * lift for timed bans. Callers perform their own precondition/guard checks
- * before invoking this helper.
- */
 async function writeProfileBanState(
   ctx: ProfileMutationCtx,
   args: {
@@ -1048,22 +754,12 @@ async function writeProfileBanState(
     suspended: false,
   });
 }
-
-/**
- * Shared guarded-state helper: patch profile ban state and mirror it to the
- * Better Auth component (ban fields + active session revocation) atomically.
- * Missing profiles reject with "User profile not found"; tombstoned
- * (`accountDeletedAt`) profiles reject on both branches.
- */
 export async function applyProfileBanState(
   ctx: ProfileMutationCtx,
   args: ApplyProfileBanStateArgs,
 ): Promise<void> {
   const profile = await getProfileById(ctx, args.profileId);
   if (!profile) throw new ConvexError("User profile not found");
-  // Tombstones are terminal: neither (re-)banning nor unbanning may rewrite a
-  // deleted account's state. The only legitimate tombstone setter is
-  // `suspendProfileOnAuthDelete` (Better Auth onDelete trigger).
   if (profile.accountDeletedAt !== undefined) {
     throw new ConvexError("Cannot change ban state for a deleted account");
   }
@@ -1078,10 +774,6 @@ export async function applyProfileBanState(
     expiresAt,
   });
 }
-
-/**
- * Keep Better Auth user.name consistent with local profile edits.
- */
 export async function syncAuthUserName(
   ctx: MirrorBanCtx,
   args: SyncAuthUserNameArgs,
@@ -1094,23 +786,6 @@ export async function syncAuthUserName(
     },
   });
 }
-
-/**
- * Build the current-profile DTO from an authz-resolved viewer: strips the raw
- * `profilePic` storage id, resolves a gateway-safe `profilePicUrl`, includes
- * only active-organization memberships in deterministic order, and derives
- * the display-only legacy `role` via `displayLegacyRoleForActor` (never an
- * authorization decision; the authz wrapper already authenticated/screened
- * the actor). Memberships are keyset-batched over `by_user` (ascending
- * `_creationTime`/`_id`, the same order the previous in-memory sort
- * produced) up to `MAX_PROFILE_MEMBERSHIP_SCAN` scanned rows, so profiles
- * with >1,000 total memberships mostly pointing at archived orgs still
- * succeed; scanning past the bound, or collecting more than
- * `MAX_PROFILE_MEMBERSHIP_SUMMARIES` active-organization summaries, fails
- * closed. Keyset `.take()` batches (not `.paginate()`, which allows only
- * one paginated call per query execution) mirror
- * `resolveDefaultOrganizationMembershipForProfile` in `./memberships`.
- */
 export async function getMyProfile(
   ctx: ProfileReadCtx,
   args: { actor: ProfileViewer },
@@ -1129,19 +804,8 @@ export async function getMyProfile(
           : base;
       })
       .order("asc")
-      // Keyset cursor tie-break skips rows at or before the cursor;
-      // the index range already seeks to the cursor key.
       // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) => {
-        if (cursor === null) return true;
-        return q.or(
-          q.gt(q.field("_creationTime"), cursor.creationTime),
-          q.and(
-            q.eq(q.field("_creationTime"), cursor.creationTime),
-            q.gt(q.field("_id"), cursor.id),
-          ),
-        );
-      })
+      .filter((q) => (cursor === null ? true : timeIdTieBreakFilter(q, cursor)))
       .take(PROFILE_MEMBERSHIP_BATCH_SIZE);
     for (const m of rows) {
       scanned += 1;
@@ -1192,28 +856,8 @@ export async function getMyProfile(
     defaultOrganizationId: defaultOrg?._id ?? null,
   };
 }
-
-/**
- * Return the display-only legacy role for an authz-resolved viewer. This is
- * UI compatibility output only and must never be used for authorization.
- */
-export function getMyRole(actor: {
-  orgRole: OrgRole | null;
-  platformAdmin?: boolean;
-  profile: { privileges?: ReadonlyArray<string> };
-}): DisplayLegacyRole {
-  return displayLegacyRoleForActor(actor);
-}
-
-/**
- * Validate and apply own-profile edits. Rejects conflicting profile-picture
- * inputs, resolves legacy storage ids and file-record ids to a gateway claim
- * (claiming for `userProfile`/profileId), releases the previous picture claim
- * when replaced, patches the profile, mirrors name changes to Better Auth via
- * `syncAuthUserName`, and writes the `profile.updated` audit row with the
- * comma-joined patched field names. No-op writes nothing when no fields were
- * supplied.
- */
+/** Display-only legacy role (never used for authorization). */
+export const getMyRole = displayLegacyRoleForActor;
 export async function updateMyProfile(
   ctx: ProfileMutationCtx,
   args: UpdateMyProfileArgs,
@@ -1259,34 +903,19 @@ export async function updateMyProfile(
       });
     }
   }
-  if (Object.keys(patch).length > 0) {
-    await ctx.db.patch("userProfile", args.profileId, patch);
-    if (patch.name !== undefined) {
-      await syncAuthUserName(ctx, {
-        authUserId: args.authUserId,
-        name: patch.name,
-      });
-    }
-    await writeAudit(ctx, {
-      actorProfileId: args.profileId,
-      action: "profile.updated",
-      targetType: "userProfile",
-      targetId: args.profileId,
-      details: Object.keys(patch).join(","),
+  if (Object.keys(patch).length === 0) return;
+  await ctx.db.patch("userProfile", args.profileId, patch);
+  if (patch.name !== undefined) {
+    await syncAuthUserName(ctx, {
+      authUserId: args.authUserId,
+      name: patch.name,
     });
   }
+  await audit(ctx, "profile.updated", "userProfile", args.profileId, {
+    actorProfileId: args.profileId,
+    details: Object.keys(patch).join(","),
+  });
 }
-
-/**
- * Platform-admin ban: rejects self-ban, requires a safe positive integer
- * `expiresInSeconds` within `MAX_BAN_EXPIRES_IN_SECONDS` when supplied,
- * rejects missing targets, prevents banning the last effective platform admin
- * (active unsuspended admin other than the target), patches suspended state,
- * mirrors the ban + revokes Better Auth sessions via `syncBanToBetterAuth`,
- * schedules automatic expiry lifting through the shared scheduling helper when
- * `expiresAt` is set, and writes the `profile.ban` audit row. Privilege gating
- * is enforced by the endpoint authz boundary.
- */
 export async function requestBanUser(
   ctx: ProfileMutationCtx,
   args: RequestBanUserArgs,
@@ -1329,27 +958,11 @@ export async function requestBanUser(
     reason,
     expiresAt,
   });
-  await writeAudit(ctx, {
+  await audit(ctx, "profile.ban", "userProfile", args.profileId, {
     actorProfileId: args.actorProfileId,
-    action: "profile.ban",
-    targetType: "userProfile",
-    targetId: args.profileId,
     details: reason,
   });
 }
-
-/**
- * Scheduled ban-expiry lift: transitions a timed suspension back to `"active"`
- * when `expectedBanExpiresAt` still matches the stored `banExpiresAt` and the
- * profile is not tombstoned. Early fires reschedule for the stored expiry
- * preserving the current attempt; a failed Better Auth mirror retries with
- * exponential backoff up to `MAX_BAN_LIFT_ATTEMPTS` and then fails closed
- * (profile stays suspended) with a sanitized `profile.banExpiryFailed` audit
- * instead of looping forever. A superseded/expired-mismatched job no-ops under
- * the OCC guard. Timed-ban authz paths still consult the clock when evaluating
- * a stored expiry; the scheduled write ensures reactive query subscribers
- * observe the transition without relying on polling.
- */
 export async function liftExpiredBan(
   ctx: ProfileMutationCtx,
   args: {
@@ -1391,12 +1004,15 @@ export async function liftExpiredBan(
         fallback: "Ban expiry lift failed",
         maxLength: 500,
       });
-      await writeAudit(ctx, {
-        action: "profile.banExpiryFailed",
-        targetType: "userProfile",
-        targetId: args.profileId,
-        details: `attempt=${attempt};maxAttempts=${MAX_BAN_LIFT_ATTEMPTS};expectedBanExpiresAt=${args.expectedBanExpiresAt};error=${sanitizedError}`,
-      });
+      await audit(
+        ctx,
+        "profile.banExpiryFailed",
+        "userProfile",
+        args.profileId,
+        {
+          details: `attempt=${attempt};maxAttempts=${MAX_BAN_LIFT_ATTEMPTS};expectedBanExpiresAt=${args.expectedBanExpiresAt};error=${sanitizedError}`,
+        },
+      );
       return { lifted: false, rescheduled: false };
     }
     if (!ctx.scheduler) throw error;
@@ -1418,31 +1034,17 @@ export async function liftExpiredBan(
     banReason: undefined,
     banExpiresAt: undefined,
   });
-  await writeAudit(ctx, {
-    action: "profile.banExpired",
-    targetType: "userProfile",
-    targetId: args.profileId,
+  await audit(ctx, "profile.banExpired", "userProfile", args.profileId, {
     ...(previousReason !== undefined ? { details: previousReason } : {}),
   });
   return { lifted: true, rescheduled: false };
 }
-
-/**
- * Platform-admin unban: rejects missing targets and explicit deleted-account
- * tombstones, treats already-unsuspended profiles with no persisted ban state
- * as a no-op (no mirror/audit), otherwise clears ban fields, mirrors the
- * unban to Better Auth via `syncBanToBetterAuth`, and writes the
- * `profile.unban` audit row carrying the previous reason. Privilege gating is
- * enforced by the endpoint authz boundary.
- */
 export async function requestUnbanUser(
   ctx: ProfileMutationCtx,
   args: RequestUnbanUserArgs,
 ): Promise<void> {
   const target = await getProfileById(ctx, args.profileId);
   if (!target) throw new ConvexError("User profile not found");
-  // Explicit tombstone set only by the Better Auth delete trigger. A normal
-  // ban whose reason text happens to be "Account deleted" is still liftable.
   if (target.accountDeletedAt !== undefined) {
     throw new ConvexError("Cannot unban a deleted account");
   }
@@ -1456,11 +1058,8 @@ export async function requestUnbanUser(
     profile: target,
     suspended: false,
   });
-  await writeAudit(ctx, {
+  await audit(ctx, "profile.unban", "userProfile", args.profileId, {
     actorProfileId: args.actorProfileId,
-    action: "profile.unban",
-    targetType: "userProfile",
-    targetId: args.profileId,
     details: previousReason,
   });
 }

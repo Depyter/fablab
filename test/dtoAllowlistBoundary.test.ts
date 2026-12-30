@@ -1,204 +1,95 @@
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
-import { setupUsers } from "./helper";
+import {
+  addMember,
+  createOrg,
+  DAY_MS,
+  HOUR_MS,
+  insertEventType,
+  insertModerationTask,
+} from "./fixtures";
+import { setupUsers, type TestActor, type TestSetup } from "./helper";
 import { enableUnmoderatedTextForTests } from "./testEnv";
 
-// Fixtures exercise DTO projection only; no moderation provider calls occur.
 enableUnmoderatedTextForTests();
 
-const HOUR = 3_600_000;
-const DAY = 86_400_000;
-
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-
-const BOOKING_SUMMARY_KEYS = [
-  "_id",
-  "_creationTime",
-  "organizationId",
-  "kind",
-  "eventTypeId",
-  "occurrenceId",
-  "participantProfileId",
-  "assignedStaffProfileId",
-  "title",
-  "status",
-  "totalCents",
-  "totalPaidCents",
-  "stockAllocated",
-  "stockConsumed",
-  "fulfillmentMode",
-  "materialMode",
-  "pricingVariant",
-  "createdAt",
-  "archivalDeadline",
-];
-
-const BOOKING_DETAIL_KEYS = [
-  ...BOOKING_SUMMARY_KEYS,
+const SUMMARY_KEYS =
+  "_id _creationTime organizationId kind eventTypeId occurrenceId participantProfileId assignedStaffProfileId title status totalCents totalPaidCents stockAllocated stockConsumed fulfillmentMode materialMode pricingVariant createdAt archivalDeadline".split(
+    " ",
+  );
+const DETAIL_KEYS = [
+  ...SUMMARY_KEYS,
   "description",
   "notes",
   "lines",
   "truncated",
 ];
-
-const BOOKING_LINE_KEYS = [
-  "_id",
-  "_creationTime",
-  "organizationId",
-  "bookingId",
-  "itemId",
-  "variantName",
-  "kind",
-  "description",
-  "startsAt",
-  "endsAt",
-  "resourceId",
-  "quantity",
-  "setupFeeCents",
-  "timeCostCents",
-  "materialCostCents",
-  "lineTotalCents",
-  "rateCents",
-  "unitName",
-  "durationMinutes",
-  "materials",
-];
-
-const BOOKING_MATERIAL_KEYS = [
-  "_id",
-  "_creationTime",
-  "organizationId",
-  "bookingLineId",
-  "materialId",
-  "quantityMilli",
-  "unitPriceCents",
-  "lineCostCents",
-];
-
-const BOOKING_FORBIDDEN_KEYS = [
-  "clientRequestId",
-  "formResponses",
-  "createdByProfileId",
-  "attachmentFileIds",
-  "moderationTaskId",
-  "payload",
-  "snapshot",
-];
-
-const OCCURRENCE_REGISTRATION_KEYS = [
-  "_id",
-  "_creationTime",
-  "organizationId",
-  "occurrenceId",
-  "eventTypeId",
-  "participantProfileId",
-  "status",
-  "participantName",
-  "participantEmail",
-];
-
-const MY_REGISTRATION_KEYS = [
-  "_id",
-  "_creationTime",
-  "organizationId",
-  "occurrenceId",
-  "eventTypeId",
-  "participantProfileId",
-  "status",
-  "occurrenceStartsAt",
-  "occurrenceStatus",
-  "eventTypeName",
-];
-
-const BOOKING_DETAILS_TRUNCATION_KEYS = [
-  "eventTypeLinks",
-  "lines",
-  "materials",
-  "payments",
-];
-
-const CALENDAR_BOOKINGS_ENVELOPE_KEYS = ["items", "truncated"];
-
-const CALENDAR_BOOKING_ITEM_KEYS = [
-  "_id",
-  "clientName",
-  "endTime",
-  "projectAlias",
-  "projectId",
-  "projectStatus",
-  "resourceId",
-  "serviceId",
-  "startTime",
-];
-
-const REGISTRATION_FORBIDDEN_KEYS = [
-  "formResponses",
-  "checkInCode",
-  "bookingId",
-  "moderationStatus",
-  "moderationCategory",
-  "moderationTaskId",
-  "payload",
-  "snapshot",
-];
-
-function sorted(keys: ReadonlyArray<string>): Array<string> {
-  return [...keys].sort();
-}
-
-function assertForbiddenKeysAbsent(
-  row: Record<string, unknown>,
-  forbiddenKeys: ReadonlyArray<string>,
-): void {
-  for (const key of forbiddenKeys) {
-    expect(row).not.toHaveProperty(key);
-  }
-}
-
-async function setupDtoFixture(ctx: Ctx) {
-  const { organizationId } = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
-    { name: "DTO Allowlist Boundary Lab" },
+const LINE_KEYS =
+  "_id _creationTime organizationId bookingId itemId variantName kind description startsAt endsAt resourceId quantity setupFeeCents timeCostCents materialCostCents lineTotalCents rateCents unitName durationMinutes materials".split(
+    " ",
   );
-  await ctx.t.run((c) =>
-    c.db.insert("memberships", {
-      organizationId,
-      userProfileId: ctx.harleyId,
-      role: "member",
-      status: "active",
-    }),
+const MATERIAL_KEYS =
+  "_id _creationTime organizationId bookingLineId materialId quantityMilli unitPriceCents lineCostCents".split(
+    " ",
+  );
+const BOOKING_FORBIDDEN =
+  "clientRequestId formResponses createdByProfileId attachmentFileIds moderationTaskId payload snapshot".split(
+    " ",
+  );
+const OCC_REG_KEYS =
+  "_id _creationTime organizationId occurrenceId eventTypeId participantProfileId status participantName participantEmail".split(
+    " ",
+  );
+const MY_REG_KEYS =
+  "_id _creationTime organizationId occurrenceId eventTypeId participantProfileId status occurrenceStartsAt occurrenceStatus eventTypeName".split(
+    " ",
+  );
+const TRUNC_KEYS = "eventTypeLinks lines materials payments".split(" ");
+const CAL_ENV_KEYS = ["items", "truncated"];
+const CAL_ITEM_KEYS =
+  "_id clientName endTime projectAlias projectId projectStatus resourceId serviceId startTime".split(
+    " ",
+  );
+const REG_FORBIDDEN =
+  "formResponses checkInCode bookingId moderationStatus moderationCategory moderationTaskId payload snapshot".split(
+    " ",
   );
 
+function expectDto(
+  row: object,
+  keys: readonly string[],
+  forbidden: readonly string[],
+  match?: object,
+) {
+  expect(Object.keys(row).sort()).toEqual([...keys].sort());
+  for (const k of forbidden) expect(row).not.toHaveProperty(k);
+  if (match) expect(row).toMatchObject(match);
+}
+
+async function setupDtoFixture(ctx: TestSetup) {
+  const organizationId = await createOrg(ctx, "DTO Allowlist Boundary Lab");
+  await addMember(ctx, organizationId, ctx.harleyId);
   const now = Date.now();
-  const startsAt = now + HOUR;
-  const endsAt = startsAt + HOUR;
+  const startsAt = now + HOUR_MS;
+  const endsAt = startsAt + HOUR_MS;
   const createdAt = now - 1_000;
-  const archivalDeadline = now + 30 * DAY;
-  const lineStartsAt = startsAt;
-  const lineEndsAt = startsAt + HOUR;
+  const archivalDeadline = now + 30 * DAY_MS;
+
+  const moderationTaskId = await insertModerationTask(ctx.t, {
+    organizationId,
+    targetType: "booking",
+    targetId: "dto-allowlist-target",
+    texts: ["DTO input"],
+    nextAttemptAt: now,
+  });
+  const eventTypeId = await insertEventType(ctx.t, {
+    organizationId,
+    name: "DTO Workshop",
+    slug: "dto-workshop",
+    description: "DTO fixture event type",
+  });
 
   const ids = await ctx.t.run(async (c) => {
-    const moderationTaskId = await c.db.insert("moderationTasks", {
-      organizationId,
-      targetType: "booking",
-      targetId: "dto-allowlist-target",
-      texts: ["DTO input"],
-      status: "pending",
-      attempts: 0,
-      nextAttemptAt: now,
-    });
-    const eventTypeId = await c.db.insert("eventTypes", {
-      organizationId,
-      name: "DTO Workshop",
-      slug: "dto-workshop",
-      description: "DTO fixture event type",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 5,
-      visibility: "public",
-      status: "active",
-      moderationStatus: "clean",
-    });
     const eventSeriesId = await c.db.insert("eventSeries", {
       organizationId,
       eventTypeId,
@@ -273,8 +164,8 @@ async function setupDtoFixture(ctx: Ctx) {
       variantName: "UP",
       kind: "time",
       description: "DTO frozen line",
-      startsAt: lineStartsAt,
-      endsAt: lineEndsAt,
+      startsAt,
+      endsAt,
       resourceId,
       quantity: 1,
       setupFeeCents: 1_500,
@@ -285,7 +176,7 @@ async function setupDtoFixture(ctx: Ctx) {
       unitName: "hour",
       durationMinutes: 60,
     });
-    const bookingMaterialId = await c.db.insert("bookingMaterials", {
+    await c.db.insert("bookingMaterials", {
       organizationId,
       bookingLineId,
       materialId,
@@ -313,229 +204,167 @@ async function setupDtoFixture(ctx: Ctx) {
       formResponses: JSON.stringify({ meal: "none" }),
       checkInCode: "fedcba9876543210",
     });
-    return {
-      moderationTaskId,
-      eventTypeId,
-      occurrenceId,
-      resourceId,
-      materialId,
-      bookingId,
-      bookingLineId,
-      bookingMaterialId,
-      registrationId,
-      staffRegistrationId,
-    };
+    return { occurrenceId, bookingId, registrationId, staffRegistrationId };
   });
 
   return {
     organizationId,
+    eventTypeId,
     ...ids,
     startsAt,
     endsAt,
     createdAt,
     archivalDeadline,
-    lineStartsAt,
-    lineEndsAt,
   };
 }
 
 describe("strict allowlist DTO boundary", () => {
   test("getBooking/listBookings project explicit booking, line, and material fields and hide internal pointers", async () => {
     const ctx = await setupUsers();
-    const fixture = await setupDtoFixture(ctx);
+    const f = await setupDtoFixture(ctx);
+    const getBook = (a: TestActor) =>
+      a.query(api.bookings.bookings.getBooking, {
+        organizationId: f.organizationId,
+        bookingId: f.bookingId,
+      });
+    const listBooks = (a: TestActor, status?: "pending") =>
+      a.query(api.bookings.bookings.listBookings, {
+        organizationId: f.organizationId,
+        ...(status ? { status } : {}),
+      });
 
-    const memberDetail = await ctx.tHarley.query(
-      api.bookings.bookings.getBooking,
-      { organizationId: fixture.organizationId, bookingId: fixture.bookingId },
+    const mDetail = await getBook(ctx.tHarley);
+    expectDto(
+      mDetail,
+      DETAIL_KEYS,
+      [...BOOKING_FORBIDDEN, "moderationStatus", "moderationCategory"],
+      {
+        totalCents: 12_345,
+        totalPaidCents: 2_500,
+        createdAt: f.createdAt,
+        archivalDeadline: f.archivalDeadline,
+        truncated: false,
+      },
     );
-    expect(Object.keys(memberDetail).sort()).toEqual(
-      sorted(BOOKING_DETAIL_KEYS),
-    );
-    assertForbiddenKeysAbsent(
-      memberDetail as unknown as Record<string, unknown>,
-      BOOKING_FORBIDDEN_KEYS,
-    );
-    expect(memberDetail).not.toHaveProperty("moderationStatus");
-    expect(memberDetail).not.toHaveProperty("moderationCategory");
-    expect(memberDetail.totalCents).toBe(12_345);
-    expect(memberDetail.totalPaidCents).toBe(2_500);
-    expect(Number.isInteger(memberDetail.totalCents)).toBe(true);
-    expect(Number.isInteger(memberDetail.totalPaidCents)).toBe(true);
-    expect(memberDetail.createdAt).toBe(fixture.createdAt);
-    expect(memberDetail.archivalDeadline).toBe(fixture.archivalDeadline);
-    expect(memberDetail.truncated).toBe(false);
+    expect(Number.isInteger(mDetail.totalCents)).toBe(true);
+    expect(Number.isInteger(mDetail.totalPaidCents)).toBe(true);
 
-    const memberLine = memberDetail.lines[0];
-    if (!memberLine) throw new Error("member booking line missing");
-    expect(Object.keys(memberLine).sort()).toEqual(sorted(BOOKING_LINE_KEYS));
-    expect(memberLine.startsAt).toBe(fixture.lineStartsAt);
-    expect(memberLine.endsAt).toBe(fixture.lineEndsAt);
-    expect(memberLine.lineTotalCents).toBe(4_900);
-    expect(Number.isInteger(memberLine.lineTotalCents)).toBe(true);
-
-    const memberMaterial = memberLine.materials[0];
-    if (!memberMaterial) throw new Error("member booking material missing");
-    expect(Object.keys(memberMaterial).sort()).toEqual(
-      sorted(BOOKING_MATERIAL_KEYS),
-    );
-    expect(memberMaterial).not.toHaveProperty("costPerUnitCents");
-    expect(memberMaterial.unitPriceCents).toBe(200);
-    expect(memberMaterial.lineCostCents).toBe(400);
-    expect(memberMaterial.quantityMilli).toBe(2_000);
-    expect(Number.isInteger(memberMaterial.unitPriceCents)).toBe(true);
-    expect(Number.isInteger(memberMaterial.lineCostCents)).toBe(true);
-
-    const staffDetail = await ctx.tMaker.query(
-      api.bookings.bookings.getBooking,
-      { organizationId: fixture.organizationId, bookingId: fixture.bookingId },
-    );
-    expect(Object.keys(staffDetail).sort()).toEqual(
-      sorted([
-        ...BOOKING_DETAIL_KEYS,
-        "moderationStatus",
-        "moderationCategory",
-      ]),
-    );
-    assertForbiddenKeysAbsent(
-      staffDetail as unknown as Record<string, unknown>,
-      BOOKING_FORBIDDEN_KEYS,
-    );
-    expect(staffDetail).toMatchObject({
-      moderationStatus: "pending",
-      moderationCategory: "spam",
-      truncated: false,
+    const mLine = mDetail.lines[0];
+    if (!mLine) throw new Error("member booking line missing");
+    expectDto(mLine, LINE_KEYS, [], {
+      startsAt: f.startsAt,
+      endsAt: f.endsAt,
+      lineTotalCents: 4_900,
     });
-    const staffLine = staffDetail.lines[0];
-    if (!staffLine) throw new Error("staff booking line missing");
-    const staffMaterial = staffLine.materials[0];
-    if (!staffMaterial) throw new Error("staff booking material missing");
-    expect(Object.keys(staffMaterial).sort()).toEqual(
-      sorted([...BOOKING_MATERIAL_KEYS, "costPerUnitCents"]),
-    );
-    expect(staffMaterial.costPerUnitCents).toBe(100);
+    expect(Number.isInteger(mLine.lineTotalCents)).toBe(true);
 
-    const memberList = await ctx.tHarley.query(
-      api.bookings.bookings.listBookings,
-      { organizationId: fixture.organizationId },
+    const mMat = mLine.materials[0];
+    if (!mMat) throw new Error("member booking material missing");
+    expectDto(mMat, MATERIAL_KEYS, ["costPerUnitCents"], {
+      unitPriceCents: 200,
+      lineCostCents: 400,
+      quantityMilli: 2_000,
+    });
+    expect(Number.isInteger(mMat.unitPriceCents)).toBe(true);
+    expect(Number.isInteger(mMat.lineCostCents)).toBe(true);
+
+    const sDetail = await getBook(ctx.tMaker);
+    expectDto(
+      sDetail,
+      [...DETAIL_KEYS, "moderationStatus", "moderationCategory"],
+      BOOKING_FORBIDDEN,
+      {
+        moderationStatus: "pending",
+        moderationCategory: "spam",
+        truncated: false,
+      },
     );
-    expect(memberList).toHaveLength(1);
-    const memberRow = memberList[0];
-    if (!memberRow) throw new Error("member booking list row missing");
-    expect(Object.keys(memberRow).sort()).toEqual(sorted(BOOKING_SUMMARY_KEYS));
-    assertForbiddenKeysAbsent(
-      memberRow as unknown as Record<string, unknown>,
-      BOOKING_FORBIDDEN_KEYS,
-    );
-    expect(memberRow).not.toHaveProperty("moderationStatus");
-    expect(memberRow).not.toHaveProperty("moderationCategory");
-    expect(memberRow).not.toHaveProperty("description");
-    expect(memberRow).not.toHaveProperty("notes");
-    expect(memberRow).not.toHaveProperty("lines");
-    expect(memberRow).toMatchObject({
-      _id: fixture.bookingId,
-      title: "DTO Booking",
-      status: "pending",
-      participantProfileId: ctx.harleyId,
-      totalCents: 12_345,
-      totalPaidCents: 2_500,
+    const sMat = sDetail.lines[0]?.materials[0];
+    if (!sMat) throw new Error("staff booking material missing");
+    expectDto(sMat, [...MATERIAL_KEYS, "costPerUnitCents"], [], {
+      costPerUnitCents: 100,
     });
 
-    const staffList = await ctx.tMaker.query(
-      api.bookings.bookings.listBookings,
-      { organizationId: fixture.organizationId },
-    );
-    expect(staffList).toHaveLength(1);
-    const staffRow = staffList[0];
-    if (!staffRow) throw new Error("staff booking list row missing");
-    expect(Object.keys(staffRow).sort()).toEqual(
-      sorted([
-        ...BOOKING_SUMMARY_KEYS,
+    const mList = await listBooks(ctx.tHarley);
+    expect(mList).toHaveLength(1);
+    if (!mList[0]) throw new Error("member booking list row missing");
+    expectDto(
+      mList[0],
+      SUMMARY_KEYS,
+      [
+        ...BOOKING_FORBIDDEN,
         "moderationStatus",
         "moderationCategory",
-      ]),
+        "description",
+        "notes",
+        "lines",
+      ],
+      {
+        _id: f.bookingId,
+        title: "DTO Booking",
+        status: "pending",
+        participantProfileId: ctx.harleyId,
+        totalCents: 12_345,
+        totalPaidCents: 2_500,
+      },
     );
-    assertForbiddenKeysAbsent(
-      staffRow as unknown as Record<string, unknown>,
-      BOOKING_FORBIDDEN_KEYS,
-    );
-    expect(staffRow).toMatchObject({
-      moderationStatus: "pending",
-      moderationCategory: "spam",
-    });
 
-    const staffPendingList = await ctx.tMaker.query(
-      api.bookings.bookings.listBookings,
-      { organizationId: fixture.organizationId, status: "pending" },
+    const sList = await listBooks(ctx.tMaker);
+    expect(sList).toHaveLength(1);
+    if (!sList[0]) throw new Error("staff booking list row missing");
+    expectDto(
+      sList[0],
+      [...SUMMARY_KEYS, "moderationStatus", "moderationCategory"],
+      BOOKING_FORBIDDEN,
+      {
+        moderationStatus: "pending",
+        moderationCategory: "spam",
+      },
     );
-    expect(staffPendingList.map((row) => row._id)).toEqual([fixture.bookingId]);
-    expect(Object.keys(staffPendingList[0] ?? {}).sort()).toEqual(
-      sorted([
-        ...BOOKING_SUMMARY_KEYS,
-        "moderationStatus",
-        "moderationCategory",
-      ]),
+
+    const sPending = await listBooks(ctx.tMaker, "pending");
+    expect(sPending.map((r) => r._id)).toEqual([f.bookingId]);
+    expectDto(
+      sPending[0] ?? {},
+      [...SUMMARY_KEYS, "moderationStatus", "moderationCategory"],
+      [],
     );
   });
 
   test("listRegistrationsForOccurrence/getMyRegistrations project explicit registration fields without internal pointers", async () => {
     const ctx = await setupUsers();
-    const fixture = await setupDtoFixture(ctx);
+    const f = await setupDtoFixture(ctx);
+    const listRegs = (a: TestActor) =>
+      a.query(api.events.registrations.listRegistrationsForOccurrence, {
+        organizationId: f.organizationId,
+        occurrenceId: f.occurrenceId,
+      });
 
-    const memberList = await ctx.tHarley.query(
-      api.events.registrations.listRegistrationsForOccurrence,
-      {
-        organizationId: fixture.organizationId,
-        occurrenceId: fixture.occurrenceId,
-      },
-    );
-    expect(memberList).toHaveLength(1);
-    const memberRow = memberList[0];
-    if (!memberRow) throw new Error("member registration row missing");
-    expect(Object.keys(memberRow).sort()).toEqual(
-      sorted(OCCURRENCE_REGISTRATION_KEYS),
-    );
-    assertForbiddenKeysAbsent(
-      memberRow as unknown as Record<string, unknown>,
-      REGISTRATION_FORBIDDEN_KEYS,
-    );
-    expect(memberRow).toMatchObject({
-      _id: fixture.registrationId,
-      organizationId: fixture.organizationId,
-      occurrenceId: fixture.occurrenceId,
-      eventTypeId: fixture.eventTypeId,
+    const mList = await listRegs(ctx.tHarley);
+    expect(mList).toHaveLength(1);
+    if (!mList[0]) throw new Error("member registration row missing");
+    expectDto(mList[0], OCC_REG_KEYS, REG_FORBIDDEN, {
+      _id: f.registrationId,
+      organizationId: f.organizationId,
+      occurrenceId: f.occurrenceId,
+      eventTypeId: f.eventTypeId,
       participantProfileId: ctx.harleyId,
       status: "registered",
       participantName: "Harley",
       participantEmail: null,
     });
 
-    const staffList = await ctx.tMaker.query(
-      api.events.registrations.listRegistrationsForOccurrence,
-      {
-        organizationId: fixture.organizationId,
-        occurrenceId: fixture.occurrenceId,
-      },
-    );
-    expect(staffList).toHaveLength(2);
-    for (const row of staffList) {
-      expect(Object.keys(row).sort()).toEqual(
-        sorted(OCCURRENCE_REGISTRATION_KEYS),
-      );
-      assertForbiddenKeysAbsent(
-        row as unknown as Record<string, unknown>,
-        REGISTRATION_FORBIDDEN_KEYS,
-      );
-      expect(typeof row.participantEmail).toBe("string");
+    const sList = await listRegs(ctx.tMaker);
+    expect(sList).toHaveLength(2);
+    for (const r of sList) {
+      expectDto(r, OCC_REG_KEYS, REG_FORBIDDEN);
+      expect(typeof r.participantEmail).toBe("string");
     }
-    expect(
-      staffList.find((row) => row._id === fixture.registrationId),
-    ).toMatchObject({
+    expect(sList.find((r) => r._id === f.registrationId)).toMatchObject({
       participantName: "Harley",
       participantEmail: "delivered+harley@resend.dev",
     });
-    expect(
-      staffList.find((row) => row._id === fixture.staffRegistrationId),
-    ).toMatchObject({
+    expect(sList.find((r) => r._id === f.staffRegistrationId)).toMatchObject({
       participantName: "Maker",
       participantEmail: "delivered+maker@resend.dev",
       status: "confirmed",
@@ -546,21 +375,15 @@ describe("strict allowlist DTO boundary", () => {
       {},
     );
     expect(mine).toHaveLength(1);
-    const myRow = mine[0];
-    if (!myRow) throw new Error("my registration row missing");
-    expect(Object.keys(myRow).sort()).toEqual(sorted(MY_REGISTRATION_KEYS));
-    assertForbiddenKeysAbsent(
-      myRow as unknown as Record<string, unknown>,
-      REGISTRATION_FORBIDDEN_KEYS,
-    );
-    expect(myRow).toMatchObject({
-      _id: fixture.registrationId,
-      organizationId: fixture.organizationId,
-      occurrenceId: fixture.occurrenceId,
-      eventTypeId: fixture.eventTypeId,
+    if (!mine[0]) throw new Error("my registration row missing");
+    expectDto(mine[0], MY_REG_KEYS, REG_FORBIDDEN, {
+      _id: f.registrationId,
+      organizationId: f.organizationId,
+      occurrenceId: f.occurrenceId,
+      eventTypeId: f.eventTypeId,
       participantProfileId: ctx.harleyId,
       status: "registered",
-      occurrenceStartsAt: fixture.startsAt,
+      occurrenceStartsAt: f.startsAt,
       occurrenceStatus: "scheduled",
       eventTypeName: "DTO Workshop",
     });
@@ -568,83 +391,42 @@ describe("strict allowlist DTO boundary", () => {
 
   test("getBookingDetails exposes exact truncation object shape and getCalendarBookings exposes { items, truncated } with 9-key items", async () => {
     const ctx = await setupUsers();
-    const fixture = await setupDtoFixture(ctx);
+    const f = await setupDtoFixture(ctx);
 
-    const memberDetails = await ctx.tHarley.query(
-      api.bookings.queries.getBookingDetails,
-      { organizationId: fixture.organizationId, bookingId: fixture.bookingId },
-    );
-    expect(memberDetails.truncated).toBe(false);
-    expect(sorted(Object.keys(memberDetails.truncation))).toEqual(
-      sorted(BOOKING_DETAILS_TRUNCATION_KEYS),
-    );
-    expect(memberDetails.truncation).toEqual({
-      lines: false,
-      materials: false,
-      payments: false,
-      eventTypeLinks: false,
-    });
-    assertForbiddenKeysAbsent(
-      memberDetails as unknown as Record<string, unknown>,
-      BOOKING_FORBIDDEN_KEYS,
-    );
+    for (const actor of [ctx.tHarley, ctx.tMaker]) {
+      const details = await actor.query(
+        api.bookings.queries.getBookingDetails,
+        { organizationId: f.organizationId, bookingId: f.bookingId },
+      );
+      expect(details.truncated).toBe(false);
+      expectDto(details.truncation, TRUNC_KEYS, [], {
+        lines: false,
+        materials: false,
+        payments: false,
+        eventTypeLinks: false,
+      });
+      if (actor === ctx.tHarley)
+        expectDto(details, Object.keys(details), BOOKING_FORBIDDEN);
+    }
 
-    const staffDetails = await ctx.tMaker.query(
-      api.bookings.queries.getBookingDetails,
-      { organizationId: fixture.organizationId, bookingId: fixture.bookingId },
-    );
-    expect(staffDetails.truncated).toBe(false);
-    expect(sorted(Object.keys(staffDetails.truncation))).toEqual(
-      sorted(BOOKING_DETAILS_TRUNCATION_KEYS),
-    );
-    expect(staffDetails.truncation).toEqual({
-      lines: false,
-      materials: false,
-      payments: false,
-      eventTypeLinks: false,
-    });
-
-    // Make booking moderation clean so non-staff calendar also projects it.
     await ctx.t.run((c) =>
-      c.db.patch("bookings", fixture.bookingId, { moderationStatus: "clean" }),
+      c.db.patch("bookings", f.bookingId, { moderationStatus: "clean" }),
     );
     const range = {
-      organizationId: fixture.organizationId,
-      startTime: fixture.startsAt - HOUR,
-      endTime: fixture.endsAt + HOUR,
+      organizationId: f.organizationId,
+      startTime: f.startsAt - HOUR_MS,
+      endTime: f.endsAt + HOUR_MS,
     };
-
     for (const tab of ["services", "resources"] as const) {
-      const staffCal = await ctx.tMaker.query(
-        api.calendar.booking.getCalendarBookings,
-        { ...range, tab },
-      );
-      expect(sorted(Object.keys(staffCal))).toEqual(
-        sorted(CALENDAR_BOOKINGS_ENVELOPE_KEYS),
-      );
-      expect(staffCal.truncated).toBe(false);
-      expect(staffCal.items.length).toBeGreaterThan(0);
-      for (const item of staffCal.items) {
-        expect(sorted(Object.keys(item))).toEqual(
-          sorted(CALENDAR_BOOKING_ITEM_KEYS),
+      for (const actor of [ctx.tMaker, ctx.tHarley]) {
+        const cal = await actor.query(
+          api.calendar.booking.getCalendarBookings,
+          { ...range, tab },
         );
-        expect(item).not.toHaveProperty("truncated");
-      }
-
-      const memberCal = await ctx.tHarley.query(
-        api.calendar.booking.getCalendarBookings,
-        { ...range, tab },
-      );
-      expect(sorted(Object.keys(memberCal))).toEqual(
-        sorted(CALENDAR_BOOKINGS_ENVELOPE_KEYS),
-      );
-      expect(memberCal.truncated).toBe(false);
-      expect(memberCal.items.length).toBeGreaterThan(0);
-      for (const item of memberCal.items) {
-        expect(sorted(Object.keys(item))).toEqual(
-          sorted(CALENDAR_BOOKING_ITEM_KEYS),
-        );
-        expect(item).not.toHaveProperty("truncated");
+        expectDto(cal, CAL_ENV_KEYS, [], { truncated: false });
+        expect(cal.items.length).toBeGreaterThan(0);
+        for (const item of cal.items)
+          expectDto(item, CAL_ITEM_KEYS, ["truncated"]);
       }
     }
   });

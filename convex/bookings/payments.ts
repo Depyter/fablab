@@ -1,8 +1,4 @@
 // Payments: recorded payments/refunds against bookings.
-// Recording a payment that covers the booking total transitions it to
-// paid through the lifecycle engine (actor "system").
-// Thin endpoints: authz + args validators; domain logic and table access live
-// in service/payments.ts.
 import { v } from "convex/values";
 import {
   actorIsPlatformAdmin,
@@ -35,7 +31,6 @@ const modeArg = v.union(
   v.literal("bank"),
   v.literal("other"),
 );
-
 export const recordPayment = authzMutation({
   rateLimit: "recordPayment",
   args: {
@@ -56,7 +51,6 @@ export const recordPayment = authzMutation({
     if (!isSelf) {
       requirePolicy(ctx.actor, "payment.record");
     }
-
     const actorIsPlatformAdminFlag = actorIsPlatformAdmin(ctx.actor);
     const trustedRecorder =
       actorIsStaffTier(ctx.actor) || actorIsPlatformAdminFlag;
@@ -74,8 +68,6 @@ export const recordPayment = authzMutation({
     });
   },
 });
-
-/** Staff confirmation of a participant-submitted (unverified) payment. */
 export const confirmPayment = authzMutation({
   rateLimit: "confirmPayment",
   args: { paymentId: v.id("payments") },
@@ -89,14 +81,12 @@ export const confirmPayment = authzMutation({
     });
   },
 });
-
 const legacyPaymentModeArg = v.union(
   v.literal("cash"),
   v.literal("gcash"),
   v.literal("bank transfer"),
   v.literal("others"),
 );
-
 export const markBookingPaid = authzMutation({
   rateLimit: "markBookingPaid",
   args: {
@@ -121,7 +111,6 @@ export const markBookingPaid = authzMutation({
     });
   },
 });
-
 export const amendPaymentMetadata = authzMutation({
   rateLimit: "amendPaymentMetadata",
   args: {
@@ -146,12 +135,6 @@ export const amendPaymentMetadata = authzMutation({
     });
   },
 });
-
-/**
- * Staff void of a participant-submitted (unverified) payment. Allowed even
- * after the booking/occurrence is cancelled (so stuck unverified rows can be
- * cleared historically); never touches any payment provider.
- */
 export const voidPayment = authzMutation({
   rateLimit: "amendPaymentMetadata",
   args: { paymentId: v.id("payments") },
@@ -165,7 +148,6 @@ export const voidPayment = authzMutation({
     });
   },
 });
-
 export const refundPayment = authzMutation({
   rateLimit: "refundPayment",
   args: {
@@ -187,12 +169,8 @@ export const refundPayment = authzMutation({
     });
   },
 });
-
 export const listPayments = authzQuery({
-  args: {
-    bookingId: v.id("bookings"),
-    limit: v.optional(v.number()),
-  },
+  args: { bookingId: v.id("bookings"), limit: v.optional(v.number()) },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     const booking = await getPaymentBookingForOrganization(ctx, {

@@ -3,10 +3,8 @@ import { computeReminderTimes, retryBackoffSeconds } from "./notifications";
 import { applyQuietHoursZoned } from "./zonedTime";
 
 const MINUTE_MS = 60_000;
-
 describe("shared/notifications quiet hours and reminders", () => {
   const day = Date.UTC(2026, 3, 6);
-
   test("applyQuietHoursZoned rejects zero-width quiet hours", () => {
     for (const minute of [0, 600, 1439]) {
       expect(() =>
@@ -18,7 +16,6 @@ describe("shared/notifications quiet hours and reminders", () => {
       ).toThrow(/must differ/);
     }
   });
-
   test("computeReminderTimes sorts and filters past reminders at exact boundary", () => {
     const reference = Date.UTC(2026, 5, 1, 12, 0, 0);
     const reminders = [
@@ -49,11 +46,14 @@ describe("shared/notifications quiet hours and reminders", () => {
       ).toThrow(/offsetMinutesBefore/);
     }
   });
-
   test("retryBackoffSeconds doubles, caps and validates options", () => {
-    expect(retryBackoffSeconds(0)).toBe(30);
-    expect(retryBackoffSeconds(1)).toBe(60);
-    expect(retryBackoffSeconds(7)).toBe(3600);
+    for (const [attempt, expected] of [
+      [0, 30],
+      [1, 60],
+      [7, 3600],
+    ] as const) {
+      expect(retryBackoffSeconds(attempt)).toBe(expected);
+    }
     expect(retryBackoffSeconds(0, { baseSeconds: 100, maxSeconds: 10 })).toBe(
       10,
     );

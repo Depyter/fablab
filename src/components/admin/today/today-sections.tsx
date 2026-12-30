@@ -1,27 +1,23 @@
-// Today page secondary rail: delivery failures (loud, red, no fake retry
-// buttons — workers retry automatically and dead-letter after 5 attempts).
-// Returns null when clear.
+// Delivery failures rail; workers retry automatically, dead-letter after 5.
+import type { api } from "@convex/_generated/api";
+import type { FunctionReturnType } from "convex/server";
 import { AlertTriangle, X } from "lucide-react";
-import type { ReactNode } from "react";
 import { useSyncExternalStore } from "react";
 import { plural, relativeLabel } from "@/components/admin/shared/format";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
 const DELIVERY_DISMISSED_KEY = "today-delivery-dismissed-signature";
-
 const dismissalListeners = new Set<() => void>();
 let usingMemoryFallback = false;
 let memoryDismissedSignature: string | null = null;
-
 function subscribeDismissedSignature(onStoreChange: () => void) {
   dismissalListeners.add(onStoreChange);
   const onStorage = (event: StorageEvent) => {
-    if (event.key === null || event.key === DELIVERY_DISMISSED_KEY) {
-      usingMemoryFallback = false;
-      memoryDismissedSignature = null;
-      onStoreChange();
-    }
+    if (event.key !== null && event.key !== DELIVERY_DISMISSED_KEY) return;
+    usingMemoryFallback = false;
+    memoryDismissedSignature = null;
+    onStoreChange();
   };
   window.addEventListener("storage", onStorage);
   return () => {
@@ -29,97 +25,32 @@ function subscribeDismissedSignature(onStoreChange: () => void) {
     window.removeEventListener("storage", onStorage);
   };
 }
-
 function getDismissedSignatureSnapshot(): string | null {
-  if (usingMemoryFallback) {
-    return memoryDismissedSignature;
-  }
+  if (usingMemoryFallback) return memoryDismissedSignature;
   try {
     return localStorage.getItem(DELIVERY_DISMISSED_KEY);
   } catch {
     return memoryDismissedSignature;
   }
 }
-
 function getServerDismissedSignatureSnapshot(): string | null {
   return null;
 }
-
 function setStoredDismissedSignature(signature: string) {
   try {
     localStorage.setItem(DELIVERY_DISMISSED_KEY, signature);
     usingMemoryFallback = false;
     memoryDismissedSignature = null;
   } catch {
-    // Storage unavailable or full: fall back to session-only dismissal so the
-    // Dismiss button still works even when an older key already exists.
+    // Fall back to session-only dismissal if storage is unavailable.
     usingMemoryFallback = true;
     memoryDismissedSignature = signature;
   }
-  for (const listener of dismissalListeners) {
-    listener();
-  }
+  for (const listener of dismissalListeners) listener();
 }
-
-type DeliveryFailures = {
-  countsCapped?: boolean;
-  domainEvents: {
-    count: number;
-    recent: Array<{
-      eventId: string;
-      eventType: string;
-      attempts: number;
-      lastError: string | null;
-      createdAt: number;
-    }>;
-  };
-  webhooks: {
-    count: number;
-    recent: Array<{
-      deliveryId: string;
-      eventId: string;
-      eventType: string;
-      status: string;
-      attempts: number;
-      lastError: string | null;
-      createdAt: number;
-    }>;
-  };
-  notifications: {
-    count: number;
-    recent: Array<{
-      notificationId: string;
-      templateKey: string;
-      channel: string;
-      attempts: number;
-      lastError: string | null;
-      createdAt: number;
-    }>;
-  };
-};
-
-type RailCardProps = {
-  children: ReactNode;
-  tone?: "neutral" | "danger";
-  labelledBy: string;
-};
-
-function RailCard({ children, tone = "neutral", labelledBy }: RailCardProps) {
-  return (
-    <section aria-labelledby={labelledBy} className="min-w-0">
-      <div
-        className={
-          tone === "danger"
-            ? "rounded-2xl border border-destructive/20 bg-card p-4 sm:p-5"
-            : "rounded-2xl border border-border bg-card p-4 sm:p-5"
-        }
-      >
-        {children}
-      </div>
-    </section>
-  );
-}
-
+type DeliveryFailures = FunctionReturnType<
+  typeof api.admin.inbox.getStaffInbox
+>["deliveryFailures"];
 export function DeliveryIssuesSection({
   failures,
   now,
@@ -131,10 +62,7 @@ export function DeliveryIssuesSection({
     failures.domainEvents.count +
     failures.webhooks.count +
     failures.notifications.count;
-
-  // Dismissible until the failure set changes: the signature covers the
-  // counts and recent item ids, so new failures resurface the card while
-  // the same failures stay dismissed across reloads.
+  // Dismissed until the failure set changes, then resurface.
   const signature = [
     failures.domainEvents.count,
     failures.webhooks.count,
@@ -148,12 +76,7 @@ export function DeliveryIssuesSection({
     getDismissedSignatureSnapshot,
     getServerDismissedSignatureSnapshot,
   );
-  const dismiss = () => {
-    setStoredDismissedSignature(signature);
-  };
-
   if (total === 0 || dismissedSignature === signature) return null;
-
   const rows = [
     ...failures.domainEvents.recent.map((event) => ({
       key: event.eventId,
@@ -177,74 +100,77 @@ export function DeliveryIssuesSection({
       error: notification.lastError,
     })),
   ];
-
   return (
-    <RailCard tone="danger" labelledBy="delivery-heading">
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
-        <h2
-          id="delivery-heading"
-          className="inline-flex items-center gap-1.5 text-[15px] font-semibold tracking-[-0.01em] text-destructive"
-        >
-          <AlertTriangle aria-hidden="true" className="size-4" />
-          Delivery issues
-        </h2>
-        <Badge variant="destructive">{total} failing</Badge>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          aria-label="Dismiss delivery issues"
-          title="Dismiss"
-          className="ml-auto shrink-0"
-          onClick={dismiss}
-        >
-          <X aria-hidden="true" />
-        </Button>
+    <section aria-labelledby="delivery-heading" className="min-w-0">
+      <div className="rounded-2xl border border-destructive/20 bg-card p-4 sm:p-5">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+          <h2
+            id="delivery-heading"
+            className="inline-flex items-center gap-1.5 text-[15px] font-semibold tracking-[-0.01em] text-destructive"
+          >
+            <AlertTriangle aria-hidden="true" className="size-4" />
+            Delivery issues
+          </h2>
+          <Badge variant="destructive">{total} failing</Badge>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Dismiss delivery issues"
+            title="Dismiss"
+            className="ml-auto shrink-0"
+            onClick={() => setStoredDismissedSignature(signature)}
+          >
+            <X aria-hidden="true" />
+          </Button>
+        </div>
+        <p className="mt-1.5 text-[13px] leading-snug text-muted-foreground">
+          Retries continue automatically up to 5 attempts. Dead-lettered items
+          stay here until the cause is fixed.
+        </p>
+        <ul className="mt-3 divide-y divide-destructive/20">
+          {rows.map((row) => (
+            <li key={row.key} className="py-2.5 first:pt-0.5">
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <span className="text-[13px] font-semibold [overflow-wrap:anywhere]">
+                  {row.title}
+                </span>
+                <span className="text-xs text-muted-foreground">
+                  {row.kind}
+                </span>
+                <span className="ml-auto text-xs whitespace-nowrap text-muted-foreground tabular-nums">
+                  {row.meta}
+                </span>
+              </div>
+              {row.error ? (
+                <p className="mt-0.5 text-xs leading-snug text-destructive [overflow-wrap:anywhere]">
+                  {row.error}
+                </p>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+        <p className="mt-2.5 border-t border-destructive/20 pt-2.5 text-xs leading-snug text-muted-foreground">
+          {plural(
+            failures.domainEvents.count,
+            "dead-lettered system event",
+            "dead-lettered system events",
+          )}{" "}
+          ·{" "}
+          {plural(
+            failures.webhooks.count,
+            "failing webhook delivery",
+            "failing webhook deliveries",
+          )}{" "}
+          ·{" "}
+          {plural(
+            failures.notifications.count,
+            "dead-lettered notification",
+            "dead-lettered notifications",
+          )}
+          {failures.countsCapped ? " (recent window scanned)" : ""}
+        </p>
       </div>
-      <p className="mt-1.5 text-[13px] leading-snug text-muted-foreground">
-        Retries continue automatically up to 5 attempts. Dead-lettered items
-        stay here until the cause is fixed.
-      </p>
-      <ul className="mt-3 divide-y divide-destructive/20">
-        {rows.map((row) => (
-          <li key={row.key} className="py-2.5 first:pt-0.5">
-            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              <span className="text-[13px] font-semibold [overflow-wrap:anywhere]">
-                {row.title}
-              </span>
-              <span className="text-xs text-muted-foreground">{row.kind}</span>
-              <span className="ml-auto text-xs whitespace-nowrap text-muted-foreground tabular-nums">
-                {row.meta}
-              </span>
-            </div>
-            {row.error ? (
-              <p className="mt-0.5 text-xs leading-snug text-destructive [overflow-wrap:anywhere]">
-                {row.error}
-              </p>
-            ) : null}
-          </li>
-        ))}
-      </ul>
-      <p className="mt-2.5 border-t border-destructive/20 pt-2.5 text-xs leading-snug text-muted-foreground">
-        {plural(
-          failures.domainEvents.count,
-          "dead-lettered system event",
-          "dead-lettered system events",
-        )}{" "}
-        ·{" "}
-        {plural(
-          failures.webhooks.count,
-          "failing webhook delivery",
-          "failing webhook deliveries",
-        )}{" "}
-        ·{" "}
-        {plural(
-          failures.notifications.count,
-          "dead-lettered notification",
-          "dead-lettered notifications",
-        )}
-        {failures.countsCapped ? " (recent window scanned)" : ""}
-      </p>
-    </RailCard>
+    </section>
   );
 }

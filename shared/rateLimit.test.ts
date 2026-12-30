@@ -19,7 +19,6 @@ describe("shared notifications idempotency keys", () => {
     expect(idempotencyKey(["\u0100"])).not.toBe(idempotencyKey(["\u0000"]));
     expect(idempotencyKey(["\u0100"])).not.toBe(idempotencyKey(["a"]));
     expect(idempotencyKey(["😀"])).not.toBe(idempotencyKey(["\u3d00"]));
-
     const tokens = [
       "",
       "a",

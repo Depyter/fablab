@@ -1,7 +1,6 @@
-// Resend provider adapter: injectable sender/status-reader interfaces around
-// the @convex-dev/resend component contract, normalized send result and
-// provider status shapes, timeouts, and permanent/transient error classes.
-// Notify domain handlers remain responsible for persistence/audit/queueing.
+// Resend adapter: injectable sender/status-reader interfaces around the
+// @convex-dev/resend component, normalized send/status shapes, timeouts, and
+// permanent/transient error classification.
 import { isRecord } from "../../../shared/primitives";
 import {
   classifyProviderError,
@@ -14,9 +13,9 @@ import {
 } from "./errors";
 import { resolveProviderTimeoutMs, withAbortableTimeout } from "./timeout";
 
-export const DEFAULT_RESEND_TIMEOUT_MS = 10_000;
+const DEFAULT_RESEND_TIMEOUT_MS = 10_000;
 
-export const RESEND_EMAIL_STATUSES = [
+const RESEND_EMAIL_STATUSES = [
   "waiting",
   "queued",
   "cancelled",
@@ -26,7 +25,7 @@ export const RESEND_EMAIL_STATUSES = [
   "bounced",
   "failed",
 ] as const;
-export type ResendEmailStatus = (typeof RESEND_EMAIL_STATUSES)[number];
+type ResendEmailStatus = (typeof RESEND_EMAIL_STATUSES)[number];
 
 const RESEND_EMAIL_STATUS_SET: ReadonlySet<string> = new Set(
   RESEND_EMAIL_STATUSES,
@@ -39,14 +38,11 @@ function isResendEmailStatus(value: unknown): value is ResendEmailStatus {
 export type NormalizedProviderEmailStatus = ResendEmailStatus | "complained";
 
 /**
- * Provider status precedence aligned with the @convex-dev/resend component
- * (`waiting 0 < queued 1 < sent 2 < delivery_delayed 3 < delivered 4`), plus
- * `complained` after delivery and `bounced`/`failed` as terminal failures.
- * `cancelled` is highest-ranked so it can be recorded from a non-terminal
- * status, and is terminal once stored. Unknown statuses are not ranked and
- * fail closed in `shouldAdvanceProviderStatus`.
+ * Monotonic precedence matching the component statuses plus `complained`;
+ * `cancelled` ranks highest so it can be recorded from a non-terminal status.
+ * Unknown statuses are unranked and fail closed.
  */
-export const RESEND_PROVIDER_STATUS_RANK: Readonly<
+const RESEND_PROVIDER_STATUS_RANK: Readonly<
   Record<NormalizedProviderEmailStatus, number>
 > = {
   waiting: 0,
@@ -60,7 +56,6 @@ export const RESEND_PROVIDER_STATUS_RANK: Readonly<
   cancelled: 100,
 };
 
-/** Terminal statuses: once stored, later provider statuses are ignored. */
 export const RESEND_TERMINAL_PROVIDER_STATUSES = [
   "bounced",
   "failed",
@@ -81,10 +76,8 @@ function isKnownProviderStatus(
 }
 
 /**
- * Monotonic reconciliation rule: advance only to a strictly higher-ranked
- * known status. Terminal current statuses never advance (so a cancelled
- * delivery cannot be resurrected by a late delivered event); unknown current
- * or next statuses fail closed (false). `undefined` may enter any known status.
+ * Advance only to a strictly higher-ranked known status; terminal current
+ * statuses never advance and unknown statuses fail closed.
  */
 export function shouldAdvanceProviderStatus(
   currentStatus: string | undefined,
@@ -109,16 +102,12 @@ export interface ResendEmailMessage {
   idempotencyKey?: string;
 }
 
-export interface ResendSendResult {
+interface ResendSendResult {
   id: string;
 }
 
-export interface ResendSender {
-  /**
-   * Optional signal is cooperative: injectable senders/HTTP clients may honor
-   * it; the Convex component adapter cannot abort an already-started component
-   * RPC (there is no AbortSignal parameter on the component API).
-   */
+interface ResendSender {
+  /** Cooperative signal; component adapter cannot abort an already-started RPC. */
   sendEmail(
     message: ResendEmailMessage,
     options?: { signal?: AbortSignal },
@@ -126,11 +115,10 @@ export interface ResendSender {
 }
 
 export interface ResendStatusReader {
-  /** Cooperative abort signal (see ResendSender.sendEmail). */
   status(emailId: string, options?: { signal?: AbortSignal }): Promise<unknown>;
 }
 
-export interface ResendComponentLike<Ctx> {
+interface ResendComponentLike<Ctx> {
   sendEmail(ctx: Ctx, options: ResendEmailMessage): Promise<unknown>;
   status?(ctx: Ctx, emailId: string): Promise<unknown>;
 }
@@ -145,15 +133,8 @@ export function createResendComponentAdapter<Ctx>(
   client: ResendComponentLike<Ctx>,
   ctx: Ctx,
 ): ResendComponentAdapter {
-  // The @convex-dev/resend component's sendEmail/status signatures do not
-  // accept an AbortSignal, so this production adapter cannot cancel an
-  // already-started component RPC. The optional signal remains cooperative for
-  // injectable/HTTP senders; withAbortableTimeout still stops waiting and
-  // aborts shared child requests on settlement.
   return {
-    sender: {
-      sendEmail: (message) => client.sendEmail(ctx, message),
-    },
+    sender: { sendEmail: (message) => client.sendEmail(ctx, message) },
     statusReader: {
       status: async (emailId) => {
         if (typeof client.status !== "function") {
@@ -168,17 +149,12 @@ export function createResendComponentAdapter<Ctx>(
   };
 }
 
-export interface ResendAdapterOptions {
+interface ResendAdapterOptions {
   timeoutMs?: number;
-  /**
-   * Cooperative outer abort signal: stops waiting for the single provider
-   * attempt and aborts abortable child work; the Convex component adapter may
-   * not be able to interrupt an already-started component RPC.
-   */
   signal?: AbortSignal;
 }
 
-export const RESEND_PERMANENT_MESSAGE_PATTERNS = [
+const RESEND_PERMANENT_MESSAGE_PATTERNS = [
   /api key is not set/i,
   /test mode is enabled/i,
   /must be provided/i,
@@ -196,23 +172,22 @@ export const RESEND_PERMANENT_MESSAGE_PATTERNS = [
   /(?:template|email|domain) .*(?:invalid|does not exist)/i,
 ];
 
-export function classifyResendError(error: unknown): ProviderError {
+function classifyResendError(error: unknown): ProviderError {
   if (error instanceof ProviderError) return error;
   const status = statusCodeFromUnknown(error);
   const message = safeErrorMessage(error);
   if (status !== undefined) {
-    if (isTransientHttpStatus(status)) {
-      return new TransientProviderError(message, {
-        provider: "resend",
-        status,
-        cause: error,
-      });
-    }
-    return new PermanentProviderError(message, {
-      provider: "resend",
-      status,
-      cause: error,
-    });
+    return isTransientHttpStatus(status)
+      ? new TransientProviderError(message, {
+          provider: "resend",
+          status,
+          cause: error,
+        })
+      : new PermanentProviderError(message, {
+          provider: "resend",
+          status,
+          cause: error,
+        });
   }
   if (
     RESEND_PERMANENT_MESSAGE_PATTERNS.some((pattern) => pattern.test(message))
@@ -222,55 +197,44 @@ export function classifyResendError(error: unknown): ProviderError {
       cause: error,
     });
   }
-  return classifyProviderError("resend", error, {
-    fallbackKind: "transient",
-  });
+  return classifyProviderError("resend", error, { fallbackKind: "transient" });
 }
 
 export function validateResendMessage(message: ResendEmailMessage): void {
-  const raw: unknown = message;
-  if (!isRecord(raw)) {
+  if (!isRecord(message)) {
     throw new PermanentProviderError("Resend message is malformed", {
       provider: "resend",
     });
   }
-  const record = raw;
-  if (typeof record.from !== "string" || record.from.length === 0) {
+  if (typeof message.from !== "string" || message.from.length === 0) {
     throw new PermanentProviderError("Resend message requires a from address", {
       provider: "resend",
     });
   }
-  if (typeof record.to !== "string" || record.to.length === 0) {
+  if (typeof message.to !== "string" || message.to.length === 0) {
     throw new PermanentProviderError("Resend message requires a to address", {
       provider: "resend",
     });
   }
-  if (typeof record.subject !== "string") {
+  if (typeof message.subject !== "string") {
     throw new PermanentProviderError("Resend message requires a subject", {
       provider: "resend",
     });
   }
-  if (record.html !== undefined && typeof record.html !== "string") {
-    throw new PermanentProviderError("Resend html must be a string", {
-      provider: "resend",
-    });
-  }
-  if (record.text !== undefined && typeof record.text !== "string") {
-    throw new PermanentProviderError("Resend text must be a string", {
-      provider: "resend",
-    });
-  }
-  if (
-    record.idempotencyKey !== undefined &&
-    typeof record.idempotencyKey !== "string"
-  ) {
-    throw new PermanentProviderError("Resend idempotencyKey must be a string", {
-      provider: "resend",
-    });
+  for (const [field, value] of [
+    ["html", message.html],
+    ["text", message.text],
+    ["idempotencyKey", message.idempotencyKey],
+  ] as const) {
+    if (value !== undefined && typeof value !== "string") {
+      throw new PermanentProviderError(`Resend ${field} must be a string`, {
+        provider: "resend",
+      });
+    }
   }
 }
 
-/** Normalize component/SDK send results (string EmailId or {id}) to `{ id }`. */
+/** Normalize component/SDK send results (string EmailId or `{id}`). */
 export function normalizeResendEmailId(result: unknown): string {
   if (typeof result === "string" && result.length > 0) return result;
   if (isRecord(result)) {
@@ -284,8 +248,7 @@ export function normalizeResendEmailId(result: unknown): string {
   });
 }
 
-/** Validate that an injectable sender exposes a callable `sendEmail`. */
-export function assertResendSender(sender: ResendSender): void {
+function assertResendSender(sender: ResendSender): void {
   const rawSender: unknown = sender;
   if (!isRecord(rawSender) || typeof rawSender.sendEmail !== "function") {
     throw new PermanentProviderError("Resend sender is not configured", {
@@ -295,9 +258,8 @@ export function assertResendSender(sender: ResendSender): void {
 }
 
 /**
- * Validate and send one message through an injectable sender without timers
- * (`setTimeout` is unavailable in Convex mutations), classifying failures with
- * the provider adapter's permanent/transient rules.
+ * Validate and send one message without timers (`setTimeout` unavailable in
+ * Convex mutations), classifying failures with Resend rules.
  */
 export async function sendResendMessage(
   sender: ResendSender,
@@ -380,8 +342,7 @@ export function normalizeProviderEmailStatus(
       provider: "resend",
     });
   }
-  const record = raw;
-  const rawStatus = record.status;
+  const rawStatus = raw.status;
   if (!isResendEmailStatus(rawStatus)) {
     throw new PermanentProviderError(
       `Resend returned an unknown provider status: ${String(rawStatus)}`,
@@ -389,7 +350,7 @@ export function normalizeProviderEmailStatus(
     );
   }
   const status = rawStatus;
-  const errorMessageValue = record.errorMessage;
+  const errorMessageValue = raw.errorMessage;
   let errorMessage: string | null = null;
   if (errorMessageValue !== undefined && errorMessageValue !== null) {
     if (typeof errorMessageValue !== "string") {
@@ -400,17 +361,16 @@ export function normalizeProviderEmailStatus(
     }
     errorMessage = errorMessageValue;
   }
-  const bounced = readOptionalBoolean(record, "bounced");
-  const complained = readOptionalBoolean(record, "complained");
-  const failed = readOptionalBoolean(record, "failed");
-  const deliveryDelayed = readOptionalBoolean(record, "deliveryDelayed");
-  const opened = readOptionalBoolean(record, "opened");
-  const clicked = readOptionalBoolean(record, "clicked");
+  const bounced = readOptionalBoolean(raw, "bounced");
+  const complained = readOptionalBoolean(raw, "complained");
+  const failed = readOptionalBoolean(raw, "failed");
+  const deliveryDelayed = readOptionalBoolean(raw, "deliveryDelayed");
+  const opened = readOptionalBoolean(raw, "opened");
+  const clicked = readOptionalBoolean(raw, "clicked");
 
   let normalized: NormalizedProviderEmailStatus = status;
   if (status === "cancelled") {
-    // Cancellation is the highest-ranked terminal state (rank 100); stale
-    // bounced/failed/complained/deliveryDelayed flags must never override it.
+    // Cancellation outranks stale failure/delay flags.
     normalized = "cancelled";
   } else if (status === "failed" || failed) normalized = "failed";
   else if (status === "bounced" || bounced) normalized = "bounced";
@@ -421,12 +381,9 @@ export function normalizeProviderEmailStatus(
       RESEND_PROVIDER_STATUS_RANK[status] <=
         RESEND_PROVIDER_STATUS_RANK.delivery_delayed)
   ) {
-    // A stale deliveryDelayed flag (the component persists it after a delay)
-    // must not regress an explicit status at/above delivery_delayed, e.g.
-    // delivered + deliveryDelayed:true stays delivered.
+    // Stale deliveryDelayed must not regress status at/above delivery_delayed.
     normalized = "delivery_delayed";
   }
-  const terminal = RESEND_TERMINAL_PROVIDER_STATUS_SET.has(normalized);
   return {
     emailId,
     status: normalized,
@@ -437,7 +394,7 @@ export function normalizeProviderEmailStatus(
     deliveryDelayed,
     opened,
     clicked,
-    terminal,
+    terminal: RESEND_TERMINAL_PROVIDER_STATUS_SET.has(normalized),
   };
 }
 
@@ -478,15 +435,12 @@ export async function getProviderEmailStatus(
   return normalizeProviderEmailStatus(emailId, raw);
 }
 
-export interface ProviderEmailReconciliation {
+interface ProviderEmailReconciliation {
   providerStatus: ProviderEmailStatus;
   shouldUpdate: boolean;
 }
 
-/**
- * Reconcile current stored provider status against provider truth using the
- * monotonic rank table (out-of-order stale reads never regress state).
- */
+/** Reconcile stored vs provider truth with monotonic rank ordering. */
 export async function reconcileProviderEmailStatus(
   statusReader: ResendStatusReader,
   emailId: string,

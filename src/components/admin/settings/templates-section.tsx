@@ -5,21 +5,15 @@ import { useMutation } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
 import { Pencil, Plus } from "lucide-react";
 import { type SubmitEvent, useState } from "react";
-import { toast } from "sonner";
+import { ConfirmActionDialog } from "@/components/admin/shared/confirm-dialog";
 import { cleanErrorMessage } from "@/components/admin/shared/errors";
-import { viewerHasRole } from "@/components/admin/shared/permissions";
-import { parseSelectValue } from "@/components/admin/shared/select-utils";
-import { ErrorState } from "@/components/admin/shared/states";
 import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+  EnumSelect,
+  type EnumSelectOption,
+  FormActions,
+} from "@/components/admin/shared/form-controls";
+import { ErrorState } from "@/components/admin/shared/states";
+import { useAdminAction } from "@/components/admin/shared/use-admin-action";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -32,7 +26,6 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -43,131 +36,80 @@ import {
   FieldLabel,
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { useCanManageSettings } from "./settings-card";
 
+const templatesApi = api.notify.templates;
 type TemplateRow = FunctionReturnType<
-  typeof api.notify.templates.listNotificationTemplates
+  typeof templatesApi.listNotificationTemplates
 >[number];
-
 type TemplateChannel = TemplateRow["channel"];
-
+type TemplateDialogProps = { editing: TemplateRow | null; onClose: () => void };
 // Keys the backend accepts (mirrors the built-in defaults in
 // convex/notify/templateData.ts) and the placeholders each key may use.
-const TEMPLATE_KEYS: ReadonlyArray<{ key: string; variables: Array<string> }> =
+const TEMPLATE_KEYS: ReadonlyArray<readonly [string, ReadonlyArray<string>]> = [
   [
-    {
-      key: "booking.created",
-      variables: ["bookingTitle", "participantName", "totalCents", "kind"],
-    },
-    {
-      key: "booking.statusChanged",
-      variables: ["bookingTitle", "participantName", "from", "to"],
-    },
-    {
-      key: "booking.cancelled",
-      variables: ["bookingTitle", "participantName"],
-    },
-    { key: "booking.rescheduled", variables: ["title", "startsAt", "endsAt"] },
-    {
-      key: "occurrence.rescheduled",
-      variables: ["eventTypeName", "startsAt", "endsAt"],
-    },
-    { key: "occurrence.cancelled", variables: ["eventTypeName", "startsAt"] },
-    {
-      key: "payment.recorded",
-      variables: [
-        "bookingTitle",
-        "participantName",
-        "amountCents",
-        "reference",
-        "verified",
-      ],
-    },
-    {
-      key: "payment.submitted",
-      variables: [
-        "bookingTitle",
-        "participantName",
-        "amountCents",
-        "reference",
-        "verified",
-      ],
-    },
-    {
-      key: "payment.refunded",
-      variables: ["bookingTitle", "participantName", "amountCents"],
-    },
-    {
-      key: "reminder.upcoming",
-      variables: ["bookingTitle", "participantName", "startsAt"],
-    },
-    { key: "announcement.generic", variables: ["title", "message"] },
-  ];
-
-const DEFAULT_TEMPLATE_KEY = TEMPLATE_KEYS[0]?.key ?? "booking.created";
-const TEMPLATE_KEY_VALUES: ReadonlyArray<string> = TEMPLATE_KEYS.map(
-  (template) => template.key,
+    "booking.created",
+    ["bookingTitle", "participantName", "totalCents", "kind"],
+  ],
+  ["booking.statusChanged", ["bookingTitle", "participantName", "from", "to"]],
+  ["booking.cancelled", ["bookingTitle", "participantName"]],
+  ["booking.rescheduled", ["title", "startsAt", "endsAt"]],
+  ["occurrence.rescheduled", ["eventTypeName", "startsAt", "endsAt"]],
+  ["occurrence.cancelled", ["eventTypeName", "startsAt"]],
+  [
+    "payment.recorded",
+    ["bookingTitle", "participantName", "amountCents", "reference", "verified"],
+  ],
+  [
+    "payment.submitted",
+    ["bookingTitle", "participantName", "amountCents", "reference", "verified"],
+  ],
+  ["payment.refunded", ["bookingTitle", "participantName", "amountCents"]],
+  ["reminder.upcoming", ["bookingTitle", "participantName", "startsAt"]],
+  ["announcement.generic", ["title", "message"]],
+];
+const DEFAULT_TEMPLATE_KEY = TEMPLATE_KEYS[0]?.[0] ?? "booking.created";
+const TEMPLATE_KEY_OPTIONS: ReadonlyArray<EnumSelectOption> = TEMPLATE_KEYS.map(
+  ([key]) => ({
+    value: key,
+    label: <span className="font-mono text-xs">{key}</span>,
+  }),
 );
-
-const TEMPLATE_CHANNEL_OPTIONS: ReadonlyArray<{
-  value: TemplateChannel;
-  label: string;
-}> = [
+const TEMPLATE_CHANNEL_OPTIONS: ReadonlyArray<
+  EnumSelectOption<TemplateChannel>
+> = [
   { value: "email", label: "Email" },
   { value: "inApp", label: "In-app" },
 ];
-
-const TEMPLATE_CHANNEL_VALUES: ReadonlyArray<TemplateChannel> =
-  TEMPLATE_CHANNEL_OPTIONS.map((option) => option.value);
-
-function TemplateDialog({
-  editing,
-  onClose,
-}: {
-  editing: TemplateRow | null;
-  onClose: () => void;
-}) {
-  const upsertTemplate = useMutation(
-    api.notify.templates.upsertNotificationTemplate,
-  );
+function TemplateDialog({ editing, onClose }: TemplateDialogProps) {
+  const upsertTemplate = useMutation(templatesApi.upsertNotificationTemplate);
+  const { pending, run } = useAdminAction();
   const [key, setKey] = useState(() => editing?.key ?? DEFAULT_TEMPLATE_KEY);
   const [channel, setChannel] = useState<TemplateChannel>(
     editing?.channel ?? "email",
   );
   const [subject, setSubject] = useState(editing?.subjectTemplate ?? "");
   const [body, setBody] = useState(editing?.bodyTemplate ?? "");
-  const [busy, setBusy] = useState(false);
-
   const selectedVariables =
-    TEMPLATE_KEYS.find((template) => template.key === key)?.variables ?? [];
-
+    TEMPLATE_KEYS.find(([templateKey]) => templateKey === key)?.[1] ?? [];
   const handleSave = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    setBusy(true);
-    try {
-      await upsertTemplate({
-        key,
-        channel,
-        subjectTemplate: subject,
-        bodyTemplate: body,
-      });
-      toast.success(editing ? "Template updated" : "Template saved");
-      onClose();
-    } catch (err) {
-      toast.error(cleanErrorMessage(err));
-    } finally {
-      setBusy(false);
-    }
+    await run(
+      () =>
+        upsertTemplate({
+          key,
+          channel,
+          subjectTemplate: subject,
+          bodyTemplate: body,
+        }),
+      {
+        successMessage: editing ? "Template updated" : "Template saved",
+        onSuccess: onClose,
+      },
+    );
   };
-
   return (
     <Dialog
       open
@@ -194,53 +136,26 @@ function TemplateDialog({
           <FieldGroup>
             <Field>
               <FieldLabel htmlFor="tpl-key">Event key</FieldLabel>
-              <Select
+              <EnumSelect
+                id="tpl-key"
                 value={key}
-                onValueChange={(value) =>
-                  setKey(
-                    parseSelectValue(
-                      value,
-                      TEMPLATE_KEY_VALUES,
-                      DEFAULT_TEMPLATE_KEY,
-                    ),
-                  )
-                }
+                onValueChange={setKey}
+                options={TEMPLATE_KEY_OPTIONS}
+                fallback={DEFAULT_TEMPLATE_KEY}
+                placeholder="Pick an event"
                 disabled={editing !== null}
-              >
-                <SelectTrigger id="tpl-key">
-                  <SelectValue placeholder="Pick an event" />
-                </SelectTrigger>
-                <SelectContent>
-                  {TEMPLATE_KEYS.map((template) => (
-                    <SelectItem key={template.key} value={template.key}>
-                      <span className="font-mono text-xs">{template.key}</span>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              />
             </Field>
             <Field>
               <FieldLabel htmlFor="tpl-channel">Channel</FieldLabel>
-              <Select
+              <EnumSelect
+                id="tpl-channel"
                 value={channel}
-                onValueChange={(value) =>
-                  setChannel(
-                    parseSelectValue(value, TEMPLATE_CHANNEL_VALUES, "email"),
-                  )
-                }
+                onValueChange={setChannel}
+                options={TEMPLATE_CHANNEL_OPTIONS}
+                placeholder="Pick a channel"
                 disabled={editing !== null}
-              >
-                <SelectTrigger id="tpl-channel">
-                  <SelectValue placeholder="Pick a channel" />
-                </SelectTrigger>
-                <SelectContent>
-                  {TEMPLATE_CHANNEL_OPTIONS.map((option) => (
-                    <SelectItem key={option.value} value={option.value}>
-                      {option.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              />
             </Field>
           </FieldGroup>
           <Field>
@@ -267,65 +182,30 @@ function TemplateDialog({
                 : "No placeholders are defined for this key."}
             </FieldDescription>
           </Field>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={onClose}
-              disabled={busy}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="submit"
-              disabled={busy || subject.trim() === "" || body.trim() === ""}
-            >
-              {busy ? "Saving…" : "Save template"}
-            </Button>
-          </DialogFooter>
+          <FormActions
+            pending={pending}
+            submitLabel="Save template"
+            pendingLabel="Saving…"
+            disabled={subject.trim() === "" || body.trim() === ""}
+            onCancel={onClose}
+          />
         </form>
       </DialogContent>
     </Dialog>
   );
 }
-
 export function TemplatesSection() {
   const templatesQuery = useQuery(
-    convexQuery(api.notify.templates.listNotificationTemplates, {}),
+    convexQuery(templatesApi.listNotificationTemplates, {}),
   );
-  const profileQuery = useQuery(
-    convexQuery(api.identity.profiles.getMyProfile, {}),
-  );
-  const canManage = viewerHasRole(profileQuery.data, ["owner", "admin"]);
-  const archiveTemplate = useMutation(
-    api.notify.templates.archiveNotificationTemplate,
-  );
-
+  const canManage = useCanManageSettings();
+  const archiveTemplate = useMutation(templatesApi.archiveNotificationTemplate);
   const [dialog, setDialog] = useState<{ editing: TemplateRow | null } | null>(
     null,
   );
-  const [busy, setBusy] = useState(false);
   const [archiveTarget, setArchiveTarget] = useState<TemplateRow | null>(null);
-
   const templates: Array<TemplateRow> = templatesQuery.data ?? [];
-
-  const openCreate = () => setDialog({ editing: null });
-  const openEdit = (template: TemplateRow) => setDialog({ editing: template });
-
-  const handleArchive = async () => {
-    if (!archiveTarget) return;
-    setBusy(true);
-    try {
-      await archiveTemplate({ templateId: archiveTarget._id });
-      toast.success("Template archived — the built-in default applies again");
-      setArchiveTarget(null);
-    } catch (err) {
-      toast.error(cleanErrorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
+  const description = `Custom overrides per event and channel. Templates you archive fall back to the built-in default.${canManage ? "" : " Only owners and admins can change templates."}`;
   return (
     <Card>
       <CardHeader>
@@ -334,16 +214,10 @@ export function TemplatesSection() {
             <h2 className="text-lg font-semibold tracking-tight">
               Notification templates
             </h2>
-            <CardDescription>
-              Custom overrides per event and channel. Templates you archive fall
-              back to the built-in default.
-              {!canManage
-                ? " Only owners and admins can change templates."
-                : ""}
-            </CardDescription>
+            <CardDescription>{description}</CardDescription>
           </div>
           {canManage ? (
-            <Button size="sm" onClick={openCreate}>
+            <Button size="sm" onClick={() => setDialog({ editing: null })}>
               <Plus aria-hidden="true" /> New template
             </Button>
           ) : null}
@@ -377,7 +251,7 @@ export function TemplatesSection() {
                   {canManage ? (
                     <button
                       type="button"
-                      onClick={() => openEdit(template)}
+                      onClick={() => setDialog({ editing: template })}
                       className="w-fit cursor-pointer text-left font-mono text-xs font-medium break-all hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:text-sm"
                     >
                       {template.key}
@@ -405,7 +279,7 @@ export function TemplatesSection() {
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={() => openEdit(template)}
+                      onClick={() => setDialog({ editing: template })}
                     >
                       <Pencil aria-hidden="true" /> Edit
                     </Button>
@@ -413,7 +287,6 @@ export function TemplatesSection() {
                       <Button
                         size="sm"
                         variant="destructive"
-                        disabled={busy}
                         onClick={() => setArchiveTarget(template)}
                       >
                         Archive
@@ -426,7 +299,6 @@ export function TemplatesSection() {
           </div>
         )}
       </CardContent>
-
       {dialog ? (
         <TemplateDialog
           key={dialog.editing?._id ?? "new"}
@@ -434,35 +306,24 @@ export function TemplatesSection() {
           onClose={() => setDialog(null)}
         />
       ) : null}
-
-      <AlertDialog
+      <ConfirmActionDialog
         open={archiveTarget !== null}
         onOpenChange={(open) => {
           if (!open) setArchiveTarget(null);
         }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              Archive template {archiveTarget?.key}?
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              Notifications for this event will fall back to the built-in
-              default template. You can save a new override any time.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              disabled={busy || archiveTarget === null}
-              onClick={() => void handleArchive()}
-            >
-              Archive template
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        title={
+          archiveTarget
+            ? `Archive template ${archiveTarget.key}?`
+            : "Archive template?"
+        }
+        description="Notifications for this event will fall back to the built-in default template. You can save a new override any time."
+        confirmLabel="Archive template"
+        successMessage="Template archived — the built-in default applies again"
+        onConfirm={async () => {
+          if (!archiveTarget) return;
+          await archiveTemplate({ templateId: archiveTarget._id });
+        }}
+      />
     </Card>
   );
 }

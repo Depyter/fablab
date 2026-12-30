@@ -1,7 +1,4 @@
-// Thin public boundary for files-gateway claim/resolve helpers. All
-// implementation (ref-counted fileClaims lifecycle, legacy projection,
-// reconciliation, and resolution) lives in ./service/claims.ts; existing
-// callers keep importing this module unchanged.
+// Thin re-export boundary for files-gateway claims helpers.
 export {
   type ClaimedGatewayFile,
   type ClaimGatewayFileIdsArgs,

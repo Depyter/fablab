@@ -1,8 +1,4 @@
-// Notify: reminder scheduling + dispatch endpoints. Thin endpoints:
-// authz wrappers/internal mutations + args validators; all table access and
-// domain logic live in service/reminders.ts. Cross-domain helpers
-// (`scheduleReminders`, `cancelRemindersForAggregate`) are re-exported here
-// for existing callers.
+// Notify reminder scheduling + dispatch endpoints (thin wrappers over service).
 import { v } from "convex/values";
 import { internalMutation } from "../_generated/server";
 import {
@@ -17,16 +13,6 @@ import {
   listRemindersForOrg,
 } from "./service/reminders";
 
-export type {
-  CancelRemindersArgs,
-  DispatchDueRemindersArgs,
-  DispatchDueRemindersResult,
-  ListRemindersForOrgArgs,
-  ReminderContext,
-  ReminderListEntry,
-  ScheduleRemindersArgs,
-  ScheduleRemindersResult,
-} from "./service/reminders";
 export {
   cancelRemindersForAggregate,
   scheduleReminders,
@@ -40,9 +26,8 @@ export const cancelRemindersForAggregateBatch = internalMutation({
     reason: v.string(),
     cursor: v.optional(v.union(v.string(), v.null())),
   },
-  handler: async (ctx, args) => {
-    return await cancelRemindersForAggregateBatchService(ctx, args);
-  },
+  handler: async (ctx, args) =>
+    await cancelRemindersForAggregateBatchService(ctx, args),
 });
 
 export const dispatchDueReminders = internalMutation({
@@ -50,9 +35,7 @@ export const dispatchDueReminders = internalMutation({
     limit: v.optional(v.number()),
     now: v.optional(v.number()),
   },
-  handler: async (ctx, args) => {
-    return await dispatchDueRemindersService(ctx, args);
-  },
+  handler: async (ctx, args) => await dispatchDueRemindersService(ctx, args),
 });
 
 export const listReminders = authzQuery({

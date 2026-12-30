@@ -1,110 +1,69 @@
-// Adversarial regression tests for two booking-integrity P1s:
-//
-// 1. Seat-sync ownership: `syncOccurrenceSeat`'s occurrence/participant
-//    fallback must only adopt/cancel legacy (unlinked, `bookingId` undefined)
-//    registrations. It must never cancel or adopt a registration explicitly
-//    owned by a different booking (B1 cancelled -> B2 created R2 -> B1
-//    reactivated and cancelled/reserved must leave R2 untouched).
-// 2. Refund idempotency: replaying `refundPayment` with the same explicit
-//    reference (or the same `clientRequestId`) must return the original
-//    refund marked `deduplicated: true` instead of double-inserting a ledger
-//    row, while reusing the key with a conflicting amount/payment is
-//    rejected. Keyless calls with a repeated amount on the same payment are
-//    rejected as accidental double-refunds; distinct amounts (or explicit
-//    references) still create sequential partial refunds.
+// Adversarial regressions: (1) seat-sync fallback must only adopt/cancel unlinked
+// registrations, never touch/adopt another booking's registration; (2) refundPayment
+// replays deduplicate on reference or clientRequestId while conflicts/keyless repeats reject.
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
-import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
-import { flushScheduledFunctions, setupUsers } from "./helper";
+import {
+  addMember,
+  auditActions,
+  createExtraUser,
+  createOrg,
+  HOUR_MS,
+  nextMonday9am,
+} from "./fixtures";
+import {
+  flushScheduledFunctions,
+  setupUsers,
+  type TestActor,
+  type TestSetup,
+} from "./helper";
 import { enableUnmoderatedTextForTests } from "./testEnv";
 
-// Booking fixtures create benign text; moderation fail-closed behavior is
-// covered separately.
 enableUnmoderatedTextForTests();
 
-const HOUR = 3_600_000;
-const DAY = 86_400_000;
-
-function nextMonday9am(offsetMinutes = 480): number {
-  const today = startOfDayWithOffset(Date.now(), offsetMinutes);
-  const dow = weekdayWithOffset(today, offsetMinutes);
-  const diff = (1 - dow + 7) % 7;
-  let candidate = today + diff * DAY + 9 * HOUR;
-  if (candidate <= Date.now()) candidate += 7 * DAY;
-  return candidate;
-}
-
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-type Actor = ReturnType<Ctx["t"]["withIdentity"]>;
-
-async function createOrg(ctx: Ctx, name: string): Promise<Id<"organizations">> {
-  const created = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
-    { name },
-  );
-  return created.organizationId as Id<"organizations">;
-}
-
-async function addMember(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  userProfileId: Id<"userProfile">,
-  role: "staff" | "member",
-): Promise<void> {
-  await ctx.t.run(async (c) => {
-    await c.db.insert("memberships", {
-      organizationId,
-      userProfileId,
-      role,
-      status: "active",
-    });
-  });
-}
-
-async function createStaffUser(
-  ctx: Ctx,
-  suffix: string,
-): Promise<{ id: Id<"userProfile">; t: Actor }> {
-  const userId = `adv-dana-staff${suffix}`;
-  const name = `Adv Dana Staff${suffix}`;
-  const id = await ctx.t.run(async (c) =>
-    c.db.insert("userProfile", {
-      userId,
-      name,
-      email: `delivered+advdana${suffix}@resend.dev`,
-      privileges: [],
-      accountStatus: "active",
-    }),
-  );
-  return { id, t: ctx.t.withIdentity({ subject: userId, name }) };
-}
+type OId = Id<"organizations">;
+type BId = Id<"bookings">;
+type OccId = Id<"occurrences">;
+type PId = Id<"payments">;
 
 interface Shop {
-  organizationId: Id<"organizations">;
-  dana: { id: Id<"userProfile">; t: Actor };
-  dana2: { id: Id<"userProfile">; t: Actor };
-  dana3: { id: Id<"userProfile">; t: Actor };
+  organizationId: OId;
+  dana: { id: Id<"userProfile">; t: TestActor };
+  dana2: { id: Id<"userProfile">; t: TestActor };
+  dana3: { id: Id<"userProfile">; t: TestActor };
   eventTypeId: Id<"eventTypes">;
-  occurrenceId: Id<"occurrences">;
+  occurrenceId: OccId;
   startsAt: number;
 }
 
-async function setupShop(ctx: Ctx): Promise<Shop> {
+const staffUser = (ctx: TestSetup, s: string) =>
+  createExtraUser(
+    ctx,
+    `adv-dana-staff${s}`,
+    `Adv Dana Staff${s}`,
+    `delivered+advdana${s}@resend.dev`,
+    { privileges: [] },
+  );
+
+async function setupShop(ctx: TestSetup): Promise<Shop> {
   const organizationId = await createOrg(ctx, "Booking Integrity Lab");
-  await addMember(ctx, organizationId, ctx.harleyId, "member");
-  // Three staff actors so per-actor refundPayment rate-limit buckets do not
-  // bleed across the many calls in the refund adversarial test.
-  const dana = await createStaffUser(ctx, "");
-  const dana2 = await createStaffUser(ctx, "2");
-  const dana3 = await createStaffUser(ctx, "3");
-  await addMember(ctx, organizationId, dana.id, "staff");
-  await addMember(ctx, organizationId, dana2.id, "staff");
-  await addMember(ctx, organizationId, dana3.id, "staff");
+  await addMember(ctx, organizationId, ctx.harleyId);
+  const [dana, dana2, dana3] = await Promise.all([
+    staffUser(ctx, ""),
+    staffUser(ctx, "2"),
+    staffUser(ctx, "3"),
+  ]);
+  for (const s of [dana, dana2, dana3])
+    await addMember(ctx, organizationId, s.id, "staff");
 
   const { priceBookId } = await ctx.tMaker.mutation(
     api.catalog.priceBooks.createPriceBook,
-    { organizationId, name: "Adv Flat Book", currency: "PHP" },
+    {
+      organizationId,
+      name: "Adv Flat Book",
+      currency: "PHP",
+    },
   );
   await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
     organizationId,
@@ -133,7 +92,7 @@ async function setupShop(ctx: Ctx): Promise<Shop> {
       organizationId,
       eventTypeId,
       startsAt,
-      endsAt: startsAt + HOUR,
+      endsAt: startsAt + HOUR_MS,
     },
   );
   return {
@@ -147,132 +106,126 @@ async function setupShop(ctx: Ctx): Promise<Shop> {
   };
 }
 
-async function createScenarioOccurrence(
-  ctx: Ctx,
-  shop: Shop,
-  startsAt: number,
-): Promise<Id<"occurrences">> {
-  const { occurrenceId } = await ctx.tMaker.mutation(
-    api.events.occurrences.createOccurrence,
-    {
+const makeOcc = async (ctx: TestSetup, shop: Shop, startsAt: number) =>
+  (
+    await ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
       organizationId: shop.organizationId,
       eventTypeId: shop.eventTypeId,
       startsAt,
-      endsAt: startsAt + HOUR,
-    },
-  );
-  return occurrenceId;
-}
+      endsAt: startsAt + HOUR_MS,
+    })
+  ).occurrenceId;
 
-async function createEventBooking(
-  ctx: Ctx,
-  shop: Shop,
-  occurrenceId: Id<"occurrences">,
+async function bookEvent(
+  ctx: TestSetup,
+  s: Shop,
+  occId: OccId,
   startsAt: number,
   title: string,
-): Promise<Id<"bookings">> {
+) {
   const created = await ctx.tHarley.mutation(
     api.bookings.bookings.createBooking,
     {
-      organizationId: shop.organizationId,
+      organizationId: s.organizationId,
       kind: "event",
-      eventTypeId: shop.eventTypeId,
-      occurrenceId,
+      eventTypeId: s.eventTypeId,
+      occurrenceId: occId,
       title,
       description: "x",
-      lines: [{ itemId: "ticket", startsAt, endsAt: startsAt + HOUR }],
+      lines: [{ itemId: "ticket", startsAt, endsAt: startsAt + HOUR_MS }],
     },
   );
   expect(created.registrationStatus).toBe("registered");
   return created.bookingId;
 }
 
-async function transition(
-  ctx: Ctx,
-  shop: Shop,
-  bookingId: Id<"bookings">,
+const transition = (
+  ctx: TestSetup,
+  s: Shop,
+  bookingId: BId,
   to: "approved" | "pending" | "cancelled" | "completed",
-) {
-  return await ctx.tMaker.mutation(
-    api.bookings.bookings.transitionBookingStatus,
-    { organizationId: shop.organizationId, bookingId, to },
-  );
-}
+) =>
+  ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
+    organizationId: s.organizationId,
+    bookingId,
+    to,
+  });
 
-async function registrationsForOccurrence(
-  ctx: Ctx,
-  occurrenceId: Id<"occurrences">,
-): Promise<Array<Doc<"registrations">>> {
-  const rows = await ctx.t.run(async (c) =>
+const regsForOcc = async (ctx: TestSetup, occId: OccId) => {
+  const rows = await ctx.t.run((c) =>
     c.db
       .query("registrations")
       .withIndex("by_occurrence_participant", (q) =>
-        q
-          .eq("occurrenceId", occurrenceId)
-          .eq("participantProfileId", ctx.harleyId),
+        q.eq("occurrenceId", occId).eq("participantProfileId", ctx.harleyId),
       )
       .collect(),
   );
   return [...rows].sort(
     (a, b) => a._creationTime - b._creationTime || a._id.localeCompare(b._id),
   );
-}
+};
 
-async function bookingDoc(
-  ctx: Ctx,
-  bookingId: Id<"bookings">,
-): Promise<Doc<"bookings">> {
-  const row = await ctx.t.run((c) => c.db.get("bookings", bookingId));
-  if (!row) throw new Error("booking disappeared");
+const getDoc = async <
+  T extends "bookings" | "payments" | "registrations" | "occurrences",
+>(
+  ctx: TestSetup,
+  table: T,
+  id: Id<T>,
+): Promise<Doc<T>> => {
+  const row = await ctx.t.run((c) => c.db.get(table, id));
+  if (!row) throw new Error(`${table} disappeared`);
   return row;
-}
+};
 
-async function paymentDoc(
-  ctx: Ctx,
-  paymentId: Id<"payments">,
-): Promise<Doc<"payments">> {
-  const row = await ctx.t.run((c) => c.db.get("payments", paymentId));
-  if (!row) throw new Error("payment disappeared");
-  return row;
-}
-
-async function paymentsForBooking(
-  ctx: Ctx,
-  bookingId: Id<"bookings">,
-): Promise<Array<Doc<"payments">>> {
-  const rows = await ctx.t.run(async (c) =>
+const paysForBooking = async (ctx: TestSetup, bId: BId) => {
+  const rows = await ctx.t.run((c) =>
     c.db
       .query("payments")
-      .withIndex("by_booking", (q) => q.eq("bookingId", bookingId))
+      .withIndex("by_booking", (q) => q.eq("bookingId", bId))
       .collect(),
   );
   return [...rows].sort(
     (a, b) => a._creationTime - b._creationTime || a._id.localeCompare(b._id),
   );
-}
+};
 
-async function auditRefundedCount(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  refundId: Id<"payments">,
-): Promise<number> {
-  const rows = await ctx.t.run(async (c) =>
-    c.db
-      .query("auditEvents")
-      .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
-      .collect(),
+const insertLegacyBookingAndReg = async (
+  ctx: TestSetup,
+  shop: Shop,
+  occId: OccId,
+  startsAt: number,
+  title: string,
+) => {
+  const { bookingId } = await ctx.tHarley.mutation(
+    api.bookings.bookings.createBooking,
+    {
+      organizationId: shop.organizationId,
+      kind: "event",
+      eventTypeId: shop.eventTypeId,
+      title,
+      description: "x",
+      lines: [{ itemId: "ticket", startsAt, endsAt: startsAt + HOUR_MS }],
+    },
   );
-  return rows.filter(
-    (row) => row.action === "payment.refunded" && row.targetId === refundId,
-  ).length;
-}
+  const regId = await ctx.t.run(async (c) => {
+    await c.db.patch("bookings", bookingId, { occurrenceId: occId });
+    return await c.db.insert("registrations", {
+      organizationId: shop.organizationId,
+      occurrenceId: occId,
+      eventTypeId: shop.eventTypeId,
+      participantProfileId: ctx.harleyId,
+      status: "registered",
+    });
+  });
+  return { bookingId, regId };
+};
 
 describe("booking integrity adversarial regressions", () => {
   test("seat-sync fallback ownership: B1 reactivated/cancelled or reserved must not touch or adopt B2's registration R2", async () => {
     const ctx = await setupUsers();
     const shop = await setupShop(ctx);
 
-    const b1 = await createEventBooking(
+    const b1 = await bookEvent(
       ctx,
       shop,
       shop.occurrenceId,
@@ -280,20 +233,17 @@ describe("booking integrity adversarial regressions", () => {
       "Adv seat B1",
     );
     await transition(ctx, shop, b1, "approved");
-    let regs = await registrationsForOccurrence(ctx, shop.occurrenceId);
-    const r1 = regs.find((row) => row.bookingId === b1);
+    let regs = await regsForOcc(ctx, shop.occurrenceId);
+    const r1 = regs.find((r) => r.bookingId === b1);
     if (!r1) throw new Error("B1 registration missing");
     expect(r1.status).toBe("registered");
 
-    // Cancel B1: its own registration R1 is released.
     await transition(ctx, shop, b1, "cancelled");
-    regs = await registrationsForOccurrence(ctx, shop.occurrenceId);
-    expect(
-      (await ctx.t.run((c) => c.db.get("registrations", r1._id)))?.status,
-    ).toBe("cancelled");
+    expect((await getDoc(ctx, "registrations", r1._id)).status).toBe(
+      "cancelled",
+    );
 
-    // B2 for the same participant/occurrence reserves a fresh seat R2.
-    const b2 = await createEventBooking(
+    const b2 = await bookEvent(
       ctx,
       shop,
       shop.occurrenceId,
@@ -301,48 +251,36 @@ describe("booking integrity adversarial regressions", () => {
       "Adv seat B2",
     );
     await transition(ctx, shop, b2, "approved");
-    regs = await registrationsForOccurrence(ctx, shop.occurrenceId);
-    const r2 = regs.find((row) => row.bookingId === b2);
+    regs = await regsForOcc(ctx, shop.occurrenceId);
+    const r2 = regs.find((r) => r.bookingId === b2);
     if (!r2) throw new Error("B2 registration missing");
     expect(r2.status).toBe("registered");
 
-    // Reactivate B1 (cancelled -> pending), then cancel it again. The
-    // release fallback must not cancel R2, which B1 does not own.
     await transition(ctx, shop, b1, "pending");
     await transition(ctx, shop, b1, "cancelled");
-    const r2AfterRelease = await ctx.t.run((c) =>
-      c.db.get("registrations", r2._id),
-    );
-    expect(r2AfterRelease).toMatchObject({
+    expect(await getDoc(ctx, "registrations", r2._id)).toMatchObject({
       status: "registered",
       bookingId: b2,
     });
-    expect((await bookingDoc(ctx, b2)).status).toBe("approved");
+    expect((await getDoc(ctx, "bookings", b2)).status).toBe("approved");
     expect(
-      (await ctx.t.run((c) => c.db.get("occurrences", shop.occurrenceId)))
-        ?.registeredCount,
+      (await getDoc(ctx, "occurrences", shop.occurrenceId)).registeredCount,
     ).toBe(1);
 
-    // Reactivate B1 again and try to reserve by approving it. Reserve must
-    // fail closed instead of adopting/returning R2 as B1's seat.
     await transition(ctx, shop, b1, "pending");
     await expect(transition(ctx, shop, b1, "approved")).rejects.toThrow(
       /another booking/,
     );
-    expect((await bookingDoc(ctx, b1)).status).toBe("pending");
-    const r2AfterReserve = await ctx.t.run((c) =>
-      c.db.get("registrations", r2._id),
-    );
-    expect(r2AfterReserve).toMatchObject({
+    expect((await getDoc(ctx, "bookings", b1)).status).toBe("pending");
+    expect(await getDoc(ctx, "registrations", r2._id)).toMatchObject({
       status: "registered",
       bookingId: b2,
     });
-    regs = await registrationsForOccurrence(ctx, shop.occurrenceId);
+    regs = await regsForOcc(ctx, shop.occurrenceId);
     expect(regs).toHaveLength(2);
-    expect(regs.find((row) => row._id === r1._id)?.status).toBe("cancelled");
+    expect(regs.find((r) => r._id === r1._id)?.status).toBe("cancelled");
     expect(
-      (await ctx.t.run((c) => c.db.get("occurrences", shop.occurrenceId)))
-        ?.registeredCount,
+      (await getDoc(ctx, "occurrences", shop.occurrenceId)).registeredCount,
     ).toBe(1);
     await flushScheduledFunctions(ctx.t);
   });
@@ -350,38 +288,20 @@ describe("booking integrity adversarial regressions", () => {
   test("seat-sync legacy adoption preserved: reserve still adopts a direct (unlinked) registration", async () => {
     const ctx = await setupUsers();
     const shop = await setupShop(ctx);
-    const startsAt = shop.startsAt + 2 * HOUR;
-    const occurrenceId = await createScenarioOccurrence(ctx, shop, startsAt);
-
-    const { bookingId } = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId: shop.organizationId,
-        kind: "event",
-        eventTypeId: shop.eventTypeId,
-        title: "Adv legacy booking",
-        description: "x",
-        lines: [{ itemId: "ticket", startsAt, endsAt: startsAt + HOUR }],
-      },
-    );
-    await ctx.t.run((c) => c.db.patch("bookings", bookingId, { occurrenceId }));
-    // Legacy row written before bookingId linkage: active but unlinked.
-    const legacyRegistrationId = await ctx.t.run((c) =>
-      c.db.insert("registrations", {
-        organizationId: shop.organizationId,
-        occurrenceId,
-        eventTypeId: shop.eventTypeId,
-        participantProfileId: ctx.harleyId,
-        status: "registered",
-      }),
+    const startsAt = shop.startsAt + 2 * HOUR_MS;
+    const occId = await makeOcc(ctx, shop, startsAt);
+    const { bookingId, regId } = await insertLegacyBookingAndReg(
+      ctx,
+      shop,
+      occId,
+      startsAt,
+      "Adv legacy booking",
     );
 
-    const result = await transition(ctx, shop, bookingId, "approved");
-    expect(result.registrationStatus).toBe("registered");
-    const adopted = await ctx.t.run((c) =>
-      c.db.get("registrations", legacyRegistrationId),
-    );
-    expect(adopted).toMatchObject({
+    expect(
+      (await transition(ctx, shop, bookingId, "approved")).registrationStatus,
+    ).toBe("registered");
+    expect(await getDoc(ctx, "registrations", regId)).toMatchObject({
       status: "registered",
       bookingId,
     });
@@ -392,7 +312,7 @@ describe("booking integrity adversarial regressions", () => {
     const ctx = await setupUsers();
     const shop = await setupShop(ctx);
 
-    const b1 = await createEventBooking(
+    const b1 = await bookEvent(
       ctx,
       shop,
       shop.occurrenceId,
@@ -401,19 +321,16 @@ describe("booking integrity adversarial regressions", () => {
     );
     await transition(ctx, shop, b1, "approved");
     await transition(ctx, shop, b1, "completed");
-    expect((await bookingDoc(ctx, b1)).status).toBe("completed");
-    let regs = await registrationsForOccurrence(ctx, shop.occurrenceId);
-    const r1 = regs.find((row) => row.bookingId === b1);
+    expect((await getDoc(ctx, "bookings", b1)).status).toBe("completed");
+    let regs = await regsForOcc(ctx, shop.occurrenceId);
+    const r1 = regs.find((r) => r.bookingId === b1);
     if (!r1) throw new Error("B1 registration missing");
     expect(r1.status).toBe("registered");
 
-    // Simulate the participant's seat slot being freed externally while B1
-    // sits in completed (the public cancel endpoint is booking-managed and
-    // would reject R1), then B2 takes the seat with its own registration.
     await ctx.t.run((c) =>
       c.db.patch("registrations", r1._id, { status: "cancelled" }),
     );
-    const b2 = await createEventBooking(
+    const b2 = await bookEvent(
       ctx,
       shop,
       shop.occurrenceId,
@@ -421,111 +338,64 @@ describe("booking integrity adversarial regressions", () => {
       "Adv completed B2",
     );
     await transition(ctx, shop, b2, "approved");
-    regs = await registrationsForOccurrence(ctx, shop.occurrenceId);
-    const r2 = regs.find((row) => row.bookingId === b2);
+    regs = await regsForOcc(ctx, shop.occurrenceId);
+    const r2 = regs.find((r) => r.bookingId === b2);
     if (!r2) throw new Error("B2 registration missing");
     expect(r2.status).toBe("registered");
 
-    // completed -> approved does not invoke syncOccurrenceSeat reserve
-    // (only pending -> approved does), so the lifecycle post-transition
-    // seat check is the ownership barrier here: it must reject instead of
-    // borrowing R2 as B1's seat.
     await expect(transition(ctx, shop, b1, "approved")).rejects.toThrow(
       /does not hold a seat/,
     );
-    expect((await bookingDoc(ctx, b1)).status).toBe("completed");
-    expect(
-      await ctx.t.run((c) => c.db.get("registrations", r2._id)),
-    ).toMatchObject({ status: "registered", bookingId: b2 });
-    expect((await bookingDoc(ctx, b2)).status).toBe("approved");
-    regs = await registrationsForOccurrence(ctx, shop.occurrenceId);
-    expect(regs).toHaveLength(2);
+    expect((await getDoc(ctx, "bookings", b1)).status).toBe("completed");
+    expect(await getDoc(ctx, "registrations", r2._id)).toMatchObject({
+      status: "registered",
+      bookingId: b2,
+    });
+    expect((await getDoc(ctx, "bookings", b2)).status).toBe("approved");
+    expect(await regsForOcc(ctx, shop.occurrenceId)).toHaveLength(2);
 
-    // Positive path preserved: a booking that still holds its own explicit
-    // registration can rewind completed -> approved.
-    const ownStartsAt = shop.startsAt + 2 * HOUR;
-    const ownOccurrenceId = await createScenarioOccurrence(
+    const ownStart = shop.startsAt + 2 * HOUR_MS;
+    const b3 = await bookEvent(
       ctx,
       shop,
-      ownStartsAt,
-    );
-    const b3 = await createEventBooking(
-      ctx,
-      shop,
-      ownOccurrenceId,
-      ownStartsAt,
+      await makeOcc(ctx, shop, ownStart),
+      ownStart,
       "Adv completed own-seat B3",
     );
     await transition(ctx, shop, b3, "approved");
     await transition(ctx, shop, b3, "completed");
-    const ownResult = await transition(ctx, shop, b3, "approved");
-    expect(ownResult.registrationStatus).toBe("registered");
-    expect((await bookingDoc(ctx, b3)).status).toBe("approved");
+    expect(
+      (await transition(ctx, shop, b3, "approved")).registrationStatus,
+    ).toBe("registered");
+    expect((await getDoc(ctx, "bookings", b3)).status).toBe("approved");
 
-    // Legacy path preserved: an unlinked (bookingId undefined) seat-holding
-    // registration still counts for this booking in the check. Adoption
-    // (linking) remains syncOccurrenceSeat's job on pending -> approved;
-    // the post-transition check itself only counts, so the row stays
-    // unlinked here.
-    const legacyStartsAt = shop.startsAt + 4 * HOUR;
-    const legacyOccurrenceId = await createScenarioOccurrence(
+    const legStart = shop.startsAt + 4 * HOUR_MS;
+    const { bookingId: b4, regId: legRegId } = await insertLegacyBookingAndReg(
       ctx,
       shop,
-      legacyStartsAt,
-    );
-    const { bookingId: b4 } = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId: shop.organizationId,
-        kind: "event",
-        eventTypeId: shop.eventTypeId,
-        title: "Adv completed legacy B4",
-        description: "x",
-        lines: [
-          {
-            itemId: "ticket",
-            startsAt: legacyStartsAt,
-            endsAt: legacyStartsAt + HOUR,
-          },
-        ],
-      },
-    );
-    await ctx.t.run((c) =>
-      c.db.patch("bookings", b4, { occurrenceId: legacyOccurrenceId }),
-    );
-    const legacyRegistrationId = await ctx.t.run((c) =>
-      c.db.insert("registrations", {
-        organizationId: shop.organizationId,
-        occurrenceId: legacyOccurrenceId,
-        eventTypeId: shop.eventTypeId,
-        participantProfileId: ctx.harleyId,
-        status: "registered",
-      }),
+      await makeOcc(ctx, shop, legStart),
+      legStart,
+      "Adv completed legacy B4",
     );
     await transition(ctx, shop, b4, "approved");
     await transition(ctx, shop, b4, "completed");
-    // Drop the link again to exercise the unlinked branch of the check on
-    // the completed -> approved edge (where reserve is not invoked).
     await ctx.t.run((c) =>
-      c.db.patch("registrations", legacyRegistrationId, {
-        bookingId: undefined,
-      }),
+      c.db.patch("registrations", legRegId, { bookingId: undefined }),
     );
-    const legacyResult = await transition(ctx, shop, b4, "approved");
-    expect(legacyResult.registrationStatus).toBe("registered");
-    expect((await bookingDoc(ctx, b4)).status).toBe("approved");
-    const legacyReg = await ctx.t.run((c) =>
-      c.db.get("registrations", legacyRegistrationId),
-    );
-    expect(legacyReg?.status).toBe("registered");
-    expect(legacyReg?.bookingId).toBeUndefined();
+    expect(
+      (await transition(ctx, shop, b4, "approved")).registrationStatus,
+    ).toBe("registered");
+    expect((await getDoc(ctx, "bookings", b4)).status).toBe("approved");
+    const legReg = await getDoc(ctx, "registrations", legRegId);
+    expect(legReg.status).toBe("registered");
+    expect(legReg.bookingId).toBeUndefined();
     await flushScheduledFunctions(ctx.t);
   });
 
   test("refund idempotency: explicit reference and clientRequestId replays return the original refund; conflicts reject; distinct/keyless partials still work", async () => {
     const ctx = await setupUsers();
     const shop = await setupShop(ctx);
-    const bookingId = await createEventBooking(
+    const bookingId = await bookEvent(
       ctx,
       shop,
       shop.occurrenceId,
@@ -533,286 +403,205 @@ describe("booking integrity adversarial regressions", () => {
       "Adv refund booking",
     );
 
-    const pay1 = await shop.dana.t.mutation(
-      api.bookings.payments.recordPayment,
-      {
+    const pay = (
+      actor: TestActor,
+      bId: BId,
+      amountCents: number,
+      mode: "gcash" | "cash",
+      reference: string,
+    ) =>
+      actor.mutation(api.bookings.payments.recordPayment, {
         organizationId: shop.organizationId,
-        bookingId,
-        amountCents: 10_000,
-        mode: "gcash",
-        reference: "ADV-PAY-1",
-      },
+        bookingId: bId,
+        amountCents,
+        mode,
+        reference,
+      });
+    const ref = (
+      actor: TestActor,
+      paymentId: PId,
+      extra: {
+        amountCents?: number;
+        reference?: string;
+        clientRequestId?: string;
+      } = {},
+    ) =>
+      actor.mutation(api.bookings.payments.refundPayment, {
+        organizationId: shop.organizationId,
+        paymentId,
+        ...extra,
+      });
+    const paidCents = async (bId = bookingId) =>
+      (await getDoc(ctx, "bookings", bId)).totalPaidCents;
+    const expectReplay = async (
+      actor: TestActor,
+      pId: PId,
+      extra: Parameters<typeof ref>[2],
+      orig: Awaited<ReturnType<typeof ref>>,
+    ) =>
+      expect(await ref(actor, pId, extra)).toEqual({
+        ...orig,
+        deduplicated: true,
+      });
+
+    const pay1 = await pay(
+      shop.dana.t,
+      bookingId,
+      10_000,
+      "gcash",
+      "ADV-PAY-1",
     );
     expect(pay1.paymentStatus).toBe("recorded");
 
-    const refund1 = await shop.dana.t.mutation(
-      api.bookings.payments.refundPayment,
-      {
-        organizationId: shop.organizationId,
-        paymentId: pay1.paymentId,
-        amountCents: 2000,
-        reference: "ADV-REF-1",
-      },
+    const r1 = await ref(shop.dana.t, pay1.paymentId, {
+      amountCents: 2000,
+      reference: "ADV-REF-1",
+    });
+    expect(r1).toMatchObject({ totalPaidCents: 8000, deduplicated: false });
+    await expectReplay(
+      shop.dana.t,
+      pay1.paymentId,
+      { amountCents: 2000, reference: "ADV-REF-1" },
+      r1,
     );
-    expect(refund1.totalPaidCents).toBe(8000);
-    expect(refund1.deduplicated).toBe(false);
-
-    // Identical replay: same refund id, warning flag, ledger and audit
-    // unchanged.
-    const replay = await shop.dana.t.mutation(
-      api.bookings.payments.refundPayment,
-      {
-        organizationId: shop.organizationId,
-        paymentId: pay1.paymentId,
-        amountCents: 2000,
-        reference: "ADV-REF-1",
-      },
-    );
-    expect(replay).toEqual({ ...refund1, deduplicated: true });
     expect(
-      (await paymentsForBooking(ctx, bookingId)).filter(
-        (row) => row.kind === "refund",
-      ),
+      (await paysForBooking(ctx, bookingId)).filter((x) => x.kind === "refund"),
     ).toHaveLength(1);
     expect(
-      await auditRefundedCount(ctx, shop.organizationId, refund1.refundId),
-    ).toBe(1);
-    expect((await bookingDoc(ctx, bookingId)).totalPaidCents).toBe(8000);
+      (await auditActions(ctx.t, shop.organizationId)).filter(
+        (x) => x.action === "payment.refunded" && x.targetId === r1.refundId,
+      ),
+    ).toHaveLength(1);
+    expect(await paidCents()).toBe(8000);
 
-    // Same reference, conflicting amount: rejected, ledger unchanged.
     await expect(
-      shop.dana.t.mutation(api.bookings.payments.refundPayment, {
-        organizationId: shop.organizationId,
-        paymentId: pay1.paymentId,
+      ref(shop.dana.t, pay1.paymentId, {
         amountCents: 3000,
         reference: "ADV-REF-1",
       }),
     ).rejects.toThrow(/Duplicate refund/);
-    expect((await bookingDoc(ctx, bookingId)).totalPaidCents).toBe(8000);
+    expect(await paidCents()).toBe(8000);
 
-    // Same reference, different related payment: rejected. (The dedupe key
-    // is org+mode+reference, so the second payment uses the same mode.)
-    const pay2 = await shop.dana2.t.mutation(
-      api.bookings.payments.recordPayment,
-      {
-        organizationId: shop.organizationId,
-        bookingId,
-        amountCents: 2000,
-        mode: "gcash",
-        reference: "ADV-PAY-2",
-      },
-    );
+    const pay2 = await pay(shop.dana2.t, bookingId, 2000, "gcash", "ADV-PAY-2");
     await expect(
-      shop.dana2.t.mutation(api.bookings.payments.refundPayment, {
-        organizationId: shop.organizationId,
-        paymentId: pay2.paymentId,
+      ref(shop.dana2.t, pay2.paymentId, {
         amountCents: 2000,
         reference: "ADV-REF-1",
       }),
     ).rejects.toThrow(/Duplicate refund/);
-    expect((await bookingDoc(ctx, bookingId)).totalPaidCents).toBe(10_000);
+    expect(await paidCents()).toBe(10_000);
 
-    // Distinct reference: a sequential partial refund still works.
-    const refund2 = await shop.dana2.t.mutation(
-      api.bookings.payments.refundPayment,
-      {
-        organizationId: shop.organizationId,
-        paymentId: pay1.paymentId,
-        amountCents: 1000,
-        reference: "ADV-REF-2",
-      },
-    );
-    expect(refund2.refundId).not.toBe(refund1.refundId);
-    expect(refund2.totalPaidCents).toBe(9000);
+    const r2 = await ref(shop.dana2.t, pay1.paymentId, {
+      amountCents: 1000,
+      reference: "ADV-REF-2",
+    });
+    expect(r2.refundId).not.toBe(r1.refundId);
+    expect(r2.totalPaidCents).toBe(9000);
 
-    // clientRequestId (no explicit reference): replay dedupes on the key.
-    const refundByClient = await shop.dana3.t.mutation(
-      api.bookings.payments.refundPayment,
-      {
-        organizationId: shop.organizationId,
-        paymentId: pay1.paymentId,
-        amountCents: 500,
-        clientRequestId: "adv-client-1",
-      },
-    );
-    expect(refundByClient.totalPaidCents).toBe(8500);
-    expect(refundByClient.deduplicated).toBe(false);
-    expect((await paymentDoc(ctx, refundByClient.refundId)).reference).toBe(
+    const rCli = await ref(shop.dana3.t, pay1.paymentId, {
+      amountCents: 500,
+      clientRequestId: "adv-client-1",
+    });
+    expect(rCli).toMatchObject({ totalPaidCents: 8500, deduplicated: false });
+    expect((await getDoc(ctx, "payments", rCli.refundId)).reference).toBe(
       "refund-request:adv-client-1",
     );
-    const clientReplay = await shop.dana3.t.mutation(
-      api.bookings.payments.refundPayment,
-      {
-        organizationId: shop.organizationId,
-        paymentId: pay1.paymentId,
-        amountCents: 500,
-        clientRequestId: "adv-client-1",
-      },
+    await expectReplay(
+      shop.dana3.t,
+      pay1.paymentId,
+      { amountCents: 500, clientRequestId: "adv-client-1" },
+      rCli,
     );
-    expect(clientReplay).toEqual({
-      ...refundByClient,
-      deduplicated: true,
-    });
     await expect(
-      shop.dana3.t.mutation(api.bookings.payments.refundPayment, {
-        organizationId: shop.organizationId,
-        paymentId: pay1.paymentId,
+      ref(shop.dana3.t, pay1.paymentId, {
         amountCents: 600,
         clientRequestId: "adv-client-1",
       }),
     ).rejects.toThrow(/Duplicate refund/);
-    expect((await bookingDoc(ctx, bookingId)).totalPaidCents).toBe(8500);
+    expect(await paidCents()).toBe(8500);
 
-    // Both keys supplied: identical replay dedupes too.
-    const refundBoth = await shop.dana2.t.mutation(
-      api.bookings.payments.refundPayment,
+    const rBoth = await ref(shop.dana2.t, pay1.paymentId, {
+      amountCents: 400,
+      reference: "ADV-REF-3",
+      clientRequestId: "adv-client-2",
+    });
+    expect(rBoth).toMatchObject({ totalPaidCents: 8100, deduplicated: false });
+    await expectReplay(
+      shop.dana2.t,
+      pay1.paymentId,
       {
-        organizationId: shop.organizationId,
-        paymentId: pay1.paymentId,
         amountCents: 400,
         reference: "ADV-REF-3",
         clientRequestId: "adv-client-2",
       },
+      rBoth,
     );
-    expect(refundBoth.totalPaidCents).toBe(8100);
-    expect(refundBoth.deduplicated).toBe(false);
-    const bothReplay = await shop.dana2.t.mutation(
-      api.bookings.payments.refundPayment,
-      {
-        organizationId: shop.organizationId,
-        paymentId: pay1.paymentId,
-        amountCents: 400,
-        reference: "ADV-REF-3",
-        clientRequestId: "adv-client-2",
-      },
-    );
-    expect(bothReplay).toEqual({ ...refundBoth, deduplicated: true });
 
-    // Keyless calls get a unique generated reference per call, and an
-    // accidental repeated keyless amount on the same payment is rejected
-    // instead of double-refunding; a distinct amount still works.
-    const keyless1 = await shop.dana3.t.mutation(
-      api.bookings.payments.refundPayment,
-      {
-        organizationId: shop.organizationId,
-        paymentId: pay1.paymentId,
-        amountCents: 300,
-      },
-    );
-    expect(keyless1.totalPaidCents).toBe(7800);
-    expect(keyless1.deduplicated).toBe(false);
+    const k1 = await ref(shop.dana3.t, pay1.paymentId, { amountCents: 300 });
+    expect(k1).toMatchObject({ totalPaidCents: 7800, deduplicated: false });
     await expect(
-      shop.dana3.t.mutation(api.bookings.payments.refundPayment, {
-        organizationId: shop.organizationId,
-        paymentId: pay1.paymentId,
-        amountCents: 300,
-      }),
+      ref(shop.dana3.t, pay1.paymentId, { amountCents: 300 }),
     ).rejects.toThrow(/Duplicate keyless refund/);
-    expect((await bookingDoc(ctx, bookingId)).totalPaidCents).toBe(7800);
-    const keyless2 = await shop.dana3.t.mutation(
-      api.bookings.payments.refundPayment,
-      {
-        organizationId: shop.organizationId,
-        paymentId: pay1.paymentId,
-        amountCents: 200,
-      },
-    );
-    expect(keyless2.refundId).not.toBe(keyless1.refundId);
-    expect(keyless2.totalPaidCents).toBe(7600);
-    // A repeated earlier keyless amount is also refused, not only an
-    // immediately consecutive duplicate.
-    await expect(
-      shop.dana3.t.mutation(api.bookings.payments.refundPayment, {
-        organizationId: shop.organizationId,
-        paymentId: pay1.paymentId,
-        amountCents: 300,
-      }),
-    ).rejects.toThrow(/Duplicate keyless refund/);
-    expect((await bookingDoc(ctx, bookingId)).totalPaidCents).toBe(7600);
-    const keyless1Doc = await paymentDoc(ctx, keyless1.refundId);
-    const keyless2Doc = await paymentDoc(ctx, keyless2.refundId);
-    expect(keyless1Doc.reference).toMatch(/^refund:ADV-PAY-1:/);
-    expect(keyless2Doc.reference).toMatch(/^refund:ADV-PAY-1:/);
-    expect(keyless2Doc.reference).not.toBe(keyless1Doc.reference);
+    expect(await paidCents()).toBe(7800);
 
-    // Over-refund errors are human-readable while preserving the bound.
+    const k2 = await ref(shop.dana3.t, pay1.paymentId, { amountCents: 200 });
+    expect(k2.refundId).not.toBe(k1.refundId);
+    expect(k2.totalPaidCents).toBe(7600);
     await expect(
-      shop.dana2.t.mutation(api.bookings.payments.refundPayment, {
-        organizationId: shop.organizationId,
-        paymentId: pay1.paymentId,
+      ref(shop.dana3.t, pay1.paymentId, { amountCents: 300 }),
+    ).rejects.toThrow(/Duplicate keyless refund/);
+    expect(await paidCents()).toBe(7600);
+
+    const ref1 = (await getDoc(ctx, "payments", k1.refundId)).reference;
+    const ref2 = (await getDoc(ctx, "payments", k2.refundId)).reference;
+    expect(ref1).toMatch(/^refund:ADV-PAY-1:/);
+    expect(ref2).toMatch(/^refund:ADV-PAY-1:/);
+    expect(ref2).not.toBe(ref1);
+
+    await expect(
+      ref(shop.dana2.t, pay1.paymentId, {
         amountCents: 99_999,
         reference: "ADV-REF-TOO-MUCH",
       }),
     ).rejects.toThrow(/remaining refundable balance/);
-
-    // Blank keys are rejected instead of silently becoming keyless.
     await expect(
-      shop.dana2.t.mutation(api.bookings.payments.refundPayment, {
-        organizationId: shop.organizationId,
-        paymentId: pay1.paymentId,
-        amountCents: 100,
-        reference: "   ",
-      }),
+      ref(shop.dana2.t, pay1.paymentId, { amountCents: 100, reference: "   " }),
     ).rejects.toThrow(/reference must not be empty/);
     await expect(
-      shop.dana2.t.mutation(api.bookings.payments.refundPayment, {
-        organizationId: shop.organizationId,
-        paymentId: pay1.paymentId,
+      ref(shop.dana2.t, pay1.paymentId, {
         amountCents: 100,
         clientRequestId: "   ",
       }),
     ).rejects.toThrow(/clientRequestId must not be empty/);
-    expect((await bookingDoc(ctx, bookingId)).totalPaidCents).toBe(7600);
+    expect(await paidCents()).toBe(7600);
 
-    // Full-refund replay with omitted amount + explicit reference: the
-    // refundable balance is now 0, but the replay must still return the
-    // original refund instead of tripping the amount guard.
-    const fullStartsAt = shop.startsAt + 3 * HOUR;
-    const fullOccurrenceId = await createScenarioOccurrence(
+    const fullStart = shop.startsAt + 3 * HOUR_MS;
+    const fullBId = await bookEvent(
       ctx,
       shop,
-      fullStartsAt,
-    );
-    const fullBookingId = await createEventBooking(
-      ctx,
-      shop,
-      fullOccurrenceId,
-      fullStartsAt,
+      await makeOcc(ctx, shop, fullStart),
+      fullStart,
       "Adv refund full booking",
     );
-    const fullPay = await shop.dana.t.mutation(
-      api.bookings.payments.recordPayment,
-      {
-        organizationId: shop.organizationId,
-        bookingId: fullBookingId,
-        amountCents: 12_000,
-        mode: "cash",
-        reference: "ADV-PAY-FULL",
-      },
+    const fullPay = await pay(
+      shop.dana.t,
+      fullBId,
+      12_000,
+      "cash",
+      "ADV-PAY-FULL",
     );
-    const fullRefund = await shop.dana3.t.mutation(
-      api.bookings.payments.refundPayment,
-      {
-        organizationId: shop.organizationId,
-        paymentId: fullPay.paymentId,
-        reference: "ADV-REF-FULL",
-      },
+    const fullRef = await ref(shop.dana3.t, fullPay.paymentId, {
+      reference: "ADV-REF-FULL",
+    });
+    expect(fullRef).toMatchObject({ totalPaidCents: 0, deduplicated: false });
+    await expectReplay(
+      shop.dana3.t,
+      fullPay.paymentId,
+      { reference: "ADV-REF-FULL" },
+      fullRef,
     );
-    expect(fullRefund.totalPaidCents).toBe(0);
-    expect(fullRefund.deduplicated).toBe(false);
-    const fullReplay = await shop.dana3.t.mutation(
-      api.bookings.payments.refundPayment,
-      {
-        organizationId: shop.organizationId,
-        paymentId: fullPay.paymentId,
-        reference: "ADV-REF-FULL",
-      },
-    );
-    expect(fullReplay).toEqual({ ...fullRefund, deduplicated: true });
     expect(
-      (await paymentsForBooking(ctx, fullBookingId)).filter(
-        (row) => row.kind === "refund",
-      ),
+      (await paysForBooking(ctx, fullBId)).filter((x) => x.kind === "refund"),
     ).toHaveLength(1);
     await flushScheduledFunctions(ctx.t);
   });

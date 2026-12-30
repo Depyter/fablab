@@ -1,8 +1,3 @@
-// Events: generic event types (the template every occurrence and registration
-// hangs off). FabLab "WORKSHOP/FABRICATION services" become event types in the
-// generalized model.
-// Thin endpoints: authz + args validators; domain logic and table access live
-// in service/eventTypes.ts.
 import { v } from "convex/values";
 import {
   actorIsPlatformAdmin,
@@ -53,15 +48,26 @@ const formFieldArg = v.object({
     }),
   ),
 });
-
-const registrationModeArg = v.optional(
-  v.union(v.literal("open"), v.literal("approval")),
-);
-
-const availabilityArg = v.optional(
-  v.union(v.literal("available"), v.literal("unavailable")),
-);
-
+const sharedOptionalArgs = {
+  visibility: v.optional(
+    v.union(v.literal("public"), v.literal("unlisted"), v.literal("private")),
+  ),
+  category: v.optional(v.string()),
+  tags: v.optional(v.array(v.string())),
+  registrationMode: v.optional(
+    v.union(v.literal("open"), v.literal("approval")),
+  ),
+  formFields: v.optional(v.array(formFieldArg)),
+  requirements: v.optional(v.array(v.string())),
+  fileTypes: v.optional(v.array(v.string())),
+  availableDays: v.optional(v.array(v.number())),
+  availability: v.optional(
+    v.union(v.literal("available"), v.literal("unavailable")),
+  ),
+  imageFileIds: v.optional(v.array(v.id("fileRecords"))),
+  sampleFileIds: v.optional(v.array(v.id("fileRecords"))),
+  priceBookId: v.optional(v.id("priceBooks")),
+};
 export const createEventType = authzMutation({
   args: {
     name: v.string(),
@@ -83,20 +89,7 @@ export const createEventType = authzMutation({
     byMonthDay: v.optional(v.array(v.number())),
     recurrenceCount: v.optional(v.number()),
     recurrenceUntil: v.optional(v.number()),
-    priceBookId: v.optional(v.id("priceBooks")),
-    visibility: v.optional(
-      v.union(v.literal("public"), v.literal("unlisted"), v.literal("private")),
-    ),
-    category: v.optional(v.string()),
-    tags: v.optional(v.array(v.string())),
-    registrationMode: registrationModeArg,
-    formFields: v.optional(v.array(formFieldArg)),
-    requirements: v.optional(v.array(v.string())),
-    fileTypes: v.optional(v.array(v.string())),
-    availableDays: v.optional(v.array(v.number())),
-    availability: availabilityArg,
-    imageFileIds: v.optional(v.array(v.id("fileRecords"))),
-    sampleFileIds: v.optional(v.array(v.id("fileRecords"))),
+    ...sharedOptionalArgs,
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -109,7 +102,6 @@ export const createEventType = authzMutation({
     });
   },
 });
-
 export const listEventTypes = authzQuery({
   args: { limit: v.optional(v.number()) },
   handler: async (ctx, args) => {
@@ -122,7 +114,6 @@ export const listEventTypes = authzQuery({
     });
   },
 });
-
 export const getEventType = authzQuery({
   args: { eventTypeId: v.id("eventTypes") },
   handler: async (ctx, args) => {
@@ -135,7 +126,6 @@ export const getEventType = authzQuery({
     });
   },
 });
-
 export const getEventTypeBySlug = authzQuery({
   args: { slug: v.string() },
   handler: async (ctx, args) => {
@@ -148,7 +138,6 @@ export const getEventTypeBySlug = authzQuery({
     });
   },
 });
-
 export const updateEventType = authzMutation({
   args: {
     eventTypeId: v.id("eventTypes"),
@@ -157,20 +146,7 @@ export const updateEventType = authzMutation({
     timeZone: v.optional(v.string()),
     durationMinutes: v.optional(v.number()),
     capacity: v.optional(v.number()),
-    visibility: v.optional(
-      v.union(v.literal("public"), v.literal("unlisted"), v.literal("private")),
-    ),
-    category: v.optional(v.string()),
-    tags: v.optional(v.array(v.string())),
-    registrationMode: registrationModeArg,
-    formFields: v.optional(v.array(formFieldArg)),
-    requirements: v.optional(v.array(v.string())),
-    fileTypes: v.optional(v.array(v.string())),
-    availableDays: v.optional(v.array(v.number())),
-    availability: availabilityArg,
-    imageFileIds: v.optional(v.array(v.id("fileRecords"))),
-    sampleFileIds: v.optional(v.array(v.id("fileRecords"))),
-    priceBookId: v.optional(v.id("priceBooks")),
+    ...sharedOptionalArgs,
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -183,7 +159,6 @@ export const updateEventType = authzMutation({
     });
   },
 });
-
 export const archiveEventType = authzMutation({
   args: { eventTypeId: v.id("eventTypes") },
   handler: async (ctx, args) => {
@@ -196,7 +171,6 @@ export const archiveEventType = authzMutation({
     });
   },
 });
-
 export const setEventTypeResources = authzMutation({
   args: {
     eventTypeId: v.id("eventTypes"),
@@ -213,7 +187,6 @@ export const setEventTypeResources = authzMutation({
     });
   },
 });
-
 export const setEventTypeMaterials = authzMutation({
   args: {
     eventTypeId: v.id("eventTypes"),

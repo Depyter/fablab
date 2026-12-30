@@ -1,13 +1,6 @@
-// Domain-event handlers for the outbox service.
-//
-// Handlers are organized by lane:
-// - `STATE_HANDLERS` run essential business-state projection only (no
-//   notifications/webhook fanout); failures retry and block dependent effects.
-// - `EFFECT_HANDLERS` run best-effort side effects (conversation messages,
-//   email notifications, reminders, archival scheduling). Webhook fanout is
-//   applied by the processor after effect handlers.
-// - Legacy rows without a lane run the combined handler sequentially so
-//   existing pending rows preserve their prior behavior.
+// Domain-event handlers for the outbox service. State handlers perform
+// essential state projection only; effect handlers perform best-effort side
+// effects. Legacy rows without a lane run the combined handler sequentially.
 import { idempotencyKey as buildIdempotencyKey } from "../../../shared/notifications";
 import { isRecord } from "../../../shared/primitives";
 import { internal } from "../../_generated/api";
@@ -19,9 +12,6 @@ import type { OutboxProviders } from "./providers";
 
 const ARCHIVAL_DELAY_MS = 24 * 60 * 60 * 1000;
 const MAX_BOOKING_LINES_SCAN = 2000;
-// Matches `MAX_OCCURRENCE_BOOKING_SCAN` (2000) in `bookingsManage.ts` and
-// `MAX_REGISTRATION_SCAN` (2000) in `registrations.ts` so occurrences allowed by
-// cancel/update mutations never exceed outbox handler scan bounds.
 const MAX_LINKED_BOOKINGS_SCAN = 2000;
 const MAX_OCCURRENCE_REGISTRATIONS_SCAN = 2000;
 const CLOSED_BOOKING_STATUSES = new Set(["cancelled", "rejected", "claimed"]);
@@ -40,12 +30,13 @@ const STALE_REACTIVATION_TEMPLATES = [
 ] as const;
 
 type HandlerCtx = Pick<MutationCtx, "db" | "scheduler">;
-export type DomainEventHandler = (
-  payload: Record<string, unknown>,
-  ctx: HandlerCtx,
-  event: Doc<"domainEvents">,
-  providers: OutboxProviders,
-) => Promise<void>;
+type HandlerArgs = {
+  payload: Record<string, unknown>;
+  ctx: HandlerCtx;
+  event: Doc<"domainEvents">;
+  providers: OutboxProviders;
+};
+type DomainEventHandler = (args: HandlerArgs) => Promise<void>;
 
 function eventKey(
   event: Pick<Doc<"domainEvents">, "_id">,
@@ -66,6 +57,14 @@ function asNumber(value: unknown, field: string): number {
     throw new Error(`Event payload missing numeric field: ${field}`);
   }
   return value;
+}
+
+function asBookingStatus(value: unknown, field: string): string {
+  const status = asString(value, field);
+  if (!BOOKING_STATUSES.has(status)) {
+    throw new Error(`Invalid booking status in payload.${field}: ${status}`);
+  }
+  return status;
 }
 
 function snapshotVerifiedFlag(snapshot: string | undefined): boolean | null {
@@ -90,15 +89,8 @@ async function loadBoundedScan<Row>(
   return result.rows;
 }
 
-async function loadBookingForEventSafe(
-  ctx: Pick<MutationCtx, "db" | "scheduler">,
-  providers: OutboxProviders,
-  payload: Record<string, unknown>,
-  event: Doc<"domainEvents">,
-): Promise<{
-  booking: Doc<"bookings">;
-  participantName: string;
-} | null> {
+async function loadBookingForEventSafe(args: HandlerArgs) {
+  const { ctx, providers, payload, event } = args;
   const bookingIdRaw = asString(payload.bookingId, "bookingId");
   if (bookingIdRaw !== event.aggregateId) {
     throw new Error(
@@ -125,18 +117,9 @@ async function loadBookingForEventSafe(
 }
 
 /**
- * Gate booking-derived effects on the booking's text-moderation verdict.
- * Booking titles and payment references are user-derived content: they must
- * never reach system messages, conversation titles, email payloads, or
- * reminder contexts while moderation is unresolved. Returns the explicit
- * `"clean"` status for the caller to pass to `postSystemMessage` when the
- * booking is clean; returns `null` for flagged/failed bookings so the caller
- * skips content-bearing effects entirely (non-content cleanup already done
- * by the handler still commits); throws a retryable error for pending
- * bookings (and legacy rows with no stored verdict, which the strict
- * moderation gate also treats as not visible) so the outbox backoff retries
- * the effect until moderation resolves to clean (emit) or flagged/failed
- * (skip) instead of leaking or dead-lettering on the first attempt.
+ * Gate booking-derived effects on the booking's moderation verdict: clean
+ * returns "clean"; flagged/failed returns null (skip content effects);
+ * pending/legacy throws to defer/retry until moderation resolves.
  */
 function bookingEffectModerationStatus(
   booking: Doc<"bookings">,
@@ -154,13 +137,10 @@ function bookingEffectModerationStatus(
 }
 
 async function bookingThreadForEvent(
-  ctx: Pick<MutationCtx, "db" | "scheduler">,
-  providers: OutboxProviders,
+  args: HandlerArgs,
   booking: Doc<"bookings">,
-): Promise<{
-  conversationId: Id<"commsConversations">;
-  threadId: Id<"commsThreads">;
-}> {
+) {
+  const { ctx, providers } = args;
   const memberProfileIds = [booking.participantProfileId];
   if (booking.assignedStaffProfileId) {
     memberProfileIds.push(booking.assignedStaffProfileId);
@@ -175,59 +155,104 @@ async function bookingThreadForEvent(
 }
 
 async function postBookingSystemMessage(
-  ctx: HandlerCtx,
-  providers: OutboxProviders,
+  handlerArgs: HandlerArgs,
   booking: Doc<"bookings">,
-  args: {
+  message: {
     content: string;
     moderationStatus: ModerationStatus;
     idempotencyKey: string;
   },
 ): Promise<void> {
+  const { ctx, providers } = handlerArgs;
   const { conversationId, threadId } = await bookingThreadForEvent(
-    ctx,
-    providers,
+    handlerArgs,
     booking,
   );
   await providers.comms.postSystemMessage(ctx, {
     organizationId: booking.organizationId,
     conversationId,
     threadId,
-    content: args.content,
-    moderationStatus: args.moderationStatus,
-    idempotencyKey: args.idempotencyKey,
+    content: message.content,
+    moderationStatus: message.moderationStatus,
+    idempotencyKey: message.idempotencyKey,
   });
 }
 
 async function enqueueBookingEmail(
-  ctx: HandlerCtx,
-  providers: OutboxProviders,
+  handlerArgs: HandlerArgs,
   booking: Doc<"bookings">,
-  args: {
+  email: {
     templateKey: string;
-    eventType: string;
     payload: Record<string, string | number | boolean>;
     idempotencyKey: string;
   },
 ): Promise<void> {
+  const { ctx, providers, event } = handlerArgs;
   await providers.notify.enqueueNotification(ctx, {
     organizationId: booking.organizationId,
     recipientProfileId: booking.participantProfileId,
     channel: "email",
-    templateKey: args.templateKey,
-    eventType: args.eventType,
+    templateKey: email.templateKey,
+    eventType: event.eventType,
     aggregateType: "booking",
     aggregateId: booking._id,
-    payload: args.payload,
-    idempotencyKey: args.idempotencyKey,
+    payload: email.payload,
+    idempotencyKey: email.idempotencyKey,
   });
 }
 
+async function emitBookingContent(
+  args: HandlerArgs,
+  booking: Doc<"bookings">,
+  content: {
+    moderationStatus: ModerationStatus;
+    content: string;
+    messageKey: string;
+    email?: {
+      templateKey: string;
+      payload: Record<string, string | number | boolean>;
+      idempotencyKey: string;
+    };
+  },
+): Promise<void> {
+  await postBookingSystemMessage(args, booking, {
+    content: content.content,
+    moderationStatus: content.moderationStatus,
+    idempotencyKey: content.messageKey,
+  });
+  if (content.email) {
+    await enqueueBookingEmail(args, booking, content.email);
+  }
+}
+
+async function cancelBookingReminders(
+  args: HandlerArgs,
+  booking: Doc<"bookings">,
+): Promise<void> {
+  const { ctx, providers } = args;
+  await providers.notify.cancelRemindersForAggregate(ctx, {
+    organizationId: booking.organizationId,
+    aggregateType: "booking",
+    aggregateId: booking._id,
+  });
+}
+
+async function loadBookingLines(args: HandlerArgs, bookingId: Id<"bookings">) {
+  const { ctx, providers } = args;
+  return await loadBoundedScan(
+    providers.bookings.listBookingLineDocsByBooking(ctx, {
+      bookingId,
+      limit: MAX_BOOKING_LINES_SCAN,
+    }),
+    "Too many booking lines for outbox event handling",
+  );
+}
+
 async function bookingReferenceTime(
-  ctx: Pick<MutationCtx, "db" | "scheduler">,
-  providers: OutboxProviders,
+  args: HandlerArgs,
   booking: Doc<"bookings">,
 ): Promise<number | null> {
+  const { ctx, providers } = args;
   if (booking.occurrenceId) {
     const occurrence = await providers.events.getOccurrenceById(ctx, {
       organizationId: booking.organizationId,
@@ -237,29 +262,21 @@ async function bookingReferenceTime(
       return occurrence.startsAt;
     }
   }
-  const lines = await loadBoundedScan(
-    providers.bookings.listBookingLineDocsByBooking(ctx, {
-      bookingId: booking._id,
-      limit: MAX_BOOKING_LINES_SCAN,
-    }),
-    "Too many booking lines for outbox event handling",
-  );
+  const lines = await loadBookingLines(args, booking._id);
   const starts = lines
     .map((line) => line.startsAt)
     .filter((start) => Number.isSafeInteger(start))
     .sort((a, b) => a - b);
-  // Deterministic: earliest line start (never Date.now()), so replays and
-  // reschedules derive identical reminder keys.
   return starts[0] ?? null;
 }
 
 async function scheduleBookingReminders(
-  ctx: Pick<MutationCtx, "db" | "scheduler">,
-  providers: OutboxProviders,
+  args: HandlerArgs,
   booking: Doc<"bookings">,
   participantName: string,
   referenceTime: number,
 ): Promise<void> {
+  const { ctx, providers } = args;
   await providers.notify.scheduleReminders(ctx, {
     organizationId: booking.organizationId,
     recipientProfileId: booking.participantProfileId,
@@ -275,58 +292,24 @@ async function scheduleBookingReminders(
   });
 }
 
-/**
- * Drop stale pending cancellation/status notifications when a booking is
- * reactivated. Other pending notifications (booking.created, payment receipts)
- * remain deliverable. Delegates the bounded scan/patch/audit to the notify
- * service's selective aggregate cancellation helper.
- */
-async function cancelStaleBookingNotifications(
-  ctx: Pick<MutationCtx, "db">,
-  providers: OutboxProviders,
-  args: { organizationId: Id<"organizations">; bookingId: Id<"bookings"> },
-): Promise<number> {
-  return await providers.notify.cancelPendingNotificationsForAggregate(ctx, {
-    organizationId: args.organizationId,
-    aggregateType: "booking",
-    aggregateId: args.bookingId,
-    reason: "Booking reactivated",
-    templateKeys: STALE_REACTIVATION_TEMPLATES,
-    limit: 500,
-  });
+async function maybeScheduleBookingReminders(
+  args: HandlerArgs,
+  booking: Doc<"bookings">,
+  participantName: string,
+): Promise<void> {
+  const referenceTime = await bookingReferenceTime(args, booking);
+  if (referenceTime !== null) {
+    await scheduleBookingReminders(
+      args,
+      booking,
+      participantName,
+      referenceTime,
+    );
+  }
 }
 
-/**
- * Cancel only scheduled reminders for an aggregate (leave pending
- * notifications alone). Delegates to the notify service's selective helper.
- */
-async function cancelScheduledRemindersOnly(
-  ctx: Pick<MutationCtx, "db">,
-  providers: OutboxProviders,
-  args: {
-    organizationId: Id<"organizations">;
-    aggregateType: string;
-    aggregateId: string;
-  },
-): Promise<number> {
-  return await providers.notify.cancelScheduledRemindersForAggregate(ctx, {
-    organizationId: args.organizationId,
-    aggregateType: args.aggregateType,
-    aggregateId: args.aggregateId,
-    reason: "Booking status is terminal",
-    limit: 500,
-  });
-}
-
-async function loadOccurrenceForEvent(
-  ctx: Pick<MutationCtx, "db" | "scheduler">,
-  providers: OutboxProviders,
-  payload: Record<string, unknown>,
-  event: Doc<"domainEvents">,
-): Promise<{
-  occurrence: Doc<"occurrences">;
-  eventType: Doc<"eventTypes">;
-}> {
+async function loadOccurrenceForEvent(args: HandlerArgs) {
+  const { ctx, providers, payload, event } = args;
   const occurrenceIdRaw = asString(payload.occurrenceId, "occurrenceId");
   if (occurrenceIdRaw !== event.aggregateId) {
     throw new Error(
@@ -337,9 +320,6 @@ async function loadOccurrenceForEvent(
   if (!occurrenceId) {
     throw new Error(`Invalid occurrenceId: ${occurrenceIdRaw}`);
   }
-  // `getOccurrenceById` is organization-scoped; the combined message keeps
-  // the historical "not found" / org-mismatch diagnostics distinguishable by
-  // existing callers while routing through the events service boundary.
   const occurrence =
     event.organizationId === undefined
       ? null
@@ -363,11 +343,10 @@ async function loadOccurrenceForEvent(
 }
 
 async function loadTrustedPayment(
-  ctx: Pick<MutationCtx, "db" | "scheduler">,
-  providers: OutboxProviders,
+  args: HandlerArgs,
   booking: Doc<"bookings">,
-  payload: Record<string, unknown>,
 ): Promise<Doc<"payments">> {
+  const { ctx, providers, payload } = args;
   const paymentIdRaw = asString(payload.paymentId, "paymentId");
   const paymentId = ctx.db.normalizeId("payments", paymentIdRaw);
   if (!paymentId) throw new Error(`Invalid paymentId: ${paymentIdRaw}`);
@@ -385,131 +364,93 @@ async function loadTrustedPayment(
   return payment;
 }
 
-async function handleBookingCreated(
-  payload: Record<string, unknown>,
-  ctx: HandlerCtx,
-  event: Doc<"domainEvents">,
-  providers: OutboxProviders,
-): Promise<void> {
-  const loaded = await loadBookingForEventSafe(ctx, providers, payload, event);
+async function listLinkedBookings(
+  args: HandlerArgs,
+  occurrence: Doc<"occurrences">,
+): Promise<Array<Doc<"bookings">>> {
+  const { ctx, providers } = args;
+  return (
+    await loadBoundedScan(
+      providers.bookings.listBookingDocsByOccurrence(ctx, {
+        occurrenceId: occurrence._id,
+        limit: MAX_LINKED_BOOKINGS_SCAN,
+      }),
+      "Too many linked bookings for outbox event handling",
+    )
+  ).filter((booking) => booking.organizationId === occurrence.organizationId);
+}
+
+async function handleBookingCreated(args: HandlerArgs): Promise<void> {
+  const { event } = args;
+  const loaded = await loadBookingForEventSafe(args);
   if (!loaded) return;
   const { booking, participantName } = loaded;
-  // Stale created event after the booking already moved to a terminal state:
-  // do not send the created email or re-schedule reminders.
   if (booking.status !== "pending" && booking.status !== "approved") return;
   const moderationStatus = bookingEffectModerationStatus(booking);
   if (moderationStatus === null) return;
-  await postBookingSystemMessage(ctx, providers, booking, {
+  await emitBookingContent(args, booking, {
+    moderationStatus,
     content: `Booking created: ${booking.title}.`,
-    moderationStatus,
-    idempotencyKey: eventKey(event, "system-message"),
-  });
-  await enqueueBookingEmail(ctx, providers, booking, {
-    templateKey: "booking.created",
-    eventType: event.eventType,
-    payload: {
-      bookingTitle: booking.title,
-      participantName,
-      totalCents: booking.totalCents,
-      kind: booking.kind,
-    },
-    idempotencyKey: eventKey(event, "notification:booking.created"),
-  });
-  const referenceTime = await bookingReferenceTime(ctx, providers, booking);
-  if (referenceTime !== null) {
-    await scheduleBookingReminders(
-      ctx,
-      providers,
-      booking,
-      participantName,
-      referenceTime,
-    );
-  }
-}
-
-async function handleBookingStatusChanged(
-  payload: Record<string, unknown>,
-  ctx: HandlerCtx,
-  event: Doc<"domainEvents">,
-  providers: OutboxProviders,
-): Promise<void> {
-  const loaded = await loadBookingForEventSafe(ctx, providers, payload, event);
-  if (!loaded) return;
-  const { booking, participantName } = loaded;
-  const from = asString(payload.from, "from");
-  const to = asString(payload.to, "to");
-  if (!BOOKING_STATUSES.has(from)) {
-    throw new Error(`Invalid booking status in payload.from: ${from}`);
-  }
-  if (!BOOKING_STATUSES.has(to)) {
-    throw new Error(`Invalid booking status in payload.to: ${to}`);
-  }
-  // Stale status event (e.g. cancellation followed by reactivation before
-  // the worker ran): never apply old terminal side effects to live state.
-  if (booking.status !== to) return;
-  if (to === "rejected") {
-    // Rejected has no twin event; cancel reminders + pending notifications
-    // before enqueueing the rejected status notification.
-    await providers.notify.cancelRemindersForAggregate(ctx, {
-      organizationId: booking.organizationId,
-      aggregateType: "booking",
-      aggregateId: booking._id,
-    });
-  } else if (to === "completed" || to === "paid" || to === "claimed") {
-    // Terminal reminder cleanup without cancelling pending payment/receipt
-    // notifications.
-    await cancelScheduledRemindersOnly(ctx, providers, {
-      organizationId: booking.organizationId,
-      aggregateType: "booking",
-      aggregateId: booking._id,
-    });
-  }
-  // Twin-event contract: booking.cancelled owns cancellation of reminders
-  // and pending notifications for to==="cancelled" (avoid cancelling the
-  // cancellation notification in either event order).
-  if (to === "pending" && (from === "cancelled" || from === "rejected")) {
-    // Drop stale pending cancellation/status notifications before the
-    // reactivated status notification is enqueued.
-    await cancelStaleBookingNotifications(ctx, providers, {
-      organizationId: booking.organizationId,
-      bookingId: booking._id,
-    });
-  }
-  // Non-content cleanup above (reminder/notification cancellation) commits
-  // even for flagged bookings; content-bearing effects below are gated on
-  // the booking moderation verdict (title-bearing conversation, system
-  // message, email payload, reminder contexts, archival scheduling).
-  const moderationStatus = bookingEffectModerationStatus(booking);
-  if (moderationStatus === null) return;
-  await postBookingSystemMessage(ctx, providers, booking, {
-    content: `Booking status changed: ${from} -> ${to}.`,
-    moderationStatus,
-    idempotencyKey: eventKey(event, "system-message"),
-  });
-  if (to !== "cancelled") {
-    await enqueueBookingEmail(ctx, providers, booking, {
-      templateKey: "booking.statusChanged",
-      eventType: event.eventType,
+    messageKey: eventKey(event, "system-message"),
+    email: {
+      templateKey: "booking.created",
       payload: {
         bookingTitle: booking.title,
         participantName,
-        from,
-        to,
+        totalCents: booking.totalCents,
+        kind: booking.kind,
       },
-      idempotencyKey: eventKey(event, "notification:booking.statusChanged"),
+      idempotencyKey: eventKey(event, "notification:booking.created"),
+    },
+  });
+  await maybeScheduleBookingReminders(args, booking, participantName);
+}
+
+async function handleBookingStatusChanged(args: HandlerArgs): Promise<void> {
+  const { payload, ctx, event, providers } = args;
+  const loaded = await loadBookingForEventSafe(args);
+  if (!loaded) return;
+  const { booking, participantName } = loaded;
+  const from = asBookingStatus(payload.from, "from");
+  const to = asBookingStatus(payload.to, "to");
+  if (booking.status !== to) return;
+  if (to === "rejected") {
+    await cancelBookingReminders(args, booking);
+  } else if (to === "completed" || to === "paid" || to === "claimed") {
+    await providers.notify.cancelScheduledRemindersForAggregate(ctx, {
+      organizationId: booking.organizationId,
+      aggregateType: "booking",
+      aggregateId: booking._id,
+      reason: "Booking status is terminal",
+      limit: 500,
     });
   }
+  if (to === "pending" && (from === "cancelled" || from === "rejected")) {
+    await providers.notify.cancelPendingNotificationsForAggregate(ctx, {
+      organizationId: booking.organizationId,
+      aggregateType: "booking",
+      aggregateId: booking._id,
+      reason: "Booking reactivated",
+      templateKeys: STALE_REACTIVATION_TEMPLATES,
+      limit: 500,
+    });
+  }
+  const moderationStatus = bookingEffectModerationStatus(booking);
+  if (moderationStatus === null) return;
+  await emitBookingContent(args, booking, {
+    moderationStatus,
+    content: `Booking status changed: ${from} -> ${to}.`,
+    messageKey: eventKey(event, "system-message"),
+    ...(to !== "cancelled" && {
+      email: {
+        templateKey: "booking.statusChanged",
+        payload: { bookingTitle: booking.title, participantName, from, to },
+        idempotencyKey: eventKey(event, "notification:booking.statusChanged"),
+      },
+    }),
+  });
   if (to === "pending" || to === "approved") {
-    const referenceTime = await bookingReferenceTime(ctx, providers, booking);
-    if (referenceTime !== null) {
-      await scheduleBookingReminders(
-        ctx,
-        providers,
-        booking,
-        participantName,
-        referenceTime,
-      );
-    }
+    await maybeScheduleBookingReminders(args, booking, participantName);
   }
   if (to === "cancelled" || to === "rejected" || to === "claimed") {
     const deadline = booking.archivalDeadline;
@@ -525,99 +466,66 @@ async function handleBookingStatusChanged(
   }
 }
 
-async function handleBookingCancelled(
-  payload: Record<string, unknown>,
-  ctx: HandlerCtx,
-  event: Doc<"domainEvents">,
-  providers: OutboxProviders,
-): Promise<void> {
-  const loaded = await loadBookingForEventSafe(ctx, providers, payload, event);
+async function handleBookingCancelled(args: HandlerArgs): Promise<void> {
+  const { event } = args;
+  const loaded = await loadBookingForEventSafe(args);
   if (!loaded) return;
-  const { booking } = loaded;
-  // If the booking was reactivated (or otherwise moved) before this event
-  // ran, do not cancel newer reminders/notifications or notify stale state.
+  const { booking, participantName } = loaded;
   if (booking.status !== "cancelled") return;
-  await providers.notify.cancelRemindersForAggregate(ctx, {
-    organizationId: booking.organizationId,
-    aggregateType: "booking",
-    aggregateId: booking._id,
-  });
+  await cancelBookingReminders(args, booking);
   const moderationStatus = bookingEffectModerationStatus(booking);
   if (moderationStatus === null) return;
-  await postBookingSystemMessage(ctx, providers, booking, {
-    content: `Booking cancelled: ${booking.title}.`,
+  await emitBookingContent(args, booking, {
     moderationStatus,
-    idempotencyKey: eventKey(event, "system-message"),
-  });
-  await enqueueBookingEmail(ctx, providers, booking, {
-    templateKey: "booking.cancelled",
-    eventType: event.eventType,
-    payload: {
-      bookingTitle: booking.title,
-      participantName: loaded.participantName,
+    content: `Booking cancelled: ${booking.title}.`,
+    messageKey: eventKey(event, "system-message"),
+    email: {
+      templateKey: "booking.cancelled",
+      payload: { bookingTitle: booking.title, participantName },
+      idempotencyKey: eventKey(event, "notification:booking.cancelled"),
     },
-    idempotencyKey: eventKey(event, "notification:booking.cancelled"),
   });
 }
 
-async function handlePaymentRecorded(
-  payload: Record<string, unknown>,
-  ctx: HandlerCtx,
-  event: Doc<"domainEvents">,
-  providers: OutboxProviders,
-): Promise<void> {
-  const loaded = await loadBookingForEventSafe(ctx, providers, payload, event);
+async function handlePaymentRecorded(args: HandlerArgs): Promise<void> {
+  const { event } = args;
+  const loaded = await loadBookingForEventSafe(args);
   if (!loaded) return;
   const { booking, participantName } = loaded;
-  const payment = await loadTrustedPayment(ctx, providers, booking, payload);
-  // Voided payments never produce submission/recorded notifications.
+  const payment = await loadTrustedPayment(args, booking);
   if (payment.status === "void") return;
-  // Amounts/references always come from the persisted payment. Verification
-  // uses the immutable event-time snapshot so a submission event queued
-  // before staff confirmation still renders payment.submitted, while the
-  // subsequent confirmation event renders payment.recorded.
   const amountCents = payment.amountCents;
   const reference = payment.reference;
-  let verified = payment.status === "recorded";
-  const snapshotVerified = snapshotVerifiedFlag(event.snapshot);
-  if (snapshotVerified !== null) verified = snapshotVerified;
-  // Live-state validation: cannot announce a verified payment that is no
-  // longer recorded (e.g. legacy stale snapshot).
+  const verified =
+    snapshotVerifiedFlag(event.snapshot) ?? payment.status === "recorded";
   if (verified && payment.status !== "recorded") return;
   const templateKey = verified ? "payment.recorded" : "payment.submitted";
   const dedupeKey = eventKey(event, templateKey);
-  // The system message and email relay the user-supplied payment reference
-  // and booking title: gate on the booking moderation verdict first.
   const moderationStatus = bookingEffectModerationStatus(booking);
   if (moderationStatus === null) return;
-  await postBookingSystemMessage(ctx, providers, booking, {
+  await emitBookingContent(args, booking, {
+    moderationStatus,
     content: verified
       ? `Payment recorded: ${amountCents} minor units (ref ${reference}).`
       : `Payment submitted for verification: ${amountCents} minor units (ref ${reference}).`,
-    moderationStatus,
-    idempotencyKey: dedupeKey,
-  });
-  await enqueueBookingEmail(ctx, providers, booking, {
-    templateKey,
-    eventType: event.eventType,
-    payload: {
-      bookingTitle: booking.title,
-      participantName,
-      amountCents,
-      reference,
-      verified,
+    messageKey: dedupeKey,
+    email: {
+      templateKey,
+      payload: {
+        bookingTitle: booking.title,
+        participantName,
+        amountCents,
+        reference,
+        verified,
+      },
+      idempotencyKey: dedupeKey,
     },
-    idempotencyKey: dedupeKey,
   });
 }
 
-async function handlePaymentRefunded(
-  payload: Record<string, unknown>,
-  ctx: HandlerCtx,
-  event: Doc<"domainEvents">,
-  providers: OutboxProviders,
-): Promise<void> {
-  const loaded = await loadBookingForEventSafe(ctx, providers, payload, event);
+async function handlePaymentRefunded(args: HandlerArgs): Promise<void> {
+  const { payload, ctx, event, providers } = args;
+  const loaded = await loadBookingForEventSafe(args);
   if (!loaded) return;
   const { booking, participantName } = loaded;
   let amountCents = asNumber(payload.amountCents, "amountCents");
@@ -641,34 +549,24 @@ async function handlePaymentRefunded(
   }
   const moderationStatus = bookingEffectModerationStatus(booking);
   if (moderationStatus === null) return;
-  await postBookingSystemMessage(ctx, providers, booking, {
-    content: `Refund issued: ${amountCents} minor units.`,
+  await emitBookingContent(args, booking, {
     moderationStatus,
-    idempotencyKey: eventKey(event, "system-message"),
-  });
-  await enqueueBookingEmail(ctx, providers, booking, {
-    templateKey: "payment.refunded",
-    eventType: event.eventType,
-    payload: {
-      bookingTitle: booking.title,
-      participantName,
-      amountCents,
+    content: `Refund issued: ${amountCents} minor units.`,
+    messageKey: eventKey(event, "system-message"),
+    email: {
+      templateKey: "payment.refunded",
+      payload: { bookingTitle: booking.title, participantName, amountCents },
+      idempotencyKey: eventKey(event, "notification:payment.refunded"),
     },
-    idempotencyKey: eventKey(event, "notification:payment.refunded"),
   });
-}
-
-interface SeatHoldingRegistrationRecipient {
-  registrationId: Id<"registrations">;
-  participantProfileId: Id<"userProfile">;
 }
 
 async function collectSeatHoldingRegistrationRecipients(
-  ctx: HandlerCtx,
-  providers: OutboxProviders,
+  args: HandlerArgs,
   occurrence: Doc<"occurrences">,
   excludedProfileIds: ReadonlySet<Id<"userProfile">>,
-): Promise<Array<SeatHoldingRegistrationRecipient>> {
+) {
+  const { ctx, providers } = args;
   const registrations = await loadBoundedScan(
     providers.events.listRegistrationDocsByOccurrence(ctx, {
       occurrenceId: occurrence._id,
@@ -676,17 +574,17 @@ async function collectSeatHoldingRegistrationRecipients(
     }),
     "Too many registrations for outbox event handling",
   );
-  const recipients: Array<SeatHoldingRegistrationRecipient> = [];
-  for (const registration of registrations) {
-    if (registration.organizationId !== occurrence.organizationId) continue;
-    if (!providers.events.isSeatHoldingStatus(registration.status)) continue;
-    if (excludedProfileIds.has(registration.participantProfileId)) continue;
-    recipients.push({
+  return registrations
+    .filter(
+      (registration) =>
+        registration.organizationId === occurrence.organizationId &&
+        providers.events.isSeatHoldingStatus(registration.status) &&
+        !excludedProfileIds.has(registration.participantProfileId),
+    )
+    .map((registration) => ({
       registrationId: registration._id,
       participantProfileId: registration.participantProfileId,
-    });
-  }
-  return recipients;
+    }));
 }
 
 interface OccurrenceRescheduleSchedule {
@@ -699,53 +597,27 @@ interface OccurrenceRescheduleSchedule {
 }
 
 async function notifyRescheduledBookings(
-  ctx: HandlerCtx,
-  providers: OutboxProviders,
-  event: Doc<"domainEvents">,
+  args: HandlerArgs,
   occurrence: Doc<"occurrences">,
   schedule: OccurrenceRescheduleSchedule,
 ): Promise<Set<Id<"userProfile">>> {
-  const linkedBookings = (
-    await loadBoundedScan(
-      providers.bookings.listBookingDocsByOccurrence(ctx, {
-        occurrenceId: occurrence._id,
-        limit: MAX_LINKED_BOOKINGS_SCAN,
-      }),
-      "Too many linked bookings for outbox event handling",
-    )
-  ).filter(
+  const { ctx, providers, event } = args;
+  const linkedBookings = (await listLinkedBookings(args, occurrence)).filter(
     (booking) =>
-      booking.organizationId === occurrence.organizationId &&
-      booking.status !== "cancelled" &&
-      booking.status !== "rejected",
+      booking.status !== "cancelled" && booking.status !== "rejected",
   );
   const linkedParticipantIds = new Set<Id<"userProfile">>();
   const newDurationMinutes = (schedule.endsAt - schedule.startsAt) / 60_000;
   for (const booking of linkedBookings) {
-    // Per-booking gate: a flagged/failed booking's reschedule effects (line
-    // moves relayed with its title, system message, reminder contexts,
-    // title-bearing email) are skipped without affecting other bookings; a
-    // pending booking throws so the whole effect retries after moderation
-    // resolves. The participant is deliberately not added to
-    // linkedParticipantIds for skipped bookings, so a seat-holding
-    // registration holder still gets the booking-title-free occurrence email.
     const moderationStatus = bookingEffectModerationStatus(booking);
     if (moderationStatus === null) continue;
     linkedParticipantIds.add(booking.participantProfileId);
-    const lines = await loadBoundedScan(
-      providers.bookings.listBookingLineDocsByBooking(ctx, {
-        bookingId: booking._id,
-        limit: MAX_BOOKING_LINES_SCAN,
-      }),
-      "Too many booking lines for outbox event handling",
-    );
+    const lines = await loadBookingLines(args, booking._id);
     const movingLines = lines.filter(
       (line) =>
         line.organizationId === booking.organizationId &&
         line.startsAt === schedule.previousStartsAt &&
         line.endsAt === schedule.previousEndsAt &&
-        // Only update lines still tracking the previous occurrence window;
-        // intentionally different booking lines stay untouched.
         !(
           line.startsAt === schedule.startsAt &&
           line.endsAt === schedule.endsAt &&
@@ -760,7 +632,7 @@ async function notifyRescheduledBookings(
         movingLines,
       });
     }
-    await postBookingSystemMessage(ctx, providers, booking, {
+    await postBookingSystemMessage(args, booking, {
       content: `Occurrence rescheduled to ${schedule.startsAtIso}.`,
       moderationStatus,
       idempotencyKey: eventKey(event, `system-message:${booking._id}`),
@@ -769,21 +641,15 @@ async function notifyRescheduledBookings(
       ctx,
       booking.participantProfileId,
     );
-    await providers.notify.cancelRemindersForAggregate(ctx, {
-      organizationId: booking.organizationId,
-      aggregateType: "booking",
-      aggregateId: booking._id,
-    });
+    await cancelBookingReminders(args, booking);
     await scheduleBookingReminders(
-      ctx,
-      providers,
+      args,
       booking,
       participant?.name ?? "Participant",
       schedule.startsAt,
     );
-    await enqueueBookingEmail(ctx, providers, booking, {
+    await enqueueBookingEmail(args, booking, {
       templateKey: "booking.rescheduled",
-      eventType: event.eventType,
       payload: {
         title: booking.title,
         startsAt: schedule.startsAtIso,
@@ -799,17 +665,15 @@ async function notifyRescheduledBookings(
 }
 
 async function notifyRescheduledRegistrations(
-  ctx: HandlerCtx,
-  providers: OutboxProviders,
-  event: Doc<"domainEvents">,
+  args: HandlerArgs,
   occurrence: Doc<"occurrences">,
   eventType: Doc<"eventTypes">,
   schedule: OccurrenceRescheduleSchedule,
   excludedProfileIds: ReadonlySet<Id<"userProfile">>,
 ): Promise<void> {
+  const { ctx, providers, event } = args;
   const recipients = await collectSeatHoldingRegistrationRecipients(
-    ctx,
-    providers,
+    args,
     occurrence,
     excludedProfileIds,
   );
@@ -835,18 +699,9 @@ async function notifyRescheduledRegistrations(
   }
 }
 
-async function handleOccurrenceRescheduled(
-  payload: Record<string, unknown>,
-  ctx: HandlerCtx,
-  event: Doc<"domainEvents">,
-  providers: OutboxProviders,
-): Promise<void> {
-  const { occurrence, eventType } = await loadOccurrenceForEvent(
-    ctx,
-    providers,
-    payload,
-    event,
-  );
+async function handleOccurrenceRescheduled(args: HandlerArgs): Promise<void> {
+  const { payload } = args;
+  const { occurrence, eventType } = await loadOccurrenceForEvent(args);
   const startsAt =
     payload.startsAt !== undefined
       ? asNumber(payload.startsAt, "startsAt")
@@ -874,13 +729,8 @@ async function handleOccurrenceRescheduled(
     changed.includes("startsAt") ||
     changed.includes("endsAt");
   if (!scheduleChanged) return;
-  // Stale reschedule events (a later reschedule already moved the live
-  // occurrence, or it was cancelled/completed) must not patch lines or
-  // notify a window that is no longer current.
   if (occurrence.status !== "scheduled") return;
-  if (occurrence.startsAt !== startsAt || occurrence.endsAt !== endsAt) {
-    return;
-  }
+  if (occurrence.startsAt !== startsAt || occurrence.endsAt !== endsAt) return;
   const schedule: OccurrenceRescheduleSchedule = {
     startsAt,
     endsAt,
@@ -890,16 +740,12 @@ async function handleOccurrenceRescheduled(
     endsAtIso: new Date(endsAt).toISOString(),
   };
   const linkedParticipantIds = await notifyRescheduledBookings(
-    ctx,
-    providers,
-    event,
+    args,
     occurrence,
     schedule,
   );
   await notifyRescheduledRegistrations(
-    ctx,
-    providers,
-    event,
+    args,
     occurrence,
     eventType,
     schedule,
@@ -907,24 +753,11 @@ async function handleOccurrenceRescheduled(
   );
 }
 
-/**
- * State projection for occurrence cancellation: cascade linked pending or
- * approved bookings to `cancelled` using the live occurrence/booking state.
- * Kept separate from notifications so an effect failure cannot strand the
- * cancellation cascade (and vice versa).
- */
 async function handleOccurrenceCancelledState(
-  payload: Record<string, unknown>,
-  ctx: HandlerCtx,
-  event: Doc<"domainEvents">,
-  providers: OutboxProviders,
+  args: HandlerArgs,
 ): Promise<void> {
-  const { occurrence } = await loadOccurrenceForEvent(
-    ctx,
-    providers,
-    payload,
-    event,
-  );
+  const { payload, ctx, providers } = args;
+  const { occurrence } = await loadOccurrenceForEvent(args);
   if (occurrence.status !== "cancelled") return;
   const actorProfileRaw = asString(payload.actorProfileId, "actorProfileId");
   const actorProfileId = ctx.db.normalizeId("userProfile", actorProfileRaw);
@@ -936,20 +769,12 @@ async function handleOccurrenceCancelledState(
     occurrence.organizationId,
     actorProfileId,
   );
-  // Missing/inactive/member memberships keep the historical "staff" fallback.
   const roleKind = orgActorKindForRole(activeMembershipOrgRole(membership));
   const actorKind: "owner" | "admin" | "staff" =
     roleKind === "owner" || roleKind === "admin" ? roleKind : "staff";
-  const linkedBookings = (
-    await loadBoundedScan(
-      providers.bookings.listBookingDocsByOccurrence(ctx, {
-        occurrenceId: occurrence._id,
-        limit: MAX_LINKED_BOOKINGS_SCAN,
-      }),
-      "Too many linked bookings for outbox event handling",
-    )
-  ).filter((booking) => booking.organizationId === occurrence.organizationId);
-  const activeLinkedBookings = linkedBookings.filter(
+  const activeLinkedBookings = (
+    await listLinkedBookings(args, occurrence)
+  ).filter(
     (booking) =>
       booking.status !== "cancelled" && booking.status !== "rejected",
   );
@@ -970,84 +795,43 @@ async function handleOccurrenceCancelledState(
   }
 }
 
-/**
- * Effect projection for occurrence cancellation: cancel occurrence pending
- * notifications before enqueueing participant/registration cancellation
- * notifications. Webhook fanout happens in the processor after this handler.
- */
 async function handleOccurrenceCancelledEffect(
-  payload: Record<string, unknown>,
-  ctx: HandlerCtx,
-  event: Doc<"domainEvents">,
-  providers: OutboxProviders,
+  args: HandlerArgs,
 ): Promise<void> {
-  const { occurrence, eventType } = await loadOccurrenceForEvent(
-    ctx,
-    providers,
-    payload,
-    event,
-  );
+  const { payload, ctx, event, providers } = args;
+  const { occurrence, eventType } = await loadOccurrenceForEvent(args);
   if (occurrence.status !== "cancelled") return;
-  const linkedBookings = (
-    await loadBoundedScan(
-      providers.bookings.listBookingDocsByOccurrence(ctx, {
-        occurrenceId: occurrence._id,
-        limit: MAX_LINKED_BOOKINGS_SCAN,
-      }),
-      "Too many linked bookings for outbox event handling",
-    )
-  ).filter((booking) => booking.organizationId === occurrence.organizationId);
-  // After the state lane cancels linked pending/approved bookings, their
-  // participants are excluded here (they receive their booking cancellation
-  // notifications), while linked bookings that were already past pending/
-  // approval (completed/paid/claimed) are notified directly because they have
-  // no cancellation event of their own.
+  const linkedBookings = await listLinkedBookings(args, occurrence);
   const linkedParticipantIds = new Set<Id<"userProfile">>();
+  const recipientIds = new Set<Id<"userProfile">>();
   for (const booking of linkedBookings) {
-    if (booking.status === "rejected") continue;
-    linkedParticipantIds.add(booking.participantProfileId);
-  }
-  const recipientIds: Array<Id<"userProfile">> = [];
-  const seenRecipients = new Set<Id<"userProfile">>();
-  const addRecipient = (profileId: Id<"userProfile">) => {
-    if (seenRecipients.has(profileId)) return;
-    seenRecipients.add(profileId);
-    recipientIds.push(profileId);
-  };
-  for (const booking of linkedBookings) {
-    if (
-      booking.status === "pending" ||
-      booking.status === "approved" ||
-      booking.status === "cancelled" ||
-      booking.status === "rejected"
-    ) {
-      continue;
+    if (booking.status !== "rejected") {
+      linkedParticipantIds.add(booking.participantProfileId);
     }
-    addRecipient(booking.participantProfileId);
+    if (
+      booking.status !== "pending" &&
+      booking.status !== "approved" &&
+      booking.status !== "cancelled" &&
+      booking.status !== "rejected"
+    ) {
+      recipientIds.add(booking.participantProfileId);
+    }
   }
   if (Array.isArray(payload.notifyProfileIds)) {
     for (const value of payload.notifyProfileIds) {
       if (typeof value !== "string") continue;
       const profileId = ctx.db.normalizeId("userProfile", value);
-      if (!profileId) continue;
-      if (
-        seenRecipients.has(profileId) ||
-        linkedParticipantIds.has(profileId)
-      ) {
-        continue;
-      }
-      addRecipient(profileId);
+      if (!profileId || linkedParticipantIds.has(profileId)) continue;
+      recipientIds.add(profileId);
     }
   } else {
     const registrations = await collectSeatHoldingRegistrationRecipients(
-      ctx,
-      providers,
+      args,
       occurrence,
       linkedParticipantIds,
     );
     for (const registration of registrations) {
-      if (seenRecipients.has(registration.participantProfileId)) continue;
-      addRecipient(registration.participantProfileId);
+      recipientIds.add(registration.participantProfileId);
     }
   }
   const startsAtIso = new Date(occurrence.startsAt).toISOString();
@@ -1060,10 +844,7 @@ async function handleOccurrenceCancelledEffect(
       eventType: event.eventType,
       aggregateType: "occurrence",
       aggregateId: occurrence._id,
-      payload: {
-        eventTypeName: eventType.name,
-        startsAt: startsAtIso,
-      },
+      payload: { eventTypeName: eventType.name, startsAt: startsAtIso },
       idempotencyKey: eventKey(
         event,
         `notification:occurrence.cancelled:${recipientProfileId}`,
@@ -1072,36 +853,27 @@ async function handleOccurrenceCancelledEffect(
   }
 }
 
-async function handleOccurrenceCancelledLegacy(
-  payload: Record<string, unknown>,
-  ctx: HandlerCtx,
-  event: Doc<"domainEvents">,
-  providers: OutboxProviders,
-): Promise<void> {
-  await handleOccurrenceCancelledState(payload, ctx, event, providers);
-  await handleOccurrenceCancelledEffect(payload, ctx, event, providers);
+async function handleOccurrenceCancelledLegacy(args: HandlerArgs) {
+  await handleOccurrenceCancelledState(args);
+  await handleOccurrenceCancelledEffect(args);
 }
 
-async function handleBookingUpdated(
-  payload: Record<string, unknown>,
-  ctx: HandlerCtx,
-  event: Doc<"domainEvents">,
-  providers: OutboxProviders,
-): Promise<void> {
-  const loaded = await loadBookingForEventSafe(ctx, providers, payload, event);
+async function handleBookingUpdated(args: HandlerArgs): Promise<void> {
+  const { event } = args;
+  const loaded = await loadBookingForEventSafe(args);
   if (!loaded) return;
   const { booking } = loaded;
   if (CLOSED_BOOKING_STATUSES.has(booking.status)) return;
   const moderationStatus = bookingEffectModerationStatus(booking);
   if (moderationStatus === null) return;
-  await postBookingSystemMessage(ctx, providers, booking, {
-    content: "Booking details updated.",
+  await emitBookingContent(args, booking, {
     moderationStatus,
-    idempotencyKey: eventKey(event, "system-message"),
+    content: "Booking details updated.",
+    messageKey: eventKey(event, "system-message"),
   });
 }
 
-export const EFFECT_HANDLERS: Record<string, DomainEventHandler> = {
+const EFFECT_HANDLERS: Record<string, DomainEventHandler> = {
   "booking.created": handleBookingCreated,
   "booking.statusChanged": handleBookingStatusChanged,
   "booking.cancelled": handleBookingCancelled,
@@ -1112,22 +884,27 @@ export const EFFECT_HANDLERS: Record<string, DomainEventHandler> = {
   "booking.updated": handleBookingUpdated,
 };
 
-export const STATE_HANDLERS: Record<string, DomainEventHandler> = {
+const STATE_HANDLERS: Record<string, DomainEventHandler> = {
   "occurrence.cancelled": handleOccurrenceCancelledState,
 };
+
+function lookupHandler(
+  handlers: Record<string, DomainEventHandler>,
+  eventType: string,
+): DomainEventHandler | undefined {
+  return Object.hasOwn(handlers, eventType) ? handlers[eventType] : undefined;
+}
 
 export function getEffectHandler(
   eventType: string,
 ): DomainEventHandler | undefined {
-  if (!Object.hasOwn(EFFECT_HANDLERS, eventType)) return undefined;
-  return EFFECT_HANDLERS[eventType];
+  return lookupHandler(EFFECT_HANDLERS, eventType);
 }
 
 export function getStateHandler(
   eventType: string,
 ): DomainEventHandler | undefined {
-  if (!Object.hasOwn(STATE_HANDLERS, eventType)) return undefined;
-  return STATE_HANDLERS[eventType];
+  return lookupHandler(STATE_HANDLERS, eventType);
 }
 
 export function getLegacyHandler(

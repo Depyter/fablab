@@ -1,30 +1,26 @@
 import { api } from "@convex/_generated/api";
-import type { Id } from "@convex/_generated/dataModel";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
+import type { FunctionReturnType } from "convex/server";
 import { RefreshCw } from "lucide-react";
 import { useState } from "react";
-import { toast } from "sonner";
 import { DetailItem } from "@/components/admin/shared/detail-item";
 import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import {
+  EnumSelect,
+  type EnumSelectOption,
+} from "@/components/admin/shared/form-controls";
 import { formatShortDateTime, plural } from "@/components/admin/shared/format";
 import { moderationQueueBadge } from "@/components/admin/shared/moderation-ui";
 import { PageHeader } from "@/components/admin/shared/page-header";
-import { parseSelectValue } from "@/components/admin/shared/select-utils";
 import { ErrorState } from "@/components/admin/shared/states";
+import { useAdminAction } from "@/components/admin/shared/use-admin-action";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import {
   Sheet,
   SheetContent,
@@ -35,22 +31,13 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 
-type ModeratableFile = {
-  fileId: Id<"fileRecords">;
-  originalName: string;
-  mimeType: string;
-  status: "pending" | "claimed" | "flagged";
-  moderationStatus: "pending" | "clean" | "flagged" | "failed" | "skipped";
-  moderationCategories: string | null;
-  uploadedByName: string;
-  organizationId: Id<"organizations"> | null;
-  createdAt: number;
-};
-
+const fileAdminApi = api.filesGateway.admin;
+type ModeratableFile = FunctionReturnType<
+  typeof fileAdminApi.listModeratableFiles
+>[number];
 type QueueFilter =
   "attention" | "flagged" | "failed" | "skipped" | "pending" | "clean" | "all";
-
-const FILTER_OPTIONS: ReadonlyArray<{ value: QueueFilter; label: string }> = [
+const FILTER_OPTIONS: ReadonlyArray<EnumSelectOption<QueueFilter>> = [
   { value: "attention", label: "Needs attention" },
   { value: "flagged", label: "Blocked only" },
   { value: "failed", label: "Failed only" },
@@ -59,80 +46,76 @@ const FILTER_OPTIONS: ReadonlyArray<{ value: QueueFilter; label: string }> = [
   { value: "clean", label: "Ready (clean)" },
   { value: "all", label: "All files" },
 ];
-
-const QUEUE_FILTER_VALUES: ReadonlyArray<QueueFilter> = FILTER_OPTIONS.map(
-  (option) => option.value,
-);
-
 type StatusQueueFilter = Exclude<QueueFilter, "attention">;
-
-const STATUS_QUEUE_CONFIG: Record<
-  StatusQueueFilter,
-  {
-    moderationStatus: ModeratableFile["moderationStatus"] | undefined;
-    title: string;
-    emptyText: string;
-  }
-> = {
-  flagged: {
-    moderationStatus: "flagged",
-    title: "Flagged",
-    emptyText: "Nothing is blocked right now.",
-  },
-  failed: {
-    moderationStatus: "failed",
-    title: "Failed",
-    emptyText: "No uploads failed moderation.",
-  },
-  skipped: {
-    moderationStatus: "skipped",
-    title: "Skipped",
-    emptyText: "No uploads skipped moderation.",
-  },
-  pending: {
-    moderationStatus: "pending",
-    title: "Pending",
-    emptyText: "No uploads are waiting on moderation.",
-  },
-  clean: {
-    moderationStatus: "clean",
-    title: "Ready",
-    emptyText: "No clean files yet.",
-  },
-  all: {
-    moderationStatus: undefined,
-    title: "All files",
-    emptyText: "No files have been uploaded yet.",
-  },
+const STATUS_QUEUES: ReadonlyArray<
+  readonly [StatusQueueFilter, string, string]
+> = [
+  ["flagged", "Flagged", "Nothing is blocked right now."],
+  ["failed", "Failed", "No uploads failed moderation."],
+  ["skipped", "Skipped", "No uploads skipped moderation."],
+  ["pending", "Pending", "No uploads are waiting on moderation."],
+  ["clean", "Ready", "No clean files yet."],
+  ["all", "All files", "No files have been uploaded yet."],
+];
+type QueueQuery = {
+  isPending: boolean;
+  isError: boolean;
+  error: unknown;
+  refetch: () => Promise<unknown>;
 };
-
+type QueueSectionSpec = {
+  title: string;
+  emptyText: string;
+  query: QueueQuery;
+  files: Array<ModeratableFile>;
+};
+type FileHandler = (file: ModeratableFile) => void;
+type ModerationActionProps = {
+  file: ModeratableFile;
+  busy: boolean;
+  onRetry: FileHandler;
+  className?: string;
+};
+type FileRowProps = {
+  file: ModeratableFile;
+  timeZone?: string;
+  busy: boolean;
+  onRetry: FileHandler;
+  onOpen: FileHandler;
+};
+type FilePeekSheetProps = {
+  file: ModeratableFile | null;
+  timeZone?: string;
+  busy: boolean;
+  onRetry: FileHandler;
+  onOpenChange: (open: boolean) => void;
+};
+type QueueSectionProps = QueueSectionSpec & {
+  timeZone?: string;
+  busyId: string | null;
+  onRetryFile: FileHandler;
+  onOpen: FileHandler;
+};
 function ModerationPill({ file }: { file: ModeratableFile }) {
   const badge = moderationQueueBadge(file);
   return <Badge variant={badge.variant}>{badge.label}</Badge>;
 }
-
 function ModerationAction({
   file,
   busy,
   onRetry,
   className,
-}: {
-  file: ModeratableFile;
-  busy: boolean;
-  onRetry: (file: ModeratableFile) => void;
-  className?: string;
-}) {
-  if (file.moderationStatus === "flagged" || file.status === "flagged") {
+}: ModerationActionProps) {
+  const notice =
+    file.moderationStatus === "flagged" || file.status === "flagged"
+      ? "Blob removed when flagged — can't re-moderate"
+      : file.moderationStatus === "clean"
+        ? "Already moderated clean"
+        : null;
+  if (notice) {
     return (
       <span className={cn("text-xs text-muted-foreground", className)}>
-        Blob removed when flagged — can&apos;t re-moderate
-      </span>
-    );
-  }
-  if (file.moderationStatus === "clean") {
-    return (
-      <span className={cn("text-xs text-muted-foreground", className)}>
-        Already moderated clean
+        {notice}
       </span>
     );
   }
@@ -148,20 +131,7 @@ function ModerationAction({
     </Button>
   );
 }
-
-function FileRow({
-  file,
-  timeZone,
-  busy,
-  onRetry,
-  onOpen,
-}: {
-  file: ModeratableFile;
-  timeZone?: string;
-  busy: boolean;
-  onRetry: (file: ModeratableFile) => void;
-  onOpen: (file: ModeratableFile) => void;
-}) {
+function FileRow({ file, timeZone, busy, onRetry, onOpen }: FileRowProps) {
   return (
     <div className="flex flex-wrap items-center gap-3 px-4 py-4 transition-colors hover:bg-muted/50 sm:flex-nowrap sm:gap-4">
       <button
@@ -188,20 +158,13 @@ function FileRow({
     </div>
   );
 }
-
 function FilePeekSheet({
   file,
   timeZone,
   busy,
   onRetry,
   onOpenChange,
-}: {
-  file: ModeratableFile | null;
-  timeZone?: string;
-  busy: boolean;
-  onRetry: (file: ModeratableFile) => void;
-  onOpenChange: (open: boolean) => void;
-}) {
+}: FilePeekSheetProps) {
   return (
     <Sheet open={file !== null} onOpenChange={onOpenChange}>
       <SheetContent side="right" wide>
@@ -253,32 +216,17 @@ function FilePeekSheet({
     </Sheet>
   );
 }
-
 function QueueSection({
   title,
   emptyText,
-  isPending,
-  isError,
-  error,
-  onRetry,
+  query,
   files,
   timeZone,
   busyId,
   onRetryFile,
   onOpen,
-}: {
-  title: string;
-  emptyText: string;
-  isPending: boolean;
-  isError: boolean;
-  error: unknown;
-  onRetry?: () => void;
-  files: Array<ModeratableFile>;
-  timeZone?: string;
-  busyId: string | null;
-  onRetryFile: (file: ModeratableFile) => void;
-  onOpen: (file: ModeratableFile) => void;
-}) {
+}: QueueSectionProps) {
+  const { isPending, isError, error, refetch } = query;
   return (
     <section className="grid gap-3" aria-label={title}>
       <div className="flex items-center gap-2">
@@ -296,7 +244,7 @@ function QueueSection({
             <ErrorState
               title={`Couldn’t load ${title.toLowerCase()} files`}
               message={cleanErrorMessage(error)}
-              onRetry={onRetry}
+              onRetry={() => void refetch()}
               className="m-4"
             />
           ) : files.length === 0 ? (
@@ -320,206 +268,30 @@ function QueueSection({
     </section>
   );
 }
-
 function useRetry() {
-  const retryFileModeration = useMutation(
-    api.filesGateway.admin.retryFileModeration,
-  );
+  const retryFileModeration = useMutation(fileAdminApi.retryFileModeration);
+  const { run } = useAdminAction();
   const [busyId, setBusyId] = useState<string | null>(null);
-
-  const runRetry = async (file: ModeratableFile) => {
-    setBusyId(file.fileId);
-    try {
-      await retryFileModeration({ fileId: file.fileId });
-      toast.success(`Moderation retry scheduled for ${file.originalName}`);
-    } catch (err) {
-      toast.error(cleanErrorMessage(err));
-    } finally {
-      setBusyId(null);
-    }
-  };
-
   const handleRetry = (file: ModeratableFile) => {
-    void runRetry(file);
+    setBusyId(file.fileId);
+    void run(() => retryFileModeration({ fileId: file.fileId }), {
+      successMessage: `Moderation retry scheduled for ${file.originalName}`,
+    }).then(() => setBusyId(null));
   };
-
   return { busyId, handleRetry };
 }
-
-function AttentionQueue({
-  timeZone,
-  selectedFile,
-  onOpen,
-  onOpenChange,
-}: {
-  timeZone?: string;
-  selectedFile: ModeratableFile | null;
-  onOpen: (file: ModeratableFile) => void;
-  onOpenChange: (open: boolean) => void;
-}) {
-  const { busyId, handleRetry } = useRetry();
-  const flaggedQuery = useQuery(
-    convexQuery(api.filesGateway.admin.listModeratableFiles, {
-      moderationStatus: "flagged",
-      limit: 100,
-    }),
-  );
-  const failedQuery = useQuery(
-    convexQuery(api.filesGateway.admin.listModeratableFiles, {
-      moderationStatus: "failed",
-      limit: 100,
-    }),
-  );
-  const skippedQuery = useQuery(
-    convexQuery(api.filesGateway.admin.listModeratableFiles, {
-      moderationStatus: "skipped",
-      limit: 100,
-    }),
-  );
-  const pendingQuery = useQuery(
-    convexQuery(api.filesGateway.admin.listModeratableFiles, {
-      moderationStatus: "pending",
-      limit: 100,
-    }),
-  );
-
-  const flagged: Array<ModeratableFile> = flaggedQuery.data ?? [];
-  const failed: Array<ModeratableFile> = failedQuery.data ?? [];
-  const skipped: Array<ModeratableFile> = skippedQuery.data ?? [];
-  const pending: Array<ModeratableFile> = pendingQuery.data ?? [];
-  const isAnyPending =
-    flaggedQuery.isPending ||
-    failedQuery.isPending ||
-    skippedQuery.isPending ||
-    pendingQuery.isPending;
-
-  return (
-    <div className="grid gap-6">
-      <p className="text-sm text-muted-foreground" aria-live="polite">
-        {isAnyPending
-          ? "Loading the moderation queue…"
-          : `${flagged.length} blocked · ${failed.length} failed · ${skipped.length} skipped · ${pending.length} waiting on moderation`}
-      </p>
-      <QueueSection
-        title="Flagged"
-        emptyText="Nothing is blocked right now. Flagged uploads appear here and their blobs are removed."
-        isPending={flaggedQuery.isPending}
-        isError={flaggedQuery.isError}
-        error={flaggedQuery.error}
-        onRetry={() => void flaggedQuery.refetch()}
-        files={flagged}
-        timeZone={timeZone}
-        busyId={busyId}
-        onRetryFile={handleRetry}
-        onOpen={onOpen}
-      />
-      <QueueSection
-        title="Failed"
-        emptyText="No uploads failed moderation."
-        isPending={failedQuery.isPending}
-        isError={failedQuery.isError}
-        error={failedQuery.error}
-        onRetry={() => void failedQuery.refetch()}
-        files={failed}
-        timeZone={timeZone}
-        busyId={busyId}
-        onRetryFile={handleRetry}
-        onOpen={onOpen}
-      />
-      <QueueSection
-        title="Skipped"
-        emptyText="No uploads skipped moderation."
-        isPending={skippedQuery.isPending}
-        isError={skippedQuery.isError}
-        error={skippedQuery.error}
-        onRetry={() => void skippedQuery.refetch()}
-        files={skipped}
-        timeZone={timeZone}
-        busyId={busyId}
-        onRetryFile={handleRetry}
-        onOpen={onOpen}
-      />
-      <QueueSection
-        title="Pending"
-        emptyText="No uploads are waiting on moderation."
-        isPending={pendingQuery.isPending}
-        isError={pendingQuery.isError}
-        error={pendingQuery.error}
-        onRetry={() => void pendingQuery.refetch()}
-        files={pending}
-        timeZone={timeZone}
-        busyId={busyId}
-        onRetryFile={handleRetry}
-        onOpen={onOpen}
-      />
-      <FilePeekSheet
-        file={selectedFile}
-        timeZone={timeZone}
-        busy={selectedFile ? busyId === selectedFile.fileId : false}
-        onRetry={handleRetry}
-        onOpenChange={onOpenChange}
-      />
-    </div>
-  );
-}
-
-function SingleQueue({
-  moderationStatus,
-  title,
-  emptyText,
-  timeZone,
-  selectedFile,
-  onOpen,
-  onOpenChange,
-}: {
-  moderationStatus: ModeratableFile["moderationStatus"] | undefined;
-  title: string;
-  emptyText: string;
-  timeZone?: string;
-  selectedFile: ModeratableFile | null;
-  onOpen: (file: ModeratableFile) => void;
-  onOpenChange: (open: boolean) => void;
-}) {
-  const { busyId, handleRetry } = useRetry();
-  const filesQuery = useQuery(
-    convexQuery(api.filesGateway.admin.listModeratableFiles, {
+function useStatusQuery(
+  moderationStatus: ModeratableFile["moderationStatus"] | undefined,
+  enabled: boolean,
+) {
+  return useQuery({
+    ...convexQuery(fileAdminApi.listModeratableFiles, {
       ...(moderationStatus ? { moderationStatus } : {}),
       limit: 100,
     }),
-  );
-  const files: Array<ModeratableFile> = filesQuery.data ?? [];
-
-  return (
-    <div className="grid gap-3">
-      <p className="text-sm text-muted-foreground" aria-live="polite">
-        {filesQuery.isPending
-          ? "Loading files…"
-          : `${plural(files.length, "file")} shown`}
-      </p>
-      <QueueSection
-        title={title}
-        emptyText={emptyText}
-        isPending={filesQuery.isPending}
-        isError={filesQuery.isError}
-        error={filesQuery.error}
-        onRetry={() => void filesQuery.refetch()}
-        files={files}
-        timeZone={timeZone}
-        busyId={busyId}
-        onRetryFile={handleRetry}
-        onOpen={onOpen}
-      />
-      <FilePeekSheet
-        file={selectedFile}
-        timeZone={timeZone}
-        busy={selectedFile ? busyId === selectedFile.fileId : false}
-        onRetry={handleRetry}
-        onOpenChange={onOpenChange}
-      />
-    </div>
-  );
+    enabled,
+  });
 }
-
 export function ModerationQueue() {
   const [filter, setFilter] = useState<QueueFilter>("attention");
   const [selectedFile, setSelectedFile] = useState<ModeratableFile | null>(
@@ -529,11 +301,72 @@ export function ModerationQueue() {
     convexQuery(api.identity.organizations.getOrganization, {}),
   );
   const orgTimeZone = organizationQuery.data?.timeZone;
+  const { busyId, handleRetry } = useRetry();
+  const isAttention = filter === "attention";
+  const singleConfig = isAttention
+    ? null
+    : STATUS_QUEUES.find(([key]) => key === filter);
+  const singleStatus =
+    singleConfig && singleConfig[0] !== "all" ? singleConfig[0] : undefined;
+  const flaggedQuery = useStatusQuery("flagged", isAttention);
+  const failedQuery = useStatusQuery("failed", isAttention);
+  const skippedQuery = useStatusQuery("skipped", isAttention);
+  const pendingQuery = useStatusQuery("pending", isAttention);
+  const singleQuery = useStatusQuery(singleStatus, !isAttention);
+  const flagged: Array<ModeratableFile> = flaggedQuery.data ?? [];
+  const failed: Array<ModeratableFile> = failedQuery.data ?? [];
+  const skipped: Array<ModeratableFile> = skippedQuery.data ?? [];
+  const pending: Array<ModeratableFile> = pendingQuery.data ?? [];
+  const singleFiles: Array<ModeratableFile> = singleQuery.data ?? [];
+  const attentionQueries = [
+    flaggedQuery,
+    failedQuery,
+    skippedQuery,
+    pendingQuery,
+  ];
+  const isAnyPending = attentionQueries.some((query) => query.isPending);
+  const spec = (
+    title: string,
+    emptyText: string,
+    query: QueueQuery,
+    files: Array<ModeratableFile>,
+  ): QueueSectionSpec => ({ title, emptyText, query, files });
+  const sections: Array<QueueSectionSpec> = isAttention
+    ? [
+        spec(
+          "Flagged",
+          "Nothing is blocked right now. Flagged uploads appear here and their blobs are removed.",
+          flaggedQuery,
+          flagged,
+        ),
+        spec("Failed", "No uploads failed moderation.", failedQuery, failed),
+        spec(
+          "Skipped",
+          "No uploads skipped moderation.",
+          skippedQuery,
+          skipped,
+        ),
+        spec(
+          "Pending",
+          "No uploads are waiting on moderation.",
+          pendingQuery,
+          pending,
+        ),
+      ]
+    : singleConfig
+      ? [spec(singleConfig[1], singleConfig[2], singleQuery, singleFiles)]
+      : [];
+  const summary = isAttention
+    ? isAnyPending
+      ? "Loading the moderation queue…"
+      : `${flagged.length} blocked · ${failed.length} failed · ${skipped.length} skipped · ${pending.length} waiting on moderation`
+    : singleQuery.isPending
+      ? "Loading files…"
+      : `${plural(singleFiles.length, "file")} shown`;
   const handleOpenFile = (file: ModeratableFile) => setSelectedFile(file);
   const handlePeekOpenChange = (open: boolean) => {
     if (!open) setSelectedFile(null);
   };
-
   return (
     <div className="mx-auto w-full max-w-6xl py-2 sm:py-4">
       <PageHeader
@@ -542,49 +375,43 @@ export function ModerationQueue() {
         actions={
           <div className="flex items-center gap-2">
             <Label htmlFor="files-filter">Show</Label>
-            <Select
+            <EnumSelect
+              id="files-filter"
               value={filter}
-              onValueChange={(value) =>
-                setFilter(
-                  parseSelectValue(value, QUEUE_FILTER_VALUES, "attention"),
-                )
-              }
-            >
-              <SelectTrigger id="files-filter">
-                <SelectValue placeholder="Filter files" />
-              </SelectTrigger>
-              <SelectContent>
-                {FILTER_OPTIONS.map((option) => (
-                  <SelectItem key={option.value} value={option.value}>
-                    {option.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+              onValueChange={setFilter}
+              options={FILTER_OPTIONS}
+              fallback="attention"
+              placeholder="Filter files"
+            />
           </div>
         }
       />
-
       <div className="grid gap-6">
-        {filter === "attention" ? (
-          <AttentionQueue
-            timeZone={orgTimeZone}
-            selectedFile={selectedFile}
-            onOpen={handleOpenFile}
-            onOpenChange={handlePeekOpenChange}
-          />
-        ) : (
-          <SingleQueue
-            moderationStatus={STATUS_QUEUE_CONFIG[filter].moderationStatus}
-            title={STATUS_QUEUE_CONFIG[filter].title}
-            emptyText={STATUS_QUEUE_CONFIG[filter].emptyText}
-            timeZone={orgTimeZone}
-            selectedFile={selectedFile}
-            onOpen={handleOpenFile}
-            onOpenChange={handlePeekOpenChange}
-          />
-        )}
-
+        <div className={isAttention ? "grid gap-6" : "grid gap-3"}>
+          <p className="text-sm text-muted-foreground" aria-live="polite">
+            {summary}
+          </p>
+          {sections.map((spec) => (
+            <QueueSection
+              key={spec.title}
+              title={spec.title}
+              emptyText={spec.emptyText}
+              query={spec.query}
+              files={spec.files}
+              timeZone={orgTimeZone}
+              busyId={busyId}
+              onRetryFile={handleRetry}
+              onOpen={handleOpenFile}
+            />
+          ))}
+        </div>
+        <FilePeekSheet
+          file={selectedFile}
+          timeZone={orgTimeZone}
+          busy={selectedFile ? busyId === selectedFile.fileId : false}
+          onRetry={handleRetry}
+          onOpenChange={handlePeekOpenChange}
+        />
         <Card size="sm">
           <CardHeader>
             <h2 className="text-sm font-semibold tracking-tight">

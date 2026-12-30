@@ -1,9 +1,4 @@
 // Pure platform-config primitive: slug generation.
-
-// ---------------------------------------------------------------------------
-// Slug: NFKD-normalize, strip accents, lowercase, collapse separators
-// ---------------------------------------------------------------------------
-
 export function slugifyGeneric(input: string, maxLength = 80): string {
   if (typeof input !== "string") {
     throw new Error("slugifyGeneric input must be a string");
@@ -18,11 +13,10 @@ export function slugifyGeneric(input: string, maxLength = 80): string {
   const slug = input
     .trim()
     .normalize("NFKD")
-    .replace(/\p{M}/gu, "") // combining marks (accents) — keeps non-Latin letters intact
+    .replace(/\p{M}/gu, "")
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, "-")
     .replace(/^-+|-+$/g, "");
-  // Truncate by Unicode code points so surrogate pairs are never split into
-  // lone surrogates; trim any trailing separator exposed by truncation.
+  // Truncate by Unicode code points so surrogate pairs are never split.
   return Array.from(slug).slice(0, maxLength).join("").replace(/-+$/g, "");
 }

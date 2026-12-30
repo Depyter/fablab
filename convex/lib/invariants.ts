@@ -1,16 +1,10 @@
-// Shared Convex boundary invariant helpers: epoch-ms bounds, bounded scan
-// limits, sort directions, deterministic creation-time comparators, and
-// control-character checks. Centralizes helpers previously duplicated across
-// every domain service.
+// Shared Convex boundary helpers: epoch-ms bounds, scan limits, sort order,
+// deterministic creation comparators, and control-character checks.
 import { ConvexError } from "convex/values";
 import { compareStrings, MAX_DATE_MS } from "../../shared/primitives";
 
 export { compareStrings, MAX_DATE_MS };
 
-/**
- * Validate a finite epoch-ms timestamp within JavaScript Date bounds.
- * Throws a client-safe `ConvexError` on non-integers or out-of-range values.
- */
 export function assertEpochMs(value: number, field = "now"): number {
   if (!Number.isSafeInteger(value) || Math.abs(value) > MAX_DATE_MS) {
     throw new ConvexError(
@@ -20,9 +14,6 @@ export function assertEpochMs(value: number, field = "now"): number {
   return value;
 }
 
-/**
- * Validate and resolve an optional bounded scan limit in `[min, max]`.
- */
 export function resolveScanLimit(
   limit: number | undefined,
   max: number,
@@ -37,23 +28,18 @@ export function resolveScanLimit(
   return resolved;
 }
 
-function assertSortOrder(value: string): "asc" | "desc" {
-  if (value !== "asc" && value !== "desc") {
-    throw new ConvexError("order must be asc or desc");
-  }
-  return value;
-}
-
-/** Validate an optional sort order (`"asc" | "desc"`). */
 export function resolveSortOrder(
   order: "asc" | "desc" | undefined,
   fallback: "asc" | "desc" = "asc",
 ): "asc" | "desc" {
   const resolved: string = order ?? fallback;
-  return assertSortOrder(resolved);
+  if (resolved !== "asc" && resolved !== "desc") {
+    throw new ConvexError("order must be asc or desc");
+  }
+  return resolved;
 }
 
-/** Trim an optional description, enforce a max length, and blank -> undefined. */
+/** Trim optional description, enforce max length, blank -> undefined. */
 export function normalizeOptionalDescription(
   raw: string | undefined,
   options: { maxLength: number; field?: string },
@@ -69,7 +55,6 @@ export function normalizeOptionalDescription(
   return trimmed === "" ? undefined : trimmed;
 }
 
-/** Deterministic ascending `(_creationTime, _id)` tie-break comparator. */
 export function compareByCreationAsc(
   a: { _creationTime: number; _id: string },
   b: { _creationTime: number; _id: string },
@@ -79,7 +64,6 @@ export function compareByCreationAsc(
     : compareStrings(a._id, b._id);
 }
 
-/** Deterministic descending `(_creationTime, _id)` tie-break comparator. */
 export function compareByCreationDesc(
   a: { _creationTime: number; _id: string },
   b: { _creationTime: number; _id: string },
@@ -89,11 +73,7 @@ export function compareByCreationDesc(
     : compareStrings(b._id, a._id);
 }
 
-/**
- * Replace C0/C1 control characters with spaces. With `collapseWhitespace`,
- * runs of whitespace collapse to a single space and leading/trailing
- * whitespace is trimmed.
- */
+/** Replace C0/C1 controls with spaces; optionally collapse/trim whitespace. */
 export function stripControlCharacters(
   value: string,
   options: { collapseWhitespace?: boolean } = {},
@@ -109,10 +89,7 @@ export function stripControlCharacters(
     : out;
 }
 
-/**
- * Reject C0/C1 control characters in user-supplied text. Optionally allows
- * `\t` (0x09) and `\n` (0x0a) for multiline bodies (e.g. announcements, notes).
- */
+/** Reject C0/C1 controls; optionally allow `\t`/`\n` for multiline text. */
 export function assertNoControlChars(
   value: string,
   field: string,

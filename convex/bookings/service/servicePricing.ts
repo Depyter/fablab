@@ -1,9 +1,4 @@
 // Price-book resolution service: loads stored price books, builds kernel price
-// books with per-variant time units, and projects service-category pricing DTOs
-// for booking creation/editing and read models. Compatibility entrypoint
-// ../servicePricing.ts re-exports these helpers.
-//
-// Price book and price item reads route through the catalog service barrel.
 import { ConvexError } from "convex/values";
 import {
   resolveVariantName,
@@ -25,7 +20,6 @@ import { compareStrings } from "../../lib/invariants";
 import { safeMoneyCall } from "./moneyGuards";
 
 type PricingReadCtx = { db: QueryCtx["db"] };
-
 export interface LoadedBookingPriceBook {
   book: Doc<"priceBooks">;
   rows: Array<Doc<"priceItems">>;
@@ -36,26 +30,17 @@ export interface LoadedBookingPriceBook {
   normalizedVariant: string | null;
   selectedRow: Doc<"priceItems">;
 }
-
-export function normalizePricingVariant(
+function normalizePricingVariant(
   pricingVariant?: string | null,
 ): string | null {
   return resolveVariantName(pricingVariant);
 }
-
 export function pricingVariantForStorage(
   pricingVariant?: string | null,
 ): string | undefined {
   return normalizePricingVariant(pricingVariant) ?? undefined;
 }
-
-/**
- * Build the kernel price book and carry each time-variant row's schema
- * `unitName` into the kernel variant so quoting and booking-line snapshots
- * agree on the variant's time unit (shared/pricingEngine supports per-variant
- * unitName).
- */
-export function kernelBookWithRowUnits(
+function kernelBookWithRowUnits(
   book: Doc<"priceBooks">,
   rows: Array<Doc<"priceItems">>,
 ): KernelPriceBook {
@@ -80,13 +65,6 @@ export function kernelBookWithRowUnits(
     }),
   };
 }
-
-/**
- * Load an organization's price book with deterministic row order and select
- * the primary base item (earliest base row) plus the requested normalized
- * pricing variant. Throws ConvexError on missing/foreign/archived books,
- * malformed base rows, or unknown variants.
- */
 export async function loadBookingPriceBook(
   ctx: PricingReadCtx,
   args: {
@@ -149,7 +127,6 @@ export async function loadBookingPriceBook(
     selectedRow,
   };
 }
-
 function selectedKernelVariant<Variant extends { name: string }>(
   variants: ReadonlyArray<Variant> | undefined,
   normalizedVariant: string | null,
@@ -157,7 +134,6 @@ function selectedKernelVariant<Variant extends { name: string }>(
   if (!normalizedVariant) return undefined;
   return variants?.find((variant) => variant.name === normalizedVariant);
 }
-
 export function timeTermsForSelection(loaded: LoadedBookingPriceBook): {
   setupFeeCents: number;
   rateCents: number;
@@ -177,7 +153,6 @@ export function timeTermsForSelection(loaded: LoadedBookingPriceBook): {
     unitName: loaded.selectedRow.unitName ?? variant?.unitName ?? item.unitName,
   };
 }
-
 export function flatAmountForSelection(loaded: LoadedBookingPriceBook): number {
   const item = loaded.kernelItem;
   if (item.kind !== "flat") {
@@ -189,11 +164,6 @@ export function flatAmountForSelection(loaded: LoadedBookingPriceBook): number {
   );
   return variant ? variant.amountCents : item.amountCents;
 }
-
-/**
- * Time cost in minor units using the shared exact round-half-up kernel so
- * booking lines/repricing match quotePriceBook identically (no float math).
- */
 export function timeCostCentsFor(args: {
   rateCents: number;
   unitName: string;
@@ -210,14 +180,12 @@ export function timeCostCentsFor(args: {
         ),
   );
 }
-
 export interface ServiceCategoryWorkshopDto {
   type: "WORKSHOP";
   amountCents: number;
   amount: number;
   variants: Array<{ name: string; amountCents: number; amount: number }>;
 }
-
 export interface ServiceCategoryFabricationDto {
   type: "FABRICATION";
   availableDays: Array<number>;
@@ -235,10 +203,8 @@ export interface ServiceCategoryFabricationDto {
     timeRate: number;
   }>;
 }
-
 export type ServiceCategoryDto =
   ServiceCategoryWorkshopDto | ServiceCategoryFabricationDto;
-
 export function buildServiceCategoryDto(args: {
   item: KernelPriceItem;
   availableDays?: Array<number>;

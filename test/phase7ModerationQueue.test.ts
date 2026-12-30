@@ -3,263 +3,347 @@ import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import { moderateTextItems } from "../convex/content/moderation";
 import { normalizeModerationTexts } from "../convex/content/moderationQueue";
-import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
-import { setupUsers } from "./helper";
+import {
+  auditActions,
+  createEventType,
+  createOrg,
+  HOUR_MS,
+  insertModerationTask,
+  moderationResponse,
+  nextMonday9am,
+  setupOrg,
+} from "./fixtures";
+import { setupUsers, type TestActor, type TestSetup } from "./helper";
+import { withEnv } from "./testEnv";
 
-const openaiMock = vi.hoisted(() => ({
-  create: vi.fn(),
-}));
-
+const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
 vi.mock("openai", () => ({
   default: class MockOpenAI {
     moderations = { create: openaiMock.create };
   },
 }));
 
-const HOUR = 3_600_000;
-const DAY = 86_400_000;
+type TargetType = Doc<"moderationTasks">["targetType"];
+type OrgId = Id<"organizations">;
+type TaskId = Id<"moderationTasks">;
+type EventId = Id<"eventTypes">;
+type ResId = Id<"catalogResources">;
+type MatId = Id<"catalogMaterials">;
+type ModTable =
+  "eventTypes" | "catalogResources" | "catalogMaterials" | "bookings";
 
-function nextMonday9am(offsetMinutes = 480): number {
-  const today = startOfDayWithOffset(Date.now(), offsetMinutes);
-  const dow = weekdayWithOffset(today, offsetMinutes);
-  const diff = (1 - dow + 7) % 7;
-  let candidate = today + diff * DAY + 9 * HOUR;
-  if (candidate <= Date.now()) candidate += 7 * DAY;
-  return candidate;
-}
-
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-type ModerationTargetType = Doc<"moderationTasks">["targetType"];
-
-function restoreEnv(
-  name: "OPENAI_API_KEY" | "ALLOW_UNMODERATED_FILES" | "ALLOW_UNMODERATED_TEXT",
-  previous: string | undefined,
-): void {
-  if (previous === undefined) {
-    delete process.env[name];
-  } else {
-    process.env[name] = previous;
-  }
-}
-
-async function withEnv(
-  env: {
-    OPENAI_API_KEY: string | undefined;
-    ALLOW_UNMODERATED_FILES: string | undefined;
-    ALLOW_UNMODERATED_TEXT: string | undefined;
-  },
-  fn: () => Promise<void>,
-): Promise<void> {
-  const previousKey = process.env.OPENAI_API_KEY;
-  const previousAllowFiles = process.env.ALLOW_UNMODERATED_FILES;
-  const previousAllowText = process.env.ALLOW_UNMODERATED_TEXT;
-  try {
-    if (env.OPENAI_API_KEY === undefined) {
-      delete process.env.OPENAI_API_KEY;
-    } else {
-      process.env.OPENAI_API_KEY = env.OPENAI_API_KEY;
-    }
-    if (env.ALLOW_UNMODERATED_FILES === undefined) {
-      delete process.env.ALLOW_UNMODERATED_FILES;
-    } else {
-      process.env.ALLOW_UNMODERATED_FILES = env.ALLOW_UNMODERATED_FILES;
-    }
-    if (env.ALLOW_UNMODERATED_TEXT === undefined) {
-      delete process.env.ALLOW_UNMODERATED_TEXT;
-    } else {
-      process.env.ALLOW_UNMODERATED_TEXT = env.ALLOW_UNMODERATED_TEXT;
-    }
-    await fn();
-  } finally {
-    restoreEnv("OPENAI_API_KEY", previousKey);
-    restoreEnv("ALLOW_UNMODERATED_FILES", previousAllowFiles);
-    restoreEnv("ALLOW_UNMODERATED_TEXT", previousAllowText);
-  }
-}
-
-const QUEUE_ENV = {
+const Q_ENV = {
   OPENAI_API_KEY: "test-key",
   ALLOW_UNMODERATED_FILES: undefined,
   ALLOW_UNMODERATED_TEXT: undefined,
 } as const;
-
-async function createOrg(
-  ctx: Ctx,
-  name = "Moderation Queue Lab",
-): Promise<Id<"organizations">> {
-  const created = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
-    { name },
-  );
-  return created.organizationId as Id<"organizations">;
-}
-
-async function setupOrg(
-  ctx: Ctx,
-  name = "Moderation Queue Lab",
-): Promise<Id<"organizations">> {
-  const organizationId = await createOrg(ctx, name);
-  const { invitationId } = await ctx.tMaker.mutation(
-    api.identity.memberships.inviteMember,
-    {
-      organizationId,
-      email: "delivered+harley@resend.dev",
-      role: "member",
-    },
-  );
-  await ctx.tHarley.mutation(api.identity.memberships.acceptInvitation, {
-    invitationId,
+const withQueueOrg = (
+  name: string,
+  fn: (ctx: TestSetup, org: OrgId) => Promise<void>,
+) =>
+  withEnv(Q_ENV, async () => {
+    const ctx = await setupUsers();
+    await fn(ctx, await setupOrg(ctx, name));
   });
-  return organizationId;
-}
 
-async function moderationTasksFor(
-  t: Ctx["t"],
-  targetType: ModerationTargetType,
-  targetId: string,
-): Promise<Array<Doc<"moderationTasks">>> {
-  const rows = await t.run(async (ctx) => {
-    return await ctx.db
-      .query("moderationTasks")
-      .withIndex("by_target_status", (q) =>
-        q.eq("targetType", targetType).eq("targetId", targetId),
-      )
-      .collect();
-  });
-  return rows.sort((a, b) => a._creationTime - b._creationTime);
-}
+const dbGet = <T extends ModTable>(ctx: TestSetup, table: T, id: Id<T>) =>
+  ctx.t.run((c) => c.db.get(table, id));
+const expDoc = async <T extends ModTable>(
+  ctx: TestSetup,
+  table: T,
+  id: Id<T>,
+  match: Record<string, unknown>,
+) => {
+  const doc = await dbGet(ctx, table, id);
+  expect(doc).toMatchObject(match);
+  return doc;
+};
 
-function requireRow<T>(row: T | undefined, label: string): T {
+const tasksFor = async (t: TestSetup["t"], type: TargetType, id: string) =>
+  (
+    await t.run((c) =>
+      c.db
+        .query("moderationTasks")
+        .withIndex("by_target_status", (q) =>
+          q.eq("targetType", type).eq("targetId", id),
+        )
+        .collect(),
+    )
+  ).sort((a, b) => a._creationTime - b._creationTime);
+
+function reqRow<T>(row: T | undefined, label: string): T {
   if (!row) throw new Error(`Missing ${label}`);
   return row;
 }
+const firstTask = async (
+  ctx: TestSetup,
+  type: TargetType,
+  id: string,
+  label = "task",
+) => reqRow((await tasksFor(ctx.t, type, id))[0], label);
+const pendTask = async (
+  ctx: TestSetup,
+  type: TargetType,
+  id: string,
+  label = "pending task",
+) =>
+  reqRow(
+    (await tasksFor(ctx.t, type, id)).find((t) => t.status === "pending"),
+    label,
+  );
 
-async function auditActions(
-  t: Ctx["t"],
-  organizationId: Id<"organizations">,
-): Promise<
-  Array<{
-    action: string;
-    targetType: string;
-    targetId: string;
-    details?: string;
-  }>
-> {
-  return await t.run(async (ctx) => {
-    const rows = await ctx.db
-      .query("auditEvents")
-      .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
-      .collect();
-    return rows.map((row) => ({
-      action: row.action,
-      targetType: row.targetType,
-      targetId: row.targetId,
-      details: row.details,
-    }));
-  });
-}
-
-async function createEventType(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  overrides: Partial<{
+const makeEvent = (
+  ctx: TestSetup,
+  org: OrgId,
+  ov: Partial<{
     name: string;
     slug: string;
     description: string;
     priceBookId: Id<"priceBooks">;
   }> = {},
-): Promise<Id<"eventTypes">> {
-  const created = await ctx.tMaker.mutation(
-    api.events.eventTypes.createEventType,
-    {
-      organizationId,
-      name: overrides.name ?? "Moderated Workshop",
-      slug: overrides.slug ?? "moderated-workshop",
-      description: overrides.description ?? "Make pots",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 5,
-      category: "Craft",
-      tags: ["clay", "wheel"],
-      requirements: ["apron", "towel"],
-      ...(overrides.priceBookId ? { priceBookId: overrides.priceBookId } : {}),
-    },
-  );
-  return created.eventTypeId;
-}
+) =>
+  createEventType(ctx, org, {
+    name: ov.name ?? "Moderated Workshop",
+    slug: ov.slug ?? "moderated-workshop",
+    description: ov.description ?? "Make pots",
+    category: "Craft",
+    tags: ["clay", "wheel"],
+    requirements: ["apron", "towel"],
+    ...(ov.priceBookId ? { priceBookId: ov.priceBookId } : {}),
+  });
 
-async function claimTask(
-  ctx: Ctx,
-  taskId: Id<"moderationTasks">,
+const makeRes = async (
+  ctx: TestSetup,
+  org: OrgId,
+  ov: Partial<{
+    name: string;
+    description: string;
+    category: string;
+    type: string;
+  }> = {},
+) =>
+  (
+    await ctx.tMaker.mutation(api.catalog.resources.createResource, {
+      organizationId: org,
+      name: ov.name ?? "Moderated Resource",
+      category: ov.category ?? "machine",
+      type: ov.type ?? "laser",
+      description: ov.description ?? "desc",
+      quantityTotal: 1,
+    })
+  ).resourceId;
+
+const makeMat = async (
+  ctx: TestSetup,
+  org: OrgId,
+  ov: Partial<{
+    name: string;
+    category: string;
+    unit: string;
+    color: string;
+  }> = {},
+) =>
+  (
+    await ctx.tMaker.mutation(api.catalog.materials.createMaterial, {
+      organizationId: org,
+      name: ov.name ?? "Moderated Material",
+      category: ov.category ?? "Filament",
+      unit: ov.unit ?? "g",
+      initialStockMilli: 1000,
+      ...(ov.color ? { color: ov.color } : {}),
+    })
+  ).materialId;
+
+const updEv = (
+  ctx: TestSetup,
+  org: OrgId,
+  id: EventId,
+  p: { description?: string; capacity?: number },
+) =>
+  ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
+    organizationId: org,
+    eventTypeId: id,
+    ...p,
+  });
+const updRes = (
+  ctx: TestSetup,
+  org: OrgId,
+  id: ResId,
+  p: { name?: string; description?: string; status?: "maintenance" },
+) =>
+  ctx.tMaker.mutation(api.catalog.resources.updateResource, {
+    organizationId: org,
+    resourceId: id,
+    ...p,
+  });
+const updMat = (
+  ctx: TestSetup,
+  org: OrgId,
+  id: MatId,
+  p: { name?: string; color?: string; unitPriceCents?: number },
+) =>
+  ctx.tMaker.mutation(api.catalog.materials.updateMaterial, {
+    organizationId: org,
+    materialId: id,
+    ...p,
+  });
+
+const getEv = (a: TestActor, org: OrgId, id: EventId) =>
+  a.query(api.events.eventTypes.getEventType, {
+    organizationId: org,
+    eventTypeId: id,
+  });
+const listEv = (a: TestActor, org: OrgId) =>
+  a.query(api.events.eventTypes.listEventTypes, { organizationId: org });
+const getRes = (a: TestActor, org: OrgId, id: ResId) =>
+  a.query(api.catalog.resources.getResource, {
+    organizationId: org,
+    resourceId: id,
+  });
+const listRes = (a: TestActor, org: OrgId) =>
+  a.query(api.catalog.resources.listResources, { organizationId: org });
+const getMat = (a: TestActor, org: OrgId, id: MatId) =>
+  a.query(api.catalog.materials.getMaterial, {
+    organizationId: org,
+    materialId: id,
+  });
+const listMat = (a: TestActor, org: OrgId) =>
+  a.query(api.catalog.materials.listMaterials, { organizationId: org });
+const retryMod = (a: TestActor, org: OrgId, type: TargetType, id: string) =>
+  a.mutation(api.content.moderationQueue.retryTargetModeration, {
+    organizationId: org,
+    targetType: type,
+    targetId: id,
+  });
+const getTask = (ctx: TestSetup, id: TaskId) =>
+  ctx.t.query(internal.content.moderationQueue.getModerationTask, {
+    taskId: id,
+  });
+const patchDue = (ctx: TestSetup, id: TaskId) =>
+  ctx.t.run((c) =>
+    c.db.patch("moderationTasks", id, { nextAttemptAt: Date.now() - 1000 }),
+  );
+const runTask = (ctx: TestSetup, id: TaskId) =>
+  ctx.t.action(internal.content.moderationQueue.processModerationTask, {
+    taskId: id,
+  });
+const listPub = (ctx: TestSetup) =>
+  ctx.t.query(api.publishing.discovery.listPublicEventTypes, {});
+const getPub = (ctx: TestSetup, slug: string) =>
+  ctx.t.query(api.publishing.discovery.getPublicEventType, { slug });
+const getIcal = (ctx: TestSetup, slug: string) =>
+  ctx.t.query(api.publishing.discovery.getPublicEventIcal, {
+    eventTypeSlug: slug,
+  });
+const findAudit = async (
+  ctx: TestSetup,
+  org: OrgId,
+  action: string,
+  targetId: string,
+  targetType?: string,
+) =>
+  (await auditActions(ctx.t, org)).find(
+    (r) =>
+      r.action === action &&
+      r.targetId === targetId &&
+      (!targetType || r.targetType === targetType),
+  );
+
+const claim = (
+  ctx: TestSetup,
+  taskId: TaskId,
   now = Date.now() + 1_000_000,
   leaseMs = 60_000,
-): Promise<number> {
-  const claimed = await ctx.t.mutation(
-    internal.content.moderationQueue.claimModerationTask,
-    { taskId, now, leaseMs },
-  );
-  expect(claimed.claimed).toBe(true);
-  if (!claimed.claimed) throw new Error("Moderation task was not claimed");
-  return claimed.leaseUntil;
+) =>
+  ctx.t.mutation(internal.content.moderationQueue.claimModerationTask, {
+    taskId,
+    now,
+    leaseMs,
+  });
+async function claimLease(
+  ctx: TestSetup,
+  taskId: TaskId,
+  now = Date.now() + 1_000_000,
+) {
+  const res = await claim(ctx, taskId, now);
+  expect(res.claimed).toBe(true);
+  if (!res.claimed) throw new Error("Moderation task was not claimed");
+  return res.leaseUntil;
 }
-
-async function applyTaskResult(
-  ctx: Ctx,
-  taskId: Id<"moderationTasks">,
+const applyRes = (
+  ctx: TestSetup,
+  taskId: TaskId,
+  flagged: boolean,
+  categories: string,
+  leaseUntil: number,
+) =>
+  ctx.t.mutation(internal.content.moderationQueue.applyModerationTaskResult, {
+    taskId,
+    flagged,
+    categories,
+    leaseUntil,
+  });
+const recFail = (
+  ctx: TestSetup,
+  taskId: TaskId,
+  error: string,
+  leaseUntil: number,
+) =>
+  ctx.t.mutation(internal.content.moderationQueue.recordModerationFailure, {
+    taskId,
+    error,
+    leaseUntil,
+  });
+const applyTaskResult = async (
+  ctx: TestSetup,
+  taskId: TaskId,
   flagged: boolean,
   categories = "",
-): Promise<{ applied: boolean }> {
-  const leaseUntil = await claimTask(ctx, taskId);
-  return await ctx.t.mutation(
-    internal.content.moderationQueue.applyModerationTaskResult,
-    { taskId, flagged, categories, leaseUntil },
-  );
+) => applyRes(ctx, taskId, flagged, categories, await claimLease(ctx, taskId));
+const applyClean = async (ctx: TestSetup, taskId: TaskId) =>
+  expect(await applyTaskResult(ctx, taskId, false)).toEqual({ applied: true });
+const recordFailure = async (ctx: TestSetup, taskId: TaskId, error: string) =>
+  recFail(ctx, taskId, error, await claimLease(ctx, taskId));
+async function failThree(ctx: TestSetup, taskId: TaskId, prefix = "fail") {
+  await recordFailure(ctx, taskId, `${prefix} 1`);
+  await recordFailure(ctx, taskId, `${prefix} 2`);
+  return await recordFailure(ctx, taskId, `${prefix} 3`);
 }
 
-async function applyClean(
-  ctx: Ctx,
-  taskId: Id<"moderationTasks">,
-): Promise<void> {
-  const result = await applyTaskResult(ctx, taskId, false);
-  expect(result).toEqual({ applied: true });
+function omitProps(
+  obj: unknown,
+  fields: ReadonlyArray<string> = [
+    "moderationStatus",
+    "moderationCategory",
+    "moderationTaskId",
+  ],
+) {
+  for (const field of fields) expect(obj).not.toHaveProperty(field);
 }
 
-async function recordFailure(
-  ctx: Ctx,
-  taskId: Id<"moderationTasks">,
-  error: string,
-  now = Date.now() + 1_000_000,
-): Promise<{ attempts: number; status: Doc<"moderationTasks">["status"] }> {
-  const leaseUntil = await claimTask(ctx, taskId, now);
-  return await ctx.t.mutation(
-    internal.content.moderationQueue.recordModerationFailure,
-    { taskId, error, leaseUntil },
-  );
+async function expectPublicHidden(ctx: TestSetup, slug: string) {
+  expect(await listPub(ctx)).toEqual([]);
+  expect(await getPub(ctx, slug)).toBeNull();
+  await expect(getIcal(ctx, slug)).rejects.toThrow(/not found/);
 }
 
 describe("Phase 7 queued server-side text moderation", () => {
-  // Keep scheduled immediate workers pending instead of racing real timers
-  // (and accidentally calling the real provider in tests).
   beforeEach(() => {
     vi.useFakeTimers();
     openaiMock.create.mockReset();
   });
-  afterEach(() => {
-    vi.useRealTimers();
-  });
+  afterEach(() => vi.useRealTimers());
 
   test("event type lifecycle: pending hidden, clean/flagged gating, supersede, stale guard", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx);
-      const eventTypeId = await createEventType(ctx, organizationId);
-      const targetId = eventTypeId as string;
+    await withQueueOrg("Moderation Queue Lab", async (ctx, org) => {
+      const evId = await makeEvent(ctx, org);
+      const targetId = evId as string;
 
-      let tasks = await moderationTasksFor(ctx.t, "eventType", targetId);
+      let tasks = await tasksFor(ctx.t, "eventType", targetId);
       expect(tasks).toHaveLength(1);
-      const firstTask = requireRow(tasks[0], "first moderation task");
-      expect(firstTask).toMatchObject({
-        organizationId,
+      const first = reqRow(tasks[0], "first moderation task");
+      expect(first).toMatchObject({
+        organizationId: org,
         targetType: "eventType",
         targetId,
         texts: [
@@ -272,93 +356,60 @@ describe("Phase 7 queued server-side text moderation", () => {
         status: "pending",
         attempts: 0,
       });
-      expect(firstTask.nextAttemptAt).toBeTypeOf("number");
-
-      const pendingDoc = await ctx.t.run((c) =>
-        c.db.get("eventTypes", eventTypeId),
-      );
-      expect(pendingDoc).toMatchObject({
-        moderationStatus: "pending",
-        moderationTaskId: firstTask._id,
-      });
-      expect(pendingDoc?.moderationCategory).toBeUndefined();
-
-      // Public discovery hides pending targets while admin queries still see them.
+      expect(first.nextAttemptAt).toBeTypeOf("number");
       expect(
-        await ctx.t.query(api.publishing.discovery.listPublicEventTypes, {}),
-      ).toEqual([]);
-      expect(
-        await ctx.t.query(api.publishing.discovery.getPublicEventType, {
-          slug: "moderated-workshop",
-        }),
-      ).toBeNull();
+        (
+          await expDoc(ctx, "eventTypes", evId, {
+            moderationStatus: "pending",
+            moderationTaskId: first._id,
+          })
+        )?.moderationCategory,
+      ).toBeUndefined();
+
+      await expectPublicHidden(ctx, "moderated-workshop");
       expect(
         await ctx.t.query(api.publishing.discovery.listPublicOccurrences, {
           eventTypeSlug: "moderated-workshop",
         }),
       ).toEqual([]);
-      await expect(
-        ctx.t.query(api.publishing.discovery.getPublicEventIcal, {
-          eventTypeSlug: "moderated-workshop",
-        }),
-      ).rejects.toThrow(/not found/);
 
-      const adminEvent = await ctx.tMaker.query(
-        api.events.eventTypes.getEventType,
-        { organizationId, eventTypeId },
+      const adminEv = await getEv(ctx.tMaker, org, evId);
+      expect(adminEv).toMatchObject({ moderationStatus: "pending" });
+      omitProps(adminEv, ["imagesStorageIds", "sampleStorageIds"]);
+      omitProps(
+        await ctx.tMaker.query(api.events.eventTypes.getEventTypeBySlug, {
+          organizationId: org,
+          slug: "moderated-workshop",
+        }),
+        ["imagesStorageIds", "sampleStorageIds"],
       );
-      expect(adminEvent).toMatchObject({ moderationStatus: "pending" });
-      expect(adminEvent).not.toHaveProperty("imagesStorageIds");
-      expect(adminEvent).not.toHaveProperty("sampleStorageIds");
-      const adminBySlug = await ctx.tMaker.query(
-        api.events.eventTypes.getEventTypeBySlug,
-        { organizationId, slug: "moderated-workshop" },
-      );
-      expect(adminBySlug).not.toHaveProperty("imagesStorageIds");
-      expect(adminBySlug).not.toHaveProperty("sampleStorageIds");
-      const adminList = await ctx.tMaker.query(
-        api.events.eventTypes.listEventTypes,
-        { organizationId },
-      );
+      const adminList = await listEv(ctx.tMaker, org);
       expect(adminList).toHaveLength(1);
       expect(adminList[0]).toMatchObject({ moderationStatus: "pending" });
-      expect(adminList[0]).not.toHaveProperty("imagesStorageIds");
-      expect(adminList[0]).not.toHaveProperty("sampleStorageIds");
+      omitProps(adminList[0], ["imagesStorageIds", "sampleStorageIds"]);
 
-      // Updating while pending supersedes the old pending task and clears texts.
-      await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
-        organizationId,
-        eventTypeId,
-        description: "Make bowls",
-      });
-      tasks = await moderationTasksFor(ctx.t, "eventType", targetId);
+      await updEv(ctx, org, evId, { description: "Make bowls" });
+      tasks = await tasksFor(ctx.t, "eventType", targetId);
       expect(tasks).toHaveLength(2);
-      const supersededFirst = requireRow(
-        tasks.find((task) => task._id === firstTask._id),
-        "superseded task",
-      );
-      expect(supersededFirst.status).toBe("superseded");
-      expect(supersededFirst.texts).toEqual([]);
-      const secondTask = requireRow(
-        tasks.find((task) => task._id !== firstTask._id),
+      expect(
+        reqRow(
+          tasks.find((t) => t._id === first._id),
+          "superseded task",
+        ),
+      ).toMatchObject({ status: "superseded", texts: [] });
+      const second = reqRow(
+        tasks.find((t) => t._id !== first._id),
         "second moderation task",
       );
-      expect(secondTask.status).toBe("pending");
-      expect(secondTask.texts[1]).toBe("Make bowls");
-      const secondPendingDoc = await ctx.t.run((c) =>
-        c.db.get("eventTypes", eventTypeId),
-      );
-      expect(secondPendingDoc).toMatchObject({
+      expect(second.status).toBe("pending");
+      expect(second.texts[1]).toBe("Make bowls");
+      await expDoc(ctx, "eventTypes", evId, {
         moderationStatus: "pending",
-        moderationTaskId: secondTask._id,
+        moderationTaskId: second._id,
       });
 
-      // Applying clean result publishes it and clears task text/lease state.
-      await applyClean(ctx, secondTask._id);
-      const cleanTask = await ctx.t.query(
-        internal.content.moderationQueue.getModerationTask,
-        { taskId: secondTask._id },
-      );
+      await applyClean(ctx, second._id);
+      const cleanTask = await getTask(ctx, second._id);
       expect(cleanTask).toMatchObject({
         status: "clean",
         texts: [],
@@ -366,341 +417,197 @@ describe("Phase 7 queued server-side text moderation", () => {
       });
       expect(cleanTask?.leaseUntil).toBeUndefined();
       expect(cleanTask?.lastError).toBeUndefined();
-      const cleanDoc = await ctx.t.run((c) =>
-        c.db.get("eventTypes", eventTypeId),
-      );
-      expect(cleanDoc).toMatchObject({
-        moderationStatus: "clean",
-        moderationTaskId: secondTask._id,
-      });
-      expect(cleanDoc?.moderationCategory).toBeUndefined();
-      const publicList = await ctx.t.query(
-        api.publishing.discovery.listPublicEventTypes,
-        {},
-      );
-      expect(publicList.map((row) => row.slug)).toEqual(["moderated-workshop"]);
       expect(
-        await ctx.t.query(api.publishing.discovery.getPublicEventType, {
-          slug: "moderated-workshop",
-        }),
-      ).not.toBeNull();
-      const ical = await ctx.t.query(
-        api.publishing.discovery.getPublicEventIcal,
-        { eventTypeSlug: "moderated-workshop" },
+        (
+          await expDoc(ctx, "eventTypes", evId, {
+            moderationStatus: "clean",
+            moderationTaskId: second._id,
+          })
+        )?.moderationCategory,
+      ).toBeUndefined();
+      expect((await listPub(ctx)).map((r) => r.slug)).toEqual([
+        "moderated-workshop",
+      ]);
+      expect(await getPub(ctx, "moderated-workshop")).not.toBeNull();
+      expect((await getIcal(ctx, "moderated-workshop")).filename).toBe(
+        "moderation-queue-lab-moderated-workshop.ics",
       );
-      expect(ical.filename).toBe("moderation-queue-lab-moderated-workshop.ics");
 
-      // Updating after clean creates a new pending task and leaves the clean one untouched.
-      await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
-        organizationId,
-        eventTypeId,
-        description: "Make vases",
-      });
-      tasks = await moderationTasksFor(ctx.t, "eventType", targetId);
+      await updEv(ctx, org, evId, { description: "Make vases" });
+      tasks = await tasksFor(ctx.t, "eventType", targetId);
       expect(tasks).toHaveLength(3);
       expect(
-        requireRow(
-          tasks.find((task) => task._id === secondTask._id),
+        reqRow(
+          tasks.find((t) => t._id === second._id),
           "old clean task",
         ).status,
       ).toBe("clean");
-      const thirdTask = requireRow(
-        tasks.find(
-          (task) => task._id !== firstTask._id && task._id !== secondTask._id,
-        ),
+      const third = reqRow(
+        tasks.find((t) => t._id !== first._id && t._id !== second._id),
         "third moderation task",
       );
-      expect(thirdTask.status).toBe("pending");
-      const thirdPendingDoc = await ctx.t.run((c) =>
-        c.db.get("eventTypes", eventTypeId),
-      );
-      expect(thirdPendingDoc).toMatchObject({
+      expect(third.status).toBe("pending");
+      await expDoc(ctx, "eventTypes", evId, {
         moderationStatus: "pending",
-        moderationTaskId: thirdTask._id,
+        moderationTaskId: third._id,
       });
 
-      // Flagged result hides the target and writes an audit row with categories only.
-      const flaggedResult = await applyTaskResult(
-        ctx,
-        thirdTask._id,
-        true,
-        "violence",
-      );
-      expect(flaggedResult).toEqual({ applied: true });
-      const flaggedTask = await ctx.t.query(
-        internal.content.moderationQueue.getModerationTask,
-        { taskId: thirdTask._id },
-      );
-      expect(flaggedTask).toMatchObject({
+      expect(await applyTaskResult(ctx, third._id, true, "violence")).toEqual({
+        applied: true,
+      });
+      expect(await getTask(ctx, third._id)).toMatchObject({
         status: "flagged",
         categories: "violence",
         texts: [],
       });
-      const flaggedDoc = await ctx.t.run((c) =>
-        c.db.get("eventTypes", eventTypeId),
-      );
-      expect(flaggedDoc).toMatchObject({
+      await expDoc(ctx, "eventTypes", evId, {
         moderationStatus: "flagged",
         moderationCategory: "violence",
-        moderationTaskId: thirdTask._id,
+        moderationTaskId: third._id,
       });
+      await expectPublicHidden(ctx, "moderated-workshop");
       expect(
-        await ctx.t.query(api.publishing.discovery.listPublicEventTypes, {}),
-      ).toEqual([]);
-      expect(
-        await ctx.t.query(api.publishing.discovery.getPublicEventType, {
-          slug: "moderated-workshop",
-        }),
-      ).toBeNull();
-      await expect(
-        ctx.t.query(api.publishing.discovery.getPublicEventIcal, {
-          eventTypeSlug: "moderated-workshop",
-        }),
-      ).rejects.toThrow(/not found/);
-      const audits = await auditActions(ctx.t, organizationId);
-      expect(
-        audits.find(
-          (row) =>
-            row.action === "moderation.flagged" &&
-            row.targetType === "eventType" &&
-            row.targetId === targetId,
-        ),
+        await findAudit(ctx, org, "moderation.flagged", targetId, "eventType"),
       ).toMatchObject({ details: "categories=violence" });
 
-      // Stale pending task result must not overwrite a newer target state.
-      const staleTaskId = await ctx.t.run(async (c) => {
-        return await c.db.insert("moderationTasks", {
-          organizationId,
-          targetType: "eventType",
-          targetId,
-          texts: ["stale"],
-          status: "pending",
-          attempts: 0,
-          nextAttemptAt: Date.now(),
-        });
+      const staleId = await insertModerationTask(ctx, {
+        organizationId: org,
+        targetType: "eventType",
+        targetId,
+        texts: ["stale"],
+        nextAttemptAt: Date.now(),
       });
-      const staleResult = await applyTaskResult(ctx, staleTaskId, false, "");
-      expect(staleResult).toEqual({ applied: false });
-      const afterStale = await ctx.t.run((c) =>
-        c.db.get("eventTypes", eventTypeId),
-      );
-      expect(afterStale).toMatchObject({
+      expect(await applyTaskResult(ctx, staleId, false, "")).toEqual({
+        applied: false,
+      });
+      await expDoc(ctx, "eventTypes", evId, {
         moderationStatus: "flagged",
         moderationCategory: "violence",
-        moderationTaskId: thirdTask._id,
+        moderationTaskId: third._id,
       });
     });
   });
 
   test("linked resources and materials are hidden publicly until clean and re-hidden when flagged", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx, "Catalog Moderation Lab");
-      const eventTypeId = await createEventType(ctx, organizationId, {
+    await withQueueOrg("Catalog Moderation Lab", async (ctx, org) => {
+      const evId = await makeEvent(ctx, org, {
         name: "Linked Workshop",
         slug: "linked-workshop",
       });
-      const eventTasks = await moderationTasksFor(
-        ctx.t,
-        "eventType",
-        eventTypeId,
+      await applyClean(
+        ctx,
+        (await firstTask(ctx, "eventType", evId, "event task"))._id,
       );
-      const eventTask = requireRow(eventTasks[0], "event task");
-      await applyClean(ctx, eventTask._id);
 
-      const { resourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
-        {
-          organizationId,
-          name: "Laser Cutter",
-          category: "machine",
-          type: "laser",
-          description: "40W cutter",
-          quantityTotal: 1,
-        },
-      );
-      const resourceTasks = await moderationTasksFor(
-        ctx.t,
-        "catalogResource",
-        resourceId,
-      );
-      expect(resourceTasks).toHaveLength(1);
-      const resourceTask = requireRow(resourceTasks[0], "resource task");
-      expect(resourceTask).toMatchObject({
+      const resId = await makeRes(ctx, org, {
+        name: "Laser Cutter",
+        description: "40W cutter",
+      });
+      const resTasks = await tasksFor(ctx.t, "catalogResource", resId);
+      expect(resTasks).toHaveLength(1);
+      const resTask = reqRow(resTasks[0], "resource task");
+      expect(resTask).toMatchObject({
         targetType: "catalogResource",
-        targetId: resourceId,
+        targetId: resId,
         texts: ["Laser Cutter", "40W cutter", "machine", "laser"],
         status: "pending",
       });
-      const pendingResource = await ctx.t.run((c) =>
-        c.db.get("catalogResources", resourceId),
-      );
-      expect(pendingResource).toMatchObject({
+      await expDoc(ctx, "catalogResources", resId, {
         moderationStatus: "pending",
-        moderationTaskId: resourceTask._id,
+        moderationTaskId: resTask._id,
       });
 
-      const { materialId } = await ctx.tMaker.mutation(
-        api.catalog.materials.createMaterial,
-        {
-          organizationId,
-          name: "PLA Blue",
-          category: "Filament",
-          unit: "g",
-          initialStockMilli: 1000,
-          color: "blue",
-        },
-      );
-      const materialTasks = await moderationTasksFor(
-        ctx.t,
-        "catalogMaterial",
-        materialId,
-      );
-      expect(materialTasks).toHaveLength(1);
-      const materialTask = requireRow(materialTasks[0], "material task");
-      expect(materialTask).toMatchObject({
+      const matId = await makeMat(ctx, org, {
+        name: "PLA Blue",
+        color: "blue",
+      });
+      const matTasks = await tasksFor(ctx.t, "catalogMaterial", matId);
+      expect(matTasks).toHaveLength(1);
+      const matTask = reqRow(matTasks[0], "material task");
+      expect(matTask).toMatchObject({
         targetType: "catalogMaterial",
-        targetId: materialId,
+        targetId: matId,
         texts: ["PLA Blue", "Filament", "g", "blue"],
         status: "pending",
       });
-      const pendingMaterial = await ctx.t.run((c) =>
-        c.db.get("catalogMaterials", materialId),
-      );
-      expect(pendingMaterial).toMatchObject({
+      await expDoc(ctx, "catalogMaterials", matId, {
         moderationStatus: "pending",
-        moderationTaskId: materialTask._id,
+        moderationTaskId: matTask._id,
       });
 
       await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
-        organizationId,
-        eventTypeId,
-        resourceIds: [resourceId],
+        organizationId: org,
+        eventTypeId: evId,
+        resourceIds: [resId],
       });
       await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeMaterials, {
-        organizationId,
-        eventTypeId,
-        materialIds: [materialId],
+        organizationId: org,
+        eventTypeId: evId,
+        materialIds: [matId],
       });
 
-      const publicBefore = await ctx.t.query(
-        api.publishing.discovery.getPublicEventType,
-        { slug: "linked-workshop" },
-      );
-      expect(publicBefore?.resources).toEqual([]);
-      expect(publicBefore?.materials).toEqual([]);
+      const pubBefore = await getPub(ctx, "linked-workshop");
+      expect(pubBefore?.resources).toEqual([]);
+      expect(pubBefore?.materials).toEqual([]);
 
-      await applyClean(ctx, resourceTask._id);
-      const publicResourceClean = await ctx.t.query(
-        api.publishing.discovery.getPublicEventType,
-        { slug: "linked-workshop" },
-      );
-      expect(publicResourceClean?.resources.map((row) => row._id)).toEqual([
-        resourceId,
-      ]);
-      expect(publicResourceClean?.materials).toEqual([]);
+      await applyClean(ctx, resTask._id);
+      const pubResClean = await getPub(ctx, "linked-workshop");
+      expect(pubResClean?.resources.map((r) => r._id)).toEqual([resId]);
+      expect(pubResClean?.materials).toEqual([]);
 
-      await applyClean(ctx, materialTask._id);
-      const publicMaterialClean = await ctx.t.query(
-        api.publishing.discovery.getPublicEventType,
-        { slug: "linked-workshop" },
-      );
-      expect(publicMaterialClean?.materials.map((row) => row._id)).toEqual([
-        materialId,
-      ]);
+      await applyClean(ctx, matTask._id);
+      expect(
+        (await getPub(ctx, "linked-workshop"))?.materials.map((m) => m._id),
+      ).toEqual([matId]);
 
-      // Updating catalog free text resubmits; flagged stays hidden.
-      await ctx.tMaker.mutation(api.catalog.resources.updateResource, {
-        organizationId,
-        resourceId,
-        name: "Laser Cutter Pro",
-      });
-      const updatedResourceTasks = await moderationTasksFor(
-        ctx.t,
+      await updRes(ctx, org, resId, { name: "Laser Cutter Pro" });
+      const nextResTask = await pendTask(
+        ctx,
         "catalogResource",
-        resourceId,
-      );
-      const nextResourceTask = requireRow(
-        updatedResourceTasks.find((task) => task.status === "pending"),
+        resId,
         "pending updated resource task",
       );
-      expect(nextResourceTask.texts[0]).toBe("Laser Cutter Pro");
-      const publicResourcePending = await ctx.t.query(
-        api.publishing.discovery.getPublicEventType,
-        { slug: "linked-workshop" },
-      );
-      expect(publicResourcePending?.resources).toEqual([]);
-      await applyTaskResult(ctx, nextResourceTask._id, true, "violence");
-      const publicResourceFlagged = await ctx.t.query(
-        api.publishing.discovery.getPublicEventType,
-        { slug: "linked-workshop" },
-      );
-      expect(publicResourceFlagged?.resources).toEqual([]);
-      const flaggedResource = await ctx.t.run((c) =>
-        c.db.get("catalogResources", resourceId),
-      );
-      expect(flaggedResource).toMatchObject({
+      expect(nextResTask.texts[0]).toBe("Laser Cutter Pro");
+      expect((await getPub(ctx, "linked-workshop"))?.resources).toEqual([]);
+      await applyTaskResult(ctx, nextResTask._id, true, "violence");
+      expect((await getPub(ctx, "linked-workshop"))?.resources).toEqual([]);
+      await expDoc(ctx, "catalogResources", resId, {
         moderationStatus: "flagged",
         moderationCategory: "violence",
       });
 
-      await ctx.tMaker.mutation(api.catalog.materials.updateMaterial, {
-        organizationId,
-        materialId,
-        name: "PLA Red",
-      });
-      const updatedMaterialTasks = await moderationTasksFor(
-        ctx.t,
+      await updMat(ctx, org, matId, { name: "PLA Red" });
+      const nextMatTask = await pendTask(
+        ctx,
         "catalogMaterial",
-        materialId,
-      );
-      const nextMaterialTask = requireRow(
-        updatedMaterialTasks.find((task) => task.status === "pending"),
+        matId,
         "pending updated material task",
       );
-      expect(nextMaterialTask.texts[0]).toBe("PLA Red");
-      const publicMaterialPending = await ctx.t.query(
-        api.publishing.discovery.getPublicEventType,
-        { slug: "linked-workshop" },
-      );
-      expect(publicMaterialPending?.materials).toEqual([]);
-      await applyTaskResult(ctx, nextMaterialTask._id, true, "hate");
-      const publicMaterialFlagged = await ctx.t.query(
-        api.publishing.discovery.getPublicEventType,
-        { slug: "linked-workshop" },
-      );
-      expect(publicMaterialFlagged?.materials).toEqual([]);
-      const flaggedMaterial = await ctx.t.run((c) =>
-        c.db.get("catalogMaterials", materialId),
-      );
-      expect(flaggedMaterial).toMatchObject({
+      expect(nextMatTask.texts[0]).toBe("PLA Red");
+      expect((await getPub(ctx, "linked-workshop"))?.materials).toEqual([]);
+      await applyTaskResult(ctx, nextMatTask._id, true, "hate");
+      expect((await getPub(ctx, "linked-workshop"))?.materials).toEqual([]);
+      await expDoc(ctx, "catalogMaterials", matId, {
         moderationStatus: "flagged",
         moderationCategory: "hate",
       });
 
-      // Owned DTOs do not expose raw storage identifiers.
-      const resourceDto = await ctx.tMaker.query(
-        api.catalog.resources.getResource,
-        { organizationId, resourceId },
+      expect(await getRes(ctx.tMaker, org, resId)).not.toHaveProperty(
+        "imageFileIds",
       );
-      expect(resourceDto).not.toHaveProperty("imageFileIds");
-      const materialDto = await ctx.tMaker.query(
-        api.catalog.materials.getMaterial,
-        { organizationId, materialId },
+      expect(await getMat(ctx.tMaker, org, matId)).not.toHaveProperty(
+        "imageFileId",
       );
-      expect(materialDto).not.toHaveProperty("imageFileId");
     });
   });
 
   test("booking create/update moderation lifecycle with flagged audit", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx, "Booking Moderation Lab");
+    await withQueueOrg("Booking Moderation Lab", async (ctx, org) => {
       const formResponses = JSON.stringify({ notes: "extra details" });
       const { bookingId } = await ctx.tHarley.mutation(
         api.bookings.bookings.createBooking,
         {
-          organizationId,
+          organizationId: org,
           kind: "resource_booking",
           title: "Booking title",
           description: "Booking description",
@@ -710,11 +617,11 @@ describe("Phase 7 queued server-side text moderation", () => {
         },
       );
       const targetId = bookingId as string;
-      let tasks = await moderationTasksFor(ctx.t, "booking", targetId);
+      let tasks = await tasksFor(ctx.t, "booking", targetId);
       expect(tasks).toHaveLength(1);
-      const firstTask = requireRow(tasks[0], "booking task");
-      expect(firstTask).toMatchObject({
-        organizationId,
+      const first = reqRow(tasks[0], "booking task");
+      expect(first).toMatchObject({
+        organizationId: org,
         targetType: "booking",
         targetId,
         texts: [
@@ -725,193 +632,152 @@ describe("Phase 7 queued server-side text moderation", () => {
         ],
         status: "pending",
       });
-      const pendingBooking = await ctx.t.run((c) =>
-        c.db.get("bookings", bookingId),
-      );
-      expect(pendingBooking).toMatchObject({
+      await expDoc(ctx, "bookings", bookingId, {
         moderationStatus: "pending",
-        moderationTaskId: firstTask._id,
+        moderationTaskId: first._id,
       });
 
-      await applyClean(ctx, firstTask._id);
-      const cleanBooking = await ctx.t.run((c) =>
-        c.db.get("bookings", bookingId),
-      );
-      expect(cleanBooking).toMatchObject({
+      await applyClean(ctx, first._id);
+      await expDoc(ctx, "bookings", bookingId, {
         moderationStatus: "clean",
-        moderationTaskId: firstTask._id,
+        moderationTaskId: first._id,
       });
 
       await ctx.tHarley.mutation(api.bookings.bookings.updateBookingDetails, {
-        organizationId,
+        organizationId: org,
         bookingId,
         notes: "Updated booking notes",
       });
-      tasks = await moderationTasksFor(ctx.t, "booking", targetId);
+      tasks = await tasksFor(ctx.t, "booking", targetId);
       expect(tasks).toHaveLength(2);
       expect(
-        requireRow(
-          tasks.find((task) => task._id === firstTask._id),
+        reqRow(
+          tasks.find((t) => t._id === first._id),
           "old clean booking task",
         ).status,
       ).toBe("clean");
-      const secondTask = requireRow(
-        tasks.find((task) => task._id !== firstTask._id),
+      const second = reqRow(
+        tasks.find((t) => t._id !== first._id),
         "second booking task",
       );
-      expect(secondTask).toMatchObject({ status: "pending" });
-      expect(secondTask.texts).toEqual([
-        "Booking title",
-        "Booking description",
-        "Updated booking notes",
-        formResponses,
-      ]);
-      const updatedBooking = await ctx.t.run((c) =>
-        c.db.get("bookings", bookingId),
-      );
-      expect(updatedBooking).toMatchObject({
+      expect(second).toMatchObject({
+        status: "pending",
+        texts: [
+          "Booking title",
+          "Booking description",
+          "Updated booking notes",
+          formResponses,
+        ],
+      });
+      await expDoc(ctx, "bookings", bookingId, {
         moderationStatus: "pending",
-        moderationTaskId: secondTask._id,
+        moderationTaskId: second._id,
       });
 
-      const flagged = await applyTaskResult(
-        ctx,
-        secondTask._id,
-        true,
-        "harassment",
-      );
-      expect(flagged).toEqual({ applied: true });
-      const flaggedBooking = await ctx.t.run((c) =>
-        c.db.get("bookings", bookingId),
-      );
-      expect(flaggedBooking).toMatchObject({
+      expect(
+        await applyTaskResult(ctx, second._id, true, "harassment"),
+      ).toEqual({ applied: true });
+      await expDoc(ctx, "bookings", bookingId, {
         moderationStatus: "flagged",
         moderationCategory: "harassment",
-        moderationTaskId: secondTask._id,
+        moderationTaskId: second._id,
       });
-      const audits = await auditActions(ctx.t, organizationId);
       expect(
-        audits.find(
-          (row) =>
-            row.action === "moderation.flagged" &&
-            row.targetType === "booking" &&
-            row.targetId === targetId,
-        ),
+        await findAudit(ctx, org, "moderation.flagged", targetId, "booking"),
       ).toMatchObject({ details: "categories=harassment" });
     });
   });
 
   test("failure retries increment attempts with backoff and terminal failure marks target failed with audit", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx, "Failure Moderation Lab");
-      const { resourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
-        {
-          organizationId,
-          name: "Retry Resource",
-          category: "machine",
-          type: "laser",
-          description: "Retry",
-          quantityTotal: 1,
-        },
-      );
-      const tasks = await moderationTasksFor(
-        ctx.t,
+    await withQueueOrg("Failure Moderation Lab", async (ctx, org) => {
+      const resId = await makeRes(ctx, org, {
+        name: "Retry Resource",
+        description: "Retry",
+      });
+      const task = await firstTask(
+        ctx,
         "catalogResource",
-        resourceId,
+        resId,
+        "resource task",
       );
-      const task = requireRow(tasks[0], "resource task");
-      const loaded = await ctx.t.query(
-        internal.content.moderationQueue.getModerationTask,
-        { taskId: task._id },
-      );
-      expect(loaded).toMatchObject({ _id: task._id, status: "pending" });
+      expect(await getTask(ctx, task._id)).toMatchObject({
+        _id: task._id,
+        status: "pending",
+      });
+      expect(
+        (
+          await ctx.t.query(
+            internal.content.moderationQueue.getDueModerationTasks,
+            { now: Date.now() + 1000 },
+          )
+        ).map((r) => r._id),
+      ).toContain(task._id);
 
-      const due = await ctx.t.query(
-        internal.content.moderationQueue.getDueModerationTasks,
-        { now: Date.now() + 1000 },
-      );
-      expect(due.map((row) => row._id)).toContain(task._id);
-
-      const beforeFirst = Date.now();
-      const first = await recordFailure(ctx, task._id, "first failure");
-      expect(first).toEqual({ attempts: 1, status: "pending" });
-      const afterFirst = await ctx.t.query(
-        internal.content.moderationQueue.getModerationTask,
-        { taskId: task._id },
-      );
-      expect(afterFirst).toMatchObject({
+      const t1 = Date.now();
+      expect(await recordFailure(ctx, task._id, "first failure")).toEqual({
+        attempts: 1,
+        status: "pending",
+      });
+      const after1 = await getTask(ctx, task._id);
+      expect(after1).toMatchObject({
         attempts: 1,
         status: "pending",
         lastError: "first failure",
       });
-      expect(afterFirst?.leaseUntil).toBeUndefined();
-      expect(afterFirst?.nextAttemptAt).toBeGreaterThanOrEqual(
-        beforeFirst + 30_000,
-      );
+      expect(after1?.leaseUntil).toBeUndefined();
+      expect(after1?.nextAttemptAt).toBeGreaterThanOrEqual(t1 + 30_000);
 
-      const beforeSecond = Date.now();
-      const second = await recordFailure(ctx, task._id, "second failure");
-      expect(second).toEqual({ attempts: 2, status: "pending" });
-      const afterSecond = await ctx.t.query(
-        internal.content.moderationQueue.getModerationTask,
-        { taskId: task._id },
-      );
-      expect(afterSecond).toMatchObject({
+      const t2 = Date.now();
+      expect(await recordFailure(ctx, task._id, "second failure")).toEqual({
+        attempts: 2,
+        status: "pending",
+      });
+      const after2 = await getTask(ctx, task._id);
+      expect(after2).toMatchObject({
         attempts: 2,
         status: "pending",
         lastError: "second failure",
       });
-      expect(afterSecond?.leaseUntil).toBeUndefined();
-      expect(afterSecond?.nextAttemptAt).toBeGreaterThanOrEqual(
-        beforeSecond + 120_000,
-      );
+      expect(after2?.leaseUntil).toBeUndefined();
+      expect(after2?.nextAttemptAt).toBeGreaterThanOrEqual(t2 + 120_000);
 
-      const longError = "e".repeat(600);
-      const third = await recordFailure(ctx, task._id, longError);
-      expect(third).toEqual({ attempts: 3, status: "failed" });
-      const afterThird = await ctx.t.query(
-        internal.content.moderationQueue.getModerationTask,
-        { taskId: task._id },
-      );
-      expect(afterThird).toMatchObject({
+      expect(await recordFailure(ctx, task._id, "e".repeat(600))).toEqual({
+        attempts: 3,
+        status: "failed",
+      });
+      const after3 = await getTask(ctx, task._id);
+      expect(after3).toMatchObject({
         attempts: 3,
         status: "failed",
         texts: [],
       });
-      expect(afterThird?.lastError).toHaveLength(500);
-      expect(afterThird?.leaseUntil).toBeUndefined();
+      expect(after3?.lastError).toHaveLength(500);
+      expect(after3?.leaseUntil).toBeUndefined();
 
-      // Non-pending task is ignored (and requires no lease).
-      const extra = await ctx.t.mutation(
-        internal.content.moderationQueue.recordModerationFailure,
-        { taskId: task._id, error: "ignored", leaseUntil: 0 },
-      );
-      expect(extra).toEqual({ attempts: 3, status: "failed" });
+      expect(await recFail(ctx, task._id, "ignored", 0)).toEqual({
+        attempts: 3,
+        status: "failed",
+      });
+      expect(
+        (
+          await ctx.t.query(
+            internal.content.moderationQueue.getDueModerationTasks,
+            { now: Date.now() + 1_000_000 },
+          )
+        ).map((r) => r._id),
+      ).not.toContain(task._id);
 
-      // Failed tasks are not returned as due.
-      const dueAfter = await ctx.t.query(
-        internal.content.moderationQueue.getDueModerationTasks,
-        { now: Date.now() + 1_000_000 },
-      );
-      expect(dueAfter.map((row) => row._id)).not.toContain(task._id);
-
-      // Target is marked failed (hidden) and audited with truncated error only.
-      const target = await ctx.t.run((c) =>
-        c.db.get("catalogResources", resourceId),
-      );
-      expect(target).toMatchObject({
+      const target = await expDoc(ctx, "catalogResources", resId, {
         moderationStatus: "failed",
         moderationTaskId: task._id,
       });
       expect(target?.moderationCategory).toBeUndefined();
-      const audits = await auditActions(ctx.t, organizationId);
-      const failureAudit = audits.find(
-        (row) =>
-          row.action === "moderation.failed" &&
-          row.targetType === "catalogResource" &&
-          row.targetId === resourceId,
+      const failureAudit = await findAudit(
+        ctx,
+        org,
+        "moderation.failed",
+        resId,
+        "catalogResource",
       );
       expect(failureAudit).toBeDefined();
       expect(failureAudit?.details?.startsWith("error=")).toBe(true);
@@ -921,117 +787,69 @@ describe("Phase 7 queued server-side text moderation", () => {
   });
 
   test("without an OpenAI key moderation queues fail-closed (pending hidden) and worker records failure", async () => {
-    await withEnv(
-      {
-        OPENAI_API_KEY: undefined,
-        ALLOW_UNMODERATED_FILES: undefined,
-        ALLOW_UNMODERATED_TEXT: undefined,
-      },
-      async () => {
-        const ctx = await setupUsers();
-        const organizationId = await setupOrg(ctx, "No Key Moderation Lab");
-        const eventTypeId = await createEventType(ctx, organizationId, {
-          name: "Unmoderated Workshop",
-          slug: "unmoderated-workshop",
-        });
-        const tasks = await moderationTasksFor(ctx.t, "eventType", eventTypeId);
-        expect(tasks).toHaveLength(1);
-        expect(tasks[0]).toMatchObject({ status: "pending" });
-        const doc = await ctx.t.run((c) => c.db.get("eventTypes", eventTypeId));
-        expect(doc).toMatchObject({
-          moderationStatus: "pending",
-          moderationTaskId: tasks[0]?._id,
-        });
-        expect(
-          await ctx.t.query(api.publishing.discovery.listPublicEventTypes, {}),
-        ).toEqual([]);
-        expect(
-          await ctx.t.query(api.publishing.discovery.getPublicEventType, {
-            slug: "unmoderated-workshop",
-          }),
-        ).toBeNull();
+    await withEnv({ ...Q_ENV, OPENAI_API_KEY: undefined }, async () => {
+      const ctx = await setupUsers();
+      const org = await setupOrg(ctx, "No Key Moderation Lab");
+      const evId = await makeEvent(ctx, org, {
+        name: "Unmoderated Workshop",
+        slug: "unmoderated-workshop",
+      });
+      const tasks = await tasksFor(ctx.t, "eventType", evId);
+      expect(tasks).toHaveLength(1);
+      expect(tasks[0]).toMatchObject({ status: "pending" });
+      await expDoc(ctx, "eventTypes", evId, {
+        moderationStatus: "pending",
+        moderationTaskId: tasks[0]?._id,
+      });
+      expect(await listPub(ctx)).toEqual([]);
+      expect(await getPub(ctx, "unmoderated-workshop")).toBeNull();
 
-        // Worker fails closed without network: missing key is a retryable
-        // failure, not a clean result.
-        const task = requireRow(tasks[0], "task");
-        await ctx.t.run((c) =>
-          c.db.patch("moderationTasks", task._id, {
-            nextAttemptAt: Date.now() - 1000,
-          }),
-        );
-        const result = await ctx.t.action(
+      const task = reqRow(tasks[0], "task");
+      await patchDue(ctx, task._id);
+      expect(
+        await ctx.t.action(
           internal.content.moderationQueue.processDueModerationTasks,
           { now: Date.now() + 1000 },
-        );
-        expect(result).toEqual({ processed: 0, skipped: 0, errors: 1 });
-        const taskAfter = await ctx.t.query(
-          internal.content.moderationQueue.getModerationTask,
-          { taskId: task._id },
-        );
-        expect(taskAfter).toMatchObject({
-          status: "pending",
-          attempts: 1,
-          lastError: "OPENAI_API_KEY is not configured",
-        });
-        const targetAfter = await ctx.t.run((c) =>
-          c.db.get("eventTypes", eventTypeId),
-        );
-        expect(targetAfter?.moderationStatus).toBe("pending");
-      },
-    );
+        ),
+      ).toEqual({ processed: 0, skipped: 0, errors: 1 });
+      expect(await getTask(ctx, task._id)).toMatchObject({
+        status: "pending",
+        attempts: 1,
+        lastError: "OPENAI_API_KEY is not configured",
+      });
+      await expDoc(ctx, "eventTypes", evId, { moderationStatus: "pending" });
+    });
   });
 
   test("ALLOW_UNMODERATED_TEXT=true is the only text bypass; ALLOW_UNMODERATED_FILES does not bypass text", async () => {
-    await withEnv(
-      {
-        OPENAI_API_KEY: "test-key",
-        ALLOW_UNMODERATED_FILES: "true",
-        ALLOW_UNMODERATED_TEXT: undefined,
-      },
-      async () => {
-        const ctx = await setupUsers();
-        const organizationId = await setupOrg(ctx, "File Flag Moderation Lab");
-        const eventTypeId = await createEventType(ctx, organizationId, {
-          name: "File Flag Workshop",
-          slug: "file-flag-workshop",
-        });
-        const tasks = await moderationTasksFor(ctx.t, "eventType", eventTypeId);
-        expect(tasks).toHaveLength(1);
-        const doc = await ctx.t.run((c) => c.db.get("eventTypes", eventTypeId));
-        expect(doc).toMatchObject({ moderationStatus: "pending" });
-        expect(
-          await ctx.t.query(api.publishing.discovery.listPublicEventTypes, {}),
-        ).toEqual([]);
-      },
-    );
+    await withEnv({ ...Q_ENV, ALLOW_UNMODERATED_FILES: "true" }, async () => {
+      const ctx = await setupUsers();
+      const org = await setupOrg(ctx, "File Flag Moderation Lab");
+      const evId = await makeEvent(ctx, org, {
+        name: "File Flag Workshop",
+        slug: "file-flag-workshop",
+      });
+      expect(await tasksFor(ctx.t, "eventType", evId)).toHaveLength(1);
+      await expDoc(ctx, "eventTypes", evId, { moderationStatus: "pending" });
+      expect(await listPub(ctx)).toEqual([]);
+    });
 
-    await withEnv(
-      {
-        OPENAI_API_KEY: "test-key",
-        ALLOW_UNMODERATED_FILES: undefined,
-        ALLOW_UNMODERATED_TEXT: "true",
-      },
-      async () => {
-        const ctx = await setupUsers();
-        const organizationId = await setupOrg(ctx, "Bypass Moderation Lab");
-        const eventTypeId = await createEventType(ctx, organizationId, {
-          name: "Bypassed Workshop",
-          slug: "bypassed-workshop",
-        });
-        const tasks = await moderationTasksFor(ctx.t, "eventType", eventTypeId);
-        expect(tasks).toEqual([]);
-        const doc = await ctx.t.run((c) => c.db.get("eventTypes", eventTypeId));
-        expect(doc).toMatchObject({ moderationStatus: "clean" });
-        expect(doc?.moderationTaskId).toBeUndefined();
-        const publicList = await ctx.t.query(
-          api.publishing.discovery.listPublicEventTypes,
-          {},
-        );
-        expect(publicList.map((row) => row.slug)).toEqual([
-          "bypassed-workshop",
-        ]);
-      },
-    );
+    await withEnv({ ...Q_ENV, ALLOW_UNMODERATED_TEXT: "true" }, async () => {
+      const ctx = await setupUsers();
+      const org = await setupOrg(ctx, "Bypass Moderation Lab");
+      const evId = await makeEvent(ctx, org, {
+        name: "Bypassed Workshop",
+        slug: "bypassed-workshop",
+      });
+      expect(await tasksFor(ctx.t, "eventType", evId)).toEqual([]);
+      const doc = await expDoc(ctx, "eventTypes", evId, {
+        moderationStatus: "clean",
+      });
+      expect(doc?.moderationTaskId).toBeUndefined();
+      expect((await listPub(ctx)).map((r) => r.slug)).toEqual([
+        "bypassed-workshop",
+      ]);
+    });
   });
 
   test("queue text bounds fail closed and content mutations reject oversized fields", async () => {
@@ -1043,11 +861,7 @@ describe("Phase 7 queued server-side text moderation", () => {
     );
     expect(() =>
       normalizeModerationTexts([
-        "x".repeat(10_000),
-        "x".repeat(10_000),
-        "x".repeat(10_000),
-        "x".repeat(10_000),
-        "x".repeat(10_000),
+        ...Array.from({ length: 5 }, () => "x".repeat(10_000)),
         "x",
       ]),
     ).toThrow(/at most 50000 characters in total/);
@@ -1055,205 +869,159 @@ describe("Phase 7 queued server-side text moderation", () => {
       normalizeModerationTexts(["x".repeat(10_000), "  ", " ok "]),
     ).toEqual(["x".repeat(10_000), "ok"]);
 
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx, "Bounds Moderation Lab");
+    await withQueueOrg("Bounds Moderation Lab", async (ctx, org) => {
+      const badEventCases: Array<
+        [
+          {
+            name: string;
+            slug: string;
+            description: string;
+            category?: string;
+            tags?: string[];
+            requirements?: string[];
+          },
+          RegExp,
+        ]
+      > = [
+        [
+          { name: "n".repeat(201), slug: "too-long-name", description: "ok" },
+          /name must be at most 200/,
+        ],
+        [
+          {
+            name: "Long Desc",
+            slug: "too-long-desc",
+            description: "d".repeat(5001),
+          },
+          /description must be at most 5000/,
+        ],
+        [
+          {
+            name: "Long Cat",
+            slug: "too-long-cat",
+            description: "ok",
+            category: "c".repeat(101),
+          },
+          /category must be at most 100/,
+        ],
+        [
+          {
+            name: "Too Many Tags",
+            slug: "too-many-tags",
+            description: "ok",
+            tags: Array.from({ length: 21 }, (_, i) => `tag${i}`),
+          },
+          /tags must contain at most 20/,
+        ],
+        [
+          {
+            name: "Long Tag",
+            slug: "long-tag",
+            description: "ok",
+            tags: ["t".repeat(51)],
+          },
+          /each tag must be at most 50/,
+        ],
+        [
+          {
+            name: "Too Many Requirements",
+            slug: "too-many-requirements",
+            description: "ok",
+            requirements: Array.from({ length: 21 }, (_, i) => `req${i}`),
+          },
+          /requirements must contain at most 20/,
+        ],
+        [
+          {
+            name: "Long Requirement",
+            slug: "long-requirement",
+            description: "ok",
+            requirements: ["r".repeat(501)],
+          },
+          /each requirement must be at most 500/,
+        ],
+      ];
+      for (const [extra, pat] of badEventCases) {
+        await expect(
+          ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
+            organizationId: org,
+            timeZone: "Asia/Manila",
+            durationMinutes: 60,
+            capacity: 5,
+            ...extra,
+          }),
+        ).rejects.toThrow(pat);
+      }
 
-      const baseEvent = {
-        organizationId,
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-      };
-      await expect(
-        ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
-          ...baseEvent,
-          name: "n".repeat(201),
-          slug: "too-long-name",
-          description: "ok",
-        }),
-      ).rejects.toThrow(/name must be at most 200/);
-      await expect(
-        ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
-          ...baseEvent,
-          name: "Long Desc",
-          slug: "too-long-desc",
-          description: "d".repeat(5001),
-        }),
-      ).rejects.toThrow(/description must be at most 5000/);
-      await expect(
-        ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
-          ...baseEvent,
-          name: "Long Cat",
-          slug: "too-long-cat",
-          description: "ok",
-          category: "c".repeat(101),
-        }),
-      ).rejects.toThrow(/category must be at most 100/);
-      await expect(
-        ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
-          ...baseEvent,
-          name: "Too Many Tags",
-          slug: "too-many-tags",
-          description: "ok",
-          tags: Array.from({ length: 21 }, (_, i) => `tag${i}`),
-        }),
-      ).rejects.toThrow(/tags must contain at most 20/);
-      await expect(
-        ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
-          ...baseEvent,
-          name: "Long Tag",
-          slug: "long-tag",
-          description: "ok",
-          tags: ["t".repeat(51)],
-        }),
-      ).rejects.toThrow(/each tag must be at most 50/);
-      await expect(
-        ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
-          ...baseEvent,
-          name: "Too Many Requirements",
-          slug: "too-many-requirements",
-          description: "ok",
-          requirements: Array.from({ length: 21 }, (_, i) => `req${i}`),
-        }),
-      ).rejects.toThrow(/requirements must contain at most 20/);
-      await expect(
-        ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
-          ...baseEvent,
-          name: "Long Requirement",
-          slug: "long-requirement",
-          description: "ok",
-          requirements: ["r".repeat(501)],
-        }),
-      ).rejects.toThrow(/each requirement must be at most 500/);
+      const evId = await createEventType(ctx, org, {
+        name: "N".repeat(200),
+        slug: "max-bound-event",
+        description: "D".repeat(5000),
+      });
+      const evTasks = await tasksFor(ctx.t, "eventType", evId);
+      expect(evTasks[0]?.texts[0]).toHaveLength(200);
+      expect(evTasks[0]?.texts[1]).toHaveLength(5000);
 
-      // Valid max-bound text is stored and queued untruncated.
-      const maxName = "N".repeat(200);
-      const maxDescription = "D".repeat(5000);
-      const { eventTypeId } = await ctx.tMaker.mutation(
-        api.events.eventTypes.createEventType,
-        {
-          ...baseEvent,
-          name: maxName,
-          slug: "max-bound-event",
-          description: maxDescription,
-        },
-      );
-      const eventTasks = await moderationTasksFor(
-        ctx.t,
-        "eventType",
-        eventTypeId,
-      );
-      expect(eventTasks[0]?.texts[0]).toHaveLength(200);
-      expect(eventTasks[0]?.texts[1]).toHaveLength(5000);
+      for (const [ov, pat] of [
+        [{ name: "n".repeat(201) }, /name must be at most 200/],
+        [
+          { name: "ok", category: "c".repeat(101) },
+          /category must be at most 100/,
+        ],
+        [{ name: "ok", type: "t".repeat(101) }, /type must be at most 100/],
+        [
+          { name: "ok", description: "d".repeat(5001) },
+          /description must be at most 5000/,
+        ],
+      ] as const) {
+        await expect(makeRes(ctx, org, ov)).rejects.toThrow(pat);
+      }
 
-      const baseResource = {
-        organizationId,
-        category: "machine",
-        type: "laser",
-        description: "ok",
-        quantityTotal: 1,
-      };
-      await expect(
-        ctx.tMaker.mutation(api.catalog.resources.createResource, {
-          ...baseResource,
-          name: "n".repeat(201),
-        }),
-      ).rejects.toThrow(/name must be at most 200/);
-      await expect(
-        ctx.tMaker.mutation(api.catalog.resources.createResource, {
-          ...baseResource,
-          name: "ok",
-          category: "c".repeat(101),
-        }),
-      ).rejects.toThrow(/category must be at most 100/);
-      await expect(
-        ctx.tMaker.mutation(api.catalog.resources.createResource, {
-          ...baseResource,
-          name: "ok",
-          type: "t".repeat(101),
-        }),
-      ).rejects.toThrow(/type must be at most 100/);
-      await expect(
-        ctx.tMaker.mutation(api.catalog.resources.createResource, {
-          ...baseResource,
-          name: "ok",
-          description: "d".repeat(5001),
-        }),
-      ).rejects.toThrow(/description must be at most 5000/);
+      for (const [ov, pat] of [
+        [{ name: "n".repeat(201) }, /name must be at most 200/],
+        [
+          { name: "ok", category: "c".repeat(101) },
+          /category must be at most 100/,
+        ],
+        [{ name: "ok", unit: "u".repeat(51) }, /unit must be at most 50/],
+        [{ name: "ok", color: "c".repeat(101) }, /color must be at most 100/],
+      ] as const) {
+        await expect(makeMat(ctx, org, ov)).rejects.toThrow(pat);
+      }
 
-      const baseMaterial = {
-        organizationId,
-        category: "Filament",
-        unit: "g",
-        initialStockMilli: 1000,
-      };
-      await expect(
-        ctx.tMaker.mutation(api.catalog.materials.createMaterial, {
-          ...baseMaterial,
-          name: "n".repeat(201),
-        }),
-      ).rejects.toThrow(/name must be at most 200/);
-      await expect(
-        ctx.tMaker.mutation(api.catalog.materials.createMaterial, {
-          ...baseMaterial,
-          name: "ok",
-          category: "c".repeat(101),
-        }),
-      ).rejects.toThrow(/category must be at most 100/);
-      await expect(
-        ctx.tMaker.mutation(api.catalog.materials.createMaterial, {
-          ...baseMaterial,
-          name: "ok",
-          unit: "u".repeat(51),
-        }),
-      ).rejects.toThrow(/unit must be at most 50/);
-      await expect(
-        ctx.tMaker.mutation(api.catalog.materials.createMaterial, {
-          ...baseMaterial,
-          name: "ok",
-          color: "c".repeat(101),
-        }),
-      ).rejects.toThrow(/color must be at most 100/);
-
-      const baseBooking = {
-        organizationId,
+      const baseB = {
+        organizationId: org,
         kind: "resource_booking" as const,
         description: "ok",
         lines: [],
       };
-      await expect(
-        ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
-          ...baseBooking,
-          title: "t".repeat(201),
-        }),
-      ).rejects.toThrow(/title must be at most 200/);
-      await expect(
-        ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
-          ...baseBooking,
-          title: "ok",
-          description: "d".repeat(5001),
-        }),
-      ).rejects.toThrow(/description must be at most 5000/);
-      await expect(
-        ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
-          ...baseBooking,
-          title: "ok",
-          notes: "n".repeat(5001),
-        }),
-      ).rejects.toThrow(/notes must be at most 5000/);
-      await expect(
-        ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
-          ...baseBooking,
-          title: "ok",
-          formResponses: "f".repeat(10_001),
-        }),
-      ).rejects.toThrow(/formResponses must be at most 10000/);
+      for (const [ov, pat] of [
+        [{ title: "t".repeat(201) }, /title must be at most 200/],
+        [
+          { title: "ok", description: "d".repeat(5001) },
+          /description must be at most 5000/,
+        ],
+        [
+          { title: "ok", notes: "n".repeat(5001) },
+          /notes must be at most 5000/,
+        ],
+        [
+          { title: "ok", formResponses: "f".repeat(10_001) },
+          /formResponses must be at most 10000/,
+        ],
+      ] as const) {
+        await expect(
+          ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+            ...baseB,
+            ...ov,
+          }),
+        ).rejects.toThrow(pat);
+      }
 
       await expect(
         ctx.tHarley.mutation(api.bookings.bookings.createBookingFromService, {
-          organizationId,
-          eventTypeId,
+          organizationId: org,
+          eventTypeId: evId,
           name: "n".repeat(201),
           description: "ok",
           notes: "ok",
@@ -1262,133 +1030,68 @@ describe("Phase 7 queued server-side text moderation", () => {
           pricing: "Default",
           booking: {
             startTime: nextMonday9am(),
-            endTime: nextMonday9am() + HOUR,
+            endTime: nextMonday9am() + HOUR_MS,
           },
         }),
       ).rejects.toThrow(/name must be at most 200/);
 
       const { bookingId } = await ctx.tHarley.mutation(
         api.bookings.bookings.createBooking,
-        { ...baseBooking, title: "Editable" },
+        { ...baseB, title: "Editable" },
       );
-      await expect(
-        ctx.tHarley.mutation(api.bookings.bookings.updateBookingDetails, {
-          organizationId,
-          bookingId,
-          title: "t".repeat(201),
-        }),
-      ).rejects.toThrow(/title must be at most 200/);
-      await expect(
-        ctx.tHarley.mutation(api.bookings.bookings.updateBookingDetails, {
-          organizationId,
-          bookingId,
-          description: "d".repeat(5001),
-        }),
-      ).rejects.toThrow(/description must be at most 5000/);
-      await expect(
-        ctx.tHarley.mutation(api.bookings.bookings.updateBookingDetails, {
-          organizationId,
-          bookingId,
-          notes: "n".repeat(5001),
-        }),
-      ).rejects.toThrow(/notes must be at most 5000/);
-      await expect(
-        ctx.tHarley.mutation(api.bookings.bookings.updateBookingDetails, {
-          organizationId,
-          bookingId,
-          formResponses: "f".repeat(10_001),
-        }),
-      ).rejects.toThrow(/formResponses must be at most 10000/);
+      for (const [ov, pat] of [
+        [{ title: "t".repeat(201) }, /title must be at most 200/],
+        [{ description: "d".repeat(5001) }, /description must be at most 5000/],
+        [{ notes: "n".repeat(5001) }, /notes must be at most 5000/],
+        [
+          { formResponses: "f".repeat(10_001) },
+          /formResponses must be at most 10000/,
+        ],
+      ] as const) {
+        await expect(
+          ctx.tHarley.mutation(api.bookings.bookings.updateBookingDetails, {
+            organizationId: org,
+            bookingId,
+            ...ov,
+          }),
+        ).rejects.toThrow(pat);
+      }
     });
   });
 
   test("lease claim prevents duplicate execution and stale leases are rejected", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx, "Lease Moderation Lab");
-      const { resourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
-        {
-          organizationId,
-          name: "Lease Resource",
-          category: "machine",
-          type: "laser",
-          description: "lease test",
-          quantityTotal: 1,
-        },
-      );
-      const tasks = await moderationTasksFor(
-        ctx.t,
-        "catalogResource",
-        resourceId,
-      );
-      const task = requireRow(tasks[0], "lease task");
-
+    await withQueueOrg("Lease Moderation Lab", async (ctx, org) => {
+      const resId = await makeRes(ctx, org, {
+        name: "Lease Resource",
+        description: "lease test",
+      });
+      const task = await firstTask(ctx, "catalogResource", resId, "lease task");
       const now = Date.now() + 10_000;
-      const first = await ctx.t.mutation(
-        internal.content.moderationQueue.claimModerationTask,
-        { taskId: task._id, now, leaseMs: 60_000 },
-      );
+      const first = await claim(ctx, task._id, now);
       expect(first.claimed).toBe(true);
       if (!first.claimed) throw new Error("first claim failed");
       expect(first.leaseUntil).toBe(now + 60_000);
       expect(first.task.leaseUntil).toBe(first.leaseUntil);
 
-      const duplicate = await ctx.t.mutation(
-        internal.content.moderationQueue.claimModerationTask,
-        { taskId: task._id, now: now + 1000, leaseMs: 60_000 },
+      expect((await claim(ctx, task._id, now + 1000)).claimed).toBe(false);
+      expect((await claim(ctx, task._id, first.leaseUntil - 1)).claimed).toBe(
+        false,
       );
-      expect(duplicate.claimed).toBe(false);
 
-      const notYetExpired = await ctx.t.mutation(
-        internal.content.moderationQueue.claimModerationTask,
-        { taskId: task._id, now: first.leaseUntil - 1, leaseMs: 60_000 },
-      );
-      expect(notYetExpired.claimed).toBe(false);
-
-      const reclaimed = await ctx.t.mutation(
-        internal.content.moderationQueue.claimModerationTask,
-        { taskId: task._id, now: first.leaseUntil, leaseMs: 60_000 },
-      );
+      const reclaimed = await claim(ctx, task._id, first.leaseUntil);
       expect(reclaimed.claimed).toBe(true);
       if (!reclaimed.claimed) throw new Error("reclaim failed");
 
       await expect(
-        ctx.t.mutation(
-          internal.content.moderationQueue.applyModerationTaskResult,
-          {
-            taskId: task._id,
-            flagged: false,
-            categories: "",
-            leaseUntil: first.leaseUntil,
-          },
-        ),
+        applyRes(ctx, task._id, false, "", first.leaseUntil),
       ).rejects.toThrow(/stale/);
       await expect(
-        ctx.t.mutation(
-          internal.content.moderationQueue.recordModerationFailure,
-          {
-            taskId: task._id,
-            error: "stale failure",
-            leaseUntil: first.leaseUntil,
-          },
-        ),
+        recFail(ctx, task._id, "stale failure", first.leaseUntil),
       ).rejects.toThrow(/stale/);
-
-      const applied = await ctx.t.mutation(
-        internal.content.moderationQueue.applyModerationTaskResult,
-        {
-          taskId: task._id,
-          flagged: false,
-          categories: "",
-          leaseUntil: reclaimed.leaseUntil,
-        },
-      );
-      expect(applied).toEqual({ applied: true });
-      const taskAfter = await ctx.t.query(
-        internal.content.moderationQueue.getModerationTask,
-        { taskId: task._id },
-      );
+      expect(
+        await applyRes(ctx, task._id, false, "", reclaimed.leaseUntil),
+      ).toEqual({ applied: true });
+      const taskAfter = await getTask(ctx, task._id);
       expect(taskAfter).toMatchObject({
         status: "clean",
         texts: [],
@@ -1400,33 +1103,23 @@ describe("Phase 7 queued server-side text moderation", () => {
   });
 
   test("supersede is bounded to pending+50 failed tasks and clears texts", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx, "Supersede Moderation Lab");
-      const { resourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
-        {
-          organizationId,
-          name: "Supersede Resource",
-          category: "machine",
-          type: "laser",
-          description: "first",
-          quantityTotal: 1,
-        },
-      );
-      const targetId = resourceId as string;
-      const initialTasks = await moderationTasksFor(
-        ctx.t,
+    await withQueueOrg("Supersede Moderation Lab", async (ctx, org) => {
+      const resId = await makeRes(ctx, org, {
+        name: "Supersede Resource",
+        description: "first",
+      });
+      const pending = await firstTask(
+        ctx,
         "catalogResource",
-        targetId,
+        resId,
+        "initial pending task",
       );
-      const pendingTask = requireRow(initialTasks[0], "initial pending task");
       await ctx.t.run(async (c) => {
         for (let i = 0; i < 55; i++) {
           await c.db.insert("moderationTasks", {
-            organizationId,
+            organizationId: org,
             targetType: "catalogResource",
-            targetId,
+            targetId: resId,
             texts: [`failed ${i}`],
             status: "failed",
             attempts: 3,
@@ -1435,163 +1128,103 @@ describe("Phase 7 queued server-side text moderation", () => {
         }
       });
 
-      await ctx.tMaker.mutation(api.catalog.resources.updateResource, {
-        organizationId,
-        resourceId,
-        description: "second",
-      });
-      const tasks = await moderationTasksFor(
-        ctx.t,
-        "catalogResource",
-        targetId,
-      );
-      const oldPending = requireRow(
-        tasks.find((t) => t._id === pendingTask._id),
-        "old pending task",
-      );
-      expect(oldPending.status).toBe("superseded");
-      expect(oldPending.texts).toEqual([]);
-      const supersededFailed = tasks.filter(
-        (t) => t.status === "superseded" && t.texts.length === 0,
-      );
-      expect(supersededFailed.length).toBe(51);
+      await updRes(ctx, org, resId, { description: "second" });
+      const tasks = await tasksFor(ctx.t, "catalogResource", resId);
+      expect(
+        reqRow(
+          tasks.find((t) => t._id === pending._id),
+          "old pending task",
+        ),
+      ).toMatchObject({ status: "superseded", texts: [] });
+      expect(
+        tasks.filter((t) => t.status === "superseded" && t.texts.length === 0)
+          .length,
+      ).toBe(51);
       expect(tasks.filter((t) => t.status === "failed")).toHaveLength(5);
       expect(tasks.filter((t) => t.status === "pending")).toHaveLength(1);
     });
   });
 
   test("purgeModerationTasks deletes only old terminal tasks", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx, "Purge Moderation Lab");
-      await ctx.t.run(async (c) => {
-        for (const status of [
-          "clean",
-          "flagged",
-          "failed",
-          "superseded",
-          "pending",
-        ] as const) {
-          await c.db.insert("moderationTasks", {
-            organizationId,
-            targetType: "catalogResource",
-            targetId: `target-${status}`,
-            texts: [],
-            status,
-            attempts: status === "failed" ? 3 : 0,
-            nextAttemptAt: Date.now(),
-          });
-        }
-      });
+    await withQueueOrg("Purge Moderation Lab", async (ctx, org) => {
+      for (const status of [
+        "clean",
+        "flagged",
+        "failed",
+        "superseded",
+        "pending",
+      ] as const) {
+        await insertModerationTask(ctx, {
+          organizationId: org,
+          targetType: "catalogResource",
+          targetId: `target-${status}`,
+          status,
+          attempts: status === "failed" ? 3 : 0,
+          nextAttemptAt: Date.now(),
+        });
+      }
       vi.advanceTimersByTime(5);
-      const purged = await ctx.t.mutation(
-        internal.content.moderationQueue.purgeModerationTasks,
-        { maxAgeMs: 0, limit: 100 },
-      );
-      expect(purged).toEqual({ deleted: 4 });
+      expect(
+        await ctx.t.mutation(
+          internal.content.moderationQueue.purgeModerationTasks,
+          { maxAgeMs: 0, limit: 100 },
+        ),
+      ).toEqual({ deleted: 4 });
       const remaining = await ctx.t.run((c) =>
         c.db.query("moderationTasks").collect(),
       );
       expect(remaining).toHaveLength(1);
       expect(remaining[0]?.status).toBe("pending");
-      const purgedFresh = await ctx.t.mutation(
-        internal.content.moderationQueue.purgeModerationTasks,
-        { maxAgeMs: 60_000, limit: 100 },
-      );
-      expect(purgedFresh).toEqual({ deleted: 0 });
+      expect(
+        await ctx.t.mutation(
+          internal.content.moderationQueue.purgeModerationTasks,
+          { maxAgeMs: 60_000, limit: 100 },
+        ),
+      ).toEqual({ deleted: 0 });
     });
   });
 
   test("retryTargetModeration enforces staff/org/state, rebuilds texts, schedules and audits", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx, "Retry Moderation Lab");
+    await withQueueOrg("Retry Moderation Lab", async (ctx, org) => {
       const otherOrg = await createOrg(ctx, "Retry Other Org");
-      const { resourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
-        {
-          organizationId,
-          name: "Retry Resource",
-          category: "machine",
-          type: "laser",
-          description: "Retry",
-          quantityTotal: 1,
-        },
-      );
-      const tasks = await moderationTasksFor(
-        ctx.t,
-        "catalogResource",
-        resourceId,
-      );
-      const task = requireRow(tasks[0], "retry task");
-      await recordFailure(ctx, task._id, "boom 1");
-      await recordFailure(ctx, task._id, "boom 2");
-      const terminal = await recordFailure(ctx, task._id, "boom 3");
-      expect(terminal).toEqual({ attempts: 3, status: "failed" });
+      const resId = await makeRes(ctx, org, {
+        name: "Retry Resource",
+        description: "Retry",
+      });
+      const task = await firstTask(ctx, "catalogResource", resId, "retry task");
+      expect(await failThree(ctx, task._id, "boom")).toEqual({
+        attempts: 3,
+        status: "failed",
+      });
 
-      const failedTarget = await ctx.t.run((c) =>
-        c.db.get("catalogResources", resourceId),
+      await expDoc(ctx, "catalogResources", resId, {
+        moderationStatus: "failed",
+      });
+      expect(await listRes(ctx.tHarley, org)).toEqual([]);
+      await expect(getRes(ctx.tHarley, org, resId)).rejects.toThrow(
+        /not available/,
       );
-      expect(failedTarget).toMatchObject({ moderationStatus: "failed" });
-      expect(
-        await ctx.tHarley.query(api.catalog.resources.listResources, {
-          organizationId,
-        }),
-      ).toEqual([]);
       await expect(
-        ctx.tHarley.query(api.catalog.resources.getResource, {
-          organizationId,
-          resourceId,
-        }),
-      ).rejects.toThrow(/not available/);
-
-      // Non-staff cannot retry.
-      await expect(
-        ctx.tHarley.mutation(
-          api.content.moderationQueue.retryTargetModeration,
-          {
-            organizationId,
-            targetType: "catalogResource",
-            targetId: resourceId,
-          },
-        ),
+        retryMod(ctx.tHarley, org, "catalogResource", resId),
       ).rejects.toThrow(/insufficient-role/);
 
-      // Cross-org target is rejected.
-      const { resourceId: otherResourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
-        {
-          organizationId: otherOrg,
-          name: "Other Resource",
-          category: "machine",
-          type: "laser",
-          description: "Other",
-          quantityTotal: 1,
-        },
-      );
+      const otherResId = await makeRes(ctx, otherOrg, {
+        name: "Other Resource",
+        description: "Other",
+      });
       await expect(
-        ctx.tMaker.mutation(api.content.moderationQueue.retryTargetModeration, {
-          organizationId,
-          targetType: "catalogResource",
-          targetId: otherResourceId,
-        }),
+        retryMod(ctx.tMaker, org, "catalogResource", otherResId),
       ).rejects.toThrow(/not found in this organization/);
 
-      // Rebuild texts from current target contents.
       await ctx.t.run((c) =>
-        c.db.patch("catalogResources", resourceId, {
+        c.db.patch("catalogResources", resId, {
           description: "Updated after failure",
         }),
       );
-      const retried = await ctx.tMaker.mutation(
-        api.content.moderationQueue.retryTargetModeration,
-        { organizationId, targetType: "catalogResource", targetId: resourceId },
-      );
-      expect(retried).toEqual({ taskId: task._id });
-      const retriedTask = await ctx.t.query(
-        internal.content.moderationQueue.getModerationTask,
+      expect(await retryMod(ctx.tMaker, org, "catalogResource", resId)).toEqual(
         { taskId: task._id },
       );
+      const retriedTask = await getTask(ctx, task._id);
       expect(retriedTask).toMatchObject({
         status: "pending",
         attempts: 0,
@@ -1600,68 +1233,46 @@ describe("Phase 7 queued server-side text moderation", () => {
       expect(retriedTask?.leaseUntil).toBeUndefined();
       expect(retriedTask?.lastError).toBeUndefined();
       expect(retriedTask?.categories).toBeUndefined();
-      const retriedTarget = await ctx.t.run((c) =>
-        c.db.get("catalogResources", resourceId),
-      );
-      expect(retriedTarget).toMatchObject({
-        moderationStatus: "pending",
-        moderationTaskId: task._id,
-      });
-      expect(retriedTarget?.moderationCategory).toBeUndefined();
-      const audits = await auditActions(ctx.t, organizationId);
       expect(
-        audits.find(
-          (row) =>
-            row.action === "moderation.retried" &&
-            row.targetType === "catalogResource" &&
-            row.targetId === resourceId,
+        (
+          await expDoc(ctx, "catalogResources", resId, {
+            moderationStatus: "pending",
+            moderationTaskId: task._id,
+          })
+        )?.moderationCategory,
+      ).toBeUndefined();
+      expect(
+        await findAudit(
+          ctx,
+          org,
+          "moderation.retried",
+          resId,
+          "catalogResource",
         ),
       ).toBeDefined();
 
       await applyClean(ctx, task._id);
       await expect(
-        ctx.tMaker.mutation(api.content.moderationQueue.retryTargetModeration, {
-          organizationId,
-          targetType: "catalogResource",
-          targetId: resourceId,
-        }),
+        retryMod(ctx.tMaker, org, "catalogResource", resId),
       ).rejects.toThrow(/pending or failed/);
     });
   });
 
   test("only text changes enqueue; bypass reconciles pending/flagged targets on text edits", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx, "Changed Text Lab");
-      const eventTypeId = await createEventType(ctx, organizationId, {
+    await withQueueOrg("Changed Text Lab", async (ctx, org) => {
+      const evId = await makeEvent(ctx, org, {
         name: "Changed Event",
         slug: "changed-event",
       });
-      const { resourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
-        {
-          organizationId,
-          name: "Changed Resource",
-          category: "machine",
-          type: "laser",
-          description: "first",
-          quantityTotal: 1,
-        },
-      );
-      const { materialId } = await ctx.tMaker.mutation(
-        api.catalog.materials.createMaterial,
-        {
-          organizationId,
-          name: "Changed Material",
-          category: "Filament",
-          unit: "g",
-          initialStockMilli: 1000,
-        },
-      );
+      const resId = await makeRes(ctx, org, {
+        name: "Changed Resource",
+        description: "first",
+      });
+      const matId = await makeMat(ctx, org, { name: "Changed Material" });
       const { bookingId } = await ctx.tHarley.mutation(
         api.bookings.bookings.createBooking,
         {
-          organizationId,
+          organizationId: org,
           kind: "resource_booking",
           title: "Changed Booking",
           description: "first",
@@ -1669,181 +1280,100 @@ describe("Phase 7 queued server-side text moderation", () => {
         },
       );
 
-      const eventTarget = eventTypeId as string;
-      const resourceTarget = resourceId as string;
-      const materialTarget = materialId as string;
-      const bookingTarget = bookingId as string;
-      expect(
-        await moderationTasksFor(ctx.t, "eventType", eventTarget),
-      ).toHaveLength(1);
-      expect(
-        await moderationTasksFor(ctx.t, "catalogResource", resourceTarget),
-      ).toHaveLength(1);
-      expect(
-        await moderationTasksFor(ctx.t, "catalogMaterial", materialTarget),
-      ).toHaveLength(1);
-      expect(
-        await moderationTasksFor(ctx.t, "booking", bookingTarget),
-      ).toHaveLength(1);
+      const assertTaskCounts = async (expected: number) => {
+        for (const [type, id] of [
+          ["eventType", evId],
+          ["catalogResource", resId],
+          ["catalogMaterial", matId],
+          ["booking", bookingId],
+        ] as const) {
+          expect(await tasksFor(ctx.t, type, id)).toHaveLength(expected);
+        }
+      };
+      await assertTaskCounts(1);
 
-      await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
-        organizationId,
-        eventTypeId,
-        capacity: 6,
-      });
-      await ctx.tMaker.mutation(api.catalog.resources.updateResource, {
-        organizationId,
-        resourceId,
-        status: "maintenance",
-      });
-      await ctx.tMaker.mutation(api.catalog.materials.updateMaterial, {
-        organizationId,
-        materialId,
-        unitPriceCents: 500,
-      });
+      await updEv(ctx, org, evId, { capacity: 6 });
+      await updRes(ctx, org, resId, { status: "maintenance" });
+      await updMat(ctx, org, matId, { unitPriceCents: 500 });
       await ctx.tHarley.mutation(api.bookings.bookings.updateBookingDetails, {
-        organizationId,
+        organizationId: org,
         bookingId,
         materialMode: "buy-from-lab",
       });
-      expect(
-        await moderationTasksFor(ctx.t, "eventType", eventTarget),
-      ).toHaveLength(1);
-      expect(
-        await moderationTasksFor(ctx.t, "catalogResource", resourceTarget),
-      ).toHaveLength(1);
-      expect(
-        await moderationTasksFor(ctx.t, "catalogMaterial", materialTarget),
-      ).toHaveLength(1);
-      expect(
-        await moderationTasksFor(ctx.t, "booking", bookingTarget),
-      ).toHaveLength(1);
+      await assertTaskCounts(1);
 
-      await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
-        organizationId,
-        eventTypeId,
-        description: "changed",
-      });
-      await ctx.tMaker.mutation(api.catalog.resources.updateResource, {
-        organizationId,
-        resourceId,
-        description: "changed",
-      });
-      await ctx.tMaker.mutation(api.catalog.materials.updateMaterial, {
-        organizationId,
-        materialId,
-        name: "Changed Material 2",
-      });
+      await updEv(ctx, org, evId, { description: "changed" });
+      await updRes(ctx, org, resId, { description: "changed" });
+      await updMat(ctx, org, matId, { name: "Changed Material 2" });
       await ctx.tHarley.mutation(api.bookings.bookings.updateBookingDetails, {
-        organizationId,
+        organizationId: org,
         bookingId,
         notes: "changed",
       });
-      expect(
-        await moderationTasksFor(ctx.t, "eventType", eventTarget),
-      ).toHaveLength(2);
-      expect(
-        await moderationTasksFor(ctx.t, "catalogResource", resourceTarget),
-      ).toHaveLength(2);
-      expect(
-        await moderationTasksFor(ctx.t, "catalogMaterial", materialTarget),
-      ).toHaveLength(2);
-      expect(
-        await moderationTasksFor(ctx.t, "booking", bookingTarget),
-      ).toHaveLength(2);
+      await assertTaskCounts(2);
 
-      // Bypass reconciles a pending target to clean on a text edit.
-      const previousBypass = process.env.ALLOW_UNMODERATED_TEXT;
-      process.env.ALLOW_UNMODERATED_TEXT = "true";
-      try {
-        await ctx.tMaker.mutation(api.catalog.resources.updateResource, {
-          organizationId,
-          resourceId,
-          description: "bypassed edit",
+      await withEnv({ ALLOW_UNMODERATED_TEXT: "true" }, async () => {
+        await updRes(ctx, org, resId, { description: "bypassed edit" });
+        const resTasks = await tasksFor(ctx.t, "catalogResource", resId);
+        expect(resTasks).toHaveLength(2);
+        expect(resTasks.find((t) => t.status === "pending")).toBeUndefined();
+        expect(resTasks.find((t) => t.status === "superseded")?.texts).toEqual(
+          [],
+        );
+        const cleanRes = await expDoc(ctx, "catalogResources", resId, {
+          moderationStatus: "clean",
         });
-        const resourceTasks = await moderationTasksFor(
-          ctx.t,
-          "catalogResource",
-          resourceTarget,
-        );
-        expect(resourceTasks).toHaveLength(2);
-        expect(
-          resourceTasks.find((t) => t.status === "pending"),
-        ).toBeUndefined();
-        expect(
-          resourceTasks.find((t) => t.status === "superseded")?.texts,
-        ).toEqual([]);
-        const cleanResource = await ctx.t.run((c) =>
-          c.db.get("catalogResources", resourceId),
-        );
-        expect(cleanResource).toMatchObject({ moderationStatus: "clean" });
-        expect(cleanResource?.moderationTaskId).toBeUndefined();
-        expect(cleanResource?.moderationCategory).toBeUndefined();
+        expect(cleanRes?.moderationTaskId).toBeUndefined();
+        expect(cleanRes?.moderationCategory).toBeUndefined();
 
-        // Flagged target also reconciles on a text edit under bypass.
-        const materialTasks = await moderationTasksFor(
-          ctx.t,
-          "catalogMaterial",
-          materialTarget,
+        await applyTaskResult(
+          ctx,
+          (
+            await pendTask(
+              ctx,
+              "catalogMaterial",
+              matId,
+              "pending material task",
+            )
+          )._id,
+          true,
+          "hate",
         );
-        const pendingMaterialTask = requireRow(
-          materialTasks.find((t) => t.status === "pending"),
-          "pending material task",
-        );
-        await applyTaskResult(ctx, pendingMaterialTask._id, true, "hate");
-        const flaggedMaterial = await ctx.t.run((c) =>
-          c.db.get("catalogMaterials", materialId),
-        );
-        expect(flaggedMaterial).toMatchObject({
+        await expDoc(ctx, "catalogMaterials", matId, {
           moderationStatus: "flagged",
         });
-        await ctx.tMaker.mutation(api.catalog.materials.updateMaterial, {
-          organizationId,
-          materialId,
-          color: "green",
+        await updMat(ctx, org, matId, { color: "green" });
+        const cleanMat = await expDoc(ctx, "catalogMaterials", matId, {
+          moderationStatus: "clean",
         });
-        const cleanMaterial = await ctx.t.run((c) =>
-          c.db.get("catalogMaterials", materialId),
-        );
-        expect(cleanMaterial).toMatchObject({ moderationStatus: "clean" });
-        expect(cleanMaterial?.moderationCategory).toBeUndefined();
-        expect(cleanMaterial?.moderationTaskId).toBeUndefined();
-      } finally {
-        restoreEnv("ALLOW_UNMODERATED_TEXT", previousBypass);
-      }
+        expect(cleanMat?.moderationCategory).toBeUndefined();
+        expect(cleanMat?.moderationTaskId).toBeUndefined();
+      });
     });
   });
 
   test("pending/flagged/failed moderation is enforced on reads and writes across events, calendar and bookings", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx, "Enforcement Lab");
+    await withQueueOrg("Enforcement Lab", async (ctx, org) => {
       const start = nextMonday9am();
-      const end = start + HOUR;
-
+      const end = start + HOUR_MS;
       const { priceBookId } = await ctx.tMaker.mutation(
         api.catalog.priceBooks.createPriceBook,
-        { organizationId, name: "Enforcement Flat", currency: "PHP" },
+        { organizationId: org, name: "Enforcement Flat", currency: "PHP" },
       );
       await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
-        organizationId,
+        organizationId: org,
         priceBookId,
         itemId: "ticket",
         kind: "flat",
         amountCents: 10_000,
       });
-      const { resourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
-        {
-          organizationId,
-          name: "Enforcement Room",
-          category: "room",
-          type: "space",
-          description: "room",
-          quantityTotal: 1,
-        },
-      );
-      const eventTypeId = await createEventType(ctx, organizationId, {
+      const resId = await makeRes(ctx, org, {
+        name: "Enforcement Room",
+        category: "room",
+        type: "space",
+        description: "room",
+      });
+      const evId = await makeEvent(ctx, org, {
         name: "Enforcement Workshop",
         slug: "enforcement-workshop",
         priceBookId,
@@ -1851,165 +1381,112 @@ describe("Phase 7 queued server-side text moderation", () => {
       const { occurrenceId, eventSeriesId } = await ctx.tMaker.mutation(
         api.events.occurrences.createOccurrence,
         {
-          organizationId,
-          eventTypeId,
+          organizationId: org,
+          eventTypeId: evId,
           startsAt: start,
           endsAt: end,
-          resourceIds: [resourceId],
+          resourceIds: [resId],
         },
       );
 
-      // Pending event type: non-staff reads hidden; staff sees all + fields.
-      expect(
-        await ctx.tHarley.query(api.events.eventTypes.listEventTypes, {
-          organizationId,
-        }),
-      ).toEqual([]);
-      await expect(
-        ctx.tHarley.query(api.events.eventTypes.getEventType, {
-          organizationId,
-          eventTypeId,
-        }),
-      ).rejects.toThrow(/not available/);
-      expect(
-        await ctx.tHarley.query(
-          api.events.occurrences.listUpcomingOccurrences,
-          {
-            organizationId,
-          },
-        ),
-      ).toEqual([]);
-      await expect(
-        ctx.tHarley.query(api.events.occurrences.listOccurrencesBySeries, {
-          organizationId,
-          seriesId: eventSeriesId,
-        }),
-      ).rejects.toThrow(/not visible/);
-      const pendingMemberWorkshop = await ctx.tHarley.query(
-        api.events.workshopEvents.listWorkshopEvents,
-        { organizationId, status: "all" },
-      );
-      expect(pendingMemberWorkshop.upcoming).toEqual([]);
-      expect(pendingMemberWorkshop.past).toEqual([]);
-      const pendingMemberFrame = await ctx.tHarley.query(
-        api.calendar.booking.getCalendarFrame,
-        { organizationId },
-      );
-      expect(pendingMemberFrame.services).toEqual([]);
-      const pendingStaffFrame = await ctx.tMaker.query(
-        api.calendar.booking.getCalendarFrame,
-        { organizationId },
-      );
-      expect(pendingStaffFrame.services.map((s) => s.name)).toContain(
-        "Enforcement Workshop",
-      );
-      const staffEventList = await ctx.tMaker.query(
-        api.events.eventTypes.listEventTypes,
-        { organizationId },
-      );
-      expect(staffEventList[0]).toMatchObject({ moderationStatus: "pending" });
-      const staffUpcoming = await ctx.tMaker.query(
-        api.events.occurrences.listUpcomingOccurrences,
-        { organizationId },
-      );
-      expect(staffUpcoming.map((o) => o._id)).toContain(occurrenceId);
-      const staffWorkshop = await ctx.tMaker.query(
-        api.events.workshopEvents.listWorkshopEvents,
-        { organizationId, status: "all" },
-      );
-      expect(staffWorkshop.upcoming.map((e) => e.serviceId)).toContain(
-        eventTypeId,
-      );
+      const listUpcoming = (a: TestActor) =>
+        a.query(api.events.occurrences.listUpcomingOccurrences, {
+          organizationId: org,
+        });
+      const listWorkshops = (a: TestActor) =>
+        a.query(api.events.workshopEvents.listWorkshopEvents, {
+          organizationId: org,
+          status: "all",
+        });
+      const calFrame = (a: TestActor) =>
+        a.query(api.calendar.booking.getCalendarFrame, { organizationId: org });
+      const expectMemberHidden = async () => {
+        expect(await listEv(ctx.tHarley, org)).toEqual([]);
+        await expect(getEv(ctx.tHarley, org, evId)).rejects.toThrow(
+          /not available/,
+        );
+        expect(await listUpcoming(ctx.tHarley)).toEqual([]);
+        await expect(
+          ctx.tHarley.query(api.events.occurrences.listOccurrencesBySeries, {
+            organizationId: org,
+            seriesId: eventSeriesId,
+          }),
+        ).rejects.toThrow(/not visible/);
+        const workshop = await listWorkshops(ctx.tHarley);
+        expect(workshop.upcoming).toEqual([]);
+        expect(workshop.past).toEqual([]);
+      };
 
-      // Writes reject pending event type for all roles.
-      await expect(
-        ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
-          organizationId,
+      await expectMemberHidden();
+      expect((await calFrame(ctx.tHarley)).services).toEqual([]);
+      expect(
+        (await calFrame(ctx.tMaker)).services.map((s) => s.name),
+      ).toContain("Enforcement Workshop");
+      expect((await listEv(ctx.tMaker, org))[0]).toMatchObject({
+        moderationStatus: "pending",
+      });
+      expect((await listUpcoming(ctx.tMaker)).map((o) => o._id)).toContain(
+        occurrenceId,
+      );
+      expect(
+        (await listWorkshops(ctx.tMaker)).upcoming.map((e) => e.serviceId),
+      ).toContain(evId);
+
+      const blockedEventBooking = (actor: TestActor, title: string) =>
+        actor.mutation(api.bookings.bookings.createBooking, {
+          organizationId: org,
           kind: "event",
-          eventTypeId,
+          eventTypeId: evId,
           occurrenceId,
-          title: "Blocked booking",
+          title,
           description: "x",
           lines: [{ itemId: "ticket", startsAt: start, endsAt: end }],
-        }),
-      ).rejects.toThrow(/Event type is not available/);
-      await expect(
-        ctx.tHarley.mutation(api.bookings.bookings.createBookingFromService, {
-          organizationId,
-          eventTypeId,
-          name: "Blocked service",
-          description: "x",
-          notes: "x",
-          fulfillmentMode: "self-service",
-          material: "provide-own",
-          pricing: "Default",
-          booking: { startTime: start, endTime: end },
-        }),
-      ).rejects.toThrow(/Event type is not available/);
-      await expect(
-        ctx.tHarley.mutation(api.events.registrations.registerForOccurrence, {
-          organizationId,
-          occurrenceId,
-        }),
-      ).rejects.toThrow(/Event type is not available/);
-      await expect(
-        ctx.tMaker.mutation(api.bookings.bookings.createBooking, {
-          organizationId,
-          kind: "event",
-          eventTypeId,
-          occurrenceId,
-          title: "Staff blocked booking",
-          description: "x",
-          lines: [{ itemId: "ticket", startsAt: start, endsAt: end }],
-        }),
-      ).rejects.toThrow(/Event type is not available/);
+        });
+      for (const op of [
+        () => blockedEventBooking(ctx.tHarley, "Blocked booking"),
+        () =>
+          ctx.tHarley.mutation(api.bookings.bookings.createBookingFromService, {
+            organizationId: org,
+            eventTypeId: evId,
+            name: "Blocked service",
+            description: "x",
+            notes: "x",
+            fulfillmentMode: "self-service",
+            material: "provide-own",
+            pricing: "Default",
+            booking: { startTime: start, endTime: end },
+          }),
+        () =>
+          ctx.tHarley.mutation(api.events.registrations.registerForOccurrence, {
+            organizationId: org,
+            occurrenceId,
+          }),
+        () => blockedEventBooking(ctx.tMaker, "Staff blocked booking"),
+      ]) {
+        await expect(op()).rejects.toThrow(/Event type is not available/);
+      }
 
-      // Clean event type becomes visible; non-staff DTOs omit moderation fields.
-      const eventTasks = await moderationTasksFor(
-        ctx.t,
-        "eventType",
-        eventTypeId,
+      await applyClean(
+        ctx,
+        (await firstTask(ctx, "eventType", evId, "event task"))._id,
       );
-      await applyClean(ctx, requireRow(eventTasks[0], "event task")._id);
-      const memberList = await ctx.tHarley.query(
-        api.events.eventTypes.listEventTypes,
-        { organizationId },
+      const memberList = await listEv(ctx.tHarley, org);
+      expect(memberList.map((e) => e._id)).toContain(evId);
+      omitProps(memberList[0]);
+      omitProps(await getEv(ctx.tHarley, org, evId));
+      expect(await getEv(ctx.tMaker, org, evId)).toMatchObject({
+        moderationStatus: "clean",
+      });
+      expect((await listUpcoming(ctx.tHarley)).map((o) => o._id)).toContain(
+        occurrenceId,
       );
-      expect(memberList.map((e) => e._id)).toContain(eventTypeId);
-      expect(memberList[0]).not.toHaveProperty("moderationStatus");
-      expect(memberList[0]).not.toHaveProperty("moderationCategory");
-      expect(memberList[0]).not.toHaveProperty("moderationTaskId");
-      const memberEvent = await ctx.tHarley.query(
-        api.events.eventTypes.getEventType,
-        { organizationId, eventTypeId },
-      );
-      expect(memberEvent).not.toHaveProperty("moderationStatus");
-      expect(memberEvent).not.toHaveProperty("moderationCategory");
-      expect(memberEvent).not.toHaveProperty("moderationTaskId");
-      const staffEvent = await ctx.tMaker.query(
-        api.events.eventTypes.getEventType,
-        { organizationId, eventTypeId },
-      );
-      expect(staffEvent).toMatchObject({ moderationStatus: "clean" });
-      expect(
-        (
-          await ctx.tHarley.query(
-            api.events.occurrences.listUpcomingOccurrences,
-            {
-              organizationId,
-            },
-          )
-        ).map((o) => o._id),
-      ).toContain(occurrenceId);
 
-      // Booking create succeeds while clean; booking reads strip moderation
-      // fields for participants but keep them for staff.
       const booking = await ctx.tHarley.mutation(
         api.bookings.bookings.createBooking,
         {
-          organizationId,
+          organizationId: org,
           kind: "event",
-          eventTypeId,
+          eventTypeId: evId,
           occurrenceId,
           title: "Enforcement Booking",
           description: "x",
@@ -2018,185 +1495,108 @@ describe("Phase 7 queued server-side text moderation", () => {
               itemId: "ticket",
               startsAt: start,
               endsAt: end,
-              resourceId,
+              resourceId: resId,
             },
           ],
         },
       );
-      const memberBooking = await ctx.tHarley.query(
-        api.bookings.bookings.getBooking,
-        { organizationId, bookingId: booking.bookingId },
+      omitProps(
+        await ctx.tHarley.query(api.bookings.bookings.getBooking, {
+          organizationId: org,
+          bookingId: booking.bookingId,
+        }),
       );
-      expect(memberBooking).not.toHaveProperty("moderationStatus");
-      expect(memberBooking).not.toHaveProperty("moderationCategory");
-      expect(memberBooking).not.toHaveProperty("moderationTaskId");
-      const staffBooking = await ctx.tMaker.query(
-        api.bookings.bookings.getBooking,
-        { organizationId, bookingId: booking.bookingId },
-      );
-      expect(staffBooking).toMatchObject({ moderationStatus: "pending" });
+      expect(
+        await ctx.tMaker.query(api.bookings.bookings.getBooking, {
+          organizationId: org,
+          bookingId: booking.bookingId,
+        }),
+      ).toMatchObject({ moderationStatus: "pending" });
       const memberBookingList = await ctx.tHarley.query(
         api.bookings.bookings.listBookings,
-        { organizationId },
+        { organizationId: org },
       );
       expect(memberBookingList).toHaveLength(1);
-      expect(memberBookingList[0]).not.toHaveProperty("moderationStatus");
-      expect(memberBookingList[0]).not.toHaveProperty("moderationTaskId");
-      const staffBookingList = await ctx.tMaker.query(
-        api.bookings.bookings.listBookings,
-        { organizationId },
-      );
+      omitProps(memberBookingList[0], ["moderationStatus", "moderationTaskId"]);
       expect(
-        staffBookingList.find((b) => b._id === booking.bookingId),
-      ).toMatchObject({ moderationStatus: "pending" });
-
-      // Text update re-hides event type; calendar hides bookings/slots for
-      // non-staff in both tabs while staff still sees them.
-      await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
-        organizationId,
-        eventTypeId,
-        description: "Needs review again",
+        (
+          await ctx.tMaker.query(api.bookings.bookings.listBookings, {
+            organizationId: org,
+          })
+        ).find((b) => b._id === booking.bookingId),
+      ).toMatchObject({
+        moderationStatus: "pending",
       });
-      expect(
-        await ctx.tHarley.query(api.events.eventTypes.listEventTypes, {
-          organizationId,
-        }),
-      ).toEqual([]);
-      await expect(
-        ctx.tHarley.query(api.events.eventTypes.getEventType, {
-          organizationId,
-          eventTypeId,
-        }),
-      ).rejects.toThrow(/not available/);
-      expect(
-        await ctx.tHarley.query(
-          api.events.occurrences.listUpcomingOccurrences,
-          {
-            organizationId,
-          },
-        ),
-      ).toEqual([]);
-      await expect(
-        ctx.tHarley.query(api.events.occurrences.listOccurrencesBySeries, {
-          organizationId,
-          seriesId: eventSeriesId,
-        }),
-      ).rejects.toThrow(/not visible/);
-      const hiddenWorkshop = await ctx.tHarley.query(
-        api.events.workshopEvents.listWorkshopEvents,
-        { organizationId, status: "all" },
-      );
-      expect(hiddenWorkshop.upcoming).toEqual([]);
-      const calendarRange = {
-        organizationId,
-        startTime: start - HOUR,
-        endTime: end + HOUR,
-      };
-      expect(
-        await ctx.tHarley.query(api.calendar.booking.getCalendarBookings, {
-          ...calendarRange,
-          tab: "services",
-        }),
-      ).toEqual({ items: [], truncated: false });
-      expect(
-        await ctx.tHarley.query(api.calendar.booking.getCalendarBookings, {
-          ...calendarRange,
-          tab: "resources",
-        }),
-      ).toEqual({ items: [], truncated: false });
-      const staffServiceRes = await ctx.tMaker.query(
-        api.calendar.booking.getCalendarBookings,
-        { ...calendarRange, tab: "services" },
-      );
-      expect(staffServiceRes.truncated).toBe(false);
-      expect(
-        staffServiceRes.items.some((i) => i.projectId === booking.bookingId),
-      ).toBe(true);
-      const staffResourceRes = await ctx.tMaker.query(
-        api.calendar.booking.getCalendarBookings,
-        { ...calendarRange, tab: "resources" },
-      );
-      expect(staffResourceRes.truncated).toBe(false);
-      expect(
-        staffResourceRes.items.some((i) => i.projectId === booking.bookingId),
-      ).toBe(true);
 
-      // Flagged state: registration transfer also rejects.
-      const retestTasks = await moderationTasksFor(
-        ctx.t,
-        "eventType",
-        eventTypeId,
+      await updEv(ctx, org, evId, { description: "Needs review again" });
+      await expectMemberHidden();
+      const calendarRange = {
+        organizationId: org,
+        startTime: start - HOUR_MS,
+        endTime: end + HOUR_MS,
+      };
+      for (const tab of ["services", "resources"] as const) {
+        expect(
+          await ctx.tHarley.query(api.calendar.booking.getCalendarBookings, {
+            ...calendarRange,
+            tab,
+          }),
+        ).toEqual({ items: [], truncated: false });
+        const staffRes = await ctx.tMaker.query(
+          api.calendar.booking.getCalendarBookings,
+          { ...calendarRange, tab },
+        );
+        expect(staffRes.truncated).toBe(false);
+        expect(
+          staffRes.items.some((i) => i.projectId === booking.bookingId),
+        ).toBe(true);
+      }
+
+      await applyTaskResult(
+        ctx,
+        (await pendTask(ctx, "eventType", evId, "pending retest task"))._id,
+        true,
+        "violence",
       );
-      const pendingAgain = requireRow(
-        retestTasks.find((t) => t.status === "pending"),
-        "pending retest task",
-      );
-      await applyTaskResult(ctx, pendingAgain._id, true, "violence");
-      const flaggedEvent = await ctx.tMaker.query(
-        api.events.eventTypes.getEventType,
-        { organizationId, eventTypeId },
-      );
-      expect(flaggedEvent).toMatchObject({
+      expect(await getEv(ctx.tMaker, org, evId)).toMatchObject({
         moderationStatus: "flagged",
         moderationCategory: "violence",
       });
-      await expect(
-        ctx.tHarley.query(api.events.eventTypes.getEventType, {
-          organizationId,
-          eventTypeId,
-        }),
-      ).rejects.toThrow(/not available/);
-      const registrations = await ctx.t.run(async (c) => {
-        return await c.db
+      await expect(getEv(ctx.tHarley, org, evId)).rejects.toThrow(
+        /not available/,
+      );
+      const registrations = await ctx.t.run((c) =>
+        c.db
           .query("registrations")
           .withIndex("by_occurrence_status", (q) =>
             q.eq("occurrenceId", occurrenceId),
           )
-          .collect();
-      });
-      const registration = requireRow(
+          .collect(),
+      );
+      const registration = reqRow(
         registrations.find((r) => r.status !== "cancelled"),
         "booking registration",
       );
       await expect(
         ctx.tHarley.mutation(api.events.registrations.transferRegistration, {
-          organizationId,
+          organizationId: org,
           registrationId: registration._id,
           targetProfileId: ctx.makerId,
         }),
       ).rejects.toThrow(/Event type is not available/);
 
-      // Failed state (terminal failure) also hides reads and blocks writes.
-      await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
-        organizationId,
-        eventTypeId,
-        description: "Fail moderation",
+      await updEv(ctx, org, evId, { description: "Fail moderation" });
+      await failThree(
+        ctx,
+        (await pendTask(ctx, "eventType", evId, "failure test task"))._id,
+      );
+      expect(await getEv(ctx.tMaker, org, evId)).toMatchObject({
+        moderationStatus: "failed",
       });
-      const failTasks = await moderationTasksFor(
-        ctx.t,
-        "eventType",
-        eventTypeId,
-      );
-      const failTask = requireRow(
-        failTasks.find((t) => t.status === "pending"),
-        "failure test task",
-      );
-      await recordFailure(ctx, failTask._id, "fail 1");
-      await recordFailure(ctx, failTask._id, "fail 2");
-      await recordFailure(ctx, failTask._id, "fail 3");
-      const failedEvent = await ctx.tMaker.query(
-        api.events.eventTypes.getEventType,
-        { organizationId, eventTypeId },
-      );
-      expect(failedEvent).toMatchObject({ moderationStatus: "failed" });
-      expect(
-        await ctx.tHarley.query(api.events.eventTypes.listEventTypes, {
-          organizationId,
-        }),
-      ).toEqual([]);
+      expect(await listEv(ctx.tHarley, org)).toEqual([]);
       await expect(
         ctx.tHarley.mutation(api.events.registrations.registerForOccurrence, {
-          organizationId,
+          organizationId: org,
           occurrenceId,
         }),
       ).rejects.toThrow(/Event type is not available/);
@@ -2204,383 +1604,211 @@ describe("Phase 7 queued server-side text moderation", () => {
   });
 
   test("catalog reads hide pending/flagged/failed for non-staff and strip moderation fields for clean content", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx, "Catalog Enforcement Lab");
-      const { resourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
-        {
-          organizationId,
-          name: "Moderated Resource",
-          category: "machine",
-          type: "laser",
-          description: "desc",
-          quantityTotal: 1,
-        },
-      );
-      const { materialId } = await ctx.tMaker.mutation(
-        api.catalog.materials.createMaterial,
-        {
-          organizationId,
-          name: "Moderated Material",
-          category: "Filament",
-          unit: "g",
-          initialStockMilli: 1000,
-        },
-      );
+    await withQueueOrg("Catalog Enforcement Lab", async (ctx, org) => {
+      const resId = await makeRes(ctx, org);
+      const matId = await makeMat(ctx, org);
 
-      // Pending hidden from members, visible to staff with moderation fields.
-      expect(
-        await ctx.tHarley.query(api.catalog.resources.listResources, {
-          organizationId,
-        }),
-      ).toEqual([]);
-      await expect(
-        ctx.tHarley.query(api.catalog.resources.getResource, {
-          organizationId,
-          resourceId,
-        }),
-      ).rejects.toThrow(/not available/);
-      const staffPendingResources = await ctx.tMaker.query(
-        api.catalog.resources.listResources,
-        { organizationId },
+      expect(await listRes(ctx.tHarley, org)).toEqual([]);
+      await expect(getRes(ctx.tHarley, org, resId)).rejects.toThrow(
+        /not available/,
       );
-      expect(staffPendingResources[0]).toMatchObject({
+      expect((await listRes(ctx.tMaker, org))[0]).toMatchObject({
         moderationStatus: "pending",
         moderationTaskId: expect.any(String),
       });
-      expect(
-        await ctx.tHarley.query(api.catalog.materials.listMaterials, {
-          organizationId,
-        }),
-      ).toEqual([]);
-      await expect(
-        ctx.tHarley.query(api.catalog.materials.getMaterial, {
-          organizationId,
-          materialId,
-        }),
-      ).rejects.toThrow(/not available/);
-      const staffPendingMaterials = await ctx.tMaker.query(
-        api.catalog.materials.listMaterials,
-        { organizationId },
+      expect(await listMat(ctx.tHarley, org)).toEqual([]);
+      await expect(getMat(ctx.tHarley, org, matId)).rejects.toThrow(
+        /not available/,
       );
-      expect(staffPendingMaterials[0]).toMatchObject({
+      expect((await listMat(ctx.tMaker, org))[0]).toMatchObject({
         moderationStatus: "pending",
       });
 
-      // Clean visible to members without moderation fields.
-      const resourceTasks = await moderationTasksFor(
-        ctx.t,
-        "catalogResource",
-        resourceId,
+      await applyClean(
+        ctx,
+        (await firstTask(ctx, "catalogResource", resId, "resource task"))._id,
       );
-      await applyClean(ctx, requireRow(resourceTasks[0], "resource task")._id);
-      const memberResources = await ctx.tHarley.query(
-        api.catalog.resources.listResources,
-        { organizationId },
-      );
-      expect(memberResources.map((r) => r._id)).toContain(resourceId);
-      expect(memberResources[0]).not.toHaveProperty("moderationStatus");
-      expect(memberResources[0]).not.toHaveProperty("moderationCategory");
-      expect(memberResources[0]).not.toHaveProperty("moderationTaskId");
-      const memberResource = await ctx.tHarley.query(
-        api.catalog.resources.getResource,
-        { organizationId, resourceId },
-      );
-      expect(memberResource).not.toHaveProperty("moderationStatus");
-      expect(memberResource).not.toHaveProperty("moderationTaskId");
-      const staffResource = await ctx.tMaker.query(
-        api.catalog.resources.getResource,
-        { organizationId, resourceId },
-      );
-      expect(staffResource).toMatchObject({ moderationStatus: "clean" });
+      const memberRes = await listRes(ctx.tHarley, org);
+      expect(memberRes.map((r) => r._id)).toContain(resId);
+      omitProps(memberRes[0]);
+      omitProps(await getRes(ctx.tHarley, org, resId), [
+        "moderationStatus",
+        "moderationTaskId",
+      ]);
+      expect(await getRes(ctx.tMaker, org, resId)).toMatchObject({
+        moderationStatus: "clean",
+      });
 
-      const materialTasks = await moderationTasksFor(
-        ctx.t,
-        "catalogMaterial",
-        materialId,
+      await applyClean(
+        ctx,
+        (await firstTask(ctx, "catalogMaterial", matId, "material task"))._id,
       );
-      await applyClean(ctx, requireRow(materialTasks[0], "material task")._id);
-      const memberMaterials = await ctx.tHarley.query(
-        api.catalog.materials.listMaterials,
-        { organizationId },
-      );
-      expect(memberMaterials.map((m) => m._id)).toContain(materialId);
-      expect(memberMaterials[0]).not.toHaveProperty("moderationStatus");
-      expect(memberMaterials[0]).not.toHaveProperty("moderationCategory");
-      expect(memberMaterials[0]).not.toHaveProperty("moderationTaskId");
-      const memberMaterial = await ctx.tHarley.query(
-        api.catalog.materials.getMaterial,
-        { organizationId, materialId },
-      );
-      expect(memberMaterial).not.toHaveProperty("moderationStatus");
-      const staffMaterial = await ctx.tMaker.query(
-        api.catalog.materials.getMaterial,
-        { organizationId, materialId },
-      );
-      expect(staffMaterial).toMatchObject({ moderationStatus: "clean" });
+      const memberMat = await listMat(ctx.tHarley, org);
+      expect(memberMat.map((m) => m._id)).toContain(matId);
+      omitProps(memberMat[0]);
+      omitProps(await getMat(ctx.tHarley, org, matId), ["moderationStatus"]);
+      expect(await getMat(ctx.tMaker, org, matId)).toMatchObject({
+        moderationStatus: "clean",
+      });
 
-      // Failed material hidden from members, visible to staff.
-      const { materialId: failedMaterialId } = await ctx.tMaker.mutation(
-        api.catalog.materials.createMaterial,
-        {
-          organizationId,
-          name: "Failed Material",
-          category: "Filament",
-          unit: "g",
-          initialStockMilli: 1000,
-        },
+      const failedMatId = await makeMat(ctx, org, { name: "Failed Material" });
+      await failThree(
+        ctx,
+        (
+          await firstTask(
+            ctx,
+            "catalogMaterial",
+            failedMatId,
+            "failed material task",
+          )
+        )._id,
+        "e",
       );
-      const failedTasks = await moderationTasksFor(
-        ctx.t,
-        "catalogMaterial",
-        failedMaterialId,
+      expect((await listMat(ctx.tHarley, org)).map((m) => m._id)).not.toContain(
+        failedMatId,
       );
-      const failedTask = requireRow(failedTasks[0], "failed material task");
-      await recordFailure(ctx, failedTask._id, "e1");
-      await recordFailure(ctx, failedTask._id, "e2");
-      await recordFailure(ctx, failedTask._id, "e3");
-      const memberMaterialsAfter = await ctx.tHarley.query(
-        api.catalog.materials.listMaterials,
-        { organizationId },
+      await expect(getMat(ctx.tHarley, org, failedMatId)).rejects.toThrow(
+        /not available/,
       );
-      expect(memberMaterialsAfter.map((m) => m._id)).not.toContain(
-        failedMaterialId,
-      );
-      await expect(
-        ctx.tHarley.query(api.catalog.materials.getMaterial, {
-          organizationId,
-          materialId: failedMaterialId,
-        }),
-      ).rejects.toThrow(/not available/);
-      const staffFailed = await ctx.tMaker.query(
-        api.catalog.materials.getMaterial,
-        { organizationId, materialId: failedMaterialId },
-      );
-      expect(staffFailed).toMatchObject({ moderationStatus: "failed" });
+      expect(await getMat(ctx.tMaker, org, failedMatId)).toMatchObject({
+        moderationStatus: "failed",
+      });
     });
   });
 
   test("worker honors ALLOW_UNMODERATED_TEXT after enqueue without a provider call", async () => {
-    await withEnv(
-      {
-        OPENAI_API_KEY: undefined,
-        ALLOW_UNMODERATED_FILES: undefined,
-        ALLOW_UNMODERATED_TEXT: undefined,
-      },
-      async () => {
-        const ctx = await setupUsers();
-        const organizationId = await setupOrg(ctx, "Bypass Worker Lab");
-        const eventTypeId = await createEventType(ctx, organizationId, {
-          name: "Queued Then Bypassed",
-          slug: "queued-then-bypassed",
-        });
-        const tasks = await moderationTasksFor(ctx.t, "eventType", eventTypeId);
-        const task = requireRow(tasks[0], "queued task");
-        expect(task.status).toBe("pending");
-        await ctx.t.run((c) =>
-          c.db.patch("moderationTasks", task._id, {
-            nextAttemptAt: Date.now() - 1000,
-          }),
-        );
+    await withEnv({ ...Q_ENV, OPENAI_API_KEY: undefined }, async () => {
+      const ctx = await setupUsers();
+      const org = await setupOrg(ctx, "Bypass Worker Lab");
+      const evId = await makeEvent(ctx, org, {
+        name: "Queued Then Bypassed",
+        slug: "queued-then-bypassed",
+      });
+      const task = await firstTask(ctx, "eventType", evId, "queued task");
+      expect(task.status).toBe("pending");
+      await patchDue(ctx, task._id);
 
-        const previous = process.env.ALLOW_UNMODERATED_TEXT;
-        process.env.ALLOW_UNMODERATED_TEXT = "true";
-        let result: unknown;
-        try {
-          result = await ctx.t.action(
-            internal.content.moderationQueue.processModerationTask,
-            { taskId: task._id },
-          );
-        } finally {
-          restoreEnv("ALLOW_UNMODERATED_TEXT", previous);
-        }
-        expect(result).toMatchObject({
-          processed: true,
-          status: "clean",
-          flagged: false,
-          applied: true,
-        });
-        expect(openaiMock.create).not.toHaveBeenCalled();
-        const taskAfter = await ctx.t.query(
-          internal.content.moderationQueue.getModerationTask,
-          { taskId: task._id },
-        );
-        expect(taskAfter).toMatchObject({
-          status: "clean",
-          texts: [],
-          attempts: 0,
-        });
-        expect(taskAfter?.leaseUntil).toBeUndefined();
-        const doc = await ctx.t.run((c) => c.db.get("eventTypes", eventTypeId));
-        expect(doc).toMatchObject({ moderationStatus: "clean" });
-        const audits = await auditActions(ctx.t, organizationId);
-        expect(
-          audits.find(
-            (row) =>
-              row.action === "moderation.bypassed" &&
-              row.targetId === eventTypeId,
-          ),
-        ).toBeDefined();
-      },
-    );
+      const result = await withEnv({ ALLOW_UNMODERATED_TEXT: "true" }, () =>
+        runTask(ctx, task._id),
+      );
+      expect(result).toMatchObject({
+        processed: true,
+        status: "clean",
+        flagged: false,
+        applied: true,
+      });
+      expect(openaiMock.create).not.toHaveBeenCalled();
+      const taskAfter = await getTask(ctx, task._id);
+      expect(taskAfter).toMatchObject({
+        status: "clean",
+        texts: [],
+        attempts: 0,
+      });
+      expect(taskAfter?.leaseUntil).toBeUndefined();
+      await expDoc(ctx, "eventTypes", evId, { moderationStatus: "clean" });
+      expect(
+        await findAudit(ctx, org, "moderation.bypassed", evId),
+      ).toBeDefined();
+    });
   });
 
   test("retry applies bypass clean/clear without provider; mocked provider flag still flags worker", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx, "Retry Bypass Lab");
-      const { resourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
-        {
-          organizationId,
-          name: "Bypassed Retry",
-          category: "machine",
-          type: "laser",
-          description: "retry bypass",
-          quantityTotal: 1,
-        },
-      );
-      const tasks = await moderationTasksFor(
-        ctx.t,
+    await withQueueOrg("Retry Bypass Lab", async (ctx, org) => {
+      const resId = await makeRes(ctx, org, {
+        name: "Bypassed Retry",
+        description: "retry bypass",
+      });
+      const task = await firstTask(
+        ctx,
         "catalogResource",
-        resourceId,
+        resId,
+        "failed task",
       );
-      const task = requireRow(tasks[0], "failed task");
-      await recordFailure(ctx, task._id, "e1");
-      await recordFailure(ctx, task._id, "e2");
-      await recordFailure(ctx, task._id, "e3");
+      await failThree(ctx, task._id, "e");
 
-      const previous = process.env.ALLOW_UNMODERATED_TEXT;
-      process.env.ALLOW_UNMODERATED_TEXT = "true";
-      let retried: unknown;
-      try {
-        retried = await ctx.tMaker.mutation(
-          api.content.moderationQueue.retryTargetModeration,
-          {
-            organizationId,
-            targetType: "catalogResource",
-            targetId: resourceId,
-          },
-        );
-      } finally {
-        restoreEnv("ALLOW_UNMODERATED_TEXT", previous);
-      }
+      const retried = await withEnv({ ALLOW_UNMODERATED_TEXT: "true" }, () =>
+        retryMod(ctx.tMaker, org, "catalogResource", resId),
+      );
       expect(retried).toEqual({ taskId: null, bypassed: true });
       expect(openaiMock.create).not.toHaveBeenCalled();
-      const target = await ctx.t.run((c) =>
-        c.db.get("catalogResources", resourceId),
-      );
-      expect(target).toMatchObject({ moderationStatus: "clean" });
+      const target = await expDoc(ctx, "catalogResources", resId, {
+        moderationStatus: "clean",
+      });
       expect(target?.moderationTaskId).toBeUndefined();
       expect(target?.moderationCategory).toBeUndefined();
-      const tasksAfter = await moderationTasksFor(
-        ctx.t,
-        "catalogResource",
-        resourceId,
-      );
+      const tasksAfter = await tasksFor(ctx.t, "catalogResource", resId);
       expect(tasksAfter.filter((t) => t.status === "pending")).toEqual([]);
       expect(tasksAfter.find((t) => t._id === task._id)?.status).toBe(
         "superseded",
       );
-      const audits = await auditActions(ctx.t, organizationId);
       expect(
-        audits.find(
-          (row) =>
-            row.action === "moderation.retried" &&
-            row.targetId === resourceId &&
-            row.details?.includes("ALLOW_UNMODERATED_TEXT"),
-        ),
-      ).toBeDefined();
+        (await findAudit(ctx, org, "moderation.retried", resId))?.details,
+      ).toContain("ALLOW_UNMODERATED_TEXT");
     });
 
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx, "Provider Flag Lab");
-      const { resourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
-        {
-          organizationId,
-          name: "Provider Flagged",
-          category: "machine",
-          type: "laser",
-          description: "flag me",
-          quantityTotal: 1,
-        },
-      );
-      const tasks = await moderationTasksFor(
-        ctx.t,
-        "catalogResource",
-        resourceId,
-      );
-      const task = requireRow(tasks[0], "provider task");
-      await ctx.t.run((c) =>
-        c.db.patch("moderationTasks", task._id, {
-          nextAttemptAt: Date.now() - 1000,
-        }),
-      );
-      openaiMock.create.mockResolvedValue({
-        results: task.texts.map((_, index) => ({
-          flagged: index === 0,
-          categories: index === 0 ? { hate: true } : {},
-        })),
+    await withQueueOrg("Provider Flag Lab", async (ctx, org) => {
+      const resId = await makeRes(ctx, org, {
+        name: "Provider Flagged",
+        description: "flag me",
       });
-      const result = await ctx.t.action(
-        internal.content.moderationQueue.processModerationTask,
-        { taskId: task._id },
+      const task = await firstTask(
+        ctx,
+        "catalogResource",
+        resId,
+        "provider task",
       );
-      expect(result).toMatchObject({
+      await patchDue(ctx, task._id);
+      openaiMock.create.mockResolvedValue(
+        moderationResponse(
+          task.texts.map((_, index) =>
+            index === 0
+              ? { flagged: true, categories: { hate: true } }
+              : { flagged: false },
+          ),
+        ),
+      );
+      expect(await runTask(ctx, task._id)).toMatchObject({
         processed: true,
         status: "flagged",
         flagged: true,
         applied: true,
       });
       expect(openaiMock.create).toHaveBeenCalledTimes(1);
-      const target = await ctx.t.run((c) =>
-        c.db.get("catalogResources", resourceId),
-      );
-      expect(target).toMatchObject({
+      await expDoc(ctx, "catalogResources", resId, {
         moderationStatus: "flagged",
         moderationCategory: "hateful content",
       });
-      const audits = await auditActions(ctx.t, organizationId);
       expect(
-        audits.find(
-          (row) =>
-            row.action === "moderation.flagged" && row.targetId === resourceId,
-        )?.details,
+        (await findAudit(ctx, org, "moderation.flagged", resId))?.details,
       ).toBe("categories=hateful content");
     });
   });
 
   test("provider cardinality and malformed results fail closed in moderateTextItems, preflight and worker", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      openaiMock.create.mockResolvedValueOnce({ results: [] });
-      await expect(moderateTextItems(["alpha", "beta"])).rejects.toThrow(
-        /incomplete/,
-      );
-      openaiMock.create.mockResolvedValueOnce({
-        results: [{ flagged: false, categories: {} }],
-      });
-      await expect(moderateTextItems(["alpha", "beta"])).rejects.toThrow(
-        /incomplete/,
-      );
-      openaiMock.create.mockResolvedValueOnce({
-        results: [
-          { flagged: false, categories: {} },
-          { flagged: "yes", categories: {} },
+    await withQueueOrg("Cardinality Lab", async (ctx, org) => {
+      for (const [response, texts, pat] of [
+        [{ results: [] }, ["alpha", "beta"], /incomplete/],
+        [
+          { results: [{ flagged: false, categories: {} }] },
+          ["alpha", "beta"],
+          /incomplete/,
         ],
-      });
-      await expect(moderateTextItems(["alpha", "beta"])).rejects.toThrow(
-        /malformed/,
-      );
-      openaiMock.create.mockResolvedValueOnce(undefined);
-      await expect(moderateTextItems(["alpha"])).rejects.toThrow(
-        /incomplete|non-array/,
-      );
+        [
+          {
+            results: [
+              { flagged: false, categories: {} },
+              { flagged: "yes", categories: {} },
+            ],
+          },
+          ["alpha", "beta"],
+          /malformed/,
+        ],
+        [undefined, ["alpha"], /incomplete|non-array/],
+      ] as const) {
+        openaiMock.create.mockResolvedValueOnce(response);
+        await expect(moderateTextItems([...texts])).rejects.toThrow(pat);
+      }
 
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx, "Cardinality Lab");
       for (const response of [
         { results: [] },
         { results: [{ flagged: false, categories: {} }] },
@@ -2594,241 +1822,137 @@ describe("Phase 7 queued server-side text moderation", () => {
         openaiMock.create.mockResolvedValueOnce(response);
         await expect(
           ctx.tHarley.action(api.content.moderation.validateTextContent, {
-            organizationId,
+            organizationId: org,
             texts: ["hello", "world"],
           }),
         ).rejects.toThrow(/Text moderation is unavailable/);
       }
 
-      const { resourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
-        {
-          organizationId,
-          name: "Partial Worker",
-          category: "machine",
-          type: "laser",
-          description: "x",
-          quantityTotal: 1,
-        },
-      );
-      const tasks = await moderationTasksFor(
-        ctx.t,
+      const resId = await makeRes(ctx, org, {
+        name: "Partial Worker",
+        description: "x",
+      });
+      const task = await firstTask(
+        ctx,
         "catalogResource",
-        resourceId,
+        resId,
+        "cardinality task",
       );
-      const task = requireRow(tasks[0], "cardinality task");
-      await ctx.t.run((c) =>
-        c.db.patch("moderationTasks", task._id, {
-          nextAttemptAt: Date.now() - 1000,
-        }),
-      );
+      await patchDue(ctx, task._id);
       openaiMock.create.mockResolvedValueOnce({
         results: [{ flagged: false, categories: {} }],
       });
-      const result = await ctx.t.action(
-        internal.content.moderationQueue.processModerationTask,
-        { taskId: task._id },
-      );
-      expect(result).toMatchObject({ processed: false, status: "pending" });
-      const taskAfter = await ctx.t.query(
-        internal.content.moderationQueue.getModerationTask,
-        { taskId: task._id },
-      );
+      expect(await runTask(ctx, task._id)).toMatchObject({
+        processed: false,
+        status: "pending",
+      });
+      const taskAfter = await getTask(ctx, task._id);
       expect(taskAfter).toMatchObject({ status: "pending", attempts: 1 });
       expect(taskAfter?.lastError).toMatch(/incomplete/);
-      const target = await ctx.t.run((c) =>
-        c.db.get("catalogResources", resourceId),
-      );
-      expect(target?.moderationStatus).toBe("pending");
+      await expDoc(ctx, "catalogResources", resId, {
+        moderationStatus: "pending",
+      });
     });
   });
 
   test("purge clears dangling target moderationTaskId and retry creates a fresh task after retention", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx, "Purge Retry Lab");
-      const { resourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
-        {
-          organizationId,
-          name: "Purge Retry Resource",
-          category: "machine",
-          type: "laser",
-          description: "desc",
-          quantityTotal: 1,
-        },
-      );
-      const tasks = await moderationTasksFor(
-        ctx.t,
+    await withQueueOrg("Purge Retry Lab", async (ctx, org) => {
+      const resId = await makeRes(ctx, org, {
+        name: "Purge Retry Resource",
+        description: "desc",
+      });
+      const task = await firstTask(
+        ctx,
         "catalogResource",
-        resourceId,
+        resId,
+        "initial task",
       );
-      const task = requireRow(tasks[0], "initial task");
-      await recordFailure(ctx, task._id, "boom 1");
-      await recordFailure(ctx, task._id, "boom 2");
-      await recordFailure(ctx, task._id, "boom 3");
-      const failedTarget = await ctx.t.run((c) =>
-        c.db.get("catalogResources", resourceId),
-      );
-      expect(failedTarget).toMatchObject({
+      await failThree(ctx, task._id, "boom");
+      await expDoc(ctx, "catalogResources", resId, {
         moderationStatus: "failed",
         moderationTaskId: task._id,
       });
 
       vi.advanceTimersByTime(5);
-      const purged = await ctx.t.mutation(
-        internal.content.moderationQueue.purgeModerationTasks,
-        { maxAgeMs: 0, limit: 100 },
-      );
-      expect(purged).toEqual({ deleted: 1 });
-      const afterPurge = await ctx.t.run((c) =>
-        c.db.get("catalogResources", resourceId),
-      );
-      expect(afterPurge).toMatchObject({ moderationStatus: "failed" });
-      expect(afterPurge?.moderationTaskId).toBeUndefined();
+      expect(
+        await ctx.t.mutation(
+          internal.content.moderationQueue.purgeModerationTasks,
+          { maxAgeMs: 0, limit: 100 },
+        ),
+      ).toEqual({ deleted: 1 });
+      expect(
+        (
+          await expDoc(ctx, "catalogResources", resId, {
+            moderationStatus: "failed",
+          })
+        )?.moderationTaskId,
+      ).toBeUndefined();
 
-      const retried = await ctx.tMaker.mutation(
-        api.content.moderationQueue.retryTargetModeration,
-        {
-          organizationId,
-          targetType: "catalogResource",
-          targetId: resourceId,
-        },
-      );
+      const retried = await retryMod(ctx.tMaker, org, "catalogResource", resId);
       expect(retried.taskId).toBeTruthy();
       expect(retried.taskId).not.toBe(task._id);
       if (!retried.taskId) throw new Error("fresh task id missing");
-      const freshTaskId = retried.taskId as Id<"moderationTasks">;
-      const freshTask = await ctx.t.query(
-        internal.content.moderationQueue.getModerationTask,
-        { taskId: freshTaskId },
-      );
+      const freshTaskId = retried.taskId as TaskId;
+      const freshTask = await getTask(ctx, freshTaskId);
       expect(freshTask).toMatchObject({
         status: "pending",
         attempts: 0,
         texts: ["Purge Retry Resource", "desc", "machine", "laser"],
       });
       expect(freshTask?.leaseUntil).toBeUndefined();
-      const tasksAfter = await moderationTasksFor(
-        ctx.t,
-        "catalogResource",
-        resourceId,
-      );
+      const tasksAfter = await tasksFor(ctx.t, "catalogResource", resId);
       expect(tasksAfter).toHaveLength(1);
       expect(tasksAfter[0]?._id).toBe(freshTaskId);
-      const pendingTarget = await ctx.t.run((c) =>
-        c.db.get("catalogResources", resourceId),
-      );
-      expect(pendingTarget).toMatchObject({
+      await expDoc(ctx, "catalogResources", resId, {
         moderationStatus: "pending",
         moderationTaskId: freshTaskId,
       });
-      const audits = await auditActions(ctx.t, organizationId);
       expect(
-        audits.find(
-          (row) =>
-            row.action === "moderation.retried" && row.targetId === resourceId,
-        ),
+        await findAudit(ctx, org, "moderation.retried", resId),
       ).toBeDefined();
 
       await applyClean(ctx, freshTaskId);
-      const cleanTarget = await ctx.t.run((c) =>
-        c.db.get("catalogResources", resourceId),
-      );
-      expect(cleanTarget?.moderationStatus).toBe("clean");
+      await expDoc(ctx, "catalogResources", resId, {
+        moderationStatus: "clean",
+      });
     });
   });
 
   test("retryTargetModeration rejects active leases, accepts expired leases, and enforces its rate-limit bucket", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx, "Lease Retry Lab");
-      const { resourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
-        {
-          organizationId,
-          name: "Lease Retry Resource",
-          category: "machine",
-          type: "laser",
-          description: "lease",
-          quantityTotal: 1,
-        },
-      );
-      const tasks = await moderationTasksFor(
-        ctx.t,
-        "catalogResource",
-        resourceId,
-      );
-      const task = requireRow(tasks[0], "lease task");
-      await claimTask(ctx, task._id);
+    await withQueueOrg("Lease Retry Lab", async (ctx, org) => {
+      const resId = await makeRes(ctx, org, {
+        name: "Lease Retry Resource",
+        description: "lease",
+      });
+      const task = await firstTask(ctx, "catalogResource", resId, "lease task");
+      await claimLease(ctx, task._id);
 
       await expect(
-        ctx.tMaker.mutation(api.content.moderationQueue.retryTargetModeration, {
-          organizationId,
-          targetType: "catalogResource",
-          targetId: resourceId,
-        }),
+        retryMod(ctx.tMaker, org, "catalogResource", resId),
       ).rejects.toThrow(/leased/i);
-
       await ctx.t.run((c) =>
-        c.db.patch("moderationTasks", task._id, {
-          leaseUntil: Date.now() - 1,
-        }),
+        c.db.patch("moderationTasks", task._id, { leaseUntil: Date.now() - 1 }),
       );
-      const retried = await ctx.tMaker.mutation(
-        api.content.moderationQueue.retryTargetModeration,
-        {
-          organizationId,
-          targetType: "catalogResource",
-          targetId: resourceId,
-        },
-      );
-      expect(retried).toEqual({ taskId: task._id });
-      const revived = await ctx.t.query(
-        internal.content.moderationQueue.getModerationTask,
+      expect(await retryMod(ctx.tMaker, org, "catalogResource", resId)).toEqual(
         { taskId: task._id },
       );
+      const revived = await getTask(ctx, task._id);
       expect(revived).toMatchObject({ status: "pending", attempts: 0 });
       expect(revived?.leaseUntil).toBeUndefined();
     });
 
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const organizationId = await setupOrg(ctx, "Retry Rate Limit Lab");
-      const { resourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
-        {
-          organizationId,
-          name: "Rate Limited Retry",
-          category: "machine",
-          type: "laser",
-          description: "limit",
-          quantityTotal: 1,
-        },
-      );
-      const tasks = await moderationTasksFor(
-        ctx.t,
-        "catalogResource",
-        resourceId,
-      );
-      const task = requireRow(tasks[0], "rate task");
-      for (let i = 0; i < 5; i++) {
-        const result = await ctx.tMaker.mutation(
-          api.content.moderationQueue.retryTargetModeration,
-          {
-            organizationId,
-            targetType: "catalogResource",
-            targetId: resourceId,
-          },
-        );
-        expect(result).toEqual({ taskId: task._id });
-      }
+    await withQueueOrg("Retry Rate Limit Lab", async (ctx, org) => {
+      const resId = await makeRes(ctx, org, {
+        name: "Rate Limited Retry",
+        description: "limit",
+      });
+      const task = await firstTask(ctx, "catalogResource", resId, "rate task");
+      for (let i = 0; i < 5; i++)
+        expect(
+          await retryMod(ctx.tMaker, org, "catalogResource", resId),
+        ).toEqual({ taskId: task._id });
       await expect(
-        ctx.tMaker.mutation(api.content.moderationQueue.retryTargetModeration, {
-          organizationId,
-          targetType: "catalogResource",
-          targetId: resourceId,
-        }),
+        retryMod(ctx.tMaker, org, "catalogResource", resId),
       ).rejects.toThrow(/RateLimited|rate limit/i);
     });
   });

@@ -4,77 +4,14 @@
 //   claimed fileRecords rows that predate fileClaims rows
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
-import type { Doc, Id } from "../convex/_generated/dataModel";
+import type { Id } from "../convex/_generated/dataModel";
 import {
   listFileClaimsForEntity,
   releaseFileClaimsForEntity,
 } from "../convex/filesGateway/claims";
 import { claimGatewayFiles } from "../convex/filesGateway/files";
+import { createOrg, getFile, insertFile, storeBlob } from "./fixtures";
 import { setupUsers } from "./helper";
-
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-
-const PNG_BYTES = new Uint8Array([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00,
-]);
-
-async function createOrg(ctx: Ctx, name: string): Promise<Id<"organizations">> {
-  const created = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
-    { name },
-  );
-  return created.organizationId as Id<"organizations">;
-}
-
-async function storeBlob(ctx: Ctx): Promise<Id<"_storage">> {
-  return await ctx.t.run((c) =>
-    c.storage.store(
-      new Blob([PNG_BYTES.slice().buffer as ArrayBuffer], {
-        type: "image/png",
-      }),
-    ),
-  );
-}
-
-async function insertFile(
-  ctx: Ctx,
-  args: {
-    storageId: Id<"_storage">;
-    uploadedBy: Id<"userProfile">;
-    organizationId?: Id<"organizations">;
-    status?: Doc<"fileRecords">["status"];
-    moderationStatus?: Doc<"fileRecords">["moderationStatus"];
-    claimedByType?: string;
-    claimedById?: string;
-  },
-): Promise<Id<"fileRecords">> {
-  return await ctx.t.run((c) =>
-    c.db.insert("fileRecords", {
-      storageId: args.storageId,
-      originalName: "review-claims.png",
-      mimeType: "image/png",
-      status: args.status ?? "pending",
-      moderationStatus: args.moderationStatus ?? "clean",
-      uploadedBy: args.uploadedBy,
-      ...(args.organizationId !== undefined
-        ? { organizationId: args.organizationId }
-        : {}),
-      ...(args.claimedByType !== undefined
-        ? { claimedByType: args.claimedByType }
-        : {}),
-      ...(args.claimedById !== undefined
-        ? { claimedById: args.claimedById }
-        : {}),
-    }),
-  );
-}
-
-async function getFile(
-  ctx: Ctx,
-  fileId: Id<"fileRecords">,
-): Promise<Doc<"fileRecords"> | null> {
-  return await ctx.t.run((c) => c.db.get("fileRecords", fileId));
-}
 
 describe("review fixes: admin inbox truncation flags", () => {
   test("deliveryFailures is truncated when recent failure arrays are capped under scan caps", async () => {
@@ -138,7 +75,6 @@ describe("review fixes: admin inbox truncation flags", () => {
     const inbox = await ctx.tMaker.query(api.admin.inbox.getStaffInbox, {
       organizationId,
     });
-
     expect(inbox.deliveryFailures.countsCapped).toBe(false);
     expect(inbox.truncated.deliveryFailures).toBe(true);
     expect(inbox.deliveryFailures.domainEvents.count).toBe(11);
@@ -172,7 +108,6 @@ describe("review fixes: admin inbox truncation flags", () => {
     const inbox = await ctx.tMaker.query(api.admin.inbox.getStaffInbox, {
       organizationId,
     });
-
     expect(inbox.filesAttention.countsCapped).toBe(false);
     expect(inbox.truncated.filesAttention).toBe(true);
     expect(inbox.filesAttention.flaggedCount).toBe(11);
@@ -190,17 +125,22 @@ describe("review fixes: file claims gateway routing and legacy release", () => {
       uploadedBy: ctx.makerId,
       organizationId,
     });
+    const claim = (
+      claimedByType: string,
+      claimedById: string,
+      storageIds: Array<Id<"_storage">> = [storageId],
+    ) =>
+      ctx.t.run((c) =>
+        claimGatewayFiles(c, {
+          storageIds,
+          claimedByType,
+          claimedById,
+          actorProfileId: ctx.makerId,
+          organizationId,
+        }),
+      );
 
-    await ctx.t.run((c) =>
-      claimGatewayFiles(c, {
-        storageIds: [storageId],
-        claimedByType: "catalogResource",
-        claimedById: "gw-resource-1",
-        actorProfileId: ctx.makerId,
-        organizationId,
-      }),
-    );
-
+    await claim("catalogResource", "gw-resource-1");
     expect(await getFile(ctx, fileId)).toMatchObject({
       status: "claimed",
       claimedByType: "catalogResource",
@@ -221,15 +161,7 @@ describe("review fixes: file claims gateway routing and legacy release", () => {
     });
 
     // Idempotent retry keeps one claim row; another entity is rejected.
-    await ctx.t.run((c) =>
-      claimGatewayFiles(c, {
-        storageIds: [storageId],
-        claimedByType: "catalogResource",
-        claimedById: "gw-resource-1",
-        actorProfileId: ctx.makerId,
-        organizationId,
-      }),
-    );
+    await claim("catalogResource", "gw-resource-1");
     expect(
       await ctx.t.run((c) =>
         c.db
@@ -238,30 +170,14 @@ describe("review fixes: file claims gateway routing and legacy release", () => {
           .collect(),
       ),
     ).toHaveLength(1);
-    await expect(
-      ctx.t.run((c) =>
-        claimGatewayFiles(c, {
-          storageIds: [storageId],
-          claimedByType: "catalogMaterial",
-          claimedById: "other-entity",
-          actorProfileId: ctx.makerId,
-          organizationId,
-        }),
-      ),
-    ).rejects.toThrow(/already been claimed/);
+    await expect(claim("catalogMaterial", "other-entity")).rejects.toThrow(
+      /already been claimed/,
+    );
 
     // Missing storage keeps the existing "Untracked file" error.
     const untracked = await storeBlob(ctx);
     await expect(
-      ctx.t.run((c) =>
-        claimGatewayFiles(c, {
-          storageIds: [untracked],
-          claimedByType: "catalogResource",
-          claimedById: "gw-resource-2",
-          actorProfileId: ctx.makerId,
-          organizationId,
-        }),
-      ),
+      claim("catalogResource", "gw-resource-2", [untracked]),
     ).rejects.toThrow("Untracked file");
 
     // Internal mutation endpoint routes through the same claim-row service.
@@ -315,15 +231,16 @@ describe("review fixes: file claims gateway routing and legacy release", () => {
       claimedByType: "booking",
       claimedById: "legacy-other",
     });
+    const release = (organizationId?: Id<"organizations">) =>
+      ctx.t.run((c) =>
+        releaseFileClaimsForEntity(c, {
+          claimedByType: "booking",
+          claimedById: "legacy-b1",
+          ...(organizationId !== undefined ? { organizationId } : {}),
+        }),
+      );
 
-    const releasedOrgA = await ctx.t.run((c) =>
-      releaseFileClaimsForEntity(c, {
-        claimedByType: "booking",
-        claimedById: "legacy-b1",
-        organizationId: orgA,
-      }),
-    );
-    expect(releasedOrgA).toBe(1);
+    expect(await release(orgA)).toBe(1);
     const releasedLegacyA = await getFile(ctx, legacyOrgA);
     expect(releasedLegacyA).toMatchObject({ status: "pending" });
     expect(releasedLegacyA?.claimedByType).toBeUndefined();
@@ -337,21 +254,8 @@ describe("review fixes: file claims gateway routing and legacy release", () => {
       claimedById: "legacy-other",
     });
 
-    const releasedRest = await ctx.t.run((c) =>
-      releaseFileClaimsForEntity(c, {
-        claimedByType: "booking",
-        claimedById: "legacy-b1",
-      }),
-    );
-    expect(releasedRest).toBe(1);
+    expect(await release()).toBe(1);
     expect(await getFile(ctx, legacyOrgB)).toMatchObject({ status: "pending" });
-    expect(
-      await ctx.t.run((c) =>
-        releaseFileClaimsForEntity(c, {
-          claimedByType: "booking",
-          claimedById: "legacy-b1",
-        }),
-      ),
-    ).toBe(0);
+    expect(await release()).toBe(0);
   });
 });

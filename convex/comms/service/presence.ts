@@ -1,12 +1,10 @@
-// Comms presence domain service: owns commsPresence table access and
-// heartbeat/list/purge business rules. Convex endpoints in ../presence.ts are
-// thin authz/validator wrappers over these functions.
+// Comms presence service: owns commsPresence business rules for heartbeat,
+// listing, expiry, and purge.
 import { ConvexError } from "convex/values";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { type Actor, requireOrganization } from "../../lib/authz";
-import { assertBoundedRows } from "../../lib/boundedRows";
 import {
   assertEpochMs,
   compareStrings,
@@ -14,7 +12,10 @@ import {
 } from "../../lib/invariants";
 import { getSafeProfilePicUrl } from "../../lib/profileHelpers";
 import {
+  findConversationMember,
   isActiveOrgMemberProfile,
+  loadConversationMemberRows,
+  mapSequential,
   requireConversationForActor,
 } from "./access";
 
@@ -24,14 +25,6 @@ const MAX_PURGE_LIMIT = 2000;
 const DEFAULT_HEARTBEAT_TTL_SECONDS = 60;
 const MIN_HEARTBEAT_TTL_SECONDS = 5;
 const MAX_HEARTBEAT_TTL_SECONDS = 600;
-
-export interface PresenceEntry {
-  userProfileId: Id<"userProfile">;
-  name: string;
-  profilePicUrl: string | null;
-  lastSeenAt: number;
-  expiresAt: number;
-}
 
 type WriteCtx = { db: MutationCtx["db"] } & {
   scheduler?: Pick<MutationCtx["scheduler"], "runAt" | "runAfter">;
@@ -43,13 +36,6 @@ type ListCtx = {
   actor: Actor;
 };
 
-/**
- * Schedule the expected-expiry write for a presence row: a mutation that
- * deletes the row only when its stored `expiresAt` still matches and the
- * expiry has passed (or reschedules on an early fire). The DB write at expiry
- * invalidates reactive presence queries instead of leaving cached results
- * online indefinitely.
- */
 async function schedulePresenceExpiry(
   ctx: WriteCtx,
   args: { presenceId: Id<"commsPresence">; expectedExpiresAt: number },
@@ -66,10 +52,6 @@ async function schedulePresenceExpiry(
   );
 }
 
-/**
- * Delete up to `limit` expired presence rows in bounded batches for the
- * scheduled purge endpoint.
- */
 async function purgeExpiredPresenceRows(
   ctx: WriteCtx,
   now: number,
@@ -92,14 +74,6 @@ async function purgeExpiredPresenceRows(
   return removed;
 }
 
-/**
- * Authenticated presence heartbeat: resolves org/conversation access, checks
- * archived state and TTL, and upserts the caller's presence row. Expired rows
- * are swept by the scheduled purge endpoint (which self-schedules bounded
- * continuation chunks while behind), not on hot heartbeat writes; the
- * heartbeat itself schedules an expected-expiry deletion for its row so TTL
- * expiry always produces a write that invalidates reactive queries.
- */
 export async function heartbeatPresence(
   ctx: HeartbeatCtx,
   args: { conversationId: Id<"commsConversations">; ttlSeconds?: number },
@@ -154,12 +128,6 @@ export async function heartbeatPresence(
   return { expiresAt };
 }
 
-/**
- * Resolve one conversation member's active presence row through
- * `by_conversation_user`, skipping expired/cross-org duplicates without
- * consuming the shared member/row budget. Ordered newest-first to match the
- * index's `_creationTime` order so duplicate active rows pick the latest write.
- */
 async function resolveActivePresenceForMember(
   ctx: ListCtx,
   args: {
@@ -177,8 +145,6 @@ async function resolveActivePresenceForMember(
         .eq("userProfileId", args.userProfileId),
     )
     .order("desc")
-    // Expired/cross-org duplicate rows are skipped while resolving this
-    // member's active presence instead of consuming a shared row budget.
     // eslint-disable-next-line @convex-dev/no-filter-in-query
     .filter((q) =>
       q.and(
@@ -190,30 +156,18 @@ async function resolveActivePresenceForMember(
   return rows[0] ?? null;
 }
 
-function sortPresenceEntries(entries: PresenceEntry[]): PresenceEntry[] {
+function sortPresenceEntries<T extends { userProfileId: string }>(
+  entries: T[],
+): T[] {
   return entries.sort((a, b) =>
     compareStrings(a.userProfileId, b.userProfileId),
   );
 }
 
-/**
- * List active presence for authorized conversation members only.
- *
- * Reads the bounded active-presence window first (failing over past
- * `MAX_PRESENCE_MEMBERS` active rows). When the window is complete, only
- * online users (O(online)) are checked for room membership and active org
- * membership instead of scanning every offline member. If the active window
- * overflows, falls back to the bounded conversation member scan (failing
- * closed past `MAX_PRESENCE_MEMBERS` member rows) and resolves each member's
- * presence through `by_conversation_user`, so duplicate, outsider, or
- * offboarded presence rows cannot starve live members out of the first page.
- * Deterministic output is sorted by profile id; outsiders remain unable to
- * read or inject presence.
- */
 export async function listPresenceForConversation(
   ctx: ListCtx,
   args: { conversationId: Id<"commsConversations"> },
-): Promise<PresenceEntry[]> {
+) {
   const org = requireOrganization(ctx.actor);
   const conversation = await requireConversationForActor(
     ctx,
@@ -221,8 +175,6 @@ export async function listPresenceForConversation(
     org._id,
   );
   const now = Date.now();
-  // Bounded read through the conversation expiry index: the `+1` lookahead
-  // distinguishes "complete set of active rows" from "overflowed window".
   const activeRows = await ctx.db
     .query("commsPresence")
     .withIndex("by_conversation_expiresAt", (q) =>
@@ -231,25 +183,7 @@ export async function listPresenceForConversation(
     .take(MAX_PRESENCE_MEMBERS + 1);
   if (activeRows.length === 0) return [];
 
-  const out: PresenceEntry[] = [];
-  const pushEntry = async (
-    userProfileId: Id<"userProfile">,
-    profile: Doc<"userProfile">,
-    presence: Doc<"commsPresence">,
-  ): Promise<void> => {
-    out.push({
-      userProfileId,
-      name: profile.name,
-      profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
-      lastSeenAt: presence.lastSeenAt,
-      expiresAt: presence.expiresAt,
-    });
-  };
-
   if (activeRows.length <= MAX_PRESENCE_MEMBERS) {
-    // O(online) fast path: every active row for this conversation is present
-    // in the window, so only those online users need verification. Deduplicate
-    // by the newest `_creationTime` write, matching `resolveActivePresenceForMember`.
     const winners = new Map<Id<"userProfile">, Doc<"commsPresence">>();
     for (const row of activeRows) {
       if (row.organizationId !== org._id) continue;
@@ -262,66 +196,62 @@ export async function listPresenceForConversation(
         winners.set(row.userProfileId, row);
       }
     }
-    for (const [userProfileId, presence] of winners) {
-      const member = await ctx.db
-        .query("commsMembers")
-        .withIndex("by_conversation_user", (q) =>
-          q
-            .eq("conversationId", conversation._id)
-            .eq("userProfileId", userProfileId),
-        )
-        .first();
-      if (!member) continue;
+    return sortPresenceEntries(
+      await mapSequential([...winners], async ([userProfileId, presence]) => {
+        const member = await findConversationMember(
+          ctx,
+          conversation._id,
+          userProfileId,
+        );
+        if (!member) return null;
+        const profile = await isActiveOrgMemberProfile(
+          ctx,
+          org._id,
+          userProfileId,
+        );
+        if (!profile) return null;
+        return {
+          userProfileId,
+          name: profile.name,
+          profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
+          lastSeenAt: presence.lastSeenAt,
+          expiresAt: presence.expiresAt,
+        };
+      }),
+    );
+  }
+
+  const memberRows = await loadConversationMemberRows(ctx, conversation._id);
+  const memberProfileIds = new Set<Id<"userProfile">>();
+  for (const row of memberRows) {
+    memberProfileIds.add(row.userProfileId);
+  }
+  return sortPresenceEntries(
+    await mapSequential([...memberProfileIds], async (userProfileId) => {
       const profile = await isActiveOrgMemberProfile(
         ctx,
         org._id,
         userProfileId,
       );
-      if (!profile) continue;
-      await pushEntry(userProfileId, profile, presence);
-    }
-    return sortPresenceEntries(out);
-  }
-
-  // Starvation-proof fallback: the active window overflowed (possibly with
-  // duplicate/outsider/cross-org rows), so iterate the bounded member set and
-  // resolve each member's own active presence row.
-  const memberRows = assertBoundedRows(
-    await ctx.db
-      .query("commsMembers")
-      .withIndex("by_conversation_user", (q) =>
-        q.eq("conversationId", conversation._id),
-      )
-      .order("asc")
-      .take(MAX_PRESENCE_MEMBERS + 1),
-    MAX_PRESENCE_MEMBERS,
-    "Conversation member rows",
+      if (!profile) return null;
+      const presence = await resolveActivePresenceForMember(ctx, {
+        conversationId: conversation._id,
+        organizationId: org._id,
+        userProfileId,
+        now,
+      });
+      if (!presence) return null;
+      return {
+        userProfileId,
+        name: profile.name,
+        profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
+        lastSeenAt: presence.lastSeenAt,
+        expiresAt: presence.expiresAt,
+      };
+    }),
   );
-  const memberProfileIds = new Set<Id<"userProfile">>();
-  for (const row of memberRows) {
-    memberProfileIds.add(row.userProfileId);
-  }
-  for (const userProfileId of memberProfileIds) {
-    const profile = await isActiveOrgMemberProfile(ctx, org._id, userProfileId);
-    if (!profile) continue;
-    const presence = await resolveActivePresenceForMember(ctx, {
-      conversationId: conversation._id,
-      organizationId: org._id,
-      userProfileId,
-      now,
-    });
-    if (!presence) continue;
-    await pushEntry(userProfileId, profile, presence);
-  }
-  return sortPresenceEntries(out);
 }
 
-/**
- * Scheduled expected-expiry deletion for one presence row. Deletes only when
- * the row still exists with the exact `expectedExpiresAt` and is expired; if
- * fired early it reschedules for the stored expiry, and if the row was
- * extended/deleted/replaced it is a no-op under the expected-expiry guard.
- */
 export async function expirePresence(
   ctx: WriteCtx,
   args: { presenceId: Id<"commsPresence">; expectedExpiresAt: number },
@@ -345,12 +275,6 @@ export async function expirePresence(
   return { removed: true };
 }
 
-/**
- * Validate purge args and delete expired presence rows in bounded batches.
- * When a chunk fills the requested limit, schedule a bounded continuation
- * chunk so a backlog larger than the daily cron limit drains until caught up
- * without introducing idle polling.
- */
 export async function purgeExpiredPresence(
   ctx: WriteCtx,
   args: { limit?: number; now?: number },

@@ -1,8 +1,4 @@
 // Booking money summary: Total / Confirmed / Unverified / Due.
-// Unverified money is shown separately and never counts toward
-// Confirmed until staff confirms it. Optional children (the booking
-// actions) render below the stats in the same card.
-
 import type { ReactNode } from "react";
 import { formatPHP } from "@/components/admin/shared/format";
 import { Badge } from "@/components/ui/badge";
@@ -26,7 +22,6 @@ export function BookingMoneyCard({
     { label: "Unverified", value: unverifiedCents },
     { label: "Due", value: dueCents },
   ];
-
   return (
     <Card>
       <CardHeader>

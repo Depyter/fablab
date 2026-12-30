@@ -1,8 +1,4 @@
-// Comms presence endpoints: authenticated presence endpoints. Identity is the
-// actor's profile id (never caller-asserted); heartbeat and list both require org +
-// conversation access through the same awaited membership gate as chat. Table
-// access and business rules live in service/presence.ts; these handlers stay
-// thin authz/validator wrappers.
+// Comms presence endpoints: thin authz/validator wrappers over service/presence.ts.
 import { v } from "convex/values";
 import { internalMutation } from "../_generated/server";
 import { authzMutation, authzQuery } from "../lib/authz";
@@ -35,7 +31,6 @@ export const purgeExpiredPresence = internalMutation({
   handler: async (ctx, args) => await purgeExpiredPresenceService(ctx, args),
 });
 
-/** Scheduled expected-expiry deletion for one presence row (TTL invalidation). */
 export const expirePresence = internalMutation({
   args: {
     presenceId: v.id("commsPresence"),

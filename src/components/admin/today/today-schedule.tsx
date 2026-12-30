@@ -1,6 +1,4 @@
-// Today's schedule timeline: a proportional day view of the bookings
-// happening today, with lane packing for overlapping windows.
-
+// Today's proportional day timeline with lane packing for overlaps.
 import type { Id } from "@convex/_generated/dataModel";
 import {
   computeScheduleGeometry,
@@ -14,17 +12,18 @@ import { Badge } from "@/components/ui/badge";
 import { bookingTypeColor } from "@/lib/type-colors";
 import { cn } from "@/lib/utils";
 
+type TimelineProps = {
+  items: ReadonlyArray<TodayScheduleItem>;
+  timeZone: string;
+  now: number;
+  onSelectBooking: (bookingId: Id<"bookings">) => void;
+};
 export function TodayScheduleTimeline({
   items,
   timeZone,
   now,
   onSelectBooking,
-}: {
-  items: ReadonlyArray<TodayScheduleItem>;
-  timeZone: string;
-  now: number;
-  onSelectBooking: (bookingId: Id<"bookings">) => void;
-}) {
+}: TimelineProps) {
   const {
     paneStart,
     pxPerMinute,
@@ -34,7 +33,7 @@ export function TodayScheduleTimeline({
     paneHours,
     nowTop,
   } = computeScheduleGeometry(items, now);
-
+  const topOf = (ts: number) => ((ts - paneStart) / 60_000) * pxPerMinute;
   return (
     <section aria-labelledby="today-schedule-heading" className="min-w-0">
       <div className="overflow-hidden rounded-2xl border border-border bg-card">
@@ -66,10 +65,7 @@ export function TodayScheduleTimeline({
                 key={hour}
                 aria-hidden="true"
                 className="absolute inset-x-0 flex items-center"
-                style={{
-                  top: ((hour - paneStart) / 60_000) * pxPerMinute,
-                  height: 1,
-                }}
+                style={{ top: topOf(hour), height: 1 }}
               >
                 <span className="w-12 shrink-0 pr-2 text-right text-xs text-muted-foreground tabular-nums">
                   {formatScheduleHour(hour, timeZone)}
@@ -90,24 +86,19 @@ export function TodayScheduleTimeline({
             {scheduleLanes.map(({ row, lane }) => {
               const nextStep = scheduleNextStep(row);
               const typeColor = bookingTypeColor(row.kind);
-              // Reduce detail as lanes multiply: many lanes shows
-              // title only, two lanes adds time + next step, a
-              // single lane also shows the participant.
+              // Reduce detail as lanes multiply: many lanes show title only,
+              // two add time + next step, one also shows the participant.
               const showMeta = laneCount < 3;
-              const showParticipant = laneCount === 1;
-              const showBadge = laneCount < 3;
-              const top = ((row.startsAt - paneStart) / 60_000) * pxPerMinute;
-              const height = Math.max(
-                ((row.endsAt - row.startsAt) / 60_000) * pxPerMinute,
-                72,
-              );
               return (
                 <li
                   key={row.bookingId}
                   className="absolute"
                   style={{
-                    top,
-                    height,
+                    top: topOf(row.startsAt),
+                    height: Math.max(
+                      topOf(row.endsAt) - topOf(row.startsAt),
+                      72,
+                    ),
                     left: `calc(3rem + ${lane} * (100% - 3rem) / ${laneCount} + 3px)`,
                     width: `calc((100% - 3rem) / ${laneCount} - 6px)`,
                   }}
@@ -138,10 +129,10 @@ export function TodayScheduleTimeline({
                           row.endsAt,
                           timeZone,
                         )}
-                        {showParticipant ? ` · ${row.participantName}` : ""}
+                        {laneCount === 1 ? ` · ${row.participantName}` : ""}
                       </span>
                     ) : null}
-                    {showBadge ? (
+                    {showMeta ? (
                       <Badge
                         variant={nextStep.needsAction ? "secondary" : "outline"}
                       >

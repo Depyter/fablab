@@ -27,14 +27,13 @@ export async function isStorageFlagged(
   storageId: Id<"_storage">,
 ): Promise<boolean> {
   const record = await getFileRecordByStorageId(ctx, storageId);
-  if (!record) return false;
-  return record.status === "flagged" || record.moderationStatus === "flagged";
+  return (
+    record !== null &&
+    (record.status === "flagged" || record.moderationStatus === "flagged")
+  );
 }
 
-/** Storage URL for a profile picture, or null unless the gateway record is
- * eligible (clean, or skipped with explicit bypass; pending/flagged null).
- * Eligibility and the storage read are owned by the files gateway
- * (`getEligibleStorageUrl`); this helper never touches `ctx.storage`. */
+/** Gateway-eligible profile picture URL (clean, or explicit skipped bypass). */
 export async function getSafeProfilePicUrl(
   ctx: StorageLookupCtx & {
     storage: Pick<QueryCtx, "storage">["storage"];

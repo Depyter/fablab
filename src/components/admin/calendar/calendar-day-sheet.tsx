@@ -19,11 +19,7 @@ import {
 
 export type ItemKind = "FABRICATION" | "WORKSHOP" | "RESOURCE_BOOKING" | null;
 
-/**
- * Booking-kind resolution shared with the calendar dots: redacted slots have
- * no kind; resource-tab lines are resource bookings; service-tab bookings
- * follow their frame service category.
- */
+/** Resolve the booking kind shared by day-sheet rows and calendar blocks. */
 export function resolveItemKind(
   item: CalendarItemLike,
   tab: "services" | "resources",
@@ -53,6 +49,7 @@ function DayItemRow({
   serviceById: ReadonlyMap<string, FrameServiceLike>;
   timeZone?: string;
 }) {
+  const when = formatTimeRange(item.startTime, item.endTime, timeZone);
   if (isRedactedSlot(item)) {
     return (
       <li className="grid gap-1 rounded-xl border border-border bg-card px-3.5 py-3">
@@ -61,7 +58,7 @@ function DayItemRow({
           <Badge variant="secondary">Reserved</Badge>
         </div>
         <span className="text-xs text-muted-foreground tabular-nums">
-          {formatTimeRange(item.startTime, item.endTime, timeZone)}
+          {when}
         </span>
       </li>
     );
@@ -91,7 +88,7 @@ function DayItemRow({
           </Badge>
         </div>
         <span className="text-xs text-muted-foreground tabular-nums">
-          {formatTimeRange(item.startTime, item.endTime, timeZone)}
+          {when}
         </span>
         <span className="text-sm text-muted-foreground">{item.clientName}</span>
       </li>
@@ -118,9 +115,7 @@ function DayItemRow({
           <Badge variant="secondary">{statusLabel(item.projectStatus)}</Badge>
         </span>
       </div>
-      <span className="text-xs text-muted-foreground tabular-nums">
-        {formatTimeRange(item.startTime, item.endTime, timeZone)}
-      </span>
+      <span className="text-xs text-muted-foreground tabular-nums">{when}</span>
       {item.clientName ? (
         <span className="text-sm text-muted-foreground">
           with {item.clientName}

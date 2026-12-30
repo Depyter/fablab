@@ -14,65 +14,77 @@ import {
   removeOrgMemberCommsAccess,
   requireConversationForActor,
 } from "../convex/comms/service";
+import { createExtraUser, insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-
-async function insertOrg(
+type OrgId = Id<"organizations">;
+type ConvId = Id<"commsConversations">;
+type ThreadId = Id<"commsThreads">;
+type Entry = {
+  linkedType: string;
+  linkedId: string;
+  conversationId: ConvId;
+  threadId: ThreadId | null;
+};
+const insertLinked = (
   t: Ctx["t"],
-  name: string,
-  slug: string,
-): Promise<Id<"organizations">> {
-  return await t.run((c) =>
-    c.db.insert("organizations", {
-      name,
-      slug,
-      timeZone: "Asia/Manila",
-      currency: "PHP",
-      status: "active",
-    }),
-  );
-}
-
-async function insertLinkedConversation(
-  t: Ctx["t"],
-  args: {
-    organizationId: Id<"organizations">;
-    title: string;
-    linkedType: string;
-    linkedId: string;
-  },
-): Promise<Id<"commsConversations">> {
-  return await t.run((c) =>
+  org: OrgId,
+  title: string,
+  linkedType: string,
+  linkedId: string,
+) =>
+  t.run((c) =>
     c.db.insert("commsConversations", {
-      organizationId: args.organizationId,
-      title: args.title,
+      organizationId: org,
+      title,
       kind: "linked",
       visibility: "private",
-      linkedType: args.linkedType,
-      linkedId: args.linkedId,
+      linkedType,
+      linkedId,
       archived: false,
     }),
   );
-}
-
-async function insertThread(
+const insertThread = (
   t: Ctx["t"],
-  organizationId: Id<"organizations">,
-  conversationId: Id<"commsConversations">,
+  org: OrgId,
+  conversationId: ConvId,
   title: string,
-): Promise<Id<"commsThreads">> {
-  return await t.run((c) =>
+) =>
+  t.run((c) =>
     c.db.insert("commsThreads", {
-      organizationId,
+      organizationId: org,
       conversationId,
       title,
       archived: false,
       messageCount: 0,
     }),
   );
-}
-
+const entry = (
+  linkedType: string,
+  linkedId: string,
+  conversationId: ConvId,
+  threadId: ThreadId | null,
+): Entry => ({ linkedType, linkedId, conversationId, threadId });
+const linkThreads = (ctx: Ctx) => ({
+  linked: (org: OrgId, title: string, kind: string, id: string) =>
+    insertLinked(ctx.t, org, title, kind, id),
+  thread: (org: OrgId, conversationId: ConvId, title: string) =>
+    insertThread(ctx.t, org, conversationId, title),
+});
+const listLocators = (
+  ctx: Ctx,
+  org: OrgId,
+  extra:
+    | {
+        entities: Array<{ linkedType: string; linkedId: string }>;
+        limit?: number;
+      }
+    | { linkedType: string; linkedIds: string[]; limit?: number },
+) =>
+  ctx.t.run((c) =>
+    listConversationLocatorsForEntities(c, { organizationId: org, ...extra }),
+  );
 describe("comms domain service cross-domain API", () => {
   test("barrel re-exports cross-domain comms read/write helpers", () => {
     for (const fn of [
@@ -91,188 +103,124 @@ describe("comms domain service cross-domain API", () => {
       expect(typeof fn).toBe("function");
     }
   });
-
   test("removeOrgMemberCommsAccess drains all org/user member rows and leaves other orgs/users untouched", async () => {
     const ctx = await setupUsers();
-    const orgA = await insertOrg(ctx.t, "Comms Offboard A", "comms-offboard-a");
-    const orgB = await insertOrg(ctx.t, "Comms Offboard B", "comms-offboard-b");
-    const otherProfileId = await ctx.t.run((c) =>
-      c.db.insert("userProfile", {
-        userId: "comms-offboard-other",
-        name: "Comms Other",
-        email: "comms-other@example.test",
-        privileges: [],
-        accountStatus: "active",
-      }),
+    const orgA = await insertOrg(ctx.t, "Comms Offboard A");
+    const orgB = await insertOrg(ctx.t, "Comms Offboard B");
+    const other = await createExtraUser(
+      ctx,
+      "comms-offboard-other",
+      "Comms Other",
+      "comms-other@example.test",
     );
-
-    // 105 direct memberships in orgA forces the bounded 100-row drain loop
-    // past its first batch; plus rows for another user and another org.
-    const fixture = await ctx.t.run(async (c) => {
-      const orgAConversationIds: Array<Id<"commsConversations">> = [];
-      for (let i = 0; i < 105; i += 1) {
-        const conversationId = await c.db.insert("commsConversations", {
-          organizationId: orgA,
-          title: `Offboard Chat ${i}`,
+    // 105 direct memberships in orgA forces the bounded 100-row drain loop past
+    // its first batch; plus rows for another user and another org.
+    const { orgBConversationId } = await ctx.t.run(async (c) => {
+      const addChannel = (organizationId: OrgId, title: string) =>
+        c.db.insert("commsConversations", {
+          organizationId,
+          title,
           kind: "channel",
           visibility: "private",
           archived: false,
         });
-        orgAConversationIds.push(conversationId);
-        await c.db.insert("commsMembers", {
-          organizationId: orgA,
+      const addMember = (
+        organizationId: OrgId,
+        conversationId: ConvId,
+        userProfileId: Id<"userProfile">,
+      ) =>
+        c.db.insert("commsMembers", {
+          organizationId,
           conversationId,
-          userProfileId: ctx.harleyId,
+          userProfileId,
         });
+      const orgAConversationIds: ConvId[] = [];
+      for (let i = 0; i < 105; i += 1) {
+        const conversationId = await addChannel(orgA, `Offboard Chat ${i}`);
+        orgAConversationIds.push(conversationId);
+        await addMember(orgA, conversationId, ctx.harleyId);
       }
-      const sharedConversationId =
-        orgAConversationIds[0] as Id<"commsConversations">;
-      await c.db.insert("commsMembers", {
-        organizationId: orgA,
-        conversationId: sharedConversationId,
-        userProfileId: otherProfileId,
-      });
-      const orgBConversationId = await c.db.insert("commsConversations", {
-        organizationId: orgB,
-        title: "Other Org Chat",
-        kind: "channel",
-        visibility: "private",
-        archived: false,
-      });
-      await c.db.insert("commsMembers", {
-        organizationId: orgB,
-        conversationId: orgBConversationId,
-        userProfileId: ctx.harleyId,
-      });
+      const shared = orgAConversationIds[0] as ConvId;
+      await addMember(orgA, shared, other.id);
+      const orgBConversationId = await addChannel(orgB, "Other Org Chat");
+      await addMember(orgB, orgBConversationId, ctx.harleyId);
       return { orgBConversationId };
     });
-
-    const result = await ctx.t.run((c) =>
-      removeOrgMemberCommsAccess(c, {
-        organizationId: orgA,
-        userProfileId: ctx.harleyId,
-      }),
-    );
-    expect(result).toEqual({ removedMemberRows: 105 });
-
-    const remaining = await ctx.t.run(async (c) => ({
-      targetOrgRows: await c.db
-        .query("commsMembers")
-        .withIndex("by_org_user", (q) =>
-          q.eq("organizationId", orgA).eq("userProfileId", ctx.harleyId),
-        )
-        .collect(),
-      otherUserRows: await c.db
-        .query("commsMembers")
-        .withIndex("by_org_user", (q) =>
-          q.eq("organizationId", orgA).eq("userProfileId", otherProfileId),
-        )
-        .collect(),
-      otherOrgRows: await c.db
-        .query("commsMembers")
-        .withIndex("by_org_user", (q) =>
-          q.eq("organizationId", orgB).eq("userProfileId", ctx.harleyId),
-        )
-        .collect(),
-    }));
+    const removeHarley = () =>
+      ctx.t.run((c) =>
+        removeOrgMemberCommsAccess(c, {
+          organizationId: orgA,
+          userProfileId: ctx.harleyId,
+        }),
+      );
+    expect(await removeHarley()).toEqual({ removedMemberRows: 105 });
+    const remaining = await ctx.t.run(async (c) => {
+      const memberRows = (orgId: OrgId, userId: Id<"userProfile">) =>
+        c.db
+          .query("commsMembers")
+          .withIndex("by_org_user", (q) =>
+            q.eq("organizationId", orgId).eq("userProfileId", userId),
+          )
+          .collect();
+      return {
+        targetOrgRows: await memberRows(orgA, ctx.harleyId),
+        otherUserRows: await memberRows(orgA, other.id),
+        otherOrgRows: await memberRows(orgB, ctx.harleyId),
+      };
+    });
     expect(remaining.targetOrgRows).toHaveLength(0);
     expect(remaining.otherUserRows).toHaveLength(1);
     expect(remaining.otherOrgRows).toHaveLength(1);
-    expect(remaining.otherOrgRows[0]?.conversationId).toBe(
-      fixture.orgBConversationId,
-    );
-
+    expect(remaining.otherOrgRows[0]?.conversationId).toBe(orgBConversationId);
     // Idempotent replay removes nothing.
-    const replay = await ctx.t.run((c) =>
-      removeOrgMemberCommsAccess(c, {
-        organizationId: orgA,
-        userProfileId: ctx.harleyId,
-      }),
-    );
-    expect(replay).toEqual({ removedMemberRows: 0 });
+    expect(await removeHarley()).toEqual({ removedMemberRows: 0 });
   });
-
   test("getConversationLocatorForEntity returns conversation/first-thread fields scoped by org and link", async () => {
     const ctx = await setupUsers();
-    const orgA = await insertOrg(ctx.t, "Comms Locator A", "comms-locator-a");
-    const orgB = await insertOrg(ctx.t, "Comms Locator B", "comms-locator-b");
-
-    const orgAConversationId = await insertLinkedConversation(ctx.t, {
-      organizationId: orgA,
-      title: "Booking One",
-      linkedType: "booking",
-      linkedId: "booking-1",
-    });
-    const firstThreadId = await insertThread(
-      ctx.t,
+    const orgA = await insertOrg(ctx.t, "Comms Locator A");
+    const orgB = await insertOrg(ctx.t, "Comms Locator B");
+    const { linked, thread } = linkThreads(ctx);
+    const orgAConversationId = await linked(
       orgA,
-      orgAConversationId,
-      "First",
+      "Booking One",
+      "booking",
+      "booking-1",
     );
+    const firstThreadId = await thread(orgA, orgAConversationId, "First");
     await new Promise((resolve) => setTimeout(resolve, 2));
-    await insertThread(ctx.t, orgA, orgAConversationId, "Second");
-
-    // Same linked id under a different linkedType and a conversation with no
-    // threads must not alter booking resolution.
-    await insertLinkedConversation(ctx.t, {
-      organizationId: orgA,
-      title: "Resource Same Id",
-      linkedType: "resource",
-      linkedId: "booking-1",
-    });
-    const threadlessConversationId = await insertLinkedConversation(ctx.t, {
-      organizationId: orgA,
-      title: "Threadless Booking",
-      linkedType: "booking",
-      linkedId: "booking-2",
-    });
-
-    const orgBConversationId = await insertLinkedConversation(ctx.t, {
-      organizationId: orgB,
-      title: "Other Org Booking One",
-      linkedType: "booking",
-      linkedId: "booking-1",
-    });
-    const orgBThreadId = await insertThread(
-      ctx.t,
-      orgB,
-      orgBConversationId,
-      "Other Thread",
+    await thread(orgA, orgAConversationId, "Second");
+    // Same linked id under another linkedType and a threadless conversation
+    // must not alter booking resolution.
+    await linked(orgA, "Resource Same Id", "resource", "booking-1");
+    const threadlessConversationId = await linked(
+      orgA,
+      "Threadless Booking",
+      "booking",
+      "booking-2",
     );
-
-    const results = await ctx.t.run(async (c) => ({
-      orgABookingOne: await getConversationLocatorForEntity(c, {
-        organizationId: orgA,
-        linkedType: "booking",
-        linkedId: "booking-1",
-      }),
-      orgABookingTwo: await getConversationLocatorForEntity(c, {
-        organizationId: orgA,
-        linkedType: "booking",
-        linkedId: "booking-2",
-      }),
-      orgAResource: await getConversationLocatorForEntity(c, {
-        organizationId: orgA,
-        linkedType: "resource",
-        linkedId: "booking-1",
-      }),
-      missing: await getConversationLocatorForEntity(c, {
-        organizationId: orgA,
-        linkedType: "booking",
-        linkedId: "missing",
-      }),
-      crossOrg: await getConversationLocatorForEntity(c, {
-        organizationId: orgB,
-        linkedType: "booking",
-        linkedId: "booking-1",
-      }),
-      wrongTypeCovered: await getConversationLocatorForEntity(c, {
-        organizationId: orgA,
-        linkedType: "event",
-        linkedId: "booking-1",
-      }),
-    }));
-
+    const orgBConversationId = await linked(
+      orgB,
+      "Other Org Booking One",
+      "booking",
+      "booking-1",
+    );
+    const orgBThreadId = await thread(orgB, orgBConversationId, "Other Thread");
+    const loc = (org: OrgId, linkedType: string, linkedId: string) =>
+      ctx.t.run((c) =>
+        getConversationLocatorForEntity(c, {
+          organizationId: org,
+          linkedType,
+          linkedId,
+        }),
+      );
+    const results = {
+      orgABookingOne: await loc(orgA, "booking", "booking-1"),
+      orgABookingTwo: await loc(orgA, "booking", "booking-2"),
+      orgAResource: await loc(orgA, "resource", "booking-1"),
+      missing: await loc(orgA, "booking", "missing"),
+      crossOrg: await loc(orgB, "booking", "booking-1"),
+      wrongTypeCovered: await loc(orgA, "event", "booking-1"),
+    };
     expect(results.orgABookingOne).toEqual({
       conversationId: orgAConversationId,
       threadId: firstThreadId,
@@ -297,57 +245,39 @@ describe("comms domain service cross-domain API", () => {
       threadId: orgBThreadId,
     });
   });
-
   test("listConversationLocatorsForEntities scopes, dedupes, supports linkedIds/limit, and enforces bounds", async () => {
     const ctx = await setupUsers();
-    const orgA = await insertOrg(ctx.t, "Comms Batch A", "comms-batch-a");
-    const orgB = await insertOrg(ctx.t, "Comms Batch B", "comms-batch-b");
-
-    const bookingOneConv = await insertLinkedConversation(ctx.t, {
-      organizationId: orgA,
-      title: "Batch Booking One",
-      linkedType: "booking",
-      linkedId: "b1",
-    });
-    const bookingOneThread = await insertThread(
-      ctx.t,
+    const orgA = await insertOrg(ctx.t, "Comms Batch A");
+    const orgB = await insertOrg(ctx.t, "Comms Batch B");
+    const { linked, thread } = linkThreads(ctx);
+    const bookingOneConv = await linked(
       orgA,
-      bookingOneConv,
-      "Updates",
+      "Batch Booking One",
+      "booking",
+      "b1",
     );
-    const bookingTwoConv = await insertLinkedConversation(ctx.t, {
-      organizationId: orgA,
-      title: "Batch Booking Two",
-      linkedType: "booking",
-      linkedId: "b2",
-    });
-    const resourceConv = await insertLinkedConversation(ctx.t, {
-      organizationId: orgA,
-      title: "Batch Resource",
-      linkedType: "resource",
-      linkedId: "r1",
-    });
-    const resourceThread = await insertThread(
-      ctx.t,
+    const bookingOneThread = await thread(orgA, bookingOneConv, "Updates");
+    const bookingTwoConv = await linked(
       orgA,
-      resourceConv,
-      "Resource Updates",
+      "Batch Booking Two",
+      "booking",
+      "b2",
     );
+    const resourceConv = await linked(orgA, "Batch Resource", "resource", "r1");
+    const resourceThread = await thread(orgA, resourceConv, "Resource Updates");
     // Cross-org row with the same linkedType/linkedId must never be returned
     // for orgA and must resolve for orgB.
-    const orgBBookingOneConv = await insertLinkedConversation(ctx.t, {
-      organizationId: orgB,
-      title: "Other Org Booking One",
-      linkedType: "booking",
-      linkedId: "b1",
-    });
-    const orgBBookingOneThread = await insertThread(
-      ctx.t,
+    const orgBBookingOneConv = await linked(
+      orgB,
+      "Other Org Booking One",
+      "booking",
+      "b1",
+    );
+    const orgBBookingOneThread = await thread(
       orgB,
       orgBBookingOneConv,
       "Other Updates",
     );
-
     const entities = [
       { linkedType: "booking", linkedId: "b1" },
       { linkedType: "booking", linkedId: "missing" },
@@ -355,95 +285,41 @@ describe("comms domain service cross-domain API", () => {
       { linkedType: "booking", linkedId: "b2" },
       { linkedType: "resource", linkedId: "r1" },
     ];
-    const results = await ctx.t.run(async (c) => ({
-      orgA: await listConversationLocatorsForEntities(c, {
-        organizationId: orgA,
-        entities,
-      }),
-      byLinkedIds: await listConversationLocatorsForEntities(c, {
-        organizationId: orgA,
+    const results = {
+      orgA: await listLocators(ctx, orgA, { entities }),
+      byLinkedIds: await listLocators(ctx, orgA, {
         linkedType: "booking",
         linkedIds: ["b1", "b2", "missing"],
       }),
-      limited: await listConversationLocatorsForEntities(c, {
-        organizationId: orgA,
-        entities,
-        limit: 1,
-      }),
-      orgB: await listConversationLocatorsForEntities(c, {
-        organizationId: orgB,
+      limited: await listLocators(ctx, orgA, { entities, limit: 1 }),
+      orgB: await listLocators(ctx, orgB, {
         entities: [{ linkedType: "booking", linkedId: "b1" }],
       }),
-      empty: await listConversationLocatorsForEntities(c, {
-        organizationId: orgA,
-        entities: [],
-      }),
-    }));
-
+      empty: await listLocators(ctx, orgA, { entities: [] }),
+    };
     expect(results.orgA).toEqual([
-      {
-        linkedType: "booking",
-        linkedId: "b1",
-        conversationId: bookingOneConv,
-        threadId: bookingOneThread,
-      },
-      {
-        linkedType: "booking",
-        linkedId: "b2",
-        conversationId: bookingTwoConv,
-        threadId: null,
-      },
-      {
-        linkedType: "resource",
-        linkedId: "r1",
-        conversationId: resourceConv,
-        threadId: resourceThread,
-      },
+      entry("booking", "b1", bookingOneConv, bookingOneThread),
+      entry("booking", "b2", bookingTwoConv, null),
+      entry("resource", "r1", resourceConv, resourceThread),
     ]);
     expect(results.byLinkedIds).toEqual([
-      {
-        linkedType: "booking",
-        linkedId: "b1",
-        conversationId: bookingOneConv,
-        threadId: bookingOneThread,
-      },
-      {
-        linkedType: "booking",
-        linkedId: "b2",
-        conversationId: bookingTwoConv,
-        threadId: null,
-      },
+      entry("booking", "b1", bookingOneConv, bookingOneThread),
+      entry("booking", "b2", bookingTwoConv, null),
     ]);
     expect(results.limited).toEqual([
-      {
-        linkedType: "booking",
-        linkedId: "b1",
-        conversationId: bookingOneConv,
-        threadId: bookingOneThread,
-      },
+      entry("booking", "b1", bookingOneConv, bookingOneThread),
     ]);
     expect(results.orgB).toEqual([
-      {
-        linkedType: "booking",
-        linkedId: "b1",
-        conversationId: orgBBookingOneConv,
-        threadId: orgBBookingOneThread,
-      },
+      entry("booking", "b1", orgBBookingOneConv, orgBBookingOneThread),
     ]);
     expect(results.empty).toEqual([]);
-
     // Validation bounds: reject over-cap entity batches and invalid limits.
     const tooMany = Array.from(
       { length: MAX_CONVERSATION_LOCATOR_BATCH + 1 },
       (_, i) => ({ linkedType: "booking", linkedId: `overflow-${i}` }),
     );
     await expect(
-      ctx.t.run((c) =>
-        listConversationLocatorsForEntities(c, {
-          organizationId: orgA,
-          entities: tooMany,
-        }),
-      ),
+      listLocators(ctx, orgA, { entities: tooMany }),
     ).rejects.toThrow(
       new RegExp(
         `At most ${MAX_CONVERSATION_LOCATOR_BATCH} conversation locator entities`,
@@ -458,13 +334,10 @@ describe("comms domain service cross-domain API", () => {
       MAX_CONVERSATION_LOCATOR_BATCH + 1,
     ]) {
       await expect(
-        ctx.t.run((c) =>
-          listConversationLocatorsForEntities(c, {
-            organizationId: orgA,
-            entities: [{ linkedType: "booking", linkedId: "b1" }],
-            limit: badLimit,
-          }),
-        ),
+        listLocators(ctx, orgA, {
+          entities: [{ linkedType: "booking", linkedId: "b1" }],
+          limit: badLimit,
+        }),
       ).rejects.toThrow(/limit must be an integer in \[1, 500\]/);
     }
   });

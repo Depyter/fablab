@@ -1,5 +1,5 @@
 // Retention purge for terminal moderation tasks: clears target task pointers
-// and deletes expired task rows in bounded status-indexed scans.
+// and deletes aged rows in bounded status-indexed scans.
 import { ConvexError } from "convex/values";
 import type { MutationCtx } from "../../_generated/server";
 import { resolveScanLimit } from "../../lib/invariants";
@@ -14,16 +14,8 @@ const TERMINAL_TASK_STATUSES = [
   "skipped",
   "superseded",
 ] as const;
-
-type WriteDbCtx = MutationCtx;
-
-/**
- * Retention purge: validates maxAgeMs/limit bounds, scans terminal tasks
- * ordered by creation time, clears target moderationTaskId references still
- * pointing at deleted tasks, and deletes expired rows.
- */
 export async function purgeModerationTasks(
-  ctx: WriteDbCtx,
+  ctx: MutationCtx,
   args: { maxAgeMs: number; limit?: number },
 ): Promise<{ deleted: number }> {
   if (!Number.isSafeInteger(args.maxAgeMs) || args.maxAgeMs < 0) {
@@ -37,7 +29,7 @@ export async function purgeModerationTasks(
   for (const status of TERMINAL_TASK_STATUSES) {
     const rows = await ctx.db
       .query("moderationTasks")
-      .withIndex("by_status", (q) => q.eq("status", status))
+      .withIndex("by_status", (index) => index.eq("status", status))
       .order("asc")
       .take(limit);
     for (const row of rows) {
@@ -48,7 +40,7 @@ export async function purgeModerationTasks(
         row._id,
       );
       await ctx.db.delete("moderationTasks", row._id);
-      deleted++;
+      deleted += 1;
     }
   }
   return { deleted };

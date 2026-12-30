@@ -4,9 +4,12 @@ import { useQuery } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
 import { type SubmitEvent, useState } from "react";
 import { toast } from "sonner";
-import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import {
+  EnumSelect,
+  type EnumSelectOption,
+} from "@/components/admin/shared/form-controls";
 import { viewerHasRole } from "@/components/admin/shared/permissions";
-import { parseSelectValue } from "@/components/admin/shared/select-utils";
+import { useAdminAction } from "@/components/admin/shared/use-admin-action";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -22,37 +25,22 @@ import {
   FieldLabel,
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 
 type InviteRole = "admin" | "staff" | "member";
-
-const INVITE_ROLES: ReadonlyArray<{ value: InviteRole; label: string }> = [
+const INVITE_ROLES: ReadonlyArray<EnumSelectOption<InviteRole>> = [
   { value: "admin", label: "Admin" },
   { value: "staff", label: "Staff" },
   { value: "member", label: "Member" },
 ];
-
-const INVITE_ROLE_VALUES: ReadonlyArray<InviteRole> = INVITE_ROLES.map(
-  (option) => option.value,
-);
-
 export function InviteForm() {
   const profileQuery = useQuery(
     convexQuery(api.identity.profiles.getMyProfile, {}),
   );
   const canInvite = viewerHasRole(profileQuery.data, ["owner", "admin"]);
-
   const inviteMember = useMutation(api.identity.memberships.inviteMember);
+  const { pending, run } = useAdminAction();
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<InviteRole>("member");
-  const [busy, setBusy] = useState(false);
-
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     const trimmed = email.trim();
@@ -60,18 +48,11 @@ export function InviteForm() {
       toast.error("Enter an email address to invite");
       return;
     }
-    setBusy(true);
-    try {
-      await inviteMember({ email: trimmed, role });
-      toast.success(`Invitation sent to ${trimmed}`);
-      setEmail("");
-    } catch (err) {
-      toast.error(cleanErrorMessage(err));
-    } finally {
-      setBusy(false);
-    }
+    await run(() => inviteMember({ email: trimmed, role }), {
+      successMessage: `Invitation sent to ${trimmed}`,
+      onSuccess: () => setEmail(""),
+    });
   };
-
   return (
     <Card>
       <CardHeader>
@@ -108,28 +89,17 @@ export function InviteForm() {
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="invite-role">Role</FieldLabel>
-                  <Select
+                  <EnumSelect
+                    id="invite-role"
                     value={role}
-                    onValueChange={(value) =>
-                      setRole(
-                        parseSelectValue(value, INVITE_ROLE_VALUES, "member"),
-                      )
-                    }
-                  >
-                    <SelectTrigger id="invite-role">
-                      <SelectValue placeholder="Pick a role" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {INVITE_ROLES.map((option) => (
-                        <SelectItem key={option.value} value={option.value}>
-                          {option.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                    onValueChange={setRole}
+                    options={INVITE_ROLES}
+                    fallback="member"
+                    placeholder="Pick a role"
+                  />
                 </Field>
-                <Button type="submit" disabled={busy || email.trim() === ""}>
-                  {busy ? "Sending…" : "Send invitation"}
+                <Button type="submit" disabled={pending || email.trim() === ""}>
+                  {pending ? "Sending…" : "Send invitation"}
                 </Button>
               </FieldGroup>
               <FieldDescription>

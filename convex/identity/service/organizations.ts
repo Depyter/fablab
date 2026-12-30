@@ -1,8 +1,3 @@
-// Identity organizations domain service: owns organization, membership (owner
-// bootstrap), invitation (archive expiry), and audit table access and business
-// rules. Convex endpoints in ../organizations.ts stay thin authz/validator
-// wrappers over these functions; other domains should call the exported
-// source/query helpers instead of reading or writing these tables directly.
 import { ConvexError } from "convex/values";
 import { slugifyGeneric } from "../../../shared/platformConfig";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -16,23 +11,19 @@ import {
   resolveScanLimit,
 } from "../../lib/invariants";
 import {
-  decodeTimeIdCursor,
-  encodeTimeIdCursor,
+  collectFilteredKeysetPage,
+  createScopedTimeIdCursorCodec,
   type TimeIdCursor,
+  timeIdTieBreakFilter,
+  toLookaheadRowsPage,
 } from "../../lib/pagination";
 
 const MAX_ORG_DESCRIPTION_LENGTH = 2000;
 const MAX_ORG_WEBSITE_URL_LENGTH = 500;
-/** Hard cap for bounded active-organization list/scan queries. */
 export const MAX_ACTIVE_ORGANIZATIONS_LIST = 500;
-/** Fail-closed cap for pending invitations expired by organization archive. */
 const MAX_ARCHIVE_INVITATION_SCAN = 1000;
-
-/** Shared hard cap for bounded client-facing list scans (overflow at +1). */
 export const MAX_LIST_SCAN = 1000;
-
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
-
 export interface MyOrganizationSummary {
   _id: Id<"organizations">;
   name: string;
@@ -45,27 +36,13 @@ export interface MyOrganizationSummary {
   role: Doc<"memberships">["role"];
   membershipStatus: Doc<"memberships">["status"];
 }
-
-/**
- * Load an organization by id. Cross-domain callers should use this source
- * helper instead of reading the `organizations` table directly. Returns `null`
- * when the organization does not exist. Raw read caveat: archived organizations
- * are returned too; gate with `isOrganizationActive` or use an active-only
- * helper before exposing or mutating org-scoped data.
- */
+/** Raw org source helper (returns null when missing; archived rows included). */
 export async function getOrganizationById(
   ctx: DbCtx,
   organizationId: Id<"organizations">,
 ): Promise<Doc<"organizations"> | null> {
   return await ctx.db.get("organizations", organizationId);
 }
-
-/**
- * Raw lookup of an organization by exact slug using the `by_slug` index.
- * Does not trim or normalize the slug and returns archived organizations as
- * well as active ones; use `getActiveOrganizationBySlug` for public/active
- * lookups.
- */
 export async function getOrganizationBySlug(
   ctx: DbCtx,
   slug: string,
@@ -75,13 +52,6 @@ export async function getOrganizationBySlug(
     .withIndex("by_slug", (q) => q.eq("slug", slug))
     .first();
 }
-
-/**
- * Resolve an active organization by slug: trims the input, treats
- * missing/blank slugs and archived organizations as `null`, and otherwise
- * returns the organization row. Preserves the public discovery/availability
- * lookup semantics.
- */
 export async function getActiveOrganizationBySlug(
   ctx: DbCtx,
   orgSlug: string | undefined,
@@ -92,47 +62,15 @@ export async function getActiveOrganizationBySlug(
   const organization = await getOrganizationBySlug(ctx, slug);
   return isOrganizationActive(organization) ? organization : null;
 }
-
-/** Arguments for `listActiveOrganizations`. */
-export interface ListActiveOrganizationsArgs {
-  /** Maximum number of active organizations to return (1..500). */
-  limit: number;
-  /** Opaque pagination cursor from a previous page's `nextCursor`. */
-  cursor?: string;
-}
-
-/** Bounded result of `listActiveOrganizations`. */
+export type ListActiveOrganizationsArgs = { limit: number; cursor?: string };
 export interface ListActiveOrganizationsResult {
   organizations: Array<Doc<"organizations">>;
-  /** True when at least one more active organization exists past `limit`. */
   truncated: boolean;
-  /** Continuation cursor when `truncated` is true. */
   nextCursor?: string;
 }
-
-function decodeOrganizationPageCursor(
-  ctx: DbCtx,
-  raw: string,
-): TimeIdCursor<Id<"organizations">> {
-  return decodeTimeIdCursor(raw, {
-    label: "organization page cursor",
-    normalizeId: (id) => ctx.db.normalizeId("organizations", id),
-  });
-}
-
-function encodeOrganizationPageCursor(
-  organization: Doc<"organizations">,
-): string {
-  return encodeTimeIdCursor(organization);
-}
-
-/**
- * List active organizations using the bounded `by_status` index scan (up to
- * `MAX_ACTIVE_ORGANIZATIONS_LIST` rows). Returns the oldest-first page past
- * `cursor` (creationTime/id keyset) and a `truncated` flag plus `nextCursor`
- * when an extra active row exists for explicit overflow handling or cursor
- * continuation. Archived organizations are excluded by the index.
- */
+const organizationCursorCodec = createScopedTimeIdCursorCodec<"organizations">(
+  "organization page cursor",
+);
 export async function listActiveOrganizations(
   ctx: DbCtx,
   args: ListActiveOrganizationsArgs,
@@ -140,7 +78,9 @@ export async function listActiveOrganizations(
   const limit = resolveScanLimit(args.limit, MAX_ACTIVE_ORGANIZATIONS_LIST);
   const cursor =
     args.cursor !== undefined
-      ? decodeOrganizationPageCursor(ctx, args.cursor)
+      ? organizationCursorCodec.decode(args.cursor, {
+          normalizeId: (id) => ctx.db.normalizeId("organizations", id),
+        })
       : null;
   const raw = await ctx.db
     .query("organizations")
@@ -151,88 +91,43 @@ export async function listActiveOrganizations(
         : base;
     })
     .order("asc")
-    // Keyset cursor tie-break skips same-key rows after the cursor;
-    // the index range already seeks to the cursor key.
     // eslint-disable-next-line @convex-dev/no-filter-in-query
-    .filter((q) => {
-      if (cursor === null) return true;
-      return q.or(
-        q.gt(q.field("_creationTime"), cursor.creationTime),
-        q.and(
-          q.eq(q.field("_creationTime"), cursor.creationTime),
-          q.gt(q.field("_id"), cursor.id),
-        ),
-      );
-    })
+    .filter((q) => (cursor === null ? true : timeIdTieBreakFilter(q, cursor)))
     .take(limit + 1);
-  const truncated = raw.length > limit;
-  const pageRows = truncated ? raw.slice(0, limit) : raw;
-  const organizations = [...pageRows].sort(compareByCreationAsc);
-  const last = organizations[organizations.length - 1];
+  const page = toLookaheadRowsPage(
+    [...raw].sort(compareByCreationAsc),
+    limit,
+    (organization) => organizationCursorCodec.encode(organization),
+  );
   return {
-    organizations,
-    truncated,
-    ...(truncated && last !== undefined
-      ? { nextCursor: encodeOrganizationPageCursor(last) }
-      : {}),
+    organizations: page.rows,
+    truncated: page.truncated,
+    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
   };
 }
-
-/**
- * Resolve the oldest active organization (by `_creationTime`, then `_id`).
- * Without `scanLimit`, uses the `by_status` index's ascending `.first()` read
- * (availability lookup semantics, no extra scan). With `scanLimit` (1..500),
- * bounds the index scan to `scanLimit` rows before sorting, matching the
- * discovery default-organization scan; archived organizations are excluded by
- * the index and missing/archived-only deployments return `null`.
- */
 export async function getOldestActiveOrganization(
   ctx: DbCtx,
   scanLimit?: number,
 ): Promise<Doc<"organizations"> | null> {
-  if (scanLimit === undefined) {
-    return await ctx.db
-      .query("organizations")
-      .withIndex("by_status", (q) => q.eq("status", "active"))
-      .order("asc")
-      .first();
-  }
-  const resolvedLimit = resolveScanLimit(
-    scanLimit,
-    MAX_ACTIVE_ORGANIZATIONS_LIST,
-    { field: "scanLimit" },
-  );
-  const rows = await ctx.db
+  const query = ctx.db
     .query("organizations")
     .withIndex("by_status", (q) => q.eq("status", "active"))
-    .order("asc")
-    .take(resolvedLimit);
-  const sorted = [...rows].sort(compareByCreationAsc);
-  return sorted[0] ?? null;
+    .order("asc");
+  if (scanLimit === undefined) return await query.first();
+  const rows = await query.take(
+    resolveScanLimit(scanLimit, MAX_ACTIVE_ORGANIZATIONS_LIST, {
+      field: "scanLimit",
+    }),
+  );
+  return [...rows].sort(compareByCreationAsc)[0] ?? null;
 }
-
-/**
- * True when the organization exists and its status is `"active"`.
- */
-export function isOrganizationActive(
+export const isOrganizationActive = (
   organization: Doc<"organizations"> | null | undefined,
-): boolean {
-  return organization?.status === "active";
-}
-
-/**
- * Resolve the current organization from an authz-resolved actor. Throws
- * `Organization required` when the actor has no active organization context.
- */
+): boolean => organization?.status === "active";
 export function getOrganizationForActor(actor: Actor): Doc<"organizations"> {
   if (!actor.organization) throw new ConvexError("Organization required");
   return actor.organization;
 }
-
-/**
- * Validate an IANA time zone string and return it unchanged. Throws
- * `Invalid time zone: <value>` when Intl rejects it.
- */
 function validateTimeZone(timeZone: string): string {
   try {
     new Intl.DateTimeFormat("en-US", { timeZone });
@@ -241,23 +136,12 @@ function validateTimeZone(timeZone: string): string {
   }
   return timeZone;
 }
-
-/**
- * Validate a 3-letter uppercase ISO currency code and return it unchanged.
- * Throws `Currency must be a 3-letter uppercase ISO code` otherwise.
- */
 function validateCurrency(currency: string): string {
   if (!/^[A-Z]{3}$/.test(currency)) {
     throw new ConvexError("Currency must be a 3-letter uppercase ISO code");
   }
   return currency;
 }
-
-/**
- * Normalize an optional organization website URL: blank input clears the
- * field, otherwise enforce the length cap, reject control characters and
- * embedded credentials, require http(s), and return the canonical URL string.
- */
 function normalizeWebsiteUrl(websiteUrl: string): string | undefined {
   const trimmed = websiteUrl.trim();
   if (trimmed === "") return undefined;
@@ -283,7 +167,14 @@ function normalizeWebsiteUrl(websiteUrl: string): string | undefined {
   }
   return parsed.toString();
 }
-
+function validateOrganizationName(raw: string): string {
+  const name = raw.trim();
+  if (!name) throw new ConvexError("Organization name must not be empty");
+  if (name.length > 200) {
+    throw new ConvexError("Organization name must be at most 200 characters");
+  }
+  return name;
+}
 export interface CreateOrganizationArgs {
   actorProfileId: Id<"userProfile">;
   name: string;
@@ -291,21 +182,11 @@ export interface CreateOrganizationArgs {
   timeZone?: string;
   currency?: string;
 }
-
-/**
- * Create an organization with a unique slug, bootstrap the caller as an active
- * owner membership, and write the `org.created` audit row. Privilege gating
- * (`org.create`) stays at the endpoint authz boundary.
- */
 export async function createOrganization(
   ctx: Pick<MutationCtx, "db">,
   args: CreateOrganizationArgs,
 ): Promise<{ organizationId: Id<"organizations">; slug: string }> {
-  const name = args.name.trim();
-  if (!name) throw new ConvexError("Organization name must not be empty");
-  if (name.length > 200) {
-    throw new ConvexError("Organization name must be at most 200 characters");
-  }
+  const name = validateOrganizationName(args.name);
   let slug: string;
   if (args.slug !== undefined) {
     slug = slugifyGeneric(args.slug);
@@ -317,13 +198,9 @@ export async function createOrganization(
   }
   const timeZone = validateTimeZone(args.timeZone ?? "Asia/Manila");
   const currency = validateCurrency(args.currency ?? "PHP");
-  const existing = await ctx.db
-    .query("organizations")
-    .withIndex("by_slug", (q) => q.eq("slug", slug))
-    .first();
-  if (existing)
+  if (await getOrganizationBySlug(ctx, slug)) {
     throw new ConvexError(`Organization slug already taken: ${slug}`);
-
+  }
   const organizationId = await ctx.db.insert("organizations", {
     name,
     slug,
@@ -347,48 +224,25 @@ export async function createOrganization(
   });
   return { organizationId, slug };
 }
-
-function decodeMyOrganizationPageCursor(
-  ctx: DbCtx,
-  raw: string,
-): TimeIdCursor<Id<"memberships">> {
-  return decodeTimeIdCursor(raw, {
-    scope: "myOrganizations",
-    label: "my-organizations page cursor",
-    normalizeId: (id) => ctx.db.normalizeId("memberships", id),
-  });
-}
-
-function encodeMyOrganizationPageCursor(
-  membership: Doc<"memberships">,
-): string {
-  return encodeTimeIdCursor(membership, "myOrganizations");
-}
-
+const myOrganizationsCursorCodec = createScopedTimeIdCursorCodec<"memberships">(
+  "my-organizations page cursor",
+);
 function resolveMyOrganizationsLimit(limit: number | undefined): number {
   return resolveScanLimit(limit, MAX_LIST_SCAN);
 }
-
-/** Arguments for `listMyOrganizationsPage`. */
 export interface ListMyOrganizationsPageArgs {
   userProfileId: Id<"userProfile">;
-  /** Requested page size in `[1, MAX_LIST_SCAN]`; defaults to `MAX_LIST_SCAN`. */
   limit?: number;
-  /** Opaque continuation cursor from a previous page's `nextCursor`. */
   cursor?: string;
 }
-
-/** Bounded cursor-paginated result for `listMyOrganizationsPage`. */
 export interface ListMyOrganizationsPageResult {
   items: MyOrganizationSummary[];
   truncated: boolean;
   hasMore: boolean;
   nextCursor?: string;
 }
-
 const MY_ORGANIZATIONS_LOOKAHEAD_BATCH = 64;
 const MY_ORGANIZATIONS_PROBE_LIMIT = 32;
-
 async function queryUserMembershipBatch(
   ctx: Pick<QueryCtx, "db">,
   userProfileId: Id<"userProfile">,
@@ -404,71 +258,53 @@ async function queryUserMembershipBatch(
         : base;
     })
     .order("asc")
-    // Keyset cursor tie-break skips rows at or before the cursor.
     // eslint-disable-next-line @convex-dev/no-filter-in-query
-    .filter((q) => {
-      if (cursor === null) return true;
-      return q.or(
-        q.gt(q.field("_creationTime"), cursor.creationTime),
-        q.and(
-          q.eq(q.field("_creationTime"), cursor.creationTime),
-          q.gt(q.field("_id"), cursor.id),
-        ),
-      );
-    })
+    .filter((q) => (cursor === null ? true : timeIdTieBreakFilter(q, cursor)))
     .take(batchSize);
 }
-
-/**
- * Cursor-paginated list of organizations visible through a profile's
- * memberships (`by_user` ascending), skipping memberships whose organization
- * row no longer exists. Scans in bounded keyset batches up to `MAX_LIST_SCAN`
- * raw membership rows per page call, advancing the scan cursor past skipped
- * dangling memberships and probing boundedly so trailing dangling rows do not
- * falsely claim `hasMore: true`. Never crashes past `MAX_LIST_SCAN`.
- */
 export async function listMyOrganizationsPage(
   ctx: Pick<QueryCtx, "db">,
   args: ListMyOrganizationsPageArgs,
 ): Promise<ListMyOrganizationsPageResult> {
   const limit = resolveMyOrganizationsLimit(args.limit);
-  let scanCursor =
+  const initialCursor =
     args.cursor !== undefined
-      ? decodeMyOrganizationPageCursor(ctx, args.cursor)
+      ? myOrganizationsCursorCodec.decodeScoped(
+          args.cursor,
+          "myOrganizations",
+          {
+            normalizeId: (id) => ctx.db.normalizeId("memberships", id),
+          },
+        )
       : null;
-  const items: MyOrganizationSummary[] = [];
-  let scanned = 0;
-  let truncated = false;
-  let lastConsumedMembership: Doc<"memberships"> | undefined;
-
-  while (scanned < MAX_LIST_SCAN) {
-    const remainingBudget = MAX_LIST_SCAN - scanned;
-    const desired =
-      scanned === 0
-        ? Math.min(limit + 1, MAX_LIST_SCAN)
-        : Math.max(limit - items.length + 1, MY_ORGANIZATIONS_LOOKAHEAD_BATCH);
-    const batchSize = Math.min(Math.max(desired, 1), remainingBudget);
-    const batch = await queryUserMembershipBatch(
-      ctx,
-      args.userProfileId,
-      scanCursor,
-      batchSize,
-    );
-
-    if (batch.length === 0) break;
-
-    for (const m of batch) {
-      scanned += 1;
-      const org = await ctx.db.get("organizations", m.organizationId);
+  const orgCache = new Map<Id<"organizations">, Doc<"organizations"> | null>();
+  const loadOrg = async (
+    organizationId: Id<"organizations">,
+  ): Promise<Doc<"organizations"> | null> => {
+    if (!orgCache.has(organizationId)) {
+      orgCache.set(
+        organizationId,
+        await ctx.db.get("organizations", organizationId),
+      );
+    }
+    return orgCache.get(organizationId) ?? null;
+  };
+  return await collectFilteredKeysetPage({
+    initialCursor,
+    limit,
+    maxScan: MAX_LIST_SCAN,
+    batchSize: MY_ORGANIZATIONS_LOOKAHEAD_BATCH,
+    probeLimit: MY_ORGANIZATIONS_PROBE_LIMIT,
+    fetchBatch: (cursor, take) =>
+      queryUserMembershipBatch(ctx, args.userProfileId, cursor, take),
+    predicate: async (membership) =>
+      (await loadOrg(membership.organizationId)) !== null,
+    map: async (membership): Promise<MyOrganizationSummary> => {
+      const org = await loadOrg(membership.organizationId);
       if (!org) {
-        lastConsumedMembership = m;
-        continue;
+        throw new Error("Unreachable: filtered membership has no organization");
       }
-      if (items.length >= limit) {
-        truncated = true;
-        break;
-      }
-      items.push({
+      return {
         _id: org._id,
         name: org.name,
         slug: org.slug,
@@ -477,63 +313,14 @@ export async function listMyOrganizationsPage(
         timeZone: org.timeZone,
         currency: org.currency,
         status: org.status,
-        role: m.role,
-        membershipStatus: m.status,
-      });
-      lastConsumedMembership = m;
-    }
-
-    if (truncated) break;
-    const batchLast = batch[batch.length - 1];
-    if (batchLast === undefined || batch.length < batchSize) break;
-    scanCursor = {
-      creationTime: batchLast._creationTime,
-      id: batchLast._id,
-    };
-    if (scanned >= MAX_LIST_SCAN) {
-      const probe = await queryUserMembershipBatch(
-        ctx,
-        args.userProfileId,
-        scanCursor,
-        MY_ORGANIZATIONS_PROBE_LIMIT,
-      );
-      let foundMatch = false;
-      for (const m of probe) {
-        const org = await ctx.db.get("organizations", m.organizationId);
-        if (!org) {
-          lastConsumedMembership = m;
-          continue;
-        }
-        foundMatch = true;
-        break;
-      }
-      if (foundMatch || probe.length >= MY_ORGANIZATIONS_PROBE_LIMIT) {
-        truncated = true;
-      }
-      break;
-    }
-  }
-
-  return {
-    items,
-    truncated,
-    hasMore: truncated,
-    ...(truncated && lastConsumedMembership !== undefined
-      ? { nextCursor: encodeMyOrganizationPageCursor(lastConsumedMembership) }
-      : {}),
-  };
+        role: membership.role,
+        membershipStatus: membership.status,
+      };
+    },
+    encodeCursor: (membership) =>
+      myOrganizationsCursorCodec.encode(membership, "myOrganizations"),
+  });
 }
-
-/**
- * List organizations visible through a profile's memberships, skipping
- * memberships whose organization row no longer exists. Preserves legacy
- * callers that accept a full bounded first page of visible organizations;
- * when truncation is caused by skipped dangling memberships leaving fewer than
- * `limit` results, fails closed so stale rows cannot silently hide later live
- * organizations behind a short/empty array. Callers needing explicit
- * truncation metadata or multi-page traversal should use
- * `listMyOrganizationsPage`.
- */
 export async function listMyOrganizations(
   ctx: Pick<QueryCtx, "db">,
   args: { userProfileId: Id<"userProfile">; limit?: number },
@@ -547,7 +334,6 @@ export async function listMyOrganizations(
   }
   return page.items;
 }
-
 export interface UpdateOrganizationArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
@@ -557,45 +343,31 @@ export interface UpdateOrganizationArgs {
   description?: string;
   websiteUrl?: string;
 }
-
-/**
- * Validate and patch organization fields. Returns without writing when no
- * fields were provided; otherwise patches and writes the `org.updated` audit
- * row with the comma-joined patched field names.
- */
 export async function updateOrganization(
   ctx: Pick<MutationCtx, "db">,
   args: UpdateOrganizationArgs,
 ): Promise<void> {
-  const patch: {
-    name?: string;
-    timeZone?: string;
-    currency?: string;
-    description?: string | undefined;
-    websiteUrl?: string | undefined;
-  } = {};
-  if (args.name !== undefined) {
-    const name = args.name.trim();
-    if (!name) throw new ConvexError("Organization name must not be empty");
-    if (name.length > 200) {
-      throw new ConvexError("Organization name must be at most 200 characters");
-    }
-    patch.name = name;
-  }
-  if (args.timeZone !== undefined) {
-    patch.timeZone = validateTimeZone(args.timeZone);
-  }
-  if (args.currency !== undefined) {
-    patch.currency = validateCurrency(args.currency);
-  }
-  if (args.description !== undefined) {
-    patch.description = normalizeOptionalDescription(args.description, {
-      maxLength: MAX_ORG_DESCRIPTION_LENGTH,
-    });
-  }
-  if (args.websiteUrl !== undefined) {
-    patch.websiteUrl = normalizeWebsiteUrl(args.websiteUrl);
-  }
+  const patch = {
+    ...(args.name !== undefined
+      ? { name: validateOrganizationName(args.name) }
+      : {}),
+    ...(args.timeZone !== undefined
+      ? { timeZone: validateTimeZone(args.timeZone) }
+      : {}),
+    ...(args.currency !== undefined
+      ? { currency: validateCurrency(args.currency) }
+      : {}),
+    ...(args.description !== undefined
+      ? {
+          description: normalizeOptionalDescription(args.description, {
+            maxLength: MAX_ORG_DESCRIPTION_LENGTH,
+          }),
+        }
+      : {}),
+    ...(args.websiteUrl !== undefined
+      ? { websiteUrl: normalizeWebsiteUrl(args.websiteUrl) }
+      : {}),
+  };
   if (Object.keys(patch).length === 0) return;
   await ctx.db.patch("organizations", args.organizationId, patch);
   await writeAudit(ctx, {
@@ -607,17 +379,10 @@ export async function updateOrganization(
     details: Object.keys(patch).join(","),
   });
 }
-
 export interface ArchiveOrganizationArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
 }
-
-/**
- * Archive an organization, expire all pending invitations in the same
- * transaction so archived orgs cannot be joined with stale invites, and write
- * the `org.archived` audit row.
- */
 export async function archiveOrganization(
   ctx: Pick<MutationCtx, "db">,
   args: ArchiveOrganizationArgs,
@@ -625,8 +390,6 @@ export async function archiveOrganization(
   await ctx.db.patch("organizations", args.organizationId, {
     status: "archived",
   });
-  // Expire pending invitations in the same transaction so archived orgs
-  // cannot be joined with stale invites.
   const pendingInvitations = assertBoundedRows(
     await ctx.db
       .query("invitations")

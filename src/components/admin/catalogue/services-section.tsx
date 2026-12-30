@@ -3,9 +3,7 @@ import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
 import { useState } from "react";
-import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import { plural } from "@/components/admin/shared/format";
-import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { BOOKING_TYPE_COLORS, workshopAccent } from "@/lib/type-colors";
@@ -16,7 +14,7 @@ import {
   priceSummary,
   ServiceSidePage,
 } from "./service-side-page";
-import { LoadingRows } from "./shared";
+import { ListCard, ListState, ListToolbar } from "./shared";
 
 function ServiceRow({
   service,
@@ -97,61 +95,51 @@ export function ServicesSection() {
     bookById.set(book._id, book);
   }
 
-  // Services container = time-based (fabrication) services. Flat-priced
-  // services are workshops and live in the Workshops container below.
-  const visibleServices = (servicesQuery.data ?? []).filter((service) => {
-    const book = service.priceBookId
-      ? bookById.get(service.priceBookId)
-      : undefined;
-    const base = basePriceItem(book);
-    return !book || !base || base.kind === "time";
+  const services = servicesQuery.data ?? [];
+  const bookFor = (service: EventTypeRow) =>
+    service.priceBookId ? bookById.get(service.priceBookId) : undefined;
+  const visibleServices = services.filter((service) => {
+    const base = basePriceItem(bookFor(service));
+    return !base || base.kind === "time";
   });
 
   function openService(service: EventTypeRow) {
-    setSelected({
-      service,
-      book: service.priceBookId ? bookById.get(service.priceBookId) : undefined,
-    });
+    setSelected({ service, book: bookFor(service) });
     setSideOpen(true);
   }
 
   return (
     <div className="grid gap-4">
-      <div className="flex items-center justify-between gap-3">
-        <p className="text-sm text-muted-foreground">
-          {servicesQuery.data
+      <ListToolbar
+        summary={
+          servicesQuery.data
             ? plural(visibleServices.length, "service")
-            : "Bookable services and workshop templates."}
-        </p>
-        <Button
-          onClick={() => {
-            setSelected(null);
-            setSideOpen(true);
-          }}
-        >
-          <Plus /> New service
-        </Button>
-      </div>
+            : "Bookable services and workshop templates."
+        }
+        action={
+          <Button
+            onClick={() => {
+              setSelected(null);
+              setSideOpen(true);
+            }}
+          >
+            <Plus aria-hidden="true" /> New service
+          </Button>
+        }
+      />
 
-      {servicesQuery.isPending ? (
-        <LoadingRows rows={4} />
-      ) : servicesQuery.error ? (
-        <ErrorState
-          title="Couldn’t load this list"
-          message={cleanErrorMessage(servicesQuery.error)}
-          onRetry={() => void servicesQuery.refetch()}
-        />
-      ) : servicesQuery.data.length === 0 ? (
-        <EmptyState
-          framed
-          title="No services yet"
-          description="Create the first service to start offering bookings and workshops."
-        />
-      ) : (
-        <div className="overflow-hidden rounded-2xl border border-border bg-card">
-          <div className="border-b border-border px-4 pt-4 pb-3.5 sm:px-5">
-            <h2 className="text-base font-semibold tracking-tight">Services</h2>
-          </div>
+      <ListState
+        isPending={servicesQuery.isPending}
+        error={servicesQuery.error}
+        onRetry={() => void servicesQuery.refetch()}
+        isEmpty={services.length === 0}
+        empty={{
+          title: "No services yet",
+          description:
+            "Create the first service to start offering bookings and workshops.",
+        }}
+      >
+        <ListCard title="Services">
           {visibleServices.length === 0 ? (
             <p className="px-4 py-3 text-sm text-muted-foreground sm:px-5">
               No fabrication services yet. Services with time-based pricing will
@@ -163,18 +151,14 @@ export function ServicesSection() {
                 <ServiceRow
                   key={typed._id}
                   service={typed}
-                  book={
-                    typed.priceBookId
-                      ? bookById.get(typed.priceBookId)
-                      : undefined
-                  }
+                  book={bookFor(typed)}
                   onOpen={() => openService(typed)}
                 />
               ))}
             </ul>
           )}
-        </div>
-      )}
+        </ListCard>
+      </ListState>
 
       <ServiceSidePage
         key={selected?.service._id ?? "new"}

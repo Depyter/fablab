@@ -1,13 +1,10 @@
-// Comms chat core domain service: owns conversation, member, thread,
-// read-cursor, thread-booking-status, and listConversations operations for the
-// thin endpoint wrappers in ../chat.ts.
-//
-// Cross-domain booking and identity reads route through the bookings and
-// identity service APIs; only comms table access lives in this module.
+// Comms chat core service: conversations, members, threads, read cursors,
+// thread booking status, and conversation listings.
 import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../../_generated/dataModel";
 import { getBookingById } from "../../bookings/service";
 import {
+  getActiveOrgMember,
   getProfileById,
   isProfileSuspendedProfile,
   listOrgMembershipsByRole,
@@ -20,10 +17,7 @@ import {
   requirePolicy,
 } from "../../lib/authz";
 import { assertBoundedRows } from "../../lib/boundedRows";
-import {
-  type DisplayLegacyRole,
-  displayLegacyRoleFor,
-} from "../../lib/displayRole";
+import { displayLegacyRoleFor } from "../../lib/displayRole";
 import { compareStrings, resolveScanLimit } from "../../lib/invariants";
 import { getSafeProfilePicUrl } from "../../lib/profileHelpers";
 import {
@@ -33,18 +27,23 @@ import {
   assertConversationWritable,
   assertTitle,
   deleteMemberTraces,
-  loadActiveOrgMember,
-  loadConversation,
+  findConversationMember,
+  findReadRow,
+  isClosedBookingStatus,
+  loadConversationMemberRows,
   loadThread,
   MAX_MEMBERS,
+  mapSequential,
+  type ReadCtx,
   requireActiveOrgMember,
-  requireConversationAccess,
   requireConversationForActor,
   requireConversationManagement,
+  writeReadCursor,
 } from "./access";
 
 const MAX_THREADS_PER_CONVERSATION_LIST = 100;
 const MAX_TOTAL_THREADS_PER_LIST = 2000;
+const ORG_ROLES = ["owner", "admin", "staff", "member"] as const;
 
 function compareActivityDesc(
   a: { _creationTime: number; _id: string; lastMessageAt?: number },
@@ -59,76 +58,85 @@ function compareActivityDesc(
   return compareStrings(a._id, b._id);
 }
 
-/** Member row returned by `listConversationMembers` / `listAddableMembers`. */
-export interface ConversationMemberDto {
-  _id: Id<"userProfile">;
-  userProfileId: Id<"userProfile">;
-  name: string;
-  role: DisplayLegacyRole;
-  orgRole: Doc<"memberships">["role"];
-  profilePicUrl: string | null;
-  email?: string;
+async function requireManagedWritableConversation(
+  ctx: ActorWriteCtx,
+  conversationId: Id<"commsConversations">,
+) {
+  const org = requireOrganization(ctx.actor);
+  const conversation = await requireConversationForActor(
+    ctx,
+    conversationId,
+    org._id,
+  );
+  requireConversationManagement(ctx.actor, conversation);
+  await assertConversationWritable(ctx, conversation);
+  return { org, conversation };
 }
 
-/** Thread row embedded in a `listConversations` conversation entry. */
-export interface ConversationThreadDto {
-  _id: Id<"commsThreads">;
-  conversationId: Id<"commsConversations">;
-  title: string;
-  archived: boolean;
-  lastMessageAt: number | null;
-  messageCount: number;
-  unreadCount: number;
-  linkedType: string | null;
-  linkedId: string | null;
-  bookingId: Id<"bookings"> | null;
+async function writeCommsAudit(
+  ctx: ActorWriteCtx,
+  orgId: Id<"organizations">,
+  action: string,
+  targetType: string,
+  targetId: string,
+  details: string,
+): Promise<void> {
+  await writeAudit(ctx, {
+    organizationId: orgId,
+    actorProfileId: ctx.actor.profile._id,
+    action,
+    targetType,
+    targetId,
+    details,
+  });
 }
 
-/** Conversation entry returned by `listConversations`. */
-export interface ConversationListEntry {
-  _id: Id<"commsConversations">;
-  conversationId: Id<"commsConversations">;
-  title: string;
-  kind: Doc<"commsConversations">["kind"];
-  visibility: Doc<"commsConversations">["visibility"];
-  archived: boolean;
-  lastMessageAt: number | null;
-  unreadCount: number;
-  isMember: boolean;
-  linkedType: string | null;
-  linkedId: string | null;
-  bookingId: Id<"bookings"> | null;
-  threads: Array<ConversationThreadDto>;
+async function toMemberDto(
+  ctx: ActorReadStorageCtx,
+  showEmails: boolean,
+  profile: Doc<"userProfile">,
+  orgRole: Doc<"memberships">["role"],
+) {
+  return {
+    _id: profile._id,
+    userProfileId: profile._id,
+    name: profile.name,
+    role: displayLegacyRoleFor(orgRole, profile.privileges),
+    orgRole,
+    profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
+    ...(showEmails ? { email: profile.email } : {}),
+  };
 }
 
-/** Thread row returned by `listThreads`. */
-export interface ThreadListEntry {
-  _id: Id<"commsThreads">;
-  conversationId: Id<"commsConversations">;
-  title: string;
-  archived: boolean;
-  lastMessageAt: number | null;
-  messageCount: number;
-  unreadCount: number;
+function threadSummary(thread: Doc<"commsThreads">, unreadCount: number) {
+  return {
+    _id: thread._id,
+    conversationId: thread.conversationId,
+    title: thread.title,
+    archived: thread.archived,
+    lastMessageAt: thread.lastMessageAt ?? null,
+    messageCount: thread.messageCount,
+    unreadCount,
+  };
 }
 
-/** Booking archival metadata returned by `getThreadStatus`. */
-export interface ThreadBookingStatusDto {
-  bookingId: Id<"bookings">;
-  status: Doc<"bookings">["status"];
-  kind: Doc<"bookings">["kind"];
-  type: "WORKSHOP" | "FABRICATION";
-  archivalDeadline: number | null;
+function unreadCountFor(
+  thread: Doc<"commsThreads">,
+  read: Doc<"commsReads"> | null,
+): number {
+  return Math.max(0, thread.messageCount - (read?.lastReadMessageCount ?? 0));
 }
 
-/**
- * Create an organization conversation owned by the actor with optional
- * initial members (deduped with the actor, each validated as an active
- * unsuspended org member). Client-supplied link metadata and `kind: "linked"`
- * are rejected (links are system-managed), titles are trimmed/validated,
- * initial members are capped at 100, creator/member rows and the
- * `conversation.created` audit row are written in the same mutation.
- */
+function resolveBookingId(
+  ctx: ReadCtx,
+  conversation: Doc<"commsConversations">,
+): Id<"bookings"> | null {
+  if (conversation.linkedType !== "booking" || !conversation.linkedId) {
+    return null;
+  }
+  return ctx.db.normalizeId("bookings", conversation.linkedId);
+}
+
 export async function createConversationForActor(
   ctx: ActorWriteCtx,
   args: {
@@ -142,8 +150,6 @@ export async function createConversationForActor(
 ): Promise<{ conversationId: Id<"commsConversations"> }> {
   const org = requireOrganization(ctx.actor);
   requirePolicy(ctx.actor, "chat.participate", "member");
-  // Linked conversations are system-managed (booking/entity sync); clients
-  // must never be able to squat a link or pick linkedType/linkedId.
   if (args.linkedType !== undefined || args.linkedId !== undefined) {
     throw new ConvexError(
       "linkedType and linkedId are system-managed and cannot be supplied by clients",
@@ -181,51 +187,34 @@ export async function createConversationForActor(
       userProfileId,
     });
   }
-  await writeAudit(ctx, {
-    organizationId: org._id,
-    actorProfileId: ctx.actor.profile._id,
-    action: "conversation.created",
-    targetType: "commsConversation",
-    targetId: conversationId,
-    details: title,
-  });
+  await writeCommsAudit(
+    ctx,
+    org._id,
+    "conversation.created",
+    "commsConversation",
+    conversationId,
+    title,
+  );
   return { conversationId };
 }
 
-/**
- * Add an active unsuspended org member to a conversation. Requires awaited
- * conversation access, management rights (staff tier or creator), and a
- * writable conversation. Returns the existing member row with
- * `alreadyMember: true` (no audit) on idempotent replay; otherwise inserts the
- * member and `conversation.memberAdded` audit row.
- */
 export async function addConversationMemberForActor(
   ctx: ActorWriteCtx,
   args: {
     conversationId: Id<"commsConversations">;
     userProfileId: Id<"userProfile">;
   },
-): Promise<{
-  memberId: Id<"commsMembers">;
-  alreadyMember: boolean;
-}> {
-  const org = requireOrganization(ctx.actor);
-  const conversation = await requireConversationForActor(
+) {
+  const { org, conversation } = await requireManagedWritableConversation(
     ctx,
     args.conversationId,
-    org._id,
   );
-  requireConversationManagement(ctx.actor, conversation);
-  await assertConversationWritable(ctx, conversation);
   await requireActiveOrgMember(ctx, org._id, args.userProfileId);
-  const existing = await ctx.db
-    .query("commsMembers")
-    .withIndex("by_conversation_user", (q) =>
-      q
-        .eq("conversationId", conversation._id)
-        .eq("userProfileId", args.userProfileId),
-    )
-    .first();
+  const existing = await findConversationMember(
+    ctx,
+    conversation._id,
+    args.userProfileId,
+  );
   if (existing) {
     return { memberId: existing._id, alreadyMember: true };
   }
@@ -234,24 +223,17 @@ export async function addConversationMemberForActor(
     conversationId: conversation._id,
     userProfileId: args.userProfileId,
   });
-  await writeAudit(ctx, {
-    organizationId: org._id,
-    actorProfileId: ctx.actor.profile._id,
-    action: "conversation.memberAdded",
-    targetType: "commsConversation",
-    targetId: conversation._id,
-    details: args.userProfileId,
-  });
+  await writeCommsAudit(
+    ctx,
+    org._id,
+    "conversation.memberAdded",
+    "commsConversation",
+    conversation._id,
+    args.userProfileId,
+  );
   return { memberId, alreadyMember: false };
 }
 
-/**
- * Remove a conversation member: requires awaited conversation access,
- * management rights, a writable conversation, an existing membership row, and
- * rejects removing the last member. Deletes the member row, drains all
- * presence/read-cursor traces for the member across every conversation thread,
- * and writes the `conversation.memberRemoved` audit row.
- */
 export async function removeConversationMemberForActor(
   ctx: ActorWriteCtx,
   args: {
@@ -259,22 +241,15 @@ export async function removeConversationMemberForActor(
     userProfileId: Id<"userProfile">;
   },
 ): Promise<void> {
-  const org = requireOrganization(ctx.actor);
-  const conversation = await requireConversationForActor(
+  const { org, conversation } = await requireManagedWritableConversation(
     ctx,
     args.conversationId,
-    org._id,
   );
-  requireConversationManagement(ctx.actor, conversation);
-  await assertConversationWritable(ctx, conversation);
-  const existing = await ctx.db
-    .query("commsMembers")
-    .withIndex("by_conversation_user", (q) =>
-      q
-        .eq("conversationId", conversation._id)
-        .eq("userProfileId", args.userProfileId),
-    )
-    .first();
+  const existing = await findConversationMember(
+    ctx,
+    conversation._id,
+    args.userProfileId,
+  );
   if (!existing) {
     throw new ConvexError("User is not a member of this conversation");
   }
@@ -289,28 +264,20 @@ export async function removeConversationMemberForActor(
   }
   await ctx.db.delete("commsMembers", existing._id);
   await deleteMemberTraces(ctx, conversation._id, args.userProfileId);
-  await writeAudit(ctx, {
-    organizationId: org._id,
-    actorProfileId: ctx.actor.profile._id,
-    action: "conversation.memberRemoved",
-    targetType: "commsConversation",
-    targetId: conversation._id,
-    details: args.userProfileId,
-  });
+  await writeCommsAudit(
+    ctx,
+    org._id,
+    "conversation.memberRemoved",
+    "commsConversation",
+    conversation._id,
+    args.userProfileId,
+  );
 }
 
-/**
- * List active organization members of a conversation (bounded to 500 member
- * rows; conversations with more member rows fail closed instead of silently
- * truncating the list), skipping suspended/missing profiles and non-active
- * memberships, sorted deterministically by profile id. Emails are included
- * only for callers allowed by `actorCanViewEmails` (staff tier or platform
- * admin).
- */
 export async function listConversationMembersForActor(
   ctx: ActorReadStorageCtx,
   args: { conversationId: Id<"commsConversations"> },
-): Promise<Array<ConversationMemberDto>> {
+) {
   const org = requireOrganization(ctx.actor);
   requirePolicy(ctx.actor, "org.read");
   const conversation = await requireConversationForActor(
@@ -319,44 +286,21 @@ export async function listConversationMembersForActor(
     org._id,
   );
   const showEmails = actorCanViewEmails(ctx.actor);
-  const rows = assertBoundedRows(
-    await ctx.db
-      .query("commsMembers")
-      .withIndex("by_conversation_user", (q) =>
-        q.eq("conversationId", conversation._id),
-      )
-      .take(MAX_MEMBERS + 1),
-    MAX_MEMBERS,
-    "Conversation member rows",
-  );
-  const out: Array<ConversationMemberDto> = [];
-  for (const row of rows) {
-    const active = await loadActiveOrgMember(ctx, org._id, row.userProfileId);
-    if (!active) continue;
-    const { profile, membership } = active;
-    out.push({
-      _id: profile._id,
-      userProfileId: profile._id,
-      name: profile.name,
-      role: displayLegacyRoleFor(membership.role, profile.privileges),
-      orgRole: membership.role,
-      profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
-      ...(showEmails ? { email: profile.email } : {}),
-    });
-  }
+  const rows = await loadConversationMemberRows(ctx, conversation._id);
+  const out = await mapSequential(rows, async (row) => {
+    const active = await getActiveOrgMember(ctx, org._id, row.userProfileId);
+    if (!active) return null;
+    return await toMemberDto(
+      ctx,
+      showEmails,
+      active.profile,
+      active.membership.role,
+    );
+  });
   out.sort((a, b) => compareStrings(a.userProfileId, b.userProfileId));
   return out;
 }
 
-/**
- * List active org members who can be added to a conversation: requires
- * org.read policy, awaited conversation access, management rights, and a
- * limit in [1, 200] (default 50). Scans each org role bucket with a hard
- * 500-member cap (throws when exceeded), skips existing conversation
- * members, suspended/missing profiles, and non-matches for the lowercased
- * name/email search, sorts by lowercased name then profile id, and returns
- * at most `limit` rows. Emails are visible only per `actorCanViewEmails`.
- */
 export async function listAddableMembersForActor(
   ctx: ActorReadStorageCtx,
   args: {
@@ -364,37 +308,28 @@ export async function listAddableMembersForActor(
     search?: string;
     limit?: number;
   },
-): Promise<Array<ConversationMemberDto>> {
+) {
   const org = requireOrganization(ctx.actor);
   requirePolicy(ctx.actor, "org.read");
-  const conversation = await loadConversation(
+  const conversation = await requireConversationForActor(
     ctx,
     args.conversationId,
     org._id,
   );
-  await requireConversationAccess(ctx, conversation);
   requireConversationManagement(ctx.actor, conversation);
   const limit = resolveScanLimit(args.limit, 200, { defaultLimit: 50 });
   const search = args.search?.trim().toLowerCase();
   const showEmails = actorCanViewEmails(ctx.actor);
-
-  const existingMembers = assertBoundedRows(
-    await ctx.db
-      .query("commsMembers")
-      .withIndex("by_conversation_user", (q) =>
-        q.eq("conversationId", conversation._id),
-      )
-      .take(MAX_MEMBERS + 1),
-    MAX_MEMBERS,
-    "Conversation member rows",
+  const existingMembers = await loadConversationMemberRows(
+    ctx,
+    conversation._id,
   );
   const existingMemberIds = new Set(
     existingMembers.map((row) => row.userProfileId),
   );
 
   const roleRows: Array<Doc<"memberships">> = [];
-  const roles = ["owner", "admin", "staff", "member"] as const;
-  for (const role of roles) {
+  for (const role of ORG_ROLES) {
     const rows = await listOrgMembershipsByRole(
       ctx,
       org._id,
@@ -407,27 +342,23 @@ export async function listAddableMembersForActor(
     roleRows.push(...rows);
   }
 
-  const candidates: Array<{
-    profile: Doc<"userProfile">;
-    orgRole: Doc<"memberships">["role"];
-  }> = [];
   const seen = new Set<Id<"userProfile">>();
-  for (const membership of roleRows) {
-    if (membership.status !== "active") continue;
-    if (membership.organizationId !== org._id) continue;
-    if (existingMemberIds.has(membership.userProfileId)) continue;
-    if (seen.has(membership.userProfileId)) continue;
+  const candidates = await mapSequential(roleRows, async (membership) => {
+    if (membership.status !== "active") return null;
+    if (membership.organizationId !== org._id) return null;
+    if (existingMemberIds.has(membership.userProfileId)) return null;
+    if (seen.has(membership.userProfileId)) return null;
     const profile = await getProfileById(ctx, membership.userProfileId);
-    if (!profile || isProfileSuspendedProfile(profile)) continue;
+    if (!profile || isProfileSuspendedProfile(profile)) return null;
     if (search) {
       const nameMatch = profile.name.toLowerCase().includes(search);
       const emailMatch =
         showEmails && profile.email.toLowerCase().includes(search);
-      if (!nameMatch && !emailMatch) continue;
+      if (!nameMatch && !emailMatch) return null;
     }
     seen.add(profile._id);
-    candidates.push({ profile, orgRole: membership.role });
-  }
+    return { profile, orgRole: membership.role };
+  });
   candidates.sort((a, b) => {
     const byName = compareStrings(
       a.profile.name.toLowerCase(),
@@ -435,33 +366,11 @@ export async function listAddableMembersForActor(
     );
     return byName !== 0 ? byName : compareStrings(a.profile._id, b.profile._id);
   });
-  const out: Array<ConversationMemberDto> = [];
-  for (const candidate of candidates.slice(0, limit)) {
-    out.push({
-      _id: candidate.profile._id,
-      userProfileId: candidate.profile._id,
-      name: candidate.profile.name,
-      role: displayLegacyRoleFor(
-        candidate.orgRole,
-        candidate.profile.privileges,
-      ),
-      orgRole: candidate.orgRole,
-      profilePicUrl: await getSafeProfilePicUrl(
-        ctx,
-        candidate.profile.profilePic,
-      ),
-      ...(showEmails ? { email: candidate.profile.email } : {}),
-    });
-  }
-  return out;
+  return await mapSequential(candidates.slice(0, limit), (candidate) =>
+    toMemberDto(ctx, showEmails, candidate.profile, candidate.orgRole),
+  );
 }
 
-/**
- * Update a conversation title: requires awaited conversation access,
- * management rights, writable conversation (not archived / closed booking),
- * and a trimmed non-empty title of at most 200 characters; patches the title
- * and writes the `conversation.titleUpdated` audit row.
- */
 export async function updateConversationTitleForActor(
   ctx: ActorWriteCtx,
   args: {
@@ -469,43 +378,24 @@ export async function updateConversationTitleForActor(
     title: string;
   },
 ): Promise<{ conversationId: Id<"commsConversations">; title: string }> {
-  const org = requireOrganization(ctx.actor);
-  const conversation = await requireConversationForActor(
+  const { org, conversation } = await requireManagedWritableConversation(
     ctx,
     args.conversationId,
-    org._id,
   );
-  requireConversationManagement(ctx.actor, conversation);
-  await assertConversationWritable(ctx, conversation);
   const title = assertTitle(args.title, "title");
   await ctx.db.patch("commsConversations", conversation._id, { title });
-  await writeAudit(ctx, {
-    organizationId: org._id,
-    actorProfileId: ctx.actor.profile._id,
-    action: "conversation.titleUpdated",
-    targetType: "commsConversation",
-    targetId: conversation._id,
-    details: title,
-  });
+  await writeCommsAudit(
+    ctx,
+    org._id,
+    "conversation.titleUpdated",
+    "commsConversation",
+    conversation._id,
+    title,
+  );
   return { conversationId: conversation._id, title };
 }
 
-/**
- * List conversations visible to the actor in the organization, ordered by
- * activity descending (lastMessageAt then creation time then id) and capped at
- * 200. Staff tier (via `actorIsStaffTier`, includes platform admins) sees all
- * org conversations including private/archived/empty ones; non-staff see only
- * explicitly joined conversations plus org-visible conversations. Each entry
- * includes up to 100 threads (total thread scan bounded to 2000 across the
- * list) sorted deterministically and per-thread unread counts derived from the
- * actor's read cursor (monotonic max(0, messageCount - lastReadMessageCount)).
- * Actors with more than 500 membership rows fail closed (`ConvexError`)
- * instead of silently omitting conversations past the cap; the DTO has no
- * truncation marker, so a partial list is never returned as if complete.
- */
-export async function listConversationsForActor(
-  ctx: ActorReadCtx,
-): Promise<Array<ConversationListEntry>> {
+export async function listConversationsForActor(ctx: ActorReadCtx) {
   const org = requireOrganization(ctx.actor);
   requirePolicy(ctx.actor, "org.read");
   const isStaff = actorIsStaffTier(ctx.actor);
@@ -524,69 +414,64 @@ export async function listConversationsForActor(
   const memberConversationIds = new Set(
     memberRows.map((row) => row.conversationId),
   );
-  let conversations: Array<Doc<"commsConversations">>;
-  if (isStaff) {
-    // Staff: query the whole org directly, bounded by index/caps. Include
-    // empty conversations (no lastMessageAt yet) ordered by creation time.
-    const withActivity = await ctx.db
-      .query("commsConversations")
-      .withIndex("by_org_activity", (q) => q.eq("organizationId", org._id))
-      .order("desc")
-      .take(200);
-    const withoutActivity = await ctx.db
-      .query("commsConversations")
-      .withIndex("by_org_activity", (q) =>
-        q.eq("organizationId", org._id).eq("lastMessageAt", undefined),
-      )
-      .order("desc")
-      .take(200);
-    const byId = new Map<Id<"commsConversations">, Doc<"commsConversations">>();
-    for (const conversation of [...withActivity, ...withoutActivity]) {
-      if (conversation.organizationId !== org._id) continue;
-      byId.set(conversation._id, conversation);
+  const byId = new Map<Id<"commsConversations">, Doc<"commsConversations">>();
+  const collect = (rows: Array<Doc<"commsConversations">>) => {
+    for (const conversation of rows) {
+      if (conversation.organizationId === org._id) {
+        byId.set(conversation._id, conversation);
+      }
     }
-    conversations = [...byId.values()].sort(compareActivityDesc).slice(0, 200);
+  };
+  if (isStaff) {
+    collect(
+      await ctx.db
+        .query("commsConversations")
+        .withIndex("by_org_activity", (q) => q.eq("organizationId", org._id))
+        .order("desc")
+        .take(200),
+    );
+    collect(
+      await ctx.db
+        .query("commsConversations")
+        .withIndex("by_org_activity", (q) =>
+          q.eq("organizationId", org._id).eq("lastMessageAt", undefined),
+        )
+        .order("desc")
+        .take(200),
+    );
   } else {
-    // Non-staff: filter to accessible conversations BEFORE applying limit.
-    const byId = new Map<Id<"commsConversations">, Doc<"commsConversations">>();
     for (const row of memberRows) {
       const conversation = await ctx.db.get(
         "commsConversations",
         row.conversationId,
       );
-      if (!conversation || conversation.organizationId !== org._id) continue;
-      byId.set(conversation._id, conversation);
+      if (conversation) collect([conversation]);
     }
-    const orgVisible = await ctx.db
-      .query("commsConversations")
-      .withIndex("by_org_visibility", (q) =>
-        q.eq("organizationId", org._id).eq("visibility", "org"),
-      )
-      .order("desc")
-      .take(200);
-    for (const conversation of orgVisible) {
-      if (conversation.organizationId !== org._id) continue;
-      byId.set(conversation._id, conversation);
-    }
-    conversations = [...byId.values()]
-      .filter(
-        (conversation) =>
-          conversation.visibility === "org" ||
-          memberConversationIds.has(conversation._id),
-      )
-      .sort(compareActivityDesc)
-      .slice(0, 200);
+    collect(
+      await ctx.db
+        .query("commsConversations")
+        .withIndex("by_org_visibility", (q) =>
+          q.eq("organizationId", org._id).eq("visibility", "org"),
+        )
+        .order("desc")
+        .take(200),
+    );
   }
-  const out: Array<ConversationListEntry> = [];
+  const conversations = [...byId.values()]
+    .filter(
+      (conversation) =>
+        isStaff ||
+        conversation.visibility === "org" ||
+        memberConversationIds.has(conversation._id),
+    )
+    .sort(compareActivityDesc)
+    .slice(0, 200);
   let remainingThreadBudget = MAX_TOTAL_THREADS_PER_LIST;
-  for (const conversation of conversations) {
+  return await mapSequential(conversations, async (conversation) => {
     const isMember = memberConversationIds.has(conversation._id);
     const linkedType = conversation.linkedType ?? null;
     const linkedId = conversation.linkedId ?? null;
-    const bookingId =
-      linkedType === "booking" && linkedId
-        ? ctx.db.normalizeId("bookings", linkedId)
-        : null;
+    const bookingId = resolveBookingId(ctx, conversation);
     const threadTake = Math.min(
       MAX_THREADS_PER_CONVERSATION_LIST,
       remainingThreadBudget,
@@ -603,36 +488,19 @@ export async function listConversationsForActor(
         : [];
     remainingThreadBudget -= threadRows.length;
     const sortedThreads = [...threadRows].sort(compareActivityDesc);
-    const threads: Array<ConversationThreadDto> = [];
     let unreadCount = 0;
-    for (const thread of sortedThreads) {
-      const read = await ctx.db
-        .query("commsReads")
-        .withIndex("by_thread_user", (q) =>
-          q
-            .eq("threadId", thread._id)
-            .eq("userProfileId", ctx.actor.profile._id),
-        )
-        .first();
-      const threadUnread = Math.max(
-        0,
-        thread.messageCount - (read?.lastReadMessageCount ?? 0),
-      );
+    const threads = await mapSequential(sortedThreads, async (thread) => {
+      const read = await findReadRow(ctx, thread._id, ctx.actor.profile._id);
+      const threadUnread = unreadCountFor(thread, read);
       unreadCount += threadUnread;
-      threads.push({
-        _id: thread._id,
-        conversationId: thread.conversationId,
-        title: thread.title,
-        archived: thread.archived,
-        lastMessageAt: thread.lastMessageAt ?? null,
-        messageCount: thread.messageCount,
-        unreadCount: threadUnread,
+      return {
+        ...threadSummary(thread, threadUnread),
         linkedType,
         linkedId,
         bookingId,
-      });
-    }
-    out.push({
+      };
+    });
+    return {
       _id: conversation._id,
       conversationId: conversation._id,
       title: conversation.title,
@@ -646,18 +514,10 @@ export async function listConversationsForActor(
       linkedId,
       bookingId,
       threads,
-    });
-  }
-  return out;
+    };
+  });
 }
 
-/**
- * Create a thread in a conversation: requires awaited conversation access, a
- * writable conversation (not archived / closed booking), and a trimmed
- * non-empty title of at most 200 characters; inserts the thread with
- * `messageCount: 0`, `archived: false`, and the actor as creator, then writes
- * the `thread.created` audit row.
- */
 export async function createThreadForActor(
   ctx: ActorWriteCtx,
   args: {
@@ -681,30 +541,24 @@ export async function createThreadForActor(
     archived: false,
     messageCount: 0,
   });
-  await writeAudit(ctx, {
-    organizationId: org._id,
-    actorProfileId: ctx.actor.profile._id,
-    action: "thread.created",
-    targetType: "commsThread",
-    targetId: threadId,
-    details: title,
-  });
+  await writeCommsAudit(
+    ctx,
+    org._id,
+    "thread.created",
+    "commsThread",
+    threadId,
+    title,
+  );
   return { threadId };
 }
 
-/**
- * List threads for an authorized conversation member (requires org.read
- * policy, await conversation access, and limit in [1, 200] default 100),
- * newest first, each with the actor's unread count
- * `max(0, messageCount - lastReadMessageCount)`.
- */
 export async function listThreadsForActor(
   ctx: ActorReadCtx,
   args: {
     conversationId: Id<"commsConversations">;
     limit?: number;
   },
-): Promise<Array<ThreadListEntry>> {
+) {
   const org = requireOrganization(ctx.actor);
   requirePolicy(ctx.actor, "org.read");
   const conversation = await requireConversationForActor(
@@ -720,39 +574,17 @@ export async function listThreadsForActor(
     )
     .order("desc")
     .take(limit);
-  const out: Array<ThreadListEntry> = [];
-  for (const thread of threads) {
-    const read = await ctx.db
-      .query("commsReads")
-      .withIndex("by_thread_user", (q) =>
-        q.eq("threadId", thread._id).eq("userProfileId", ctx.actor.profile._id),
-      )
-      .first();
-    out.push({
-      _id: thread._id,
-      conversationId: thread.conversationId,
-      title: thread.title,
-      archived: thread.archived,
-      lastMessageAt: thread.lastMessageAt ?? null,
-      messageCount: thread.messageCount,
-      unreadCount: Math.max(
-        0,
-        thread.messageCount - (read?.lastReadMessageCount ?? 0),
+  return await mapSequential(threads, async (thread) =>
+    threadSummary(
+      thread,
+      unreadCountFor(
+        thread,
+        await findReadRow(ctx, thread._id, ctx.actor.profile._id),
       ),
-    });
-  }
-  return out;
+    ),
+  );
 }
 
-/**
- * Mark a thread read up to an optional client-observed message count
- * (`seenMessageCount` or `readUpToCount`, validated as a non-negative safe
- * integer; defaulting to the full thread count) clamped to the thread's
- * messageCount. Read cursors are monotonic per actor/thread: stale lower
- * counts never regress, equal counts and zero-count no-row calls return
- * without writes/audit, and upgrades patch/insert the `commsReads` row and
- * write the `thread.read` audit row.
- */
 export async function markThreadReadForActor(
   ctx: ActorWriteCtx,
   args: {
@@ -777,12 +609,7 @@ export async function markThreadReadForActor(
     thread.messageCount,
     provided ?? thread.messageCount,
   );
-  const existing = await ctx.db
-    .query("commsReads")
-    .withIndex("by_thread_user", (q) =>
-      q.eq("threadId", thread._id).eq("userProfileId", ctx.actor.profile._id),
-    )
-    .first();
+  const existing = await findReadRow(ctx, thread._id, ctx.actor.profile._id);
   const currentCount = existing?.lastReadMessageCount ?? 0;
   const newCount = Math.max(currentCount, targetCount);
   if (existing && newCount === existing.lastReadMessageCount) {
@@ -791,43 +618,28 @@ export async function markThreadReadForActor(
   if (!existing && newCount === 0) {
     return { threadId: thread._id, lastReadMessageCount: 0 };
   }
-  const now = Date.now();
-  if (existing) {
-    await ctx.db.patch("commsReads", existing._id, {
-      lastReadMessageCount: newCount,
-      lastReadAt: now,
-    });
-  } else {
-    await ctx.db.insert("commsReads", {
-      organizationId: org._id,
-      threadId: thread._id,
-      userProfileId: ctx.actor.profile._id,
-      lastReadMessageCount: newCount,
-      lastReadAt: now,
-    });
-  }
-  await writeAudit(ctx, {
+  await writeReadCursor(ctx, existing, {
     organizationId: org._id,
-    actorProfileId: ctx.actor.profile._id,
-    action: "thread.read",
-    targetType: "commsThread",
-    targetId: thread._id,
-    details: String(newCount),
+    threadId: thread._id,
+    userProfileId: ctx.actor.profile._id,
+    count: newCount,
+    now: Date.now(),
   });
+  await writeCommsAudit(
+    ctx,
+    org._id,
+    "thread.read",
+    "commsThread",
+    thread._id,
+    String(newCount),
+  );
   return { threadId: thread._id, lastReadMessageCount: newCount };
 }
 
-/**
- * Return booking archival/status metadata for a booking-linked conversation
- * thread: `null` unless the thread is unarchived, the conversation is linked
- * to a booking in the same organization, and the booking status is closed
- * (`cancelled`/`rejected`/`claimed`). Exposes only booking id/status/kind,
- * legacy UI type label, and archival deadline.
- */
 export async function getThreadStatusForActor(
   ctx: ActorReadCtx,
   args: { threadId: Id<"commsThreads"> },
-): Promise<ThreadBookingStatusDto | null> {
+) {
   const org = requireOrganization(ctx.actor);
   requirePolicy(ctx.actor, "org.read");
   const thread = await loadThread(ctx, args.threadId, org._id);
@@ -836,22 +648,13 @@ export async function getThreadStatusForActor(
     thread.conversationId,
     org._id,
   );
-  if (conversation.linkedType !== "booking") return null;
-  const bookingId = conversation.linkedId
-    ? ctx.db.normalizeId("bookings", conversation.linkedId)
-    : null;
+  const bookingId = resolveBookingId(ctx, conversation);
   if (!bookingId) return null;
   const booking = await getBookingById(ctx, {
     bookingId,
     organizationId: org._id,
   });
-  if (!booking) return null;
-  if (thread.archived) return null;
-  if (
-    booking.status !== "cancelled" &&
-    booking.status !== "rejected" &&
-    booking.status !== "claimed"
-  ) {
+  if (!booking || thread.archived || !isClosedBookingStatus(booking.status)) {
     return null;
   }
   return {

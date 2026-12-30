@@ -1,43 +1,19 @@
 import { api } from "@convex/_generated/api";
 import { convexQuery } from "@convex-dev/react-query";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useMutation } from "convex/react";
-import {
-  ExternalLink,
-  Loader2,
-  Search,
-  UserMinus,
-  UserPlus,
-  X,
-} from "lucide-react";
+import { ExternalLink, Loader2, UserMinus, UserPlus } from "lucide-react";
 import { type SubmitEvent, useState } from "react";
-import { toast } from "sonner";
+import { ConfirmActionDialog } from "@/components/admin/shared/confirm-dialog";
 import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import { plural } from "@/components/admin/shared/format";
 import { ErrorState } from "@/components/admin/shared/states";
-import { UserAvatar } from "@/components/admin/shared/user-avatar";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogMedia,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { useAdminAction } from "@/components/admin/shared/use-admin-action";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import {
-  InputGroup,
-  InputGroupAddon,
-  InputGroupButton,
-  InputGroupInput,
-} from "@/components/ui/input-group";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import {
@@ -54,273 +30,30 @@ import {
   roleBadgeVariant,
   visibilityLabel,
 } from "./chat-utils";
+import { ChatSearchInput, MemberIdentity } from "./member-picker";
 import type {
   ChatAddableMemberDto,
   ChatMemberDto,
   ConversationDto,
 } from "./types";
 
-const SKELETON_ROWS = [0, 1];
-
-function MemberRow({
-  member,
-  disabled,
-  onRemove,
-}: {
-  member: ChatMemberDto;
-  disabled: boolean;
-  onRemove: () => void;
-}) {
+function MembersSkeleton() {
   return (
-    <li className="flex items-center gap-3 rounded-xl border border-border bg-card px-3 py-2.5">
-      <UserAvatar name={member.name} src={member.profilePicUrl} size="sm" />
-      <div className="grid min-w-0 flex-1">
-        <p className="truncate text-sm font-medium">{member.name}</p>
-        <p className="truncate text-xs text-muted-foreground">
-          {member.email ?? formatOrgRole(member.orgRole)}
-        </p>
-      </div>
-      <Badge variant={roleBadgeVariant(member.orgRole)}>
-        {formatOrgRole(member.orgRole)}
-      </Badge>
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-sm"
-        aria-label={`Remove ${member.name} from conversation`}
-        title="Remove from conversation"
-        disabled={disabled}
-        onClick={onRemove}
-      >
-        <UserMinus aria-hidden="true" />
-      </Button>
-    </li>
+    <div className="grid gap-2">
+      {[0, 1].map((row) => (
+        <Skeleton key={row} className="h-14 w-full rounded-xl" />
+      ))}
+    </div>
   );
 }
 
-function RenameForm({
-  title,
-  onTitleChange,
-  titleChanged,
-  busy,
-  saving,
-  onSubmit,
-}: {
-  title: string;
-  onTitleChange: (title: string) => void;
-  titleChanged: boolean;
-  busy: boolean;
-  saving: boolean;
-  onSubmit: (event: SubmitEvent<HTMLFormElement>) => void;
-}) {
-  return (
-    <section className="grid gap-3">
-      <h3 className="text-sm font-semibold">Conversation title</h3>
-      <form className="grid gap-3" onSubmit={onSubmit}>
-        <Field>
-          <FieldLabel htmlFor="conversation-settings-title">Title</FieldLabel>
-          <Input
-            id="conversation-settings-title"
-            value={title}
-            onChange={(event) => onTitleChange(event.target.value)}
-            maxLength={200}
-            disabled={busy}
-          />
-        </Field>
-        <div className="flex justify-end">
-          <Button type="submit" size="sm" disabled={!titleChanged || busy}>
-            {saving ? (
-              <Loader2 aria-hidden="true" className="animate-spin" />
-            ) : null}
-            Save title
-          </Button>
-        </div>
-      </form>
-    </section>
-  );
-}
+const EMPTY_MEMBERS_CLASS =
+  "rounded-xl border border-border bg-muted/30 px-3 py-4 text-sm text-muted-foreground";
+const MEMBER_ROW_CLASS =
+  "flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-xl border border-border bg-card px-3 py-2.5 text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60";
 
-function MembersList({
-  members,
-  pending,
-  isError,
-  error,
-  onRetry,
-  disabled,
-  onRemove,
-}: {
-  members: Array<ChatMemberDto>;
-  pending: boolean;
-  isError: boolean;
-  error: unknown;
-  onRetry: () => void;
-  disabled: boolean;
-  onRemove: (member: ChatMemberDto) => void;
-}) {
-  return (
-    <section className="grid gap-3">
-      <div className="flex items-baseline justify-between gap-2">
-        <h3 className="text-sm font-semibold">Members</h3>
-        {!pending && !isError ? (
-          <span className="text-xs text-muted-foreground tabular-nums">
-            {members.length}
-          </span>
-        ) : null}
-      </div>
-      {pending ? (
-        <div className="grid gap-2">
-          {SKELETON_ROWS.map((row) => (
-            <Skeleton key={row} className="h-14 w-full rounded-xl" />
-          ))}
-        </div>
-      ) : isError ? (
-        <ErrorState
-          title="Couldn’t load members"
-          message={cleanErrorMessage(error)}
-          onRetry={onRetry}
-        />
-      ) : members.length === 0 ? (
-        <p className="rounded-xl border border-border bg-muted/30 px-3 py-4 text-sm text-muted-foreground">
-          No members in this conversation yet.
-        </p>
-      ) : (
-        <ul className="grid gap-2">
-          {members.map((member) => (
-            <MemberRow
-              key={member.userProfileId}
-              member={member}
-              disabled={disabled}
-              onRemove={() => onRemove(member)}
-            />
-          ))}
-        </ul>
-      )}
-    </section>
-  );
-}
-
-function AddMembersSection({
-  search,
-  onSearchChange,
-  addable,
-  pending,
-  isError,
-  error,
-  onRetry,
-  busyKey,
-  disabled,
-  onAdd,
-}: {
-  search: string;
-  onSearchChange: (search: string) => void;
-  addable: Array<ChatAddableMemberDto>;
-  pending: boolean;
-  isError: boolean;
-  error: unknown;
-  onRetry: () => void;
-  busyKey: string | null;
-  disabled: boolean;
-  onAdd: (member: ChatAddableMemberDto) => void;
-}) {
-  return (
-    <section className="grid gap-3">
-      <h3 className="text-sm font-semibold">Add people</h3>
-      <InputGroup>
-        <InputGroupAddon>
-          <Search aria-hidden="true" />
-        </InputGroupAddon>
-        <InputGroupInput
-          type="search"
-          value={search}
-          onChange={(event) => onSearchChange(event.target.value)}
-          placeholder="Search active members…"
-          aria-label="Search members to add"
-          disabled={disabled}
-        />
-        {search ? (
-          <InputGroupAddon align="inline-end">
-            <InputGroupButton
-              size="icon-xs"
-              aria-label="Clear member search"
-              onClick={() => onSearchChange("")}
-            >
-              <X aria-hidden="true" />
-            </InputGroupButton>
-          </InputGroupAddon>
-        ) : null}
-      </InputGroup>
-      {pending ? (
-        <div className="grid gap-2">
-          {SKELETON_ROWS.map((row) => (
-            <Skeleton key={row} className="h-14 w-full rounded-xl" />
-          ))}
-        </div>
-      ) : isError ? (
-        <ErrorState
-          title="Couldn’t load addable members"
-          message={cleanErrorMessage(error)}
-          onRetry={onRetry}
-        />
-      ) : addable.length === 0 ? (
-        <p className="rounded-xl border border-border bg-muted/30 px-3 py-4 text-sm text-muted-foreground">
-          {search.trim()
-            ? "No active members match that search."
-            : "Everyone in the organization is already in this conversation."}
-        </p>
-      ) : (
-        <>
-          <ul className="grid gap-2">
-            {addable.map((member) => {
-              const adding = busyKey === `add:${member.userProfileId}`;
-              return (
-                <li key={member.userProfileId}>
-                  <button
-                    type="button"
-                    disabled={disabled}
-                    onClick={() => onAdd(member)}
-                    className="flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-xl border border-border bg-card px-3 py-2.5 text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60"
-                  >
-                    <UserAvatar
-                      name={member.name}
-                      src={member.profilePicUrl}
-                      size="sm"
-                    />
-                    <span className="grid min-w-0 flex-1">
-                      <span className="truncate text-sm font-medium">
-                        {member.name}
-                      </span>
-                      <span className="truncate text-xs text-muted-foreground">
-                        {member.email ?? formatOrgRole(member.orgRole)}
-                      </span>
-                    </span>
-                    <Badge variant={roleBadgeVariant(member.orgRole)}>
-                      {formatOrgRole(member.orgRole)}
-                    </Badge>
-                    <span className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                      {adding ? (
-                        <Loader2
-                          aria-hidden="true"
-                          className="size-4 animate-spin"
-                        />
-                      ) : (
-                        <UserPlus aria-hidden="true" className="size-4" />
-                      )}
-                      Add
-                    </span>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-          {addable.length >= 25 ? (
-            <p className="text-xs text-muted-foreground">
-              Showing the first 25 people — search to narrow the list.
-            </p>
-          ) : null}
-        </>
-      )}
-    </section>
-  );
+function RoleBadge({ role }: { role: string }) {
+  return <Badge variant={roleBadgeVariant(role)}>{formatOrgRole(role)}</Badge>;
 }
 
 function ConversationSettingsContent({
@@ -334,10 +67,10 @@ function ConversationSettingsContent({
   const live =
     conversations?.find((item) => item._id === conversation._id) ??
     conversation;
-  const queryClient = useQueryClient();
   const updateTitle = useMutation(api.comms.chat.updateConversationTitle);
   const addMember = useMutation(api.comms.chat.addConversationMember);
   const removeMember = useMutation(api.comms.chat.removeConversationMember);
+  const { run } = useAdminAction();
 
   const [title, setTitle] = useState(live.title);
   const [memberSearch, setMemberSearch] = useState("");
@@ -361,51 +94,41 @@ function ConversationSettingsContent({
   const addable = addableQuery.data ?? [];
   const trimmedTitle = title.trim();
   const titleChanged = trimmedTitle.length > 0 && trimmedTitle !== live.title;
+  const busy = busyKey !== null;
 
-  const runBusy = async (key: string, action: () => Promise<void>) => {
-    if (busyKey !== null) return;
+  const runKeyed = (
+    key: string,
+    action: () => Promise<unknown>,
+    successMessage: string,
+  ) => {
+    if (busy) return;
     setBusyKey(key);
-    try {
-      await action();
-    } catch (error) {
-      toast.error(cleanErrorMessage(error));
-    } finally {
-      setBusyKey(null);
-    }
+    void run(action, { successMessage }).finally(() => setBusyKey(null));
   };
 
-  const handleRename = async (event: SubmitEvent<HTMLFormElement>) => {
+  const handleRename = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!titleChanged) return;
-    await runBusy("title", async () => {
-      await updateTitle({ conversationId: live._id, title: trimmedTitle });
-      toast.success("Conversation title updated");
-      setTitle(trimmedTitle);
-      void queryClient.invalidateQueries();
-    });
+    runKeyed(
+      "title",
+      async () => {
+        await updateTitle({ conversationId: live._id, title: trimmedTitle });
+        setTitle(trimmedTitle);
+      },
+      "Conversation title updated",
+    );
   };
 
-  const handleAdd = async (member: ChatAddableMemberDto) => {
-    await runBusy(`add:${member.userProfileId}`, async () => {
-      await addMember({
-        conversationId: live._id,
-        userProfileId: member.userProfileId,
-      });
-      toast.success(`${member.name} added to the conversation`);
-      void queryClient.invalidateQueries();
-    });
-  };
-
-  const handleRemove = async (member: ChatMemberDto) => {
-    await runBusy(`remove:${member.userProfileId}`, async () => {
-      await removeMember({
-        conversationId: live._id,
-        userProfileId: member.userProfileId,
-      });
-      toast.success(`${member.name} removed from the conversation`);
-      void queryClient.invalidateQueries();
-    });
-  };
+  const handleAdd = (member: ChatAddableMemberDto) =>
+    runKeyed(
+      `add:${member.userProfileId}`,
+      () =>
+        addMember({
+          conversationId: live._id,
+          userProfileId: member.userProfileId,
+        }),
+      `${member.name} added to the conversation`,
+    );
 
   return (
     <SheetContent side="right" wide aria-describedby={undefined}>
@@ -439,7 +162,7 @@ function ConversationSettingsContent({
                     onClick={() => onOpenChange(false)}
                   >
                     Open linked booking
-                    <ExternalLink aria-hidden="true" />
+                    <ExternalLink />
                   </Link>
                 </Button>
               </div>
@@ -448,84 +171,178 @@ function ConversationSettingsContent({
 
           <Separator />
 
-          <RenameForm
-            title={title}
-            onTitleChange={setTitle}
-            titleChanged={titleChanged}
-            busy={busyKey !== null}
-            saving={busyKey === "title"}
-            onSubmit={(event) => {
-              void handleRename(event);
-            }}
-          />
+          <section className="grid gap-3">
+            <h3 className="text-sm font-semibold">Conversation title</h3>
+            <form className="grid gap-3" onSubmit={handleRename}>
+              <Field>
+                <FieldLabel htmlFor="conversation-settings-title">
+                  Title
+                </FieldLabel>
+                <Input
+                  id="conversation-settings-title"
+                  value={title}
+                  onChange={(event) => setTitle(event.target.value)}
+                  maxLength={200}
+                  disabled={busy}
+                />
+              </Field>
+              <div className="flex justify-end">
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={!titleChanged || busy}
+                >
+                  {busyKey === "title" ? (
+                    <Loader2 className="animate-spin" />
+                  ) : null}
+                  Save title
+                </Button>
+              </div>
+            </form>
+          </section>
 
           <Separator />
 
-          <MembersList
-            members={members}
-            pending={membersQuery.isPending}
-            isError={membersQuery.isError}
-            error={membersQuery.error}
-            onRetry={() => void membersQuery.refetch()}
-            disabled={busyKey !== null}
-            onRemove={(member) => setRemoveTarget(member)}
-          />
+          <section className="grid gap-3">
+            <div className="flex items-baseline justify-between gap-2">
+              <h3 className="text-sm font-semibold">Members</h3>
+              {!membersQuery.isPending && !membersQuery.isError ? (
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  {members.length}
+                </span>
+              ) : null}
+            </div>
+            {membersQuery.isPending ? (
+              <MembersSkeleton />
+            ) : membersQuery.isError ? (
+              <ErrorState
+                title="Couldn’t load members"
+                message={cleanErrorMessage(membersQuery.error)}
+                onRetry={() => void membersQuery.refetch()}
+              />
+            ) : members.length === 0 ? (
+              <p className={EMPTY_MEMBERS_CLASS}>
+                No members in this conversation yet.
+              </p>
+            ) : (
+              <ul className="grid gap-2">
+                {members.map((m) => (
+                  <li
+                    key={m.userProfileId}
+                    className="flex items-center gap-3 rounded-xl border border-border bg-card px-3 py-2.5"
+                  >
+                    <MemberIdentity member={m} role={m.orgRole} />
+                    <RoleBadge role={m.orgRole} />
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label={`Remove ${m.name} from conversation`}
+                      title="Remove from conversation"
+                      disabled={busy}
+                      onClick={() => setRemoveTarget(m)}
+                    >
+                      <UserMinus />
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
 
           <Separator />
 
-          <AddMembersSection
-            search={memberSearch}
-            onSearchChange={setMemberSearch}
-            addable={addable}
-            pending={addableQuery.isPending}
-            isError={addableQuery.isError}
-            error={addableQuery.error}
-            onRetry={() => void addableQuery.refetch()}
-            busyKey={busyKey}
-            disabled={busyKey !== null}
-            onAdd={(member) => {
-              void handleAdd(member);
-            }}
-          />
+          <section className="grid gap-3">
+            <h3 className="text-sm font-semibold">Add people</h3>
+            <ChatSearchInput
+              value={memberSearch}
+              onChange={setMemberSearch}
+              disabled={busy}
+              placeholder="Search active members…"
+              ariaLabel="Search members to add"
+              clearLabel="Clear member search"
+            />
+            {addableQuery.isPending ? (
+              <MembersSkeleton />
+            ) : addableQuery.isError ? (
+              <ErrorState
+                title="Couldn’t load addable members"
+                message={cleanErrorMessage(addableQuery.error)}
+                onRetry={() => void addableQuery.refetch()}
+              />
+            ) : addable.length === 0 ? (
+              <p className={EMPTY_MEMBERS_CLASS}>
+                {memberSearch.trim()
+                  ? "No active members match that search."
+                  : "Everyone in the organization is already in this conversation."}
+              </p>
+            ) : (
+              <>
+                <ul className="grid gap-2">
+                  {addable.map((m) => (
+                    <li key={m.userProfileId}>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleAdd(m)}
+                        className={MEMBER_ROW_CLASS}
+                      >
+                        <MemberIdentity member={m} role={m.orgRole} />
+                        <RoleBadge role={m.orgRole} />
+                        <span className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                          {busyKey === `add:${m.userProfileId}` ? (
+                            <Loader2 className="size-4 animate-spin" />
+                          ) : (
+                            <UserPlus className="size-4" />
+                          )}
+                          Add
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                {addable.length >= 25 ? (
+                  <p className="text-xs text-muted-foreground">
+                    Showing the first 25 people — search to narrow the list.
+                  </p>
+                ) : null}
+              </>
+            )}
+          </section>
         </div>
       </ScrollArea>
 
-      <AlertDialog
+      <ConfirmActionDialog
         open={removeTarget !== null}
         onOpenChange={(open) => {
           if (!open) setRemoveTarget(null);
         }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogMedia>
-              <UserMinus aria-hidden="true" />
-            </AlertDialogMedia>
-            <AlertDialogTitle>
-              Remove {removeTarget?.name ?? "this person"}?
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              They will lose access to this conversation’s threads. You can add
-              them back at any time.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={busyKey !== null}>
-              Cancel
-            </AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              disabled={busyKey !== null || removeTarget === null}
-              onClick={() => {
-                if (removeTarget) void handleRemove(removeTarget);
-                setRemoveTarget(null);
-              }}
-            >
-              Remove
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        title={`Remove ${removeTarget?.name ?? "this person"}?`}
+        description="They will lose access to this conversation’s threads. You can add them back at any time."
+        icon={<UserMinus />}
+        confirmLabel="Remove"
+        pendingLabel="Remove"
+        variant="destructive"
+        disabled={removeTarget === null}
+        onConfirm={async () => {
+          if (!removeTarget) return;
+          setBusyKey("remove");
+          try {
+            await removeMember({
+              conversationId: live._id,
+              userProfileId: removeTarget.userProfileId,
+            });
+          } finally {
+            setBusyKey(null);
+          }
+        }}
+        successMessage={
+          removeTarget
+            ? `${removeTarget.name} removed from the conversation`
+            : undefined
+        }
+        onSuccess={() => setRemoveTarget(null)}
+      />
     </SheetContent>
   );
 }

@@ -1,30 +1,52 @@
-// Frozen booking lines with their material allocations. Line prices are
-// quotes frozen at booking time; this table only displays them.
-
+// Frozen booking lines with their material allocations.
+import type { api } from "@convex/_generated/api";
+import type { FunctionReturnType } from "convex/server";
+import type { ReactNode } from "react";
 import { formatDateTime, formatPHP } from "@/components/admin/shared/format";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 
-export type BookingLineView = {
-  _id: string;
-  description: string;
-  startsAt: number;
-  endsAt: number;
-  quantity: number;
-  lineTotalCents: number;
-  resourceDetails: { name: string } | null;
-  materials: Array<{
-    _id: string;
-    name: string;
-    unit: string;
-    quantityMilli: number;
-    lineCostCents: number;
-  }>;
-};
-
+export type BookingLineView = FunctionReturnType<
+  typeof api.bookings.queries.getBookingDetails
+>["lines"][number];
+const COLUMNS = [
+  { label: "Line", align: "" },
+  { label: "Window", align: "" },
+  { label: "Qty", align: "text-right" },
+  { label: "Total", align: "text-right" },
+] as const;
 function lineWindow(line: BookingLineView): string {
   return `${formatDateTime(line.startsAt)} – ${formatDateTime(line.endsAt)}`;
 }
-
+function LineDetails({
+  line,
+  materialClass,
+  children,
+}: {
+  line: BookingLineView;
+  materialClass: string;
+  children?: ReactNode;
+}) {
+  return (
+    <>
+      {line.resourceDetails ? (
+        <p className="text-sm text-muted-foreground">
+          {line.resourceDetails.name}
+        </p>
+      ) : null}
+      {children}
+      {line.materials.length > 0 ? (
+        <ul className={materialClass}>
+          {line.materials.map((material) => (
+            <li key={material._id}>
+              {material.name} · {material.quantityMilli / 1000} {material.unit}{" "}
+              · {formatPHP(material.lineCostCents)}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </>
+  );
+}
 export function BookingLinesTable({
   lines,
 }: {
@@ -56,28 +78,17 @@ export function BookingLinesTable({
                       {formatPHP(line.lineTotalCents)}
                     </p>
                   </div>
-                  {line.resourceDetails ? (
-                    <p className="text-sm text-muted-foreground">
-                      {line.resourceDetails.name}
+                  <LineDetails
+                    line={line}
+                    materialClass="mt-1 grid gap-0.5 text-sm text-muted-foreground"
+                  >
+                    <p className="text-xs text-muted-foreground tabular-nums">
+                      {lineWindow(line)} · Qty {line.quantity}
                     </p>
-                  ) : null}
-                  <p className="text-xs text-muted-foreground tabular-nums">
-                    {lineWindow(line)} · Qty {line.quantity}
-                  </p>
-                  {line.materials.length > 0 ? (
-                    <ul className="mt-1 grid gap-0.5 text-sm text-muted-foreground">
-                      {line.materials.map((material) => (
-                        <li key={material._id}>
-                          {material.name} · {material.quantityMilli / 1000}{" "}
-                          {material.unit} · {formatPHP(material.lineCostCents)}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : null}
+                  </LineDetails>
                 </li>
               ))}
             </ul>
-
             {/* Desktop: table */}
             <div className="hidden overflow-x-auto md:block">
               <table className="w-full text-sm">
@@ -86,30 +97,15 @@ export function BookingLinesTable({
                 </caption>
                 <thead>
                   <tr className="border-b border-border text-left">
-                    <th
-                      scope="col"
-                      className="px-5 py-3 text-xs font-semibold text-muted-foreground"
-                    >
-                      Line
-                    </th>
-                    <th
-                      scope="col"
-                      className="px-5 py-3 text-xs font-semibold text-muted-foreground"
-                    >
-                      Window
-                    </th>
-                    <th
-                      scope="col"
-                      className="px-5 py-3 text-right text-xs font-semibold text-muted-foreground"
-                    >
-                      Qty
-                    </th>
-                    <th
-                      scope="col"
-                      className="px-5 py-3 text-right text-xs font-semibold text-muted-foreground"
-                    >
-                      Total
-                    </th>
+                    {COLUMNS.map((column) => (
+                      <th
+                        key={column.label}
+                        scope="col"
+                        className={`px-5 py-3 text-xs font-semibold text-muted-foreground ${column.align}`}
+                      >
+                        {column.label}
+                      </th>
+                    ))}
                   </tr>
                 </thead>
                 <tbody>
@@ -120,22 +116,10 @@ export function BookingLinesTable({
                     >
                       <td className="px-5 py-3">
                         <p className="font-medium">{line.description}</p>
-                        {line.resourceDetails ? (
-                          <p className="text-sm text-muted-foreground">
-                            {line.resourceDetails.name}
-                          </p>
-                        ) : null}
-                        {line.materials.length > 0 ? (
-                          <ul className="mt-1.5 grid gap-0.5 text-sm text-muted-foreground">
-                            {line.materials.map((material) => (
-                              <li key={material._id}>
-                                {material.name} ·{" "}
-                                {material.quantityMilli / 1000} {material.unit}{" "}
-                                · {formatPHP(material.lineCostCents)}
-                              </li>
-                            ))}
-                          </ul>
-                        ) : null}
+                        <LineDetails
+                          line={line}
+                          materialClass="mt-1.5 grid gap-0.5 text-sm text-muted-foreground"
+                        />
                       </td>
                       <td className="px-5 py-3 whitespace-nowrap text-muted-foreground">
                         {lineWindow(line)}

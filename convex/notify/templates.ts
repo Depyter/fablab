@@ -1,8 +1,4 @@
-// Notify: org-scoped notification templates stored as data, with
-// built-in defaults from templateData.ts as fallback. Template management
-// is owner/admin (org.update); listing is staff-tier.
-// Thin endpoints: authz + args validators; domain logic and table access live
-// in service/templates.ts.
+// Notify template management endpoints (thin wrappers over service).
 import { v } from "convex/values";
 import {
   authzMutation,

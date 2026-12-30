@@ -1,8 +1,3 @@
-// Events occurrence endpoints: series materialization into occurrences (the
-// generic replacement for workshopSessions), with resource-capacity
-// enforcement via the kernel quantity-pool primitives.
-// Thin endpoints: authz + args validators; table access and domain logic live
-// in service/occurrences.ts.
 import { v } from "convex/values";
 import {
   actorIsStaffTier,
@@ -24,14 +19,17 @@ import {
 
 export { cancelOccurrenceRecord } from "./service/occurrences";
 
+const sharedOccurrenceFields = {
+  capacity: v.optional(v.number()),
+  resourceIds: v.optional(v.array(v.id("catalogResources"))),
+  materialIds: v.optional(v.array(v.id("catalogMaterials"))),
+};
 export const createOccurrence = authzMutation({
   args: {
     eventTypeId: v.id("eventTypes"),
     startsAt: v.number(),
     endsAt: v.number(),
-    capacity: v.optional(v.number()),
-    resourceIds: v.optional(v.array(v.id("catalogResources"))),
-    materialIds: v.optional(v.array(v.id("catalogMaterials"))),
+    ...sharedOccurrenceFields,
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -43,15 +41,12 @@ export const createOccurrence = authzMutation({
     });
   },
 });
-
 export const updateOccurrence = authzMutation({
   args: {
     occurrenceId: v.id("occurrences"),
     startsAt: v.optional(v.number()),
     endsAt: v.optional(v.number()),
-    capacity: v.optional(v.number()),
-    resourceIds: v.optional(v.array(v.id("catalogResources"))),
-    materialIds: v.optional(v.array(v.id("catalogMaterials"))),
+    ...sharedOccurrenceFields,
   },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
@@ -63,7 +58,6 @@ export const updateOccurrence = authzMutation({
     });
   },
 });
-
 export const createEventSeries = authzMutation({
   args: {
     eventTypeId: v.id("eventTypes"),
@@ -80,7 +74,6 @@ export const createEventSeries = authzMutation({
     });
   },
 });
-
 export const materializeOccurrences = authzMutation({
   args: {
     seriesId: v.id("eventSeries"),
@@ -97,7 +90,6 @@ export const materializeOccurrences = authzMutation({
     });
   },
 });
-
 export const listUpcomingOccurrences = authzQuery({
   args: { limit: v.optional(v.number()) },
   handler: async (ctx, args) => {
@@ -110,7 +102,6 @@ export const listUpcomingOccurrences = authzQuery({
     });
   },
 });
-
 export const listOccurrencesBySeries = authzQuery({
   args: {
     seriesId: v.id("eventSeries"),
@@ -127,7 +118,6 @@ export const listOccurrencesBySeries = authzQuery({
     });
   },
 });
-
 export const cancelOccurrence = authzMutation({
   args: { occurrenceId: v.id("occurrences") },
   handler: async (ctx, args) => {
@@ -140,7 +130,6 @@ export const cancelOccurrence = authzMutation({
     });
   },
 });
-
 export const completeOccurrence = authzMutation({
   args: { occurrenceId: v.id("occurrences") },
   handler: async (ctx, args) => {

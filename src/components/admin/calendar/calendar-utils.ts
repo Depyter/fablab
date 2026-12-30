@@ -1,15 +1,5 @@
-// Pure helpers for the admin calendar: week/month-range math, day filtering,
-// navigation, display formatting, and item classification against the
-// calendar.booking DTOs.
-//
-// Zone-aware bounds: when a `timeZone` is supplied (the organization's IANA
-// zone from the calendar frame), day/week boundaries, day grouping, calendar
-// stepping, and display formatting are computed in that zone via the shared
-// zoned-time kernel (`zonedDayBounds`, `wallPartsAt`, `wallTimeToEpoch`), so
-// DST days are 23/25 hours, items never leak across zone midnights, Next/Prev
-// Day always advances exactly one calendar day, and labels never shift into
-// the browser's local zone. When `timeZone` is undefined (frame not loaded
-// yet) the helpers fall back to the browser's local zone exactly as before.
+// Pure admin-calendar helpers: zone-aware day/week math, formatting, and
+// timeline lane placement. Without a `timeZone` they fall back to browser-local.
 import { cachedFormatter } from "@/components/admin/shared/format";
 import {
   wallPartsAt,
@@ -47,6 +37,8 @@ export interface FrameResourceLike {
 }
 
 const DAY_MS = 86_400_000;
+const MINUTES_PER_DAY = 1440;
+const pad2 = (value: number) => String(value).padStart(2, "0");
 
 function utcPseudoDate(year: number, month: number, day: number): Date {
   const date = new Date(0);
@@ -55,52 +47,42 @@ function utcPseudoDate(year: number, month: number, day: number): Date {
   return date;
 }
 
-/** Epoch-ms window for the Monday-start week containing `anchor`
- * (Monday 00:00 through the following Monday) so week-crossing-month
- * queries fetch exactly the seven visible days. With `timeZone` the
- * boundaries are zone midnights (chained through `zonedDayBounds`, so a
- * DST week still ends on the next Monday 00:00 zone-local); without it the
- * browser-local date arithmetic is preserved as the fallback. */
+function localWeekStart(anchor: Date): Date {
+  const mondayIndex = (anchor.getDay() + 6) % 7;
+  return new Date(
+    anchor.getFullYear(),
+    anchor.getMonth(),
+    anchor.getDate() - mondayIndex,
+  );
+}
+
+function zonedMondayIndex(anchor: Date, timeZone: string): number {
+  const wall = wallPartsAt(anchor.getTime(), timeZone);
+  const wallDate = utcPseudoDate(wall.year, wall.month, wall.day);
+  return (wallDate.getUTCDay() + 6) % 7;
+}
+
+/** Monday-start epoch window containing `anchor` (zone midnights when zoned). */
 export function weekRange(
   anchor: Date,
   timeZone?: string,
-): {
-  startTime: number;
-  endTime: number;
-} {
+): { startTime: number; endTime: number } {
   if (!timeZone) {
-    const mondayIndex = (anchor.getDay() + 6) % 7;
-    const weekStart = new Date(
-      anchor.getFullYear(),
-      anchor.getMonth(),
-      anchor.getDate() - mondayIndex,
-    );
-    return {
-      startTime: weekStart.getTime(),
-      endTime: weekStart.getTime() + 7 * DAY_MS,
-    };
+    const start = localWeekStart(anchor).getTime();
+    return { startTime: start, endTime: start + 7 * DAY_MS };
   }
-  const anchorMs = anchor.getTime();
-  const wall = wallPartsAt(anchorMs, timeZone);
-  const wallDate = utcPseudoDate(wall.year, wall.month, wall.day);
-  const mondayIndex = (wallDate.getUTCDay() + 6) % 7;
-  let startTime = zonedDayBounds(timeZone, anchorMs).startMs;
-  for (let step = 0; step < mondayIndex; step++) {
-    startTime = zonedDayBounds(timeZone, startTime - 1).startMs;
-  }
-  let endTime = startTime;
-  for (let step = 0; step < 7; step++) {
-    endTime = zonedDayBounds(timeZone, endTime).endMs;
-  }
-  return { startTime, endTime };
+  const start = addCalendarDays(
+    anchor,
+    -zonedMondayIndex(anchor, timeZone),
+    timeZone,
+  );
+  return {
+    startTime: start.getTime(),
+    endTime: addCalendarDays(start, 7, timeZone).getTime(),
+  };
 }
 
-/**
- * Advance `date` by wall-calendar days in `timeZone` (not fixed 24h offsets),
- * returning the target zone-day start (or local midnight when no zone is
- * supplied). Works across 23h spring-forward and 25h fall-back days, zones
- * whose midnight itself is skipped, and any host timezone.
- */
+/** Advance by wall-calendar days in `timeZone`, landing on the target day start. */
 export function addCalendarDays(
   date: Date,
   days: number,
@@ -131,44 +113,34 @@ export function addCalendarDays(
   return new Date(target.epochMs);
 }
 
-/** The seven Monday-start calendar days of the week containing `anchor`, as
- * zone-day start instants when `timeZone` is given (local midnight otherwise). */
+/** The seven Monday-start days of the week containing `anchor`. */
 export function calendarWeekDays(anchor: Date, timeZone?: string): Date[] {
   if (!timeZone) {
-    const mondayIndex = (anchor.getDay() + 6) % 7;
-    const weekStart = new Date(
-      anchor.getFullYear(),
-      anchor.getMonth(),
-      anchor.getDate() - mondayIndex,
-    );
+    const start = localWeekStart(anchor);
     return Array.from(
       { length: 7 },
       (_, offset) =>
         new Date(
-          weekStart.getFullYear(),
-          weekStart.getMonth(),
-          weekStart.getDate() + offset,
+          start.getFullYear(),
+          start.getMonth(),
+          start.getDate() + offset,
         ),
     );
   }
-  const wall = wallPartsAt(anchor.getTime(), timeZone);
-  const wallDate = utcPseudoDate(wall.year, wall.month, wall.day);
-  const mondayIndex = (wallDate.getUTCDay() + 6) % 7;
-  const weekStart = addCalendarDays(anchor, -mondayIndex, timeZone);
+  const start = addCalendarDays(
+    anchor,
+    -zonedMondayIndex(anchor, timeZone),
+    timeZone,
+  );
   return Array.from({ length: 7 }, (_, offset) =>
-    addCalendarDays(weekStart, offset, timeZone),
+    addCalendarDays(start, offset, timeZone),
   );
 }
 
-/** Calendar-day key, e.g. "2026-12-21". Zone-aware when `timeZone` is given
- * (used for day grouping); browser-local otherwise. */
+/** Calendar-day key, e.g. "2026-12-21" (zone-aware when `timeZone` is given). */
 export function dayKey(date: Date, timeZone?: string): string {
-  if (timeZone) {
-    return zonedDayKey(date.getTime(), timeZone);
-  }
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${date.getFullYear()}-${month}-${day}`;
+  if (timeZone) return zonedDayKey(date.getTime(), timeZone);
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
 }
 
 export function dayBounds(
@@ -194,14 +166,11 @@ export function itemsForDay<T extends CalendarItemLike>(
     .sort((a, b) => a.startTime - b.startTime || a._id.localeCompare(b._id));
 }
 
-// Display formatters below default to browser-local when no zone is supplied
-// (frame not loaded yet) but accept the frame's IANA zone so labels always
-// render in the organization's zone once loaded.
 const dayHeadingFormatters = new Map<string, Intl.DateTimeFormat>();
 const timeRangeFormatters = new Map<string, Intl.DateTimeFormat>();
 const endDayFormatters = new Map<string, Intl.DateTimeFormat>();
 
-function zoneFormatter(
+export function zonedFormatter(
   cache: Map<string, Intl.DateTimeFormat>,
   timeZone: string | undefined,
   options: Intl.DateTimeFormatOptions,
@@ -218,7 +187,7 @@ function zoneFormatter(
 }
 
 export function formatDayHeading(date: Date, timeZone?: string): string {
-  return zoneFormatter(dayHeadingFormatters, timeZone, {
+  return zonedFormatter(dayHeadingFormatters, timeZone, {
     weekday: "long",
     month: "long",
     day: "numeric",
@@ -231,7 +200,7 @@ export function formatTimeRange(
   endTime: number,
   timeZone?: string,
 ): string {
-  const formatter = zoneFormatter(timeRangeFormatters, timeZone, {
+  const formatter = zonedFormatter(timeRangeFormatters, timeZone, {
     hour: "numeric",
     minute: "2-digit",
   });
@@ -243,21 +212,20 @@ export function formatTimeRange(
   ) {
     return `${start} – ${end}`;
   }
-  const endDay = zoneFormatter(endDayFormatters, timeZone, {
+  const endDay = zonedFormatter(endDayFormatters, timeZone, {
     month: "short",
     day: "numeric",
   }).format(new Date(endTime));
   return `${start} – ${end}, ${endDay}`;
 }
 
-/** Compact segment range for narrow blocks, e.g. "10a – 12p" or
- * "3:30 – 5p" (full range stays in the aria-label and day sheet). */
+/** Compact range for narrow blocks, e.g. "10a – 12p" or "3:30 – 5p". */
 export function formatCompactTimeRange(
   startTime: number,
   endTime: number,
   timeZone?: string,
 ): string {
-  const formatter = zoneFormatter(timeRangeFormatters, timeZone, {
+  const formatter = zonedFormatter(timeRangeFormatters, timeZone, {
     hour: "numeric",
     minute: "2-digit",
   });
@@ -280,18 +248,17 @@ export function formatCompactTimeRange(
   return `${start.core}${start.meridiem} – ${end.core}${end.meridiem}`;
 }
 
-/** Redacted resource slots carry only a synthetic id + window (see
- * convex/calendar/booking.ts loadResourceCalendarBookings). */
+/** Staff-tier "N slots available" placeholders are open workshop slots. */
+export function isAvailableSlot(item: CalendarItemLike): boolean {
+  return item.projectId === null && !isRedactedSlot(item);
+}
+
+/** Redacted resource slots carry only a synthetic id + window. */
 export function isRedactedSlot(item: CalendarItemLike): boolean {
   return (
     item._id.startsWith("reserved-slot-") ||
     item.projectAlias === "Reserved Slot"
   );
-}
-
-/** Staff-tier "N slots available" placeholders for upcoming occurrences. */
-export function isAvailableSlot(item: CalendarItemLike): boolean {
-  return item.projectId === null && !isRedactedSlot(item);
 }
 
 export interface PlacedTimelineItem<
@@ -320,14 +287,7 @@ export interface TimelinePlacement<
   placedByDay: Array<Array<PlacedTimelineItem<T>>>;
 }
 
-const MINUTES_PER_DAY = 1440;
-
-/**
- * Wall-clock minutes since 00:00 of `day` in `timeZone`, clamped to [0, 1440].
- * Using wall-clock minutes keeps post-transition events aligned with the
- * wall-hour grid lines on both 23h spring-forward and 25h fall-back days
- * (e.g. 23:30–24:00 EST on a 25h day maps to [1410, 1440], never > 1440).
- */
+/** Wall-clock minutes since 00:00 of `day` in `timeZone`, clamped to a day. */
 export function wallMinutesInDay(
   epochMs: number,
   day: Date,
@@ -347,10 +307,7 @@ export function wallMinutesInDay(
   return parts.hour * 60 + parts.minute + parts.second / 60;
 }
 
-/**
- * Compute timeline hour window, grid hours, and lane/percentage placement
- * for a set of calendar days using wall-clock minutes in `timeZone`.
- */
+/** Hour window + first-fit lane/percentage placement for a set of days. */
 export function computeTimelinePlacement<T extends CalendarItemLike>(
   weekDays: ReadonlyArray<Date>,
   itemsByDay: ReadonlyArray<ReadonlyArray<T>>,
@@ -372,9 +329,7 @@ export function computeTimelinePlacement<T extends CalendarItemLike>(
       const startMinutes = wallMinutesInDay(clippedStart, day, timeZone);
       const rawEndMinutes = wallMinutesInDay(clippedEnd, day, timeZone);
       const elapsedMinutes = Math.max((clippedEnd - clippedStart) / 60_000, 0);
-      // Across a fall-back overlap (e.g. 01:45 EDT -> 01:15 EST or
-      // 01:30 EDT -> 01:30 EST), wall end <= wall start despite positive
-      // elapsed duration; project using elapsed minutes clamped to day end.
+      // Fall-back overlaps can make wall end <= wall start; project by elapsed.
       const endMinutes =
         rawEndMinutes <= startMinutes && elapsedMinutes > 0
           ? Math.min(MINUTES_PER_DAY, startMinutes + elapsedMinutes)
@@ -418,9 +373,13 @@ export function computeTimelinePlacement<T extends CalendarItemLike>(
         } else {
           laneEnds[lane] = entry.clippedEnd;
         }
-        const rawTopPct =
-          ((entry.startMinutes - windowStartMinutes) / spanMinutes) * 100;
-        const topPct = Math.min(Math.max(rawTopPct, 0), 100);
+        const topPct = Math.min(
+          Math.max(
+            ((entry.startMinutes - windowStartMinutes) / spanMinutes) * 100,
+            0,
+          ),
+          100,
+        );
         const visualDurationMinutes = Math.max(
           entry.endMinutes - entry.startMinutes,
           0,

@@ -1,11 +1,6 @@
-// Comms chat messages domain service: owns message listing, pagination,
-// sending, DTO projection (privacy redaction, attachment resolution,
-// display-role mapping), and message moderation state/actions for the thin
-// endpoint wrappers in ../chat.ts.
-//
-// Cross-domain identity reads and filesGateway claim/resolution route through
-// their domain service APIs; only comms table access lives in this module.
-import type { PaginationOptions, PaginationResult } from "convex/server";
+// Comms chat messages service: listing, pagination, sending, DTO projection,
+// and message moderation state/actions.
+import type { PaginationOptions } from "convex/server";
 import { ConvexError } from "convex/values";
 import { idempotencyKey as buildIdempotencyKey } from "../../../shared/notifications";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -42,12 +37,15 @@ import { getSafeProfilePicUrl } from "../../lib/profileHelpers";
 import {
   type ActorReadStorageCtx,
   assertConversationWritable,
+  findReadRow,
   loadConversation,
   loadThread,
+  mapSequential,
   type ReadCtx,
   requireConversationAccess,
   requireConversationForActor,
   type WriteCtx,
+  writeReadCursor,
 } from "./access";
 
 const MAX_CLIENT_REQUEST_ID_LENGTH = 200;
@@ -55,47 +53,16 @@ const MAX_ATTACHMENTS_PER_MESSAGE = 10;
 const MAX_PAGINATED_MESSAGES = 100;
 const MAX_PAGINATION_ROWS_READ = 1000;
 const MAX_PAGINATION_BYTES_READ = 2_000_000;
-
-/** Message attachment reference resolved through the files gateway. */
-export interface MessageDtoFile {
-  fileId: Id<"fileRecords">;
-  fileUrl: string;
-  fileType: string | null;
-  originalName: string | null;
-}
-
-/** Message row returned by `listMessages` / `getMessagesPaginated`. */
-export interface MessageDto {
-  _id: Id<"commsMessages">;
-  _creationTime: number;
-  createdAt: number;
-  conversationId: Id<"commsConversations">;
-  threadId: Id<"commsThreads">;
-  senderKind: Doc<"commsMessages">["senderKind"];
-  senderProfileId: Id<"userProfile"> | null;
-  sender: string;
-  senderName: string;
-  senderRole: DisplayLegacyRole | null;
-  senderProfilePicUrl: string | null;
-  content: string;
-  moderationStatus: Doc<"commsMessages">["moderationStatus"] | null;
-  files: Array<MessageDtoFile>;
-  fileUrl: string | null;
-  fileType: string | null;
-  originalName: string | null;
-}
+const MAX_MESSAGE_CONTENT_LENGTH = 4000;
 
 type MessageDtoCache = {
   profiles: Map<Id<"userProfile">, Doc<"userProfile"> | null>;
-  roles: Map<Id<"userProfile">, DisplayLegacyRole | null>;
+  roles: Map<Id<"userProfile">, DisplayLegacyRole>;
   picUrls: Map<Id<"userProfile">, string | null>;
-  files: Map<Id<"fileRecords">, MessageDtoFile | null>;
+  files: Map<Id<"fileRecords">, Awaited<ReturnType<typeof resolveFileRef>>>;
 };
 
-type MessageDtoContext = {
-  db: ActorReadStorageCtx["db"];
-  storage: ActorReadStorageCtx["storage"];
-};
+type MessageDtoContext = Pick<ActorReadStorageCtx, "db" | "storage">;
 
 function createMessageDtoCache(): MessageDtoCache {
   return {
@@ -125,15 +92,13 @@ async function senderRoleCached(
   cache: MessageDtoCache,
   profile: Doc<"userProfile">,
 ): Promise<DisplayLegacyRole> {
-  if (cache.roles.has(profile._id)) {
-    return cache.roles.get(profile._id) ?? "client";
-  }
+  const cached = cache.roles.get(profile._id);
+  if (cached !== undefined) return cached;
   const membership = await getMembershipForOrgUser(
     ctx,
     organizationId,
     profile._id,
   );
-  // Display-only compatibility mapping; authorization never uses this role.
   const role = displayLegacyRoleFor(
     membership?.role ?? null,
     profile.privileges,
@@ -160,22 +125,13 @@ async function resolveMessageFileCached(
   cache: MessageDtoCache,
   fileId: Id<"fileRecords">,
   expectedOrganizationId: Id<"organizations">,
-): Promise<MessageDtoFile | null> {
+) {
   if (cache.files.has(fileId)) {
     return cache.files.get(fileId) ?? null;
   }
   const ref = await resolveFileRef(ctx, fileId, { expectedOrganizationId });
-  let resolved: MessageDtoFile | null = null;
-  if (ref?.url) {
-    resolved = {
-      fileId: ref.fileId,
-      fileUrl: ref.url,
-      fileType: ref.mimeType,
-      originalName: ref.originalName,
-    };
-  }
-  cache.files.set(fileId, resolved);
-  return resolved;
+  cache.files.set(fileId, ref);
+  return ref;
 }
 
 async function buildMessageDto(
@@ -183,9 +139,7 @@ async function buildMessageDto(
   organizationId: Id<"organizations">,
   cache: MessageDtoCache,
   message: Doc<"commsMessages">,
-): Promise<MessageDto> {
-  // Fail closed through the shared moderation gate: only clean rows are
-  // visible; undefined/pending/flagged/failed rows hide content/attachments.
+) {
   const hidden = !isModerationVisible(message.moderationStatus);
   let sender = "System";
   let senderRole: DisplayLegacyRole | null = null;
@@ -205,22 +159,37 @@ async function buildMessageDto(
     }
   }
 
-  const files: Array<MessageDtoFile> = [];
-  if (!hidden && message.attachmentFileIds?.length) {
-    const uniqueIds = [...new Set(message.attachmentFileIds)].slice(
-      0,
-      MAX_ATTACHMENTS_PER_MESSAGE,
-    );
-    for (const fileId of uniqueIds) {
-      const resolved = await resolveMessageFileCached(
-        ctx,
-        cache,
-        fileId,
-        organizationId,
-      );
-      if (resolved) files.push(resolved);
-    }
-  }
+  const files =
+    hidden || !message.attachmentFileIds?.length
+      ? []
+      : await mapSequential(
+          [...new Set(message.attachmentFileIds)].slice(
+            0,
+            MAX_ATTACHMENTS_PER_MESSAGE,
+          ),
+          async (
+            fileId,
+          ): Promise<{
+            fileId: Id<"fileRecords">;
+            fileUrl: string;
+            fileType: string | null;
+            originalName: string | null;
+          } | null> => {
+            const resolved = await resolveMessageFileCached(
+              ctx,
+              cache,
+              fileId,
+              organizationId,
+            );
+            if (!resolved?.url) return null;
+            return {
+              fileId: resolved.fileId,
+              fileUrl: resolved.url,
+              fileType: resolved.mimeType,
+              originalName: resolved.originalName,
+            };
+          },
+        );
 
   return {
     _id: message._id,
@@ -243,19 +212,13 @@ async function buildMessageDto(
   };
 }
 
-/**
- * List the most recent messages for an authorized conversation member
- * (requires `org.read` policy, org-scoped thread + conversation access, and a
- * limit in [1, 100] default 50), returning the last `limit` rows in ascending
- * creation order with cache-shared DTO projection.
- */
 export async function listMessagesForActor(
   ctx: ActorReadStorageCtx,
   args: {
     threadId: Id<"commsThreads">;
     limit?: number;
   },
-): Promise<Array<MessageDto>> {
+) {
   const org = requireOrganization(ctx.actor);
   requirePolicy(ctx.actor, "org.read");
   const limit = resolveScanLimit(args.limit, 100, { defaultLimit: 50 });
@@ -267,11 +230,9 @@ export async function listMessagesForActor(
     .order("desc")
     .take(limit);
   const cache = createMessageDtoCache();
-  const out: Array<MessageDto> = [];
-  for (const message of [...rows].reverse()) {
-    out.push(await buildMessageDto(ctx, org._id, cache, message));
-  }
-  return out;
+  return await mapSequential([...rows].reverse(), (message) =>
+    buildMessageDto(ctx, org._id, cache, message),
+  );
 }
 
 function sanitizeMessagePaginationOpts<
@@ -319,13 +280,6 @@ function sanitizeMessagePaginationOpts<
   };
 }
 
-/**
- * Paginate messages for a thread newest-first using the immutable
- * `by_thread_created` ordering. Validates/clamps pagination bounds (numItems
- * in [1, 100], bounded rows/bytes), verifies optional conversation pairing,
- * enforces conversation access, and drops cross-org/cross-conversation rows
- * before DTO projection.
- */
 export async function getMessagesPaginatedForActor(
   ctx: ActorReadStorageCtx,
   args: {
@@ -333,7 +287,7 @@ export async function getMessagesPaginatedForActor(
     threadId: Id<"commsThreads">;
     paginationOpts: PaginationOptions;
   },
-): Promise<PaginationResult<MessageDto>> {
+) {
   const org = requireOrganization(ctx.actor);
   requirePolicy(ctx.actor, "org.read");
   const paginationOpts = sanitizeMessagePaginationOpts(args.paginationOpts);
@@ -351,31 +305,20 @@ export async function getMessagesPaginatedForActor(
     .order("desc")
     .paginate(paginationOpts);
   const cache = createMessageDtoCache();
-  const page: Array<MessageDto> = [];
-  for (const message of result.page) {
+  const page = await mapSequential(result.page, async (message) => {
     if (
       message.organizationId !== org._id ||
       message.conversationId !== thread.conversationId
     ) {
-      continue;
+      return null;
     }
-    page.push(await buildMessageDto(ctx, org._id, cache, message));
-  }
+    return await buildMessageDto(ctx, org._id, cache, message);
+  });
   return { ...result, page };
 }
 
 type SendMessageCtx = MutationCtx & { actor: Actor };
 
-/**
- * Send a user message into a writable conversation thread: validates content,
- * bounds, attachments (deduped, gateway-claimed in the same transaction),
- * optional per-actor/conversation/thread `clientRequestId` idempotency,
- * moderation-driven status (`clean` on bypass, `pending` with provider key,
- * `failed` without one), updates thread/conversation activity timestamps,
- * upserts the sender's read cursor, writes the `message.sent` audit row, and
- * enqueues a durable shared-queue moderation task (targetType commsMessage,
- * pointer on the message, generic processModerationTask worker) when pending.
- */
 export async function sendMessageForActor(
   ctx: SendMessageCtx,
   args: {
@@ -385,10 +328,7 @@ export async function sendMessageForActor(
     clientRequestId?: string;
     attachmentFileIds?: Array<Id<"fileRecords">>;
   },
-): Promise<{
-  messageId: Id<"commsMessages">;
-  deduplicated: boolean;
-}> {
+) {
   const org = requireOrganization(ctx.actor);
   const conversation = await loadConversation(
     ctx,
@@ -413,8 +353,10 @@ export async function sendMessageForActor(
   if (!content && attachmentFileIds.length === 0) {
     throw new ConvexError("Message content must not be empty");
   }
-  if (content.length > 4000) {
-    throw new ConvexError("Message content must be at most 4000 characters");
+  if (content.length > MAX_MESSAGE_CONTENT_LENGTH) {
+    throw new ConvexError(
+      `Message content must be at most ${MAX_MESSAGE_CONTENT_LENGTH} characters`,
+    );
   }
   const trimmedRequestId = args.clientRequestId?.trim();
   if (
@@ -490,30 +432,14 @@ export async function sendMessageForActor(
   await ctx.db.patch("commsConversations", conversation._id, {
     lastMessageAt: now,
   });
-  // A sender's own message is already read: upsert their read cursor.
-  const senderRead = await ctx.db
-    .query("commsReads")
-    .withIndex("by_thread_user", (q) =>
-      q.eq("threadId", thread._id).eq("userProfileId", ctx.actor.profile._id),
-    )
-    .first();
-  if (senderRead) {
-    await ctx.db.patch("commsReads", senderRead._id, {
-      lastReadMessageCount: Math.max(
-        senderRead.lastReadMessageCount,
-        nextCount,
-      ),
-      lastReadAt: now,
-    });
-  } else {
-    await ctx.db.insert("commsReads", {
-      organizationId: org._id,
-      threadId: thread._id,
-      userProfileId: ctx.actor.profile._id,
-      lastReadMessageCount: nextCount,
-      lastReadAt: now,
-    });
-  }
+  const senderRead = await findReadRow(ctx, thread._id, ctx.actor.profile._id);
+  await writeReadCursor(ctx, senderRead, {
+    organizationId: org._id,
+    threadId: thread._id,
+    userProfileId: ctx.actor.profile._id,
+    count: Math.max(senderRead?.lastReadMessageCount ?? 0, nextCount),
+    now,
+  });
   await writeAudit(ctx, {
     organizationId: org._id,
     actorProfileId: ctx.actor.profile._id,
@@ -533,11 +459,6 @@ export async function sendMessageForActor(
   return { messageId, deduplicated: false };
 }
 
-/**
- * Load a comms message row by id for moderation workers (returns `null` when
- * missing). Cross-domain callers should use this source helper instead of
- * reading `commsMessages` directly.
- */
 export async function getMessageInternal(
   ctx: ReadCtx,
   args: { messageId: Id<"commsMessages"> },
@@ -545,41 +466,17 @@ export async function getMessageInternal(
   return await ctx.db.get("commsMessages", args.messageId);
 }
 
-/** Arguments for `applyMessageModerationState`. */
-export interface ApplyMessageModerationStateArgs {
-  messageId: Id<"commsMessages">;
-  moderationStatus: ModerationStatus;
-  moderationCategory?: string | undefined;
-  /**
-   * Pass `moderationTaskId: undefined` explicitly to clear the shared target
-   * pointer; omit the property to leave it untouched (matching the moderation
-   * queue adapter contract).
-   */
-  moderationTaskId?: Id<"moderationTasks"> | undefined;
-  /** When provided, the patch only applies to the org-owned message. */
-  organizationId?: Id<"organizations">;
-}
-
 interface MessageModerationTransitionArgs {
   messageId: Id<"commsMessages">;
   moderationStatus: ModerationStatus;
   moderationCategory?: string | undefined;
   organizationId?: Id<"organizations">;
-  /** Legacy worker guard: terminal flagged/failed rows cannot be downgraded. */
   enforceLegacyDowngradeGuards: boolean;
-  /** Apply an explicit task-pointer value (own-property semantics). */
   hasTaskPointerOverride?: boolean;
   moderationTaskId?: Id<"moderationTasks"> | undefined;
-  /** Clear any stale shared queue pointer when the status changes. */
   clearTaskPointerOnStatusChange?: boolean;
 }
 
-/**
- * Shared message moderation transition: validates status/org scope, applies the
- * transition matrix plus optional legacy downgrade guards, and patches the
- * status/category/task pointer. Returns `false` when the message is missing,
- * fails an explicit org scope, or is rejected by a legacy guard.
- */
 async function applyMessageModerationTransition(
   ctx: WriteCtx,
   args: MessageModerationTransitionArgs,
@@ -608,38 +505,33 @@ async function applyMessageModerationTransition(
   if (currentStatus !== undefined && currentStatus !== args.moderationStatus) {
     assertModerationTransition(currentStatus, args.moderationStatus);
   }
-  const patch: {
-    moderationStatus: ModerationStatus;
-    moderationCategory: string | undefined;
-    moderationTaskId?: Id<"moderationTasks"> | undefined;
-  } = {
+  const taskPointer =
+    args.hasTaskPointerOverride === true
+      ? { moderationTaskId: args.moderationTaskId }
+      : args.clearTaskPointerOnStatusChange === true &&
+          args.moderationStatus !== currentStatus
+        ? { moderationTaskId: undefined }
+        : {};
+  await ctx.db.patch("commsMessages", message._id, {
     moderationStatus: args.moderationStatus,
     moderationCategory:
       args.moderationStatus === "flagged" && args.moderationCategory
         ? args.moderationCategory
         : undefined,
-  };
-  if (args.hasTaskPointerOverride === true) {
-    patch.moderationTaskId = args.moderationTaskId;
-  } else if (
-    args.clearTaskPointerOnStatusChange === true &&
-    args.moderationStatus !== currentStatus
-  ) {
-    patch.moderationTaskId = undefined;
-  }
-  await ctx.db.patch("commsMessages", message._id, patch);
+    ...taskPointer,
+  });
   return true;
 }
 
-/**
- * Shared moderation-target state helper for comms messages: applies a status,
- * category, and optional task pointer using the shared moderation transition
- * matrix (including explicit retry reopen `failed -> pending`). Returns `false`
- * when the message is missing or fails an explicit org scope.
- */
 export async function applyMessageModerationState(
   ctx: WriteCtx,
-  args: ApplyMessageModerationStateArgs,
+  args: {
+    messageId: Id<"commsMessages">;
+    moderationStatus: ModerationStatus;
+    moderationCategory?: string | undefined;
+    moderationTaskId?: Id<"moderationTasks"> | undefined;
+    organizationId?: Id<"organizations">;
+  },
 ): Promise<boolean> {
   return await applyMessageModerationTransition(ctx, {
     messageId: args.messageId,
@@ -652,11 +544,6 @@ export async function applyMessageModerationState(
   });
 }
 
-/**
- * Clear a message's moderation task pointer when it still references the given
- * task. Returns `true` when the pointer was cleared. Cross-domain boundary
- * helper for moderation task deletion/retention and shared target cleanup.
- */
 export async function clearMessageModerationTaskReference(
   ctx: WriteCtx,
   args: {
@@ -674,15 +561,6 @@ export async function clearMessageModerationTaskReference(
   return true;
 }
 
-/**
- * Apply a moderation status transition to a message row (internal worker/admin
- * entry point). Fail-closed legacy state guards: `flagged` can only stay
- * flagged (allowing category updates), and `failed` can only move to `failed`
- * or `flagged`; pending/clean/legacy-unset rows may transition to any status.
- * Category is stored only for flagged outcomes and cleared otherwise. A
- * dedicated-worker transition clears any stale shared queue task pointer so
- * the generic queue cannot later overwrite the result.
- */
 export async function applyMessageModeration(
   ctx: WriteCtx,
   args: {

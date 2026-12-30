@@ -28,29 +28,22 @@ const RELATIONSHIPS: Array<Relationship | undefined> = [
   undefined,
 ];
 const PLATFORM_ADMIN_FLAGS = [false, true] as const;
-
 type Expected = { allowed: boolean; reason: "ok" | DenyReason };
 const OK: Expected = { allowed: true, reason: "ok" };
 const NO = (reason: DenyReason): Expected => ({ allowed: false, reason });
-
-// Hand-written expectation tables derived from the policy specification,
-// independent of evaluatePolicy's control flow.
 type RoleGate = "anyMember" | "staffTier" | "ownerAdmin" | "ownerOnly";
-
 const ROLE_GATES: Record<RoleGate, Record<OrgRole, boolean>> = {
   anyMember: { owner: true, admin: true, staff: true, member: true },
   staffTier: { owner: true, admin: true, staff: true, member: false },
   ownerAdmin: { owner: true, admin: true, staff: false, member: false },
   ownerOnly: { owner: true, admin: false, staff: false, member: false },
 };
-
 type ActionSpec =
   | { kind: "profileSelf" }
   | { kind: "gate"; gate: RoleGate }
   | { kind: "bookingRead" }
   | { kind: "bookingManage" }
   | { kind: "chatParticipate" };
-
 const EXPECTED_ACTION_SPEC: Record<PolicyAction, ActionSpec> = {
   "org.read": { kind: "gate", gate: "anyMember" },
   "org.update": { kind: "gate", gate: "ownerAdmin" },
@@ -70,7 +63,6 @@ const EXPECTED_ACTION_SPEC: Record<PolicyAction, ActionSpec> = {
   "chat.participate": { kind: "chatParticipate" },
   "profile.readSelf": { kind: "profileSelf" },
 };
-
 function expectedDecision(
   actorStatus: ActorStatus,
   orgRole: OrgRole | null,
@@ -102,14 +94,12 @@ function expectedDecision(
       return relationship === "member" ? OK : NO("not-a-room-member");
   }
 }
-
 describe("policy engine (exhaustive finite space)", () => {
   it("legacy role mapping", () => {
     expect(legacyToOrgRole("admin")).toBe("admin");
     expect(legacyToOrgRole("maker")).toBe("staff");
     expect(legacyToOrgRole("client")).toBe("member");
   });
-
   it("matches the independent expectation table for every combination", () => {
     let checked = 0;
     for (const actorStatus of STATUSES) {
@@ -144,37 +134,21 @@ describe("policy engine (exhaustive finite space)", () => {
     expect(checked).toBe(3 * 5 * 5 * POLICY_ACTIONS.length * 2);
     expect(checked).toBe(2550);
   });
-
   it("new member suspension actions are owner/admin gated", () => {
     for (const action of ["member.suspend", "member.unsuspend"] as const) {
-      expect(
-        evaluatePolicy({ actorStatus: "active", orgRole: "owner" }, action),
-      ).toEqual(OK);
-      expect(
-        evaluatePolicy({ actorStatus: "active", orgRole: "admin" }, action),
-      ).toEqual(OK);
-      expect(
-        evaluatePolicy({ actorStatus: "active", orgRole: "staff" }, action),
-      ).toEqual(NO("insufficient-role"));
-      expect(
-        evaluatePolicy({ actorStatus: "active", orgRole: "member" }, action),
-      ).toEqual(NO("insufficient-role"));
-      expect(
-        evaluatePolicy(
-          {
-            actorStatus: "active",
-            orgRole: "member",
-            platformAdmin: true,
-          },
-          action,
-        ),
-      ).toEqual(OK);
-      expect(
-        evaluatePolicy({ actorStatus: "active", orgRole: null }, action),
-      ).toEqual(NO("not-a-member"));
+      const cases: Array<[PolicyInput, Expected]> = [
+        [{ actorStatus: "active", orgRole: "owner" }, OK],
+        [{ actorStatus: "active", orgRole: "admin" }, OK],
+        [{ actorStatus: "active", orgRole: "staff" }, NO("insufficient-role")],
+        [{ actorStatus: "active", orgRole: "member" }, NO("insufficient-role")],
+        [{ actorStatus: "active", orgRole: "member", platformAdmin: true }, OK],
+        [{ actorStatus: "active", orgRole: null }, NO("not-a-member")],
+      ];
+      for (const [input, expected] of cases) {
+        expect(evaluatePolicy(input, action)).toEqual(expected);
+      }
     }
   });
-
   it("platformAdmin implies all privileges inside an org but never bypasses membership or suspension", () => {
     for (const action of POLICY_ACTIONS) {
       expect(
@@ -188,8 +162,6 @@ describe("policy engine (exhaustive finite space)", () => {
           action,
         ),
       ).toEqual(OK);
-      // No membership: only profile.readSelf; platform admin does not create
-      // cross-org access.
       expect(
         evaluatePolicy(
           { actorStatus: "active", orgRole: null, platformAdmin: true },
@@ -210,47 +182,40 @@ describe("policy engine (exhaustive finite space)", () => {
       ).toEqual(NO("suspended"));
     }
   });
-
   it("denial reasons are specific", () => {
-    expect(
-      evaluatePolicy({ actorStatus: "anonymous", orgRole: "owner" }, "org.read")
-        .reason,
-    ).toBe("anonymous");
-    expect(
-      evaluatePolicy({ actorStatus: "suspended", orgRole: "owner" }, "org.read")
-        .reason,
-    ).toBe("suspended");
-    expect(
-      evaluatePolicy({ actorStatus: "active", orgRole: null }, "org.read")
-        .reason,
-    ).toBe("not-a-member");
-    expect(
-      evaluatePolicy(
+    const cases: Array<[PolicyInput, PolicyAction, "ok" | DenyReason]> = [
+      [{ actorStatus: "anonymous", orgRole: "owner" }, "org.read", "anonymous"],
+      [{ actorStatus: "suspended", orgRole: "owner" }, "org.read", "suspended"],
+      [{ actorStatus: "active", orgRole: null }, "org.read", "not-a-member"],
+      [
         { actorStatus: "active", orgRole: "member", relationship: "none" },
         "booking.read",
-      ).reason,
-    ).toBe("not-owner-or-assignee");
-    expect(
-      evaluatePolicy(
+        "not-owner-or-assignee",
+      ],
+      [
         { actorStatus: "active", orgRole: "member", relationship: "none" },
         "chat.participate",
-      ).reason,
-    ).toBe("not-a-room-member");
-    expect(
-      evaluatePolicy({ actorStatus: "active", orgRole: "staff" }, "org.archive")
-        .reason,
-    ).toBe("insufficient-role");
+        "not-a-room-member",
+      ],
+      [
+        { actorStatus: "active", orgRole: "staff" },
+        "org.archive",
+        "insufficient-role",
+      ],
+    ];
+    for (const [input, action, reason] of cases) {
+      expect(evaluatePolicy(input, action).reason).toBe(reason);
+    }
     expect(
       evaluatePolicy(
         { actorStatus: "active", orgRole: "staff" },
         "webhooks.manage",
       ),
-    ).toEqual({ allowed: false, reason: "insufficient-role" });
+    ).toEqual(NO("insufficient-role"));
     expect(
       isAllowed({ actorStatus: "active", orgRole: "owner" }, "webhooks.manage"),
     ).toBe(true);
   });
-
   it("fails closed by throwing on unknown or malformed inputs", () => {
     const valid = { actorStatus: "active", orgRole: "owner" } as const;
     for (const bad of ["bogus", "", null, 1, undefined]) {
@@ -263,51 +228,38 @@ describe("policy engine (exhaustive finite space)", () => {
     }
     for (const bad of ["superadmin", "", 2, undefined]) {
       expect(() =>
-        evaluatePolicy(
-          { ...valid, orgRole: bad as unknown as OrgRole },
-          "org.read",
-        ),
+        evaluatePolicy({ ...valid, orgRole: bad as never }, "org.read"),
       ).toThrow(/orgRole/);
     }
     for (const bad of ["friend", "", 3]) {
       expect(() =>
-        evaluatePolicy(
-          { ...valid, relationship: bad as unknown as Relationship },
-          "org.read",
-        ),
+        evaluatePolicy({ ...valid, relationship: bad as never }, "org.read"),
       ).toThrow(/relationship/);
     }
     expect(() =>
-      evaluatePolicy(
-        { ...valid, platformAdmin: "yes" as unknown as boolean },
-        "org.read",
-      ),
+      evaluatePolicy({ ...valid, platformAdmin: "yes" as never }, "org.read"),
     ).toThrow(/platformAdmin/);
-    expect(() =>
-      evaluatePolicy(valid, "org.delete" as unknown as PolicyAction),
-    ).toThrow(/action/);
-    expect(() =>
-      evaluatePolicy(null as unknown as PolicyInput, "org.read"),
-    ).toThrow(/object/);
+    expect(() => evaluatePolicy(valid, "org.delete" as never)).toThrow(
+      /action/,
+    );
+    expect(() => evaluatePolicy(null as never, "org.read")).toThrow(/object/);
   });
-
   it("role and privilege helpers", () => {
-    expect(isStaffTierRole("owner")).toBe(true);
-    expect(isStaffTierRole("admin")).toBe(true);
-    expect(isStaffTierRole("staff")).toBe(true);
-    expect(isStaffTierRole("member")).toBe(false);
     for (const role of ORG_ROLES) {
+      expect(isStaffTierRole(role)).toBe(role !== "member");
       expect(isStaffRole(role)).toBe(role !== "member");
       expect(isAdminRole(role)).toBe(role === "owner" || role === "admin");
       expect(isOwnerRole(role)).toBe(role === "owner");
     }
     expect(hasPlatformPrivilege(undefined, "platform.admin")).toBe(false);
     expect(hasPlatformPrivilege([], "platform.admin")).toBe(false);
-    expect(
-      hasPlatformPrivilege(["platform.admin", "org.create"], "org.create"),
-    ).toBe(true);
-    expect(hasPlatformPrivilege(["platform.admin"], "org.create")).toBe(true);
-    expect(hasPlatformPrivilege(["org.create"], "org.create")).toBe(true);
-    expect(hasPlatformPrivilege(["org.create"], "platform.admin")).toBe(false);
+    for (const [privileges, privilege, expected] of [
+      [["platform.admin", "org.create"], "org.create", true],
+      [["platform.admin"], "org.create", true],
+      [["org.create"], "org.create", true],
+      [["org.create"], "platform.admin", false],
+    ] as const) {
+      expect(hasPlatformPrivilege(privileges, privilege)).toBe(expected);
+    }
   });
 });

@@ -1,264 +1,309 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
 import { zonedDayBounds } from "../shared/zonedTime";
 import {
-  flushScheduledFunctions,
-  resolveTestSubject,
-  setupUsers,
-} from "./helper";
+  auditActions,
+  createEventType,
+  createExtraUser,
+  createOrg,
+  DAY_MS,
+  HOUR_MS,
+  inviteMember,
+  nextMonday9am,
+  profileIdBySubject,
+  setupOrg,
+  type TestActor,
+  type TestConvex,
+  type TestSetup,
+} from "./fixtures";
+import { flushScheduledFunctions, setupUsers } from "./helper";
 import { enableUnmoderatedTextForTests } from "./testEnv";
 
 // Occurrence/workshop fixtures create benign event text; text moderation is
 // covered fail-closed in phase7ModerationQueue.test.ts.
 enableUnmoderatedTextForTests();
 
-const HOUR = 3_600_000;
-const DAY = 86_400_000;
+const rejects = (p: Promise<unknown>, pat: RegExp) =>
+  expect(p).rejects.toThrow(pat);
 
-function nextMonday9am(offsetMinutes = 480): number {
-  const today = startOfDayWithOffset(Date.now(), offsetMinutes);
-  const dow = weekdayWithOffset(today, offsetMinutes);
-  const diff = (1 - dow + 7) % 7;
-  let candidate = today + diff * DAY + 9 * HOUR;
-  if (candidate <= Date.now()) candidate += 7 * DAY;
-  return candidate;
-}
-
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-
-async function profileIdBySubject(
-  t: Ctx["t"],
-  subject: string,
-): Promise<Id<"userProfile">> {
-  const id = await t.run(async (ctx) => {
-    const profile = await ctx.db
-      .query("userProfile")
-      .withIndex("by_userId", (q) =>
-        q.eq("userId", resolveTestSubject(t, subject)),
-      )
-      .first();
-    return profile?._id;
-  });
-  if (!id) throw new Error(`no profile for subject ${subject}`);
-  return id;
-}
-
-async function createExtraUser(
-  ctx: Ctx,
+const addUser = async (
+  ctx: TestSetup,
+  orgId: Id<"organizations">,
   userId: string,
   name: string,
   email: string,
-) {
-  const id = await ctx.t.run(async (c) =>
-    c.db.insert("userProfile", {
-      userId,
+) => {
+  const user = await createExtraUser(ctx, userId, name, email, {
+    privileges: [],
+  });
+  await inviteMember(ctx, orgId, email, "member", user.t);
+  return user;
+};
+
+const createRes = async (
+  ctx: TestSetup,
+  orgId: Id<"organizations">,
+  name: string,
+  extra: { category?: string; type?: string; quantityTotal?: number } = {},
+) =>
+  (
+    await ctx.tMaker.mutation(api.catalog.resources.createResource, {
+      organizationId: orgId,
       name,
-      email,
-      privileges: [],
-      accountStatus: "active",
-    }),
-  );
-  return { id, t: ctx.t.withIdentity({ subject: userId, name }) };
-}
+      category: extra.category ?? "room",
+      type: extra.type ?? "space",
+      description: "x",
+      quantityTotal: extra.quantityTotal ?? 1,
+    })
+  ).resourceId;
 
-async function createOrg(ctx: Ctx, name: string): Promise<Id<"organizations">> {
-  const created = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
-    { name },
-  );
-  return created.organizationId as Id<"organizations">;
-}
+const createMat = async (
+  ctx: TestSetup,
+  orgId: Id<"organizations">,
+  name: string,
+  initialStockMilli: number,
+  extra: { category?: string; unit?: string; costPerUnitCents?: number } = {},
+) =>
+  (
+    await ctx.tMaker.mutation(api.catalog.materials.createMaterial, {
+      organizationId: orgId,
+      name,
+      category: extra.category ?? "Filament",
+      unit: extra.unit ?? "g",
+      initialStockMilli,
+      ...(extra.costPerUnitCents !== undefined
+        ? { costPerUnitCents: extra.costPerUnitCents }
+        : {}),
+    })
+  ).materialId;
 
-async function inviteMember(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  email: string,
-  role: "member" | "staff",
-  _accepter:
-    | Ctx["tHarley"]
-    | Ctx["tAera"]
-    | Ctx["tMaker"]
-    | ReturnType<Ctx["t"]["withIdentity"]>,
-) {
-  // Fixture membership: event/workshop tests exercise scheduling and capacity,
-  // not Better Auth invitation acceptance.
-  await ctx.t.run(async (c) => {
-    const profiles = await c.db.query("userProfile").collect();
-    const profile = profiles.find(
-      (p) => p.email.trim().toLowerCase() === email.trim().toLowerCase(),
-    );
-    if (!profile) throw new Error(`profile missing for ${email}`);
-    const existing = await c.db
-      .query("memberships")
-      .withIndex("by_org_user", (q) =>
-        q.eq("organizationId", organizationId).eq("userProfileId", profile._id),
-      )
-      .first();
-    if (existing) return;
-    await c.db.insert("memberships", {
-      organizationId,
-      userProfileId: profile._id,
-      role,
-      status: "active",
-    });
+const setupPriceBook = async (
+  ctx: TestSetup,
+  orgId: Id<"organizations">,
+  name: string,
+  item:
+    | { itemId: string; kind: "flat"; amountCents: number }
+    | {
+        itemId: string;
+        kind: "time";
+        setupFeeCents: number;
+        timeRateCents: number;
+        unitName: "minute" | "hour" | "day";
+      },
+) => {
+  const { priceBookId } = await ctx.tMaker.mutation(
+    api.catalog.priceBooks.createPriceBook,
+    { organizationId: orgId, name, currency: "PHP" },
+  );
+  await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+    organizationId: orgId,
+    priceBookId,
+    ...item,
   });
-}
+  return priceBookId;
+};
 
-async function setupOrg(
-  ctx: Ctx,
-  name = "Events Gap Lab",
-): Promise<Id<"organizations">> {
-  const organizationId = await createOrg(ctx, name);
-  await inviteMember(
-    ctx,
-    organizationId,
-    "delivered+harley@resend.dev",
-    "member",
-    ctx.tHarley,
-  );
-  return organizationId;
-}
-
-async function auditActions(
-  t: Ctx["t"],
-  organizationId: Id<"organizations">,
-): Promise<Array<{ action: string; details?: string }>> {
-  return t.run(async (ctx) => {
-    const rows = await ctx.db
-      .query("auditEvents")
-      .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
-      .collect();
-    return rows.map((row) => ({
-      action: row.action,
-      details: row.details,
-    }));
+const createOcc = (
+  ctx: TestSetup,
+  orgId: Id<"organizations">,
+  eventTypeId: Id<"eventTypes">,
+  startsAt: number,
+  endsAt: number,
+  extra: {
+    capacity?: number;
+    resourceIds?: Id<"catalogResources">[];
+    materialIds?: Id<"catalogMaterials">[];
+  } = {},
+) =>
+  ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
+    organizationId: orgId,
+    eventTypeId,
+    startsAt,
+    endsAt,
+    ...extra,
   });
-}
 
-async function eventsFor(
-  t: Ctx["t"],
-  organizationId: Id<"organizations">,
+const updateOcc = (
+  actor: TestActor,
+  orgId: Id<"organizations">,
+  occurrenceId: Id<"occurrences">,
+  extra: {
+    capacity?: number;
+    resourceIds?: Id<"catalogResources">[];
+    startsAt?: number;
+    endsAt?: number;
+  } = {},
+) =>
+  actor.mutation(api.events.occurrences.updateOccurrence, {
+    organizationId: orgId,
+    occurrenceId,
+    ...extra,
+  });
+
+const cancelOcc = (
+  ctx: TestSetup,
+  orgId: Id<"organizations">,
+  occurrenceId: Id<"occurrences">,
+) =>
+  ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
+    organizationId: orgId,
+    occurrenceId,
+  });
+
+const archiveType = (
+  ctx: TestSetup,
+  orgId: Id<"organizations">,
+  eventTypeId: Id<"eventTypes">,
+) =>
+  ctx.tMaker.mutation(api.events.eventTypes.archiveEventType, {
+    organizationId: orgId,
+    eventTypeId,
+  });
+
+const regFor = (
+  actor: TestActor,
+  orgId: Id<"organizations">,
+  occurrenceId: Id<"occurrences">,
+) =>
+  actor.mutation(api.events.registrations.registerForOccurrence, {
+    organizationId: orgId,
+    occurrenceId,
+  });
+
+const listSeries = (
+  ctx: TestSetup,
+  orgId: Id<"organizations">,
+  seriesId: Id<"eventSeries">,
+) =>
+  ctx.tMaker.query(api.events.occurrences.listOccurrencesBySeries, {
+    organizationId: orgId,
+    seriesId,
+  });
+
+const listWorkshops = (
+  actor: TestActor,
+  orgId: Id<"organizations">,
+  extra: {
+    status?: "upcoming" | "past" | "all";
+    serviceId?: Id<"eventTypes">;
+    startTime?: number;
+  } = {},
+) =>
+  actor.query(api.events.workshopEvents.listWorkshopEvents, {
+    organizationId: orgId,
+    ...extra,
+  });
+
+const bookedSlots = (
+  ctx: TestSetup,
+  args: {
+    eventTypeId: Id<"eventTypes">;
+    date: number;
+    resourceId?: Id<"catalogResources">;
+    excludeLineId?: Id<"bookingLines">;
+    orgSlug?: string;
+  },
+) => ctx.t.query(api.bookings.availability.getBookedTimeSlots, args);
+
+const book = (
+  actor: TestActor,
+  orgId: Id<"organizations">,
+  args: {
+    kind: "event" | "service_job";
+    eventTypeId: Id<"eventTypes">;
+    occurrenceId?: Id<"occurrences">;
+    title: string;
+    lines: Array<{
+      itemId: string;
+      startsAt: number;
+      endsAt: number;
+      resourceId?: Id<"catalogResources">;
+    }>;
+  },
+) =>
+  actor.mutation(api.bookings.bookings.createBooking, {
+    organizationId: orgId,
+    description: "x",
+    ...args,
+  });
+
+const processOutbox = (ctx: TestSetup) =>
+  ctx.t.action(internal.bookings.outbox.processDomainEvents, {});
+
+const allRows = <
+  T extends
+    | "notifications"
+    | "commsMessages"
+    | "reminders"
+    | "webhookDeliveries",
+>(
+  ctx: TestSetup,
+  table: T,
+) => ctx.t.run((c) => c.db.query(table).collect());
+
+const eventsFor = (
+  t: TestConvex,
+  orgId: Id<"organizations">,
   eventType?: string,
-) {
-  return t.run(async (ctx) => {
-    const rows = await ctx.db
-      .query("domainEvents")
-      .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
-      .collect();
-    return rows
+) =>
+  t.run(async (c) =>
+    (
+      await c.db
+        .query("domainEvents")
+        .withIndex("by_org", (q) => q.eq("organizationId", orgId))
+        .collect()
+    )
       .filter((row) => eventType === undefined || row.eventType === eventType)
       .map((row) => ({
         ...row,
         parsed: JSON.parse(row.payload) as Record<string, unknown>,
-      }));
-  });
-}
+      })),
+  );
 
 describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
   test("createOccurrence single mode: defaults, joins, resource/material validation, archive", async () => {
     const ctx = await setupUsers();
-    const organizationId = await setupOrg(ctx);
+    const orgId = await setupOrg(ctx, "Events Gap Lab");
     const otherOrg = await createOrg(ctx, "Occurrence Other Org");
 
-    const { resourceId: r1 } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      {
-        organizationId,
-        name: "Room 1",
-        category: "room",
-        type: "space",
-        description: "x",
-        quantityTotal: 1,
-      },
-    );
-    const { resourceId: r2 } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      {
-        organizationId,
-        name: "Room 2",
-        category: "room",
-        type: "space",
-        description: "x",
-        quantityTotal: 1,
-      },
-    );
-    const { resourceId: otherResource } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      {
-        organizationId: otherOrg,
-        name: "Other Room",
-        category: "room",
-        type: "space",
-        description: "x",
-        quantityTotal: 1,
-      },
-    );
-    const { materialId: m1 } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
-      {
-        organizationId,
-        name: "PLA",
-        category: "Filament",
-        unit: "g",
-        initialStockMilli: 5000,
-      },
-    );
-    const { materialId: emptyMat } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
-      {
-        organizationId,
-        name: "Empty PLA",
-        category: "Filament",
-        unit: "g",
-        initialStockMilli: 0,
-      },
-    );
+    const r1 = await createRes(ctx, orgId, "Room 1");
+    const r2 = await createRes(ctx, orgId, "Room 2");
+    const otherResource = await createRes(ctx, otherOrg, "Other Room");
+    const m1 = await createMat(ctx, orgId, "PLA", 5000);
+    const emptyMat = await createMat(ctx, orgId, "Empty PLA", 0);
 
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Single Class",
-        slug: "single-class",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-      },
-    );
+    const eventTypeId = await createEventType(ctx, {
+      organizationId: orgId,
+      name: "Single Class",
+      slug: "single-class",
+    });
     await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
-      organizationId,
+      organizationId: orgId,
       eventTypeId,
       resourceIds: [r1],
     });
     await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeMaterials, {
-      organizationId,
+      organizationId: orgId,
       eventTypeId,
       materialIds: [m1],
     });
 
     const start = nextMonday9am();
-    const { occurrenceId, eventSeriesId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: start,
-        endsAt: start + HOUR,
-      },
+    const { occurrenceId, eventSeriesId } = await createOcc(
+      ctx,
+      orgId,
+      eventTypeId,
+      start,
+      start + HOUR_MS,
     );
-    const series = await ctx.tMaker.query(
-      api.events.occurrences.listOccurrencesBySeries,
-      { organizationId, seriesId: eventSeriesId },
-    );
+    const series = await listSeries(ctx, orgId, eventSeriesId);
     expect(series).toHaveLength(1);
     expect(series[0]).toMatchObject({
       _id: occurrenceId,
       eventTypeId,
       startsAt: start,
-      endsAt: start + HOUR,
+      endsAt: start + HOUR_MS,
       capacity: 5,
       registeredCount: 0,
       status: "scheduled",
@@ -270,166 +315,137 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
       remainingCapacity: 5,
     });
 
-    // Explicit overrides win over joined defaults.
-    const override = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: start + DAY,
-        endsAt: start + DAY + 2 * HOUR,
-        capacity: 3,
-        resourceIds: [r2],
-        materialIds: [],
-      },
+    const override = await createOcc(
+      ctx,
+      orgId,
+      eventTypeId,
+      start + DAY_MS,
+      start + DAY_MS + 2 * HOUR_MS,
+      { capacity: 3, resourceIds: [r2], materialIds: [] },
     );
-    const overrideSeries = await ctx.tMaker.query(
-      api.events.occurrences.listOccurrencesBySeries,
-      { organizationId, seriesId: override.eventSeriesId },
-    );
-    expect(overrideSeries[0]).toMatchObject({
-      capacity: 3,
-      resourceIds: [r2],
-      materialIds: [],
+    expect(
+      (await listSeries(ctx, orgId, override.eventSeriesId))[0],
+    ).toMatchObject({ capacity: 3, resourceIds: [r2], materialIds: [] });
+
+    const recurringType = await createEventType(ctx, {
+      organizationId: orgId,
+      name: "Recurring",
+      slug: "recurring",
+      recurrenceFreq: "weekly",
+      byWeekday: [1],
+      recurrenceCount: 2,
     });
-
-    // Recurrence-configured event types require createEventSeries.
-    const { eventTypeId: recurringType } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Recurring",
-        slug: "recurring",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        recurrenceFreq: "weekly",
-        byWeekday: [1],
-        recurrenceCount: 2,
-      },
+    await rejects(
+      createOcc(ctx, orgId, recurringType, start, start + HOUR_MS),
+      /recurrence configured/,
     );
-    await expect(
-      ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
-        organizationId,
-        eventTypeId: recurringType,
-        startsAt: start,
-        endsAt: start + HOUR,
-      }),
-    ).rejects.toThrow(/recurrence configured/);
 
-    await expect(
-      ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
-        organizationId,
-        eventTypeId,
-        startsAt: start + 3 * DAY + HOUR,
-        endsAt: start + 3 * DAY + HOUR,
-      }),
-    ).rejects.toThrow(/endsAt must be after/);
-    await expect(
-      ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
-        organizationId,
-        eventTypeId,
-        startsAt: start + 3 * DAY,
-        endsAt: start + 3 * DAY + HOUR,
-        capacity: 0,
-      }),
-    ).rejects.toThrow(/capacity/);
-    await expect(
-      ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
-        organizationId,
-        eventTypeId,
-        startsAt: start + 3 * DAY,
-        endsAt: start + 3 * DAY + HOUR,
-        resourceIds: [otherResource],
-      }),
-    ).rejects.toThrow(/not found in this organization/);
-    await expect(
-      ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
-        organizationId,
-        eventTypeId,
-        startsAt: start + 3 * DAY,
-        endsAt: start + 3 * DAY + HOUR,
-        materialIds: [emptyMat],
-      }),
-    ).rejects.toThrow(/out of stock/);
+    const invalidOccurrences: Array<
+      [
+        number,
+        number,
+        {
+          capacity?: number;
+          resourceIds?: Id<"catalogResources">[];
+          materialIds?: Id<"catalogMaterials">[];
+        },
+        RegExp,
+      ]
+    > = [
+      [
+        start + 3 * DAY_MS + HOUR_MS,
+        start + 3 * DAY_MS + HOUR_MS,
+        {},
+        /endsAt must be after/,
+      ],
+      [
+        start + 3 * DAY_MS,
+        start + 3 * DAY_MS + HOUR_MS,
+        { capacity: 0 },
+        /capacity/,
+      ],
+      [
+        start + 3 * DAY_MS,
+        start + 3 * DAY_MS + HOUR_MS,
+        { resourceIds: [otherResource] },
+        /not found in this organization/,
+      ],
+      [
+        start + 3 * DAY_MS,
+        start + 3 * DAY_MS + HOUR_MS,
+        { materialIds: [emptyMat] },
+        /out of stock/,
+      ],
+      [
+        start + 30 * 60_000,
+        start + 90 * 60_000,
+        { resourceIds: [r1] },
+        /over capacity/,
+      ],
+    ];
+    for (const [s, e, extra, pat] of invalidOccurrences) {
+      await rejects(createOcc(ctx, orgId, eventTypeId, s, e, extra), pat);
+    }
 
-    // Overlapping use of a quantity-1 resource is rejected.
-    await expect(
-      ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
-        organizationId,
-        eventTypeId,
-        startsAt: start + 30 * 60_000,
-        endsAt: start + 90 * 60_000,
-        resourceIds: [r1],
-      }),
-    ).rejects.toThrow(/over capacity/);
-
-    await expect(
+    await rejects(
       ctx.tHarley.mutation(api.events.occurrences.createOccurrence, {
-        organizationId,
+        organizationId: orgId,
         eventTypeId,
-        startsAt: start + 3 * DAY,
-        endsAt: start + 3 * DAY + HOUR,
+        startsAt: start + 3 * DAY_MS,
+        endsAt: start + 3 * DAY_MS + HOUR_MS,
       }),
-    ).rejects.toThrow(/insufficient-role/);
+      /insufficient-role/,
+    );
 
-    // Maintenance resources cannot be scheduled; cancel the override
-    // occurrence that still committed r2 before taking the resource offline.
-    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
-      organizationId,
-      occurrenceId: override.occurrenceId,
-    });
+    await cancelOcc(ctx, orgId, override.occurrenceId);
     await ctx.tMaker.mutation(api.catalog.resources.updateResource, {
-      organizationId,
+      organizationId: orgId,
       resourceId: r2,
       status: "maintenance",
     });
-    await expect(
-      ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
-        organizationId,
+    await rejects(
+      createOcc(
+        ctx,
+        orgId,
         eventTypeId,
-        startsAt: start + 4 * DAY,
-        endsAt: start + 4 * DAY + HOUR,
-        resourceIds: [r2],
-      }),
-    ).rejects.toThrow(/maintenance/);
+        start + 4 * DAY_MS,
+        start + 4 * DAY_MS + HOUR_MS,
+        { resourceIds: [r2] },
+      ),
+      /maintenance/,
+    );
 
-    // Archive still cancels future occurrences/registrations and blocks new.
-    const reg = await ctx.tHarley.mutation(
-      api.events.registrations.registerForOccurrence,
-      { organizationId, occurrenceId },
+    const reg = await regFor(ctx.tHarley, orgId, occurrenceId);
+    await archiveType(ctx, orgId, eventTypeId);
+    expect(
+      (
+        await ctx.tMaker.query(api.events.eventTypes.getEventType, {
+          organizationId: orgId,
+          eventTypeId,
+        })
+      ).status,
+    ).toBe("archived");
+    expect((await listSeries(ctx, orgId, eventSeriesId))[0]?.status).toBe(
+      "cancelled",
     );
-    await ctx.tMaker.mutation(api.events.eventTypes.archiveEventType, {
-      organizationId,
-      eventTypeId,
-    });
-    const archivedType = await ctx.tMaker.query(
-      api.events.eventTypes.getEventType,
-      { organizationId, eventTypeId },
-    );
-    expect(archivedType.status).toBe("archived");
-    const archivedOccurrences = await ctx.tMaker.query(
-      api.events.occurrences.listOccurrencesBySeries,
-      { organizationId, seriesId: eventSeriesId },
-    );
-    expect(archivedOccurrences[0]?.status).toBe("cancelled");
-    const archivedReg = await ctx.t.run((c) =>
-      c.db.get("registrations", reg.registrationId),
-    );
-    expect(archivedReg?.status).toBe("cancelled");
-    await expect(
-      ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
-        organizationId,
+    expect(
+      (await ctx.t.run((c) => c.db.get("registrations", reg.registrationId)))
+        ?.status,
+    ).toBe("cancelled");
+    await rejects(
+      createOcc(
+        ctx,
+        orgId,
         eventTypeId,
-        startsAt: start + 5 * DAY,
-        endsAt: start + 5 * DAY + HOUR,
-      }),
-    ).rejects.toThrow(/archived/);
+        start + 5 * DAY_MS,
+        start + 5 * DAY_MS + HOUR_MS,
+      ),
+      /archived/,
+    );
     expect(
       (
         await ctx.tMaker.query(api.events.eventTypes.listEventTypes, {
-          organizationId,
+          organizationId: orgId,
         })
       ).some((row) => row._id === eventTypeId),
     ).toBe(false);
@@ -437,193 +453,113 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
 
   test("updateOccurrence: authz, capacity/seat guard, resource edits, audit, flat reschedule outbox cascade", async () => {
     const ctx = await setupUsers();
-    const organizationId = await setupOrg(ctx, "Reschedule Lab");
-    const dana = await createExtraUser(
+    const orgId = await setupOrg(ctx, "Reschedule Lab");
+    const dana = await addUser(
       ctx,
+      orgId,
       "dana-reschedule",
       "Dana Reschedule",
       "delivered+danareschedule@resend.dev",
     );
-    await inviteMember(
-      ctx,
-      organizationId,
-      "delivered+danareschedule@resend.dev",
-      "member",
-      dana.t,
-    );
 
-    const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
-      { organizationId, name: "Flat Book", currency: "PHP" },
-    );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
-      organizationId,
-      priceBookId,
+    const priceBookId = await setupPriceBook(ctx, orgId, "Flat Book", {
       itemId: "ticket",
       kind: "flat",
       amountCents: 10_000,
     });
-    const { resourceId: r1 } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      {
-        organizationId,
-        name: "Room A",
-        category: "room",
-        type: "space",
-        description: "x",
-        quantityTotal: 1,
-      },
-    );
-    const { resourceId: r2 } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      {
-        organizationId,
-        name: "Room B",
-        category: "room",
-        type: "space",
-        description: "x",
-        quantityTotal: 1,
-      },
-    );
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Flat Workshop",
-        slug: "flat-workshop",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 3,
-        priceBookId,
-      },
-    );
+    const r1 = await createRes(ctx, orgId, "Room A");
+    const r2 = await createRes(ctx, orgId, "Room B");
+    const eventTypeId = await createEventType(ctx, {
+      organizationId: orgId,
+      name: "Flat Workshop",
+      slug: "flat-workshop",
+      capacity: 3,
+      priceBookId,
+    });
 
     const start = nextMonday9am();
-    const { occurrenceId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: start,
-        endsAt: start + HOUR,
-        resourceIds: [r1],
-      },
+    const { occurrenceId } = await createOcc(
+      ctx,
+      orgId,
+      eventTypeId,
+      start,
+      start + HOUR_MS,
+      { resourceIds: [r1] },
     );
 
-    // Linked flat booking + direct registration create two seats.
-    const booking = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId,
-        kind: "event",
-        eventTypeId,
-        occurrenceId,
-        title: "Harley Seat",
-        description: "x",
-        lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR }],
-      },
-    );
-    const danaReg = await dana.t.mutation(
-      api.events.registrations.registerForOccurrence,
-      { organizationId, occurrenceId },
-    );
+    const booking = await book(ctx.tHarley, orgId, {
+      kind: "event",
+      eventTypeId,
+      occurrenceId,
+      title: "Harley Seat",
+      lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR_MS }],
+    });
+    const danaReg = await regFor(dana.t, orgId, occurrenceId);
 
-    // Consume booking.created events before rescheduling.
-    await ctx.t.action(internal.bookings.outbox.processDomainEvents, {});
-    const beforeNotifications = await ctx.t.run(async (c) =>
-      c.db.query("notifications").collect(),
-    );
+    await processOutbox(ctx);
     expect(
-      beforeNotifications.some((n) => n.templateKey === "booking.created"),
-    ).toBe(true);
-
-    await expect(
-      ctx.tHarley.mutation(api.events.occurrences.updateOccurrence, {
-        organizationId,
-        occurrenceId,
-        capacity: 5,
-      }),
-    ).rejects.toThrow(/insufficient-role/);
-
-    await expect(
-      ctx.tMaker.mutation(api.events.occurrences.updateOccurrence, {
-        organizationId,
-        occurrenceId,
-        capacity: 1,
-      }),
-    ).rejects.toThrow(/cannot be below current registrations/);
-
-    // No-op update returns changed:false with no audit/outbox write.
-    const auditsBefore = await auditActions(ctx.t, organizationId);
-    const noop = await ctx.tMaker.mutation(
-      api.events.occurrences.updateOccurrence,
-      { organizationId, occurrenceId },
-    );
-    expect(noop).toEqual({ occurrenceId, changed: false });
-    expect((await auditActions(ctx.t, organizationId)).length).toBe(
-      auditsBefore.length,
-    );
-
-    const capacityUpdate = await ctx.tMaker.mutation(
-      api.events.occurrences.updateOccurrence,
-      { organizationId, occurrenceId, capacity: 5 },
-    );
-    expect(capacityUpdate).toEqual({ occurrenceId, changed: true });
-    const resourceUpdate = await ctx.tMaker.mutation(
-      api.events.occurrences.updateOccurrence,
-      { organizationId, occurrenceId, resourceIds: [r2] },
-    );
-    expect(resourceUpdate.changed).toBe(true);
-
-    const newStart = start + HOUR;
-    const rescheduled = await ctx.tMaker.mutation(
-      api.events.occurrences.updateOccurrence,
-      {
-        organizationId,
-        occurrenceId,
-        startsAt: newStart,
-        endsAt: newStart + HOUR,
-      },
-    );
-    expect(rescheduled.changed).toBe(true);
-    const audits = await auditActions(ctx.t, organizationId);
-    expect(
-      audits.some(
-        (row) =>
-          row.action === "occurrence.updated" &&
-          row.details?.includes("capacity"),
+      (await allRows(ctx, "notifications")).some(
+        (n) => n.templateKey === "booking.created",
       ),
     ).toBe(true);
+
+    await rejects(
+      updateOcc(ctx.tHarley, orgId, occurrenceId, { capacity: 5 }),
+      /insufficient-role/,
+    );
+    await rejects(
+      updateOcc(ctx.tMaker, orgId, occurrenceId, { capacity: 1 }),
+      /cannot be below current registrations/,
+    );
+
+    const auditsBefore = await auditActions(ctx.t, orgId);
+    expect(await updateOcc(ctx.tMaker, orgId, occurrenceId)).toEqual({
+      occurrenceId,
+      changed: false,
+    });
+    expect((await auditActions(ctx.t, orgId)).length).toBe(auditsBefore.length);
+
     expect(
-      audits.some(
-        (row) =>
-          row.action === "occurrence.updated" &&
-          row.details?.includes("resourceIds"),
-      ),
-    ).toBe(true);
+      await updateOcc(ctx.tMaker, orgId, occurrenceId, { capacity: 5 }),
+    ).toEqual({ occurrenceId, changed: true });
     expect(
-      audits.some(
-        (row) =>
-          row.action === "occurrence.updated" &&
-          row.details?.includes("startsAt"),
-      ),
+      (await updateOcc(ctx.tMaker, orgId, occurrenceId, { resourceIds: [r2] }))
+        .changed,
     ).toBe(true);
+
+    const newStart = start + HOUR_MS;
+    expect(
+      (
+        await updateOcc(ctx.tMaker, orgId, occurrenceId, {
+          startsAt: newStart,
+          endsAt: newStart + HOUR_MS,
+        })
+      ).changed,
+    ).toBe(true);
+
+    const audits = await auditActions(ctx.t, orgId);
+    for (const key of ["capacity", "resourceIds", "startsAt"]) {
+      expect(
+        audits.some(
+          (row) =>
+            row.action === "occurrence.updated" && row.details?.includes(key),
+        ),
+      ).toBe(true);
+    }
 
     const rescheduleEvents = await eventsFor(
       ctx.t,
-      organizationId,
+      orgId,
       "occurrence.rescheduled",
     );
     expect(rescheduleEvents).toHaveLength(2);
     expect(
       rescheduleEvents.some(
-        (event) =>
-          (event.parsed.changed as string[] | undefined)?.[0] === "capacity",
+        (e) => (e.parsed.changed as string[] | undefined)?.[0] === "capacity",
       ),
     ).toBe(true);
-    const windowEvent = rescheduleEvents.find((event) =>
-      (event.parsed.changed as string[] | undefined)?.includes("startsAt"),
+    const windowEvent = rescheduleEvents.find((e) =>
+      (e.parsed.changed as string[] | undefined)?.includes("startsAt"),
     );
     expect(windowEvent?.parsed).toMatchObject({
       occurrenceId,
@@ -632,56 +568,45 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
       changed: ["startsAt", "endsAt"],
     });
 
-    // Outbox cascade: booking lines updated, system message, reminders
-    // rescheduled, and rendered booking/occurrence reschedule notifications.
-    const processed = await ctx.t.action(
-      internal.bookings.outbox.processDomainEvents,
-      {},
-    );
+    const processed = await processOutbox(ctx);
     expect(processed.failed).toBe(0);
     expect(processed.processed).toBeGreaterThanOrEqual(1);
     const ownBooking = await ctx.tHarley.query(
       api.bookings.bookings.getBooking,
-      { organizationId, bookingId: booking.bookingId },
+      { organizationId: orgId, bookingId: booking.bookingId },
     );
     expect(ownBooking.lines[0]).toMatchObject({
       startsAt: newStart,
-      endsAt: newStart + HOUR,
+      endsAt: newStart + HOUR_MS,
     });
 
-    const notifications = await ctx.t.run(async (c) =>
-      c.db.query("notifications").collect(),
-    );
-    const bookingRescheduledForHarley = notifications.find(
+    const notifications = await allRows(ctx, "notifications");
+    const bookingRescheduled = notifications.find(
       (n) => n.templateKey === "booking.rescheduled",
     );
-    if (!bookingRescheduledForHarley) {
+    if (!bookingRescheduled) {
       throw new Error("booking.rescheduled notification missing");
     }
-    expect(bookingRescheduledForHarley.body).toContain("Harley Seat");
-    expect(bookingRescheduledForHarley.body).toContain(
-      new Date(newStart).toISOString(),
-    );
-    expect(bookingRescheduledForHarley.subject).toBe("Booking rescheduled");
-    expect(JSON.parse(bookingRescheduledForHarley.payload)).toMatchObject({
+    expect(bookingRescheduled.body).toContain("Harley Seat");
+    expect(bookingRescheduled.body).toContain(new Date(newStart).toISOString());
+    expect(bookingRescheduled.subject).toBe("Booking rescheduled");
+    expect(JSON.parse(bookingRescheduled.payload)).toMatchObject({
       title: "Harley Seat",
       startsAt: new Date(newStart).toISOString(),
-      endsAt: new Date(newStart + HOUR).toISOString(),
+      endsAt: new Date(newStart + HOUR_MS).toISOString(),
     });
-    const occurrenceRescheduled = notifications.find(
+    const occRescheduled = notifications.find(
       (n) =>
         n.templateKey === "occurrence.rescheduled" &&
         n.recipientProfileId === dana.id,
     );
-    if (!occurrenceRescheduled) {
+    if (!occRescheduled) {
       throw new Error("occurrence.rescheduled notification missing");
     }
-    expect(occurrenceRescheduled.body).toContain("Flat Workshop");
-    expect(occurrenceRescheduled.subject).toBe("Occurrence rescheduled");
+    expect(occRescheduled.body).toContain("Flat Workshop");
+    expect(occRescheduled.subject).toBe("Occurrence rescheduled");
 
-    const messages = await ctx.t.run(async (c) =>
-      c.db.query("commsMessages").collect(),
-    );
+    const messages = await allRows(ctx, "commsMessages");
     expect(
       messages.some(
         (m) =>
@@ -692,10 +617,7 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
       ),
     ).toBe(true);
 
-    const reminders = await ctx.t.run(async (c) =>
-      c.db.query("reminders").collect(),
-    );
-    const bookingReminders = reminders.filter(
+    const bookingReminders = (await allRows(ctx, "reminders")).filter(
       (r) =>
         r.aggregateType === "booking" && r.aggregateId === booking.bookingId,
     );
@@ -710,261 +632,181 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
       ),
     ).toBe(true);
 
-    // Time-based linked bookings block occurrence reschedules.
-    const { priceBookId: timeBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
-      { organizationId, name: "Time Book", currency: "PHP" },
-    );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
-      organizationId,
-      priceBookId: timeBookId,
+    const timeBookId = await setupPriceBook(ctx, orgId, "Time Book", {
       itemId: "fab",
       kind: "time",
       setupFeeCents: 10_000,
       timeRateCents: 20_000,
       unitName: "hour",
     });
-    const { eventTypeId: timeTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Time Workshop",
-        slug: "time-workshop",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        priceBookId: timeBookId,
-      },
+    const timeTypeId = await createEventType(ctx, {
+      organizationId: orgId,
+      name: "Time Workshop",
+      slug: "time-workshop",
+      priceBookId: timeBookId,
+    });
+    const { occurrenceId: timeOccId } = await createOcc(
+      ctx,
+      orgId,
+      timeTypeId,
+      start + 7 * DAY_MS,
+      start + 7 * DAY_MS + HOUR_MS,
     );
-    const { occurrenceId: timeOccId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId: timeTypeId,
-        startsAt: start + 7 * DAY,
-        endsAt: start + 7 * DAY + HOUR,
-      },
-    );
-    await ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
-      organizationId,
+    await book(ctx.tHarley, orgId, {
       kind: "event",
       eventTypeId: timeTypeId,
       occurrenceId: timeOccId,
       title: "Time Seat",
-      description: "x",
       lines: [
         {
           itemId: "fab",
-          startsAt: start + 7 * DAY,
-          endsAt: start + 7 * DAY + HOUR,
+          startsAt: start + 7 * DAY_MS,
+          endsAt: start + 7 * DAY_MS + HOUR_MS,
         },
       ],
     });
-    await expect(
-      ctx.tMaker.mutation(api.events.occurrences.updateOccurrence, {
-        organizationId,
-        occurrenceId: timeOccId,
-        startsAt: start + 7 * DAY + HOUR,
-        endsAt: start + 7 * DAY + 2 * HOUR,
+    await rejects(
+      updateOcc(ctx.tMaker, orgId, timeOccId, {
+        startsAt: start + 7 * DAY_MS + HOUR_MS,
+        endsAt: start + 7 * DAY_MS + 2 * HOUR_MS,
       }),
-    ).rejects.toThrow(/time-based bookings/);
+      /time-based bookings/,
+    );
     void danaReg;
     await flushScheduledFunctions(ctx.t);
   });
 
   test("cancelOccurrence: payment/link guards, cascade, notifications, outbox cancellation and webhook sanitization", async () => {
     const ctx = await setupUsers();
-    const organizationId = await setupOrg(ctx, "Cancel Lab");
-    const dana = await createExtraUser(
+    const orgId = await setupOrg(ctx, "Cancel Lab");
+    const dana = await addUser(
       ctx,
+      orgId,
       "dana-cancel",
       "Dana Cancel",
       "delivered+danacancel@resend.dev",
     );
-    const eve = await createExtraUser(
+    const eve = await addUser(
       ctx,
+      orgId,
       "eve-cancel",
       "Eve Attended",
       "delivered+evecancel@resend.dev",
     );
-    await inviteMember(
-      ctx,
-      organizationId,
-      "delivered+danacancel@resend.dev",
-      "member",
-      dana.t,
-    );
-    await inviteMember(
-      ctx,
-      organizationId,
-      "delivered+evecancel@resend.dev",
-      "member",
-      eve.t,
-    );
 
-    const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
-      { organizationId, name: "Cancel Book", currency: "PHP" },
-    );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
-      organizationId,
-      priceBookId,
+    const priceBookId = await setupPriceBook(ctx, orgId, "Cancel Book", {
       itemId: "ticket",
       kind: "flat",
       amountCents: 10_000,
     });
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Cancel Class",
-        slug: "cancel-class",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 10,
-        priceBookId,
-      },
-    );
+    const eventTypeId = await createEventType(ctx, {
+      organizationId: orgId,
+      name: "Cancel Class",
+      slug: "cancel-class",
+      capacity: 10,
+      priceBookId,
+    });
     const start = nextMonday9am();
-    const makeOccurrence = async (offsetDays: number) =>
-      await ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
-        organizationId,
+    const makeOcc = (offsetDays: number) =>
+      createOcc(
+        ctx,
+        orgId,
         eventTypeId,
-        startsAt: start + offsetDays * DAY,
-        endsAt: start + offsetDays * DAY + HOUR,
-      });
+        start + offsetDays * DAY_MS,
+        start + offsetDays * DAY_MS + HOUR_MS,
+      );
 
-    // Guard 1: linked booking with a recorded payment blocks cancellation.
-    const paidOcc = await makeOccurrence(0);
-    const paidBooking = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId,
-        kind: "event",
-        eventTypeId,
-        occurrenceId: paidOcc.occurrenceId,
-        title: "Paid seat",
-        description: "x",
-        lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR }],
-      },
-    );
+    const paidOcc = await makeOcc(0);
+    const paidBooking = await book(ctx.tHarley, orgId, {
+      kind: "event",
+      eventTypeId,
+      occurrenceId: paidOcc.occurrenceId,
+      title: "Paid seat",
+      lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR_MS }],
+    });
     await ctx.tMaker.mutation(api.bookings.payments.recordPayment, {
-      organizationId,
+      organizationId: orgId,
       bookingId: paidBooking.bookingId,
       amountCents: 1000,
       mode: "cash",
       reference: "paid-deposit",
     });
-    await expect(
-      ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
-        organizationId,
-        occurrenceId: paidOcc.occurrenceId,
-      }),
-    ).rejects.toThrow(/Refund\/void linked payments/);
-
-    // Guard 2: fully paid booking blocks cancellation.
-    const fullyPaidOcc = await makeOccurrence(1);
-    const fullyPaidStart = start + DAY;
-    const fullyPaidBooking = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId,
-        kind: "event",
-        eventTypeId,
-        occurrenceId: fullyPaidOcc.occurrenceId,
-        title: "Fully paid seat",
-        description: "x",
-        lines: [
-          {
-            itemId: "ticket",
-            startsAt: fullyPaidStart,
-            endsAt: fullyPaidStart + HOUR,
-          },
-        ],
-      },
+    await rejects(
+      cancelOcc(ctx, orgId, paidOcc.occurrenceId),
+      /Refund\/void linked payments/,
     );
+
+    const fullyPaidOcc = await makeOcc(1);
+    const fullyPaidStart = start + DAY_MS;
+    const fullyPaidBooking = await book(ctx.tHarley, orgId, {
+      kind: "event",
+      eventTypeId,
+      occurrenceId: fullyPaidOcc.occurrenceId,
+      title: "Fully paid seat",
+      lines: [
+        {
+          itemId: "ticket",
+          startsAt: fullyPaidStart,
+          endsAt: fullyPaidStart + HOUR_MS,
+        },
+      ],
+    });
     await ctx.tMaker.mutation(api.bookings.payments.markBookingPaid, {
-      organizationId,
+      organizationId: orgId,
       bookingId: fullyPaidBooking.bookingId,
       receiptString: "FULL-1",
       paymentMode: "cash",
       proof: "receipt",
     });
     await ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
-      organizationId,
+      organizationId: orgId,
       bookingId: fullyPaidBooking.bookingId,
       to: "approved",
     });
-    const paidStatus = await ctx.t.run((c) =>
-      c.db.get("bookings", fullyPaidBooking.bookingId),
+    expect(
+      (await ctx.t.run((c) => c.db.get("bookings", fullyPaidBooking.bookingId)))
+        ?.status,
+    ).toBe("paid");
+    await rejects(
+      cancelOcc(ctx, orgId, fullyPaidOcc.occurrenceId),
+      /Refund\/void linked payments/,
     );
-    expect(paidStatus?.status).toBe("paid");
-    await expect(
-      ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
-        organizationId,
-        occurrenceId: fullyPaidOcc.occurrenceId,
-      }),
-    ).rejects.toThrow(/Refund\/void linked payments/);
 
-    // Guard 3: completed occurrence cannot be cancelled.
-    const completedOcc = await makeOccurrence(2);
+    const completedOcc = await makeOcc(2);
     await ctx.tMaker.mutation(api.events.occurrences.completeOccurrence, {
-      organizationId,
+      organizationId: orgId,
       occurrenceId: completedOcc.occurrenceId,
     });
-    await expect(
-      ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
-        organizationId,
-        occurrenceId: completedOcc.occurrenceId,
-      }),
-    ).rejects.toThrow(/completed occurrence/);
+    await rejects(
+      cancelOcc(ctx, orgId, completedOcc.occurrenceId),
+      /completed occurrence/,
+    );
 
-    // Main cancellation cascade occurrence.
-    const targetStart = start + 3 * DAY;
-    const targetEnd = targetStart + HOUR;
-    const target = await makeOccurrence(3);
-    const linkedBooking = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId,
-        kind: "event",
-        eventTypeId,
-        occurrenceId: target.occurrenceId,
-        title: "Pending linked seat",
-        description: "x",
-        lines: [
-          {
-            itemId: "ticket",
-            startsAt: targetStart,
-            endsAt: targetEnd,
-          },
-        ],
-      },
-    );
-    const danaReg = await dana.t.mutation(
-      api.events.registrations.registerForOccurrence,
-      { organizationId, occurrenceId: target.occurrenceId },
-    );
-    const eveReg = await eve.t.mutation(
-      api.events.registrations.registerForOccurrence,
-      { organizationId, occurrenceId: target.occurrenceId },
-    );
+    const targetStart = start + 3 * DAY_MS;
+    const targetEnd = targetStart + HOUR_MS;
+    const target = await makeOcc(3);
+    const linkedBooking = await book(ctx.tHarley, orgId, {
+      kind: "event",
+      eventTypeId,
+      occurrenceId: target.occurrenceId,
+      title: "Pending linked seat",
+      lines: [{ itemId: "ticket", startsAt: targetStart, endsAt: targetEnd }],
+    });
+    const danaReg = await regFor(dana.t, orgId, target.occurrenceId);
+    const eveReg = await regFor(eve.t, orgId, target.occurrenceId);
     await ctx.tMaker.mutation(api.events.registrations.checkInRegistration, {
-      organizationId,
+      organizationId: orgId,
       registrationId: eveReg.registrationId,
     });
     await ctx.tMaker.mutation(
       api.events.registrations.markAttendedRegistration,
-      { organizationId, registrationId: eveReg.registrationId },
+      { organizationId: orgId, registrationId: eveReg.registrationId },
     );
 
-    // A queued notification for the occurrence is cancelled atomically.
     const preExisting = await ctx.t.mutation(
       internal.notify.queue.enqueueNotificationInternal,
       {
-        organizationId,
+        organizationId: orgId,
         recipientProfileId: dana.id,
         channel: "email",
         templateKey: "occurrence.cancelled",
@@ -980,23 +822,16 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
     );
 
     await ctx.tMaker.mutation(api.webhooks.endpoints.createWebhookEndpoint, {
-      organizationId,
+      organizationId: orgId,
       url: "https://example.org/cancel-hook",
       events: ["occurrence.cancelled"],
       secret: "cancel-webhook-secret-0123456789abcdefghij",
     });
 
-    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
-      organizationId,
-      occurrenceId: target.occurrenceId,
-    });
-    const occurrenceAfter = await ctx.t.run((c) =>
-      c.db.get("occurrences", target.occurrenceId),
-    );
-    expect(occurrenceAfter).toMatchObject({
-      status: "cancelled",
-      registeredCount: 1,
-    });
+    await cancelOcc(ctx, orgId, target.occurrenceId);
+    expect(
+      await ctx.t.run((c) => c.db.get("occurrences", target.occurrenceId)),
+    ).toMatchObject({ status: "cancelled", registeredCount: 1 });
     expect(
       (
         await ctx.t.run((c) =>
@@ -1016,19 +851,15 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
       )?.status,
     ).toBe("cancelled");
 
-    // Idempotent repeat does not emit another event.
     const eventsBeforeRepeat = await eventsFor(
       ctx.t,
-      organizationId,
+      orgId,
       "occurrence.cancelled",
     );
-    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
-      organizationId,
-      occurrenceId: target.occurrenceId,
-    });
-    expect(
-      await eventsFor(ctx.t, organizationId, "occurrence.cancelled"),
-    ).toHaveLength(eventsBeforeRepeat.length);
+    await cancelOcc(ctx, orgId, target.occurrenceId);
+    expect(await eventsFor(ctx.t, orgId, "occurrence.cancelled")).toHaveLength(
+      eventsBeforeRepeat.length,
+    );
 
     const cancelledEvent = eventsBeforeRepeat.find(
       (e) => e.aggregateId === target.occurrenceId,
@@ -1041,64 +872,47 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
       notifyProfileIds: [dana.id],
     });
 
-    // Process outbox: cancels linked pending booking, notifies direct
-    // registrant, and enqueues sanitized webhook delivery.
-    const firstProcess = await ctx.t.action(
-      internal.bookings.outbox.processDomainEvents,
-      {},
-    );
-    expect(firstProcess.failed).toBe(0);
+    expect((await processOutbox(ctx)).failed).toBe(0);
     const linkedAfter = await ctx.t.run((c) =>
       c.db.get("bookings", linkedBooking.bookingId),
     );
     expect(linkedAfter?.status).toBe("cancelled");
     expect(linkedAfter?.archivalDeadline).toBeGreaterThan(Date.now());
 
-    const notifications = await ctx.t.run(async (c) =>
-      c.db.query("notifications").collect(),
-    );
+    const notifications = await allRows(ctx, "notifications");
     const occurrenceNotifications = notifications.filter(
       (n) =>
         n.templateKey === "occurrence.cancelled" &&
         n.recipientProfileId === dana.id,
     );
-    expect(occurrenceNotifications).toHaveLength(2); // pre-cancelled + new pending
-    const pendingOccurrenceNotif = occurrenceNotifications.find(
+    expect(occurrenceNotifications).toHaveLength(2);
+    const pendingNotif = occurrenceNotifications.find(
       (n) => n.idempotencyKey !== "pre-cancel-notification",
     );
-    if (!pendingOccurrenceNotif) {
+    if (!pendingNotif)
       throw new Error("occurrence.cancelled notification missing");
-    }
-    expect(pendingOccurrenceNotif).toMatchObject({
+    expect(pendingNotif).toMatchObject({
       status: "pending",
       recipientProfileId: dana.id,
       aggregateType: "occurrence",
       aggregateId: target.occurrenceId,
+      subject: "Occurrence cancelled",
     });
-    expect(pendingOccurrenceNotif.subject).toBe("Occurrence cancelled");
-    expect(pendingOccurrenceNotif.body).toContain("Cancel Class");
-    expect(pendingOccurrenceNotif.body).toContain(
-      new Date(targetStart).toISOString(),
-    );
-    const harleyId = await profileIdBySubject(ctx.t, "1");
-    expect(
-      notifications.some(
-        (n) =>
-          n.templateKey === "occurrence.cancelled" &&
-          n.recipientProfileId === harleyId,
-      ),
-    ).toBe(false);
-    expect(
-      notifications.some(
-        (n) =>
-          n.templateKey === "occurrence.cancelled" &&
-          n.recipientProfileId === eve.id,
-      ),
-    ).toBe(false);
+    expect(pendingNotif.body).toContain("Cancel Class");
+    expect(pendingNotif.body).toContain(new Date(targetStart).toISOString());
 
-    const deliveries = await ctx.t.run(async (c) =>
-      c.db.query("webhookDeliveries").collect(),
-    );
+    const harleyId = await profileIdBySubject(ctx.t, "1");
+    for (const id of [harleyId, eve.id]) {
+      expect(
+        notifications.some(
+          (n) =>
+            n.templateKey === "occurrence.cancelled" &&
+            n.recipientProfileId === id,
+        ),
+      ).toBe(false);
+    }
+
+    const deliveries = await allRows(ctx, "webhookDeliveries");
     expect(deliveries).toHaveLength(1);
     expect(deliveries[0]).toMatchObject({
       eventType: "occurrence.cancelled",
@@ -1111,25 +925,16 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
       actorProfileId: ctx.makerId,
     });
 
-    // Next pass delivers linked-booking cancellation notifications.
-    await ctx.t.action(internal.bookings.outbox.processDomainEvents, {});
-    const afterSecond = await ctx.t.run(async (c) =>
-      c.db.query("notifications").collect(),
-    );
-    expect(
-      afterSecond.some(
-        (n) =>
-          n.templateKey === "booking.cancelled" &&
-          n.recipientProfileId === harleyId,
-      ),
-    ).toBe(true);
-    expect(
-      afterSecond.some(
-        (n) =>
-          n.templateKey === "booking.statusChanged" &&
-          n.recipientProfileId === harleyId,
-      ),
-    ).toBe(true);
+    await processOutbox(ctx);
+    const afterSecond = await allRows(ctx, "notifications");
+    for (const templateKey of ["booking.cancelled", "booking.statusChanged"]) {
+      expect(
+        afterSecond.some(
+          (n) =>
+            n.templateKey === templateKey && n.recipientProfileId === harleyId,
+        ),
+      ).toBe(true);
+    }
     await flushScheduledFunctions(ctx.t);
   });
 });
@@ -1137,158 +942,100 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
 describe("Phase 7.2 workshop events + booked time slots", () => {
   test("listWorkshopEvents privacy/shape/filters", async () => {
     const ctx = await setupUsers();
-    const organizationId = await setupOrg(ctx, "Workshop View Lab");
-    const dana = await createExtraUser(
+    const orgId = await setupOrg(ctx, "Workshop View Lab");
+    const dana = await addUser(
       ctx,
+      orgId,
       "dana-workshop",
       "Dana Workshop",
       "delivered+danaworkshop@resend.dev",
     );
-    await inviteMember(
-      ctx,
-      organizationId,
-      "delivered+danaworkshop@resend.dev",
-      "member",
-      dana.t,
-    );
 
-    const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
-      { organizationId, name: "Workshop Book", currency: "PHP" },
-    );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
-      organizationId,
-      priceBookId,
+    const priceBookId = await setupPriceBook(ctx, orgId, "Workshop Book", {
       itemId: "ticket",
       kind: "flat",
       amountCents: 10_000,
     });
-    const { resourceId } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      {
-        organizationId,
-        name: "Kiln",
-        category: "machine",
-        type: "kiln",
-        description: "x",
-        quantityTotal: 2,
-      },
-    );
-    const { materialId } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
-      {
-        organizationId,
-        name: "Clay",
-        category: "Material",
-        unit: "kg",
-        initialStockMilli: 5000,
-        costPerUnitCents: 50,
-      },
-    );
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Pottery",
-        slug: "pottery",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        priceBookId,
-      },
-    );
+    const resourceId = await createRes(ctx, orgId, "Kiln", {
+      category: "machine",
+      type: "kiln",
+      quantityTotal: 2,
+    });
+    const materialId = await createMat(ctx, orgId, "Clay", 5000, {
+      category: "Material",
+      unit: "kg",
+      costPerUnitCents: 50,
+    });
+    const eventTypeId = await createEventType(ctx, {
+      organizationId: orgId,
+      name: "Pottery",
+      slug: "pottery",
+      priceBookId,
+    });
     await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
-      organizationId,
+      organizationId: orgId,
       eventTypeId,
       resourceIds: [resourceId],
     });
     await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeMaterials, {
-      organizationId,
+      organizationId: orgId,
       eventTypeId,
       materialIds: [materialId],
     });
-    const { eventTypeId: privateTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Secret Pottery",
-        slug: "secret-pottery",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        visibility: "private",
-      },
-    );
+    const privateTypeId = await createEventType(ctx, {
+      organizationId: orgId,
+      name: "Secret Pottery",
+      slug: "secret-pottery",
+      visibility: "private",
+    });
 
     const start = nextMonday9am();
-    const { occurrenceId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: start,
-        endsAt: start + HOUR,
-        resourceIds: [resourceId],
-        materialIds: [materialId],
-      },
+    const { occurrenceId } = await createOcc(
+      ctx,
+      orgId,
+      eventTypeId,
+      start,
+      start + HOUR_MS,
+      { resourceIds: [resourceId], materialIds: [materialId] },
     );
-    const { occurrenceId: privateOccId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId: privateTypeId,
-        startsAt: start + 2 * HOUR,
-        endsAt: start + 3 * HOUR,
-      },
+    const { occurrenceId: privateOccId } = await createOcc(
+      ctx,
+      orgId,
+      privateTypeId,
+      start + 2 * HOUR_MS,
+      start + 3 * HOUR_MS,
     );
-    const pastStart = Date.now() - 2 * DAY;
-    const { occurrenceId: pastOccId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: pastStart,
-        endsAt: pastStart + HOUR,
-      },
+    const pastStart = Date.now() - 2 * DAY_MS;
+    const { occurrenceId: pastOccId } = await createOcc(
+      ctx,
+      orgId,
+      eventTypeId,
+      pastStart,
+      pastStart + HOUR_MS,
     );
 
-    const harleyBooking = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId,
-        kind: "event",
-        eventTypeId,
-        occurrenceId,
-        title: "Harley Pottery",
-        description: "x",
-        lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR }],
-      },
-    );
-    const danaBooking = await dana.t.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId,
-        kind: "event",
-        eventTypeId,
-        occurrenceId,
-        title: "Dana Pottery",
-        description: "x",
-        lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR }],
-      },
-    );
-    await ctx.t.action(internal.bookings.outbox.processDomainEvents, {});
+    const harleyBooking = await book(ctx.tHarley, orgId, {
+      kind: "event",
+      eventTypeId,
+      occurrenceId,
+      title: "Harley Pottery",
+      lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR_MS }],
+    });
+    const danaBooking = await book(dana.t, orgId, {
+      kind: "event",
+      eventTypeId,
+      occurrenceId,
+      title: "Dana Pottery",
+      lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR_MS }],
+    });
+    await processOutbox(ctx);
     await dana.t.mutation(api.bookings.bookings.transitionBookingStatus, {
-      organizationId,
+      organizationId: orgId,
       bookingId: danaBooking.bookingId,
       to: "cancelled",
     });
 
-    const staffView = await ctx.tMaker.query(
-      api.events.workshopEvents.listWorkshopEvents,
-      { organizationId },
-    );
+    const staffView = await listWorkshops(ctx.tMaker, orgId);
     expect(staffView.upcoming.map((e) => e.sessionId)).toEqual([
       occurrenceId,
       privateOccId,
@@ -1304,7 +1051,7 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
       serviceSlug: "pottery",
       date: zonedDayBounds("Asia/Manila", start).startMs,
       startTime: start,
-      endTime: start + HOUR,
+      endTime: start + HOUR_MS,
       maxSlots: 5,
       usedSlots: 1,
       registrationCount: 1,
@@ -1331,11 +1078,7 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
       JSON.stringify(publicView.availableMaterials).includes("costPerUnit"),
     ).toBe(false);
 
-    // Member sees only own attendee rows, own email, and no private events.
-    const memberView = await ctx.tHarley.query(
-      api.events.workshopEvents.listWorkshopEvents,
-      { organizationId },
-    );
+    const memberView = await listWorkshops(ctx.tHarley, orgId);
     expect(memberView.upcoming.map((e) => e.sessionId)).toEqual([occurrenceId]);
     const memberEvent = memberView.upcoming[0];
     if (!memberEvent) throw new Error("member workshop event missing");
@@ -1354,240 +1097,170 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
     );
     expect(JSON.stringify(memberEvent)).not.toContain("Secret Pottery");
 
-    // Past/upcoming/all filters + serviceId/startTime exact filters.
-    const pastOnly = await ctx.tMaker.query(
-      api.events.workshopEvents.listWorkshopEvents,
-      { organizationId, status: "past" },
-    );
+    const pastOnly = await listWorkshops(ctx.tMaker, orgId, { status: "past" });
     expect(pastOnly.upcoming).toEqual([]);
     expect(pastOnly.past.map((e) => e.sessionId)).toEqual([pastOccId]);
-    const all = await ctx.tMaker.query(
-      api.events.workshopEvents.listWorkshopEvents,
-      { organizationId, status: "all" },
-    );
+    const all = await listWorkshops(ctx.tMaker, orgId, { status: "all" });
     expect(all.upcoming).toHaveLength(2);
     expect(all.past).toHaveLength(1);
-    const byService = await ctx.tMaker.query(
-      api.events.workshopEvents.listWorkshopEvents,
-      { organizationId, serviceId: privateTypeId },
-    );
-    expect(byService.upcoming.map((e) => e.sessionId)).toEqual([privateOccId]);
-    const byStart = await ctx.tMaker.query(
-      api.events.workshopEvents.listWorkshopEvents,
-      { organizationId, startTime: start },
-    );
-    expect(byStart.upcoming.map((e) => e.sessionId)).toEqual([occurrenceId]);
-    await expect(
-      ctx.tMaker.query(api.events.workshopEvents.listWorkshopEvents, {
-        organizationId,
+    expect(
+      (
+        await listWorkshops(ctx.tMaker, orgId, { serviceId: privateTypeId })
+      ).upcoming.map((e) => e.sessionId),
+    ).toEqual([privateOccId]);
+    expect(
+      (
+        await listWorkshops(ctx.tMaker, orgId, { startTime: start })
+      ).upcoming.map((e) => e.sessionId),
+    ).toEqual([occurrenceId]);
+    await rejects(
+      listWorkshops(ctx.tMaker, orgId, {
         startTime: Number.POSITIVE_INFINITY,
       }),
-    ).rejects.toThrow(/finite/);
+      /finite/,
+    );
 
-    // Cancelled occurrences are excluded.
-    const { occurrenceId: cancelledOccId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: start + 4 * DAY,
-        endsAt: start + 4 * DAY + HOUR,
-      },
+    const { occurrenceId: cancelledOccId } = await createOcc(
+      ctx,
+      orgId,
+      eventTypeId,
+      start + 4 * DAY_MS,
+      start + 4 * DAY_MS + HOUR_MS,
     );
-    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
-      organizationId,
-      occurrenceId: cancelledOccId,
-    });
-    const afterCancel = await ctx.tMaker.query(
-      api.events.workshopEvents.listWorkshopEvents,
-      { organizationId },
-    );
+    await cancelOcc(ctx, orgId, cancelledOccId);
     expect(
-      afterCancel.upcoming.some((e) => e.sessionId === cancelledOccId),
+      (await listWorkshops(ctx.tMaker, orgId)).upcoming.some(
+        (e) => e.sessionId === cancelledOccId,
+      ),
     ).toBe(false);
   });
 
   test("getBookedTimeSlots: day bounds, filters, overlap, dedupe, privacy", async () => {
     const ctx = await setupUsers();
-    const organizationId = await setupOrg(ctx, "Slots Lab");
+    const orgId = await setupOrg(ctx, "Slots Lab");
     const otherOrg = await createOrg(ctx, "Slots Other Lab");
 
-    const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
-      { organizationId, name: "Slot Book", currency: "PHP" },
-    );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
-      organizationId,
-      priceBookId,
+    const priceBookId = await setupPriceBook(ctx, orgId, "Slot Book", {
       itemId: "ticket",
       kind: "flat",
       amountCents: 10_000,
     });
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Slot Class",
-        slug: "slot-class",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        priceBookId,
-      },
-    );
-    const { eventTypeId: otherTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId: otherOrg,
-        name: "Other Event",
-        slug: "other-event",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-      },
-    );
-    const { resourceId } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      {
-        organizationId,
-        name: "Room R",
-        category: "room",
-        type: "space",
-        description: "x",
-        quantityTotal: 2,
-      },
-    );
+    const eventTypeId = await createEventType(ctx, {
+      organizationId: orgId,
+      name: "Slot Class",
+      slug: "slot-class",
+      priceBookId,
+    });
+    const otherTypeId = await createEventType(ctx, {
+      organizationId: otherOrg,
+      name: "Other Event",
+      slug: "other-event",
+    });
+    const resourceId = await createRes(ctx, orgId, "Room R", {
+      quantityTotal: 2,
+    });
 
     const start = nextMonday9am();
     const bounds = zonedDayBounds("Asia/Manila", start);
 
-    const { occurrenceId: occ1 } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: start + HOUR,
-        endsAt: start + 2 * HOUR,
-        resourceIds: [resourceId],
-      },
+    const { occurrenceId: occ1 } = await createOcc(
+      ctx,
+      orgId,
+      eventTypeId,
+      start + HOUR_MS,
+      start + 2 * HOUR_MS,
+      { resourceIds: [resourceId] },
     );
-    const { occurrenceId: occ2 } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: start + 6 * HOUR,
-        endsAt: start + 7 * HOUR,
-      },
+    const { occurrenceId: occ2 } = await createOcc(
+      ctx,
+      orgId,
+      eventTypeId,
+      start + 6 * HOUR_MS,
+      start + 7 * HOUR_MS,
     );
-    const { occurrenceId: cancelledOcc } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: bounds.endMs,
-        endsAt: bounds.endMs + HOUR,
-      },
+    const { occurrenceId: cancelledOcc } = await createOcc(
+      ctx,
+      orgId,
+      eventTypeId,
+      bounds.endMs,
+      bounds.endMs + HOUR_MS,
     );
-    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
-      organizationId,
-      occurrenceId: cancelledOcc,
-    });
+    await cancelOcc(ctx, orgId, cancelledOcc);
 
-    const booking = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId,
-        kind: "event",
-        eventTypeId,
-        title: "Secret booking title",
-        description: "x",
-        lines: [
-          { itemId: "ticket", startsAt: start, endsAt: start + HOUR },
-          {
-            itemId: "ticket",
-            startsAt: start + 2 * HOUR,
-            endsAt: start + 3 * HOUR,
-            resourceId,
-          },
-          {
-            itemId: "ticket",
-            startsAt: start + 6 * HOUR,
-            endsAt: start + 7 * HOUR,
-          },
-          {
-            itemId: "ticket",
-            startsAt: bounds.startMs - HOUR,
-            endsAt: bounds.startMs,
-          },
-          {
-            itemId: "ticket",
-            startsAt: bounds.endMs,
-            endsAt: bounds.endMs + HOUR,
-          },
-        ],
-      },
-    );
-    const cancelledBooking = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId,
-        kind: "event",
-        eventTypeId,
-        title: "Cancelled booking",
-        description: "x",
-        lines: [
-          {
-            itemId: "ticket",
-            startsAt: start + 4 * HOUR,
-            endsAt: start + 5 * HOUR,
-          },
-        ],
-      },
-    );
+    const booking = await book(ctx.tHarley, orgId, {
+      kind: "event",
+      eventTypeId,
+      title: "Secret booking title",
+      lines: [
+        { itemId: "ticket", startsAt: start, endsAt: start + HOUR_MS },
+        {
+          itemId: "ticket",
+          startsAt: start + 2 * HOUR_MS,
+          endsAt: start + 3 * HOUR_MS,
+          resourceId,
+        },
+        {
+          itemId: "ticket",
+          startsAt: start + 6 * HOUR_MS,
+          endsAt: start + 7 * HOUR_MS,
+        },
+        {
+          itemId: "ticket",
+          startsAt: bounds.startMs - HOUR_MS,
+          endsAt: bounds.startMs,
+        },
+        {
+          itemId: "ticket",
+          startsAt: bounds.endMs,
+          endsAt: bounds.endMs + HOUR_MS,
+        },
+      ],
+    });
+    const cancelledBooking = await book(ctx.tHarley, orgId, {
+      kind: "event",
+      eventTypeId,
+      title: "Cancelled booking",
+      lines: [
+        {
+          itemId: "ticket",
+          startsAt: start + 4 * HOUR_MS,
+          endsAt: start + 5 * HOUR_MS,
+        },
+      ],
+    });
     await ctx.tHarley.mutation(api.bookings.bookings.transitionBookingStatus, {
-      organizationId,
+      organizationId: orgId,
       bookingId: cancelledBooking.bookingId,
       to: "cancelled",
     });
     const bookingDoc = await ctx.t.run((c) =>
       c.db.get("bookings", booking.bookingId),
     );
-    const lines = await ctx.t.run(async (c) =>
+    const lines = await ctx.t.run((c) =>
       c.db
         .query("bookingLines")
         .withIndex("by_booking", (q) => q.eq("bookingId", booking.bookingId))
         .collect(),
     );
     const lineAt9 = lines.find(
-      (l) => l.startsAt === start && l.endsAt === start + HOUR,
+      (l) => l.startsAt === start && l.endsAt === start + HOUR_MS,
     );
     if (!lineAt9 || !bookingDoc) throw new Error("booking lines missing");
 
-    const slots = await ctx.t.query(
-      api.bookings.availability.getBookedTimeSlots,
-      { eventTypeId, date: start },
-    );
-    // Edge windows (ending at start / starting at end), cancelled items, and
-    // the duplicate 6h-7h window collapse as expected.
+    const slots = await bookedSlots(ctx, { eventTypeId, date: start });
     expect(slots.map((s) => [s.startTime, s.endTime, s.source])).toEqual([
-      [start, start + HOUR, "bookingLine"],
-      [start + HOUR, start + 2 * HOUR, "occurrence"],
-      [start + 2 * HOUR, start + 3 * HOUR, "bookingLine"],
-      [start + 6 * HOUR, start + 7 * HOUR, "bookingLine"],
+      [start, start + HOUR_MS, "bookingLine"],
+      [start + HOUR_MS, start + 2 * HOUR_MS, "occurrence"],
+      [start + 2 * HOUR_MS, start + 3 * HOUR_MS, "bookingLine"],
+      [start + 6 * HOUR_MS, start + 7 * HOUR_MS, "bookingLine"],
     ]);
     expect(slots[0]).toMatchObject({
       usageId: lineAt9._id,
       startTime: start,
-      endTime: start + HOUR,
+      endTime: start + HOUR_MS,
       source: "bookingLine",
     });
-    expect(slots[1]).toMatchObject({
-      usageId: occ1,
-      source: "occurrence",
-    });
+    expect(slots[1]).toMatchObject({ usageId: occ1, source: "occurrence" });
     expect(slots[3]?.usageId).not.toBe(occ2);
     for (const slot of slots) {
       expect(Object.keys(slot).sort()).toEqual(
@@ -1597,74 +1270,60 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
     expect(JSON.stringify(slots)).not.toContain("Secret booking title");
     expect(JSON.stringify(slots)).not.toContain("Harley");
 
-    const byResource = await ctx.t.query(
-      api.bookings.availability.getBookedTimeSlots,
-      { eventTypeId, date: start, resourceId },
-    );
+    const byResource = await bookedSlots(ctx, {
+      eventTypeId,
+      date: start,
+      resourceId,
+    });
     expect(byResource.map((s) => [s.usageId, s.source])).toEqual([
       [occ1, "occurrence"],
       [
         lines.find(
           (l) =>
-            l.startsAt === start + 2 * HOUR && l.endsAt === start + 3 * HOUR,
+            l.startsAt === start + 2 * HOUR_MS &&
+            l.endsAt === start + 3 * HOUR_MS,
         )?._id,
         "bookingLine",
       ],
     ]);
 
-    const excluded = await ctx.t.query(
-      api.bookings.availability.getBookedTimeSlots,
-      { eventTypeId, date: start, excludeLineId: lineAt9._id },
-    );
-    expect(excluded.some((s) => s.usageId === lineAt9._id)).toBe(false);
     expect(
-      await ctx.t.query(api.bookings.availability.getBookedTimeSlots, {
+      (
+        await bookedSlots(ctx, {
+          eventTypeId,
+          date: start,
+          excludeLineId: lineAt9._id,
+        })
+      ).some((s) => s.usageId === lineAt9._id),
+    ).toBe(false);
+    expect(
+      await bookedSlots(ctx, {
         orgSlug: "missing-org",
         eventTypeId,
         date: start,
       }),
     ).toEqual([]);
     expect(
-      await ctx.t.query(api.bookings.availability.getBookedTimeSlots, {
-        eventTypeId: otherTypeId,
-        date: start,
-      }),
+      await bookedSlots(ctx, { eventTypeId: otherTypeId, date: start }),
     ).toEqual([]);
     await expect(
-      ctx.t.query(api.bookings.availability.getBookedTimeSlots, {
-        eventTypeId,
-        date: Number.NaN,
-      }),
+      bookedSlots(ctx, { eventTypeId, date: Number.NaN }),
     ).rejects.toThrow();
 
-    await ctx.tMaker.mutation(api.events.eventTypes.archiveEventType, {
-      organizationId,
-      eventTypeId,
-    });
-    expect(
-      await ctx.t.query(api.bookings.availability.getBookedTimeSlots, {
-        eventTypeId,
-        date: start,
-      }),
-    ).toEqual([]);
+    await archiveType(ctx, orgId, eventTypeId);
+    expect(await bookedSlots(ctx, { eventTypeId, date: start })).toEqual([]);
     await flushScheduledFunctions(ctx.t);
   });
 
   test("availability guard on registration/transfer/booking creation and org-scoped getMyRegistrations", async () => {
     const ctx = await setupUsers();
-    const organizationId = await setupOrg(ctx, "Availability Guard Lab");
-    const dana = await createExtraUser(
+    const orgId = await setupOrg(ctx, "Availability Guard Lab");
+    const dana = await addUser(
       ctx,
+      orgId,
       "dana-availability",
       "Dana Availability",
       "delivered+danaavailability@resend.dev",
-    );
-    await inviteMember(
-      ctx,
-      organizationId,
-      "delivered+danaavailability@resend.dev",
-      "member",
-      dana.t,
     );
     const otherOrg = await createOrg(ctx, "Availability Other Lab");
     await inviteMember(
@@ -1675,46 +1334,27 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
       ctx.tHarley,
     );
 
-    const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
-      { organizationId, name: "Flat Book", currency: "PHP" },
-    );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
-      organizationId,
-      priceBookId,
+    const priceBookId = await setupPriceBook(ctx, orgId, "Flat Book", {
       itemId: "ticket",
       kind: "flat",
       amountCents: 1000,
     });
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Available Workshop",
-        slug: "available-workshop",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        priceBookId,
-      },
-    );
+    const eventTypeId = await createEventType(ctx, {
+      organizationId: orgId,
+      name: "Available Workshop",
+      slug: "available-workshop",
+      priceBookId,
+    });
     const start = nextMonday9am();
-    const { occurrenceId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: start,
-        endsAt: start + HOUR,
-      },
+    const { occurrenceId } = await createOcc(
+      ctx,
+      orgId,
+      eventTypeId,
+      start,
+      start + HOUR_MS,
     );
-    const reg = await ctx.tHarley.mutation(
-      api.events.registrations.registerForOccurrence,
-      { organizationId, occurrenceId },
-    );
+    const reg = await regFor(ctx.tHarley, orgId, occurrenceId);
 
-    // getMyRegistrations resolves default org and returns org-scoped rows.
     const mine = await ctx.tHarley.query(
       api.events.registrations.getMyRegistrations,
       {},
@@ -1722,261 +1362,198 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
     expect(mine).toHaveLength(1);
     expect(mine[0]).toMatchObject({
       _id: reg.registrationId,
-      organizationId,
+      organizationId: orgId,
       eventTypeName: "Available Workshop",
     });
 
     await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
-      organizationId,
+      organizationId: orgId,
       eventTypeId,
       availability: "unavailable",
     });
-    await expect(
-      ctx.tHarley.mutation(api.events.registrations.registerForOccurrence, {
-        organizationId,
-        occurrenceId,
-      }),
-    ).rejects.toThrow(/unavailable/);
-    await expect(
-      ctx.tHarley.mutation(api.events.registrations.transferRegistration, {
-        organizationId,
-        registrationId: reg.registrationId,
-        targetProfileId: dana.id,
-      }),
-    ).rejects.toThrow(/unavailable/);
-    await expect(
-      ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
-        organizationId,
-        kind: "event",
-        eventTypeId,
-        occurrenceId,
-        title: "Direct unavailable booking",
-        description: "x",
-        lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR }],
-      }),
-    ).rejects.toThrow(/unavailable/);
+    for (const call of [
+      () => regFor(ctx.tHarley, orgId, occurrenceId),
+      () =>
+        ctx.tHarley.mutation(api.events.registrations.transferRegistration, {
+          organizationId: orgId,
+          registrationId: reg.registrationId,
+          targetProfileId: dana.id,
+        }),
+      () =>
+        book(ctx.tHarley, orgId, {
+          kind: "event",
+          eventTypeId,
+          occurrenceId,
+          title: "Direct unavailable booking",
+          lines: [
+            { itemId: "ticket", startsAt: start, endsAt: start + HOUR_MS },
+          ],
+        }),
+    ]) {
+      await rejects(call(), /unavailable/);
+    }
 
-    // Remove Harley's membership from the registration org; registration is
-    // no longer visible via the remaining org, and explicit org access fails.
     const members = await ctx.tMaker.query(
       api.identity.memberships.listMembers,
-      { organizationId },
+      { organizationId: orgId },
     );
     const harleyMembership = members.find(
       (m) => m.email === "delivered+harley@resend.dev",
     );
     if (!harleyMembership) throw new Error("harley membership missing");
     await ctx.tMaker.mutation(api.identity.memberships.removeMember, {
-      organizationId,
+      organizationId: orgId,
       membershipId: harleyMembership.membershipId,
     });
-    const afterRemoval = await ctx.tHarley.query(
-      api.events.registrations.getMyRegistrations,
-      {},
-    );
-    expect(afterRemoval).toEqual([]);
-    await expect(
+    expect(
+      await ctx.tHarley.query(api.events.registrations.getMyRegistrations, {}),
+    ).toEqual([]);
+    await rejects(
       ctx.tHarley.query(api.events.registrations.getMyRegistrations, {
-        organizationId,
+        organizationId: orgId,
       }),
-    ).rejects.toThrow(/Not a member/);
+      /Not a member/,
+    );
     const lonely = await createExtraUser(
       ctx,
       "lonely-reg",
       "Lonely Reg",
       "lonelyreg@example.test",
+      { privileges: [] },
     );
-    await expect(
+    await rejects(
       lonely.t.query(api.events.registrations.getMyRegistrations, {}),
-    ).rejects.toThrow(/Organization required/);
+      /Organization required/,
+    );
     await flushScheduledFunctions(ctx.t);
   });
 
   test("bookingLine resource usage blocks create/update occurrence capacity", async () => {
     const ctx = await setupUsers();
-    const organizationId = await setupOrg(ctx, "Booking Capacity Lab");
+    const orgId = await setupOrg(ctx, "Booking Capacity Lab");
     const start = nextMonday9am();
-    const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
-      { organizationId, name: "Time Book", currency: "PHP" },
-    );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
-      organizationId,
-      priceBookId,
+    const priceBookId = await setupPriceBook(ctx, orgId, "Time Book", {
       itemId: "fab",
       kind: "time",
       setupFeeCents: 1000,
       timeRateCents: 1000,
       unitName: "hour",
     });
-    const { resourceId } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      {
-        organizationId,
-        name: "Single Laser",
-        category: "machine",
-        type: "laser",
-        description: "x",
-        quantityTotal: 1,
-      },
-    );
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Laser Machine",
-        slug: "laser-machine",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        priceBookId,
-      },
-    );
-    await ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
-      organizationId,
+    const resourceId = await createRes(ctx, orgId, "Single Laser", {
+      category: "machine",
+      type: "laser",
+    });
+    const eventTypeId = await createEventType(ctx, {
+      organizationId: orgId,
+      name: "Laser Machine",
+      slug: "laser-machine",
+      priceBookId,
+    });
+    await book(ctx.tHarley, orgId, {
       kind: "service_job",
       eventTypeId,
       title: "Booked machine slot",
-      description: "x",
       lines: [
         {
           itemId: "fab",
           startsAt: start,
-          endsAt: start + HOUR,
+          endsAt: start + HOUR_MS,
           resourceId,
         },
       ],
     });
-    await expect(
-      ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
-        organizationId,
+    await rejects(
+      createOcc(
+        ctx,
+        orgId,
         eventTypeId,
-        startsAt: start + 15 * 60_000,
-        endsAt: start + HOUR + 15 * 60_000,
-        resourceIds: [resourceId],
-      }),
-    ).rejects.toThrow(/over capacity/);
-
-    const { occurrenceId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: start + 3 * HOUR,
-        endsAt: start + 4 * HOUR,
-        resourceIds: [resourceId],
-      },
+        start + 15 * 60_000,
+        start + HOUR_MS + 15 * 60_000,
+        { resourceIds: [resourceId] },
+      ),
+      /over capacity/,
     );
-    await expect(
-      ctx.tMaker.mutation(api.events.occurrences.updateOccurrence, {
-        organizationId,
-        occurrenceId,
+
+    const { occurrenceId } = await createOcc(
+      ctx,
+      orgId,
+      eventTypeId,
+      start + 3 * HOUR_MS,
+      start + 4 * HOUR_MS,
+      { resourceIds: [resourceId] },
+    );
+    await rejects(
+      updateOcc(ctx.tMaker, orgId, occurrenceId, {
         startsAt: start + 15 * 60_000,
-        endsAt: start + HOUR + 15 * 60_000,
+        endsAt: start + HOUR_MS + 15 * 60_000,
       }),
-    ).rejects.toThrow(/over capacity/);
+      /over capacity/,
+    );
     await flushScheduledFunctions(ctx.t);
   });
 
   test("archiveEventType reuses cancel guards/cascades atomically and emits occurrence.cancelled", async () => {
     const ctx = await setupUsers();
-    const organizationId = await setupOrg(ctx, "Archive Guard Lab");
-    const dana = await createExtraUser(
+    const orgId = await setupOrg(ctx, "Archive Guard Lab");
+    const dana = await addUser(
       ctx,
+      orgId,
       "dana-archive",
       "Dana Archive",
       "delivered+danaarchive@resend.dev",
     );
-    await inviteMember(
-      ctx,
-      organizationId,
-      "delivered+danaarchive@resend.dev",
-      "member",
-      dana.t,
-    );
-    const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
-      { organizationId, name: "Archive Book", currency: "PHP" },
-    );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
-      organizationId,
-      priceBookId,
+    const priceBookId = await setupPriceBook(ctx, orgId, "Archive Book", {
       itemId: "ticket",
       kind: "flat",
       amountCents: 5000,
     });
-    const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Archive Guard Workshop",
-        slug: "archive-guard-workshop",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        priceBookId,
-      },
-    );
+    const eventTypeId = await createEventType(ctx, {
+      organizationId: orgId,
+      name: "Archive Guard Workshop",
+      slug: "archive-guard-workshop",
+      priceBookId,
+    });
     const start = nextMonday9am();
-    const occNoPay = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: start,
-        endsAt: start + HOUR,
-      },
+    const occNoPay = await createOcc(
+      ctx,
+      orgId,
+      eventTypeId,
+      start,
+      start + HOUR_MS,
     );
-    const occPaid = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId,
-        startsAt: start + DAY,
-        endsAt: start + DAY + HOUR,
-      },
+    const occPaid = await createOcc(
+      ctx,
+      orgId,
+      eventTypeId,
+      start + DAY_MS,
+      start + DAY_MS + HOUR_MS,
     );
-    const reg = await dana.t.mutation(
-      api.events.registrations.registerForOccurrence,
-      {
-        organizationId,
-        occurrenceId: occNoPay.occurrenceId,
-      },
-    );
-    const paidBooking = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
-      {
-        organizationId,
-        kind: "event",
-        eventTypeId,
-        occurrenceId: occPaid.occurrenceId,
-        title: "Paid archive seat",
-        description: "x",
-        lines: [
-          {
-            itemId: "ticket",
-            startsAt: start + DAY,
-            endsAt: start + DAY + HOUR,
-          },
-        ],
-      },
-    );
+    const reg = await regFor(dana.t, orgId, occNoPay.occurrenceId);
+    const paidBooking = await book(ctx.tHarley, orgId, {
+      kind: "event",
+      eventTypeId,
+      occurrenceId: occPaid.occurrenceId,
+      title: "Paid archive seat",
+      lines: [
+        {
+          itemId: "ticket",
+          startsAt: start + DAY_MS,
+          endsAt: start + DAY_MS + HOUR_MS,
+        },
+      ],
+    });
     await ctx.tMaker.mutation(api.bookings.payments.recordPayment, {
-      organizationId,
+      organizationId: orgId,
       bookingId: paidBooking.bookingId,
       amountCents: 1000,
       mode: "cash",
       reference: "archive-paid",
     });
 
-    await expect(
-      ctx.tMaker.mutation(api.events.eventTypes.archiveEventType, {
-        organizationId,
-        eventTypeId,
-      }),
-    ).rejects.toThrow(/Refund\/void linked payments/);
+    await rejects(
+      archiveType(ctx, orgId, eventTypeId),
+      /Refund\/void linked payments/,
+    );
     const rolledBack = await ctx.t.run(async (c) => ({
       eventType: await c.db.get("eventTypes", eventTypeId),
       occNoPay: await c.db.get("occurrences", occNoPay.occurrenceId),
@@ -1988,40 +1565,21 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
     expect(rolledBack.reg?.status).toBe("registered");
     expect(rolledBack.paid?.status).toBe("pending");
 
-    // Second event type (no paid links) archives with full cancellation.
-    const { eventTypeId: cleanTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        organizationId,
-        name: "Clean Archive Workshop",
-        slug: "clean-archive-workshop",
-        description: "x",
-        timeZone: "Asia/Manila",
-        durationMinutes: 60,
-        capacity: 5,
-        priceBookId,
-      },
-    );
-    const clean = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
-      {
-        organizationId,
-        eventTypeId: cleanTypeId,
-        startsAt: start + 2 * DAY,
-        endsAt: start + 2 * DAY + HOUR,
-      },
-    );
-    const cleanReg = await dana.t.mutation(
-      api.events.registrations.registerForOccurrence,
-      {
-        organizationId,
-        occurrenceId: clean.occurrenceId,
-      },
-    );
-    await ctx.tMaker.mutation(api.events.eventTypes.archiveEventType, {
-      organizationId,
-      eventTypeId: cleanTypeId,
+    const cleanTypeId = await createEventType(ctx, {
+      organizationId: orgId,
+      name: "Clean Archive Workshop",
+      slug: "clean-archive-workshop",
+      priceBookId,
     });
+    const clean = await createOcc(
+      ctx,
+      orgId,
+      cleanTypeId,
+      start + 2 * DAY_MS,
+      start + 2 * DAY_MS + HOUR_MS,
+    );
+    const cleanReg = await regFor(dana.t, orgId, clean.occurrenceId);
+    await archiveType(ctx, orgId, cleanTypeId);
     const cleanAfter = await ctx.t.run(async (c) => ({
       eventType: await c.db.get("eventTypes", cleanTypeId),
       occurrence: await c.db.get("occurrences", clean.occurrenceId),
@@ -2030,18 +1588,16 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
     expect(cleanAfter.eventType?.status).toBe("archived");
     expect(cleanAfter.occurrence?.status).toBe("cancelled");
     expect(cleanAfter.reg?.status).toBe("cancelled");
-    const cancelledEvents = await eventsFor(
-      ctx.t,
-      organizationId,
-      "occurrence.cancelled",
-    );
     expect(
-      cancelledEvents.some((event) => event.aggregateId === clean.occurrenceId),
+      (await eventsFor(ctx.t, orgId, "occurrence.cancelled")).some(
+        (e) => e.aggregateId === clean.occurrenceId,
+      ),
     ).toBe(true);
-    const audits = await auditActions(ctx.t, organizationId);
-    expect(audits.some((row) => row.action === "occurrence.cancelled")).toBe(
-      true,
-    );
+    expect(
+      (await auditActions(ctx.t, orgId)).some(
+        (row) => row.action === "occurrence.cancelled",
+      ),
+    ).toBe(true);
     await flushScheduledFunctions(ctx.t);
   });
 });

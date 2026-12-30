@@ -1,49 +1,31 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { createBetterAuthUser, resolveTestSubject, setupUsers } from "./helper";
+import {
+  createOrg,
+  getFile,
+  insertCleanFile,
+  insertFile,
+  profileIdBySubject,
+  storeBlob,
+} from "./fixtures";
+import {
+  createBetterAuthUser,
+  setupUsers,
+  type TestActor,
+  type TestSetup,
+} from "./helper";
 import { withEnv } from "./testEnv";
 
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-
-async function profileIdBySubject(
-  t: Ctx["t"],
-  subject: string,
-): Promise<Id<"userProfile">> {
-  const id = await t.run(async (ctx) => {
-    const profile = await ctx.db
-      .query("userProfile")
-      .withIndex("by_userId", (q) =>
-        q.eq("userId", resolveTestSubject(t, subject)),
-      )
-      .first();
-    return profile?._id;
-  });
-  if (!id) throw new Error(`no profile for subject ${subject}`);
-  return id;
-}
-
-async function bindSetupUser(
-  ctx: Ctx,
-  subject: string,
-  name: string,
-  _email: string,
-): Promise<ReturnType<Ctx["t"]["withIdentity"]>> {
-  return ctx.t.withIdentity({
-    subject: resolveTestSubject(ctx.t, subject),
-    name,
-  });
-}
-
-async function createExtraUser(
-  ctx: Ctx,
+async function createBaUser(
+  ctx: TestSetup,
   userId: string,
   name: string,
   email: string,
   privileges: Array<"platform.admin" | "org.create"> = [],
 ) {
   const authId = await createBetterAuthUser(ctx.t, { name, email });
-  const profileId = await ctx.t.run(async (c) =>
+  const id = await ctx.t.run((c) =>
     c.db.insert("userProfile", {
       userId: authId,
       name,
@@ -53,120 +35,81 @@ async function createExtraUser(
       accountStatus: "active",
     }),
   );
-  return {
-    id: profileId,
-    t: ctx.t.withIdentity({ subject: authId, name }),
-    userId,
-  };
+  return { id, t: ctx.t.withIdentity({ subject: authId, name }), userId };
 }
 
-async function createOrg(
-  ctx: Ctx,
-  name: string,
-  owner: Ctx["tMaker"] = ctx.tMaker,
-): Promise<Id<"organizations">> {
-  const created = await owner.mutation(
-    api.identity.organizations.createOrganization,
-    { name },
-  );
-  return created.organizationId as Id<"organizations">;
-}
-
-async function inviteMember(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
+async function inviteAccept(
+  ctx: TestSetup,
+  orgId: Id<"organizations">,
   email: string,
   role: "member" | "staff",
-  accepter:
-    | Ctx["tHarley"]
-    | Ctx["tAera"]
-    | Ctx["tMaker"]
-    | ReturnType<Ctx["t"]["withIdentity"]>,
+  accepter: TestActor,
 ) {
   const { invitationId } = await ctx.tMaker.mutation(
     api.identity.memberships.inviteMember,
-    { organizationId, email, role },
+    {
+      organizationId: orgId,
+      email,
+      role,
+    },
   );
   await accepter.mutation(api.identity.memberships.acceptInvitation, {
     invitationId,
   });
 }
 
-async function insertCleanFile(
-  t: Ctx["t"],
-  uploaderId: Id<"userProfile">,
-  name = "clean.png",
-  organizationId?: Id<"organizations">,
-): Promise<{ fileId: Id<"fileRecords">; storageId: Id<"_storage"> }> {
-  return await t.run(async (ctx) => {
-    const storageId = await ctx.storage.store(
-      new Blob([name], { type: "image/png" }),
-    );
-    const fileId = await ctx.db.insert("fileRecords", {
-      ...(organizationId ? { organizationId } : {}),
-      storageId,
-      originalName: name,
-      mimeType: "image/png",
-      status: "pending",
-      moderationStatus: "clean",
-      uploadedBy: uploaderId,
-    });
-    return { fileId, storageId };
-  });
-}
-
-async function insertFileWithModeration(
-  t: Ctx["t"],
-  uploaderId: Id<"userProfile">,
-  moderationStatus: "pending" | "clean" | "flagged" | "skipped",
-  options: {
+async function insertModFile(
+  t: TestSetup["t"],
+  uploadedBy: Id<"userProfile">,
+  modStatus: "pending" | "clean" | "flagged" | "skipped",
+  opts: {
     name?: string;
     status?: "pending" | "claimed" | "flagged";
     organizationId?: Id<"organizations">;
   } = {},
-): Promise<{ fileId: Id<"fileRecords">; storageId: Id<"_storage"> }> {
-  return await t.run(async (ctx) => {
-    const storageId = await ctx.storage.store(
-      new Blob([options.name ?? moderationStatus], { type: "image/png" }),
-    );
-    const status =
-      options.status ??
-      (moderationStatus === "flagged" ? "flagged" : "pending");
-    const fileId = await ctx.db.insert("fileRecords", {
-      ...(options.organizationId
-        ? { organizationId: options.organizationId }
-        : {}),
-      storageId,
-      originalName: options.name ?? `${moderationStatus}.png`,
-      mimeType: "image/png",
-      status,
-      moderationStatus,
-      uploadedBy: uploaderId,
-    });
-    return { fileId, storageId };
+) {
+  const storageId = await storeBlob(t, opts.name ?? modStatus, "image/png");
+  const fileId = await insertFile(t, {
+    storageId,
+    uploadedBy,
+    originalName: opts.name ?? `${modStatus}.png`,
+    status: opts.status ?? (modStatus === "flagged" ? "flagged" : "pending"),
+    moderationStatus: modStatus,
+    organizationId: opts.organizationId,
   });
+  return { fileId, storageId };
 }
+
+const myProfile = (a: TestActor, orgId?: Id<"organizations">) =>
+  a.query(
+    api.identity.profiles.getMyProfile,
+    orgId ? { organizationId: orgId } : {},
+  );
+const myRole = (a: TestActor, orgId?: Id<"organizations">) =>
+  a.query(
+    api.identity.profiles.getMyRole,
+    orgId ? { organizationId: orgId } : {},
+  );
+const getOrg = (a: TestActor, orgId?: Id<"organizations">) =>
+  a.query(
+    api.identity.organizations.getOrganization,
+    orgId ? { organizationId: orgId } : {},
+  );
 
 describe("Phase 7.2 identity gap coverage", () => {
   test("default-org resolution: oldest active membership, explicit org override, zero-membership users", async () => {
     const ctx = await setupUsers();
-    ctx.tHarley = await bindSetupUser(
-      ctx,
-      "1",
-      "Harley",
-      "delivered+harley@resend.dev",
-    );
     const orgA = await createOrg(ctx, "Default Org A");
-    await inviteMember(
+    await inviteAccept(
       ctx,
       orgA,
       "delivered+harley@resend.dev",
       "member",
       ctx.tHarley,
     );
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise((r) => setTimeout(r, 5));
     const orgB = await createOrg(ctx, "Default Org B");
-    await inviteMember(
+    await inviteAccept(
       ctx,
       orgB,
       "delivered+harley@resend.dev",
@@ -174,171 +117,129 @@ describe("Phase 7.2 identity gap coverage", () => {
       ctx.tHarley,
     );
 
-    // Implicit org uses the oldest active membership.
-    const defaultProfile = await ctx.tHarley.query(
-      api.identity.profiles.getMyProfile,
-      {},
-    );
-    expect(defaultProfile.organization).toMatchObject({
+    const defProf = await myProfile(ctx.tHarley);
+    expect(defProf.organization).toMatchObject({
       _id: orgA,
       name: "Default Org A",
       slug: "default-org-a",
       timeZone: "Asia/Manila",
       currency: "PHP",
     });
-    expect(defaultProfile.orgRole).toBe("member");
-    expect(defaultProfile.role).toBe("client");
-    expect(defaultProfile.defaultOrganizationId).toBe(orgA);
-    expect(defaultProfile.memberships).toHaveLength(2);
-    expect(defaultProfile.memberships.map((m) => m.organizationId)).toEqual([
+    expect(defProf).toMatchObject({
+      orgRole: "member",
+      role: "client",
+      defaultOrganizationId: orgA,
+    });
+    expect(defProf.memberships).toHaveLength(2);
+    expect(defProf.memberships.map((m) => m.organizationId)).toEqual([
       orgA,
       orgB,
     ]);
-    expect(defaultProfile.memberships[1]).toMatchObject({
+    expect(defProf.memberships[1]).toMatchObject({
       role: "staff",
       organizationSlug: "default-org-b",
     });
-    expect(await ctx.tHarley.query(api.identity.profiles.getMyRole, {})).toBe(
-      "client",
-    );
-    expect(
-      await ctx.tHarley.query(api.identity.profiles.getMyRole, {
-        organizationId: orgB,
-      }),
-    ).toBe("maker");
-    expect(
-      await ctx.tHarley.query(api.identity.organizations.getOrganization, {}),
-    ).toMatchObject({ _id: orgA });
+    expect(await myRole(ctx.tHarley)).toBe("client");
+    expect(await myRole(ctx.tHarley, orgB)).toBe("maker");
+    expect(await getOrg(ctx.tHarley)).toMatchObject({ _id: orgA });
 
-    // Explicit organizationId wins for profile and org-required endpoints.
-    const explicitProfile = await ctx.tHarley.query(
-      api.identity.profiles.getMyProfile,
-      { organizationId: orgB },
-    );
-    expect(explicitProfile.organization?._id).toBe(orgB);
-    expect(explicitProfile.orgRole).toBe("staff");
-    expect(explicitProfile.role).toBe("maker");
-    expect(explicitProfile.defaultOrganizationId).toBe(orgB);
-    expect(
-      await ctx.tHarley.query(api.identity.organizations.getOrganization, {
-        organizationId: orgB,
-      }),
-    ).toMatchObject({ _id: orgB, name: "Default Org B" });
+    const expProf = await myProfile(ctx.tHarley, orgB);
+    expect(expProf.organization?._id).toBe(orgB);
+    expect(expProf).toMatchObject({
+      orgRole: "staff",
+      role: "maker",
+      defaultOrganizationId: orgB,
+    });
+    expect(await getOrg(ctx.tHarley, orgB)).toMatchObject({
+      _id: orgB,
+      name: "Default Org B",
+    });
 
-    // Archiving the oldest org falls back to the next active membership.
     await ctx.tMaker.mutation(api.identity.organizations.archiveOrganization, {
       organizationId: orgA,
     });
-    const afterArchive = await ctx.tHarley.query(
-      api.identity.profiles.getMyProfile,
-      {},
-    );
-    expect(afterArchive.organization?._id).toBe(orgB);
-    expect(afterArchive.memberships.map((m) => m.organizationId)).toEqual([
-      orgB,
-    ]);
+    const afterArch = await myProfile(ctx.tHarley);
+    expect(afterArch.organization?._id).toBe(orgB);
+    expect(afterArch.memberships.map((m) => m.organizationId)).toEqual([orgB]);
 
-    // Zero-membership user: profile resolves with null organization and
-    // org-required endpoints reject.
-    const lonely = await createExtraUser(
+    const lonely = await createBaUser(
       ctx,
       "lonely",
       "Lonely User",
       "lonely@example.test",
     );
-    const lonelyProfile = await lonely.t.query(
-      api.identity.profiles.getMyProfile,
-      {},
-    );
-    expect(lonelyProfile.organization).toBeNull();
-    expect(lonelyProfile.orgRole).toBeNull();
-    expect(lonelyProfile.defaultOrganizationId).toBeNull();
-    expect(lonelyProfile.memberships).toEqual([]);
-    expect(lonelyProfile.role).toBe("client");
-    await expect(
-      lonely.t.query(api.identity.organizations.getOrganization, {}),
-    ).rejects.toThrow(/Organization required/);
+    expect(await myProfile(lonely.t)).toMatchObject({
+      organization: null,
+      orgRole: null,
+      defaultOrganizationId: null,
+      memberships: [],
+      role: "client",
+    });
+    await expect(getOrg(lonely.t)).rejects.toThrow(/Organization required/);
     await expect(
       lonely.t.query(api.bookings.bookings.listBookings, {}),
     ).rejects.toThrow(/Organization required/);
 
-    // Privilege-derived fallback still gives org.create users maker role
-    // even without a membership.
-    const makerNoOrg = await createExtraUser(
+    const makerNoOrg = await createBaUser(
       ctx,
       "maker-no-org",
       "Maker No Org",
       "makernoorg@example.test",
       ["org.create"],
     );
-    expect(await makerNoOrg.t.query(api.identity.profiles.getMyRole, {})).toBe(
-      "maker",
-    );
+    expect(await myRole(makerNoOrg.t)).toBe("maker");
   });
 
   test("listAssignableStaff is staff-only and excludes non-staff and suspended members", async () => {
     const ctx = await setupUsers();
-    ctx.tHarley = await bindSetupUser(
+    const orgId = await createOrg(ctx, "Staff Roster Lab");
+    await inviteAccept(
       ctx,
-      "1",
-      "Harley",
-      "delivered+harley@resend.dev",
-    );
-    const organizationId = await createOrg(ctx, "Staff Roster Lab");
-    await inviteMember(
-      ctx,
-      organizationId,
+      orgId,
       "delivered+harley@resend.dev",
       "member",
       ctx.tHarley,
     );
-    const dana = await createExtraUser(
+    const dana = await createBaUser(
       ctx,
       "dana",
       "Dana Staff",
       "delivered+dana@resend.dev",
     );
-    const eve = await createExtraUser(
+    const eve = await createBaUser(
       ctx,
       "eve",
       "Eve Staff",
       "delivered+eve@resend.dev",
     );
-    await inviteMember(
+    await inviteAccept(
       ctx,
-      organizationId,
+      orgId,
       "delivered+dana@resend.dev",
       "staff",
       dana.t,
     );
-    await inviteMember(
-      ctx,
-      organizationId,
-      "delivered+eve@resend.dev",
-      "staff",
-      eve.t,
-    );
+    await inviteAccept(ctx, orgId, "delivered+eve@resend.dev", "staff", eve.t);
 
-    const { storageId: ownerPicStorageId } = await insertCleanFile(
+    const { storageId: ownerPic } = await insertCleanFile(
       ctx.t,
       ctx.makerId,
       "owner.png",
     );
     await ctx.tMaker.mutation(api.identity.profiles.updateMyProfile, {
-      profilePic: ownerPicStorageId,
+      profilePic: ownerPic,
     });
 
     const members = await ctx.tMaker.query(
       api.identity.memberships.listMembers,
-      { organizationId },
+      { organizationId: orgId },
     );
-    const danaMembership = members.find((m) => m.userProfileId === dana.id);
-    if (!danaMembership) throw new Error("dana membership missing");
-    const eveMembership = members.find((m) => m.userProfileId === eve.id);
-    if (!eveMembership) throw new Error("eve membership missing");
+    const danaMem = members.find((m) => m.userProfileId === dana.id);
+    if (!danaMem || !members.find((m) => m.userProfileId === eve.id))
+      throw new Error("staff membership missing");
     await ctx.tMaker.mutation(api.identity.memberships.suspendMember, {
-      organizationId,
-      membershipId: danaMembership.membershipId,
+      organizationId: orgId,
+      membershipId: danaMem.membershipId,
     });
     await ctx.t.mutation(internal.identity.profiles.setProfileBanState, {
       profileId: eve.id,
@@ -346,25 +247,20 @@ describe("Phase 7.2 identity gap coverage", () => {
       reason: "test suspension",
     });
 
-    const assignable = await ctx.tMaker.query(
-      api.identity.memberships.listAssignableStaff,
-      { organizationId },
-    );
-    expect(assignable.map((entry) => entry._id)).toEqual([ctx.makerId]);
+    const listStaff = (a: TestActor | TestSetup["t"]) =>
+      a.query(api.identity.memberships.listAssignableStaff, {
+        organizationId: orgId,
+      });
+    const assignable = await listStaff(ctx.tMaker);
+    expect(assignable.map((e) => e._id)).toEqual([ctx.makerId]);
     expect(assignable[0]).toMatchObject({ name: "Maker" });
     expect(typeof assignable[0]?.profilePicUrl).toBe("string");
     expect(assignable[0]).not.toHaveProperty("email");
 
-    await expect(
-      ctx.tHarley.query(api.identity.memberships.listAssignableStaff, {
-        organizationId,
-      }),
-    ).rejects.toThrow(/insufficient-role/);
-    await expect(
-      ctx.t.query(api.identity.memberships.listAssignableStaff, {
-        organizationId,
-      }),
-    ).rejects.toThrow(/Authentication|Unauthenticated/);
+    await expect(listStaff(ctx.tHarley)).rejects.toThrow(/insufficient-role/);
+    await expect(listStaff(ctx.t)).rejects.toThrow(
+      /Authentication|Unauthenticated/,
+    );
   });
 
   test("profile upsert auto-joins active autoJoinRole orgs and skips invite-only/archived orgs", async () => {
@@ -373,9 +269,7 @@ describe("Phase 7.2 identity gap coverage", () => {
     const orgInvite = await createOrg(ctx, "Invite Only Lab");
     const orgArchived = await createOrg(ctx, "Archived Auto Lab");
     await ctx.t.run(async (c) => {
-      await c.db.patch("organizations", orgMember, {
-        autoJoinRole: "member",
-      });
+      await c.db.patch("organizations", orgMember, { autoJoinRole: "member" });
       await c.db.patch("organizations", orgArchived, {
         autoJoinRole: "member",
       });
@@ -392,14 +286,14 @@ describe("Phase 7.2 identity gap coverage", () => {
         email: "delivered+autojoin@resend.dev",
       },
     );
-    const memberships = await ctx.t.run(async (c) =>
+    const mems = await ctx.t.run((c) =>
       c.db
         .query("memberships")
         .withIndex("by_user", (q) => q.eq("userProfileId", profileId))
         .collect(),
     );
     expect(
-      memberships.map((m) => ({
+      mems.map((m) => ({
         organizationId: m.organizationId,
         role: m.role,
         status: m.status,
@@ -407,12 +301,9 @@ describe("Phase 7.2 identity gap coverage", () => {
     ).toEqual([
       { organizationId: orgMember, role: "member", status: "active" },
     ]);
-    expect(memberships.some((m) => m.organizationId === orgInvite)).toBe(false);
-    expect(memberships.some((m) => m.organizationId === orgArchived)).toBe(
-      false,
-    );
+    expect(mems.some((m) => m.organizationId === orgInvite)).toBe(false);
+    expect(mems.some((m) => m.organizationId === orgArchived)).toBe(false);
 
-    // Replaying upsert is idempotent and only syncs name/email.
     const replayId = await ctx.t.mutation(
       internal.identity.profiles.upsertProfileFromAuthUser,
       {
@@ -424,7 +315,7 @@ describe("Phase 7.2 identity gap coverage", () => {
     expect(replayId).toBe(profileId);
     const after = await ctx.t.run(async (c) => ({
       profile: await c.db.get("userProfile", profileId),
-      memberships: await c.db
+      mems: await c.db
         .query("memberships")
         .withIndex("by_user", (q) => q.eq("userProfileId", profileId))
         .collect(),
@@ -433,124 +324,112 @@ describe("Phase 7.2 identity gap coverage", () => {
       name: "Auto Joiner Updated",
       email: "delivered+autojoin2@resend.dev",
     });
-    expect(after.memberships).toHaveLength(1);
+    expect(after.mems).toHaveLength(1);
   });
 
   test("legacy role derivation prioritizes platform privileges over member org role", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Privilege Role Lab");
-    const platformAdmin = await createExtraUser(
+    const orgId = await createOrg(ctx, "Privilege Role Lab");
+    const admin = await createBaUser(
       ctx,
       "platform-admin-member",
       "Platform Admin",
       "platformadmin@example.test",
       ["platform.admin"],
     );
-    const orgCreator = await createExtraUser(
+    const creator = await createBaUser(
       ctx,
       "org-create-member",
       "Org Creator",
       "orgcreatemember@example.test",
       ["org.create"],
     );
-    await inviteMember(
+    await inviteAccept(
       ctx,
-      organizationId,
+      orgId,
       "platformadmin@example.test",
       "member",
-      platformAdmin.t,
+      admin.t,
     );
-    await inviteMember(
+    await inviteAccept(
       ctx,
-      organizationId,
+      orgId,
       "orgcreatemember@example.test",
       "member",
-      orgCreator.t,
+      creator.t,
     );
-    expect(
-      await platformAdmin.t.query(api.identity.profiles.getMyProfile, {
-        organizationId,
-      }),
-    ).toMatchObject({ orgRole: "member", role: "admin" });
-    expect(
-      await orgCreator.t.query(api.identity.profiles.getMyProfile, {
-        organizationId,
-      }),
-    ).toMatchObject({ orgRole: "member", role: "maker" });
+    expect(await myProfile(admin.t, orgId)).toMatchObject({
+      orgRole: "member",
+      role: "admin",
+    });
+    expect(await myProfile(creator.t, orgId)).toMatchObject({
+      orgRole: "member",
+      role: "maker",
+    });
   });
 });
 
 describe("Phase 7.2 files gateway + moderation policy coverage", () => {
   test("trackUpload shape, file statuses, eligibility, and URL access rules", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Files Lab");
+    const orgId = await createOrg(ctx, "Files Lab");
     const harleyId = await profileIdBySubject(ctx.t, "1");
-    ctx.tHarley = await bindSetupUser(
+    await inviteAccept(
       ctx,
-      "1",
-      "Harley",
-      "delivered+harley@resend.dev",
-    );
-    await inviteMember(
-      ctx,
-      organizationId,
+      orgId,
       "delivered+harley@resend.dev",
       "member",
       ctx.tHarley,
     );
-    const dana = await createExtraUser(
+    const dana = await createBaUser(
       ctx,
       "dana-viewer",
       "Dana Viewer",
       "delivered+danaviewer@resend.dev",
     );
-    await inviteMember(
+    await inviteAccept(
       ctx,
-      organizationId,
+      orgId,
       "delivered+danaviewer@resend.dev",
       "member",
       dana.t,
     );
 
-    const storageId = await ctx.t.run((c) =>
-      c.storage.store(new Blob(["hello"], { type: "image/png" })),
-    );
-    const tracked = await ctx.tHarley.action(
-      api.filesGateway.files.trackUpload,
-      {
-        organizationId,
-        originalName: "hello.png",
-        upload: storageId,
-        size: 5,
-        type: "image/png",
-      },
-    );
-    expect(tracked).toMatchObject({
-      fileId: expect.any(String),
-    });
-    expect(tracked).not.toHaveProperty("storageId");
-    expect(tracked).not.toHaveProperty("organizationId");
+    const statusOf = (a: TestActor, fileId: Id<"fileRecords">) =>
+      a.query(api.filesGateway.files.getFileStatuses, {
+        organizationId: orgId,
+        fileIds: [fileId],
+      });
+    const urlOf = (a: TestActor, fileId: Id<"fileRecords">) =>
+      a.query(api.filesGateway.files.getFileUrl, {
+        organizationId: orgId,
+        fileId,
+      });
 
-    // Deduplicated retry by the same uploader returns the same file id only.
-    const retry = await ctx.tHarley.action(api.filesGateway.files.trackUpload, {
-      organizationId,
+    const storageId = await storeBlob(ctx.t, "hello", "image/png");
+    const uploadArgs = {
+      organizationId: orgId,
       originalName: "hello.png",
       upload: storageId,
       size: 5,
       type: "image/png",
-    });
-    expect(retry).toMatchObject({
-      fileId: tracked.fileId,
-      deduplicated: true,
-    });
+    };
+    const tracked = await ctx.tHarley.action(
+      api.filesGateway.files.trackUpload,
+      uploadArgs,
+    );
+    expect(tracked).toMatchObject({ fileId: expect.any(String) });
+    expect(tracked).not.toHaveProperty("storageId");
+    expect(tracked).not.toHaveProperty("organizationId");
+
+    const retry = await ctx.tHarley.action(
+      api.filesGateway.files.trackUpload,
+      uploadArgs,
+    );
+    expect(retry).toMatchObject({ fileId: tracked.fileId, deduplicated: true });
     expect(retry).not.toHaveProperty("storageId");
 
-    // Without an OpenAI key the upload is skipped; bypass is off in tests, so
-    // it is tracked but ineligible.
-    const statuses = await ctx.tHarley.query(
-      api.filesGateway.files.getFileStatuses,
-      { organizationId, fileIds: [tracked.fileId] },
-    );
+    const statuses = await statusOf(ctx.tHarley, tracked.fileId);
     expect(statuses).toHaveLength(1);
     expect(statuses[0]).toMatchObject({
       fileId: tracked.fileId,
@@ -563,290 +442,142 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
     });
     expect(statuses[0]).not.toHaveProperty("storageId");
     expect(Object.keys(statuses[0] ?? {}).sort()).toEqual(
-      [
-        "fileName",
-        "eligible",
-        "fileId",
-        "moderatedAt",
-        "moderationCategories",
-        "moderationStatus",
-        "status",
-      ].sort(),
+      "eligible fileId fileName moderatedAt moderationCategories moderationStatus status".split(
+        " ",
+      ),
     );
-    await expect(
-      ctx.tHarley.query(api.filesGateway.files.getFileUrl, {
-        organizationId,
-        fileId: tracked.fileId,
-      }),
-    ).rejects.toThrow(/moderation incomplete/);
+    await expect(urlOf(ctx.tHarley, tracked.fileId)).rejects.toThrow(
+      /moderation incomplete/,
+    );
 
-    // Org staff can see org-bound files, but a plain non-uploader member
-    // cannot.
-    const staffStatuses = await ctx.tMaker.query(
-      api.filesGateway.files.getFileStatuses,
-      { organizationId, fileIds: [tracked.fileId] },
-    );
-    expect(staffStatuses).toHaveLength(1);
-    const otherStatuses = await dana.t.query(
-      api.filesGateway.files.getFileStatuses,
-      { organizationId, fileIds: [tracked.fileId] },
-    );
-    expect(otherStatuses).toEqual([]);
+    expect(await statusOf(ctx.tMaker, tracked.fileId)).toHaveLength(1);
+    expect(await statusOf(dana.t, tracked.fileId)).toEqual([]);
 
-    // Clean file: eligible + URL only for uploader/staff.
-    const clean = await insertCleanFile(
-      ctx.t,
-      harleyId,
-      "clean.png",
-      organizationId,
-    );
-    const cleanStatus = await ctx.tHarley.query(
-      api.filesGateway.files.getFileStatuses,
-      { organizationId, fileIds: [clean.fileId] },
-    );
-    expect(cleanStatus[0]?.eligible).toBe(true);
-    const url = await ctx.tHarley.query(api.filesGateway.files.getFileUrl, {
-      organizationId,
-      fileId: clean.fileId,
+    const clean = await insertCleanFile(ctx.t, harleyId, "clean.png", {
+      organizationId: orgId,
     });
-    expect(typeof url).toBe("string");
-    await expect(
-      dana.t.query(api.filesGateway.files.getFileUrl, {
-        organizationId,
-        fileId: clean.fileId,
-      }),
-    ).rejects.toThrow(/do not have access/);
-
-    // Pending and flagged files are rejected by URL resolution.
-    const pending = await insertFileWithModeration(ctx.t, harleyId, "pending", {
-      organizationId,
-    });
-    await expect(
-      ctx.tHarley.query(api.filesGateway.files.getFileUrl, {
-        organizationId,
-        fileId: pending.fileId,
-      }),
-    ).rejects.toThrow(/moderation incomplete/);
-    const flagged = await insertFileWithModeration(ctx.t, harleyId, "flagged", {
-      organizationId,
-    });
-    const flaggedStatus = await ctx.tHarley.query(
-      api.filesGateway.files.getFileStatuses,
-      { organizationId, fileIds: [flagged.fileId] },
+    expect((await statusOf(ctx.tHarley, clean.fileId))[0]?.eligible).toBe(true);
+    expect(typeof (await urlOf(ctx.tHarley, clean.fileId))).toBe("string");
+    await expect(urlOf(dana.t, clean.fileId)).rejects.toThrow(
+      /do not have access/,
     );
-    expect(flaggedStatus[0]?.eligible).toBe(false);
-    await expect(
-      ctx.tHarley.query(api.filesGateway.files.getFileUrl, {
-        organizationId,
-        fileId: flagged.fileId,
-      }),
-    ).rejects.toThrow(/content policies/);
 
-    // VITE_ENV preview/development is never an automatic moderation bypass:
-    // skipped files stay ineligible without explicit ALLOW_UNMODERATED_FILES.
-    const previousViteEnv = process.env.VITE_ENV;
-    const previousOpenAiKey = process.env.OPENAI_API_KEY;
-    process.env.VITE_ENV = "development";
-    delete process.env.OPENAI_API_KEY;
-    try {
-      const envStatus = await ctx.tHarley.query(
-        api.filesGateway.files.getFileStatuses,
-        { organizationId, fileIds: [tracked.fileId] },
-      );
-      expect(envStatus[0]?.eligible).toBe(false);
-      await expect(
-        ctx.tHarley.query(api.filesGateway.files.getFileUrl, {
-          organizationId,
-          fileId: tracked.fileId,
-        }),
-      ).rejects.toThrow(/moderation incomplete/);
-    } finally {
-      if (previousViteEnv === undefined) delete process.env.VITE_ENV;
-      else process.env.VITE_ENV = previousViteEnv;
-      if (previousOpenAiKey !== undefined) {
-        process.env.OPENAI_API_KEY = previousOpenAiKey;
-      }
-    }
-
-    // Explicit moderation bypass makes skipped uploads eligible.
-    const previous = process.env.ALLOW_UNMODERATED_FILES;
-    process.env.ALLOW_UNMODERATED_FILES = "true";
-    try {
-      const bypassStatus = await ctx.tHarley.query(
-        api.filesGateway.files.getFileStatuses,
-        { organizationId, fileIds: [tracked.fileId] },
-      );
-      expect(bypassStatus[0]?.eligible).toBe(true);
-      const bypassUrl = await ctx.tHarley.query(
-        api.filesGateway.files.getFileUrl,
-        { organizationId, fileId: tracked.fileId },
-      );
-      expect(typeof bypassUrl).toBe("string");
-    } finally {
-      if (previous === undefined) {
-        delete process.env.ALLOW_UNMODERATED_FILES;
-      } else {
-        process.env.ALLOW_UNMODERATED_FILES = previous;
-      }
-    }
-    const afterBypass = await ctx.tHarley.query(
-      api.filesGateway.files.getFileStatuses,
-      { organizationId, fileIds: [tracked.fileId] },
+    const pending = await insertModFile(ctx.t, harleyId, "pending", {
+      organizationId: orgId,
+    });
+    await expect(urlOf(ctx.tHarley, pending.fileId)).rejects.toThrow(
+      /moderation incomplete/,
     );
-    expect(afterBypass[0]?.eligible).toBe(false);
+    const flagged = await insertModFile(ctx.t, harleyId, "flagged", {
+      organizationId: orgId,
+    });
+    expect((await statusOf(ctx.tHarley, flagged.fileId))[0]?.eligible).toBe(
+      false,
+    );
+    await expect(urlOf(ctx.tHarley, flagged.fileId)).rejects.toThrow(
+      /content policies/,
+    );
+
+    await withEnv(
+      { VITE_ENV: "development", OPENAI_API_KEY: undefined },
+      async () => {
+        expect((await statusOf(ctx.tHarley, tracked.fileId))[0]?.eligible).toBe(
+          false,
+        );
+        await expect(urlOf(ctx.tHarley, tracked.fileId)).rejects.toThrow(
+          /moderation incomplete/,
+        );
+      },
+    );
+
+    await withEnv({ ALLOW_UNMODERATED_FILES: "true" }, async () => {
+      expect((await statusOf(ctx.tHarley, tracked.fileId))[0]?.eligible).toBe(
+        true,
+      );
+      expect(typeof (await urlOf(ctx.tHarley, tracked.fileId))).toBe("string");
+    });
+    expect((await statusOf(ctx.tHarley, tracked.fileId))[0]?.eligible).toBe(
+      false,
+    );
   });
 
   test("gateway claim errors via endpoints: ownership, org, idempotency, pending/flagged, skipped policy", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Claims Lab");
+    const orgId = await createOrg(ctx, "Claims Lab");
     const otherOrg = await createOrg(ctx, "Claims Other Org");
     const harleyId = await profileIdBySubject(ctx.t, "1");
+    const createRes = (name: string, fileId: Id<"fileRecords">) =>
+      ctx.tMaker.mutation(api.catalog.resources.createResource, {
+        organizationId: orgId,
+        name,
+        category: "room",
+        type: "space",
+        description: "main",
+        quantityTotal: 1,
+        imageFileIds: [fileId],
+      });
 
-    const resourceArgs = {
-      organizationId,
-      name: "Studio",
-      category: "room",
-      type: "space",
-      description: "main",
-      quantityTotal: 1,
-    };
-
-    // Clean file owned by maker, no org yet: claiming via resource adopts org.
     const ownerFile = await insertCleanFile(ctx.t, ctx.makerId, "owner.png");
-    const { resourceId } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
-      { ...resourceArgs, imageFileIds: [ownerFile.fileId] },
-    );
-    const claimed = await ctx.t.run((c) =>
-      c.db.get("fileRecords", ownerFile.fileId),
-    );
-    expect(claimed).toMatchObject({
+    const { resourceId } = await createRes("Studio", ownerFile.fileId);
+    expect(await getFile(ctx.t, ownerFile.fileId)).toMatchObject({
       status: "claimed",
       claimedByType: "catalogResource",
       claimedById: resourceId,
-      organizationId,
+      organizationId: orgId,
     });
-
-    // Re-claiming for the same entity is idempotent.
     await ctx.tMaker.mutation(api.catalog.resources.setResourceImages, {
-      organizationId,
+      organizationId: orgId,
       resourceId,
       imageFileIds: [ownerFile.fileId],
     });
-    // Re-claiming for a different entity is rejected.
-    await expect(
-      ctx.tMaker.mutation(api.catalog.resources.createResource, {
-        ...resourceArgs,
-        name: "Studio 2",
-        imageFileIds: [ownerFile.fileId],
-      }),
-    ).rejects.toThrow(/already been claimed/);
 
-    // Another user's clean file cannot be claimed by maker.
     const harleyFile = await insertCleanFile(ctx.t, harleyId, "harley.png");
-    await expect(
-      ctx.tMaker.mutation(api.catalog.resources.createResource, {
-        ...resourceArgs,
-        name: "Studio 3",
-        imageFileIds: [harleyFile.fileId],
-      }),
-    ).rejects.toThrow(/do not own/);
-
-    // File bound to another organization cannot be claimed.
     const otherOrgFile = await insertCleanFile(
       ctx.t,
       ctx.makerId,
       "other-org.png",
-      otherOrg,
+      { organizationId: otherOrg },
     );
-    await expect(
-      ctx.tMaker.mutation(api.catalog.resources.createResource, {
-        ...resourceArgs,
-        name: "Studio 4",
-        imageFileIds: [otherOrgFile.fileId],
-      }),
-    ).rejects.toThrow(/different organization/);
-
-    // Pending/flagged files fail closed.
-    const pending = await insertFileWithModeration(
-      ctx.t,
-      ctx.makerId,
-      "pending",
-    );
-    await expect(
-      ctx.tMaker.mutation(api.catalog.resources.createResource, {
-        ...resourceArgs,
-        name: "Studio 5",
-        imageFileIds: [pending.fileId],
-      }),
-    ).rejects.toThrow(/moderation pending/);
-    const flagged = await insertFileWithModeration(
-      ctx.t,
-      ctx.makerId,
-      "flagged",
-    );
-    await expect(
-      ctx.tMaker.mutation(api.catalog.resources.createResource, {
-        ...resourceArgs,
-        name: "Studio 6",
-        imageFileIds: [flagged.fileId],
-      }),
-    ).rejects.toThrow(/flagged/);
-
-    // Skipped moderation is refused unless bypass is enabled.
-    const skippedStorage = await ctx.t.run((c) =>
-      c.storage.store(new Blob(["skip"], { type: "image/png" })),
-    );
+    const pending = await insertModFile(ctx.t, ctx.makerId, "pending");
+    const flagged = await insertModFile(ctx.t, ctx.makerId, "flagged");
+    const skippedStorage = await storeBlob(ctx.t, "skip", "image/png");
     const skipped = await ctx.tMaker.action(
       api.filesGateway.files.trackUpload,
       {
-        organizationId,
+        organizationId: orgId,
         originalName: "skipped.png",
         upload: skippedStorage,
         size: 4,
         type: "image/png",
       },
     );
-    await expect(
-      ctx.tMaker.mutation(api.catalog.resources.createResource, {
-        ...resourceArgs,
-        name: "Studio 7",
-        imageFileIds: [skipped.fileId],
-      }),
-    ).rejects.toThrow(/moderation was skipped/);
 
-    const previous = process.env.ALLOW_UNMODERATED_FILES;
-    process.env.ALLOW_UNMODERATED_FILES = "true";
-    try {
-      const { resourceId: bypassResourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
-        {
-          ...resourceArgs,
-          name: "Studio 8",
-          imageFileIds: [skipped.fileId],
-        },
-      );
-      const record = await ctx.t.run((c) =>
-        c.db.get("fileRecords", skipped.fileId as Id<"fileRecords">),
-      );
-      expect(record).toMatchObject({
-        status: "claimed",
-        claimedById: bypassResourceId,
-      });
-    } finally {
-      if (previous === undefined) {
-        delete process.env.ALLOW_UNMODERATED_FILES;
-      } else {
-        process.env.ALLOW_UNMODERATED_FILES = previous;
-      }
+    for (const [name, fileId, err] of [
+      ["Studio 2", ownerFile.fileId, /already been claimed/],
+      ["Studio 3", harleyFile.fileId, /do not own/],
+      ["Studio 4", otherOrgFile.fileId, /different organization/],
+      ["Studio 5", pending.fileId, /moderation pending/],
+      ["Studio 6", flagged.fileId, /flagged/],
+      ["Studio 7", skipped.fileId, /moderation was skipped/],
+    ] as const) {
+      await expect(createRes(name, fileId)).rejects.toThrow(err);
     }
 
-    // Material image claim endpoint uses the same gateway contract.
+    await withEnv({ ALLOW_UNMODERATED_FILES: "true" }, async () => {
+      const { resourceId: bypassResId } = await createRes(
+        "Studio 8",
+        skipped.fileId as Id<"fileRecords">,
+      );
+      expect(
+        await getFile(ctx.t, skipped.fileId as Id<"fileRecords">),
+      ).toMatchObject({ status: "claimed", claimedById: bypassResId });
+    });
+
     const matFile = await insertCleanFile(ctx.t, ctx.makerId, "mat.png");
     const { materialId } = await ctx.tMaker.mutation(
       api.catalog.materials.createMaterial,
       {
-        organizationId,
+        organizationId: orgId,
         name: "Filament",
         category: "filament",
         unit: "g",
@@ -854,65 +585,46 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
         imageFileId: matFile.fileId,
       },
     );
-    const matRecord = await ctx.t.run((c) =>
-      c.db.get("fileRecords", matFile.fileId),
-    );
-    expect(matRecord).toMatchObject({
+    expect(await getFile(ctx.t, matFile.fileId)).toMatchObject({
       status: "claimed",
       claimedByType: "catalogMaterial",
       claimedById: materialId,
-      organizationId,
+      organizationId: orgId,
     });
   });
 
   test("profile pictures use gateway eligibility (clean served; pending/skipped/flagged null)", async () => {
     const ctx = await setupUsers();
-    ctx.tHarley = await bindSetupUser(
+    const orgId = await createOrg(ctx, "Profile Eligibility Lab");
+    await inviteAccept(
       ctx,
-      "1",
-      "Harley",
-      "delivered+harley@resend.dev",
-    );
-    const organizationId = await createOrg(ctx, "Profile Eligibility Lab");
-    await inviteMember(
-      ctx,
-      organizationId,
+      orgId,
       "delivered+harley@resend.dev",
       "member",
       ctx.tHarley,
     );
-    const clean = await insertFileWithModeration(ctx.t, ctx.makerId, "clean", {
-      organizationId,
+    const clean = await insertModFile(ctx.t, ctx.makerId, "clean", {
+      organizationId: orgId,
       status: "claimed",
     });
-    const pending = await insertFileWithModeration(
-      ctx.t,
-      ctx.makerId,
-      "pending",
-      { organizationId, status: "claimed" },
-    );
-    const skipped = await insertFileWithModeration(
-      ctx.t,
-      ctx.makerId,
-      "skipped",
-      { organizationId, status: "claimed" },
-    );
-    const flagged = await insertFileWithModeration(
-      ctx.t,
-      ctx.makerId,
-      "flagged",
-      { organizationId, status: "flagged" },
-    );
+    const pending = await insertModFile(ctx.t, ctx.makerId, "pending", {
+      organizationId: orgId,
+      status: "claimed",
+    });
+    const skipped = await insertModFile(ctx.t, ctx.makerId, "skipped", {
+      organizationId: orgId,
+      status: "claimed",
+    });
+    const flagged = await insertModFile(ctx.t, ctx.makerId, "flagged", {
+      organizationId: orgId,
+      status: "flagged",
+    });
 
-    const setPic = async (storageId: Id<"_storage">) => {
+    const setPic = async (profilePic: Id<"_storage">) => {
       await ctx.t.run((c) =>
-        c.db.patch("userProfile", ctx.makerId, { profilePic: storageId }),
+        c.db.patch("userProfile", ctx.makerId, { profilePic }),
       );
-      const profile = await ctx.tMaker.query(
-        api.identity.profiles.getMyProfile,
-        { organizationId },
-      );
-      return profile.profilePicUrl;
+      return (await myProfile(ctx.tMaker, orgId)).profilePicUrl;
     };
 
     expect(await setPic(clean.storageId)).toEqual(expect.any(String));
@@ -920,49 +632,37 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
     expect(await setPic(skipped.storageId)).toBeNull();
     expect(await setPic(flagged.storageId)).toBeNull();
 
-    const previousBypass = process.env.ALLOW_UNMODERATED_FILES;
-    process.env.ALLOW_UNMODERATED_FILES = "true";
-    try {
+    await withEnv({ ALLOW_UNMODERATED_FILES: "true" }, async () => {
       expect(await setPic(skipped.storageId)).toEqual(expect.any(String));
-      // Pending/flagged remain ineligible even with bypass.
       expect(await setPic(pending.storageId)).toBeNull();
       expect(await setPic(flagged.storageId)).toBeNull();
-    } finally {
-      if (previousBypass === undefined) {
-        delete process.env.ALLOW_UNMODERATED_FILES;
-      } else {
-        process.env.ALLOW_UNMODERATED_FILES = previousBypass;
-      }
-    }
+    });
   });
 
   test("cross-user idempotent event image re-claim succeeds for another staff editor", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Event Image Edit Lab");
-    const staff = await createExtraUser(
+    const orgId = await createOrg(ctx, "Event Image Edit Lab");
+    const staff = await createBaUser(
       ctx,
       "event-image-staff",
       "Event Image Staff",
       "eventimagestaff@example.test",
     );
-    await inviteMember(
+    await inviteAccept(
       ctx,
-      organizationId,
+      orgId,
       "eventimagestaff@example.test",
       "staff",
       staff.t,
     );
 
-    const image = await insertCleanFile(
-      ctx.t,
-      ctx.makerId,
-      "event.png",
-      organizationId,
-    );
+    const image = await insertCleanFile(ctx.t, ctx.makerId, "event.png", {
+      organizationId: orgId,
+    });
     const { eventTypeId } = await ctx.tMaker.mutation(
       api.events.eventTypes.createEventType,
       {
-        organizationId,
+        organizationId: orgId,
         name: "Image Workshop",
         slug: "image-workshop",
         description: "x",
@@ -972,39 +672,30 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
         imageFileIds: [image.fileId],
       },
     );
-    await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
-      organizationId,
-      eventTypeId,
-      name: "Image Workshop Renamed",
-    });
-    await staff.t.mutation(api.events.eventTypes.updateEventType, {
-      organizationId,
-      eventTypeId,
-      imageFileIds: [image.fileId],
-    });
-    const record = await ctx.t.run((c) =>
-      c.db.get("fileRecords", image.fileId),
-    );
-    expect(record).toMatchObject({
+    const updEvent = (
+      a: TestActor,
+      patch: { name?: string; imageFileIds?: Id<"fileRecords">[] },
+    ) =>
+      a.mutation(api.events.eventTypes.updateEventType, {
+        organizationId: orgId,
+        eventTypeId,
+        ...patch,
+      });
+
+    await updEvent(ctx.tMaker, { name: "Image Workshop Renamed" });
+    await updEvent(staff.t, { imageFileIds: [image.fileId] });
+    expect(await getFile(ctx.t, image.fileId)).toMatchObject({
       status: "claimed",
       claimedByType: "eventType",
       claimedById: eventTypeId,
-      organizationId,
+      organizationId: orgId,
     });
 
-    // A new unclaimed file uploaded by someone else is still rejected.
-    const foreign = await insertCleanFile(
-      ctx.t,
-      ctx.makerId,
-      "foreign.png",
-      organizationId,
-    );
+    const foreign = await insertCleanFile(ctx.t, ctx.makerId, "foreign.png", {
+      organizationId: orgId,
+    });
     await expect(
-      staff.t.mutation(api.events.eventTypes.updateEventType, {
-        organizationId,
-        eventTypeId,
-        imageFileIds: [foreign.fileId],
-      }),
+      updEvent(staff.t, { imageFileIds: [foreign.fileId] }),
     ).rejects.toThrow(/do not own/);
   });
 
@@ -1014,25 +705,22 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
     let limited = 0;
     for (let i = 0; i < 20; i++) {
       try {
-        const url = await ctx.tHarley.mutation(
-          api.filesGateway.files.generateUploadUrl,
-          {},
-        );
-        expect(typeof url).toBe("string");
+        expect(
+          typeof (await ctx.tHarley.mutation(
+            api.filesGateway.files.generateUploadUrl,
+            {},
+          )),
+        ).toBe("string");
         allowed++;
-      } catch (error) {
+      } catch (err) {
         limited++;
-        expect(String(error)).toMatch(/RateLimited|rate/i);
+        expect(String(err)).toMatch(/RateLimited|rate/i);
       }
     }
     expect(allowed).toBeGreaterThan(0);
     expect(limited).toBeGreaterThan(0);
 
-    // The uploadFiles bucket used by trackUpload is independent of the
-    // exhausted generateUploadUrl bucket.
-    const storageId = await ctx.t.run((c) =>
-      c.storage.store(new Blob(["upload"], { type: "image/png" })),
-    );
+    const storageId = await storeBlob(ctx.t, "upload", "image/png");
     const tracked = await ctx.tHarley.action(
       api.filesGateway.files.trackUpload,
       {
@@ -1047,28 +735,26 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
 
   test("validateTextContent action authz and bypass/no-key behavior", async () => {
     const ctx = await setupUsers();
-    ctx.tHarley = await bindSetupUser(
+    const orgId = await createOrg(ctx, "Moderation Lab");
+    await inviteAccept(
       ctx,
-      "1",
-      "Harley",
-      "delivered+harley@resend.dev",
-    );
-    const organizationId = await createOrg(ctx, "Moderation Lab");
-    await inviteMember(
-      ctx,
-      organizationId,
+      orgId,
       "delivered+harley@resend.dev",
       "member",
       ctx.tHarley,
     );
+    const val = (
+      a: TestActor | TestSetup["t"],
+      texts: string[],
+      organizationId?: Id<"organizations">,
+    ) =>
+      a.action(api.content.moderation.validateTextContent, {
+        ...(organizationId ? { organizationId } : {}),
+        texts,
+      });
 
-    await expect(
-      ctx.t.action(api.content.moderation.validateTextContent, {
-        texts: ["hello"],
-      }),
-    ).rejects.toThrow(/Unauthenticated/);
+    await expect(val(ctx.t, ["hello"])).rejects.toThrow(/Unauthenticated/);
 
-    // Zero-org accounts cannot use the preflight action.
     await ctx.t.run((c) =>
       c.db.insert("userProfile", {
         userId: "no-org-moderation",
@@ -1079,116 +765,73 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
         accountStatus: "active",
       }),
     );
-    const tNoOrg = ctx.t.withIdentity({
-      subject: "no-org-moderation",
-      name: "No Org",
-    });
     await expect(
-      tNoOrg.action(api.content.moderation.validateTextContent, {
-        texts: ["hello"],
-      }),
+      val(
+        ctx.t.withIdentity({ subject: "no-org-moderation", name: "No Org" }),
+        ["hello"],
+      ),
     ).rejects.toThrow(/Organization required/);
 
-    // Explicit bypass fixture for the success path and input-validation
-    // guards; fail-closed and explicit-flag behavior is tested below.
     await withEnv(
       { ALLOW_UNMODERATED_TEXT: "true", OPENAI_API_KEY: undefined },
       async () => {
-        const result = await ctx.tHarley.action(
-          api.content.moderation.validateTextContent,
-          {
-            organizationId,
-            texts: ["hello world", "  "],
-          },
-        );
-        expect(result).toEqual({ flagged: false, categories: "" });
-
-        // Input validation guards run before moderation bypass.
-        await expect(
-          ctx.tHarley.action(api.content.moderation.validateTextContent, {
-            organizationId,
-            texts: Array.from({ length: 51 }, (_, i) => `text ${i}`),
-          }),
-        ).rejects.toThrow(/at most 50/);
-        await expect(
-          ctx.tHarley.action(api.content.moderation.validateTextContent, {
-            organizationId,
-            texts: ["x".repeat(10_001)],
-          }),
-        ).rejects.toThrow(/at most 10000/);
-        await expect(
-          ctx.tHarley.action(api.content.moderation.validateTextContent, {
-            organizationId,
-            texts: Array.from({ length: 6 }, () => "y".repeat(9000)),
-          }),
-        ).rejects.toThrow(/at most 50000 characters in total/);
+        expect(await val(ctx.tHarley, ["hello world", "  "], orgId)).toEqual({
+          flagged: false,
+          categories: "",
+        });
+        for (const [texts, err] of [
+          [Array.from({ length: 51 }, (_, i) => `text ${i}`), /at most 50/],
+          [["x".repeat(10_001)], /at most 10000/],
+          [
+            Array.from({ length: 6 }, () => "y".repeat(9000)),
+            /at most 50000 characters in total/,
+          ],
+        ] as const) {
+          await expect(val(ctx.tHarley, [...texts], orgId)).rejects.toThrow(
+            err,
+          );
+        }
       },
     );
 
-    // Explicit text bypass mode returns unflagged quickly; the file flag does
-    // NOT bypass text moderation, and missing key fails closed.
-    const previousText = process.env.ALLOW_UNMODERATED_TEXT;
-    const previousFiles = process.env.ALLOW_UNMODERATED_FILES;
-    const previousKey = process.env.OPENAI_API_KEY;
-    try {
-      delete process.env.ALLOW_UNMODERATED_TEXT;
-      delete process.env.ALLOW_UNMODERATED_FILES;
-      delete process.env.OPENAI_API_KEY;
-      await expect(
-        ctx.tHarley.action(api.content.moderation.validateTextContent, {
-          organizationId,
-          texts: ["anything"],
-        }),
-      ).rejects.toThrow(/Text moderation is not configured/);
-      process.env.ALLOW_UNMODERATED_FILES = "true";
-      await expect(
-        ctx.tHarley.action(api.content.moderation.validateTextContent, {
-          organizationId,
-          texts: ["anything"],
-        }),
-      ).rejects.toThrow(/Text moderation is not configured/);
-      process.env.ALLOW_UNMODERATED_TEXT = "true";
-      const bypassed = await ctx.tHarley.action(
-        api.content.moderation.validateTextContent,
-        { organizationId, texts: ["anything"] },
-      );
-      expect(bypassed).toEqual({ flagged: false, categories: "" });
-    } finally {
-      if (previousText === undefined) {
-        delete process.env.ALLOW_UNMODERATED_TEXT;
-      } else {
-        process.env.ALLOW_UNMODERATED_TEXT = previousText;
-      }
-      if (previousFiles === undefined) {
-        delete process.env.ALLOW_UNMODERATED_FILES;
-      } else {
-        process.env.ALLOW_UNMODERATED_FILES = previousFiles;
-      }
-      if (previousKey === undefined) {
-        delete process.env.OPENAI_API_KEY;
-      } else {
-        process.env.OPENAI_API_KEY = previousKey;
-      }
-    }
+    await withEnv(
+      {
+        ALLOW_UNMODERATED_TEXT: undefined,
+        ALLOW_UNMODERATED_FILES: undefined,
+        OPENAI_API_KEY: undefined,
+      },
+      async () => {
+        await expect(val(ctx.tHarley, ["anything"], orgId)).rejects.toThrow(
+          /Text moderation is not configured/,
+        );
+        await withEnv({ ALLOW_UNMODERATED_FILES: "true" }, async () => {
+          await expect(val(ctx.tHarley, ["anything"], orgId)).rejects.toThrow(
+            /Text moderation is not configured/,
+          );
+        });
+        await withEnv({ ALLOW_UNMODERATED_TEXT: "true" }, async () => {
+          expect(await val(ctx.tHarley, ["anything"], orgId)).toEqual({
+            flagged: false,
+            categories: "",
+          });
+        });
+      },
+    );
 
-    // Suspended org membership rejects action context for an explicit org.
     const members = await ctx.tMaker.query(
       api.identity.memberships.listMembers,
-      { organizationId },
+      { organizationId: orgId },
     );
-    const harleyMembership = members.find(
+    const harleyMem = members.find(
       (m) => m.email === "delivered+harley@resend.dev",
     );
-    if (!harleyMembership) throw new Error("harley membership missing");
+    if (!harleyMem) throw new Error("harley membership missing");
     await ctx.tMaker.mutation(api.identity.memberships.suspendMember, {
-      organizationId,
-      membershipId: harleyMembership.membershipId,
+      organizationId: orgId,
+      membershipId: harleyMem.membershipId,
     });
-    await expect(
-      ctx.tHarley.action(api.content.moderation.validateTextContent, {
-        organizationId,
-        texts: ["hello"],
-      }),
-    ).rejects.toThrow(/suspended/);
+    await expect(val(ctx.tHarley, ["hello"], orgId)).rejects.toThrow(
+      /suspended/,
+    );
   });
 });

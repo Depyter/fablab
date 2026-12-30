@@ -22,23 +22,19 @@ const BOOKING_STATUS_LABELS = [
   ["rejected", "Rejected"],
   ["claimed", "Claimed"],
 ] as const;
-
 const NOTIFICATION_STATUS_LABELS = [
   ["pending", "Pending"],
   ["sent", "Sent"],
   ["deadLetter", "Dead letter"],
   ["cancelled", "Cancelled"],
 ] as const;
-
-function KpiCard({
-  label,
-  value,
-  sub,
-}: {
-  label: string;
-  value: string;
-  sub: string;
-}) {
+const KPI_KEYS = ["revenue", "bookings", "occurrences", "feedback"] as const;
+type KpiCardProps = { label: string; value: string; sub: string };
+type BreakdownProps = {
+  title: string;
+  items: Array<readonly [string, number]>;
+};
+function KpiCard({ label, value, sub }: KpiCardProps) {
   return (
     <Card size="sm">
       <CardHeader>
@@ -53,22 +49,34 @@ function KpiCard({
     </Card>
   );
 }
-
+function Breakdown({ title, items }: BreakdownProps) {
+  return (
+    <div className="grid gap-2">
+      <h3 className="text-xs font-medium text-muted-foreground">{title}</h3>
+      <div className="flex flex-wrap gap-1.5">
+        {items.map(([label, value]) => (
+          <Badge key={label} variant="outline">
+            {label}
+            <span className="tabular-nums">{value}</span>
+          </Badge>
+        ))}
+      </div>
+    </div>
+  );
+}
 export function KpiCards() {
   const summaryQuery = useQuery(
     convexQuery(api.reporting.exports.getOrgAnalyticsSummary, {}),
   );
-
   if (summaryQuery.isPending) {
     return (
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        {["revenue", "bookings", "occurrences", "feedback"].map((key) => (
+        {KPI_KEYS.map((key) => (
           <Skeleton key={key} className="h-28 w-full" />
         ))}
       </div>
     );
   }
-
   if (summaryQuery.isError) {
     return (
       <ErrorState
@@ -78,9 +86,7 @@ export function KpiCards() {
       />
     );
   }
-
   const summary = summaryQuery.data;
-
   return (
     <div className="grid gap-4">
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -109,7 +115,6 @@ export function KpiCards() {
           sub={plural(summary.feedbackCount, "response")}
         />
       </div>
-
       <Card size="sm">
         <CardHeader>
           <div className="flex flex-wrap items-center gap-2">
@@ -130,36 +135,20 @@ export function KpiCards() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <div className="grid gap-2">
-            <h3 className="text-xs font-medium text-muted-foreground">
-              Bookings by status
-            </h3>
-            <div className="flex flex-wrap gap-1.5">
-              {BOOKING_STATUS_LABELS.map(([status, label]) => (
-                <Badge key={status} variant="outline">
-                  {label}
-                  <span className="tabular-nums">
-                    {summary.bookingsByStatus[status]}
-                  </span>
-                </Badge>
-              ))}
-            </div>
-          </div>
-          <div className="grid gap-2">
-            <h3 className="text-xs font-medium text-muted-foreground">
-              Notifications by status
-            </h3>
-            <div className="flex flex-wrap gap-1.5">
-              {NOTIFICATION_STATUS_LABELS.map(([status, label]) => (
-                <Badge key={status} variant="outline">
-                  {label}
-                  <span className="tabular-nums">
-                    {summary.notificationsByStatus[status]}
-                  </span>
-                </Badge>
-              ))}
-            </div>
-          </div>
+          <Breakdown
+            title="Bookings by status"
+            items={BOOKING_STATUS_LABELS.map(([status, label]) => [
+              label,
+              summary.bookingsByStatus[status],
+            ])}
+          />
+          <Breakdown
+            title="Notifications by status"
+            items={NOTIFICATION_STATUS_LABELS.map(([status, label]) => [
+              label,
+              summary.notificationsByStatus[status],
+            ])}
+          />
         </CardContent>
       </Card>
     </div>

@@ -1,19 +1,6 @@
-// Bookings lifecycle domain service: owns the transition engine for every
-// booking status change (declarative workflows per booking kind, guard/actor
-// evaluation, payment-coverage checks, stock allocation/release/consumption,
-// occurrence seat sync, archive deadlines, outbox events, and audit). The
-// compatible ../lifecycle.ts module re-exports this API for existing
-// callers/tests.
-//
-// Cross-domain catalog material/stock reads and writes route through the
-// catalog service API; occurrence and registration access goes through the
-// events service barrel.
+// Bookings lifecycle domain service: transition engine for every booking
 import { ConvexError } from "convex/values";
-import {
-  canFitQuantity,
-  type QuantifiedWindow,
-} from "../../../shared/availability";
-import { MAX_WINDOW_DURATION_MS, MS_PER_DAY } from "../../../shared/primitives";
+import type { QuantifiedWindow } from "../../../shared/availability";
 import {
   buildWorkflow,
   evaluateTransition,
@@ -24,60 +11,50 @@ import type { MutationCtx } from "../../_generated/server";
 import {
   applyStockDelta,
   getMaterialById,
-  getResourceById,
   listStockMovementDocsByMaterial,
 } from "../../catalog/service";
 import {
   getOccurrenceById,
-  listOccurrenceDocsByOrgWindow,
   listRegistrationsForOccurrenceParticipant,
   syncOccurrenceSeat,
 } from "../../events/service";
-import { writeAudit } from "../../lib/audit";
 import {
   type Actor,
   actorEffectiveOrgRole,
   orgActorKindForRole,
 } from "../../lib/authz";
-import { emitDomainEvent } from "../../outbox/service";
-import { getBookingById } from "./bookingsManage";
-import {
-  listActiveBookingLinesForResourceWindow,
-  listBookingLineDocsByBooking,
-} from "./lines";
+import { emitBookingEvent, writeBookingAudit } from "./bookingAudit";
+import { listBookingLineDocsByBooking } from "./lines";
 import { sumRecordedPaymentsByBooking } from "./paymentMath";
+import {
+  assertNoOverlappingServiceJobLines,
+  assertResourceCapacityFits,
+  loadAvailableResource,
+  loadResourceOccupancy,
+} from "./resourceCapacity";
 
 const ARCHIVE_TERMINAL_STATUSES = new Set(["cancelled", "rejected", "claimed"]);
 const ARCHIVAL_DELAY_MS = 24 * 60 * 60 * 1000;
-const MAX_CAPACITY_WINDOWS = 1000;
-const MAX_OVERLAP_LINES = 1000;
-
-/** Booking kind discriminant from the bookings table. */
 export type BookingKind = Doc<"bookings">["kind"];
-
-/** Booking status discriminant from the bookings table. */
 export type BookingStatus = Doc<"bookings">["status"];
-
-/** Actor kinds understood by the booking workflow rules. */
 export type BookingActorKind =
   "owner" | "admin" | "staff" | "participant" | "system";
-
 const STAFF_ACTORS = ["staff", "admin", "owner"] as const;
-
-function rules(
-  spec: Array<
-    [
-      string,
-      Array<{ to: string; actors: ReadonlyArray<string>; guard?: string }>,
-    ]
-  >,
-): Record<
-  string,
-  Array<{ to: string; actors: ReadonlyArray<string>; guard?: string }>
-> {
-  return Object.fromEntries(spec);
+const STAFF_PARTICIPANT_ACTORS = [...STAFF_ACTORS, "participant"];
+type TransitionRule = {
+  to: string;
+  actors: ReadonlyArray<string>;
+  guard?: string;
+};
+function staffRule(to: string, guard?: string): TransitionRule {
+  return { to, actors: STAFF_ACTORS, ...(guard ? { guard } : {}) };
 }
-
+function participantRule(to: string): TransitionRule {
+  return { to, actors: STAFF_PARTICIPANT_ACTORS };
+}
+function systemRule(to: string): TransitionRule {
+  return { to, actors: ["system"] };
+}
 const ALL_STATES = [
   "pending",
   "approved",
@@ -87,9 +64,7 @@ const ALL_STATES = [
   "paid",
   "claimed",
 ] as const;
-
-/** Declarative lifecycle workflow for service-job bookings. */
-export const SERVICE_JOB_WORKFLOW: WorkflowDefinition = buildWorkflow({
+const SERVICE_JOB_WORKFLOW: WorkflowDefinition = buildWorkflow({
   id: "service-job",
   states: [...ALL_STATES],
   initial: "pending",
@@ -103,41 +78,23 @@ export const SERVICE_JOB_WORKFLOW: WorkflowDefinition = buildWorkflow({
     claimed: ["paid"],
   },
   paymentStates: ["completed", "paid", "claimed"],
-  transitionRules: rules([
-    [
-      "pending",
-      [
-        { to: "approved", actors: STAFF_ACTORS, guard: "makerAssigned" },
-        { to: "rejected", actors: STAFF_ACTORS },
-        { to: "cancelled", actors: [...STAFF_ACTORS, "participant"] },
-      ],
+  transitionRules: {
+    pending: [
+      staffRule("approved", "makerAssigned"),
+      staffRule("rejected"),
+      participantRule("cancelled"),
     ],
-    [
-      "approved",
-      [
-        { to: "pending", actors: STAFF_ACTORS },
-        { to: "completed", actors: STAFF_ACTORS },
-        { to: "cancelled", actors: [...STAFF_ACTORS, "participant"] },
-      ],
+    approved: [
+      staffRule("pending"),
+      staffRule("completed"),
+      participantRule("cancelled"),
     ],
-    [
-      "completed",
-      [
-        { to: "approved", actors: STAFF_ACTORS },
-        { to: "paid", actors: ["system"] },
-      ],
-    ],
-    [
-      "paid",
-      [
-        { to: "completed", actors: STAFF_ACTORS },
-        { to: "claimed", actors: [...STAFF_ACTORS, "participant"] },
-      ],
-    ],
-    ["claimed", [{ to: "paid", actors: STAFF_ACTORS }]],
-    ["rejected", [{ to: "pending", actors: STAFF_ACTORS }]],
-    ["cancelled", [{ to: "pending", actors: STAFF_ACTORS }]],
-  ]),
+    completed: [staffRule("approved"), systemRule("paid")],
+    paid: [staffRule("completed"), participantRule("claimed")],
+    claimed: [staffRule("paid")],
+    rejected: [staffRule("pending")],
+    cancelled: [staffRule("pending")],
+  },
   effects: {
     "pending->approved": ["stock.allocated", "notify-participant"],
     "pending->cancelled": [
@@ -157,9 +114,7 @@ export const SERVICE_JOB_WORKFLOW: WorkflowDefinition = buildWorkflow({
     rejected: ["release-resources"],
   },
 });
-
-/** Declarative lifecycle workflow for event bookings. */
-export const EVENT_WORKFLOW: WorkflowDefinition = buildWorkflow({
+const EVENT_WORKFLOW: WorkflowDefinition = buildWorkflow({
   id: "event-booking",
   states: [...ALL_STATES],
   initial: "pending",
@@ -173,41 +128,23 @@ export const EVENT_WORKFLOW: WorkflowDefinition = buildWorkflow({
     claimed: [],
   },
   paymentStates: ["approved", "paid", "completed"],
-  transitionRules: rules([
-    [
-      "pending",
-      [
-        { to: "approved", actors: STAFF_ACTORS },
-        { to: "rejected", actors: STAFF_ACTORS },
-        { to: "cancelled", actors: [...STAFF_ACTORS, "participant"] },
-      ],
+  transitionRules: {
+    pending: [
+      staffRule("approved"),
+      staffRule("rejected"),
+      participantRule("cancelled"),
     ],
-    [
-      "approved",
-      [
-        { to: "pending", actors: STAFF_ACTORS },
-        { to: "completed", actors: STAFF_ACTORS },
-        { to: "paid", actors: ["system"] },
-        { to: "cancelled", actors: [...STAFF_ACTORS, "participant"] },
-      ],
+    approved: [
+      staffRule("pending"),
+      staffRule("completed"),
+      systemRule("paid"),
+      participantRule("cancelled"),
     ],
-    [
-      "completed",
-      [
-        { to: "approved", actors: STAFF_ACTORS },
-        { to: "paid", actors: ["system"] },
-      ],
-    ],
-    [
-      "paid",
-      [
-        { to: "approved", actors: STAFF_ACTORS },
-        { to: "completed", actors: STAFF_ACTORS },
-      ],
-    ],
-    ["rejected", [{ to: "pending", actors: STAFF_ACTORS }]],
-    ["cancelled", [{ to: "pending", actors: STAFF_ACTORS }]],
-  ]),
+    completed: [staffRule("approved"), systemRule("paid")],
+    paid: [staffRule("approved"), staffRule("completed")],
+    rejected: [staffRule("pending")],
+    cancelled: [staffRule("pending")],
+  },
   effects: {
     "pending->approved": ["notify-participant"],
     "pending->cancelled": ["seat.released", "notify-participant"],
@@ -218,9 +155,7 @@ export const EVENT_WORKFLOW: WorkflowDefinition = buildWorkflow({
     rejected: ["release-resources"],
   },
 });
-
-/** Declarative lifecycle workflow for resource bookings. */
-export const RESOURCE_BOOKING_WORKFLOW: WorkflowDefinition = buildWorkflow({
+const RESOURCE_BOOKING_WORKFLOW: WorkflowDefinition = buildWorkflow({
   id: "resource-booking",
   states: ["pending", "approved", "rejected", "completed", "cancelled", "paid"],
   initial: "pending",
@@ -233,121 +168,79 @@ export const RESOURCE_BOOKING_WORKFLOW: WorkflowDefinition = buildWorkflow({
     paid: ["approved", "completed"],
   },
   paymentStates: ["approved", "paid"],
-  transitionRules: rules([
-    [
-      "pending",
-      [
-        { to: "approved", actors: STAFF_ACTORS },
-        { to: "rejected", actors: STAFF_ACTORS },
-        { to: "cancelled", actors: [...STAFF_ACTORS, "participant"] },
-      ],
+  transitionRules: {
+    pending: [
+      staffRule("approved"),
+      staffRule("rejected"),
+      participantRule("cancelled"),
     ],
-    [
-      "approved",
-      [
-        { to: "completed", actors: STAFF_ACTORS },
-        { to: "cancelled", actors: [...STAFF_ACTORS, "participant"] },
-        { to: "paid", actors: ["system"] },
-      ],
+    approved: [
+      staffRule("completed"),
+      participantRule("cancelled"),
+      systemRule("paid"),
     ],
-    [
-      "completed",
-      [
-        { to: "approved", actors: STAFF_ACTORS },
-        { to: "paid", actors: ["system"] },
-      ],
-    ],
-    [
-      "paid",
-      [
-        { to: "approved", actors: STAFF_ACTORS },
-        { to: "completed", actors: STAFF_ACTORS },
-      ],
-    ],
-    ["rejected", [{ to: "pending", actors: STAFF_ACTORS }]],
-    ["cancelled", [{ to: "pending", actors: STAFF_ACTORS }]],
-  ]),
-  effects: {
-    "pending->approved": ["notify-participant"],
+    completed: [staffRule("approved"), systemRule("paid")],
+    paid: [staffRule("approved"), staffRule("completed")],
+    rejected: [staffRule("pending")],
+    cancelled: [staffRule("pending")],
   },
+  effects: { "pending->approved": ["notify-participant"] },
   compensations: {
     cancelled: ["release-resources"],
     rejected: ["release-resources"],
   },
 });
-
-/** Lifecycle workflow definitions keyed by booking kind. */
 export const BOOKING_WORKFLOWS: Record<BookingKind, WorkflowDefinition> = {
   service_job: SERVICE_JOB_WORKFLOW,
   event: EVENT_WORKFLOW,
   resource_booking: RESOURCE_BOOKING_WORKFLOW,
 };
-
-/**
- * Resolve the workflow actor kind for an authenticated actor acting on a
- * booking. Participants acting on their own booking are always `participant`,
- * even when they also hold a staff role (least-privilege, blocks
- * self-approval).
- */
+function fail(message: string): never {
+  throw new ConvexError(message);
+}
 export function actorKindFor(
   actor: Pick<Actor, "profile" | "orgRole"> &
     Partial<Pick<Actor, "effectiveOrgRole" | "membership">>,
   booking: Pick<Doc<"bookings">, "participantProfileId">,
 ): BookingActorKind {
+  // Least privilege: self-participants are never staff even with staff roles.
   if (booking.participantProfileId === actor.profile._id) return "participant";
   return orgActorKindForRole(actorEffectiveOrgRole(actor));
 }
-
 async function totalPaidCents(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
 ): Promise<number> {
-  // Streamed recorded aggregate over the full by_booking history,
-  // organization-scoped; void/unverified rows are skipped in batches.
   return await sumRecordedPaymentsByBooking(ctx, {
     bookingId: booking._id,
     organizationId: booking.organizationId,
   });
 }
-
 const MAX_STOCK_REFERENCE_MOVEMENTS = 2000;
 const MAX_LIFE_CYCLE_LINES = 1000;
 const MAX_LIFE_CYCLE_LINE_MATERIALS = 1000;
-
-/**
- * Derive the next unique stock-movement reference for a booking material
- * allocation cycle. Cross-domain callers (booking line edits) should use this
- * service API instead of scanning stockMovements directly.
- */
 export async function stockReference(
   ctx: Pick<MutationCtx, "db">,
   materialId: Id<"catalogMaterials">,
   base: string,
 ): Promise<string> {
-  // Unique per allocation cycle: suffix with the count of prior movements
-  // already using this base reference for this material. The catalog service
-  // fails closed above 2000 movements; preserve the booking-specific error.
+  // Unique per allocation cycle: suffix with prior movements using this base.
   let prior: Array<Doc<"stockMovements">>;
   try {
     prior = await listStockMovementDocsByMaterial(ctx, { materialId });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (message.includes("Too many stock movements to list for material")) {
-      throw new ConvexError(
-        "Too many stock movements to allocate a booking stock reference",
-      );
+      fail("Too many stock movements to allocate a booking stock reference");
     }
     throw error;
   }
   if (prior.length > MAX_STOCK_REFERENCE_MOVEMENTS) {
-    throw new ConvexError(
-      "Too many stock movements to allocate a booking stock reference",
-    );
+    fail("Too many stock movements to allocate a booking stock reference");
   }
   const count = prior.filter((m) => m.referenceId?.startsWith(base)).length;
   return `${base}:${count}`;
 }
-
 async function loadLifecycleLines(
   ctx: Pick<MutationCtx, "db">,
   bookingId: Id<"bookings">,
@@ -357,11 +250,10 @@ async function loadLifecycleLines(
     .withIndex("by_booking", (q) => q.eq("bookingId", bookingId))
     .take(MAX_LIFE_CYCLE_LINES + 1);
   if (lines.length > MAX_LIFE_CYCLE_LINES) {
-    throw new ConvexError("Too many booking lines for lifecycle stock sync");
+    fail("Too many booking lines for lifecycle stock sync");
   }
   return lines;
 }
-
 async function loadLineMaterials(
   ctx: Pick<MutationCtx, "db">,
   lineId: Id<"bookingLines">,
@@ -371,13 +263,10 @@ async function loadLineMaterials(
     .withIndex("by_line", (q) => q.eq("bookingLineId", lineId))
     .take(MAX_LIFE_CYCLE_LINE_MATERIALS + 1);
   if (mats.length > MAX_LIFE_CYCLE_LINE_MATERIALS) {
-    throw new ConvexError(
-      "Too many booking line materials for lifecycle stock sync",
-    );
+    fail("Too many booking line materials for lifecycle stock sync");
   }
   return mats;
 }
-
 async function adjustBookingStock(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -394,13 +283,14 @@ async function adjustBookingStock(
         materialId: bm.materialId,
       });
       if (!material) {
-        if (mode === "allocate") {
-          throw new ConvexError("Booking material not found (deleted)");
-        }
+        if (mode === "allocate") fail("Booking material not found (deleted)");
         continue;
       }
-      const base = `booking:${booking._id}:material:${bm.materialId}`;
-      const finalRef = await stockReference(ctx, bm.materialId, base);
+      const finalRef = await stockReference(
+        ctx,
+        bm.materialId,
+        `booking:${booking._id}:material:${bm.materialId}`,
+      );
       const releasing = mode === "release";
       await applyStockDelta(ctx, {
         material,
@@ -412,7 +302,6 @@ async function adjustBookingStock(
     }
   }
 }
-
 interface ReactivationCapacityState {
   ctx: Pick<MutationCtx, "db">;
   booking: Doc<"bookings">;
@@ -420,144 +309,17 @@ interface ReactivationCapacityState {
   ownLineIds: ReadonlySet<Id<"bookingLines">>;
   occurrenceCreditUsed: Set<Id<"catalogResources">>;
   reactivatedByResource: Map<Id<"catalogResources">, QuantifiedWindow[]>;
-  ownerCache: Map<Id<"bookings">, Doc<"bookings"> | null>;
 }
-
-async function loadCachedBookingOwner(
-  ctx: Pick<MutationCtx, "db">,
-  organizationId: Id<"organizations">,
-  cache: Map<Id<"bookings">, Doc<"bookings"> | null>,
-  bookingId: Id<"bookings">,
-): Promise<Doc<"bookings"> | null> {
-  let owner = cache.get(bookingId);
-  if (owner === undefined) {
-    owner = await getBookingById(ctx, { bookingId, organizationId });
-    cache.set(bookingId, owner);
-  }
-  return owner;
-}
-
-async function quantifyActiveResourceLines(
-  state: ReactivationCapacityState,
-  args: {
-    resourceId: Id<"catalogResources">;
-    line: Doc<"bookingLines">;
-    ownedOccurrence: Doc<"occurrences"> | null;
-  },
-): Promise<Array<QuantifiedWindow>> {
-  const { ctx, booking, activeOccurrence, ownLineIds } = state;
-  const activeLines = await listActiveBookingLinesForResourceWindow(ctx, {
-    organizationId: booking.organizationId,
-    resourceId: args.resourceId,
-    rangeStart: args.line.startsAt - 32 * MS_PER_DAY,
-    rangeEndExclusive: args.line.endsAt,
-    excludeLineIds: ownLineIds,
-    limit: MAX_CAPACITY_WINDOWS,
-  });
-  if (activeLines.truncated) {
-    throw new ConvexError(
-      "Too many resource bookings to validate capacity for this window",
-    );
-  }
-  const quantified: Array<QuantifiedWindow> = [];
-  // One occurrence-owned unit is absorbed at most once per (bookingId,
-  // resourceId) within this capacity check, not per line.
-  const occurrenceCreditedBookings = new Set<Id<"bookings">>();
-  for (const existingLine of activeLines.rows) {
-    if (
-      existingLine.startsAt >= args.line.endsAt ||
-      existingLine.endsAt <= args.line.startsAt
-    ) {
-      continue;
-    }
-    if (
-      args.ownedOccurrence &&
-      activeOccurrence &&
-      existingLine.quantity > 0 &&
-      !occurrenceCreditedBookings.has(existingLine.bookingId)
-    ) {
-      const owner = await loadCachedBookingOwner(
-        ctx,
-        booking.organizationId,
-        state.ownerCache,
-        existingLine.bookingId,
-      );
-      if (
-        owner?.occurrenceId === args.ownedOccurrence._id &&
-        existingLine.startsAt === args.ownedOccurrence.startsAt &&
-        existingLine.endsAt === args.ownedOccurrence.endsAt
-      ) {
-        occurrenceCreditedBookings.add(existingLine.bookingId);
-        const excess = existingLine.quantity - 1;
-        if (excess > 0) {
-          quantified.push({
-            startTime: existingLine.startsAt,
-            endTime: existingLine.endsAt,
-            quantity: excess,
-          });
-        }
-        continue;
-      }
-    }
-    quantified.push({
-      startTime: existingLine.startsAt,
-      endTime: existingLine.endsAt,
-      quantity: existingLine.quantity,
-    });
-  }
-  return quantified;
-}
-
-async function quantifyScheduledOccurrences(
-  ctx: Pick<MutationCtx, "db">,
-  booking: Doc<"bookings">,
-  args: { resourceId: Id<"catalogResources">; line: Doc<"bookingLines"> },
-): Promise<Array<QuantifiedWindow>> {
-  const occurrenceScan = await listOccurrenceDocsByOrgWindow(ctx, {
-    organizationId: booking.organizationId,
-    rangeStart: args.line.startsAt - 32 * MS_PER_DAY,
-    rangeEndExclusive: args.line.endsAt,
-    limit: MAX_CAPACITY_WINDOWS,
-  });
-  if (occurrenceScan.truncated) {
-    throw new ConvexError(
-      "Too many occurrence windows to validate resource capacity",
-    );
-  }
-  const windows: Array<QuantifiedWindow> = [];
-  for (const occ of occurrenceScan.rows) {
-    if (
-      occ.status === "scheduled" &&
-      occ.resourceIds.includes(args.resourceId) &&
-      occ.startsAt < args.line.endsAt &&
-      args.line.startsAt < occ.endsAt
-    ) {
-      windows.push({
-        startTime: occ.startsAt,
-        endTime: occ.endsAt,
-        quantity: 1,
-      });
-    }
-  }
-  return windows;
-}
-
 async function validateReactivatedLineCapacity(
   state: ReactivationCapacityState,
   line: Doc<"bookingLines">,
   resourceId: Id<"catalogResources">,
 ): Promise<void> {
   const { ctx, booking, activeOccurrence } = state;
-  const resource = await getResourceById(ctx, {
+  const resource = await loadAvailableResource(ctx, {
     organizationId: booking.organizationId,
     resourceId,
   });
-  if (!resource) {
-    throw new ConvexError("Resource not found in this organization");
-  }
-  if (resource.status !== "available") {
-    throw new ConvexError(`Resource ${resource.name} is ${resource.status}`);
-  }
   const ownedOccurrence =
     activeOccurrence?.resourceIds.includes(resource._id) &&
     line.startsAt === activeOccurrence.startsAt &&
@@ -569,37 +331,35 @@ async function validateReactivatedLineCapacity(
     occurrenceOwnsResource && !state.occurrenceCreditUsed.has(resource._id)
       ? 1
       : 0;
-  if (credit > 0) {
-    state.occurrenceCreditUsed.add(resource._id);
-  }
+  if (credit > 0) state.occurrenceCreditUsed.add(resource._id);
   const unitsToValidate = Math.max(0, line.quantity - credit);
   if (!occurrenceOwnsResource || unitsToValidate > 0) {
-    const activeWindows = await quantifyActiveResourceLines(state, {
+    const occupancy = await loadResourceOccupancy(ctx, {
+      organizationId: booking.organizationId,
       resourceId: resource._id,
-      line,
-      ownedOccurrence,
+      windowStart: line.startsAt,
+      windowEnd: line.endsAt,
+      excludeLineIds: state.ownLineIds,
+      ownedOccurrence:
+        ownedOccurrence !== null
+          ? {
+              _id: ownedOccurrence._id,
+              startsAt: ownedOccurrence.startsAt,
+              endsAt: ownedOccurrence.endsAt,
+            }
+          : null,
     });
-    const occurrenceWindows = await quantifyScheduledOccurrences(ctx, booking, {
-      resourceId: resource._id,
-      line,
-    });
-    const quantified: Array<QuantifiedWindow> = [
-      ...activeWindows,
-      ...(state.reactivatedByResource.get(resource._id) ?? []),
-      ...occurrenceWindows,
-    ];
-    if (
-      !canFitQuantity(
-        quantified,
-        { startTime: line.startsAt, endTime: line.endsAt },
-        unitsToValidate,
-        resource.quantityTotal,
-      )
-    ) {
-      throw new ConvexError(
-        `Resource ${resource.name} is over capacity for the requested window`,
-      );
-    }
+    assertResourceCapacityFits(
+      resource,
+      [
+        ...occupancy.lines,
+        ...(state.reactivatedByResource.get(resource._id) ?? []),
+        ...occupancy.occurrences,
+      ],
+      line.startsAt,
+      line.endsAt,
+      unitsToValidate,
+    );
   }
   const windows = state.reactivatedByResource.get(resource._id) ?? [];
   windows.push({
@@ -609,7 +369,6 @@ async function validateReactivatedLineCapacity(
   });
   state.reactivatedByResource.set(resource._id, windows);
 }
-
 function isServiceJobTimeLine(
   booking: Doc<"bookings">,
   line: Doc<"bookingLines">,
@@ -622,51 +381,6 @@ function isServiceJobTimeLine(
         (line.unitName !== "unit" || line.rateCents > 0)))
   );
 }
-
-async function assertNoOverlappingServiceJobLines(
-  state: ReactivationCapacityState,
-  line: Doc<"bookingLines">,
-): Promise<void> {
-  const { ctx, booking } = state;
-  const candidateLines = await ctx.db
-    .query("bookingLines")
-    .withIndex("by_org_start", (q) =>
-      q
-        .eq("organizationId", booking.organizationId)
-        .gte("startsAt", line.startsAt - MAX_WINDOW_DURATION_MS)
-        .lt("startsAt", line.endsAt),
-    )
-    .take(MAX_OVERLAP_LINES + 1);
-  if (candidateLines.length > MAX_OVERLAP_LINES) {
-    throw new ConvexError(
-      "Too many booking lines in this window to verify availability",
-    );
-  }
-  for (const other of candidateLines) {
-    if (other.organizationId !== booking.organizationId) continue;
-    if (other.bookingId === booking._id) continue;
-    if (other.startsAt >= line.endsAt || other.endsAt <= line.startsAt) {
-      continue;
-    }
-    const owner = await loadCachedBookingOwner(
-      ctx,
-      booking.organizationId,
-      state.ownerCache,
-      other.bookingId,
-    );
-    if (
-      !owner ||
-      owner.organizationId !== booking.organizationId ||
-      owner.eventTypeId !== booking.eventTypeId ||
-      owner.status === "cancelled" ||
-      owner.status === "rejected"
-    ) {
-      continue;
-    }
-    throw new ConvexError("This timeslot is already booked.");
-  }
-}
-
 async function assertReactivationCapacity(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -676,7 +390,7 @@ async function assertReactivationCapacity(
     organizationId: booking.organizationId,
   });
   if (linesScan.truncated) {
-    throw new ConvexError("Too many booking lines to reactivate booking");
+    fail("Too many booking lines to reactivate booking");
   }
   const scheduledOccurrence = booking.occurrenceId
     ? await getOccurrenceById(ctx, {
@@ -692,19 +406,25 @@ async function assertReactivationCapacity(
     ownLineIds: new Set(linesScan.rows.map((line) => line._id)),
     occurrenceCreditUsed: new Set(),
     reactivatedByResource: new Map(),
-    ownerCache: new Map(),
   };
   for (const line of linesScan.rows) {
     if (line.resourceId !== undefined) {
       await validateReactivatedLineCapacity(state, line, line.resourceId);
     }
-    if (isServiceJobTimeLine(booking, line)) {
-      await assertNoOverlappingServiceJobLines(state, line);
+    if (
+      isServiceJobTimeLine(booking, line) &&
+      booking.eventTypeId !== undefined
+    ) {
+      await assertNoOverlappingServiceJobLines(ctx, {
+        organizationId: booking.organizationId,
+        eventTypeId: booking.eventTypeId,
+        startTime: line.startsAt,
+        endTime: line.endsAt,
+        excludeBookingId: booking._id,
+      });
     }
   }
 }
-
-/** Inputs for {@link transitionBooking}. */
 export interface TransitionBookingArgs {
   booking: Doc<"bookings">;
   to: BookingStatus;
@@ -713,15 +433,12 @@ export interface TransitionBookingArgs {
   actorIsOrgAdmin?: boolean;
   knownTotalPaidCents?: number;
 }
-
-/** Result of {@link transitionBooking}. */
 export interface TransitionBookingResult {
   from: BookingStatus;
   to: BookingStatus;
   changed: boolean;
   registrationStatus: string | null;
 }
-
 function assertTransitionAllowed(
   booking: Doc<"bookings">,
   args: TransitionBookingArgs,
@@ -732,9 +449,7 @@ function assertTransitionAllowed(
     to === "approved" &&
     args.actorProfileId === booking.participantProfileId
   ) {
-    throw new ConvexError(
-      "Forbidden: participants cannot approve their own booking",
-    );
+    fail("Forbidden: participants cannot approve their own booking");
   }
   const assignedStaffExists =
     !!booking.assignedStaffProfileId &&
@@ -746,25 +461,21 @@ function assertTransitionAllowed(
     args.actorIsOrgAdmin === true ||
     args.actorKind === "owner" ||
     args.actorKind === "admin";
-  const guards = {
-    // Assignment is a precondition: an assigned staff member must exist and
-    // must not be the participant. Owner/admin org roles may approve bookings
-    // assigned to another staff member; staff only when they are the assignee.
-    makerAssigned: assignedStaffExists && (actorIsAssignee || actorIsOrgAdmin),
-  };
   const evaluation = evaluateTransition(def, {
     from: booking.status,
     to,
     actor: args.actorKind,
-    guards,
+    guards: {
+      makerAssigned:
+        assignedStaffExists && (actorIsAssignee || actorIsOrgAdmin),
+    },
   });
   if (!evaluation.allowed) {
-    throw new ConvexError(
+    fail(
       `Invalid transition ${booking.status} -> ${to}: ${evaluation.reasons.join(",")}`,
     );
   }
 }
-
 async function assertPaidTransitionCoverage(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -773,11 +484,8 @@ async function assertPaidTransitionCoverage(
 ): Promise<void> {
   if (to !== "paid" || booking.totalCents <= 0) return;
   const paid = args.knownTotalPaidCents ?? (await totalPaidCents(ctx, booking));
-  if (paid < booking.totalCents) {
-    throw new ConvexError("Booking is not fully paid");
-  }
+  if (paid < booking.totalCents) fail("Booking is not fully paid");
 }
-
 async function applyTransitionStock(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -794,7 +502,6 @@ async function applyTransitionStock(
   }
   return stockAllocated;
 }
-
 async function syncTransitionOccurrenceSeat(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -811,21 +518,18 @@ async function syncTransitionOccurrenceSeat(
   }
   return null;
 }
-
 const HELD_SEAT_STATUSES: ReadonlySet<string> = new Set([
   "registered",
   "confirmed",
   "checkedIn",
   "attended",
 ]);
-
 const SEAT_CHECKED_TRANSITIONS: ReadonlySet<BookingStatus> = new Set([
   "approved",
   "paid",
   "completed",
   "claimed",
 ]);
-
 async function resolveTransitionOccurrenceSeat(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -839,17 +543,13 @@ async function resolveTransitionOccurrenceSeat(
     organizationId: booking.organizationId,
     occurrenceId: booking.occurrenceId,
   });
-  if (occurrence?.status === "completed") {
-    // Completed occurrences are historical: non-attending registrations must
-    // not deadlock terminal or payment transitions.
-    return null;
-  }
+  // Completed occurrences are historical: non-attending registrations must
+  // not deadlock terminal or payment transitions.
+  if (occurrence?.status === "completed") return null;
   const regs = await listRegistrationsForOccurrenceParticipant(ctx, {
     occurrenceId: booking.occurrenceId,
     participantProfileId: booking.participantProfileId,
   });
-  // Only registrations linked to this booking (or legacy unlinked rows) count
-  // as this booking's seat; another booking's registration is never borrowed.
   const seat = regs.find(
     (registration) =>
       registration.status !== "cancelled" &&
@@ -857,13 +557,12 @@ async function resolveTransitionOccurrenceSeat(
         registration.bookingId === booking._id),
   );
   if (!seat || !HELD_SEAT_STATUSES.has(seat.status)) {
-    throw new ConvexError(
+    fail(
       "Booking does not hold a seat for its occurrence (waitlisted or no registration)",
     );
   }
   return seat.status;
 }
-
 async function commitBookingTransition(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -875,8 +574,7 @@ async function commitBookingTransition(
   },
 ): Promise<void> {
   const { from, to } = args;
-  // Entering completed from a non-paid state consumes allocated stock
-  // permanently; refund reversals from paid must never mark stock consumed.
+  // Entering completed from non-paid consumes stock; paid reversals never do.
   const finalStockAllocated = to === "completed" ? false : args.stockAllocated;
   const consumesStock = to === "completed" && from !== "paid";
   const entersTerminal = ARCHIVE_TERMINAL_STATUSES.has(to);
@@ -891,32 +589,32 @@ async function commitBookingTransition(
         ? { archivalDeadline: undefined }
         : {}),
   });
-  await emitDomainEvent(ctx, {
-    organizationId: booking.organizationId,
-    aggregateType: "booking",
-    aggregateId: booking._id,
-    eventType: "booking.statusChanged",
-    payload: { bookingId: booking._id, from, to, kind: booking.kind },
-  });
+  await emitBookingEvent(
+    ctx,
+    booking.organizationId,
+    booking._id,
+    "booking.statusChanged",
+    { bookingId: booking._id, from, to, kind: booking.kind },
+  );
   if (to === "cancelled") {
-    await emitDomainEvent(ctx, {
-      organizationId: booking.organizationId,
-      aggregateType: "booking",
-      aggregateId: booking._id,
-      eventType: "booking.cancelled",
-      payload: { bookingId: booking._id, from },
-    });
+    await emitBookingEvent(
+      ctx,
+      booking.organizationId,
+      booking._id,
+      "booking.cancelled",
+      { bookingId: booking._id, from },
+    );
   }
-  await writeAudit(ctx, {
-    organizationId: booking.organizationId,
-    actorProfileId: args.actorProfileId,
-    action: "booking.statusChanged",
-    targetType: "booking",
-    targetId: booking._id,
-    details: `${from}->${to}`,
-  });
+  await writeBookingAudit(
+    ctx,
+    booking.organizationId,
+    args.actorProfileId,
+    "booking.statusChanged",
+    "booking",
+    booking._id,
+    `${from}->${to}`,
+  );
 }
-
 async function maybeAutoAdvancePrepaid(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -953,20 +651,6 @@ async function maybeAutoAdvancePrepaid(
     registrationStatus: paidResult.registrationStatus,
   };
 }
-
-/**
- * Apply a single booking lifecycle transition in the caller's write
- * transaction. Validates workflow actor/guard rules (including the
- * self-approval block and staff assignment guard), payment coverage for
- * `paid`, allocates/releases stock, syncs occurrence seats through the events
- * service helpers (linking newly created registrations to the booking),
- * clears consumed stock on completion, schedules archival, emits outbox
- * events, writes an audit row, and auto-advances prepaid bookings to `paid`
- * when the new status allows the system transition.
- *
- * Cross-domain callers (bookings endpoints, payments, outbox, occurrence
- * cancellation) should use this service API.
- */
 export async function transitionBooking(
   ctx: Pick<MutationCtx, "db">,
   args: TransitionBookingArgs,
@@ -982,8 +666,7 @@ export async function transitionBooking(
   if (from === "cancelled" || from === "rejected") {
     await assertReactivationCapacity(ctx, booking);
   }
-  // Stock is allocated at APPROVAL for service jobs only; reactivation to
-  // pending does not allocate. Seat release applies to every kind.
+  // Stock allocates at APPROVAL for service jobs only; seats release for all.
   const approving = from === "pending" && to === "approved";
   const allocating =
     booking.kind === "service_job" && approving && !booking.stockConsumed;

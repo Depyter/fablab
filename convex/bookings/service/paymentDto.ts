@@ -1,25 +1,15 @@
 // Shared payment DTO projection: resolves gateway proof-file references
-// without ever exposing raw storage IDs, and decorates the recorder name.
-// Compatibility entrypoint ../paymentDto.ts re-exports these helpers; file
-// resolution and recorder lookup route through the files-gateway and identity
-// service APIs.
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
 import { resolveFileRefForStorageId } from "../../filesGateway/service";
 import { getProfileById } from "../../identity/service";
 
-type FileResolveCtx = {
-  db: QueryCtx["db"];
-  storage: QueryCtx["storage"];
-};
-
+type FileResolveCtx = { db: QueryCtx["db"]; storage: QueryCtx["storage"] };
 export type ResolvedFileRef = NonNullable<
   Awaited<ReturnType<typeof resolveFileRefForStorageId>>
 >;
-
 /** Proof-file DTO: gateway-resolved metadata without the raw storage id. */
 export type PaymentProofFileDto = Omit<ResolvedFileRef, "storageId">;
-
 function isEligibleFileRef(
   ref: ResolvedFileRef | null,
 ): ref is ResolvedFileRef {
@@ -31,13 +21,8 @@ function isEligibleFileRef(
     ref.url.length > 0
   );
 }
-
-/**
- * Resolve proof-file storage ids through the files gateway and project them to
- * privacy-safe DTOs (flagged/unresolvable refs omitted, deduped by file id,
- * raw storage id stripped). Order follows first appearance of eligible rows.
- */
-export async function resolveProofFiles(
+/** Resolve proof-file storage ids through the files gateway and project them to privacy-safe DTOs (flagged/unresolvable omitted, deduped, st... */
+async function resolveProofFiles(
   ctx: FileResolveCtx,
   storageIds: Array<Id<"_storage">>,
   expectedOrganizationId?: Id<"organizations">,
@@ -66,12 +51,8 @@ export async function resolveProofFiles(
       moderationStatus: ref.moderationStatus,
     });
   }
-  return {
-    proofFileIds: proofFiles.map((ref) => ref.fileId),
-    proofFiles,
-  };
+  return { proofFileIds: proofFiles.map((ref) => ref.fileId), proofFiles };
 }
-
 export interface PaymentDto {
   _id: Id<"payments">;
   organizationId: Id<"organizations">;
@@ -91,11 +72,7 @@ export interface PaymentDto {
   createdAt: number;
   _creationTime: number;
 }
-
-/**
- * Build the privacy-safe payment DTO: resolve proof files through the
- * gateway, strip raw storage ids, and resolve the recorder's display name.
- */
+/** Build the privacy-safe payment DTO: resolve proof files through the gateway, strip raw storage ids, and resolve the recorder's display name. */
 export async function buildPaymentDto(
   ctx: FileResolveCtx,
   payment: Doc<"payments">,

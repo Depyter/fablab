@@ -23,15 +23,13 @@ function rng(seed: number) {
     return s / 2 ** 32;
   };
 }
-
 describe("labTime", () => {
   it("Manila midnight boundary: 16:00Z is already the next lab day", () => {
-    const ts = Date.parse("2026-05-01T16:30:00Z"); // 00:30 Manila, May 2
+    const ts = Date.parse("2026-05-01T16:30:00Z");
     expect(labDayKey(ts)).toBe("2026-05-02");
     expect(startOfLabDay(ts)).toBe(parseLabDayKey("2026-05-02"));
-    expect(labWeekday(ts)).toBe(6); // Saturday
+    expect(labWeekday(ts)).toBe(6);
   });
-
   it("round-trips day keys and adds days across months", () => {
     expect(labDayKey(parseLabDayKey("2026-01-31"))).toBe("2026-01-31");
     expect(labDayKey(addLabDays(parseLabDayKey("2026-01-31"), 1))).toBe(
@@ -41,49 +39,27 @@ describe("labTime", () => {
       "2026-04-30",
     );
   });
-
   it("regression: rejects invalid calendar dates instead of rolling over", () => {
     for (const invalid of [
-      "2026-02-30",
-      "2026-02-29",
-      "2026-13-01",
-      "2026-00-10",
-      "2026-04-31",
-      "2026-01-00",
-      "2026-01-32",
-      "0099-02-29",
-      "1900-02-29",
-      "2026-5-02",
-      "20260502",
+      "2026-02-30 2026-02-29 2026-13-01 2026-00-10 2026-04-31 2026-01-00",
+      "2026-01-32 0099-02-29 1900-02-29 2026-5-02 20260502",
       "2026-05-02T00:00:00Z",
       "",
-    ]) {
+    ].flatMap((s) => s.split(" "))) {
       expect(() => parseLabDayKey(invalid), invalid).toThrow(
         /Invalid lab day key/,
       );
     }
   });
-
   it("round-trips valid keys incl. years 0000-0099 (no 1900-offset quirk)", () => {
     const valid = [
-      "0000-01-01",
-      "0000-02-29",
-      "0004-02-29",
-      "0096-02-29",
-      "0099-02-28",
-      "0099-12-31",
-      "0100-01-01",
-      "0400-02-29",
-      "2000-02-29",
-      "2024-02-29",
-      "2026-12-31",
-      "9999-12-31",
-    ];
+      "0000-01-01 0000-02-29 0004-02-29 0096-02-29 0099-02-28 0099-12-31",
+      "0100-01-01 0400-02-29 2000-02-29 2024-02-29 2026-12-31 9999-12-31",
+    ].flatMap((s) => s.split(" "));
     for (const key of valid) {
       expect(labDayKey(parseLabDayKey(key)), key).toBe(key);
       expect(startOfLabDay(parseLabDayKey(key)), key).toBe(parseLabDayKey(key));
     }
-    // Property: every Feb-29 in years 0000-0099 round-trips iff leap.
     for (let year = 0; year <= 99; year++) {
       const key = `${String(year).padStart(4, "0")}-02-29`;
       const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
@@ -100,24 +76,20 @@ describe("labTime", () => {
       "0100-01-01",
     );
   });
-
   it("rejects invalid timestamps with a clear Error (not raw RangeError/NaN)", () => {
-    const bad = [
+    for (const ts of [
       Number.NaN,
       Number.POSITIVE_INFINITY,
       Number.NEGATIVE_INFINITY,
       1.5,
       Number.MAX_SAFE_INTEGER + 1,
       8_640_000_000_000_001,
-    ];
-    for (const ts of bad) {
+    ]) {
       expect(() => startOfLabDay(ts)).toThrow(/safe-integer epoch-ms/);
       expect(() => labDayKey(ts)).toThrow(/safe-integer epoch-ms/);
       expect(() => labDayBounds(ts)).toThrow(/safe-integer epoch-ms/);
       expect(() => labWeekday(ts)).toThrow(/safe-integer epoch-ms/);
     }
-    // Safe-integer inputs whose lab-shifted instant leaves Date range fail
-    // closed instead of leaking toISOString's RangeError.
     expect(() => labDayKey(8_640_000_000_000_000)).toThrow(
       /outside the supported Date range/,
     );
@@ -128,7 +100,6 @@ describe("labTime", () => {
       /days must be a safe integer/,
     );
   });
-
   it("property: bounds contain ts, are exactly one day, weekday matches key", () => {
     const rand = rng(42);
     for (let i = 0; i < 5000; i++) {
@@ -144,19 +115,21 @@ describe("labTime", () => {
     }
   });
 });
-
 describe("workflow", () => {
   it("workshop graph spot checks", () => {
     const w = getWorkflow("WORKSHOP");
-    expect(isValidTransition(w, "pending", "approved")).toBe(true);
-    expect(isValidTransition(w, "pending", "paid")).toBe(false);
-    expect(isValidTransition(w, "paid", "claimed")).toBe(false);
-    expect(isValidTransition(w, "claimed", "paid")).toBe(false);
-    expect(isValidTransition(w, "cancelled", "pending")).toBe(true);
+    for (const [from, to, expected] of [
+      ["pending", "approved", true],
+      ["pending", "paid", false],
+      ["paid", "claimed", false],
+      ["claimed", "paid", false],
+      ["cancelled", "pending", true],
+    ] as const) {
+      expect(isValidTransition(w, from, to)).toBe(expected);
+    }
     expect(isPayableStatus(w, "approved")).toBe(true);
     expect(isPayableStatus(w, "pending")).toBe(false);
   });
-
   it("fabrication graph spot checks", () => {
     const w = getWorkflow("FABRICATION");
     expect(w.approvalRequiresMaker).toBe(true);
@@ -166,7 +139,6 @@ describe("workflow", () => {
     expect(isPayableStatus(w, "completed")).toBe(true);
     expect(isPayableStatus(w, "approved")).toBe(false);
   });
-
   it("labels fall back to defaults; unknown type throws (no silent fallback)", () => {
     expect(getStatusLabel(getWorkflow("WORKSHOP"), "approved")).toBe(
       "Confirmed",
@@ -175,7 +147,6 @@ describe("workflow", () => {
     expect(getStatusLabel(getWorkflow("FABRICATION"), "paid")).toBe("Claim");
     expect(() => getWorkflow("NOPE")).toThrow(/Unknown project type/);
   });
-
   it("property: every transition target is a known status, graphs are total", () => {
     const all = Object.keys(WORKFLOWS.WORKSHOP.transitions) as Array<
       keyof typeof WORKFLOWS.WORKSHOP.transitions
@@ -188,7 +159,6 @@ describe("workflow", () => {
     }
   });
 });
-
 describe("pricing (centavos)", () => {
   it("workshop: flat amount, self-service waives it", () => {
     const svc = { type: "WORKSHOP" as const, amountCents: 50_000 };
@@ -208,7 +178,6 @@ describe("pricing (centavos)", () => {
       }).totalCents,
     ).toBe(50_123);
   });
-
   it("fabrication: setup + time (rounded) + materials, variant + fallback", () => {
     const svc = {
       type: "FABRICATION" as const,
@@ -221,27 +190,28 @@ describe("pricing (centavos)", () => {
       servicePricing: svc,
       bookingDurationMinutes: 90,
     });
-    expect(base.timeCostCents).toBe(45_000);
-    expect(base.totalCents).toBe(60_000);
-    const variant = derivePricing({
-      servicePricing: svc,
-      pricingVariant: "UP",
-      bookingDurationMinutes: 60,
-    });
-    expect(variant.totalCents).toBe(30_000);
-    const unknown = derivePricing({
-      servicePricing: svc,
-      pricingVariant: "NOPE",
-      bookingDurationMinutes: 60,
-    });
-    expect(unknown.totalCents).toBe(base.totalCents - 15_000); // falls back to base rates
-    const rounding = derivePricing({
-      servicePricing: { ...svc, variants: undefined },
-      bookingDurationMinutes: 40,
-    });
-    expect(rounding.timeCostCents).toBe(20_000); // 40min * ₱300/hr = ₱200 exactly
+    expect(base).toMatchObject({ timeCostCents: 45_000, totalCents: 60_000 });
+    expect(
+      derivePricing({
+        servicePricing: svc,
+        pricingVariant: "UP",
+        bookingDurationMinutes: 60,
+      }).totalCents,
+    ).toBe(30_000);
+    expect(
+      derivePricing({
+        servicePricing: svc,
+        pricingVariant: "NOPE",
+        bookingDurationMinutes: 60,
+      }).totalCents,
+    ).toBe(base.totalCents - 15_000);
+    expect(
+      derivePricing({
+        servicePricing: { ...svc, variants: undefined },
+        bookingDurationMinutes: 40,
+      }).timeCostCents,
+    ).toBe(20_000);
   });
-
   it("rejects bad money and unknown units instead of silently mispricing", () => {
     expect(() => derivePricing({ materialCostCents: -1 })).toThrow(
       /minor units/,
@@ -258,7 +228,6 @@ describe("pricing (centavos)", () => {
     ).toThrow(/Unknown time unit/);
     expect(unitToMinutes("day")).toBe(1440);
   });
-
   it("exact round-half-up time cost and variant unitName overrides", () => {
     const svc = {
       type: "FABRICATION" as const,
@@ -266,23 +235,18 @@ describe("pricing (centavos)", () => {
       unitName: "hour" as const,
       timeRateCents: 150,
     };
-    expect(
-      derivePricing({ servicePricing: svc, bookingDurationMinutes: 11 })
-        .timeCostCents,
-    ).toBe(28);
-    expect(
-      derivePricing({
-        servicePricing: { ...svc, timeRateCents: 90 },
-        bookingDurationMinutes: 21,
-      }).timeCostCents,
-    ).toBe(32);
-    expect(
-      derivePricing({
-        servicePricing: { ...svc, timeRateCents: 1 },
-        bookingDurationMinutes: 30,
-      }).timeCostCents,
-    ).toBe(1); // exact 0.5 cent rounds half-up
-
+    for (const [rate, minutes, expected] of [
+      [150, 11, 28],
+      [90, 21, 32],
+      [1, 30, 1],
+    ] as const) {
+      expect(
+        derivePricing({
+          servicePricing: { ...svc, timeRateCents: rate },
+          bookingDurationMinutes: minutes,
+        }).timeCostCents,
+      ).toBe(expected);
+    }
     const withUnits = {
       ...svc,
       variants: [
@@ -300,28 +264,29 @@ describe("pricing (centavos)", () => {
         },
       ],
     };
-    const perMinute = derivePricing({
-      servicePricing: withUnits,
-      pricingVariant: "min",
-      bookingDurationMinutes: 11,
-    });
-    expect(perMinute).toMatchObject({
+    expect(
+      derivePricing({
+        servicePricing: withUnits,
+        pricingVariant: "min",
+        bookingDurationMinutes: 11,
+      }),
+    ).toMatchObject({
       setupFeeCents: 500,
       timeCostCents: 1650,
       totalCents: 2150,
       unitName: "minute",
     });
-    const perDay = derivePricing({
-      servicePricing: withUnits,
-      pricingVariant: "day",
-      bookingDurationMinutes: 60,
-    });
-    expect(perDay).toMatchObject({
+    expect(
+      derivePricing({
+        servicePricing: withUnits,
+        pricingVariant: "day",
+        bookingDurationMinutes: 60,
+      }),
+    ).toMatchObject({
       setupFeeCents: 1000,
       timeCostCents: 4167,
       unitName: "day",
     });
-
     expect(() =>
       derivePricing({
         servicePricing: { ...svc, timeRateCents: 100 },
@@ -329,40 +294,38 @@ describe("pricing (centavos)", () => {
       }),
     ).toThrow(/whole milliseconds/);
   });
-
   it("throws on unsafe integer overflow in setup+time+materials totals", () => {
     const maxSafe = Number.MAX_SAFE_INTEGER;
-    expect(() =>
-      derivePricing({
-        servicePricing: {
-          type: "FABRICATION",
-          setupFeeCents: maxSafe,
-          unitName: "hour",
-          timeRateCents: 1,
-        },
-        bookingDurationMinutes: 60,
-        materialCostCents: 1,
-      }),
-    ).toThrow(/safe integer/);
-    expect(() =>
-      derivePricing({
-        servicePricing: { type: "WORKSHOP", amountCents: maxSafe },
-        serviceType: "full-service",
-        materialCostCents: 1,
-      }),
-    ).toThrow(/safe integer/);
-    expect(() =>
-      derivePricing({
-        servicePricing: {
-          type: "FABRICATION",
-          setupFeeCents: 0,
-          unitName: "minute",
-          timeRateCents: maxSafe,
-        },
-        bookingDurationMinutes: 2,
-      }),
-    ).toThrow(/safe integer/);
-    // Self-service waives the setup fee, so a huge base amount is not summed.
+    const overflowing: Array<() => unknown> = [
+      () =>
+        derivePricing({
+          servicePricing: {
+            type: "FABRICATION",
+            setupFeeCents: maxSafe,
+            unitName: "hour",
+            timeRateCents: 1,
+          },
+          bookingDurationMinutes: 60,
+          materialCostCents: 1,
+        }),
+      () =>
+        derivePricing({
+          servicePricing: { type: "WORKSHOP", amountCents: maxSafe },
+          serviceType: "full-service",
+          materialCostCents: 1,
+        }),
+      () =>
+        derivePricing({
+          servicePricing: {
+            type: "FABRICATION",
+            setupFeeCents: 0,
+            unitName: "minute",
+            timeRateCents: maxSafe,
+          },
+          bookingDurationMinutes: 2,
+        }),
+    ];
+    for (const run of overflowing) expect(run).toThrow(/safe integer/);
     expect(
       derivePricing({
         servicePricing: { type: "WORKSHOP", amountCents: maxSafe },
@@ -370,7 +333,6 @@ describe("pricing (centavos)", () => {
       }).totalCents,
     ).toBe(0);
   });
-
   it("property: total always equals setup+time+materials and components are >= 0 integers", () => {
     const rand = rng(7);
     for (let i = 0; i < 5000; i++) {
@@ -400,23 +362,17 @@ describe("pricing (centavos)", () => {
     }
   });
 });
-
 describe("availability", () => {
   it("half-open overlap: touching intervals do not conflict", () => {
-    expect(
-      overlaps({ startTime: 10, endTime: 20 }, { startTime: 20, endTime: 30 }),
-    ).toBe(false);
-    expect(
-      overlaps({ startTime: 10, endTime: 20 }, { startTime: 19, endTime: 30 }),
-    ).toBe(true);
-    expect(
-      overlaps({ startTime: 10, endTime: 20 }, { startTime: 0, endTime: 10 }),
-    ).toBe(false);
-    expect(
-      overlaps({ startTime: 10, endTime: 20 }, { startTime: 12, endTime: 13 }),
-    ).toBe(true);
+    for (const [a, b, expected] of [
+      [{ startTime: 10, endTime: 20 }, { startTime: 20, endTime: 30 }, false],
+      [{ startTime: 10, endTime: 20 }, { startTime: 19, endTime: 30 }, true],
+      [{ startTime: 10, endTime: 20 }, { startTime: 0, endTime: 10 }, false],
+      [{ startTime: 10, endTime: 20 }, { startTime: 12, endTime: 13 }, true],
+    ] as const) {
+      expect(overlaps(a, b)).toBe(expected);
+    }
   });
-
   it("weekday gate", () => {
     expect(isWeekdayAllowed(6, undefined)).toBe(true);
     expect(isWeekdayAllowed(6, [])).toBe(true);

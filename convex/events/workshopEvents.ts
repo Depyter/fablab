@@ -1,6 +1,3 @@
-// Staff/member workshop schedule view over generic occurrences + bookings.
-// Thin endpoint: authz + args validators; table access and domain logic live
-// in service/workshopEvents.ts.
 import { v } from "convex/values";
 import {
   actorIsStaffTier,

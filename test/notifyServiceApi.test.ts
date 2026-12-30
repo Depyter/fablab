@@ -11,6 +11,7 @@ import {
   listNotificationsForOrg,
 } from "../convex/notify/service";
 import { processEmailEvent } from "../convex/notify/service/emailEvents";
+import { insertNotification, insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
@@ -19,61 +20,19 @@ type ReminderStatus = Doc<"reminders">["status"];
 
 const BASE_TIME = 1_800_000_000_000;
 
-async function insertOrg(ctx: Ctx, name: string): Promise<Id<"organizations">> {
-  return await ctx.t.run((c) =>
-    c.db.insert("organizations", {
-      name,
-      slug: name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
-      timeZone: "Asia/Manila",
-      currency: "PHP",
-      status: "active",
-    }),
-  );
-}
+const seedNotif = (ctx: Ctx, args: Parameters<typeof insertNotification>[1]) =>
+  insertNotification(ctx, {
+    recipientProfileId: ctx.harleyId,
+    eventType: "outbox.event",
+    subject: "Subject line",
+    body: "<p>Secret body</p>",
+    payload: JSON.stringify({ bookingTitle: "Secret payload" }),
+    fireAt: BASE_TIME,
+    nextAttemptAt: BASE_TIME,
+    ...args,
+  });
 
-async function insertNotification(
-  ctx: Ctx,
-  args: {
-    organizationId: Id<"organizations">;
-    recipientProfileId?: Id<"userProfile">;
-    status: NotificationStatus;
-    templateKey: string;
-    aggregateType?: string;
-    aggregateId?: string;
-    idempotencyKey: string;
-    attempts?: number;
-    lastError?: string;
-    sentAt?: number;
-  },
-): Promise<Id<"notifications">> {
-  return await ctx.t.run((c) =>
-    c.db.insert("notifications", {
-      organizationId: args.organizationId,
-      recipientProfileId: args.recipientProfileId ?? ctx.harleyId,
-      channel: "email",
-      templateKey: args.templateKey,
-      eventType: "outbox.event",
-      ...(args.aggregateType !== undefined
-        ? { aggregateType: args.aggregateType }
-        : {}),
-      ...(args.aggregateId !== undefined
-        ? { aggregateId: args.aggregateId }
-        : {}),
-      subject: "Subject line",
-      body: "<p>Secret body</p>",
-      payload: JSON.stringify({ bookingTitle: "Secret payload" }),
-      status: args.status,
-      idempotencyKey: args.idempotencyKey,
-      fireAt: BASE_TIME,
-      nextAttemptAt: BASE_TIME,
-      attempts: args.attempts ?? (args.status === "pending" ? 0 : 1),
-      ...(args.lastError !== undefined ? { lastError: args.lastError } : {}),
-      ...(args.sentAt !== undefined ? { sentAt: args.sentAt } : {}),
-    }),
-  );
-}
-
-async function insertReminder(
+const seedReminder = (
   ctx: Ctx,
   args: {
     organizationId: Id<"organizations">;
@@ -83,26 +42,23 @@ async function insertReminder(
     idempotencyKey: string;
     lastError?: string;
   },
-): Promise<Id<"reminders">> {
-  return await ctx.t.run((c) =>
+) =>
+  ctx.t.run((c) =>
     c.db.insert("reminders", {
-      organizationId: args.organizationId,
+      ...args,
       recipientProfileId: ctx.harleyId,
-      aggregateType: args.aggregateType,
-      aggregateId: args.aggregateId,
       reminderKey: "booking.upcoming",
       referenceTime: BASE_TIME,
       offsetMinutesBefore: 60,
       fireAt: BASE_TIME - 60_000,
       channel: "email",
-      status: args.status,
-      idempotencyKey: args.idempotencyKey,
       context: JSON.stringify({ bookingTitle: "Reminder" }),
       attempts: 0,
-      ...(args.lastError !== undefined ? { lastError: args.lastError } : {}),
     }),
   );
-}
+
+const auditsOf = (ctx: Ctx) =>
+  ctx.t.run((c) => c.db.query("auditEvents").collect());
 
 describe("notify service API additions", () => {
   test("dead-letter failure projection is org-scoped, bounded, truncated, and privacy-safe", async () => {
@@ -110,162 +66,124 @@ describe("notify service API additions", () => {
     const orgA = await insertOrg(ctx, "Notify Failure Org A");
     const orgB = await insertOrg(ctx, "Notify Failure Org B");
 
-    const deadIds = [
-      await insertNotification(ctx, {
+    const deadIds = await Promise.all(
+      (
+        [
+          ["booking.created", "failure-a-1", 5, "first failure"],
+          ["booking.cancelled", "failure-a-2", 4, "second failure"],
+          ["reminder.upcoming", "failure-a-3", 5, "third failure"],
+        ] as const
+      ).map(([templateKey, idempotencyKey, attempts, lastError]) =>
+        seedNotif(ctx, {
+          organizationId: orgA,
+          status: "deadLetter",
+          templateKey,
+          idempotencyKey,
+          attempts,
+          lastError,
+        }),
+      ),
+    );
+    for (const [status, idempotencyKey] of [
+      ["pending", "failure-a-pending"],
+      ["sent", "failure-a-sent"],
+      ["cancelled", "failure-a-cancelled"],
+    ] as const) {
+      await seedNotif(ctx, {
         organizationId: orgA,
+        status,
+        templateKey: "booking.created",
+        idempotencyKey,
+      });
+    }
+    for (const [idempotencyKey, lastError] of [
+      ["failure-b-1", "other org failure"],
+      ["failure-b-2", "other org failure 2"],
+    ] as const) {
+      await seedNotif(ctx, {
+        organizationId: orgB,
         status: "deadLetter",
         templateKey: "booking.created",
-        idempotencyKey: "failure-a-1",
+        idempotencyKey,
         attempts: 5,
-        lastError: "first failure",
-      }),
-      await insertNotification(ctx, {
-        organizationId: orgA,
-        status: "deadLetter",
-        templateKey: "booking.cancelled",
-        idempotencyKey: "failure-a-2",
-        attempts: 4,
-        lastError: "second failure",
-      }),
-      await insertNotification(ctx, {
-        organizationId: orgA,
-        status: "deadLetter",
-        templateKey: "reminder.upcoming",
-        idempotencyKey: "failure-a-3",
-        attempts: 5,
-        lastError: "third failure",
-      }),
-    ];
-    await insertNotification(ctx, {
-      organizationId: orgA,
-      status: "pending",
-      templateKey: "booking.created",
-      idempotencyKey: "failure-a-pending",
-    });
-    await insertNotification(ctx, {
-      organizationId: orgA,
-      status: "sent",
-      templateKey: "booking.created",
-      idempotencyKey: "failure-a-sent",
-    });
-    await insertNotification(ctx, {
-      organizationId: orgA,
-      status: "cancelled",
-      templateKey: "booking.created",
-      idempotencyKey: "failure-a-cancelled",
-    });
-    await insertNotification(ctx, {
-      organizationId: orgB,
-      status: "deadLetter",
-      templateKey: "booking.created",
-      idempotencyKey: "failure-b-1",
-      attempts: 5,
-      lastError: "other org failure",
-    });
-    await insertNotification(ctx, {
-      organizationId: orgB,
-      status: "deadLetter",
-      templateKey: "booking.created",
-      idempotencyKey: "failure-b-2",
-      attempts: 5,
-      lastError: "other org failure 2",
-    });
+        lastError,
+      });
+    }
 
-    const full = await ctx.t.run((c) =>
-      listNotificationFailureProjectionForOrg(c, {
-        organizationId: orgA,
-        limit: 100,
-        recentLimit: 2,
-        now: BASE_TIME,
-      }),
-    );
+    const listFailures = (
+      args: Parameters<typeof listNotificationFailureProjectionForOrg>[1],
+    ) => ctx.t.run((c) => listNotificationFailureProjectionForOrg(c, args));
+
+    const full = await listFailures({
+      organizationId: orgA,
+      limit: 100,
+      recentLimit: 2,
+      now: BASE_TIME,
+    });
     expect(full.count).toBe(3);
     expect(full.items).toHaveLength(3);
     expect(full.recent).toHaveLength(2);
     expect(full.truncated).toBe(false);
-    expect(full.items.map((entry) => entry.notificationId).sort()).toEqual(
+    expect(full.items.map((e) => e.notificationId).sort()).toEqual(
       [...deadIds].sort(),
     );
     for (const entry of full.items) {
       expect(entry.channel).toBe("email");
       expect(entry.lastError).toMatch(/failure/);
       expect(typeof entry.createdAt).toBe("number");
-      expect("payload" in entry).toBe(false);
-      expect("body" in entry).toBe(false);
-      expect("idempotencyKey" in entry).toBe(false);
-      expect("recipientProfileId" in entry).toBe(false);
+      for (const secret of [
+        "payload",
+        "body",
+        "idempotencyKey",
+        "recipientProfileId",
+      ]) {
+        expect(secret in entry).toBe(false);
+      }
     }
 
-    const bounded = await ctx.t.run((c) =>
-      listNotificationFailureProjectionForOrg(c, {
-        organizationId: orgA,
-        limit: 2,
-        recentLimit: 1,
-      }),
-    );
-    expect(bounded.count).toBe(2);
+    const bounded = await listFailures({
+      organizationId: orgA,
+      limit: 2,
+      recentLimit: 1,
+    });
+    expect(bounded).toMatchObject({
+      count: 2,
+      truncated: true,
+      recent: [bounded.items[0]],
+    });
     expect(bounded.items).toHaveLength(2);
-    expect(bounded.recent).toEqual([bounded.items[0]]);
-    expect(bounded.truncated).toBe(true);
 
-    const defaultRecent = await ctx.t.run((c) =>
-      listNotificationFailureProjectionForOrg(c, {
-        organizationId: orgA,
-        limit: 2,
-      }),
-    );
+    const defaultRecent = await listFailures({
+      organizationId: orgA,
+      limit: 2,
+    });
     expect(defaultRecent.recent).toHaveLength(2);
-    expect(defaultRecent.count).toBe(2);
-    expect(defaultRecent.truncated).toBe(true);
+    expect(defaultRecent).toMatchObject({ count: 2, truncated: true });
 
-    const exact = await ctx.t.run((c) =>
-      listNotificationFailureProjectionForOrg(c, {
-        organizationId: orgA,
-        limit: 3,
-        recentLimit: 3,
-      }),
-    );
-    expect(exact.count).toBe(3);
+    const exact = await listFailures({
+      organizationId: orgA,
+      limit: 3,
+      recentLimit: 3,
+    });
+    expect(exact).toMatchObject({ count: 3, truncated: false });
     expect(exact.recent).toHaveLength(3);
-    expect(exact.truncated).toBe(false);
 
-    const otherOrg = await ctx.t.run((c) =>
-      listNotificationFailureProjectionForOrg(c, {
-        organizationId: orgB,
-        limit: 10,
-      }),
-    );
+    const otherOrg = await listFailures({ organizationId: orgB, limit: 10 });
     expect(otherOrg.count).toBe(2);
-    expect(
-      otherOrg.items.every((entry) => entry.lastError?.startsWith("other")),
-    ).toBe(true);
+    expect(otherOrg.items.every((e) => e.lastError?.startsWith("other"))).toBe(
+      true,
+    );
 
     for (const badLimit of [0, 201, 1.5, Number.NaN]) {
       await expect(
-        ctx.t.run((c) =>
-          listNotificationFailureProjectionForOrg(c, {
-            organizationId: orgA,
-            limit: badLimit,
-          }),
-        ),
+        listFailures({ organizationId: orgA, limit: badLimit }),
       ).rejects.toThrow(/limit must be an integer in \[1, 200\]/);
     }
     await expect(
-      ctx.t.run((c) =>
-        listNotificationFailureProjectionForOrg(c, {
-          organizationId: orgA,
-          limit: 2,
-          recentLimit: 3,
-        }),
-      ),
+      listFailures({ organizationId: orgA, limit: 2, recentLimit: 3 }),
     ).rejects.toThrow(/recentLimit must be an integer in \[1, 2\]/);
     await expect(
-      ctx.t.run((c) =>
-        listNotificationFailureProjectionForOrg(c, {
-          organizationId: orgA,
-          now: 1.5,
-        }),
-      ),
+      listFailures({ organizationId: orgA, now: 1.5 }),
     ).rejects.toThrow(/now must be a safe-integer epoch-ms timestamp/);
   });
 
@@ -274,16 +192,15 @@ describe("notify service API additions", () => {
     const orgA = await insertOrg(ctx, "Notify Counts Org A");
     const orgB = await insertOrg(ctx, "Notify Counts Org B");
 
-    const fixture: Array<[NotificationStatus, number]> = [
+    let seq = 0;
+    for (const [status, count] of [
       ["pending", 2],
       ["sent", 3],
       ["deadLetter", 1],
       ["cancelled", 4],
-    ];
-    let seq = 0;
-    for (const [status, count] of fixture) {
+    ] as Array<[NotificationStatus, number]>) {
       for (let i = 0; i < count; i++) {
-        await insertNotification(ctx, {
+        await seedNotif(ctx, {
           organizationId: orgA,
           status,
           templateKey: "booking.created",
@@ -292,48 +209,39 @@ describe("notify service API additions", () => {
         });
       }
     }
-    await insertNotification(ctx, {
-      organizationId: orgB,
-      status: "sent",
-      templateKey: "booking.created",
-      idempotencyKey: "counts-b-1",
-    });
-    await insertNotification(ctx, {
-      organizationId: orgB,
-      status: "pending",
-      templateKey: "booking.created",
-      idempotencyKey: "counts-b-2",
-    });
+    for (const [status, idempotencyKey] of [
+      ["sent", "counts-b-1"],
+      ["pending", "counts-b-2"],
+    ] as const) {
+      await seedNotif(ctx, {
+        organizationId: orgB,
+        status,
+        templateKey: "booking.created",
+        idempotencyKey,
+      });
+    }
 
-    const full = await ctx.t.run((c) =>
-      getNotificationStatusCountsForOrg(c, { organizationId: orgA }),
-    );
-    expect(full).toEqual({
+    const getCounts = (
+      args: Parameters<typeof getNotificationStatusCountsForOrg>[1],
+    ) => ctx.t.run((c) => getNotificationStatusCountsForOrg(c, args));
+
+    expect(await getCounts({ organizationId: orgA })).toEqual({
       counts: { pending: 2, sent: 3, deadLetter: 1, cancelled: 4 },
       total: 10,
       truncated: false,
     });
 
-    const truncated = await ctx.t.run((c) =>
-      getNotificationStatusCountsForOrg(c, {
-        organizationId: orgA,
-        limit: 4,
-      }),
+    const truncated = await getCounts({ organizationId: orgA, limit: 4 });
+    expect(truncated).toMatchObject({ total: 4, truncated: true });
+    expect(Object.values(truncated.counts).reduce((sum, v) => sum + v, 0)).toBe(
+      4,
     );
-    expect(truncated.total).toBe(4);
-    expect(truncated.truncated).toBe(true);
-    expect(
-      Object.values(truncated.counts).reduce((sum, value) => sum + value, 0),
-    ).toBe(4);
     expect(truncated.counts.pending).toBeLessThanOrEqual(2);
     expect(truncated.counts.sent).toBeLessThanOrEqual(3);
     expect(truncated.counts.deadLetter).toBeLessThanOrEqual(1);
     expect(truncated.counts.cancelled).toBeLessThanOrEqual(4);
 
-    const otherOrg = await ctx.t.run((c) =>
-      getNotificationStatusCountsForOrg(c, { organizationId: orgB }),
-    );
-    expect(otherOrg).toEqual({
+    expect(await getCounts({ organizationId: orgB })).toEqual({
       counts: { pending: 1, sent: 1, deadLetter: 0, cancelled: 0 },
       total: 2,
       truncated: false,
@@ -351,12 +259,7 @@ describe("notify service API additions", () => {
 
     for (const badLimit of [0, 2001, 2.5]) {
       await expect(
-        ctx.t.run((c) =>
-          getNotificationStatusCountsForOrg(c, {
-            organizationId: orgA,
-            limit: badLimit,
-          }),
-        ),
+        getCounts({ organizationId: orgA, limit: badLimit }),
       ).rejects.toThrow(/limit must be an integer in \[1, 2000\]/);
     }
   });
@@ -366,77 +269,67 @@ describe("notify service API additions", () => {
     const orgA = await insertOrg(ctx, "Notify Cancel Org A");
     const orgB = await insertOrg(ctx, "Notify Cancel Org B");
 
-    const cancelCancelled = await insertNotification(ctx, {
-      organizationId: orgA,
-      status: "pending",
-      templateKey: "booking.cancelled",
-      aggregateType: "booking",
-      aggregateId: "agg-1",
-      idempotencyKey: "cancel-1",
-    });
-    const cancelStatusChanged = await insertNotification(ctx, {
-      organizationId: orgA,
-      status: "pending",
-      templateKey: "booking.statusChanged",
-      aggregateType: "booking",
-      aggregateId: "agg-1",
-      idempotencyKey: "cancel-2",
-    });
-    const untouchedCreated = await insertNotification(ctx, {
-      organizationId: orgA,
-      status: "pending",
-      templateKey: "booking.created",
-      aggregateType: "booking",
-      aggregateId: "agg-1",
-      idempotencyKey: "cancel-3",
-    });
-    const untouchedSent = await insertNotification(ctx, {
-      organizationId: orgA,
-      status: "sent",
-      templateKey: "booking.cancelled",
-      aggregateType: "booking",
-      aggregateId: "agg-1",
-      idempotencyKey: "cancel-4",
-    });
-    const untouchedOtherAggregate = await insertNotification(ctx, {
-      organizationId: orgA,
-      status: "pending",
-      templateKey: "booking.cancelled",
-      aggregateType: "booking",
-      aggregateId: "agg-2",
-      idempotencyKey: "cancel-5",
-    });
-    const untouchedOtherOrg = await insertNotification(ctx, {
-      organizationId: orgB,
-      status: "pending",
-      templateKey: "booking.cancelled",
-      aggregateType: "booking",
-      aggregateId: "agg-1",
-      idempotencyKey: "cancel-6",
-    });
+    const [
+      cancelCancelled,
+      cancelStatusChanged,
+      untouchedCreated,
+      untouchedSent,
+      untouchedOtherAgg,
+      untouchedOtherOrg,
+    ] = await Promise.all(
+      (
+        [
+          [orgA, "pending", "booking.cancelled", "agg-1", "cancel-1"],
+          [orgA, "pending", "booking.statusChanged", "agg-1", "cancel-2"],
+          [orgA, "pending", "booking.created", "agg-1", "cancel-3"],
+          [orgA, "sent", "booking.cancelled", "agg-1", "cancel-4"],
+          [orgA, "pending", "booking.cancelled", "agg-2", "cancel-5"],
+          [orgB, "pending", "booking.cancelled", "agg-1", "cancel-6"],
+        ] as const
+      ).map(
+        ([organizationId, status, templateKey, aggregateId, idempotencyKey]) =>
+          seedNotif(ctx, {
+            organizationId,
+            status,
+            templateKey,
+            aggregateType: "booking",
+            aggregateId,
+            idempotencyKey,
+          }),
+      ),
+    );
+    if (
+      !cancelCancelled ||
+      !cancelStatusChanged ||
+      !untouchedCreated ||
+      !untouchedSent ||
+      !untouchedOtherAgg ||
+      !untouchedOtherOrg
+    ) {
+      throw new Error("failed to seed notifications");
+    }
 
-    const cancelled = await ctx.t.run((c) =>
-      cancelPendingNotificationsForAggregate(c, {
+    const cancelPending = (
+      args: Parameters<typeof cancelPendingNotificationsForAggregate>[1],
+    ) => ctx.t.run((c) => cancelPendingNotificationsForAggregate(c, args));
+
+    expect(
+      await cancelPending({
         organizationId: orgA,
         aggregateType: "booking",
         aggregateId: "agg-1",
         templateKeys: ["booking.cancelled", "booking.statusChanged"],
         reason: "  stale booking status  ",
       }),
-    );
-    expect(cancelled).toBe(2);
+    ).toBe(2);
 
     const rows = await ctx.t.run(async (c) => ({
       cancelCancelled: await c.db.get("notifications", cancelCancelled),
       cancelStatusChanged: await c.db.get("notifications", cancelStatusChanged),
       untouchedCreated: await c.db.get("notifications", untouchedCreated),
       untouchedSent: await c.db.get("notifications", untouchedSent),
-      untouchedOtherAggregate: await c.db.get(
-        "notifications",
-        untouchedOtherAggregate,
-      ),
+      untouchedOtherAgg: await c.db.get("notifications", untouchedOtherAgg),
       untouchedOtherOrg: await c.db.get("notifications", untouchedOtherOrg),
-      audits: await c.db.query("auditEvents").collect(),
     }));
     expect(rows.cancelCancelled).toMatchObject({
       status: "cancelled",
@@ -449,10 +342,11 @@ describe("notify service API additions", () => {
     expect(rows.untouchedCreated?.status).toBe("pending");
     expect(rows.untouchedSent?.status).toBe("sent");
     expect(rows.untouchedSent?.lastError).toBeUndefined();
-    expect(rows.untouchedOtherAggregate?.status).toBe("pending");
+    expect(rows.untouchedOtherAgg?.status).toBe("pending");
     expect(rows.untouchedOtherOrg?.status).toBe("pending");
-    expect(rows.audits).toHaveLength(1);
-    expect(rows.audits[0]).toMatchObject({
+    const audits = await auditsOf(ctx);
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({
       organizationId: orgA,
       action: "notifications.cancelledForAggregate",
       targetType: "notificationBatch",
@@ -460,44 +354,35 @@ describe("notify service API additions", () => {
       details: "cancelled=2 reason=stale booking status",
     });
 
-    const again = await ctx.t.run((c) =>
-      cancelPendingNotificationsForAggregate(c, {
+    expect(
+      await cancelPending({
         organizationId: orgA,
         aggregateType: "booking",
         aggregateId: "agg-1",
         templateKeys: ["booking.cancelled", "booking.statusChanged"],
         reason: "stale booking status",
       }),
-    );
-    expect(again).toBe(0);
-    expect(
-      await ctx.t.run((c) => c.db.query("auditEvents").collect()),
-    ).toHaveLength(1);
+    ).toBe(0);
+    expect(await auditsOf(ctx)).toHaveLength(1);
 
-    for (const [aggId, key] of [
-      ["agg-overflow", "overflow-1"],
-      ["agg-overflow", "overflow-2"],
-      ["agg-overflow", "overflow-3"],
-    ] as const) {
-      await insertNotification(ctx, {
+    for (const key of ["overflow-1", "overflow-2", "overflow-3"]) {
+      await seedNotif(ctx, {
         organizationId: orgA,
         status: "pending",
         templateKey: "booking.cancelled",
         aggregateType: "booking",
-        aggregateId: aggId,
+        aggregateId: "agg-overflow",
         idempotencyKey: key,
       });
     }
     await expect(
-      ctx.t.run((c) =>
-        cancelPendingNotificationsForAggregate(c, {
-          organizationId: orgA,
-          aggregateType: "booking",
-          aggregateId: "agg-overflow",
-          reason: "too many",
-          limit: 2,
-        }),
-      ),
+      cancelPending({
+        organizationId: orgA,
+        aggregateType: "booking",
+        aggregateId: "agg-overflow",
+        reason: "too many",
+        limit: 2,
+      }),
     ).rejects.toThrow(/Too many notifications for aggregate cancellation/);
     const overflowRows = await ctx.t.run((c) =>
       c.db
@@ -512,38 +397,26 @@ describe("notify service API additions", () => {
     );
     expect(overflowRows.every((row) => row.status === "pending")).toBe(true);
 
-    await expect(
-      ctx.t.run((c) =>
-        cancelPendingNotificationsForAggregate(c, {
+    for (const [extra, pattern] of [
+      [{ reason: "   " }, /reason must not be empty/],
+      [
+        { reason: "bad limit", limit: 501 },
+        /limit must be an integer in \[1, 500\]/,
+      ],
+      [
+        { reason: "bad template", templateKeys: [""] },
+        /templateKeys entries must be non-empty strings/,
+      ],
+    ] as const) {
+      await expect(
+        cancelPending({
           organizationId: orgA,
           aggregateType: "booking",
           aggregateId: "agg-1",
-          reason: "   ",
+          ...extra,
         }),
-      ),
-    ).rejects.toThrow(/reason must not be empty/);
-    await expect(
-      ctx.t.run((c) =>
-        cancelPendingNotificationsForAggregate(c, {
-          organizationId: orgA,
-          aggregateType: "booking",
-          aggregateId: "agg-1",
-          reason: "bad limit",
-          limit: 501,
-        }),
-      ),
-    ).rejects.toThrow(/limit must be an integer in \[1, 500\]/);
-    await expect(
-      ctx.t.run((c) =>
-        cancelPendingNotificationsForAggregate(c, {
-          organizationId: orgA,
-          aggregateType: "booking",
-          aggregateId: "agg-1",
-          reason: "bad template",
-          templateKeys: [""],
-        }),
-      ),
-    ).rejects.toThrow(/templateKeys entries must be non-empty strings/);
+      ).rejects.toThrow(pattern);
+    }
   });
 
   test("scheduled-only reminder cancellation leaves notifications alone, is bounded, and org-scoped", async () => {
@@ -551,59 +424,71 @@ describe("notify service API additions", () => {
     const orgA = await insertOrg(ctx, "Notify Reminder Cancel Org A");
     const orgB = await insertOrg(ctx, "Notify Reminder Cancel Org B");
 
-    const scheduledA1 = await insertReminder(ctx, {
-      organizationId: orgA,
-      aggregateType: "booking",
-      aggregateId: "agg-1",
-      status: "scheduled",
-      idempotencyKey: "rem-cancel-1",
-    });
-    const scheduledA2 = await insertReminder(ctx, {
-      organizationId: orgA,
-      aggregateType: "booking",
-      aggregateId: "agg-1",
-      status: "scheduled",
-      idempotencyKey: "rem-cancel-2",
-    });
-    const dispatched = await insertReminder(ctx, {
-      organizationId: orgA,
-      aggregateType: "booking",
-      aggregateId: "agg-1",
-      status: "dispatched",
-      idempotencyKey: "rem-cancel-3",
-    });
-    const otherAggregate = await insertReminder(ctx, {
-      organizationId: orgA,
-      aggregateType: "booking",
-      aggregateId: "agg-2",
-      status: "scheduled",
-      idempotencyKey: "rem-cancel-4",
-    });
-    const otherOrg = await insertReminder(ctx, {
-      organizationId: orgB,
-      aggregateType: "booking",
-      aggregateId: "agg-1",
-      status: "scheduled",
-      idempotencyKey: "rem-cancel-5",
-    });
-    const pendingNotification = await insertNotification(ctx, {
-      organizationId: orgA,
-      status: "pending",
-      templateKey: "payment.recorded",
-      aggregateType: "booking",
-      aggregateId: "agg-1",
-      idempotencyKey: "rem-cancel-notif-pending",
-    });
+    const [
+      scheduledA1,
+      scheduledA2,
+      dispatched,
+      otherAggregate,
+      otherOrg,
+      pendingNotification,
+    ] = await Promise.all([
+      seedReminder(ctx, {
+        organizationId: orgA,
+        aggregateType: "booking",
+        aggregateId: "agg-1",
+        status: "scheduled",
+        idempotencyKey: "rem-cancel-1",
+      }),
+      seedReminder(ctx, {
+        organizationId: orgA,
+        aggregateType: "booking",
+        aggregateId: "agg-1",
+        status: "scheduled",
+        idempotencyKey: "rem-cancel-2",
+      }),
+      seedReminder(ctx, {
+        organizationId: orgA,
+        aggregateType: "booking",
+        aggregateId: "agg-1",
+        status: "dispatched",
+        idempotencyKey: "rem-cancel-3",
+      }),
+      seedReminder(ctx, {
+        organizationId: orgA,
+        aggregateType: "booking",
+        aggregateId: "agg-2",
+        status: "scheduled",
+        idempotencyKey: "rem-cancel-4",
+      }),
+      seedReminder(ctx, {
+        organizationId: orgB,
+        aggregateType: "booking",
+        aggregateId: "agg-1",
+        status: "scheduled",
+        idempotencyKey: "rem-cancel-5",
+      }),
+      seedNotif(ctx, {
+        organizationId: orgA,
+        status: "pending",
+        templateKey: "payment.recorded",
+        aggregateType: "booking",
+        aggregateId: "agg-1",
+        idempotencyKey: "rem-cancel-notif-pending",
+      }),
+    ]);
 
-    const cancelled = await ctx.t.run((c) =>
-      cancelScheduledRemindersForAggregate(c, {
+    const cancelReminders = (
+      args: Parameters<typeof cancelScheduledRemindersForAggregate>[1],
+    ) => ctx.t.run((c) => cancelScheduledRemindersForAggregate(c, args));
+
+    expect(
+      await cancelReminders({
         organizationId: orgA,
         aggregateType: "booking",
         aggregateId: "agg-1",
         reason: "  Booking status is terminal  ",
       }),
-    );
-    expect(cancelled).toBe(2);
+    ).toBe(2);
 
     const result = await ctx.t.run(async (c) => ({
       scheduledA1: await c.db.get("reminders", scheduledA1),
@@ -612,7 +497,6 @@ describe("notify service API additions", () => {
       otherAggregate: await c.db.get("reminders", otherAggregate),
       otherOrg: await c.db.get("reminders", otherOrg),
       pendingNotification: await c.db.get("notifications", pendingNotification),
-      audits: await c.db.query("auditEvents").collect(),
     }));
     expect(result.scheduledA1).toMatchObject({
       status: "cancelled",
@@ -626,8 +510,9 @@ describe("notify service API additions", () => {
     expect(result.otherAggregate?.status).toBe("scheduled");
     expect(result.otherOrg?.status).toBe("scheduled");
     expect(result.pendingNotification?.status).toBe("pending");
-    expect(result.audits).toHaveLength(1);
-    expect(result.audits[0]).toMatchObject({
+    const audits = await auditsOf(ctx);
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({
       organizationId: orgA,
       action: "reminders.cancelledForAggregate",
       targetType: "reminderBatch",
@@ -636,7 +521,7 @@ describe("notify service API additions", () => {
     });
 
     for (const key of ["rem-overflow-1", "rem-overflow-2", "rem-overflow-3"]) {
-      await insertReminder(ctx, {
+      await seedReminder(ctx, {
         organizationId: orgA,
         aggregateType: "booking",
         aggregateId: "agg-overflow",
@@ -645,15 +530,13 @@ describe("notify service API additions", () => {
       });
     }
     await expect(
-      ctx.t.run((c) =>
-        cancelScheduledRemindersForAggregate(c, {
-          organizationId: orgA,
-          aggregateType: "booking",
-          aggregateId: "agg-overflow",
-          reason: "too many",
-          limit: 2,
-        }),
-      ),
+      cancelReminders({
+        organizationId: orgA,
+        aggregateType: "booking",
+        aggregateId: "agg-overflow",
+        reason: "too many",
+        limit: 2,
+      }),
     ).rejects.toThrow(/Too many reminders for aggregate cancellation/);
     const overflowRows = await ctx.t.run((c) =>
       c.db
@@ -668,89 +551,60 @@ describe("notify service API additions", () => {
     );
     expect(overflowRows.every((row) => row.status === "scheduled")).toBe(true);
 
-    await expect(
-      ctx.t.run((c) =>
-        cancelScheduledRemindersForAggregate(c, {
+    for (const [extra, pattern] of [
+      [{ reason: "   " }, /reason must not be empty/],
+      [
+        { reason: "bad limit", limit: 501 },
+        /limit must be an integer in \[1, 500\]/,
+      ],
+    ] as const) {
+      await expect(
+        cancelReminders({
           organizationId: orgA,
           aggregateType: "booking",
           aggregateId: "agg-1",
-          reason: "   ",
+          ...extra,
         }),
-      ),
-    ).rejects.toThrow(/reason must not be empty/);
-    await expect(
-      ctx.t.run((c) =>
-        cancelScheduledRemindersForAggregate(c, {
-          organizationId: orgA,
-          aggregateType: "booking",
-          aggregateId: "agg-1",
-          reason: "bad limit",
-          limit: 501,
-        }),
-      ),
-    ).rejects.toThrow(/limit must be an integer in \[1, 500\]/);
+      ).rejects.toThrow(pattern);
+    }
   });
 
   test("notify service barrel re-exports every notify submodule API", () => {
-    expect(typeof notifyService.sendAnnouncementForOrg).toBe("function");
-    expect(typeof notifyService.processEmailEvent).toBe("function");
-    expect(typeof notifyService.getPreferencesFor).toBe("function");
-    expect(typeof notifyService.setNotificationPreferencesForUser).toBe(
-      "function",
-    );
-    expect(typeof notifyService.enqueueNotification).toBe("function");
-    expect(typeof notifyService.cancelNotificationsForAggregate).toBe(
-      "function",
-    );
-    expect(typeof notifyService.cancelNotificationsForAggregateBatch).toBe(
-      "function",
-    );
-    expect(typeof notifyService.cancelPendingNotificationsForAggregate).toBe(
-      "function",
-    );
-    expect(typeof notifyService.deliverDueNotifications).toBe("function");
-    expect(typeof notifyService.listNotificationsForOrg).toBe("function");
-    expect(typeof notifyService.listMyNotificationsForOrg).toBe("function");
-    expect(typeof notifyService.listNotificationDeliveriesForOrg).toBe(
-      "function",
-    );
-    expect(typeof notifyService.listNotificationFailureProjectionForOrg).toBe(
-      "function",
-    );
-    expect(typeof notifyService.getNotificationStatusCountsForOrg).toBe(
-      "function",
-    );
-    expect(
-      typeof notifyService.reconcileNotificationDeliveryProviderStatus,
-    ).toBe("function");
-    expect(typeof notifyService.reconcileNotificationProviderStatuses).toBe(
-      "function",
-    );
-    expect(typeof notifyService.scheduleReminders).toBe("function");
-    expect(typeof notifyService.cancelRemindersForAggregate).toBe("function");
-    expect(typeof notifyService.cancelRemindersForAggregateBatch).toBe(
-      "function",
-    );
-    expect(typeof notifyService.cancelScheduledRemindersForAggregate).toBe(
-      "function",
-    );
-    expect(typeof notifyService.dispatchDueReminders).toBe("function");
-    expect(typeof notifyService.listRemindersForOrg).toBe("function");
-    expect(typeof notifyService.resolveTemplate).toBe("function");
-    expect(typeof notifyService.getNotificationTemplateById).toBe("function");
-    expect(typeof notifyService.upsertNotificationTemplateForOrg).toBe(
-      "function",
-    );
-    expect(typeof notifyService.archiveNotificationTemplateForOrg).toBe(
-      "function",
-    );
-    expect(typeof notifyService.listNotificationTemplatesForOrg).toBe(
-      "function",
-    );
-    expect(typeof notifyService.getNotificationSettingsForOrg).toBe("function");
-    expect(typeof notifyService.upsertNotificationSettingsForOrg).toBe(
-      "function",
-    );
+    for (const fn of [
+      notifyService.sendAnnouncementForOrg,
+      notifyService.processEmailEvent,
+      notifyService.getPreferencesFor,
+      notifyService.setNotificationPreferencesForUser,
+      notifyService.enqueueNotification,
+      notifyService.cancelNotificationsForAggregate,
+      notifyService.cancelNotificationsForAggregateBatch,
+      notifyService.cancelPendingNotificationsForAggregate,
+      notifyService.deliverDueNotifications,
+      notifyService.listNotificationsForOrg,
+      notifyService.listMyNotificationsForOrg,
+      notifyService.listNotificationDeliveriesForOrg,
+      notifyService.listNotificationFailureProjectionForOrg,
+      notifyService.getNotificationStatusCountsForOrg,
+      notifyService.reconcileNotificationDeliveryProviderStatus,
+      notifyService.reconcileNotificationProviderStatuses,
+      notifyService.scheduleReminders,
+      notifyService.cancelRemindersForAggregate,
+      notifyService.cancelRemindersForAggregateBatch,
+      notifyService.cancelScheduledRemindersForAggregate,
+      notifyService.dispatchDueReminders,
+      notifyService.listRemindersForOrg,
+      notifyService.resolveTemplate,
+      notifyService.getNotificationTemplateById,
+      notifyService.upsertNotificationTemplateForOrg,
+      notifyService.archiveNotificationTemplateForOrg,
+      notifyService.listNotificationTemplatesForOrg,
+      notifyService.getNotificationSettingsForOrg,
+      notifyService.upsertNotificationSettingsForOrg,
+      notifyService.buildNotificationEmailHtml,
+      notifyService.normalizeRecipientEmail,
+    ]) {
+      expect(typeof fn).toBe("function");
+    }
     expect(notifyService.DEFAULT_NOTIFICATION_SETTINGS).toEqual({
       quietHoursEnabled: false,
       quietHoursStartMinute: 22 * 60,
@@ -758,8 +612,6 @@ describe("notify service API additions", () => {
       reminderOffsetsMinutes: [60],
     });
     expect(notifyService.MAX_NOTIFICATION_STATUS_SCAN_ROWS).toBe(2000);
-    expect(typeof notifyService.buildNotificationEmailHtml).toBe("function");
-    expect(typeof notifyService.normalizeRecipientEmail).toBe("function");
   });
 
   test("assertBoundedRows enforces caps and rejects non-positive limits", () => {

@@ -2,8 +2,7 @@ import { api } from "@convex/_generated/api";
 import { useConvex } from "convex/react";
 import { Download } from "lucide-react";
 import { useState } from "react";
-import { toast } from "sonner";
-import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { useAdminAction } from "@/components/admin/shared/use-admin-action";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -12,13 +11,13 @@ import {
   CardHeader,
 } from "@/components/ui/card";
 
+const EXPORT_KINDS = ["bookings", "payments"] as const;
+type ExportKind = (typeof EXPORT_KINDS)[number];
 function sanitizeFilename(filename: string): string {
   let withoutControls = "";
   for (const ch of filename) {
     const code = ch.codePointAt(0) ?? 0;
-    if (code >= 0x20 && code !== 0x7f) {
-      withoutControls += ch;
-    }
+    if (code >= 0x20 && code !== 0x7f) withoutControls += ch;
   }
   const cleaned = withoutControls
     .split(/[/\\]/)
@@ -27,7 +26,6 @@ function sanitizeFilename(filename: string): string {
     .replace(/^\.+/, "");
   return cleaned && cleaned.length > 0 ? cleaned : "export.csv";
 }
-
 function downloadText(filename: string, csv: string) {
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
@@ -41,33 +39,31 @@ function downloadText(filename: string, csv: string) {
     URL.revokeObjectURL(url);
   }, 1000);
 }
-
-type ExportKind = "bookings" | "payments";
-
 export function ExportsCard() {
   const convex = useConvex();
+  const { run } = useAdminAction();
   const [busy, setBusy] = useState<ExportKind | null>(null);
-
-  const handleExport = async (kind: ExportKind) => {
+  function handleExport(kind: ExportKind) {
     setBusy(kind);
-    try {
-      const result =
-        kind === "bookings"
-          ? await convex.query(api.reporting.exports.exportBookingsCsv, {})
-          : await convex.query(api.reporting.exports.exportPaymentsCsv, {});
-      downloadText(result.filename, result.csv);
-      toast.success(
-        kind === "bookings"
-          ? "Bookings CSV downloaded"
-          : "Payments CSV downloaded",
-      );
-    } catch (err) {
-      toast.error(cleanErrorMessage(err));
-    } finally {
-      setBusy(null);
-    }
-  };
-
+    void run(
+      async () => {
+        const result =
+          kind === "bookings"
+            ? await convex.query(api.reporting.exports.exportBookingsCsv, {})
+            : await convex.query(api.reporting.exports.exportPaymentsCsv, {});
+        downloadText(result.filename, result.csv);
+      },
+      {
+        successMessage:
+          kind === "bookings"
+            ? "Bookings CSV downloaded"
+            : "Payments CSV downloaded",
+        invalidate: false,
+        onSuccess: () => setBusy(null),
+        onError: () => setBusy(null),
+      },
+    );
+  }
   return (
     <Card size="sm">
       <CardHeader>
@@ -79,22 +75,17 @@ export function ExportsCard() {
       </CardHeader>
       <CardContent>
         <div className="flex flex-wrap gap-2">
-          <Button
-            variant="outline"
-            disabled={busy !== null}
-            onClick={() => void handleExport("bookings")}
-          >
-            <Download />
-            {busy === "bookings" ? "Preparing…" : "Download bookings CSV"}
-          </Button>
-          <Button
-            variant="outline"
-            disabled={busy !== null}
-            onClick={() => void handleExport("payments")}
-          >
-            <Download />
-            {busy === "payments" ? "Preparing…" : "Download payments CSV"}
-          </Button>
+          {EXPORT_KINDS.map((kind) => (
+            <Button
+              key={kind}
+              variant="outline"
+              disabled={busy !== null}
+              onClick={() => handleExport(kind)}
+            >
+              <Download />
+              {busy === kind ? "Preparing…" : `Download ${kind} CSV`}
+            </Button>
+          ))}
         </div>
       </CardContent>
     </Card>

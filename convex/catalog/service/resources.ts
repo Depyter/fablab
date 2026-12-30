@@ -1,7 +1,3 @@
-// Catalog domain service: catalogResources persistence and business rules.
-// Endpoint handlers stay thin (authz + args validators) and delegate here;
-// other domains should call the exported source/query helpers instead of
-// reading or writing the catalogResources table directly.
 import { ConvexError } from "convex/values";
 import {
   maxConcurrentUsage,
@@ -15,24 +11,17 @@ import {
   listBookingLineDocsByResourceWindow,
 } from "../../bookings/service";
 import {
-  assertMaxLength,
   catalogResourceModerationTexts,
   enqueueTargetModeration,
   MODERATION_LIMITS,
   sameTextList,
 } from "../../content/service";
+import { listEventTypeResourceDocsByResource } from "../../events/service";
 import {
-  getEventTypeById,
-  listEventTypeResourceDocsByResource,
-  listOccurrenceDocsByOrgWindow,
-} from "../../events/service";
-import {
-  claimGatewayFileIds,
   releaseGatewayFileClaimsByStorageIds,
   resolveFileRefForStorageId,
 } from "../../filesGateway/service";
-import { writeAudit } from "../../lib/audit";
-import { resolveScanLimit, sliceLookaheadPage } from "../../lib/invariants";
+import { resolveScanLimit } from "../../lib/invariants";
 import {
   isModerationVisible,
   type ModerationStatus,
@@ -41,10 +30,17 @@ import {
   decodeCursorTimeFields,
   decodeJsonCursorObject,
   encodeCursorTimeFields,
+  timeIdTieBreakFilter,
+  toLookaheadRowsPage,
 } from "../../lib/pagination";
 import {
-  assertImageFileMimes,
+  assertNoBlockingOccurrence,
+  assertNoEventTypeReferences,
+  assertOptionalMaxLength,
+  writeCatalogAudit as audit,
   buildModerationStatePatch,
+  claimCatalogImageFiles,
+  loadBoundedOrgOccurrences,
   MAX_OCCURRENCE_DURATION_MS,
 } from "./helpers";
 
@@ -57,16 +53,13 @@ const RESOURCE_STATUS_SET = new Set<string>([
 const MAX_RESOURCE_OCCURRENCE_SCAN = 1000;
 const MAX_RESOURCE_BOOKING_LINE_SCAN = 1000;
 const MAX_EVENT_TYPE_REFERENCE_SCAN = 1000;
-
 export type CatalogResourceStatus = Doc<"catalogResources">["status"];
-
 export interface ResourceImageDto {
   fileId: Id<"fileRecords">;
   url: string;
   originalName: string;
   mimeType: string;
 }
-
 export interface ResourceListDto {
   _id: Id<"catalogResources">;
   organizationId: Id<"organizations">;
@@ -82,7 +75,6 @@ export interface ResourceListDto {
   moderationCategory?: Doc<"catalogResources">["moderationCategory"];
   moderationTaskId?: Doc<"catalogResources">["moderationTaskId"];
 }
-
 async function withImageUrls(
   ctx: Pick<QueryCtx, "db" | "storage">,
   resource: Doc<"catalogResources">,
@@ -93,13 +85,14 @@ async function withImageUrls(
     const ref = await resolveFileRefForStorageId(ctx, storageId, {
       expectedOrganizationId: resource.organizationId,
     });
-    if (!ref || ref.url === null) continue;
-    images.push({
-      fileId: ref.fileId,
-      url: ref.url,
-      originalName: ref.originalName,
-      mimeType: ref.mimeType,
-    });
+    if (ref && ref.url !== null) {
+      images.push({
+        fileId: ref.fileId,
+        url: ref.url,
+        originalName: ref.originalName,
+        mimeType: ref.mimeType,
+      });
+    }
   }
   return {
     _id: resource._id,
@@ -123,42 +116,25 @@ async function withImageUrls(
       : {}),
   };
 }
-
 function validateResourceText(args: {
   name?: string;
   category?: string;
   type?: string;
   description?: string;
 }): void {
-  if (args.name !== undefined) {
-    assertMaxLength(args.name, "name", MODERATION_LIMITS.maxTitleLength);
-  }
-  if (args.category !== undefined) {
-    assertMaxLength(
-      args.category,
-      "category",
-      MODERATION_LIMITS.maxCategoryLength,
-    );
-  }
-  if (args.type !== undefined) {
-    assertMaxLength(args.type, "type", MODERATION_LIMITS.maxTypeLength);
-  }
-  if (args.description !== undefined) {
-    assertMaxLength(
-      args.description,
-      "description",
-      MODERATION_LIMITS.maxDescriptionLength,
-    );
-  }
+  assertOptionalMaxLength(args.name, "name", MODERATION_LIMITS.maxTitleLength);
+  assertOptionalMaxLength(
+    args.category,
+    "category",
+    MODERATION_LIMITS.maxCategoryLength,
+  );
+  assertOptionalMaxLength(args.type, "type", MODERATION_LIMITS.maxTypeLength);
+  assertOptionalMaxLength(
+    args.description,
+    "description",
+    MODERATION_LIMITS.maxDescriptionLength,
+  );
 }
-
-/**
- * Load a catalog resource scoped to an organization.
- *
- * Returns `null` when the resource does not exist or belongs to another
- * organization. Cross-domain callers should use this source helper instead of
- * reading `catalogResources` directly.
- */
 export async function getResourceById(
   ctx: Pick<QueryCtx, "db">,
   args: {
@@ -167,41 +143,30 @@ export async function getResourceById(
   },
 ): Promise<Doc<"catalogResources"> | null> {
   const resource = await ctx.db.get("catalogResources", args.resourceId);
-  if (!resource || resource.organizationId !== args.organizationId) {
-    return null;
-  }
-  return resource;
+  return resource && resource.organizationId === args.organizationId
+    ? resource
+    : null;
 }
-
-/** Arguments for bounded resource page scans. */
 export interface ListResourceDocsPageArgs {
   organizationId: Id<"organizations">;
-  /** Requested row cap in [1, 500]; defaults to max. */
   limit?: number;
-  /** Opaque pagination cursor from a previous page's `nextCursor`. */
   cursor?: string;
 }
-
-/** Bounded resource page result with explicit `+1` look-ahead truncation. */
 export interface ListResourceDocsPageResult {
   rows: Array<Doc<"catalogResources">>;
   truncated: boolean;
-  /** Continuation cursor when `truncated` is true. */
   nextCursor?: string;
 }
-
 interface ResourcePageCursor {
   status: CatalogResourceStatus;
   creationTime: number;
   id: Id<"catalogResources">;
 }
-
 function isCatalogResourceStatus(
   value: unknown,
 ): value is CatalogResourceStatus {
   return typeof value === "string" && RESOURCE_STATUS_SET.has(value);
 }
-
 function decodeResourcePageCursor(
   ctx: Pick<QueryCtx, "db">,
   raw: string,
@@ -226,7 +191,6 @@ function decodeResourcePageCursor(
     id,
   };
 }
-
 function encodeResourcePageCursor(resource: Doc<"catalogResources">): string {
   return JSON.stringify({
     status: resource.status,
@@ -234,141 +198,65 @@ function encodeResourcePageCursor(resource: Doc<"catalogResources">): string {
     id: resource._id,
   });
 }
-
-function toResourceDocsPage(
-  raw: Array<Doc<"catalogResources">>,
-  limit: number,
-): ListResourceDocsPageResult {
-  const { rows, truncated } = sliceLookaheadPage(raw, limit);
-  const last = rows[rows.length - 1];
-  return {
-    rows,
-    truncated,
-    ...(truncated && last !== undefined
-      ? { nextCursor: encodeResourcePageCursor(last) }
-      : {}),
-  };
-}
-
-/**
- * Bounded page variant of `listResourceDocs`: scans `by_org_status` up to
- * `limit` rows starting after `cursor` (`status`, `_creationTime`, `_id`
- * keyset) with `+1` look-ahead so exact-cap returns `truncated: false` and
- * cap+1 returns `truncated: true` plus `nextCursor`.
- */
-export async function listResourceDocsPage(
+async function scanResourcePage(
   ctx: Pick<QueryCtx, "db">,
   args: ListResourceDocsPageArgs,
-): Promise<ListResourceDocsPageResult> {
-  const limit = resolveScanLimit(args.limit, MAX_CATALOG_LIST);
+  limit: number,
+  moderationVisible: boolean,
+): Promise<Array<Doc<"catalogResources">>> {
   const cursor =
     args.cursor !== undefined
       ? decodeResourcePageCursor(ctx, args.cursor)
       : null;
-  let raw: Array<Doc<"catalogResources">>;
   if (cursor === null) {
-    raw = await ctx.db
-      .query("catalogResources")
-      .withIndex("by_org_status", (q) =>
-        q.eq("organizationId", args.organizationId),
-      )
-      .order("asc")
-      .take(limit + 1);
-  } else {
-    const sameStatus = await ctx.db
-      .query("catalogResources")
-      .withIndex("by_org_status", (q) =>
-        q
-          .eq("organizationId", args.organizationId)
-          .eq("status", cursor.status)
-          .gte("_creationTime", cursor.creationTime),
-      )
-      .order("asc")
-      // Keyset tie-break skips same-time rows at/before the cursor id.
-      // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) =>
-        q.or(
-          q.gt(q.field("_creationTime"), cursor.creationTime),
-          q.and(
-            q.eq(q.field("_creationTime"), cursor.creationTime),
-            q.gt(q.field("_id"), cursor.id),
-          ),
-        ),
-      )
-      .take(limit + 1);
-    if (sameStatus.length > limit) {
-      raw = sameStatus;
-    } else {
-      const remaining = limit - sameStatus.length;
-      const laterStatuses = await ctx.db
+    return moderationVisible
+      ? await ctx.db
+          .query("catalogResources")
+          .withIndex("by_org_moderation_status", (q) =>
+            q
+              .eq("organizationId", args.organizationId)
+              .eq("moderationStatus", "clean"),
+          )
+          .order("asc")
+          .take(limit + 1)
+      : await ctx.db
+          .query("catalogResources")
+          .withIndex("by_org_status", (q) =>
+            q.eq("organizationId", args.organizationId),
+          )
+          .order("asc")
+          .take(limit + 1);
+  }
+  const sameStatus = moderationVisible
+    ? await ctx.db
+        .query("catalogResources")
+        .withIndex("by_org_moderation_status", (q) =>
+          q
+            .eq("organizationId", args.organizationId)
+            .eq("moderationStatus", "clean")
+            .eq("status", cursor.status)
+            .gte("_creationTime", cursor.creationTime),
+        )
+        .order("asc")
+        // eslint-disable-next-line @convex-dev/no-filter-in-query
+        .filter((q) => timeIdTieBreakFilter(q, cursor))
+        .take(limit + 1)
+    : await ctx.db
         .query("catalogResources")
         .withIndex("by_org_status", (q) =>
           q
             .eq("organizationId", args.organizationId)
-            .gt("status", cursor.status),
+            .eq("status", cursor.status)
+            .gte("_creationTime", cursor.creationTime),
         )
         .order("asc")
-        .take(remaining + 1);
-      raw = [...sameStatus, ...laterStatuses];
-    }
-  }
-  return toResourceDocsPage(raw, limit);
-}
-
-/**
- * Bounded indexed page of moderation-visible (`clean`) resources for a
- * non-staff viewer using `by_org_moderation_status`, preserving
- * `(status, _creationTime, _id)` ascending order with `+1` look-ahead and
- * O(limit) reads regardless of how many hidden/pending rows exist.
- */
-async function listVisibleResourceDocsPage(
-  ctx: Pick<QueryCtx, "db">,
-  args: ListResourceDocsPageArgs,
-): Promise<ListResourceDocsPageResult> {
-  const limit = resolveScanLimit(args.limit, MAX_CATALOG_LIST);
-  const cursor =
-    args.cursor !== undefined
-      ? decodeResourcePageCursor(ctx, args.cursor)
-      : null;
-  let raw: Array<Doc<"catalogResources">>;
-  if (cursor === null) {
-    raw = await ctx.db
-      .query("catalogResources")
-      .withIndex("by_org_moderation_status", (q) =>
-        q
-          .eq("organizationId", args.organizationId)
-          .eq("moderationStatus", "clean"),
-      )
-      .order("asc")
-      .take(limit + 1);
-  } else {
-    const sameStatus = await ctx.db
-      .query("catalogResources")
-      .withIndex("by_org_moderation_status", (q) =>
-        q
-          .eq("organizationId", args.organizationId)
-          .eq("moderationStatus", "clean")
-          .eq("status", cursor.status)
-          .gte("_creationTime", cursor.creationTime),
-      )
-      .order("asc")
-      // Keyset tie-break skips same-time rows at/before the cursor id.
-      // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) =>
-        q.or(
-          q.gt(q.field("_creationTime"), cursor.creationTime),
-          q.and(
-            q.eq(q.field("_creationTime"), cursor.creationTime),
-            q.gt(q.field("_id"), cursor.id),
-          ),
-        ),
-      )
-      .take(limit + 1);
-    if (sameStatus.length > limit) {
-      raw = sameStatus;
-    } else {
-      const remaining = limit - sameStatus.length;
-      const laterStatuses = await ctx.db
+        // eslint-disable-next-line @convex-dev/no-filter-in-query
+        .filter((q) => timeIdTieBreakFilter(q, cursor))
+        .take(limit + 1);
+  if (sameStatus.length > limit) return sameStatus;
+  const remaining = limit - sameStatus.length;
+  const laterStatuses = moderationVisible
+    ? await ctx.db
         .query("catalogResources")
         .withIndex("by_org_moderation_status", (q) =>
           q
@@ -377,42 +265,44 @@ async function listVisibleResourceDocsPage(
             .gt("status", cursor.status),
         )
         .order("asc")
+        .take(remaining + 1)
+    : await ctx.db
+        .query("catalogResources")
+        .withIndex("by_org_status", (q) =>
+          q
+            .eq("organizationId", args.organizationId)
+            .gt("status", cursor.status),
+        )
+        .order("asc")
         .take(remaining + 1);
-      raw = [...sameStatus, ...laterStatuses];
-    }
-  }
+  return [...sameStatus, ...laterStatuses];
+}
+export async function listResourceDocsPage(
+  ctx: Pick<QueryCtx, "db">,
+  args: ListResourceDocsPageArgs,
+): Promise<ListResourceDocsPageResult> {
+  const limit = resolveScanLimit(args.limit, MAX_CATALOG_LIST);
+  const raw = await scanResourcePage(ctx, args, limit, false);
+  return toLookaheadRowsPage(raw, limit, encodeResourcePageCursor);
+}
+async function listVisibleResourceDocsPage(
+  ctx: Pick<QueryCtx, "db">,
+  args: ListResourceDocsPageArgs,
+): Promise<ListResourceDocsPageResult> {
+  const limit = resolveScanLimit(args.limit, MAX_CATALOG_LIST);
+  const raw = await scanResourcePage(ctx, args, limit, true);
   const visible = raw.filter((row) =>
     isModerationVisible(row.moderationStatus),
   );
-  return toResourceDocsPage(visible, limit);
+  return toLookaheadRowsPage(visible, limit, encodeResourcePageCursor);
 }
-
-/** Arguments for `applyResourceModerationState`. */
 export interface ApplyResourceModerationStateArgs {
   resourceId: Id<"catalogResources">;
   moderationStatus: ModerationStatus;
-  /**
-   * Written on every call; pass `undefined` (or omit) to clear the stored
-   * moderation category.
-   */
   moderationCategory?: string | undefined;
-  /**
-   * Pass `moderationTaskId: undefined` explicitly to clear the task pointer;
-   * omit the property to leave it untouched (matching moderation queue
-   * result/failure patches).
-   */
   moderationTaskId?: Id<"moderationTasks"> | undefined;
-  /** When provided, the patch only applies to the org-owned resource. */
   organizationId?: Id<"organizations">;
 }
-
-/**
- * Apply a moderation status/category (and optionally a task pointer) to an
- * existing catalog resource. Returns `false` when the resource is missing or
- * an `organizationId` was supplied and does not match. Explicitly passing
- * `moderationTaskId: undefined` clears the task pointer; omitting the property
- * leaves it unchanged. Cross-domain boundary helper for the moderation queue.
- */
 export async function applyResourceModerationState(
   ctx: Pick<MutationCtx, "db">,
   args: ApplyResourceModerationStateArgs,
@@ -432,12 +322,6 @@ export async function applyResourceModerationState(
   );
   return true;
 }
-
-/**
- * Clear a catalog resource's moderation task pointer when it still references
- * the given task. Returns `true` when the pointer was cleared. Cross-domain
- * boundary helper for moderation task deletion/retention.
- */
 export async function clearResourceModerationTaskReference(
   ctx: Pick<MutationCtx, "db">,
   args: {
@@ -454,7 +338,6 @@ export async function clearResourceModerationTaskReference(
   });
   return true;
 }
-
 export interface CreateResourceArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
@@ -467,11 +350,6 @@ export interface CreateResourceArgs {
   status?: CatalogResourceStatus;
   imageFileIds?: Array<Id<"fileRecords">>;
 }
-
-/**
- * Create a catalog resource, claim any gateway images, enqueue text
- * moderation, and write the `resource.created` audit row.
- */
 export async function createResource(
   ctx: MutationCtx,
   args: CreateResourceArgs,
@@ -492,16 +370,15 @@ export async function createResource(
   });
   let storageIds: Id<"_storage">[] = [];
   if (args.imageFileIds && args.imageFileIds.length > 0) {
-    const claimed = await claimGatewayFileIds(ctx, {
+    storageIds = await claimCatalogImageFiles(ctx, {
       fileIds: args.imageFileIds,
       claimedByType: "catalogResource",
       claimedById: resourceId,
       actorProfileId: args.actorProfileId,
       actorIsPlatformAdmin: args.actorIsPlatformAdmin,
       organizationId: args.organizationId,
+      label: "Resource images",
     });
-    assertImageFileMimes(claimed, "Resource images");
-    storageIds = claimed.map((file) => file.storageId);
     await ctx.db.patch("catalogResources", resourceId, {
       imageFileIds: storageIds,
     });
@@ -512,17 +389,13 @@ export async function createResource(
     targetId: resourceId,
     texts: catalogResourceModerationTexts(args),
   });
-  await writeAudit(ctx, {
+  await audit(ctx, "resource.created", "catalogResource", resourceId, {
     organizationId: args.organizationId,
     actorProfileId: args.actorProfileId,
-    action: "resource.created",
-    targetType: "catalogResource",
-    targetId: resourceId,
     details: `${args.name} files=${storageIds.length}`,
   });
   return { resourceId };
 }
-
 export interface UpdateResourceArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
@@ -534,13 +407,6 @@ export interface UpdateResourceArgs {
   status?: CatalogResourceStatus;
   quantityTotal?: number;
 }
-
-/**
- * Update a catalog resource in its organization. Rejects lowering
- * `quantityTotal` below committed usage and moving to unavailable/maintenance
- * while committed usage exists; re-enqueues moderation on text changes and
- * writes the `resource.updated` audit row.
- */
 export async function updateResource(
   ctx: MutationCtx,
   args: UpdateResourceArgs,
@@ -611,16 +477,12 @@ export async function updateResource(
       texts: catalogResourceModerationTexts(finalResource),
     });
   }
-  await writeAudit(ctx, {
+  await audit(ctx, "resource.updated", "catalogResource", resource._id, {
     organizationId: args.organizationId,
     actorProfileId: args.actorProfileId,
-    action: "resource.updated",
-    targetType: "catalogResource",
-    targetId: resource._id,
     details: Object.keys(patch).join(","),
   });
 }
-
 export interface SetResourceImagesArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
@@ -628,11 +490,6 @@ export interface SetResourceImagesArgs {
   resourceId: Id<"catalogResources">;
   imageFileIds: Array<Id<"fileRecords">>;
 }
-
-/**
- * Replace a resource's gateway images, releasing claims for removed storage
- * blobs and auditing `resource.imagesUpdated`.
- */
 export async function setResourceImages(
   ctx: Pick<MutationCtx, "db">,
   args: SetResourceImagesArgs,
@@ -644,16 +501,15 @@ export async function setResourceImages(
   if (!resource) {
     throw new ConvexError("Resource not found in this organization");
   }
-  const claimed = await claimGatewayFileIds(ctx, {
+  const storageIds = await claimCatalogImageFiles(ctx, {
     fileIds: args.imageFileIds,
     claimedByType: "catalogResource",
     claimedById: resource._id,
     actorProfileId: args.actorProfileId,
     actorIsPlatformAdmin: args.actorIsPlatformAdmin,
     organizationId: args.organizationId,
+    label: "Resource images",
   });
-  assertImageFileMimes(claimed, "Resource images");
-  const storageIds = claimed.map((file) => file.storageId);
   const nextStorageIds = new Set(storageIds);
   const releasedStorageIds = resource.imageFileIds.filter(
     (storageId) => !nextStorageIds.has(storageId),
@@ -668,22 +524,12 @@ export async function setResourceImages(
       claimedById: resource._id,
     });
   }
-  await writeAudit(ctx, {
+  await audit(ctx, "resource.imagesUpdated", "catalogResource", resource._id, {
     organizationId: args.organizationId,
     actorProfileId: args.actorProfileId,
-    action: "resource.imagesUpdated",
-    targetType: "catalogResource",
-    targetId: resource._id,
     details: `files=${storageIds.length}`,
   });
 }
-
-/**
- * Peak simultaneous committed usage of a resource by future/ongoing scheduled
- * occurrences (quantity 1 each) and active (non-cancelled/rejected) booking
- * lines (line.quantity each). Both windows are bounded by the 31-day maximum
- * occurrence/line duration and fail closed with an explicit overflow error.
- */
 async function committedResourceUsage(
   ctx: { db: QueryCtx["db"] },
   args: {
@@ -692,17 +538,13 @@ async function committedResourceUsage(
     now: number;
   },
 ): Promise<number> {
-  const occurrenceScan = await listOccurrenceDocsByOrgWindow(ctx, {
+  const occurrences = await loadBoundedOrgOccurrences(ctx, {
     organizationId: args.organizationId,
     status: "scheduled",
     rangeStart: args.now - MAX_OCCURRENCE_DURATION_MS,
     limit: MAX_RESOURCE_OCCURRENCE_SCAN,
+    overflowMessage: `Too many occurrences to validate resource capacity changes (max ${MAX_RESOURCE_OCCURRENCE_SCAN})`,
   });
-  if (occurrenceScan.truncated) {
-    throw new ConvexError(
-      `Too many occurrences to validate resource capacity changes (max ${MAX_RESOURCE_OCCURRENCE_SCAN})`,
-    );
-  }
   const lineScan = await listActiveBookingLinesForResourceWindow(ctx, {
     organizationId: args.organizationId,
     resourceId: args.resourceId,
@@ -714,8 +556,6 @@ async function committedResourceUsage(
       `Too many booking lines to validate resource capacity changes (max ${MAX_RESOURCE_BOOKING_LINE_SCAN})`,
     );
   }
-  const occurrences = occurrenceScan.rows;
-  const lines = lineScan.rows;
   const windows: QuantifiedWindow[] = [];
   for (const occurrence of occurrences) {
     if (occurrence.organizationId !== args.organizationId) continue;
@@ -727,7 +567,7 @@ async function committedResourceUsage(
       quantity: 1,
     });
   }
-  for (const line of lines) {
+  for (const line of lineScan.rows) {
     if (line.organizationId !== args.organizationId) continue;
     if (line.endsAt <= args.now) continue;
     if (!Number.isSafeInteger(line.quantity) || line.quantity < 0) {
@@ -748,18 +588,11 @@ async function committedResourceUsage(
     );
   }
 }
-
 export interface DeleteResourceArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
   resourceId: Id<"catalogResources">;
 }
-
-/**
- * Delete a resource after verifying it has no event-type references, active
- * booking lines, or upcoming occurrences; releases image claims and writes the
- * `resource.deleted` audit row.
- */
 export async function deleteResource(
   ctx: Pick<MutationCtx, "db">,
   args: DeleteResourceArgs,
@@ -771,26 +604,15 @@ export async function deleteResource(
   if (!resource) {
     throw new ConvexError("Resource not found in this organization");
   }
-  const joinScan = await listEventTypeResourceDocsByResource(ctx, {
-    resourceId: resource._id,
-    limit: MAX_EVENT_TYPE_REFERENCE_SCAN,
+  await assertNoEventTypeReferences(ctx, {
+    organizationId: args.organizationId,
+    ...(await listEventTypeResourceDocsByResource(ctx, {
+      resourceId: resource._id,
+      limit: MAX_EVENT_TYPE_REFERENCE_SCAN,
+    })),
+    maxScan: MAX_EVENT_TYPE_REFERENCE_SCAN,
+    label: "Resource",
   });
-  if (joinScan.truncated) {
-    throw new ConvexError(
-      `Too many event type references to validate resource deletion (max ${MAX_EVENT_TYPE_REFERENCE_SCAN})`,
-    );
-  }
-  for (const join of joinScan.rows) {
-    const eventType = await getEventTypeById(ctx, {
-      organizationId: args.organizationId,
-      eventTypeId: join.eventTypeId,
-    });
-    if (eventType) {
-      throw new ConvexError(
-        "Resource is referenced by an event type; remove the reference first.",
-      );
-    }
-  }
   const bookingLineScan = await listBookingLineDocsByResourceWindow(ctx, {
     organizationId: args.organizationId,
     resourceId: resource._id,
@@ -823,29 +645,19 @@ export async function deleteResource(
     );
   }
   const now = Date.now();
-  const futureScan = await listOccurrenceDocsByOrgWindow(ctx, {
-    organizationId: args.organizationId,
-    rangeStart: now - MAX_OCCURRENCE_DURATION_MS,
-    limit: MAX_RESOURCE_OCCURRENCE_SCAN,
-  });
-  if (futureScan.truncated) {
-    throw new ConvexError(
-      `Too many occurrences to validate resource deletion (max ${MAX_RESOURCE_OCCURRENCE_SCAN})`,
-    );
-  }
-  const future = futureScan.rows;
-  if (
-    future.some(
-      (o) =>
-        o.status !== "cancelled" &&
-        o.endsAt > now &&
-        o.resourceIds.includes(resource._id),
-    )
-  ) {
-    throw new ConvexError(
-      "Resource is used by upcoming occurrences; cancel those first.",
-    );
-  }
+  assertNoBlockingOccurrence(
+    await loadBoundedOrgOccurrences(ctx, {
+      organizationId: args.organizationId,
+      rangeStart: now - MAX_OCCURRENCE_DURATION_MS,
+      limit: MAX_RESOURCE_OCCURRENCE_SCAN,
+      overflowMessage: `Too many occurrences to validate resource deletion (max ${MAX_RESOURCE_OCCURRENCE_SCAN})`,
+    }),
+    {
+      now,
+      label: "Resource",
+      matches: (o) => o.resourceIds.includes(resource._id),
+    },
+  );
   if (resource.imageFileIds.length > 0) {
     await releaseGatewayFileClaimsByStorageIds(ctx, {
       storageIds: resource.imageFileIds,
@@ -854,42 +666,25 @@ export async function deleteResource(
     });
   }
   await ctx.db.delete("catalogResources", resource._id);
-  await writeAudit(ctx, {
+  await audit(ctx, "resource.deleted", "catalogResource", resource._id, {
     organizationId: args.organizationId,
     actorProfileId: args.actorProfileId,
-    action: "resource.deleted",
-    targetType: "catalogResource",
-    targetId: resource._id,
   });
 }
-
 export interface ListResourcesArgs {
   organizationId: Id<"organizations">;
   viewerIsStaff: boolean;
-  /** Optional page cap in [1, 500]; defaults to 500. */
   limit?: number;
 }
-
-/** Arguments for cursor-paginated viewer resource listings. */
 export interface ListResourcesPageArgs extends ListResourcesArgs {
-  /** Opaque continuation cursor from a previous page's `nextCursor`. */
   cursor?: string;
 }
-
-/** Bounded cursor-paginated result for viewer resource listings. */
 export interface ListResourcesPageResult {
   items: ResourceListDto[];
   truncated: boolean;
   hasMore: boolean;
   nextCursor?: string;
 }
-
-/**
- * Cursor-paginated viewer resource list with honest `+1` look-ahead
- * truncation for both staff (`by_org_status`) and non-staff
- * (`by_org_moderation_status`). Non-staff never scan hidden rows and never
- * starve behind pending/flagged entries.
- */
 export async function listResourcesPage(
   ctx: Pick<QueryCtx, "db" | "storage">,
   args: ListResourcesPageArgs,
@@ -915,32 +710,15 @@ export async function listResourcesPage(
     ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
   };
 }
-
-/**
- * Bounded list query for a viewer: returns the first page (up to `limit`,
- * default `MAX_CATALOG_LIST`) of viewer-visible resources without crashing or
- * scanning hidden rows for non-staff. Callers needing truncation metadata or
- * subsequent pages should use `listResourcesPage`.
- */
-export async function listResources(
+export const listResources = async (
   ctx: Pick<QueryCtx, "db" | "storage">,
   args: ListResourcesArgs,
-): Promise<ResourceListDto[]> {
-  const page = await listResourcesPage(ctx, args);
-  return page.items;
-}
-
+): Promise<ResourceListDto[]> => (await listResourcesPage(ctx, args)).items;
 export interface GetResourceArgs {
   organizationId: Id<"organizations">;
   viewerIsStaff: boolean;
   resourceId: Id<"catalogResources">;
 }
-
-/**
- * Single-resource query for a viewer. Throws the not-found error when the
- * resource is missing or in another organization, and hides non-public
- * moderation states from non-staff viewers.
- */
 export async function getResource(
   ctx: Pick<QueryCtx, "db" | "storage">,
   args: GetResourceArgs,

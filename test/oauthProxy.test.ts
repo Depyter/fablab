@@ -1,21 +1,5 @@
 // End-to-end integration and security tests for Better Auth's `oAuthProxy`
-// flow between a Cloudflare Workers preview origin and the production origin.
-//
-// Drives TWO isolated `convexTest` deployments (preview + production) over the
-// real Convex HTTP router (`convex/http.ts`) with a real RS256-signed Google
-// OIDC ID token and mocked Google token/JWKS endpoints:
-//   1. Preview `POST /api/auth/sign-in/social` -> Google authorize URL pointing
-//      `redirect_uri` to production with an encrypted OAuth proxy `state`.
-//   2. Production `GET /api/auth/callback/google` -> stateless code exchange
-//      (zero user/session rows written to prod DB) + 302 redirect back to
-//      preview `/api/auth/callback/google/oauth-proxy` with encrypted profile.
-//   3. Preview `GET /api/auth/callback/google/oauth-proxy` -> verifies state +
-//      profile, creates preview user/session/profile (`emailVerified: true` so
-//      `PLATFORM_ADMIN_EMAILS` bootstrap works), sets `__Secure-` session
-//      cookie, and redirects 302 to `/admin/today`.
-//   4. Negative checks: replay rejection, mismatched secret, untrusted
-//      callbackURL rejection, and strict config validation on
-//      `OAUTH_PROXY_PRODUCTION_URL`.
+// flow between a Cloudflare Workers preview origin and production origin.
 import { generateKeyPairSync, sign } from "node:crypto";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { createAuthOptions } from "../convex/auth";
@@ -30,6 +14,54 @@ const SHARED_SECRET = "shared-oauth-proxy-secret-0123456789abcdef";
 const GOOGLE_CLIENT_ID = "test-google-client-id.apps.googleusercontent.com";
 const GOOGLE_CLIENT_SECRET = "test-google-client-secret";
 const GOOGLE_KID = "test-google-rsa-key-1";
+
+type Ctx = Awaited<ReturnType<typeof setupUsers>>;
+
+const PREVIEW_ENV = {
+  VITE_ENV: "preview",
+  CURRENT_SITE_URL: PREVIEW_ORIGIN,
+  OAUTH_PROXY_PRODUCTION_URL: PROD_ORIGIN,
+  BETTER_AUTH_SECRET: SHARED_SECRET,
+  GOOGLE_CLIENT_ID,
+  GOOGLE_CLIENT_SECRET,
+};
+const PROD_ENV = {
+  VITE_ENV: "production",
+  CURRENT_SITE_URL: PROD_ORIGIN,
+  OAUTH_PROXY_PRODUCTION_URL: undefined,
+  BETTER_AUTH_SECRET: SHARED_SECRET,
+  GOOGLE_CLIENT_ID,
+  GOOGLE_CLIENT_SECRET,
+};
+
+const forwardedHeaders = (origin: string) => ({
+  "x-better-auth-forwarded-host": new URL(origin).host,
+  "x-better-auth-forwarded-proto": "https",
+});
+
+const get = (ctx: Ctx, origin: string, path: string) =>
+  ctx.t.fetch(path, { method: "GET", headers: forwardedHeaders(origin) });
+
+const signIn = (ctx: Ctx, origin: string, extra: Record<string, string> = {}) =>
+  ctx.t.fetch("/api/auth/sign-in/social", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      origin,
+      ...forwardedHeaders(origin),
+    },
+    body: JSON.stringify({
+      provider: "google",
+      callbackURL: "/admin/today",
+      ...extra,
+    }),
+  });
+
+const profileByEmail = (ctx: Ctx, email: string) =>
+  ctx.t.run(async (c) => {
+    const rows = await c.db.query("userProfile").collect();
+    return rows.find((row) => row.email === email) ?? null;
+  });
 
 function toBase64Url(input: Buffer | string): string {
   const buf = typeof input === "string" ? Buffer.from(input, "utf8") : input;
@@ -177,38 +209,21 @@ describe("OAUTH_PROXY_PRODUCTION_URL config resolution", () => {
       );
     });
 
-    await withEnv({ OAUTH_PROXY_PRODUCTION_URL: "not-a-url" }, () => {
-      expect(() =>
-        resolveOAuthProxyProductionUrl(PREVIEW_ORIGIN, true),
-      ).toThrow(/valid absolute URL/);
-    });
-
-    await withEnv(
-      { OAUTH_PROXY_PRODUCTION_URL: "http://fablab.harleyvan.com" },
-      () => {
+    for (const [value, pattern] of [
+      ["not-a-url", /valid absolute URL/],
+      ["http://fablab.harleyvan.com", /must use https:\/\//],
+      [
+        "https://user:pass@fablab.harleyvan.com",
+        /must not contain credentials/,
+      ],
+      ["https://fablab.harleyvan.com/api/auth", /bare origin/],
+    ] as const) {
+      await withEnv({ OAUTH_PROXY_PRODUCTION_URL: value }, () => {
         expect(() =>
           resolveOAuthProxyProductionUrl(PREVIEW_ORIGIN, true),
-        ).toThrow(/must use https:\/\//);
-      },
-    );
-
-    await withEnv(
-      { OAUTH_PROXY_PRODUCTION_URL: "https://user:pass@fablab.harleyvan.com" },
-      () => {
-        expect(() =>
-          resolveOAuthProxyProductionUrl(PREVIEW_ORIGIN, true),
-        ).toThrow(/must not contain credentials/);
-      },
-    );
-
-    await withEnv(
-      { OAUTH_PROXY_PRODUCTION_URL: "https://fablab.harleyvan.com/api/auth" },
-      () => {
-        expect(() =>
-          resolveOAuthProxyProductionUrl(PREVIEW_ORIGIN, true),
-        ).toThrow(/bare origin/);
-      },
-    );
+        ).toThrow(pattern);
+      });
+    }
 
     await withEnv(
       { OAUTH_PROXY_PRODUCTION_URL: "https://other.example.test" },
@@ -221,30 +236,20 @@ describe("OAUTH_PROXY_PRODUCTION_URL config resolution", () => {
   });
 
   test("registers oAuthProxy and google social provider in preview when OAUTH_PROXY_PRODUCTION_URL is configured", async () => {
-    await withEnv(
-      {
-        VITE_ENV: "preview",
-        CURRENT_SITE_URL: PREVIEW_ORIGIN,
-        OAUTH_PROXY_PRODUCTION_URL: PROD_ORIGIN,
-        BETTER_AUTH_SECRET: SHARED_SECRET,
-        GOOGLE_CLIENT_ID,
-        GOOGLE_CLIENT_SECRET,
-      },
-      () => {
-        const options = createAuthOptions({} as never);
-        expect(options.emailAndPassword.enabled).toBe(true);
-        expect(options.socialProviders).toHaveProperty("google");
-        expect(options.rateLimit.customRules["/sign-in/social"]).toEqual({
-          window: 60,
-          max: 120,
-        });
-        expect(options.rateLimit.customRules["/callback/**"]).toEqual({
-          window: 60,
-          max: 120,
-        });
-        expect(options.plugins.map((p) => p.id)).toContain("oauth-proxy");
-      },
-    );
+    await withEnv(PREVIEW_ENV, () => {
+      const options = createAuthOptions({} as never);
+      expect(options.emailAndPassword.enabled).toBe(true);
+      expect(options.socialProviders).toHaveProperty("google");
+      expect(options.rateLimit.customRules["/sign-in/social"]).toEqual({
+        window: 60,
+        max: 120,
+      });
+      expect(options.rateLimit.customRules["/callback/**"]).toEqual({
+        window: 60,
+        max: 120,
+      });
+      expect(options.plugins.map((p) => p.id)).toContain("oauth-proxy");
+    });
   });
 
   test("fails closed when OAUTH_PROXY_PRODUCTION_URL is set without CURRENT_SITE_URL or when preview uses HTTP", async () => {
@@ -311,29 +316,8 @@ describe("Better Auth oAuthProxy end-to-end round-trip (preview <-> production)"
     const { tokenRequests } = installGoogleFetchMock(fixture);
 
     // Step 1: Preview Cloudflare Worker forwards POST /api/auth/sign-in/social
-    const signInResponse = await withEnv(
-      {
-        VITE_ENV: "preview",
-        CURRENT_SITE_URL: PREVIEW_ORIGIN,
-        OAUTH_PROXY_PRODUCTION_URL: PROD_ORIGIN,
-        BETTER_AUTH_SECRET: SHARED_SECRET,
-        GOOGLE_CLIENT_ID,
-        GOOGLE_CLIENT_SECRET,
-      },
-      async () =>
-        await preview.t.fetch("/api/auth/sign-in/social", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            origin: PREVIEW_ORIGIN,
-            "x-better-auth-forwarded-host": new URL(PREVIEW_ORIGIN).host,
-            "x-better-auth-forwarded-proto": "https",
-          },
-          body: JSON.stringify({
-            provider: "google",
-            callbackURL: "/admin/today",
-          }),
-        }),
+    const signInResponse = await withEnv(PREVIEW_ENV, () =>
+      signIn(preview, PREVIEW_ORIGIN),
     );
 
     expect(signInResponse.status).toBe(200);
@@ -355,26 +339,12 @@ describe("Better Auth oAuthProxy end-to-end round-trip (preview <-> production)"
     expect(encryptedState).toBeTruthy();
 
     // Step 2: Google redirects browser to production /api/auth/callback/google
-    const prodCallbackResponse = await withEnv(
-      {
-        VITE_ENV: "production",
-        CURRENT_SITE_URL: PROD_ORIGIN,
-        OAUTH_PROXY_PRODUCTION_URL: undefined,
-        BETTER_AUTH_SECRET: SHARED_SECRET,
-        GOOGLE_CLIENT_ID,
-        GOOGLE_CLIENT_SECRET,
-      },
-      async () =>
-        await production.t.fetch(
-          `/api/auth/callback/google?code=mock-auth-code&state=${encodeURIComponent(encryptedState ?? "")}`,
-          {
-            method: "GET",
-            headers: {
-              "x-better-auth-forwarded-host": new URL(PROD_ORIGIN).host,
-              "x-better-auth-forwarded-proto": "https",
-            },
-          },
-        ),
+    const prodCallbackResponse = await withEnv(PROD_ENV, () =>
+      get(
+        production,
+        PROD_ORIGIN,
+        `/api/auth/callback/google?code=mock-auth-code&state=${encodeURIComponent(encryptedState ?? "")}`,
+      ),
     );
 
     expect(prodCallbackResponse.status).toBe(302);
@@ -397,34 +367,13 @@ describe("Better Auth oAuthProxy end-to-end round-trip (preview <-> production)"
     expect(tokenRequests[0]?.params.get("code")).toBe("mock-auth-code");
 
     // Production stays stateless: no userProfile created on production for the preview login.
-    const prodProfile = await production.t.run(async (c) => {
-      const rows = await c.db.query("userProfile").collect();
-      return rows.find((row) => row.email === oauthEmail) ?? null;
-    });
-    expect(prodProfile).toBeNull();
+    expect(await profileByEmail(production, oauthEmail)).toBeNull();
 
     // Step 3: Browser follows 302 back to preview /api/auth/callback/google/oauth-proxy
+    const completionPath = `${proxyReturnUrl.pathname}${proxyReturnUrl.search}`;
     const previewCompletionResponse = await withEnv(
-      {
-        VITE_ENV: "preview",
-        CURRENT_SITE_URL: PREVIEW_ORIGIN,
-        OAUTH_PROXY_PRODUCTION_URL: PROD_ORIGIN,
-        BETTER_AUTH_SECRET: SHARED_SECRET,
-        GOOGLE_CLIENT_ID,
-        GOOGLE_CLIENT_SECRET,
-        PLATFORM_ADMIN_EMAILS: oauthEmail,
-      },
-      async () =>
-        await preview.t.fetch(
-          `${proxyReturnUrl.pathname}${proxyReturnUrl.search}`,
-          {
-            method: "GET",
-            headers: {
-              "x-better-auth-forwarded-host": new URL(PREVIEW_ORIGIN).host,
-              "x-better-auth-forwarded-proto": "https",
-            },
-          },
-        ),
+      { ...PREVIEW_ENV, PLATFORM_ADMIN_EMAILS: oauthEmail },
+      () => get(preview, PREVIEW_ORIGIN, completionPath),
     );
 
     expect(previewCompletionResponse.status).toBe(302);
@@ -438,10 +387,7 @@ describe("Better Auth oAuthProxy end-to-end round-trip (preview <-> production)"
     expect(setCookieHeader).toContain("Secure");
 
     // Preview userProfile was created with verified Google email and bootstrapped as platform admin.
-    const previewProfile = await preview.t.run(async (c) => {
-      const rows = await c.db.query("userProfile").collect();
-      return rows.find((row) => row.email === oauthEmail) ?? null;
-    });
+    const previewProfile = await profileByEmail(preview, oauthEmail);
     expect(previewProfile).not.toBeNull();
     expect(previewProfile?.name).toBe("Preview Tester");
     expect(previewProfile?.platformAdmin).toBe(true);
@@ -451,26 +397,8 @@ describe("Better Auth oAuthProxy end-to-end round-trip (preview <-> production)"
     ]);
 
     // Step 4: Replaying the same completion callback fails closed (verification consumed once).
-    const replayResponse = await withEnv(
-      {
-        VITE_ENV: "preview",
-        CURRENT_SITE_URL: PREVIEW_ORIGIN,
-        OAUTH_PROXY_PRODUCTION_URL: PROD_ORIGIN,
-        BETTER_AUTH_SECRET: SHARED_SECRET,
-        GOOGLE_CLIENT_ID,
-        GOOGLE_CLIENT_SECRET,
-      },
-      async () =>
-        await preview.t.fetch(
-          `${proxyReturnUrl.pathname}${proxyReturnUrl.search}`,
-          {
-            method: "GET",
-            headers: {
-              "x-better-auth-forwarded-host": new URL(PREVIEW_ORIGIN).host,
-              "x-better-auth-forwarded-proto": "https",
-            },
-          },
-        ),
+    const replayResponse = await withEnv(PREVIEW_ENV, () =>
+      get(preview, PREVIEW_ORIGIN, completionPath),
     );
 
     expect(replayResponse.status).toBe(302);
@@ -481,26 +409,12 @@ describe("Better Auth oAuthProxy end-to-end round-trip (preview <-> production)"
 
   test("rejects untrusted callbackURL on preview oauth-proxy completion endpoint", async () => {
     const preview = await setupUsers();
-    const res = await withEnv(
-      {
-        VITE_ENV: "preview",
-        CURRENT_SITE_URL: PREVIEW_ORIGIN,
-        OAUTH_PROXY_PRODUCTION_URL: PROD_ORIGIN,
-        BETTER_AUTH_SECRET: SHARED_SECRET,
-        GOOGLE_CLIENT_ID,
-        GOOGLE_CLIENT_SECRET,
-      },
-      async () =>
-        await preview.t.fetch(
-          "/api/auth/callback/google/oauth-proxy?callbackURL=https://evil.example.test/steal&profile=bogus",
-          {
-            method: "GET",
-            headers: {
-              "x-better-auth-forwarded-host": new URL(PREVIEW_ORIGIN).host,
-              "x-better-auth-forwarded-proto": "https",
-            },
-          },
-        ),
+    const res = await withEnv(PREVIEW_ENV, () =>
+      get(
+        preview,
+        PREVIEW_ORIGIN,
+        "/api/auth/callback/google/oauth-proxy?callbackURL=https://evil.example.test/steal&profile=bogus",
+      ),
     );
 
     expect(res.status).toBe(403);
@@ -510,29 +424,8 @@ describe("Better Auth oAuthProxy end-to-end round-trip (preview <-> production)"
     const preview = await setupUsers();
     const production = await setupUsers();
 
-    const signInResponse = await withEnv(
-      {
-        VITE_ENV: "preview",
-        CURRENT_SITE_URL: PREVIEW_ORIGIN,
-        OAUTH_PROXY_PRODUCTION_URL: PROD_ORIGIN,
-        BETTER_AUTH_SECRET: SHARED_SECRET,
-        GOOGLE_CLIENT_ID,
-        GOOGLE_CLIENT_SECRET,
-      },
-      async () =>
-        await preview.t.fetch("/api/auth/sign-in/social", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            origin: PREVIEW_ORIGIN,
-            "x-better-auth-forwarded-host": new URL(PREVIEW_ORIGIN).host,
-            "x-better-auth-forwarded-proto": "https",
-          },
-          body: JSON.stringify({
-            provider: "google",
-            callbackURL: "/admin/today",
-          }),
-        }),
+    const signInResponse = await withEnv(PREVIEW_ENV, () =>
+      signIn(preview, PREVIEW_ORIGIN),
     );
 
     const { url } = (await signInResponse.json()) as { url: string };
@@ -540,23 +433,14 @@ describe("Better Auth oAuthProxy end-to-end round-trip (preview <-> production)"
 
     const prodResponse = await withEnv(
       {
-        VITE_ENV: "production",
-        CURRENT_SITE_URL: PROD_ORIGIN,
-        OAUTH_PROXY_PRODUCTION_URL: undefined,
+        ...PROD_ENV,
         BETTER_AUTH_SECRET: "different-prod-secret-9876543210fedcba",
-        GOOGLE_CLIENT_ID,
-        GOOGLE_CLIENT_SECRET,
       },
-      async () =>
-        await production.t.fetch(
+      () =>
+        get(
+          production,
+          PROD_ORIGIN,
           `/api/auth/callback/google?code=mock-auth-code&state=${encodeURIComponent(encryptedState)}`,
-          {
-            method: "GET",
-            headers: {
-              "x-better-auth-forwarded-host": new URL(PROD_ORIGIN).host,
-              "x-better-auth-forwarded-proto": "https",
-            },
-          },
         ),
     );
 
@@ -568,30 +452,7 @@ describe("Better Auth oAuthProxy end-to-end round-trip (preview <-> production)"
 
   test("normal production Google sign-in skips proxy when origin matches productionURL", async () => {
     const production = await setupUsers();
-    const res = await withEnv(
-      {
-        VITE_ENV: "production",
-        CURRENT_SITE_URL: PROD_ORIGIN,
-        OAUTH_PROXY_PRODUCTION_URL: undefined,
-        BETTER_AUTH_SECRET: SHARED_SECRET,
-        GOOGLE_CLIENT_ID,
-        GOOGLE_CLIENT_SECRET,
-      },
-      async () =>
-        await production.t.fetch("/api/auth/sign-in/social", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            origin: PROD_ORIGIN,
-            "x-better-auth-forwarded-host": new URL(PROD_ORIGIN).host,
-            "x-better-auth-forwarded-proto": "https",
-          },
-          body: JSON.stringify({
-            provider: "google",
-            callbackURL: "/admin/today",
-          }),
-        }),
-    );
+    const res = await withEnv(PROD_ENV, () => signIn(production, PROD_ORIGIN));
 
     expect(res.status).toBe(200);
     const body = (await res.json()) as { url?: string; redirect?: boolean };
@@ -609,70 +470,30 @@ describe("Better Auth oAuthProxy end-to-end round-trip (preview <-> production)"
     const production = await setupUsers();
     const preview = await setupUsers();
 
-    const prodCompletionRes = await withEnv(
-      {
-        VITE_ENV: "production",
-        CURRENT_SITE_URL: PROD_ORIGIN,
-        BETTER_AUTH_SECRET: SHARED_SECRET,
-        GOOGLE_CLIENT_ID,
-        GOOGLE_CLIENT_SECRET,
-      },
-      async () =>
-        await production.t.fetch(
-          "/api/auth/callback/google/oauth-proxy?callbackURL=%2Fadmin%2Ftoday&profile=abc",
-          {
-            method: "GET",
-            headers: {
-              "x-better-auth-forwarded-host": new URL(PROD_ORIGIN).host,
-              "x-better-auth-forwarded-proto": "https",
-            },
-          },
-        ),
+    const prodCompletionRes = await withEnv(PROD_ENV, () =>
+      get(
+        production,
+        PROD_ORIGIN,
+        "/api/auth/callback/google/oauth-proxy?callbackURL=%2Fadmin%2Ftoday&profile=abc",
+      ),
     );
     expect(prodCompletionRes.status).toBe(404);
 
-    const prodDeprecatedRes = await withEnv(
-      {
-        VITE_ENV: "production",
-        CURRENT_SITE_URL: PROD_ORIGIN,
-        BETTER_AUTH_SECRET: SHARED_SECRET,
-        GOOGLE_CLIENT_ID,
-        GOOGLE_CLIENT_SECRET,
-      },
-      async () =>
-        await production.t.fetch(
-          "/api/auth/oauth-proxy-callback?callbackURL=%2Fadmin%2Ftoday&profile=abc",
-          {
-            method: "GET",
-            headers: {
-              "x-better-auth-forwarded-host": new URL(PROD_ORIGIN).host,
-              "x-better-auth-forwarded-proto": "https",
-            },
-          },
-        ),
+    const prodDeprecatedRes = await withEnv(PROD_ENV, () =>
+      get(
+        production,
+        PROD_ORIGIN,
+        "/api/auth/oauth-proxy-callback?callbackURL=%2Fadmin%2Ftoday&profile=abc",
+      ),
     );
     expect(prodDeprecatedRes.status).toBe(404);
 
-    const previewDeprecatedRes = await withEnv(
-      {
-        VITE_ENV: "preview",
-        CURRENT_SITE_URL: PREVIEW_ORIGIN,
-        OAUTH_PROXY_PRODUCTION_URL: PROD_ORIGIN,
-        BETTER_AUTH_SECRET: SHARED_SECRET,
-        GOOGLE_CLIENT_ID,
-        GOOGLE_CLIENT_SECRET,
-      },
-      async () =>
-        await preview.t.fetch(
-          "/api/auth/oauth-proxy-callback?callbackURL=%2Fadmin%2Ftoday&profile=abc",
-          {
-            method: "GET",
-            headers: {
-              "x-better-auth-forwarded-host": new URL(PREVIEW_ORIGIN).host,
-              "x-better-auth-forwarded-proto": "https",
-            },
-          },
-        ),
+    const previewDeprecatedRes = await withEnv(PREVIEW_ENV, () =>
+      get(
+        preview,
+        PREVIEW_ORIGIN,
+        "/api/auth/oauth-proxy-callback?callbackURL=%2Fadmin%2Ftoday&profile=abc",
+      ),
     );
     expect(previewDeprecatedRes.status).toBe(404);
   });
@@ -682,6 +503,8 @@ describe("Better Auth oAuthProxy end-to-end round-trip (preview <-> production)"
     const production = await setupUsers();
     const proxySecret = "dedicated-oauth-proxy-secret-0123456789abcdef";
     const oauthEmail = "isolated-proxy-user@example.com";
+    const previewSecret = "preview-only-secret-aaaaaaaaaaaaaaaaaaaaaaaa";
+    const prodSecret = "prod-only-secret-bbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     const fixture = createMockGoogleOidcFixture({
       sub: "google-sub-isolated-1",
@@ -693,56 +516,33 @@ describe("Better Auth oAuthProxy end-to-end round-trip (preview <-> production)"
 
     const signInRes = await withEnv(
       {
-        VITE_ENV: "preview",
-        CURRENT_SITE_URL: PREVIEW_ORIGIN,
-        OAUTH_PROXY_PRODUCTION_URL: PROD_ORIGIN,
+        ...PREVIEW_ENV,
         OAUTH_PROXY_SECRET: proxySecret,
-        BETTER_AUTH_SECRET: "preview-only-secret-aaaaaaaaaaaaaaaaaaaaaaaa",
-        GOOGLE_CLIENT_ID,
-        GOOGLE_CLIENT_SECRET,
+        BETTER_AUTH_SECRET: previewSecret,
       },
-      async () =>
-        await preview.t.fetch("/api/auth/sign-in/social", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            origin: PREVIEW_ORIGIN,
-            "x-better-auth-forwarded-host": new URL(PREVIEW_ORIGIN).host,
-            "x-better-auth-forwarded-proto": "https",
-          },
-          body: JSON.stringify({
-            provider: "google",
-            callbackURL: "/admin/today",
-            errorCallbackURL: `${PREVIEW_ORIGIN}/admin`,
-          }),
+      () =>
+        signIn(preview, PREVIEW_ORIGIN, {
+          errorCallbackURL: `${PREVIEW_ORIGIN}/admin`,
         }),
     );
     expect(signInRes.status).toBe(200);
     const { url } = (await signInRes.json()) as { url: string };
     const encryptedState = new URL(url).searchParams.get("state") ?? "";
 
+    const callbackPath = `/api/auth/callback/google?code=mock-code&state=${encodeURIComponent(encryptedState)}`;
+    const prodBaseEnv = {
+      ...PROD_ENV,
+      OAUTH_PROXY_SECRET: proxySecret,
+      BETTER_AUTH_SECRET: prodSecret,
+    };
+
     // Disallowed preview origin is blocked on production before leaking encrypted profile.
     const blockedProdRes = await withEnv(
       {
-        VITE_ENV: "production",
-        CURRENT_SITE_URL: PROD_ORIGIN,
-        OAUTH_PROXY_SECRET: proxySecret,
+        ...prodBaseEnv,
         OAUTH_PROXY_ALLOWED_ORIGINS: "https://pr-*-other-app.workers.dev",
-        BETTER_AUTH_SECRET: "prod-only-secret-bbbbbbbbbbbbbbbbbbbbbbbbbb",
-        GOOGLE_CLIENT_ID,
-        GOOGLE_CLIENT_SECRET,
       },
-      async () =>
-        await production.t.fetch(
-          `/api/auth/callback/google?code=mock-code&state=${encodeURIComponent(encryptedState)}`,
-          {
-            method: "GET",
-            headers: {
-              "x-better-auth-forwarded-host": new URL(PROD_ORIGIN).host,
-              "x-better-auth-forwarded-proto": "https",
-            },
-          },
-        ),
+      () => get(production, PROD_ORIGIN, callbackPath),
     );
     expect(blockedProdRes.status).toBe(302);
     expect(blockedProdRes.headers.get("location")).toBe(
@@ -752,26 +552,11 @@ describe("Better Auth oAuthProxy end-to-end round-trip (preview <-> production)"
     // Matching wildcard allowlist succeeds with distinct prod vs preview BETTER_AUTH_SECRET.
     const allowedProdRes = await withEnv(
       {
-        VITE_ENV: "production",
-        CURRENT_SITE_URL: PROD_ORIGIN,
-        OAUTH_PROXY_SECRET: proxySecret,
+        ...prodBaseEnv,
         OAUTH_PROXY_ALLOWED_ORIGINS:
           "https://pr-*-fablab-preview.acabalharleyvan.workers.dev",
-        BETTER_AUTH_SECRET: "prod-only-secret-bbbbbbbbbbbbbbbbbbbbbbbbbb",
-        GOOGLE_CLIENT_ID,
-        GOOGLE_CLIENT_SECRET,
       },
-      async () =>
-        await production.t.fetch(
-          `/api/auth/callback/google?code=mock-code&state=${encodeURIComponent(encryptedState)}`,
-          {
-            method: "GET",
-            headers: {
-              "x-better-auth-forwarded-host": new URL(PROD_ORIGIN).host,
-              "x-better-auth-forwarded-proto": "https",
-            },
-          },
-        ),
+      () => get(production, PROD_ORIGIN, callbackPath),
     );
     expect(allowedProdRes.status).toBe(302);
     const returnUrl = new URL(allowedProdRes.headers.get("location") ?? "");
@@ -780,31 +565,22 @@ describe("Better Auth oAuthProxy end-to-end round-trip (preview <-> production)"
     // Unverified Google email must NOT bootstrap PLATFORM_ADMIN_EMAILS on preview.
     const completionRes = await withEnv(
       {
-        VITE_ENV: "preview",
-        CURRENT_SITE_URL: PREVIEW_ORIGIN,
-        OAUTH_PROXY_PRODUCTION_URL: PROD_ORIGIN,
+        ...PREVIEW_ENV,
         OAUTH_PROXY_SECRET: proxySecret,
-        BETTER_AUTH_SECRET: "preview-only-secret-aaaaaaaaaaaaaaaaaaaaaaaa",
-        GOOGLE_CLIENT_ID,
-        GOOGLE_CLIENT_SECRET,
+        BETTER_AUTH_SECRET: previewSecret,
         PLATFORM_ADMIN_EMAILS: oauthEmail,
       },
-      async () =>
-        await preview.t.fetch(`${returnUrl.pathname}${returnUrl.search}`, {
-          method: "GET",
-          headers: {
-            "x-better-auth-forwarded-host": new URL(PREVIEW_ORIGIN).host,
-            "x-better-auth-forwarded-proto": "https",
-          },
-        }),
+      () =>
+        get(
+          preview,
+          PREVIEW_ORIGIN,
+          `${returnUrl.pathname}${returnUrl.search}`,
+        ),
     );
     expect(completionRes.status).toBe(302);
     expect(completionRes.headers.get("location")).toBe("/admin/today");
 
-    const profile = await preview.t.run(async (c) => {
-      const rows = await c.db.query("userProfile").collect();
-      return rows.find((row) => row.email === oauthEmail) ?? null;
-    });
+    const profile = await profileByEmail(preview, oauthEmail);
     expect(profile).not.toBeNull();
     expect(profile?.platformAdmin).toBe(false);
     expect(profile?.privileges ?? []).toEqual([]);

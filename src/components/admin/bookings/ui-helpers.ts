@@ -1,7 +1,4 @@
 // Pure UI/domain helpers for the admin booking detail/actions UI.
-// Kept framework-free so the predicates shared with backend policy and the
-// outbox dead-letter rules can be unit tested directly.
-
 import { isViewerPlatformAdmin } from "@/components/admin/shared/permissions";
 
 export interface OutboxEventLike {
@@ -10,18 +7,11 @@ export interface OutboxEventLike {
   lastError: string | null;
   deadLetteredAt?: number | null;
 }
-
 export type OutboxDeliveryState = "dead_letter" | "pending" | "processed";
-
 const DEAD_LETTER_ATTEMPTS = 5;
-
 /**
- * Mirrors the backend `isDeadLetteredDomainEvent` predicate (convex/outbox/
- * service/read.ts): a row is dead only once consumed (`consumedAt !== 0`,
- * which the dead-letter writer always sets together with the marker), using
- * the persisted `deadLetteredAt` marker or the legacy fallback where attempts
- * were exhausted with a recorded error. A marker-only row with
- * `consumedAt === 0` is still pending/due.
+ * Mirrors backend `isDeadLetteredDomainEvent`: dead only once consumed, via
+ * `deadLetteredAt` or legacy exhausted attempts with a recorded error.
  */
 export function isOutboxDeadLettered(event: OutboxEventLike): boolean {
   if (event.consumedAt === 0) return false;
@@ -31,7 +21,6 @@ export function isOutboxDeadLettered(event: OutboxEventLike): boolean {
     event.attempts >= DEAD_LETTER_ATTEMPTS && Boolean(event.lastError);
   return hasDeadLetterMarker || hasLegacyExhaustion;
 }
-
 /** Delivery badge state for a domain-event timeline row. */
 export function getOutboxDeliveryState(
   event: OutboxEventLike,
@@ -40,31 +29,18 @@ export function getOutboxDeliveryState(
   if (event.consumedAt !== 0) return "processed";
   return "pending";
 }
-
 export interface BookingViewerProfile {
   _id: string;
   orgRole?: string | null;
   platformAdmin?: boolean;
   privileges?: ReadonlyArray<string> | null;
 }
-
-const STAFF_ROLES: ReadonlySet<string> = new Set(["owner", "admin", "staff"]);
-const ORG_ROLES: ReadonlySet<string> = new Set([
-  "owner",
-  "admin",
-  "staff",
-  "member",
-]);
-
+const STAFF_ROLES = new Set(["owner", "admin", "staff"]);
+const ORG_ROLES = new Set(["owner", "admin", "staff", "member"]);
 function hasActiveOrgRole(role: string | null | undefined): boolean {
   return typeof role === "string" && ORG_ROLES.has(role);
 }
-
-/**
- * True when the viewer holds deployment-wide platform admin status.
- * Mirrors backend `resolveActorPlatformAdmin` (convex/lib/authz.ts): prefers
- * explicit boolean `platformAdmin`, falling back to `privileges`.
- */
+/** Mirrors backend `resolveActorPlatformAdmin`: boolean wins over privileges. */
 export function isPlatformAdmin(
   profile:
     | Pick<BookingViewerProfile, "platformAdmin" | "privileges">
@@ -76,12 +52,7 @@ export function isPlatformAdmin(
   }
   return isViewerPlatformAdmin(profile);
 }
-
-/**
- * True when the viewer may act on bookings: non-participant staff-tier member,
- * or platform admin with an active org membership (no cross-org bypass;
- * mirrors convex/lib/authz.ts `actorIsStaffTier`).
- */
+/** Mirrors backend `actorIsStaffTier`: non-participant staff or platform admin with org membership. */
 export function canStaffAct(
   profile: BookingViewerProfile | null | undefined,
   participantProfileId: string,
@@ -91,12 +62,7 @@ export function canStaffAct(
   if (!hasActiveOrgRole(profile.orgRole)) return false;
   return isPlatformAdmin(profile) || STAFF_ROLES.has(profile.orgRole ?? "");
 }
-
-/**
- * True when the viewer has org-admin powers: owner/admin role, or platform
- * admin with an active org membership (no cross-org bypass; mirrors
- * convex/lib/authz.ts `actorIsOrgAdmin`).
- */
+/** Mirrors backend `actorIsOrgAdmin`: owner/admin or platform admin with org membership. */
 export function viewerIsOrgAdmin(
   profile:
     | Pick<BookingViewerProfile, "orgRole" | "platformAdmin" | "privileges">

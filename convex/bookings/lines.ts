@@ -1,8 +1,4 @@
 // Booking line operations (staff-only): add/update/delete usage lines and
-// manual line pricing, keeping invoice totals = sum of frozen lines, resource
-// capacity checks, and allocated-material stock movements in sync.
-// Thin endpoints: authz + args validators; domain logic and table access live
-// in service/lines.ts.
 import { v } from "convex/values";
 import {
   authzMutation,
@@ -15,7 +11,6 @@ import {
   updateBookingLinePricing as updateBookingLinePricingService,
   updateBookingLine as updateBookingLineService,
 } from "./service/lines";
-
 export const addBookingLine = authzMutation({
   args: {
     bookingId: v.id("bookings"),
@@ -34,7 +29,6 @@ export const addBookingLine = authzMutation({
     });
   },
 });
-
 export const updateBookingLine = authzMutation({
   args: {
     bookingId: v.id("bookings"),
@@ -54,7 +48,6 @@ export const updateBookingLine = authzMutation({
     });
   },
 });
-
 export const updateBookingLinePricing = authzMutation({
   args: {
     bookingId: v.id("bookings"),
@@ -81,12 +74,8 @@ export const updateBookingLinePricing = authzMutation({
     });
   },
 });
-
 export const deleteBookingLine = authzMutation({
-  args: {
-    bookingId: v.id("bookings"),
-    lineId: v.id("bookingLines"),
-  },
+  args: { bookingId: v.id("bookings"), lineId: v.id("bookingLines") },
   handler: async (ctx, args) => {
     const org = requireOrganization(ctx.actor);
     requirePolicy(ctx.actor, "catalog.manage");

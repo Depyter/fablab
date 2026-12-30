@@ -29,14 +29,22 @@ import {
   decodeTimeIdCursor,
   encodeTimeIdCursor,
 } from "../convex/lib/pagination";
+import {
+  addMember,
+  createOrg,
+  HOUR_MS,
+  insertOrg,
+  type TestSetup,
+} from "./fixtures";
 import { flushScheduledFunctions, setupUsers, withFakeClock } from "./helper";
 
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 type ServiceScheduler = MutationCtx["scheduler"];
+type DbWriter = MutationCtx["db"];
 
-const HOUR_MS = 3_600_000;
+const fail = (p: Promise<unknown>, pat: RegExp) =>
+  expect(p).rejects.toThrow(pat);
 
-function makeSchedulerSpy() {
+function spy() {
   const runAt: Array<{ ts: number; fn: unknown; args: unknown }> = [];
   const runAfter: Array<{ delay: number; fn: unknown; args: unknown }> = [];
   const scheduler = {
@@ -59,10 +67,9 @@ interface ScheduledJobView {
   args: unknown;
 }
 
-async function scheduledJobs(ctx: Ctx): Promise<ScheduledJobView[]> {
-  return await ctx.t.run(async (c) => {
-    const rows = await c.db.system.query("_scheduled_functions").collect();
-    return rows.map((row) => {
+async function jobs(ctx: TestSetup): Promise<ScheduledJobView[]> {
+  return await ctx.t.run(async (c) =>
+    (await c.db.system.query("_scheduled_functions").collect()).map((row) => {
       const record = row as unknown as {
         name?: unknown;
         scheduledTime?: unknown;
@@ -76,70 +83,22 @@ async function scheduledJobs(ctx: Ctx): Promise<ScheduledJobView[]> {
             : null,
         args: record.args,
       };
-    });
-  });
-}
-
-function firstJobArg(job: ScheduledJobView): Record<string, unknown> {
-  if (
-    !Array.isArray(job.args) ||
-    typeof job.args[0] !== "object" ||
-    job.args[0] === null
-  ) {
-    return {};
-  }
-  return job.args[0] as Record<string, unknown>;
-}
-
-async function insertOrg(
-  ctx: Ctx,
-  name: string,
-  status: "active" | "archived" = "active",
-): Promise<Id<"organizations">> {
-  return await ctx.t.run((c) =>
-    c.db.insert("organizations", {
-      name,
-      slug: `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${Date.now()}`,
-      timeZone: "Asia/Manila",
-      currency: "PHP",
-      status,
     }),
   );
 }
 
-async function createOrgViaMaker(
-  ctx: Ctx,
-  name: string,
-): Promise<Id<"organizations">> {
-  const created = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
-    { name },
-  );
-  return created.organizationId as Id<"organizations">;
-}
+const arg0 = (job: ScheduledJobView): Record<string, unknown> =>
+  !Array.isArray(job.args) ||
+  typeof job.args[0] !== "object" ||
+  job.args[0] === null
+    ? {}
+    : (job.args[0] as Record<string, unknown>);
 
-async function addOrgMembership(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  userProfileId: Id<"userProfile">,
-  role: "owner" | "admin" | "staff" | "member" = "member",
-  status: "active" | "suspended" = "active",
-): Promise<void> {
-  await ctx.t.run((c) =>
-    c.db.insert("memberships", {
-      organizationId,
-      userProfileId,
-      role,
-      status,
-    }),
-  );
-}
-
-async function createConversation(
-  ctx: Ctx,
+async function conv(
+  ctx: TestSetup,
   organizationId: Id<"organizations">,
   memberProfileIds: Array<Id<"userProfile">>,
-): Promise<Id<"commsConversations">> {
+) {
   const { conversationId } = await ctx.tMaker.mutation(
     api.comms.chat.createConversation,
     {
@@ -149,10 +108,60 @@ async function createConversation(
       memberProfileIds,
     },
   );
-  return conversationId as Id<"commsConversations">;
+  return conversationId;
 }
 
-const QUERY_TERMINAL_METHODS = new Set([
+const prof = (db: DbWriter, userId: string, name: string, email: string) =>
+  db.insert("userProfile", {
+    userId,
+    name,
+    email,
+    privileges: [],
+    accountStatus: "active",
+  });
+const orgRow = (db: DbWriter, name: string, slug: string) =>
+  db.insert("organizations", {
+    name,
+    slug,
+    timeZone: "Asia/Manila",
+    currency: "PHP",
+    status: "active",
+  });
+
+const memRows = async (
+  db: DbWriter,
+  organizationId: Id<"organizations">,
+  userProfileId: Id<"userProfile">,
+  count: number,
+  role: "owner" | "admin" | "member" = "member",
+) => {
+  for (let i = 0; i < count; i += 1) {
+    await db.insert("memberships", {
+      organizationId,
+      userProfileId,
+      role,
+      status: "active",
+    });
+  }
+};
+
+const pres = (
+  db: DbWriter,
+  organizationId: Id<"organizations">,
+  conversationId: Id<"commsConversations">,
+  userProfileId: Id<"userProfile">,
+  lastSeenAt: number,
+  expiresAt: number,
+) =>
+  db.insert("commsPresence", {
+    organizationId,
+    conversationId,
+    userProfileId,
+    lastSeenAt,
+    expiresAt,
+  });
+
+const QUERY_TERMINALS = new Set([
   "take",
   "first",
   "collect",
@@ -165,16 +174,13 @@ interface QueryCall {
   terminals: Array<{ method: string; arg: unknown }>;
 }
 
-function isThenable(value: unknown): boolean {
-  return (
-    value !== null &&
-    typeof value === "object" &&
-    "then" in value &&
-    typeof (value as { then?: unknown }).then === "function"
-  );
-}
+const thenable = (v: unknown) =>
+  v !== null &&
+  typeof v === "object" &&
+  "then" in v &&
+  typeof (v as { then?: unknown }).then === "function";
 
-function createQuerySpyDb(db: QueryCtx["db"]): {
+function spyDb(db: QueryCtx["db"]): {
   db: QueryCtx["db"];
   calls: QueryCall[];
 } {
@@ -185,21 +191,18 @@ function createQuerySpyDb(db: QueryCtx["db"]): {
         const value: unknown = Reflect.get(target, prop, receiver);
         if (typeof value !== "function") return value;
         return (...args: unknown[]): unknown => {
-          if (typeof prop === "string" && QUERY_TERMINAL_METHODS.has(prop)) {
+          if (typeof prop === "string" && QUERY_TERMINALS.has(prop)) {
             call.terminals.push({ method: prop, arg: args[0] });
           }
           const result: unknown = (value as (...a: unknown[]) => unknown).apply(
             target,
             args,
           );
-          if (
-            result !== null &&
+          return result !== null &&
             typeof result === "object" &&
-            !isThenable(result)
-          ) {
-            return wrapBuilder(result, call);
-          }
-          return result;
+            !thenable(result)
+            ? wrapBuilder(result, call)
+            : result;
         };
       },
     });
@@ -211,140 +214,149 @@ function createQuerySpyDb(db: QueryCtx["db"]): {
         return (table: unknown): unknown => {
           const call: QueryCall = { table: String(table), terminals: [] };
           calls.push(call);
-          const builder = (value as (...a: unknown[]) => object).apply(target, [
-            table,
-          ]);
-          return wrapBuilder(builder, call);
+          return wrapBuilder(
+            (value as (...a: unknown[]) => object).apply(target, [table]),
+            call,
+          );
         };
       }
-      if (typeof value === "function") {
-        return (value as (...args: unknown[]) => unknown).bind(target);
-      }
-      return value;
+      return typeof value === "function"
+        ? (value as (...args: unknown[]) => unknown).bind(target)
+        : value;
     },
   }) as QueryCtx["db"];
   return { db: spyDb, calls };
 }
 
+async function seedPurge(
+  ctx: TestSetup,
+  prefix: string,
+  count: number,
+  offsetMs: number,
+) {
+  return await ctx.t.run(async (c) => {
+    const organizationId = await orgRow(
+      c.db,
+      `${prefix} Org`,
+      `${prefix.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-org`,
+    );
+    const conversationId = await c.db.insert("commsConversations", {
+      organizationId,
+      title: `${prefix} Conversation`,
+      kind: "channel",
+      visibility: "private",
+      createdBy: ctx.makerId,
+      archived: false,
+    });
+    const now = Date.now();
+    for (let i = 0; i < count; i += 1) {
+      await pres(
+        c.db,
+        organizationId,
+        conversationId,
+        ctx.makerId,
+        now - offsetMs * 10 + i,
+        now - offsetMs + i,
+      );
+    }
+    const futureId = await pres(
+      c.db,
+      organizationId,
+      conversationId,
+      ctx.makerId,
+      now,
+      now + 60_000,
+    );
+    return { now, futureId, organizationId, conversationId };
+  });
+}
+
+const profDoc = (ctx: TestSetup, id: Id<"userProfile">) =>
+  ctx.t.run((c) => c.db.get("userProfile", id));
+
+const presDoc = (ctx: TestSetup, id: Id<"commsPresence">) =>
+  ctx.t.run((c) => c.db.get("commsPresence", id));
+
 describe("final review identity & presence regressions", () => {
   test("listMembers fails closed when 1000 missing-profile memberships hide a later live member, while the page helper advances to it", async () => {
     const ctx = await setupUsers();
-    const organizationId = await insertOrg(ctx, "Stale Members Org");
-    const { liveProfileId } = await ctx.t.run(async (c) => {
-      const staleProfileId = await c.db.insert("userProfile", {
-        userId: "stale-member-profile",
-        name: "Stale Member",
-        email: "stale-member@example.test",
-        privileges: [],
-        accountStatus: "active",
-      });
-      const liveProfileId = await c.db.insert("userProfile", {
-        userId: "live-member-profile",
-        name: "Live Member",
-        email: "live-member@example.test",
-        privileges: [],
-        accountStatus: "active",
-      });
-      for (let i = 0; i < 1000; i += 1) {
-        await c.db.insert("memberships", {
-          organizationId,
-          userProfileId: staleProfileId,
-          role: "member",
-          status: "active",
-        });
-      }
-      await c.db.insert("memberships", {
-        organizationId,
-        userProfileId: liveProfileId,
-        role: "staff",
-        status: "active",
-      });
-      await c.db.delete("userProfile", staleProfileId);
-      return { liveProfileId };
+    const orgId = await insertOrg(ctx, "Stale Members Org");
+    const liveProfileId = await ctx.t.run(async (c) => {
+      const staleId = await prof(
+        c.db,
+        "stale-member-profile",
+        "Stale Member",
+        "stale-member@example.test",
+      );
+      const liveId = await prof(
+        c.db,
+        "live-member-profile",
+        "Live Member",
+        "live-member@example.test",
+      );
+      await memRows(c.db, orgId, staleId, 1000);
+      await memRows(c.db, orgId, liveId, 1, "owner");
+      await c.db.delete("userProfile", staleId);
+      return liveId;
     });
 
-    await expect(
+    await fail(
       ctx.t.run((c) =>
-        listMembers(c, { organizationId, includeEmails: false }),
+        listMembers(c, { organizationId: orgId, includeEmails: false }),
       ),
-    ).rejects.toThrow(/Too many memberships for this organization/);
+      /Too many memberships for this organization/,
+    );
 
     const first = await ctx.t.run((c) =>
-      listMembersPage(c, { organizationId, includeEmails: false }),
+      listMembersPage(c, { organizationId: orgId, includeEmails: false }),
     );
-    expect(first.items).toEqual([]);
-    expect(first.truncated).toBe(true);
-    expect(first.hasMore).toBe(true);
+    expect(first).toMatchObject({ items: [], truncated: true, hasMore: true });
     expect(first.nextCursor).toBeTypeOf("string");
     const cursor = first.nextCursor;
     if (cursor === undefined) throw new Error("expected next cursor");
 
     const second = await ctx.t.run((c) =>
       listMembersPage(c, {
-        organizationId,
+        organizationId: orgId,
         includeEmails: false,
         cursor,
       }),
     );
-    expect(second.truncated).toBe(false);
-    expect(second.hasMore).toBe(false);
+    expect(second).toMatchObject({ truncated: false, hasMore: false });
     expect(second.nextCursor).toBeUndefined();
-    expect(second.items.map((entry) => entry.userProfileId)).toEqual([
-      liveProfileId,
-    ]);
+    expect(second.items.map((e) => e.userProfileId)).toEqual([liveProfileId]);
   }, 30_000);
 
   test("listMyOrganizations fails closed on 1000 dangling memberships hiding a later live org, while the page helper reaches it", async () => {
     const ctx = await setupUsers();
     const { userProfileId, liveOrgId } = await ctx.t.run(async (c) => {
-      const deletedOrgId = await c.db.insert("organizations", {
-        name: "Deleted Dangling Org",
-        slug: "deleted-dangling-org",
-        timeZone: "Asia/Manila",
-        currency: "PHP",
-        status: "active",
-      });
+      const deletedOrgId = await orgRow(
+        c.db,
+        "Deleted Dangling Org",
+        "deleted-dangling-org",
+      );
       await c.db.delete("organizations", deletedOrgId);
-      const userProfileId = await c.db.insert("userProfile", {
-        userId: "dangling-my-orgs-profile",
-        name: "Dangling Orgs User",
-        email: "dangling-orgs@example.test",
-        privileges: [],
-        accountStatus: "active",
-      });
-      for (let i = 0; i < 1000; i += 1) {
-        await c.db.insert("memberships", {
-          organizationId: deletedOrgId,
-          userProfileId,
-          role: "member",
-          status: "active",
-        });
-      }
-      const liveOrgId = await c.db.insert("organizations", {
-        name: "Live Later Org",
-        slug: "live-later-org",
-        timeZone: "Asia/Manila",
-        currency: "PHP",
-        status: "active",
-      });
-      await c.db.insert("memberships", {
-        organizationId: liveOrgId,
-        userProfileId,
-        role: "member",
-        status: "active",
-      });
-      return { userProfileId, liveOrgId };
+      const profileId = await prof(
+        c.db,
+        "dangling-my-orgs-profile",
+        "Dangling Orgs User",
+        "dangling-orgs@example.test",
+      );
+      await memRows(c.db, deletedOrgId, profileId, 1000);
+      const liveId = await orgRow(c.db, "Live Later Org", "live-later-org");
+      await memRows(c.db, liveId, profileId, 1);
+      return { userProfileId: profileId, liveOrgId: liveId };
     });
 
-    await expect(
+    await fail(
       ctx.t.run((c) => listMyOrganizations(c, { userProfileId })),
-    ).rejects.toThrow(/Too many memberships for this profile/);
+      /Too many memberships for this profile/,
+    );
 
     const first = await ctx.t.run((c) =>
       listMyOrganizationsPage(c, { userProfileId }),
     );
-    expect(first.items).toEqual([]);
-    expect(first.truncated).toBe(true);
+    expect(first).toMatchObject({ items: [], truncated: true });
     expect(first.nextCursor).toBeTypeOf("string");
     const cursor = first.nextCursor;
     if (cursor === undefined) throw new Error("expected next cursor");
@@ -359,59 +371,30 @@ describe("final review identity & presence regressions", () => {
   test("listAssignableStaff budgets the shared staff-role cap across buckets and ignores non-staff crowds", async () => {
     const ctx = await setupUsers();
     const { overBudgetOrgId, memberCrowdOrgId } = await ctx.t.run(async (c) => {
-      const overBudgetOrgId = await c.db.insert("organizations", {
-        name: "Staff Budget Org",
-        slug: "staff-budget-org",
-        timeZone: "Asia/Manila",
-        currency: "PHP",
-        status: "active",
-      });
-      for (let i = 0; i < 600; i += 1) {
-        await c.db.insert("memberships", {
-          organizationId: overBudgetOrgId,
-          userProfileId: ctx.makerId,
-          role: "owner",
-          status: "active",
-        });
-      }
-      for (let i = 0; i < 401; i += 1) {
-        await c.db.insert("memberships", {
-          organizationId: overBudgetOrgId,
-          userProfileId: ctx.makerId,
-          role: "admin",
-          status: "active",
-        });
-      }
+      const overOrg = await orgRow(
+        c.db,
+        "Staff Budget Org",
+        "staff-budget-org",
+      );
+      await memRows(c.db, overOrg, ctx.makerId, 600, "owner");
+      await memRows(c.db, overOrg, ctx.makerId, 401, "admin");
 
-      const memberCrowdOrgId = await c.db.insert("organizations", {
-        name: "Member Crowd Org",
-        slug: "member-crowd-org",
-        timeZone: "Asia/Manila",
-        currency: "PHP",
-        status: "active",
-      });
-      for (let i = 0; i < 1001; i += 1) {
-        await c.db.insert("memberships", {
-          organizationId: memberCrowdOrgId,
-          userProfileId: ctx.makerId,
-          role: "member",
-          status: "active",
-        });
-      }
-      await c.db.insert("memberships", {
-        organizationId: memberCrowdOrgId,
-        userProfileId: ctx.makerId,
-        role: "owner",
-        status: "active",
-      });
-      return { overBudgetOrgId, memberCrowdOrgId };
+      const crowdOrg = await orgRow(
+        c.db,
+        "Member Crowd Org",
+        "member-crowd-org",
+      );
+      await memRows(c.db, crowdOrg, ctx.makerId, 1001, "member");
+      await memRows(c.db, crowdOrg, ctx.makerId, 1, "owner");
+      return { overBudgetOrgId: overOrg, memberCrowdOrgId: crowdOrg };
     });
 
-    await expect(
+    await fail(
       ctx.t.run((c) =>
         listAssignableStaff(c, { organizationId: overBudgetOrgId }),
       ),
-    ).rejects.toThrow(/Too many staff memberships for this organization/);
+      /Too many staff memberships for this organization/,
+    );
 
     const staff = await ctx.t.run((c) =>
       listAssignableStaff(c, { organizationId: memberCrowdOrgId }),
@@ -421,56 +404,34 @@ describe("final review identity & presence regressions", () => {
 
   test("listPresence resolves each member's active org presence despite newer expired/cross-org duplicates and excludes offboarded/outsiders", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrgViaMaker(
-      ctx,
-      "Presence Starvation Org",
-    );
+    const orgId = await createOrg(ctx, "Presence Starvation Org");
     const otherOrgId = await insertOrg(ctx, "Presence Cross Org");
-    await addOrgMembership(ctx, organizationId, ctx.harleyId, "member");
+    await addMember(ctx, orgId, ctx.harleyId, "member");
     const { ghostProfileId, outsiderMemberId } = await ctx.t.run(async (c) => {
-      const ghostProfileId = await c.db.insert("userProfile", {
-        userId: "presence-ghost-profile",
-        name: "Presence Ghost",
-        email: "presence-ghost@example.test",
-        privileges: [],
-        accountStatus: "active",
-      });
-      await c.db.insert("memberships", {
-        organizationId,
-        userProfileId: ghostProfileId,
-        role: "member",
-        status: "active",
-      });
-      const outsiderMemberId = await c.db.insert("userProfile", {
-        userId: "presence-outsider-member",
-        name: "Presence Outsider Member",
-        email: "presence-outsider@example.test",
-        privileges: [],
-        accountStatus: "active",
-      });
-      await c.db.insert("memberships", {
-        organizationId,
-        userProfileId: outsiderMemberId,
-        role: "member",
-        status: "active",
-      });
-      return { ghostProfileId, outsiderMemberId };
+      const ghostId = await prof(
+        c.db,
+        "presence-ghost-profile",
+        "Presence Ghost",
+        "presence-ghost@example.test",
+      );
+      await memRows(c.db, orgId, ghostId, 1);
+      const outsiderId = await prof(
+        c.db,
+        "presence-outsider-member",
+        "Presence Outsider Member",
+        "presence-outsider@example.test",
+      );
+      await memRows(c.db, orgId, outsiderId, 1);
+      return { ghostProfileId: ghostId, outsiderMemberId: outsiderId };
     });
 
-    const conversationId = await createConversation(ctx, organizationId, [
-      ctx.harleyId,
-      ghostProfileId,
-    ]);
+    const convId = await conv(ctx, orgId, [ctx.harleyId, ghostProfileId]);
 
-    // Ghost is offboarded after being added to the conversation; its injected
-    // presence row must never leak into member listings.
     await ctx.t.run(async (c) => {
       const ghostMembership = await c.db
         .query("memberships")
         .withIndex("by_org_user", (q) =>
-          q
-            .eq("organizationId", organizationId)
-            .eq("userProfileId", ghostProfileId),
+          q.eq("organizationId", orgId).eq("userProfileId", ghostProfileId),
         )
         .first();
       if (!ghostMembership) throw new Error("ghost membership missing");
@@ -481,186 +442,125 @@ describe("final review identity & presence regressions", () => {
 
     const now = Date.now();
     await ctx.t.run(async (c) => {
-      // Active valid rows are inserted first; newer expired/cross-org rows
-      // would win a naive `order("desc").first()` and hide these members.
-      await c.db.insert("commsPresence", {
-        organizationId,
-        conversationId,
-        userProfileId: ctx.harleyId,
-        lastSeenAt: now - 5_000,
-        expiresAt: now + 60_000,
-      });
+      const add = (
+        org: Id<"organizations">,
+        user: Id<"userProfile">,
+        seen: number,
+        expires: number,
+      ) => pres(c.db, org, convId, user, seen, expires);
+      await add(orgId, ctx.harleyId, now - 5_000, now + 60_000);
       for (let i = 0; i < 50; i += 1) {
-        await c.db.insert("commsPresence", {
-          organizationId,
-          conversationId,
-          userProfileId: ctx.harleyId,
-          lastSeenAt: now - 10_000 + i,
-          expiresAt: now - 1_000 + (i % 10),
-        });
+        await add(
+          orgId,
+          ctx.harleyId,
+          now - 10_000 + i,
+          now - 1_000 + (i % 10),
+        );
       }
-      await c.db.insert("commsPresence", {
-        organizationId: otherOrgId,
-        conversationId,
-        userProfileId: ctx.harleyId,
-        lastSeenAt: now + 10,
-        expiresAt: now + 120_000,
-      });
-
-      await c.db.insert("commsPresence", {
-        organizationId,
-        conversationId,
-        userProfileId: ctx.makerId,
-        lastSeenAt: now - 2_500,
-        expiresAt: now + 60_000,
-      });
+      await add(otherOrgId, ctx.harleyId, now + 10, now + 120_000);
+      await add(orgId, ctx.makerId, now - 2_500, now + 60_000);
       for (let i = 0; i < 20; i += 1) {
-        await c.db.insert("commsPresence", {
-          organizationId,
-          conversationId,
-          userProfileId: ctx.makerId,
-          lastSeenAt: now - 9_000 + i,
-          expiresAt: now - 500,
-        });
+        await add(orgId, ctx.makerId, now - 9_000 + i, now - 500);
       }
-
-      // Offboarded member and org member outside the private conversation.
-      await c.db.insert("commsPresence", {
-        organizationId,
-        conversationId,
-        userProfileId: ghostProfileId,
-        lastSeenAt: now,
-        expiresAt: now + 60_000,
-      });
-      await c.db.insert("commsPresence", {
-        organizationId,
-        conversationId,
-        userProfileId: outsiderMemberId,
-        lastSeenAt: now,
-        expiresAt: now + 60_000,
-      });
+      await add(orgId, ghostProfileId, now, now + 60_000);
+      await add(orgId, outsiderMemberId, now, now + 60_000);
     });
 
     const listed = await ctx.tMaker.query(api.comms.presence.listPresence, {
-      organizationId,
-      conversationId,
+      organizationId: orgId,
+      conversationId: convId,
     });
-    const expectedIds = [ctx.harleyId, ctx.makerId].sort();
-    expect(listed.map((entry) => entry.userProfileId)).toEqual(expectedIds);
-    const harleyPresence = listed.find(
-      (entry) => entry.userProfileId === ctx.harleyId,
+    expect(listed.map((e) => e.userProfileId)).toEqual(
+      [ctx.harleyId, ctx.makerId].sort(),
     );
-    expect(harleyPresence).toMatchObject({
+    expect(listed.find((e) => e.userProfileId === ctx.harleyId)).toMatchObject({
       name: "Harley",
       lastSeenAt: now - 5_000,
       expiresAt: now + 60_000,
     });
-    const makerPresence = listed.find(
-      (entry) => entry.userProfileId === ctx.makerId,
-    );
-    expect(makerPresence).toMatchObject({
+    expect(listed.find((e) => e.userProfileId === ctx.makerId)).toMatchObject({
       name: "Maker",
       lastSeenAt: now - 2_500,
       expiresAt: now + 60_000,
     });
-    expect(listed.some((entry) => entry.userProfileId === ghostProfileId)).toBe(
+    expect(listed.some((e) => e.userProfileId === ghostProfileId)).toBe(false);
+    expect(listed.some((e) => e.userProfileId === outsiderMemberId)).toBe(
       false,
     );
-    expect(
-      listed.some((entry) => entry.userProfileId === outsiderMemberId),
-    ).toBe(false);
 
-    // Org member outside a private conversation cannot read or write presence.
-    const tOutsiderMember = ctx.t.withIdentity({
+    const tOutsider = ctx.t.withIdentity({
       subject: "presence-outsider-member",
       name: "Presence Outsider Member",
     });
-    await expect(
-      tOutsiderMember.query(api.comms.presence.listPresence, {
-        organizationId,
-        conversationId,
-      }),
-    ).rejects.toThrow(/not-a-room-member/);
-    await expect(
-      tOutsiderMember.mutation(api.comms.presence.heartbeat, {
-        organizationId,
-        conversationId,
-      }),
-    ).rejects.toThrow(/not-a-room-member/);
-
-    // Non-member of the organization is rejected before presence access.
-    await expect(
+    for (const call of [
+      () =>
+        tOutsider.query(api.comms.presence.listPresence, {
+          organizationId: orgId,
+          conversationId: convId,
+        }),
+      () =>
+        tOutsider.mutation(api.comms.presence.heartbeat, {
+          organizationId: orgId,
+          conversationId: convId,
+        }),
+    ]) {
+      await fail(call(), /not-a-room-member/);
+    }
+    await fail(
       ctx.tAera.query(api.comms.presence.listPresence, {
-        organizationId,
-        conversationId,
+        organizationId: orgId,
+        conversationId: convId,
       }),
-    ).rejects.toThrow(/Not a member of this organization/);
+      /Not a member of this organization/,
+    );
   });
 
   test("listPresence resolves via O(online) fast path without scanning offline members", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrgViaMaker(
-      ctx,
-      "Presence Fast Path Org",
-    );
-    await addOrgMembership(ctx, organizationId, ctx.harleyId, "member");
-    const conversationId = await createConversation(ctx, organizationId, [
-      ctx.harleyId,
-    ]);
+    const orgId = await createOrg(ctx, "Presence Fast Path Org");
+    await addMember(ctx, orgId, ctx.harleyId, "member");
+    const convId = await conv(ctx, orgId, [ctx.harleyId]);
     const now = Date.now();
     await ctx.t.run(async (c) => {
       for (let i = 0; i < 60; i += 1) {
-        const offlineProfileId = await c.db.insert("userProfile", {
-          userId: `presence-offline-${i}`,
-          name: `Offline ${i}`,
-          email: `presence-offline-${i}@example.test`,
-          privileges: [],
-          accountStatus: "active",
-        });
+        const offlineId = await prof(
+          c.db,
+          `presence-offline-${i}`,
+          `Offline ${i}`,
+          `presence-offline-${i}@example.test`,
+        );
         await c.db.insert("commsMembers", {
-          organizationId,
-          conversationId,
-          userProfileId: offlineProfileId,
+          organizationId: orgId,
+          conversationId: convId,
+          userProfileId: offlineId,
         });
       }
-      await c.db.insert("commsPresence", {
-        organizationId,
-        conversationId,
-        userProfileId: ctx.harleyId,
-        lastSeenAt: now - 2_000,
-        expiresAt: now + 60_000,
-      });
-      await c.db.insert("commsPresence", {
-        organizationId,
-        conversationId,
-        userProfileId: ctx.makerId,
-        lastSeenAt: now - 1_000,
-        expiresAt: now + 61_000,
-      });
+      const add = (user: Id<"userProfile">, seen: number, expires: number) =>
+        pres(c.db, orgId, convId, user, seen, expires);
+      await add(ctx.harleyId, now - 2_000, now + 60_000);
+      await add(ctx.makerId, now - 1_000, now + 61_000);
     });
 
     const { result, calls } = await ctx.tMaker.run(async (c) => {
-      const actor = await loadActor(c, organizationId);
-      const spy = createQuerySpyDb(c.db);
-      const result = await listPresenceForConversation(
+      const actor = await loadActor(c, orgId);
+      const spy = spyDb(c.db);
+      const res = await listPresenceForConversation(
         { db: spy.db, storage: c.storage, actor },
-        { conversationId },
+        { conversationId: convId },
       );
-      return { result, calls: spy.calls };
+      return { result: res, calls: spy.calls };
     });
 
-    expect(result.map((entry) => entry.userProfileId)).toEqual(
+    expect(result.map((e) => e.userProfileId)).toEqual(
       [ctx.harleyId, ctx.makerId].sort(),
     );
-    const presenceCalls = calls.filter(
-      (call) => call.table === "commsPresence",
-    );
+    const presenceCalls = calls.filter((c) => c.table === "commsPresence");
     expect(presenceCalls).toHaveLength(1);
     expect(presenceCalls[0]?.terminals).toEqual([{ method: "take", arg: 501 }]);
-    const memberCalls = calls.filter((call) => call.table === "commsMembers");
+    const memberCalls = calls.filter((c) => c.table === "commsMembers");
     expect(memberCalls.length).toBeLessThanOrEqual(3);
     for (const call of memberCalls) {
-      const methods = call.terminals.map((terminal) => terminal.method);
+      const methods = call.terminals.map((t) => t.method);
       expect(methods).toContain("first");
       expect(methods).not.toContain("take");
     }
@@ -668,64 +568,48 @@ describe("final review identity & presence regressions", () => {
 
   test("listPresence falls back to bounded member scan when outsiders flood the active window", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrgViaMaker(ctx, "Presence Flood Org");
+    const orgId = await createOrg(ctx, "Presence Flood Org");
     const otherOrgId = await insertOrg(ctx, "Presence Flood Other Org");
-    await addOrgMembership(ctx, organizationId, ctx.harleyId, "member");
-    const conversationId = await createConversation(ctx, organizationId, [
-      ctx.harleyId,
-    ]);
+    await addMember(ctx, orgId, ctx.harleyId, "member");
+    const convId = await conv(ctx, orgId, [ctx.harleyId]);
     const now = Date.now();
     await ctx.t.run(async (c) => {
-      const outsiderProfileId = await c.db.insert("userProfile", {
-        userId: "presence-flood-outsider",
-        name: "Flood Outsider",
-        email: "presence-flood-outsider@example.test",
-        privileges: [],
-        accountStatus: "active",
-      });
-      // 501 earlier-expiring cross-org/same-org-outsider rows fill the active
-      // window ahead of the two real members' rows.
+      const outsiderId = await prof(
+        c.db,
+        "presence-flood-outsider",
+        "Flood Outsider",
+        "presence-flood-outsider@example.test",
+      );
+      const add = (
+        org: Id<"organizations">,
+        user: Id<"userProfile">,
+        seen: number,
+        expires: number,
+      ) => pres(c.db, org, convId, user, seen, expires);
       for (let i = 0; i < 501; i += 1) {
-        await c.db.insert("commsPresence", {
-          organizationId: i % 2 === 0 ? otherOrgId : organizationId,
-          conversationId,
-          userProfileId: i % 2 === 0 ? ctx.makerId : outsiderProfileId,
-          lastSeenAt: now - 5_000 + i,
-          expiresAt: now + 1_000 + i,
-        });
+        await add(
+          i % 2 === 0 ? otherOrgId : orgId,
+          i % 2 === 0 ? ctx.makerId : outsiderId,
+          now - 5_000 + i,
+          now + 1_000 + i,
+        );
       }
-      await c.db.insert("commsPresence", {
-        organizationId,
-        conversationId,
-        userProfileId: ctx.harleyId,
-        lastSeenAt: now - 2_000,
-        expiresAt: now + 60_000,
-      });
-      await c.db.insert("commsPresence", {
-        organizationId,
-        conversationId,
-        userProfileId: ctx.makerId,
-        lastSeenAt: now - 1_000,
-        expiresAt: now + 61_000,
-      });
+      await add(orgId, ctx.harleyId, now - 2_000, now + 60_000);
+      await add(orgId, ctx.makerId, now - 1_000, now + 61_000);
     });
 
     const listed = await ctx.tMaker.query(api.comms.presence.listPresence, {
-      organizationId,
-      conversationId,
+      organizationId: orgId,
+      conversationId: convId,
     });
-    expect(listed.map((entry) => entry.userProfileId)).toEqual(
+    expect(listed.map((e) => e.userProfileId)).toEqual(
       [ctx.harleyId, ctx.makerId].sort(),
     );
-    expect(
-      listed.find((entry) => entry.userProfileId === ctx.harleyId),
-    ).toMatchObject({
+    expect(listed.find((e) => e.userProfileId === ctx.harleyId)).toMatchObject({
       lastSeenAt: now - 2_000,
       expiresAt: now + 60_000,
     });
-    expect(
-      listed.find((entry) => entry.userProfileId === ctx.makerId),
-    ).toMatchObject({
+    expect(listed.find((e) => e.userProfileId === ctx.makerId)).toMatchObject({
       lastSeenAt: now - 1_000,
       expiresAt: now + 61_000,
     });
@@ -733,235 +617,133 @@ describe("final review identity & presence regressions", () => {
 
   test("heartbeat schedules expected-expiry deletion and expirePresence protects newer heartbeats", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrgViaMaker(ctx, "Presence TTL Org");
-    await addOrgMembership(ctx, organizationId, ctx.harleyId, "member");
-    const conversationId = await createConversation(ctx, organizationId, [
-      ctx.harleyId,
-    ]);
+    const orgId = await createOrg(ctx, "Presence TTL Org");
+    await addMember(ctx, orgId, ctx.harleyId, "member");
+    const convId = await conv(ctx, orgId, [ctx.harleyId]);
 
     await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
-      organizationId,
-      conversationId,
+      organizationId: orgId,
+      conversationId: convId,
       ttlSeconds: 60,
     });
     const row = await ctx.t.run((c) =>
       c.db
         .query("commsPresence")
         .withIndex("by_conversation_user", (q) =>
-          q
-            .eq("conversationId", conversationId)
-            .eq("userProfileId", ctx.harleyId),
+          q.eq("conversationId", convId).eq("userProfileId", ctx.harleyId),
         )
         .first(),
     );
     if (!row) throw new Error("expected presence row");
     expect(Number.isSafeInteger(row.expiresAt)).toBe(true);
 
-    const jobs = await scheduledJobs(ctx);
-    const expireJob = jobs.find((job) => job.name.includes("expirePresence"));
+    const expireJob = (await jobs(ctx)).find((job) =>
+      job.name.includes("expirePresence"),
+    );
     expect(expireJob).toBeDefined();
     if (!expireJob) throw new Error("missing expire job");
-    expect(firstJobArg(expireJob)).toMatchObject({
+    expect(arg0(expireJob)).toMatchObject({
       presenceId: row._id,
       expectedExpiresAt: row.expiresAt,
     });
     expect(expireJob.scheduledTime).toBe(row.expiresAt);
-
-    const spy = makeSchedulerSpy();
-    // Early fire reschedules for the stored expiry.
-    await withFakeClock(row.expiresAt - 10_000, async () => {
-      const early = await ctx.t.run((c) =>
-        expirePresence(
-          { db: c.db, scheduler: spy.scheduler },
-          { presenceId: row._id, expectedExpiresAt: row.expiresAt },
+    const schedSpy = spy();
+    const runExpire = (clockMs: number, expectedExpiresAt: number) =>
+      withFakeClock(clockMs, () =>
+        ctx.t.run((c) =>
+          expirePresence(
+            { db: c.db, scheduler: schedSpy.scheduler },
+            { presenceId: row._id, expectedExpiresAt },
+          ),
         ),
       );
-      expect(early.removed).toBe(false);
-    });
-    expect(spy.runAt).toHaveLength(1);
-    expect(spy.runAt[0]?.ts).toBe(row.expiresAt);
-    expect(spy.runAt[0]?.args).toMatchObject({
+
+    expect(
+      (await runExpire(row.expiresAt - 10_000, row.expiresAt)).removed,
+    ).toBe(false);
+    expect(schedSpy.runAt).toHaveLength(1);
+    expect(schedSpy.runAt[0]?.ts).toBe(row.expiresAt);
+    expect(schedSpy.runAt[0]?.args).toMatchObject({
       presenceId: row._id,
       expectedExpiresAt: row.expiresAt,
     });
-    expect(spy.runAfter).toHaveLength(0);
+    expect(schedSpy.runAfter).toHaveLength(0);
 
-    // Newer heartbeat extends the expiry; the stale expiry job must not delete
-    // or overwrite the extended row.
     const newExpiresAt = row.expiresAt + 60_000;
     await ctx.t.run((c) =>
       c.db.patch("commsPresence", row._id, { expiresAt: newExpiresAt }),
     );
-    await withFakeClock(row.expiresAt + 1_000, async () => {
-      const stale = await ctx.t.run((c) =>
-        expirePresence(
-          { db: c.db, scheduler: spy.scheduler },
-          { presenceId: row._id, expectedExpiresAt: row.expiresAt },
-        ),
-      );
-      expect(stale.removed).toBe(false);
-    });
-    expect(spy.runAt).toHaveLength(1);
-    expect(spy.runAfter).toHaveLength(0);
-    const extended = await ctx.t.run((c) => c.db.get("commsPresence", row._id));
-    expect(extended?.expiresAt).toBe(newExpiresAt);
-
-    // Matching expected expiry after the deadline deletes the row.
-    await withFakeClock(newExpiresAt + 1_000, async () => {
-      const removed = await ctx.t.run((c) =>
-        expirePresence(
-          { db: c.db, scheduler: spy.scheduler },
-          { presenceId: row._id, expectedExpiresAt: newExpiresAt },
-        ),
-      );
-      expect(removed.removed).toBe(true);
-    });
     expect(
-      await ctx.t.run((c) => c.db.get("commsPresence", row._id)),
-    ).toBeNull();
+      (await runExpire(row.expiresAt + 1_000, row.expiresAt)).removed,
+    ).toBe(false);
+    expect(schedSpy.runAt).toHaveLength(1);
+    expect(schedSpy.runAfter).toHaveLength(0);
+    expect((await presDoc(ctx, row._id))?.expiresAt).toBe(newExpiresAt);
 
-    await expect(
+    expect((await runExpire(newExpiresAt + 1_000, newExpiresAt)).removed).toBe(
+      true,
+    );
+    expect(await presDoc(ctx, row._id)).toBeNull();
+
+    await fail(
       ctx.t.run((c) =>
         expirePresence(
-          { db: c.db, scheduler: spy.scheduler },
+          { db: c.db, scheduler: schedSpy.scheduler },
           { presenceId: row._id, expectedExpiresAt: 1.5 },
         ),
       ),
-    ).rejects.toThrow(/expectedExpiresAt/);
+      /expectedExpiresAt/,
+    );
   });
 
   test("purgeExpiredPresence schedules bounded continuation chunks only while expired rows remain", async () => {
     const ctx = await setupUsers();
-    const { now, futureId } = await ctx.t.run(async (c) => {
-      const organizationId = await c.db.insert("organizations", {
-        name: "Presence Purge Org",
-        slug: "presence-purge-org",
-        timeZone: "Asia/Manila",
-        currency: "PHP",
-        status: "active",
-      });
-      const conversationId = await c.db.insert("commsConversations", {
-        organizationId,
-        title: "Presence Purge Conversation",
-        kind: "channel",
-        visibility: "private",
-        createdBy: ctx.makerId,
-        archived: false,
-      });
-      const now = Date.now();
-      for (let i = 0; i < 5; i += 1) {
-        await c.db.insert("commsPresence", {
-          organizationId,
-          conversationId,
-          userProfileId: ctx.makerId,
-          lastSeenAt: now - 10_000 + i,
-          expiresAt: now - 1_000 + i,
-        });
-      }
-      const futureId = await c.db.insert("commsPresence", {
-        organizationId,
-        conversationId,
-        userProfileId: ctx.makerId,
-        lastSeenAt: now,
-        expiresAt: now + 60_000,
-      });
-      return { now, futureId };
-    });
-
-    const spy = makeSchedulerSpy();
-    const first = await ctx.t.run((c) =>
-      purgeExpiredPresence(
-        { db: c.db, scheduler: spy.scheduler },
-        { limit: 2, now },
-      ),
+    const { now, futureId, organizationId, conversationId } = await seedPurge(
+      ctx,
+      "Presence Purge",
+      5,
+      1_000,
     );
-    expect(first.removed).toBe(2);
-    expect(spy.runAfter).toHaveLength(1);
-    expect(spy.runAfter[0]?.delay).toBe(0);
-    expect(spy.runAfter[0]?.args).toMatchObject({ limit: 2, now });
+    const schedSpy = spy();
+    const runPurge = () =>
+      ctx.t.run((c) =>
+        purgeExpiredPresence(
+          { db: c.db, scheduler: schedSpy.scheduler },
+          { limit: 2, now },
+        ),
+      );
 
-    const second = await ctx.t.run((c) =>
-      purgeExpiredPresence(
-        { db: c.db, scheduler: spy.scheduler },
-        { limit: 2, now },
-      ),
-    );
-    expect(second.removed).toBe(2);
-    expect(spy.runAfter).toHaveLength(2);
+    expect((await runPurge()).removed).toBe(2);
+    expect(schedSpy.runAfter).toHaveLength(1);
+    expect(schedSpy.runAfter[0]?.delay).toBe(0);
+    expect(schedSpy.runAfter[0]?.args).toMatchObject({ limit: 2, now });
 
-    const third = await ctx.t.run((c) =>
-      purgeExpiredPresence(
-        { db: c.db, scheduler: spy.scheduler },
-        { limit: 2, now },
-      ),
-    );
-    expect(third.removed).toBe(1);
-    expect(spy.runAfter).toHaveLength(2);
+    expect((await runPurge()).removed).toBe(2);
+    expect(schedSpy.runAfter).toHaveLength(2);
 
-    // Exact full chunk with no remaining backlog does not schedule an idle run.
+    expect((await runPurge()).removed).toBe(1);
+    expect(schedSpy.runAfter).toHaveLength(2);
+
     await ctx.t.run(async (c) => {
       for (let i = 0; i < 2; i += 1) {
-        await c.db.insert("commsPresence", {
-          organizationId: (await c.db.get("commsPresence", futureId))
-            ?.organizationId as Id<"organizations">,
-          conversationId: (await c.db.get("commsPresence", futureId))
-            ?.conversationId as Id<"commsConversations">,
-          userProfileId: ctx.makerId,
-          lastSeenAt: now - 5_000,
-          expiresAt: now - 500 + i,
-        });
+        await pres(
+          c.db,
+          organizationId,
+          conversationId,
+          ctx.makerId,
+          now - 5_000,
+          now - 500 + i,
+        );
       }
     });
-    const exact = await ctx.t.run((c) =>
-      purgeExpiredPresence(
-        { db: c.db, scheduler: spy.scheduler },
-        { limit: 2, now },
-      ),
-    );
-    expect(exact.removed).toBe(2);
-    expect(spy.runAfter).toHaveLength(2);
-    expect(
-      await ctx.t.run((c) => c.db.get("commsPresence", futureId)),
-    ).not.toBeNull();
+    expect((await runPurge()).removed).toBe(2);
+    expect(schedSpy.runAfter).toHaveLength(2);
+    expect(await presDoc(ctx, futureId)).not.toBeNull();
   });
 
   test("scheduled purge drains a multi-chunk backlog to caught up", async () => {
     const ctx = await setupUsers();
-    const { now, futureId } = await ctx.t.run(async (c) => {
-      const organizationId = await c.db.insert("organizations", {
-        name: "Presence Drain Org",
-        slug: "presence-drain-org",
-        timeZone: "Asia/Manila",
-        currency: "PHP",
-        status: "active",
-      });
-      const conversationId = await c.db.insert("commsConversations", {
-        organizationId,
-        title: "Presence Drain Conversation",
-        kind: "channel",
-        visibility: "private",
-        createdBy: ctx.makerId,
-        archived: false,
-      });
-      const now = Date.now();
-      for (let i = 0; i < 5; i += 1) {
-        await c.db.insert("commsPresence", {
-          organizationId,
-          conversationId,
-          userProfileId: ctx.makerId,
-          lastSeenAt: now - 20_000 + i,
-          expiresAt: now - 2_000 + i,
-        });
-      }
-      const futureId = await c.db.insert("commsPresence", {
-        organizationId,
-        conversationId,
-        userProfileId: ctx.makerId,
-        lastSeenAt: now,
-        expiresAt: now + 60_000,
-      });
-      return { now, futureId };
-    });
+    const { now, futureId } = await seedPurge(ctx, "Presence Drain", 5, 2_000);
 
     const first = await ctx.t.mutation(
       internal.comms.presence.purgeExpiredPresence,
@@ -976,112 +758,89 @@ describe("final review identity & presence regressions", () => {
         .collect(),
     );
     expect(expiredRemaining).toEqual([]);
-    expect(
-      await ctx.t.run((c) => c.db.get("commsPresence", futureId)),
-    ).not.toBeNull();
+    expect(await presDoc(ctx, futureId)).not.toBeNull();
   });
 
   test("every timed-ban writer schedules a lift for the exact stored expiry and only timed bans schedule", async () => {
     const ctx = await setupUsers();
     const liftJobs = async () =>
-      (await scheduledJobs(ctx)).filter((job) =>
+      (await jobs(ctx)).filter((job) =>
         job.name.includes("liftExpiredBanInternal"),
       );
-    const resetMaker = async () => {
-      await ctx.t.run((c) =>
+    const resetMaker = () =>
+      ctx.t.run((c) =>
         c.db.patch("userProfile", ctx.makerId, {
           accountStatus: "active",
           banReason: undefined,
           banExpiresAt: undefined,
         }),
       );
+    const assertWriter = async (
+      idx: number,
+      run: () => Promise<number | undefined>,
+    ) => {
+      const expected = await run();
+      const profile = await profDoc(ctx, ctx.makerId);
+      const expiry = expected ?? profile?.banExpiresAt;
+      expect(typeof expiry).toBe("number");
+      if (expiry === undefined) throw new Error(`missing expiry ${idx}`);
+      expect(profile?.banExpiresAt).toBe(expiry);
+      const jobs = await liftJobs();
+      expect(jobs).toHaveLength(idx + 1);
+      expect(jobs[idx]?.scheduledTime).toBe(expiry);
+      expect(arg0(jobs[idx] as ScheduledJobView)).toMatchObject({
+        profileId: ctx.makerId,
+        expectedBanExpiresAt: expiry,
+      });
+      await resetMaker();
     };
 
-    // 1. requestBanUser
-    await ctx.tAera.mutation(api.identity.profiles.requestBanUser, {
-      profileId: ctx.makerId,
-      reason: "writer one",
-      expiresInSeconds: 3600,
+    await assertWriter(0, async () => {
+      await ctx.tAera.mutation(api.identity.profiles.requestBanUser, {
+        profileId: ctx.makerId,
+        reason: "writer one",
+        expiresInSeconds: 3600,
+      });
+      return undefined;
     });
-    let profile = await ctx.t.run((c) => c.db.get("userProfile", ctx.makerId));
-    const expiresOne = profile?.banExpiresAt;
-    expect(typeof expiresOne).toBe("number");
-    if (expiresOne === undefined) throw new Error("missing first expiry");
-    let jobs = await liftJobs();
-    expect(jobs).toHaveLength(1);
-    expect(jobs[0]?.scheduledTime).toBe(expiresOne);
-    expect(firstJobArg(jobs[0] as ScheduledJobView)).toMatchObject({
-      profileId: ctx.makerId,
-      expectedBanExpiresAt: expiresOne,
+    const timedWriters = [
+      [internal.identity.profiles.applyProfileBanState, "writer two", 2],
+      [internal.identity.profiles.setProfileBanState, "writer three", 3],
+    ] as const;
+    for (const [offset, [endpoint, reason, hours]] of timedWriters.entries()) {
+      await assertWriter(offset + 1, async () => {
+        const exp = Date.now() + hours * HOUR_MS;
+        await ctx.t.mutation(endpoint, {
+          profileId: ctx.makerId,
+          suspended: true,
+          reason,
+          expiresAt: exp,
+        });
+        return exp;
+      });
+    }
+    await assertWriter(3, async () => {
+      const exp = Date.now() + 4 * HOUR_MS;
+      await ctx.t.mutation(
+        internal.identity.profiles.syncProfileFromAuthUpdate,
+        {
+          authUserId: ctx.makerAuthId,
+          name: "Maker",
+          email: "delivered+maker@resend.dev",
+          banned: true,
+          banReason: "writer four",
+          banExpiresAt: exp,
+        },
+      );
+      return exp;
     });
-    await resetMaker();
 
-    // 2. applyProfileBanState
-    const expiresTwo = Date.now() + 2 * HOUR_MS;
-    await ctx.t.mutation(internal.identity.profiles.applyProfileBanState, {
-      profileId: ctx.makerId,
-      suspended: true,
-      reason: "writer two",
-      expiresAt: expiresTwo,
-    });
-    profile = await ctx.t.run((c) => c.db.get("userProfile", ctx.makerId));
-    expect(profile?.banExpiresAt).toBe(expiresTwo);
-    jobs = await liftJobs();
-    expect(jobs).toHaveLength(2);
-    expect(jobs[1]?.scheduledTime).toBe(expiresTwo);
-    expect(firstJobArg(jobs[1] as ScheduledJobView)).toMatchObject({
-      profileId: ctx.makerId,
-      expectedBanExpiresAt: expiresTwo,
-    });
-    await resetMaker();
-
-    // 3. setProfileBanState alias shares the same writer/scheduler helper.
-    const expiresThree = Date.now() + 3 * HOUR_MS;
-    await ctx.t.mutation(internal.identity.profiles.setProfileBanState, {
-      profileId: ctx.makerId,
-      suspended: true,
-      reason: "writer three",
-      expiresAt: expiresThree,
-    });
-    profile = await ctx.t.run((c) => c.db.get("userProfile", ctx.makerId));
-    expect(profile?.banExpiresAt).toBe(expiresThree);
-    jobs = await liftJobs();
-    expect(jobs).toHaveLength(3);
-    expect(jobs[2]?.scheduledTime).toBe(expiresThree);
-    expect(firstJobArg(jobs[2] as ScheduledJobView)).toMatchObject({
-      profileId: ctx.makerId,
-      expectedBanExpiresAt: expiresThree,
-    });
-    await resetMaker();
-
-    // 4. syncProfileFromAuthUpdate
-    const expiresFour = Date.now() + 4 * HOUR_MS;
-    await ctx.t.mutation(internal.identity.profiles.syncProfileFromAuthUpdate, {
-      authUserId: ctx.makerAuthId,
-      name: "Maker",
-      email: "delivered+maker@resend.dev",
-      banned: true,
-      banReason: "writer four",
-      banExpiresAt: expiresFour,
-    });
-    profile = await ctx.t.run((c) => c.db.get("userProfile", ctx.makerId));
-    expect(profile?.banExpiresAt).toBe(expiresFour);
-    jobs = await liftJobs();
-    expect(jobs).toHaveLength(4);
-    expect(jobs[3]?.scheduledTime).toBe(expiresFour);
-    expect(firstJobArg(jobs[3] as ScheduledJobView)).toMatchObject({
-      profileId: ctx.makerId,
-      expectedBanExpiresAt: expiresFour,
-    });
-    await resetMaker();
-
-    // Permanent bans clear expiry and schedule no lift job.
     const jobsBeforePermanent = (await liftJobs()).length;
     await ctx.tAera.mutation(api.identity.profiles.requestBanUser, {
       profileId: ctx.makerId,
       reason: "permanent writer",
     });
-    profile = await ctx.t.run((c) => c.db.get("userProfile", ctx.makerId));
+    const profile = await profDoc(ctx, ctx.makerId);
     expect(profile?.accountStatus).toBe("suspended");
     expect(profile?.banExpiresAt).toBeUndefined();
     expect(await liftJobs()).toHaveLength(jobsBeforePermanent);
@@ -1099,16 +858,31 @@ describe("final review identity & presence regressions", () => {
       }),
     );
 
-    const earlySpy = makeSchedulerSpy();
-    await withFakeClock(base, async () => {
-      const result = await ctx.t.run((c) =>
+    const runLift = (
+      s: ReturnType<typeof spy>,
+      expectedBanExpiresAt: number,
+      failMirror = false,
+    ) =>
+      ctx.t.run((c) =>
         liftExpiredBan(
-          { ...c, scheduler: earlySpy.scheduler },
-          { profileId: ctx.makerId, expectedBanExpiresAt: earlyExpiry },
+          {
+            ...c,
+            scheduler: s.scheduler,
+            ...(failMirror
+              ? {
+                  runMutation: async () => {
+                    throw new Error("mirror unavailable");
+                  },
+                }
+              : {}),
+          },
+          { profileId: ctx.makerId, expectedBanExpiresAt },
         ),
       );
-      expect(result.lifted).toBe(false);
-    });
+    const earlySpy = spy();
+    expect(
+      (await withFakeClock(base, () => runLift(earlySpy, earlyExpiry))).lifted,
+    ).toBe(false);
     expect(earlySpy.runAt).toHaveLength(1);
     expect(earlySpy.runAt[0]?.ts).toBe(earlyExpiry);
     expect(earlySpy.runAt[0]?.args).toMatchObject({
@@ -1117,38 +891,20 @@ describe("final review identity & presence regressions", () => {
     });
     expect(earlySpy.runAfter).toHaveLength(0);
 
-    const mismatchSpy = makeSchedulerSpy();
-    const mismatched = await ctx.t.run((c) =>
-      liftExpiredBan(
-        { ...c, scheduler: mismatchSpy.scheduler },
-        { profileId: ctx.makerId, expectedBanExpiresAt: earlyExpiry - 1 },
-      ),
-    );
-    expect(mismatched.lifted).toBe(false);
+    const mismatchSpy = spy();
+    expect((await runLift(mismatchSpy, earlyExpiry - 1)).lifted).toBe(false);
     expect(mismatchSpy.runAt).toHaveLength(0);
     expect(mismatchSpy.runAfter).toHaveLength(0);
 
-    // Mirror failure schedules a durable retry without rolling it back.
     const expiredAt = base - 1_000;
     await ctx.t.run((c) =>
       c.db.patch("userProfile", ctx.makerId, { banExpiresAt: expiredAt }),
     );
-    const retrySpy = makeSchedulerSpy();
-    await withFakeClock(base, async () => {
-      const result = await ctx.t.run((c) =>
-        liftExpiredBan(
-          {
-            ...c,
-            scheduler: retrySpy.scheduler,
-            runMutation: async () => {
-              throw new Error("mirror unavailable");
-            },
-          },
-          { profileId: ctx.makerId, expectedBanExpiresAt: expiredAt },
-        ),
-      );
-      expect(result.lifted).toBe(false);
-    });
+    const retrySpy = spy();
+    expect(
+      (await withFakeClock(base, () => runLift(retrySpy, expiredAt, true)))
+        .lifted,
+    ).toBe(false);
     expect(retrySpy.runAfter).toHaveLength(1);
     expect(retrySpy.runAfter[0]?.delay).toBe(60_000);
     expect(retrySpy.runAfter[0]?.args).toMatchObject({
@@ -1156,40 +912,25 @@ describe("final review identity & presence regressions", () => {
       expectedBanExpiresAt: expiredAt,
     });
     expect(retrySpy.runAt).toHaveLength(0);
-    let profile = await ctx.t.run((c) => c.db.get("userProfile", ctx.makerId));
-    expect(profile).toMatchObject({
+    expect(await profDoc(ctx, ctx.makerId)).toMatchObject({
       accountStatus: "suspended",
       banReason: "early",
       banExpiresAt: expiredAt,
     });
 
-    // Tombstoned accounts are terminal: lift is a no-op, and a later auth
-    // update cannot rewrite tombstone ban fields or schedule a lift.
     const tombstoneAt = base + 123;
     await ctx.t.run((c) =>
-      c.db.patch("userProfile", ctx.makerId, {
-        accountDeletedAt: tombstoneAt,
-      }),
+      c.db.patch("userProfile", ctx.makerId, { accountDeletedAt: tombstoneAt }),
     );
-    const tombSpy = makeSchedulerSpy();
-    await withFakeClock(base + 10_000, async () => {
-      const result = await ctx.t.run((c) =>
-        liftExpiredBan(
-          { ...c, scheduler: tombSpy.scheduler },
-          { profileId: ctx.makerId, expectedBanExpiresAt: expiredAt },
-        ),
-      );
-      expect(result.lifted).toBe(false);
-    });
+    const tombSpy = spy();
+    expect(
+      (await withFakeClock(base + 10_000, () => runLift(tombSpy, expiredAt)))
+        .lifted,
+    ).toBe(false);
     expect(tombSpy.runAt).toHaveLength(0);
     expect(tombSpy.runAfter).toHaveLength(0);
-    profile = await ctx.t.run((c) => c.db.get("userProfile", ctx.makerId));
-    expect(profile?.accountDeletedAt).toBe(tombstoneAt);
-    expect(profile?.accountStatus).toBe("suspended");
-    expect(profile?.banReason).toBe("early");
-    expect(profile?.banExpiresAt).toBe(expiredAt);
 
-    const jobsBeforeSync = await scheduledJobs(ctx);
+    const jobsBeforeSync = await jobs(ctx);
     await ctx.t.mutation(internal.identity.profiles.syncProfileFromAuthUpdate, {
       authUserId: ctx.makerAuthId,
       name: "Maker",
@@ -1198,53 +939,45 @@ describe("final review identity & presence regressions", () => {
       banReason: "late tombstone rewrite",
       banExpiresAt: base + 999_999,
     });
-    profile = await ctx.t.run((c) => c.db.get("userProfile", ctx.makerId));
-    expect(profile?.accountDeletedAt).toBe(tombstoneAt);
-    expect(profile?.accountStatus).toBe("suspended");
-    expect(profile?.banReason).toBe("early");
-    expect(profile?.banExpiresAt).toBe(expiredAt);
-    expect(await scheduledJobs(ctx)).toHaveLength(jobsBeforeSync.length);
+    expect(await profDoc(ctx, ctx.makerId)).toMatchObject({
+      accountDeletedAt: tombstoneAt,
+      accountStatus: "suspended",
+      banReason: "early",
+      banExpiresAt: expiredAt,
+    });
+    expect(await jobs(ctx)).toHaveLength(jobsBeforeSync.length);
   });
 
-  test("normalizeEmail rejects every C0/C1 control character", async () => {
+  test("normalizeEmail fail every C0/C1 control character", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrgViaMaker(
-      ctx,
-      "Control Char Email Org",
-    );
-    const controlCodes: number[] = [];
-    for (let code = 0x00; code <= 0x1f; code += 1) controlCodes.push(code);
-    for (let code = 0x7f; code <= 0x9f; code += 1) controlCodes.push(code);
+    const orgId = await createOrg(ctx, "Control Char Email Org");
+    const controlCodes = [
+      ...Array.from({ length: 0x20 }, (_, i) => i),
+      ...Array.from({ length: 0x21 }, (_, i) => 0x7f + i),
+    ];
 
     await ctx.t.run(async (c) => {
-      for (const code of controlCodes) {
-        const email = `user${String.fromCharCode(code)}@example.test`;
-        await expect(
-          inviteMember(c, {
-            organizationId,
-            actorProfileId: ctx.makerId,
-            email,
-            role: "member",
-          }),
-        ).rejects.toThrow(/email must not contain control characters/);
-      }
-      await expect(
+      const invite = (email: string) =>
         inviteMember(c, {
-          organizationId,
+          organizationId: orgId,
           actorProfileId: ctx.makerId,
-          email: "\tuser@example.test",
+          email,
           role: "member",
-        }),
-      ).rejects.toThrow(/control characters/);
+        });
+      for (const code of controlCodes) {
+        await fail(
+          invite(`user${String.fromCharCode(code)}@example.test`),
+          /email must not contain control characters/,
+        );
+      }
+      await fail(invite("\tuser@example.test"), /control characters/);
     });
-
-    const invitations = await ctx.t.run((c) =>
-      c.db.query("invitations").collect(),
+    expect(await ctx.t.run((c) => c.db.query("invitations").collect())).toEqual(
+      [],
     );
-    expect(invitations).toEqual([]);
   });
 
-  test("requestBanUser rejects unsafe or excessive expiresInSeconds and stores only safe bound expiry", async () => {
+  test("requestBanUser fail unsafe or excessive expiresInSeconds and stores only safe bound expiry", async () => {
     const ctx = await setupUsers();
     const badValues = [
       Number.NaN,
@@ -1258,33 +991,30 @@ describe("final review identity & presence regressions", () => {
       1.5,
     ];
     await ctx.t.run(async (c) => {
+      const ban = (expiresInSeconds: number) =>
+        requestBanUserService(c, {
+          actorProfileId: ctx.aeraId,
+          profileId: ctx.makerId,
+          reason: "bad expiry",
+          expiresInSeconds,
+        });
       for (const expiresInSeconds of badValues) {
-        await expect(
-          requestBanUserService(c, {
-            actorProfileId: ctx.aeraId,
-            profileId: ctx.makerId,
-            reason: "bad expiry",
-            expiresInSeconds,
-          }),
-        ).rejects.toThrow(/expiresInSeconds must be a positive integer/);
+        await fail(
+          ban(expiresInSeconds),
+          /expiresInSeconds must be a positive integer/,
+        );
       }
     });
-    const untouched = await ctx.t.run((c) =>
-      c.db.get("userProfile", ctx.makerId),
-    );
+    const untouched = await profDoc(ctx, ctx.makerId);
     expect(untouched?.accountStatus).toBe("active");
     expect(untouched?.banExpiresAt).toBeUndefined();
-
-    const spy = makeSchedulerSpy();
+    const schedSpy = spy();
     await ctx.t.run((c) =>
       requestBanUserService(
         {
           ...c,
-          scheduler: spy.scheduler,
-          runMutation: async () => ({
-            isDone: true,
-            continueCursor: "",
-          }),
+          scheduler: schedSpy.scheduler,
+          runMutation: async () => ({ isDone: true, continueCursor: "" }),
         },
         {
           actorProfileId: ctx.aeraId,
@@ -1294,32 +1024,28 @@ describe("final review identity & presence regressions", () => {
         },
       ),
     );
-    const bounded = await ctx.t.run((c) =>
-      c.db.get("userProfile", ctx.makerId),
-    );
+    const bounded = await profDoc(ctx, ctx.makerId);
     expect(bounded?.accountStatus).toBe("suspended");
     expect(typeof bounded?.banExpiresAt).toBe("number");
     expect(Number.isSafeInteger(bounded?.banExpiresAt)).toBe(true);
     expect(bounded?.banExpiresAt ?? 0).toBeGreaterThan(Date.now());
-    expect(spy.runAt).toHaveLength(1);
-    expect(spy.runAt[0]?.ts).toBe(bounded?.banExpiresAt);
+    expect(schedSpy.runAt).toHaveLength(1);
+    expect(schedSpy.runAt[0]?.ts).toBe(bounded?.banExpiresAt);
   });
 
   test("decodeTimeIdCursor and identity page cursors reject malformed/fractional creation times", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrgViaMaker(ctx, "Cursor Time Org");
+    const orgId = await createOrg(ctx, "Cursor Time Org");
     const membership = await ctx.t.run((c) =>
       c.db
         .query("memberships")
         .withIndex("by_org_user", (q) =>
-          q
-            .eq("organizationId", organizationId)
-            .eq("userProfileId", ctx.makerId),
+          q.eq("organizationId", orgId).eq("userProfileId", ctx.makerId),
         )
         .first(),
     );
     if (!membership) throw new Error("expected membership");
-    const membershipId = membership._id;
+    const id = membership._id;
 
     const badTimes: unknown[] = [
       1.5,
@@ -1331,61 +1057,31 @@ describe("final review identity & presence regressions", () => {
       Number.NEGATIVE_INFINITY,
       "100",
     ];
-    for (const badTime of badTimes) {
-      const raw = JSON.stringify({ creationTime: badTime, id: membershipId });
-      expect(() => decodeTimeIdCursor(raw)).toThrow(/Invalid cursor/);
+    const badCursor = (value: string) =>
+      expect(() => decodeTimeIdCursor(value)).toThrow(/Invalid cursor/);
+    for (const creationTime of badTimes) {
+      badCursor(JSON.stringify({ creationTime, id }));
+    }
+    for (const payload of [
+      { creationTime: 1, id, extra: true },
+      { creationTime: 1, creationTimeFraction: 0, id },
+      { creationTime: 1, creationTimeFraction: 1, id },
+      { creationTime: 1, creationTimeFraction: "0.5", id },
+    ]) {
+      badCursor(JSON.stringify(payload));
     }
     expect(() =>
       decodeTimeIdCursor(
-        JSON.stringify({ creationTime: 1, id: membershipId, extra: true }),
-      ),
-    ).toThrow(/Invalid cursor/);
-    expect(() =>
-      decodeTimeIdCursor(
-        JSON.stringify({
-          creationTime: 1,
-          creationTimeFraction: 0,
-          id: membershipId,
-        }),
-      ),
-    ).toThrow(/Invalid cursor/);
-    expect(() =>
-      decodeTimeIdCursor(
-        JSON.stringify({
-          creationTime: 1,
-          creationTimeFraction: 1,
-          id: membershipId,
-        }),
-      ),
-    ).toThrow(/Invalid cursor/);
-    expect(() =>
-      decodeTimeIdCursor(
-        JSON.stringify({
-          creationTime: 1,
-          creationTimeFraction: "0.5",
-          id: membershipId,
-        }),
-      ),
-    ).toThrow(/Invalid cursor/);
-    expect(() =>
-      decodeTimeIdCursor(
-        JSON.stringify({
-          scope: "wrong",
-          creationTime: 1,
-          id: membershipId,
-        }),
+        JSON.stringify({ scope: "wrong", creationTime: 1, id }),
         { scope: "myOrganizations" },
       ),
     ).toThrow(/Invalid cursor/);
-
     expect(
       decodeTimeIdCursor(JSON.stringify({ creationTime: 100, id: "abc" })),
     ).toEqual({ creationTime: 100, id: "abc" });
 
-    // Float64 `_creationTime` fractions round-trip without putting a
-    // non-integer in the cursor's required safe-integer `creationTime` field.
     const encoded = encodeTimeIdCursor(
-      { _creationTime: 1234.5, _id: membershipId },
+      { _creationTime: 1234.5, _id: id },
       "myOrganizations",
     );
     const encodedObj = JSON.parse(encoded) as Record<string, unknown>;
@@ -1393,52 +1089,38 @@ describe("final review identity & presence regressions", () => {
     expect(Number.isSafeInteger(encodedObj.creationTime)).toBe(true);
     expect(decodeTimeIdCursor(encoded, { scope: "myOrganizations" })).toEqual({
       creationTime: 1234.5,
-      id: membershipId,
+      id,
     });
 
-    const badOrgMembershipCursors = badTimes.map((creationTime) =>
-      JSON.stringify({
-        userProfileId: ctx.makerId,
-        creationTime,
-        id: membershipId,
-      }),
-    );
-    const badProfileIdCursors = badTimes.map((creationTime) =>
-      JSON.stringify({
-        userProfileId: ctx.makerId,
-        creationTime,
-        id: membershipId,
-        lastEmittedProfileId: null,
-      }),
-    );
-    const badMyOrgCursors = badTimes.map((creationTime) =>
-      JSON.stringify({
-        scope: "myOrganizations",
-        creationTime,
-        id: membershipId,
-      }),
-    );
-    for (const cursor of badOrgMembershipCursors) {
-      await expect(
-        ctx.t.run((c) => listOrgMembershipsPage(c, { organizationId, cursor })),
-      ).rejects.toThrow(/Invalid organization membership page cursor/);
-    }
-    for (const cursor of badProfileIdCursors) {
-      await expect(
-        ctx.t.run((c) =>
-          listOrgMemberProfileIdsPage(c, { organizationId, cursor }),
-        ),
-      ).rejects.toThrow(/Invalid organization member profile ids cursor/);
-    }
-    for (const cursor of badMyOrgCursors) {
-      await expect(
-        ctx.t.run((c) =>
+    await ctx.t.run(async (c) => {
+      for (const creationTime of badTimes) {
+        const base = { userProfileId: ctx.makerId, creationTime, id };
+        await fail(
+          listOrgMembershipsPage(c, {
+            organizationId: orgId,
+            cursor: JSON.stringify(base),
+          }),
+          /Invalid organization membership page cursor/,
+        );
+        await fail(
+          listOrgMemberProfileIdsPage(c, {
+            organizationId: orgId,
+            cursor: JSON.stringify({ ...base, lastEmittedProfileId: null }),
+          }),
+          /Invalid organization member profile ids cursor/,
+        );
+        await fail(
           listMyOrganizationsPage(c, {
             userProfileId: ctx.makerId,
-            cursor,
+            cursor: JSON.stringify({
+              scope: "myOrganizations",
+              creationTime,
+              id,
+            }),
           }),
-        ),
-      ).rejects.toThrow(/Invalid my-organizations page cursor/);
-    }
+          /Invalid my-organizations page cursor/,
+        );
+      }
+    });
   });
 });

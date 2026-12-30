@@ -1,5 +1,9 @@
+import { api } from "@convex/_generated/api";
+import { convexQuery } from "@convex-dev/react-query";
+import { useQuery } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { viewerHasRole } from "@/components/admin/shared/permissions";
 import { ErrorState } from "@/components/admin/shared/states";
 import {
   Card,
@@ -11,28 +15,36 @@ import {
 import { FieldGroup } from "@/components/ui/field";
 import { Skeleton } from "@/components/ui/skeleton";
 
+type SettingsQuery = {
+  isPending: boolean;
+  isError: boolean;
+  error: unknown;
+  refetch: () => Promise<unknown>;
+};
+type SettingsQueryCardProps = {
+  title: string;
+  description?: ReactNode;
+  query: SettingsQuery;
+  errorTitle: string;
+  skeletonRows?: 2 | 3;
+  children: ReactNode;
+};
+/** Whether the viewer can manage organization settings (owner/admin). */
+export function useCanManageSettings(): boolean {
+  const profileQuery = useQuery(
+    convexQuery(api.identity.profiles.getMyProfile, {}),
+  );
+  return viewerHasRole(profileQuery.data, ["owner", "admin"]);
+}
 /** Card shell for settings queries: handles pending, error, and loaded states. */
 export function SettingsQueryCard({
   title,
   description,
-  isPending,
-  isError,
-  error,
+  query,
   errorTitle,
-  onRetry,
   skeletonRows = 2,
   children,
-}: {
-  title: string;
-  description?: ReactNode;
-  isPending: boolean;
-  isError: boolean;
-  error: unknown;
-  errorTitle: string;
-  onRetry: () => void;
-  skeletonRows?: 2 | 3;
-  children: ReactNode;
-}) {
+}: SettingsQueryCardProps) {
   return (
     <Card>
       <CardHeader>
@@ -42,18 +54,18 @@ export function SettingsQueryCard({
         {description ? <CardDescription>{description}</CardDescription> : null}
       </CardHeader>
       <CardContent>
-        {isPending ? (
+        {query.isPending ? (
           <FieldGroup>
             <Skeleton className="h-11 w-full" />
             <Skeleton className="h-11 w-full" />
             {skeletonRows === 3 ? <Skeleton className="h-24 w-full" /> : null}
           </FieldGroup>
-        ) : isError ? (
+        ) : query.isError ? (
           <FieldGroup>
             <ErrorState
               title={errorTitle}
-              message={cleanErrorMessage(error)}
-              onRetry={onRetry}
+              message={cleanErrorMessage(query.error)}
+              onRetry={() => void query.refetch()}
             />
           </FieldGroup>
         ) : (

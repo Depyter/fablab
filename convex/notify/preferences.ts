@@ -1,7 +1,4 @@
-// Notify: per-user, per-organization notification opt-out center.
-// Defaults are all opt-in (false/false) when no row exists.
-// Thin endpoints: authz policy + args validators; domain logic and table access
-// live in service/preferences.ts.
+// Notify opt-out center endpoints (thin wrappers over service).
 import { v } from "convex/values";
 import {
   authzMutation,
@@ -14,7 +11,6 @@ import {
   setNotificationPreferencesForUser,
 } from "./service/preferences";
 
-export type { NotificationPreferencesValue } from "./service/preferences";
 export { getPreferencesFor } from "./service/preferences";
 
 export const getMyNotificationPreferences = authzQuery({
@@ -38,8 +34,7 @@ export const setMyNotificationPreferences = authzMutation({
     return await setNotificationPreferencesForUser(ctx, {
       organizationId: org._id,
       userProfileId: ctx.actor.profile._id,
-      remindersOptOut: args.remindersOptOut,
-      announcementsOptOut: args.announcementsOptOut,
+      ...args,
     });
   },
 });

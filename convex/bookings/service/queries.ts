@@ -1,13 +1,4 @@
-// Bookings read-model domain service: owns booking detail DTO projection
-// (event type/service pricing, frozen lines/materials, resources, occurrence
-// windows, payments/receipt, attachment files, chat locators, and legacy
-// project-ui compatibility aliases), assigned-booking id listing, and booking
-// conversation lookup. Convex endpoints in ../queries.ts stay thin
-// authz/validator wrappers over these functions; other domains should call the
-// exported query helpers instead of reading these tables directly.
-//
-// Cross-domain reads route through the events, catalog, identity, comms, and
-// files-gateway service APIs; only bookings-domain tables are read directly.
+// Bookings read-model domain service: owns booking detail DTO projection and
 import { unitToMinutes } from "../../../shared/money";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
@@ -40,15 +31,9 @@ import {
 
 type DbCtx = Pick<QueryCtx, "db">;
 type ReadCtx = Pick<QueryCtx, "db" | "storage">;
-
 const MAX_ASSIGNED_BOOKING_IDS = 500;
-
-/** Relationship value used for `booking.read` policy decisions. */
 export type BookingRelationship = "owner" | "assignee" | "none";
-
 type FileResolveCtx = Parameters<typeof resolveFileRef>[0];
-
-/** Privacy-safe attached booking file DTO (never exposes raw storage ids). */
 export interface BookingFileDto {
   fileId: Id<"fileRecords">;
   url: string;
@@ -57,27 +42,16 @@ export interface BookingFileDto {
   status: Doc<"fileRecords">["status"];
   moderationStatus: Doc<"fileRecords">["moderationStatus"];
 }
-
-/** Conversation/thread locator for a booking-linked chat room. */
 export interface BookingConversationLocator {
   conversationId: Id<"commsConversations">;
   threadId: Id<"commsThreads"> | null;
 }
-
-/** Arguments for `getBookingDetailsForViewer`. */
 export interface GetBookingDetailsForViewerArgs {
   organizationId: Id<"organizations">;
   booking: Doc<"bookings">;
   viewerProfileId: Id<"userProfile">;
-  /** Staff tier from authz policy: exposes internal costs and client email. */
   viewerIsStaff: boolean;
 }
-
-/**
- * Resolve the actor's relationship to a booking for policy evaluation:
- * `owner` when the actor is the participant, `assignee` when assigned staff,
- * otherwise `none`.
- */
 export function bookingRelationshipFor(
   actorProfileId: Id<"userProfile">,
   booking: Pick<
@@ -89,23 +63,12 @@ export function bookingRelationshipFor(
   if (booking.assignedStaffProfileId === actorProfileId) return "assignee";
   return "none";
 }
-
-/**
- * Load a booking by id scoped to an organization. Throws
- * `Booking not found in this organization` when missing or owned by another
- * organization. Cross-domain callers should use this source helper instead of
- * reading the `bookings` table directly.
- */
 export async function getBookingForOrganization(
   ctx: DbCtx,
-  args: {
-    organizationId: Id<"organizations">;
-    bookingId: Id<"bookings">;
-  },
+  args: { organizationId: Id<"organizations">; bookingId: Id<"bookings"> },
 ): Promise<Doc<"bookings">> {
   return await loadBooking(ctx, args.bookingId, args.organizationId);
 }
-
 async function resolveEligibleFiles(
   ctx: FileResolveCtx,
   fileIds: ReadonlyArray<Id<"fileRecords">>,
@@ -136,34 +99,20 @@ async function resolveEligibleFiles(
   }
   return out;
 }
-
 async function resolveSafeProfilePicUrl(
   ctx: ReadCtx,
   storageId: Id<"_storage"> | undefined,
 ): Promise<string | null> {
-  // Eligibility and the storage read are owned by the files gateway
-  // (`getEligibleStorageUrl`); bookings never touches `ctx.storage`.
   return await getEligibleStorageUrl(ctx, { storageId });
 }
-
 function legacyReceiptMode(mode: Doc<"payments">["mode"]): string {
   if (mode === "bank") return "bank transfer";
   if (mode === "other") return "others";
   return mode;
 }
-
-/**
- * Locate the comms conversation and first thread linked to a booking within an
- * organization. Returns `null` when no linked conversation exists (threadId is
- * `null` when the conversation has no thread yet). Cross-domain callers should
- * use this helper instead of querying comms conversations/threads directly.
- */
 export async function getBookingConversationForBooking(
   ctx: DbCtx,
-  args: {
-    organizationId: Id<"organizations">;
-    bookingId: Id<"bookings">;
-  },
+  args: { organizationId: Id<"organizations">; bookingId: Id<"bookings"> },
 ): Promise<BookingConversationLocator | null> {
   return await getConversationLocatorForEntity(ctx, {
     organizationId: args.organizationId,
@@ -171,13 +120,6 @@ export async function getBookingConversationForBooking(
     linkedId: String(args.bookingId),
   });
 }
-
-/**
- * List booking ids assigned to a staff profile inside an organization via the
- * `by_assigned_staff` index in ascending order, bounded to 500 rows.
- * Cross-domain callers should use this helper instead of querying the
- * `bookings` table directly.
- */
 export async function listAssignedBookingIdsForOrganization(
   ctx: DbCtx,
   args: {
@@ -196,7 +138,6 @@ export async function listAssignedBookingIdsForOrganization(
     .take(MAX_ASSIGNED_BOOKING_IDS);
   return rows.map((row) => row._id);
 }
-
 interface BookingLineMaterialDetailDto {
   _id: Id<"bookingMaterials">;
   _creationTime: number;
@@ -211,7 +152,6 @@ interface BookingLineMaterialDetailDto {
   unit: string;
   imageUrl: string | null;
 }
-
 interface BookingResourceDetailsDto {
   _id: Id<"catalogResources">;
   name: string;
@@ -220,7 +160,6 @@ interface BookingResourceDetailsDto {
   status: string;
   description: string;
 }
-
 interface BookingLineDetailDto {
   _id: Id<"bookingLines">;
   _creationTime: number;
@@ -243,13 +182,9 @@ interface BookingLineDetailDto {
   resourceDetails: BookingResourceDetailsDto | null;
   materials: Array<BookingLineMaterialDetailDto>;
 }
-
 async function loadBookingEventTypeContext(
   ctx: DbCtx,
-  args: {
-    organizationId: Id<"organizations">;
-    booking: Doc<"bookings">;
-  },
+  args: { organizationId: Id<"organizations">; booking: Doc<"bookings"> },
 ): Promise<{
   validEventType: Doc<"eventTypes"> | null;
   loadedPriceBook: LoadedBookingPriceBook | null;
@@ -274,7 +209,6 @@ async function loadBookingEventTypeContext(
   }
   return { validEventType, loadedPriceBook };
 }
-
 async function loadBookingLinesAndMaterials(
   ctx: ReadCtx,
   args: {
@@ -294,26 +228,21 @@ async function loadBookingLinesAndMaterials(
     .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
     .take(MAX_BOOKING_CHILD_ROWS + 1);
   const linesTruncated = rawLineDocs.length > MAX_BOOKING_CHILD_ROWS;
-  const lineDocs = linesTruncated
-    ? rawLineDocs.slice(0, MAX_BOOKING_CHILD_ROWS)
-    : rawLineDocs;
-  // Internal occupancy rows (secondary event-type resources) participate in
-  // capacity/availability scans but are not customer-visible pricing lines.
+  const lineDocs = rawLineDocs.slice(0, MAX_BOOKING_CHILD_ROWS);
+  // Internal occupancy rows participate in capacity scans but are hidden here.
   const visibleLineDocs = lineDocs.filter(
     (line) => line.occupancySourceLineId === undefined,
   );
   const sortedLineDocs = [...visibleLineDocs].sort(
     (a, b) => a.startsAt - b.startsAt || compareByCreationAsc(a, b),
   );
-
   const resourceCache = new Map<
     Id<"catalogResources">,
     BookingResourceDetailsDto | null
   >();
   const loadResourceDetails = async (resourceId: Id<"catalogResources">) => {
-    if (resourceCache.has(resourceId)) {
+    if (resourceCache.has(resourceId))
       return resourceCache.get(resourceId) ?? null;
-    }
     const doc = await getResourceById(ctx, { organizationId, resourceId });
     const value = doc
       ? {
@@ -333,23 +262,19 @@ async function loadBookingLinesAndMaterials(
     Doc<"catalogMaterials"> | null
   >();
   const loadMaterial = async (materialId: Id<"catalogMaterials">) => {
-    if (materialCache.has(materialId)) {
+    if (materialCache.has(materialId))
       return materialCache.get(materialId) ?? null;
-    }
     const value = await getMaterialById(ctx, { organizationId, materialId });
     materialCache.set(materialId, value);
     return value;
   };
-  const materialImageUrlCache = new Map<
-    Id<"catalogMaterials">,
-    string | null
-  >();
+  const imageUrlCache = new Map<Id<"catalogMaterials">, string | null>();
   const loadMaterialImageUrl = async (
     material: Doc<"catalogMaterials"> | null,
   ) => {
     if (!material?.imageFileId) return null;
-    if (materialImageUrlCache.has(material._id)) {
-      return materialImageUrlCache.get(material._id) ?? null;
+    if (imageUrlCache.has(material._id)) {
+      return imageUrlCache.get(material._id) ?? null;
     }
     let url: string | null = null;
     try {
@@ -368,10 +293,9 @@ async function loadBookingLinesAndMaterials(
     } catch {
       url = null;
     }
-    materialImageUrlCache.set(material._id, url);
+    imageUrlCache.set(material._id, url);
     return url;
   };
-
   const lines: Array<BookingLineDetailDto> = [];
   let materialsTruncated = false;
   for (const line of sortedLineDocs) {
@@ -380,12 +304,9 @@ async function loadBookingLinesAndMaterials(
       .query("bookingMaterials")
       .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
       .take(MAX_BOOKING_CHILD_ROWS + 1);
-    const lineMaterialsTruncated =
-      rawMaterialRows.length > MAX_BOOKING_CHILD_ROWS;
-    if (lineMaterialsTruncated) materialsTruncated = true;
-    const materialRows = lineMaterialsTruncated
-      ? rawMaterialRows.slice(0, MAX_BOOKING_CHILD_ROWS)
-      : rawMaterialRows;
+    if (rawMaterialRows.length > MAX_BOOKING_CHILD_ROWS)
+      materialsTruncated = true;
+    const materialRows = rawMaterialRows.slice(0, MAX_BOOKING_CHILD_ROWS);
     const materialsDto: Array<BookingLineMaterialDetailDto> = [];
     for (const row of materialRows) {
       if (row.organizationId !== organizationId) continue;
@@ -435,7 +356,6 @@ async function loadBookingLinesAndMaterials(
   }
   return { sortedLineDocs, lines, linesTruncated, materialsTruncated };
 }
-
 async function projectPricingAndService(
   ctx: DbCtx,
   args: {
@@ -448,9 +368,7 @@ async function projectPricingAndService(
 ) {
   const { booking, validEventType, loadedPriceBook, sortedLineDocs, lines } =
     args;
-  // Pricing kind / type: prefer the frozen line kind so later edits to the
-  // live price item cannot change historical bookings; fall back to the live
-  // price book/booking kind for legacy line rows.
+  // Prefer frozen line kind; fall back to live price book/booking kind.
   let pricingKind: "flat" | "time" | null = null;
   for (const line of sortedLineDocs) {
     if (line.kind === "flat" || line.kind === "time") {
@@ -484,7 +402,6 @@ async function projectPricingAndService(
         : booking.kind === "event"
           ? "WORKSHOP"
           : "FABRICATION";
-
   let eventTypeMaterialIds: Array<Id<"catalogMaterials">> = [];
   let eventTypeResourceIds: Array<Id<"catalogResources">> = [];
   let eventTypeLinksTruncated = false;
@@ -499,7 +416,6 @@ async function projectPricingAndService(
     eventTypeMaterialIds = materialScan.rows.map((j) => j.materialId);
     eventTypeResourceIds = resourceScan.rows.map((j) => j.resourceId);
   }
-
   const serviceCategory = loadedPriceBook
     ? buildServiceCategoryDto({
         item: loadedPriceBook.kernelItem,
@@ -524,7 +440,6 @@ async function projectPricingAndService(
           timeRate: lines[0]?.rateCents ?? 0,
           variants: [],
         };
-
   const eventTypeAvailable = validEventType
     ? validEventType.status === "active" &&
       validEventType.availability !== "unavailable"
@@ -585,7 +500,6 @@ async function projectPricingAndService(
           : null,
       }
     : null;
-
   const totalSetup = lines.reduce((sum, l) => sum + l.setupFeeCents, 0);
   const totalTime = lines.reduce((sum, l) => sum + l.timeCostCents, 0);
   const totalMaterial = lines.reduce((sum, l) => sum + l.materialCostCents, 0);
@@ -610,41 +524,36 @@ async function projectPricingAndService(
       durationUnits = 0;
     }
   }
-  const pricingSnapshot = {
-    setupFeeCents: totalSetup,
-    timeCostCents: totalTime,
-    materialCostCents: totalMaterial,
-    totalCents: pricingTotalCents,
-    durationMinutes,
-    rateCents,
-    unitName,
-    // Legacy project-ui aliases
-    setupFee: totalSetup,
-    timeCost: totalTime,
-    materialCost: totalMaterial,
-    total: pricingTotalCents,
-    duration: durationUnits,
-    rate: rateCents,
-  };
-  const totalInvoice = {
-    subtotalCents: booking.totalCents,
-    taxCents: 0,
-    totalCents: booking.totalCents,
-    // Legacy project-ui aliases
-    subtotal: booking.totalCents,
-    tax: 0,
-    total: booking.totalCents,
-  };
   return {
     bookingType,
-    pricingSnapshot,
-    totalInvoice,
+    pricingSnapshot: {
+      setupFeeCents: totalSetup,
+      timeCostCents: totalTime,
+      materialCostCents: totalMaterial,
+      totalCents: pricingTotalCents,
+      durationMinutes,
+      rateCents,
+      unitName,
+      setupFee: totalSetup,
+      timeCost: totalTime,
+      materialCost: totalMaterial,
+      total: pricingTotalCents,
+      duration: durationUnits,
+      rate: rateCents,
+    },
+    totalInvoice: {
+      subtotalCents: booking.totalCents,
+      taxCents: 0,
+      totalCents: booking.totalCents,
+      subtotal: booking.totalCents,
+      tax: 0,
+      total: booking.totalCents,
+    },
     service,
     eventTypeDetail,
     eventTypeLinksTruncated,
   };
 }
-
 function projectResourceUsages(args: {
   organizationId: Id<"organizations">;
   booking: Doc<"bookings">;
@@ -724,7 +633,6 @@ function projectResourceUsages(args: {
       };
     });
 }
-
 async function loadBookingPaymentsAndReceipt(
   ctx: ReadCtx,
   args: { organizationId: Id<"organizations">; booking: Doc<"bookings"> },
@@ -736,22 +644,17 @@ async function loadBookingPaymentsAndReceipt(
     .order("asc")
     .take(MAX_BOOKING_CHILD_ROWS + 1);
   const paymentsTruncated = rawPaymentDocs.length > MAX_BOOKING_CHILD_ROWS;
-  const paymentDocs = paymentsTruncated
-    ? rawPaymentDocs.slice(0, MAX_BOOKING_CHILD_ROWS)
-    : rawPaymentDocs;
+  const paymentDocs = rawPaymentDocs.slice(0, MAX_BOOKING_CHILD_ROWS);
   const payments: Array<PaymentDto> = [];
   for (const payment of paymentDocs) {
     if (payment.organizationId !== organizationId) continue;
     payments.push(await buildPaymentDto(ctx, payment));
   }
   let latestRecordedPayment = [...payments]
-    .filter(
-      (payment) => payment.kind === "payment" && payment.status === "recorded",
-    )
+    .filter((p) => p.kind === "payment" && p.status === "recorded")
     .sort(compareByCreationDesc)[0];
   if (paymentsTruncated) {
-    // Stream the full payment ledger so receipt stays accurate even when
-    // >MAX_BOOKING_CHILD_ROWS void/unverified rows precede the latest receipt.
+    // Stream full ledger so receipt stays accurate past void/unverified rows.
     const ledger = await scanBookingPaymentLedger(ctx, {
       bookingId: booking._id,
       organizationId,
@@ -777,7 +680,6 @@ async function loadBookingPaymentsAndReceipt(
     : null;
   return { payments, receipt, paymentsTruncated };
 }
-
 async function projectBookingClientAndMaker(
   ctx: ReadCtx,
   args: {
@@ -813,18 +715,6 @@ async function projectBookingClientAndMaker(
   }
   return { client, assignedMaker };
 }
-
-/**
- * Project the full booking detail DTO for an authorized viewer: org-scoped
- * event type and price-book/service-category projections (frozen line kind
- * first, price-book/booking-kind fallback), sorted booking lines with
- * gateway-resolved material image URLs, resource details, occurrence/line
- * time bounds, pricing/resource-usage/invoice snapshots with legacy project-ui
- * aliases, staff-only internal cost fields, client email limited to staff or
- * the participant, safe profile-picture URLs, eligible attachment files,
- * privacy-safe payment DTOs with the latest recorded receipt, and booking chat
- * locators. Callers must have authorized `booking.read` for the booking.
- */
 export async function getBookingDetailsForViewer(
   ctx: ReadCtx,
   args: GetBookingDetailsForViewerArgs,
@@ -845,14 +735,12 @@ export async function getBookingDetailsForViewer(
       booking,
       viewerIsStaff: staff,
     });
-
-  let occurrence: Doc<"occurrences"> | null = null;
-  if (booking.occurrenceId) {
-    occurrence = await getOccurrenceById(ctx, {
-      organizationId,
-      occurrenceId: booking.occurrenceId,
-    });
-  }
+  const occurrence = booking.occurrenceId
+    ? await getOccurrenceById(ctx, {
+        organizationId,
+        occurrenceId: booking.occurrenceId,
+      })
+    : null;
   const bookingStartTime = occurrence
     ? occurrence.startsAt
     : lines.length > 0
@@ -863,7 +751,6 @@ export async function getBookingDetailsForViewer(
     : lines.length > 0
       ? Math.max(...lines.map((line) => line.endsAt))
       : null;
-
   const {
     bookingType,
     pricingSnapshot,
@@ -893,10 +780,9 @@ export async function getBookingDetailsForViewer(
     viewerProfileId,
     viewerIsStaff: staff,
   });
-  const attachmentIds = booking.attachmentFileIds ?? [];
   const resolvedFiles = await resolveEligibleFiles(
     ctx,
-    attachmentIds,
+    booking.attachmentFileIds ?? [],
     organizationId,
   );
   const { payments, receipt, paymentsTruncated } =
@@ -910,7 +796,6 @@ export async function getBookingDetailsForViewer(
     materialsTruncated ||
     paymentsTruncated ||
     eventTypeLinksTruncated;
-
   return {
     _id: booking._id,
     bookingId: booking._id,

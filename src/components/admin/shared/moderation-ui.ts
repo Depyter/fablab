@@ -1,7 +1,4 @@
-// Pure helpers for moderation presentation across the admin UI:
-// - moderation-queue badge descriptors (pending/failed/skipped/clean/flagged)
-// - chat composer attachment moderation outcomes and send readiness.
-// Kept framework-free for direct unit testing.
+// Framework-free moderation presentation helpers (unit tested directly).
 
 export type FileModerationStatusValue =
   "pending" | "clean" | "flagged" | "failed" | "skipped" | (string & {});
@@ -20,30 +17,33 @@ export interface ModerationBadgeDescriptor {
   state: "flagged" | "clean" | "failed" | "skipped" | "pending";
 }
 
-/**
- * Distinct, accurate badge descriptors for every file moderation status.
- * `failed` (transient provider error) and `skipped` (moderation not
- * configured) must never collapse into the same "Waiting" badge as
- * `pending`.
- */
+const MODERATION_BADGES = {
+  clean: { label: "Ready", variant: "outline" },
+  failed: { label: "Failed", variant: "destructive" },
+  skipped: { label: "Skipped", variant: "secondary" },
+  pending: { label: "Waiting", variant: "outline" },
+} satisfies Record<
+  "clean" | "failed" | "skipped" | "pending",
+  { label: string; variant: ModerationBadgeVariant }
+>;
+
+function badgeFor(
+  state: "clean" | "failed" | "skipped" | "pending",
+): ModerationBadgeDescriptor {
+  return { ...MODERATION_BADGES[state], state };
+}
+
+/** Distinct badge descriptor for every file moderation status. */
 export function moderationQueueBadge(
   file: ModerationFileLike,
 ): ModerationBadgeDescriptor {
   if (file.moderationStatus === "flagged" || file.status === "flagged") {
     return { label: "Blocked", variant: "destructive", state: "flagged" };
   }
-  switch (file.moderationStatus) {
-    case "clean":
-      return { label: "Ready", variant: "outline", state: "clean" };
-    case "failed":
-      return { label: "Failed", variant: "destructive", state: "failed" };
-    case "skipped":
-      return { label: "Skipped", variant: "secondary", state: "skipped" };
-    case "pending":
-      return { label: "Waiting", variant: "outline", state: "pending" };
-    default:
-      return { label: "Waiting", variant: "outline", state: "pending" };
-  }
+  if (file.moderationStatus === "clean") return badgeFor("clean");
+  if (file.moderationStatus === "failed") return badgeFor("failed");
+  if (file.moderationStatus === "skipped") return badgeFor("skipped");
+  return badgeFor("pending");
 }
 
 export interface FileStatusLike {
@@ -69,67 +69,40 @@ export const COMPOSER_MODERATION_MESSAGES = {
   unavailable: "This file isn’t available right now.",
 } as const;
 
-/**
- * Resolve what the chat composer should do with an attachment given its
- * moderation status row (or a failed/loaded status query). Preserves the
- * existing bypass semantics where an eligible `skipped` file is ready, while
- * checking `flagged` and `failed` before `eligible`, distinguishing `failed`
- * from `skipped` (unconfigured), blocking files omitted from a loaded status
- * response, and surfacing a query error instead of hanging on
- * "Checking moderation…".
- */
+function blocked(message: string): ComposerModerationOutcome {
+  return { state: "blocked", message };
+}
+
+/** Resolve the chat composer's attachment verdict from its moderation row. */
 export function resolveComposerModeration(input: {
   statusQueryFailed: boolean;
   statusQueryLoaded?: boolean;
   status?: FileStatusLike;
 }): ComposerModerationOutcome {
   if (input.statusQueryFailed) {
-    return {
-      state: "blocked",
-      message: COMPOSER_STATUS_CHECK_ERROR_MESSAGE,
-    };
+    return blocked(COMPOSER_STATUS_CHECK_ERROR_MESSAGE);
   }
   const status = input.status;
   if (!status) {
-    if (input.statusQueryLoaded) {
-      return {
-        state: "blocked",
-        message: COMPOSER_MODERATION_MESSAGES.unavailable,
-      };
-    }
-    return { state: "pending" };
+    return input.statusQueryLoaded
+      ? blocked(COMPOSER_MODERATION_MESSAGES.unavailable)
+      : { state: "pending" };
   }
   if (status.status === "flagged" || status.moderationStatus === "flagged") {
-    return {
-      state: "blocked",
-      message: COMPOSER_MODERATION_MESSAGES.flagged,
-    };
+    return blocked(COMPOSER_MODERATION_MESSAGES.flagged);
   }
   if (status.moderationStatus === "failed") {
-    return {
-      state: "blocked",
-      message: COMPOSER_MODERATION_MESSAGES.failed,
-    };
+    return blocked(COMPOSER_MODERATION_MESSAGES.failed);
   }
   if (status.moderationStatus === "pending") return { state: "pending" };
   if (status.eligible) return { state: "ready" };
   if (status.moderationStatus === "skipped") {
-    return {
-      state: "blocked",
-      message: COMPOSER_MODERATION_MESSAGES.skipped,
-    };
+    return blocked(COMPOSER_MODERATION_MESSAGES.skipped);
   }
-  return {
-    state: "blocked",
-    message: COMPOSER_MODERATION_MESSAGES.unavailable,
-  };
+  return blocked(COMPOSER_MODERATION_MESSAGES.unavailable);
 }
 
-/**
- * Show the status-check query error alert only when the failed query actually
- * caused an attachment to be blocked (never misattributing a legitimate
- * flagged/failed/skipped/unavailable moderation outcome).
- */
+/** Show the status-check error only when it actually blocked an attachment. */
 export function shouldShowComposerStatusError(input: {
   statusQueryFailed: boolean;
   attachments: ReadonlyArray<{

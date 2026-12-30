@@ -15,140 +15,174 @@ import {
   FILE_MODERATION_ADAPTER_TRANSITIONS,
   MODERATION_ADAPTER_TRANSITIONS,
 } from "../convex/lib/moderationState";
-import { setupUsers } from "./helper";
+import {
+  auditActions,
+  createOrg,
+  insertBooking,
+  insertEventType,
+  insertFile,
+  insertModerationTask,
+  storeBlob,
+} from "./fixtures";
+import { setupUsers, type TestSetup } from "./helper";
 import { withEnv } from "./testEnv";
 
-const openaiMock = vi.hoisted(() => ({
-  create: vi.fn(),
-}));
-
+const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
 vi.mock("openai", () => ({
   default: class MockOpenAI {
     moderations = { create: openaiMock.create };
   },
 }));
 
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-
 const RAW_SECRET = "RAW_PROVIDER_BODY_SECRET_DO_NOT_PERSIST";
 const RAW_CAUSE = "RAW_PROVIDER_CAUSE_SECRET_DO_NOT_PERSIST";
 const PNG_BYTES = new Uint8Array([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00,
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0,
 ]);
+const MOD_ENV = {
+  OPENAI_API_KEY: "test-key",
+  ALLOW_UNMODERATED_TEXT: undefined,
+  ALLOW_UNMODERATED_FILES: undefined,
+} as const;
 
-async function createOrg(ctx: Ctx, name: string): Promise<Id<"organizations">> {
-  const created = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
-    { name },
+const claimTask = async (
+  ctx: TestSetup,
+  taskId: Id<"moderationTasks">,
+  now: number,
+  leaseMs: number,
+) => {
+  const claim = await ctx.t.mutation(
+    internal.content.moderationQueue.claimModerationTask,
+    { taskId, now, leaseMs },
   );
-  return created.organizationId as Id<"organizations">;
-}
+  if (!claim.claimed) throw new Error("expected claim");
+  return claim.leaseUntil;
+};
+const applyTask = (
+  ctx: TestSetup,
+  taskId: Id<"moderationTasks">,
+  leaseUntil: number,
+  now?: number,
+) =>
+  ctx.t.mutation(internal.content.moderationQueue.applyModerationTaskResult, {
+    taskId,
+    flagged: false,
+    categories: "",
+    leaseUntil,
+    ...(now !== undefined ? { now } : {}),
+  });
+const getTask = (ctx: TestSetup, taskId: Id<"moderationTasks">) =>
+  ctx.t.query(internal.content.moderationQueue.getModerationTask, { taskId });
+const getRes = (ctx: TestSetup, id: Id<"catalogResources">) =>
+  ctx.t.run((c) => c.db.get("catalogResources", id));
 
-async function storeBlob(
-  ctx: Ctx,
-  bytes: Uint8Array,
-  type: string,
-): Promise<Id<"_storage">> {
-  return await ctx.t.run((c) =>
-    c.storage.store(new Blob([bytes.slice().buffer], { type }) as Blob),
+async function setupPendingResourceTask(
+  ctx: TestSetup,
+  orgName: string,
+  text: string,
+) {
+  const organizationId = await createOrg(ctx, orgName);
+  const resourceId = await ctx.t.run((c) =>
+    c.db.insert("catalogResources", {
+      organizationId,
+      name: `${orgName} Resource`,
+      category: "machine",
+      type: "laser",
+      description: "fixture",
+      status: "available",
+      quantityTotal: 1,
+      imageFileIds: [],
+      moderationStatus: "pending",
+    }),
   );
+  const taskId = await insertModerationTask(ctx, {
+    organizationId,
+    targetType: "catalogResource",
+    targetId: resourceId,
+    texts: [text],
+  });
+  await ctx.t.run((c) =>
+    c.db.patch("catalogResources", resourceId, { moderationTaskId: taskId }),
+  );
+  return { organizationId, resourceId, taskId };
 }
 
 async function insertTargetFixtures(
-  ctx: Ctx,
+  ctx: TestSetup,
   organizationId: Id<"organizations">,
 ): Promise<Record<ModerationTargetType, string>> {
   const { conversationId } = await ctx.tMaker.mutation(
     api.comms.chat.createConversation,
-    { organizationId, title: "Review Fixes Moderation" },
+    {
+      organizationId,
+      title: "Review Fixes Moderation",
+    },
   );
   const { threadId } = await ctx.tMaker.mutation(api.comms.chat.createThread, {
     organizationId,
     conversationId,
     title: "Review Fixes Thread",
   });
-  const eventTypeId = await ctx.t.run((c) =>
-    c.db.insert("eventTypes", {
-      organizationId,
-      name: "Transition Event",
-      slug: "transition-event",
-      description: "transition fixture",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 5,
-      visibility: "public",
-      status: "active",
-      moderationStatus: "clean",
-    }),
-  );
-  const resourceId = await ctx.t.run((c) =>
-    c.db.insert("catalogResources", {
-      organizationId,
-      name: "Transition Resource",
-      category: "machine",
-      type: "laser",
-      description: "transition fixture",
-      status: "available",
-      quantityTotal: 1,
-      imageFileIds: [],
-      moderationStatus: "clean",
-    }),
-  );
-  const materialId = await ctx.t.run((c) =>
-    c.db.insert("catalogMaterials", {
-      organizationId,
-      name: "Transition Material",
-      category: "Filament",
-      unit: "g",
-      currentStockMilli: 1000,
-      moderationStatus: "clean",
-    }),
-  );
-  const bookingId = await ctx.t.run((c) =>
-    c.db.insert("bookings", {
-      organizationId,
-      kind: "service_job",
-      participantProfileId: ctx.makerId,
-      title: "Transition Booking",
-      description: "transition fixture",
-      notes: "notes",
-      status: "pending",
-      totalCents: 0,
-      totalPaidCents: 0,
-      stockAllocated: false,
-      moderationStatus: "clean",
-    }),
-  );
-  const messageId = await ctx.t.run((c) =>
-    c.db.insert("commsMessages", {
-      organizationId,
-      conversationId,
-      threadId,
-      senderKind: "system",
-      content: "transition fixture",
-      moderationStatus: "clean",
-      createdAt: Date.now(),
-    }),
-  );
+  const eventType = await insertEventType(ctx, {
+    organizationId,
+    name: "Transition Event",
+    slug: "transition-event",
+    description: "fixture",
+  });
+  const booking = await insertBooking(ctx, {
+    organizationId,
+    participantProfileId: ctx.makerId,
+    title: "Transition Booking",
+    description: "fixture",
+    notes: "notes",
+    totalCents: 0,
+  });
   const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
-  const fileId = await ctx.t.run((c) =>
-    c.db.insert("fileRecords", {
-      organizationId,
-      storageId,
-      originalName: "transition.png",
-      mimeType: "image/png",
-      status: "pending",
-      moderationStatus: "clean",
-      uploadedBy: ctx.makerId,
+  const fileRecord = await insertFile(ctx, {
+    organizationId,
+    storageId,
+    originalName: "transition.png",
+    uploadedBy: ctx.makerId,
+  });
+  const { catalogResource, catalogMaterial, commsMessage } = await ctx.t.run(
+    async (c) => ({
+      catalogResource: await c.db.insert("catalogResources", {
+        organizationId,
+        name: "Transition Resource",
+        category: "machine",
+        type: "laser",
+        description: "fixture",
+        status: "available",
+        quantityTotal: 1,
+        imageFileIds: [],
+        moderationStatus: "clean",
+      }),
+      catalogMaterial: await c.db.insert("catalogMaterials", {
+        organizationId,
+        name: "Transition Material",
+        category: "Filament",
+        unit: "g",
+        currentStockMilli: 1000,
+        moderationStatus: "clean",
+      }),
+      commsMessage: await c.db.insert("commsMessages", {
+        organizationId,
+        conversationId,
+        threadId,
+        senderKind: "system",
+        content: "transition fixture",
+        moderationStatus: "clean",
+        createdAt: Date.now(),
+      }),
     }),
   );
   return {
-    eventType: eventTypeId,
-    catalogResource: resourceId,
-    catalogMaterial: materialId,
-    booking: bookingId,
-    commsMessage: messageId,
-    fileRecord: fileId,
+    eventType,
+    catalogResource,
+    catalogMaterial,
+    booking,
+    commsMessage,
+    fileRecord,
   };
 }
 
@@ -166,16 +200,16 @@ describe("moderation review fixes: provider error sanitization", () => {
           cause: new Error(RAW_CAUSE),
         }),
       );
-      const error = await moderateTextItems(["hello"]).catch(
-        (thrown: unknown) => thrown,
-      );
+      const error = (await moderateTextItems(["hello"]).catch(
+        (e: unknown) => e,
+      )) as Error;
       expect(error).toBeInstanceOf(Error);
-      expect(String((error as Error).message)).toBe(
+      expect(String(error.message)).toBe(
         "OpenAI moderation request failed with status 503",
       );
-      expect(String((error as Error).message)).not.toContain(RAW_SECRET);
-      expect((error as Error).cause).toBeUndefined();
-      expect(String((error as Error).cause)).not.toContain(RAW_CAUSE);
+      expect(String(error.message)).not.toContain(RAW_SECRET);
+      expect(error.cause).toBeUndefined();
+      expect(String(error.cause)).not.toContain(RAW_CAUSE);
     });
   });
 
@@ -197,10 +231,7 @@ describe("moderation review fixes: provider error sanitization", () => {
         );
       },
     );
-    const logged = consoleError.mock.calls
-      .flat()
-      .map((part) => String(part))
-      .join(" ");
+    const logged = consoleError.mock.calls.flat().map(String).join(" ");
     expect(logged).toContain(
       "OpenAI moderation request failed with status 400",
     );
@@ -211,43 +242,15 @@ describe("moderation review fixes: provider error sanitization", () => {
 
   test("queue terminal failure stores/audits bounded sanitized errors without raw provider bodies", async () => {
     await withEnv(
-      {
-        OPENAI_API_KEY: "sk-review-secret",
-        ALLOW_UNMODERATED_TEXT: undefined,
-        ALLOW_UNMODERATED_FILES: undefined,
-      },
+      { ...MOD_ENV, OPENAI_API_KEY: "sk-review-secret" },
       async () => {
         const ctx = await setupUsers();
-        const organizationId = await createOrg(ctx, "Sanitized Queue Org");
-        const resourceId = await ctx.t.run((c) =>
-          c.db.insert("catalogResources", {
-            organizationId,
-            name: "Sanitized Resource",
-            category: "machine",
-            type: "laser",
-            description: "fixture",
-            status: "available",
-            quantityTotal: 1,
-            imageFileIds: [],
-            moderationStatus: "pending",
-          }),
-        );
-        const taskId = await ctx.t.run((c) =>
-          c.db.insert("moderationTasks", {
-            organizationId,
-            targetType: "catalogResource",
-            targetId: resourceId,
-            texts: ["secret text"],
-            status: "pending",
-            attempts: 0,
-            nextAttemptAt: 0,
-          }),
-        );
-        await ctx.t.run((c) =>
-          c.db.patch("catalogResources", resourceId, {
-            moderationTaskId: taskId,
-          }),
-        );
+        const { organizationId, resourceId, taskId } =
+          await setupPendingResourceTask(
+            ctx,
+            "Sanitized Queue Org",
+            "secret text",
+          );
         openaiMock.create.mockRejectedValue(
           Object.assign(new Error(`provider body ${RAW_SECRET}`), {
             status: 429,
@@ -269,10 +272,7 @@ describe("moderation review fixes: provider error sanitization", () => {
           );
           expect(result.error).not.toContain(RAW_SECRET);
         }
-        const task = await ctx.t.query(
-          internal.content.moderationQueue.getModerationTask,
-          { taskId },
-        );
+        const task = await getTask(ctx, taskId);
         expect(task).toMatchObject({
           status: "failed",
           attempts: 3,
@@ -280,13 +280,7 @@ describe("moderation review fixes: provider error sanitization", () => {
         });
         expect(task?.lastError?.length ?? 0).toBeLessThanOrEqual(500);
         expect(task?.lastError).not.toContain(RAW_SECRET);
-        const audits = await ctx.t.run((c) =>
-          c.db
-            .query("auditEvents")
-            .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
-            .collect(),
-        );
-        const failureAudit = audits.find(
+        const failureAudit = (await auditActions(ctx, organizationId)).find(
           (row) =>
             row.action === "moderation.failed" && row.targetId === resourceId,
         );
@@ -341,26 +335,24 @@ describe("moderation review fixes: transition enforcement across all targets", (
     for (const targetType of Object.keys(targets) as ModerationTargetType[]) {
       const adapter = getModerationTargetAdapter(targetType);
       const targetId = targets[targetType];
-      for (const illegalStatus of ["flagged", "failed"] as const) {
+      for (const moderationStatus of ["flagged", "failed"] as const) {
         await expect(
           ctx.t.run((c) =>
             adapter.applyState(
               c,
               targetId,
-              {
-                moderationStatus: illegalStatus,
-                moderationCategory: "illegal",
-              },
+              { moderationStatus, moderationCategory: "illegal" },
               organizationId,
             ),
           ),
-          `${targetType} clean->${illegalStatus}`,
+          `${targetType} clean->${moderationStatus}`,
         ).rejects.toThrow(/Invalid moderation status transition/);
       }
-      const state = await ctx.t.run((c) =>
-        adapter.loadState(c, targetId, organizationId),
-      );
-      expect(state.moderationStatus, targetType).toBe("clean");
+      expect(
+        (await ctx.t.run((c) => adapter.loadState(c, targetId, organizationId)))
+          .moderationStatus,
+        targetType,
+      ).toBe("clean");
     }
   });
 
@@ -371,199 +363,87 @@ describe("moderation review fixes: transition enforcement across all targets", (
     for (const targetType of Object.keys(targets) as ModerationTargetType[]) {
       const adapter = getModerationTargetAdapter(targetType);
       const targetId = targets[targetType];
-      await expect(
-        ctx.t.run((c) =>
-          adapter.applyState(
-            c,
-            targetId,
-            { moderationStatus: "clean", moderationCategory: "ignored" },
-            organizationId,
+      for (const [moderationStatus, moderationCategory] of [
+        ["clean", "ignored"],
+        ["pending", undefined],
+        ["clean", undefined],
+      ] as const) {
+        await expect(
+          ctx.t.run((c) =>
+            adapter.applyState(
+              c,
+              targetId,
+              { moderationStatus, moderationCategory },
+              organizationId,
+            ),
           ),
-        ),
-        `${targetType} clean->clean`,
-      ).resolves.toBe(true);
-      await expect(
-        ctx.t.run((c) =>
-          adapter.applyState(
-            c,
-            targetId,
-            { moderationStatus: "pending", moderationCategory: undefined },
-            organizationId,
-          ),
-        ),
-        `${targetType} clean->pending`,
-      ).resolves.toBe(true);
-      await expect(
-        ctx.t.run((c) =>
-          adapter.applyState(
-            c,
-            targetId,
-            { moderationStatus: "clean", moderationCategory: undefined },
-            organizationId,
-          ),
-        ),
-        `${targetType} pending->clean`,
-      ).resolves.toBe(true);
+          `${targetType} ->${moderationStatus}`,
+        ).resolves.toBe(true);
+      }
     }
   });
 });
 
 describe("moderation review fixes: lease expiry enforcement", () => {
   test("expired-but-unreclaimed lease rejects result and failure without applying", async () => {
-    await withEnv(
-      {
-        OPENAI_API_KEY: "test-key",
-        ALLOW_UNMODERATED_TEXT: undefined,
-        ALLOW_UNMODERATED_FILES: undefined,
-      },
-      async () => {
-        const ctx = await setupUsers();
-        const organizationId = await createOrg(ctx, "Expired Lease Org");
-        const resourceId = await ctx.t.run((c) =>
-          c.db.insert("catalogResources", {
-            organizationId,
-            name: "Expired Lease Resource",
-            category: "machine",
-            type: "laser",
-            description: "fixture",
-            status: "available",
-            quantityTotal: 1,
-            imageFileIds: [],
-            moderationStatus: "pending",
-          }),
-        );
-        const taskId = await ctx.t.run((c) =>
-          c.db.insert("moderationTasks", {
-            organizationId,
-            targetType: "catalogResource",
-            targetId: resourceId,
-            texts: ["lease text"],
-            status: "pending",
-            attempts: 0,
-            nextAttemptAt: 0,
-          }),
-        );
-        await ctx.t.run((c) =>
-          c.db.patch("catalogResources", resourceId, {
-            moderationTaskId: taskId,
-          }),
-        );
-        const expiredClaim = await ctx.t.mutation(
-          internal.content.moderationQueue.claimModerationTask,
-          { taskId, now: Date.now() - 10_000, leaseMs: 1_000 },
-        );
-        if (!expiredClaim.claimed) throw new Error("expected claim");
-        expect(expiredClaim.leaseUntil).toBeLessThan(Date.now());
-        await expect(
-          ctx.t.mutation(
-            internal.content.moderationQueue.applyModerationTaskResult,
-            {
-              taskId,
-              flagged: false,
-              categories: "",
-              leaseUntil: expiredClaim.leaseUntil,
-            },
-          ),
-        ).rejects.toThrow(/expired/i);
-        await expect(
-          ctx.t.mutation(
-            internal.content.moderationQueue.recordModerationFailure,
-            {
-              taskId,
-              error: "late failure",
-              leaseUntil: expiredClaim.leaseUntil,
-            },
-          ),
-        ).rejects.toThrow(/expired/i);
-        // No partial result/failure was applied; lease still needs reclaim.
-        const after = await ctx.t.query(
-          internal.content.moderationQueue.getModerationTask,
-          { taskId },
-        );
-        expect(after).toMatchObject({
-          status: "pending",
-          attempts: 0,
-          leaseUntil: expiredClaim.leaseUntil,
-        });
-        expect(
-          await ctx.t.run((c) => c.db.get("catalogResources", resourceId)),
-        ).toMatchObject({ moderationStatus: "pending" });
+    await withEnv(MOD_ENV, async () => {
+      const ctx = await setupUsers();
+      const { resourceId, taskId } = await setupPendingResourceTask(
+        ctx,
+        "Expired Lease Org",
+        "lease text",
+      );
+      const expiredLeaseUntil = await claimTask(
+        ctx,
+        taskId,
+        Date.now() - 10_000,
+        1_000,
+      );
+      expect(expiredLeaseUntil).toBeLessThan(Date.now());
+      await expect(applyTask(ctx, taskId, expiredLeaseUntil)).rejects.toThrow(
+        /expired/i,
+      );
+      await expect(
+        ctx.t.mutation(
+          internal.content.moderationQueue.recordModerationFailure,
+          {
+            taskId,
+            error: "late failure",
+            leaseUntil: expiredLeaseUntil,
+          },
+        ),
+      ).rejects.toThrow(/expired/i);
+      expect(await getTask(ctx, taskId)).toMatchObject({
+        status: "pending",
+        attempts: 0,
+        leaseUntil: expiredLeaseUntil,
+      });
+      expect(await getRes(ctx, resourceId)).toMatchObject({
+        moderationStatus: "pending",
+      });
 
-        const freshClaim = await ctx.t.mutation(
-          internal.content.moderationQueue.claimModerationTask,
-          { taskId, now: Date.now(), leaseMs: 60_000 },
-        );
-        if (!freshClaim.claimed) throw new Error("expected reclaim");
-        await expect(
-          ctx.t.mutation(
-            internal.content.moderationQueue.applyModerationTaskResult,
-            {
-              taskId,
-              flagged: false,
-              categories: "",
-              leaseUntil: freshClaim.leaseUntil,
-            },
-          ),
-        ).resolves.toEqual({ applied: true });
-        expect(
-          await ctx.t.run((c) => c.db.get("catalogResources", resourceId)),
-        ).toMatchObject({ moderationStatus: "clean" });
-      },
-    );
+      const freshLeaseUntil = await claimTask(ctx, taskId, Date.now(), 60_000);
+      await expect(applyTask(ctx, taskId, freshLeaseUntil)).resolves.toEqual({
+        applied: true,
+      });
+      expect(await getRes(ctx, resourceId)).toMatchObject({
+        moderationStatus: "clean",
+      });
+    });
   });
 
   test("lease mutation now parameter is validated", async () => {
-    await withEnv(
-      {
-        OPENAI_API_KEY: "test-key",
-        ALLOW_UNMODERATED_TEXT: undefined,
-        ALLOW_UNMODERATED_FILES: undefined,
-      },
-      async () => {
-        const ctx = await setupUsers();
-        const organizationId = await createOrg(ctx, "Lease Now Org");
-        const resourceId = await ctx.t.run((c) =>
-          c.db.insert("catalogResources", {
-            organizationId,
-            name: "Now Resource",
-            category: "machine",
-            type: "laser",
-            description: "fixture",
-            status: "available",
-            quantityTotal: 1,
-            imageFileIds: [],
-            moderationStatus: "pending",
-          }),
-        );
-        const taskId = await ctx.t.run((c) =>
-          c.db.insert("moderationTasks", {
-            organizationId,
-            targetType: "catalogResource",
-            targetId: resourceId,
-            texts: ["now text"],
-            status: "pending",
-            attempts: 0,
-            nextAttemptAt: 0,
-          }),
-        );
-        const claim = await ctx.t.mutation(
-          internal.content.moderationQueue.claimModerationTask,
-          { taskId, now: Date.now(), leaseMs: 60_000 },
-        );
-        if (!claim.claimed) throw new Error("expected claim");
-        await expect(
-          ctx.t.mutation(
-            internal.content.moderationQueue.applyModerationTaskResult,
-            {
-              taskId,
-              flagged: false,
-              categories: "",
-              leaseUntil: claim.leaseUntil,
-              now: Number.NaN,
-            },
-          ),
-        ).rejects.toThrow(/now must be a finite timestamp/);
-      },
-    );
+    await withEnv(MOD_ENV, async () => {
+      const ctx = await setupUsers();
+      const { taskId } = await setupPendingResourceTask(
+        ctx,
+        "Lease Now Org",
+        "now text",
+      );
+      const leaseUntil = await claimTask(ctx, taskId, Date.now(), 60_000);
+      await expect(
+        applyTask(ctx, taskId, leaseUntil, Number.NaN),
+      ).rejects.toThrow(/now must be a finite timestamp/);
+    });
   });
 });

@@ -1,10 +1,6 @@
 // Pure project workflow state machine — the single source of truth for
-// which status transitions are legal. Same graphs/labels as production with
-// no Convex/frontend imports: unknown project types now throw instead of
-// silently falling back.
-
+// which status transitions are legal. Unknown project types throw.
 export type ProjectType = "WORKSHOP" | "FABRICATION";
-
 export const PROJECT_STATUSES = [
   "pending",
   "approved",
@@ -14,9 +10,7 @@ export const PROJECT_STATUSES = [
   "paid",
   "claimed",
 ] as const;
-
 export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
-
 export const DEFAULT_STATUS_LABELS: Record<ProjectStatus, string> = {
   pending: "Review",
   approved: "Approved",
@@ -26,16 +20,14 @@ export const DEFAULT_STATUS_LABELS: Record<ProjectStatus, string> = {
   rejected: "Rejected",
   cancelled: "Cancelled",
 };
-
-export interface ProjectWorkflow {
+export type ProjectWorkflow = {
   type: ProjectType;
   steps: ReadonlyArray<ProjectStatus>;
   statusLabels: Partial<Record<ProjectStatus, string>>;
   payableStatuses: ReadonlyArray<ProjectStatus>;
   transitions: Record<ProjectStatus, ReadonlyArray<ProjectStatus>>;
   approvalRequiresMaker: boolean;
-}
-
+};
 export const WORKSHOP_WORKFLOW: ProjectWorkflow = {
   type: "WORKSHOP",
   steps: ["pending", "approved", "paid", "completed"],
@@ -52,7 +44,6 @@ export const WORKSHOP_WORKFLOW: ProjectWorkflow = {
   },
   approvalRequiresMaker: false,
 };
-
 export const FABRICATION_WORKFLOW: ProjectWorkflow = {
   type: "FABRICATION",
   steps: ["pending", "approved", "completed", "paid", "claimed"],
@@ -73,38 +64,33 @@ export const FABRICATION_WORKFLOW: ProjectWorkflow = {
   },
   approvalRequiresMaker: true,
 };
-
 export const WORKFLOWS: Record<ProjectType, ProjectWorkflow> = {
   WORKSHOP: WORKSHOP_WORKFLOW,
   FABRICATION: FABRICATION_WORKFLOW,
 };
-
 export function isKnownType(type: string): type is ProjectType {
   return type === "WORKSHOP" || type === "FABRICATION";
 }
-
-/** Returns the workflow for a type. Throws on unknown types (no silent fallback). */
 export function getWorkflow(type: string): ProjectWorkflow {
   if (!isKnownType(type)) throw new Error(`Unknown project type: ${type}`);
   return WORKFLOWS[type];
 }
-
 export function getStatusLabel(
   workflow: ProjectWorkflow,
   status: ProjectStatus,
 ): string {
   return workflow.statusLabels[status] ?? DEFAULT_STATUS_LABELS[status];
 }
-
 export function isValidTransition(
   workflow: ProjectWorkflow,
   from: ProjectStatus,
   to: ProjectStatus,
 ): boolean {
-  if (!Object.hasOwn(workflow.transitions, from)) return false;
-  return workflow.transitions[from].includes(to);
+  return (
+    Object.hasOwn(workflow.transitions, from) &&
+    workflow.transitions[from].includes(to)
+  );
 }
-
 export function isPayableStatus(
   workflow: ProjectWorkflow,
   status: ProjectStatus,

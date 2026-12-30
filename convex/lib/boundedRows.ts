@@ -1,12 +1,8 @@
 import { ConvexError } from "convex/values";
 
 /**
- * Fail-closed guard for bounded relationship-scoped queries.
- *
- * Callers query with `.take(limit + 1)` over an index; if the lookahead row is
- * present the operation aborts instead of silently truncating an aggregate,
- * cascade, or request DTO. `limit` must be a positive safe integer so callers
- * cannot accidentally disable the bound with a non-finite value.
+ * Fail-closed guard for bounded relationship-scoped queries using `.take(limit+1)`.
+ * Throws instead of silently truncating an aggregate, cascade, or DTO.
  */
 export function assertBoundedRows<T>(
   rows: T[],

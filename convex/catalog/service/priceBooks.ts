@@ -1,8 +1,3 @@
-// Catalog domain service: priceBooks/priceItems persistence, validation, and
-// quoting rules. Convex endpoints in ../priceBooks.ts stay thin authz/args
-// wrappers over these functions; other domains should call the exported
-// source/query helpers instead of reading or writing price book tables
-// directly.
 import { ConvexError } from "convex/values";
 import { isCents, type TimeUnit } from "../../../shared/money";
 import {
@@ -13,23 +8,18 @@ import {
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { hasEventTypesReferencingPriceBook } from "../../events/service";
-import { writeAudit } from "../../lib/audit";
-import { resolveScanLimit, sliceLookaheadPage } from "../../lib/invariants";
-import { assertCurrencyCode, assertNonNegativeCents } from "./helpers";
+import { resolveScanLimit } from "../../lib/invariants";
+import { toLookaheadRowsPage } from "../../lib/pagination";
+import {
+  assertCurrencyCode,
+  assertNonNegativeCents,
+  writeCatalogAudit as audit,
+} from "./helpers";
 
 const MAX_PRICE_ITEMS_PER_BOOK = 500;
 const MAX_PRICE_BOOKS_LIST = 500;
 const MAX_PRICE_ITEM_ID_LENGTH = 200;
-
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
-
-/**
- * Load a price book scoped to an organization.
- *
- * Returns `null` when the price book does not exist or belongs to another
- * organization. Cross-domain callers should use this source helper instead of
- * reading `priceBooks` directly.
- */
 export async function getPriceBookById(
   ctx: DbCtx,
   args: {
@@ -38,12 +28,8 @@ export async function getPriceBookById(
   },
 ): Promise<Doc<"priceBooks"> | null> {
   const book = await ctx.db.get("priceBooks", args.priceBookId);
-  if (!book || book.organizationId !== args.organizationId) {
-    return null;
-  }
-  return book;
+  return book && book.organizationId === args.organizationId ? book : null;
 }
-
 async function loadBook(
   ctx: DbCtx,
   priceBookId: Id<"priceBooks">,
@@ -55,12 +41,6 @@ async function loadBook(
   }
   return book;
 }
-
-/**
- * Load all price item rows for a price book with the fail-closed 500-row bound.
- * Cross-domain callers should use this helper instead of querying `priceItems`
- * directly.
- */
 export async function listPriceBookRows(
   ctx: DbCtx,
   priceBookId: Id<"priceBooks">,
@@ -76,14 +56,6 @@ export async function listPriceBookRows(
   }
   return rows;
 }
-
-/**
- * Bounded, non-throwing price-item page for price books that may overflow the
- * normal 500-row hydration cap. Uses the same `by_book` index order as
- * `listPriceBookRows`; `rows` is capped at `limit` (default 500) and
- * `truncated` reports whether additional rows exist. Invalid limits still fail
- * closed, and `listPriceBookRows` retains its strict throwing contract.
- */
 export async function listPriceBookRowsPage(
   ctx: DbCtx,
   priceBookId: Id<"priceBooks">,
@@ -94,9 +66,8 @@ export async function listPriceBookRowsPage(
     .query("priceItems")
     .withIndex("by_book", (q) => q.eq("priceBookId", priceBookId))
     .take(resolvedLimit + 1);
-  return sliceLookaheadPage(raw, resolvedLimit);
+  return toLookaheadRowsPage(raw, resolvedLimit);
 }
-
 export interface PriceItemInput {
   itemId: string;
   variantName?: string;
@@ -106,12 +77,6 @@ export interface PriceItemInput {
   timeRateCents?: number;
   unitName?: "minute" | "hour" | "day";
 }
-
-/**
- * Validate and normalize a price item id: must be a string whose trimmed
- * form is non-empty and at most `MAX_PRICE_ITEM_ID_LENGTH` characters.
- * Returns the trimmed id callers should store/compare.
- */
 function validatePriceItemId(itemId: string): string {
   if (typeof itemId !== "string") {
     throw new ConvexError("itemId must be a non-empty string");
@@ -124,7 +89,17 @@ function validatePriceItemId(itemId: string): string {
   }
   return trimmed;
 }
-
+function normalizeVariantName(
+  variantName: string | undefined,
+): string | undefined {
+  const name = variantName ? variantName : undefined;
+  if (name === "Default") {
+    throw new ConvexError(
+      'Variant name "Default" is reserved for the base price; omit variantName for base rows',
+    );
+  }
+  return name;
+}
 interface PriceItemShape {
   kind: "flat" | "time";
   amountCents?: number;
@@ -132,13 +107,6 @@ interface PriceItemShape {
   timeRateCents?: number;
   unitName?: "minute" | "hour" | "day";
 }
-
-/**
- * Validate flat/time field shape and non-negative cent fields. `next` holds
- * the effective fields (merged with stored values on updates) used for the
- * required-field checks; `provided` holds only caller-supplied fields, which
- * must not include fields belonging to the other kind.
- */
 function assertPriceItemShape(
   next: PriceItemShape,
   provided: Partial<PriceItemShape>,
@@ -174,41 +142,23 @@ function assertPriceItemShape(
   assertNonNegativeCents(provided.setupFeeCents, "setupFeeCents");
   assertNonNegativeCents(provided.timeRateCents, "timeRateCents");
 }
-
-/**
- * Per-row validation shared by addPriceItem and the atomic
- * createPriceBookWithItem. Returns the normalized variant name
- * (empty/missing = base row, undefined).
- */
-function validatePriceItemFields(item: PriceItemInput): string | undefined {
-  validatePriceItemId(item.itemId);
-  assertPriceItemShape(item, item);
-  const variantName = item.variantName ? item.variantName : undefined;
-  if (variantName === "Default") {
-    throw new ConvexError(
-      'Variant name "Default" is reserved for the base price; omit variantName for base rows',
-    );
-  }
-  return variantName;
-}
-
-/**
- * Batch validation for createPriceBookWithItem: 1..20 rows, per-row field
- * rules, no duplicate (itemId, variant) pairs, every variant group has a
- * base row in the batch, and all rows for an itemId share the base kind.
- */
 function validatePriceItemBatch(
   items: Array<PriceItemInput>,
 ): Array<Omit<PriceItemInput, "variantName"> & { variantName?: string }> {
   if (items.length < 1 || items.length > 20) {
     throw new ConvexError("items must contain between 1 and 20 price items");
   }
-  const normalized = items.map((item) => ({
-    ...item,
-    itemId: validatePriceItemId(item.itemId),
-    variantName: validatePriceItemFields(item),
-  }));
+  const normalized = items.map((item) => {
+    const itemId = validatePriceItemId(item.itemId);
+    assertPriceItemShape(item, item);
+    return {
+      ...item,
+      itemId,
+      variantName: normalizeVariantName(item.variantName),
+    };
+  });
   const seen = new Set<string>();
+  const groups = new Map<string, typeof normalized>();
   for (const item of normalized) {
     const key = `${item.itemId}\u0000${item.variantName ?? ""}`;
     if (seen.has(key)) {
@@ -217,9 +167,6 @@ function validatePriceItemBatch(
       );
     }
     seen.add(key);
-  }
-  const groups = new Map<string, typeof normalized>();
-  for (const item of normalized) {
     const group = groups.get(item.itemId) ?? [];
     group.push(item);
     groups.set(item.itemId, group);
@@ -239,41 +186,57 @@ function validatePriceItemBatch(
   }
   return normalized;
 }
-
-export interface CreatePriceBookArgs {
-  organizationId: Id<"organizations">;
-  actorProfileId: Id<"userProfile">;
-  name: string;
-  currency: string;
-}
-
-/**
- * Create an active price book at version 1 and write the
- * `priceBook.created` audit row.
- */
-export async function createPriceBook(
+async function insertPriceBook(
   ctx: MutationCtx,
-  args: CreatePriceBookArgs,
-): Promise<{ priceBookId: Id<"priceBooks"> }> {
-  assertCurrencyCode(args.currency);
-  const priceBookId = await ctx.db.insert("priceBooks", {
+  args: {
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    name: string;
+    currency: string;
+  },
+): Promise<Id<"priceBooks">> {
+  return await ctx.db.insert("priceBooks", {
     organizationId: args.organizationId,
     name: args.name,
     currency: args.currency,
     version: 1,
     status: "active",
   });
-  await writeAudit(ctx, {
+}
+async function insertPriceItemRow(
+  ctx: MutationCtx,
+  args: PriceItemInput & { priceBookId: Id<"priceBooks"> },
+): Promise<Id<"priceItems">> {
+  return await ctx.db.insert("priceItems", {
+    priceBookId: args.priceBookId,
+    itemId: args.itemId,
+    variantName: args.variantName,
+    kind: args.kind,
+    amountCents: args.amountCents,
+    setupFeeCents: args.setupFeeCents,
+    timeRateCents: args.timeRateCents,
+    unitName: args.unitName,
+  });
+}
+export interface CreatePriceBookArgs {
+  organizationId: Id<"organizations">;
+  actorProfileId: Id<"userProfile">;
+  name: string;
+  currency: string;
+}
+export async function createPriceBook(
+  ctx: MutationCtx,
+  args: CreatePriceBookArgs,
+): Promise<{ priceBookId: Id<"priceBooks"> }> {
+  assertCurrencyCode(args.currency);
+  const priceBookId = await insertPriceBook(ctx, args);
+  await audit(ctx, "priceBook.created", "priceBook", priceBookId, {
     organizationId: args.organizationId,
     actorProfileId: args.actorProfileId,
-    action: "priceBook.created",
-    targetType: "priceBook",
-    targetId: priceBookId,
     details: args.name,
   });
   return { priceBookId };
 }
-
 export interface CreatePriceBookWithItemArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
@@ -281,60 +244,28 @@ export interface CreatePriceBookWithItemArgs {
   currency: string;
   items: Array<PriceItemInput>;
 }
-
-/**
- * Atomic create: inserts the price book and all of its items in ONE
- * mutation (validated up front, so a bad row can never leave an orphan
- * book or a partial item set), then audits once. Used by the admin
- * "new service" flow instead of createPriceBook + addPriceItem calls.
- */
 export async function createPriceBookWithItem(
   ctx: MutationCtx,
   args: CreatePriceBookWithItemArgs,
 ): Promise<{ priceBookId: Id<"priceBooks"> }> {
   assertCurrencyCode(args.currency);
   const items = validatePriceItemBatch(args.items);
-  const priceBookId = await ctx.db.insert("priceBooks", {
-    organizationId: args.organizationId,
-    name: args.name,
-    currency: args.currency,
-    version: 1,
-    status: "active",
-  });
+  const priceBookId = await insertPriceBook(ctx, args);
   for (const item of items) {
-    await ctx.db.insert("priceItems", {
-      priceBookId,
-      itemId: item.itemId,
-      variantName: item.variantName,
-      kind: item.kind,
-      amountCents: item.amountCents,
-      setupFeeCents: item.setupFeeCents,
-      timeRateCents: item.timeRateCents,
-      unitName: item.unitName,
-    });
+    await insertPriceItemRow(ctx, { priceBookId, ...item });
   }
-  await writeAudit(ctx, {
+  await audit(ctx, "priceBook.createdWithItems", "priceBook", priceBookId, {
     organizationId: args.organizationId,
     actorProfileId: args.actorProfileId,
-    action: "priceBook.createdWithItems",
-    targetType: "priceBook",
-    targetId: priceBookId,
     details: `${args.name} (${items.length} items)`,
   });
   return { priceBookId };
 }
-
 export interface ArchivePriceBookArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
   priceBookId: Id<"priceBooks">;
 }
-
-/**
- * Archive a price book when no active or archived event type in the
- * organization references it; the events service performs bounded per-status
- * scans with fail-closed overflow rather than silently missing references.
- */
 export async function archivePriceBook(
   ctx: MutationCtx,
   args: ArchivePriceBookArgs,
@@ -351,26 +282,16 @@ export async function archivePriceBook(
     );
   }
   await ctx.db.patch("priceBooks", book._id, { status: "archived" });
-  await writeAudit(ctx, {
+  await audit(ctx, "priceBook.archived", "priceBook", book._id, {
     organizationId: args.organizationId,
     actorProfileId: args.actorProfileId,
-    action: "priceBook.archived",
-    targetType: "priceBook",
-    targetId: book._id,
   });
 }
-
 export interface AddPriceItemArgs extends PriceItemInput {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
   priceBookId: Id<"priceBooks">;
 }
-
-/**
- * Append a base or variant price row to an active price book, enforcing
- * base-before-variants, kind consistency, duplicate prevention, the 500-row
- * bound, and writing the `priceItem.added` audit row.
- */
 export async function addPriceItem(
   ctx: MutationCtx,
   args: AddPriceItemArgs,
@@ -379,8 +300,9 @@ export async function addPriceItem(
   if (book.status !== "active") {
     throw new ConvexError("Price book is archived");
   }
-  const variantName = validatePriceItemFields(args);
   const itemId = validatePriceItemId(args.itemId);
+  assertPriceItemShape(args, args);
+  const variantName = normalizeVariantName(args.variantName);
   const existing = await listPriceBookRows(ctx, book._id);
   if (existing.length >= MAX_PRICE_ITEMS_PER_BOOK) {
     throw new ConvexError(
@@ -415,7 +337,7 @@ export async function addPriceItem(
   } else if (existing.some((r) => r.itemId === itemId)) {
     throw new ConvexError(`Base price item already exists for ${itemId}`);
   }
-  const priceItemId = await ctx.db.insert("priceItems", {
+  const priceItemId = await insertPriceItemRow(ctx, {
     priceBookId: book._id,
     itemId,
     variantName,
@@ -425,17 +347,13 @@ export async function addPriceItem(
     timeRateCents: args.timeRateCents,
     unitName: args.unitName,
   });
-  await writeAudit(ctx, {
+  await audit(ctx, "priceItem.added", "priceItem", priceItemId, {
     organizationId: args.organizationId,
     actorProfileId: args.actorProfileId,
-    action: "priceItem.added",
-    targetType: "priceItem",
-    targetId: priceItemId,
     details: `${itemId}:${variantName ?? "Default"} ${args.kind}`,
   });
   return { priceItemId };
 }
-
 export interface UpdatePriceItemArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
@@ -447,12 +365,6 @@ export interface UpdatePriceItemArgs {
   timeRateCents?: number;
   unitName?: "minute" | "hour" | "day";
 }
-
-/**
- * Update a price item in an active price book, enforcing variant/base
- * consistency, sibling kind consistency, duplicate prevention, field-shape
- * rules, and writing the `priceItem.updated` audit row.
- */
 export async function updatePriceItem(
   ctx: MutationCtx,
   args: UpdatePriceItemArgs,
@@ -463,15 +375,9 @@ export async function updatePriceItem(
   if (book.status !== "active") {
     throw new ConvexError("Price book is archived");
   }
-
   let nextVariantName = item.variantName;
   if (args.variantName !== undefined) {
-    nextVariantName = args.variantName ? args.variantName : undefined;
-    if (nextVariantName === "Default") {
-      throw new ConvexError(
-        'Variant name "Default" is reserved for the base price; omit variantName for base rows',
-      );
-    }
+    nextVariantName = normalizeVariantName(args.variantName);
   }
   const nextKind = args.kind ?? item.kind;
   const nextAmountCents =
@@ -482,7 +388,6 @@ export async function updatePriceItem(
     args.timeRateCents !== undefined ? args.timeRateCents : item.timeRateCents;
   const nextUnitName =
     args.unitName !== undefined ? args.unitName : item.unitName;
-
   const rows = await listPriceBookRows(ctx, book._id);
   if (item.variantName === undefined && nextVariantName !== undefined) {
     throw new ConvexError("Cannot convert the base price row into a variant");
@@ -525,7 +430,6 @@ export async function updatePriceItem(
       `Duplicate price item ${item.itemId} variant ${nextVariantName ?? "Default"}`,
     );
   }
-
   assertPriceItemShape(
     {
       kind: nextKind,
@@ -536,7 +440,6 @@ export async function updatePriceItem(
     },
     args,
   );
-
   await ctx.db.patch("priceItems", item._id, {
     variantName: nextVariantName,
     kind: nextKind,
@@ -545,29 +448,20 @@ export async function updatePriceItem(
     timeRateCents: nextKind === "time" ? nextTimeRateCents : undefined,
     unitName: nextKind === "time" ? nextUnitName : undefined,
   });
-  await writeAudit(ctx, {
+  await audit(ctx, "priceItem.updated", "priceItem", item._id, {
     organizationId: args.organizationId,
     actorProfileId: args.actorProfileId,
-    action: "priceItem.updated",
-    targetType: "priceItem",
-    targetId: item._id,
     details: `${item.itemId}:${nextVariantName ?? "Default"} ${nextKind}`,
   });
   const updated = await ctx.db.get("priceItems", item._id);
   if (!updated) throw new ConvexError("Price item not found");
   return updated;
 }
-
 export interface DeletePriceItemArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
   priceItemId: Id<"priceItems">;
 }
-
-/**
- * Delete a price item from an active price book; base rows cannot be deleted
- * while variants exist. Writes the `priceItem.deleted` audit row.
- */
 export async function deletePriceItem(
   ctx: MutationCtx,
   args: DeletePriceItemArgs,
@@ -580,57 +474,36 @@ export async function deletePriceItem(
   }
   if (item.variantName === undefined) {
     const rows = await listPriceBookRows(ctx, book._id);
-    const otherRows = rows.filter(
-      (r) => r._id !== item._id && r.itemId === item.itemId,
-    );
-    if (otherRows.length > 0) {
+    if (rows.some((r) => r._id !== item._id && r.itemId === item.itemId)) {
       throw new ConvexError(
         "Cannot delete the base price row while variants exist for this item",
       );
     }
   }
   await ctx.db.delete("priceItems", item._id);
-  await writeAudit(ctx, {
+  await audit(ctx, "priceItem.deleted", "priceItem", item._id, {
     organizationId: args.organizationId,
     actorProfileId: args.actorProfileId,
-    action: "priceItem.deleted",
-    targetType: "priceItem",
-    targetId: item._id,
     details: `${item.itemId}:${item.variantName ?? "Default"}`,
   });
 }
-
 export interface ListPriceBookDocsByOrgArgs {
   organizationId: Id<"organizations">;
   status?: Doc<"priceBooks">["status"];
 }
-
-/**
- * List raw org price book documents using the bounded `by_org_status` index
- * (max 500 rows), optionally filtered by status. Cross-domain callers should
- * use this source helper instead of querying `priceBooks` directly.
- */
 export async function listPriceBookDocsByOrg(
   ctx: DbCtx,
   args: ListPriceBookDocsByOrgArgs,
 ): Promise<Array<Doc<"priceBooks">>> {
-  const status = args.status;
-  if (status !== undefined) {
-    return await ctx.db
-      .query("priceBooks")
-      .withIndex("by_org_status", (q) =>
-        q.eq("organizationId", args.organizationId).eq("status", status),
-      )
-      .take(MAX_PRICE_BOOKS_LIST);
-  }
+  const { status } = args;
   return await ctx.db
     .query("priceBooks")
-    .withIndex("by_org_status", (q) =>
-      q.eq("organizationId", args.organizationId),
-    )
+    .withIndex("by_org_status", (q) => {
+      const byOrg = q.eq("organizationId", args.organizationId);
+      return status !== undefined ? byOrg.eq("status", status) : byOrg;
+    })
     .take(MAX_PRICE_BOOKS_LIST);
 }
-
 export interface PriceBookListItemDto {
   _id: Id<"priceBooks">;
   _creationTime: number;
@@ -641,15 +514,7 @@ export interface PriceBookListItemDto {
   status: Doc<"priceBooks">["status"];
   items: Array<Doc<"priceItems">>;
 }
-
-export interface ListPriceBooksArgs {
-  organizationId: Id<"organizations">;
-}
-
-/**
- * Bounded list of org price books (max 500) with explicit book fields and
- * their bounded item rows.
- */
+export type ListPriceBooksArgs = { organizationId: Id<"organizations"> };
 export async function listPriceBooks(
   ctx: Pick<QueryCtx, "db">,
   args: ListPriceBooksArgs,
@@ -659,9 +524,6 @@ export async function listPriceBooks(
   });
   const out: PriceBookListItemDto[] = [];
   for (const book of books) {
-    const items = await listPriceBookRows(ctx, book._id);
-    // Project explicit book fields instead of spreading the raw document so
-    // future internal fields cannot leak to org readers.
     out.push({
       _id: book._id,
       _creationTime: book._creationTime,
@@ -670,26 +532,23 @@ export async function listPriceBooks(
       currency: book.currency,
       version: book.version,
       status: book.status,
-      items,
+      items: await listPriceBookRows(ctx, book._id),
     });
   }
   return out;
 }
-
 function assertStoredCents(value: number | undefined, label: string): number {
   if (value === undefined || !isCents(value)) {
     throw new ConvexError(`${label} must be a non-negative safe integer`);
   }
   return value;
 }
-
 function assertStoredKind(value: string, label: string): "flat" | "time" {
   if (value !== "flat" && value !== "time") {
     throw new ConvexError(`${label} has unknown kind: ${value}`);
   }
   return value;
 }
-
 function assertStoredUnit(value: string | undefined, label: string): TimeUnit {
   if (value !== "minute" && value !== "hour" && value !== "day") {
     throw new ConvexError(
@@ -698,7 +557,6 @@ function assertStoredUnit(value: string | undefined, label: string): TimeUnit {
   }
   return value;
 }
-
 function assertNoTimeFields(
   row: Pick<Doc<"priceItems">, "setupFeeCents" | "timeRateCents" | "unitName">,
   label: string,
@@ -711,15 +569,6 @@ function assertNoTimeFields(
     throw new ConvexError(`${label} flat item has time-only fields`);
   }
 }
-
-/**
- * Convert stored price book rows into the kernel price book shape.
- * Deterministic base item rule (shared with booking pricing): the primary
- * base row is the variantName === undefined row with the earliest
- * `_creationTime` (tie-break by `_id`). Required stored fields are validated
- * strictly instead of defaulting missing values to 0 or "hour"; variant rows
- * carry their own unitName so per-variant time units quote correctly.
- */
 export function toKernelBook(
   book: Doc<"priceBooks">,
   rows: Doc<"priceItems">[],
@@ -849,7 +698,6 @@ export function toKernelBook(
   }
   return { id: book._id, currency: book.currency, items };
 }
-
 export type QuoteCouponInput =
   | {
       code: string;
@@ -865,7 +713,6 @@ export type QuoteCouponInput =
       minSubtotalCents?: number;
       maxDiscountCents?: number;
     };
-
 export interface QuoteArgs {
   organizationId: Id<"organizations">;
   actorIsStaffTier: boolean;
@@ -884,12 +731,6 @@ export interface QuoteArgs {
   coupons?: Array<QuoteCouponInput>;
   couponsStack?: boolean;
 }
-
-/**
- * Quote an active org price book through the shared kernel pricing engine.
- * Commercial terms (discount/deposit/tax/coupon/material lines) are
- * staff-tier only; all selections must reference existing stored variants.
- */
 export async function quote(
   ctx: Pick<QueryCtx, "db">,
   args: QuoteArgs,
@@ -921,8 +762,7 @@ export async function quote(
       );
     }
   }
-  const kernelBook = toKernelBook(book, rows);
-  return quotePriceBook(kernelBook, {
+  return quotePriceBook(toKernelBook(book, rows), {
     selections: args.selections,
     discountBp: args.discountBp,
     depositBp: args.depositBp,

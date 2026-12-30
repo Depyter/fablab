@@ -1,13 +1,11 @@
 // Shared provider error classification and sanitization for moderation,
-// email, and outbound webhook adapters.
-// Transient errors are safe to retry with backoff; permanent errors must fail
-// closed without retrying (bad config, invalid request, malformed response).
+// email, and webhook adapters. Transient errors may retry; permanent fail closed.
 import { isRecord } from "../../../shared/primitives";
 import { truncateUtf16Safe } from "../text";
 
-export type ProviderErrorKind = "transient" | "permanent";
+type ProviderErrorKind = "transient" | "permanent";
 
-export interface ProviderErrorOptions {
+interface ProviderErrorOptions {
   provider: string;
   status?: number;
   code?: string;
@@ -64,7 +62,7 @@ export function isPermanentProviderError(error: unknown): boolean {
   return error instanceof ProviderError && error.kind === "permanent";
 }
 
-/** Extract an HTTP-ish status code from SDK/fetch errors without trusting shape. */
+/** Extract an HTTP-ish status code without trusting error shape. */
 export function statusCodeFromUnknown(error: unknown): number | undefined {
   if (!isRecord(error)) return undefined;
   const response = error.response;
@@ -124,17 +122,14 @@ const TRANSIENT_MESSAGE_PATTERN =
 const PERMANENT_STATUS_MESSAGE_PATTERN =
   /\b(?:status\s*(?:code)?\s*[:=]?\s*|HTTP(?:\/[\d.]+)?\s+)(?:400|401|402|403|404|405|406|407|410|411|412|413|414|415|416|417|421|422|423|424|426|428|431|451)\b/i;
 
-export interface SanitizeProviderErrorMessageOptions {
+interface SanitizeProviderErrorMessageOptions {
   fallback?: string;
   maxLength?: number;
   /** Additional literal secrets (e.g. configured API keys) to redact. */
   extraSecrets?: ReadonlyArray<string>;
 }
 
-/**
- * Safely extract a message string from an unknown thrown value without
- * trusting its shape (never throws on missing/throwing coercion).
- */
+/** Safely extract a message string from an unknown thrown value. */
 export function safeErrorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;
@@ -145,14 +140,6 @@ export function safeErrorMessage(error: unknown): string {
   }
 }
 
-/**
- * Redact, strip control characters from, collapse whitespace in, and bound a
- * provider-supplied error/reason string before it is persisted or logged.
- * Known credential shapes (key prefixes, Bearer tokens, `key=value` secrets),
- * email addresses (PII), and control characters never survive; benign text
- * is preserved verbatim apart from whitespace/control normalization. Empty or
- * non-string input yields the fallback (default "Provider error").
- */
 function redactUrlSecrets(raw: string): string {
   const trailingMatch = /[.,;)\]}]+$/.exec(raw);
   const trailing = trailingMatch ? trailingMatch[0] : "";
@@ -168,9 +155,8 @@ function redactUrlSecrets(raw: string): string {
 }
 
 /**
- * Redact secrets/tokens/PII, URL credentials/query params, and control
- * characters from provider error text, then bound the UTF-16 length before
- * persisting to DB/audits or logging.
+ * Redact credentials/tokens/PII/URL secrets and control characters from
+ * provider error text, then bound UTF-16 length before persistence/logging.
  */
 export function sanitizeProviderErrorMessage(
   value: unknown,
@@ -227,18 +213,10 @@ export function classifyProviderError(
   const codeValue = isRecord(error) ? error.code : undefined;
   const code = typeof codeValue === "string" ? codeValue : undefined;
   if (status !== undefined) {
-    if (isTransientHttpStatus(status)) {
-      return new TransientProviderError(
-        message || `${provider} HTTP ${status}`,
-        {
-          provider,
-          status,
-          code,
-          cause: error,
-        },
-      );
-    }
-    return new PermanentProviderError(message || `${provider} HTTP ${status}`, {
+    const Ctor = isTransientHttpStatus(status)
+      ? TransientProviderError
+      : PermanentProviderError;
+    return new Ctor(message || `${provider} HTTP ${status}`, {
       provider,
       status,
       code,
@@ -246,9 +224,7 @@ export function classifyProviderError(
     });
   }
   const name = error instanceof Error ? error.name : "";
-  // Explicit permanent HTTP status/message patterns win over transient
-  // keywords (e.g. "HTTP 400: timeout"). Bare numbers never match: numeric
-  // statuses require an HTTP/status-code context.
+  // Explicit permanent HTTP status/message patterns outrank transient keywords.
   if (PERMANENT_STATUS_MESSAGE_PATTERN.test(message)) {
     return new PermanentProviderError(message || `${provider} request failed`, {
       provider,
@@ -267,9 +243,8 @@ export function classifyProviderError(
       cause: error,
     });
   }
-  const fallbackKind = options.fallbackKind ?? "transient";
   const FallbackError =
-    fallbackKind === "permanent"
+    (options.fallbackKind ?? "transient") === "permanent"
       ? PermanentProviderError
       : TransientProviderError;
   return new FallbackError(message || `${provider} request failed`, {

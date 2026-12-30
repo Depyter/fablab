@@ -37,58 +37,56 @@ import {
   POLICY_ACTIONS,
   type Relationship,
 } from "../shared/policy";
-import { setupUsers } from "./helper";
+import { setupUsers, type TestActor, type TestSetup } from "./helper";
 import { withEnv } from "./testEnv";
 
+type OId = Id<"organizations">;
+type D = DisplayLegacyRole;
 const ROLES: ReadonlyArray<OrgRole | null> = [null, ...ORG_ROLES];
-const RELATIONSHIPS: ReadonlyArray<Relationship> = [
+const RELS: ReadonlyArray<Relationship> = [
   "owner",
   "assignee",
   "member",
   "none",
 ];
+const meta = (_id: string) => ({ _id, _creationTime: 0 });
 
 function fakeActor(
   orgRole: OrgRole | null,
   platformAdmin = false,
   extraPrivileges: ReadonlyArray<string> = [],
 ): Actor {
-  const privileges: ReadonlyArray<string> = [
+  const privileges = [
     ...(platformAdmin ? ["platform.admin"] : []),
     ...extraPrivileges,
   ];
   const profile = {
-    _id: "userProfile:test",
-    _creationTime: 0,
+    ...meta("userProfile:test"),
     userId: "subject-test",
     name: "Test User",
     email: "test@example.test",
     privileges,
     accountStatus: "active",
   } as unknown as Doc<"userProfile">;
-  const membership =
-    orgRole === null
-      ? null
-      : ({
-          _id: "memberships:test",
-          _creationTime: 0,
-          organizationId: "organizations:test",
-          userProfileId: profile._id,
-          role: orgRole,
-          status: "active",
-        } as unknown as Doc<"memberships">);
-  const organization =
-    orgRole === null
-      ? null
-      : ({
-          _id: "organizations:test",
-          _creationTime: 0,
-          name: "Test Org",
-          slug: "test-org",
-          timeZone: "UTC",
-          currency: "PHP",
-          status: "active",
-        } as unknown as Doc<"organizations">);
+  const membership = orgRole
+    ? ({
+        ...meta("memberships:test"),
+        organizationId: "organizations:test",
+        userProfileId: profile._id,
+        role: orgRole,
+        status: "active",
+      } as unknown as Doc<"memberships">)
+    : null;
+  const organization = orgRole
+    ? ({
+        ...meta("organizations:test"),
+        name: "Test Org",
+        slug: "test-org",
+        timeZone: "UTC",
+        currency: "PHP",
+        status: "active",
+      } as unknown as Doc<"organizations">)
+    : null;
   const user = {
     subject: "subject-test",
     issuer: "https://convex.test",
@@ -106,22 +104,41 @@ function fakeActor(
   };
 }
 
+function expectGates(
+  actor: Actor,
+  staff: boolean,
+  admin: boolean,
+  label?: string,
+) {
+  expect(actorIsStaffTier(actor), label).toBe(staff);
+  expect(actorCanViewEmails(actor), label).toBe(staff);
+  expect(actorIsOrgAdmin(actor), label).toBe(admin);
+  if (staff) expect(() => requireStaffTier(actor), label).not.toThrow();
+  else
+    expect(() => requireStaffTier(actor), label).toThrow(
+      "Forbidden: insufficient-role",
+    );
+  if (admin) expect(() => requireOrgAdmin(actor), label).not.toThrow();
+  else
+    expect(() => requireOrgAdmin(actor), label).toThrow(
+      "Forbidden: insufficient-role",
+    );
+}
+
 describe("shared policy role predicates", () => {
   test("isStaffRole / isStaffTierRole / isAdminRole / isOwnerRole", () => {
-    const expected: Record<
-      OrgRole,
-      { staff: boolean; admin: boolean; owner: boolean }
-    > = {
-      owner: { staff: true, admin: true, owner: true },
-      admin: { staff: true, admin: true, owner: false },
-      staff: { staff: true, admin: false, owner: false },
-      member: { staff: false, admin: false, owner: false },
+    const exp: Record<OrgRole, [boolean, boolean, boolean]> = {
+      owner: [true, true, true],
+      admin: [true, true, false],
+      staff: [true, false, false],
+      member: [false, false, false],
     };
-    for (const role of ORG_ROLES) {
-      expect(isStaffRole(role), role).toBe(expected[role].staff);
-      expect(isStaffTierRole(role), role).toBe(expected[role].staff);
-      expect(isAdminRole(role), role).toBe(expected[role].admin);
-      expect(isOwnerRole(role), role).toBe(expected[role].owner);
+    for (const r of ORG_ROLES) {
+      const [staff, admin, owner] = exp[r];
+      expect(isStaffRole(r), r).toBe(staff);
+      expect(isStaffTierRole(r), r).toBe(staff);
+      expect(isAdminRole(r), r).toBe(admin);
+      expect(isOwnerRole(r), r).toBe(owner);
     }
     expect(isStaffRole("member")).toBe(false);
     expect(isAdminRole("staff")).toBe(false);
@@ -136,31 +153,30 @@ describe("convex/lib/authz core helpers", () => {
       for (const platformAdmin of [false, true]) {
         const actor = fakeActor(orgRole, platformAdmin);
         expect(actorIsPlatformAdmin(actor)).toBe(platformAdmin);
-        for (const relationship of RELATIONSHIPS) {
+        for (const rel of RELS) {
           for (const action of POLICY_ACTIONS) {
             checked++;
-            const expected = evaluatePolicy(
+            const exp = evaluatePolicy(
               {
                 actorStatus: "active",
                 orgRole,
-                relationship,
+                relationship: rel,
                 platformAdmin,
               },
               action,
             ).allowed;
             expect(
-              actorCan(actor, action, relationship),
-              `${String(orgRole)}/${platformAdmin}/${relationship}/${action}`,
-            ).toBe(expected);
+              actorCan(actor, action, rel),
+              `${String(orgRole)}/${platformAdmin}/${rel}/${action}`,
+            ).toBe(exp);
           }
         }
-        for (const action of POLICY_ACTIONS) {
+        for (const action of POLICY_ACTIONS)
           expect(actorCan(actor, action)).toBe(actorCan(actor, action, "none"));
-        }
       }
     }
     expect(checked).toBe(
-      ROLES.length * 2 * RELATIONSHIPS.length * POLICY_ACTIONS.length,
+      ROLES.length * 2 * RELS.length * POLICY_ACTIONS.length,
     );
   });
 
@@ -174,16 +190,14 @@ describe("convex/lib/authz core helpers", () => {
     expect(actorIsStaffTier(legacyStaff)).toBe(true);
     expect(actorIsOrgAdmin(legacyStaff)).toBe(false);
 
-    const legacyPlatformAdmin = {
+    const legacyAdmin = {
       ...fakeActor("member", true),
       effectiveOrgRole: undefined,
       platformAdmin: undefined,
     } as unknown as Actor;
-    expect(actorIsPlatformAdmin(legacyPlatformAdmin)).toBe(true);
-    expect(actorCan(legacyPlatformAdmin, "webhooks.manage")).toBe(true);
-    expect(() =>
-      requirePolicy(legacyPlatformAdmin, "org.update"),
-    ).not.toThrow();
+    expect(actorIsPlatformAdmin(legacyAdmin)).toBe(true);
+    expect(actorCan(legacyAdmin, "webhooks.manage")).toBe(true);
+    expect(() => requirePolicy(legacyAdmin, "org.update")).not.toThrow();
 
     const legacyOwner = {
       profile: { privileges: [] },
@@ -201,12 +215,9 @@ describe("convex/lib/authz core helpers", () => {
   test("requirePolicy allows matching decisions and preserves denial reasons", () => {
     const owner = fakeActor("owner");
     const member = fakeActor("member");
-    const platformAdminMember = fakeActor("member", true);
-    const platformAdminNonMember = fakeActor(null, true);
-
     expect(() => requirePolicy(owner, "org.update")).not.toThrow();
     expect(() =>
-      requirePolicy(platformAdminMember, "webhooks.manage"),
+      requirePolicy(fakeActor("member", true), "webhooks.manage"),
     ).not.toThrow();
     expect(() => requirePolicy(member, "booking.read", "owner")).not.toThrow();
     expect(() =>
@@ -216,40 +227,37 @@ describe("convex/lib/authz core helpers", () => {
       requirePolicy(member, "chat.participate", "member"),
     ).not.toThrow();
 
-    expect(() => requirePolicy(member, "org.update")).toThrow(
-      "Forbidden: insufficient-role",
-    );
-    expect(() => requirePolicy(fakeActor("staff"), "org.archive")).toThrow(
-      "Forbidden: insufficient-role",
-    );
-    expect(() => requirePolicy(member, "booking.read", "none")).toThrow(
-      "Forbidden: not-owner-or-assignee",
-    );
-    expect(() => requirePolicy(member, "booking.manage", "assignee")).toThrow(
-      "Forbidden: not-owner-or-assignee",
-    );
-    expect(() => requirePolicy(member, "chat.participate", "none")).toThrow(
-      "Forbidden: not-a-room-member",
-    );
-    expect(() => requirePolicy(fakeActor(null), "org.read")).toThrow(
-      "Forbidden: not-a-member",
-    );
-    expect(() => requirePolicy(platformAdminNonMember, "org.read")).toThrow(
-      "Forbidden: not-a-member",
-    );
+    for (const [actor, action, rel, reason] of [
+      [member, "org.update", undefined, "Forbidden: insufficient-role"],
+      [
+        fakeActor("staff"),
+        "org.archive",
+        undefined,
+        "Forbidden: insufficient-role",
+      ],
+      [member, "booking.read", "none", "Forbidden: not-owner-or-assignee"],
+      [
+        member,
+        "booking.manage",
+        "assignee",
+        "Forbidden: not-owner-or-assignee",
+      ],
+      [member, "chat.participate", "none", "Forbidden: not-a-room-member"],
+      [fakeActor(null), "org.read", undefined, "Forbidden: not-a-member"],
+      [fakeActor(null, true), "org.read", undefined, "Forbidden: not-a-member"],
+    ] as const) {
+      expect(() => requirePolicy(actor, action, rel)).toThrow(reason);
+    }
 
-    // Every action/role/platformAdmin combo agrees with actorCan and throws a
-    // policy reason when denied.
     for (const orgRole of ROLES) {
       for (const platformAdmin of [false, true]) {
         const actor = fakeActor(orgRole, platformAdmin);
         for (const action of POLICY_ACTIONS) {
-          const allowed = actorCan(actor, action);
-          if (allowed) {
+          if (actorCan(actor, action)) {
             expect(() => requirePolicy(actor, action)).not.toThrow();
             continue;
           }
-          const decision = evaluatePolicy(
+          const dec = evaluatePolicy(
             {
               actorStatus: "active",
               orgRole,
@@ -258,9 +266,9 @@ describe("convex/lib/authz core helpers", () => {
             },
             action,
           );
-          expect(decision.allowed).toBe(false);
+          expect(dec.allowed).toBe(false);
           expect(() => requirePolicy(actor, action)).toThrow(
-            `Forbidden: ${decision.reason}`,
+            `Forbidden: ${dec.reason}`,
           );
         }
       }
@@ -275,7 +283,10 @@ describe("convex/lib/authz core helpers", () => {
             { actorStatus, orgRole: "owner", platformAdmin: true },
             action,
           ),
-        ).toEqual({ allowed: false, reason: actorStatus });
+        ).toEqual({
+          allowed: false,
+          reason: actorStatus,
+        });
       }
     }
   });
@@ -297,27 +308,17 @@ describe("convex/lib/authz core helpers", () => {
       }
     }
 
-    // org.create alone gates creation but never grants owner/platform-admin.
-    const creatorMember = fakeActor("member", false, ["org.create"]);
-    expect(actorIsOwner(creatorMember)).toBe(false);
-    expect(actorIsPlatformAdmin(creatorMember)).toBe(false);
-    expect(actorHasPlatformPrivilege(creatorMember, "org.create")).toBe(true);
-    expect(actorHasPlatformPrivilege(creatorMember, "platform.admin")).toBe(
-      false,
-    );
+    const creator = fakeActor("member", false, ["org.create"]);
+    expect(actorIsOwner(creator)).toBe(false);
+    expect(actorIsPlatformAdmin(creator)).toBe(false);
+    expect(actorHasPlatformPrivilege(creator, "org.create")).toBe(true);
+    expect(actorHasPlatformPrivilege(creator, "platform.admin")).toBe(false);
 
-    // platform.admin implies org.create; owner-only role checks stay separate
-    // so callers explicitly combine actorIsOwner || actorIsPlatformAdmin.
-    const platformAdminMember = fakeActor("member", true);
-    expect(actorHasPlatformPrivilege(platformAdminMember, "org.create")).toBe(
-      true,
-    );
-    expect(actorIsOwner(platformAdminMember)).toBe(false);
-    expect(actorIsPlatformAdmin(platformAdminMember)).toBe(true);
+    const adminMember = fakeActor("member", true);
+    expect(actorHasPlatformPrivilege(adminMember, "org.create")).toBe(true);
+    expect(actorIsOwner(adminMember)).toBe(false);
+    expect(actorIsPlatformAdmin(adminMember)).toBe(true);
 
-    // Legacy/partial snapshots use stamped effectiveOrgRole first, then
-    // membership.role and the compatibility orgRole alias, then profile
-    // privileges for platform-admin derivation.
     expect(
       actorEffectiveOrgRole({
         effectiveOrgRole: undefined,
@@ -352,24 +353,19 @@ describe("convex/lib/authz core helpers", () => {
   });
 
   test("membership role and workflow actor-kind helpers use shared policy mapping", () => {
-    const expectedKinds: Record<
-      OrgRole,
-      ReturnType<typeof orgActorKindForRole>
-    > = {
+    const kinds: Record<OrgRole, ReturnType<typeof orgActorKindForRole>> = {
       owner: "owner",
       admin: "admin",
       staff: "staff",
       member: "participant",
     };
     expect(orgActorKindForRole(null)).toBe("participant");
-    for (const role of ORG_ROLES) {
-      expect(orgActorKindForRole(role), role).toBe(expectedKinds[role]);
-      expect(activeMembershipOrgRole({ role, status: "active" }), role).toBe(
-        role,
-      );
+    for (const r of ORG_ROLES) {
+      expect(orgActorKindForRole(r), r).toBe(kinds[r]);
+      expect(activeMembershipOrgRole({ role: r, status: "active" }), r).toBe(r);
       expect(
-        activeMembershipOrgRole({ role, status: "suspended" }),
-        role,
+        activeMembershipOrgRole({ role: r, status: "suspended" }),
+        r,
       ).toBeNull();
     }
     expect(activeMembershipOrgRole(null)).toBeNull();
@@ -377,318 +373,207 @@ describe("convex/lib/authz core helpers", () => {
   });
 
   test("staff-tier and org-admin gates match policy, including platformAdmin and org.create", () => {
-    const cases: Array<{
-      role: OrgRole | null;
-      platformAdmin: boolean;
-      staffTier: boolean;
-      orgAdmin: boolean;
-    }> = [
-      { role: null, platformAdmin: false, staffTier: false, orgAdmin: false },
-      { role: null, platformAdmin: true, staffTier: false, orgAdmin: false },
-      {
-        role: "member",
-        platformAdmin: false,
-        staffTier: false,
-        orgAdmin: false,
-      },
-      { role: "member", platformAdmin: true, staffTier: true, orgAdmin: true },
-      { role: "staff", platformAdmin: false, staffTier: true, orgAdmin: false },
-      { role: "staff", platformAdmin: true, staffTier: true, orgAdmin: true },
-      { role: "admin", platformAdmin: false, staffTier: true, orgAdmin: true },
-      { role: "admin", platformAdmin: true, staffTier: true, orgAdmin: true },
-      { role: "owner", platformAdmin: false, staffTier: true, orgAdmin: true },
-      { role: "owner", platformAdmin: true, staffTier: true, orgAdmin: true },
-    ];
-    for (const entry of cases) {
-      const actor = fakeActor(entry.role, entry.platformAdmin);
-      const label = `${String(entry.role)}/${entry.platformAdmin}`;
-      expect(actorIsStaffTier(actor), label).toBe(entry.staffTier);
-      expect(actorCanViewEmails(actor), label).toBe(entry.staffTier);
-      expect(actorIsOrgAdmin(actor), label).toBe(entry.orgAdmin);
+    for (const [role, pa, staff, admin] of [
+      [null, false, false, false],
+      [null, true, false, false],
+      ["member", false, false, false],
+      ["member", true, true, true],
+      ["staff", false, true, false],
+      ["staff", true, true, true],
+      ["admin", false, true, true],
+      ["admin", true, true, true],
+      ["owner", false, true, true],
+      ["owner", true, true, true],
+    ] as const) {
+      const actor = fakeActor(role, pa);
+      expectGates(actor, staff, admin, `${String(role)}/${pa}`);
       expect(actorIsStaffTier(actor)).toBe(actorCan(actor, "session.manage"));
       expect(actorIsOrgAdmin(actor)).toBe(actorCan(actor, "org.update"));
-      if (entry.staffTier) {
-        expect(() => requireStaffTier(actor), label).not.toThrow();
-      } else {
-        expect(() => requireStaffTier(actor), label).toThrow(
-          "Forbidden: insufficient-role",
-        );
-      }
-      if (entry.orgAdmin) {
-        expect(() => requireOrgAdmin(actor), label).not.toThrow();
-      } else {
-        expect(() => requireOrgAdmin(actor), label).toThrow(
-          "Forbidden: insufficient-role",
-        );
-      }
     }
-
-    // org.create is a creation/display privilege, never staff-tier access.
-    const makerPrivilegeOnly = fakeActor("member", false, ["org.create"]);
-    expect(actorIsStaffTier(makerPrivilegeOnly)).toBe(false);
-    expect(actorCanViewEmails(makerPrivilegeOnly)).toBe(false);
-    expect(actorIsOrgAdmin(makerPrivilegeOnly)).toBe(false);
-    expect(() => requireStaffTier(makerPrivilegeOnly)).toThrow(
-      "Forbidden: insufficient-role",
-    );
-    expect(() => requireOrgAdmin(makerPrivilegeOnly)).toThrow(
-      "Forbidden: insufficient-role",
-    );
+    expectGates(fakeActor("member", false, ["org.create"]), false, false);
   });
 });
 
 describe("convex/lib/displayRole (display-only legacy mapping)", () => {
-  const expectedByPrivileges: Array<{
-    privileges: ReadonlyArray<string> | undefined;
-    roles: Record<string, DisplayLegacyRole>;
-  }> = [
-    {
-      privileges: undefined,
-      roles: {
-        null: "client",
-        member: "client",
-        staff: "maker",
-        admin: "admin",
-        owner: "admin",
-      },
-    },
-    {
-      privileges: [],
-      roles: {
-        null: "client",
-        member: "client",
-        staff: "maker",
-        admin: "admin",
-        owner: "admin",
-      },
-    },
-    {
-      privileges: ["org.create"],
-      roles: {
-        null: "maker",
-        member: "maker",
-        staff: "maker",
-        admin: "admin",
-        owner: "admin",
-      },
-    },
-    {
-      privileges: ["platform.admin"],
-      roles: {
-        null: "admin",
-        member: "admin",
-        staff: "admin",
-        admin: "admin",
-        owner: "admin",
-      },
-    },
-    {
-      privileges: ["platform.admin", "org.create"],
-      roles: {
-        null: "admin",
-        member: "admin",
-        staff: "admin",
-        admin: "admin",
-        owner: "admin",
-      },
-    },
+  const roles = (n: D, m: D, s: D, a: D, o: D): Record<string, D> => ({
+    null: n,
+    member: m,
+    staff: s,
+    admin: a,
+    owner: o,
+  });
+  const expectedByPrivs: Array<
+    [ReadonlyArray<string> | undefined, Record<string, D>]
+  > = [
+    [undefined, roles("client", "client", "maker", "admin", "admin")],
+    [[], roles("client", "client", "maker", "admin", "admin")],
+    [["org.create"], roles("maker", "maker", "maker", "admin", "admin")],
+    [["platform.admin"], roles("admin", "admin", "admin", "admin", "admin")],
+    [
+      ["platform.admin", "org.create"],
+      roles("admin", "admin", "admin", "admin", "admin"),
+    ],
   ];
 
   test("matches booking/chat/profiles legacyRoleFor semantics for every role and privilege case", () => {
-    for (const table of expectedByPrivileges) {
-      for (const orgRole of ROLES) {
-        const key = orgRole === null ? "null" : orgRole;
+    for (const [privs, map] of expectedByPrivs) {
+      for (const r of ROLES) {
+        const key = r === null ? "null" : r;
         expect(
-          displayLegacyRoleFor(orgRole, table.privileges),
-          `${key}/${JSON.stringify(table.privileges)}`,
-        ).toBe(table.roles[key]);
+          displayLegacyRoleFor(r, privs),
+          `${key}/${JSON.stringify(privs)}`,
+        ).toBe(map[key]);
       }
     }
   });
 
   test("actor-shaped helper matches getMyProfile derived legacy role", () => {
-    const actorCases: Array<{
-      actor: {
-        orgRole: OrgRole | null;
-        platformAdmin?: boolean;
-        profile: { privileges?: ReadonlyArray<string> };
-      };
-      expected: DisplayLegacyRole;
-    }> = [
-      {
-        actor: { orgRole: "owner", profile: { privileges: [] } },
-        expected: "admin",
-      },
-      {
-        actor: { orgRole: "admin", profile: { privileges: [] } },
-        expected: "admin",
-      },
-      {
-        actor: { orgRole: "staff", profile: { privileges: [] } },
-        expected: "maker",
-      },
-      {
-        actor: {
-          orgRole: "member",
-          profile: { privileges: ["org.create"] },
-        },
-        expected: "maker",
-      },
-      {
-        actor: {
-          orgRole: "member",
-          platformAdmin: true,
-          profile: { privileges: [] },
-        },
-        expected: "admin",
-      },
-      {
-        actor: {
-          orgRole: null,
-          profile: { privileges: ["platform.admin"] },
-        },
-        expected: "admin",
-      },
-      {
-        actor: { orgRole: null, profile: { privileges: undefined } },
-        expected: "client",
-      },
-      { actor: { orgRole: "member", profile: {} }, expected: "client" },
-    ];
-    for (const entry of actorCases) {
-      expect(displayLegacyRoleForActor(entry.actor)).toBe(entry.expected);
+    for (const [actor, expected] of [
+      [{ orgRole: "owner", profile: { privileges: [] } }, "admin"],
+      [{ orgRole: "admin", profile: { privileges: [] } }, "admin"],
+      [{ orgRole: "staff", profile: { privileges: [] } }, "maker"],
+      [{ orgRole: "member", profile: { privileges: ["org.create"] } }, "maker"],
+      [
+        { orgRole: "member", platformAdmin: true, profile: { privileges: [] } },
+        "admin",
+      ],
+      [{ orgRole: null, profile: { privileges: ["platform.admin"] } }, "admin"],
+      [{ orgRole: null, profile: { privileges: undefined } }, "client"],
+      [{ orgRole: "member", profile: {} }, "client"],
+    ] as const) {
+      expect(displayLegacyRoleForActor(actor)).toBe(expected);
     }
-    for (const orgRole of ROLES) {
-      for (const platformAdmin of [false, true]) {
-        const actor = fakeActor(orgRole, platformAdmin);
+    for (const r of ROLES) {
+      for (const pa of [false, true]) {
+        const actor = fakeActor(r, pa);
         expect(displayLegacyRoleForActor(actor)).toBe(
-          displayLegacyRoleFor(orgRole, actor.profile.privileges),
+          displayLegacyRoleFor(r, actor.profile.privileges),
         );
       }
     }
   });
 
   test("display mapping never grants authorization or widens policy", () => {
-    const orgCreateMember = fakeActor("member", false, ["org.create"]);
-    expect(displayLegacyRoleForActor(orgCreateMember)).toBe("maker");
-    expect(actorIsStaffTier(orgCreateMember)).toBe(false);
-    expect(actorCanViewEmails(orgCreateMember)).toBe(false);
-    expect(() => requireStaffTier(orgCreateMember)).toThrow(
-      "Forbidden: insufficient-role",
-    );
+    const maker = fakeActor("member", false, ["org.create"]);
+    expect(displayLegacyRoleForActor(maker)).toBe("maker");
+    expectGates(maker, false, false);
 
-    const platformAdminNoMembership = fakeActor(null, true);
-    expect(displayLegacyRoleForActor(platformAdminNoMembership)).toBe("admin");
-    expect(actorIsOrgAdmin(platformAdminNoMembership)).toBe(false);
-    expect(actorIsStaffTier(platformAdminNoMembership)).toBe(false);
-    expect(actorCanViewEmails(platformAdminNoMembership)).toBe(false);
-    expect(() => requireOrgAdmin(platformAdminNoMembership)).toThrow(
-      "Forbidden: insufficient-role",
-    );
+    const paNoMem = fakeActor(null, true);
+    expect(displayLegacyRoleForActor(paNoMem)).toBe("admin");
+    expectGates(paNoMem, false, false);
   });
 
   test("authz core has no dependency on display-only role helpers", () => {
-    const authzSource = readFileSync(
-      path.resolve("convex/lib/authz.ts"),
-      "utf8",
-    );
-    const policySource = readFileSync(path.resolve("shared/policy.ts"), "utf8");
-    expect(authzSource).not.toMatch(
+    expect(
+      readFileSync(path.resolve("convex/lib/authz.ts"), "utf8"),
+    ).not.toMatch(
       /displayRole|displayLegacyRoleFor|legacyRoleFor|deriveLegacyRole/,
     );
-    expect(policySource).not.toMatch(/displayRole|displayLegacyRoleFor/);
+    expect(readFileSync(path.resolve("shared/policy.ts"), "utf8")).not.toMatch(
+      /displayRole|displayLegacyRoleFor/,
+    );
   });
 });
+
+const getProf = (a: TestActor | TestSetup["t"], oId?: OId) =>
+  a.query(
+    api.identity.profiles.getMyProfile,
+    oId ? { organizationId: oId } : {},
+  );
+const updProf = (a: TestActor | TestSetup["t"], oId?: OId) =>
+  a.mutation(
+    api.identity.profiles.updateMyProfile,
+    oId ? { organizationId: oId } : {},
+  );
+const valText = (a: TestActor | TestSetup["t"], texts: string[], oId?: OId) =>
+  a.action(api.content.moderation.validateTextContent, {
+    ...(oId ? { organizationId: oId } : {}),
+    texts,
+  });
+const getOrg = (a: TestActor, oId: OId) =>
+  a.query(api.identity.organizations.getOrganization, { organizationId: oId });
+const makeOrg = async (ctx: TestSetup, name: string, slug: string) =>
+  (
+    await ctx.tMaker.mutation(api.identity.organizations.createOrganization, {
+      name,
+      slug,
+    })
+  ).organizationId;
 
 describe("convex-test authz wrappers populate enriched actor fields", () => {
   test("loadActor resolves effectiveOrgRole/platformAdmin and rejects anon/suspended callers", async () => {
     const ctx = await setupUsers();
-    const { organizationId } = await ctx.tMaker.mutation(
-      api.identity.organizations.createOrganization,
-      { name: "Authz Core Lab", slug: "authz-core-lab" },
-    );
+    const orgId = await makeOrg(ctx, "Authz Core Lab", "authz-core-lab");
 
-    // Owner via org.create (not platform admin).
-    const makerActor = await ctx.tMaker.run((c) =>
-      loadActor(c, organizationId),
-    );
+    const makerActor = await ctx.tMaker.run((c) => loadActor(c, orgId));
     expect(makerActor.user.subject).toBe(ctx.makerAuthId);
     expect(makerActor.profile._id).toBe(ctx.makerId);
-    expect(makerActor.membership?.organizationId).toBe(organizationId);
-    expect(makerActor.membership?.role).toBe("owner");
-    expect(makerActor.membership?.status).toBe("active");
-    expect(makerActor.organization?._id).toBe(organizationId);
-    expect(makerActor.organization?.status).toBe("active");
-    expect(makerActor.orgRole).toBe("owner");
-    expect(makerActor.effectiveOrgRole).toBe("owner");
-    expect(makerActor.platformAdmin).toBe(false);
+    expect(makerActor.membership).toMatchObject({
+      organizationId: orgId,
+      role: "owner",
+      status: "active",
+    });
+    expect(makerActor.organization).toMatchObject({
+      _id: orgId,
+      status: "active",
+    });
+    expect(makerActor).toMatchObject({
+      orgRole: "owner",
+      effectiveOrgRole: "owner",
+      platformAdmin: false,
+    });
     expect(actorIsPlatformAdmin(makerActor)).toBe(false);
-    expect(actorIsStaffTier(makerActor)).toBe(true);
-    expect(actorIsOrgAdmin(makerActor)).toBe(true);
-    expect(actorCanViewEmails(makerActor)).toBe(true);
+    expectGates(makerActor, true, true);
 
-    // Default-org resolution follows the same actor enrichment.
-    const makerDefaultActor = await ctx.tMaker.run((c) => loadActor(c));
-    expect(makerDefaultActor.organization?._id).toBe(organizationId);
-    expect(makerDefaultActor.effectiveOrgRole).toBe("owner");
-    expect(makerDefaultActor.platformAdmin).toBe(false);
+    const defActor = await ctx.tMaker.run((c) => loadActor(c));
+    expect(defActor.organization?._id).toBe(orgId);
+    expect(defActor).toMatchObject({
+      effectiveOrgRole: "owner",
+      platformAdmin: false,
+    });
 
-    // Seeded platform admin invited as a plain member.
     await ctx.t.run((c) =>
       c.db.insert("memberships", {
-        organizationId,
+        organizationId: orgId,
         userProfileId: ctx.aeraId,
         role: "member",
         status: "active",
       }),
     );
-    const aeraActor = await ctx.tAera.run((c) => loadActor(c, organizationId));
-    expect(aeraActor.orgRole).toBe("member");
-    expect(aeraActor.effectiveOrgRole).toBe("member");
-    expect(aeraActor.platformAdmin).toBe(true);
+    const aeraActor = await ctx.tAera.run((c) => loadActor(c, orgId));
+    expect(aeraActor).toMatchObject({
+      orgRole: "member",
+      effectiveOrgRole: "member",
+      platformAdmin: true,
+    });
     expect(actorIsPlatformAdmin(aeraActor)).toBe(true);
-    expect(actorIsStaffTier(aeraActor)).toBe(true);
-    expect(actorIsOrgAdmin(aeraActor)).toBe(true);
-    expect(actorCanViewEmails(aeraActor)).toBe(true);
-    expect(() => requireStaffTier(aeraActor)).not.toThrow();
-    expect(() => requireOrgAdmin(aeraActor)).not.toThrow();
+    expectGates(aeraActor, true, true);
     expect(() => requirePolicy(aeraActor, "webhooks.manage")).not.toThrow();
 
-    // getMyProfile display role matches displayLegacyRoleForActor for both.
-    const makerProfile = await ctx.tMaker.query(
-      api.identity.profiles.getMyProfile,
-      {},
-    );
-    expect(makerProfile.role).toBe("admin");
-    expect(makerProfile.role).toBe(displayLegacyRoleForActor(makerActor));
-    const aeraProfile = await ctx.tAera.query(
-      api.identity.profiles.getMyProfile,
-      {},
-    );
-    expect(aeraProfile.role).toBe("admin");
-    expect(aeraProfile.role).toBe(displayLegacyRoleForActor(aeraActor));
+    for (const [caller, actor] of [
+      [ctx.tMaker, makerActor],
+      [ctx.tAera, aeraActor],
+    ] as const) {
+      const profile = await getProf(caller);
+      expect(profile.role).toBe("admin");
+      expect(profile.role).toBe(displayLegacyRoleForActor(actor));
+    }
 
-    // No membership: actor fields stay null/false and gates deny.
     const harleyActor = await ctx.tHarley.run((c) => loadActor(c));
-    expect(harleyActor.membership).toBeNull();
-    expect(harleyActor.organization).toBeNull();
-    expect(harleyActor.orgRole).toBeNull();
-    expect(harleyActor.effectiveOrgRole).toBeNull();
-    expect(harleyActor.platformAdmin).toBe(false);
+    expect(harleyActor).toMatchObject({
+      membership: null,
+      organization: null,
+      orgRole: null,
+      effectiveOrgRole: null,
+      platformAdmin: false,
+    });
     expect(actorIsStaffTier(harleyActor)).toBe(false);
 
-    // Anonymous and suspended callers are rejected by wrappers pre-handler.
     await expect(ctx.t.run((c) => loadActor(c))).rejects.toThrow(
       /Unauthenticated/,
     );
-    await expect(
-      ctx.t.mutation(api.identity.profiles.updateMyProfile, {}),
-    ).rejects.toThrow(/Unauthenticated/);
-    await expect(
-      ctx.t.action(api.content.moderation.validateTextContent, {
-        texts: ["hello"],
-      }),
-    ).rejects.toThrow(/Unauthenticated/);
+    await expect(updProf(ctx.t)).rejects.toThrow(/Unauthenticated/);
+    await expect(valText(ctx.t, ["hello"])).rejects.toThrow(/Unauthenticated/);
 
     await ctx.t.run((c) =>
       c.db.patch("userProfile", ctx.aeraId, { accountStatus: "suspended" }),
@@ -696,85 +581,54 @@ describe("convex-test authz wrappers populate enriched actor fields", () => {
     await expect(ctx.tAera.run((c) => loadActor(c))).rejects.toThrow(
       /Account suspended/,
     );
-    await expect(
-      ctx.tAera.query(api.identity.profiles.getMyProfile, {}),
-    ).rejects.toThrow(/Account suspended/);
-    await expect(
-      ctx.tAera.mutation(api.identity.profiles.updateMyProfile, {}),
-    ).rejects.toThrow(/Account suspended/);
-    await expect(
-      ctx.tAera.action(api.content.moderation.validateTextContent, {
-        texts: ["hello"],
-      }),
-    ).rejects.toThrow(/Account suspended/);
+    await expect(getProf(ctx.tAera)).rejects.toThrow(/Account suspended/);
+    await expect(updProf(ctx.tAera)).rejects.toThrow(/Account suspended/);
+    await expect(valText(ctx.tAera, ["hello"])).rejects.toThrow(
+      /Account suspended/,
+    );
 
-    // Expired bans lift via isSuspendedProfile and do not block actor load.
     await ctx.t.run((c) =>
       c.db.patch("userProfile", ctx.makerId, {
         accountStatus: "suspended",
         banExpiresAt: Date.now() - 60_000,
       }),
     );
-    const liftedActor = await ctx.tMaker.run((c) =>
-      loadActor(c, organizationId),
-    );
-    expect(liftedActor.effectiveOrgRole).toBe("owner");
-    expect(liftedActor.platformAdmin).toBe(false);
+    expect(await ctx.tMaker.run((c) => loadActor(c, orgId))).toMatchObject({
+      effectiveOrgRole: "owner",
+      platformAdmin: false,
+    });
   });
 });
 
 describe("convex-test authz wrapper parity", () => {
-  async function createOrg(
-    ctx: Awaited<ReturnType<typeof setupUsers>>,
-    name: string,
-    slug: string,
-  ): Promise<Id<"organizations">> {
-    const { organizationId } = await ctx.tMaker.mutation(
-      api.identity.organizations.createOrganization,
-      { name, slug },
+  const expectAllReject = async (
+    actor: TestActor,
+    orgId: OId,
+    pat: RegExp,
+    text = "hello",
+  ) => {
+    await expect(getProf(actor, orgId)).rejects.toThrow(pat);
+    await expect(updProf(actor, orgId)).rejects.toThrow(pat);
+    await expect(valText(actor, [text], orgId)).rejects.toThrow(pat);
+  };
+
+  const expectTextOk = (actor: TestActor, text: string, orgId?: OId) =>
+    withEnv({ ALLOW_UNMODERATED_TEXT: "true" }, () =>
+      expect(valText(actor, [text], orgId)).resolves.toEqual({
+        flagged: false,
+        categories: "",
+      }),
     );
-    return organizationId;
-  }
 
   test("query/mutation/action share org and membership resolution semantics", async () => {
     const ctx = await setupUsers();
-    const activeOrg = await createOrg(ctx, "Parity Active", "parity-active");
-    const suspendedOrg = await createOrg(
-      ctx,
-      "Parity Suspended",
-      "parity-suspended",
-    );
-    const archivedOrg = await createOrg(
-      ctx,
-      "Parity Archived",
-      "parity-archived",
-    );
+    const activeOrg = await makeOrg(ctx, "Parity Active", "parity-active");
+    const suspOrg = await makeOrg(ctx, "Parity Suspended", "parity-suspended");
+    const archOrg = await makeOrg(ctx, "Parity Archived", "parity-archived");
     await ctx.t.run((c) =>
-      c.db.patch("organizations", archivedOrg, { status: "archived" }),
+      c.db.patch("organizations", archOrg, { status: "archived" }),
     );
 
-    const expectAllReject = async (
-      actor: typeof ctx.tHarley,
-      organizationId: Id<"organizations">,
-      pattern: RegExp,
-    ) => {
-      await expect(
-        actor.query(api.identity.profiles.getMyProfile, { organizationId }),
-      ).rejects.toThrow(pattern);
-      await expect(
-        actor.mutation(api.identity.profiles.updateMyProfile, {
-          organizationId,
-        }),
-      ).rejects.toThrow(pattern);
-      await expect(
-        actor.action(api.content.moderation.validateTextContent, {
-          organizationId,
-          texts: ["hello"],
-        }),
-      ).rejects.toThrow(pattern);
-    };
-
-    // Non-member (including a platform admin) cannot cross org boundaries.
     await expectAllReject(
       ctx.tHarley,
       activeOrg,
@@ -786,94 +640,49 @@ describe("convex-test authz wrapper parity", () => {
       /Not a member of this organization/,
     );
 
-    // Build harley's memberships: archived active (skipped for default),
-    // suspended (rejected explicitly + skipped for default), then active.
-    await ctx.t.run((c) =>
-      c.db.insert("memberships", {
-        organizationId: archivedOrg,
-        userProfileId: ctx.harleyId,
-        role: "staff",
-        status: "active",
-      }),
-    );
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    await ctx.t.run((c) =>
-      c.db.insert("memberships", {
-        organizationId: suspendedOrg,
-        userProfileId: ctx.harleyId,
-        role: "admin",
-        status: "suspended",
-      }),
-    );
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    await ctx.t.run((c) =>
-      c.db.insert("memberships", {
-        organizationId: activeOrg,
-        userProfileId: ctx.harleyId,
-        role: "member",
-        status: "active",
-      }),
-    );
-
-    // Explicit archived org and suspended membership reject identically.
-    await expectAllReject(ctx.tHarley, archivedOrg, /Organization archived/);
-    await expectAllReject(ctx.tHarley, suspendedOrg, /Account suspended/);
-
-    // Default-org fallback skips archived orgs and suspended memberships for
-    // all wrappers and lands on the active membership.
-    const defaultProfile = await ctx.tHarley.query(
-      api.identity.profiles.getMyProfile,
-      {},
-    );
-    expect(defaultProfile.organization?._id).toBe(activeOrg);
-    expect(defaultProfile.defaultOrganizationId).toBe(activeOrg);
-    expect(defaultProfile.orgRole).toBe("member");
-    await expect(
-      ctx.tHarley.mutation(api.identity.profiles.updateMyProfile, {}),
-    ).resolves.toBeNull();
-    await withEnv({ ALLOW_UNMODERATED_TEXT: "true" }, async () => {
-      await expect(
-        ctx.tHarley.action(api.content.moderation.validateTextContent, {
-          texts: ["default org parity"],
+    for (const [orgId, role, status] of [
+      [archOrg, "staff", "active"],
+      [suspOrg, "admin", "suspended"],
+      [activeOrg, "member", "active"],
+    ] as const) {
+      await ctx.t.run((c) =>
+        c.db.insert("memberships", {
+          organizationId: orgId,
+          userProfileId: ctx.harleyId,
+          role,
+          status,
         }),
-      ).resolves.toEqual({ flagged: false, categories: "" });
-    });
+      );
+      await new Promise((r) => setTimeout(r, 5));
+    }
 
-    // Explicit active org still resolves for all wrappers.
-    const explicitProfile = await ctx.tHarley.query(
-      api.identity.profiles.getMyProfile,
-      { organizationId: activeOrg },
-    );
-    expect(explicitProfile.organization?._id).toBe(activeOrg);
-    await expect(
-      ctx.tHarley.mutation(api.identity.profiles.updateMyProfile, {
-        organizationId: activeOrg,
-      }),
-    ).resolves.toBeNull();
-    await withEnv({ ALLOW_UNMODERATED_TEXT: "true" }, async () => {
-      await expect(
-        ctx.tHarley.action(api.content.moderation.validateTextContent, {
-          organizationId: activeOrg,
-          texts: ["explicit org parity"],
-        }),
-      ).resolves.toEqual({ flagged: false, categories: "" });
-    });
+    await expectAllReject(ctx.tHarley, archOrg, /Organization archived/);
+    await expectAllReject(ctx.tHarley, suspOrg, /Account suspended/);
+
+    for (const [orgArg, text] of [
+      [undefined, "default org parity"],
+      [activeOrg, "explicit org parity"],
+    ] as const) {
+      const profile = await getProf(ctx.tHarley, orgArg);
+      expect(profile.organization?._id).toBe(activeOrg);
+      if (!orgArg)
+        expect(profile).toMatchObject({
+          defaultOrganizationId: activeOrg,
+          orgRole: "member",
+        });
+      await expect(updProf(ctx.tHarley, orgArg)).resolves.toBeNull();
+      await expectTextOk(ctx.tHarley, text, orgArg);
+    }
   });
 
   test("banExpiresAt === now boundary and authzAction suspension/org parity", async () => {
     const ctx = await setupUsers();
-    const org = await createOrg(ctx, "Parity Ban", "parity-ban");
-    // Future time keeps convex-test's monotonic transaction clock unclamped
-    // when we step from banExpiresAt - 1 to the exact boundary.
+    const org = await makeOrg(ctx, "Parity Ban", "parity-ban");
     const fixedNow = Date.now() + 3_600_000;
 
-    // authzAction rejects anonymous callers before profile/org resolution.
-    await expect(
-      ctx.t.action(api.content.moderation.validateTextContent, {
-        organizationId: org,
-        texts: ["anon"],
-      }),
-    ).rejects.toThrow(/Unauthenticated call/);
+    await expect(valText(ctx.t, ["anon"], org)).rejects.toThrow(
+      /Unauthenticated call/,
+    );
 
     await ctx.t.run((c) =>
       c.db.patch("userProfile", ctx.makerId, {
@@ -884,80 +693,46 @@ describe("convex-test authz wrapper parity", () => {
     );
     const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNow - 1);
     try {
-      // One millisecond before expiry: suspended across query/mutation/action.
-      await expect(
-        ctx.tMaker.query(api.identity.organizations.getOrganization, {
-          organizationId: org,
-        }),
-      ).rejects.toThrow(/Account suspended/);
-      await expect(
-        ctx.tMaker.mutation(api.identity.profiles.updateMyProfile, {
-          organizationId: org,
-        }),
-      ).rejects.toThrow(/Account suspended/);
-      await expect(
-        ctx.tMaker.action(api.content.moderation.validateTextContent, {
-          organizationId: org,
-          texts: ["still banned"],
-        }),
-      ).rejects.toThrow(/Account suspended/);
+      await expect(getOrg(ctx.tMaker, org)).rejects.toThrow(
+        /Account suspended/,
+      );
+      await expect(updProf(ctx.tMaker, org)).rejects.toThrow(
+        /Account suspended/,
+      );
+      await expect(valText(ctx.tMaker, ["still banned"], org)).rejects.toThrow(
+        /Account suspended/,
+      );
 
-      // Exact boundary: banExpiresAt === now is lifted for every wrapper.
       nowSpy.mockReturnValue(fixedNow);
-      await expect(
-        ctx.tMaker.query(api.identity.organizations.getOrganization, {
-          organizationId: org,
-        }),
-      ).resolves.toMatchObject({ _id: org });
-      await expect(
-        ctx.tMaker.mutation(api.identity.profiles.updateMyProfile, {
-          organizationId: org,
-        }),
-      ).resolves.toBeNull();
-      await withEnv({ ALLOW_UNMODERATED_TEXT: "true" }, async () => {
-        await expect(
-          ctx.tMaker.action(api.content.moderation.validateTextContent, {
-            organizationId: org,
-            texts: ["boundary lifted"],
-          }),
-        ).resolves.toEqual({ flagged: false, categories: "" });
+      await expect(getOrg(ctx.tMaker, org)).resolves.toMatchObject({
+        _id: org,
       });
+      await expect(updProf(ctx.tMaker, org)).resolves.toBeNull();
+      await expectTextOk(ctx.tMaker, "boundary lifted", org);
     } finally {
       nowSpy.mockRestore();
     }
 
-    // Expired ban lifts for authzAction with an explicit org.
-    const expiredCtx = await setupUsers();
-    const expiredOrg = await createOrg(
-      expiredCtx,
-      "Parity Expired",
-      "parity-expired",
-    );
-    await expiredCtx.t.run((c) =>
-      c.db.patch("userProfile", expiredCtx.makerId, {
+    const expCtx = await setupUsers();
+    const expOrg = await makeOrg(expCtx, "Parity Expired", "parity-expired");
+    await expCtx.t.run((c) =>
+      c.db.patch("userProfile", expCtx.makerId, {
         accountStatus: "suspended",
         banReason: "expired",
         banExpiresAt: Date.now() - 1_000,
       }),
     );
-    await withEnv({ ALLOW_UNMODERATED_TEXT: "true" }, async () => {
-      await expect(
-        expiredCtx.tMaker.action(api.content.moderation.validateTextContent, {
-          organizationId: expiredOrg,
-          texts: ["expired ban lifted"],
-        }),
-      ).resolves.toEqual({ flagged: false, categories: "" });
-    });
+    await expectTextOk(expCtx.tMaker, "expired ban lifted", expOrg);
   });
 
   test("wrapper rate limits run after actor/org resolution (invalid org does not consume quota)", async () => {
     const ctx = await setupUsers();
-    const activeOrg = await createOrg(
+    const activeOrg = await makeOrg(
       ctx,
       "Rate Order Active",
       "rate-order-active",
     );
-    const archivedOrg = await createOrg(
+    const archivedOrg = await makeOrg(
       ctx,
       "Rate Order Archived",
       "rate-order-archived",
@@ -966,9 +741,6 @@ describe("convex-test authz wrapper parity", () => {
       c.db.patch("organizations", archivedOrg, { status: "archived" }),
     );
 
-    // memberManagement bucket capacity is 10. More invalid-org calls than the
-    // capacity must all report the org resolution error rather than
-    // RateLimited, and must not burn quota for a valid call afterward.
     for (let i = 0; i < 12; i++) {
       await expect(
         ctx.tMaker.mutation(api.identity.memberships.inviteMember, {

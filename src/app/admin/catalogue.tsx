@@ -1,45 +1,21 @@
 import { api } from "@convex/_generated/api";
-import { convexQuery } from "@convex-dev/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { AdminCataloguePage } from "@/components/admin/catalogue/catalogue-page";
-import { AdminRouteSkeleton } from "@/components/admin/shared/route-skeleton";
-
+import { pendingRoute, prefetchStatic } from "./-queries";
 export const Route = createFileRoute("/admin/catalogue")({
   loader: async ({ context }) => {
     await Promise.allSettled([
-      context.queryClient.query({
-        ...convexQuery(api.events.eventTypes.listEventTypes, {}),
-        staleTime: "static",
+      prefetchStatic(context, api.events.eventTypes.listEventTypes, {}),
+      prefetchStatic(context, api.catalog.priceBooks.listPriceBooks, {}),
+      prefetchStatic(context, api.catalog.resources.listResources, {}),
+      prefetchStatic(context, api.catalog.materials.listMaterials, {}),
+      prefetchStatic(context, api.events.occurrences.listUpcomingOccurrences, {
+        limit: 100,
       }),
-      context.queryClient.query({
-        ...convexQuery(api.catalog.priceBooks.listPriceBooks, {}),
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...convexQuery(api.catalog.resources.listResources, {}),
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...convexQuery(api.catalog.materials.listMaterials, {}),
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...convexQuery(api.events.occurrences.listUpcomingOccurrences, {
-          limit: 100,
-        }),
-        staleTime: "static",
-      }),
-      context.queryClient.query({
-        ...convexQuery(api.identity.organizations.getOrganization, {}),
-        staleTime: "static",
-      }),
+      prefetchStatic(context, api.identity.organizations.getOrganization, {}),
     ]);
   },
-  head: () => ({
-    meta: [{ title: "Catalogue · FabLab Admin" }],
-  }),
-  pendingComponent: AdminRouteSkeleton,
-  pendingMs: 0,
-  pendingMinMs: 200,
+  head: () => ({ meta: [{ title: "Catalogue · FabLab Admin" }] }),
+  ...pendingRoute,
   component: AdminCataloguePage,
 });

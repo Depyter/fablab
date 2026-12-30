@@ -4,11 +4,9 @@ import { useQuery } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
 import { type SubmitEvent, useState } from "react";
-import { toast } from "sonner";
-import { cleanErrorMessage } from "@/components/admin/shared/errors";
-import { viewerHasRole } from "@/components/admin/shared/permissions";
+import { FormActions } from "@/components/admin/shared/form-controls";
+import { useAdminAction } from "@/components/admin/shared/use-admin-action";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import {
   Field,
   FieldDescription,
@@ -17,12 +15,11 @@ import {
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { SettingsQueryCard } from "./settings-card";
+import { SettingsQueryCard, useCanManageSettings } from "./settings-card";
 
-type OrganizationData = FunctionReturnType<
-  typeof api.identity.organizations.getOrganization
->;
-
+const orgApi = api.identity.organizations;
+type OrganizationData = FunctionReturnType<typeof orgApi.getOrganization>;
+type OrganizationFieldsProps = { org: OrganizationData; canManage: boolean };
 const COMMON_TIMEZONES = [
   "Asia/Manila",
   "Asia/Singapore",
@@ -32,43 +29,31 @@ const COMMON_TIMEZONES = [
   "America/Los_Angeles",
   "Europe/London",
 ];
-
 function OrganizationSettingsFields({
   org,
   canManage,
-}: {
-  org: OrganizationData;
-  canManage: boolean;
-}) {
-  const updateOrganization = useMutation(
-    api.identity.organizations.updateOrganization,
-  );
+}: OrganizationFieldsProps) {
+  const updateOrganization = useMutation(orgApi.updateOrganization);
+  const { pending, run } = useAdminAction();
   const [name, setName] = useState(org.name);
   const [description, setDescription] = useState(org.description ?? "");
   const [websiteUrl, setWebsiteUrl] = useState(org.websiteUrl ?? "");
   const [timeZone, setTimeZone] = useState(org.timeZone);
   const [currency, setCurrency] = useState(org.currency);
-  const [busy, setBusy] = useState(false);
-
   const handleSave = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    setBusy(true);
-    try {
-      await updateOrganization({
-        name: name.trim(),
-        description,
-        websiteUrl: websiteUrl.trim(),
-        timeZone: timeZone.trim(),
-        currency: currency.trim().toUpperCase(),
-      });
-      toast.success("Organization settings saved");
-    } catch (err) {
-      toast.error(cleanErrorMessage(err));
-    } finally {
-      setBusy(false);
-    }
+    await run(
+      () =>
+        updateOrganization({
+          name: name.trim(),
+          description,
+          websiteUrl: websiteUrl.trim(),
+          timeZone: timeZone.trim(),
+          currency: currency.trim().toUpperCase(),
+        }),
+      { successMessage: "Organization settings saved" },
+    );
   };
-
   return (
     <form
       onSubmit={(event) => {
@@ -160,44 +145,32 @@ function OrganizationSettingsFields({
             Only owners and admins can change organization settings.
           </p>
         ) : null}
-        <div>
-          <Button
-            type="submit"
-            disabled={busy || !canManage || name.trim() === ""}
-          >
-            {busy ? "Saving…" : "Save organization"}
-          </Button>
-        </div>
+        <FormActions
+          className="justify-start"
+          pending={pending}
+          submitLabel="Save organization"
+          pendingLabel="Saving…"
+          disabled={!canManage || name.trim() === ""}
+        />
       </FieldGroup>
     </form>
   );
 }
-
 export function OrganizationSettings() {
-  const orgQuery = useQuery(
-    convexQuery(api.identity.organizations.getOrganization, {}),
-  );
-  const profileQuery = useQuery(
-    convexQuery(api.identity.profiles.getMyProfile, {}),
-  );
-  const canManage = viewerHasRole(profileQuery.data, ["owner", "admin"]);
-  const org = orgQuery.data;
-
+  const query = useQuery(convexQuery(orgApi.getOrganization, {}));
+  const canManage = useCanManageSettings();
   return (
     <SettingsQueryCard
       title="Organization"
       description="How this FabLab organization appears to members and in exports."
-      isPending={orgQuery.isPending}
-      isError={orgQuery.isError}
-      error={orgQuery.error}
+      query={query}
       errorTitle="Couldn’t load organization settings"
-      onRetry={() => void orgQuery.refetch()}
       skeletonRows={3}
     >
-      {org ? (
+      {query.data ? (
         <OrganizationSettingsFields
-          key={org._id}
-          org={org}
+          key={query.data._id}
+          org={query.data}
           canManage={canManage}
         />
       ) : null}

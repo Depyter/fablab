@@ -1,19 +1,6 @@
 // IANA timezone arithmetic via Intl (environment-provided tzdata).
 // Fixed-offset math lives in schedule.ts/labTime.ts; this module handles
-// real zones with DST. Verified inside real Convex isolates 2026-12-20:
-// full tzdata present (NY -300/-240 across DST, gap/overlap correct).
-//
-// Supported range / offset precision:
-// - Wall years are astronomical years (year 0 = 1 BC, year -43 = 44 BC);
-//   Intl BC era years are converted accordingly in wallPartsAt.
-// - Minute-aligned UTC offsets are assumed (getTimezoneOffsetMinutes
-//   rounds to whole minutes). Historical zones with sub-minute offsets
-//   — pre-1972 local mean time such as Europe/London in 1840
-//   (-00:01:15) or Africa/Monrovia in 1970 (-00:44:30) — may therefore
-//   throw or misresolve instead of resolving exactly. That is an
-//   accepted, documented limitation; minute-aligned (modern) dates are
-//   unaffected.
-
+// DST. Offsets are minute-aligned; wall years are astronomical years.
 import { isValidWindow, type TimeWindow } from "./availability";
 import {
   assertEpochMs,
@@ -22,7 +9,14 @@ import {
   utcDateAt,
 } from "./primitives";
 import { type RecurrenceRule, validateRecurrenceRule } from "./schedule";
-
+export type WallTimeParts = {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+};
 function assertWallParts(wall: WallTimeParts): void {
   const fields: Array<[number, string]> = [
     [wall.year, "year"],
@@ -59,30 +53,14 @@ function assertWallParts(wall: WallTimeParts): void {
     throw new Error(`wall second must be 0..59, got ${wall.second}`);
   }
 }
-
-export interface WallTimeParts {
-  year: number;
-  month: number; // 1-12
-  day: number; // 1-31
-  hour: number; // 0-23
-  minute: number; // 0-59
-  second: number; // 0-59
-}
-
 const partsFormatters = new Map<string, Intl.DateTimeFormat>();
 const MAX_PARTS_FORMATTERS = 256;
-
-/** Test/observability hook: current formatter-cache entry count. */
 export function zoneFormatterCacheSize(): number {
   return partsFormatters.size;
 }
-
 function formatter(timeZone: string): Intl.DateTimeFormat {
   let f = partsFormatters.get(timeZone);
   if (!f) {
-    // Constructing the formatter throws for invalid zones, before
-    // anything is cached, so invalid zones are never retained (and
-    // re-throw on every call).
     f = new Intl.DateTimeFormat("en-US", {
       timeZone,
       era: "short",
@@ -95,7 +73,6 @@ function formatter(timeZone: string): Intl.DateTimeFormat {
       hourCycle: "h23",
     });
     partsFormatters.set(timeZone, f);
-    // Bound the cache: evict oldest entries (Map insertion order) first.
     while (partsFormatters.size > MAX_PARTS_FORMATTERS) {
       const oldest = partsFormatters.keys().next().value;
       if (oldest === undefined) break;
@@ -104,54 +81,43 @@ function formatter(timeZone: string): Intl.DateTimeFormat {
   }
   return f;
 }
-
 export function wallPartsAt(epochMs: number, timeZone: string): WallTimeParts {
   assertEpochMs(epochMs, "epochMs");
   const parts = formatter(timeZone).formatToParts(new Date(epochMs));
   const get = (type: string) =>
     Number(parts.find((p) => p.type === type)?.value);
   const era = parts.find((p) => p.type === "era")?.value;
-  // Intl reports BC years in BC/AD calendar numbering (1 BC is followed
-  // by AD 1; there is no year 0). Convert BC year N to the astronomical
-  // year 1 - N (1 BC -> 0, 44 BC -> -43) so year 0 / negative years
-  // round-trip through the setUTCFullYear-based math below. AD stays.
+  // BC year N -> astronomical year 1 - N (1 BC -> 0).
   const year = era === "BC" || era === "BCE" ? 1 - get("year") : get("year");
   return {
     year,
     month: get("month"),
     day: get("day"),
-    // Intl can emit hour "24" at midnight in some environments; normalize.
     hour: get("hour") % 24,
     minute: get("minute"),
     second: get("second"),
   };
 }
-
-/** UTC offset of `timeZone` at `epochMs`, in minutes (east positive). */
+function wallAsUtcMs(w: WallTimeParts): number {
+  assertWallParts(w);
+  const dt = utcDateAt(w.year, w.month, w.day);
+  dt.setUTCHours(w.hour, w.minute, w.second, 0);
+  return dt.getTime();
+}
 export function getTimezoneOffsetMinutes(
   epochMs: number,
   timeZone: string,
 ): number {
   assertEpochMs(epochMs, "epochMs");
   const w = wallPartsAt(epochMs, timeZone);
-  const wallAsUtc = wallAsUtcMs(w);
   const offset = Math.round(
-    (wallAsUtc - Math.floor(epochMs / 1000) * 1000) / 60_000,
+    (wallAsUtcMs(w) - Math.floor(epochMs / 1000) * 1000) / 60_000,
   );
   if (!Number.isFinite(offset)) {
     throw new Error(`Timezone offset is not finite for ${timeZone}`);
   }
   return offset;
 }
-
-function wallAsUtcMs(w: WallTimeParts): number {
-  assertWallParts(w);
-  // Explicit full-year set avoids Date.UTC's two-digit-year quirk.
-  const dt = utcDateAt(w.year, w.month, w.day);
-  dt.setUTCHours(w.hour, w.minute, w.second, 0);
-  return dt.getTime();
-}
-
 function sameWall(a: WallTimeParts, b: WallTimeParts): boolean {
   return (
     a.year === b.year &&
@@ -162,23 +128,15 @@ function sameWall(a: WallTimeParts, b: WallTimeParts): boolean {
     a.second === b.second
   );
 }
-
 export type LocalTimeResolution =
   "exact" | "ambiguous-earlier" | "ambiguous-later" | "gap-shifted";
-
-export interface WallTimeResult {
+export type WallTimeResult = {
   epochMs: number;
   resolution: LocalTimeResolution;
-}
-
+};
 /**
- * Convert a wall-clock time in `timeZone` to epoch ms.
- * - DST gap (nonexistent local time): with onGap:"reject" (default) throws;
- *   with "shift-forward" shifts forward by the gap duration, preserving the
- *   minutes past the gap start (e.g. 02:30 in a 02:00-03:00 gap -> 03:30),
- *   rather than returning the first valid instant after the gap.
- * - DST overlap (ambiguous): onAmbiguous "earlier" (default) picks the first
- *   occurrence, "later" the second, "reject" throws.
+ * Convert a wall-clock time to epoch ms. Gaps reject by default or shift
+ * forward by the gap duration; overlaps pick earlier/later or reject.
  */
 export function wallTimeToEpoch(
   wall: WallTimeParts,
@@ -203,16 +161,8 @@ export function wallTimeToEpoch(
   assertWallParts(wall);
   const base = wallAsUtcMs(wall);
   assertEpochMs(base, "wall time");
-
-  // Collect every offset the zone has near this wall time, then keep the
-  // candidate instants whose wall parts round-trip exactly. Offsets are
-  // gathered by fixed-point iteration from several starting guesses
-  // (offset-at-guess -> candidate = base - offset -> resample until stable),
-  // plus offsets sampled 1h either side of every collected candidate. The
-  // old fixed [-12h, +12h] sampling window missed the pre-transition offset
-  // for +12/+13 zones, whose true candidate lies base-13h..base-14h away.
+  const HOUR_MS = 3_600_000;
   const offsets = new Set<number>();
-  const HOUR_MS = 3600_000;
   for (const seed of [base - 14 * HOUR_MS, base, base + 12 * HOUR_MS]) {
     let guess = seed;
     const seenGuesses = new Set<number>();
@@ -238,12 +188,9 @@ export function wallTimeToEpoch(
     .map((off) => base - off * 60_000)
     .filter((candidate) => sameWall(wallPartsAt(candidate, timeZone), wall))
     .sort((a, b) => a - b);
-
   const first = candidates[0];
   if (first !== undefined) {
-    if (candidates.length === 1) {
-      return { epochMs: first, resolution: "exact" };
-    }
+    if (candidates.length === 1) return { epochMs: first, resolution: "exact" };
     if (onAmbiguous === "reject") {
       throw new Error(
         `Ambiguous local time ${JSON.stringify(wall)} in ${timeZone} (DST overlap)`,
@@ -256,8 +203,6 @@ export function wallTimeToEpoch(
         }
       : { epochMs: first, resolution: "ambiguous-earlier" };
   }
-
-  // No exact candidate: the wall time falls in a DST gap.
   if (onGap === "reject") {
     throw new Error(
       `Nonexistent local time ${JSON.stringify(wall)} in ${timeZone} (DST gap)`,
@@ -270,23 +215,14 @@ export function wallTimeToEpoch(
     )
     .sort((a, b) => a - b);
   const firstShifted = shifted[0];
-  if (firstShifted === undefined)
+  if (firstShifted === undefined) {
     throw new Error(
       `Cannot resolve local time ${JSON.stringify(wall)} in ${timeZone}`,
     );
+  }
   return { epochMs: firstShifted, resolution: "gap-shifted" };
 }
-
-/**
- * Epoch ms of local midnight containing `epochMs` in `timeZone`
- * (gap-shifted if midnight is skipped).
- *
- * On days where DST springs forward at midnight (e.g. America/Santiago
- * or Pacific/Havana), local midnight does not exist: the day starts at
- * 01:00 local instead (a 23-hour day), via gap-shift-forward.
- * Containment still holds, but consumers must not assume the start
- * wall hour is 0 on such days.
- */
+/** Local midnight containing `epochMs` (gap-shifted if midnight is skipped). */
 export function zonedDayStart(epochMs: number, timeZone: string): number {
   const w = wallPartsAt(epochMs, timeZone);
   return wallTimeToEpoch({ ...w, hour: 0, minute: 0, second: 0 }, timeZone, {
@@ -294,12 +230,7 @@ export function zonedDayStart(epochMs: number, timeZone: string): number {
     onAmbiguous: "earlier",
   }).epochMs;
 }
-
-/**
- * Calendar-day bounds [startMs, endMs) in `timeZone` for the day containing
- * `timestamp`. DST-aware: days can be 23/25 hours; a skipped midnight shifts
- * forward and consecutive days share the same boundary instant.
- */
+/** Calendar-day bounds [startMs, endMs) in `timeZone` (23/25-hour days possible). */
 export function zonedDayBounds(
   timeZone: string,
   timestamp: number,
@@ -322,12 +253,7 @@ export function zonedDayBounds(
   ).epochMs;
   return { startMs, endMs };
 }
-
-/**
- * Quiet-hours for an IANA zone: if `ts` is inside the local quiet window,
- * returns the instant the window ends (wall-clock anchored, DST-correct);
- * otherwise returns `ts`. Overnight windows wrap past midnight.
- */
+/** If `ts` is inside local quiet hours, return the window end; else return `ts`. */
 export function applyQuietHoursZoned(
   ts: number,
   quiet: { startMinuteOfDay: number; endMinuteOfDay: number; timeZone: string },
@@ -345,9 +271,7 @@ export function applyQuietHoursZoned(
   }
   const s = quiet.startMinuteOfDay;
   const e = quiet.endMinuteOfDay;
-  if (s === e) {
-    throw new Error("quiet hours start and end minutes must differ");
-  }
+  if (s === e) throw new Error("quiet hours start and end minutes must differ");
   const w = wallPartsAt(ts, quiet.timeZone);
   const minuteOfDay = w.hour * 60 + w.minute;
   const inQuiet =
@@ -355,15 +279,10 @@ export function applyQuietHoursZoned(
       ? minuteOfDay >= s && minuteOfDay < e
       : minuteOfDay >= s || minuteOfDay < e;
   if (!inQuiet) return ts;
-  // utcDateAt (setUTCFullYear) avoids Date.UTC's 0-99 -> 1900s trap.
   const endDate = utcDateAt(w.year, w.month, w.day);
   if (!(e > s) && minuteOfDay >= s)
     endDate.setUTCDate(endDate.getUTCDate() + 1);
-
-  // Resolve the quiet-hours end wall-clock time. During a DST fall-back
-  // overlap the end wall time occurs twice; "earlier" may already be in the
-  // past when `ts` lies in the second occurrence. Always pick the smallest
-  // valid instant strictly after `ts` (and never return a past timestamp).
+  // During fall-back overlaps, pick the smallest valid end strictly after `ts`.
   for (let dayOffset = 0; dayOffset <= 3; dayOffset++) {
     const date = new Date(endDate);
     date.setUTCDate(date.getUTCDate() + dayOffset);
@@ -388,20 +307,16 @@ export function applyQuietHoursZoned(
         // Ignore unresolvable candidate; the other resolution may work.
       }
     }
-    const future = candidates.filter((c) => c > ts).sort((a, b) => a - b);
-    const next = future[0];
+    const next = candidates.filter((c) => c > ts).sort((a, b) => a - b)[0];
     if (next !== undefined) return next;
   }
-  // Defensive fallback for pathological tzdata: never go backwards.
   return ts + 1;
 }
-
-interface RecurrenceGrid {
+type RecurrenceGrid = {
   firstWeekStart: number;
   firstMonthIndex: number;
   firstWall: WallTimeParts;
-}
-
+};
 function matchesMonthDay(
   pseudo: number,
   byMonthDay: ReadonlyArray<number>,
@@ -413,7 +328,6 @@ function matchesMonthDay(
     x > 0 ? day === x : day === daysInMonth + x + 1,
   );
 }
-
 function matchesOrdinal(
   pseudo: number,
   ordinals: ReadonlyArray<{ weekday: number; ordinal: number }> | undefined,
@@ -423,15 +337,14 @@ function matchesOrdinal(
   const weekday = d.getUTCDay();
   const day = d.getUTCDate();
   const daysInMonth = daysInMonthFor(d.getUTCFullYear(), d.getUTCMonth() + 1);
-  return ordinals.some((o) =>
-    o.weekday !== weekday
-      ? false
-      : o.ordinal > 0
+  return ordinals.some(
+    (o) =>
+      o.weekday === weekday &&
+      (o.ordinal > 0
         ? Math.ceil(day / 7) === o.ordinal
-        : Math.floor((daysInMonth - day) / 7) + 1 === -o.ordinal,
+        : Math.floor((daysInMonth - day) / 7) + 1 === -o.ordinal),
   );
 }
-
 function matchesRecurrenceDay(
   rule: RecurrenceRule,
   pseudo: number,
@@ -462,7 +375,6 @@ function matchesRecurrenceDay(
     matchesDay
   );
 }
-
 function resolveOccurrenceStart(
   dateParts: { year: number; month: number; day: number },
   firstWall: WallTimeParts,
@@ -478,10 +390,7 @@ function resolveOccurrenceStart(
     minute: firstWall.minute,
     second: firstWall.second,
   };
-  // Fold-aware anchor: on the first day the generated wall is the anchor
-  // wall itself, so preserve firstStartTime exactly. Recomputing it via
-  // the earlier fold would silently drop a later-fold anchor (its epoch
-  // is < firstStartTime) on the first occurrence.
+  // Preserve firstStartTime exactly on the anchor day (keeps later-fold anchors).
   return sameWall(generatedWall, firstWall)
     ? firstStartTime
     : wallTimeToEpoch(generatedWall, timeZone, {
@@ -489,23 +398,11 @@ function resolveOccurrenceStart(
         onAmbiguous: "earlier",
       }).epochMs + msRemainder;
 }
-
 /**
- * Recurrence expansion anchored to wall-clock time in an IANA zone:
- * a 09:00 weekly event stays at 09:00 local across DST transitions.
- * Occurrences in a DST gap shift forward by the gap duration, preserving
- * the minutes past the gap start (see wallTimeToEpoch); ambiguous times
- * use the earlier instant, except that the first occurrence preserves
- * `firstStartTime` exactly when its generated wall equals the anchor wall
- * (so a later-fold anchor is kept, not reduced to the earlier fold).
- * Duration is anchored as elapsed time (`firstEndTime - firstStartTime`):
- * each occurrence ends `start + duration` in absolute ms, so an event
- * spanning a transition can end at a different wall time than its first
- * occurrence (e.g. daily 01:00-03:00 in America/New_York ends at 04:00
- * wall on the spring-forward day). `exdates` are epoch-ms occurrence
- * starts (post-conversion); an exdate equal to an occurrence start or to
- * that start minus the anchor's millisecond remainder also excludes it.
- * Semantics mirror the fixed-offset recurrence kernel (count before exdates).
+ * Expand a recurrence anchored to wall-clock time in an IANA zone. Gaps shift
+ * forward; ambiguous times use the earlier instant except the exact anchor.
+ * Durations are elapsed time; exdates match occurrence starts (or start minus
+ * the anchor millisecond remainder). Count applies before exdates.
  */
 export function expandRecurrenceZoned(args: {
   rule: RecurrenceRule;
@@ -522,13 +419,9 @@ export function expandRecurrenceZoned(args: {
   if (!isValidWindow({ startTime: firstStartTime, endTime: firstEndTime })) {
     throw new Error("first window must satisfy start < end");
   }
-  // Share the exact rule validation with validateRecurrenceRule (freq enum,
-  // duplicates, non-empty byMonth/byMonthDay, finite until, positive
-  // maxOccurrences) so both recurrence kernels fail closed identically.
   validateRecurrenceRule(rule);
-  if (args.rangeStart !== undefined) {
+  if (args.rangeStart !== undefined)
     assertEpochMs(args.rangeStart, "rangeStart");
-  }
   if (args.rangeEndExclusive !== undefined) {
     assertEpochMs(args.rangeEndExclusive, "rangeEndExclusive");
   }
@@ -548,12 +441,13 @@ export function expandRecurrenceZoned(args: {
   const msRemainder = ((firstStartTime % 1000) + 1000) % 1000;
   const firstDate = utcDateAt(firstWall.year, firstWall.month, firstWall.day);
   const firstDayPseudo = firstDate.getTime();
-  const firstWeekStart = firstDayPseudo - firstDate.getUTCDay() * MS_PER_DAY;
-  const firstMonthIndex = firstWall.year * 12 + (firstWall.month - 1);
-  const grid: RecurrenceGrid = { firstWeekStart, firstMonthIndex, firstWall };
+  const grid: RecurrenceGrid = {
+    firstWeekStart: firstDayPseudo - firstDate.getUTCDay() * MS_PER_DAY,
+    firstMonthIndex: firstWall.year * 12 + (firstWall.month - 1),
+    firstWall,
+  };
   const exdates = new Set(rule.exdates ?? []);
   const seenStarts = new Set<number>();
-
   const results: TimeWindow[] = [];
   let generated = 0;
   let terminated = false;
@@ -592,14 +486,10 @@ export function expandRecurrenceZoned(args: {
       terminated = true;
       break;
     }
-    // IANA zones can skip a wall date (e.g. Pacific/Apia 2011-12-30); the
-    // gap-shifted epoch collides with the next day's slot. Dedupe by instant
-    // so a collision never yields duplicate starts or consumes a count slot.
+    // Zones can skip a wall date (Pacific/Apia 2011-12-30); dedupe collisions.
     if (seenStarts.has(epoch)) continue;
     seenStarts.add(epoch);
     generated++;
-    // Tolerate millisecond trap: occurrences carry msRemainder, but an
-    // exdate built from wallTimeToEpoch is second-precision (.000).
     if (exdates.has(epoch) || exdates.has(epoch - msRemainder)) continue;
     const occ = { startTime: epoch, endTime: epoch + duration };
     if (args.rangeStart !== undefined && occ.endTime <= args.rangeStart)
@@ -607,8 +497,9 @@ export function expandRecurrenceZoned(args: {
     if (
       args.rangeEndExclusive !== undefined &&
       occ.startTime >= args.rangeEndExclusive
-    )
+    ) {
       continue;
+    }
     results.push(occ);
     if (results.length > maxOccurrences) {
       throw new Error(`Recurrence exceeds maxOccurrences (${maxOccurrences})`);
@@ -619,10 +510,8 @@ export function expandRecurrenceZoned(args: {
       "Recurrence horizon exceeded (20,000 days) — supply count, until, or rangeEndExclusive",
     );
   }
-  results.sort((a, b) => a.startTime - b.startTime);
-  return results;
+  return results.sort((a, b) => a.startTime - b.startTime);
 }
-
 export function zonedDayKey(epochMs: number, timeZone: string): string {
   const w = wallPartsAt(epochMs, timeZone);
   const pad = (n: number) => String(n).padStart(2, "0");

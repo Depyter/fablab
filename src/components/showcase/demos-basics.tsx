@@ -50,47 +50,49 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { BOOKING_TYPE_COLORS } from "@/lib/type-colors";
 
+const TYPE_COLOR_ENTRIES = Object.values(BOOKING_TYPE_COLORS);
+const FABRICATION_BADGE = BOOKING_TYPE_COLORS.fabrication.badgeClassName;
+
+const BUTTON_VARIANTS = [
+  ["Outline", "outline", true, null],
+  ["Secondary", "secondary", false, null],
+  ["Ghost", "ghost", false, null],
+  ["Destructive", "destructive", false, Trash2],
+  ["Link variant", "link", false, null],
+] as const;
+
+const BUTTON_SIZES = [
+  ["xs", "outline", "Extra small", null, null],
+  ["sm", "outline", "Small", null, null],
+  ["default", "default", "Default size", null, null],
+  ["lg", "secondary", "Large", null, null],
+  ["icon", "outline", null, Plus, "Add"],
+  ["icon-xs", "outline", null, Plus, "Add small"],
+  ["icon-sm", "default", null, Star, "Star small"],
+  ["icon-lg", "outline", null, Search, "Search large"],
+] as const;
+
 export function ButtonDemo() {
   const [clicks, setClicks] = useState(0);
+  const bump = () => setClicks((c) => c + 1);
   return (
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center gap-3">
-        <Button onClick={() => setClicks((c) => c + 1)}>
-          Default ({clicks})
-        </Button>
-        <Button variant="outline" onClick={() => setClicks((c) => c + 1)}>
-          Outline
-        </Button>
-        <Button variant="secondary">Secondary</Button>
-        <Button variant="ghost">Ghost</Button>
-        <Button variant="destructive">
-          <Trash2 /> Destructive
-        </Button>
-        <Button variant="link">Link variant</Button>
+        <Button onClick={bump}>Default ({clicks})</Button>
+        {BUTTON_VARIANTS.map(([l, v, c, I]) => (
+          <Button key={l} variant={v} onClick={c ? bump : undefined}>
+            {I ? <I /> : null}
+            {l}
+          </Button>
+        ))}
       </div>
       <div className="flex flex-wrap items-center gap-3">
-        <Button size="xs" variant="outline">
-          Extra small
-        </Button>
-        <Button size="sm" variant="outline">
-          Small
-        </Button>
-        <Button>Default size</Button>
-        <Button size="lg" variant="secondary">
-          Large
-        </Button>
-        <Button size="icon" variant="outline" aria-label="Add">
-          <Plus />
-        </Button>
-        <Button size="icon-xs" variant="outline" aria-label="Add small">
-          <Plus />
-        </Button>
-        <Button size="icon-sm" aria-label="Star small">
-          <Star />
-        </Button>
-        <Button size="icon-lg" variant="outline" aria-label="Search large">
-          <Search />
-        </Button>
+        {BUTTON_SIZES.map(([s, v, l, I, a]) => (
+          <Button key={s} size={s} variant={v} aria-label={a ?? undefined}>
+            {I ? <I /> : null}
+            {l}
+          </Button>
+        ))}
       </div>
       <div className="flex flex-wrap items-center gap-3">
         <Button disabled>Disabled</Button>
@@ -105,7 +107,11 @@ export function ButtonDemo() {
   );
 }
 
-const TYPE_COLOR_ENTRIES = Object.values(BOOKING_TYPE_COLORS);
+const STATUS_BADGES = [
+  ["Money to verify", "fabrication"],
+  ["Expiring hold", "workshop"],
+  ["Workshop", "resource_booking"],
+] as const;
 
 export function BadgeDemo() {
   return (
@@ -133,65 +139,50 @@ export function BadgeDemo() {
         ))}
       </div>
       <div className="flex flex-wrap items-center gap-3">
-        <Badge
-          variant="outline"
-          className={BOOKING_TYPE_COLORS.fabrication.badgeClassName}
-        >
-          Money to verify
-        </Badge>
-        <Badge
-          variant="outline"
-          className={BOOKING_TYPE_COLORS.workshop.badgeClassName}
-        >
-          Expiring hold
-        </Badge>
-        <Badge
-          variant="outline"
-          className={BOOKING_TYPE_COLORS.resource_booking.badgeClassName}
-        >
-          Workshop
-        </Badge>
+        {STATUS_BADGES.map(([l, c]) => (
+          <Badge
+            key={l}
+            variant="outline"
+            className={BOOKING_TYPE_COLORS[c].badgeClassName}
+          >
+            {l}
+          </Badge>
+        ))}
         <Badge variant="default">Needs retry</Badge>
       </div>
     </div>
   );
 }
 
+const AVATARS = [
+  ["SM", "sm", "bg-primary text-primary-foreground", false],
+  ["JD", "default", undefined, true],
+  ["LG", "lg", "bg-secondary text-secondary-foreground", false],
+] as const;
+
+const AVATAR_GROUP = [
+  ["AB", "bg-muted text-muted-foreground"],
+  ["CD", "bg-primary/10 text-primary"],
+  ["EF", "bg-foreground text-background"],
+] as const;
+
 export function AvatarDemo() {
   return (
     <div className="flex flex-wrap items-center gap-8">
       <div className="flex items-center gap-3">
-        <Avatar size="sm">
-          <AvatarFallback className="bg-primary text-primary-foreground">
-            SM
-          </AvatarFallback>
-        </Avatar>
-        <Avatar>
-          <AvatarFallback>JD</AvatarFallback>
-          <AvatarBadge />
-        </Avatar>
-        <Avatar size="lg">
-          <AvatarFallback className="bg-secondary text-secondary-foreground">
-            LG
-          </AvatarFallback>
-        </Avatar>
+        {AVATARS.map(([initials, size, className, badge]) => (
+          <Avatar key={initials} size={size}>
+            <AvatarFallback className={className}>{initials}</AvatarFallback>
+            {badge ? <AvatarBadge /> : null}
+          </Avatar>
+        ))}
       </div>
       <AvatarGroup>
-        <Avatar>
-          <AvatarFallback className="bg-muted text-muted-foreground">
-            AB
-          </AvatarFallback>
-        </Avatar>
-        <Avatar>
-          <AvatarFallback className="bg-primary/10 text-primary">
-            CD
-          </AvatarFallback>
-        </Avatar>
-        <Avatar>
-          <AvatarFallback className="bg-foreground text-background">
-            EF
-          </AvatarFallback>
-        </Avatar>
+        {AVATAR_GROUP.map(([initials, className]) => (
+          <Avatar key={initials}>
+            <AvatarFallback className={className}>{initials}</AvatarFallback>
+          </Avatar>
+        ))}
         <AvatarGroupCount>+3</AvatarGroupCount>
       </AvatarGroup>
       <p className="text-sm text-muted-foreground">
@@ -210,10 +201,7 @@ export function CardDemo() {
           Full Card composition: header, description, action, content, footer.
         </CardDescription>
         <CardAction>
-          <Badge
-            variant="outline"
-            className={BOOKING_TYPE_COLORS.fabrication.badgeClassName}
-          >
+          <Badge variant="outline" className={FABRICATION_BADGE}>
             Fabrication
           </Badge>
         </CardAction>
@@ -388,6 +376,13 @@ export function InputGroupDemo() {
   );
 }
 
+const MATERIALS = [
+  ["plywood", "Plywood", false],
+  ["acrylic", "Acrylic", false],
+  ["mdf", "MDF", false],
+  ["cardstock", "Cardstock (out of stock)", true],
+] as const;
+
 export function SelectDemo() {
   const [value, setValue] = useState<string | undefined>(undefined);
   return (
@@ -400,12 +395,11 @@ export function SelectDemo() {
         <SelectContent>
           <SelectGroup>
             <SelectLabel>Sheet goods</SelectLabel>
-            <SelectItem value="plywood">Plywood</SelectItem>
-            <SelectItem value="acrylic">Acrylic</SelectItem>
-            <SelectItem value="mdf">MDF</SelectItem>
-            <SelectItem value="cardstock" disabled>
-              Cardstock (out of stock)
-            </SelectItem>
+            {MATERIALS.map(([k, l, d]) => (
+              <SelectItem key={k} value={k} disabled={d || undefined}>
+                {l}
+              </SelectItem>
+            ))}
           </SelectGroup>
         </SelectContent>
       </Select>
@@ -417,37 +411,37 @@ export function SelectDemo() {
 }
 
 const RADIO_OPTIONS = [
-  { value: "standard", label: "Standard", hint: "Queue in order" },
-  { value: "rush", label: "Rush", hint: "Priority, +50%" },
-  { value: "prototype", label: "Prototype", hint: "Test fits only" },
-];
+  ["standard", "Standard", "Queue in order"],
+  ["rush", "Rush", "Priority, +50%"],
+  ["prototype", "Prototype", "Test fits only"],
+] as const;
 
 export function RadioGroupDemo() {
   const [value, setValue] = useState("standard");
   return (
     <div className="grid max-w-xs gap-3">
       <RadioGroup value={value} onValueChange={setValue} className="gap-3">
-        {RADIO_OPTIONS.map((option) => (
-          <div key={option.value} className="flex min-h-11 items-start gap-3">
+        {RADIO_OPTIONS.map(([value, label, hint]) => (
+          <div key={value} className="flex min-h-11 items-start gap-3">
             <RadioGroupItem
-              value={option.value}
-              id={`radio-${option.value}`}
-              aria-labelledby={`radio-label-${option.value}`}
-              aria-describedby={`radio-hint-${option.value}`}
+              value={value}
+              id={`radio-${value}`}
+              aria-labelledby={`radio-label-${value}`}
+              aria-describedby={`radio-hint-${value}`}
             />
             <div className="grid gap-0.5">
               <Label
-                id={`radio-label-${option.value}`}
-                htmlFor={`radio-${option.value}`}
+                id={`radio-label-${value}`}
+                htmlFor={`radio-${value}`}
                 className="cursor-pointer"
               >
-                {option.label}
+                {label}
               </Label>
               <p
-                id={`radio-hint-${option.value}`}
+                id={`radio-hint-${value}`}
                 className="text-sm text-muted-foreground"
               >
-                {option.hint}
+                {hint}
               </p>
             </div>
           </div>

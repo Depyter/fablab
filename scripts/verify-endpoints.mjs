@@ -1,38 +1,39 @@
 #!/usr/bin/env node
-// Standalone fast CLI gate verifying 1:1 parity across:
-//   1. Generated Convex public API (convex/_generated/api.d.ts via TS TypeChecker)
-//   2. Source-level client wrapper exports (convex/**/*.ts via TS AST)
-//   3. Curated authorization contract (test/authMatrixContract.ts)
-//   4. Runtime auth-matrix coverage (test/authMatrix.test.ts) & code references
-//
-// Run via: `node scripts/verify-endpoints.mjs` (or `bun run verify:endpoints`).
+// Fast parity gate across convex/_generated/api.d.ts, source wrapper exports,
+// test/authMatrixContract.ts, and runtime matrix/code references.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(__dirname, "..");
-
-const CLIENT_WRAPPERS = new Set([
-  "authzQuery",
-  "authzMutation",
-  "authzAction",
-  "publicQuery",
-]);
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CLIENT_WRAPPERS = new Set(
+  "authzQuery authzMutation authzAction publicQuery".split(" "),
+);
 const RAW_WRAPPERS = new Set(["query", "mutation", "action"]);
 const ALLOWED_RAW_TRIGGERS = new Map([
   ["auth.ts", new Set(["onCreate", "onDelete", "onUpdate"])],
 ]);
 const IGNORED_CONVEX_DIRS = new Set(["_generated", "betterAuth"]);
 const IGNORED_CONVEX_FILES = new Set(["lib/authz.ts"]);
-
 const errors = [];
-
-function fail(message) {
-  errors.push(message);
-}
-
+const fail = (message) => void errors.push(message);
+const failIf = (condition, message) => condition && fail(message);
+const anyKind = (node, predicates) => predicates.some((p) => p(node));
+const UNWRAP = [
+  ts.isParenthesizedExpression,
+  ts.isAsExpression,
+  ts.isSatisfiesExpression,
+  ts.isNonNullExpression,
+  ts.isTypeAssertionExpression,
+];
+const DECLS = [
+  ts.isFunctionDeclaration,
+  ts.isClassDeclaration,
+  ts.isInterfaceDeclaration,
+  ts.isTypeAliasDeclaration,
+  ts.isEnumDeclaration,
+];
 const EMPTY_CONTRACT_MODULE = Object.freeze({
   AUTH_MATRIX_CONTRACT: {},
   AUTH_TIERS: [],
@@ -40,55 +41,53 @@ const EMPTY_CONTRACT_MODULE = Object.freeze({
   compareCodePoints: (a, b) => (a < b ? -1 : a > b ? 1 : 0),
 });
 
-// Load test/authMatrixContract.ts without relying on Node's experimental
-// TypeScript loader (Node 22.6+ only / version-gated). Transpiling to
-// CommonJS and evaluating the dependency-free module in-process works
-// identically on Node 18/20/22/24 and Bun.
+// Transpile the dependency-free contract to CommonJS and evaluate in-process
+// so verification works identically on Node 18/20/22/24 and Bun.
 function loadAuthMatrixContract() {
-  const contractPath = path.join(REPO_ROOT, "test/authMatrixContract.ts");
+  const contractPath = path.join(ROOT, "test/authMatrixContract.ts");
   if (!existsSync(contractPath)) {
     fail("test/authMatrixContract.ts does not exist");
     return EMPTY_CONTRACT_MODULE;
   }
-  const sourceText = readFileSync(contractPath, "utf8");
-  const transpiled = ts.transpileModule(sourceText, {
-    fileName: contractPath,
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2020,
-      esModuleInterop: true,
-    },
-  });
-  const exportsObject = {};
-  const moduleObject = { exports: exportsObject };
+  const compilerOptions = {
+    module: ts.ModuleKind.CommonJS,
+    target: ts.ScriptTarget.ES2020,
+    esModuleInterop: true,
+  };
+  const { outputText } = ts.transpileModule(
+    readFileSync(contractPath, "utf8"),
+    { fileName: contractPath, compilerOptions },
+  );
+  const mod = { exports: {} };
   try {
-    const evaluate = new Function(
-      "exports",
-      "module",
-      "require",
-      transpiled.outputText,
+    new Function("exports", "module", "require", outputText)(
+      mod.exports,
+      mod,
+      () => {
+        throw new Error("contract must remain dependency-free");
+      },
     );
-    evaluate(exportsObject, moduleObject, () => {
-      throw new Error("test/authMatrixContract.ts must remain dependency-free");
-    });
   } catch (error) {
     fail(
-      `failed to evaluate test/authMatrixContract.ts: ${error instanceof Error ? error.message : String(error)}`,
+      `failed to evaluate authMatrixContract: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  const mod = moduleObject.exports;
-  if (
-    !mod ||
-    typeof mod !== "object" ||
-    !mod.AUTH_MATRIX_CONTRACT ||
-    !mod.AUTH_TIERS ||
-    !mod.PUBLIC_ENDPOINT_ALLOWLIST ||
-    typeof mod.compareCodePoints !== "function"
-  ) {
+  const out = mod.exports;
+  const keys = [
+    "AUTH_MATRIX_CONTRACT",
+    "AUTH_TIERS",
+    "PUBLIC_ENDPOINT_ALLOWLIST",
+  ];
+  const ok =
+    typeof out === "object" &&
+    out !== null &&
+    keys.every((k) => Boolean(out[k])) &&
+    typeof out.compareCodePoints === "function";
+  if (!ok) {
     fail("failed to load expected exports from test/authMatrixContract.ts");
     return EMPTY_CONTRACT_MODULE;
   }
-  return mod;
+  return out;
 }
 
 const {
@@ -98,147 +97,115 @@ const {
   PUBLIC_ENDPOINT_ALLOWLIST,
 } = loadAuthMatrixContract();
 
+function parseFile(file) {
+  return ts.createSourceFile(
+    file,
+    readFileSync(file, "utf8"),
+    ts.ScriptTarget.Latest,
+    true,
+    file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+  );
+}
+const collator = (a, b) => compareCodePoints(a.name, b.name);
+const sorted = (items) =>
+  JSON.stringify(items) === JSON.stringify([...items].sort(compareCodePoints));
+
 function walkFiles(dir, predicate) {
   if (!existsSync(dir)) return [];
-  const results = [];
-  const visit = (current) => {
-    const entries = readdirSync(current, { withFileTypes: true }).sort((a, b) =>
-      compareCodePoints(a.name, b.name),
-    );
-    for (const entry of entries) {
-      const full = path.join(current, entry.name);
-      if (entry.isDirectory()) {
-        if (
-          current === path.join(REPO_ROOT, "convex") &&
-          IGNORED_CONVEX_DIRS.has(entry.name)
-        ) {
-          continue;
-        }
-        if (entry.name === "node_modules" || entry.name === "_generated") {
-          continue;
-        }
-        visit(full);
-      } else if (entry.isFile() && predicate(full)) {
-        results.push(full);
-      }
-    }
-  };
-  visit(dir);
-  return results;
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true }).sort(
+    collator,
+  )) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const skip =
+        entry.name === "node_modules" ||
+        entry.name === "_generated" ||
+        (dir === path.join(ROOT, "convex") &&
+          IGNORED_CONVEX_DIRS.has(entry.name));
+      if (!skip) out.push(...walkFiles(full, predicate));
+    } else if (entry.isFile() && predicate(full)) out.push(full);
+  }
+  return out;
 }
 
 // --- 1. Walk convex/_generated/api.d.ts via TS TypeChecker ---
 
 function deriveTypedPublicInventory() {
-  const apiDtsPath = path.join(REPO_ROOT, "convex/_generated/api.d.ts");
-  if (!existsSync(apiDtsPath)) {
-    fail("convex/_generated/api.d.ts does not exist");
+  const abort = (message) => {
+    fail(message);
     return [];
-  }
+  };
+  const apiDtsPath = path.join(ROOT, "convex/_generated/api.d.ts");
+  if (!existsSync(apiDtsPath))
+    return abort("convex/_generated/api.d.ts missing");
   const configPath = ts.findConfigFile(
-    REPO_ROOT,
+    ROOT,
     ts.sys.fileExists,
     "tsconfig.json",
   );
-  if (!configPath) {
-    fail("tsconfig.json not found");
-    return [];
-  }
+  if (!configPath) return abort("tsconfig.json not found");
   const configFile = ts.readConfigFile(configPath, ts.sys.readFile);
   if (configFile.error) {
-    fail(`tsconfig.json parse error: ${configFile.error.messageText}`);
-    return [];
+    return abort(`tsconfig.json parse error: ${configFile.error.messageText}`);
   }
-  const parsed = ts.parseJsonConfigFileContent(
-    configFile.config,
-    ts.sys,
-    REPO_ROOT,
-  );
-  const program = ts.createProgram([apiDtsPath], {
-    ...parsed.options,
+  const parsed = ts.parseJsonConfigFileContent(configFile.config, ts.sys, ROOT);
+  const options = parsed.options;
+  Object.assign(options, {
     noEmit: true,
     incremental: false,
     skipLibCheck: true,
   });
+  const program = ts.createProgram([apiDtsPath], options);
   const checker = program.getTypeChecker();
   const sourceFile = program.getSourceFile(apiDtsPath);
-  if (!sourceFile) {
-    fail("convex/_generated/api.d.ts missing from TS program");
-    return [];
-  }
-
+  if (!sourceFile)
+    return abort("convex/_generated/api.d.ts missing from TS program");
   let apiDecl;
+  const isApi = (node) =>
+    ts.isVariableDeclaration(node) &&
+    ts.isIdentifier(node.name) &&
+    node.name.text === "api";
   const findApi = (node) => {
-    if (
-      ts.isVariableDeclaration(node) &&
-      ts.isIdentifier(node.name) &&
-      node.name.text === "api"
-    ) {
-      apiDecl = node;
-    }
-    ts.forEachChild(node, findApi);
+    if (isApi(node)) apiDecl = node;
+    else ts.forEachChild(node, findApi);
   };
   findApi(sourceFile);
-  if (!apiDecl) {
-    fail("exported `api` constant not found in convex/_generated/api.d.ts");
-    return [];
-  }
-
+  if (!apiDecl) return abort("exported api constant not found in api.d.ts");
+  const text = (arg) =>
+    typeof arg.value === "string" ? arg.value : checker.typeToString(arg);
   const classify = (type) => {
-    const aliasName = type.aliasSymbol?.getName();
-    if (
-      aliasName === "FunctionReference" ||
-      aliasName === "FunctionReference_future"
-    ) {
-      const [kindArg, visArg] = type.aliasTypeArguments ?? [];
-      if (kindArg && visArg) {
-        const kind =
-          typeof kindArg.value === "string"
-            ? kindArg.value
-            : checker.typeToString(kindArg);
-        const visibility =
-          typeof visArg.value === "string"
-            ? visArg.value
-            : checker.typeToString(visArg);
-        return { kind, visibility };
-      }
+    const name = type.aliasSymbol?.getName();
+    if (name === "FunctionReference" || name === "FunctionReference_future") {
+      const [kind, vis] = type.aliasTypeArguments ?? [];
+      if (kind && vis) return { kind: text(kind), visibility: text(vis) };
     }
-    const rendered = checker.typeToString(type);
     const match =
       /^FunctionReference(?:_future)?<"(query|mutation|action)",\s*"(public|internal)"/.exec(
-        rendered,
+        checker.typeToString(type),
       );
-    if (match?.[1] && match[2]) {
-      return { kind: match[1], visibility: match[2] };
-    }
-    return null;
+    return match?.[1] && match[2]
+      ? { kind: match[1], visibility: match[2] }
+      : null;
   };
-
   const endpoints = [];
   const walk = (type, prefix, depth) => {
-    if (depth > 8) {
-      fail(`api.${prefix}: exceeded max module depth`);
-      return;
-    }
+    if (depth > 8) return fail(`api.${prefix}: exceeded max module depth`);
     for (const prop of checker.getPropertiesOfType(type)) {
       const name = prop.getName();
       if (name.startsWith("__")) continue;
       const propType = checker.getTypeOfSymbolAtLocation(prop, apiDecl);
-      const ref = prefix === "" ? `api.${name}` : `api.${prefix}.${name}`;
+      const pathName = prefix ? `${prefix}.${name}` : name;
       const info = classify(propType);
-      if (info) {
-        if (info.visibility === "public") {
-          endpoints.push({ ref, kind: info.kind });
-        } else {
-          fail(`public api exposes non-public ref: ${ref}`);
-        }
+      if (!info) {
+        if (checker.typeToString(propType).startsWith("{"))
+          walk(propType, pathName, depth + 1);
+        else fail(`unclassified property on generated api: api.${pathName}`);
         continue;
       }
-      if (checker.typeToString(propType).startsWith("{")) {
-        walk(propType, prefix === "" ? name : `${prefix}.${name}`, depth + 1);
-      } else {
-        fail(`unclassified property on generated api: ${ref}`);
-      }
+      if (info.visibility === "public")
+        endpoints.push({ ref: `api.${pathName}`, kind: info.kind });
+      else fail(`public api exposes non-public ref: api.${pathName}`);
     }
   };
   walk(checker.getTypeAtLocation(apiDecl), "", 0);
@@ -248,659 +215,412 @@ function deriveTypedPublicInventory() {
 
 // --- 2. AST scan convex/**/*.ts for wrapper exports & forbidden raw exports ---
 
-function lineOf(sf, node) {
-  return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
-}
-
-function hasExportModifier(node) {
-  return (
-    ts.canHaveModifiers(node) &&
-    (ts
-      .getModifiers(node)
-      ?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ??
-      false)
+const SAFE_CLASS = { kind: "safe" };
+const UNVERIFIED_CLASS = { kind: "unverified" };
+const MAX_EXPR_DEPTH = 12;
+const lineOf = (sf, node) =>
+  sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+const hasExportModifier = (node) =>
+  ts.canHaveModifiers(node) &&
+  Boolean(
+    ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword),
   );
-}
 
 function unwrapExpr(rawExpr) {
   let expr = rawExpr;
-  while (
-    ts.isParenthesizedExpression(expr) ||
-    ts.isAsExpression(expr) ||
-    ts.isSatisfiesExpression(expr) ||
-    ts.isNonNullExpression(expr) ||
-    ts.isTypeAssertionExpression(expr)
-  ) {
-    expr = expr.expression;
-  }
+  while (anyKind(expr, UNWRAP)) expr = expr.expression;
   return expr;
 }
 
 function propertyNameOfExpr(rawExpr) {
   const expr = unwrapExpr(rawExpr);
   if (ts.isPropertyAccessExpression(expr)) return expr.name.text;
-  if (
-    ts.isElementAccessExpression(expr) &&
-    expr.argumentExpression !== undefined &&
-    ts.isStringLiteralLike(expr.argumentExpression)
-  ) {
-    return expr.argumentExpression.text;
-  }
-  return null;
+  const arg = ts.isElementAccessExpression(expr)
+    ? expr.argumentExpression
+    : null;
+  return arg && ts.isStringLiteralLike(arg) ? arg.text : null;
 }
 
-function bindingKeyName(nameNode) {
-  if (!nameNode) return null;
-  if (
-    ts.isIdentifier(nameNode) ||
-    ts.isStringLiteralLike(nameNode) ||
-    ts.isNumericLiteral(nameNode)
-  ) {
-    return nameNode.text;
-  }
-  return null;
-}
+const ARG_NODES = [ts.isPropertyAssignment, ts.isShorthandPropertyAssignment];
+const HANDLER_NODES = [ts.isPropertyAssignment, ts.isMethodDeclaration];
+const ENDPOINT_KINDS = new Set(["raw", "client", "component"]);
+const keyName = (node) =>
+  node &&
+  (ts.isIdentifier(node) ||
+    ts.isStringLiteralLike(node) ||
+    ts.isNumericLiteral(node))
+    ? node.text
+    : null;
 
-function callCalleeName(expr) {
-  const call = unwrapExpr(expr);
-  if (!ts.isCallExpression(call)) return null;
-  const callee = unwrapExpr(call.expression);
-  if (ts.isIdentifier(callee)) return callee.text;
-  return propertyNameOfExpr(callee);
-}
-
-const SAFE_CLASS = { kind: "safe" };
-const UNVERIFIED_CLASS = { kind: "unverified" };
-const MAX_EXPR_DEPTH = 12;
-
-function wrapperClassForName(name) {
+function wrapperClass(name) {
   if (RAW_WRAPPERS.has(name)) return { kind: "raw-fn", name };
   if (CLIENT_WRAPPERS.has(name)) return { kind: "client-fn", name };
-  if (name === "clientApi" || name === "triggersApi") {
-    return { kind: "component-fn", name };
-  }
-  return null;
+  return name === "clientApi" || name === "triggersApi"
+    ? { kind: "component-fn", name }
+    : null;
 }
 
 function classifyExpr(rawExpr, bindings, depth = 0) {
   if (depth > MAX_EXPR_DEPTH) {
-    fail(
-      `expression nesting exceeded max depth (${MAX_EXPR_DEPTH}) while classifying wrapper usage`,
-    );
+    fail(`expression nesting exceeded max depth (${MAX_EXPR_DEPTH})`);
     return UNVERIFIED_CLASS;
   }
   const expr = unwrapExpr(rawExpr);
-  if (ts.isIdentifier(expr)) {
-    return (
-      bindings.get(expr.text) ?? wrapperClassForName(expr.text) ?? SAFE_CLASS
-    );
-  }
+  if (ts.isIdentifier(expr))
+    return bindings.get(expr.text) ?? wrapperClass(expr.text) ?? SAFE_CLASS;
   if (
     ts.isPropertyAccessExpression(expr) ||
     ts.isElementAccessExpression(expr)
   ) {
     const prop = propertyNameOfExpr(expr);
     if (prop === null) return SAFE_CLASS;
-    if (prop === "clientApi" || prop === "triggersApi") {
+    if (prop === "clientApi" || prop === "triggersApi")
       return { kind: "component-fn", name: prop };
-    }
     const base = classifyExpr(expr.expression, bindings, depth + 1);
-    if (base.kind === "component") {
-      return { kind: "component", component: base.component, member: prop };
-    }
+    if (base.kind === "component") return { ...base, member: prop };
     if (base.kind === "raw-fn" || base.kind === "client-fn") return base;
-    if (base.kind === "unverified") return UNVERIFIED_CLASS;
-    return SAFE_CLASS;
+    return base.kind === "unverified" ? UNVERIFIED_CLASS : SAFE_CLASS;
   }
-  if (ts.isCallExpression(expr)) {
-    const calleeClass = classifyExpr(expr.expression, bindings, depth + 1);
-    if (calleeClass.kind === "raw-fn") {
-      return { kind: "raw", callee: calleeClass.name };
-    }
-    if (calleeClass.kind === "client-fn") {
-      return { kind: "client", wrapper: calleeClass.name, callNode: expr };
-    }
-    if (calleeClass.kind === "component-fn") {
-      return { kind: "component", component: calleeClass.name };
-    }
-    if (calleeClass.kind === "component") return calleeClass;
-    if (calleeClass.kind === "unverified") return UNVERIFIED_CLASS;
-    const name = callCalleeName(expr);
-    if (name !== null) {
-      if (CLIENT_WRAPPERS.has(name)) {
-        return { kind: "client", wrapper: name, callNode: expr };
-      }
-      if (RAW_WRAPPERS.has(name)) return { kind: "raw", callee: name };
-    }
-    return SAFE_CLASS;
-  }
-  return SAFE_CLASS;
+  if (!ts.isCallExpression(expr)) return SAFE_CLASS;
+  const cls = classifyExpr(expr.expression, bindings, depth + 1);
+  if (cls.kind === "raw-fn") return { kind: "raw", callee: cls.name };
+  if (cls.kind === "client-fn")
+    return { kind: "client", wrapper: cls.name, callNode: expr };
+  if (cls.kind === "component-fn")
+    return { kind: "component", component: cls.name };
+  if (cls.kind === "component" || cls.kind === "unverified") return cls;
+  const callee = unwrapExpr(expr.expression);
+  const name = ts.isIdentifier(callee)
+    ? callee.text
+    : propertyNameOfExpr(callee);
+  if (name === null) return SAFE_CLASS;
+  if (CLIENT_WRAPPERS.has(name))
+    return { kind: "client", wrapper: name, callNode: expr };
+  return RAW_WRAPPERS.has(name) ? { kind: "raw", callee: name } : SAFE_CLASS;
+}
+
+function visitAst(node, visitor) {
+  visitor(node);
+  ts.forEachChild(node, (child) => visitAst(child, visitor));
 }
 
 function validateClientEndpointCall(ref, wrapper, callNode, file, sf) {
+  const at = (node) => `${ref} (${file}:${lineOf(sf, node)}): ${wrapper}`;
   if (!callNode || !ts.isCallExpression(callNode)) {
-    fail(
-      `${ref} (${file}): ${wrapper} export must be a direct call expression`,
-    );
-    return;
+    return fail(`${ref} (${file}): ${wrapper} must be a direct call`);
   }
-  const firstArg = callNode.arguments[0]
-    ? unwrapExpr(callNode.arguments[0])
-    : null;
-  if (!firstArg || !ts.isObjectLiteralExpression(firstArg)) {
-    fail(
-      `${ref} (${file}:${lineOf(sf, callNode)}): ${wrapper} must use object syntax { args, handler }`,
-    );
-    return;
+  const arg = callNode.arguments[0] ? unwrapExpr(callNode.arguments[0]) : null;
+  if (!arg || !ts.isObjectLiteralExpression(arg)) {
+    return fail(`${at(callNode)} must use object syntax { args, handler }`);
   }
-  let hasArgs = false;
-  let handlerNode = null;
-  for (const prop of firstArg.properties) {
+  const prop = (k, ks) =>
+    arg.properties.findLast(
+      (p) =>
+        !ts.isSpreadAssignment(p) && keyName(p.name) === k && anyKind(p, ks),
+    );
+  const hasArgs = Boolean(prop("args", ARG_NODES));
+  const handlerProp = prop("handler", HANDLER_NODES);
+  if (!hasArgs) fail(`${at(arg)} must declare an explicit args validator`);
+  if (!handlerProp) return fail(`${at(arg)} must declare a handler`);
+  const handler = handlerProp.initializer ?? handlerProp;
+  if (wrapper !== "authzQuery" && wrapper !== "publicQuery") return;
+  visitAst(handler, (node) => {
+    if (!ts.isCallExpression(node)) return;
+    const callee = unwrapExpr(node.expression);
+    if (!ts.isPropertyAccessExpression(callee)) return;
+    const obj = unwrapExpr(callee.expression);
+    const call = ts.isIdentifier(obj) ? `${obj.text}.${callee.name.text}` : "";
+    const banned =
+      call === "Math.random" ||
+      (wrapper === "publicQuery" && call === "Date.now");
+    if (banned) fail(`${at(node)} handler must not call ${call}()`);
+  });
+}
+
+function collectBindings(sf, b) {
+  for (const stmt of sf.statements) {
     if (
-      (ts.isPropertyAssignment(prop) ||
-        ts.isShorthandPropertyAssignment(prop)) &&
-      prop.name &&
-      bindingKeyName(prop.name) === "args"
+      ts.isImportDeclaration(stmt) &&
+      ts.isStringLiteralLike(stmt.moduleSpecifier)
     ) {
-      hasArgs = true;
-    }
-    if (
-      (ts.isPropertyAssignment(prop) || ts.isMethodDeclaration(prop)) &&
-      prop.name &&
-      bindingKeyName(prop.name) === "handler"
-    ) {
-      handlerNode = ts.isPropertyAssignment(prop) ? prop.initializer : prop;
-    }
-  }
-  if (!hasArgs) {
-    fail(
-      `${ref} (${file}:${lineOf(sf, firstArg)}): ${wrapper} must declare an explicit args validator (use args: {} when taking no arguments)`,
-    );
-  }
-  if (!handlerNode) {
-    fail(
-      `${ref} (${file}:${lineOf(sf, firstArg)}): ${wrapper} must declare a handler`,
-    );
-    return;
-  }
-  if (wrapper === "authzQuery" || wrapper === "publicQuery") {
-    const checkNondeterminism = (node) => {
-      if (ts.isCallExpression(node)) {
-        const callee = unwrapExpr(node.expression);
-        if (ts.isPropertyAccessExpression(callee)) {
-          const obj = unwrapExpr(callee.expression);
-          if (
-            ts.isIdentifier(obj) &&
-            obj.text === "Math" &&
-            callee.name.text === "random"
-          ) {
-            fail(
-              `${ref} (${file}:${lineOf(sf, node)}): ${wrapper} handler must not call Math.random()`,
-            );
-          }
-          if (
-            wrapper === "publicQuery" &&
-            ts.isIdentifier(obj) &&
-            obj.text === "Date" &&
-            callee.name.text === "now"
-          ) {
-            fail(
-              `${ref} (${file}:${lineOf(sf, node)}): publicQuery handler must not call Date.now()`,
-            );
+      const clause = stmt.importClause;
+      if (clause?.isTypeOnly) continue;
+      if (clause?.name) b.set(clause.name.text, SAFE_CLASS);
+      const named = clause?.namedBindings;
+      if (named && ts.isNamedImports(named)) {
+        for (const el of named.elements) {
+          if (el.isTypeOnly) continue;
+          const imported = (el.propertyName ?? el.name).text;
+          b.set(el.name.text, wrapperClass(imported) ?? SAFE_CLASS);
+        }
+      } else if (named && ts.isNamespaceImport(named)) {
+        b.set(named.name.text, SAFE_CLASS);
+      }
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        const cls = decl.initializer
+          ? classifyExpr(decl.initializer, b)
+          : SAFE_CLASS;
+        if (ts.isIdentifier(decl.name)) b.set(decl.name.text, cls);
+        else if (ts.isObjectBindingPattern(decl.name)) {
+          for (const el of decl.name.elements) {
+            if (!ts.isIdentifier(el.name)) continue;
+            const member = keyName(el.propertyName) ?? el.name.text;
+            const value =
+              cls.kind === "component"
+                ? { kind: "component", component: cls.component, member }
+                : SAFE_CLASS;
+            b.set(el.name.text, value);
           }
         }
       }
-      ts.forEachChild(node, checkNondeterminism);
-    };
-    checkNondeterminism(handlerNode);
+    } else if (anyKind(stmt, DECLS) && stmt.name) {
+      b.set(stmt.name.text, SAFE_CLASS);
+    } else if (ts.isExpressionStatement(stmt)) {
+      const expr = unwrapExpr(stmt.expression);
+      if (
+        ts.isBinaryExpression(expr) &&
+        expr.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(expr.left)
+      ) {
+        b.set(expr.left.text, classifyExpr(expr.right, b));
+      }
+    }
+  }
+}
+
+function collectExports(sf, b, direct, reexports) {
+  const setLocal = (name) => direct.set(name, b.get(name) ?? SAFE_CLASS);
+  const record = (star, namespace, exportedName, importedName, spec, line) =>
+    reexports.push({ star, namespace, exportedName, importedName, spec, line });
+  for (const stmt of sf.statements) {
+    if (ts.isVariableStatement(stmt) && hasExportModifier(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name)) setLocal(decl.name.text);
+        else if (ts.isObjectBindingPattern(decl.name)) {
+          for (const el of decl.name.elements) {
+            if (ts.isIdentifier(el.name)) setLocal(el.name.text);
+          }
+        }
+      }
+    } else if (anyKind(stmt, DECLS) && hasExportModifier(stmt) && stmt.name) {
+      direct.set(stmt.name.text, SAFE_CLASS);
+    } else if (ts.isExportAssignment(stmt)) {
+      direct.set("default", classifyExpr(stmt.expression, b));
+    } else if (ts.isExportDeclaration(stmt)) {
+      if (stmt.isTypeOnly) continue;
+      const clause = stmt.exportClause;
+      const spec =
+        stmt.moduleSpecifier && ts.isStringLiteralLike(stmt.moduleSpecifier)
+          ? stmt.moduleSpecifier.text
+          : null;
+      const line = lineOf(sf, stmt);
+      if (spec === null) {
+        if (clause && ts.isNamedExports(clause)) {
+          for (const el of clause.elements) {
+            if (el.isTypeOnly) continue;
+            const local = (el.propertyName ?? el.name).text;
+            direct.set(el.name.text, b.get(local) ?? SAFE_CLASS);
+          }
+        } else if (clause && ts.isNamespaceExport(clause)) {
+          direct.set(clause.name.text, SAFE_CLASS);
+        }
+      } else if (clause === undefined)
+        record(true, false, null, null, spec, line);
+      else if (ts.isNamespaceExport(clause))
+        record(false, true, clause.name.text, null, spec, line);
+      else if (ts.isNamedExports(clause)) {
+        for (const el of clause.elements) {
+          if (!el.isTypeOnly) {
+            const imported = (el.propertyName ?? el.name).text;
+            record(false, false, el.name.text, imported, spec, line);
+          }
+        }
+      }
+    }
   }
 }
 
 function scanConvexSourceExports() {
-  const convexDir = path.join(REPO_ROOT, "convex");
-  const files = walkFiles(
-    convexDir,
-    (full) => full.endsWith(".ts") || full.endsWith(".tsx"),
-  );
-  const clientEndpoints = [];
+  const convexDir = path.join(ROOT, "convex");
   const modules = new Map();
-
-  for (const absPath of files) {
-    const relFromConvex = path
-      .relative(convexDir, absPath)
-      .split(path.sep)
-      .join("/");
-    if (IGNORED_CONVEX_FILES.has(relFromConvex)) continue;
-
-    const moduleName = relFromConvex
-      .replace(/\.tsx?$/, "")
-      .replaceAll("/", ".");
-    const moduleKey = relFromConvex.replace(/\.tsx?$/, "");
-    const sourceText = readFileSync(absPath, "utf8");
-    const sf = ts.createSourceFile(
-      absPath,
-      sourceText,
-      ts.ScriptTarget.Latest,
-      true,
-      absPath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
-    );
-    const localBindings = new Map();
+  for (const file of walkFiles(convexDir, (f) => /\.tsx?$/.test(f))) {
+    const rel = path.relative(convexDir, file).split(path.sep).join("/");
+    if (IGNORED_CONVEX_FILES.has(rel)) continue;
+    const key = rel.replace(/\.tsx?$/, "");
+    const sf = parseFile(file);
+    const b = new Map();
     const directExports = new Map();
     const reexports = [];
-
-    // Pass 1: collect top-level local bindings (imports, declarations,
-    // destructures, assignments) so all export forms can be resolved.
-    for (const stmt of sf.statements) {
-      if (
-        ts.isImportDeclaration(stmt) &&
-        ts.isStringLiteralLike(stmt.moduleSpecifier)
-      ) {
-        const clause = stmt.importClause;
-        if (clause?.isTypeOnly) continue;
-        if (clause?.name) {
-          localBindings.set(clause.name.text, SAFE_CLASS);
-        }
-        const bindings = clause?.namedBindings;
-        if (bindings !== undefined && ts.isNamedImports(bindings)) {
-          for (const el of bindings.elements) {
-            if (el.isTypeOnly) continue;
-            const importedName = (el.propertyName ?? el.name).text;
-            const localName = el.name.text;
-            if (RAW_WRAPPERS.has(importedName)) {
-              localBindings.set(localName, {
-                kind: "raw-fn",
-                name: importedName,
-              });
-            } else if (CLIENT_WRAPPERS.has(importedName)) {
-              localBindings.set(localName, {
-                kind: "client-fn",
-                name: importedName,
-              });
-            } else if (
-              importedName === "clientApi" ||
-              importedName === "triggersApi"
-            ) {
-              localBindings.set(localName, {
-                kind: "component-fn",
-                name: importedName,
-              });
-            } else {
-              localBindings.set(localName, SAFE_CLASS);
-            }
-          }
-        } else if (bindings !== undefined && ts.isNamespaceImport(bindings)) {
-          localBindings.set(bindings.name.text, SAFE_CLASS);
-        }
-      } else if (ts.isVariableStatement(stmt)) {
-        for (const decl of stmt.declarationList.declarations) {
-          const cls = decl.initializer
-            ? classifyExpr(decl.initializer, localBindings)
-            : SAFE_CLASS;
-          if (ts.isIdentifier(decl.name)) {
-            localBindings.set(decl.name.text, cls);
-          } else if (ts.isObjectBindingPattern(decl.name)) {
-            if (cls.kind === "component") {
-              for (const el of decl.name.elements) {
-                if (!ts.isIdentifier(el.name)) continue;
-                const member = bindingKeyName(el.propertyName) ?? el.name.text;
-                localBindings.set(el.name.text, {
-                  kind: "component",
-                  component: cls.component,
-                  member,
-                });
-              }
-            } else {
-              for (const el of decl.name.elements) {
-                if (ts.isIdentifier(el.name)) {
-                  localBindings.set(el.name.text, SAFE_CLASS);
-                }
-              }
-            }
-          }
-        }
-      } else if (
-        (ts.isFunctionDeclaration(stmt) ||
-          ts.isClassDeclaration(stmt) ||
-          ts.isInterfaceDeclaration(stmt) ||
-          ts.isTypeAliasDeclaration(stmt) ||
-          ts.isEnumDeclaration(stmt)) &&
-        stmt.name
-      ) {
-        localBindings.set(stmt.name.text, SAFE_CLASS);
-      } else if (ts.isExpressionStatement(stmt)) {
-        const expr = unwrapExpr(stmt.expression);
-        if (
-          ts.isBinaryExpression(expr) &&
-          expr.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-          ts.isIdentifier(expr.left)
-        ) {
-          localBindings.set(
-            expr.left.text,
-            classifyExpr(expr.right, localBindings),
-          );
-        }
-      }
-    }
-
-    // Pass 2: enumerate every exported name.
-    for (const stmt of sf.statements) {
-      if (ts.isVariableStatement(stmt) && hasExportModifier(stmt)) {
-        for (const decl of stmt.declarationList.declarations) {
-          if (ts.isIdentifier(decl.name)) {
-            directExports.set(
-              decl.name.text,
-              localBindings.get(decl.name.text) ?? SAFE_CLASS,
-            );
-          } else if (ts.isObjectBindingPattern(decl.name)) {
-            for (const el of decl.name.elements) {
-              if (!ts.isIdentifier(el.name)) continue;
-              directExports.set(
-                el.name.text,
-                localBindings.get(el.name.text) ?? SAFE_CLASS,
-              );
-            }
-          }
-        }
-      } else if (
-        (ts.isFunctionDeclaration(stmt) ||
-          ts.isClassDeclaration(stmt) ||
-          ts.isInterfaceDeclaration(stmt) ||
-          ts.isTypeAliasDeclaration(stmt) ||
-          ts.isEnumDeclaration(stmt)) &&
-        hasExportModifier(stmt) &&
-        stmt.name
-      ) {
-        directExports.set(stmt.name.text, SAFE_CLASS);
-      } else if (ts.isExportAssignment(stmt)) {
-        directExports.set(
-          "default",
-          classifyExpr(stmt.expression, localBindings),
-        );
-      } else if (ts.isExportDeclaration(stmt)) {
-        if (stmt.isTypeOnly) continue;
-        const clause = stmt.exportClause;
-        const moduleSpecifier =
-          stmt.moduleSpecifier !== undefined &&
-          ts.isStringLiteralLike(stmt.moduleSpecifier)
-            ? stmt.moduleSpecifier.text
-            : null;
-        if (moduleSpecifier === null) {
-          if (clause !== undefined && ts.isNamedExports(clause)) {
-            for (const el of clause.elements) {
-              if (el.isTypeOnly) continue;
-              const localName = (el.propertyName ?? el.name).text;
-              directExports.set(
-                el.name.text,
-                localBindings.get(localName) ?? SAFE_CLASS,
-              );
-            }
-          } else if (clause !== undefined && ts.isNamespaceExport(clause)) {
-            directExports.set(clause.name.text, SAFE_CLASS);
-          }
-        } else if (clause === undefined) {
-          reexports.push({
-            star: true,
-            namespace: false,
-            exportedName: null,
-            importedName: null,
-            moduleSpecifier,
-            line: lineOf(sf, stmt),
-          });
-        } else if (ts.isNamespaceExport(clause)) {
-          reexports.push({
-            star: false,
-            namespace: true,
-            exportedName: clause.name.text,
-            importedName: null,
-            moduleSpecifier,
-            line: lineOf(sf, stmt),
-          });
-        } else if (ts.isNamedExports(clause)) {
-          for (const el of clause.elements) {
-            if (el.isTypeOnly) continue;
-            reexports.push({
-              star: false,
-              namespace: false,
-              exportedName: el.name.text,
-              importedName: (el.propertyName ?? el.name).text,
-              moduleSpecifier,
-              line: lineOf(sf, stmt),
-            });
-          }
-        }
-      }
-    }
-
-    modules.set(moduleKey, {
-      relFromConvex,
-      moduleName,
-      file: `convex/${relFromConvex}`,
+    collectBindings(sf, b);
+    collectExports(sf, b, directExports, reexports);
+    const name = key.replaceAll("/", ".");
+    modules.set(key, {
+      rel,
+      name,
+      file: `convex/${rel}`,
       sf,
       directExports,
       reexports,
     });
   }
-
-  const resolveConvexModule = (fromModuleKey, specifier) => {
+  const resolveModule = (fromKey, specifier) => {
     if (!specifier.startsWith(".")) return null;
     const base = path.posix
-      .normalize(path.posix.join(path.posix.dirname(fromModuleKey), specifier))
+      .normalize(path.posix.join(path.posix.dirname(fromKey), specifier))
       .replace(/\.(?:[cm]?[jt]sx?)$/, "");
-    if (base.startsWith("../") || base === ".." || base.startsWith("/")) {
+    if (base.startsWith("../") || base === ".." || base.startsWith("/"))
       return null;
-    }
     if (modules.has(base)) return base;
-    if (modules.has(`${base}/index`)) return `${base}/index`;
-    return null;
+    return modules.has(`${base}/index`) ? `${base}/index` : null;
   };
-
-  const exportCache = new Map();
+  const cache = new Map();
   const resolving = new Set();
-  const resolveModuleExports = (moduleKey) => {
-    if (exportCache.has(moduleKey)) return exportCache.get(moduleKey);
+  const resolveExports = (moduleKey) => {
+    if (cache.has(moduleKey)) return cache.get(moduleKey);
     const info = modules.get(moduleKey);
     if (!info) return new Map();
     if (resolving.has(moduleKey)) {
-      fail(`circular re-export detected involving ${info.file}`);
+      fail(`circular re-export involving ${info.file}`);
       return new Map();
     }
     resolving.add(moduleKey);
     try {
       const result = new Map(info.directExports);
       for (const pending of info.reexports) {
-        const targetKey = resolveConvexModule(
-          moduleKey,
-          pending.moduleSpecifier,
-        );
+        const targetKey = resolveModule(moduleKey, pending.spec);
         if (!targetKey) {
-          fail(
-            `unverified re-export in ${info.file}:${pending.line} from "${pending.moduleSpecifier}"`,
-          );
+          fail(`unverified re-export in ${info.file}:${pending.line}`);
           continue;
         }
-        const targetExports = resolveModuleExports(targetKey);
+        const target = resolveExports(targetKey);
         if (pending.star) {
-          for (const [name, cls] of targetExports) {
-            if (name === "default" || result.has(name)) continue;
-            result.set(name, cls);
-          }
+          for (const [name, cls] of target)
+            if (name !== "default" && !result.has(name)) result.set(name, cls);
         } else if (pending.namespace) {
-          const endpointLike = [...targetExports.values()].find(
-            (cls) =>
-              cls.kind === "raw" ||
-              cls.kind === "client" ||
-              cls.kind === "component",
+          const endpoint = [...target.values()].find((c) =>
+            ENDPOINT_KINDS.has(c.kind),
           );
-          result.set(pending.exportedName, endpointLike ?? SAFE_CLASS);
+          result.set(pending.exportedName, endpoint ?? SAFE_CLASS);
         } else {
-          const cls = targetExports.get(pending.importedName);
+          const cls = target.get(pending.importedName);
           if (!cls) {
-            fail(
-              `unverified re-export in ${info.file}:${pending.line}: "${pending.importedName}" not found in "${pending.moduleSpecifier}"`,
-            );
+            fail(`unverified re-export in ${info.file}:${pending.line}`);
             continue;
           }
           result.set(pending.exportedName, cls);
         }
       }
-      exportCache.set(moduleKey, result);
+      cache.set(moduleKey, result);
       return result;
     } finally {
       resolving.delete(moduleKey);
     }
   };
-
+  const endpoints = [];
   for (const [moduleKey, info] of modules) {
-    const exportsMap = resolveModuleExports(moduleKey);
-    for (const [exportName, cls] of exportsMap) {
+    for (const [exportName, cls] of resolveExports(moduleKey)) {
+      const where = `${info.file}:${exportName}`;
       if (cls.kind === "client") {
-        const ref = `api.${info.moduleName}.${exportName}`;
-        validateClientEndpointCall(
+        const ref = `api.${info.name}.${exportName}`;
+        const { wrapper, callNode } = cls;
+        validateClientEndpointCall(ref, wrapper, callNode, info.file, info.sf);
+        endpoints.push({
           ref,
-          cls.wrapper,
-          cls.callNode,
-          info.file,
-          info.sf,
-        );
-        clientEndpoints.push({
-          ref,
-          module: info.moduleName,
+          module: info.name,
           file: info.file,
           exportName,
-          wrapper: cls.wrapper,
+          wrapper,
         });
-      } else if (cls.kind === "raw") {
-        fail(
-          `raw Convex wrapper export in ${info.file}: ${exportName} = ${cls.callee}(...)`,
-        );
-      } else if (
-        cls.kind === "raw-fn" ||
-        cls.kind === "client-fn" ||
-        cls.kind === "component-fn"
-      ) {
-        fail(
-          `raw wrapper function export in ${info.file}: ${exportName} = ${cls.name}`,
-        );
-      } else if (cls.kind === "component") {
-        const allowed = ALLOWED_RAW_TRIGGERS.get(info.relFromConvex);
-        const isAllowed =
+      } else if (cls.kind === "raw")
+        fail(`raw wrapper export ${where} = ${cls.callee}(...)`);
+      else if (["raw-fn", "client-fn", "component-fn"].includes(cls.kind))
+        fail(`raw wrapper function export ${where} = ${cls.name}`);
+      else if (cls.kind === "unverified")
+        fail(`unverified wrapper export ${where}`);
+      else if (cls.kind === "component") {
+        const allowed = ALLOWED_RAW_TRIGGERS.get(info.rel);
+        const ok =
           cls.component === "triggersApi" &&
           cls.member !== undefined &&
           allowed?.has(exportName) === true &&
           allowed.has(cls.member);
-        if (!isAllowed) {
-          const memberSuffix =
-            cls.member !== undefined ? ` (${cls.member})` : "";
+        if (!ok)
           fail(
-            `raw ${cls.component} export in ${info.file}: ${exportName}${memberSuffix}`,
+            `raw ${cls.component} export ${where}${cls.member === undefined ? "" : ` (${cls.member})`}`,
           );
-        }
-      } else if (cls.kind === "unverified") {
-        fail(
-          `could not verify wrapper classification in ${info.file}: ${exportName}`,
-        );
       }
     }
   }
-
-  clientEndpoints.sort((a, b) => compareCodePoints(a.ref, b.ref));
-  return clientEndpoints;
+  endpoints.sort((a, b) => compareCodePoints(a.ref, b.ref));
+  return endpoints;
 }
 
-// --- 3. Parse test/authMatrix.test.ts runtime refs & test/src code references ---
+// --- 3. Parse runtime matrix refs & test/src/shared code references ---
 
 function collectRuntimeMatrixRefs() {
-  const matrixPath = path.join(REPO_ROOT, "test/authMatrix.test.ts");
+  const matrixPath = path.join(ROOT, "test/authMatrix.test.ts");
   if (!existsSync(matrixPath)) {
     fail("test/authMatrix.test.ts does not exist");
     return new Set();
   }
-  const sf = ts.createSourceFile(
-    matrixPath,
-    readFileSync(matrixPath, "utf8"),
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TS,
-  );
-  let matrixInitializer = null;
+  const sf = parseFile(matrixPath);
+  let initializer = null;
   for (const stmt of sf.statements) {
     if (!ts.isVariableStatement(stmt)) continue;
     for (const decl of stmt.declarationList.declarations) {
       if (
         ts.isIdentifier(decl.name) &&
         decl.name.text === "MATRIX_ENDPOINTS" &&
-        decl.initializer !== undefined
-      ) {
-        matrixInitializer = decl.initializer;
-      }
+        decl.initializer
+      )
+        initializer = decl.initializer;
     }
   }
-  if (matrixInitializer === null) {
-    fail("MATRIX_ENDPOINTS declaration not found in test/authMatrix.test.ts");
+  if (!initializer) {
+    fail("MATRIX_ENDPOINTS not found in test/authMatrix.test.ts");
     return new Set();
   }
   const refs = new Set();
-  const visit = (node) => {
+  visitAst(unwrapExpr(initializer), (node) => {
     if (
       ts.isPropertyAssignment(node) &&
       ts.isIdentifier(node.name) &&
       node.name.text === "ref" &&
       ts.isStringLiteralLike(node.initializer) &&
       node.initializer.text.startsWith("api.")
-    ) {
+    )
       refs.add(node.initializer.text);
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(unwrapExpr(matrixInitializer));
+  });
   return refs;
 }
 
 function collectReferencedApiRefs() {
   const files = [
-    ...walkFiles(path.join(REPO_ROOT, "test"), (f) => f.endsWith(".test.ts")),
-    ...walkFiles(
-      path.join(REPO_ROOT, "src"),
-      (f) => f.endsWith(".ts") || f.endsWith(".tsx"),
-    ),
-    ...walkFiles(
-      path.join(REPO_ROOT, "shared"),
-      (f) => f.endsWith(".ts") || f.endsWith(".tsx"),
-    ),
+    ...walkFiles(path.join(ROOT, "test"), (f) => f.endsWith(".test.ts")),
+    ...walkFiles(path.join(ROOT, "src"), (f) => /\.tsx?$/.test(f)),
+    ...walkFiles(path.join(ROOT, "shared"), (f) => /\.tsx?$/.test(f)),
   ];
   const refs = new Set();
-
   for (const file of files) {
-    const sf = ts.createSourceFile(
-      file,
-      readFileSync(file, "utf8"),
-      ts.ScriptTarget.Latest,
-      true,
-      file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
-    );
-    const visit = (node) => {
-      if (ts.isPropertyAccessExpression(node)) {
-        // Walk outermost property-access chain rooted at identifier `api`.
-        const isOutermost = !(
-          ts.isPropertyAccessExpression(node.parent) &&
-          node.parent.expression === node
-        );
-        if (isOutermost) {
-          const parts = [];
-          let cur = node;
-          while (ts.isPropertyAccessExpression(cur)) {
-            parts.push(cur.name.text);
-            cur = cur.expression;
-          }
-          if (ts.isIdentifier(cur) && cur.text === "api" && parts.length >= 2) {
-            parts.push("api");
-            refs.add(parts.reverse().join("."));
-          }
-        }
+    const sf = parseFile(file);
+    visitAst(sf, (node) => {
+      const parent = node.parent;
+      if (
+        !ts.isPropertyAccessExpression(node) ||
+        (ts.isPropertyAccessExpression(parent) && parent.expression === node)
+      )
+        return;
+      const parts = [];
+      let cur = node;
+      while (ts.isPropertyAccessExpression(cur)) {
+        parts.push(cur.name.text);
+        cur = cur.expression;
       }
-      ts.forEachChild(node, visit);
-    };
-    visit(sf);
+      if (ts.isIdentifier(cur) && cur.text === "api" && parts.length >= 2) {
+        refs.add(["api", ...parts.reverse()].join("."));
+      }
+    });
   }
   return refs;
 }
@@ -912,153 +632,64 @@ function verifyAll() {
   const sourceEndpoints = scanConvexSourceExports();
   const runtimeRefs = collectRuntimeMatrixRefs();
   const referencedRefs = collectReferencedApiRefs();
-
   const typedRefs = typedEndpoints.map((e) => e.ref);
   const typedSet = new Set(typedRefs);
   const sourceByRef = new Map(sourceEndpoints.map((e) => [e.ref, e]));
   const contractEntries = Object.values(AUTH_MATRIX_CONTRACT);
   const contractRefs = Object.keys(AUTH_MATRIX_CONTRACT);
   const contractSet = new Set(contractRefs);
-
-  if (typedRefs.length <= 100) {
-    fail(`expected >100 typed public endpoints, got ${typedRefs.length}`);
-  }
-  if (typedSet.has("api.auth.getAuthUser")) {
-    fail("raw Better Auth api.auth.getAuthUser must not be a public endpoint");
-  }
-  if (!typedSet.has("api.auth.getCurrentUser")) {
-    fail("expected api.auth.getCurrentUser in typed public endpoints");
-  }
-
-  // Parity: api.d.ts <-> source AST wrapper scan
-  for (const ref of typedRefs) {
-    if (!sourceByRef.has(ref)) {
-      fail(
-        `in api.d.ts but missing authz/public wrapper export in source: ${ref}`,
-      );
-    }
-  }
-  for (const ep of sourceEndpoints) {
-    if (!typedSet.has(ep.ref)) {
-      fail(
-        `in source (${ep.file}) but missing from api.d.ts (run convex dev): ${ep.ref}`,
-      );
-    }
-  }
-
-  // Parity: api.d.ts <-> AUTH_MATRIX_CONTRACT
-  const sortedContractRefs = [...contractRefs].sort(compareCodePoints);
-  if (JSON.stringify(contractRefs) !== JSON.stringify(sortedContractRefs)) {
-    fail("AUTH_MATRIX_CONTRACT keys are not sorted by codepoint");
-  }
-  for (const ref of typedRefs) {
-    if (!contractSet.has(ref)) {
-      fail(`public endpoint missing from test/authMatrixContract.ts: ${ref}`);
-    }
-  }
-  for (const ref of contractRefs) {
-    if (!typedSet.has(ref)) {
-      fail(`stale entry in test/authMatrixContract.ts not in api.d.ts: ${ref}`);
-    }
-  }
-
-  // Validate contract metadata & public allowlist
   const allowlist = [...PUBLIC_ENDPOINT_ALLOWLIST];
-  const sortedAllowlist = [...allowlist].sort(compareCodePoints);
-  if (JSON.stringify(allowlist) !== JSON.stringify(sortedAllowlist)) {
-    fail("PUBLIC_ENDPOINT_ALLOWLIST is not sorted by codepoint");
-  }
   const allowlistSet = new Set(allowlist);
   const tierSet = new Set(AUTH_TIERS);
-  const moduleCoverage = new Map();
 
+  if (typedRefs.length <= 100) fail(`expected >100, got ${typedRefs.length}`);
+  if (typedSet.has("api.auth.getAuthUser")) fail("raw getAuthUser forbidden");
+  if (!typedSet.has("api.auth.getCurrentUser")) fail("getCurrentUser missing");
+  failIf(!sorted(contractRefs), "AUTH_MATRIX_CONTRACT keys unsorted");
+  failIf(!sorted(allowlist), "PUBLIC_ENDPOINT_ALLOWLIST unsorted");
+  for (const ref of typedRefs) {
+    if (!sourceByRef.has(ref)) fail(`in api.d.ts, missing source: ${ref}`);
+    if (!contractSet.has(ref)) fail(`missing from authMatrixContract: ${ref}`);
+  }
+  for (const ep of sourceEndpoints)
+    if (!typedSet.has(ep.ref)) fail(`source-only endpoint: ${ep.ref}`);
+  for (const ref of contractRefs)
+    if (!typedSet.has(ref)) fail(`stale contract entry: ${ref}`);
+
+  const coverage = new Map();
   for (const entry of contractEntries) {
-    const expectedRef = `api.${entry.module}.${entry.exportName}`;
-    if (entry.ref !== expectedRef) {
-      fail(
-        `${entry.ref}: ref does not match module/exportName (${expectedRef})`,
-      );
-    }
-    if (!tierSet.has(entry.tier)) {
-      fail(`${entry.ref}: invalid tier "${entry.tier}"`);
-    }
-    if (!entry.note || entry.note.trim().length === 0) {
-      fail(`${entry.ref}: missing rationale note`);
-    }
-    const src = sourceByRef.get(entry.ref);
-    if (src) {
-      if (src.wrapper !== entry.wrapper) {
-        fail(
-          `${entry.ref}: wrapper mismatch (contract=${entry.wrapper}, source=${src.wrapper})`,
-        );
-      }
-      if (src.file !== entry.file) {
-        fail(
-          `${entry.ref}: file mismatch (contract=${entry.file}, source=${src.file})`,
-        );
-      }
-    }
-    const isPublic = entry.wrapper === "publicQuery";
-    if ((entry.tier === "public") !== isPublic) {
-      fail(
-        `${entry.ref}: tier "${entry.tier}" mismatches wrapper "${entry.wrapper}"`,
-      );
-    }
-    if (isPublic && !allowlistSet.has(entry.ref)) {
-      fail(`${entry.ref}: publicQuery missing from PUBLIC_ENDPOINT_ALLOWLIST`);
-    }
-    if (!isPublic && allowlistSet.has(entry.ref)) {
-      fail(
-        `${entry.ref}: non-public endpoint listed in PUBLIC_ENDPOINT_ALLOWLIST`,
-      );
-    }
-    if (isPublic && !entry.runtimeCovered) {
-      fail(`${entry.ref}: public endpoint must have runtimeCovered=true`);
-    }
-    if (entry.tier !== "staff" && !entry.platformAdminAllowed) {
-      fail(`${entry.ref}: non-staff tier must have platformAdminAllowed=true`);
-    }
-
-    const inRuntimeMatrix = runtimeRefs.has(entry.ref);
-    if (entry.runtimeCovered !== inRuntimeMatrix) {
-      fail(
-        `${entry.ref}: runtimeCovered=${entry.runtimeCovered} does not match test/authMatrix.test.ts (${inRuntimeMatrix})`,
-      );
-    }
-    if (!referencedRefs.has(entry.ref)) {
-      fail(
-        `${entry.ref}: no code reference found in test/**/*.test.ts, src/, or shared/`,
-      );
-    }
-
-    const prev = moduleCoverage.get(entry.module) ?? 0;
-    moduleCoverage.set(entry.module, prev + (entry.runtimeCovered ? 1 : 0));
+    const { ref, module, exportName, wrapper, tier } = entry;
+    const expected = `api.${module}.${exportName}`;
+    const isPublic = wrapper === "publicQuery";
+    const src = sourceByRef.get(ref);
+    const inMatrix = runtimeRefs.has(ref);
+    const problems = [
+      ref !== expected && `ref mismatch (expected ${expected})`,
+      !tierSet.has(tier) && `invalid tier "${tier}"`,
+      !entry.note?.trim() && "missing rationale note",
+      src && src.wrapper !== wrapper && `wrapper mismatch (${wrapper})`,
+      src && src.file !== entry.file && `file mismatch (${entry.file})`,
+      (tier === "public") !== isPublic && `tier ${tier} mismatches ${wrapper}`,
+      isPublic && !allowlistSet.has(ref) && "publicQuery not allowlisted",
+      !isPublic && allowlistSet.has(ref) && "non-public in allowlist",
+      isPublic && !entry.runtimeCovered && "public needs runtimeCovered=true",
+      tier !== "staff" && !entry.platformAdminAllowed && "admin needed",
+      entry.runtimeCovered !== inMatrix && "runtimeCovered mismatch",
+      !referencedRefs.has(ref) && "no code reference in test/src/shared",
+    ];
+    for (const problem of problems) if (problem) fail(`${ref}: ${problem}`);
+    const prev = coverage.get(module) ?? 0;
+    coverage.set(module, prev + Number(entry.runtimeCovered));
   }
-
-  for (const ref of allowlist) {
-    if (!contractSet.has(ref)) {
-      fail(`PUBLIC_ENDPOINT_ALLOWLIST contains unknown ref: ${ref}`);
-    }
-  }
-
-  for (const [mod, count] of moduleCoverage) {
-    if (count === 0) {
-      fail(
-        `module "${mod}" has zero runtimeCovered representatives in test/authMatrix.test.ts`,
-      );
-    }
-  }
-
+  for (const r of allowlist) if (!contractSet.has(r)) fail(`bad ref ${r}`);
+  for (const [m, n] of coverage) if (n === 0) fail(`uncovered ${m}`);
   if (errors.length > 0) {
     console.error(
       `verify-endpoints: FAILED (${errors.length} issue${errors.length === 1 ? "" : "s"}):`,
     );
-    for (const err of errors) {
-      console.error(`  - ${err}`);
-    }
+    for (const err of errors) console.error(`  - ${err}`);
     process.exit(1);
   }
-
   console.log(
     `verify-endpoints: OK (${typedRefs.length} public endpoints verified; ${runtimeRefs.size} in runtime authMatrix)`,
   );

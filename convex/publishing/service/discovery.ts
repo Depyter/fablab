@@ -1,35 +1,9 @@
-// Publishing discovery read model: public projection service for active
-// organizations and published event types/occurrences. convex/publishing/
-// discovery.ts stays a thin publicQuery/validator wrapper.
-//
-// Projection contract:
-// - Every response is an explicit allowlist projection assembled field by
-//   field; raw documents are never spread into DTOs. Responses never expose
-//   memberships, payments, emails, internal config, moderation metadata, raw
-//   storage ids, or private records.
-// - Reads are bounded scans with an explicit `truncated` flag. `truncated` is
-//   true when any provider scan/hydration cap was reached OR when visible
-//   filtered rows exceed the requested `limit` and the listing is sliced. No
-//   continuation cursor is exposed: public list endpoints return strict
-//   fixed-key array DTOs; callers narrow filters or adjust `limit` within
-//   `[1, max]` and inspect `truncated`. Cancelled rows are scanned only when
-//   requested so they cannot displace scheduled rows.
-//
-// Boundary routing: this read model is a pure projection over provider domain
-// service APIs (identity organizations, events event types/occurrences/joins,
-// catalog price books/materials/resources, and filesGateway file refs). It
-// performs no direct table access.
-//
-// Index/schema notes:
-// - eventTypes public scans use `by_org_status_visibility`; moderationStatus
-//   is not indexed, so hidden rows are post-filtered by the caller.
-// - organizations default resolution uses `by_status` with a bounded oldest
-//   take; occurrences use `by_type_status_start` / `by_org_status_start`.
-//
-// Moderation visibility uses the strict shared predicate
-// `isModerationVisible` (only `clean` is visible; undefined/pending/flagged/
-// failed are all hidden).
-
+// Publishing discovery read model: public projection over active organizations
+// and published event types/occurrences. Thin endpoints live in
+// convex/publishing/discovery.ts. Responses are strict fixed-key DTOs (never raw
+// docs, memberships, payments, emails, moderation metadata, storage ids, or
+// private records) with honest `truncated` flags. Cross-domain reads route
+// through owner service barrels; no direct table access.
 import { ConvexError } from "convex/values";
 import { buildIcalFeed, type IcalEvent } from "../../../shared/ical";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -64,10 +38,9 @@ const MAX_PUBLIC_TYPES_SCAN = 500;
 const MAX_DEFAULT_ORG_SCAN = 500;
 const MAX_PRICE_ITEMS_HYDRATION = 500;
 const MAX_EVENT_TYPE_LINKS_HYDRATION = 200;
-// Response-wide budget on hydrated DB reads so multi-event public responses
-// fail closed with `truncated` instead of exceeding Convex's 4,096 index-range
-// or 16,000 document-read transaction limits. Uncached storage resolution can
-// scan up to 200 sibling records, so it reserves that worst-case cost.
+// Response-wide hydration budget: fail closed with `truncated` instead of
+// exceeding Convex transaction read limits. Storage resolution reserves the
+// worst-case sibling scan cost.
 const MAX_PUBLIC_RESPONSE_HYDRATION_READS = 2_000;
 const FILE_SIBLING_HYDRATION_READS = 201;
 const DEFAULT_LIST_LIMIT = 50;
@@ -79,177 +52,23 @@ const MAX_OCCURRENCE_SCAN = 1000;
 const ICAL_HORIZON_MS = 90 * 86_400_000;
 const ICAL_MAX_TOTAL_EVENTS = 1000;
 const ICAL_MAX_SCAN_DOCS = 2000;
-
 type DbCtx = Pick<QueryCtx, "db">;
 type ReadCtx = Pick<QueryCtx, "db" | "storage">;
 type OccurrenceStatus = Doc<"occurrences">["status"];
 type EventTypeVisibility = "public" | "unlisted";
 type EventTypeKind = "WORKSHOP" | "FABRICATION";
-type PriceUnitName = NonNullable<Doc<"priceItems">["unitName"]>;
-type RecurrenceFrequency = NonNullable<Doc<"eventTypes">["recurrenceFreq"]>;
 
-/** Bounded scan contract: `rows` is capped and `truncated` reports overflow. */
-interface BoundedScan<T> {
-  rows: T[];
-  truncated: boolean;
+async function mapSequential<T, R>(
+  items: ReadonlyArray<T>,
+  project: (item: T) => Promise<R | null>,
+): Promise<R[]> {
+  const out: R[] = [];
+  for (const item of items) {
+    const value = await project(item);
+    if (value !== null) out.push(value);
+  }
+  return out;
 }
-
-export interface GetPublicOrganizationArgs {
-  orgSlug?: string;
-}
-
-export interface ListPublicEventTypesArgs {
-  orgSlug?: string;
-  category?: string;
-  tag?: string;
-  search?: string;
-  limit?: number;
-}
-
-export interface GetPublicEventTypeArgs {
-  orgSlug?: string;
-  slug: string;
-}
-
-export interface ListPublicOccurrencesArgs {
-  orgSlug?: string;
-  eventTypeId?: Id<"eventTypes">;
-  eventTypeSlug?: string;
-  includeCancelled?: boolean;
-  includePast?: boolean;
-  limit?: number;
-}
-
-export interface GetPublicEventIcalArgs {
-  orgSlug?: string;
-  eventTypeSlug?: string;
-}
-
-export interface PublicOrganizationDto {
-  name: string;
-  slug: string;
-  description: string | null;
-  websiteUrl: string | null;
-  timeZone: string;
-  publicEventTypeCount: number;
-  truncated: boolean;
-}
-
-export interface PublicPricingBaseDto {
-  amountCents?: number;
-  setupFeeCents?: number;
-  timeRateCents?: number;
-  unitName?: PriceUnitName;
-}
-
-export interface PublicPricingVariantDto extends PublicPricingBaseDto {
-  name: string;
-}
-
-export interface PublicPricingItemDto {
-  itemId: string;
-  kind: EventTypeKind;
-  base: PublicPricingBaseDto;
-  variants: PublicPricingVariantDto[];
-}
-
-export interface PublicPricingDto extends PublicPricingBaseDto {
-  priceBookId: Id<"priceBooks">;
-  currency: string;
-  version: number;
-  primaryItemId: string;
-  kind: EventTypeKind;
-  variants: PublicPricingVariantDto[];
-  items: PublicPricingItemDto[];
-}
-
-export interface PublicMaterialDto {
-  _id: Id<"catalogMaterials">;
-  name: string;
-  category: string;
-  unit: string;
-  unitPriceCents: number | null;
-  color: string | null;
-  imageUrl: string | null;
-}
-
-export interface PublicResourceDto {
-  _id: Id<"catalogResources">;
-  name: string;
-  category: string;
-  type: string;
-  status: Doc<"catalogResources">["status"];
-  description: string;
-}
-
-export interface PublicEventTypeDto {
-  _id: Id<"eventTypes">;
-  name: string;
-  slug: string;
-  description: string;
-  durationMinutes: number;
-  capacity: number;
-  category: string | null;
-  tags: string[];
-  recurrenceFreq?: RecurrenceFrequency;
-  visibility: EventTypeVisibility;
-  kind: EventTypeKind | null;
-  status: "Available" | "Unavailable";
-  pricing: PublicPricingDto | null;
-  images: string[];
-  samples: string[];
-  requirements: string[];
-  fileTypes: string[];
-  availableDays: number[];
-  materials: PublicMaterialDto[];
-  resources: PublicResourceDto[];
-  /**
-   * True when any scan/hydration cap in this response was reached or when
-   * visible filtered list rows exceeded the requested limit and were cut.
-   */
-  truncated: boolean;
-}
-
-export interface PublicUpcomingOccurrenceDto {
-  _id: Id<"occurrences">;
-  startsAt: number;
-  endsAt: number;
-  capacity: number;
-  remainingCapacity: number;
-  /** True when the upcoming-occurrence scan cap was reached. */
-  truncated: boolean;
-}
-
-export interface PublicEventTypeDetailDto extends PublicEventTypeDto {
-  upcomingOccurrences: PublicUpcomingOccurrenceDto[];
-}
-
-export interface PublicOccurrenceDto {
-  _id: Id<"occurrences">;
-  eventTypeId: Id<"eventTypes">;
-  startsAt: number;
-  endsAt: number;
-  capacity: number;
-  registeredCount: number;
-  remainingCapacity: number;
-  status: OccurrenceStatus;
-  /**
-   * True when any occurrence window scan cap was reached or when visible
-   * filtered occurrences exceeded the requested limit and were cut.
-   */
-  truncated: boolean;
-}
-
-export interface PublicEventIcalDto {
-  filename: string;
-  ics: string;
-  truncated: boolean;
-}
-
-interface PublicEventTypeDtoWithOptionalDetail extends PublicEventTypeDto {
-  upcomingOccurrences?: PublicUpcomingOccurrenceDto[];
-}
-
 function normalizeFilter(
   value: string | undefined,
   field: string,
@@ -263,7 +82,6 @@ function normalizeFilter(
   const normalized = trimmed.toLowerCase();
   return normalized === "" ? undefined : normalized;
 }
-
 async function loadActiveOrganization(
   ctx: DbCtx,
   orgSlug?: string,
@@ -271,241 +89,154 @@ async function loadActiveOrganization(
   if (orgSlug !== undefined) {
     return await getActiveOrganizationBySlug(ctx, orgSlug);
   }
-  // Bounded oldest-active lookup instead of scanning every active org.
   return await getOldestActiveOrganization(ctx, MAX_DEFAULT_ORG_SCAN);
 }
-
-interface PublicDtoCache {
-  organizationId: Id<"organizations">;
-  books: Map<Id<"priceBooks">, Doc<"priceBooks"> | null>;
-  items: Map<Id<"priceBooks">, Doc<"priceItems">[]>;
-  truncatedPriceBooks: Set<Id<"priceBooks">>;
-  materials: Map<Id<"catalogMaterials">, Doc<"catalogMaterials"> | null>;
-  resources: Map<Id<"catalogResources">, Doc<"catalogResources"> | null>;
-  fileUrls: Map<Id<"_storage">, string | null>;
-  fileUrlInFlight: Map<Id<"_storage">, Promise<string | null>>;
-  hydrationReadsRemaining: number;
-  truncated: boolean;
-}
-
-interface PublicDtoCtx {
-  ctx: ReadCtx;
-  cache: PublicDtoCache;
-}
-
-function createPublicDtoCtx(
-  ctx: ReadCtx,
-  organizationId: Id<"organizations">,
-): PublicDtoCtx {
+function createPublicDtoCtx(ctx: ReadCtx, orgId: Id<"organizations">) {
   return {
     ctx,
-    cache: {
-      organizationId,
-      books: new Map(),
-      items: new Map(),
-      truncatedPriceBooks: new Set(),
-      materials: new Map(),
-      resources: new Map(),
-      fileUrls: new Map(),
-      fileUrlInFlight: new Map(),
-      hydrationReadsRemaining: MAX_PUBLIC_RESPONSE_HYDRATION_READS,
-      truncated: false,
-    },
+    orgId,
+    books: new Map<Id<"priceBooks">, Doc<"priceBooks"> | null>(),
+    items: new Map<Id<"priceBooks">, Doc<"priceItems">[]>(),
+    truncatedBooks: new Set<Id<"priceBooks">>(),
+    materials: new Map<
+      Id<"catalogMaterials">,
+      Doc<"catalogMaterials"> | null
+    >(),
+    resources: new Map<
+      Id<"catalogResources">,
+      Doc<"catalogResources"> | null
+    >(),
+    fileUrls: new Map<Id<"_storage">, string | null>(),
+    fileInFlight: new Map<Id<"_storage">, Promise<string | null>>(),
+    readsLeft: MAX_PUBLIC_RESPONSE_HYDRATION_READS,
+    truncated: false,
   };
 }
-
+type PublicDtoCtx = ReturnType<typeof createPublicDtoCtx>;
 function reserveHydrationReads(dtoCtx: PublicDtoCtx, count: number): boolean {
-  if (dtoCtx.cache.hydrationReadsRemaining < count) {
-    dtoCtx.cache.truncated = true;
+  if (dtoCtx.readsLeft < count) {
+    dtoCtx.truncated = true;
     return false;
   }
-  dtoCtx.cache.hydrationReadsRemaining -= count;
+  dtoCtx.readsLeft -= count;
   return true;
 }
-
-function spendHydrationReads(dtoCtx: PublicDtoCtx, count: number): void {
-  const spend = Math.max(
-    0,
-    Math.min(count, dtoCtx.cache.hydrationReadsRemaining),
-  );
-  dtoCtx.cache.hydrationReadsRemaining -= spend;
-}
-
-function assignPriceBaseFields(
-  target: PublicPricingBaseDto,
-  row: Doc<"priceItems"> | null,
+function accountHydrationScan(
+  dtoCtx: PublicDtoCtx,
+  scan: { rows: ReadonlyArray<unknown>; truncated: boolean },
 ): void {
-  if (row?.amountCents !== undefined) target.amountCents = row.amountCents;
-  if (row?.setupFeeCents !== undefined) {
-    target.setupFeeCents = row.setupFeeCents;
-  }
-  if (row?.timeRateCents !== undefined) {
-    target.timeRateCents = row.timeRateCents;
-  }
-  if (row?.unitName !== undefined) target.unitName = row.unitName;
+  const cost = Math.max(1, scan.rows.length + (scan.truncated ? 1 : 0));
+  dtoCtx.readsLeft = Math.max(0, dtoCtx.readsLeft - cost);
+  if (scan.truncated) dtoCtx.truncated = true;
 }
-
-function priceBaseDto(row: Doc<"priceItems"> | null): PublicPricingBaseDto {
-  const dto: PublicPricingBaseDto = {};
-  assignPriceBaseFields(dto, row);
-  return dto;
+function priceBaseFields(row: Doc<"priceItems"> | null) {
+  return {
+    ...(row?.amountCents !== undefined && { amountCents: row.amountCents }),
+    ...(row?.setupFeeCents !== undefined && {
+      setupFeeCents: row.setupFeeCents,
+    }),
+    ...(row?.timeRateCents !== undefined && {
+      timeRateCents: row.timeRateCents,
+    }),
+    ...(row?.unitName !== undefined && { unitName: row.unitName }),
+  };
 }
-
-function priceVariantDto(row: Doc<"priceItems">): PublicPricingVariantDto {
-  const dto: PublicPricingVariantDto = { name: row.variantName ?? "" };
-  assignPriceBaseFields(dto, row);
-  return dto;
+function priceVariantDto(row: Doc<"priceItems">) {
+  return { name: row.variantName ?? "", ...priceBaseFields(row) };
 }
-
-async function getCachedBook(
-  dtoCtx: PublicDtoCtx,
-  organizationId: Id<"organizations">,
-  priceBookId: Id<"priceBooks">,
-): Promise<Doc<"priceBooks"> | null> {
-  if (dtoCtx.cache.books.has(priceBookId)) {
-    return dtoCtx.cache.books.get(priceBookId) ?? null;
+function toEventTypeKind(kind: unknown): EventTypeKind | null {
+  if (kind === "flat") return "WORKSHOP";
+  if (kind === "time") return "FABRICATION";
+  return null;
+}
+// Primary base row follows the canonical booking rule (base rows ordered by
+// creation time then id) so public kind/price matches quote/booking pricing.
+function buildPricingItem(
+  itemId: string,
+  groups: Map<string, Doc<"priceItems">[]>,
+  variantsByItemId: Map<string, Array<ReturnType<typeof priceVariantDto>>>,
+) {
+  const group = groups.get(itemId) ?? [];
+  const bases = group.filter((r) => !r.variantName);
+  const base = bases[0];
+  if (!base || bases.length !== 1) return null;
+  const baseKind = base.kind;
+  const itemKind = toEventTypeKind(baseKind);
+  if (!itemKind) return null;
+  if (group.some((r) => r.variantName && r.kind !== baseKind)) return null;
+  const variants = group
+    .filter((r) => r.variantName !== undefined && r.variantName !== "")
+    .sort(
+      (a, b) =>
+        compareStrings(a.variantName ?? "", b.variantName ?? "") ||
+        compareStrings(a._id, b._id),
+    )
+    .map(priceVariantDto);
+  variantsByItemId.set(itemId, variants);
+  return { itemId, kind: itemKind, base: priceBaseFields(base), variants };
+}
+function buildPricingDto(book: Doc<"priceBooks">, rows: Doc<"priceItems">[]) {
+  if (book.status !== "active" || !/^[A-Z]{3}$/.test(book.currency)) {
+    return null;
   }
-  if (!reserveHydrationReads(dtoCtx, 1)) return null;
-  const book = await getPriceBookById(dtoCtx.ctx, {
-    organizationId,
-    priceBookId,
-  });
-  dtoCtx.cache.books.set(priceBookId, book);
-  return book;
-}
-
-async function getCachedPriceItems(
-  dtoCtx: PublicDtoCtx,
-  priceBookId: Id<"priceBooks">,
-): Promise<Doc<"priceItems">[]> {
-  const cached = dtoCtx.cache.items.get(priceBookId);
-  if (cached) return cached;
-  const remaining = dtoCtx.cache.hydrationReadsRemaining;
-  if (remaining < 2) {
-    dtoCtx.cache.truncated = true;
-    return [];
-  }
-  const itemLimit = Math.min(MAX_PRICE_ITEMS_HYDRATION, remaining - 1);
-  const scan = await listPriceBookRowsPage(dtoCtx.ctx, priceBookId, itemLimit);
-  spendHydrationReads(
-    dtoCtx,
-    Math.max(1, scan.rows.length + (scan.truncated ? 1 : 0)),
-  );
-  if (scan.truncated) {
-    dtoCtx.cache.truncated = true;
-    dtoCtx.cache.truncatedPriceBooks.add(priceBookId);
-  }
-  dtoCtx.cache.items.set(priceBookId, scan.rows);
-  return scan.rows;
-}
-
-/**
- * Public pricing DTO. The primary base row follows the canonical booking
- * rule: base rows (variantName undefined) ordered by creation time then id —
- * not itemId sorting — so public kind/price matches quote/booking pricing.
- * Inactive books or inconsistent row sets return null (fail closed).
- */
-function buildPricingDto(
-  book: Doc<"priceBooks">,
-  rows: Doc<"priceItems">[],
-): PublicPricingDto | null {
-  if (book.status !== "active") return null;
-  if (!/^[A-Z]{3}$/.test(book.currency)) return null;
   if (rows.length === 0) return null;
-  // Canonical primary/base-row order shared with booking pricing.
   const sorted = rows.slice().sort(compareByCreationAsc);
-  const baselineRows = sorted.filter((r) => !r.variantName);
-  const primary = baselineRows[0] ?? null;
+  const primary = sorted.find((r) => !r.variantName) ?? null;
   if (!primary) return null;
-  const primaryKind: unknown = primary.kind;
-  if (primaryKind !== "flat" && primaryKind !== "time") return null;
-  const kind: EventTypeKind =
-    primaryKind === "flat" ? "WORKSHOP" : "FABRICATION";
-
+  const kind = toEventTypeKind(primary.kind);
+  if (!kind) return null;
   const groups = new Map<string, Doc<"priceItems">[]>();
-  for (const row of sorted) {
-    const arr = groups.get(row.itemId) ?? [];
-    arr.push(row);
-    groups.set(row.itemId, arr);
-  }
+  for (const row of sorted)
+    groups.set(row.itemId, [...(groups.get(row.itemId) ?? []), row]);
   const itemIds = Array.from(groups.keys()).sort(compareStrings);
-  const items: PublicPricingItemDto[] = [];
-  const variantsByItemId = new Map<string, PublicPricingVariantDto[]>();
-  for (const itemId of itemIds) {
-    const group = groups.get(itemId) ?? [];
-    const bases = group.filter((r) => !r.variantName);
-    if (bases.length !== 1) return null;
-    const base = bases[0];
-    if (!base) return null;
-    const baseKind: unknown = base.kind;
-    if (baseKind !== "flat" && baseKind !== "time") return null;
-    if (group.some((r) => r.variantName && r.kind !== baseKind)) return null;
-    const itemKind: EventTypeKind =
-      baseKind === "flat" ? "WORKSHOP" : "FABRICATION";
-    const variants = group
-      .filter((r) => r.variantName !== undefined && r.variantName !== "")
-      .sort(
-        (a, b) =>
-          compareStrings(a.variantName ?? "", b.variantName ?? "") ||
-          compareStrings(a._id, b._id),
-      )
-      .map(priceVariantDto);
-    variantsByItemId.set(itemId, variants);
-    items.push({
-      itemId,
-      kind: itemKind,
-      base: priceBaseDto(base),
-      variants,
-    });
-  }
-  if (!itemIds.includes(primary.itemId)) return null;
-  const variants = variantsByItemId.get(primary.itemId) ?? [];
-
-  const pricing: PublicPricingDto = {
+  const variantsByItemId = new Map<
+    string,
+    Array<ReturnType<typeof priceVariantDto>>
+  >();
+  const items = itemIds.flatMap((itemId) => {
+    const item = buildPricingItem(itemId, groups, variantsByItemId);
+    return item ? [item] : [];
+  });
+  if (items.length !== itemIds.length) return null;
+  return {
     priceBookId: book._id,
     currency: book.currency,
     version: book.version,
     primaryItemId: primary.itemId,
     kind,
-    variants,
+    variants: variantsByItemId.get(primary.itemId) ?? [],
     items,
+    ...priceBaseFields(primary),
   };
-  assignPriceBaseFields(pricing, primary);
-  return pricing;
 }
-
 async function resolveCachedFileUrl(
   dtoCtx: PublicDtoCtx,
   storageId: Id<"_storage">,
 ): Promise<string | null> {
-  const cached = dtoCtx.cache.fileUrls.get(storageId);
+  const cached = dtoCtx.fileUrls.get(storageId);
   if (cached !== undefined) return cached;
-  const inFlight = dtoCtx.cache.fileUrlInFlight.get(storageId);
+  const inFlight = dtoCtx.fileInFlight.get(storageId);
   if (inFlight !== undefined) return await inFlight;
-  // Key resolved URLs by storageId and memoize the in-flight promise so
-  // overlapping hydration never races on the shared cache. Budget-exhausted
-  // lookups return null without caching a fabricated null for a real blob.
+  // Memoize the in-flight promise; budget-exhausted lookups return null
+  // without caching a fabricated null for a real blob.
   const task = (async (): Promise<string | null> => {
-    // Reserve the bounded per-storage sibling scan cost so uncached file
-    // resolution cannot blow the transaction document-read limit.
     if (!reserveHydrationReads(dtoCtx, FILE_SIBLING_HYDRATION_READS)) {
       return null;
     }
     const ref = await resolveFileRefForStorageId(dtoCtx.ctx, storageId, {
-      expectedOrganizationId: dtoCtx.cache.organizationId,
+      expectedOrganizationId: dtoCtx.orgId,
     });
     const url = ref?.url ?? null;
-    dtoCtx.cache.fileUrls.set(storageId, url);
+    dtoCtx.fileUrls.set(storageId, url);
     return url;
   })();
-  dtoCtx.cache.fileUrlInFlight.set(storageId, task);
+  dtoCtx.fileInFlight.set(storageId, task);
   try {
     return await task;
   } finally {
-    dtoCtx.cache.fileUrlInFlight.delete(storageId);
+    dtoCtx.fileInFlight.delete(storageId);
   }
 }
-
 async function resolveImageUrls(
   dtoCtx: PublicDtoCtx,
   storageIds: Id<"_storage">[] | undefined,
@@ -515,16 +246,10 @@ async function resolveImageUrls(
   for (const id of storageIds) {
     const url = await resolveCachedFileUrl(dtoCtx, id);
     if (url !== null) urls.push(url);
-    // A missing cache entry means resolution was skipped for budget, not a
-    // genuinely absent/ineligible blob; stop instead of guessing.
-    if (!dtoCtx.cache.fileUrls.has(id)) break;
+    // Missing cache entry means budget-skipped (not absent): stop.
+    if (!dtoCtx.fileUrls.has(id)) break;
   }
   return urls;
-}
-
-interface PublicLinkedProjection<TDto> {
-  dto: TDto | null;
-  stop?: boolean;
 }
 
 async function loadPublicLinkedDocs<
@@ -544,23 +269,19 @@ async function loadPublicLinkedDocs<
   linkKey: (link: TJoin) => TKey;
   cache: Map<TKey, TDoc | null>;
   loadDoc: (key: TKey) => Promise<TDoc | null>;
-  project: (doc: TDoc) => Promise<PublicLinkedProjection<TDto>>;
+  project: (doc: TDoc) => Promise<{ dto: TDto | null; stop?: boolean }>;
 }): Promise<TDto[]> {
   const { dtoCtx, eventType } = args;
-  const joinBudget = dtoCtx.cache.hydrationReadsRemaining;
-  if (joinBudget < 2) {
-    dtoCtx.cache.truncated = true;
+  if (dtoCtx.readsLeft < 2) {
+    dtoCtx.truncated = true;
     return [];
   }
-  const joinLimit = Math.min(MAX_EVENT_TYPE_LINKS_HYDRATION, joinBudget - 1);
-  const joinScan = await args.scanLinks(joinLimit);
-  spendHydrationReads(
-    dtoCtx,
-    Math.max(1, joinScan.rows.length + (joinScan.truncated ? 1 : 0)),
+  const joinLimit = Math.min(
+    MAX_EVENT_TYPE_LINKS_HYDRATION,
+    dtoCtx.readsLeft - 1,
   );
-  if (joinScan.truncated) {
-    dtoCtx.cache.truncated = true;
-  }
+  const joinScan = await args.scanLinks(joinLimit);
+  accountHydrationScan(dtoCtx, joinScan);
   const seen = new Set<TKey>();
   const out: TDto[] = [];
   for (const join of joinScan.rows) {
@@ -573,9 +294,7 @@ async function loadPublicLinkedDocs<
       doc = await args.loadDoc(key);
       args.cache.set(key, doc);
     }
-    if (!doc || doc.organizationId !== eventType.organizationId) {
-      continue;
-    }
+    if (!doc || doc.organizationId !== eventType.organizationId) continue;
     if (!isModerationVisible(doc.moderationStatus)) continue;
     const projected = await args.project(doc);
     if (projected.dto !== null) out.push(projected.dto);
@@ -586,11 +305,10 @@ async function loadPublicLinkedDocs<
   );
   return out;
 }
-
 async function loadPublicMaterials(
   dtoCtx: PublicDtoCtx,
   eventType: Doc<"eventTypes">,
-): Promise<PublicMaterialDto[]> {
+) {
   return await loadPublicLinkedDocs({
     dtoCtx,
     eventType,
@@ -600,7 +318,7 @@ async function loadPublicMaterials(
         limit,
       }),
     linkKey: (join) => join.materialId,
-    cache: dtoCtx.cache.materials,
+    cache: dtoCtx.materials,
     loadDoc: (materialId) =>
       getMaterialById(dtoCtx.ctx, {
         organizationId: eventType.organizationId,
@@ -610,10 +328,7 @@ async function loadPublicMaterials(
       let imageUrl: string | null = null;
       if (material.imageFileId) {
         imageUrl = await resolveCachedFileUrl(dtoCtx, material.imageFileId);
-        if (
-          imageUrl === null &&
-          !dtoCtx.cache.fileUrls.has(material.imageFileId)
-        ) {
+        if (imageUrl === null && !dtoCtx.fileUrls.has(material.imageFileId)) {
           return { dto: null, stop: true };
         }
       }
@@ -631,11 +346,10 @@ async function loadPublicMaterials(
     },
   });
 }
-
 async function loadPublicResources(
   dtoCtx: PublicDtoCtx,
   eventType: Doc<"eventTypes">,
-): Promise<PublicResourceDto[]> {
+) {
   return await loadPublicLinkedDocs({
     dtoCtx,
     eventType,
@@ -645,7 +359,7 @@ async function loadPublicResources(
         limit,
       }),
     linkKey: (join) => join.resourceId,
-    cache: dtoCtx.cache.resources,
+    cache: dtoCtx.resources,
     loadDoc: (resourceId) =>
       getResourceById(dtoCtx.ctx, {
         organizationId: eventType.organizationId,
@@ -664,66 +378,55 @@ async function loadPublicResources(
       }),
   });
 }
-
 async function buildPublicEventTypeDto(
   dtoCtx: PublicDtoCtx,
   eventType: Doc<"eventTypes">,
   visibility: EventTypeVisibility,
-  options: { truncated: boolean },
-): Promise<PublicEventTypeDto>;
-async function buildPublicEventTypeDto(
-  dtoCtx: PublicDtoCtx,
-  eventType: Doc<"eventTypes">,
-  visibility: EventTypeVisibility,
-  options: {
-    truncated: boolean;
-    upcomingOccurrences: PublicUpcomingOccurrenceDto[];
-  },
-): Promise<PublicEventTypeDetailDto>;
-async function buildPublicEventTypeDto(
-  dtoCtx: PublicDtoCtx,
-  eventType: Doc<"eventTypes">,
-  visibility: EventTypeVisibility,
-  options: {
-    truncated: boolean;
-    upcomingOccurrences?: PublicUpcomingOccurrenceDto[];
-  },
-): Promise<PublicEventTypeDto | PublicEventTypeDetailDto> {
-  const book = eventType.priceBookId
-    ? await getCachedBook(
-        dtoCtx,
-        eventType.organizationId,
-        eventType.priceBookId,
-      )
-    : null;
-  let pricing: PublicPricingDto | null = null;
-  if (eventType.priceBookId) {
-    if (
-      book &&
-      book.organizationId === eventType.organizationId &&
-      book.status === "active"
-    ) {
-      const priceRows = await getCachedPriceItems(dtoCtx, book._id);
-      pricing = buildPricingDto(book, priceRows);
+  truncated: boolean,
+) {
+  const priceBookId = eventType.priceBookId;
+  let book: Doc<"priceBooks"> | null = null;
+  if (priceBookId) {
+    if (dtoCtx.books.has(priceBookId)) {
+      book = dtoCtx.books.get(priceBookId) ?? null;
+    } else if (reserveHydrationReads(dtoCtx, 1)) {
+      book = await getPriceBookById(dtoCtx.ctx, {
+        organizationId: eventType.organizationId,
+        priceBookId,
+      });
+      dtoCtx.books.set(priceBookId, book);
     }
   }
-  const kind = pricing ? pricing.kind : null;
-  // Hydrate sequentially so the response-wide read budget is consumed in a
-  // deterministic order and shared DTO caches are never mutated concurrently.
+  let pricing: ReturnType<typeof buildPricingDto> = null;
+  if (
+    book &&
+    book.organizationId === eventType.organizationId &&
+    book.status === "active"
+  ) {
+    let priceRows = dtoCtx.items.get(book._id);
+    if (!priceRows) {
+      if (dtoCtx.readsLeft < 2) {
+        dtoCtx.truncated = true;
+        priceRows = [];
+      } else {
+        const limit = Math.min(MAX_PRICE_ITEMS_HYDRATION, dtoCtx.readsLeft - 1);
+        const scan = await listPriceBookRowsPage(dtoCtx.ctx, book._id, limit);
+        accountHydrationScan(dtoCtx, scan);
+        if (scan.truncated) dtoCtx.truncatedBooks.add(book._id);
+        dtoCtx.items.set(book._id, scan.rows);
+        priceRows = scan.rows;
+      }
+    }
+    pricing = buildPricingDto(book, priceRows);
+  }
+  // Sequential hydration keeps the response-wide read budget deterministic.
   const images = await resolveImageUrls(dtoCtx, eventType.imagesStorageIds);
   const samples = await resolveImageUrls(dtoCtx, eventType.sampleStorageIds);
   const materials = await loadPublicMaterials(dtoCtx, eventType);
   const resources = await loadPublicResources(dtoCtx, eventType);
   const pricingUnavailable =
     eventType.priceBookId !== undefined && pricing === null;
-  const status =
-    eventType.status === "active" &&
-    eventType.availability !== "unavailable" &&
-    !pricingUnavailable
-      ? "Available"
-      : "Unavailable";
-
-  const dto: PublicEventTypeDtoWithOptionalDetail = {
+  return {
     _id: eventType._id,
     name: eventType.name,
     slug: eventType.slug,
@@ -732,9 +435,17 @@ async function buildPublicEventTypeDto(
     capacity: eventType.capacity,
     category: eventType.category ?? null,
     tags: eventType.tags ?? [],
+    ...(eventType.recurrenceFreq !== undefined && {
+      recurrenceFreq: eventType.recurrenceFreq,
+    }),
     visibility,
-    kind,
-    status,
+    kind: pricing ? pricing.kind : null,
+    status:
+      eventType.status === "active" &&
+      eventType.availability !== "unavailable" &&
+      !pricingUnavailable
+        ? "Available"
+        : "Unavailable",
     pricing,
     images,
     samples,
@@ -743,60 +454,47 @@ async function buildPublicEventTypeDto(
     availableDays: eventType.availableDays ?? [],
     materials,
     resources,
-    truncated: options.truncated,
+    truncated,
   };
-  if (eventType.recurrenceFreq !== undefined) {
-    dto.recurrenceFreq = eventType.recurrenceFreq;
-  }
-  if (options.upcomingOccurrences !== undefined) {
-    dto.upcomingOccurrences = options.upcomingOccurrences;
-  }
-  return dto;
 }
-
 async function scanActivePublicTypes(
   ctx: DbCtx,
   organizationId: Id<"organizations">,
-): Promise<BoundedScan<Doc<"eventTypes">>> {
-  // Indexed clean-only scan so moderation-hidden public rows can never
-  // consume the page and starve visible event types.
+) {
   return await listCleanActivePublicEventTypeDocs(ctx, {
     organizationId,
     limit: MAX_PUBLIC_TYPES_SCAN,
   });
 }
-
 export async function getPublicOrganization(
   ctx: DbCtx,
-  args: GetPublicOrganizationArgs,
-): Promise<PublicOrganizationDto | null> {
+  args: { orgSlug?: string },
+) {
   const org = await loadActiveOrganization(ctx, args.orgSlug);
   if (!org) return null;
   const scanned = await scanActivePublicTypes(ctx, org._id);
-  // Filter-then-count over the full bounded look-ahead set (at most
-  // `MAX_PUBLIC_TYPES_SCAN + 1` scanned rows): slicing before filtering would
-  // exclude a visible row sitting just past a full page of hidden rows and
-  // disagree with `listPublicEventTypes`, which filters the same set first.
-  // When `truncated` is set the count is the visible total within that
-  // bounded scan window only.
-  const publicEventTypeCount = scanned.rows.filter((t) =>
-    isModerationVisible(t.moderationStatus),
-  ).length;
   return {
     name: org.name,
     slug: org.slug,
     description: org.description ?? null,
     websiteUrl: org.websiteUrl ?? null,
     timeZone: org.timeZone,
-    publicEventTypeCount,
+    publicEventTypeCount: scanned.rows.filter((t) =>
+      isModerationVisible(t.moderationStatus),
+    ).length,
     truncated: scanned.truncated,
   };
 }
-
 export async function listPublicEventTypes(
   ctx: ReadCtx,
-  args: ListPublicEventTypesArgs,
-): Promise<PublicEventTypeDto[]> {
+  args: {
+    orgSlug?: string;
+    category?: string;
+    tag?: string;
+    search?: string;
+    limit?: number;
+  },
+) {
   const category = normalizeFilter(
     args.category,
     "category",
@@ -811,24 +509,17 @@ export async function listPublicEventTypes(
   const org = await loadActiveOrganization(ctx, args.orgSlug);
   if (!org) return [];
   const scanned = await scanActivePublicTypes(ctx, org._id);
+  const matches = (t: Doc<"eventTypes">): boolean =>
+    isModerationVisible(t.moderationStatus) &&
+    (category === undefined ||
+      (t.category ?? "").trim().toLowerCase() === category) &&
+    (tag === undefined ||
+      (t.tags ?? []).some((value) => value.trim().toLowerCase() === tag)) &&
+    (search === undefined ||
+      t.name.toLowerCase().includes(search) ||
+      t.description.toLowerCase().includes(search));
   const visibleSorted = scanned.rows
-    .filter((t) => isModerationVisible(t.moderationStatus))
-    .filter(
-      (t) =>
-        category === undefined ||
-        (t.category ?? "").trim().toLowerCase() === category,
-    )
-    .filter(
-      (t) =>
-        tag === undefined ||
-        (t.tags ?? []).some((value) => value.trim().toLowerCase() === tag),
-    )
-    .filter(
-      (t) =>
-        search === undefined ||
-        t.name.toLowerCase().includes(search) ||
-        t.description.toLowerCase().includes(search),
-    )
+    .filter(matches)
     .sort(
       (a, b) =>
         compareStrings(a.name, b.name) ||
@@ -836,30 +527,27 @@ export async function listPublicEventTypes(
         compareStrings(a._id, b._id),
     );
   const limitTruncated = visibleSorted.length > limit;
-  const page = visibleSorted.slice(0, limit);
   const dtoCtx = createPublicDtoCtx(ctx, org._id);
-  const out: PublicEventTypeDto[] = [];
-  for (const row of page) {
-    // Track hydration truncation per listed event type rather than letting a
-    // sibling row's truncated materials/resources/price hydration smear onto
-    // every other row in the same response.
-    dtoCtx.cache.truncated = false;
-    const dto = await buildPublicEventTypeDto(dtoCtx, row, "public", {
-      truncated: scanned.truncated || limitTruncated,
-    });
+  return await mapSequential(visibleSorted.slice(0, limit), async (row) => {
+    // Per-row hydration truncation does not smear across sibling rows.
+    dtoCtx.truncated = false;
+    const dto = await buildPublicEventTypeDto(
+      dtoCtx,
+      row,
+      "public",
+      scanned.truncated || limitTruncated,
+    );
     const priceBookTruncated =
       row.priceBookId !== undefined &&
-      dtoCtx.cache.truncatedPriceBooks.has(row.priceBookId);
+      dtoCtx.truncatedBooks.has(row.priceBookId);
     dto.truncated =
       scanned.truncated ||
       limitTruncated ||
-      dtoCtx.cache.truncated ||
+      dtoCtx.truncated ||
       priceBookTruncated;
-    out.push(dto);
-  }
-  return out;
+    return dto;
+  });
 }
-
 function isPublishedEventType(
   eventType: Doc<"eventTypes"> | null,
 ): eventType is Doc<"eventTypes"> & { visibility: EventTypeVisibility } {
@@ -870,11 +558,10 @@ function isPublishedEventType(
     (eventType.visibility === "public" || eventType.visibility === "unlisted")
   );
 }
-
 export async function getPublicEventType(
   ctx: ReadCtx,
-  args: GetPublicEventTypeArgs,
-): Promise<PublicEventTypeDetailDto | null> {
+  args: { orgSlug?: string; slug: string },
+) {
   const org = await loadActiveOrganization(ctx, args.orgSlug);
   if (!org) return null;
   const eventType = await getEventTypeBySlugRaw(ctx, {
@@ -891,7 +578,7 @@ export async function getPublicEventType(
     limit: MAX_UPCOMING_RETURN,
   });
   const upcomingTruncated = upcomingScan.truncated;
-  const upcomingOccurrences: PublicUpcomingOccurrenceDto[] = upcomingScan.rows
+  const upcomingOccurrences = upcomingScan.rows
     .filter((o) => o.organizationId === org._id)
     .map((o) => ({
       _id: o._id,
@@ -906,61 +593,31 @@ export async function getPublicEventType(
     dtoCtx,
     eventType,
     eventType.visibility,
-    {
-      truncated: upcomingTruncated,
-      upcomingOccurrences,
-    },
+    upcomingTruncated,
   );
-  dto.truncated = upcomingTruncated || dtoCtx.cache.truncated;
-  return dto;
+  return {
+    ...dto,
+    upcomingOccurrences,
+    truncated: upcomingTruncated || dtoCtx.truncated,
+  };
 }
-
-async function queryOccurrenceWindow(
-  ctx: DbCtx,
-  args: {
-    organizationId: Id<"organizations">;
-    targetEventTypeId?: Id<"eventTypes">;
-    status: OccurrenceStatus;
-    window: "past" | "future";
-    now: number;
-  },
-): Promise<BoundedScan<Doc<"occurrences">>> {
-  const direction = args.window === "future" ? "asc" : "desc";
-  const range =
-    args.window === "future"
-      ? { rangeStart: args.now }
-      : { rangeEndExclusive: args.now };
-  if (args.targetEventTypeId !== undefined) {
-    const scan = await listOccurrenceDocsByTypeWindow(ctx, {
-      eventTypeId: args.targetEventTypeId,
-      status: args.status,
-      order: direction,
-      limit: MAX_OCCURRENCE_SCAN,
-      ...range,
-    });
-    return { rows: scan.rows, truncated: scan.truncated };
-  }
-  const scan = await listOccurrenceDocsByOrgWindow(ctx, {
-    organizationId: args.organizationId,
-    status: args.status,
-    order: direction,
-    limit: MAX_OCCURRENCE_SCAN,
-    ...range,
-  });
-  return { rows: scan.rows, truncated: scan.truncated };
-}
-
 function compareOccurrenceRows(
   a: Doc<"occurrences">,
   b: Doc<"occurrences">,
 ): number {
   return a.startsAt - b.startsAt || compareStrings(a._id, b._id);
 }
-
 export async function listPublicOccurrences(
   ctx: DbCtx,
-  args: ListPublicOccurrencesArgs,
-): Promise<PublicOccurrenceDto[]> {
+  args: {
+    orgSlug?: string;
+    eventTypeId?: Id<"eventTypes">;
+    eventTypeSlug?: string;
+    includeCancelled?: boolean;
+    includePast?: boolean;
+    limit?: number;
+  },
+) {
   const limit = args.limit ?? DEFAULT_OCCURRENCE_LIMIT;
   if (
     !Number.isSafeInteger(limit) ||
@@ -973,8 +630,7 @@ export async function listPublicOccurrences(
   }
   const org = await loadActiveOrganization(ctx, args.orgSlug);
   if (!org) return [];
-
-  const hasEventTypeFilter =
+  const hasFilter =
     args.eventTypeId !== undefined || args.eventTypeSlug !== undefined;
   let targetEventType: Doc<"eventTypes"> | null = null;
   if (args.eventTypeId !== undefined) {
@@ -997,45 +653,19 @@ export async function listPublicOccurrences(
       slug,
     });
   }
-  if (hasEventTypeFilter) {
-    if (
-      !isPublishedEventType(targetEventType) ||
-      targetEventType.organizationId !== org._id
-    ) {
-      return [];
-    }
+  if (
+    hasFilter &&
+    (!isPublishedEventType(targetEventType) ||
+      targetEventType.organizationId !== org._id)
+  ) {
+    return [];
   }
-
   const now = Date.now();
   const includePast = args.includePast === true;
   const includeCancelled = args.includeCancelled === true;
   let scanTruncated = false;
-
-  const queryStatus = async (
-    status: OccurrenceStatus,
-    window: "past" | "future",
-  ): Promise<Doc<"occurrences">[]> => {
-    const result = await queryOccurrenceWindow(
-      ctx,
-      targetEventType
-        ? {
-            organizationId: org._id,
-            targetEventTypeId: targetEventType._id,
-            status,
-            window,
-            now,
-          }
-        : { organizationId: org._id, status, window, now },
-    );
-    if (result.truncated) scanTruncated = true;
-    return result.rows;
-  };
-
   const typeCache = new Map<Id<"eventTypes">, Doc<"eventTypes"> | null>();
-  if (targetEventType) {
-    typeCache.set(targetEventType._id, targetEventType);
-  }
-
+  if (targetEventType) typeCache.set(targetEventType._id, targetEventType);
   const isPublicOccurrence = async (
     occurrence: Doc<"occurrences">,
   ): Promise<boolean> => {
@@ -1049,39 +679,54 @@ export async function listPublicOccurrences(
       });
       typeCache.set(occurrence.eventTypeId, eventType);
     }
+    const resolved = eventType ?? null;
     return (
-      isPublishedEventType(eventType) &&
-      eventType.organizationId === org._id &&
-      eventType.visibility === "public"
+      isPublishedEventType(resolved) &&
+      resolved.organizationId === org._id &&
+      resolved.visibility === "public"
     );
   };
-
+  const collectVisible = async (
+    statuses: OccurrenceStatus[],
+    window: "past" | "future",
+  ): Promise<Doc<"occurrences">[]> => {
+    const visible: Doc<"occurrences">[] = [];
+    for (const status of statuses) {
+      const order = window === "future" ? "asc" : "desc";
+      const range =
+        window === "future" ? { rangeStart: now } : { rangeEndExclusive: now };
+      const scan = targetEventType
+        ? await listOccurrenceDocsByTypeWindow(ctx, {
+            eventTypeId: targetEventType._id,
+            status,
+            order,
+            limit: MAX_OCCURRENCE_SCAN,
+            ...range,
+          })
+        : await listOccurrenceDocsByOrgWindow(ctx, {
+            organizationId: org._id,
+            status,
+            order,
+            limit: MAX_OCCURRENCE_SCAN,
+            ...range,
+          });
+      if (scan.truncated) scanTruncated = true;
+      for (const row of scan.rows) {
+        if (await isPublicOccurrence(row)) visible.push(row);
+      }
+    }
+    return visible.sort(compareOccurrenceRows);
+  };
   const futureStatuses: OccurrenceStatus[] = ["scheduled"];
   if (includeCancelled) futureStatuses.push("cancelled");
   if (includePast) futureStatuses.push("completed");
-
-  const futureVisibleRows: Doc<"occurrences">[] = [];
-  for (const status of futureStatuses) {
-    const rows = await queryStatus(status, "future");
-    for (const row of rows) {
-      if (await isPublicOccurrence(row)) futureVisibleRows.push(row);
-    }
-  }
-  futureVisibleRows.sort(compareOccurrenceRows);
-
-  const pastVisibleRows: Doc<"occurrences">[] = [];
+  const futureVisibleRows = await collectVisible(futureStatuses, "future");
+  let pastVisibleRows: Doc<"occurrences">[] = [];
   if (includePast) {
     const pastStatuses: OccurrenceStatus[] = ["scheduled", "completed"];
     if (includeCancelled) pastStatuses.push("cancelled");
-    for (const status of pastStatuses) {
-      const rows = await queryStatus(status, "past");
-      for (const row of rows) {
-        if (await isPublicOccurrence(row)) pastVisibleRows.push(row);
-      }
-    }
-    pastVisibleRows.sort(compareOccurrenceRows);
+    pastVisibleRows = await collectVisible(pastStatuses, "past");
   }
-
   const combined = pastVisibleRows
     .concat(futureVisibleRows)
     .sort(compareOccurrenceRows);
@@ -1105,7 +750,6 @@ export async function listPublicOccurrences(
     }
     selected = selected.slice().sort(compareOccurrenceRows);
   }
-
   return selected.map((occurrence) => ({
     _id: occurrence._id,
     eventTypeId: occurrence.eventTypeId,
@@ -1121,16 +765,15 @@ export async function listPublicOccurrences(
     truncated: scanTruncated || limitTruncated,
   }));
 }
-
 export async function getPublicEventIcal(
   ctx: DbCtx,
-  args: GetPublicEventIcalArgs,
-): Promise<PublicEventIcalDto> {
+  args: { orgSlug?: string; eventTypeSlug?: string },
+) {
   const org = await loadActiveOrganization(ctx, args.orgSlug);
   if (!org) throw new ConvexError("Organization not found");
-  let single: Doc<"eventTypes"> | undefined;
-  let visibleTypes: Doc<"eventTypes">[] = [];
-  let typesTruncated = false;
+  let singleEventType: Doc<"eventTypes"> | undefined;
+  let visibleTypes: Array<Doc<"eventTypes">>;
+  let truncated = false;
   if (args.eventTypeSlug !== undefined) {
     const eventType = await getEventTypeBySlugRaw(ctx, {
       organizationId: org._id,
@@ -1139,49 +782,42 @@ export async function getPublicEventIcal(
     if (!isPublishedEventType(eventType)) {
       throw new ConvexError("Event type not found");
     }
-    single = eventType;
+    singleEventType = eventType;
     visibleTypes = [eventType];
   } else {
     const scanned = await scanActivePublicTypes(ctx, org._id);
-    typesTruncated = scanned.truncated;
+    truncated = scanned.truncated;
     visibleTypes = scanned.rows.filter((t) =>
       isModerationVisible(t.moderationStatus),
     );
   }
   const now = Date.now();
   const horizonEnd = now + ICAL_HORIZON_MS;
-  let scanTruncated = false;
-  let eventsTruncated = false;
   const events: IcalEvent[] = [];
-  const singleEventType = single;
   const typeById = new Map(visibleTypes.map((t) => [t._id, t]));
-  const resolveEventType = (eventTypeId: Id<"eventTypes">) =>
-    singleEventType ?? typeById.get(eventTypeId);
-
+  const scanWindow = {
+    status: "scheduled" as const,
+    rangeStart: now,
+    rangeEndExclusive: horizonEnd + 1,
+    order: "asc" as const,
+    limit: ICAL_MAX_SCAN_DOCS,
+  };
   const occurrenceScan = singleEventType
     ? await listOccurrenceDocsByTypeWindow(ctx, {
         eventTypeId: singleEventType._id,
-        status: "scheduled",
-        rangeStart: now,
-        rangeEndExclusive: horizonEnd + 1,
-        order: "asc",
-        limit: ICAL_MAX_SCAN_DOCS,
+        ...scanWindow,
       })
     : await listOccurrenceDocsByOrgWindow(ctx, {
         organizationId: org._id,
-        status: "scheduled",
-        rangeStart: now,
-        rangeEndExclusive: horizonEnd + 1,
-        order: "asc",
-        limit: ICAL_MAX_SCAN_DOCS,
+        ...scanWindow,
       });
-  scanTruncated = occurrenceScan.truncated;
+  if (occurrenceScan.truncated) truncated = true;
   for (const occurrence of occurrenceScan.rows) {
     if (occurrence.organizationId !== org._id) continue;
-    const eventType = resolveEventType(occurrence.eventTypeId);
+    const eventType = singleEventType ?? typeById.get(occurrence.eventTypeId);
     if (!eventType) continue;
     if (events.length >= ICAL_MAX_TOTAL_EVENTS) {
-      eventsTruncated = true;
+      truncated = true;
       break;
     }
     events.push({
@@ -1193,16 +829,18 @@ export async function getPublicEventIcal(
       location: org.name,
     });
   }
-  const calendarName = singleEventType
-    ? `${org.name} - ${singleEventType.name}`
-    : org.name;
-  const filename = singleEventType
-    ? `${org.slug}-${singleEventType.slug}.ics`
-    : `${org.slug}.ics`;
-  const ics = buildIcalFeed({ calendarName, dtstamp: now, events });
+  const ics = buildIcalFeed({
+    calendarName: singleEventType
+      ? `${org.name} - ${singleEventType.name}`
+      : org.name,
+    dtstamp: now,
+    events,
+  });
   return {
-    filename,
+    filename: singleEventType
+      ? `${org.slug}-${singleEventType.slug}.ics`
+      : `${org.slug}.ics`,
     ics,
-    truncated: typesTruncated || scanTruncated || eventsTruncated,
+    truncated,
   };
 }

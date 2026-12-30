@@ -1,30 +1,13 @@
-// Pure helpers for the Today page: schedule timeline geometry, next-step
-// labels, cached time formatters, and registration approval predicates.
-
-import type { Id } from "@convex/_generated/dataModel";
+// Pure Today helpers: schedule geometry, labels, and approval predicates.
+import type { api } from "@convex/_generated/api";
+import type { FunctionReturnType } from "convex/server";
 import { cachedFormatter, formatPHP } from "@/components/admin/shared/format";
 
 const HOUR_MS = 3_600_000;
-
-export interface TodayScheduleItem {
-  bookingId: Id<"bookings">;
-  title: string;
-  kind: string;
-  participantName: string;
-  startsAt: number;
-  endsAt: number;
-  status: string;
-  totalCents: number;
-  totalPaidCents: number;
-  assignedStaffProfileId: Id<"userProfile"> | null;
-}
-
-interface ScheduleNextStep {
-  label: string;
-  needsAction: boolean;
-}
-
-export function scheduleNextStep(row: TodayScheduleItem): ScheduleNextStep {
+type InboxData = FunctionReturnType<typeof api.admin.inbox.getStaffInbox>;
+export type TodayScheduleItem = InboxData["todaySchedule"]["items"][number];
+type PendingApprovalRowLike = InboxData["pendingApprovals"][number];
+export function scheduleNextStep(row: TodayScheduleItem) {
   if (row.status === "completed") {
     return { label: "Completed", needsAction: false };
   }
@@ -45,12 +28,10 @@ export function scheduleNextStep(row: TodayScheduleItem): ScheduleNextStep {
   }
   return { label: "Ready", needsAction: false };
 }
-
 const timeFormatters = new Map<string, Intl.DateTimeFormat>();
 const hourFormatters = new Map<string, Intl.DateTimeFormat>();
-
 export function formatScheduleTime(ts: number, timeZone: string): string {
-  const formatter = cachedFormatter(
+  return cachedFormatter(
     timeFormatters,
     timeZone || "__local__",
     () =>
@@ -59,10 +40,8 @@ export function formatScheduleTime(ts: number, timeZone: string): string {
         minute: "2-digit",
         ...(timeZone ? { timeZone } : {}),
       }),
-  );
-  return formatter.format(ts);
+  ).format(ts);
 }
-
 export function formatScheduleHour(ts: number, timeZone: string): string {
   return cachedFormatter(
     hourFormatters,
@@ -74,7 +53,6 @@ export function formatScheduleHour(ts: number, timeZone: string): string {
       }),
   ).format(ts);
 }
-
 export function formatScheduleRange(
   start: number,
   end: number,
@@ -86,30 +64,12 @@ export function formatScheduleRange(
       : formatScheduleTime(ts, timeZone);
   return `${format(start)}–${format(end)}`;
 }
-
-interface ScheduleLane {
-  row: TodayScheduleItem;
-  lane: number;
-}
-
-interface ScheduleGeometry {
-  paneStart: number;
-  paneEnd: number;
-  pxPerMinute: number;
-  paneHeight: number;
-  scheduleLanes: Array<ScheduleLane>;
-  laneCount: number;
-  paneHours: Array<number>;
-  nowTop: number | null;
-}
-
-// Vertical day timeline geometry: hour-floored window spanning the
-// day's bookings, items placed proportionally with lane assignment for
-// overlaps (greedy first-fit by start time).
+// Vertical day timeline geometry: hour-floored window spanning the day's
+// bookings, proportional placement, greedy first-fit lanes for overlaps.
 export function computeScheduleGeometry(
   items: ReadonlyArray<TodayScheduleItem>,
   now: number,
-): ScheduleGeometry {
+) {
   const paneStart =
     items.length > 0
       ? Math.floor(Math.min(...items.map((row) => row.startsAt)) / HOUR_MS) *
@@ -123,8 +83,7 @@ export function computeScheduleGeometry(
   const paneMinutes = Math.max((paneEnd - paneStart) / 60_000, 60);
   const pxPerMinute = Math.min(1.2, 720 / paneMinutes);
   const paneHeight = paneMinutes * pxPerMinute;
-
-  const scheduleLanes: Array<ScheduleLane> = [];
+  const scheduleLanes: Array<{ row: TodayScheduleItem; lane: number }> = [];
   const laneEnds: Array<number> = [];
   for (const row of items) {
     let lane = laneEnds.findIndex((end) => end <= row.startsAt);
@@ -137,15 +96,12 @@ export function computeScheduleGeometry(
     scheduleLanes.push({ row, lane });
   }
   const laneCount = Math.max(laneEnds.length, 1);
-
   const paneHours: Array<number> = [];
   for (let t = paneStart; t <= paneEnd; t += HOUR_MS) paneHours.push(t);
-
   const nowTop =
     items.length > 0 && now >= paneStart && now <= paneEnd
       ? ((now - paneStart) / 60_000) * pxPerMinute
       : null;
-
   return {
     paneStart,
     paneEnd,
@@ -157,14 +113,6 @@ export function computeScheduleGeometry(
     nowTop,
   };
 }
-
-interface PendingApprovalRowLike {
-  participantId: string;
-  occurrenceStatus: string | null;
-  occurrenceStartsAt: number | null;
-  eventTypeStatus: string | null;
-}
-
 export function approvalBlockedReason(
   row: PendingApprovalRowLike,
   currentProfileId: string | null | undefined,

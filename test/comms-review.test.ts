@@ -1,234 +1,161 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
-import type { Id } from "../convex/_generated/dataModel";
+import type { Doc, Id, TableNames } from "../convex/_generated/dataModel";
 import { idempotencyKey, retryBackoffSeconds } from "../shared/notifications";
 import {
-  flushScheduledFunctions,
-  resolveTestSubject,
-  setupUsers,
-} from "./helper";
-import { withEnv } from "./testEnv";
+  addMember,
+  auditActions,
+  createExtraUser,
+  createOrg,
+  insertBooking,
+  insertCleanFile,
+  insertNotification,
+  profileIdBySubject,
+} from "./fixtures";
+import { flushScheduledFunctions, setupUsers, type TestSetup } from "./helper";
+import { withEnv, withUnmoderatedText } from "./testEnv";
 
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
+type MutCtx = Parameters<Parameters<TestSetup["t"]["run"]>[0]>[0];
+type OrgId = Id<"organizations">;
 
-async function profileIdBySubject(
-  t: Ctx["t"],
-  subject: string,
-): Promise<Id<"userProfile">> {
-  const id = await t.run(async (c) => {
-    const profile = await c.db
-      .query("userProfile")
-      .withIndex("by_userId", (q) =>
-        q.eq("userId", resolveTestSubject(t, subject)),
-      )
-      .first();
-    return profile?._id;
-  });
-  if (!id) throw new Error(`profile missing: ${subject}`);
-  return id;
-}
+const getDoc = <T extends TableNames>(ctx: TestSetup, table: T, id: Id<T>) =>
+  ctx.t.run((c) => c.db.get(table, id));
+const patchDoc = <T extends TableNames>(
+  ctx: TestSetup,
+  table: T,
+  id: Id<T>,
+  patch: Partial<Doc<T>>,
+) => ctx.t.run((c) => c.db.patch(table, id, patch as never));
+const throws = (p: Promise<unknown>, rx: RegExp) =>
+  expect(p).rejects.toThrow(rx);
 
-async function createOrg(ctx: Ctx, name: string): Promise<Id<"organizations">> {
-  const created = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
-    { name },
+async function setupChat(ctx: TestSetup, orgName: string, title = "Chat") {
+  const org = await createOrg(ctx, orgName);
+  const harleyId = await profileIdBySubject(ctx.t, "1");
+  await addMember(ctx, org, harleyId);
+  const { conversationId: conv } = await ctx.tMaker.mutation(
+    api.comms.chat.createConversation,
+    { organizationId: org, title, memberProfileIds: [harleyId] },
   );
-  return created.organizationId as Id<"organizations">;
+  const { threadId: th } = await ctx.tMaker.mutation(
+    api.comms.chat.createThread,
+    { organizationId: org, conversationId: conv, title: "General" },
+  );
+  return { org, harleyId, conv, th };
 }
 
-async function ensureMembership(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  userProfileId: Id<"userProfile">,
-  role: "owner" | "admin" | "staff" | "member" = "member",
-): Promise<void> {
-  await ctx.t.run(async (c) => {
-    const existing = await c.db
-      .query("memberships")
-      .withIndex("by_org_user", (q) =>
-        q
-          .eq("organizationId", organizationId)
-          .eq("userProfileId", userProfileId),
-      )
-      .first();
-    if (!existing) {
-      await c.db.insert("memberships", {
-        organizationId,
-        userProfileId,
-        role,
-        status: "active",
-      });
-    }
-  });
-}
-
-async function createActor(
-  ctx: Ctx,
-  userId: string,
-  name: string,
-  email: string,
-) {
-  const id = await ctx.t.run((c) =>
-    c.db.insert("userProfile", {
-      userId,
-      name,
-      email,
-      privileges: [],
-      accountStatus: "active",
+const mkNotif = (
+  ctx: TestSetup,
+  org: OrgId,
+  recipientProfileId: Id<"userProfile">,
+  opts: Partial<Parameters<typeof insertNotification>[1]> = {},
+) =>
+  insertNotification(ctx, {
+    organizationId: org,
+    recipientProfileId,
+    payload: JSON.stringify({
+      bookingTitle: "Review",
+      participantName: "Harley",
+      totalCents: 100,
+      kind: "event",
     }),
-  );
-  return { id, t: ctx.t.withIdentity({ subject: userId, name }) };
-}
-
-async function insertCleanFile(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  uploaderId: Id<"userProfile">,
-): Promise<Id<"fileRecords">> {
-  return ctx.t.run(async (c) => {
-    const storageId = await c.storage.store(
-      new Blob(["hello"], { type: "image/png" }),
-    );
-    return c.db.insert("fileRecords", {
-      organizationId,
-      storageId,
-      originalName: "hello.png",
-      mimeType: "image/png",
-      status: "pending",
-      moderationStatus: "clean",
-      uploadedBy: uploaderId,
-    });
+    ...opts,
   });
-}
 
-async function insertBooking(
-  ctx: Ctx,
-  args: {
-    organizationId: Id<"organizations">;
-    participantProfileId: Id<"userProfile">;
-    status:
-      | "pending"
-      | "approved"
-      | "rejected"
-      | "completed"
-      | "cancelled"
-      | "paid"
-      | "claimed";
-    title?: string;
-  },
-): Promise<Id<"bookings">> {
-  return ctx.t.run((c) =>
-    c.db.insert("bookings", {
-      organizationId: args.organizationId,
-      kind: "service_job",
-      participantProfileId: args.participantProfileId,
-      title: args.title ?? "Review booking",
-      description: "",
-      notes: "",
-      status: args.status,
-      totalCents: 1000,
-      totalPaidCents: 0,
-      stockAllocated: false,
-      // Outbox booking-derived effects gate on a resolved clean verdict;
-      // these benign fixtures model already-moderated bookings.
-      moderationStatus: "clean",
-      createdAt: Date.now(),
-    }),
-  );
-}
-
-async function insertReminder(
-  ctx: Ctx,
-  args: {
-    organizationId: Id<"organizations">;
-    recipientProfileId: Id<"userProfile">;
+const mkRem = (
+  ctx: TestSetup,
+  org: OrgId,
+  recipientProfileId: Id<"userProfile">,
+  referenceTime: number,
+  fireAt: number,
+  extra: {
     aggregateType?: string;
     aggregateId?: string;
-    referenceTime: number;
-    fireAt: number;
     context?: string;
-    status?: "scheduled" | "cancelled" | "failed" | "dispatched";
     nextAttemptAt?: number;
-    idempotencyKey?: string;
-  },
-): Promise<Id<"reminders">> {
-  return ctx.t.run((c) =>
+  } = {},
+) =>
+  ctx.t.run((c) =>
     c.db.insert("reminders", {
-      organizationId: args.organizationId,
-      recipientProfileId: args.recipientProfileId,
-      aggregateType: args.aggregateType ?? "review",
-      aggregateId: args.aggregateId ?? "aggregate",
+      organizationId: org,
+      recipientProfileId,
+      aggregateType: extra.aggregateType ?? "review",
+      aggregateId: extra.aggregateId ?? "aggregate",
       reminderKey: "booking.upcoming",
-      referenceTime: args.referenceTime,
+      referenceTime,
       offsetMinutesBefore: 60,
-      fireAt: args.fireAt,
-      channel: "email",
-      status: args.status ?? "scheduled",
-      idempotencyKey: args.idempotencyKey ?? `review-rem-${Math.random()}`,
-      context:
-        args.context ??
-        JSON.stringify({
-          bookingTitle: "Review",
-          participantName: "Harley",
-          startsAt: new Date(args.referenceTime).toISOString(),
-        }),
-      attempts: 0,
-      ...(args.nextAttemptAt !== undefined
-        ? { nextAttemptAt: args.nextAttemptAt }
-        : {}),
-    }),
-  );
-}
-
-async function insertNotification(
-  ctx: Ctx,
-  args: {
-    organizationId: Id<"organizations">;
-    recipientProfileId: Id<"userProfile">;
-    aggregateType?: string;
-    aggregateId?: string;
-    templateKey?: string;
-    eventType?: string;
-    status?: "pending" | "sent" | "deadLetter" | "cancelled";
-    fireAt?: number;
-    nextAttemptAt?: number;
-    idempotencyKey?: string;
-    subject?: string;
-    body?: string;
-    payload?: string;
-  },
-): Promise<Id<"notifications">> {
-  const fireAt = args.fireAt ?? Date.now();
-  return ctx.t.run((c) =>
-    c.db.insert("notifications", {
-      organizationId: args.organizationId,
-      recipientProfileId: args.recipientProfileId,
-      channel: "email",
-      templateKey: args.templateKey ?? "booking.created",
-      eventType: args.eventType ?? "booking.created",
-      ...(args.aggregateType !== undefined
-        ? { aggregateType: args.aggregateType }
-        : {}),
-      ...(args.aggregateId !== undefined
-        ? { aggregateId: args.aggregateId }
-        : {}),
-      subject: args.subject ?? "Subject",
-      body: args.body ?? "Body",
-      payload:
-        args.payload ??
-        JSON.stringify({
-          bookingTitle: "Review",
-          participantName: "Harley",
-          totalCents: 100,
-          kind: "event",
-        }),
-      status: args.status ?? "pending",
-      idempotencyKey: args.idempotencyKey ?? `review-notif-${Math.random()}`,
       fireAt,
-      nextAttemptAt: args.nextAttemptAt ?? fireAt,
+      channel: "email",
+      status: "scheduled",
+      idempotencyKey: `review-rem-${Math.random()}`,
+      context:
+        extra.context ??
+        JSON.stringify({
+          bookingTitle: "Review",
+          participantName: "Harley",
+          startsAt: new Date(referenceTime).toISOString(),
+        }),
       attempts: 0,
+      ...(extra.nextAttemptAt !== undefined
+        ? { nextAttemptAt: extra.nextAttemptAt }
+        : {}),
     }),
   );
+
+const mkHook = async (
+  ctx: TestSetup,
+  org: OrgId,
+  url: string,
+  secret: string,
+) =>
+  (
+    await ctx.tMaker.mutation(api.webhooks.endpoints.createWebhookEndpoint, {
+      organizationId: org,
+      url,
+      events: ["*"],
+      secret,
+    })
+  ).endpointId;
+
+const mkDelivery = (
+  c: MutCtx,
+  org: OrgId,
+  endpointId: Id<"webhookEndpoints">,
+  eventId: string,
+  extra: Partial<Omit<Doc<"webhookDeliveries">, "_id" | "_creationTime">> = {},
+) =>
+  c.db.insert("webhookDeliveries", {
+    organizationId: org,
+    endpointId,
+    eventId,
+    eventType: "booking.created",
+    payload: "{}",
+    status: "pending",
+    attempts: 0,
+    nextAttemptAt: Date.now(),
+    ...extra,
+  });
+
+const dispatchHooks = (ctx: TestSetup, limit: number, now: number) =>
+  ctx.t.action(internal.webhooks.delivery.dispatchDueWebhookDeliveries, {
+    limit,
+    now,
+  });
+
+const claimHooks = (ctx: TestSetup, limit: number, now: number) =>
+  ctx.t.mutation(internal.webhooks.delivery.claimDueWebhookDeliveries, {
+    limit,
+    now,
+  });
+
+async function withMockFetch<T>(mock: typeof fetch, fn: () => Promise<T>) {
+  const original = globalThis.fetch;
+  globalThis.fetch = mock;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = original;
+  }
 }
 
 describe("comms-review shared notifications kernel", () => {
@@ -246,15 +173,11 @@ describe("comms-review shared notifications kernel", () => {
     ];
     const seen = new Map<string, string[]>();
     const lists: string[][] = [[]];
-    for (let i = 0; i < tokens.length; i++) {
-      const t1 = tokens[i] as string;
+    for (const t1 of tokens) {
       lists.push([t1]);
-      for (let j = 0; j < tokens.length; j++) {
-        const t2 = tokens[j] as string;
+      for (const t2 of tokens) {
         lists.push([t1, t2]);
-        for (let k = 0; k < tokens.length; k++) {
-          lists.push([t1, t2, tokens[k] as string]);
-        }
+        for (const t3 of tokens) lists.push([t1, t2, t3]);
       }
     }
     for (const parts of lists) {
@@ -293,90 +216,67 @@ describe("comms-review shared notifications kernel", () => {
 describe("comms-review chat moderation fail-closed", () => {
   test("bypass on inserts clean visible without provider; bypass off + no key fails hidden; undefined hidden", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Review Moderation Lab");
-    const harleyId = await profileIdBySubject(ctx.t, "1");
-    await ensureMembership(ctx, organizationId, harleyId);
-    const { conversationId } = await ctx.tMaker.mutation(
-      api.comms.chat.createConversation,
-      { organizationId, title: "Mod", memberProfileIds: [harleyId] },
+    const { org, conv, th } = await setupChat(
+      ctx,
+      "Review Moderation Lab",
+      "Mod",
     );
-    const { threadId } = await ctx.tMaker.mutation(
-      api.comms.chat.createThread,
-      {
-        organizationId,
-        conversationId,
-        title: "General",
-      },
-    );
+    const list = () =>
+      ctx.tMaker.query(api.comms.chat.listMessages, {
+        organizationId: org,
+        threadId: th,
+      });
+    const getMsg = (id: Id<"commsMessages">) =>
+      getDoc(ctx, "commsMessages", id);
+    const send = (
+      content: string,
+      attachmentFileIds?: Array<Id<"fileRecords">>,
+    ) =>
+      ctx.tMaker.mutation(api.comms.chat.sendMessage, {
+        organizationId: org,
+        conversationId: conv,
+        threadId: th,
+        content,
+        ...(attachmentFileIds ? { attachmentFileIds } : {}),
+      });
 
+    await withUnmoderatedText(async () => {
+      const { messageId: id } = await send("bypass hello");
+      expect((await getMsg(id))?.moderationStatus).toBe("clean");
+      expect((await list()).find((m) => m._id === id)).toMatchObject({
+        content: "bypass hello",
+        moderationStatus: "clean",
+      });
+    });
+
+    const { fileId } = await insertCleanFile(ctx, ctx.makerId, "hello.png", {
+      organizationId: org,
+    });
     await withEnv(
-      { ALLOW_UNMODERATED_TEXT: "true", OPENAI_API_KEY: undefined },
+      { ALLOW_UNMODERATED_TEXT: undefined, OPENAI_API_KEY: undefined },
       async () => {
-        const sent = await ctx.tMaker.mutation(api.comms.chat.sendMessage, {
-          organizationId,
-          conversationId,
-          threadId,
-          content: "bypass hello",
-        });
-        const row = await ctx.t.run((c) =>
-          c.db.get("commsMessages", sent.messageId),
-        );
-        expect(row?.moderationStatus).toBe("clean");
-        const listed = await ctx.tMaker.query(api.comms.chat.listMessages, {
-          organizationId,
-          threadId,
-        });
-        expect(listed.find((m) => m._id === sent.messageId)).toMatchObject({
-          content: "bypass hello",
-          moderationStatus: "clean",
-        });
-      },
-    );
-
-    const fileId = await insertCleanFile(ctx, organizationId, ctx.makerId);
-    await withEnv({ ALLOW_UNMODERATED_TEXT: undefined }, async () => {
-      await withEnv({ OPENAI_API_KEY: undefined }, async () => {
-        const sent = await ctx.tMaker.mutation(api.comms.chat.sendMessage, {
-          organizationId,
-          conversationId,
-          threadId,
-          content: "no key secret",
-          attachmentFileIds: [fileId],
-        });
-        const row = await ctx.t.run((c) =>
-          c.db.get("commsMessages", sent.messageId),
-        );
-        expect(row?.moderationStatus).toBe("failed");
-        const listed = await ctx.tMaker.query(api.comms.chat.listMessages, {
-          organizationId,
-          threadId,
-        });
-        const dto = listed.find((m) => m._id === sent.messageId);
-        expect(dto).toMatchObject({
+        const { messageId: id } = await send("no key secret", [fileId]);
+        expect((await getMsg(id))?.moderationStatus).toBe("failed");
+        expect((await list()).find((m) => m._id === id)).toMatchObject({
           content: "",
           moderationStatus: "failed",
           files: [],
           fileUrl: null,
         });
-      });
-    });
+      },
+    );
 
-    // Rows without moderationStatus fail closed under the strict gate.
     const legacyId = await ctx.t.run((c) =>
       c.db.insert("commsMessages", {
-        organizationId,
-        conversationId,
-        threadId,
+        organizationId: org,
+        conversationId: conv,
+        threadId: th,
         senderKind: "system",
         content: "legacy hidden",
         createdAt: Date.now(),
       }),
     );
-    const listedAfter = await ctx.tMaker.query(api.comms.chat.listMessages, {
-      organizationId,
-      threadId,
-    });
-    expect(listedAfter.find((m) => m._id === legacyId)).toMatchObject({
+    expect((await list()).find((m) => m._id === legacyId)).toMatchObject({
       content: "",
       moderationStatus: null,
     });
@@ -385,33 +285,33 @@ describe("comms-review chat moderation fail-closed", () => {
 
   test("provider clean/flagged applies; errors/empty/short results retry then fail closed", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(
+    const { org, conv, th } = await setupChat(
       ctx,
       "Review Moderation Provider Lab",
+      "Mod2",
     );
-    const harleyId = await profileIdBySubject(ctx.t, "1");
-    await ensureMembership(ctx, organizationId, harleyId);
-    const { conversationId } = await ctx.tMaker.mutation(
-      api.comms.chat.createConversation,
-      { organizationId, title: "Mod2", memberProfileIds: [harleyId] },
-    );
-    const { threadId } = await ctx.tMaker.mutation(
-      api.comms.chat.createThread,
-      {
-        organizationId,
-        conversationId,
-        title: "General",
-      },
-    );
+    const list = () =>
+      ctx.tMaker.query(api.comms.chat.listMessages, {
+        organizationId: org,
+        threadId: th,
+      });
+    const getMsg = (id: Id<"commsMessages">) =>
+      getDoc(ctx, "commsMessages", id);
+    const send = (content: string) =>
+      ctx.tMaker.mutation(api.comms.chat.sendMessage, {
+        organizationId: org,
+        conversationId: conv,
+        threadId: th,
+        content,
+      });
 
-    const originalFetch = globalThis.fetch;
-    try {
-      await withEnv({ ALLOW_UNMODERATED_TEXT: undefined }, async () => {
-        await withEnv({ OPENAI_API_KEY: "review-test-key" }, async () => {
-          let responseKind: "clean" | "flagged" | "empty" | "malformed" =
-            "clean";
-          let fetchCalls = 0;
-          globalThis.fetch = (async () => {
+    let responseKind: "clean" | "flagged" | "empty" | "malformed" = "clean";
+    let fetchCalls = 0;
+    await withEnv(
+      { ALLOW_UNMODERATED_TEXT: undefined, OPENAI_API_KEY: "review-test-key" },
+      () =>
+        withMockFetch(
+          (async () => {
             fetchCalls++;
             const results =
               responseKind === "clean"
@@ -426,116 +326,67 @@ describe("comms-review chat moderation fail-closed", () => {
               status: 200,
               json: async () => ({ results }),
             } as Response;
-          }) as typeof fetch;
-
-          const cleanSent = await ctx.tMaker.mutation(
-            api.comms.chat.sendMessage,
-            {
-              organizationId,
-              conversationId,
-              threadId,
-              content: "clean message",
-            },
-          );
-          const pendingRow = await ctx.t.run((c) =>
-            c.db.get("commsMessages", cleanSent.messageId),
-          );
-          expect(pendingRow?.moderationStatus).toBe("pending");
-          const hiddenList = await ctx.tMaker.query(
-            api.comms.chat.listMessages,
-            { organizationId, threadId },
-          );
-          expect(
-            hiddenList.find((m) => m._id === cleanSent.messageId),
-          ).toMatchObject({ content: "", moderationStatus: "pending" });
-
-          await flushScheduledFunctions(ctx.t);
-          expect(fetchCalls).toBe(1);
-          const cleanRow = await ctx.t.run((c) =>
-            c.db.get("commsMessages", cleanSent.messageId),
-          );
-          expect(cleanRow?.moderationStatus).toBe("clean");
-          const visibleList = await ctx.tMaker.query(
-            api.comms.chat.listMessages,
-            { organizationId, threadId },
-          );
-          expect(
-            visibleList.find((m) => m._id === cleanSent.messageId),
-          ).toMatchObject({ content: "clean message" });
-
-          // Production worker: flagged hides; empty/short results retry
-          // hidden and finally transition to failed on the final attempt.
-          responseKind = "flagged";
-          const flaggedSent = await ctx.tMaker.mutation(
-            api.comms.chat.sendMessage,
-            {
-              organizationId,
-              conversationId,
-              threadId,
-              content: "flag me",
-            },
-          );
-          await flushScheduledFunctions(ctx.t);
-          const flaggedRow = await ctx.t.run((c) =>
-            c.db.get("commsMessages", flaggedSent.messageId),
-          );
-          expect(flaggedRow?.moderationStatus).toBe("flagged");
-          expect(flaggedRow?.moderationCategory).toBeTruthy();
-
-          for (const kind of ["empty", "malformed"] as const) {
-            responseKind = kind;
-            const badSent = await ctx.tMaker.mutation(
-              api.comms.chat.sendMessage,
+          }) as typeof fetch,
+          async () => {
+            const { messageId: cleanId } = await send("clean message");
+            expect((await getMsg(cleanId))?.moderationStatus).toBe("pending");
+            expect((await list()).find((m) => m._id === cleanId)).toMatchObject(
               {
-                organizationId,
-                conversationId,
-                threadId,
-                content: `bad ${kind}`,
+                content: "",
+                moderationStatus: "pending",
               },
             );
-            const findTask = async () => {
-              const task = await ctx.t.run((c) =>
-                c.db
-                  .query("moderationTasks")
-                  .withIndex("by_target_status", (q) =>
-                    q
-                      .eq("targetType", "commsMessage")
-                      .eq("targetId", badSent.messageId),
-                  )
-                  .first(),
-              );
-              if (!task) throw new Error("missing chat moderation task");
-              return task;
-            };
-            const firstTask = await findTask();
-            await ctx.t.action(
-              internal.content.moderationQueue.processModerationTask,
-              { taskId: firstTask._id },
+
+            await flushScheduledFunctions(ctx.t);
+            expect(fetchCalls).toBe(1);
+            expect((await getMsg(cleanId))?.moderationStatus).toBe("clean");
+            expect((await list()).find((m) => m._id === cleanId)).toMatchObject(
+              {
+                content: "clean message",
+              },
             );
-            let row = await ctx.t.run((c) =>
-              c.db.get("commsMessages", badSent.messageId),
-            );
-            expect(row?.moderationStatus).toBe("pending");
-            for (const expected of ["pending", "failed"] as const) {
-              const task = await findTask();
-              await ctx.t.run((c) =>
-                c.db.patch("moderationTasks", task._id, { nextAttemptAt: 0 }),
-              );
-              await ctx.t.action(
-                internal.content.moderationQueue.processModerationTask,
-                { taskId: task._id },
-              );
-              row = await ctx.t.run((c) =>
-                c.db.get("commsMessages", badSent.messageId),
-              );
-              expect(row?.moderationStatus).toBe(expected);
+
+            responseKind = "flagged";
+            const { messageId: flagId } = await send("flag me");
+            await flushScheduledFunctions(ctx.t);
+            const flaggedRow = await getMsg(flagId);
+            expect(flaggedRow?.moderationStatus).toBe("flagged");
+            expect(flaggedRow?.moderationCategory).toBeTruthy();
+
+            for (const kind of ["empty", "malformed"] as const) {
+              responseKind = kind;
+              const { messageId: badId } = await send(`bad ${kind}`);
+              const findTask = async () => {
+                const task = await ctx.t.run((c) =>
+                  c.db
+                    .query("moderationTasks")
+                    .withIndex("by_target_status", (q) =>
+                      q.eq("targetType", "commsMessage").eq("targetId", badId),
+                    )
+                    .first(),
+                );
+                if (!task) throw new Error("missing chat moderation task");
+                return task;
+              };
+              const proc = (taskId: Id<"moderationTasks">) =>
+                ctx.t.action(
+                  internal.content.moderationQueue.processModerationTask,
+                  { taskId },
+                );
+              await proc((await findTask())._id);
+              expect((await getMsg(badId))?.moderationStatus).toBe("pending");
+              for (const expected of ["pending", "failed"] as const) {
+                const task = await findTask();
+                await patchDoc(ctx, "moderationTasks", task._id, {
+                  nextAttemptAt: 0,
+                });
+                await proc(task._id);
+                expect((await getMsg(badId))?.moderationStatus).toBe(expected);
+              }
             }
-          }
-        });
-      });
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
+          },
+        ),
+    );
     await flushScheduledFunctions(ctx.t);
   });
 });
@@ -543,78 +394,61 @@ describe("comms-review chat moderation fail-closed", () => {
 describe("comms-review conversation lifecycle", () => {
   test("archived metadata mutations reject; last member removal rejects; traces drain past old caps", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Review Comms Lifecycle Lab");
-    const harleyId = await profileIdBySubject(ctx.t, "1");
-    await ensureMembership(ctx, organizationId, harleyId);
-    const dana = await createActor(
+    const { org, harleyId, conv, th } = await setupChat(
+      ctx,
+      "Review Comms Lifecycle Lab",
+      "Lifecycle",
+    );
+    const dana = await createExtraUser(
       ctx,
       "review-dana",
       "Dana Review",
       "dana-review@example.test",
     );
-    await ensureMembership(ctx, organizationId, dana.id);
+    await addMember(ctx, org, dana.id);
 
-    const { conversationId } = await ctx.tMaker.mutation(
-      api.comms.chat.createConversation,
-      { organizationId, title: "Lifecycle", memberProfileIds: [harleyId] },
-    );
-    const { threadId } = await ctx.tMaker.mutation(
-      api.comms.chat.createThread,
-      {
-        organizationId,
-        conversationId,
-        title: "General",
-      },
-    );
-    await ctx.t.run((c) =>
-      c.db.patch("commsConversations", conversationId, { archived: true }),
-    );
-    await expect(
+    await patchDoc(ctx, "commsConversations", conv, { archived: true });
+    for (const p of [
       ctx.tMaker.mutation(api.comms.chat.updateConversationTitle, {
-        organizationId,
-        conversationId,
+        organizationId: org,
+        conversationId: conv,
         title: "Nope",
       }),
-    ).rejects.toThrow(/archived/);
-    await expect(
       ctx.tMaker.mutation(api.comms.chat.addConversationMember, {
-        organizationId,
-        conversationId,
+        organizationId: org,
+        conversationId: conv,
         userProfileId: dana.id,
       }),
-    ).rejects.toThrow(/archived/);
-    await expect(
       ctx.tMaker.mutation(api.comms.chat.removeConversationMember, {
-        organizationId,
-        conversationId,
+        organizationId: org,
+        conversationId: conv,
         userProfileId: harleyId,
       }),
-    ).rejects.toThrow(/archived/);
+    ]) {
+      await throws(p, /archived/);
+    }
 
-    // Last-member guard.
     const { conversationId: soloId } = await ctx.tMaker.mutation(
       api.comms.chat.createConversation,
-      { organizationId, title: "Solo" },
+      { organizationId: org, title: "Solo" },
     );
-    await expect(
+    await throws(
       ctx.tMaker.mutation(api.comms.chat.removeConversationMember, {
-        organizationId,
+        organizationId: org,
         conversationId: soloId,
         userProfileId: ctx.makerId,
       }),
-    ).rejects.toThrow(/last member/);
-
-    await ctx.t.run((c) =>
-      c.db.patch("commsConversations", conversationId, { archived: false }),
+      /last member/,
     );
 
-    // Seed far more than old 50/10/500 caps for harley's traces.
+    await patchDoc(ctx, "commsConversations", conv, { archived: false });
+
     const now = Date.now();
     const extraThreadIds = await ctx.t.run(async (c) => {
       for (let i = 0; i < 60; i++) {
         await c.db.insert("commsPresence", {
-          organizationId,
-          conversationId,
+          organizationId: org,
+          conversationId: conv,
           userProfileId: harleyId,
           lastSeenAt: now - 10_000,
           expiresAt: now + 60_000,
@@ -622,8 +456,8 @@ describe("comms-review conversation lifecycle", () => {
       }
       for (let i = 0; i < 12; i++) {
         await c.db.insert("commsReads", {
-          organizationId,
-          threadId,
+          organizationId: org,
+          threadId: th,
           userProfileId: harleyId,
           lastReadMessageCount: i,
           lastReadAt: now,
@@ -632,8 +466,8 @@ describe("comms-review conversation lifecycle", () => {
       const ids: Array<Id<"commsThreads">> = [];
       for (let i = 0; i < 501; i++) {
         const id = await c.db.insert("commsThreads", {
-          organizationId,
-          conversationId,
+          organizationId: org,
+          conversationId: conv,
           title: `T${i}`,
           archived: false,
           messageCount: 0,
@@ -641,7 +475,7 @@ describe("comms-review conversation lifecycle", () => {
         ids.push(id);
         if (i === 500) {
           await c.db.insert("commsReads", {
-            organizationId,
+            organizationId: org,
             threadId: id,
             userProfileId: harleyId,
             lastReadMessageCount: 1,
@@ -652,8 +486,8 @@ describe("comms-review conversation lifecycle", () => {
       return ids;
     });
     await ctx.tMaker.mutation(api.comms.chat.removeConversationMember, {
-      organizationId,
-      conversationId,
+      organizationId: org,
+      conversationId: conv,
       userProfileId: harleyId,
     });
     const traces = await ctx.t.run(async (c) => ({
@@ -661,9 +495,7 @@ describe("comms-review conversation lifecycle", () => {
         await c.db
           .query("commsPresence")
           .withIndex("by_conversation_user", (q) =>
-            q
-              .eq("conversationId", conversationId)
-              .eq("userProfileId", harleyId),
+            q.eq("conversationId", conv).eq("userProfileId", harleyId),
           )
           .collect()
       ).length,
@@ -685,27 +517,17 @@ describe("comms-review conversation lifecycle", () => {
 describe("comms-review chat pagination bounds", () => {
   test("getMessagesPaginated rejects invalid numItems and clamps maximum read limits", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Review Pagination Lab");
-    const harleyId = await profileIdBySubject(ctx.t, "1");
-    await ensureMembership(ctx, organizationId, harleyId);
-    const { conversationId } = await ctx.tMaker.mutation(
-      api.comms.chat.createConversation,
-      { organizationId, title: "Paging", memberProfileIds: [harleyId] },
-    );
-    const { threadId } = await ctx.tMaker.mutation(
-      api.comms.chat.createThread,
-      {
-        organizationId,
-        conversationId,
-        title: "History",
-      },
+    const { org, conv, th } = await setupChat(
+      ctx,
+      "Review Pagination Lab",
+      "Paging",
     );
     await ctx.t.run(async (c) => {
       for (let i = 0; i < 3; i++) {
         await c.db.insert("commsMessages", {
-          organizationId,
-          conversationId,
-          threadId,
+          organizationId: org,
+          conversationId: conv,
+          threadId: th,
           senderKind: "user",
           senderProfileId: ctx.makerId,
           content: `m${i}`,
@@ -714,56 +536,36 @@ describe("comms-review chat pagination bounds", () => {
         });
       }
     });
-    for (const badNumItems of [0, 101, 1_000_000_000, -1, 1.5]) {
-      await expect(
-        ctx.tMaker.query(api.comms.chat.getMessagesPaginated, {
-          organizationId,
-          conversationId,
-          threadId,
-          paginationOpts: { numItems: badNumItems, cursor: null },
-        }),
-      ).rejects.toThrow(/numItems/);
+    const paginate = (opts: {
+      numItems: number;
+      cursor: string | null;
+      maximumRowsRead?: number;
+      maximumBytesRead?: number;
+    }) =>
+      ctx.tMaker.query(api.comms.chat.getMessagesPaginated, {
+        organizationId: org,
+        conversationId: conv,
+        threadId: th,
+        paginationOpts: opts,
+      });
+
+    for (const bad of [0, 101, 1_000_000_000, -1, 1.5]) {
+      await throws(paginate({ numItems: bad, cursor: null }), /numItems/);
     }
-    for (const bad of [0, -5, 1.5]) {
-      await expect(
-        ctx.tMaker.query(api.comms.chat.getMessagesPaginated, {
-          organizationId,
-          conversationId,
-          threadId,
-          paginationOpts: {
-            numItems: 2,
-            cursor: null,
-            maximumRowsRead: bad,
-          },
-        }),
-      ).rejects.toThrow(/maximumRowsRead/);
-      await expect(
-        ctx.tMaker.query(api.comms.chat.getMessagesPaginated, {
-          organizationId,
-          conversationId,
-          threadId,
-          paginationOpts: {
-            numItems: 2,
-            cursor: null,
-            maximumBytesRead: bad,
-          },
-        }),
-      ).rejects.toThrow(/maximumBytesRead/);
+    for (const key of ["maximumRowsRead", "maximumBytesRead"] as const) {
+      for (const bad of [0, -5, 1.5]) {
+        await throws(
+          paginate({ numItems: 2, cursor: null, [key]: bad }),
+          new RegExp(key),
+        );
+      }
     }
-    const clamped = await ctx.tMaker.query(
-      api.comms.chat.getMessagesPaginated,
-      {
-        organizationId,
-        conversationId,
-        threadId,
-        paginationOpts: {
-          numItems: 2,
-          cursor: null,
-          maximumRowsRead: 1_000_000_000,
-          maximumBytesRead: 1_000_000_000,
-        },
-      },
-    );
+    const clamped = await paginate({
+      numItems: 2,
+      cursor: null,
+      maximumRowsRead: 1_000_000_000,
+      maximumBytesRead: 1_000_000_000,
+    });
     expect(clamped.page).toHaveLength(2);
     expect(clamped.page.map((m) => m.content)).toEqual(["m2", "m1"]);
   });
@@ -772,375 +574,254 @@ describe("comms-review chat pagination bounds", () => {
 describe("comms-review presence listing and purge", () => {
   test(">200 stale rows do not hide live member; expired rows purge", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Review Presence Lab");
-    const harleyId = await profileIdBySubject(ctx.t, "1");
-    await ensureMembership(ctx, organizationId, harleyId);
-    const { conversationId } = await ctx.tMaker.mutation(
-      api.comms.chat.createConversation,
-      { organizationId, title: "Presence", memberProfileIds: [harleyId] },
+    const { org, harleyId, conv } = await setupChat(
+      ctx,
+      "Review Presence Lab",
+      "Presence",
     );
     const now = Date.now();
-    await ctx.t.run(async (c) => {
-      for (let i = 0; i < 249; i++) {
-        await c.db.insert("commsPresence", {
-          organizationId,
-          conversationId,
-          userProfileId: harleyId,
-          lastSeenAt: now - 10_000,
-          expiresAt: now - 1000 + (i % 10),
-        });
-      }
-      await c.db.insert("commsPresence", {
-        organizationId,
-        conversationId,
-        userProfileId: harleyId,
-        lastSeenAt: now,
-        expiresAt: now + 60_000,
+    const seedPres = (
+      userId: Id<"userProfile">,
+      count: number,
+      exp: (i: number) => number,
+      seen = now - 10_000,
+    ) =>
+      ctx.t.run(async (c) => {
+        for (let i = 0; i < count; i++) {
+          await c.db.insert("commsPresence", {
+            organizationId: org,
+            conversationId: conv,
+            userProfileId: userId,
+            lastSeenAt: seen,
+            expiresAt: exp(i),
+          });
+        }
       });
-    });
-    const listed = await ctx.tMaker.query(api.comms.presence.listPresence, {
-      organizationId,
-      conversationId,
-    });
-    expect(listed.map((row) => row.userProfileId)).toEqual([harleyId]);
+    await seedPres(harleyId, 249, (i) => now - 1000 + (i % 10));
+    await seedPres(harleyId, 1, () => now + 60_000, now);
 
+    const listPresence = () =>
+      ctx.tMaker.query(api.comms.presence.listPresence, {
+        organizationId: org,
+        conversationId: conv,
+      });
+    const purge = (ts: number) =>
+      ctx.t.mutation(internal.comms.presence.purgeExpiredPresence, {
+        now: ts,
+        limit: 500,
+      });
+
+    expect((await listPresence()).map((r) => r.userProfileId)).toEqual([
+      harleyId,
+    ]);
     const purgeNow = now + 1000;
-    const purged = await ctx.t.mutation(
-      internal.comms.presence.purgeExpiredPresence,
-      { now: purgeNow, limit: 500 },
-    );
-    expect(purged.removed).toBe(249);
-    const remaining = await ctx.t.run(async (c) =>
+    expect((await purge(purgeNow)).removed).toBe(249);
+    const remaining = await ctx.t.run((c) =>
       c.db
         .query("commsPresence")
-        .withIndex("by_conversation_user", (q) =>
-          q.eq("conversationId", conversationId),
-        )
+        .withIndex("by_conversation_user", (q) => q.eq("conversationId", conv))
         .collect(),
     );
     expect(remaining).toHaveLength(1);
     expect(remaining[0]?.userProfileId).toBe(harleyId);
     expect(remaining[0]?.expiresAt).toBeGreaterThan(purgeNow);
 
-    // Heartbeat must not purge unrelated expired rows on the hot write path,
-    // and listing still excludes expired rows; the dedicated purge clears them.
-    await ctx.t.run(async (c) => {
-      for (let i = 0; i < 8; i++) {
-        await c.db.insert("commsPresence", {
-          organizationId,
-          conversationId,
-          userProfileId: ctx.makerId,
-          lastSeenAt: now - 10_000,
-          expiresAt: Date.now() - 5000,
-        });
-      }
-    });
+    await seedPres(ctx.makerId, 8, () => Date.now() - 5000);
     await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
-      organizationId,
-      conversationId,
+      organizationId: org,
+      conversationId: conv,
     });
-    const expiredAfterHeartbeat = await ctx.t.run(async (c) => {
-      const rows = await c.db
-        .query("commsPresence")
-        .withIndex("by_expiresAt", (q) => q.lte("expiresAt", Date.now()))
-        .collect();
-      return rows.length;
-    });
-    expect(expiredAfterHeartbeat).toBe(8);
-    const listedAfterHeartbeat = await ctx.tMaker.query(
-      api.comms.presence.listPresence,
-      { organizationId, conversationId },
-    );
-    expect(listedAfterHeartbeat.map((row) => row.userProfileId)).toEqual([
+    expect(
+      (
+        await ctx.t.run((c) =>
+          c.db
+            .query("commsPresence")
+            .withIndex("by_expiresAt", (q) => q.lte("expiresAt", Date.now()))
+            .collect(),
+        )
+      ).length,
+    ).toBe(8);
+    expect((await listPresence()).map((r) => r.userProfileId)).toEqual([
       harleyId,
     ]);
-    const purgedAfterHeartbeat = await ctx.t.mutation(
-      internal.comms.presence.purgeExpiredPresence,
-      { now: Date.now(), limit: 500 },
-    );
-    expect(purgedAfterHeartbeat.removed).toBe(8);
+    expect((await purge(Date.now())).removed).toBe(8);
   });
 });
 
 describe("comms-review webhook delivery/lifecycle/clock", () => {
   test("endpoint update deletes pending/failed deliveries, preserves terminal, audits sanitized summary", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Review Webhook Update Lab");
-    const created = await ctx.tMaker.mutation(
-      api.webhooks.endpoints.createWebhookEndpoint,
-      {
-        organizationId,
-        url: "https://example.org/old?token=supersecret",
-        events: ["*"],
-        secret: "update-secret-0123456789abcdefghijkl",
-      },
+    const org = await createOrg(ctx, "Review Webhook Update Lab");
+    const epId = await mkHook(
+      ctx,
+      org,
+      "https://example.org/old?token=supersecret",
+      "update-secret-0123456789abcdefghijkl",
     );
     const now = Date.now();
-    const rows = await ctx.t.run(async (c) => {
-      const pending = await c.db.insert("webhookDeliveries", {
-        organizationId,
-        endpointId: created.endpointId,
-        eventId: "e-pending",
-        eventType: "booking.created",
-        payload: "{}",
+    const rows = await ctx.t.run(async (c) => ({
+      pending: await mkDelivery(c, org, epId, "e-p", {
         status: "pending",
-        attempts: 0,
         nextAttemptAt: now,
-      });
-      const failed = await c.db.insert("webhookDeliveries", {
-        organizationId,
-        endpointId: created.endpointId,
-        eventId: "e-failed",
-        eventType: "booking.created",
-        payload: "{}",
+      }),
+      failed: await mkDelivery(c, org, epId, "e-f", {
         status: "failed",
         attempts: 1,
         nextAttemptAt: now + 1000,
-      });
-      const delivered = await c.db.insert("webhookDeliveries", {
-        organizationId,
-        endpointId: created.endpointId,
-        eventId: "e-delivered",
-        eventType: "booking.created",
-        payload: "{}",
+      }),
+      delivered: await mkDelivery(c, org, epId, "e-d", {
         status: "delivered",
         attempts: 1,
         nextAttemptAt: now,
-      });
-      return { pending, failed, delivered };
-    });
+      }),
+    }));
     await ctx.tMaker.mutation(api.webhooks.endpoints.updateWebhookEndpoint, {
-      organizationId,
-      endpointId: created.endpointId,
+      organizationId: org,
+      endpointId: epId,
       url: "https://example.org/new?token=othersecret",
       description: "updated",
       active: false,
       events: ["booking.created"],
     });
-    const remaining = await ctx.t.run(async (c) => ({
-      pending: await c.db.get("webhookDeliveries", rows.pending),
-      failed: await c.db.get("webhookDeliveries", rows.failed),
-      delivered: await c.db.get("webhookDeliveries", rows.delivered),
-    }));
-    expect(remaining.pending).toBeNull();
-    expect(remaining.failed).toBeNull();
-    expect(remaining.delivered).not.toBeNull();
-    const audits = await ctx.t.run((c) =>
-      c.db
-        .query("auditEvents")
-        .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
-        .collect(),
-    );
+    expect(await getDoc(ctx, "webhookDeliveries", rows.pending)).toBeNull();
+    expect(await getDoc(ctx, "webhookDeliveries", rows.failed)).toBeNull();
+    expect(
+      await getDoc(ctx, "webhookDeliveries", rows.delivered),
+    ).not.toBeNull();
+
+    const audits = await auditActions(ctx, org);
     const updated = audits.find((a) => a.action === "webhookEndpoint.updated");
-    expect(updated?.details).toContain("url=https://example.org/new");
-    expect(updated?.details).toContain("events=booking.created");
-    expect(updated?.details).toContain("active=false");
-    expect(updated?.details).toContain("cancelledDeliveries=2");
+    for (const part of [
+      "url=https://example.org/new",
+      "events=booking.created",
+      "active=false",
+      "cancelledDeliveries=2",
+    ]) {
+      expect(updated?.details).toContain(part);
+    }
     expect(updated?.details).not.toContain("token=");
     expect(updated?.details).not.toContain("othersecret");
 
-    const originalFetch = globalThis.fetch;
     let fetchCalls = 0;
-    globalThis.fetch = (async () => {
-      fetchCalls++;
-      return { ok: true, status: 200 } as Response;
-    }) as typeof fetch;
-    try {
-      const dispatched = await ctx.t.action(
-        internal.webhooks.delivery.dispatchDueWebhookDeliveries,
-        { limit: 10, now: now + 5000 },
-      );
-      expect(dispatched).toMatchObject({
-        processed: 0,
-        delivered: 0,
-        failed: 0,
-        deadLettered: 0,
-      });
-      expect(fetchCalls).toBe(0);
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-    const deadLetters = audits.filter(
-      (a) => a.action === "webhookDelivery.deadLettered",
+    await withMockFetch(
+      (async () => {
+        fetchCalls++;
+        return { ok: true, status: 200 } as Response;
+      }) as typeof fetch,
+      async () => {
+        expect(await dispatchHooks(ctx, 10, now + 5000)).toMatchObject({
+          processed: 0,
+          delivered: 0,
+          failed: 0,
+          deadLettered: 0,
+        });
+        expect(fetchCalls).toBe(0);
+      },
     );
-    expect(deadLetters).toEqual([]);
+    expect(
+      audits.filter((a) => a.action === "webhookDelivery.deadLettered"),
+    ).toEqual([]);
   });
 
   test("URL change mid-batch cancels remaining delivery without old/new fetch; inactive claim cancels row", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Review Webhook Race Lab");
-    const endpoint = await ctx.tMaker.mutation(
-      api.webhooks.endpoints.createWebhookEndpoint,
-      {
-        organizationId,
-        url: "https://example.org/old-hook",
-        events: ["*"],
-        secret: "race-secret-0123456789abcdefghijklm",
-      },
+    const org = await createOrg(ctx, "Review Webhook Race Lab");
+    const epId = await mkHook(
+      ctx,
+      org,
+      "https://example.org/old-hook",
+      "race-secret-0123456789abcdefghijklm",
     );
     const now = Date.now();
-    const deliveries = await ctx.t.run(async (c) => {
-      const a = await c.db.insert("webhookDeliveries", {
-        organizationId,
-        endpointId: endpoint.endpointId,
-        eventId: "race-a",
-        eventType: "booking.created",
-        payload: "{}",
-        status: "pending",
-        attempts: 0,
-        nextAttemptAt: now,
-      });
-      const b = await c.db.insert("webhookDeliveries", {
-        organizationId,
-        endpointId: endpoint.endpointId,
-        eventId: "race-b",
-        eventType: "booking.created",
-        payload: "{}",
-        status: "pending",
-        attempts: 0,
-        nextAttemptAt: now,
-      });
-      return { a, b };
-    });
-    const originalFetch = globalThis.fetch;
-    const calledUrls: string[] = [];
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
-      const url =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url;
-      calledUrls.push(url);
-      if (calledUrls.length === 1) {
-        await ctx.t.run((c) =>
-          c.db.patch("webhookEndpoints", endpoint.endpointId, {
-            url: "https://example.org/new-hook",
-          }),
-        );
-      }
-      return { ok: true, status: 200 } as Response;
-    }) as typeof fetch;
-    try {
-      const result = await ctx.t.action(
-        internal.webhooks.delivery.dispatchDueWebhookDeliveries,
-        { limit: 10, now },
-      );
-      expect(result).toMatchObject({ processed: 2, delivered: 1, failed: 0 });
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-    expect(calledUrls).toEqual(["https://example.org/old-hook"]);
-    const after = await ctx.t.run(async (c) => ({
-      a: await c.db.get("webhookDeliveries", deliveries.a),
-      b: await c.db.get("webhookDeliveries", deliveries.b),
+    const delivs = await ctx.t.run(async (c) => ({
+      a: await mkDelivery(c, org, epId, "race-a", { nextAttemptAt: now }),
+      b: await mkDelivery(c, org, epId, "race-b", { nextAttemptAt: now }),
     }));
-    expect(after.a?.status).toBe("delivered");
-    expect(after.b).toBeNull();
-    const audits = await ctx.t.run((c) =>
-      c.db
-        .query("auditEvents")
-        .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
-        .collect(),
+    const calledUrls: string[] = [];
+    const result = await withMockFetch(
+      (async (input: RequestInfo | URL) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        calledUrls.push(url);
+        if (calledUrls.length === 1) {
+          await patchDoc(ctx, "webhookEndpoints", epId, {
+            url: "https://example.org/new-hook",
+          });
+        }
+        return { ok: true, status: 200 } as Response;
+      }) as typeof fetch,
+      () => dispatchHooks(ctx, 10, now),
     );
-    expect(audits.some((a) => a.action === "webhookDelivery.cancelled")).toBe(
-      true,
+    expect(result).toMatchObject({ processed: 2, delivered: 1, failed: 0 });
+    expect(calledUrls).toEqual(["https://example.org/old-hook"]);
+    expect((await getDoc(ctx, "webhookDeliveries", delivs.a))?.status).toBe(
+      "delivered",
     );
+    expect(await getDoc(ctx, "webhookDeliveries", delivs.b)).toBeNull();
+    expect(
+      (await auditActions(ctx, org)).some(
+        (a) => a.action === "webhookDelivery.cancelled",
+      ),
+    ).toBe(true);
 
-    // Directly-deactivated endpoint row is cancelled at claim without fetch.
-    const inactiveDelivery = await ctx.t.run((c) =>
-      c.db.insert("webhookDeliveries", {
-        organizationId,
-        endpointId: endpoint.endpointId,
-        eventId: "inactive-row",
-        eventType: "booking.created",
-        payload: "{}",
-        status: "pending",
-        attempts: 0,
-        nextAttemptAt: now,
-      }),
+    const inactiveId = await ctx.t.run((c) =>
+      mkDelivery(c, org, epId, "inactive-row", { nextAttemptAt: now }),
     );
-    await ctx.t.run((c) =>
-      c.db.patch("webhookEndpoints", endpoint.endpointId, { active: false }),
-    );
+    await patchDoc(ctx, "webhookEndpoints", epId, { active: false });
     let inactiveFetches = 0;
-    globalThis.fetch = (async () => {
-      inactiveFetches++;
-      return { ok: true, status: 200 } as Response;
-    }) as typeof fetch;
-    try {
-      const claim = await ctx.t.mutation(
-        internal.webhooks.delivery.claimDueWebhookDeliveries,
-        { limit: 10, now },
-      );
-      expect(claim.deliveries.some((d) => d._id === inactiveDelivery)).toBe(
-        false,
-      );
-      expect(claim.cancelled).toBeGreaterThanOrEqual(1);
-      expect(
-        await ctx.t.run((c) => c.db.get("webhookDeliveries", inactiveDelivery)),
-      ).toBeNull();
-      const dispatched = await ctx.t.action(
-        internal.webhooks.delivery.dispatchDueWebhookDeliveries,
-        { limit: 10, now },
-      );
-      expect(dispatched.processed).toBe(0);
-      expect(inactiveFetches).toBe(0);
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
+    await withMockFetch(
+      (async () => {
+        inactiveFetches++;
+        return { ok: true, status: 200 } as Response;
+      }) as typeof fetch,
+      async () => {
+        const claim = await claimHooks(ctx, 10, now);
+        expect(claim.deliveries.some((d) => d._id === inactiveId)).toBe(false);
+        expect(claim.cancelled).toBeGreaterThanOrEqual(1);
+        expect(await getDoc(ctx, "webhookDeliveries", inactiveId)).toBeNull();
+        expect((await dispatchHooks(ctx, 10, now)).processed).toBe(0);
+        expect(inactiveFetches).toBe(0);
+      },
+    );
   });
 
   test("fresh clock per delivery: slow fetch advances past old 90s lease; late signature/backoff fresh; lease covers batch", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Review Webhook Clock Lab");
-    const endpoint = await ctx.tMaker.mutation(
-      api.webhooks.endpoints.createWebhookEndpoint,
-      {
-        organizationId,
-        url: "https://example.org/clock-hook",
-        events: ["*"],
-        secret: "clock-secret-0123456789abcdefghijkl",
-      },
+    const org = await createOrg(ctx, "Review Webhook Clock Lab");
+    const epId = await mkHook(
+      ctx,
+      org,
+      "https://example.org/clock-hook",
+      "clock-secret-0123456789abcdefghijkl",
     );
     const base = Date.now() + 1_000_000;
     await ctx.t.run(async (c) => {
       for (let i = 0; i < 2; i++) {
-        await c.db.insert("webhookDeliveries", {
-          organizationId,
-          endpointId: endpoint.endpointId,
-          eventId: `clock-${i}`,
-          eventType: "booking.created",
-          payload: "{}",
-          status: "pending",
-          attempts: 0,
-          nextAttemptAt: base,
-        });
+        await mkDelivery(c, org, epId, `clock-${i}`, { nextAttemptAt: base });
       }
     });
     const originalNow = Date.now;
-    const originalFetch = globalThis.fetch;
     let clock = base;
     Date.now = () => clock;
     const seenHeaders: string[] = [];
     let call = 0;
-    globalThis.fetch = (async (
-      _input: RequestInfo | URL,
-      init?: RequestInit,
-    ) => {
-      call++;
-      const headers = (init?.headers ?? {}) as Record<string, string>;
-      seenHeaders.push(headers["x-fablab-signature"] as string);
-      if (call === 1) {
-        clock += 100_000;
-        return { ok: false, status: 500 } as Response;
-      }
-      return { ok: true, status: 200 } as Response;
-    }) as typeof fetch;
     try {
-      const result = await ctx.t.action(
-        internal.webhooks.delivery.dispatchDueWebhookDeliveries,
-        { limit: 2, now: base },
+      const result = await withMockFetch(
+        (async (_input: RequestInfo | URL, init?: RequestInit) => {
+          call++;
+          const headers = (init?.headers ?? {}) as Record<string, string>;
+          seenHeaders.push(headers["x-fablab-signature"] as string);
+          if (call === 1) {
+            clock += 100_000;
+            return { ok: false, status: 500 } as Response;
+          }
+          return { ok: true, status: 200 } as Response;
+        }) as typeof fetch,
+        () => dispatchHooks(ctx, 2, base),
       );
       expect(result).toMatchObject({
         processed: 2,
@@ -1149,7 +830,6 @@ describe("comms-review webhook delivery/lifecycle/clock", () => {
         deadLettered: 0,
       });
     } finally {
-      globalThis.fetch = originalFetch;
       Date.now = originalNow;
     }
     expect(seenHeaders).toHaveLength(2);
@@ -1157,41 +837,23 @@ describe("comms-review webhook delivery/lifecycle/clock", () => {
     expect(seenHeaders[1]).toContain(
       `t=${Math.floor((base + 100_000) / 1000)},`,
     );
-    const rows = await ctx.t.run(async (c) => {
-      const all = await c.db
+    const rows = await ctx.t.run((c) =>
+      c.db
         .query("webhookDeliveries")
-        .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
-        .collect();
-      return all;
-    });
-    const failedRow = rows.find((r) => r.eventId === "clock-0");
-    const deliveredRow = rows.find((r) => r.eventId === "clock-1");
-    expect(failedRow).toMatchObject({
+        .withIndex("by_org", (q) => q.eq("organizationId", org))
+        .collect(),
+    );
+    expect(rows.find((r) => r.eventId === "clock-0")).toMatchObject({
       status: "failed",
       attempts: 1,
       nextAttemptAt: base + 100_000 + 30_000,
     });
-    expect(deliveredRow?.status).toBe("delivered");
+    expect(rows.find((r) => r.eventId === "clock-1")?.status).toBe("delivered");
 
-    // Claim lease covers worst-case batch work rather than a fixed 90s.
-    const leaseCheck = await ctx.t.run(async (c) => {
-      await c.db.insert("webhookDeliveries", {
-        organizationId,
-        endpointId: endpoint.endpointId,
-        eventId: "lease-check",
-        eventType: "booking.created",
-        payload: "{}",
-        status: "pending",
-        attempts: 0,
-        nextAttemptAt: base,
-      });
-      return true;
-    });
-    expect(leaseCheck).toBe(true);
-    const claimed = await ctx.t.mutation(
-      internal.webhooks.delivery.claimDueWebhookDeliveries,
-      { limit: 50, now: base },
+    await ctx.t.run((c) =>
+      mkDelivery(c, org, epId, "lease-check", { nextAttemptAt: base }),
     );
+    const claimed = await claimHooks(ctx, 50, base);
     expect(claimed.deliveries).toHaveLength(1);
     const lease = claimed.deliveries[0]?.leaseUntil ?? 0;
     expect(lease).toBeGreaterThan(base + 90_000);
@@ -1202,106 +864,70 @@ describe("comms-review webhook delivery/lifecycle/clock", () => {
 describe("comms-review notifications/reminders/webhooks suppression and drain", () => {
   test("archived org cancels pending notification/reminder/webhook with audit and no sends", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Review Archived Org Lab");
+    const org = await createOrg(ctx, "Review Archived Org Lab");
     const harleyId = await profileIdBySubject(ctx.t, "1");
-    await ensureMembership(ctx, organizationId, harleyId);
-    const endpoint = await ctx.tMaker.mutation(
-      api.webhooks.endpoints.createWebhookEndpoint,
-      {
-        organizationId,
-        url: "https://example.org/archived-hook",
-        events: ["*"],
-        secret: "archived-secret-0123456789abcdefghij",
-      },
+    await addMember(ctx, org, harleyId);
+    const epId = await mkHook(
+      ctx,
+      org,
+      "https://example.org/archived-hook",
+      "archived-secret-0123456789abcdefghij",
     );
     const now = Date.now() + 5000;
-    const notificationId = await insertNotification(ctx, {
-      organizationId,
-      recipientProfileId: harleyId,
+    const notifId = await mkNotif(ctx, org, harleyId, {
       aggregateType: "review",
       aggregateId: "archived-notif",
       fireAt: now,
       nextAttemptAt: now,
     });
-    const reminderId = await insertReminder(ctx, {
-      organizationId,
-      recipientProfileId: harleyId,
-      aggregateType: "review",
+    const remId = await mkRem(ctx, org, harleyId, now + 3_600_000, now, {
       aggregateId: "archived-rem",
-      referenceTime: now + 3_600_000,
-      fireAt: now,
       nextAttemptAt: now,
     });
-    const deliveryId = await ctx.t.run((c) =>
-      c.db.insert("webhookDeliveries", {
-        organizationId,
-        endpointId: endpoint.endpointId,
-        eventId: "archived-evt",
-        eventType: "booking.created",
-        payload: "{}",
-        status: "pending",
-        attempts: 0,
-        nextAttemptAt: now,
-      }),
+    const delivId = await ctx.t.run((c) =>
+      mkDelivery(c, org, epId, "archived-evt", { nextAttemptAt: now }),
     );
-    await ctx.t.run((c) =>
-      c.db.patch("organizations", organizationId, { status: "archived" }),
-    );
-    const originalFetch = globalThis.fetch;
+    await patchDoc(ctx, "organizations", org, { status: "archived" });
     let fetchCalls = 0;
-    globalThis.fetch = (async () => {
-      fetchCalls++;
-      return { ok: true, status: 200 } as Response;
-    }) as typeof fetch;
-    try {
-      const delivered = await ctx.t.mutation(
-        internal.notify.queue.deliverDueNotifications,
-        { now },
-      );
-      expect(delivered).toMatchObject({ sent: 0, cancelled: 1 });
-      const dispatchedReminders = await ctx.t.mutation(
-        internal.notify.reminders.dispatchDueReminders,
-        { now },
-      );
-      expect(dispatchedReminders).toMatchObject({
-        dispatched: 0,
-        notificationsCreated: 0,
-        cancelled: 1,
-      });
-      const dispatchedWebhooks = await ctx.t.action(
-        internal.webhooks.delivery.dispatchDueWebhookDeliveries,
-        { limit: 10, now },
-      );
-      expect(dispatchedWebhooks).toMatchObject({
-        processed: 0,
-        delivered: 0,
-        failed: 0,
-        deadLettered: 0,
-      });
-      expect(fetchCalls).toBe(0);
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-    const rows = await ctx.t.run(async (c) => ({
-      notification: await c.db.get("notifications", notificationId),
-      reminder: await c.db.get("reminders", reminderId),
-      delivery: await c.db.get("webhookDeliveries", deliveryId),
-    }));
-    expect(rows.notification).toMatchObject({
-      status: "cancelled",
-      lastError: "Organization archived",
-    });
-    expect(rows.reminder).toMatchObject({
-      status: "cancelled",
-      lastError: "Organization archived",
-    });
-    expect(rows.delivery).toBeNull();
-    const audits = await ctx.t.run((c) =>
-      c.db
-        .query("auditEvents")
-        .withIndex("by_org", (q) => q.eq("organizationId", organizationId))
-        .collect(),
+    await withMockFetch(
+      (async () => {
+        fetchCalls++;
+        return { ok: true, status: 200 } as Response;
+      }) as typeof fetch,
+      async () => {
+        expect(
+          await ctx.t.mutation(internal.notify.queue.deliverDueNotifications, {
+            now,
+          }),
+        ).toMatchObject({ sent: 0, cancelled: 1 });
+        expect(
+          await ctx.t.mutation(internal.notify.reminders.dispatchDueReminders, {
+            now,
+          }),
+        ).toMatchObject({
+          dispatched: 0,
+          notificationsCreated: 0,
+          cancelled: 1,
+        });
+        expect(await dispatchHooks(ctx, 10, now)).toMatchObject({
+          processed: 0,
+          delivered: 0,
+          failed: 0,
+          deadLettered: 0,
+        });
+        expect(fetchCalls).toBe(0);
+      },
     );
+    expect(await getDoc(ctx, "notifications", notifId)).toMatchObject({
+      status: "cancelled",
+      lastError: "Organization archived",
+    });
+    expect(await getDoc(ctx, "reminders", remId)).toMatchObject({
+      status: "cancelled",
+      lastError: "Organization archived",
+    });
+    expect(await getDoc(ctx, "webhookDeliveries", delivId)).toBeNull();
+    const audits = await auditActions(ctx, org);
     expect(
       audits.some((a) => a.action === "notification.cancelledOrganization"),
     ).toBe(true);
@@ -1319,55 +945,46 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
 
   test("reminder revalidation: terminal booking, reference mismatch, failure backoff, injected clock", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(
-      ctx,
-      "Review Reminder Revalidate Lab",
-    );
+    const org = await createOrg(ctx, "Review Reminder Revalidate Lab");
     const harleyId = await profileIdBySubject(ctx.t, "1");
-    await ensureMembership(ctx, organizationId, harleyId);
+    await addMember(ctx, org, harleyId);
     const now = Date.now() + 10_000_000;
-    const reference = now + 3_600_000;
+    const ref = now + 3_600_000;
+    const dispatch = (ts: number) =>
+      ctx.t.mutation(internal.notify.reminders.dispatchDueReminders, {
+        now: ts,
+      });
+    const getRem = (id: Id<"reminders">) => getDoc(ctx, "reminders", id);
 
-    const cancelledBookingId = await insertBooking(ctx, {
-      organizationId,
+    const cancelledB = await insertBooking(ctx, {
+      organizationId: org,
       participantProfileId: harleyId,
       status: "cancelled",
     });
-    const cancelledReminder = await insertReminder(ctx, {
-      organizationId,
-      recipientProfileId: harleyId,
+    const cancelledRem = await mkRem(ctx, org, harleyId, ref, now, {
       aggregateType: "booking",
-      aggregateId: cancelledBookingId,
-      referenceTime: reference,
-      fireAt: now,
+      aggregateId: cancelledB,
       nextAttemptAt: now,
     });
-    const first = await ctx.t.mutation(
-      internal.notify.reminders.dispatchDueReminders,
-      { now },
-    );
-    expect(first).toMatchObject({ dispatched: 0, cancelled: 1 });
-    const cancelledRow = await ctx.t.run((c) =>
-      c.db.get("reminders", cancelledReminder),
-    );
-    expect(cancelledRow).toMatchObject({
+    expect(await dispatch(now)).toMatchObject({ dispatched: 0, cancelled: 1 });
+    expect(await getRem(cancelledRem)).toMatchObject({
       status: "cancelled",
       lastError: "Booking is cancelled",
     });
 
-    const pendingBookingId = await insertBooking(ctx, {
-      organizationId,
+    const pendingB = await insertBooking(ctx, {
+      organizationId: org,
       participantProfileId: harleyId,
       status: "pending",
     });
     await ctx.t.run((c) =>
       c.db.insert("bookingLines", {
-        organizationId,
-        bookingId: pendingBookingId,
+        organizationId: org,
+        bookingId: pendingB,
         itemId: "ticket",
         description: "line",
-        startsAt: reference + 2 * 3_600_000,
-        endsAt: reference + 3 * 3_600_000,
+        startsAt: ref + 2 * 3_600_000,
+        endsAt: ref + 3 * 3_600_000,
         quantity: 1,
         setupFeeCents: 0,
         timeCostCents: 0,
@@ -1378,141 +995,90 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
         durationMinutes: 60,
       }),
     );
-    const mismatchReminder = await insertReminder(ctx, {
-      organizationId,
-      recipientProfileId: harleyId,
+    const mismatchRem = await mkRem(ctx, org, harleyId, ref, now, {
       aggregateType: "booking",
-      aggregateId: pendingBookingId,
-      referenceTime: reference,
-      fireAt: now,
+      aggregateId: pendingB,
       nextAttemptAt: now,
     });
-    const second = await ctx.t.mutation(
-      internal.notify.reminders.dispatchDueReminders,
-      { now },
-    );
-    expect(second).toMatchObject({ dispatched: 0, cancelled: 1 });
-    const mismatchRow = await ctx.t.run((c) =>
-      c.db.get("reminders", mismatchReminder),
-    );
-    expect(mismatchRow?.lastError).toMatch(/reference time/);
+    expect(await dispatch(now)).toMatchObject({ dispatched: 0, cancelled: 1 });
+    expect((await getRem(mismatchRem))?.lastError).toMatch(/reference time/);
 
-    // Failure backoff with injected now; not due before nextAttemptAt.
-    const poison = await insertReminder(ctx, {
-      organizationId,
-      recipientProfileId: harleyId,
-      aggregateType: "review",
+    const poison = await mkRem(ctx, org, harleyId, ref, now, {
       aggregateId: "poison",
-      referenceTime: reference,
-      fireAt: now,
       nextAttemptAt: now,
       context: "not-json",
     });
-    const fail1 = await ctx.t.mutation(
-      internal.notify.reminders.dispatchDueReminders,
-      { now },
-    );
-    expect(fail1).toMatchObject({ dispatched: 0, failed: 1 });
-    let poisonRow = await ctx.t.run((c) => c.db.get("reminders", poison));
-    expect(poisonRow).toMatchObject({
+    expect(await dispatch(now)).toMatchObject({ dispatched: 0, failed: 1 });
+    expect(await getRem(poison)).toMatchObject({
       status: "scheduled",
       attempts: 1,
       nextAttemptAt: now + 30_000,
     });
-    const early = await ctx.t.mutation(
-      internal.notify.reminders.dispatchDueReminders,
-      { now: now + 29_999 },
-    );
-    expect(early).toMatchObject({ failed: 0, dispatched: 0 });
-    const fail2 = await ctx.t.mutation(
-      internal.notify.reminders.dispatchDueReminders,
-      { now: now + 30_000 },
-    );
-    expect(fail2).toMatchObject({ failed: 1 });
-    poisonRow = await ctx.t.run((c) => c.db.get("reminders", poison));
-    expect(poisonRow).toMatchObject({
+    expect(await dispatch(now + 29_999)).toMatchObject({
+      failed: 0,
+      dispatched: 0,
+    });
+    expect(await dispatch(now + 30_000)).toMatchObject({ failed: 1 });
+    expect(await getRem(poison)).toMatchObject({
       attempts: 2,
-      nextAttemptAt: now + 30_000 + 60_000,
+      nextAttemptAt: now + 90_000,
     });
 
-    // Successful dispatch passes injected now into the enqueued notification.
-    const valid = await insertReminder(ctx, {
-      organizationId,
-      recipientProfileId: harleyId,
-      aggregateType: "review",
+    const valid = await mkRem(ctx, org, harleyId, ref, now, {
       aggregateId: "valid",
-      referenceTime: reference,
-      fireAt: now,
       nextAttemptAt: now,
     });
     const dispatchAt = now + 5000;
-    const ok = await ctx.t.mutation(
-      internal.notify.reminders.dispatchDueReminders,
-      { now: dispatchAt },
-    );
-    expect(ok).toMatchObject({ dispatched: 1, notificationsCreated: 1 });
-    const validRow = await ctx.t.run((c) => c.db.get("reminders", valid));
-    expect(validRow?.status).toBe("dispatched");
-    const created = await ctx.t.run(async (c) => {
-      const notifications = await c.db
-        .query("notifications")
-        .withIndex("by_org_recipient", (q) =>
-          q
-            .eq("organizationId", organizationId)
-            .eq("recipientProfileId", harleyId),
-        )
-        .collect();
-      return notifications.find((n) => n.templateKey === "reminder.upcoming");
+    expect(await dispatch(dispatchAt)).toMatchObject({
+      dispatched: 1,
+      notificationsCreated: 1,
     });
+    expect((await getRem(valid))?.status).toBe("dispatched");
+    const created = await ctx.t.run(async (c) =>
+      (
+        await c.db
+          .query("notifications")
+          .withIndex("by_org_recipient", (q) =>
+            q.eq("organizationId", org).eq("recipientProfileId", harleyId),
+          )
+          .collect()
+      ).find((n) => n.templateKey === "reminder.upcoming"),
+    );
     expect(created).toMatchObject({
       status: "pending",
       fireAt: dispatchAt,
       nextAttemptAt: dispatchAt,
     });
 
-    // Legacy reminder rows without nextAttemptAt still dispatch via the
-    // fireAt fallback query.
-    const legacy = await insertReminder(ctx, {
-      organizationId,
-      recipientProfileId: harleyId,
-      aggregateType: "review",
+    const legacy = await mkRem(ctx, org, harleyId, ref, dispatchAt, {
       aggregateId: "legacy",
-      referenceTime: reference,
-      fireAt: dispatchAt,
-      nextAttemptAt: undefined,
     });
-    const legacyDispatch = await ctx.t.mutation(
-      internal.notify.reminders.dispatchDueReminders,
-      { now: dispatchAt },
-    );
-    expect(legacyDispatch).toMatchObject({ dispatched: 1 });
-    const legacyRow = await ctx.t.run((c) => c.db.get("reminders", legacy));
-    expect(legacyRow?.status).toBe("dispatched");
+    expect(await dispatch(dispatchAt)).toMatchObject({ dispatched: 1 });
+    expect((await getRem(legacy))?.status).toBe("dispatched");
     await flushScheduledFunctions(ctx.t);
   });
 
   test("aggregate cancellation drains >500 pending notifications/reminders", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Review Drain Lab");
+    const org = await createOrg(ctx, "Review Drain Lab");
     const harleyId = await profileIdBySubject(ctx.t, "1");
-    await ensureMembership(ctx, organizationId, harleyId);
-    const bookingId = await insertBooking(ctx, {
-      organizationId,
+    await addMember(ctx, org, harleyId);
+    const bId = await insertBooking(ctx, {
+      organizationId: org,
       participantProfileId: harleyId,
       status: "cancelled",
       title: "Drain booking",
     });
     const now = Date.now() + 1000;
     const future = now + 3_600_000;
-    const reminderCount = 505;
-    const notificationCount = 505;
+    const count = 505;
     await ctx.t.run(async (c) => {
-      for (let i = 0; i < reminderCount; i++) {
+      for (let i = 0; i < count; i++) {
         await c.db.insert("reminders", {
-          organizationId,
+          organizationId: org,
           recipientProfileId: harleyId,
           aggregateType: "booking",
-          aggregateId: bookingId,
+          aggregateId: bId,
           reminderKey: "booking.upcoming",
           referenceTime: future,
           offsetMinutesBefore: 60,
@@ -1523,16 +1089,14 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
           context: "{}",
           attempts: 0,
         });
-      }
-      for (let i = 0; i < notificationCount; i++) {
         await c.db.insert("notifications", {
-          organizationId,
+          organizationId: org,
           recipientProfileId: harleyId,
           channel: "email",
           templateKey: "booking.created",
           eventType: "booking.created",
           aggregateType: "booking",
-          aggregateId: bookingId,
+          aggregateId: bId,
           subject: `s-${i}`,
           body: "Body",
           payload: "{}",
@@ -1544,60 +1108,54 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
         });
       }
       await c.db.insert("domainEvents", {
-        organizationId,
+        organizationId: org,
         aggregateType: "booking",
-        aggregateId: bookingId,
+        aggregateId: bId,
         eventType: "booking.cancelled",
-        payload: JSON.stringify({
-          bookingId,
-        }),
+        payload: JSON.stringify({ bookingId: bId }),
         consumedAt: 0,
         attempts: 0,
         nextAttemptAt: 0,
       });
     });
-    const processed = await ctx.t.action(
-      internal.bookings.outbox.processDomainEvents,
-      { now },
-    );
-    expect(processed).toMatchObject({ processed: 1, failed: 0 });
+    expect(
+      await ctx.t.action(internal.bookings.outbox.processDomainEvents, { now }),
+    ).toMatchObject({ processed: 1, failed: 0 });
     const after = await ctx.t.run(async (c) => ({
       reminders: await c.db
         .query("reminders")
         .withIndex("by_aggregate", (q) =>
           q
-            .eq("organizationId", organizationId)
+            .eq("organizationId", org)
             .eq("aggregateType", "booking")
-            .eq("aggregateId", bookingId),
+            .eq("aggregateId", bId),
         )
         .collect(),
       notifications: await c.db
         .query("notifications")
         .withIndex("by_org_aggregate", (q) =>
           q
-            .eq("organizationId", organizationId)
+            .eq("organizationId", org)
             .eq("aggregateType", "booking")
-            .eq("aggregateId", bookingId),
+            .eq("aggregateId", bId),
         )
         .collect(),
     }));
     expect(after.reminders.every((r) => r.status === "cancelled")).toBe(true);
     expect(
       after.reminders.filter((r) => r.status === "cancelled"),
-    ).toHaveLength(reminderCount);
+    ).toHaveLength(count);
     const statusChanged = after.notifications.filter(
       (n) => n.templateKey === "booking.cancelled",
     );
     expect(statusChanged).toHaveLength(1);
     expect(statusChanged[0]?.status).toBe("pending");
-    const cancelledNotifications = after.notifications.filter(
+    const cancelledNotifs = after.notifications.filter(
       (n) => n.status === "cancelled",
     );
-    expect(cancelledNotifications).toHaveLength(notificationCount);
+    expect(cancelledNotifs).toHaveLength(count);
     expect(
-      cancelledNotifications.every(
-        (n) => n.lastError === "Aggregate cancelled",
-      ),
+      cancelledNotifs.every((n) => n.lastError === "Aggregate cancelled"),
     ).toBe(true);
     await flushScheduledFunctions(ctx.t);
   });
@@ -1606,17 +1164,15 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
 describe("comms-review email event status rank", () => {
   test("sent < delivery_delayed < delivered < complained < bounced/failed", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Review Email Rank Lab");
+    const org = await createOrg(ctx, "Review Email Rank Lab");
     const harleyId = await profileIdBySubject(ctx.t, "1");
-    const notificationId = await insertNotification(ctx, {
-      organizationId,
-      recipientProfileId: harleyId,
+    const notificationId = await mkNotif(ctx, org, harleyId, {
       status: "sent",
     });
     const providerMessageId = "re_rank_review";
     const deliveryId = await ctx.t.run((c) =>
       c.db.insert("notificationDeliveries", {
-        organizationId,
+        organizationId: org,
         notificationId,
         attempt: 1,
         provider: "resend",
@@ -1644,38 +1200,23 @@ describe("comms-review email event status rank", () => {
           : {}),
       },
     });
-    const send = (type: string) =>
-      ctx.t.mutation(internal.notify.emailEvents.handleEmailEvent, {
-        id: providerMessageId as never,
-        event: makeEvent(type) as never,
-      });
-    expect(await send("email.sent")).toEqual({
-      updated: 1,
-      providerStatus: "sent",
-    });
-    expect(await send("email.delivery_delayed")).toEqual({
-      updated: 1,
-      providerStatus: "delivery_delayed",
-    });
-    expect(await send("email.delivered")).toEqual({
-      updated: 1,
-      providerStatus: "delivered",
-    });
-    expect(await send("email.delivery_delayed")).toEqual({
-      updated: 0,
-      providerStatus: "delivery_delayed",
-    });
-    expect(await send("email.complained")).toEqual({
-      updated: 1,
-      providerStatus: "complained",
-    });
-    expect(await send("email.bounced")).toEqual({
-      updated: 1,
-      providerStatus: "bounced",
-    });
-    const row = await ctx.t.run((c) =>
-      c.db.get("notificationDeliveries", deliveryId),
-    );
-    expect(row?.providerStatus).toBe("bounced");
+    for (const [type, updated, providerStatus] of [
+      ["email.sent", 1, "sent"],
+      ["email.delivery_delayed", 1, "delivery_delayed"],
+      ["email.delivered", 1, "delivered"],
+      ["email.delivery_delayed", 0, "delivery_delayed"],
+      ["email.complained", 1, "complained"],
+      ["email.bounced", 1, "bounced"],
+    ] as const) {
+      expect(
+        await ctx.t.mutation(internal.notify.emailEvents.handleEmailEvent, {
+          id: providerMessageId as never,
+          event: makeEvent(type) as never,
+        }),
+      ).toEqual({ updated, providerStatus });
+    }
+    expect(
+      (await getDoc(ctx, "notificationDeliveries", deliveryId))?.providerStatus,
+    ).toBe("bounced");
   });
 });

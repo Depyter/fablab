@@ -1,20 +1,9 @@
-// Display-only legacy role compatibility mapping for UI DTOs.
-//
-// This is NOT an authorization decision. Legacy roles ("admin"/"maker"/"client")
-// are derived solely so existing UI screens can keep rendering; never gate
-// access, email visibility, or mutations on these values. Platform privileges
-// and org roles must be evaluated through shared/policy.ts (evaluatePolicy /
-// requirePolicy and convex/lib/authz.ts helpers) because e.g. `org.create`
-// maps to "maker" for display without granting staff-tier authorization.
+// Display-only legacy role mapping for UI DTO compatibility. Never gate authz
+// on these values; use shared/policy.ts and convex/lib/authz.ts helpers.
 import { hasPlatformPrivilege, type OrgRole } from "../../shared/policy";
 
 export type DisplayLegacyRole = "admin" | "maker" | "client";
 
-/**
- * Maps platform privileges and org roles to the legacy display role:
- * platform.admin -> admin; org owner/admin -> admin; staff -> maker; else
- * org.create -> maker; otherwise client.
- */
 export function displayLegacyRoleFor(
   orgRole: OrgRole | null,
   privileges?: ReadonlyArray<string>,
@@ -26,11 +15,6 @@ export function displayLegacyRoleFor(
   return "client";
 }
 
-/**
- * Actor-shaped display helper for getMyProfile/getMyRole compatibility.
- * Uses the actor's derived platformAdmin flag when present (matching
- * getMyProfile's deriveLegacyRole), otherwise falls back to profile privileges.
- */
 export function displayLegacyRoleForActor(actor: {
   orgRole: OrgRole | null;
   platformAdmin?: boolean;

@@ -3,162 +3,52 @@ import { api } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import { listOccurrenceDocsByOrgWindow } from "../convex/events/service/occurrences";
 import { checkInCodeFor } from "../shared/checkin";
-import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
+import {
+  addMember,
+  createEventType,
+  createExtraUser,
+  createOrg,
+  DAY_MS,
+  HOUR_MS,
+  nextMonday9am,
+  setupOrg,
+} from "./fixtures";
 import {
   flushScheduledFunctions,
-  resolveTestSubject,
   setupUsers,
+  type TestActor,
+  type TestSetup,
 } from "./helper";
 import { enableUnmoderatedTextForTests } from "./testEnv";
 
-// Adversarial regressions for bounded-scan fail-closed guards in the events
-// and catalog services: truncated booking scans, waitlist promotion past a
-// batch cap, tombstoned transfer targets, price-item caps/ids, recurrence
-// timestamps, archived event types for non-staff, event-type link caps,
-// material deletion vs cancelled bookings, and descending occurrence cursors.
 enableUnmoderatedTextForTests();
 
-const HOUR = 3_600_000;
-const DAY = 86_400_000;
-
-function nextMonday9am(offsetMinutes = 480): number {
-  const today = startOfDayWithOffset(Date.now(), offsetMinutes);
-  const dow = weekdayWithOffset(today, offsetMinutes);
-  const diff = (1 - dow + 7) % 7;
-  let candidate = today + diff * DAY + 9 * HOUR;
-  if (candidate <= Date.now()) candidate += 7 * DAY;
-  return candidate;
-}
-
-type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-
-async function createOrg(ctx: Ctx, name: string): Promise<Id<"organizations">> {
-  const created = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
-    { name },
-  );
-  return created.organizationId as Id<"organizations">;
-}
-
-async function addMember(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  userProfileId: Id<"userProfile">,
-  role: "member" | "staff" = "member",
-): Promise<void> {
-  await ctx.t.run((c) =>
-    c.db.insert("memberships", {
-      organizationId,
-      userProfileId,
-      role,
-      status: "active",
-    }),
-  );
-}
-
-async function createExtraUser(
-  ctx: Ctx,
-  userId: string,
-  name: string,
-  email: string,
-): Promise<{ id: Id<"userProfile">; t: ReturnType<Ctx["t"]["withIdentity"]> }> {
-  const id = await ctx.t.run((c) =>
-    c.db.insert("userProfile", {
-      userId,
-      name,
-      email,
-      privileges: [],
-      accountStatus: "active",
-    }),
-  );
-  return { id, t: ctx.t.withIdentity({ subject: userId, name }) };
-}
-
-async function profileIdBySubject(
-  ctx: Ctx,
-  subject: string,
-): Promise<Id<"userProfile">> {
-  const id = await ctx.t.run(async (c) => {
-    const p = await c.db
-      .query("userProfile")
-      .withIndex("by_userId", (q) =>
-        q.eq("userId", resolveTestSubject(ctx.t, subject)),
-      )
-      .first();
-    return p?._id;
-  });
-  if (!id) throw new Error(`missing profile ${subject}`);
-  return id;
-}
-
-async function createEventType(
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  args: {
-    name: string;
-    slug: string;
-    capacity?: number;
-    priceBookId?: Id<"priceBooks">;
-    recurrenceFreq?: "daily" | "weekly" | "monthly" | "yearly";
-    recurrenceInterval?: number;
-    recurrenceCount?: number;
-    recurrenceUntil?: number;
-    byWeekday?: number[];
-    byMonthDay?: number[];
-  },
-): Promise<Id<"eventTypes">> {
-  const { eventTypeId } = await ctx.tMaker.mutation(
-    api.events.eventTypes.createEventType,
-    {
-      organizationId,
-      name: args.name,
-      slug: args.slug,
-      description: "x",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: args.capacity ?? 5,
-      ...(args.priceBookId !== undefined
-        ? { priceBookId: args.priceBookId }
-        : {}),
-      ...(args.recurrenceFreq !== undefined
-        ? { recurrenceFreq: args.recurrenceFreq }
-        : {}),
-      ...(args.recurrenceInterval !== undefined
-        ? { recurrenceInterval: args.recurrenceInterval }
-        : {}),
-      ...(args.recurrenceCount !== undefined
-        ? { recurrenceCount: args.recurrenceCount }
-        : {}),
-      ...(args.recurrenceUntil !== undefined
-        ? { recurrenceUntil: args.recurrenceUntil }
-        : {}),
-      ...(args.byWeekday !== undefined ? { byWeekday: args.byWeekday } : {}),
-      ...(args.byMonthDay !== undefined ? { byMonthDay: args.byMonthDay } : {}),
-    },
-  );
-  return eventTypeId as Id<"eventTypes">;
-}
-
-async function makeOccurrence(
-  ctx: Ctx,
+const makeOccurrence = async (
+  ctx: TestSetup,
   organizationId: Id<"organizations">,
   eventTypeId: Id<"eventTypes">,
   startsAt: number,
-): Promise<Id<"occurrences">> {
-  const { occurrenceId } = await ctx.tMaker.mutation(
-    api.events.occurrences.createOccurrence,
-    {
+) =>
+  (
+    await ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
       organizationId,
       eventTypeId,
       startsAt,
-      endsAt: startsAt + HOUR,
-    },
-  );
-  return occurrenceId as Id<"occurrences">;
-}
+      endsAt: startsAt + HOUR_MS,
+    })
+  ).occurrenceId as Id<"occurrences">;
 
-async function registrationsFor(ctx: Ctx, occurrenceId: Id<"occurrences">) {
-  return ctx.t.run((c) =>
+const registerOcc = (
+  actor: TestActor,
+  organizationId: Id<"organizations">,
+  occurrenceId: Id<"occurrences">,
+) =>
+  actor.mutation(api.events.registrations.registerForOccurrence, {
+    organizationId,
+    occurrenceId,
+  });
+const registrationsFor = (ctx: TestSetup, occurrenceId: Id<"occurrences">) =>
+  ctx.t.run((c) =>
     c.db
       .query("registrations")
       .withIndex("by_occurrence_status", (q) =>
@@ -166,140 +56,123 @@ async function registrationsFor(ctx: Ctx, occurrenceId: Id<"occurrences">) {
       )
       .collect(),
   );
-}
 
-/** Direct-insert legacy booking rows (public booking creation cannot mint 201+ rows for one occurrence cheaply). */
-async function insertBookingsForOccurrence(
-  ctx: Ctx,
-  args: {
-    organizationId: Id<"organizations">;
-    occurrenceId: Id<"occurrences">;
-    eventTypeId: Id<"eventTypes">;
-    participantProfileId: Id<"userProfile">;
-    count: number;
-    status?: Doc<"bookings">["status"];
-  },
-): Promise<Array<Id<"bookings">>> {
-  return await ctx.t.run(async (c) => {
-    const ids: Array<Id<"bookings">> = [];
-    for (let i = 0; i < args.count; i++) {
-      ids.push(
-        await c.db.insert("bookings", {
-          organizationId: args.organizationId,
-          kind: "event",
-          eventTypeId: args.eventTypeId,
-          occurrenceId: args.occurrenceId,
-          participantProfileId: args.participantProfileId,
-          title: `Legacy booking ${i}`,
-          description: "x",
-          notes: "",
-          status: args.status ?? "pending",
-          totalCents: 0,
-          totalPaidCents: 0,
-          stockAllocated: false,
-        }),
-      );
+const insertBookings = (
+  ctx: TestSetup,
+  organizationId: Id<"organizations">,
+  occurrenceId: Id<"occurrences">,
+  eventTypeId: Id<"eventTypes">,
+  participantProfileId: Id<"userProfile">,
+  count: number,
+) =>
+  ctx.t.run(async (c) => {
+    for (let i = 0; i < count; i++) {
+      await c.db.insert("bookings", {
+        organizationId,
+        kind: "event",
+        eventTypeId,
+        occurrenceId,
+        participantProfileId,
+        title: `Legacy booking ${i}`,
+        description: "x",
+        notes: "",
+        status: "pending",
+        totalCents: 0,
+        totalPaidCents: 0,
+        stockAllocated: false,
+      });
     }
-    return ids;
   });
-}
+
+const setupOccurrenceWithDana = async (
+  ctx: TestSetup,
+  labName: string,
+  slug: string,
+  danaId: string,
+  capacity = 5,
+) => {
+  const organizationId = await setupOrg(ctx, labName);
+  const dana = await createExtraUser(
+    ctx,
+    danaId,
+    "Dana",
+    `delivered+${danaId}@resend.dev`,
+  );
+  await addMember(ctx, organizationId, dana.id);
+  const eventTypeId = await createEventType(ctx, organizationId, {
+    name: `${labName} Workshop`,
+    slug,
+    capacity,
+  });
+  const occurrenceId = await makeOccurrence(
+    ctx,
+    organizationId,
+    eventTypeId,
+    nextMonday9am(),
+  );
+  return { organizationId, dana, eventTypeId, occurrenceId };
+};
 
 describe("events/catalog adversarial bounded-scan regressions", () => {
   test("assertNotBookingManaged fails closed when the linked-booking scan is truncated", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Managed Truncation Lab");
-    const harleyId = await profileIdBySubject(ctx, "1");
-    await addMember(ctx, organizationId, harleyId);
-    const dana = await createExtraUser(
-      ctx,
-      "adv-dana-1",
-      "Dana",
-      "delivered+adv-dana-1@resend.dev",
-    );
-    await addMember(ctx, organizationId, dana.id);
-    const eventTypeId = await createEventType(ctx, organizationId, {
-      name: "Managed Truncation Workshop",
-      slug: "managed-truncation-workshop",
-      capacity: 5,
-    });
-    const occurrenceId = await makeOccurrence(
-      ctx,
-      organizationId,
-      eventTypeId,
-      nextMonday9am(),
-    );
-    const reg = await ctx.tHarley.mutation(
-      api.events.registrations.registerForOccurrence,
-      { organizationId, occurrenceId },
-    );
+    const { organizationId, dana, eventTypeId, occurrenceId } =
+      await setupOccurrenceWithDana(
+        ctx,
+        "Managed Truncation Lab",
+        "managed-truncation-workshop",
+        "adv-dana-1",
+      );
+    const reg = await registerOcc(ctx.tHarley, organizationId, occurrenceId);
     expect(reg.status).toBe("registered");
-    // 201 bookings for another participant push the legacy scan past its
-    // 200 cap: the old code found no match in the first page and allowed
-    // the public cancel; it must now fail closed as potentially managed.
-    await insertBookingsForOccurrence(ctx, {
+    await insertBookings(
+      ctx,
       organizationId,
       occurrenceId,
       eventTypeId,
-      participantProfileId: dana.id,
-      count: 201,
-    });
+      dana.id,
+      201,
+    );
     await expect(
       ctx.tHarley.mutation(api.events.registrations.cancelRegistration, {
         organizationId,
         registrationId: reg.registrationId,
       }),
     ).rejects.toThrow(/Too many linked bookings|managed by a linked booking/);
-    const after = await registrationsFor(ctx, occurrenceId);
-    expect(after.find((r) => r._id === reg.registrationId)?.status).toBe(
-      "registered",
-    );
+    expect(
+      (await registrationsFor(ctx, occurrenceId)).find(
+        (r) => r._id === reg.registrationId,
+      )?.status,
+    ).toBe("registered");
   }, 30_000);
 
   test("completeOccurrence fails closed before completion when linked bookings exceed 500", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Complete Truncation Lab");
-    const harleyId = await profileIdBySubject(ctx, "1");
-    await addMember(ctx, organizationId, harleyId);
-    const dana = await createExtraUser(
+    const { organizationId, dana, eventTypeId, occurrenceId } =
+      await setupOccurrenceWithDana(
+        ctx,
+        "Complete Truncation Lab",
+        "complete-truncation-workshop",
+        "adv-dana-2",
+      );
+    const reg = await registerOcc(ctx.tHarley, organizationId, occurrenceId);
+    await insertBookings(
       ctx,
-      "adv-dana-2",
-      "Dana",
-      "delivered+adv-dana-2@resend.dev",
-    );
-    await addMember(ctx, organizationId, dana.id);
-    const eventTypeId = await createEventType(ctx, organizationId, {
-      name: "Complete Truncation Workshop",
-      slug: "complete-truncation-workshop",
-      capacity: 5,
-    });
-    const occurrenceId = await makeOccurrence(
-      ctx,
-      organizationId,
-      eventTypeId,
-      nextMonday9am(),
-    );
-    const reg = await ctx.tHarley.mutation(
-      api.events.registrations.registerForOccurrence,
-      { organizationId, occurrenceId },
-    );
-    await insertBookingsForOccurrence(ctx, {
       organizationId,
       occurrenceId,
       eventTypeId,
-      participantProfileId: dana.id,
-      count: 501,
-    });
+      dana.id,
+      501,
+    );
     await expect(
       ctx.tMaker.mutation(api.events.occurrences.completeOccurrence, {
         organizationId,
         occurrenceId,
       }),
     ).rejects.toThrow(/Too many linked bookings to complete/);
-    // Fail-closed happened before any completion writes.
-    const occurrence = await ctx.t.run((c) =>
-      c.db.get("occurrences", occurrenceId),
-    );
-    expect(occurrence?.status).toBe("scheduled");
+    expect(
+      (await ctx.t.run((c) => c.db.get("occurrences", occurrenceId)))?.status,
+    ).toBe("scheduled");
     expect(
       (await registrationsFor(ctx, occurrenceId)).find(
         (r) => r._id === reg.registrationId,
@@ -309,45 +182,27 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
 
   test("waitlist promotion continues past 500 ineligible rows in batches and promotes the next eligible FIFO row", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Promotion Batch Lab");
-    const harleyId = await profileIdBySubject(ctx, "1");
-    await addMember(ctx, organizationId, harleyId);
-    const dana = await createExtraUser(
-      ctx,
-      "adv-dana-3",
-      "Dana",
-      "delivered+adv-dana-3@resend.dev",
-    );
+    const { organizationId, dana, eventTypeId, occurrenceId } =
+      await setupOccurrenceWithDana(
+        ctx,
+        "Promotion Batch Lab",
+        "promotion-batch-workshop",
+        "adv-dana-3",
+        1,
+      );
     const eve = await createExtraUser(
       ctx,
       "adv-eve-3",
       "Eve",
       "delivered+adv-eve-3@resend.dev",
     );
-    await addMember(ctx, organizationId, dana.id);
     await addMember(ctx, organizationId, eve.id);
-    const eventTypeId = await createEventType(ctx, organizationId, {
-      name: "Promotion Batch Workshop",
-      slug: "promotion-batch-workshop",
-      capacity: 1,
-    });
-    const occurrenceId = await makeOccurrence(
-      ctx,
-      organizationId,
-      eventTypeId,
-      nextMonday9am(),
-    );
-    const seat = await ctx.tHarley.mutation(
-      api.events.registrations.registerForOccurrence,
-      { organizationId, occurrenceId },
-    );
+    const seat = await registerOcc(ctx.tHarley, organizationId, occurrenceId);
     expect(seat.status).toBe("registered");
     await ctx.t.run((c) =>
       c.db.patch("userProfile", dana.id, { accountStatus: "suspended" }),
     );
-    // 501 ineligible (suspended) waitlisted rows, then one eligible row.
-    // The old single-batch cap of 500 stopped before reaching Eve.
-    const { eveRegistrationId } = await ctx.t.run(async (c) => {
+    const eveRegistrationId = await ctx.t.run(async (c) => {
       for (let i = 0; i < 501; i++) {
         await c.db.insert("registrations", {
           organizationId,
@@ -357,18 +212,20 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
           status: "waitlisted",
         });
       }
-      const eveRegistrationId = await c.db.insert("registrations", {
+      return await c.db.insert("registrations", {
         organizationId,
         occurrenceId,
         eventTypeId,
         participantProfileId: eve.id,
         status: "waitlisted",
       });
-      return { eveRegistrationId };
     });
     const cancelled = await ctx.tHarley.mutation(
       api.events.registrations.cancelRegistration,
-      { organizationId, registrationId: seat.registrationId },
+      {
+        organizationId,
+        registrationId: seat.registrationId,
+      },
     );
     expect(cancelled.promotedRegistrationId).toBe(eveRegistrationId);
     const regs = await registrationsFor(ctx, occurrenceId);
@@ -382,31 +239,14 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
 
   test("transferRegistration rejects a tombstoned (accountDeletedAt) target", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Transfer Tombstone Lab");
-    const harleyId = await profileIdBySubject(ctx, "1");
-    await addMember(ctx, organizationId, harleyId);
-    const dana = await createExtraUser(
-      ctx,
-      "adv-dana-4",
-      "Dana",
-      "delivered+adv-dana-4@resend.dev",
-    );
-    await addMember(ctx, organizationId, dana.id);
-    const eventTypeId = await createEventType(ctx, organizationId, {
-      name: "Transfer Tombstone Workshop",
-      slug: "transfer-tombstone-workshop",
-      capacity: 5,
-    });
-    const occurrenceId = await makeOccurrence(
-      ctx,
-      organizationId,
-      eventTypeId,
-      nextMonday9am(),
-    );
-    const reg = await ctx.tHarley.mutation(
-      api.events.registrations.registerForOccurrence,
-      { organizationId, occurrenceId },
-    );
+    const { organizationId, dana, occurrenceId } =
+      await setupOccurrenceWithDana(
+        ctx,
+        "Transfer Tombstone Lab",
+        "transfer-tombstone-workshop",
+        "adv-dana-4",
+      );
+    const reg = await registerOcc(ctx.tHarley, organizationId, occurrenceId);
     await ctx.t.run((c) =>
       c.db.patch("userProfile", dana.id, { accountDeletedAt: Date.now() }),
     );
@@ -417,30 +257,40 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
         targetProfileId: dana.id,
       }),
     ).rejects.toThrow(/not eligible/);
-    const after = await ctx.t.run((c) =>
-      c.db.get("registrations", reg.registrationId),
-    );
-    expect(after?.participantProfileId).toBe(harleyId);
+    expect(
+      (await ctx.t.run((c) => c.db.get("registrations", reg.registrationId)))
+        ?.participantProfileId,
+    ).toBe(ctx.harleyId);
   });
 
   test("addPriceItem enforces the 500-item cap and itemId validation (including createPriceBookWithItem)", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Price Cap Lab");
-    const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
-      { organizationId, name: "Cap Book", currency: "PHP" },
-    );
-    for (const badItemId of ["", "   ", "x".repeat(201)]) {
-      await expect(
-        ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
-          organizationId,
-          priceBookId,
-          itemId: badItemId,
-          kind: "flat",
-          amountCents: 100,
-        }),
-      ).rejects.toThrow(/itemId/);
-    }
+    const createBook = (name: string) =>
+      ctx.tMaker.mutation(api.catalog.priceBooks.createPriceBook, {
+        organizationId,
+        name,
+        currency: "PHP",
+      });
+    const addFlat = (priceBookId: Id<"priceBooks">, itemId: string) =>
+      ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+        organizationId,
+        priceBookId,
+        itemId,
+        kind: "flat",
+        amountCents: 100,
+      });
+    const rowsForBook = (priceBookId: Id<"priceBooks">) =>
+      ctx.t.run((c) =>
+        c.db
+          .query("priceItems")
+          .withIndex("by_book", (q) => q.eq("priceBookId", priceBookId))
+          .collect(),
+      );
+
+    const { priceBookId } = await createBook("Cap Book");
+    for (const badItemId of ["", "   ", "x".repeat(201)])
+      await expect(addFlat(priceBookId, badItemId)).rejects.toThrow(/itemId/);
     await expect(
       ctx.tMaker.mutation(api.catalog.priceBooks.createPriceBookWithItem, {
         organizationId,
@@ -449,42 +299,21 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
         items: [{ itemId: "  ", kind: "flat", amountCents: 100 }],
       }),
     ).rejects.toThrow(/itemId/);
-    const booksAfterBadCreate = await ctx.tMaker.query(
-      api.catalog.priceBooks.listPriceBooks,
-      { organizationId },
-    );
-    expect(booksAfterBadCreate).toHaveLength(1);
-
-    // Trimmed ids are stored canonically and duplicate-checked trimmed.
-    const { priceBookId: trimBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
-      { organizationId, name: "Trim Book", currency: "PHP" },
-    );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
-      organizationId,
-      priceBookId: trimBookId,
-      itemId: "  spaced  ",
-      kind: "flat",
-      amountCents: 100,
-    });
-    const trimRows = await ctx.t.run((c) =>
-      c.db
-        .query("priceItems")
-        .withIndex("by_book", (q) => q.eq("priceBookId", trimBookId))
-        .collect(),
-    );
-    expect(trimRows.map((r) => r.itemId)).toEqual(["spaced"]);
-    await expect(
-      ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+    expect(
+      await ctx.tMaker.query(api.catalog.priceBooks.listPriceBooks, {
         organizationId,
-        priceBookId: trimBookId,
-        itemId: "spaced",
-        kind: "flat",
-        amountCents: 100,
       }),
-    ).rejects.toThrow(/Duplicate price item/);
+    ).toHaveLength(1);
 
-    // Exactly 500 legacy rows: the 501st insert must be rejected pre-insert.
+    const { priceBookId: trimBookId } = await createBook("Trim Book");
+    await addFlat(trimBookId, "  spaced  ");
+    expect((await rowsForBook(trimBookId)).map((r) => r.itemId)).toEqual([
+      "spaced",
+    ]);
+    await expect(addFlat(trimBookId, "spaced")).rejects.toThrow(
+      /Duplicate price item/,
+    );
+
     await ctx.t.run(async (c) => {
       for (let i = 0; i < 500; i++) {
         await c.db.insert("priceItems", {
@@ -495,113 +324,76 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
         });
       }
     });
-    await expect(
-      ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
-        organizationId,
-        priceBookId,
-        itemId: "overflow",
-        kind: "flat",
-        amountCents: 100,
-      }),
-    ).rejects.toThrow(/maximum of 500 price items/);
-    const cappedRows = await ctx.t.run((c) =>
-      c.db
-        .query("priceItems")
-        .withIndex("by_book", (q) => q.eq("priceBookId", priceBookId))
-        .collect(),
+    await expect(addFlat(priceBookId, "overflow")).rejects.toThrow(
+      /maximum of 500 price items/,
     );
-    expect(cappedRows).toHaveLength(500);
+    expect(await rowsForBook(priceBookId)).toHaveLength(500);
   }, 30_000);
 
   test("recurrenceUntil must be a safe-integer Date timestamp even without a freq", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Recurrence Until Lab");
-    const base = {
-      organizationId,
-      name: "Until Workshop",
-      description: "x",
-      timeZone: "Asia/Manila",
-      durationMinutes: 60,
-      capacity: 5,
-    };
-    // Freq absent: invalid values previously slipped through the early return.
-    await expect(
-      ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
-        ...base,
-        slug: "until-no-freq-float",
-        recurrenceUntil: 1.5,
+    const createWith = (
+      slug: string,
+      extra: {
+        recurrenceFreq?: "daily";
+        recurrenceInterval?: number;
+        recurrenceUntil: number;
+      },
+    ) =>
+      createEventType(ctx, organizationId, {
+        name: "Until Workshop",
+        slug,
+        ...extra,
+      });
+
+    for (const [slug, extra] of [
+      ["until-no-freq-float", { recurrenceUntil: 1.5 }],
+      ["until-no-freq-huge", { recurrenceUntil: 9e15 }],
+      [
+        "until-daily-huge",
+        {
+          recurrenceFreq: "daily",
+          recurrenceInterval: 1,
+          recurrenceUntil: Number.MAX_SAFE_INTEGER,
+        },
+      ],
+    ] as const) {
+      await expect(createWith(slug, extra)).rejects.toThrow(/recurrenceUntil/);
+    }
+    expect(
+      await createWith("until-no-freq-valid", {
+        recurrenceUntil: Date.now() + 7 * DAY_MS,
       }),
-    ).rejects.toThrow(/recurrenceUntil/);
-    await expect(
-      ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
-        ...base,
-        slug: "until-no-freq-huge",
-        recurrenceUntil: 9e15,
-      }),
-    ).rejects.toThrow(/recurrenceUntil/);
-    // Freq present: beyond Date range still rejected.
-    await expect(
-      ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
-        ...base,
-        slug: "until-daily-huge",
+    ).toBeTruthy();
+    expect(
+      await createWith("until-daily-valid", {
         recurrenceFreq: "daily",
         recurrenceInterval: 1,
-        recurrenceUntil: Number.MAX_SAFE_INTEGER,
+        recurrenceUntil: Date.now() + 30 * DAY_MS,
       }),
-    ).rejects.toThrow(/recurrenceUntil/);
-    // Valid timestamps are accepted with and without a freq.
-    const noFreq = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        ...base,
-        slug: "until-no-freq-valid",
-        recurrenceUntil: Date.now() + 7 * DAY,
-      },
-    );
-    expect(noFreq.eventTypeId).toBeTruthy();
-    const daily = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
-      {
-        ...base,
-        slug: "until-daily-valid",
-        recurrenceFreq: "daily",
-        recurrenceInterval: 1,
-        recurrenceUntil: Date.now() + 30 * DAY,
-      },
-    );
-    expect(daily.eventTypeId).toBeTruthy();
+    ).toBeTruthy();
   });
 
   test("getEventType hides archived types from non-staff but staff still see them", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Archived Viewer Lab");
-    const harleyId = await profileIdBySubject(ctx, "1");
-    await addMember(ctx, organizationId, harleyId);
+    const organizationId = await setupOrg(ctx, "Archived Viewer Lab");
     const eventTypeId = await createEventType(ctx, organizationId, {
       name: "Archived Viewer Workshop",
       slug: "archived-viewer-workshop",
-      capacity: 5,
     });
-    const before = await ctx.tHarley.query(api.events.eventTypes.getEventType, {
-      organizationId,
-      eventTypeId,
-    });
-    expect(before._id).toBe(eventTypeId);
+    const get = (actor: TestActor) =>
+      actor.query(api.events.eventTypes.getEventType, {
+        organizationId,
+        eventTypeId,
+      });
+    expect((await get(ctx.tHarley))._id).toBe(eventTypeId);
     await ctx.tMaker.mutation(api.events.eventTypes.archiveEventType, {
       organizationId,
       eventTypeId,
     });
-    await expect(
-      ctx.tHarley.query(api.events.eventTypes.getEventType, {
-        organizationId,
-        eventTypeId,
-      }),
-    ).rejects.toThrow(/not available/);
-    const staffView = await ctx.tMaker.query(
-      api.events.eventTypes.getEventType,
-      { organizationId, eventTypeId },
-    );
-    expect(staffView.status).toBe("archived");
+    await expect(get(ctx.tHarley)).rejects.toThrow(/not available/);
+    expect((await get(ctx.tMaker)).status).toBe("archived");
   });
 
   test("setEventTypeResources/Materials reject >1000 distinct ids before deleting existing links", async () => {
@@ -610,7 +402,6 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
     const eventTypeId = await createEventType(ctx, organizationId, {
       name: "Link Cap Workshop",
       slug: "link-cap-workshop",
-      capacity: 5,
     });
     const { resourceId: baselineResourceId } = await ctx.tMaker.mutation(
       api.catalog.resources.createResource,
@@ -633,19 +424,24 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
         initialStockMilli: 1000,
       },
     );
-    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
-      organizationId,
-      eventTypeId,
-      resourceIds: [baselineResourceId],
-    });
-    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeMaterials, {
-      organizationId,
-      eventTypeId,
-      materialIds: [baselineMaterialId],
-    });
+    const setResources = (resourceIds: Array<Id<"catalogResources">>) =>
+      ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
+        organizationId,
+        eventTypeId,
+        resourceIds,
+      });
+    const setMaterials = (materialIds: Array<Id<"catalogMaterials">>) =>
+      ctx.tMaker.mutation(api.events.eventTypes.setEventTypeMaterials, {
+        organizationId,
+        eventTypeId,
+        materialIds,
+      });
+    await setResources([baselineResourceId]);
+    await setMaterials([baselineMaterialId]);
 
     const { manyResourceIds, manyMaterialIds } = await ctx.t.run(async (c) => {
       const manyResourceIds: Array<Id<"catalogResources">> = [];
+      const manyMaterialIds: Array<Id<"catalogMaterials">> = [];
       for (let i = 0; i < 1001; i++) {
         manyResourceIds.push(
           await c.db.insert("catalogResources", {
@@ -659,9 +455,6 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
             imageFileIds: [],
           }),
         );
-      }
-      const manyMaterialIds: Array<Id<"catalogMaterials">> = [];
-      for (let i = 0; i < 1001; i++) {
         manyMaterialIds.push(
           await c.db.insert("catalogMaterials", {
             organizationId,
@@ -675,61 +468,41 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
       return { manyResourceIds, manyMaterialIds };
     });
 
-    await expect(
-      ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
-        organizationId,
-        eventTypeId,
-        resourceIds: manyResourceIds,
-      }),
-    ).rejects.toThrow(/at most 1000 distinct/);
-    await expect(
-      ctx.tMaker.mutation(api.events.eventTypes.setEventTypeMaterials, {
-        organizationId,
-        eventTypeId,
-        materialIds: manyMaterialIds,
-      }),
-    ).rejects.toThrow(/at most 1000 distinct/);
-
-    // Existing links survived both rejected replacements.
-    const resourceJoins = await ctx.t.run((c) =>
-      c.db
-        .query("eventTypeResources")
-        .withIndex("by_type", (q) => q.eq("eventTypeId", eventTypeId))
-        .collect(),
+    await expect(setResources(manyResourceIds)).rejects.toThrow(
+      /at most 1000 distinct/,
     );
-    expect(resourceJoins.map((j) => j.resourceId)).toEqual([
+    await expect(setMaterials(manyMaterialIds)).rejects.toThrow(
+      /at most 1000 distinct/,
+    );
+
+    const resourceJoins = () =>
+      ctx.t.run((c) =>
+        c.db
+          .query("eventTypeResources")
+          .withIndex("by_type", (q) => q.eq("eventTypeId", eventTypeId))
+          .collect(),
+      );
+    const materialJoins = () =>
+      ctx.t.run((c) =>
+        c.db
+          .query("eventTypeMaterials")
+          .withIndex("by_type", (q) => q.eq("eventTypeId", eventTypeId))
+          .collect(),
+      );
+    expect((await resourceJoins()).map((j) => j.resourceId)).toEqual([
       baselineResourceId,
     ]);
-    const materialJoins = await ctx.t.run((c) =>
-      c.db
-        .query("eventTypeMaterials")
-        .withIndex("by_type", (q) => q.eq("eventTypeId", eventTypeId))
-        .collect(),
-    );
-    expect(materialJoins.map((j) => j.materialId)).toEqual([
+    expect((await materialJoins()).map((j) => j.materialId)).toEqual([
       baselineMaterialId,
     ]);
 
-    // >1000 raw entries with <=1000 distinct ids are allowed (distinct cap).
-    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
-      organizationId,
-      eventTypeId,
-      resourceIds: Array.from({ length: 1001 }, () => baselineResourceId),
-    });
-    const dedupedJoins = await ctx.t.run((c) =>
-      c.db
-        .query("eventTypeResources")
-        .withIndex("by_type", (q) => q.eq("eventTypeId", eventTypeId))
-        .collect(),
-    );
-    expect(dedupedJoins).toHaveLength(1);
+    await setResources(Array.from({ length: 1001 }, () => baselineResourceId));
+    expect(await resourceJoins()).toHaveLength(1);
   }, 30_000);
 
   test("deleteMaterial skips cancelled/rejected bookings but still blocks live/completed ones", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Material Delete Booking Lab");
-    const harleyId = await profileIdBySubject(ctx, "1");
-    await addMember(ctx, organizationId, harleyId);
+    const organizationId = await setupOrg(ctx, "Material Delete Booking Lab");
     const { priceBookId } = await ctx.tMaker.mutation(
       api.catalog.priceBooks.createPriceBookWithItem,
       {
@@ -750,16 +523,10 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
     const eventTypeId = await createEventType(ctx, organizationId, {
       name: "Material Delete Event",
       slug: "material-delete-event",
-      capacity: 5,
       priceBookId: priceBookId as Id<"priceBooks">,
     });
     const start = nextMonday9am();
-    const bookWithMaterial = async (
-      name: string,
-    ): Promise<{
-      materialId: Id<"catalogMaterials">;
-      bookingId: Id<"bookings">;
-    }> => {
+    const bookWithMaterial = async (name: string) => {
       const { materialId } = await ctx.tMaker.mutation(
         api.catalog.materials.createMaterial,
         {
@@ -782,13 +549,8 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
             {
               itemId: "fab",
               startsAt: start,
-              endsAt: start + HOUR,
-              materials: [
-                {
-                  materialId: materialId as Id<"catalogMaterials">,
-                  quantityMilli: 1000,
-                },
-              ],
+              endsAt: start + HOUR_MS,
+              materials: [{ materialId, quantityMilli: 1000 }],
             },
           ],
         },
@@ -798,46 +560,35 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
         bookingId: booking.bookingId as Id<"bookings">,
       };
     };
+    const deleteMat = (materialId: Id<"catalogMaterials">) =>
+      ctx.tMaker.mutation(api.catalog.materials.deleteMaterial, {
+        organizationId,
+        materialId,
+      });
+    const setBookingStatus = (
+      bookingId: Id<"bookings">,
+      status: Doc<"bookings">["status"],
+    ) => ctx.t.run((c) => c.db.patch("bookings", bookingId, { status }));
 
-    // Cancelled booking: positive row no longer blocks deletion.
     const cancelled = await bookWithMaterial("Cancelled Material");
-    await ctx.t.run((c) =>
-      c.db.patch("bookings", cancelled.bookingId, { status: "cancelled" }),
-    );
-    await ctx.tMaker.mutation(api.catalog.materials.deleteMaterial, {
-      organizationId,
-      materialId: cancelled.materialId,
-    });
+    await setBookingStatus(cancelled.bookingId, "cancelled");
+    await deleteMat(cancelled.materialId);
     expect(
       await ctx.t.run((c) =>
         c.db.get("catalogMaterials", cancelled.materialId),
       ),
     ).toBeNull();
 
-    // Live pending booking blocks; completed still blocks; rejected skips.
     const live = await bookWithMaterial("Live Material");
-    await expect(
-      ctx.tMaker.mutation(api.catalog.materials.deleteMaterial, {
-        organizationId,
-        materialId: live.materialId,
-      }),
-    ).rejects.toThrow(/booking materials/);
-    await ctx.t.run((c) =>
-      c.db.patch("bookings", live.bookingId, { status: "completed" }),
+    await expect(deleteMat(live.materialId)).rejects.toThrow(
+      /booking materials/,
     );
-    await expect(
-      ctx.tMaker.mutation(api.catalog.materials.deleteMaterial, {
-        organizationId,
-        materialId: live.materialId,
-      }),
-    ).rejects.toThrow(/booking materials/);
-    await ctx.t.run((c) =>
-      c.db.patch("bookings", live.bookingId, { status: "rejected" }),
+    await setBookingStatus(live.bookingId, "completed");
+    await expect(deleteMat(live.materialId)).rejects.toThrow(
+      /booking materials/,
     );
-    await ctx.tMaker.mutation(api.catalog.materials.deleteMaterial, {
-      organizationId,
-      materialId: live.materialId,
-    });
+    await setBookingStatus(live.bookingId, "rejected");
+    await deleteMat(live.materialId);
     expect(
       await ctx.t.run((c) => c.db.get("catalogMaterials", live.materialId)),
     ).toBeNull();
@@ -854,16 +605,12 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
     });
     const base = nextMonday9am();
     const occurrenceIds: Array<Id<"occurrences">> = [];
-    for (const offset of [0, 1000, 2000, 3000]) {
+    for (const offset of [0, 1000, 2000, 3000])
       occurrenceIds.push(
         await makeOccurrence(ctx, organizationId, eventTypeId, base + offset),
       );
-    }
     const firstId = occurrenceIds[0];
     if (!firstId) throw new Error("occurrence missing");
-    // Cursor startsAt sits past the exclusive bound (at a row beyond the
-    // window): without clamping, the BASE+3000 row (== rangeEndExclusive)
-    // leaks into the descending page.
     const cursor = JSON.stringify({
       startsAt: base + 4000,
       creationTime: 0,
@@ -886,18 +633,16 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
         base,
       ]);
     }
-    // Cursor startsAt outside the valid Date range fails closed.
-    const invalidCursor = JSON.stringify({
-      startsAt: 8_640_000_000_000_001,
-      creationTime: 0,
-      id: firstId,
-    });
     await expect(
       ctx.t.run((c) =>
         listOccurrenceDocsByOrgWindow(c, {
           organizationId,
           order: "desc",
-          cursor: invalidCursor,
+          cursor: JSON.stringify({
+            startsAt: 8_640_000_000_000_001,
+            creationTime: 0,
+            id: firstId,
+          }),
         }),
       ),
     ).rejects.toThrow(/Invalid occurrence page cursor/);
@@ -905,74 +650,47 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
 
   test("checkInByCode fails closed on colliding codes and trims valid codes", async () => {
     const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Checkin Collision Lab");
-    const harleyId = await profileIdBySubject(ctx, "1");
-    await addMember(ctx, organizationId, harleyId);
-    const dana = await createExtraUser(
-      ctx,
-      "chk-collision-dana",
-      "Dana Checkin",
-      "chk-collision-dana@example.test",
+    const { organizationId, dana, occurrenceId } =
+      await setupOccurrenceWithDana(
+        ctx,
+        "Checkin Collision Lab",
+        "checkin-collision-class",
+        "chk-collision-dana",
+      );
+    const regA = await registerOcc(ctx.tHarley, organizationId, occurrenceId);
+    await registerOcc(dana.t, organizationId, occurrenceId);
+    const regB = (await registrationsFor(ctx, occurrenceId)).find(
+      (r) => r._id !== regA.registrationId,
     );
-    await addMember(ctx, organizationId, dana.id);
+    if (!regB) throw new Error("second registration missing");
 
-    const start = nextMonday9am();
-    const eventTypeId = await createEventType(ctx, organizationId, {
-      name: "Checkin Collision Class",
-      slug: "checkin-collision-class",
-      capacity: 5,
-    });
-    const occurrenceId = await makeOccurrence(
-      ctx,
-      organizationId,
-      eventTypeId,
-      start,
-    );
-    const regA = await ctx.tHarley.mutation(
-      api.events.registrations.registerForOccurrence,
-      { organizationId, occurrenceId },
-    );
-    const regB = await dana.t.mutation(
-      api.events.registrations.registerForOccurrence,
-      { organizationId, occurrenceId },
-    );
-    const codeA = checkInCodeFor(regA.registrationId, harleyId);
+    const codeA = checkInCodeFor(regA.registrationId, ctx.harleyId);
     const collision = "deadbeefdeadbeef";
     await ctx.t.run(async (c) => {
       await c.db.patch("registrations", regA.registrationId, {
         checkInCode: collision,
       });
-      await c.db.patch("registrations", regB.registrationId, {
-        checkInCode: collision,
-      });
+      await c.db.patch("registrations", regB._id, { checkInCode: collision });
     });
 
-    await expect(
+    const checkIn = (code: string) =>
       ctx.tMaker.mutation(api.events.registrations.checkInByCode, {
         organizationId,
-        code: collision,
-      }),
-    ).rejects.toThrow(/Check-in code is ambiguous/);
-
+        code,
+      });
+    await expect(checkIn(collision)).rejects.toThrow(
+      /Check-in code is ambiguous/,
+    );
     await ctx.t.run((c) =>
-      c.db.patch("registrations", regA.registrationId, {
-        checkInCode: codeA,
-      }),
+      c.db.patch("registrations", regA.registrationId, { checkInCode: codeA }),
     );
-    const checked = await ctx.tMaker.mutation(
-      api.events.registrations.checkInByCode,
-      { organizationId, code: `  ${codeA}  ` },
-    );
-    expect(checked).toEqual({
+    expect(await checkIn(`  ${codeA}  `)).toEqual({
       registrationId: regA.registrationId,
       occurrenceId,
     });
-    await expect(
-      ctx.tMaker.mutation(api.events.registrations.checkInByCode, {
-        organizationId,
-        code: codeA,
-      }),
-    ).rejects.toThrow(/Cannot move registration from checkedIn to checkedIn/);
+    await expect(checkIn(codeA)).rejects.toThrow(
+      /Cannot move registration from checkedIn to checkedIn/,
+    );
     await flushScheduledFunctions(ctx.t);
   });
 
@@ -982,35 +700,25 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
     const eventTypeId = await createEventType(ctx, organizationId, {
       name: "Timezone Lock Class",
       slug: "timezone-lock-class",
-      capacity: 5,
     });
-
-    await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
-      organizationId,
-      eventTypeId,
-      timeZone: "UTC",
-    });
+    const setTz = (timeZone: string) =>
+      ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
+        organizationId,
+        eventTypeId,
+        timeZone,
+      });
+    await setTz("UTC");
     const start = nextMonday9am();
     await ctx.tMaker.mutation(api.events.occurrences.createEventSeries, {
       organizationId,
       eventTypeId,
       firstStartTime: start,
-      firstEndTime: start + 60 * 60_000,
+      firstEndTime: start + HOUR_MS,
     });
-    await expect(
-      ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
-        organizationId,
-        eventTypeId,
-        timeZone: "Asia/Tokyo",
-      }),
-    ).rejects.toThrow(/timeZone cannot be changed after series/);
-
-    // No-op update keeping the existing timeZone still succeeds.
-    await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
-      organizationId,
-      eventTypeId,
-      timeZone: "UTC",
-    });
+    await expect(setTz("Asia/Tokyo")).rejects.toThrow(
+      /timeZone cannot be changed after series/,
+    );
+    await setTz("UTC");
     await flushScheduledFunctions(ctx.t);
   });
 });

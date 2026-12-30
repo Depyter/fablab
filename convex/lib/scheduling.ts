@@ -1,25 +1,15 @@
-// Shared scheduling timestamp clamping and safe future-instant helpers for
-// notification wakes and webhook delivery retries.
+// Scheduling timestamp clamping and safe future-instant helpers.
 import { MAX_DATE_MS } from "./invariants";
 
 const MIN_WAKE_DELAY_MS = 1_000;
 
-/**
- * Clamp a scheduling timestamp into the representable epoch-ms Date range.
- * Never returns NaN/Infinity; callers that need a strictly future instant use
- * {@link resolveFutureScheduleTime} or {@link resolveSafeWakeAt}.
- */
+/** Clamp into representable epoch-ms range; non-finite -> MAX_DATE_MS. */
 export function clampScheduledTimestamp(value: number): number {
   if (!Number.isFinite(value)) return MAX_DATE_MS;
   return Math.max(-MAX_DATE_MS, Math.min(MAX_DATE_MS, Math.trunc(value)));
 }
 
-/**
- * Resolve a persisted retry/deferral timestamp that must be strictly in the
- * future relative to `now`. Returns null when no representable future instant
- * exists (at/above MAX_DATE_MS) so callers can terminate the row instead of
- * leaving it due forever at the same `now`.
- */
+/** Persisted future timestamp, or null when no representable future exists. */
 export function resolveFutureScheduleTime(
   now: number,
   timestamp: number,
@@ -30,12 +20,7 @@ export function resolveFutureScheduleTime(
   return clamped > now ? clamped : null;
 }
 
-/**
- * Resolve a safe scheduler `runAt` timestamp: at least 1s after `now` (or the
- * Date upper bound when `now` is within 1s of it) and never beyond
- * MAX_DATE_MS. Returns null when no strictly future timestamp is
- * representable, preventing out-of-range schedules and non-progressing wakes.
- */
+/** Scheduler `runAt` at least 1s after `now`, bounded by MAX_DATE_MS. */
 export function resolveSafeWakeAt(now: number, target: number): number | null {
   if (!Number.isFinite(now) || !Number.isFinite(target)) return null;
   if (now >= MAX_DATE_MS) return null;

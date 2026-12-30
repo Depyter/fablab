@@ -1,8 +1,4 @@
-// Notify occurrence announcements fanned out to active
-// seat-holding registrants who are active org members and have not opted out
-// of announcements.
-// Thin endpoint: authz policy + args validators; domain logic and table access
-// live in service/announcements.ts.
+// Notify occurrence announcements endpoint (thin wrapper over service).
 import { v } from "convex/values";
 import {
   authzMutation,
@@ -10,11 +6,6 @@ import {
   requirePolicy,
 } from "../lib/authz";
 import { sendAnnouncementForOrg } from "./service/announcements";
-
-export type {
-  SendAnnouncementForOrgArgs,
-  SendAnnouncementResult,
-} from "./service/announcements";
 
 export const sendAnnouncement = authzMutation({
   rateLimit: "sendAnnouncement",

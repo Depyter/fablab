@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../convex/_generated/api";
-import type { Id } from "../convex/_generated/dataModel";
 import type { MutationCtx } from "../convex/_generated/server";
 import * as endpointModeration from "../convex/content/moderation";
 import * as moderationService from "../convex/content/service/moderation";
@@ -11,13 +10,11 @@ import {
   validateTextContent,
 } from "../convex/content/service/moderation";
 import { getModerationTargetAdapter } from "../convex/content/service/moderationTargets";
+import { createOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 import { withEnv } from "./testEnv";
 
-const openaiMock = vi.hoisted(() => ({
-  create: vi.fn(),
-}));
-
+const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
 vi.mock("openai", () => ({
   default: class MockOpenAI {
     moderations = { create: openaiMock.create };
@@ -28,7 +25,6 @@ describe("content moderation service adapter contract", () => {
   beforeEach(() => {
     openaiMock.create.mockReset();
   });
-
   afterEach(() => {
     vi.restoreAllMocks();
   });
@@ -62,34 +58,30 @@ describe("content moderation service adapter contract", () => {
   });
 
   test("isModerationStaff delegates to policy for roles and platform admins", () => {
-    for (const orgRole of ["owner", "admin", "staff"] as const) {
-      expect(isModerationStaff({ orgRole, profile: { privileges: [] } })).toBe(
+    for (const [input, expected] of [
+      [{ orgRole: "owner" as const, profile: { privileges: [] } }, true],
+      [{ orgRole: "admin" as const, profile: { privileges: [] } }, true],
+      [{ orgRole: "staff" as const, profile: { privileges: [] } }, true],
+      [{ orgRole: "member" as const, profile: { privileges: [] } }, false],
+      [
+        {
+          orgRole: "member" as const,
+          profile: { privileges: ["platform.admin"] },
+        },
         true,
-      );
+      ],
+      [{ orgRole: null, profile: { privileges: ["platform.admin"] } }, false],
+      [
+        {
+          orgRole: "member" as const,
+          platformAdmin: true,
+          profile: { privileges: [] },
+        },
+        true,
+      ],
+    ] as const) {
+      expect(isModerationStaff(input)).toBe(expected);
     }
-    expect(
-      isModerationStaff({ orgRole: "member", profile: { privileges: [] } }),
-    ).toBe(false);
-    expect(
-      isModerationStaff({
-        orgRole: "member",
-        profile: { privileges: ["platform.admin"] },
-      }),
-    ).toBe(true);
-    // Platform admins still need org membership (no cross-org bypass).
-    expect(
-      isModerationStaff({
-        orgRole: null,
-        profile: { privileges: ["platform.admin"] },
-      }),
-    ).toBe(false);
-    expect(
-      isModerationStaff({
-        orgRole: "member",
-        platformAdmin: true,
-        profile: { privileges: [] },
-      }),
-    ).toBe(true);
   });
 
   test("moderateTextItems injects the SDK client into the provider adapter with a single attempt", async () => {
@@ -118,8 +110,6 @@ describe("content moderation service adapter contract", () => {
         ],
       });
 
-      // Contradictory provider response (flagged: false with a true category)
-      // must fail closed as malformed rather than silently passing.
       openaiMock.create.mockReset();
       openaiMock.create.mockResolvedValueOnce({
         results: [{ flagged: false, categories: { violence: true } }],
@@ -139,13 +129,10 @@ describe("content moderation service adapter contract", () => {
         (error: unknown) => error,
       );
       expect(sdkError).toBeInstanceOf(Error);
-      expect(String((sdkError as Error).message)).toBe(
-        "OpenAI moderation request failed with status 503",
-      );
-      expect(String((sdkError as Error).message)).not.toContain(
-        "provider exploded",
-      );
-      expect(String((sdkError as Error).message)).not.toContain("secret-body");
+      const message = String((sdkError as Error).message);
+      expect(message).toBe("OpenAI moderation request failed with status 503");
+      expect(message).not.toContain("provider exploded");
+      expect(message).not.toContain("secret-body");
       expect((sdkError as Error).cause).toBeUndefined();
       expect(openaiMock.create).toHaveBeenCalledTimes(1);
     });
@@ -167,18 +154,18 @@ describe("content moderation service adapter contract", () => {
           flagged: false,
           categories: "",
         });
-        await expect(
-          validateTextContent(Array.from({ length: 51 }, () => "x")),
-        ).rejects.toThrow(/at most 50/);
-        await expect(validateTextContent(["x".repeat(10_001)])).rejects.toThrow(
-          /at most 10000/,
-        );
-        await expect(
-          validateTextContent([
-            ...Array.from({ length: 5 }, () => "y".repeat(10_000)),
-            "x",
-          ]),
-        ).rejects.toThrow(/at most 50000 characters in total/);
+        for (const [texts, pattern] of [
+          [Array.from({ length: 51 }, () => "x"), /at most 50/],
+          [["x".repeat(10_001)], /at most 10000/],
+          [
+            [...Array.from({ length: 5 }, () => "y".repeat(10_000)), "x"],
+            /at most 50000 characters in total/,
+          ],
+        ] as const) {
+          await expect(validateTextContent([...texts])).rejects.toThrow(
+            pattern,
+          );
+        }
         expect(openaiMock.create).not.toHaveBeenCalled();
       },
     );
@@ -201,10 +188,7 @@ describe("content moderation service adapter contract", () => {
       },
     );
     expect(consoleError).toHaveBeenCalled();
-    const logged = consoleError.mock.calls
-      .flat()
-      .map((part) => String(part))
-      .join(" ");
+    const logged = consoleError.mock.calls.flat().map(String).join(" ");
     expect(logged).toContain("Text content validation failed");
     expect(logged).toContain("OpenAI moderation request failed");
     expect(logged).not.toContain("boom");
@@ -212,20 +196,15 @@ describe("content moderation service adapter contract", () => {
 
   test("text target applyState is strictly O(1) without scanning organizations and fails closed on omitted/mismatched org", async () => {
     const ctx = await setupUsers();
-    const orgA = (
-      await ctx.tMaker.mutation(api.identity.organizations.createOrganization, {
-        name: "O1 Adapter Org A",
-      })
-    ).organizationId as Id<"organizations">;
-    const orgB = (
-      await ctx.tMaker.mutation(api.identity.organizations.createOrganization, {
-        name: "O1 Adapter Org B",
-      })
-    ).organizationId as Id<"organizations">;
+    const orgA = await createOrg(ctx, "O1 Adapter Org A");
+    const orgB = await createOrg(ctx, "O1 Adapter Org B");
 
     const { conversationId } = await ctx.tMaker.mutation(
       api.comms.chat.createConversation,
-      { organizationId: orgA, title: "O1 Adapter Chat" },
+      {
+        organizationId: orgA,
+        title: "O1 Adapter Chat",
+      },
     );
     const { threadId } = await ctx.tMaker.mutation(
       api.comms.chat.createThread,
@@ -236,7 +215,7 @@ describe("content moderation service adapter contract", () => {
       },
     );
 
-    const ids = await ctx.t.run(async (c) => {
+    const targets = await ctx.t.run(async (c) => {
       const eventTypeId = await c.db.insert("eventTypes", {
         organizationId: orgA,
         name: "O1 Event",
@@ -290,143 +269,110 @@ describe("content moderation service adapter contract", () => {
         moderationStatus: "pending",
         createdAt: Date.now(),
       });
-      return { eventTypeId, resourceId, materialId, bookingId, messageId };
+      return [
+        { targetType: "eventType", table: "eventTypes", targetId: eventTypeId },
+        {
+          targetType: "catalogResource",
+          table: "catalogResources",
+          targetId: resourceId,
+        },
+        {
+          targetType: "catalogMaterial",
+          table: "catalogMaterials",
+          targetId: materialId,
+        },
+        { targetType: "booking", table: "bookings", targetId: bookingId },
+        {
+          targetType: "commsMessage",
+          table: "commsMessages",
+          targetId: messageId,
+        },
+      ] as const;
     });
-
-    const targets = [
-      {
-        targetType: "eventType" as const,
-        targetId: ids.eventTypeId,
-        read: () => ctx.t.run((rc) => rc.db.get("eventTypes", ids.eventTypeId)),
-      },
-      {
-        targetType: "catalogResource" as const,
-        targetId: ids.resourceId,
-        read: () =>
-          ctx.t.run((rc) => rc.db.get("catalogResources", ids.resourceId)),
-      },
-      {
-        targetType: "catalogMaterial" as const,
-        targetId: ids.materialId,
-        read: () =>
-          ctx.t.run((rc) => rc.db.get("catalogMaterials", ids.materialId)),
-      },
-      {
-        targetType: "booking" as const,
-        targetId: ids.bookingId,
-        read: () => ctx.t.run((rc) => rc.db.get("bookings", ids.bookingId)),
-      },
-      {
-        targetType: "commsMessage" as const,
-        targetId: ids.messageId,
-        read: () =>
-          ctx.t.run((rc) => rc.db.get("commsMessages", ids.messageId)),
-      },
-    ];
 
     const withDbCounters = async <T>(
       fn: (wrappedCtx: MutationCtx) => Promise<T>,
-    ): Promise<{ result: T; queries: number; gets: number }> => {
+    ) => {
       let queries = 0;
       let gets = 0;
-      const result = await ctx.t.run(async (c) => {
-        const dbProxy = new Proxy(c.db, {
-          get(target, prop, receiver) {
-            if (prop === "query") {
-              return (...args: unknown[]) => {
-                queries += 1;
-                return Reflect.apply(target.query, target, args);
-              };
-            }
-            if (prop === "get") {
-              return (...args: unknown[]) => {
-                gets += 1;
-                return Reflect.apply(target.get, target, args);
-              };
-            }
-            return Reflect.get(target, prop, receiver);
-          },
-        });
-        const wrappedCtx = { ...c, db: dbProxy } as unknown as MutationCtx;
-        return await fn(wrappedCtx);
-      });
-      return { result, queries, gets };
-    };
-
-    for (const fixture of targets) {
-      const adapter = getModerationTargetAdapter(fixture.targetType);
-      const before = JSON.stringify(await fixture.read());
-
-      // Omitted organizationId fails closed with zero DB reads.
-      const omitted = await withDbCounters((c) =>
-        adapter.applyState(c, fixture.targetId, {
-          moderationStatus: "clean",
-          moderationCategory: undefined,
-        }),
-      );
-      expect(omitted, `${fixture.targetType} omitted org`).toEqual({
-        result: false,
-        queries: 0,
-        gets: 0,
-      });
-      expect(JSON.stringify(await fixture.read())).toBe(before);
-
-      // Mismatched organizationId fails closed in a single O(1) get, no scans.
-      const mismatched = await withDbCounters((c) =>
-        adapter.applyState(
-          c,
-          fixture.targetId,
-          { moderationStatus: "clean", moderationCategory: undefined },
-          orgB,
-        ),
-      );
-      expect(mismatched, `${fixture.targetType} mismatched org`).toEqual({
-        result: false,
-        queries: 0,
-        gets: 1,
-      });
-      expect(JSON.stringify(await fixture.read())).toBe(before);
-
-      // Valid organizationId succeeds without scanning organizations.
-      const valid = await withDbCounters((c) =>
-        adapter.applyState(
-          c,
-          fixture.targetId,
-          { moderationStatus: "clean", moderationCategory: undefined },
-          orgA,
-        ),
-      );
-      expect(valid.result, `${fixture.targetType} valid org`).toBe(true);
-      expect(valid.queries, `${fixture.targetType} valid org queries`).toBe(0);
-      expect(JSON.stringify(await fixture.read())).toContain(
-        '"moderationStatus":"clean"',
-      );
-
-      // Illegal transition still throws without scanning organizations.
-      let illegalQueries = 0;
-      await expect(
-        ctx.t.run(async (c) => {
+      let result: T | undefined;
+      let error: unknown;
+      try {
+        result = await ctx.t.run(async (c) => {
           const dbProxy = new Proxy(c.db, {
             get(target, prop, receiver) {
               if (prop === "query") {
                 return (...args: unknown[]) => {
-                  illegalQueries += 1;
+                  queries += 1;
                   return Reflect.apply(target.query, target, args);
+                };
+              }
+              if (prop === "get") {
+                return (...args: unknown[]) => {
+                  gets += 1;
+                  return Reflect.apply(target.get, target, args);
                 };
               }
               return Reflect.get(target, prop, receiver);
             },
           });
-          return await adapter.applyState(
-            { ...c, db: dbProxy } as unknown as MutationCtx,
-            fixture.targetId,
-            { moderationStatus: "flagged", moderationCategory: "hate" },
-            orgA,
-          );
-        }),
+          return await fn({ ...c, db: dbProxy } as unknown as MutationCtx);
+        });
+      } catch (caught) {
+        error = caught;
+      }
+      return { result, error, queries, gets };
+    };
+
+    const cleanState = {
+      moderationStatus: "clean" as const,
+      moderationCategory: undefined,
+    };
+    for (const fixture of targets) {
+      const adapter = getModerationTargetAdapter(fixture.targetType);
+      const readDoc = () =>
+        ctx.t.run((rc) => rc.db.get(fixture.table, fixture.targetId));
+      const before = JSON.stringify(await readDoc());
+
+      expect(
+        await withDbCounters((c) =>
+          adapter.applyState(c, fixture.targetId, cleanState),
+        ),
+        `${fixture.targetType} omitted org`,
+      ).toEqual({ result: false, error: undefined, queries: 0, gets: 0 });
+      expect(JSON.stringify(await readDoc())).toBe(before);
+
+      expect(
+        await withDbCounters((c) =>
+          adapter.applyState(c, fixture.targetId, cleanState, orgB),
+        ),
+        `${fixture.targetType} mismatched org`,
+      ).toEqual({ result: false, error: undefined, queries: 0, gets: 1 });
+      expect(JSON.stringify(await readDoc())).toBe(before);
+
+      const valid = await withDbCounters((c) =>
+        adapter.applyState(c, fixture.targetId, cleanState, orgA),
+      );
+      expect(valid.error, `${fixture.targetType} valid org`).toBeUndefined();
+      expect(valid.result, `${fixture.targetType} valid org`).toBe(true);
+      expect(valid.queries, `${fixture.targetType} valid org queries`).toBe(0);
+      expect(JSON.stringify(await readDoc())).toContain(
+        '"moderationStatus":"clean"',
+      );
+
+      const illegal = await withDbCounters((c) =>
+        adapter.applyState(
+          c,
+          fixture.targetId,
+          { moderationStatus: "flagged", moderationCategory: "hate" },
+          orgA,
+        ),
+      );
+      expect(
+        illegal.error,
         `${fixture.targetType} illegal transition`,
-      ).rejects.toThrow();
-      expect(illegalQueries).toBe(0);
+      ).toBeInstanceOf(Error);
+      expect(illegal.queries).toBe(0);
     }
   });
 });

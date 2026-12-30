@@ -313,41 +313,40 @@ export function SheetDemo() {
   );
 }
 
+const TABS = [
+  "overview|Overview|Project overview panel. Switch tabs to preview each panel.",
+  "files|Files|Uploaded design files, photos, and receipts would be listed here.",
+  "settings|Settings|Visibility, notifications, and sharing controls live here.",
+].map((row) => row.split("|") as [string, string, string]);
+
 export function TabsDemo() {
   return (
     <Tabs defaultValue="overview" className="max-w-lg">
       <TabsList>
-        <TabsTrigger value="overview">Overview</TabsTrigger>
-        <TabsTrigger value="files">Files</TabsTrigger>
-        <TabsTrigger value="settings">Settings</TabsTrigger>
+        {TABS.map(([value, label]) => (
+          <TabsTrigger key={value} value={value}>
+            {label}
+          </TabsTrigger>
+        ))}
       </TabsList>
-      <TabsContent value="overview" className="pt-3">
-        <p className="text-sm text-muted-foreground">
-          Project overview panel. Switch tabs to preview each panel.
-        </p>
-      </TabsContent>
-      <TabsContent value="files" className="pt-3">
-        <p className="text-sm text-muted-foreground">
-          Uploaded design files, photos, and receipts would be listed here.
-        </p>
-      </TabsContent>
-      <TabsContent value="settings" className="pt-3">
-        <p className="text-sm text-muted-foreground">
-          Visibility, notifications, and sharing controls live here.
-        </p>
-      </TabsContent>
+      {TABS.map(([value, , text]) => (
+        <TabsContent key={value} value={value} className="pt-3">
+          <p className="text-sm text-muted-foreground">{text}</p>
+        </TabsContent>
+      ))}
     </Tabs>
   );
 }
 
+const SCROLL_ROWS = Array.from({ length: 20 }, (_, i) => `Row ${i + 1}`);
+const SCROLL_CHIPS = Array.from({ length: 12 }, (_, i) => `Tag ${i + 1}`);
+
 export function ScrollAreaDemo() {
-  const rows = Array.from({ length: 20 }, (_, i) => `Row ${i + 1}`);
-  const chips = Array.from({ length: 12 }, (_, i) => `Tag ${i + 1}`);
   return (
     <div className="grid max-w-md gap-4">
       <ScrollArea className="h-56 rounded-lg border border-border">
         <div className="flex flex-col">
-          {rows.map((row) => (
+          {SCROLL_ROWS.map((row) => (
             <div
               key={row}
               className="flex items-center justify-between border-b px-4 py-2 text-sm last:border-b-0"
@@ -360,7 +359,7 @@ export function ScrollAreaDemo() {
       </ScrollArea>
       <ScrollArea className="w-full whitespace-nowrap">
         <div className="flex w-max gap-2 pb-4">
-          {chips.map((chip) => (
+          {SCROLL_CHIPS.map((chip) => (
             <Badge key={chip} variant="secondary">
               {chip}
             </Badge>
@@ -429,38 +428,35 @@ export function SkeletonDemo() {
   );
 }
 
+const TOASTS: Record<string, () => void> = {
+  "Show toast": () => toast("Hello from FabLab"),
+  Success: () =>
+    toast.success("Booking confirmed", {
+      description: "See you at the workshop.",
+    }),
+  Error: () => toast.error("Something went wrong"),
+  Promise: () =>
+    toast.promise(new Promise((r) => setTimeout(r, 1200)), {
+      loading: "Saving…",
+      success: "Saved",
+      error: "Failed to save",
+    }),
+};
+const TOAST_ROWS = [
+  "Show toast|default",
+  "Success|outline",
+  "Error|outline",
+  "Promise|outline",
+].map((row) => row.split("|") as [string, "default" | "outline"]);
+
 export function SonnerDemo() {
   return (
     <div className="flex flex-wrap gap-3">
-      <Button onClick={() => toast("Hello from FabLab")}>Show toast</Button>
-      <Button
-        variant="outline"
-        onClick={() =>
-          toast.success("Booking confirmed", {
-            description: "See you at the workshop.",
-          })
-        }
-      >
-        Success
-      </Button>
-      <Button
-        variant="outline"
-        onClick={() => toast.error("Something went wrong")}
-      >
-        Error
-      </Button>
-      <Button
-        variant="outline"
-        onClick={() =>
-          toast.promise(new Promise((resolve) => setTimeout(resolve, 1200)), {
-            loading: "Saving…",
-            success: "Saved",
-            error: "Failed to save",
-          })
-        }
-      >
-        Promise
-      </Button>
+      {TOAST_ROWS.map(([label, variant]) => (
+        <Button key={label} variant={variant} onClick={TOASTS[label]}>
+          {label}
+        </Button>
+      ))}
     </div>
   );
 }

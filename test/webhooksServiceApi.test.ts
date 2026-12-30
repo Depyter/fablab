@@ -9,153 +9,115 @@ import {
   sanitizeWebhookEventPayload,
   WEBHOOK_DELIVERY_CONFIG,
 } from "../convex/webhooks/service";
+import { insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
-
-async function insertOrg(ctx: Ctx, name: string): Promise<Id<"organizations">> {
-  const slug = name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "");
-  return await ctx.t.run((c) =>
-    c.db.insert("organizations", {
-      name,
-      slug,
-      timeZone: "Asia/Manila",
-      currency: "PHP",
-      status: "active",
-    }),
-  );
-}
-
-async function insertEndpoint(
+type OrgId = Id<"organizations">;
+type EpId = Id<"webhookEndpoints">;
+type DeliveryStatus = "pending" | "delivered" | "failed" | "deadLetter";
+const addEndpoint = (
   ctx: Ctx,
-  args: {
-    organizationId: Id<"organizations">;
-    url: string;
-    active: boolean;
-    events: string[];
-  },
-): Promise<Id<"webhookEndpoints">> {
-  return await ctx.t.run((c) =>
+  org: OrgId,
+  url: string,
+  events: string[],
+  active = true,
+) =>
+  ctx.t.run((c) =>
     c.db.insert("webhookEndpoints", {
-      organizationId: args.organizationId,
-      url: args.url,
+      organizationId: org,
+      url,
       secret: "whsec_service_api_test_0123456789abcdef",
-      active: args.active,
-      events: args.events,
+      active,
+      events,
     }),
   );
-}
-
-async function insertDelivery(
+const addDelivery = (
   ctx: Ctx,
-  args: {
-    organizationId: Id<"organizations">;
-    endpointId: Id<"webhookEndpoints">;
-    eventId: string;
-    eventType?: string;
-    status: "pending" | "delivered" | "failed" | "deadLetter";
-    attempts?: number;
-    lastError?: string;
-    nextAttemptAt?: number;
-    payload?: string;
-  },
-): Promise<Id<"webhookDeliveries">> {
-  return await ctx.t.run((c) =>
+  org: OrgId,
+  ep: EpId,
+  event: string,
+  status: DeliveryStatus,
+  x: { attempts?: number; lastError?: string } = {},
+) =>
+  ctx.t.run((c) =>
     c.db.insert("webhookDeliveries", {
-      organizationId: args.organizationId,
-      endpointId: args.endpointId,
-      eventId: args.eventId,
-      eventType: args.eventType ?? "booking.created",
-      payload: args.payload ?? JSON.stringify({ ok: true }),
-      status: args.status,
-      attempts: args.attempts ?? 1,
-      nextAttemptAt: args.nextAttemptAt ?? 0,
-      ...(args.lastError !== undefined ? { lastError: args.lastError } : {}),
+      organizationId: org,
+      endpointId: ep,
+      eventId: event,
+      eventType: "booking.created",
+      payload: JSON.stringify({ ok: true }),
+      status,
+      attempts: x.attempts ?? 1,
+      nextAttemptAt: 0,
+      ...(x.lastError !== undefined ? { lastError: x.lastError } : {}),
     }),
   );
-}
-
+const deliveriesForOrg = (ctx: Ctx, org: OrgId) =>
+  ctx.t.run((c) =>
+    c.db
+      .query("webhookDeliveries")
+      .withIndex("by_org", (q) => q.eq("organizationId", org))
+      .collect(),
+  );
 describe("webhooks service API", () => {
   test("failed delivery read helpers are org-scoped, bounded, and report truncation", async () => {
     const ctx = await setupUsers();
     const orgA = await insertOrg(ctx, "Webhooks API Org A");
     const orgB = await insertOrg(ctx, "Webhooks API Org B");
-    const endpointA = await insertEndpoint(ctx, {
-      organizationId: orgA,
-      url: "https://example.org/a",
-      active: true,
-      events: ["*"],
-    });
-    const endpointB = await insertEndpoint(ctx, {
-      organizationId: orgB,
-      url: "https://example.org/b",
-      active: true,
-      events: ["*"],
-    });
-    const failedNoError = await insertDelivery(ctx, {
-      organizationId: orgA,
-      endpointId: endpointA,
-      eventId: "evt-failed-no-error",
-      status: "failed",
+    const endpointA = await addEndpoint(ctx, orgA, "https://example.org/a", [
+      "*",
+    ]);
+    const endpointB = await addEndpoint(ctx, orgB, "https://example.org/b", [
+      "*",
+    ]);
+    const deliver = (
+      event: string,
+      status: DeliveryStatus,
+      x: { attempts?: number; lastError?: string } = {},
+    ) => addDelivery(ctx, orgA, endpointA, event, status, x);
+    const projection = (
+      org: OrgId,
+      x: { scanLimit?: number; recentLimit?: number } = {},
+    ) =>
+      ctx.t.run((c) =>
+        getWebhookDeliveryFailureProjection(c, { organizationId: org, ...x }),
+      );
+    const failedNoError = await deliver("evt-failed-no-error", "failed", {
       attempts: 2,
     });
-    const deadWithError = await insertDelivery(ctx, {
-      organizationId: orgA,
-      endpointId: endpointA,
-      eventId: "evt-dead",
-      status: "deadLetter",
+    const deadWithError = await deliver("evt-dead", "deadLetter", {
       attempts: 5,
       lastError: "dead hook",
     });
-    const failedWithError = await insertDelivery(ctx, {
-      organizationId: orgA,
-      endpointId: endpointA,
-      eventId: "evt-failed-error",
-      status: "failed",
+    const failedWithError = await deliver("evt-failed-error", "failed", {
       attempts: 3,
       lastError: "timeout",
     });
-    await insertDelivery(ctx, {
-      organizationId: orgA,
-      endpointId: endpointA,
-      eventId: "evt-delivered",
-      status: "delivered",
-    });
-    await insertDelivery(ctx, {
-      organizationId: orgA,
-      endpointId: endpointA,
-      eventId: "evt-pending",
-      status: "pending",
-    });
-    const orgBFailure = await insertDelivery(ctx, {
-      organizationId: orgB,
-      endpointId: endpointB,
-      eventId: "evt-other-org",
-      status: "failed",
-      lastError: "other",
-    });
-
-    const projection = await ctx.t.run((c) =>
-      getWebhookDeliveryFailureProjection(c, { organizationId: orgA }),
+    await deliver("evt-delivered", "delivered");
+    await deliver("evt-pending", "pending");
+    const orgBFailure = await addDelivery(
+      ctx,
+      orgB,
+      endpointB,
+      "evt-other-org",
+      "failed",
+      { lastError: "other" },
     );
-    expect(projection.count).toBe(3);
-    expect(projection.scanned).toBe(5);
-    expect(projection.truncated).toBe(false);
-    expect(projection.recentTruncated).toBe(false);
-    expect(projection.byStatus).toEqual({ failed: 2, deadLetter: 1 });
-    expect(projection.recent).toHaveLength(3);
-    expect(projection.recent.map((row) => row.deliveryId)).toEqual(
+    const result = await projection(orgA);
+    expect(result).toMatchObject({
+      count: 3,
+      scanned: 5,
+      truncated: false,
+      recentTruncated: false,
+      byStatus: { failed: 2, deadLetter: 1 },
+    });
+    expect(result.recent).toHaveLength(3);
+    expect(result.recent.map((r) => r.deliveryId)).toEqual(
       expect.arrayContaining([failedNoError, deadWithError, failedWithError]),
     );
-    expect(projection.recent.map((row) => row.deliveryId)).not.toContain(
-      orgBFailure,
-    );
-    expect(
-      projection.recent.find((row) => row.deliveryId === failedNoError),
-    ).toEqual({
+    expect(result.recent.map((r) => r.deliveryId)).not.toContain(orgBFailure);
+    expect(result.recent.find((r) => r.deliveryId === failedNoError)).toEqual({
       deliveryId: failedNoError,
       eventId: "evt-failed-no-error",
       eventType: "booking.created",
@@ -165,162 +127,111 @@ describe("webhooks service API", () => {
       createdAt: expect.any(Number),
     });
     expect(
-      projection.recent.find((row) => row.deliveryId === deadWithError),
+      result.recent.find((r) => r.deliveryId === deadWithError),
     ).toMatchObject({
       status: "deadLetter",
       attempts: 5,
       lastError: "dead hook",
     });
-    for (const row of projection.recent) {
-      expect(row).not.toHaveProperty("payload");
-      expect(row).not.toHaveProperty("secret");
-      expect(row).not.toHaveProperty("url");
+    for (const row of result.recent) {
+      for (const field of ["payload", "secret", "url"] as const) {
+        expect(row).not.toHaveProperty(field);
+      }
     }
-
-    // Truncation semantics on a dedicated org: five failures total.
     const orgC = await insertOrg(ctx, "Webhooks API Org C");
-    const endpointC = await insertEndpoint(ctx, {
-      organizationId: orgC,
-      url: "https://example.org/c",
-      active: true,
-      events: ["*"],
-    });
-    const failuresC: Array<Id<"webhookDeliveries">> = [];
+    const endpointC = await addEndpoint(ctx, orgC, "https://example.org/c", [
+      "*",
+    ]);
     for (let i = 0; i < 5; i += 1) {
-      failuresC.push(
-        await insertDelivery(ctx, {
-          organizationId: orgC,
-          endpointId: endpointC,
-          eventId: `evt-c-${i}`,
-          status: i % 2 === 0 ? "failed" : "deadLetter",
-          lastError: `error-${i}`,
-        }),
+      await addDelivery(
+        ctx,
+        orgC,
+        endpointC,
+        `evt-c-${i}`,
+        i % 2 === 0 ? "failed" : "deadLetter",
+        { lastError: `error-${i}` },
       );
     }
-
-    const cappedProjection = await ctx.t.run((c) =>
-      getWebhookDeliveryFailureProjection(c, {
-        organizationId: orgC,
-        scanLimit: 2,
-        recentLimit: 1,
-      }),
-    );
-    expect(cappedProjection).toMatchObject({
+    const capped = await projection(orgC, { scanLimit: 2, recentLimit: 1 });
+    expect(capped).toMatchObject({
       count: 2,
       scanned: 2,
       truncated: true,
       recentTruncated: true,
     });
-    expect(cappedProjection.recent).toHaveLength(1);
-    expect(
-      cappedProjection.byStatus.failed + cappedProjection.byStatus.deadLetter,
-    ).toBe(2);
-
-    expect(isFailedWebhookDelivery({ status: "failed" })).toBe(true);
-    expect(isFailedWebhookDelivery({ status: "deadLetter" })).toBe(true);
-    expect(isFailedWebhookDelivery({ status: "delivered" })).toBe(false);
-    expect(isFailedWebhookDelivery({ status: "pending" })).toBe(false);
-
-    for (const scanLimit of [0, -1, 1.5, 201, Number.NaN]) {
-      await expect(
-        ctx.t.run((c) =>
-          getWebhookDeliveryFailureProjection(c, {
-            organizationId: orgC,
-            scanLimit,
-          }),
-        ),
-      ).rejects.toThrow(/scanLimit must be an integer in \[1, 200\]/);
+    expect(capped.recent).toHaveLength(1);
+    expect(capped.byStatus.failed + capped.byStatus.deadLetter).toBe(2);
+    for (const [status, expected] of [
+      ["failed", true],
+      ["deadLetter", true],
+      ["delivered", false],
+      ["pending", false],
+    ] as const) {
+      expect(isFailedWebhookDelivery({ status })).toBe(expected);
     }
-    for (const recentLimit of [0, -1, 1.5, 201, Number.POSITIVE_INFINITY]) {
-      await expect(
-        ctx.t.run((c) =>
-          getWebhookDeliveryFailureProjection(c, {
-            organizationId: orgC,
-            recentLimit,
-          }),
-        ),
-      ).rejects.toThrow(/recentLimit must be an integer in \[1, 200\]/);
+    for (const [field, badValues] of [
+      ["scanLimit", [0, -1, 1.5, 201, Number.NaN]],
+      ["recentLimit", [0, -1, 1.5, 201, Number.POSITIVE_INFINITY]],
+    ] as const) {
+      for (const value of badValues) {
+        await expect(
+          projection(
+            orgC,
+            field === "scanLimit"
+              ? { scanLimit: value }
+              : { recentLimit: value },
+          ),
+        ).rejects.toThrow(
+          new RegExp(`${field} must be an integer in \\[1, 200\\]`),
+        );
+      }
     }
   });
-
   test("outbox fanout is org-scoped, sanitizes payloads, and dedupes replays", async () => {
     const ctx = await setupUsers();
     const orgA = await insertOrg(ctx, "Webhooks Fanout Org A");
     const orgB = await insertOrg(ctx, "Webhooks Fanout Org B");
-    const wildcard = await insertEndpoint(ctx, {
-      organizationId: orgA,
-      url: "https://example.org/wildcard",
-      active: true,
-      events: ["*"],
-    });
-    const specific = await insertEndpoint(ctx, {
-      organizationId: orgA,
-      url: "https://example.org/specific",
-      active: true,
-      events: ["occurrence.cancelled"],
-    });
-    const unrelated = await insertEndpoint(ctx, {
-      organizationId: orgA,
-      url: "https://example.org/unrelated",
-      active: true,
-      events: ["booking.created"],
-    });
-    await insertEndpoint(ctx, {
-      organizationId: orgA,
-      url: "https://example.org/inactive",
-      active: false,
-      events: ["*"],
-    });
-    await insertEndpoint(ctx, {
-      organizationId: orgB,
-      url: "https://example.org/other-org",
-      active: true,
-      events: ["*"],
-    });
-
+    const add = (url: string, events: string[], active = true) =>
+      addEndpoint(ctx, orgA, url, events, active);
+    const wildcard = await add("https://example.org/wildcard", ["*"]);
+    const specific = await add("https://example.org/specific", [
+      "occurrence.cancelled",
+    ]);
+    const unrelated = await add("https://example.org/unrelated", [
+      "booking.created",
+    ]);
+    await add("https://example.org/inactive", ["*"], false);
+    await addEndpoint(ctx, orgB, "https://example.org/other-org", ["*"]);
     const activeEndpoints = await ctx.t.run((c) =>
       listActiveWebhookEndpointsForOrg(c, orgA),
     );
-    expect(activeEndpoints.map((endpoint) => endpoint._id).sort()).toEqual(
+    expect(activeEndpoints.map((e) => e._id).sort()).toEqual(
       [wildcard, specific, unrelated].sort(),
     );
-    for (const endpoint of activeEndpoints) {
-      expect(endpoint).not.toHaveProperty("secret");
-      expect(endpoint).not.toHaveProperty("url");
+    for (const active of activeEndpoints) {
+      expect(active).not.toHaveProperty("secret");
+      expect(active).not.toHaveProperty("url");
     }
-
     const rawPayload = JSON.stringify({
       occurrenceId: "occ-1",
       eventTypeId: "event-type-1",
       actorProfileId: "actor-1",
       notifyProfileIds: ["profile-1", "profile-2"],
     });
-    expect(
-      sanitizeWebhookEventPayload("occurrence.cancelled", rawPayload),
-    ).toBe(
+    const sanitize = (eventType: string, payload: string) =>
+      sanitizeWebhookEventPayload(eventType, payload);
+    const once = sanitize("occurrence.cancelled", rawPayload);
+    expect(once).toBe(
       JSON.stringify({
         occurrenceId: "occ-1",
         eventTypeId: "event-type-1",
         actorProfileId: "actor-1",
       }),
     );
-    // Sanitization is idempotent and leaves other event types/malformed
-    // payloads untouched.
-    const once = sanitizeWebhookEventPayload(
-      "occurrence.cancelled",
-      rawPayload,
-    );
-    expect(sanitizeWebhookEventPayload("occurrence.cancelled", once)).toBe(
-      once,
-    );
-    expect(sanitizeWebhookEventPayload("booking.created", rawPayload)).toBe(
-      rawPayload,
-    );
-    expect(sanitizeWebhookEventPayload("occurrence.cancelled", "{")).toBe("{");
-    expect(sanitizeWebhookEventPayload("occurrence.cancelled", "[]")).toBe(
-      "[]",
-    );
-
+    expect(sanitize("occurrence.cancelled", once)).toBe(once);
+    expect(sanitize("booking.created", rawPayload)).toBe(rawPayload);
+    expect(sanitize("occurrence.cancelled", "{")).toBe("{");
+    expect(sanitize("occurrence.cancelled", "[]")).toBe("[]");
     const now = Date.now() + 5_000_000;
     const enqueueArgs = {
       organizationId: orgA,
@@ -329,18 +240,12 @@ describe("webhooks service API", () => {
       payload: rawPayload,
       now,
     };
-    const firstEnqueue = await ctx.t.run((c) =>
-      enqueueWebhookDeliveriesForEvent(c, enqueueArgs),
-    );
-    expect(firstEnqueue).toBe(2);
-    const deliveries = await ctx.t.run((c) =>
-      c.db
-        .query("webhookDeliveries")
-        .withIndex("by_org", (q) => q.eq("organizationId", orgA))
-        .collect(),
-    );
+    const enqueue = () =>
+      ctx.t.run((c) => enqueueWebhookDeliveriesForEvent(c, enqueueArgs));
+    expect(await enqueue()).toBe(2);
+    const deliveries = await deliveriesForOrg(ctx, orgA);
     expect(deliveries).toHaveLength(2);
-    expect(deliveries.map((delivery) => delivery.endpointId).sort()).toEqual(
+    expect(deliveries.map((d) => d.endpointId).sort()).toEqual(
       [wildcard, specific].sort(),
     );
     for (const delivery of deliveries) {
@@ -360,27 +265,9 @@ describe("webhooks service API", () => {
         actorProfileId: "actor-1",
       });
     }
-    const otherOrgDeliveries = await ctx.t.run((c) =>
-      c.db
-        .query("webhookDeliveries")
-        .withIndex("by_org", (q) => q.eq("organizationId", orgB))
-        .collect(),
-    );
-    expect(otherOrgDeliveries).toEqual([]);
-
-    const replayEnqueue = await ctx.t.run((c) =>
-      enqueueWebhookDeliveriesForEvent(c, enqueueArgs),
-    );
-    expect(replayEnqueue).toBe(0);
-    const afterReplay = await ctx.t.run((c) =>
-      c.db
-        .query("webhookDeliveries")
-        .withIndex("by_org", (q) => q.eq("organizationId", orgA))
-        .collect(),
-    );
-    expect(afterReplay).toHaveLength(2);
-
-    // Barrel also exposes the delivery worker claim API.
+    expect(await deliveriesForOrg(ctx, orgB)).toEqual([]);
+    expect(await enqueue()).toBe(0);
+    expect(await deliveriesForOrg(ctx, orgA)).toHaveLength(2);
     const claimed = await ctx.t.run((c) =>
       claimDueWebhookDeliveries(c, { limit: 2, now }),
     );
@@ -389,7 +276,6 @@ describe("webhooks service API", () => {
       now + WEBHOOK_DELIVERY_CONFIG.minClaimLeaseMs,
     );
     expect(claimed.endpoints).toHaveLength(2);
-
     await expect(
       ctx.t.run((c) =>
         enqueueWebhookDeliveriesForEvent(c, {

@@ -22,88 +22,85 @@ import type { ChatMessageDto } from "./types";
 
 type MessageFile = ChatMessageDto["files"][number];
 
-function MessageFiles({
-  files,
-  onMediaLoaded,
-}: {
-  files: Array<MessageFile>;
-  onMediaLoaded?: () => void;
-}) {
+const EXT = { target: "_blank", rel: "noreferrer" } as const;
+const IMG_LINK =
+  "block max-w-full cursor-pointer overflow-hidden rounded-xl border border-border bg-muted/30 transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none";
+const GEN_LINK =
+  "flex min-h-11 max-w-full cursor-pointer items-center gap-2.5 rounded-xl border border-border bg-card px-3 py-2.5 text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:max-w-sm";
+const IMG_PROPS = {
+  loading: "lazy",
+  className: "max-h-64 max-w-full object-contain",
+} as const;
+const VIDEO_PROPS = {
+  controls: true,
+  preload: "metadata",
+  className: "max-h-64 max-w-full rounded-xl border border-border bg-black",
+} as const;
+const ICON_WRAP =
+  "flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground";
+const DAY_LABEL =
+  "rounded-full border border-border bg-card px-2.5 py-1 text-xs font-medium text-muted-foreground";
+const USER_ROW =
+  "group flex items-start gap-3 px-4 transition-colors hover:bg-muted/30 sm:px-5";
+const MSG_TEXT = "text-sm leading-relaxed wrap-break-word whitespace-pre-wrap";
+
+function MessageFiles(files: Array<MessageFile>, onLoad?: () => void) {
   if (files.length === 0) return null;
-  const images = files.filter((file) => isImageMime(file.fileType));
-  const videos = files.filter((file) => isVideoMime(file.fileType));
+  const images = files.filter((f) => isImageMime(f.fileType));
+  const videos = files.filter((f) => isVideoMime(f.fileType));
   const generic = files.filter(
-    (file) => !isImageMime(file.fileType) && !isVideoMime(file.fileType),
+    (f) => !isImageMime(f.fileType) && !isVideoMime(f.fileType),
   );
 
   return (
     <div className="mt-2 grid gap-2">
       {images.length > 0 ? (
         <div className="flex flex-wrap gap-2">
-          {images.map((file) => (
-            <a
-              key={file.fileId}
-              href={file.fileUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="block max-w-full cursor-pointer overflow-hidden rounded-xl border border-border bg-muted/30 transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-            >
-              <img
-                src={file.fileUrl}
-                alt={file.originalName ?? "Image attachment"}
-                loading="lazy"
-                onLoad={onMediaLoaded}
-                className="max-h-64 max-w-full object-contain"
-              />
-            </a>
-          ))}
+          {images.map((f) => {
+            const label = f.originalName ?? "Image attachment";
+            return (
+              <a key={f.fileId} href={f.fileUrl} {...EXT} className={IMG_LINK}>
+                <img
+                  src={f.fileUrl}
+                  alt={label}
+                  onLoad={onLoad}
+                  {...IMG_PROPS}
+                />
+              </a>
+            );
+          })}
         </div>
       ) : null}
       {videos.length > 0 ? (
         <div className="flex flex-wrap gap-2">
-          {videos.map((file) => (
-            // biome-ignore lint/a11y/useMediaCaption: User-uploaded clips have no caption track; the file name labels the video.
+          {videos.map((f) => (
             <video
-              key={file.fileId}
-              controls
-              preload="metadata"
-              src={file.fileUrl}
-              aria-label={file.originalName ?? "Video attachment"}
-              onLoadedMetadata={onMediaLoaded}
-              className="max-h-64 max-w-full rounded-xl border border-border bg-black"
+              key={f.fileId}
+              {...VIDEO_PROPS}
+              src={f.fileUrl}
+              aria-label={f.originalName ?? "Video attachment"}
+              onLoadedMetadata={onLoad}
             />
           ))}
         </div>
       ) : null}
       {generic.length > 0 ? (
         <div className="flex flex-wrap gap-2">
-          {generic.map((file) => {
-            const name = file.originalName ?? "File attachment";
-            const extension = fileExtension(name).toUpperCase();
+          {generic.map((f) => {
+            const name = f.originalName ?? "File attachment";
+            const ext = fileExtension(name).toUpperCase();
             return (
-              <a
-                key={file.fileId}
-                href={file.fileUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="flex min-h-11 max-w-full cursor-pointer items-center gap-2.5 rounded-xl border border-border bg-card px-3 py-2.5 text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:max-w-sm"
-              >
-                <span
-                  aria-hidden="true"
-                  className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground"
-                >
-                  <AttachmentIcon mimeType={file.fileType} />
+              <a key={f.fileId} href={f.fileUrl} {...EXT} className={GEN_LINK}>
+                <span aria-hidden className={ICON_WRAP}>
+                  <AttachmentIcon mimeType={f.fileType} />
                 </span>
                 <span className="grid min-w-0 flex-1">
                   <span className="truncate text-sm font-medium">{name}</span>
                   <span className="text-xs text-muted-foreground">
-                    {extension || file.fileType || "File"}
+                    {ext || f.fileType || "File"}
                   </span>
                 </span>
-                <ExternalLink
-                  aria-hidden="true"
-                  className="size-4 shrink-0 text-muted-foreground"
-                />
+                <ExternalLink className="size-4 shrink-0 text-muted-foreground" />
               </a>
             );
           })}
@@ -113,11 +110,23 @@ function MessageFiles({
   );
 }
 
-function RemovedNotice() {
+function MessageContent(
+  message: ChatMessageDto,
+  onMediaLoaded: (() => void) | undefined,
+  className: string,
+) {
+  const flagged = message.moderationStatus === "flagged";
   return (
-    <p className="border-l-2 border-destructive/40 pl-2.5 text-sm text-muted-foreground italic">
-      This message was removed for violating content policies.
-    </p>
+    <div className={className}>
+      {flagged ? (
+        <p className="border-l-2 border-destructive/40 pl-2.5 text-sm text-muted-foreground italic">
+          This message was removed for violating content policies.
+        </p>
+      ) : message.content.trim().length > 0 ? (
+        <p className={MSG_TEXT}>{message.content}</p>
+      ) : null}
+      {MessageFiles(message.files, onMediaLoaded)}
+    </div>
   );
 }
 
@@ -142,117 +151,81 @@ export function ChatMessages({
 }) {
   return (
     <div className="grid pb-4">
-      {messages.map((message, index) => {
+      {messages.map((m, index) => {
         const previous = index > 0 ? messages[index - 1] : undefined;
         const showDayDivider =
-          !previous || !isSameLocalDay(previous.createdAt, message.createdAt);
-        const isUserMessage = message.senderKind === "user";
+          !previous || !isSameLocalDay(previous.createdAt, m.createdAt);
+        const isUserMessage = m.senderKind === "user";
         const isOwn =
           isUserMessage &&
           currentProfileId !== undefined &&
-          message.senderProfileId === currentProfileId;
+          m.senderProfileId === currentProfileId;
         const firstInGroup =
-          isUserMessage && isFirstMessageInGroup(previous, message);
-        const flagged = message.moderationStatus === "flagged";
-        const hasContent = message.content.trim().length > 0;
+          isUserMessage && isFirstMessageInGroup(previous, m);
 
         return (
-          <div key={message._id}>
+          <div key={m._id}>
             {showDayDivider ? (
               <div className="flex items-center gap-3 px-4 pt-4 pb-2 sm:px-5">
-                <span aria-hidden="true" className="h-px flex-1 bg-border" />
-                <span className="rounded-full border border-border bg-card px-2.5 py-1 text-xs font-medium text-muted-foreground">
-                  {formatDayDivider(message.createdAt)}
+                <span aria-hidden className="h-px flex-1 bg-border" />
+                <span className={DAY_LABEL}>
+                  {formatDayDivider(m.createdAt)}
                 </span>
-                <span aria-hidden="true" className="h-px flex-1 bg-border" />
+                <span aria-hidden className="h-px flex-1 bg-border" />
               </div>
             ) : null}
 
-            {!isUserMessage ? (
-              <div className="mx-auto flex w-full max-w-3xl items-start gap-2.5 px-4 py-1.5 sm:px-5">
-                <div className="flex w-full items-start gap-2.5 rounded-xl border border-border bg-muted/40 px-3.5 py-2.5 text-sm">
-                  <Info
-                    aria-hidden="true"
-                    className="mt-0.5 size-4 shrink-0 text-muted-foreground"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-medium text-muted-foreground">
-                      System · {formatMessageTime(message.createdAt)}
-                    </p>
-                    <div className="mt-0.5 text-muted-foreground">
-                      {flagged ? (
-                        <RemovedNotice />
-                      ) : hasContent ? (
-                        <p className="text-sm leading-relaxed wrap-break-word whitespace-pre-wrap">
-                          {message.content}
-                        </p>
-                      ) : null}
-                      <MessageFiles
-                        files={message.files}
-                        onMediaLoaded={onMediaLoaded}
-                      />
-                    </div>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div
-                className={cn(
-                  "group flex items-start gap-3 px-4 transition-colors hover:bg-muted/30 sm:px-5",
-                  firstInGroup ? "pt-3" : "pt-0.5",
-                )}
-              >
+            {isUserMessage ? (
+              <div className={cn(USER_ROW, firstInGroup ? "pt-3" : "pt-0.5")}>
                 <div className="w-8 shrink-0 pt-0.5">
                   {firstInGroup ? (
-                    <UserAvatar
-                      name={message.sender}
-                      src={message.senderProfilePicUrl}
-                      size="default"
-                    />
+                    <UserAvatar name={m.sender} src={m.senderProfilePicUrl} />
                   ) : null}
                 </div>
                 <div className="min-w-0 flex-1 pb-0.5">
                   <span className="sr-only">
-                    {message.sender}, {formatDateTime(message.createdAt)}:
+                    {m.sender}, {formatDateTime(m.createdAt)}:
                   </span>
                   {firstInGroup ? (
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       <span className="text-sm font-semibold text-foreground">
-                        {message.sender}
+                        {m.sender}
                       </span>
                       {isOwn ? (
                         <span className="text-xs text-muted-foreground">
                           you
                         </span>
                       ) : null}
-                      {message.senderRole ? (
-                        <Badge
-                          variant={legacyRoleBadgeVariant(message.senderRole)}
-                        >
-                          {formatLegacyRole(message.senderRole)}
+                      {m.senderRole ? (
+                        <Badge variant={legacyRoleBadgeVariant(m.senderRole)}>
+                          {formatLegacyRole(m.senderRole)}
                         </Badge>
                       ) : null}
                       <time
-                        dateTime={new Date(message.createdAt).toISOString()}
-                        title={formatDateTime(message.createdAt)}
+                        dateTime={new Date(m.createdAt).toISOString()}
+                        title={formatDateTime(m.createdAt)}
                         className="text-xs text-muted-foreground tabular-nums"
                       >
-                        {formatMessageTime(message.createdAt)}
+                        {formatMessageTime(m.createdAt)}
                       </time>
                     </div>
                   ) : null}
-                  <div className="mt-0.5 max-w-3xl">
-                    {flagged ? (
-                      <RemovedNotice />
-                    ) : hasContent ? (
-                      <p className="text-sm leading-relaxed wrap-break-word whitespace-pre-wrap">
-                        {message.content}
-                      </p>
-                    ) : null}
-                    <MessageFiles
-                      files={message.files}
-                      onMediaLoaded={onMediaLoaded}
-                    />
+                  {MessageContent(m, onMediaLoaded, "mt-0.5 max-w-3xl")}
+                </div>
+              </div>
+            ) : (
+              <div className="mx-auto flex w-full max-w-3xl items-start gap-2.5 px-4 py-1.5 sm:px-5">
+                <div className="flex w-full items-start gap-2.5 rounded-xl border border-border bg-muted/40 px-3.5 py-2.5 text-sm">
+                  <Info className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-medium text-muted-foreground">
+                      System · {formatMessageTime(m.createdAt)}
+                    </p>
+                    {MessageContent(
+                      m,
+                      onMediaLoaded,
+                      "mt-0.5 text-muted-foreground",
+                    )}
                   </div>
                 </div>
               </div>

@@ -9,26 +9,22 @@ import {
   viewerIsOrgAdmin,
 } from "./ui-helpers";
 
-function event(overrides: Partial<OutboxEventLike>): OutboxEventLike {
-  return {
-    consumedAt: 0,
-    attempts: 0,
-    lastError: null,
-    deadLetteredAt: null,
-    ...overrides,
-  };
-}
+const event = (overrides: Partial<OutboxEventLike>): OutboxEventLike => ({
+  consumedAt: 0,
+  attempts: 0,
+  lastError: null,
+  deadLetteredAt: null,
+  ...overrides,
+});
 
-function profile(
+const profile = (
   overrides: Partial<BookingViewerProfile> = {},
-): BookingViewerProfile {
-  return {
-    _id: "profile-viewer",
-    orgRole: "staff",
-    privileges: [],
-    ...overrides,
-  };
-}
+): BookingViewerProfile => ({
+  _id: "profile-viewer",
+  orgRole: "staff",
+  privileges: [],
+  ...overrides,
+});
 
 describe("outbox dead-letter predicate", () => {
   it("detects real dead-lettered rows (consumedAt > 0 with deadLetteredAt)", () => {
@@ -99,78 +95,46 @@ describe("outbox dead-letter predicate", () => {
 
 describe("booking action privilege helpers", () => {
   it("allows staff-tier roles and platform admins with active membership to act on others' bookings", () => {
-    expect(canStaffAct(profile({ orgRole: "owner" }), "participant")).toBe(
-      true,
-    );
-    expect(canStaffAct(profile({ orgRole: "admin" }), "participant")).toBe(
-      true,
-    );
-    expect(canStaffAct(profile({ orgRole: "staff" }), "participant")).toBe(
-      true,
-    );
-    expect(
-      canStaffAct(
-        profile({ orgRole: "member", privileges: ["platform.admin"] }),
-        "participant",
-      ),
-    ).toBe(true);
-    expect(
-      canStaffAct(
-        profile({ orgRole: "member", platformAdmin: true, privileges: [] }),
-        "participant",
-      ),
-    ).toBe(true);
+    for (const overrides of [
+      { orgRole: "owner" },
+      { orgRole: "admin" },
+      { orgRole: "staff" },
+      { orgRole: "member", privileges: ["platform.admin"] },
+      { orgRole: "member", platformAdmin: true, privileges: [] },
+    ] satisfies Array<Partial<BookingViewerProfile>>) {
+      expect(canStaffAct(profile(overrides), "participant")).toBe(true);
+    }
   });
 
   it("denies platform admins without an active org membership (no cross-org bypass)", () => {
-    expect(
-      canStaffAct(
-        profile({ orgRole: null, privileges: ["platform.admin"] }),
-        "participant",
-      ),
-    ).toBe(false);
-    expect(
-      canStaffAct(
-        profile({ orgRole: undefined, platformAdmin: true }),
-        "participant",
-      ),
-    ).toBe(false);
-    expect(
-      viewerIsOrgAdmin(
-        profile({ orgRole: null, privileges: ["platform.admin"] }),
-      ),
-    ).toBe(false);
-    expect(
-      viewerIsOrgAdmin(profile({ orgRole: undefined, platformAdmin: true })),
-    ).toBe(false);
+    for (const overrides of [
+      { orgRole: null, privileges: ["platform.admin"] },
+      { orgRole: undefined, platformAdmin: true },
+    ] satisfies Array<Partial<BookingViewerProfile>>) {
+      expect(canStaffAct(profile(overrides), "participant")).toBe(false);
+      expect(viewerIsOrgAdmin(profile(overrides))).toBe(false);
+    }
   });
 
   it("never lets participants, plain members, or missing profiles act", () => {
-    expect(canStaffAct(profile({ orgRole: "owner" }), "profile-viewer")).toBe(
-      false,
-    );
-    expect(
-      canStaffAct(
-        profile({ privileges: ["platform.admin"] }),
-        "profile-viewer",
-      ),
-    ).toBe(false);
-    expect(
-      canStaffAct(
+    for (const [viewer, participantId] of [
+      [profile({ orgRole: "owner" }), "profile-viewer"],
+      [profile({ privileges: ["platform.admin"] }), "profile-viewer"],
+      [
         profile({
           orgRole: "member",
           platformAdmin: false,
           privileges: ["platform.admin"],
         }),
         "participant",
-      ),
-    ).toBe(false);
-    expect(canStaffAct(profile({ orgRole: "member" }), "participant")).toBe(
-      false,
-    );
-    expect(canStaffAct(profile({ orgRole: null }), "participant")).toBe(false);
-    expect(canStaffAct(null, "participant")).toBe(false);
-    expect(canStaffAct(undefined, "participant")).toBe(false);
+      ],
+      [profile({ orgRole: "member" }), "participant"],
+      [profile({ orgRole: null }), "participant"],
+      [null, "participant"],
+      [undefined, "participant"],
+    ] as const) {
+      expect(canStaffAct(viewer, participantId)).toBe(false);
+    }
   });
 
   it("recognizes platform admins with active membership for org-admin decisions", () => {
@@ -203,10 +167,7 @@ describe("booking action privilege helpers", () => {
   it("isPlatformAdmin mirrors backend resolveActorPlatformAdmin precedence", () => {
     expect(isPlatformAdmin({ platformAdmin: true, privileges: [] })).toBe(true);
     expect(
-      isPlatformAdmin({
-        platformAdmin: false,
-        privileges: ["platform.admin"],
-      }),
+      isPlatformAdmin({ platformAdmin: false, privileges: ["platform.admin"] }),
     ).toBe(false);
     expect(isPlatformAdmin({ privileges: ["platform.admin"] })).toBe(true);
     expect(isPlatformAdmin({ privileges: ["org.create"] })).toBe(false);

@@ -1,8 +1,5 @@
-// Content moderation domain service: db-free text bounds/helpers,
-// moderation-staff DTO visibility policy, and OpenAI text moderation through
-// the shared provider adapter. Convex endpoints in ../moderation.ts and the
-// queued worker in ../moderationQueue.ts call these helpers; preflight stays
-// fail-closed unless the explicit ALLOW_UNMODERATED_TEXT=true bypass is set.
+// Content moderation helpers: text bounds/policy helpers, fail-closed error
+// sanitization, and OpenAI text moderation through the shared adapter.
 import { ConvexError } from "convex/values";
 import {
   evaluatePolicy,
@@ -29,55 +26,44 @@ const MAX_TEXT_LENGTH = 10_000;
 const MAX_TOTAL_TEXT_LENGTH = 50_000;
 const MODERATION_TIMEOUT_MS = 10_000;
 const MAX_ERROR_MESSAGE_LENGTH = 500;
-
+function requireString(value: string, field: string): string {
+  if (typeof value !== "string") {
+    throw new ConvexError(`${field} must be a string`);
+  }
+  return value;
+}
 export function assertMaxLength(
   value: string,
   field: string,
   maxLength: number,
 ): void {
-  if (typeof value !== "string") {
-    throw new ConvexError(`${field} must be a string`);
-  }
-  if (value.length > maxLength) {
+  if (requireString(value, field).length > maxLength) {
     throw new ConvexError(`${field} must be at most ${maxLength} characters`);
   }
 }
-
 export function normalizeBoundedText(
   value: string,
   field: string,
   maxLength: number,
 ): string {
-  if (typeof value !== "string") {
-    throw new ConvexError(`${field} must be a string`);
-  }
-  const trimmed = value.trim();
+  const trimmed = requireString(value, field).trim();
   if (trimmed.length > maxLength) {
     throw new ConvexError(`${field} must be at most ${maxLength} characters`);
   }
   return trimmed;
 }
-
 export function sameTextList(
   a: ReadonlyArray<string>,
   b: ReadonlyArray<string>,
 ): boolean {
-  if (a.length !== b.length) return false;
-  return a.every((value, index) => value === b[index]);
+  return a.length === b.length && a.every((value, index) => value === b[index]);
 }
-
 type ModerationStaffActor = {
   orgRole: OrgRole | null;
   effectiveOrgRole?: OrgRole | null;
   platformAdmin?: boolean;
   profile: { privileges?: ReadonlyArray<string> };
 };
-
-/**
- * True for staff-tier viewers who may see all moderation states + fields.
- * Delegates to the shared policy engine (`session.manage`) so staff roles and
- * platform-admin members follow the same rules as every other authz gate.
- */
 export function isModerationStaff(actor: ModerationStaffActor): boolean {
   const orgRole =
     actor.effectiveOrgRole !== undefined
@@ -96,8 +82,6 @@ export function isModerationStaff(actor: ModerationStaffActor): boolean {
     "session.manage",
   ).allowed;
 }
-
-/** Remove internal moderation metadata from a DTO for non-staff viewers. */
 export function stripModerationMetadata<
   T extends {
     moderationStatus?: unknown;
@@ -115,13 +99,11 @@ export function stripModerationMetadata<
   } = doc;
   return rest;
 }
-
 const SAFE_OPENAI_VALIDATION_MESSAGES: ReadonlySet<string> = new Set([
   "OPENAI_API_KEY is not configured",
   "OpenAI moderation response is malformed: invalid JSON",
   "OpenAI moderation response is malformed",
 ]);
-
 function providerSafeMessage(error: ProviderError): string {
   const base =
     error.provider === "openai"
@@ -150,13 +132,8 @@ function providerSafeMessage(error: ProviderError): string {
     ? `${base} with status ${error.status}`
     : base;
 }
-
-/**
- * Fail-closed moderation error formatter for logs, task `lastError`, and audit
- * details. ProviderErrors are reduced to safe classification/status text (never
- * raw SDK bodies, request data, or causes); arbitrary errors have configured
- * keys/secrets redacted, control characters stripped, and are bounded.
- */
+// Reduces ProviderErrors to safe classification/status text; arbitrary errors
+// have keys redacted, controls stripped, and are bounded.
 export function sanitizeModerationErrorMessage(
   error: unknown,
   maxLength: number = MAX_ERROR_MESSAGE_LENGTH,
@@ -178,28 +155,14 @@ export function sanitizeModerationErrorMessage(
     maxLength,
   });
 }
-
-/**
- * Run OpenAI text moderation across all provided text items through the shared
- * provider adapter and aggregate every result (all-results policy). Empty or
- * whitespace-only input is clean. Missing provider keys fail closed.
- *
- * Single provider attempt per call: the queued worker owns durable retries via
- * its scheduler, and the preflight action maps provider failures to a generic
- * unavailable error. SDK client errors are sanitized by the provider adapter
- * (`sanitizeOpenAiClientError`) so raw provider bodies/causes never escape.
- */
 export async function moderateTextItems(
   texts: string[],
 ): Promise<{ flagged: boolean; categories: string }> {
   const { apiKey } = getOpenAiConfig();
-  if (!apiKey) {
-    throw new ConvexError("OPENAI_API_KEY is not configured");
-  }
+  if (!apiKey) throw new ConvexError("OPENAI_API_KEY is not configured");
   if (!texts.some((text) => text.trim().length > 0)) {
     return { flagged: false, categories: "" };
   }
-
   const sdk = getOpenAiClient(apiKey, MODERATION_TIMEOUT_MS);
   const client: OpenAiModerationClient = {
     moderations: {
@@ -207,7 +170,6 @@ export async function moderateTextItems(
         await sdk.moderations.create(params, options),
     },
   };
-
   const result = await moderateTexts(texts, {
     apiKey,
     client,
@@ -219,12 +181,6 @@ export async function moderateTextItems(
     categories: result.categories.join(", "),
   };
 }
-
-/**
- * Preflight text validation: enforce request bounds, honor the explicit
- * ALLOW_UNMODERATED_TEXT=true bypass, fail closed when the provider key is
- * missing, and translate provider failures into an opaque unavailable error.
- */
 export async function validateTextContent(
   texts: string[],
 ): Promise<{ flagged: boolean; categories: string }> {
@@ -251,11 +207,9 @@ export async function validateTextContent(
   if (!getOpenAiConfig().apiKey) {
     throw new ConvexError("Text moderation is not configured");
   }
-
   try {
     return await moderateTextItems(texts);
   } catch (error) {
-    // Never log raw provider bodies/request details or errors/causes.
     const safeMessage =
       error instanceof ProviderError
         ? sanitizeModerationErrorMessage(error)

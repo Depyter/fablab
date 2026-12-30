@@ -1,8 +1,5 @@
-// Webhooks: org-scoped endpoint registry. Secrets are returned once
-// on creation/rotation and never listed back to clients or written to audit
-// details. Management is restricted to owner/admin (`webhooks.manage`).
-// Thin endpoints: authz wrapper + args validators; domain logic and table
-// access live in service/endpoints.ts.
+// Webhook endpoint registry endpoints (thin wrappers over service). Secrets
+// are returned once on create/rotate and never listed or audited.
 import { v } from "convex/values";
 import { internalMutation } from "../_generated/server";
 import {
@@ -78,7 +75,7 @@ export const rotateWebhookSecret = authzMutation({
     return await rotateWebhookSecretForOrg(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
-      endpointId: args.endpointId,
+      ...args,
     });
   },
 });
@@ -91,7 +88,7 @@ export const deleteWebhookEndpoint = authzMutation({
     return await deleteWebhookEndpointForOrg(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
-      endpointId: args.endpointId,
+      ...args,
     });
   },
 });
@@ -99,14 +96,11 @@ export const deleteWebhookEndpoint = authzMutation({
 export const deleteWebhookEndpointDeliveriesBatch = internalMutation({
   args: {
     endpointId: v.id("webhookEndpoints"),
-    // Revision cutoff threaded through scheduled cleanup continuations:
-    // only rows enqueued before this revision are deleted.
     beforeRevision: v.optional(v.number()),
     currentRevision: v.optional(v.number()),
   },
-  handler: async (ctx, args) => {
-    return await deleteWebhookEndpointDeliveriesBatchService(ctx, args);
-  },
+  handler: async (ctx, args) =>
+    await deleteWebhookEndpointDeliveriesBatchService(ctx, args),
 });
 
 export const listWebhookDeliveries = authzQuery({

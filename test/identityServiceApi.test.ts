@@ -26,132 +26,97 @@ import {
   resolveDefaultOrganizationMembership,
   resolveDefaultOrganizationMembershipForProfile,
 } from "../convex/identity/service";
+import { insertOrg, type TestConvex } from "./fixtures";
 import { setupUsers } from "./helper";
 
-type TestConvex = Awaited<ReturnType<typeof setupUsers>>["t"];
-
-async function insertOrganization(
+async function org(
   t: TestConvex,
-  args: {
-    name: string;
-    slug: string;
-    status?: "active" | "archived";
-  },
+  name: string,
+  slug: string,
+  status: "active" | "archived" = "active",
 ): Promise<Id<"organizations">> {
-  return await t.run((ctx) =>
-    ctx.db.insert("organizations", {
-      name: args.name,
-      slug: args.slug,
-      timeZone: "Asia/Manila",
-      currency: "PHP",
-      status: args.status ?? "active",
-    }),
-  );
+  const id = await insertOrg(t, { name, slug });
+  if (status !== "active") {
+    await t.run((ctx) => ctx.db.patch("organizations", id, { status }));
+  }
+  return id;
 }
 
-async function insertProfile(
+const prof = (
   t: TestConvex,
-  args: {
-    userId: string;
-    name: string;
-    email?: string;
-    accountStatus?: "active" | "suspended";
-    banExpiresAt?: number;
-    accountDeletedAt?: number;
-  },
-): Promise<Id<"userProfile">> {
-  return await t.run((ctx) =>
+  userId: string,
+  name: string,
+  extra: Partial<
+    Pick<
+      Doc<"userProfile">,
+      "accountStatus" | "banExpiresAt" | "accountDeletedAt"
+    >
+  > = {},
+) =>
+  t.run((ctx) =>
     ctx.db.insert("userProfile", {
-      userId: args.userId,
-      name: args.name,
-      email: args.email ?? `${args.userId}@example.test`,
+      userId,
+      name,
+      email: `${userId}@example.test`,
       privileges: [],
-      accountStatus: args.accountStatus ?? "active",
-      ...(args.banExpiresAt !== undefined
-        ? { banExpiresAt: args.banExpiresAt }
-        : {}),
-      ...(args.accountDeletedAt !== undefined
-        ? { accountDeletedAt: args.accountDeletedAt }
-        : {}),
+      accountStatus: "active",
+      ...extra,
     }),
   );
-}
 
-async function insertMembership(
+const mem = (
   t: TestConvex,
-  args: {
-    organizationId: Id<"organizations">;
-    userProfileId: Id<"userProfile">;
-    role: Doc<"memberships">["role"];
-    status?: Doc<"memberships">["status"];
-  },
-): Promise<Id<"memberships">> {
-  return await t.run((ctx) =>
+  organizationId: Id<"organizations">,
+  userProfileId: Id<"userProfile">,
+  role: Doc<"memberships">["role"],
+  status: Doc<"memberships">["status"] = "active",
+) =>
+  t.run((ctx) =>
     ctx.db.insert("memberships", {
-      organizationId: args.organizationId,
-      userProfileId: args.userProfileId,
-      role: args.role,
-      status: args.status ?? "active",
+      organizationId,
+      userProfileId,
+      role,
+      status,
     }),
   );
-}
 
 describe("identity service API", () => {
   test("organization lookups preserve raw vs active semantics and bounded active lists", async () => {
     const { t } = await setupUsers();
-    const activeA = await insertOrganization(t, {
-      name: "Active A",
-      slug: "active-a",
+    const activeA = await org(t, "Active A", "active-a");
+    const activeB = await org(t, "Active B", "active-b");
+    const archived = await org(t, "Archived", "archived-org", "archived");
+
+    await t.run(async (ctx) => {
+      expect((await getOrganizationBySlug(ctx, "active-a"))?._id).toBe(activeA);
+      expect((await getOrganizationBySlug(ctx, "archived-org"))?._id).toBe(
+        archived,
+      );
+      expect(await getOrganizationBySlug(ctx, "missing-org")).toBeNull();
+
+      const byIdArchived = await getOrganizationById(ctx, archived);
+      expect(byIdArchived?.status).toBe("archived");
+      expect(isOrganizationActive(byIdArchived)).toBe(false);
+
+      expect(
+        (await getActiveOrganizationBySlug(ctx, "  active-a  "))?._id,
+      ).toBe(activeA);
+      for (const s of ["archived-org", "   ", undefined]) {
+        expect(await getActiveOrganizationBySlug(ctx, s)).toBeNull();
+      }
+      for (const scan of [undefined, 1, 5]) {
+        expect((await getOldestActiveOrganization(ctx, scan))?._id).toBe(
+          activeA,
+        );
+      }
+
+      const p1 = await listActiveOrganizations(ctx, { limit: 1 });
+      expect(p1.truncated).toBe(true);
+      expect(p1.organizations.map((o) => o._id)).toEqual([activeA]);
+      const p2 = await listActiveOrganizations(ctx, { limit: 2 });
+      expect(p2.truncated).toBe(false);
+      expect(p2.organizations.map((o) => o._id)).toEqual([activeA, activeB]);
     });
-    const activeB = await insertOrganization(t, {
-      name: "Active B",
-      slug: "active-b",
-    });
-    const archived = await insertOrganization(t, {
-      name: "Archived",
-      slug: "archived-org",
-      status: "archived",
-    });
-
-    const results = await t.run(async (ctx) => ({
-      rawActive: await getOrganizationBySlug(ctx, "active-a"),
-      rawArchived: await getOrganizationBySlug(ctx, "archived-org"),
-      rawMissing: await getOrganizationBySlug(ctx, "missing-org"),
-      byIdArchived: await getOrganizationById(ctx, archived),
-      activeTrimmed: await getActiveOrganizationBySlug(ctx, "  active-a  "),
-      activeArchived: await getActiveOrganizationBySlug(ctx, "archived-org"),
-      activeBlank: await getActiveOrganizationBySlug(ctx, "   "),
-      activeUndefined: await getActiveOrganizationBySlug(ctx, undefined),
-      oldestUnbounded: await getOldestActiveOrganization(ctx),
-      oldestScan1: await getOldestActiveOrganization(ctx, 1),
-      oldestScan5: await getOldestActiveOrganization(ctx, 5),
-      page1: await listActiveOrganizations(ctx, { limit: 1 }),
-      page2: await listActiveOrganizations(ctx, { limit: 2 }),
-    }));
-
-    expect(results.rawActive?._id).toBe(activeA);
-    expect(results.rawArchived?._id).toBe(archived);
-    expect(results.rawMissing).toBeNull();
-    expect(results.byIdArchived?.status).toBe("archived");
-    expect(isOrganizationActive(results.byIdArchived)).toBe(false);
-    expect(results.activeTrimmed?._id).toBe(activeA);
-    expect(results.activeArchived).toBeNull();
-    expect(results.activeBlank).toBeNull();
-    expect(results.activeUndefined).toBeNull();
-
-    expect(results.oldestUnbounded?._id).toBe(activeA);
-    expect(results.oldestScan1?._id).toBe(activeA);
-    expect(results.oldestScan5?._id).toBe(activeA);
-
-    expect(results.page1.truncated).toBe(true);
-    expect(results.page1.organizations.map((org) => org._id)).toEqual([
-      activeA,
-    ]);
-    expect(results.page2.truncated).toBe(false);
-    expect(results.page2.organizations.map((org) => org._id)).toEqual([
-      activeA,
-      activeB,
-    ]);
 
     for (const badLimit of [0, -1, 1.5, Number.NaN, 501]) {
       await expect(
@@ -165,428 +130,275 @@ describe("identity service API", () => {
 
   test("profile helpers align ids, return null for missing rows, and honor fallbacks", async () => {
     const { t, harleyId, makerId, harleyAuthId } = await setupUsers();
-    const missingId = await insertProfile(t, {
-      userId: "ghost-profile",
-      name: "Ghost",
-    });
+    const missingId = await prof(t, "ghost-profile", "Ghost");
     await t.run((ctx) => ctx.db.delete("userProfile", missingId));
 
-    const results = await t.run(async (ctx) => ({
-      byId: await getProfileById(ctx, harleyId),
-      byUserId: await getProfileByUserId(ctx, harleyAuthId),
-      byUserIds: await getProfilesByUserIds(ctx, [
-        harleyAuthId,
-        "missing-subject",
-        harleyAuthId,
-      ]),
-      names: await getProfileNamesByIds(ctx, [harleyId, missingId, makerId]),
-      displayName: await getProfileDisplayName(ctx, harleyId),
-      fallback: await getProfileDisplayName(ctx, missingId, "Unknown Client"),
-      defaultFallback: await getProfileDisplayName(ctx, missingId),
-    }));
-
-    expect(results.byId?._id).toBe(harleyId);
-    expect(results.byUserId?._id).toBe(harleyId);
-    expect(results.byUserIds.map((profile) => profile?._id ?? null)).toEqual([
-      harleyId,
-      null,
-      harleyId,
-    ]);
-    expect(results.names).toEqual(["Harley", null, "Maker"]);
-    expect(results.displayName).toBe("Harley");
-    expect(results.fallback).toBe("Unknown Client");
-    expect(results.defaultFallback).toBe("Unknown");
+    await t.run(async (ctx) => {
+      expect((await getProfileById(ctx, harleyId))?._id).toBe(harleyId);
+      expect((await getProfileByUserId(ctx, harleyAuthId))?._id).toBe(harleyId);
+      expect(
+        (
+          await getProfilesByUserIds(ctx, [
+            harleyAuthId,
+            "missing-subject",
+            harleyAuthId,
+          ])
+        ).map((p) => p?._id ?? null),
+      ).toEqual([harleyId, null, harleyId]);
+      expect(
+        await getProfileNamesByIds(ctx, [harleyId, missingId, makerId]),
+      ).toEqual(["Harley", null, "Maker"]);
+      expect(await getProfileDisplayName(ctx, harleyId)).toBe("Harley");
+      expect(
+        await getProfileDisplayName(ctx, missingId, "Unknown Client"),
+      ).toBe("Unknown Client");
+      expect(await getProfileDisplayName(ctx, missingId)).toBe("Unknown");
+    });
   });
 
   test("default-org resolution skips suspended memberships and archived orgs in oldest-first order", async () => {
     const { t, harleyId, aeraId, makerId } = await setupUsers();
-    const archivedOrg = await insertOrganization(t, {
-      name: "Old Archived",
-      slug: "old-archived",
-      status: "archived",
-    });
-    const suspendedMembershipOrg = await insertOrganization(t, {
-      name: "Suspended Membership Org",
-      slug: "suspended-membership-org",
-    });
-    const activeOrg = await insertOrganization(t, {
-      name: "Active Default Org",
-      slug: "active-default-org",
-    });
-    const newerOrg = await insertOrganization(t, {
-      name: "Newer Active Org",
-      slug: "newer-active-org",
-    });
+    const archivedOrg = await org(
+      t,
+      "Old Archived",
+      "old-archived",
+      "archived",
+    );
+    const suspendedOrg = await org(
+      t,
+      "Suspended Membership Org",
+      "suspended-membership-org",
+    );
+    const activeOrg = await org(t, "Active Default Org", "active-default-org");
+    const newerOrg = await org(t, "Newer Active Org", "newer-active-org");
 
-    await insertMembership(t, {
-      organizationId: archivedOrg,
-      userProfileId: harleyId,
-      role: "owner",
-      status: "active",
-    });
-    await insertMembership(t, {
-      organizationId: suspendedMembershipOrg,
-      userProfileId: harleyId,
-      role: "admin",
-      status: "suspended",
-    });
-    const chosenMembershipId = await insertMembership(t, {
-      organizationId: activeOrg,
-      userProfileId: harleyId,
-      role: "staff",
-      status: "active",
-    });
-    await insertMembership(t, {
-      organizationId: newerOrg,
-      userProfileId: harleyId,
-      role: "member",
-      status: "active",
-    });
-    // Maker has only suspended/archived memberships: no active default org.
-    await insertMembership(t, {
-      organizationId: activeOrg,
-      userProfileId: makerId,
-      role: "member",
-      status: "suspended",
-    });
-    await insertMembership(t, {
-      organizationId: archivedOrg,
-      userProfileId: makerId,
-      role: "member",
-      status: "active",
-    });
-    await insertMembership(t, {
-      organizationId: activeOrg,
-      userProfileId: aeraId,
-      role: "owner",
-      status: "active",
-    });
+    await mem(t, archivedOrg, harleyId, "owner");
+    await mem(t, suspendedOrg, harleyId, "admin", "suspended");
+    const chosenId = await mem(t, activeOrg, harleyId, "staff");
+    await mem(t, newerOrg, harleyId, "member");
+    await mem(t, activeOrg, makerId, "member", "suspended");
+    await mem(t, archivedOrg, makerId, "member");
+    await mem(t, activeOrg, aeraId, "owner");
 
-    const results = await t.run(async (ctx) => ({
-      resolved: await resolveDefaultOrganizationMembershipForProfile(
+    await t.run(async (ctx) => {
+      const resolved = await resolveDefaultOrganizationMembershipForProfile(
         ctx,
         harleyId,
-      ),
-      alias: await resolveDefaultOrganizationMembership(ctx, harleyId),
-      noneResolved: await resolveDefaultOrganizationMembershipForProfile(
-        ctx,
-        makerId,
-      ),
-      rawMemberships: await listOrgMemberships(ctx, activeOrg),
-      crossOrg: await getMembershipForOrgUser(ctx, newerOrg, aeraId),
-      crossOrgAlias: await getMembership(ctx, newerOrg, aeraId),
-      crossOrgActive: await getActiveOrgMember(ctx, newerOrg, aeraId),
-      crossOrgHasActive: await hasActiveOrgMembership(ctx, newerOrg, aeraId),
-    }));
+      );
+      expect(resolved?.membership._id).toBe(chosenId);
+      expect(resolved?.membership.organizationId).toBe(activeOrg);
+      expect(resolved?.organization._id).toBe(activeOrg);
+      expect(resolved?.organization.status).toBe("active");
+      expect(
+        (await resolveDefaultOrganizationMembership(ctx, harleyId))?.membership
+          ._id,
+      ).toBe(chosenId);
+      expect(
+        await resolveDefaultOrganizationMembershipForProfile(ctx, makerId),
+      ).toBeNull();
 
-    expect(results.resolved?.membership._id).toBe(chosenMembershipId);
-    expect(results.resolved?.membership.organizationId).toBe(activeOrg);
-    expect(results.resolved?.organization._id).toBe(activeOrg);
-    expect(results.resolved?.organization.status).toBe("active");
-    expect(results.alias?.membership._id).toBe(chosenMembershipId);
-    expect(results.noneResolved).toBeNull();
+      const raw = await listOrgMemberships(ctx, activeOrg);
+      expect(raw).toHaveLength(3);
+      expect(raw.find((r) => r.userProfileId === harleyId)).toMatchObject({
+        role: "staff",
+        status: "active",
+      });
+      expect(raw.find((r) => r.userProfileId === makerId)).toMatchObject({
+        role: "member",
+        status: "suspended",
+      });
+      expect(raw.find((r) => r.userProfileId === aeraId)).toMatchObject({
+        role: "owner",
+        status: "active",
+      });
 
-    // Raw org membership list keeps every active/suspended row and ignores
-    // archive state; caller must gate with status/archive helpers.
-    expect(results.rawMemberships).toHaveLength(3);
-    expect(
-      results.rawMemberships.find((row) => row.userProfileId === harleyId),
-    ).toMatchObject({ role: "staff", status: "active" });
-    expect(
-      results.rawMemberships.find((row) => row.userProfileId === makerId),
-    ).toMatchObject({ role: "member", status: "suspended" });
-    expect(
-      results.rawMemberships.find((row) => row.userProfileId === aeraId),
-    ).toMatchObject({ role: "owner", status: "active" });
-    expect(results.crossOrg).toBeNull();
-    expect(results.crossOrgAlias).toBeNull();
-    expect(results.crossOrgActive).toBeNull();
-    expect(results.crossOrgHasActive).toBe(false);
+      expect(await getMembershipForOrgUser(ctx, newerOrg, aeraId)).toBeNull();
+      expect(await getMembership(ctx, newerOrg, aeraId)).toBeNull();
+      expect(await getActiveOrgMember(ctx, newerOrg, aeraId)).toBeNull();
+      expect(await hasActiveOrgMembership(ctx, newerOrg, aeraId)).toBe(false);
+    });
   });
 
   test("active membership/profile eligibility gates archived orgs, suspension, and tombstones", async () => {
     const { t, harleyId, makerId } = await setupUsers();
-    const activeOrg = await insertOrganization(t, {
-      name: "Eligibility Active",
-      slug: "eligibility-active",
-    });
-    const archivedOrg = await insertOrganization(t, {
-      name: "Eligibility Archived",
-      slug: "eligibility-archived",
-      status: "archived",
-    });
-    const expiredBanProfileId = await insertProfile(t, {
-      userId: "expired-ban-profile",
-      name: "Expired Ban",
+    const activeOrg = await org(t, "Eligibility Active", "eligibility-active");
+    const archivedOrg = await org(
+      t,
+      "Eligibility Archived",
+      "eligibility-archived",
+      "archived",
+    );
+    const expiredBanId = await prof(t, "expired-ban-profile", "Expired Ban", {
       accountStatus: "suspended",
       banExpiresAt: 1_000,
     });
-    const deletedTombstoneProfileId = await insertProfile(t, {
-      userId: "deleted-tombstone-profile",
-      name: "Deleted Tombstone",
-      accountStatus: "active",
-      accountDeletedAt: 500,
-    });
-    const bannedProfileId = await insertProfile(t, {
-      userId: "permanent-ban-profile",
-      name: "Permanent Ban",
+    const deletedId = await prof(
+      t,
+      "deleted-tombstone-profile",
+      "Deleted Tombstone",
+      {
+        accountDeletedAt: 500,
+      },
+    );
+    const bannedId = await prof(t, "permanent-ban-profile", "Permanent Ban", {
       accountStatus: "suspended",
     });
 
-    await insertMembership(t, {
-      organizationId: activeOrg,
-      userProfileId: harleyId,
-      role: "member",
-      status: "active",
-    });
-    await insertMembership(t, {
-      organizationId: archivedOrg,
-      userProfileId: harleyId,
-      role: "member",
-      status: "active",
-    });
-    await insertMembership(t, {
-      organizationId: activeOrg,
-      userProfileId: makerId,
-      role: "member",
-      status: "suspended",
-    });
-    await insertMembership(t, {
-      organizationId: activeOrg,
-      userProfileId: expiredBanProfileId,
-      role: "member",
-      status: "active",
-    });
-    await insertMembership(t, {
-      organizationId: activeOrg,
-      userProfileId: deletedTombstoneProfileId,
-      role: "member",
-      status: "active",
-    });
-    await insertMembership(t, {
-      organizationId: activeOrg,
-      userProfileId: bannedProfileId,
-      role: "member",
-      status: "active",
-    });
+    for (const [orgId, pid, status] of [
+      [activeOrg, harleyId, "active"],
+      [archivedOrg, harleyId, "active"],
+      [activeOrg, makerId, "suspended"],
+      [activeOrg, expiredBanId, "active"],
+      [activeOrg, deletedId, "active"],
+      [activeOrg, bannedId, "active"],
+    ] as const) {
+      await mem(t, orgId, pid, "member", status);
+    }
 
-    const results = await t.run(async (ctx) => ({
-      activePair: await getActiveOrgMember(ctx, activeOrg, harleyId, 2_000),
-      archivedPairButMembershipActive: await getActiveOrgMember(
-        ctx,
-        archivedOrg,
-        harleyId,
-        2_000,
-      ),
-      archivedFlag: await hasActiveOrgMembership(ctx, archivedOrg, harleyId),
-      archivedMemberGate: await isActiveProfileAndMember(
-        ctx,
-        archivedOrg,
-        harleyId,
-        2_000,
-      ),
-      suspendedMembership: await getActiveOrgMember(
-        ctx,
-        activeOrg,
-        makerId,
-        2_000,
-      ),
-      suspendedMembershipFlag: await hasActiveOrgMembership(
-        ctx,
-        activeOrg,
-        makerId,
-      ),
-      harleyActive: await isActiveProfileAndMember(
+    await t.run(async (ctx) => {
+      const activePair = await getActiveOrgMember(
         ctx,
         activeOrg,
         harleyId,
         2_000,
-      ),
-      expiredBanBeforeNow: await getActiveOrgMember(
-        ctx,
-        activeOrg,
-        expiredBanProfileId,
-        500,
-      ),
-      expiredBanAtNow: await getActiveOrgMember(
-        ctx,
-        activeOrg,
-        expiredBanProfileId,
-        1_000,
-      ),
-      expiredBanAfterNow: await isActiveProfileAndMember(
-        ctx,
-        activeOrg,
-        expiredBanProfileId,
-        2_000,
-      ),
-      deletedPair: await getActiveOrgMember(
-        ctx,
-        activeOrg,
-        deletedTombstoneProfileId,
-        2_000,
-      ),
-      bannedGate: await isActiveProfileAndMember(
-        ctx,
-        activeOrg,
-        bannedProfileId,
-        2_000,
-      ),
-      activeOrgRaw: await getOrganizationById(ctx, activeOrg),
-      suspendedProfileCheck: isProfileSuspendedProfile(
-        {
-          accountStatus: "suspended",
-          banExpiresAt: 1_000,
-        },
-        500,
-      ),
-      liftedProfileCheck: isProfileSuspendedProfile(
-        {
-          accountStatus: "suspended",
-          banExpiresAt: 1_000,
-        },
-        1_000,
-      ),
-      suspendedMembershipRow: isActiveOrgMembership(
-        await getMembershipForOrgUser(ctx, activeOrg, makerId),
-      ),
-    }));
-
-    expect(results.activePair?.profile._id).toBe(harleyId);
-    expect(results.activePair?.membership.organizationId).toBe(activeOrg);
-    // getActiveOrgMember intentionally does not check org archive status.
-    expect(results.archivedPairButMembershipActive?.profile._id).toBe(harleyId);
-    expect(results.archivedFlag).toBe(false);
-    expect(results.archivedMemberGate).toBe(false);
-    expect(results.suspendedMembership).toBeNull();
-    expect(results.suspendedMembershipFlag).toBe(false);
-    expect(results.harleyActive).toBe(true);
-    expect(results.expiredBanBeforeNow).toBeNull();
-    expect(results.expiredBanAtNow?.profile._id).toBe(expiredBanProfileId);
-    expect(results.expiredBanAfterNow).toBe(true);
-    expect(results.deletedPair).toBeNull();
-    expect(results.bannedGate).toBe(false);
-    expect(results.activeOrgRaw?.status).toBe("active");
-    expect(results.suspendedProfileCheck).toBe(true);
-    expect(results.liftedProfileCheck).toBe(false);
-    expect(results.suspendedMembershipRow).toBe(false);
+      );
+      expect(activePair?.profile._id).toBe(harleyId);
+      expect(activePair?.membership.organizationId).toBe(activeOrg);
+      expect(
+        (await getActiveOrgMember(ctx, archivedOrg, harleyId, 2_000))?.profile
+          ._id,
+      ).toBe(harleyId);
+      expect(await hasActiveOrgMembership(ctx, archivedOrg, harleyId)).toBe(
+        false,
+      );
+      expect(
+        await isActiveProfileAndMember(ctx, archivedOrg, harleyId, 2_000),
+      ).toBe(false);
+      expect(
+        await getActiveOrgMember(ctx, activeOrg, makerId, 2_000),
+      ).toBeNull();
+      expect(await hasActiveOrgMembership(ctx, activeOrg, makerId)).toBe(false);
+      expect(
+        await isActiveProfileAndMember(ctx, activeOrg, harleyId, 2_000),
+      ).toBe(true);
+      expect(
+        await getActiveOrgMember(ctx, activeOrg, expiredBanId, 500),
+      ).toBeNull();
+      expect(
+        (await getActiveOrgMember(ctx, activeOrg, expiredBanId, 1_000))?.profile
+          ._id,
+      ).toBe(expiredBanId);
+      expect(
+        await isActiveProfileAndMember(ctx, activeOrg, expiredBanId, 2_000),
+      ).toBe(true);
+      expect(
+        await getActiveOrgMember(ctx, activeOrg, deletedId, 2_000),
+      ).toBeNull();
+      expect(
+        await isActiveProfileAndMember(ctx, activeOrg, bannedId, 2_000),
+      ).toBe(false);
+      expect((await getOrganizationById(ctx, activeOrg))?.status).toBe(
+        "active",
+      );
+      expect(
+        isProfileSuspendedProfile(
+          { accountStatus: "suspended", banExpiresAt: 1_000 },
+          500,
+        ),
+      ).toBe(true);
+      expect(
+        isProfileSuspendedProfile(
+          { accountStatus: "suspended", banExpiresAt: 1_000 },
+          1_000,
+        ),
+      ).toBe(false);
+      expect(
+        isActiveOrgMembership(
+          await getMembershipForOrgUser(ctx, activeOrg, makerId),
+        ),
+      ).toBe(false);
+    });
   });
 
   test("bounded role lists and effective member counts handle status, missing profiles, and explicit now", async () => {
     const { t, harleyId, aeraId, makerId } = await setupUsers();
-    const org = await insertOrganization(t, {
-      name: "Count Org",
-      slug: "count-org",
-    });
-    const ghostProfileId = await insertProfile(t, {
-      userId: "count-ghost",
-      name: "Ghost",
-    });
-    await t.run((ctx) => ctx.db.delete("userProfile", ghostProfileId));
-    const tempBanProfileId = await insertProfile(t, {
-      userId: "count-temp-ban",
-      name: "Temp Ban",
+    const orgId = await org(t, "Count Org", "count-org");
+    const ghostId = await prof(t, "count-ghost", "Ghost");
+    await t.run((ctx) => ctx.db.delete("userProfile", ghostId));
+    const tempBanId = await prof(t, "count-temp-ban", "Temp Ban", {
       accountStatus: "suspended",
       banExpiresAt: 1_000,
     });
 
-    await insertMembership(t, {
-      organizationId: org,
-      userProfileId: harleyId,
-      role: "staff",
-      status: "active",
-    });
-    const excludedMembershipId = await insertMembership(t, {
-      organizationId: org,
-      userProfileId: makerId,
-      role: "staff",
-      status: "active",
-    });
-    await insertMembership(t, {
-      organizationId: org,
-      userProfileId: aeraId,
-      role: "staff",
-      status: "active",
-    });
-    await insertMembership(t, {
-      organizationId: org,
-      userProfileId: ghostProfileId,
-      role: "staff",
-      status: "active",
-    });
-    await insertMembership(t, {
-      organizationId: org,
-      userProfileId: tempBanProfileId,
-      role: "staff",
-      status: "active",
-    });
-    await insertMembership(t, {
-      organizationId: org,
-      userProfileId: harleyId,
-      role: "member",
-      status: "suspended",
-    });
-
-    // Aera's seeded profile is active, so temporarily suspend her for the
-    // count test (restore not needed; this test owns its fresh fixture).
+    await mem(t, orgId, harleyId, "staff");
+    const excludedId = await mem(t, orgId, makerId, "staff");
+    await mem(t, orgId, aeraId, "staff");
+    await mem(t, orgId, ghostId, "staff");
+    await mem(t, orgId, tempBanId, "staff");
+    await mem(t, orgId, harleyId, "member", "suspended");
     await t.run((ctx) =>
       ctx.db.patch("userProfile", aeraId, { accountStatus: "suspended" }),
     );
 
-    const results = await t.run(async (ctx) => ({
-      staffLimit1: await listOrgMembershipsByRole(ctx, org, "staff", 1),
-      staffAll: await listOrgMembershipsByRole(ctx, org, "staff", 10),
-      memberRows: await listOrgMembershipsByRole(ctx, org, "member", 10),
-      countNow: await countEffectiveMembersWithRole(ctx, org, "staff"),
-      countAt500: await countEffectiveMembersWithRole(
+    await t.run(async (ctx) => {
+      const staffLimit1 = await listOrgMembershipsByRole(
         ctx,
-        org,
+        orgId,
         "staff",
-        undefined,
-        500,
-      ),
-      countAt2000: await countEffectiveMembersWithRole(
-        ctx,
-        org,
-        "staff",
-        undefined,
-        2_000,
-      ),
-      countExcludingMaker: await countEffectiveMembersWithRole(
-        ctx,
-        org,
-        "staff",
-        excludedMembershipId,
-        2_000,
-      ),
-      countAlias: await countMembersWithRole(ctx, org, "staff", 2_000),
-    }));
+        1,
+      );
+      expect(staffLimit1).toHaveLength(1);
+      expect(staffLimit1[0]?.organizationId).toBe(orgId);
 
-    expect(results.staffLimit1).toHaveLength(1);
-    expect(results.staffLimit1[0]?.organizationId).toBe(org);
-    expect(results.staffAll).toHaveLength(5);
-    expect(
-      results.staffAll.every(
-        (row) => row.organizationId === org && row.role === "staff",
-      ),
-    ).toBe(true);
-    expect(results.memberRows).toHaveLength(1);
-    expect(results.memberRows[0]?.status).toBe("suspended");
+      const staffAll = await listOrgMembershipsByRole(ctx, orgId, "staff", 10);
+      expect(staffAll).toHaveLength(5);
+      expect(
+        staffAll.every((r) => r.organizationId === orgId && r.role === "staff"),
+      ).toBe(true);
 
-    // Now=Date.now() (~2026) means Aera (suspended) and temp-ban (expired at
-    // 2000) differ by timestamp; use explicit deterministic `now` values.
-    // At 500: temp ban active, Aera suspended -> Harry + Maker = 2.
-    expect(results.countAt500).toBe(2);
-    // At 2000: temp ban lifted, Aera suspended -> Harry + Maker + temp = 3.
-    expect(results.countAt2000).toBe(3);
-    expect(results.countExcludingMaker).toBe(2);
-    expect(results.countAlias).toBe(3);
-    // Default Date.now() is past 2000: temp ban lifted, Aera suspended.
-    expect(results.countNow).toBe(3);
+      const memberRows = await listOrgMembershipsByRole(
+        ctx,
+        orgId,
+        "member",
+        10,
+      );
+      expect(memberRows).toHaveLength(1);
+      expect(memberRows[0]?.status).toBe("suspended");
+
+      expect(
+        await countEffectiveMembersWithRole(
+          ctx,
+          orgId,
+          "staff",
+          undefined,
+          500,
+        ),
+      ).toBe(2);
+      expect(
+        await countEffectiveMembersWithRole(
+          ctx,
+          orgId,
+          "staff",
+          undefined,
+          2_000,
+        ),
+      ).toBe(3);
+      expect(
+        await countEffectiveMembersWithRole(
+          ctx,
+          orgId,
+          "staff",
+          excludedId,
+          2_000,
+        ),
+      ).toBe(2);
+      expect(await countMembersWithRole(ctx, orgId, "staff", 2_000)).toBe(3);
+      expect(await countEffectiveMembersWithRole(ctx, orgId, "staff")).toBe(3);
+    });
 
     for (const badLimit of [0, -1, 1.5, Number.NaN, 1_001]) {
       await expect(
-        t.run((ctx) => listOrgMembershipsByRole(ctx, org, "staff", badLimit)),
+        t.run((ctx) => listOrgMembershipsByRole(ctx, orgId, "staff", badLimit)),
       ).rejects.toThrow(/limit must be an integer in \[1, 1000\]/);
     }
   });

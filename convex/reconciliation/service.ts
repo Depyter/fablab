@@ -1,22 +1,4 @@
-// Periodic reconciliation domain service: repairs derived caches from their
-// authoritative ledgers while keeping every scan bounded, cursor-paginated,
-// and audited.
-//
-// Invariants:
-// - catalogMaterials.currentStockMilli = sum(stockMovements.deltaMilli)
-// - occurrences.registeredCount = count of seat-holding registrations
-// - bookings.totalPaidCents = sum(recorded payments) - sum(recorded refunds)
-// - fileClaims point to live entities (filesGateway reconcileFileClaims)
-//
-// Cross-domain reads/writes route exclusively through provider domain service
-// barrels; this module never reads or writes another domain's tables directly.
-// Audit rows use `reconciliation.*` actions. Dry-run (`fix: false`) runs
-// report drift without mutating domain rows or writing audits.
-//
-// Pagination/continuation: each invocation processes bounded pages per scan
-// plus a per-invocation page budget. When more work remains, the report
-// carries `nextCursor`/`hasMore`; fix-mode runs schedule a continuation of the
-// same mutation with that cursor in its args (no cursor table is persisted).
+// Periodic reconciliation: bounded cursor pages within Convex's 16 MiB / 32k-doc limits.
 import { ConvexError } from "convex/values";
 import { internal } from "../_generated/api";
 import type { Doc, Id, TableNames } from "../_generated/dataModel";
@@ -74,115 +56,52 @@ import { truncateUtf16SafeWithSuffix } from "../lib/text";
 import { hasDueNotifications, hasDueReminders } from "../notify/service";
 import { listDueDomainEventIdsService } from "../outbox/service";
 import { hasDueWebhookDeliveries } from "../webhooks/service";
-
 export const DEFAULT_RECONCILIATION_LIMIT = 500;
 export const MAX_RECONCILIATION_LIMIT = 500;
-/** Safety cap on paginated scans performed by one invocation. */
 export const MAX_RECONCILIATION_PAGES_PER_RUN = 25;
-/**
- * Internal per-page row caps for nested-scan stages. `limit` still bounds
- * each scan in [1, 500], but these caps keep one reconciliation page's nested
- * ledger work small enough to continue safely via cursor/scheduled chunks.
- */
 export const MAX_RECONCILIATION_MATERIAL_PAGE_SIZE = 50;
 export const MAX_RECONCILIATION_OCCURRENCE_PAGE_SIZE = 50;
 export const MAX_RECONCILIATION_BOOKING_PAGE_SIZE = 50;
 export const MAX_RECONCILIATION_CLAIMS_PAGE_SIZE = 50;
-/**
- * Document-read budget shared by all nested scans in one mutation invocation.
- * Kept well below Convex's 16 MiB transaction read limit and 32,000 scanned
- * document limit; once exhausted the current stage/page returns a cursor and
- * fix runs schedule a continuation so a single transaction cannot read
- * unbounded ledger/registration pages.
- */
 export const MAX_RECONCILIATION_DOC_READS_PER_RUN = 16_000;
-/**
- * Conservative transaction read-byte budget. Convex limits a transaction to
- * 16 MiB of data read (including filtered/scanned documents); keep headroom
- * for unmeasured document/index overhead and audit/setup reads so the budget
- * always stops with a resumable continuation before the hard limit.
- */
-const CONVEX_TRANSACTION_READ_LIMIT_BYTES = 16 * 1024 * 1024;
-const CONVEX_MAX_DOCUMENT_BYTES = 1 * 1024 * 1024;
-const RECONCILIATION_READ_HEADROOM_BYTES = 2 * 1024 * 1024;
-export const MAX_RECONCILIATION_READ_BYTES_PER_RUN =
-  CONVEX_TRANSACTION_READ_LIMIT_BYTES - RECONCILIATION_READ_HEADROOM_BYTES;
-const MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES =
-  CONVEX_MAX_DOCUMENT_BYTES + DOCUMENT_READ_OVERHEAD_BYTES;
-// Conservative unmeasured fallback for nested ledger rows (document fields +
-// index metadata) when ctx.meta transaction metrics are unavailable.
-const NESTED_SCAN_ROW_FALLBACK_BYTES = 2_048;
-const PAYMENT_CURSOR_ENVELOPE_KIND = "reconciliation.payments.v1";
-
-const MAX_MATERIAL_LEDGER_READS = MAX_STOCK_MOVEMENT_SCAN + 1;
-// One extra read covers loading a queued material/occurrence doc by id.
-const MAX_MATERIAL_ITEM_READS = MAX_MATERIAL_LEDGER_READS + 1;
+export const MAX_RECONCILIATION_READ_BYTES_PER_RUN = 14 * 1024 * 1024;
+const MAX_DOC_BYTES = 1 * 1024 * 1024 + DOCUMENT_READ_OVERHEAD_BYTES;
+const NESTED_ROW_BYTES = 2_048;
+const PAY_KIND = "reconciliation.payments.v1";
+const MAX_MATERIAL_ITEM_READS = MAX_STOCK_MOVEMENT_SCAN + 2;
 const CLAIMS_READ_RESERVE_PER_ROW = 5;
-// Domain-bounded registration doc ceiling (10k-char formResponses plus fields)
-// used to size byte-safe reconciliation chunks; 64 KiB gives generous UTF-8
-// headroom while keeping progress reasonably fast.
-const MAX_REGISTRATION_DOC_READ_BYTES_ESTIMATE = 64 * 1024;
-const MAX_RECONCILIATION_SEAT_CHUNK_ROWS = 200;
-// Worst-case documents loaded per claim (claim row + fileRecord + target doc)
-// plus one lookahead row are reserved before any claims chunk executes.
+const MAX_REG_BYTES = 64 * 1024;
+const MAX_SEAT_CHUNK_ROWS = 200;
 const CLAIMS_DOCS_PER_CLAIM = 3;
-
 const MAX_ERRORS = 100;
 const MAX_ERROR_MESSAGE_LENGTH = 300;
 const MAX_TRUNCATED_SCANS = 50;
-
-/** Stages scanned per organization in order. */
+const MAT_KIND = "reconciliation.materials.v1";
+const OCC_KIND = "reconciliation.occurrences.v1";
+const UNSCOPED_KEY = "\u0000unscoped";
 export type ReconciliationStage = "materials" | "occurrences" | "bookings";
-
-/**
- * Serializable continuation state passed back via scheduled args or callers.
- * No database table stores cursors; every field is optional and additive.
- */
 export interface ReconciliationCursor {
   phase?: "organizations" | "claims";
-  /** Active-organization index cursor for the next org page. */
   organizationsCursor?: string;
-  /** True once active-organization pagination is exhausted. */
   organizationsDone?: boolean;
-  /** Organization ids queued from the current active-org page. */
   organizationQueue?: Array<Id<"organizations">>;
-  /** Organization currently being scanned across chunks. */
   organizationId?: Id<"organizations">;
-  /** Per-org stages still pending for `organizationId`. */
   stages?: ReconciliationStage[];
-  /** Continuation cursor for the current org stage scan. */
   stageCursor?: string;
-  /** Remaining booking ids from the current bookings page. */
   bookingQueue?: Array<Id<"bookings">>;
-  /** Pending multi-page payments scan for one booking. */
   paymentBookingId?: Id<"bookings">;
   paymentCursor?: string;
   paymentSum?: number;
-  /** Booking `totalPaidCents` observed when chunk 1 started scanning it. */
   paymentSnapshotTotalPaid?: number;
-  /** Continuation cursor for paginated fileClaims reconciliation. */
   claimsCursor?: string;
 }
-
-/** Arguments for `runReconciliation`. */
 export interface RunReconciliationArgs {
-  /** Restrict scans and audits to one organization; omitted scans all active orgs. */
   organizationId?: Id<"organizations">;
-  /** Deterministic reference timestamp recorded in audit details. */
   now?: number;
-  /** Repair drift when true (default); false is a no-write dry run. */
   fix?: boolean;
-  /**
-   * Requested per-scan row cap in [1, MAX_RECONCILIATION_LIMIT] (default 500).
-   * Nested-scan stages additionally apply the smaller internal page caps and
-   * document-read budget above, returning a continuation cursor when reached.
-   */
   limit?: number;
-  /** Continuation cursor from a previous chunk's report `nextCursor`. */
   cursor?: ReconciliationCursor;
 }
-
-/** Bounded reconciliation report. */
 export interface ReconciliationReport {
   organizationsChecked: number;
   materialsChecked: number;
@@ -199,523 +118,307 @@ export interface ReconciliationReport {
   paidUnresolved: number;
   claimsChecked: number;
   orphanClaimsReleased: number;
-  /** Claims detected as orphaned/invalid/dead (pre-repair; dry-run friendly). */
   orphanClaimsDetected: number;
   claimsAdopted: number;
   claimsDeduped: number;
   claimsRecordsUpdated: number;
-  /** Total claim drift detected (orphans, dead, invalid, duplicates, adopt/projection). */
   claimsDrift: number;
   claimsLivenessUnknown: number;
   truncated: boolean;
   truncatedScans: string[];
   errors: string[];
   auditsWritten: number;
-  /** True when more pages remain and `nextCursor` should be continued. */
   hasMore: boolean;
-  /** Continuation state for the next chunk (absent when complete). */
   nextCursor?: ReconciliationCursor;
 }
-
-interface ReconciliationOptions {
-  fix: boolean;
-  limit: number;
-  now: number;
-}
-
-interface ReconciliationBudget {
-  pagesRemaining: number;
-  readsRemaining: number;
-  bytesRemaining: number;
-}
-
-interface TransactionReadSnapshot {
-  bytesUsed: number;
-  docsUsed: number;
-}
-
-interface ClaimLivenessState {
-  unknown: number;
-  errors: string[];
-  unknownByOrg: Map<string, number>;
-}
-
-function canAffordReads(budget: ReconciliationBudget, reads: number): boolean {
-  return budget.readsRemaining >= reads;
-}
-
-function spendReads(budget: ReconciliationBudget, reads: number): void {
-  if (reads <= 0) return;
-  budget.readsRemaining = Math.max(0, budget.readsRemaining - reads);
-}
-
-function canAffordBytes(budget: ReconciliationBudget, bytes: number): boolean {
-  return budget.bytesRemaining >= bytes;
-}
-
-function spendBytes(budget: ReconciliationBudget, bytes: number): void {
-  if (bytes <= 0) return;
-  budget.bytesRemaining = Math.max(0, budget.bytesRemaining - bytes);
-}
-
-/**
- * Maximum rows a single pagination query may request while reserving one
- * additional lookahead row and the worst-case 1 MiB document size + overhead
- * for each row. Returns 0 when no safe chunk fits in the remaining byte budget.
- */
-function maxRowsAffordableForChunk(
-  budget: ReconciliationBudget,
-  maxRows: number,
-): number {
-  const affordableDocs = Math.floor(
-    budget.bytesRemaining / MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES,
-  );
-  const maxWithLookahead = affordableDocs - 1;
-  if (maxWithLookahead < 1) return 0;
-  return Math.min(maxRows, maxWithLookahead);
-}
-
-async function snapshotTransactionReads(
-  ctx: MutationCtx,
-): Promise<TransactionReadSnapshot | null> {
-  try {
-    const metrics = await ctx.meta.getTransactionMetrics();
-    return {
-      bytesUsed: metrics.bytesRead.used,
-      docsUsed: metrics.documentsRead.used,
-    };
-  } catch {
-    return null;
-  }
-}
-
-interface BudgetedReadFallback {
-  reads: number;
-  bytes: number;
-  /** Extra-conservative byte fallback when transaction metrics unavailable. */
-  bytesWhenUnmeasured: number;
-}
-
-async function settleBudgetedRead(
-  ctx: MutationCtx,
-  before: TransactionReadSnapshot | null,
-  budget: ReconciliationBudget,
-  fallback: BudgetedReadFallback,
-): Promise<void> {
-  const after = await snapshotTransactionReads(ctx);
-  if (before !== null && after !== null) {
-    const measuredDocs = Math.max(0, after.docsUsed - before.docsUsed);
-    const measuredBytes = Math.max(0, after.bytesUsed - before.bytesUsed);
-    spendReads(budget, Math.max(fallback.reads, measuredDocs));
-    spendBytes(budget, Math.max(fallback.bytes, measuredBytes));
-    return;
-  }
-  spendReads(budget, fallback.reads);
-  spendBytes(budget, fallback.bytesWhenUnmeasured);
-}
-
-async function chargeMeasuredByteDelta(
-  ctx: MutationCtx,
-  before: TransactionReadSnapshot | null,
-  budget: ReconciliationBudget,
-  fallbackRows: number,
-  fallbackBytes?: number,
-): Promise<void> {
-  const after = await snapshotTransactionReads(ctx);
-  if (before !== null && after !== null) {
-    spendBytes(
-      budget,
-      Math.max(
-        fallbackBytes ?? 0,
-        Math.max(0, after.bytesUsed - before.bytesUsed),
-      ),
-    );
-    return;
-  }
-  spendBytes(
-    budget,
-    fallbackBytes ?? fallbackRows * NESTED_SCAN_ROW_FALLBACK_BYTES,
-  );
-}
-
-interface BudgetedPageChunk<Row> {
+type Report = ReconciliationReport;
+type Cursor = ReconciliationCursor;
+type Opts = { fix: boolean; limit: number; now: number };
+type Bud = { pages: number; reads: number; bytes: number };
+type Snap = { bytes: number; docs: number };
+type Claims = { unknown: number; errors: string[]; byOrg: Map<string, number> };
+type Chunk<Row> = {
   rows: Array<Row>;
   truncated: boolean;
   nextCursor?: string;
   rawScanned?: number;
   rawBytes?: number;
-}
-
-interface BoundedPageCollection<Row> {
+};
+type PageRows<Row> = {
   rows: Array<Row>;
   cursor?: string;
   truncated: boolean;
-  budgetExhausted: boolean;
+  exhausted: boolean;
+};
+type Outcome =
+  | { status: "done" }
+  | { status: "continue"; nextCursor: string }
+  | { status: "deferred" };
+type ExpectedKind = "stock" | "seat" | "paid";
+type MatState = { queue: Array<Id<"catalogMaterials">>; pageCursor?: string };
+type OccState = {
+  queue: Array<Id<"occurrences">>;
+  pageCursor?: string;
+  seatOccurrenceId?: Id<"occurrences">;
+  seatStatusIndex?: number;
+  seatCursor?: string;
+  seatCount?: number;
+  seatSnapshotRegisteredCount?: number;
+};
+type ClaimCounts = Pick<
+  ReconcileFileClaimsResult,
+  | "adopted"
+  | "deduped"
+  | "removedDeadEntities"
+  | "removedInvalid"
+  | "removedOrphaned"
+  | "recordsUpdated"
+>;
+const canR = (b: Bud, n: number): boolean => b.reads >= n;
+const canB = (b: Bud, n: number): boolean => b.bytes >= n;
+const spendR = (b: Bud, n: number): void => {
+  if (n > 0) b.reads = Math.max(0, b.reads - n);
+};
+const spendB = (b: Bud, n: number): void => {
+  if (n > 0) b.bytes = Math.max(0, b.bytes - n);
+};
+function maxRows(b: Bud, max: number): number {
+  const fit = Math.floor(b.bytes / MAX_DOC_BYTES) - 1;
+  return fit < 1 ? 0 : Math.min(max, fit);
 }
-
-async function fetchChunkWithinBudget<Row>(
+async function snap(ctx: MutationCtx): Promise<Snap | null> {
+  try {
+    const m = await ctx.meta.getTransactionMetrics();
+    return { bytes: m.bytesRead.used, docs: m.documentsRead.used };
+  } catch {
+    return null;
+  }
+}
+async function delta(
   ctx: MutationCtx,
-  budget: ReconciliationBudget,
-  chunkLimit: number,
-  fetchChunk: (limit: number) => Promise<BudgetedPageChunk<Row>>,
-): Promise<BudgetedPageChunk<Row> | null> {
+  before: Snap | null,
+): Promise<Snap | null> {
+  const after = await snap(ctx);
+  if (before === null || after === null) return null;
+  return {
+    bytes: Math.max(0, after.bytes - before.bytes),
+    docs: Math.max(0, after.docs - before.docs),
+  };
+}
+async function settleRead(
+  ctx: MutationCtx,
+  before: Snap | null,
+  b: Bud,
+  reads: number,
+  bytes: number,
+  unmeasured: number,
+): Promise<void> {
+  const d = await delta(ctx, before);
+  spendR(b, d === null ? reads : Math.max(reads, d.docs));
+  spendB(b, d === null ? unmeasured : Math.max(bytes, d.bytes));
+}
+async function chargeBytes(
+  ctx: MutationCtx,
+  before: Snap | null,
+  b: Bud,
+  rows: number,
+  bytes?: number,
+): Promise<void> {
+  const d = await delta(ctx, before);
+  spendB(
+    b,
+    d === null
+      ? (bytes ?? rows * NESTED_ROW_BYTES)
+      : Math.max(bytes ?? 0, d.bytes),
+  );
+}
+async function fetchChunk<Row>(
+  ctx: MutationCtx,
+  b: Bud,
+  limit: number,
+  fetch: (limit: number) => Promise<Chunk<Row>>,
+): Promise<Chunk<Row> | null> {
   if (
-    chunkLimit < 1 ||
-    !canAffordReads(budget, chunkLimit + 1) ||
-    !canAffordBytes(
-      budget,
-      (chunkLimit + 1) * MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES,
-    )
+    limit < 1 ||
+    !canR(b, limit + 1) ||
+    !canB(b, (limit + 1) * MAX_DOC_BYTES)
   ) {
     return null;
   }
-  const before = await snapshotTransactionReads(ctx);
+  const before = await snap(ctx);
   try {
-    const chunk = await fetchChunk(chunkLimit);
-    const fallbackReads =
-      chunk.rawScanned ?? chunk.rows.length + (chunk.truncated ? 1 : 0);
-    const fallbackBytes = chunk.rawBytes ?? estimateRowsReadBytes(chunk.rows);
-    const bytesWhenUnmeasured =
-      chunk.rawBytes ??
-      fallbackBytes +
-        (chunk.truncated ? MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES : 0);
-    await settleBudgetedRead(ctx, before, budget, {
-      reads: fallbackReads,
-      bytes: fallbackBytes,
-      bytesWhenUnmeasured,
-    });
-    return chunk;
+    const c = await fetch(limit);
+    const bytes = c.rawBytes ?? estimateRowsReadBytes(c.rows);
+    await settleRead(
+      ctx,
+      before,
+      b,
+      c.rawScanned ?? c.rows.length + (c.truncated ? 1 : 0),
+      bytes,
+      c.rawBytes ?? bytes + (c.truncated ? MAX_DOC_BYTES : 0),
+    );
+    return c;
   } catch (error) {
-    await settleBudgetedRead(ctx, before, budget, {
-      reads: chunkLimit + 1,
-      bytes: 0,
-      bytesWhenUnmeasured: 0,
-    });
+    await settleRead(ctx, before, b, limit + 1, 0, 0);
     throw error;
   }
 }
-
-/**
- * Fetch up to `pageLimit` rows by issuing byte-budgeted sub-chunks (each
- * query requests at most what the remaining byte budget can reserve at the
- * 1 MiB document ceiling). Any rows fetched before budget exhaustion are
- * returned together with the continuation cursor after the last fetched row,
- * so callers can preserve progress instead of aborting on an oversized page.
- */
-async function fetchAccumulatedPageRows<Row>(
+async function fetchRows<Row>(
   ctx: MutationCtx,
-  budget: ReconciliationBudget,
+  b: Bud,
   args: {
-    pageLimit: number;
-    initialCursor?: string;
-    fetchChunk: (args: {
-      limit: number;
-      cursor?: string;
-    }) => Promise<BudgetedPageChunk<Row>>;
+    limit: number;
+    cursor?: string;
+    fetch: (a: { limit: number; cursor?: string }) => Promise<Chunk<Row>>;
   },
-): Promise<BoundedPageCollection<Row>> {
+): Promise<PageRows<Row>> {
   const rows: Array<Row> = [];
-  let cursor = args.initialCursor;
+  let cursor = args.cursor;
   let truncated = false;
-  let budgetExhausted = false;
-  while (rows.length < args.pageLimit) {
-    const chunkLimit = maxRowsAffordableForChunk(
-      budget,
-      args.pageLimit - rows.length,
-    );
-    if (chunkLimit < 1 || !canAffordReads(budget, chunkLimit + 1)) {
-      budgetExhausted = true;
+  let exhausted = false;
+  while (rows.length < args.limit) {
+    const lim = maxRows(b, args.limit - rows.length);
+    if (lim < 1 || !canR(b, lim + 1)) {
+      exhausted = true;
       break;
     }
-    const chunk = await fetchChunkWithinBudget(
-      ctx,
-      budget,
-      chunkLimit,
-      (limit) =>
-        args.fetchChunk({
-          limit,
-          ...(cursor !== undefined ? { cursor } : {}),
-        }),
+    const c = await fetchChunk(ctx, b, lim, (l) =>
+      args.fetch({ limit: l, ...(cursor !== undefined ? { cursor } : {}) }),
     );
-    if (chunk === null) {
-      budgetExhausted = true;
+    if (c === null) {
+      exhausted = true;
       break;
     }
-    rows.push(...chunk.rows);
-    if (chunk.truncated) {
-      if (chunk.nextCursor === undefined) {
-        throw new ConvexError("Pagination missing next cursor");
-      }
-      cursor = chunk.nextCursor;
-      truncated = true;
-    } else {
+    rows.push(...c.rows);
+    if (!c.truncated) {
       cursor = undefined;
       truncated = false;
       break;
     }
+    if (c.nextCursor === undefined) {
+      throw new ConvexError("Pagination missing next cursor");
+    }
+    cursor = c.nextCursor;
+    truncated = true;
   }
   return {
     rows,
     ...(cursor !== undefined ? { cursor } : {}),
     truncated,
-    budgetExhausted,
+    exhausted,
   };
 }
-
-type StagePageOutcome =
-  | { status: "done" }
-  | { status: "continue"; nextCursor: string }
-  | { status: "deferred" };
-
-interface MaterialStageCursorState {
-  queue: Array<Id<"catalogMaterials">>;
-  pageCursor?: string;
-}
-
-interface OccurrenceStageCursorState {
-  queue: Array<Id<"occurrences">>;
-  pageCursor?: string;
-  /** In-progress chunked seat scan for the first queued occurrence. */
-  seatOccurrenceId?: Id<"occurrences">;
-  seatStatusIndex?: number;
-  seatCursor?: string;
-  seatCount?: number;
-  /** Cached registeredCount at scan start to detect cross-chunk mutations. */
-  seatSnapshotRegisteredCount?: number;
-}
-
-const MATERIAL_STAGE_CURSOR_KIND = "reconciliation.materials.v1";
-const OCCURRENCE_STAGE_CURSOR_KIND = "reconciliation.occurrences.v1";
-
-function optionalString(
-  record: Record<string, unknown>,
+const optStr = (
+  r: Record<string, unknown>,
   key: string,
   invalid: () => Error,
-): string | undefined {
-  const value = record[key];
-  if (value === undefined) return undefined;
-  if (typeof value !== "string") throw invalid();
-  return value;
-}
-
-function optionalNonNegSafeInt(
-  record: Record<string, unknown>,
+): string | undefined => {
+  const v = r[key];
+  if (v === undefined) return undefined;
+  if (typeof v !== "string") throw invalid();
+  return v;
+};
+const optInt = (
+  r: Record<string, unknown>,
   key: string,
   invalid: () => Error,
   max: number = Number.MAX_SAFE_INTEGER,
-): number | undefined {
-  const value = record[key];
-  if (value === undefined) return undefined;
-  if (
-    typeof value !== "number" ||
-    !Number.isSafeInteger(value) ||
-    value < 0 ||
-    value > max
-  ) {
+): number | undefined => {
+  const v = r[key];
+  if (v === undefined) return undefined;
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0 || v > max) {
     throw invalid();
   }
-  return value;
-}
-
-function decodeQueueStageCursor<TableName extends TableNames>(
+  return v;
+};
+function decodeQueue<TableName extends TableNames>(
   ctx: Pick<MutationCtx, "db">,
   raw: string | undefined,
   kind: string,
   label: string,
   table: TableName,
 ): {
-  queue: Array<Id<TableName>>;
-  pageCursor?: string;
-  record?: Record<string, unknown>;
+  q: Array<Id<TableName>>;
+  pc?: string;
+  rec?: Record<string, unknown>;
 } {
-  if (raw === undefined) return { queue: [] };
-  const record = decodeEnvelopeCursor(raw, kind);
-  if (record === null) {
-    // Not our envelope; let the domain page helper validate the raw cursor.
-    return { queue: [], pageCursor: raw };
-  }
+  if (raw === undefined) return { q: [] };
+  const rec = decodeEnvelopeCursor(raw, kind);
+  if (rec === null) return { q: [], pc: raw };
   const invalid = () => new ConvexError(`Invalid ${label} stage cursor`);
-  if (!Array.isArray(record.queue)) throw invalid();
-  const queue: Array<Id<TableName>> = [];
-  for (const value of record.queue) {
-    if (typeof value !== "string") throw invalid();
-    const id = ctx.db.normalizeId(table, value);
+  if (!Array.isArray(rec.queue)) throw invalid();
+  const q: Array<Id<TableName>> = [];
+  for (const v of rec.queue) {
+    if (typeof v !== "string") throw invalid();
+    const id = ctx.db.normalizeId(table, v);
     if (id === null) throw invalid();
-    queue.push(id);
+    q.push(id);
   }
-  const pageCursor = optionalString(record, "pageCursor", invalid);
-  return {
-    queue,
-    ...(pageCursor !== undefined ? { pageCursor } : {}),
-    record,
-  };
+  return { q, pc: optStr(rec, "pageCursor", invalid), rec };
 }
-
-function encodeQueueStageCursor(
+const encodeQueue = (
   kind: string,
-  state: { queue: ReadonlyArray<string>; pageCursor?: string },
-): string {
-  return encodeEnvelopeCursor(kind, {
-    queue: [...state.queue],
-    ...(state.pageCursor !== undefined ? { pageCursor: state.pageCursor } : {}),
-  });
-}
-
-function decodeMaterialStageCursor(
+  q: ReadonlyArray<string>,
+  pc?: string,
+): string => encodeEnvelopeCursor(kind, { queue: [...q], pageCursor: pc });
+function decodeOccurrenceCursor(
   ctx: Pick<MutationCtx, "db">,
   raw: string | undefined,
-): MaterialStageCursorState {
-  const decoded = decodeQueueStageCursor(
-    ctx,
-    raw,
-    MATERIAL_STAGE_CURSOR_KIND,
-    "material",
-    "catalogMaterials",
-  );
-  return {
-    queue: decoded.queue,
-    ...(decoded.pageCursor !== undefined
-      ? { pageCursor: decoded.pageCursor }
-      : {}),
-  };
-}
-
-function encodeMaterialStageCursor(state: MaterialStageCursorState): string {
-  return encodeQueueStageCursor(MATERIAL_STAGE_CURSOR_KIND, state);
-}
-
-function decodeOccurrenceStageCursor(
-  ctx: Pick<MutationCtx, "db">,
-  raw: string | undefined,
-): OccurrenceStageCursorState {
-  const decoded = decodeQueueStageCursor(
-    ctx,
-    raw,
-    OCCURRENCE_STAGE_CURSOR_KIND,
-    "occurrence",
-    "occurrences",
-  );
-  const record = decoded.record;
-  if (record === undefined) {
-    return {
-      queue: decoded.queue,
-      ...(decoded.pageCursor !== undefined
-        ? { pageCursor: decoded.pageCursor }
-        : {}),
-    };
-  }
+): OccState {
+  const d = decodeQueue(ctx, raw, OCC_KIND, "occurrence", "occurrences");
+  const state: OccState = { queue: d.q, pageCursor: d.pc };
+  if (d.rec === undefined) return state;
   const invalid = () => new ConvexError("Invalid occurrence stage cursor");
-  const rawSeatOccurrenceId = optionalString(
-    record,
-    "seatOccurrenceId",
-    invalid,
-  );
-  const seatStatusIndex = optionalNonNegSafeInt(
-    record,
+  const rawSeat = optStr(d.rec, "seatOccurrenceId", invalid);
+  if (rawSeat !== undefined) {
+    const id = ctx.db.normalizeId("occurrences", rawSeat);
+    if (id === null) throw invalid();
+    state.seatOccurrenceId = id;
+  }
+  state.seatStatusIndex = optInt(
+    d.rec,
     "seatStatusIndex",
     invalid,
     SEAT_HOLDING.length,
   );
-  const seatCursor = optionalString(record, "seatCursor", invalid);
-  const seatCount = optionalNonNegSafeInt(record, "seatCount", invalid);
-  const seatSnapshotRegisteredCount = optionalNonNegSafeInt(
-    record,
+  state.seatCursor = optStr(d.rec, "seatCursor", invalid);
+  state.seatCount = optInt(d.rec, "seatCount", invalid);
+  state.seatSnapshotRegisteredCount = optInt(
+    d.rec,
     "seatSnapshotRegisteredCount",
     invalid,
   );
-  let seatOccurrenceId: Id<"occurrences"> | undefined;
-  if (rawSeatOccurrenceId !== undefined) {
-    const normalized = ctx.db.normalizeId("occurrences", rawSeatOccurrenceId);
-    if (normalized === null) throw invalid();
-    seatOccurrenceId = normalized;
-  }
-  return {
-    queue: decoded.queue,
-    ...(decoded.pageCursor !== undefined
-      ? { pageCursor: decoded.pageCursor }
-      : {}),
-    ...(seatOccurrenceId !== undefined ? { seatOccurrenceId } : {}),
-    ...(seatStatusIndex !== undefined ? { seatStatusIndex } : {}),
-    ...(seatCursor !== undefined ? { seatCursor } : {}),
-    ...(seatCount !== undefined ? { seatCount } : {}),
-    ...(seatSnapshotRegisteredCount !== undefined
-      ? { seatSnapshotRegisteredCount }
-      : {}),
-  };
+  return state;
 }
-
-function encodeOccurrenceStageCursor(
-  state: OccurrenceStageCursorState,
-): string {
-  return encodeEnvelopeCursor(OCCURRENCE_STAGE_CURSOR_KIND, {
-    queue: [...state.queue],
-    ...(state.pageCursor !== undefined ? { pageCursor: state.pageCursor } : {}),
-    ...(state.seatOccurrenceId !== undefined
-      ? { seatOccurrenceId: state.seatOccurrenceId }
-      : {}),
-    ...(state.seatStatusIndex !== undefined
-      ? { seatStatusIndex: state.seatStatusIndex }
-      : {}),
-    ...(state.seatCursor !== undefined ? { seatCursor: state.seatCursor } : {}),
-    ...(state.seatCount !== undefined ? { seatCount: state.seatCount } : {}),
-    ...(state.seatSnapshotRegisteredCount !== undefined
-      ? { seatSnapshotRegisteredCount: state.seatSnapshotRegisteredCount }
-      : {}),
-  });
-}
-
-interface PaymentCursorState {
+const encodeOccurrenceCursor = (s: OccState): string =>
+  encodeEnvelopeCursor(OCC_KIND, { ...s, queue: [...s.queue] });
+function decodePaymentCursor(raw: string | undefined): {
   cursor?: string;
   reverify: boolean;
-}
-
-/**
- * Decode the reconciliation payment-cursor envelope. Normal scans store the
- * raw payment page cursor (legacy-compatible) while a budgeted re-verification
- * pass is encoded as a JSON envelope carrying `reverify: true` plus the inner
- * cursor (absent while the pass is pending its first chunk). Kept inside the
- * existing `paymentCursor` string field so the cursor validator and public
- * cursor shape stay unchanged.
- */
-function decodePaymentCursorState(raw: string | undefined): PaymentCursorState {
+} {
   if (raw === undefined) return { reverify: false };
-  let record: Record<string, unknown>;
+  let rec: Record<string, unknown>;
   try {
-    record = decodeJsonCursorObject(
-      raw,
-      "Invalid reconciliation payment cursor",
-    );
+    rec = decodeJsonCursorObject(raw, "Invalid reconciliation payment cursor");
   } catch {
-    // Not JSON; let the domain page helper validate the raw legacy cursor.
     return { cursor: raw, reverify: false };
   }
-  if (record.kind !== PAYMENT_CURSOR_ENVELOPE_KIND) {
-    return { cursor: raw, reverify: false };
-  }
+  if (rec.kind !== PAY_KIND) return { cursor: raw, reverify: false };
   const invalid = () =>
     new ConvexError("Invalid reconciliation payment cursor");
-  const cursor = optionalString(record, "cursor", invalid);
-  const reverify = record.reverify;
+  const cursor = optStr(rec, "cursor", invalid);
+  const reverify = rec.reverify;
   if (reverify !== undefined && typeof reverify !== "boolean") throw invalid();
-  return {
-    ...(cursor !== undefined ? { cursor } : {}),
-    reverify: reverify === true,
-  };
+  return { cursor, reverify: reverify === true };
 }
-
-function encodePaymentCursorState(
-  state: PaymentCursorState,
-): string | undefined {
-  if (state.reverify) {
-    return encodeEnvelopeCursor(PAYMENT_CURSOR_ENVELOPE_KIND, {
-      ...(state.cursor !== undefined ? { cursor: state.cursor } : {}),
-      reverify: true,
-    });
-  }
-  return state.cursor;
-}
-
-function emptyReport(): ReconciliationReport {
+const encodePaymentCursor = (
+  cursor: string | undefined,
+  reverify: boolean,
+): string | undefined =>
+  !reverify
+    ? cursor
+    : encodeEnvelopeCursor(PAY_KIND, { cursor, reverify: true });
+function emptyReport(): Report {
   return {
     organizationsChecked: 0,
     materialsChecked: 0,
@@ -745,130 +448,33 @@ function emptyReport(): ReconciliationReport {
     hasMore: false,
   };
 }
-
-function errorMessage(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error);
-  return truncateUtf16SafeWithSuffix(raw, MAX_ERROR_MESSAGE_LENGTH, "...");
-}
-
-type ExpectedKind = "stock" | "seat" | "paid";
-
-const EXPECTED_CONFIG = {
-  stock: {
-    driftKey: "stockDrift",
-    unresolvedKey: "stockUnresolved",
-    repairedKey: "stockRepaired",
-    errorLabel: "material",
-    targetType: "catalogMaterial",
-    repairedAction: "reconciliation.stockRepaired",
-    unresolvedAction: "reconciliation.stockUnresolved",
-  },
-  seat: {
-    driftKey: "seatDrift",
-    unresolvedKey: "seatUnresolved",
-    repairedKey: "seatsRepaired",
-    errorLabel: "occurrence",
-    targetType: "occurrence",
-    repairedAction: "reconciliation.seatsRepaired",
-    unresolvedAction: "reconciliation.seatsUnresolved",
-  },
-  paid: {
-    driftKey: "paidDrift",
-    unresolvedKey: "paidUnresolved",
-    repairedKey: "paidRepaired",
-    errorLabel: "booking",
-    targetType: "booking",
-    repairedAction: "reconciliation.paidRepaired",
-    unresolvedAction: "reconciliation.paidUnresolved",
-  },
-} as const;
-
-async function recordInvalidExpected(
-  ctx: Pick<MutationCtx, "db">,
-  report: ReconciliationReport,
-  options: ReconciliationOptions,
-  args: {
-    kind: ExpectedKind;
-    organizationId: Id<"organizations">;
-    targetId: string;
-    reason: string;
-    actual: number;
-  },
-): Promise<void> {
-  const config = EXPECTED_CONFIG[args.kind];
-  report[config.driftKey] += 1;
-  report[config.unresolvedKey] += 1;
-  addError(report, `${config.errorLabel} ${args.targetId}: ${args.reason}`);
-  if (!options.fix) return;
-  await recordAudit(ctx, report, {
-    organizationId: args.organizationId,
-    action: config.unresolvedAction,
-    targetType: config.targetType,
-    targetId: args.targetId,
-    details: `${args.reason} actual=${args.actual} at=${options.now}`,
-  });
-}
-
-async function repairWithAudit(
-  ctx: Pick<MutationCtx, "db">,
-  report: ReconciliationReport,
-  options: ReconciliationOptions,
-  args: {
-    kind: ExpectedKind;
-    organizationId: Id<"organizations">;
-    targetId: string;
-    actual: number;
-    expected: number;
-    repair: () => Promise<{ repaired: boolean }>;
-  },
-): Promise<void> {
-  const config = EXPECTED_CONFIG[args.kind];
-  try {
-    const repaired = await args.repair();
-    if (!repaired.repaired) return;
-    report[config.repairedKey] += 1;
-    await recordAudit(ctx, report, {
-      organizationId: args.organizationId,
-      action: config.repairedAction,
-      targetType: config.targetType,
-      targetId: args.targetId,
-      details: `actual=${args.actual} expected=${args.expected} at=${options.now}`,
-    });
-  } catch (error) {
-    const message = errorMessage(error);
-    report[config.unresolvedKey] += 1;
-    addError(report, `${config.errorLabel} ${args.targetId}: ${message}`);
-    await recordAudit(ctx, report, {
-      organizationId: args.organizationId,
-      action: config.unresolvedAction,
-      targetType: config.targetType,
-      targetId: args.targetId,
-      details: `${message} actual=${args.actual} expected=${args.expected} at=${options.now}`,
-    });
-  }
-}
-
-function markTruncated(report: ReconciliationReport, scan: string): void {
-  report.truncated = true;
+const errMsg = (error: unknown): string =>
+  truncateUtf16SafeWithSuffix(
+    error instanceof Error ? error.message : String(error),
+    MAX_ERROR_MESSAGE_LENGTH,
+    "...",
+  );
+const ACTION = { stock: "stock", seat: "seats", paid: "paid" } as const;
+const labelOf = (kind: ExpectedKind): string =>
+  kind === "stock" ? "material" : kind === "seat" ? "occurrence" : "booking";
+const targetOf = (kind: ExpectedKind): string =>
+  kind === "stock" ? "catalogMaterial" : labelOf(kind);
+function markTruncated(rep: Report, scan: string): void {
+  rep.truncated = true;
   if (
-    report.truncatedScans.length < MAX_TRUNCATED_SCANS &&
-    !report.truncatedScans.includes(scan)
+    rep.truncatedScans.length < MAX_TRUNCATED_SCANS &&
+    !rep.truncatedScans.includes(scan)
   ) {
-    report.truncatedScans.push(scan);
+    rep.truncatedScans.push(scan);
   }
 }
-
-function addError(report: ReconciliationReport, message: string): void {
-  if (report.errors.length < MAX_ERRORS) {
-    report.errors.push(message);
-    return;
-  }
-  markTruncated(report, "errors");
+function addError(rep: Report, message: string): void {
+  if (rep.errors.length < MAX_ERRORS) rep.errors.push(message);
+  else markTruncated(rep, "errors");
 }
-
 async function recordAudit(
   ctx: Pick<MutationCtx, "db">,
-  report: ReconciliationReport,
+  rep: Report,
   record: {
     organizationId?: Id<"organizations">;
     action: string;
@@ -878,1221 +484,1043 @@ async function recordAudit(
   },
 ): Promise<void> {
   await writeAudit(ctx, record);
-  report.auditsWritten += 1;
+  rep.auditsWritten += 1;
 }
-
-function clearPaymentState(cursor: ReconciliationCursor): void {
-  delete cursor.paymentBookingId;
-  delete cursor.paymentCursor;
-  delete cursor.paymentSum;
-  delete cursor.paymentSnapshotTotalPaid;
+async function auditTarget(
+  ctx: Pick<MutationCtx, "db">,
+  rep: Report,
+  opts: Opts,
+  kind: ExpectedKind,
+  orgId: Id<"organizations">,
+  targetId: string,
+  repaired: boolean,
+  details: string,
+): Promise<void> {
+  if (!opts.fix) return;
+  await recordAudit(ctx, rep, {
+    organizationId: orgId,
+    action: `reconciliation.${ACTION[kind]}${repaired ? "Repaired" : "Unresolved"}`,
+    targetType: targetOf(kind),
+    targetId,
+    details,
+  });
 }
-
-function cloneCursor(
-  cursor: ReconciliationCursor | undefined,
-): ReconciliationCursor {
-  if (cursor === undefined) return {};
-  return {
-    ...cursor,
-    ...(cursor.organizationQueue !== undefined
-      ? { organizationQueue: [...cursor.organizationQueue] }
-      : {}),
-    ...(cursor.stages !== undefined ? { stages: [...cursor.stages] } : {}),
-    ...(cursor.bookingQueue !== undefined
-      ? { bookingQueue: [...cursor.bookingQueue] }
-      : {}),
-  };
+async function settleExpected(
+  ctx: Pick<MutationCtx, "db">,
+  rep: Report,
+  opts: Opts,
+  kind: ExpectedKind,
+  orgId: Id<"organizations">,
+  targetId: string,
+  actual: number,
+  expected: number,
+  label: string,
+  repair: () => Promise<{ repaired: boolean }>,
+): Promise<void> {
+  const driftKey = `${kind}Drift` as const;
+  const unresolvedKey = `${kind}Unresolved` as const;
+  const tag = labelOf(kind);
+  const invalid = !Number.isSafeInteger(expected)
+    ? `expected ${label} is not a safe integer`
+    : expected < 0
+      ? `expected ${label} is negative (${expected})`
+      : null;
+  if (invalid !== null) {
+    rep[driftKey] += 1;
+    rep[unresolvedKey] += 1;
+    addError(rep, `${tag} ${targetId}: ${invalid}`);
+    await auditTarget(
+      ctx,
+      rep,
+      opts,
+      kind,
+      orgId,
+      targetId,
+      false,
+      `${invalid} actual=${actual} at=${opts.now}`,
+    );
+    return;
+  }
+  if (actual === expected) return;
+  rep[driftKey] += 1;
+  if (!opts.fix) return;
+  try {
+    const r = await repair();
+    if (!r.repaired) return;
+    rep[`${ACTION[kind]}Repaired`] += 1;
+    await auditTarget(
+      ctx,
+      rep,
+      opts,
+      kind,
+      orgId,
+      targetId,
+      true,
+      `actual=${actual} expected=${expected} at=${opts.now}`,
+    );
+  } catch (error) {
+    const message = errMsg(error);
+    rep[unresolvedKey] += 1;
+    addError(rep, `${tag} ${targetId}: ${message}`);
+    await auditTarget(
+      ctx,
+      rep,
+      opts,
+      kind,
+      orgId,
+      targetId,
+      false,
+      `${message} actual=${actual} expected=${expected} at=${opts.now}`,
+    );
+  }
 }
-
-function cursorHasPendingWork(cursor: ReconciliationCursor): boolean {
-  return (
-    cursor.phase !== undefined ||
-    cursor.organizationsCursor !== undefined ||
-    cursor.organizationsDone !== undefined ||
-    (cursor.organizationQueue !== undefined &&
-      cursor.organizationQueue.length > 0) ||
-    cursor.organizationId !== undefined ||
-    (cursor.stages !== undefined && cursor.stages.length > 0) ||
-    cursor.stageCursor !== undefined ||
-    (cursor.bookingQueue !== undefined && cursor.bookingQueue.length > 0) ||
-    cursor.paymentBookingId !== undefined ||
-    cursor.paymentCursor !== undefined ||
-    cursor.paymentSum !== undefined ||
-    cursor.paymentSnapshotTotalPaid !== undefined ||
-    cursor.claimsCursor !== undefined
+async function recordFailure(
+  ctx: Pick<MutationCtx, "db">,
+  rep: Report,
+  opts: Opts,
+  kind: ExpectedKind,
+  orgId: Id<"organizations">,
+  targetId: string,
+  error: unknown,
+  truncScan?: string,
+  truncMatch?: string,
+): Promise<void> {
+  const message = errMsg(error);
+  rep[`${kind}Drift`] += 1;
+  rep[`${kind}Unresolved`] += 1;
+  if (truncScan !== undefined && message.includes(truncMatch ?? "")) {
+    markTruncated(rep, truncScan);
+  }
+  addError(rep, `${labelOf(kind)} ${targetId}: ${message}`);
+  await auditTarget(
+    ctx,
+    rep,
+    opts,
+    kind,
+    orgId,
+    targetId,
+    false,
+    `unresolved ${message} at=${opts.now}`,
   );
 }
-
+function clearPayment(c: Cursor): void {
+  delete c.paymentBookingId;
+  delete c.paymentCursor;
+  delete c.paymentSum;
+  delete c.paymentSnapshotTotalPaid;
+}
+function clearOrg(c: Cursor): void {
+  delete c.organizationId;
+  delete c.stages;
+  delete c.stageCursor;
+  delete c.bookingQueue;
+  clearPayment(c);
+}
+function cloneCursor(c: Cursor | undefined): Cursor {
+  if (c === undefined) return {};
+  return {
+    ...c,
+    ...(c.organizationQueue && {
+      organizationQueue: [...c.organizationQueue],
+    }),
+    ...(c.stages && { stages: [...c.stages] }),
+    ...(c.bookingQueue && { bookingQueue: [...c.bookingQueue] }),
+  };
+}
+const cursorPending = (c: Cursor): boolean =>
+  Object.values(c).some(
+    (v) => v !== undefined && (!Array.isArray(v) || v.length > 0),
+  );
+async function loadQueue<Row extends { _id: string }>(
+  ctx: MutationCtx,
+  rep: Report,
+  b: Bud,
+  state: { queue: Array<Row["_id"]>; pageCursor?: string },
+  args: {
+    limit: number;
+    marker: string;
+    fetch: (a: { limit: number; cursor?: string }) => Promise<Chunk<Row>>;
+    encode: (q: Array<Row["_id"]>, pc?: string) => string;
+  },
+): Promise<{ map: Map<Row["_id"], Row>; outcome?: Outcome }> {
+  const fetched = await fetchRows(ctx, b, {
+    limit: args.limit,
+    ...(state.pageCursor !== undefined ? { cursor: state.pageCursor } : {}),
+    fetch: args.fetch,
+  });
+  if (fetched.exhausted) markTruncated(rep, "workBudget");
+  if (fetched.truncated) markTruncated(rep, args.marker);
+  state.pageCursor = fetched.cursor;
+  state.queue = fetched.rows.map((r) => r._id);
+  const map = new Map<Row["_id"], Row>(
+    fetched.rows.map((r) => [r._id, r] as const),
+  );
+  if (state.queue.length > 0) return { map };
+  if (fetched.exhausted) return { map, outcome: { status: "deferred" } };
+  if (state.pageCursor !== undefined) {
+    return {
+      map,
+      outcome: {
+        status: "continue",
+        nextCursor: args.encode([], state.pageCursor),
+      },
+    };
+  }
+  return { map, outcome: { status: "done" } };
+}
 async function reconcileMaterialsPage(
   ctx: MutationCtx,
-  organizationId: Id<"organizations">,
-  report: ReconciliationReport,
-  options: ReconciliationOptions,
-  cursor: string | undefined,
-  budget: ReconciliationBudget,
-): Promise<StagePageOutcome> {
-  const state = decodeMaterialStageCursor(ctx, cursor);
-  const prefetched = new Map<Id<"catalogMaterials">, Doc<"catalogMaterials">>();
-
+  orgId: Id<"organizations">,
+  rep: Report,
+  opts: Opts,
+  rawCursor: string | undefined,
+  b: Bud,
+): Promise<Outcome> {
+  const decoded = decodeQueue(
+    ctx,
+    rawCursor,
+    MAT_KIND,
+    "material",
+    "catalogMaterials",
+  );
+  const state: MatState = { queue: decoded.q, pageCursor: decoded.pc };
+  let map = new Map<Id<"catalogMaterials">, Doc<"catalogMaterials">>();
   if (state.queue.length === 0) {
-    const pageLimit = Math.min(
-      options.limit,
-      MAX_RECONCILIATION_MATERIAL_PAGE_SIZE,
-    );
-    if (!canAffordReads(budget, pageLimit + 1 + MAX_MATERIAL_ITEM_READS)) {
-      markTruncated(report, "workBudget");
+    const limit = Math.min(opts.limit, MAX_RECONCILIATION_MATERIAL_PAGE_SIZE);
+    if (!canR(b, limit + 1 + MAX_MATERIAL_ITEM_READS)) {
+      markTruncated(rep, "workBudget");
       return { status: "deferred" };
     }
-    const fetched = await fetchAccumulatedPageRows(ctx, budget, {
-      pageLimit,
-      ...(state.pageCursor !== undefined
-        ? { initialCursor: state.pageCursor }
-        : {}),
-      fetchChunk: ({ limit, cursor }) =>
-        listMaterialDocsPage(ctx, {
-          organizationId,
-          limit,
-          ...(cursor !== undefined ? { cursor } : {}),
-        }),
-    });
-    if (fetched.budgetExhausted) markTruncated(report, "workBudget");
-    if (fetched.truncated) markTruncated(report, "materials");
-    state.pageCursor = fetched.cursor;
-    state.queue = fetched.rows.map((material) => material._id);
-    for (const material of fetched.rows) prefetched.set(material._id, material);
-    if (state.queue.length === 0) {
-      if (fetched.budgetExhausted) return { status: "deferred" };
-      if (state.pageCursor !== undefined) {
-        return {
-          status: "continue",
-          nextCursor: encodeMaterialStageCursor({
-            queue: [],
-            pageCursor: state.pageCursor,
+    const loaded = await loadQueue<Doc<"catalogMaterials">>(
+      ctx,
+      rep,
+      b,
+      state,
+      {
+        limit,
+        marker: "materials",
+        fetch: ({ limit: l, cursor }) =>
+          listMaterialDocsPage(ctx, {
+            organizationId: orgId,
+            limit: l,
+            ...(cursor !== undefined ? { cursor } : {}),
           }),
-        };
-      }
-      return { status: "done" };
-    }
+        encode: (q, pc) => encodeQueue(MAT_KIND, q, pc),
+      },
+    );
+    map = loaded.map;
+    if (loaded.outcome !== undefined) return loaded.outcome;
   }
-
-  let processed = 0;
-  while (processed < state.queue.length) {
-    if (
-      !canAffordReads(budget, MAX_MATERIAL_ITEM_READS) ||
-      !canAffordBytes(budget, MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES)
-    ) {
-      markTruncated(report, "workBudget");
+  while (state.queue.length > 0) {
+    if (!canR(b, MAX_MATERIAL_ITEM_READS) || !canB(b, MAX_DOC_BYTES)) {
+      markTruncated(rep, "workBudget");
       return {
         status: "continue",
-        nextCursor: encodeMaterialStageCursor({
-          ...(state.pageCursor !== undefined
-            ? { pageCursor: state.pageCursor }
-            : {}),
-          queue: state.queue.slice(processed),
-        }),
+        nextCursor: encodeQueue(MAT_KIND, state.queue, state.pageCursor),
       };
     }
-    const materialId = state.queue[processed];
-    processed += 1;
-    if (materialId === undefined) continue;
-    let material = prefetched.get(materialId);
-    if (material === undefined) {
-      const beforeLoad = await snapshotTransactionReads(ctx);
+    const id = state.queue.shift();
+    if (id === undefined) continue;
+    let mat = map.get(id);
+    if (mat === undefined) {
+      const before = await snap(ctx);
       const loaded = await getMaterialById(ctx, {
-        organizationId,
-        materialId,
+        organizationId: orgId,
+        materialId: id,
       });
-      await settleBudgetedRead(ctx, beforeLoad, budget, {
-        reads: 1,
-        bytes: loaded !== null ? estimateDocumentReadBytes(loaded) : 0,
-        bytesWhenUnmeasured:
-          loaded !== null ? MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES : 0,
-      });
+      await settleRead(
+        ctx,
+        before,
+        b,
+        1,
+        loaded !== null ? estimateDocumentReadBytes(loaded) : 0,
+        loaded !== null ? MAX_DOC_BYTES : 0,
+      );
       if (loaded === null) continue;
-      material = loaded;
+      mat = loaded;
     }
-
-    report.materialsChecked += 1;
+    rep.materialsChecked += 1;
+    let scanned = 0;
     let expected: number;
-    let scannedRows = 0;
-    const beforeLedger = await snapshotTransactionReads(ctx);
+    const before = await snap(ctx);
     try {
       const stats = await sumStockMovementsForMaterialWithStats(ctx, {
-        materialId: material._id,
-        organizationId,
-        onScanned: (scanned) => {
-          scannedRows += scanned;
-          spendReads(budget, scanned);
+        materialId: mat._id,
+        organizationId: orgId,
+        onScanned: (n) => {
+          scanned += n;
+          spendR(b, n);
         },
       });
-      await chargeMeasuredByteDelta(ctx, beforeLedger, budget, scannedRows);
       expected = stats.total;
     } catch (error) {
-      await chargeMeasuredByteDelta(ctx, beforeLedger, budget, scannedRows);
-      const message = errorMessage(error);
-      report.stockDrift += 1;
-      report.stockUnresolved += 1;
-      if (message.includes("Too many stock movements")) {
-        markTruncated(report, "stockLedger");
-      }
-      addError(report, `material ${material._id}: ${message}`);
-      if (options.fix) {
-        await recordAudit(ctx, report, {
-          organizationId,
-          action: "reconciliation.stockUnresolved",
-          targetType: "catalogMaterial",
-          targetId: material._id,
-          details: `unresolved ${message} at=${options.now}`,
-        });
-      }
+      await chargeBytes(ctx, before, b, scanned);
+      await recordFailure(
+        ctx,
+        rep,
+        opts,
+        "stock",
+        orgId,
+        mat._id,
+        error,
+        "stockLedger",
+        "Too many stock movements",
+      );
       continue;
     }
-
-    if (!Number.isSafeInteger(expected) || expected < 0) {
-      const reason = !Number.isSafeInteger(expected)
-        ? "expected stock is not a safe integer"
-        : `expected stock is negative (${expected})`;
-      await recordInvalidExpected(ctx, report, options, {
-        kind: "stock",
-        organizationId,
-        targetId: material._id,
-        reason,
-        actual: material.currentStockMilli,
-      });
-      continue;
-    }
-
-    const actual = material.currentStockMilli;
-    if (actual === expected) continue;
-
-    report.stockDrift += 1;
-    if (!options.fix) continue;
-
-    await repairWithAudit(ctx, report, options, {
-      kind: "stock",
-      organizationId,
-      targetId: material._id,
-      actual,
+    await chargeBytes(ctx, before, b, scanned);
+    await settleExpected(
+      ctx,
+      rep,
+      opts,
+      "stock",
+      orgId,
+      mat._id,
+      mat.currentStockMilli,
       expected,
-      repair: () =>
+      "stock",
+      () =>
         repairMaterialStockCache(ctx, {
-          organizationId,
-          materialId: material._id,
+          organizationId: orgId,
+          materialId: mat._id,
           expectedStockMilli: expected,
         }),
-    });
+    );
   }
-
   if (state.pageCursor !== undefined) {
     return {
       status: "continue",
-      nextCursor: encodeMaterialStageCursor({
-        queue: [],
-        pageCursor: state.pageCursor,
-      }),
+      nextCursor: encodeQueue(MAT_KIND, [], state.pageCursor),
     };
   }
   return { status: "done" };
 }
-
+type SeatOutcome = {
+  status: "complete" | "paused" | "error";
+  index: number;
+  cursor?: string;
+  count: number;
+  error?: unknown;
+};
+async function scanSeats(
+  ctx: MutationCtx,
+  b: Bud,
+  occurrenceId: Id<"occurrences">,
+  initial: { index: number; cursor?: string; count: number },
+): Promise<SeatOutcome> {
+  let index = initial.index;
+  let cursor = initial.cursor;
+  let count = initial.count;
+  try {
+    while (index < SEAT_HOLDING.length) {
+      const fit = Math.floor(b.bytes / MAX_REG_BYTES) - 1;
+      if (fit < 1 || !canR(b, 1)) {
+        return { status: "paused", index, cursor, count };
+      }
+      const status = SEAT_HOLDING[index];
+      if (status === undefined) break;
+      const limit = Math.min(fit, MAX_SEAT_CHUNK_ROWS);
+      const before = await snap(ctx);
+      const page = await listRegistrationDocsPageByOccurrenceStatus(ctx, {
+        occurrenceId,
+        status,
+        limit,
+        ...(cursor !== undefined ? { cursor } : {}),
+      });
+      const bytes =
+        estimateRowsReadBytes(page.rows) +
+        (page.truncated ? NESTED_ROW_BYTES : 0);
+      await settleRead(
+        ctx,
+        before,
+        b,
+        Math.max(1, page.rows.length + (page.truncated ? 1 : 0)),
+        bytes,
+        bytes,
+      );
+      count += page.rows.length;
+      if (!page.truncated) {
+        index += 1;
+        cursor = undefined;
+        continue;
+      }
+      if (page.nextCursor === undefined) {
+        throw new ConvexError("Registration pagination missing next cursor");
+      }
+      cursor = page.nextCursor;
+    }
+  } catch (error) {
+    return { status: "error", index, cursor, count, error };
+  }
+  if (index < SEAT_HOLDING.length) {
+    return { status: "paused", index, cursor, count };
+  }
+  return { status: "complete", index, cursor, count };
+}
 async function reconcileOccurrencesPage(
   ctx: MutationCtx,
-  organizationId: Id<"organizations">,
-  report: ReconciliationReport,
-  options: ReconciliationOptions,
-  cursor: string | undefined,
-  budget: ReconciliationBudget,
-): Promise<StagePageOutcome> {
-  const state = decodeOccurrenceStageCursor(ctx, cursor);
-  const prefetched = new Map<Id<"occurrences">, Doc<"occurrences">>();
-
-  const clearSeatState = (): void => {
+  orgId: Id<"organizations">,
+  rep: Report,
+  opts: Opts,
+  rawCursor: string | undefined,
+  b: Bud,
+): Promise<Outcome> {
+  const state = decodeOccurrenceCursor(ctx, rawCursor);
+  let map = new Map<Id<"occurrences">, Doc<"occurrences">>();
+  const clearSeat = (): void => {
     delete state.seatOccurrenceId;
     delete state.seatStatusIndex;
     delete state.seatCursor;
     delete state.seatCount;
     delete state.seatSnapshotRegisteredCount;
   };
-
   if (state.queue.length === 0) {
-    const pageLimit = Math.min(
-      options.limit,
-      MAX_RECONCILIATION_OCCURRENCE_PAGE_SIZE,
-    );
-    if (
-      !canAffordReads(budget, 1) ||
-      !canAffordBytes(budget, MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES)
-    ) {
-      markTruncated(report, "workBudget");
+    const limit = Math.min(opts.limit, MAX_RECONCILIATION_OCCURRENCE_PAGE_SIZE);
+    if (!canR(b, 1) || !canB(b, MAX_DOC_BYTES)) {
+      markTruncated(rep, "workBudget");
       return { status: "deferred" };
     }
-    const fetched = await fetchAccumulatedPageRows(ctx, budget, {
-      pageLimit,
-      ...(state.pageCursor !== undefined
-        ? { initialCursor: state.pageCursor }
-        : {}),
-      fetchChunk: ({ limit, cursor }) =>
+    const loaded = await loadQueue<Doc<"occurrences">>(ctx, rep, b, state, {
+      limit,
+      marker: "occurrences",
+      fetch: ({ limit: l, cursor }) =>
         listOccurrenceDocsByOrgWindow(ctx, {
-          organizationId,
-          limit,
+          organizationId: orgId,
+          limit: l,
           ...(cursor !== undefined ? { cursor } : {}),
         }),
+      encode: (q, pc) => encodeOccurrenceCursor({ queue: q, pageCursor: pc }),
     });
-    if (fetched.budgetExhausted) markTruncated(report, "workBudget");
-    if (fetched.truncated) markTruncated(report, "occurrences");
-    state.pageCursor = fetched.cursor;
-    state.queue = fetched.rows.map((occurrence) => occurrence._id);
-    for (const occurrence of fetched.rows) {
-      prefetched.set(occurrence._id, occurrence);
-    }
-    if (state.queue.length === 0) {
-      if (fetched.budgetExhausted) return { status: "deferred" };
-      if (state.pageCursor !== undefined) {
-        return {
-          status: "continue",
-          nextCursor: encodeOccurrenceStageCursor({
-            queue: [],
-            pageCursor: state.pageCursor,
-          }),
-        };
-      }
-      return { status: "done" };
-    }
+    map = loaded.map;
+    if (loaded.outcome !== undefined) return loaded.outcome;
   }
-
-  let processed = 0;
-  while (processed < state.queue.length) {
-    const occurrenceId = state.queue[processed];
+  const pause = (
+    occurrenceId: Id<"occurrences">,
+    o: { index: number; cursor?: string; count: number },
+    snapshot?: number,
+  ): Outcome => {
+    state.seatOccurrenceId = occurrenceId;
+    state.seatStatusIndex = o.index;
+    state.seatCursor = o.cursor;
+    state.seatCount = o.count;
+    if (snapshot === undefined) delete state.seatSnapshotRegisteredCount;
+    else state.seatSnapshotRegisteredCount = snapshot;
+    markTruncated(rep, "workBudget");
+    return { status: "continue", nextCursor: encodeOccurrenceCursor(state) };
+  };
+  while (state.queue.length > 0) {
+    const occurrenceId = state.queue[0];
     if (occurrenceId === undefined) {
-      processed += 1;
+      state.queue.shift();
       continue;
     }
-    const resumingSeat = state.seatOccurrenceId === occurrenceId;
-    let statusIndex = resumingSeat
-      ? Math.min(state.seatStatusIndex ?? 0, SEAT_HOLDING.length)
-      : 0;
-    let seatCursor = resumingSeat ? state.seatCursor : undefined;
-    let seatCount = resumingSeat ? (state.seatCount ?? 0) : 0;
-    let seatSnapshot = resumingSeat
-      ? state.seatSnapshotRegisteredCount
-      : undefined;
-    let occurrence = prefetched.get(occurrenceId);
-    if (occurrence === undefined) {
-      if (
-        !canAffordReads(budget, 1) ||
-        !canAffordBytes(budget, MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES)
-      ) {
-        markTruncated(report, "workBudget");
-        return {
-          status: "continue",
-          nextCursor: encodeOccurrenceStageCursor({
-            queue: state.queue.slice(processed),
-            ...(state.pageCursor !== undefined
-              ? { pageCursor: state.pageCursor }
-              : {}),
-            seatOccurrenceId: occurrenceId,
-            seatStatusIndex: statusIndex,
-            ...(seatCursor !== undefined ? { seatCursor } : {}),
-            seatCount,
-          }),
-        };
+    const resuming = state.seatOccurrenceId === occurrenceId;
+    const seat = {
+      index: resuming
+        ? Math.min(state.seatStatusIndex ?? 0, SEAT_HOLDING.length)
+        : 0,
+      cursor: resuming ? state.seatCursor : undefined,
+      count: resuming ? (state.seatCount ?? 0) : 0,
+    };
+    let snapshot = resuming ? state.seatSnapshotRegisteredCount : undefined;
+    let occ = map.get(occurrenceId);
+    if (occ === undefined) {
+      if (!canR(b, 1) || !canB(b, MAX_DOC_BYTES)) {
+        return pause(occurrenceId, seat);
       }
-      const beforeLoad = await snapshotTransactionReads(ctx);
+      const before = await snap(ctx);
       const loaded = await getOccurrenceById(ctx, {
-        organizationId,
+        organizationId: orgId,
         occurrenceId,
       });
-      await settleBudgetedRead(ctx, beforeLoad, budget, {
-        reads: 1,
-        bytes: loaded !== null ? estimateDocumentReadBytes(loaded) : 0,
-        bytesWhenUnmeasured:
-          loaded !== null ? MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES : 0,
-      });
+      await settleRead(
+        ctx,
+        before,
+        b,
+        1,
+        loaded !== null ? estimateDocumentReadBytes(loaded) : 0,
+        loaded !== null ? MAX_DOC_BYTES : 0,
+      );
       if (loaded === null) {
-        clearSeatState();
-        processed += 1;
+        clearSeat();
+        state.queue.shift();
         continue;
       }
-      occurrence = loaded;
+      occ = loaded;
     }
     if (
-      resumingSeat &&
-      seatSnapshot !== undefined &&
-      occurrence.registeredCount !== seatSnapshot
+      resuming &&
+      snapshot !== undefined &&
+      occ.registeredCount !== snapshot
     ) {
-      // The occurrence changed across chunk transactions; discard the mixed
-      // partial count and restart cleanly from the current snapshot.
-      clearSeatState();
-      prefetched.set(occurrenceId, occurrence);
+      clearSeat();
+      map.set(occurrenceId, occ);
       continue;
     }
-    if (!resumingSeat || seatSnapshot === undefined) {
-      seatSnapshot = occurrence.registeredCount;
+    if (!resuming || snapshot === undefined) snapshot = occ.registeredCount;
+    const outcome = await scanSeats(ctx, b, occurrenceId, seat);
+    if (outcome.status === "paused") {
+      return pause(occurrenceId, outcome, snapshot);
     }
-
-    const pauseSeatScan = (): StagePageOutcome => {
-      markTruncated(report, "workBudget");
-      return {
-        status: "continue",
-        nextCursor: encodeOccurrenceStageCursor({
-          queue: state.queue.slice(processed),
-          ...(state.pageCursor !== undefined
-            ? { pageCursor: state.pageCursor }
-            : {}),
-          seatOccurrenceId: occurrenceId,
-          seatStatusIndex: statusIndex,
-          ...(seatCursor !== undefined ? { seatCursor } : {}),
-          seatCount,
-          seatSnapshotRegisteredCount: seatSnapshot,
-        }),
-      };
-    };
-
-    let scanError: unknown = null;
-    try {
-      while (statusIndex < SEAT_HOLDING.length) {
-        const affordableDocs =
-          Math.floor(
-            budget.bytesRemaining / MAX_REGISTRATION_DOC_READ_BYTES_ESTIMATE,
-          ) - 1;
-        if (affordableDocs < 1 || !canAffordReads(budget, 1)) {
-          return pauseSeatScan();
-        }
-        const status = SEAT_HOLDING[statusIndex];
-        if (status === undefined) break;
-        const chunkLimit = Math.min(
-          affordableDocs,
-          MAX_RECONCILIATION_SEAT_CHUNK_ROWS,
-        );
-        const beforeChunk = await snapshotTransactionReads(ctx);
-        const page = await listRegistrationDocsPageByOccurrenceStatus(ctx, {
-          occurrenceId: occurrence._id,
-          status,
-          limit: chunkLimit,
-          ...(seatCursor !== undefined ? { cursor: seatCursor } : {}),
-        });
-        const scanned = Math.max(
-          1,
-          page.rows.length + (page.truncated ? 1 : 0),
-        );
-        // Returned rows are estimated from actual payload; the single
-        // look-ahead row not returned is covered by the 2 MiB transaction
-        // headroom and charged on the next page.
-        const fallbackBytes =
-          estimateRowsReadBytes(page.rows) +
-          (page.truncated ? NESTED_SCAN_ROW_FALLBACK_BYTES : 0);
-        await settleBudgetedRead(ctx, beforeChunk, budget, {
-          reads: scanned,
-          bytes: fallbackBytes,
-          bytesWhenUnmeasured: fallbackBytes,
-        });
-        seatCount += page.rows.length;
-        if (page.truncated) {
-          if (page.nextCursor === undefined) {
-            throw new ConvexError(
-              "Registration pagination missing next cursor",
-            );
-          }
-          seatCursor = page.nextCursor;
-        } else {
-          statusIndex += 1;
-          seatCursor = undefined;
-        }
-      }
-    } catch (error) {
-      scanError = error;
-    }
-    if (scanError !== null) {
-      const message = errorMessage(scanError);
-      report.occurrencesChecked += 1;
-      report.seatDrift += 1;
-      report.seatUnresolved += 1;
-      if (message.includes("Too many registrations")) {
-        markTruncated(report, "registrations");
-      }
-      addError(report, `occurrence ${occurrence._id}: ${message}`);
-      if (options.fix) {
-        await recordAudit(ctx, report, {
-          organizationId,
-          action: "reconciliation.seatsUnresolved",
-          targetType: "occurrence",
-          targetId: occurrence._id,
-          details: `unresolved ${message} at=${options.now}`,
-        });
-      }
-      clearSeatState();
-      processed += 1;
+    if (outcome.status === "error") {
+      rep.occurrencesChecked += 1;
+      await recordFailure(
+        ctx,
+        rep,
+        opts,
+        "seat",
+        orgId,
+        occurrenceId,
+        outcome.error,
+        "registrations",
+        "Too many registrations",
+      );
+      clearSeat();
+      state.queue.shift();
       continue;
     }
-    if (statusIndex < SEAT_HOLDING.length) return pauseSeatScan();
-
-    clearSeatState();
-    report.occurrencesChecked += 1;
-    const expected = seatCount;
-    if (!Number.isSafeInteger(expected) || expected < 0) {
-      const reason = !Number.isSafeInteger(expected)
-        ? "expected seat count is not a safe integer"
-        : `expected seat count is negative (${expected})`;
-      await recordInvalidExpected(ctx, report, options, {
-        kind: "seat",
-        organizationId,
-        targetId: occurrence._id,
-        reason,
-        actual: occurrence.registeredCount,
-      });
-      processed += 1;
-      continue;
-    }
-
-    const actual = occurrence.registeredCount;
-    if (actual === expected) {
-      processed += 1;
-      continue;
-    }
-
-    report.seatDrift += 1;
-    if (!options.fix) {
-      processed += 1;
-      continue;
-    }
-
-    await repairWithAudit(ctx, report, options, {
-      kind: "seat",
-      organizationId,
-      targetId: occurrence._id,
-      actual,
+    clearSeat();
+    rep.occurrencesChecked += 1;
+    const expected = outcome.count;
+    await settleExpected(
+      ctx,
+      rep,
+      opts,
+      "seat",
+      orgId,
+      occurrenceId,
+      occ.registeredCount,
       expected,
-      repair: () =>
+      "seat count",
+      () =>
         repairOccurrenceRegisteredCount(ctx, {
-          organizationId,
-          occurrenceId: occurrence._id,
+          organizationId: orgId,
+          occurrenceId,
           expectedRegisteredCount: expected,
         }),
-    });
-    processed += 1;
+    );
+    state.queue.shift();
   }
-
   if (state.pageCursor !== undefined) {
-    return {
-      status: "continue",
-      nextCursor: encodeOccurrenceStageCursor({
-        queue: [],
-        pageCursor: state.pageCursor,
-      }),
-    };
+    return { status: "continue", nextCursor: encodeOccurrenceCursor(state) };
   }
   return { status: "done" };
 }
-
-interface PaymentScanInitialState {
+function persistPayment(
+  c: Cursor,
+  bookingId: Id<"bookings">,
+  snapshotTotal: number,
+  cursor: string | undefined,
+  sum: number,
+  reverify: boolean,
+): void {
+  c.paymentBookingId = bookingId;
+  const encoded = encodePaymentCursor(cursor, reverify);
+  if (encoded !== undefined) c.paymentCursor = encoded;
+  else delete c.paymentCursor;
+  c.paymentSum = sum;
+  c.paymentSnapshotTotalPaid = snapshotTotal;
+}
+type PayResult = {
+  status: "complete" | "paused" | "error";
   cursor?: string;
   sum: number;
   reverify: boolean;
-}
-
-type PaymentScanOutcome =
-  | { status: "complete"; sum: number; reverify: boolean }
-  | {
-      status: "paused";
-      cursor?: string;
-      sum: number;
-      reverify: boolean;
-    }
-  | {
-      status: "error";
-      error: unknown;
-      cursor?: string;
-      sum: number;
-      reverify: boolean;
-    };
-
-function persistPaymentScanState(
-  cursor: ReconciliationCursor,
-  bookingId: Id<"bookings">,
-  bookingTotalPaidCents: number,
-  state: PaymentScanInitialState,
-): void {
-  cursor.paymentBookingId = bookingId;
-  const encoded = encodePaymentCursorState({
-    ...(state.cursor !== undefined ? { cursor: state.cursor } : {}),
-    reverify: state.reverify,
-  });
-  if (encoded !== undefined) {
-    cursor.paymentCursor = encoded;
-  } else {
-    delete cursor.paymentCursor;
-  }
-  cursor.paymentSum = state.sum;
-  cursor.paymentSnapshotTotalPaid = bookingTotalPaidCents;
-}
-
-/**
- * Budgeted paginated payment-ledger scan for one booking. Logical pages keep
- * the configured row cap, while each underlying query is additionally chunked
- * to the remaining byte budget using the 1 MiB document ceiling reservation.
- * Raw scanned rows include foreign-organization rows and lookahead rows.
- * Returns a resumable paused state (cursor + partial sum + reverify flag)
- * whenever the page/row/byte budget is exhausted, or a complete sum only once
- * every page has been read inside the budget.
- */
-async function scanBookingPaymentsWithBudget(
+  error?: unknown;
+};
+async function scanPayments(
   ctx: MutationCtx,
-  budget: ReconciliationBudget,
-  options: ReconciliationOptions,
-  organizationId: Id<"organizations">,
+  b: Bud,
+  opts: Opts,
+  orgId: Id<"organizations">,
   bookingId: Id<"bookings">,
-  initial: PaymentScanInitialState,
-): Promise<PaymentScanOutcome> {
-  const paymentPageLimit = Math.min(
-    options.limit,
-    MAX_RECONCILIATION_BOOKING_PAGE_SIZE,
-  );
-  let paymentCursor = initial.cursor;
-  let accumulated = initial.sum;
+  initial: { cursor?: string; sum: number; reverify: boolean },
+): Promise<PayResult> {
+  const limit = Math.min(opts.limit, MAX_RECONCILIATION_BOOKING_PAGE_SIZE);
+  let cursor = initial.cursor;
+  let sum = initial.sum;
   const reverify = initial.reverify;
-  let rawConsumedInLogicalPage = 0;
+  let consumed = 0;
+  const paused = (): PayResult => ({
+    status: "paused",
+    cursor,
+    sum,
+    reverify,
+  });
+  const failed = (error: unknown): PayResult => ({
+    status: "error",
+    error,
+    cursor,
+    sum,
+    reverify,
+  });
   for (;;) {
-    if (rawConsumedInLogicalPage === 0 && budget.pagesRemaining <= 0) {
-      return {
-        status: "paused",
-        ...(paymentCursor !== undefined ? { cursor: paymentCursor } : {}),
-        sum: accumulated,
-        reverify,
-      };
-    }
-    const chunkLimit = maxRowsAffordableForChunk(
-      budget,
-      paymentPageLimit - rawConsumedInLogicalPage,
-    );
-    if (chunkLimit < 1 || !canAffordReads(budget, chunkLimit + 1)) {
-      return {
-        status: "paused",
-        ...(paymentCursor !== undefined ? { cursor: paymentCursor } : {}),
-        sum: accumulated,
-        reverify,
-      };
-    }
-    if (rawConsumedInLogicalPage === 0) {
-      budget.pagesRemaining -= 1;
-    }
+    if (consumed === 0 && b.pages <= 0) return paused();
+    const lim = maxRows(b, limit - consumed);
+    if (lim < 1 || !canR(b, lim + 1)) return paused();
+    if (consumed === 0) b.pages -= 1;
     try {
-      const page = await fetchChunkWithinBudget(
-        ctx,
-        budget,
-        chunkLimit,
-        (limit) =>
-          listPaymentDocsPageByBookingWithStats(ctx, {
-            organizationId,
-            bookingId,
-            limit,
-            ...(paymentCursor !== undefined ? { cursor: paymentCursor } : {}),
-          }),
+      const page = await fetchChunk(ctx, b, lim, (l) =>
+        listPaymentDocsPageByBookingWithStats(ctx, {
+          organizationId: orgId,
+          bookingId,
+          limit: l,
+          ...(cursor !== undefined ? { cursor } : {}),
+        }),
       );
-      if (page === null) {
-        return {
-          status: "paused",
-          ...(paymentCursor !== undefined ? { cursor: paymentCursor } : {}),
-          sum: accumulated,
-          reverify,
-        };
+      if (page === null) return paused();
+      sum += sumRecordedPayments(page.rows);
+      if (!page.truncated) return { status: "complete", sum, reverify };
+      if (page.nextCursor === undefined) {
+        return failed(
+          new ConvexError("Payment pagination missing next cursor"),
+        );
       }
-      accumulated += sumRecordedPayments(page.rows);
-      if (page.truncated) {
-        if (page.nextCursor === undefined) {
-          return {
-            status: "error",
-            error: new ConvexError("Payment pagination missing next cursor"),
-            ...(paymentCursor !== undefined ? { cursor: paymentCursor } : {}),
-            sum: accumulated,
-            reverify,
-          };
-        }
-        paymentCursor = page.nextCursor;
-        rawConsumedInLogicalPage += chunkLimit;
-        if (rawConsumedInLogicalPage >= paymentPageLimit) {
-          rawConsumedInLogicalPage = 0;
-        }
-        continue;
-      }
-      return { status: "complete", sum: accumulated, reverify };
+      cursor = page.nextCursor;
+      consumed += lim;
+      if (consumed >= limit) consumed = 0;
     } catch (error) {
-      return {
-        status: "error",
-        error,
-        ...(paymentCursor !== undefined ? { cursor: paymentCursor } : {}),
-        sum: accumulated,
-        reverify,
-      };
+      return failed(error);
     }
   }
 }
-
-async function reconcileBookingsStagePage(
+async function reconcileBookingsPage(
   ctx: MutationCtx,
-  organizationId: Id<"organizations">,
-  report: ReconciliationReport,
-  options: ReconciliationOptions,
-  cursor: ReconciliationCursor,
-  budget: ReconciliationBudget,
-): Promise<StagePageOutcome> {
+  orgId: Id<"organizations">,
+  rep: Report,
+  opts: Opts,
+  c: Cursor,
+  b: Bud,
+): Promise<Outcome> {
   if (
-    cursor.paymentBookingId === undefined &&
-    (cursor.bookingQueue === undefined || cursor.bookingQueue.length === 0)
+    c.paymentBookingId === undefined &&
+    (c.bookingQueue === undefined || c.bookingQueue.length === 0)
   ) {
-    if (budget.pagesRemaining <= 0) {
-      markTruncated(report, "workBudget");
+    if (b.pages <= 0) {
+      markTruncated(rep, "workBudget");
       return { status: "deferred" };
     }
-    const pageLimit = Math.min(
-      options.limit,
-      MAX_RECONCILIATION_BOOKING_PAGE_SIZE,
-    );
-    const firstChunkLimit = maxRowsAffordableForChunk(budget, pageLimit);
-    if (firstChunkLimit < 1 || !canAffordReads(budget, firstChunkLimit + 1)) {
-      markTruncated(report, "workBudget");
+    const limit = Math.min(opts.limit, MAX_RECONCILIATION_BOOKING_PAGE_SIZE);
+    const first = maxRows(b, limit);
+    if (first < 1 || !canR(b, first + 1)) {
+      markTruncated(rep, "workBudget");
       return { status: "deferred" };
     }
-    budget.pagesRemaining -= 1;
-    const fetched = await fetchAccumulatedPageRows(ctx, budget, {
-      pageLimit,
-      ...(cursor.stageCursor !== undefined
-        ? { initialCursor: cursor.stageCursor }
-        : {}),
-      fetchChunk: ({ limit, cursor: pageCursor }) =>
+    b.pages -= 1;
+    const fetched = await fetchRows(ctx, b, {
+      limit,
+      ...(c.stageCursor !== undefined ? { cursor: c.stageCursor } : {}),
+      fetch: ({ limit: l, cursor }) =>
         listBookingDocsByOrgWithStats(ctx, {
-          organizationId,
-          limit,
-          ...(pageCursor !== undefined ? { cursor: pageCursor } : {}),
+          organizationId: orgId,
+          limit: l,
+          ...(cursor !== undefined ? { cursor } : {}),
         }),
     });
-    if (fetched.budgetExhausted) markTruncated(report, "workBudget");
+    if (fetched.exhausted) markTruncated(rep, "workBudget");
     if (fetched.truncated) {
-      markTruncated(report, "bookings");
-      if (fetched.cursor !== undefined) {
-        cursor.stageCursor = fetched.cursor;
-      } else {
+      markTruncated(rep, "bookings");
+      if (fetched.cursor === undefined) {
         throw new Error("Reconciliation bookings pagination missing cursor");
       }
+      c.stageCursor = fetched.cursor;
     } else {
-      delete cursor.stageCursor;
+      delete c.stageCursor;
     }
-    cursor.bookingQueue = fetched.rows.map((booking) => booking._id);
-    if (cursor.bookingQueue.length === 0) {
-      delete cursor.bookingQueue;
-      if (cursor.stageCursor !== undefined) {
-        return { status: "continue", nextCursor: cursor.stageCursor };
+    c.bookingQueue = fetched.rows.map((r) => r._id);
+    if (c.bookingQueue.length === 0) {
+      delete c.bookingQueue;
+      if (c.stageCursor !== undefined) {
+        return { status: "continue", nextCursor: c.stageCursor };
       }
-      if (fetched.budgetExhausted) return { status: "deferred" };
-      return { status: "done" };
+      return fetched.exhausted ? { status: "deferred" } : { status: "done" };
     }
   }
-
   for (;;) {
-    if (cursor.paymentBookingId === undefined) {
-      const queue = cursor.bookingQueue;
+    if (c.paymentBookingId === undefined) {
+      const queue = c.bookingQueue;
       if (queue === undefined || queue.length === 0) {
-        delete cursor.bookingQueue;
+        delete c.bookingQueue;
         break;
       }
-      if (
-        !canAffordReads(budget, 1) ||
-        !canAffordBytes(budget, MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES)
-      ) {
-        markTruncated(report, "workBudget");
+      if (!canR(b, 1) || !canB(b, MAX_DOC_BYTES)) {
+        markTruncated(rep, "workBudget");
         return { status: "deferred" };
       }
-      const nextBookingId = queue.shift();
-      if (nextBookingId === undefined) break;
-      if (queue.length === 0) delete cursor.bookingQueue;
-      cursor.paymentBookingId = nextBookingId;
-      delete cursor.paymentCursor;
-      cursor.paymentSum = 0;
-      delete cursor.paymentSnapshotTotalPaid;
+      const next = queue.shift();
+      if (next === undefined) break;
+      if (queue.length === 0) delete c.bookingQueue;
+      c.paymentBookingId = next;
+      delete c.paymentCursor;
+      c.paymentSum = 0;
+      delete c.paymentSnapshotTotalPaid;
     }
-
-    const bookingId = cursor.paymentBookingId;
-    if (
-      !canAffordReads(budget, 1) ||
-      !canAffordBytes(budget, MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES)
-    ) {
-      markTruncated(report, "workBudget");
+    const bookingId = c.paymentBookingId;
+    if (!canR(b, 1) || !canB(b, MAX_DOC_BYTES)) {
+      markTruncated(rep, "workBudget");
       return { status: "deferred" };
     }
-    const beforeBooking = await snapshotTransactionReads(ctx);
+    const before = await snap(ctx);
     let booking: Doc<"bookings"> | null;
     try {
-      booking = await getBookingById(ctx, { bookingId, organizationId });
+      booking = await getBookingById(ctx, { bookingId, organizationId: orgId });
     } catch (error) {
-      await settleBudgetedRead(ctx, beforeBooking, budget, {
-        reads: 1,
-        bytes: 0,
-        bytesWhenUnmeasured: 0,
-      });
+      await settleRead(ctx, before, b, 1, 0, 0);
       throw error;
     }
-    await settleBudgetedRead(ctx, beforeBooking, budget, {
-      reads: 1,
-      bytes: booking !== null ? estimateDocumentReadBytes(booking) : 0,
-      bytesWhenUnmeasured:
-        booking !== null ? MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES : 0,
-    });
+    await settleRead(
+      ctx,
+      before,
+      b,
+      1,
+      booking !== null ? estimateDocumentReadBytes(booking) : 0,
+      booking !== null ? MAX_DOC_BYTES : 0,
+    );
     if (!booking) {
-      clearPaymentState(cursor);
+      clearPayment(c);
       continue;
     }
-
-    const decodedPaymentState = decodePaymentCursorState(cursor.paymentCursor);
-    let paymentCursor = decodedPaymentState.cursor;
-    let reverify = decodedPaymentState.reverify;
-    let accumulated = cursor.paymentSum ?? 0;
-    let startedFromContinuation = cursor.paymentCursor !== undefined;
-    if (cursor.paymentSnapshotTotalPaid === undefined) {
-      cursor.paymentSnapshotTotalPaid = booking.totalPaidCents;
+    const decoded = decodePaymentCursor(c.paymentCursor);
+    let cursor = decoded.cursor;
+    let reverify = decoded.reverify;
+    let sum = c.paymentSum ?? 0;
+    let continued = c.paymentCursor !== undefined;
+    if (c.paymentSnapshotTotalPaid === undefined) {
+      c.paymentSnapshotTotalPaid = booking.totalPaidCents;
     } else if (
-      startedFromContinuation &&
-      cursor.paymentSnapshotTotalPaid !== booking.totalPaidCents
+      continued &&
+      c.paymentSnapshotTotalPaid !== booking.totalPaidCents
     ) {
-      // A live confirmPayment/voidPayment/refundPayment mutated this booking
-      // between chunks; discard the stale partial sum and restart cleanly.
-      delete cursor.paymentCursor;
-      delete cursor.paymentSum;
-      paymentCursor = undefined;
-      accumulated = 0;
-      cursor.paymentSnapshotTotalPaid = booking.totalPaidCents;
-      startedFromContinuation = false;
+      // Live payment mutation between chunks: discard stale partial sum.
+      delete c.paymentCursor;
+      delete c.paymentSum;
+      cursor = undefined;
+      sum = 0;
+      c.paymentSnapshotTotalPaid = booking.totalPaidCents;
+      continued = false;
       reverify = false;
     }
-
     for (;;) {
-      const outcome = await scanBookingPaymentsWithBudget(
-        ctx,
-        budget,
-        options,
-        organizationId,
-        bookingId,
-        {
-          ...(paymentCursor !== undefined ? { cursor: paymentCursor } : {}),
-          sum: accumulated,
-          reverify,
-        },
-      );
+      const outcome = await scanPayments(ctx, b, opts, orgId, bookingId, {
+        cursor,
+        sum,
+        reverify,
+      });
       if (outcome.status === "paused") {
-        markTruncated(report, "workBudget");
-        persistPaymentScanState(cursor, bookingId, booking.totalPaidCents, {
-          ...(outcome.cursor !== undefined ? { cursor: outcome.cursor } : {}),
-          sum: outcome.sum,
-          reverify: outcome.reverify,
-        });
+        markTruncated(rep, "workBudget");
+        persistPayment(
+          c,
+          bookingId,
+          booking.totalPaidCents,
+          outcome.cursor,
+          outcome.sum,
+          outcome.reverify,
+        );
         return { status: "deferred" };
       }
       if (outcome.status === "error") {
-        report.bookingsChecked += 1;
-        const message = errorMessage(outcome.error);
-        report.paidDrift += 1;
-        report.paidUnresolved += 1;
-        addError(report, `booking ${bookingId}: ${message}`);
-        if (options.fix) {
-          await recordAudit(ctx, report, {
-            organizationId,
-            action: "reconciliation.paidUnresolved",
-            targetType: "booking",
-            targetId: bookingId,
-            details: `unresolved ${message} at=${options.now}`,
-          });
-        }
-        clearPaymentState(cursor);
+        rep.bookingsChecked += 1;
+        await recordFailure(
+          ctx,
+          rep,
+          opts,
+          "paid",
+          orgId,
+          bookingId,
+          outcome.error,
+        );
+        clearPayment(c);
         break;
       }
-
       const actual = booking.totalPaidCents;
-      if (
-        !outcome.reverify &&
-        startedFromContinuation &&
-        actual !== outcome.sum
-      ) {
-        // Never trust a sum accumulated across separate Convex transactions
-        // to report or patch drift: an earlier page could have been mutated in
-        // place between chunks. Restart a budgeted full re-verification scan
-        // instead of streaming the whole ledger outside the budget; if the
-        // budget runs out the pass stays resumable and never patches partial
-        // totals.
-        paymentCursor = undefined;
-        accumulated = 0;
+      if (!outcome.reverify && continued && actual !== outcome.sum) {
+        // Never trust a sum accumulated across transactions; re-verify.
+        cursor = undefined;
+        sum = 0;
         reverify = true;
-        startedFromContinuation = false;
-        delete cursor.paymentCursor;
-        delete cursor.paymentSum;
+        continued = false;
+        delete c.paymentCursor;
+        delete c.paymentSum;
         continue;
       }
-
-      report.bookingsChecked += 1;
+      rep.bookingsChecked += 1;
       const expected = outcome.sum;
-      if (!Number.isSafeInteger(expected) || expected < 0) {
-        const reason = !Number.isSafeInteger(expected)
-          ? "expected paid total is not a safe integer"
-          : `expected paid total is negative (${expected})`;
-        await recordInvalidExpected(ctx, report, options, {
-          kind: "paid",
-          organizationId,
-          targetId: bookingId,
-          reason,
-          actual: booking.totalPaidCents,
-        });
-        clearPaymentState(cursor);
-        break;
-      }
-
-      if (actual === expected) {
-        clearPaymentState(cursor);
-        break;
-      }
-
-      report.paidDrift += 1;
-      if (!options.fix) {
-        clearPaymentState(cursor);
-        break;
-      }
-
-      await repairWithAudit(ctx, report, options, {
-        kind: "paid",
-        organizationId,
-        targetId: bookingId,
+      await settleExpected(
+        ctx,
+        rep,
+        opts,
+        "paid",
+        orgId,
+        bookingId,
         actual,
         expected,
-        repair: () =>
+        "paid total",
+        () =>
           repairBookingTotalPaidCents(ctx, {
-            organizationId,
+            organizationId: orgId,
             bookingId,
             expectedTotalPaidCents: expected,
           }),
-      });
-      clearPaymentState(cursor);
+      );
+      clearPayment(c);
       break;
     }
   }
-
-  if (cursor.stageCursor !== undefined) {
-    markTruncated(report, "bookings");
-    return { status: "continue", nextCursor: cursor.stageCursor };
+  if (c.stageCursor !== undefined) {
+    markTruncated(rep, "bookings");
+    return { status: "continue", nextCursor: c.stageCursor };
   }
   return { status: "done" };
 }
-
-const UNSCOPED_CLAIM_ORG_KEY = "\u0000unscoped";
-
-function recordClaimLivenessUnknown(
-  state: ClaimLivenessState,
+function claimUnknown(
+  state: Claims,
   claim: FileClaimLivenessTarget,
   error?: unknown,
 ): true {
   state.unknown += 1;
-  const key = claim.organizationId ?? UNSCOPED_CLAIM_ORG_KEY;
-  state.unknownByOrg.set(key, (state.unknownByOrg.get(key) ?? 0) + 1);
+  const key = claim.organizationId ?? UNSCOPED_KEY;
+  state.byOrg.set(key, (state.byOrg.get(key) ?? 0) + 1);
   if (error !== undefined) {
     state.errors.push(
-      `claim ${claim._id} (${claim.claimedByType}): ${errorMessage(error)}`,
+      `claim ${claim._id} (${claim.claimedByType}): ${errMsg(error)}`,
     );
   }
   return true;
 }
-
 async function isClaimEntityAlive(
   ctx: MutationCtx,
   claim: FileClaimLivenessTarget,
-  state: ClaimLivenessState,
+  state: Claims,
 ): Promise<boolean> {
-  const markUnknown = (): true => recordClaimLivenessUnknown(state, claim);
-
+  const unknown = (): true => claimUnknown(state, claim);
+  const org = claim.organizationId;
+  const byId = claim.claimedById;
   try {
     switch (claim.claimedByType) {
       case "eventType": {
-        if (!claim.organizationId) return markUnknown();
-        const id = ctx.db.normalizeId("eventTypes", claim.claimedById);
-        if (!id) return false;
+        if (!org) return unknown();
+        const id = ctx.db.normalizeId("eventTypes", byId);
+        if (id === null) return false;
         return (
           (await getEventTypeById(ctx, {
-            organizationId: claim.organizationId,
+            organizationId: org,
             eventTypeId: id,
           })) !== null
         );
       }
       case "catalogResource": {
-        if (!claim.organizationId) return markUnknown();
-        const id = ctx.db.normalizeId("catalogResources", claim.claimedById);
-        if (!id) return false;
+        if (!org) return unknown();
+        const id = ctx.db.normalizeId("catalogResources", byId);
+        if (id === null) return false;
         return (
           (await getResourceById(ctx, {
-            organizationId: claim.organizationId,
+            organizationId: org,
             resourceId: id,
           })) !== null
         );
       }
       case "catalogMaterial": {
-        if (!claim.organizationId) return markUnknown();
-        const id = ctx.db.normalizeId("catalogMaterials", claim.claimedById);
-        if (!id) return false;
+        if (!org) return unknown();
+        const id = ctx.db.normalizeId("catalogMaterials", byId);
+        if (id === null) return false;
         return (
           (await getMaterialById(ctx, {
-            organizationId: claim.organizationId,
+            organizationId: org,
             materialId: id,
           })) !== null
         );
       }
       case "booking": {
-        const id = ctx.db.normalizeId("bookings", claim.claimedById);
-        if (!id) return false;
-        const bookingArgs: {
-          bookingId: Id<"bookings">;
-          organizationId?: Id<"organizations">;
-        } = { bookingId: id };
-        if (claim.organizationId !== undefined) {
-          bookingArgs.organizationId = claim.organizationId;
-        }
-        return (await getBookingById(ctx, bookingArgs)) !== null;
+        const id = ctx.db.normalizeId("bookings", byId);
+        if (id === null) return false;
+        return (
+          (await getBookingById(ctx, {
+            bookingId: id,
+            ...(org !== undefined ? { organizationId: org } : {}),
+          })) !== null
+        );
       }
       case "userProfile": {
-        const id = ctx.db.normalizeId("userProfile", claim.claimedById);
-        if (!id) return false;
+        const id = ctx.db.normalizeId("userProfile", byId);
+        if (id === null) return false;
         const profile = await getProfileById(ctx, id);
-        if (!profile) return false;
-        // Tombstoned profiles (accountDeletedAt set) are dead entities.
-        return profile.accountDeletedAt === undefined;
+        return profile !== null && profile.accountDeletedAt === undefined;
       }
       case "commsMessage": {
-        const id = ctx.db.normalizeId("commsMessages", claim.claimedById);
-        if (!id) return false;
+        const id = ctx.db.normalizeId("commsMessages", byId);
+        if (id === null) return false;
         const message = await getMessageInternal(ctx, { messageId: id });
-        if (!message) return false;
-        if (
-          claim.organizationId !== undefined &&
-          message.organizationId !== claim.organizationId
-        ) {
-          return false;
-        }
-        return true;
+        return (
+          message !== null &&
+          (org === undefined || message.organizationId === org)
+        );
       }
       case "payment": {
-        if (!claim.organizationId) return markUnknown();
-        const id = ctx.db.normalizeId("payments", claim.claimedById);
-        if (!id) return false;
+        if (!org) return unknown();
+        const id = ctx.db.normalizeId("payments", byId);
+        if (id === null) return false;
         return (
           (await getPaymentById(ctx, {
-            organizationId: claim.organizationId,
+            organizationId: org,
             paymentId: id,
           })) !== null
         );
       }
       default:
-        return markUnknown();
+        return unknown();
     }
   } catch (error) {
-    // Liveness could not be established; keep the claim and report it.
-    return recordClaimLivenessUnknown(state, claim, error);
+    return claimUnknown(state, claim, error);
   }
 }
-
-function claimsAuditDetails(args: {
-  adopted: number;
-  deduped: number;
-  removedDeadEntities: number;
-  removedInvalid: number;
-  removedOrphaned: number;
-  recordsUpdated: number;
-  livenessUnknown: number;
-  now: number;
-}): string {
-  return `adopted=${args.adopted} deduped=${args.deduped} removedDead=${args.removedDeadEntities} removedInvalid=${args.removedInvalid} removedOrphaned=${args.removedOrphaned} recordsUpdated=${args.recordsUpdated} livenessUnknown=${args.livenessUnknown} at=${args.now}`;
+const claimChanges = (c: ClaimCounts): number =>
+  c.adopted +
+  c.removedOrphaned +
+  c.removedDeadEntities +
+  c.removedInvalid +
+  c.deduped +
+  c.recordsUpdated;
+async function recordClaimRepair(
+  ctx: Pick<MutationCtx, "db">,
+  rep: Report,
+  opts: Opts,
+  orgId: Id<"organizations"> | undefined,
+  targetId: string,
+  c: ClaimCounts,
+  unknown: number,
+): Promise<void> {
+  await recordAudit(ctx, rep, {
+    ...(orgId !== undefined ? { organizationId: orgId } : {}),
+    action: "reconciliation.claimsRepaired",
+    targetType: "fileClaims",
+    targetId,
+    details: `adopted=${c.adopted} deduped=${c.deduped} removedDead=${c.removedDeadEntities} removedInvalid=${c.removedInvalid} removedOrphaned=${c.removedOrphaned} recordsUpdated=${c.recordsUpdated} livenessUnknown=${unknown} at=${opts.now}`,
+  });
 }
-
 async function reconcileClaimsChunk(
   ctx: MutationCtx,
-  report: ReconciliationReport,
-  options: ReconciliationOptions,
-  targetOrganizationId: Id<"organizations"> | undefined,
-  claimsCursor: string | undefined,
-  budget: ReconciliationBudget,
+  rep: Report,
+  opts: Opts,
+  targetOrg: Id<"organizations"> | undefined,
+  rawCursor: string | undefined,
+  b: Bud,
 ): Promise<{ nextCursor?: string; deferred?: boolean }> {
-  const maxByBytes = Math.floor(
-    (budget.bytesRemaining - MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES) /
-      (CLAIMS_DOCS_PER_CLAIM * MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES),
+  const fit = Math.floor(
+    (b.bytes - MAX_DOC_BYTES) / (CLAIMS_DOCS_PER_CLAIM * MAX_DOC_BYTES),
   );
-  const pageLimit = Math.min(
-    options.limit,
+  const limit = Math.min(
+    opts.limit,
     MAX_RECONCILIATION_CLAIMS_PAGE_SIZE,
-    Math.max(0, maxByBytes),
+    Math.max(0, fit),
   );
-  if (pageLimit < 1) {
-    markTruncated(report, "workBudget");
+  if (limit < 1) {
+    markTruncated(rep, "workBudget");
     return { deferred: true };
   }
-  const requiredReads = (pageLimit + 1) * CLAIMS_READ_RESERVE_PER_ROW;
-  const reserveBytes =
-    (pageLimit * CLAIMS_DOCS_PER_CLAIM + 1) *
-    MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES;
-  if (
-    !canAffordReads(budget, requiredReads) ||
-    !canAffordBytes(budget, reserveBytes)
-  ) {
-    markTruncated(report, "workBudget");
+  const required = (limit + 1) * CLAIMS_READ_RESERVE_PER_ROW;
+  const reserve = (limit * CLAIMS_DOCS_PER_CLAIM + 1) * MAX_DOC_BYTES;
+  if (!canR(b, required) || !canB(b, reserve)) {
+    markTruncated(rep, "workBudget");
     return { deferred: true };
   }
-  spendReads(budget, requiredReads);
-
-  const state: ClaimLivenessState = {
-    unknown: 0,
-    errors: [],
-    unknownByOrg: new Map(),
-  };
+  spendR(b, required);
+  const state: Claims = { unknown: 0, errors: [], byOrg: new Map() };
   const isEntityAlive = async (
     claim: FileClaimLivenessTarget,
-  ): Promise<boolean> => {
-    if (
-      targetOrganizationId !== undefined &&
-      claim.organizationId !== targetOrganizationId
-    ) {
-      // Org-scoped runs do not release claims outside the target org.
-      return true;
+  ): Promise<boolean> =>
+    targetOrg !== undefined && claim.organizationId !== targetOrg
+      ? true
+      : await isClaimEntityAlive(ctx, claim, state);
+  const settleBytes = async (before: Snap | null): Promise<void> => {
+    const d = await delta(ctx, before);
+    if (d === null) spendB(b, reserve);
+    else {
+      // required was pre-spent; charge any excess measured documents.
+      spendR(b, Math.max(0, d.docs - required));
+      spendB(b, d.bytes);
     }
-    return await isClaimEntityAlive(ctx, claim, state);
   };
-
-  const settleClaimBytes = async (
-    before: TransactionReadSnapshot | null,
-  ): Promise<void> => {
-    const after = await snapshotTransactionReads(ctx);
-    if (before !== null && after !== null) {
-      const measuredDocs = Math.max(0, after.docsUsed - before.docsUsed);
-      // requiredReads was pre-spent; charge any excess measured documents.
-      spendReads(budget, Math.max(0, measuredDocs - requiredReads));
-      spendBytes(budget, Math.max(0, after.bytesUsed - before.bytesUsed));
-      return;
-    }
-    spendBytes(budget, reserveBytes);
-  };
-
   let result: ReconcileFileClaimsResult;
-  const beforeClaims = await snapshotTransactionReads(ctx);
+  const before = await snap(ctx);
   try {
     result = await reconcileFileClaims(ctx, {
       isEntityAlive,
-      ...(targetOrganizationId !== undefined
-        ? { organizationId: targetOrganizationId }
-        : {}),
-      limit: pageLimit,
-      ...(claimsCursor !== undefined ? { cursor: claimsCursor } : {}),
-      fix: options.fix,
+      ...(targetOrg !== undefined ? { organizationId: targetOrg } : {}),
+      limit,
+      ...(rawCursor !== undefined ? { cursor: rawCursor } : {}),
+      fix: opts.fix,
       includeStats: true,
       includeOrgBreakdown: true,
     });
-    await settleClaimBytes(beforeClaims);
+    await settleBytes(before);
   } catch (error) {
-    await settleClaimBytes(beforeClaims);
-    // Rethrow so the whole claims page rolls back atomically rather than
-    // committing partial repairs and clearing the continuation cursor.
+    await settleBytes(before);
     throw error;
   }
-
-  for (const error of state.errors) addError(report, error);
-  report.claimsLivenessUnknown += state.unknown;
-  if (result.truncated) markTruncated(report, "claims");
-  report.claimsChecked += result.scannedClaims ?? 0;
-
+  for (const error of state.errors) addError(rep, error);
+  rep.claimsLivenessUnknown += state.unknown;
+  if (result.truncated) markTruncated(rep, "claims");
+  rep.claimsChecked += result.scannedClaims ?? 0;
   const detected = result.detected;
   if (detected !== undefined) {
-    const orphanedDetected =
+    const orphaned =
       detected.orphaned + detected.deadEntities + detected.invalid;
-    report.orphanClaimsDetected += orphanedDetected;
-    report.claimsDrift +=
-      orphanedDetected +
+    rep.orphanClaimsDetected += orphaned;
+    rep.claimsDrift +=
+      orphaned +
       detected.duplicates +
       detected.adoptable +
       detected.recordsUpdated;
   }
-
-  if (options.fix) {
-    report.orphanClaimsReleased +=
+  if (opts.fix) {
+    rep.orphanClaimsReleased +=
       result.removedDeadEntities +
       result.removedOrphaned +
       result.removedInvalid;
-    report.claimsAdopted += result.adopted;
-    report.claimsDeduped += result.deduped;
-    report.claimsRecordsUpdated += result.recordsUpdated;
-
-    const changed =
-      result.adopted +
-      result.removedOrphaned +
-      result.removedDeadEntities +
-      result.removedInvalid +
-      result.deduped +
-      result.recordsUpdated;
-    if (targetOrganizationId !== undefined) {
+    rep.claimsAdopted += result.adopted;
+    rep.claimsDeduped += result.deduped;
+    rep.claimsRecordsUpdated += result.recordsUpdated;
+    const changed = claimChanges(result);
+    if (targetOrg !== undefined) {
       if (changed > 0) {
-        await recordAudit(ctx, report, {
-          organizationId: targetOrganizationId,
-          action: "reconciliation.claimsRepaired",
-          targetType: "fileClaims",
-          targetId: targetOrganizationId,
-          details: claimsAuditDetails({
-            adopted: result.adopted,
-            deduped: result.deduped,
-            removedDeadEntities: result.removedDeadEntities,
-            removedInvalid: result.removedInvalid,
-            removedOrphaned: result.removedOrphaned,
-            recordsUpdated: result.recordsUpdated,
-            livenessUnknown: state.unknown,
-            now: options.now,
-          }),
-        });
+        await recordClaimRepair(
+          ctx,
+          rep,
+          opts,
+          targetOrg,
+          targetOrg,
+          result,
+          state.unknown,
+        );
       }
     } else {
-      // Global runs attribute every claim/record repair bucket to its owning
-      // organization so org-scoped audit queries observe all repairs, not
-      // just dead-claim removals. Unscoped changes remain a global audit row.
       const buckets = result.changesByOrg ?? [];
       if (buckets.length > 0) {
         for (const bucket of buckets) {
           const orgId = bucket.organizationId;
-          const key = orgId ?? UNSCOPED_CLAIM_ORG_KEY;
-          const livenessUnknown = state.unknownByOrg.get(key) ?? 0;
-          await recordAudit(ctx, report, {
-            ...(orgId !== undefined ? { organizationId: orgId } : {}),
-            action: "reconciliation.claimsRepaired",
-            targetType: "fileClaims",
-            targetId: orgId ?? "global",
-            details: claimsAuditDetails({
-              adopted: bucket.adopted,
-              deduped: bucket.deduped,
-              removedDeadEntities: bucket.removedDeadEntities,
-              removedInvalid: bucket.removedInvalid,
-              removedOrphaned: bucket.removedOrphaned,
-              recordsUpdated: bucket.recordsUpdated,
-              livenessUnknown,
-              now: options.now,
-            }),
-          });
+          await recordClaimRepair(
+            ctx,
+            rep,
+            opts,
+            orgId,
+            orgId ?? "global",
+            bucket,
+            state.byOrg.get(orgId ?? UNSCOPED_KEY) ?? 0,
+          );
         }
       } else if (changed > 0) {
-        // Fallback for callers without a per-org breakdown; keeps repairs
-        // auditable rather than silently dropping a global aggregate change.
-        await recordAudit(ctx, report, {
-          action: "reconciliation.claimsRepaired",
-          targetType: "fileClaims",
-          targetId: "global",
-          details: claimsAuditDetails({
-            adopted: result.adopted,
-            deduped: result.deduped,
-            removedDeadEntities: result.removedDeadEntities,
-            removedInvalid: result.removedInvalid,
-            removedOrphaned: result.removedOrphaned,
-            recordsUpdated: result.recordsUpdated,
-            livenessUnknown: state.unknown,
-            now: options.now,
-          }),
-        });
+        await recordClaimRepair(
+          ctx,
+          rep,
+          opts,
+          undefined,
+          "global",
+          result,
+          state.unknown,
+        );
       }
     }
   }
-
   if (result.truncated) {
     if (result.nextCursor === undefined) {
       throw new Error("Reconciliation claims pagination missing next cursor");
@@ -2101,138 +1529,92 @@ async function reconcileClaimsChunk(
   }
   return {};
 }
-
-const STAGE_ORDER: ReadonlyArray<ReconciliationStage> = [
+const STAGES: ReadonlyArray<ReconciliationStage> = [
   "materials",
   "occurrences",
   "bookings",
 ];
-
-function beginOrganizationScan(
-  cursor: ReconciliationCursor,
-  organizationId: Id<"organizations">,
-  report: ReconciliationReport,
-): void {
-  cursor.organizationId = organizationId;
-  cursor.stages = [...STAGE_ORDER];
-  delete cursor.stageCursor;
-  delete cursor.bookingQueue;
-  clearPaymentState(cursor);
-  report.organizationsChecked += 1;
+function beginOrg(c: Cursor, orgId: Id<"organizations">, rep: Report): void {
+  c.organizationId = orgId;
+  c.stages = [...STAGES];
+  delete c.stageCursor;
+  delete c.bookingQueue;
+  clearPayment(c);
+  rep.organizationsChecked += 1;
 }
-
-async function runStagePage(
+async function runStage(
   ctx: MutationCtx,
   stage: ReconciliationStage,
-  organizationId: Id<"organizations">,
-  report: ReconciliationReport,
-  options: ReconciliationOptions,
-  cursor: ReconciliationCursor,
-  budget: ReconciliationBudget,
-): Promise<StagePageOutcome> {
-  switch (stage) {
-    case "materials":
-      budget.pagesRemaining -= 1;
-      return await reconcileMaterialsPage(
-        ctx,
-        organizationId,
-        report,
-        options,
-        cursor.stageCursor,
-        budget,
-      );
-    case "occurrences":
-      budget.pagesRemaining -= 1;
-      return await reconcileOccurrencesPage(
-        ctx,
-        organizationId,
-        report,
-        options,
-        cursor.stageCursor,
-        budget,
-      );
-    case "bookings":
-      return await reconcileBookingsStagePage(
-        ctx,
-        organizationId,
-        report,
-        options,
-        cursor,
-        budget,
-      );
-  }
+  orgId: Id<"organizations">,
+  rep: Report,
+  opts: Opts,
+  c: Cursor,
+  b: Bud,
+): Promise<Outcome> {
+  if (stage === "bookings")
+    return await reconcileBookingsPage(ctx, orgId, rep, opts, c, b);
+  b.pages -= 1;
+  return stage === "materials"
+    ? await reconcileMaterialsPage(ctx, orgId, rep, opts, c.stageCursor, b)
+    : await reconcileOccurrencesPage(ctx, orgId, rep, opts, c.stageCursor, b);
 }
-
-async function runOrganizationStages(
+async function runOrgStages(
   ctx: MutationCtx,
-  organizationId: Id<"organizations">,
-  report: ReconciliationReport,
-  options: ReconciliationOptions,
-  cursor: ReconciliationCursor,
-  budget: ReconciliationBudget,
+  orgId: Id<"organizations">,
+  rep: Report,
+  opts: Opts,
+  c: Cursor,
+  b: Bud,
 ): Promise<"done" | "stopped"> {
-  const stages = cursor.stages ?? [...STAGE_ORDER];
-  cursor.stages = stages;
+  const stages = c.stages ?? [...STAGES];
+  c.stages = stages;
   while (stages.length > 0) {
     const stage = stages[0];
     if (stage === undefined) break;
-    if (budget.pagesRemaining <= 0) {
-      markTruncated(report, "workBudget");
+    if (b.pages <= 0) {
+      markTruncated(rep, "workBudget");
       return "stopped";
     }
-    const outcome = await runStagePage(
-      ctx,
-      stage,
-      organizationId,
-      report,
-      options,
-      cursor,
-      budget,
-    );
+    const outcome = await runStage(ctx, stage, orgId, rep, opts, c, b);
     if (outcome.status === "continue") {
-      cursor.stageCursor = outcome.nextCursor;
+      c.stageCursor = outcome.nextCursor;
       return "stopped";
     }
     if (outcome.status === "deferred") return "stopped";
-    delete cursor.stageCursor;
+    delete c.stageCursor;
     stages.shift();
   }
   if (stages.length > 0) return "stopped";
-  delete cursor.organizationId;
-  delete cursor.stages;
-  delete cursor.stageCursor;
-  delete cursor.bookingQueue;
-  clearPaymentState(cursor);
+  clearOrg(c);
   return "done";
 }
-
-async function loadActiveOrganizationsPage(
+async function loadOrgPage(
   ctx: MutationCtx,
-  report: ReconciliationReport,
-  cursor: ReconciliationCursor,
-  options: ReconciliationOptions,
-  budget: ReconciliationBudget,
+  rep: Report,
+  c: Cursor,
+  opts: Opts,
+  b: Bud,
 ): Promise<"loaded" | "stopped" | "claims"> {
-  if (budget.pagesRemaining <= 0) {
-    markTruncated(report, "workBudget");
+  if (b.pages <= 0) {
+    markTruncated(rep, "workBudget");
     return "stopped";
   }
-  const orgLimit = Math.min(options.limit, MAX_ACTIVE_ORGANIZATIONS_LIST);
-  const firstChunkLimit = maxRowsAffordableForChunk(budget, orgLimit);
-  if (firstChunkLimit < 1 || !canAffordReads(budget, firstChunkLimit + 1)) {
-    markTruncated(report, "workBudget");
+  const limit = Math.min(opts.limit, MAX_ACTIVE_ORGANIZATIONS_LIST);
+  const first = maxRows(b, limit);
+  if (first < 1 || !canR(b, first + 1)) {
+    markTruncated(rep, "workBudget");
     return "stopped";
   }
-  budget.pagesRemaining -= 1;
-  const fetched = await fetchAccumulatedPageRows(ctx, budget, {
-    pageLimit: orgLimit,
-    ...(cursor.organizationsCursor !== undefined
-      ? { initialCursor: cursor.organizationsCursor }
+  b.pages -= 1;
+  const fetched = await fetchRows(ctx, b, {
+    limit,
+    ...(c.organizationsCursor !== undefined
+      ? { cursor: c.organizationsCursor }
       : {}),
-    fetchChunk: async ({ limit, cursor: orgCursor }) => {
+    fetch: async ({ limit: l, cursor }) => {
       const scan = await listActiveOrganizations(ctx, {
-        limit,
-        ...(orgCursor !== undefined ? { cursor: orgCursor } : {}),
+        limit: l,
+        ...(cursor !== undefined ? { cursor } : {}),
       });
       return {
         rows: scan.organizations,
@@ -2244,103 +1626,80 @@ async function loadActiveOrganizationsPage(
     },
   });
   if (fetched.truncated) {
-    markTruncated(report, "organizations");
+    markTruncated(rep, "organizations");
     if (fetched.cursor === undefined) {
       throw new Error("Reconciliation organization pagination missing cursor");
     }
-    cursor.organizationsCursor = fetched.cursor;
-    delete cursor.organizationsDone;
+    c.organizationsCursor = fetched.cursor;
+    delete c.organizationsDone;
   } else {
-    cursor.organizationsDone = true;
-    delete cursor.organizationsCursor;
+    c.organizationsDone = true;
+    delete c.organizationsCursor;
   }
-  if (fetched.budgetExhausted) markTruncated(report, "workBudget");
-  cursor.organizationQueue = fetched.rows.map(
-    (organization) => organization._id,
-  );
-  if (cursor.organizationQueue.length === 0) {
-    delete cursor.organizationQueue;
-    if (cursor.organizationsDone === true) {
-      cursor.phase = "claims";
+  if (fetched.exhausted) markTruncated(rep, "workBudget");
+  c.organizationQueue = fetched.rows.map((org) => org._id);
+  if (c.organizationQueue.length === 0) {
+    delete c.organizationQueue;
+    if (c.organizationsDone === true) {
+      c.phase = "claims";
       return "claims";
     }
     return "stopped";
   }
   return "loaded";
 }
-
-/**
- * Run bounded, cursor-paginated reconciliation for one organization or all
- * active organizations. Each page scan is capped by `limit` and the smaller
- * internal material/occurrence/booking/claims caps, while a per-invocation
- * page budget and nested document-read budget prevent unbounded work. When
- * more work remains, the report sets `hasMore` and `nextCursor`; fix runs
- * schedule a continuation mutation with that cursor in its args. When `fix`
- * is true (default), safe drift is repaired through domain service helpers and
- * audited with `reconciliation.*` rows; corrupt/negative/unsafe data is
- * reported in `errors` and `*Unresolved` counters without patching caches.
- */
+/** Run bounded, cursor-paginated reconciliation across active organizations. */
 export async function runReconciliation(
   ctx: MutationCtx,
   args: RunReconciliationArgs = {},
-): Promise<ReconciliationReport> {
-  const options: ReconciliationOptions = {
+): Promise<Report> {
+  const opts: Opts = {
     fix: args.fix ?? true,
     limit: resolveScanLimit(args.limit, MAX_RECONCILIATION_LIMIT, {
       defaultLimit: DEFAULT_RECONCILIATION_LIMIT,
     }),
     now: args.now === undefined ? Date.now() : assertEpochMs(args.now),
   };
-  const report = emptyReport();
-  const cursor = cloneCursor(args.cursor);
-  const budget: ReconciliationBudget = {
-    pagesRemaining: MAX_RECONCILIATION_PAGES_PER_RUN,
-    readsRemaining: MAX_RECONCILIATION_DOC_READS_PER_RUN,
-    bytesRemaining: MAX_RECONCILIATION_READ_BYTES_PER_RUN,
+  const rep = emptyReport();
+  const c = cloneCursor(args.cursor);
+  const b: Bud = {
+    pages: MAX_RECONCILIATION_PAGES_PER_RUN,
+    reads: MAX_RECONCILIATION_DOC_READS_PER_RUN,
+    bytes: MAX_RECONCILIATION_READ_BYTES_PER_RUN,
   };
   let stopped = false;
-
   if (args.organizationId !== undefined) {
-    const beforeOrg = await snapshotTransactionReads(ctx);
-    const organization = await getOrganizationById(ctx, args.organizationId);
-    await settleBudgetedRead(ctx, beforeOrg, budget, {
-      reads: 1,
-      bytes:
-        organization !== null ? estimateDocumentReadBytes(organization) : 0,
-      bytesWhenUnmeasured:
-        organization !== null ? MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES : 0,
-    });
-    if (!organization) throw new ConvexError("Organization not found");
+    const before = await snap(ctx);
+    const org = await getOrganizationById(ctx, args.organizationId);
+    await settleRead(
+      ctx,
+      before,
+      b,
+      1,
+      org !== null ? estimateDocumentReadBytes(org) : 0,
+      org !== null ? MAX_DOC_BYTES : 0,
+    );
+    if (!org) throw new ConvexError("Organization not found");
   }
-
-  if (cursor.phase === undefined) {
-    cursor.phase = "organizations";
-  }
-
-  while (cursor.phase === "organizations") {
-    if (cursor.organizationId === undefined) {
+  if (c.phase === undefined) c.phase = "organizations";
+  while (c.phase === "organizations") {
+    if (c.organizationId === undefined) {
       if (args.organizationId !== undefined) {
-        beginOrganizationScan(cursor, args.organizationId, report);
+        beginOrg(c, args.organizationId, rep);
       } else {
-        const queue = cursor.organizationQueue;
+        const queue = c.organizationQueue;
         if (queue !== undefined && queue.length > 0) {
-          const nextOrganizationId = queue.shift();
-          if (queue.length === 0) delete cursor.organizationQueue;
-          if (nextOrganizationId === undefined) break;
-          beginOrganizationScan(cursor, nextOrganizationId, report);
+          const next = queue.shift();
+          if (queue.length === 0) delete c.organizationQueue;
+          if (next === undefined) break;
+          beginOrg(c, next, rep);
         } else {
-          delete cursor.organizationQueue;
-          if (cursor.organizationsDone === true) {
-            cursor.phase = "claims";
+          delete c.organizationQueue;
+          if (c.organizationsDone === true) {
+            c.phase = "claims";
             break;
           }
-          const loaded = await loadActiveOrganizationsPage(
-            ctx,
-            report,
-            cursor,
-            options,
-            budget,
-          );
+          const loaded = await loadOrgPage(ctx, rep, c, opts, b);
           if (loaded === "claims") break;
           if (loaded === "stopped") {
             stopped = true;
@@ -2350,85 +1709,64 @@ export async function runReconciliation(
         }
       }
     }
-
-    const organizationId = cursor.organizationId;
-    if (organizationId === undefined) break;
-    const stageOutcome = await runOrganizationStages(
-      ctx,
-      organizationId,
-      report,
-      options,
-      cursor,
-      budget,
-    );
-    if (stageOutcome === "stopped") {
+    const orgId = c.organizationId;
+    if (orgId === undefined) break;
+    if ((await runOrgStages(ctx, orgId, rep, opts, c, b)) === "stopped") {
       stopped = true;
       break;
     }
     if (args.organizationId !== undefined) {
-      cursor.phase = "claims";
+      c.phase = "claims";
       break;
     }
-    if (
-      cursor.organizationQueue !== undefined &&
-      cursor.organizationQueue.length > 0
-    ) {
-      if (budget.pagesRemaining <= 0) {
-        markTruncated(report, "workBudget");
+    if (c.organizationQueue !== undefined && c.organizationQueue.length > 0) {
+      if (b.pages <= 0) {
+        markTruncated(rep, "workBudget");
         stopped = true;
         break;
       }
       continue;
     }
-    delete cursor.organizationQueue;
-    if (cursor.organizationsDone === true) {
-      cursor.phase = "claims";
+    delete c.organizationQueue;
+    if (c.organizationsDone === true) {
+      c.phase = "claims";
       break;
     }
-    // More active organizations remain beyond this org page; continue in the
-    // next chunk.
     stopped = true;
     break;
   }
-
-  if (!stopped && cursor.phase === "claims") {
-    if (budget.pagesRemaining <= 0) {
-      markTruncated(report, "workBudget");
+  if (!stopped && c.phase === "claims") {
+    if (b.pages <= 0) {
+      markTruncated(rep, "workBudget");
       stopped = true;
     } else {
-      budget.pagesRemaining -= 1;
+      b.pages -= 1;
       const outcome = await reconcileClaimsChunk(
         ctx,
-        report,
-        options,
+        rep,
+        opts,
         args.organizationId,
-        cursor.claimsCursor,
-        budget,
+        c.claimsCursor,
+        b,
       );
-      if (outcome.deferred === true) {
-        stopped = true;
-      } else if (outcome.nextCursor !== undefined) {
-        cursor.claimsCursor = outcome.nextCursor;
+      if (outcome.deferred === true) stopped = true;
+      else if (outcome.nextCursor !== undefined) {
+        c.claimsCursor = outcome.nextCursor;
         stopped = true;
       } else {
-        delete cursor.claimsCursor;
-        delete cursor.phase;
-        delete cursor.organizationsCursor;
-        delete cursor.organizationsDone;
-        delete cursor.organizationQueue;
-        delete cursor.organizationId;
-        delete cursor.stages;
-        delete cursor.stageCursor;
-        delete cursor.bookingQueue;
-        clearPaymentState(cursor);
+        delete c.claimsCursor;
+        delete c.phase;
+        delete c.organizationsCursor;
+        delete c.organizationsDone;
+        delete c.organizationQueue;
+        clearOrg(c);
       }
     }
   }
-
-  if (cursorHasPendingWork(cursor)) {
-    report.hasMore = true;
-    report.nextCursor = cloneCursor(cursor);
-    if (options.fix) {
+  if (cursorPending(c)) {
+    rep.hasMore = true;
+    rep.nextCursor = cloneCursor(c);
+    if (opts.fix) {
       await ctx.scheduler.runAfter(
         0,
         internal.reconciliation.runReconciliation,
@@ -2436,31 +1774,27 @@ export async function runReconciliation(
           ...(args.organizationId !== undefined
             ? { organizationId: args.organizationId }
             : {}),
-          now: options.now,
+          now: opts.now,
           fix: true,
-          limit: options.limit,
-          cursor: report.nextCursor,
+          limit: opts.limit,
+          cursor: rep.nextCursor,
         },
       );
     }
   }
-
-  if (report.truncated && options.fix) {
-    await recordAudit(ctx, report, {
+  if (rep.truncated && opts.fix) {
+    await recordAudit(ctx, rep, {
       ...(args.organizationId !== undefined
         ? { organizationId: args.organizationId }
         : {}),
       action: "reconciliation.truncated",
       targetType: "reconciliation",
       targetId: args.organizationId ?? "global",
-      details: `limit=${options.limit} scans=${report.truncatedScans.join(",")} at=${options.now}`,
+      details: `limit=${opts.limit} scans=${rep.truncatedScans.join(",")} at=${opts.now}`,
     });
   }
-
-  return report;
+  return rep;
 }
-
-/** Result of one hourly async-queue recovery sweep. */
 export interface SweepDueQueuesReport {
   outbox: boolean;
   notifications: boolean;
@@ -2468,16 +1802,7 @@ export interface SweepDueQueuesReport {
   webhooks: boolean;
   moderation: boolean;
 }
-
-/**
- * Hourly safety-net recovery sweep for event-driven queues.
- *
- * Primary delivery is scheduled directly by producers/retries via
- * `ctx.scheduler.runAfter`/`runAt`. This lightweight mutation runs O(1)
- * single-row index probes per queue and only schedules a worker when overdue
- * rows exist — eliminating idle sub-hourly polling crons (~99.8% fewer idle
- * function calls) while guaranteeing eventual recovery after any missed wake-up.
- */
+/** Hourly O(1) safety-net probe per queue; schedules only overdue workers. */
 export async function sweepDueQueues(
   ctx: Pick<MutationCtx, "db" | "scheduler">,
   args: { now?: number } = {},

@@ -1,85 +1,49 @@
 // Pure authorization policy engine for organizations.
 // evaluatePolicy is a total function over a finite abstraction
-// (actor status x org role x relationship x action x platform admin),
-// so its behaviour is exhaustively testable — see shared/policy.test.ts
-// (all combinations). Handlers supply the relationship (owner/assignee/
-// member/none) computed from the actual resource; this module owns the
-// role rules. Unknown inputs throw (fail closed) rather than guessing.
-
+// (actor status x org role x relationship x action x platform admin), so its
+// behaviour is exhaustively testable. Handlers supply the actual resource
+// relationship; unknown inputs throw (fail closed).
+import { isOneOf } from "./primitives";
 export const ORG_ROLES = ["owner", "admin", "staff", "member"] as const;
 export type OrgRole = (typeof ORG_ROLES)[number];
-
 /** Legacy global roles (userProfile.role) mapped into org roles. */
 export type LegacyRole = "admin" | "maker" | "client";
-
 export function legacyToOrgRole(legacy: LegacyRole): OrgRole {
-  switch (legacy) {
-    case "admin":
-      return "admin";
-    case "maker":
-      return "staff";
-    case "client":
-      return "member";
-  }
+  return legacy === "admin" ? "admin" : legacy === "maker" ? "staff" : "member";
 }
-
-/**
- * Platform privileges (deployment-wide capabilities on the profile).
- * `platform.admin` implies every other privilege. Granting/revoking is a
- * platform-admin action; `org.create` gates organization creation so
- * tenancy is privilege-based rather than open to every account by default.
- */
-export const PLATFORM_PRIVILEGES = ["platform.admin", "org.create"] as const;
-export type PlatformPrivilege = (typeof PLATFORM_PRIVILEGES)[number];
-
+/** `platform.admin` implies every other privilege. */
+export type PlatformPrivilege = "platform.admin" | "org.create";
 export function hasPlatformPrivilege(
   privileges: ReadonlyArray<string> | undefined,
   privilege: PlatformPrivilege,
 ): boolean {
-  if (!privileges) return false;
   return (
-    privileges.includes("platform.admin") || privileges.includes(privilege)
+    privileges?.includes("platform.admin") === true ||
+    privileges?.includes(privilege) === true
   );
 }
-
-/**
- * Roles with staff-tier operational privileges inside an organization.
- * Convenience predicate for role classification; authorization decisions
- * must still go through evaluatePolicy so platform-admin/membership rules
- * stay in one place.
- */
 export function isStaffRole(role: OrgRole): boolean {
   return role === "owner" || role === "admin" || role === "staff";
 }
-
-/** Backwards-compatible name for isStaffRole. */
 export function isStaffTierRole(role: OrgRole): boolean {
   return isStaffRole(role);
 }
-
-/** Roles with organization-admin privileges (owner or admin). */
 export function isAdminRole(role: OrgRole): boolean {
   return role === "owner" || role === "admin";
 }
-
-/** True only for the organization owner role. */
 export function isOwnerRole(role: OrgRole): boolean {
   return role === "owner";
 }
-
 const ACTOR_STATUSES = ["anonymous", "active", "suspended"] as const;
 export type ActorStatus = (typeof ACTOR_STATUSES)[number];
-
 const RELATIONSHIPS = ["owner", "assignee", "member", "none"] as const;
 export type Relationship = (typeof RELATIONSHIPS)[number];
-
-export interface PolicyInput {
+export type PolicyInput = {
   actorStatus: ActorStatus;
   orgRole: OrgRole | null;
   relationship?: Relationship;
   platformAdmin?: boolean;
-}
-
+};
 export const POLICY_ACTIONS = [
   "org.read",
   "org.update",
@@ -100,7 +64,6 @@ export const POLICY_ACTIONS = [
   "profile.readSelf",
 ] as const;
 export type PolicyAction = (typeof POLICY_ACTIONS)[number];
-
 export type DenyReason =
   | "anonymous"
   | "suspended"
@@ -108,32 +71,15 @@ export type DenyReason =
   | "insufficient-role"
   | "not-owner-or-assignee"
   | "not-a-room-member";
-
-export interface PolicyDecision {
-  allowed: boolean;
-  reason: "ok" | DenyReason;
-}
-
-const allow: PolicyDecision = Object.freeze({ allowed: true, reason: "ok" });
+export type PolicyDecision = { allowed: boolean; reason: "ok" | DenyReason };
+const ALLOW: PolicyDecision = Object.freeze({ allowed: true, reason: "ok" });
 const deny = (reason: DenyReason): PolicyDecision => ({
   allowed: false,
   reason,
 });
-
-function isOneOf<T extends string>(
-  value: unknown,
-  allowedValues: ReadonlyArray<T>,
-): value is T {
-  return (
-    typeof value === "string" &&
-    allowedValues.some((allowed) => allowed === value)
-  );
-}
-
 function invalidField(name: string, value: unknown): never {
   throw new Error(`Unknown ${name} in policy input: ${String(value)}`);
 }
-
 export function evaluatePolicy(
   input: PolicyInput,
   action: PolicyAction,
@@ -163,57 +109,49 @@ export function evaluatePolicy(
   if (!isOneOf(action, POLICY_ACTIONS)) {
     invalidField("action", action);
   }
-
   if (input.actorStatus === "anonymous") return deny("anonymous");
   if (input.actorStatus === "suspended") return deny("suspended");
-  if (action === "profile.readSelf") return allow;
+  if (action === "profile.readSelf") return ALLOW;
   if (input.orgRole === null) return deny("not-a-member");
-
-  // Platform admins keep all privileges inside organizations they belong to,
-  // but the org-membership check above still applies (no cross-org bypass).
-  if (input.platformAdmin === true) return allow;
-
+  // Platform admins keep all privileges inside orgs they belong to, but the
+  // membership check above still applies (no cross-org bypass).
+  if (input.platformAdmin === true) return ALLOW;
   const role = input.orgRole;
   const relationship = input.relationship ?? "none";
-  const isStaffTier = isStaffRole(role);
-
+  const staff = isStaffRole(role);
   switch (action) {
     case "org.read":
-      return allow;
+    case "booking.create":
+      return ALLOW;
     case "org.update":
-      return isAdminRole(role) ? allow : deny("insufficient-role");
-    case "org.archive":
-      return isOwnerRole(role) ? allow : deny("insufficient-role");
     case "member.invite":
     case "member.role":
     case "member.remove":
     case "member.suspend":
     case "member.unsuspend":
     case "webhooks.manage":
-      return isAdminRole(role) ? allow : deny("insufficient-role");
+      return isAdminRole(role) ? ALLOW : deny("insufficient-role");
+    case "org.archive":
+      return isOwnerRole(role) ? ALLOW : deny("insufficient-role");
     case "catalog.manage":
     case "session.manage":
     case "payment.record":
-      return isStaffTier ? allow : deny("insufficient-role");
-    case "booking.create":
-      return allow;
+      return staff ? ALLOW : deny("insufficient-role");
     case "booking.read":
-      if (isStaffTier) return allow;
-      return relationship === "owner" || relationship === "assignee"
-        ? allow
-        : deny("not-owner-or-assignee");
+      if (staff || relationship === "owner" || relationship === "assignee") {
+        return ALLOW;
+      }
+      return deny("not-owner-or-assignee");
     case "booking.manage":
-      if (isStaffTier) return allow;
-      return relationship === "owner" ? allow : deny("not-owner-or-assignee");
+      if (staff || relationship === "owner") return ALLOW;
+      return deny("not-owner-or-assignee");
     case "chat.participate":
-      if (isStaffTier) return allow;
-      return relationship === "member" ? allow : deny("not-a-room-member");
+      if (staff || relationship === "member") return ALLOW;
+      return deny("not-a-room-member");
     default:
       return invalidField("action", action);
   }
 }
-
-/** Convenience boolean form. */
 export function isAllowed(input: PolicyInput, action: PolicyAction): boolean {
   return evaluatePolicy(input, action).allowed;
 }
