@@ -1,7 +1,9 @@
 import type { AuthFunctions } from "@convex-dev/better-auth";
 import { createClient, type GenericCtx } from "@convex-dev/better-auth";
 import { convex } from "@convex-dev/better-auth/plugins";
+import { APIError } from "better-auth/api";
 import { type BetterAuthOptions, betterAuth } from "better-auth/minimal";
+import { oAuthProxy } from "better-auth/plugins/oauth-proxy";
 import { components, internal } from "./_generated/api";
 import type { DataModel } from "./_generated/dataModel";
 import authConfig from "./auth.config";
@@ -9,11 +11,16 @@ import authSchema from "./betterAuth/schema";
 import { authzQuery } from "./lib/authz";
 import {
   getAuthEnv,
+  getOAuthProxyAllowedOrigins,
+  getOAuthProxySecret,
   isPreviewEnvironment,
   isProductionDeployment,
   requireBetterAuthSecret,
   resolveAuthSiteOrigin,
+  resolveOAuthProxyProductionUrl,
 } from "./lib/config";
+
+type BetterAuthPlugin = NonNullable<BetterAuthOptions["plugins"]>[number];
 
 const authfunctions: AuthFunctions = internal.auth;
 
@@ -98,6 +105,132 @@ export const createAuthSchemaOptions = (ctx: GenericCtx<DataModel>) => {
   } satisfies BetterAuthOptions;
 };
 
+/**
+ * Match a candidate redirect origin against an origin pattern (exact origin or
+ * `*` wildcard within host labels, e.g.
+ * `https://pr-*-fablab-preview.acabalharleyvan.workers.dev`). Wildcards never
+ * cross `.` or `/` boundaries so a subdomain wildcard cannot match arbitrary
+ * external hosts.
+ */
+function matchesAllowedProxyOrigin(
+  candidateOrigin: string,
+  pattern: string,
+): boolean {
+  const normalizedPattern = pattern.trim().replace(/\/+$/u, "");
+  if (!normalizedPattern) return false;
+  if (!normalizedPattern.includes("*")) {
+    try {
+      return new URL(normalizedPattern).origin === candidateOrigin;
+    } catch {
+      return false;
+    }
+  }
+  const schemeSplit = normalizedPattern.indexOf("://");
+  if (schemeSplit <= 0) return false;
+  const patternScheme = normalizedPattern.slice(0, schemeSplit).toLowerCase();
+  const patternHost = normalizedPattern.slice(schemeSplit + 3).toLowerCase();
+  if (patternHost.includes("/")) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidateOrigin);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== `${patternScheme}:`) return false;
+  const regexBody = patternHost
+    .split("*")
+    .map((segment) => segment.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"))
+    .join("[^./]*");
+  return new RegExp(`^${regexBody}$`, "u").test(parsed.host.toLowerCase());
+}
+
+function isAllowedProxyRedirectLocation(
+  location: string,
+  allowedOrigins: ReadonlyArray<string>,
+): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(location);
+  } catch {
+    return false;
+  }
+  if (allowedOrigins.length > 0) {
+    return allowedOrigins.some((pattern) =>
+      matchesAllowedProxyOrigin(parsed.origin, pattern),
+    );
+  }
+  return parsed.protocol === "https:";
+}
+
+function readRedirectLocationFromError(error: unknown): string | null {
+  if (typeof error !== "object" || error === null) return null;
+  if (!("statusCode" in error) || error.statusCode !== 302) return null;
+  if (!("headers" in error) || !(error.headers instanceof Headers)) {
+    return null;
+  }
+  return error.headers.get("location");
+}
+
+function createHardenedOAuthProxyPlugin(options: {
+  productionURL: string;
+  currentOrigin: string;
+  isPreview: boolean;
+  secret?: string;
+  allowedOrigins: ReadonlyArray<string>;
+}): BetterAuthPlugin {
+  const basePlugin = oAuthProxy({
+    productionURL: options.productionURL,
+    currentURL: options.currentOrigin,
+    maxAge: 30,
+    ...(options.secret !== undefined ? { secret: options.secret } : {}),
+  });
+
+  // Never expose the deprecated `/oauth-proxy-callback` alias anywhere.
+  // On production (`!isPreview`), strip ALL completion endpoints so production
+  // acts strictly as a stateless OAuth passthrough and can NEVER mint a
+  // production session from an encrypted proxy profile.
+  const endpoints: BetterAuthPlugin["endpoints"] = options.isPreview
+    ? { oAuthProxyCompletion: basePlugin.endpoints.oAuthProxyCompletion }
+    : {};
+
+  // On production, validate any outgoing OAuth proxy redirect target before
+  // returning the 302 with the encrypted profile payload.
+  const beforeHooks = options.isPreview
+    ? basePlugin.hooks.before
+    : basePlugin.hooks.before.map((hook) => ({
+        ...hook,
+        handler: async (
+          ctx: Parameters<typeof hook.handler>[0],
+        ): Promise<void> => {
+          try {
+            await hook.handler(ctx);
+          } catch (error) {
+            const location = readRedirectLocationFromError(error);
+            if (
+              location?.includes("/oauth-proxy") &&
+              !isAllowedProxyRedirectLocation(location, options.allowedOrigins)
+            ) {
+              throw new APIError(
+                "FOUND",
+                undefined,
+                new Headers({ Location: "/admin?error=invalid_callback_url" }),
+              );
+            }
+            throw error;
+          }
+        },
+      }));
+
+  return {
+    ...basePlugin,
+    endpoints,
+    hooks: {
+      ...basePlugin.hooks,
+      before: beforeHooks,
+    },
+  };
+}
+
 export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
   const authEnv = getAuthEnv();
   const secret = requireBetterAuthSecret();
@@ -105,6 +238,24 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
   // Fail closed on production deployments even if VITE_ENV is misconfigured.
   const isPreview = isPreviewEnvironment() && !isProductionDeployment();
   const useSecureCookies = siteUrl !== undefined ? isHttps : !isPreview;
+  const oauthProxyProductionUrl = resolveOAuthProxyProductionUrl(
+    siteUrl,
+    isPreview,
+  );
+  if (oauthProxyProductionUrl !== undefined && siteUrl === undefined) {
+    throw new Error(
+      "CURRENT_SITE_URL must be configured when OAUTH_PROXY_PRODUCTION_URL is set",
+    );
+  }
+  const canonicalCurrentOrigin =
+    siteUrl !== undefined ? new URL(siteUrl).origin : undefined;
+  const oauthProxySecret = getOAuthProxySecret();
+  const oauthProxyAllowedOrigins = getOAuthProxyAllowedOrigins();
+  const hasGoogleCredentials =
+    authEnv.google.clientId !== undefined &&
+    authEnv.google.clientSecret !== undefined;
+  const googleOAuthEnabled =
+    !isPreview || oauthProxyProductionUrl !== undefined || hasGoogleCredentials;
   // Better Auth's option type requires a string clientId; passing an empty
   // string when GOOGLE_CLIENT_ID is absent keeps Google registered so
   // production misconfiguration still surfaces via OAuth flow (Better Auth
@@ -121,6 +272,7 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
     secret,
     advanced: {
       useSecureCookies,
+      disableOriginCheck: false,
     },
     rateLimit: {
       enabled: true,
@@ -144,10 +296,15 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
               "/sign-in/email": { window: 60, max: 30 },
               "/sign-up/email": { window: 60, max: 20 },
             }
-          : {
+          : {}),
+        ...(googleOAuthEnabled
+          ? {
               "/sign-in/social": { window: 60, max: 120 },
-            }),
-        "/callback/*": { window: 60, max: 120 },
+            }
+          : {}),
+        // Double-wildcard matches both `/callback/:id` and multi-segment
+        // `/callback/:id/oauth-proxy` completion callbacks.
+        "/callback/**": { window: 60, max: 120 },
       },
     },
     onAPIError: {
@@ -166,11 +323,28 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
       minPasswordLength: 8,
     },
 
-    // Social providers are disabled in preview because OAuth redirect URIs
-    // cannot be registered for ephemeral preview deployment URLs.
-    socialProviders: isPreview ? {} : { google: googleProvider },
+    // Enable Google OAuth in production and whenever OAuth proxy / Google
+    // credentials are configured on preview or development deployments.
+    socialProviders: googleOAuthEnabled ? { google: googleProvider } : {},
 
     plugins: [
+      // Route preview OAuth through production's registered callback URI and
+      // return an encrypted profile back to the preview origin. Production
+      // exposes no completion endpoints and validates outgoing redirect hosts.
+      ...(oauthProxyProductionUrl !== undefined &&
+      canonicalCurrentOrigin !== undefined
+        ? [
+            createHardenedOAuthProxyPlugin({
+              productionURL: oauthProxyProductionUrl,
+              currentOrigin: canonicalCurrentOrigin,
+              isPreview,
+              ...(oauthProxySecret !== undefined
+                ? { secret: oauthProxySecret }
+                : {}),
+              allowedOrigins: oauthProxyAllowedOrigins,
+            }),
+          ]
+        : []),
       // The Convex plugin is required for Convex compatibility. Do not add
       // Better Auth's admin plugin: its /api/auth/admin/* surface is not part
       // of the app's authorization model (platform privileges live in the

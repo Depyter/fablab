@@ -41,6 +41,120 @@ export function getSiteUrl(): string | undefined {
   return readNonEmptyEnv("CURRENT_SITE_URL");
 }
 
+/**
+ * Optional production origin for Better Auth's `oAuthProxy` plugin (e.g.
+ * `https://fablab.harleyvan.com`). Set on preview deployments so Google OAuth
+ * routes through production's registered callback URI and returns back to the
+ * preview origin.
+ */
+export function getOAuthProxyProductionUrl(): string | undefined {
+  return readNonEmptyEnv("OAUTH_PROXY_PRODUCTION_URL");
+}
+
+/**
+ * Optional dedicated encryption secret for Better Auth's `oAuthProxy` plugin.
+ * Recommended so production and preview deployments do not need to share
+ * `BETTER_AUTH_SECRET`. When unset, Better Auth falls back to
+ * `BETTER_AUTH_SECRET`.
+ */
+export function getOAuthProxySecret(): string | undefined {
+  return readNonEmptyEnv("OAUTH_PROXY_SECRET");
+}
+
+/**
+ * Optional comma-separated allowlist of preview origins (exact origins or
+ * `*` host wildcards, e.g.
+ * `https://pr-*-fablab-preview.acabalharleyvan.workers.dev`) permitted as
+ * production `oAuthProxy` redirect targets.
+ */
+export function getOAuthProxyAllowedOrigins(): string[] {
+  const raw = readEnv("OAUTH_PROXY_ALLOWED_ORIGINS");
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+/**
+ * Resolve the canonical `https://` origin used by Better Auth's `oAuthProxy`
+ * plugin.
+ *
+ * - Enforces `!isProductionDeployment()` internally so callers cannot bypass
+ *   production checks on `prod:*` deployments.
+ * - When `OAUTH_PROXY_PRODUCTION_URL` is configured, it must be a valid
+ *   credential-free `https://` origin with no path/query/hash (trailing `/`
+ *   allowed); malformed or non-HTTPS values fail closed.
+ * - When unset in production (`!effectivePreview`) and `siteUrl` is defined,
+ *   defaults to `new URL(siteUrl).origin` (validating HTTPS) so production
+ *   automatically handles stateless OAuth proxy callbacks for preview
+ *   deployments without extra env config.
+ * - When unset in preview/development (`effectivePreview`), returns `undefined`.
+ */
+export function resolveOAuthProxyProductionUrl(
+  siteUrl: string | undefined,
+  isPreview: boolean,
+): string | undefined {
+  const effectivePreview = isPreview && !isProductionDeployment();
+  const raw = getOAuthProxyProductionUrl();
+  if (raw !== undefined) {
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      throw new Error(
+        "OAUTH_PROXY_PRODUCTION_URL must be a valid absolute URL",
+      );
+    }
+    if (parsed.protocol !== "https:") {
+      throw new Error("OAUTH_PROXY_PRODUCTION_URL must use https://");
+    }
+    if (parsed.username.length > 0 || parsed.password.length > 0) {
+      throw new Error(
+        "OAUTH_PROXY_PRODUCTION_URL must not contain credentials",
+      );
+    }
+    if (
+      parsed.pathname !== "/" ||
+      parsed.search.length > 0 ||
+      parsed.hash.length > 0
+    ) {
+      throw new Error(
+        "OAUTH_PROXY_PRODUCTION_URL must be a bare origin without path, query, or fragment",
+      );
+    }
+    if (!effectivePreview && siteUrl !== undefined) {
+      let parsedSite: URL;
+      try {
+        parsedSite = new URL(siteUrl);
+      } catch {
+        throw new Error("CURRENT_SITE_URL must be a valid absolute URL");
+      }
+      if (parsed.origin !== parsedSite.origin) {
+        throw new Error(
+          "OAUTH_PROXY_PRODUCTION_URL must match CURRENT_SITE_URL origin in production",
+        );
+      }
+    }
+    return parsed.origin;
+  }
+
+  if (!effectivePreview && siteUrl !== undefined) {
+    let parsedSite: URL;
+    try {
+      parsedSite = new URL(siteUrl);
+    } catch {
+      throw new Error("CURRENT_SITE_URL must be a valid absolute URL");
+    }
+    if (parsedSite.protocol !== "https:") {
+      throw new Error("CURRENT_SITE_URL must use https:// in production");
+    }
+    return parsedSite.origin;
+  }
+
+  return undefined;
+}
+
 export interface ResolvedAuthOrigin {
   siteUrl: string | undefined;
   trustedOrigins: string[];
@@ -53,10 +167,14 @@ export interface ResolvedAuthOrigin {
  * posture: any non-preview/non-development environment (including self-hosted
  * production where `VITE_ENV` and `CONVEX_DEPLOYMENT` may both be unset) fails
  * closed if `CURRENT_SITE_URL` is missing, malformed, or not `https://`.
+ * Hosted preview (`VITE_ENV=preview`) also requires `https://` so preview
+ * cookies stay `Secure` and OAuth callbacks never traverse plaintext HTTP;
+ * only `VITE_ENV=development` permits `http://`.
  */
 export function resolveAuthSiteOrigin(): ResolvedAuthOrigin {
   const raw = readNonEmptyEnv("CURRENT_SITE_URL");
   const isProd = !isPreviewEnvironment() || isProductionDeployment();
+  const isDev = isDevelopmentEnvironment() && !isProductionDeployment();
 
   if (raw === undefined || raw.length === 0) {
     if (isProd) {
@@ -72,12 +190,19 @@ export function resolveAuthSiteOrigin(): ResolvedAuthOrigin {
     throw new Error("CURRENT_SITE_URL must be a valid absolute URL");
   }
 
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new Error("CURRENT_SITE_URL must not contain credentials");
+  }
+
   const isHttps = parsed.protocol === "https:";
   if (!isHttps && parsed.protocol !== "http:") {
     throw new Error("CURRENT_SITE_URL must use http:// or https://");
   }
   if (isProd && !isHttps) {
     throw new Error("CURRENT_SITE_URL must use https:// in production");
+  }
+  if (!isDev && !isHttps) {
+    throw new Error("CURRENT_SITE_URL must use https:// in preview");
   }
 
   return {

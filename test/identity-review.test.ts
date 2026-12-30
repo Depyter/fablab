@@ -197,7 +197,10 @@ describe("identity + auth review regressions (P1/P2)", () => {
     expect(options.plugins?.some((plugin) => plugin.id === "admin")).toBe(
       false,
     );
-    expect(options.plugins).toHaveLength(1);
+    expect(options.plugins?.map((plugin) => plugin.id)).toEqual([
+      "oauth-proxy",
+      "convex",
+    ]);
 
     // A Better Auth user document with role "admin" still gets no app
     // privileges unless the explicit email allowlist matched at upsert.

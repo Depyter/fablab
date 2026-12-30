@@ -60,6 +60,7 @@ export function SignInPanel({ reason }: { reason?: string }) {
       const result = await authClient.signIn.social({
         provider: "google",
         callbackURL: "/admin/today",
+        errorCallbackURL: `${window.location.origin}/admin`,
       });
       if (result.error) {
         setError(result.error.message ?? "Google sign-in failed.");

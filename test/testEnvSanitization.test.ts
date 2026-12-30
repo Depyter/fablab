@@ -28,6 +28,9 @@ const SEEDED_INHERITED_ENV: Record<
   CONVEX_DEPLOYMENT: "prod:inherited",
   BETTER_AUTH_SECRET: "inherited-auth-secret",
   CURRENT_SITE_URL: "https://inherited.example.test",
+  OAUTH_PROXY_PRODUCTION_URL: "https://prod-inherited.example.test",
+  OAUTH_PROXY_SECRET: "inherited-oauth-proxy-secret",
+  OAUTH_PROXY_ALLOWED_ORIGINS: "https://pr-*-inherited.example.test",
   GOOGLE_CLIENT_ID: "inherited-google-id",
   GOOGLE_CLIENT_SECRET: "inherited-google-secret",
 };
@@ -65,6 +68,9 @@ describe("inherited test environment sanitization", () => {
     expect(process.env.VITE_ENV).toBeUndefined();
     expect(process.env.CONVEX_DEPLOYMENT).toBeUndefined();
     expect(process.env.CURRENT_SITE_URL).toBeUndefined();
+    expect(process.env.OAUTH_PROXY_PRODUCTION_URL).toBeUndefined();
+    expect(process.env.OAUTH_PROXY_SECRET).toBeUndefined();
+    expect(process.env.OAUTH_PROXY_ALLOWED_ORIGINS).toBeUndefined();
     expect(process.env.GOOGLE_CLIENT_ID).toBeUndefined();
     expect(process.env.GOOGLE_CLIENT_SECRET).toBeUndefined();
   });

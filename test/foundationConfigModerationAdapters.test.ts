@@ -4,6 +4,9 @@ import {
   getConvexDeployment,
   getDummySeederConfig,
   getDummySeederDisabledReasons,
+  getOAuthProxyAllowedOrigins,
+  getOAuthProxyProductionUrl,
+  getOAuthProxySecret,
   getOpenAiConfig,
   getPlatformAdminEmails,
   getResendConfig,
@@ -16,6 +19,7 @@ import {
   isUnmoderatedFilesAllowed,
   isUnmoderatedTextAllowed,
   requireBetterAuthSecret,
+  resolveOAuthProxyProductionUrl,
 } from "../convex/lib/config";
 import {
   assertFileModerationTransition,
@@ -67,6 +71,9 @@ import {
 type EnvName =
   | "VITE_ENV"
   | "CURRENT_SITE_URL"
+  | "OAUTH_PROXY_PRODUCTION_URL"
+  | "OAUTH_PROXY_SECRET"
+  | "OAUTH_PROXY_ALLOWED_ORIGINS"
   | "BETTER_AUTH_SECRET"
   | "GOOGLE_CLIENT_ID"
   | "GOOGLE_CLIENT_SECRET"
@@ -83,6 +90,9 @@ type EnvName =
 const ENV_KEYS: readonly EnvName[] = [
   "VITE_ENV",
   "CURRENT_SITE_URL",
+  "OAUTH_PROXY_PRODUCTION_URL",
+  "OAUTH_PROXY_SECRET",
+  "OAUTH_PROXY_ALLOWED_ORIGINS",
   "BETTER_AUTH_SECRET",
   "GOOGLE_CLIENT_ID",
   "GOOGLE_CLIENT_SECRET",
@@ -147,6 +157,10 @@ describe("typed config module", () => {
       expect(isPreviewEnvironment()).toBe(false);
       expect(isDevelopmentEnvironment()).toBe(false);
       expect(getSiteUrl()).toBeUndefined();
+      expect(getOAuthProxyProductionUrl()).toBeUndefined();
+      expect(getOAuthProxySecret()).toBeUndefined();
+      expect(getOAuthProxyAllowedOrigins()).toEqual([]);
+      expect(resolveOAuthProxyProductionUrl(undefined, false)).toBeUndefined();
       expect(getAuthEnv()).toEqual({
         siteUrl: undefined,
         secret: undefined,
@@ -184,6 +198,10 @@ describe("typed config module", () => {
       {
         VITE_ENV: "preview",
         CURRENT_SITE_URL: "https://preview.example.test",
+        OAUTH_PROXY_PRODUCTION_URL: "  https://prod.example.test/ ",
+        OAUTH_PROXY_SECRET: "  proxy-secret-value  ",
+        OAUTH_PROXY_ALLOWED_ORIGINS:
+          " https://pr-*-preview.example.test , , https://staging.example.test ",
         BETTER_AUTH_SECRET: "secret-value",
         GOOGLE_CLIENT_ID: "client-id",
         GOOGLE_CLIENT_SECRET: "client-secret",
@@ -193,6 +211,15 @@ describe("typed config module", () => {
         expect(isPreviewEnvironment()).toBe(true);
         expect(isDevelopmentEnvironment()).toBe(false);
         expect(getSiteUrl()).toBe("https://preview.example.test");
+        expect(getOAuthProxyProductionUrl()).toBe("https://prod.example.test/");
+        expect(getOAuthProxySecret()).toBe("proxy-secret-value");
+        expect(getOAuthProxyAllowedOrigins()).toEqual([
+          "https://pr-*-preview.example.test",
+          "https://staging.example.test",
+        ]);
+        expect(
+          resolveOAuthProxyProductionUrl("https://preview.example.test", true),
+        ).toBe("https://prod.example.test");
         expect(getAuthEnv()).toEqual({
           siteUrl: "https://preview.example.test",
           secret: "secret-value",
