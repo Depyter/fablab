@@ -5,7 +5,7 @@ import { useMutation } from "convex/react";
 import { Hash, Loader2 } from "lucide-react";
 import { type SubmitEvent, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { cleanErrorMessage as chatErrorMessage } from "@/components/admin/shared/errors";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -20,14 +20,12 @@ import { Input } from "@/components/ui/input";
 import type { ConversationDto } from "./types";
 
 function NewThreadDialogBody({
-  open,
   conversation,
   busy,
   setBusy,
   onOpenChange,
   onCreated,
 }: {
-  open: boolean;
   conversation: ConversationDto | null;
   busy: boolean;
   setBusy: (busy: boolean) => void;
@@ -44,10 +42,9 @@ function NewThreadDialogBody({
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (!open) return;
     const timer = window.setTimeout(() => inputRef.current?.focus(), 0);
     return () => window.clearTimeout(timer);
-  }, [open]);
+  }, []);
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -67,7 +64,7 @@ function NewThreadDialogBody({
       void queryClient.invalidateQueries();
       onCreated(conversation._id, created.threadId);
     } catch (error) {
-      const message = chatErrorMessage(error);
+      const message = cleanErrorMessage(error);
       setFormError(message);
       toast.error(message);
     } finally {
@@ -155,15 +152,6 @@ export function NewThreadDialog({
   ) => void;
 }) {
   const [busy, setBusy] = useState(false);
-  const [prevOpen, setPrevOpen] = useState(open);
-  const [sessionKey, setSessionKey] = useState(0);
-
-  if (open !== prevOpen) {
-    setPrevOpen(open);
-    if (open) {
-      setSessionKey((k) => k + 1);
-    }
-  }
 
   return (
     <Dialog
@@ -172,17 +160,17 @@ export function NewThreadDialog({
         if (!busy) onOpenChange(next);
       }}
     >
-      <DialogContent>
-        <NewThreadDialogBody
-          key={`${sessionKey}:${conversation?._id ?? "none"}`}
-          open={open}
-          conversation={conversation}
-          busy={busy}
-          setBusy={setBusy}
-          onOpenChange={onOpenChange}
-          onCreated={onCreated}
-        />
-      </DialogContent>
+      {open ? (
+        <DialogContent>
+          <NewThreadDialogBody
+            conversation={conversation}
+            busy={busy}
+            setBusy={setBusy}
+            onOpenChange={onOpenChange}
+            onCreated={onCreated}
+          />
+        </DialogContent>
+      ) : null}
     </Dialog>
   );
 }

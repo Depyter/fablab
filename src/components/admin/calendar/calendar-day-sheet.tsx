@@ -1,3 +1,4 @@
+import { plural } from "@/components/admin/shared/format";
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
@@ -82,7 +83,12 @@ function DayItemRow({
             />
             <span className="truncate">{item.projectAlias}</span>
           </span>
-          <Badge variant={accent.badgeVariant}>Workshop slot</Badge>
+          <Badge
+            variant={accent.badgeVariant}
+            className={accent.badgeClassName}
+          >
+            Workshop slot
+          </Badge>
         </div>
         <span className="text-xs text-muted-foreground tabular-nums">
           {formatTimeRange(item.startTime, item.endTime, timeZone)}
@@ -106,7 +112,9 @@ function DayItemRow({
           <span className="truncate">{item.projectAlias}</span>
         </span>
         <span className="flex shrink-0 flex-wrap items-center justify-end gap-1">
-          <Badge variant={color.badgeVariant}>{color.label}</Badge>
+          <Badge variant={color.badgeVariant} className={color.badgeClassName}>
+            {color.label}
+          </Badge>
           <Badge variant="secondary">{statusLabel(item.projectStatus)}</Badge>
         </span>
       </div>
@@ -149,7 +157,7 @@ export function CalendarDaySheet({
           <SheetDescription>
             {items.length === 0
               ? "Nothing scheduled on this day."
-              : `${items.length} item${items.length === 1 ? "" : "s"} scheduled.`}
+              : `${plural(items.length, "item")} scheduled.`}
           </SheetDescription>
         </SheetHeader>
         <ScrollArea className="min-h-0 flex-1">

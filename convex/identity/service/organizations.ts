@@ -1,9 +1,8 @@
-// Phase 1 identity organizations domain service: owns organization,
-// membership (owner bootstrap), invitation (archive expiry), and audit table
-// access and business rules. Convex endpoints in ../organizations.ts stay thin
-// authz/validator wrappers over these functions; other domains should call the
-// exported source/query helpers instead of reading or writing these tables
-// directly.
+// Identity organizations domain service: owns organization, membership (owner
+// bootstrap), invitation (archive expiry), and audit table access and business
+// rules. Convex endpoints in ../organizations.ts stay thin authz/validator
+// wrappers over these functions; other domains should call the exported
+// source/query helpers instead of reading or writing these tables directly.
 import { ConvexError } from "convex/values";
 import { slugifyGeneric } from "../../../shared/platformConfig";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -11,7 +10,11 @@ import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { writeAudit } from "../../lib/audit";
 import type { Actor } from "../../lib/authz";
 import { assertBoundedRows } from "../../lib/boundedRows";
-import { resolveScanLimit } from "../../lib/invariants";
+import {
+  compareByCreationAsc,
+  normalizeOptionalDescription,
+  resolveScanLimit,
+} from "../../lib/invariants";
 import {
   decodeTimeIdCursor,
   encodeTimeIdCursor,
@@ -27,16 +30,6 @@ const MAX_ARCHIVE_INVITATION_SCAN = 1000;
 
 /** Shared hard cap for bounded client-facing list scans (overflow at +1). */
 export const MAX_LIST_SCAN = 1000;
-
-function compareOrganizationAge(
-  a: Doc<"organizations">,
-  b: Doc<"organizations">,
-): number {
-  return (
-    a._creationTime - b._creationTime ||
-    (a._id < b._id ? -1 : a._id > b._id ? 1 : 0)
-  );
-}
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 
@@ -123,9 +116,7 @@ function decodeOrganizationPageCursor(
 ): TimeIdCursor<Id<"organizations">> {
   return decodeTimeIdCursor(raw, {
     label: "organization page cursor",
-    ...(typeof ctx.db.normalizeId === "function"
-      ? { normalizeId: (id) => ctx.db.normalizeId("organizations", id) }
-      : {}),
+    normalizeId: (id) => ctx.db.normalizeId("organizations", id),
   });
 }
 
@@ -176,7 +167,7 @@ export async function listActiveOrganizations(
     .take(limit + 1);
   const truncated = raw.length > limit;
   const pageRows = truncated ? raw.slice(0, limit) : raw;
-  const organizations = [...pageRows].sort(compareOrganizationAge);
+  const organizations = [...pageRows].sort(compareByCreationAsc);
   const last = organizations[organizations.length - 1];
   return {
     organizations,
@@ -206,21 +197,17 @@ export async function getOldestActiveOrganization(
       .order("asc")
       .first();
   }
-  if (
-    !Number.isSafeInteger(scanLimit) ||
-    scanLimit < 1 ||
-    scanLimit > MAX_ACTIVE_ORGANIZATIONS_LIST
-  ) {
-    throw new ConvexError(
-      `scanLimit must be an integer in [1, ${MAX_ACTIVE_ORGANIZATIONS_LIST}]`,
-    );
-  }
+  const resolvedLimit = resolveScanLimit(
+    scanLimit,
+    MAX_ACTIVE_ORGANIZATIONS_LIST,
+    { field: "scanLimit" },
+  );
   const rows = await ctx.db
     .query("organizations")
     .withIndex("by_status", (q) => q.eq("status", "active"))
     .order("asc")
-    .take(scanLimit);
-  const sorted = [...rows].sort(compareOrganizationAge);
+    .take(resolvedLimit);
+  const sorted = [...rows].sort(compareByCreationAsc);
   return sorted[0] ?? null;
 }
 
@@ -246,7 +233,7 @@ export function getOrganizationForActor(actor: Actor): Doc<"organizations"> {
  * Validate an IANA time zone string and return it unchanged. Throws
  * `Invalid time zone: <value>` when Intl rejects it.
  */
-export function validateTimeZone(timeZone: string): string {
+function validateTimeZone(timeZone: string): string {
   try {
     new Intl.DateTimeFormat("en-US", { timeZone });
   } catch {
@@ -259,7 +246,7 @@ export function validateTimeZone(timeZone: string): string {
  * Validate a 3-letter uppercase ISO currency code and return it unchanged.
  * Throws `Currency must be a 3-letter uppercase ISO code` otherwise.
  */
-export function validateCurrency(currency: string): string {
+function validateCurrency(currency: string): string {
   if (!/^[A-Z]{3}$/.test(currency)) {
     throw new ConvexError("Currency must be a 3-letter uppercase ISO code");
   }
@@ -267,25 +254,11 @@ export function validateCurrency(currency: string): string {
 }
 
 /**
- * Trim an organization description, enforce the 2000-character cap, and
- * collapse blank input to `undefined` so the field is cleared on patch.
- */
-export function normalizeDescription(description: string): string | undefined {
-  const trimmed = description.trim();
-  if (trimmed.length > MAX_ORG_DESCRIPTION_LENGTH) {
-    throw new ConvexError(
-      `description must be at most ${MAX_ORG_DESCRIPTION_LENGTH} characters`,
-    );
-  }
-  return trimmed === "" ? undefined : trimmed;
-}
-
-/**
  * Normalize an optional organization website URL: blank input clears the
  * field, otherwise enforce the length cap, reject control characters and
  * embedded credentials, require http(s), and return the canonical URL string.
  */
-export function normalizeWebsiteUrl(websiteUrl: string): string | undefined {
+function normalizeWebsiteUrl(websiteUrl: string): string | undefined {
   const trimmed = websiteUrl.trim();
   if (trimmed === "") return undefined;
   if (trimmed.length > MAX_ORG_WEBSITE_URL_LENGTH) {
@@ -382,9 +355,7 @@ function decodeMyOrganizationPageCursor(
   return decodeTimeIdCursor(raw, {
     scope: "myOrganizations",
     label: "my-organizations page cursor",
-    ...(typeof ctx.db.normalizeId === "function"
-      ? { normalizeId: (id) => ctx.db.normalizeId("memberships", id) }
-      : {}),
+    normalizeId: (id) => ctx.db.normalizeId("memberships", id),
   });
 }
 
@@ -618,7 +589,9 @@ export async function updateOrganization(
     patch.currency = validateCurrency(args.currency);
   }
   if (args.description !== undefined) {
-    patch.description = normalizeDescription(args.description);
+    patch.description = normalizeOptionalDescription(args.description, {
+      maxLength: MAX_ORG_DESCRIPTION_LENGTH,
+    });
   }
   if (args.websiteUrl !== undefined) {
     patch.websiteUrl = normalizeWebsiteUrl(args.websiteUrl);

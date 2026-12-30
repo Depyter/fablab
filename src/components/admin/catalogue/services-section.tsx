@@ -2,18 +2,21 @@ import { api } from "@convex/_generated/api";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
-import * as React from "react";
-import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
+import { useState } from "react";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { plural } from "@/components/admin/shared/format";
+import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { BOOKING_TYPE_COLORS, workshopAccent } from "@/lib/type-colors";
+import { basePriceItem } from "./format";
 import {
   type EventTypeRow,
-  type PriceBookLike,
+  type PriceBookRow,
   priceSummary,
   ServiceSidePage,
 } from "./service-side-page";
-import { EmptyState, ErrorState, LoadingRows } from "./shared";
+import { LoadingRows } from "./shared";
 
 function ServiceRow({
   service,
@@ -21,10 +24,10 @@ function ServiceRow({
   onOpen,
 }: {
   service: EventTypeRow;
-  book: PriceBookLike | undefined;
+  book: PriceBookRow | undefined;
   onOpen: () => void;
 }) {
-  const base = book?.items.find((item) => !item.variantName) ?? book?.items[0];
+  const base = basePriceItem(book);
   const isFabrication = base?.kind === "time";
   const typeColor = isFabrication
     ? BOOKING_TYPE_COLORS.fabrication
@@ -39,15 +42,15 @@ function ServiceRow({
         type="button"
         onClick={onOpen}
         aria-haspopup="dialog"
-        className="flex w-full cursor-pointer items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-muted/50 sm:px-5"
+        className="flex w-full cursor-pointer items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none sm:px-5"
       >
         <span
           aria-hidden
           className="mt-1.5 size-2.5 shrink-0 rounded-full border border-border"
           style={{ backgroundColor: dotHex }}
         />
-        <div className="grid min-w-0 flex-1 gap-1">
-          <div className="flex flex-wrap items-center gap-2">
+        <span className="grid min-w-0 flex-1 gap-1">
+          <span className="flex flex-wrap items-center gap-2">
             <span className="font-medium">{service.name}</span>
             {book ? (
               <Badge variant={typeColor.badgeVariant}>
@@ -57,26 +60,26 @@ function ServiceRow({
             ) : (
               <Badge variant="secondary">No pricing</Badge>
             )}
-          </div>
+          </span>
           {book ? (
-            <p className="text-sm text-muted-foreground tabular-nums">
+            <span className="block text-sm text-muted-foreground tabular-nums">
               {priceSummary(book)}
-            </p>
+            </span>
           ) : null}
-          <p className="line-clamp-1 text-sm text-muted-foreground">
+          <span className="line-clamp-1 text-sm text-muted-foreground">
             {service.description}
-          </p>
-        </div>
+          </span>
+        </span>
       </button>
     </li>
   );
 }
 
 export function ServicesSection() {
-  const [sideOpen, setSideOpen] = React.useState(false);
-  const [selected, setSelected] = React.useState<{
+  const [sideOpen, setSideOpen] = useState(false);
+  const [selected, setSelected] = useState<{
     service: EventTypeRow;
-    book: PriceBookLike | undefined;
+    book: PriceBookRow | undefined;
   } | null>(null);
   const servicesQuery = useQuery(
     convexQuery(api.events.eventTypes.listEventTypes, {}),
@@ -89,43 +92,35 @@ export function ServicesSection() {
   );
   const orgTimeZone = organizationQuery.data?.timeZone;
 
+  const bookById = new Map<string, PriceBookRow>();
+  for (const book of priceBooksQuery.data ?? []) {
+    bookById.set(book._id, book);
+  }
+
   // Services container = time-based (fabrication) services. Flat-priced
   // services are workshops and live in the Workshops container below.
-  const visibleServices = React.useMemo(() => {
-    const books = new Map<string, PriceBookLike>();
-    for (const book of priceBooksQuery.data ?? []) books.set(book._id, book);
-    return (servicesQuery.data ?? []).filter((service) => {
-      const book = service.priceBookId
-        ? books.get(service.priceBookId)
-        : undefined;
-      const base =
-        book?.items.find((item) => !item.variantName) ?? book?.items[0];
-      return !book || !base || base.kind === "time";
-    });
-  }, [servicesQuery.data, priceBooksQuery.data]);
+  const visibleServices = (servicesQuery.data ?? []).filter((service) => {
+    const book = service.priceBookId
+      ? bookById.get(service.priceBookId)
+      : undefined;
+    const base = basePriceItem(book);
+    return !book || !base || base.kind === "time";
+  });
 
-  const bookById = React.useMemo(() => {
-    const map = new Map<string, PriceBookLike>();
-    for (const book of priceBooksQuery.data ?? []) {
-      map.set(book._id, book);
-    }
-    return map;
-  }, [priceBooksQuery.data]);
-
-  const openService = (service: EventTypeRow) => {
+  function openService(service: EventTypeRow) {
     setSelected({
       service,
       book: service.priceBookId ? bookById.get(service.priceBookId) : undefined,
     });
     setSideOpen(true);
-  };
+  }
 
   return (
     <div className="grid gap-4">
       <div className="flex items-center justify-between gap-3">
         <p className="text-sm text-muted-foreground">
           {servicesQuery.data
-            ? `${visibleServices.length} service${visibleServices.length === 1 ? "" : "s"}`
+            ? plural(visibleServices.length, "service")
             : "Bookable services and workshop templates."}
         </p>
         <Button
@@ -142,16 +137,18 @@ export function ServicesSection() {
         <LoadingRows rows={4} />
       ) : servicesQuery.error ? (
         <ErrorState
-          message={errorMessage(servicesQuery.error)}
+          title="Couldn’t load this list"
+          message={cleanErrorMessage(servicesQuery.error)}
           onRetry={() => void servicesQuery.refetch()}
         />
       ) : servicesQuery.data.length === 0 ? (
         <EmptyState
+          framed
           title="No services yet"
           description="Create the first service to start offering bookings and workshops."
         />
       ) : (
-        <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
+        <div className="overflow-hidden rounded-2xl border border-border bg-card">
           <div className="border-b border-border px-4 pt-4 pb-3.5 sm:px-5">
             <h2 className="text-base font-semibold tracking-tight">Services</h2>
           </div>

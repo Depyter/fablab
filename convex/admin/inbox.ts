@@ -11,7 +11,6 @@
 // dead-letter predicates, visibility checks, and allowlist DTO projection live
 // in service/inbox.ts.
 import {
-  actorIsPlatformAdmin,
   authzQuery,
   requireOrganization,
   requirePolicy,
@@ -28,7 +27,6 @@ export const getStaffInbox = authzQuery({
     return await getStaffInboxService(ctx, {
       organizationId: org._id,
       timeZone: org.timeZone,
-      actorIsPlatformAdmin: actorIsPlatformAdmin(ctx.actor),
       now: Date.now(),
     });
   },

@@ -13,7 +13,8 @@ import {
 } from "@tanstack/react-router";
 import { createServerFn } from "@tanstack/react-start";
 import { ThemeProvider } from "next-themes";
-import { Button } from "@/components/ui/button";
+import type { ReactNode } from "react";
+import { NotFoundComponent } from "@/components/showcase/not-found";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { authClient } from "@/lib/auth-client";
@@ -77,30 +78,7 @@ export const Route = createRootRouteWithContext<{
   }),
 
   shellComponent: RootDocument,
-  notFoundComponent: () => {
-    return (
-      <main
-        id="main-content"
-        className="relative flex min-h-svh flex-col items-center justify-center overflow-hidden bg-background px-6 py-12 text-center"
-      >
-        <p
-          aria-hidden="true"
-          className="text-xs font-semibold tracking-[0.2em] text-muted-foreground uppercase"
-        >
-          Error 404
-        </p>
-        <h1 className="mt-3 text-3xl font-semibold tracking-tight sm:text-5xl">
-          Page not found
-        </h1>
-        <p className="mt-3 max-w-md text-base text-muted-foreground">
-          The page you&#39;re looking for doesn&#39;t exist or has moved.
-        </p>
-        <Button asChild className="mt-8">
-          <a href="/">Back to home</a>
-        </Button>
-      </main>
-    );
-  },
+  notFoundComponent: NotFoundComponent,
   component: RootComponent,
 });
 
@@ -138,7 +116,7 @@ function RootComponent() {
   );
 }
 
-function RootDocument({ children }: { children: React.ReactNode }) {
+function RootDocument({ children }: { children: ReactNode }) {
   const router = useRouter();
   const ssrNonce = router.options.ssr?.nonce;
   return (

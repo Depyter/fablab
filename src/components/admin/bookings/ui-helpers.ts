@@ -2,6 +2,8 @@
 // Kept framework-free so the predicates shared with backend policy and the
 // outbox dead-letter rules can be unit tested directly.
 
+import { isViewerPlatformAdmin } from "@/components/admin/shared/permissions";
+
 export interface OutboxEventLike {
   consumedAt: number;
   attempts: number;
@@ -72,7 +74,7 @@ export function isPlatformAdmin(
   if (typeof profile?.platformAdmin === "boolean") {
     return profile.platformAdmin;
   }
-  return Boolean(profile?.privileges?.includes("platform.admin"));
+  return isViewerPlatformAdmin(profile);
 }
 
 /**

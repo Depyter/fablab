@@ -9,7 +9,6 @@
 import { v } from "convex/values";
 import { internalMutation } from "../_generated/server";
 import {
-  actorIsPlatformAdmin,
   authzMutation,
   authzQuery,
   requireOrganization,
@@ -44,7 +43,6 @@ export const listModeratableFiles = authzQuery({
     requireStaffTier(ctx.actor);
     return await listModeratableFilesService(ctx, {
       organizationId: org._id,
-      actorIsPlatformAdmin: actorIsPlatformAdmin(ctx.actor),
       ...args,
     });
   },
@@ -60,7 +58,6 @@ export const retryFileModeration = authzMutation({
     return await retryFileModerationService(ctx, {
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
-      actorIsPlatformAdmin: actorIsPlatformAdmin(ctx.actor),
       fileId: args.fileId,
     });
   },

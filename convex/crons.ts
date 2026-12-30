@@ -3,10 +3,12 @@ import { internal } from "./_generated/api";
 
 const crons = cronJobs();
 
+const MODERATION_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
 // Event-driven async queues (outbox, notifications, reminders, webhooks,
 // moderation) schedule their own wake-ups on enqueue/retry via ctx.scheduler.
-// This single hourly recovery sweep runs O(1) index peeks per queue and only
-// wakes workers with overdue rows (~870 total idle calls/month vs ~518k).
+// This hourly recovery sweep runs O(1) index peeks per queue and only wakes
+// workers with overdue rows (~870 total idle calls/month vs ~518k).
 crons.interval(
   "recover due async queues",
   { minutes: 60 },
@@ -14,7 +16,7 @@ crons.interval(
   {},
 );
 
-// Phase 2 gateway purge: daily at 03:05 UTC, 24h grace for pending uploads.
+// Gateway purge: daily at 03:05 UTC, 24h grace for pending uploads.
 crons.daily(
   "gateway purge orphaned files",
   { hourUTC: 3, minuteUTC: 5 },
@@ -28,7 +30,7 @@ crons.daily(
   "purge expired moderation tasks",
   { hourUTC: 4, minuteUTC: 15 },
   internal.content.moderationQueue.purgeModerationTasks,
-  { maxAgeMs: 2_592_000_000, limit: 200 },
+  { maxAgeMs: MODERATION_RETENTION_MS, limit: 200 },
 );
 
 // Purge expired chat presence rows in bounded batches; the mutation

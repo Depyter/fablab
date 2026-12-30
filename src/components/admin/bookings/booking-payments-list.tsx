@@ -1,6 +1,7 @@
 // Payments on a booking, with a Confirm action on each unverified
 // participant-submitted payment (the one next legal action for that row).
 import { api } from "@convex/_generated/api";
+import type { Id } from "@convex/_generated/dataModel";
 import { useQueryClient } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
 import { LoaderCircle } from "lucide-react";
@@ -14,7 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 
 export type BookingPaymentView = {
-  _id: string;
+  _id: Id<"payments">;
   kind: string;
   amountCents: number;
   mode: string;
@@ -52,15 +53,10 @@ export function BookingPaymentsList({
   const confirmPayment = useMutation(api.bookings.payments.confirmPayment);
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  async function handleConfirm(paymentId: string) {
+  async function handleConfirm(paymentId: Id<"payments">) {
     setBusyId(paymentId);
     try {
-      // paymentId comes from the detail DTO (Id<"payments">).
-      await confirmPayment({
-        paymentId: paymentId as Parameters<
-          typeof confirmPayment
-        >[0]["paymentId"],
-      });
+      await confirmPayment({ paymentId });
       toast.success("Payment confirmed");
       void queryClient.invalidateQueries();
     } catch (error) {

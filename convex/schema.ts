@@ -1,9 +1,22 @@
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 
+const optionalModerationFields = {
+  moderationStatus: v.optional(
+    v.union(
+      v.literal("pending"),
+      v.literal("clean"),
+      v.literal("flagged"),
+      v.literal("failed"),
+    ),
+  ),
+  moderationCategory: v.optional(v.string()),
+  moderationTaskId: v.optional(v.id("moderationTasks")),
+};
+
 export default defineSchema({
   // --------------------------------------------------------
-  // PHASE 1: TENANCY, IDENTITY, AUTHZ (generic)
+  // Tenancy, identity, and authz
   // --------------------------------------------------------
   organizations: defineTable({
     name: v.string(),
@@ -60,7 +73,7 @@ export default defineSchema({
   }).index("by_org", ["organizationId"]),
 
   // --------------------------------------------------------
-  // PHASE 2: GENERIC DOMAIN SERVICES (events, catalog, files)
+  // Events, catalog, and files
   // --------------------------------------------------------
   eventTypes: defineTable({
     organizationId: v.id("organizations"),
@@ -103,16 +116,7 @@ export default defineSchema({
     availability: v.optional(
       v.union(v.literal("available"), v.literal("unavailable")),
     ),
-    moderationStatus: v.optional(
-      v.union(
-        v.literal("pending"),
-        v.literal("clean"),
-        v.literal("flagged"),
-        v.literal("failed"),
-      ),
-    ),
-    moderationCategory: v.optional(v.string()),
-    moderationTaskId: v.optional(v.id("moderationTasks")),
+    ...optionalModerationFields,
     formFields: v.optional(
       v.array(
         v.object({
@@ -278,16 +282,7 @@ export default defineSchema({
     ),
     quantityTotal: v.number(),
     imageFileIds: v.array(v.id("_storage")),
-    moderationStatus: v.optional(
-      v.union(
-        v.literal("pending"),
-        v.literal("clean"),
-        v.literal("flagged"),
-        v.literal("failed"),
-      ),
-    ),
-    moderationCategory: v.optional(v.string()),
-    moderationTaskId: v.optional(v.id("moderationTasks")),
+    ...optionalModerationFields,
   })
     .index("by_org_status", ["organizationId", "status"])
     .index("by_org_moderation_status", [
@@ -307,16 +302,7 @@ export default defineSchema({
     costPerUnitCents: v.optional(v.number()),
     color: v.optional(v.string()),
     imageFileId: v.optional(v.id("_storage")),
-    moderationStatus: v.optional(
-      v.union(
-        v.literal("pending"),
-        v.literal("clean"),
-        v.literal("flagged"),
-        v.literal("failed"),
-      ),
-    ),
-    moderationCategory: v.optional(v.string()),
-    moderationTaskId: v.optional(v.id("moderationTasks")),
+    ...optionalModerationFields,
   })
     .index("by_org_category", ["organizationId", "category"])
     .index("by_org_moderation_category", [
@@ -444,7 +430,7 @@ export default defineSchema({
     .index("by_org", ["organizationId"]),
 
   // --------------------------------------------------------
-  // PHASE 3: BOOKINGS CORE (generic)
+  // Bookings core
   // --------------------------------------------------------
   bookings: defineTable({
     organizationId: v.id("organizations"),
@@ -486,16 +472,7 @@ export default defineSchema({
     attachmentFileIds: v.optional(v.array(v.id("fileRecords"))),
     archivalDeadline: v.optional(v.number()),
     createdAt: v.optional(v.number()),
-    moderationStatus: v.optional(
-      v.union(
-        v.literal("pending"),
-        v.literal("clean"),
-        v.literal("flagged"),
-        v.literal("failed"),
-      ),
-    ),
-    moderationCategory: v.optional(v.string()),
-    moderationTaskId: v.optional(v.id("moderationTasks")),
+    ...optionalModerationFields,
   })
     .index("by_org_status", ["organizationId", "status"])
     .index("by_occurrence", ["occurrenceId"])
@@ -661,7 +638,7 @@ export default defineSchema({
     }),
 
   // --------------------------------------------------------
-  // PHASE 4 — COMMS + NOTIFY (generic)
+  // Comms and notifications
   // --------------------------------------------------------
   commsConversations: defineTable({
     organizationId: v.id("organizations"),
@@ -709,16 +686,7 @@ export default defineSchema({
     content: v.string(),
     idempotencyKey: v.optional(v.string()),
     attachmentFileIds: v.optional(v.array(v.id("fileRecords"))),
-    moderationStatus: v.optional(
-      v.union(
-        v.literal("pending"),
-        v.literal("clean"),
-        v.literal("flagged"),
-        v.literal("failed"),
-      ),
-    ),
-    moderationCategory: v.optional(v.string()),
-    moderationTaskId: v.optional(v.id("moderationTasks")),
+    ...optionalModerationFields,
     createdAt: v.optional(v.number()),
   })
     // Keep both: by_thread sorts matching rows by _creationTime, while
@@ -869,7 +837,7 @@ export default defineSchema({
     .index("by_aggregate", ["organizationId", "aggregateType", "aggregateId"]),
 
   // --------------------------------------------------------
-  // PHASE 6 — COMMS PRODUCT + MONEY/PLATFORM SURFACES
+  // Comms product, webhooks, moderation, and payments
   // --------------------------------------------------------
   commsAnnouncements: defineTable({
     organizationId: v.id("organizations"),

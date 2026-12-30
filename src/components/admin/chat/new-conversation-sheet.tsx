@@ -3,11 +3,11 @@ import type { Id } from "@convex/_generated/dataModel";
 import { useQueryClient } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
 import { Check, Loader2, Plus, Search, X } from "lucide-react";
-import { type SubmitEvent, useMemo, useState } from "react";
+import { type SubmitEvent, useState } from "react";
 import { toast } from "sonner";
-import { cleanErrorMessage as chatErrorMessage } from "@/components/admin/shared/errors";
-import { initialsOf } from "@/components/admin/shared/format";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { parseSelectValue } from "@/components/admin/shared/select-utils";
+import { UserAvatar } from "@/components/admin/shared/user-avatar";
 import { Button } from "@/components/ui/button";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -41,6 +41,15 @@ import type { OrgMemberDto } from "./types";
 type ConversationKind = "channel" | "direct";
 type ConversationVisibility = "private" | "org";
 
+const CONVERSATION_KINDS: ReadonlyArray<ConversationKind> = [
+  "channel",
+  "direct",
+];
+const CONVERSATION_VISIBILITIES: ReadonlyArray<ConversationVisibility> = [
+  "private",
+  "org",
+];
+
 function MemberOption({
   member,
   selected,
@@ -73,14 +82,7 @@ function MemberOption({
       >
         {selected ? <Check className="size-3.5" /> : null}
       </span>
-      <Avatar size="sm">
-        {member.profilePicUrl ? (
-          <AvatarImage src={member.profilePicUrl} alt={member.name} />
-        ) : null}
-        <AvatarFallback className="text-xs">
-          {initialsOf(member.name)}
-        </AvatarFallback>
-      </Avatar>
+      <UserAvatar name={member.name} src={member.profilePicUrl} size="sm" />
       <span className="grid min-w-0 flex-1">
         <span className="truncate text-sm font-medium">{member.name}</span>
         <span className="truncate text-xs text-muted-foreground">
@@ -118,25 +120,26 @@ function NewConversationSheetBody({
   const [kind, setKind] = useState<ConversationKind>("channel");
   const [visibility, setVisibility] =
     useState<ConversationVisibility>("private");
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [selectedIds, setSelectedIds] = useState<Set<Id<"userProfile">>>(
+    new Set(),
+  );
   const [memberSearch, setMemberSearch] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
 
-  const candidates = useMemo(() => {
-    const selfId = profile?._id;
-    const active = (members ?? []).filter(
-      (member) => member.status === "active" && member.userProfileId !== selfId,
-    );
-    const query = memberSearch.trim().toLowerCase();
-    if (!query) return active;
-    return active.filter((member) => {
-      const nameMatch = member.name.toLowerCase().includes(query);
-      const emailMatch = member.email?.toLowerCase().includes(query) ?? false;
-      return nameMatch || emailMatch;
-    });
-  }, [members, memberSearch, profile?._id]);
+  const selfId = profile?._id;
+  const activeMembers = (members ?? []).filter(
+    (member) => member.status === "active" && member.userProfileId !== selfId,
+  );
+  const query = memberSearch.trim().toLowerCase();
+  const candidates = query
+    ? activeMembers.filter((member) => {
+        const nameMatch = member.name.toLowerCase().includes(query);
+        const emailMatch = member.email?.toLowerCase().includes(query) ?? false;
+        return nameMatch || emailMatch;
+      })
+    : activeMembers;
 
-  const toggleMember = (userProfileId: string) => {
+  const toggleMember = (userProfileId: Id<"userProfile">) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(userProfileId)) next.delete(userProfileId);
@@ -160,7 +163,7 @@ function NewConversationSheetBody({
     setFormError(null);
     setBusy(true);
     try {
-      const memberProfileIds = [...selectedIds] as Array<Id<"userProfile">>;
+      const memberProfileIds = [...selectedIds];
       const created = await createConversation({
         title: trimmedTitle,
         kind,
@@ -179,12 +182,12 @@ function NewConversationSheetBody({
         // from the list instead of retrying the whole creation blindly.
         void queryClient.invalidateQueries();
         toast.error(
-          `Conversation created, but the first thread failed: ${chatErrorMessage(threadError)}`,
+          `Conversation created, but the first thread failed: ${cleanErrorMessage(threadError)}`,
         );
         onOpenChange(false);
       }
     } catch (error) {
-      const message = chatErrorMessage(error);
+      const message = cleanErrorMessage(error);
       setFormError(message);
       toast.error(message);
     } finally {
@@ -246,7 +249,9 @@ function NewConversationSheetBody({
             <FieldLabel htmlFor="new-conversation-kind">Kind</FieldLabel>
             <Select
               value={kind}
-              onValueChange={(value) => setKind(value as ConversationKind)}
+              onValueChange={(value) =>
+                setKind(parseSelectValue(value, CONVERSATION_KINDS, kind))
+              }
               disabled={busy}
             >
               <SelectTrigger id="new-conversation-kind">
@@ -265,7 +270,13 @@ function NewConversationSheetBody({
             <Select
               value={visibility}
               onValueChange={(value) =>
-                setVisibility(value as ConversationVisibility)
+                setVisibility(
+                  parseSelectValue(
+                    value,
+                    CONVERSATION_VISIBILITIES,
+                    visibility,
+                  ),
+                )
               }
               disabled={busy}
             >
@@ -391,15 +402,6 @@ export function NewConversationSheet({
   ) => void;
 }) {
   const [busy, setBusy] = useState(false);
-  const [prevOpen, setPrevOpen] = useState(open);
-  const [sessionKey, setSessionKey] = useState(0);
-
-  if (open !== prevOpen) {
-    setPrevOpen(open);
-    if (open) {
-      setSessionKey((k) => k + 1);
-    }
-  }
 
   return (
     <Sheet
@@ -408,15 +410,16 @@ export function NewConversationSheet({
         if (!busy) onOpenChange(next);
       }}
     >
-      <SheetContent side="right" medium>
-        <NewConversationSheetBody
-          key={sessionKey}
-          busy={busy}
-          setBusy={setBusy}
-          onOpenChange={onOpenChange}
-          onCreated={onCreated}
-        />
-      </SheetContent>
+      {open ? (
+        <SheetContent side="right" medium>
+          <NewConversationSheetBody
+            busy={busy}
+            setBusy={setBusy}
+            onOpenChange={onOpenChange}
+            onCreated={onCreated}
+          />
+        </SheetContent>
+      ) : null}
     </Sheet>
   );
 }

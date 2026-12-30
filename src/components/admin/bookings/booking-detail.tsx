@@ -18,6 +18,7 @@ import {
   BookingStatusPill,
   BookingTypeBadge,
 } from "@/components/admin/shared/badges";
+import { DetailItem } from "@/components/admin/shared/detail-item";
 import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import { formatDateTime } from "@/components/admin/shared/format";
 import { ErrorState } from "@/components/admin/shared/states";
@@ -39,23 +40,6 @@ function BackLink() {
       <ArrowLeft aria-hidden="true" className="size-4" />
       All bookings
     </Link>
-  );
-}
-
-function MetaItem({
-  label,
-  children,
-  className,
-}: {
-  label: string;
-  children: React.ReactNode;
-  className?: string;
-}) {
-  return (
-    <div className={className ?? "grid gap-0.5"}>
-      <dt className="text-xs font-medium text-muted-foreground">{label}</dt>
-      <dd className="text-sm font-medium wrap-break-word">{children}</dd>
-    </div>
   );
 }
 
@@ -179,33 +163,46 @@ export function BookingDetail({
         </CardHeader>
         <CardContent>
           <dl className="grid gap-x-6 gap-y-4 sm:grid-cols-2 lg:grid-cols-3">
-            <MetaItem label="Participant">
-              {detail.client.name}
-              {detail.client.email ? (
-                <span className="block text-sm font-normal text-muted-foreground break-all">
-                  {detail.client.email}
-                </span>
-              ) : null}
-            </MetaItem>
-            <MetaItem label="Assignee">
-              {detail.assignedMaker?.name ?? "Unassigned"}
-            </MetaItem>
-            <MetaItem label="Event type">
-              {detail.eventType?.name ?? detail.service?.name ?? "—"}
-            </MetaItem>
-            <MetaItem label="Kind">
-              {detail.kind === "service_job"
-                ? "Service job"
-                : detail.kind === "event"
-                  ? "Event booking"
-                  : "Resource booking"}
-            </MetaItem>
-            <MetaItem label="Window" className="sm:col-span-2">
-              {windowText}
-            </MetaItem>
-            <MetaItem label="Created">
-              {formatDateTime(detail.createdAt)}
-            </MetaItem>
+            <DetailItem
+              label="Participant"
+              value={
+                <>
+                  {detail.client.name}
+                  {detail.client.email ? (
+                    <span className="block text-sm font-normal text-muted-foreground break-all">
+                      {detail.client.email}
+                    </span>
+                  ) : null}
+                </>
+              }
+            />
+            <DetailItem
+              label="Assignee"
+              value={detail.assignedMaker?.name ?? "Unassigned"}
+            />
+            <DetailItem
+              label="Event type"
+              value={detail.eventType?.name ?? detail.service?.name ?? "—"}
+            />
+            <DetailItem
+              label="Kind"
+              value={
+                detail.kind === "service_job"
+                  ? "Service job"
+                  : detail.kind === "event"
+                    ? "Event booking"
+                    : "Resource booking"
+              }
+            />
+            <DetailItem
+              label="Window"
+              className="sm:col-span-2"
+              value={windowText}
+            />
+            <DetailItem
+              label="Created"
+              value={formatDateTime(detail.createdAt)}
+            />
           </dl>
         </CardContent>
       </Card>
@@ -243,7 +240,7 @@ export function BookingDetail({
         <CardHeader>
           <h2 className="text-base font-semibold tracking-tight">Timeline</h2>
           <CardDescription>
-            System (outbox) events for this booking, newest first.
+            Automated booking and system events for this booking, newest first.
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -304,10 +301,6 @@ export function BookingDetail({
               appear.
             </p>
           ) : null}
-          <p className="border-t border-border px-5 py-3 text-sm text-muted-foreground">
-            Gap: the timeline shows outbox system events only. Staff actions
-            also write audit rows, but there is no per-booking audit query yet.
-          </p>
         </CardContent>
       </Card>
     </div>

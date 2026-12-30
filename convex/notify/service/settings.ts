@@ -1,4 +1,4 @@
-// Phase 4 notify settings domain service: owns notificationSettings table
+// Notify settings domain service: owns notificationSettings table
 // access and business rules (defaults, quiet-hours/reminder-offset validation,
 // sorted upsert, and audit). Convex endpoints in ../settings.ts stay thin
 // authz/validator wrappers over these functions; other domains should call the

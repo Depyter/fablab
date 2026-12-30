@@ -1,4 +1,4 @@
-// Phase 2 catalog: materials with an append-only stock ledger.
+// Catalog materials with an append-only stock ledger.
 // currentStockMilli is a cache over stockMovements; status is derived.
 // Thin endpoints: authz + args validators; domain logic lives in
 // catalog/service/materials.ts.

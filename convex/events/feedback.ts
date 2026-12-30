@@ -1,6 +1,6 @@
-// Phase 5 post-event feedback surveys: attendees with a checked-in or
-// attended registration submit one rating + comment per occurrence; staff
-// list aggregated results without exposing participant emails.
+// Events feedback endpoints: attendees with a checked-in or attended
+// registration submit one rating + comment per occurrence; staff list
+// aggregated results without exposing participant emails.
 // Thin endpoints: authz + args validators; domain logic and table access live
 // in service/feedback.ts.
 import { v } from "convex/values";

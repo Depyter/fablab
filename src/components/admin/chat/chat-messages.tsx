@@ -1,36 +1,26 @@
+import { ExternalLink, Info } from "lucide-react";
 import {
-  Box,
-  ExternalLink,
-  File as FileIcon,
-  FileText,
-  Info,
-} from "lucide-react";
-import { initialsOf } from "@/components/admin/shared/format";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+  AttachmentIcon,
+  isImageMime,
+  isVideoMime,
+} from "@/components/admin/shared/attachments";
+import {
+  formatDateTime,
+  isSameLocalDay,
+} from "@/components/admin/shared/format";
+import { UserAvatar } from "@/components/admin/shared/user-avatar";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import {
   fileExtension,
   formatDayDivider,
   formatLegacyRole,
-  formatMessageDateTime,
   formatMessageTime,
   legacyRoleBadgeVariant,
 } from "./chat-utils";
 import type { ChatMessageDto } from "./types";
 
 type MessageFile = ChatMessageDto["files"][number];
-
-function AttachmentIcon({ fileType }: { fileType: string | null }) {
-  if (!fileType) return <FileIcon className="size-4" />;
-  if (fileType.startsWith("model/") || fileType === "application/step") {
-    return <Box className="size-4" />;
-  }
-  if (fileType === "application/pdf") {
-    return <FileText className="size-4" />;
-  }
-  return <FileIcon className="size-4" />;
-}
 
 function MessageFiles({
   files,
@@ -40,12 +30,10 @@ function MessageFiles({
   onMediaLoaded?: () => void;
 }) {
   if (files.length === 0) return null;
-  const images = files.filter((file) => file.fileType?.startsWith("image/"));
-  const videos = files.filter((file) => file.fileType?.startsWith("video/"));
+  const images = files.filter((file) => isImageMime(file.fileType));
+  const videos = files.filter((file) => isVideoMime(file.fileType));
   const generic = files.filter(
-    (file) =>
-      !file.fileType?.startsWith("image/") &&
-      !file.fileType?.startsWith("video/"),
+    (file) => !isImageMime(file.fileType) && !isVideoMime(file.fileType),
   );
 
   return (
@@ -104,7 +92,7 @@ function MessageFiles({
                   aria-hidden="true"
                   className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground"
                 >
-                  <AttachmentIcon fileType={file.fileType} />
+                  <AttachmentIcon mimeType={file.fileType} />
                 </span>
                 <span className="grid min-w-0 flex-1">
                   <span className="truncate text-sm font-medium">{name}</span>
@@ -131,10 +119,6 @@ function RemovedNotice() {
       This message was removed for violating content policies.
     </p>
   );
-}
-
-function isSameLocalDay(a: number, b: number): boolean {
-  return new Date(a).toDateString() === new Date(b).toDateString();
 }
 
 function isFirstMessageInGroup(
@@ -220,20 +204,16 @@ export function ChatMessages({
               >
                 <div className="w-8 shrink-0 pt-0.5">
                   {firstInGroup ? (
-                    <Avatar>
-                      {message.senderProfilePicUrl ? (
-                        <AvatarImage src={message.senderProfilePicUrl} alt="" />
-                      ) : null}
-                      <AvatarFallback>
-                        {initialsOf(message.sender)}
-                      </AvatarFallback>
-                    </Avatar>
+                    <UserAvatar
+                      name={message.sender}
+                      src={message.senderProfilePicUrl}
+                      size="default"
+                    />
                   ) : null}
                 </div>
                 <div className="min-w-0 flex-1 pb-0.5">
                   <span className="sr-only">
-                    {message.sender}, {formatMessageDateTime(message.createdAt)}
-                    :
+                    {message.sender}, {formatDateTime(message.createdAt)}:
                   </span>
                   {firstInGroup ? (
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -254,7 +234,7 @@ export function ChatMessages({
                       ) : null}
                       <time
                         dateTime={new Date(message.createdAt).toISOString()}
-                        title={formatMessageDateTime(message.createdAt)}
+                        title={formatDateTime(message.createdAt)}
                         className="text-xs text-muted-foreground tabular-nums"
                       >
                         {formatMessageTime(message.createdAt)}

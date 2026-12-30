@@ -1,6 +1,6 @@
-// Phase 7.2B booking line operations (staff-only): add/update/delete usage
-// lines and manual line pricing, keeping invoice totals = sum of frozen lines,
-// resource capacity checks, and allocated-material stock movements in sync.
+// Booking line operations (staff-only): add/update/delete usage lines and
+// manual line pricing, keeping invoice totals = sum of frozen lines, resource
+// capacity checks, and allocated-material stock movements in sync.
 // Thin endpoints: authz + args validators; domain logic and table access live
 // in service/lines.ts.
 import { v } from "convex/values";

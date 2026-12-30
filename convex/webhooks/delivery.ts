@@ -1,4 +1,4 @@
-// Phase 6 webhook delivery worker endpoints: thin args-validator wrappers over
+// Webhook delivery worker endpoints: thin args-validator wrappers over
 // the webhooks delivery service. All table access and business rules (leases,
 // fair quotas, authorization, signed HTTP dispatch + URL/redirect checks,
 // retry/backoff/dead-letter, audits) live in service/delivery.ts.

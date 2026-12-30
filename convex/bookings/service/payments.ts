@@ -1,5 +1,5 @@
-// Phase 3/6 payments domain service: owns payments table access and business
-// rules (recorded/unverified payments, refunds, voids, metadata amendments,
+// Payments domain service: owns payments table access and business rules
+// (recorded/unverified payments, refunds, voids, metadata amendments,
 // proof-file claims, remaining-balance caps with payment-intent reservations,
 // ledger recomputation, paid transitions, audit, and outbox emission). Convex
 // endpoints in ../payments.ts stay thin authz/validator wrappers over these
@@ -23,7 +23,7 @@ import {
 import { getOrganizationById } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
-import { resolveSortOrder } from "../../lib/invariants";
+import { compareByCreationAsc, resolveSortOrder } from "../../lib/invariants";
 import { emitDomainEvent } from "../../outbox/service";
 import {
   listPaymentDocsPageByBooking,
@@ -238,6 +238,30 @@ async function requirePaymentInOrganization(
   return payment;
 }
 
+async function listPaymentsByOrgModeReference(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    organizationId: Id<"organizations">;
+    mode: Doc<"payments">["mode"];
+    reference: string;
+    overflowMessage: string;
+  },
+): Promise<Array<Doc<"payments">>> {
+  return assertBoundedRows(
+    await ctx.db
+      .query("payments")
+      .withIndex("by_org_mode_reference", (q) =>
+        q
+          .eq("organizationId", args.organizationId)
+          .eq("mode", args.mode)
+          .eq("reference", args.reference),
+      )
+      .take(MAX_BOOKING_REFERENCE_ROWS + 1),
+    MAX_BOOKING_REFERENCE_ROWS,
+    args.overflowMessage,
+  );
+}
+
 export interface RepairBookingTotalPaidCentsArgs {
   organizationId: Id<"organizations">;
   bookingId: Id<"bookings">;
@@ -445,19 +469,12 @@ async function updatePaymentMetadataRecord(
     patch.mode = args.mode;
   }
   if (args.reference !== undefined || args.mode !== undefined) {
-    const duplicates = assertBoundedRows(
-      await ctx.db
-        .query("payments")
-        .withIndex("by_org_mode_reference", (q) =>
-          q
-            .eq("organizationId", args.organizationId)
-            .eq("mode", nextMode)
-            .eq("reference", nextReference),
-        )
-        .take(MAX_BOOKING_REFERENCE_ROWS + 1),
-      MAX_BOOKING_REFERENCE_ROWS,
-      "Payment reference matches",
-    );
+    const duplicates = await listPaymentsByOrgModeReference(ctx, {
+      organizationId: args.organizationId,
+      mode: nextMode,
+      reference: nextReference,
+      overflowMessage: "Payment reference matches",
+    });
     if (
       duplicates.some(
         (p) =>
@@ -502,99 +519,81 @@ async function updatePaymentMetadataRecord(
   return fresh;
 }
 
-/**
- * Core payment creation shared by direct `recordPayment` and provider
- * settlement. Enforces replay/remaining-balance caps (including open
- * payment-intent reservations), claims proof files, emits the outbox event,
- * audits, and drives the system "paid" transition. Cross-domain callers
- * (paymentIntents settlement) should use this service API instead of writing
- * the payments ledger directly.
- */
-export async function recordPaymentRecord(
-  ctx: MutationCtx,
-  input: RecordPaymentRecordInput,
-): Promise<{
+type RecordPaymentRecordResult = {
   paymentId: Id<"payments">;
   totalPaidCents: number;
   bookingStatus: string;
   paymentStatus: Doc<"payments">["status"];
   deduplicated: boolean;
   paymentIntentId?: Id<"paymentIntents">;
-}> {
-  const { booking } = input;
-  assertCents(input.amountCents, "amountCents");
-  if (input.amountCents <= 0) {
-    throw new ConvexError("amountCents must be positive");
-  }
-  const reference = input.reference.trim();
-  if (!reference) throw new ConvexError("reference must not be empty");
+};
 
-  // Replay lookup happens BEFORE booking-status and remaining-balance checks
-  // so retrying the same request is idempotent even after staff confirmation
-  // (unverified -> recorded) or after the booking auto-transitions to paid.
-  const duplicates = assertBoundedRows(
-    await ctx.db
-      .query("payments")
-      .withIndex("by_org_mode_reference", (q) =>
-        q
-          .eq("organizationId", input.organizationId)
-          .eq("mode", input.mode)
-          .eq("reference", reference),
-      )
-      .take(MAX_BOOKING_REFERENCE_ROWS + 1),
-    MAX_BOOKING_REFERENCE_ROWS,
-    "Payment reference matches",
-  );
+async function findDuplicatePaymentRecord(
+  ctx: MutationCtx,
+  input: RecordPaymentRecordInput,
+  reference: string,
+  booking: Doc<"bookings">,
+): Promise<RecordPaymentRecordResult | null> {
+  const duplicates = await listPaymentsByOrgModeReference(ctx, {
+    organizationId: input.organizationId,
+    mode: input.mode,
+    reference,
+    overflowMessage: "Payment reference matches",
+  });
   const duplicate = duplicates.find(
-    (p) => p.kind === "payment" && p.status !== "void",
+    (payment) => payment.kind === "payment" && payment.status !== "void",
   );
-  if (duplicate) {
-    if (
-      duplicate.bookingId !== booking._id ||
-      duplicate.amountCents !== input.amountCents
-    ) {
-      throw new ConvexError(`Duplicate payment reference: ${reference}`);
-    }
-    const statusCompatible =
-      duplicate.status === input.status ||
-      (input.status === "unverified" && duplicate.status === "recorded");
-    if (!statusCompatible) {
-      throw new ConvexError(
-        `Duplicate payment reference: ${reference} (existing payment is ${duplicate.status})`,
-      );
-    }
-    if (
-      input.paymentIntentId !== undefined &&
-      duplicate.paymentIntentId !== input.paymentIntentId
-    ) {
-      throw new ConvexError(
-        `Payment reference ${reference} is already used by another payment`,
-      );
-    }
-    const totalPaidCents = await recomputeTotalPaid(ctx, booking);
-    const freshBooking = await ctx.db.get("bookings", booking._id);
-    return {
-      paymentId: duplicate._id,
-      totalPaidCents,
-      bookingStatus: freshBooking?.status ?? booking.status,
-      paymentStatus: duplicate.status,
-      deduplicated: true,
-      ...(duplicate.paymentIntentId !== undefined
-        ? { paymentIntentId: duplicate.paymentIntentId }
-        : {}),
-    };
+  if (!duplicate) return null;
+  if (
+    duplicate.bookingId !== booking._id ||
+    duplicate.amountCents !== input.amountCents
+  ) {
+    throw new ConvexError(`Duplicate payment reference: ${reference}`);
   }
+  const statusCompatible =
+    duplicate.status === input.status ||
+    (input.status === "unverified" && duplicate.status === "recorded");
+  if (!statusCompatible) {
+    throw new ConvexError(
+      `Duplicate payment reference: ${reference} (existing payment is ${duplicate.status})`,
+    );
+  }
+  if (
+    input.paymentIntentId !== undefined &&
+    duplicate.paymentIntentId !== input.paymentIntentId
+  ) {
+    throw new ConvexError(
+      `Payment reference ${reference} is already used by another payment`,
+    );
+  }
+  const totalPaidCents = await recomputeTotalPaid(ctx, booking);
+  const freshBooking = await ctx.db.get("bookings", booking._id);
+  return {
+    paymentId: duplicate._id,
+    totalPaidCents,
+    bookingStatus: freshBooking?.status ?? booking.status,
+    paymentStatus: duplicate.status,
+    deduplicated: true,
+    ...(duplicate.paymentIntentId !== undefined
+      ? { paymentIntentId: duplicate.paymentIntentId }
+      : {}),
+  };
+}
 
+async function assertPaymentRecordingAllowed(
+  ctx: MutationCtx,
+  input: RecordPaymentRecordInput,
+  reference: string,
+): Promise<void> {
+  const { booking } = input;
   await assertOccurrenceNotCancelled(ctx, booking);
-
-  // Deposits may be recorded while pending/approved; the transition to
-  // paid (when fully covered) still follows the kind's workflow graph.
+  // Deposits may be recorded while pending/approved; the transition to paid
+  // still follows the kind's workflow graph.
   if (!["pending", "approved", "completed"].includes(booking.status)) {
     throw new ConvexError(
       `Booking in status ${booking.status} cannot receive payments`,
     );
   }
-
   // Direct/unverified submissions and staff payments must not squat a reserved
   // provider external reference (settlement passes its own paymentIntentId).
   if (input.paymentIntentId === undefined) {
@@ -604,17 +603,19 @@ export async function recordPaymentRecord(
       reference,
     });
   }
+}
 
-  // Remaining-balance caps (recorded + pending-unverified count toward the
-  // cap so a payment cannot be double-submitted past the total; unexpired
-  // open payment intents also reserve balance).
-  // Single streamed pass computes both committedCents and recordedCents;
-  // void/terminal/expired rows of any history size are skipped in batches.
+async function assertPaymentWithinRemainingBalance(
+  ctx: MutationCtx,
+  input: RecordPaymentRecordInput,
+): Promise<Awaited<ReturnType<typeof scanBookingPaymentLedger>>> {
+  const { booking } = input;
+  // Remaining-balance caps: recorded + pending-unverified count toward the
+  // cap and unexpired open payment intents also reserve balance.
   const ledger = await scanBookingPaymentLedger(ctx, {
     bookingId: booking._id,
     organizationId: booking.organizationId,
   });
-  const committedCents = ledger.committedCents;
   const reservedIntentsCents = await sumReservedIntentCentsByBooking(ctx, {
     bookingId: booking._id,
     now: Date.now(),
@@ -627,7 +628,7 @@ export async function recordPaymentRecord(
     assertPaymentAmountWithinRemaining({
       amountCents: input.amountCents,
       totalCents: booking.totalCents,
-      committedCents,
+      committedCents: ledger.committedCents,
       reservedCents: reservedIntentsCents,
     });
   } catch (e) {
@@ -637,10 +638,17 @@ export async function recordPaymentRecord(
         : "Payment exceeds the remaining booking balance",
     );
   }
+  return ledger;
+}
 
-  const paymentId = await ctx.db.insert("payments", {
+async function insertRecordedPaymentRow(
+  ctx: MutationCtx,
+  input: RecordPaymentRecordInput,
+  reference: string,
+): Promise<Id<"payments">> {
+  return await ctx.db.insert("payments", {
     organizationId: input.organizationId,
-    bookingId: booking._id,
+    bookingId: input.booking._id,
     ...(input.paymentIntentId !== undefined
       ? { paymentIntentId: input.paymentIntentId }
       : {}),
@@ -653,27 +661,41 @@ export async function recordPaymentRecord(
     ...(input.proofNote !== undefined ? { proofNote: input.proofNote } : {}),
     recordedBy: input.recordedBy,
   });
+}
 
-  if (input.proofFileIds && input.proofFileIds.length > 0) {
-    if (!input.proofClaim) {
-      throw new ConvexError("Proof files require a proof uploader identity");
-    }
-    const storageIds = await claimProofFileStorageIds(ctx, {
-      fileIds: input.proofFileIds,
-      claimedById: String(paymentId),
-      organizationId: input.organizationId,
-      actorProfileId: input.proofClaim.actorProfileId,
-      allowedUploaderProfileIds: input.proofClaim.allowedUploaderProfileIds,
-      actorIsPlatformAdmin: input.proofClaim.actorIsPlatformAdmin,
-    });
-    await ctx.db.patch("payments", paymentId, {
-      proofFileIds: storageIds,
-    });
+async function attachProofFilesToPayment(
+  ctx: MutationCtx,
+  paymentId: Id<"payments">,
+  input: RecordPaymentRecordInput,
+): Promise<void> {
+  if (!input.proofFileIds || input.proofFileIds.length === 0) return;
+  if (!input.proofClaim) {
+    throw new ConvexError("Proof files require a proof uploader identity");
   }
+  const storageIds = await claimProofFileStorageIds(ctx, {
+    fileIds: input.proofFileIds,
+    claimedById: String(paymentId),
+    organizationId: input.organizationId,
+    actorProfileId: input.proofClaim.actorProfileId,
+    allowedUploaderProfileIds: input.proofClaim.allowedUploaderProfileIds,
+    actorIsPlatformAdmin: input.proofClaim.actorIsPlatformAdmin,
+  });
+  await ctx.db.patch("payments", paymentId, { proofFileIds: storageIds });
+}
 
+async function applyRecordedPaymentLedgerEffects(
+  ctx: MutationCtx,
+  args: {
+    input: RecordPaymentRecordInput;
+    paymentId: Id<"payments">;
+    reference: string;
+    recordedCents: number;
+  },
+): Promise<number> {
+  const { input, paymentId, reference } = args;
+  const { booking } = input;
   const totalPaidCents =
-    ledger.recordedCents +
-    (input.status === "recorded" ? input.amountCents : 0);
+    args.recordedCents + (input.status === "recorded" ? input.amountCents : 0);
   if (!Number.isSafeInteger(totalPaidCents)) {
     throw new ConvexError("Recorded payment total exceeds safe integer range");
   }
@@ -704,7 +726,49 @@ export async function recordPaymentRecord(
     targetId: paymentId,
     details: `${input.amountCents} ${input.mode} ref=${reference} status=${input.status}`,
   });
+  return totalPaidCents;
+}
 
+/**
+ * Core payment creation shared by direct `recordPayment` and provider
+ * settlement. Enforces replay/remaining-balance caps (including open
+ * payment-intent reservations), claims proof files, emits the outbox event,
+ * audits, and drives the system "paid" transition. Cross-domain callers
+ * (paymentIntents settlement) should use this service API instead of writing
+ * the payments ledger directly.
+ */
+export async function recordPaymentRecord(
+  ctx: MutationCtx,
+  input: RecordPaymentRecordInput,
+): Promise<RecordPaymentRecordResult> {
+  const { booking } = input;
+  assertCents(input.amountCents, "amountCents");
+  if (input.amountCents <= 0) {
+    throw new ConvexError("amountCents must be positive");
+  }
+  const reference = input.reference.trim();
+  if (!reference) throw new ConvexError("reference must not be empty");
+
+  // Replay lookup happens before status/balance guards so retries are
+  // idempotent after confirmation or auto-transition to paid.
+  const duplicateResult = await findDuplicatePaymentRecord(
+    ctx,
+    input,
+    reference,
+    booking,
+  );
+  if (duplicateResult) return duplicateResult;
+
+  await assertPaymentRecordingAllowed(ctx, input, reference);
+  const ledger = await assertPaymentWithinRemainingBalance(ctx, input);
+  const paymentId = await insertRecordedPaymentRow(ctx, input, reference);
+  await attachProofFilesToPayment(ctx, paymentId, input);
+  const totalPaidCents = await applyRecordedPaymentLedgerEffects(ctx, {
+    input,
+    paymentId,
+    reference,
+    recordedCents: ledger.recordedCents,
+  });
   const bookingStatus =
     input.status === "recorded"
       ? await maybeTransitionPaid(
@@ -876,6 +940,25 @@ function mapLegacyPaymentMode(
   return mode;
 }
 
+async function auditMarkedPaid(
+  ctx: MutationCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    bookingId: Id<"bookings">;
+    details: string;
+  },
+): Promise<void> {
+  await writeAudit(ctx, {
+    organizationId: args.organizationId,
+    actorProfileId: args.actorProfileId,
+    action: "booking.markedPaid",
+    targetType: "booking",
+    targetId: args.bookingId,
+    details: args.details,
+  });
+}
+
 /**
  * Legacy mark-paid flow: records the remaining balance when uncovered,
  * transitions zero-total bookings, or amends the latest recorded payment's
@@ -923,7 +1006,7 @@ export async function markBookingPaid(
     ...new Set([actorProfileId, booking.participantProfileId]),
   ];
   // Single streamed pass for committed/recorded nets plus the latest
-  // recorded payment; long void/unverified history cannot brick mark-paid.
+  // recorded payment without materializing history.
   const ledger = await scanBookingPaymentLedger(ctx, {
     bookingId: booking._id,
     organizationId: booking.organizationId,
@@ -931,16 +1014,14 @@ export async function markBookingPaid(
   const committedCents = ledger.committedCents;
   if (booking.totalCents === 0) {
     if (booking.status === "paid") {
-      await writeAudit(ctx, {
+      await auditMarkedPaid(ctx, {
         organizationId: args.organizationId,
         actorProfileId,
-        action: "booking.markedPaid",
-        targetType: "booking",
-        targetId: booking._id,
+        bookingId: booking._id,
         details: `zero-total alreadyPaid ref=${receiptString}`,
       });
       return {
-        paymentId: null as Id<"payments"> | null,
+        paymentId: null,
         totalPaidCents: booking.totalPaidCents,
         bookingStatus: booking.status,
       };
@@ -961,16 +1042,14 @@ export async function markBookingPaid(
       actorKind: "system",
       actorProfileId,
     });
-    await writeAudit(ctx, {
+    await auditMarkedPaid(ctx, {
       organizationId: args.organizationId,
       actorProfileId,
-      action: "booking.markedPaid",
-      targetType: "booking",
-      targetId: booking._id,
+      bookingId: booking._id,
       details: `zero-total ref=${receiptString}`,
     });
     return {
-      paymentId: null as Id<"payments"> | null,
+      paymentId: null,
       totalPaidCents: booking.totalPaidCents,
       bookingStatus: transitioned.to,
     };
@@ -995,12 +1074,10 @@ export async function markBookingPaid(
       auditActorProfileId: actorProfileId,
       transitionActorProfileId: actorProfileId,
     });
-    await writeAudit(ctx, {
+    await auditMarkedPaid(ctx, {
       organizationId: args.organizationId,
       actorProfileId,
-      action: "booking.markedPaid",
-      targetType: "booking",
-      targetId: booking._id,
+      bookingId: booking._id,
       details: `payment=${result.paymentId} ref=${receiptString} mode=${mode}`,
     });
     return {
@@ -1026,12 +1103,10 @@ export async function markBookingPaid(
       proofNote: proof,
       proofFileIds: args.proofFileIds,
     });
-    await writeAudit(ctx, {
+    await auditMarkedPaid(ctx, {
       organizationId: args.organizationId,
       actorProfileId,
-      action: "booking.markedPaid",
-      targetType: "booking",
-      targetId: booking._id,
+      bookingId: booking._id,
       details: `amended payment=${updated._id} ref=${receiptString} mode=${mode}`,
     });
     const totalPaidCents = await recomputeTotalPaid(ctx, booking);
@@ -1144,7 +1219,7 @@ export async function voidPayment(
   if (payment.status === "void") {
     return {
       paymentId: payment._id,
-      status: "void" as const,
+      status: "void",
       totalPaidCents: booking.totalPaidCents,
     };
   }
@@ -1165,7 +1240,7 @@ export async function voidPayment(
   });
   return {
     paymentId: payment._id,
-    status: "void" as const,
+    status: "void",
     totalPaidCents,
   };
 }
@@ -1180,27 +1255,204 @@ function formatMinorUnits(
   return `${(amountCents / 10 ** exponent).toFixed(exponent)} ${code}`;
 }
 
+function parseRefundReferences(args: {
+  reference?: string;
+  clientRequestId?: string;
+}): {
+  explicitReference: string | undefined;
+  clientDerivedReference: string | undefined;
+  compositeReference: string | undefined;
+} {
+  const explicitReference =
+    args.reference === undefined ? undefined : args.reference.trim();
+  if (args.reference !== undefined && !explicitReference) {
+    throw new ConvexError("reference must not be empty");
+  }
+  const clientRequestId =
+    args.clientRequestId === undefined
+      ? undefined
+      : args.clientRequestId.trim();
+  if (args.clientRequestId !== undefined && !clientRequestId) {
+    throw new ConvexError("clientRequestId must not be empty");
+  }
+  const clientDerivedReference = clientRequestId
+    ? `refund-request:${clientRequestId}`
+    : undefined;
+  const compositeReference =
+    explicitReference && clientDerivedReference
+      ? `${explicitReference}::${clientDerivedReference}`
+      : undefined;
+  return { explicitReference, clientDerivedReference, compositeReference };
+}
+
+function refundReplayMatcher(args: {
+  booking: Doc<"bookings">;
+  payment: Doc<"payments">;
+  amountCents?: number;
+}): (row: Doc<"payments">) => boolean {
+  return (row) =>
+    row.bookingId === args.booking._id &&
+    row.relatedPaymentId === args.payment._id &&
+    (args.amountCents === undefined || row.amountCents === args.amountCents);
+}
+
+async function findExistingRefundByKeys(
+  ctx: MutationCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    payment: Doc<"payments">;
+    lookupKeys: ReadonlyArray<string>;
+    matchesReplay: (row: Doc<"payments">) => boolean;
+  },
+): Promise<Doc<"payments"> | undefined> {
+  let existingRefund: Doc<"payments"> | undefined;
+  for (const key of args.lookupKeys) {
+    const candidates = (
+      await listPaymentsByOrgModeReference(ctx, {
+        organizationId: args.organizationId,
+        mode: args.payment.mode,
+        reference: key,
+        overflowMessage: "Refund reference matches",
+      })
+    )
+      .filter((p) => p.kind === "refund" && p.status === "recorded")
+      .sort(compareByCreationAsc);
+    if (candidates.length === 0) continue;
+    const matching = candidates.find(args.matchesReplay);
+    if (!matching) {
+      throw new ConvexError(`Duplicate refund reference: ${key}`);
+    }
+    if (existingRefund && existingRefund._id !== matching._id) {
+      throw new ConvexError(`Duplicate refund reference: ${key}`);
+    }
+    existingRefund = matching;
+  }
+  return existingRefund;
+}
+
+function resolvePartialRefundReplay(
+  existingRefund: Doc<"payments"> | undefined,
+  args: {
+    explicitReference: string | undefined;
+    clientDerivedReference: string | undefined;
+    partialCandidateCount: number;
+    hasPartialCandidate: boolean;
+    partialReplayMatch: Doc<"payments"> | null;
+  },
+): Doc<"payments"> | undefined {
+  if (
+    existingRefund ||
+    (!args.explicitReference && !args.clientDerivedReference)
+  ) {
+    return existingRefund;
+  }
+  // Partial-key replay within this booking: the original call may have stored
+  // the composite reference while the retry supplies only one key.
+  if (args.partialCandidateCount > 1) {
+    throw new ConvexError(
+      `Duplicate refund reference: ${args.explicitReference ?? args.clientDerivedReference}`,
+    );
+  }
+  if (args.partialReplayMatch !== null) {
+    return args.partialReplayMatch;
+  }
+  if (args.hasPartialCandidate) {
+    throw new ConvexError(
+      `Duplicate refund reference: ${args.explicitReference ?? args.clientDerivedReference}`,
+    );
+  }
+  return existingRefund;
+}
+
+async function resolveRefundAmount(
+  ctx: MutationCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    requestedAmount?: number;
+    refundable: number;
+    explicitReference: string | undefined;
+    clientDerivedReference: string | undefined;
+    recordedRefundAmounts: ReadonlySet<number>;
+  },
+): Promise<number> {
+  const amountCents = args.requestedAmount ?? args.refundable;
+  assertCents(amountCents, "amountCents");
+  if (amountCents <= 0 || amountCents > args.refundable) {
+    const organization = await getOrganizationById(ctx, args.organizationId);
+    const formatted = formatMinorUnits(args.refundable, organization?.currency);
+    throw new ConvexError(
+      `Refund amount must be in (0, ${args.refundable}]: this payment has ${formatted} (${args.refundable} minor units) remaining refundable balance`,
+    );
+  }
+  if (!args.explicitReference && !args.clientDerivedReference) {
+    if (args.recordedRefundAmounts.has(amountCents)) {
+      const organization = await getOrganizationById(ctx, args.organizationId);
+      const formatted = formatMinorUnits(amountCents, organization?.currency);
+      throw new ConvexError(
+        `Duplicate keyless refund amount (${formatted}) for this payment; supply a reference or clientRequestId to confirm an intentional repeat refund`,
+      );
+    }
+  }
+  return amountCents;
+}
+
+async function revertPaidBookingAfterRefund(
+  ctx: MutationCtx,
+  booking: Doc<"bookings">,
+  totalPaidCents: number,
+  actorProfileId: Id<"userProfile">,
+): Promise<void> {
+  if (booking.status !== "paid" || totalPaidCents >= booking.totalCents) return;
+  const fresh = await ctx.db.get("bookings", booking._id);
+  if (!fresh) return;
+  const revertTo = fresh.kind === "service_job" ? "completed" : "approved";
+  await transitionBooking(ctx, {
+    booking: fresh,
+    to: revertTo,
+    actorKind: "staff",
+    actorProfileId,
+  });
+}
+
+async function emitRefundLedgerSideEffects(
+  ctx: MutationCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    booking: Doc<"bookings">;
+    payment: Doc<"payments">;
+    refundId: Id<"payments">;
+    amountCents: number;
+  },
+): Promise<void> {
+  await emitDomainEvent(ctx, {
+    organizationId: args.organizationId,
+    aggregateType: "booking",
+    aggregateId: args.booking._id,
+    eventType: "payment.refunded",
+    payload: {
+      bookingId: args.booking._id,
+      refundId: args.refundId,
+      amountCents: args.amountCents,
+    },
+  });
+  await writeAudit(ctx, {
+    organizationId: args.organizationId,
+    actorProfileId: args.actorProfileId,
+    action: "payment.refunded",
+    targetType: "payment",
+    targetId: args.refundId,
+    details: `${args.amountCents} of ${args.payment._id} booking=${args.booking._id} ref=${args.payment.reference}`,
+  });
+}
+
 /**
  * Refund a recorded payment up to its remaining refundable balance. Inserts a
  * recorded refund row, recomputes the booking ledger, reverts a fully covered
- * paid booking to completed when the refund drops it below the total, emits
- * the outbox event, and audits.
- *
- * Idempotency (mirrors the `recordPayment` replay lookup, which runs before
- * status/balance guards): when the caller supplies an explicit `reference`
- * and/or a `clientRequestId`, an existing recorded refund with the same
- * organization/mode/reference key is returned instead of inserting a second
- * ledger row, with `deduplicated: true`. Reusing a key with a different
- * booking, related payment, or (when supplied) amount is rejected as a
- * duplicate. The `clientRequestId` is encoded into the stored refund
- * `reference` (`refund-request:<clientRequestId>`, or
- * `<reference>::refund-request:…` when both keys are supplied) because the
- * payments table has no dedicated idempotency column. With neither key, a
- * unique reference is generated per call so keyless sequential partial
- * refunds keep working, but a keyless refund matching an existing recorded
- * refund amount on the same payment is rejected as a likely double-click/
- * retry: callers must supply `reference` or `clientRequestId` to confirm an
- * intentional repeat of the same amount.
+ * paid booking when the refund drops it below the total, emits the outbox
+ * event, and audits. Explicit `reference`/`clientRequestId` keys make retries
+ * idempotent; keyless repeats of the same amount are rejected as likely
+ * double-clicks.
  */
 export async function refundPayment(
   ctx: MutationCtx,
@@ -1229,31 +1481,11 @@ export async function refundPayment(
     payment.bookingId,
     args.organizationId,
   );
-  const explicitReference =
-    args.reference === undefined ? undefined : args.reference.trim();
-  if (args.reference !== undefined && !explicitReference) {
-    throw new ConvexError("reference must not be empty");
-  }
-  const clientRequestId =
-    args.clientRequestId === undefined
-      ? undefined
-      : args.clientRequestId.trim();
-  if (args.clientRequestId !== undefined && !clientRequestId) {
-    throw new ConvexError("clientRequestId must not be empty");
-  }
+  const { explicitReference, clientDerivedReference, compositeReference } =
+    parseRefundReferences(args);
   if (args.amountCents !== undefined) {
     assertCents(args.amountCents, "amountCents");
   }
-  const clientDerivedReference = clientRequestId
-    ? `refund-request:${clientRequestId}`
-    : undefined;
-  const compositeReference =
-    explicitReference && clientDerivedReference
-      ? `${explicitReference}::${clientDerivedReference}`
-      : undefined;
-  // Streamed refund guard: already-refunded sum/count and the partial-key
-  // replay probe are accumulated in one pass, so long void/unverified
-  // history cannot brick refunds.
   const refundScan = await scanBookingRefundGuard(ctx, {
     bookingId: booking._id,
     organizationId: booking.organizationId,
@@ -1265,16 +1497,14 @@ export async function refundPayment(
       ? { expectedAmountCents: args.amountCents }
       : {}),
   });
-  const alreadyRefunded = refundScan.alreadyRefundedCents;
-  const refundable = payment.amountCents - alreadyRefunded;
-
-  // Replay lookup happens BEFORE the claimed/amount guards so retrying the
-  // same refund is idempotent even after the first call consumed the
-  // refundable balance or reverted a paid booking.
-  const matchesReplay = (row: Doc<"payments">): boolean =>
-    row.bookingId === booking._id &&
-    row.relatedPaymentId === payment._id &&
-    (args.amountCents === undefined || row.amountCents === args.amountCents);
+  const refundable = payment.amountCents - refundScan.alreadyRefundedCents;
+  const matchesReplay = refundReplayMatcher({
+    booking,
+    payment,
+    ...(args.amountCents !== undefined
+      ? { amountCents: args.amountCents }
+      : {}),
+  });
   const lookupKeys = [
     ...new Set(
       [compositeReference, explicitReference, clientDerivedReference].filter(
@@ -1282,53 +1512,21 @@ export async function refundPayment(
       ),
     ),
   ];
-  let existingRefund: Doc<"payments"> | undefined;
-  for (const key of lookupKeys) {
-    const candidates = assertBoundedRows(
-      await ctx.db
-        .query("payments")
-        .withIndex("by_org_mode_reference", (q) =>
-          q
-            .eq("organizationId", args.organizationId)
-            .eq("mode", payment.mode)
-            .eq("reference", key),
-        )
-        .take(MAX_BOOKING_REFERENCE_ROWS + 1),
-      MAX_BOOKING_REFERENCE_ROWS,
-      "Refund reference matches",
-    )
-      .filter((p) => p.kind === "refund" && p.status === "recorded")
-      .sort(
-        (a, b) =>
-          a._creationTime - b._creationTime || a._id.localeCompare(b._id),
-      );
-    if (candidates.length === 0) continue;
-    const matching = candidates.find(matchesReplay);
-    if (!matching) {
-      throw new ConvexError(`Duplicate refund reference: ${key}`);
-    }
-    if (existingRefund && existingRefund._id !== matching._id) {
-      throw new ConvexError(`Duplicate refund reference: ${key}`);
-    }
-    existingRefund = matching;
-  }
-  if (!existingRefund && (explicitReference || clientDerivedReference)) {
-    // Partial-key replay within this booking: the original call may have
-    // stored the composite reference while the retry supplies only one key.
-    // Reject ambiguous partial keys when multiple composite refunds match.
-    if (refundScan.partialCandidateCount > 1) {
-      throw new ConvexError(
-        `Duplicate refund reference: ${explicitReference ?? clientDerivedReference}`,
-      );
-    }
-    if (refundScan.partialReplayMatch !== null) {
-      existingRefund = refundScan.partialReplayMatch;
-    } else if (refundScan.hasPartialCandidate) {
-      throw new ConvexError(
-        `Duplicate refund reference: ${explicitReference ?? clientDerivedReference}`,
-      );
-    }
-  }
+  // Replay lookup happens before claimed/amount guards so retries are
+  // idempotent after the first call consumed the balance or reverted status.
+  const existingByKey = await findExistingRefundByKeys(ctx, {
+    organizationId: args.organizationId,
+    payment,
+    lookupKeys,
+    matchesReplay,
+  });
+  const existingRefund = resolvePartialRefundReplay(existingByKey, {
+    explicitReference,
+    clientDerivedReference,
+    partialCandidateCount: refundScan.partialCandidateCount,
+    hasPartialCandidate: refundScan.hasPartialCandidate,
+    partialReplayMatch: refundScan.partialReplayMatch,
+  });
   if (existingRefund) {
     const totalPaidCents = await recomputeTotalPaid(ctx, booking);
     return {
@@ -1337,31 +1535,21 @@ export async function refundPayment(
       deduplicated: true,
     };
   }
-
   if (booking.status === "claimed") {
     throw new ConvexError(
       "Cannot refund a claimed booking; revert the claim first",
     );
   }
-  const amountCents = args.amountCents ?? refundable;
-  assertCents(amountCents, "amountCents");
-  if (amountCents <= 0 || amountCents > refundable) {
-    const organization = await getOrganizationById(ctx, args.organizationId);
-    const formatted = formatMinorUnits(refundable, organization?.currency);
-    throw new ConvexError(
-      `Refund amount must be in (0, ${refundable}]: this payment has ${formatted} (${refundable} minor units) remaining refundable balance`,
-    );
-  }
-  if (!explicitReference && !clientDerivedReference) {
-    if (refundScan.recordedRefundAmounts.has(amountCents)) {
-      const organization = await getOrganizationById(ctx, args.organizationId);
-      const formatted = formatMinorUnits(amountCents, organization?.currency);
-      throw new ConvexError(
-        `Duplicate keyless refund amount (${formatted}) for this payment; supply a reference or clientRequestId to confirm an intentional repeat refund`,
-      );
-    }
-  }
-
+  const amountCents = await resolveRefundAmount(ctx, {
+    organizationId: args.organizationId,
+    ...(args.amountCents !== undefined
+      ? { requestedAmount: args.amountCents }
+      : {}),
+    refundable,
+    explicitReference,
+    clientDerivedReference,
+    recordedRefundAmounts: refundScan.recordedRefundAmounts,
+  });
   const reference =
     compositeReference ??
     explicitReference ??
@@ -1380,32 +1568,19 @@ export async function refundPayment(
     recordedBy: args.actorProfileId,
   });
   const totalPaidCents = await recomputeTotalPaid(ctx, booking);
-  if (booking.status === "paid" && totalPaidCents < booking.totalCents) {
-    const fresh = await ctx.db.get("bookings", booking._id);
-    if (fresh) {
-      const revertTo = fresh.kind === "service_job" ? "completed" : "approved";
-      await transitionBooking(ctx, {
-        booking: fresh,
-        to: revertTo,
-        actorKind: "staff",
-        actorProfileId: args.actorProfileId,
-      });
-    }
-  }
-  await emitDomainEvent(ctx, {
-    organizationId: args.organizationId,
-    aggregateType: "booking",
-    aggregateId: booking._id,
-    eventType: "payment.refunded",
-    payload: { bookingId: booking._id, refundId, amountCents },
-  });
-  await writeAudit(ctx, {
+  await revertPaidBookingAfterRefund(
+    ctx,
+    booking,
+    totalPaidCents,
+    args.actorProfileId,
+  );
+  await emitRefundLedgerSideEffects(ctx, {
     organizationId: args.organizationId,
     actorProfileId: args.actorProfileId,
-    action: "payment.refunded",
-    targetType: "payment",
-    targetId: refundId,
-    details: `${amountCents} of ${payment._id} booking=${booking._id} ref=${payment.reference}`,
+    booking,
+    payment,
+    refundId,
+    amountCents,
   });
   return { refundId, totalPaidCents, deduplicated: false };
 }

@@ -21,22 +21,25 @@ export function isCents(value: number): boolean {
   return Number.isSafeInteger(value) && value >= 0;
 }
 
-export function assertSafeMoney(value: number, label = "money amount"): number {
+function assertMoneyAmount(value: number, message: string): number {
   if (!isCents(value)) {
-    throw new Error(
-      `${label} must be a non-negative integer amount of minor units within the safe integer range, got ${value}`,
-    );
+    throw new Error(message);
   }
   return value;
 }
 
+export function assertSafeMoney(value: number, label = "money amount"): number {
+  return assertMoneyAmount(
+    value,
+    `${label} must be a non-negative integer amount of minor units within the safe integer range, got ${value}`,
+  );
+}
+
 export function assertCents(value: number, field: string): number {
-  if (!isCents(value)) {
-    throw new Error(
-      `${field} must be a non-negative integer amount of minor units, got ${value}`,
-    );
-  }
-  return value;
+  return assertMoneyAmount(
+    value,
+    `${field} must be a non-negative integer amount of minor units, got ${value}`,
+  );
 }
 
 /**
@@ -146,6 +149,41 @@ export function timeRateCostCentsForMs(
   return mulDivRoundHalfUp(rate, durationMs, minutesPerUnit * 60_000);
 }
 
+function recoverExactDurationMs(
+  durationMinutes: number,
+  rawDurationMs: number,
+): number {
+  if (
+    Number.isInteger(rawDurationMs) &&
+    rawDurationMs / 60_000 === durationMinutes
+  ) {
+    return rawDurationMs;
+  }
+  // `durationMinutes` is often derived as `ms / 60_000`; at large
+  // magnitudes the float64 round-trip can land on a half-integer (e.g.
+  // 4349036275025675.5 for 4349036275025675 ms), so Math.round can pick
+  // the wrong integer neighbor. Recover the candidate whole-millisecond
+  // value whose division reproduces the input duration exactly.
+  const floorMs = Math.floor(rawDurationMs);
+  let recovered: number | null = null;
+  for (let delta = -2; delta <= 3; delta += 1) {
+    const candidate = floorMs + delta;
+    if (
+      Number.isSafeInteger(candidate) &&
+      candidate >= 0 &&
+      candidate / 60_000 === durationMinutes &&
+      (recovered === null ||
+        Math.abs(candidate - rawDurationMs) <
+          Math.abs(recovered - rawDurationMs))
+    ) {
+      recovered = candidate;
+    }
+  }
+  if (recovered !== null) return recovered;
+  if (Number.isInteger(rawDurationMs)) return rawDurationMs;
+  throw new Error("durationMinutes must resolve to whole milliseconds");
+}
+
 /**
  * Exact time cost in minor units for a rate per `unitName`.
  * Requires durationMinutes to resolve to whole milliseconds (e.g. 0.5 min,
@@ -175,43 +213,7 @@ export function timeRateCostCents(
   ) {
     throw new Error("duration cost exceeds safe integer range");
   }
-  let exactMs: number;
-  if (
-    Number.isInteger(rawDurationMs) &&
-    rawDurationMs / 60_000 === durationMinutes
-  ) {
-    exactMs = rawDurationMs;
-  } else {
-    // `durationMinutes` is often derived as `ms / 60_000`; at large
-    // magnitudes the float64 round-trip can land on a half-integer (e.g.
-    // 4349036275025675.5 for 4349036275025675 ms), so Math.round can pick
-    // the wrong integer neighbor. Recover the candidate whole-millisecond
-    // value whose division reproduces the input duration exactly.
-    const floorMs = Math.floor(rawDurationMs);
-    let recovered: number | null = null;
-    for (let delta = -2; delta <= 3; delta += 1) {
-      const candidate = floorMs + delta;
-      if (
-        Number.isSafeInteger(candidate) &&
-        candidate >= 0 &&
-        candidate / 60_000 === durationMinutes &&
-        (recovered === null ||
-          Math.abs(candidate - rawDurationMs) <
-            Math.abs(recovered - rawDurationMs))
-      ) {
-        recovered = candidate;
-      }
-    }
-    if (recovered === null) {
-      if (Number.isInteger(rawDurationMs)) {
-        exactMs = rawDurationMs;
-      } else {
-        throw new Error("durationMinutes must resolve to whole milliseconds");
-      }
-    } else {
-      exactMs = recovered;
-    }
-  }
+  const exactMs = recoverExactDurationMs(durationMinutes, rawDurationMs);
   return timeRateCostCentsForMs(rateCents, exactMs, unitName);
 }
 

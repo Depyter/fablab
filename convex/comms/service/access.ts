@@ -1,8 +1,8 @@
-// Phase 4/7 comms chat access domain service: owns shared conversation/thread
-// access gates, active organization-member checks, member trace cleanup, and
-// title validation used by the chat endpoints and cross-domain consumers.
-// The compatible convex/comms/chat.ts module re-exports the cross-domain
-// helpers (`requireConversationForActor`, `isActiveOrgMemberProfile`) for
+// Comms chat access domain service: owns shared conversation/thread access
+// gates, active organization-member checks, member trace cleanup, and title
+// validation used by the chat endpoints and cross-domain consumers. The
+// compatible convex/comms/chat.ts module re-exports the cross-domain helpers
+// (`requireConversationForActor`, `isActiveOrgMemberProfile`) for
 // presence/outbox callers.
 //
 // Cross-domain booking and identity reads route through the bookings and
@@ -13,10 +13,8 @@ import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { getBookingById } from "../../bookings/service";
 import {
-  getMembershipForOrgUser,
-  getProfileById,
-  isActiveOrgMembership,
-  isProfileSuspendedProfile,
+  getActiveOrgMember,
+  isActiveProfileAndMember,
 } from "../../identity/service";
 import { type Actor, actorIsStaffTier, requirePolicy } from "../../lib/authz";
 
@@ -210,30 +208,28 @@ export async function loadActiveOrgMember(
   profile: Doc<"userProfile">;
   membership: Doc<"memberships">;
 } | null> {
-  const profile = await getProfileById(ctx, profileId);
-  if (!profile || isProfileSuspendedProfile(profile)) return null;
-  const membership = await getMembershipForOrgUser(
-    ctx,
-    organizationId,
-    profileId,
-  );
-  if (!membership || !isActiveOrgMembership(membership)) return null;
-  return { profile, membership };
+  return await getActiveOrgMember(ctx, organizationId, profileId);
 }
 
 /**
- * Return the profile when it is an active, non-suspended member of the
- * organization, otherwise `null`. Cross-domain API re-exported from
- * `convex/comms/chat.ts` (presence uses it to filter listings to active org
- * members).
+ * Return the profile when the organization is active and the profile is an
+ * active, non-suspended member, otherwise `null`. Cross-domain API
+ * re-exported from `convex/comms/chat.ts` (presence uses it to filter listings
+ * to active org members).
  */
 export async function isActiveOrgMemberProfile(
   ctx: ReadCtx,
   organizationId: Id<"organizations">,
   profileId: Id<"userProfile">,
 ): Promise<Doc<"userProfile"> | null> {
-  const active = await loadActiveOrgMember(ctx, organizationId, profileId);
-  return active?.profile ?? null;
+  const active = await getActiveOrgMember(ctx, organizationId, profileId);
+  if (!active) return null;
+  const eligible = await isActiveProfileAndMember(
+    ctx,
+    organizationId,
+    profileId,
+  );
+  return eligible ? active.profile : null;
 }
 
 /**

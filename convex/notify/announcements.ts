@@ -1,4 +1,4 @@
-// Phase 6 comms product: occurrence announcements fanned out to active
+// Notify occurrence announcements fanned out to active
 // seat-holding registrants who are active org members and have not opted out
 // of announcements.
 // Thin endpoint: authz policy + args validators; domain logic and table access

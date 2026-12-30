@@ -67,20 +67,11 @@ export function isOwnerRole(role: OrgRole): boolean {
   return role === "owner";
 }
 
-export type ActorStatus = "anonymous" | "active" | "suspended";
-export type Relationship = "owner" | "assignee" | "member" | "none";
+const ACTOR_STATUSES = ["anonymous", "active", "suspended"] as const;
+export type ActorStatus = (typeof ACTOR_STATUSES)[number];
 
-const ACTOR_STATUSES: ReadonlyArray<ActorStatus> = [
-  "anonymous",
-  "active",
-  "suspended",
-];
-const RELATIONSHIPS: ReadonlyArray<Relationship> = [
-  "owner",
-  "assignee",
-  "member",
-  "none",
-];
+const RELATIONSHIPS = ["owner", "assignee", "member", "none"] as const;
+export type Relationship = (typeof RELATIONSHIPS)[number];
 
 export interface PolicyInput {
   actorStatus: ActorStatus;
@@ -89,26 +80,7 @@ export interface PolicyInput {
   platformAdmin?: boolean;
 }
 
-export type PolicyAction =
-  | "org.read"
-  | "org.update"
-  | "org.archive"
-  | "member.invite"
-  | "member.role"
-  | "member.remove"
-  | "member.suspend"
-  | "member.unsuspend"
-  | "catalog.manage"
-  | "session.manage"
-  | "booking.create"
-  | "booking.read"
-  | "booking.manage"
-  | "payment.record"
-  | "webhooks.manage"
-  | "chat.participate"
-  | "profile.readSelf";
-
-export const POLICY_ACTIONS: ReadonlyArray<PolicyAction> = [
+export const POLICY_ACTIONS = [
   "org.read",
   "org.update",
   "org.archive",
@@ -126,7 +98,8 @@ export const POLICY_ACTIONS: ReadonlyArray<PolicyAction> = [
   "webhooks.manage",
   "chat.participate",
   "profile.readSelf",
-];
+] as const;
+export type PolicyAction = (typeof POLICY_ACTIONS)[number];
 
 export type DenyReason =
   | "anonymous"
@@ -141,7 +114,7 @@ export interface PolicyDecision {
   reason: "ok" | DenyReason;
 }
 
-const allow: PolicyDecision = { allowed: true, reason: "ok" };
+const allow: PolicyDecision = Object.freeze({ allowed: true, reason: "ok" });
 const deny = (reason: DenyReason): PolicyDecision => ({
   allowed: false,
   reason,
@@ -153,7 +126,7 @@ function isOneOf<T extends string>(
 ): value is T {
   return (
     typeof value === "string" &&
-    (allowedValues as ReadonlyArray<string>).includes(value)
+    allowedValues.some((allowed) => allowed === value)
   );
 }
 

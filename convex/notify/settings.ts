@@ -1,4 +1,4 @@
-// Phase 4 notify: org notification settings as data (quiet hours, reminder
+// Notify: org notification settings as data (quiet hours, reminder
 // offsets). Defaults are used when an org has not configured rows yet.
 // Thin endpoints: authz + args validators; domain logic and table access live
 // in service/settings.ts.

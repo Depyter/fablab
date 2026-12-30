@@ -1,13 +1,6 @@
-// Phase 4/7 comms chat core domain service: owns conversation, member, thread,
+// Comms chat core domain service: owns conversation, member, thread,
 // read-cursor, thread-booking-status, and listConversations operations for the
 // thin endpoint wrappers in ../chat.ts.
-//
-// Remaining chat.ts sections deferred to a follow-up pass: messaging
-// (sendMessage/listMessages/getMessagesPaginated and message DTO projection),
-// message moderation (getMessageInternal/applyMessageModeration/
-// moderateMessage), entity conversation/system-message helpers
-// (ensureEntityConversation/postSystemMessage), and booking archival
-// (archiveConversationForBooking).
 //
 // Cross-domain booking and identity reads route through the bookings and
 // identity service APIs; only comms table access lives in this module.
@@ -31,6 +24,7 @@ import {
   type DisplayLegacyRole,
   displayLegacyRoleFor,
 } from "../../lib/displayRole";
+import { compareStrings, resolveScanLimit } from "../../lib/invariants";
 import { getSafeProfilePicUrl } from "../../lib/profileHelpers";
 import {
   type ActorReadCtx,
@@ -51,6 +45,19 @@ import {
 
 const MAX_THREADS_PER_CONVERSATION_LIST = 100;
 const MAX_TOTAL_THREADS_PER_LIST = 2000;
+
+function compareActivityDesc(
+  a: { _creationTime: number; _id: string; lastMessageAt?: number },
+  b: { _creationTime: number; _id: string; lastMessageAt?: number },
+): number {
+  const aAt = a.lastMessageAt ?? a._creationTime;
+  const bAt = b.lastMessageAt ?? b._creationTime;
+  if (bAt !== aAt) return bAt - aAt;
+  if (a._creationTime !== b._creationTime) {
+    return b._creationTime - a._creationTime;
+  }
+  return compareStrings(a._id, b._id);
+}
 
 /** Member row returned by `listConversationMembers` / `listAddableMembers`. */
 export interface ConversationMemberDto {
@@ -337,13 +344,7 @@ export async function listConversationMembersForActor(
       ...(showEmails ? { email: profile.email } : {}),
     });
   }
-  out.sort((a, b) =>
-    a.userProfileId < b.userProfileId
-      ? -1
-      : a.userProfileId > b.userProfileId
-        ? 1
-        : 0,
-  );
+  out.sort((a, b) => compareStrings(a.userProfileId, b.userProfileId));
   return out;
 }
 
@@ -373,10 +374,7 @@ export async function listAddableMembersForActor(
   );
   await requireConversationAccess(ctx, conversation);
   requireConversationManagement(ctx.actor, conversation);
-  const limit = args.limit ?? 50;
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
-    throw new ConvexError("limit must be an integer in [1, 200]");
-  }
+  const limit = resolveScanLimit(args.limit, 200, { defaultLimit: 50 });
   const search = args.search?.trim().toLowerCase();
   const showEmails = actorCanViewEmails(ctx.actor);
 
@@ -431,13 +429,11 @@ export async function listAddableMembersForActor(
     candidates.push({ profile, orgRole: membership.role });
   }
   candidates.sort((a, b) => {
-    const aName = a.profile.name.toLowerCase();
-    const bName = b.profile.name.toLowerCase();
-    if (aName < bName) return -1;
-    if (aName > bName) return 1;
-    if (a.profile._id < b.profile._id) return -1;
-    if (a.profile._id > b.profile._id) return 1;
-    return 0;
+    const byName = compareStrings(
+      a.profile.name.toLowerCase(),
+      b.profile.name.toLowerCase(),
+    );
+    return byName !== 0 ? byName : compareStrings(a.profile._id, b.profile._id);
   });
   const out: Array<ConversationMemberDto> = [];
   for (const candidate of candidates.slice(0, limit)) {
@@ -492,19 +488,6 @@ export async function updateConversationTitleForActor(
     details: title,
   });
   return { conversationId: conversation._id, title };
-}
-
-function compareConversationActivityDesc(
-  a: Doc<"commsConversations">,
-  b: Doc<"commsConversations">,
-): number {
-  const aAt = a.lastMessageAt ?? a._creationTime;
-  const bAt = b.lastMessageAt ?? b._creationTime;
-  if (bAt !== aAt) return bAt - aAt;
-  if (b._creationTime !== a._creationTime) {
-    return b._creationTime - a._creationTime;
-  }
-  return a._id < b._id ? -1 : a._id > b._id ? 1 : 0;
 }
 
 /**
@@ -562,9 +545,7 @@ export async function listConversationsForActor(
       if (conversation.organizationId !== org._id) continue;
       byId.set(conversation._id, conversation);
     }
-    conversations = [...byId.values()]
-      .sort(compareConversationActivityDesc)
-      .slice(0, 200);
+    conversations = [...byId.values()].sort(compareActivityDesc).slice(0, 200);
   } else {
     // Non-staff: filter to accessible conversations BEFORE applying limit.
     const byId = new Map<Id<"commsConversations">, Doc<"commsConversations">>();
@@ -593,7 +574,7 @@ export async function listConversationsForActor(
           conversation.visibility === "org" ||
           memberConversationIds.has(conversation._id),
       )
-      .sort(compareConversationActivityDesc)
+      .sort(compareActivityDesc)
       .slice(0, 200);
   }
   const out: Array<ConversationListEntry> = [];
@@ -621,15 +602,7 @@ export async function listConversationsForActor(
             .take(threadTake)
         : [];
     remainingThreadBudget -= threadRows.length;
-    const sortedThreads = [...threadRows].sort((a, b) => {
-      const aAt = a.lastMessageAt ?? a._creationTime;
-      const bAt = b.lastMessageAt ?? b._creationTime;
-      if (bAt !== aAt) return bAt - aAt;
-      if (b._creationTime !== a._creationTime) {
-        return b._creationTime - a._creationTime;
-      }
-      return a._id < b._id ? -1 : a._id > b._id ? 1 : 0;
-    });
+    const sortedThreads = [...threadRows].sort(compareActivityDesc);
     const threads: Array<ConversationThreadDto> = [];
     let unreadCount = 0;
     for (const thread of sortedThreads) {
@@ -739,10 +712,7 @@ export async function listThreadsForActor(
     args.conversationId,
     org._id,
   );
-  const limit = args.limit ?? 100;
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
-    throw new ConvexError("limit must be an integer in [1, 200]");
-  }
+  const limit = resolveScanLimit(args.limit, 200, { defaultLimit: 100 });
   const threads = await ctx.db
     .query("commsThreads")
     .withIndex("by_conversation", (q) =>

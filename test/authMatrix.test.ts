@@ -8,7 +8,7 @@ import {
   PUBLIC_ENDPOINT_ALLOWLIST,
 } from "./authMatrixContract";
 import { resolveTestSubject, setupUsers } from "./helper";
-import { enableUnmoderatedTextForTests } from "./testEnv";
+import { enableUnmoderatedTextForTests, withEnv } from "./testEnv";
 
 // Auth-matrix fixtures create benign event/catalog/booking content; text
 // moderation itself is exercised fail-closed in phase7ModerationQueue.test.ts.
@@ -1636,60 +1636,6 @@ async function expectRejected(
   expect((caught as Error).message, ref).toMatch(pattern);
 }
 
-type SeederEnvKey = "VITE_ENV" | "ENABLE_DUMMY_SEEDER" | "CONVEX_DEPLOYMENT";
-
-async function withDummySeederEnv<T>(fn: () => Promise<T>): Promise<T> {
-  const keys: SeederEnvKey[] = [
-    "VITE_ENV",
-    "ENABLE_DUMMY_SEEDER",
-    "CONVEX_DEPLOYMENT",
-  ];
-  const previous = new Map<SeederEnvKey, string | undefined>();
-  for (const key of keys) {
-    previous.set(key, process.env[key]);
-  }
-  process.env.VITE_ENV = "development";
-  process.env.ENABLE_DUMMY_SEEDER = "true";
-  delete process.env.CONVEX_DEPLOYMENT;
-  try {
-    return await fn();
-  } finally {
-    for (const key of keys) {
-      const value = previous.get(key);
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
-    }
-  }
-}
-
-async function withDisabledDummySeederEnv<T>(fn: () => Promise<T>): Promise<T> {
-  const keys: SeederEnvKey[] = [
-    "VITE_ENV",
-    "ENABLE_DUMMY_SEEDER",
-    "CONVEX_DEPLOYMENT",
-  ];
-  const previous = new Map<SeederEnvKey, string | undefined>();
-  for (const key of keys) {
-    previous.set(key, process.env[key]);
-    delete process.env[key];
-  }
-  try {
-    return await fn();
-  } finally {
-    for (const key of keys) {
-      const value = previous.get(key);
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
-    }
-  }
-}
-
 describe("runtime authz wrapper matrix", () => {
   test("runtime matrix matches the curated contract for every endpoint and module", () => {
     const matrixRefs = new Set<string>();
@@ -2235,50 +2181,68 @@ describe("runtime authz wrapper matrix", () => {
   test("isolated owner tier: dev-only dummyData clear enforces owner/platform-admin and dev env", async () => {
     const endpoint = endpointByRef("api.admin.dummyData.clearDummyData");
     const fx = await setupMatrix();
-    await withDisabledDummySeederEnv(async () => {
-      for (const [label, actor] of [
-        ["owner", fx.actors.owner],
-        ["platform admin", fx.actors.platformAdminMember],
-      ] as const) {
-        await expectRejected(
-          `${endpoint.ref} (${label}, seeder disabled)`,
-          endpoint.call(actor, fx),
-          /Dummy data seeder is disabled/,
+    await withEnv(
+      {
+        VITE_ENV: undefined,
+        ENABLE_DUMMY_SEEDER: undefined,
+        CONVEX_DEPLOYMENT: undefined,
+      },
+      async () => {
+        for (const [label, actor] of [
+          ["owner", fx.actors.owner],
+          ["platform admin", fx.actors.platformAdminMember],
+        ] as const) {
+          await expectRejected(
+            `${endpoint.ref} (${label}, seeder disabled)`,
+            endpoint.call(actor, fx),
+            /Dummy data seeder is disabled/,
+          );
+        }
+      },
+    );
+    await withEnv(
+      {
+        VITE_ENV: "development",
+        ENABLE_DUMMY_SEEDER: "true",
+        CONVEX_DEPLOYMENT: undefined,
+      },
+      async () => {
+        for (const [label, actor, pattern] of [
+          ["anonymous", fx.actors.anon, /Unauthenticated call/],
+          [
+            "suspended profile",
+            fx.actors.suspendedProfile,
+            /Account suspended/,
+          ],
+          [
+            "non-member explicit org",
+            fx.actors.nonMember,
+            /Not a member of this organization/,
+          ],
+          [
+            "member of another org",
+            fx.actors.otherOrgMember,
+            /Not a member of this organization/,
+          ],
+          ["plain member", fx.actors.member, /Forbidden: insufficient-role/],
+          ["staff", fx.actors.staff, /Forbidden: insufficient-role/],
+          ["org admin", fx.actors.orgAdmin, /Forbidden: insufficient-role/],
+        ] as const) {
+          await expectRejected(
+            `${endpoint.ref} (${label})`,
+            endpoint.call(actor, fx),
+            pattern,
+          );
+        }
+        const ownerResult = await endpoint.call(fx.actors.owner, fx);
+        endpoint.assertAllowed?.(ownerResult, fx);
+        const platformAdminResult = await endpoint.call(
+          fx.actors.platformAdminMember,
+          fx,
         );
-      }
-    });
-    await withDummySeederEnv(async () => {
-      for (const [label, actor, pattern] of [
-        ["anonymous", fx.actors.anon, /Unauthenticated call/],
-        ["suspended profile", fx.actors.suspendedProfile, /Account suspended/],
-        [
-          "non-member explicit org",
-          fx.actors.nonMember,
-          /Not a member of this organization/,
-        ],
-        [
-          "member of another org",
-          fx.actors.otherOrgMember,
-          /Not a member of this organization/,
-        ],
-        ["plain member", fx.actors.member, /Forbidden: insufficient-role/],
-        ["staff", fx.actors.staff, /Forbidden: insufficient-role/],
-        ["org admin", fx.actors.orgAdmin, /Forbidden: insufficient-role/],
-      ] as const) {
-        await expectRejected(
-          `${endpoint.ref} (${label})`,
-          endpoint.call(actor, fx),
-          pattern,
-        );
-      }
-      const ownerResult = await endpoint.call(fx.actors.owner, fx);
-      endpoint.assertAllowed?.(ownerResult, fx);
-      const platformAdminResult = await endpoint.call(
-        fx.actors.platformAdminMember,
-        fx,
-      );
-      endpoint.assertAllowed?.(platformAdminResult, fx);
-    });
+        endpoint.assertAllowed?.(platformAdminResult, fx);
+      },
+    );
   });
 
   test("isolated owner tier: archiveOrganization is owner/platform-admin only", async () => {

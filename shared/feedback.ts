@@ -17,9 +17,12 @@ export interface FeedbackValue {
  * MAX_FEEDBACK_COMMENT_LENGTH characters. Throws on any invalid input rather
  * than coercing or truncating.
  */
+function isObjectInput(value: unknown): boolean {
+  return typeof value === "object" && value !== null;
+}
+
 export function validateFeedback(input: FeedbackInput): FeedbackValue {
-  const rawInput: unknown = input;
-  if (typeof rawInput !== "object" || rawInput === null) {
+  if (!isObjectInput(input)) {
     throw new Error("feedback input must be an object");
   }
   const { rating, comment } = input;

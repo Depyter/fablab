@@ -19,19 +19,12 @@ export function formatDayDivider(ts: number): string {
   });
 }
 
-export function formatMessageDateTime(ts: number): string {
-  return new Date(ts).toLocaleString([], {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
-}
-
-export function formatThreadActivity(lastMessageAt: number | null): string {
+export function formatThreadActivity(
+  lastMessageAt: number | null,
+  now: number,
+): string {
   if (lastMessageAt === null) return "No messages";
-  return relativeLabel(lastMessageAt);
+  return relativeLabel(lastMessageAt, now);
 }
 
 export function kindLabel(kind: string): string {
@@ -77,7 +70,6 @@ export function roleBadgeVariant(
     case "admin":
       return "default";
     case "staff":
-      return "outline";
     case "maker":
       return "outline";
     default:

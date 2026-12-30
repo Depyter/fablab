@@ -1,17 +1,18 @@
-// Phase 1 identity memberships domain service: owns memberships, invitations,
-// related userProfile reads, member-listing DTOs, and comms offboarding cleanup
-// through the comms domain service API. Convex endpoints in ../memberships.ts
-// stay thin authz/validator wrappers over these functions; other domains
-// should call the exported helpers below instead of reading or writing these
-// tables directly.
+// Identity memberships domain service: owns memberships, invitations, related
+// userProfile reads, member-listing DTOs, and comms offboarding cleanup through
+// the comms domain service API. Convex endpoints in ../memberships.ts stay
+// thin authz/validator wrappers over these functions; other domains should
+// call the exported helpers below instead of reading or writing these tables
+// directly.
 import { ConvexError } from "convex/values";
+import { isRecord } from "../../../shared/primitives";
 import { components } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { removeOrgMemberCommsAccess } from "../../comms/service";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
-import { assertNoControlChars, resolveScanLimit } from "../../lib/invariants";
+import { resolveScanLimit, sliceLookaheadPage } from "../../lib/invariants";
 import {
   decodeCursorTimeFields,
   decodeJsonCursorObject,
@@ -23,7 +24,11 @@ import {
   isOrganizationActive,
   MAX_LIST_SCAN,
 } from "./organizations";
-import { getProfileById, isProfileSuspendedProfile } from "./profiles";
+import {
+  getProfileById,
+  isProfileSuspendedProfile,
+  normalizeEmail,
+} from "./profiles";
 
 const INVITE_TTL_MS = 7 * 24 * 3600_000;
 /** Hard cap for bounded membership list queries. */
@@ -135,25 +140,19 @@ export interface UnsuspendMemberArgs {
   membershipId: Id<"memberships">;
 }
 
-function normalizeEmail(email: string): string {
-  assertNoControlChars(email, "email");
-  const normalized = email.trim().toLowerCase();
-  if (
-    normalized.length > 320 ||
-    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)
-  ) {
+function assertValidEmail(email: string): string {
+  if (email.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     throw new ConvexError("Invalid email address");
   }
-  return normalized;
+  return email;
 }
 
 /**
  * Load a membership by id. Returns `null` when it does not exist. Raw read:
  * includes suspended memberships and does not check organization archive
- * state. Cross-domain callers should use this source helper instead of reading
- * the `memberships` table directly.
+ * state.
  */
-export async function getMembershipById(
+async function getMembershipById(
   ctx: DbCtx,
   membershipId: Id<"memberships">,
 ): Promise<Doc<"memberships"> | null> {
@@ -207,15 +206,56 @@ interface OrgMembershipPageCursor {
   id: Id<"memberships">;
 }
 
-function normalizeCursorId<TableName extends "userProfile" | "memberships">(
+const ORG_MEMBERSHIP_PAGE_CURSOR_KEYS: ReadonlySet<string> = new Set([
+  "userProfileId",
+  "creationTime",
+  "creationTimeFraction",
+  "id",
+]);
+const ORG_MEMBER_PROFILE_IDS_CURSOR_KEYS: ReadonlySet<string> = new Set([
+  ...ORG_MEMBERSHIP_PAGE_CURSOR_KEYS,
+  "lastEmittedProfileId",
+]);
+
+function decodeCursorId<TableName extends "userProfile" | "memberships">(
   ctx: DbCtx,
   table: TableName,
   value: unknown,
-): Id<TableName> | null {
-  if (typeof value !== "string" || value.length === 0) return null;
-  return typeof ctx.db.normalizeId === "function"
-    ? ctx.db.normalizeId(table, value)
-    : (value as Id<TableName>);
+  message: string,
+): Id<TableName> {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new ConvexError(message);
+  }
+  if (typeof ctx.db.normalizeId === "function") {
+    const normalized = ctx.db.normalizeId(table, value);
+    if (normalized === null) {
+      throw new ConvexError(message);
+    }
+    return normalized;
+  }
+  // Minimal unit-test db fakes omit normalizeId; the value shape is already
+  // validated above and production deployments always provide normalizeId.
+  return value as Id<TableName>;
+}
+
+function decodeOrgMembershipCursorFields(
+  ctx: DbCtx,
+  obj: Record<string, unknown>,
+  message: string,
+): OrgMembershipPageCursor {
+  const userProfileId = decodeCursorId(
+    ctx,
+    "userProfile",
+    obj.userProfileId,
+    message,
+  );
+  const id = decodeCursorId(ctx, "memberships", obj.id, message);
+  const creationTime = decodeCursorTimeFields(obj, message);
+  return {
+    userProfileId,
+    creationTime,
+    id,
+  };
 }
 
 function decodeOrgMembershipPageCursor(
@@ -225,34 +265,14 @@ function decodeOrgMembershipPageCursor(
   const message = "Invalid organization membership page cursor";
   const obj = decodeJsonCursorObject(raw, message);
   const keys = Object.keys(obj);
-  const allowedKeys = new Set([
-    "userProfileId",
-    "creationTime",
-    "creationTimeFraction",
-    "id",
-  ]);
   if (
     keys.length < 3 ||
     keys.length > 4 ||
-    keys.some((key) => !allowedKeys.has(key))
+    keys.some((key) => !ORG_MEMBERSHIP_PAGE_CURSOR_KEYS.has(key))
   ) {
     throw new ConvexError(message);
   }
-  const userProfileId = normalizeCursorId(
-    ctx,
-    "userProfile",
-    obj.userProfileId,
-  );
-  const id = normalizeCursorId(ctx, "memberships", obj.id);
-  const creationTime = decodeCursorTimeFields(obj, message);
-  if (userProfileId === null || id === null) {
-    throw new ConvexError(message);
-  }
-  return {
-    userProfileId,
-    creationTime,
-    id,
-  };
+  return decodeOrgMembershipCursorFields(ctx, obj, message);
 }
 
 function encodeOrgMembershipPageCursor(membership: Doc<"memberships">): string {
@@ -299,58 +319,13 @@ export async function listOrgMembershipsPage(
     args.cursor !== undefined
       ? decodeOrgMembershipPageCursor(ctx, args.cursor)
       : null;
-  let raw: Array<Doc<"memberships">>;
-  if (cursor === null) {
-    raw = await ctx.db
-      .query("memberships")
-      .withIndex("by_org_user", (q) =>
-        q.eq("organizationId", args.organizationId),
-      )
-      .order("asc")
-      .take(limit + 1);
-  } else {
-    const sameProfile = await ctx.db
-      .query("memberships")
-      .withIndex("by_org_user", (q) =>
-        q
-          .eq("organizationId", args.organizationId)
-          .eq("userProfileId", cursor.userProfileId)
-          .gte("_creationTime", cursor.creationTime),
-      )
-      .order("asc")
-      // Keyset cursor tie-break skips same-time rows at/before the cursor id.
-      // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) =>
-        q.or(
-          q.gt(q.field("_creationTime"), cursor.creationTime),
-          q.and(
-            q.eq(q.field("_creationTime"), cursor.creationTime),
-            q.gt(q.field("_id"), cursor.id),
-          ),
-        ),
-      )
-      .take(limit + 1);
-    if (sameProfile.length > limit) {
-      raw = sameProfile;
-    } else {
-      const remaining = Math.min(
-        limit - sameProfile.length,
-        MAX_ORG_MEMBERSHIP_LIST_LIMIT,
-      );
-      const laterProfiles = await ctx.db
-        .query("memberships")
-        .withIndex("by_org_user", (q) =>
-          q
-            .eq("organizationId", args.organizationId)
-            .gt("userProfileId", cursor.userProfileId),
-        )
-        .order("asc")
-        .take(remaining + 1);
-      raw = [...sameProfile, ...laterProfiles];
-    }
-  }
-  const truncated = raw.length > limit;
-  const items = truncated ? raw.slice(0, limit) : raw;
+  const raw = await queryOrgMembershipBatch(
+    ctx,
+    args.organizationId,
+    cursor,
+    limit + 1,
+  );
+  const { rows: items, truncated } = sliceLookaheadPage(raw, limit);
   const last = items[items.length - 1];
   return {
     items,
@@ -395,22 +370,14 @@ export async function listOrgMembershipsByRole(
   role: MembershipRole,
   limit: number,
 ): Promise<Array<Doc<"memberships">>> {
-  if (
-    !Number.isSafeInteger(limit) ||
-    limit < 1 ||
-    limit > MAX_ORG_MEMBERSHIP_LIST_LIMIT
-  ) {
-    throw new ConvexError(
-      `limit must be an integer in [1, ${MAX_ORG_MEMBERSHIP_LIST_LIMIT}]`,
-    );
-  }
+  const resolvedLimit = resolveScanLimit(limit, MAX_ORG_MEMBERSHIP_LIST_LIMIT);
   return await ctx.db
     .query("memberships")
     .withIndex("by_org_role", (q) =>
       q.eq("organizationId", organizationId).eq("role", role),
     )
     .order("asc")
-    .take(limit);
+    .take(resolvedLimit);
 }
 
 /**
@@ -645,42 +612,20 @@ function decodeOrgMemberProfileIdsCursor(
   const message = "Invalid organization member profile ids cursor";
   const obj = decodeJsonCursorObject(raw, message);
   const keys = Object.keys(obj);
-  const allowedKeys = new Set([
-    "userProfileId",
-    "creationTime",
-    "creationTimeFraction",
-    "id",
-    "lastEmittedProfileId",
-  ]);
   if (
     keys.length < 4 ||
     keys.length > 5 ||
-    keys.some((key) => !allowedKeys.has(key))
+    keys.some((key) => !ORG_MEMBER_PROFILE_IDS_CURSOR_KEYS.has(key))
   ) {
     throw new ConvexError(message);
   }
-  const userProfileId = normalizeCursorId(
-    ctx,
-    "userProfile",
-    obj.userProfileId,
-  );
-  const id = normalizeCursorId(ctx, "memberships", obj.id);
+  const base = decodeOrgMembershipCursorFields(ctx, obj, message);
   const lastEmittedProfileId =
     obj.lastEmittedProfileId === null
       ? null
-      : normalizeCursorId(ctx, "userProfile", obj.lastEmittedProfileId);
-  const creationTime = decodeCursorTimeFields(obj, message);
-  if (
-    userProfileId === null ||
-    id === null ||
-    (obj.lastEmittedProfileId !== null && lastEmittedProfileId === null)
-  ) {
-    throw new ConvexError(message);
-  }
+      : decodeCursorId(ctx, "userProfile", obj.lastEmittedProfileId, message);
   return {
-    userProfileId,
-    creationTime,
-    id,
+    ...base,
     lastEmittedProfileId,
   };
 }
@@ -906,7 +851,7 @@ export async function listOrgMemberProfileIds(
  * Cross-domain callers should use this source helper instead of reading the
  * `invitations` table directly.
  */
-export async function getInvitationById(
+async function getInvitationById(
   ctx: DbCtx,
   invitationId: Id<"invitations">,
 ): Promise<Doc<"invitations"> | null> {
@@ -926,7 +871,7 @@ export async function inviteMember(
   ctx: Pick<MutationCtx, "db">,
   args: InviteMemberArgs,
 ): Promise<{ invitationId: Id<"invitations"> }> {
-  const email = normalizeEmail(args.email);
+  const email = assertValidEmail(normalizeEmail(args.email));
 
   // Bounded search-index lookup followed by an exact case-insensitive match
   // (the search index can return partial token matches/false positives).
@@ -938,7 +883,7 @@ export async function inviteMember(
     .withSearchIndex("search_email", (q) => q.search("email", email))
     .take(INVITE_PROFILE_SEARCH_WINDOW);
   const matchingProfiles = candidates.filter(
-    (p) => p.email.trim().toLowerCase() === email,
+    (p) => normalizeEmail(p.email) === email,
   );
   // A full search-index window cannot prove all exact matches were seen; fail
   // closed regardless of whether one exact match appeared inside the window.
@@ -1027,8 +972,8 @@ export async function acceptInvitation(
     // Keep status pending; throwing rolls back any write in this mutation.
     throw new ConvexError("Invitation has expired");
   }
-  const invitationEmail = invitation.email.trim().toLowerCase();
-  if (actorProfile.email.trim().toLowerCase() !== invitationEmail) {
+  const invitationEmail = normalizeEmail(invitation.email);
+  if (normalizeEmail(actorProfile.email) !== invitationEmail) {
     throw new ConvexError("Invitation email does not match your account");
   }
   const authUser: unknown = await ctx.runQuery(
@@ -1038,10 +983,10 @@ export async function acceptInvitation(
       where: [{ field: "_id", value: actorProfile.userId }],
     },
   );
-  if (authUser === null || typeof authUser !== "object") {
+  if (!isRecord(authUser)) {
     throw new ConvexError("Account not found");
   }
-  const authRecord = authUser as Record<string, unknown>;
+  const authRecord = authUser;
   if (authRecord.emailVerified !== true) {
     throw new ConvexError(
       "Email must be verified before accepting invitations",
@@ -1049,7 +994,7 @@ export async function acceptInvitation(
   }
   const authEmail =
     typeof authRecord.email === "string"
-      ? authRecord.email.trim().toLowerCase()
+      ? normalizeEmail(authRecord.email)
       : "";
   if (authEmail !== invitationEmail) {
     throw new ConvexError("Invitation email does not match your account");
@@ -1264,6 +1209,34 @@ export async function listAssignableStaff(
   return out;
 }
 
+function assertCanMutateOwner(
+  args: { actorIsOwner: boolean; actorIsPlatformAdmin: boolean },
+  message: string,
+): void {
+  if (!args.actorIsOwner && !args.actorIsPlatformAdmin) {
+    throw new ConvexError(message);
+  }
+}
+
+async function assertNotLastOwner(
+  ctx: DbCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    target: Doc<"memberships">;
+    message: string;
+  },
+): Promise<void> {
+  const otherOwners = await countEffectiveMembersWithRole(
+    ctx,
+    args.organizationId,
+    "owner",
+    args.target._id,
+  );
+  if (otherOwners === 0) {
+    throw new ConvexError(args.message);
+  }
+}
+
 /**
  * Change a membership role scoped to an organization. No-op when the role is
  * unchanged (no audit). Enforces owner/platform-admin guards for granting
@@ -1279,26 +1252,16 @@ export async function updateMemberRole(
     throw new ConvexError("Membership not found in this organization");
   }
   if (target.role === args.role) return;
-  if (
-    args.role === "owner" &&
-    !args.actorIsOwner &&
-    !args.actorIsPlatformAdmin
-  ) {
-    throw new ConvexError("Only an owner can grant the owner role");
+  if (args.role === "owner") {
+    assertCanMutateOwner(args, "Only an owner can grant the owner role");
   }
   if (target.role === "owner" && args.role !== "owner") {
-    if (!args.actorIsOwner && !args.actorIsPlatformAdmin) {
-      throw new ConvexError("Only an owner can change an owner's role");
-    }
-    const otherOwners = await countEffectiveMembersWithRole(
-      ctx,
-      args.organizationId,
-      "owner",
-      target._id,
-    );
-    if (otherOwners === 0) {
-      throw new ConvexError("Cannot demote the last owner of an organization");
-    }
+    assertCanMutateOwner(args, "Only an owner can change an owner's role");
+    await assertNotLastOwner(ctx, {
+      organizationId: args.organizationId,
+      target,
+      message: "Cannot demote the last owner of an organization",
+    });
   }
   await ctx.db.patch("memberships", target._id, { role: args.role });
   await writeAudit(ctx, {
@@ -1329,18 +1292,12 @@ export async function removeMember(
     throw new ConvexError("Membership not found in this organization");
   }
   if (target.role === "owner") {
-    if (!args.actorIsOwner && !args.actorIsPlatformAdmin) {
-      throw new ConvexError("Only an owner can remove an owner");
-    }
-    const otherOwners = await countEffectiveMembersWithRole(
-      ctx,
-      args.organizationId,
-      "owner",
-      target._id,
-    );
-    if (otherOwners === 0) {
-      throw new ConvexError("Cannot remove the last owner of an organization");
-    }
+    assertCanMutateOwner(args, "Only an owner can remove an owner");
+    await assertNotLastOwner(ctx, {
+      organizationId: args.organizationId,
+      target,
+      message: "Cannot remove the last owner of an organization",
+    });
   }
   const targetProfile = await getProfileById(ctx, target.userProfileId);
   await ctx.db.delete("memberships", target._id);
@@ -1353,7 +1310,7 @@ export async function removeMember(
   // Expire pending invitations for the removed profile's email in this org
   // (same transaction, bounded + fail-closed like archiveOrganization) so
   // accepting a stale invite cannot recreate the just-removed membership.
-  const targetEmail = targetProfile?.email.trim().toLowerCase() ?? "";
+  const targetEmail = targetProfile ? normalizeEmail(targetProfile.email) : "";
   if (targetEmail !== "") {
     const orgEmailInvitations = assertBoundedRows(
       await ctx.db
@@ -1401,18 +1358,12 @@ export async function suspendMember(
   }
   if (target.status === "suspended") return;
   if (target.role === "owner") {
-    if (!args.actorIsOwner && !args.actorIsPlatformAdmin) {
-      throw new ConvexError("Forbidden: insufficient-role");
-    }
-    const otherOwners = await countEffectiveMembersWithRole(
-      ctx,
-      args.organizationId,
-      "owner",
-      target._id,
-    );
-    if (otherOwners === 0) {
-      throw new ConvexError("Cannot suspend the last owner of an organization");
-    }
+    assertCanMutateOwner(args, "Forbidden: insufficient-role");
+    await assertNotLastOwner(ctx, {
+      organizationId: args.organizationId,
+      target,
+      message: "Cannot suspend the last owner of an organization",
+    });
   }
   await ctx.db.patch("memberships", target._id, { status: "suspended" });
   await writeAudit(ctx, {

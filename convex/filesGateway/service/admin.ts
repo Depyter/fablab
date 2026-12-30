@@ -29,6 +29,7 @@ import {
   resolveDefaultOrganizationMembershipForProfile,
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
+import { compareByCreationDesc, resolveScanLimit } from "../../lib/invariants";
 import { isModerationLeaseActive } from "../../lib/moderationState";
 import { getFileRecordById } from "./files";
 
@@ -40,19 +41,6 @@ const DEFAULT_INBOX_FILES_SCAN_LIMIT = 200;
 const MAX_INBOX_FILES_SCAN_LIMIT = 200;
 const DEFAULT_INBOX_FLAGGED_RECENT_LIMIT = 10;
 const MAX_INBOX_FLAGGED_RECENT_LIMIT = 200;
-
-function resolveInboxFilesProjectionLimit(
-  value: number | undefined,
-  fallback: number,
-  field: string,
-  max: number,
-): number {
-  const resolved = value ?? fallback;
-  if (!Number.isSafeInteger(resolved) || resolved < 1 || resolved > max) {
-    throw new ConvexError(`${field} must be an integer in [1, ${max}]`);
-  }
-  return resolved;
-}
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 type RetryCtx = MutationCtx;
@@ -78,7 +66,8 @@ export interface ModeratableFileRow {
 
 export interface StaffRecordVisibilityArgs {
   organizationId: Id<"organizations">;
-  actorIsPlatformAdmin: boolean;
+  /** @deprecated Ignored; visibility is uploader-default-org scoped. */
+  actorIsPlatformAdmin?: boolean;
   record: Doc<"fileRecords">;
 }
 
@@ -118,7 +107,8 @@ export async function canStaffSeeRecord(
 
 export interface ListModeratableFilesArgs {
   organizationId: Id<"organizations">;
-  actorIsPlatformAdmin: boolean;
+  /** @deprecated Ignored; visibility is uploader-default-org scoped. */
+  actorIsPlatformAdmin?: boolean;
   moderationStatus?: FileRecordModerationStatus;
   status?: FileRecordStatus;
   limit?: number;
@@ -137,10 +127,9 @@ export async function listModeratableFiles(
   ctx: DbCtx,
   args: ListModeratableFilesArgs,
 ): Promise<ModeratableFileRow[]> {
-  const limit = args.limit ?? 50;
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
-    throw new ConvexError(`limit must be an integer in [1, ${MAX_LIST_LIMIT}]`);
-  }
+  const limit = resolveScanLimit(args.limit, MAX_LIST_LIMIT, {
+    defaultLimit: 50,
+  });
 
   // Candidate scan: the org index covers claimed/tagged files; the status
   // index surfaces untagged pre-claim uploads. Post-filtering enforces
@@ -184,7 +173,6 @@ export async function listModeratableFiles(
     if (
       !(await canStaffSeeRecord(ctx, {
         organizationId: args.organizationId,
-        actorIsPlatformAdmin: args.actorIsPlatformAdmin,
         record,
       }))
     ) {
@@ -192,11 +180,7 @@ export async function listModeratableFiles(
     }
     visible.push(record);
   }
-  visible.sort(
-    (a, b) =>
-      b._creationTime - a._creationTime ||
-      (a._id < b._id ? 1 : a._id > b._id ? -1 : 0),
-  );
+  visible.sort(compareByCreationDesc);
 
   const uploaderNames = new Map<Id<"userProfile">, string>();
   const out: ModeratableFileRow[] = [];
@@ -237,7 +221,8 @@ export interface StaffInboxFlaggedFileDto {
 /** Arguments for the bounded staff-inbox files-attention projection. */
 export interface GetStaffInboxFilesAttentionProjectionArgs {
   organizationId: Id<"organizations">;
-  actorIsPlatformAdmin: boolean;
+  /** @deprecated Ignored; visibility is uploader-default-org scoped. */
+  actorIsPlatformAdmin?: boolean;
   /** Candidate scan cap per index window (default 200, max 200). */
   scanLimit?: number;
   /** Number of recent flagged rows returned (default 10, max 200). */
@@ -269,17 +254,21 @@ export async function getStaffInboxFilesAttentionProjection(
   ctx: DbCtx,
   args: GetStaffInboxFilesAttentionProjectionArgs,
 ): Promise<StaffInboxFilesAttentionProjection> {
-  const scanLimit = resolveInboxFilesProjectionLimit(
+  const scanLimit = resolveScanLimit(
     args.scanLimit,
-    DEFAULT_INBOX_FILES_SCAN_LIMIT,
-    "scanLimit",
     MAX_INBOX_FILES_SCAN_LIMIT,
+    {
+      defaultLimit: DEFAULT_INBOX_FILES_SCAN_LIMIT,
+      field: "scanLimit",
+    },
   );
-  const recentLimit = resolveInboxFilesProjectionLimit(
+  const recentLimit = resolveScanLimit(
     args.recentLimit,
-    DEFAULT_INBOX_FLAGGED_RECENT_LIMIT,
-    "recentLimit",
     MAX_INBOX_FLAGGED_RECENT_LIMIT,
+    {
+      defaultLimit: DEFAULT_INBOX_FLAGGED_RECENT_LIMIT,
+      field: "recentLimit",
+    },
   );
   const taggedFileRows = await ctx.db
     .query("fileRecords")
@@ -312,7 +301,6 @@ export async function getStaffInboxFilesAttentionProjection(
     if (cached !== undefined) return cached;
     const visible = await canStaffSeeRecord(ctx, {
       organizationId: args.organizationId,
-      actorIsPlatformAdmin: args.actorIsPlatformAdmin,
       record: file,
     });
     visibilityCache.set(file.uploadedBy, visible);
@@ -331,11 +319,7 @@ export async function getStaffInboxFilesAttentionProjection(
     if (!(await canStaffSeeUntaggedUpload(file))) continue;
     flaggedById.set(file._id, file);
   }
-  const flaggedCombined = [...flaggedById.values()].sort(
-    (a, b) =>
-      b._creationTime - a._creationTime ||
-      (a._id < b._id ? 1 : a._id > b._id ? -1 : 0),
-  );
+  const flaggedCombined = [...flaggedById.values()].sort(compareByCreationDesc);
 
   const uploaderNames = new Map<Id<"userProfile">, string>();
   const flagged: StaffInboxFlaggedFileDto[] = [];
@@ -380,7 +364,8 @@ export async function getStaffInboxFilesAttentionProjection(
 export interface RetryFileModerationArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
-  actorIsPlatformAdmin: boolean;
+  /** @deprecated Ignored; visibility is uploader-default-org scoped. */
+  actorIsPlatformAdmin?: boolean;
   fileId: Id<"fileRecords">;
 }
 
@@ -438,7 +423,6 @@ export async function retryFileModeration(
     !record ||
     !(await canStaffSeeRecord(ctx, {
       organizationId: args.organizationId,
-      actorIsPlatformAdmin: args.actorIsPlatformAdmin,
       record,
     }))
   ) {

@@ -1,24 +1,19 @@
-// Shared bookings-domain payment helpers: pure ledger/refund sums, payment
-// intent reservation math, provider-reference matching, and the bounded
-// booking-intent reference guard used by both direct payment recording and
-// provider settlement. Kept in a leaf module so payments.ts and
-// paymentIntents.ts can share it without a cyclic import.
+// Shared bookings payment helpers: pure ledger/refund sums, streaming booking
+// aggregates, provider-reference matching, and the bounded booking-intent
+// reference guard. Kept in a leaf module so payments.ts and paymentIntents.ts
+// can share it without a cyclic import.
 import { ConvexError } from "convex/values";
 import { providerExternalRef } from "../../../shared/paymentProvider";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { assertEpochMs } from "../../lib/invariants";
+import type { TimeIdCursor } from "../../lib/pagination";
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 
 type PaymentLedgerRow = Pick<
   Doc<"payments">,
   "status" | "kind" | "amountCents"
->;
-
-type PaymentIntentReservationRow = Pick<
-  Doc<"paymentIntents">,
-  "_id" | "organizationId" | "status" | "expiresAt" | "amountCents"
 >;
 
 /** Provider prefixes reserved for deterministic intent external references. */
@@ -30,20 +25,10 @@ export const DEFAULT_PAYMENT_SCAN_LIMIT = 200;
 /** Explicit maximum for any caller-supplied bounded payment scan limit. */
 export const MAX_PAYMENT_SCAN_LIMIT = 10_000;
 
-/**
- * Batch size for streaming money aggregates over `by_booking`. Batches are
- * processed and discarded one at a time; history size never changes the
- * per-batch memory bound, and void/terminal/unverified rows are skipped
- * (for the aggregates that ignore them) without any fail-closed row cap.
- */
+/** Batch size for streaming money aggregates over `by_booking`. */
 export const PAYMENT_STREAM_BATCH_SIZE = 500;
 
-/**
- * Validate an optional positive safe-integer scan limit, falling back to the
- * bounded default. Throws the same error shape used by existing payment
- * intent read APIs. Limits above {@link MAX_PAYMENT_SCAN_LIMIT} are rejected
- * explicitly instead of flowing unbounded into a `.take()`.
- */
+/** Validate an optional positive safe-integer bounded payment scan limit. */
 export function resolvePaymentScanLimit(limit: number | undefined): number {
   const resolved = limit ?? DEFAULT_PAYMENT_SCAN_LIMIT;
   if (!Number.isSafeInteger(resolved) || resolved < 1) {
@@ -83,41 +68,6 @@ export function sumCommittedPayments(
   }, 0);
 }
 
-/**
- * Sum unexpired open `requiresAction` payment intent amounts reserving
- * balance. Optionally scopes to an organization and excludes one intent id
- * (used by settlement to release its own hold). Pure helper shared by direct
- * recording and intent reservation reads.
- */
-export function sumReservedIntentCents(
-  intents: ReadonlyArray<PaymentIntentReservationRow>,
-  args: {
-    now: number;
-    organizationId?: Id<"organizations">;
-    excludeIntentId?: Id<"paymentIntents">;
-  },
-): number {
-  let total = 0;
-  for (const intent of intents) {
-    if (intent.status !== "requiresAction") continue;
-    if (intent.expiresAt <= args.now) continue;
-    if (
-      args.organizationId !== undefined &&
-      intent.organizationId !== args.organizationId
-    ) {
-      continue;
-    }
-    if (
-      args.excludeIntentId !== undefined &&
-      intent._id === args.excludeIntentId
-    ) {
-      continue;
-    }
-    total += intent.amountCents;
-  }
-  return total;
-}
-
 function assertLedgerAmountCents(value: number, label: string): bigint {
   if (!Number.isSafeInteger(value) || value < 0) {
     throw new ConvexError(
@@ -137,11 +87,6 @@ function bigintToSafeCents(value: bigint, label: string): number {
   return Number(value);
 }
 
-interface PaymentStreamCursor<RowId extends string> {
-  creationTime: number;
-  id: RowId;
-}
-
 /** Arguments for {@link streamPaymentsByBooking}. */
 export interface StreamPaymentsByBookingArgs {
   bookingId: Id<"bookings">;
@@ -151,20 +96,16 @@ export interface StreamPaymentsByBookingArgs {
 
 /**
  * Stream every payment row for a booking through `by_booking` in ascending
- * `(_creationTime, _id)` keyset order, one {@link PAYMENT_STREAM_BATCH_SIZE}
- * batch at a time. Rows are never accumulated: each batch is visited and
- * dropped before the next is fetched, so arbitrarily long (including void /
- * unverified) history cannot cap-poison money aggregates computed from this
- * stream. The cursor advances on the raw index rows even when
- * `organizationId` filtering skips rows for the visitor. Returning `false`
- * from `visit` stops the stream early.
+ * `(_creationTime, _id)` keyset order, one batch at a time, without
+ * accumulating history. The cursor advances on raw index rows even when
+ * organization filtering skips a row; returning `false` stops early.
  */
 export async function streamPaymentsByBooking(
   ctx: DbCtx,
   args: StreamPaymentsByBookingArgs,
   visit: (row: Doc<"payments">) => boolean | undefined,
 ): Promise<void> {
-  let cursor: PaymentStreamCursor<Id<"payments">> | null = null;
+  let cursor: TimeIdCursor<Id<"payments">> | null = null;
   for (;;) {
     const batch = await ctx.db
       .query("payments")
@@ -214,17 +155,15 @@ export interface StreamPaymentIntentsByBookingArgs {
 
 /**
  * Stream every payment intent row for a booking through `by_booking` in
- * ascending `(_creationTime, _id)` keyset order, one
- * {@link PAYMENT_STREAM_BATCH_SIZE} batch at a time. Terminal intents are
- * streamed past (and ignored by reservation sums) instead of counting
- * against any row cap. Returning `false` from `visit` stops early.
+ * ascending `(_creationTime, _id)` keyset order, one batch at a time without
+ * accumulating history. Returning `false` from `visit` stops early.
  */
 export async function streamPaymentIntentsByBooking(
   ctx: DbCtx,
   args: StreamPaymentIntentsByBookingArgs,
   visit: (row: Doc<"paymentIntents">) => boolean | undefined,
 ): Promise<void> {
-  let cursor: PaymentStreamCursor<Id<"paymentIntents">> | null = null;
+  let cursor: TimeIdCursor<Id<"paymentIntents">> | null = null;
   for (;;) {
     const batch = await ctx.db
       .query("paymentIntents")
@@ -268,9 +207,7 @@ export async function streamPaymentIntentsByBooking(
 /**
  * Net recorded ledger total for a booking (recorded payments minus recorded
  * refunds), streamed over all history. Unverified and void rows are ignored
- * without amount validation, so they can never brick the recorded total.
- * Only recorded-row amounts are safe-integer-checked; the net must fit the
- * safe-integer range.
+ * without amount validation.
  */
 export async function sumRecordedPaymentsByBooking(
   ctx: DbCtx,
@@ -292,9 +229,7 @@ export async function sumRecordedPaymentsByBooking(
 
 /**
  * Net committed total for a booking (all non-void payments, recorded and
- * unverified, minus all non-void refunds), streamed over all history. Void
- * rows are ignored without amount validation; non-void amounts are
- * safe-integer-checked and the net must fit the safe-integer range.
+ * unverified, minus all non-void refunds), streamed over all history.
  */
 export async function sumCommittedPaymentsByBooking(
   ctx: DbCtx,
@@ -367,11 +302,8 @@ export async function scanBookingPaymentLedger(
 
 /**
  * Reserved balance-cents for a booking, streamed over all intent history.
- * Only unexpired `requiresAction` rows (`expiresAt > now`, matching
- * {@link isPaymentIntentExpired}) in the optional organization count, minus
- * one excluded intent (settlement releases its own hold). Terminal and
- * expired rows are ignored without amount validation, so they cannot
- * cap-poison the reservation sum.
+ * Only unexpired `requiresAction` rows in the optional organization count,
+ * minus one excluded intent (settlement releases its own hold).
  */
 export async function sumReservedIntentCentsByBooking(
   ctx: DbCtx,
@@ -542,11 +474,8 @@ export function parseProviderPaymentIntentReference(reference: string): {
 
 /**
  * Direct payment recording must not consume a provider intent's reserved
- * external reference. Prevents a participant (or any caller) from squatting
- * `provider:intentId` before settlement tries to record it; settlement itself
- * passes the matching allowed intent id and is allowed through. The booking
- * intent scan streams (early-exiting on a match) instead of failing closed
- * past a row cap, so long terminal intent history cannot brick recording.
+ * external reference; settlement passes the matching allowed intent id. The
+ * scan streams and early-exits on a match instead of failing closed on a cap.
  */
 export async function assertReferenceNotReservedByIntent(
   ctx: DbCtx,

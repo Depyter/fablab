@@ -10,6 +10,7 @@ import {
   Image as ImageIcon,
   Video,
 } from "lucide-react";
+import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
 export type AttachmentFileView = {
@@ -21,15 +22,15 @@ export type AttachmentFileView = {
 
 type ResolvedAttachment = AttachmentFileView & { url: string };
 
-function isImage(file: AttachmentFileView): boolean {
-  return file.mimeType?.startsWith("image/") ?? false;
+export function isImageMime(mimeType?: string | null): boolean {
+  return mimeType?.startsWith("image/") ?? false;
 }
 
-function isVideo(file: AttachmentFileView): boolean {
-  return file.mimeType?.startsWith("video/") ?? false;
+export function isVideoMime(mimeType?: string | null): boolean {
+  return mimeType?.startsWith("video/") ?? false;
 }
 
-function AttachmentIcon({ mimeType }: { mimeType?: string | null }) {
+export function AttachmentIcon({ mimeType }: { mimeType?: string | null }) {
   if (!mimeType) return <FileIcon className="size-4" />;
   if (mimeType.startsWith("model/") || mimeType === "application/step") {
     return <Box className="size-4" />;
@@ -42,8 +43,8 @@ function AttachmentCaption({
   file,
   icon,
 }: {
-  file: AttachmentFileView;
-  icon: React.ReactNode;
+  file: ResolvedAttachment;
+  icon: ReactNode;
 }) {
   return (
     <span className="flex min-w-0 items-center gap-2 border-t border-border px-3 py-2">
@@ -58,16 +59,10 @@ function AttachmentCaption({
           {file.mimeType ?? "File"}
         </span>
       </span>
-      {file.url ? (
-        <ExternalLink
-          aria-hidden="true"
-          className="size-4 shrink-0 text-muted-foreground"
-        />
-      ) : (
-        <span className="shrink-0 text-xs text-muted-foreground">
-          Unavailable
-        </span>
-      )}
+      <ExternalLink
+        aria-hidden="true"
+        className="size-4 shrink-0 text-muted-foreground"
+      />
     </span>
   );
 }
@@ -77,7 +72,7 @@ function PreviewCard({
   kind,
   compact,
 }: {
-  file: AttachmentFileView;
+  file: ResolvedAttachment;
   kind: "image" | "video";
   compact: boolean;
 }) {
@@ -86,7 +81,7 @@ function PreviewCard({
   const media =
     kind === "image" ? (
       <img
-        src={file.url ?? undefined}
+        src={file.url}
         alt={file.originalName}
         loading="lazy"
         className={cn(
@@ -99,44 +94,72 @@ function PreviewCard({
       <video
         controls
         preload="metadata"
-        src={file.url ?? undefined}
+        src={file.url}
         aria-label={file.originalName}
         className={cn("w-full bg-black", compact ? "max-h-36" : "max-h-64")}
       />
     );
-  const caption = (
-    <AttachmentCaption
-      file={file}
-      icon={
-        kind === "image" ? (
-          <ImageIcon className="size-4" />
-        ) : (
-          <Video className="size-4" />
-        )
-      }
-    />
-  );
-
-  if (!file.url) {
-    return (
-      <div className={cn(commonClass, "cursor-default hover:bg-card")}>
-        <span className="flex min-h-20 items-center justify-center bg-muted/30 text-xs text-muted-foreground">
-          {file.originalName}
-        </span>
-        {caption}
-      </div>
-    );
-  }
 
   return (
     <a href={file.url} target="_blank" rel="noreferrer" className={commonClass}>
       <span className="flex min-h-20 items-center justify-center overflow-hidden bg-muted/30">
         {media}
       </span>
-      {caption}
+      <AttachmentCaption
+        file={file}
+        icon={
+          kind === "image" ? (
+            <ImageIcon className="size-4" />
+          ) : (
+            <Video className="size-4" />
+          )
+        }
+      />
     </a>
   );
 }
+
+function FileRowContent({
+  file,
+  available,
+}: {
+  file: AttachmentFileView;
+  available: boolean;
+}) {
+  return (
+    <>
+      <span
+        aria-hidden="true"
+        className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground"
+      >
+        <AttachmentIcon mimeType={file.mimeType} />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block text-sm font-medium break-all">
+          {file.originalName}
+        </span>
+        <span
+          className={cn("block text-xs", available && "text-muted-foreground")}
+        >
+          {file.mimeType ?? "File"}
+          {available ? null : " · unavailable"}
+        </span>
+      </span>
+      {available ? (
+        <ExternalLink
+          aria-hidden="true"
+          className="size-4 shrink-0 text-muted-foreground"
+        />
+      ) : null}
+    </>
+  );
+}
+
+const FILE_ROW_LINK_CLASS =
+  "flex min-h-11 min-w-0 items-center gap-3 rounded-xl border border-border bg-card px-3 py-2.5 transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none";
+
+const FILE_ROW_UNAVAILABLE_CLASS =
+  "flex min-w-0 items-center gap-3 rounded-xl border border-dashed border-border bg-muted/20 px-3 py-2.5 text-muted-foreground";
 
 export function FileAttachmentGallery({
   files,
@@ -150,22 +173,18 @@ export function FileAttachmentGallery({
     (file): file is ResolvedAttachment =>
       typeof file.url === "string" && file.url.length > 0,
   );
-  const images = withUrl.filter(isImage);
-  const videos = withUrl.filter(isVideo);
+  const images = withUrl.filter((file) => isImageMime(file.mimeType));
+  const videos = withUrl.filter((file) => isVideoMime(file.mimeType));
   const otherFiles = files.filter(
     (file) =>
       !(
         typeof file.url === "string" &&
         file.url.length > 0 &&
-        (isImage(file) || isVideo(file))
+        (isImageMime(file.mimeType) || isVideoMime(file.mimeType))
       ),
   );
   const previewGridClass = (count: number) =>
-    cn(
-      "grid gap-2",
-      count > 1 && (compact ? "sm:grid-cols-2" : "sm:grid-cols-2"),
-      !compact && "gap-3",
-    );
+    cn("grid gap-2", count > 1 && "sm:grid-cols-2", !compact && "gap-3");
 
   return (
     <div className="grid gap-3">
@@ -196,45 +215,15 @@ export function FileAttachmentGallery({
                   href={file.url}
                   target="_blank"
                   rel="noreferrer"
-                  className="flex min-h-11 min-w-0 items-center gap-3 rounded-xl border border-border bg-card px-3 py-2.5 transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                  className={FILE_ROW_LINK_CLASS}
                 >
-                  <span
-                    aria-hidden="true"
-                    className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground"
-                  >
-                    <AttachmentIcon mimeType={file.mimeType} />
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-sm font-medium break-all">
-                      {file.originalName}
-                    </span>
-                    <span className="block text-xs text-muted-foreground">
-                      {file.mimeType ?? "File"}
-                    </span>
-                  </span>
-                  <ExternalLink
-                    aria-hidden="true"
-                    className="size-4 shrink-0 text-muted-foreground"
-                  />
+                  <FileRowContent file={file} available />
                 </a>
               </li>
             ) : (
               <li key={file.fileId} className="min-w-0">
-                <div className="flex min-w-0 items-center gap-3 rounded-xl border border-dashed border-border bg-muted/20 px-3 py-2.5 text-muted-foreground">
-                  <span
-                    aria-hidden="true"
-                    className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted"
-                  >
-                    <AttachmentIcon mimeType={file.mimeType} />
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-sm font-medium break-all">
-                      {file.originalName}
-                    </span>
-                    <span className="block text-xs">
-                      {file.mimeType ?? "File"} · unavailable
-                    </span>
-                  </span>
+                <div className={FILE_ROW_UNAVAILABLE_CLASS}>
+                  <FileRowContent file={file} available={false} />
                 </div>
               </li>
             ),

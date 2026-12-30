@@ -2,8 +2,8 @@ import { api } from "@convex/_generated/api";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
-import { cleanErrorMessage as chatErrorMessage } from "@/components/admin/shared/errors";
+import { useState } from "react";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import { ErrorState } from "@/components/admin/shared/states";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
@@ -30,46 +30,26 @@ export function ChatLayout() {
     convexQuery(api.identity.profiles.getMyProfile, {}),
   );
 
-  const {
-    data: conversations,
-    isPending: conversationsPending,
-    isError: conversationsIsError,
-    error: conversationsError,
-    refetch: refetchConversationsQuery,
-  } = conversationsQuery;
-
-  const contextValue = useMemo(
-    () => ({
-      conversations,
-      conversationsPending,
-      conversationsError: conversationsIsError ? conversationsError : null,
-      refetchConversations: () => {
-        void refetchConversationsQuery();
-      },
-      members: membersQuery.data,
-      profile: profileQuery.data,
-      openNewConversation: () => setNewConversationOpen(true),
-    }),
-    [
-      conversations,
-      conversationsPending,
-      conversationsIsError,
-      conversationsError,
-      refetchConversationsQuery,
-      membersQuery.data,
-      profileQuery.data,
-    ],
-  );
+  const { data: conversations, isPending: conversationsPending } =
+    conversationsQuery;
 
   return (
-    <ChatLayoutContext.Provider value={contextValue}>
+    <ChatLayoutContext.Provider
+      value={{
+        conversations,
+        conversationsPending,
+        members: membersQuery.data,
+        profile: profileQuery.data,
+        openNewConversation: () => setNewConversationOpen(true),
+      }}
+    >
       <div className="flex h-svh min-w-0 flex-col">
         <h1 className="sr-only">Chat</h1>
         {conversationsQuery.isError ? (
           <div className="flex min-h-0 flex-1 flex-col overflow-auto p-4 sm:p-5">
             <ErrorState
               title="Couldn’t load conversations"
-              message={chatErrorMessage(conversationsQuery.error)}
+              message={cleanErrorMessage(conversationsQuery.error)}
               onRetry={() => void conversationsQuery.refetch()}
             />
           </div>

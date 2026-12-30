@@ -269,9 +269,9 @@ export function commsMessageModerationTexts(message: {
 
 function stateFromDoc<
   TDoc extends {
-    organizationId: Id<"organizations">;
+    organizationId?: Id<"organizations">;
     moderationTaskId?: Id<"moderationTasks">;
-    moderationStatus?: ModerationStatus;
+    moderationStatus?: ModerationTargetStatus;
   },
 >(doc: TDoc): ModerationTargetState<TDoc> {
   return {
@@ -330,14 +330,13 @@ function writeOrganizationMatches(
   return expected !== undefined && expected === actual;
 }
 
-async function probeOrgScopedDocument<TDoc>(
+async function probeActiveOrgs<TResult>(
   ctx: ModerationReadCtx,
-  skipOrganizationId: Id<"organizations"> | undefined,
   fetchForOrganization: (
     ctx: ModerationReadCtx,
     organizationId: Id<"organizations">,
-  ) => Promise<TDoc | null>,
-): Promise<TDoc | null> {
+  ) => Promise<TResult | null>,
+): Promise<TResult | null> {
   // Provider lookup helpers are org-scoped, while legacy moderation paths
   // accept a raw target id and need to distinguish missing rows from rows
   // owned by another org. Probe active orgs through the identity service API
@@ -346,9 +345,8 @@ async function probeOrgScopedDocument<TDoc>(
     limit: MAX_ACTIVE_ORGANIZATIONS_LIST,
   });
   for (const organization of organizations) {
-    if (organization._id === skipOrganizationId) continue;
     const found = await fetchForOrganization(ctx, organization._id);
-    if (found) return found;
+    if (found !== null) return found;
   }
   return null;
 }
@@ -369,7 +367,7 @@ async function loadOrgScopedDocument<TDoc>(
   if (organizationId !== undefined) {
     return await fetchForOrganization(ctx, organizationId);
   }
-  return await probeOrgScopedDocument(ctx, undefined, fetchForOrganization);
+  return await probeActiveOrgs(ctx, fetchForOrganization);
 }
 
 /**
@@ -392,7 +390,7 @@ async function loadOrgScopedDocumentForState<TDoc>(
     if (!scoped) throw targetOrganizationMismatchError();
     return scoped;
   }
-  return await probeOrgScopedDocument(ctx, undefined, fetchForOrganization);
+  return await probeActiveOrgs(ctx, fetchForOrganization);
 }
 
 async function loadOrgScopedTexts(
@@ -406,14 +404,7 @@ async function loadOrgScopedTexts(
   if (organizationId !== undefined) {
     return await fetchForOrganization(ctx, organizationId);
   }
-  const { organizations } = await listActiveOrganizations(ctx, {
-    limit: MAX_ACTIVE_ORGANIZATIONS_LIST,
-  });
-  for (const organization of organizations) {
-    const found = await fetchForOrganization(ctx, organization._id);
-    if (found !== null) return found;
-  }
-  return null;
+  return await probeActiveOrgs(ctx, fetchForOrganization);
 }
 
 type StatePatchArgs = {
@@ -454,13 +445,20 @@ function assertTargetTransition(
 ): void {
   if (from === undefined || from === to) return;
   if (targetType === "fileRecord") {
+    if (!isFileModerationStatus(from) || !isFileModerationStatus(to)) {
+      throw new ConvexError(
+        `Unsupported file moderation status transition: ${from} -> ${to}`,
+      );
+    }
     assertFileModerationAdapterTransition(from, to);
     return;
   }
-  assertModerationAdapterTransition(
-    from as ModerationStatus,
-    to as ModerationStatus,
-  );
+  if (!isModerationStatus(from) || !isModerationStatus(to)) {
+    throw new ConvexError(
+      `Unsupported content moderation status transition: ${from} -> ${to}`,
+    );
+  }
+  assertModerationAdapterTransition(from, to);
 }
 
 type OrgScopedTextDoc = ModerationTargetDoc & {
@@ -755,13 +753,7 @@ const fileRecordTargetAdapter: ModerationTargetAdapter<Doc<"fileRecords">> = {
     if (!readOrganizationMatches(organizationId, doc.organizationId)) {
       throw targetOrganizationMismatchError();
     }
-    return {
-      exists: true,
-      organizationId: doc.organizationId,
-      moderationTaskId: doc.moderationTaskId,
-      moderationStatus: doc.moderationStatus,
-      doc,
-    };
+    return stateFromDoc(doc);
   },
   async gatherTexts(ctx, targetId, organizationId) {
     const id = ctx.db.normalizeId("fileRecords", targetId);

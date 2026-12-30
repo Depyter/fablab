@@ -1,12 +1,14 @@
 import { api } from "@convex/_generated/api";
-import type { Id } from "@convex/_generated/dataModel";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
+import type { FunctionReturnType } from "convex/server";
 import { Check, Copy, KeyRound, Plus, Trash2 } from "lucide-react";
 import { type SubmitEvent, useState } from "react";
 import { toast } from "sonner";
-import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { formatShortDateTime, plural } from "@/components/admin/shared/format";
+import { viewerHasRole } from "@/components/admin/shared/permissions";
 import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import {
   AlertDialog,
@@ -44,25 +46,15 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 
-type WebhookEndpoint = {
-  _id: Id<"webhookEndpoints">;
-  url: string;
-  description: string | null;
-  active: boolean;
-  events: Array<string>;
-  createdAt: number;
-};
+type WebhookEndpoint = FunctionReturnType<
+  typeof api.webhooks.endpoints.listWebhookEndpoints
+>[number];
 
-type WebhookDelivery = {
-  _id: string;
-  eventId: string;
-  eventType: string;
-  status: string;
-  attempts: number;
-  lastError: string | null;
-  nextAttemptAt: number;
-  createdAt: number;
-};
+type WebhookDelivery = FunctionReturnType<
+  typeof api.webhooks.endpoints.listWebhookDeliveries
+>[number];
+
+type WebhookEndpointId = WebhookEndpoint["_id"];
 
 function hostOf(url: string): string {
   try {
@@ -70,15 +62,6 @@ function hostOf(url: string): string {
   } catch {
     return url;
   }
-}
-
-function formatWhen(ts: number): string {
-  return new Date(ts).toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
 }
 
 function DeliveryStatusPill({ status }: { status: string }) {
@@ -95,7 +78,7 @@ function DeliveriesList({
   endpointId,
   endpointLabel,
 }: {
-  endpointId: Id<"webhookEndpoints">;
+  endpointId: WebhookEndpointId;
   endpointLabel: string;
 }) {
   const deliveriesQuery = useQuery(
@@ -104,10 +87,14 @@ function DeliveriesList({
       limit: 50,
     }),
   );
+  const organizationQuery = useQuery(
+    convexQuery(api.identity.organizations.getOrganization, {}),
+  );
+  const timeZone = organizationQuery.data?.timeZone;
   const deliveries: Array<WebhookDelivery> = deliveriesQuery.data ?? [];
 
   return (
-    <div className="grid gap-3">
+    <div id={`webhook-deliveries-${endpointId}`} className="grid gap-3">
       <h3 className="text-base font-semibold tracking-tight">
         Recent deliveries{" "}
         <span className="text-sm font-normal text-muted-foreground">
@@ -124,7 +111,7 @@ function DeliveriesList({
           ) : deliveriesQuery.isError ? (
             <ErrorState
               title="Couldn’t load deliveries"
-              message={errorMessage(deliveriesQuery.error)}
+              message={cleanErrorMessage(deliveriesQuery.error)}
               onRetry={() => void deliveriesQuery.refetch()}
               className="m-4"
             />
@@ -144,11 +131,10 @@ function DeliveriesList({
                   </span>
                   <DeliveryStatusPill status={delivery.status} />
                   <span className="text-xs text-muted-foreground tabular-nums">
-                    {delivery.attempts}{" "}
-                    {delivery.attempts === 1 ? "attempt" : "attempts"}
+                    {plural(delivery.attempts, "attempt")}
                   </span>
                   <span className="text-xs text-muted-foreground">
-                    {formatWhen(delivery.createdAt)}
+                    {formatShortDateTime(delivery.createdAt, timeZone)}
                   </span>
                   {delivery.lastError ? (
                     <span className="w-full text-xs wrap-break-word text-destructive">
@@ -165,55 +151,122 @@ function DeliveriesList({
   );
 }
 
-export function WebhooksSection() {
-  const profileQuery = useQuery(
-    convexQuery(api.identity.profiles.getMyProfile, {}),
+function EndpointRow({
+  endpoint,
+  selected,
+  busy,
+  onToggleDeliveries,
+  onToggleActive,
+  onRotate,
+  onDelete,
+}: {
+  endpoint: WebhookEndpoint;
+  selected: boolean;
+  busy: boolean;
+  onToggleDeliveries: () => void;
+  onToggleActive: () => void;
+  onRotate: () => void;
+  onDelete: () => void;
+}) {
+  return (
+    <div className="grid gap-3 py-4 transition-colors hover:bg-muted/50">
+      <div className="flex flex-wrap items-start gap-x-4 gap-y-2">
+        <button
+          type="button"
+          aria-expanded={selected}
+          aria-controls={`webhook-deliveries-${endpoint._id}`}
+          onClick={onToggleDeliveries}
+          className="grid min-w-0 flex-1 basis-64 cursor-pointer gap-0.5 rounded-lg text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          <span className="font-medium break-all">{hostOf(endpoint.url)}</span>
+          <span className="font-mono text-xs break-all text-muted-foreground">
+            {endpoint.url}
+          </span>
+          {endpoint.description ? (
+            <span className="text-sm wrap-break-word text-muted-foreground">
+              {endpoint.description}
+            </span>
+          ) : null}
+        </button>
+        <div className="flex max-w-full flex-wrap items-center gap-1.5">
+          {endpoint.events.map((event) => (
+            <Badge key={event} variant="outline">
+              {event}
+            </Badge>
+          ))}
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Button
+          size="sm"
+          variant={endpoint.active ? "secondary" : "outline"}
+          aria-pressed={endpoint.active}
+          disabled={busy}
+          onClick={onToggleActive}
+        >
+          <span
+            aria-hidden="true"
+            className={
+              endpoint.active
+                ? "size-1.5 rounded-full bg-primary"
+                : "size-1.5 rounded-full bg-muted-foreground/60"
+            }
+          />
+          {endpoint.active ? "Active" : "Paused"}
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          aria-expanded={selected}
+          aria-controls={`webhook-deliveries-${endpoint._id}`}
+          onClick={onToggleDeliveries}
+        >
+          Deliveries
+        </Button>
+        <Button size="sm" variant="outline" disabled={busy} onClick={onRotate}>
+          <KeyRound aria-hidden="true" /> Rotate secret
+        </Button>
+        <Button
+          size="sm"
+          variant="destructive"
+          disabled={busy}
+          onClick={onDelete}
+        >
+          <Trash2 aria-hidden="true" /> Delete
+        </Button>
+      </div>
+    </div>
   );
-  const viewerOrgRole = profileQuery.data?.orgRole ?? null;
-  const canView = (roles: Array<string>): boolean =>
-    (profileQuery.data?.privileges ?? []).includes("platform.admin") ||
-    roles.includes(viewerOrgRole ?? "");
-  const canManage = canView(["owner", "admin"]);
-  const endpointsQuery = useQuery({
-    ...convexQuery(api.webhooks.endpoints.listWebhookEndpoints, {}),
-    enabled: canManage,
-  });
+}
+
+function CreateEndpointDialog({
+  open,
+  onOpenChange,
+  onCreated,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onCreated: (secret: string) => void;
+}) {
   const createEndpoint = useMutation(
     api.webhooks.endpoints.createWebhookEndpoint,
   );
-  const updateEndpoint = useMutation(
-    api.webhooks.endpoints.updateWebhookEndpoint,
-  );
-  const rotateSecret = useMutation(api.webhooks.endpoints.rotateWebhookSecret);
-  const deleteEndpoint = useMutation(
-    api.webhooks.endpoints.deleteWebhookEndpoint,
-  );
-
-  const [createOpen, setCreateOpen] = useState(false);
   const [url, setUrl] = useState("");
   const [description, setDescription] = useState("");
   const [eventsText, setEventsText] = useState("");
   const [secretInput, setSecretInput] = useState("");
   const [busy, setBusy] = useState(false);
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [secretState, setSecretState] = useState<string | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<WebhookEndpoint | null>(
-    null,
-  );
-  const [rotateTarget, setRotateTarget] = useState<WebhookEndpoint | null>(
-    null,
-  );
-  const [selectedEndpointId, setSelectedEndpointId] =
-    useState<Id<"webhookEndpoints"> | null>(null);
 
-  const endpoints: Array<WebhookEndpoint> = endpointsQuery.data ?? [];
-  const selectedEndpoint = endpoints.find((e) => e._id === selectedEndpointId);
-
-  const resetCreateForm = () => {
+  const reset = () => {
     setUrl("");
     setDescription("");
     setEventsText("");
     setSecretInput("");
+  };
+
+  const handleOpenChange = (next: boolean) => {
+    if (!next) reset();
+    onOpenChange(next);
   };
 
   const handleCreate = async (event: SubmitEvent<HTMLFormElement>) => {
@@ -230,15 +283,263 @@ export function WebhooksSection() {
         ...(events.length > 0 ? { events } : {}),
         ...(secretInput.trim() ? { secret: secretInput.trim() } : {}),
       });
-      setCreateOpen(false);
-      resetCreateForm();
-      setSecretState(result.secret);
+      reset();
+      onOpenChange(false);
+      onCreated(result.secret);
     } catch (err) {
-      toast.error(errorMessage(err));
+      toast.error(cleanErrorMessage(err));
     } finally {
       setBusy(false);
     }
   };
+
+  return (
+    <Dialog open={open} onOpenChange={handleOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>New webhook endpoint</DialogTitle>
+          <DialogDescription>
+            Deliveries are POSTed with a signature header. Use the shared secret
+            to verify them.
+          </DialogDescription>
+        </DialogHeader>
+        <form
+          onSubmit={(event) => {
+            void handleCreate(event);
+          }}
+          className="grid gap-4"
+        >
+          <FieldGroup>
+            <Field>
+              <FieldLabel htmlFor="wh-url">URL</FieldLabel>
+              <Input
+                id="wh-url"
+                type="url"
+                value={url}
+                onChange={(event) => setUrl(event.target.value)}
+                placeholder="https://example.org/webhooks/fablab"
+              />
+              <FieldDescription>Must be a public https URL.</FieldDescription>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="wh-desc">Description (optional)</FieldLabel>
+              <Input
+                id="wh-desc"
+                value={description}
+                onChange={(event) => setDescription(event.target.value)}
+                placeholder="e.g. Accounting sync"
+              />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="wh-events">Events</FieldLabel>
+              <Input
+                id="wh-events"
+                value={eventsText}
+                onChange={(event) => setEventsText(event.target.value)}
+                placeholder="booking.created, payment.recorded"
+              />
+              <FieldDescription>
+                Comma-separated event types, or * for all events. Leave blank
+                for all events.
+              </FieldDescription>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="wh-secret">
+                Signing secret (optional)
+              </FieldLabel>
+              <Input
+                id="wh-secret"
+                type="password"
+                autoComplete="new-password"
+                value={secretInput}
+                onChange={(event) => setSecretInput(event.target.value)}
+                placeholder="Leave blank to generate one"
+              />
+              <FieldDescription>
+                32–256 characters if you bring your own.
+              </FieldDescription>
+            </Field>
+          </FieldGroup>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => handleOpenChange(false)}
+              disabled={busy}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" disabled={busy || url.trim() === ""}>
+              {busy ? "Creating…" : "Create endpoint"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function SecretDialog({
+  secret,
+  onOpenChange,
+}: {
+  secret: string | null;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const handleCopySecret = async () => {
+    if (!secret) return;
+    try {
+      await navigator.clipboard.writeText(secret);
+      toast.success("Secret copied");
+    } catch {
+      toast.error("Copy failed — select the secret and copy it manually");
+    }
+  };
+
+  return (
+    <Dialog open={secret !== null} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Signing secret</DialogTitle>
+          <DialogDescription>
+            Copy this secret now and store it on your receiving service. It
+            won&apos;t be shown again — rotating later is the only way to see a
+            new one.
+          </DialogDescription>
+        </DialogHeader>
+        <Textarea
+          readOnly
+          value={secret ?? ""}
+          rows={3}
+          aria-label="Webhook signing secret"
+          onFocus={(event) => event.currentTarget.select()}
+        />
+        <DialogFooter>
+          <Button
+            variant="outline"
+            onClick={() => {
+              void handleCopySecret();
+            }}
+          >
+            <Copy /> Copy secret
+          </Button>
+          <Button onClick={() => onOpenChange(false)}>
+            <Check /> Done
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function RotateEndpointDialog({
+  endpoint,
+  busy,
+  onOpenChange,
+  onConfirm,
+}: {
+  endpoint: WebhookEndpoint | null;
+  busy: boolean;
+  onOpenChange: (open: boolean) => void;
+  onConfirm: (endpoint: WebhookEndpoint) => void;
+}) {
+  return (
+    <AlertDialog open={endpoint !== null} onOpenChange={onOpenChange}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Rotate signing secret?</AlertDialogTitle>
+          <AlertDialogDescription>
+            {endpoint
+              ? `The current secret for ${hostOf(endpoint.url)} stops working immediately. Update your receiving service with the new secret right after rotating, or deliveries will fail signature checks.`
+              : null}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
+          <AlertDialogAction
+            disabled={busy || endpoint === null}
+            onClick={() => {
+              if (endpoint) onConfirm(endpoint);
+            }}
+          >
+            Rotate secret
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+function DeleteEndpointDialog({
+  endpoint,
+  busy,
+  onOpenChange,
+  onConfirm,
+}: {
+  endpoint: WebhookEndpoint | null;
+  busy: boolean;
+  onOpenChange: (open: boolean) => void;
+  onConfirm: (endpoint: WebhookEndpoint) => void;
+}) {
+  return (
+    <AlertDialog open={endpoint !== null} onOpenChange={onOpenChange}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Delete webhook endpoint?</AlertDialogTitle>
+          <AlertDialogDescription>
+            {endpoint
+              ? `${hostOf(endpoint.url)} will stop receiving events immediately, and its delivery history will be removed. This cannot be undone.`
+              : null}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
+          <AlertDialogAction
+            variant="destructive"
+            disabled={busy || endpoint === null}
+            onClick={() => {
+              if (endpoint) onConfirm(endpoint);
+            }}
+          >
+            Delete endpoint
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+export function WebhooksSection() {
+  const profileQuery = useQuery(
+    convexQuery(api.identity.profiles.getMyProfile, {}),
+  );
+  const canManage = viewerHasRole(profileQuery.data, ["owner", "admin"]);
+  const endpointsQuery = useQuery({
+    ...convexQuery(api.webhooks.endpoints.listWebhookEndpoints, {}),
+    enabled: canManage,
+  });
+  const updateEndpoint = useMutation(
+    api.webhooks.endpoints.updateWebhookEndpoint,
+  );
+  const rotateSecret = useMutation(api.webhooks.endpoints.rotateWebhookSecret);
+  const deleteEndpoint = useMutation(
+    api.webhooks.endpoints.deleteWebhookEndpoint,
+  );
+
+  const [createOpen, setCreateOpen] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [secretState, setSecretState] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<WebhookEndpoint | null>(
+    null,
+  );
+  const [rotateTarget, setRotateTarget] = useState<WebhookEndpoint | null>(
+    null,
+  );
+  const [selectedEndpointId, setSelectedEndpointId] =
+    useState<WebhookEndpointId | null>(null);
+
+  const endpoints: Array<WebhookEndpoint> = endpointsQuery.data ?? [];
+  const selectedEndpoint = endpoints.find((e) => e._id === selectedEndpointId);
 
   const handleToggleActive = async (endpoint: WebhookEndpoint) => {
     setBusyId(endpoint._id);
@@ -253,7 +554,7 @@ export function WebhooksSection() {
           : "Webhook endpoint activated",
       );
     } catch (err) {
-      toast.error(errorMessage(err));
+      toast.error(cleanErrorMessage(err));
     } finally {
       setBusyId(null);
     }
@@ -266,36 +567,25 @@ export function WebhooksSection() {
       setSecretState(result.secret);
       setRotateTarget(null);
     } catch (err) {
-      toast.error(errorMessage(err));
+      toast.error(cleanErrorMessage(err));
     } finally {
       setBusyId(null);
     }
   };
 
-  const handleDelete = async () => {
-    if (!deleteTarget) return;
-    setBusyId(deleteTarget._id);
+  const handleDelete = async (endpoint: WebhookEndpoint) => {
+    setBusyId(endpoint._id);
     try {
-      await deleteEndpoint({ endpointId: deleteTarget._id });
+      await deleteEndpoint({ endpointId: endpoint._id });
       toast.success("Webhook endpoint deleted");
-      if (selectedEndpointId === deleteTarget._id) {
+      if (selectedEndpointId === endpoint._id) {
         setSelectedEndpointId(null);
       }
       setDeleteTarget(null);
     } catch (err) {
-      toast.error(errorMessage(err));
+      toast.error(cleanErrorMessage(err));
     } finally {
       setBusyId(null);
-    }
-  };
-
-  const handleCopySecret = async () => {
-    if (!secretState) return;
-    try {
-      await navigator.clipboard.writeText(secretState);
-      toast.success("Secret copied");
-    } catch {
-      toast.error("Copy failed — select the secret and copy it manually");
     }
   };
 
@@ -312,13 +602,7 @@ export function WebhooksSection() {
               </CardDescription>
             </div>
             {canManage ? (
-              <Button
-                size="sm"
-                onClick={() => {
-                  resetCreateForm();
-                  setCreateOpen(true);
-                }}
-              >
+              <Button size="sm" onClick={() => setCreateOpen(true)}>
                 <Plus aria-hidden="true" /> New endpoint
               </Button>
             ) : null}
@@ -342,7 +626,7 @@ export function WebhooksSection() {
           ) : endpointsQuery.isError ? (
             <ErrorState
               title="Couldn’t load webhook endpoints"
-              message={errorMessage(endpointsQuery.error)}
+              message={cleanErrorMessage(endpointsQuery.error)}
               onRetry={() => void endpointsQuery.refetch()}
             />
           ) : endpoints.length === 0 ? (
@@ -355,108 +639,22 @@ export function WebhooksSection() {
           ) : (
             <div className="divide-y divide-border/60">
               {endpoints.map((endpoint) => {
-                const rowBusy = busyId === endpoint._id;
                 const isSelected = selectedEndpointId === endpoint._id;
                 return (
-                  // biome-ignore lint/a11y/noStaticElementInteractions: Row click is a pointer enhancement; the host <button> below is the keyboard path.
-                  // biome-ignore lint/a11y/useKeyWithClickEvents: Row click is a pointer enhancement; the host <button> below is the keyboard path.
-                  <div
+                  <EndpointRow
                     key={endpoint._id}
-                    onClick={() =>
+                    endpoint={endpoint}
+                    selected={isSelected}
+                    busy={busyId === endpoint._id}
+                    onToggleDeliveries={() =>
                       setSelectedEndpointId(isSelected ? null : endpoint._id)
                     }
-                    className="grid cursor-pointer gap-3 py-4 transition-colors hover:bg-muted/50"
-                  >
-                    <div className="flex flex-wrap items-start gap-x-4 gap-y-2">
-                      <div className="grid min-w-0 flex-1 basis-64 gap-0.5">
-                        <button
-                          type="button"
-                          aria-expanded={isSelected}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            setSelectedEndpointId(
-                              isSelected ? null : endpoint._id,
-                            );
-                          }}
-                          className="cursor-pointer text-left font-medium break-all"
-                        >
-                          {hostOf(endpoint.url)}
-                        </button>
-                        <span className="font-mono text-xs break-all text-muted-foreground">
-                          {endpoint.url}
-                        </span>
-                        {endpoint.description ? (
-                          <span className="text-sm wrap-break-word text-muted-foreground">
-                            {endpoint.description}
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="flex max-w-full flex-wrap items-center gap-1.5">
-                        {endpoint.events.map((event) => (
-                          <Badge key={event} variant="outline">
-                            {event}
-                          </Badge>
-                        ))}
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Button
-                        size="sm"
-                        variant={endpoint.active ? "secondary" : "outline"}
-                        aria-pressed={endpoint.active}
-                        disabled={rowBusy}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          void handleToggleActive(endpoint);
-                        }}
-                      >
-                        <span
-                          aria-hidden="true"
-                          className={
-                            endpoint.active
-                              ? "size-1.5 rounded-full bg-primary"
-                              : "size-1.5 rounded-full bg-muted-foreground/60"
-                          }
-                        />
-                        {endpoint.active ? "Active" : "Paused"}
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        aria-pressed={isSelected}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          setSelectedEndpointId(
-                            isSelected ? null : endpoint._id,
-                          );
-                        }}
-                      >
-                        Deliveries
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={rowBusy}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          setRotateTarget(endpoint);
-                        }}
-                      >
-                        <KeyRound aria-hidden="true" /> Rotate secret
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="destructive"
-                        disabled={rowBusy}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          setDeleteTarget(endpoint);
-                        }}
-                      >
-                        <Trash2 aria-hidden="true" /> Delete
-                      </Button>
-                    </div>
-                  </div>
+                    onToggleActive={() => {
+                      void handleToggleActive(endpoint);
+                    }}
+                    onRotate={() => setRotateTarget(endpoint)}
+                    onDelete={() => setDeleteTarget(endpoint)}
+                  />
                 );
               })}
             </div>
@@ -472,198 +670,40 @@ export function WebhooksSection() {
         />
       ) : null}
 
-      <Dialog
+      <CreateEndpointDialog
         open={createOpen}
-        onOpenChange={(open) => {
-          setCreateOpen(open);
-          if (!open) resetCreateForm();
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>New webhook endpoint</DialogTitle>
-            <DialogDescription>
-              Deliveries are POSTed with a signature header. Use the shared
-              secret to verify them.
-            </DialogDescription>
-          </DialogHeader>
-          <form
-            onSubmit={(event) => {
-              void handleCreate(event);
-            }}
-            className="grid gap-4"
-          >
-            <FieldGroup>
-              <Field>
-                <FieldLabel htmlFor="wh-url">URL</FieldLabel>
-                <Input
-                  id="wh-url"
-                  type="url"
-                  value={url}
-                  onChange={(event) => setUrl(event.target.value)}
-                  placeholder="https://example.org/webhooks/fablab"
-                />
-                <FieldDescription>Must be a public https URL.</FieldDescription>
-              </Field>
-              <Field>
-                <FieldLabel htmlFor="wh-desc">
-                  Description (optional)
-                </FieldLabel>
-                <Input
-                  id="wh-desc"
-                  value={description}
-                  onChange={(event) => setDescription(event.target.value)}
-                  placeholder="e.g. Accounting sync"
-                />
-              </Field>
-              <Field>
-                <FieldLabel htmlFor="wh-events">Events</FieldLabel>
-                <Input
-                  id="wh-events"
-                  value={eventsText}
-                  onChange={(event) => setEventsText(event.target.value)}
-                  placeholder="booking.created, payment.recorded"
-                />
-                <FieldDescription>
-                  Comma-separated event types, or * for all events. Leave blank
-                  for all events.
-                </FieldDescription>
-              </Field>
-              <Field>
-                <FieldLabel htmlFor="wh-secret">
-                  Signing secret (optional)
-                </FieldLabel>
-                <Input
-                  id="wh-secret"
-                  type="password"
-                  autoComplete="new-password"
-                  value={secretInput}
-                  onChange={(event) => setSecretInput(event.target.value)}
-                  placeholder="Leave blank to generate one"
-                />
-                <FieldDescription>
-                  32–256 characters if you bring your own.
-                </FieldDescription>
-              </Field>
-            </FieldGroup>
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => {
-                  setCreateOpen(false);
-                  resetCreateForm();
-                }}
-                disabled={busy}
-              >
-                Cancel
-              </Button>
-              <Button type="submit" disabled={busy || url.trim() === ""}>
-                {busy ? "Creating…" : "Create endpoint"}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+        onOpenChange={setCreateOpen}
+        onCreated={(secret) => setSecretState(secret)}
+      />
 
-      <Dialog
-        open={secretState !== null}
+      <SecretDialog
+        secret={secretState}
         onOpenChange={(open) => {
           if (!open) setSecretState(null);
         }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Signing secret</DialogTitle>
-            <DialogDescription>
-              Copy this secret now and store it on your receiving service. It
-              won&apos;t be shown again — rotating later is the only way to see
-              a new one.
-            </DialogDescription>
-          </DialogHeader>
-          <Textarea
-            readOnly
-            value={secretState ?? ""}
-            rows={3}
-            aria-label="Webhook signing secret"
-            onFocus={(event) => event.currentTarget.select()}
-          />
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => {
-                void handleCopySecret();
-              }}
-            >
-              <Copy /> Copy secret
-            </Button>
-            <Button onClick={() => setSecretState(null)}>
-              <Check /> Done
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      />
 
-      <AlertDialog
-        open={rotateTarget !== null}
+      <RotateEndpointDialog
+        endpoint={rotateTarget}
+        busy={busyId !== null}
         onOpenChange={(open) => {
           if (!open) setRotateTarget(null);
         }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Rotate signing secret?</AlertDialogTitle>
-            <AlertDialogDescription>
-              {rotateTarget
-                ? `The current secret for ${hostOf(rotateTarget.url)} stops working immediately. Update your receiving service with the new secret right after rotating, or deliveries will fail signature checks.`
-                : null}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={busyId !== null}>
-              Cancel
-            </AlertDialogCancel>
-            <AlertDialogAction
-              disabled={busyId !== null || rotateTarget === null}
-              onClick={() => {
-                if (rotateTarget) void handleRotate(rotateTarget);
-              }}
-            >
-              Rotate secret
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        onConfirm={(endpoint) => {
+          void handleRotate(endpoint);
+        }}
+      />
 
-      <AlertDialog
-        open={deleteTarget !== null}
+      <DeleteEndpointDialog
+        endpoint={deleteTarget}
+        busy={busyId !== null}
         onOpenChange={(open) => {
           if (!open) setDeleteTarget(null);
         }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete webhook endpoint?</AlertDialogTitle>
-            <AlertDialogDescription>
-              {deleteTarget
-                ? `${hostOf(deleteTarget.url)} will stop receiving events immediately, and its delivery history will be removed. This cannot be undone.`
-                : null}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={busyId !== null}>
-              Cancel
-            </AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              disabled={busyId !== null || deleteTarget === null}
-              onClick={() => void handleDelete()}
-            >
-              Delete endpoint
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        onConfirm={(endpoint) => {
+          void handleDelete(endpoint);
+        }}
+      />
     </div>
   );
 }

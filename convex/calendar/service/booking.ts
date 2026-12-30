@@ -1,7 +1,7 @@
-// Phase 7.2 calendar read-model domain service: owns DTO projection for the
-// calendar frame (visible services + staff-only resource metadata) and calendar
-// items (services tab bookings and available workshop placeholders; resources
-// tab booking lines and workshop resource placeholders with redacted non-owner
+// Calendar read-model domain service: owns DTO projection for the calendar
+// frame (visible services + staff-only resource metadata) and calendar items
+// (services tab bookings and available workshop placeholders; resources tab
+// booking lines and workshop resource placeholders with redacted non-owner
 // slots). Convex endpoints in ../booking.ts stay thin authz/validator wrappers
 // over these functions; other domains should call the exported read helpers
 // instead of duplicating calendar queries.
@@ -31,6 +31,7 @@
 // access.
 import { ConvexError } from "convex/values";
 import type { OrgRole } from "../../../shared/policy";
+import { MAX_WINDOW_DURATION_MS, MS_PER_DAY } from "../../../shared/primitives";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
 import {
@@ -55,11 +56,11 @@ import {
   type DisplayLegacyRole,
   displayLegacyRoleFor,
 } from "../../lib/displayRole";
+import { compareByCreationAsc, compareStrings } from "../../lib/invariants";
 import { isModerationVisible } from "../../lib/moderationState";
 
-const DAY_MS = 86_400_000;
-const MAX_RANGE_MS = 366 * DAY_MS;
-const LOOKBACK_MS = 31 * DAY_MS;
+const MAX_RANGE_MS = 366 * MS_PER_DAY;
+const LOOKBACK_MS = MAX_WINDOW_DURATION_MS;
 const MAX_CANDIDATE_ROWS = 1_000;
 const MAX_BOOKING_LINES = 500;
 const MAX_FRAME_SERVICES = 500;
@@ -210,14 +211,10 @@ function compareNameThenCreation(
   a: { name: string; _creationTime: number; _id: string },
   b: { name: string; _creationTime: number; _id: string },
 ): number {
-  const aName = a.name.toLowerCase();
-  const bName = b.name.toLowerCase();
-  if (aName < bName) return -1;
-  if (aName > bName) return 1;
-  if (a._creationTime !== b._creationTime) {
-    return a._creationTime - b._creationTime;
-  }
-  return a._id < b._id ? -1 : a._id > b._id ? 1 : 0;
+  return (
+    compareStrings(a.name.toLowerCase(), b.name.toLowerCase()) ||
+    compareByCreationAsc(a, b)
+  );
 }
 
 function compareCalendarItems(
@@ -287,30 +284,6 @@ function buildCalendarFrameResourceDto(
     category: resource.category,
     description: resource.description,
     status: resourceStatusLabel(resource.status),
-  };
-}
-
-function buildCalendarBookingItemDto(item: {
-  _id: string;
-  startTime: number;
-  endTime: number;
-  projectId: Id<"bookings"> | null;
-  projectAlias: string;
-  projectStatus: string;
-  clientName: string;
-  serviceId: Id<"eventTypes"> | null;
-  resourceId: Id<"catalogResources"> | null;
-}): CalendarBookingItemDto {
-  return {
-    _id: item._id,
-    startTime: item.startTime,
-    endTime: item.endTime,
-    projectId: item.projectId,
-    projectAlias: item.projectAlias,
-    projectStatus: item.projectStatus,
-    clientName: item.clientName,
-    serviceId: item.serviceId,
-    resourceId: item.resourceId,
   };
 }
 
@@ -387,21 +360,30 @@ function createCalendarCaches(): CalendarCaches {
   };
 }
 
+async function cachedLookup<TKey, TValue>(
+  cache: Map<TKey, TValue>,
+  key: TKey,
+  loader: () => Promise<TValue>,
+): Promise<TValue> {
+  const cached = cache.get(key);
+  if (cached !== undefined) return cached;
+  const value = await loader();
+  cache.set(key, value);
+  return value;
+}
+
 async function getBookingCached(
   ctx: ReadCtx,
   cache: CalendarCaches,
   bookingId: Id<"bookings">,
   organizationId: Id<"organizations">,
 ): Promise<Doc<"bookings"> | null> {
-  if (cache.bookings.has(bookingId)) {
-    return cache.bookings.get(bookingId) ?? null;
-  }
-  const orgBooking = await getBookingById(ctx, {
-    bookingId,
-    organizationId,
-  });
-  cache.bookings.set(bookingId, orgBooking);
-  return orgBooking;
+  return await cachedLookup(cache.bookings, bookingId, () =>
+    getBookingById(ctx, {
+      bookingId,
+      organizationId,
+    }),
+  );
 }
 
 async function getOccurrenceCached(
@@ -410,15 +392,12 @@ async function getOccurrenceCached(
   occurrenceId: Id<"occurrences">,
   organizationId: Id<"organizations">,
 ): Promise<Doc<"occurrences"> | null> {
-  if (cache.occurrences.has(occurrenceId)) {
-    return cache.occurrences.get(occurrenceId) ?? null;
-  }
-  const orgOccurrence = await getOccurrenceById(ctx, {
-    occurrenceId,
-    organizationId,
-  });
-  cache.occurrences.set(occurrenceId, orgOccurrence);
-  return orgOccurrence;
+  return await cachedLookup(cache.occurrences, occurrenceId, () =>
+    getOccurrenceById(ctx, {
+      occurrenceId,
+      organizationId,
+    }),
+  );
 }
 
 async function getEventTypeCached(
@@ -427,15 +406,12 @@ async function getEventTypeCached(
   eventTypeId: Id<"eventTypes">,
   organizationId: Id<"organizations">,
 ): Promise<Doc<"eventTypes"> | null> {
-  if (cache.eventTypes.has(eventTypeId)) {
-    return cache.eventTypes.get(eventTypeId) ?? null;
-  }
-  const orgEventType = await getEventTypeById(ctx, {
-    eventTypeId,
-    organizationId,
-  });
-  cache.eventTypes.set(eventTypeId, orgEventType);
-  return orgEventType;
+  return await cachedLookup(cache.eventTypes, eventTypeId, () =>
+    getEventTypeById(ctx, {
+      eventTypeId,
+      organizationId,
+    }),
+  );
 }
 
 async function getBookingLinesCached(
@@ -484,16 +460,93 @@ async function resolveLegacyServiceIdBySlug(
   return bySlug?._id ?? null;
 }
 
-async function loadServiceCalendarBookings(
+interface ServiceCalendarCandidate {
+  booking: Doc<"bookings">;
+  occurrence: Doc<"occurrences"> | null;
+}
+
+interface ServiceCalendarCollection {
+  caches: CalendarCaches;
+  truncationState: { truncated: boolean };
+  overlappingOccurrences: Array<Doc<"occurrences">>;
+  candidates: Array<ServiceCalendarCandidate>;
+}
+
+async function pushAvailableWorkshopPlaceholders(
+  ctx: ReadCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    rangeStart: number;
+    rangeEnd: number;
+    now: number;
+    occurrences: ReadonlyArray<Doc<"occurrences">>;
+    caches: CalendarCaches;
+    items: Array<CalendarBookingItemDto>;
+    truncationState: { truncated: boolean };
+    includeResources: boolean;
+  },
+): Promise<void> {
+  for (const occurrence of args.occurrences) {
+    if (occurrence.organizationId !== args.organizationId) continue;
+    if (occurrence.status !== "scheduled") continue;
+    if (
+      occurrence.startsAt < args.rangeStart ||
+      occurrence.startsAt >= args.rangeEnd
+    ) {
+      continue;
+    }
+    if (occurrence.startsAt < args.now) continue;
+    const eventType = await getEventTypeCached(
+      ctx,
+      args.caches,
+      occurrence.eventTypeId,
+      args.organizationId,
+    );
+    if (!eventType) continue;
+    const remaining = Math.max(
+      0,
+      occurrence.capacity - occurrence.registeredCount,
+    );
+    const label = availableSlotLabel(remaining);
+    const resourceIds: ReadonlyArray<Id<"catalogResources"> | null> =
+      args.includeResources ? [...new Set(occurrence.resourceIds)] : [null];
+    for (const resourceId of resourceIds) {
+      const itemId =
+        resourceId === null
+          ? `available-ws-${occurrence._id}`
+          : `available-ws-${occurrence._id}-${resourceId}`;
+      if (
+        !pushCalendarItem(
+          args.items,
+          {
+            _id: itemId,
+            startTime: occurrence.startsAt,
+            endTime: occurrence.endsAt,
+            projectId: null,
+            projectAlias: eventType.name,
+            projectStatus: "approved",
+            clientName: label,
+            serviceId: occurrence.eventTypeId,
+            resourceId,
+          },
+          args.truncationState,
+        )
+      ) {
+        return;
+      }
+    }
+  }
+}
+
+async function collectServiceCalendarCandidates(
   ctx: ReadCtx,
   organizationId: Id<"organizations">,
   actorProfileId: Id<"userProfile">,
   staffTier: boolean,
   rangeStart: number,
   rangeEnd: number,
-): Promise<CalendarBookingsResult> {
+): Promise<ServiceCalendarCollection> {
   const scanStart = rangeStart - LOOKBACK_MS;
-  const now = Date.now();
   const caches = createCalendarCaches();
   const truncationState = { truncated: false };
 
@@ -517,10 +570,7 @@ async function loadServiceCalendarBookings(
       occurrence.endsAt > rangeStart,
   );
 
-  const candidates = new Map<
-    Id<"bookings">,
-    { booking: Doc<"bookings">; occurrence: Doc<"occurrences"> | null }
-  >();
+  const candidates = new Map<Id<"bookings">, ServiceCalendarCandidate>();
   let candidateCapHit = false;
   for (const occurrence of overlappingOccurrences) {
     if (candidateCapHit) break;
@@ -581,9 +631,35 @@ async function loadServiceCalendarBookings(
       }
     }
   }
+  return {
+    caches,
+    truncationState,
+    overlappingOccurrences,
+    candidates: [...candidates.values()],
+  };
+}
 
+async function loadServiceCalendarBookings(
+  ctx: ReadCtx,
+  organizationId: Id<"organizations">,
+  actorProfileId: Id<"userProfile">,
+  staffTier: boolean,
+  rangeStart: number,
+  rangeEnd: number,
+): Promise<CalendarBookingsResult> {
+  const now = Date.now();
+  const collection = await collectServiceCalendarCandidates(
+    ctx,
+    organizationId,
+    actorProfileId,
+    staffTier,
+    rangeStart,
+    rangeEnd,
+  );
+  const { caches, truncationState, overlappingOccurrences, candidates } =
+    collection;
   const items: Array<CalendarBookingItemDto> = [];
-  for (const candidate of candidates.values()) {
+  for (const candidate of candidates) {
     const booking = candidate.booking;
     if (!isServiceTabCandidateEligible(booking, actorProfileId, staffTier)) {
       continue;
@@ -654,7 +730,7 @@ async function loadServiceCalendarBookings(
     if (
       !pushCalendarItem(
         items,
-        buildCalendarBookingItemDto({
+        {
           _id: booking._id,
           startTime,
           endTime,
@@ -664,7 +740,7 @@ async function loadServiceCalendarBookings(
           clientName,
           serviceId,
           resourceId: null,
-        }),
+        },
         truncationState,
       )
     ) {
@@ -673,43 +749,17 @@ async function loadServiceCalendarBookings(
   }
 
   if (staffTier) {
-    for (const occurrence of overlappingOccurrences) {
-      if (occurrence.status !== "scheduled") continue;
-      if (occurrence.startsAt < rangeStart || occurrence.startsAt >= rangeEnd) {
-        continue;
-      }
-      if (occurrence.startsAt < now) continue;
-      const eventType = await getEventTypeCached(
-        ctx,
-        caches,
-        occurrence.eventTypeId,
-        organizationId,
-      );
-      if (!eventType) continue;
-      const remaining = Math.max(
-        0,
-        occurrence.capacity - occurrence.registeredCount,
-      );
-      if (
-        !pushCalendarItem(
-          items,
-          buildCalendarBookingItemDto({
-            _id: `available-ws-${occurrence._id}`,
-            startTime: occurrence.startsAt,
-            endTime: occurrence.endsAt,
-            projectId: null,
-            projectAlias: eventType.name,
-            projectStatus: "approved",
-            clientName: availableSlotLabel(remaining),
-            serviceId: occurrence.eventTypeId,
-            resourceId: null,
-          }),
-          truncationState,
-        )
-      ) {
-        break;
-      }
-    }
+    await pushAvailableWorkshopPlaceholders(ctx, {
+      organizationId,
+      rangeStart,
+      rangeEnd,
+      now,
+      occurrences: overlappingOccurrences,
+      caches,
+      items,
+      truncationState,
+      includeResources: false,
+    });
   }
 
   items.sort(compareCalendarItems);
@@ -719,20 +769,31 @@ async function loadServiceCalendarBookings(
   };
 }
 
-async function loadResourceCalendarBookings(
+interface ResourceCalendarCandidate {
+  line: Doc<"bookingLines">;
+  booking: Doc<"bookings">;
+  serviceId: Id<"eventTypes">;
+  resourceId: Id<"catalogResources">;
+}
+
+interface ResourceCalendarCollection {
+  caches: CalendarCaches;
+  truncationState: { truncated: boolean };
+  candidates: Array<ResourceCalendarCandidate>;
+  occurrenceRows: Array<Doc<"occurrences">> | null;
+}
+
+async function collectResourceCalendarCandidates(
   ctx: ReadCtx,
   organizationId: Id<"organizations">,
-  actorProfileId: Id<"userProfile">,
   staffTier: boolean,
   rangeStart: number,
   rangeEnd: number,
-): Promise<CalendarBookingsResult> {
+): Promise<ResourceCalendarCollection> {
   const scanStart = rangeStart - LOOKBACK_MS;
-  const now = Date.now();
   const caches = createCalendarCaches();
   const truncationState = { truncated: false };
-  const items: Array<CalendarBookingItemDto> = [];
-  let redactedIndex = 0;
+  const candidates: Array<ResourceCalendarCandidate> = [];
 
   const lineScan = await listBookingLineDocsByOrgWindow(ctx, {
     organizationId,
@@ -745,7 +806,8 @@ async function loadResourceCalendarBookings(
   }
   for (const line of lineScan.rows) {
     if (line.organizationId !== organizationId) continue;
-    if (!line.resourceId) continue;
+    const resourceId = line.resourceId;
+    if (!resourceId) continue;
     if (!(line.startsAt < rangeEnd && line.endsAt > rangeStart)) continue;
     const booking = await getBookingCached(
       ctx,
@@ -790,27 +852,69 @@ async function loadResourceCalendarBookings(
         continue;
       }
     }
+    candidates.push({ line, booking, serviceId, resourceId });
+  }
+
+  let occurrenceRows: Array<Doc<"occurrences">> | null = null;
+  if (staffTier) {
+    const occurrenceScan = await listOccurrenceDocsByOrgWindow(ctx, {
+      organizationId,
+      rangeStart: scanStart,
+      rangeEndExclusive: rangeEnd,
+      limit: MAX_CANDIDATE_ROWS,
+    });
+    if (occurrenceScan.truncated) {
+      truncationState.truncated = true;
+    }
+    occurrenceRows = occurrenceScan.rows;
+  }
+  return { caches, truncationState, candidates, occurrenceRows };
+}
+
+async function loadResourceCalendarBookings(
+  ctx: ReadCtx,
+  organizationId: Id<"organizations">,
+  actorProfileId: Id<"userProfile">,
+  staffTier: boolean,
+  rangeStart: number,
+  rangeEnd: number,
+): Promise<CalendarBookingsResult> {
+  const now = Date.now();
+  const collection = await collectResourceCalendarCandidates(
+    ctx,
+    organizationId,
+    staffTier,
+    rangeStart,
+    rangeEnd,
+  );
+  const { caches, truncationState, candidates, occurrenceRows } = collection;
+  const items: Array<CalendarBookingItemDto> = [];
+  let redactedIndex = 0;
+
+  for (const candidate of candidates) {
+    const { line, booking, serviceId, resourceId } = candidate;
     const canSeeDetails =
       staffTier || booking.participantProfileId === actorProfileId;
     if (canSeeDetails) {
+      const clientName = await getClientNameCached(
+        ctx,
+        caches,
+        booking.participantProfileId,
+      );
       if (
         !pushCalendarItem(
           items,
-          buildCalendarBookingItemDto({
+          {
             _id: line._id,
             startTime: line.startsAt,
             endTime: line.endsAt,
             projectId: booking._id,
             projectAlias: booking.title,
             projectStatus: booking.status,
-            clientName: await getClientNameCached(
-              ctx,
-              caches,
-              booking.participantProfileId,
-            ),
+            clientName,
             serviceId,
-            resourceId: line.resourceId,
-          }),
+            resourceId,
+          },
           truncationState,
         )
       ) {
@@ -823,7 +927,7 @@ async function loadResourceCalendarBookings(
       if (
         !pushCalendarItem(
           items,
-          buildCalendarBookingItemDto({
+          {
             _id: `reserved-slot-${redactedIndex++}`,
             startTime: line.startsAt,
             endTime: line.endsAt,
@@ -832,8 +936,8 @@ async function loadResourceCalendarBookings(
             projectStatus: "pending",
             clientName: "Reserved Slot",
             serviceId: null,
-            resourceId: line.resourceId,
-          }),
+            resourceId,
+          },
           truncationState,
         )
       ) {
@@ -842,60 +946,18 @@ async function loadResourceCalendarBookings(
     }
   }
 
-  if (staffTier) {
-    const occurrenceScan = await listOccurrenceDocsByOrgWindow(ctx, {
+  if (staffTier && occurrenceRows !== null) {
+    await pushAvailableWorkshopPlaceholders(ctx, {
       organizationId,
-      rangeStart: scanStart,
-      rangeEndExclusive: rangeEnd,
-      limit: MAX_CANDIDATE_ROWS,
+      rangeStart,
+      rangeEnd,
+      now,
+      occurrences: occurrenceRows,
+      caches,
+      items,
+      truncationState,
+      includeResources: true,
     });
-    if (occurrenceScan.truncated) {
-      truncationState.truncated = true;
-    }
-    let outputCapped = false;
-    for (const occurrence of occurrenceScan.rows) {
-      if (outputCapped) break;
-      if (occurrence.organizationId !== organizationId) continue;
-      if (occurrence.status !== "scheduled") continue;
-      if (occurrence.startsAt < rangeStart || occurrence.startsAt >= rangeEnd) {
-        continue;
-      }
-      if (occurrence.startsAt < now) continue;
-      const eventType = await getEventTypeCached(
-        ctx,
-        caches,
-        occurrence.eventTypeId,
-        organizationId,
-      );
-      if (!eventType) continue;
-      const remaining = Math.max(
-        0,
-        occurrence.capacity - occurrence.registeredCount,
-      );
-      const label = availableSlotLabel(remaining);
-      for (const resourceId of [...new Set(occurrence.resourceIds)]) {
-        if (
-          !pushCalendarItem(
-            items,
-            buildCalendarBookingItemDto({
-              _id: `available-ws-${occurrence._id}-${resourceId}`,
-              startTime: occurrence.startsAt,
-              endTime: occurrence.endsAt,
-              projectId: null,
-              projectAlias: eventType.name,
-              projectStatus: "approved",
-              clientName: label,
-              serviceId: occurrence.eventTypeId,
-              resourceId,
-            }),
-            truncationState,
-          )
-        ) {
-          outputCapped = true;
-          break;
-        }
-      }
-    }
   }
 
   items.sort(compareCalendarItems);

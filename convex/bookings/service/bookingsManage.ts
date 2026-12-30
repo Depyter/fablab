@@ -1,7 +1,7 @@
-// Phase 3/7 bookings management domain service: owns booking detail and list
-// read models (line/material projection with cost and moderation privacy),
-// staff assignment, legacy status updates + lifecycle transitions, detail
-// edits (bounded text/form validation, attachment claims/release, moderation
+// Bookings management domain service: owns booking detail and list read
+// models (line/material projection with cost and moderation privacy), staff
+// assignment, legacy status updates + lifecycle transitions, detail edits
+// (bounded text/form validation, attachment claims/release, moderation
 // enqueue), `booking.updated` outbox emission, and audit rows. Convex
 // endpoints in ../bookings.ts stay thin authz/validator wrappers over these
 // functions.
@@ -13,6 +13,7 @@
 import { ConvexError } from "convex/values";
 import { validateForm } from "../../../shared/forms";
 import { evaluatePolicy, hasPlatformPrivilege } from "../../../shared/policy";
+import { isRecord } from "../../../shared/primitives";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { FILE_CATEGORIES } from "../../constants";
@@ -34,8 +35,20 @@ import {
   isProfileSuspendedProfile,
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
-import { resolveScanLimit, resolveSortOrder } from "../../lib/invariants";
+import {
+  compareByCreationAsc,
+  compareByCreationDesc,
+  resolveScanLimit,
+  resolveSortOrder,
+  sliceLookaheadPage,
+} from "../../lib/invariants";
 import type { ModerationStatus } from "../../lib/moderationState";
+import {
+  decodeCursorTimeFields,
+  decodeJsonCursorObject,
+  encodeCursorTimeFields,
+} from "../../lib/pagination";
+import { estimateRowsReadBytes } from "../../lib/readBudget";
 import { emitDomainEvent } from "../../outbox/service";
 import {
   type BookingActorKind,
@@ -105,14 +118,10 @@ const BOOKING_STATUS_ORDER = [
   "claimed",
 ] as const;
 
-function compareBookingsNewestFirst(
-  a: Doc<"bookings">,
-  b: Doc<"bookings">,
-): number {
-  if (a._creationTime !== b._creationTime) {
-    return b._creationTime - a._creationTime;
-  }
-  return a._id < b._id ? 1 : a._id > b._id ? -1 : 0;
+const BOOKING_STATUS_SET: ReadonlySet<string> = new Set(BOOKING_STATUS_ORDER);
+
+function isBookingStatus(value: unknown): value is BookingStatus {
+  return typeof value === "string" && BOOKING_STATUS_SET.has(value);
 }
 
 function normalizeLegacyBookingStatus(status: string): BookingStatus {
@@ -265,95 +274,53 @@ interface BookingPageCursor {
   id: Id<"bookings">;
 }
 
-function decodeBookingPageCursor(raw: string): BookingPageCursor {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new ConvexError("Invalid booking page cursor");
+const BOOKING_CURSOR_KEYS: ReadonlySet<string> = new Set([
+  "status",
+  "creationTime",
+  "creationTimeFraction",
+  "id",
+]);
+
+function normalizeCursorId<TableName extends "bookings" | "payments">(
+  ctx: DbCtx,
+  table: TableName,
+  rawId: string,
+  message: string,
+): Id<TableName> {
+  if (typeof ctx.db.normalizeId === "function") {
+    const normalized = ctx.db.normalizeId(table, rawId);
+    if (normalized === null) {
+      throw new ConvexError(message);
+    }
+    return normalized;
   }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new ConvexError("Invalid booking page cursor");
-  }
-  const obj = parsed as Record<string, unknown>;
+  return rawId as Id<TableName>;
+}
+
+function decodeBookingPageCursor(ctx: DbCtx, raw: string): BookingPageCursor {
+  const message = "Invalid booking page cursor";
+  const record = decodeJsonCursorObject(raw, message);
   if (
-    typeof obj.status !== "string" ||
-    typeof obj.creationTime !== "number" ||
-    !Number.isFinite(obj.creationTime) ||
-    typeof obj.id !== "string"
+    Object.keys(record).some((key) => !BOOKING_CURSOR_KEYS.has(key)) ||
+    !isBookingStatus(record.status) ||
+    typeof record.id !== "string" ||
+    record.id.length === 0
   ) {
-    throw new ConvexError("Invalid booking page cursor");
+    throw new ConvexError(message);
   }
   return {
-    status: obj.status as Doc<"bookings">["status"],
-    creationTime: obj.creationTime,
-    id: obj.id as Id<"bookings">,
+    status: record.status,
+    creationTime: decodeCursorTimeFields(record, message),
+    id: normalizeCursorId(ctx, "bookings", record.id, message),
   };
 }
 
 function encodeBookingPageCursor(booking: Doc<"bookings">): string {
   return JSON.stringify({
     status: booking.status,
-    creationTime: booking._creationTime,
+    ...encodeCursorTimeFields(booking._creationTime),
     id: booking._id,
   });
-}
-
-const DOCUMENT_READ_OVERHEAD_BYTES = 1024;
-
-function utf8ByteLength(value: string): number {
-  let bytes = 0;
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (code < 0x80) {
-      bytes += 1;
-    } else if (code < 0x800) {
-      bytes += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff) {
-      bytes += 4;
-      index += 1;
-    } else {
-      bytes += 3;
-    }
-  }
-  return bytes;
-}
-
-function estimateConvexValueBytes(value: unknown): number {
-  if (value === undefined) return 0;
-  if (value === null) return 1;
-  if (typeof value === "boolean") return 1;
-  if (typeof value === "number" || typeof value === "bigint") return 9;
-  if (typeof value === "string") return 2 + utf8ByteLength(value);
-  if (Array.isArray(value)) {
-    let size = 2;
-    for (const item of value) size += estimateConvexValueBytes(item);
-    return size;
-  }
-  if (typeof value === "object") {
-    let size = 2;
-    for (const [key, entry] of Object.entries(value)) {
-      if (entry !== undefined) {
-        size += utf8ByteLength(key) + 1 + estimateConvexValueBytes(entry);
-      }
-    }
-    return size;
-  }
-  return 9;
-}
-
-/**
- * Conservative per-document byte estimate for raw rows read by pagination
- * helpers. Adds fixed overhead headroom for system fields/index metadata so
- * callers can enforce a byte-aware transaction budget below Convex's 16 MiB
- * read limit.
- */
-function estimateRawRowsBytes(rows: ReadonlyArray<unknown>): number {
-  let total = 0;
-  for (const row of rows) {
-    total += estimateConvexValueBytes(row) + DOCUMENT_READ_OVERHEAD_BYTES;
-  }
-  return total;
 }
 
 /**
@@ -395,7 +362,9 @@ export async function listBookingDocsByOrgWithStats(
   const asc = order === "asc";
   const status = args.status;
   const cursor =
-    args.cursor !== undefined ? decodeBookingPageCursor(args.cursor) : null;
+    args.cursor !== undefined
+      ? decodeBookingPageCursor(ctx, args.cursor)
+      : null;
   let raw: Array<Doc<"bookings">>;
   let rawScanned = 0;
   let rawBytes = 0;
@@ -450,7 +419,7 @@ export async function listBookingDocsByOrgWithStats(
       })
       .take(limit + 1);
     rawScanned = raw.length;
-    rawBytes = estimateRawRowsBytes(raw);
+    rawBytes = estimateRowsReadBytes(raw);
   } else {
     // Unfiltered status order walks the org's status buckets lexically. A
     // status-wide range (`gte`/`lte status`) would re-scan every earlier row
@@ -493,7 +462,7 @@ export async function listBookingDocsByOrgWithStats(
       })
       .take(limit + 1);
     rawScanned = sameStatus.length;
-    rawBytes = estimateRawRowsBytes(sameStatus);
+    rawBytes = estimateRowsReadBytes(sameStatus);
     if (sameStatus.length > limit) {
       raw = sameStatus;
     } else {
@@ -509,13 +478,12 @@ export async function listBookingDocsByOrgWithStats(
         .order(order)
         .take(remaining + 1);
       rawScanned += laterStatuses.length;
-      rawBytes += estimateRawRowsBytes(laterStatuses);
+      rawBytes += estimateRowsReadBytes(laterStatuses);
       raw = [...sameStatus, ...laterStatuses];
     }
   }
-  const truncated = raw.length > limit;
-  const rows = truncated ? raw.slice(0, limit) : raw;
-  const last = rows[rows.length - 1];
+  const { rows, truncated } = sliceLookaheadPage(raw, limit);
+  const last = rows.at(-1);
   return {
     rows,
     truncated,
@@ -557,8 +525,7 @@ export async function listBookingDocsByOccurrence(
     .withIndex("by_occurrence", (q) => q.eq("occurrenceId", args.occurrenceId))
     .order(order)
     .take(limit + 1);
-  const truncated = raw.length > limit;
-  const rows = truncated ? raw.slice(0, limit) : raw;
+  const { rows, truncated } = sliceLookaheadPage(raw, limit);
   return {
     rows:
       args.organizationId === undefined
@@ -608,35 +575,32 @@ interface PaymentPageCursor {
   id: Id<"payments">;
 }
 
+const PAYMENT_CURSOR_KEYS: ReadonlySet<string> = new Set([
+  "order",
+  "creationTime",
+  "creationTimeFraction",
+  "id",
+]);
+
 function decodePaymentPageCursor(
+  ctx: DbCtx,
   raw: string,
   expectedOrder: "asc" | "desc",
 ): PaymentPageCursor {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new ConvexError("Invalid payment page cursor");
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new ConvexError("Invalid payment page cursor");
-  }
-  const obj = parsed as Record<string, unknown>;
+  const message = "Invalid payment page cursor";
+  const record = decodeJsonCursorObject(raw, message);
   if (
-    Object.keys(obj).length !== 3 ||
-    (obj.order !== "asc" && obj.order !== "desc") ||
-    obj.order !== expectedOrder ||
-    typeof obj.creationTime !== "number" ||
-    !Number.isFinite(obj.creationTime) ||
-    typeof obj.id !== "string" ||
-    obj.id.length === 0
+    Object.keys(record).some((key) => !PAYMENT_CURSOR_KEYS.has(key)) ||
+    record.order !== expectedOrder ||
+    typeof record.id !== "string" ||
+    record.id.length === 0
   ) {
-    throw new ConvexError("Invalid payment page cursor");
+    throw new ConvexError(message);
   }
   return {
-    order: obj.order,
-    creationTime: obj.creationTime,
-    id: obj.id as Id<"payments">,
+    order: expectedOrder,
+    creationTime: decodeCursorTimeFields(record, message),
+    id: normalizeCursorId(ctx, "payments", record.id, message),
   };
 }
 
@@ -646,7 +610,7 @@ function encodePaymentPageCursor(
 ): string {
   return JSON.stringify({
     order,
-    creationTime: payment._creationTime,
+    ...encodeCursorTimeFields(payment._creationTime),
     id: payment._id,
   });
 }
@@ -687,7 +651,7 @@ export async function listPaymentDocsPageByBookingWithStats(
   const asc = order === "asc";
   const cursor =
     args.cursor !== undefined
-      ? decodePaymentPageCursor(args.cursor, order)
+      ? decodePaymentPageCursor(ctx, args.cursor, order)
       : null;
   const raw = await ctx.db
     .query("payments")
@@ -723,10 +687,9 @@ export async function listPaymentDocsPageByBookingWithStats(
     })
     .take(limit + 1);
   const rawScanned = raw.length;
-  const rawBytes = estimateRawRowsBytes(raw);
-  const truncated = raw.length > limit;
-  const rows = truncated ? raw.slice(0, limit) : raw;
-  const last = rows[rows.length - 1];
+  const rawBytes = estimateRowsReadBytes(raw);
+  const { rows, truncated } = sliceLookaheadPage(raw, limit);
+  const last = rows.at(-1);
   return {
     rows: rows.filter(
       (payment) => payment.organizationId === args.organizationId,
@@ -895,13 +858,6 @@ export interface BookingDetailDto extends BookingSummaryDto {
   truncated: boolean;
 }
 
-function compareDtoRowsAsc(
-  a: { _creationTime: number; _id: string },
-  b: { _creationTime: number; _id: string },
-): number {
-  return a._creationTime - b._creationTime || a._id.localeCompare(b._id);
-}
-
 function buildBookingSummaryDto(
   booking: Doc<"bookings">,
   viewerIsStaff: boolean,
@@ -1042,7 +998,7 @@ export async function getBooking(
     rawLines.length >= maxRawChildRows ||
     visibleLines.length > MAX_BOOKING_CHILD_ROWS;
   const lines = visibleLines.slice(0, MAX_BOOKING_CHILD_ROWS);
-  const sortedLines = [...lines].sort(compareDtoRowsAsc);
+  const sortedLines = [...lines].sort(compareByCreationAsc);
   const linesDto: Array<BookingLineDto> = [];
   for (const line of sortedLines) {
     const rawMaterials = await ctx.db
@@ -1057,7 +1013,7 @@ export async function getBooking(
       visibleMaterials.length > MAX_BOOKING_CHILD_ROWS;
     if (materialsTruncated) truncated = true;
     const materials = visibleMaterials.slice(0, MAX_BOOKING_CHILD_ROWS);
-    const sortedMaterials = [...materials].sort(compareDtoRowsAsc);
+    const sortedMaterials = [...materials].sort(compareByCreationAsc);
     linesDto.push(
       buildBookingLineDto(line, sortedMaterials, args.viewerIsStaff),
     );
@@ -1099,17 +1055,17 @@ export async function listBookings(
   const isStaffTier = args.viewerIsStaffTier;
   if (isStaffTier) {
     if (args.status !== undefined) {
-      const status = BOOKING_STATUS_ORDER.find((s) => s === args.status);
-      if (!status) return [];
+      if (!isBookingStatus(args.status)) return [];
+      const status = args.status;
       const rows = await ctx.db
         .query("bookings")
         .withIndex("by_org_status", (q) =>
           q.eq("organizationId", args.organizationId).eq("status", status),
         )
         .order("desc")
-        .take(200);
+        .take(MAX_BOOKING_LIST_PAGE_SIZE);
       return [...rows]
-        .sort(compareBookingsNewestFirst)
+        .sort(compareByCreationDesc)
         .map((booking) => buildBookingSummaryDto(booking, true));
     }
     // No status filter: newest-first across every status bucket. Querying
@@ -1123,13 +1079,13 @@ export async function listBookings(
             q.eq("organizationId", args.organizationId).eq("status", status),
           )
           .order("desc")
-          .take(200),
+          .take(MAX_BOOKING_LIST_PAGE_SIZE),
       ),
     );
     return perStatus
       .flat()
-      .sort(compareBookingsNewestFirst)
-      .slice(0, 200)
+      .sort(compareByCreationDesc)
+      .slice(0, MAX_BOOKING_LIST_PAGE_SIZE)
       .map((booking) => buildBookingSummaryDto(booking, true));
   }
   if (args.status === undefined) {
@@ -1143,7 +1099,7 @@ export async function listBookings(
       .order("desc")
       .take(MAX_BOOKING_LIST_PAGE_SIZE);
     return [...rows]
-      .sort(compareBookingsNewestFirst)
+      .sort(compareByCreationDesc)
       .map((booking) => buildBookingSummaryDto(booking, false));
   }
   // Status-filtered: keyset-batch newest-first over by_org_participant
@@ -1204,7 +1160,7 @@ export async function listBookings(
     if (batch.length < MAX_BOOKING_LIST_PAGE_SIZE) break;
   }
   return [...collected]
-    .sort(compareBookingsNewestFirst)
+    .sort(compareByCreationDesc)
     .map((booking) => buildBookingSummaryDto(booking, false));
 }
 
@@ -1214,6 +1170,56 @@ export interface AssignStaffArgs {
   actorProfileId: Id<"userProfile">;
   bookingId: Id<"bookings">;
   staffProfileId: Id<"userProfile">;
+}
+
+async function assertAssignableStaff(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    organizationId: Id<"organizations">;
+    booking: Pick<Doc<"bookings">, "_id" | "participantProfileId">;
+    staffProfileId: Id<"userProfile">;
+  },
+): Promise<void> {
+  if (args.staffProfileId === args.booking.participantProfileId) {
+    throw new ConvexError("Cannot assign a booking to its participant");
+  }
+  const assigneeProfile = await getProfileById(ctx, args.staffProfileId);
+  if (!assigneeProfile) {
+    throw new ConvexError("Assignee profile not found");
+  }
+  if (isProfileSuspendedProfile(assigneeProfile)) {
+    throw new ConvexError("Assignee account is suspended");
+  }
+  const membership = await getMembership(
+    ctx,
+    args.organizationId,
+    args.staffProfileId,
+  );
+  if (!isActiveStaffTierMembership(membership, assigneeProfile.privileges)) {
+    throw new ConvexError("Assignee must be an active staff-tier member");
+  }
+}
+
+async function assignBookingStaff(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    bookingId: Id<"bookings">;
+    staffProfileId: Id<"userProfile"> | null;
+  },
+): Promise<void> {
+  await ctx.db.patch("bookings", args.bookingId, {
+    assignedStaffProfileId: args.staffProfileId ?? undefined,
+  });
+  await writeAudit(ctx, {
+    organizationId: args.organizationId,
+    actorProfileId: args.actorProfileId,
+    action: "booking.assigned",
+    targetType: "booking",
+    targetId: args.bookingId,
+    details: args.staffProfileId ?? "unassigned",
+  });
 }
 
 /**
@@ -1227,35 +1233,16 @@ export async function assignStaff(
   args: AssignStaffArgs,
 ): Promise<void> {
   const booking = await loadBooking(ctx, args.bookingId, args.organizationId);
-  if (args.staffProfileId === booking.participantProfileId) {
-    throw new ConvexError("Cannot assign a booking to its participant");
-  }
-  const assigneeProfile = await getProfileById(ctx, args.staffProfileId);
-  if (isProfileSuspendedProfile(assigneeProfile)) {
-    throw new ConvexError("Assignee account is suspended");
-  }
-  const membership = await getMembership(
-    ctx,
-    args.organizationId,
-    args.staffProfileId,
-  );
-  const assigneeIsStaffTier = isActiveStaffTierMembership(
-    membership,
-    assigneeProfile?.privileges,
-  );
-  if (!assigneeIsStaffTier) {
-    throw new ConvexError("Assignee must be an active staff-tier member");
-  }
-  await ctx.db.patch("bookings", booking._id, {
-    assignedStaffProfileId: args.staffProfileId,
+  await assertAssignableStaff(ctx, {
+    organizationId: args.organizationId,
+    booking,
+    staffProfileId: args.staffProfileId,
   });
-  await writeAudit(ctx, {
+  await assignBookingStaff(ctx, {
     organizationId: args.organizationId,
     actorProfileId: args.actorProfileId,
-    action: "booking.assigned",
-    targetType: "booking",
-    targetId: booking._id,
-    details: args.staffProfileId,
+    bookingId: booking._id,
+    staffProfileId: args.staffProfileId,
   });
 }
 
@@ -1296,53 +1283,28 @@ export async function updateBookingStatus(
   if (args.makerId !== undefined) {
     if (args.makerId === null) {
       if (booking.assignedStaffProfileId !== undefined) {
-        await ctx.db.patch("bookings", booking._id, {
-          assignedStaffProfileId: undefined,
-        });
-        makerChanged = true;
-        await writeAudit(ctx, {
+        await assignBookingStaff(ctx, {
           organizationId: args.organizationId,
           actorProfileId: args.actorProfileId,
-          action: "booking.assigned",
-          targetType: "booking",
-          targetId: booking._id,
-          details: "unassigned",
+          bookingId: booking._id,
+          staffProfileId: null,
         });
+        makerChanged = true;
       }
     } else {
-      if (args.makerId === booking.participantProfileId) {
-        throw new ConvexError("Cannot assign a booking to its participant");
-      }
-      const assignee = await getProfileById(ctx, args.makerId);
-      if (!assignee) throw new ConvexError("Assignee profile not found");
-      if (isProfileSuspendedProfile(assignee)) {
-        throw new ConvexError("Assignee account is suspended");
-      }
-      const membership = await getMembership(
-        ctx,
-        args.organizationId,
-        args.makerId,
-      );
-      const makerIsStaffTier = isActiveStaffTierMembership(
-        membership,
-        assignee.privileges,
-      );
-      if (!makerIsStaffTier) {
-        throw new ConvexError("Assignee must be an active staff-tier member");
-      }
+      await assertAssignableStaff(ctx, {
+        organizationId: args.organizationId,
+        booking,
+        staffProfileId: args.makerId,
+      });
       if (booking.assignedStaffProfileId !== args.makerId) {
-        await ctx.db.patch("bookings", booking._id, {
-          assignedStaffProfileId: args.makerId,
-        });
-        makerChanged = true;
-        await writeAudit(ctx, {
+        await assignBookingStaff(ctx, {
           organizationId: args.organizationId,
           actorProfileId: args.actorProfileId,
-          action: "booking.assigned",
-          targetType: "booking",
-          targetId: booking._id,
-          details: args.makerId,
+          bookingId: booking._id,
+          staffProfileId: args.makerId,
         });
+        makerChanged = true;
       }
     }
   }
@@ -1412,12 +1374,6 @@ export async function updateBookingDetails(
   args: UpdateBookingDetailsArgs,
 ): Promise<void> {
   const booking = await loadBooking(ctx, args.bookingId, args.organizationId);
-  const validEventType = booking.eventTypeId
-    ? await getEventTypeById(ctx, {
-        organizationId: args.organizationId,
-        eventTypeId: booking.eventTypeId,
-      })
-    : null;
   const isSelf = booking.participantProfileId === args.actorProfileId;
   const isStaffTier = args.actorIsStaffTier;
   if (!isSelf && !isStaffTier) {
@@ -1433,6 +1389,12 @@ export async function updateBookingDetails(
   ) {
     throw new ConvexError("Booking is closed");
   }
+  const validEventType = booking.eventTypeId
+    ? await getEventTypeById(ctx, {
+        organizationId: args.organizationId,
+        eventTypeId: booking.eventTypeId,
+      })
+    : null;
   const patch: Partial<Doc<"bookings">> = {};
   if (args.title !== undefined) {
     patch.title = normalizeBoundedText(
@@ -1465,24 +1427,18 @@ export async function updateBookingDetails(
       let parsed: unknown = {};
       if (boundedRaw) {
         try {
-          parsed = JSON.parse(boundedRaw) as unknown;
+          const rawParsed: unknown = JSON.parse(boundedRaw);
+          parsed = rawParsed;
         } catch {
           throw new ConvexError("formResponses must be valid JSON");
         }
       }
-      if (
-        parsed === null ||
-        typeof parsed !== "object" ||
-        Array.isArray(parsed)
-      ) {
+      if (!isRecord(parsed)) {
         throw new ConvexError(
           "Invalid registration form: formResponses must be a JSON object",
         );
       }
-      const result = validateForm(
-        validEventType.formFields,
-        parsed as Record<string, unknown>,
-      );
+      const result = validateForm(validEventType.formFields, parsed);
       if (!result.valid) {
         const first = result.errors[0];
         throw new ConvexError(

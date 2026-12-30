@@ -1,6 +1,8 @@
 // Pure ledger primitives: stock movements over integer milli-units and
 // derived stock status.
 
+import { assertNonNegativeSafeInt } from "./primitives";
+
 export type StockStatus = "IN_STOCK" | "LOW_STOCK" | "OUT_OF_STOCK";
 
 /**
@@ -21,6 +23,9 @@ export function applyStockMovement(args: {
   ) {
     throw new Error("stock quantities must be safe integers (milli-units)");
   }
+  if (!Number.isSafeInteger(minimum)) {
+    throw new Error("minimumMilli must be a safe integer (milli-units)");
+  }
   const next = currentMilli + deltaMilli;
   if (!Number.isSafeInteger(next)) throw new Error("stock overflow");
   if (!args.allowNegative && next < minimum) {
@@ -34,13 +39,11 @@ export function deriveStockStatus(
   stockMilli: number,
   reorderThresholdMilli?: number,
 ): StockStatus {
-  if (
-    reorderThresholdMilli !== undefined &&
-    (!Number.isSafeInteger(reorderThresholdMilli) || reorderThresholdMilli < 0)
-  ) {
-    throw new Error(
-      `reorderThresholdMilli must be a non-negative safe integer, got ${reorderThresholdMilli}`,
-    );
+  if (!Number.isSafeInteger(stockMilli)) {
+    throw new Error(`stockMilli must be a safe integer, got ${stockMilli}`);
+  }
+  if (reorderThresholdMilli !== undefined) {
+    assertNonNegativeSafeInt(reorderThresholdMilli, "reorderThresholdMilli");
   }
   if (stockMilli <= 0) return "OUT_OF_STOCK";
   if (

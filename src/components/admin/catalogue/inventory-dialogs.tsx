@@ -1,10 +1,10 @@
 import { api } from "@convex/_generated/api";
-import type { Id } from "@convex/_generated/dataModel";
 import { useConvexMutation } from "@convex-dev/react-query";
 import { useQueryClient } from "@tanstack/react-query";
-import * as React from "react";
+import { type SubmitEvent, useState } from "react";
 import { toast } from "sonner";
-import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { parseSelectValue } from "@/components/admin/shared/select-utils";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -35,9 +35,15 @@ import {
   parsePositiveInt,
   parseUnitsToMilli,
 } from "./format";
-
-type ResourceStatus = "available" | "unavailable" | "maintenance";
-type StockReason = "adjustment" | "usage" | "restore";
+import {
+  type AdjustStockMaterial,
+  RESOURCE_STATUS_LABELS,
+  RESOURCE_STATUS_OPTIONS,
+  type ResourceStatus,
+  STOCK_REASON_LABELS,
+  STOCK_REASON_OPTIONS,
+  type StockReason,
+} from "./inventory-types";
 
 export function CreateResourceDialog({
   open,
@@ -50,15 +56,29 @@ export function CreateResourceDialog({
   const createResource = useConvexMutation(
     api.catalog.resources.createResource,
   );
-  const [submitting, setSubmitting] = React.useState(false);
-  const [name, setName] = React.useState("");
-  const [category, setCategory] = React.useState("");
-  const [type, setType] = React.useState("");
-  const [description, setDescription] = React.useState("");
-  const [quantityTotal, setQuantityTotal] = React.useState("1");
-  const [status, setStatus] = React.useState<ResourceStatus>("available");
+  const [submitting, setSubmitting] = useState(false);
+  const [name, setName] = useState("");
+  const [category, setCategory] = useState("");
+  const [type, setType] = useState("");
+  const [description, setDescription] = useState("");
+  const [quantityTotal, setQuantityTotal] = useState("1");
+  const [status, setStatus] = useState<ResourceStatus>("available");
 
-  async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
+  function resetForm() {
+    setName("");
+    setCategory("");
+    setType("");
+    setDescription("");
+    setQuantityTotal("1");
+    setStatus("available");
+  }
+
+  function handleOpenChange(next: boolean) {
+    if (!next) resetForm();
+    onOpenChange(next);
+  }
+
+  async function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!name.trim() || !category.trim() || !type.trim()) {
       toast.error("Name, category, and type are required");
@@ -81,21 +101,16 @@ export function CreateResourceDialog({
       });
       toast.success("Resource created", { description: name.trim() });
       void queryClient.invalidateQueries();
-      setName("");
-      setCategory("");
-      setType("");
-      setDescription("");
-      setQuantityTotal("1");
-      onOpenChange(false);
+      handleOpenChange(false);
     } catch (error) {
-      toast.error(errorMessage(error));
+      toast.error(cleanErrorMessage(error));
     } finally {
       setSubmitting(false);
     }
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>New resource</DialogTitle>
@@ -163,15 +178,25 @@ export function CreateResourceDialog({
                 <FieldLabel htmlFor="resource-status">Status</FieldLabel>
                 <Select
                   value={status}
-                  onValueChange={(value) => setStatus(value as ResourceStatus)}
+                  onValueChange={(value) =>
+                    setStatus(
+                      parseSelectValue(
+                        value,
+                        RESOURCE_STATUS_OPTIONS,
+                        "available",
+                      ),
+                    )
+                  }
                 >
                   <SelectTrigger id="resource-status">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="available">Available</SelectItem>
-                    <SelectItem value="unavailable">Unavailable</SelectItem>
-                    <SelectItem value="maintenance">Maintenance</SelectItem>
+                    {RESOURCE_STATUS_OPTIONS.map((option) => (
+                      <SelectItem key={option} value={option}>
+                        {RESOURCE_STATUS_LABELS[option]}
+                      </SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </Field>
@@ -181,7 +206,7 @@ export function CreateResourceDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={() => handleOpenChange(false)}
               disabled={submitting}
             >
               Cancel
@@ -207,16 +232,31 @@ export function CreateMaterialDialog({
   const createMaterial = useConvexMutation(
     api.catalog.materials.createMaterial,
   );
-  const [submitting, setSubmitting] = React.useState(false);
-  const [name, setName] = React.useState("");
-  const [category, setCategory] = React.useState("");
-  const [unit, setUnit] = React.useState("");
-  const [initialStock, setInitialStock] = React.useState("");
-  const [reorderThreshold, setReorderThreshold] = React.useState("");
-  const [unitPrice, setUnitPrice] = React.useState("");
-  const [cost, setCost] = React.useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [name, setName] = useState("");
+  const [category, setCategory] = useState("");
+  const [unit, setUnit] = useState("");
+  const [initialStock, setInitialStock] = useState("");
+  const [reorderThreshold, setReorderThreshold] = useState("");
+  const [unitPrice, setUnitPrice] = useState("");
+  const [cost, setCost] = useState("");
 
-  async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
+  function resetForm() {
+    setName("");
+    setCategory("");
+    setUnit("");
+    setInitialStock("");
+    setReorderThreshold("");
+    setUnitPrice("");
+    setCost("");
+  }
+
+  function handleOpenChange(next: boolean) {
+    if (!next) resetForm();
+    onOpenChange(next);
+  }
+
+  async function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!name.trim() || !category.trim() || !unit.trim()) {
       toast.error("Name, category, and unit are required");
@@ -258,29 +298,22 @@ export function CreateMaterialDialog({
         category: category.trim(),
         unit: unit.trim(),
         initialStockMilli,
-        reorderThresholdMilli: reorderMilli ?? undefined,
+        reorderThresholdMilli: reorderMilli,
         unitPriceCents: unitPriceCents ?? undefined,
         costPerUnitCents: costPerUnitCents ?? undefined,
       });
       toast.success("Material created", { description: name.trim() });
       void queryClient.invalidateQueries();
-      setName("");
-      setCategory("");
-      setUnit("");
-      setInitialStock("");
-      setReorderThreshold("");
-      setUnitPrice("");
-      setCost("");
-      onOpenChange(false);
+      handleOpenChange(false);
     } catch (error) {
-      toast.error(errorMessage(error));
+      toast.error(cleanErrorMessage(error));
     } finally {
       setSubmitting(false);
     }
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>New material</DialogTitle>
@@ -377,7 +410,7 @@ export function CreateMaterialDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={() => handleOpenChange(false)}
               disabled={submitting}
             >
               Cancel
@@ -392,13 +425,6 @@ export function CreateMaterialDialog({
   );
 }
 
-type AdjustStockMaterial = {
-  _id: string;
-  name: string;
-  unit: string;
-  currentStockMilli: number;
-};
-
 function AdjustStockDialogBody({
   material,
   onOpenChange,
@@ -408,11 +434,11 @@ function AdjustStockDialogBody({
 }) {
   const queryClient = useQueryClient();
   const adjustStock = useConvexMutation(api.catalog.materials.adjustStock);
-  const [submitting, setSubmitting] = React.useState(false);
-  const [delta, setDelta] = React.useState("");
-  const [reason, setReason] = React.useState<StockReason>("adjustment");
+  const [submitting, setSubmitting] = useState(false);
+  const [delta, setDelta] = useState("");
+  const [reason, setReason] = useState<StockReason>("adjustment");
 
-  async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
+  async function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     const deltaMilli = parseUnitsToMilli(delta);
     if (deltaMilli === null || deltaMilli === 0) {
@@ -422,7 +448,7 @@ function AdjustStockDialogBody({
     setSubmitting(true);
     try {
       await adjustStock({
-        materialId: material._id as Id<"catalogMaterials">,
+        materialId: material._id,
         deltaMilli,
         reason,
       });
@@ -431,7 +457,7 @@ function AdjustStockDialogBody({
       setDelta("");
       onOpenChange(false);
     } catch (error) {
-      toast.error(errorMessage(error));
+      toast.error(cleanErrorMessage(error));
     } finally {
       setSubmitting(false);
     }
@@ -471,15 +497,21 @@ function AdjustStockDialogBody({
             <FieldLabel htmlFor="stock-reason">Reason</FieldLabel>
             <Select
               value={reason}
-              onValueChange={(value) => setReason(value as StockReason)}
+              onValueChange={(value) =>
+                setReason(
+                  parseSelectValue(value, STOCK_REASON_OPTIONS, "adjustment"),
+                )
+              }
             >
               <SelectTrigger id="stock-reason">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="adjustment">Adjustment</SelectItem>
-                <SelectItem value="usage">Usage</SelectItem>
-                <SelectItem value="restore">Restore</SelectItem>
+                {STOCK_REASON_OPTIONS.map((option) => (
+                  <SelectItem key={option} value={option}>
+                    {STOCK_REASON_LABELS[option]}
+                  </SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </Field>
@@ -509,39 +541,18 @@ export function AdjustStockDialog({
   material: AdjustStockMaterial | null;
   onOpenChange: (open: boolean) => void;
 }) {
-  const [prevOpen, setPrevOpen] = React.useState(material !== null);
-  const [lastMaterial, setLastMaterial] =
-    React.useState<AdjustStockMaterial | null>(material);
-  const [sessionKey, setSessionKey] = React.useState(0);
-
-  const isOpen = material !== null;
-  if (isOpen !== prevOpen) {
-    setPrevOpen(isOpen);
-    if (isOpen) {
-      setSessionKey((k) => k + 1);
-    }
-  }
-  if (material !== null && material !== lastMaterial) {
-    if (lastMaterial !== null && lastMaterial._id !== material._id) {
-      setSessionKey((k) => k + 1);
-    }
-    setLastMaterial(material);
-  }
-
-  const activeMaterial = material ?? lastMaterial;
-
   return (
     <Dialog
-      open={isOpen}
+      open={material !== null}
       onOpenChange={(open) => {
         if (!open) onOpenChange(false);
       }}
     >
       <DialogContent>
-        {activeMaterial ? (
+        {material ? (
           <AdjustStockDialogBody
-            key={`${sessionKey}:${activeMaterial._id}`}
-            material={activeMaterial}
+            key={material._id}
+            material={material}
             onOpenChange={onOpenChange}
           />
         ) : null}

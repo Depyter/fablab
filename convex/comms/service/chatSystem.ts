@@ -1,7 +1,7 @@
-// Phase 4/7 comms chat system-message domain service: owns system-owned linked
-// entity conversations, idempotent system messages, and deadline-guarded
-// booking archival/reactivation behavior. Cross-domain callers (bookings
-// outbox) and the thin wrappers in ../chat.ts use these documented exports.
+// Comms chat system-message domain service: owns system-owned linked entity
+// conversations, idempotent system messages, and deadline-guarded booking
+// archival/reactivation behavior. Cross-domain callers (bookings outbox) and
+// the thin wrappers in ../chat.ts use these documented exports.
 //
 // Cross-domain booking reads route through the bookings service API; only
 // comms table access lives in this module.

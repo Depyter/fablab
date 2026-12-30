@@ -1,16 +1,17 @@
-// Phase 1 identity profiles domain service: owns userProfile table
-// reads/writes and business rules (Better Auth trigger sync, explicit
-// allowlist platform-admin bootstrap, platform ban/unban with Better Auth
-// mirroring + session revocation, own-profile DTOs and edits, profile picture
-// gateway claim/release, and audit rows). Convex endpoints in
-// ../profiles.ts stay thin authz/validator wrappers over these functions;
-// other domains should call the exported profile lookup helpers below instead
-// of reading or writing the userProfile table directly.
+// Identity profiles domain service: owns userProfile table reads/writes and
+// business rules (Better Auth trigger sync, explicit allowlist platform-admin
+// bootstrap, platform ban/unban with Better Auth mirroring + session
+// revocation, own-profile DTOs and edits, profile picture gateway
+// claim/release, and audit rows). Convex endpoints in ../profiles.ts stay thin
+// authz/validator wrappers over these functions; other domains should call the
+// exported profile lookup helpers below instead of reading or writing the
+// userProfile table directly.
 //
 // Cross-domain file reads/claims/releases route through the files-gateway
 // domain service; this service owns only identity table access.
 import { ConvexError } from "convex/values";
 import type { OrgRole } from "../../../shared/policy";
+import { isRecord } from "../../../shared/primitives";
 import { components, internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
@@ -28,7 +29,12 @@ import {
   type DisplayLegacyRole,
   displayLegacyRoleForActor,
 } from "../../lib/displayRole";
-import { assertEpochMs, MAX_DATE_MS } from "../../lib/invariants";
+import {
+  assertEpochMs,
+  assertNoControlChars,
+  MAX_DATE_MS,
+  resolveScanLimit,
+} from "../../lib/invariants";
 import {
   getSafeProfilePicUrl,
   isSuspendedProfile,
@@ -258,11 +264,11 @@ export async function getProfileByUserId(
 }
 
 /**
- * Load multiple user profiles by id for cross-domain callers. The returned
- * array is positionally aligned with `profileIds`, with `null` for ids that
- * do not exist. Duplicate inputs produce repeated lookups/docs.
+ * Load multiple user profiles by id. The returned array is positionally
+ * aligned with `profileIds`, with `null` for ids that do not exist. Duplicate
+ * inputs produce repeated lookups/docs.
  */
-export async function getProfilesByIds(
+async function getProfilesByIds(
   ctx: DbCtx,
   profileIds: ReadonlyArray<Id<"userProfile">>,
 ): Promise<Array<Doc<"userProfile"> | null>> {
@@ -341,12 +347,21 @@ export function isProfileSuspendedProfile(
 }
 
 /**
+ * Canonical email normalization shared by identity services: reject control
+ * characters and trim/lowercase the address.
+ */
+export function normalizeEmail(email: string): string {
+  assertNoControlChars(email, "email");
+  return email.trim().toLowerCase();
+}
+
+/**
  * Explicit bootstrap allowlist: PLATFORM_ADMIN_EMAILS is a comma-separated
  * list of email addresses (trimmed, case-insensitive, empty entries ignored).
  * Unset or empty means fail closed — no automatic platform admin promotion.
  */
 function isAllowlistedPlatformAdminEmail(email: string): boolean {
-  const normalizedEmail = email.trim().toLowerCase();
+  const normalizedEmail = normalizeEmail(email);
   if (!normalizedEmail) return false;
   return getPlatformAdminEmails().includes(normalizedEmail);
 }
@@ -440,10 +455,10 @@ async function mirrorBanState(
           paginationOpts: { cursor, numItems: 100 },
         },
       );
-      if (rawResult === null || typeof rawResult !== "object") {
+      if (!isRecord(rawResult)) {
         throw new Error("Unexpected Better Auth deleteMany result");
       }
-      const record = rawResult as Record<string, unknown>;
+      const record = rawResult;
       if (record.isDone === true) break;
       if (typeof record.continueCursor !== "string") {
         throw new Error("Unexpected Better Auth deleteMany cursor");
@@ -691,12 +706,16 @@ export async function continueAutoJoinProfile(
     );
   }
   let cursor: AutoJoinCursor | null = null;
-  if (hasCreationTime && hasCursorId) {
-    const creationTime = args.cursorCreationTime as number;
+  if (args.cursorCreationTime !== undefined && args.cursorId !== undefined) {
+    const creationTime = args.cursorCreationTime;
     if (!Number.isFinite(creationTime) || creationTime < 0) {
       throw new ConvexError("cursorCreationTime must be a finite number >= 0");
     }
-    cursor = { creationTime, id: args.cursorId as Id<"organizations"> };
+    const cursorId = ctx.db.normalizeId("organizations", args.cursorId);
+    if (cursorId === null) {
+      throw new ConvexError("Invalid cursorId");
+    }
+    cursor = { creationTime, id: cursorId };
   }
   const profile = await getProfileById(ctx, args.profileId);
   if (!profile) {
@@ -761,7 +780,7 @@ export async function upsertProfileFromAuthUser(
         action: "profile.bootstrapAdmin",
         targetType: "userProfile",
         targetId: existing._id,
-        details: args.email.trim().toLowerCase(),
+        details: normalizeEmail(args.email),
       });
     }
     return existing._id;
@@ -789,7 +808,7 @@ export async function upsertProfileFromAuthUser(
       action: "profile.bootstrapAdmin",
       targetType: "userProfile",
       targetId: profileId,
-      details: args.email.trim().toLowerCase(),
+      details: normalizeEmail(args.email),
     });
   }
   // Auto-join active organizations that opt new accounts in. Idempotent:
@@ -815,26 +834,22 @@ export async function backfillProfilePlatformAdminFlags(
   ctx: Pick<MutationCtx, "db">,
   args: BackfillProfilePlatformAdminFlagsArgs = {},
 ): Promise<BackfillProfilePlatformAdminFlagsResult> {
-  const batchSize = args.batchSize ?? BACKFILL_PROFILE_BATCH_SIZE;
-  if (
-    !Number.isInteger(batchSize) ||
-    batchSize <= 0 ||
-    batchSize > BACKFILL_PROFILE_BATCH_SIZE * 5
-  ) {
-    throw new ConvexError(
-      "batchSize must be a positive integer no greater than 500",
-    );
-  }
-  const maxScan = args.maxScan ?? MAX_BACKFILL_PROFILE_SCAN;
-  if (
-    !Number.isInteger(maxScan) ||
-    maxScan <= 0 ||
-    maxScan > MAX_BACKFILL_PROFILE_SCAN * 10
-  ) {
-    throw new ConvexError(
-      "maxScan must be a positive integer no greater than 10000",
-    );
-  }
+  const batchSize = resolveScanLimit(
+    args.batchSize,
+    BACKFILL_PROFILE_BATCH_SIZE * 5,
+    {
+      defaultLimit: BACKFILL_PROFILE_BATCH_SIZE,
+      field: "batchSize",
+    },
+  );
+  const maxScan = resolveScanLimit(
+    args.maxScan,
+    MAX_BACKFILL_PROFILE_SCAN * 10,
+    {
+      defaultLimit: MAX_BACKFILL_PROFILE_SCAN,
+      field: "maxScan",
+    },
+  );
   let cursor: string | null = args.cursor ?? null;
   let scanned = 0;
   let updated = 0;
@@ -988,6 +1003,53 @@ export async function syncBanToBetterAuth(
 }
 
 /**
+ * Shared ban-state writer: patch the authoritative profile row, mirror the
+ * state (and revoke sessions on ban) to Better Auth, and schedule the expiry
+ * lift for timed bans. Callers perform their own precondition/guard checks
+ * before invoking this helper.
+ */
+async function writeProfileBanState(
+  ctx: ProfileMutationCtx,
+  args: {
+    profile: Doc<"userProfile">;
+    suspended: boolean;
+    reason?: string;
+    expiresAt?: number;
+  },
+): Promise<void> {
+  if (args.suspended) {
+    const reason = args.reason ?? "No reason provided";
+    await ctx.db.patch("userProfile", args.profile._id, {
+      accountStatus: "suspended",
+      banReason: reason,
+      banExpiresAt: args.expiresAt,
+    });
+    await mirrorBanState(ctx, {
+      authUserId: args.profile.userId,
+      suspended: true,
+      reason,
+      expiresAt: args.expiresAt,
+    });
+    if (args.expiresAt !== undefined) {
+      await scheduleBanExpiryLift(ctx, {
+        profileId: args.profile._id,
+        expectedBanExpiresAt: args.expiresAt,
+      });
+    }
+    return;
+  }
+  await ctx.db.patch("userProfile", args.profile._id, {
+    accountStatus: "active",
+    banReason: undefined,
+    banExpiresAt: undefined,
+  });
+  await mirrorBanState(ctx, {
+    authUserId: args.profile.userId,
+    suspended: false,
+  });
+}
+
+/**
  * Shared guarded-state helper: patch profile ban state and mirror it to the
  * Better Auth component (ban fields + active session revocation) atomically.
  * Missing profiles reject with "User profile not found"; tombstoned
@@ -1005,40 +1067,16 @@ export async function applyProfileBanState(
   if (profile.accountDeletedAt !== undefined) {
     throw new ConvexError("Cannot change ban state for a deleted account");
   }
-  if (args.suspended) {
-    const expiresAt =
-      args.expiresAt !== undefined
-        ? assertEpochMs(args.expiresAt, "expiresAt")
-        : undefined;
-    const reason = args.reason ?? "No reason provided";
-    await ctx.db.patch("userProfile", args.profileId, {
-      accountStatus: "suspended",
-      banReason: reason,
-      banExpiresAt: expiresAt,
-    });
-    await mirrorBanState(ctx, {
-      authUserId: profile.userId,
-      suspended: true,
-      reason,
-      expiresAt,
-    });
-    if (expiresAt !== undefined) {
-      await scheduleBanExpiryLift(ctx, {
-        profileId: args.profileId,
-        expectedBanExpiresAt: expiresAt,
-      });
-    }
-  } else {
-    await ctx.db.patch("userProfile", args.profileId, {
-      accountStatus: "active",
-      banReason: undefined,
-      banExpiresAt: undefined,
-    });
-    await mirrorBanState(ctx, {
-      authUserId: profile.userId,
-      suspended: false,
-    });
-  }
+  const expiresAt =
+    args.suspended && args.expiresAt !== undefined
+      ? assertEpochMs(args.expiresAt, "expiresAt")
+      : undefined;
+  await writeProfileBanState(ctx, {
+    profile,
+    suspended: args.suspended,
+    reason: args.reason,
+    expiresAt,
+  });
 }
 
 /**
@@ -1285,23 +1323,12 @@ export async function requestBanUser(
       ? assertEpochMs(Date.now() + args.expiresInSeconds * 1000, "banExpiresAt")
       : undefined;
   const reason = args.reason ?? "No reason provided";
-  await ctx.db.patch("userProfile", args.profileId, {
-    accountStatus: "suspended",
-    banReason: reason,
-    banExpiresAt: expiresAt,
-  });
-  await syncBanToBetterAuth(ctx, {
-    authUserId: target.userId,
+  await writeProfileBanState(ctx, {
+    profile: target,
     suspended: true,
     reason,
     expiresAt,
   });
-  if (expiresAt !== undefined) {
-    await scheduleBanExpiryLift(ctx, {
-      profileId: args.profileId,
-      expectedBanExpiresAt: expiresAt,
-    });
-  }
   await writeAudit(ctx, {
     actorProfileId: args.actorProfileId,
     action: "profile.ban",
@@ -1425,13 +1452,8 @@ export async function requestUnbanUser(
     target.banExpiresAt !== undefined;
   if (!hasPersistedBanState) return;
   const previousReason = target.banReason;
-  await ctx.db.patch("userProfile", args.profileId, {
-    accountStatus: "active",
-    banReason: undefined,
-    banExpiresAt: undefined,
-  });
-  await syncBanToBetterAuth(ctx, {
-    authUserId: target.userId,
+  await writeProfileBanState(ctx, {
+    profile: target,
     suspended: false,
   });
   await writeAudit(ctx, {

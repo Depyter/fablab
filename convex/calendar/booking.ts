@@ -1,6 +1,6 @@
-// Phase 7.2 calendar read model over rebuilt bookings/events/catalog tables.
-// Thin endpoints: authz + args validators; all table access, caching, bounded
-// scans, and allowlisted DTO projection live in service/booking.ts.
+// Calendar read model over bookings/events/catalog tables. Thin endpoints:
+// authz + args validators; all table access, caching, bounded scans, and
+// allowlisted DTO projection live in service/booking.ts.
 import { v } from "convex/values";
 import {
   actorIsStaffTier,

@@ -3,7 +3,11 @@ import type { Id } from "@convex/_generated/dataModel";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useMutation, usePaginatedQuery } from "convex/react";
+import {
+  type PaginationStatus,
+  useMutation,
+  usePaginatedQuery,
+} from "convex/react";
 import {
   ArrowDown,
   ArrowLeft,
@@ -16,30 +20,31 @@ import {
 import {
   Component,
   type ReactNode,
+  type RefObject,
   useEffect,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
 } from "react";
-import { cleanErrorMessage as chatErrorMessage } from "@/components/admin/shared/errors";
-import { initialsOf } from "@/components/admin/shared/format";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { formatDateTime } from "@/components/admin/shared/format";
 import { EmptyState, ErrorState } from "@/components/admin/shared/states";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { UserAvatar } from "@/components/admin/shared/user-avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ChatComposer } from "./chat-composer";
 import { useChatLayout } from "./chat-context";
 import { ChatMessages } from "./chat-messages";
-import {
-  formatMessageDateTime,
-  kindLabel,
-  threadStatusLabel,
-  visibilityLabel,
-} from "./chat-utils";
+import { kindLabel, threadStatusLabel, visibilityLabel } from "./chat-utils";
 import { ConversationSettingsSheet } from "./conversation-settings-sheet";
-import type { ChatThreadDto, ConversationDto, PresenceDto } from "./types";
+import type {
+  ChatMessageDto,
+  ChatThreadDto,
+  ConversationDto,
+  PresenceDto,
+  ThreadStatusDto,
+} from "./types";
 
 const PRESENCE_TTL_SECONDS = 45;
 const HEARTBEAT_INTERVAL_MS = 25_000;
@@ -79,12 +84,7 @@ function PresenceIndicator({
             key={entry.userProfileId}
             className="rounded-full ring-2 ring-card"
           >
-            <Avatar size="sm">
-              {entry.profilePicUrl ? (
-                <AvatarImage src={entry.profilePicUrl} alt="" />
-              ) : null}
-              <AvatarFallback>{initialsOf(entry.name)}</AvatarFallback>
-            </Avatar>
+            <UserAvatar name={entry.name} src={entry.profilePicUrl} size="sm" />
           </span>
         ))}
         {overflow > 0 ? (
@@ -140,7 +140,7 @@ class ThreadErrorBoundary extends Component<
           <div className="w-full max-w-md">
             <ErrorState
               title="Couldn’t load this thread"
-              message={chatErrorMessage(this.state.error)}
+              message={cleanErrorMessage(this.state.error)}
               onRetry={() => this.setState({ error: null })}
             />
           </div>
@@ -164,6 +164,203 @@ function ThreadNotFound() {
           </Button>
         }
       />
+    </div>
+  );
+}
+
+function ThreadHeader({
+  conversation,
+  thread,
+  presence,
+  presencePending,
+  onOpenSettings,
+}: {
+  conversation: ConversationDto;
+  thread: ChatThreadDto;
+  presence: Array<PresenceDto>;
+  presencePending: boolean;
+  onOpenSettings: () => void;
+}) {
+  return (
+    <header className="flex flex-wrap items-center gap-2.5 border-b border-border px-4 py-3 sm:px-5">
+      <Link
+        to="/admin/chat"
+        aria-label="Back to conversations"
+        className="-ml-2 flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none md:hidden"
+      >
+        <ArrowLeft aria-hidden="true" className="size-5" />
+      </Link>
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="truncate text-base font-semibold tracking-tight">
+            {thread.title}
+          </h2>
+          {thread.archived ? <Badge variant="secondary">Archived</Badge> : null}
+        </div>
+        <p className="mt-0.5 truncate text-xs text-muted-foreground">
+          {conversation.title} · {kindLabel(conversation.kind)} ·{" "}
+          {visibilityLabel(conversation.visibility)}
+        </p>
+      </div>
+      <PresenceIndicator presence={presence} pending={presencePending} />
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        onClick={onOpenSettings}
+      >
+        <Users aria-hidden="true" />
+        Details
+      </Button>
+    </header>
+  );
+}
+
+function ThreadStatusBanner({
+  conversation,
+  thread,
+  threadStatus,
+}: {
+  conversation: ConversationDto;
+  thread: ChatThreadDto;
+  threadStatus: ThreadStatusDto | null;
+}) {
+  const archived = thread.archived || conversation.archived;
+  return (
+    <>
+      {archived ? (
+        <div
+          role="status"
+          className="flex items-start gap-2 border-b border-border bg-muted/40 px-4 py-2.5 text-sm text-muted-foreground sm:px-5"
+        >
+          <Lock aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+          <p>
+            {conversation.archived
+              ? "This conversation is archived. Its threads are read-only."
+              : "This thread is archived and read-only."}
+          </p>
+        </div>
+      ) : null}
+
+      {threadStatus ? (
+        <div
+          role="status"
+          className="flex items-start gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900 sm:px-5 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200"
+        >
+          <Clock aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+          <p>
+            This booking is{" "}
+            <span className="font-medium">
+              {threadStatusLabel(threadStatus.status).toLowerCase()}
+            </span>
+            .{" "}
+            {threadStatus.archivalDeadline
+              ? `This thread is read-only and will archive on ${formatDateTime(threadStatus.archivalDeadline)}.`
+              : "This thread is read-only."}
+          </p>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+function MessageLog({
+  threadTitle,
+  messages,
+  status,
+  currentProfileId,
+  isEmpty,
+  atBottom,
+  jumpVisible,
+  scrollRef,
+  onScroll,
+  onLoadOlder,
+  onMediaLoaded,
+  onJumpToLatest,
+}: {
+  threadTitle: string;
+  messages: Array<ChatMessageDto>;
+  status: PaginationStatus;
+  currentProfileId: string | undefined;
+  isEmpty: boolean;
+  atBottom: boolean;
+  jumpVisible: boolean;
+  scrollRef: RefObject<HTMLDivElement | null>;
+  onScroll: () => void;
+  onLoadOlder: () => void;
+  onMediaLoaded: () => void;
+  onJumpToLatest: () => void;
+}) {
+  return (
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      <div
+        ref={scrollRef}
+        onScroll={onScroll}
+        role="log"
+        aria-label={`${threadTitle} messages`}
+        // biome-ignore lint/a11y/noNoninteractiveTabindex: The scrollable message log needs keyboard focus for arrow-key scrolling.
+        tabIndex={0}
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+      >
+        {status === "LoadingFirstPage" ? (
+          <MessagesLoadingSkeleton />
+        ) : isEmpty ? (
+          <div className="flex h-full items-center justify-center p-4 sm:p-6">
+            <EmptyState
+              icon={<MessagesSquare />}
+              titleAs="h3"
+              title="No messages yet"
+              description="Start the conversation — say hello or share an update with the team."
+            />
+          </div>
+        ) : (
+          <>
+            {status === "CanLoadMore" ? (
+              <div className="flex justify-center px-4 pt-4">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={onLoadOlder}
+                >
+                  Load older messages
+                </Button>
+              </div>
+            ) : status === "LoadingMore" ? (
+              <div
+                role="status"
+                className="flex items-center justify-center gap-2 px-4 pt-4 text-xs text-muted-foreground"
+              >
+                <Loader2 aria-hidden="true" className="size-3.5 animate-spin" />
+                Loading older messages…
+              </div>
+            ) : messages.length > 0 ? (
+              <p className="px-4 pt-4 text-center text-xs text-muted-foreground">
+                Beginning of conversation
+              </p>
+            ) : null}
+            <ChatMessages
+              messages={messages}
+              currentProfileId={currentProfileId}
+              onMediaLoaded={onMediaLoaded}
+            />
+          </>
+        )}
+      </div>
+
+      {!atBottom && !isEmpty && status !== "LoadingFirstPage" ? (
+        <div className="pointer-events-none absolute inset-x-0 bottom-4 z-10 flex justify-center">
+          <Button
+            type="button"
+            size="sm"
+            className="pointer-events-auto shadow-md"
+            onClick={onJumpToLatest}
+          >
+            <ArrowDown aria-hidden="true" />
+            {jumpVisible ? "New messages" : "Jump to latest"}
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -196,7 +393,7 @@ function ChatThreadView({
     }),
   );
 
-  const messages = useMemo(() => [...results].reverse(), [results]);
+  const messages = [...results].reverse();
   const newestMessageId = results[0]?._id;
   const threadStatus = threadStatusQuery.data ?? null;
 
@@ -342,149 +539,34 @@ function ChatThreadView({
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <header className="flex flex-wrap items-center gap-2.5 border-b border-border px-4 py-3 sm:px-5">
-        <Link
-          to="/admin/chat"
-          aria-label="Back to conversations"
-          className="-ml-2 flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none md:hidden"
-        >
-          <ArrowLeft aria-hidden="true" className="size-5" />
-        </Link>
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="truncate text-base font-semibold tracking-tight">
-              {thread.title}
-            </h2>
-            {thread.archived ? (
-              <Badge variant="secondary">Archived</Badge>
-            ) : null}
-          </div>
-          <p className="mt-0.5 truncate text-xs text-muted-foreground">
-            {conversation.title} · {kindLabel(conversation.kind)} ·{" "}
-            {visibilityLabel(conversation.visibility)}
-          </p>
-        </div>
-        <PresenceIndicator
-          presence={presenceQuery.data ?? []}
-          pending={presenceQuery.isPending}
-        />
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          onClick={() => setSettingsOpen(true)}
-        >
-          <Users aria-hidden="true" />
-          Details
-        </Button>
-      </header>
+      <ThreadHeader
+        conversation={conversation}
+        thread={thread}
+        presence={presenceQuery.data ?? []}
+        presencePending={presenceQuery.isPending}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
 
-      {thread.archived || conversation.archived ? (
-        <div
-          role="status"
-          className="flex items-start gap-2 border-b border-border bg-muted/40 px-4 py-2.5 text-sm text-muted-foreground sm:px-5"
-        >
-          <Lock aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-          <p>
-            {conversation.archived
-              ? "This conversation is archived. Its threads are read-only."
-              : "This thread is archived and read-only."}
-          </p>
-        </div>
-      ) : null}
+      <ThreadStatusBanner
+        conversation={conversation}
+        thread={thread}
+        threadStatus={threadStatus}
+      />
 
-      {threadStatus ? (
-        <div
-          role="status"
-          className="flex items-start gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900 sm:px-5 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200"
-        >
-          <Clock aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-          <p>
-            This booking is{" "}
-            <span className="font-medium">
-              {threadStatusLabel(threadStatus.status).toLowerCase()}
-            </span>
-            .{" "}
-            {threadStatus.archivalDeadline
-              ? `This thread is read-only and will archive on ${formatMessageDateTime(threadStatus.archivalDeadline)}.`
-              : "This thread is read-only."}
-          </p>
-        </div>
-      ) : null}
-
-      <div className="relative flex min-h-0 flex-1 flex-col">
-        <div
-          ref={scrollRef}
-          onScroll={handleScroll}
-          role="log"
-          aria-label={`${thread.title} messages`}
-          // biome-ignore lint/a11y/noNoninteractiveTabindex: The scrollable message log needs keyboard focus for arrow-key scrolling.
-          tabIndex={0}
-          className="min-h-0 flex-1 overflow-y-auto overscroll-contain outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
-        >
-          {status === "LoadingFirstPage" ? (
-            <MessagesLoadingSkeleton />
-          ) : isEmpty ? (
-            <div className="flex h-full items-center justify-center p-4 sm:p-6">
-              <EmptyState
-                icon={<MessagesSquare />}
-                titleAs="h3"
-                title="No messages yet"
-                description="Start the conversation — say hello or share an update with the team."
-              />
-            </div>
-          ) : (
-            <>
-              {status === "CanLoadMore" ? (
-                <div className="flex justify-center px-4 pt-4">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={handleLoadOlder}
-                  >
-                    Load older messages
-                  </Button>
-                </div>
-              ) : status === "LoadingMore" ? (
-                <div
-                  role="status"
-                  className="flex items-center justify-center gap-2 px-4 pt-4 text-xs text-muted-foreground"
-                >
-                  <Loader2
-                    aria-hidden="true"
-                    className="size-3.5 animate-spin"
-                  />
-                  Loading older messages…
-                </div>
-              ) : messages.length > 0 ? (
-                <p className="px-4 pt-4 text-center text-xs text-muted-foreground">
-                  Beginning of conversation
-                </p>
-              ) : null}
-              <ChatMessages
-                messages={messages}
-                currentProfileId={profile?._id}
-                onMediaLoaded={handleMediaLoaded}
-              />
-            </>
-          )}
-        </div>
-
-        {!atBottom && !isEmpty && status !== "LoadingFirstPage" ? (
-          <div className="pointer-events-none absolute inset-x-0 bottom-4 z-10 flex justify-center">
-            <Button
-              type="button"
-              size="sm"
-              className="pointer-events-auto shadow-md"
-              onClick={() => scrollToLatest()}
-            >
-              <ArrowDown aria-hidden="true" />
-              {jumpVisible ? "New messages" : "Jump to latest"}
-            </Button>
-          </div>
-        ) : null}
-      </div>
+      <MessageLog
+        threadTitle={thread.title}
+        messages={messages}
+        status={status}
+        currentProfileId={profile?._id}
+        isEmpty={isEmpty}
+        atBottom={atBottom}
+        jumpVisible={jumpVisible}
+        scrollRef={scrollRef}
+        onScroll={handleScroll}
+        onLoadOlder={handleLoadOlder}
+        onMediaLoaded={handleMediaLoaded}
+        onJumpToLatest={() => scrollToLatest()}
+      />
 
       {readOnly ? (
         <div className="flex items-center gap-2 border-t border-border bg-muted/30 px-4 py-3.5 text-sm text-muted-foreground sm:px-5">

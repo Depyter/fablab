@@ -1,9 +1,10 @@
 import { api } from "@convex/_generated/api";
-import type { Id } from "@convex/_generated/dataModel";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
-import * as React from "react";
-import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
+import { useState } from "react";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { plural } from "@/components/admin/shared/format";
+import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -16,31 +17,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { formatCents, formatPeso } from "./format";
-import { EmptyState, ErrorState, LoadingRows, MicroLabel } from "./shared";
-
-type PriceItemRow = {
-  _id: string;
-  itemId: string;
-  variantName?: string;
-  kind: "flat" | "time";
-  amountCents?: number;
-  setupFeeCents?: number;
-  timeRateCents?: number;
-  unitName?: string;
-};
-
-type PriceBookRow = {
-  _id: string;
-  name: string;
-  currency: string;
-  version: number;
-  status: string;
-  items: PriceItemRow[];
-};
+import { formatCents, itemPriceLabel } from "./format";
+import type { PriceBookRow } from "./service-side-page";
+import { LoadingRows, MicroLabel } from "./shared";
 
 type QuoteArgs = {
-  priceBookId: Id<"priceBooks">;
+  priceBookId: PriceBookRow["_id"];
   selections: Array<{
     itemId: string;
     variant?: string;
@@ -49,17 +31,17 @@ type QuoteArgs = {
   }>;
 };
 
-function itemPriceLabel(item: PriceItemRow, currency: string): string {
-  if (item.kind === "flat") return formatPeso(item.amountCents, currency);
-  return `${formatPeso(item.setupFeeCents, currency)} + ${formatPeso(item.timeRateCents, currency)}/${item.unitName ?? "hour"}`;
+function parseNonNegativeInt(value: string, fallback: number): number {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
 function QuoteTester({ books }: { books: PriceBookRow[] }) {
-  const [bookId, setBookId] = React.useState("");
-  const [itemKey, setItemKey] = React.useState("");
-  const [quantity, setQuantity] = React.useState("1");
-  const [durationMinutes, setDurationMinutes] = React.useState("60");
-  const [quoteArgs, setQuoteArgs] = React.useState<QuoteArgs | null>(null);
+  const [bookId, setBookId] = useState("");
+  const [itemKey, setItemKey] = useState("");
+  const [quantity, setQuantity] = useState("1");
+  const [durationMinutes, setDurationMinutes] = useState("60");
+  const [quoteArgs, setQuoteArgs] = useState<QuoteArgs | null>(null);
 
   // The tester only quotes active books; archived books stay listed (with
   // their pill) above but cannot be picked here.
@@ -86,9 +68,8 @@ function QuoteTester({ books }: { books: PriceBookRow[] }) {
   function handleQuote() {
     if (!selectedBook || !selectedItem) return;
     const qty = Number.parseInt(quantity, 10);
-    const duration = Number.parseInt(durationMinutes, 10);
     setQuoteArgs({
-      priceBookId: selectedBook._id as Id<"priceBooks">,
+      priceBookId: selectedBook._id,
       selections: [
         {
           itemId: selectedItem.itemId,
@@ -96,9 +77,7 @@ function QuoteTester({ books }: { books: PriceBookRow[] }) {
           quantity: Number.isSafeInteger(qty) && qty >= 1 ? qty : 1,
           durationMinutes:
             selectedItem.kind === "time"
-              ? Number.isSafeInteger(duration) && duration >= 0
-                ? duration
-                : 0
+              ? parseNonNegativeInt(durationMinutes, 0)
               : undefined,
         },
       ],
@@ -204,7 +183,7 @@ function QuoteTester({ books }: { books: PriceBookRow[] }) {
           <p className="font-mono text-xs text-muted-foreground">Quoting…</p>
         ) : quoteQuery.error ? (
           <p className="text-sm text-muted-foreground">
-            {errorMessage(quoteQuery.error)}
+            {cleanErrorMessage(quoteQuery.error)}
           </p>
         ) : quote ? (
           <div className="grid gap-2 rounded-xl border border-border px-3 py-3">
@@ -252,16 +231,14 @@ export function PriceBooksSection() {
   const query = useQuery(
     convexQuery(api.catalog.priceBooks.listPriceBooks, {}),
   );
-  const books = React.useMemo<PriceBookRow[]>(
-    () => query.data ?? [],
-    [query.data],
-  );
+  const books = query.data ?? [];
 
   if (query.isPending) return <LoadingRows rows={4} />;
   if (query.error) {
     return (
       <ErrorState
-        message={errorMessage(query.error)}
+        title="Couldn’t load this list"
+        message={cleanErrorMessage(query.error)}
         onRetry={() => void query.refetch()}
       />
     );
@@ -269,6 +246,7 @@ export function PriceBooksSection() {
   if (books.length === 0) {
     return (
       <EmptyState
+        framed
         title="No price books yet"
         description="Price books are created when you add a new service."
       />
@@ -277,7 +255,7 @@ export function PriceBooksSection() {
 
   return (
     <div className="grid gap-4">
-      <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
+      <div className="overflow-hidden rounded-2xl border border-border bg-card">
         <div className="border-b border-border px-4 pt-4 pb-3.5 sm:px-5">
           <h2 className="text-base font-semibold tracking-tight">
             Price books
@@ -294,8 +272,8 @@ export function PriceBooksSection() {
                   <Badge variant="secondary">Archived</Badge>
                 )}
                 <span className="text-xs text-muted-foreground tabular-nums">
-                  {book.currency} · v{book.version} · {book.items.length} item
-                  {book.items.length === 1 ? "" : "s"}
+                  {book.currency} · v{book.version} ·{" "}
+                  {plural(book.items.length, "item")}
                 </span>
               </div>
               {book.items.length > 0 ? (

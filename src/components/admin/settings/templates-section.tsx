@@ -1,12 +1,14 @@
 import { api } from "@convex/_generated/api";
-import type { Id } from "@convex/_generated/dataModel";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
+import type { FunctionReturnType } from "convex/server";
 import { Pencil, Plus } from "lucide-react";
 import { type SubmitEvent, useState } from "react";
 import { toast } from "sonner";
-import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { viewerHasRole } from "@/components/admin/shared/permissions";
+import { parseSelectValue } from "@/components/admin/shared/select-utils";
 import { ErrorState } from "@/components/admin/shared/states";
 import {
   AlertDialog,
@@ -51,115 +53,101 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 
-type TemplateChannel = "email" | "inApp";
+type TemplateRow = FunctionReturnType<
+  typeof api.notify.templates.listNotificationTemplates
+>[number];
 
-type TemplateRow = {
-  _id: Id<"notificationTemplates">;
-  key: string;
-  channel: TemplateChannel;
-  subjectTemplate: string;
-  bodyTemplate: string;
-  status: "active" | "archived";
-};
+type TemplateChannel = TemplateRow["channel"];
 
 // Keys the backend accepts (mirrors the built-in defaults in
 // convex/notify/templateData.ts) and the placeholders each key may use.
-const TEMPLATE_KEYS: Array<{ key: string; variables: Array<string> }> = [
-  {
-    key: "booking.created",
-    variables: ["bookingTitle", "participantName", "totalCents", "kind"],
-  },
-  {
-    key: "booking.statusChanged",
-    variables: ["bookingTitle", "participantName", "from", "to"],
-  },
-  { key: "booking.cancelled", variables: ["bookingTitle", "participantName"] },
-  { key: "booking.rescheduled", variables: ["title", "startsAt", "endsAt"] },
-  {
-    key: "occurrence.rescheduled",
-    variables: ["eventTypeName", "startsAt", "endsAt"],
-  },
-  { key: "occurrence.cancelled", variables: ["eventTypeName", "startsAt"] },
-  {
-    key: "payment.recorded",
-    variables: [
-      "bookingTitle",
-      "participantName",
-      "amountCents",
-      "reference",
-      "verified",
-    ],
-  },
-  {
-    key: "payment.submitted",
-    variables: [
-      "bookingTitle",
-      "participantName",
-      "amountCents",
-      "reference",
-      "verified",
-    ],
-  },
-  {
-    key: "payment.refunded",
-    variables: ["bookingTitle", "participantName", "amountCents"],
-  },
-  {
-    key: "reminder.upcoming",
-    variables: ["bookingTitle", "participantName", "startsAt"],
-  },
-  { key: "announcement.generic", variables: ["title", "message"] },
+const TEMPLATE_KEYS: ReadonlyArray<{ key: string; variables: Array<string> }> =
+  [
+    {
+      key: "booking.created",
+      variables: ["bookingTitle", "participantName", "totalCents", "kind"],
+    },
+    {
+      key: "booking.statusChanged",
+      variables: ["bookingTitle", "participantName", "from", "to"],
+    },
+    {
+      key: "booking.cancelled",
+      variables: ["bookingTitle", "participantName"],
+    },
+    { key: "booking.rescheduled", variables: ["title", "startsAt", "endsAt"] },
+    {
+      key: "occurrence.rescheduled",
+      variables: ["eventTypeName", "startsAt", "endsAt"],
+    },
+    { key: "occurrence.cancelled", variables: ["eventTypeName", "startsAt"] },
+    {
+      key: "payment.recorded",
+      variables: [
+        "bookingTitle",
+        "participantName",
+        "amountCents",
+        "reference",
+        "verified",
+      ],
+    },
+    {
+      key: "payment.submitted",
+      variables: [
+        "bookingTitle",
+        "participantName",
+        "amountCents",
+        "reference",
+        "verified",
+      ],
+    },
+    {
+      key: "payment.refunded",
+      variables: ["bookingTitle", "participantName", "amountCents"],
+    },
+    {
+      key: "reminder.upcoming",
+      variables: ["bookingTitle", "participantName", "startsAt"],
+    },
+    { key: "announcement.generic", variables: ["title", "message"] },
+  ];
+
+const DEFAULT_TEMPLATE_KEY = TEMPLATE_KEYS[0]?.key ?? "booking.created";
+const TEMPLATE_KEY_VALUES: ReadonlyArray<string> = TEMPLATE_KEYS.map(
+  (template) => template.key,
+);
+
+const TEMPLATE_CHANNEL_OPTIONS: ReadonlyArray<{
+  value: TemplateChannel;
+  label: string;
+}> = [
+  { value: "email", label: "Email" },
+  { value: "inApp", label: "In-app" },
 ];
 
-export function TemplatesSection() {
-  const templatesQuery = useQuery(
-    convexQuery(api.notify.templates.listNotificationTemplates, {}),
-  );
-  const profileQuery = useQuery(
-    convexQuery(api.identity.profiles.getMyProfile, {}),
-  );
-  const viewerOrgRole = profileQuery.data?.orgRole ?? null;
-  const canView = (roles: Array<string>): boolean =>
-    (profileQuery.data?.privileges ?? []).includes("platform.admin") ||
-    roles.includes(viewerOrgRole ?? "");
-  const canManage = canView(["owner", "admin"]);
+const TEMPLATE_CHANNEL_VALUES: ReadonlyArray<TemplateChannel> =
+  TEMPLATE_CHANNEL_OPTIONS.map((option) => option.value);
+
+function TemplateDialog({
+  editing,
+  onClose,
+}: {
+  editing: TemplateRow | null;
+  onClose: () => void;
+}) {
   const upsertTemplate = useMutation(
     api.notify.templates.upsertNotificationTemplate,
   );
-  const archiveTemplate = useMutation(
-    api.notify.templates.archiveNotificationTemplate,
+  const [key, setKey] = useState(() => editing?.key ?? DEFAULT_TEMPLATE_KEY);
+  const [channel, setChannel] = useState<TemplateChannel>(
+    editing?.channel ?? "email",
   );
-
-  const [dialogOpen, setDialogOpen] = useState(false);
-  const [editing, setEditing] = useState<TemplateRow | null>(null);
-  const [key, setKey] = useState(TEMPLATE_KEYS[0]?.key ?? "booking.created");
-  const [channel, setChannel] = useState<TemplateChannel>("email");
-  const [subject, setSubject] = useState("");
-  const [body, setBody] = useState("");
+  const [subject, setSubject] = useState(editing?.subjectTemplate ?? "");
+  const [body, setBody] = useState(editing?.bodyTemplate ?? "");
   const [busy, setBusy] = useState(false);
-  const [archiveTarget, setArchiveTarget] = useState<TemplateRow | null>(null);
 
-  const templates: Array<TemplateRow> = templatesQuery.data ?? [];
   const selectedVariables =
-    TEMPLATE_KEYS.find((t) => t.key === key)?.variables ?? [];
-
-  const openCreate = () => {
-    setEditing(null);
-    setKey(TEMPLATE_KEYS[0]?.key ?? "booking.created");
-    setChannel("email");
-    setSubject("");
-    setBody("");
-    setDialogOpen(true);
-  };
-
-  const openEdit = (template: TemplateRow) => {
-    setEditing(template);
-    setKey(template.key);
-    setChannel(template.channel);
-    setSubject(template.subjectTemplate);
-    setBody(template.bodyTemplate);
-    setDialogOpen(true);
-  };
+    TEMPLATE_KEYS.find((template) => template.key === key)?.variables ?? [];
 
   const handleSave = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -172,13 +160,157 @@ export function TemplatesSection() {
         bodyTemplate: body,
       });
       toast.success(editing ? "Template updated" : "Template saved");
-      setDialogOpen(false);
+      onClose();
     } catch (err) {
-      toast.error(errorMessage(err));
+      toast.error(cleanErrorMessage(err));
     } finally {
       setBusy(false);
     }
   };
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>
+            {editing ? "Edit template" : "New template"}
+          </DialogTitle>
+          <DialogDescription>
+            Saving creates an override for this event key and channel in this
+            organization.
+          </DialogDescription>
+        </DialogHeader>
+        <form
+          onSubmit={(event) => {
+            void handleSave(event);
+          }}
+          className="grid gap-4"
+        >
+          <FieldGroup>
+            <Field>
+              <FieldLabel htmlFor="tpl-key">Event key</FieldLabel>
+              <Select
+                value={key}
+                onValueChange={(value) =>
+                  setKey(
+                    parseSelectValue(
+                      value,
+                      TEMPLATE_KEY_VALUES,
+                      DEFAULT_TEMPLATE_KEY,
+                    ),
+                  )
+                }
+                disabled={editing !== null}
+              >
+                <SelectTrigger id="tpl-key">
+                  <SelectValue placeholder="Pick an event" />
+                </SelectTrigger>
+                <SelectContent>
+                  {TEMPLATE_KEYS.map((template) => (
+                    <SelectItem key={template.key} value={template.key}>
+                      <span className="font-mono text-xs">{template.key}</span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="tpl-channel">Channel</FieldLabel>
+              <Select
+                value={channel}
+                onValueChange={(value) =>
+                  setChannel(
+                    parseSelectValue(value, TEMPLATE_CHANNEL_VALUES, "email"),
+                  )
+                }
+                disabled={editing !== null}
+              >
+                <SelectTrigger id="tpl-channel">
+                  <SelectValue placeholder="Pick a channel" />
+                </SelectTrigger>
+                <SelectContent>
+                  {TEMPLATE_CHANNEL_OPTIONS.map((option) => (
+                    <SelectItem key={option.value} value={option.value}>
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+          </FieldGroup>
+          <Field>
+            <FieldLabel htmlFor="tpl-subject">Subject</FieldLabel>
+            <Input
+              id="tpl-subject"
+              value={subject}
+              onChange={(event) => setSubject(event.target.value)}
+              placeholder="Booking received: {{bookingTitle}}"
+            />
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="tpl-body">Body</FieldLabel>
+            <Textarea
+              id="tpl-body"
+              value={body}
+              onChange={(event) => setBody(event.target.value)}
+              placeholder="Hello {{participantName}}, …"
+              rows={5}
+            />
+            <FieldDescription>
+              {selectedVariables.length > 0
+                ? `Placeholders for ${key}: ${selectedVariables.map((variable) => `{{${variable}}}`).join(", ")}`
+                : "No placeholders are defined for this key."}
+            </FieldDescription>
+          </Field>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={onClose}
+              disabled={busy}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              disabled={busy || subject.trim() === "" || body.trim() === ""}
+            >
+              {busy ? "Saving…" : "Save template"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function TemplatesSection() {
+  const templatesQuery = useQuery(
+    convexQuery(api.notify.templates.listNotificationTemplates, {}),
+  );
+  const profileQuery = useQuery(
+    convexQuery(api.identity.profiles.getMyProfile, {}),
+  );
+  const canManage = viewerHasRole(profileQuery.data, ["owner", "admin"]);
+  const archiveTemplate = useMutation(
+    api.notify.templates.archiveNotificationTemplate,
+  );
+
+  const [dialog, setDialog] = useState<{ editing: TemplateRow | null } | null>(
+    null,
+  );
+  const [busy, setBusy] = useState(false);
+  const [archiveTarget, setArchiveTarget] = useState<TemplateRow | null>(null);
+
+  const templates: Array<TemplateRow> = templatesQuery.data ?? [];
+
+  const openCreate = () => setDialog({ editing: null });
+  const openEdit = (template: TemplateRow) => setDialog({ editing: template });
 
   const handleArchive = async () => {
     if (!archiveTarget) return;
@@ -188,7 +320,7 @@ export function TemplatesSection() {
       toast.success("Template archived — the built-in default applies again");
       setArchiveTarget(null);
     } catch (err) {
-      toast.error(errorMessage(err));
+      toast.error(cleanErrorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -226,7 +358,7 @@ export function TemplatesSection() {
         ) : templatesQuery.isError ? (
           <ErrorState
             title="Couldn’t load templates"
-            message={errorMessage(templatesQuery.error)}
+            message={cleanErrorMessage(templatesQuery.error)}
             onRetry={() => void templatesQuery.refetch()}
           />
         ) : templates.length === 0 ? (
@@ -237,26 +369,16 @@ export function TemplatesSection() {
         ) : (
           <div className="divide-y divide-border/60">
             {templates.map((template) => (
-              // biome-ignore lint/a11y/noStaticElementInteractions: Row click is a pointer enhancement; the template key <button> below is the keyboard path.
-              // biome-ignore lint/a11y/useKeyWithClickEvents: Row click is a pointer enhancement; the template key <button> below is the keyboard path.
               <div
                 key={template._id}
-                onClick={canManage ? () => openEdit(template) : undefined}
-                className={
-                  canManage
-                    ? "flex cursor-pointer flex-wrap items-center gap-x-3 gap-y-2.5 py-3.5 transition-colors hover:bg-muted/50"
-                    : "flex flex-wrap items-center gap-x-3 gap-y-2.5 py-3.5"
-                }
+                className="flex flex-wrap items-center gap-x-3 gap-y-2.5 py-3.5"
               >
                 <div className="grid min-w-0 flex-1 basis-56 gap-0.5">
                   {canManage ? (
                     <button
                       type="button"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        openEdit(template);
-                      }}
-                      className="cursor-pointer text-left font-mono text-xs font-medium break-all sm:text-sm"
+                      onClick={() => openEdit(template)}
+                      className="w-fit cursor-pointer text-left font-mono text-xs font-medium break-all hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:text-sm"
                     >
                       {template.key}
                     </button>
@@ -283,10 +405,7 @@ export function TemplatesSection() {
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        openEdit(template);
-                      }}
+                      onClick={() => openEdit(template)}
                     >
                       <Pencil aria-hidden="true" /> Edit
                     </Button>
@@ -295,10 +414,7 @@ export function TemplatesSection() {
                         size="sm"
                         variant="destructive"
                         disabled={busy}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          setArchiveTarget(template);
-                        }}
+                        onClick={() => setArchiveTarget(template)}
                       >
                         Archive
                       </Button>
@@ -311,105 +427,13 @@ export function TemplatesSection() {
         )}
       </CardContent>
 
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>
-              {editing ? "Edit template" : "New template"}
-            </DialogTitle>
-            <DialogDescription>
-              Saving creates an override for this event key and channel in this
-              organization.
-            </DialogDescription>
-          </DialogHeader>
-          <form
-            onSubmit={(event) => {
-              void handleSave(event);
-            }}
-            className="grid gap-4"
-          >
-            <FieldGroup>
-              <Field>
-                <FieldLabel htmlFor="tpl-key">Event key</FieldLabel>
-                <Select
-                  value={key}
-                  onValueChange={setKey}
-                  disabled={editing !== null}
-                >
-                  <SelectTrigger id="tpl-key">
-                    <SelectValue placeholder="Pick an event" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {TEMPLATE_KEYS.map((t) => (
-                      <SelectItem key={t.key} value={t.key}>
-                        <span className="font-mono text-xs">{t.key}</span>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </Field>
-              <Field>
-                <FieldLabel htmlFor="tpl-channel">Channel</FieldLabel>
-                <Select
-                  value={channel}
-                  onValueChange={(value) =>
-                    setChannel(value as TemplateChannel)
-                  }
-                  disabled={editing !== null}
-                >
-                  <SelectTrigger id="tpl-channel">
-                    <SelectValue placeholder="Pick a channel" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="email">Email</SelectItem>
-                    <SelectItem value="inApp">In-app</SelectItem>
-                  </SelectContent>
-                </Select>
-              </Field>
-            </FieldGroup>
-            <Field>
-              <FieldLabel htmlFor="tpl-subject">Subject</FieldLabel>
-              <Input
-                id="tpl-subject"
-                value={subject}
-                onChange={(event) => setSubject(event.target.value)}
-                placeholder="Booking received: {{bookingTitle}}"
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="tpl-body">Body</FieldLabel>
-              <Textarea
-                id="tpl-body"
-                value={body}
-                onChange={(event) => setBody(event.target.value)}
-                placeholder="Hello {{participantName}}, …"
-                rows={5}
-              />
-              <FieldDescription>
-                {selectedVariables.length > 0
-                  ? `Placeholders for ${key}: ${selectedVariables.map((v) => `{{${v}}}`).join(", ")}`
-                  : "No placeholders are defined for this key."}
-              </FieldDescription>
-            </Field>
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setDialogOpen(false)}
-                disabled={busy}
-              >
-                Cancel
-              </Button>
-              <Button
-                type="submit"
-                disabled={busy || subject.trim() === "" || body.trim() === ""}
-              >
-                {busy ? "Saving…" : "Save template"}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      {dialog ? (
+        <TemplateDialog
+          key={dialog.editing?._id ?? "new"}
+          editing={dialog.editing}
+          onClose={() => setDialog(null)}
+        />
+      ) : null}
 
       <AlertDialog
         open={archiveTarget !== null}

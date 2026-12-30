@@ -6,15 +6,14 @@
 // error string only, never payload or snapshot contents.
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
-import { resolveScanLimit } from "../../lib/invariants";
+import { resolveScanLimit, sliceLookaheadPage } from "../../lib/invariants";
+import { MAX_EVENT_ATTEMPTS } from "./runtime";
 
 type ReadCtx = Pick<QueryCtx, "db">;
 
-const DEFAULT_DOMAIN_EVENT_FAILURE_SCAN_LIMIT = 200;
 const MAX_DOMAIN_EVENT_FAILURE_SCAN_LIMIT = 200;
 const DEFAULT_DOMAIN_EVENT_FAILURE_RECENT_LIMIT = 10;
 const MAX_DOMAIN_EVENT_FAILURE_RECENT_LIMIT = 200;
-const DOMAIN_EVENT_DEAD_LETTER_ATTEMPTS = 5;
 
 /**
  * Single shared dead-letter predicate for domain events, used by this read
@@ -35,8 +34,7 @@ export function isDeadLetteredDomainEvent(
   return (
     event.consumedAt !== 0 &&
     (event.deadLetteredAt !== undefined ||
-      (event.attempts >= DOMAIN_EVENT_DEAD_LETTER_ATTEMPTS &&
-        Boolean(event.lastError)))
+      (event.attempts >= MAX_EVENT_ATTEMPTS && Boolean(event.lastError)))
   );
 }
 
@@ -95,7 +93,7 @@ export async function listDomainEventFailureProjectionForOrg(
     args.scanLimit,
     MAX_DOMAIN_EVENT_FAILURE_SCAN_LIMIT,
     {
-      defaultLimit: DEFAULT_DOMAIN_EVENT_FAILURE_SCAN_LIMIT,
+      defaultLimit: MAX_DOMAIN_EVENT_FAILURE_SCAN_LIMIT,
       field: "scanLimit",
     },
   );
@@ -112,7 +110,10 @@ export async function listDomainEventFailureProjectionForOrg(
     .withIndex("by_org", (q) => q.eq("organizationId", args.organizationId))
     .order("desc")
     .take(scanLimit + 1);
-  const bounded = raw.length > scanLimit ? raw.slice(0, scanLimit) : raw;
+  const { rows: bounded, truncated: countsCapped } = sliceLookaheadPage(
+    raw,
+    scanLimit,
+  );
   const scanned = bounded.length;
   const deadLetters = bounded.filter(isDeadLetteredDomainEvent);
   const items = deadLetters.map((event) => ({
@@ -122,7 +123,6 @@ export async function listDomainEventFailureProjectionForOrg(
     lastError: event.lastError ?? null,
     createdAt: event._creationTime,
   }));
-  const countsCapped = raw.length > scanLimit;
   const recentTruncated = items.length > recentLimit;
   return {
     items,

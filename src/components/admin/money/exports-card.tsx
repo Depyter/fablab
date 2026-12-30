@@ -3,7 +3,7 @@ import { useConvex } from "convex/react";
 import { Download } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -62,7 +62,7 @@ export function ExportsCard() {
           : "Payments CSV downloaded",
       );
     } catch (err) {
-      toast.error(errorMessage(err));
+      toast.error(cleanErrorMessage(err));
     } finally {
       setBusy(null);
     }

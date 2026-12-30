@@ -3,7 +3,7 @@
 // Confirmed until staff confirms it. Optional children (the booking
 // actions) render below the stats in the same card.
 
-import type * as React from "react";
+import type { ReactNode } from "react";
 import { formatPHP } from "@/components/admin/shared/format";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -17,7 +17,7 @@ export function BookingMoneyCard({
   totalCents: number;
   totalPaidCents: number;
   unverifiedCents: number;
-  children?: React.ReactNode;
+  children?: ReactNode;
 }) {
   const dueCents = totalCents - totalPaidCents;
   const stats = [

@@ -3,9 +3,9 @@
 // control-character checks. Centralizes helpers previously duplicated across
 // every domain service.
 import { ConvexError } from "convex/values";
+import { compareStrings, MAX_DATE_MS } from "../../shared/primitives";
 
-/** JavaScript Date range limit (±100,000,000 days around Unix epoch). */
-export const MAX_DATE_MS = 8_640_000_000_000_000;
+export { compareStrings, MAX_DATE_MS };
 
 /**
  * Validate a finite epoch-ms timestamp within JavaScript Date bounds.
@@ -37,23 +37,36 @@ export function resolveScanLimit(
   return resolved;
 }
 
+function assertSortOrder(value: string): "asc" | "desc" {
+  if (value !== "asc" && value !== "desc") {
+    throw new ConvexError("order must be asc or desc");
+  }
+  return value;
+}
+
 /** Validate an optional sort order (`"asc" | "desc"`). */
 export function resolveSortOrder(
   order: "asc" | "desc" | undefined,
   fallback: "asc" | "desc" = "asc",
 ): "asc" | "desc" {
-  const resolved: unknown = order ?? fallback;
-  if (resolved !== "asc" && resolved !== "desc") {
-    throw new ConvexError("order must be asc or desc");
-  }
-  return resolved;
+  const resolved: string = order ?? fallback;
+  return assertSortOrder(resolved);
 }
 
-/** Deterministic code-unit string comparison (locale-independent). */
-export function compareStrings(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
+/** Trim an optional description, enforce a max length, and blank -> undefined. */
+export function normalizeOptionalDescription(
+  raw: string | undefined,
+  options: { maxLength: number; field?: string },
+): string | undefined {
+  if (raw === undefined) return undefined;
+  const field = options.field ?? "description";
+  const trimmed = raw.trim();
+  if (trimmed.length > options.maxLength) {
+    throw new ConvexError(
+      `${field} must be at most ${options.maxLength} characters`,
+    );
+  }
+  return trimmed === "" ? undefined : trimmed;
 }
 
 /** Deterministic ascending `(_creationTime, _id)` tie-break comparator. */
@@ -74,6 +87,26 @@ export function compareByCreationDesc(
   return a._creationTime !== b._creationTime
     ? b._creationTime - a._creationTime
     : compareStrings(b._id, a._id);
+}
+
+/**
+ * Replace C0/C1 control characters with spaces. With `collapseWhitespace`,
+ * runs of whitespace collapse to a single space and leading/trailing
+ * whitespace is trimmed.
+ */
+export function stripControlCharacters(
+  value: string,
+  options: { collapseWhitespace?: boolean } = {},
+): string {
+  let out = "";
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0;
+    const isControl = code <= 0x1f || (code >= 0x7f && code <= 0x9f);
+    out += isControl ? " " : char;
+  }
+  return options.collapseWhitespace === true
+    ? out.replace(/\s+/g, " ").trim()
+    : out;
 }
 
 /**

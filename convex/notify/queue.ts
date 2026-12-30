@@ -1,4 +1,4 @@
-// Phase 4 notify: org-scoped notification queue/log, template rendering,
+// Notify: org-scoped notification queue/log, template rendering,
 // quiet-hours deferral via the shared zoned kernel, idempotent enqueue, and
 // delivery with exponential backoff + dead-lettering.
 // Thin endpoints: authz + args validators; domain logic and table access live

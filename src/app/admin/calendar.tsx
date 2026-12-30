@@ -32,10 +32,6 @@ export const Route = createFileRoute("/admin/calendar")({
         }),
         staleTime: "static",
       }),
-      context.queryClient.query({
-        ...convexQuery(api.calendar.booking.getCalendarFrame, {}),
-        staleTime: "static",
-      }),
     ]);
   },
   head: () => ({

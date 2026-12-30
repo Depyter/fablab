@@ -2,6 +2,8 @@
 // escaping, CRLF line endings, 75-octet line folding (UTF-8 boundary safe),
 // and deterministic event ordering. No clocks: the caller passes dtstamp.
 
+import { compareStrings } from "./primitives";
+
 export interface IcalEvent {
   uid: string;
   startTime: number;
@@ -106,12 +108,6 @@ export function foldIcalLine(line: string, maxOctets = 75): string {
   return parts.join("\r\n");
 }
 
-function compareStrings(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
-}
-
 function validateEvent(event: IcalEvent, index: number): IcalEvent {
   const rawEvent: unknown = event;
   if (typeof rawEvent !== "object" || rawEvent === null) {
@@ -156,6 +152,27 @@ function validateEvent(event: IcalEvent, index: number): IcalEvent {
   return event;
 }
 
+function renderVEvent(event: IcalEvent, dtstampText: string): string[] {
+  const lines = [
+    "BEGIN:VEVENT",
+    `UID:${escapeIcalText(event.uid, "uid")}`,
+    `DTSTAMP:${dtstampText}`,
+    `DTSTART:${formatIcalUtc(event.startTime, "startTime")}`,
+    `DTEND:${formatIcalUtc(event.endTime, "endTime")}`,
+    `SUMMARY:${escapeIcalText(event.summary, "summary")}`,
+  ];
+  if (event.description !== undefined) {
+    lines.push(
+      `DESCRIPTION:${escapeIcalText(event.description, "description")}`,
+    );
+  }
+  if (event.location !== undefined) {
+    lines.push(`LOCATION:${escapeIcalText(event.location, "location")}`);
+  }
+  lines.push("END:VEVENT");
+  return lines;
+}
+
 export function buildIcalFeed(input: IcalFeedInput): string {
   const rawInput: unknown = input;
   if (typeof rawInput !== "object" || rawInput === null) {
@@ -176,7 +193,8 @@ export function buildIcalFeed(input: IcalFeedInput): string {
   const dtstampText = formatIcalUtc(input.dtstamp, "dtstamp");
 
   const seenUids = new Set<string>();
-  const events = input.events.map((event, index) => {
+  const events: IcalEvent[] = [];
+  for (const [index, event] of input.events.entries()) {
     const validated = validateEvent(event, index);
     // Compare the canonical emitted UID (after control stripping and TEXT
     // escaping), so variants differing only by forbidden controls or CR/LF/CRLF
@@ -186,8 +204,8 @@ export function buildIcalFeed(input: IcalFeedInput): string {
       throw new Error(`Duplicate event uid: ${uidKey}`);
     }
     seenUids.add(uidKey);
-    return validated;
-  });
+    events.push(validated);
+  }
   events.sort(
     (a, b) =>
       a.startTime - b.startTime ||
@@ -206,21 +224,7 @@ export function buildIcalFeed(input: IcalFeedInput): string {
     `X-WR-CALNAME:${escapeIcalText(input.calendarName, "calendarName")}`,
   ];
   for (const event of events) {
-    lines.push("BEGIN:VEVENT");
-    lines.push(`UID:${escapeIcalText(event.uid, "uid")}`);
-    lines.push(`DTSTAMP:${dtstampText}`);
-    lines.push(`DTSTART:${formatIcalUtc(event.startTime, "startTime")}`);
-    lines.push(`DTEND:${formatIcalUtc(event.endTime, "endTime")}`);
-    lines.push(`SUMMARY:${escapeIcalText(event.summary, "summary")}`);
-    if (event.description !== undefined) {
-      lines.push(
-        `DESCRIPTION:${escapeIcalText(event.description, "description")}`,
-      );
-    }
-    if (event.location !== undefined) {
-      lines.push(`LOCATION:${escapeIcalText(event.location, "location")}`);
-    }
-    lines.push("END:VEVENT");
+    lines.push(...renderVEvent(event, dtstampText));
   }
   lines.push("END:VCALENDAR");
   return `${lines.map((line) => foldIcalLine(line)).join("\r\n")}\r\n`;

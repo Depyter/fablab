@@ -1,4 +1,4 @@
-// Phase 4 comms presence domain service: owns commsPresence table access and
+// Comms presence domain service: owns commsPresence table access and
 // heartbeat/list/purge business rules. Convex endpoints in ../presence.ts are
 // thin authz/validator wrappers over these functions.
 import { ConvexError } from "convex/values";
@@ -7,7 +7,11 @@ import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { type Actor, requireOrganization } from "../../lib/authz";
 import { assertBoundedRows } from "../../lib/boundedRows";
-import { assertEpochMs } from "../../lib/invariants";
+import {
+  assertEpochMs,
+  compareStrings,
+  resolveScanLimit,
+} from "../../lib/invariants";
 import { getSafeProfilePicUrl } from "../../lib/profileHelpers";
 import {
   isActiveOrgMemberProfile,
@@ -66,7 +70,7 @@ async function schedulePresenceExpiry(
  * Delete up to `limit` expired presence rows in bounded batches for the
  * scheduled purge endpoint.
  */
-export async function purgeExpiredPresenceRows(
+async function purgeExpiredPresenceRows(
   ctx: WriteCtx,
   now: number,
   limit: number,
@@ -188,11 +192,7 @@ async function resolveActivePresenceForMember(
 
 function sortPresenceEntries(entries: PresenceEntry[]): PresenceEntry[] {
   return entries.sort((a, b) =>
-    a.userProfileId < b.userProfileId
-      ? -1
-      : a.userProfileId > b.userProfileId
-        ? 1
-        : 0,
+    compareStrings(a.userProfileId, b.userProfileId),
   );
 }
 
@@ -355,16 +355,10 @@ export async function purgeExpiredPresence(
   ctx: WriteCtx,
   args: { limit?: number; now?: number },
 ): Promise<{ removed: number }> {
-  const limit = args.limit ?? DEFAULT_PURGE_LIMIT;
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_PURGE_LIMIT) {
-    throw new ConvexError(
-      `limit must be an integer in [1, ${MAX_PURGE_LIMIT}]`,
-    );
-  }
-  const now = args.now ?? Date.now();
-  if (!Number.isSafeInteger(now)) {
-    throw new ConvexError("now must be an epoch-ms safe integer");
-  }
+  const limit = resolveScanLimit(args.limit, MAX_PURGE_LIMIT, {
+    defaultLimit: DEFAULT_PURGE_LIMIT,
+  });
+  const now = assertEpochMs(args.now ?? Date.now(), "now");
   const removed = await purgeExpiredPresenceRows(ctx, now, limit);
   if (removed >= limit && ctx.scheduler) {
     const remaining = await ctx.db

@@ -2,6 +2,7 @@
 // email, and outbound webhook adapters.
 // Transient errors are safe to retry with backoff; permanent errors must fail
 // closed without retrying (bad config, invalid request, malformed response).
+import { isRecord } from "../../../shared/primitives";
 import { truncateUtf16Safe } from "../text";
 
 export type ProviderErrorKind = "transient" | "permanent";
@@ -65,13 +66,13 @@ export function isPermanentProviderError(error: unknown): boolean {
 
 /** Extract an HTTP-ish status code from SDK/fetch errors without trusting shape. */
 export function statusCodeFromUnknown(error: unknown): number | undefined {
-  if (typeof error !== "object" || error === null) return undefined;
-  const record = error as Record<string, unknown>;
+  if (!isRecord(error)) return undefined;
+  const response = error.response;
   const candidates: unknown[] = [
-    record.status,
-    record.statusCode,
-    record.httpStatus,
-    (record.response as Record<string, unknown> | undefined)?.status,
+    error.status,
+    error.statusCode,
+    error.httpStatus,
+    isRecord(response) ? response.status : undefined,
   ];
   for (const candidate of candidates) {
     if (
@@ -126,6 +127,22 @@ const PERMANENT_STATUS_MESSAGE_PATTERN =
 export interface SanitizeProviderErrorMessageOptions {
   fallback?: string;
   maxLength?: number;
+  /** Additional literal secrets (e.g. configured API keys) to redact. */
+  extraSecrets?: ReadonlyArray<string>;
+}
+
+/**
+ * Safely extract a message string from an unknown thrown value without
+ * trusting its shape (never throws on missing/throwing coercion).
+ */
+export function safeErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  try {
+    return String(error);
+  } catch {
+    return "Unknown error";
+  }
 }
 
 /**
@@ -170,7 +187,13 @@ export function sanitizeProviderErrorMessage(
     truncateUtf16Safe(fallback, maxLength) ||
     truncateUtf16Safe("Provider error", maxLength);
   if (typeof value !== "string") return boundedFallback;
-  const redacted = value
+  let working = value;
+  for (const secret of options.extraSecrets ?? []) {
+    if (typeof secret === "string" && secret.length > 0) {
+      working = working.split(secret).join("[redacted]");
+    }
+  }
+  const redacted = working
     .replace(/\p{Cc}/gu, " ")
     .replace(/\bhttps?:\/\/[^\s"'<>]+/gi, (match) => redactUrlSecrets(match))
     .replace(/\b(?:re|sk|rk|pk|whsec)[_-][A-Za-z0-9_-]{4,}\b/gi, "[redacted]")
@@ -199,12 +222,9 @@ export function classifyProviderError(
   options: { fallbackKind?: ProviderErrorKind } = {},
 ): ProviderError {
   if (error instanceof ProviderError) return error;
-  const message = error instanceof Error ? error.message : String(error);
+  const message = safeErrorMessage(error);
   const status = statusCodeFromUnknown(error);
-  const codeValue =
-    typeof error === "object" && error !== null
-      ? (error as { code?: unknown }).code
-      : undefined;
+  const codeValue = isRecord(error) ? error.code : undefined;
   const code = typeof codeValue === "string" ? codeValue : undefined;
   if (status !== undefined) {
     if (isTransientHttpStatus(status)) {
@@ -248,14 +268,11 @@ export function classifyProviderError(
     });
   }
   const fallbackKind = options.fallbackKind ?? "transient";
-  if (fallbackKind === "permanent") {
-    return new PermanentProviderError(message || `${provider} request failed`, {
-      provider,
-      code,
-      cause: error,
-    });
-  }
-  return new TransientProviderError(message || `${provider} request failed`, {
+  const FallbackError =
+    fallbackKind === "permanent"
+      ? PermanentProviderError
+      : TransientProviderError;
+  return new FallbackError(message || `${provider} request failed`, {
     provider,
     code,
     cause: error,

@@ -1,12 +1,12 @@
-// Phase 4/7 notify queue domain service: owns notifications and
-// notificationDeliveries table access and business rules (idempotent enqueue,
-// template rendering, quiet-hours deferral, aggregate cancellation drain,
-// due-delivery worker with opt-out/offboarding/org-archive gates, Resend
-// adapter send path, retry backoff/dead-letter, staff/self DTO projections,
-// and provider status reconciliation hooks). Convex endpoints in ../queue.ts
-// stay thin authz/validator wrappers over these functions; other domains
-// should call the exported helpers instead of reading or writing notification
-// queue tables directly.
+// Notify queue domain service: owns notifications and notificationDeliveries
+// table access and business rules (idempotent enqueue, template rendering,
+// quiet-hours deferral, aggregate cancellation drain, due-delivery worker with
+// opt-out/offboarding/org-archive gates, Resend adapter send path, retry
+// backoff/dead-letter, staff/self DTO projections, and provider status
+// reconciliation hooks). Convex endpoints in ../queue.ts stay thin
+// authz/validator wrappers over these functions; other domains should call the
+// exported helpers instead of reading or writing notification queue tables
+// directly.
 //
 // Cross-domain reads route through the identity service APIs
 // (organizations, userProfile, memberships); notification queue tables and
@@ -18,6 +18,7 @@ import {
   idempotencyKey as buildSharedIdempotencyKey,
   retryBackoffSeconds,
 } from "../../../shared/notifications";
+import { MS_PER_DAY } from "../../../shared/primitives";
 import { applyQuietHoursZoned } from "../../../shared/zonedTime";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -34,7 +35,10 @@ import {
   MAX_DATE_MS,
   resolveScanLimit,
 } from "../../lib/invariants";
-import { isPermanentProviderError } from "../../lib/providers/errors";
+import {
+  isPermanentProviderError,
+  sanitizeProviderErrorMessage,
+} from "../../lib/providers/errors";
 import {
   createResendComponentAdapter,
   type NormalizedProviderEmailStatus,
@@ -42,9 +46,13 @@ import {
   type ProviderEmailStatus,
   RESEND_TERMINAL_PROVIDER_STATUSES,
   type ResendComponentAdapter,
-  type ResendEmailMessage,
   shouldAdvanceProviderStatus,
 } from "../../lib/providers/resend";
+import {
+  clampScheduledTimestamp,
+  resolveFutureScheduleTime,
+  resolveSafeWakeAt,
+} from "../../lib/scheduling";
 import { truncateUtf16Safe } from "../../lib/text";
 import {
   createResendClient,
@@ -58,17 +66,27 @@ import {
   unescapeHtml,
 } from "../templateData";
 import { getPreferencesFor } from "./preferences";
+import {
+  applyProviderStatusUpdate,
+  MAX_PROVIDER_ERROR_LENGTH,
+  providerFailureMessage,
+} from "./providerStatus";
 import { getNotificationSettingsForOrg } from "./settings";
 import { type NotificationChannel, resolveTemplate } from "./templates";
 
-export { buildNotificationEmailHtml, normalizeRecipientEmail };
+export {
+  buildNotificationEmailHtml,
+  clampScheduledTimestamp,
+  normalizeRecipientEmail,
+  resolveFutureScheduleTime,
+  resolveSafeWakeAt,
+};
 
 const MAX_DELIVERY_ATTEMPTS = 5;
 const EMAIL_PROVIDER = "resend";
 const INAPP_PROVIDER = "inApp";
 const NOTIFICATION_FROM = "Iskolab <notifications@fablab.harleyvan.com>";
 const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
-const MAX_PROVIDER_ERROR_LENGTH = 500;
 const DEFAULT_NOTIFICATION_FAILURE_SCAN_LIMIT = 100;
 const MAX_NOTIFICATION_FAILURE_SCAN_LIMIT = 200;
 const DEFAULT_NOTIFICATION_FAILURE_RECENT_LIMIT = 5;
@@ -76,7 +94,7 @@ const DEFAULT_NOTIFICATION_STATUS_SCAN_LIMIT = 2000;
 export const MAX_NOTIFICATION_STATUS_SCAN_ROWS = 2000;
 const DEFAULT_PROVIDER_RECONCILIATION_LIMIT = 50;
 const MAX_PROVIDER_RECONCILIATION_LIMIT = 200;
-const PROVIDER_RECONCILE_DAY_MS = 86_400_000;
+const PROVIDER_RECONCILE_DAY_MS = MS_PER_DAY;
 /** Non-advancing provider outcomes (no record/equal/error) tolerated before done. */
 const PROVIDER_RECONCILE_MAX_MISSES = 3;
 /** Provider polling stops once a delivery is older than this, even with misses left. */
@@ -96,54 +114,9 @@ const TERMINAL_PROVIDER_STATUS_SET: ReadonlySet<string> = new Set(
 const DEFAULT_PENDING_AGGREGATE_CANCEL_LIMIT = 500;
 const MAX_PENDING_AGGREGATE_CANCEL_LIMIT = 500;
 const MAX_CANCEL_REASON_LENGTH = 500;
-const MIN_WAKE_DELAY_MS = 1_000;
 const CONTINUATION_DELAY_MS = 1_000;
 
 type PayloadValue = string | number | boolean;
-
-/**
- * Clamp a scheduling timestamp into the representable epoch-ms Date range.
- * Never returns NaN/Infinity; callers that need a strictly future instant use
- * {@link resolveFutureScheduleTime} or {@link resolveSafeWakeAt}.
- */
-export function clampScheduledTimestamp(value: number): number {
-  if (!Number.isFinite(value)) return MAX_DATE_MS;
-  return Math.max(-MAX_DATE_MS, Math.min(MAX_DATE_MS, Math.trunc(value)));
-}
-
-/**
- * Resolve a persisted retry/deferral timestamp that must be strictly in the
- * future relative to `now`. Returns null when no representable future instant
- * exists (at/above MAX_DATE_MS) so callers can terminate the row instead of
- * leaving it due forever at the same `now`.
- */
-export function resolveFutureScheduleTime(
-  now: number,
-  timestamp: number,
-): number | null {
-  if (!Number.isFinite(now) || !Number.isFinite(timestamp)) return null;
-  if (now >= MAX_DATE_MS) return null;
-  const clamped = Math.min(MAX_DATE_MS, Math.trunc(timestamp));
-  return clamped > now ? clamped : null;
-}
-
-/**
- * Resolve a safe scheduler `runAt` timestamp: at least 1s after `now` (or the
- * Date upper bound when `now` is within 1s of it) and never beyond
- * MAX_DATE_MS. Returns null when no strictly future timestamp is
- * representable, preventing out-of-range schedules and non-progressing wakes.
- */
-export function resolveSafeWakeAt(now: number, target: number): number | null {
-  if (!Number.isFinite(now) || !Number.isFinite(target)) return null;
-  if (now >= MAX_DATE_MS) return null;
-  const floor = Math.min(now + MIN_WAKE_DELAY_MS, MAX_DATE_MS);
-  const desired = Math.max(
-    -MAX_DATE_MS,
-    Math.min(MAX_DATE_MS, Math.trunc(target)),
-  );
-  const wake = Math.max(floor, desired);
-  return wake > now ? wake : null;
-}
 
 /** Recover the originally requested fire time, falling back to stored fireAt. */
 function readRequestedFireAt(row: {
@@ -172,7 +145,7 @@ type WriteDbCtx = {
 };
 type ReadDbCtx = { db: QueryCtx["db"] };
 
-function assertCancelReason(reason: string): string {
+export function assertCancelReason(reason: string): string {
   const trimmed = reason.trim();
   if (!trimmed) {
     throw new ConvexError("reason must not be empty");
@@ -211,36 +184,20 @@ export function buildResendProviderIdempotencyKey(args: {
   ]);
 }
 
-function stripControlCharacters(value: string): string {
-  let out = "";
-  for (const char of value) {
-    const code = char.charCodeAt(0);
-    out += code < 32 || code === 127 ? " " : char;
-  }
-  return out;
-}
-
-function redactProviderError(message: string): string {
-  const redacted = message
-    .replace(/\b(?:re|sk|rk|pk)[_-][A-Za-z0-9_-]{6,}\b/gi, "[redacted]")
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
-    .replace(
-      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|authorization)\b(\s*[:=]\s*)[^\s,;]+/gi,
-      "$1$2[redacted]",
-    );
-  return stripControlCharacters(redacted).trim();
+function sanitizeProviderFailure(error: unknown, fallback: string): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return sanitizeProviderErrorMessage(message, {
+    fallback,
+    maxLength: MAX_PROVIDER_ERROR_LENGTH,
+  });
 }
 
 function boundErrorFromUnknown(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return boundProviderError(redactProviderError(message) || "Delivery failed");
+  return sanitizeProviderFailure(error, "Delivery failed");
 }
 
 function boundReconciliationError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return boundProviderError(
-    redactProviderError(message) || "Provider reconciliation failed",
-  );
+  return sanitizeProviderFailure(error, "Provider reconciliation failed");
 }
 
 function deadLetterError(attemptNumber: number, failure: string): string {
@@ -271,6 +228,26 @@ function normalizeTemplateFilter(
   return filter;
 }
 
+export interface QuietHoursPolicy {
+  quietHoursEnabled: boolean;
+  quietHoursStartMinute: number;
+  quietHoursEndMinute: number;
+}
+
+/** Defer `ts` past an already-loaded quiet-hours policy when enabled. */
+export function deferPastQuietHours(
+  ts: number,
+  settings: QuietHoursPolicy,
+  timeZone: string,
+): number {
+  if (!settings.quietHoursEnabled) return ts;
+  return applyQuietHoursZoned(ts, {
+    startMinuteOfDay: settings.quietHoursStartMinute,
+    endMinuteOfDay: settings.quietHoursEndMinute,
+    timeZone,
+  });
+}
+
 /**
  * Return `ts` deferred past the organization's configured quiet hours window
  * when enabled, or `ts` unchanged otherwise.
@@ -284,11 +261,42 @@ export async function quietDeferredAt(
   if (!settings.quietHoursEnabled) return ts;
   const org = await getOrganizationById(ctx, organizationId);
   if (!org) throw new ConvexError("Organization not found");
-  return applyQuietHoursZoned(ts, {
-    startMinuteOfDay: settings.quietHoursStartMinute,
-    endMinuteOfDay: settings.quietHoursEndMinute,
-    timeZone: org.timeZone,
-  });
+  return deferPastQuietHours(ts, settings, org.timeZone);
+}
+
+export interface RenderedNotification {
+  subject: string;
+  body: string;
+  fireAt: number;
+  requestedFireAt: number;
+}
+
+/** Resolve the active template, render it, and apply quiet-hours deferral. */
+export async function renderNotificationContent(
+  ctx: ReadDbCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    templateKey: string;
+    channel: NotificationChannel;
+    payload: NotificationPayload;
+    now: number;
+  },
+): Promise<RenderedNotification> {
+  const template = await resolveTemplate(
+    ctx,
+    args.organizationId,
+    args.templateKey,
+    args.channel,
+  );
+  const subject = renderNotificationSubject(
+    template.subjectTemplate,
+    args.payload,
+  );
+  const body = renderTemplate(template.bodyTemplate, args.payload);
+  const fireAt = clampScheduledTimestamp(
+    await quietDeferredAt(ctx, args.organizationId, args.now),
+  );
+  return { subject, body, fireAt, requestedFireAt: args.now };
 }
 
 const QUIET_RECOMPUTE_PAGE_SIZE = 100;
@@ -713,21 +721,17 @@ export async function enqueueNotification(
           )
         : fireAt;
   } else {
-    const template = await resolveTemplate(
-      ctx,
-      input.organizationId,
-      input.templateKey,
-      input.channel,
-    );
-    subject = renderNotificationSubject(
-      template.subjectTemplate,
-      input.payload,
-    );
-    body = renderTemplate(template.bodyTemplate, input.payload);
-    requestedFireAt = now;
-    fireAt = clampScheduledTimestamp(
-      await quietDeferredAt(ctx, input.organizationId, requestedFireAt),
-    );
+    const rendered = await renderNotificationContent(ctx, {
+      organizationId: input.organizationId,
+      templateKey: input.templateKey,
+      channel: input.channel,
+      payload: input.payload,
+      now,
+    });
+    subject = rendered.subject;
+    body = rendered.body;
+    requestedFireAt = rendered.requestedFireAt;
+    fireAt = rendered.fireAt;
   }
   const notificationId = await ctx.db.insert("notifications", {
     organizationId: input.organizationId,
@@ -793,32 +797,23 @@ export interface QueueProviderOptions {
   resend?: ResendComponentAdapter;
 }
 
+type FullMutationCtx = WriteDbCtx & MutationCtx;
+
+function isFullMutationCtx(ctx: WriteDbCtx): ctx is FullMutationCtx {
+  return "scheduler" in ctx && ctx.scheduler !== undefined;
+}
+
 function resolveResendAdapter(
   ctx: WriteDbCtx,
   options: QueueProviderOptions,
 ): ResendComponentAdapter {
   if (options.resend !== undefined) return options.resend;
-  // Callers from Convex handlers pass the full mutation ctx; the narrower
-  // service type only requires `db` for non-provider tests/callers. Build the
-  // Resend client per call so current environment configuration (test mode /
-  // provider key) is observed instead of freezing at module import time.
-  return createResendComponentAdapter(createResendClient(), ctx as MutationCtx);
-}
-
-/**
- * Send one message through an injectable Resend adapter sender using shared
- * validation/classification that avoids the provider adapter's `setTimeout`
- * timeout wrapper (prohibited inside Convex mutations). Delivery retries /
- * backoff remain owned by the queue, which fails permanent provider errors
- * immediately instead of retrying them. The production component adapter is
- * not abortable inside a mutation; injected tests/fakes may honor the optional
- * cooperative signal.
- */
-async function sendResendMessage(
-  adapter: ResendComponentAdapter,
-  message: ResendEmailMessage,
-): Promise<string> {
-  return await sendValidatedResendMessage(adapter.sender, message);
+  if (!isFullMutationCtx(ctx)) {
+    throw new ConvexError("Resend delivery requires a mutation context");
+  }
+  // Build the Resend client per call so current environment configuration
+  // (test mode / provider key) is observed instead of freezing at import time.
+  return createResendComponentAdapter(createResendClient(), ctx);
 }
 
 function hasTerminalProviderStatus(status: string | undefined): boolean {
@@ -947,6 +942,340 @@ async function reconcileDeliveryWithProvider(
   );
 }
 
+interface EvaluatedNotificationDelivery {
+  recipient: Doc<"userProfile"> | null;
+  cancelReason: string | null;
+  organizationCancellation: boolean;
+}
+
+/** Re-check organization, recipient, suspension, and membership gates. */
+async function evaluateNotificationDelivery(
+  ctx: ReadDbCtx,
+  notification: Doc<"notifications">,
+  now: number,
+): Promise<EvaluatedNotificationDelivery> {
+  const recipient = await getProfileById(ctx, notification.recipientProfileId);
+  const org = await getOrganizationById(ctx, notification.organizationId);
+  const activeMember = await hasActiveOrgMembership(
+    ctx,
+    notification.organizationId,
+    notification.recipientProfileId,
+  );
+  if (!org) {
+    return {
+      recipient,
+      cancelReason: "Organization not found",
+      organizationCancellation: true,
+    };
+  }
+  if (org.status !== "active") {
+    return {
+      recipient,
+      cancelReason: "Organization archived",
+      organizationCancellation: true,
+    };
+  }
+  if (!recipient) {
+    return {
+      recipient,
+      cancelReason: "Recipient profile not found",
+      organizationCancellation: false,
+    };
+  }
+  if (isProfileSuspendedProfile(recipient, now)) {
+    return {
+      recipient,
+      cancelReason: "Recipient account is suspended",
+      organizationCancellation: false,
+    };
+  }
+  if (!activeMember) {
+    return {
+      recipient,
+      cancelReason: "Recipient is not an active member of this organization",
+      organizationCancellation: false,
+    };
+  }
+  return { recipient, cancelReason: null, organizationCancellation: false };
+}
+
+async function cancelNotification(
+  ctx: WriteDbCtx,
+  notification: Doc<"notifications">,
+  now: number,
+  reason: string,
+  audit?: { action: string; details: string },
+): Promise<void> {
+  await ctx.db.patch("notifications", notification._id, {
+    status: "cancelled",
+    nextAttemptAt: now,
+    lastError: reason,
+  });
+  if (audit !== undefined) {
+    await writeAudit(ctx, {
+      organizationId: notification.organizationId,
+      action: audit.action,
+      targetType: "notification",
+      targetId: notification._id,
+      details: audit.details,
+    });
+  }
+}
+
+async function deadLetterNotification(
+  ctx: WriteDbCtx,
+  notification: Doc<"notifications">,
+  attemptNumber: number,
+  failure: string,
+  now: number,
+): Promise<void> {
+  await ctx.db.patch("notifications", notification._id, {
+    status: "deadLetter",
+    attempts: attemptNumber,
+    nextAttemptAt: now,
+    lastError: deadLetterError(attemptNumber, failure),
+  });
+}
+
+type QuietDeferralOutcome =
+  | { status: "proceed" }
+  | { status: "deferred"; nextWakeAt: number }
+  | { status: "deadLettered" };
+
+/** Re-check quiet hours at send time so changed settings defer instead of send. */
+async function deferForQuietHours(
+  ctx: WriteDbCtx,
+  notification: Doc<"notifications">,
+  now: number,
+  attemptNumber: number,
+): Promise<QuietDeferralOutcome> {
+  let deferredTo: number;
+  try {
+    deferredTo = await quietDeferredAt(ctx, notification.organizationId, now);
+  } catch (error) {
+    await deadLetterNotification(
+      ctx,
+      notification,
+      attemptNumber,
+      boundErrorFromUnknown(error),
+      now,
+    );
+    return { status: "deadLettered" };
+  }
+  if (deferredTo <= now) return { status: "proceed" };
+  const deferredTarget = resolveFutureScheduleTime(now, deferredTo);
+  if (deferredTarget === null) {
+    await deadLetterNotification(
+      ctx,
+      notification,
+      attemptNumber,
+      "Quiet-hours deferral exceeds maximum Date range",
+      now,
+    );
+    return { status: "deadLettered" };
+  }
+  await ctx.db.patch("notifications", notification._id, {
+    nextAttemptAt: deferredTarget,
+  });
+  return { status: "deferred", nextWakeAt: deferredTarget };
+}
+
+interface EmailAttemptResult {
+  error: string | null;
+  permanentFailure: boolean;
+  providerMessageId?: string;
+}
+
+/** Validate the recipient and attempt one provider send (email only). */
+async function attemptEmailDelivery(
+  ctx: WriteDbCtx,
+  notification: Doc<"notifications">,
+  recipient: Doc<"userProfile"> | null,
+  options: QueueProviderOptions,
+): Promise<EmailAttemptResult> {
+  if (notification.channel !== "email") {
+    return { error: null, permanentFailure: false };
+  }
+  if (!recipient) {
+    return { error: "Recipient profile not found", permanentFailure: true };
+  }
+  if (!recipient.email.trim()) {
+    return { error: "Recipient email is missing", permanentFailure: true };
+  }
+  const toEmail = normalizeRecipientEmail(recipient.email);
+  if (toEmail === null) {
+    return { error: "Recipient email is invalid", permanentFailure: true };
+  }
+  // Resolve the Resend adapter only when an email is actually being sent so
+  // narrow `{ db }` contexts can still cancel/defer/record in-app deliveries.
+  const resendAdapter = resolveResendAdapter(ctx, options);
+  try {
+    // "sent" means accepted/enqueued by the Resend component; the component
+    // owns provider delivery/retries. The injectable adapter sender normalizes
+    // the email id result.
+    const providerMessageId = await sendValidatedResendMessage(
+      resendAdapter.sender,
+      {
+        from: NOTIFICATION_FROM,
+        to: toEmail,
+        subject: notification.subject,
+        html: buildNotificationEmailHtml(notification.body),
+        text: unescapeHtml(notification.body),
+        // Tenant-namespaced provider key: the raw app key is only unique per
+        // organization, so it must never reach the provider unscoped. Stable
+        // across retries of this notification row.
+        idempotencyKey: buildResendProviderIdempotencyKey({
+          organizationId: notification.organizationId,
+          notificationId: notification._id,
+          idempotencyKey: notification.idempotencyKey,
+        }),
+      },
+    );
+    return { error: null, permanentFailure: false, providerMessageId };
+  } catch (error) {
+    return {
+      error: boundErrorFromUnknown(error),
+      permanentFailure: isPermanentProviderError(error),
+    };
+  }
+}
+
+type DeliveryOutcome =
+  "sent" | "retried" | "deadLettered" | "cancelled" | "deferred";
+
+type DeliveryOutcomeCounts = Record<DeliveryOutcome, number>;
+
+interface DeliveryProcessResult {
+  outcome: DeliveryOutcome;
+  nextWakeAt?: number;
+}
+
+async function processDueNotification(
+  ctx: WriteDbCtx,
+  notification: Doc<"notifications">,
+  now: number,
+  options: QueueProviderOptions,
+): Promise<DeliveryProcessResult> {
+  const attemptNumber = notification.attempts + 1;
+  const evaluated = await evaluateNotificationDelivery(ctx, notification, now);
+  if (evaluated.cancelReason !== null) {
+    await cancelNotification(
+      ctx,
+      notification,
+      now,
+      evaluated.cancelReason,
+      evaluated.organizationCancellation
+        ? {
+            action: "notification.cancelledOrganization",
+            details: evaluated.cancelReason,
+          }
+        : undefined,
+    );
+    return { outcome: "cancelled" };
+  }
+
+  // Opt-out center: cancel reminder/announcement notifications for
+  // recipients who opted out (checked before quiet-hours deferral so an
+  // opted-out row terminates immediately).
+  const preferences = await getPreferencesFor(
+    ctx,
+    notification.organizationId,
+    notification.recipientProfileId,
+  );
+  const isReminderNotification =
+    notification.templateKey === "reminder.upcoming" ||
+    notification.eventType === "reminder.due";
+  const isAnnouncementNotification =
+    notification.templateKey === "announcement.generic" ||
+    notification.eventType === "announcement";
+  if (
+    (isReminderNotification && preferences.remindersOptOut) ||
+    (isAnnouncementNotification && preferences.announcementsOptOut)
+  ) {
+    await cancelNotification(ctx, notification, now, "Recipient opted out", {
+      action: "notification.cancelledOptOut",
+      details: `${notification.templateKey} (${notification.eventType})`,
+    });
+    return { outcome: "cancelled" };
+  }
+
+  // Quiet hours may have been enabled/changed since enqueue; defer instead of
+  // sending during quiet and never loop in the same run because nextAttemptAt
+  // moves strictly into the future.
+  const quiet = await deferForQuietHours(ctx, notification, now, attemptNumber);
+  if (quiet.status === "deadLettered") return { outcome: "deadLettered" };
+  if (quiet.status === "deferred") {
+    return { outcome: "deferred", nextWakeAt: quiet.nextWakeAt };
+  }
+
+  const provider =
+    notification.channel === "email" ? EMAIL_PROVIDER : INAPP_PROVIDER;
+  const attempt = await attemptEmailDelivery(
+    ctx,
+    notification,
+    evaluated.recipient,
+    options,
+  );
+  if (attempt.error === null && evaluated.recipient) {
+    await ctx.db.insert("notificationDeliveries", {
+      organizationId: notification.organizationId,
+      notificationId: notification._id,
+      attempt: attemptNumber,
+      provider,
+      status: "sent",
+      ...(attempt.providerMessageId !== undefined
+        ? { providerMessageId: attempt.providerMessageId }
+        : {}),
+    });
+    await ctx.db.patch("notifications", notification._id, {
+      status: "sent",
+      attempts: attemptNumber,
+      sentAt: now,
+      nextAttemptAt: now,
+      lastError: undefined,
+    });
+    return { outcome: "sent" };
+  }
+
+  const failure = boundProviderError(attempt.error ?? "Recipient unavailable");
+  await ctx.db.insert("notificationDeliveries", {
+    organizationId: notification.organizationId,
+    notificationId: notification._id,
+    attempt: attemptNumber,
+    provider,
+    status: "failed",
+    error: failure,
+  });
+  if (attempt.permanentFailure || attemptNumber >= MAX_DELIVERY_ATTEMPTS) {
+    await deadLetterNotification(
+      ctx,
+      notification,
+      attemptNumber,
+      failure,
+      now,
+    );
+    return { outcome: "deadLettered" };
+  }
+  const backoffMs = retryBackoffSeconds(notification.attempts) * 1000;
+  const nextAttemptAt = resolveFutureScheduleTime(now, now + backoffMs);
+  if (nextAttemptAt === null) {
+    await deadLetterNotification(
+      ctx,
+      notification,
+      attemptNumber,
+      failure,
+      now,
+    );
+    return { outcome: "deadLettered" };
+  }
+  await ctx.db.patch("notifications", notification._id, {
+    attempts: attemptNumber,
+    nextAttemptAt,
+    lastError: failure,
+  });
+  return { outcome: "retried", nextWakeAt: nextAttemptAt };
+}
+
 /**
  * Process up to `limit` (default 50, max 200) pending notifications whose
  * `nextAttemptAt` is due at `now` (default Date.now(), epoch-ms safe integer):
@@ -973,20 +1302,23 @@ export async function deliverDueNotifications(
     )
     .order("asc")
     .take(limit);
-  let sent = 0;
-  let retried = 0;
-  let deadLettered = 0;
-  let cancelled = 0;
-  let deferred = 0;
+  const totals: DeliveryOutcomeCounts = {
+    sent: 0,
+    retried: 0,
+    deadLettered: 0,
+    cancelled: 0,
+    deferred: 0,
+  };
   const nextWake: { at: number | null } = { at: null };
   const trackNextWake = (ts: number) => {
     nextWake.at = nextWake.at === null ? ts : Math.min(nextWake.at, ts);
   };
   const byOrg = new Map<Id<"organizations">, OrgBatchCounts>();
-  const bump = (
+  const recordOutcome = (
     organizationId: Id<"organizations">,
-    field: keyof OrgBatchCounts,
+    outcome: DeliveryOutcome,
   ) => {
+    totals[outcome] += 1;
     const entry = byOrg.get(organizationId) ?? {
       sent: 0,
       retried: 0,
@@ -994,252 +1326,18 @@ export async function deliverDueNotifications(
       cancelled: 0,
       deferred: 0,
     };
-    entry[field]++;
+    entry[outcome] += 1;
     byOrg.set(organizationId, entry);
   };
-  const resendAdapter = resolveResendAdapter(ctx, options);
-
   for (const notification of due) {
-    const attemptNumber = notification.attempts + 1;
-    const recipient = await getProfileById(
+    const result = await processDueNotification(
       ctx,
-      notification.recipientProfileId,
+      notification,
+      now,
+      options,
     );
-    const org = await getOrganizationById(ctx, notification.organizationId);
-    const activeMember = await hasActiveOrgMembership(
-      ctx,
-      notification.organizationId,
-      notification.recipientProfileId,
-    );
-    let cancelReason: string | null = null;
-    let organizationCancellation = false;
-    if (!org) {
-      cancelReason = "Organization not found";
-      organizationCancellation = true;
-    } else if (org.status !== "active") {
-      cancelReason = "Organization archived";
-      organizationCancellation = true;
-    } else if (!recipient) {
-      cancelReason = "Recipient profile not found";
-    } else if (isProfileSuspendedProfile(recipient, now)) {
-      cancelReason = "Recipient account is suspended";
-    } else if (!activeMember) {
-      cancelReason = "Recipient is not an active member of this organization";
-    }
-    if (cancelReason !== null) {
-      await ctx.db.patch("notifications", notification._id, {
-        status: "cancelled",
-        nextAttemptAt: now,
-        lastError: cancelReason,
-      });
-      if (organizationCancellation) {
-        await writeAudit(ctx, {
-          organizationId: notification.organizationId,
-          action: "notification.cancelledOrganization",
-          targetType: "notification",
-          targetId: notification._id,
-          details: cancelReason,
-        });
-      }
-      cancelled++;
-      bump(notification.organizationId, "cancelled");
-      continue;
-    }
-
-    // Opt-out center: cancel reminder/announcement notifications for
-    // recipients who opted out (checked before quiet-hours deferral so an
-    // opted-out row terminates immediately).
-    const preferences = await getPreferencesFor(
-      ctx,
-      notification.organizationId,
-      notification.recipientProfileId,
-    );
-    const isReminderNotification =
-      notification.templateKey === "reminder.upcoming" ||
-      notification.eventType === "reminder.due";
-    const isAnnouncementNotification =
-      notification.templateKey === "announcement.generic" ||
-      notification.eventType === "announcement";
-    if (
-      (isReminderNotification && preferences.remindersOptOut) ||
-      (isAnnouncementNotification && preferences.announcementsOptOut)
-    ) {
-      await ctx.db.patch("notifications", notification._id, {
-        status: "cancelled",
-        nextAttemptAt: now,
-        lastError: "Recipient opted out",
-      });
-      await writeAudit(ctx, {
-        organizationId: notification.organizationId,
-        action: "notification.cancelledOptOut",
-        targetType: "notification",
-        targetId: notification._id,
-        details: `${notification.templateKey} (${notification.eventType})`,
-      });
-      cancelled++;
-      bump(notification.organizationId, "cancelled");
-      continue;
-    }
-
-    // Quiet hours may have been enabled/changed since enqueue; defer
-    // instead of sending during quiet and never loop in the same run
-    // because nextAttemptAt moves strictly into the future.
-    let deferredTo = now;
-    try {
-      deferredTo = await quietDeferredAt(ctx, notification.organizationId, now);
-    } catch (e) {
-      const quietFailure = boundErrorFromUnknown(e);
-      await ctx.db.patch("notifications", notification._id, {
-        status: "deadLetter",
-        attempts: attemptNumber,
-        nextAttemptAt: now,
-        lastError: deadLetterError(attemptNumber, quietFailure),
-      });
-      deadLettered++;
-      bump(notification.organizationId, "deadLettered");
-      continue;
-    }
-    if (deferredTo > now) {
-      const deferredTarget = resolveFutureScheduleTime(now, deferredTo);
-      if (deferredTarget === null) {
-        await ctx.db.patch("notifications", notification._id, {
-          status: "deadLetter",
-          attempts: attemptNumber,
-          nextAttemptAt: now,
-          lastError: deadLetterError(
-            attemptNumber,
-            "Quiet-hours deferral exceeds maximum Date range",
-          ),
-        });
-        deadLettered++;
-        bump(notification.organizationId, "deadLettered");
-        continue;
-      }
-      await ctx.db.patch("notifications", notification._id, {
-        nextAttemptAt: deferredTarget,
-      });
-      trackNextWake(deferredTarget);
-      deferred++;
-      bump(notification.organizationId, "deferred");
-      continue;
-    }
-
-    const provider =
-      notification.channel === "email" ? EMAIL_PROVIDER : INAPP_PROVIDER;
-    let error: string | null = null;
-    let permanentFailure = false;
-    let providerMessageId: string | undefined;
-    let toEmail: string | null = null;
-    if (notification.channel === "email") {
-      if (!recipient) {
-        error = "Recipient profile not found";
-        permanentFailure = true;
-      } else if (!recipient.email.trim()) {
-        error = "Recipient email is missing";
-        // Locally invalid/missing recipient data cannot be fixed by retrying
-        // the same notification row: dead-letter immediately.
-        permanentFailure = true;
-      } else {
-        toEmail = normalizeRecipientEmail(recipient.email);
-        if (toEmail === null) {
-          error = "Recipient email is invalid";
-          permanentFailure = true;
-        }
-      }
-    }
-    if (
-      error === null &&
-      notification.channel === "email" &&
-      recipient &&
-      toEmail !== null
-    ) {
-      try {
-        // "sent" means accepted/enqueued by the Resend component; the
-        // component owns provider delivery/retries (no webhook route in
-        // this cutover). The injectable adapter sender normalizes the email
-        // id result.
-        providerMessageId = await sendResendMessage(resendAdapter, {
-          from: NOTIFICATION_FROM,
-          to: toEmail,
-          subject: notification.subject,
-          html: buildNotificationEmailHtml(notification.body),
-          text: unescapeHtml(notification.body),
-          // Tenant-namespaced provider key (see
-          // buildResendProviderIdempotencyKey): the raw app key is only
-          // unique per organization, so it must never reach the provider
-          // unscoped. Stable across retries of this notification row.
-          idempotencyKey: buildResendProviderIdempotencyKey({
-            organizationId: notification.organizationId,
-            notificationId: notification._id,
-            idempotencyKey: notification.idempotencyKey,
-          }),
-        });
-      } catch (e) {
-        permanentFailure = isPermanentProviderError(e);
-        error = boundErrorFromUnknown(e);
-      }
-    }
-    if (error === null && recipient) {
-      await ctx.db.insert("notificationDeliveries", {
-        organizationId: notification.organizationId,
-        notificationId: notification._id,
-        attempt: attemptNumber,
-        provider,
-        status: "sent",
-        ...(providerMessageId !== undefined ? { providerMessageId } : {}),
-      });
-      await ctx.db.patch("notifications", notification._id, {
-        status: "sent",
-        attempts: attemptNumber,
-        sentAt: now,
-        nextAttemptAt: now,
-        lastError: undefined,
-      });
-      sent++;
-      bump(notification.organizationId, "sent");
-    } else {
-      const failure = boundProviderError(error ?? "Recipient unavailable");
-      await ctx.db.insert("notificationDeliveries", {
-        organizationId: notification.organizationId,
-        notificationId: notification._id,
-        attempt: attemptNumber,
-        provider,
-        status: "failed",
-        error: failure,
-      });
-      if (permanentFailure || attemptNumber >= MAX_DELIVERY_ATTEMPTS) {
-        await ctx.db.patch("notifications", notification._id, {
-          status: "deadLetter",
-          attempts: attemptNumber,
-          nextAttemptAt: now,
-          lastError: deadLetterError(attemptNumber, failure),
-        });
-        deadLettered++;
-        bump(notification.organizationId, "deadLettered");
-      } else {
-        const backoffMs = retryBackoffSeconds(notification.attempts) * 1000;
-        const nextAttemptAt = resolveFutureScheduleTime(now, now + backoffMs);
-        if (nextAttemptAt === null) {
-          await ctx.db.patch("notifications", notification._id, {
-            status: "deadLetter",
-            attempts: attemptNumber,
-            nextAttemptAt: now,
-            lastError: deadLetterError(attemptNumber, failure),
-          });
-          deadLettered++;
-          bump(notification.organizationId, "deadLettered");
-          continue;
-        }
-        await ctx.db.patch("notifications", notification._id, {
-          attempts: attemptNumber,
-          nextAttemptAt,
-          lastError: failure,
-        });
-        trackNextWake(nextAttemptAt);
-        retried++;
-        bump(notification.organizationId, "retried");
-      }
-    }
+    recordOutcome(notification.organizationId, result.outcome);
+    if (result.nextWakeAt !== undefined) trackNextWake(result.nextWakeAt);
   }
   for (const [organizationId, counts] of byOrg) {
     await writeAudit(ctx, {
@@ -1263,7 +1361,12 @@ export async function deliverDueNotifications(
     }
     const hasMore =
       due.length === limit &&
-      sent + retried + deadLettered + cancelled + deferred > 0;
+      totals.sent +
+        totals.retried +
+        totals.deadLettered +
+        totals.cancelled +
+        totals.deferred >
+        0;
     if (hasMore) {
       await ctx.scheduler.runAfter(
         CONTINUATION_DELAY_MS,
@@ -1274,11 +1377,7 @@ export async function deliverDueNotifications(
   }
   return {
     processed: due.length,
-    sent,
-    retried,
-    deadLettered,
-    cancelled,
-    deferred,
+    ...totals,
   };
 }
 
@@ -1612,35 +1711,6 @@ export interface ReconcileNotificationDeliveryStatusResult {
   terminal: boolean;
 }
 
-function providerStatusAuditAction(
-  status: NormalizedProviderEmailStatus,
-): string | undefined {
-  switch (status) {
-    case "failed":
-      return "notification.emailFailed";
-    case "bounced":
-      return "notification.emailBounced";
-    case "complained":
-      return "notification.emailComplained";
-    case "waiting":
-    case "queued":
-    case "sent":
-    case "delivery_delayed":
-    case "delivered":
-    case "cancelled":
-      return undefined;
-  }
-}
-
-function providerFailureMessage(status: ProviderEmailStatus): string | null {
-  if (status.status === "bounced") return "Email bounced";
-  if (status.status === "failed") {
-    const reason = status.errorMessage?.trim() ?? "";
-    return boundProviderError(redactProviderError(reason || "Email failed"));
-  }
-  return null;
-}
-
 async function applyReconciledProviderStatus(
   ctx: WriteDbCtx,
   delivery: Doc<"notificationDeliveries">,
@@ -1650,7 +1720,6 @@ async function applyReconciledProviderStatus(
   now: number,
 ): Promise<ReconcileNotificationDeliveryStatusResult> {
   if (shouldUpdate) {
-    const failure = providerFailureMessage(status);
     // An advancing outcome resets the miss counter: terminal statuses are
     // done (parked), non-terminal progress is rechecked in 7 days.
     const aging = {
@@ -1663,31 +1732,16 @@ async function applyReconciledProviderStatus(
             PROVIDER_RECONCILE_PARKED_AT,
           ),
     };
-    if (failure !== null) {
-      await ctx.db.patch("notificationDeliveries", delivery._id, {
-        status: "failed",
-        error: failure,
+    await applyProviderStatusUpdate(
+      ctx,
+      delivery,
+      {
         providerStatus: status.status,
         providerStatusUpdatedAt: now,
-        ...aging,
-      });
-    } else {
-      await ctx.db.patch("notificationDeliveries", delivery._id, {
-        providerStatus: status.status,
-        providerStatusUpdatedAt: now,
-        ...aging,
-      });
-    }
-    const auditAction = providerStatusAuditAction(status.status);
-    if (auditAction !== undefined) {
-      await writeAudit(ctx, {
-        organizationId: delivery.organizationId,
-        action: auditAction,
-        targetType: "notificationDelivery",
-        targetId: String(delivery._id),
-        details: `providerStatus=${status.status}`,
-      });
-    }
+        failure: providerFailureMessage(status),
+      },
+      aging,
+    );
   } else if (!hasTerminalProviderStatus(delivery.providerStatus)) {
     // Equal/lower-rank provider status: a miss. Back off (and eventually
     // mark done) instead of leaving the row due on every daily sweep.
@@ -1792,23 +1846,12 @@ function isProviderReconciliationCandidate(
   delivery: Doc<"notificationDeliveries">,
   now: number,
 ): boolean {
-  if (delivery.provider !== EMAIL_PROVIDER) return false;
-  if (
-    delivery.providerMessageId === undefined ||
-    delivery.providerMessageId.length === 0
-  ) {
-    return false;
-  }
-  if (delivery.providerReconcileDone === true) return false;
-  if (hasTerminalProviderStatus(delivery.providerStatus)) return false;
+  if (isPermanentlyIneligibleForReconciliation(delivery)) return false;
   // Legacy rows (undefined nextProviderReconcileAt) are treated as due.
-  if (
-    delivery.nextProviderReconcileAt !== undefined &&
-    delivery.nextProviderReconcileAt > now
-  ) {
-    return false;
-  }
-  return true;
+  return (
+    delivery.nextProviderReconcileAt === undefined ||
+    delivery.nextProviderReconcileAt <= now
+  );
 }
 
 /**

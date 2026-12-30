@@ -6,7 +6,7 @@
 //
 // Cross-domain callers should use the documented exports here instead of
 // reading or writing `fileRecords` directly: getFileRecordById,
-// getFileRecordByStorageId, getEligibleStorageUrl, listFileRecordsByIds,
+// getFileRecordByStorageId, getEligibleStorageUrl,
 // listFileRecordsByStorageId,
 // resolveUploadMetadata, validateUploadMetadata, applyFileModeration,
 // setFileModeration, moderateFileRecord, claimGatewayFiles,
@@ -16,7 +16,6 @@
 // refcount (`fileClaims`) and `resolveFileRef*` work lives in ./claims.ts;
 // storage-id claims route through its claimGatewayFileIds helper.
 import { ConvexError } from "convex/values";
-import OpenAI from "openai";
 import { sniffMimeType } from "../../../shared/media";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -27,6 +26,7 @@ import { writeAudit } from "../../lib/audit";
 import type { Actor } from "../../lib/authz";
 import { assertBoundedRows } from "../../lib/boundedRows";
 import { getOpenAiConfig } from "../../lib/config";
+import { compareByCreationAsc } from "../../lib/invariants";
 import {
   assertFileModerationTransition,
   type FileModerationStatus,
@@ -34,14 +34,25 @@ import {
   isModerationAttemptExhausted,
   MODERATION_LEASE_MS,
 } from "../../lib/moderationState";
-import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
 import {
+  safeErrorMessage,
+  sanitizeProviderErrorMessage,
+} from "../../lib/providers/errors";
+import {
+  getOpenAiClient,
   type ModerationInput,
   moderateInputs,
 } from "../../lib/providers/openai";
 import { truncateUtf16Safe } from "../../lib/text";
 import { isFileEligible } from "../moderationPolicy";
 import { claimGatewayFileIds, isFileStorageResolvable } from "./claims";
+import {
+  classifyStorageSiblings,
+  FILE_RECORDS_FOR_STORAGE_LABEL,
+  isFlaggedFileRecord,
+  loadStorageSiblings,
+  MAX_FILE_RECORDS_PER_STORAGE,
+} from "./storage";
 
 const GATEWAY_PURGE_GRACE_MS = 24 * 3600_000;
 const STALE_FLAGGED_RETENTION_MS = 30 * 86_400_000;
@@ -51,9 +62,7 @@ const MODERATION_SNIFF_SAMPLE_BYTES = 64 * 1024;
 const MAX_MODERATION_TEXT_SAMPLE_BYTES = 40_000;
 const MAX_MODERATION_TEXT_SAMPLE_CHARS = 10_000;
 const MAX_AUDIT_DETAILS_LENGTH = 300;
-const MAX_FILE_RECORDS_PER_STORAGE = 200;
 const MAX_FILE_STATUS_IDS = 500;
-const FILE_RECORDS_FOR_STORAGE_LABEL = "File records for storage blob";
 const MAX_SAFE_LOG_ERROR_LENGTH = 200;
 const GENERIC_TEXT_MIMES = new Set(["text/plain", "application/json"]);
 // Allowed types whose bytes are plain text and therefore sniff as text/plain
@@ -72,19 +81,6 @@ type TrackUploadCtx = MutationCtx;
 type ModerationApplyCtx = Pick<MutationCtx, "db" | "storage">;
 type PurgeCtx = Pick<MutationCtx, "db" | "storage">;
 type FileUrlReadCtx = Pick<QueryCtx, "db" | "storage">;
-
-function compareIds(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
-}
-
-function compareRecords(
-  a: Pick<Doc<"fileRecords">, "_id" | "_creationTime">,
-  b: Pick<Doc<"fileRecords">, "_id" | "_creationTime">,
-): number {
-  return a._creationTime - b._creationTime || compareIds(a._id, b._id);
-}
 
 function hasControlChars(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
@@ -108,32 +104,6 @@ function canAccessRecord(actor: Actor, record: Doc<"fileRecords">): boolean {
     return true;
   }
   return false;
-}
-
-/**
- * Convert an arbitrary caught error into a bounded, redacted log string.
- * Never logs raw error objects (which may carry provider bodies or secrets).
- */
-function safeLogError(error: unknown): string {
-  let value: unknown = "Unexpected error";
-  let fallback = "Unexpected error";
-  if (error instanceof Error) {
-    value = error.message;
-    fallback = error.name || "Error";
-  } else if (typeof error === "string") {
-    value = error;
-    fallback = "Unknown error";
-  } else if (typeof error === "object" && error !== null) {
-    const message = (error as { message?: unknown }).message;
-    if (typeof message === "string") {
-      value = message;
-      fallback = "Error";
-    }
-  }
-  return sanitizeProviderErrorMessage(value, {
-    fallback,
-    maxLength: MAX_SAFE_LOG_ERROR_LENGTH,
-  });
 }
 
 /**
@@ -192,35 +162,10 @@ export async function getEligibleStorageUrl(
 ): Promise<string | null> {
   const storageId = args.storageId;
   if (!storageId) return null;
-  const records = await ctx.db
-    .query("fileRecords")
-    .withIndex("by_storage", (q) => q.eq("storageId", storageId))
-    .take(MAX_FILE_RECORDS_PER_STORAGE + 1);
-  if (records.length === 0 || records.length > MAX_FILE_RECORDS_PER_STORAGE) {
-    return null;
-  }
-  if (records.some((record) => !isFileEligible(record))) return null;
+  const records = await loadStorageSiblings(ctx, storageId);
+  if (records === null) return null;
+  if (!classifyStorageSiblings(records).allEligible) return null;
   return await ctx.storage.getUrl(storageId);
-}
-
-/**
- * Load existing file records for the given ids in deduped input order,
- * omitting missing rows. Cross-domain callers should use this helper instead
- * of reading the `fileRecords` table directly.
- */
-export async function listFileRecordsByIds(
-  ctx: DbCtx,
-  fileIds: ReadonlyArray<Id<"fileRecords">>,
-): Promise<Array<Doc<"fileRecords">>> {
-  const seen = new Set<Id<"fileRecords">>();
-  const out: Array<Doc<"fileRecords">> = [];
-  for (const fileId of fileIds) {
-    if (seen.has(fileId)) continue;
-    seen.add(fileId);
-    const record = await ctx.db.get("fileRecords", fileId);
-    if (record) out.push(record);
-  }
-  return out;
 }
 
 /**
@@ -242,7 +187,7 @@ export async function listFileRecordsByStorageId(
     MAX_FILE_RECORDS_PER_STORAGE,
     FILE_RECORDS_FOR_STORAGE_LABEL,
   );
-  return [...rows].sort(compareRecords);
+  return [...rows].sort(compareByCreationAsc);
 }
 
 /**
@@ -265,10 +210,7 @@ async function blobHasLiveOwnerElsewhere(
     FILE_RECORDS_FOR_STORAGE_LABEL,
   );
   return rows.some(
-    (r) =>
-      r._id !== excludeFileId &&
-      r.status !== "flagged" &&
-      r.moderationStatus !== "flagged",
+    (record) => record._id !== excludeFileId && !isFlaggedFileRecord(record),
   );
 }
 
@@ -281,40 +223,78 @@ function canonicalMimeType(raw: string | null | undefined): string {
   return (raw.split(";")[0] ?? "").trim().toLowerCase();
 }
 
+const UPLOAD_VALIDATION_ERROR_CODE = "upload-validation";
+
+/** Typed rejection for client/metadata validation failures on untracked blobs. */
+class UploadValidationError extends ConvexError<{
+  code: typeof UPLOAD_VALIDATION_ERROR_CODE;
+  message: string;
+}> {
+  constructor(message: string) {
+    super({ code: UPLOAD_VALIDATION_ERROR_CODE, message });
+    this.name = "UploadValidationError";
+    this.message = message;
+  }
+}
+
+function isUploadValidationError(
+  error: unknown,
+): error is UploadValidationError {
+  if (error instanceof UploadValidationError) return true;
+  if (!(error instanceof ConvexError)) return false;
+  const data: unknown = error.data;
+  return (
+    typeof data === "object" &&
+    data !== null &&
+    "code" in data &&
+    (data as { code?: unknown }).code === UPLOAD_VALIDATION_ERROR_CODE
+  );
+}
+
 function validateOriginalName(originalName: string): void {
   if (originalName.trim().length === 0) {
-    throw new ConvexError("originalName must be a non-empty string");
+    throw new UploadValidationError("originalName must be a non-empty string");
   }
   if (Array.from(originalName).length > MAX_ORIGINAL_NAME_LENGTH) {
-    throw new ConvexError(
+    throw new UploadValidationError(
       `originalName must be at most ${MAX_ORIGINAL_NAME_LENGTH} characters`,
     );
   }
   if (hasControlChars(originalName)) {
-    throw new ConvexError("originalName must not contain control characters");
+    throw new UploadValidationError(
+      "originalName must not contain control characters",
+    );
   }
 }
 
 function validateClientTypeHint(type: string | undefined): void {
   if (type === undefined) return;
   if (type.length > MAX_CLIENT_TYPE_LENGTH) {
-    throw new ConvexError(
+    throw new UploadValidationError(
       `type must be at most ${MAX_CLIENT_TYPE_LENGTH} characters`,
     );
   }
   if (hasControlChars(type)) {
-    throw new ConvexError("type must not contain control characters");
+    throw new UploadValidationError("type must not contain control characters");
   }
 }
 
 function validateClientSizeHint(size: number | undefined): void {
   if (size === undefined) return;
   if (!Number.isSafeInteger(size) || size <= 0) {
-    throw new ConvexError("File size must be a positive safe integer.");
+    throw new UploadValidationError(
+      "File size must be a positive safe integer.",
+    );
   }
   if (size > MAX_FILE_SIZE_BYTES) {
-    throw new ConvexError("File exceeds the 100 MB limit.");
+    throw new UploadValidationError("File exceeds the 100 MB limit.");
   }
+}
+
+function validateUploadInputs(args: TrackUploadArgs): void {
+  validateOriginalName(args.originalName);
+  validateClientTypeHint(args.type);
+  validateClientSizeHint(args.size);
 }
 
 /** Authoritative storage metadata resolved for an upload. */
@@ -350,7 +330,7 @@ export async function resolveUploadMetadata(
       : null;
   }
   try {
-    // eslint-disable-next-line @typescript-eslint/no-deprecated -- intentional production getMetadata probe with _storage fallback (tested in test/files-review.test.ts)
+    // eslint-disable-next-line @typescript-eslint/no-deprecated -- intentional production getMetadata probe with _storage fallback under convex-test
     const metadata = await ctx.storage.getMetadata(storageId);
     if (!metadata) return null;
     return {
@@ -359,7 +339,12 @@ export async function resolveUploadMetadata(
     };
   } catch (error) {
     if (!isConvexTestUnsupportedMetadataError(error)) {
-      console.error("Gateway metadata lookup failed:", safeLogError(error));
+      console.error(
+        "Gateway metadata lookup failed:",
+        sanitizeProviderErrorMessage(safeErrorMessage(error), {
+          maxLength: MAX_SAFE_LOG_ERROR_LENGTH,
+        }),
+      );
       throw new ConvexError("Unable to verify uploaded file metadata.");
     }
     const doc = await ctx.db.system.get("_storage", storageId);
@@ -381,28 +366,52 @@ export function validateUploadMetadata(metadata: UploadFileMetadata): {
 } {
   const size = metadata.size;
   if (!Number.isSafeInteger(size) || size <= 0) {
-    throw new ConvexError("Uploaded file size is invalid.");
+    throw new UploadValidationError("Uploaded file size is invalid.");
   }
   if (size > MAX_FILE_SIZE_BYTES) {
-    throw new ConvexError("File exceeds the 100 MB limit.");
+    throw new UploadValidationError("File exceeds the 100 MB limit.");
   }
   const mimeType = canonicalMimeType(metadata.contentType);
   if (!mimeType) {
-    throw new ConvexError("Uploaded file content type could not be verified.");
+    throw new UploadValidationError(
+      "Uploaded file content type could not be verified.",
+    );
   }
   if (mimeType.length > MAX_CLIENT_TYPE_LENGTH) {
-    throw new ConvexError("Uploaded file content type is invalid.");
+    throw new UploadValidationError("Uploaded file content type is invalid.");
   }
   if (!ALLOWED_MIME_TYPES.has(mimeType)) {
-    throw new ConvexError(`File type not allowed: ${mimeType}`);
+    throw new UploadValidationError(`File type not allowed: ${mimeType}`);
   }
   return { size, mimeType };
 }
 
+function requireValidUploadMetadata(metadata: UploadFileMetadata | null): {
+  size: number;
+  mimeType: string;
+} {
+  if (!metadata) {
+    throw new UploadValidationError("Uploaded file not found in storage.");
+  }
+  return validateUploadMetadata(metadata);
+}
+
+function findOwnPendingUpload(
+  records: ReadonlyArray<Doc<"fileRecords">>,
+  actorProfileId: Id<"userProfile">,
+): Doc<"fileRecords"> | null {
+  return (
+    records.find(
+      (record) =>
+        record.uploadedBy === actorProfileId && record.status === "pending",
+    ) ?? null
+  );
+}
+
 // Rejected-upload cleanup is durable and two-phase (see `trackUploadAction`):
 // mutations roll back storage mutations when they throw, so the in-mutation
-// delete this helper used to perform could never persist. Phase 1 commits an
-// `uploadIntents` row in its own mutation; phase 2 (the action) deletes the
+// delete this helper used to perform could never persist. The intent mutation
+// commits an `uploadIntents` row in its own transaction; the action then deletes the
 // rejected blob outside any throwing transaction and resolves the intent. A
 // blind `_storage` sweep is unsafe because direct storage references exist
 // outside `fileRecords`, so the purge only ever deletes blobs owned by a
@@ -417,7 +426,7 @@ export interface BeginUploadIntentResult {
 }
 
 /**
- * Phase 1 of trackUpload: record (or reuse) the pending upload intent for
+ * First step of trackUpload: record (or reuse) the pending upload intent for
  * `(storageId, uploadedBy)`. Runs in its own mutation so the row commits
  * before the action validates anything. Idempotent: a retry for the same
  * blob+uploader returns the existing intent whatever its status (the action
@@ -532,7 +541,7 @@ export interface InsertTrackedUploadArgs extends TrackUploadArgs {
 }
 
 /**
- * Phase 2 insert (mutation): the historical trackUpload body minus blob
+ * Second-phase insert (mutation): the historical trackUpload body minus blob
  * deletion. Enforces one record per blob (same-uploader pending retries
  * return the existing record; any other duplicate is rejected), re-validates
  * filename/type/size hints and authoritative server metadata, inserts the
@@ -558,8 +567,9 @@ export async function insertTrackedUpload(
     FILE_RECORDS_FOR_STORAGE_LABEL,
   );
   if (existingRecords.length > 0) {
-    const ownPending = existingRecords.find(
-      (r) => r.uploadedBy === args.actorProfileId && r.status === "pending",
+    const ownPending = findOwnPendingUpload(
+      existingRecords,
+      args.actorProfileId,
     );
     if (ownPending) {
       if (args.intentId !== undefined) {
@@ -577,17 +587,13 @@ export async function insertTrackedUpload(
     throw new ConvexError("This uploaded file is already tracked");
   }
 
-  validateOriginalName(args.originalName);
-  validateClientTypeHint(args.type);
-  validateClientSizeHint(args.size);
+  validateUploadInputs(args);
 
   // Server metadata is authoritative in production. Never fall back to
   // client-reported size/type on errors, missing metadata, or null types.
-  const metadata = await resolveUploadMetadata(ctx, args.upload);
-  if (!metadata) {
-    throw new ConvexError("Uploaded file not found in storage.");
-  }
-  const validated = validateUploadMetadata(metadata);
+  const validated = requireValidUploadMetadata(
+    await resolveUploadMetadata(ctx, args.upload),
+  );
 
   const fileId = await ctx.db.insert("fileRecords", {
     organizationId: args.organizationId,
@@ -637,18 +643,6 @@ function errorMessageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Validation messages that mean "this untracked blob must be cleaned up". */
-function isUploadValidationMessage(message: string): boolean {
-  return (
-    message.startsWith("originalName must") ||
-    message.startsWith("type must") ||
-    message.startsWith("File size must") ||
-    message.startsWith("File exceeds") ||
-    message.startsWith("Uploaded file") ||
-    message.startsWith("File type not allowed")
-  );
-}
-
 /**
  * Best-effort intent resolution from the action. A failed resolve leaves the
  * intent `pending`, so the purge sweep retries cleanup after the grace
@@ -667,7 +661,9 @@ async function resolveIntentFromAction(
     console.error(
       "Failed to resolve upload intent:",
       args.intentId,
-      safeLogError(error),
+      sanitizeProviderErrorMessage(safeErrorMessage(error), {
+        maxLength: MAX_SAFE_LOG_ERROR_LENGTH,
+      }),
     );
   }
 }
@@ -702,7 +698,9 @@ async function rejectUploadFromAction(
       console.error(
         "Failed to clean up rejected upload:",
         args.storageId,
-        safeLogError(error),
+        sanitizeProviderErrorMessage(safeErrorMessage(error), {
+          maxLength: MAX_SAFE_LOG_ERROR_LENGTH,
+        }),
       );
       return;
     }
@@ -717,8 +715,8 @@ async function rejectUploadFromAction(
 /**
  * Two-phase trackUpload (public action endpoint):
  * 1. Commit an upload intent (mutation, idempotent per blob+uploader).
- * 2. Short-circuit dedup/already-tracked exactly as the old mutation did
- *    (before any validation or deletion; already-tracked never deletes).
+ * 2. Short-circuit dedup/already-tracked before any validation or deletion;
+ *    already-tracked never deletes.
  * 3. Validate name/hints and authoritative metadata purely (metadata via an
  *    internal query, since actions have no db/`_storage` fallback). On
  *    validation failure, delete the untracked blob from the action — which
@@ -753,8 +751,9 @@ export async function trackUploadAction(
     { storageId: args.upload },
   );
   if (existingRecords.length > 0) {
-    const ownPending = existingRecords.find(
-      (r) => r.uploadedBy === args.actorProfileId && r.status === "pending",
+    const ownPending = findOwnPendingUpload(
+      existingRecords,
+      args.actorProfileId,
     );
     if (ownPending) {
       await resolveIntentFromAction(ctx, {
@@ -781,37 +780,30 @@ export async function trackUploadAction(
   }
 
   try {
-    validateOriginalName(args.originalName);
-    validateClientTypeHint(args.type);
-    validateClientSizeHint(args.size);
-    const metadata = await ctx.runQuery(
-      internal.filesGateway.files.resolveUploadMetadataInternal,
-      { storageId: args.upload },
+    validateUploadInputs(args);
+    requireValidUploadMetadata(
+      await ctx.runQuery(
+        internal.filesGateway.files.resolveUploadMetadataInternal,
+        { storageId: args.upload },
+      ),
     );
-    if (!metadata) {
-      throw new ConvexError("Uploaded file not found in storage.");
-    }
-    validateUploadMetadata(metadata);
   } catch (error) {
     const message = errorMessageOf(error);
     // Missing blob: nothing to delete. Unverifiable metadata (transient
-    // backend failure): leave the intent pending for the sweep, exactly as
-    // the old mutation left the blob untouched on lookup failure.
-    if (
-      message !== "Uploaded file not found in storage." &&
-      message !== "Unable to verify uploaded file metadata."
-    ) {
+    // backend failure): leave the intent pending for the sweep so the blob
+    // stays untouched on lookup failure.
+    if (message === "Uploaded file not found in storage.") {
+      await resolveIntentFromAction(ctx, {
+        intentId: intent.intentId,
+        status: "rejected",
+        failureReason: message,
+      });
+    } else if (isUploadValidationError(error)) {
       await rejectUploadFromAction(ctx, {
         intentId: intent.intentId,
         storageId: args.upload,
         error,
         deleteBlob: true,
-      });
-    } else if (message === "Uploaded file not found in storage.") {
-      await resolveIntentFromAction(ctx, {
-        intentId: intent.intentId,
-        status: "rejected",
-        failureReason: message,
       });
     }
     throw error;
@@ -841,7 +833,7 @@ export async function trackUploadAction(
         status: "rejected",
         failureReason: "This uploaded file is already tracked",
       });
-    } else if (isUploadValidationMessage(message)) {
+    } else if (isUploadValidationError(error)) {
       await rejectUploadFromAction(ctx, {
         intentId: intent.intentId,
         storageId: args.upload,
@@ -882,23 +874,17 @@ export async function getFileUrl(
   if (!isFileEligible(record)) {
     throw new ConvexError("File is not available yet (moderation incomplete).");
   }
-  const siblings = await ctx.db
-    .query("fileRecords")
-    .withIndex("by_storage", (q) => q.eq("storageId", record.storageId))
-    .take(MAX_FILE_RECORDS_PER_STORAGE + 1);
-  if (siblings.length > MAX_FILE_RECORDS_PER_STORAGE) {
+  const siblings = await loadStorageSiblings(ctx, record.storageId);
+  if (siblings === null) {
     throw new ConvexError("File is not available yet (moderation incomplete).");
   }
-  if (
-    siblings.some(
-      (s) => s.status === "flagged" || s.moderationStatus === "flagged",
-    )
-  ) {
+  const siblingStatus = classifyStorageSiblings(siblings);
+  if (siblingStatus.hasFlagged) {
     throw new ConvexError(
       "This file was removed for violating content policies.",
     );
   }
-  if (siblings.some((s) => !isFileEligible(s))) {
+  if (siblingStatus.hasIneligible) {
     throw new ConvexError("File is not available yet (moderation incomplete).");
   }
   return await ctx.storage.getUrl(record.storageId);
@@ -1195,20 +1181,6 @@ export async function setFileModeration(
   );
 }
 
-let openaiClient: OpenAI | null = null;
-let openaiClientKey: string | undefined;
-function getOpenAI(): OpenAI {
-  const { apiKey } = getOpenAiConfig();
-  if (!apiKey) {
-    throw new Error("OPENAI_API_KEY is not configured");
-  }
-  if (!openaiClient || openaiClientKey !== apiKey) {
-    openaiClient = new OpenAI({ apiKey });
-    openaiClientKey = apiKey;
-  }
-  return openaiClient;
-}
-
 type ModerationMode = "text" | "image" | "filename";
 
 export interface ModerationContentPlan {
@@ -1422,8 +1394,12 @@ async function evaluateFileModeration(
   // Single provider attempt per durable action invocation: the queue/worker
   // scheduler owns retries/backoff across attempts; the adapter validates/
   // normalizes the complete response and sanitizes provider errors.
+  const { apiKey } = getOpenAiConfig();
+  if (!apiKey) {
+    throw new Error("OPENAI_API_KEY is not configured");
+  }
   const aggregated = await moderateInputs(items, {
-    client: getOpenAI(),
+    client: getOpenAiClient(apiKey),
     maxAttempts: 1,
   });
   return {
@@ -1431,6 +1407,16 @@ async function evaluateFileModeration(
     flagged: aggregated.flagged,
     categories: aggregated.categories.join(", "),
   };
+}
+
+export type FileModerationTaskStatus = Doc<"moderationTasks">["status"];
+
+/** Outcome of a single durable task-mode file moderation attempt. */
+export interface FileModerationTaskOutcome {
+  processed: boolean;
+  status: FileModerationTaskStatus | "skipped";
+  flagged?: boolean;
+  error?: string;
 }
 
 async function recordFileTaskFailure(
@@ -1442,9 +1428,9 @@ async function recordFileTaskFailure(
     permanent?: boolean;
     failureCategory: string;
   },
-): Promise<void> {
+): Promise<{ attempts: number; status: FileModerationTaskStatus } | null> {
   try {
-    await ctx.runMutation(
+    return await ctx.runMutation(
       internal.content.moderationQueue.recordModerationFailure,
       {
         taskId: args.taskId,
@@ -1457,10 +1443,18 @@ async function recordFileTaskFailure(
   } catch (recordError) {
     console.error(
       "Gateway moderation failure record failed:",
-      safeLogError(recordError),
+      sanitizeProviderErrorMessage(safeErrorMessage(recordError), {
+        maxLength: MAX_SAFE_LOG_ERROR_LENGTH,
+      }),
     );
+    return null;
   }
 }
+
+const FILE_TASK_SKIPPED: FileModerationTaskOutcome = {
+  processed: false,
+  status: "skipped",
+};
 
 /**
  * Durable task-mode file moderation worker: claims the shared moderationTasks
@@ -1471,8 +1465,8 @@ async function recordFileTaskFailure(
  */
 async function moderateFileRecordTask(
   ctx: ActionCtx,
-  args: { fileId: Id<"fileRecords">; taskId: Id<"moderationTasks"> },
-): Promise<void> {
+  args: { fileId: string; taskId: Id<"moderationTasks"> },
+): Promise<FileModerationTaskOutcome> {
   const claim = await ctx.runMutation(
     internal.content.moderationQueue.claimModerationTask,
     {
@@ -1481,36 +1475,45 @@ async function moderateFileRecordTask(
       leaseMs: MODERATION_LEASE_MS,
     },
   );
-  if (!claim.claimed) return;
+  if (!claim.claimed) return FILE_TASK_SKIPPED;
   const task = claim.task;
-  if (task.targetType !== "fileRecord" || task.targetId !== args.fileId) {
-    return;
+  const fileId = claim.fileRecordTargetId;
+  if (
+    task.targetType !== "fileRecord" ||
+    task.targetId !== args.fileId ||
+    fileId === undefined
+  ) {
+    return FILE_TASK_SKIPPED;
   }
   const record = await ctx.runQuery(
     internal.filesGateway.files.getRecordInternal,
-    { fileId: args.fileId },
+    { fileId },
   );
   if (!record) {
-    await recordFileTaskFailure(ctx, {
+    const failure = await recordFileTaskFailure(ctx, {
       taskId: args.taskId,
       leaseUntil: claim.leaseUntil,
       error: "Gateway moderation target not found",
       permanent: true,
       failureCategory: "moderation-unavailable",
     });
-    return;
+    return failure === null
+      ? FILE_TASK_SKIPPED
+      : { processed: true, status: failure.status, flagged: false };
   }
   if (record.moderatedAt || record.moderationStatus !== "pending") {
     // Stale internal task after a manual/staff verdict: settle without
     // overwriting the target's moderation outcome.
-    await ctx.runMutation(
+    const abandoned = await ctx.runMutation(
       internal.content.moderationQueue.abandonModerationTask,
       {
         taskId: args.taskId,
         leaseUntil: claim.leaseUntil,
       },
     );
-    return;
+    return abandoned.abandoned
+      ? { processed: true, status: "superseded", flagged: false }
+      : FILE_TASK_SKIPPED;
   }
   if (!getOpenAiConfig().apiKey) {
     await ctx.runMutation(
@@ -1520,7 +1523,7 @@ async function moderateFileRecordTask(
         leaseUntil: claim.leaseUntil,
       },
     );
-    return;
+    return { processed: true, status: "skipped", flagged: false };
   }
   try {
     const evaluated = await evaluateFileModeration(ctx, record);
@@ -1534,30 +1537,55 @@ async function moderateFileRecordTask(
         mimeType: evaluated.effectiveMime,
       },
     );
+    const status = evaluated.flagged ? "flagged" : "clean";
+    return { processed: true, status, flagged: evaluated.flagged };
   } catch (error) {
     if (error instanceof PermanentModerationError) {
       console.error(
         "Gateway moderation rejected file content:",
         record._id,
-        safeLogError(error),
+        sanitizeProviderErrorMessage(safeErrorMessage(error), {
+          maxLength: MAX_SAFE_LOG_ERROR_LENGTH,
+        }),
       );
-      await recordFileTaskFailure(ctx, {
+      const failure = await recordFileTaskFailure(ctx, {
         taskId: args.taskId,
         leaseUntil: claim.leaseUntil,
         error: error.message,
         permanent: true,
         failureCategory: error.category,
       });
-      return;
+      return failure === null
+        ? FILE_TASK_SKIPPED
+        : { processed: true, status: failure.status, flagged: false };
     }
-    console.error("Gateway moderation failed:", safeLogError(error));
-    await recordFileTaskFailure(ctx, {
+    console.error(
+      "Gateway moderation failed:",
+      sanitizeProviderErrorMessage(safeErrorMessage(error), {
+        maxLength: MAX_SAFE_LOG_ERROR_LENGTH,
+      }),
+    );
+    const failure = await recordFileTaskFailure(ctx, {
       taskId: args.taskId,
       leaseUntil: claim.leaseUntil,
       error: error instanceof Error ? error.message : String(error),
       failureCategory: "moderation-unavailable",
     });
+    return failure === null
+      ? FILE_TASK_SKIPPED
+      : { processed: true, status: failure.status, flagged: false };
   }
+}
+
+/**
+ * Run one durable file-moderation task attempt and report its outcome without
+ * requiring callers to re-read the task row.
+ */
+export async function runFileModerationTask(
+  ctx: ActionCtx,
+  args: { fileId: Id<"fileRecords"> | string; taskId: Id<"moderationTasks"> },
+): Promise<FileModerationTaskOutcome> {
+  return await moderateFileRecordTask(ctx, args);
 }
 
 /**
@@ -1657,7 +1685,9 @@ export async function moderateFileRecord(
       console.error(
         "Gateway moderation rejected file content:",
         record._id,
-        safeLogError(error),
+        sanitizeProviderErrorMessage(safeErrorMessage(error), {
+          maxLength: MAX_SAFE_LOG_ERROR_LENGTH,
+        }),
       );
       if (!(await isLegacyModerationStillCurrent(ctx, args.fileId))) return;
       await ctx.runMutation(
@@ -1670,7 +1700,12 @@ export async function moderateFileRecord(
       );
       return;
     }
-    console.error("Gateway moderation failed:", safeLogError(error));
+    console.error(
+      "Gateway moderation failed:",
+      sanitizeProviderErrorMessage(safeErrorMessage(error), {
+        maxLength: MAX_SAFE_LOG_ERROR_LENGTH,
+      }),
+    );
     if (!(await isLegacyModerationStillCurrent(ctx, args.fileId))) return;
     if (!isModerationAttemptExhausted(attempt + 1)) {
       const now = Date.now();
@@ -1733,7 +1768,9 @@ export async function purgeOrphanedFiles(
       console.error(
         "Gateway purge failed for record",
         record._id,
-        safeLogError(e),
+        sanitizeProviderErrorMessage(safeErrorMessage(e), {
+          maxLength: MAX_SAFE_LOG_ERROR_LENGTH,
+        }),
       );
     }
   }
@@ -1789,7 +1826,9 @@ export async function purgeOrphanedFiles(
       console.error(
         "Gateway upload-intent sweep failed for intent",
         intent._id,
-        safeLogError(e),
+        sanitizeProviderErrorMessage(safeErrorMessage(e), {
+          maxLength: MAX_SAFE_LOG_ERROR_LENGTH,
+        }),
       );
     }
   }

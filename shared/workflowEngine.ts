@@ -45,20 +45,24 @@ export interface WorkflowValidation {
   warnings: string[];
 }
 
-export function validateWorkflowDefinition(
+function validateIdentity(
   def: WorkflowDefinition,
-): WorkflowValidation {
-  const errors: string[] = [];
-  const warnings: string[] = [];
-  const stateSet = new Set(def.states);
-
+  stateSet: Set<string>,
+  errors: string[],
+): void {
   if (!def.id) errors.push("id must not be empty");
   if (def.states.length === 0) errors.push("states must not be empty");
   if (stateSet.size !== def.states.length)
     errors.push("states contain duplicates");
   if (!stateSet.has(def.initial))
     errors.push(`initial state '${def.initial}' is not in states`);
+}
 
+function validateTransitions(
+  def: WorkflowDefinition,
+  stateSet: Set<string>,
+  errors: string[],
+): void {
   for (const [from, targets] of Object.entries(def.transitions)) {
     if (!stateSet.has(from))
       errors.push(`transition source '${from}' is not a state`);
@@ -72,6 +76,13 @@ export function validateWorkflowDefinition(
       errors.push(`transition targets from '${from}' contain duplicates`);
     }
   }
+}
+
+function validateTerminalStates(
+  def: WorkflowDefinition,
+  stateSet: Set<string>,
+  errors: string[],
+): void {
   for (const s of def.terminalStates ?? []) {
     if (!stateSet.has(s)) errors.push(`terminal state '${s}' is not a state`);
     if (
@@ -81,9 +92,23 @@ export function validateWorkflowDefinition(
       errors.push(`terminal state '${s}' must not have outgoing transitions`);
     }
   }
+}
+
+function validatePaymentStates(
+  def: WorkflowDefinition,
+  stateSet: Set<string>,
+  errors: string[],
+): void {
   for (const s of def.paymentStates ?? []) {
     if (!stateSet.has(s)) errors.push(`payment state '${s}' is not a state`);
   }
+}
+
+function validateTransitionRules(
+  def: WorkflowDefinition,
+  stateSet: Set<string>,
+  errors: string[],
+): void {
   for (const [from, rules] of Object.entries(def.transitionRules ?? {})) {
     if (!stateSet.has(from))
       errors.push(`transitionRules source '${from}' is not a state`);
@@ -111,23 +136,51 @@ export function validateWorkflowDefinition(
       }
     }
   }
-  const checkEffectKey = (kind: string, key: string) => {
-    const parts = key.split("->");
-    if (parts.length !== 2 || !parts[0] || !parts[1]) {
-      errors.push(`${kind} key '${key}' must look like 'from->to'`);
-      return;
-    }
-    if (!stateSet.has(parts[0]))
-      errors.push(`${kind} key '${key}' source is not a state`);
-    if (!stateSet.has(parts[1]))
-      errors.push(`${kind} key '${key}' target is not a state`);
-  };
-  for (const key of Object.keys(def.effects ?? {}))
-    checkEffectKey("effects", key);
+}
+
+function validateStatePairKey(
+  kind: string,
+  key: string,
+  stateSet: Set<string>,
+  errors: string[],
+): void {
+  const parts = key.split("->");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    errors.push(`${kind} key '${key}' must look like 'from->to'`);
+    return;
+  }
+  if (!stateSet.has(parts[0]))
+    errors.push(`${kind} key '${key}' source is not a state`);
+  if (!stateSet.has(parts[1]))
+    errors.push(`${kind} key '${key}' target is not a state`);
+}
+
+function validateEffects(
+  def: WorkflowDefinition,
+  stateSet: Set<string>,
+  errors: string[],
+): void {
+  for (const key of Object.keys(def.effects ?? {})) {
+    validateStatePairKey("effects", key, stateSet, errors);
+  }
+}
+
+function validateCompensations(
+  def: WorkflowDefinition,
+  stateSet: Set<string>,
+  errors: string[],
+): void {
   for (const key of Object.keys(def.compensations ?? {})) {
     if (!stateSet.has(key))
       errors.push(`compensations key '${key}' is not a state`);
   }
+}
+
+function validateTimers(
+  def: WorkflowDefinition,
+  stateSet: Set<string>,
+  errors: string[],
+): void {
   for (const timer of def.timers ?? []) {
     if (!stateSet.has(timer.fromState)) {
       errors.push(`timer fromState '${timer.fromState}' is not a state`);
@@ -149,7 +202,12 @@ export function validateWorkflowDefinition(
       }
     }
   }
+}
 
+function collectWorkflowWarnings(
+  def: WorkflowDefinition,
+  warnings: string[],
+): void {
   const reachable = new Set(reachableStates(def, def.initial));
   for (const s of def.states) {
     if (!reachable.has(s))
@@ -166,6 +224,24 @@ export function validateWorkflowDefinition(
       );
     }
   }
+}
+
+export function validateWorkflowDefinition(
+  def: WorkflowDefinition,
+): WorkflowValidation {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const stateSet = new Set(def.states);
+
+  validateIdentity(def, stateSet, errors);
+  validateTransitions(def, stateSet, errors);
+  validateTerminalStates(def, stateSet, errors);
+  validatePaymentStates(def, stateSet, errors);
+  validateTransitionRules(def, stateSet, errors);
+  validateEffects(def, stateSet, errors);
+  validateCompensations(def, stateSet, errors);
+  validateTimers(def, stateSet, errors);
+  collectWorkflowWarnings(def, warnings);
 
   return { valid: errors.length === 0, errors, warnings };
 }
@@ -177,6 +253,21 @@ export function buildWorkflow(def: WorkflowDefinition): WorkflowDefinition {
     throw new Error(`Invalid workflow '${def.id}': ${v.errors.join("; ")}`);
   }
   return def;
+}
+
+function findRule(
+  rules: ReadonlyArray<TransitionRule> | undefined,
+  to: string,
+): TransitionRule | undefined {
+  return rules?.find((rule) => rule.to === to);
+}
+
+function isActorAllowed(
+  rule: TransitionRule,
+  actor: string | undefined,
+): boolean {
+  if (rule.actors === undefined) return true;
+  return actor !== undefined && rule.actors.includes(actor);
 }
 
 /**
@@ -192,10 +283,9 @@ export function canTransition(
 ): boolean {
   const rules = def.transitionRules?.[from];
   if (rules) {
-    const rule = rules.find((r) => r.to === to);
+    const rule = findRule(rules, to);
     if (!rule) return false;
-    if (rule.actors === undefined) return true;
-    return actor !== undefined && rule.actors.includes(actor);
+    return isActorAllowed(rule, actor);
   }
   return (def.transitions[from] ?? []).includes(to);
 }
@@ -232,12 +322,9 @@ export function evaluateTransition(
   });
   const rules = def.transitionRules?.[args.from];
   if (rules) {
-    const rule = rules.find((r) => r.to === args.to);
+    const rule = findRule(rules, args.to);
     if (!rule) return denied(["unknown-transition"]);
-    if (
-      rule.actors !== undefined &&
-      (args.actor === undefined || !rule.actors.includes(args.actor))
-    ) {
+    if (!isActorAllowed(rule, args.actor)) {
       return denied(["actor-not-allowed"]);
     }
     if (rule.guard !== undefined && args.guards?.[rule.guard] !== true) {
@@ -302,7 +389,8 @@ export function reachableStates(
   const seen = new Set<string>([from]);
   const queue = [from];
   while (queue.length > 0) {
-    const cur = queue.shift() as string;
+    const cur = queue.shift();
+    if (cur === undefined) break;
     for (const next of def.transitions[cur] ?? []) {
       if (!seen.has(next)) {
         seen.add(next);

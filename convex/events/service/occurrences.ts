@@ -1,5 +1,5 @@
-// Phase 2 events domain service: owns occurrences and eventSeries table
-// access, recurring materialization, resource/material capacity validation,
+// Events domain service: owns occurrences and eventSeries table access,
+// recurring materialization, resource/material capacity validation,
 // rescheduling with eager booking-line moves, cancellation/completion
 // cascades, public visibility gating, and audit/outbox writes.
 //
@@ -16,6 +16,7 @@ import {
   type QuantifiedWindow,
 } from "../../../shared/availability";
 import { deriveStockStatus } from "../../../shared/ledger";
+import { MAX_WINDOW_DURATION_MS, MS_PER_DAY } from "../../../shared/primitives";
 import type { RecurrenceRule } from "../../../shared/schedule";
 import { expandRecurrenceZoned } from "../../../shared/zonedTime";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -35,9 +36,14 @@ import {
   MAX_DATE_MS,
   resolveScanLimit,
   resolveSortOrder,
+  sliceLookaheadPage,
 } from "../../lib/invariants";
 import { isModerationVisible } from "../../lib/moderationState";
-import { decodeJsonCursorObject } from "../../lib/pagination";
+import {
+  decodeCursorTimeFields,
+  decodeJsonCursorObject,
+  encodeCursorTimeFields,
+} from "../../lib/pagination";
 import {
   cancelNotificationsForAggregate,
   cancelRemindersForAggregate,
@@ -51,9 +57,8 @@ import {
   recountAndPromote,
 } from "./registrations";
 
-const DAY_MS = 86_400_000;
-const DEFAULT_HORIZON_MS = 366 * DAY_MS;
-const MAX_OCCURRENCE_DURATION_MS = 31 * DAY_MS;
+const DEFAULT_HORIZON_MS = 366 * MS_PER_DAY;
+const MAX_OCCURRENCE_DURATION_MS = MAX_WINDOW_DURATION_MS;
 const MAX_CAPACITY_SCAN = 1000;
 /** Bounded look-ahead scan cap for `listUpcomingOccurrences` (500+1). */
 const MAX_UPCOMING_OCCURRENCE_SCAN = 500;
@@ -91,10 +96,6 @@ function validateOccurrenceRange(
 type DbCtx = Pick<MutationCtx, "db">;
 type SchedulerCtx = Pick<MutationCtx, "db" | "scheduler">;
 type ReadCtx = Pick<QueryCtx, "db">;
-
-function assertOptionalRange(value: number | undefined, field: string): void {
-  if (value !== undefined) assertEpochMs(value, field);
-}
 
 function assertOccurrenceWindow(startsAt: number, endsAt: number): void {
   assertEpochMs(startsAt, "startsAt");
@@ -183,7 +184,7 @@ async function tryBookingLineWindowsForResource(
   const activeLines = await listActiveBookingLinesForResourceWindow(ctx, {
     organizationId: args.organizationId,
     resourceId: args.resourceId,
-    rangeStart: args.window.startTime - 32 * DAY_MS,
+    rangeStart: args.window.startTime - 32 * MS_PER_DAY,
     rangeEndExclusive: args.window.endTime,
     excludeLineIds: args.excludeLineIds,
     limit: MAX_CAPACITY_SCAN,
@@ -249,6 +250,58 @@ async function bookingLineWindowsForResource(
   return result.windows;
 }
 
+async function queryOverlappingOccurrenceRows(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    organizationId: Id<"organizations">;
+    rangeStart: number;
+    rangeEnd: number;
+  },
+): Promise<{ rows: Array<Doc<"occurrences">>; truncated: boolean }> {
+  const raw = await ctx.db
+    .query("occurrences")
+    .withIndex("by_org_start", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .gte("startsAt", args.rangeStart - 32 * MS_PER_DAY)
+        .lt("startsAt", args.rangeEnd),
+    )
+    .take(MAX_CAPACITY_SCAN + 1);
+  return sliceLookaheadPage(raw, MAX_CAPACITY_SCAN);
+}
+
+async function loadOverlappingScheduledOccurrences(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    organizationId: Id<"organizations">;
+    rangeStart: number;
+    rangeEnd: number;
+    resourceId: Id<"catalogResources">;
+    excludeOccurrenceId?: Id<"occurrences">;
+  },
+): Promise<QuantifiedWindow[]> {
+  const scan = await queryOverlappingOccurrenceRows(ctx, args);
+  if (scan.truncated) {
+    throw new ConvexError(
+      "Too many overlapping occurrences to validate resource capacity",
+    );
+  }
+  return scan.rows
+    .filter(
+      (o) =>
+        o.status === "scheduled" &&
+        o._id !== args.excludeOccurrenceId &&
+        o.resourceIds.includes(args.resourceId) &&
+        o.startsAt < args.rangeEnd &&
+        args.rangeStart < o.endsAt,
+    )
+    .map((o) => ({
+      startTime: o.startsAt,
+      endTime: o.endsAt,
+      quantity: 1,
+    }));
+}
+
 async function validateOccurrenceResources(
   ctx: Pick<MutationCtx, "db">,
   args: {
@@ -269,34 +322,14 @@ async function validateOccurrenceResources(
     if (resource.status !== "available") {
       throw new ConvexError(`Resource ${resource.name} is ${resource.status}`);
     }
-    const overlapping = await ctx.db
-      .query("occurrences")
-      .withIndex("by_org_start", (q) =>
-        q
-          .eq("organizationId", args.organizationId)
-          .gte("startsAt", args.window.startTime - 32 * DAY_MS)
-          .lt("startsAt", args.window.endTime),
-      )
-      .take(MAX_CAPACITY_SCAN + 1);
-    if (overlapping.length > MAX_CAPACITY_SCAN) {
-      throw new ConvexError(
-        "Too many overlapping occurrences to validate resource capacity",
-      );
-    }
-    const quantified: QuantifiedWindow[] = overlapping
-      .filter(
-        (o) =>
-          o.status === "scheduled" &&
-          o._id !== args.excludeOccurrenceId &&
-          o.resourceIds.includes(resourceId) &&
-          o.startsAt < args.window.endTime &&
-          args.window.startTime < o.endsAt,
-      )
-      .map((o) => ({
-        startTime: o.startsAt,
-        endTime: o.endsAt,
-        quantity: 1,
-      }));
+    const quantified: QuantifiedWindow[] =
+      await loadOverlappingScheduledOccurrences(ctx, {
+        organizationId: args.organizationId,
+        rangeStart: args.window.startTime,
+        rangeEnd: args.window.endTime,
+        resourceId,
+        excludeOccurrenceId: args.excludeOccurrenceId,
+      });
     quantified.push(
       ...(await bookingLineWindowsForResource(ctx, {
         organizationId: args.organizationId,
@@ -368,6 +401,277 @@ function recurrenceRuleFor(
   }
 }
 
+interface OccurrenceWindow {
+  startTime: number;
+  endTime: number;
+}
+
+function collectSeriesWindows(args: {
+  eventType: Doc<"eventTypes">;
+  firstStartTime: number;
+  firstEndTime: number;
+  rangeStart?: number;
+  rangeEndExclusive?: number;
+}): OccurrenceWindow[] {
+  const { eventType } = args;
+  const rule = recurrenceRuleFor(eventType);
+  if (rule) {
+    return expandRecurrenceZoned({
+      rule,
+      firstStartTime: args.firstStartTime,
+      firstEndTime: args.firstEndTime,
+      timeZone: eventType.timeZone,
+      rangeStart: args.rangeStart,
+      rangeEndExclusive:
+        args.rangeEndExclusive ??
+        (rule.count === undefined && rule.until === undefined
+          ? args.firstStartTime + DEFAULT_HORIZON_MS
+          : undefined),
+      maxOccurrences: 2000,
+    });
+  }
+  return [
+    {
+      startTime: args.firstStartTime,
+      endTime: args.firstEndTime,
+    },
+  ].filter(
+    (w) =>
+      (args.rangeStart === undefined || w.endTime > args.rangeStart) &&
+      (args.rangeEndExclusive === undefined ||
+        w.startTime < args.rangeEndExclusive),
+  );
+}
+
+async function preloadSeriesCatalogDocs(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    organizationId: Id<"organizations">;
+    resourceIds: ReadonlyArray<Id<"catalogResources">>;
+    materialIds: ReadonlyArray<Id<"catalogMaterials">>;
+  },
+): Promise<{
+  resourceById: Map<Id<"catalogResources">, Doc<"catalogResources"> | null>;
+  materialById: Map<Id<"catalogMaterials">, Doc<"catalogMaterials"> | null>;
+}> {
+  const [resources, materials] = await Promise.all([
+    Promise.all(
+      args.resourceIds.map((resourceId) =>
+        getResourceById(ctx, {
+          organizationId: args.organizationId,
+          resourceId,
+        }),
+      ),
+    ),
+    Promise.all(
+      args.materialIds.map((materialId) =>
+        getMaterialById(ctx, {
+          organizationId: args.organizationId,
+          materialId,
+        }),
+      ),
+    ),
+  ]);
+  const resourceById = new Map<
+    Id<"catalogResources">,
+    Doc<"catalogResources"> | null
+  >();
+  for (let i = 0; i < args.resourceIds.length; i++) {
+    const id = args.resourceIds[i];
+    if (id !== undefined) resourceById.set(id, resources[i] ?? null);
+  }
+  const materialById = new Map<
+    Id<"catalogMaterials">,
+    Doc<"catalogMaterials"> | null
+  >();
+  for (let i = 0; i < args.materialIds.length; i++) {
+    const id = args.materialIds[i];
+    if (id !== undefined) materialById.set(id, materials[i] ?? null);
+  }
+  return { resourceById, materialById };
+}
+
+// Hoist a single union capacity scan across all pending windows so
+// materializing W occurrences with R resources is O(R) queries instead of
+// O(W * R * O). Fall back to per-window queries only when the union span
+// itself exceeds MAX_CAPACITY_SCAN.
+async function buildSeriesCapacityCache(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    organizationId: Id<"organizations">;
+    resourceIds: ReadonlyArray<Id<"catalogResources">>;
+    pendingWindows: ReadonlyArray<OccurrenceWindow>;
+    resourceById: ReadonlyMap<
+      Id<"catalogResources">,
+      Doc<"catalogResources"> | null
+    >;
+  },
+): Promise<{
+  occurrencesByResource: Map<Id<"catalogResources">, QuantifiedWindow[]> | null;
+  unionBookingLinesByResource: Map<
+    Id<"catalogResources">,
+    QuantifiedWindow[] | null
+  >;
+}> {
+  const unionBookingLinesByResource = new Map<
+    Id<"catalogResources">,
+    QuantifiedWindow[] | null
+  >();
+  const firstBadResourceIdx = args.resourceIds.findIndex((resourceId) => {
+    const resource = args.resourceById.get(resourceId);
+    return resource?.status !== "available";
+  });
+  const firstPending = args.pendingWindows[0];
+  if (
+    args.resourceIds.length === 0 ||
+    firstPending === undefined ||
+    firstBadResourceIdx === 0
+  ) {
+    return { occurrencesByResource: null, unionBookingLinesByResource };
+  }
+  let minStart = firstPending.startTime;
+  let maxEnd = firstPending.endTime;
+  for (const pw of args.pendingWindows) {
+    if (pw.startTime < minStart) minStart = pw.startTime;
+    if (pw.endTime > maxEnd) maxEnd = pw.endTime;
+  }
+  const unionScan = await queryOverlappingOccurrenceRows(ctx, {
+    organizationId: args.organizationId,
+    rangeStart: minStart,
+    rangeEnd: maxEnd,
+  });
+  if (unionScan.truncated) {
+    return { occurrencesByResource: null, unionBookingLinesByResource };
+  }
+  const occurrencesByResource = new Map<
+    Id<"catalogResources">,
+    QuantifiedWindow[]
+  >();
+  for (const resourceId of args.resourceIds) {
+    occurrencesByResource.set(resourceId, []);
+  }
+  for (const o of unionScan.rows) {
+    if (o.status !== "scheduled") continue;
+    const entry: QuantifiedWindow = {
+      startTime: o.startsAt,
+      endTime: o.endsAt,
+      quantity: 1,
+    };
+    for (const resourceId of args.resourceIds) {
+      if (o.resourceIds.includes(resourceId)) {
+        occurrencesByResource.get(resourceId)?.push(entry);
+      }
+    }
+  }
+  const unionWindow = { startTime: minStart, endTime: maxEnd };
+  const checkCount =
+    firstBadResourceIdx === -1 ? args.resourceIds.length : firstBadResourceIdx;
+  for (let i = 0; i < checkCount; i++) {
+    const resourceId = args.resourceIds[i];
+    if (!resourceId) continue;
+    const lineScan = await tryBookingLineWindowsForResource(ctx, {
+      organizationId: args.organizationId,
+      resourceId,
+      window: unionWindow,
+    });
+    unionBookingLinesByResource.set(
+      resourceId,
+      lineScan.truncated ? null : lineScan.windows,
+    );
+  }
+  return { occurrencesByResource, unionBookingLinesByResource };
+}
+
+async function seriesWindowConflict(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    organizationId: Id<"organizations">;
+    resourceIds: ReadonlyArray<Id<"catalogResources">>;
+    materialIds: ReadonlyArray<Id<"catalogMaterials">>;
+    resourceById: ReadonlyMap<
+      Id<"catalogResources">,
+      Doc<"catalogResources"> | null
+    >;
+    materialById: ReadonlyMap<
+      Id<"catalogMaterials">,
+      Doc<"catalogMaterials"> | null
+    >;
+    occurrencesByResource: ReadonlyMap<
+      Id<"catalogResources">,
+      QuantifiedWindow[]
+    > | null;
+    unionBookingLinesByResource: ReadonlyMap<
+      Id<"catalogResources">,
+      QuantifiedWindow[] | null
+    >;
+    window: OccurrenceWindow;
+  },
+): Promise<string | null> {
+  const w = args.window;
+  // Resource capacity: each occurrence consumes 1 unit of each required
+  // resource; overlapping occurrences must not exceed quantityTotal.
+  for (const resourceId of args.resourceIds) {
+    const resource = args.resourceById.get(resourceId) ?? null;
+    if (!resource) {
+      return `resource ${resourceId} not found (deleted)`;
+    }
+    if (resource.status !== "available") {
+      return `resource ${resource.name} is ${resource.status}`;
+    }
+    let quantified: QuantifiedWindow[];
+    const cachedOccurrences = args.occurrencesByResource?.get(resourceId);
+    if (cachedOccurrences !== undefined) {
+      quantified = cachedOccurrences.filter(
+        (q) => q.startTime < w.endTime && w.startTime < q.endTime,
+      );
+    } else {
+      quantified = await loadOverlappingScheduledOccurrences(ctx, {
+        organizationId: args.organizationId,
+        rangeStart: w.startTime,
+        rangeEnd: w.endTime,
+        resourceId,
+      });
+    }
+    const cachedBookingLines = args.unionBookingLinesByResource.get(resourceId);
+    if (cachedBookingLines !== undefined && cachedBookingLines !== null) {
+      for (const lineWindow of cachedBookingLines) {
+        if (
+          lineWindow.startTime < w.endTime &&
+          w.startTime < lineWindow.endTime
+        ) {
+          quantified.push(lineWindow);
+        }
+      }
+    } else {
+      quantified.push(
+        ...(await bookingLineWindowsForResource(ctx, {
+          organizationId: args.organizationId,
+          resourceId,
+          window: w,
+        })),
+      );
+    }
+    if (!canFitQuantity(quantified, w, 1, resource.quantityTotal)) {
+      return `resource ${resource.name} over capacity at ${new Date(w.startTime).toISOString()}`;
+    }
+  }
+  for (const materialId of args.materialIds) {
+    const material = args.materialById.get(materialId) ?? null;
+    if (!material) {
+      return `material ${materialId} not found (deleted)`;
+    }
+    if (
+      deriveStockStatus(
+        material.currentStockMilli,
+        material.reorderThresholdMilli,
+      ) === "OUT_OF_STOCK"
+    ) {
+      return `material ${material.name} is out of stock`;
+    }
+  }
+  return null;
+}
+
 async function expandAndInsert(
   ctx: Pick<MutationCtx, "db">,
   args: {
@@ -381,51 +685,17 @@ async function expandAndInsert(
   },
 ): Promise<{ inserted: number; skipped: number; conflicts: string[] }> {
   const { eventType } = args;
-  const rule = recurrenceRuleFor(eventType);
-  const windows = rule
-    ? expandRecurrenceZoned({
-        rule,
-        firstStartTime: args.firstStartTime,
-        firstEndTime: args.firstEndTime,
-        timeZone: eventType.timeZone,
-        rangeStart: args.rangeStart,
-        rangeEndExclusive:
-          args.rangeEndExclusive ??
-          (rule.count === undefined && rule.until === undefined
-            ? args.firstStartTime + DEFAULT_HORIZON_MS
-            : undefined),
-        maxOccurrences: 2000,
-      })
-    : [
-        {
-          startTime: args.firstStartTime,
-          endTime: args.firstEndTime,
-        },
-      ].filter(
-        (w) =>
-          (args.rangeStart === undefined || w.endTime > args.rangeStart) &&
-          (args.rangeEndExclusive === undefined ||
-            w.startTime < args.rangeEndExclusive),
-      );
-
-  const resourceJoins = assertBoundedRows(
-    await ctx.db
-      .query("eventTypeResources")
-      .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
-      .take(MAX_EVENT_TYPE_JOIN_SCAN + 1),
-    MAX_EVENT_TYPE_JOIN_SCAN,
-    "Event type resource links",
-  );
-  const materialJoins = assertBoundedRows(
-    await ctx.db
-      .query("eventTypeMaterials")
-      .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
-      .take(MAX_EVENT_TYPE_JOIN_SCAN + 1),
-    MAX_EVENT_TYPE_JOIN_SCAN,
-    "Event type material links",
-  );
-  const resourceIds = resourceJoins.map((j) => j.resourceId);
-  const materialIds = materialJoins.map((j) => j.materialId);
+  const windows = collectSeriesWindows({
+    eventType,
+    firstStartTime: args.firstStartTime,
+    firstEndTime: args.firstEndTime,
+    rangeStart: args.rangeStart,
+    rangeEndExclusive: args.rangeEndExclusive,
+  });
+  const [resourceIds, materialIds] = await Promise.all([
+    joinedResourceIds(ctx, eventType._id),
+    joinedMaterialIds(ctx, eventType._id),
+  ]);
 
   const existing = assertBoundedRows(
     await ctx.db
@@ -449,116 +719,30 @@ async function expandAndInsert(
   const pendingWindows = windows.filter(
     (w) => !existingStarts.has(w.startTime),
   );
-  const resourceById = new Map<
-    Id<"catalogResources">,
-    Doc<"catalogResources"> | null
-  >();
-  const materialById = new Map<
-    Id<"catalogMaterials">,
-    Doc<"catalogMaterials"> | null
-  >();
-  if (pendingWindows.length > 0) {
-    const [resources, materials] = await Promise.all([
-      Promise.all(
-        resourceIds.map((resourceId) =>
-          getResourceById(ctx, {
-            organizationId: args.organizationId,
-            resourceId,
-          }),
-        ),
-      ),
-      Promise.all(
-        materialIds.map((materialId) =>
-          getMaterialById(ctx, {
-            organizationId: args.organizationId,
-            materialId,
-          }),
-        ),
-      ),
-    ]);
-    for (let i = 0; i < resourceIds.length; i++) {
-      const id = resourceIds[i];
-      if (id !== undefined) resourceById.set(id, resources[i] ?? null);
-    }
-    for (let i = 0; i < materialIds.length; i++) {
-      const id = materialIds[i];
-      if (id !== undefined) materialById.set(id, materials[i] ?? null);
-    }
-  }
-
-  // Hoist a single union capacity scan across all pending windows so
-  // materializing W occurrences with R resources is O(R) queries instead of
-  // O(W * R * O). Fall back to per-window queries only when the union span
-  // itself exceeds MAX_CAPACITY_SCAN.
-  let occurrencesByResource: Map<
-    Id<"catalogResources">,
-    QuantifiedWindow[]
-  > | null = null;
-  const unionBookingLinesByResource = new Map<
-    Id<"catalogResources">,
-    QuantifiedWindow[] | null
-  >();
-  const firstBadResourceIdx = resourceIds.findIndex((resourceId) => {
-    const resource = resourceById.get(resourceId);
-    return resource?.status !== "available";
-  });
-  const firstPending = pendingWindows[0];
-  if (
-    resourceIds.length > 0 &&
-    firstPending !== undefined &&
-    firstBadResourceIdx !== 0
-  ) {
-    let minStart = firstPending.startTime;
-    let maxEnd = firstPending.endTime;
-    for (const pw of pendingWindows) {
-      if (pw.startTime < minStart) minStart = pw.startTime;
-      if (pw.endTime > maxEnd) maxEnd = pw.endTime;
-    }
-    const unionOccScan = await ctx.db
-      .query("occurrences")
-      .withIndex("by_org_start", (q) =>
-        q
-          .eq("organizationId", args.organizationId)
-          .gte("startsAt", minStart - 32 * DAY_MS)
-          .lt("startsAt", maxEnd),
-      )
-      .take(MAX_CAPACITY_SCAN + 1);
-    if (unionOccScan.length <= MAX_CAPACITY_SCAN) {
-      occurrencesByResource = new Map();
-      for (const resourceId of resourceIds) {
-        occurrencesByResource.set(resourceId, []);
-      }
-      for (const o of unionOccScan) {
-        if (o.status !== "scheduled") continue;
-        const entry: QuantifiedWindow = {
-          startTime: o.startsAt,
-          endTime: o.endsAt,
-          quantity: 1,
-        };
-        for (const resourceId of resourceIds) {
-          if (o.resourceIds.includes(resourceId)) {
-            occurrencesByResource.get(resourceId)?.push(entry);
-          }
-        }
-      }
-      const unionWindow = { startTime: minStart, endTime: maxEnd };
-      const checkCount =
-        firstBadResourceIdx === -1 ? resourceIds.length : firstBadResourceIdx;
-      for (let i = 0; i < checkCount; i++) {
-        const resourceId = resourceIds[i];
-        if (!resourceId) continue;
-        const lineScan = await tryBookingLineWindowsForResource(ctx, {
+  const catalog =
+    pendingWindows.length > 0
+      ? await preloadSeriesCatalogDocs(ctx, {
           organizationId: args.organizationId,
-          resourceId,
-          window: unionWindow,
-        });
-        unionBookingLinesByResource.set(
-          resourceId,
-          lineScan.truncated ? null : lineScan.windows,
-        );
-      }
-    }
-  }
+          resourceIds,
+          materialIds,
+        })
+      : {
+          resourceById: new Map<
+            Id<"catalogResources">,
+            Doc<"catalogResources"> | null
+          >(),
+          materialById: new Map<
+            Id<"catalogMaterials">,
+            Doc<"catalogMaterials"> | null
+          >(),
+        };
+  const { occurrencesByResource, unionBookingLinesByResource } =
+    await buildSeriesCapacityCache(ctx, {
+      organizationId: args.organizationId,
+      resourceIds,
+      pendingWindows,
+      resourceById: catalog.resourceById,
+    });
 
   let inserted = 0;
   let skipped = 0;
@@ -569,96 +753,16 @@ async function expandAndInsert(
       skipped++;
       continue;
     }
-    // Resource capacity: each occurrence consumes 1 unit of each required
-    // resource; overlapping occurrences must not exceed quantityTotal.
-    let conflict: string | null = null;
-    for (const resourceId of resourceIds) {
-      const resource = resourceById.get(resourceId) ?? null;
-      if (!resource) {
-        conflict = `resource ${resourceId} not found (deleted)`;
-        break;
-      }
-      if (resource.status !== "available") {
-        conflict = `resource ${resource.name} is ${resource.status}`;
-        break;
-      }
-      let quantified: QuantifiedWindow[];
-      const cachedOccurrences = occurrencesByResource?.get(resourceId);
-      if (cachedOccurrences !== undefined) {
-        quantified = cachedOccurrences.filter(
-          (q) => q.startTime < w.endTime && w.startTime < q.endTime,
-        );
-      } else {
-        const overlapping = await ctx.db
-          .query("occurrences")
-          .withIndex("by_org_start", (q) =>
-            q
-              .eq("organizationId", args.organizationId)
-              .gte("startsAt", w.startTime - 32 * DAY_MS)
-              .lt("startsAt", w.endTime),
-          )
-          .take(MAX_CAPACITY_SCAN + 1);
-        if (overlapping.length > MAX_CAPACITY_SCAN) {
-          throw new ConvexError(
-            "Too many overlapping occurrences to validate resource capacity",
-          );
-        }
-        quantified = overlapping
-          .filter(
-            (o) =>
-              o.status === "scheduled" &&
-              o.resourceIds.includes(resourceId) &&
-              o.startsAt < w.endTime &&
-              w.startTime < o.endsAt,
-          )
-          .map((o) => ({
-            startTime: o.startsAt,
-            endTime: o.endsAt,
-            quantity: 1,
-          }));
-      }
-      const cachedBookingLines = unionBookingLinesByResource.get(resourceId);
-      if (cachedBookingLines !== undefined && cachedBookingLines !== null) {
-        for (const lineWindow of cachedBookingLines) {
-          if (
-            lineWindow.startTime < w.endTime &&
-            w.startTime < lineWindow.endTime
-          ) {
-            quantified.push(lineWindow);
-          }
-        }
-      } else {
-        quantified.push(
-          ...(await bookingLineWindowsForResource(ctx, {
-            organizationId: args.organizationId,
-            resourceId,
-            window: w,
-          })),
-        );
-      }
-      if (!canFitQuantity(quantified, w, 1, resource.quantityTotal)) {
-        conflict = `resource ${resource.name} over capacity at ${new Date(w.startTime).toISOString()}`;
-        break;
-      }
-    }
-    if (!conflict) {
-      for (const materialId of materialIds) {
-        const material = materialById.get(materialId) ?? null;
-        if (!material) {
-          conflict = `material ${materialId} not found (deleted)`;
-          break;
-        }
-        if (
-          deriveStockStatus(
-            material.currentStockMilli,
-            material.reorderThresholdMilli,
-          ) === "OUT_OF_STOCK"
-        ) {
-          conflict = `material ${material.name} is out of stock`;
-          break;
-        }
-      }
-    }
+    const conflict = await seriesWindowConflict(ctx, {
+      organizationId: args.organizationId,
+      resourceIds,
+      materialIds,
+      resourceById: catalog.resourceById,
+      materialById: catalog.materialById,
+      occurrencesByResource,
+      unionBookingLinesByResource,
+      window: w,
+    });
     if (conflict) {
       conflicts.push(conflict);
       skipped++;
@@ -748,37 +852,55 @@ export interface ListOccurrenceDocsResult {
   nextCursor?: string;
 }
 
+const OCCURRENCE_CURSOR_KEYS: ReadonlySet<string> = new Set([
+  "startsAt",
+  "creationTime",
+  "creationTimeFraction",
+  "id",
+]);
+
 interface OccurrencePageCursor {
   startsAt: number;
   creationTime: number;
-  id: Id<"occurrences">;
+  id: string;
 }
 
-function decodeOccurrencePageCursor(raw: string): OccurrencePageCursor {
+function decodeOccurrencePageCursor(
+  ctx: ReadCtx,
+  raw: string,
+): OccurrencePageCursor {
+  const message = "Invalid occurrence page cursor";
   const obj = decodeJsonCursorObject(raw, "occurrence page cursor");
+  const keys = Object.keys(obj);
+  const startsAt = obj.startsAt;
   if (
-    Object.keys(obj).length !== 3 ||
-    typeof obj.startsAt !== "number" ||
-    !Number.isSafeInteger(obj.startsAt) ||
-    Math.abs(obj.startsAt) > MAX_DATE_MS ||
-    typeof obj.creationTime !== "number" ||
-    !Number.isFinite(obj.creationTime) ||
-    typeof obj.id !== "string" ||
-    obj.id.length === 0
+    keys.length < 3 ||
+    keys.length > 4 ||
+    keys.some((key) => !OCCURRENCE_CURSOR_KEYS.has(key)) ||
+    typeof startsAt !== "number" ||
+    !Number.isSafeInteger(startsAt) ||
+    Math.abs(startsAt) > MAX_DATE_MS
   ) {
-    throw new ConvexError("Invalid occurrence page cursor");
+    throw new ConvexError(message);
   }
-  return {
-    startsAt: obj.startsAt,
-    creationTime: obj.creationTime,
-    id: obj.id as Id<"occurrences">,
-  };
+  const creationTime = decodeCursorTimeFields(obj, message);
+  const rawId = obj.id;
+  if (typeof rawId !== "string" || rawId.length === 0) {
+    throw new ConvexError(message);
+  }
+  if (
+    typeof ctx.db.normalizeId === "function" &&
+    ctx.db.normalizeId("occurrences", rawId) === null
+  ) {
+    throw new ConvexError(message);
+  }
+  return { startsAt, creationTime, id: rawId };
 }
 
 function encodeOccurrencePageCursor(occurrence: Doc<"occurrences">): string {
   return JSON.stringify({
     startsAt: occurrence.startsAt,
-    creationTime: occurrence._creationTime,
+    ...encodeCursorTimeFields(occurrence._creationTime),
     id: occurrence._id,
   });
 }
@@ -847,7 +969,9 @@ export async function listOccurrenceDocsByOrgWindow(
   const rangeEndExclusive = args.rangeEndExclusive;
   const status = args.status;
   const cursor =
-    args.cursor !== undefined ? decodeOccurrencePageCursor(args.cursor) : null;
+    args.cursor !== undefined
+      ? decodeOccurrencePageCursor(ctx, args.cursor)
+      : null;
   const asc = order === "asc";
   const ascLower =
     asc && cursor !== null
@@ -912,8 +1036,7 @@ export async function listOccurrenceDocsByOrgWindow(
       );
     })
     .take(limit + 1);
-  const truncated = raw.length > limit;
-  const rows = truncated ? raw.slice(0, limit) : raw;
+  const { rows, truncated } = sliceLookaheadPage(raw, limit);
   const last = rows[rows.length - 1];
   return {
     rows,
@@ -1006,8 +1129,7 @@ export async function listOccurrenceDocsByTypeWindow(
             ),
           );
   const raw = await indexed.order(order).take(limit + 1);
-  const truncated = raw.length > limit;
-  const pageRows = truncated ? raw.slice(0, limit) : raw;
+  const { rows: pageRows, truncated } = sliceLookaheadPage(raw, limit);
   const rows =
     args.organizationId !== undefined
       ? pageRows.filter((o) => o.organizationId === args.organizationId)
@@ -1042,14 +1164,14 @@ export async function countScheduledFutureOccurrencesForOrg(
         .gt("startsAt", args.now),
     )
     .take(limit + 1);
-  const truncated = raw.length > limit;
+  const { rows, truncated } = sliceLookaheadPage(raw, limit);
   return {
-    count: truncated ? limit : raw.length,
+    count: rows.length,
     truncated,
   };
 }
 
-async function loadOccurrenceInOrg(
+export async function loadOccurrenceInOrg(
   ctx: ReadCtx,
   occurrenceId: Id<"occurrences">,
   organizationId: Id<"organizations">,
@@ -1195,6 +1317,148 @@ export async function createOccurrence(
   return { occurrenceId, eventSeriesId };
 }
 
+async function loadLinkedBookingLinesForOccurrence(
+  ctx: DbCtx,
+  organizationId: Id<"organizations">,
+  occurrenceId: Id<"occurrences">,
+): Promise<{
+  linkedBookingIds: Set<Id<"bookings">>;
+  linkedLines: Array<Doc<"bookingLines">>;
+}> {
+  const linkedScan = await listBookingDocsByOccurrence(ctx, {
+    occurrenceId,
+    organizationId,
+    limit: MAX_CAPACITY_SCAN,
+  });
+  if (linkedScan.truncated) {
+    throw new ConvexError(
+      "Too many linked bookings to validate this occurrence update",
+    );
+  }
+  const linkedBookings = linkedScan.rows.filter(
+    (b) => b.status !== "cancelled" && b.status !== "rejected",
+  );
+  const linkedBookingIds = new Set<Id<"bookings">>();
+  for (const booking of linkedBookings) {
+    linkedBookingIds.add(booking._id);
+  }
+  const linkedLines: Array<Doc<"bookingLines">> = [];
+  for (const booking of linkedBookings) {
+    const linesScan = await listBookingLineDocsByBooking(ctx, {
+      bookingId: booking._id,
+      organizationId,
+      limit: MAX_CAPACITY_SCAN,
+    });
+    if (linesScan.truncated) {
+      throw new ConvexError(
+        "Too many linked booking lines to validate this occurrence update",
+      );
+    }
+    linkedLines.push(
+      ...linesScan.rows.filter((line) => linkedBookingIds.has(line.bookingId)),
+    );
+  }
+  return { linkedBookingIds, linkedLines };
+}
+
+async function validateOccurrenceResourceSwap(
+  ctx: DbCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    occurrence: Doc<"occurrences">;
+    nextWindow: OccurrenceWindow;
+    nextResourceIds: ReadonlyArray<Id<"catalogResources">>;
+    windowLines: ReadonlyArray<Doc<"bookingLines">>;
+    movingLines: ReadonlyArray<Doc<"bookingLines">>;
+    linkedBookingIds: ReadonlySet<Id<"bookings">>;
+  },
+): Promise<void> {
+  const {
+    organizationId,
+    occurrence,
+    nextWindow,
+    nextResourceIds,
+    windowLines,
+    movingLines,
+    linkedBookingIds,
+  } = args;
+  const nextResourceSet = new Set(nextResourceIds);
+  const scope = new Set<Id<"catalogResources">>(nextResourceIds);
+  for (const line of windowLines) {
+    if (line.resourceId) scope.add(line.resourceId);
+  }
+  const movingLineIds = new Set(movingLines.map((line) => line._id));
+  for (const resourceId of scope) {
+    const ownedByOccurrence: OwnedByOccurrenceTracker = {
+      bookingIds: linkedBookingIds,
+      window: nextWindow,
+      resourceIds: nextResourceSet,
+      creditedBookingIds: new Set<Id<"bookings">>(),
+    };
+    const resource = await getResourceById(ctx, {
+      organizationId,
+      resourceId,
+    });
+    if (!resource) {
+      throw new ConvexError("Resource not found in this organization");
+    }
+    if (resource.status !== "available") {
+      throw new ConvexError(`Resource ${resource.name} is ${resource.status}`);
+    }
+    const quantified = await loadOverlappingScheduledOccurrences(ctx, {
+      organizationId,
+      rangeStart: nextWindow.startTime,
+      rangeEnd: nextWindow.endTime,
+      resourceId,
+      excludeOccurrenceId: occurrence._id,
+    });
+    quantified.push(
+      ...(await bookingLineWindowsForResource(ctx, {
+        organizationId,
+        resourceId,
+        window: nextWindow,
+        excludeLineIds: movingLineIds,
+        ownedByOccurrence,
+      })),
+    );
+    for (const line of movingLines) {
+      if (line.resourceId !== resourceId) continue;
+      // If the occurrence itself owns this resource at the new window, its
+      // single unit is absorbed once per (bookingId, resourceId); excess
+      // quantity on that line and any subsequent lines still consume pool
+      // capacity.
+      let lineQuantity = line.quantity;
+      if (
+        nextResourceSet.has(resourceId) &&
+        lineQuantity > 0 &&
+        !ownedByOccurrence.creditedBookingIds.has(line.bookingId)
+      ) {
+        ownedByOccurrence.creditedBookingIds.add(line.bookingId);
+        lineQuantity -= 1;
+        if (lineQuantity <= 0) continue;
+      }
+      quantified.push({
+        startTime: nextWindow.startTime,
+        endTime: nextWindow.endTime,
+        quantity: lineQuantity,
+      });
+    }
+    const occurrenceUnits = nextResourceSet.has(resourceId) ? 1 : 0;
+    if (
+      !canFitQuantity(
+        quantified,
+        nextWindow,
+        occurrenceUnits,
+        resource.quantityTotal,
+      )
+    ) {
+      throw new ConvexError(
+        `Resource ${resource.name} is over capacity at ${new Date(nextWindow.startTime).toISOString()}`,
+      );
+    }
+  }
+}
+
 /**
  * Update a scheduled occurrence's window, capacity, resource ids, and/or
  * material ids.
@@ -1269,45 +1533,15 @@ export async function updateOccurrence(
 
   let movingLines: Array<Doc<"bookingLines">> = [];
   if (windowChanged || resourcesChanged) {
-    const linkedScan = await listBookingDocsByOccurrence(ctx, {
-      occurrenceId: occurrence._id,
+    const linked = await loadLinkedBookingLinesForOccurrence(
+      ctx,
       organizationId,
-      limit: MAX_CAPACITY_SCAN,
-    });
-    if (linkedScan.truncated) {
-      throw new ConvexError(
-        "Too many linked bookings to validate this occurrence update",
-      );
-    }
-    const linkedBookings = linkedScan.rows.filter(
-      (b) => b.status !== "cancelled" && b.status !== "rejected",
+      occurrence._id,
     );
-    const linkedBookingIds = new Set<Id<"bookings">>();
-    for (const booking of linkedBookings) {
-      linkedBookingIds.add(booking._id);
-    }
-    const linkedLines: Array<Doc<"bookingLines">> = [];
-    for (const booking of linkedBookings) {
-      const linesScan = await listBookingLineDocsByBooking(ctx, {
-        bookingId: booking._id,
-        organizationId,
-        limit: MAX_CAPACITY_SCAN,
-      });
-      if (linesScan.truncated) {
-        throw new ConvexError(
-          "Too many linked booking lines to validate this occurrence update",
-        );
-      }
-      linkedLines.push(
-        ...linesScan.rows.filter((line) =>
-          linkedBookingIds.has(line.bookingId),
-        ),
-      );
-    }
     // Lines matching the occurrence's current window are rescheduled with
     // it. Time-based/duration-priced lines would silently lose their frozen
     // quote, so block those; flat ("unit") lines follow the new window.
-    const windowLines = linkedLines.filter(
+    const windowLines = linked.linkedLines.filter(
       (line) =>
         line.startsAt === occurrence.startsAt &&
         line.endsAt === occurrence.endsAt,
@@ -1320,105 +1554,15 @@ export async function updateOccurrence(
       }
       movingLines = windowLines;
     }
-    const nextWindow = { startTime: newStartsAt, endTime: newEndsAt };
-    const nextResourceSet = new Set(nextResourceIds);
-    const scope = new Set<Id<"catalogResources">>(nextResourceIds);
-    for (const line of windowLines) {
-      if (line.resourceId) scope.add(line.resourceId);
-    }
-    const movingLineIds = new Set(movingLines.map((line) => line._id));
-    for (const resourceId of scope) {
-      const ownedByOccurrence: OwnedByOccurrenceTracker = {
-        bookingIds: linkedBookingIds,
-        window: nextWindow,
-        resourceIds: nextResourceSet,
-        creditedBookingIds: new Set<Id<"bookings">>(),
-      };
-      const resource = await getResourceById(ctx, {
-        organizationId,
-        resourceId,
-      });
-      if (!resource) {
-        throw new ConvexError("Resource not found in this organization");
-      }
-      if (resource.status !== "available") {
-        throw new ConvexError(
-          `Resource ${resource.name} is ${resource.status}`,
-        );
-      }
-      const overlapping = await ctx.db
-        .query("occurrences")
-        .withIndex("by_org_start", (q) =>
-          q
-            .eq("organizationId", organizationId)
-            .gte("startsAt", newStartsAt - 32 * DAY_MS)
-            .lt("startsAt", newEndsAt),
-        )
-        .take(MAX_CAPACITY_SCAN + 1);
-      if (overlapping.length > MAX_CAPACITY_SCAN) {
-        throw new ConvexError(
-          "Too many overlapping occurrences to validate resource capacity",
-        );
-      }
-      const quantified: QuantifiedWindow[] = overlapping
-        .filter(
-          (o) =>
-            o.status === "scheduled" &&
-            o._id !== occurrence._id &&
-            o.resourceIds.includes(resourceId) &&
-            o.startsAt < newEndsAt &&
-            newStartsAt < o.endsAt,
-        )
-        .map((o) => ({
-          startTime: o.startsAt,
-          endTime: o.endsAt,
-          quantity: 1,
-        }));
-      quantified.push(
-        ...(await bookingLineWindowsForResource(ctx, {
-          organizationId,
-          resourceId,
-          window: nextWindow,
-          excludeLineIds: movingLineIds,
-          ownedByOccurrence,
-        })),
-      );
-      for (const line of movingLines) {
-        if (line.resourceId !== resourceId) continue;
-        // If the occurrence itself owns this resource at the new window, its
-        // single unit is absorbed once per (bookingId, resourceId); excess
-        // quantity on that line and any subsequent lines still consume pool
-        // capacity.
-        let lineQuantity = line.quantity;
-        if (
-          nextResourceSet.has(resourceId) &&
-          lineQuantity > 0 &&
-          !ownedByOccurrence.creditedBookingIds.has(line.bookingId)
-        ) {
-          ownedByOccurrence.creditedBookingIds.add(line.bookingId);
-          lineQuantity -= 1;
-          if (lineQuantity <= 0) continue;
-        }
-        quantified.push({
-          startTime: newStartsAt,
-          endTime: newEndsAt,
-          quantity: lineQuantity,
-        });
-      }
-      const occurrenceUnits = nextResourceSet.has(resourceId) ? 1 : 0;
-      if (
-        !canFitQuantity(
-          quantified,
-          nextWindow,
-          occurrenceUnits,
-          resource.quantityTotal,
-        )
-      ) {
-        throw new ConvexError(
-          `Resource ${resource.name} is over capacity at ${new Date(newStartsAt).toISOString()}`,
-        );
-      }
-    }
+    await validateOccurrenceResourceSwap(ctx, {
+      organizationId,
+      occurrence,
+      nextWindow: { startTime: newStartsAt, endTime: newEndsAt },
+      nextResourceIds,
+      windowLines,
+      movingLines,
+      linkedBookingIds: linked.linkedBookingIds,
+    });
   }
   if (materialsChanged) {
     await validateOccurrenceMaterials(ctx, {
@@ -1620,15 +1764,7 @@ export async function materializeOccurrences(
   if (eventType.status !== "active") {
     throw new ConvexError("Event type is archived");
   }
-  assertOptionalRange(args.rangeStart, "rangeStart");
-  assertOptionalRange(args.rangeEndExclusive, "rangeEndExclusive");
-  if (
-    args.rangeStart !== undefined &&
-    args.rangeEndExclusive !== undefined &&
-    args.rangeStart >= args.rangeEndExclusive
-  ) {
-    throw new ConvexError("rangeStart must be before rangeEndExclusive");
-  }
+  validateOccurrenceRange(args.rangeStart, args.rangeEndExclusive);
   const summary = await expandAndInsert(ctx, {
     organizationId: args.organizationId,
     series,
@@ -1709,10 +1845,10 @@ export async function listUpcomingOccurrences(
     limit?: number;
   },
 ): Promise<UpcomingOccurrenceListEntry[]> {
-  const limit = args.limit ?? 50;
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
-    throw new ConvexError("limit must be an integer in [1, 200]");
-  }
+  const limit = resolveScanLimit(args.limit, 200, {
+    defaultLimit: 50,
+    field: "limit",
+  });
   const now = Date.now();
   const scan = await listOccurrenceDocsByOrgWindow(ctx, {
     organizationId: args.organizationId,
@@ -1723,10 +1859,8 @@ export async function listUpcomingOccurrences(
   });
   const isStaffTier = args.viewerIsStaff;
   const eventTypeCache = new Map<Id<"eventTypes">, Doc<"eventTypes"> | null>();
-  const out: OccurrenceListEntry[] = [];
-  let limitTruncated = false;
+  const visible: OccurrenceListEntry[] = [];
   for (const o of scan.rows) {
-    if (o.status !== "scheduled") continue;
     let eventType = eventTypeCache.get(o.eventTypeId);
     if (eventType === undefined) {
       eventType = await ctx.db.get("eventTypes", o.eventTypeId);
@@ -1741,14 +1875,15 @@ export async function listUpcomingOccurrences(
     const dto = await withTypeName(ctx, o, eventType);
     if (dto.eventTypeStatus !== "active") continue;
     if (dto.eventTypeVisibility === "private" && !isStaffTier) continue;
-    if (out.length >= limit) {
-      limitTruncated = true;
-      break;
-    }
-    out.push(dto);
+    visible.push(dto);
+    if (visible.length > limit) break;
   }
+  const { rows, truncated: limitTruncated } = sliceLookaheadPage(
+    visible,
+    limit,
+  );
   const truncated = scan.truncated || limitTruncated;
-  return out.map((entry) => ({ ...entry, truncated }));
+  return rows.map((entry) => ({ ...entry, truncated }));
 }
 
 /** Arguments for `listOccurrencesBySeriesPage`. */
@@ -1788,7 +1923,9 @@ export async function listOccurrencesBySeriesPage(
 ): Promise<ListOccurrencesBySeriesPageResult> {
   const limit = resolveScanLimit(args.limit, MAX_LIST_SCAN);
   const cursor =
-    args.cursor !== undefined ? decodeOccurrencePageCursor(args.cursor) : null;
+    args.cursor !== undefined
+      ? decodeOccurrencePageCursor(ctx, args.cursor)
+      : null;
   const series = await ctx.db.get("eventSeries", args.seriesId);
   if (!series || series.organizationId !== args.organizationId) {
     throw new ConvexError("Series not found in this organization");
@@ -1829,8 +1966,7 @@ export async function listOccurrencesBySeriesPage(
       );
     })
     .take(limit + 1);
-  const truncated = raw.length > limit;
-  const pageRows = truncated ? raw.slice(0, limit) : raw;
+  const { rows: pageRows, truncated } = sliceLookaheadPage(raw, limit);
   const items: OccurrenceListEntry[] = [];
   for (const o of pageRows) {
     items.push(await withTypeName(ctx, o, eventType));
@@ -2003,10 +2139,6 @@ export async function cancelOccurrence(
     args.occurrenceId,
     args.organizationId,
   );
-  if (occurrence.status === "cancelled") return;
-  if (occurrence.status === "completed") {
-    throw new ConvexError("A completed occurrence cannot be cancelled");
-  }
   await cancelOccurrenceRecord(ctx, {
     organizationId: args.organizationId,
     occurrence,

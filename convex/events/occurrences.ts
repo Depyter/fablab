@@ -1,6 +1,6 @@
-// Phase 2 events: series materialization into occurrences (the generic
-// replacement for workshopSessions), with resource-capacity enforcement
-// via the kernel quantity-pool primitives.
+// Events occurrence endpoints: series materialization into occurrences (the
+// generic replacement for workshopSessions), with resource-capacity
+// enforcement via the kernel quantity-pool primitives.
 // Thin endpoints: authz + args validators; table access and domain logic live
 // in service/occurrences.ts.
 import { v } from "convex/values";

@@ -1,10 +1,8 @@
 // Formatting/parsing helpers for admin catalogue money and stock.
+import { formatCurrencyCents } from "@/components/admin/shared/format";
 
 export function formatCents(cents: number, currency = "PHP"): string {
-  return new Intl.NumberFormat("en-PH", {
-    style: "currency",
-    currency,
-  }).format(cents / 100);
+  return formatCurrencyCents(cents, currency);
 }
 
 export function formatPeso(
@@ -13,6 +11,28 @@ export function formatPeso(
 ): string {
   if (cents === null || cents === undefined) return "—";
   return formatCents(cents, currency);
+}
+
+export type PricedItemLike = {
+  kind: "flat" | "time";
+  amountCents?: number;
+  setupFeeCents?: number;
+  timeRateCents?: number;
+  unitName?: string;
+};
+
+/** Primary price row: the base item (no variant), falling back to the first. */
+export function basePriceItem<T extends { variantName?: string }>(
+  book: { items: ReadonlyArray<T> } | undefined,
+): T | undefined {
+  if (!book) return undefined;
+  return book.items.find((item) => !item.variantName) ?? book.items[0];
+}
+
+/** Short price label for a price item, e.g. "₱500.00" or "₱100.00 + ₱250.00/hour". */
+export function itemPriceLabel(item: PricedItemLike, currency: string): string {
+  if (item.kind === "flat") return formatPeso(item.amountCents, currency);
+  return `${formatPeso(item.setupFeeCents, currency)} + ${formatPeso(item.timeRateCents, currency)}/${item.unitName ?? "hour"}`;
 }
 
 /**
@@ -31,11 +51,13 @@ export function parsePesosToCents(value: string): number | null {
   return Number.isSafeInteger(cents) && cents >= 0 ? cents : null;
 }
 
+const milliUnitsFormatter = new Intl.NumberFormat("en-PH", {
+  maximumFractionDigits: 3,
+});
+
 /** Stock milli-units → display units, trimming trailing zeros (1500 → "1.5"). */
 export function milliToUnits(milli: number): string {
-  return new Intl.NumberFormat("en-PH", {
-    maximumFractionDigits: 3,
-  }).format(milli / 1000);
+  return milliUnitsFormatter.format(milli / 1000);
 }
 
 const MAX_SAFE_MILLI = BigInt(Number.MAX_SAFE_INTEGER);

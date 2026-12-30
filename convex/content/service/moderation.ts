@@ -1,10 +1,9 @@
-// Phase 7 content moderation domain service: db-free text bounds/helpers,
+// Content moderation domain service: db-free text bounds/helpers,
 // moderation-staff DTO visibility policy, and OpenAI text moderation through
 // the shared provider adapter. Convex endpoints in ../moderation.ts and the
 // queued worker in ../moderationQueue.ts call these helpers; preflight stays
 // fail-closed unless the explicit ALLOW_UNMODERATED_TEXT=true bypass is set.
 import { ConvexError } from "convex/values";
-import OpenAI from "openai";
 import {
   evaluatePolicy,
   hasPlatformPrivilege,
@@ -12,42 +11,24 @@ import {
 } from "../../../shared/policy";
 import { textModerationBypassEnabled } from "../../filesGateway/service";
 import { getOpenAiConfig } from "../../lib/config";
-import { ProviderError } from "../../lib/providers/errors";
 import {
+  ProviderError,
+  sanitizeProviderErrorMessage,
+} from "../../lib/providers/errors";
+import {
+  getOpenAiClient,
   moderateTexts,
   type OpenAiModerationClient,
 } from "../../lib/providers/openai";
-import { truncateUtf16Safe } from "../../lib/text";
+import { MODERATION_LIMITS } from "./limits";
 
-export { textModerationBypassEnabled };
+export { MODERATION_LIMITS, textModerationBypassEnabled };
 
 const MAX_TEXTS = 50;
 const MAX_TEXT_LENGTH = 10_000;
 const MAX_TOTAL_TEXT_LENGTH = 50_000;
 const MODERATION_TIMEOUT_MS = 10_000;
 const MAX_ERROR_MESSAGE_LENGTH = 500;
-
-/**
- * Shared input bounds. Content mutations must reject text beyond these limits
- * so every stored text fits the moderation queue without truncation.
- */
-export const MODERATION_LIMITS = {
-  maxTexts: 20,
-  maxTextLength: 10_000,
-  maxTotalTextLength: 50_000,
-  maxTitleLength: 200,
-  maxDescriptionLength: 5_000,
-  maxCategoryLength: 100,
-  maxTypeLength: 100,
-  maxUnitLength: 50,
-  maxColorLength: 100,
-  maxTags: 20,
-  maxTagLength: 50,
-  maxRequirements: 20,
-  maxRequirementLength: 500,
-  maxNotesLength: 5_000,
-  maxFormResponsesLength: 10_000,
-} as const;
 
 export function assertMaxLength(
   value: string,
@@ -123,47 +104,16 @@ export function stripModerationMetadata<
     moderationCategory?: unknown;
     moderationTaskId?: unknown;
   },
->(doc: T): T {
+>(
+  doc: T,
+): Omit<T, "moderationStatus" | "moderationCategory" | "moderationTaskId"> {
   const {
     moderationStatus: _moderationStatus,
     moderationCategory: _moderationCategory,
     moderationTaskId: _moderationTaskId,
     ...rest
   } = doc;
-  return rest as T;
-}
-
-let openaiClient: OpenAI | null = null;
-let openaiClientKey: string | undefined;
-function getOpenAI(apiKey: string): OpenAI {
-  if (!openaiClient || openaiClientKey !== apiKey) {
-    openaiClient = new OpenAI({
-      apiKey,
-      timeout: MODERATION_TIMEOUT_MS,
-    });
-    openaiClientKey = apiKey;
-  }
-  return openaiClient;
-}
-
-function redactModerationSecrets(value: string): string {
-  let redacted = value;
-  const apiKey = getOpenAiConfig().apiKey;
-  if (apiKey) {
-    redacted = redacted.split(apiKey).join("[redacted]");
-  }
-  return redacted
-    .replace(/\bsk-[A-Za-z0-9_-]{6,}\b/g, "[redacted]")
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]");
-}
-
-function stripControlCharacters(value: string): string {
-  let out = "";
-  for (const char of value) {
-    const code = char.charCodeAt(0);
-    out += code < 32 || code === 127 ? " " : char;
-  }
-  return out;
+  return rest;
 }
 
 const SAFE_OPENAI_VALIDATION_MESSAGES: ReadonlySet<string> = new Set([
@@ -205,25 +155,28 @@ function providerSafeMessage(error: ProviderError): string {
  * Fail-closed moderation error formatter for logs, task `lastError`, and audit
  * details. ProviderErrors are reduced to safe classification/status text (never
  * raw SDK bodies, request data, or causes); arbitrary errors have configured
- * keys/Bearer tokens redacted, control characters stripped, and are bounded.
+ * keys/secrets redacted, control characters stripped, and are bounded.
  */
 export function sanitizeModerationErrorMessage(
   error: unknown,
   maxLength: number = MAX_ERROR_MESSAGE_LENGTH,
 ): string {
+  const apiKey = getOpenAiConfig().apiKey;
   let raw: string;
   if (error instanceof ProviderError) {
     raw = providerSafeMessage(error);
   } else if (error instanceof Error) {
-    raw = redactModerationSecrets(error.message);
+    raw = error.message;
   } else if (typeof error === "string") {
-    raw = redactModerationSecrets(error);
+    raw = error;
   } else {
     raw = "Unknown moderation error";
   }
-  const normalized = stripControlCharacters(raw).replace(/\s+/g, " ").trim();
-  const bounded = normalized || "Unknown moderation error";
-  return truncateUtf16Safe(bounded, maxLength);
+  return sanitizeProviderErrorMessage(raw, {
+    extraSecrets: apiKey ? [apiKey] : [],
+    fallback: "Unknown moderation error",
+    maxLength,
+  });
 }
 
 /**
@@ -247,7 +200,7 @@ export async function moderateTextItems(
     return { flagged: false, categories: "" };
   }
 
-  const sdk = getOpenAI(apiKey);
+  const sdk = getOpenAiClient(apiKey, MODERATION_TIMEOUT_MS);
   const client: OpenAiModerationClient = {
     moderations: {
       create: async (params, options) =>

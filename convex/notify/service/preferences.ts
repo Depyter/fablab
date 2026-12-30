@@ -1,4 +1,4 @@
-// Phase 6 notify preferences domain service: owns `notificationPreferences`
+// Notify preferences domain service: owns `notificationPreferences`
 // table access and business rules (per-user, per-organization opt-out center,
 // opt-in defaults when no row exists, upsert keeping one row per org/user, and
 // audit). Convex endpoints in ../preferences.ts stay thin authz/validator

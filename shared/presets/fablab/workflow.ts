@@ -1,20 +1,11 @@
 // Pure project workflow state machine — the single source of truth for
-// which status transitions are legal. Ported from src/lib/project-workflow.ts
-// (same graphs/labels as production) with no Convex/frontend imports:
-// unknown project types now throw instead of silently falling back.
+// which status transitions are legal. Same graphs/labels as production with
+// no Convex/frontend imports: unknown project types now throw instead of
+// silently falling back.
 
 export type ProjectType = "WORKSHOP" | "FABRICATION";
 
-export type ProjectStatus =
-  | "pending"
-  | "approved"
-  | "rejected"
-  | "completed"
-  | "cancelled"
-  | "paid"
-  | "claimed";
-
-export const PROJECT_STATUSES: ReadonlyArray<ProjectStatus> = [
+export const PROJECT_STATUSES = [
   "pending",
   "approved",
   "rejected",
@@ -22,7 +13,9 @@ export const PROJECT_STATUSES: ReadonlyArray<ProjectStatus> = [
   "cancelled",
   "paid",
   "claimed",
-];
+] as const;
+
+export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
 
 export const DEFAULT_STATUS_LABELS: Record<ProjectStatus, string> = {
   pending: "Review",

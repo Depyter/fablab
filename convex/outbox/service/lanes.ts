@@ -24,6 +24,7 @@
 // Legacy rows with undefined `lane`/`sequence` are treated as combined
 // effect/sequential rows at sequence 0 and are still discovered via `by_due`.
 import type { Doc } from "../../_generated/dataModel";
+import { compareByCreationAsc } from "../../lib/invariants";
 
 /** Dispatcher lane separating state projection from side-effect dispatch. */
 export type DomainEventLane = "state" | "effect";
@@ -40,11 +41,6 @@ export function lanesForEventType(eventType: string): Array<DomainEventLane> {
   return ["effect"];
 }
 
-/** True when the event type has business-state projection handled by state lane. */
-export function hasStateProjection(eventType: string): boolean {
-  return SPLIT_LANE_EVENT_TYPES.has(eventType);
-}
-
 /** Legacy rows without a lane are processed as effect/sequential rows. */
 export function normalizeLane(
   lane: DomainEventLane | undefined,
@@ -57,32 +53,105 @@ export function normalizeSequence(sequence: number | undefined): number {
   return sequence ?? 0;
 }
 
-/** Deterministic creation-order tie-break matching the previous outbox sort. */
-export function compareEventRows(
-  a: Pick<Doc<"domainEvents">, "_id" | "_creationTime">,
-  b: Pick<Doc<"domainEvents">, "_id" | "_creationTime">,
-): number {
-  if (a._creationTime !== b._creationTime) {
-    return a._creationTime - b._creationTime;
-  }
-  return a._id < b._id ? -1 : a._id > b._id ? 1 : 0;
-}
+type OrderableEventRow = Pick<
+  Doc<"domainEvents">,
+  | "_id"
+  | "_creationTime"
+  | "organizationId"
+  | "consumedAt"
+  | "deadLetteredAt"
+  | "lane"
+  | "sequence"
+>;
 
-function isOlderByCreation(
-  row: Pick<Doc<"domainEvents">, "_id" | "_creationTime">,
-  event: Pick<Doc<"domainEvents">, "_id" | "_creationTime">,
-): boolean {
-  if (row._creationTime !== event._creationTime) {
-    return row._creationTime < event._creationTime;
-  }
-  return row._id < event._id;
-}
+type OrderableAggregateRow = OrderableEventRow & { nextAttemptAt?: number };
 
 /** Outcome of per-aggregate ordering inspection for one event. */
 export interface EventOrderDeferral {
   defer: boolean;
   blockedByDeadLetterState: boolean;
   maxBlockingNextAttemptAt: number;
+}
+
+function orderPrecedes(
+  row: OrderableEventRow,
+  event: OrderableEventRow,
+  rowSequence: number,
+  eventSequence: number,
+): boolean {
+  return (
+    rowSequence < eventSequence ||
+    (rowSequence === eventSequence && compareByCreationAsc(row, event) < 0)
+  );
+}
+
+function noteDeferral(
+  state: EventOrderDeferral,
+  nextAttemptAt: number | undefined,
+): void {
+  state.defer = true;
+  state.maxBlockingNextAttemptAt = Math.max(
+    state.maxBlockingNextAttemptAt,
+    nextAttemptAt ?? 0,
+  );
+}
+
+function collectStateLaneBlockers(
+  event: OrderableEventRow,
+  eventSequence: number,
+  rows: ReadonlyArray<OrderableAggregateRow>,
+): EventOrderDeferral {
+  const state: EventOrderDeferral = {
+    defer: false,
+    blockedByDeadLetterState: false,
+    maxBlockingNextAttemptAt: 0,
+  };
+  for (const row of rows) {
+    if (row._id === event._id) continue;
+    if (row.organizationId !== event.organizationId) continue;
+    if (row.consumedAt !== 0 || normalizeLane(row.lane) !== "state") continue;
+    const rowSequence = normalizeSequence(row.sequence);
+    if (orderPrecedes(row, event, rowSequence, eventSequence)) {
+      noteDeferral(state, row.nextAttemptAt);
+    }
+  }
+  return state;
+}
+
+function collectEffectLaneBlockers(
+  event: OrderableEventRow,
+  eventSequence: number,
+  rows: ReadonlyArray<OrderableAggregateRow>,
+): EventOrderDeferral {
+  const state: EventOrderDeferral = {
+    defer: false,
+    blockedByDeadLetterState: false,
+    maxBlockingNextAttemptAt: 0,
+  };
+  for (const row of rows) {
+    if (row._id === event._id) continue;
+    if (row.organizationId !== event.organizationId) continue;
+    const rowLane = normalizeLane(row.lane);
+    const rowSequence = normalizeSequence(row.sequence);
+    // Effect lane depends on state projection at or before its version.
+    // Pending and dead-lettered state rows both block dependent effects:
+    // dead-lettered state rows never completed their business-state projection.
+    if (rowLane === "state") {
+      if (rowSequence > eventSequence) continue;
+      if (row.deadLetteredAt !== undefined) {
+        state.defer = true;
+        state.blockedByDeadLetterState = true;
+      } else if (row.consumedAt === 0) {
+        noteDeferral(state, row.nextAttemptAt);
+      }
+      continue;
+    }
+    if (row.consumedAt !== 0) continue;
+    if (orderPrecedes(row, event, rowSequence, eventSequence)) {
+      noteDeferral(state, row.nextAttemptAt);
+    }
+  }
+  return state;
 }
 
 /**
@@ -101,112 +170,13 @@ export interface EventOrderDeferral {
  * while still enforcing ordered state and ordered effects per aggregate.
  */
 export function inspectEventOrderDeferral(
-  event: Pick<
-    Doc<"domainEvents">,
-    | "_id"
-    | "_creationTime"
-    | "organizationId"
-    | "consumedAt"
-    | "deadLetteredAt"
-    | "lane"
-    | "sequence"
-  >,
-  aggregateRows: ReadonlyArray<
-    Pick<
-      Doc<"domainEvents">,
-      | "_id"
-      | "_creationTime"
-      | "organizationId"
-      | "consumedAt"
-      | "deadLetteredAt"
-      | "lane"
-      | "sequence"
-    > & { nextAttemptAt?: number }
-  >,
+  event: OrderableEventRow,
+  aggregateRows: ReadonlyArray<OrderableAggregateRow>,
 ): EventOrderDeferral {
   const eventLane = normalizeLane(event.lane);
   const eventSequence = normalizeSequence(event.sequence);
-  let defer = false;
-  let blockedByDeadLetterState = false;
-  let maxBlockingNextAttemptAt = 0;
-  for (const row of aggregateRows) {
-    if (row._id === event._id) continue;
-    if (row.organizationId !== event.organizationId) continue;
-    const rowLane = normalizeLane(row.lane);
-    const rowSequence = normalizeSequence(row.sequence);
-    if (eventLane === "state") {
-      if (row.consumedAt !== 0 || rowLane !== "state") continue;
-      if (
-        rowSequence < eventSequence ||
-        (rowSequence === eventSequence && isOlderByCreation(row, event))
-      ) {
-        defer = true;
-        maxBlockingNextAttemptAt = Math.max(
-          maxBlockingNextAttemptAt,
-          row.nextAttemptAt ?? 0,
-        );
-      }
-      continue;
-    }
-    // Effect lane depends on state projection at or before its version.
-    // Pending and dead-lettered state rows both block dependent effects:
-    // dead-lettered state rows never completed their business-state projection.
-    if (rowLane === "state") {
-      if (rowSequence <= eventSequence) {
-        if (row.deadLetteredAt !== undefined) {
-          defer = true;
-          blockedByDeadLetterState = true;
-        } else if (row.consumedAt === 0) {
-          defer = true;
-          maxBlockingNextAttemptAt = Math.max(
-            maxBlockingNextAttemptAt,
-            row.nextAttemptAt ?? 0,
-          );
-        }
-      }
-      continue;
-    }
-    if (row.consumedAt !== 0) continue;
-    if (
-      rowSequence < eventSequence ||
-      (rowSequence === eventSequence && isOlderByCreation(row, event))
-    ) {
-      defer = true;
-      maxBlockingNextAttemptAt = Math.max(
-        maxBlockingNextAttemptAt,
-        row.nextAttemptAt ?? 0,
-      );
-    }
+  if (eventLane === "state") {
+    return collectStateLaneBlockers(event, eventSequence, aggregateRows);
   }
-  return { defer, blockedByDeadLetterState, maxBlockingNextAttemptAt };
-}
-
-/**
- * Boolean convenience wrapper around {@link inspectEventOrderDeferral}.
- */
-export function shouldDeferEventForOrder(
-  event: Pick<
-    Doc<"domainEvents">,
-    | "_id"
-    | "_creationTime"
-    | "organizationId"
-    | "consumedAt"
-    | "deadLetteredAt"
-    | "lane"
-    | "sequence"
-  >,
-  aggregateRows: ReadonlyArray<
-    Pick<
-      Doc<"domainEvents">,
-      | "_id"
-      | "_creationTime"
-      | "organizationId"
-      | "consumedAt"
-      | "deadLetteredAt"
-      | "lane"
-      | "sequence"
-    >
-  >,
-): boolean {
-  return inspectEventOrderDeferral(event, aggregateRows).defer;
+  return collectEffectLaneBlockers(event, eventSequence, aggregateRows);
 }

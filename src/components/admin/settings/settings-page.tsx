@@ -30,9 +30,11 @@ export function SettingsPage() {
           <OrganizationSettings />
         </TabsContent>
         <TabsContent value="notifications">
-          <NotificationSettingsForm />
-          <TemplatesSection />
-          <MyNotificationPreferences />
+          <div className="grid gap-4">
+            <NotificationSettingsForm />
+            <TemplatesSection />
+            <MyNotificationPreferences />
+          </div>
         </TabsContent>
         <TabsContent value="announcements">
           <AnnouncementsSection />

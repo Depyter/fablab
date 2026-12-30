@@ -1,4 +1,4 @@
-// Phase 3 payments: recorded payments/refunds against bookings.
+// Payments: recorded payments/refunds against bookings.
 // Recording a payment that covers the booking total transitions it to
 // paid through the lifecycle engine (actor "system").
 // Thin endpoints: authz + args validators; domain logic and table access live

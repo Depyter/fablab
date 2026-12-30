@@ -7,9 +7,11 @@ import { useConvexMutation } from "@convex-dev/react-query";
 import { useQueryClient } from "@tanstack/react-query";
 import type { FunctionReturnType } from "convex/server";
 import { Pencil } from "lucide-react";
-import * as React from "react";
+import { type SubmitEvent, useState } from "react";
 import { toast } from "sonner";
-import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
+import { DetailItem } from "@/components/admin/shared/detail-item";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { parseSelectValue } from "@/components/admin/shared/select-utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
@@ -31,37 +33,41 @@ import {
 } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  basePriceItem,
   formatMinutes,
-  formatPeso,
+  itemPriceLabel,
   parsePesosToCents,
   parsePositiveInt,
 } from "./format";
 
-export type PriceItemLike = {
-  itemId: string;
-  variantName?: string;
-  kind: "flat" | "time";
-  amountCents?: number;
-  setupFeeCents?: number;
-  timeRateCents?: number;
-  unitName?: "minute" | "hour" | "day";
-};
+export type PriceBookRow = FunctionReturnType<
+  typeof api.catalog.priceBooks.listPriceBooks
+>[number];
 
-export type PriceBookLike = {
-  _id: string;
-  name: string;
-  currency: string;
-  status: string;
-  items: PriceItemLike[];
-};
+export type PriceItemRow = PriceBookRow["items"][number];
 
 export type EventTypeRow = FunctionReturnType<
   typeof api.events.eventTypes.listEventTypes
 >[number];
 
-type PriceKind = "flat" | "time";
-type Visibility = "public" | "unlisted" | "private";
-type TimeUnit = "minute" | "hour" | "day";
+const VISIBILITY_OPTIONS = ["public", "unlisted", "private"] as const;
+type Visibility = (typeof VISIBILITY_OPTIONS)[number];
+
+const PRICE_KIND_OPTIONS = ["flat", "time"] as const;
+type PriceKind = (typeof PRICE_KIND_OPTIONS)[number];
+
+const TIME_UNIT_OPTIONS = ["minute", "hour", "day"] as const;
+type TimeUnit = (typeof TIME_UNIT_OPTIONS)[number];
+
+type NewPriceItem =
+  | { itemId: string; kind: "flat"; amountCents: number }
+  | {
+      itemId: string;
+      kind: "time";
+      setupFeeCents: number;
+      timeRateCents: number;
+      unitName: TimeUnit;
+    };
 
 function slugify(value: string): string {
   return value
@@ -71,32 +77,20 @@ function slugify(value: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
-export function priceSummary(book: PriceBookLike | undefined): string {
+export function priceSummary(book: PriceBookRow | undefined): string {
   if (!book) return "No price book";
-  const base = book.items.find((item) => !item.variantName) ?? book.items[0];
+  const base = basePriceItem(book);
   if (!base) return "No price items";
-  if (base.kind === "flat") {
-    return `${formatPeso(base.amountCents, book.currency)} flat`;
-  }
-  const unit = base.unitName ?? "hour";
-  return `${formatPeso(base.setupFeeCents, book.currency)} + ${formatPeso(base.timeRateCents, book.currency)}/${unit}`;
+  const label = itemPriceLabel(base, book.currency);
+  return base.kind === "flat" ? `${label} flat` : label;
 }
 
-function DetailItem({
-  label,
-  children,
-  className,
-}: {
-  label: string;
-  children: React.ReactNode;
-  className?: string;
-}) {
-  return (
-    <div className={className ?? "grid gap-0.5"}>
-      <dt className="text-xs font-medium text-muted-foreground">{label}</dt>
-      <dd className="text-sm font-medium wrap-break-word">{children}</dd>
-    </div>
-  );
+function visibilityLabel(service: EventTypeRow): string {
+  const base =
+    service.visibility.charAt(0).toUpperCase() + service.visibility.slice(1);
+  return service.availability === "unavailable"
+    ? `${base} · Unavailable`
+    : base;
 }
 
 function ServiceDetails({
@@ -105,7 +99,7 @@ function ServiceDetails({
   onEdit,
 }: {
   service: EventTypeRow;
-  book: PriceBookLike | undefined;
+  book: PriceBookRow | undefined;
   onEdit: () => void;
 }) {
   return (
@@ -117,31 +111,33 @@ function ServiceDetails({
         </Button>
       </div>
       <dl className="grid gap-x-6 gap-y-4 sm:grid-cols-2">
-        <DetailItem label="Slug">{service.slug}</DetailItem>
-        <DetailItem label="Visibility">
-          {service.visibility.charAt(0).toUpperCase() +
-            service.visibility.slice(1)}
-          {service.availability === "unavailable" ? " · Unavailable" : ""}
-        </DetailItem>
-        <DetailItem label="Capacity">{service.capacity}</DetailItem>
-        <DetailItem label="Duration">
-          {formatMinutes(service.durationMinutes)}
-        </DetailItem>
+        <DetailItem label="Slug" value={service.slug} />
+        <DetailItem label="Visibility" value={visibilityLabel(service)} />
+        <DetailItem label="Capacity" value={service.capacity} />
+        <DetailItem
+          label="Duration"
+          value={formatMinutes(service.durationMinutes)}
+        />
         {service.recurrenceFreq ? (
-          <DetailItem label="Recurrence">{service.recurrenceFreq}</DetailItem>
+          <DetailItem label="Recurrence" value={service.recurrenceFreq} />
         ) : null}
         {service.timeZone ? (
-          <DetailItem label="Time zone">{service.timeZone}</DetailItem>
+          <DetailItem label="Time zone" value={service.timeZone} />
         ) : null}
-        <DetailItem label="Price book">
-          {book ? `${book.name} (${book.status})` : "None linked"}
-        </DetailItem>
-        <DetailItem label="Pricing">{priceSummary(book)}</DetailItem>
-        <DetailItem label="Description" className="grid gap-0.5 sm:col-span-2">
-          <span className="font-normal text-muted-foreground">
-            {service.description || "—"}
-          </span>
-        </DetailItem>
+        <DetailItem
+          label="Price book"
+          value={book ? `${book.name} (${book.status})` : "None linked"}
+        />
+        <DetailItem label="Pricing" value={priceSummary(book)} />
+        <DetailItem
+          label="Description"
+          className="sm:col-span-2"
+          value={
+            <span className="font-normal text-muted-foreground">
+              {service.description || "—"}
+            </span>
+          }
+        />
       </dl>
       {book && book.items.length > 0 ? (
         <div className="grid gap-2 border-t border-border pt-4">
@@ -157,9 +153,7 @@ function ServiceDetails({
                   <Badge variant="secondary">{item.variantName}</Badge>
                 ) : null}
                 <span className="text-muted-foreground">
-                  {item.kind === "flat"
-                    ? `${formatPeso(item.amountCents, book.currency)} flat`
-                    : `${formatPeso(item.setupFeeCents, book.currency)} setup + ${formatPeso(item.timeRateCents, book.currency)}/${item.unitName ?? "hour"}`}
+                  {itemPriceLabel(item, book.currency)}
                 </span>
               </li>
             ))}
@@ -187,7 +181,7 @@ function ServiceForm({
   onCancel,
 }: {
   service: EventTypeRow | null;
-  book: PriceBookLike | undefined;
+  book: PriceBookRow | undefined;
   /** Organization IANA zone from the caller, when available. */
   orgTimeZone?: string;
   onDone: () => void;
@@ -208,38 +202,112 @@ function ServiceForm({
   );
   const isEdit = service !== null;
 
-  const [submitting, setSubmitting] = React.useState(false);
-  const [name, setName] = React.useState(service?.name ?? "");
-  const [slug, setSlug] = React.useState("");
-  const [description, setDescription] = React.useState(
-    service?.description ?? "",
+  const [submitting, setSubmitting] = useState(false);
+  const [name, setName] = useState(service?.name ?? "");
+  const [slug, setSlug] = useState("");
+  const [description, setDescription] = useState(service?.description ?? "");
+  // `null` means the user hasn't edited the field, so it follows the
+  // resolved default (allowing a late-loading org timezone to apply).
+  const [timeZoneOverride, setTimeZoneOverride] = useState<string | null>(
+    service?.timeZone ?? null,
   );
-  const [timeZone, setTimeZone] = React.useState(
-    service?.timeZone ?? defaultTimeZone,
-  );
-  const [durationMinutes, setDurationMinutes] = React.useState(
+  const timeZone = timeZoneOverride ?? defaultTimeZone;
+  const [durationMinutes, setDurationMinutes] = useState(
     service ? String(service.durationMinutes) : "60",
   );
-  const [capacity, setCapacity] = React.useState(
+  const [capacity, setCapacity] = useState(
     service ? String(service.capacity) : "12",
   );
-  const [visibility, setVisibility] = React.useState<Visibility>(
+  const [visibility, setVisibility] = useState<Visibility>(
     service?.visibility ?? "public",
   );
-  const [kind, setKind] = React.useState<PriceKind>("flat");
-  const [amountPesos, setAmountPesos] = React.useState("");
-  const [setupFeePesos, setSetupFeePesos] = React.useState("");
-  const [timeRatePesos, setTimeRatePesos] = React.useState("");
-  const [unitName, setUnitName] = React.useState<TimeUnit>("hour");
+  const [kind, setKind] = useState<PriceKind>("flat");
+  const [amountPesos, setAmountPesos] = useState("");
+  const [setupFeePesos, setSetupFeePesos] = useState("");
+  const [timeRatePesos, setTimeRatePesos] = useState("");
+  const [unitName, setUnitName] = useState<TimeUnit>("hour");
 
-  async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
+  async function saveEdit(input: {
+    trimmedName: string;
+    descriptionText: string;
+    duration: number;
+    capacity: number;
+  }) {
+    if (!service) return;
+    setSubmitting(true);
+    try {
+      await updateEventType({
+        eventTypeId: service._id,
+        name: input.trimmedName,
+        description: input.descriptionText,
+        timeZone: timeZone.trim() || defaultTimeZone,
+        durationMinutes: input.duration,
+        capacity: input.capacity,
+        visibility,
+      });
+      toast.success("Service updated", { description: input.trimmedName });
+      void queryClient.invalidateQueries();
+      onDone();
+    } catch (error) {
+      toast.error(cleanErrorMessage(error));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function saveCreate(input: {
+    trimmedName: string;
+    descriptionText: string;
+    duration: number;
+    capacity: number;
+    resolvedSlug: string;
+    sendSlug: boolean;
+    priceItem: NewPriceItem;
+  }) {
+    setSubmitting(true);
+    try {
+      const { priceBookId } = await createPriceBookWithItem({
+        name: `${input.trimmedName} price book`,
+        currency: "PHP",
+        items: [input.priceItem],
+      });
+      await createEventType({
+        name: input.trimmedName,
+        slug: input.sendSlug ? input.resolvedSlug : undefined,
+        description: input.descriptionText,
+        timeZone: timeZone.trim() || defaultTimeZone,
+        durationMinutes: input.duration,
+        capacity: input.capacity,
+        visibility,
+        priceBookId,
+      });
+      toast.success("Service created", {
+        description: input.trimmedName,
+      });
+      void queryClient.invalidateQueries();
+      setName("");
+      setSlug("");
+      setDescription("");
+      setAmountPesos("");
+      setSetupFeePesos("");
+      setTimeRatePesos("");
+      onDone();
+    } catch (error) {
+      toast.error(cleanErrorMessage(error));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmedName = name.trim();
     if (!trimmedName) {
       toast.error("Name is required");
       return;
     }
-    if (!description.trim()) {
+    const descriptionText = description.trim();
+    if (!descriptionText) {
       toast.error("Description is required");
       return;
     }
@@ -254,89 +322,58 @@ function ServiceForm({
       return;
     }
 
-    setSubmitting(true);
-    try {
-      if (isEdit) {
-        await updateEventType({
-          eventTypeId: service._id,
-          name: trimmedName,
-          description: description.trim(),
-          timeZone: timeZone.trim() || defaultTimeZone,
-          durationMinutes: duration,
-          capacity: cap,
-          visibility,
-        });
-        toast.success("Service updated", { description: trimmedName });
-        void queryClient.invalidateQueries();
-        onDone();
-        return;
-      }
+    if (isEdit) {
+      await saveEdit({
+        trimmedName,
+        descriptionText,
+        duration,
+        capacity: cap,
+      });
+      return;
+    }
 
-      const amountCents =
-        kind === "flat" ? parsePesosToCents(amountPesos) : null;
-      const setupFeeCents =
-        kind === "time" ? parsePesosToCents(setupFeePesos) : null;
-      const timeRateCents =
-        kind === "time" ? parsePesosToCents(timeRatePesos) : null;
-      if (kind === "flat" && amountCents === null) {
+    const resolvedSlug = slug.trim() ? slugify(slug) : slugify(trimmedName);
+    const itemId = resolvedSlug || `service-${Date.now().toString(36)}`;
+    let priceItem: NewPriceItem;
+    if (kind === "flat") {
+      const amountCents = parsePesosToCents(amountPesos);
+      if (amountCents === null) {
         toast.error("Enter a valid flat amount in pesos");
         return;
       }
-      if (
-        kind === "time" &&
-        (setupFeeCents === null || timeRateCents === null)
-      ) {
+      priceItem = { itemId, kind: "flat", amountCents };
+    } else {
+      const setupFeeCents = parsePesosToCents(setupFeePesos);
+      const timeRateCents = parsePesosToCents(timeRatePesos);
+      if (setupFeeCents === null || timeRateCents === null) {
         toast.error("Enter valid setup fee and time rate in pesos");
         return;
       }
-
-      const resolvedSlug = slug.trim() ? slugify(slug) : slugify(trimmedName);
-      const itemId = resolvedSlug || `service-${Date.now().toString(36)}`;
-      const { priceBookId } = await createPriceBookWithItem({
-        name: `${trimmedName} price book`,
-        currency: "PHP",
-        items: [
-          kind === "flat"
-            ? {
-                itemId,
-                kind: "flat" as const,
-                amountCents: amountCents ?? 0,
-              }
-            : {
-                itemId,
-                kind: "time" as const,
-                setupFeeCents: setupFeeCents ?? 0,
-                timeRateCents: timeRateCents ?? 0,
-                unitName,
-              },
-        ],
-      });
-      await createEventType({
-        name: trimmedName,
-        slug: slug.trim() ? resolvedSlug : undefined,
-        description: description.trim(),
-        timeZone: timeZone.trim() || defaultTimeZone,
-        durationMinutes: duration,
-        capacity: cap,
-        visibility,
-        priceBookId,
-      });
-      toast.success("Service created", {
-        description: trimmedName,
-      });
-      void queryClient.invalidateQueries();
-      setName("");
-      setSlug("");
-      setDescription("");
-      setAmountPesos("");
-      setSetupFeePesos("");
-      setTimeRatePesos("");
-      onDone();
-    } catch (error) {
-      toast.error(errorMessage(error));
-    } finally {
-      setSubmitting(false);
+      priceItem = {
+        itemId,
+        kind: "time",
+        setupFeeCents,
+        timeRateCents,
+        unitName,
+      };
     }
+
+    await saveCreate({
+      trimmedName,
+      descriptionText,
+      duration,
+      capacity: cap,
+      resolvedSlug,
+      sendSlug: slug.trim().length > 0,
+      priceItem,
+    });
+  }
+
+  let submitLabel = "Create service";
+  if (isEdit) {
+    submitLabel = submitting ? "Saving…" : "Save changes";
+  } else if (submitting) {
+    submitLabel = "Creating…";
   }
 
   return (
@@ -404,14 +441,18 @@ function ServiceForm({
             <Input
               id="service-timezone"
               value={timeZone}
-              onChange={(event) => setTimeZone(event.target.value)}
+              onChange={(event) => setTimeZoneOverride(event.target.value)}
             />
           </Field>
           <Field>
             <FieldLabel htmlFor="service-visibility">Visibility</FieldLabel>
             <Select
               value={visibility}
-              onValueChange={(value) => setVisibility(value as Visibility)}
+              onValueChange={(value) =>
+                setVisibility(
+                  parseSelectValue(value, VISIBILITY_OPTIONS, "public"),
+                )
+              }
             >
               <SelectTrigger id="service-visibility">
                 <SelectValue />
@@ -435,7 +476,9 @@ function ServiceForm({
               <FieldLabel htmlFor="service-kind">Price kind</FieldLabel>
               <Select
                 value={kind}
-                onValueChange={(value) => setKind(value as PriceKind)}
+                onValueChange={(value) =>
+                  setKind(parseSelectValue(value, PRICE_KIND_OPTIONS, "flat"))
+                }
               >
                 <SelectTrigger id="service-kind">
                   <SelectValue />
@@ -487,7 +530,11 @@ function ServiceForm({
                   <FieldLabel htmlFor="service-unit">Rate per</FieldLabel>
                   <Select
                     value={unitName}
-                    onValueChange={(value) => setUnitName(value as TimeUnit)}
+                    onValueChange={(value) =>
+                      setUnitName(
+                        parseSelectValue(value, TIME_UNIT_OPTIONS, "hour"),
+                      )
+                    }
                   >
                     <SelectTrigger id="service-unit">
                       <SelectValue />
@@ -514,17 +561,33 @@ function ServiceForm({
           Cancel
         </Button>
         <Button type="submit" disabled={submitting}>
-          {submitting
-            ? isEdit
-              ? "Saving…"
-              : "Creating…"
-            : isEdit
-              ? "Save changes"
-              : "Create service"}
+          {submitLabel}
         </Button>
       </div>
     </form>
   );
+}
+
+function serviceSheetTitle(
+  service: EventTypeRow | null | undefined,
+  editing: boolean,
+): string {
+  if (!service) return "New service";
+  if (editing) return "Edit service";
+  return service.name;
+}
+
+function serviceSheetDescription(
+  service: EventTypeRow | null | undefined,
+  editing: boolean,
+): string {
+  if (!service) {
+    return "Creates a price book with one price item, then the service linked to it. Images are not supported in this version yet.";
+  }
+  if (editing) {
+    return "Update the service details. Pricing is managed from the Price books tab.";
+  }
+  return "Service details and pricing.";
 }
 
 export function ServiceSidePage({
@@ -537,7 +600,7 @@ export function ServiceSidePage({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   service?: EventTypeRow | null;
-  book?: PriceBookLike;
+  book?: PriceBookRow;
   /**
    * Organization IANA zone used as the default for a service without its
    * own zone. Optional: when unavailable the form keeps its documented
@@ -545,9 +608,14 @@ export function ServiceSidePage({
    */
   orgTimeZone?: string;
 }) {
-  const [editing, setEditing] = React.useState(false);
+  const [editing, setEditing] = useState(false);
   const isCreate = !service;
   const isEditing = isCreate || editing;
+
+  function closeForm() {
+    if (isCreate) onOpenChange(false);
+    else setEditing(false);
+  }
 
   return (
     <Sheet
@@ -559,42 +627,26 @@ export function ServiceSidePage({
     >
       <SheetContent side="right" wide className="flex flex-col">
         <SheetHeader>
-          <SheetTitle>
-            {isCreate
-              ? "New service"
-              : isEditing
-                ? "Edit service"
-                : service.name}
-          </SheetTitle>
+          <SheetTitle>{serviceSheetTitle(service, isEditing)}</SheetTitle>
           <SheetDescription>
-            {isCreate
-              ? "Creates a price book with one price item, then the service linked to it. Images are not supported in this version yet."
-              : isEditing
-                ? "Update the service details. Pricing is managed from the Price books tab."
-                : "Service details and pricing."}
+            {serviceSheetDescription(service, isEditing)}
           </SheetDescription>
         </SheetHeader>
         <ScrollArea className="min-h-0 flex-1">
           <div className="px-4 pb-4 sm:px-6 sm:pb-6">
-            {isEditing ? (
-              <ServiceForm
-                service={service ?? null}
-                book={book}
-                orgTimeZone={orgTimeZone}
-                onDone={() => {
-                  if (isCreate) onOpenChange(false);
-                  else setEditing(false);
-                }}
-                onCancel={() => {
-                  if (isCreate) onOpenChange(false);
-                  else setEditing(false);
-                }}
-              />
-            ) : (
+            {service && !isEditing ? (
               <ServiceDetails
                 service={service}
                 book={book}
                 onEdit={() => setEditing(true)}
+              />
+            ) : (
+              <ServiceForm
+                service={service ?? null}
+                book={book}
+                orgTimeZone={orgTimeZone}
+                onDone={closeForm}
+                onCancel={closeForm}
               />
             )}
           </div>

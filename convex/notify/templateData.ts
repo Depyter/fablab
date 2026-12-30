@@ -1,6 +1,7 @@
-// Phase 4 notify: default notification templates as plain data plus strict
-// placeholder rendering (no silent fallback for missing variables, malformed
-// placeholders rejected, interpolation values HTML-escaped).
+// Notify: default notification templates as plain data plus strict placeholder
+// rendering (no silent fallback for missing variables, malformed placeholders
+// rejected, interpolation values HTML-escaped).
+import { stripControlCharacters } from "../lib/invariants";
 
 export interface NotificationTemplateData {
   subjectTemplate: string;
@@ -67,7 +68,7 @@ export const DEFAULT_NOTIFICATION_TEMPLATES: Record<
 };
 
 /** Variables each template key is allowed to reference from custom overrides. */
-export const TEMPLATE_VARIABLES: Record<string, readonly string[]> = {
+export const TEMPLATE_VARIABLES: Readonly<Record<string, readonly string[]>> = {
   "booking.created": ["bookingTitle", "participantName", "totalCents", "kind"],
   "booking.statusChanged": ["bookingTitle", "participantName", "from", "to"],
   "booking.cancelled": ["bookingTitle", "participantName"],
@@ -117,18 +118,9 @@ export function unescapeHtml(value: string): string {
   );
 }
 
-function isControlCode(code: number): boolean {
-  return code <= 0x1f || (code >= 0x7f && code <= 0x9f);
-}
-
 /** Strips C0/C1 control chars (incl. CR/LF), collapses whitespace, trims. */
 export function sanitizeHeaderText(value: string): string {
-  let out = "";
-  for (const ch of value) {
-    const code = ch.codePointAt(0) ?? 0;
-    out += isControlCode(code) ? " " : ch;
-  }
-  return out.replace(/\s+/g, " ").trim();
+  return stripControlCharacters(value, { collapseWhitespace: true });
 }
 
 /**
@@ -147,9 +139,8 @@ export function buildNotificationEmailHtml(escapedBody: string): string {
 export function normalizeRecipientEmail(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 254) return null;
-  for (const ch of trimmed) {
-    const code = ch.codePointAt(0) ?? 0;
-    if (isControlCode(code) || /\s/.test(ch)) return null;
+  if (stripControlCharacters(trimmed) !== trimmed || /\s/.test(trimmed)) {
+    return null;
   }
   if (
     !/^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/.test(

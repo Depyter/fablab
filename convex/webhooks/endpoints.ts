@@ -1,4 +1,4 @@
-// Phase 6 webhooks: org-scoped endpoint registry. Secrets are returned once
+// Webhooks: org-scoped endpoint registry. Secrets are returned once
 // on creation/rotation and never listed back to clients or written to audit
 // details. Management is restricted to owner/admin (`webhooks.manage`).
 // Thin endpoints: authz wrapper + args validators; domain logic and table

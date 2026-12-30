@@ -5,12 +5,18 @@ import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { ChevronRight, Search, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import {
   BookingStatusPill,
   BookingTypeBadge,
 } from "@/components/admin/shared/badges";
-import { formatDateTime, formatPHP } from "@/components/admin/shared/format";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { FilterChip } from "@/components/admin/shared/filter-chip";
+import {
+  formatDateTime,
+  formatPHP,
+  plural,
+} from "@/components/admin/shared/format";
 import { PageHeader } from "@/components/admin/shared/page-header";
 import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import { Button } from "@/components/ui/button";
@@ -21,7 +27,6 @@ import {
   InputGroupInput,
 } from "@/components/ui/input-group";
 import { Skeleton } from "@/components/ui/skeleton";
-import { cn } from "@/lib/utils";
 
 const STATUS_FILTERS = [
   { value: "all", label: "All" },
@@ -35,32 +40,6 @@ const STATUS_FILTERS = [
 ] as const;
 
 type StatusFilter = (typeof STATUS_FILTERS)[number]["value"];
-
-function FilterChip({
-  label,
-  active,
-  onClick,
-}: {
-  label: string;
-  active: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      aria-pressed={active}
-      onClick={onClick}
-      className={cn(
-        "inline-flex h-11 items-center rounded-full border px-3.5 text-[13px] leading-none font-medium whitespace-nowrap transition-colors sm:h-8 sm:px-3",
-        active
-          ? "border-foreground bg-foreground text-background hover:border-foreground hover:bg-foreground"
-          : "border-input bg-card text-foreground hover:border-foreground/40 hover:bg-muted",
-      )}
-    >
-      {label}
-    </button>
-  );
-}
 
 export function BookingsQueue() {
   const navigate = useNavigate();
@@ -77,27 +56,23 @@ export function BookingsQueue() {
     convexQuery(api.identity.memberships.listMembers, {}),
   );
 
-  const nameByProfileId = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const member of membersQuery.data ?? []) {
-      map.set(member.userProfileId, member.name);
-    }
-    return map;
-  }, [membersQuery.data]);
+  const nameByProfileId = new Map<string, string>();
+  for (const member of membersQuery.data ?? []) {
+    nameByProfileId.set(member.userProfileId, member.name);
+  }
 
-  const visibleBookings = useMemo(() => {
-    const bookings = bookingsQuery.data ?? [];
-    const query = search.trim().toLowerCase();
-    if (!query) return bookings;
-    return bookings.filter((booking) => {
-      const participantName =
-        nameByProfileId.get(booking.participantProfileId) ?? "";
-      return (
-        booking.title.toLowerCase().includes(query) ||
-        participantName.toLowerCase().includes(query)
-      );
-    });
-  }, [bookingsQuery.data, nameByProfileId, search]);
+  const bookings = bookingsQuery.data ?? [];
+  const query = search.trim().toLowerCase();
+  const visibleBookings = query
+    ? bookings.filter((booking) => {
+        const participantName =
+          nameByProfileId.get(booking.participantProfileId) ?? "";
+        return (
+          booking.title.toLowerCase().includes(query) ||
+          participantName.toLowerCase().includes(query)
+        );
+      })
+    : bookings;
 
   const participantName = (participantProfileId: string): string =>
     nameByProfileId.get(participantProfileId) ??
@@ -109,7 +84,7 @@ export function BookingsQueue() {
 
   const meta = bookingsQuery.isPending
     ? "Loading bookings…"
-    : `${visibleBookings.length} booking${visibleBookings.length === 1 ? "" : "s"} shown${filter !== "all" ? ` · ${filterLabel}` : ""}`;
+    : `${plural(visibleBookings.length, "booking")} shown${filter !== "all" ? ` · ${filterLabel}` : ""}`;
 
   const clearFilters = () => {
     setFilter("all");
@@ -167,7 +142,7 @@ export function BookingsQueue() {
 
       <section aria-label="Bookings list" aria-live="polite">
         {bookingsQuery.isPending ? (
-          <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
+          <div className="overflow-hidden rounded-2xl border border-border bg-card">
             <div className="grid gap-3 p-4 sm:p-5">
               <Skeleton className="h-14 rounded-xl" />
               <Skeleton className="h-14 rounded-xl" />
@@ -178,15 +153,11 @@ export function BookingsQueue() {
         ) : bookingsQuery.isError ? (
           <ErrorState
             title="Couldn’t load bookings"
-            message={
-              bookingsQuery.error instanceof Error
-                ? bookingsQuery.error.message
-                : "Please try again."
-            }
+            message={cleanErrorMessage(bookingsQuery.error)}
             onRetry={() => void bookingsQuery.refetch()}
           />
         ) : visibleBookings.length === 0 ? (
-          <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
+          <div className="overflow-hidden rounded-2xl border border-border bg-card">
             <EmptyState
               title={
                 search.trim()
@@ -210,7 +181,7 @@ export function BookingsQueue() {
             />
           </div>
         ) : (
-          <div className="overflow-hidden rounded-[1.25rem] border border-border bg-card">
+          <div className="overflow-hidden rounded-2xl border border-border bg-card">
             {/* Mobile: stacked list rows */}
             <ul className="divide-y divide-border md:hidden">
               {visibleBookings.map((booking) => (
@@ -248,7 +219,7 @@ export function BookingsQueue() {
             </ul>
 
             {/* Desktop: table */}
-            <div className="hidden md:block">
+            <div className="hidden overflow-x-auto md:block">
               <table className="w-full text-sm">
                 <caption className="sr-only">
                   Bookings, filter: {filterLabel}

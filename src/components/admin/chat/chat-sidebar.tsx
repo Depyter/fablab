@@ -1,5 +1,5 @@
 import type { Id } from "@convex/_generated/dataModel";
-import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
+import { Link, useMatch, useNavigate } from "@tanstack/react-router";
 import {
   Hash,
   Link2,
@@ -10,10 +10,11 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
-import { initialsOf } from "@/components/admin/shared/format";
+import { useEffect, useState } from "react";
+import { FilterChip } from "@/components/admin/shared/filter-chip";
+import { plural } from "@/components/admin/shared/format";
+import { UserAvatar } from "@/components/admin/shared/user-avatar";
 import { UserSettingsDialog } from "@/components/admin/shell/user-settings-dialog";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import {
   InputGroup,
@@ -31,41 +32,7 @@ import type { ChatThreadDto, ConversationDto } from "./types";
 
 type FilterKey = "all" | "unread";
 
-function FilterChip({
-  active,
-  count,
-  label,
-  onClick,
-}: {
-  active: boolean;
-  count: number;
-  label: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      aria-pressed={active}
-      onClick={onClick}
-      className={cn(
-        "inline-flex h-11 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[13px] leading-none font-medium whitespace-nowrap transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:h-8",
-        active
-          ? "border-foreground bg-foreground text-background"
-          : "border-input bg-card text-foreground hover:border-foreground/40 hover:bg-muted",
-      )}
-    >
-      {label}
-      <span
-        className={cn(
-          "font-mono text-xs font-medium tabular-nums",
-          active ? "text-background/70" : "text-muted-foreground",
-        )}
-      >
-        {count}
-      </span>
-    </button>
-  );
-}
+const SKELETON_ROWS = [0, 1, 2, 3, 4];
 
 function ConversationKindIcon({
   conversation,
@@ -91,32 +58,47 @@ function SidebarSkeleton() {
         <Skeleton className="h-8 w-20 rounded-full" />
       </div>
       <div className="mt-1 grid gap-2">
-        <Skeleton className="h-10 w-full" />
-        <Skeleton className="h-10 w-full" />
-        <Skeleton className="h-10 w-full" />
-        <Skeleton className="h-10 w-full" />
-        <Skeleton className="h-10 w-full" />
+        {SKELETON_ROWS.map((row) => (
+          <Skeleton key={row} className="h-10 w-full" />
+        ))}
       </div>
     </div>
   );
 }
 
+function filterConversations(
+  items: Array<ConversationDto>,
+  search: string,
+  filter: FilterKey,
+): Array<{ conversation: ConversationDto; threads: Array<ChatThreadDto> }> {
+  const query = search.trim().toLowerCase();
+  return items.flatMap((conversation) => {
+    const conversationMatches =
+      !query || conversation.title.toLowerCase().includes(query);
+    const threads = conversation.threads.filter((thread) => {
+      if (filter === "unread" && thread.unreadCount === 0) return false;
+      if (conversationMatches) return true;
+      return thread.title.toLowerCase().includes(query);
+    });
+    const keep =
+      (filter === "all" ||
+        conversation.unreadCount > 0 ||
+        threads.length > 0) &&
+      (conversationMatches || threads.length > 0);
+    return keep ? [{ conversation, threads }] : [];
+  });
+}
+
 export function ChatSidebar() {
   const navigate = useNavigate();
-  const pathname = useRouterState({
-    select: (state) => state.location.pathname,
+  const threadMatch = useMatch({
+    from: "/admin/chat/$conversationId/$threadId",
+    shouldThrow: false,
   });
+  const activeConversationId = threadMatch?.params.conversationId;
+  const activeThreadId = threadMatch?.params.threadId;
   const { conversations, conversationsPending, profile, openNewConversation } =
     useChatLayout();
-
-  const segments = pathname.split("/").filter(Boolean);
-  const activeConversationId =
-    segments[0] === "admin" &&
-    segments[1] === "chat" &&
-    segments[2] !== undefined
-      ? segments[2]
-      : undefined;
-  const activeThreadId = activeConversationId ? segments[3] : undefined;
 
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<FilterKey>("all");
@@ -125,31 +107,25 @@ export function ChatSidebar() {
     useState<ConversationDto | null>(null);
   const [userSettingsOpen, setUserSettingsOpen] = useState(false);
 
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const refreshNow = () => setNow(Date.now());
+    const interval = window.setInterval(refreshNow, 60_000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") refreshNow();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+
   const items = conversations ?? [];
   const unreadConversationCount = items.filter(
     (conversation) => conversation.unreadCount > 0,
   ).length;
-
-  const filtered = useMemo(() => {
-    const query = search.trim().toLowerCase();
-    return items
-      .map((conversation) => {
-        const conversationMatches =
-          !query || conversation.title.toLowerCase().includes(query);
-        const threads = conversation.threads.filter((thread) => {
-          if (filter === "unread" && thread.unreadCount === 0) return false;
-          if (conversationMatches) return true;
-          return thread.title.toLowerCase().includes(query);
-        });
-        const keep =
-          (filter === "all" ||
-            conversation.unreadCount > 0 ||
-            threads.length > 0) &&
-          (conversationMatches || threads.length > 0);
-        return { conversation, threads, keep };
-      })
-      .filter((entry) => entry.keep);
-  }, [items, search, filter]);
+  const filtered = filterConversations(items, search, filter);
 
   const toggleCollapsed = (conversationId: string) => {
     setCollapsedIds((prev) => {
@@ -188,14 +164,11 @@ export function ChatSidebar() {
           onClick={() => setUserSettingsOpen(true)}
           className="flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
         >
-          <Avatar size="sm">
-            {profile?.profilePicUrl ? (
-              <AvatarImage src={profile.profilePicUrl} alt={profile.name} />
-            ) : null}
-            <AvatarFallback className="bg-primary text-xs font-semibold text-primary-foreground">
-              {initialsOf(profile?.name)}
-            </AvatarFallback>
-          </Avatar>
+          <UserAvatar
+            name={profile?.name}
+            src={profile?.profilePicUrl}
+            size="sm"
+          />
         </button>
       </div>
       <h2 className="sr-only">Conversations</h2>
@@ -319,79 +292,23 @@ export function ChatSidebar() {
                     key={conversation._id}
                     className="border-b border-border last:border-b-0"
                   >
-                    <div className="flex items-center pr-1.5">
-                      <h3 className="min-w-0 flex-1">
-                        <button
-                          type="button"
-                          aria-expanded={!collapsed}
-                          aria-controls={`conversation-threads-${conversation._id}`}
-                          title={`${kindLabel(conversation.kind)} · ${visibilityLabel(conversation.visibility)}`}
-                          onClick={() => toggleCollapsed(conversation._id)}
-                          className="flex min-h-11 w-full cursor-pointer items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset"
-                        >
-                          <ConversationKindIcon conversation={conversation} />
-                          <span
-                            className={cn(
-                              "min-w-0 flex-1 truncate text-sm font-medium",
-                              conversation.archived &&
-                                "text-muted-foreground line-through",
-                            )}
-                          >
-                            {conversation.title}
-                          </span>
-                          {conversation.visibility === "private" ? (
-                            <Lock
-                              aria-hidden="true"
-                              className="size-3.5 shrink-0 text-muted-foreground"
-                            />
-                          ) : null}
-                          {conversation.unreadCount > 0 ? (
-                            <Badge
-                              aria-label={`${conversation.unreadCount} unread`}
-                            >
-                              {conversation.unreadCount}
-                            </Badge>
-                          ) : null}
-                        </button>
-                      </h3>
-                      <button
-                        type="button"
-                        aria-label={`New thread in ${conversation.title}`}
-                        title="New thread"
-                        onClick={() => setNewThreadConversation(conversation)}
-                        className="flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none md:size-8"
-                      >
-                        <Plus aria-hidden="true" className="size-4" />
-                      </button>
-                    </div>
-                    {!collapsed ? (
-                      threads.length === 0 ? (
-                        <p className="px-4 pr-3 pb-3 pl-9 text-xs text-muted-foreground">
-                          No threads in this view.
-                        </p>
-                      ) : (
-                        <ul
-                          id={`conversation-threads-${conversation._id}`}
-                          aria-label={`${conversation.title} threads`}
-                          className={cn(
-                            "pb-1.5",
-                            conversationActive && "bg-muted/20",
-                          )}
-                        >
-                          {threads.map((thread) => (
-                            <ThreadRow
-                              key={thread._id}
-                              conversationId={conversation._id}
-                              thread={thread}
-                              isActive={
-                                activeThreadId === thread._id &&
-                                activeConversationId === conversation._id
-                              }
-                            />
-                          ))}
-                        </ul>
-                      )
-                    ) : null}
+                    <ConversationHeader
+                      conversation={conversation}
+                      collapsed={collapsed}
+                      onToggleCollapsed={() =>
+                        toggleCollapsed(conversation._id)
+                      }
+                      onNewThread={() => setNewThreadConversation(conversation)}
+                    />
+                    <ConversationThreadList
+                      conversation={conversation}
+                      threads={threads}
+                      collapsed={collapsed}
+                      conversationActive={conversationActive}
+                      activeConversationId={activeConversationId}
+                      activeThreadId={activeThreadId}
+                      now={now}
+                    />
                   </div>
                 );
               })}
@@ -429,14 +346,120 @@ export function ChatSidebar() {
   );
 }
 
+function ConversationHeader({
+  conversation,
+  collapsed,
+  onToggleCollapsed,
+  onNewThread,
+}: {
+  conversation: ConversationDto;
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
+  onNewThread: () => void;
+}) {
+  return (
+    <div className="flex items-center pr-1.5">
+      <h3 className="min-w-0 flex-1">
+        <button
+          type="button"
+          aria-expanded={!collapsed}
+          aria-controls={`conversation-threads-${conversation._id}`}
+          title={`${kindLabel(conversation.kind)} · ${visibilityLabel(conversation.visibility)}`}
+          onClick={onToggleCollapsed}
+          className="flex min-h-11 w-full cursor-pointer items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset"
+        >
+          <ConversationKindIcon conversation={conversation} />
+          <span
+            className={cn(
+              "min-w-0 flex-1 truncate text-sm font-medium",
+              conversation.archived && "text-muted-foreground line-through",
+            )}
+          >
+            {conversation.title}
+          </span>
+          {conversation.visibility === "private" ? (
+            <Lock
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-muted-foreground"
+            />
+          ) : null}
+          {conversation.unreadCount > 0 ? (
+            <Badge aria-label={`${conversation.unreadCount} unread`}>
+              {conversation.unreadCount}
+            </Badge>
+          ) : null}
+        </button>
+      </h3>
+      <button
+        type="button"
+        aria-label={`New thread in ${conversation.title}`}
+        title="New thread"
+        onClick={onNewThread}
+        className="flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none md:size-8"
+      >
+        <Plus aria-hidden="true" className="size-4" />
+      </button>
+    </div>
+  );
+}
+
+function ConversationThreadList({
+  conversation,
+  threads,
+  collapsed,
+  conversationActive,
+  activeConversationId,
+  activeThreadId,
+  now,
+}: {
+  conversation: ConversationDto;
+  threads: Array<ChatThreadDto>;
+  collapsed: boolean;
+  conversationActive: boolean;
+  activeConversationId: string | undefined;
+  activeThreadId: string | undefined;
+  now: number;
+}) {
+  if (collapsed) return null;
+  if (threads.length === 0) {
+    return (
+      <p className="px-4 pr-3 pb-3 pl-9 text-xs text-muted-foreground">
+        No threads in this view.
+      </p>
+    );
+  }
+  return (
+    <ul
+      id={`conversation-threads-${conversation._id}`}
+      aria-label={`${conversation.title} threads`}
+      className={cn("pb-1.5", conversationActive && "bg-muted/20")}
+    >
+      {threads.map((thread) => (
+        <ThreadRow
+          key={thread._id}
+          conversationId={conversation._id}
+          thread={thread}
+          isActive={
+            activeThreadId === thread._id &&
+            activeConversationId === conversation._id
+          }
+          now={now}
+        />
+      ))}
+    </ul>
+  );
+}
+
 function ThreadRow({
   conversationId,
   thread,
   isActive,
+  now,
 }: {
   conversationId: Id<"commsConversations">;
   thread: ChatThreadDto;
   isActive: boolean;
+  now: number;
 }) {
   return (
     <li>
@@ -450,7 +473,7 @@ function ThreadRow({
             ? "border-primary bg-muted font-medium text-foreground"
             : "border-transparent text-muted-foreground hover:bg-muted/50 hover:text-foreground",
         )}
-        title={`${thread.title} · ${thread.messageCount} message${thread.messageCount === 1 ? "" : "s"}`}
+        title={`${thread.title} · ${plural(thread.messageCount, "message")}`}
       >
         <Hash
           aria-hidden="true"
@@ -477,7 +500,7 @@ function ThreadRow({
           </Badge>
         ) : (
           <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-            {formatThreadActivity(thread.lastMessageAt)}
+            {formatThreadActivity(thread.lastMessageAt, now)}
           </span>
         )}
       </Link>

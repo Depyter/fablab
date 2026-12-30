@@ -1,5 +1,5 @@
-// Phase 5 publishing & discovery: unauthenticated read-only public views over
-// active organizations and published event types/occurrences. All table
+// Publishing & discovery endpoints: unauthenticated read-only public views
+// over active organizations and published event types/occurrences. All table
 // access, DTO projection, and bounded projection logic live in
 // ./service/discovery.ts; this module only declares validators and delegates.
 // Responses use strict DTOs — never expose memberships, payments, emails,

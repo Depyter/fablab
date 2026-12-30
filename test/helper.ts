@@ -64,8 +64,10 @@ export async function createBetterAuthUser(
 }
 
 /**
- *
- * @returns Three users: Harley (Client), Aera (Admin) and Maker (Maker).
+ * Create a fresh Convex test instance seeded with three Better Auth users and
+ * matching profiles: Harley (no privileges), Aera (platform admin), and Maker
+ * (org creator).
+ * @returns The test instance, per-user actor views, and seeded profile/auth ids.
  */
 export async function setupUsers() {
   const t = convexTest({

@@ -2,6 +2,8 @@
 // mapping, payment-intent state transitions, remaining-balance validation,
 // and deterministic provider reference formatting.
 
+import { assertNonNegativeSafeInt } from "./primitives";
+
 export const PAYMENT_PROVIDERS = ["manual", "stub"] as const;
 export type PaymentProvider = (typeof PAYMENT_PROVIDERS)[number];
 
@@ -31,24 +33,42 @@ const PROVIDER_PAYMENT_MODES: Readonly<
   stub: "card",
 };
 
+const PAYMENT_PROVIDER_SET: ReadonlySet<string> = new Set(PAYMENT_PROVIDERS);
+const PAYMENT_INTENT_STATUS_SET: ReadonlySet<string> = new Set(
+  PAYMENT_INTENT_STATUSES,
+);
+
+function isPaymentProvider(value: unknown): value is PaymentProvider {
+  return typeof value === "string" && PAYMENT_PROVIDER_SET.has(value);
+}
+
+function isPaymentIntentStatus(value: unknown): value is PaymentIntentStatus {
+  return typeof value === "string" && PAYMENT_INTENT_STATUS_SET.has(value);
+}
+
+function assertValidStatus<T extends string>(
+  value: unknown,
+  isValid: (candidate: unknown) => candidate is T,
+  message: (candidate: unknown) => string,
+): T {
+  if (!isValid(value)) throw new Error(message(value));
+  return value;
+}
+
 function assertProvider(provider: unknown): PaymentProvider {
-  if (
-    typeof provider !== "string" ||
-    !(PAYMENT_PROVIDERS as readonly string[]).includes(provider)
-  ) {
-    throw new Error(`Unknown payment provider: ${String(provider)}`);
-  }
-  return provider as PaymentProvider;
+  return assertValidStatus(
+    provider,
+    isPaymentProvider,
+    (value) => `Unknown payment provider: ${String(value)}`,
+  );
 }
 
 function assertStatus(status: unknown, field: string): PaymentIntentStatus {
-  if (
-    typeof status !== "string" ||
-    !(PAYMENT_INTENT_STATUSES as readonly string[]).includes(status)
-  ) {
-    throw new Error(`Unknown ${field}: ${String(status)}`);
-  }
-  return status as PaymentIntentStatus;
+  return assertValidStatus(
+    status,
+    isPaymentIntentStatus,
+    (value) => `Unknown ${field}: ${String(value)}`,
+  );
 }
 
 /** Maps a provider id to the booking payment mode recorded on settlement. */
@@ -81,13 +101,6 @@ export function nextPaymentIntentStatus(
   return toStatus;
 }
 
-function assertNonNegativeSafeInteger(value: number, field: string): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`${field} must be a non-negative safe integer`);
-  }
-  return value;
-}
-
 /**
  * Remaining amount payable on a booking after committed payments/refunds and
  * open payment-intent reservations. May be negative if data was overcommitted;
@@ -98,12 +111,12 @@ export function remainingPayableCents(args: {
   committedCents: number;
   reservedCents: number;
 }): number {
-  const total = assertNonNegativeSafeInteger(args.totalCents, "totalCents");
-  const committed = assertNonNegativeSafeInteger(
+  const total = assertNonNegativeSafeInt(args.totalCents, "totalCents");
+  const committed = assertNonNegativeSafeInt(
     args.committedCents,
     "committedCents",
   );
-  const reserved = assertNonNegativeSafeInteger(
+  const reserved = assertNonNegativeSafeInt(
     args.reservedCents,
     "reservedCents",
   );

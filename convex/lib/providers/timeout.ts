@@ -14,6 +14,13 @@ export function resolveProviderTimeoutMs(
   return value;
 }
 
+function makeTimeoutError(
+  provider: string,
+  message: string,
+): TransientProviderError {
+  return new TransientProviderError(message, { provider, code: "timeout" });
+}
+
 /**
  * Run an async provider operation with a bounded timeout and AbortSignal.
  * Rejects with `TransientProviderError` before aborting the controller so an
@@ -28,10 +35,7 @@ export async function withAbortableTimeout<T>(args: {
   operation: (signal: AbortSignal) => Promise<T>;
 }): Promise<T> {
   if (args.outerSignal?.aborted) {
-    throw new TransientProviderError(args.abortMessage ?? args.message, {
-      provider: args.provider,
-      code: "timeout",
-    });
+    throw makeTimeoutError(args.provider, args.abortMessage ?? args.message);
   }
   const controller = new AbortController();
   const abortController = () => {
@@ -50,22 +54,14 @@ export async function withAbortableTimeout<T>(args: {
     : null;
   const onOuterAbort = () => {
     rejectOuterAbort?.(
-      new TransientProviderError(args.abortMessage ?? args.message, {
-        provider: args.provider,
-        code: "timeout",
-      }),
+      makeTimeoutError(args.provider, args.abortMessage ?? args.message),
     );
     abortController();
   };
   args.outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
   const timeoutPromise = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      reject(
-        new TransientProviderError(args.message, {
-          provider: args.provider,
-          code: "timeout",
-        }),
-      );
+      reject(makeTimeoutError(args.provider, args.message));
       abortController();
     }, args.timeoutMs);
   });

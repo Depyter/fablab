@@ -1,6 +1,5 @@
 import { Check, Monitor, Moon, Sun } from "lucide-react";
 import { useTheme } from "next-themes";
-import { useSyncExternalStore } from "react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -8,8 +7,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-
-const emptySubscribe = () => () => {};
+import { useIsMounted } from "@/hooks/use-is-mounted";
 
 /**
  * shadcn docs mode toggle: icon button with Light / Dark / System menu.
@@ -18,11 +16,7 @@ const emptySubscribe = () => () => {};
  */
 export function ThemeToggle() {
   const { theme, setTheme } = useTheme();
-  const mounted = useSyncExternalStore(
-    emptySubscribe,
-    () => true,
-    () => false,
-  );
+  const mounted = useIsMounted();
   const activeTheme = mounted ? (theme ?? "system") : "system";
 
   const items = [

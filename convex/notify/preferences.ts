@@ -1,4 +1,4 @@
-// Phase 6 notify: per-user, per-organization notification opt-out center.
+// Notify: per-user, per-organization notification opt-out center.
 // Defaults are all opt-in (false/false) when no row exists.
 // Thin endpoints: authz policy + args validators; domain logic and table access
 // live in service/preferences.ts.

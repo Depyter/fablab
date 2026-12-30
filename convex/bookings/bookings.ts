@@ -1,6 +1,6 @@
-// Phase 3 bookings: generic booking creation (priced lines frozen at
-// booking time, optional occurrence seat via sessionId FK), read models,
-// staff assignment, and detail edits. Lifecycle transitions live in
+// Bookings: generic booking creation (priced lines frozen at booking time,
+// optional occurrence seat via sessionId FK), read models, staff assignment,
+// and detail edits. Lifecycle transitions live in
 // lifecycle.ts; payments in payments.ts. Thin endpoints: authz + args
 // validators; domain logic and table access live in service/bookingsCreate.ts
 // and service/bookingsManage.ts.

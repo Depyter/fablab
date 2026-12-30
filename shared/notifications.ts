@@ -2,6 +2,8 @@
 // idempotency keys. Sending (email/SMS/push) is an adapter concern outside
 // the kernel.
 
+import { mixFnv1a32 } from "./primitives";
+
 export interface ReminderSpec {
   /** Fire this many minutes before the event/reference time. */
   offsetMinutesBefore: number;
@@ -13,8 +15,8 @@ export interface ScheduledReminder extends ReminderSpec {
 }
 
 /**
- * Reminder offsets are absolute-elapsed minutes before `referenceTime`
- * (L6 decision): `fireAt = referenceTime - offsetMinutesBefore * 60_000`.
+ * Reminder offsets are absolute-elapsed minutes before `referenceTime`:
+ * `fireAt = referenceTime - offsetMinutesBefore * 60_000`.
  * They are NOT wall-clock subtraction in any time zone. Across a DST
  * transition the local wall-clock fire time therefore shifts by the
  * offset change: e.g. 1440m before a post-spring-forward 09:00 EDT
@@ -68,17 +70,21 @@ export function retryBackoffSeconds(
  * dedup windows. Note: keys generated before this encoding changed differ
  * from new keys for the same parts (persisted dedup keys are not migrated).
  */
+const HASH_PARAMS: ReadonlyArray<readonly [number, number]> = [
+  [0x811c9dc5, 0x01000193],
+  [0x1000193, 0x85ebca6b],
+  [0xdeadbeef, 0xc2b2ae35],
+  [0x41c64e6d, 0x27d4eb2f],
+];
+
 export function idempotencyKey(parts: string[]): string {
-  const seeds = [0x811c9dc5, 0x1000193, 0xdeadbeef, 0x41c64e6d];
-  const multipliers = [0x01000193, 0x85ebca6b, 0xc2b2ae35, 0x27d4eb2f];
   let out = "";
-  for (let r = 0; r < 4; r++) {
-    let hash = seeds[r] as number;
+  for (const [seed, multiplier] of HASH_PARAMS) {
+    let hash = seed;
     const mix = (n: number) => {
       // Mix the entire UTF-16 code unit (not just the low byte) so distinct
       // characters sharing a low byte do not collide.
-      hash ^= n & 0xffff;
-      hash = Math.imul(hash, multipliers[r] as number) >>> 0;
+      hash = mixFnv1a32(hash, multiplier, n);
     };
     mix(0xffff); // stream header
     for (const part of parts) {

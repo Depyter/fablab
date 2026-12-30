@@ -1,4 +1,4 @@
-// Phase 1 tenancy: organization creation (privilege-gated), membership
+// Organizations endpoints: organization creation (privilege-gated), membership
 // listing, update, and archival. Thin endpoints: authz + args validators;
 // domain logic lives in service/organizations.ts.
 import { ConvexError, v } from "convex/values";

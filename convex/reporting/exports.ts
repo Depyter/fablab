@@ -1,4 +1,4 @@
-// Phase 6 reporting: org-scoped staff-only analytics summary + deterministic
+// Reporting: org-scoped staff-only analytics summary + deterministic
 // formula-safe CSV exports built on the shared RFC 4180 CSV kernel.
 // Thin endpoints: args validators + authz/staff-tier gates via lib/authz
 // policy helpers; read-model projections, bounded scans/caps, DTO allowlists,

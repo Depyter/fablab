@@ -1,7 +1,7 @@
-// Phase 3/7 price-book resolution service: loads stored price books, builds
-// kernel price books with per-variant time units, and projects service-category
-// pricing DTOs for booking creation/editing and read models. Compatibility
-// entrypoint ../servicePricing.ts re-exports these helpers.
+// Price-book resolution service: loads stored price books, builds kernel price
+// books with per-variant time units, and projects service-category pricing DTOs
+// for booking creation/editing and read models. Compatibility entrypoint
+// ../servicePricing.ts re-exports these helpers.
 //
 // Price book and price item reads route through the catalog service barrel.
 import { ConvexError } from "convex/values";
@@ -21,6 +21,8 @@ import {
   listPriceBookRows,
   toKernelBook,
 } from "../../catalog/service";
+import { compareStrings } from "../../lib/invariants";
+import { safeMoneyCall } from "./moneyGuards";
 
 type PricingReadCtx = { db: QueryCtx["db"] };
 
@@ -45,10 +47,6 @@ export function pricingVariantForStorage(
   pricingVariant?: string | null,
 ): string | undefined {
   return normalizePricingVariant(pricingVariant) ?? undefined;
-}
-
-function compareIds(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 /**
@@ -113,13 +111,13 @@ export async function loadBookingPriceBook(
   }
   const rawRows = await listPriceBookRows(ctx, book._id);
   const rows = [...rawRows].sort(
-    (a, b) => a._creationTime - b._creationTime || compareIds(a._id, b._id),
+    (a, b) => a._creationTime - b._creationTime || compareStrings(a._id, b._id),
   );
   const baseRows = rows.filter((row) => !row.variantName);
-  if (baseRows.length === 0) {
+  const [baseRow] = baseRows;
+  if (baseRow === undefined) {
     throw new ConvexError("Price book has no base price item");
   }
-  const baseRow = baseRows[0] as Doc<"priceItems">;
   const primaryItemId = baseRow.itemId;
   const kernelBook = kernelBookWithRowUnits(book, rows);
   const kernelItem = kernelBook.items.find((item) => item.id === primaryItemId);
@@ -152,6 +150,14 @@ export async function loadBookingPriceBook(
   };
 }
 
+function selectedKernelVariant<Variant extends { name: string }>(
+  variants: ReadonlyArray<Variant> | undefined,
+  normalizedVariant: string | null,
+): Variant | undefined {
+  if (!normalizedVariant) return undefined;
+  return variants?.find((variant) => variant.name === normalizedVariant);
+}
+
 export function timeTermsForSelection(loaded: LoadedBookingPriceBook): {
   setupFeeCents: number;
   rateCents: number;
@@ -161,9 +167,10 @@ export function timeTermsForSelection(loaded: LoadedBookingPriceBook): {
   if (item.kind !== "time") {
     throw new ConvexError(`Price item ${item.id} is not time-based`);
   }
-  const variant = loaded.normalizedVariant
-    ? item.variants?.find((v) => v.name === loaded.normalizedVariant)
-    : undefined;
+  const variant = selectedKernelVariant(
+    item.variants,
+    loaded.normalizedVariant,
+  );
   return {
     setupFeeCents: variant ? variant.setupFeeCents : item.setupFeeCents,
     rateCents: variant ? variant.timeRateCents : item.timeRateCents,
@@ -176,9 +183,10 @@ export function flatAmountForSelection(loaded: LoadedBookingPriceBook): number {
   if (item.kind !== "flat") {
     throw new ConvexError(`Price item ${item.id} is not flat-priced`);
   }
-  const variant = loaded.normalizedVariant
-    ? item.variants?.find((v) => v.name === loaded.normalizedVariant)
-    : undefined;
+  const variant = selectedKernelVariant(
+    item.variants,
+    loaded.normalizedVariant,
+  );
   return variant ? variant.amountCents : item.amountCents;
 }
 
@@ -192,22 +200,15 @@ export function timeCostCentsFor(args: {
   durationMinutes?: number;
   durationMs?: number;
 }): number {
-  try {
-    if (args.durationMs !== undefined) {
-      return timeRateCostCentsForMs(
-        args.rateCents,
-        args.durationMs,
-        args.unitName,
-      );
-    }
-    return timeRateCostCents(
-      args.rateCents,
-      args.durationMinutes ?? 0,
-      args.unitName,
-    );
-  } catch (e) {
-    throw new ConvexError(e instanceof Error ? e.message : String(e));
-  }
+  return safeMoneyCall(() =>
+    args.durationMs !== undefined
+      ? timeRateCostCentsForMs(args.rateCents, args.durationMs, args.unitName)
+      : timeRateCostCents(
+          args.rateCents,
+          args.durationMinutes ?? 0,
+          args.unitName,
+        ),
+  );
 }
 
 export interface ServiceCategoryWorkshopDto {

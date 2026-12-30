@@ -1,4 +1,4 @@
-// Phase 2 files gateway: single policy-gated path for upload tracking,
+// Files gateway: single policy-gated path for upload tracking,
 // moderation (fail-closed), claiming, URL access, and grace-period purge.
 // Thin endpoints: authz/internal wrappers + args validators; table access and
 // domain logic live in service/files.ts.
@@ -65,7 +65,7 @@ export const trackUpload = authzAction({
   },
 });
 
-/** Phase 1 of trackUpload: commit/reuse the pending upload intent. */
+/** First step of trackUpload: commit/reuse the pending upload intent. */
 export const beginUploadIntentInternal = internalMutation({
   args: {
     actorProfileId: v.id("userProfile"),
@@ -89,7 +89,7 @@ export const beginUploadIntentInternal = internalMutation({
   },
 });
 
-/** Phase 2 insert of trackUpload: uniqueness + fileRecord + moderation enqueue. */
+/** Second-phase insert of trackUpload: uniqueness + fileRecord + moderation enqueue. */
 export const insertTrackedUploadInternal = internalMutation({
   args: {
     actorProfileId: v.id("userProfile"),

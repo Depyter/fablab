@@ -198,18 +198,6 @@ export function assertFileModerationTransition(
 }
 
 /** Strict generic adapter transition check (terminal outcomes reopen via pending only). */
-export function canModerationAdapterTransition(
-  from: ModerationStatus | undefined,
-  to: ModerationStatus,
-): boolean {
-  return canTransitionWithMatrix(
-    isModerationStatus,
-    MODERATION_ADAPTER_TRANSITIONS,
-    from,
-    to,
-  );
-}
-
 export function assertModerationAdapterTransition(
   from: ModerationStatus | undefined,
   to: ModerationStatus,
@@ -224,18 +212,6 @@ export function assertModerationAdapterTransition(
 }
 
 /** Strict file adapter transition check including `skipped`. */
-export function canFileModerationAdapterTransition(
-  from: FileModerationStatus | undefined,
-  to: FileModerationStatus,
-): boolean {
-  return canTransitionWithMatrix(
-    isFileModerationStatus,
-    FILE_MODERATION_ADAPTER_TRANSITIONS,
-    from,
-    to,
-  );
-}
-
 export function assertFileModerationAdapterTransition(
   from: FileModerationStatus | undefined,
   to: FileModerationStatus,
@@ -276,37 +252,43 @@ export function isModerationVisible(status: unknown): boolean {
   return isFileModerationVisible(status);
 }
 
+const TERMINAL_MODERATION_STATUSES: ReadonlySet<string> = new Set([
+  "clean",
+  "flagged",
+  "failed",
+  "skipped",
+]);
+
 /**
  * True when moderation work is finished (success, terminal failure, or file
  * skip). Explicit re-moderation/retry transitions may still reopen `pending`.
  */
 export function isTerminalModerationStatus(status: unknown): boolean {
-  return (
-    status === "clean" ||
-    status === "flagged" ||
-    status === "failed" ||
-    status === "skipped"
-  );
+  return typeof status === "string" && TERMINAL_MODERATION_STATUSES.has(status);
 }
 
 export const MODERATION_MAX_ATTEMPTS = 3;
 export const MODERATION_LEASE_MS = 60_000;
+
+function assertSafeInteger(value: number, name: string, min: number): void {
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < min
+  ) {
+    throw new Error(
+      `${name} must be a ${min >= 1 ? "positive" : "non-negative"} safe integer`,
+    );
+  }
+}
 
 /** Compute a bounded lease deadline, validating both inputs. */
 export function moderationLeaseUntil(
   now: number,
   leaseMs: number = MODERATION_LEASE_MS,
 ): number {
-  if (typeof now !== "number" || !Number.isSafeInteger(now) || now < 0) {
-    throw new Error("now must be a non-negative safe integer");
-  }
-  if (
-    typeof leaseMs !== "number" ||
-    !Number.isSafeInteger(leaseMs) ||
-    leaseMs < 1
-  ) {
-    throw new Error("leaseMs must be a positive safe integer");
-  }
+  assertSafeInteger(now, "now", 0);
+  assertSafeInteger(leaseMs, "leaseMs", 1);
   const leaseUntil = now + leaseMs;
   if (!Number.isSafeInteger(leaseUntil)) {
     throw new Error("lease deadline exceeds safe integer range");
@@ -341,16 +323,8 @@ export const MODERATION_RETRY_DELAYS_MS = [30_000, 120_000] as const;
  * => +120s. Attempts must be a positive safe integer.
  */
 export function moderationRetryAt(now: number, attempts: number): number {
-  if (typeof now !== "number" || !Number.isSafeInteger(now) || now < 0) {
-    throw new Error("now must be a non-negative safe integer");
-  }
-  if (
-    typeof attempts !== "number" ||
-    !Number.isSafeInteger(attempts) ||
-    attempts < 1
-  ) {
-    throw new Error("attempts must be a positive safe integer");
-  }
+  assertSafeInteger(now, "now", 0);
+  assertSafeInteger(attempts, "attempts", 1);
   const delayMs =
     attempts === 1
       ? MODERATION_RETRY_DELAYS_MS[0]
@@ -372,16 +346,8 @@ export const FILE_MODERATION_RETRY_MAX_MS = 3_600_000;
  * `attempt` is the zero-based retry attempt index passed to `moderateFileRecord`.
  */
 export function fileModerationRetryAt(now: number, attempt: number): number {
-  if (typeof now !== "number" || !Number.isSafeInteger(now) || now < 0) {
-    throw new Error("now must be a non-negative safe integer");
-  }
-  if (
-    typeof attempt !== "number" ||
-    !Number.isSafeInteger(attempt) ||
-    attempt < 0
-  ) {
-    throw new Error("attempt must be a non-negative safe integer");
-  }
+  assertSafeInteger(now, "now", 0);
+  assertSafeInteger(attempt, "attempt", 0);
   const delayMs = Math.min(
     FILE_MODERATION_RETRY_MAX_MS,
     FILE_MODERATION_RETRY_BASE_MS * 2 ** attempt,

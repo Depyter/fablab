@@ -1,7 +1,6 @@
-// Phase 1 memberships: email invitations, role management with
-// last-owner guards, org-scoped suspension, and member listing. Thin
-// endpoints: authz + args validators; domain logic lives in
-// service/memberships.ts.
+// Memberships endpoints: email invitations, role management with last-owner
+// guards, org-scoped suspension, and member listing. Thin endpoints: authz +
+// args validators; domain logic lives in service/memberships.ts.
 import { v } from "convex/values";
 import {
   actorCanViewEmails,

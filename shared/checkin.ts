@@ -3,6 +3,13 @@
 // profile id), so transferring a registration to a new participant rotates
 // the code while keeping the value stable for the same pair.
 
+import { mixFnv1a32 } from "./primitives";
+
+const HASH_PARAMS: ReadonlyArray<readonly [number, number]> = [
+  [0x811c9dc5, 0x01000193],
+  [0xdeadbeef, 0x85ebca6b],
+];
+
 function requireNonEmptyString(value: unknown, field: string): string {
   if (typeof value !== "string" || value.trim() === "") {
     throw new Error(`${field} must be a non-empty string`);
@@ -26,14 +33,11 @@ export function checkInCodeFor(
     participantProfileId,
     "participantProfileId",
   );
-  const seeds = [0x811c9dc5, 0xdeadbeef];
-  const multipliers = [0x01000193, 0x85ebca6b];
   let out = "";
-  for (let r = 0; r < 2; r++) {
-    let hash = seeds[r] as number;
+  for (const [seed, multiplier] of HASH_PARAMS) {
+    let hash = seed;
     const mix = (n: number) => {
-      hash ^= n & 0xffff;
-      hash = Math.imul(hash, multipliers[r] as number) >>> 0;
+      hash = mixFnv1a32(hash, multiplier, n);
     };
     for (const part of [registration, participant]) {
       mix(part.length & 0xffff);

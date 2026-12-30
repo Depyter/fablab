@@ -32,12 +32,21 @@ import {
   resolveFileRefForStorageId,
 } from "../../filesGateway/service";
 import { writeAudit } from "../../lib/audit";
-import { resolveScanLimit } from "../../lib/invariants";
+import { resolveScanLimit, sliceLookaheadPage } from "../../lib/invariants";
 import {
   isModerationVisible,
   type ModerationStatus,
 } from "../../lib/moderationState";
-import { decodeJsonCursorObject } from "../../lib/pagination";
+import {
+  decodeCursorTimeFields,
+  decodeJsonCursorObject,
+  encodeCursorTimeFields,
+} from "../../lib/pagination";
+import {
+  assertImageFileMimes,
+  buildModerationStatePatch,
+  MAX_OCCURRENCE_DURATION_MS,
+} from "./helpers";
 
 const MAX_CATALOG_LIST = 500;
 const RESOURCE_STATUS_SET = new Set<string>([
@@ -48,7 +57,6 @@ const RESOURCE_STATUS_SET = new Set<string>([
 const MAX_RESOURCE_OCCURRENCE_SCAN = 1000;
 const MAX_RESOURCE_BOOKING_LINE_SCAN = 1000;
 const MAX_EVENT_TYPE_REFERENCE_SCAN = 1000;
-const MAX_OCCURRENCE_DURATION_MS = 31 * 86_400_000;
 
 export type CatalogResourceStatus = Doc<"catalogResources">["status"];
 
@@ -73,20 +81,6 @@ export interface ResourceListDto {
   moderationStatus?: Doc<"catalogResources">["moderationStatus"];
   moderationCategory?: Doc<"catalogResources">["moderationCategory"];
   moderationTaskId?: Doc<"catalogResources">["moderationTaskId"];
-}
-
-function assertImageFileMimes(
-  files: ReadonlyArray<{ mimeType: string; originalName: string }>,
-  label: string,
-): void {
-  for (const file of files) {
-    const mime = file.mimeType.toLowerCase();
-    if (!mime.startsWith("image/")) {
-      throw new ConvexError(
-        `${label} must be image files (got ${file.mimeType} for ${file.originalName})`,
-      );
-    }
-  }
 }
 
 async function withImageUrls(
@@ -202,30 +196,58 @@ interface ResourcePageCursor {
   id: Id<"catalogResources">;
 }
 
-function decodeResourcePageCursor(raw: string): ResourcePageCursor {
-  const obj = decodeJsonCursorObject(raw, "resource page cursor");
-  if (
-    typeof obj.status !== "string" ||
-    !RESOURCE_STATUS_SET.has(obj.status) ||
-    typeof obj.creationTime !== "number" ||
-    !Number.isFinite(obj.creationTime) ||
-    typeof obj.id !== "string"
-  ) {
-    throw new ConvexError("Invalid resource page cursor");
+function isCatalogResourceStatus(
+  value: unknown,
+): value is CatalogResourceStatus {
+  return typeof value === "string" && RESOURCE_STATUS_SET.has(value);
+}
+
+function decodeResourcePageCursor(
+  ctx: Pick<QueryCtx, "db">,
+  raw: string,
+): ResourcePageCursor {
+  const message = "Invalid resource page cursor";
+  const record = decodeJsonCursorObject(raw, "resource page cursor");
+  const status = record.status;
+  if (!isCatalogResourceStatus(status)) {
+    throw new ConvexError(message);
+  }
+  const rawId = record.id;
+  if (typeof rawId !== "string") {
+    throw new ConvexError(message);
+  }
+  const id = ctx.db.normalizeId("catalogResources", rawId);
+  if (id === null) {
+    throw new ConvexError(message);
   }
   return {
-    status: obj.status as CatalogResourceStatus,
-    creationTime: obj.creationTime,
-    id: obj.id as Id<"catalogResources">,
+    status,
+    creationTime: decodeCursorTimeFields(record, message),
+    id,
   };
 }
 
 function encodeResourcePageCursor(resource: Doc<"catalogResources">): string {
   return JSON.stringify({
     status: resource.status,
-    creationTime: resource._creationTime,
+    ...encodeCursorTimeFields(resource._creationTime),
     id: resource._id,
   });
+}
+
+function toResourceDocsPage(
+  raw: Array<Doc<"catalogResources">>,
+  limit: number,
+): ListResourceDocsPageResult {
+  const { rows, truncated } = sliceLookaheadPage(raw, limit);
+  const last = rows[rows.length - 1];
+  return {
+    rows,
+    truncated,
+    ...(truncated && last !== undefined
+      ? { nextCursor: encodeResourcePageCursor(last) }
+      : {}),
+  };
 }
 
 /**
@@ -240,7 +262,9 @@ export async function listResourceDocsPage(
 ): Promise<ListResourceDocsPageResult> {
   const limit = resolveScanLimit(args.limit, MAX_CATALOG_LIST);
   const cursor =
-    args.cursor !== undefined ? decodeResourcePageCursor(args.cursor) : null;
+    args.cursor !== undefined
+      ? decodeResourcePageCursor(ctx, args.cursor)
+      : null;
   let raw: Array<Doc<"catalogResources">>;
   if (cursor === null) {
     raw = await ctx.db
@@ -275,7 +299,7 @@ export async function listResourceDocsPage(
     if (sameStatus.length > limit) {
       raw = sameStatus;
     } else {
-      const remaining = Math.min(limit - sameStatus.length, MAX_CATALOG_LIST);
+      const remaining = limit - sameStatus.length;
       const laterStatuses = await ctx.db
         .query("catalogResources")
         .withIndex("by_org_status", (q) =>
@@ -288,16 +312,7 @@ export async function listResourceDocsPage(
       raw = [...sameStatus, ...laterStatuses];
     }
   }
-  const truncated = raw.length > limit;
-  const rows = truncated ? raw.slice(0, limit) : raw;
-  const last = rows[rows.length - 1];
-  return {
-    rows,
-    truncated,
-    ...(truncated && last !== undefined
-      ? { nextCursor: encodeResourcePageCursor(last) }
-      : {}),
-  };
+  return toResourceDocsPage(raw, limit);
 }
 
 /**
@@ -312,7 +327,9 @@ async function listVisibleResourceDocsPage(
 ): Promise<ListResourceDocsPageResult> {
   const limit = resolveScanLimit(args.limit, MAX_CATALOG_LIST);
   const cursor =
-    args.cursor !== undefined ? decodeResourcePageCursor(args.cursor) : null;
+    args.cursor !== undefined
+      ? decodeResourcePageCursor(ctx, args.cursor)
+      : null;
   let raw: Array<Doc<"catalogResources">>;
   if (cursor === null) {
     raw = await ctx.db
@@ -350,7 +367,7 @@ async function listVisibleResourceDocsPage(
     if (sameStatus.length > limit) {
       raw = sameStatus;
     } else {
-      const remaining = Math.min(limit - sameStatus.length, MAX_CATALOG_LIST);
+      const remaining = limit - sameStatus.length;
       const laterStatuses = await ctx.db
         .query("catalogResources")
         .withIndex("by_org_moderation_status", (q) =>
@@ -367,16 +384,7 @@ async function listVisibleResourceDocsPage(
   const visible = raw.filter((row) =>
     isModerationVisible(row.moderationStatus),
   );
-  const truncated = visible.length > limit;
-  const rows = truncated ? visible.slice(0, limit) : visible;
-  const last = rows[rows.length - 1];
-  return {
-    rows,
-    truncated,
-    ...(truncated && last !== undefined
-      ? { nextCursor: encodeResourcePageCursor(last) }
-      : {}),
-  };
+  return toResourceDocsPage(visible, limit);
 }
 
 /** Arguments for `applyResourceModerationState`. */
@@ -417,18 +425,11 @@ export async function applyResourceModerationState(
   ) {
     return false;
   }
-  const patch: {
-    moderationStatus: ModerationStatus;
-    moderationCategory: string | undefined;
-    moderationTaskId?: Id<"moderationTasks"> | undefined;
-  } = {
-    moderationStatus: args.moderationStatus,
-    moderationCategory: args.moderationCategory,
-  };
-  if (Object.hasOwn(args, "moderationTaskId")) {
-    patch.moderationTaskId = args.moderationTaskId;
-  }
-  await ctx.db.patch("catalogResources", resource._id, patch);
+  await ctx.db.patch(
+    "catalogResources",
+    resource._id,
+    buildModerationStatePatch(args),
+  );
   return true;
 }
 
@@ -572,8 +573,8 @@ export async function updateResource(
       now: Date.now(),
     });
     if (
+      reducingQuantity &&
       args.quantityTotal !== undefined &&
-      args.quantityTotal < resource.quantityTotal &&
       args.quantityTotal < peakCommitted
     ) {
       throw new ConvexError(

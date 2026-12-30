@@ -2,7 +2,7 @@ import type { api } from "@convex/_generated/api";
 import type { FunctionReturnType } from "convex/server";
 import { LogOut, Monitor, Moon, Sun } from "lucide-react";
 import { useTheme } from "next-themes";
-import { useState, useSyncExternalStore } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
 import { initialsOf } from "@/components/admin/shared/format";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { useIsMounted } from "@/hooks/use-is-mounted";
 import { authClient } from "@/lib/auth-client";
 
 export type UserSettingsProfile = FunctionReturnType<
@@ -43,8 +44,6 @@ const THEME_OPTIONS = [
   { value: "system", label: "System", icon: Monitor },
 ] as const;
 
-const emptySubscribe = () => () => {};
-
 /**
  * General user settings: account summary, theme preference (Light / Dark /
  * System via next-themes), and sign out. Opened from the sidebar user tile or
@@ -60,11 +59,7 @@ export function UserSettingsDialog({
   profile?: UserSettingsProfile | null;
 }) {
   const { theme, setTheme } = useTheme();
-  const mounted = useSyncExternalStore(
-    emptySubscribe,
-    () => true,
-    () => false,
-  );
+  const mounted = useIsMounted();
   const [signingOut, setSigningOut] = useState(false);
 
   const activeTheme = mounted ? (theme ?? "system") : "system";

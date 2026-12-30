@@ -4,8 +4,6 @@ import type { ConversationDto, MyProfileDto, OrgMemberDto } from "./types";
 export type ChatLayoutContextValue = {
   conversations: Array<ConversationDto> | undefined;
   conversationsPending: boolean;
-  conversationsError: unknown;
-  refetchConversations: () => void;
   members: Array<OrgMemberDto> | undefined;
   profile: MyProfileDto | undefined;
   openNewConversation: () => void;

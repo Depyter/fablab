@@ -1,4 +1,4 @@
-// Phase 6 reporting read-model/projection service: owns org-scoped analytics
+// Reporting read-model/projection service: owns org-scoped analytics
 // aggregates, bounded scans/caps with explicit truncation/error contracts,
 // allowlist CSV row DTO builders, deterministic creation-order sorting,
 // formula-safe CSV serialization, and CSV export projections. Convex
@@ -28,7 +28,11 @@ import {
   summarizeFeedbackForOrg,
 } from "../../events/service";
 import { getProfileDisplayName } from "../../identity/service";
-import { assertEpochMs, compareByCreationAsc } from "../../lib/invariants";
+import {
+  assertEpochMs,
+  compareByCreationAsc,
+  sliceLookaheadPage,
+} from "../../lib/invariants";
 import { getNotificationStatusCountsForOrg } from "../../notify/service";
 
 type ReadCtx = Pick<QueryCtx, "db">;
@@ -170,16 +174,6 @@ function addMoneyCents(
   }
 }
 
-function boundRows<T>(
-  rows: T[],
-  maxRows: number,
-): { rows: T[]; truncated: boolean } {
-  if (rows.length > maxRows) {
-    return { rows: rows.slice(0, maxRows), truncated: true };
-  }
-  return { rows, truncated: false };
-}
-
 /**
  * Project one booking doc to the allowlisted booking CSV row. Only the
  * explicit columns listed in `BOOKING_CSV_COLUMNS` are read/written; notes,
@@ -248,7 +242,7 @@ export async function getOrgAnalyticsSummaryForOrg(
   const organizationId = args.organizationId;
   let truncated = false;
   const bounded = <T>(rows: T[]): T[] => {
-    const result = boundRows(rows, MAX_ANALYTICS_ROWS);
+    const result = sliceLookaheadPage(rows, MAX_ANALYTICS_ROWS);
     if (result.truncated) truncated = true;
     return result.rows;
   };
@@ -413,14 +407,9 @@ export async function exportBookingsCsvForOrg(
         getProfileDisplayName(ctx, profileId, UNKNOWN_PARTICIPANT_NAME),
       ),
     );
-    for (let i = 0; i < batch.length; i += 1) {
-      const profileId = batch[i];
-      if (profileId !== undefined) {
-        participantNames.set(
-          profileId,
-          resolved[i] ?? UNKNOWN_PARTICIPANT_NAME,
-        );
-      }
+    for (const [i, profileId] of batch.entries()) {
+      const name = resolved[i];
+      if (name !== undefined) participantNames.set(profileId, name);
     }
   }
   const csvRows: BookingCsvRow[] = sorted.map((booking) =>

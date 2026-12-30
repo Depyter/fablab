@@ -15,49 +15,13 @@
 //   unaffected.
 
 import { isValidWindow, type TimeWindow } from "./availability";
+import {
+  assertEpochMs,
+  daysInMonthFor,
+  MS_PER_DAY,
+  utcDateAt,
+} from "./primitives";
 import { type RecurrenceRule, validateRecurrenceRule } from "./schedule";
-
-const MAX_DATE_MS = 8_640_000_000_000_000;
-
-function assertZonedTimestamp(value: number, field: string): number {
-  if (!Number.isSafeInteger(value) || Math.abs(value) > MAX_DATE_MS) {
-    throw new Error(
-      `${field} must be a finite safe-integer epoch-ms timestamp within Date range`,
-    );
-  }
-  return value;
-}
-
-function isLeapYear(year: number): boolean {
-  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-}
-
-function daysInMonthFor(year: number, month: number): number {
-  const days = [
-    31,
-    isLeapYear(year) ? 29 : 28,
-    31,
-    30,
-    31,
-    30,
-    31,
-    31,
-    30,
-    31,
-    30,
-    31,
-  ];
-  const value = days[month - 1];
-  if (value === undefined) throw new Error(`Invalid month: ${month}`);
-  return value;
-}
-
-function utcDateAt(year: number, month: number, day: number): Date {
-  const d = new Date(0);
-  d.setUTCHours(0, 0, 0, 0);
-  d.setUTCFullYear(year, month - 1, day);
-  return d;
-}
 
 function assertWallParts(wall: WallTimeParts): void {
   const fields: Array<[number, string]> = [
@@ -79,21 +43,7 @@ function assertWallParts(wall: WallTimeParts): void {
   if (wall.month < 1 || wall.month > 12) {
     throw new Error(`wall month must be 1..12, got ${wall.month}`);
   }
-  const daysInMonth = [
-    31,
-    isLeapYear(wall.year) ? 29 : 28,
-    31,
-    30,
-    31,
-    30,
-    31,
-    31,
-    30,
-    31,
-    30,
-    31,
-  ];
-  const maxDay = daysInMonth[wall.month - 1] as number;
+  const maxDay = daysInMonthFor(wall.year, wall.month);
   if (wall.day < 1 || wall.day > maxDay) {
     throw new Error(
       `wall day must be 1..${maxDay} for month ${wall.month}, got ${wall.day}`,
@@ -156,7 +106,7 @@ function formatter(timeZone: string): Intl.DateTimeFormat {
 }
 
 export function wallPartsAt(epochMs: number, timeZone: string): WallTimeParts {
-  assertZonedTimestamp(epochMs, "epochMs");
+  assertEpochMs(epochMs, "epochMs");
   const parts = formatter(timeZone).formatToParts(new Date(epochMs));
   const get = (type: string) =>
     Number(parts.find((p) => p.type === type)?.value);
@@ -182,7 +132,7 @@ export function getTimezoneOffsetMinutes(
   epochMs: number,
   timeZone: string,
 ): number {
-  assertZonedTimestamp(epochMs, "epochMs");
+  assertEpochMs(epochMs, "epochMs");
   const w = wallPartsAt(epochMs, timeZone);
   const wallAsUtc = wallAsUtcMs(w);
   const offset = Math.round(
@@ -197,9 +147,7 @@ export function getTimezoneOffsetMinutes(
 function wallAsUtcMs(w: WallTimeParts): number {
   assertWallParts(w);
   // Explicit full-year set avoids Date.UTC's two-digit-year quirk.
-  const dt = new Date(0);
-  dt.setUTCHours(0, 0, 0, 0);
-  dt.setUTCFullYear(w.year, w.month - 1, w.day);
+  const dt = utcDateAt(w.year, w.month, w.day);
   dt.setUTCHours(w.hour, w.minute, w.second, 0);
   return dt.getTime();
 }
@@ -254,7 +202,7 @@ export function wallTimeToEpoch(
   }
   assertWallParts(wall);
   const base = wallAsUtcMs(wall);
-  assertZonedTimestamp(base, "wall time");
+  assertEpochMs(base, "wall time");
 
   // Collect every offset the zone has near this wall time, then keep the
   // candidate instants whose wall parts round-trip exactly. Offsets are
@@ -291,9 +239,11 @@ export function wallTimeToEpoch(
     .filter((candidate) => sameWall(wallPartsAt(candidate, timeZone), wall))
     .sort((a, b) => a - b);
 
-  if (candidates.length === 1)
-    return { epochMs: candidates[0] as number, resolution: "exact" };
-  if (candidates.length > 1) {
+  const first = candidates[0];
+  if (first !== undefined) {
+    if (candidates.length === 1) {
+      return { epochMs: first, resolution: "exact" };
+    }
     if (onAmbiguous === "reject") {
       throw new Error(
         `Ambiguous local time ${JSON.stringify(wall)} in ${timeZone} (DST overlap)`,
@@ -301,10 +251,10 @@ export function wallTimeToEpoch(
     }
     return onAmbiguous === "later"
       ? {
-          epochMs: candidates[candidates.length - 1] as number,
+          epochMs: candidates[candidates.length - 1] ?? first,
           resolution: "ambiguous-later",
         }
-      : { epochMs: candidates[0] as number, resolution: "ambiguous-earlier" };
+      : { epochMs: first, resolution: "ambiguous-earlier" };
   }
 
   // No exact candidate: the wall time falls in a DST gap.
@@ -319,12 +269,12 @@ export function wallTimeToEpoch(
       (candidate) => wallAsUtcMs(wallPartsAt(candidate, timeZone)) >= base,
     )
     .sort((a, b) => a - b);
-  const first = shifted[0];
-  if (first === undefined)
+  const firstShifted = shifted[0];
+  if (firstShifted === undefined)
     throw new Error(
       `Cannot resolve local time ${JSON.stringify(wall)} in ${timeZone}`,
     );
-  return { epochMs: first, resolution: "gap-shifted" };
+  return { epochMs: firstShifted, resolution: "gap-shifted" };
 }
 
 /**
@@ -354,20 +304,10 @@ export function zonedDayBounds(
   timeZone: string,
   timestamp: number,
 ): { startMs: number; endMs: number } {
-  if (!Number.isSafeInteger(timestamp) || Math.abs(timestamp) > MAX_DATE_MS) {
-    throw new Error(
-      "timestamp must be a finite safe-integer epoch-ms timestamp within Date range",
-    );
-  }
+  assertEpochMs(timestamp, "timestamp");
+  const startMs = zonedDayStart(timestamp, timeZone);
   const w = wallPartsAt(timestamp, timeZone);
-  const startMs = wallTimeToEpoch(
-    { ...w, hour: 0, minute: 0, second: 0 },
-    timeZone,
-    { onGap: "shift-forward", onAmbiguous: "earlier" },
-  ).epochMs;
-  const nextDate = new Date(0);
-  nextDate.setUTCHours(0, 0, 0, 0);
-  nextDate.setUTCFullYear(w.year, w.month - 1, w.day + 1);
+  const nextDate = utcDateAt(w.year, w.month, w.day + 1);
   const endMs = wallTimeToEpoch(
     {
       year: nextDate.getUTCFullYear(),
@@ -392,7 +332,7 @@ export function applyQuietHoursZoned(
   ts: number,
   quiet: { startMinuteOfDay: number; endMinuteOfDay: number; timeZone: string },
 ): number {
-  assertZonedTimestamp(ts, "ts");
+  assertEpochMs(ts, "ts");
   if (
     !Number.isInteger(quiet.startMinuteOfDay) ||
     quiet.startMinuteOfDay < 0 ||
@@ -449,10 +389,105 @@ export function applyQuietHoursZoned(
       }
     }
     const future = candidates.filter((c) => c > ts).sort((a, b) => a - b);
-    if (future.length > 0) return future[0] as number;
+    const next = future[0];
+    if (next !== undefined) return next;
   }
   // Defensive fallback for pathological tzdata: never go backwards.
   return ts + 1;
+}
+
+interface RecurrenceGrid {
+  firstWeekStart: number;
+  firstMonthIndex: number;
+  firstWall: WallTimeParts;
+}
+
+function matchesMonthDay(
+  pseudo: number,
+  byMonthDay: ReadonlyArray<number>,
+): boolean {
+  const d = new Date(pseudo);
+  const day = d.getUTCDate();
+  const daysInMonth = daysInMonthFor(d.getUTCFullYear(), d.getUTCMonth() + 1);
+  return byMonthDay.some((x) =>
+    x > 0 ? day === x : day === daysInMonth + x + 1,
+  );
+}
+
+function matchesOrdinal(
+  pseudo: number,
+  ordinals: ReadonlyArray<{ weekday: number; ordinal: number }> | undefined,
+): boolean {
+  if (!ordinals?.length) return false;
+  const d = new Date(pseudo);
+  const weekday = d.getUTCDay();
+  const day = d.getUTCDate();
+  const daysInMonth = daysInMonthFor(d.getUTCFullYear(), d.getUTCMonth() + 1);
+  return ordinals.some((o) =>
+    o.weekday !== weekday
+      ? false
+      : o.ordinal > 0
+        ? Math.ceil(day / 7) === o.ordinal
+        : Math.floor((daysInMonth - day) / 7) + 1 === -o.ordinal,
+  );
+}
+
+function matchesRecurrenceDay(
+  rule: RecurrenceRule,
+  pseudo: number,
+  dayIndex: number,
+  grid: RecurrenceGrid,
+): boolean {
+  if (rule.freq === "daily") return dayIndex % rule.interval === 0;
+  const d = new Date(pseudo);
+  if (rule.freq === "weekly") {
+    const weekday = d.getUTCDay();
+    const weekIndex = Math.round(
+      (pseudo - weekday * MS_PER_DAY - grid.firstWeekStart) / (7 * MS_PER_DAY),
+    );
+    return rule.byWeekday.includes(weekday) && weekIndex % rule.interval === 0;
+  }
+  const matchesDay =
+    matchesMonthDay(pseudo, rule.byMonthDay) ||
+    matchesOrdinal(pseudo, rule.byWeekdayOrdinal);
+  if (rule.freq === "monthly") {
+    const monthDiff =
+      d.getUTCFullYear() * 12 + d.getUTCMonth() - grid.firstMonthIndex;
+    return monthDiff % rule.interval === 0 && matchesDay;
+  }
+  const months = rule.byMonth ?? [grid.firstWall.month];
+  return (
+    (d.getUTCFullYear() - grid.firstWall.year) % rule.interval === 0 &&
+    months.includes(d.getUTCMonth() + 1) &&
+    matchesDay
+  );
+}
+
+function resolveOccurrenceStart(
+  dateParts: { year: number; month: number; day: number },
+  firstWall: WallTimeParts,
+  firstStartTime: number,
+  msRemainder: number,
+  timeZone: string,
+): number {
+  const generatedWall = {
+    year: dateParts.year,
+    month: dateParts.month,
+    day: dateParts.day,
+    hour: firstWall.hour,
+    minute: firstWall.minute,
+    second: firstWall.second,
+  };
+  // Fold-aware anchor: on the first day the generated wall is the anchor
+  // wall itself, so preserve firstStartTime exactly. Recomputing it via
+  // the earlier fold would silently drop a later-fold anchor (its epoch
+  // is < firstStartTime) on the first occurrence.
+  return sameWall(generatedWall, firstWall)
+    ? firstStartTime
+    : wallTimeToEpoch(generatedWall, timeZone, {
+        onGap: "shift-forward",
+        onAmbiguous: "earlier",
+      }).epochMs + msRemainder;
 }
 
 /**
@@ -470,7 +505,7 @@ export function applyQuietHoursZoned(
  * wall on the spring-forward day). `exdates` are epoch-ms occurrence
  * starts (post-conversion); an exdate equal to an occurrence start or to
  * that start minus the anchor's millisecond remainder also excludes it.
- * Semantics mirror expandRecurrence in schedule.ts (count before exdates).
+ * Semantics mirror the fixed-offset recurrence kernel (count before exdates).
  */
 export function expandRecurrenceZoned(args: {
   rule: RecurrenceRule;
@@ -482,20 +517,20 @@ export function expandRecurrenceZoned(args: {
   maxOccurrences?: number;
 }): TimeWindow[] {
   const { rule, firstStartTime, firstEndTime, timeZone } = args;
-  assertZonedTimestamp(firstStartTime, "firstStartTime");
-  assertZonedTimestamp(firstEndTime, "firstEndTime");
+  assertEpochMs(firstStartTime, "firstStartTime");
+  assertEpochMs(firstEndTime, "firstEndTime");
   if (!isValidWindow({ startTime: firstStartTime, endTime: firstEndTime })) {
     throw new Error("first window must satisfy start < end");
   }
-  // Share the exact rule validation with expandRecurrence (freq enum,
+  // Share the exact rule validation with validateRecurrenceRule (freq enum,
   // duplicates, non-empty byMonth/byMonthDay, finite until, positive
   // maxOccurrences) so both recurrence kernels fail closed identically.
   validateRecurrenceRule(rule);
   if (args.rangeStart !== undefined) {
-    assertZonedTimestamp(args.rangeStart, "rangeStart");
+    assertEpochMs(args.rangeStart, "rangeStart");
   }
   if (args.rangeEndExclusive !== undefined) {
-    assertZonedTimestamp(args.rangeEndExclusive, "rangeEndExclusive");
+    assertEpochMs(args.rangeEndExclusive, "rangeEndExclusive");
   }
   if (
     args.rangeStart !== undefined &&
@@ -509,112 +544,49 @@ export function expandRecurrenceZoned(args: {
     throw new Error("maxOccurrences must be a positive integer");
   }
   const duration = firstEndTime - firstStartTime;
-  const DAY = 86_400_000;
   const firstWall = wallPartsAt(firstStartTime, timeZone);
   const msRemainder = ((firstStartTime % 1000) + 1000) % 1000;
-  const firstDayPseudo = utcDateAt(
-    firstWall.year,
-    firstWall.month,
-    firstWall.day,
-  ).getTime();
-  const firstWeekStart =
-    firstDayPseudo - new Date(firstDayPseudo).getUTCDay() * DAY;
+  const firstDate = utcDateAt(firstWall.year, firstWall.month, firstWall.day);
+  const firstDayPseudo = firstDate.getTime();
+  const firstWeekStart = firstDayPseudo - firstDate.getUTCDay() * MS_PER_DAY;
   const firstMonthIndex = firstWall.year * 12 + (firstWall.month - 1);
+  const grid: RecurrenceGrid = { firstWeekStart, firstMonthIndex, firstWall };
   const exdates = new Set(rule.exdates ?? []);
   const seenStarts = new Set<number>();
-
-  const matchesMonthDay = (pseudo: number, byMonthDay: number[]): boolean => {
-    const d = new Date(pseudo);
-    const day = d.getUTCDate();
-    const daysInMonth = daysInMonthFor(d.getUTCFullYear(), d.getUTCMonth() + 1);
-    return byMonthDay.some((x) =>
-      x > 0 ? day === x : day === daysInMonth + x + 1,
-    );
-  };
-  const matchesOrdinal = (
-    pseudo: number,
-    ordinals: Array<{ weekday: number; ordinal: number }> | undefined,
-  ): boolean => {
-    if (!ordinals?.length) return false;
-    const d = new Date(pseudo);
-    const weekday = d.getUTCDay();
-    const day = d.getUTCDate();
-    const daysInMonth = daysInMonthFor(d.getUTCFullYear(), d.getUTCMonth() + 1);
-    return ordinals.some((o) =>
-      o.weekday !== weekday
-        ? false
-        : o.ordinal > 0
-          ? Math.ceil(day / 7) === o.ordinal
-          : Math.floor((daysInMonth - day) / 7) + 1 === -o.ordinal,
-    );
-  };
 
   const results: TimeWindow[] = [];
   let generated = 0;
   let terminated = false;
   for (let dayIndex = 0; dayIndex <= 20_000; dayIndex++) {
-    const pseudo = firstDayPseudo + dayIndex * DAY;
+    const pseudo = firstDayPseudo + dayIndex * MS_PER_DAY;
     if (rule.count !== undefined && generated >= rule.count) {
       terminated = true;
       break;
     }
-    if (rule.until !== undefined && pseudo > rule.until + 2 * DAY) {
+    if (rule.until !== undefined && pseudo > rule.until + 2 * MS_PER_DAY) {
       terminated = true;
       break;
     }
     if (
       args.rangeEndExclusive !== undefined &&
-      pseudo >= args.rangeEndExclusive + 2 * DAY
+      pseudo >= args.rangeEndExclusive + 2 * MS_PER_DAY
     ) {
       terminated = true;
       break;
     }
+    if (!matchesRecurrenceDay(rule, pseudo, dayIndex, grid)) continue;
     const d = new Date(pseudo);
-    let matches = false;
-    if (rule.freq === "daily") {
-      matches = dayIndex % rule.interval === 0;
-    } else if (rule.freq === "weekly") {
-      const weekday = d.getUTCDay();
-      const weekIndex = Math.round(
-        (pseudo - weekday * DAY - firstWeekStart) / (7 * DAY),
-      );
-      matches =
-        rule.byWeekday.includes(weekday) && weekIndex % rule.interval === 0;
-    } else if (rule.freq === "monthly") {
-      const monthDiff =
-        d.getUTCFullYear() * 12 + d.getUTCMonth() - firstMonthIndex;
-      matches =
-        monthDiff % rule.interval === 0 &&
-        (matchesMonthDay(pseudo, rule.byMonthDay) ||
-          matchesOrdinal(pseudo, rule.byWeekdayOrdinal));
-    } else {
-      const months = rule.byMonth ?? [firstWall.month];
-      matches =
-        (d.getUTCFullYear() - firstWall.year) % rule.interval === 0 &&
-        months.includes(d.getUTCMonth() + 1) &&
-        (matchesMonthDay(pseudo, rule.byMonthDay) ||
-          matchesOrdinal(pseudo, rule.byWeekdayOrdinal));
-    }
-    if (!matches) continue;
-
-    const generatedWall = {
-      year: d.getUTCFullYear(),
-      month: d.getUTCMonth() + 1,
-      day: d.getUTCDate(),
-      hour: firstWall.hour,
-      minute: firstWall.minute,
-      second: firstWall.second,
-    };
-    // Fold-aware anchor: on the first day the generated wall is the anchor
-    // wall itself, so preserve firstStartTime exactly. Recomputing it via
-    // the earlier fold would silently drop a later-fold anchor (its epoch
-    // is < firstStartTime) on the first occurrence.
-    const epoch = sameWall(generatedWall, firstWall)
-      ? firstStartTime
-      : wallTimeToEpoch(generatedWall, timeZone, {
-          onGap: "shift-forward",
-          onAmbiguous: "earlier",
-        }).epochMs + msRemainder;
+    const epoch = resolveOccurrenceStart(
+      {
+        year: d.getUTCFullYear(),
+        month: d.getUTCMonth() + 1,
+        day: d.getUTCDate(),
+      },
+      firstWall,
+      firstStartTime,
+      msRemainder,
+      timeZone,
+    );
     if (epoch < firstStartTime) continue;
     if (rule.until !== undefined && epoch > rule.until) {
       terminated = true;

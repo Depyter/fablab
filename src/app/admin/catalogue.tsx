@@ -29,6 +29,10 @@ export const Route = createFileRoute("/admin/catalogue")({
         }),
         staleTime: "static",
       }),
+      context.queryClient.query({
+        ...convexQuery(api.identity.organizations.getOrganization, {}),
+        staleTime: "static",
+      }),
     ]);
   },
   head: () => ({

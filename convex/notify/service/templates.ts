@@ -1,4 +1,4 @@
-// Phase 4 notify templates domain service: owns notificationTemplates table
+// Notify templates domain service: owns notificationTemplates table
 // access and business rules (key/field/placeholder validation, dummy render,
 // active/default resolution, org-scoped CRUD and audit). Convex endpoints in
 // ../templates.ts stay thin authz/validator wrappers over these functions;
@@ -136,8 +136,8 @@ export async function upsertNotificationTemplateForOrg(
   if (!Object.hasOwn(DEFAULT_NOTIFICATION_TEMPLATES, key)) {
     throw new ConvexError(`Unknown notification template key: ${key}`);
   }
-  const allowed = Object.hasOwn(TEMPLATE_VARIABLES, key)
-    ? (TEMPLATE_VARIABLES[key] as readonly string[])
+  const allowed: readonly string[] = Object.hasOwn(TEMPLATE_VARIABLES, key)
+    ? (TEMPLATE_VARIABLES[key] ?? [])
     : [];
   const subjectTemplate = assertTemplateField(
     args.subjectTemplate,

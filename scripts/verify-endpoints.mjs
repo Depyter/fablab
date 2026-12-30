@@ -33,6 +33,13 @@ function fail(message) {
   errors.push(message);
 }
 
+const EMPTY_CONTRACT_MODULE = Object.freeze({
+  AUTH_MATRIX_CONTRACT: {},
+  AUTH_TIERS: [],
+  PUBLIC_ENDPOINT_ALLOWLIST: [],
+  compareCodePoints: (a, b) => (a < b ? -1 : a > b ? 1 : 0),
+});
+
 // Load test/authMatrixContract.ts without relying on Node's experimental
 // TypeScript loader (Node 22.6+ only / version-gated). Transpiling to
 // CommonJS and evaluating the dependency-free module in-process works
@@ -41,12 +48,7 @@ function loadAuthMatrixContract() {
   const contractPath = path.join(REPO_ROOT, "test/authMatrixContract.ts");
   if (!existsSync(contractPath)) {
     fail("test/authMatrixContract.ts does not exist");
-    return {
-      AUTH_MATRIX_CONTRACT: {},
-      AUTH_TIERS: [],
-      PUBLIC_ENDPOINT_ALLOWLIST: [],
-      compareCodePoints: (a, b) => (a < b ? -1 : a > b ? 1 : 0),
-    };
+    return EMPTY_CONTRACT_MODULE;
   }
   const sourceText = readFileSync(contractPath, "utf8");
   const transpiled = ts.transpileModule(sourceText, {
@@ -84,12 +86,7 @@ function loadAuthMatrixContract() {
     typeof mod.compareCodePoints !== "function"
   ) {
     fail("failed to load expected exports from test/authMatrixContract.ts");
-    return {
-      AUTH_MATRIX_CONTRACT: {},
-      AUTH_TIERS: [],
-      PUBLIC_ENDPOINT_ALLOWLIST: [],
-      compareCodePoints: (a, b) => (a < b ? -1 : a > b ? 1 : 0),
-    };
+    return EMPTY_CONTRACT_MODULE;
   }
   return mod;
 }
@@ -313,23 +310,30 @@ function callCalleeName(expr) {
 }
 
 const SAFE_CLASS = { kind: "safe" };
+const UNVERIFIED_CLASS = { kind: "unverified" };
+const MAX_EXPR_DEPTH = 12;
+
+function wrapperClassForName(name) {
+  if (RAW_WRAPPERS.has(name)) return { kind: "raw-fn", name };
+  if (CLIENT_WRAPPERS.has(name)) return { kind: "client-fn", name };
+  if (name === "clientApi" || name === "triggersApi") {
+    return { kind: "component-fn", name };
+  }
+  return null;
+}
 
 function classifyExpr(rawExpr, bindings, depth = 0) {
-  if (depth > 12) return SAFE_CLASS;
+  if (depth > MAX_EXPR_DEPTH) {
+    fail(
+      `expression nesting exceeded max depth (${MAX_EXPR_DEPTH}) while classifying wrapper usage`,
+    );
+    return UNVERIFIED_CLASS;
+  }
   const expr = unwrapExpr(rawExpr);
   if (ts.isIdentifier(expr)) {
-    const bound = bindings.get(expr.text);
-    if (bound) return bound;
-    if (RAW_WRAPPERS.has(expr.text)) {
-      return { kind: "raw-fn", name: expr.text };
-    }
-    if (CLIENT_WRAPPERS.has(expr.text)) {
-      return { kind: "client-fn", name: expr.text };
-    }
-    if (expr.text === "clientApi" || expr.text === "triggersApi") {
-      return { kind: "component-fn", name: expr.text };
-    }
-    return SAFE_CLASS;
+    return (
+      bindings.get(expr.text) ?? wrapperClassForName(expr.text) ?? SAFE_CLASS
+    );
   }
   if (
     ts.isPropertyAccessExpression(expr) ||
@@ -344,8 +348,8 @@ function classifyExpr(rawExpr, bindings, depth = 0) {
     if (base.kind === "component") {
       return { kind: "component", component: base.component, member: prop };
     }
-    if (base.kind === "raw-fn") return base;
-    if (base.kind === "client-fn") return base;
+    if (base.kind === "raw-fn" || base.kind === "client-fn") return base;
+    if (base.kind === "unverified") return UNVERIFIED_CLASS;
     return SAFE_CLASS;
   }
   if (ts.isCallExpression(expr)) {
@@ -359,22 +363,14 @@ function classifyExpr(rawExpr, bindings, depth = 0) {
     if (calleeClass.kind === "component-fn") {
       return { kind: "component", component: calleeClass.name };
     }
-    if (calleeClass.kind === "component") {
-      return {
-        kind: "component",
-        component: calleeClass.component,
-        member: calleeClass.member,
-      };
-    }
+    if (calleeClass.kind === "component") return calleeClass;
+    if (calleeClass.kind === "unverified") return UNVERIFIED_CLASS;
     const name = callCalleeName(expr);
     if (name !== null) {
       if (CLIENT_WRAPPERS.has(name)) {
         return { kind: "client", wrapper: name, callNode: expr };
       }
       if (RAW_WRAPPERS.has(name)) return { kind: "raw", callee: name };
-      if (name === "clientApi" || name === "triggersApi") {
-        return { kind: "component", component: name };
-      }
     }
     return SAFE_CLASS;
   }
@@ -704,45 +700,54 @@ function scanConvexSourceExports() {
     if (exportCache.has(moduleKey)) return exportCache.get(moduleKey);
     const info = modules.get(moduleKey);
     if (!info) return new Map();
-    if (resolving.has(moduleKey)) return new Map();
+    if (resolving.has(moduleKey)) {
+      fail(`circular re-export detected involving ${info.file}`);
+      return new Map();
+    }
     resolving.add(moduleKey);
-    const result = new Map(info.directExports);
-    for (const pending of info.reexports) {
-      const targetKey = resolveConvexModule(moduleKey, pending.moduleSpecifier);
-      if (!targetKey) {
-        fail(
-          `unverified re-export in ${info.file}:${pending.line} from "${pending.moduleSpecifier}"`,
+    try {
+      const result = new Map(info.directExports);
+      for (const pending of info.reexports) {
+        const targetKey = resolveConvexModule(
+          moduleKey,
+          pending.moduleSpecifier,
         );
-        continue;
-      }
-      const targetExports = resolveModuleExports(targetKey);
-      if (pending.star) {
-        for (const [name, cls] of targetExports) {
-          if (name === "default" || result.has(name)) continue;
-          result.set(name, cls);
-        }
-      } else if (pending.namespace) {
-        const endpointLike = [...targetExports.values()].find(
-          (cls) =>
-            cls.kind === "raw" ||
-            cls.kind === "client" ||
-            cls.kind === "component",
-        );
-        result.set(pending.exportedName, endpointLike ?? SAFE_CLASS);
-      } else {
-        const cls = targetExports.get(pending.importedName);
-        if (!cls) {
+        if (!targetKey) {
           fail(
-            `unverified re-export in ${info.file}:${pending.line}: "${pending.importedName}" not found in "${pending.moduleSpecifier}"`,
+            `unverified re-export in ${info.file}:${pending.line} from "${pending.moduleSpecifier}"`,
           );
           continue;
         }
-        result.set(pending.exportedName, cls);
+        const targetExports = resolveModuleExports(targetKey);
+        if (pending.star) {
+          for (const [name, cls] of targetExports) {
+            if (name === "default" || result.has(name)) continue;
+            result.set(name, cls);
+          }
+        } else if (pending.namespace) {
+          const endpointLike = [...targetExports.values()].find(
+            (cls) =>
+              cls.kind === "raw" ||
+              cls.kind === "client" ||
+              cls.kind === "component",
+          );
+          result.set(pending.exportedName, endpointLike ?? SAFE_CLASS);
+        } else {
+          const cls = targetExports.get(pending.importedName);
+          if (!cls) {
+            fail(
+              `unverified re-export in ${info.file}:${pending.line}: "${pending.importedName}" not found in "${pending.moduleSpecifier}"`,
+            );
+            continue;
+          }
+          result.set(pending.exportedName, cls);
+        }
       }
+      exportCache.set(moduleKey, result);
+      return result;
+    } finally {
+      resolving.delete(moduleKey);
     }
-    resolving.delete(moduleKey);
-    exportCache.set(moduleKey, result);
-    return result;
   };
 
   for (const [moduleKey, info] of modules) {
@@ -790,6 +795,10 @@ function scanConvexSourceExports() {
             `raw ${cls.component} export in ${info.file}: ${exportName}${memberSuffix}`,
           );
         }
+      } else if (cls.kind === "unverified") {
+        fail(
+          `could not verify wrapper classification in ${info.file}: ${exportName}`,
+        );
       }
     }
   }
@@ -911,7 +920,7 @@ function verifyAll() {
   const contractRefs = Object.keys(AUTH_MATRIX_CONTRACT);
   const contractSet = new Set(contractRefs);
 
-  if (typedRefs.length < 100) {
+  if (typedRefs.length <= 100) {
     fail(`expected >100 typed public endpoints, got ${typedRefs.length}`);
   }
   if (typedSet.has("api.auth.getAuthUser")) {

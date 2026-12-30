@@ -2,8 +2,9 @@
 // buttons — workers retry automatically and dead-letter after 5 attempts).
 // Returns null when clear.
 import { AlertTriangle, X } from "lucide-react";
+import type { ReactNode } from "react";
 import { useSyncExternalStore } from "react";
-import { relativeLabel } from "@/components/admin/shared/format";
+import { plural, relativeLabel } from "@/components/admin/shared/format";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
@@ -97,12 +98,8 @@ type DeliveryFailures = {
   };
 };
 
-function plural(count: number, one: string, many: string): string {
-  return `${count} ${count === 1 ? one : many}`;
-}
-
 type RailCardProps = {
-  children: React.ReactNode;
+  children: ReactNode;
   tone?: "neutral" | "danger";
   labelledBy: string;
 };
@@ -113,8 +110,8 @@ function RailCard({ children, tone = "neutral", labelledBy }: RailCardProps) {
       <div
         className={
           tone === "danger"
-            ? "rounded-[1.25rem] border border-destructive/20 bg-card p-4 sm:p-[1.125rem]"
-            : "rounded-[1.25rem] border border-border bg-card p-4 sm:p-[1.125rem]"
+            ? "rounded-2xl border border-destructive/20 bg-card p-4 sm:p-5"
+            : "rounded-2xl border border-border bg-card p-4 sm:p-5"
         }
       >
         {children}
@@ -125,8 +122,10 @@ function RailCard({ children, tone = "neutral", labelledBy }: RailCardProps) {
 
 export function DeliveryIssuesSection({
   failures,
+  now,
 }: {
   failures: DeliveryFailures;
+  now: number;
 }) {
   const total =
     failures.domainEvents.count +
@@ -160,21 +159,21 @@ export function DeliveryIssuesSection({
       key: event.eventId,
       title: event.eventType,
       kind: "System event",
-      meta: `${event.attempts} attempts · ${relativeLabel(event.createdAt)}`,
+      meta: `${event.attempts} attempts · ${relativeLabel(event.createdAt, now)}`,
       error: event.lastError,
     })),
     ...failures.webhooks.recent.map((delivery) => ({
       key: delivery.deliveryId,
       title: delivery.eventType,
       kind: `Webhook · ${delivery.status}`,
-      meta: `${delivery.attempts} attempts · ${relativeLabel(delivery.createdAt)}`,
+      meta: `${delivery.attempts} attempts · ${relativeLabel(delivery.createdAt, now)}`,
       error: delivery.lastError,
     })),
     ...failures.notifications.recent.map((notification) => ({
       key: notification.notificationId,
       title: notification.templateKey,
       kind: `Notification (${notification.channel})`,
-      meta: `${notification.attempts} attempts · ${relativeLabel(notification.createdAt)}`,
+      meta: `${notification.attempts} attempts · ${relativeLabel(notification.createdAt, now)}`,
       error: notification.lastError,
     })),
   ];

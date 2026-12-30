@@ -1,9 +1,9 @@
-// Phase 6 comms product: occurrence announcement domain service. Owns
-// `commsAnnouncements` writes, occurrence/registration eligibility reads,
-// recipient bounds/deduplication, suspended-member and membership/opt-out
-// filtering, per-announcement notification idempotency keys, and audit.
-// Convex endpoint in ../announcements.ts stays a thin authz/validator wrapper
-// over `sendAnnouncementForOrg`.
+// Notify occurrence announcement domain service. Owns `commsAnnouncements`
+// writes, occurrence/registration eligibility reads, recipient
+// bounds/deduplication, suspended-member and membership/opt-out filtering,
+// per-announcement notification idempotency keys, and audit. Convex endpoint in
+// ../announcements.ts stays a thin authz/validator wrapper over
+// `sendAnnouncementForOrg`.
 //
 // Cross-domain reads route through the events service (occurrences,
 // registrations) and identity service (userProfile, memberships); announcement
@@ -25,15 +25,13 @@ import {
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
 import { assertNoControlChars } from "../../lib/invariants";
-import { renderNotificationSubject, renderTemplate } from "../templateData";
+import { resolveSafeWakeAt } from "../../lib/scheduling";
 import { getPreferencesFor } from "./preferences";
 import {
-  clampScheduledTimestamp,
   enqueueNotification,
-  quietDeferredAt,
-  resolveSafeWakeAt,
+  type RenderedNotification,
+  renderNotificationContent,
 } from "./queue";
-import { resolveTemplate } from "./templates";
 
 const MAX_TITLE_LENGTH = 200;
 const MAX_MESSAGE_LENGTH = 4000;
@@ -133,29 +131,16 @@ export async function sendAnnouncementForOrg(
 
   const now = Date.now();
   const payload = { title, message };
-  let preRendered:
-    | {
-        subject: string;
-        body: string;
-        fireAt: number;
-        requestedFireAt: number;
-      }
-    | undefined;
-  if (recipientIds.length > 0) {
-    const template = await resolveTemplate(
-      ctx,
-      args.organizationId,
-      "announcement.generic",
-      "email",
-    );
-    const quietDeferred = await quietDeferredAt(ctx, args.organizationId, now);
-    preRendered = {
-      subject: renderNotificationSubject(template.subjectTemplate, payload),
-      body: renderTemplate(template.bodyTemplate, payload),
-      fireAt: clampScheduledTimestamp(quietDeferred),
-      requestedFireAt: now,
-    };
-  }
+  const preRendered: RenderedNotification | undefined =
+    recipientIds.length > 0
+      ? await renderNotificationContent(ctx, {
+          organizationId: args.organizationId,
+          templateKey: "announcement.generic",
+          channel: "email",
+          payload,
+          now,
+        })
+      : undefined;
 
   const announcementId = await ctx.db.insert("commsAnnouncements", {
     organizationId: args.organizationId,

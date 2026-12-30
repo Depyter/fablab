@@ -1,4 +1,4 @@
-// Phase 4 notify: org-scoped notification templates stored as data, with
+// Notify: org-scoped notification templates stored as data, with
 // built-in defaults from templateData.ts as fallback. Template management
 // is owner/admin (org.update); listing is staff-tier.
 // Thin endpoints: authz + args validators; domain logic and table access live

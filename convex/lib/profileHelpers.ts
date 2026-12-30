@@ -1,6 +1,4 @@
-// Helpers shared by rebuilt modules: suspension checks and strict
-// files-gateway-only lookups.
-import { ConvexError } from "convex/values";
+// Profile suspension check and strict files-gateway-only storage lookups.
 import type { Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import {
@@ -17,15 +15,6 @@ export function isSuspendedProfile(
     profile.accountStatus === "suspended" &&
     (profile.banExpiresAt === undefined || profile.banExpiresAt > now)
   );
-}
-
-export function assertNotSuspended(profile: {
-  accountStatus?: string;
-  banExpiresAt?: number;
-}): void {
-  if (isSuspendedProfile(profile)) {
-    throw new ConvexError("Account suspended");
-  }
 }
 
 type StorageLookupCtx = {

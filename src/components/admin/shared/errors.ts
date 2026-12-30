@@ -22,6 +22,10 @@ const FALLBACK_MESSAGE = "Something went wrong. Please try again.";
 const MAX_ERROR_LENGTH = 220;
 const MAX_EXTRACT_DEPTH = 4;
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
 function collectMessageCandidates(
   value: unknown,
   depth: number,
@@ -39,17 +43,15 @@ function collectMessageCandidates(
     // ConvexError stores user-facing payloads in `data` separately from the
     // transport message; collect it so an empty/envelope-only message can
     // still fall back to the payload.
-    const data = (value as { data?: unknown }).data;
-    if (data !== undefined) {
-      collectMessageCandidates(data, depth + 1, out);
+    if (isRecord(value) && "data" in value && value.data !== undefined) {
+      collectMessageCandidates(value.data, depth + 1, out);
     }
     return;
   }
-  if (typeof value === "object" && value !== null) {
-    const record = value as Record<string, unknown>;
+  if (isRecord(value)) {
     for (const key of ["message", "error", "data", "cause", "detail"]) {
-      if (key in record) {
-        collectMessageCandidates(record[key], depth + 1, out);
+      if (key in value) {
+        collectMessageCandidates(value[key], depth + 1, out);
       }
     }
     return;
@@ -77,21 +79,15 @@ function parseJsonMessage(text: string): JsonParseResult {
         ? { kind: "message", value: trimmed }
         : { kind: "unusable" };
     }
-    if (parsed !== null && typeof parsed === "object") {
-      const record = parsed as Record<string, unknown>;
-      if (typeof record.message === "string" && record.message.trim()) {
-        return { kind: "message", value: record.message.trim() };
+    if (isRecord(parsed)) {
+      if (typeof parsed.message === "string" && parsed.message.trim()) {
+        return { kind: "message", value: parsed.message.trim() };
       }
-      if (typeof record.error === "string" && record.error.trim()) {
-        return { kind: "message", value: record.error.trim() };
+      if (typeof parsed.error === "string" && parsed.error.trim()) {
+        return { kind: "message", value: parsed.error.trim() };
       }
-      if (
-        record.error !== null &&
-        typeof record.error === "object" &&
-        "message" in record.error &&
-        typeof record.error.message === "string"
-      ) {
-        const nested = record.error.message.trim();
+      if (isRecord(parsed.error) && typeof parsed.error.message === "string") {
+        const nested = parsed.error.message.trim();
         if (nested) return { kind: "message", value: nested };
       }
       return { kind: "unusable" };
@@ -298,21 +294,20 @@ export function deserializeConvexErrorPayload(
   } catch {
     return new ConvexError(FALLBACK_MESSAGE);
   }
-  if (typeof parsed !== "object" || parsed === null) {
+  if (!isRecord(parsed)) {
     return new ConvexError(FALLBACK_MESSAGE);
   }
-  const record = parsed as Record<string, unknown>;
   let data: Value = FALLBACK_MESSAGE;
-  if ("d" in record && record.d !== undefined) {
+  if ("d" in parsed && parsed.d !== undefined) {
     try {
-      data = jsonToConvex(record.d as JSONValue);
+      data = jsonToConvex(parsed.d as JSONValue);
     } catch {
       data = FALLBACK_MESSAGE;
     }
   }
   const err = new ConvexError<Value>(data);
-  if (typeof record.r === "string" && SAFE_REQUEST_ID_VALUE.test(record.r)) {
-    err.message = `[Request ID: ${record.r}] ${err.message}`;
+  if (typeof parsed.r === "string" && SAFE_REQUEST_ID_VALUE.test(parsed.r)) {
+    err.message = `[Request ID: ${parsed.r}] ${err.message}`;
   }
   return err;
 }

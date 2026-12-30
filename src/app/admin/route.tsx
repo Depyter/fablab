@@ -20,14 +20,16 @@ import {
   Users,
   Wallet,
 } from "lucide-react";
-import { useState } from "react";
-import { initialsOf } from "@/components/admin/shared/format";
+import { type ReactNode, useState } from "react";
+import { isViewerStaffTier } from "@/components/admin/shared/permissions";
+import { SkipLink } from "@/components/admin/shared/skip-link";
+import { UserAvatar } from "@/components/admin/shared/user-avatar";
 import { SignInPanel } from "@/components/admin/shell/sign-in-panel";
 import {
   signOutAndReload,
   UserSettingsDialog,
 } from "@/components/admin/shell/user-settings-dialog";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import {
   Sidebar,
@@ -84,6 +86,8 @@ const NAV_ITEMS: Array<NavItem> = [
   { label: "Settings", to: "/admin/settings", icon: Settings },
 ];
 
+const BADGE_CAP = 75;
+
 function isNavActive(item: NavItem, pathname: string): boolean {
   if (item.to === "/admin/today") {
     return pathname === "/admin/today" || pathname === "/admin";
@@ -97,60 +101,41 @@ function navLabelForPath(pathname: string): string {
   return item?.label ?? "Admin";
 }
 
-function AccessDeniedPanel() {
+function formatBadgeCount(count: number | undefined): string | undefined {
+  if (count === undefined || count <= 0) return undefined;
+  return count >= BADGE_CAP ? `${BADGE_CAP}+` : String(count);
+}
+
+function AdminMessagePanel({
+  title,
+  description,
+  actions,
+}: {
+  title: string;
+  description: string;
+  actions: ReactNode;
+}) {
   return (
     <div className="flex min-h-svh items-center justify-center bg-background p-4">
       <div className="grid w-full max-w-sm gap-3 rounded-2xl border border-border bg-card p-6 text-center">
-        <h1 className="text-xl font-semibold tracking-tight">
-          No admin access
-        </h1>
-        <p className="text-sm text-muted-foreground">
-          The admin dashboard is for FabLab staff, owners and admins. Your
-          account is a member account, or it doesn&apos;t belong to an
-          organization yet — ask an organization admin to invite you with a
-          staff role.
-        </p>
-        <div className="flex flex-wrap justify-center gap-2">
-          <Button variant="outline" asChild>
-            <a href="/">Go to showcase</a>
-          </Button>
-          <Button
-            type="button"
-            onClick={() => {
-              void signOutAndReload();
-            }}
-          >
-            <LogOut /> Sign out
-          </Button>
-        </div>
+        <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
+        <p className="text-sm text-muted-foreground">{description}</p>
+        <div className="flex flex-wrap justify-center gap-2">{actions}</div>
       </div>
     </div>
   );
 }
 
-function SuspendedPanel() {
+function SignOutButton() {
   return (
-    <div className="flex min-h-svh items-center justify-center bg-background p-4">
-      <div className="grid w-full max-w-sm gap-3 rounded-2xl border border-border bg-card p-6 text-center">
-        <h1 className="text-xl font-semibold tracking-tight">
-          Account suspended
-        </h1>
-        <p className="text-sm text-muted-foreground">
-          Your FabLab account is suspended, so the admin dashboard can&apos;t
-          open. If you think this is a mistake, contact a FabLab administrator.
-        </p>
-        <div className="flex justify-center">
-          <Button
-            type="button"
-            onClick={() => {
-              void signOutAndReload();
-            }}
-          >
-            <LogOut /> Sign out
-          </Button>
-        </div>
-      </div>
-    </div>
+    <Button
+      type="button"
+      onClick={() => {
+        void signOutAndReload();
+      }}
+    >
+      <LogOut /> Sign out
+    </Button>
   );
 }
 
@@ -180,12 +165,6 @@ function AdminNav({
             : item.to === "/admin/chat"
               ? chatBadge
               : undefined;
-        const inner = (
-          <>
-            <item.icon />
-            <span>{item.label}</span>
-          </>
-        );
         return (
           <SidebarMenuItem key={item.label}>
             <SidebarMenuButton asChild isActive={active} tooltip={item.label}>
@@ -194,7 +173,8 @@ function AdminNav({
                 aria-current={active || undefined}
                 onClick={closeOnMobile}
               >
-                {inner}
+                <item.icon />
+                <span>{item.label}</span>
               </Link>
             </SidebarMenuButton>
             {badge ? <SidebarMenuBadge>{badge}</SidebarMenuBadge> : null}
@@ -256,7 +236,13 @@ function AdminLayout() {
   const profileErrorMessage =
     profileQuery.error instanceof Error ? profileQuery.error.message : "";
   if (profileQuery.isError && /suspend/i.test(profileErrorMessage)) {
-    return <SuspendedPanel />;
+    return (
+      <AdminMessagePanel
+        title="Account suspended"
+        description="Your FabLab account is suspended, so the admin dashboard can't open. If you think this is a mistake, contact a FabLab administrator."
+        actions={<SignOutButton />}
+      />
+    );
   }
 
   if (profileQuery.isError) {
@@ -266,43 +252,38 @@ function AdminLayout() {
   }
 
   const profile = profileQuery.data;
-  const isPlatformAdmin = (profile.privileges ?? []).includes("platform.admin");
-  const isStaffTier =
-    isPlatformAdmin ||
-    profile.orgRole === "owner" ||
-    profile.orgRole === "admin" ||
-    profile.orgRole === "staff";
-  if (!isStaffTier || !profile.defaultOrganizationId) {
-    return <AccessDeniedPanel />;
+  if (!isViewerStaffTier(profile) || !profile.defaultOrganizationId) {
+    return (
+      <AdminMessagePanel
+        title="No admin access"
+        description="The admin dashboard is for FabLab staff, owners and admins. Your account is a member account, or it doesn't belong to an organization yet — ask an organization admin to invite you with a staff role."
+        actions={
+          <>
+            <Button variant="outline" asChild>
+              <a href="/">Go to showcase</a>
+            </Button>
+            <SignOutButton />
+          </>
+        }
+      />
+    );
   }
 
   const roleCaption = (profile.orgRole ?? profile.role).toUpperCase();
-  const badgeSum = inboxQuery.data
-    ? inboxQuery.data.decisions.length +
-      inboxQuery.data.moneyToVerify.length +
-      inboxQuery.data.pendingApprovals.length +
-      inboxQuery.data.expiringIntents.length
-    : undefined;
-  const todayBadge =
-    badgeSum === undefined
-      ? undefined
-      : badgeSum >= 75
-        ? "75+"
-        : badgeSum > 0
-          ? String(badgeSum)
-          : undefined;
+  const inbox = inboxQuery.data;
+  const todayBadge = formatBadgeCount(
+    inbox
+      ? inbox.decisions.length +
+          inbox.moneyToVerify.length +
+          inbox.pendingApprovals.length +
+          inbox.expiringIntents.length
+      : undefined,
+  );
   const chatUnread = chatUnreadQuery.data?.reduce(
     (sum, conversation) => sum + conversation.unreadCount,
     0,
   );
-  const chatBadge =
-    chatUnread === undefined
-      ? undefined
-      : chatUnread >= 75
-        ? "75+"
-        : chatUnread > 0
-          ? String(chatUnread)
-          : undefined;
+  const chatBadge = formatBadgeCount(chatUnread);
 
   const isChatRoute =
     currentPathname === "/admin/chat" ||
@@ -311,12 +292,7 @@ function AdminLayout() {
 
   return (
     <SidebarProvider>
-      <a
-        href="#main-content"
-        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[100] focus:rounded-full focus:border focus:border-input focus:bg-card focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-foreground focus:shadow-lg"
-      >
-        Skip to content
-      </a>
+      <SkipLink />
       <Sidebar collapsible="icon">
         <SidebarHeader className="px-3 pt-3 pb-1">
           <div className="flex items-center gap-2 group-data-[collapsible=icon]:justify-center">
@@ -349,14 +325,11 @@ function AdminLayout() {
             onClick={() => setUserSettingsOpen(true)}
             className="flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-2xl px-2 py-1.5 text-left transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none sm:min-h-9 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0"
           >
-            <Avatar size="sm">
-              {profile.profilePicUrl ? (
-                <AvatarImage src={profile.profilePicUrl} alt={profile.name} />
-              ) : null}
-              <AvatarFallback className="bg-primary text-xs font-semibold text-primary-foreground">
-                {initialsOf(profile.name)}
-              </AvatarFallback>
-            </Avatar>
+            <UserAvatar
+              name={profile.name}
+              src={profile.profilePicUrl}
+              size="sm"
+            />
             <div className="grid min-w-0 flex-1 leading-tight group-data-[collapsible=icon]:hidden">
               <span className="truncate text-sm font-medium">
                 {profile.name}
@@ -395,17 +368,11 @@ function AdminLayout() {
                 onClick={() => setUserSettingsOpen(true)}
                 className="flex size-11 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
               >
-                <Avatar size="sm">
-                  {profile.profilePicUrl ? (
-                    <AvatarImage
-                      src={profile.profilePicUrl}
-                      alt={profile.name}
-                    />
-                  ) : null}
-                  <AvatarFallback className="bg-primary text-xs font-semibold text-primary-foreground">
-                    {initialsOf(profile.name)}
-                  </AvatarFallback>
-                </Avatar>
+                <UserAvatar
+                  name={profile.name}
+                  src={profile.profilePicUrl}
+                  size="sm"
+                />
               </button>
             </div>
           </header>

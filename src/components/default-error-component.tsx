@@ -2,21 +2,19 @@ import { type ErrorComponentProps, useRouter } from "@tanstack/react-router";
 import { resolveErrorBoundaryDisplay } from "@/components/admin/shared/errors";
 import { Button } from "@/components/ui/button";
 
-// TanStack Router types `ErrorComponentProps.reset` as required `() => void`,
-// but root `beforeLoad` failures render outside `CatchBoundary` with
-// `reset === undefined` at runtime. Widen the parameter so "Try again" never
-// throws a TypeError.
-function invokeOptionalReset(resetFn: (() => void) | undefined): void {
-  resetFn?.();
-}
-
 /**
  * Production-safe default router error boundary. Never renders raw stack traces
  * or unvetted runtime error strings in production; surfaces only explicit
  * ConvexError / rate-limit copy + an optional Convex request ID, and shows
  * full diagnostics during local development.
  */
-export function DefaultErrorComponent({ error, reset }: ErrorComponentProps) {
+// TanStack Router types `reset` as required, but root `beforeLoad` failures
+// can render with `reset === undefined` at runtime.
+type DefaultErrorProps = Omit<ErrorComponentProps, "reset"> & {
+  reset?: () => void;
+};
+
+export function DefaultErrorComponent({ error, reset }: DefaultErrorProps) {
   const router = useRouter();
   const { message, requestId, devStack } = resolveErrorBoundaryDisplay(
     error,
@@ -48,7 +46,7 @@ export function DefaultErrorComponent({ error, reset }: ErrorComponentProps) {
         <Button
           type="button"
           onClick={() => {
-            invokeOptionalReset(reset);
+            reset?.();
             void router.invalidate();
           }}
         >

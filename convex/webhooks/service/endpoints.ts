@@ -1,22 +1,27 @@
-// Phase 6 webhooks domain service: owns webhookEndpoints and
-// webhookDeliveries table access and business rules (URL/description/event/
-// secret validation, one-time secret creation/rotation, org-scoped CRUD,
-// pending/failed delivery cancellation, batched delete cascade, bounded
-// delivery listing, failure read projections for admin/reporting, webhook
-// payload sanitization, audit, and cross-domain delivery/outbox helpers).
-// Convex endpoints in ../endpoints.ts stay thin authz/validator wrappers over
-// these functions; other domains should call the exported helpers instead of
-// reading or writing webhook tables directly.
+// Webhooks domain service: owns webhookEndpoints and webhookDeliveries table
+// access and business rules (URL/description/event/secret validation, one-time
+// secret creation/rotation, org-scoped CRUD, pending/failed delivery
+// cancellation, batched delete cascade, bounded delivery listing, failure read
+// projections for admin/reporting, webhook payload sanitization, audit, and
+// cross-domain delivery/outbox helpers). Convex endpoints in ../endpoints.ts
+// stay thin authz/validator wrappers over these functions; other domains
+// should call the exported helpers instead of reading or writing webhook
+// tables directly.
 //
 // No cross-domain table writes exist in this module: both webhookEndpoints and
 // webhookDeliveries belong to the webhooks domain and audit rows go through
 // the shared writeAudit helper.
 import { ConvexError } from "convex/values";
+import { isRecord } from "../../../shared/primitives";
 import { validateWebhookUrl } from "../../../shared/webhook";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { writeAudit } from "../../lib/audit";
+import {
+  normalizeOptionalDescription,
+  resolveScanLimit,
+} from "../../lib/invariants";
 
 const MAX_WEBHOOK_URL_LENGTH = 2000;
 const MAX_DESCRIPTION_LENGTH = 500;
@@ -41,9 +46,6 @@ type WriteDbCtx = Pick<MutationCtx, "db"> &
 type DeliveryCascadeCtx = Pick<MutationCtx, "db" | "scheduler">;
 
 function normalizeWebhookUrl(raw: string): string {
-  if (typeof raw !== "string") {
-    throw new ConvexError("url must be a string");
-  }
   if (/[\p{Cc}]/u.test(raw)) {
     throw new ConvexError("url must not contain control characters");
   }
@@ -72,17 +74,6 @@ function urlForAudit(url: string): string {
   } catch {
     return "";
   }
-}
-
-function normalizeDescription(raw: string | undefined): string | undefined {
-  if (raw === undefined) return undefined;
-  const trimmed = raw.trim();
-  if (trimmed.length > MAX_DESCRIPTION_LENGTH) {
-    throw new ConvexError(
-      `description must be at most ${MAX_DESCRIPTION_LENGTH} characters`,
-    );
-  }
-  return trimmed === "" ? undefined : trimmed;
 }
 
 function normalizeEvents(events: string[] | undefined): string[] {
@@ -130,9 +121,6 @@ function normalizeEvents(events: string[] | undefined): string[] {
 }
 
 function normalizeSecret(secret: string): string {
-  if (typeof secret !== "string") {
-    throw new ConvexError("secret must be a string");
-  }
   if (/[\p{Cc}]/u.test(secret)) {
     throw new ConvexError("secret must not contain control characters");
   }
@@ -164,44 +152,6 @@ function generateWebhookSecret(): string {
   return `whsec_${cryptoWithUuid.randomUUID().replaceAll("-", "")}${cryptoWithUuid
     .randomUUID()
     .replaceAll("-", "")}`;
-}
-
-function assertLimit(limit: number): void {
-  if (
-    !Number.isSafeInteger(limit) ||
-    limit < 1 ||
-    limit > MAX_WEBHOOK_DELIVERIES_LIMIT
-  ) {
-    throw new ConvexError(
-      `limit must be an integer in [1, ${MAX_WEBHOOK_DELIVERIES_LIMIT}]`,
-    );
-  }
-}
-
-function assertBoundedLimit(
-  value: number,
-  field: string,
-  min: number,
-  max: number,
-): void {
-  if (!Number.isSafeInteger(value) || value < min || value > max) {
-    throw new ConvexError(`${field} must be an integer in [${min}, ${max}]`);
-  }
-}
-
-function resolveFailureScanLimit(scanLimit: number | undefined): number {
-  const resolved = scanLimit ?? DEFAULT_WEBHOOK_FAILURE_SCAN_LIMIT;
-  assertBoundedLimit(resolved, "scanLimit", 1, MAX_WEBHOOK_FAILURE_SCAN_LIMIT);
-  return resolved;
-}
-
-function resolveFailureRecentLimit(
-  limit: number | undefined,
-  field: string,
-): number {
-  const resolved = limit ?? DEFAULT_WEBHOOK_FAILURE_RECENT_LIMIT;
-  assertBoundedLimit(resolved, field, 1, MAX_WEBHOOK_FAILURE_RECENT_LIMIT);
-  return resolved;
 }
 
 /** Management DTO for a webhook endpoint (never includes the signing secret). */
@@ -414,12 +364,8 @@ export function sanitizeWebhookEventPayload(
   if (eventType !== "occurrence.cancelled") return payload;
   try {
     const parsed: unknown = JSON.parse(payload);
-    if (
-      parsed !== null &&
-      typeof parsed === "object" &&
-      !Array.isArray(parsed)
-    ) {
-      const sanitized = { ...(parsed as Record<string, unknown>) };
+    if (isRecord(parsed)) {
+      const sanitized = { ...parsed };
       delete sanitized.notifyProfileIds;
       return JSON.stringify(sanitized);
     }
@@ -526,7 +472,10 @@ export async function createWebhookEndpointForOrg(
   args: CreateWebhookEndpointForOrgArgs,
 ): Promise<{ endpointId: Id<"webhookEndpoints">; secret: string }> {
   const url = normalizeWebhookUrl(args.url);
-  const description = normalizeDescription(args.description);
+  const description = normalizeOptionalDescription(args.description, {
+    maxLength: MAX_DESCRIPTION_LENGTH,
+    field: "description",
+  });
   const events = normalizeEvents(args.events);
   const secret =
     args.secret === undefined
@@ -717,7 +666,10 @@ export async function updateWebhookEndpointForOrg(
   } = {};
   if (args.url !== undefined) patch.url = normalizeWebhookUrl(args.url);
   if (args.description !== undefined) {
-    patch.description = normalizeDescription(args.description);
+    patch.description = normalizeOptionalDescription(args.description, {
+      maxLength: MAX_DESCRIPTION_LENGTH,
+      field: "description",
+    });
   }
   if (args.active !== undefined) patch.active = args.active;
   if (args.events !== undefined) patch.events = normalizeEvents(args.events);
@@ -967,8 +919,9 @@ export async function listWebhookDeliveriesForOrg(
   ctx: DbCtx,
   args: ListWebhookDeliveriesForOrgArgs,
 ): Promise<WebhookDeliveryDto[]> {
-  const limit = args.limit ?? 100;
-  assertLimit(limit);
+  const limit = resolveScanLimit(args.limit, MAX_WEBHOOK_DELIVERIES_LIMIT, {
+    defaultLimit: 100,
+  });
   let rows: Array<Doc<"webhookDeliveries">>;
   if (args.endpointId !== undefined) {
     const endpoint = await requireWebhookEndpointInOrg(ctx, {
@@ -1064,10 +1017,21 @@ export async function getWebhookDeliveryFailureProjection(
   ctx: DbCtx,
   args: GetWebhookDeliveryFailureProjectionArgs,
 ): Promise<WebhookDeliveryFailureProjection> {
-  const scanLimit = resolveFailureScanLimit(args.scanLimit);
-  const recentLimit = resolveFailureRecentLimit(
+  const scanLimit = resolveScanLimit(
+    args.scanLimit,
+    MAX_WEBHOOK_FAILURE_SCAN_LIMIT,
+    {
+      defaultLimit: DEFAULT_WEBHOOK_FAILURE_SCAN_LIMIT,
+      field: "scanLimit",
+    },
+  );
+  const recentLimit = resolveScanLimit(
     args.recentLimit,
-    "recentLimit",
+    MAX_WEBHOOK_FAILURE_RECENT_LIMIT,
+    {
+      defaultLimit: DEFAULT_WEBHOOK_FAILURE_RECENT_LIMIT,
+      field: "recentLimit",
+    },
   );
   const scan = await scanRecentWebhookDeliveriesForOrg(
     ctx,

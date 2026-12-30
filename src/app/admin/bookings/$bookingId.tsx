@@ -5,9 +5,13 @@ import { createFileRoute } from "@tanstack/react-router";
 import { BookingDetail } from "@/components/admin/bookings/booking-detail";
 import { AdminDetailSkeleton } from "@/components/admin/shared/route-skeleton";
 
+function bookingIdFromParam(value: string): Id<"bookings"> {
+  return value as Id<"bookings">;
+}
+
 export const Route = createFileRoute("/admin/bookings/$bookingId")({
   loader: async ({ context, params }) => {
-    const bookingId = params.bookingId as Id<"bookings">;
+    const bookingId = bookingIdFromParam(params.bookingId);
     await Promise.allSettled([
       context.queryClient.query({
         ...convexQuery(api.bookings.queries.getBookingDetails, { bookingId }),
@@ -34,5 +38,5 @@ export const Route = createFileRoute("/admin/bookings/$bookingId")({
 
 function BookingDetailPage() {
   const { bookingId } = Route.useParams();
-  return <BookingDetail bookingId={bookingId as Id<"bookings">} />;
+  return <BookingDetail bookingId={bookingIdFromParam(bookingId)} />;
 }

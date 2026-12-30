@@ -6,9 +6,12 @@ import { useMutation } from "convex/react";
 import { RefreshCw } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
+import { DetailItem } from "@/components/admin/shared/detail-item";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { formatShortDateTime, plural } from "@/components/admin/shared/format";
 import { moderationQueueBadge } from "@/components/admin/shared/moderation-ui";
 import { PageHeader } from "@/components/admin/shared/page-header";
+import { parseSelectValue } from "@/components/admin/shared/select-utils";
 import { ErrorState } from "@/components/admin/shared/states";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -30,6 +33,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
+import { cn } from "@/lib/utils";
 
 type ModeratableFile = {
   fileId: Id<"fileRecords">;
@@ -46,7 +50,7 @@ type ModeratableFile = {
 type QueueFilter =
   "attention" | "flagged" | "failed" | "skipped" | "pending" | "clean" | "all";
 
-const FILTER_OPTIONS: Array<{ value: QueueFilter; label: string }> = [
+const FILTER_OPTIONS: ReadonlyArray<{ value: QueueFilter; label: string }> = [
   { value: "attention", label: "Needs attention" },
   { value: "flagged", label: "Blocked only" },
   { value: "failed", label: "Failed only" },
@@ -56,19 +60,93 @@ const FILTER_OPTIONS: Array<{ value: QueueFilter; label: string }> = [
   { value: "all", label: "All files" },
 ];
 
-function formatWhen(ts: number, timeZone?: string): string {
-  return new Date(ts).toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    ...(timeZone ? { timeZone } : {}),
-  });
-}
+const QUEUE_FILTER_VALUES: ReadonlyArray<QueueFilter> = FILTER_OPTIONS.map(
+  (option) => option.value,
+);
+
+type StatusQueueFilter = Exclude<QueueFilter, "attention">;
+
+const STATUS_QUEUE_CONFIG: Record<
+  StatusQueueFilter,
+  {
+    moderationStatus: ModeratableFile["moderationStatus"] | undefined;
+    title: string;
+    emptyText: string;
+  }
+> = {
+  flagged: {
+    moderationStatus: "flagged",
+    title: "Flagged",
+    emptyText: "Nothing is blocked right now.",
+  },
+  failed: {
+    moderationStatus: "failed",
+    title: "Failed",
+    emptyText: "No uploads failed moderation.",
+  },
+  skipped: {
+    moderationStatus: "skipped",
+    title: "Skipped",
+    emptyText: "No uploads skipped moderation.",
+  },
+  pending: {
+    moderationStatus: "pending",
+    title: "Pending",
+    emptyText: "No uploads are waiting on moderation.",
+  },
+  clean: {
+    moderationStatus: "clean",
+    title: "Ready",
+    emptyText: "No clean files yet.",
+  },
+  all: {
+    moderationStatus: undefined,
+    title: "All files",
+    emptyText: "No files have been uploaded yet.",
+  },
+};
 
 function ModerationPill({ file }: { file: ModeratableFile }) {
   const badge = moderationQueueBadge(file);
   return <Badge variant={badge.variant}>{badge.label}</Badge>;
+}
+
+function ModerationAction({
+  file,
+  busy,
+  onRetry,
+  className,
+}: {
+  file: ModeratableFile;
+  busy: boolean;
+  onRetry: (file: ModeratableFile) => void;
+  className?: string;
+}) {
+  if (file.moderationStatus === "flagged" || file.status === "flagged") {
+    return (
+      <span className={cn("text-xs text-muted-foreground", className)}>
+        Blob removed when flagged — can&apos;t re-moderate
+      </span>
+    );
+  }
+  if (file.moderationStatus === "clean") {
+    return (
+      <span className={cn("text-xs text-muted-foreground", className)}>
+        Already moderated clean
+      </span>
+    );
+  }
+  return (
+    <Button
+      size="sm"
+      variant="outline"
+      disabled={busy}
+      onClick={() => onRetry(file)}
+    >
+      <RefreshCw aria-hidden="true" />
+      {busy ? "Scheduling…" : "Retry moderation"}
+    </Button>
+  );
 }
 
 function FileRow({
@@ -84,60 +162,28 @@ function FileRow({
   onRetry: (file: ModeratableFile) => void;
   onOpen: (file: ModeratableFile) => void;
 }) {
-  const blocked =
-    file.moderationStatus === "flagged" || file.status === "flagged";
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: Row click is a pointer enhancement; the file name <button> below is the keyboard path.
-    // biome-ignore lint/a11y/useKeyWithClickEvents: Row click is a pointer enhancement; the file name <button> below is the keyboard path.
-    <div
-      className="grid cursor-pointer gap-3 px-4 py-4 transition-colors hover:bg-muted/50 sm:flex sm:items-center sm:gap-4"
-      onClick={() => onOpen(file)}
-    >
-      <div className="grid min-w-0 flex-1 gap-1">
-        <button
-          type="button"
-          aria-haspopup="dialog"
-          className="cursor-pointer text-left font-medium break-all"
-          title={file.originalName}
-          onClick={(event) => {
-            event.stopPropagation();
-            onOpen(file);
-          }}
-        >
-          {file.originalName}
-        </button>
+    <div className="flex flex-wrap items-center gap-3 px-4 py-4 transition-colors hover:bg-muted/50 sm:flex-nowrap sm:gap-4">
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        className="grid w-full min-w-0 cursor-pointer gap-1 rounded-md text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:w-auto sm:flex-1"
+        title={file.originalName}
+        onClick={() => onOpen(file)}
+      >
+        <span className="font-medium break-all">{file.originalName}</span>
         <span className="text-xs wrap-break-word text-muted-foreground">
           {file.mimeType}
           {file.moderationCategories ? ` · ${file.moderationCategories}` : ""}
         </span>
         <span className="text-sm text-muted-foreground">
-          {file.uploadedByName} · {formatWhen(file.createdAt, timeZone)}
+          {file.uploadedByName} ·{" "}
+          {formatShortDateTime(file.createdAt, timeZone)}
         </span>
-      </div>
+      </button>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 sm:shrink-0">
         <ModerationPill file={file} />
-        {blocked ? (
-          <span className="text-xs text-muted-foreground">
-            Blob removed when flagged — can&apos;t re-moderate
-          </span>
-        ) : file.moderationStatus === "clean" ? (
-          <span className="text-xs text-muted-foreground">
-            Already moderated clean
-          </span>
-        ) : (
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={(event) => {
-              event.stopPropagation();
-              onRetry(file);
-            }}
-          >
-            <RefreshCw aria-hidden="true" />
-            {busy ? "Scheduling…" : "Retry moderation"}
-          </Button>
-        )}
+        <ModerationAction file={file} busy={busy} onRetry={onRetry} />
       </div>
     </div>
   );
@@ -156,9 +202,6 @@ function FilePeekSheet({
   onRetry: (file: ModeratableFile) => void;
   onOpenChange: (open: boolean) => void;
 }) {
-  const blocked =
-    file !== null &&
-    (file.moderationStatus === "flagged" || file.status === "flagged");
   return (
     <Sheet open={file !== null} onOpenChange={onOpenChange}>
       <SheetContent side="right" wide>
@@ -175,60 +218,32 @@ function FilePeekSheet({
             <ScrollArea>
               <div className="grid gap-6 px-6 pb-6">
                 <dl className="grid gap-3">
-                  <div className="grid gap-1">
-                    <dt className="text-xs text-muted-foreground">Type</dt>
-                    <dd className="break-all">{file.mimeType}</dd>
-                  </div>
-                  <div className="grid gap-1">
-                    <dt className="text-xs text-muted-foreground">
-                      Uploaded by
-                    </dt>
-                    <dd className="wrap-break-word">{file.uploadedByName}</dd>
-                  </div>
-                  <div className="grid gap-1">
-                    <dt className="text-xs text-muted-foreground">Uploaded</dt>
-                    <dd>{formatWhen(file.createdAt, timeZone)}</dd>
-                  </div>
-                  <div className="grid gap-1">
-                    <dt className="text-xs text-muted-foreground">
-                      Moderation status
-                    </dt>
-                    <dd>
-                      <ModerationPill file={file} />
-                    </dd>
-                  </div>
-                  <div className="grid gap-1">
-                    <dt className="text-xs text-muted-foreground">
-                      Categories
-                    </dt>
-                    <dd className="wrap-break-word">
-                      {file.moderationCategories ?? "None"}
-                    </dd>
-                  </div>
+                  <DetailItem
+                    label="Type"
+                    value={<span className="break-all">{file.mimeType}</span>}
+                  />
+                  <DetailItem label="Uploaded by" value={file.uploadedByName} />
+                  <DetailItem
+                    label="Uploaded"
+                    value={formatShortDateTime(file.createdAt, timeZone)}
+                  />
+                  <DetailItem
+                    label="Moderation status"
+                    value={<ModerationPill file={file} />}
+                  />
+                  <DetailItem
+                    label="Categories"
+                    value={file.moderationCategories ?? "None"}
+                  />
                 </dl>
                 <div className="grid gap-2">
                   <h3 className="text-sm font-semibold">Moderation</h3>
-                  {blocked ? (
-                    <p className="text-sm text-muted-foreground">
-                      Blob removed when flagged — can&apos;t re-moderate
-                    </p>
-                  ) : file.moderationStatus === "clean" ? (
-                    <p className="text-sm text-muted-foreground">
-                      Already moderated clean
-                    </p>
-                  ) : (
-                    <div>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy}
-                        onClick={() => onRetry(file)}
-                      >
-                        <RefreshCw aria-hidden="true" />
-                        {busy ? "Scheduling…" : "Retry moderation"}
-                      </Button>
-                    </div>
-                  )}
+                  <ModerationAction
+                    file={file}
+                    busy={busy}
+                    onRetry={onRetry}
+                    className="text-sm"
+                  />
                 </div>
               </div>
             </ScrollArea>
@@ -280,7 +295,7 @@ function QueueSection({
           ) : isError ? (
             <ErrorState
               title={`Couldn’t load ${title.toLowerCase()} files`}
-              message={errorMessage(error)}
+              message={cleanErrorMessage(error)}
               onRetry={onRetry}
               className="m-4"
             />
@@ -312,18 +327,20 @@ function useRetry() {
   );
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const handleRetry = (file: ModeratableFile) => {
+  const runRetry = async (file: ModeratableFile) => {
     setBusyId(file.fileId);
-    retryFileModeration({ fileId: file.fileId })
-      .then(() => {
-        toast.success(`Moderation retry scheduled for ${file.originalName}`);
-      })
-      .catch((err: unknown) => {
-        toast.error(errorMessage(err));
-      })
-      .finally(() => {
-        setBusyId(null);
-      });
+    try {
+      await retryFileModeration({ fileId: file.fileId });
+      toast.success(`Moderation retry scheduled for ${file.originalName}`);
+    } catch (err) {
+      toast.error(cleanErrorMessage(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRetry = (file: ModeratableFile) => {
+    void runRetry(file);
   };
 
   return { busyId, handleRetry };
@@ -477,7 +494,7 @@ function SingleQueue({
       <p className="text-sm text-muted-foreground" aria-live="polite">
         {filesQuery.isPending
           ? "Loading files…"
-          : `${files.length} file${files.length === 1 ? "" : "s"} shown`}
+          : `${plural(files.length, "file")} shown`}
       </p>
       <QueueSection
         title={title}
@@ -527,7 +544,11 @@ export function ModerationQueue() {
             <Label htmlFor="files-filter">Show</Label>
             <Select
               value={filter}
-              onValueChange={(value) => setFilter(value as QueueFilter)}
+              onValueChange={(value) =>
+                setFilter(
+                  parseSelectValue(value, QUEUE_FILTER_VALUES, "attention"),
+                )
+              }
             >
               <SelectTrigger id="files-filter">
                 <SelectValue placeholder="Filter files" />
@@ -552,61 +573,11 @@ export function ModerationQueue() {
             onOpen={handleOpenFile}
             onOpenChange={handlePeekOpenChange}
           />
-        ) : filter === "flagged" ? (
-          <SingleQueue
-            moderationStatus="flagged"
-            title="Flagged"
-            emptyText="Nothing is blocked right now."
-            timeZone={orgTimeZone}
-            selectedFile={selectedFile}
-            onOpen={handleOpenFile}
-            onOpenChange={handlePeekOpenChange}
-          />
-        ) : filter === "failed" ? (
-          <SingleQueue
-            moderationStatus="failed"
-            title="Failed"
-            emptyText="No uploads failed moderation."
-            timeZone={orgTimeZone}
-            selectedFile={selectedFile}
-            onOpen={handleOpenFile}
-            onOpenChange={handlePeekOpenChange}
-          />
-        ) : filter === "skipped" ? (
-          <SingleQueue
-            moderationStatus="skipped"
-            title="Skipped"
-            emptyText="No uploads skipped moderation."
-            timeZone={orgTimeZone}
-            selectedFile={selectedFile}
-            onOpen={handleOpenFile}
-            onOpenChange={handlePeekOpenChange}
-          />
-        ) : filter === "pending" ? (
-          <SingleQueue
-            moderationStatus="pending"
-            title="Pending"
-            emptyText="No uploads are waiting on moderation."
-            timeZone={orgTimeZone}
-            selectedFile={selectedFile}
-            onOpen={handleOpenFile}
-            onOpenChange={handlePeekOpenChange}
-          />
-        ) : filter === "clean" ? (
-          <SingleQueue
-            moderationStatus="clean"
-            title="Ready"
-            emptyText="No clean files yet."
-            timeZone={orgTimeZone}
-            selectedFile={selectedFile}
-            onOpen={handleOpenFile}
-            onOpenChange={handlePeekOpenChange}
-          />
         ) : (
           <SingleQueue
-            moderationStatus={undefined}
-            title="All files"
-            emptyText="No files have been uploaded yet."
+            moderationStatus={STATUS_QUEUE_CONFIG[filter].moderationStatus}
+            title={STATUS_QUEUE_CONFIG[filter].title}
+            emptyText={STATUS_QUEUE_CONFIG[filter].emptyText}
             timeZone={orgTimeZone}
             selectedFile={selectedFile}
             onOpen={handleOpenFile}

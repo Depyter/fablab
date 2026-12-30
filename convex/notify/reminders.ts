@@ -1,4 +1,4 @@
-// Phase 4 notify: reminder scheduling + dispatch endpoints. Thin endpoints:
+// Notify: reminder scheduling + dispatch endpoints. Thin endpoints:
 // authz wrappers/internal mutations + args validators; all table access and
 // domain logic live in service/reminders.ts. Cross-domain helpers
 // (`scheduleReminders`, `cancelRemindersForAggregate`) are re-exported here

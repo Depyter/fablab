@@ -6,13 +6,15 @@ import type { EmailEvent, EmailId } from "@convex-dev/resend";
 import type { MutationCtx } from "../../_generated/server";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
-import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
 import {
   type NormalizedProviderEmailStatus,
   shouldAdvanceProviderStatus,
 } from "../../lib/providers/resend";
+import {
+  applyProviderStatusUpdate,
+  deliveryErrorForEvent,
+} from "./providerStatus";
 
-const MAX_ERROR_LENGTH = 500;
 /**
  * Fail-closed cap for delivery rows updated by one provider message event:
  * status advancement and failure audits must cover every matching row.
@@ -49,35 +51,6 @@ function toProviderStatus(eventType: string): EmailEventProviderStatus | null {
       // change delivery status.
       return null;
   }
-}
-
-function toAuditAction(providerStatus: string): string | undefined {
-  switch (providerStatus) {
-    case "failed":
-      return "notification.emailFailed";
-    case "bounced":
-      return "notification.emailBounced";
-    case "complained":
-      return "notification.emailComplained";
-    default:
-      return undefined;
-  }
-}
-
-function deliveryErrorForEvent(event: EmailEvent): string | null {
-  if (event.type === "email.failed") {
-    const data: { failed?: { reason?: unknown } } = event.data;
-    // Provider failure reasons are untrusted: redact secrets/PII, strip
-    // control characters, and bound them before persisting to delivery.error.
-    return sanitizeProviderErrorMessage(data.failed?.reason, {
-      fallback: "Email failed",
-      maxLength: MAX_ERROR_LENGTH,
-    });
-  }
-  if (event.type === "email.bounced") {
-    return "Email bounced";
-  }
-  return null;
 }
 
 /** Input for processing one verified Resend email webhook event. */
@@ -132,7 +105,6 @@ export async function processEmailEvent(
   const providerMessageId = String(args.id);
   const updatedAt = Date.now();
   const deliveryError = deliveryErrorForEvent(args.event);
-  const auditAction = toAuditAction(providerStatus);
 
   const deliveries = assertBoundedRows(
     await ctx.db
@@ -164,24 +136,12 @@ export async function processEmailEvent(
     if (!shouldAdvanceProviderStatus(row.providerStatus, providerStatus)) {
       continue;
     }
-    const patch = {
+    await applyProviderStatusUpdate(ctx, row, {
       providerStatus,
       providerStatusUpdatedAt: updatedAt,
-      ...(deliveryError !== null
-        ? { status: "failed" as const, error: deliveryError }
-        : {}),
-    };
-    await ctx.db.patch("notificationDeliveries", row._id, patch);
+      failure: deliveryError,
+    });
     updated++;
-    if (auditAction !== undefined) {
-      await writeAudit(ctx, {
-        organizationId: row.organizationId,
-        action: auditAction,
-        targetType: "notificationDelivery",
-        targetId: String(row._id),
-        details: `providerStatus=${providerStatus}`,
-      });
-    }
   }
 
   return { updated, providerStatus };

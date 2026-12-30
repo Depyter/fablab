@@ -1,7 +1,7 @@
-// Phase 4/7 comms chat messages domain service: owns message listing,
-// pagination, sending, DTO projection (privacy redaction, attachment
-// resolution, display-role mapping), and message moderation state/actions for
-// the thin endpoint wrappers in ../chat.ts.
+// Comms chat messages domain service: owns message listing, pagination,
+// sending, DTO projection (privacy redaction, attachment resolution,
+// display-role mapping), and message moderation state/actions for the thin
+// endpoint wrappers in ../chat.ts.
 //
 // Cross-domain identity reads and filesGateway claim/resolution route through
 // their domain service APIs; only comms table access lives in this module.
@@ -31,6 +31,7 @@ import {
   type DisplayLegacyRole,
   displayLegacyRoleFor,
 } from "../../lib/displayRole";
+import { resolveScanLimit } from "../../lib/invariants";
 import {
   assertModerationStatus,
   assertModerationTransition,
@@ -257,10 +258,7 @@ export async function listMessagesForActor(
 ): Promise<Array<MessageDto>> {
   const org = requireOrganization(ctx.actor);
   requirePolicy(ctx.actor, "org.read");
-  const limit = args.limit ?? 50;
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
-    throw new ConvexError("limit must be an integer in [1, 100]");
-  }
+  const limit = resolveScanLimit(args.limit, 100, { defaultLimit: 50 });
   const thread = await loadThread(ctx, args.threadId, org._id);
   await requireConversationForActor(ctx, thread.conversationId, org._id);
   const rows = await ctx.db
@@ -562,15 +560,29 @@ export interface ApplyMessageModerationStateArgs {
   organizationId?: Id<"organizations">;
 }
 
+interface MessageModerationTransitionArgs {
+  messageId: Id<"commsMessages">;
+  moderationStatus: ModerationStatus;
+  moderationCategory?: string | undefined;
+  organizationId?: Id<"organizations">;
+  /** Legacy worker guard: terminal flagged/failed rows cannot be downgraded. */
+  enforceLegacyDowngradeGuards: boolean;
+  /** Apply an explicit task-pointer value (own-property semantics). */
+  hasTaskPointerOverride?: boolean;
+  moderationTaskId?: Id<"moderationTasks"> | undefined;
+  /** Clear any stale shared queue pointer when the status changes. */
+  clearTaskPointerOnStatusChange?: boolean;
+}
+
 /**
- * Shared moderation-target state helper for comms messages: applies a status,
- * category, and optional task pointer using the shared moderation transition
- * matrix (including explicit retry reopen `failed -> pending`). Returns `false`
- * when the message is missing or fails an explicit org scope.
+ * Shared message moderation transition: validates status/org scope, applies the
+ * transition matrix plus optional legacy downgrade guards, and patches the
+ * status/category/task pointer. Returns `false` when the message is missing,
+ * fails an explicit org scope, or is rejected by a legacy guard.
  */
-export async function applyMessageModerationState(
+async function applyMessageModerationTransition(
   ctx: WriteCtx,
-  args: ApplyMessageModerationStateArgs,
+  args: MessageModerationTransitionArgs,
 ): Promise<boolean> {
   const message = await ctx.db.get("commsMessages", args.messageId);
   if (!message) return false;
@@ -581,11 +593,20 @@ export async function applyMessageModerationState(
     return false;
   }
   assertModerationStatus(args.moderationStatus);
-  if (
-    message.moderationStatus !== undefined &&
-    message.moderationStatus !== args.moderationStatus
-  ) {
-    assertModerationTransition(message.moderationStatus, args.moderationStatus);
+  const currentStatus = message.moderationStatus;
+  if (args.enforceLegacyDowngradeGuards) {
+    if (currentStatus === "flagged" && args.moderationStatus !== "flagged") {
+      return false;
+    }
+    if (
+      currentStatus === "failed" &&
+      (args.moderationStatus === "clean" || args.moderationStatus === "pending")
+    ) {
+      return false;
+    }
+  }
+  if (currentStatus !== undefined && currentStatus !== args.moderationStatus) {
+    assertModerationTransition(currentStatus, args.moderationStatus);
   }
   const patch: {
     moderationStatus: ModerationStatus;
@@ -598,11 +619,37 @@ export async function applyMessageModerationState(
         ? args.moderationCategory
         : undefined,
   };
-  if (Object.hasOwn(args, "moderationTaskId")) {
+  if (args.hasTaskPointerOverride === true) {
     patch.moderationTaskId = args.moderationTaskId;
+  } else if (
+    args.clearTaskPointerOnStatusChange === true &&
+    args.moderationStatus !== currentStatus
+  ) {
+    patch.moderationTaskId = undefined;
   }
   await ctx.db.patch("commsMessages", message._id, patch);
   return true;
+}
+
+/**
+ * Shared moderation-target state helper for comms messages: applies a status,
+ * category, and optional task pointer using the shared moderation transition
+ * matrix (including explicit retry reopen `failed -> pending`). Returns `false`
+ * when the message is missing or fails an explicit org scope.
+ */
+export async function applyMessageModerationState(
+  ctx: WriteCtx,
+  args: ApplyMessageModerationStateArgs,
+): Promise<boolean> {
+  return await applyMessageModerationTransition(ctx, {
+    messageId: args.messageId,
+    moderationStatus: args.moderationStatus,
+    moderationCategory: args.moderationCategory,
+    organizationId: args.organizationId,
+    enforceLegacyDowngradeGuards: false,
+    hasTaskPointerOverride: Object.hasOwn(args, "moderationTaskId"),
+    moderationTaskId: args.moderationTaskId,
+  });
 }
 
 /**
@@ -644,38 +691,11 @@ export async function applyMessageModeration(
     category?: string;
   },
 ): Promise<void> {
-  const message = await ctx.db.get("commsMessages", args.messageId);
-  if (!message) return;
-  assertModerationStatus(args.status);
-  // Fail closed: never downgrade a flagged or failed message back to a
-  // visible state. Pending/undefined/clean rows can transition so explicit
-  // manual flagging and retry completion both work.
-  if (message.moderationStatus === "flagged" && args.status !== "flagged") {
-    return;
-  }
-  if (
-    message.moderationStatus === "failed" &&
-    (args.status === "clean" || args.status === "pending")
-  ) {
-    return;
-  }
-  if (
-    message.moderationStatus !== undefined &&
-    message.moderationStatus !== args.status
-  ) {
-    assertModerationTransition(message.moderationStatus, args.status);
-  }
-  const patch: {
-    moderationStatus: ModerationStatus;
-    moderationCategory: string | undefined;
-    moderationTaskId?: Id<"moderationTasks"> | undefined;
-  } = {
+  await applyMessageModerationTransition(ctx, {
+    messageId: args.messageId,
     moderationStatus: args.status,
-    moderationCategory:
-      args.status === "flagged" && args.category ? args.category : undefined,
-  };
-  if (args.status !== message.moderationStatus) {
-    patch.moderationTaskId = undefined;
-  }
-  await ctx.db.patch("commsMessages", message._id, patch);
+    moderationCategory: args.category,
+    enforceLegacyDowngradeGuards: true,
+    clearTaskPointerOnStatusChange: true,
+  });
 }

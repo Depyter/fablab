@@ -1,6 +1,6 @@
-// Phase 2 events registration endpoints (capacity, waitlist promotion,
-// check-in, attendance) and bookings-facing record helpers. Thin endpoints:
-// authz + args validators; all table access and business rules live in
+// Events registration endpoints (capacity, waitlist promotion, check-in,
+// attendance) and bookings-facing record helpers. Thin endpoints: authz +
+// args validators; all table access and business rules live in
 // service/registrations.ts.
 import { v } from "convex/values";
 import {

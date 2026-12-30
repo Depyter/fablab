@@ -1,10 +1,24 @@
 // Shared status/type pills for admin pages. Uses stock Badge variants only.
 import { Badge } from "@/components/ui/badge";
 import { bookingTypeColor } from "@/lib/type-colors";
+import { cn } from "@/lib/utils";
 
-export function BookingTypeBadge({ kind }: { kind: string }) {
+export function BookingTypeBadge({
+  kind,
+  className,
+}: {
+  kind: string;
+  className?: string;
+}) {
   const color = bookingTypeColor(kind);
-  return <Badge variant={color.badgeVariant}>{color.label}</Badge>;
+  return (
+    <Badge
+      variant={color.badgeVariant}
+      className={cn(color.badgeClassName, className)}
+    >
+      {color.label}
+    </Badge>
+  );
 }
 
 type BookingStatus =

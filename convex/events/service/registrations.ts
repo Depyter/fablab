@@ -1,9 +1,9 @@
-// Phase 2/5 events registrations domain service: owns registrations table
-// access and business rules (seat holding/capacity counting, waitlist
-// promotion eligibility, approval workflow, check-in codes/transitions,
-// transfer rules, booking-linked ownership guards, privacy-scoped listings,
-// CSV export, and audit). Convex endpoints in ../registrations.ts stay thin
-// authz/validator wrappers over these functions.
+// Events registrations domain service: owns registrations table access and
+// business rules (seat holding/capacity counting, waitlist promotion
+// eligibility, approval workflow, check-in codes/transitions, transfer rules,
+// booking-linked ownership guards, privacy-scoped listings, CSV export, and
+// audit). Convex endpoints in ../registrations.ts stay thin authz/validator
+// wrappers over these functions.
 //
 // Boundary routing: booking lookups route through the bookings service,
 // profile/membership reads through the identity service, and moderation text
@@ -13,6 +13,7 @@ import { ConvexError } from "convex/values";
 import { checkInCodeFor } from "../../../shared/checkin";
 import { toCsv } from "../../../shared/csv";
 import { validateForm } from "../../../shared/forms";
+import { isRecord } from "../../../shared/primitives";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import {
@@ -32,13 +33,18 @@ import {
   compareByCreationDesc,
   resolveScanLimit,
   resolveSortOrder,
+  sliceLookaheadPage,
 } from "../../lib/invariants";
 import { isModerationVisible } from "../../lib/moderationState";
 import {
   decodeCursorTimeFields,
   decodeJsonCursorObject,
+  decodeTimeIdCursor,
   encodeCursorTimeFields,
+  encodeTimeIdCursor,
+  type TimeIdCursor,
 } from "../../lib/pagination";
+import { loadOccurrenceInOrg } from "./occurrences";
 
 type ReadCtx = Pick<QueryCtx, "db">;
 type WriteCtx = Pick<MutationCtx, "db">;
@@ -83,9 +89,11 @@ export const SEAT_HOLDING = [
   "attended",
 ] as const;
 
+const SEAT_HOLDING_SET: ReadonlySet<string> = new Set(SEAT_HOLDING);
+
 /** True when a registration status occupies a seat. */
 export function isSeatHoldingStatus(status: string): boolean {
-  return (SEAT_HOLDING as ReadonlyArray<string>).includes(status);
+  return SEAT_HOLDING_SET.has(status);
 }
 
 /** Result of a bounded seat-holding count with scan telemetry. */
@@ -187,8 +195,7 @@ export async function listRegistrationDocsByOrgStatus(
             q.eq("organizationId", args.organizationId),
           );
   const raw = await indexed.order(order).take(limit + 1);
-  const truncated = raw.length > limit;
-  return { rows: truncated ? raw.slice(0, limit) : raw, truncated };
+  return sliceLookaheadPage(raw, limit);
 }
 
 /** Arguments for `listRegistrationDocsByOccurrence`. */
@@ -235,8 +242,7 @@ export async function listRegistrationDocsByOccurrence(
             q.eq("occurrenceId", args.occurrenceId),
           );
   const raw = await indexed.order(order).take(limit + 1);
-  const truncated = raw.length > limit;
-  return { rows: truncated ? raw.slice(0, limit) : raw, truncated };
+  return sliceLookaheadPage(raw, limit);
 }
 
 /** Arguments for `listRegistrationDocsPageByOccurrenceStatus`. */
@@ -264,28 +270,14 @@ export async function listRegistrationDocsPageByOccurrenceStatus(
   args: ListRegistrationDocsPageByOccurrenceStatusArgs,
 ): Promise<ListRegistrationDocsPageByOccurrenceStatusResult> {
   const limit = resolveScanLimit(args.limit, MAX_REGISTRATION_SCAN);
-  let cursor: { creationTime: number; id: Id<"registrations"> } | null = null;
-  if (args.cursor !== undefined) {
-    const record = decodeJsonCursorObject(
-      args.cursor,
-      "registration page cursor",
-    );
-    const creationTime = decodeCursorTimeFields(
-      record,
-      "Invalid registration page cursor",
-    );
-    if (
-      typeof record.id !== "string" ||
-      record.id.length === 0 ||
-      ctx.db.normalizeId("registrations", record.id) === null
-    ) {
-      throw new ConvexError("Invalid registration page cursor");
-    }
-    cursor = {
-      creationTime,
-      id: record.id as Id<"registrations">,
-    };
-  }
+  const cursor =
+    args.cursor !== undefined
+      ? decodeRegistrationTimeIdCursor(
+          ctx,
+          args.cursor,
+          "registration page cursor",
+        )
+      : null;
   const raw = await ctx.db
     .query("registrations")
     .withIndex("by_occurrence_status", (q) => {
@@ -311,33 +303,15 @@ export async function listRegistrationDocsPageByOccurrenceStatus(
       );
     })
     .take(limit + 1);
-  const truncated = raw.length > limit;
-  const rows = truncated ? raw.slice(0, limit) : raw;
+  const { rows, truncated } = sliceLookaheadPage(raw, limit);
   const last = rows[rows.length - 1];
   return {
     rows,
     truncated,
     ...(truncated && last !== undefined
-      ? {
-          nextCursor: JSON.stringify({
-            ...encodeCursorTimeFields(last._creationTime),
-            id: last._id,
-          }),
-        }
+      ? { nextCursor: encodeTimeIdCursor(last) }
       : {}),
   };
-}
-
-async function loadOccurrence(
-  ctx: ReadCtx,
-  occurrenceId: Id<"occurrences">,
-  organizationId: Id<"organizations">,
-): Promise<Doc<"occurrences">> {
-  const occurrence = await ctx.db.get("occurrences", occurrenceId);
-  if (!occurrence || occurrence.organizationId !== organizationId) {
-    throw new ConvexError("Occurrence not found in this organization");
-  }
-  return occurrence;
 }
 
 async function loadRegistration(
@@ -589,13 +563,17 @@ export async function createRegistrationRecord(
     occurrence.organizationId,
     args.participantProfileId,
   );
-  const normalizedFormResponses =
+  const trimmedFormResponses =
     args.formResponses !== undefined
       ? normalizeBoundedText(
           args.formResponses,
           "formResponses",
           MODERATION_LIMITS.maxFormResponsesLength,
         )
+      : undefined;
+  const normalizedFormResponses =
+    trimmedFormResponses !== undefined && trimmedFormResponses !== ""
+      ? trimmedFormResponses
       : undefined;
   const duplicates = assertBoundedRows(
     await ctx.db
@@ -615,28 +593,25 @@ export async function createRegistrationRecord(
     );
   }
 
-  let storedResponses: string | undefined;
-  if (eventType.formFields && eventType.formFields.length > 0) {
-    let parsed: Record<string, unknown> = {};
-    if (normalizedFormResponses) {
-      let rawParsed: unknown;
-      try {
-        rawParsed = JSON.parse(normalizedFormResponses) as unknown;
-      } catch {
-        throw new ConvexError("formResponses must be valid JSON");
-      }
-      if (
-        rawParsed === null ||
-        typeof rawParsed !== "object" ||
-        Array.isArray(rawParsed)
-      ) {
-        throw new ConvexError(
-          "Invalid registration form: formResponses must be a JSON object",
-        );
-      }
-      parsed = rawParsed as Record<string, unknown>;
+  let rawParsed: unknown;
+  if (normalizedFormResponses !== undefined) {
+    try {
+      const parsed: unknown = JSON.parse(normalizedFormResponses);
+      rawParsed = parsed;
+    } catch {
+      throw new ConvexError("formResponses must be valid JSON");
     }
-    const result = validateForm(eventType.formFields, parsed);
+  }
+  const formFields = eventType.formFields;
+  let storedResponses: string | undefined;
+  if (formFields !== undefined && formFields.length > 0) {
+    const parsedInput = rawParsed === undefined ? {} : rawParsed;
+    if (!isRecord(parsedInput)) {
+      throw new ConvexError(
+        "Invalid registration form: formResponses must be a JSON object",
+      );
+    }
+    const result = validateForm(formFields, parsedInput);
     if (!result.valid) {
       const first = result.errors[0];
       throw new ConvexError(
@@ -644,18 +619,8 @@ export async function createRegistrationRecord(
       );
     }
     storedResponses = JSON.stringify(result.cleaned);
-  } else if (normalizedFormResponses) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(normalizedFormResponses) as unknown;
-    } catch {
-      throw new ConvexError("formResponses must be valid JSON");
-    }
-    if (
-      parsed === null ||
-      typeof parsed !== "object" ||
-      Array.isArray(parsed)
-    ) {
+  } else if (normalizedFormResponses !== undefined) {
+    if (!isRecord(rawParsed)) {
       throw new ConvexError("formResponses must be a JSON object");
     }
     storedResponses = normalizedFormResponses;
@@ -768,17 +733,11 @@ export async function approvePendingRegistrationRecord(
       `Cannot approve a registration in status ${registration.status}`,
     );
   }
-  if (
-    !(await isEligibleParticipant(
-      ctx,
-      occurrence.organizationId,
-      registration.participantProfileId,
-    ))
-  ) {
-    throw new ConvexError(
-      "Participant is not an active member of this organization",
-    );
-  }
+  await assertEligibleParticipant(
+    ctx,
+    occurrence.organizationId,
+    registration.participantProfileId,
+  );
   const eventType = await ctx.db.get("eventTypes", registration.eventTypeId);
   if (eventType) assertEventTypeAvailable(eventType);
   const seatCount = await countSeatHolding(ctx, occurrence._id);
@@ -999,7 +958,7 @@ export async function registerForOccurrence(
           MODERATION_LIMITS.maxFormResponsesLength,
         )
       : undefined;
-  const occurrence = await loadOccurrence(
+  const occurrence = await loadOccurrenceInOrg(
     ctx,
     args.occurrenceId,
     args.organizationId,
@@ -1082,7 +1041,7 @@ export async function approveRegistration(
   if (registration.participantProfileId === args.actorProfileId) {
     throw new ConvexError("You cannot approve your own registration");
   }
-  const occurrence = await loadOccurrence(
+  const occurrence = await loadOccurrenceInOrg(
     ctx,
     registration.occurrenceId,
     args.organizationId,
@@ -1145,7 +1104,7 @@ export async function rejectRegistration(
     targetType: "registration",
     targetId: registration._id,
   });
-  return { status: "cancelled" as const };
+  return { status: "cancelled" };
 }
 
 /**
@@ -1207,26 +1166,14 @@ export async function transferRegistration(
       `Cannot transfer a registration in status ${registration.status}`,
     );
   }
-  const ineligible = new ConvexError(
-    "Target is not eligible for this transfer",
-  );
-  const target = await getProfileById(ctx, args.targetProfileId);
-  if (!target) {
-    throw ineligible;
-  }
-  if (target.accountDeletedAt !== undefined) {
-    throw ineligible;
-  }
-  if (isProfileSuspendedProfile(target)) {
-    throw ineligible;
-  }
-  const membership = await getMembership(
-    ctx,
-    args.organizationId,
-    args.targetProfileId,
-  );
-  if (membership?.status !== "active") {
-    throw ineligible;
+  if (
+    !(await isEligibleParticipant(
+      ctx,
+      args.organizationId,
+      args.targetProfileId,
+    ))
+  ) {
+    throw new ConvexError("Target is not eligible for this transfer");
   }
   const targetRegistrations = assertBoundedRows(
     await ctx.db
@@ -1241,7 +1188,7 @@ export async function transferRegistration(
     "Registrations for transfer target",
   );
   if (targetRegistrations.some((r) => r.status !== "cancelled")) {
-    throw ineligible;
+    throw new ConvexError("Target is not eligible for this transfer");
   }
   const checkInCode = checkInCodeFor(registration._id, args.targetProfileId);
   await ctx.db.patch("registrations", registration._id, {
@@ -1522,13 +1469,13 @@ interface OccurrenceRegistrationStaffCursor {
   scope: "staff";
   status: Doc<"registrations">["status"];
   creationTime: number;
-  id: Id<"registrations">;
+  id: string;
 }
 
 interface OccurrenceRegistrationParticipantCursor {
   scope: "participant";
   creationTime: number;
-  id: Id<"registrations">;
+  id: string;
 }
 
 type OccurrenceRegistrationCursor =
@@ -1545,38 +1492,88 @@ const REGISTRATION_STATUS_SET = new Set<string>([
   "pendingApproval",
 ]);
 
+function isRegistrationStatus(
+  value: unknown,
+): value is Doc<"registrations">["status"] {
+  return typeof value === "string" && REGISTRATION_STATUS_SET.has(value);
+}
+
+const STAFF_CURSOR_KEYS: ReadonlySet<string> = new Set([
+  "scope",
+  "status",
+  "creationTime",
+  "creationTimeFraction",
+  "id",
+]);
+
+function isNormalizedRegistrationId(ctx: ReadCtx, rawId: string): boolean {
+  if (typeof ctx.db.normalizeId !== "function") return true;
+  return ctx.db.normalizeId("registrations", rawId) !== null;
+}
+
+function decodeRegistrationTimeIdCursor(
+  ctx: ReadCtx,
+  raw: string,
+  label: string,
+  scope?: string,
+): TimeIdCursor<Id<"registrations">> {
+  const scopeOption = scope !== undefined ? { scope } : {};
+  if (typeof ctx.db.normalizeId === "function") {
+    return decodeTimeIdCursor<"registrations">(raw, {
+      label,
+      ...scopeOption,
+      normalizeId: (id) => {
+        if (typeof ctx.db.normalizeId !== "function") return null;
+        return ctx.db.normalizeId("registrations", id);
+      },
+    });
+  }
+  return decodeTimeIdCursor<"registrations">(raw, {
+    label,
+    ...scopeOption,
+  });
+}
+
 function decodeOccurrenceRegistrationCursor(
+  ctx: ReadCtx,
   raw: string,
   expectedScope: "staff" | "participant",
 ): OccurrenceRegistrationCursor {
-  const obj = decodeJsonCursorObject(raw, "registration page cursor");
-  if (
-    obj.scope !== expectedScope ||
-    typeof obj.creationTime !== "number" ||
-    !Number.isFinite(obj.creationTime) ||
-    typeof obj.id !== "string" ||
-    obj.id.length === 0
-  ) {
-    throw new ConvexError("Invalid registration page cursor");
+  const message = "Invalid registration page cursor";
+  if (expectedScope === "participant") {
+    const cursor = decodeRegistrationTimeIdCursor(
+      ctx,
+      raw,
+      "registration page cursor",
+      "participant",
+    );
+    return { scope: "participant", ...cursor };
   }
-  if (expectedScope === "staff") {
-    if (
-      typeof obj.status !== "string" ||
-      !REGISTRATION_STATUS_SET.has(obj.status)
-    ) {
-      throw new ConvexError("Invalid registration page cursor");
-    }
-    return {
-      scope: "staff",
-      status: obj.status as Doc<"registrations">["status"],
-      creationTime: obj.creationTime,
-      id: obj.id as Id<"registrations">,
-    };
+  const obj = decodeJsonCursorObject(raw, "registration page cursor");
+  const keys = Object.keys(obj);
+  if (
+    keys.length < 4 ||
+    keys.length > 5 ||
+    keys.some((key) => !STAFF_CURSOR_KEYS.has(key)) ||
+    obj.scope !== "staff" ||
+    !isRegistrationStatus(obj.status)
+  ) {
+    throw new ConvexError(message);
+  }
+  const creationTime = decodeCursorTimeFields(obj, message);
+  const rawId = obj.id;
+  if (
+    typeof rawId !== "string" ||
+    rawId.length === 0 ||
+    !isNormalizedRegistrationId(ctx, rawId)
+  ) {
+    throw new ConvexError(message);
   }
   return {
-    scope: "participant",
-    creationTime: obj.creationTime,
-    id: obj.id as Id<"registrations">,
+    scope: "staff",
+    status: obj.status,
+    creationTime,
+    id: rawId,
   };
 }
 
@@ -1588,55 +1585,36 @@ function encodeOccurrenceRegistrationCursor(
     return JSON.stringify({
       scope: "staff",
       status: registration.status,
-      creationTime: registration._creationTime,
+      ...encodeCursorTimeFields(registration._creationTime),
       id: registration._id,
     });
   }
-  return JSON.stringify({
-    scope: "participant",
-    creationTime: registration._creationTime,
-    id: registration._id,
-  });
+  return encodeTimeIdCursor(registration, "participant");
 }
 
 interface ParticipantRegistrationCursor {
   scope: "myRegistrations";
   creationTime: number;
-  id: Id<"registrations">;
+  id: string;
 }
 
 function decodeParticipantRegistrationCursor(
+  ctx: ReadCtx,
   raw: string,
 ): ParticipantRegistrationCursor {
-  const obj = decodeJsonCursorObject(
+  const cursor = decodeRegistrationTimeIdCursor(
+    ctx,
     raw,
     "participant registration page cursor",
+    "myRegistrations",
   );
-  if (
-    Object.keys(obj).length !== 3 ||
-    obj.scope !== "myRegistrations" ||
-    typeof obj.creationTime !== "number" ||
-    !Number.isFinite(obj.creationTime) ||
-    typeof obj.id !== "string" ||
-    obj.id.length === 0
-  ) {
-    throw new ConvexError("Invalid participant registration page cursor");
-  }
-  return {
-    scope: "myRegistrations",
-    creationTime: obj.creationTime,
-    id: obj.id as Id<"registrations">,
-  };
+  return { scope: "myRegistrations", ...cursor };
 }
 
 function encodeParticipantRegistrationCursor(
   registration: Doc<"registrations">,
 ): string {
-  return JSON.stringify({
-    scope: "myRegistrations",
-    creationTime: registration._creationTime,
-    id: registration._id,
-  });
+  return encodeTimeIdCursor(registration, "myRegistrations");
 }
 
 /** Arguments for `listRegistrationsForOccurrencePage`. */
@@ -1675,9 +1653,9 @@ export async function listRegistrationsForOccurrencePage(
   const scope = args.viewerIsStaff ? "staff" : "participant";
   const cursor =
     args.cursor !== undefined
-      ? decodeOccurrenceRegistrationCursor(args.cursor, scope)
+      ? decodeOccurrenceRegistrationCursor(ctx, args.cursor, scope)
       : null;
-  const occurrence = await loadOccurrence(
+  const occurrence = await loadOccurrenceInOrg(
     ctx,
     args.occurrenceId,
     args.organizationId,
@@ -1755,8 +1733,7 @@ export async function listRegistrationsForOccurrencePage(
       raw = [...sameStatus, ...laterStatuses];
     }
   }
-  const truncated = raw.length > limit;
-  const pageRows = truncated ? raw.slice(0, limit) : raw;
+  const { rows: pageRows, truncated } = sliceLookaheadPage(raw, limit);
   const items: Array<OccurrenceRegistrationDto> = [];
   for (const registration of pageRows) {
     const participant = await getProfileById(
@@ -1872,7 +1849,7 @@ export async function getMyRegistrationsPage(
   const limit = resolveScanLimit(args.limit, MAX_LIST_SCAN);
   let scanCursor =
     args.cursor !== undefined
-      ? decodeParticipantRegistrationCursor(args.cursor)
+      ? decodeParticipantRegistrationCursor(ctx, args.cursor)
       : null;
   const items: Array<MyRegistrationDto> = [];
   let scanned = 0;
@@ -2015,7 +1992,7 @@ export async function exportOccurrenceCsv(
     occurrenceId: Id<"occurrences">;
   },
 ): Promise<{ filename: string; csv: string }> {
-  const occurrence = await loadOccurrence(
+  const occurrence = await loadOccurrenceInOrg(
     ctx,
     args.occurrenceId,
     args.organizationId,
@@ -2060,10 +2037,10 @@ export async function exportOccurrenceCsv(
     const resolved = await Promise.all(
       batch.map((profileId) => getProfileById(ctx, profileId)),
     );
-    for (let i = 0; i < batch.length; i += 1) {
-      const profileId = batch[i];
+    for (const [index, profile] of resolved.entries()) {
+      const profileId = batch[index];
       if (profileId !== undefined) {
-        profilesById.set(profileId, resolved[i] ?? null);
+        profilesById.set(profileId, profile);
       }
     }
   }

@@ -1,6 +1,6 @@
-// Phase 1 authz wrappers: authentication + profile suspension + org
-// membership resolution, enforced before any handler runs. Fine-grained
-// policy decisions stay in handlers via requirePolicy (shared/policy.ts).
+// Authz wrappers: authentication + profile suspension + org membership
+// resolution, enforced before any handler runs. Fine-grained policy decisions
+// stay in handlers via requirePolicy (shared/policy.ts).
 import { makeFunctionReference, type UserIdentity } from "convex/server";
 import { ConvexError, v } from "convex/values";
 import {
@@ -33,8 +33,6 @@ import {
   query,
 } from "../_generated/server";
 import {
-  countEffectiveMembersWithRole as countEffectiveMembersWithRoleService,
-  countMembersWithRole as countMembersWithRoleService,
   getMembershipForOrgUser,
   getOrganizationById,
   getProfileByUserId,
@@ -110,24 +108,6 @@ async function loadActorBase(ctx: ActorCtx): Promise<ActorBase> {
   if (!profile) throw new ConvexError("User profile not found");
 
   return { user, profile };
-}
-
-/**
- * Resolve the actor's default organization membership: the oldest active
- * membership (by memberships._creationTime, then _id) whose organization is
- * active. Returns null when none exists. Delegates to the identity service.
- */
-export async function resolveDefaultOrganizationMembership(
-  ctx: DbCtx,
-  userProfileId: Id<"userProfile">,
-): Promise<{
-  membership: Doc<"memberships">;
-  organization: Doc<"organizations">;
-} | null> {
-  return await resolveDefaultOrganizationMembershipForProfile(
-    ctx,
-    userProfileId,
-  );
 }
 
 /**
@@ -393,50 +373,11 @@ export function requireOrgAdmin(actor: Actor): void {
 
 /**
  * Email visibility in org member listings/DTOs: staff tier (owner/admin/staff
- * role or platform.admin) inside active org membership. Matches the historical
- * listMembers isStaffActor gate; chat DTO helpers currently check role only
- * (missing platform.admin with a member role) and should adopt this helper.
+ * role or platform.admin) inside active org membership. Matches the
+ * `listMembers` staff-tier gate.
  */
 export function actorCanViewEmails(actor: Actor): boolean {
   return actorIsStaffTier(actor);
-}
-
-export async function getMembership(
-  ctx: Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">,
-  organizationId: Id<"organizations">,
-  userProfileId: Id<"userProfile">,
-): Promise<Doc<"memberships"> | null> {
-  return await getMembershipForOrgUser(ctx, organizationId, userProfileId);
-}
-
-/**
- * Count effective members with a role: active membership, existing profile,
- * and profile not currently suspended (raw accountStatus is not enough —
- * expired bans lift via isProfileSuspendedProfile). Optionally excludes one
- * membership row (the mutation target) for target-aware last-owner guards.
- * Delegates to the identity service.
- */
-export async function countEffectiveMembersWithRole(
-  ctx: Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">,
-  organizationId: Id<"organizations">,
-  role: OrgRole,
-  excludeMembershipId?: Id<"memberships">,
-): Promise<number> {
-  return await countEffectiveMembersWithRoleService(
-    ctx,
-    organizationId,
-    role,
-    excludeMembershipId,
-  );
-}
-
-/** Backwards-compatible alias for effective member counting. */
-export async function countMembersWithRole(
-  ctx: Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">,
-  organizationId: Id<"organizations">,
-  role: OrgRole,
-): Promise<number> {
-  return await countMembersWithRoleService(ctx, organizationId, role);
 }
 
 const orgIdArg = { organizationId: v.optional(v.id("organizations")) };

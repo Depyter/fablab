@@ -1,6 +1,6 @@
-// Phase 6 provider payments domain service: owns paymentIntents table access
-// and business rules (15-minute balance reservations, lazy expiry,
-// cancellation, settlement through the shared recordPaymentRecord path with
+// Provider payments domain service: owns paymentIntents table access and
+// business rules (15-minute balance reservations, lazy expiry, cancellation,
+// settlement through the shared recordPaymentRecord path with
 // matching-payment provenance/conflict checks/replay, failure recording, and
 // audit). Convex endpoints in ../paymentIntents.ts stay thin authz/validator
 // wrappers over these functions; other domains should call the exported
@@ -27,6 +27,11 @@ import {
   requirePolicy,
 } from "../../lib/authz";
 import { resolveScanLimit, resolveSortOrder } from "../../lib/invariants";
+import {
+  decodeCursorTimeFields,
+  decodeJsonCursorObject,
+  encodeCursorTimeFields,
+} from "../../lib/pagination";
 import { truncateUtf16Safe } from "../../lib/text";
 import { loadBooking, MAX_BOOKING_CHILD_ROWS } from "./bookingsManage";
 import {
@@ -82,27 +87,6 @@ export interface FailPaymentIntentResult {
 }
 
 /**
- * Load a payment intent by id scoped to an organization.
- *
- * Returns `null` when the intent does not exist or belongs to another
- * organization. Cross-domain callers should use this source helper instead of
- * reading the `paymentIntents` table directly.
- */
-export async function getPaymentIntentById(
-  ctx: DbCtx,
-  args: {
-    organizationId: Id<"organizations">;
-    intentId: Id<"paymentIntents">;
-  },
-): Promise<Doc<"paymentIntents"> | null> {
-  const intent = await ctx.db.get("paymentIntents", args.intentId);
-  if (!intent || intent.organizationId !== args.organizationId) {
-    return null;
-  }
-  return intent;
-}
-
-/**
  * List raw payment intents for a booking, scoped to an organization, with
  * optional exact status filter and ascending/descending index order (defaults
  * to ascending). Cross-domain callers should use this helper instead of
@@ -150,39 +134,43 @@ interface PaymentIntentPageCursor {
   id: Id<"paymentIntents">;
 }
 
+const PAYMENT_INTENT_CURSOR_KEYS: ReadonlySet<string> = new Set([
+  "order",
+  "status",
+  "creationTime",
+  "creationTimeFraction",
+  "id",
+]);
+
 function decodePaymentIntentPageCursor(
+  ctx: DbCtx,
   raw: string,
   expectedOrder: "asc" | "desc",
   expectedStatus: Doc<"paymentIntents">["status"] | undefined,
 ): PaymentIntentPageCursor {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new ConvexError("Invalid payment intent page cursor");
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new ConvexError("Invalid payment intent page cursor");
-  }
-  const obj = parsed as Record<string, unknown>;
+  const message = "Invalid payment intent page cursor";
+  const record = decodeJsonCursorObject(raw, message);
   const expectedCursorStatus = expectedStatus ?? null;
   if (
-    Object.keys(obj).length !== 4 ||
-    (obj.order !== "asc" && obj.order !== "desc") ||
-    obj.order !== expectedOrder ||
-    obj.status !== expectedCursorStatus ||
-    typeof obj.creationTime !== "number" ||
-    !Number.isFinite(obj.creationTime) ||
-    typeof obj.id !== "string" ||
-    obj.id.length === 0
+    Object.keys(record).some((key) => !PAYMENT_INTENT_CURSOR_KEYS.has(key)) ||
+    record.order !== expectedOrder ||
+    record.status !== expectedCursorStatus ||
+    typeof record.id !== "string" ||
+    record.id.length === 0
   ) {
-    throw new ConvexError("Invalid payment intent page cursor");
+    throw new ConvexError(message);
+  }
+  let id = record.id as Id<"paymentIntents">;
+  if (typeof ctx.db.normalizeId === "function") {
+    const normalized = ctx.db.normalizeId("paymentIntents", record.id);
+    if (normalized === null) throw new ConvexError(message);
+    id = normalized;
   }
   return {
-    order: obj.order,
+    order: expectedOrder,
     status: expectedCursorStatus,
-    creationTime: obj.creationTime,
-    id: obj.id as Id<"paymentIntents">,
+    creationTime: decodeCursorTimeFields(record, message),
+    id,
   };
 }
 
@@ -194,7 +182,7 @@ function encodePaymentIntentPageCursor(
   return JSON.stringify({
     order,
     status: status ?? null,
-    creationTime: intent._creationTime,
+    ...encodeCursorTimeFields(intent._creationTime),
     id: intent._id,
   });
 }
@@ -259,7 +247,7 @@ export async function listPaymentIntentDocsPageByBooking(
   const limit = resolveScanLimit(args.limit, MAX_BOOKING_CHILD_ROWS);
   const decodedCursor =
     args.cursor !== undefined
-      ? decodePaymentIntentPageCursor(args.cursor, order, args.status)
+      ? decodePaymentIntentPageCursor(ctx, args.cursor, order, args.status)
       : null;
   let scanCursor: { creationTime: number; id: Id<"paymentIntents"> } | null =
     decodedCursor
@@ -563,7 +551,7 @@ export async function createPaymentIntent(
     targetId: intentId,
     details: `booking=${booking._id} amount=${args.amountCents} provider=${args.provider} ref=${externalRef}`,
   });
-  return { intentId, status: "requiresAction" as const, externalRef };
+  return { intentId, status: "requiresAction", externalRef };
 }
 
 /**
@@ -603,7 +591,7 @@ export async function cancelPaymentIntent(
     targetId: intent._id,
     details: `booking=${intent.bookingId} amount=${intent.amountCents}`,
   });
-  return { intentId: intent._id, status: "cancelled" as const };
+  return { intentId: intent._id, status: "cancelled" };
 }
 
 /**
@@ -650,7 +638,7 @@ export async function settlePaymentIntent(
     const booking = await ctx.db.get("bookings", intent.bookingId);
     return {
       intentId: intent._id,
-      status: "succeeded" as const,
+      status: "succeeded",
       paymentId: intent.settledPaymentId,
       totalPaidCents: booking?.totalPaidCents ?? 0,
       bookingStatus: booking?.status ?? "unknown",
@@ -686,12 +674,13 @@ export async function settlePaymentIntent(
         payment.bookingId === booking._id &&
         payment.amountCents === intent.amountCents,
     );
-    if (intentPayments.length !== 1 || recorded.length !== 1) {
+    const [recordedPayment] = recorded;
+    if (intentPayments.length !== 1 || recordedPayment === undefined) {
       throw new ConvexError(
         "Payment intent is associated with conflicting payment rows",
       );
     }
-    existingPayment = recorded[0] as Doc<"payments">;
+    existingPayment = recordedPayment;
   }
   const result = await recordPaymentRecord(ctx, {
     organizationId: intent.organizationId,
@@ -736,7 +725,7 @@ export async function settlePaymentIntent(
   });
   return {
     intentId: intent._id,
-    status: "succeeded" as const,
+    status: "succeeded",
     paymentId: result.paymentId,
     totalPaidCents: result.totalPaidCents,
     bookingStatus: result.bookingStatus,
@@ -782,5 +771,5 @@ export async function failPaymentIntent(
     targetId: intent._id,
     details: `booking=${intent.bookingId} reason=${reason} provider=${intent.provider}`,
   });
-  return { intentId: intent._id, status: "failed" as const };
+  return { intentId: intent._id, status: "failed" };
 }

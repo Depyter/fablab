@@ -1,4 +1,4 @@
-// Phase 7 text moderation endpoint: thin authenticated preflight wrapper over
+// Text moderation endpoint: thin authenticated preflight wrapper over
 // the content moderation service. Preflight is fail-closed: it throws when the
 // provider key is missing or the provider call fails. The explicit
 // ALLOW_UNMODERATED_TEXT=true flag is the only text-moderation bypass (separate

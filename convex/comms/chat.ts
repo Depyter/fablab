@@ -1,5 +1,5 @@
-// Phase 4 comms: generic org-scoped conversations, threads, messages and read
-// cursors. All table access and business rules live in service modules
+// Comms endpoints: generic org-scoped conversations, threads, messages and
+// read cursors. All table access and business rules live in service modules
 // (service/access.ts, service/chatCore.ts, service/chatMessages.ts,
 // service/chatSystem.ts); handlers in this module are thin authz/validator
 // wrappers and cross-domain helper re-exports. Every endpoint awaits an org +

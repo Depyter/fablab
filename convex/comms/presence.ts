@@ -1,5 +1,5 @@
-// Phase 4 comms: authenticated presence endpoints. Identity is the actor's
-// profile id (never caller-asserted); heartbeat and list both require org +
+// Comms presence endpoints: authenticated presence endpoints. Identity is the
+// actor's profile id (never caller-asserted); heartbeat and list both require org +
 // conversation access through the same awaited membership gate as chat. Table
 // access and business rules live in service/presence.ts; these handlers stay
 // thin authz/validator wrappers.

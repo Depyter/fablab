@@ -30,7 +30,6 @@ export const SANITIZED_TEST_ENV_KEYS = [
 ] as const;
 
 export type TestEnvKey = (typeof SANITIZED_TEST_ENV_KEYS)[number];
-type SanitizedTestEnvKey = TestEnvKey;
 
 export type TestEnvOverrides = Partial<Record<TestEnvKey, string | undefined>>;
 
@@ -47,7 +46,7 @@ for (const key of SANITIZED_TEST_ENV_KEYS) {
 // Keys whose inherited values were removed by sanitizeInheritedTestEnvironment.
 // Values present afterwards are explicit test setup (e.g. helper defaults) and
 // must be restored by withEnv even if they equal the old shell value.
-const sanitizedInheritedKeys = new Set<SanitizedTestEnvKey>();
+const sanitizedInheritedKeys = new Set<TestEnvKey>();
 
 function inheritedBaseline(key: TestEnvKey): string | undefined {
   return sanitizedInheritedKeys.has(key)

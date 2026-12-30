@@ -13,6 +13,7 @@
 // directly in this service.
 import { ConvexError } from "convex/values";
 import { retryBackoffSeconds } from "../../../shared/notifications";
+import { isRecord } from "../../../shared/primitives";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { ActionCtx, MutationCtx, QueryCtx } from "../../_generated/server";
@@ -23,7 +24,11 @@ import {
   requirePolicy,
   requireStaffTier,
 } from "../../lib/authz";
-import { MAX_DATE_MS, resolveScanLimit } from "../../lib/invariants";
+import {
+  compareByCreationAsc,
+  MAX_DATE_MS,
+  resolveScanLimit,
+} from "../../lib/invariants";
 import { truncateUtf16Safe } from "../../lib/text";
 import {
   type DomainEventHandler,
@@ -32,20 +37,22 @@ import {
   getStateHandler,
 } from "./handlers";
 import {
-  compareEventRows,
   inspectEventOrderDeferral,
   normalizeLane,
   normalizeSequence,
 } from "./lanes";
 import { createOutboxProviders } from "./providers";
 import { isDeadLetteredDomainEvent } from "./read";
+import {
+  MAX_EVENT_ATTEMPTS,
+  OUTBOX_WAKEUP_DELAY_MS,
+  scheduleOutboxWakeup,
+} from "./runtime";
 
-const MAX_EVENT_ATTEMPTS = 5;
 const MAX_AGGREGATE_ORDER_SCAN = 500;
 const MAX_DUE_COUNT_SCAN = 200;
 const TRANSIENT_DEFER_MS = 15_000;
 const DEAD_LETTER_DEFER_MS = 60 * 60 * 1000;
-const OUTBOX_WAKEUP_DELAY_MS = 1_000;
 const MAX_UNPARK_BATCH = 200;
 /**
  * Marker stored in `lastError` when an attempts>0 row is parked by per-
@@ -133,7 +140,7 @@ function mergeLaneSubgroupsByPriority(
   subgroups: ReadonlyArray<ReadonlyArray<Doc<"domainEvents">>>,
 ): Array<Doc<"domainEvents">> {
   const sortedGroups = subgroups.map((rows) =>
-    rows.slice().sort(compareEventRows),
+    rows.slice().sort(compareByCreationAsc),
   );
   const seen = new Set<Id<"domainEvents">>();
   const merged: Array<Doc<"domainEvents">> = [];
@@ -269,9 +276,9 @@ export async function listDueDomainEventIdsService(
       slotsLeft -= take;
     }
   }
-  const stateSelected = stateLane.selected.slice().sort(compareEventRows);
+  const stateSelected = stateLane.selected.slice().sort(compareByCreationAsc);
   const effectAndLegacy = [...effectLane.selected, ...legacyLane.selected].sort(
-    compareEventRows,
+    compareByCreationAsc,
   );
   return [...stateSelected, ...effectAndLegacy].map((row) => row._id);
 }
@@ -315,64 +322,39 @@ function resolveHandler(event: Doc<"domainEvents">): {
   return { handler, enqueueWebhooks: true };
 }
 
-export async function applyDomainEventInternalService(
-  ctx: MutationCtx,
-  args: { eventId: Id<"domainEvents">; now?: number },
-): Promise<{ status: "processed" | "skipped" | "missing" }> {
-  const event = await ctx.db.get("domainEvents", args.eventId);
-  if (!event) return { status: "missing" };
-  if (event.consumedAt !== 0) return { status: "skipped" };
-  const now = args.now ?? Date.now();
-  assertNow(now);
-  if (args.now !== undefined && (event.nextAttemptAt ?? 0) > args.now) {
-    return { status: "skipped" };
-  }
-  const providers = createOutboxProviders();
-  // Archived/deleted organization: never run handlers or enqueue webhooks;
-  // consume the event with an auditable skip marker.
-  if (event.organizationId !== undefined) {
-    const organization = await providers.identity.getOrganizationById(
-      ctx,
-      event.organizationId,
-    );
-    if (!organization) {
-      await ctx.db.patch("domainEvents", event._id, {
-        consumedAt: now,
-        nextAttemptAt: 0,
-        lastError: "organization not found (skipped)",
-      });
-      await writeAudit(ctx, {
-        organizationId: event.organizationId,
-        action: "domainEvent.skipped",
-        targetType: "domainEvent",
-        targetId: event._id,
-        details: `${event.eventType}: organization not found (skipped)`,
-      });
-      return { status: "skipped" };
-    }
-    if (organization.status === "archived") {
-      await ctx.db.patch("domainEvents", event._id, {
-        consumedAt: now,
-        nextAttemptAt: 0,
-        lastError: "organization archived (skipped)",
-      });
-      await writeAudit(ctx, {
-        organizationId: event.organizationId,
-        action: "domainEvent.skipped",
-        targetType: "domainEvent",
-        targetId: event._id,
-        details: `${event.eventType}: organization archived (skipped)`,
-      });
-      return { status: "skipped" };
-    }
-  }
-  // Per-aggregate ordering: defer this row while an older unconsumed (or
-  // dead-lettered state) row blocks it. Queries use the lane+consumed index so
-  // consumed history cannot crowd out a pending blocker past the scan cap.
-  // Deferral does not burn an attempt; if any bounded query truncates we fail
-  // closed (defer) rather than risk skipping a real blocker.
-  const eventLane = normalizeLane(event.lane);
-  const eventSequence = normalizeSequence(event.sequence);
+async function skipEventForOrganization(
+  ctx: Pick<MutationCtx, "db">,
+  event: Doc<"domainEvents">,
+  now: number,
+  reason: string,
+): Promise<void> {
+  const message = `${reason} (skipped)`;
+  await ctx.db.patch("domainEvents", event._id, {
+    consumedAt: now,
+    nextAttemptAt: 0,
+    lastError: message,
+  });
+  await writeAudit(ctx, {
+    organizationId: event.organizationId,
+    action: "domainEvent.skipped",
+    targetType: "domainEvent",
+    targetId: event._id,
+    details: `${event.eventType}: ${message}`,
+  });
+}
+
+interface LoadedOrderBlockers {
+  aggregateRows: Array<Doc<"domainEvents">>;
+  truncated: boolean;
+}
+
+/** Load bounded same-aggregate rows that can block this event's ordering. */
+async function loadOrderBlockers(
+  ctx: Pick<MutationCtx, "db">,
+  event: Doc<"domainEvents">,
+  eventLane: "state" | "effect",
+  eventSequence: number,
+): Promise<LoadedOrderBlockers> {
   const orderQueryLimit = MAX_AGGREGATE_ORDER_SCAN + 1;
   const pendingStateRows = await ctx.db
     .query("domainEvents")
@@ -430,70 +412,130 @@ export async function applyDomainEventInternalService(
           .order("asc")
           .take(orderQueryLimit)
       : [];
-  const aggregateRows = [
-    ...pendingStateRows,
-    ...deadLetteredStateRows,
-    ...pendingEffectRows,
-    ...pendingLegacyRows,
-  ];
-  const orderScanTruncated =
-    pendingStateRows.length > MAX_AGGREGATE_ORDER_SCAN ||
-    deadLetteredStateRows.length > MAX_AGGREGATE_ORDER_SCAN ||
-    pendingEffectRows.length > MAX_AGGREGATE_ORDER_SCAN ||
-    pendingLegacyRows.length > MAX_AGGREGATE_ORDER_SCAN;
-  const deferral = inspectEventOrderDeferral(event, aggregateRows);
-  if (orderScanTruncated || deferral.defer) {
-    // Push deferred rows past nextAttemptAt=0 without burning attempts so
-    // globally blocked aggregates cannot crowd out other orgs in freshRows.
-    const desiredTarget = deferral.blockedByDeadLetterState
-      ? now + DEAD_LETTER_DEFER_MS
-      : Math.max(now + TRANSIENT_DEFER_MS, deferral.maxBlockingNextAttemptAt);
-    const targetNextAttemptAt = resolveNextAttemptAt(now, desiredTarget);
-    if (targetNextAttemptAt === null) {
-      const lastError = `dead-lettered: order deferral exceeds maximum Date range (${event.eventType})`;
-      await ctx.db.patch("domainEvents", event._id, {
-        consumedAt: now,
-        nextAttemptAt: now,
-        deadLetteredAt: now,
-        lastError,
-      });
-      await writeAudit(ctx, {
-        organizationId: event.organizationId,
-        action: "domainEvent.deadLettered",
-        targetType: "domainEvent",
-        targetId: event._id,
-        details: truncateUtf16Safe(lastError, 500),
-      });
-      console.error(
-        `Domain event ${event._id} (${event.eventType}) dead-lettered: order deferral exceeds maximum Date range`,
-      );
+  return {
+    aggregateRows: [
+      ...pendingStateRows,
+      ...deadLetteredStateRows,
+      ...pendingEffectRows,
+      ...pendingLegacyRows,
+    ],
+    truncated:
+      pendingStateRows.length > MAX_AGGREGATE_ORDER_SCAN ||
+      deadLetteredStateRows.length > MAX_AGGREGATE_ORDER_SCAN ||
+      pendingEffectRows.length > MAX_AGGREGATE_ORDER_SCAN ||
+      pendingLegacyRows.length > MAX_AGGREGATE_ORDER_SCAN,
+  };
+}
+
+/** Persist an order deferral (or dead-letter when no future date exists). */
+async function persistOrderDeferral(
+  ctx: Pick<MutationCtx, "db">,
+  event: Doc<"domainEvents">,
+  deferral: {
+    blockedByDeadLetterState: boolean;
+    maxBlockingNextAttemptAt: number;
+  },
+  now: number,
+): Promise<void> {
+  // Push deferred rows past nextAttemptAt=0 without burning attempts so
+  // globally blocked aggregates cannot crowd out other orgs in freshRows.
+  const desiredTarget = deferral.blockedByDeadLetterState
+    ? now + DEAD_LETTER_DEFER_MS
+    : Math.max(now + TRANSIENT_DEFER_MS, deferral.maxBlockingNextAttemptAt);
+  const targetNextAttemptAt = resolveNextAttemptAt(now, desiredTarget);
+  if (targetNextAttemptAt === null) {
+    const lastError = `dead-lettered: order deferral exceeds maximum Date range (${event.eventType})`;
+    await ctx.db.patch("domainEvents", event._id, {
+      consumedAt: now,
+      nextAttemptAt: now,
+      deadLetteredAt: now,
+      lastError,
+    });
+    await writeAudit(ctx, {
+      organizationId: event.organizationId,
+      action: "domainEvent.deadLettered",
+      targetType: "domainEvent",
+      targetId: event._id,
+      details: truncateUtf16Safe(lastError, 500),
+    });
+    console.error(
+      `Domain event ${event._id} (${event.eventType}) dead-lettered: order deferral exceeds maximum Date range`,
+    );
+    return;
+  }
+  const markOrderDeferral = event.attempts > 0;
+  const nextChanged = (event.nextAttemptAt ?? 0) !== targetNextAttemptAt;
+  const markerChanged =
+    markOrderDeferral && event.lastError !== ORDER_DEFERRAL_LAST_ERROR;
+  if (nextChanged || markerChanged) {
+    await ctx.db.patch("domainEvents", event._id, {
+      ...(nextChanged ? { nextAttemptAt: targetNextAttemptAt } : {}),
+      ...(markOrderDeferral ? { lastError: ORDER_DEFERRAL_LAST_ERROR } : {}),
+    });
+  }
+}
+
+export async function applyDomainEventInternalService(
+  ctx: MutationCtx,
+  args: { eventId: Id<"domainEvents">; now?: number },
+): Promise<{ status: "processed" | "skipped" | "missing" }> {
+  const event = await ctx.db.get("domainEvents", args.eventId);
+  if (!event) return { status: "missing" };
+  if (event.consumedAt !== 0) return { status: "skipped" };
+  const now = args.now ?? Date.now();
+  assertNow(now);
+  if (args.now !== undefined && (event.nextAttemptAt ?? 0) > args.now) {
+    return { status: "skipped" };
+  }
+  const providers = createOutboxProviders();
+  // Archived/deleted organization: never run handlers or enqueue webhooks;
+  // consume the event with an auditable skip marker.
+  if (event.organizationId !== undefined) {
+    const organization = await providers.identity.getOrganizationById(
+      ctx,
+      event.organizationId,
+    );
+    if (!organization) {
+      await skipEventForOrganization(ctx, event, now, "organization not found");
       return { status: "skipped" };
     }
-    const markOrderDeferral = event.attempts > 0;
-    const nextChanged = (event.nextAttemptAt ?? 0) !== targetNextAttemptAt;
-    const markerChanged =
-      markOrderDeferral && event.lastError !== ORDER_DEFERRAL_LAST_ERROR;
-    if (nextChanged || markerChanged) {
-      await ctx.db.patch("domainEvents", event._id, {
-        ...(nextChanged ? { nextAttemptAt: targetNextAttemptAt } : {}),
-        ...(markOrderDeferral ? { lastError: ORDER_DEFERRAL_LAST_ERROR } : {}),
-      });
+    if (organization.status === "archived") {
+      await skipEventForOrganization(ctx, event, now, "organization archived");
+      return { status: "skipped" };
     }
+  }
+  // Per-aggregate ordering: defer this row while an older unconsumed (or
+  // dead-lettered state) row blocks it. Queries use the lane+consumed index so
+  // consumed history cannot crowd out a pending blocker past the scan cap.
+  // Deferral does not burn an attempt; if any bounded query truncates we fail
+  // closed (defer) rather than risk skipping a real blocker.
+  const eventLane = normalizeLane(event.lane);
+  const eventSequence = normalizeSequence(event.sequence);
+  const blockers = await loadOrderBlockers(
+    ctx,
+    event,
+    eventLane,
+    eventSequence,
+  );
+  const deferral = inspectEventOrderDeferral(event, blockers.aggregateRows);
+  if (blockers.truncated || deferral.defer) {
+    await persistOrderDeferral(ctx, event, deferral, now);
     return { status: "skipped" };
   }
   const { handler, enqueueWebhooks } = resolveHandler(event);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(event.payload);
+    const payload: unknown = JSON.parse(event.payload);
+    parsed = payload;
   } catch {
     throw new Error("Event payload is not valid JSON");
   }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+  if (!isRecord(parsed)) {
     throw new Error("Event payload must be a JSON object");
   }
   // Handler runs inside this single mutation transaction: any throw rolls
   // back every write the handler performed before failing.
-  await handler(parsed as Record<string, unknown>, ctx, event, providers);
+  await handler(parsed, ctx, event, providers);
   if (enqueueWebhooks && event.organizationId !== undefined) {
     await providers.webhooks.enqueueWebhookDeliveriesForEvent(ctx, {
       organizationId: event.organizationId,
@@ -564,11 +606,10 @@ export async function recordDomainEventFailureService(
     console.error(
       `Domain event ${event._id} (${event.eventType}) dead-lettered after ${attempts} attempts: ${args.error}`,
     );
-  } else if (ctx.scheduler) {
-    await ctx.scheduler.runAfter(
+  } else {
+    await scheduleOutboxWakeup(
+      ctx,
       Math.max(OUTBOX_WAKEUP_DELAY_MS, backoffMs),
-      internal.bookings.outbox.processDomainEvents,
-      {},
     );
   }
   return { recorded: true, attempts, deadLettered: dead };
@@ -610,13 +651,7 @@ export async function requeueDeadLetterEventService(
     targetId: event._id,
     details: event.eventType,
   });
-  if (ctx.scheduler) {
-    await ctx.scheduler.runAfter(
-      OUTBOX_WAKEUP_DELAY_MS,
-      internal.bookings.outbox.processDomainEvents,
-      {},
-    );
-  }
+  await scheduleOutboxWakeup(ctx);
   return { eventId: event._id, requeued: true };
 }
 
@@ -643,29 +678,24 @@ export async function processDomainEventsService(
   let missing = 0;
   for (const eventId of dueIds) {
     try {
-      const result: { status: "processed" | "skipped" | "missing" } =
-        await ctx.runMutation(
-          internal.bookings.outbox.applyDomainEventInternal,
-          { eventId, now },
-        );
+      const result = await ctx.runMutation(
+        internal.bookings.outbox.applyDomainEventInternal,
+        { eventId, now },
+      );
       if (result.status === "processed") processed++;
       else if (result.status === "skipped") skipped++;
       else missing++;
     } catch (e) {
       failed++;
       const message = e instanceof Error ? e.message : String(e);
-      const recorded: {
-        recorded: boolean;
-        attempts: number;
-        deadLettered: boolean;
-      } = await ctx.runMutation(
+      const recorded = await ctx.runMutation(
         internal.bookings.outbox.recordDomainEventFailure,
         { eventId, error: message, now },
       );
       if (recorded.deadLettered) deadLettered++;
     }
   }
-  const pending: number = await ctx.runQuery(
+  const pending = await ctx.runQuery(
     internal.bookings.outbox.countDueDomainEvents,
     { now },
   );
@@ -678,11 +708,7 @@ export async function processDomainEventsService(
   const fullBatchConsumed = dueIds.length === limit;
   const batchProgressed = processed + failed + skipped + missing > 0;
   if (pending > 0 && fullBatchConsumed && batchProgressed) {
-    await ctx.scheduler.runAfter(
-      OUTBOX_WAKEUP_DELAY_MS,
-      internal.bookings.outbox.processDomainEvents,
-      {},
-    );
+    await scheduleOutboxWakeup(ctx);
   }
   return { processed, failed, deadLettered, pending };
 }

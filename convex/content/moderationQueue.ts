@@ -1,4 +1,4 @@
-// Phase 7 text moderation queue endpoints: thin authz/internal/args-validator
+// Text moderation queue endpoints: thin authz/internal/args-validator
 // wrappers over the content moderationQueue service. All table access and
 // business rules (bounds, target adapters, leases, retry/backoff/dead-letter,
 // supersede, purge, audits, provider calls) live in service/moderationQueue.ts.

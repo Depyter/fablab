@@ -1,4 +1,4 @@
-// Phase 2 catalog: generic org-scoped resources (quantity pools).
+// Catalog generic org-scoped resources (quantity pools).
 // Thin endpoints: authz + args validators; domain logic lives in
 // catalog/service/resources.ts.
 import { v } from "convex/values";

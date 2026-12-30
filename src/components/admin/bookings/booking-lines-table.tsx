@@ -79,7 +79,7 @@ export function BookingLinesTable({
             </ul>
 
             {/* Desktop: table */}
-            <div className="hidden md:block">
+            <div className="hidden overflow-x-auto md:block">
               <table className="w-full text-sm">
                 <caption className="sr-only">
                   Booking lines and material allocations

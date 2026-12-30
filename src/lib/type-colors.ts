@@ -83,7 +83,7 @@ const DEFAULT_WORKSHOP_ACCENT: WorkshopAccent = {
     "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300",
 };
 
-export const WORKSHOP_ACCENTS: Array<WorkshopAccent> = [
+const WORKSHOP_ACCENTS: Array<WorkshopAccent> = [
   DEFAULT_WORKSHOP_ACCENT,
   {
     hex: "#B9A7FF",

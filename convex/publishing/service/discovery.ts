@@ -13,9 +13,7 @@
 //   continuation cursor is exposed: public list endpoints return strict
 //   fixed-key array DTOs; callers narrow filters or adjust `limit` within
 //   `[1, max]` and inspect `truncated`. Cancelled rows are scanned only when
-//   requested so they cannot displace scheduled rows. Future precomputed
-//   public projections can replace the loader helpers below without changing
-//   the exported DTO shapes or endpoint contracts.
+//   requested so they cannot displace scheduled rows.
 //
 // Boundary routing: this read model is a pure projection over provider domain
 // service APIs (identity organizations, events event types/occurrences/joins,
@@ -27,9 +25,6 @@
 //   is not indexed, so hidden rows are post-filtered by the caller.
 // - organizations default resolution uses `by_status` with a bounded oldest
 //   take; occurrences use `by_type_status_start` / `by_org_status_start`.
-// - No precomputed public projection tables/indexes exist yet; `truncated`
-//   reports when any provider scan cap was reached or when visible list rows
-//   were cut by the requested limit.
 //
 // Moderation visibility uses the strict shared predicate
 // `isModerationVisible` (only `clean` is visible; undefined/pending/flagged/
@@ -59,7 +54,7 @@ import {
   getActiveOrganizationBySlug,
   getOldestActiveOrganization,
 } from "../../identity/service";
-import { compareStrings } from "../../lib/invariants";
+import { compareByCreationAsc, compareStrings } from "../../lib/invariants";
 import { isModerationVisible } from "../../lib/moderationState";
 
 const MAX_SEARCH_LENGTH = 200;
@@ -336,14 +331,6 @@ function spendHydrationReads(dtoCtx: PublicDtoCtx, count: number): void {
   dtoCtx.cache.hydrationReadsRemaining -= spend;
 }
 
-/** Canonical primary/base-row order shared with booking pricing. */
-function comparePriceRowsByCreation(
-  a: Pick<Doc<"priceItems">, "_creationTime" | "_id">,
-  b: Pick<Doc<"priceItems">, "_creationTime" | "_id">,
-): number {
-  return a._creationTime - b._creationTime || compareStrings(a._id, b._id);
-}
-
 function assignPriceBaseFields(
   target: PublicPricingBaseDto,
   row: Doc<"priceItems"> | null,
@@ -425,7 +412,8 @@ function buildPricingDto(
   if (book.status !== "active") return null;
   if (!/^[A-Z]{3}$/.test(book.currency)) return null;
   if (rows.length === 0) return null;
-  const sorted = rows.slice().sort(comparePriceRowsByCreation);
+  // Canonical primary/base-row order shared with booking pricing.
+  const sorted = rows.slice().sort(compareByCreationAsc);
   const baselineRows = sorted.filter((r) => !r.variantName);
   const primary = baselineRows[0] ?? null;
   if (!primary) return null;
@@ -442,6 +430,7 @@ function buildPricingDto(
   }
   const itemIds = Array.from(groups.keys()).sort(compareStrings);
   const items: PublicPricingItemDto[] = [];
+  const variantsByItemId = new Map<string, PublicPricingVariantDto[]>();
   for (const itemId of itemIds) {
     const group = groups.get(itemId) ?? [];
     const bases = group.filter((r) => !r.variantName);
@@ -461,6 +450,7 @@ function buildPricingDto(
           compareStrings(a._id, b._id),
       )
       .map(priceVariantDto);
+    variantsByItemId.set(itemId, variants);
     items.push({
       itemId,
       kind: itemKind,
@@ -469,19 +459,7 @@ function buildPricingDto(
     });
   }
   if (!itemIds.includes(primary.itemId)) return null;
-  const variants = sorted
-    .filter(
-      (r) =>
-        r.itemId === primary.itemId &&
-        r.variantName !== undefined &&
-        r.variantName !== "",
-    )
-    .sort(
-      (a, b) =>
-        compareStrings(a.variantName ?? "", b.variantName ?? "") ||
-        compareStrings(a._id, b._id),
-    )
-    .map(priceVariantDto);
+  const variants = variantsByItemId.get(primary.itemId) ?? [];
 
   const pricing: PublicPricingDto = {
     priceBookId: book._id,
@@ -544,20 +522,38 @@ async function resolveImageUrls(
   return urls;
 }
 
-async function loadPublicMaterials(
-  dtoCtx: PublicDtoCtx,
-  eventType: Doc<"eventTypes">,
-): Promise<PublicMaterialDto[]> {
+interface PublicLinkedProjection<TDto> {
+  dto: TDto | null;
+  stop?: boolean;
+}
+
+async function loadPublicLinkedDocs<
+  TJoin,
+  TKey extends string,
+  TDoc extends {
+    _id: string;
+    name: string;
+    organizationId: Id<"organizations">;
+    moderationStatus?: Doc<"catalogResources">["moderationStatus"];
+  },
+  TDto extends { _id: string; name: string },
+>(args: {
+  dtoCtx: PublicDtoCtx;
+  eventType: Doc<"eventTypes">;
+  scanLinks: (limit: number) => Promise<{ rows: TJoin[]; truncated: boolean }>;
+  linkKey: (link: TJoin) => TKey;
+  cache: Map<TKey, TDoc | null>;
+  loadDoc: (key: TKey) => Promise<TDoc | null>;
+  project: (doc: TDoc) => Promise<PublicLinkedProjection<TDto>>;
+}): Promise<TDto[]> {
+  const { dtoCtx, eventType } = args;
   const joinBudget = dtoCtx.cache.hydrationReadsRemaining;
   if (joinBudget < 2) {
     dtoCtx.cache.truncated = true;
     return [];
   }
   const joinLimit = Math.min(MAX_EVENT_TYPE_LINKS_HYDRATION, joinBudget - 1);
-  const joinScan = await listEventTypeMaterialDocs(dtoCtx.ctx, {
-    eventTypeId: eventType._id,
-    limit: joinLimit,
-  });
+  const joinScan = await args.scanLinks(joinLimit);
   spendHydrationReads(
     dtoCtx,
     Math.max(1, joinScan.rows.length + (joinScan.truncated ? 1 : 0)),
@@ -565,43 +561,25 @@ async function loadPublicMaterials(
   if (joinScan.truncated) {
     dtoCtx.cache.truncated = true;
   }
-  const seen = new Set<string>();
-  const out: PublicMaterialDto[] = [];
+  const seen = new Set<TKey>();
+  const out: TDto[] = [];
   for (const join of joinScan.rows) {
-    if (seen.has(join.materialId)) continue;
-    seen.add(join.materialId);
-    let material = dtoCtx.cache.materials.get(join.materialId);
-    if (material === undefined) {
+    const key = args.linkKey(join);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    let doc = args.cache.get(key);
+    if (doc === undefined) {
       if (!reserveHydrationReads(dtoCtx, 1)) break;
-      material = await getMaterialById(dtoCtx.ctx, {
-        organizationId: eventType.organizationId,
-        materialId: join.materialId,
-      });
-      dtoCtx.cache.materials.set(join.materialId, material);
+      doc = await args.loadDoc(key);
+      args.cache.set(key, doc);
     }
-    if (!material || material.organizationId !== eventType.organizationId) {
+    if (!doc || doc.organizationId !== eventType.organizationId) {
       continue;
     }
-    if (!isModerationVisible(material.moderationStatus)) continue;
-    let imageUrl: string | null = null;
-    if (material.imageFileId) {
-      imageUrl = await resolveCachedFileUrl(dtoCtx, material.imageFileId);
-      if (
-        imageUrl === null &&
-        !dtoCtx.cache.fileUrls.has(material.imageFileId)
-      ) {
-        break;
-      }
-    }
-    out.push({
-      _id: material._id,
-      name: material.name,
-      category: material.category,
-      unit: material.unit,
-      unitPriceCents: material.unitPriceCents ?? null,
-      color: material.color ?? null,
-      imageUrl,
-    });
+    if (!isModerationVisible(doc.moderationStatus)) continue;
+    const projected = await args.project(doc);
+    if (projected.dto !== null) out.push(projected.dto);
+    if (projected.stop === true) break;
   }
   out.sort(
     (a, b) => compareStrings(a.name, b.name) || compareStrings(a._id, b._id),
@@ -609,58 +587,82 @@ async function loadPublicMaterials(
   return out;
 }
 
+async function loadPublicMaterials(
+  dtoCtx: PublicDtoCtx,
+  eventType: Doc<"eventTypes">,
+): Promise<PublicMaterialDto[]> {
+  return await loadPublicLinkedDocs({
+    dtoCtx,
+    eventType,
+    scanLinks: (limit) =>
+      listEventTypeMaterialDocs(dtoCtx.ctx, {
+        eventTypeId: eventType._id,
+        limit,
+      }),
+    linkKey: (join) => join.materialId,
+    cache: dtoCtx.cache.materials,
+    loadDoc: (materialId) =>
+      getMaterialById(dtoCtx.ctx, {
+        organizationId: eventType.organizationId,
+        materialId,
+      }),
+    project: async (material) => {
+      let imageUrl: string | null = null;
+      if (material.imageFileId) {
+        imageUrl = await resolveCachedFileUrl(dtoCtx, material.imageFileId);
+        if (
+          imageUrl === null &&
+          !dtoCtx.cache.fileUrls.has(material.imageFileId)
+        ) {
+          return { dto: null, stop: true };
+        }
+      }
+      return {
+        dto: {
+          _id: material._id,
+          name: material.name,
+          category: material.category,
+          unit: material.unit,
+          unitPriceCents: material.unitPriceCents ?? null,
+          color: material.color ?? null,
+          imageUrl,
+        },
+      };
+    },
+  });
+}
+
 async function loadPublicResources(
   dtoCtx: PublicDtoCtx,
   eventType: Doc<"eventTypes">,
 ): Promise<PublicResourceDto[]> {
-  const joinBudget = dtoCtx.cache.hydrationReadsRemaining;
-  if (joinBudget < 2) {
-    dtoCtx.cache.truncated = true;
-    return [];
-  }
-  const joinLimit = Math.min(MAX_EVENT_TYPE_LINKS_HYDRATION, joinBudget - 1);
-  const joinScan = await listEventTypeResourceDocs(dtoCtx.ctx, {
-    eventTypeId: eventType._id,
-    limit: joinLimit,
-  });
-  spendHydrationReads(
+  return await loadPublicLinkedDocs({
     dtoCtx,
-    Math.max(1, joinScan.rows.length + (joinScan.truncated ? 1 : 0)),
-  );
-  if (joinScan.truncated) {
-    dtoCtx.cache.truncated = true;
-  }
-  const seen = new Set<string>();
-  const out: PublicResourceDto[] = [];
-  for (const join of joinScan.rows) {
-    if (seen.has(join.resourceId)) continue;
-    seen.add(join.resourceId);
-    let resource = dtoCtx.cache.resources.get(join.resourceId);
-    if (resource === undefined) {
-      if (!reserveHydrationReads(dtoCtx, 1)) break;
-      resource = await getResourceById(dtoCtx.ctx, {
+    eventType,
+    scanLinks: (limit) =>
+      listEventTypeResourceDocs(dtoCtx.ctx, {
+        eventTypeId: eventType._id,
+        limit,
+      }),
+    linkKey: (join) => join.resourceId,
+    cache: dtoCtx.cache.resources,
+    loadDoc: (resourceId) =>
+      getResourceById(dtoCtx.ctx, {
         organizationId: eventType.organizationId,
-        resourceId: join.resourceId,
-      });
-      dtoCtx.cache.resources.set(join.resourceId, resource);
-    }
-    if (!resource || resource.organizationId !== eventType.organizationId) {
-      continue;
-    }
-    if (!isModerationVisible(resource.moderationStatus)) continue;
-    out.push({
-      _id: resource._id,
-      name: resource.name,
-      category: resource.category,
-      type: resource.type,
-      status: resource.status,
-      description: resource.description,
-    });
-  }
-  out.sort(
-    (a, b) => compareStrings(a.name, b.name) || compareStrings(a._id, b._id),
-  );
-  return out;
+        resourceId,
+      }),
+    project: (resource) =>
+      Promise.resolve({
+        dto: {
+          _id: resource._id,
+          name: resource.name,
+          category: resource.category,
+          type: resource.type,
+          status: resource.status,
+          description: resource.description,
+        },
+      }),
+  });
 }
 
 async function buildPublicEventTypeDto(
@@ -858,6 +860,17 @@ export async function listPublicEventTypes(
   return out;
 }
 
+function isPublishedEventType(
+  eventType: Doc<"eventTypes"> | null,
+): eventType is Doc<"eventTypes"> & { visibility: EventTypeVisibility } {
+  return (
+    eventType !== null &&
+    eventType.status === "active" &&
+    isModerationVisible(eventType.moderationStatus) &&
+    (eventType.visibility === "public" || eventType.visibility === "unlisted")
+  );
+}
+
 export async function getPublicEventType(
   ctx: ReadCtx,
   args: GetPublicEventTypeArgs,
@@ -868,14 +881,7 @@ export async function getPublicEventType(
     organizationId: org._id,
     slug: args.slug,
   });
-  if (eventType?.status !== "active") return null;
-  if (!isModerationVisible(eventType.moderationStatus)) return null;
-  if (
-    eventType.visibility !== "public" &&
-    eventType.visibility !== "unlisted"
-  ) {
-    return null;
-  }
+  if (!isPublishedEventType(eventType)) return null;
   const now = Date.now();
   const upcomingScan = await listOccurrenceDocsByTypeWindow(ctx, {
     eventTypeId: eventType._id,
@@ -899,7 +905,7 @@ export async function getPublicEventType(
   const dto = await buildPublicEventTypeDto(
     dtoCtx,
     eventType,
-    eventType.visibility === "unlisted" ? "unlisted" : "public",
+    eventType.visibility,
     {
       truncated: upcomingTruncated,
       upcomingOccurrences,
@@ -993,12 +999,8 @@ export async function listPublicOccurrences(
   }
   if (hasEventTypeFilter) {
     if (
-      !targetEventType ||
-      targetEventType.organizationId !== org._id ||
-      targetEventType.status !== "active" ||
-      !isModerationVisible(targetEventType.moderationStatus) ||
-      (targetEventType.visibility !== "public" &&
-        targetEventType.visibility !== "unlisted")
+      !isPublishedEventType(targetEventType) ||
+      targetEventType.organizationId !== org._id
     ) {
       return [];
     }
@@ -1048,11 +1050,9 @@ export async function listPublicOccurrences(
       typeCache.set(occurrence.eventTypeId, eventType);
     }
     return (
-      !!eventType &&
+      isPublishedEventType(eventType) &&
       eventType.organizationId === org._id &&
-      eventType.status === "active" &&
-      eventType.visibility === "public" &&
-      isModerationVisible(eventType.moderationStatus)
+      eventType.visibility === "public"
     );
   };
 
@@ -1136,11 +1136,7 @@ export async function getPublicEventIcal(
       organizationId: org._id,
       slug: args.eventTypeSlug,
     });
-    if (
-      eventType?.status !== "active" ||
-      !isModerationVisible(eventType.moderationStatus) ||
-      (eventType.visibility !== "public" && eventType.visibility !== "unlisted")
-    ) {
+    if (!isPublishedEventType(eventType)) {
       throw new ConvexError("Event type not found");
     }
     single = eventType;
@@ -1157,65 +1153,51 @@ export async function getPublicEventIcal(
   let scanTruncated = false;
   let eventsTruncated = false;
   const events: IcalEvent[] = [];
+  const singleEventType = single;
+  const typeById = new Map(visibleTypes.map((t) => [t._id, t]));
+  const resolveEventType = (eventTypeId: Id<"eventTypes">) =>
+    singleEventType ?? typeById.get(eventTypeId);
 
-  if (single) {
-    const occurrenceScan = await listOccurrenceDocsByTypeWindow(ctx, {
-      eventTypeId: single._id,
-      status: "scheduled",
-      rangeStart: now,
-      rangeEndExclusive: horizonEnd + 1,
-      order: "asc",
-      limit: ICAL_MAX_SCAN_DOCS,
-    });
-    scanTruncated = occurrenceScan.truncated;
-    for (const occurrence of occurrenceScan.rows) {
-      if (occurrence.organizationId !== org._id) continue;
-      if (events.length >= ICAL_MAX_TOTAL_EVENTS) {
-        eventsTruncated = true;
-        break;
-      }
-      events.push({
-        uid: `${org.slug}.${single.slug}.${occurrence._id}`,
-        startTime: occurrence.startsAt,
-        endTime: occurrence.endsAt,
-        summary: single.name,
-        description: single.description || undefined,
-        location: org.name,
+  const occurrenceScan = singleEventType
+    ? await listOccurrenceDocsByTypeWindow(ctx, {
+        eventTypeId: singleEventType._id,
+        status: "scheduled",
+        rangeStart: now,
+        rangeEndExclusive: horizonEnd + 1,
+        order: "asc",
+        limit: ICAL_MAX_SCAN_DOCS,
+      })
+    : await listOccurrenceDocsByOrgWindow(ctx, {
+        organizationId: org._id,
+        status: "scheduled",
+        rangeStart: now,
+        rangeEndExclusive: horizonEnd + 1,
+        order: "asc",
+        limit: ICAL_MAX_SCAN_DOCS,
       });
+  scanTruncated = occurrenceScan.truncated;
+  for (const occurrence of occurrenceScan.rows) {
+    if (occurrence.organizationId !== org._id) continue;
+    const eventType = resolveEventType(occurrence.eventTypeId);
+    if (!eventType) continue;
+    if (events.length >= ICAL_MAX_TOTAL_EVENTS) {
+      eventsTruncated = true;
+      break;
     }
-  } else {
-    const typeById = new Map(visibleTypes.map((t) => [t._id, t]));
-    // Single bounded org occurrence window query (no per-type queries).
-    const occurrenceScan = await listOccurrenceDocsByOrgWindow(ctx, {
-      organizationId: org._id,
-      status: "scheduled",
-      rangeStart: now,
-      rangeEndExclusive: horizonEnd + 1,
-      order: "asc",
-      limit: ICAL_MAX_SCAN_DOCS,
+    events.push({
+      uid: `${org.slug}.${eventType.slug}.${occurrence._id}`,
+      startTime: occurrence.startsAt,
+      endTime: occurrence.endsAt,
+      summary: eventType.name,
+      description: eventType.description || undefined,
+      location: org.name,
     });
-    scanTruncated = occurrenceScan.truncated;
-    for (const occurrence of occurrenceScan.rows) {
-      if (occurrence.organizationId !== org._id) continue;
-      const eventType = typeById.get(occurrence.eventTypeId);
-      if (!eventType) continue;
-      if (events.length >= ICAL_MAX_TOTAL_EVENTS) {
-        eventsTruncated = true;
-        break;
-      }
-      events.push({
-        uid: `${org.slug}.${eventType.slug}.${occurrence._id}`,
-        startTime: occurrence.startsAt,
-        endTime: occurrence.endsAt,
-        summary: eventType.name,
-        description: eventType.description || undefined,
-        location: org.name,
-      });
-    }
   }
-  const calendarName = single ? `${org.name} - ${single.name}` : org.name;
-  const filename = single
-    ? `${org.slug}-${single.slug}.ics`
+  const calendarName = singleEventType
+    ? `${org.name} - ${singleEventType.name}`
+    : org.name;
+  const filename = singleEventType
+    ? `${org.slug}-${singleEventType.slug}.ics`
     : `${org.slug}.ics`;
   const ics = buildIcalFeed({ calendarName, dtstamp: now, events });
   return {

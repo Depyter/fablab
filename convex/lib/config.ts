@@ -91,6 +91,14 @@ export function getOAuthProxyAllowedOrigins(): string[] {
  *   deployments without extra env config.
  * - When unset in preview/development (`effectivePreview`), returns `undefined`.
  */
+function parseSiteOrigin(raw: string, label: string): URL {
+  try {
+    return new URL(raw);
+  } catch {
+    throw new Error(`${label} must be a valid absolute URL`);
+  }
+}
+
 export function resolveOAuthProxyProductionUrl(
   siteUrl: string | undefined,
   isPreview: boolean,
@@ -98,14 +106,7 @@ export function resolveOAuthProxyProductionUrl(
   const effectivePreview = isPreview && !isProductionDeployment();
   const raw = getOAuthProxyProductionUrl();
   if (raw !== undefined) {
-    let parsed: URL;
-    try {
-      parsed = new URL(raw);
-    } catch {
-      throw new Error(
-        "OAUTH_PROXY_PRODUCTION_URL must be a valid absolute URL",
-      );
-    }
+    const parsed = parseSiteOrigin(raw, "OAUTH_PROXY_PRODUCTION_URL");
     if (parsed.protocol !== "https:") {
       throw new Error("OAUTH_PROXY_PRODUCTION_URL must use https://");
     }
@@ -124,12 +125,7 @@ export function resolveOAuthProxyProductionUrl(
       );
     }
     if (!effectivePreview && siteUrl !== undefined) {
-      let parsedSite: URL;
-      try {
-        parsedSite = new URL(siteUrl);
-      } catch {
-        throw new Error("CURRENT_SITE_URL must be a valid absolute URL");
-      }
+      const parsedSite = parseSiteOrigin(siteUrl, "CURRENT_SITE_URL");
       if (parsed.origin !== parsedSite.origin) {
         throw new Error(
           "OAUTH_PROXY_PRODUCTION_URL must match CURRENT_SITE_URL origin in production",
@@ -140,12 +136,7 @@ export function resolveOAuthProxyProductionUrl(
   }
 
   if (!effectivePreview && siteUrl !== undefined) {
-    let parsedSite: URL;
-    try {
-      parsedSite = new URL(siteUrl);
-    } catch {
-      throw new Error("CURRENT_SITE_URL must be a valid absolute URL");
-    }
+    const parsedSite = parseSiteOrigin(siteUrl, "CURRENT_SITE_URL");
     if (parsedSite.protocol !== "https:") {
       throw new Error("CURRENT_SITE_URL must use https:// in production");
     }
@@ -176,20 +167,14 @@ export function resolveAuthSiteOrigin(): ResolvedAuthOrigin {
   const isProd = !isPreviewEnvironment() || isProductionDeployment();
   const isDev = isDevelopmentEnvironment() && !isProductionDeployment();
 
-  if (raw === undefined || raw.length === 0) {
+  if (raw === undefined) {
     if (isProd) {
       throw new Error("CURRENT_SITE_URL is not configured for production");
     }
     return { siteUrl: undefined, trustedOrigins: [], isHttps: false };
   }
 
-  let parsed: URL;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    throw new Error("CURRENT_SITE_URL must be a valid absolute URL");
-  }
-
+  const parsed = parseSiteOrigin(raw, "CURRENT_SITE_URL");
   if (parsed.username.length > 0 || parsed.password.length > 0) {
     throw new Error("CURRENT_SITE_URL must not contain credentials");
   }

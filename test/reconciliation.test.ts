@@ -3,6 +3,10 @@ import { describe, expect, test } from "vitest";
 import { internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import {
+  encodeCursorTimeFields,
+  encodeTimeIdCursor,
+} from "../convex/lib/pagination";
+import {
   isDeadLetteredDomainEvent,
   listDomainEventFailureProjectionForOrg,
 } from "../convex/outbox/service/read";
@@ -2166,5 +2170,114 @@ describe("periodic reconciliation", () => {
     expect(capped.scanned).toBe(2);
     expect(capped.countsCapped).toBe(true);
     expect(capped.truncated).toBe(true);
+  });
+
+  test("regression P1: 50-entry occurrence stage cursor over 2048 chars continues without Invalid occurrence page cursor", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await insertOrg(
+      ctx,
+      "Reconcile Long Occurrence Stage Cursor",
+    );
+    const now = Date.now();
+    const fixture = await ctx.t.run(async (c) => {
+      const eventTypeId = await c.db.insert("eventTypes", {
+        organizationId,
+        name: "Long Cursor Event",
+        slug: "long-cursor-event",
+        description: "long cursor fixture",
+        timeZone: "Asia/Manila",
+        durationMinutes: 60,
+        capacity: 100,
+        visibility: "public",
+        status: "active",
+      });
+      const eventSeriesId = await c.db.insert("eventSeries", {
+        organizationId,
+        eventTypeId,
+        firstStartTime: now,
+        firstEndTime: now + HOUR,
+        mode: "single",
+        status: "active",
+      });
+      const occurrenceIds: Array<Id<"occurrences">> = [];
+      for (let index = 0; index < 51; index += 1) {
+        const occurrenceId = await c.db.insert("occurrences", {
+          organizationId,
+          eventSeriesId,
+          eventTypeId,
+          startsAt: now + index * 60_000,
+          endsAt: now + index * 60_000 + HOUR,
+          capacity: 100,
+          registeredCount: index === 0 ? 1 : 0,
+          status: "scheduled",
+          resourceIds: [],
+          materialIds: [],
+        });
+        occurrenceIds.push(occurrenceId);
+      }
+      const firstOccurrenceId = occurrenceIds[0];
+      if (firstOccurrenceId === undefined) {
+        throw new Error("missing first occurrence id");
+      }
+      const firstOccurrence = await c.db.get("occurrences", firstOccurrenceId);
+      if (!firstOccurrence) throw new Error("missing first occurrence");
+      const registrationId = await c.db.insert("registrations", {
+        organizationId,
+        occurrenceId: firstOccurrence._id,
+        eventTypeId,
+        participantProfileId: ctx.harleyId,
+        status: "registered",
+      });
+      const registration = await c.db.get("registrations", registrationId);
+      if (!registration) throw new Error("missing registration");
+      const lastQueuedOccurrenceId = occurrenceIds[49];
+      if (lastQueuedOccurrenceId === undefined) {
+        throw new Error("missing queued occurrence id");
+      }
+      const lastQueuedOccurrence = await c.db.get(
+        "occurrences",
+        lastQueuedOccurrenceId,
+      );
+      if (!lastQueuedOccurrence) throw new Error("missing queued occurrence");
+      return {
+        occurrenceIds,
+        lastQueuedOccurrence,
+        registration,
+      };
+    });
+
+    const pageCursor = JSON.stringify({
+      startsAt: fixture.lastQueuedOccurrence.startsAt,
+      ...encodeCursorTimeFields(fixture.lastQueuedOccurrence._creationTime),
+      id: fixture.lastQueuedOccurrence._id,
+    });
+    const seatCursor = encodeTimeIdCursor(fixture.registration);
+    const stageCursor = JSON.stringify({
+      kind: "reconciliation.occurrences.v1",
+      queue: fixture.occurrenceIds.slice(0, 50),
+      pageCursor,
+      seatOccurrenceId: fixture.occurrenceIds[0],
+      seatStatusIndex: 0,
+      seatCursor,
+      seatCount: 1,
+      seatSnapshotRegisteredCount: 1,
+    });
+    expect(stageCursor.length).toBeGreaterThan(2_048);
+
+    const report = await ctx.t.mutation(runReconciliationRef, {
+      organizationId,
+      now,
+      fix: false,
+      cursor: {
+        organizationId,
+        stages: ["occurrences"],
+        stageCursor,
+      },
+    });
+    expect(report.errors).toEqual([]);
+    expect(report.seatUnresolved).toBe(0);
+    expect(report.occurrencesChecked).toBe(50);
+    expect(report.hasMore).toBe(true);
+    expect(report.nextCursor?.stageCursor).toBeDefined();
   });
 });

@@ -1,11 +1,15 @@
 import { api } from "@convex/_generated/api";
-import type { Id } from "@convex/_generated/dataModel";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
+import type { FunctionReturnType } from "convex/server";
 import { useState } from "react";
 import { toast } from "sonner";
-import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
+import { DetailItem } from "@/components/admin/shared/detail-item";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { initialsOf, plural } from "@/components/admin/shared/format";
+import { viewerHasRole } from "@/components/admin/shared/permissions";
+import { parseSelectValue } from "@/components/admin/shared/select-utils";
 import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import {
   AlertDialog,
@@ -52,51 +56,54 @@ import {
 } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 
-type MemberRole = "owner" | "admin" | "staff" | "member";
+type Member = FunctionReturnType<
+  typeof api.identity.memberships.listMembers
+>[number];
 
-type Member = {
-  membershipId: Id<"memberships">;
-  userProfileId: Id<"userProfile">;
-  name: string;
-  email: string | null;
-  role: MemberRole;
-  status: "active" | "suspended";
-  profilePicUrl: string | null;
-};
+type MemberRole = Member["role"];
 
-const ROLE_OPTIONS: Array<{ value: MemberRole; label: string }> = [
-  { value: "owner", label: "Owner" },
-  { value: "admin", label: "Admin" },
-  { value: "staff", label: "Staff" },
-  { value: "member", label: "Member" },
+const ROLE_OPTIONS: ReadonlyArray<{
+  value: MemberRole;
+  label: string;
+  variant: "default" | "secondary" | "outline";
+}> = [
+  { value: "owner", label: "Owner", variant: "default" },
+  { value: "admin", label: "Admin", variant: "default" },
+  { value: "staff", label: "Staff", variant: "secondary" },
+  { value: "member", label: "Member", variant: "outline" },
 ];
 
-function RolePill({ role }: { role: MemberRole }) {
-  const variant =
-    role === "owner"
-      ? "default"
-      : role === "admin"
-        ? "default"
-        : role === "staff"
-          ? "secondary"
-          : "outline";
-  const label = ROLE_OPTIONS.find((o) => o.value === role)?.label ?? role;
-  return <Badge variant={variant}>{label}</Badge>;
+const MEMBER_ROLE_VALUES: ReadonlyArray<MemberRole> = ROLE_OPTIONS.map(
+  (option) => option.value,
+);
+
+function roleOption(role: MemberRole) {
+  return ROLE_OPTIONS.find((option) => option.value === role);
 }
 
-function StatusPill({ status }: { status: Member["status"] }) {
+function roleLabel(role: MemberRole): string {
+  return roleOption(role)?.label ?? role;
+}
+
+function statusLabel(status: Member["status"]): string {
+  return status === "active" ? "Active" : "Suspended";
+}
+
+function RolePill({ role }: { role: MemberRole }) {
+  const option = roleOption(role);
+  return (
+    <Badge variant={option?.variant ?? "outline"}>
+      {option?.label ?? role}
+    </Badge>
+  );
+}
+
+function MemberStatusPill({ status }: { status: Member["status"] }) {
   return status === "active" ? (
     <Badge variant="outline">Active</Badge>
   ) : (
     <Badge variant="destructive">Suspended</Badge>
   );
-}
-
-function initialsOf(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return "?";
-  if (parts.length === 1) return (parts[0] ?? "?").slice(0, 2).toUpperCase();
-  return `${(parts[0] ?? "")[0] ?? ""}${parts[1]?.[0] ?? ""}`.toUpperCase();
 }
 
 function MemberAvatar({ member }: { member: Member }) {
@@ -110,6 +117,238 @@ function MemberAvatar({ member }: { member: Member }) {
   );
 }
 
+type MemberCapabilities = {
+  canManageRoles: boolean;
+  canSuspend: boolean;
+  canUnsuspend: boolean;
+};
+
+type MemberActionHandlers = {
+  onUpdateRole: (member: Member) => void;
+  onSuspend: (member: Member) => void;
+  onRemove: (member: Member) => void;
+};
+
+type MemberRowActions = MemberCapabilities &
+  MemberActionHandlers & {
+    onSelect: (member: Member) => void;
+  };
+
+function canToggleSuspend(
+  member: Member,
+  capabilities: MemberCapabilities,
+): boolean {
+  return member.status === "active"
+    ? capabilities.canSuspend
+    : capabilities.canUnsuspend;
+}
+
+function hasMemberActions(
+  member: Member,
+  capabilities: MemberCapabilities,
+): boolean {
+  return capabilities.canManageRoles || canToggleSuspend(member, capabilities);
+}
+
+function MemberActions({
+  member,
+  busy,
+  actions,
+  showEmpty = false,
+}: {
+  member: Member;
+  busy: boolean;
+  actions: MemberCapabilities & MemberActionHandlers;
+  showEmpty?: boolean;
+}) {
+  if (!hasMemberActions(member, actions)) {
+    return showEmpty ? (
+      <span className="text-sm text-muted-foreground">—</span>
+    ) : null;
+  }
+  const { canManageRoles, onUpdateRole, onSuspend, onRemove } = actions;
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {canManageRoles ? (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() => onUpdateRole(member)}
+        >
+          Update role
+        </Button>
+      ) : null}
+      {canToggleSuspend(member, actions) ? (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() => onSuspend(member)}
+        >
+          {member.status === "active" ? "Suspend" : "Unsuspend"}
+        </Button>
+      ) : null}
+      {canManageRoles ? (
+        <Button
+          size="sm"
+          variant="destructive"
+          disabled={busy}
+          onClick={() => onRemove(member)}
+        >
+          Remove
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+function MemberCard({
+  member,
+  busy,
+  actions,
+}: {
+  member: Member;
+  busy: boolean;
+  actions: MemberRowActions;
+}) {
+  return (
+    <li className="grid gap-3 rounded-xl border border-border p-3.5 transition-colors hover:bg-muted/50">
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        className="flex cursor-pointer items-start gap-3 rounded-lg text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        onClick={() => actions.onSelect(member)}
+      >
+        <MemberAvatar member={member} />
+        <span className="grid min-w-0 flex-1">
+          <span className="font-medium wrap-break-word">{member.name}</span>
+          <span className="text-xs break-all text-muted-foreground">
+            {member.email ?? "Email hidden for your role"}
+          </span>
+        </span>
+      </button>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <RolePill role={member.role} />
+        <MemberStatusPill status={member.status} />
+      </div>
+      <MemberActions member={member} busy={busy} actions={actions} showEmpty />
+    </li>
+  );
+}
+
+function MemberTableRow({
+  member,
+  busy,
+  actions,
+}: {
+  member: Member;
+  busy: boolean;
+  actions: MemberRowActions;
+}) {
+  return (
+    <tr className="border-b border-border transition-colors last:border-b-0 hover:bg-muted/50">
+      <td className="py-3 pr-4">
+        <button
+          type="button"
+          aria-haspopup="dialog"
+          className="flex cursor-pointer items-center gap-3 rounded-lg text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+          onClick={() => actions.onSelect(member)}
+        >
+          <MemberAvatar member={member} />
+          <span className="grid min-w-0">
+            <span className="font-medium wrap-break-word">{member.name}</span>
+            <span className="text-xs break-all text-muted-foreground">
+              {member.email ?? "Email hidden for your role"}
+            </span>
+          </span>
+        </button>
+      </td>
+      <td className="py-3 pr-4">
+        <RolePill role={member.role} />
+      </td>
+      <td className="py-3 pr-4">
+        <MemberStatusPill status={member.status} />
+      </td>
+      <td className="py-3">
+        <MemberActions
+          member={member}
+          busy={busy}
+          actions={actions}
+          showEmpty
+        />
+      </td>
+    </tr>
+  );
+}
+
+function MemberDetailSheet({
+  member,
+  busy,
+  actions,
+  onOpenChange,
+}: {
+  member: Member | null;
+  busy: boolean;
+  actions: MemberRowActions;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const hasActions = member !== null && hasMemberActions(member, actions);
+  return (
+    <Sheet open={member !== null} onOpenChange={onOpenChange}>
+      <SheetContent side="right" wide>
+        <SheetHeader>
+          <SheetTitle>{member?.name}</SheetTitle>
+          <SheetDescription>
+            {member?.email ?? "Email hidden for your role"}
+          </SheetDescription>
+        </SheetHeader>
+        {member ? (
+          <div className="min-h-0 flex-1">
+            <ScrollArea>
+              <div className="grid gap-6 px-6 pb-6">
+                <div className="flex items-center gap-3">
+                  <MemberAvatar member={member} />
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <RolePill role={member.role} />
+                    <MemberStatusPill status={member.status} />
+                  </div>
+                </div>
+                <dl className="grid gap-3">
+                  <DetailItem label="Name" value={member.name} />
+                  <DetailItem
+                    label="Email"
+                    value={
+                      <span className="break-all">
+                        {member.email ?? "Email hidden for your role"}
+                      </span>
+                    }
+                  />
+                  <DetailItem label="Role" value={roleLabel(member.role)} />
+                  <DetailItem
+                    label="Status"
+                    value={statusLabel(member.status)}
+                  />
+                </dl>
+                {hasActions ? (
+                  <div className="grid gap-2">
+                    <h3 className="text-sm font-semibold">Actions</h3>
+                    <MemberActions
+                      member={member}
+                      busy={busy}
+                      actions={actions}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            </ScrollArea>
+          </div>
+        ) : null}
+      </SheetContent>
+    </Sheet>
+  );
+}
+
 export function MembersTable() {
   const membersQuery = useQuery(
     convexQuery(api.identity.memberships.listMembers, {}),
@@ -117,14 +356,8 @@ export function MembersTable() {
   const profileQuery = useQuery(
     convexQuery(api.identity.profiles.getMyProfile, {}),
   );
-  const viewerOrgRole = profileQuery.data?.orgRole ?? null;
-  const viewerIsPlatformAdmin = (profileQuery.data?.privileges ?? []).includes(
-    "platform.admin",
-  );
-  const canView = (roles: Array<string>): boolean =>
-    viewerIsPlatformAdmin || roles.includes(viewerOrgRole ?? "");
-  const canManageRoles = canView(["owner", "admin"]);
-  const canSuspend = viewerIsPlatformAdmin || viewerOrgRole === "owner";
+  const canManageRoles = viewerHasRole(profileQuery.data, ["owner", "admin"]);
+  const canSuspend = viewerHasRole(profileQuery.data, ["owner"]);
   const canUnsuspend = canManageRoles;
   const updateMemberRole = useMutation(
     api.identity.memberships.updateMemberRole,
@@ -159,7 +392,7 @@ export function MembersTable() {
       toast.success(`Role updated for ${roleTarget.name}`);
       setRoleTarget(null);
     } catch (err) {
-      toast.error(errorMessage(err));
+      toast.error(cleanErrorMessage(err));
     } finally {
       setBusyId(null);
     }
@@ -177,7 +410,7 @@ export function MembersTable() {
       }
       setSuspendTarget(null);
     } catch (err) {
-      toast.error(errorMessage(err));
+      toast.error(cleanErrorMessage(err));
     } finally {
       setBusyId(null);
     }
@@ -190,75 +423,39 @@ export function MembersTable() {
       toast.success(`${member.name} removed from the organization`);
       setRemoveTarget(null);
     } catch (err) {
-      toast.error(errorMessage(err));
+      toast.error(cleanErrorMessage(err));
     } finally {
       setBusyId(null);
     }
   };
 
-  const renderActions = (member: Member) => {
-    const busy = busyId === member.membershipId;
-    const hasActions = canManageRoles || canSuspend || canUnsuspend;
-    if (!hasActions) {
-      return <span className="text-sm text-muted-foreground">—</span>;
-    }
-    return (
-      <div className="flex flex-wrap items-center gap-2">
-        {canManageRoles ? (
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={(event) => {
-              event.stopPropagation();
-              openRoleDialog(member);
-            }}
-          >
-            Update role
-          </Button>
-        ) : null}
-        {member.status === "active" ? (
-          canSuspend ? (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy}
-              onClick={(event) => {
-                event.stopPropagation();
-                setSuspendTarget(member);
-              }}
-            >
-              Suspend
-            </Button>
-          ) : null
-        ) : canUnsuspend ? (
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={(event) => {
-              event.stopPropagation();
-              setSuspendTarget(member);
-            }}
-          >
-            Unsuspend
-          </Button>
-        ) : null}
-        {canManageRoles ? (
-          <Button
-            size="sm"
-            variant="destructive"
-            disabled={busy}
-            onClick={(event) => {
-              event.stopPropagation();
-              setRemoveTarget(member);
-            }}
-          >
-            Remove
-          </Button>
-        ) : null}
-      </div>
-    );
+  const capabilities: MemberCapabilities = {
+    canManageRoles,
+    canSuspend,
+    canUnsuspend,
+  };
+  const rowActions: MemberRowActions = {
+    ...capabilities,
+    onSelect: setSelectedMember,
+    onUpdateRole: openRoleDialog,
+    onSuspend: setSuspendTarget,
+    onRemove: setRemoveTarget,
+  };
+  const sheetActions: MemberRowActions = {
+    ...capabilities,
+    onSelect: setSelectedMember,
+    onUpdateRole: (member) => {
+      setSelectedMember(null);
+      openRoleDialog(member);
+    },
+    onSuspend: (member) => {
+      setSelectedMember(null);
+      setSuspendTarget(member);
+    },
+    onRemove: (member) => {
+      setSelectedMember(null);
+      setRemoveTarget(member);
+    },
   };
 
   return (
@@ -268,7 +465,7 @@ export function MembersTable() {
         <CardDescription>
           {membersQuery.isPending
             ? "Loading members…"
-            : `${members.length} member${members.length === 1 ? "" : "s"}${
+            : `${plural(members.length, "member")}${
                 suspendedCount > 0 ? ` · ${suspendedCount} suspended` : ""
               }`}
         </CardDescription>
@@ -283,7 +480,7 @@ export function MembersTable() {
         ) : membersQuery.isError ? (
           <ErrorState
             title="Couldn’t load members"
-            message={errorMessage(membersQuery.error)}
+            message={cleanErrorMessage(membersQuery.error)}
             onRetry={() => void membersQuery.refetch()}
           />
         ) : members.length === 0 ? (
@@ -298,42 +495,17 @@ export function MembersTable() {
             {/* Mobile: stacked member cards */}
             <ul className="grid gap-2.5 md:hidden">
               {members.map((member) => (
-                // biome-ignore lint/a11y/useKeyWithClickEvents: Card click is a pointer enhancement; the member name <button> below is the keyboard path.
-                <li
+                <MemberCard
                   key={member.membershipId}
-                  className="grid cursor-pointer gap-3 rounded-xl border border-border p-3.5 transition-colors hover:bg-muted/50"
-                  onClick={() => setSelectedMember(member)}
-                >
-                  <div className="flex items-start gap-3">
-                    <MemberAvatar member={member} />
-                    <div className="grid min-w-0 flex-1">
-                      <button
-                        type="button"
-                        aria-haspopup="dialog"
-                        className="text-left font-medium wrap-break-word"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          setSelectedMember(member);
-                        }}
-                      >
-                        {member.name}
-                      </button>
-                      <span className="text-xs break-all text-muted-foreground">
-                        {member.email ?? "Email hidden for your role"}
-                      </span>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <RolePill role={member.role} />
-                    <StatusPill status={member.status} />
-                  </div>
-                  {renderActions(member)}
-                </li>
+                  member={member}
+                  busy={busyId === member.membershipId}
+                  actions={rowActions}
+                />
               ))}
             </ul>
 
             {/* Desktop: table */}
-            <div className="hidden md:block">
+            <div className="hidden overflow-x-auto md:block">
               <table className="w-full text-sm">
                 <caption className="sr-only">
                   Organization members, their roles, status, and actions
@@ -368,40 +540,12 @@ export function MembersTable() {
                 </thead>
                 <tbody>
                   {members.map((member) => (
-                    <tr
+                    <MemberTableRow
                       key={member.membershipId}
-                      className="cursor-pointer border-b border-border transition-colors last:border-b-0 hover:bg-muted/50"
-                      onClick={() => setSelectedMember(member)}
-                    >
-                      <td className="py-3 pr-4">
-                        <div className="flex items-center gap-3">
-                          <MemberAvatar member={member} />
-                          <div className="grid min-w-0">
-                            <button
-                              type="button"
-                              aria-haspopup="dialog"
-                              className="text-left font-medium wrap-break-word"
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                setSelectedMember(member);
-                              }}
-                            >
-                              {member.name}
-                            </button>
-                            <span className="text-xs break-all text-muted-foreground">
-                              {member.email ?? "Email hidden for your role"}
-                            </span>
-                          </div>
-                        </div>
-                      </td>
-                      <td className="py-3 pr-4">
-                        <RolePill role={member.role} />
-                      </td>
-                      <td className="py-3 pr-4">
-                        <StatusPill status={member.status} />
-                      </td>
-                      <td className="py-3">{renderActions(member)}</td>
-                    </tr>
+                      member={member}
+                      busy={busyId === member.membershipId}
+                      actions={rowActions}
+                    />
                   ))}
                 </tbody>
               </table>
@@ -427,7 +571,11 @@ export function MembersTable() {
             <Label htmlFor="member-role-select">Role</Label>
             <Select
               value={roleValue}
-              onValueChange={(value) => setRoleValue(value as MemberRole)}
+              onValueChange={(value) =>
+                setRoleValue(
+                  parseSelectValue(value, MEMBER_ROLE_VALUES, "member"),
+                )
+              }
             >
               <SelectTrigger id="member-role-select">
                 <SelectValue placeholder="Pick a role" />
@@ -535,128 +683,14 @@ export function MembersTable() {
         </AlertDialogContent>
       </AlertDialog>
 
-      <Sheet
-        open={selectedMember !== null}
+      <MemberDetailSheet
+        member={selectedMember}
+        busy={selectedMember !== null && busyId === selectedMember.membershipId}
+        actions={sheetActions}
         onOpenChange={(open) => {
           if (!open) setSelectedMember(null);
         }}
-      >
-        <SheetContent side="right" wide>
-          <SheetHeader>
-            <SheetTitle>{selectedMember?.name}</SheetTitle>
-            <SheetDescription>
-              {selectedMember?.email ?? "Email hidden for your role"}
-            </SheetDescription>
-          </SheetHeader>
-          {selectedMember ? (
-            <div className="min-h-0 flex-1">
-              <ScrollArea>
-                <div className="grid gap-6 px-6 pb-6">
-                  <div className="flex items-center gap-3">
-                    <MemberAvatar member={selectedMember} />
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <RolePill role={selectedMember.role} />
-                      <StatusPill status={selectedMember.status} />
-                    </div>
-                  </div>
-                  <dl className="grid gap-3">
-                    <div className="grid gap-1">
-                      <dt className="text-xs text-muted-foreground">Name</dt>
-                      <dd className="wrap-break-word">{selectedMember.name}</dd>
-                    </div>
-                    <div className="grid gap-1">
-                      <dt className="text-xs text-muted-foreground">Email</dt>
-                      <dd className="break-all">
-                        {selectedMember.email ?? "Email hidden for your role"}
-                      </dd>
-                    </div>
-                    <div className="grid gap-1">
-                      <dt className="text-xs text-muted-foreground">Role</dt>
-                      <dd>
-                        {ROLE_OPTIONS.find(
-                          (option) => option.value === selectedMember.role,
-                        )?.label ?? selectedMember.role}
-                      </dd>
-                    </div>
-                    <div className="grid gap-1">
-                      <dt className="text-xs text-muted-foreground">Status</dt>
-                      <dd>
-                        {selectedMember.status === "active"
-                          ? "Active"
-                          : "Suspended"}
-                      </dd>
-                    </div>
-                  </dl>
-                  {canManageRoles || canSuspend || canUnsuspend ? (
-                    <div className="grid gap-2">
-                      <h3 className="text-sm font-semibold">Actions</h3>
-                      <div className="flex flex-wrap items-center gap-2">
-                        {canManageRoles ? (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={busyId === selectedMember.membershipId}
-                            onClick={() => {
-                              const member = selectedMember;
-                              setSelectedMember(null);
-                              openRoleDialog(member);
-                            }}
-                          >
-                            Update role
-                          </Button>
-                        ) : null}
-                        {selectedMember.status === "active" ? (
-                          canSuspend ? (
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={busyId === selectedMember.membershipId}
-                              onClick={() => {
-                                const member = selectedMember;
-                                setSelectedMember(null);
-                                setSuspendTarget(member);
-                              }}
-                            >
-                              Suspend
-                            </Button>
-                          ) : null
-                        ) : canUnsuspend ? (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={busyId === selectedMember.membershipId}
-                            onClick={() => {
-                              const member = selectedMember;
-                              setSelectedMember(null);
-                              setSuspendTarget(member);
-                            }}
-                          >
-                            Unsuspend
-                          </Button>
-                        ) : null}
-                        {canManageRoles ? (
-                          <Button
-                            size="sm"
-                            variant="destructive"
-                            disabled={busyId === selectedMember.membershipId}
-                            onClick={() => {
-                              const member = selectedMember;
-                              setSelectedMember(null);
-                              setRemoveTarget(member);
-                            }}
-                          >
-                            Remove
-                          </Button>
-                        ) : null}
-                      </div>
-                    </div>
-                  ) : null}
-                </div>
-              </ScrollArea>
-            </div>
-          ) : null}
-        </SheetContent>
-      </Sheet>
+      />
     </Card>
   );
 }

@@ -1,4 +1,4 @@
-// Phase 2 catalog: price books stored as rows, quoted through the
+// Catalog price books stored as rows, quoted through the
 // generic kernel pricing engine (shared/pricingEngine.ts).
 // Thin endpoints: authz + args validators; domain logic lives in
 // catalog/service/priceBooks.ts.

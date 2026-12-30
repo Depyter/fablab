@@ -10,6 +10,7 @@
 // Day always advances exactly one calendar day, and labels never shift into
 // the browser's local zone. When `timeZone` is undefined (frame not loaded
 // yet) the helpers fall back to the browser's local zone exactly as before.
+import { cachedFormatter } from "@/components/admin/shared/format";
 import {
   wallPartsAt,
   wallTimeToEpoch,
@@ -200,25 +201,24 @@ const dayHeadingFormatters = new Map<string, Intl.DateTimeFormat>();
 const timeRangeFormatters = new Map<string, Intl.DateTimeFormat>();
 const endDayFormatters = new Map<string, Intl.DateTimeFormat>();
 
-function cachedFormatter(
+function zoneFormatter(
   cache: Map<string, Intl.DateTimeFormat>,
   timeZone: string | undefined,
   options: Intl.DateTimeFormatOptions,
 ): Intl.DateTimeFormat {
-  const key = timeZone ?? "";
-  let formatter = cache.get(key);
-  if (!formatter) {
-    formatter = new Intl.DateTimeFormat("en-PH", {
-      ...options,
-      ...(timeZone ? { timeZone } : {}),
-    });
-    cache.set(key, formatter);
-  }
-  return formatter;
+  return cachedFormatter(
+    cache,
+    timeZone ?? "",
+    () =>
+      new Intl.DateTimeFormat("en-PH", {
+        ...options,
+        ...(timeZone ? { timeZone } : {}),
+      }),
+  );
 }
 
 export function formatDayHeading(date: Date, timeZone?: string): string {
-  return cachedFormatter(dayHeadingFormatters, timeZone, {
+  return zoneFormatter(dayHeadingFormatters, timeZone, {
     weekday: "long",
     month: "long",
     day: "numeric",
@@ -231,7 +231,7 @@ export function formatTimeRange(
   endTime: number,
   timeZone?: string,
 ): string {
-  const formatter = cachedFormatter(timeRangeFormatters, timeZone, {
+  const formatter = zoneFormatter(timeRangeFormatters, timeZone, {
     hour: "numeric",
     minute: "2-digit",
   });
@@ -243,7 +243,7 @@ export function formatTimeRange(
   ) {
     return `${start} – ${end}`;
   }
-  const endDay = cachedFormatter(endDayFormatters, timeZone, {
+  const endDay = zoneFormatter(endDayFormatters, timeZone, {
     month: "short",
     day: "numeric",
   }).format(new Date(endTime));
@@ -257,7 +257,7 @@ export function formatCompactTimeRange(
   endTime: number,
   timeZone?: string,
 ): string {
-  const formatter = cachedFormatter(timeRangeFormatters, timeZone, {
+  const formatter = zoneFormatter(timeRangeFormatters, timeZone, {
     hour: "numeric",
     minute: "2-digit",
   });

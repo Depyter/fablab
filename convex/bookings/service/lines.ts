@@ -1,11 +1,11 @@
-// Phase 7.2B bookings domain service: owns bookingLines/bookingMaterials
-// table access and business rules (frozen line quotes, manual line pricing,
-// invoice total = sum of lines with paid/reserved floor, terminal and
-// stock-consumed guards, resource capacity/availability validation,
-// allocated-material stock deltas, and audit rows). Convex endpoints in
-// ../lines.ts stay thin authz/validator wrappers over these functions; other
-// domains should call the exported source helpers instead of reading or
-// writing bookingLines/bookingMaterials directly.
+// Bookings line domain service: owns bookingLines/bookingMaterials table
+// access and business rules (frozen line quotes, manual line pricing, invoice
+// total = sum of lines with paid/reserved floor, terminal and stock-consumed
+// guards, resource capacity/availability validation, allocated-material stock
+// deltas, and audit rows). Convex endpoints in ../lines.ts stay thin
+// authz/validator wrappers over these functions; other domains should call the
+// exported source helpers instead of reading or writing bookingLines/
+// bookingMaterials directly.
 //
 // Cross-domain reads/writes (catalog resources/materials/stock, event
 // types/joins/occurrences) route through the catalog and events service APIs;
@@ -16,12 +16,8 @@ import {
   canFitQuantity,
   type QuantifiedWindow,
 } from "../../../shared/availability";
-import {
-  assertCents,
-  mulDivRoundHalfUp,
-  safeAddMoney,
-  safeMulMoney,
-} from "../../../shared/money";
+import { mulDivRoundHalfUp } from "../../../shared/money";
+import { MS_PER_DAY } from "../../../shared/primitives";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import {
@@ -39,9 +35,9 @@ import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
 import {
   assertEpochMs,
-  MAX_DATE_MS,
   resolveScanLimit,
   resolveSortOrder,
+  sliceLookaheadPage,
 } from "../../lib/invariants";
 import {
   getBookingById,
@@ -50,10 +46,15 @@ import {
   MAX_BOOKING_CHILD_ROWS,
 } from "./bookingsManage";
 import { stockReference } from "./lifecycle";
+import { assertLineWindow } from "./lineWindowGuards";
 import {
-  sumCommittedPaymentsByBooking,
-  sumReservedIntentCentsByBooking,
-} from "./paymentMath";
+  requireSafeCents,
+  safeAddCents,
+  safeMoneyCall,
+  safeMulCents,
+} from "./moneyGuards";
+import { reservedIntentCents as loadReservedIntentCents } from "./paymentIntents";
+import { sumCommittedPaymentsByBooking } from "./paymentMath";
 import {
   assertAttachedResourcesCovered,
   coverageFromLines,
@@ -66,8 +67,6 @@ import {
   timeTermsForSelection,
 } from "./servicePricing";
 
-const DAY_MS = 86_400_000;
-const MAX_LINE_DURATION_MS = 31 * DAY_MS;
 const MAX_CAPACITY_WINDOWS = 1000;
 const MAX_BOOKING_LINE_SCAN = 2000;
 const MAX_BOOKING_MATERIAL_SCAN = 2000;
@@ -174,6 +173,23 @@ function assertEditablePricedLine(line: Doc<"bookingLines">): void {
   }
 }
 
+async function loadEditableBookingLine(
+  ctx: WriteCtx,
+  booking: Doc<"bookings">,
+  lineId: Id<"bookingLines">,
+): Promise<Doc<"bookingLines">> {
+  const line = await ctx.db.get("bookingLines", lineId);
+  if (
+    !line ||
+    line.organizationId !== booking.organizationId ||
+    line.bookingId !== booking._id
+  ) {
+    throw new ConvexError("Booking line not found for this booking");
+  }
+  assertEditablePricedLine(line);
+  return line;
+}
+
 async function listOccupancyRowsForSourceLine(
   ctx: WriteCtx,
   args: {
@@ -182,13 +198,14 @@ async function listOccupancyRowsForSourceLine(
     sourceLineId: Id<"bookingLines">;
   },
 ): Promise<Array<Doc<"bookingLines">>> {
-  const rows = await ctx.db
+  const raw = await ctx.db
     .query("bookingLines")
     .withIndex("by_occupancy_source", (q) =>
       q.eq("occupancySourceLineId", args.sourceLineId),
     )
     .take(MAX_BOOKING_CHILD_ROWS + 1);
-  if (rows.length > MAX_BOOKING_CHILD_ROWS) {
+  const { rows, truncated } = sliceLookaheadPage(raw, MAX_BOOKING_CHILD_ROWS);
+  if (truncated) {
     throw new ConvexError(
       `Booking resource occupancy rows exceeds the maximum of ${MAX_BOOKING_CHILD_ROWS} rows`,
     );
@@ -250,29 +267,6 @@ export async function listBookingLinesByBooking(
   return rows.filter((line) => line.organizationId === args.organizationId);
 }
 
-/**
- * List raw booking material rows for a booking line scoped to an organization.
- * Cross-domain callers should use this source helper instead of querying the
- * `bookingMaterials` table directly.
- */
-export async function listBookingMaterialsByLine(
-  ctx: DbCtx,
-  args: {
-    organizationId: Id<"organizations">;
-    bookingLineId: Id<"bookingLines">;
-  },
-): Promise<Array<Doc<"bookingMaterials">>> {
-  const rows = assertBoundedRows(
-    await ctx.db
-      .query("bookingMaterials")
-      .withIndex("by_line", (q) => q.eq("bookingLineId", args.bookingLineId))
-      .take(MAX_BOOKING_CHILD_ROWS + 1),
-    MAX_BOOKING_CHILD_ROWS,
-    "Booking materials for line",
-  );
-  return rows.filter((row) => row.organizationId === args.organizationId);
-}
-
 function resolveLineWindowBounds(args: {
   rangeStart?: number;
   rangeEndExclusive?: number;
@@ -328,8 +322,7 @@ export async function listBookingLineDocsByBooking(
     .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
     .order(order)
     .take(limit + 1);
-  const truncated = raw.length > limit;
-  const rows = truncated ? raw.slice(0, limit) : raw;
+  const { rows, truncated } = sliceLookaheadPage(raw, limit);
   return {
     rows:
       args.organizationId === undefined
@@ -386,8 +379,7 @@ export async function listBookingLineDocsByOrgWindow(
     })
     .order(order)
     .take(limit + 1);
-  const truncated = raw.length > limit;
-  return { rows: truncated ? raw.slice(0, limit) : raw, truncated };
+  return sliceLookaheadPage(raw, limit);
 }
 
 /** Arguments for {@link listBookingLineDocsByResourceWindow}. */
@@ -437,8 +429,7 @@ export async function listBookingLineDocsByResourceWindow(
     })
     .order(order)
     .take(limit + 1);
-  const truncated = raw.length > limit;
-  const rows = truncated ? raw.slice(0, limit) : raw;
+  const { rows, truncated } = sliceLookaheadPage(raw, limit);
   return {
     rows: rows.filter((line) => line.organizationId === args.organizationId),
     truncated,
@@ -508,6 +499,11 @@ export async function listActiveBookingLinesForResourceWindow(
   return { rows, truncated: scan.truncated };
 }
 
+type ReschedulableLine = Pick<
+  Doc<"bookingLines">,
+  "_id" | "organizationId" | "bookingId" | "startsAt" | "endsAt" | "unitName"
+>;
+
 /** Arguments for {@link moveBookingLinesForOccurrenceReschedule}. */
 export interface MoveBookingLinesForOccurrenceRescheduleArgs {
   organizationId: Id<"organizations">;
@@ -518,21 +514,146 @@ export interface MoveBookingLinesForOccurrenceRescheduleArgs {
   /** Explicit line ids to move (e.g. lines already validated by caller). */
   lineIds?: ReadonlyArray<Id<"bookingLines">>;
   /** Explicit pre-loaded line docs to move (same-org active occurrence lines). */
-  movingLines?: ReadonlyArray<
-    Pick<
-      Doc<"bookingLines">,
-      | "_id"
-      | "organizationId"
-      | "bookingId"
-      | "startsAt"
-      | "endsAt"
-      | "unitName"
-    >
-  >;
+  movingLines?: ReadonlyArray<ReschedulableLine>;
   /** Resolve linked active-booking lines matching the previous window. */
   occurrenceId?: Id<"occurrences">;
   previousStartsAt?: number;
   previousEndsAt?: number;
+}
+
+function validateExplicitMovingLines(
+  organizationId: Id<"organizations">,
+  lines: ReadonlyArray<ReschedulableLine>,
+): Array<ReschedulableLine> {
+  for (const line of lines) {
+    if (line.organizationId !== organizationId) {
+      throw new ConvexError("Booking line not found in this organization");
+    }
+  }
+  return [...lines];
+}
+
+async function loadRescheduleLinesByIds(
+  ctx: WriteCtx,
+  organizationId: Id<"organizations">,
+  lineIds: ReadonlyArray<Id<"bookingLines">>,
+): Promise<Array<ReschedulableLine>> {
+  const resolved: Array<ReschedulableLine> = [];
+  for (const lineId of lineIds) {
+    const line = await ctx.db.get("bookingLines", lineId);
+    if (!line || line.organizationId !== organizationId) {
+      throw new ConvexError("Booking line not found in this organization");
+    }
+    resolved.push(line);
+  }
+  return resolved;
+}
+
+async function loadOccurrenceRescheduleLines(
+  ctx: WriteCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    occurrenceId: Id<"occurrences">;
+    previousStartsAt: number;
+    previousEndsAt: number;
+  },
+): Promise<Array<ReschedulableLine>> {
+  const resolved: Array<ReschedulableLine> = [];
+  const bookingsScan = await listBookingDocsByOccurrence(ctx, {
+    occurrenceId: args.occurrenceId,
+    organizationId: args.organizationId,
+    limit: MAX_CAPACITY_WINDOWS,
+  });
+  if (bookingsScan.truncated) {
+    throw new ConvexError(
+      "Too many linked bookings to validate this occurrence update",
+    );
+  }
+  for (const booking of bookingsScan.rows) {
+    if (booking.status === "cancelled" || booking.status === "rejected") {
+      continue;
+    }
+    const linesScan = await listBookingLineDocsByBooking(ctx, {
+      bookingId: booking._id,
+      organizationId: args.organizationId,
+      limit: MAX_CAPACITY_WINDOWS,
+    });
+    if (linesScan.truncated) {
+      throw new ConvexError(
+        "Too many linked booking lines to validate this occurrence update",
+      );
+    }
+    for (const line of linesScan.rows) {
+      if (
+        line.startsAt === args.previousStartsAt &&
+        line.endsAt === args.previousEndsAt
+      ) {
+        resolved.push(line);
+      }
+    }
+  }
+  return resolved;
+}
+
+async function resolveRescheduleMovingLines(
+  ctx: WriteCtx,
+  args: MoveBookingLinesForOccurrenceRescheduleArgs,
+): Promise<Array<ReschedulableLine>> {
+  if (args.movingLines && args.movingLines.length > 0) {
+    return validateExplicitMovingLines(args.organizationId, args.movingLines);
+  }
+  if (args.lineIds && args.lineIds.length > 0) {
+    return await loadRescheduleLinesByIds(
+      ctx,
+      args.organizationId,
+      args.lineIds,
+    );
+  }
+  if (
+    args.occurrenceId !== undefined &&
+    args.previousStartsAt !== undefined &&
+    args.previousEndsAt !== undefined
+  ) {
+    return await loadOccurrenceRescheduleLines(ctx, {
+      organizationId: args.organizationId,
+      occurrenceId: args.occurrenceId,
+      previousStartsAt: args.previousStartsAt,
+      previousEndsAt: args.previousEndsAt,
+    });
+  }
+  return [];
+}
+
+function dedupeRescheduleLines(
+  lines: ReadonlyArray<ReschedulableLine>,
+): Array<ReschedulableLine> {
+  const seen = new Set<Id<"bookingLines">>();
+  const deduped: Array<ReschedulableLine> = [];
+  for (const line of lines) {
+    if (seen.has(line._id)) continue;
+    seen.add(line._id);
+    deduped.push(line);
+  }
+  return deduped;
+}
+
+async function patchRescheduleLines(
+  ctx: WriteCtx,
+  moving: ReadonlyArray<ReschedulableLine>,
+  startsAt: number,
+  endsAt: number,
+): Promise<Array<Id<"bookingLines">>> {
+  const durationMinutes = (endsAt - startsAt) / 60_000;
+  const movedLineIds: Array<Id<"bookingLines">> = [];
+  for (const line of moving) {
+    await ctx.db.patch("bookingLines", line._id, {
+      startsAt,
+      endsAt,
+      durationMinutes,
+    });
+    movedLineIds.push(line._id);
+  }
+  return movedLineIds;
 }
 
 /**
@@ -550,103 +671,20 @@ export async function moveBookingLinesForOccurrenceReschedule(
   args: MoveBookingLinesForOccurrenceRescheduleArgs,
 ): Promise<{ movedLineIds: Array<Id<"bookingLines">>; movedCount: number }> {
   assertLineWindow(args.startsAt, args.endsAt);
-  const resolved: Array<
-    Pick<
-      Doc<"bookingLines">,
-      | "_id"
-      | "organizationId"
-      | "bookingId"
-      | "startsAt"
-      | "endsAt"
-      | "unitName"
-    >
-  > = [];
-  if (args.movingLines && args.movingLines.length > 0) {
-    for (const line of args.movingLines) {
-      if (line.organizationId !== args.organizationId) {
-        throw new ConvexError("Booking line not found in this organization");
-      }
-      resolved.push(line);
-    }
-  } else if (args.lineIds && args.lineIds.length > 0) {
-    for (const lineId of args.lineIds) {
-      const line = await ctx.db.get("bookingLines", lineId);
-      if (!line || line.organizationId !== args.organizationId) {
-        throw new ConvexError("Booking line not found in this organization");
-      }
-      resolved.push(line);
-    }
-  } else if (
-    args.occurrenceId !== undefined &&
-    args.previousStartsAt !== undefined &&
-    args.previousEndsAt !== undefined
-  ) {
-    const bookingsScan = await listBookingDocsByOccurrence(ctx, {
-      occurrenceId: args.occurrenceId,
-      organizationId: args.organizationId,
-      limit: MAX_CAPACITY_WINDOWS,
-    });
-    if (bookingsScan.truncated) {
-      throw new ConvexError(
-        "Too many linked bookings to validate this occurrence update",
-      );
-    }
-    for (const booking of bookingsScan.rows) {
-      if (booking.status === "cancelled" || booking.status === "rejected") {
-        continue;
-      }
-      const linesScan = await listBookingLineDocsByBooking(ctx, {
-        bookingId: booking._id,
-        organizationId: args.organizationId,
-        limit: MAX_CAPACITY_WINDOWS,
-      });
-      if (linesScan.truncated) {
-        throw new ConvexError(
-          "Too many linked booking lines to validate this occurrence update",
-        );
-      }
-      for (const line of linesScan.rows) {
-        if (
-          line.startsAt === args.previousStartsAt &&
-          line.endsAt === args.previousEndsAt
-        ) {
-          resolved.push(line);
-        }
-      }
-    }
-  }
-  const seen = new Set<Id<"bookingLines">>();
-  const moving: Array<
-    Pick<
-      Doc<"bookingLines">,
-      | "_id"
-      | "organizationId"
-      | "bookingId"
-      | "startsAt"
-      | "endsAt"
-      | "unitName"
-    >
-  > = [];
-  for (const line of resolved) {
-    if (seen.has(line._id)) continue;
-    seen.add(line._id);
-    moving.push(line);
-  }
+  const moving = dedupeRescheduleLines(
+    await resolveRescheduleMovingLines(ctx, args),
+  );
   if (moving.some((line) => line.unitName !== "unit")) {
     throw new ConvexError(
       "Cannot reschedule an occurrence with linked time-based bookings",
     );
   }
-  const durationMinutes = (args.endsAt - args.startsAt) / 60_000;
-  const movedLineIds: Array<Id<"bookingLines">> = [];
-  for (const line of moving) {
-    await ctx.db.patch("bookingLines", line._id, {
-      startsAt: args.startsAt,
-      endsAt: args.endsAt,
-      durationMinutes,
-    });
-    movedLineIds.push(line._id);
-  }
+  const movedLineIds = await patchRescheduleLines(
+    ctx,
+    moving,
+    args.startsAt,
+    args.endsAt,
+  );
   return { movedLineIds, movedCount: movedLineIds.length };
 }
 
@@ -677,16 +715,11 @@ export async function listBookingMaterialsByOrgMaterial(
         .eq("materialId", args.materialId),
     )
     .take(limit + 1);
-  const truncated = raw.length > limit;
-  return { rows: truncated ? raw.slice(0, limit) : raw, truncated };
+  return sliceLookaheadPage(raw, limit);
 }
 
 /** Alias for {@link listBookingMaterialsByOrgMaterial}. */
 export const listBookingMaterialDocsByOrgMaterial =
-  listBookingMaterialsByOrgMaterial;
-
-/** Alias for {@link listBookingMaterialsByOrgMaterial}. */
-export const listBookingMaterialDocsByMaterial =
   listBookingMaterialsByOrgMaterial;
 
 function assertBookingLinesEditable(booking: Doc<"bookings">): void {
@@ -707,33 +740,6 @@ function requirePositiveQuantity(value: number): number {
     throw new ConvexError("Booking line quantity must be a positive integer");
   }
   return value;
-}
-
-function requireNonNegativeInt(value: number, field: string): number {
-  try {
-    return assertCents(value, field);
-  } catch (e) {
-    throw new ConvexError(e instanceof Error ? e.message : String(e));
-  }
-}
-
-function assertLineWindow(startsAt: number, endsAt: number): void {
-  if (
-    !Number.isSafeInteger(startsAt) ||
-    !Number.isSafeInteger(endsAt) ||
-    Math.abs(startsAt) > MAX_DATE_MS ||
-    Math.abs(endsAt) > MAX_DATE_MS
-  ) {
-    throw new ConvexError(
-      "startsAt and endsAt must be epoch-ms safe integers within Date range",
-    );
-  }
-  if (endsAt <= startsAt) {
-    throw new ConvexError("End time must be after start time.");
-  }
-  if (endsAt - startsAt > MAX_LINE_DURATION_MS) {
-    throw new ConvexError("Booking line duration must not exceed 31 days");
-  }
 }
 
 function assertNotPast(startsAt: number, allowPastBooking?: boolean): void {
@@ -850,16 +856,18 @@ async function validateResourceForLine(
       throw new ConvexError("Resource is not available for this service.");
     }
   }
-  const existingLines = await ctx.db
+  const existingLineRows = await ctx.db
     .query("bookingLines")
     .withIndex("by_resource_start", (q) =>
       q
         .eq("resourceId", resource._id)
-        .gte("startsAt", args.startsAt - 32 * DAY_MS)
+        .gte("startsAt", args.startsAt - 32 * MS_PER_DAY)
         .lt("startsAt", args.endsAt),
     )
     .take(MAX_CAPACITY_WINDOWS + 1);
-  if (existingLines.length > MAX_CAPACITY_WINDOWS) {
+  const { rows: existingLines, truncated: existingLinesTruncated } =
+    sliceLookaheadPage(existingLineRows, MAX_CAPACITY_WINDOWS);
+  if (existingLinesTruncated) {
     throw new ConvexError(
       "Too many resource bookings to validate capacity for this window",
     );
@@ -935,7 +943,7 @@ async function validateResourceForLine(
   }
   const occurrenceScan = await listOccurrenceDocsByOrgWindow(ctx, {
     organizationId: args.organizationId,
-    rangeStart: args.startsAt - 32 * DAY_MS,
+    rangeStart: args.startsAt - 32 * MS_PER_DAY,
     rangeEndExclusive: args.endsAt,
     limit: MAX_CAPACITY_WINDOWS,
   });
@@ -989,22 +997,6 @@ function lineKind(line: Doc<"bookingLines">): "flat" | "time" {
   return line.unitName !== "unit" || line.rateCents > 0 ? "time" : "flat";
 }
 
-function safeMoneyCall<T>(fn: () => T): T {
-  try {
-    return fn();
-  } catch (e) {
-    throw new ConvexError(e instanceof Error ? e.message : String(e));
-  }
-}
-
-function safeMulCents(a: number, b: number, label: string): number {
-  return safeMoneyCall(() => safeMulMoney(a, b, label));
-}
-
-function safeAddCents(a: number, b: number, label: string): number {
-  return safeMoneyCall(() => safeAddMoney(a, b, label));
-}
-
 /**
  * Re-throw a streamed aggregate overflow with this module's established
  * message (callers/tests match on it); all other errors pass through.
@@ -1040,15 +1032,12 @@ async function committedPaymentNetCents(
   }
 }
 
-async function reservedIntentCents(
+async function reservedIntentCentsForBooking(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
 ): Promise<number> {
-  // Streamed reservation sum: terminal/expired intent history of any size
-  // is skipped in batches instead of failing closed at the listing cap.
-  // Only unexpired requiresAction rows in the booking's organization count.
   try {
-    return await sumReservedIntentCentsByBooking(ctx, {
+    return await loadReservedIntentCents(ctx, {
       bookingId: booking._id,
       organizationId: booking.organizationId,
       now: Date.now(),
@@ -1081,7 +1070,7 @@ async function recomputeBookingTotal(
     throw new ConvexError("Booking total exceeds safe integer range");
   }
   const committed = await committedPaymentNetCents(ctx, booking);
-  const reserved = await reservedIntentCents(ctx, booking);
+  const reserved = await reservedIntentCentsForBooking(ctx, booking);
   let floor = Math.max(booking.totalPaidCents, committed);
   if (reserved > 0) {
     floor = Math.max(
@@ -1195,14 +1184,14 @@ export async function addBookingLine(
     setupFeeCents =
       booking.fulfillmentMode === "self-service"
         ? 0
-        : requireNonNegativeInt(terms.setupFeeCents, "setupFeeCents");
+        : requireSafeCents(terms.setupFeeCents, "setupFeeCents");
     timeCostCents = timeCostCentsFor({
       rateCents,
       unitName,
       durationMs,
     });
   } else {
-    setupFeeCents = requireNonNegativeInt(
+    setupFeeCents = requireSafeCents(
       flatAmountForSelection(priceBook),
       "amountCents",
     );
@@ -1260,15 +1249,7 @@ export async function updateBookingLine(
 ): Promise<BookingLineResult> {
   const booking = await loadBooking(ctx, args.bookingId, args.organizationId);
   assertBookingLinesEditable(booking);
-  const line = await ctx.db.get("bookingLines", args.lineId);
-  if (
-    !line ||
-    line.organizationId !== args.organizationId ||
-    line.bookingId !== booking._id
-  ) {
-    throw new ConvexError("Booking line not found for this booking");
-  }
-  assertEditablePricedLine(line);
+  const line = await loadEditableBookingLine(ctx, booking, args.lineId);
   const quantity = requirePositiveQuantity(line.quantity);
   const nextStartsAt = args.startsAt ?? line.startsAt;
   const nextEndsAt = args.endsAt ?? line.endsAt;
@@ -1318,19 +1299,7 @@ export async function updateBookingLine(
     args.resourceId === undefined
       ? line.resourceId
       : (args.resourceId ?? undefined);
-  if (nextResourceId && resourceChanged) {
-    await validateResourceForLine(ctx, {
-      organizationId: args.organizationId,
-      bookingId: booking._id,
-      bookingOccurrenceId: booking.occurrenceId,
-      eventTypeId: booking.eventTypeId,
-      resourceId: nextResourceId,
-      startsAt: nextStartsAt,
-      endsAt: nextEndsAt,
-      quantity: line.quantity,
-      excludeLineId: line._id,
-    });
-  } else if (nextResourceId && windowChanged) {
+  if (nextResourceId && (resourceChanged || windowChanged)) {
     await validateResourceForLine(ctx, {
       organizationId: args.organizationId,
       bookingId: booking._id,
@@ -1345,7 +1314,7 @@ export async function updateBookingLine(
   }
   const durationMs = nextEndsAt - nextStartsAt;
   const durationMinutes = durationMs / 60_000;
-  let setupFeeCents = line.setupFeeCents;
+  const setupFeeCents = line.setupFeeCents;
   let timeCostCents = line.timeCostCents;
   const materialCostCents = line.materialCostCents;
   if (windowChanged) {
@@ -1356,12 +1325,11 @@ export async function updateBookingLine(
         unitName: line.unitName,
         durationMs,
       });
-      timeCostCents = requireNonNegativeInt(
+      timeCostCents = requireSafeCents(
         safeMulCents(perUnitTime, quantity, "timeCostCents"),
         "timeCostCents",
       );
     }
-    setupFeeCents = line.setupFeeCents;
   }
   const lineTotalCents = safeAddCents(
     safeAddCents(setupFeeCents, timeCostCents, "lineTotalCents"),
@@ -1398,6 +1366,231 @@ export async function updateBookingLine(
   return { ...fresh, lineId: fresh._id };
 }
 
+interface NewMaterialRow {
+  materialId: Id<"catalogMaterials">;
+  quantityMilli: number;
+  unitPriceCents: number;
+  costPerUnitCents: number | undefined;
+  lineCostCents: number;
+}
+
+interface ManualPricingTerms {
+  setupFeeCents: number;
+  rateCents: number;
+  unitName: string;
+  timeCostCents: number;
+}
+
+function computeManualPricingTerms(
+  args: UpdateBookingLinePricingArgs,
+  line: Doc<"bookingLines">,
+  quantity: number,
+): ManualPricingTerms {
+  const perUnitSetupFeeCents = requireSafeCents(
+    args.setupFeeCents,
+    "setupFeeCents",
+  );
+  const setupFeeCents = requireSafeCents(
+    safeMulCents(perUnitSetupFeeCents, quantity, "setupFeeCents"),
+    "setupFeeCents",
+  );
+  const inputRateCents = requireSafeCents(args.rateCents, "rateCents");
+  const durationMs = line.endsAt - line.startsAt;
+  if (lineKind(line) === "flat") {
+    if (args.unitName !== "unit") {
+      throw new ConvexError("Flat booking lines cannot use a time unit");
+    }
+    if (inputRateCents !== 0) {
+      throw new ConvexError("Flat booking lines cannot have a time rate");
+    }
+    return { setupFeeCents, rateCents: 0, unitName: "unit", timeCostCents: 0 };
+  }
+  const unitName = args.unitName;
+  const perUnitTimeCostCents = timeCostCentsFor({
+    rateCents: inputRateCents,
+    unitName,
+    durationMs,
+  });
+  const timeCostCents = requireSafeCents(
+    safeMulCents(perUnitTimeCostCents, quantity, "timeCostCents"),
+    "timeCostCents",
+  );
+  return { setupFeeCents, rateCents: inputRateCents, unitName, timeCostCents };
+}
+
+async function loadBoundedLineMaterials(
+  ctx: Pick<MutationCtx, "db">,
+  lineId: Id<"bookingLines">,
+  overflowMessage: string,
+): Promise<Array<Doc<"bookingMaterials">>> {
+  return assertBoundedRows(
+    await ctx.db
+      .query("bookingMaterials")
+      .withIndex("by_line", (q) => q.eq("bookingLineId", lineId))
+      .take(MAX_BOOKING_CHILD_ROWS + 1),
+    MAX_BOOKING_CHILD_ROWS,
+    overflowMessage,
+  );
+}
+
+function sumMaterialQuantities(
+  rows: ReadonlyArray<
+    Pick<Doc<"bookingMaterials">, "materialId" | "quantityMilli">
+  >,
+): Map<Id<"catalogMaterials">, number> {
+  const quantities = new Map<Id<"catalogMaterials">, number>();
+  for (const row of rows) {
+    quantities.set(
+      row.materialId,
+      (quantities.get(row.materialId) ?? 0) + row.quantityMilli,
+    );
+  }
+  return quantities;
+}
+
+async function buildNewMaterialRows(
+  ctx: WriteCtx,
+  organizationId: Id<"organizations">,
+  materialsUsed: ReadonlyArray<{
+    materialId: Id<"catalogMaterials">;
+    quantityMilli: number;
+  }>,
+): Promise<{
+  rows: Array<NewMaterialRow>;
+  distinctCount: number;
+  materialCostCents: number;
+}> {
+  const distinctCount = assertDistinctLineMaterialsWithinCap(materialsUsed);
+  const seen = new Set<Id<"catalogMaterials">>();
+  const rows: Array<NewMaterialRow> = [];
+  let materialTotal = 0;
+  for (const entry of materialsUsed) {
+    if (seen.has(entry.materialId)) {
+      throw new ConvexError("Duplicate material in materialsUsed");
+    }
+    seen.add(entry.materialId);
+    const quantityMilli = requireSafeCents(
+      entry.quantityMilli,
+      "quantityMilli",
+    );
+    const material = await getMaterialById(ctx, {
+      organizationId,
+      materialId: entry.materialId,
+    });
+    if (!material) {
+      throw new ConvexError("Material not found in this organization");
+    }
+    const unitPriceCents = requireSafeCents(
+      material.unitPriceCents ?? 0,
+      "unitPriceCents",
+    );
+    const product = safeMulCents(
+      unitPriceCents,
+      quantityMilli,
+      "material cost",
+    );
+    const lineCostCents = safeMoneyCall(() =>
+      mulDivRoundHalfUp(product, 1, 1000),
+    );
+    if (!Number.isSafeInteger(lineCostCents) || lineCostCents < 0) {
+      throw new ConvexError("lineCostCents exceeds safe integer range");
+    }
+    materialTotal = safeAddCents(
+      materialTotal,
+      lineCostCents,
+      "materialCostCents",
+    );
+    rows.push({
+      materialId: material._id,
+      quantityMilli,
+      unitPriceCents,
+      costPerUnitCents: material.costPerUnitCents,
+      lineCostCents,
+    });
+  }
+  return {
+    rows,
+    distinctCount,
+    materialCostCents: requireSafeCents(materialTotal, "materialCostCents"),
+  };
+}
+
+function buildNewQuantitiesMap(
+  newRows: ReadonlyArray<NewMaterialRow> | null,
+  oldQuantities: ReadonlyMap<Id<"catalogMaterials">, number>,
+): Map<Id<"catalogMaterials">, number> {
+  const quantities = new Map<Id<"catalogMaterials">, number>();
+  if (newRows) {
+    for (const row of newRows) {
+      quantities.set(row.materialId, row.quantityMilli);
+    }
+  } else {
+    for (const [id, quantity] of oldQuantities) {
+      quantities.set(id, quantity);
+    }
+  }
+  return quantities;
+}
+
+function materialQuantitiesChanged(
+  oldQuantities: ReadonlyMap<Id<"catalogMaterials">, number>,
+  newQuantities: ReadonlyMap<Id<"catalogMaterials">, number>,
+): boolean {
+  if (oldQuantities.size !== newQuantities.size) return true;
+  for (const [id, oldQuantity] of oldQuantities) {
+    if (newQuantities.get(id) !== oldQuantity) return true;
+  }
+  return false;
+}
+
+async function adjustAllocatedMaterialDeltas(
+  ctx: WriteCtx,
+  booking: Doc<"bookings">,
+  oldQuantities: ReadonlyMap<Id<"catalogMaterials">, number>,
+  newQuantities: ReadonlyMap<Id<"catalogMaterials">, number>,
+  actorProfileId: Id<"userProfile">,
+): Promise<void> {
+  const allMaterialIds = new Set<Id<"catalogMaterials">>([
+    ...oldQuantities.keys(),
+    ...newQuantities.keys(),
+  ]);
+  for (const materialId of allMaterialIds) {
+    await adjustAllocatedMaterial(
+      ctx,
+      booking,
+      materialId,
+      oldQuantities.get(materialId) ?? 0,
+      newQuantities.get(materialId) ?? 0,
+      actorProfileId,
+    );
+  }
+}
+
+async function replaceLineMaterialRows(
+  ctx: WriteCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    lineId: Id<"bookingLines">;
+    existingMaterials: ReadonlyArray<Doc<"bookingMaterials">>;
+    newRows: ReadonlyArray<NewMaterialRow>;
+  },
+): Promise<void> {
+  for (const row of args.existingMaterials) {
+    await ctx.db.delete("bookingMaterials", row._id);
+  }
+  for (const row of args.newRows) {
+    await ctx.db.insert("bookingMaterials", {
+      organizationId: args.organizationId,
+      bookingLineId: args.lineId,
+      materialId: row.materialId,
+      quantityMilli: row.quantityMilli,
+      unitPriceCents: row.unitPriceCents,
+      costPerUnitCents: row.costPerUnitCents,
+      lineCostCents: row.lineCostCents,
+    });
+  }
+}
+
 /**
  * Manually reprice a booking line (staff operation): validates flat/time
  * unit and rate constraints, rounds costs via the verified kernel, computes
@@ -1412,75 +1605,15 @@ export async function updateBookingLinePricing(
 ): Promise<UpdateBookingLinePricingResult> {
   const booking = await loadBooking(ctx, args.bookingId, args.organizationId);
   assertBookingLinesEditable(booking);
-  const line = await ctx.db.get("bookingLines", args.lineId);
-  if (
-    !line ||
-    line.organizationId !== args.organizationId ||
-    line.bookingId !== booking._id
-  ) {
-    throw new ConvexError("Booking line not found for this booking");
-  }
-  assertEditablePricedLine(line);
+  const line = await loadEditableBookingLine(ctx, booking, args.lineId);
   const quantity = requirePositiveQuantity(line.quantity);
-  const perUnitSetupFeeCents = requireNonNegativeInt(
-    args.setupFeeCents,
-    "setupFeeCents",
-  );
-  const setupFeeCents = requireNonNegativeInt(
-    safeMulCents(perUnitSetupFeeCents, quantity, "setupFeeCents"),
-    "setupFeeCents",
-  );
-  const inputRateCents = requireNonNegativeInt(args.rateCents, "rateCents");
-  const durationMs = line.endsAt - line.startsAt;
-  const kind = lineKind(line);
-  let rateCents: number;
-  let unitName: string;
-  let timeCostCents: number;
-  if (kind === "flat") {
-    if (args.unitName !== "unit") {
-      throw new ConvexError("Flat booking lines cannot use a time unit");
-    }
-    if (inputRateCents !== 0) {
-      throw new ConvexError("Flat booking lines cannot have a time rate");
-    }
-    rateCents = 0;
-    unitName = "unit";
-    timeCostCents = 0;
-  } else {
-    rateCents = inputRateCents;
-    unitName = args.unitName;
-    const perUnitTimeCostCents = timeCostCentsFor({
-      rateCents,
-      unitName,
-      durationMs,
-    });
-    timeCostCents = requireNonNegativeInt(
-      safeMulCents(perUnitTimeCostCents, quantity, "timeCostCents"),
-      "timeCostCents",
-    );
-  }
-  const existingMaterials = assertBoundedRows(
-    await ctx.db
-      .query("bookingMaterials")
-      .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
-      .take(MAX_BOOKING_CHILD_ROWS + 1),
-    MAX_BOOKING_CHILD_ROWS,
+  const terms = computeManualPricingTerms(args, line, quantity);
+  const existingMaterials = await loadBoundedLineMaterials(
+    ctx,
+    line._id,
     "Booking materials for line pricing",
   );
-  interface NewMaterialRow {
-    materialId: Id<"catalogMaterials">;
-    quantityMilli: number;
-    unitPriceCents: number;
-    costPerUnitCents: number | undefined;
-    lineCostCents: number;
-  }
-  const oldQuantities = new Map<Id<"catalogMaterials">, number>();
-  for (const row of existingMaterials) {
-    oldQuantities.set(
-      row.materialId,
-      (oldQuantities.get(row.materialId) ?? 0) + row.quantityMilli,
-    );
-  }
+  const oldQuantities = sumMaterialQuantities(existingMaterials);
   let materialCostCents = existingMaterials.reduce(
     (sum, row) => safeAddCents(sum, row.lineCostCents, "materialCostCents"),
     0,
@@ -1488,60 +1621,14 @@ export async function updateBookingLinePricing(
   let newRows: Array<NewMaterialRow> | null = null;
   let distinctNewMaterialCount: number | null = null;
   if (args.materialsUsed !== undefined) {
-    distinctNewMaterialCount = assertDistinctLineMaterialsWithinCap(
+    const built = await buildNewMaterialRows(
+      ctx,
+      args.organizationId,
       args.materialsUsed,
     );
-    const seen = new Set<Id<"catalogMaterials">>();
-    newRows = [];
-    let materialTotal = 0;
-    for (const entry of args.materialsUsed) {
-      if (seen.has(entry.materialId)) {
-        throw new ConvexError("Duplicate material in materialsUsed");
-      }
-      seen.add(entry.materialId);
-      const quantityMilli = requireNonNegativeInt(
-        entry.quantityMilli,
-        "quantityMilli",
-      );
-      const material = await getMaterialById(ctx, {
-        organizationId: args.organizationId,
-        materialId: entry.materialId,
-      });
-      if (!material) {
-        throw new ConvexError("Material not found in this organization");
-      }
-      const unitPriceCents = requireNonNegativeInt(
-        material.unitPriceCents ?? 0,
-        "unitPriceCents",
-      );
-      const product = safeMulCents(
-        unitPriceCents,
-        quantityMilli,
-        "material cost",
-      );
-      const lineCostCents = safeMoneyCall(() =>
-        mulDivRoundHalfUp(product, 1, 1000),
-      );
-      if (!Number.isSafeInteger(lineCostCents) || lineCostCents < 0) {
-        throw new ConvexError("lineCostCents exceeds safe integer range");
-      }
-      materialTotal = safeAddCents(
-        materialTotal,
-        lineCostCents,
-        "materialCostCents",
-      );
-      newRows.push({
-        materialId: material._id,
-        quantityMilli,
-        unitPriceCents,
-        costPerUnitCents: material.costPerUnitCents,
-        lineCostCents,
-      });
-    }
-    materialCostCents = requireNonNegativeInt(
-      materialTotal,
-      "materialCostCents",
-    );
+    newRows = built.rows;
+    distinctNewMaterialCount = built.distinctCount;
+    materialCostCents = built.materialCostCents;
   }
   if (newRows !== null && distinctNewMaterialCount !== null) {
     // Whole-booking material cap, checked before any stock delta, delete, or
@@ -1557,77 +1644,41 @@ export async function updateBookingLinePricing(
       );
     }
   }
-  const newQuantities = new Map<Id<"catalogMaterials">, number>();
-  if (newRows) {
-    for (const row of newRows) {
-      newQuantities.set(row.materialId, row.quantityMilli);
-    }
-  } else {
-    for (const [id, quantity] of oldQuantities) {
-      newQuantities.set(id, quantity);
-    }
-  }
+  const newQuantities = buildNewQuantitiesMap(newRows, oldQuantities);
   const materialsChanged =
-    newRows !== null &&
-    (() => {
-      const oldKeys = [...oldQuantities.keys()];
-      const newKeys = [...newQuantities.keys()];
-      if (oldKeys.length !== newKeys.length) return true;
-      return oldKeys.some(
-        (id) =>
-          !newQuantities.has(id) ||
-          oldQuantities.get(id) !== newQuantities.get(id),
-      );
-    })();
+    newRows !== null && materialQuantitiesChanged(oldQuantities, newQuantities);
   if (booking.stockConsumed && materialsChanged) {
     throw new ConvexError(
       "Cannot change materials after stock has been consumed",
     );
   }
   if (materialsChanged && booking.stockAllocated && !booking.stockConsumed) {
-    const allMaterialIds = new Set<Id<"catalogMaterials">>([
-      ...oldQuantities.keys(),
-      ...newQuantities.keys(),
-    ]);
-    for (const materialId of allMaterialIds) {
-      const oldQty = oldQuantities.get(materialId) ?? 0;
-      const newQty = newQuantities.get(materialId) ?? 0;
-      await adjustAllocatedMaterial(
-        ctx,
-        booking,
-        materialId,
-        oldQty,
-        newQty,
-        args.actorProfileId,
-      );
-    }
+    await adjustAllocatedMaterialDeltas(
+      ctx,
+      booking,
+      oldQuantities,
+      newQuantities,
+      args.actorProfileId,
+    );
   }
   const lineTotalCents = safeAddCents(
-    safeAddCents(setupFeeCents, timeCostCents, "lineTotalCents"),
+    safeAddCents(terms.setupFeeCents, terms.timeCostCents, "lineTotalCents"),
     materialCostCents,
     "lineTotalCents",
   );
   if (newRows) {
-    for (const row of existingMaterials) {
-      await ctx.db.delete("bookingMaterials", row._id);
-    }
-    for (const row of newRows) {
-      await ctx.db.insert("bookingMaterials", {
-        organizationId: args.organizationId,
-        bookingLineId: line._id,
-        materialId: row.materialId,
-        quantityMilli: row.quantityMilli,
-        unitPriceCents: row.unitPriceCents,
-        costPerUnitCents: row.costPerUnitCents,
-        lineCostCents: row.lineCostCents,
-      });
-    }
+    await replaceLineMaterialRows(ctx, {
+      organizationId: args.organizationId,
+      lineId: line._id,
+      existingMaterials,
+      newRows,
+    });
   }
   await ctx.db.patch("bookingLines", line._id, {
-    setupFeeCents,
-    rateCents,
-    unitName,
-    timeCostCents,
+    setupFeeCents: terms.setupFeeCents,
+    rateCents: terms.rateCents,
+    unitName: terms.unitName,
+    timeCostCents: terms.timeCostCents,
     materialCostCents,
     lineTotalCents,
   });
@@ -1642,12 +1693,9 @@ export async function updateBookingLinePricing(
   });
   const fresh = await ctx.db.get("bookingLines", line._id);
   if (!fresh) throw new ConvexError("Booking line vanished");
-  const freshMaterials = assertBoundedRows(
-    await ctx.db
-      .query("bookingMaterials")
-      .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
-      .take(MAX_BOOKING_CHILD_ROWS + 1),
-    MAX_BOOKING_CHILD_ROWS,
+  const freshMaterials = await loadBoundedLineMaterials(
+    ctx,
+    line._id,
     "Booking materials for line pricing result",
   );
   return {
@@ -1670,15 +1718,7 @@ export async function deleteBookingLine(
 ): Promise<DeleteBookingLineResult> {
   const booking = await loadBooking(ctx, args.bookingId, args.organizationId);
   assertBookingLinesEditable(booking);
-  const line = await ctx.db.get("bookingLines", args.lineId);
-  if (
-    !line ||
-    line.organizationId !== args.organizationId ||
-    line.bookingId !== booking._id
-  ) {
-    throw new ConvexError("Booking line not found for this booking");
-  }
-  assertEditablePricedLine(line);
+  const line = await loadEditableBookingLine(ctx, booking, args.lineId);
   const occupancyRows = await listOccupancyRowsForSourceLine(ctx, {
     organizationId: args.organizationId,
     bookingId: booking._id,

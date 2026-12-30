@@ -3,6 +3,8 @@ import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import { applyStockDelta } from "../convex/catalog/materials";
 import { toKernelBook } from "../convex/catalog/priceBooks";
+import { listMaterialDocsPage } from "../convex/catalog/service/materials";
+import { encodeCursorTimeFields } from "../convex/lib/pagination";
 import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
 import {
   flushScheduledFunctions,
@@ -1479,6 +1481,72 @@ describe("Catalog review: resources and materials", () => {
         referenceId: "",
       }),
     ).rejects.toThrow(/referenceId/);
+  });
+
+  test("regression: legacy category/creationTime/id material page cursor is accepted and validated", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await createOrg(ctx, "Legacy Material Cursor Lab");
+    const seeded = await ctx.t.run(async (c) => {
+      const first = await c.db.insert("catalogMaterials", {
+        organizationId,
+        name: "Legacy Acrylic",
+        category: "Acrylic",
+        unit: "sheet",
+        currentStockMilli: 0,
+      });
+      const second = await c.db.insert("catalogMaterials", {
+        organizationId,
+        name: "Legacy Resin",
+        category: "Resin",
+        unit: "kg",
+        currentStockMilli: 0,
+      });
+      const firstDoc = await c.db.get("catalogMaterials", first);
+      if (!firstDoc) throw new Error("missing first material");
+      return { firstDoc, second };
+    });
+    const legacyCursor = JSON.stringify({
+      category: seeded.firstDoc.category,
+      ...encodeCursorTimeFields(seeded.firstDoc._creationTime),
+      id: seeded.firstDoc._id,
+    });
+    const page = await ctx.t.run((c) =>
+      listMaterialDocsPage(c, {
+        organizationId,
+        limit: 1,
+        cursor: legacyCursor,
+      }),
+    );
+    expect(page.rows.map((row) => row._id)).toEqual([seeded.second]);
+    expect(page.truncated).toBe(false);
+
+    await expect(
+      ctx.t.run((c) =>
+        listMaterialDocsPage(c, {
+          organizationId,
+          limit: 1,
+          cursor: JSON.stringify({
+            category: seeded.firstDoc.category,
+            creationTime: seeded.firstDoc._creationTime,
+            id: "forged-material-id",
+          }),
+        }),
+      ),
+    ).rejects.toThrow(/Invalid material page cursor/);
+    await expect(
+      ctx.t.run((c) =>
+        listMaterialDocsPage(c, {
+          organizationId,
+          limit: 1,
+          cursor: JSON.stringify({
+            category: seeded.firstDoc.category,
+            creationTime: seeded.firstDoc._creationTime,
+            id: seeded.firstDoc._id,
+            extra: true,
+          }),
+        }),
+      ),
+    ).rejects.toThrow(/Invalid material page cursor/);
   });
 
   test("adjustStock is rate limited", async () => {

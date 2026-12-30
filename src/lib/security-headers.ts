@@ -172,8 +172,8 @@ export function buildSecurityHeaders(
 
 /**
  * Build a stack-aligned Content-Security-Policy tailored to TanStack Start,
- * React 19, next-themes, Radix UI / Recharts / GSAP, Google Fonts, Convex
- * realtime + file storage (images & video), and PostHog telemetry.
+ * React 19, next-themes, Radix UI, Google Fonts, Convex realtime + file
+ * storage (images & video), and PostHog telemetry.
  */
 export function buildContentSecurityPolicy(
   options: ContentSecurityPolicyOptions,
@@ -194,9 +194,9 @@ export function buildContentSecurityPolicy(
     "'strict-dynamic'",
   ]);
 
-  // Radix UI positioning, Calendar timeline slots, Recharts, and GSAP rely on
-  // inline style attributes; keep script-src strictly nonce-gated while
-  // allowing inline styles and Google Fonts stylesheets.
+  // Radix UI positioning and calendar timeline slots rely on inline style
+  // attributes; keep script-src strictly nonce-gated while allowing inline
+  // styles and Google Fonts stylesheets.
   const styleSrc = uniqueTokens([
     "'self'",
     "'unsafe-inline'",

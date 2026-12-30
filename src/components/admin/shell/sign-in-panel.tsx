@@ -22,6 +22,12 @@ import {
 import { Input } from "@/components/ui/input";
 import { authClient } from "@/lib/auth-client";
 
+function errorMessageFrom(caught: unknown, fallback: string): string {
+  return caught instanceof Error && caught.message.trim() !== ""
+    ? caught.message
+    : fallback;
+}
+
 export function SignInPanel({ reason }: { reason?: string }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -43,11 +49,7 @@ export function SignInPanel({ reason }: { reason?: string }) {
       }
       window.location.reload();
     } catch (caught) {
-      setError(
-        caught instanceof Error
-          ? caught.message
-          : "Sign-in failed. Please try again.",
-      );
+      setError(errorMessageFrom(caught, "Sign-in failed. Please try again."));
     } finally {
       setBusy(null);
     }
@@ -68,9 +70,7 @@ export function SignInPanel({ reason }: { reason?: string }) {
       }
     } catch (caught) {
       setError(
-        caught instanceof Error
-          ? caught.message
-          : "Google sign-in failed. Please try again.",
+        errorMessageFrom(caught, "Google sign-in failed. Please try again."),
       );
     } finally {
       setBusy(null);

@@ -1,5 +1,6 @@
 // Pure media helpers: magic-byte MIME sniffing (never trust client claims)
 // and moderation-result aggregation policy.
+import { isRecord } from "./primitives";
 
 /** Maximum prefix inspected by `sniffMimeType` for text/SVG/OOXML markers. */
 export const MEDIA_SNIFF_WINDOW_BYTES = 64 * 1024;
@@ -200,8 +201,8 @@ function zipEntryNames(bytes: Uint8Array): Set<string> {
     let name = "";
     let printable = true;
     for (let index = nameStart; index < nameEnd; index += 1) {
-      const byte = bytes[index] as number;
-      if (byte < 0x20 || byte > 0x7e) {
+      const byte = bytes[index];
+      if (byte === undefined || byte < 0x20 || byte > 0x7e) {
         printable = false;
         break;
       }
@@ -269,6 +270,61 @@ const ISO_BMFF_BRANDS: Readonly<Record<string, string>> = {
   MSNV: "video/mp4",
 };
 
+function detectZipMime(bytes: Uint8Array): string {
+  // OOXML containers keep part names in plaintext local-file headers.
+  const names = zipEntryNames(bytes);
+  if (names.has("word/document.xml")) {
+    return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+  }
+  if (names.has("xl/workbook.xml")) {
+    return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+  }
+  if (names.has("ppt/presentation.xml")) {
+    return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+  }
+  if (names.has("3D/3dmodel.model")) {
+    return "application/vnd.ms-3mfdocument";
+  }
+  return "application/zip";
+}
+
+function detectTextMime(bytes: Uint8Array): string | null {
+  if (bytes.length === 0) return null;
+  // Text formats: printable ASCII/UTF-8 (tabs/newlines allowed), no NULs.
+  // Validate the bounded window once; invalid UTF-8 anywhere in the window is
+  // binary (never retry with a shorter prefix). The only permitted trimming is
+  // an incomplete UTF-8 sequence split by the 64 KiB sample boundary.
+  const decodeLength = clippedUtf8Length(bytes);
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(
+      bytes.subarray(0, decodeLength),
+    );
+  } catch {
+    return null;
+  }
+  if (!isPrintableText(text)) return null;
+  if (isSvgDocument(text)) return "image/svg+xml";
+  const trimmed = text.replace(/^\uFEFF/, "").trimStart();
+  if (looksLikeJsonStart(trimmed)) {
+    return "application/json";
+  }
+  if (trimmed.startsWith("ISO-10303-21")) {
+    const next = trimmed.charAt("ISO-10303-21".length);
+    if (
+      next === "" ||
+      next === ";" ||
+      next === " " ||
+      next === "\t" ||
+      next === "\n" ||
+      next === "\r"
+    ) {
+      return "application/step";
+    }
+  }
+  return "text/plain";
+}
+
 /** Detect common formats from magic bytes. Returns null when unrecognized. */
 export function sniffMimeType(bytes: Uint8Array): string | null {
   if (
@@ -292,29 +348,15 @@ export function sniffMimeType(bytes: Uint8Array): string | null {
     return "image/webp";
   if (bytes.length >= 5 && asciiAt(bytes, "%PDF-", 0)) return "application/pdf";
   if (bytes.length >= 4 && startsWith(bytes, [0x50, 0x4b, 0x03, 0x04])) {
-    // OOXML containers keep part names in plaintext local-file headers.
-    const names = zipEntryNames(bytes);
-    if (names.has("word/document.xml")) {
-      return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-    }
-    if (names.has("xl/workbook.xml")) {
-      return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
-    }
-    if (names.has("ppt/presentation.xml")) {
-      return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
-    }
-    if (names.has("3D/3dmodel.model")) {
-      return "application/vnd.ms-3mfdocument";
-    }
-    return "application/zip";
+    return detectZipMime(bytes);
   }
   if (bytes.length >= 12 && asciiAt(bytes, "ftyp", 4)) {
     // ISO-BMFF major brand at offset 8 discriminates AVIF/HEIF/QuickTime/MP4.
     const brand = String.fromCharCode(
-      bytes[8] as number,
-      bytes[9] as number,
-      bytes[10] as number,
-      bytes[11] as number,
+      bytes[8] ?? 0,
+      bytes[9] ?? 0,
+      bytes[10] ?? 0,
+      bytes[11] ?? 0,
     );
     return ISO_BMFF_BRANDS[brand] ?? null;
   }
@@ -326,60 +368,21 @@ export function sniffMimeType(bytes: Uint8Array): string | null {
   ) {
     return "audio/mpeg";
   }
-  // Text formats: printable ASCII/UTF-8 (tabs/newlines allowed), no NULs.
-  // Validate the bounded window once; invalid UTF-8 anywhere in the window is
-  // binary (never retry with a shorter prefix). The only permitted trimming is
-  // an incomplete UTF-8 sequence split by the 64 KiB sample boundary.
-  if (bytes.length > 0) {
-    const decodeLength = clippedUtf8Length(bytes);
-    let text: string;
-    try {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(
-        bytes.subarray(0, decodeLength),
-      );
-    } catch {
-      return null;
-    }
-    if (isPrintableText(text)) {
-      if (isSvgDocument(text)) return "image/svg+xml";
-      const trimmed = text.replace(/^\uFEFF/, "").trimStart();
-      if (looksLikeJsonStart(trimmed)) {
-        return "application/json";
-      }
-      if (trimmed.startsWith("ISO-10303-21")) {
-        const next = trimmed.charAt("ISO-10303-21".length);
-        if (
-          next === "" ||
-          next === ";" ||
-          next === " " ||
-          next === "\t" ||
-          next === "\n" ||
-          next === "\r"
-        ) {
-          return "application/step";
-        }
-      }
-      return "text/plain";
-    }
-  }
-  return null;
+  return detectTextMime(bytes);
 }
 
-export interface ModerationItemResult {
+export interface ModerationResult {
   flagged: boolean;
   categories: string[];
 }
 
-export interface ModerationAggregation {
-  flagged: boolean;
-  categories: string[];
-}
+export type ModerationItemResult = ModerationResult;
+export type ModerationAggregation = ModerationResult;
 
 /**
  * Aggregate per-item moderation results. Policy: flagged iff ANY item is
  * flagged (optionally restricted to `onlyCategories`); categories are the
- * sorted union of contributing labels. This is the spec-level fix for the
- * old results[0]-only bug.
+ * sorted union of contributing labels.
  */
 export function aggregateModerationResults(
   results: ModerationItemResult[],
@@ -398,6 +401,49 @@ export function aggregateModerationResults(
     if (r.flagged) for (const c of relevant) categories.add(c);
   }
   return { flagged, categories: [...categories].sort() };
+}
+
+function assertModerationCategories(
+  categories: unknown,
+  flagged: boolean,
+  index: number,
+): void {
+  if (!isRecord(categories)) {
+    throw new Error(
+      `Moderation result ${index} is malformed: categories must be an object`,
+    );
+  }
+  // Fail closed on any non-boolean category verdict; provider payloads
+  // are untrusted and numeric/null/string values must not be silently
+  // treated as "not flagged". Check every own property, not just
+  // enumerable keys.
+  for (const categoryKey of Object.getOwnPropertyNames(categories)) {
+    const categoryValue = categories[categoryKey];
+    if (typeof categoryValue !== "boolean") {
+      throw new Error(
+        `Moderation result ${index} is malformed: category ${categoryKey} must be boolean`,
+      );
+    }
+    if (!flagged && categoryValue) {
+      throw new Error(
+        `Moderation result ${index} is malformed: flagged is false but category ${categoryKey} is true`,
+      );
+    }
+  }
+}
+
+function assertModerationResultEntry(entry: unknown, index: number): void {
+  if (!isRecord(entry)) {
+    throw new Error(`Moderation result ${index} is malformed`);
+  }
+  if (typeof entry.flagged !== "boolean") {
+    throw new Error(
+      `Moderation result ${index} is malformed: flagged must be boolean`,
+    );
+  }
+  if (entry.categories !== undefined) {
+    assertModerationCategories(entry.categories, entry.flagged, index);
+  }
 }
 
 /**
@@ -427,44 +473,7 @@ export function assertModerationResultsComplete(
   }
   for (let index = 0; index < results.length; index += 1) {
     const entry: unknown = results[index];
-    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
-      throw new Error(`Moderation result ${index} is malformed`);
-    }
-    const candidate = entry as { flagged?: unknown; categories?: unknown };
-    if (typeof candidate.flagged !== "boolean") {
-      throw new Error(
-        `Moderation result ${index} is malformed: flagged must be boolean`,
-      );
-    }
-    if (candidate.categories !== undefined) {
-      if (
-        typeof candidate.categories !== "object" ||
-        candidate.categories === null ||
-        Array.isArray(candidate.categories)
-      ) {
-        throw new Error(
-          `Moderation result ${index} is malformed: categories must be an object`,
-        );
-      }
-      // Fail closed on any non-boolean category verdict; provider payloads
-      // are untrusted and numeric/null/string values must not be silently
-      // treated as "not flagged". Check every own property, not just
-      // enumerable keys.
-      const categoryRecord = candidate.categories as Record<string, unknown>;
-      for (const categoryKey of Object.getOwnPropertyNames(categoryRecord)) {
-        const categoryValue = categoryRecord[categoryKey];
-        if (typeof categoryValue !== "boolean") {
-          throw new Error(
-            `Moderation result ${index} is malformed: category ${categoryKey} must be boolean`,
-          );
-        }
-        if (!candidate.flagged && categoryValue) {
-          throw new Error(
-            `Moderation result ${index} is malformed: flagged is false but category ${categoryKey} is true`,
-          );
-        }
-      }
-    }
+    assertModerationResultEntry(entry, index);
   }
 }
 

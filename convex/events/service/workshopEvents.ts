@@ -17,6 +17,11 @@ import { listBookingDocsByOccurrence } from "../../bookings/service";
 import { getMaterialById, getResourceById } from "../../catalog/service";
 import { getConversationLocatorForEntity } from "../../comms/service";
 import { getProfileById } from "../../identity/service";
+import {
+  assertEpochMs,
+  compareStrings,
+  MAX_DATE_MS,
+} from "../../lib/invariants";
 import { isModerationVisible } from "../../lib/moderationState";
 import { getSafeProfilePicUrl } from "../../lib/profileHelpers";
 
@@ -27,11 +32,25 @@ const SPAN_LOOKBACK_MS = 24 * 60 * 60 * 1000;
 const MAX_BOOKINGS_PER_OCCURRENCE = 500;
 const MAX_REGISTRATIONS_PER_OCCURRENCE = 500;
 const MAX_RETURNED = 50;
-const MAX_DATE_MS = 8_640_000_000_000_000;
 const TERMINAL_BOOKING_STATUSES = new Set(["cancelled", "rejected"]);
 const TERMINAL_REGISTRATION_STATUSES = new Set(["cancelled", "noShow"]);
 
 type ReadCtx = Pick<QueryCtx, "db" | "storage">;
+type WorkshopStatus = "upcoming" | "past" | "all";
+type NamedCatalogRef<TId extends string> = { _id: TId; name: string };
+type ResourceResolver = (
+  resourceId: Id<"catalogResources">,
+) => Promise<NamedCatalogRef<Id<"catalogResources">> | null>;
+type MaterialResolver = (
+  materialId: Id<"catalogMaterials">,
+) => Promise<NamedCatalogRef<Id<"catalogMaterials">> | null>;
+type ProfilePfpResolver = (
+  profile: Doc<"userProfile">,
+) => Promise<string | null>;
+type BookingConversationResolver = (bookingId: Id<"bookings">) => Promise<{
+  conversationId: Id<"commsConversations"> | null;
+  threadId: Id<"commsThreads"> | null;
+}>;
 
 /** Attendee row in a workshop schedule view (booking or direct registration). */
 export interface WorkshopAttendee {
@@ -91,7 +110,316 @@ export interface ListWorkshopEventsArgs {
   viewerIsStaff: boolean;
   serviceId?: Id<"eventTypes">;
   startTime?: number;
-  status?: "upcoming" | "past" | "all";
+  status?: WorkshopStatus;
+}
+
+type WorkshopViewerArgs = {
+  organizationId: Id<"organizations">;
+  viewerProfileId: Id<"userProfile">;
+  viewerIsStaff: boolean;
+};
+
+interface OccurrenceAttendeeData {
+  attendees: Array<WorkshopAttendee>;
+  statusBreakdown: Record<string, number>;
+  cancelledCount: number;
+  registrationCount: number;
+}
+
+function assertWorkshopStartTime(startTime: number | undefined): void {
+  if (startTime === undefined) return;
+  try {
+    assertEpochMs(startTime, "startTime");
+  } catch {
+    throw new ConvexError(
+      "startTime must be a finite safe-integer epoch-ms timestamp within Date range",
+    );
+  }
+}
+
+function loadCached<TKey, TInput, TValue>(
+  cache: Map<TKey, TValue>,
+  keyOf: (input: TInput) => TKey,
+  loader: (input: TInput) => Promise<TValue>,
+): (input: TInput) => Promise<TValue> {
+  return async (input) => {
+    const key = keyOf(input);
+    const cached = cache.get(key);
+    if (cached !== undefined) return cached;
+    const value = await loader(input);
+    cache.set(key, value);
+    return value;
+  };
+}
+
+async function collectOccurrenceRows(
+  ctx: ReadCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    todayStart: number;
+    status: WorkshopStatus;
+  },
+): Promise<Array<Doc<"occurrences">>> {
+  const occurrenceRows: Array<Doc<"occurrences">> = [];
+  if (args.status === "upcoming" || args.status === "all") {
+    occurrenceRows.push(
+      ...(await ctx.db
+        .query("occurrences")
+        .withIndex("by_org_start", (q) =>
+          q
+            .eq("organizationId", args.organizationId)
+            .gte("startsAt", args.todayStart),
+        )
+        .order("asc")
+        .take(MAX_OCCURRENCE_SCAN)),
+    );
+  }
+  if (args.status === "upcoming") {
+    // Span-over-midnight lookback (upcoming-only mode has no past scan to
+    // surface still-running rows): occurrences starting in the 24h before
+    // todayStart whose endsAt > todayStart are current/upcoming. Bounded
+    // separately so yesterday's rows cannot crowd out future rows; the
+    // classifier below drops lookback rows that already ended.
+    // In "all"/"past" modes the past scan below already covers this window.
+    occurrenceRows.push(
+      ...(await ctx.db
+        .query("occurrences")
+        .withIndex("by_org_start", (q) =>
+          q
+            .eq("organizationId", args.organizationId)
+            .gte("startsAt", args.todayStart - SPAN_LOOKBACK_MS)
+            .lt("startsAt", args.todayStart),
+        )
+        .order("asc")
+        .take(MAX_OCCURRENCE_SCAN)),
+    );
+  }
+  if (args.status === "past" || args.status === "all") {
+    occurrenceRows.push(
+      ...(await ctx.db
+        .query("occurrences")
+        .withIndex("by_org_start", (q) =>
+          q
+            .eq("organizationId", args.organizationId)
+            .lt("startsAt", args.todayStart),
+        )
+        .order("desc")
+        .take(MAX_OCCURRENCE_SCAN)),
+    );
+  }
+  return occurrenceRows;
+}
+
+function classifyUpcomingPast(
+  occurrence: Doc<"occurrences">,
+  todayStart: number,
+  status: WorkshopStatus,
+): "upcoming" | "past" | null {
+  // Span-over-midnight: a still-running occurrence (endsAt > todayStart,
+  // even when it started before today) is upcoming/current, never past.
+  // The requested status filter is honored: past-only queries exclude
+  // still-running rows entirely, upcoming-only queries exclude rows that
+  // already ended in the lookback window.
+  if (occurrence.endsAt > todayStart) {
+    return status === "past" ? null : "upcoming";
+  }
+  return status === "all" || status === "past" ? "past" : null;
+}
+
+async function buildAttendeesForOccurrence(
+  ctx: ReadCtx,
+  args: WorkshopViewerArgs & {
+    occurrence: Doc<"occurrences">;
+    conversationForBooking: BookingConversationResolver;
+    profilePfp: ProfilePfpResolver;
+  },
+): Promise<OccurrenceAttendeeData> {
+  const { occurrence, organizationId, viewerProfileId, viewerIsStaff } = args;
+  const isStaffTier = viewerIsStaff;
+  const allBookings = (
+    await listBookingDocsByOccurrence(ctx, {
+      occurrenceId: occurrence._id,
+      organizationId,
+      limit: MAX_BOOKINGS_PER_OCCURRENCE,
+    })
+  ).rows;
+  const visibleBookings = isStaffTier
+    ? allBookings
+    : allBookings.filter(
+        (booking) => booking.participantProfileId === viewerProfileId,
+      );
+  const activeBookings = visibleBookings.filter(
+    (booking) => !TERMINAL_BOOKING_STATUSES.has(booking.status),
+  );
+  const allRegistrations = await ctx.db
+    .query("registrations")
+    .withIndex("by_occurrence_status", (q) =>
+      q.eq("occurrenceId", occurrence._id),
+    )
+    .take(MAX_REGISTRATIONS_PER_OCCURRENCE);
+  const visibleRegistrations = allRegistrations.filter(
+    (registration) =>
+      registration.organizationId === organizationId &&
+      (isStaffTier || registration.participantProfileId === viewerProfileId),
+  );
+  // A registration linked to an active booking is represented by that
+  // booking attendee row; only direct registrations add their own rows.
+  const directRegistrations = visibleRegistrations.filter(
+    (registration) =>
+      !visibleBookings.some(
+        (booking) =>
+          booking.participantProfileId === registration.participantProfileId &&
+          (!TERMINAL_BOOKING_STATUSES.has(booking.status) ||
+            registration.status === "cancelled"),
+      ),
+  );
+  const activeDirectRegistrations = directRegistrations.filter(
+    (registration) => !TERMINAL_REGISTRATION_STATUSES.has(registration.status),
+  );
+  const breakdownMap = new Map<string, number>();
+  for (const booking of visibleBookings) {
+    breakdownMap.set(
+      booking.status,
+      (breakdownMap.get(booking.status) ?? 0) + 1,
+    );
+  }
+  for (const registration of directRegistrations) {
+    breakdownMap.set(
+      registration.status,
+      (breakdownMap.get(registration.status) ?? 0) + 1,
+    );
+  }
+  const statusBreakdown: Record<string, number> = {};
+  const sortedBreakdown = [...breakdownMap.entries()].sort(([a], [b]) =>
+    compareStrings(a, b),
+  );
+  for (const [statusKey, count] of sortedBreakdown) {
+    statusBreakdown[statusKey] = count;
+  }
+  const cancelledCount =
+    visibleBookings.filter((booking) =>
+      TERMINAL_BOOKING_STATUSES.has(booking.status),
+    ).length +
+    directRegistrations.filter(
+      (registration) => registration.status === "cancelled",
+    ).length;
+
+  const attendees: Array<WorkshopAttendee> = [];
+  for (const booking of activeBookings) {
+    const profile = await getProfileById(ctx, booking.participantProfileId);
+    if (!profile) continue;
+    const showEmail =
+      isStaffTier || booking.participantProfileId === viewerProfileId;
+    const conversation = await args.conversationForBooking(booking._id);
+    const linkedRegistration =
+      visibleRegistrations.find(
+        (registration) =>
+          registration.participantProfileId === booking.participantProfileId &&
+          registration.status !== "cancelled",
+      ) ??
+      visibleRegistrations.find(
+        (registration) =>
+          registration.participantProfileId === booking.participantProfileId,
+      );
+    attendees.push({
+      projectId: booking._id,
+      bookingId: booking._id,
+      registrationId: linkedRegistration?._id ?? null,
+      userId: booking.participantProfileId,
+      name: profile.name,
+      email: showEmail ? profile.email : null,
+      status: booking.status,
+      pfpUrl: await args.profilePfp(profile),
+      createdAt: booking.createdAt ?? booking._creationTime,
+      roomId: conversation.conversationId,
+      threadId: conversation.threadId,
+      conversationId: conversation.conversationId,
+    });
+  }
+  for (const registration of activeDirectRegistrations) {
+    const profile = await getProfileById(
+      ctx,
+      registration.participantProfileId,
+    );
+    if (!profile) continue;
+    const showEmail =
+      isStaffTier || registration.participantProfileId === viewerProfileId;
+    attendees.push({
+      projectId: null,
+      bookingId: null,
+      registrationId: registration._id,
+      userId: registration.participantProfileId,
+      name: profile.name,
+      email: showEmail ? profile.email : null,
+      status: registration.status,
+      pfpUrl: await args.profilePfp(profile),
+      createdAt: registration._creationTime,
+      roomId: null,
+      threadId: null,
+      conversationId: null,
+    });
+  }
+  attendees.sort(
+    (a, b) =>
+      a.createdAt - b.createdAt ||
+      compareStrings(
+        a.bookingId ?? a.registrationId ?? "",
+        b.bookingId ?? b.registrationId ?? "",
+      ),
+  );
+  return {
+    attendees,
+    statusBreakdown,
+    cancelledCount,
+    registrationCount: activeBookings.length + activeDirectRegistrations.length,
+  };
+}
+
+async function buildWorkshopEventView(args: {
+  occurrence: Doc<"occurrences">;
+  eventType: Doc<"eventTypes">;
+  organizationTimeZone: string;
+  attendeeData: OccurrenceAttendeeData;
+  resolveResource: ResourceResolver;
+  resolveMaterial: MaterialResolver;
+}): Promise<WorkshopEventView | null> {
+  const { occurrence, eventType, attendeeData } = args;
+  const resources: Array<NamedCatalogRef<Id<"catalogResources">>> = [];
+  for (const resourceId of new Set(occurrence.resourceIds)) {
+    const resolved = await args.resolveResource(resourceId);
+    if (resolved) resources.push(resolved);
+  }
+  const availableMaterials: Array<NamedCatalogRef<Id<"catalogMaterials">>> = [];
+  for (const materialId of new Set(occurrence.materialIds)) {
+    const resolved = await args.resolveMaterial(materialId);
+    if (resolved) availableMaterials.push(resolved);
+  }
+  let dayStart: number;
+  try {
+    dayStart = zonedDayBounds(
+      args.organizationTimeZone,
+      occurrence.startsAt,
+    ).startMs;
+  } catch {
+    return null;
+  }
+  return {
+    sessionId: occurrence._id,
+    serviceId: eventType._id,
+    serviceName: eventType.name,
+    serviceSlug: eventType.slug,
+    date: dayStart,
+    startTime: occurrence.startsAt,
+    endTime: occurrence.endsAt,
+    maxSlots: occurrence.capacity,
+    usedSlots: occurrence.registeredCount,
+    registrationCount: attendeeData.registrationCount,
+    cancelledCount: attendeeData.cancelledCount,
+    statusBreakdown: attendeeData.statusBreakdown,
+    resources,
+    availableMaterials,
+    attendees: attendeeData.attendees,
+  };
 }
 
 /**
@@ -114,123 +442,67 @@ export async function listWorkshopEventsForViewer(
   upcoming: Array<WorkshopEventView>;
   past: Array<WorkshopEventView>;
 }> {
-  if (
-    args.startTime !== undefined &&
-    (!Number.isSafeInteger(args.startTime) ||
-      Math.abs(args.startTime) > MAX_DATE_MS)
-  ) {
-    throw new ConvexError(
-      "startTime must be a finite safe-integer epoch-ms timestamp within Date range",
-    );
-  }
+  assertWorkshopStartTime(args.startTime);
   const organizationId = args.organizationId;
   const organizationTimeZone = args.organizationTimeZone;
   const viewerProfileId = args.viewerProfileId;
-  const status = args.status ?? "upcoming";
+  const status: WorkshopStatus = args.status ?? "upcoming";
   const isStaffTier = args.viewerIsStaff;
   const now = Date.now();
   const todayStart = zonedDayBounds(organizationTimeZone, now).startMs;
 
-  const occurrenceRows: Array<Doc<"occurrences">> = [];
-  if (status === "upcoming" || status === "all") {
-    occurrenceRows.push(
-      ...(await ctx.db
-        .query("occurrences")
-        .withIndex("by_org_start", (q) =>
-          q.eq("organizationId", organizationId).gte("startsAt", todayStart),
-        )
-        .order("asc")
-        .take(MAX_OCCURRENCE_SCAN)),
-    );
-  }
-  if (status === "upcoming") {
-    // Span-over-midnight lookback (upcoming-only mode has no past scan to
-    // surface still-running rows): occurrences starting in the 24h before
-    // todayStart whose endsAt > todayStart are current/upcoming. Bounded
-    // separately so yesterday's rows cannot crowd out future rows; the
-    // classification below drops lookback rows that already ended.
-    // In "all"/"past" modes the past scan below already covers this window.
-    occurrenceRows.push(
-      ...(await ctx.db
-        .query("occurrences")
-        .withIndex("by_org_start", (q) =>
-          q
-            .eq("organizationId", organizationId)
-            .gte("startsAt", todayStart - SPAN_LOOKBACK_MS)
-            .lt("startsAt", todayStart),
-        )
-        .order("asc")
-        .take(MAX_OCCURRENCE_SCAN)),
-    );
-  }
-  if (status === "past" || status === "all") {
-    occurrenceRows.push(
-      ...(await ctx.db
-        .query("occurrences")
-        .withIndex("by_org_start", (q) =>
-          q.eq("organizationId", organizationId).lt("startsAt", todayStart),
-        )
-        .order("desc")
-        .take(MAX_OCCURRENCE_SCAN)),
-    );
-  }
+  const occurrenceRows = await collectOccurrenceRows(ctx, {
+    organizationId,
+    todayStart,
+    status,
+  });
 
   const eventTypeCache = new Map<Id<"eventTypes">, Doc<"eventTypes"> | null>();
-  const loadEventType = async (eventTypeId: Id<"eventTypes">) => {
-    if (eventTypeCache.has(eventTypeId)) {
-      return eventTypeCache.get(eventTypeId) ?? null;
-    }
-    const doc = await ctx.db.get("eventTypes", eventTypeId);
-    eventTypeCache.set(eventTypeId, doc);
-    return doc;
-  };
+  const loadEventType = loadCached(
+    eventTypeCache,
+    (eventTypeId: Id<"eventTypes">) => eventTypeId,
+    (eventTypeId) => ctx.db.get("eventTypes", eventTypeId),
+  );
   const resourceCache = new Map<
     Id<"catalogResources">,
-    { _id: Id<"catalogResources">; name: string } | null
+    NamedCatalogRef<Id<"catalogResources">> | null
   >();
-  const resolveResource = async (resourceId: Id<"catalogResources">) => {
-    if (resourceCache.has(resourceId)) {
-      return resourceCache.get(resourceId) ?? null;
-    }
-    const doc = await getResourceById(ctx, {
-      organizationId,
-      resourceId,
-    });
-    const value =
-      doc && (isStaffTier || isModerationVisible(doc.moderationStatus))
+  const resolveResource = loadCached(
+    resourceCache,
+    (resourceId: Id<"catalogResources">) => resourceId,
+    async (resourceId) => {
+      const doc = await getResourceById(ctx, {
+        organizationId,
+        resourceId,
+      });
+      return doc && (isStaffTier || isModerationVisible(doc.moderationStatus))
         ? { _id: doc._id, name: doc.name }
         : null;
-    resourceCache.set(resourceId, value);
-    return value;
-  };
+    },
+  );
   const materialCache = new Map<
     Id<"catalogMaterials">,
-    { _id: Id<"catalogMaterials">; name: string } | null
+    NamedCatalogRef<Id<"catalogMaterials">> | null
   >();
-  const resolveMaterial = async (materialId: Id<"catalogMaterials">) => {
-    if (materialCache.has(materialId)) {
-      return materialCache.get(materialId) ?? null;
-    }
-    const doc = await getMaterialById(ctx, {
-      organizationId,
-      materialId,
-    });
-    const value =
-      doc && (isStaffTier || isModerationVisible(doc.moderationStatus))
+  const resolveMaterial = loadCached(
+    materialCache,
+    (materialId: Id<"catalogMaterials">) => materialId,
+    async (materialId) => {
+      const doc = await getMaterialById(ctx, {
+        organizationId,
+        materialId,
+      });
+      return doc && (isStaffTier || isModerationVisible(doc.moderationStatus))
         ? { _id: doc._id, name: doc.name }
         : null;
-    materialCache.set(materialId, value);
-    return value;
-  };
+    },
+  );
   const profilePfpCache = new Map<Id<"userProfile">, string | null>();
-  const profilePfp = async (profile: Doc<"userProfile">) => {
-    if (profilePfpCache.has(profile._id)) {
-      return profilePfpCache.get(profile._id) ?? null;
-    }
-    const url = await getSafeProfilePicUrl(ctx, profile.profilePic);
-    profilePfpCache.set(profile._id, url);
-    return url;
-  };
+  const profilePfp = loadCached(
+    profilePfpCache,
+    (profile: Doc<"userProfile">) => profile._id,
+    async (profile) => await getSafeProfilePicUrl(ctx, profile.profilePic),
+  );
   const conversationCache = new Map<
     Id<"bookings">,
     {
@@ -238,21 +510,21 @@ export async function listWorkshopEventsForViewer(
       threadId: Id<"commsThreads"> | null;
     }
   >();
-  const conversationForBooking = async (bookingId: Id<"bookings">) => {
-    const cached = conversationCache.get(bookingId);
-    if (cached) return cached;
-    const locator = await getConversationLocatorForEntity(ctx, {
-      organizationId,
-      linkedType: "booking",
-      linkedId: String(bookingId),
-    });
-    const value = {
-      conversationId: locator?.conversationId ?? null,
-      threadId: locator?.threadId ?? null,
-    };
-    conversationCache.set(bookingId, value);
-    return value;
-  };
+  const conversationForBooking = loadCached(
+    conversationCache,
+    (bookingId: Id<"bookings">) => bookingId,
+    async (bookingId) => {
+      const locator = await getConversationLocatorForEntity(ctx, {
+        organizationId,
+        linkedType: "booking",
+        linkedId: String(bookingId),
+      });
+      return {
+        conversationId: locator?.conversationId ?? null,
+        threadId: locator?.threadId ?? null,
+      };
+    },
+  );
 
   const upcoming: Array<WorkshopEventView> = [];
   const past: Array<WorkshopEventView> = [];
@@ -270,211 +542,44 @@ export async function listWorkshopEventsForViewer(
     }
     const eventType = await loadEventType(occurrence.eventTypeId);
     if (!eventType || eventType.organizationId !== organizationId) continue;
-    if (!isStaffTier) {
-      if (
-        eventType.status !== "active" ||
+    if (
+      !isStaffTier &&
+      (eventType.status !== "active" ||
         eventType.visibility === "private" ||
-        !isModerationVisible(eventType.moderationStatus)
-      ) {
-        continue;
-      }
-    }
-
-    const allBookings = (
-      await listBookingDocsByOccurrence(ctx, {
-        occurrenceId: occurrence._id,
-        organizationId,
-        limit: MAX_BOOKINGS_PER_OCCURRENCE,
-      })
-    ).rows;
-    const visibleBookings = isStaffTier
-      ? allBookings
-      : allBookings.filter(
-          (booking) => booking.participantProfileId === viewerProfileId,
-        );
-    const activeBookings = visibleBookings.filter(
-      (booking) => !TERMINAL_BOOKING_STATUSES.has(booking.status),
-    );
-    const allRegistrations = await ctx.db
-      .query("registrations")
-      .withIndex("by_occurrence_status", (q) =>
-        q.eq("occurrenceId", occurrence._id),
-      )
-      .take(MAX_REGISTRATIONS_PER_OCCURRENCE);
-    const visibleRegistrations = allRegistrations.filter(
-      (registration) =>
-        registration.organizationId === organizationId &&
-        (isStaffTier || registration.participantProfileId === viewerProfileId),
-    );
-    // A registration linked to an active booking is represented by that
-    // booking attendee row; only direct registrations add their own rows.
-    const directRegistrations = visibleRegistrations.filter(
-      (registration) =>
-        !visibleBookings.some(
-          (booking) =>
-            booking.participantProfileId ===
-              registration.participantProfileId &&
-            (!TERMINAL_BOOKING_STATUSES.has(booking.status) ||
-              registration.status === "cancelled"),
-        ),
-    );
-    const activeDirectRegistrations = directRegistrations.filter(
-      (registration) =>
-        !TERMINAL_REGISTRATION_STATUSES.has(registration.status),
-    );
-    const breakdownMap = new Map<string, number>();
-    for (const booking of visibleBookings) {
-      breakdownMap.set(
-        booking.status,
-        (breakdownMap.get(booking.status) ?? 0) + 1,
-      );
-    }
-    for (const registration of directRegistrations) {
-      breakdownMap.set(
-        registration.status,
-        (breakdownMap.get(registration.status) ?? 0) + 1,
-      );
-    }
-    const statusBreakdown: Record<string, number> = {};
-    for (const key of [...breakdownMap.keys()].sort()) {
-      statusBreakdown[key] = breakdownMap.get(key) as number;
-    }
-    const cancelledCount =
-      visibleBookings.filter((booking) =>
-        TERMINAL_BOOKING_STATUSES.has(booking.status),
-      ).length +
-      directRegistrations.filter(
-        (registration) => registration.status === "cancelled",
-      ).length;
-
-    const attendees: Array<WorkshopAttendee> = [];
-    for (const booking of activeBookings) {
-      const profile = await getProfileById(ctx, booking.participantProfileId);
-      if (!profile) continue;
-      const showEmail =
-        isStaffTier || booking.participantProfileId === viewerProfileId;
-      const conversation = await conversationForBooking(booking._id);
-      const linkedRegistration =
-        visibleRegistrations.find(
-          (registration) =>
-            registration.participantProfileId ===
-              booking.participantProfileId &&
-            registration.status !== "cancelled",
-        ) ??
-        visibleRegistrations.find(
-          (registration) =>
-            registration.participantProfileId === booking.participantProfileId,
-        );
-      attendees.push({
-        projectId: booking._id,
-        bookingId: booking._id,
-        registrationId: linkedRegistration?._id ?? null,
-        userId: booking.participantProfileId,
-        name: profile.name,
-        email: showEmail ? profile.email : null,
-        status: booking.status,
-        pfpUrl: await profilePfp(profile),
-        createdAt: booking.createdAt ?? booking._creationTime,
-        roomId: conversation.conversationId,
-        threadId: conversation.threadId,
-        conversationId: conversation.conversationId,
-      });
-    }
-    for (const registration of activeDirectRegistrations) {
-      const profile = await getProfileById(
-        ctx,
-        registration.participantProfileId,
-      );
-      if (!profile) continue;
-      const showEmail =
-        isStaffTier || registration.participantProfileId === viewerProfileId;
-      attendees.push({
-        projectId: null,
-        bookingId: null,
-        registrationId: registration._id,
-        userId: registration.participantProfileId,
-        name: profile.name,
-        email: showEmail ? profile.email : null,
-        status: registration.status,
-        pfpUrl: await profilePfp(profile),
-        createdAt: registration._creationTime,
-        roomId: null,
-        threadId: null,
-        conversationId: null,
-      });
-    }
-    attendees.sort(
-      (a, b) =>
-        a.createdAt - b.createdAt ||
-        (a.bookingId ?? a.registrationId ?? "").localeCompare(
-          b.bookingId ?? b.registrationId ?? "",
-        ),
-    );
-
-    const resources: Array<{
-      _id: Id<"catalogResources">;
-      name: string;
-    }> = [];
-    for (const resourceId of new Set(occurrence.resourceIds)) {
-      const resolved = await resolveResource(resourceId);
-      if (resolved) resources.push(resolved);
-    }
-    const availableMaterials: Array<{
-      _id: Id<"catalogMaterials">;
-      name: string;
-    }> = [];
-    for (const materialId of new Set(occurrence.materialIds)) {
-      const resolved = await resolveMaterial(materialId);
-      if (resolved) availableMaterials.push(resolved);
-    }
-
-    let dayStart: number;
-    try {
-      dayStart = zonedDayBounds(
-        organizationTimeZone,
-        occurrence.startsAt,
-      ).startMs;
-    } catch {
+        !isModerationVisible(eventType.moderationStatus))
+    ) {
       continue;
     }
-    const view: WorkshopEventView = {
-      sessionId: occurrence._id,
-      serviceId: eventType._id,
-      serviceName: eventType.name,
-      serviceSlug: eventType.slug,
-      date: dayStart,
-      startTime: occurrence.startsAt,
-      endTime: occurrence.endsAt,
-      maxSlots: occurrence.capacity,
-      usedSlots: occurrence.registeredCount,
-      registrationCount:
-        activeBookings.length + activeDirectRegistrations.length,
-      cancelledCount,
-      statusBreakdown,
-      resources,
-      availableMaterials,
-      attendees,
-    };
-    // Span-over-midnight: a still-running occurrence (endsAt > todayStart,
-    // even when it started before today) is upcoming/current, never past.
-    // The requested status filter is honored: past-only queries exclude
-    // still-running rows entirely, upcoming-only queries exclude rows that
-    // already ended in the lookback window.
-    const isCurrentOrUpcoming = occurrence.endsAt > todayStart;
-    if (isCurrentOrUpcoming) {
-      if (status !== "past") upcoming.push(view);
-    } else if (status === "all" || status === "past") {
-      past.push(view);
-    }
+    const bucket = classifyUpcomingPast(occurrence, todayStart, status);
+    if (bucket === null) continue;
+    const attendeeData = await buildAttendeesForOccurrence(ctx, {
+      occurrence,
+      organizationId,
+      viewerProfileId,
+      viewerIsStaff: isStaffTier,
+      conversationForBooking,
+      profilePfp,
+    });
+    const view = await buildWorkshopEventView({
+      occurrence,
+      eventType,
+      organizationTimeZone,
+      attendeeData,
+      resolveResource,
+      resolveMaterial,
+    });
+    if (!view) continue;
+    if (bucket === "upcoming") upcoming.push(view);
+    else past.push(view);
   }
 
   upcoming.sort(
     (a, b) =>
-      a.startTime - b.startTime || a.sessionId.localeCompare(b.sessionId),
+      a.startTime - b.startTime || compareStrings(a.sessionId, b.sessionId),
   );
   past.sort(
     (a, b) =>
-      b.startTime - a.startTime || a.sessionId.localeCompare(b.sessionId),
+      b.startTime - a.startTime || compareStrings(a.sessionId, b.sessionId),
   );
   return {
     upcoming: upcoming.slice(0, MAX_RETURNED),

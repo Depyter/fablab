@@ -1,4 +1,4 @@
-// Phase 5 events feedback domain service: owns eventFeedback table access and
+// Events feedback domain service: owns eventFeedback table access and
 // business rules (post-occurrence gating, attendee eligibility, one feedback
 // per participant, privacy-safe staff DTOs, org-scoped summaries, and audit).
 // Convex endpoints in ../feedback.ts stay thin authz/validator wrappers over
@@ -12,8 +12,9 @@ import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { getProfileDisplayName } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
-import { resolveScanLimit } from "../../lib/invariants";
-import { decodeJsonCursorObject } from "../../lib/pagination";
+import { resolveScanLimit, sliceLookaheadPage } from "../../lib/invariants";
+import { decodeTimeIdCursor, encodeTimeIdCursor } from "../../lib/pagination";
+import { loadOccurrenceInOrg } from "./occurrences";
 import {
   MAX_LIST_SCAN,
   MAX_OCCURRENCE_PARTICIPANT_REGS,
@@ -70,18 +71,6 @@ export interface MyFeedbackDto {
   createdAt: number;
 }
 
-async function loadOccurrence(
-  ctx: ReadCtx,
-  occurrenceId: Id<"occurrences">,
-  organizationId: Id<"organizations">,
-): Promise<Doc<"occurrences">> {
-  const occurrence = await ctx.db.get("occurrences", occurrenceId);
-  if (!occurrence || occurrence.organizationId !== organizationId) {
-    throw new ConvexError("Occurrence not found in this organization");
-  }
-  return occurrence;
-}
-
 /**
  * Submit post-event feedback for an occurrence.
  *
@@ -112,7 +101,7 @@ export async function submitFeedback(
       error instanceof Error ? error.message : "Invalid feedback",
     );
   }
-  const occurrence = await loadOccurrence(
+  const occurrence = await loadOccurrenceInOrg(
     ctx,
     args.occurrenceId,
     args.organizationId,
@@ -175,37 +164,41 @@ export async function submitFeedback(
   return { feedbackId };
 }
 
-interface FeedbackPageCursor {
-  scope: "occurrenceFeedback";
-  creationTime: number;
-  id: Id<"eventFeedback">;
+function decodeFeedbackPageCursor(
+  ctx: ReadCtx,
+  raw: string,
+): ReturnType<typeof decodeTimeIdCursor<"eventFeedback">> {
+  if (typeof ctx.db.normalizeId === "function") {
+    return decodeTimeIdCursor<"eventFeedback">(raw, {
+      label: "feedback page cursor",
+      scope: "occurrenceFeedback",
+      normalizeId: (id) => {
+        if (typeof ctx.db.normalizeId !== "function") return null;
+        return ctx.db.normalizeId("eventFeedback", id);
+      },
+    });
+  }
+  return decodeTimeIdCursor<"eventFeedback">(raw, {
+    label: "feedback page cursor",
+    scope: "occurrenceFeedback",
+  });
 }
 
-function decodeFeedbackPageCursor(raw: string): FeedbackPageCursor {
-  const obj = decodeJsonCursorObject(raw, "feedback page cursor");
-  if (
-    Object.keys(obj).length !== 3 ||
-    obj.scope !== "occurrenceFeedback" ||
-    typeof obj.creationTime !== "number" ||
-    !Number.isFinite(obj.creationTime) ||
-    typeof obj.id !== "string" ||
-    obj.id.length === 0
-  ) {
-    throw new ConvexError("Invalid feedback page cursor");
+function summarizeFeedbackRows(
+  rows: ReadonlyArray<Pick<Doc<"eventFeedback">, "rating">>,
+  maxRows: number,
+): FeedbackSummary {
+  const page = sliceLookaheadPage(rows, maxRows);
+  let totalRating = 0;
+  for (const row of page.rows) {
+    totalRating += row.rating;
   }
   return {
-    scope: "occurrenceFeedback",
-    creationTime: obj.creationTime,
-    id: obj.id as Id<"eventFeedback">,
+    count: page.rows.length,
+    averageRating:
+      page.rows.length === 0 ? null : totalRating / page.rows.length,
+    truncated: page.truncated,
   };
-}
-
-function encodeFeedbackPageCursor(row: Doc<"eventFeedback">): string {
-  return JSON.stringify({
-    scope: "occurrenceFeedback",
-    creationTime: row._creationTime,
-    id: row._id,
-  });
 }
 
 /**
@@ -221,17 +214,7 @@ async function computeOccurrenceFeedbackSummary(
     .query("eventFeedback")
     .withIndex("by_occurrence", (q) => q.eq("occurrenceId", occurrenceId))
     .take(MAX_FEEDBACK_SUMMARY_SCAN + 1);
-  const truncated = raw.length > MAX_FEEDBACK_SUMMARY_SCAN;
-  const sample = truncated ? raw.slice(0, MAX_FEEDBACK_SUMMARY_SCAN) : raw;
-  let totalRating = 0;
-  for (const row of sample) {
-    totalRating += row.rating;
-  }
-  return {
-    count: sample.length,
-    averageRating: sample.length === 0 ? null : totalRating / sample.length,
-    truncated,
-  };
+  return summarizeFeedbackRows(raw, MAX_FEEDBACK_SUMMARY_SCAN);
 }
 
 /** Arguments for `listFeedbackForOccurrencePage`. */
@@ -271,8 +254,10 @@ export async function listFeedbackForOccurrencePage(
 ): Promise<FeedbackListPageResult> {
   const limit = resolveScanLimit(args.limit, MAX_LIST_SCAN);
   const cursor =
-    args.cursor !== undefined ? decodeFeedbackPageCursor(args.cursor) : null;
-  const occurrence = await loadOccurrence(
+    args.cursor !== undefined
+      ? decodeFeedbackPageCursor(ctx, args.cursor)
+      : null;
+  const occurrence = await loadOccurrenceInOrg(
     ctx,
     args.occurrenceId,
     args.organizationId,
@@ -299,8 +284,7 @@ export async function listFeedbackForOccurrencePage(
       );
     })
     .take(limit + 1);
-  const truncated = raw.length > limit;
-  const pageRows = truncated ? raw.slice(0, limit) : raw;
+  const { rows: pageRows, truncated } = sliceLookaheadPage(raw, limit);
   const profileNameCache = new Map<Id<"userProfile">, string>();
   const out: FeedbackListRow[] = [];
   let pageTotalRating = 0;
@@ -344,7 +328,7 @@ export async function listFeedbackForOccurrencePage(
     truncated,
     hasMore: truncated,
     ...(truncated && last !== undefined
-      ? { nextCursor: encodeFeedbackPageCursor(last) }
+      ? { nextCursor: encodeTimeIdCursor(last, "occurrenceFeedback") }
       : {}),
   };
 }
@@ -381,7 +365,7 @@ export async function getFeedbackForParticipant(
     occurrenceId: Id<"occurrences">;
   },
 ): Promise<MyFeedbackDto | null> {
-  const occurrence = await loadOccurrence(
+  const occurrence = await loadOccurrenceInOrg(
     ctx,
     args.occurrenceId,
     args.organizationId,
@@ -435,13 +419,5 @@ export async function summarizeFeedbackForOrg(
     .query("eventFeedback")
     .withIndex("by_org", (q) => q.eq("organizationId", args.organizationId))
     .take(args.maxRows + 1);
-  const truncated = rows.length > args.maxRows;
-  const sample = truncated ? rows.slice(0, args.maxRows) : rows;
-  let totalRating = 0;
-  for (const row of sample) totalRating += row.rating;
-  return {
-    count: sample.length,
-    averageRating: sample.length === 0 ? null : totalRating / sample.length,
-    truncated,
-  };
+  return summarizeFeedbackRows(rows, args.maxRows);
 }

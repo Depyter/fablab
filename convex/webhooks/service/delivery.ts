@@ -1,12 +1,12 @@
-// Phase 6 webhooks delivery domain service: owns webhookDeliveries table
-// access and delivery business rules (lease-based claim with fair pending/
-// failed quotas, endpoint/org/event eligibility, pre-send authorization,
-// cancellation, result recording with backoff/dead-letter/audit, and the
-// dispatch loop with signed HTTP POST, URL validation, manual redirects,
-// bounded timeout, and sanitized errors). Convex endpoints in ../delivery.ts
-// stay thin validator/delegation wrappers over these functions; other domains
-// should call the exported cross-domain claim/record/authorize/cancel helpers
-// instead of reading or writing webhookDeliveries directly.
+// Webhooks delivery domain service: owns webhookDeliveries table access and
+// delivery business rules (lease-based claim with fair pending/failed quotas,
+// endpoint/org/event eligibility, pre-send authorization, cancellation, result
+// recording with backoff/dead-letter/audit, and the dispatch loop with signed
+// HTTP POST, URL validation, manual redirects, bounded timeout, and sanitized
+// errors). Convex endpoints in ../delivery.ts stay thin validator/delegation
+// wrappers over these functions; other domains should call the exported
+// cross-domain claim/record/authorize/cancel helpers instead of reading or
+// writing webhookDeliveries directly.
 import { ConvexError } from "convex/values";
 import { retryBackoffSeconds } from "../../../shared/notifications";
 import {
@@ -25,9 +25,14 @@ import {
   isOrganizationActive,
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
-import { MAX_DATE_MS } from "../../lib/invariants";
+import {
+  compareStrings,
+  MAX_DATE_MS,
+  resolveScanLimit,
+} from "../../lib/invariants";
 import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
 import { withAbortableTimeout } from "../../lib/providers/timeout";
+import { resolveFutureScheduleTime } from "../../lib/scheduling";
 import { truncateUtf16Safe } from "../../lib/text";
 import {
   getWebhookEndpointForDelivery,
@@ -86,13 +91,6 @@ const CLAIM_SCAN_MAX_ROWS_PER_STATUS = 10_000;
  */
 const CLAIM_LEASE_PARK_BATCH_SIZE = 1_000;
 const WEBHOOK_CONTINUATION_DELAY_MS = 1_000;
-
-function resolveFutureTimestamp(now: number, timestamp: number): number | null {
-  if (!Number.isFinite(now) || !Number.isFinite(timestamp)) return null;
-  if (now >= MAX_DATE_MS) return null;
-  const clamped = Math.min(MAX_DATE_MS, Math.trunc(timestamp));
-  return clamped > now ? clamped : null;
-}
 
 export interface ClaimedWebhookDelivery {
   _id: Id<"webhookDeliveries">;
@@ -212,16 +210,10 @@ function claimLeaseDuration(limit: number): number {
   );
 }
 
-function assertLimit(limit: number): void {
-  if (
-    !Number.isSafeInteger(limit) ||
-    limit < 1 ||
-    limit > WEBHOOK_DELIVERY_CONFIG.maxLimit
-  ) {
-    throw new ConvexError(
-      `limit must be an integer in [1, ${WEBHOOK_DELIVERY_CONFIG.maxLimit}]`,
-    );
-  }
+function resolveDeliveryLimit(limit: number | undefined): number {
+  return resolveScanLimit(limit, WEBHOOK_DELIVERY_CONFIG.maxLimit, {
+    defaultLimit: WEBHOOK_DELIVERY_CONFIG.defaultLimit,
+  });
 }
 
 function compareDue(
@@ -231,9 +223,7 @@ function compareDue(
   if (a.nextAttemptAt !== b.nextAttemptAt) {
     return a.nextAttemptAt - b.nextAttemptAt;
   }
-  if (a._id < b._id) return -1;
-  if (a._id > b._id) return 1;
-  return 0;
+  return compareStrings(a._id, b._id);
 }
 
 async function cancelDeliveryRow(
@@ -254,112 +244,180 @@ async function cancelDeliveryRow(
   });
 }
 
+interface DeliveryEligibilitySnapshot {
+  endpointId: Id<"webhookEndpoints">;
+  eventType: string;
+  url: string;
+  secret: string;
+  revision?: number;
+}
+
+type DeliveryEligibilityResult =
+  { eligible: true } | { eligible: false; reason: string };
+
 /**
- * Cross-domain service helper: claim due pending/failed `webhookDeliveries`
- * for the delivery worker (lease assignment + fair pending/failed quotas +
- * organization/endpoint/event eligibility checks, including the endpoint
- * revision captured at enqueue). Ineligible and stale-revision rows are
- * deleted with a `webhookDelivery.cancelled` audit. Other domains should
- * route through this helper instead of writing `webhookDeliveries` directly.
+ * Pure eligibility check shared by claim-time filtering and pre-send
+ * authorization. Every ineligible delivery is cancelled with the returned
+ * reason; revision mismatches always fail stale.
  */
-export async function claimDueWebhookDeliveries(
+function evaluateDeliveryEligibility(
+  delivery: Pick<
+    Doc<"webhookDeliveries">,
+    "organizationId" | "endpointId" | "eventType" | "revision"
+  >,
+  state: {
+    organizationActive: boolean;
+    organizationInactiveReason: string;
+    endpoint: WebhookEndpointForClaim | null;
+    snapshot?: DeliveryEligibilitySnapshot;
+  },
+): DeliveryEligibilityResult {
+  if (!state.organizationActive) {
+    return { eligible: false, reason: state.organizationInactiveReason };
+  }
+  const endpoint = state.endpoint;
+  if (!endpoint || endpoint.organizationId !== delivery.organizationId) {
+    return { eligible: false, reason: "Webhook endpoint not found" };
+  }
+  if (!endpoint.active) {
+    return { eligible: false, reason: "Webhook endpoint is inactive" };
+  }
+  const snapshot = state.snapshot;
+  if (snapshot !== undefined) {
+    if (
+      delivery.endpointId !== snapshot.endpointId ||
+      delivery.eventType !== snapshot.eventType ||
+      endpoint.url !== snapshot.url ||
+      endpoint.secret !== snapshot.secret ||
+      !webhookEndpointSubscribesToEvent(endpoint, delivery.eventType)
+    ) {
+      return {
+        eligible: false,
+        reason: "Webhook endpoint changed during batch",
+      };
+    }
+  } else if (!webhookEndpointSubscribesToEvent(endpoint, delivery.eventType)) {
+    return {
+      eligible: false,
+      reason: "Webhook endpoint is not subscribed to this event",
+    };
+  }
+  const snapshotRevisionMismatch =
+    snapshot?.revision !== undefined && snapshot.revision !== endpoint.revision;
+  if (
+    webhookDeliveryRevision(delivery) !== endpoint.revision ||
+    snapshotRevisionMismatch
+  ) {
+    return { eligible: false, reason: STALE_REVISION_REASON };
+  }
+  return { eligible: true };
+}
+
+interface ClaimScanCursor {
+  nextAttemptAt: number;
+  creationTime: number;
+  id: Id<"webhookDeliveries">;
+}
+
+async function fetchDueWebhookBatch(
   ctx: WriteDbCtx,
-  args: { limit: number; now: number },
-  options: { scanMaxRows?: number } = {},
-): Promise<ClaimedWebhookDeliveries> {
-  assertLimit(args.limit);
-  if (!Number.isSafeInteger(args.now)) {
-    throw new ConvexError("now must be an epoch-ms safe integer");
+  args: {
+    status: "pending" | "failed";
+    now: number;
+    cursor: ClaimScanCursor | null;
+    batchSize: number;
+  },
+): Promise<Array<Doc<"webhookDeliveries">>> {
+  if (args.cursor === null) {
+    return await ctx.db
+      .query("webhookDeliveries")
+      .withIndex("by_status_next", (q) =>
+        q.eq("status", args.status).lte("nextAttemptAt", args.now),
+      )
+      .order("asc")
+      .take(args.batchSize);
   }
-  const scanMaxRows = options.scanMaxRows ?? CLAIM_SCAN_MAX_ROWS_PER_STATUS;
-  if (!Number.isSafeInteger(scanMaxRows) || scanMaxRows < 1) {
-    throw new ConvexError("scanMaxRows must be a positive safe integer");
+  const cursorAtStart = args.cursor;
+  // Remainder of the cursor's `nextAttemptAt` group, sought directly via the
+  // index's implicit `_creationTime` tie-break; the filter applies the `_id`
+  // tie-break for rows sharing `_creationTime`. A plain
+  // `gt("nextAttemptAt", cursor)` seek would skip un-scanned rows with the
+  // same `nextAttemptAt` as the cursor.
+  const sameNext = await ctx.db
+    .query("webhookDeliveries")
+    .withIndex("by_status_next", (q) =>
+      q
+        .eq("status", args.status)
+        .eq("nextAttemptAt", cursorAtStart.nextAttemptAt)
+        .gte("_creationTime", cursorAtStart.creationTime),
+    )
+    .order("asc")
+    // eslint-disable-next-line @convex-dev/no-filter-in-query
+    .filter((q) =>
+      q.or(
+        q.gt(q.field("_creationTime"), cursorAtStart.creationTime),
+        q.and(
+          q.eq(q.field("_creationTime"), cursorAtStart.creationTime),
+          q.gt(q.field("_id"), cursorAtStart.id),
+        ),
+      ),
+    )
+    .take(args.batchSize);
+  const batch = [...sameNext];
+  if (batch.length < args.batchSize) {
+    const laterNext = await ctx.db
+      .query("webhookDeliveries")
+      .withIndex("by_status_next", (q) =>
+        q
+          .eq("status", args.status)
+          .gt("nextAttemptAt", cursorAtStart.nextAttemptAt)
+          .lte("nextAttemptAt", args.now),
+      )
+      .order("asc")
+      .take(args.batchSize - batch.length);
+    batch.push(...laterNext);
   }
-  // Candidate pool size per status (unchanged from the former single-scan
-  // `scanLimit`): enough unleased rows to absorb eligibility cancellations
-  // and fill the fair pending/failed quotas. Unlike the former code, the
-  // pool is filled by scanning past leased rows in bounded keyset batches
-  // (see CLAIM_SCAN_* above) rather than taking the oldest `scanLimit`
-  // due rows — which returned nothing when those rows were all leased.
-  const candidateTarget = Math.min(
-    1000,
-    Math.max(args.limit * 4, args.limit + 50),
-  );
-  const loadEligible = async (
+  return batch;
+}
+
+interface EligibleScanResult {
+  rows: Array<Doc<"webhookDeliveries">>;
+  truncated: boolean;
+  parkedLeased: number;
+}
+
+function createEligibleScanner(
+  ctx: WriteDbCtx,
+  options: { now: number; scanMaxRows: number; candidateTarget: number },
+) {
+  return async function loadEligible(
     status: "pending" | "failed",
-  ): Promise<{
-    rows: Array<Doc<"webhookDeliveries">>;
-    truncated: boolean;
-    parkedLeased: number;
-  }> => {
+  ): Promise<EligibleScanResult> {
     const collected: Array<Doc<"webhookDeliveries">> = [];
     const parkCandidates: Array<Doc<"webhookDeliveries">> = [];
     // Belt-and-suspenders dedupe: the strictly-advancing cursor already
-    // guarantees each row is scanned once, and leases are only patched
-    // after both status scans complete, so a row leased by this claim can
-    // never be re-collected by a later batch.
+    // guarantees each row is scanned once, and leases are only patched after
+    // both status scans complete, so a row leased by this claim can never be
+    // re-collected by a later batch.
     const seenIds = new Set<Id<"webhookDeliveries">>();
-    let cursor: {
-      nextAttemptAt: number;
-      creationTime: number;
-      id: Id<"webhookDeliveries">;
-    } | null = null;
+    let cursor: ClaimScanCursor | null = null;
     let scanned = 0;
     let truncated = false;
     let exhausted = false;
-    while (scanned < scanMaxRows && collected.length < candidateTarget) {
-      const batchSize = Math.min(CLAIM_SCAN_BATCH_SIZE, scanMaxRows - scanned);
-      let batch: Array<Doc<"webhookDeliveries">>;
-      if (cursor === null) {
-        batch = await ctx.db
-          .query("webhookDeliveries")
-          .withIndex("by_status_next", (q) =>
-            q.eq("status", status).lte("nextAttemptAt", args.now),
-          )
-          .order("asc")
-          .take(batchSize);
-      } else {
-        const cursorAtStart = cursor;
-        // Remainder of the cursor's `nextAttemptAt` group, sought directly
-        // via the index's implicit `_creationTime` tie-break; the filter
-        // applies the `_id` tie-break for rows sharing `_creationTime`.
-        // A plain `gt("nextAttemptAt", cursor)` seek would skip un-scanned
-        // rows with the same `nextAttemptAt` as the cursor.
-        const sameNext = await ctx.db
-          .query("webhookDeliveries")
-          .withIndex("by_status_next", (q) =>
-            q
-              .eq("status", status)
-              .eq("nextAttemptAt", cursorAtStart.nextAttemptAt)
-              .gte("_creationTime", cursorAtStart.creationTime),
-          )
-          .order("asc")
-          // eslint-disable-next-line @convex-dev/no-filter-in-query
-          .filter((q) =>
-            q.or(
-              q.gt(q.field("_creationTime"), cursorAtStart.creationTime),
-              q.and(
-                q.eq(q.field("_creationTime"), cursorAtStart.creationTime),
-                q.gt(q.field("_id"), cursorAtStart.id),
-              ),
-            ),
-          )
-          .take(batchSize);
-        batch = [...sameNext];
-        if (batch.length < batchSize) {
-          const laterNext = await ctx.db
-            .query("webhookDeliveries")
-            .withIndex("by_status_next", (q) =>
-              q
-                .eq("status", status)
-                .gt("nextAttemptAt", cursorAtStart.nextAttemptAt)
-                .lte("nextAttemptAt", args.now),
-            )
-            .order("asc")
-            .take(batchSize - batch.length);
-          batch.push(...laterNext);
-        }
-      }
+    while (
+      scanned < options.scanMaxRows &&
+      collected.length < options.candidateTarget
+    ) {
+      const batchSize = Math.min(
+        CLAIM_SCAN_BATCH_SIZE,
+        options.scanMaxRows - scanned,
+      );
+      const batch = await fetchDueWebhookBatch(ctx, {
+        status,
+        now: options.now,
+        cursor,
+        batchSize,
+      });
       if (batch.length === 0) {
         exhausted = true;
         break;
@@ -369,14 +427,14 @@ export async function claimDueWebhookDeliveries(
       for (const row of batch) {
         if (seenIds.has(row._id)) continue;
         seenIds.add(row._id);
-        if (row.leaseUntil !== undefined && row.leaseUntil > args.now) {
+        if (row.leaseUntil !== undefined && row.leaseUntil > options.now) {
           if (parkCandidates.length < CLAIM_LEASE_PARK_BATCH_SIZE) {
             parkCandidates.push(row);
           }
           continue;
         }
         collected.push(row);
-        if (collected.length >= candidateTarget) {
+        if (collected.length >= options.candidateTarget) {
           reachedTarget = true;
           break;
         }
@@ -399,42 +457,98 @@ export async function claimDueWebhookDeliveries(
         exhausted = true;
         break;
       }
-      if (scanned >= scanMaxRows) {
+      if (scanned >= options.scanMaxRows) {
         truncated = true;
         break;
       }
     }
-    if (!exhausted && !truncated) {
-      truncated = true;
-    }
+    if (!exhausted && !truncated) truncated = true;
     // Advance past a leased prefix only when the bounded scan was blocked
-    // before reaching enough eligible rows. Parking to `leaseUntil` keeps
-    // rows out of the due scan until they are reclaimable anyway without
-    // touching their active lease token; each call moves a bounded batch so
-    // repeated calls make forward progress instead of spinning on row 1.
+    // before reaching enough eligible rows. Parking to `leaseUntil` keeps rows
+    // out of the due scan until they are reclaimable anyway without touching
+    // their active lease token; each call moves a bounded batch so repeated
+    // calls make forward progress instead of spinning on row 1.
     let parkedLeased = 0;
-    if (truncated && collected.length < candidateTarget) {
+    if (truncated && collected.length < options.candidateTarget) {
       for (const row of parkCandidates) {
         const leaseUntil = row.leaseUntil;
-        if (leaseUntil === undefined || leaseUntil <= args.now) continue;
+        if (leaseUntil === undefined || leaseUntil <= options.now) continue;
         const parkedAt = Math.min(MAX_DATE_MS, Math.trunc(leaseUntil));
-        if (parkedAt <= args.now || row.nextAttemptAt === parkedAt) continue;
+        if (parkedAt <= options.now || row.nextAttemptAt === parkedAt) continue;
         await ctx.db.patch("webhookDeliveries", row._id, {
           nextAttemptAt: parkedAt,
         });
         parkedLeased++;
       }
     }
-    return {
-      rows: collected.sort(compareDue),
-      truncated,
-      parkedLeased,
-    };
+    return { rows: collected.sort(compareDue), truncated, parkedLeased };
   };
+}
+
+function selectFairDeliveryBatch(
+  pending: Array<Doc<"webhookDeliveries">>,
+  failed: Array<Doc<"webhookDeliveries">>,
+  limit: number,
+): Array<Doc<"webhookDeliveries">> {
+  // Fair quotas: up to ceil(limit/2) from each status, then fill remaining
+  // slots from whichever status still has eligible rows so failed retries
+  // cannot starve fresh pending deliveries (and vice versa).
+  const half = Math.ceil(limit / 2);
+  const selected: Array<Doc<"webhookDeliveries">> = [];
+  const selectedIds = new Set<Id<"webhookDeliveries">>();
+  const add = (row: Doc<"webhookDeliveries">) => {
+    if (selected.length >= limit || selectedIds.has(row._id)) return;
+    selected.push(row);
+    selectedIds.add(row._id);
+  };
+  for (const row of pending.slice(0, half)) add(row);
+  for (const row of failed.slice(0, half)) add(row);
+  if (selected.length < limit) {
+    const remaining = [...pending.slice(half), ...failed.slice(half)].sort(
+      compareDue,
+    );
+    for (const row of remaining) {
+      add(row);
+      if (selected.length >= limit) break;
+    }
+  }
+  return selected.sort(compareDue);
+}
+
+/**
+ * Cross-domain service helper: claim due pending/failed `webhookDeliveries`
+ * for the delivery worker (lease assignment + fair pending/failed quotas +
+ * organization/endpoint/event eligibility checks, including the endpoint
+ * revision captured at enqueue). Ineligible and stale-revision rows are
+ * deleted with a `webhookDelivery.cancelled` audit. Other domains should
+ * route through this helper instead of writing `webhookDeliveries` directly.
+ */
+export async function claimDueWebhookDeliveries(
+  ctx: WriteDbCtx,
+  args: { limit: number; now: number },
+  options: { scanMaxRows?: number } = {},
+): Promise<ClaimedWebhookDeliveries> {
+  const limit = resolveDeliveryLimit(args.limit);
+  if (!Number.isSafeInteger(args.now)) {
+    throw new ConvexError("now must be an epoch-ms safe integer");
+  }
+  const scanMaxRows = options.scanMaxRows ?? CLAIM_SCAN_MAX_ROWS_PER_STATUS;
+  if (!Number.isSafeInteger(scanMaxRows) || scanMaxRows < 1) {
+    throw new ConvexError("scanMaxRows must be a positive safe integer");
+  }
+  // Candidate pool size per status: enough unleased rows to absorb
+  // eligibility cancellations and fill the fair pending/failed quotas. The
+  // pool is filled by scanning past leased rows in bounded keyset batches
+  // (see CLAIM_SCAN_* above) rather than taking only the oldest due rows,
+  // which would return nothing when those rows are all leased.
+  const candidateTarget = Math.min(1000, Math.max(limit * 4, limit + 50));
+  const loadEligible = createEligibleScanner(ctx, {
+    now: args.now,
+    scanMaxRows,
+    candidateTarget,
+  });
   const pendingScan = await loadEligible("pending");
   const failedScan = await loadEligible("failed");
-  const pendingRows = pendingScan.rows;
-  const failedRows = failedScan.rows;
   const truncated = pendingScan.truncated || failedScan.truncated;
   const parkedLeased = pendingScan.parkedLeased + failedScan.parkedLeased;
 
@@ -499,37 +613,13 @@ export async function claimDueWebhookDeliveries(
         continue;
       }
       const endpointState = await loadEndpoint(row.endpointId);
-      if (
-        !endpointState.endpoint ||
-        endpointState.endpoint.organizationId !== row.organizationId
-      ) {
-        await cancelDeliveryRow(ctx, row, "Webhook endpoint not found");
-        cancelled++;
-        continue;
-      }
-      if (!endpointState.endpoint.active) {
-        await cancelDeliveryRow(ctx, row, "Webhook endpoint is inactive");
-        cancelled++;
-        continue;
-      }
-      if (
-        !webhookEndpointSubscribesToEvent(endpointState.endpoint, row.eventType)
-      ) {
-        await cancelDeliveryRow(
-          ctx,
-          row,
-          "Webhook endpoint is not subscribed to this event",
-        );
-        cancelled++;
-        continue;
-      }
-      if (webhookDeliveryRevision(row) !== endpointState.endpoint.revision) {
-        // Enqueued before a URL/events/active/secret revision bump (for
-        // legacy rows: before the first bump). Cancel here so the row can
-        // never be claimed — and therefore never POSTed — against the
-        // endpoint's new configuration, even if the bounded cleanup
-        // continuation has not drained it yet.
-        await cancelDeliveryRow(ctx, row, STALE_REVISION_REASON);
+      const eligibility = evaluateDeliveryEligibility(row, {
+        organizationActive: true,
+        organizationInactiveReason: orgState.reason,
+        endpoint: endpointState.endpoint,
+      });
+      if (!eligibility.eligible) {
+        await cancelDeliveryRow(ctx, row, eligibility.reason);
         cancelled++;
         continue;
       }
@@ -538,37 +628,12 @@ export async function claimDueWebhookDeliveries(
     return valid;
   };
 
-  const pending = await filterEligible(pendingRows);
-  const failed = await filterEligible(failedRows);
-
-  // Fair quotas: up to ceil(limit/2) from each status, then fill any
-  // remaining slots from whichever status still has eligible rows so a
-  // backlog of failed retries cannot starve fresh pending deliveries (and
-  // vice versa).
-  const half = Math.ceil(args.limit / 2);
-  const selected: Array<Doc<"webhookDeliveries">> = [];
-  const selectedIds = new Set<Id<"webhookDeliveries">>();
-  const add = (row: Doc<"webhookDeliveries">) => {
-    if (selected.length >= args.limit || selectedIds.has(row._id)) return;
-    selected.push(row);
-    selectedIds.add(row._id);
-  };
-  for (const row of pending.slice(0, half)) add(row);
-  for (const row of failed.slice(0, half)) add(row);
-  if (selected.length < args.limit) {
-    const remaining = [...pending.slice(half), ...failed.slice(half)].sort(
-      compareDue,
-    );
-    for (const row of remaining) {
-      add(row);
-      if (selected.length >= args.limit) break;
-    }
-  }
-  selected.sort(compareDue);
-
+  const pending = await filterEligible(pendingScan.rows);
+  const failed = await filterEligible(failedScan.rows);
+  const selected = selectFairDeliveryBatch(pending, failed, limit);
   const leaseUntil = Math.min(
     MAX_DATE_MS,
-    args.now + claimLeaseDuration(args.limit),
+    args.now + claimLeaseDuration(limit),
   );
   for (const row of selected) {
     await ctx.db.patch("webhookDeliveries", row._id, { leaseUntil });
@@ -579,9 +644,9 @@ export async function claimDueWebhookDeliveries(
   for (const endpointId of endpointIds) {
     const endpointState = await loadEndpoint(endpointId);
     if (endpointState.endpoint) {
-      // Strip the claim-internal revision: the returned endpoint secrets
-      // keep their historical shape; authorize re-reads the current
-      // revision from the endpoint row itself.
+      // Strip the claim-internal revision: the returned endpoint secrets keep
+      // their historical shape; authorize re-reads the current revision from
+      // the endpoint row itself.
       const { revision: _revision, ...endpointSecret } = endpointState.endpoint;
       endpoints.push(endpointSecret);
     }
@@ -655,41 +720,38 @@ export async function authorizeWebhookDelivery(
     };
   }
   const org = await getOrganizationById(ctx, delivery.organizationId);
-  if (!isOrganizationActive(org)) {
-    const reason = org ? "Organization archived" : "Organization not found";
-    await cancelDeliveryRow(ctx, delivery, reason);
-    return { proceed: false, cancelled: true, stale: false, reason };
-  }
-  const endpoint = await getWebhookEndpointForDelivery(ctx, args.endpointId);
-  if (!endpoint || endpoint.organizationId !== delivery.organizationId) {
-    const reason = "Webhook endpoint not found";
-    await cancelDeliveryRow(ctx, delivery, reason);
-    return { proceed: false, cancelled: true, stale: false, reason };
-  }
-  if (!endpoint.active) {
-    const reason = "Webhook endpoint is inactive";
-    await cancelDeliveryRow(ctx, delivery, reason);
-    return { proceed: false, cancelled: true, stale: false, reason };
-  }
-  if (
-    delivery.endpointId !== args.endpointId ||
-    delivery.eventType !== args.eventType ||
-    endpoint.url !== args.snapshotUrl ||
-    endpoint.secret !== args.snapshotSecret ||
-    !webhookEndpointSubscribesToEvent(endpoint, delivery.eventType)
-  ) {
-    const reason = "Webhook endpoint changed during batch";
-    await cancelDeliveryRow(ctx, delivery, reason);
-    return { proceed: false, cancelled: true, stale: false, reason };
-  }
-  if (
-    webhookDeliveryRevision(delivery) !== endpoint.revision ||
-    (args.snapshotRevision !== undefined &&
-      args.snapshotRevision !== endpoint.revision)
-  ) {
-    const reason = STALE_REVISION_REASON;
-    await cancelDeliveryRow(ctx, delivery, reason);
-    return { proceed: false, cancelled: true, stale: false, reason };
+  const orgActive = isOrganizationActive(org);
+  const endpoint = orgActive
+    ? await getWebhookEndpointForDelivery(ctx, args.endpointId)
+    : null;
+  const eligibility = evaluateDeliveryEligibility(delivery, {
+    organizationActive: orgActive,
+    organizationInactiveReason: org
+      ? "Organization archived"
+      : "Organization not found",
+    endpoint,
+    ...(endpoint !== null
+      ? {
+          snapshot: {
+            endpointId: args.endpointId,
+            eventType: args.eventType,
+            url: args.snapshotUrl,
+            secret: args.snapshotSecret,
+            ...(args.snapshotRevision !== undefined
+              ? { revision: args.snapshotRevision }
+              : {}),
+          },
+        }
+      : {}),
+  });
+  if (!eligibility.eligible) {
+    await cancelDeliveryRow(ctx, delivery, eligibility.reason);
+    return {
+      proceed: false,
+      cancelled: true,
+      stale: false,
+      reason: eligibility.reason,
+    };
   }
   return { proceed: true, cancelled: false, stale: false };
 }
@@ -824,7 +886,7 @@ export async function recordWebhookDeliveryResult(
       ? null
       : retryBackoffSeconds(delivery.attempts) * 1000;
   const retryAt =
-    backoffMs === null ? null : resolveFutureTimestamp(now, now + backoffMs);
+    backoffMs === null ? null : resolveFutureScheduleTime(now, now + backoffMs);
   if (
     attempt >= WEBHOOK_DELIVERY_CONFIG.maxDeliveryAttempts ||
     retryAt === null
@@ -888,6 +950,130 @@ export async function recordWebhookDeliveryResult(
   };
 }
 
+interface DeliveryAttemptOutcome {
+  success: boolean;
+  statusCode?: number;
+  error?: string;
+}
+
+/**
+ * Re-validate the URL, sign the envelope, POST it with manual redirects and a
+ * bounded timeout, and normalize the attempt outcome.
+ */
+async function attemptWebhookDelivery(
+  delivery: ClaimedWebhookDelivery,
+  endpoint: WebhookEndpointSecret,
+  options: {
+    fetchImpl: WebhookFetchImpl | undefined;
+    timeoutMs: number;
+    currentTime: () => number;
+  },
+): Promise<DeliveryAttemptOutcome> {
+  let success = false;
+  let statusCode: number | undefined;
+  let error: string | undefined;
+  let targetUrl: string | null = null;
+  try {
+    targetUrl = validateWebhookUrl(endpoint.url);
+  } catch (e) {
+    error = `Invalid webhook URL: ${e instanceof Error ? e.message : String(e)}`;
+  }
+  if (targetUrl !== null) {
+    let body: string | null = null;
+    try {
+      const parsedPayload: unknown = JSON.parse(delivery.payload);
+      body = JSON.stringify({
+        eventType: delivery.eventType,
+        eventId: delivery.eventId,
+        deliveryId: delivery._id,
+        data: parsedPayload,
+      });
+    } catch {
+      error = "Invalid delivery payload: malformed JSON";
+    }
+    if (body !== null) {
+      try {
+        const signedAt = options.currentTime();
+        const timestamp = Math.floor(signedAt / 1000);
+        const signature = signWebhookPayload(endpoint.secret, timestamp, body);
+        const fetchImpl = options.fetchImpl;
+        if (fetchImpl === undefined) {
+          throw new Error("fetch is not available");
+        }
+        const requestBody = body;
+        const requestUrl = targetUrl;
+        const response = await withAbortableTimeout({
+          provider: "webhooks",
+          timeoutMs: options.timeoutMs,
+          message: `Webhook delivery timed out after ${options.timeoutMs}ms`,
+          operation: (signal) =>
+            fetchImpl(requestUrl, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                [WEBHOOK_SIGNATURE_HEADER]: signature,
+                [WEBHOOK_EVENT_HEADER]: delivery.eventType,
+                [WEBHOOK_EVENT_ID_HEADER]: delivery.eventId,
+                [WEBHOOK_DELIVERY_HEADER]: delivery._id,
+              },
+              body: requestBody,
+              redirect: "manual",
+              signal,
+            }),
+        });
+        statusCode = response.status;
+        success = statusCode >= 200 && statusCode < 300;
+        if (!success) {
+          error =
+            statusCode >= 300 && statusCode < 400
+              ? `Redirect not allowed (HTTP ${statusCode})`
+              : `HTTP ${statusCode}`;
+        }
+      } catch (e) {
+        const rawError =
+          e instanceof Error
+            ? e.message || e.name
+            : typeof e === "string"
+              ? e
+              : undefined;
+        error = sanitizeProviderErrorMessage(rawError, {
+          fallback: "Webhook delivery failed",
+          maxLength: 500,
+        });
+      }
+    }
+  }
+  return {
+    success,
+    ...(statusCode !== undefined ? { statusCode } : {}),
+    ...(error !== undefined ? { error } : {}),
+  };
+}
+
+async function recordOutcome(
+  ctx: ActionRunnerCtx,
+  delivery: ClaimedWebhookDelivery,
+  outcome: DeliveryAttemptOutcome,
+  completedAt: number,
+  counts: { delivered: number; failed: number; deadLettered: number },
+): Promise<void> {
+  const result: WebhookDeliveryResult | null = await ctx.runMutation(
+    internal.webhooks.delivery.recordWebhookDeliveryResult,
+    {
+      deliveryId: delivery._id,
+      success: outcome.success,
+      statusCode: outcome.statusCode,
+      error: outcome.error,
+      now: completedAt,
+      leaseToken: delivery.leaseUntil,
+    },
+  );
+  if (!result || result.stale) return;
+  if (result.status === "delivered") counts.delivered++;
+  else if (result.status === "deadLetter") counts.deadLettered++;
+  else counts.failed++;
+}
+
 /**
  * Dispatch due webhook deliveries: claim leased rows, authorize each against
  * the current endpoint snapshot, re-validate the target URL as app-level
@@ -900,8 +1086,7 @@ export async function dispatchDueWebhookDeliveries(
   args: { limit?: number; now?: number },
   options: WebhookDeliveryTransportOptions = {},
 ): Promise<WebhookDeliveryDispatchResult> {
-  const limit = args.limit ?? WEBHOOK_DELIVERY_CONFIG.defaultLimit;
-  assertLimit(limit);
+  const limit = resolveDeliveryLimit(args.limit);
   const injectedNow = args.now;
   if (injectedNow !== undefined && !Number.isSafeInteger(injectedNow)) {
     throw new ConvexError("now must be an epoch-ms safe integer");
@@ -927,13 +1112,13 @@ export async function dispatchDueWebhookDeliveries(
     (typeof fetch === "function"
       ? (input, init) => fetch(input, init)
       : undefined);
+  const timeoutMs =
+    options.timeoutMs ?? WEBHOOK_DELIVERY_CONFIG.webhookTimeoutMs;
 
   const endpointById = new Map(
     claimed.endpoints.map((endpoint) => [endpoint._id, endpoint]),
   );
-  let delivered = 0;
-  let failed = 0;
-  let deadLettered = 0;
+  const counts = { delivered: 0, failed: 0, deadLettered: 0 };
   let cancelled = claimed.cancelled ?? 0;
   for (const delivery of claimed.deliveries) {
     const endpoint = endpointById.get(delivery.endpointId) ?? null;
@@ -964,104 +1149,15 @@ export async function dispatchDueWebhookDeliveries(
       if (authorization.cancelled) cancelled++;
       continue;
     }
-    let success = false;
-    let statusCode: number | undefined;
-    let error: string | undefined;
-    let targetUrl: string | null = null;
-    try {
-      targetUrl = validateWebhookUrl(endpoint.url);
-    } catch (e) {
-      error = `Invalid webhook URL: ${e instanceof Error ? e.message : String(e)}`;
-    }
-    if (targetUrl !== null) {
-      let body: string | null = null;
-      try {
-        const parsedPayload = JSON.parse(delivery.payload) as unknown;
-        body = JSON.stringify({
-          eventType: delivery.eventType,
-          eventId: delivery.eventId,
-          deliveryId: delivery._id,
-          data: parsedPayload,
-        });
-      } catch {
-        error = "Invalid delivery payload: malformed JSON";
-      }
-      if (body !== null) {
-        try {
-          const signedAt = currentTime();
-          const timestamp = Math.floor(signedAt / 1000);
-          const signature = signWebhookPayload(
-            endpoint.secret,
-            timestamp,
-            body,
-          );
-          if (fetchImpl === undefined) {
-            throw new Error("fetch is not available");
-          }
-          const timeoutMs =
-            options.timeoutMs ?? WEBHOOK_DELIVERY_CONFIG.webhookTimeoutMs;
-          const requestBody = body;
-          const requestUrl = targetUrl;
-          const response = await withAbortableTimeout({
-            provider: "webhooks",
-            timeoutMs,
-            message: `Webhook delivery timed out after ${timeoutMs}ms`,
-            operation: (signal) =>
-              fetchImpl(requestUrl, {
-                method: "POST",
-                headers: {
-                  "content-type": "application/json",
-                  [WEBHOOK_SIGNATURE_HEADER]: signature,
-                  [WEBHOOK_EVENT_HEADER]: delivery.eventType,
-                  [WEBHOOK_EVENT_ID_HEADER]: delivery.eventId,
-                  [WEBHOOK_DELIVERY_HEADER]: delivery._id,
-                },
-                body: requestBody,
-                redirect: "manual",
-                signal,
-              }),
-          });
-          statusCode = response.status;
-          const okStatus = statusCode >= 200 && statusCode < 300;
-          success = response.ok && okStatus;
-          if (!success) {
-            error =
-              statusCode >= 300 && statusCode < 400
-                ? `Redirect not allowed (HTTP ${statusCode})`
-                : `HTTP ${statusCode}`;
-          }
-        } catch (e) {
-          const rawError =
-            e instanceof Error
-              ? e.message || e.name
-              : typeof e === "string"
-                ? e
-                : undefined;
-          error = sanitizeProviderErrorMessage(rawError, {
-            fallback: "Webhook delivery failed",
-            maxLength: 500,
-          });
-        }
-      }
-    }
-    const completedAt = currentTime();
-    const result: WebhookDeliveryResult | null = await ctx.runMutation(
-      internal.webhooks.delivery.recordWebhookDeliveryResult,
-      {
-        deliveryId: delivery._id,
-        success,
-        statusCode,
-        error,
-        now: completedAt,
-        leaseToken: delivery.leaseUntil,
-      },
-    );
-    if (!result || result.stale) continue;
-    if (result.status === "delivered") delivered++;
-    else if (result.status === "deadLetter") deadLettered++;
-    else failed++;
+    const outcome = await attemptWebhookDelivery(delivery, endpoint, {
+      fetchImpl,
+      timeoutMs,
+      currentTime,
+    });
+    await recordOutcome(ctx, delivery, outcome, currentTime(), counts);
   }
-  const madeProgress = delivered + failed + deadLettered + cancelled > 0;
+  const madeProgress =
+    counts.delivered + counts.failed + counts.deadLettered + cancelled > 0;
   const fullBatch = claimed.deliveries.length >= limit;
   const truncated = claimed.truncated === true;
   const parkedLeased = claimed.parkedLeased ?? 0;
@@ -1079,9 +1175,7 @@ export async function dispatchDueWebhookDeliveries(
   }
   return {
     processed: claimed.deliveries.length,
-    delivered,
-    failed,
-    deadLettered,
+    ...counts,
     cancelled,
   };
 }

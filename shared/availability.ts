@@ -1,6 +1,8 @@
 // Pure scheduling predicates over half-open intervals [start, end).
 // Touching intervals ([10,20) and [20,30)) do NOT overlap.
 
+import { assertNonNegativeSafeInt } from "./primitives";
+
 export interface TimeWindow {
   startTime: number;
   endTime: number;
@@ -34,18 +36,9 @@ export function isWeekdayAllowed(
 // Capacity (seats/slots). Capacity 0 means closed — not unlimited.
 // ---------------------------------------------------------------------------
 
-function assertCount(value: number, field: string): number {
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new Error(
-      `${field} must be a non-negative safe integer, got ${value}`,
-    );
-  }
-  return value;
-}
-
 export function remainingCapacity(capacity: number, used: number): number {
-  assertCount(capacity, "capacity");
-  assertCount(used, "used");
+  assertNonNegativeSafeInt(capacity, "capacity");
+  assertNonNegativeSafeInt(used, "used");
   return Math.max(0, capacity - used);
 }
 
@@ -58,22 +51,13 @@ export interface QuantifiedWindow extends TimeWindow {
   quantity: number;
 }
 
-function assertQuantity(value: number, field = "quantity"): number {
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new Error(
-      `${field} must be a non-negative safe integer, got ${value}`,
-    );
-  }
-  return value;
-}
-
 /** Peak simultaneous usage over all quantified windows (sweep line; ends before starts at equal times). */
 export function maxConcurrentUsage(
   windows: ReadonlyArray<QuantifiedWindow>,
 ): number {
   const events: Array<{ time: number; delta: number }> = [];
   for (const w of windows) {
-    assertQuantity(w.quantity);
+    assertNonNegativeSafeInt(w.quantity, "quantity");
     if (!isValidWindow(w))
       throw new Error("quantified window must satisfy start < end");
     events.push({ time: w.startTime, delta: w.quantity });
@@ -115,8 +99,8 @@ export function canFitQuantity(
   candidateQuantity: number,
   totalCapacity: number,
 ): boolean {
-  assertQuantity(candidateQuantity, "candidateQuantity");
-  assertCount(totalCapacity, "totalCapacity");
+  assertNonNegativeSafeInt(candidateQuantity, "candidateQuantity");
+  assertNonNegativeSafeInt(totalCapacity, "totalCapacity");
   if (!isValidWindow(candidate)) return false;
   return (
     peakUsageDuring(existing, candidate) + candidateQuantity <= totalCapacity

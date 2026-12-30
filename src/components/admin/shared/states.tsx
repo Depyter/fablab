@@ -1,5 +1,5 @@
 import { AlertTriangle, Check, Inbox } from "lucide-react";
-import type * as React from "react";
+import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -15,21 +15,25 @@ export function EmptyState({
   action,
   icon,
   tone = "neutral",
+  framed = false,
   className,
 }: {
   title: string;
   titleId?: string;
   titleAs?: "h2" | "h3";
-  description?: React.ReactNode;
-  action?: React.ReactNode;
-  icon?: React.ReactNode;
+  description?: ReactNode;
+  action?: ReactNode;
+  icon?: ReactNode;
   tone?: "neutral" | "success";
+  framed?: boolean;
   className?: string;
 }) {
-  return (
+  const Heading = titleAs;
+  const body = (
     <div
       className={cn(
-        "grid justify-items-center px-5 py-12 text-center",
+        "grid justify-items-center px-5 text-center",
+        framed ? "py-10" : "py-12",
         className,
       )}
     >
@@ -44,31 +48,29 @@ export function EmptyState({
       >
         {icon ?? (tone === "success" ? <Check /> : <Inbox />)}
       </span>
-      {titleAs === "h3" ? (
-        <h3
-          id={titleId}
-          className="mt-3.5 text-[17px] font-semibold tracking-tight"
-        >
-          {title}
-        </h3>
-      ) : (
-        <h2
-          id={titleId}
-          className="mt-3.5 text-[17px] font-semibold tracking-tight"
-        >
-          {title}
-        </h2>
-      )}
+      <Heading
+        id={titleId}
+        className="mt-3.5 text-base font-semibold tracking-tight"
+      >
+        {title}
+      </Heading>
       {description ? (
-        <p className="mt-1.5 max-w-sm text-sm text-muted-foreground">
+        <div className="mt-1.5 max-w-sm text-sm text-muted-foreground">
           {description}
-        </p>
+        </div>
       ) : null}
       {action ? (
         <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
           {action}
         </div>
       ) : null}
+    </div>
+  );
+
+  if (!framed) return body;
+  return (
+    <div className="overflow-hidden rounded-2xl border border-border bg-card">
+      {body}
     </div>
   );
 }
@@ -84,7 +86,7 @@ export function ErrorState({
   className,
 }: {
   title?: string;
-  message: React.ReactNode;
+  message: ReactNode;
   onRetry?: () => void;
   className?: string;
 }) {

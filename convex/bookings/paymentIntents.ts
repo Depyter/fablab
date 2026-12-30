@@ -1,7 +1,7 @@
-// Phase 6 provider payments: payment intents reserve remaining booking
-// balance until settled/cancelled/failed. Settlement reuses the shared
-// recordPaymentRecord transaction path so ledger/caps/outbox/audit stay
-// identical to manual payment recording.
+// Provider payments: payment intents reserve remaining booking balance until
+// settled/cancelled/failed. Settlement reuses the shared recordPaymentRecord
+// transaction path so ledger/caps/outbox/audit stay identical to manual
+// payment recording.
 // Thin endpoints: authz wrappers + args validators; table access and domain
 // logic live in service/paymentIntents.ts.
 import { v } from "convex/values";

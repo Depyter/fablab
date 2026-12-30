@@ -1,19 +1,10 @@
 import { bindings, defineConfig } from "cf/config";
 
 /**
- * Secret-like files were detected but not read or migrated: .env.example, .env.local, dist/server/.dev.vars. Only `secrets.required` entries are migrated.
- * @see https://developers.cloudflare.com/workers/configuration/secrets/
- */
-
-/**
  * Wrangler environments are selected through ctx.mode and the cf --mode flag.
  * @see https://developers.cloudflare.com/workers/wrangler/environments/
  */
 
-// Assets: TanStack Start/Nitro writes client assets to .output/public at
-// build time, and bindings.assets() below serves the Vite build output —
-// so the old wrangler assets.directory needs no publicDir remapping.
-//
 // Limits note: `limits.cpuMs` is Workers Paid-plan only and fails deploy on
 // Free accounts, so it is intentionally omitted here; add `limits: { cpuMs }`
 // if this account stays exclusively on Workers Paid.
@@ -37,49 +28,60 @@ const SHARED_OBSERVABILITY = {
   },
 };
 
+function createWorkerConfig({
+  name,
+  rateLimitNamespace,
+  workersDev,
+  previewUrls,
+  domains,
+}: {
+  name: string;
+  rateLimitNamespace: string;
+  workersDev: boolean;
+  previewUrls: boolean;
+  domains?: string[];
+}) {
+  return {
+    name,
+    compatibilityDate: "2026-06-04",
+    compatibilityFlags: SHARED_COMPATIBILITY_FLAGS,
+    entrypoint: "@tanstack/react-start/server-entry",
+    placement: { mode: "smart" as const },
+    workersDev,
+    previewUrls,
+    observability: SHARED_OBSERVABILITY,
+    ...(domains === undefined ? {} : { domains }),
+    env: {
+      ASSETS: bindings.assets(),
+      AUTH_RATE_LIMITER: bindings.rateLimit({
+        namespace: rateLimitNamespace,
+        simple: { limit: 30, period: 60 },
+      }),
+    },
+  };
+}
+
 export default defineConfig((ctx) => {
   switch (ctx.mode) {
     case "preview": {
       return {
-        worker: {
+        worker: createWorkerConfig({
           name: "fablab-preview",
-          compatibilityDate: "2026-06-04",
-          compatibilityFlags: SHARED_COMPATIBILITY_FLAGS,
-          entrypoint: "@tanstack/react-start/server-entry",
-          placement: { mode: "smart" },
+          rateLimitNamespace: "1002",
           workersDev: true,
           previewUrls: true,
-          observability: SHARED_OBSERVABILITY,
-          env: {
-            ASSETS: bindings.assets(),
-            AUTH_RATE_LIMITER: bindings.rateLimit({
-              namespace: "1002",
-              simple: { limit: 30, period: 60 },
-            }),
-          },
-        },
+        }),
       };
     }
     default: {
       return {
-        worker: {
+        worker: createWorkerConfig({
           name: "fablab",
-          compatibilityDate: "2026-06-04",
-          compatibilityFlags: SHARED_COMPATIBILITY_FLAGS,
-          entrypoint: "@tanstack/react-start/server-entry",
-          placement: { mode: "smart" },
+          rateLimitNamespace: "1001",
           workersDev: false,
           previewUrls: false,
-          observability: SHARED_OBSERVABILITY,
           domains: ["fablab.harleyvan.com"],
-          env: {
-            ASSETS: bindings.assets(),
-            AUTH_RATE_LIMITER: bindings.rateLimit({
-              namespace: "1001",
-              simple: { limit: 30, period: 60 },
-            }),
-          },
-        },
+        }),
       };
     }
   }

@@ -11,8 +11,7 @@ import { hasPlatformPrivilege, type OrgRole } from "../../shared/policy";
 export type DisplayLegacyRole = "admin" | "maker" | "client";
 
 /**
- * Equivalent to the legacy role helpers previously duplicated in
- * calendar/booking.ts, comms/chat.ts, and identity/profiles.ts:
+ * Maps platform privileges and org roles to the legacy display role:
  * platform.admin -> admin; org owner/admin -> admin; staff -> maker; else
  * org.create -> maker; otherwise client.
  */

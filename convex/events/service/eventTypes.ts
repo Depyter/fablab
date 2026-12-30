@@ -1,5 +1,5 @@
-// Phase 2 events domain service: eventTypes persistence, validation,
-// moderation queue integration, archival cascades, and viewer-scoped DTOs.
+// Events domain service: eventTypes persistence, validation, moderation
+// queue integration, archival cascades, and viewer-scoped DTOs.
 // Endpoint handlers in ../eventTypes.ts stay thin authz/validator wrappers
 // over these functions; other domains should call the exported source/query
 // helpers instead of reading or writing the eventTypes table directly.
@@ -41,6 +41,7 @@ import {
   compareStrings,
   MAX_DATE_MS,
   resolveScanLimit,
+  sliceLookaheadPage,
 } from "../../lib/invariants";
 import {
   isModerationVisible,
@@ -293,6 +294,144 @@ function assertValidTimeZone(timeZone: string): void {
   }
 }
 
+function assertFormFieldKeyAndBounds(
+  field: FieldDef,
+  fieldKeys: Set<string>,
+): void {
+  if (
+    typeof field.key !== "string" ||
+    field.key.length === 0 ||
+    field.key.length > MAX_FORM_FIELD_KEY_LENGTH ||
+    !FORM_FIELD_KEY_RE.test(field.key) ||
+    RESERVED_FORM_FIELD_KEYS.has(field.key)
+  ) {
+    throw new ConvexError(
+      `formFields key must match ${FORM_FIELD_KEY_RE.source} and be at most ${MAX_FORM_FIELD_KEY_LENGTH} characters`,
+    );
+  }
+  fieldKeys.add(field.key);
+  // Constraint domains mirrored from shared/forms FieldDef: numeric bounds
+  // must be finite and ordered; length bounds must be non-negative integers
+  // and ordered. validateForm enforces these against submitted values at
+  // registration time.
+  if (
+    field.min !== undefined &&
+    (typeof field.min !== "number" || !Number.isFinite(field.min))
+  ) {
+    throw new ConvexError(
+      `formFields min for '${field.key}' must be a finite number`,
+    );
+  }
+  if (
+    field.max !== undefined &&
+    (typeof field.max !== "number" || !Number.isFinite(field.max))
+  ) {
+    throw new ConvexError(
+      `formFields max for '${field.key}' must be a finite number`,
+    );
+  }
+  if (
+    field.min !== undefined &&
+    field.max !== undefined &&
+    field.min > field.max
+  ) {
+    throw new ConvexError(`formFields min must be <= max for '${field.key}'`);
+  }
+  if (
+    field.minLength !== undefined &&
+    (!Number.isSafeInteger(field.minLength) || field.minLength < 0)
+  ) {
+    throw new ConvexError(
+      `formFields minLength for '${field.key}' must be a non-negative integer`,
+    );
+  }
+  if (
+    field.maxLength !== undefined &&
+    (!Number.isSafeInteger(field.maxLength) || field.maxLength < 0)
+  ) {
+    throw new ConvexError(
+      `formFields maxLength for '${field.key}' must be a non-negative integer`,
+    );
+  }
+  if (
+    field.minLength !== undefined &&
+    field.maxLength !== undefined &&
+    field.minLength > field.maxLength
+  ) {
+    throw new ConvexError(
+      `formFields minLength must be <= maxLength for '${field.key}'`,
+    );
+  }
+}
+
+function assertFormFieldLabelAndOptions(field: FieldDef): void {
+  if (
+    typeof field.label !== "string" ||
+    field.label.trim().length === 0 ||
+    field.label.length > MAX_FORM_FIELD_LABEL_LENGTH
+  ) {
+    throw new ConvexError(
+      `formFields label must be non-empty and at most ${MAX_FORM_FIELD_LABEL_LENGTH} characters`,
+    );
+  }
+  if (field.options === undefined) return;
+  if (!Array.isArray(field.options)) {
+    throw new ConvexError("formFields options must be an array");
+  }
+  if (field.options.length > MAX_FORM_FIELD_OPTIONS) {
+    throw new ConvexError(
+      `formFields options must contain at most ${MAX_FORM_FIELD_OPTIONS} values`,
+    );
+  }
+  for (const option of field.options) {
+    if (
+      typeof option !== "string" ||
+      option.trim().length === 0 ||
+      option.length > MAX_FORM_FIELD_OPTION_LENGTH
+    ) {
+      throw new ConvexError(
+        `formFields options must be non-empty strings of at most ${MAX_FORM_FIELD_OPTION_LENGTH} characters`,
+      );
+    }
+  }
+}
+
+// `when` gates (shared/forms FieldDef.when): the condition must reference a
+// known field key (forward references allowed) and compare against a
+// string/number/boolean literal — the exact shape validateForm consumes.
+function assertFormFieldWhen(field: FieldDef, fieldKeys: Set<string>): void {
+  if (field.when === undefined) return;
+  const when: unknown = field.when;
+  if (typeof when !== "object" || when === null || Array.isArray(when)) {
+    throw new ConvexError(
+      `formFields when for '${field.key}' must be an object with field and equals`,
+    );
+  }
+  const { field: whenField, equals } = when as {
+    field?: unknown;
+    equals?: unknown;
+  };
+  if (typeof whenField !== "string" || whenField.length === 0) {
+    throw new ConvexError(
+      `formFields when.field for '${field.key}' must reference a known field`,
+    );
+  }
+  if (!fieldKeys.has(whenField)) {
+    throw new ConvexError(
+      `formFields when.field '${whenField}' for '${field.key}' must reference a known field`,
+    );
+  }
+  if (
+    typeof equals !== "string" &&
+    typeof equals !== "boolean" &&
+    !(typeof equals === "number" && Number.isFinite(equals))
+  ) {
+    throw new ConvexError(
+      `formFields when.equals for '${field.key}' must be a string, number, or boolean`,
+    );
+  }
+}
+
 function assertFormDefinition(fields: FieldDef[] | undefined): void {
   if (!fields || fields.length === 0) return;
   if (fields.length > MAX_FORM_FIELDS) {
@@ -302,135 +441,11 @@ function assertFormDefinition(fields: FieldDef[] | undefined): void {
   }
   const fieldKeys = new Set<string>();
   for (const field of fields) {
-    if (
-      typeof field.key !== "string" ||
-      field.key.length === 0 ||
-      field.key.length > MAX_FORM_FIELD_KEY_LENGTH ||
-      !FORM_FIELD_KEY_RE.test(field.key) ||
-      RESERVED_FORM_FIELD_KEYS.has(field.key)
-    ) {
-      throw new ConvexError(
-        `formFields key must match ${FORM_FIELD_KEY_RE.source} and be at most ${MAX_FORM_FIELD_KEY_LENGTH} characters`,
-      );
-    }
-    fieldKeys.add(field.key);
-    // Constraint domains mirrored from shared/forms FieldDef: numeric
-    // bounds must be finite and ordered; length bounds must be
-    // non-negative integers and ordered. validateForm enforces these
-    // against submitted values at registration time.
-    if (
-      field.min !== undefined &&
-      (typeof field.min !== "number" || !Number.isFinite(field.min))
-    ) {
-      throw new ConvexError(
-        `formFields min for '${field.key}' must be a finite number`,
-      );
-    }
-    if (
-      field.max !== undefined &&
-      (typeof field.max !== "number" || !Number.isFinite(field.max))
-    ) {
-      throw new ConvexError(
-        `formFields max for '${field.key}' must be a finite number`,
-      );
-    }
-    if (
-      field.min !== undefined &&
-      field.max !== undefined &&
-      field.min > field.max
-    ) {
-      throw new ConvexError(`formFields min must be <= max for '${field.key}'`);
-    }
-    if (
-      field.minLength !== undefined &&
-      (!Number.isSafeInteger(field.minLength) || field.minLength < 0)
-    ) {
-      throw new ConvexError(
-        `formFields minLength for '${field.key}' must be a non-negative integer`,
-      );
-    }
-    if (
-      field.maxLength !== undefined &&
-      (!Number.isSafeInteger(field.maxLength) || field.maxLength < 0)
-    ) {
-      throw new ConvexError(
-        `formFields maxLength for '${field.key}' must be a non-negative integer`,
-      );
-    }
-    if (
-      field.minLength !== undefined &&
-      field.maxLength !== undefined &&
-      field.minLength > field.maxLength
-    ) {
-      throw new ConvexError(
-        `formFields minLength must be <= maxLength for '${field.key}'`,
-      );
-    }
-    if (
-      typeof field.label !== "string" ||
-      field.label.trim().length === 0 ||
-      field.label.length > MAX_FORM_FIELD_LABEL_LENGTH
-    ) {
-      throw new ConvexError(
-        `formFields label must be non-empty and at most ${MAX_FORM_FIELD_LABEL_LENGTH} characters`,
-      );
-    }
-    if (field.options !== undefined) {
-      if (!Array.isArray(field.options)) {
-        throw new ConvexError("formFields options must be an array");
-      }
-      if (field.options.length > MAX_FORM_FIELD_OPTIONS) {
-        throw new ConvexError(
-          `formFields options must contain at most ${MAX_FORM_FIELD_OPTIONS} values`,
-        );
-      }
-      for (const option of field.options) {
-        if (
-          typeof option !== "string" ||
-          option.trim().length === 0 ||
-          option.length > MAX_FORM_FIELD_OPTION_LENGTH
-        ) {
-          throw new ConvexError(
-            `formFields options must be non-empty strings of at most ${MAX_FORM_FIELD_OPTION_LENGTH} characters`,
-          );
-        }
-      }
-    }
+    assertFormFieldKeyAndBounds(field, fieldKeys);
+    assertFormFieldLabelAndOptions(field);
   }
-  // `when` gates (shared/forms FieldDef.when): the condition must reference
-  // a known field key (forward references allowed) and compare against a
-  // string/number/boolean literal — the exact shape validateForm consumes.
   for (const field of fields) {
-    if (field.when === undefined) continue;
-    const when: unknown = field.when;
-    if (typeof when !== "object" || when === null || Array.isArray(when)) {
-      throw new ConvexError(
-        `formFields when for '${field.key}' must be an object with field and equals`,
-      );
-    }
-    const { field: whenField, equals } = when as {
-      field?: unknown;
-      equals?: unknown;
-    };
-    if (typeof whenField !== "string" || whenField.length === 0) {
-      throw new ConvexError(
-        `formFields when.field for '${field.key}' must reference a known field`,
-      );
-    }
-    if (!fieldKeys.has(whenField)) {
-      throw new ConvexError(
-        `formFields when.field '${whenField}' for '${field.key}' must reference a known field`,
-      );
-    }
-    if (
-      typeof equals !== "string" &&
-      typeof equals !== "boolean" &&
-      !(typeof equals === "number" && Number.isFinite(equals))
-    ) {
-      throw new ConvexError(
-        `formFields when.equals for '${field.key}' must be a string, number, or boolean`,
-      );
-    }
+    assertFormFieldWhen(field, fieldKeys);
   }
   // validateForm throws on malformed definitions (duplicate keys, select
   // without options); field-level value errors are ignored here.
@@ -633,6 +648,126 @@ function assertRecurrenceFields(args: {
   }
 }
 
+function validateDistinctIds<T extends string>(
+  ids: ReadonlyArray<T>,
+  field: string,
+): T[] {
+  const distinct = [...new Set(ids)];
+  if (distinct.length > MAX_EVENT_TYPE_LINK_SCAN) {
+    throw new ConvexError(
+      `${field} must contain at most ${MAX_EVENT_TYPE_LINK_SCAN} distinct ids`,
+    );
+  }
+  return distinct;
+}
+
+async function claimEventTypeMedia(
+  ctx: WriteCtx,
+  base: {
+    eventTypeId: Id<"eventTypes">;
+    actorProfileId: Id<"userProfile">;
+    actorIsPlatformAdmin: boolean;
+    organizationId: Id<"organizations">;
+  },
+  fileIds: Id<"fileRecords">[],
+): Promise<Array<Id<"_storage">>> {
+  if (fileIds.length === 0) return [];
+  const claimed = await claimGatewayFileIds(ctx, {
+    fileIds,
+    claimedByType: "eventType",
+    claimedById: base.eventTypeId,
+    actorProfileId: base.actorProfileId,
+    actorIsPlatformAdmin: base.actorIsPlatformAdmin,
+    organizationId: base.organizationId,
+  });
+  return claimed.map((file) => file.storageId);
+}
+
+async function assertActivePriceBookInOrg(
+  ctx: DbCtx,
+  organizationId: Id<"organizations">,
+  priceBookId: Id<"priceBooks">,
+): Promise<void> {
+  const book = await getPriceBookById(ctx, {
+    organizationId,
+    priceBookId,
+  });
+  if (!book) {
+    throw new ConvexError("Price book not found in this organization");
+  }
+  if (book.status !== "active") {
+    throw new ConvexError("Price book is archived");
+  }
+}
+
+async function assertEventTypeTimeZoneChangeable(
+  ctx: DbCtx,
+  eventType: Doc<"eventTypes">,
+  timeZone: string,
+): Promise<void> {
+  assertValidTimeZone(timeZone);
+  if (timeZone === eventType.timeZone) return;
+  const existingSeries = await ctx.db
+    .query("eventSeries")
+    .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
+    .first();
+  if (existingSeries) {
+    throw new ConvexError(
+      "timeZone cannot be changed after series have been created",
+    );
+  }
+}
+
+async function loadEventTypeCapacityTargets(
+  ctx: DbCtx,
+  eventTypeId: Id<"eventTypes">,
+  capacity: number,
+): Promise<Array<Doc<"occurrences">>> {
+  if (!Number.isSafeInteger(capacity) || capacity < 1) {
+    throw new ConvexError("capacity must be a positive integer");
+  }
+  const future = await ctx.db
+    .query("occurrences")
+    .withIndex("by_type_status_start", (q) =>
+      q
+        .eq("eventTypeId", eventTypeId)
+        .eq("status", "scheduled")
+        .gte("startsAt", Date.now()),
+    )
+    .take(1001);
+  if (future.length > 1000) {
+    throw new ConvexError(
+      "Too many future occurrences to update capacity safely",
+    );
+  }
+  let maxSeated = 0;
+  for (const occ of future) {
+    const seated = await countSeatHolding(ctx, occ._id);
+    if (seated > maxSeated) maxSeated = seated;
+  }
+  if (capacity < maxSeated) {
+    throw new ConvexError(
+      `capacity cannot be below current registrations (${maxSeated} seated)`,
+    );
+  }
+  return future;
+}
+
+async function syncEventTypeCapacityTargets(
+  ctx: WriteCtx,
+  occurrences: ReadonlyArray<Doc<"occurrences">>,
+  capacity: number,
+): Promise<void> {
+  for (const occ of occurrences) {
+    await ctx.db.patch("occurrences", occ._id, { capacity });
+  }
+  // Freed seats go to the FIFO waitlist immediately, not to later registrants.
+  for (const occ of occurrences) {
+    const fresh = await ctx.db.get("occurrences", occ._id);
+    if (fresh) await recountAndPromote(ctx, fresh);
+  }
+}
+
 /**
  * Load an event type by id scoped to an organization.
  *
@@ -702,8 +837,7 @@ export async function listEventTypeDocsForOrgByStatus(
       q.eq("organizationId", args.organizationId).eq("status", args.status),
     )
     .take(limit + 1);
-  const truncated = raw.length > limit;
-  return { rows: truncated ? raw.slice(0, limit) : raw, truncated };
+  return sliceLookaheadPage(raw, limit);
 }
 
 /** Arguments for `listEventTypeDocsByOrgStatusVisibility`. */
@@ -713,6 +847,23 @@ export interface ListEventTypeDocsByOrgStatusVisibilityArgs {
   visibility: Doc<"eventTypes">["visibility"];
   /** Requested row cap in `[1, MAX_EVENT_TYPE_SCAN]`; defaults to the cap. */
   limit?: number;
+}
+
+async function scanEventTypeDocsByOrgStatusVisibility(
+  ctx: DbCtx,
+  args: ListEventTypeDocsByOrgStatusVisibilityArgs,
+): Promise<{ raw: Array<Doc<"eventTypes">>; limit: number }> {
+  const limit = resolveScanLimit(args.limit, MAX_EVENT_TYPE_SCAN);
+  const raw = await ctx.db
+    .query("eventTypes")
+    .withIndex("by_org_status_visibility", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .eq("status", args.status)
+        .eq("visibility", args.visibility),
+    )
+    .take(limit + 1);
+  return { raw, limit };
 }
 
 /**
@@ -726,18 +877,11 @@ export async function listEventTypeDocsByOrgStatusVisibility(
   ctx: DbCtx,
   args: ListEventTypeDocsByOrgStatusVisibilityArgs,
 ): Promise<{ rows: Array<Doc<"eventTypes">>; truncated: boolean }> {
-  const limit = resolveScanLimit(args.limit, MAX_EVENT_TYPE_SCAN);
-  const raw = await ctx.db
-    .query("eventTypes")
-    .withIndex("by_org_status_visibility", (q) =>
-      q
-        .eq("organizationId", args.organizationId)
-        .eq("status", args.status)
-        .eq("visibility", args.visibility),
-    )
-    .take(limit + 1);
-  const truncated = raw.length > limit;
-  return { rows: truncated ? raw.slice(0, limit) : raw, truncated };
+  const { raw, limit } = await scanEventTypeDocsByOrgStatusVisibility(
+    ctx,
+    args,
+  );
+  return sliceLookaheadPage(raw, limit);
 }
 
 /**
@@ -753,16 +897,10 @@ export async function listEventTypeDocsByOrgStatusVisibilityPage(
   ctx: DbCtx,
   args: ListEventTypeDocsByOrgStatusVisibilityArgs,
 ): Promise<{ rows: Array<Doc<"eventTypes">>; truncated: boolean }> {
-  const limit = resolveScanLimit(args.limit, MAX_EVENT_TYPE_SCAN);
-  const raw = await ctx.db
-    .query("eventTypes")
-    .withIndex("by_org_status_visibility", (q) =>
-      q
-        .eq("organizationId", args.organizationId)
-        .eq("status", args.status)
-        .eq("visibility", args.visibility),
-    )
-    .take(limit + 1);
+  const { raw, limit } = await scanEventTypeDocsByOrgStatusVisibility(
+    ctx,
+    args,
+  );
   return { rows: raw, truncated: raw.length > limit };
 }
 
@@ -810,8 +948,7 @@ export async function listEventTypeResourceDocs(
     .query("eventTypeResources")
     .withIndex("by_type", (q) => q.eq("eventTypeId", args.eventTypeId))
     .take(limit + 1);
-  const truncated = raw.length > limit;
-  return { rows: truncated ? raw.slice(0, limit) : raw, truncated };
+  return sliceLookaheadPage(raw, limit);
 }
 
 /** Arguments for `listEventTypeResourceDocsByResource`. */
@@ -835,8 +972,7 @@ export async function listEventTypeResourceDocsByResource(
     .query("eventTypeResources")
     .withIndex("by_resource", (q) => q.eq("resourceId", args.resourceId))
     .take(limit + 1);
-  const truncated = raw.length > limit;
-  return { rows: truncated ? raw.slice(0, limit) : raw, truncated };
+  return sliceLookaheadPage(raw, limit);
 }
 
 /** Arguments for `listEventTypeMaterialDocs`. */
@@ -859,8 +995,7 @@ export async function listEventTypeMaterialDocs(
     .query("eventTypeMaterials")
     .withIndex("by_type", (q) => q.eq("eventTypeId", args.eventTypeId))
     .take(limit + 1);
-  const truncated = raw.length > limit;
-  return { rows: truncated ? raw.slice(0, limit) : raw, truncated };
+  return sliceLookaheadPage(raw, limit);
 }
 
 /** Arguments for `listEventTypeMaterialDocsByMaterial`. */
@@ -884,8 +1019,7 @@ export async function listEventTypeMaterialDocsByMaterial(
     .query("eventTypeMaterials")
     .withIndex("by_material", (q) => q.eq("materialId", args.materialId))
     .take(limit + 1);
-  const truncated = raw.length > limit;
-  return { rows: truncated ? raw.slice(0, limit) : raw, truncated };
+  return sliceLookaheadPage(raw, limit);
 }
 
 /**
@@ -1125,8 +1259,7 @@ export async function listEventTypesForViewerPage(
               ),
             )
             .take(limit + 1);
-    const truncated = raw.length > limit;
-    const pageRows = truncated ? raw.slice(0, limit) : raw;
+    const { rows: pageRows, truncated } = sliceLookaheadPage(raw, limit);
     const last = pageRows[pageRows.length - 1];
     return {
       items: pageRows.map((r) => stripEventTypeStorageIds(r)),
@@ -1177,8 +1310,7 @@ export async function listEventTypesForViewerPage(
       merged.push(chosen);
     }
   }
-  const truncated = merged.length > limit;
-  const pageRows = truncated ? merged.slice(0, limit) : merged;
+  const { rows: pageRows, truncated } = sliceLookaheadPage(merged, limit);
   const last = pageRows[pageRows.length - 1];
   return {
     items: pageRows.map((r) =>
@@ -1248,16 +1380,7 @@ export async function getEventTypeBySlug(
   ctx: ReadStorageCtx,
   args: GetEventTypeBySlugArgs,
 ): Promise<EventTypeStaffDetailDto> {
-  const slug = args.slug.trim();
-  if (!slug) {
-    throw new ConvexError("Event type not found in this organization");
-  }
-  const eventType = await ctx.db
-    .query("eventTypes")
-    .withIndex("by_org_slug", (q) =>
-      q.eq("organizationId", args.organizationId).eq("slug", slug),
-    )
-    .first();
+  const eventType = await getEventTypeBySlugRaw(ctx, args);
   if (!eventType) {
     throw new ConvexError("Event type not found in this organization");
   }
@@ -1380,16 +1503,7 @@ export async function createEventType(
   }
   assertRecurrenceFields(args);
   if (args.priceBookId) {
-    const book = await getPriceBookById(ctx, {
-      organizationId,
-      priceBookId: args.priceBookId,
-    });
-    if (!book) {
-      throw new ConvexError("Price book not found in this organization");
-    }
-    if (book.status !== "active") {
-      throw new ConvexError("Price book is archived");
-    }
+    await assertActivePriceBookInOrg(ctx, organizationId, args.priceBookId);
   }
   assertFormDefinition(args.formFields);
   const fileTypes =
@@ -1435,36 +1549,28 @@ export async function createEventType(
     availableDays,
     availability: args.availability ?? "available",
   });
+  const claimBase = {
+    eventTypeId,
+    actorProfileId: args.actorProfileId,
+    actorIsPlatformAdmin: args.actorIsPlatformAdmin,
+    organizationId,
+  };
   if (args.imageFileIds !== undefined) {
-    const claimed =
-      args.imageFileIds.length > 0
-        ? await claimGatewayFileIds(ctx, {
-            fileIds: args.imageFileIds,
-            claimedByType: "eventType",
-            claimedById: eventTypeId,
-            actorProfileId: args.actorProfileId,
-            actorIsPlatformAdmin: args.actorIsPlatformAdmin,
-            organizationId,
-          })
-        : [];
     await ctx.db.patch("eventTypes", eventTypeId, {
-      imagesStorageIds: claimed.map((file) => file.storageId),
+      imagesStorageIds: await claimEventTypeMedia(
+        ctx,
+        claimBase,
+        args.imageFileIds,
+      ),
     });
   }
   if (args.sampleFileIds !== undefined) {
-    const claimed =
-      args.sampleFileIds.length > 0
-        ? await claimGatewayFileIds(ctx, {
-            fileIds: args.sampleFileIds,
-            claimedByType: "eventType",
-            claimedById: eventTypeId,
-            actorProfileId: args.actorProfileId,
-            actorIsPlatformAdmin: args.actorIsPlatformAdmin,
-            organizationId,
-          })
-        : [];
     await ctx.db.patch("eventTypes", eventTypeId, {
-      sampleStorageIds: claimed.map((file) => file.storageId),
+      sampleStorageIds: await claimEventTypeMedia(
+        ctx,
+        claimBase,
+        args.sampleFileIds,
+      ),
     });
   }
   await enqueueTargetModeration(ctx, {
@@ -1521,18 +1627,7 @@ export async function updateEventType(
     patch.description = args.description;
   }
   if (args.timeZone !== undefined) {
-    assertValidTimeZone(args.timeZone);
-    if (args.timeZone !== eventType.timeZone) {
-      const existingSeries = await ctx.db
-        .query("eventSeries")
-        .withIndex("by_type", (q) => q.eq("eventTypeId", eventType._id))
-        .first();
-      if (existingSeries) {
-        throw new ConvexError(
-          "timeZone cannot be changed after series have been created",
-        );
-      }
-    }
+    await assertEventTypeTimeZoneChangeable(ctx, eventType, args.timeZone);
     patch.timeZone = args.timeZone;
   }
   if (args.durationMinutes !== undefined) {
@@ -1550,35 +1645,12 @@ export async function updateEventType(
   }
   let capacityTargetOccurrences: Array<Doc<"occurrences">> = [];
   if (args.capacity !== undefined) {
-    if (!Number.isSafeInteger(args.capacity) || args.capacity < 1) {
-      throw new ConvexError("capacity must be a positive integer");
-    }
     patch.capacity = args.capacity;
-    const future = await ctx.db
-      .query("occurrences")
-      .withIndex("by_type_status_start", (q) =>
-        q
-          .eq("eventTypeId", eventType._id)
-          .eq("status", "scheduled")
-          .gte("startsAt", Date.now()),
-      )
-      .take(1001);
-    if (future.length > 1000) {
-      throw new ConvexError(
-        "Too many future occurrences to update capacity safely",
-      );
-    }
-    capacityTargetOccurrences = future;
-    let maxSeated = 0;
-    for (const occ of capacityTargetOccurrences) {
-      const seated = await countSeatHolding(ctx, occ._id);
-      if (seated > maxSeated) maxSeated = seated;
-    }
-    if (args.capacity < maxSeated) {
-      throw new ConvexError(
-        `capacity cannot be below current registrations (${maxSeated} seated)`,
-      );
-    }
+    capacityTargetOccurrences = await loadEventTypeCapacityTargets(
+      ctx,
+      eventType._id,
+      args.capacity,
+    );
   }
   if (args.visibility !== undefined) patch.visibility = args.visibility;
   if (args.category !== undefined) {
@@ -1607,45 +1679,28 @@ export async function updateEventType(
     patch.availability = args.availability;
   }
   if (args.priceBookId !== undefined) {
-    const book = await getPriceBookById(ctx, {
-      organizationId,
-      priceBookId: args.priceBookId,
-    });
-    if (!book) {
-      throw new ConvexError("Price book not found in this organization");
-    }
-    if (book.status !== "active") {
-      throw new ConvexError("Price book is archived");
-    }
+    await assertActivePriceBookInOrg(ctx, organizationId, args.priceBookId);
     patch.priceBookId = args.priceBookId;
   }
+  const claimBase = {
+    eventTypeId: eventType._id,
+    actorProfileId: args.actorProfileId,
+    actorIsPlatformAdmin: args.actorIsPlatformAdmin,
+    organizationId,
+  };
   if (args.imageFileIds !== undefined) {
-    const claimed =
-      args.imageFileIds.length > 0
-        ? await claimGatewayFileIds(ctx, {
-            fileIds: args.imageFileIds,
-            claimedByType: "eventType",
-            claimedById: eventType._id,
-            actorProfileId: args.actorProfileId,
-            actorIsPlatformAdmin: args.actorIsPlatformAdmin,
-            organizationId,
-          })
-        : [];
-    patch.imagesStorageIds = claimed.map((file) => file.storageId);
+    patch.imagesStorageIds = await claimEventTypeMedia(
+      ctx,
+      claimBase,
+      args.imageFileIds,
+    );
   }
   if (args.sampleFileIds !== undefined) {
-    const claimed =
-      args.sampleFileIds.length > 0
-        ? await claimGatewayFileIds(ctx, {
-            fileIds: args.sampleFileIds,
-            claimedByType: "eventType",
-            claimedById: eventType._id,
-            actorProfileId: args.actorProfileId,
-            actorIsPlatformAdmin: args.actorIsPlatformAdmin,
-            organizationId,
-          })
-        : [];
-    patch.sampleStorageIds = claimed.map((file) => file.storageId);
+    patch.sampleStorageIds = await claimEventTypeMedia(
+      ctx,
+      claimBase,
+      args.sampleFileIds,
+    );
   }
   if (Object.keys(patch).length === 0) return;
   await ctx.db.patch("eventTypes", eventType._id, patch);
@@ -1661,14 +1716,11 @@ export async function updateEventType(
     });
   }
   if (args.capacity !== undefined) {
-    for (const occ of capacityTargetOccurrences) {
-      await ctx.db.patch("occurrences", occ._id, { capacity: args.capacity });
-    }
-    // Freed seats go to the FIFO waitlist immediately, not to later registrants.
-    for (const occ of capacityTargetOccurrences) {
-      const fresh = await ctx.db.get("occurrences", occ._id);
-      if (fresh) await recountAndPromote(ctx, fresh);
-    }
+    await syncEventTypeCapacityTargets(
+      ctx,
+      capacityTargetOccurrences,
+      args.capacity,
+    );
   }
   await writeAudit(ctx, {
     organizationId,
@@ -1753,12 +1805,10 @@ export async function setEventTypeResources(
     args.eventTypeId,
     args.organizationId,
   );
-  const distinctResourceIds = [...new Set(args.resourceIds)];
-  if (distinctResourceIds.length > MAX_EVENT_TYPE_LINK_SCAN) {
-    throw new ConvexError(
-      `resourceIds must contain at most ${MAX_EVENT_TYPE_LINK_SCAN} distinct ids`,
-    );
-  }
+  const distinctResourceIds = validateDistinctIds(
+    args.resourceIds,
+    "resourceIds",
+  );
   for (const resourceId of distinctResourceIds) {
     const resource = await getResourceById(ctx, {
       organizationId: args.organizationId,
@@ -1810,12 +1860,10 @@ export async function setEventTypeMaterials(
     args.eventTypeId,
     args.organizationId,
   );
-  const distinctMaterialIds = [...new Set(args.materialIds)];
-  if (distinctMaterialIds.length > MAX_EVENT_TYPE_LINK_SCAN) {
-    throw new ConvexError(
-      `materialIds must contain at most ${MAX_EVENT_TYPE_LINK_SCAN} distinct ids`,
-    );
-  }
+  const distinctMaterialIds = validateDistinctIds(
+    args.materialIds,
+    "materialIds",
+  );
   for (const materialId of distinctMaterialIds) {
     const material = await getMaterialById(ctx, {
       organizationId: args.organizationId,

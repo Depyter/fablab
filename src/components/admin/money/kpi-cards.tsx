@@ -1,8 +1,8 @@
 import { api } from "@convex/_generated/api";
 import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
-import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
-import { formatPHP } from "@/components/admin/shared/format";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { formatPHP, plural } from "@/components/admin/shared/format";
 import { ErrorState } from "@/components/admin/shared/states";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -73,7 +73,7 @@ export function KpiCards() {
     return (
       <ErrorState
         title="Couldn’t load the money summary"
-        message={errorMessage(summaryQuery.error)}
+        message={cleanErrorMessage(summaryQuery.error)}
         onRetry={() => void summaryQuery.refetch()}
       />
     );
@@ -97,7 +97,7 @@ export function KpiCards() {
         <KpiCard
           label="Upcoming occurrences"
           value={String(summary.upcomingScheduledOccurrences)}
-          sub={`${summary.activeRegistrations} active registrations`}
+          sub={plural(summary.activeRegistrations, "active registration")}
         />
         <KpiCard
           label="Feedback"
@@ -106,7 +106,7 @@ export function KpiCards() {
               ? "—"
               : `${summary.averageFeedbackRating.toFixed(1)} / 5`
           }
-          sub={`${summary.feedbackCount} response${summary.feedbackCount === 1 ? "" : "s"}`}
+          sub={plural(summary.feedbackCount, "response")}
         />
       </div>
 
@@ -122,7 +122,7 @@ export function KpiCards() {
           </div>
           <CardDescription>
             {summary.openPaymentIntents > 0
-              ? `${summary.openPaymentIntents} open payment intent${summary.openPaymentIntents === 1 ? "" : "s"} awaiting action.`
+              ? `${plural(summary.openPaymentIntents, "open payment intent")} awaiting action.`
               : "No open payment intents."}
             {summary.truncated
               ? " Some figures are capped at 2,000 rows and may be partial."

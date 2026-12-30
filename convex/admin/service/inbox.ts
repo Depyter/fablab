@@ -6,11 +6,6 @@
 // endpoint in ../inbox.ts stays a thin authz/validator wrapper over
 // getStaffInbox.
 //
-// Bounded snapshot contract: every section scans an explicit window and
-// reports truncation (`truncated` flags per section, plus the legacy
-// `countsCapped` flags on delivery/files counts) rather than silently
-// truncating. No continuation cursor is exposed by this aggregate yet.
-//
 // Cross-domain reads route through the owning domain service barrels:
 // bookings/bookingLines/payments/paymentIntents via bookings; eventTypes/
 // occurrences/registrations via events; fileRecords via the files-gateway
@@ -37,7 +32,7 @@ import {
 } from "../../events/service";
 import { getStaffInboxFilesAttentionProjection } from "../../filesGateway/service";
 import { getProfileDisplayName } from "../../identity/service";
-import { compareStrings } from "../../lib/invariants";
+import { compareStrings, sliceLookaheadPage } from "../../lib/invariants";
 import { listNotificationFailureProjectionForOrg } from "../../notify/service";
 import { listDomainEventFailureProjectionForOrg } from "../../outbox/service";
 import { getWebhookDeliveryFailureProjection } from "../../webhooks/service";
@@ -62,8 +57,6 @@ const FLAGGED_RECENT_LIMIT = 10;
 const DOMAIN_EVENT_RECENT_LIMIT = 10;
 const WEBHOOK_RECENT_LIMIT = 10;
 const NOTIFICATION_RECENT_LIMIT = 5;
-
-const compareIds = compareStrings;
 
 interface ScheduleWindow {
   startsAt: number;
@@ -231,7 +224,6 @@ export interface StaffInboxResult {
 export interface GetStaffInboxArgs {
   organizationId: Id<"organizations">;
   timeZone: string;
-  actorIsPlatformAdmin: boolean;
   now: number;
 }
 
@@ -349,143 +341,153 @@ function buildTodayScheduleItemDto(
   };
 }
 
-/**
- * Build the bounded, org-scoped staff inbox aggregate. The caller must have
- * already resolved an active organization membership and staff-tier
- * authorization; this service only reads and projects rows for that org via
- * the owning domain service APIs.
- */
-export async function getStaffInbox(
-  ctx: ReadCtx,
-  args: GetStaffInboxArgs,
-): Promise<StaffInboxResult> {
-  const { organizationId, timeZone, actorIsPlatformAdmin, now } = args;
+type ProfileNameResolver = (profileId: Id<"userProfile">) => Promise<string>;
 
+function createProfileNameResolver(ctx: ReadCtx): ProfileNameResolver {
   const profileNames = new Map<Id<"userProfile">, string>();
-  const profileName = async (profileId: Id<"userProfile">): Promise<string> => {
+  return async (profileId) => {
     const cached = profileNames.get(profileId);
     if (cached !== undefined) return cached;
     const name = await getProfileDisplayName(ctx, profileId, "Unknown");
     profileNames.set(profileId, name);
     return name;
   };
+}
 
-  // Decisions: pending bookings, oldest first (longest waiting wins).
-  const pendingBookingScan = await listBookingDocsByOrg(ctx, {
-    organizationId,
+async function loadDecisions(
+  ctx: ReadCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    profileName: ProfileNameResolver;
+  },
+): Promise<{ items: StaffInboxDecisionDto[]; truncated: boolean }> {
+  const scan = await listBookingDocsByOrg(ctx, {
+    organizationId: args.organizationId,
     status: "pending",
     order: "asc",
     limit: SECTION_LIMIT,
   });
-  const decisionsTruncated = pendingBookingScan.truncated;
-  const pendingBookings = pendingBookingScan.rows;
-  const decisions: StaffInboxDecisionDto[] = [];
-  for (const booking of pendingBookings) {
-    decisions.push(
+  const items: StaffInboxDecisionDto[] = [];
+  for (const booking of scan.rows) {
+    items.push(
       buildDecisionDto(
         booking,
-        await profileName(booking.participantProfileId),
+        await args.profileName(booking.participantProfileId),
       ),
     );
   }
+  return { items, truncated: scan.truncated };
+}
 
-  // Money to verify: participant-submitted payments awaiting staff
-  // confirmation, newest first, via the bounded org+status+kind index.
-  // Refund-kind rows are excluded by the index predicate: they are
-  // staff-issued, never participant-submitted money to verify. The candidate
-  // window is 25 rows; invalid org/booking joins are skipped but still mark
-  // the candidate scan truncated when a 26th row exists.
-  const unverifiedPaymentScan = await listUnverifiedPaymentDocsForOrg(ctx, {
-    organizationId,
+async function loadMoneyToVerify(
+  ctx: ReadCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    profileName: ProfileNameResolver;
+  },
+): Promise<{ items: StaffInboxMoneyToVerifyDto[]; truncated: boolean }> {
+  const scan = await listUnverifiedPaymentDocsForOrg(ctx, {
+    organizationId: args.organizationId,
     order: "desc",
     limit: SECTION_LIMIT + 1,
   });
-  const moneyToVerifyTruncated = unverifiedPaymentScan.length > SECTION_LIMIT;
-  const unverifiedPayments = unverifiedPaymentScan.slice(0, SECTION_LIMIT);
-  const moneyToVerify: StaffInboxMoneyToVerifyDto[] = [];
+  const { rows: unverifiedPayments, truncated } = sliceLookaheadPage(
+    scan,
+    SECTION_LIMIT,
+  );
+  const items: StaffInboxMoneyToVerifyDto[] = [];
   for (const payment of unverifiedPayments) {
     const booking = await getBookingById(ctx, {
       bookingId: payment.bookingId,
-      organizationId,
+      organizationId: args.organizationId,
     });
     if (!booking) continue;
-    moneyToVerify.push(
+    items.push(
       buildMoneyToVerifyDto(
         payment,
         booking,
-        await profileName(booking.participantProfileId),
+        await args.profileName(booking.participantProfileId),
       ),
     );
   }
+  return { items, truncated };
+}
 
-  // Pending approvals: registrations waiting on staff approval. The
-  // occurrence/eventType joins are org-checked and fall back to null so the UI
-  // can disable Approve with an honest reason instead of acting on a session
-  // that has passed or an event that is no longer active.
-  const pendingRegistrationScan = await listRegistrationDocsByOrgStatus(ctx, {
-    organizationId,
+async function loadPendingApprovals(
+  ctx: ReadCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    profileName: ProfileNameResolver;
+  },
+): Promise<{ items: StaffInboxPendingApprovalDto[]; truncated: boolean }> {
+  const scan = await listRegistrationDocsByOrgStatus(ctx, {
+    organizationId: args.organizationId,
     status: "pendingApproval",
     order: "asc",
     limit: SECTION_LIMIT,
   });
-  const pendingApprovalsTruncated = pendingRegistrationScan.truncated;
-  const pendingRegistrations = pendingRegistrationScan.rows;
-  const pendingApprovals: StaffInboxPendingApprovalDto[] = [];
-  for (const registration of pendingRegistrations) {
+  const items: StaffInboxPendingApprovalDto[] = [];
+  for (const registration of scan.rows) {
     const eventType = await getEventTypeById(ctx, {
-      organizationId,
+      organizationId: args.organizationId,
       eventTypeId: registration.eventTypeId,
     });
     const occurrence = await getOccurrenceById(ctx, {
-      organizationId,
+      organizationId: args.organizationId,
       occurrenceId: registration.occurrenceId,
     });
-    pendingApprovals.push(
+    items.push(
       buildPendingApprovalDto(
         registration,
         eventType,
         occurrence,
-        await profileName(registration.participantProfileId),
+        await args.profileName(registration.participantProfileId),
       ),
     );
   }
+  return { items, truncated: scan.truncated };
+}
 
-  // Expiring intents: open payment holds expiring within 10 minutes
-  // (already-expired holds included), soonest expiry first. The scan walks
-  // newest-created-first so a long tail of old requiresAction rows cannot
-  // crowd out recently-created holds about to expire.
-  const openIntentsScan = await listOpenPaymentIntentsForOrg(ctx, {
-    organizationId,
+async function loadExpiringIntents(
+  ctx: ReadCtx,
+  args: { organizationId: Id<"organizations">; now: number },
+): Promise<{ items: StaffInboxExpiringIntentDto[]; truncated: boolean }> {
+  const scan = await listOpenPaymentIntentsForOrg(ctx, {
+    organizationId: args.organizationId,
     limit: EXPIRING_SCAN_LIMIT + 1,
   });
-  const expiringScanCapped = openIntentsScan.length > EXPIRING_SCAN_LIMIT;
-  const openIntents = openIntentsScan.slice(0, EXPIRING_SCAN_LIMIT);
+  const { rows: openIntents, truncated: expiringScanCapped } =
+    sliceLookaheadPage(scan, EXPIRING_SCAN_LIMIT);
   const soonExpiringCandidates = openIntents
-    .filter((intent) => intent.expiresAt <= now + EXPIRING_WINDOW_MS)
+    .filter((intent) => intent.expiresAt <= args.now + EXPIRING_WINDOW_MS)
     .sort((a, b) => a.expiresAt - b.expiresAt);
-  const expiringIntentsTruncated =
-    expiringScanCapped || soonExpiringCandidates.length > SECTION_LIMIT;
-  const soonExpiring = soonExpiringCandidates.slice(0, SECTION_LIMIT);
-  const expiringIntents: StaffInboxExpiringIntentDto[] = [];
+  const { rows: soonExpiring, truncated: expiringCandidatesTruncated } =
+    sliceLookaheadPage(soonExpiringCandidates, SECTION_LIMIT);
+  const items: StaffInboxExpiringIntentDto[] = [];
   for (const intent of soonExpiring) {
     const booking = await getBookingById(ctx, {
       bookingId: intent.bookingId,
-      organizationId,
+      organizationId: args.organizationId,
     });
     const bookingTitle = booking?.title ?? "Unknown booking";
-    expiringIntents.push(buildExpiringIntentDto(intent, bookingTitle));
+    items.push(buildExpiringIntentDto(intent, bookingTitle));
   }
+  return {
+    items,
+    truncated: expiringScanCapped || expiringCandidatesTruncated,
+  };
+}
 
-  // Happening today: bookings whose lines (or linked occurrence) overlap
-  // today in the org timezone (endsAt > dayStart && startsAt < dayEnd),
-  // including long span-over-midnight rows that started up to 31 days
-  // earlier. The scan window therefore starts 31 days before dayStart
-  // (lookback, existing caps and truncation flags preserved); rows ending
-  // at/before dayStart or starting at/after dayEnd are filtered out below.
-  // Deduped per booking and sorted by start. Cancelled / rejected bookings
-  // are dropped; completion/payment state rides along so the UI can derive
-  // the single next step per row.
-  const todayBounds = zonedDayBounds(timeZone, now);
+async function loadTodaySchedule(
+  ctx: ReadCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    timeZone: string;
+    now: number;
+    profileName: ProfileNameResolver;
+  },
+): Promise<{ todaySchedule: StaffInboxTodayScheduleDto; truncated: boolean }> {
+  const todayBounds = zonedDayBounds(args.timeZone, args.now);
   const todayScanStart = todayBounds.startMs - TODAY_SPAN_LOOKBACK_MS;
   const overlapsToday = (startsAt: number, endsAt: number): boolean =>
     endsAt > todayBounds.startMs && startsAt < todayBounds.endMs;
@@ -503,10 +505,8 @@ export async function getStaffInbox(
     existing.startsAt = Math.min(existing.startsAt, startsAt);
     existing.endsAt = Math.max(existing.endsAt, endsAt);
   };
-  // Scan newest-first inside the 31-day overlap window so historical rows at
-  // the start of the lookback cannot consume the cap and starve today's rows.
   const todayLines = await listBookingLineDocsByOrgWindow(ctx, {
-    organizationId,
+    organizationId: args.organizationId,
     rangeStart: todayScanStart,
     rangeEndExclusive: todayBounds.endMs,
     order: "desc",
@@ -518,7 +518,7 @@ export async function getStaffInbox(
     mergeScheduleWindow(line.bookingId, line.startsAt, line.endsAt);
   }
   const todayOccurrences = await listOccurrenceDocsByOrgWindow(ctx, {
-    organizationId,
+    organizationId: args.organizationId,
     rangeStart: todayScanStart,
     rangeEndExclusive: todayBounds.endMs,
     order: "desc",
@@ -532,7 +532,7 @@ export async function getStaffInbox(
     if (!overlapsToday(occurrence.startsAt, occurrence.endsAt)) continue;
     const occurrenceBookings = await listBookingDocsByOccurrence(ctx, {
       occurrenceId: occurrence._id,
-      organizationId,
+      organizationId: args.organizationId,
       order: "asc",
       limit: TODAY_OCCURRENCE_BOOKINGS_LIMIT,
     });
@@ -544,30 +544,32 @@ export async function getStaffInbox(
     }
   }
   const sortedSchedule = [...scheduleByBooking.entries()].sort(
-    (a, b) => a[1].startsAt - b[1].startsAt || compareIds(a[0], b[0]),
+    (a, b) => a[1].startsAt - b[1].startsAt || compareStrings(a[0], b[0]),
   );
-  const todayScheduleItems: StaffInboxTodayScheduleItemDto[] = [];
+  const items: StaffInboxTodayScheduleItemDto[] = [];
   let todayScheduleCutByLimit = false;
   for (const [bookingId, window] of sortedSchedule) {
     const booking = await getBookingById(ctx, {
       bookingId,
-      organizationId,
+      organizationId: args.organizationId,
     });
     if (!booking) continue;
     if (booking.status === "cancelled" || booking.status === "rejected") {
       continue;
     }
-    if (todayScheduleItems.length >= SECTION_LIMIT) {
+    if (items.length >= SECTION_LIMIT) {
       // Only an actual visible row beyond the cap counts as cut; hidden
       // cancelled/rejected/missing joins must not report truncation.
       todayScheduleCutByLimit = true;
       break;
     }
-    const participantName = await profileName(booking.participantProfileId);
+    const participantName = await args.profileName(
+      booking.participantProfileId,
+    );
     const assignedStaffName = booking.assignedStaffProfileId
-      ? await profileName(booking.assignedStaffProfileId)
+      ? await args.profileName(booking.assignedStaffProfileId)
       : null;
-    todayScheduleItems.push(
+    items.push(
       buildTodayScheduleItemDto(
         booking,
         window,
@@ -576,75 +578,60 @@ export async function getStaffInbox(
       ),
     );
   }
-  const todayScheduleTruncated =
-    todayScheduleScanCapped || todayScheduleCutByLimit;
+  return {
+    todaySchedule: {
+      timeZone: args.timeZone,
+      dayStart: todayBounds.startMs,
+      dayEnd: todayBounds.endMs,
+      items,
+    },
+    truncated: todayScheduleScanCapped || todayScheduleCutByLimit,
+  };
+}
 
-  // Delivery failures: dead-lettered domain events (explicit marker plus the
-  // legacy fallback), failed/dead webhook deliveries, and dead-lettered
-  // notifications, each delegated to its owning domain's bounded failure
-  // projection. Counts are bounded by the scan window: countsCapped is true
-  // when any candidate scan hit its take cap, in which case the counts
-  // describe only the recent window scanned; truncated also accounts for the
-  // capped recent arrays below.
+async function loadDeliveryFailures(
+  ctx: ReadCtx,
+  args: { organizationId: Id<"organizations"> },
+): Promise<{
+  deliveryFailures: StaffInboxDeliveryFailuresDto;
+  truncated: boolean;
+}> {
   const domainEventFailures = await listDomainEventFailureProjectionForOrg(
     ctx,
     {
-      organizationId,
+      organizationId: args.organizationId,
       scanLimit: SCAN_LIMIT,
       recentLimit: DOMAIN_EVENT_RECENT_LIMIT,
     },
   );
   const webhookFailures = await getWebhookDeliveryFailureProjection(ctx, {
-    organizationId,
+    organizationId: args.organizationId,
     scanLimit: SCAN_LIMIT,
     recentLimit: WEBHOOK_RECENT_LIMIT,
   });
   const notificationFailures = await listNotificationFailureProjectionForOrg(
     ctx,
     {
-      organizationId,
+      organizationId: args.organizationId,
       limit: NOTIFICATION_SCAN_LIMIT,
       recentLimit: NOTIFICATION_RECENT_LIMIT,
     },
   );
-  // Use each provider's own look-ahead truncated/countsCapped flags instead
-  // of re-deriving caps from row counts: an exact-cap scan (e.g. exactly 200
-  // webhook deliveries scanned, no 201st) is not capped, and `>=` derivations
-  // reported false positives there. The notification provider exposes scan
-  // truncation but no recent-truncated flag, so its recent cut remains the
-  // honest `count > recentLimit` check.
-  const deliveryCountsCapped =
+  // Trust provider look-ahead truncation flags; the notification provider
+  // exposes scan truncation only, so its recent cut stays `count > recentLimit`.
+  const countsCapped =
     domainEventFailures.countsCapped ||
     webhookFailures.truncated ||
     notificationFailures.truncated;
-  const deliveryFailuresTruncated =
+  const truncated =
     domainEventFailures.truncated ||
     webhookFailures.truncated ||
     webhookFailures.recentTruncated ||
     notificationFailures.truncated ||
     notificationFailures.count > NOTIFICATION_RECENT_LIMIT;
-
-  // Files attention: flagged uploads (never claimable/servable) plus a
-  // pending-moderation count so the queue size stays visible. The files
-  // gateway projection owns the bounded scans, untagged default-org/platform-
-  // admin visibility rules, countsCapped flag, and recent truncation.
-  const filesAttentionProjection = await getStaffInboxFilesAttentionProjection(
-    ctx,
-    {
-      organizationId,
-      actorIsPlatformAdmin,
-      scanLimit: SCAN_LIMIT,
-      recentLimit: FLAGGED_RECENT_LIMIT,
-    },
-  );
-
   return {
-    decisions,
-    moneyToVerify,
-    pendingApprovals,
-    expiringIntents,
     deliveryFailures: {
-      countsCapped: deliveryCountsCapped,
+      countsCapped,
       domainEvents: {
         count: domainEventFailures.count,
         recent: domainEventFailures.recent,
@@ -658,26 +645,88 @@ export async function getStaffInbox(
         recent: notificationFailures.recent,
       },
     },
+    truncated,
+  };
+}
+
+async function loadFilesAttention(
+  ctx: ReadCtx,
+  args: {
+    organizationId: Id<"organizations">;
+  },
+): Promise<{
+  filesAttention: StaffInboxFilesAttentionDto;
+  truncated: boolean;
+}> {
+  const projection = await getStaffInboxFilesAttentionProjection(ctx, {
+    organizationId: args.organizationId,
+    scanLimit: SCAN_LIMIT,
+    recentLimit: FLAGGED_RECENT_LIMIT,
+  });
+  return {
     filesAttention: {
-      flagged: filesAttentionProjection.flagged,
-      flaggedCount: filesAttentionProjection.flaggedCount,
-      pendingCount: filesAttentionProjection.pendingCount,
-      countsCapped: filesAttentionProjection.countsCapped,
+      flagged: projection.flagged,
+      flaggedCount: projection.flaggedCount,
+      pendingCount: projection.pendingCount,
+      countsCapped: projection.countsCapped,
     },
-    todaySchedule: {
-      timeZone,
-      dayStart: todayBounds.startMs,
-      dayEnd: todayBounds.endMs,
-      items: todayScheduleItems,
-    },
+    truncated: projection.truncated,
+  };
+}
+
+/**
+ * Build the bounded, org-scoped staff inbox aggregate. The caller must have
+ * already resolved an active organization membership and staff-tier
+ * authorization; this service only reads and projects rows for that org via
+ * the owning domain service APIs.
+ */
+export async function getStaffInbox(
+  ctx: ReadCtx,
+  args: GetStaffInboxArgs,
+): Promise<StaffInboxResult> {
+  const { organizationId, timeZone, now } = args;
+  const profileName = createProfileNameResolver(ctx);
+  const decisions = await loadDecisions(ctx, { organizationId, profileName });
+  const moneyToVerify = await loadMoneyToVerify(ctx, {
+    organizationId,
+    profileName,
+  });
+  const pendingApprovals = await loadPendingApprovals(ctx, {
+    organizationId,
+    profileName,
+  });
+  const expiringIntents = await loadExpiringIntents(ctx, {
+    organizationId,
+    now,
+  });
+  const todaySchedule = await loadTodaySchedule(ctx, {
+    organizationId,
+    timeZone,
+    now,
+    profileName,
+  });
+  const deliveryFailures = await loadDeliveryFailures(ctx, {
+    organizationId,
+  });
+  const filesAttention = await loadFilesAttention(ctx, {
+    organizationId,
+  });
+  return {
+    decisions: decisions.items,
+    moneyToVerify: moneyToVerify.items,
+    pendingApprovals: pendingApprovals.items,
+    expiringIntents: expiringIntents.items,
+    deliveryFailures: deliveryFailures.deliveryFailures,
+    filesAttention: filesAttention.filesAttention,
+    todaySchedule: todaySchedule.todaySchedule,
     truncated: {
-      decisions: decisionsTruncated,
-      moneyToVerify: moneyToVerifyTruncated,
-      pendingApprovals: pendingApprovalsTruncated,
-      expiringIntents: expiringIntentsTruncated,
-      todaySchedule: todayScheduleTruncated,
-      deliveryFailures: deliveryFailuresTruncated,
-      filesAttention: filesAttentionProjection.truncated,
+      decisions: decisions.truncated,
+      moneyToVerify: moneyToVerify.truncated,
+      pendingApprovals: pendingApprovals.truncated,
+      expiringIntents: expiringIntents.truncated,
+      todaySchedule: todaySchedule.truncated,
+      deliveryFailures: deliveryFailures.truncated,
+      filesAttention: filesAttention.truncated,
     },
     generatedAt: now,
   };

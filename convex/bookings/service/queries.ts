@@ -1,8 +1,8 @@
-// Phase 3/7 bookings read-model domain service: owns booking detail DTO
-// projection (event type/service pricing, frozen lines/materials, resources,
-// occurrence windows, payments/receipt, attachment files, chat locators, and
-// legacy project-ui compatibility aliases), assigned-booking id listing, and
-// booking conversation lookup. Convex endpoints in ../queries.ts stay thin
+// Bookings read-model domain service: owns booking detail DTO projection
+// (event type/service pricing, frozen lines/materials, resources, occurrence
+// windows, payments/receipt, attachment files, chat locators, and legacy
+// project-ui compatibility aliases), assigned-booking id listing, and booking
+// conversation lookup. Convex endpoints in ../queries.ts stay thin
 // authz/validator wrappers over these functions; other domains should call the
 // exported query helpers instead of reading these tables directly.
 //
@@ -25,6 +25,10 @@ import {
   resolveFileRefForStorageId,
 } from "../../filesGateway/service";
 import { getProfileById } from "../../identity/service";
+import {
+  compareByCreationAsc,
+  compareByCreationDesc,
+} from "../../lib/invariants";
 import { loadBooking, MAX_BOOKING_CHILD_ROWS } from "./bookingsManage";
 import { buildPaymentDto, type PaymentDto } from "./paymentDto";
 import { scanBookingPaymentLedger } from "./paymentMath";
@@ -36,6 +40,8 @@ import {
 
 type DbCtx = Pick<QueryCtx, "db">;
 type ReadCtx = Pick<QueryCtx, "db" | "storage">;
+
+const MAX_ASSIGNED_BOOKING_IDS = 500;
 
 /** Relationship value used for `booking.read` policy decisions. */
 export type BookingRelationship = "owner" | "assignee" | "none";
@@ -187,43 +193,78 @@ export async function listAssignedBookingIdsForOrganization(
         .eq("assignedStaffProfileId", args.staffProfileId),
     )
     .order("asc")
-    .take(500);
+    .take(MAX_ASSIGNED_BOOKING_IDS);
   return rows.map((row) => row._id);
 }
 
-/**
- * Project the full booking detail DTO for an authorized viewer: org-scoped
- * event type and price-book/service-category projections (frozen line kind
- * first, price-book/booking-kind fallback), sorted booking lines with
- * gateway-resolved material image URLs, resource details, occurrence/line
- * time bounds, pricing/resource-usage/invoice snapshots with legacy project-ui
- * aliases, staff-only internal cost fields, client email limited to staff or
- * the participant, safe profile-picture URLs, eligible attachment files,
- * privacy-safe payment DTOs with the latest recorded receipt, and booking chat
- * locators. Callers must have authorized `booking.read` for the booking.
- */
-export async function getBookingDetailsForViewer(
-  ctx: ReadCtx,
-  args: GetBookingDetailsForViewerArgs,
-) {
-  const organizationId = args.organizationId;
-  const booking = args.booking;
-  const viewerProfileId = args.viewerProfileId;
-  const staff = args.viewerIsStaff;
-  const isParticipant = booking.participantProfileId === viewerProfileId;
+interface BookingLineMaterialDetailDto {
+  _id: Id<"bookingMaterials">;
+  _creationTime: number;
+  organizationId: Id<"organizations">;
+  bookingLineId: Id<"bookingLines">;
+  materialId: Id<"catalogMaterials">;
+  quantityMilli: number;
+  unitPriceCents: number;
+  lineCostCents: number;
+  costPerUnitCents?: number | null;
+  name: string;
+  unit: string;
+  imageUrl: string | null;
+}
 
-  const validEventType = booking.eventTypeId
+interface BookingResourceDetailsDto {
+  _id: Id<"catalogResources">;
+  name: string;
+  category: string;
+  type: string;
+  status: string;
+  description: string;
+}
+
+interface BookingLineDetailDto {
+  _id: Id<"bookingLines">;
+  _creationTime: number;
+  organizationId: Id<"organizations">;
+  bookingId: Id<"bookings">;
+  itemId: string;
+  variantName: string | undefined;
+  description: string;
+  startsAt: number;
+  endsAt: number;
+  resourceId: Id<"catalogResources"> | undefined;
+  quantity: number;
+  setupFeeCents: number;
+  timeCostCents: number;
+  materialCostCents: number;
+  lineTotalCents: number;
+  rateCents: number;
+  unitName: string;
+  durationMinutes: number;
+  resourceDetails: BookingResourceDetailsDto | null;
+  materials: Array<BookingLineMaterialDetailDto>;
+}
+
+async function loadBookingEventTypeContext(
+  ctx: DbCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    booking: Doc<"bookings">;
+  },
+): Promise<{
+  validEventType: Doc<"eventTypes"> | null;
+  loadedPriceBook: LoadedBookingPriceBook | null;
+}> {
+  const validEventType = args.booking.eventTypeId
     ? await getEventTypeById(ctx, {
-        organizationId,
-        eventTypeId: booking.eventTypeId,
+        organizationId: args.organizationId,
+        eventTypeId: args.booking.eventTypeId,
       })
     : null;
-
   let loadedPriceBook: LoadedBookingPriceBook | null = null;
   if (validEventType?.priceBookId) {
     try {
       loadedPriceBook = await loadBookingPriceBook(ctx, {
-        organizationId,
+        organizationId: args.organizationId,
         priceBookId: validEventType.priceBookId,
         requireActive: false,
       });
@@ -231,7 +272,23 @@ export async function getBookingDetailsForViewer(
       loadedPriceBook = null;
     }
   }
+  return { validEventType, loadedPriceBook };
+}
 
+async function loadBookingLinesAndMaterials(
+  ctx: ReadCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    booking: Doc<"bookings">;
+    viewerIsStaff: boolean;
+  },
+): Promise<{
+  sortedLineDocs: Array<Doc<"bookingLines">>;
+  lines: Array<BookingLineDetailDto>;
+  linesTruncated: boolean;
+  materialsTruncated: boolean;
+}> {
+  const { organizationId, booking } = args;
   const rawLineDocs = await ctx.db
     .query("bookingLines")
     .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
@@ -246,22 +303,12 @@ export async function getBookingDetailsForViewer(
     (line) => line.occupancySourceLineId === undefined,
   );
   const sortedLineDocs = [...visibleLineDocs].sort(
-    (a, b) =>
-      a.startsAt - b.startsAt ||
-      a._creationTime - b._creationTime ||
-      a._id.localeCompare(b._id),
+    (a, b) => a.startsAt - b.startsAt || compareByCreationAsc(a, b),
   );
 
   const resourceCache = new Map<
     Id<"catalogResources">,
-    {
-      _id: Id<"catalogResources">;
-      name: string;
-      category: string;
-      type: string;
-      status: string;
-      description: string;
-    } | null
+    BookingResourceDetailsDto | null
   >();
   const loadResourceDetails = async (resourceId: Id<"catalogResources">) => {
     if (resourceCache.has(resourceId)) {
@@ -325,51 +372,7 @@ export async function getBookingDetailsForViewer(
     return url;
   };
 
-  interface LineMaterialDto {
-    _id: Id<"bookingMaterials">;
-    _creationTime: number;
-    organizationId: Id<"organizations">;
-    bookingLineId: Id<"bookingLines">;
-    materialId: Id<"catalogMaterials">;
-    quantityMilli: number;
-    unitPriceCents: number;
-    lineCostCents: number;
-    costPerUnitCents?: number | null;
-    name: string;
-    unit: string;
-    imageUrl: string | null;
-  }
-  interface LineDto {
-    _id: Id<"bookingLines">;
-    _creationTime: number;
-    organizationId: Id<"organizations">;
-    bookingId: Id<"bookings">;
-    itemId: string;
-    variantName: string | undefined;
-    description: string;
-    startsAt: number;
-    endsAt: number;
-    resourceId: Id<"catalogResources"> | undefined;
-    quantity: number;
-    setupFeeCents: number;
-    timeCostCents: number;
-    materialCostCents: number;
-    lineTotalCents: number;
-    rateCents: number;
-    unitName: string;
-    durationMinutes: number;
-    resourceDetails: {
-      _id: Id<"catalogResources">;
-      name: string;
-      category: string;
-      type: string;
-      status: string;
-      description: string;
-    } | null;
-    materials: Array<LineMaterialDto>;
-  }
-
-  const lines: Array<LineDto> = [];
+  const lines: Array<BookingLineDetailDto> = [];
   let materialsTruncated = false;
   for (const line of sortedLineDocs) {
     if (line.organizationId !== organizationId) continue;
@@ -383,11 +386,11 @@ export async function getBookingDetailsForViewer(
     const materialRows = lineMaterialsTruncated
       ? rawMaterialRows.slice(0, MAX_BOOKING_CHILD_ROWS)
       : rawMaterialRows;
-    const materialsDto: Array<LineMaterialDto> = [];
+    const materialsDto: Array<BookingLineMaterialDetailDto> = [];
     for (const row of materialRows) {
       if (row.organizationId !== organizationId) continue;
       const material = await loadMaterial(row.materialId);
-      const dto: LineMaterialDto = {
+      const dto: BookingLineMaterialDetailDto = {
         _id: row._id,
         _creationTime: row._creationTime,
         organizationId: row.organizationId,
@@ -400,7 +403,7 @@ export async function getBookingDetailsForViewer(
         unit: material?.unit ?? "units",
         imageUrl: await loadMaterialImageUrl(material),
       };
-      if (staff) {
+      if (args.viewerIsStaff) {
         dto.costPerUnitCents = row.costPerUnitCents ?? null;
       }
       materialsDto.push(dto);
@@ -430,28 +433,24 @@ export async function getBookingDetailsForViewer(
       materials: materialsDto,
     });
   }
+  return { sortedLineDocs, lines, linesTruncated, materialsTruncated };
+}
 
-  let occurrence: Doc<"occurrences"> | null = null;
-  if (booking.occurrenceId) {
-    occurrence = await getOccurrenceById(ctx, {
-      organizationId,
-      occurrenceId: booking.occurrenceId,
-    });
-  }
-  const bookingStartTime = occurrence
-    ? occurrence.startsAt
-    : lines.length > 0
-      ? Math.min(...lines.map((line) => line.startsAt))
-      : null;
-  const bookingEndTime = occurrence
-    ? occurrence.endsAt
-    : lines.length > 0
-      ? Math.max(...lines.map((line) => line.endsAt))
-      : null;
-
+async function projectPricingAndService(
+  ctx: DbCtx,
+  args: {
+    booking: Doc<"bookings">;
+    validEventType: Doc<"eventTypes"> | null;
+    loadedPriceBook: LoadedBookingPriceBook | null;
+    sortedLineDocs: ReadonlyArray<Doc<"bookingLines">>;
+    lines: ReadonlyArray<BookingLineDetailDto>;
+  },
+) {
+  const { booking, validEventType, loadedPriceBook, sortedLineDocs, lines } =
+    args;
   // Pricing kind / type: prefer the frozen line kind so later edits to the
-  // live price item cannot change how historical bookings are presented;
-  // fall back to the live price book/booking kind for legacy line rows.
+  // live price item cannot change historical bookings; fall back to the live
+  // price book/booking kind for legacy line rows.
   let pricingKind: "flat" | "time" | null = null;
   for (const line of sortedLineDocs) {
     if (line.kind === "flat" || line.kind === "time") {
@@ -636,11 +635,31 @@ export async function getBookingDetailsForViewer(
     tax: 0,
     total: booking.totalCents,
   };
+  return {
+    bookingType,
+    pricingSnapshot,
+    totalInvoice,
+    service,
+    eventTypeDetail,
+    eventTypeLinksTruncated,
+  };
+}
 
-  const resourceUsages = sortedLineDocs
+function projectResourceUsages(args: {
+  organizationId: Id<"organizations">;
+  booking: Doc<"bookings">;
+  bookingType: "WORKSHOP" | "FABRICATION";
+  sortedLineDocs: ReadonlyArray<Doc<"bookingLines">>;
+  lines: ReadonlyArray<BookingLineDetailDto>;
+  validEventType: Doc<"eventTypes"> | null;
+  viewerIsStaff: boolean;
+}) {
+  const { organizationId, booking, bookingType, validEventType } = args;
+  const dtoLineById = new Map(args.lines.map((line) => [line._id, line]));
+  return args.sortedLineDocs
     .filter((line) => line.organizationId === organizationId)
     .map((line) => {
-      const dtoLine = lines.find((l) => l._id === line._id);
+      const dtoLine = dtoLineById.get(line._id);
       const materialsUsed = (dtoLine?.materials ?? []).map((m) => ({
         materialId: m.materialId,
         quantityMilli: m.quantityMilli,
@@ -652,7 +671,9 @@ export async function getBookingDetailsForViewer(
           name: m.name,
           unit: m.unit,
           pricePerUnitCents: m.unitPriceCents,
-          ...(staff ? { costPerUnitCents: m.costPerUnitCents ?? null } : {}),
+          ...(args.viewerIsStaff
+            ? { costPerUnitCents: m.costPerUnitCents ?? null }
+            : {}),
         },
       }));
       let usageDurationUnits = 0;
@@ -702,38 +723,13 @@ export async function getBookingDetailsForViewer(
         materialsUsed,
       };
     });
+}
 
-  const clientProfile = await getProfileById(ctx, booking.participantProfileId);
-  const client = {
-    _id: booking.participantProfileId,
-    name: clientProfile?.name ?? "Unknown Client",
-    email: staff || isParticipant ? (clientProfile?.email ?? null) : null,
-    pfpUrl: await resolveSafeProfilePicUrl(ctx, clientProfile?.profilePic),
-  };
-
-  let assignedMaker: {
-    _id: Id<"userProfile">;
-    name: string;
-    pfpUrl: string | null;
-  } | null = null;
-  if (booking.assignedStaffProfileId) {
-    const maker = await getProfileById(ctx, booking.assignedStaffProfileId);
-    if (maker) {
-      assignedMaker = {
-        _id: maker._id,
-        name: maker.name,
-        pfpUrl: await resolveSafeProfilePicUrl(ctx, maker.profilePic),
-      };
-    }
-  }
-
-  const attachmentIds = booking.attachmentFileIds ?? [];
-  const resolvedFiles = await resolveEligibleFiles(
-    ctx,
-    attachmentIds,
-    organizationId,
-  );
-
+async function loadBookingPaymentsAndReceipt(
+  ctx: ReadCtx,
+  args: { organizationId: Id<"organizations">; booking: Doc<"bookings"> },
+) {
+  const { organizationId, booking } = args;
   const rawPaymentDocs = await ctx.db
     .query("payments")
     .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
@@ -752,7 +748,7 @@ export async function getBookingDetailsForViewer(
     .filter(
       (payment) => payment.kind === "payment" && payment.status === "recorded",
     )
-    .sort((a, b) => b.createdAt - a.createdAt || b._id.localeCompare(a._id))[0];
+    .sort(compareByCreationDesc)[0];
   if (paymentsTruncated) {
     // Stream the full payment ledger so receipt stays accurate even when
     // >MAX_BOOKING_CHILD_ROWS void/unverified rows precede the latest receipt.
@@ -779,12 +775,136 @@ export async function getBookingDetailsForViewer(
         reference: latestRecordedPayment.reference,
       }
     : null;
+  return { payments, receipt, paymentsTruncated };
+}
 
+async function projectBookingClientAndMaker(
+  ctx: ReadCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    booking: Doc<"bookings">;
+    viewerProfileId: Id<"userProfile">;
+    viewerIsStaff: boolean;
+  },
+) {
+  const { booking, viewerProfileId, viewerIsStaff: staff } = args;
+  const isParticipant = booking.participantProfileId === viewerProfileId;
+  const clientProfile = await getProfileById(ctx, booking.participantProfileId);
+  const client = {
+    _id: booking.participantProfileId,
+    name: clientProfile?.name ?? "Unknown Client",
+    email: staff || isParticipant ? (clientProfile?.email ?? null) : null,
+    pfpUrl: await resolveSafeProfilePicUrl(ctx, clientProfile?.profilePic),
+  };
+  let assignedMaker: {
+    _id: Id<"userProfile">;
+    name: string;
+    pfpUrl: string | null;
+  } | null = null;
+  if (booking.assignedStaffProfileId) {
+    const maker = await getProfileById(ctx, booking.assignedStaffProfileId);
+    if (maker) {
+      assignedMaker = {
+        _id: maker._id,
+        name: maker.name,
+        pfpUrl: await resolveSafeProfilePicUrl(ctx, maker.profilePic),
+      };
+    }
+  }
+  return { client, assignedMaker };
+}
+
+/**
+ * Project the full booking detail DTO for an authorized viewer: org-scoped
+ * event type and price-book/service-category projections (frozen line kind
+ * first, price-book/booking-kind fallback), sorted booking lines with
+ * gateway-resolved material image URLs, resource details, occurrence/line
+ * time bounds, pricing/resource-usage/invoice snapshots with legacy project-ui
+ * aliases, staff-only internal cost fields, client email limited to staff or
+ * the participant, safe profile-picture URLs, eligible attachment files,
+ * privacy-safe payment DTOs with the latest recorded receipt, and booking chat
+ * locators. Callers must have authorized `booking.read` for the booking.
+ */
+export async function getBookingDetailsForViewer(
+  ctx: ReadCtx,
+  args: GetBookingDetailsForViewerArgs,
+) {
+  const {
+    organizationId,
+    booking,
+    viewerProfileId,
+    viewerIsStaff: staff,
+  } = args;
+  const { validEventType, loadedPriceBook } = await loadBookingEventTypeContext(
+    ctx,
+    { organizationId, booking },
+  );
+  const { sortedLineDocs, lines, linesTruncated, materialsTruncated } =
+    await loadBookingLinesAndMaterials(ctx, {
+      organizationId,
+      booking,
+      viewerIsStaff: staff,
+    });
+
+  let occurrence: Doc<"occurrences"> | null = null;
+  if (booking.occurrenceId) {
+    occurrence = await getOccurrenceById(ctx, {
+      organizationId,
+      occurrenceId: booking.occurrenceId,
+    });
+  }
+  const bookingStartTime = occurrence
+    ? occurrence.startsAt
+    : lines.length > 0
+      ? Math.min(...lines.map((line) => line.startsAt))
+      : null;
+  const bookingEndTime = occurrence
+    ? occurrence.endsAt
+    : lines.length > 0
+      ? Math.max(...lines.map((line) => line.endsAt))
+      : null;
+
+  const {
+    bookingType,
+    pricingSnapshot,
+    totalInvoice,
+    service,
+    eventTypeDetail,
+    eventTypeLinksTruncated,
+  } = await projectPricingAndService(ctx, {
+    booking,
+    validEventType,
+    loadedPriceBook,
+    sortedLineDocs,
+    lines,
+  });
+  const resourceUsages = projectResourceUsages({
+    organizationId,
+    booking,
+    bookingType,
+    sortedLineDocs,
+    lines,
+    validEventType,
+    viewerIsStaff: staff,
+  });
+  const { client, assignedMaker } = await projectBookingClientAndMaker(ctx, {
+    organizationId,
+    booking,
+    viewerProfileId,
+    viewerIsStaff: staff,
+  });
+  const attachmentIds = booking.attachmentFileIds ?? [];
+  const resolvedFiles = await resolveEligibleFiles(
+    ctx,
+    attachmentIds,
+    organizationId,
+  );
+  const { payments, receipt, paymentsTruncated } =
+    await loadBookingPaymentsAndReceipt(ctx, { organizationId, booking });
   const conversation = await getBookingConversationForBooking(ctx, {
     organizationId,
     bookingId: booking._id,
   });
-
   const truncated =
     linesTruncated ||
     materialsTruncated ||

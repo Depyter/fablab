@@ -7,10 +7,11 @@ import type { Id } from "@convex/_generated/dataModel";
 import { useQueryClient } from "@tanstack/react-query";
 import { useMutation } from "convex/react";
 import { LoaderCircle } from "lucide-react";
-import { type ReactNode, type SubmitEvent, useState } from "react";
+import { type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import { parsePesosToCents } from "@/components/admin/catalogue/format";
 import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { parseSelectValue } from "@/components/admin/shared/select-utils";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -32,8 +33,79 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 
-type RecordMode = "cash" | "gcash" | "card" | "bank" | "other";
-type LegacyPaymentMode = "cash" | "gcash" | "bank transfer" | "others";
+const RECORD_MODES = ["cash", "gcash", "card", "bank", "other"] as const;
+type RecordMode = (typeof RECORD_MODES)[number];
+
+const LEGACY_PAYMENT_MODES = [
+  "cash",
+  "gcash",
+  "bank transfer",
+  "others",
+] as const;
+type LegacyPaymentMode = (typeof LEGACY_PAYMENT_MODES)[number];
+
+function PaymentDialogShell({
+  open,
+  onOpenChange,
+  trigger,
+  title,
+  description,
+  submitLabel,
+  busy,
+  error,
+  onSubmit,
+  children,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  trigger: ReactNode;
+  title: string;
+  description: string;
+  submitLabel: string;
+  busy: boolean;
+  error: string | null;
+  onSubmit: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogTrigger asChild>{trigger}</DialogTrigger>
+      <DialogContent>
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            onSubmit();
+          }}
+          className="grid gap-4"
+        >
+          <DialogHeader>
+            <DialogTitle>{title}</DialogTitle>
+            <DialogDescription>{description}</DialogDescription>
+          </DialogHeader>
+          <FieldGroup>{children}</FieldGroup>
+          {error ? (
+            <p role="alert" className="text-sm text-destructive">
+              {error}
+            </p>
+          ) : null}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => onOpenChange(false)}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" disabled={busy}>
+              {busy ? <LoaderCircle className="animate-spin" /> : null}
+              {submitLabel}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
 
 export function RecordPaymentDialog({
   bookingId,
@@ -52,8 +124,20 @@ export function RecordPaymentDialog({
   const [proofNote, setProofNote] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  async function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
+  function resetForm() {
+    setAmount("");
+    setMode("gcash");
+    setReference("");
+    setProofNote("");
+    setError(null);
+  }
+
+  function handleOpenChange(next: boolean) {
+    if (!next) resetForm();
+    setOpen(next);
+  }
+
+  async function handleSubmit() {
     const amountCents = parsePesosToCents(amount);
     if (amountCents === null || amountCents <= 0) {
       setError("Enter a valid amount greater than ₱0.");
@@ -71,13 +155,10 @@ export function RecordPaymentDialog({
         amountCents,
         mode,
         reference: reference.trim(),
-        proofNote: proofNote.trim() ? proofNote.trim() : undefined,
+        proofNote: proofNote.trim() || undefined,
       });
       toast.success("Payment recorded");
-      setOpen(false);
-      setAmount("");
-      setReference("");
-      setProofNote("");
+      handleOpenChange(false);
       void queryClient.invalidateQueries();
     } catch (caught) {
       setError(cleanErrorMessage(caught));
@@ -87,96 +168,74 @@ export function RecordPaymentDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild>{trigger}</DialogTrigger>
-      <DialogContent>
-        <form
-          onSubmit={(event) => {
-            void handleSubmit(event);
-          }}
-          className="grid gap-4"
+    <PaymentDialogShell
+      open={open}
+      onOpenChange={handleOpenChange}
+      trigger={trigger}
+      title="Record payment"
+      description="Staff-recorded payments count as confirmed right away."
+      submitLabel="Record payment"
+      busy={busy}
+      error={error}
+      onSubmit={() => {
+        void handleSubmit();
+      }}
+    >
+      <Field>
+        <FieldLabel htmlFor="record-amount">Amount (₱)</FieldLabel>
+        <Input
+          id="record-amount"
+          inputMode="decimal"
+          placeholder="500.00"
+          value={amount}
+          onChange={(event) => setAmount(event.target.value)}
+          required
+        />
+      </Field>
+      <Field>
+        <FieldLabel htmlFor="record-mode">Mode</FieldLabel>
+        <Select
+          value={mode}
+          onValueChange={(value) =>
+            setMode(parseSelectValue(value, RECORD_MODES, "gcash"))
+          }
         >
-          <DialogHeader>
-            <DialogTitle>Record payment</DialogTitle>
-            <DialogDescription>
-              Staff-recorded payments count as confirmed right away.
-            </DialogDescription>
-          </DialogHeader>
-          <FieldGroup>
-            <Field>
-              <FieldLabel htmlFor="record-amount">Amount (₱)</FieldLabel>
-              <Input
-                id="record-amount"
-                inputMode="decimal"
-                placeholder="500.00"
-                value={amount}
-                onChange={(event) => setAmount(event.target.value)}
-                required
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="record-mode">Mode</FieldLabel>
-              <Select
-                value={mode}
-                onValueChange={(value) => setMode(value as RecordMode)}
-              >
-                <SelectTrigger id="record-mode">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="cash">Cash</SelectItem>
-                  <SelectItem value="gcash">GCash</SelectItem>
-                  <SelectItem value="card">Card</SelectItem>
-                  <SelectItem value="bank">Bank</SelectItem>
-                  <SelectItem value="other">Other</SelectItem>
-                </SelectContent>
-              </Select>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="record-reference">
-                Receipt / reference no.
-              </FieldLabel>
-              <Input
-                id="record-reference"
-                placeholder="GCash ref or OR number"
-                value={reference}
-                onChange={(event) => setReference(event.target.value)}
-                required
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="record-proof-note">
-                Proof note (optional)
-              </FieldLabel>
-              <Textarea
-                id="record-proof-note"
-                placeholder="e.g. Screenshot sent to the group chat"
-                value={proofNote}
-                onChange={(event) => setProofNote(event.target.value)}
-              />
-            </Field>
-          </FieldGroup>
-          {error ? (
-            <p role="alert" className="text-sm text-destructive">
-              {error}
-            </p>
-          ) : null}
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setOpen(false)}
-            >
-              Cancel
-            </Button>
-            <Button type="submit" disabled={busy}>
-              {busy ? <LoaderCircle className="animate-spin" /> : null}
-              Record payment
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+          <SelectTrigger id="record-mode">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="cash">Cash</SelectItem>
+            <SelectItem value="gcash">GCash</SelectItem>
+            <SelectItem value="card">Card</SelectItem>
+            <SelectItem value="bank">Bank</SelectItem>
+            <SelectItem value="other">Other</SelectItem>
+          </SelectContent>
+        </Select>
+      </Field>
+      <Field>
+        <FieldLabel htmlFor="record-reference">
+          Receipt / reference no.
+        </FieldLabel>
+        <Input
+          id="record-reference"
+          placeholder="GCash ref or OR number"
+          value={reference}
+          onChange={(event) => setReference(event.target.value)}
+          required
+        />
+      </Field>
+      <Field>
+        <FieldLabel htmlFor="record-proof-note">
+          Proof note (optional)
+        </FieldLabel>
+        <Textarea
+          id="record-proof-note"
+          placeholder="e.g. Screenshot sent to the group chat"
+          value={proofNote}
+          onChange={(event) => setProofNote(event.target.value)}
+        />
+      </Field>
+    </PaymentDialogShell>
   );
 }
 
@@ -196,8 +255,19 @@ export function MarkPaidDialog({
   const [proof, setProof] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  async function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
+  function resetForm() {
+    setReceiptString("");
+    setPaymentMode("gcash");
+    setProof("");
+    setError(null);
+  }
+
+  function handleOpenChange(next: boolean) {
+    if (!next) resetForm();
+    setOpen(next);
+  }
+
+  async function handleSubmit() {
     if (!receiptString.trim()) {
       setError("A receipt number is required.");
       return;
@@ -220,9 +290,7 @@ export function MarkPaidDialog({
           ? "Payment recorded — booking marked paid"
           : "Payment recorded",
       );
-      setOpen(false);
-      setReceiptString("");
-      setProof("");
+      handleOpenChange(false);
       void queryClient.invalidateQueries();
     } catch (caught) {
       setError(cleanErrorMessage(caught));
@@ -232,84 +300,62 @@ export function MarkPaidDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild>{trigger}</DialogTrigger>
-      <DialogContent>
-        <form
-          onSubmit={(event) => {
-            void handleSubmit(event);
-          }}
-          className="grid gap-4"
+    <PaymentDialogShell
+      open={open}
+      onOpenChange={handleOpenChange}
+      trigger={trigger}
+      title="Mark paid"
+      description="Records the remaining balance as paid against a receipt."
+      submitLabel="Mark paid"
+      busy={busy}
+      error={error}
+      onSubmit={() => {
+        void handleSubmit();
+      }}
+    >
+      <Field>
+        <FieldLabel htmlFor="markpaid-receipt">
+          Receipt / reference no.
+        </FieldLabel>
+        <Input
+          id="markpaid-receipt"
+          placeholder="OR or transaction reference"
+          value={receiptString}
+          onChange={(event) => setReceiptString(event.target.value)}
+          required
+        />
+      </Field>
+      <Field>
+        <FieldLabel htmlFor="markpaid-mode">Payment mode</FieldLabel>
+        <Select
+          value={paymentMode}
+          onValueChange={(value) =>
+            setPaymentMode(
+              parseSelectValue(value, LEGACY_PAYMENT_MODES, "gcash"),
+            )
+          }
         >
-          <DialogHeader>
-            <DialogTitle>Mark paid</DialogTitle>
-            <DialogDescription>
-              Records the remaining balance as paid against a receipt.
-            </DialogDescription>
-          </DialogHeader>
-          <FieldGroup>
-            <Field>
-              <FieldLabel htmlFor="markpaid-receipt">
-                Receipt / reference no.
-              </FieldLabel>
-              <Input
-                id="markpaid-receipt"
-                placeholder="OR or transaction reference"
-                value={receiptString}
-                onChange={(event) => setReceiptString(event.target.value)}
-                required
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="markpaid-mode">Payment mode</FieldLabel>
-              <Select
-                value={paymentMode}
-                onValueChange={(value) =>
-                  setPaymentMode(value as LegacyPaymentMode)
-                }
-              >
-                <SelectTrigger id="markpaid-mode">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="cash">Cash</SelectItem>
-                  <SelectItem value="gcash">GCash</SelectItem>
-                  <SelectItem value="bank transfer">Bank transfer</SelectItem>
-                  <SelectItem value="others">Other</SelectItem>
-                </SelectContent>
-              </Select>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="markpaid-proof">Proof of payment</FieldLabel>
-              <Textarea
-                id="markpaid-proof"
-                placeholder="e.g. GCash screenshot, ref ending 4821"
-                value={proof}
-                onChange={(event) => setProof(event.target.value)}
-                required
-              />
-            </Field>
-          </FieldGroup>
-          {error ? (
-            <p role="alert" className="text-sm text-destructive">
-              {error}
-            </p>
-          ) : null}
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setOpen(false)}
-            >
-              Cancel
-            </Button>
-            <Button type="submit" disabled={busy}>
-              {busy ? <LoaderCircle className="animate-spin" /> : null}
-              Mark paid
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+          <SelectTrigger id="markpaid-mode">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="cash">Cash</SelectItem>
+            <SelectItem value="gcash">GCash</SelectItem>
+            <SelectItem value="bank transfer">Bank transfer</SelectItem>
+            <SelectItem value="others">Other</SelectItem>
+          </SelectContent>
+        </Select>
+      </Field>
+      <Field>
+        <FieldLabel htmlFor="markpaid-proof">Proof of payment</FieldLabel>
+        <Textarea
+          id="markpaid-proof"
+          placeholder="e.g. GCash screenshot, ref ending 4821"
+          value={proof}
+          onChange={(event) => setProof(event.target.value)}
+          required
+        />
+      </Field>
+    </PaymentDialogShell>
   );
 }

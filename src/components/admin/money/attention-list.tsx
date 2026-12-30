@@ -3,11 +3,13 @@ import { convexQuery } from "@convex-dev/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ArrowRight } from "lucide-react";
-import { BookingTypeBadge } from "@/components/admin/shared/badges";
-import { cleanErrorMessage as errorMessage } from "@/components/admin/shared/errors";
-import { formatPHP } from "@/components/admin/shared/format";
+import {
+  BookingStatusPill,
+  BookingTypeBadge,
+} from "@/components/admin/shared/badges";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
+import { formatPHP, plural } from "@/components/admin/shared/format";
 import { ErrorState } from "@/components/admin/shared/states";
-import { Badge } from "@/components/ui/badge";
 import {
   Card,
   CardContent,
@@ -27,14 +29,6 @@ type BookingRow = {
   totalPaidCents: number;
   _creationTime: number;
 };
-
-function StatusPill({ status }: { status: string }) {
-  if (status === "completed")
-    return <Badge variant="secondary">Completed</Badge>;
-  if (status === "approved") return <Badge variant="outline">Approved</Badge>;
-  if (status === "pending") return <Badge variant="default">Pending</Badge>;
-  return <Badge variant="secondary">{status}</Badge>;
-}
 
 export function AttentionList() {
   const approvedQuery = useQuery(
@@ -94,7 +88,7 @@ export function AttentionList() {
             ? "Loading open bookings…"
             : withDue.length === 0
               ? "No pending, approved or completed booking has an outstanding balance."
-              : `Confirmed basis · ${withDue.length} booking${withDue.length === 1 ? "" : "s"} · ${formatPHP(totalDueCents)} outstanding`}
+              : `Confirmed basis · ${plural(withDue.length, "booking")} · ${formatPHP(totalDueCents)} outstanding`}
         </CardDescription>
       </CardHeader>
       <CardContent>
@@ -106,7 +100,7 @@ export function AttentionList() {
         ) : error ? (
           <ErrorState
             title="Couldn’t load outstanding balances"
-            message={errorMessage(error)}
+            message={cleanErrorMessage(error)}
             onRetry={() => {
               void approvedQuery.refetch();
               void pendingQuery.refetch();
@@ -133,7 +127,7 @@ export function AttentionList() {
                   </span>
                   <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
                     <BookingTypeBadge kind={booking.kind} />
-                    <StatusPill status={booking.status} />
+                    <BookingStatusPill status={booking.status} />
                   </span>
                 </span>
                 <span className="shrink-0 text-right text-xs text-muted-foreground">

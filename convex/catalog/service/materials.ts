@@ -34,40 +34,38 @@ import {
   compareByCreationDesc,
   resolveScanLimit,
   resolveSortOrder,
+  sliceLookaheadPage,
 } from "../../lib/invariants";
 import {
   isModerationVisible,
   type ModerationStatus,
 } from "../../lib/moderationState";
-import { decodeJsonCursorObject } from "../../lib/pagination";
+import {
+  decodeCursorTimeFields,
+  decodeJsonCursorObject,
+  decodeTimeIdCursor,
+  encodeTimeIdCursor,
+} from "../../lib/pagination";
+import {
+  assertImageFileMimes,
+  assertNonNegativeCents,
+  buildModerationStatePatch,
+  MAX_OCCURRENCE_DURATION_MS,
+} from "./helpers";
 
 const MAX_CATALOG_LIST = 500;
 /** Hard cap for bounded stock ledger scans/counts. */
 export const MAX_STOCK_MOVEMENT_SCAN = 2000;
 const MAX_STOCK_MOVEMENT_LIST_SCAN = 500;
+const MAX_STOCK_MOVEMENT_LIST_RESULT = 100;
 const MAX_MATERIAL_BOOKING_ROWS_SCAN = 1000;
 const MAX_EVENT_TYPE_REFERENCE_SCAN = 1000;
 const MAX_MATERIAL_OCCURRENCE_SCAN = 1000;
-const MAX_OCCURRENCE_DURATION_MS = 31 * 86_400_000;
 const MAX_REFERENCE_ID_LENGTH = 200;
 
 type ReadCtx = Pick<QueryCtx, "db">;
 type ReadStorageCtx = Pick<QueryCtx, "db" | "storage">;
 type WriteCtx = Pick<MutationCtx, "db">;
-
-function assertImageFileMimes(
-  files: ReadonlyArray<{ mimeType: string; originalName: string }>,
-  label: string,
-): void {
-  for (const file of files) {
-    const mime = file.mimeType.toLowerCase();
-    if (!mime.startsWith("image/")) {
-      throw new ConvexError(
-        `${label} must be image files (got ${file.mimeType} for ${file.originalName})`,
-      );
-    }
-  }
-}
 
 export interface MaterialImageDto {
   fileId: Id<"fileRecords">;
@@ -155,13 +153,6 @@ function validateMaterialText(args: {
   }
 }
 
-function assertNonNegativeInt(value: number | undefined, field: string): void {
-  if (value === undefined) return;
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new ConvexError(`${field} must be a non-negative safe integer`);
-  }
-}
-
 /**
  * Load a catalog material scoped to an organization.
  *
@@ -220,29 +211,76 @@ interface MaterialPageCursor {
   id: Id<"catalogMaterials">;
 }
 
-function decodeMaterialPageCursor(raw: string): MaterialPageCursor {
-  const obj = decodeJsonCursorObject(raw, "material page cursor");
-  if (
-    typeof obj.category !== "string" ||
-    typeof obj.creationTime !== "number" ||
-    !Number.isFinite(obj.creationTime) ||
-    typeof obj.id !== "string"
-  ) {
-    throw new ConvexError("Invalid material page cursor");
+const LEGACY_MATERIAL_CURSOR_KEYS: ReadonlySet<string> = new Set([
+  "category",
+  "creationTime",
+  "creationTimeFraction",
+  "id",
+]);
+
+function decodeMaterialPageCursor(
+  ctx: ReadCtx,
+  raw: string,
+): MaterialPageCursor {
+  const message = "Invalid material page cursor";
+  const record = decodeJsonCursorObject(raw, "material page cursor");
+  if (Object.hasOwn(record, "scope")) {
+    const category = record.scope;
+    if (typeof category !== "string") {
+      throw new ConvexError(message);
+    }
+    const cursor = decodeTimeIdCursor<"catalogMaterials">(raw, {
+      label: message,
+      scope: category,
+      normalizeId: (id) => ctx.db.normalizeId("catalogMaterials", id),
+    });
+    return { category, ...cursor };
   }
-  return {
-    category: obj.category,
-    creationTime: obj.creationTime,
-    id: obj.id as Id<"catalogMaterials">,
-  };
+  // Legacy cursors encoded `{ category, creationTime, id }` instead of
+  // `{ scope, creationTime, id }`; accept that exact key shape with the same
+  // time/id validation and normalized material id.
+  const keys = Object.keys(record);
+  const category = record.category;
+  if (
+    keys.length < 3 ||
+    keys.length > 4 ||
+    keys.some((key) => !LEGACY_MATERIAL_CURSOR_KEYS.has(key)) ||
+    typeof category !== "string"
+  ) {
+    throw new ConvexError(message);
+  }
+  const creationTime = decodeCursorTimeFields(record, message);
+  const rawId = record.id;
+  if (typeof rawId !== "string" || rawId.length === 0) {
+    throw new ConvexError(message);
+  }
+  const id = ctx.db.normalizeId("catalogMaterials", rawId);
+  if (id === null) {
+    throw new ConvexError(message);
+  }
+  return { category, creationTime, id };
 }
 
 function encodeMaterialPageCursor(material: Doc<"catalogMaterials">): string {
-  return JSON.stringify({
-    category: material.category,
-    creationTime: material._creationTime,
-    id: material._id,
-  });
+  return encodeTimeIdCursor(
+    { creationTime: material._creationTime, id: material._id },
+    material.category,
+  );
+}
+
+function toMaterialDocsPage(
+  raw: Array<Doc<"catalogMaterials">>,
+  limit: number,
+): ListMaterialDocsPageResult {
+  const { rows, truncated } = sliceLookaheadPage(raw, limit);
+  const last = rows[rows.length - 1];
+  return {
+    rows,
+    truncated,
+    ...(truncated && last !== undefined
+      ? { nextCursor: encodeMaterialPageCursor(last) }
+      : {}),
+  };
 }
 
 /**
@@ -257,7 +295,9 @@ export async function listMaterialDocsPage(
 ): Promise<ListMaterialDocsPageResult> {
   const limit = resolveScanLimit(args.limit, MAX_CATALOG_LIST);
   const cursor =
-    args.cursor !== undefined ? decodeMaterialPageCursor(args.cursor) : null;
+    args.cursor !== undefined
+      ? decodeMaterialPageCursor(ctx, args.cursor)
+      : null;
   let raw: Array<Doc<"catalogMaterials">>;
   if (cursor === null) {
     raw = await ctx.db
@@ -308,16 +348,7 @@ export async function listMaterialDocsPage(
       raw = [...sameCategory, ...laterCategories];
     }
   }
-  const truncated = raw.length > limit;
-  const rows = truncated ? raw.slice(0, limit) : raw;
-  const last = rows[rows.length - 1];
-  return {
-    rows,
-    truncated,
-    ...(truncated && last !== undefined
-      ? { nextCursor: encodeMaterialPageCursor(last) }
-      : {}),
-  };
+  return toMaterialDocsPage(raw, limit);
 }
 
 /** Arguments for `applyMaterialModerationState`. */
@@ -358,18 +389,11 @@ export async function applyMaterialModerationState(
   ) {
     return false;
   }
-  const patch: {
-    moderationStatus: ModerationStatus;
-    moderationCategory: string | undefined;
-    moderationTaskId?: Id<"moderationTasks"> | undefined;
-  } = {
-    moderationStatus: args.moderationStatus,
-    moderationCategory: args.moderationCategory,
-  };
-  if (Object.hasOwn(args, "moderationTaskId")) {
-    patch.moderationTaskId = args.moderationTaskId;
-  }
-  await ctx.db.patch("catalogMaterials", material._id, patch);
+  await ctx.db.patch(
+    "catalogMaterials",
+    material._id,
+    buildModerationStatePatch(args),
+  );
   return true;
 }
 
@@ -425,9 +449,9 @@ export async function createMaterial(
   ) {
     throw new ConvexError("initialStockMilli must be a non-negative integer");
   }
-  assertNonNegativeInt(args.reorderThresholdMilli, "reorderThresholdMilli");
-  assertNonNegativeInt(args.unitPriceCents, "unitPriceCents");
-  assertNonNegativeInt(args.costPerUnitCents, "costPerUnitCents");
+  assertNonNegativeCents(args.reorderThresholdMilli, "reorderThresholdMilli");
+  assertNonNegativeCents(args.unitPriceCents, "unitPriceCents");
+  assertNonNegativeCents(args.costPerUnitCents, "costPerUnitCents");
   const materialId = await ctx.db.insert("catalogMaterials", {
     organizationId: args.organizationId,
     name: args.name,
@@ -509,9 +533,9 @@ export async function updateMaterial(
     organizationId: args.organizationId,
     materialId: args.materialId,
   });
-  assertNonNegativeInt(args.reorderThresholdMilli, "reorderThresholdMilli");
-  assertNonNegativeInt(args.unitPriceCents, "unitPriceCents");
-  assertNonNegativeInt(args.costPerUnitCents, "costPerUnitCents");
+  assertNonNegativeCents(args.reorderThresholdMilli, "reorderThresholdMilli");
+  assertNonNegativeCents(args.unitPriceCents, "unitPriceCents");
+  assertNonNegativeCents(args.costPerUnitCents, "costPerUnitCents");
   validateMaterialText(args);
   const patch: Partial<Doc<"catalogMaterials">> = {};
   if (args.name !== undefined) patch.name = args.name;
@@ -682,31 +706,77 @@ export interface ListStockMovementDocsByMaterialArgs {
  * silently truncated. Cross-domain callers should use this helper instead of
  * querying `stockMovements` directly.
  */
+async function loadBoundedStockMovements(
+  ctx: ReadCtx,
+  args: {
+    materialId: Id<"catalogMaterials">;
+    order?: "asc" | "desc";
+    limit?: number;
+    overflowMessage: string;
+    onScanned?: (scanned: number) => void;
+  },
+): Promise<Array<Doc<"stockMovements">>> {
+  const rows = await ctx.db
+    .query("stockMovements")
+    .withIndex("by_material", (q) => q.eq("materialId", args.materialId))
+    .order(args.order ?? "asc")
+    .take(args.limit ?? MAX_STOCK_MOVEMENT_SCAN + 1);
+  args.onScanned?.(rows.length);
+  if (args.limit === undefined && rows.length > MAX_STOCK_MOVEMENT_SCAN) {
+    throw new ConvexError(args.overflowMessage);
+  }
+  return rows;
+}
+
+function sumStockMovementDeltas(
+  movements: ReadonlyArray<Doc<"stockMovements">>,
+  args: {
+    materialId: Id<"catalogMaterials">;
+    organizationId?: Id<"organizations">;
+    organizationMismatchMessage: string;
+    overflowMessage: string;
+  },
+): number {
+  let totalBig = 0n;
+  for (const movement of movements) {
+    if (movement.materialId !== args.materialId) {
+      throw new ConvexError("Stock movement material mismatch");
+    }
+    if (
+      args.organizationId !== undefined &&
+      movement.organizationId !== args.organizationId
+    ) {
+      throw new ConvexError(args.organizationMismatchMessage);
+    }
+    if (!Number.isSafeInteger(movement.deltaMilli)) {
+      throw new ConvexError("Stock movement deltaMilli must be a safe integer");
+    }
+    totalBig += BigInt(movement.deltaMilli);
+  }
+  if (
+    totalBig > BigInt(Number.MAX_SAFE_INTEGER) ||
+    totalBig < BigInt(Number.MIN_SAFE_INTEGER)
+  ) {
+    throw new ConvexError(args.overflowMessage);
+  }
+  return Number(totalBig);
+}
+
 export async function listStockMovementDocsByMaterial(
   ctx: ReadCtx,
   args: ListStockMovementDocsByMaterialArgs,
 ): Promise<Array<Doc<"stockMovements">>> {
   const order = resolveSortOrder(args.order, "desc");
-  let rows: Array<Doc<"stockMovements">>;
-  if (args.limit !== undefined) {
-    const limit = resolveScanLimit(args.limit, MAX_STOCK_MOVEMENT_SCAN);
-    rows = await ctx.db
-      .query("stockMovements")
-      .withIndex("by_material", (q) => q.eq("materialId", args.materialId))
-      .order(order)
-      .take(limit);
-  } else {
-    rows = await ctx.db
-      .query("stockMovements")
-      .withIndex("by_material", (q) => q.eq("materialId", args.materialId))
-      .order(order)
-      .take(MAX_STOCK_MOVEMENT_SCAN + 1);
-    if (rows.length > MAX_STOCK_MOVEMENT_SCAN) {
-      throw new ConvexError(
-        `Too many stock movements to list for material (max ${MAX_STOCK_MOVEMENT_SCAN})`,
-      );
-    }
-  }
+  const limit =
+    args.limit !== undefined
+      ? resolveScanLimit(args.limit, MAX_STOCK_MOVEMENT_SCAN)
+      : undefined;
+  const rows = await loadBoundedStockMovements(ctx, {
+    materialId: args.materialId,
+    order,
+    ...(limit !== undefined ? { limit } : {}),
+    overflowMessage: `Too many stock movements to list for material (max ${MAX_STOCK_MOVEMENT_SCAN})`,
+  });
   if (args.organizationId === undefined) return rows;
   return rows.filter((row) => row.organizationId === args.organizationId);
 }
@@ -736,41 +806,20 @@ export async function sumStockMovementsForMaterialWithStats(
     onScanned?: (scanned: number) => void;
   },
 ): Promise<StockMovementSumResult> {
-  const movements = await ctx.db
-    .query("stockMovements")
-    .withIndex("by_material", (q) => q.eq("materialId", args.materialId))
-    .take(MAX_STOCK_MOVEMENT_SCAN + 1);
-  args.onScanned?.(movements.length);
-  if (movements.length > MAX_STOCK_MOVEMENT_SCAN) {
-    throw new ConvexError(
-      `Too many stock movements to sum for material (max ${MAX_STOCK_MOVEMENT_SCAN})`,
-    );
-  }
-  let totalBig = 0n;
-  for (const movement of movements) {
-    if (movement.materialId !== args.materialId) {
-      throw new ConvexError("Stock movement material mismatch");
-    }
-    if (
-      args.organizationId !== undefined &&
-      movement.organizationId !== args.organizationId
-    ) {
-      throw new ConvexError("Stock movement organization mismatch");
-    }
-    if (!Number.isSafeInteger(movement.deltaMilli)) {
-      throw new ConvexError("Stock movement deltaMilli must be a safe integer");
-    }
-    totalBig += BigInt(movement.deltaMilli);
-  }
-  if (
-    totalBig > BigInt(Number.MAX_SAFE_INTEGER) ||
-    totalBig < BigInt(Number.MIN_SAFE_INTEGER)
-  ) {
-    throw new ConvexError(
-      "Stock movement total exceeds the safe integer range",
-    );
-  }
-  return { total: Number(totalBig), scanned: movements.length };
+  const movements = await loadBoundedStockMovements(ctx, {
+    materialId: args.materialId,
+    overflowMessage: `Too many stock movements to sum for material (max ${MAX_STOCK_MOVEMENT_SCAN})`,
+    ...(args.onScanned !== undefined ? { onScanned: args.onScanned } : {}),
+  });
+  const total = sumStockMovementDeltas(movements, {
+    materialId: args.materialId,
+    ...(args.organizationId !== undefined
+      ? { organizationId: args.organizationId }
+      : {}),
+    organizationMismatchMessage: "Stock movement organization mismatch",
+    overflowMessage: "Stock movement total exceeds the safe integer range",
+  });
+  return { total, scanned: movements.length };
 }
 
 export interface AdjustStockArgs {
@@ -977,7 +1026,9 @@ async function listVisibleMaterialDocsPage(
 ): Promise<ListMaterialDocsPageResult> {
   const limit = resolveScanLimit(args.limit, MAX_CATALOG_LIST);
   const cursor =
-    args.cursor !== undefined ? decodeMaterialPageCursor(args.cursor) : null;
+    args.cursor !== undefined
+      ? decodeMaterialPageCursor(ctx, args.cursor)
+      : null;
   let raw: Array<Doc<"catalogMaterials">>;
   if (cursor === null) {
     raw = await ctx.db
@@ -1015,7 +1066,7 @@ async function listVisibleMaterialDocsPage(
     if (sameCategory.length > limit) {
       raw = sameCategory;
     } else {
-      const remaining = Math.min(limit - sameCategory.length, MAX_CATALOG_LIST);
+      const remaining = limit - sameCategory.length;
       const laterCategories = await ctx.db
         .query("catalogMaterials")
         .withIndex("by_org_moderation_category", (q) =>
@@ -1032,16 +1083,7 @@ async function listVisibleMaterialDocsPage(
   const visible = raw.filter((row) =>
     isModerationVisible(row.moderationStatus),
   );
-  const truncated = visible.length > limit;
-  const rows = truncated ? visible.slice(0, limit) : visible;
-  const last = rows[rows.length - 1];
-  return {
-    rows,
-    truncated,
-    ...(truncated && last !== undefined
-      ? { nextCursor: encodeMaterialPageCursor(last) }
-      : {}),
-  };
+  return toMaterialDocsPage(visible, limit);
 }
 
 /**
@@ -1156,7 +1198,7 @@ export async function listStockMovements(
   return movements
     .filter((m) => m.organizationId === args.organizationId)
     .sort(compareByCreationDesc)
-    .slice(0, 100);
+    .slice(0, MAX_STOCK_MOVEMENT_LIST_RESULT);
 }
 
 export interface RepairMaterialStockCacheArgs {
@@ -1213,37 +1255,17 @@ export async function reconcileMaterialStock(
 ): Promise<{ expected: number; actual: number; repaired: boolean }> {
   const material = await ctx.db.get("catalogMaterials", args.materialId);
   if (!material) throw new ConvexError("Material not found");
-  const movements = await ctx.db
-    .query("stockMovements")
-    .withIndex("by_material", (q) => q.eq("materialId", args.materialId))
-    .take(MAX_STOCK_MOVEMENT_SCAN + 1);
-  if (movements.length > MAX_STOCK_MOVEMENT_SCAN) {
-    throw new ConvexError(
-      `Too many stock movements to reconcile material (max ${MAX_STOCK_MOVEMENT_SCAN})`,
-    );
-  }
-  let expectedBig = 0n;
-  for (const movement of movements) {
-    if (movement.materialId !== material._id) {
-      throw new ConvexError("Stock movement material mismatch");
-    }
-    if (movement.organizationId !== material.organizationId) {
-      throw new ConvexError(
-        "Stock movement organization mismatch; refusing to reconcile material",
-      );
-    }
-    if (!Number.isSafeInteger(movement.deltaMilli)) {
-      throw new ConvexError("Stock movement deltaMilli must be a safe integer");
-    }
-    expectedBig += BigInt(movement.deltaMilli);
-  }
-  if (
-    expectedBig > BigInt(Number.MAX_SAFE_INTEGER) ||
-    expectedBig < BigInt(Number.MIN_SAFE_INTEGER)
-  ) {
-    throw new ConvexError("Reconciled stock exceeds the safe integer range");
-  }
-  const expected = Number(expectedBig);
+  const movements = await loadBoundedStockMovements(ctx, {
+    materialId: args.materialId,
+    overflowMessage: `Too many stock movements to reconcile material (max ${MAX_STOCK_MOVEMENT_SCAN})`,
+  });
+  const expected = sumStockMovementDeltas(movements, {
+    materialId: material._id,
+    organizationId: material.organizationId,
+    organizationMismatchMessage:
+      "Stock movement organization mismatch; refusing to reconcile material",
+    overflowMessage: "Reconciled stock exceeds the safe integer range",
+  });
   if (expected < 0) {
     throw new ConvexError(
       "Reconciled stock would be negative; refusing to patch material stock",

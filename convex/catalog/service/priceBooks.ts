@@ -14,7 +14,8 @@ import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { hasEventTypesReferencingPriceBook } from "../../events/service";
 import { writeAudit } from "../../lib/audit";
-import { resolveScanLimit } from "../../lib/invariants";
+import { resolveScanLimit, sliceLookaheadPage } from "../../lib/invariants";
+import { assertCurrencyCode, assertNonNegativeCents } from "./helpers";
 
 const MAX_PRICE_ITEMS_PER_BOOK = 500;
 const MAX_PRICE_BOOKS_LIST = 500;
@@ -93,8 +94,7 @@ export async function listPriceBookRowsPage(
     .query("priceItems")
     .withIndex("by_book", (q) => q.eq("priceBookId", priceBookId))
     .take(resolvedLimit + 1);
-  const truncated = raw.length > resolvedLimit;
-  return { rows: truncated ? raw.slice(0, resolvedLimit) : raw, truncated };
+  return sliceLookaheadPage(raw, resolvedLimit);
 }
 
 export interface PriceItemInput {
@@ -125,6 +125,56 @@ function validatePriceItemId(itemId: string): string {
   return trimmed;
 }
 
+interface PriceItemShape {
+  kind: "flat" | "time";
+  amountCents?: number;
+  setupFeeCents?: number;
+  timeRateCents?: number;
+  unitName?: "minute" | "hour" | "day";
+}
+
+/**
+ * Validate flat/time field shape and non-negative cent fields. `next` holds
+ * the effective fields (merged with stored values on updates) used for the
+ * required-field checks; `provided` holds only caller-supplied fields, which
+ * must not include fields belonging to the other kind.
+ */
+function assertPriceItemShape(
+  next: PriceItemShape,
+  provided: Partial<PriceItemShape>,
+): void {
+  if (next.kind === "flat") {
+    if (
+      provided.setupFeeCents !== undefined ||
+      provided.timeRateCents !== undefined ||
+      provided.unitName !== undefined
+    ) {
+      throw new ConvexError(
+        "flat items do not use setupFeeCents, timeRateCents, or unitName",
+      );
+    }
+    if (next.amountCents === undefined) {
+      throw new ConvexError("flat items require amountCents");
+    }
+  } else {
+    if (provided.amountCents !== undefined) {
+      throw new ConvexError("time items do not use amountCents");
+    }
+    if (
+      next.setupFeeCents === undefined ||
+      next.timeRateCents === undefined ||
+      next.unitName === undefined
+    ) {
+      throw new ConvexError(
+        "time items require setupFeeCents, timeRateCents, and unitName",
+      );
+    }
+  }
+  assertNonNegativeCents(provided.amountCents, "amountCents");
+  assertNonNegativeCents(provided.setupFeeCents, "setupFeeCents");
+  assertNonNegativeCents(provided.timeRateCents, "timeRateCents");
+}
+
 /**
  * Per-row validation shared by addPriceItem and the atomic
  * createPriceBookWithItem. Returns the normalized variant name
@@ -132,42 +182,7 @@ function validatePriceItemId(itemId: string): string {
  */
 function validatePriceItemFields(item: PriceItemInput): string | undefined {
   validatePriceItemId(item.itemId);
-  if (item.kind === "flat") {
-    if (item.amountCents === undefined) {
-      throw new ConvexError("flat items require amountCents");
-    }
-    if (
-      item.setupFeeCents !== undefined ||
-      item.timeRateCents !== undefined ||
-      item.unitName !== undefined
-    ) {
-      throw new ConvexError(
-        "flat items do not use setupFeeCents, timeRateCents, or unitName",
-      );
-    }
-  } else {
-    if (item.amountCents !== undefined) {
-      throw new ConvexError("time items do not use amountCents");
-    }
-    if (
-      item.setupFeeCents === undefined ||
-      item.timeRateCents === undefined ||
-      item.unitName === undefined
-    ) {
-      throw new ConvexError(
-        "time items require setupFeeCents, timeRateCents, and unitName",
-      );
-    }
-  }
-  for (const [field, value] of [
-    ["amountCents", item.amountCents],
-    ["setupFeeCents", item.setupFeeCents],
-    ["timeRateCents", item.timeRateCents],
-  ] as const) {
-    if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
-      throw new ConvexError(`${field} must be a non-negative safe integer`);
-    }
-  }
+  assertPriceItemShape(item, item);
   const variantName = item.variantName ? item.variantName : undefined;
   if (variantName === "Default") {
     throw new ConvexError(
@@ -240,9 +255,7 @@ export async function createPriceBook(
   ctx: MutationCtx,
   args: CreatePriceBookArgs,
 ): Promise<{ priceBookId: Id<"priceBooks"> }> {
-  if (!/^[A-Z]{3}$/.test(args.currency)) {
-    throw new ConvexError("currency must be a 3-letter uppercase code");
-  }
+  assertCurrencyCode(args.currency);
   const priceBookId = await ctx.db.insert("priceBooks", {
     organizationId: args.organizationId,
     name: args.name,
@@ -279,9 +292,7 @@ export async function createPriceBookWithItem(
   ctx: MutationCtx,
   args: CreatePriceBookWithItemArgs,
 ): Promise<{ priceBookId: Id<"priceBooks"> }> {
-  if (!/^[A-Z]{3}$/.test(args.currency)) {
-    throw new ConvexError("currency must be a 3-letter uppercase code");
-  }
+  assertCurrencyCode(args.currency);
   const items = validatePriceItemBatch(args.items);
   const priceBookId = await ctx.db.insert("priceBooks", {
     organizationId: args.organizationId,
@@ -462,10 +473,6 @@ export async function updatePriceItem(
       );
     }
   }
-  assertNonNegativeCents(args.amountCents, "amountCents");
-  assertNonNegativeCents(args.setupFeeCents, "setupFeeCents");
-  assertNonNegativeCents(args.timeRateCents, "timeRateCents");
-
   const nextKind = args.kind ?? item.kind;
   const nextAmountCents =
     args.amountCents !== undefined ? args.amountCents : item.amountCents;
@@ -519,33 +526,16 @@ export async function updatePriceItem(
     );
   }
 
-  if (nextKind === "flat") {
-    if (
-      args.setupFeeCents !== undefined ||
-      args.timeRateCents !== undefined ||
-      args.unitName !== undefined
-    ) {
-      throw new ConvexError(
-        "flat items do not use setupFeeCents, timeRateCents, or unitName",
-      );
-    }
-    if (nextAmountCents === undefined) {
-      throw new ConvexError("flat items require amountCents");
-    }
-  } else {
-    if (args.amountCents !== undefined) {
-      throw new ConvexError("time items do not use amountCents");
-    }
-    if (
-      nextSetupFeeCents === undefined ||
-      nextTimeRateCents === undefined ||
-      nextUnitName === undefined
-    ) {
-      throw new ConvexError(
-        "time items require setupFeeCents, timeRateCents, and unitName",
-      );
-    }
-  }
+  assertPriceItemShape(
+    {
+      kind: nextKind,
+      amountCents: nextAmountCents,
+      setupFeeCents: nextSetupFeeCents,
+      timeRateCents: nextTimeRateCents,
+      unitName: nextUnitName,
+    },
+    args,
+  );
 
   await ctx.db.patch("priceItems", item._id, {
     variantName: nextVariantName,
@@ -566,16 +556,6 @@ export async function updatePriceItem(
   const updated = await ctx.db.get("priceItems", item._id);
   if (!updated) throw new ConvexError("Price item not found");
   return updated;
-}
-
-function assertNonNegativeCents(
-  value: number | undefined,
-  field: string,
-): void {
-  if (value === undefined) return;
-  if (!isCents(value)) {
-    throw new ConvexError(`${field} must be a non-negative safe integer`);
-  }
 }
 
 export interface DeletePriceItemArgs {
@@ -744,11 +724,7 @@ export function toKernelBook(
   book: Doc<"priceBooks">,
   rows: Doc<"priceItems">[],
 ): KernelPriceBook {
-  if (!/^[A-Z]{3}$/.test(book.currency)) {
-    throw new ConvexError(
-      "Price book currency must be a 3-letter uppercase code",
-    );
-  }
+  assertCurrencyCode(book.currency, "Price book currency");
   const grouped = new Map<string, Doc<"priceItems">[]>();
   for (const r of rows) {
     const itemId = typeof r.itemId === "string" ? r.itemId : "";
@@ -762,43 +738,46 @@ export function toKernelBook(
   const items: KernelPriceItem[] = [];
   for (const [itemId, group] of grouped) {
     const baseRows = group.filter((r) => !r.variantName);
-    if (baseRows.length === 0) {
+    const [base] = baseRows;
+    if (base === undefined) {
       throw new ConvexError(`Price item ${itemId} has no base row`);
     }
     if (baseRows.length > 1) {
       throw new ConvexError(`Price item ${itemId} has multiple base rows`);
     }
-    const base = baseRows[0] as Doc<"priceItems">;
     const baseKind = assertStoredKind(base.kind, `Price item ${itemId}`);
     const variantRows = group.filter((r) => !!r.variantName);
     if (variantRows.length !== group.length - baseRows.length) {
       throw new ConvexError(`Price item ${itemId} has invalid variant rows`);
     }
     const seenVariants = new Set<string>();
+    const validatedVariants: Array<{
+      row: Doc<"priceItems">;
+      variantName: string;
+    }> = [];
     for (const row of variantRows) {
-      if (
-        typeof row.variantName !== "string" ||
-        row.variantName === "Default"
-      ) {
+      const variantName = row.variantName;
+      if (typeof variantName !== "string" || variantName === "Default") {
         throw new ConvexError(
           `Price item ${itemId} has an invalid variant name`,
         );
       }
-      if (seenVariants.has(row.variantName)) {
+      if (seenVariants.has(variantName)) {
         throw new ConvexError(
-          `Price item ${itemId} has duplicate variant ${row.variantName}`,
+          `Price item ${itemId} has duplicate variant ${variantName}`,
         );
       }
-      seenVariants.add(row.variantName);
+      seenVariants.add(variantName);
       const rowKind = assertStoredKind(
         row.kind,
-        `Price item ${itemId} variant ${row.variantName}`,
+        `Price item ${itemId} variant ${variantName}`,
       );
       if (rowKind !== baseKind) {
         throw new ConvexError(
-          `Price item ${itemId} variant ${row.variantName} kind does not match base kind`,
+          `Price item ${itemId} variant ${variantName} kind does not match base kind`,
         );
       }
+      validatedVariants.push({ row, variantName });
     }
     const baseLabel = `Price item ${itemId} base row`;
     if (baseKind === "flat") {
@@ -807,14 +786,14 @@ export function toKernelBook(
         base.amountCents,
         `${baseLabel} amountCents`,
       );
-      const variants = variantRows.map((row) => {
-        const label = `Price item ${itemId} variant ${row.variantName}`;
+      const variants = validatedVariants.map(({ row, variantName }) => {
+        const label = `Price item ${itemId} variant ${variantName}`;
         assertNoTimeFields(row, label);
         if (row.amountCents === undefined) {
           throw new ConvexError(`${label} amountCents is required`);
         }
         return {
-          name: row.variantName as string,
+          name: variantName,
           amountCents: assertStoredCents(
             row.amountCents,
             `${label} amountCents`,
@@ -840,13 +819,13 @@ export function toKernelBook(
         `${baseLabel} timeRateCents`,
       );
       const unitName = assertStoredUnit(base.unitName, baseLabel);
-      const variants = variantRows.map((row) => {
-        const label = `Price item ${itemId} variant ${row.variantName}`;
+      const variants = validatedVariants.map(({ row, variantName }) => {
+        const label = `Price item ${itemId} variant ${variantName}`;
         if (row.amountCents !== undefined) {
           throw new ConvexError(`${label} time item has amountCents`);
         }
         return {
-          name: row.variantName as string,
+          name: variantName,
           setupFeeCents: assertStoredCents(
             row.setupFeeCents,
             `${label} setupFeeCents`,

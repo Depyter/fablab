@@ -22,6 +22,17 @@ import {
 
 type BetterAuthPlugin = NonNullable<BetterAuthOptions["plugins"]>[number];
 
+const RATE_LIMIT_DATABASE = {
+  enabled: true,
+  storage: "database" as const,
+};
+
+const EMAIL_PASSWORD_COMMON = {
+  requireEmailVerification: false,
+  autoSignIn: true,
+  minPasswordLength: 8,
+};
+
 const authfunctions: AuthFunctions = internal.auth;
 
 export const authComponent = createClient<DataModel, typeof authSchema>(
@@ -85,15 +96,10 @@ export const authComponent = createClient<DataModel, typeof authSchema>(
 export const createAuthSchemaOptions = (ctx: GenericCtx<DataModel>) => {
   return {
     database: authComponent.adapter(ctx),
-    rateLimit: {
-      enabled: true,
-      storage: "database" as const,
-    },
+    rateLimit: RATE_LIMIT_DATABASE,
     emailAndPassword: {
       enabled: true,
-      requireEmailVerification: false,
-      autoSignIn: true,
-      minPasswordLength: 8,
+      ...EMAIL_PASSWORD_COMMON,
     },
     socialProviders: {
       google: {
@@ -275,7 +281,7 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
       disableOriginCheck: false,
     },
     rateLimit: {
-      enabled: true,
+      ...RATE_LIMIT_DATABASE,
       // Persist rate-limit buckets in Convex via Better Auth's atomic
       // `incrementOne` adapter mutation so limits hold across serverless
       // isolate cold starts. Per-client-IP limits run at the Cloudflare Worker
@@ -283,7 +289,6 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
       // these Convex DB limits act as a deployment-wide backstop against direct
       // `*.convex.site` floods while excluding high-frequency read endpoints
       // (SSR `/convex/token`, `/get-session`, JWKS) to avoid hot-row OCC writes.
-      storage: "database" as const,
       customRules: {
         "/convex/token": false,
         "/convex/jwks": false,
@@ -318,9 +323,7 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
     // In production we rely on OAuth (Google), keeping the surface area small.
     emailAndPassword: {
       enabled: isPreview,
-      requireEmailVerification: false,
-      autoSignIn: true,
-      minPasswordLength: 8,
+      ...EMAIL_PASSWORD_COMMON,
     },
 
     // Enable Google OAuth in production and whenever OAuth proxy / Google

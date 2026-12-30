@@ -1,7 +1,8 @@
 import { api } from "@convex/_generated/api";
 import type { Id } from "@convex/_generated/dataModel";
+import { MAX_FILE_SIZE_BYTES } from "@convex/constants";
 import { convexQuery } from "@convex-dev/react-query";
-import { useQueries } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { useAction, useMutation } from "convex/react";
 import {
   File as FileIcon,
@@ -11,16 +12,9 @@ import {
   Send,
   X,
 } from "lucide-react";
-import {
-  type SubmitEvent,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { type SubmitEvent, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { cleanErrorMessage as chatErrorMessage } from "@/components/admin/shared/errors";
+import { cleanErrorMessage } from "@/components/admin/shared/errors";
 import {
   COMPOSER_STATUS_CHECK_ERROR_MESSAGE,
   canSendComposer,
@@ -38,7 +32,9 @@ import { cn } from "@/lib/utils";
 import { formatFileSize, resolveUploadType } from "./chat-utils";
 
 const MAX_ATTACHMENTS = 10;
-const MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024;
+const MAX_FILE_SIZE_MB = MAX_FILE_SIZE_BYTES / (1024 * 1024);
+const MAX_MESSAGE_LENGTH = 4000;
+const MESSAGE_COUNTER_THRESHOLD = 3500;
 
 type PendingStatus = "uploading" | "moderating" | "ready" | "blocked" | "error";
 
@@ -54,18 +50,21 @@ type PendingAttachment = {
   error?: string;
 };
 
-function localId(): string {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return crypto.randomUUID();
-  }
-  return `att-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
+const FAILED_STATUSES = new Set<PendingStatus>(["blocked", "error"]);
+const WORKING_STATUSES = new Set<PendingStatus>(["uploading", "moderating"]);
+const STATUS_TEXT: Record<PendingStatus, string> = {
+  uploading: "Uploading",
+  moderating: "Checking moderation…",
+  ready: "Ready",
+  blocked: "Can’t attach this file.",
+  error: "Can’t attach this file.",
+};
 
-function requestId(): string {
+function randomId(prefix: string): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return `msg-${crypto.randomUUID()}`;
+    return `${prefix}-${crypto.randomUUID()}`;
   }
-  return `msg-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
 function uploadToStorage(
@@ -86,7 +85,7 @@ function uploadToStorage(
     xhr.addEventListener("load", () => {
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
-          const parsed = JSON.parse(xhr.responseText) as unknown;
+          const parsed: unknown = JSON.parse(xhr.responseText);
           if (
             typeof parsed === "object" &&
             parsed !== null &&
@@ -120,6 +119,16 @@ function uploadToStorage(
   });
 }
 
+function attachmentStatusText(attachment: PendingAttachment): string {
+  if (attachment.status === "uploading") {
+    return `Uploading ${attachment.progress}%`;
+  }
+  if (FAILED_STATUSES.has(attachment.status)) {
+    return attachment.error ?? STATUS_TEXT[attachment.status];
+  }
+  return STATUS_TEXT[attachment.status];
+}
+
 function AttachmentChip({
   attachment,
   onRemove,
@@ -129,17 +138,9 @@ function AttachmentChip({
   onRemove: () => void;
   disabled: boolean;
 }) {
-  const failed =
-    attachment.status === "blocked" || attachment.status === "error";
-  const working =
-    attachment.status === "uploading" || attachment.status === "moderating";
-  const statusText = failed
-    ? (attachment.error ?? "Can’t attach this file.")
-    : attachment.status === "uploading"
-      ? `Uploading ${attachment.progress}%`
-      : attachment.status === "moderating"
-        ? "Checking moderation…"
-        : "Ready";
+  const failed = FAILED_STATUSES.has(attachment.status);
+  const working = WORKING_STATUSES.has(attachment.status);
+  const statusText = attachmentStatusText(attachment);
   return (
     <li
       className={cn(
@@ -202,54 +203,14 @@ function AttachmentChip({
   );
 }
 
-export function ChatComposer({
-  conversationId,
-  threadId,
-  onSent,
-}: {
-  conversationId: Id<"commsConversations">;
-  threadId: Id<"commsThreads">;
-  onSent?: () => void;
-}) {
-  const sendMessage = useMutation(api.comms.chat.sendMessage);
+function useAttachmentUploads() {
   const generateUploadUrl = useMutation(
     api.filesGateway.files.generateUploadUrl,
   );
   const trackUpload = useAction(api.filesGateway.files.trackUpload);
 
-  const [text, setText] = useState("");
   const [pending, setPending] = useState<Array<PendingAttachment>>([]);
-  const [sending, setSending] = useState(false);
-  const [isDragging, setIsDragging] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const previewUrlsRef = useRef<Set<string>>(new Set());
-  const lastAttemptRef = useRef<{ key: string; requestId: string } | null>(
-    null,
-  );
-
-  const fileIds = useMemo(
-    () =>
-      pending.flatMap((attachment) =>
-        attachment.fileId ? [attachment.fileId] : [],
-      ),
-    [pending],
-  );
-
-  const statusQueries = useQueries({
-    queries: fileIds.map((fileId) =>
-      convexQuery(api.filesGateway.files.getFileStatuses, {
-        fileIds: [fileId],
-      }),
-    ),
-  });
-
-  const releasePreview = useCallback((url: string | null) => {
-    if (!url) return;
-    if (previewUrlsRef.current.has(url)) {
-      URL.revokeObjectURL(url);
-      previewUrlsRef.current.delete(url);
-    }
-  }, []);
 
   useEffect(() => {
     const previewUrls = previewUrlsRef.current;
@@ -261,27 +222,38 @@ export function ChatComposer({
     };
   }, []);
 
-  const statusQueryByFileId = new Map(
-    fileIds.map((fileId, index) => [fileId, statusQueries[index]]),
+  const releasePreview = (url: string | null) => {
+    if (!url) return;
+    if (previewUrlsRef.current.has(url)) {
+      URL.revokeObjectURL(url);
+      previewUrlsRef.current.delete(url);
+    }
+  };
+
+  const fileIds = pending.flatMap((attachment) =>
+    attachment.fileId ? [attachment.fileId] : [],
   );
-  const anyStatusQueryFailed = statusQueries.some((query) => query.isError);
+  const statusQuery = useQuery(
+    convexQuery(
+      api.filesGateway.files.getFileStatuses,
+      fileIds.length > 0 ? { fileIds } : "skip",
+    ),
+  );
+
+  const statusByFileId = new Map(
+    (statusQuery.data ?? []).map((row) => [row.fileId, row] as const),
+  );
+  const statusQueryLoaded =
+    !statusQuery.isPending && statusQuery.data !== undefined;
   const attachments: Array<PendingAttachment> = pending.map((attachment) => {
     if (!attachment.fileId || attachment.status !== "moderating") {
       return attachment;
     }
-    const query = statusQueryByFileId.get(attachment.fileId);
-    if (!query) {
-      return attachment;
-    }
-    const statusQueryLoaded = !query.isPending && query.data !== undefined;
-    if (!query.isError && !statusQueryLoaded) {
-      return attachment;
-    }
-    const status = query.data?.find((row) => row.fileId === attachment.fileId);
+    const status = statusByFileId.get(attachment.fileId);
     const hasResolvedModeration =
       status !== undefined && status.moderationStatus !== "pending";
     const outcome = resolveComposerModeration({
-      statusQueryFailed: query.isError && !hasResolvedModeration,
+      statusQueryFailed: statusQuery.isError && !hasResolvedModeration,
       statusQueryLoaded,
       status,
     });
@@ -298,98 +270,90 @@ export function ChatComposer({
     };
   });
 
-  const uploadFile = useCallback(
-    async (file: File) => {
-      const id = localId();
-      const fileType = resolveUploadType(file);
-      const previewUrl = fileType.startsWith("image/")
-        ? URL.createObjectURL(file)
-        : null;
-      if (previewUrl) previewUrlsRef.current.add(previewUrl);
-      setPending((prev) => [
-        ...prev,
-        {
-          localId: id,
-          fileName: file.name,
-          fileType,
-          fileSize: file.size,
-          previewUrl,
-          status: "uploading",
-          progress: 0,
-        },
-      ]);
+  const uploadFile = async (file: File) => {
+    const id = randomId("att");
+    const fileType = resolveUploadType(file);
+    const previewUrl = fileType.startsWith("image/")
+      ? URL.createObjectURL(file)
+      : null;
+    if (previewUrl) previewUrlsRef.current.add(previewUrl);
+    setPending((prev) => [
+      ...prev,
+      {
+        localId: id,
+        fileName: file.name,
+        fileType,
+        fileSize: file.size,
+        previewUrl,
+        status: "uploading",
+        progress: 0,
+      },
+    ]);
 
-      const patch = (updates: Partial<PendingAttachment>) => {
-        setPending((prev) =>
-          prev.map((attachment) =>
-            attachment.localId === id
-              ? { ...attachment, ...updates }
-              : attachment,
-          ),
-        );
-      };
+    const patch = (updates: Partial<PendingAttachment>) => {
+      setPending((prev) =>
+        prev.map((attachment) =>
+          attachment.localId === id
+            ? { ...attachment, ...updates }
+            : attachment,
+        ),
+      );
+    };
 
-      if (file.size > MAX_FILE_SIZE_BYTES) {
-        patch({
-          status: "error",
-          error: "File exceeds the 100 MB limit.",
-        });
-        toast.error(`${file.name} exceeds the 100 MB limit.`);
-        return;
-      }
+    if (file.size > MAX_FILE_SIZE_BYTES) {
+      patch({
+        status: "error",
+        error: `File exceeds the ${MAX_FILE_SIZE_MB} MB limit.`,
+      });
+      toast.error(`${file.name} exceeds the ${MAX_FILE_SIZE_MB} MB limit.`);
+      return;
+    }
 
-      try {
-        const uploadUrl = await generateUploadUrl({});
-        const storageId = await uploadToStorage(
-          file,
-          uploadUrl,
-          fileType,
-          (progress) => patch({ progress }),
-        );
-        const tracked = await trackUpload({
-          originalName: file.name,
-          upload: storageId as Id<"_storage">,
-          type: fileType,
-          size: file.size,
-        });
-        patch({
-          fileId: tracked.fileId,
-          status: "moderating",
-          progress: 100,
-        });
-      } catch (error) {
-        const message = chatErrorMessage(error);
-        patch({ status: "error", error: message });
-        toast.error(`${file.name}: ${message}`);
-      }
-    },
-    [generateUploadUrl, trackUpload],
-  );
+    try {
+      const uploadUrl = await generateUploadUrl({});
+      const storageId = await uploadToStorage(
+        file,
+        uploadUrl,
+        fileType,
+        (progress) => patch({ progress }),
+      );
+      const tracked = await trackUpload({
+        originalName: file.name,
+        upload: storageId as Id<"_storage">,
+        type: fileType,
+        size: file.size,
+      });
+      patch({
+        fileId: tracked.fileId,
+        status: "moderating",
+        progress: 100,
+      });
+    } catch (error) {
+      const message = cleanErrorMessage(error);
+      patch({ status: "error", error: message });
+      toast.error(`${file.name}: ${message}`);
+    }
+  };
 
-  const handleFiles = useCallback(
-    (files: FileList | Array<File> | null) => {
-      if (!files) return;
-      const incoming = Array.from(files);
-      if (incoming.length === 0) return;
-      const remaining = MAX_ATTACHMENTS - pending.length;
-      if (remaining <= 0) {
-        toast.error(
-          `You can attach up to ${MAX_ATTACHMENTS} files per message.`,
-        );
-        return;
-      }
-      const accepted = incoming.slice(0, remaining);
-      if (incoming.length > remaining) {
-        toast.error(
-          `Only ${remaining} more attachment${remaining === 1 ? "" : "s"} can be added (max ${MAX_ATTACHMENTS}).`,
-        );
-      }
-      for (const file of accepted) {
-        void uploadFile(file);
-      }
-    },
-    [pending.length, uploadFile],
-  );
+  const handleFiles = (files: FileList | Array<File> | null) => {
+    if (!files) return;
+    const incoming = Array.from(files);
+    if (incoming.length === 0) return;
+    const remaining = MAX_ATTACHMENTS - pending.length;
+    if (remaining <= 0) {
+      toast.error(`You can attach up to ${MAX_ATTACHMENTS} files per message.`);
+      return;
+    }
+    const accepted = incoming.slice(0, remaining);
+    if (incoming.length > remaining) {
+      toast.error(
+        `Only ${remaining} more attachment${remaining === 1 ? "" : "s"} can be added (max ${MAX_ATTACHMENTS}).`,
+      );
+    }
+    for (const file of accepted) {
+      void uploadFile(file);
+    }
+  };
 
   const removeAttachment = (attachment: PendingAttachment) => {
     releasePreview(attachment.previewUrl);
@@ -398,15 +362,56 @@ export function ChatComposer({
     );
   };
 
-  const uploadingOrModerating = attachments.some(
-    (attachment) =>
-      attachment.status === "uploading" || attachment.status === "moderating",
+  return {
+    pending,
+    setPending,
+    attachments,
+    statusQueryFailed: statusQuery.isError,
+    uploadingOrModerating: attachments.some(
+      (attachment) =>
+        attachment.status === "uploading" || attachment.status === "moderating",
+    ),
+    readyAttachmentFileIds: attachments.flatMap((attachment) =>
+      attachment.status === "ready" && attachment.fileId !== undefined
+        ? [attachment.fileId]
+        : [],
+    ),
+    releasePreview,
+    handleFiles,
+    removeAttachment,
+  };
+}
+
+export function ChatComposer({
+  conversationId,
+  threadId,
+  onSent,
+}: {
+  conversationId: Id<"commsConversations">;
+  threadId: Id<"commsThreads">;
+  onSent?: () => void;
+}) {
+  const sendMessage = useMutation(api.comms.chat.sendMessage);
+  const {
+    pending,
+    setPending,
+    attachments,
+    statusQueryFailed,
+    uploadingOrModerating,
+    readyAttachmentFileIds,
+    releasePreview,
+    handleFiles,
+    removeAttachment,
+  } = useAttachmentUploads();
+
+  const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastAttemptRef = useRef<{ key: string; requestId: string } | null>(
+    null,
   );
-  const readyAttachmentFileIds = attachments.flatMap((attachment) =>
-    attachment.status === "ready" && attachment.fileId !== undefined
-      ? [attachment.fileId]
-      : [],
-  );
+
   const canSend = canSendComposer({
     sending,
     uploadingOrModerating,
@@ -420,7 +425,7 @@ export function ChatComposer({
     const attachmentFileIds = readyAttachmentFileIds;
     const attemptKey = `${content}|${attachmentFileIds.join(",")}`;
     if (lastAttemptRef.current?.key !== attemptKey) {
-      lastAttemptRef.current = { key: attemptKey, requestId: requestId() };
+      lastAttemptRef.current = { key: attemptKey, requestId: randomId("msg") };
     }
     const clientRequestId = lastAttemptRef.current.requestId;
 
@@ -446,7 +451,7 @@ export function ChatComposer({
     } catch (error) {
       setText(snapshotText);
       setPending(snapshotPending);
-      toast.error(chatErrorMessage(error));
+      toast.error(cleanErrorMessage(error));
     } finally {
       setSending(false);
     }
@@ -481,7 +486,12 @@ export function ChatComposer({
         if (!sending) setIsDragging(true);
       }}
       onDragLeave={(event) => {
-        if (event.currentTarget.contains(event.relatedTarget as Node)) return;
+        if (
+          event.relatedTarget instanceof Node &&
+          event.currentTarget.contains(event.relatedTarget)
+        ) {
+          return;
+        }
         setIsDragging(false);
       }}
       onDrop={handledDrop}
@@ -532,13 +542,15 @@ export function ChatComposer({
               placeholder={
                 isDragging ? "Drop files to attach…" : "Write a message…"
               }
-              maxLength={4000}
+              maxLength={MAX_MESSAGE_LENGTH}
               disabled={sending}
               aria-describedby={hintId}
             />
-            {text.length > 3500 ? (
+            {text.length > MESSAGE_COUNTER_THRESHOLD ? (
               <InputGroupAddon align="inline-end">
-                <span className="text-xs tabular-nums">{text.length}/4000</span>
+                <span className="text-xs tabular-nums">
+                  {text.length}/{MAX_MESSAGE_LENGTH}
+                </span>
               </InputGroupAddon>
             ) : null}
           </InputGroup>
@@ -547,7 +559,6 @@ export function ChatComposer({
           ref={fileInputRef}
           type="file"
           multiple
-          accept="*/*"
           className="sr-only"
           tabIndex={-1}
           aria-hidden="true"
@@ -578,7 +589,7 @@ export function ChatComposer({
           Waiting for attachments to finish before sending…
         </p>
       ) : shouldShowComposerStatusError({
-          statusQueryFailed: anyStatusQueryFailed,
+          statusQueryFailed,
           attachments,
         }) ? (
         <p className="text-xs text-destructive" role="alert">

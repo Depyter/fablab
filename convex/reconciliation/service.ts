@@ -19,7 +19,7 @@
 // same mutation with that cursor in its args (no cursor table is persisted).
 import { ConvexError } from "convex/values";
 import { internal } from "../_generated/api";
-import type { Doc, Id } from "../_generated/dataModel";
+import type { Doc, Id, TableNames } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import {
   getBookingById,
@@ -59,6 +59,17 @@ import {
   MAX_ACTIVE_ORGANIZATIONS_LIST,
 } from "../identity/service";
 import { writeAudit } from "../lib/audit";
+import { assertEpochMs, resolveScanLimit } from "../lib/invariants";
+import {
+  decodeEnvelopeCursor,
+  decodeJsonCursorObject,
+  encodeEnvelopeCursor,
+} from "../lib/pagination";
+import {
+  DOCUMENT_READ_OVERHEAD_BYTES,
+  estimateDocumentReadBytes,
+  estimateRowsReadBytes,
+} from "../lib/readBudget";
 import { truncateUtf16SafeWithSuffix } from "../lib/text";
 import { hasDueNotifications, hasDueReminders } from "../notify/service";
 import { listDueDomainEventIdsService } from "../outbox/service";
@@ -93,7 +104,6 @@ export const MAX_RECONCILIATION_DOC_READS_PER_RUN = 16_000;
  */
 const CONVEX_TRANSACTION_READ_LIMIT_BYTES = 16 * 1024 * 1024;
 const CONVEX_MAX_DOCUMENT_BYTES = 1 * 1024 * 1024;
-const DOCUMENT_READ_OVERHEAD_BYTES = 1024;
 const RECONCILIATION_READ_HEADROOM_BYTES = 2 * 1024 * 1024;
 export const MAX_RECONCILIATION_READ_BYTES_PER_RUN =
   CONVEX_TRANSACTION_READ_LIMIT_BYTES - RECONCILIATION_READ_HEADROOM_BYTES;
@@ -117,7 +127,6 @@ const MAX_RECONCILIATION_SEAT_CHUNK_ROWS = 200;
 // plus one lookahead row are reserved before any claims chunk executes.
 const CLAIMS_DOCS_PER_CLAIM = 3;
 
-const MAX_DATE_MS = 8_640_000_000_000_000;
 const MAX_ERRORS = 100;
 const MAX_ERROR_MESSAGE_LENGTH = 300;
 const MAX_TRUNCATED_SCANS = 50;
@@ -247,57 +256,6 @@ function canAffordBytes(budget: ReconciliationBudget, bytes: number): boolean {
 function spendBytes(budget: ReconciliationBudget, bytes: number): void {
   if (bytes <= 0) return;
   budget.bytesRemaining = Math.max(0, budget.bytesRemaining - bytes);
-}
-
-function utf8ByteLength(value: string): number {
-  let bytes = 0;
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (code < 0x80) {
-      bytes += 1;
-    } else if (code < 0x800) {
-      bytes += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff) {
-      bytes += 4;
-      index += 1;
-    } else {
-      bytes += 3;
-    }
-  }
-  return bytes;
-}
-
-function estimateConvexValueBytes(value: unknown): number {
-  if (value === undefined) return 0;
-  if (value === null) return 1;
-  if (typeof value === "boolean") return 1;
-  if (typeof value === "number" || typeof value === "bigint") return 9;
-  if (typeof value === "string") return 2 + utf8ByteLength(value);
-  if (Array.isArray(value)) {
-    let size = 2;
-    for (const item of value) size += estimateConvexValueBytes(item);
-    return size;
-  }
-  if (typeof value === "object") {
-    let size = 2;
-    for (const [key, entry] of Object.entries(value)) {
-      if (entry !== undefined) {
-        size += utf8ByteLength(key) + 1 + estimateConvexValueBytes(entry);
-      }
-    }
-    return size;
-  }
-  return 9;
-}
-
-function estimateDocumentReadBytes(value: unknown): number {
-  return estimateConvexValueBytes(value) + DOCUMENT_READ_OVERHEAD_BYTES;
-}
-
-function estimateRowsReadBytes(rows: ReadonlyArray<unknown>): number {
-  let total = 0;
-  for (const row of rows) total += estimateDocumentReadBytes(row);
-  return total;
 }
 
 /**
@@ -529,66 +487,93 @@ interface OccurrenceStageCursorState {
 const MATERIAL_STAGE_CURSOR_KIND = "reconciliation.materials.v1";
 const OCCURRENCE_STAGE_CURSOR_KIND = "reconciliation.occurrences.v1";
 
-function decodeQueueStageCursor(
+function optionalString(
+  record: Record<string, unknown>,
+  key: string,
+  invalid: () => Error,
+): string | undefined {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") throw invalid();
+  return value;
+}
+
+function optionalNonNegSafeInt(
+  record: Record<string, unknown>,
+  key: string,
+  invalid: () => Error,
+  max: number = Number.MAX_SAFE_INTEGER,
+): number | undefined {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 0 ||
+    value > max
+  ) {
+    throw invalid();
+  }
+  return value;
+}
+
+function decodeQueueStageCursor<TableName extends TableNames>(
+  ctx: Pick<MutationCtx, "db">,
   raw: string | undefined,
   kind: string,
   label: string,
-): { queue: string[]; pageCursor?: string; record?: Record<string, unknown> } {
+  table: TableName,
+): {
+  queue: Array<Id<TableName>>;
+  pageCursor?: string;
+  record?: Record<string, unknown>;
+} {
   if (raw === undefined) return { queue: [] };
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (
-      parsed !== null &&
-      typeof parsed === "object" &&
-      !Array.isArray(parsed) &&
-      (parsed as Record<string, unknown>).kind === kind
-    ) {
-      const obj = parsed as Record<string, unknown>;
-      if (
-        !Array.isArray(obj.queue) ||
-        !obj.queue.every((id) => typeof id === "string")
-      ) {
-        throw new ConvexError(`Invalid ${label} stage cursor`);
-      }
-      if (obj.pageCursor !== undefined && typeof obj.pageCursor !== "string") {
-        throw new ConvexError(`Invalid ${label} stage cursor`);
-      }
-      return {
-        queue: [...obj.queue],
-        ...(typeof obj.pageCursor === "string"
-          ? { pageCursor: obj.pageCursor }
-          : {}),
-        record: obj,
-      };
-    }
-  } catch (error) {
-    if (error instanceof ConvexError) throw error;
+  const record = decodeEnvelopeCursor(raw, kind);
+  if (record === null) {
     // Not our envelope; let the domain page helper validate the raw cursor.
+    return { queue: [], pageCursor: raw };
   }
-  return { queue: [], pageCursor: raw };
+  const invalid = () => new ConvexError(`Invalid ${label} stage cursor`);
+  if (!Array.isArray(record.queue)) throw invalid();
+  const queue: Array<Id<TableName>> = [];
+  for (const value of record.queue) {
+    if (typeof value !== "string") throw invalid();
+    const id = ctx.db.normalizeId(table, value);
+    if (id === null) throw invalid();
+    queue.push(id);
+  }
+  const pageCursor = optionalString(record, "pageCursor", invalid);
+  return {
+    queue,
+    ...(pageCursor !== undefined ? { pageCursor } : {}),
+    record,
+  };
 }
 
 function encodeQueueStageCursor(
   kind: string,
   state: { queue: ReadonlyArray<string>; pageCursor?: string },
 ): string {
-  return JSON.stringify({
-    kind,
+  return encodeEnvelopeCursor(kind, {
     queue: [...state.queue],
     ...(state.pageCursor !== undefined ? { pageCursor: state.pageCursor } : {}),
   });
 }
 
 function decodeMaterialStageCursor(
+  ctx: Pick<MutationCtx, "db">,
   raw: string | undefined,
 ): MaterialStageCursorState {
   const decoded = decodeQueueStageCursor(
+    ctx,
     raw,
     MATERIAL_STAGE_CURSOR_KIND,
     "material",
+    "catalogMaterials",
   );
   return {
-    queue: decoded.queue as Array<Id<"catalogMaterials">>,
+    queue: decoded.queue,
     ...(decoded.pageCursor !== undefined
       ? { pageCursor: decoded.pageCursor }
       : {}),
@@ -600,78 +585,52 @@ function encodeMaterialStageCursor(state: MaterialStageCursorState): string {
 }
 
 function decodeOccurrenceStageCursor(
+  ctx: Pick<MutationCtx, "db">,
   raw: string | undefined,
 ): OccurrenceStageCursorState {
   const decoded = decodeQueueStageCursor(
+    ctx,
     raw,
     OCCURRENCE_STAGE_CURSOR_KIND,
     "occurrence",
+    "occurrences",
   );
   const record = decoded.record;
-  const rawSeatOccurrenceId = record?.seatOccurrenceId;
-  const rawSeatStatusIndex = record?.seatStatusIndex;
-  const rawSeatCursor = record?.seatCursor;
-  const rawSeatCount = record?.seatCount;
-  const rawSeatSnapshot = record?.seatSnapshotRegisteredCount;
+  if (record === undefined) {
+    return {
+      queue: decoded.queue,
+      ...(decoded.pageCursor !== undefined
+        ? { pageCursor: decoded.pageCursor }
+        : {}),
+    };
+  }
+  const invalid = () => new ConvexError("Invalid occurrence stage cursor");
+  const rawSeatOccurrenceId = optionalString(
+    record,
+    "seatOccurrenceId",
+    invalid,
+  );
+  const seatStatusIndex = optionalNonNegSafeInt(
+    record,
+    "seatStatusIndex",
+    invalid,
+    SEAT_HOLDING.length,
+  );
+  const seatCursor = optionalString(record, "seatCursor", invalid);
+  const seatCount = optionalNonNegSafeInt(record, "seatCount", invalid);
+  const seatSnapshotRegisteredCount = optionalNonNegSafeInt(
+    record,
+    "seatSnapshotRegisteredCount",
+    invalid,
+  );
   let seatOccurrenceId: Id<"occurrences"> | undefined;
-  let seatStatusIndex: number | undefined;
-  let seatCursor: string | undefined;
-  let seatCount: number | undefined;
-  let seatSnapshotRegisteredCount: number | undefined;
-  if (record !== undefined) {
-    const invalid = () => new ConvexError("Invalid occurrence stage cursor");
-    if (
-      rawSeatOccurrenceId !== undefined &&
-      typeof rawSeatOccurrenceId !== "string"
-    ) {
-      throw invalid();
-    }
-    if (
-      rawSeatStatusIndex !== undefined &&
-      (typeof rawSeatStatusIndex !== "number" ||
-        !Number.isSafeInteger(rawSeatStatusIndex) ||
-        rawSeatStatusIndex < 0 ||
-        rawSeatStatusIndex > SEAT_HOLDING.length)
-    ) {
-      throw invalid();
-    }
-    if (rawSeatCursor !== undefined && typeof rawSeatCursor !== "string") {
-      throw invalid();
-    }
-    if (
-      rawSeatCount !== undefined &&
-      (typeof rawSeatCount !== "number" ||
-        !Number.isSafeInteger(rawSeatCount) ||
-        rawSeatCount < 0)
-    ) {
-      throw invalid();
-    }
-    if (
-      rawSeatSnapshot !== undefined &&
-      (typeof rawSeatSnapshot !== "number" ||
-        !Number.isSafeInteger(rawSeatSnapshot) ||
-        rawSeatSnapshot < 0)
-    ) {
-      throw invalid();
-    }
-    if (typeof rawSeatOccurrenceId === "string") {
-      seatOccurrenceId = rawSeatOccurrenceId as Id<"occurrences">;
-    }
-    if (typeof rawSeatStatusIndex === "number") {
-      seatStatusIndex = rawSeatStatusIndex;
-    }
-    if (typeof rawSeatCursor === "string") {
-      seatCursor = rawSeatCursor;
-    }
-    if (typeof rawSeatCount === "number") {
-      seatCount = rawSeatCount;
-    }
-    if (typeof rawSeatSnapshot === "number") {
-      seatSnapshotRegisteredCount = rawSeatSnapshot;
-    }
+  if (rawSeatOccurrenceId !== undefined) {
+    const normalized = ctx.db.normalizeId("occurrences", rawSeatOccurrenceId);
+    if (normalized === null) throw invalid();
+    seatOccurrenceId = normalized;
   }
   return {
-    queue: decoded.queue as Array<Id<"occurrences">>,
+    queue: decoded.queue,
     ...(decoded.pageCursor !== undefined
       ? { pageCursor: decoded.pageCursor }
       : {}),
@@ -688,8 +647,7 @@ function decodeOccurrenceStageCursor(
 function encodeOccurrenceStageCursor(
   state: OccurrenceStageCursorState,
 ): string {
-  return JSON.stringify({
-    kind: OCCURRENCE_STAGE_CURSOR_KIND,
+  return encodeEnvelopeCursor(OCCURRENCE_STAGE_CURSOR_KIND, {
     queue: [...state.queue],
     ...(state.pageCursor !== undefined ? { pageCursor: state.pageCursor } : {}),
     ...(state.seatOccurrenceId !== undefined
@@ -721,39 +679,35 @@ interface PaymentCursorState {
  */
 function decodePaymentCursorState(raw: string | undefined): PaymentCursorState {
   if (raw === undefined) return { reverify: false };
+  let record: Record<string, unknown>;
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (
-      parsed !== null &&
-      typeof parsed === "object" &&
-      !Array.isArray(parsed) &&
-      (parsed as Record<string, unknown>).kind === PAYMENT_CURSOR_ENVELOPE_KIND
-    ) {
-      const obj = parsed as Record<string, unknown>;
-      if (obj.cursor !== undefined && typeof obj.cursor !== "string") {
-        throw new ConvexError("Invalid reconciliation payment cursor");
-      }
-      if (obj.reverify !== undefined && typeof obj.reverify !== "boolean") {
-        throw new ConvexError("Invalid reconciliation payment cursor");
-      }
-      return {
-        ...(typeof obj.cursor === "string" ? { cursor: obj.cursor } : {}),
-        reverify: obj.reverify === true,
-      };
-    }
-  } catch (error) {
-    if (error instanceof ConvexError) throw error;
-    // Not our envelope; fall through to raw legacy payment cursor.
+    record = decodeJsonCursorObject(
+      raw,
+      "Invalid reconciliation payment cursor",
+    );
+  } catch {
+    // Not JSON; let the domain page helper validate the raw legacy cursor.
+    return { cursor: raw, reverify: false };
   }
-  return { cursor: raw, reverify: false };
+  if (record.kind !== PAYMENT_CURSOR_ENVELOPE_KIND) {
+    return { cursor: raw, reverify: false };
+  }
+  const invalid = () =>
+    new ConvexError("Invalid reconciliation payment cursor");
+  const cursor = optionalString(record, "cursor", invalid);
+  const reverify = record.reverify;
+  if (reverify !== undefined && typeof reverify !== "boolean") throw invalid();
+  return {
+    ...(cursor !== undefined ? { cursor } : {}),
+    reverify: reverify === true,
+  };
 }
 
 function encodePaymentCursorState(
   state: PaymentCursorState,
 ): string | undefined {
   if (state.reverify) {
-    return JSON.stringify({
-      kind: PAYMENT_CURSOR_ENVELOPE_KIND,
+    return encodeEnvelopeCursor(PAYMENT_CURSOR_ENVELOPE_KIND, {
       ...(state.cursor !== undefined ? { cursor: state.cursor } : {}),
       reverify: true,
     });
@@ -792,35 +746,106 @@ function emptyReport(): ReconciliationReport {
   };
 }
 
-function resolveLimit(limit: number | undefined): number {
-  const resolved = limit ?? DEFAULT_RECONCILIATION_LIMIT;
-  if (
-    !Number.isSafeInteger(resolved) ||
-    resolved < 1 ||
-    resolved > MAX_RECONCILIATION_LIMIT
-  ) {
-    throw new ConvexError(
-      `limit must be an integer in [1, ${MAX_RECONCILIATION_LIMIT}]`,
-    );
-  }
-  return resolved;
-}
-
-function resolveNow(now: number | undefined): number {
-  if (now === undefined) return Date.now();
-  if (!Number.isSafeInteger(now) || Math.abs(now) > MAX_DATE_MS) {
-    throw new ConvexError(
-      "now must be a safe-integer epoch-ms timestamp within Date range",
-    );
-  }
-  return now;
-}
-
 function errorMessage(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
-  return raw.length > MAX_ERROR_MESSAGE_LENGTH
-    ? truncateUtf16SafeWithSuffix(raw, MAX_ERROR_MESSAGE_LENGTH, "...")
-    : raw;
+  return truncateUtf16SafeWithSuffix(raw, MAX_ERROR_MESSAGE_LENGTH, "...");
+}
+
+type ExpectedKind = "stock" | "seat" | "paid";
+
+const EXPECTED_CONFIG = {
+  stock: {
+    driftKey: "stockDrift",
+    unresolvedKey: "stockUnresolved",
+    repairedKey: "stockRepaired",
+    errorLabel: "material",
+    targetType: "catalogMaterial",
+    repairedAction: "reconciliation.stockRepaired",
+    unresolvedAction: "reconciliation.stockUnresolved",
+  },
+  seat: {
+    driftKey: "seatDrift",
+    unresolvedKey: "seatUnresolved",
+    repairedKey: "seatsRepaired",
+    errorLabel: "occurrence",
+    targetType: "occurrence",
+    repairedAction: "reconciliation.seatsRepaired",
+    unresolvedAction: "reconciliation.seatsUnresolved",
+  },
+  paid: {
+    driftKey: "paidDrift",
+    unresolvedKey: "paidUnresolved",
+    repairedKey: "paidRepaired",
+    errorLabel: "booking",
+    targetType: "booking",
+    repairedAction: "reconciliation.paidRepaired",
+    unresolvedAction: "reconciliation.paidUnresolved",
+  },
+} as const;
+
+async function recordInvalidExpected(
+  ctx: Pick<MutationCtx, "db">,
+  report: ReconciliationReport,
+  options: ReconciliationOptions,
+  args: {
+    kind: ExpectedKind;
+    organizationId: Id<"organizations">;
+    targetId: string;
+    reason: string;
+    actual: number;
+  },
+): Promise<void> {
+  const config = EXPECTED_CONFIG[args.kind];
+  report[config.driftKey] += 1;
+  report[config.unresolvedKey] += 1;
+  addError(report, `${config.errorLabel} ${args.targetId}: ${args.reason}`);
+  if (!options.fix) return;
+  await recordAudit(ctx, report, {
+    organizationId: args.organizationId,
+    action: config.unresolvedAction,
+    targetType: config.targetType,
+    targetId: args.targetId,
+    details: `${args.reason} actual=${args.actual} at=${options.now}`,
+  });
+}
+
+async function repairWithAudit(
+  ctx: Pick<MutationCtx, "db">,
+  report: ReconciliationReport,
+  options: ReconciliationOptions,
+  args: {
+    kind: ExpectedKind;
+    organizationId: Id<"organizations">;
+    targetId: string;
+    actual: number;
+    expected: number;
+    repair: () => Promise<{ repaired: boolean }>;
+  },
+): Promise<void> {
+  const config = EXPECTED_CONFIG[args.kind];
+  try {
+    const repaired = await args.repair();
+    if (!repaired.repaired) return;
+    report[config.repairedKey] += 1;
+    await recordAudit(ctx, report, {
+      organizationId: args.organizationId,
+      action: config.repairedAction,
+      targetType: config.targetType,
+      targetId: args.targetId,
+      details: `actual=${args.actual} expected=${args.expected} at=${options.now}`,
+    });
+  } catch (error) {
+    const message = errorMessage(error);
+    report[config.unresolvedKey] += 1;
+    addError(report, `${config.errorLabel} ${args.targetId}: ${message}`);
+    await recordAudit(ctx, report, {
+      organizationId: args.organizationId,
+      action: config.unresolvedAction,
+      targetType: config.targetType,
+      targetId: args.targetId,
+      details: `${message} actual=${args.actual} expected=${args.expected} at=${options.now}`,
+    });
+  }
 }
 
 function markTruncated(report: ReconciliationReport, scan: string): void {
@@ -906,7 +931,7 @@ async function reconcileMaterialsPage(
   cursor: string | undefined,
   budget: ReconciliationBudget,
 ): Promise<StagePageOutcome> {
-  const state = decodeMaterialStageCursor(cursor);
+  const state = decodeMaterialStageCursor(ctx, cursor);
   const prefetched = new Map<Id<"catalogMaterials">, Doc<"catalogMaterials">>();
 
   if (state.queue.length === 0) {
@@ -1027,18 +1052,13 @@ async function reconcileMaterialsPage(
       const reason = !Number.isSafeInteger(expected)
         ? "expected stock is not a safe integer"
         : `expected stock is negative (${expected})`;
-      report.stockDrift += 1;
-      report.stockUnresolved += 1;
-      addError(report, `material ${material._id}: ${reason}`);
-      if (options.fix) {
-        await recordAudit(ctx, report, {
-          organizationId,
-          action: "reconciliation.stockUnresolved",
-          targetType: "catalogMaterial",
-          targetId: material._id,
-          details: `${reason} actual=${material.currentStockMilli} at=${options.now}`,
-        });
-      }
+      await recordInvalidExpected(ctx, report, options, {
+        kind: "stock",
+        organizationId,
+        targetId: material._id,
+        reason,
+        actual: material.currentStockMilli,
+      });
       continue;
     }
 
@@ -1048,34 +1068,19 @@ async function reconcileMaterialsPage(
     report.stockDrift += 1;
     if (!options.fix) continue;
 
-    try {
-      const repaired = await repairMaterialStockCache(ctx, {
-        organizationId,
-        materialId: material._id,
-        expectedStockMilli: expected,
-      });
-      if (repaired.repaired) {
-        report.stockRepaired += 1;
-        await recordAudit(ctx, report, {
+    await repairWithAudit(ctx, report, options, {
+      kind: "stock",
+      organizationId,
+      targetId: material._id,
+      actual,
+      expected,
+      repair: () =>
+        repairMaterialStockCache(ctx, {
           organizationId,
-          action: "reconciliation.stockRepaired",
-          targetType: "catalogMaterial",
-          targetId: material._id,
-          details: `actual=${actual} expected=${expected} at=${options.now}`,
-        });
-      }
-    } catch (error) {
-      const message = errorMessage(error);
-      report.stockUnresolved += 1;
-      addError(report, `material ${material._id}: ${message}`);
-      await recordAudit(ctx, report, {
-        organizationId,
-        action: "reconciliation.stockUnresolved",
-        targetType: "catalogMaterial",
-        targetId: material._id,
-        details: `${message} actual=${actual} expected=${expected} at=${options.now}`,
-      });
-    }
+          materialId: material._id,
+          expectedStockMilli: expected,
+        }),
+    });
   }
 
   if (state.pageCursor !== undefined) {
@@ -1098,7 +1103,7 @@ async function reconcileOccurrencesPage(
   cursor: string | undefined,
   budget: ReconciliationBudget,
 ): Promise<StagePageOutcome> {
-  const state = decodeOccurrenceStageCursor(cursor);
+  const state = decodeOccurrenceStageCursor(ctx, cursor);
   const prefetched = new Map<Id<"occurrences">, Doc<"occurrences">>();
 
   const clearSeatState = (): void => {
@@ -1328,18 +1333,13 @@ async function reconcileOccurrencesPage(
       const reason = !Number.isSafeInteger(expected)
         ? "expected seat count is not a safe integer"
         : `expected seat count is negative (${expected})`;
-      report.seatDrift += 1;
-      report.seatUnresolved += 1;
-      addError(report, `occurrence ${occurrence._id}: ${reason}`);
-      if (options.fix) {
-        await recordAudit(ctx, report, {
-          organizationId,
-          action: "reconciliation.seatsUnresolved",
-          targetType: "occurrence",
-          targetId: occurrence._id,
-          details: `${reason} actual=${occurrence.registeredCount} at=${options.now}`,
-        });
-      }
+      await recordInvalidExpected(ctx, report, options, {
+        kind: "seat",
+        organizationId,
+        targetId: occurrence._id,
+        reason,
+        actual: occurrence.registeredCount,
+      });
       processed += 1;
       continue;
     }
@@ -1356,34 +1356,19 @@ async function reconcileOccurrencesPage(
       continue;
     }
 
-    try {
-      const repaired = await repairOccurrenceRegisteredCount(ctx, {
-        organizationId,
-        occurrenceId: occurrence._id,
-        expectedRegisteredCount: expected,
-      });
-      if (repaired.repaired) {
-        report.seatsRepaired += 1;
-        await recordAudit(ctx, report, {
+    await repairWithAudit(ctx, report, options, {
+      kind: "seat",
+      organizationId,
+      targetId: occurrence._id,
+      actual,
+      expected,
+      repair: () =>
+        repairOccurrenceRegisteredCount(ctx, {
           organizationId,
-          action: "reconciliation.seatsRepaired",
-          targetType: "occurrence",
-          targetId: occurrence._id,
-          details: `actual=${actual} expected=${expected} at=${options.now}`,
-        });
-      }
-    } catch (error) {
-      const message = errorMessage(error);
-      report.seatUnresolved += 1;
-      addError(report, `occurrence ${occurrence._id}: ${message}`);
-      await recordAudit(ctx, report, {
-        organizationId,
-        action: "reconciliation.seatsUnresolved",
-        targetType: "occurrence",
-        targetId: occurrence._id,
-        details: `${message} actual=${actual} expected=${expected} at=${options.now}`,
-      });
-    }
+          occurrenceId: occurrence._id,
+          expectedRegisteredCount: expected,
+        }),
+    });
     processed += 1;
   }
 
@@ -1549,14 +1534,14 @@ async function reconcileBookingsStagePage(
   options: ReconciliationOptions,
   cursor: ReconciliationCursor,
   budget: ReconciliationBudget,
-): Promise<"done" | "stop"> {
+): Promise<StagePageOutcome> {
   if (
     cursor.paymentBookingId === undefined &&
     (cursor.bookingQueue === undefined || cursor.bookingQueue.length === 0)
   ) {
     if (budget.pagesRemaining <= 0) {
       markTruncated(report, "workBudget");
-      return "stop";
+      return { status: "deferred" };
     }
     const pageLimit = Math.min(
       options.limit,
@@ -1565,7 +1550,7 @@ async function reconcileBookingsStagePage(
     const firstChunkLimit = maxRowsAffordableForChunk(budget, pageLimit);
     if (firstChunkLimit < 1 || !canAffordReads(budget, firstChunkLimit + 1)) {
       markTruncated(report, "workBudget");
-      return "stop";
+      return { status: "deferred" };
     }
     budget.pagesRemaining -= 1;
     const fetched = await fetchAccumulatedPageRows(ctx, budget, {
@@ -1594,10 +1579,11 @@ async function reconcileBookingsStagePage(
     cursor.bookingQueue = fetched.rows.map((booking) => booking._id);
     if (cursor.bookingQueue.length === 0) {
       delete cursor.bookingQueue;
-      if (cursor.stageCursor !== undefined || fetched.budgetExhausted) {
-        return "stop";
+      if (cursor.stageCursor !== undefined) {
+        return { status: "continue", nextCursor: cursor.stageCursor };
       }
-      return "done";
+      if (fetched.budgetExhausted) return { status: "deferred" };
+      return { status: "done" };
     }
   }
 
@@ -1613,7 +1599,7 @@ async function reconcileBookingsStagePage(
         !canAffordBytes(budget, MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES)
       ) {
         markTruncated(report, "workBudget");
-        return "stop";
+        return { status: "deferred" };
       }
       const nextBookingId = queue.shift();
       if (nextBookingId === undefined) break;
@@ -1630,7 +1616,7 @@ async function reconcileBookingsStagePage(
       !canAffordBytes(budget, MAX_RECONCILIATION_SINGLE_DOC_READ_BYTES)
     ) {
       markTruncated(report, "workBudget");
-      return "stop";
+      return { status: "deferred" };
     }
     const beforeBooking = await snapshotTransactionReads(ctx);
     let booking: Doc<"bookings"> | null;
@@ -1697,7 +1683,7 @@ async function reconcileBookingsStagePage(
           sum: outcome.sum,
           reverify: outcome.reverify,
         });
-        return "stop";
+        return { status: "deferred" };
       }
       if (outcome.status === "error") {
         report.bookingsChecked += 1;
@@ -1745,18 +1731,13 @@ async function reconcileBookingsStagePage(
         const reason = !Number.isSafeInteger(expected)
           ? "expected paid total is not a safe integer"
           : `expected paid total is negative (${expected})`;
-        report.paidDrift += 1;
-        report.paidUnresolved += 1;
-        addError(report, `booking ${bookingId}: ${reason}`);
-        if (options.fix) {
-          await recordAudit(ctx, report, {
-            organizationId,
-            action: "reconciliation.paidUnresolved",
-            targetType: "booking",
-            targetId: bookingId,
-            details: `${reason} actual=${booking.totalPaidCents} at=${options.now}`,
-          });
-        }
+        await recordInvalidExpected(ctx, report, options, {
+          kind: "paid",
+          organizationId,
+          targetId: bookingId,
+          reason,
+          actual: booking.totalPaidCents,
+        });
         clearPaymentState(cursor);
         break;
       }
@@ -1772,34 +1753,19 @@ async function reconcileBookingsStagePage(
         break;
       }
 
-      try {
-        const repaired = await repairBookingTotalPaidCents(ctx, {
-          organizationId,
-          bookingId,
-          expectedTotalPaidCents: expected,
-        });
-        if (repaired.repaired) {
-          report.paidRepaired += 1;
-          await recordAudit(ctx, report, {
+      await repairWithAudit(ctx, report, options, {
+        kind: "paid",
+        organizationId,
+        targetId: bookingId,
+        actual,
+        expected,
+        repair: () =>
+          repairBookingTotalPaidCents(ctx, {
             organizationId,
-            action: "reconciliation.paidRepaired",
-            targetType: "booking",
-            targetId: bookingId,
-            details: `actual=${actual} expected=${expected} at=${options.now}`,
-          });
-        }
-      } catch (error) {
-        const message = errorMessage(error);
-        report.paidUnresolved += 1;
-        addError(report, `booking ${bookingId}: ${message}`);
-        await recordAudit(ctx, report, {
-          organizationId,
-          action: "reconciliation.paidUnresolved",
-          targetType: "booking",
-          targetId: bookingId,
-          details: `${message} actual=${actual} expected=${expected} at=${options.now}`,
-        });
-      }
+            bookingId,
+            expectedTotalPaidCents: expected,
+          }),
+      });
       clearPaymentState(cursor);
       break;
     }
@@ -1807,24 +1773,35 @@ async function reconcileBookingsStagePage(
 
   if (cursor.stageCursor !== undefined) {
     markTruncated(report, "bookings");
-    return "stop";
+    return { status: "continue", nextCursor: cursor.stageCursor };
   }
-  return "done";
+  return { status: "done" };
 }
 
 const UNSCOPED_CLAIM_ORG_KEY = "\u0000unscoped";
+
+function recordClaimLivenessUnknown(
+  state: ClaimLivenessState,
+  claim: FileClaimLivenessTarget,
+  error?: unknown,
+): true {
+  state.unknown += 1;
+  const key = claim.organizationId ?? UNSCOPED_CLAIM_ORG_KEY;
+  state.unknownByOrg.set(key, (state.unknownByOrg.get(key) ?? 0) + 1);
+  if (error !== undefined) {
+    state.errors.push(
+      `claim ${claim._id} (${claim.claimedByType}): ${errorMessage(error)}`,
+    );
+  }
+  return true;
+}
 
 async function isClaimEntityAlive(
   ctx: MutationCtx,
   claim: FileClaimLivenessTarget,
   state: ClaimLivenessState,
 ): Promise<boolean> {
-  const markUnknown = (): boolean => {
-    state.unknown += 1;
-    const key = claim.organizationId ?? UNSCOPED_CLAIM_ORG_KEY;
-    state.unknownByOrg.set(key, (state.unknownByOrg.get(key) ?? 0) + 1);
-    return true;
-  };
+  const markUnknown = (): true => recordClaimLivenessUnknown(state, claim);
 
   try {
     switch (claim.claimedByType) {
@@ -1909,15 +1886,22 @@ async function isClaimEntityAlive(
         return markUnknown();
     }
   } catch (error) {
-    state.unknown += 1;
-    const key = claim.organizationId ?? UNSCOPED_CLAIM_ORG_KEY;
-    state.unknownByOrg.set(key, (state.unknownByOrg.get(key) ?? 0) + 1);
-    state.errors.push(
-      `claim ${claim._id} (${claim.claimedByType}): ${errorMessage(error)}`,
-    );
     // Liveness could not be established; keep the claim and report it.
-    return true;
+    return recordClaimLivenessUnknown(state, claim, error);
   }
+}
+
+function claimsAuditDetails(args: {
+  adopted: number;
+  deduped: number;
+  removedDeadEntities: number;
+  removedInvalid: number;
+  removedOrphaned: number;
+  recordsUpdated: number;
+  livenessUnknown: number;
+  now: number;
+}): string {
+  return `adopted=${args.adopted} deduped=${args.deduped} removedDead=${args.removedDeadEntities} removedInvalid=${args.removedInvalid} removedOrphaned=${args.removedOrphaned} recordsUpdated=${args.recordsUpdated} livenessUnknown=${args.livenessUnknown} at=${args.now}`;
 }
 
 async function reconcileClaimsChunk(
@@ -2048,7 +2032,16 @@ async function reconcileClaimsChunk(
           action: "reconciliation.claimsRepaired",
           targetType: "fileClaims",
           targetId: targetOrganizationId,
-          details: `adopted=${result.adopted} deduped=${result.deduped} removedDead=${result.removedDeadEntities} removedInvalid=${result.removedInvalid} removedOrphaned=${result.removedOrphaned} recordsUpdated=${result.recordsUpdated} livenessUnknown=${state.unknown} at=${options.now}`,
+          details: claimsAuditDetails({
+            adopted: result.adopted,
+            deduped: result.deduped,
+            removedDeadEntities: result.removedDeadEntities,
+            removedInvalid: result.removedInvalid,
+            removedOrphaned: result.removedOrphaned,
+            recordsUpdated: result.recordsUpdated,
+            livenessUnknown: state.unknown,
+            now: options.now,
+          }),
         });
       }
     } else {
@@ -2066,7 +2059,16 @@ async function reconcileClaimsChunk(
             action: "reconciliation.claimsRepaired",
             targetType: "fileClaims",
             targetId: orgId ?? "global",
-            details: `adopted=${bucket.adopted} deduped=${bucket.deduped} removedDead=${bucket.removedDeadEntities} removedInvalid=${bucket.removedInvalid} removedOrphaned=${bucket.removedOrphaned} recordsUpdated=${bucket.recordsUpdated} livenessUnknown=${livenessUnknown} at=${options.now}`,
+            details: claimsAuditDetails({
+              adopted: bucket.adopted,
+              deduped: bucket.deduped,
+              removedDeadEntities: bucket.removedDeadEntities,
+              removedInvalid: bucket.removedInvalid,
+              removedOrphaned: bucket.removedOrphaned,
+              recordsUpdated: bucket.recordsUpdated,
+              livenessUnknown,
+              now: options.now,
+            }),
           });
         }
       } else if (changed > 0) {
@@ -2076,7 +2078,16 @@ async function reconcileClaimsChunk(
           action: "reconciliation.claimsRepaired",
           targetType: "fileClaims",
           targetId: "global",
-          details: `adopted=${result.adopted} deduped=${result.deduped} removedDead=${result.removedDeadEntities} removedInvalid=${result.removedInvalid} removedOrphaned=${result.removedOrphaned} recordsUpdated=${result.recordsUpdated} livenessUnknown=${state.unknown} at=${options.now}`,
+          details: claimsAuditDetails({
+            adopted: result.adopted,
+            deduped: result.deduped,
+            removedDeadEntities: result.removedDeadEntities,
+            removedInvalid: result.removedInvalid,
+            removedOrphaned: result.removedOrphaned,
+            recordsUpdated: result.recordsUpdated,
+            livenessUnknown: state.unknown,
+            now: options.now,
+          }),
         });
       }
     }
@@ -2089,6 +2100,173 @@ async function reconcileClaimsChunk(
     return { nextCursor: result.nextCursor };
   }
   return {};
+}
+
+const STAGE_ORDER: ReadonlyArray<ReconciliationStage> = [
+  "materials",
+  "occurrences",
+  "bookings",
+];
+
+function beginOrganizationScan(
+  cursor: ReconciliationCursor,
+  organizationId: Id<"organizations">,
+  report: ReconciliationReport,
+): void {
+  cursor.organizationId = organizationId;
+  cursor.stages = [...STAGE_ORDER];
+  delete cursor.stageCursor;
+  delete cursor.bookingQueue;
+  clearPaymentState(cursor);
+  report.organizationsChecked += 1;
+}
+
+async function runStagePage(
+  ctx: MutationCtx,
+  stage: ReconciliationStage,
+  organizationId: Id<"organizations">,
+  report: ReconciliationReport,
+  options: ReconciliationOptions,
+  cursor: ReconciliationCursor,
+  budget: ReconciliationBudget,
+): Promise<StagePageOutcome> {
+  switch (stage) {
+    case "materials":
+      budget.pagesRemaining -= 1;
+      return await reconcileMaterialsPage(
+        ctx,
+        organizationId,
+        report,
+        options,
+        cursor.stageCursor,
+        budget,
+      );
+    case "occurrences":
+      budget.pagesRemaining -= 1;
+      return await reconcileOccurrencesPage(
+        ctx,
+        organizationId,
+        report,
+        options,
+        cursor.stageCursor,
+        budget,
+      );
+    case "bookings":
+      return await reconcileBookingsStagePage(
+        ctx,
+        organizationId,
+        report,
+        options,
+        cursor,
+        budget,
+      );
+  }
+}
+
+async function runOrganizationStages(
+  ctx: MutationCtx,
+  organizationId: Id<"organizations">,
+  report: ReconciliationReport,
+  options: ReconciliationOptions,
+  cursor: ReconciliationCursor,
+  budget: ReconciliationBudget,
+): Promise<"done" | "stopped"> {
+  const stages = cursor.stages ?? [...STAGE_ORDER];
+  cursor.stages = stages;
+  while (stages.length > 0) {
+    const stage = stages[0];
+    if (stage === undefined) break;
+    if (budget.pagesRemaining <= 0) {
+      markTruncated(report, "workBudget");
+      return "stopped";
+    }
+    const outcome = await runStagePage(
+      ctx,
+      stage,
+      organizationId,
+      report,
+      options,
+      cursor,
+      budget,
+    );
+    if (outcome.status === "continue") {
+      cursor.stageCursor = outcome.nextCursor;
+      return "stopped";
+    }
+    if (outcome.status === "deferred") return "stopped";
+    delete cursor.stageCursor;
+    stages.shift();
+  }
+  if (stages.length > 0) return "stopped";
+  delete cursor.organizationId;
+  delete cursor.stages;
+  delete cursor.stageCursor;
+  delete cursor.bookingQueue;
+  clearPaymentState(cursor);
+  return "done";
+}
+
+async function loadActiveOrganizationsPage(
+  ctx: MutationCtx,
+  report: ReconciliationReport,
+  cursor: ReconciliationCursor,
+  options: ReconciliationOptions,
+  budget: ReconciliationBudget,
+): Promise<"loaded" | "stopped" | "claims"> {
+  if (budget.pagesRemaining <= 0) {
+    markTruncated(report, "workBudget");
+    return "stopped";
+  }
+  const orgLimit = Math.min(options.limit, MAX_ACTIVE_ORGANIZATIONS_LIST);
+  const firstChunkLimit = maxRowsAffordableForChunk(budget, orgLimit);
+  if (firstChunkLimit < 1 || !canAffordReads(budget, firstChunkLimit + 1)) {
+    markTruncated(report, "workBudget");
+    return "stopped";
+  }
+  budget.pagesRemaining -= 1;
+  const fetched = await fetchAccumulatedPageRows(ctx, budget, {
+    pageLimit: orgLimit,
+    ...(cursor.organizationsCursor !== undefined
+      ? { initialCursor: cursor.organizationsCursor }
+      : {}),
+    fetchChunk: async ({ limit, cursor: orgCursor }) => {
+      const scan = await listActiveOrganizations(ctx, {
+        limit,
+        ...(orgCursor !== undefined ? { cursor: orgCursor } : {}),
+      });
+      return {
+        rows: scan.organizations,
+        truncated: scan.truncated,
+        ...(scan.nextCursor !== undefined
+          ? { nextCursor: scan.nextCursor }
+          : {}),
+      };
+    },
+  });
+  if (fetched.truncated) {
+    markTruncated(report, "organizations");
+    if (fetched.cursor === undefined) {
+      throw new Error("Reconciliation organization pagination missing cursor");
+    }
+    cursor.organizationsCursor = fetched.cursor;
+    delete cursor.organizationsDone;
+  } else {
+    cursor.organizationsDone = true;
+    delete cursor.organizationsCursor;
+  }
+  if (fetched.budgetExhausted) markTruncated(report, "workBudget");
+  cursor.organizationQueue = fetched.rows.map(
+    (organization) => organization._id,
+  );
+  if (cursor.organizationQueue.length === 0) {
+    delete cursor.organizationQueue;
+    if (cursor.organizationsDone === true) {
+      cursor.phase = "claims";
+      return "claims";
+    }
+    return "stopped";
+  }
+  return "loaded";
 }
 
 /**
@@ -2108,8 +2286,10 @@ export async function runReconciliation(
 ): Promise<ReconciliationReport> {
   const options: ReconciliationOptions = {
     fix: args.fix ?? true,
-    limit: resolveLimit(args.limit),
-    now: resolveNow(args.now),
+    limit: resolveScanLimit(args.limit, MAX_RECONCILIATION_LIMIT, {
+      defaultLimit: DEFAULT_RECONCILIATION_LIMIT,
+    }),
+    now: args.now === undefined ? Date.now() : assertEpochMs(args.now),
   };
   const report = emptyReport();
   const cursor = cloneCursor(args.cursor);
@@ -2140,91 +2320,29 @@ export async function runReconciliation(
   while (cursor.phase === "organizations") {
     if (cursor.organizationId === undefined) {
       if (args.organizationId !== undefined) {
-        cursor.organizationId = args.organizationId;
-        cursor.stages = ["materials", "occurrences", "bookings"];
-        delete cursor.stageCursor;
-        delete cursor.bookingQueue;
-        clearPaymentState(cursor);
-        report.organizationsChecked += 1;
+        beginOrganizationScan(cursor, args.organizationId, report);
       } else {
         const queue = cursor.organizationQueue;
         if (queue !== undefined && queue.length > 0) {
           const nextOrganizationId = queue.shift();
           if (queue.length === 0) delete cursor.organizationQueue;
           if (nextOrganizationId === undefined) break;
-          cursor.organizationId = nextOrganizationId;
-          cursor.stages = ["materials", "occurrences", "bookings"];
-          delete cursor.stageCursor;
-          delete cursor.bookingQueue;
-          clearPaymentState(cursor);
-          report.organizationsChecked += 1;
+          beginOrganizationScan(cursor, nextOrganizationId, report);
         } else {
           delete cursor.organizationQueue;
           if (cursor.organizationsDone === true) {
             cursor.phase = "claims";
             break;
           }
-          if (budget.pagesRemaining <= 0) {
-            markTruncated(report, "workBudget");
-            stopped = true;
-            break;
-          }
-          const orgLimit = Math.min(
-            options.limit,
-            MAX_ACTIVE_ORGANIZATIONS_LIST,
+          const loaded = await loadActiveOrganizationsPage(
+            ctx,
+            report,
+            cursor,
+            options,
+            budget,
           );
-          const firstChunkLimit = maxRowsAffordableForChunk(budget, orgLimit);
-          if (
-            firstChunkLimit < 1 ||
-            !canAffordReads(budget, firstChunkLimit + 1)
-          ) {
-            markTruncated(report, "workBudget");
-            stopped = true;
-            break;
-          }
-          budget.pagesRemaining -= 1;
-          const fetched = await fetchAccumulatedPageRows(ctx, budget, {
-            pageLimit: orgLimit,
-            ...(cursor.organizationsCursor !== undefined
-              ? { initialCursor: cursor.organizationsCursor }
-              : {}),
-            fetchChunk: async ({ limit, cursor: orgCursor }) => {
-              const scan = await listActiveOrganizations(ctx, {
-                limit,
-                ...(orgCursor !== undefined ? { cursor: orgCursor } : {}),
-              });
-              return {
-                rows: scan.organizations,
-                truncated: scan.truncated,
-                ...(scan.nextCursor !== undefined
-                  ? { nextCursor: scan.nextCursor }
-                  : {}),
-              };
-            },
-          });
-          if (fetched.truncated) {
-            markTruncated(report, "organizations");
-            if (fetched.cursor === undefined) {
-              throw new Error(
-                "Reconciliation organization pagination missing cursor",
-              );
-            }
-            cursor.organizationsCursor = fetched.cursor;
-            delete cursor.organizationsDone;
-          } else {
-            cursor.organizationsDone = true;
-            delete cursor.organizationsCursor;
-          }
-          if (fetched.budgetExhausted) markTruncated(report, "workBudget");
-          cursor.organizationQueue = fetched.rows.map(
-            (organization) => organization._id,
-          );
-          if (cursor.organizationQueue.length === 0) {
-            delete cursor.organizationQueue;
-            if (cursor.organizationsDone === true) {
-              cursor.phase = "claims";
-              break;
-            }
+          if (loaded === "claims") break;
+          if (loaded === "stopped") {
             stopped = true;
             break;
           }
@@ -2234,85 +2352,19 @@ export async function runReconciliation(
     }
 
     const organizationId = cursor.organizationId;
-    const stages = cursor.stages ?? ["materials", "occurrences", "bookings"];
-    cursor.stages = stages;
-
-    while (stages.length > 0 && !stopped) {
-      const stage = stages[0];
-      if (stage === undefined) break;
-      if (budget.pagesRemaining <= 0) {
-        markTruncated(report, "workBudget");
-        stopped = true;
-        break;
-      }
-      if (stage === "materials") {
-        budget.pagesRemaining -= 1;
-        const outcome = await reconcileMaterialsPage(
-          ctx,
-          organizationId,
-          report,
-          options,
-          cursor.stageCursor,
-          budget,
-        );
-        if (outcome.status === "continue") {
-          cursor.stageCursor = outcome.nextCursor;
-          stopped = true;
-        } else if (outcome.status === "deferred") {
-          stopped = true;
-        } else {
-          delete cursor.stageCursor;
-          stages.shift();
-        }
-      } else if (stage === "occurrences") {
-        budget.pagesRemaining -= 1;
-        const outcome = await reconcileOccurrencesPage(
-          ctx,
-          organizationId,
-          report,
-          options,
-          cursor.stageCursor,
-          budget,
-        );
-        if (outcome.status === "continue") {
-          cursor.stageCursor = outcome.nextCursor;
-          stopped = true;
-        } else if (outcome.status === "deferred") {
-          stopped = true;
-        } else {
-          delete cursor.stageCursor;
-          stages.shift();
-        }
-      } else {
-        const outcome = await reconcileBookingsStagePage(
-          ctx,
-          organizationId,
-          report,
-          options,
-          cursor,
-          budget,
-        );
-        if (outcome === "stop") {
-          stopped = true;
-        } else {
-          delete cursor.stageCursor;
-          stages.shift();
-        }
-      }
-    }
-
-    if (stopped) break;
-    if (stages.length > 0) {
+    if (organizationId === undefined) break;
+    const stageOutcome = await runOrganizationStages(
+      ctx,
+      organizationId,
+      report,
+      options,
+      cursor,
+      budget,
+    );
+    if (stageOutcome === "stopped") {
       stopped = true;
       break;
     }
-
-    delete cursor.organizationId;
-    delete cursor.stages;
-    delete cursor.stageCursor;
-    delete cursor.bookingQueue;
-    clearPaymentState(cursor);
-
     if (args.organizationId !== undefined) {
       cursor.phase = "claims";
       break;
@@ -2430,12 +2482,7 @@ export async function sweepDueQueues(
   ctx: Pick<MutationCtx, "db" | "scheduler">,
   args: { now?: number } = {},
 ): Promise<SweepDueQueuesReport> {
-  const now = args.now ?? Date.now();
-  if (!Number.isSafeInteger(now) || Math.abs(now) > MAX_DATE_MS) {
-    throw new ConvexError(
-      "now must be a safe integer epoch-ms timestamp within Date range",
-    );
-  }
+  const now = args.now === undefined ? Date.now() : assertEpochMs(args.now);
   const [outboxDue, notifications, reminders, webhooks, moderationDue] =
     await Promise.all([
       listDueDomainEventIdsService(ctx, { limit: 1, now }),

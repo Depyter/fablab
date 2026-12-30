@@ -30,6 +30,8 @@ export default defineConfig({
           environment: "node",
           include: ["shared/**/*.test.ts"],
           setupFiles: ["./test/setupTestEnv.ts"],
+          restoreMocks: true,
+          clearMocks: true,
         },
       },
       {
@@ -39,6 +41,8 @@ export default defineConfig({
           environment: "node",
           include: ["src/**/*.test.{ts,tsx}"],
           setupFiles: ["./test/setupTestEnv.ts"],
+          restoreMocks: true,
+          clearMocks: true,
         },
       },
       {
@@ -48,6 +52,8 @@ export default defineConfig({
           environment: "edge-runtime",
           include: ["test/**/*.test.ts"],
           setupFiles: ["./test/setupTestEnv.ts"],
+          restoreMocks: true,
+          clearMocks: true,
           server: { deps: { inline: ["convex-test"] } },
         },
       },

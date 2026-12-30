@@ -1,5 +1,5 @@
-// Phase 4/7 comms domain service barrel: single cross-domain entry point for
-// comms reads/writes. Re-exports access (conversation/member gates, active org
+// Comms domain service barrel: single cross-domain entry point for comms
+// reads/writes. Re-exports access (conversation/member gates, active org
 // member checks, member trace cleanup, offboarding membership removal),
 // chatCore (conversation/thread/member DTOs and actor operations), chatMessages
 // (messages, pagination, moderation state/actions), chatSystem (entity

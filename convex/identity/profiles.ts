@@ -1,8 +1,7 @@
-// Phase 1 identity: profile sync from Better Auth, own-profile endpoints,
-// platform ban/unban (with Better Auth mirroring), and the one-time legacy
-// role backfill used during the Phase 1 migration window. Thin endpoints:
-// authz/validators only; domain logic and table access live in
-// service/profiles.ts.
+// Identity profiles endpoints: profile sync from Better Auth, own-profile
+// endpoints, platform ban/unban (with Better Auth mirroring), and the derived
+// platformAdmin flag backfill. Thin endpoints: authz/validators only; domain
+// logic and table access live in service/profiles.ts.
 import { ConvexError, v } from "convex/values";
 import { internalMutation, internalQuery } from "../_generated/server";
 import { actorIsPlatformAdmin, authzMutation, authzQuery } from "../lib/authz";

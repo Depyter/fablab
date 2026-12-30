@@ -1,13 +1,14 @@
-// Phase 3/7 bookings availability domain service: resolves an organization's
-// public booked/occupied time windows for an event type on a calendar day.
-// Only opaque usage ids and windows are returned — never customer names,
-// booking ids, or event details. Compatibility entrypoint ../availability.ts
-// stays a thin publicQuery/validator wrapper over this service.
+// Bookings availability domain service: resolves an organization's public
+// booked/occupied time windows for an event type on a calendar day. Only opaque
+// usage ids and windows are returned — never customer names, booking ids, or
+// event details. Compatibility entrypoint ../availability.ts stays a thin
+// publicQuery/validator wrapper over this service.
 //
 // Cross-domain reads route through the identity (organization) and events
 // (event type, occurrences) service barrels; only bookings/bookingLines tables
 // are read directly here.
 import { ConvexError } from "convex/values";
+import { MAX_WINDOW_DURATION_MS } from "../../../shared/primitives";
 import { zonedDayBounds } from "../../../shared/zonedTime";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
@@ -20,11 +21,14 @@ import {
   getActiveOrganizationBySlug,
   getOldestActiveOrganization,
 } from "../../identity/service";
-import { assertEpochMs, MAX_DATE_MS } from "../../lib/invariants";
+import {
+  assertEpochMs,
+  compareStrings,
+  MAX_DATE_MS,
+} from "../../lib/invariants";
 import { isModerationVisible } from "../../lib/moderationState";
 
-const DAY_MS = 86_400_000;
-const LOOKBACK_MS = 31 * DAY_MS;
+const LOOKBACK_MS = MAX_WINDOW_DURATION_MS;
 const MAX_CANDIDATE_LINES = 1000;
 const MAX_CANDIDATE_OCCURRENCES = 1000;
 
@@ -187,8 +191,8 @@ export async function getBookedTimeSlots(
     (a, b) =>
       a.startTime - b.startTime ||
       a.endTime - b.endTime ||
-      a.source.localeCompare(b.source) ||
-      a.usageId.localeCompare(b.usageId),
+      compareStrings(a.source, b.source) ||
+      compareStrings(a.usageId, b.usageId),
   );
   return slots;
 }

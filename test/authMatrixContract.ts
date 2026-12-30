@@ -43,15 +43,6 @@ export const AUTH_TIERS: ReadonlyArray<AuthTier> = [
   "org-create",
 ];
 
-export interface GeneratedAuthMatrixEndpoint {
-  readonly ref: string;
-  readonly module: string;
-  readonly file: string;
-  readonly exportName: string;
-  readonly wrapper: ClientWrapper;
-  readonly public: boolean;
-}
-
 export interface AuthMatrixContractEntry {
   readonly ref: string;
   readonly module: string;

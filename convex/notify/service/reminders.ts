@@ -1,4 +1,4 @@
-// Phase 4 notify reminders domain service: owns reminders table access and
+// Notify reminders domain service: owns reminders table access and
 // business rules (reminder scheduling/idempotency/reactivation, quiet-hours
 // stale cancellation, aggregate cancellation drain + pagination, due dispatch
 // with recipient/membership/opt-out/aggregate revalidation, retry backoff +
@@ -14,7 +14,6 @@ import {
   computeReminderTimes,
   retryBackoffSeconds,
 } from "../../../shared/notifications";
-import { applyQuietHoursZoned } from "../../../shared/zonedTime";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
@@ -32,19 +31,24 @@ import {
 import { writeAudit } from "../../lib/audit";
 import {
   assertEpochMs,
+  compareStrings,
   MAX_DATE_MS,
   resolveScanLimit,
 } from "../../lib/invariants";
 import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
+import {
+  clampScheduledTimestamp,
+  resolveFutureScheduleTime,
+  resolveSafeWakeAt,
+} from "../../lib/scheduling";
 import { truncateUtf16Safe } from "../../lib/text";
 import { getPreferencesFor } from "./preferences";
 import {
+  assertCancelReason,
   cancelNotificationsForAggregate,
-  clampScheduledTimestamp,
+  deferPastQuietHours,
   enqueueNotification,
   type NotificationPayload,
-  resolveFutureScheduleTime,
-  resolveSafeWakeAt,
 } from "./queue";
 import { getNotificationSettingsForOrg as getSettingsOrDefaults } from "./settings";
 
@@ -173,17 +177,10 @@ export async function scheduleReminders(
       .first();
     // If quiet hours would defer this reminder to/after the target time, do
     // not schedule a stale reminder (cancel an existing scheduled row).
-    let stale = false;
-    if (settings.quietHoursEnabled && org) {
-      const deferred = applyQuietHoursZoned(fireAt, {
-        startMinuteOfDay: settings.quietHoursStartMinute,
-        endMinuteOfDay: settings.quietHoursEndMinute,
-        timeZone: org.timeZone,
-      });
-      if (deferred > fireAt && deferred >= args.referenceTime) {
-        stale = true;
-      }
-    }
+    const deferred = org
+      ? deferPastQuietHours(fireAt, settings, org.timeZone)
+      : fireAt;
+    const stale = deferred > fireAt && deferred >= args.referenceTime;
     if (stale) {
       if (existing && existing.status === "scheduled") {
         await ctx.db.patch("reminders", existing._id, {
@@ -271,7 +268,6 @@ const CANCEL_DRAIN_PAGE_SIZE = 100;
 const CANCEL_DRAIN_INLINE_BATCHES = 20; // up to 2000 rows per mutation
 const DEFAULT_SCHEDULED_CANCEL_LIMIT = 500;
 const MAX_SCHEDULED_CANCEL_LIMIT = 500;
-const MAX_CANCEL_REASON_LENGTH = 500;
 
 async function drainScheduledRemindersForAggregate(
   ctx: { db: MutationCtx["db"] },
@@ -462,15 +458,7 @@ export async function cancelScheduledRemindersForAggregate(
   const limit = resolveScanLimit(args.limit, MAX_SCHEDULED_CANCEL_LIMIT, {
     defaultLimit: DEFAULT_SCHEDULED_CANCEL_LIMIT,
   });
-  const reason = args.reason.trim();
-  if (!reason) {
-    throw new ConvexError("reason must not be empty");
-  }
-  if (reason.length > MAX_CANCEL_REASON_LENGTH) {
-    throw new ConvexError(
-      `reason must be at most ${MAX_CANCEL_REASON_LENGTH} characters`,
-    );
-  }
+  const reason = assertCancelReason(args.reason);
   const cancellableIds: Array<Id<"reminders">> = [];
   let cursor: string | null = null;
   let isDone = false;
@@ -614,17 +602,46 @@ async function cancelReminder(
   });
 }
 
-async function loadDueReminders(
+type ParkFutureOutcome = "cancelled" | "parked" | "unchanged";
+
+async function parkFutureFireReminder(
   ctx: { db: MutationCtx["db"] },
+  row: Doc<"reminders">,
   now: number,
-  limit: number,
-): Promise<{
-  due: Array<Doc<"reminders">>;
+  parkedWakeAts: Set<number>,
+): Promise<ParkFutureOutcome> {
+  // Stale/legacy due pointer ahead of a future fire time (e.g.
+  // nextAttemptAt=0): advance it to a bounded future fire time so it leaves
+  // the due index range and cannot fill the scan window ahead of truly due
+  // reminders.
+  const parkedAt = resolveFutureScheduleTime(now, row.fireAt);
+  if (parkedAt === null) {
+    await cancelReminder(ctx, row, "Reminder fireAt is out of range");
+    return "cancelled";
+  }
+  const nextAttemptAt = row.nextAttemptAt;
+  if (nextAttemptAt === undefined || nextAttemptAt >= parkedAt) {
+    return "unchanged";
+  }
+  await ctx.db.patch("reminders", row._id, { nextAttemptAt: parkedAt });
+  const wakeAt = resolveSafeWakeAt(now, parkedAt);
+  if (wakeAt !== null) parkedWakeAts.add(wakeAt);
+  return "parked";
+}
+
+interface IndexedDueReminderScan {
+  byId: Map<Id<"reminders">, Doc<"reminders">>;
   parked: number;
   cancelledMalformed: number;
   parkedWakeAts: Set<number>;
   scanFull: boolean;
-}> {
+}
+
+async function loadIndexedDueReminders(
+  ctx: { db: MutationCtx["db"] },
+  now: number,
+  limit: number,
+): Promise<IndexedDueReminderScan> {
   const byId = new Map<Id<"reminders">, Doc<"reminders">>();
   // Numeric retry/initial schedule rows: explicitly exclude legacy rows whose
   // optional nextAttemptAt is missing (undefined sorts before numbers).
@@ -648,32 +665,34 @@ async function loadDueReminders(
       continue;
     }
     if (row.fireAt > now) {
-      // Stale/legacy due pointer ahead of a future fire time (e.g.
-      // nextAttemptAt=0): advance it to a bounded future fire time so it
-      // leaves the due index range and cannot fill the scan window ahead of
-      // truly due reminders.
-      const parkedAt = resolveFutureScheduleTime(now, row.fireAt);
-      if (parkedAt === null) {
-        await cancelReminder(ctx, row, "Reminder fireAt is out of range");
-        cancelledMalformed++;
-        continue;
-      }
-      const nextAttemptAt = row.nextAttemptAt;
-      if (nextAttemptAt !== undefined && nextAttemptAt < parkedAt) {
-        await ctx.db.patch("reminders", row._id, {
-          nextAttemptAt: parkedAt,
-        });
-        parked++;
-        const wakeAt = resolveSafeWakeAt(now, parkedAt);
-        if (wakeAt !== null) {
-          parkedWakeAts.add(wakeAt);
-        }
-      }
+      const outcome = await parkFutureFireReminder(
+        ctx,
+        row,
+        now,
+        parkedWakeAts,
+      );
+      if (outcome === "cancelled") cancelledMalformed++;
+      else if (outcome === "parked") parked++;
       continue;
     }
     if ((row.nextAttemptAt ?? row.fireAt) > now) continue;
     byId.set(row._id, row);
   }
+  return {
+    byId,
+    parked,
+    cancelledMalformed,
+    parkedWakeAts,
+    scanFull: indexed.length === limit,
+  };
+}
+
+async function loadLegacyDueReminders(
+  ctx: { db: MutationCtx["db"] },
+  now: number,
+  limit: number,
+  into: Map<Id<"reminders">, Doc<"reminders">>,
+): Promise<{ cancelledMalformed: number; scanFull: boolean }> {
   // Legacy scheduled rows missing nextAttemptAt are due by fireAt. The
   // composite index filters their fireAt in-index so future legacy rows (and
   // retry-backoff rows) cannot fill a scan window and starve due reminders.
@@ -687,6 +706,7 @@ async function loadDueReminders(
     )
     .order("asc")
     .take(limit);
+  let cancelledMalformed = 0;
   for (const row of legacyDue) {
     if (row.nextAttemptAt !== undefined) continue;
     if (!Number.isFinite(row.fireAt)) {
@@ -695,22 +715,38 @@ async function loadDueReminders(
       continue;
     }
     if (row.fireAt > now) continue;
-    byId.set(row._id, row);
+    into.set(row._id, row);
   }
+  return { cancelledMalformed, scanFull: legacyDue.length === limit };
+}
+
+async function loadDueReminders(
+  ctx: { db: MutationCtx["db"] },
+  now: number,
+  limit: number,
+): Promise<{
+  due: Array<Doc<"reminders">>;
+  parked: number;
+  cancelledMalformed: number;
+  parkedWakeAts: Set<number>;
+  scanFull: boolean;
+}> {
+  const indexed = await loadIndexedDueReminders(ctx, now, limit);
+  const legacy = await loadLegacyDueReminders(ctx, now, limit, indexed.byId);
   const dueAt = (row: Doc<"reminders">) => row.nextAttemptAt ?? row.fireAt;
   return {
-    due: [...byId.values()]
+    due: [...indexed.byId.values()]
       .sort(
         (a, b) =>
           dueAt(a) - dueAt(b) ||
           a.fireAt - b.fireAt ||
-          (a._id < b._id ? -1 : a._id > b._id ? 1 : 0),
+          compareStrings(a._id, b._id),
       )
       .slice(0, limit),
-    parked,
-    cancelledMalformed,
-    parkedWakeAts,
-    scanFull: indexed.length === limit || legacyDue.length === limit,
+    parked: indexed.parked,
+    cancelledMalformed: indexed.cancelledMalformed + legacy.cancelledMalformed,
+    parkedWakeAts: indexed.parkedWakeAts,
+    scanFull: indexed.scanFull || legacy.scanFull,
   };
 }
 
@@ -726,6 +762,206 @@ export interface DispatchDueRemindersResult {
   notificationsCreated: number;
   failed: number;
   cancelled: number;
+}
+
+async function reminderRecipientCancelReason(
+  ctx: { db: MutationCtx["db"] },
+  reminder: Doc<"reminders">,
+  now: number,
+): Promise<string | null> {
+  const recipient = await getProfileById(ctx, reminder.recipientProfileId);
+  const membership = await getMembershipForOrgUser(
+    ctx,
+    reminder.organizationId,
+    reminder.recipientProfileId,
+  );
+  if (!recipient) return "Recipient profile not found";
+  if (isProfileSuspendedProfile(recipient, now)) {
+    return "Recipient account is suspended";
+  }
+  if (membership?.status !== "active") {
+    return "Recipient is not an active member of this organization";
+  }
+  const preferences = await getPreferencesFor(
+    ctx,
+    reminder.organizationId,
+    reminder.recipientProfileId,
+  );
+  if (preferences.remindersOptOut) return "Recipient opted out";
+  return await reminderAggregateCancelReason(ctx, reminder);
+}
+
+function parseReminderContext(reminder: Doc<"reminders">): ReminderContext {
+  try {
+    const parsed: unknown = JSON.parse(reminder.context);
+    if (
+      parsed === null ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed)
+    ) {
+      throw new ConvexError("Reminder context is not an object");
+    }
+    const context: ReminderContext = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (
+        typeof value !== "string" &&
+        typeof value !== "number" &&
+        typeof value !== "boolean"
+      ) {
+        throw new ConvexError(`Reminder context value is invalid: ${key}`);
+      }
+      context[key] = value;
+    }
+    return context;
+  } catch {
+    throw new ConvexError(`Reminder ${reminder._id} has invalid context`);
+  }
+}
+
+async function recordReminderDispatchFailure(
+  ctx: { db: MutationCtx["db"] },
+  reminder: Doc<"reminders">,
+  error: unknown,
+  now: number,
+  wakeAts: Set<number>,
+): Promise<void> {
+  const priorAttempts = reminder.attempts ?? 0;
+  const attempts = priorAttempts + 1;
+  // Bound/redact before any persistence, audit, DTO, or log use: raw dispatch
+  // errors may embed long template values/secrets/PII.
+  const lastError = formatReminderDispatchError(error, attempts);
+  const backoffMs = retryBackoffSeconds(priorAttempts) * 1000;
+  const retryAt =
+    attempts >= MAX_REMINDER_ATTEMPTS
+      ? null
+      : resolveFutureScheduleTime(now, now + backoffMs);
+  const dead = attempts >= MAX_REMINDER_ATTEMPTS || retryAt === null;
+  const nextAttemptAt = retryAt === null ? undefined : retryAt;
+  await ctx.db.patch("reminders", reminder._id, {
+    status: dead ? "failed" : "scheduled",
+    attempts,
+    lastError,
+    nextAttemptAt,
+  });
+  if (!dead && nextAttemptAt !== undefined) {
+    const wakeAt = resolveSafeWakeAt(now, nextAttemptAt);
+    if (wakeAt !== null) wakeAts.add(wakeAt);
+  }
+  await writeAudit(ctx, {
+    organizationId: reminder.organizationId,
+    action: dead ? "reminder.failed" : "reminder.dispatchFailed",
+    targetType: "reminder",
+    targetId: reminder._id,
+    details: lastError,
+  });
+  if (dead) {
+    console.error(`Reminder ${reminder._id} ${lastError}`);
+  }
+}
+
+async function cancelReminderAndReport(
+  ctx: { db: MutationCtx["db"] },
+  reminder: Doc<"reminders">,
+  reason: string,
+): Promise<{ status: "cancelled" }> {
+  await cancelReminder(ctx, reminder, reason);
+  return { status: "cancelled" };
+}
+
+type ReminderDispatchOutcome =
+  | { status: "dispatched"; notificationsCreated: boolean }
+  | { status: "cancelled" }
+  | { status: "failed" };
+
+async function processDueReminder(
+  ctx: { db: MutationCtx["db"] },
+  reminder: Doc<"reminders">,
+  now: number,
+  wakeAts: Set<number>,
+): Promise<ReminderDispatchOutcome> {
+  try {
+    const org = await getOrganizationById(ctx, reminder.organizationId);
+    if (!org) {
+      return await cancelReminderAndReport(
+        ctx,
+        reminder,
+        "organization_not_found",
+      );
+    }
+    if (org.status !== "active") {
+      return await cancelReminderAndReport(
+        ctx,
+        reminder,
+        "Organization archived",
+      );
+    }
+    if (now >= reminder.referenceTime) {
+      // Delayed worker: never dispatch at/after the reminder's target time.
+      return await cancelReminderAndReport(
+        ctx,
+        reminder,
+        "Reminder reference time has passed",
+      );
+    }
+    const cancelReason = await reminderRecipientCancelReason(
+      ctx,
+      reminder,
+      now,
+    );
+    if (cancelReason !== null) {
+      return await cancelReminderAndReport(ctx, reminder, cancelReason);
+    }
+
+    // Do not enqueue a stale notification if quiet hours defer it to or past
+    // the reminder's target reference time.
+    const settings = await getSettingsOrDefaults(ctx, reminder.organizationId);
+    if (settings.quietHoursEnabled) {
+      const deferred = deferPastQuietHours(now, settings, org.timeZone);
+      if (deferred > now && deferred >= reminder.referenceTime) {
+        return await cancelReminderAndReport(
+          ctx,
+          reminder,
+          "Quiet-hours deferral passes reminder reference time",
+        );
+      }
+    }
+
+    const context = parseReminderContext(reminder);
+    const enqueued = await enqueueNotification(ctx, {
+      organizationId: reminder.organizationId,
+      recipientProfileId: reminder.recipientProfileId,
+      channel: reminder.channel,
+      templateKey: "reminder.upcoming",
+      eventType: "reminder.due",
+      aggregateType: reminder.aggregateType,
+      aggregateId: reminder.aggregateId,
+      payload: context,
+      idempotencyKey: buildIdempotencyKey([
+        "reminder-notification",
+        String(reminder._id),
+      ]),
+      now,
+    });
+    await ctx.db.patch("reminders", reminder._id, {
+      status: "dispatched",
+      dispatchedAt: now,
+      lastError: undefined,
+    });
+    await writeAudit(ctx, {
+      organizationId: reminder.organizationId,
+      action: "reminder.dispatched",
+      targetType: "reminder",
+      targetId: reminder._id,
+      details: `notification=${enqueued.notificationId} deduplicated=${enqueued.deduplicated}`,
+    });
+    return {
+      status: "dispatched",
+      notificationsCreated: !enqueued.deduplicated,
+    };
+  } catch (error) {
+    await recordReminderDispatchFailure(ctx, reminder, error, now, wakeAts);
+    return { status: "failed" };
+  }
 }
 
 /**
@@ -757,162 +993,14 @@ export async function dispatchDueReminders(
   let cancelled = cancelledMalformed;
   const wakeAts = new Set<number>(parkedWakeAts);
   for (const reminder of due) {
-    try {
-      const org = await getOrganizationById(ctx, reminder.organizationId);
-      if (!org) {
-        await cancelReminder(ctx, reminder, "organization_not_found");
-        cancelled++;
-        continue;
-      }
-      if (org.status !== "active") {
-        await cancelReminder(ctx, reminder, "Organization archived");
-        cancelled++;
-        continue;
-      }
-      if (now >= reminder.referenceTime) {
-        // Delayed worker: never dispatch at/after the reminder's target time.
-        await cancelReminder(
-          ctx,
-          reminder,
-          "Reminder reference time has passed",
-        );
-        cancelled++;
-        continue;
-      }
-      const recipient = await getProfileById(ctx, reminder.recipientProfileId);
-      const membership = await getMembershipForOrgUser(
-        ctx,
-        reminder.organizationId,
-        reminder.recipientProfileId,
-      );
-      let cancelReason: string | null = null;
-      if (!recipient) {
-        cancelReason = "Recipient profile not found";
-      } else if (isProfileSuspendedProfile(recipient, now)) {
-        cancelReason = "Recipient account is suspended";
-      } else if (membership?.status !== "active") {
-        cancelReason = "Recipient is not an active member of this organization";
-      } else {
-        const preferences = await getPreferencesFor(
-          ctx,
-          reminder.organizationId,
-          reminder.recipientProfileId,
-        );
-        if (preferences.remindersOptOut) {
-          cancelReason = "Recipient opted out";
-        }
-      }
-      if (cancelReason === null) {
-        cancelReason = await reminderAggregateCancelReason(ctx, reminder);
-      }
-      if (cancelReason !== null) {
-        await cancelReminder(ctx, reminder, cancelReason);
-        cancelled++;
-        continue;
-      }
-
-      // Do not enqueue a stale notification if quiet hours defer it to or
-      // past the reminder's target reference time.
-      const settings = await getSettingsOrDefaults(
-        ctx,
-        reminder.organizationId,
-      );
-      if (settings.quietHoursEnabled) {
-        const deferred = applyQuietHoursZoned(now, {
-          startMinuteOfDay: settings.quietHoursStartMinute,
-          endMinuteOfDay: settings.quietHoursEndMinute,
-          timeZone: org.timeZone,
-        });
-        if (deferred > now && deferred >= reminder.referenceTime) {
-          await cancelReminder(
-            ctx,
-            reminder,
-            "Quiet-hours deferral passes reminder reference time",
-          );
-          cancelled++;
-          continue;
-        }
-      }
-
-      let context: ReminderContext;
-      try {
-        const parsed = JSON.parse(reminder.context) as unknown;
-        if (
-          parsed === null ||
-          typeof parsed !== "object" ||
-          Array.isArray(parsed)
-        ) {
-          throw new ConvexError("Reminder context is not an object");
-        }
-        context = parsed as ReminderContext;
-      } catch {
-        throw new ConvexError(`Reminder ${reminder._id} has invalid context`);
-      }
-      const enqueued = await enqueueNotification(ctx, {
-        organizationId: reminder.organizationId,
-        recipientProfileId: reminder.recipientProfileId,
-        channel: reminder.channel,
-        templateKey: "reminder.upcoming",
-        eventType: "reminder.due",
-        aggregateType: reminder.aggregateType,
-        aggregateId: reminder.aggregateId,
-        payload: context,
-        idempotencyKey: buildIdempotencyKey([
-          "reminder-notification",
-          String(reminder._id),
-        ]),
-        now,
-      });
-      await ctx.db.patch("reminders", reminder._id, {
-        status: "dispatched",
-        dispatchedAt: now,
-        lastError: undefined,
-      });
-      await writeAudit(ctx, {
-        organizationId: reminder.organizationId,
-        action: "reminder.dispatched",
-        targetType: "reminder",
-        targetId: reminder._id,
-        details: `notification=${enqueued.notificationId} deduplicated=${enqueued.deduplicated}`,
-      });
+    const outcome = await processDueReminder(ctx, reminder, now, wakeAts);
+    if (outcome.status === "dispatched") {
       dispatched++;
-      if (!enqueued.deduplicated) notificationsCreated++;
-    } catch (e) {
+      if (outcome.notificationsCreated) notificationsCreated++;
+    } else if (outcome.status === "cancelled") {
+      cancelled++;
+    } else {
       failed++;
-      const priorAttempts = reminder.attempts ?? 0;
-      const attempts = priorAttempts + 1;
-      // Bound/redact before any persistence, audit, DTO, or log use: raw
-      // dispatch errors may embed long template values/secrets/PII.
-      const lastError = formatReminderDispatchError(e, attempts);
-      const backoffMs = retryBackoffSeconds(priorAttempts) * 1000;
-      const retryAt =
-        attempts >= MAX_REMINDER_ATTEMPTS
-          ? null
-          : resolveFutureScheduleTime(now, now + backoffMs);
-      const dead = attempts >= MAX_REMINDER_ATTEMPTS || retryAt === null;
-      const nextAttemptAt = retryAt === null ? undefined : retryAt;
-      await ctx.db.patch("reminders", reminder._id, {
-        status: dead ? "failed" : "scheduled",
-        attempts,
-        lastError,
-        nextAttemptAt,
-      });
-      if (!dead && nextAttemptAt !== undefined) {
-        const wakeAt = resolveSafeWakeAt(now, nextAttemptAt);
-        if (wakeAt !== null) {
-          wakeAts.add(wakeAt);
-        }
-      }
-      await writeAudit(ctx, {
-        organizationId: reminder.organizationId,
-        action: dead ? "reminder.failed" : "reminder.dispatchFailed",
-        targetType: "reminder",
-        targetId: reminder._id,
-        details: lastError,
-      });
-      if (dead) {
-        console.error(`Reminder ${reminder._id} ${lastError}`);
-      }
     }
   }
   if (ctx.scheduler) {

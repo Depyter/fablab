@@ -1,6 +1,6 @@
-// Phase 2 events: generic event types (the template every occurrence and
-// registration hangs off). FabLab "WORKSHOP/FABRICATION services" become
-// event types in the generalized model.
+// Events: generic event types (the template every occurrence and registration
+// hangs off). FabLab "WORKSHOP/FABRICATION services" become event types in the
+// generalized model.
 // Thin endpoints: authz + args validators; domain logic and table access live
 // in service/eventTypes.ts.
 import { v } from "convex/values";
@@ -26,7 +26,7 @@ import {
 
 export { loadEventType } from "./service/eventTypes";
 
-export const formFieldArg = v.object({
+const formFieldArg = v.object({
   key: v.string(),
   label: v.string(),
   type: v.union(

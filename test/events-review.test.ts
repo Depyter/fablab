@@ -1927,4 +1927,81 @@ describe("events review regressions", () => {
     }
     await flushScheduledFunctions(ctx.t);
   });
+
+  test("regression: empty-string formResponses is treated as absent (validates {} when configured, stores undefined otherwise)", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await createOrg(ctx, "Empty Form Responses Lab");
+    const harleyId = await profileIdBySubject(ctx, "1");
+    await addMember(ctx, organizationId, harleyId);
+    const start = nextMonday9am();
+
+    const { eventTypeId: plainTypeId } = await ctx.tMaker.mutation(
+      api.events.eventTypes.createEventType,
+      {
+        organizationId,
+        name: "Plain Form Response Event",
+        slug: "plain-form-response-event",
+        description: "x",
+        timeZone: "Asia/Manila",
+        durationMinutes: 60,
+        capacity: 5,
+      },
+    );
+    const { occurrenceId: plainOccurrenceId } = await ctx.tMaker.mutation(
+      api.events.occurrences.createOccurrence,
+      {
+        organizationId,
+        eventTypeId: plainTypeId,
+        startsAt: start,
+        endsAt: start + HOUR,
+      },
+    );
+    const plain = await ctx.tHarley.mutation(
+      api.events.registrations.registerForOccurrence,
+      {
+        organizationId,
+        occurrenceId: plainOccurrenceId,
+        formResponses: "",
+      },
+    );
+    const plainRow = await ctx.t.run((c) =>
+      c.db.get("registrations", plain.registrationId),
+    );
+    expect(plainRow?.formResponses).toBeUndefined();
+
+    const { eventTypeId: formTypeId } = await ctx.tMaker.mutation(
+      api.events.eventTypes.createEventType,
+      {
+        organizationId,
+        name: "Configured Form Response Event",
+        slug: "configured-form-response-event",
+        description: "x",
+        timeZone: "Asia/Manila",
+        durationMinutes: 60,
+        capacity: 5,
+        formFields: [{ key: "meal", label: "Meal", type: "text" }],
+      },
+    );
+    const { occurrenceId: formOccurrenceId } = await ctx.tMaker.mutation(
+      api.events.occurrences.createOccurrence,
+      {
+        organizationId,
+        eventTypeId: formTypeId,
+        startsAt: start + DAY,
+        endsAt: start + DAY + HOUR,
+      },
+    );
+    const configured = await ctx.tHarley.mutation(
+      api.events.registrations.registerForOccurrence,
+      {
+        organizationId,
+        occurrenceId: formOccurrenceId,
+        formResponses: "",
+      },
+    );
+    const configuredRow = await ctx.t.run((c) =>
+      c.db.get("registrations", configured.registrationId),
+    );
+    expect(configuredRow?.formResponses).toBe("{}");
+  });
 });
