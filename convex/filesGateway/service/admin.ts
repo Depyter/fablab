@@ -11,8 +11,11 @@ import {
   resolveDefaultOrganizationMembershipForProfile,
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
-import { compareByCreationDesc, resolveScanLimit } from "../../lib/invariants";
-import { toLookaheadRowsPage } from "../../lib/pagination";
+import {
+  compareByCreationDesc,
+  resolveScanLimit,
+  sliceLookaheadPage,
+} from "../../lib/invariants";
 import { getFileRecordById } from "./files";
 
 export { getFileRecordById };
@@ -189,7 +192,7 @@ export async function getStaffInboxFilesAttentionProjection(
     },
   );
   const project = async (rows: Promise<Array<Doc<"fileRecords">>>) =>
-    toLookaheadRowsPage(await rows, scanLimit);
+    sliceLookaheadPage(await rows, scanLimit);
   const [taggedPage, flaggedPage, pendingPage] = await Promise.all([
     project(
       ctx.db

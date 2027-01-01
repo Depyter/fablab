@@ -387,26 +387,14 @@ describe("adversarial: reconcile repairs pending stale claim projections", () =>
       claimedById: "stale-flagged",
     });
     const staleB = await pendingFile(ctx, orgB, "booking", "stale-b1");
-    let cursor: string | undefined;
-    let totalUpdated = 0;
-    let pages = 0;
-    for (;;) {
-      const page = await ctx.t.run((c) =>
-        reconcileFileClaims(c, {
-          organizationId: orgA,
-          limit: 1,
-          ...(cursor !== undefined ? { cursor } : {}),
-        }),
-      );
-      totalUpdated += page.recordsUpdated;
-      expect(page.adopted).toBe(0);
-      pages += 1;
-      cursor = page.nextCursor;
-      if (!page.truncated) break;
-      if (pages > 20) throw new Error("reconcile pagination did not terminate");
-    }
-    expect(totalUpdated).toBe(3);
-    expect(cursor).toBeUndefined();
+    const reconciled = await ctx.t.run((c) =>
+      reconcileFileClaims(c, {
+        organizationId: orgA,
+        limit: 1,
+      }),
+    );
+    expect(reconciled.recordsUpdated).toBe(3);
+    expect(reconciled.adopted).toBe(0);
     for (const fileId of [staleA1, staleA2, staleA3]) {
       const record = await fileRecordRow(ctx, fileId);
       expect(record).toMatchObject({ status: "pending" });

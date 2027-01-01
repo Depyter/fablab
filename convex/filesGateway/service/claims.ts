@@ -1,19 +1,12 @@
 // Ref-counted fileClaims lifecycle, legacy projection, release, and reconciliation.
+import type { PaginationResult } from "convex/server";
 import { ConvexError } from "convex/values";
+import { stream } from "convex-helpers/server/stream";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { assertBoundedRows } from "../../lib/boundedRows";
 import { compareStrings, resolveScanLimit } from "../../lib/invariants";
-import {
-  createScopedTimeIdCursorCodec,
-  decodeCursorTimeFields,
-  decodeEnvelopeCursor,
-  decodeJsonCursorObject,
-  encodeCursorTimeFields,
-  encodeEnvelopeCursor,
-  timeIdTieBreakFilter,
-  toLookaheadRowsPage,
-} from "../../lib/pagination";
+import schema from "../../schema";
 import { isFileEligible, moderationBypassEnabled } from "../moderationPolicy";
 import {
   classifyStorageSiblings,
@@ -31,19 +24,9 @@ const MAX_FILE_CLAIMS_PER_ORGANIZATION = 5000;
 export const DEFAULT_FILE_CLAIMS_RECONCILE_LIMIT = 500;
 export const MAX_FILE_CLAIMS_RECONCILE_LIMIT = 500;
 const ENTITY_CLAIM_RECORDS_LABEL = "File records for entity claim release";
-const FILE_CLAIMS_RECONCILE_CURSOR_KIND = "fileClaimsReconcile";
-const CLAIMS_PAGE_CURSOR_KEYS = new Set([
-  "creationTime",
-  "creationTimeFraction",
-  "id",
-  "fileId",
-]);
 // Opaque error so callers cannot probe existence/ownership.
 const CLAIM_FILE_UNAVAILABLE_MESSAGE =
   "Unauthorized: file not found, belongs to a different organization, or you did not upload this file (you do not own this file).";
-const recordsCursorCodec = createScopedTimeIdCursorCodec<"fileRecords">(
-  "file claims records",
-);
 export interface ClaimGatewayFileIdsArgs {
   fileIds: ReadonlyArray<Id<"fileRecords">>;
   claimedByType: string;
@@ -83,40 +66,6 @@ function compareClaims(
     a._creationTime - b._creationTime ||
     compareStrings(a._id, b._id)
   );
-}
-interface FileClaimsPageCursor {
-  creationTime: number;
-  id: Id<"fileClaims">;
-  fileId?: Id<"fileRecords">;
-}
-function decodeFileClaimsPageCursor(
-  ctx: Pick<MutationCtx, "db">,
-  raw: string,
-): FileClaimsPageCursor {
-  const message = "Invalid file claims page cursor";
-  const obj = decodeJsonCursorObject(raw, message);
-  if (Object.keys(obj).some((key) => !CLAIMS_PAGE_CURSOR_KEYS.has(key)))
-    throw new ConvexError(message);
-  const creationTime = decodeCursorTimeFields(obj, message);
-  const rawId = obj.id;
-  if (typeof rawId !== "string") throw new ConvexError(message);
-  const id = ctx.db.normalizeId("fileClaims", rawId);
-  if (id === null) throw new ConvexError(message);
-  if (obj.fileId === undefined) return { creationTime, id };
-  if (typeof obj.fileId !== "string") throw new ConvexError(message);
-  const fileId = ctx.db.normalizeId("fileRecords", obj.fileId);
-  if (fileId === null) throw new ConvexError(message);
-  return { creationTime, id, fileId };
-}
-function encodeFileClaimsPageCursor(
-  claim: Doc<"fileClaims">,
-  includeFileId: boolean,
-): string {
-  return JSON.stringify({
-    ...(includeFileId ? { fileId: claim.fileId } : {}),
-    ...encodeCursorTimeFields(claim._creationTime),
-    id: claim._id,
-  });
 }
 function pickPrimaryClaim(
   claims: ReadonlyArray<Doc<"fileClaims">>,
@@ -722,7 +671,6 @@ export interface ReconcileFileClaimsArgs {
   isEntityAlive?: FileClaimEntityLiveness;
   organizationId?: Id<"organizations">;
   limit?: number;
-  cursor?: string;
   fix?: boolean;
   includeStats?: boolean;
   includeOrgBreakdown?: boolean;
@@ -743,21 +691,9 @@ export interface ReconcileFileClaimsResult {
   removedInvalid: number;
   deduped: number;
   recordsUpdated: number;
-  truncated?: boolean;
-  nextCursor?: string;
   scannedClaims?: number;
   detected?: FileClaimsDetectedDrift;
   changesByOrg?: Array<FileClaimsOrganizationChanges>;
-}
-interface FileClaimsCursorState {
-  claimsCursor?: string;
-  recordsCursor?: string;
-  recordsClaimedCursor?: string;
-  recordsPendingCursor?: string;
-  claimsDone?: boolean;
-  recordsDone?: boolean;
-  recordsClaimedDone?: boolean;
-  recordsPendingDone?: boolean;
 }
 interface ClaimsReconcileAccumulator {
   fix: boolean;
@@ -781,18 +717,6 @@ type FileClaimsOrgChangeField =
   | "deduped"
   | "recordsUpdated";
 const UNSCOPED_ORG_KEY = "\u0000unscoped";
-const CURSOR_STRING_KEYS = [
-  "claimsCursor",
-  "recordsCursor",
-  "recordsClaimedCursor",
-  "recordsPendingCursor",
-] as const;
-const CURSOR_BOOL_KEYS = [
-  "claimsDone",
-  "recordsDone",
-  "recordsClaimedDone",
-  "recordsPendingDone",
-] as const;
 function recordOrgChange(
   acc: ClaimsReconcileAccumulator,
   organizationId: Id<"organizations"> | undefined,
@@ -815,41 +739,6 @@ function recordOrgChange(
     acc.changesByOrg.set(key, bucket);
   }
   bucket[field] += count;
-}
-function decodeFileClaimsCursor(
-  raw: string | undefined,
-): FileClaimsCursorState {
-  if (raw === undefined) return {};
-  const message = "Invalid file claims reconciliation cursor";
-  const obj =
-    decodeEnvelopeCursor(raw, FILE_CLAIMS_RECONCILE_CURSOR_KIND) ??
-    decodeJsonCursorObject(raw, message);
-  const state: FileClaimsCursorState = {};
-  for (const key of CURSOR_STRING_KEYS) {
-    const value = obj[key];
-    if (value === undefined) continue;
-    if (typeof value !== "string") throw new ConvexError(message);
-    state[key] = value;
-  }
-  for (const key of CURSOR_BOOL_KEYS) {
-    const value = obj[key];
-    if (value === undefined) continue;
-    if (typeof value !== "boolean") throw new ConvexError(message);
-    state[key] = value;
-  }
-  return state;
-}
-function encodeFileClaimsCursor(state: FileClaimsCursorState): string {
-  const out: Record<string, string | boolean> = {};
-  for (const key of CURSOR_STRING_KEYS) {
-    const value = state[key];
-    if (value !== undefined) out[key] = value;
-  }
-  for (const key of CURSOR_BOOL_KEYS) {
-    const value = state[key];
-    if (value !== undefined) out[key] = value;
-  }
-  return encodeEnvelopeCursor(FILE_CLAIMS_RECONCILE_CURSOR_KIND, out);
 }
 function claimEntityKey(claim: {
   claimedByType: string;
@@ -993,89 +882,39 @@ async function processClaimGroup(
     }
   }
 }
-async function scanClaimsPhase(
+async function reconcileAllClaims(
   ctx: Pick<MutationCtx, "db">,
   acc: ClaimsReconcileAccumulator,
-  cursorState: FileClaimsCursorState,
-  limit: number,
-): Promise<boolean> {
+  batchSize: number,
+): Promise<void> {
   const scopeOrg = acc.scopeOrganizationId;
-  const claimsPageCursor =
-    cursorState.claimsCursor !== undefined
-      ? decodeFileClaimsPageCursor(ctx, cursorState.claimsCursor)
-      : null;
-  let rawClaims: Array<Doc<"fileClaims">>;
-  if (scopeOrg !== undefined) {
-    rawClaims = await ctx.db
-      .query("fileClaims")
-      .withIndex("by_org", (q) => {
-        const base = q.eq("organizationId", scopeOrg);
-        return claimsPageCursor !== null
-          ? base.gte("_creationTime", claimsPageCursor.creationTime)
-          : base;
-      })
-      .order("asc")
-      // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter(
-        (q) =>
-          claimsPageCursor === null ||
-          timeIdTieBreakFilter(q, claimsPageCursor),
-      )
-      .take(limit + 1);
-  } else if (claimsPageCursor === null) {
-    rawClaims = await ctx.db
-      .query("fileClaims")
-      .withIndex("by_file")
-      .order("asc")
-      .take(limit + 1);
-  } else {
-    const fileIdCursor = claimsPageCursor.fileId;
-    if (fileIdCursor === undefined)
-      throw new ConvexError("Invalid file claims page cursor");
-    const sameFile = await ctx.db
-      .query("fileClaims")
-      .withIndex("by_file", (q) =>
-        q
-          .eq("fileId", fileIdCursor)
-          .gte("_creationTime", claimsPageCursor.creationTime),
-      )
-      .order("asc")
-      // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) => timeIdTieBreakFilter(q, claimsPageCursor))
-      .take(limit + 1);
-    if (sameFile.length > limit) {
-      rawClaims = sameFile;
-    } else {
-      const remaining = limit - sameFile.length;
-      const laterFiles = await ctx.db
-        .query("fileClaims")
-        .withIndex("by_file", (q) => q.gt("fileId", fileIdCursor))
-        .order("asc")
-        .take(remaining + 1);
-      rawClaims = [...sameFile, ...laterFiles];
+  let cursor: string | null = null;
+  for (;;) {
+    const page: PaginationResult<Doc<"fileClaims">> =
+      scopeOrg !== undefined
+        ? await stream(ctx.db, schema)
+            .query("fileClaims")
+            .withIndex("by_org", (q) => q.eq("organizationId", scopeOrg))
+            .order("asc")
+            .paginate({ numItems: batchSize, cursor })
+        : await stream(ctx.db, schema)
+            .query("fileClaims")
+            .withIndex("by_file")
+            .order("asc")
+            .paginate({ numItems: batchSize, cursor });
+    acc.scannedClaims += page.page.length;
+    const rowsByFile = new Map<Id<"fileRecords">, Array<Doc<"fileClaims">>>();
+    for (const claim of page.page) {
+      const group = rowsByFile.get(claim.fileId);
+      if (group) group.push(claim);
+      else rowsByFile.set(claim.fileId, [claim]);
     }
+    for (const [fileId, filePageRows] of rowsByFile) {
+      await processClaimGroup(ctx, acc, fileId, filePageRows);
+    }
+    if (page.isDone) return;
+    cursor = page.continueCursor;
   }
-  const page = toLookaheadRowsPage(rawClaims, limit, (claim) =>
-    encodeFileClaimsPageCursor(claim, scopeOrg === undefined),
-  );
-  if (page.nextCursor !== undefined) {
-    delete cursorState.claimsDone;
-    cursorState.claimsCursor = page.nextCursor;
-  } else {
-    cursorState.claimsDone = true;
-    delete cursorState.claimsCursor;
-  }
-  acc.scannedClaims += page.rows.length;
-  const rowsByFile = new Map<Id<"fileRecords">, Array<Doc<"fileClaims">>>();
-  for (const claim of page.rows) {
-    const group = rowsByFile.get(claim.fileId);
-    if (group) group.push(claim);
-    else rowsByFile.set(claim.fileId, [claim]);
-  }
-  for (const [fileId, filePageRows] of rowsByFile) {
-    await processClaimGroup(ctx, acc, fileId, filePageRows);
-  }
-  return !page.truncated;
 }
 async function adoptLegacyClaim(
   ctx: Pick<MutationCtx, "db">,
@@ -1168,107 +1007,36 @@ async function repairRecordProjection(
     }
   }
 }
-async function scanRecordsPhase(
+async function reconcileAllRecords(
   ctx: Pick<MutationCtx, "db">,
   acc: ClaimsReconcileAccumulator,
-  cursorState: FileClaimsCursorState,
-  limit: number,
-): Promise<{ recordsClaimedDone: boolean; recordsPendingDone: boolean }> {
+  batchSize: number,
+): Promise<void> {
   const scopeOrg = acc.scopeOrganizationId;
-  let recordsClaimedDone =
-    cursorState.recordsClaimedDone ?? cursorState.recordsDone === true;
-  let recordsPendingDone =
-    cursorState.recordsPendingDone ?? cursorState.recordsDone === true;
-  cursorState.recordsClaimedCursor ??= cursorState.recordsCursor;
-  delete cursorState.recordsCursor;
-  delete cursorState.recordsDone;
-  delete cursorState.recordsClaimedDone;
-  delete cursorState.recordsPendingDone;
   for (const recordStatus of ["claimed", "pending"] as const) {
-    const cursorKey =
-      recordStatus === "claimed"
-        ? "recordsClaimedCursor"
-        : "recordsPendingCursor";
-    const statusDone =
-      recordStatus === "claimed" ? recordsClaimedDone : recordsPendingDone;
-    if (statusDone) {
-      if (recordStatus === "claimed") delete cursorState.recordsClaimedCursor;
-      else delete cursorState.recordsPendingCursor;
-      continue;
-    }
-    const rawRecordsCursor = cursorState[cursorKey];
-    const recordsPageCursor =
-      rawRecordsCursor !== undefined
-        ? recordsCursorCodec.decode(rawRecordsCursor, {
-            normalizeId: (id) => ctx.db.normalizeId("fileRecords", id),
-          })
-        : null;
-    let rawRecords: Array<Doc<"fileRecords">>;
-    if (scopeOrg !== undefined) {
-      rawRecords = await ctx.db
-        .query("fileRecords")
-        .withIndex("by_org_status", (q) => {
-          const base = q
-            .eq("organizationId", scopeOrg)
-            .eq("status", recordStatus);
-          return recordsPageCursor !== null
-            ? base.gte("_creationTime", recordsPageCursor.creationTime)
-            : base;
-        })
-        .order("asc")
-        // eslint-disable-next-line @convex-dev/no-filter-in-query
-        .filter(
-          (q) =>
-            recordsPageCursor === null ||
-            timeIdTieBreakFilter(q, recordsPageCursor),
-        )
-        .take(limit + 1);
-    } else {
-      rawRecords = await ctx.db
-        .query("fileRecords")
-        .withIndex("by_status", (q) => {
-          const base = q.eq("status", recordStatus);
-          return recordsPageCursor !== null
-            ? base.gte("_creationTime", recordsPageCursor.creationTime)
-            : base;
-        })
-        .order("asc")
-        // eslint-disable-next-line @convex-dev/no-filter-in-query
-        .filter(
-          (q) =>
-            recordsPageCursor === null ||
-            timeIdTieBreakFilter(q, recordsPageCursor),
-        )
-        .take(limit + 1);
-    }
-    const page = toLookaheadRowsPage(rawRecords, limit, (record) =>
-      recordsCursorCodec.encode(record),
-    );
-    if (page.nextCursor !== undefined) {
-      if (recordStatus === "claimed") {
-        cursorState.recordsClaimedCursor = page.nextCursor;
-        delete cursorState.recordsClaimedDone;
-      } else {
-        cursorState.recordsPendingCursor = page.nextCursor;
-        delete cursorState.recordsPendingDone;
+    let cursor: string | null = null;
+    for (;;) {
+      const page: PaginationResult<Doc<"fileRecords">> =
+        scopeOrg !== undefined
+          ? await stream(ctx.db, schema)
+              .query("fileRecords")
+              .withIndex("by_org_status", (q) =>
+                q.eq("organizationId", scopeOrg).eq("status", recordStatus),
+              )
+              .order("asc")
+              .paginate({ numItems: batchSize, cursor })
+          : await stream(ctx.db, schema)
+              .query("fileRecords")
+              .withIndex("by_status", (q) => q.eq("status", recordStatus))
+              .order("asc")
+              .paginate({ numItems: batchSize, cursor });
+      for (const record of page.page) {
+        await repairRecordProjection(ctx, acc, record);
       }
-    } else if (recordStatus === "claimed") {
-      cursorState.recordsClaimedDone = true;
-      delete cursorState.recordsClaimedCursor;
-    } else {
-      cursorState.recordsPendingDone = true;
-      delete cursorState.recordsPendingCursor;
-    }
-    if (recordStatus === "claimed") {
-      recordsClaimedDone = page.nextCursor === undefined;
-    } else {
-      recordsPendingDone = page.nextCursor === undefined;
-    }
-    for (const record of page.rows) {
-      await repairRecordProjection(ctx, acc, record);
+      if (page.isDone) break;
+      cursor = page.continueCursor;
     }
   }
-  return { recordsClaimedDone, recordsPendingDone };
 }
 
 export async function reconcileFileClaims(
@@ -1279,7 +1047,6 @@ export async function reconcileFileClaims(
   const limit = resolveScanLimit(args.limit, MAX_FILE_CLAIMS_RECONCILE_LIMIT, {
     defaultLimit: DEFAULT_FILE_CLAIMS_RECONCILE_LIMIT,
   });
-  const cursorState = decodeFileClaimsCursor(args.cursor);
   const acc: ClaimsReconcileAccumulator = {
     fix,
     ...(args.organizationId !== undefined
@@ -1305,19 +1072,8 @@ export async function reconcileFileClaims(
     },
     changesByOrg: new Map(),
   };
-  let claimsDone = cursorState.claimsDone === true;
-  if (!claimsDone) {
-    claimsDone = await scanClaimsPhase(ctx, acc, cursorState, limit);
-  } else {
-    delete cursorState.claimsCursor;
-  }
-  const { recordsClaimedDone, recordsPendingDone } = await scanRecordsPhase(
-    ctx,
-    acc,
-    cursorState,
-    limit,
-  );
-  const recordsDone = recordsClaimedDone && recordsPendingDone;
+  await reconcileAllClaims(ctx, acc, limit);
+  await reconcileAllRecords(ctx, acc, limit);
   const result: ReconcileFileClaimsResult = {
     adopted: acc.actionAdopted,
     removedOrphaned: acc.actionRemovedOrphaned,
@@ -1326,22 +1082,6 @@ export async function reconcileFileClaims(
     deduped: acc.actionDeduped,
     recordsUpdated: acc.actionRecordsUpdated,
   };
-  if (!claimsDone || !recordsDone) {
-    result.truncated = true;
-    if (claimsDone) {
-      cursorState.claimsDone = true;
-      delete cursorState.claimsCursor;
-    }
-    if (recordsDone) {
-      cursorState.recordsClaimedDone = true;
-      cursorState.recordsPendingDone = true;
-      delete cursorState.recordsClaimedCursor;
-      delete cursorState.recordsPendingCursor;
-      delete cursorState.recordsCursor;
-      delete cursorState.recordsDone;
-    }
-    result.nextCursor = encodeFileClaimsCursor(cursorState);
-  }
   if (args.includeStats || !fix) {
     result.scannedClaims = acc.scannedClaims;
     result.detected = { ...acc.detected };
