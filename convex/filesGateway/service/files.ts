@@ -4,11 +4,11 @@ import { sniffMimeType } from "../../../shared/media";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { ActionCtx, MutationCtx, QueryCtx } from "../../_generated/server";
+import { env } from "../../_generated/server";
 import { ALLOWED_MIME_TYPES, MAX_FILE_SIZE_BYTES } from "../../constants";
 import { enqueueFileModerationTask } from "../../content/service";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
-import { getOpenAiConfig } from "../../lib/config";
 import { compareByCreationAsc } from "../../lib/invariants";
 import {
   assertFileModerationTransition,
@@ -448,7 +448,7 @@ export async function insertTrackedUpload(
     moderationStatus: "pending",
     uploadedBy: args.actorProfileId,
   });
-  if (getOpenAiConfig().apiKey) {
+  if (env.OPENAI_API_KEY?.trim()) {
     await enqueueFileModerationTask(ctx, {
       ...(args.organizationId !== undefined
         ? { organizationId: args.organizationId }
@@ -1043,7 +1043,7 @@ async function evaluateFileModeration(
     }
     items.push({ type: "image_url", image_url: { url } });
   }
-  const { apiKey } = getOpenAiConfig();
+  const apiKey = env.OPENAI_API_KEY?.trim() || undefined;
   if (!apiKey) throw new Error("OPENAI_API_KEY is not configured");
   const aggregated = await moderateInputs(items, { apiKey });
   return {
@@ -1085,7 +1085,7 @@ export async function evaluateFileModerationTask(
   ) {
     return { kind: "superseded" };
   }
-  if (!getOpenAiConfig().apiKey) {
+  if (!env.OPENAI_API_KEY?.trim()) {
     return { kind: "skipped" };
   }
   try {

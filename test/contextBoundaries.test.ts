@@ -11,7 +11,7 @@
 // 6. Moderation visibility uses only the strict fail-closed gate.
 // 7. No convex/*/service/** module imports endpoint wrappers from convex/lib/authz
 //    (and read-model/pure services never import convex/lib/authz at all).
-// 8. No process.env reads in convex/** outside convex/lib/config.ts.
+// 8. No process.env reads in convex/**.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
@@ -1250,14 +1250,11 @@ describe("context boundaries: storage, moderation gate, and env centralization",
     expect(modState?.identifiers.has("isFileModerationVisible")).toBe(true);
   });
 
-  test("no process.env reads exist in convex/** outside convex/lib/config.ts", () => {
-    const violations = NON_GENERATED_FILES.filter(
-      (file) => file !== "convex/lib/config.ts",
-    ).flatMap((file) => FILE_FACTS.get(file)?.processEnvUsages ?? []);
+  test("no process.env reads exist in convex/**", () => {
+    const violations = NON_GENERATED_FILES.flatMap(
+      (file) => FILE_FACTS.get(file)?.processEnvUsages ?? [],
+    );
     expect(violations).toEqual([]);
-    expect(
-      FILE_FACTS.get("convex/lib/config.ts")?.processEnvUsages.length,
-    ).toBeGreaterThan(0);
   });
 });
 

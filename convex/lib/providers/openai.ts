@@ -6,8 +6,8 @@ import {
   assertModerationResultsComplete,
 } from "../../../shared/media";
 import { isRecord } from "../../../shared/primitives";
+import { env } from "../../_generated/server";
 import { MODERATION_CATEGORY_LABELS } from "../../constants";
-import { getOpenAiConfig } from "../config";
 
 export const OPENAI_MODERATION_MODEL = "omni-moderation-latest";
 export const DEFAULT_OPENAI_MODERATION_TIMEOUT_MS = 10_000;
@@ -189,7 +189,7 @@ export async function moderateInputs(
   options: { apiKey?: string; timeoutMs?: number } = {},
 ): Promise<ModerationResult> {
   const normalizedInputs = validateInputs(inputs);
-  const apiKey = (options.apiKey ?? getOpenAiConfig().apiKey)?.trim();
+  const apiKey = (options.apiKey ?? env.OPENAI_API_KEY)?.trim();
   if (!apiKey) {
     throw permanent("OPENAI_API_KEY is not configured");
   }

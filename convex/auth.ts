@@ -6,16 +6,12 @@ import { type BetterAuthOptions, betterAuth } from "better-auth/minimal";
 import { oAuthProxy } from "better-auth/plugins/oauth-proxy";
 import { components, internal } from "./_generated/api";
 import type { DataModel } from "./_generated/dataModel";
+import { env } from "./_generated/server";
 import authConfig from "./auth.config";
 import authSchema from "./betterAuth/schema";
 import { authzQuery } from "./lib/authz";
 import {
-  getAuthEnv,
-  getOAuthProxyAllowedOrigins,
-  getOAuthProxySecret,
-  isPreviewEnvironment,
   isProductionDeployment,
-  requireBetterAuthSecret,
   resolveAuthSiteOrigin,
   resolveOAuthProxyProductionUrl,
 } from "./lib/config";
@@ -205,14 +201,39 @@ function createHardenedOAuthProxyPlugin(options: {
   };
 }
 
+function nonEmpty(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed !== undefined && trimmed.length > 0 ? trimmed : undefined;
+}
+
+function oauthProxyAllowedOrigins(): string[] {
+  const raw = env.OAUTH_PROXY_ALLOWED_ORIGINS;
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
 export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
-  const authEnv = getAuthEnv();
-  const secret = requireBetterAuthSecret();
+  const siteUrlValue = nonEmpty(env.CURRENT_SITE_URL);
+  const secret = nonEmpty(env.BETTER_AUTH_SECRET);
+  if (secret === undefined) {
+    throw new Error("BETTER_AUTH_SECRET is not configured");
+  }
+  const clientId = nonEmpty(env.GOOGLE_CLIENT_ID);
+  const clientSecret = nonEmpty(env.GOOGLE_CLIENT_SECRET);
   const { siteUrl, trustedOrigins, isHttps } = resolveAuthSiteOrigin();
   // Fail closed on production even if VITE_ENV is misconfigured.
-  const isPreview = isPreviewEnvironment() && !isProductionDeployment();
+  const viteEnvValue = env.VITE_ENV;
+  const isPreview =
+    (viteEnvValue === "preview" || viteEnvValue === "development") &&
+    !isProductionDeployment();
   const useSecureCookies = siteUrl !== undefined ? isHttps : !isPreview;
-  const proxyProductionUrl = resolveOAuthProxyProductionUrl(siteUrl, isPreview);
+  const proxyProductionUrl = resolveOAuthProxyProductionUrl(
+    siteUrlValue,
+    isPreview,
+  );
   if (proxyProductionUrl !== undefined && siteUrl === undefined) {
     throw new Error(
       "CURRENT_SITE_URL must be configured when OAUTH_PROXY_PRODUCTION_URL is set",
@@ -220,10 +241,8 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
   }
   const currentOrigin =
     siteUrl !== undefined ? new URL(siteUrl).origin : undefined;
-  const proxySecret = getOAuthProxySecret();
-  const googleConfigured =
-    authEnv.google.clientId !== undefined &&
-    authEnv.google.clientSecret !== undefined;
+  const proxySecret = nonEmpty(env.OAUTH_PROXY_SECRET);
+  const googleConfigured = clientId !== undefined && clientSecret !== undefined;
   const googleEnabled =
     !isPreview || proxyProductionUrl !== undefined || googleConfigured;
   return {
@@ -261,8 +280,8 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
           // Empty clientId keeps Google registered so prod misconfiguration
           // surfaces through OAuth flow rather than disappearing silently.
           google: {
-            clientId: authEnv.google.clientId ?? "",
-            clientSecret: authEnv.google.clientSecret,
+            clientId: clientId ?? "",
+            clientSecret,
             prompt: "select_account" as const,
           },
         }
@@ -277,7 +296,7 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
               currentOrigin,
               isPreview,
               ...(proxySecret !== undefined ? { secret: proxySecret } : {}),
-              allowedOrigins: getOAuthProxyAllowedOrigins(),
+              allowedOrigins: oauthProxyAllowedOrigins(),
             }),
           ]
         : []),

@@ -1,8 +1,8 @@
 // Environment-variable inventory guard.
 //
-// Keeps convex/lib/config.ts, .env.example, and actual production readers in
-// lockstep without duplicate hardcoded key lists. Direct process.env bypasses
-// outside convex/lib/config.ts are blocked by test/contextBoundaries.test.ts.
+// Keeps typed env declarations in convex/convex.config.ts, .env.example, and
+// actual production readers in lockstep without duplicate hardcoded key lists.
+// Direct process.env bypasses are blocked by test/contextBoundaries.test.ts.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, test } from "vitest";
@@ -33,16 +33,11 @@ function readRepoFile(relativePath: string): string {
 
 function parseConfigEnvKeys(source: string): string[] {
   const keys = new Set<string>();
-  const patterns = [
-    /\b(?:readEnv|readNonEmptyEnv)\(\s*["']([A-Z][A-Z0-9_]*)["']/g,
-    /\bprocess\.env\[\s*["']([A-Z][A-Z0-9_]*)["']\s*\]/g,
-    /\bprocess\.env\.([A-Z][A-Z0-9_]*)/g,
-  ];
-  for (const pattern of patterns) {
-    for (const match of source.matchAll(pattern)) {
-      const key = match[1];
-      if (key !== undefined) keys.add(key);
-    }
+  for (const match of source.matchAll(
+    /^\s*([A-Z][A-Z0-9_]*):\s*v\.optional\(v\.string\(\)\),?$/gm,
+  )) {
+    const key = match[1];
+    if (key !== undefined) keys.add(key);
   }
   return [...keys].sort();
 }
@@ -85,14 +80,17 @@ function productionSourceCorpus(): string {
 
 function hasEnvReader(corpus: string, key: string): boolean {
   return new RegExp(
-    `["']${key}["']|process\\.env\\.${key}(?![A-Z0-9_])|` +
+    `["']${key}["']|\\benv\\.${key}(?![A-Z0-9_])|` +
+      `process\\.env\\.${key}(?![A-Z0-9_])|` +
       `import\\.meta\\.env\\.${key}(?![A-Z0-9_])`,
   ).test(corpus);
 }
 
 describe("environment inventory", () => {
-  test("convex/lib/config.ts keys match .env.example (modulo platform/CI exceptions)", () => {
-    const configKeys = parseConfigEnvKeys(readRepoFile("convex/lib/config.ts"));
+  test("typed app env declarations match .env.example (modulo platform/CI exceptions)", () => {
+    const configKeys = parseConfigEnvKeys(
+      readRepoFile("convex/convex.config.ts"),
+    );
     const documented = parseEnvExampleKeys(readRepoFile(".env.example"));
 
     expect(configKeys.length).toBeGreaterThan(0);

@@ -5,6 +5,7 @@ import { ConvexError } from "convex/values";
 import { idempotencyKey as buildIdempotencyKey } from "../../../shared/notifications";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx } from "../../_generated/server";
+import { env } from "../../_generated/server";
 import {
   enqueueTargetModeration,
   isModerationStaff,
@@ -24,7 +25,6 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../../lib/authz";
-import { getOpenAiConfig } from "../../lib/config";
 import {
   type DisplayLegacyRole,
   displayLegacyRoleFor,
@@ -423,7 +423,7 @@ export async function sendMessageForActor(
   }
   const now = Date.now();
   const bypassModeration = textModerationBypassEnabled();
-  const hasProviderKey = Boolean(getOpenAiConfig().apiKey);
+  const hasProviderKey = Boolean(env.OPENAI_API_KEY?.trim());
   const moderationStatus: "clean" | "pending" | "failed" = bypassModeration
     ? "clean"
     : hasProviderKey

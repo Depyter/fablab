@@ -6,8 +6,8 @@ import {
   hasPlatformPrivilege,
   type OrgRole,
 } from "../../../shared/policy";
+import { env } from "../../_generated/server";
 import { textModerationBypassEnabled } from "../../filesGateway/service";
-import { getOpenAiConfig } from "../../lib/config";
 import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
 import {
   ModerationRequestError,
@@ -101,7 +101,7 @@ export function sanitizeModerationErrorMessage(
   error: unknown,
   maxLength: number = MAX_ERROR_MESSAGE_LENGTH,
 ): string {
-  const apiKey = getOpenAiConfig().apiKey;
+  const apiKey = env.OPENAI_API_KEY?.trim() || undefined;
   let raw: string;
   if (error instanceof ModerationRequestError) {
     raw = error.message;
@@ -121,7 +121,7 @@ export function sanitizeModerationErrorMessage(
 export async function moderateTextItems(
   texts: string[],
 ): Promise<{ flagged: boolean; categories: string }> {
-  const { apiKey } = getOpenAiConfig();
+  const apiKey = env.OPENAI_API_KEY?.trim() || undefined;
   if (!apiKey) throw new ConvexError("OPENAI_API_KEY is not configured");
   if (!texts.some((text) => text.trim().length > 0)) {
     return { flagged: false, categories: "" };
@@ -158,7 +158,7 @@ export async function validateTextContent(
   if (textModerationBypassEnabled()) {
     return { flagged: false, categories: "" };
   }
-  if (!getOpenAiConfig().apiKey) {
+  if (!env.OPENAI_API_KEY?.trim()) {
     throw new ConvexError("Text moderation is not configured");
   }
   try {

@@ -5,6 +5,7 @@ import { ConvexError } from "convex/values";
 import { zonedDayBounds } from "../../shared/zonedTime";
 import type { DataModel, Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
+import { env } from "../_generated/server";
 import { removeConversationPresence } from "../comms/service";
 import { writeAudit } from "../lib/audit";
 import {
@@ -14,7 +15,6 @@ import {
   authzMutation,
   requireOrganization,
 } from "../lib/authz";
-import { getDummySeederDisabledReasons } from "../lib/config";
 
 const HOUR = 3_600_000;
 const MINUTE = 60_000;
@@ -37,7 +37,16 @@ function dummyImageSvg(
   ].join("");
 }
 function requireDevOnly(): void {
-  const problems = getDummySeederDisabledReasons();
+  const problems: string[] = [];
+  if (env.VITE_ENV !== "development") {
+    problems.push('VITE_ENV must be "development"');
+  }
+  if ((env.CONVEX_DEPLOYMENT ?? "").startsWith("prod:")) {
+    problems.push("production deployments are not allowed");
+  }
+  if (env.ENABLE_DUMMY_SEEDER !== "true") {
+    problems.push('ENABLE_DUMMY_SEEDER must be "true"');
+  }
   if (problems.length > 0) {
     throw new ConvexError(
       `Dummy data seeder is disabled: ${problems.join("; ")}`,

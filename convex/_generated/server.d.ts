@@ -30,6 +30,23 @@ import type { DataModel } from "./dataModel.js";
 type Env = {
   readonly CONVEX_CLOUD_URL: string;
   readonly CONVEX_SITE_URL: string;
+  readonly ALLOW_UNMODERATED_FILES: string | undefined;
+  readonly ALLOW_UNMODERATED_TEXT: string | undefined;
+  readonly BETTER_AUTH_SECRET: string | undefined;
+  readonly CONVEX_DEPLOYMENT: string | undefined;
+  readonly CURRENT_SITE_URL: string | undefined;
+  readonly ENABLE_DUMMY_SEEDER: string | undefined;
+  readonly GOOGLE_CLIENT_ID: string | undefined;
+  readonly GOOGLE_CLIENT_SECRET: string | undefined;
+  readonly OAUTH_PROXY_ALLOWED_ORIGINS: string | undefined;
+  readonly OAUTH_PROXY_PRODUCTION_URL: string | undefined;
+  readonly OAUTH_PROXY_SECRET: string | undefined;
+  readonly OPENAI_API_KEY: string | undefined;
+  readonly PLATFORM_ADMIN_EMAILS: string | undefined;
+  readonly RESEND_API_KEY: string | undefined;
+  readonly RESEND_TEST_MODE: string | undefined;
+  readonly RESEND_WEBHOOK_SECRET: string | undefined;
+  readonly VITE_ENV: string | undefined;
 };
 
 /**

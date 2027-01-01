@@ -1,7 +1,6 @@
 import { httpRouter } from "convex/server";
-import { httpAction } from "./_generated/server";
+import { env, httpAction } from "./_generated/server";
 import { authComponent, createAuth } from "./auth";
-import { getResendConfig } from "./lib/config";
 import { createResendClient } from "./notify/resend";
 
 const MAX_RESEND_WEBHOOK_BYTES = 262_144;
@@ -73,7 +72,7 @@ http.route({
   path: "/resend-webhook",
   method: "POST",
   handler: httpAction(async (ctx, req) => {
-    if (!getResendConfig().webhookSecret) {
+    if (!env.RESEND_WEBHOOK_SECRET?.trim()) {
       return new Response("Not found", { status: 404 });
     }
 

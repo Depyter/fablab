@@ -4,6 +4,7 @@ import { isRecord } from "../../../shared/primitives";
 import { components, internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
+import { env } from "../../_generated/server";
 import { normalizeBoundedText } from "../../content/service";
 import {
   claimGatewayFileIds,
@@ -13,7 +14,6 @@ import {
 } from "../../filesGateway/service";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
-import { getPlatformAdminEmails } from "../../lib/config";
 import {
   type DisplayLegacyRole,
   displayLegacyRoleForActor,
@@ -205,7 +205,13 @@ function isAllowlistedPlatformAdminEmail(email: string): boolean {
   if (/[\p{Cc}]/u.test(email)) return false;
   const normalizedEmail = normalizeStoredEmail(email);
   if (!normalizedEmail) return false;
-  return getPlatformAdminEmails().includes(normalizedEmail);
+  const raw = env.PLATFORM_ADMIN_EMAILS;
+  if (!raw) return false;
+  const allowed = raw
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry.length > 0);
+  return allowed.includes(normalizedEmail);
 }
 function normalizeProfileName(raw: string): string {
   const name = normalizeBoundedText(raw, "name", MAX_PROFILE_NAME_LENGTH);
