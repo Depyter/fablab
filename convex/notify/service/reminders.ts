@@ -1,9 +1,9 @@
-// Notify reminders service: reminders table ownership + due dispatch.
+// Notify reminders service: reminders table ownership and scheduler-driven
+// per-reminder firing with native job cancellation.
 import { ConvexError } from "convex/values";
 import {
   idempotencyKey as buildIdempotencyKey,
   computeReminderTimes,
-  retryBackoffSeconds,
 } from "../../../shared/notifications";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -22,25 +22,14 @@ import {
 import { writeAudit } from "../../lib/audit";
 import {
   assertEpochMs,
-  compareStrings,
   MAX_DATE_MS,
   resolveScanLimit,
 } from "../../lib/invariants";
 import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
-import {
-  clampScheduledTimestamp,
-  resolveFutureScheduleTime,
-  resolveSafeWakeAt,
-} from "../../lib/scheduling";
 import { truncateUtf16Safe } from "../../lib/text";
-import {
-  AGGREGATE_CANCEL_PAGE_SIZE,
-  assertCancelReason,
-  cancelBoundedAggregateRows,
-  runAggregateCancellation,
-} from "./aggregateCancellation";
 import { getPreferencesFor } from "./preferences";
 import {
+  assertCancelReason,
   cancelNotificationsForAggregate,
   deferPastQuietHours,
   enqueueNotification,
@@ -52,7 +41,7 @@ const MAX_REMINDER_ATTEMPTS = 5;
 const MAX_REMINDER_ERROR_LENGTH = 500;
 const DEFAULT_SCHEDULED_CANCEL_LIMIT = 500;
 const MAX_SCHEDULED_CANCEL_LIMIT = 500;
-const DUE_PROBE_LIMIT = 100;
+const MAX_UNBOUNDED_AGGREGATE_CANCEL_ROWS = 5000;
 const TERMINAL_BOOKING_STATUSES = new Set([
   "cancelled",
   "rejected",
@@ -60,6 +49,23 @@ const TERMINAL_BOOKING_STATUSES = new Set([
   "paid",
   "claimed",
 ]);
+
+type ReminderWriteCtx = Pick<MutationCtx, "db" | "scheduler">;
+
+function clampTimestamp(value: number): number {
+  if (!Number.isFinite(value)) return MAX_DATE_MS;
+  return Math.max(-MAX_DATE_MS, Math.min(MAX_DATE_MS, Math.trunc(value)));
+}
+
+function resolveFutureScheduleTime(
+  now: number,
+  timestamp: number,
+): number | null {
+  if (!Number.isFinite(now) || !Number.isFinite(timestamp)) return null;
+  if (now >= MAX_DATE_MS) return null;
+  const clamped = Math.min(MAX_DATE_MS, Math.trunc(timestamp));
+  return clamped > now ? clamped : null;
+}
 
 function sanitizeReminderError(
   raw: unknown,
@@ -75,8 +81,7 @@ export function formatReminderDispatchError(
   error: unknown,
   attempts: number,
 ): string {
-  const raw = error instanceof Error ? error.message : String(error);
-  const sanitized = sanitizeReminderError(raw);
+  const sanitized = sanitizeReminderError(error);
   const formatted =
     attempts >= MAX_REMINDER_ATTEMPTS
       ? `failed after ${attempts} attempts: ${sanitized}`
@@ -84,9 +89,53 @@ export function formatReminderDispatchError(
   return truncateUtf16Safe(formatted, MAX_REMINDER_ERROR_LENGTH);
 }
 
+async function cancelScheduledJob(
+  ctx: ReminderWriteCtx,
+  jobId: Id<"_scheduled_functions"> | undefined,
+): Promise<void> {
+  if (!jobId) return;
+  try {
+    await ctx.scheduler.cancel(jobId);
+  } catch {
+    // Already fired or canceled.
+  }
+}
+
+async function scheduleReminderJob(
+  ctx: ReminderWriteCtx,
+  reminderId: Id<"reminders">,
+  fireAt: number,
+  now: number,
+): Promise<boolean> {
+  const target = resolveFutureScheduleTime(now, fireAt);
+  if (target === null) return false;
+  const jobId = await ctx.scheduler.runAt(
+    target,
+    internal.notify.reminders.fireReminder,
+    { reminderId },
+  );
+  await ctx.db.patch("reminders", reminderId, {
+    scheduledFunctionId: jobId,
+    nextAttemptAt: target,
+  });
+  return true;
+}
+
+async function failUnschedulableReminder(
+  ctx: ReminderWriteCtx,
+  reminderId: Id<"reminders">,
+): Promise<void> {
+  await ctx.db.patch("reminders", reminderId, {
+    status: "failed",
+    lastError: "Reminder fire time exceeds maximum Date range",
+    nextAttemptAt: undefined,
+    scheduledFunctionId: undefined,
+  });
+}
+
 /** Schedule idempotent reminders; cancelled/failed rows reactivate. */
 export async function scheduleReminders(
-  ctx: { db: MutationCtx["db"]; scheduler?: MutationCtx["scheduler"] },
+  ctx: ReminderWriteCtx,
   args: {
     organizationId: Id<"organizations">;
     recipientProfileId: Id<"userProfile">;
@@ -122,14 +171,9 @@ export async function scheduleReminders(
     { now },
   );
   const reminderIds: Array<Id<"reminders">> = [];
-  const wakeAts = new Set<number>();
   let scheduled = 0;
-  const addWake = (fireAt: number) => {
-    const wakeAt = resolveSafeWakeAt(now, fireAt);
-    if (wakeAt !== null) wakeAts.add(wakeAt);
-  };
   for (const reminder of scheduledTimes) {
-    const fireAt = clampScheduledTimestamp(reminder.fireAt);
+    const fireAt = clampTimestamp(reminder.fireAt);
     const dedupKey = buildIdempotencyKey([
       "reminder",
       args.organizationId,
@@ -149,21 +193,23 @@ export async function scheduleReminders(
           .eq("idempotencyKey", dedupKey),
       )
       .first();
-    // Quiet hours deferring to/after the target time makes this reminder stale.
     const deferred = org
       ? deferPastQuietHours(fireAt, settings, org.timeZone)
       : fireAt;
     if (deferred > fireAt && deferred >= args.referenceTime) {
       if (existing && existing.status === "scheduled") {
+        await cancelScheduledJob(ctx, existing.scheduledFunctionId);
         await ctx.db.patch("reminders", existing._id, {
           status: "cancelled",
           lastError: "Quiet-hours deferral passes reminder reference time",
+          scheduledFunctionId: undefined,
         });
       }
       continue;
     }
     if (existing) {
       if (existing.status === "cancelled" || existing.status === "failed") {
+        await cancelScheduledJob(ctx, existing.scheduledFunctionId);
         await ctx.db.patch("reminders", existing._id, {
           recipientProfileId: args.recipientProfileId,
           channel,
@@ -174,10 +220,14 @@ export async function scheduleReminders(
           attempts: 0,
           lastError: undefined,
           dispatchedAt: undefined,
+          scheduledFunctionId: undefined,
         });
         reminderIds.push(existing._id);
-        addWake(fireAt);
-        scheduled++;
+        if (await scheduleReminderJob(ctx, existing._id, fireAt, now)) {
+          scheduled++;
+        } else {
+          await failUnschedulableReminder(ctx, existing._id);
+        }
         continue;
       }
       reminderIds.push(existing._id);
@@ -200,16 +250,10 @@ export async function scheduleReminders(
       nextAttemptAt: fireAt,
     });
     reminderIds.push(reminderId);
-    addWake(fireAt);
-    scheduled++;
-  }
-  if (ctx.scheduler) {
-    for (const wakeAt of wakeAts) {
-      await ctx.scheduler.runAt(
-        wakeAt,
-        internal.notify.reminders.dispatchDueReminders,
-        {},
-      );
+    if (await scheduleReminderJob(ctx, reminderId, fireAt, now)) {
+      scheduled++;
+    } else {
+      await failUnschedulableReminder(ctx, reminderId);
     }
   }
   return { scheduled, reminderIds };
@@ -220,128 +264,6 @@ type AggregateArg = {
   aggregateType: string;
   aggregateId: string;
 };
-type CancelCtx = {
-  db: MutationCtx["db"];
-  scheduler?: Pick<MutationCtx["scheduler"], "runAfter">;
-};
-
-function reminderAggregatePage(
-  ctx: { db: MutationCtx["db"] },
-  args: AggregateArg,
-  cursor: string | null,
-) {
-  return ctx.db
-    .query("reminders")
-    .withIndex("by_aggregate", (q) =>
-      q
-        .eq("organizationId", args.organizationId)
-        .eq("aggregateType", args.aggregateType)
-        .eq("aggregateId", args.aggregateId),
-    )
-    .paginate({ numItems: AGGREGATE_CANCEL_PAGE_SIZE, cursor });
-}
-
-async function runAggregateReminderCancellation(
-  ctx: CancelCtx,
-  args: AggregateArg,
-  reason: string,
-  cursor?: string | null,
-): Promise<number> {
-  return await runAggregateCancellation({
-    ctx,
-    args,
-    reason,
-    cursor,
-    fetchPage: (pageCursor) => reminderAggregatePage(ctx, args, pageCursor),
-    shouldCancel: (row) => row.status === "scheduled",
-    cancelRow: async (row, lastError) => {
-      await ctx.db.patch("reminders", row._id, {
-        status: "cancelled",
-        lastError,
-      });
-    },
-    auditAction: "reminders.cancelledForAggregate",
-    auditTargetType: "reminderBatch",
-    scheduleContinuation: async (nextCursor) => {
-      if (!ctx.scheduler) return;
-      await ctx.scheduler.runAfter(
-        0,
-        internal.notify.reminders.cancelRemindersForAggregateBatch,
-        {
-          organizationId: args.organizationId,
-          aggregateType: args.aggregateType,
-          aggregateId: args.aggregateId,
-          reason,
-          cursor: nextCursor,
-        },
-      );
-    },
-  });
-}
-
-export async function cancelRemindersForAggregate(
-  ctx: CancelCtx,
-  args: AggregateArg & { reason?: string },
-  options?: { reason?: string },
-): Promise<number> {
-  const reason = options?.reason ?? args.reason ?? "Aggregate cancelled";
-  const cancelled = await runAggregateReminderCancellation(ctx, args, reason);
-  await cancelNotificationsForAggregate(
-    ctx,
-    {
-      organizationId: args.organizationId,
-      aggregateType: args.aggregateType,
-      aggregateId: args.aggregateId,
-      reason,
-    },
-    { reason },
-  );
-  return cancelled;
-}
-
-export async function cancelRemindersForAggregateBatch(
-  ctx: {
-    db: MutationCtx["db"];
-    scheduler: Pick<MutationCtx["scheduler"], "runAfter">;
-  },
-  args: AggregateArg & { reason: string; cursor?: string | null },
-) {
-  const cancelled = await runAggregateReminderCancellation(
-    ctx,
-    args,
-    args.reason,
-    args.cursor ?? null,
-  );
-  return { cancelled };
-}
-
-/** Cap-bounded (500) scheduled-only cancel; throws before writes. */
-export async function cancelScheduledRemindersForAggregate(
-  ctx: { db: MutationCtx["db"] },
-  args: AggregateArg & { reason: string; limit?: number },
-) {
-  const limit = resolveScanLimit(args.limit, MAX_SCHEDULED_CANCEL_LIMIT, {
-    defaultLimit: DEFAULT_SCHEDULED_CANCEL_LIMIT,
-  });
-  const reason = assertCancelReason(args.reason);
-  return await cancelBoundedAggregateRows({
-    ctx,
-    args,
-    reason,
-    limit,
-    overflowMessage: `Too many reminders for aggregate cancellation (max ${limit})`,
-    fetchPage: (cursor) => reminderAggregatePage(ctx, args, cursor),
-    shouldCancel: (row) => row.status === "scheduled",
-    cancelRow: async (row, lastError) => {
-      await ctx.db.patch("reminders", row._id, {
-        status: "cancelled",
-        lastError,
-      });
-    },
-    auditAction: "reminders.cancelledForAggregate",
-    auditTargetType: "reminderBatch",
-  });
-}
 
 async function reminderAggregateCancelReason(
   ctx: { db: MutationCtx["db"] },
@@ -417,125 +339,6 @@ async function reminderAggregateCancelReason(
   return null;
 }
 
-async function cancelReminder(
-  ctx: { db: MutationCtx["db"] },
-  reminder: Doc<"reminders">,
-  reason: string,
-): Promise<void> {
-  await ctx.db.patch("reminders", reminder._id, {
-    status: "cancelled",
-    lastError: reason,
-  });
-  await writeAudit(ctx, {
-    organizationId: reminder.organizationId,
-    action: "reminder.cancelled",
-    targetType: "reminder",
-    targetId: reminder._id,
-    details: reason,
-  });
-}
-
-type ParkFutureOutcome = "cancelled" | "parked" | "unchanged";
-
-async function parkFutureFireReminder(
-  ctx: { db: MutationCtx["db"] },
-  row: Doc<"reminders">,
-  now: number,
-  parkedWakeAts: Set<number>,
-): Promise<ParkFutureOutcome> {
-  const parkedAt = resolveFutureScheduleTime(now, row.fireAt);
-  if (parkedAt === null) {
-    await cancelReminder(ctx, row, "Reminder fireAt is out of range");
-    return "cancelled";
-  }
-  const nextAttemptAt = row.nextAttemptAt;
-  if (nextAttemptAt === undefined || nextAttemptAt >= parkedAt) {
-    return "unchanged";
-  }
-  await ctx.db.patch("reminders", row._id, { nextAttemptAt: parkedAt });
-  const wakeAt = resolveSafeWakeAt(now, parkedAt);
-  if (wakeAt !== null) parkedWakeAts.add(wakeAt);
-  return "parked";
-}
-
-async function loadDueReminders(
-  ctx: { db: MutationCtx["db"] },
-  now: number,
-  limit: number,
-) {
-  const byId = new Map<Id<"reminders">, Doc<"reminders">>();
-  // Numeric schedule rows; legacy undefined nextAttemptAt sorts before numbers.
-  const indexed = await ctx.db
-    .query("reminders")
-    .withIndex("by_status_next_fire", (q) =>
-      q
-        .eq("status", "scheduled")
-        .gte("nextAttemptAt", -MAX_DATE_MS)
-        .lte("nextAttemptAt", now),
-    )
-    .order("asc")
-    .take(limit);
-  let parked = 0;
-  let cancelledMalformed = 0;
-  const parkedWakeAts = new Set<number>();
-  for (const row of indexed) {
-    if (!Number.isFinite(row.fireAt)) {
-      await cancelReminder(ctx, row, "Reminder fireAt is invalid");
-      cancelledMalformed++;
-      continue;
-    }
-    if (row.fireAt > now) {
-      const outcome = await parkFutureFireReminder(
-        ctx,
-        row,
-        now,
-        parkedWakeAts,
-      );
-      if (outcome === "cancelled") cancelledMalformed++;
-      else if (outcome === "parked") parked++;
-      continue;
-    }
-    if ((row.nextAttemptAt ?? row.fireAt) > now) continue;
-    byId.set(row._id, row);
-  }
-  // Legacy missing-nextAttemptAt rows are due by fireAt via composite index.
-  const legacyDue = await ctx.db
-    .query("reminders")
-    .withIndex("by_status_next_fire", (q) =>
-      q
-        .eq("status", "scheduled")
-        .eq("nextAttemptAt", undefined)
-        .lte("fireAt", now),
-    )
-    .order("asc")
-    .take(limit);
-  for (const row of legacyDue) {
-    if (row.nextAttemptAt !== undefined) continue;
-    if (!Number.isFinite(row.fireAt)) {
-      await cancelReminder(ctx, row, "Reminder fireAt is invalid");
-      cancelledMalformed++;
-      continue;
-    }
-    if (row.fireAt > now) continue;
-    byId.set(row._id, row);
-  }
-  const dueAt = (row: Doc<"reminders">) => row.nextAttemptAt ?? row.fireAt;
-  return {
-    due: [...byId.values()]
-      .sort(
-        (a, b) =>
-          dueAt(a) - dueAt(b) ||
-          a.fireAt - b.fireAt ||
-          compareStrings(a._id, b._id),
-      )
-      .slice(0, limit),
-    parked,
-    cancelledMalformed,
-    parkedWakeAts,
-    scanFull: indexed.length === limit || legacyDue.length === limit,
-  };
-}
-
 async function reminderRecipientCancelReason(
   ctx: { db: MutationCtx["db"] },
   reminder: Doc<"reminders">,
@@ -573,41 +376,64 @@ function parseReminderContext(reminder: Doc<"reminders">): NotificationPayload {
     ) {
       throw new ConvexError("Reminder context is not an object");
     }
-    // Only enforce that the stored context is a JSON object here; scalar
-    // validation belongs to renderTemplateWith for keys the template actually
-    // references, so legacy rows with unreferenced extra keys still dispatch.
     return parsed as NotificationPayload;
   } catch {
     throw new ConvexError(`Reminder ${reminder._id} has invalid context`);
   }
 }
 
-async function recordReminderDispatchFailure(
+async function cancelReminder(
   ctx: { db: MutationCtx["db"] },
+  reminder: Pick<Doc<"reminders">, "_id" | "organizationId">,
+  reason: string,
+): Promise<void> {
+  await ctx.db.patch("reminders", reminder._id, {
+    status: "cancelled",
+    lastError: reason,
+    scheduledFunctionId: undefined,
+  });
+  await writeAudit(ctx, {
+    organizationId: reminder.organizationId,
+    action: "reminder.cancelled",
+    targetType: "reminder",
+    targetId: reminder._id,
+    details: reason,
+  });
+}
+
+async function recordReminderFailure(
+  ctx: ReminderWriteCtx,
   reminder: Doc<"reminders">,
   error: unknown,
   now: number,
-  wakeAts: Set<number>,
 ): Promise<void> {
   const priorAttempts = reminder.attempts ?? 0;
   const attempts = priorAttempts + 1;
   const lastError = formatReminderDispatchError(error, attempts);
-  const backoffMs = retryBackoffSeconds(priorAttempts) * 1000;
+  const backoffMs = 30_000 * 2 ** priorAttempts;
   const retryAt =
     attempts >= MAX_REMINDER_ATTEMPTS
       ? null
       : resolveFutureScheduleTime(now, now + backoffMs);
-  const dead = attempts >= MAX_REMINDER_ATTEMPTS || retryAt === null;
-  const nextAttemptAt = retryAt === null ? undefined : retryAt;
+  let dead = retryAt === null;
   await ctx.db.patch("reminders", reminder._id, {
     status: dead ? "failed" : "scheduled",
     attempts,
     lastError,
-    nextAttemptAt,
+    nextAttemptAt: retryAt ?? undefined,
+    scheduledFunctionId: undefined,
   });
-  if (!dead && nextAttemptAt !== undefined) {
-    const wakeAt = resolveSafeWakeAt(now, nextAttemptAt);
-    if (wakeAt !== null) wakeAts.add(wakeAt);
+  if (!dead && retryAt !== null) {
+    if (await scheduleReminderJob(ctx, reminder._id, retryAt, now)) {
+      // Status/attempts/error already persisted; the retry job is scheduled.
+    } else {
+      dead = true;
+      await ctx.db.patch("reminders", reminder._id, {
+        status: "failed",
+        nextAttemptAt: undefined,
+        scheduledFunctionId: undefined,
+      });
+    }
   }
   await writeAudit(ctx, {
     organizationId: reminder.organizationId,
@@ -619,48 +445,31 @@ async function recordReminderDispatchFailure(
   if (dead) console.error(`Reminder ${reminder._id} ${lastError}`);
 }
 
-async function cancelReminderAndReport(
-  ctx: { db: MutationCtx["db"] },
-  reminder: Doc<"reminders">,
-  reason: string,
-): Promise<{ status: "cancelled" }> {
-  await cancelReminder(ctx, reminder, reason);
-  return { status: "cancelled" };
-}
-
-type ReminderDispatchOutcome =
-  | { status: "dispatched"; notificationsCreated: boolean }
-  | { status: "cancelled" }
-  | { status: "failed" };
-
-async function processDueReminder(
-  ctx: { db: MutationCtx["db"] },
-  reminder: Doc<"reminders">,
-  now: number,
-  wakeAts: Set<number>,
-): Promise<ReminderDispatchOutcome> {
+export async function fireReminder(
+  ctx: MutationCtx,
+  args: { reminderId: Id<"reminders">; now?: number },
+): Promise<{
+  status: "dispatched" | "cancelled" | "failed" | "skipped";
+  notificationsCreated?: boolean;
+}> {
+  const reminder = await ctx.db.get("reminders", args.reminderId);
+  if (reminder?.status !== "scheduled") {
+    return { status: "skipped" };
+  }
+  const now = assertEpochMs(args.now ?? Date.now());
   try {
     const org = await getOrganizationById(ctx, reminder.organizationId);
     if (!org) {
-      return await cancelReminderAndReport(
-        ctx,
-        reminder,
-        "organization_not_found",
-      );
+      await cancelReminder(ctx, reminder, "organization_not_found");
+      return { status: "cancelled" };
     }
     if (org.status !== "active") {
-      return await cancelReminderAndReport(
-        ctx,
-        reminder,
-        "Organization archived",
-      );
+      await cancelReminder(ctx, reminder, "Organization archived");
+      return { status: "cancelled" };
     }
     if (now >= reminder.referenceTime) {
-      return await cancelReminderAndReport(
-        ctx,
-        reminder,
-        "Reminder reference time has passed",
-      );
+      await cancelReminder(ctx, reminder, "Reminder reference time has passed");
+      return { status: "cancelled" };
     }
     const cancelReason = await reminderRecipientCancelReason(
       ctx,
@@ -668,18 +477,19 @@ async function processDueReminder(
       now,
     );
     if (cancelReason !== null) {
-      return await cancelReminderAndReport(ctx, reminder, cancelReason);
+      await cancelReminder(ctx, reminder, cancelReason);
+      return { status: "cancelled" };
     }
-    // Quiet hours deferral to/past the reference time cancels instead.
     const settings = await getSettingsOrDefaults(ctx, reminder.organizationId);
     if (settings.quietHoursEnabled) {
       const deferred = deferPastQuietHours(now, settings, org.timeZone);
       if (deferred > now && deferred >= reminder.referenceTime) {
-        return await cancelReminderAndReport(
+        await cancelReminder(
           ctx,
           reminder,
           "Quiet-hours deferral passes reminder reference time",
         );
+        return { status: "cancelled" };
       }
     }
     const context = parseReminderContext(reminder);
@@ -702,6 +512,7 @@ async function processDueReminder(
       status: "dispatched",
       dispatchedAt: now,
       lastError: undefined,
+      scheduledFunctionId: undefined,
     });
     await writeAudit(ctx, {
       organizationId: reminder.organizationId,
@@ -715,54 +526,110 @@ async function processDueReminder(
       notificationsCreated: !enqueued.deduplicated,
     };
   } catch (error) {
-    await recordReminderDispatchFailure(ctx, reminder, error, now, wakeAts);
+    await recordReminderFailure(ctx, reminder, error, now);
     return { status: "failed" };
   }
 }
 
-/** Dispatch due reminders (default 50, max 200); stale rows cancel, 5 retries. */
-export async function dispatchDueReminders(
-  ctx: { db: MutationCtx["db"]; scheduler?: MutationCtx["scheduler"] },
-  args: { limit?: number; now?: number },
+export async function cancelRemindersForAggregate(
+  ctx: ReminderWriteCtx,
+  args: AggregateArg & { reason?: string },
+  options?: { reason?: string },
+): Promise<number> {
+  const reason = assertCancelReason(
+    options?.reason ?? args.reason ?? "Aggregate cancelled",
+  );
+  const cancellable: Array<Doc<"reminders">> = [];
+  for await (const row of ctx.db
+    .query("reminders")
+    .withIndex("by_aggregate", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .eq("aggregateType", args.aggregateType)
+        .eq("aggregateId", args.aggregateId),
+    )) {
+    if (row.status !== "scheduled") continue;
+    cancellable.push(row);
+    if (cancellable.length > MAX_UNBOUNDED_AGGREGATE_CANCEL_ROWS) {
+      throw new ConvexError(
+        `Too many reminders for aggregate cancellation (max ${MAX_UNBOUNDED_AGGREGATE_CANCEL_ROWS})`,
+      );
+    }
+  }
+  for (const row of cancellable) {
+    await ctx.db.patch("reminders", row._id, {
+      status: "cancelled",
+      lastError: reason,
+      scheduledFunctionId: undefined,
+    });
+    await cancelScheduledJob(ctx, row.scheduledFunctionId);
+  }
+  if (cancellable.length > 0) {
+    await writeAudit(ctx, {
+      organizationId: args.organizationId,
+      action: "reminders.cancelledForAggregate",
+      targetType: "reminderBatch",
+      targetId: args.aggregateId,
+      details: `cancelled=${cancellable.length} reason=${reason}`,
+    });
+  }
+  await cancelNotificationsForAggregate(
+    ctx,
+    {
+      organizationId: args.organizationId,
+      aggregateType: args.aggregateType,
+      aggregateId: args.aggregateId,
+      reason,
+    },
+    { reason },
+  );
+  return cancellable.length;
+}
+
+/** Cap-bounded (500) scheduled-only cancel; throws before writes. */
+export async function cancelScheduledRemindersForAggregate(
+  ctx: ReminderWriteCtx,
+  args: AggregateArg & { reason: string; limit?: number },
 ) {
-  const limit = resolveScanLimit(args.limit, 200, { defaultLimit: 50 });
-  const now = assertEpochMs(args.now ?? Date.now());
-  const { due, parked, cancelledMalformed, parkedWakeAts, scanFull } =
-    await loadDueReminders(ctx, now, limit);
-  let dispatched = 0;
-  let notificationsCreated = 0;
-  let failed = 0;
-  let cancelled = cancelledMalformed;
-  const wakeAts = new Set<number>(parkedWakeAts);
-  for (const reminder of due) {
-    const outcome = await processDueReminder(ctx, reminder, now, wakeAts);
-    if (outcome.status === "dispatched") {
-      dispatched++;
-      if (outcome.notificationsCreated) notificationsCreated++;
-    } else if (outcome.status === "cancelled") {
-      cancelled++;
-    } else {
-      failed++;
-    }
-  }
-  if (ctx.scheduler) {
-    for (const wakeAt of [...wakeAts].sort((a, b) => a - b)) {
-      await ctx.scheduler.runAt(
-        wakeAt,
-        internal.notify.reminders.dispatchDueReminders,
-        {},
-      );
-    }
-    const processed = dispatched + cancelled + failed;
-    if ((due.length === limit || scanFull) && (processed > 0 || parked > 0)) {
-      await ctx.scheduler.runAfter(
-        1_000,
-        internal.notify.reminders.dispatchDueReminders,
-        {},
+  const limit = resolveScanLimit(args.limit, MAX_SCHEDULED_CANCEL_LIMIT, {
+    defaultLimit: DEFAULT_SCHEDULED_CANCEL_LIMIT,
+  });
+  const reason = assertCancelReason(args.reason);
+  const cancellable: Array<Doc<"reminders">> = [];
+  for await (const row of ctx.db
+    .query("reminders")
+    .withIndex("by_aggregate", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .eq("aggregateType", args.aggregateType)
+        .eq("aggregateId", args.aggregateId),
+    )) {
+    if (row.status !== "scheduled") continue;
+    cancellable.push(row);
+    if (cancellable.length > limit) {
+      throw new ConvexError(
+        `Too many reminders for aggregate cancellation (max ${limit})`,
       );
     }
   }
-  return { dispatched, notificationsCreated, failed, cancelled };
+  for (const row of cancellable) {
+    await ctx.db.patch("reminders", row._id, {
+      status: "cancelled",
+      lastError: reason,
+      scheduledFunctionId: undefined,
+    });
+    await cancelScheduledJob(ctx, row.scheduledFunctionId);
+  }
+  if (cancellable.length > 0) {
+    await writeAudit(ctx, {
+      organizationId: args.organizationId,
+      action: "reminders.cancelledForAggregate",
+      targetType: "reminderBatch",
+      targetId: args.aggregateId,
+      details: `cancelled=${cancellable.length} reason=${reason}`,
+    });
+  }
+  return cancellable.length;
 }
 
 /** List org reminders newest-first as privacy-safe DTOs (never context). */
@@ -790,41 +657,8 @@ export async function listRemindersForOrg(
     channel: row.channel,
     status: row.status,
     attempts: row.attempts ?? 0,
-    // Defense in depth for legacy rows stored before dispatch sanitization.
     lastError:
       row.lastError === undefined ? null : sanitizeReminderError(row.lastError),
     dispatchedAt: row.dispatchedAt ?? null,
   }));
-}
-
-/** Bounded due probe; conservatively true when the window may hide due rows. */
-export async function hasDueReminders(
-  ctx: { db: QueryCtx["db"] },
-  now: number,
-): Promise<boolean> {
-  assertEpochMs(now, "now");
-  const byNext = await ctx.db
-    .query("reminders")
-    .withIndex("by_status_next_fire", (q) =>
-      q
-        .eq("status", "scheduled")
-        .gte("nextAttemptAt", -MAX_DATE_MS)
-        .lte("nextAttemptAt", now),
-    )
-    .order("asc")
-    .take(DUE_PROBE_LIMIT);
-  if (byNext.some((row) => !Number.isFinite(row.fireAt) || row.fireAt <= now)) {
-    return true;
-  }
-  if (byNext.length === DUE_PROBE_LIMIT) return true;
-  const legacyDue = await ctx.db
-    .query("reminders")
-    .withIndex("by_status_next_fire", (q) =>
-      q
-        .eq("status", "scheduled")
-        .eq("nextAttemptAt", undefined)
-        .lte("fireAt", now),
-    )
-    .take(1);
-  return legacyDue.length > 0;
 }

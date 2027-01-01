@@ -1,6 +1,5 @@
 // Notify org settings endpoints (thin wrappers over service).
 import { v } from "convex/values";
-import { internalMutation } from "../_generated/server";
 import {
   authzMutation,
   authzQuery,
@@ -9,7 +8,6 @@ import {
   requireStaffTier,
 } from "../lib/authz";
 import {
-  continueQuietDeferredRecompute as continueQuietDeferredRecomputeService,
   getNotificationSettingsForOrg,
   upsertNotificationSettingsForOrg,
 } from "./service/settings";
@@ -27,16 +25,6 @@ export const getNotificationSettings = authzQuery({
     requireStaffTier(ctx.actor);
     return await getNotificationSettingsForOrg(ctx, org._id);
   },
-});
-
-export const continueQuietDeferredRecompute = internalMutation({
-  args: {
-    organizationId: v.id("organizations"),
-    cursor: v.string(),
-    generation: v.optional(v.number()),
-  },
-  handler: async (ctx, args) =>
-    await continueQuietDeferredRecomputeService(ctx, args),
 });
 
 export const upsertNotificationSettings = authzMutation({

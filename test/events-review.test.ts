@@ -379,9 +379,8 @@ describe("events review regressions", () => {
     expect(
       (await remindersByBooking()).some((r) => r.status === "scheduled"),
     ).toBe(true);
-    const notification = await ctx.t.mutation(
-      internal.notify.queue.enqueueNotificationInternal,
-      {
+    const notification = await ctx.t.run(async (c) => ({
+      notificationId: await c.db.insert("notifications", {
         organizationId,
         recipientProfileId: harleyId,
         channel: "email",
@@ -389,13 +388,19 @@ describe("events review regressions", () => {
         eventType: "occurrence.cancelled",
         aggregateType: "occurrence",
         aggregateId: occurrenceId,
-        payload: {
+        subject: "Occurrence cancelled",
+        body: "The occurrence was cancelled.",
+        payload: JSON.stringify({
           eventTypeName: "Complete Workshop",
           startsAt: new Date(start).toISOString(),
-        },
+        }),
+        status: "pending",
         idempotencyKey: "complete-stale-notification",
-      },
-    );
+        fireAt: start,
+        nextAttemptAt: start,
+        attempts: 0,
+      }),
+    }));
 
     await ctx.tMaker.mutation(api.events.occurrences.completeOccurrence, {
       organizationId,
@@ -415,10 +420,14 @@ describe("events review regressions", () => {
     const countBefore = (
       await ctx.t.run((c) => c.db.query("notifications").collect())
     ).length;
-    await ctx.t.mutation(internal.notify.reminders.dispatchDueReminders, {
-      now: start - 30 * 60_000,
-      limit: 50,
-    });
+    for (const reminder of remindersAfter) {
+      expect(
+        await ctx.t.mutation(internal.notify.reminders.fireReminder, {
+          reminderId: reminder._id,
+          now: start - 30 * 60_000,
+        }),
+      ).toEqual({ status: "skipped" });
+    }
     expect(
       (await ctx.t.run((c) => c.db.query("notifications").collect())).length,
     ).toBe(countBefore);

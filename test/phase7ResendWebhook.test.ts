@@ -545,10 +545,11 @@ describe("Phase 7 Resend delivery-event webhook", () => {
 
     await resetPending(ctx, notifId);
     expect(
-      await ctx.t.mutation(internal.notify.queue.deliverDueNotifications, {
+      await ctx.t.mutation(internal.notify.queue.sendScheduledNotification, {
+        notificationId: notifId,
         now: Date.now(),
       }),
-    ).toMatchObject({ processed: 1, sent: 1 });
+    ).toEqual({ status: "sent" });
     const delivery = (await delRowsFor(ctx, notifId)).find(
       (r) => r.providerMessageId !== undefined,
     );
@@ -644,10 +645,11 @@ describe("Phase 7 Resend delivery-event webhook", () => {
     await resetPending(ctx, notifId);
     const now = Date.now();
     expect(
-      await ctx.t.mutation(internal.notify.queue.deliverDueNotifications, {
+      await ctx.t.mutation(internal.notify.queue.sendScheduledNotification, {
+        notificationId: notifId,
         now,
       }),
-    ).toMatchObject({ sent: 1 });
+    ).toEqual({ status: "sent" });
     const secondId = await insertNotification(ctx, {
       organizationId: orgId,
       subject: "Second notification",
@@ -665,10 +667,11 @@ describe("Phase 7 Resend delivery-event webhook", () => {
       attempts: 0,
     });
     expect(
-      await ctx.t.mutation(internal.notify.queue.deliverDueNotifications, {
+      await ctx.t.mutation(internal.notify.queue.sendScheduledNotification, {
+        notificationId: secondId,
         now: now + 1,
       }),
-    ).toMatchObject({ sent: 1 });
+    ).toEqual({ status: "sent" });
 
     const providerIds = (
       await Promise.all([delRowsFor(ctx, notifId), delRowsFor(ctx, secondId)])

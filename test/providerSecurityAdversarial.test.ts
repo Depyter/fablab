@@ -1,8 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  PermanentProviderError,
-  sanitizeProviderErrorMessage,
-} from "../convex/lib/providers/errors";
+import { sanitizeProviderErrorMessage } from "../convex/lib/providers/errors";
 import {
   ModerationRequestError,
   moderateInputs,
@@ -137,7 +134,8 @@ describe("OpenAI provider error sanitization", () => {
       ],
       [
         "spoofed ProviderError",
-        new PermanentProviderError(SECRET, {
+        Object.assign(new Error(SECRET), {
+          name: "ProviderError",
           provider: "openai",
           status: 400,
           cause: new Error(SECRET),

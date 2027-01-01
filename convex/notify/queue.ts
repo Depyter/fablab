@@ -1,6 +1,5 @@
 // Notify queue/log endpoints and internal workers (thin wrappers over service).
 import { v } from "convex/values";
-import { internal } from "../_generated/api";
 import { internalMutation } from "../_generated/server";
 import {
   authzQuery,
@@ -9,14 +8,12 @@ import {
   requireStaffTier,
 } from "../lib/authz";
 import {
-  cancelNotificationsForAggregateBatch as cancelAggregateBatchService,
   cancelNotificationsForAggregate,
-  deliverDueNotifications as deliverDueNotificationsService,
   enqueueNotification,
   listMyNotificationsForOrg,
   listNotificationDeliveriesForOrg,
   listNotificationsForOrg,
-  reconcileProviderNotificationStatuses as reconcileProviderNotificationStatusesService,
+  sendScheduledNotification as sendScheduledNotificationService,
 } from "./service/queue";
 
 export {
@@ -37,17 +34,6 @@ const notificationStatusArg = v.union(
   v.literal("cancelled"),
 );
 
-export const cancelNotificationsForAggregateBatch = internalMutation({
-  args: {
-    organizationId: v.id("organizations"),
-    aggregateType: v.string(),
-    aggregateId: v.string(),
-    reason: v.string(),
-    cursor: v.optional(v.union(v.string(), v.null())),
-  },
-  handler: async (ctx, args) => await cancelAggregateBatchService(ctx, args),
-});
-
 export const enqueueNotificationInternal = internalMutation({
   args: {
     organizationId: v.id("organizations"),
@@ -64,38 +50,13 @@ export const enqueueNotificationInternal = internalMutation({
   handler: async (ctx, args) => await enqueueNotification(ctx, args),
 });
 
-export const deliverDueNotifications = internalMutation({
+export const sendScheduledNotification = internalMutation({
   args: {
-    limit: v.optional(v.number()),
+    notificationId: v.id("notifications"),
     now: v.optional(v.number()),
   },
-  handler: async (ctx, args) => await deliverDueNotificationsService(ctx, args),
-});
-
-export const reconcileProviderStatuses = internalMutation({
-  args: {
-    now: v.optional(v.number()),
-    limit: v.optional(v.number()),
-    cursor: v.optional(v.union(v.string(), v.null())),
-  },
-  handler: async (ctx, args) => {
-    const result = await reconcileProviderNotificationStatusesService(
-      ctx,
-      args,
-    );
-    if (result.hasMore && result.nextCursor !== null) {
-      await ctx.scheduler.runAfter(
-        0,
-        internal.notify.queue.reconcileProviderStatuses,
-        {
-          ...(args.now !== undefined ? { now: args.now } : {}),
-          ...(args.limit !== undefined ? { limit: args.limit } : {}),
-          cursor: result.nextCursor,
-        },
-      );
-    }
-    return result;
-  },
+  handler: async (ctx, args) =>
+    await sendScheduledNotificationService(ctx, args),
 });
 
 export const listNotifications = authzQuery({

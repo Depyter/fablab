@@ -2,23 +2,26 @@ import type { EmailEvent, EmailId } from "@convex-dev/resend";
 import { describe, expect, test, vi } from "vitest";
 import { internal } from "../convex/_generated/api";
 import type { Doc, Id, TableNames } from "../convex/_generated/dataModel";
-import type {
-  ResendComponentAdapter,
-  ResendEmailMessage,
-} from "../convex/lib/providers/resend";
 import {
   buildResendProviderIdempotencyKey,
+  cancelNotificationsForAggregate,
   cancelPendingNotificationsForAggregate,
+  cancelRemindersForAggregate,
   cancelScheduledRemindersForAggregate,
-  deliverDueNotifications,
-  dispatchDueReminders,
   enqueueNotification,
+  fireReminder,
   formatReminderDispatchError,
   listRemindersForOrg,
   scheduleReminders,
   sendAnnouncementForOrg,
+  sendScheduledNotification,
 } from "../convex/notify/service";
 import { idempotencyKey as buildSharedIdempotencyKey } from "../shared/notifications";
+import {
+  applyQuietHoursZoned,
+  wallPartsAt,
+  wallTimeToEpoch,
+} from "../shared/zonedTime";
 import {
   addMember,
   createExtraUser,
@@ -26,7 +29,7 @@ import {
   insertNotification,
   insertOrg,
 } from "./fixtures";
-import { setupUsers, type TestSetup } from "./helper";
+import { setupUsers, type TestSetup, withFakeClock } from "./helper";
 
 type NotifStatus = Doc<"notifications">["status"];
 type RemStatus = Doc<"reminders">["status"];
@@ -234,65 +237,49 @@ describe("notify tenant adversarial fixes", () => {
     const orgB = await mkOrg(ctx, "Tenant Key Org B", "tenant-key-b");
     const now = BASE_TIME;
     const rawKey = "shared-raw-key";
-    const pendingFor = (org: OrgId, aggregateId: string) =>
-      mkNotif(ctx, org, "pending", "booking.created", rawKey, {
-        aggregateType: "booking",
-        aggregateId,
-        now,
-      });
-    const notifA = await pendingFor(orgA, "agg-a");
-    const notifB = await pendingFor(orgB, "agg-b");
-    const keyFor = (
-      organizationId: OrgId,
-      notificationId: Id<"notifications">,
-    ) =>
-      buildResendProviderIdempotencyKey({
-        organizationId,
-        notificationId,
-        idempotencyKey: rawKey,
-      });
+    const send = (org: OrgId, key: string) =>
+      ctx.t.run((c) =>
+        enqueueNotification(c, {
+          organizationId: org,
+          recipientProfileId: ctx.makerId,
+          channel: "email",
+          templateKey: "booking.created",
+          eventType: "booking.created",
+          payload: {
+            bookingTitle: "Tenant key",
+            participantName: "Maker",
+            totalCents: 0,
+            kind: "service_job",
+          },
+          idempotencyKey: key,
+          now,
+        }),
+      );
+    const notifA = await send(orgA, rawKey);
+    const notifB = await send(orgB, rawKey);
+    expect(notifA.deduplicated).toBe(false);
+    expect(notifB.deduplicated).toBe(false);
+    expect(notifA.notificationId).not.toBe(notifB.notificationId);
 
-    const captured: ResendEmailMessage[] = [];
-    let failTransient = true;
-    const adapter: ResendComponentAdapter = {
-      sender: {
-        sendEmail: async (msg) => {
-          captured.push(msg);
-          if (failTransient)
-            throw Object.assign(new Error("upstream timeout"), { status: 503 });
-          return `re_tenant_${captured.length}`;
-        },
-      },
-      statusReader: { status: async () => null },
-    };
-
-    expect(
-      await ctx.t.run((c) =>
-        deliverDueNotifications(c, { now, limit: 10 }, { resend: adapter }),
-      ),
-    ).toMatchObject({ processed: 2, sent: 0, retried: 2 });
-    expect(captured).toHaveLength(2);
-    const firstKeys = captured.map((m) => m.idempotencyKey);
-    expect(firstKeys[0]).not.toBe(firstKeys[1]);
-    expect(firstKeys).not.toContain(rawKey);
-    expect(firstKeys[0]).toBe(keyFor(orgA, notifA));
-    expect(firstKeys[1]).toBe(keyFor(orgB, notifB));
-    for (const key of firstKeys) expect(key).toMatch(/^[0-9a-f]{32}$/);
-
-    failTransient = false;
-    expect(
-      await ctx.t.run((c) =>
-        deliverDueNotifications(
-          c,
-          { now: now + 30_000, limit: 10 },
-          { resend: adapter },
-        ),
-      ),
-    ).toMatchObject({ processed: 2, sent: 2, retried: 0 });
-    expect(captured).toHaveLength(4);
-    expect(captured[2]?.idempotencyKey).toBe(firstKeys[0]);
-    expect(captured[3]?.idempotencyKey).toBe(firstKeys[1]);
-    for (const id of [notifA, notifB]) {
+    const deliveriesFor = (id: Id<"notifications">) =>
+      ctx.t.run((c) =>
+        c.db
+          .query("notificationDeliveries")
+          .withIndex("by_notification", (q) => q.eq("notificationId", id))
+          .first(),
+      );
+    const [delA, delB] = await Promise.all([
+      deliveriesFor(notifA.notificationId),
+      deliveriesFor(notifB.notificationId),
+    ]);
+    expect(delA).toMatchObject({ provider: "resend", status: "sent" });
+    expect(delB).toMatchObject({ provider: "resend", status: "sent" });
+    expect(delA?.providerMessageId).toBeTruthy();
+    expect(delB?.providerMessageId).toBeTruthy();
+    // Distinct provider emails prove the tenant-namespaced idempotency keys
+    // did not collide at the component even though the raw key is identical.
+    expect(delA?.providerMessageId).not.toBe(delB?.providerMessageId);
+    for (const id of [notifA.notificationId, notifB.notificationId]) {
       const row = await doc(ctx, "notifications", id);
       expect(row?.status).toBe("sent");
       expect(row?.idempotencyKey).toBe(rawKey);
@@ -463,22 +450,17 @@ describe("notify tenant adversarial fixes", () => {
     const errorSpy = vi
       .spyOn(console, "error")
       .mockImplementation(() => undefined);
-    let result: Awaited<ReturnType<typeof dispatchDueReminders>>;
+    let result: Awaited<ReturnType<typeof fireReminder>>;
     let logged = "";
     try {
       result = await ctx.t.run((c) =>
-        dispatchDueReminders(c, { now, limit: 10 }),
+        fireReminder(c, { reminderId: remId, now }),
       );
       logged = errorSpy.mock.calls.map((call) => call.join(" ")).join("\n");
     } finally {
       errorSpy.mockRestore();
     }
-    expect(result).toEqual({
-      dispatched: 0,
-      notificationsCreated: 0,
-      failed: 1,
-      cancelled: 0,
-    });
+    expect(result).toEqual({ status: "failed" });
 
     const stored = await doc(ctx, "reminders", remId);
     expect(stored).toMatchObject({ status: "failed", attempts: 5 });
@@ -606,6 +588,29 @@ describe("notify tenant adversarial fixes", () => {
     expect(await aud(ctx)).toHaveLength(0);
   });
 
+  test("aggregate cancellation scans >100 reminders and notifications in one mutation", async () => {
+    const ctx = await setupUsers();
+    const orgA = await insertOrg(ctx, "Bulk Cancel Org", "bulk-cancel-org");
+    await rBatch(ctx, orgA, "agg-bulk", "scheduled", "bulk-rem", 150);
+    await nBatch(ctx, orgA, "agg-bulk", "pending", "bulk-notif", 150);
+    expect(
+      await ctx.t.run((c) =>
+        cancelRemindersForAggregate(c, {
+          organizationId: orgA,
+          aggregateType: "booking",
+          aggregateId: "agg-bulk",
+          reason: "Bulk cancelled",
+        }),
+      ),
+    ).toBe(150);
+    const reminders = await rAgg(ctx, orgA, "agg-bulk");
+    expect(reminders).toHaveLength(150);
+    expect(reminders.every((row) => row.status === "cancelled")).toBe(true);
+    const notifications = await nAgg(ctx, orgA, "agg-bulk");
+    expect(notifications).toHaveLength(150);
+    expect(notifications.every((row) => row.status === "cancelled")).toBe(true);
+  });
+
   test("corrupt reminder aggregate ids fail closed by cancelling without dispatching", async () => {
     const ctx = await setupUsers();
     const org = await mkOrg(
@@ -625,16 +630,14 @@ describe("notify tenant adversarial fixes", () => {
         ),
       ),
     );
-    expect(
-      await ctx.t.run((c) =>
-        dispatchDueReminders(c, { now: BASE_TIME, limit: 10 }),
+    const results = await ctx.t.run((c) =>
+      Promise.all(
+        reminderIds.map((reminderId) =>
+          fireReminder(c, { reminderId, now: BASE_TIME }),
+        ),
       ),
-    ).toEqual({
-      dispatched: 0,
-      notificationsCreated: 0,
-      failed: 0,
-      cancelled: 2,
-    });
+    );
+    expect(results).toEqual([{ status: "cancelled" }, { status: "cancelled" }]);
     for (const id of reminderIds) {
       const row = await doc(ctx, "reminders", id);
       expect(row).toMatchObject({
@@ -728,7 +731,7 @@ describe("notify tenant adversarial fixes", () => {
     expect(await aud(ctx)).toHaveLength(0);
   });
 
-  test("dispatchDueReminders cancels deleted-organization reminders immediately without retrying", async () => {
+  test("fireReminder cancels deleted-organization reminders immediately without retrying", async () => {
     const ctx = await setupUsers();
     const orgId = await mkOrg(ctx, "Deleted Org", "deleted-org-reminder");
     const now = BASE_TIME;
@@ -745,13 +748,8 @@ describe("notify tenant adversarial fixes", () => {
       return id;
     });
     expect(
-      await ctx.t.run((c) => dispatchDueReminders(c, { now, limit: 10 })),
-    ).toEqual({
-      dispatched: 0,
-      notificationsCreated: 0,
-      failed: 0,
-      cancelled: 1,
-    });
+      await ctx.t.run((c) => fireReminder(c, { reminderId: remId, now })),
+    ).toEqual({ status: "cancelled" });
     expect(await doc(ctx, "reminders", remId)).toMatchObject({
       status: "cancelled",
       lastError: "organization_not_found",
@@ -759,218 +757,366 @@ describe("notify tenant adversarial fixes", () => {
     });
   });
 
-  test("event-driven scheduler wake-ups coalesce for enqueue, retry, reminders, and announcements", async () => {
+  test("scheduled notifications, announcements, and reminders use native runAt/cancel jobs", async () => {
     const ctx = await setupUsers();
     const orgId = await mkOrg(ctx, "Schedule Org", "schedule-org");
-    const now = BASE_TIME;
-    const makeSchedulerSpy = () => {
-      const runAt: Array<{ ts: number; fn: unknown }> = [];
-      const runAfter: Array<{ delay: number; fn: unknown }> = [];
+    const wrapScheduler = (c: MutCtx) => {
+      const runAt: Array<{ ts: number; jobId: Id<"_scheduled_functions"> }> =
+        [];
+      const cancelled: Array<Id<"_scheduled_functions">> = [];
       const scheduler = {
-        runAt: async (ts: number, fn: unknown) => {
-          runAt.push({ ts, fn });
-          return "sched_at" as Id<"_scheduled_functions">;
+        runAt: async (
+          ts: number,
+          fn: Parameters<MutCtx["scheduler"]["runAt"]>[1],
+          args: Parameters<MutCtx["scheduler"]["runAt"]>[2],
+        ) => {
+          const jobId = await c.scheduler.runAt(ts, fn, args);
+          runAt.push({ ts, jobId });
+          return jobId;
         },
-        runAfter: async (delay: number, fn: unknown) => {
-          runAfter.push({ delay, fn });
-          return "sched_after" as Id<"_scheduled_functions">;
+        runAfter: (
+          delay: number,
+          fn: Parameters<MutCtx["scheduler"]["runAfter"]>[1],
+          args: Parameters<MutCtx["scheduler"]["runAfter"]>[2],
+        ) => c.scheduler.runAfter(delay, fn, args),
+        cancel: async (jobId: Id<"_scheduled_functions">) => {
+          cancelled.push(jobId);
+          await c.scheduler.cancel(jobId);
         },
-        cancel: async () => undefined,
       } as unknown as MutCtx["scheduler"];
-      return { scheduler, runAt, runAfter };
+      return { scheduler, runAt, cancelled };
     };
 
-    const enqueueSpy = makeSchedulerSpy();
-    await ctx.t.run(async (c) => {
-      const withSpy = { ...c, scheduler: enqueueSpy.scheduler };
-      const base = {
-        organizationId: orgId,
-        recipientProfileId: ctx.makerId,
-        channel: "inApp" as const,
-        templateKey: "booking.created",
-        eventType: "booking.created",
-        payload: {
-          bookingTitle: "Wake Test",
-          participantName: "Maker",
-          totalCents: 0,
-        },
-        now,
-      };
-      expect(
-        (
-          await enqueueNotification(withSpy, {
-            ...base,
-            idempotencyKey: "wake-enqueue-1",
-          })
-        ).deduplicated,
-      ).toBe(false);
-      expect(
-        (
-          await enqueueNotification(withSpy, {
-            ...base,
-            idempotencyKey: "wake-enqueue-1",
-          })
-        ).deduplicated,
-      ).toBe(true);
-      await enqueueNotification(withSpy, {
-        ...base,
-        idempotencyKey: "wake-enqueue-skip",
-        skipSchedule: true,
-      });
-    });
-    expect(enqueueSpy.runAt).toHaveLength(1);
-    expect(enqueueSpy.runAt[0]?.ts).toBe(now + 1_000);
-
-    for (const k of ["wake-retry-1", "wake-retry-2"]) {
-      await mkNotif(ctx, orgId, "pending", "booking.created", k, {
-        now: now - 1_000,
-      });
-    }
-    const retrySpy = makeSchedulerSpy();
-    const failingAdapter: ResendComponentAdapter = {
-      sender: {
-        sendEmail: async () => {
-          throw Object.assign(new Error("upstream 503"), { status: 503 });
-        },
+    const day = wallPartsAt(BASE_TIME, "Asia/Manila");
+    const quietAt = wallTimeToEpoch(
+      {
+        year: day.year,
+        month: day.month,
+        day: day.day,
+        hour: 23,
+        minute: 30,
+        second: 0,
       },
-      statusReader: { status: async () => null },
-    };
-    const retryResult = await ctx.t.run((c) =>
-      deliverDueNotifications(
-        { ...c, scheduler: retrySpy.scheduler },
-        { now, limit: 10 },
-        { resend: failingAdapter },
-      ),
-    );
-    expect(retryResult.retried).toBe(2);
-    expect(retrySpy.runAt).toHaveLength(1);
-    expect(retrySpy.runAt[0]?.ts).toBe(now + 30_000);
-
-    const secondProfileId = (
-      await createExtraUser(
-        ctx,
-        "wake-announce-user-2",
-        "Second Member",
-        "second@example.com",
-      )
-    ).id;
-    await addMember(ctx, orgId, secondProfileId);
-    const eventTypeId = await insertEventType(ctx.t, {
-      organizationId: orgId,
-      name: "Announcement Wake Event",
-      slug: "announcement-wake-event",
-      description: "Test",
-      timeZone: "UTC",
-      durationMinutes: 60,
-      capacity: 10,
-      visibility: "public",
-      status: "active",
+      "Asia/Manila",
+      { onGap: "shift-forward" },
+    ).epochMs;
+    const quietEnd = applyQuietHoursZoned(quietAt, {
+      startMinuteOfDay: 22 * 60,
+      endMinuteOfDay: 7 * 60,
+      timeZone: "Asia/Manila",
     });
-    const occId = await ctx.t.run(async (c) => {
-      const eventSeriesId = await c.db.insert("eventSeries", {
+    await withFakeClock(quietAt, async () => {
+      // Direct in-app delivery happens inline with no scheduler wake.
+      const linked = await ctx.t.run(async (c) => {
+        const wrapped = wrapScheduler(c);
+        const enqueued = await enqueueNotification(
+          { ...c, scheduler: wrapped.scheduler } as MutCtx,
+          {
+            organizationId: orgId,
+            recipientProfileId: ctx.makerId,
+            channel: "inApp",
+            templateKey: "booking.created",
+            eventType: "booking.created",
+            payload: {
+              bookingTitle: "Immediate",
+              participantName: "Maker",
+              totalCents: 0,
+              kind: "service_job",
+            },
+            idempotencyKey: "wake-immediate-1",
+            now: BASE_TIME,
+          },
+        );
+        return {
+          notificationId: enqueued.notificationId,
+          scheduled: wrapped.runAt,
+        };
+      });
+      expect(linked.scheduled).toEqual([]);
+      expect(
+        (await doc(ctx, "notifications", linked.notificationId))?.status,
+      ).toBe("sent");
+
+      // Quiet-hours deferral stores one native scheduled job per notification.
+      await ctx.t.run((c) =>
+        c.db.insert("notificationSettings", {
+          organizationId: orgId,
+          quietHoursEnabled: true,
+          quietHoursStartMinute: 22 * 60,
+          quietHoursEndMinute: 7 * 60,
+          reminderOffsetsMinutes: [60],
+        }),
+      );
+      const deferred = await ctx.t.run(async (c) => {
+        const wrapped = wrapScheduler(c);
+        const enqueued = await enqueueNotification(
+          { ...c, scheduler: wrapped.scheduler } as MutCtx,
+          {
+            organizationId: orgId,
+            recipientProfileId: ctx.makerId,
+            channel: "inApp",
+            templateKey: "booking.created",
+            eventType: "booking.created",
+            aggregateType: "booking",
+            aggregateId: "agg-quiet-wake",
+            payload: {
+              bookingTitle: "Deferred",
+              participantName: "Maker",
+              totalCents: 0,
+              kind: "service_job",
+            },
+            idempotencyKey: "wake-deferred-1",
+            now: quietAt,
+          },
+        );
+        const row = await c.db.get("notifications", enqueued.notificationId);
+        return {
+          notificationId: enqueued.notificationId,
+          scheduled: wrapped.runAt,
+          row,
+        };
+      });
+      expect(deferred.scheduled).toHaveLength(1);
+      expect(deferred.scheduled[0]?.ts).toBe(quietEnd);
+      expect(deferred.row).toMatchObject({
+        status: "pending",
+        fireAt: quietEnd,
+        nextAttemptAt: quietEnd,
+        scheduledFunctionId: deferred.scheduled[0]?.jobId,
+      });
+
+      // Early delivery reschedule cancels the previous job before replacing it.
+      const rescheduled = await ctx.t.run(async (c) => {
+        const wrapped = wrapScheduler(c);
+        const result = await sendScheduledNotification(
+          { ...c, scheduler: wrapped.scheduler } as MutCtx,
+          { notificationId: deferred.notificationId, now: quietAt + 1000 },
+        );
+        const row = await c.db.get("notifications", deferred.notificationId);
+        return {
+          result,
+          row,
+          runAt: wrapped.runAt,
+          cancelled: wrapped.cancelled,
+        };
+      });
+      expect(rescheduled.result).toEqual({ status: "scheduled" });
+      expect(rescheduled.cancelled).toEqual([deferred.scheduled[0]?.jobId]);
+      expect(rescheduled.runAt).toHaveLength(1);
+      expect(rescheduled.runAt[0]?.ts).toBe(quietEnd);
+      expect(rescheduled.row).toMatchObject({
+        status: "pending",
+        scheduledFunctionId: rescheduled.runAt[0]?.jobId,
+      });
+
+      // Aggregate cancellation cancels the native scheduled job.
+      const cancelledNotifications = await ctx.t.run(async (c) => {
+        const wrapped = wrapScheduler(c);
+        const count = await cancelNotificationsForAggregate(
+          { ...c, scheduler: wrapped.scheduler } as MutCtx,
+          {
+            organizationId: orgId,
+            aggregateType: "booking",
+            aggregateId: "agg-quiet-wake",
+            reason: "cancelled",
+          },
+        );
+        return { count, cancelled: wrapped.cancelled };
+      });
+      expect(cancelledNotifications.count).toBe(1);
+      expect(cancelledNotifications.cancelled).toEqual([
+        rescheduled.runAt[0]?.jobId,
+      ]);
+      const cancelledNotification = await doc(
+        ctx,
+        "notifications",
+        deferred.notificationId,
+      );
+      expect(cancelledNotification?.status).toBe("cancelled");
+      expect(cancelledNotification?.scheduledFunctionId).toBeUndefined();
+
+      // Announcements defer per recipient under quiet hours.
+      const secondProfileId = (
+        await createExtraUser(
+          ctx,
+          "wake-announce-user-2",
+          "Second Member",
+          "delivered+second@resend.dev",
+        )
+      ).id;
+      await addMember(ctx, orgId, secondProfileId);
+      const eventTypeId = await insertEventType(ctx.t, {
         organizationId: orgId,
-        eventTypeId,
-        firstStartTime: now + 86_400_000,
-        firstEndTime: now + 90_000_000,
+        name: "Announcement Wake Event",
+        slug: "announcement-wake-event",
+        description: "Test",
+        timeZone: "Asia/Manila",
+        durationMinutes: 60,
+        capacity: 10,
+        visibility: "public",
         status: "active",
       });
-      const id = await c.db.insert("occurrences", {
-        organizationId: orgId,
-        eventSeriesId,
-        eventTypeId,
-        startsAt: now + 86_400_000,
-        endsAt: now + 90_000_000,
-        status: "scheduled",
-        capacity: 10,
-        registeredCount: 2,
-        resourceIds: [],
-        materialIds: [],
-      });
-      for (const participantProfileId of [ctx.makerId, secondProfileId]) {
-        await c.db.insert("registrations", {
+      const occId = await ctx.t.run(async (c) => {
+        const eventSeriesId = await c.db.insert("eventSeries", {
           organizationId: orgId,
-          occurrenceId: id,
           eventTypeId,
-          participantProfileId,
-          status: "registered",
+          firstStartTime: quietAt + 2 * 86_400_000,
+          firstEndTime: quietAt + 2 * 86_400_000 + 3_600_000,
+          status: "active",
         });
+        const id = await c.db.insert("occurrences", {
+          organizationId: orgId,
+          eventSeriesId,
+          eventTypeId,
+          startsAt: quietAt + 2 * 86_400_000,
+          endsAt: quietAt + 2 * 86_400_000 + 3_600_000,
+          status: "scheduled",
+          capacity: 10,
+          registeredCount: 2,
+          resourceIds: [],
+          materialIds: [],
+        });
+        for (const participantProfileId of [ctx.makerId, secondProfileId]) {
+          await c.db.insert("registrations", {
+            organizationId: orgId,
+            occurrenceId: id,
+            eventTypeId,
+            participantProfileId,
+            status: "registered",
+          });
+        }
+        return id;
+      });
+      const announce = await ctx.t.run(async (c) => {
+        const wrapped = wrapScheduler(c);
+        const result = await sendAnnouncementForOrg(
+          { ...c, scheduler: wrapped.scheduler } as MutCtx,
+          {
+            organizationId: orgId,
+            occurrenceId: occId,
+            actorProfileId: ctx.makerId,
+            title: "Heads up",
+            message: "Room moved",
+          },
+        );
+        return { result, runAt: wrapped.runAt };
+      });
+      expect(announce.result.recipientCount).toBe(2);
+      expect(announce.runAt.map((call) => call.ts)).toEqual([
+        quietEnd,
+        quietEnd,
+      ]);
+
+      // Reminder scheduling stores one native job per reminder at exact fireAt.
+      await ctx.t.run(async (c) => {
+        const row = await c.db
+          .query("notificationSettings")
+          .withIndex("by_org", (q) => q.eq("organizationId", orgId))
+          .first();
+        if (!row) throw new Error("notification settings missing");
+        await c.db.patch("notificationSettings", row._id, {
+          quietHoursEnabled: false,
+          reminderOffsetsMinutes: [60, 1440],
+        });
+      });
+      const remRef = quietAt + 3 * 86_400_000;
+      const scheduledReminders = await ctx.t.run(async (c) => {
+        const wrapped = wrapScheduler(c);
+        const result = await scheduleReminders(
+          { ...c, scheduler: wrapped.scheduler } as MutCtx,
+          {
+            organizationId: orgId,
+            recipientProfileId: ctx.makerId,
+            aggregateType: "booking",
+            aggregateId: "agg-wake-rem",
+            reminderKey: "booking.upcoming",
+            referenceTime: remRef,
+            context: { bookingTitle: "Wake", participantName: "Maker" },
+            now: quietAt,
+          },
+        );
+        const rows = await c.db
+          .query("reminders")
+          .withIndex("by_aggregate", (q) =>
+            q
+              .eq("organizationId", orgId)
+              .eq("aggregateType", "booking")
+              .eq("aggregateId", "agg-wake-rem"),
+          )
+          .collect();
+        return { result, runAt: wrapped.runAt, rows };
+      });
+      expect(scheduledReminders.result.scheduled).toBe(2);
+      expect(
+        scheduledReminders.runAt.map((call) => call.ts).sort((a, b) => a - b),
+      ).toEqual([remRef - 1440 * 60_000, remRef - 60 * 60_000]);
+      for (const row of scheduledReminders.rows) {
+        expect(row.scheduledFunctionId).toBeDefined();
+        expect(
+          scheduledReminders.runAt.some(
+            (call) => call.jobId === row.scheduledFunctionId,
+          ),
+        ).toBe(true);
       }
-      return id;
-    });
-    const announceSpy = makeSchedulerSpy();
-    const beforeAnnounce = Date.now();
-    const announceResult = await ctx.t.run((c) =>
-      sendAnnouncementForOrg(
-        { ...c, scheduler: announceSpy.scheduler },
-        {
-          organizationId: orgId,
-          occurrenceId: occId,
-          actorProfileId: ctx.makerId,
-          title: "Heads up",
-          message: "Room moved",
-        },
-      ),
-    );
-    expect(announceResult.recipientCount).toBe(2);
-    expect(announceSpy.runAt).toHaveLength(1);
-    expect(announceSpy.runAt[0]?.ts).toBeGreaterThanOrEqual(
-      beforeAnnounce + 1_000,
-    );
 
-    await ctx.t.run((c) =>
-      c.db.insert("notificationSettings", {
-        organizationId: orgId,
-        quietHoursEnabled: false,
-        quietHoursStartMinute: 22 * 60,
-        quietHoursEndMinute: 7 * 60,
-        reminderOffsetsMinutes: [60, 1440],
-      }),
-    );
-    const schedRemSpy = makeSchedulerSpy();
-    const refTime = now + 2 * 86_400_000;
-    const schedResult = await ctx.t.run((c) =>
-      scheduleReminders(
-        { ...c, scheduler: schedRemSpy.scheduler },
-        {
-          organizationId: orgId,
-          recipientProfileId: ctx.makerId,
-          aggregateType: "custom",
-          aggregateId: "agg-wake-1",
-          reminderKey: "custom.upcoming",
-          referenceTime: refTime,
-          context: { title: "Wake" },
-          now,
-        },
-      ),
-    );
-    expect(schedResult.scheduled).toBe(2);
-    expect(schedRemSpy.runAt.map((call) => call.ts).sort()).toEqual([
-      refTime - 1440 * 60_000,
-      refTime - 60 * 60_000,
-    ]);
+      // Aggregate reminder cancellation cancels every stored native job.
+      const cancelledReminders = await ctx.t.run(async (c) => {
+        const wrapped = wrapScheduler(c);
+        const count = await cancelRemindersForAggregate(
+          { ...c, scheduler: wrapped.scheduler } as MutCtx,
+          {
+            organizationId: orgId,
+            aggregateType: "booking",
+            aggregateId: "agg-wake-rem",
+            reason: "Booking cancelled",
+          },
+        );
+        return { count, cancelled: wrapped.cancelled };
+      });
+      expect(cancelledReminders.count).toBe(2);
+      expect(
+        cancelledReminders.cancelled.sort((a, b) =>
+          String(a).localeCompare(String(b)),
+        ),
+      ).toEqual(
+        scheduledReminders.runAt
+          .map((call) => call.jobId)
+          .sort((a, b) => String(a).localeCompare(String(b))),
+      );
 
-    await ctx.t.run(async (c) => {
-      for (const s of ["a", "b"]) {
-        await mkRem(c, orgId, ctx.makerId, {
+      // Malformed reminder contexts schedule a native backoff retry job.
+      const malformed = await ctx.t.run(async (c) => {
+        const reminderId = await mkRem(c, orgId, ctx.makerId, {
           aggregateType: "custom",
-          aggregateId: `bad-${s}`,
+          aggregateId: "bad-rem",
           reminderKey: "custom.upcoming",
-          fireAt: now - 1_000,
-          idempotencyKey: `wake-bad-rem-${s}`,
+          referenceTime: quietAt + 86_400_000,
+          offsetMinutesBefore: 60,
+          fireAt: quietAt,
+          idempotencyKey: "wake-bad-rem-1",
           context: "not-json",
-          nextAttemptAt: now - 1_000,
+          attempts: 0,
+          nextAttemptAt: quietAt,
         });
-      }
+        const wrapped = wrapScheduler(c);
+        const result = await fireReminder(
+          { ...c, scheduler: wrapped.scheduler } as MutCtx,
+          { reminderId, now: quietAt },
+        );
+        return {
+          reminderId,
+          result,
+          runAt: wrapped.runAt,
+        };
+      });
+      expect(malformed.result).toEqual({ status: "failed" });
+      expect(malformed.runAt).toHaveLength(1);
+      expect(malformed.runAt[0]?.ts).toBe(quietAt + 30_000);
+      expect(await doc(ctx, "reminders", malformed.reminderId)).toMatchObject({
+        status: "scheduled",
+        attempts: 1,
+        scheduledFunctionId: malformed.runAt[0]?.jobId,
+      });
     });
-    const remRetrySpy = makeSchedulerSpy();
-    const remRetryResult = await ctx.t.run((c) =>
-      dispatchDueReminders(
-        { ...c, scheduler: remRetrySpy.scheduler },
-        { now, limit: 10 },
-      ),
-    );
-    expect(remRetryResult.failed).toBe(2);
-    expect(remRetrySpy.runAt).toHaveLength(1);
-    expect(remRetrySpy.runAt[0]?.ts).toBe(now + 30_000);
   });
 });

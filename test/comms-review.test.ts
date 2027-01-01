@@ -979,19 +979,17 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
     );
     await patchDoc(ctx, "organizations", org, { status: "archived" });
     expect(
-      await ctx.t.mutation(internal.notify.queue.deliverDueNotifications, {
+      await ctx.t.mutation(internal.notify.queue.sendScheduledNotification, {
+        notificationId: notifId,
         now,
       }),
-    ).toMatchObject({ sent: 0, cancelled: 1 });
+    ).toEqual({ status: "cancelled" });
     expect(
-      await ctx.t.mutation(internal.notify.reminders.dispatchDueReminders, {
+      await ctx.t.mutation(internal.notify.reminders.fireReminder, {
+        reminderId: remId,
         now,
       }),
-    ).toMatchObject({
-      dispatched: 0,
-      notificationsCreated: 0,
-      cancelled: 1,
-    });
+    ).toEqual({ status: "cancelled" });
     await runWebhookJob(ctx, delivId);
     expect(await getDoc(ctx, "notifications", notifId)).toMatchObject({
       status: "cancelled",
@@ -1025,8 +1023,9 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
     await addMember(ctx, org, harleyId);
     const now = Date.now() + 10_000_000;
     const ref = now + 3_600_000;
-    const dispatch = (ts: number) =>
-      ctx.t.mutation(internal.notify.reminders.dispatchDueReminders, {
+    const dispatch = (reminderId: Id<"reminders">, ts: number) =>
+      ctx.t.mutation(internal.notify.reminders.fireReminder, {
+        reminderId,
         now: ts,
       });
     const getRem = (id: Id<"reminders">) => getDoc(ctx, "reminders", id);
@@ -1041,7 +1040,7 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
       aggregateId: cancelledB,
       nextAttemptAt: now,
     });
-    expect(await dispatch(now)).toMatchObject({ dispatched: 0, cancelled: 1 });
+    expect(await dispatch(cancelledRem, now)).toEqual({ status: "cancelled" });
     expect(await getRem(cancelledRem)).toMatchObject({
       status: "cancelled",
       lastError: "Booking is cancelled",
@@ -1075,7 +1074,7 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
       aggregateId: pendingB,
       nextAttemptAt: now,
     });
-    expect(await dispatch(now)).toMatchObject({ dispatched: 0, cancelled: 1 });
+    expect(await dispatch(mismatchRem, now)).toEqual({ status: "cancelled" });
     expect((await getRem(mismatchRem))?.lastError).toMatch(/reference time/);
 
     const poison = await mkRem(ctx, org, harleyId, ref, now, {
@@ -1083,17 +1082,13 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
       nextAttemptAt: now,
       context: "not-json",
     });
-    expect(await dispatch(now)).toMatchObject({ dispatched: 0, failed: 1 });
+    expect(await dispatch(poison, now)).toEqual({ status: "failed" });
     expect(await getRem(poison)).toMatchObject({
       status: "scheduled",
       attempts: 1,
       nextAttemptAt: now + 30_000,
     });
-    expect(await dispatch(now + 29_999)).toMatchObject({
-      failed: 0,
-      dispatched: 0,
-    });
-    expect(await dispatch(now + 30_000)).toMatchObject({ failed: 1 });
+    expect(await dispatch(poison, now + 30_000)).toEqual({ status: "failed" });
     expect(await getRem(poison)).toMatchObject({
       attempts: 2,
       nextAttemptAt: now + 90_000,
@@ -1104,9 +1099,9 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
       nextAttemptAt: now,
     });
     const dispatchAt = now + 5000;
-    expect(await dispatch(dispatchAt)).toMatchObject({
-      dispatched: 1,
-      notificationsCreated: 1,
+    expect(await dispatch(valid, dispatchAt)).toEqual({
+      status: "dispatched",
+      notificationsCreated: true,
     });
     expect((await getRem(valid))?.status).toBe("dispatched");
     const created = await ctx.t.run(async (c) =>
@@ -1120,7 +1115,7 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
       ).find((n) => n.templateKey === "reminder.upcoming"),
     );
     expect(created).toMatchObject({
-      status: "pending",
+      status: "sent",
       fireAt: dispatchAt,
       nextAttemptAt: dispatchAt,
     });
@@ -1128,7 +1123,10 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
     const legacy = await mkRem(ctx, org, harleyId, ref, dispatchAt, {
       aggregateId: "legacy",
     });
-    expect(await dispatch(dispatchAt)).toMatchObject({ dispatched: 1 });
+    expect(await dispatch(legacy, dispatchAt)).toEqual({
+      status: "dispatched",
+      notificationsCreated: true,
+    });
     expect((await getRem(legacy))?.status).toBe("dispatched");
     await flushScheduledFunctions(ctx.t);
   });
@@ -1224,7 +1222,7 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
       (n) => n.templateKey === "booking.cancelled",
     );
     expect(statusChanged).toHaveLength(1);
-    expect(statusChanged[0]?.status).toBe("pending");
+    expect(statusChanged[0]?.status).toBe("sent");
     const cancelledNotifs = after.notifications.filter(
       (n) => n.status === "cancelled",
     );

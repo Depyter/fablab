@@ -8,11 +8,6 @@ import {
 import { isRecord } from "../../../shared/primitives";
 import { MODERATION_CATEGORY_LABELS } from "../../constants";
 import { getOpenAiConfig } from "../config";
-import {
-  classifyProviderError,
-  isTransientHttpStatus,
-  statusCodeFromUnknown,
-} from "./errors";
 
 export const OPENAI_MODERATION_MODEL = "omni-moderation-latest";
 export const DEFAULT_OPENAI_MODERATION_TIMEOUT_MS = 10_000;
@@ -74,6 +69,37 @@ function permanent(message: string): ModerationRequestError {
   return new ModerationRequestError(message, { retryable: false });
 }
 
+function statusCodeFromUnknown(error: unknown): number | undefined {
+  if (!isRecord(error)) return undefined;
+  const response = error.response;
+  for (const candidate of [
+    error.status,
+    error.statusCode,
+    error.httpStatus,
+    isRecord(response) ? response.status : undefined,
+  ]) {
+    if (
+      typeof candidate === "number" &&
+      Number.isInteger(candidate) &&
+      candidate >= 100 &&
+      candidate <= 599
+    ) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function isTransientHttpStatus(status: number): boolean {
+  return (
+    status === 408 ||
+    status === 409 ||
+    status === 425 ||
+    status === 429 ||
+    status >= 500
+  );
+}
+
 function normalizeProviderError(error: unknown): ModerationRequestError {
   if (error instanceof ModerationRequestError) return error;
   const status = statusCodeFromUnknown(error);
@@ -93,12 +119,8 @@ function normalizeProviderError(error: unknown): ModerationRequestError {
       retryable: true,
     });
   }
-  const classified = classifyProviderError("openai", error, {
-    fallbackKind: "transient",
-  });
   return new ModerationRequestError("OpenAI moderation request failed", {
-    retryable: classified.kind === "transient",
-    ...(classified.status !== undefined ? { status: classified.status } : {}),
+    retryable: true,
   });
 }
 

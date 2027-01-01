@@ -9,19 +9,9 @@ import {
   retryTargetModeration,
 } from "../convex/content/service/moderationQueue";
 import { writeAudit } from "../convex/lib/audit";
-import {
-  sanitizeProviderErrorMessage,
-  TransientProviderError,
-} from "../convex/lib/providers/errors";
-import {
-  getProviderEmailStatus,
-  type ResendEmailMessage,
-  sendEmail,
-} from "../convex/lib/providers/resend";
-import { withAbortableTimeout } from "../convex/lib/providers/timeout";
+import { sanitizeProviderErrorMessage } from "../convex/lib/providers/errors";
 import { zonedDayBounds } from "../shared/zonedTime";
 import {
-  captureError,
   createOrg,
   DAY_MS,
   HOUR_MS,
@@ -47,15 +37,6 @@ const QUEUE_ENV = {
   ALLOW_UNMODERATED_TEXT: undefined,
   ALLOW_UNMODERATED_FILES: undefined,
 } as const;
-
-const RESEND_MESSAGE: ResendEmailMessage = {
-  from: "Iskolab <notifications@example.test>",
-  to: "delivered+fixture@resend.dev",
-  subject: "Hello",
-  html: "<p>Hello</p>",
-  text: "Hello",
-  idempotencyKey: "fixture-key",
-};
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -152,21 +133,6 @@ const addLineBooking = (
 
 const getTask = (ctx: TestSetup, taskId: Id<"moderationTasks">) =>
   ctx.t.query(internal.content.moderationQueue.getModerationTask, { taskId });
-
-async function withUnhandledTracker(
-  fn: (unhandled: unknown[]) => Promise<void>,
-): Promise<void> {
-  const unhandled: unknown[] = [];
-  const onUnhandled = (reason: unknown) => {
-    unhandled.push(reason);
-  };
-  process.on("unhandledRejection", onUnhandled);
-  try {
-    await fn(unhandled);
-  } finally {
-    process.off("unhandledRejection", onUnhandled);
-  }
-}
 
 describe("final review: admin inbox today schedule bounds", () => {
   test("includes a booking line overlapping today that started more than 24h earlier", async () => {
@@ -615,149 +581,5 @@ describe("final review: uniform moderation retry and malformed tasks", () => {
         moderationTaskId: untaggedTaskId,
       });
     });
-  });
-});
-
-describe("final review: timeout early-settlement abort and Resend abort plumbing", () => {
-  test("withAbortableTimeout aborts the controller on every settlement without unhandled rejection", async () => {
-    const runTimeout = <T>(
-      operation: (signal: AbortSignal) => Promise<T>,
-      timeoutMs = 1_000,
-    ) =>
-      withAbortableTimeout({
-        provider: "test",
-        timeoutMs,
-        message: "timed out",
-        operation,
-      });
-
-    let resolvedSignal: AbortSignal | undefined;
-    await expect(
-      runTimeout(async (signal) => {
-        resolvedSignal = signal;
-        return "ok";
-      }),
-    ).resolves.toBe("ok");
-    expect(resolvedSignal?.aborted).toBe(true);
-
-    let rejectedSignal: AbortSignal | undefined;
-    await expect(
-      runTimeout(async (signal) => {
-        rejectedSignal = signal;
-        throw new Error("operation failed early");
-      }),
-    ).rejects.toThrow("operation failed early");
-    expect(rejectedSignal?.aborted).toBe(true);
-
-    await withUnhandledTracker(async (unhandled) => {
-      let rejectLate: ((error: unknown) => void) | undefined;
-      await expect(
-        runTimeout(
-          () =>
-            new Promise((_, reject) => {
-              rejectLate = reject;
-            }),
-          5,
-        ),
-      ).rejects.toThrow("timed out");
-      rejectLate?.(new Error("late rejection after timeout"));
-      await new Promise((resolve) => setTimeout(resolve, 15));
-      expect(unhandled).toEqual([]);
-    });
-  });
-
-  test("withAbortableTimeout early sibling failure aborts the other operation without leaking unhandled rejections", async () => {
-    let siblingAborted = false;
-    let siblingStarted = false;
-    await withUnhandledTracker(async (unhandled) => {
-      await expect(
-        withAbortableTimeout({
-          provider: "test",
-          timeoutMs: 5_000,
-          message: "timed out",
-          operation: (signal) =>
-            Promise.all([
-              Promise.reject(new Error("early failure")),
-              new Promise<string>((_, reject) => {
-                siblingStarted = true;
-                signal.addEventListener(
-                  "abort",
-                  () => {
-                    siblingAborted = true;
-                    reject(new Error("sibling aborted"));
-                  },
-                  { once: true },
-                );
-              }),
-            ]),
-        }),
-      ).rejects.toThrow(/early failure/);
-      expect(siblingStarted).toBe(true);
-      await new Promise((resolve) => setTimeout(resolve, 15));
-      expect(siblingAborted).toBe(true);
-      expect(unhandled).toEqual([]);
-    });
-  });
-
-  test("Resend adapter plumbs abort signals to sender/status reader and stays single-attempt", async () => {
-    let sendAttempts = 0;
-    let sendSignal: AbortSignal | undefined;
-    const timeoutError = await captureError(() =>
-      sendEmail(
-        {
-          sendEmail: async (_message, options) => {
-            sendAttempts += 1;
-            sendSignal = options?.signal;
-            return await new Promise<unknown>(() => undefined);
-          },
-        },
-        RESEND_MESSAGE,
-        { timeoutMs: 5 },
-      ),
-    );
-    expect(timeoutError).toBeInstanceOf(TransientProviderError);
-    expect(sendAttempts).toBe(1);
-    expect(sendSignal?.aborted).toBe(true);
-
-    const controller = new AbortController();
-    let outerSignal: AbortSignal | undefined;
-    const pending = sendEmail(
-      {
-        sendEmail: async (_message, options) => {
-          outerSignal = options?.signal;
-          return await new Promise<unknown>((_resolve, reject) => {
-            options?.signal?.addEventListener(
-              "abort",
-              () => reject(new Error("sender aborted")),
-              { once: true },
-            );
-          });
-        },
-      },
-      RESEND_MESSAGE,
-      { timeoutMs: 1_000, signal: controller.signal },
-    );
-    await new Promise((resolve) => setTimeout(resolve, 1));
-    controller.abort();
-    const abortError = await captureError(() => pending);
-    expect(abortError).toBeInstanceOf(TransientProviderError);
-    expect(String((abortError as Error).message)).toContain("aborted");
-    expect(outerSignal?.aborted).toBe(true);
-
-    let statusSignal: AbortSignal | undefined;
-    const statusError = await captureError(() =>
-      getProviderEmailStatus(
-        {
-          status: async (_emailId, options) => {
-            statusSignal = options?.signal;
-            return await new Promise<unknown>(() => undefined);
-          },
-        },
-        "email_timeout",
-        { timeoutMs: 5 },
-      ),
-    );
-    expect(statusError).toBeInstanceOf(TransientProviderError);
-    expect(statusSignal?.aborted).toBe(true);
   });
 });

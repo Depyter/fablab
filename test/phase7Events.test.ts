@@ -803,9 +803,8 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
       { organizationId: orgId, registrationId: eveReg.registrationId },
     );
 
-    const preExisting = await ctx.t.mutation(
-      internal.notify.queue.enqueueNotificationInternal,
-      {
+    const preExisting = await ctx.t.run(async (c) => ({
+      notificationId: await c.db.insert("notifications", {
         organizationId: orgId,
         recipientProfileId: dana.id,
         channel: "email",
@@ -813,13 +812,19 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
         eventType: "occurrence.cancelled",
         aggregateType: "occurrence",
         aggregateId: target.occurrenceId,
-        payload: {
+        subject: "Occurrence cancelled",
+        body: "Cancel Class has been cancelled.",
+        payload: JSON.stringify({
           eventTypeName: "Cancel Class",
           startsAt: new Date(targetStart).toISOString(),
-        },
+        }),
+        status: "pending",
         idempotencyKey: "pre-cancel-notification",
-      },
-    );
+        fireAt: targetStart,
+        nextAttemptAt: targetStart,
+        attempts: 0,
+      }),
+    }));
 
     await ctx.tMaker.mutation(api.webhooks.endpoints.createWebhookEndpoint, {
       organizationId: orgId,
@@ -892,7 +897,7 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
     if (!pendingNotif)
       throw new Error("occurrence.cancelled notification missing");
     expect(pendingNotif).toMatchObject({
-      status: "pending",
+      status: "sent",
       recipientProfileId: dana.id,
       aggregateType: "occurrence",
       aggregateId: target.occurrenceId,

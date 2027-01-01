@@ -30,13 +30,6 @@ crons.daily(
 );
 
 crons.daily(
-  "reconcile notification provider statuses",
-  { hourUTC: 5, minuteUTC: 5 },
-  internal.notify.queue.reconcileProviderStatuses,
-  { limit: 100 },
-);
-
-crons.daily(
   "reconcile ledger and caches",
   { hourUTC: 4, minuteUTC: 45 },
   internal.reconciliation.runReconciliation,

@@ -3,13 +3,7 @@ import { describe, expect, test } from "vitest";
 import { internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import {
-  PermanentProviderError,
-  TransientProviderError,
-} from "../convex/lib/providers/errors";
-import type { ResendComponentAdapter } from "../convex/lib/providers/resend";
-import { sendResendMessage } from "../convex/notify/resend";
-import {
-  deliverDueNotifications,
+  enqueueNotification,
   listNotificationDeliveriesForOrg,
   listNotificationFailureProjectionForOrg,
   listNotificationsForOrg,
@@ -82,48 +76,36 @@ const firstDelivery = (ctx: Ctx, notificationId: Id<"notifications">) =>
       .first(),
   );
 
-const deliverDue = (ctx: Ctx, now: number, resend: ResendComponentAdapter) =>
-  ctx.t.run((c) => deliverDueNotifications(c, { now, limit: 10 }, { resend }));
-
-function failingAdapter(error: unknown) {
-  let calls = 0;
-  return {
-    adapter: {
-      sender: {
-        sendEmail: async () => {
-          calls++;
-          throw error;
-        },
-      },
-      statusReader: { status: async () => null },
-    } satisfies ResendComponentAdapter,
-    calls: () => calls,
-  };
-}
-
 describe("Notify review fixes", () => {
-  test("permanent Resend errors dead-letter immediately, never retry, and bound persisted/DTO errors", async () => {
+  test("provider send failures dead-letter immediately, never retry, and bound persisted/DTO errors", async () => {
     const ctx = await setupUsers();
     const orgId = await setupFixture(ctx);
     const now = Date.now() + 60_000;
-    const notifId = await insertPendingEmail(
+    const recipient = await createExtraUser(
       ctx,
-      orgId,
-      now,
-      "notify-review-permanent",
+      "notify-review-provider-failure",
+      "Provider Failure",
+      "not-resend-address@example.test",
     );
-    const msg = `Bad request: ${"x".repeat(1_500)}`;
-    const { adapter, calls } = failingAdapter(
-      Object.assign(new Error(msg), { status: 400 }),
+    await addMember(ctx, orgId, recipient.id, "member");
+    const enqueued = await ctx.t.run((c) =>
+      enqueueNotification(c, {
+        organizationId: orgId,
+        recipientProfileId: recipient.id,
+        channel: "email",
+        templateKey: "booking.created",
+        eventType: "booking.created",
+        payload: {
+          bookingTitle: "Bounded",
+          participantName: "Recipient",
+          totalCents: 0,
+          kind: "service_job",
+        },
+        idempotencyKey: "notify-review-provider-failure",
+        now,
+      }),
     );
-
-    expect(await deliverDue(ctx, now, adapter)).toMatchObject({
-      processed: 1,
-      sent: 0,
-      retried: 0,
-      deadLettered: 1,
-    });
-    expect(calls()).toBe(1);
+    const notifId = enqueued.notificationId;
 
     const notification = await ctx.t.run((c) =>
       c.db.get("notifications", notifId),
@@ -134,7 +116,7 @@ describe("Notify review fixes", () => {
       nextAttemptAt: now,
     });
     expect(notification?.lastError).toMatch(
-      /^dead-lettered after 1 attempts: Bad request:/,
+      /^dead-lettered after 1 attempts: Test mode is enabled/,
     );
     expect(notification?.lastError?.length).toBeLessThanOrEqual(MAX_ERR);
 
@@ -143,9 +125,9 @@ describe("Notify review fixes", () => {
       attempt: 1,
       provider: "resend",
       status: "failed",
-      error: msg.slice(0, MAX_ERR),
     });
-    expect(delivery?.error?.length).toBe(MAX_ERR);
+    expect(delivery?.error).toMatch(/^Test mode is enabled/);
+    expect(delivery?.error?.length).toBeLessThanOrEqual(MAX_ERR);
     expect(delivery?.providerMessageId).toBeUndefined();
 
     const oversizedN = "N".repeat(900);
@@ -196,33 +178,27 @@ describe("Notify review fixes", () => {
       ).map(async ([userId, email], idx) => {
         const user = await createExtraUser(ctx, userId, userId, email);
         await addMember(ctx, orgId, user.id, "member");
-        return insertPendingEmail(
-          ctx,
-          orgId,
-          now,
-          `notify-review-local-invalid-${idx}`,
-          user.id,
+        const enqueued = await ctx.t.run((c) =>
+          enqueueNotification(c, {
+            organizationId: orgId,
+            recipientProfileId: user.id,
+            channel: "email",
+            templateKey: "booking.created",
+            eventType: "booking.created",
+            payload: {
+              bookingTitle: "Invalid recipient",
+              participantName: userId,
+              totalCents: 0,
+              kind: "service_job",
+            },
+            idempotencyKey: `notify-review-local-invalid-${idx}`,
+            now,
+          }),
         );
+        return enqueued.notificationId;
       }),
     );
-    let providerCalls = 0;
-    const adapter: ResendComponentAdapter = {
-      sender: {
-        sendEmail: async () => {
-          providerCalls++;
-          return "re_should_not_send";
-        },
-      },
-      statusReader: { status: async () => null },
-    };
 
-    expect(await deliverDue(ctx, now, adapter)).toMatchObject({
-      processed: 2,
-      sent: 0,
-      retried: 0,
-      deadLettered: 2,
-    });
-    expect(providerCalls).toBe(0);
     const rows = await ctx.t.run((c) =>
       Promise.all(notifIds.map((id) => c.db.get("notifications", id))),
     );
@@ -234,46 +210,19 @@ describe("Notify review fixes", () => {
     expect(rows[1]?.lastError).toMatch(
       /^dead-lettered after 1 attempts: Recipient email is invalid/,
     );
-  });
-
-  test("transient Resend errors still retry with bounded stored errors", async () => {
-    const ctx = await setupUsers();
-    const orgId = await setupFixture(ctx);
-    const now = Date.now() + 60_000;
-    const notifId = await insertPendingEmail(
-      ctx,
-      orgId,
-      now,
-      "notify-review-transient",
-    );
-    const longMsg = `upstream timeout ${"y".repeat(1_500)}`;
-    const { adapter, calls } = failingAdapter(
-      Object.assign(new Error(longMsg), { status: 503 }),
-    );
-
-    expect(await deliverDue(ctx, now, adapter)).toMatchObject({
-      processed: 1,
-      sent: 0,
-      retried: 1,
-      deadLettered: 0,
-    });
-    expect(calls()).toBe(1);
-
-    const notification = await ctx.t.run((c) =>
-      c.db.get("notifications", notifId),
-    );
-    expect(notification).toMatchObject({
-      status: "pending",
-      attempts: 1,
-      nextAttemptAt: now + 30_000,
-      lastError: longMsg.slice(0, 500),
-    });
-    expect(notification?.lastError?.length).toBeLessThanOrEqual(MAX_ERR);
-    expect(await firstDelivery(ctx, notifId)).toMatchObject({
-      attempt: 1,
-      status: "failed",
-      error: longMsg.slice(0, 500),
-    });
+    for (const [idx, id] of notifIds.entries()) {
+      const delivery = await firstDelivery(ctx, id);
+      expect(delivery).toMatchObject({
+        attempt: 1,
+        provider: "resend",
+        status: "failed",
+        error:
+          idx === 0
+            ? "Recipient email is missing"
+            : "Recipient email is invalid",
+      });
+      expect(delivery?.providerMessageId).toBeUndefined();
+    }
   });
 
   test("cancelled and unknown stored provider statuses are terminal/fail-closed for webhook events", async () => {
@@ -351,46 +300,11 @@ describe("Notify review fixes", () => {
     );
   });
 
-  test("mutation-safe Resend send helper validates messages and classifies errors like the adapter", async () => {
-    const messages: unknown[] = [];
-    const message = {
-      from: "Iskolab <notifications@fablab.harleyvan.com>",
-      to: "delivered+maker@resend.dev",
-      subject: "Subject",
-    };
-    const invalid = await sendResendMessage(
-      {
-        sendEmail: async (sent) => {
-          messages.push(sent);
-          return "email_1";
-        },
-      },
-      { ...message, from: "" },
-    ).catch((err: unknown) => err);
-    expect(invalid).toBeInstanceOf(PermanentProviderError);
-    expect(messages).toEqual([]);
-
-    for (const [status, Expected, msg] of [
-      [400, PermanentProviderError, "bad request"],
-      [503, TransientProviderError, "upstream unavailable"],
-    ] as const) {
-      const err = await sendResendMessage(
-        {
-          sendEmail: async () => {
-            throw Object.assign(new Error(msg), { status });
-          },
-        },
-        message,
-      ).catch((caught: unknown) => caught);
-      expect(err).toBeInstanceOf(Expected);
-    }
-  });
-
   test("T06-01 regression: unreferenced non-scalar reminder context keys still dispatch", async () => {
     const ctx = await setupUsers();
     const orgId = await setupFixture(ctx);
     const now = Date.now() + 60_000;
-    await ctx.t.run(async (c) => {
+    const reminderId = await ctx.t.run(async (c) => {
       await c.db.insert("notificationTemplates", {
         organizationId: orgId,
         key: "reminder.upcoming",
@@ -400,7 +314,7 @@ describe("Notify review fixes", () => {
         status: "active",
         updatedBy: ctx.makerId,
       });
-      await c.db.insert("reminders", {
+      return await c.db.insert("reminders", {
         organizationId: orgId,
         recipientProfileId: ctx.makerId,
         aggregateType: "review",
@@ -424,14 +338,12 @@ describe("Notify review fixes", () => {
     });
 
     const result = await ctx.t.mutation(
-      internal.notify.reminders.dispatchDueReminders,
-      { now },
+      internal.notify.reminders.fireReminder,
+      { reminderId, now },
     );
     expect(result).toMatchObject({
-      dispatched: 1,
-      notificationsCreated: 1,
-      failed: 0,
-      cancelled: 0,
+      status: "dispatched",
+      notificationsCreated: true,
     });
     const reminder = await ctx.t.run((c) =>
       c.db

@@ -9,6 +9,7 @@ import {
   signWebhookPayload,
   verifyWebhookSignature,
 } from "../convex/webhooks/service/signing";
+import { wallPartsAt } from "../shared/zonedTime";
 import {
   addMember,
   auditActions,
@@ -346,6 +347,13 @@ describe("Phase 6 announcements + notification preferences", () => {
     const message = "  Please read: <b>bring</b> tools & masks.  ";
     const sent = await sendAnn(ctx.tMaker, occId, title, message);
     expect(sent.recipientCount).toBe(2);
+    const pendingNotifs = await orgNotifs(ctx, org);
+    expect(pendingNotifs).toHaveLength(2);
+    expect(pendingNotifs.every((n) => n.status === "pending")).toBe(true);
+    expect(
+      pendingNotifs.every((n) => n.scheduledFunctionId !== undefined),
+    ).toBe(true);
+    await flushScheduledFunctions(ctx.t);
 
     const notifs = await orgNotifs(ctx, org);
     expect(notifs).toHaveLength(2);
@@ -362,7 +370,7 @@ describe("Phase 6 announcements + notification preferences", () => {
         aggregateId: occId,
         subject: "Announcement: Studio <closed> & update",
         body: "Please read: &lt;b&gt;bring&lt;/b&gt; tools &amp; masks.",
-        status: "pending",
+        status: "sent",
       });
       expect(JSON.parse(n.payload)).toEqual({
         title: "Studio <closed> & update",
@@ -394,6 +402,7 @@ describe("Phase 6 announcements + notification preferences", () => {
     const repeated = await sendAnn(ctx.tMaker, occId, title, message);
     expect(repeated.announcementId).not.toBe(sent.announcementId);
     expect(repeated.recipientCount).toBe(2);
+    await flushScheduledFunctions(ctx.t);
     const afterRepeat = await orgNotifs(ctx, org);
     expect(afterRepeat).toHaveLength(4);
     expect(new Set(afterRepeat.map((n) => n.idempotencyKey)).size).toBe(4);
@@ -519,7 +528,7 @@ describe("Phase 6 announcements + notification preferences", () => {
     await throws(setPrefs(ctx.tAera, true, true), /Not a member/);
   });
 
-  test("opt-out enforcement: deliverDueNotifications cancels reminder/announcement; dispatchDueReminders cancels reminder", async () => {
+  test("opt-out enforcement cancels reminder/announcement notifications and reminders before delivery", async () => {
     const ctx = await setupUsers();
     const org = await setupOrg(ctx);
     const harleyId = await profileIdBySubject(ctx.t, "1");
@@ -585,17 +594,6 @@ describe("Phase 6 announcements + notification preferences", () => {
     );
     const getN = (id: Id<"notifications">) => getDoc(ctx, "notifications", id);
 
-    expect(
-      await ctx.t.mutation(internal.notify.queue.deliverDueNotifications, {
-        now,
-      }),
-    ).toMatchObject({
-      processed: 3,
-      sent: 1,
-      cancelled: 2,
-      retried: 0,
-      deadLettered: 0,
-    });
     for (const id of [remN.notificationId, annN.notificationId]) {
       expect(await getN(id)).toMatchObject({
         status: "cancelled",
@@ -656,15 +654,17 @@ describe("Phase 6 announcements + notification preferences", () => {
       };
     });
     expect(
-      await ctx.t.mutation(internal.notify.reminders.dispatchDueReminders, {
+      await ctx.t.mutation(internal.notify.reminders.fireReminder, {
+        reminderId: reminderIds.harley,
         now: now2,
       }),
-    ).toMatchObject({
-      dispatched: 1,
-      notificationsCreated: 1,
-      failed: 0,
-      cancelled: 1,
-    });
+    ).toEqual({ status: "cancelled" });
+    expect(
+      await ctx.t.mutation(internal.notify.reminders.fireReminder, {
+        reminderId: reminderIds.dana,
+        now: now2,
+      }),
+    ).toEqual({ status: "dispatched", notificationsCreated: true });
     expect(await getDoc(ctx, "reminders", reminderIds.harley)).toMatchObject({
       status: "cancelled",
       lastError: "Recipient opted out",
@@ -1790,6 +1790,15 @@ describe("Phase 6 review regression fixes", () => {
   test("occurrence cancel and event-type archive cancel queued announcement notifications", async () => {
     const ctx = await setupUsers();
     const org = await setupOrg(ctx, "Occurrence Notify Lab");
+    const current = wallPartsAt(Date.now(), "Asia/Manila");
+    const currentMinute = current.hour * 60 + current.minute;
+    await ctx.tMaker.mutation(api.notify.settings.upsertNotificationSettings, {
+      organizationId: org,
+      quietHoursEnabled: true,
+      quietHoursStartMinute: (currentMinute + 1440 - 60) % 1440,
+      quietHoursEndMinute: (currentMinute + 60) % 1440,
+      reminderOffsetsMinutes: [60],
+    });
 
     const verifyCancel = async (
       slug: string,
@@ -1833,11 +1842,6 @@ describe("Phase 6 review regression fixes", () => {
         status: "cancelled",
         lastError: "Aggregate cancelled",
       });
-      expect(
-        await ctx.t.mutation(internal.notify.queue.deliverDueNotifications, {
-          now: Date.now() + 60_000,
-        }),
-      ).toMatchObject({ processed: 0, sent: 0 });
       if (checkNoDeliveries) {
         expect(
           await ctx.t.run((c) =>

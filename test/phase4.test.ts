@@ -2,7 +2,6 @@ import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id, TableNames } from "../convex/_generated/dataModel";
 import type { MutationCtx } from "../convex/_generated/server";
-import { deliverDueNotifications } from "../convex/notify/service/queue";
 import {
   DEFAULT_NOTIFICATION_TEMPLATES,
   renderTemplate,
@@ -257,11 +256,8 @@ const outbox = (ctx: TestSetup, now?: number) =>
     now === undefined ? {} : { now },
   );
 
-const deliver = (ctx: TestSetup, now: number) =>
-  ctx.t.mutation(internal.notify.queue.deliverDueNotifications, { now });
-
-const dispatch = (ctx: TestSetup, now: number) =>
-  ctx.t.mutation(internal.notify.reminders.dispatchDueReminders, { now });
+const fire = (ctx: TestSetup, reminderId: Id<"reminders">, now: number) =>
+  ctx.t.mutation(internal.notify.reminders.fireReminder, { reminderId, now });
 
 const rows = (
   ctx: TestSetup,
@@ -568,7 +564,7 @@ describe("Phase 4 comms + notify", () => {
     );
   });
 
-  test("notify: templates, quiet hours, idempotency, retry backoff, resend delivery", async () => {
+  test("notify: templates, quiet hours, idempotency, direct resend delivery", async () => {
     const ctx = await setupUsers();
     const orgId = await setupOrg(ctx, "Phase 4 Lab");
     const harleyId = await profileIdBySubject(ctx.t, "1");
@@ -644,25 +640,39 @@ describe("Phase 4 comms + notify", () => {
       notificationId: enqueued.notificationId,
     });
 
-    expect(
-      await doc(ctx, "notifications", enqueued.notificationId),
-    ).toMatchObject({
+    const quietRow = await doc(ctx, "notifications", enqueued.notificationId);
+    expect(quietRow).toMatchObject({
       subject: "Custom: Laser",
       body: "Hi Harley, your booking is in.",
       status: "pending",
       fireAt: expectedFireAt,
       nextAttemptAt: expectedFireAt,
     });
+    expect(quietRow?.scheduledFunctionId).toBeTruthy();
     expect(expectedFireAt).toBeGreaterThan(quietAt);
     expect(wallPartsAt(expectedFireAt, "Asia/Manila")).toMatchObject({
       hour: 7,
       minute: 0,
     });
-    expect(await deliver(ctx, expectedFireAt)).toMatchObject({
-      sent: 1,
-      retried: 0,
-      deadLettered: 0,
+    expect(
+      await ctx.t.mutation(internal.notify.queue.sendScheduledNotification, {
+        notificationId: enqueued.notificationId,
+        now: expectedFireAt,
+      }),
+    ).toEqual({ status: "sent" });
+    expect(
+      await doc(ctx, "notifications", enqueued.notificationId),
+    ).toMatchObject({ status: "sent", attempts: 1, sentAt: expectedFireAt });
+    const quietDeliveries = await ctx.tMaker.query(
+      api.notify.queue.listNotificationDeliveries,
+      { organizationId: orgId, notificationId: enqueued.notificationId },
+    );
+    expect(quietDeliveries).toHaveLength(1);
+    expect(quietDeliveries[0]).toMatchObject({
+      provider: "resend",
+      status: "sent",
     });
+    expect(quietDeliveries[0]?.providerMessageId).toBeTruthy();
 
     const { profileId: blankProfileId } = await authProfile(
       ctx,
@@ -679,12 +689,6 @@ describe("Phase 4 comms + notify", () => {
       idempotencyKey: "blank-1",
       now: baseNow,
     });
-    expect(await deliver(ctx, baseNow)).toMatchObject({
-      processed: 1,
-      sent: 0,
-      retried: 0,
-      deadLettered: 1,
-    });
     const afterBlank = await doc(
       ctx,
       "notifications",
@@ -698,81 +702,44 @@ describe("Phase 4 comms + notify", () => {
         email: "delivered+blank@resend.dev",
       }),
     );
-    const retryEnqueue = await enqueue(ctx, {
+    const sentEnqueue = await enqueue(ctx, {
       organizationId: orgId,
       recipientProfileId: blankProfileId,
-      payload: { bookingTitle: "Retry", participantName: "Blank" },
-      idempotencyKey: "retry-transient-1",
+      payload: { bookingTitle: "Direct", participantName: "Blank" },
+      idempotencyKey: "direct-send-1",
       now: baseNow,
     });
-    const transientAdapter = {
-      sender: {
-        sendEmail: async () => {
-          throw Object.assign(new Error("temporary 503"), { status: 503 });
-        },
-      },
-      statusReader: { status: async () => null },
-    };
     expect(
-      await ctx.t.run((c) =>
-        deliverDueNotifications(
-          c,
-          { now: baseNow },
-          { resend: transientAdapter },
-        ),
-      ),
-    ).toMatchObject({ processed: 1, sent: 0, retried: 1, deadLettered: 0 });
-    const afterOne = await doc(
-      ctx,
-      "notifications",
-      retryEnqueue.notificationId,
-    );
-    expect(afterOne).toMatchObject({
-      attempts: 1,
-      nextAttemptAt: baseNow + 30_000,
-    });
-    expect(afterOne?.lastError).toMatch(/temporary 503/);
-
-    expect((await deliver(ctx, baseNow + 29_000)).processed).toBe(0);
-    expect(
-      await ctx.t.run((c) =>
-        deliverDueNotifications(
-          c,
-          { now: baseNow + 30_000 },
-          { resend: transientAdapter },
-        ),
-      ),
-    ).toMatchObject({ sent: 0, retried: 1, deadLettered: 0 });
-    expect(
-      await doc(ctx, "notifications", retryEnqueue.notificationId),
-    ).toMatchObject({ attempts: 2, nextAttemptAt: baseNow + 90_000 });
-
-    expect(await deliver(ctx, baseNow + 90_000)).toMatchObject({
-      processed: 1,
-      sent: 1,
-      retried: 0,
-      deadLettered: 0,
-    });
-    expect(
-      await doc(ctx, "notifications", retryEnqueue.notificationId),
-    ).toMatchObject({ status: "sent", attempts: 3, sentAt: baseNow + 90_000 });
+      await doc(ctx, "notifications", sentEnqueue.notificationId),
+    ).toMatchObject({ status: "sent", attempts: 1, sentAt: baseNow });
 
     const deliveries = await ctx.tMaker.query(
       api.notify.queue.listNotificationDeliveries,
-      { organizationId: orgId, notificationId: retryEnqueue.notificationId },
+      { organizationId: orgId, notificationId: sentEnqueue.notificationId },
     );
-    expect(deliveries.map((d) => d.status)).toEqual([
-      "failed",
-      "failed",
-      "sent",
-    ]);
-    expect(deliveries.every((d) => d.provider === "resend")).toBe(true);
-    expect(deliveries[2]?.providerMessageId).toBeTruthy();
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]).toMatchObject({
+      attempt: 1,
+      provider: "resend",
+      status: "sent",
+    });
+    expect(deliveries[0]?.providerMessageId).toBeTruthy();
+    const blankDeliveries = await ctx.tMaker.query(
+      api.notify.queue.listNotificationDeliveries,
+      { organizationId: orgId, notificationId: blankEnqueue.notificationId },
+    );
+    expect(blankDeliveries).toHaveLength(1);
+    expect(blankDeliveries[0]).toMatchObject({
+      attempt: 1,
+      provider: "resend",
+      status: "failed",
+    });
+    expect(blankDeliveries[0]?.providerMessageId).toBeNull();
 
     await fail(
       ctx.tHarley.query(api.notify.queue.listNotificationDeliveries, {
         organizationId: orgId,
-        notificationId: retryEnqueue.notificationId,
+        notificationId: sentEnqueue.notificationId,
       }),
       /Forbidden/,
     );
@@ -846,15 +813,14 @@ describe("Phase 4 comms + notify", () => {
     });
     expect(createdMessages[0]?.content).toMatch(/Booking created/);
 
-    expect(
-      (await notifs(ctx.tMaker, orgId)).filter(
-        (n) => n.templateKey === "booking.created",
-      ),
-    ).toHaveLength(1);
+    const bookingCreated = (await notifs(ctx.tMaker, orgId)).filter(
+      (n) => n.templateKey === "booking.created",
+    );
+    expect(bookingCreated).toHaveLength(1);
+    expect(bookingCreated[0]?.status).toBe("sent");
     expect((await myNotifs(ctx.tHarley, orgId))[0]?.subject).toBe(
       "Booking received: Outbox seat",
     );
-    expect((await deliver(ctx, Date.now() + 1000)).sent).toBe(1);
 
     const reminders = await rems(ctx, orgId);
     expect(reminders).toHaveLength(2);
@@ -864,10 +830,11 @@ describe("Phase 4 comms + notify", () => {
 
     const firstFireAt = fireAts[0];
     if (firstFireAt === undefined) throw new Error("expected reminder fireAt");
-    expect((await dispatch(ctx, firstFireAt - 1)).dispatched).toBe(0);
-    expect(await dispatch(ctx, firstFireAt)).toMatchObject({
-      dispatched: 1,
-      notificationsCreated: 1,
+    const firstReminder = reminders.find((r) => r.fireAt === firstFireAt);
+    if (!firstReminder) throw new Error("expected first reminder");
+    expect(await fire(ctx, firstReminder._id, firstFireAt)).toEqual({
+      status: "dispatched",
+      notificationsCreated: true,
     });
     const afterDispatch = await rems(ctx, orgId);
     expect(afterDispatch.filter((r) => r.status === "dispatched")).toHaveLength(
@@ -876,10 +843,9 @@ describe("Phase 4 comms + notify", () => {
     expect(afterDispatch.filter((r) => r.status === "scheduled")).toHaveLength(
       1,
     );
-    expect((await deliver(ctx, firstFireAt)).sent).toBe(1);
     expect(
       (await myNotifs(ctx.tHarley, orgId)).some(
-        (n) => n.templateKey === "reminder.upcoming",
+        (n) => n.templateKey === "reminder.upcoming" && n.status === "sent",
       ),
     ).toBe(true);
 
@@ -1156,34 +1122,43 @@ describe("Phase 4 comms + notify", () => {
       timeZone: "Asia/Manila",
     });
 
-    const enq = await enqueue(ctx, {
-      organizationId: orgId,
-      recipientProfileId: harleyId,
-      aggregateType: "booking",
-      aggregateId: "quiet-recheck",
-      payload: {
-        bookingTitle: "Quiet",
-        participantName: "Harley",
-        totalCents: 100,
-        kind: "event",
-      },
-      idempotencyKey: "quiet-recheck-1",
-      now: quietAt,
-    });
     await saveSet(ctx.tMaker, orgId, {
       quietHoursEnabled: true,
       reminderOffsetsMinutes: [60],
     });
-    expect(await deliver(ctx, quietAt)).toMatchObject({
-      sent: 0,
-      deferred: 1,
+    const enqId = await insertNotification(ctx, {
+      organizationId: orgId,
+      recipientProfileId: harleyId,
+      payload: JSON.stringify({
+        bookingTitle: "Quiet",
+        participantName: "Harley",
+        totalCents: 100,
+        kind: "event",
+      }),
+      idempotencyKey: "quiet-recheck-1",
+      fireAt: quietAt,
+      nextAttemptAt: quietAt,
     });
-    expect(await doc(ctx, "notifications", enq.notificationId)).toMatchObject({
+    expect(
+      await ctx.t.mutation(internal.notify.queue.sendScheduledNotification, {
+        notificationId: enqId,
+        now: quietAt,
+      }),
+    ).toEqual({ status: "deferred" });
+    const deferredRow = await doc(ctx, "notifications", enqId);
+    expect(deferredRow).toMatchObject({
       status: "pending",
+      fireAt: quietEnd,
       nextAttemptAt: quietEnd,
       attempts: 0,
     });
-    expect((await deliver(ctx, quietEnd)).sent).toBe(1);
+    expect(deferredRow?.scheduledFunctionId).toBeTruthy();
+    expect(
+      await ctx.t.mutation(internal.notify.queue.sendScheduledNotification, {
+        notificationId: enqId,
+        now: quietEnd,
+      }),
+    ).toEqual({ status: "sent" });
 
     const { profileId: blankProfileId } = await authProfile(
       ctx,
@@ -1206,13 +1181,18 @@ describe("Phase 4 comms + notify", () => {
       idempotencyKey: "inapp-no-email",
       now: afterQuiet,
     });
-    expect(await deliver(ctx, afterQuiet)).toMatchObject({
-      sent: 1,
-      retried: 0,
-    });
     expect(
       (await doc(ctx, "notifications", inApp.notificationId))?.status,
     ).toBe("sent");
+    const inAppDeliveries = await ctx.tMaker.query(
+      api.notify.queue.listNotificationDeliveries,
+      { organizationId: orgId, notificationId: inApp.notificationId },
+    );
+    expect(inAppDeliveries[0]).toMatchObject({
+      provider: "inApp",
+      status: "sent",
+      providerMessageId: null,
+    });
 
     const { profileId: offId, membershipId: offMembershipId } =
       await authProfile(
@@ -1222,6 +1202,8 @@ describe("Phase 4 comms + notify", () => {
         "Offboarded",
         "off@example.com",
       );
+    if (!offMembershipId) throw new Error("membership missing");
+    await ctx.t.run((c) => c.db.delete("memberships", offMembershipId));
     const offNotif = await enqueue(ctx, {
       organizationId: orgId,
       recipientProfileId: offId,
@@ -1234,15 +1216,14 @@ describe("Phase 4 comms + notify", () => {
       idempotencyKey: "offboarded-1",
       now: afterQuiet,
     });
-    if (!offMembershipId) throw new Error("membership missing");
-    await ctx.t.run((c) => c.db.delete("memberships", offMembershipId));
-    expect(await deliver(ctx, afterQuiet)).toMatchObject({
-      sent: 0,
-      cancelled: 1,
-    });
     const offRow = await doc(ctx, "notifications", offNotif.notificationId);
     expect(offRow?.status).toBe("cancelled");
     expect(offRow?.lastError).toMatch(/active member/);
+    const offDeliveries = await ctx.tMaker.query(
+      api.notify.queue.listNotificationDeliveries,
+      { organizationId: orgId, notificationId: offNotif.notificationId },
+    );
+    expect(offDeliveries).toEqual([]);
   });
 
   test("listNotifications orders across statuses when status omitted; limit validation", async () => {
@@ -1282,14 +1263,6 @@ describe("Phase 4 comms + notify", () => {
     const limitConv = await conv(ctx.tMaker, orgId, "Limits");
     for (const call of [
       () => notifs(ctx.tMaker, orgId, { limit: 0 }),
-      () =>
-        ctx.t.mutation(internal.notify.queue.deliverDueNotifications, {
-          limit: 201,
-        }),
-      () =>
-        ctx.t.mutation(internal.notify.reminders.dispatchDueReminders, {
-          limit: 0,
-        }),
       () => threads(ctx.tMaker, orgId, limitConv.conversationId, 0),
     ]) {
       await fail(call(), /limit/);
@@ -1359,11 +1332,13 @@ describe("Phase 4 comms + notify", () => {
         context: validContext,
       }),
     }));
-    expect(await dispatch(ctx, now)).toMatchObject({
-      dispatched: 1,
-      notificationsCreated: 1,
-      failed: 1,
-      cancelled: 1,
+    expect(await fire(ctx, ids.valid, now)).toEqual({
+      status: "dispatched",
+      notificationsCreated: true,
+    });
+    expect(await fire(ctx, ids.poison, now)).toEqual({ status: "failed" });
+    expect(await fire(ctx, ids.offboarded, now)).toEqual({
+      status: "cancelled",
     });
     const rows = await ctx.t.run(async (c) => ({
       valid: await c.db.get("reminders", ids.valid),
@@ -1382,8 +1357,9 @@ describe("Phase 4 comms + notify", () => {
       expect(retryAt).toBeTypeOf("number");
       if (retryAt === undefined) throw new Error("missing retry backoff");
       expect(retryAt).toBeGreaterThan(now);
-      expect((await dispatch(ctx, retryAt - 1)).failed).toBe(0);
-      await dispatch(ctx, retryAt);
+      expect(await fire(ctx, ids.poison, retryAt)).toEqual({
+        status: "failed",
+      });
       const poisonRow = await doc(ctx, "reminders", ids.poison);
       expect(poisonRow?.attempts).toBe(i);
       if (i < 5) expect(poisonRow?.status).toBe("scheduled");
@@ -1411,7 +1387,9 @@ describe("Phase 4 comms + notify", () => {
         attempts: 0,
       }),
     );
-    expect((await dispatch(ctx, quietAt)).cancelled).toBeGreaterThanOrEqual(1);
+    expect(await fire(ctx, staleId, quietAt)).toEqual({
+      status: "cancelled",
+    });
     const staleRow = await doc(ctx, "reminders", staleId);
     expect(staleRow?.status).toBe("cancelled");
     expect(staleRow?.lastError).toMatch(/Quiet-hours/);
@@ -1589,7 +1567,7 @@ describe("Phase 4 comms + notify", () => {
     ).toBeGreaterThan(0);
   });
 
-  test("outbox: cancellation cancels pending notifications/reminders; reactivation reschedules; deterministic replay", async () => {
+  test("outbox: cancellation cancels reminders; reactivation reschedules; deterministic replay", async () => {
     const ctx = await setupUsers();
     const orgId = await setupOrg(ctx, "Phase 4 Lab");
     const harleyId = await profileIdBySubject(ctx.t, "1");
@@ -1653,7 +1631,7 @@ describe("Phase 4 comms + notify", () => {
       (await notifs(ctx.tMaker, orgId)).find(
         (n) => n.templateKey === "booking.created",
       )?.status,
-    ).toBe("cancelled");
+    ).toBe("sent");
     const remindersAfterCancel = await rems(ctx, orgId);
     expect(remindersAfterCancel).toHaveLength(2);
     expect(remindersAfterCancel.every((r) => r.status === "cancelled")).toBe(
@@ -1738,9 +1716,7 @@ describe("Phase 4 review regressions: reminder timing boundaries", () => {
         attempts: 0,
       }),
     );
-    const result = await dispatch(ctx, now);
-    expect(result.dispatched).toBe(0);
-    expect(result.cancelled).toBeGreaterThanOrEqual(1);
+    expect(await fire(ctx, staleId, now)).toEqual({ status: "cancelled" });
     const row = await doc(ctx, "reminders", staleId);
     expect(row?.status).toBe("cancelled");
     expect(row?.lastError).toMatch(/reference time/);

@@ -1,17 +1,11 @@
-// Notify settings service: notificationSettings ownership + quiet recompute.
+// Notify settings service: notificationSettings ownership.
 import { ConvexError } from "convex/values";
-import { internal } from "../../_generated/api";
 import type { Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { writeAudit } from "../../lib/audit";
-import {
-  type RecomputeQuietDeferredNotificationsForOrgResult,
-  recomputeQuietDeferredNotificationsForOrg,
-} from "./queue";
 
 type SettingsDbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
-type SettingsWriteCtx = Pick<MutationCtx, "db"> &
-  Partial<Pick<MutationCtx, "scheduler">>;
+type SettingsWriteCtx = Pick<MutationCtx, "db">;
 
 export const DEFAULT_NOTIFICATION_SETTINGS = {
   quietHoursEnabled: false,
@@ -57,44 +51,6 @@ export async function getNotificationSettingsForOrg(
   };
 }
 
-export async function continueQuietDeferredRecompute(
-  ctx: SettingsWriteCtx,
-  args: {
-    organizationId: Id<"organizations">;
-    cursor?: string;
-    generation?: number;
-  },
-): Promise<RecomputeQuietDeferredNotificationsForOrgResult> {
-  if (args.generation !== undefined) {
-    const current = await findSettingsRow(ctx, args.organizationId);
-    if ((current?.quietRecomputeGeneration ?? 0) !== args.generation) {
-      return { scanned: 0, pulledEarlier: 0, truncated: false };
-    }
-  }
-  const result = await recomputeQuietDeferredNotificationsForOrg(ctx, {
-    organizationId: args.organizationId,
-    ...(args.cursor !== undefined ? { cursor: args.cursor } : {}),
-  });
-  if (
-    result.truncated &&
-    result.nextCursor !== undefined &&
-    ctx.scheduler !== undefined
-  ) {
-    await ctx.scheduler.runAfter(
-      0,
-      internal.notify.settings.continueQuietDeferredRecompute,
-      {
-        organizationId: args.organizationId,
-        cursor: result.nextCursor,
-        ...(args.generation !== undefined
-          ? { generation: args.generation }
-          : {}),
-      },
-    );
-  }
-  return result;
-}
-
 function normalizeReminderOffsets(offsets: ReadonlyArray<number>): number[] {
   if (offsets.length > 10) {
     throw new ConvexError("At most 10 reminder offsets are supported");
@@ -137,19 +93,11 @@ export async function upsertNotificationSettingsForOrg(
     args.reminderOffsetsMinutes,
   );
   const existing = await findSettingsRow(ctx, args.organizationId);
-  const previous = existing ?? DEFAULT_NOTIFICATION_SETTINGS;
-  const quietChanged =
-    previous.quietHoursEnabled !== args.quietHoursEnabled ||
-    previous.quietHoursStartMinute !== args.quietHoursStartMinute ||
-    previous.quietHoursEndMinute !== args.quietHoursEndMinute;
-  const quietRecomputeGeneration =
-    (existing?.quietRecomputeGeneration ?? 0) + (quietChanged ? 1 : 0);
   const values = {
     quietHoursEnabled: args.quietHoursEnabled,
     quietHoursStartMinute: args.quietHoursStartMinute,
     quietHoursEndMinute: args.quietHoursEndMinute,
     reminderOffsetsMinutes,
-    quietRecomputeGeneration,
     updatedBy: args.actorProfileId,
   };
   if (existing) {
@@ -158,13 +106,6 @@ export async function upsertNotificationSettingsForOrg(
     await ctx.db.insert("notificationSettings", {
       organizationId: args.organizationId,
       ...values,
-    });
-  }
-  // Patch-only-if-earlier; generation bump makes stale continuations exit.
-  if (quietChanged) {
-    await continueQuietDeferredRecompute(ctx, {
-      organizationId: args.organizationId,
-      generation: quietRecomputeGeneration,
     });
   }
   await writeAudit(ctx, {

@@ -15,8 +15,11 @@ import {
   requirePolicy,
   requireStaffTier,
 } from "../../lib/authz";
-import { compareByCreationAsc, resolveScanLimit } from "../../lib/invariants";
-import { resolveFutureScheduleTime } from "../../lib/scheduling";
+import {
+  compareByCreationAsc,
+  MAX_DATE_MS,
+  resolveScanLimit,
+} from "../../lib/invariants";
 import { truncateUtf16Safe } from "../../lib/text";
 import {
   getEffectHandler,
@@ -49,6 +52,16 @@ function assertNow(now: number): void {
   if (!Number.isSafeInteger(now)) {
     throw new ConvexError("now must be an epoch-ms safe integer");
   }
+}
+
+function resolveFutureScheduleTime(
+  now: number,
+  timestamp: number,
+): number | null {
+  if (!Number.isFinite(now) || !Number.isFinite(timestamp)) return null;
+  if (now >= MAX_DATE_MS) return null;
+  const clamped = Math.min(MAX_DATE_MS, Math.trunc(timestamp));
+  return clamped > now ? clamped : null;
 }
 
 /** Unpark order-deferred pending effect rows for an aggregate. */

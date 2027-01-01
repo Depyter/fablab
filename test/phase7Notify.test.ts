@@ -49,9 +49,6 @@ const enqueue = (ctx: Ctx, args: EnqueueArgs) =>
     ...args,
   });
 
-const deliver = (ctx: Ctx, now: number) =>
-  ctx.t.mutation(internal.notify.queue.deliverDueNotifications, { now });
-
 const deliveries = (
   ctx: Ctx,
   organizationId: Id<"organizations">,
@@ -106,12 +103,6 @@ describe("Phase 7.2 notify resend + template gaps", () => {
       idempotencyKey: "resend-ok-1",
       now,
     });
-    expect(await deliver(ctx, now)).toMatchObject({
-      processed: 1,
-      sent: 1,
-      retried: 0,
-      deadLettered: 0,
-    });
     expect(await getNotif(ctx, emailQueued.notificationId)).toMatchObject({
       status: "sent",
       attempts: 1,
@@ -142,10 +133,6 @@ describe("Phase 7.2 notify resend + template gaps", () => {
       idempotencyKey: "inapp-ok-1",
       now: now + 1,
     });
-    expect(await deliver(ctx, now + 10)).toMatchObject({
-      processed: 1,
-      sent: 1,
-    });
     expect(
       (await deliveries(ctx, organizationId, inAppQueued.notificationId))[0],
     ).toMatchObject({
@@ -172,12 +159,6 @@ describe("Phase 7.2 notify resend + template gaps", () => {
       payload: bookingPayload("Bad Address", "Bad Email"),
       idempotencyKey: "bad-email-1",
       now: baseNow,
-    });
-    expect(await deliver(ctx, baseNow)).toMatchObject({
-      processed: 1,
-      sent: 0,
-      retried: 0,
-      deadLettered: 1,
     });
     const row = await getNotif(ctx, badQueued.notificationId);
     expect(row).toMatchObject({ status: "deadLetter", attempts: 1 });
@@ -245,13 +226,18 @@ describe("Phase 7.2 notify resend + template gaps", () => {
       expectedFireAt,
     );
     expect(expectedFireAt).toBeGreaterThan(quietAt);
-    expect(await deliver(ctx, quietAt)).toMatchObject({
-      processed: 0,
-      sent: 0,
+    expect(await getNotif(ctx, queued.notificationId)).toMatchObject({
+      status: "pending",
+      scheduledFunctionId: expect.anything(),
     });
-    expect(await deliver(ctx, expectedFireAt)).toMatchObject({
-      processed: 1,
-      sent: 1,
+    expect(
+      await ctx.t.mutation(internal.notify.queue.sendScheduledNotification, {
+        notificationId: queued.notificationId,
+        now: expectedFireAt,
+      }),
+    ).toEqual({ status: "sent" });
+    expect(await getNotif(ctx, queued.notificationId)).toMatchObject({
+      status: "sent",
     });
     expect(
       (await deliveries(ctx, organizationId, queued.notificationId))[0],
@@ -284,11 +270,6 @@ describe("Phase 7.2 notify resend + template gaps", () => {
       payload: { title: "News", message: "Hello" },
       idempotencyKey: "opt-out-announcement-1",
       now: optOutAt + 1,
-    });
-    expect(await deliver(ctx, optOutAt + 10)).toMatchObject({
-      processed: 2,
-      sent: 0,
-      cancelled: 2,
     });
     for (const id of [
       reminderQueued.notificationId,
@@ -517,12 +498,6 @@ describe("Phase 7.2 notify resend + template gaps", () => {
       payload: bookingPayload("Bad Address", "Bad"),
       idempotencyKey: "bad-crlf-1",
       now: badNow,
-    });
-    expect(await deliver(ctx, badNow)).toMatchObject({
-      processed: 3,
-      sent: 2,
-      retried: 0,
-      deadLettered: 1,
     });
     const badRow = await getNotif(ctx, badQueued.notificationId);
     expect(badRow).toMatchObject({ status: "deadLetter", attempts: 1 });

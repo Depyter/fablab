@@ -1,7 +1,6 @@
 // Notify occurrence announcements service: commsAnnouncements ownership.
 import { ConvexError } from "convex/values";
 import { idempotencyKey as buildIdempotencyKey } from "../../../shared/notifications";
-import { internal } from "../../_generated/api";
 import type { Id } from "../../_generated/dataModel";
 import type { MutationCtx } from "../../_generated/server";
 import {
@@ -16,7 +15,6 @@ import {
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
 import { assertNoControlChars } from "../../lib/invariants";
-import { resolveSafeWakeAt } from "../../lib/scheduling";
 import { getPreferencesFor } from "./preferences";
 import {
   enqueueNotification,
@@ -82,7 +80,7 @@ async function collectAnnouncementRecipients(
 }
 
 export async function sendAnnouncementForOrg(
-  ctx: { db: MutationCtx["db"]; scheduler?: MutationCtx["scheduler"] },
+  ctx: MutationCtx,
   args: {
     organizationId: Id<"organizations">;
     occurrenceId: Id<"occurrences">;
@@ -168,22 +166,12 @@ export async function sendAnnouncementForOrg(
         String(participantId),
       ]),
       now,
+      deferDelivery: true,
       preRendered,
-      skipSchedule: true,
     });
     recipientCount++;
   }
 
-  if (recipientCount > 0 && ctx.scheduler && preRendered !== undefined) {
-    const wakeAt = resolveSafeWakeAt(now, preRendered.fireAt);
-    if (wakeAt !== null) {
-      await ctx.scheduler.runAt(
-        wakeAt,
-        internal.notify.queue.deliverDueNotifications,
-        {},
-      );
-    }
-  }
   await writeAudit(ctx, {
     organizationId: args.organizationId,
     actorProfileId: args.actorProfileId,

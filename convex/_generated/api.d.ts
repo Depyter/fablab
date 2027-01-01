@@ -104,10 +104,7 @@ import type * as lib_pagination from "../lib/pagination.js";
 import type * as lib_profileHelpers from "../lib/profileHelpers.js";
 import type * as lib_providers_errors from "../lib/providers/errors.js";
 import type * as lib_providers_openai from "../lib/providers/openai.js";
-import type * as lib_providers_resend from "../lib/providers/resend.js";
-import type * as lib_providers_timeout from "../lib/providers/timeout.js";
 import type * as lib_readBudget from "../lib/readBudget.js";
-import type * as lib_scheduling from "../lib/scheduling.js";
 import type * as lib_text from "../lib/text.js";
 import type * as notify_announcements from "../notify/announcements.js";
 import type * as notify_emailEvents from "../notify/emailEvents.js";
@@ -116,7 +113,6 @@ import type * as notify_queue from "../notify/queue.js";
 import type * as notify_reminders from "../notify/reminders.js";
 import type * as notify_resend from "../notify/resend.js";
 import type * as notify_service from "../notify/service.js";
-import type * as notify_service_aggregateCancellation from "../notify/service/aggregateCancellation.js";
 import type * as notify_service_announcements from "../notify/service/announcements.js";
 import type * as notify_service_emailEvents from "../notify/service/emailEvents.js";
 import type * as notify_service_preferences from "../notify/service/preferences.js";
@@ -148,6 +144,7 @@ import type * as webhooks_endpoints from "../webhooks/endpoints.js";
 import type * as webhooks_service from "../webhooks/service.js";
 import type * as webhooks_service_delivery from "../webhooks/service/delivery.js";
 import type * as webhooks_service_endpoints from "../webhooks/service/endpoints.js";
+import type * as webhooks_service_signing from "../webhooks/service/signing.js";
 import type * as webhooks_service_webhookWorkpool from "../webhooks/service/webhookWorkpool.js";
 
 import type {
@@ -253,10 +250,7 @@ declare const fullApi: ApiFromModules<{
   "lib/profileHelpers": typeof lib_profileHelpers;
   "lib/providers/errors": typeof lib_providers_errors;
   "lib/providers/openai": typeof lib_providers_openai;
-  "lib/providers/resend": typeof lib_providers_resend;
-  "lib/providers/timeout": typeof lib_providers_timeout;
   "lib/readBudget": typeof lib_readBudget;
-  "lib/scheduling": typeof lib_scheduling;
   "lib/text": typeof lib_text;
   "notify/announcements": typeof notify_announcements;
   "notify/emailEvents": typeof notify_emailEvents;
@@ -265,7 +259,6 @@ declare const fullApi: ApiFromModules<{
   "notify/reminders": typeof notify_reminders;
   "notify/resend": typeof notify_resend;
   "notify/service": typeof notify_service;
-  "notify/service/aggregateCancellation": typeof notify_service_aggregateCancellation;
   "notify/service/announcements": typeof notify_service_announcements;
   "notify/service/emailEvents": typeof notify_service_emailEvents;
   "notify/service/preferences": typeof notify_service_preferences;
@@ -297,6 +290,7 @@ declare const fullApi: ApiFromModules<{
   "webhooks/service": typeof webhooks_service;
   "webhooks/service/delivery": typeof webhooks_service_delivery;
   "webhooks/service/endpoints": typeof webhooks_service_endpoints;
+  "webhooks/service/signing": typeof webhooks_service_signing;
   "webhooks/service/webhookWorkpool": typeof webhooks_service_webhookWorkpool;
 }>;
 

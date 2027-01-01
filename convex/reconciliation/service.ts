@@ -52,7 +52,6 @@ import {
   estimateRowsReadBytes,
 } from "../lib/readBudget";
 import { truncateUtf16SafeWithSuffix } from "../lib/text";
-import { hasDueNotifications, hasDueReminders } from "../notify/service";
 import { listDueDomainEventIdsService } from "../outbox/service";
 export const DEFAULT_RECONCILIATION_LIMIT = 500;
 export const MAX_RECONCILIATION_LIMIT = 500;
@@ -1795,8 +1794,6 @@ export async function runReconciliation(
 }
 export interface SweepDueQueuesReport {
   outbox: boolean;
-  notifications: boolean;
-  reminders: boolean;
 }
 /** Hourly O(1) safety-net probe per queue; schedules only overdue workers. */
 export async function sweepDueQueues(
@@ -1804,11 +1801,10 @@ export async function sweepDueQueues(
   args: { now?: number } = {},
 ): Promise<SweepDueQueuesReport> {
   const now = args.now === undefined ? Date.now() : assertEpochMs(args.now);
-  const [outboxDue, notifications, reminders] = await Promise.all([
-    listDueDomainEventIdsService(ctx, { limit: 1, now }),
-    hasDueNotifications(ctx, now),
-    hasDueReminders(ctx, now),
-  ]);
+  const outboxDue = await listDueDomainEventIdsService(ctx, {
+    limit: 1,
+    now,
+  });
   const outbox = outboxDue.length > 0;
   if (outbox) {
     await ctx.scheduler.runAfter(
@@ -1817,19 +1813,5 @@ export async function sweepDueQueues(
       {},
     );
   }
-  if (notifications) {
-    await ctx.scheduler.runAfter(
-      0,
-      internal.notify.queue.deliverDueNotifications,
-      {},
-    );
-  }
-  if (reminders) {
-    await ctx.scheduler.runAfter(
-      0,
-      internal.notify.reminders.dispatchDueReminders,
-      {},
-    );
-  }
-  return { outbox, notifications, reminders };
+  return { outbox };
 }

@@ -6,7 +6,7 @@
 // 2. Zero direct ctx.db access outside service paths and zero dynamic table/index args.
 // 3. Cross-context relative imports target only the owner's service barrel.
 // 4. Every query uses withIndex/withSearchIndex on a valid index for that table,
-//    no unbounded .collect() or query-builder iteration, no dead schema indexes.
+//    no unbounded .collect() or unindexed query iteration, no dead schema indexes.
 // 5. ctx.storage.* stays inside convex/filesGateway/service/**.
 // 6. Moderation visibility uses only the strict fail-closed gate.
 // 7. No convex/*/service/** module imports endpoint wrappers from convex/lib/authz
@@ -844,14 +844,34 @@ function analyzeFile(file: string, sf: ts.SourceFile): FileFacts {
       }
     }
 
-    // Track for-await over query variables/chains.
+    // Allow indexed query async iteration; flag unindexed for-await loops.
     if (ts.isForOfStatement(node) && node.awaitModifier !== undefined) {
       const expr = unwrapTsExpr(node.expression);
-      if (ts.isIdentifier(expr) && lookupQueryVar(currentScope, expr.text)) {
-        facts.queryIterations.push(`${file}:${lineOf(sf, node)}`);
-      } else if (ts.isCallExpression(expr)) {
-        if (decomposeQueryChain(expr, currentScope) !== null) {
+      if (ts.isIdentifier(expr)) {
+        const chain = lookupQueryVar(currentScope, expr.text);
+        if (chain !== null && chain.indexes.length === 0) {
           facts.queryIterations.push(`${file}:${lineOf(sf, node)}`);
+        }
+      } else if (ts.isCallExpression(expr)) {
+        const parsed = decomposeQueryChain(expr, currentScope);
+        if (parsed !== null) {
+          const hasIndex =
+            parsed.kind === "direct"
+              ? parsed.steps.some(
+                  (step) =>
+                    step.method === "withIndex" ||
+                    step.method === "withSearchIndex",
+                )
+              : (lookupQueryVar(currentScope, parsed.varName)?.indexes.length ??
+                  0) > 0 ||
+                parsed.steps.some(
+                  (step) =>
+                    step.method === "withIndex" ||
+                    step.method === "withSearchIndex",
+                );
+          if (!hasIndex) {
+            facts.queryIterations.push(`${file}:${lineOf(sf, node)}`);
+          }
         }
       }
     }
@@ -1108,7 +1128,7 @@ describe("context boundaries: imports & service/authz isolation", () => {
 });
 
 describe("context boundaries: query discipline & schema indexes", () => {
-  test("every production query uses a valid table index, no .collect(), no iteration, and bounded take literals", () => {
+  test("every production query uses a valid table index, no .collect(), no unindexed iteration, and bounded take literals", () => {
     const unindexed: string[] = [];
     const collects: string[] = [];
     const dynamicOrUnknownIndexes: string[] = [];
@@ -1287,6 +1307,29 @@ describe("context boundaries: AST analyzer self-tests", () => {
     );
     expect(facts.queryIterations).toHaveLength(1);
     expect(facts.queryChains.flatMap((c) => c.hugeTakes)).toHaveLength(0);
+  });
+
+  test("allows indexed query async iteration but flags unindexed for-await", () => {
+    const file = "convex/notify/service/sample.ts";
+    const facts = analyzeFile(
+      file,
+      parseSnippet(
+        file,
+        [
+          `async function indexed(ctx: any) {`,
+          `  for await (const row of ctx.db.query("notifications").withIndex("by_org", (q: any) => q.eq("organizationId", "x"))) {`,
+          `    void row;`,
+          `  }`,
+          `}`,
+          `async function unindexed(ctx: any) {`,
+          `  for await (const row of ctx.db.query("notifications")) {`,
+          `    void row;`,
+          `  }`,
+          `}`,
+        ].join("\n"),
+      ),
+    );
+    expect(facts.queryIterations).toHaveLength(1);
   });
 
   test("flags huge take bounds via constants and constant arithmetic", () => {

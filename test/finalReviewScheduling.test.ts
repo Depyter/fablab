@@ -3,47 +3,12 @@ import { internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import type { ActionCtx, MutationCtx } from "../convex/_generated/server";
 import { MAX_DATE_MS } from "../convex/lib/invariants";
-import type { ResendComponentAdapter } from "../convex/lib/providers/resend";
-import {
-  deliverDueNotifications,
-  enqueueNotification,
-  resolveSafeWakeAt,
-} from "../convex/notify/service/queue";
-import {
-  dispatchDueReminders,
-  hasDueReminders,
-  scheduleReminders,
-} from "../convex/notify/service/reminders";
-import {
-  continueQuietDeferredRecompute,
-  upsertNotificationSettingsForOrg,
-} from "../convex/notify/service/settings";
+import { scheduleReminders } from "../convex/notify/service/reminders";
 import { processDomainEventsService } from "../convex/outbox/service/outbox";
-import { sweepDueQueues } from "../convex/reconciliation/service";
-import {
-  applyQuietHoursZoned,
-  wallPartsAt,
-  wallTimeToEpoch,
-} from "../shared/zonedTime";
-import {
-  addMember,
-  HOUR_MS,
-  insertBooking,
-  insertNotification,
-  insertOrg,
-} from "./fixtures";
-import {
-  flushScheduledFunctions,
-  setupUsers,
-  type TestSetup,
-  withFakeClock,
-} from "./helper";
+import { addMember, HOUR_MS, insertBooking, insertOrg } from "./fixtures";
+import { flushScheduledFunctions, setupUsers, type TestSetup } from "./helper";
 
-type SchedulerLike = NonNullable<
-  Parameters<typeof enqueueNotification>[0]["scheduler"]
->;
-type Db = MutationCtx["db"];
-type Spy = ReturnType<typeof makeSchedulerSpy>;
+type SchedulerLike = Parameters<typeof scheduleReminders>[0]["scheduler"];
 
 function makeSchedulerSpy() {
   const runAt: Array<{ ts: number; fn: unknown }> = [];
@@ -64,12 +29,13 @@ function makeSchedulerSpy() {
 
 const withActionScheduler = <T>(
   ctx: TestSetup,
-  spy: Spy,
+  spy: ReturnType<typeof makeSchedulerSpy>,
   fn: (actionCtx: ActionCtx) => Promise<T>,
 ) =>
   ctx.t.action((actionCtx) =>
     fn({ ...actionCtx, scheduler: spy.scheduler } as never as ActionCtx),
   );
+
 const dbGet = <
   T extends
     | "notifications"
@@ -88,70 +54,18 @@ async function createOrgFixture(
   timeZone = "Asia/Manila",
 ) {
   const organizationId = await insertOrg(ctx.t, name);
-  if (timeZone !== "Asia/Manila")
+  if (timeZone !== "Asia/Manila") {
     await ctx.t.run((c) =>
       c.db.patch("organizations", organizationId, { timeZone }),
     );
+  }
   await addMember(ctx, organizationId, ctx.makerId, "owner");
   return organizationId;
 }
 
-const failingTransientResend = (): ResendComponentAdapter => ({
-  sender: {
-    sendEmail: async () => {
-      throw Object.assign(new Error("upstream unavailable"), { status: 503 });
-    },
-  },
-  statusReader: { status: async () => null },
-});
-
-function quietTimes(anchorMs: number) {
-  const today = wallPartsAt(anchorMs, "Asia/Manila");
-  const quietAt = wallTimeToEpoch(
-    {
-      year: today.year,
-      month: today.month,
-      day: today.day,
-      hour: 23,
-      minute: 30,
-      second: 0,
-    },
-    "Asia/Manila",
-    {
-      onGap: "shift-forward",
-    },
-  ).epochMs;
-  const quietEnd = applyQuietHoursZoned(quietAt, {
-    startMinuteOfDay: 22 * 60,
-    endMinuteOfDay: 7 * 60,
-    timeZone: "Asia/Manila",
-  });
-  return { quietAt, quietEnd, secondAt: quietAt + 30 * 60_000 };
-}
-
-const upsertQuiet = (
-  ctx: TestSetup,
-  organizationId: Id<"organizations">,
-  quietHoursEnabled: boolean,
-  spy?: Spy,
-) =>
-  ctx.t.run((c) =>
-    upsertNotificationSettingsForOrg(
-      { db: c.db, ...(spy ? { scheduler: spy.scheduler } : {}) },
-      {
-        organizationId,
-        actorProfileId: ctx.makerId,
-        quietHoursEnabled,
-        quietHoursStartMinute: 22 * 60,
-        quietHoursEndMinute: 7 * 60,
-        reminderOffsetsMinutes: [60],
-      },
-    ),
-  );
-
 type NewDomainEvent = Omit<Doc<"domainEvents">, "_id" | "_creationTime">;
 const insertDomainEvent = (
-  db: Db,
+  db: MutationCtx["db"],
   args: Partial<NewDomainEvent> & Pick<NewDomainEvent, "aggregateId">,
 ) =>
   db.insert("domainEvents", {
@@ -163,59 +77,6 @@ const insertDomainEvent = (
     sequence: 1,
     ...args,
   });
-
-type NewReminder = Omit<Doc<"reminders">, "_id" | "_creationTime">;
-const seedReminder = (
-  db: Db,
-  ctx: TestSetup,
-  orgId: Id<"organizations">,
-  key: string,
-  ov: Partial<NewReminder>,
-) =>
-  db.insert("reminders", {
-    organizationId: orgId,
-    recipientProfileId: ctx.makerId,
-    aggregateType: "custom",
-    aggregateId: key,
-    reminderKey: "custom.upcoming",
-    offsetMinutesBefore: 60,
-    channel: "inApp",
-    status: "scheduled",
-    idempotencyKey: key,
-    context: "{}",
-    referenceTime: 0,
-    fireAt: 0,
-    ...ov,
-  });
-
-const deliver = (
-  ctx: TestSetup,
-  spy: Spy,
-  now: number,
-  limit = 10,
-  resend?: ResendComponentAdapter,
-) =>
-  ctx.t.run((c) =>
-    deliverDueNotifications(
-      { db: c.db, scheduler: spy.scheduler },
-      { now, limit },
-      resend ? { resend } : undefined,
-    ),
-  );
-const dispatchReminders = (
-  ctx: TestSetup,
-  now: number,
-  spy?: Spy,
-  limit?: number,
-) =>
-  ctx.t.run((c) =>
-    dispatchDueReminders(
-      { db: c.db, ...(spy ? { scheduler: spy.scheduler } : {}) },
-      { now, ...(limit !== undefined ? { limit } : {}) },
-    ),
-  );
-const hasDue = (ctx: TestSetup, now: number) =>
-  ctx.t.run((c) => hasDueReminders({ db: c.db }, now));
 
 describe("final review scheduling regressions", () => {
   test("P2: legacy domain events with undefined nextAttemptAt are selected per lane without duplicates", async () => {
@@ -267,261 +128,6 @@ describe("final review scheduling regressions", () => {
     expect(
       await ctx.t.query(internal.bookings.outbox.countDueDomainEvents, { now }),
     ).toBeGreaterThanOrEqual(dueIds.length);
-  });
-
-  test("P2: quiet-hours enqueue preserves original fire time, disable pulls earlier and schedules earliest wake across toggles", async () => {
-    const ctx = await setupUsers();
-    const orgId = await createOrgFixture(ctx, "Final Review Quiet Lab");
-    const fakeNow = Date.now();
-    await withFakeClock(fakeNow, async () => {
-      const { quietAt, quietEnd, secondAt } = quietTimes(fakeNow);
-      expect(secondAt).toBeLessThan(quietEnd);
-      const spy = makeSchedulerSpy();
-      await upsertQuiet(ctx, orgId, true, spy);
-      spy.runAt.length = 0;
-      spy.runAfter.length = 0;
-
-      const { firstId, secondId } = await ctx.t.run(async (c) => {
-        const deps = { db: c.db, scheduler: spy.scheduler };
-        const enqueue = (
-          bookingTitle: string,
-          idempotencyKey: string,
-          now: number,
-        ) =>
-          enqueueNotification(deps, {
-            organizationId: orgId,
-            recipientProfileId: ctx.makerId,
-            channel: "inApp",
-            templateKey: "booking.created",
-            eventType: "booking.created",
-            payload: { bookingTitle, participantName: "Maker", totalCents: 0 },
-            idempotencyKey,
-            now,
-          });
-        return {
-          firstId: (
-            await enqueue("Quiet first", "final-review-quiet-first", quietAt)
-          ).notificationId,
-          secondId: (
-            await enqueue("Quiet second", "final-review-quiet-second", secondAt)
-          ).notificationId,
-        };
-      });
-      const getPair = async () => ({
-        first: await dbGet(ctx, "notifications", firstId),
-        second: await dbGet(ctx, "notifications", secondId),
-      });
-
-      const rowsBefore = await getPair();
-      expect(rowsBefore.first?.nextAttemptAt).toBe(quietEnd);
-      expect(rowsBefore.second?.nextAttemptAt).toBe(quietEnd);
-      expect(rowsBefore.first?.fireAt).toBe(quietEnd);
-      spy.runAt.length = 0;
-      spy.runAfter.length = 0;
-
-      await upsertQuiet(ctx, orgId, false, spy);
-      const rowsDisabled = await getPair();
-      expect(rowsDisabled.first?.nextAttemptAt).toBe(quietAt);
-      expect(rowsDisabled.second?.nextAttemptAt).toBe(secondAt);
-      const expectedWake = Math.max(fakeNow + 1_000, quietAt);
-      expect(expectedWake).toBeLessThanOrEqual(MAX_DATE_MS);
-      expect(spy.runAt).toHaveLength(1);
-      expect(spy.runAt[0]?.ts).toBe(expectedWake);
-
-      spy.runAt.length = 0;
-      spy.runAfter.length = 0;
-      await upsertQuiet(ctx, orgId, true, spy);
-      expect((await getPair()).first?.nextAttemptAt).toBe(quietAt);
-      expect(spy.runAt).toHaveLength(0);
-
-      expect(await deliver(ctx, spy, quietAt, 10)).toMatchObject({
-        processed: 1,
-        deferred: 1,
-        sent: 0,
-      });
-      expect((await getPair()).first?.nextAttemptAt).toBe(quietEnd);
-
-      spy.runAt.length = 0;
-      await upsertQuiet(ctx, orgId, false, spy);
-      expect((await getPair()).first?.nextAttemptAt).toBe(quietAt);
-      expect(spy.runAt).toHaveLength(1);
-      expect(spy.runAt[0]?.ts).toBe(expectedWake);
-    });
-  });
-
-  test("P2: quiet recompute continues past 2000 pending rows until all are pulled", async () => {
-    const ctx = await setupUsers();
-    const orgId = await createOrgFixture(
-      ctx,
-      "Final Review Quiet Continuation Lab",
-    );
-    const now = Date.now();
-    const requestedAt = now - 120_000;
-    const quietEnd = now + HOUR_MS;
-    const total = 2_001;
-    await ctx.t.run((c) =>
-      c.db.insert("notificationSettings", {
-        organizationId: orgId,
-        quietHoursEnabled: true,
-        quietHoursStartMinute: 22 * 60,
-        quietHoursEndMinute: 7 * 60,
-        reminderOffsetsMinutes: [60],
-        updatedBy: ctx.makerId,
-      }),
-    );
-    for (let start = 0; start < total; start += 500) {
-      await ctx.t.run(async (c) => {
-        for (let i = start; i < Math.min(total, start + 500); i++) {
-          await c.db.insert("notifications", {
-            organizationId: orgId,
-            recipientProfileId: ctx.makerId,
-            channel: "inApp",
-            templateKey: "booking.created",
-            eventType: "booking.created",
-            subject: `Quiet continuation ${i}`,
-            body: "Body",
-            payload: "{}",
-            status: "pending",
-            idempotencyKey: `quiet-continuation-${i}`,
-            fireAt: quietEnd,
-            requestedFireAt: requestedAt,
-            nextAttemptAt: quietEnd,
-            attempts: 0,
-          });
-        }
-      });
-    }
-    const spy = makeSchedulerSpy();
-    await upsertQuiet(ctx, orgId, false, spy);
-    const continuation = spy.runAfter.find((call) => call.delay === 0);
-    expect(continuation).toBeDefined();
-    const continuationArgs = continuation?.args as
-      | {
-          organizationId: Id<"organizations">;
-          cursor: string;
-          generation: number;
-        }
-      | undefined;
-    expect(continuationArgs?.organizationId).toBe(orgId);
-    expect(continuationArgs?.generation).toBeTypeOf("number");
-
-    const countPulled = () =>
-      ctx.t.run(
-        async (c) =>
-          (
-            await c.db
-              .query("notifications")
-              .withIndex("by_org_status", (q) =>
-                q.eq("organizationId", orgId).eq("status", "pending"),
-              )
-              .collect()
-          ).filter((row) => row.nextAttemptAt === requestedAt).length,
-      );
-    expect(await countPulled()).toBe(2_000);
-
-    await ctx.t.run((c) =>
-      continueQuietDeferredRecompute(
-        { db: c.db, scheduler: spy.scheduler },
-        {
-          organizationId: orgId,
-          cursor: continuationArgs?.cursor ?? "",
-          ...(continuationArgs?.generation !== undefined
-            ? { generation: continuationArgs.generation }
-            : {}),
-        },
-      ),
-    );
-    expect(await countPulled()).toBe(total);
-  }, 30_000);
-
-  test("P2: full quiet-deferred notification batch schedules bounded continuation for later due rows", async () => {
-    const ctx = await setupUsers();
-    const orgId = await createOrgFixture(
-      ctx,
-      "Final Review Queue Fairness Lab",
-    );
-    const { quietAt } = quietTimes(Date.now());
-    await upsertQuiet(ctx, orgId, true);
-    for (let i = 0; i < 3; i++) {
-      await insertNotification(ctx, {
-        organizationId: orgId,
-        channel: "inApp",
-        subject: `Subject ${i}`,
-        idempotencyKey: `final-review-deferred-${i}`,
-        fireAt: quietAt,
-        nextAttemptAt: quietAt,
-      });
-    }
-    const spy = makeSchedulerSpy();
-    expect(await deliver(ctx, spy, quietAt, 2)).toMatchObject({
-      processed: 2,
-      deferred: 2,
-      sent: 0,
-      retried: 0,
-    });
-    expect(spy.runAfter.some((call) => call.delay === 1_000)).toBe(true);
-  });
-
-  test("P2: full failing reminder batch schedules bounded continuation for later due reminders", async () => {
-    const ctx = await setupUsers();
-    const orgId = await createOrgFixture(
-      ctx,
-      "Final Review Reminder Fairness Lab",
-    );
-    const now = Date.now() + 60_000;
-    await ctx.t.run(async (c) => {
-      for (let i = 0; i < 3; i++) {
-        await seedReminder(c.db, ctx, orgId, `final-review-reminder-${i}`, {
-          referenceTime: now + HOUR_MS,
-          fireAt: now,
-          context: "not-json",
-          attempts: 0,
-          nextAttemptAt: now,
-        });
-      }
-    });
-    const spy = makeSchedulerSpy();
-    expect(await dispatchReminders(ctx, now, spy, 2)).toMatchObject({
-      dispatched: 0,
-      notificationsCreated: 0,
-      failed: 2,
-      cancelled: 0,
-    });
-    expect(spy.runAfter.some((call) => call.delay === 1_000)).toBe(true);
-  });
-
-  test("P1: reminder due loader skips future legacy and retry-backoff rows", async () => {
-    const ctx = await setupUsers();
-    const orgId = await createOrgFixture(
-      ctx,
-      "Final Review Reminder Legacy Lab",
-    );
-    const now = Date.now() + 60_000;
-    const dueId = await ctx.t.run(async (c) => {
-      for (let i = 0; i < 50; i++)
-        await seedReminder(c.db, ctx, orgId, `legacy-future-${i}`, {
-          referenceTime: MAX_DATE_MS,
-          fireAt: MAX_DATE_MS,
-        });
-      for (let i = 0; i < 200; i++) {
-        await seedReminder(c.db, ctx, orgId, `retry-backoff-${i}`, {
-          referenceTime: now + HOUR_MS,
-          fireAt: now - HOUR_MS,
-          attempts: 1,
-          nextAttemptAt: now + HOUR_MS,
-        });
-      }
-      return await seedReminder(c.db, ctx, orgId, "truly-due", {
-        referenceTime: now + HOUR_MS,
-        fireAt: now - 5 * 60_000,
-        context: "not-json",
-        attempts: 0,
-        nextAttemptAt: now - 5 * 60_000,
-      });
-    });
-    const result = await dispatchReminders(ctx, now, makeSchedulerSpy(), 50);
-    expect(result.failed + result.cancelled + result.dispatched).toBe(1);
-    expect((await dbGet(ctx, "reminders", dueId))?.attempts).toBe(1);
   });
 
   test("P2: full blocked/failed outbox batch schedules bounded continuation", async () => {
@@ -677,7 +283,7 @@ describe("final review scheduling regressions", () => {
     await flushScheduledFunctions(ctx.t);
   });
 
-  test("P3: boundary scheduling clamps wakes/retries to MAX_DATE_MS and terminates non-progressing retries", async () => {
+  test("P3: boundary scheduling clamps reminder jobs to MAX_DATE_MS and skips past-max reminders", async () => {
     const ctx = await setupUsers();
     const orgId = await createOrgFixture(
       ctx,
@@ -685,65 +291,85 @@ describe("final review scheduling regressions", () => {
       "UTC",
     );
     const nearMax = MAX_DATE_MS - 500;
-
-    const nearRowId = await insertNotification(ctx, {
-      organizationId: orgId,
-      fireAt: nearMax,
-      nextAttemptAt: nearMax,
-      idempotencyKey: "final-review-boundary-queue",
-    });
-    const queueSpy = makeSchedulerSpy();
-    expect(
-      await deliver(ctx, queueSpy, nearMax, 10, failingTransientResend()),
-    ).toMatchObject({ processed: 1, retried: 1 });
-    expect((await dbGet(ctx, "notifications", nearRowId))?.nextAttemptAt).toBe(
-      MAX_DATE_MS,
-    );
-    expect(queueSpy.runAt.every((call) => call.ts <= MAX_DATE_MS)).toBe(true);
-    expect(queueSpy.runAt[0]?.ts).toBe(MAX_DATE_MS);
-    await ctx.t.run((c) => c.db.delete("notifications", nearRowId));
-
-    const maxRowId = await insertNotification(ctx, {
-      organizationId: orgId,
-      fireAt: MAX_DATE_MS,
-      nextAttemptAt: MAX_DATE_MS,
-      idempotencyKey: "final-review-boundary-queue-max",
-    });
-    expect(
-      await deliver(
-        ctx,
-        makeSchedulerSpy(),
-        MAX_DATE_MS,
-        10,
-        failingTransientResend(),
-      ),
-    ).toMatchObject({ processed: 1, retried: 0, deadLettered: 1 });
-    expect((await dbGet(ctx, "notifications", maxRowId))?.status).toBe(
-      "deadLetter",
-    );
-
-    const reminderSpy = makeSchedulerSpy();
-    const reminderResult = await ctx.t.run((c) =>
-      scheduleReminders(
-        { db: c.db, scheduler: reminderSpy.scheduler },
-        {
-          organizationId: orgId,
-          recipientProfileId: ctx.makerId,
-          aggregateType: "custom",
-          aggregateId: "final-review-boundary-reminder",
-          reminderKey: "custom.upcoming",
-          referenceTime: MAX_DATE_MS + HOUR_MS + 60_000,
-          context: { title: "Boundary" },
-          now: nearMax,
-        },
-      ),
-    );
+    const { reminderResult, reminderRunAts, boundaryReminder, atMax } =
+      await ctx.t.run(async (c) => {
+        const reminderRunAts: number[] = [];
+        const scheduler = {
+          runAt: async (
+            ts: number,
+            fn: Parameters<typeof c.scheduler.runAt>[1],
+            args: Parameters<typeof c.scheduler.runAt>[2],
+          ) => {
+            reminderRunAts.push(ts);
+            return await c.scheduler.runAt(ts, fn, args);
+          },
+          runAfter: c.scheduler.runAfter.bind(c.scheduler),
+          cancel: c.scheduler.cancel.bind(c.scheduler),
+        } as unknown as SchedulerLike;
+        const reminderResult = await scheduleReminders(
+          { db: c.db, scheduler },
+          {
+            organizationId: orgId,
+            recipientProfileId: ctx.makerId,
+            aggregateType: "custom",
+            aggregateId: "final-review-boundary-reminder",
+            reminderKey: "custom.upcoming",
+            referenceTime: MAX_DATE_MS + HOUR_MS + 60_000,
+            context: { title: "Boundary" },
+            now: nearMax,
+          },
+        );
+        const boundaryReminder = await c.db
+          .query("reminders")
+          .withIndex("by_aggregate", (q) =>
+            q
+              .eq("organizationId", orgId)
+              .eq("aggregateType", "custom")
+              .eq("aggregateId", "final-review-boundary-reminder"),
+          )
+          .first();
+        const atMaxRunAts: number[] = [];
+        const atMaxScheduler = {
+          runAt: async (
+            ts: number,
+            fn: Parameters<typeof c.scheduler.runAt>[1],
+            args: Parameters<typeof c.scheduler.runAt>[2],
+          ) => {
+            atMaxRunAts.push(ts);
+            return await c.scheduler.runAt(ts, fn, args);
+          },
+          runAfter: c.scheduler.runAfter.bind(c.scheduler),
+          cancel: c.scheduler.cancel.bind(c.scheduler),
+        } as unknown as SchedulerLike;
+        const atMaxResult = await scheduleReminders(
+          { db: c.db, scheduler: atMaxScheduler },
+          {
+            organizationId: orgId,
+            recipientProfileId: ctx.makerId,
+            aggregateType: "custom",
+            aggregateId: "final-review-boundary-past",
+            reminderKey: "custom.upcoming",
+            referenceTime: MAX_DATE_MS + HOUR_MS + 60_000,
+            context: { title: "Past max" },
+            now: MAX_DATE_MS,
+          },
+        );
+        return {
+          reminderResult,
+          reminderRunAts,
+          boundaryReminder,
+          atMax: { scheduled: atMaxResult.scheduled, runAts: atMaxRunAts },
+        };
+      });
     expect(reminderResult.scheduled).toBe(1);
-    expect(reminderSpy.runAt.every((call) => call.ts <= MAX_DATE_MS)).toBe(
-      true,
-    );
-    expect(reminderSpy.runAt[0]?.ts).toBe(MAX_DATE_MS);
-    expect(resolveSafeWakeAt(MAX_DATE_MS, MAX_DATE_MS)).toBeNull();
+    expect(reminderRunAts).toEqual([MAX_DATE_MS]);
+    expect(boundaryReminder).toMatchObject({
+      status: "scheduled",
+      fireAt: MAX_DATE_MS,
+    });
+    expect(boundaryReminder?.scheduledFunctionId).toBeTruthy();
+    expect(atMax.scheduled).toBe(0);
+    expect(atMax.runAts).toEqual([]);
 
     const failureEventId = await ctx.t.run((c) =>
       insertDomainEvent(c.db, {
@@ -761,230 +387,5 @@ describe("final review scheduling regressions", () => {
         now: MAX_DATE_MS,
       }),
     ).toMatchObject({ recorded: true, attempts: 1, deadLettered: true });
-  });
-
-  test("head-of-line stale future-fire reminders cannot hide a due reminder from hasDueReminders, sweep, or dispatch", async () => {
-    const ctx = await setupUsers();
-    const orgId = await createOrgFixture(
-      ctx,
-      "Final Review Reminder Head Of Line Lab",
-    );
-    const now = Date.now() + 120_000;
-    const staleFireAt = now + HOUR_MS;
-    const { staleIds, dueId } = await ctx.t.run(async (c) => {
-      const staleIds: Array<Id<"reminders">> = [];
-      for (let i = 0; i < 25; i++) {
-        staleIds.push(
-          await seedReminder(c.db, ctx, orgId, `final-review-stale-head-${i}`, {
-            referenceTime: staleFireAt,
-            fireAt: staleFireAt,
-            attempts: 0,
-            nextAttemptAt: now - 60_000 + i,
-          }),
-        );
-      }
-      const dueId = await seedReminder(
-        c.db,
-        ctx,
-        orgId,
-        "final-review-truly-due-head",
-        {
-          referenceTime: now + HOUR_MS,
-          fireAt: now - 1_000,
-          context: JSON.stringify({
-            bookingTitle: "Head-of-line due",
-            participantName: "Maker",
-            startsAt: new Date(now + HOUR_MS).toISOString(),
-          }),
-          attempts: 0,
-          nextAttemptAt: now - 1_000,
-        },
-      );
-      return { staleIds, dueId };
-    });
-
-    expect(await hasDue(ctx, now)).toBe(true);
-    const sweepSpy = makeSchedulerSpy();
-    expect(
-      (
-        await ctx.t.run((c) =>
-          sweepDueQueues({ db: c.db, scheduler: sweepSpy.scheduler }, { now }),
-        )
-      ).reminders,
-    ).toBe(true);
-    expect(sweepSpy.runAfter).toHaveLength(1);
-    expect(sweepSpy.runAfter[0]?.delay).toBe(0);
-
-    const dispatchSpy = makeSchedulerSpy();
-    expect(await dispatchReminders(ctx, now, dispatchSpy)).toMatchObject({
-      dispatched: 1,
-      notificationsCreated: 1,
-      failed: 0,
-      cancelled: 0,
-    });
-    expect(dispatchSpy.runAt.some((call) => call.ts === staleFireAt)).toBe(
-      true,
-    );
-    expect((await dbGet(ctx, "reminders", dueId))?.status).toBe("dispatched");
-    const staleRows = await Promise.all(
-      staleIds.map((id) => dbGet(ctx, "reminders", id)),
-    );
-    expect(
-      staleRows.every(
-        (row) =>
-          row?.status === "scheduled" &&
-          row.nextAttemptAt === row.fireAt &&
-          row.fireAt === staleFireAt,
-      ),
-    ).toBe(true);
-
-    await ctx.t.run(async (c) => {
-      for (let i = 0; i < 100; i++)
-        await seedReminder(
-          c.db,
-          ctx,
-          orgId,
-          `final-review-stale-backlog-${i}`,
-          {
-            referenceTime: staleFireAt,
-            fireAt: staleFireAt,
-            attempts: 0,
-            nextAttemptAt: now - 60_000,
-          },
-        );
-    });
-    expect(await hasDue(ctx, now)).toBe(true);
-    const backlogSpy = makeSchedulerSpy();
-    expect(await dispatchReminders(ctx, now, backlogSpy, 50)).toMatchObject({
-      dispatched: 0,
-      notificationsCreated: 0,
-      failed: 0,
-      cancelled: 0,
-    });
-    expect(backlogSpy.runAfter.some((call) => call.delay === 1_000)).toBe(true);
-    expect(backlogSpy.runAt).toHaveLength(1);
-    expect(backlogSpy.runAt[0]?.ts).toBe(staleFireAt);
-    expect(
-      await ctx.t.run((c) =>
-        c.db
-          .query("reminders")
-          .withIndex("by_status_next_fire", (q) =>
-            q
-              .eq("status", "scheduled")
-              .gte("nextAttemptAt", -MAX_DATE_MS)
-              .lte("nextAttemptAt", now),
-          )
-          .take(100),
-      ),
-    ).toHaveLength(50);
-
-    const malformedIds = await ctx.t.run(async (c) => [
-      await seedReminder(c.db, ctx, orgId, "malformed-nan", {
-        referenceTime: now + HOUR_MS,
-        fireAt: Number.NaN,
-        attempts: 0,
-        nextAttemptAt: now - 1_000,
-      }),
-      await seedReminder(c.db, ctx, orgId, "malformed-inf", {
-        referenceTime: now + HOUR_MS,
-        fireAt: Number.POSITIVE_INFINITY,
-        attempts: 0,
-        nextAttemptAt: now - 1_000,
-      }),
-      await seedReminder(c.db, ctx, orgId, "malformed-max-date", {
-        referenceTime: MAX_DATE_MS,
-        fireAt: MAX_DATE_MS + 10_000,
-        attempts: 0,
-        nextAttemptAt: now - 1_000,
-      }),
-    ]);
-    expect(
-      (await dispatchReminders(ctx, MAX_DATE_MS, makeSchedulerSpy(), 200))
-        .cancelled,
-    ).toBeGreaterThanOrEqual(3);
-    expect(
-      (
-        await Promise.all(malformedIds.map((id) => dbGet(ctx, "reminders", id)))
-      ).every((r) => r?.status === "cancelled"),
-    ).toBe(true);
-  });
-
-  test("distinct parked and retry wake-ups do not swallow each other, and full legacyDue scans continue past -Infinity rows", async () => {
-    const ctx = await setupUsers();
-    const orgId = await createOrgFixture(
-      ctx,
-      "Final Review Distinct Reminder Wakes Lab",
-    );
-    const now = Date.now();
-    const parkedFireAt = now + 5_000;
-
-    await ctx.t.run(async (c) => {
-      await seedReminder(c.db, ctx, orgId, "distinct-parked", {
-        referenceTime: now + HOUR_MS,
-        fireAt: parkedFireAt,
-        attempts: 0,
-        nextAttemptAt: now - 1_000,
-      });
-      await seedReminder(c.db, ctx, orgId, "distinct-retry", {
-        referenceTime: now + HOUR_MS,
-        fireAt: now - 1_000,
-        context: "not-json",
-        attempts: 0,
-        nextAttemptAt: now - 1_000,
-      });
-    });
-    const wakeSpy = makeSchedulerSpy();
-    expect((await dispatchReminders(ctx, now, wakeSpy, 10)).failed).toBe(1);
-    expect(wakeSpy.runAt.map((call) => call.ts).sort((a, b) => a - b)).toEqual([
-      parkedFireAt,
-      now + 30_000,
-    ]);
-
-    await ctx.t.run((c) =>
-      seedReminder(c.db, ctx, orgId, "probe-nan", {
-        referenceTime: now + HOUR_MS,
-        fireAt: Number.NaN,
-        attempts: 0,
-        nextAttemptAt: now - 1_000,
-      }),
-    );
-    expect(await hasDue(ctx, now)).toBe(true);
-    await dispatchReminders(ctx, now, undefined, 10);
-
-    const { negInfId, legacyIds } = await ctx.t.run(async (c) => {
-      const negInfId = await seedReminder(c.db, ctx, orgId, "legacy-neg-inf", {
-        referenceTime: now + HOUR_MS,
-        fireAt: Number.NEGATIVE_INFINITY,
-      });
-      const legacyIds: Array<Id<"reminders">> = [];
-      for (let i = 0; i < 2; i++) {
-        legacyIds.push(
-          await seedReminder(c.db, ctx, orgId, `legacy-valid-${i}`, {
-            referenceTime: now + HOUR_MS,
-            fireAt: now - 1_000 + i,
-            context: JSON.stringify({
-              bookingTitle: `Legacy Valid ${i}`,
-              participantName: "Maker",
-              startsAt: new Date(now + HOUR_MS).toISOString(),
-            }),
-          }),
-        );
-      }
-      return { negInfId, legacyIds };
-    });
-    const legacySpy = makeSchedulerSpy();
-    const legacyResult = await dispatchReminders(ctx, now, legacySpy, 2);
-    expect(legacyResult.cancelled).toBe(1);
-    expect(legacyResult.dispatched).toBe(1);
-    expect(legacySpy.runAfter.some((call) => call.delay === 1_000)).toBe(true);
-    expect((await dbGet(ctx, "reminders", negInfId))?.status).toBe("cancelled");
-    expect((await dispatchReminders(ctx, now, undefined, 2)).dispatched).toBe(
-      1,
-    );
-    expect(
-      (
-        await Promise.all(legacyIds.map((id) => dbGet(ctx, "reminders", id)))
-      ).every((r) => r?.status === "dispatched"),
-    ).toBe(true);
   });
 });

@@ -724,9 +724,6 @@ export default defineSchema({
     quietHoursStartMinute: v.number(),
     quietHoursEndMinute: v.number(),
     reminderOffsetsMinutes: v.array(v.number()),
-    // Bumped on quiet-hours changes so older scheduled recompute continuation
-    // chains become stale and exit instead of overlapping newer scans.
-    quietRecomputeGeneration: v.optional(v.number()),
     updatedBy: v.optional(v.id("userProfile")),
   }).index("by_org", ["organizationId"]),
 
@@ -749,16 +746,16 @@ export default defineSchema({
     ),
     idempotencyKey: v.string(),
     fireAt: v.number(),
-    // Original requested schedule time when quiet hours deferred `fireAt`, so
-    // later settings changes can pull the row earlier; absent means `fireAt`.
+    // Original requested schedule time when quiet hours deferred `fireAt`;
+    // absent means `fireAt` was not adjusted.
     requestedFireAt: v.optional(v.number()),
     nextAttemptAt: v.number(),
     attempts: v.number(),
     lastError: v.optional(v.string()),
     sentAt: v.optional(v.number()),
+    scheduledFunctionId: v.optional(v.id("_scheduled_functions")),
   })
     .index("by_org_idempotency", ["organizationId", "idempotencyKey"])
-    .index("by_status_next", ["status", "nextAttemptAt"])
     .index("by_org_status", ["organizationId", "status"])
     // Needed for org-wide newest-first pagination across all statuses.
     // eslint-disable-next-line @convex-dev/no-duplicate-indexes
@@ -780,17 +777,9 @@ export default defineSchema({
     providerMessageId: v.optional(v.string()),
     providerStatus: v.optional(v.string()),
     providerStatusUpdatedAt: v.optional(v.number()),
-    // Provider-status reconciliation aging (additive): legacy rows with all
-    // three undefined are treated as due/never-reconciled. The sweep stamps
-    // `nextProviderReconcileAt`/`providerReconcileMisses` on non-advancing
-    // outcomes and `providerReconcileDone` once misses/age exhaust polling.
-    nextProviderReconcileAt: v.optional(v.number()),
-    providerReconcileMisses: v.optional(v.number()),
-    providerReconcileDone: v.optional(v.boolean()),
   })
     .index("by_notification", ["notificationId"])
-    .index("by_provider_message", ["providerMessageId"])
-    .index("by_next_provider_reconcile", ["nextProviderReconcileAt"]),
+    .index("by_provider_message", ["providerMessageId"]),
 
   reminders: defineTable({
     organizationId: v.id("organizations"),
@@ -815,11 +804,9 @@ export default defineSchema({
     dispatchedAt: v.optional(v.number()),
     /** Earliest time a failed reminder may retry (backoff). */
     nextAttemptAt: v.optional(v.number()),
+    scheduledFunctionId: v.optional(v.id("_scheduled_functions")),
   })
     .index("by_org_idempotency", ["organizationId", "idempotencyKey"])
-    // Covers numeric nextAttemptAt due scans and explicit missing-nextAttemptAt
-    // legacy rows filtered by fireAt due time.
-    .index("by_status_next_fire", ["status", "nextAttemptAt", "fireAt"])
     // Needed for org-wide newest-first reminder listing.
     // eslint-disable-next-line @convex-dev/no-duplicate-indexes
     .index("by_org_created", ["organizationId"])

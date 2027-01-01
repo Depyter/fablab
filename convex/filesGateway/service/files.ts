@@ -14,10 +14,7 @@ import {
   assertFileModerationTransition,
   type FileModerationStatus,
 } from "../../lib/moderationState";
-import {
-  safeErrorMessage,
-  sanitizeProviderErrorMessage,
-} from "../../lib/providers/errors";
+import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
 import {
   type ModerationInput,
   moderateInputs,
@@ -98,7 +95,7 @@ function logGatewayError(
   error: unknown,
   contextId?: string,
 ): void {
-  const sanitized = sanitizeProviderErrorMessage(safeErrorMessage(error), {
+  const sanitized = sanitizeProviderErrorMessage(error, {
     maxLength: MAX_SAFE_LOG_ERROR_LENGTH,
   });
   if (contextId === undefined) console.error(message, sanitized);

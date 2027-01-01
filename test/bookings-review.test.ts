@@ -1282,14 +1282,14 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       notifs.filter(
         (n) =>
           n.templateKey === "booking.statusChanged" &&
-          n.status === "pending" &&
+          n.status === "sent" &&
           n.payload.includes('"to":"pending"'),
       ),
     ).toHaveLength(1);
     await flushScheduledFunctions(ctx.t);
   });
 
-  test("outbox cancellation twin events yield exactly one pending cancellation notification in either order + stale skip", async () => {
+  test("outbox cancellation twin events yield exactly one cancellation notification in either order + stale skip", async () => {
     const ctx = await setupUsers();
     const shop = await setupShop(ctx, "Cancellation Twin Lab");
     const e = env(ctx, shop.organizationId, shop.flatTypeId);
@@ -1346,8 +1346,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     for (const id of [bA.bookingId, bB.bookingId]) {
       expect(
         (await e.notifs(id)).filter(
-          (n) =>
-            n.templateKey === "booking.cancelled" && n.status === "pending",
+          (n) => n.templateKey === "booking.cancelled" && n.status === "sent",
         ),
       ).toHaveLength(1);
       expect((await e.rems(id)).some((r) => r.status === "scheduled")).toBe(
@@ -1374,15 +1373,14 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     ).toHaveLength(0);
     expect(
       reactivated.some(
-        (n) =>
-          n.templateKey === "booking.cancelled" && n.status === "cancelled",
+        (n) => n.templateKey === "booking.cancelled" && n.status === "sent",
       ),
     ).toBe(true);
     expect(
       reactivated.some(
         (n) =>
           n.templateKey === "booking.statusChanged" &&
-          n.status === "pending" &&
+          n.status === "sent" &&
           n.payload.includes('"to":"pending"'),
       ),
     ).toBe(true);
@@ -1698,7 +1696,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     await flushScheduledFunctions(ctx.t);
   });
 
-  test("terminal status cancels reminders without cancelling pending payment notifications", async () => {
+  test("terminal status cancels reminders without cancelling status notifications", async () => {
     const ctx = await setupUsers();
     const shop = await setupShop(ctx, "Terminal Reminders Lab");
     const orgId = shop.organizationId;
@@ -1718,8 +1716,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     await e.outbox();
 
     const pendingStatusNotif = (await e.notifs(bookingId)).find(
-      (n) =>
-        n.templateKey === "booking.statusChanged" && n.status === "pending",
+      (n) => n.templateKey === "booking.statusChanged" && n.status === "sent",
     );
     expect(pendingStatusNotif).toBeTruthy();
 

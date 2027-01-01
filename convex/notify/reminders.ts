@@ -8,8 +8,7 @@ import {
   requireStaffTier,
 } from "../lib/authz";
 import {
-  cancelRemindersForAggregateBatch as cancelRemindersForAggregateBatchService,
-  dispatchDueReminders as dispatchDueRemindersService,
+  fireReminder as fireReminderService,
   listRemindersForOrg,
 } from "./service/reminders";
 
@@ -18,24 +17,12 @@ export {
   scheduleReminders,
 } from "./service/reminders";
 
-export const cancelRemindersForAggregateBatch = internalMutation({
+export const fireReminder = internalMutation({
   args: {
-    organizationId: v.id("organizations"),
-    aggregateType: v.string(),
-    aggregateId: v.string(),
-    reason: v.string(),
-    cursor: v.optional(v.union(v.string(), v.null())),
-  },
-  handler: async (ctx, args) =>
-    await cancelRemindersForAggregateBatchService(ctx, args),
-});
-
-export const dispatchDueReminders = internalMutation({
-  args: {
-    limit: v.optional(v.number()),
+    reminderId: v.id("reminders"),
     now: v.optional(v.number()),
   },
-  handler: async (ctx, args) => await dispatchDueRemindersService(ctx, args),
+  handler: async (ctx, args) => await fireReminderService(ctx, args),
 });
 
 export const listReminders = authzQuery({

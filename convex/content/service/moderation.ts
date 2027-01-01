@@ -8,10 +8,7 @@ import {
 } from "../../../shared/policy";
 import { textModerationBypassEnabled } from "../../filesGateway/service";
 import { getOpenAiConfig } from "../../lib/config";
-import {
-  ProviderError,
-  sanitizeProviderErrorMessage,
-} from "../../lib/providers/errors";
+import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
 import {
   ModerationRequestError,
   moderateTexts,
@@ -98,49 +95,16 @@ export function stripModerationMetadata<
   } = doc;
   return rest;
 }
-const SAFE_OPENAI_VALIDATION_MESSAGES: ReadonlySet<string> = new Set([
-  "OPENAI_API_KEY is not configured",
-  "OpenAI moderation response is malformed: invalid JSON",
-  "OpenAI moderation response is malformed",
-]);
-function providerSafeMessage(error: ProviderError): string {
-  const base =
-    error.provider === "openai"
-      ? "OpenAI moderation request failed"
-      : `${error.provider} request failed`;
-  if (
-    error.provider === "openai" &&
-    error.code === "timeout" &&
-    error.status === undefined
-  ) {
-    return "OpenAI moderation request timed out";
-  }
-  if (SAFE_OPENAI_VALIDATION_MESSAGES.has(error.message)) {
-    return error.message;
-  }
-  if (
-    error.provider === "openai" &&
-    (error.message.startsWith("Moderation results incomplete: ") ||
-      /^Moderation result \d+ is malformed(?:$|: (?:flagged must be boolean|categories must be an object))$/.test(
-        error.message,
-      ))
-  ) {
-    return error.message;
-  }
-  return error.status !== undefined
-    ? `${base} with status ${error.status}`
-    : base;
-}
-// Reduces ProviderErrors to safe classification/status text; arbitrary errors
-// have keys redacted, controls stripped, and are bounded.
+// Reduces moderation errors to safe classification/status text; arbitrary
+// errors have keys redacted, controls stripped, and are bounded.
 export function sanitizeModerationErrorMessage(
   error: unknown,
   maxLength: number = MAX_ERROR_MESSAGE_LENGTH,
 ): string {
   const apiKey = getOpenAiConfig().apiKey;
   let raw: string;
-  if (error instanceof ProviderError) {
-    raw = providerSafeMessage(error);
+  if (error instanceof ModerationRequestError) {
+    raw = error.message;
   } else if (error instanceof Error) {
     raw = error.message;
   } else if (typeof error === "string") {
@@ -201,7 +165,7 @@ export async function validateTextContent(
     return await moderateTextItems(texts);
   } catch (error) {
     const safeMessage =
-      error instanceof ProviderError || error instanceof ModerationRequestError
+      error instanceof ModerationRequestError
         ? sanitizeModerationErrorMessage(error)
         : "unexpected moderation error";
     console.error("Text content validation failed:", safeMessage);

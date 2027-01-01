@@ -1505,7 +1505,7 @@ describe("periodic reconciliation", () => {
     ).toHaveLength(1);
   });
 
-  test("all 5 crons avoid minute 0, use hourly recovery sweep instead of sub-hourly pollers, and wire expected internal targets", async () => {
+  test("all 4 crons avoid minute 0, use hourly recovery sweep instead of sub-hourly pollers, and wire expected internal targets", async () => {
     const { default: crons } = await import("../convex/crons");
     expect(crons.isCrons).toBe(true);
     const jobs = crons.crons;
@@ -1514,7 +1514,6 @@ describe("periodic reconciliation", () => {
         "recover due async queues",
         "gateway purge orphaned files",
         "purge expired moderation tasks",
-        "reconcile notification provider statuses",
         "reconcile ledger and caches",
       ].sort(),
     );
@@ -1561,14 +1560,6 @@ describe("periodic reconciliation", () => {
         },
       ],
       [
-        "reconcile notification provider statuses",
-        {
-          name: "notify/queue:reconcileProviderStatuses",
-          args: [{ limit: 100 }],
-          schedule: { type: "daily", hourUTC: 5, minuteUTC: 5 },
-        },
-      ],
-      [
         "reconcile ledger and caches",
         {
           name: "reconciliation:runReconciliation",
@@ -1588,11 +1579,7 @@ describe("periodic reconciliation", () => {
 
     expect(
       await ctx.t.mutation(internal.reconciliation.sweepDueQueues, { now }),
-    ).toEqual({
-      outbox: false,
-      notifications: false,
-      reminders: false,
-    });
+    ).toEqual({ outbox: false });
 
     await ctx.t.run((c) =>
       c.db.insert("domainEvents", {
@@ -1611,11 +1598,7 @@ describe("periodic reconciliation", () => {
 
     expect(
       await ctx.t.mutation(internal.reconciliation.sweepDueQueues, { now }),
-    ).toEqual({
-      outbox: true,
-      notifications: false,
-      reminders: false,
-    });
+    ).toEqual({ outbox: true });
   });
 
   test("recordDomainEventFailure ignores missing/consumed rows and countDueDomainEvents validates now", async () => {
