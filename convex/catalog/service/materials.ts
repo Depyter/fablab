@@ -1,5 +1,4 @@
 import { ConvexError } from "convex/values";
-import { applyStockMovement, deriveStockStatus } from "../../../shared/ledger";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import {
@@ -23,6 +22,7 @@ import {
   resolveScanLimit,
   resolveSortOrder,
 } from "../../lib/invariants";
+import { applyStockMovement, deriveStockStatus } from "../../lib/ledger";
 import {
   isModerationVisible,
   type ModerationStatus,

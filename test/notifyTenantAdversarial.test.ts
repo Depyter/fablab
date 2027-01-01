@@ -2,6 +2,7 @@ import type { EmailEvent, EmailId } from "@convex-dev/resend";
 import { describe, expect, test, vi } from "vitest";
 import { internal } from "../convex/_generated/api";
 import type { Doc, Id, TableNames } from "../convex/_generated/dataModel";
+import { idempotencyKey as buildSharedIdempotencyKey } from "../convex/lib/notifications";
 import {
   buildResendProviderIdempotencyKey,
   cancelNotificationsForAggregate,
@@ -17,7 +18,6 @@ import {
   sendAnnouncementForOrg,
   sendScheduledNotification,
 } from "../convex/notify/service";
-import { idempotencyKey as buildSharedIdempotencyKey } from "../shared/notifications";
 import {
   applyQuietHoursZoned,
   wallPartsAt,

@@ -1,4 +1,5 @@
 import { ConvexError } from "convex/values";
+import { getAll } from "convex-helpers/server/relationships";
 import type { OrgRole } from "../../../shared/policy";
 import { isRecord } from "../../../shared/primitives";
 import { components, internal } from "../../_generated/api";
@@ -157,9 +158,7 @@ export async function getProfileNamesByIds(
   ctx: DbCtx,
   profileIds: ReadonlyArray<Id<"userProfile">>,
 ): Promise<Array<string | null>> {
-  const profiles = await Promise.all(
-    profileIds.map((profileId) => getProfileById(ctx, profileId)),
-  );
+  const profiles = await getAll(ctx.db, "userProfile", profileIds);
   return profiles.map((profile) => profile?.name ?? null);
 }
 export async function getProfileDisplayName(

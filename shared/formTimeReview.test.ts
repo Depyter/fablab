@@ -1,12 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { validateForm } from "./forms";
 import {
-  dayKeyWithOffset,
-  parseDayKeyWithOffset,
-  startOfDayWithOffset,
-  weekdayWithOffset,
-} from "./schedule";
-import {
   expandRecurrenceZoned,
   getTimezoneOffsetMinutes,
   wallPartsAt,
@@ -75,41 +69,6 @@ describe("forms review hardening", () => {
     ] as const) {
       expect(validateForm(fields, { d: date }).valid).toBe(expected);
     }
-  });
-});
-describe("schedule review hardening", () => {
-  it("rejects invalid day keys, non-safe timestamps, and bad offsets", () => {
-    for (const key of ["2026-02-30", "2026-13-01", "0099-02-29"]) {
-      expect(() => parseDayKeyWithOffset(key)).toThrow(/Invalid day key/);
-    }
-    for (const ts of [Number.NaN, Number.POSITIVE_INFINITY]) {
-      expect(() => startOfDayWithOffset(ts)).toThrow(/safe-integer/);
-    }
-    expect(() => startOfDayWithOffset(9e15)).toThrow(/Date range/);
-    expect(() => dayKeyWithOffset(9_000_000_000_000_001)).toThrow();
-    expect(() => weekdayWithOffset(Number.NaN)).toThrow();
-    for (const offset of [Number.NaN, 900]) {
-      expect(() => parseDayKeyWithOffset("2026-05-02", offset)).toThrow(
-        /offsetMinutes/,
-      );
-    }
-  });
-  it("parses year 0099 without Date.UTC two-digit-year mapping", () => {
-    const expected = (() => {
-      const d = new Date(0);
-      d.setUTCHours(0, 0, 0, 0);
-      d.setUTCFullYear(99, 1, 28);
-      return d.getTime();
-    })();
-    expect(parseDayKeyWithOffset("0099-02-28", 0)).toBe(expected);
-    expect(parseDayKeyWithOffset("0000-02-29", 0)).toBe(
-      (() => {
-        const d = new Date(0);
-        d.setUTCHours(0, 0, 0, 0);
-        d.setUTCFullYear(0, 1, 29);
-        return d.getTime();
-      })(),
-    );
   });
 });
 describe("zonedTime review hardening", () => {

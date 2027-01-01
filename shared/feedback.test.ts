@@ -1,6 +1,9 @@
 import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { MAX_FEEDBACK_COMMENT_LENGTH, validateFeedback } from "./feedback";
+import {
+  MAX_FEEDBACK_COMMENT_LENGTH,
+  validateFeedback,
+} from "../convex/events/service/feedback";
 
 describe("feedback kernel", () => {
   it("accepts every integer rating 1..5 with a string comment", () => {

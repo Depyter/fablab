@@ -2,7 +2,6 @@
 
 import { ConvexError } from "convex/values";
 import { assertCents, currencyExponent } from "../../../shared/money";
-import { evaluateTransition } from "../../../shared/workflowEngine";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
@@ -20,7 +19,7 @@ import {
   MAX_BOOKING_CHILD_ROWS,
   MAX_BOOKING_REFERENCE_ROWS,
 } from "./bookingsManage";
-import { BOOKING_WORKFLOWS, transitionBooking } from "./lifecycle";
+import { transitionBooking } from "./lifecycle";
 import { buildPaymentDto, type PaymentDto } from "./paymentDto";
 import {
   resolvePaymentScanLimit,
@@ -28,6 +27,7 @@ import {
   scanBookingRefundGuard,
   sumRecordedPaymentsByBooking,
 } from "./paymentMath";
+import { evaluateBookingTransition, getBookingWorkflow } from "./workflow";
 
 export {
   sumCommittedPayments,
@@ -281,7 +281,7 @@ async function maybeTransitionPaid(
   }
   const fresh = await ctx.db.get("bookings", booking._id);
   if (!fresh) return booking.status;
-  const evaluation = evaluateTransition(BOOKING_WORKFLOWS[fresh.kind], {
+  const evaluation = evaluateBookingTransition(getBookingWorkflow(fresh.kind), {
     from: fresh.status,
     to: "paid",
     actor: "system",
@@ -809,11 +809,14 @@ export async function markBookingPaid(
         bookingStatus: booking.status,
       };
     }
-    const evaluation = evaluateTransition(BOOKING_WORKFLOWS[booking.kind], {
-      from: booking.status,
-      to: "paid",
-      actor: "system",
-    });
+    const evaluation = evaluateBookingTransition(
+      getBookingWorkflow(booking.kind),
+      {
+        from: booking.status,
+        to: "paid",
+        actor: "system",
+      },
+    );
     if (!evaluation.allowed) {
       fail(`Booking in status ${booking.status} cannot be marked paid`);
     }

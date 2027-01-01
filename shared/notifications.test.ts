@@ -1,5 +1,8 @@
 import { describe, expect, test } from "vitest";
-import { computeReminderTimes, retryBackoffSeconds } from "./notifications";
+import {
+  computeReminderTimes,
+  retryBackoffSeconds,
+} from "../convex/lib/notifications";
 import { applyQuietHoursZoned } from "./zonedTime";
 
 const MINUTE_MS = 60_000;

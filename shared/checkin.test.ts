@@ -1,6 +1,6 @@
 import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { checkInCodeFor } from "./checkin";
+import { checkInCodeFor } from "../convex/events/service/registrations";
 
 describe("checkin kernel", () => {
   it("derives deterministic lowercase 16-hex codes", () => {

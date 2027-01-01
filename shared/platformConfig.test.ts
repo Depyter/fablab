@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { slugifyGeneric } from "./platformConfig";
+import { slugifyGeneric } from "../convex/lib/text";
 
 function hasLoneSurrogate(text: string): boolean {
   for (let i = 0; i < text.length; i++) {

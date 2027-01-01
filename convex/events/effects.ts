@@ -1,6 +1,5 @@
 // Occurrence side-effect handlers scheduled transactionally by occurrence mutations.
 import { v } from "convex/values";
-import { idempotencyKey as buildIdempotencyKey } from "../../shared/notifications";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { internalMutation } from "../_generated/server";
@@ -16,6 +15,7 @@ import {
   getProfileById,
 } from "../identity/service";
 import { activeMembershipOrgRole, orgActorKindForRole } from "../lib/authz";
+import { idempotencyKey as buildIdempotencyKey } from "../lib/notifications";
 import {
   cancelRemindersForAggregate,
   enqueueNotification,

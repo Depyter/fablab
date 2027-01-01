@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeReminderTimes } from "../shared/notifications";
+import { computeReminderTimes } from "../convex/lib/notifications";
 import { wallPartsAt } from "../shared/zonedTime";
 
 // L6: reminder offsets are absolute-elapsed minutes before the event instant,

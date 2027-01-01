@@ -1,6 +1,5 @@
 import { ConvexError } from "convex/values";
 import { type FieldDef, validateForm } from "../../../shared/forms";
-import { slugifyGeneric } from "../../../shared/platformConfig";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import {
@@ -36,6 +35,7 @@ import {
   isModerationVisible,
   type ModerationStatus,
 } from "../../lib/moderationState";
+import { slugifyGeneric } from "../../lib/text";
 import { cancelOccurrenceRecord } from "./occurrences";
 import { countSeatHolding, recountAndPromote } from "./registrations";
 

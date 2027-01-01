@@ -1,7 +1,6 @@
 import { expect } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { DataModel, Doc, Id } from "../convex/_generated/dataModel";
-import { startOfDayWithOffset, weekdayWithOffset } from "../shared/schedule";
 import type { TestActor, TestConvex, TestSetup } from "./helper";
 import { resolveTestSubject } from "./helper";
 
@@ -21,7 +20,15 @@ const slugify = (s: string): string =>
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
-export function nextMonday9am(offsetMinutes = 480): number {
+const MANILA_OFFSET_MINUTES = 480;
+function startOfDayWithOffset(ts: number, offsetMinutes: number): number {
+  const offsetMs = offsetMinutes * MINUTE_MS;
+  return Math.floor((ts + offsetMs) / DAY_MS) * DAY_MS - offsetMs;
+}
+function weekdayWithOffset(ts: number, offsetMinutes: number): number {
+  return new Date(ts + offsetMinutes * MINUTE_MS).getUTCDay();
+}
+export function nextMonday9am(offsetMinutes = MANILA_OFFSET_MINUTES): number {
   const now = Date.now();
   const today = startOfDayWithOffset(now, offsetMinutes);
   const dow = weekdayWithOffset(today, offsetMinutes);

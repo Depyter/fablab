@@ -1,36 +1,46 @@
 import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { applyStockMovement, deriveStockStatus } from "../convex/lib/ledger";
+import {
+  computeReminderTimes,
+  idempotencyKey,
+  retryBackoffSeconds,
+} from "../convex/lib/notifications";
+import { slugifyGeneric } from "../convex/lib/text";
 import {
   aggregateModerationResults,
   allocateCents,
   applyQuietHoursZoned,
-  applyStockMovement,
   canFitQuantity,
   canSubmitWithModeration,
-  computeDueTimers,
   computeRefund,
-  computeReminderTimes,
-  deriveStockStatus,
-  evaluateTransition,
   expandRecurrenceZoned,
   getTimezoneOffsetMinutes,
-  idempotencyKey,
   maxConcurrentUsage,
   quotePriceBook,
-  retryBackoffSeconds,
-  slugifyGeneric,
   sniffMimeType,
   validateForm,
-  validateWorkflowDefinition,
   wallPartsAt,
   wallTimeToEpoch,
   zonedDayKey,
   zonedDayStart,
 } from "./index";
-import { parseLabDayKey } from "./presets/fablab/index";
 
 const H = 3600_000;
-const at = (dayKey: string, hour = 0) => parseLabDayKey(dayKey) + hour * H;
+const at = (dayKey: string, hour = 0) =>
+  wallTimeToEpoch(
+    {
+      year: Number(dayKey.slice(0, 4)),
+      month: Number(dayKey.slice(5, 7)),
+      day: Number(dayKey.slice(8, 10)),
+      hour: 0,
+      minute: 0,
+      second: 0,
+    },
+    "Asia/Manila",
+    { onGap: "shift-forward" },
+  ).epochMs +
+  hour * H;
 const wall = (
   year: number,
   month: number,
@@ -213,111 +223,6 @@ describe("quantity pools", () => {
         4,
       ),
     ).toBe(true);
-  });
-});
-describe("workflow guards/effects/timers", () => {
-  const def = {
-    id: "registration",
-    states: ["pending", "approved", "rejected", "cancelled", "paid"],
-    initial: "pending",
-    transitions: {
-      pending: ["approved", "rejected", "cancelled"],
-      approved: ["cancelled", "paid"],
-      rejected: ["pending"],
-      cancelled: [],
-      paid: [],
-    },
-    terminalStates: ["cancelled", "paid"],
-    transitionRules: {
-      pending: [
-        { to: "approved", actors: ["staff"], guard: "makerAssigned" },
-        { to: "cancelled", actors: ["owner", "staff"] },
-        { to: "rejected", actors: ["staff"] },
-      ],
-    },
-    effects: { "pending->approved": ["seat-reserved", "email-confirmed"] },
-    compensations: { cancelled: ["release-seat", "refund"] },
-    timers: [
-      {
-        fromState: "pending",
-        afterMinutes: 1440,
-        toState: "cancelled",
-        effectId: "escalate",
-      },
-    ],
-  };
-  it("definition validates; guards and actors enforced; effects/compensations returned", () => {
-    expect(validateWorkflowDefinition(def).valid).toBe(true);
-    expect(
-      evaluateTransition(def, {
-        from: "pending",
-        to: "approved",
-        actor: "owner",
-        guards: { makerAssigned: true },
-      }),
-    ).toMatchObject({ allowed: false, reasons: ["actor-not-allowed"] });
-    expect(
-      evaluateTransition(def, {
-        from: "pending",
-        to: "approved",
-        actor: "staff",
-      }),
-    ).toMatchObject({
-      allowed: false,
-      reasons: ["guard-failed:makerAssigned"],
-    });
-    eq(
-      evaluateTransition(def, {
-        from: "pending",
-        to: "approved",
-        actor: "staff",
-        guards: { makerAssigned: true },
-      }),
-      {
-        allowed: true,
-        reasons: [],
-        effects: ["seat-reserved", "email-confirmed"],
-        compensations: [],
-      },
-    );
-    expect(
-      evaluateTransition(def, {
-        from: "pending",
-        to: "cancelled",
-        actor: "owner",
-      }),
-    ).toMatchObject({
-      allowed: true,
-      compensations: ["release-seat", "refund"],
-    });
-    eq(
-      evaluateTransition(def, { from: "pending", to: "paid", actor: "staff" })
-        .reasons,
-      ["unknown-transition"],
-    );
-  });
-  it("timers fire only after their delay in the right state", () => {
-    expect(
-      computeDueTimers(def, {
-        currentState: "pending",
-        enteredAt: 0,
-        now: 1439 * 60_000,
-      }),
-    ).toHaveLength(0);
-    const due = computeDueTimers(def, {
-      currentState: "pending",
-      enteredAt: 0,
-      now: 1440 * 60_000,
-    });
-    expect(due).toHaveLength(1);
-    expect(due[0]?.effectId).toBe("escalate");
-    expect(
-      computeDueTimers(def, {
-        currentState: "approved",
-        enteredAt: 0,
-        now: 9999 * 60_000,
-      }),
-    ).toHaveLength(0);
   });
 });
 describe("commerce extensions", () => {

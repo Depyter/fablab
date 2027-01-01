@@ -1,10 +1,6 @@
 // Notify reminders service: reminders table ownership and scheduler-driven
 // per-reminder firing with native job cancellation.
 import { ConvexError } from "convex/values";
-import {
-  idempotencyKey as buildIdempotencyKey,
-  computeReminderTimes,
-} from "../../../shared/notifications";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
@@ -25,6 +21,10 @@ import {
   MAX_DATE_MS,
   resolveScanLimit,
 } from "../../lib/invariants";
+import {
+  idempotencyKey as buildIdempotencyKey,
+  computeReminderTimes,
+} from "../../lib/notifications";
 import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
 import {
   cancelScheduledJob,

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { idempotencyKey } from "./notifications";
+import { idempotencyKey } from "../convex/lib/notifications";
 
 describe("shared notifications idempotency keys", () => {
   test("idempotencyKey is delimiter-safe, surrogate-safe and injective on sampled parts", () => {

@@ -5,7 +5,7 @@ import * as fc from "fast-check";
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
-import { checkInCodeFor } from "../shared/checkin";
+import { checkInCodeFor } from "../convex/events/service/registrations";
 import { DAY_MS, HOUR_MS } from "./fixtures";
 import { setupUsers } from "./helper";
 import { enableUnmoderatedTextForTests } from "./testEnv";

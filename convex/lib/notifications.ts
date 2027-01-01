@@ -1,6 +1,6 @@
 // Pure notification-scheduling math: reminder times, retry backoff, and
 // idempotency keys. Sending (email/SMS/push) is outside the kernel.
-import { mixFnv1a32 } from "./primitives";
+import { mixFnv1a32 } from "../../shared/primitives";
 export type ReminderSpec = {
   offsetMinutesBefore: number;
   channel?: string;

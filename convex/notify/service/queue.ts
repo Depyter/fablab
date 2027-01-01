@@ -1,7 +1,6 @@
 // Notify queue service: notifications + notificationDeliveries ownership,
 // direct Resend enqueue, and scheduler-driven deferred delivery.
 import { ConvexError } from "convex/values";
-import { idempotencyKey as buildSharedIdempotencyKey } from "../../../shared/notifications";
 import { applyQuietHoursZoned } from "../../../shared/zonedTime";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -15,6 +14,7 @@ import {
 import { writeAudit } from "../../lib/audit";
 import { getResendConfig } from "../../lib/config";
 import { assertEpochMs, resolveScanLimit } from "../../lib/invariants";
+import { idempotencyKey as buildSharedIdempotencyKey } from "../../lib/notifications";
 import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
 import {
   cancelScheduledJob,

@@ -6,7 +6,7 @@ import {
   peakUsageDuring,
   type QuantifiedWindow,
 } from "./availability";
-import { type RecurrenceRule, validateRecurrenceRule } from "./schedule";
+import { type RecurrenceRule, validateRecurrenceRule } from "./zonedTime";
 
 const MAX_DATE_MS = 8_640_000_000_000_000;
 describe("shared/availability time windows", () => {

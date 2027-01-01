@@ -2,10 +2,14 @@
 import { ConvexError } from "convex/values";
 import type { QuantifiedWindow } from "../../../shared/availability";
 import {
-  buildWorkflow,
-  evaluateTransition,
-  type WorkflowDefinition,
-} from "../../../shared/workflowEngine";
+  BOOKING_WORKFLOWS,
+  type BookingActorKind,
+  type BookingWorkflow,
+  evaluateBookingTransition,
+} from "./workflow";
+
+export type { BookingActorKind } from "./workflow";
+
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx } from "../../_generated/server";
@@ -38,167 +42,6 @@ const ARCHIVE_TERMINAL_STATUSES = new Set(["cancelled", "rejected", "claimed"]);
 const ARCHIVAL_DELAY_MS = 24 * 60 * 60 * 1000;
 export type BookingKind = Doc<"bookings">["kind"];
 export type BookingStatus = Doc<"bookings">["status"];
-export type BookingActorKind =
-  "owner" | "admin" | "staff" | "participant" | "system";
-const STAFF_ACTORS = ["staff", "admin", "owner"] as const;
-const STAFF_PARTICIPANT_ACTORS = [...STAFF_ACTORS, "participant"];
-type TransitionRule = {
-  to: string;
-  actors: ReadonlyArray<string>;
-  guard?: string;
-};
-function staffRule(to: string, guard?: string): TransitionRule {
-  return { to, actors: STAFF_ACTORS, ...(guard ? { guard } : {}) };
-}
-function participantRule(to: string): TransitionRule {
-  return { to, actors: STAFF_PARTICIPANT_ACTORS };
-}
-function systemRule(to: string): TransitionRule {
-  return { to, actors: ["system"] };
-}
-const ALL_STATES = [
-  "pending",
-  "approved",
-  "rejected",
-  "completed",
-  "cancelled",
-  "paid",
-  "claimed",
-] as const;
-export const SERVICE_JOB_WORKFLOW: WorkflowDefinition = buildWorkflow({
-  id: "service-job",
-  states: [...ALL_STATES],
-  initial: "pending",
-  transitions: {
-    pending: ["approved", "rejected", "cancelled"],
-    approved: ["pending", "completed", "cancelled"],
-    rejected: ["pending"],
-    completed: ["approved", "paid"],
-    cancelled: ["pending"],
-    paid: ["completed", "claimed"],
-    claimed: ["paid"],
-  },
-  paymentStates: ["completed", "paid", "claimed"],
-  transitionRules: {
-    pending: [
-      staffRule("approved", "makerAssigned"),
-      staffRule("rejected"),
-      participantRule("cancelled"),
-    ],
-    approved: [
-      staffRule("pending"),
-      staffRule("completed"),
-      participantRule("cancelled"),
-    ],
-    completed: [staffRule("approved"), systemRule("paid")],
-    paid: [staffRule("completed"), participantRule("claimed")],
-    claimed: [staffRule("paid")],
-    rejected: [staffRule("pending")],
-    cancelled: [staffRule("pending")],
-  },
-  effects: {
-    "pending->approved": ["stock.allocated", "notify-participant"],
-    "pending->cancelled": [
-      "seat.released",
-      "stock.released",
-      "notify-participant",
-    ],
-    "approved->cancelled": [
-      "seat.released",
-      "stock.released",
-      "notify-participant",
-    ],
-    "pending->rejected": ["seat.released", "notify-participant"],
-  },
-  compensations: {
-    cancelled: ["release-resources", "release-stock"],
-    rejected: ["release-resources"],
-  },
-});
-export const EVENT_WORKFLOW: WorkflowDefinition = buildWorkflow({
-  id: "event-booking",
-  states: [...ALL_STATES],
-  initial: "pending",
-  transitions: {
-    pending: ["approved", "rejected", "cancelled"],
-    approved: ["pending", "completed", "paid", "cancelled"],
-    rejected: ["pending"],
-    completed: ["approved", "paid"],
-    cancelled: ["pending"],
-    paid: ["approved", "completed"],
-    claimed: [],
-  },
-  paymentStates: ["approved", "paid", "completed"],
-  transitionRules: {
-    pending: [
-      staffRule("approved"),
-      staffRule("rejected"),
-      participantRule("cancelled"),
-    ],
-    approved: [
-      staffRule("pending"),
-      staffRule("completed"),
-      systemRule("paid"),
-      participantRule("cancelled"),
-    ],
-    completed: [staffRule("approved"), systemRule("paid")],
-    paid: [staffRule("approved"), staffRule("completed")],
-    rejected: [staffRule("pending")],
-    cancelled: [staffRule("pending")],
-  },
-  effects: {
-    "pending->approved": ["notify-participant"],
-    "pending->cancelled": ["seat.released", "notify-participant"],
-    "approved->cancelled": ["seat.released", "notify-participant"],
-  },
-  compensations: {
-    cancelled: ["release-resources", "release-stock"],
-    rejected: ["release-resources"],
-  },
-});
-export const RESOURCE_BOOKING_WORKFLOW: WorkflowDefinition = buildWorkflow({
-  id: "resource-booking",
-  states: ["pending", "approved", "rejected", "completed", "cancelled", "paid"],
-  initial: "pending",
-  transitions: {
-    pending: ["approved", "rejected", "cancelled"],
-    approved: ["completed", "cancelled", "paid"],
-    rejected: ["pending"],
-    completed: ["approved", "paid"],
-    cancelled: ["pending"],
-    paid: ["approved", "completed"],
-  },
-  paymentStates: ["approved", "paid"],
-  transitionRules: {
-    pending: [
-      staffRule("approved"),
-      staffRule("rejected"),
-      participantRule("cancelled"),
-    ],
-    approved: [
-      staffRule("completed"),
-      participantRule("cancelled"),
-      systemRule("paid"),
-    ],
-    completed: [staffRule("approved"), systemRule("paid")],
-    paid: [staffRule("approved"), staffRule("completed")],
-    rejected: [staffRule("pending")],
-    cancelled: [staffRule("pending")],
-  },
-  effects: { "pending->approved": ["notify-participant"] },
-  compensations: {
-    cancelled: ["release-resources"],
-    rejected: ["release-resources"],
-  },
-});
-export const BOOKING_WORKFLOWS: Record<BookingKind, WorkflowDefinition> = {
-  service_job: SERVICE_JOB_WORKFLOW,
-  event: EVENT_WORKFLOW,
-  resource_booking: RESOURCE_BOOKING_WORKFLOW,
-};
-export function getBookingWorkflow(kind: BookingKind): WorkflowDefinition {
-  return BOOKING_WORKFLOWS[kind];
-}
 function fail(message: string): never {
   throw new ConvexError(message);
 }
@@ -449,6 +292,7 @@ function assertTransitionAllowed(
   to: BookingStatus,
 ): void {
   const def = BOOKING_WORKFLOWS[booking.kind];
+  if (!def) fail(`Unknown booking kind: ${booking.kind}`);
   if (
     to === "approved" &&
     args.actorProfileId === booking.participantProfileId
@@ -465,7 +309,7 @@ function assertTransitionAllowed(
     args.actorIsOrgAdmin === true ||
     args.actorKind === "owner" ||
     args.actorKind === "admin";
-  const evaluation = evaluateTransition(def, {
+  const evaluation = evaluateBookingTransition(def, {
     from: booking.status,
     to,
     actor: args.actorKind,
@@ -630,7 +474,7 @@ async function maybeAutoAdvancePrepaid(
   ctx: Pick<MutationCtx, "db" | "scheduler">,
   booking: Doc<"bookings">,
   args: {
-    def: WorkflowDefinition;
+    def: BookingWorkflow;
     from: BookingStatus;
     to: BookingStatus;
     actorProfileId: Id<"userProfile">;
@@ -642,7 +486,7 @@ async function maybeAutoAdvancePrepaid(
   if (!freshBooking || freshBooking.totalCents <= 0) return null;
   const paid = await totalPaidCents(ctx, freshBooking);
   if (paid < freshBooking.totalCents) return null;
-  const paidEvaluation = evaluateTransition(args.def, {
+  const paidEvaluation = evaluateBookingTransition(args.def, {
     from: freshBooking.status,
     to: "paid",
     actor: "system",
@@ -672,6 +516,7 @@ export async function transitionBooking(
     return { from, to, changed: false, registrationStatus: null };
   }
   const def = BOOKING_WORKFLOWS[booking.kind];
+  if (!def) fail(`Unknown booking kind: ${booking.kind}`);
   assertTransitionAllowed(booking, args, to);
   await assertPaidTransitionCoverage(ctx, booking, args, to);
   if (from === "cancelled" || from === "rejected") {

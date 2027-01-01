@@ -1,7 +1,6 @@
 // Comms system-message service: linked entity conversations, locators,
 // idempotent system messages, and booking archival/reactivation.
 import { ConvexError } from "convex/values";
-import { idempotencyKey as buildIdempotencyKey } from "../../../shared/notifications";
 import type { Doc, Id } from "../../_generated/dataModel";
 import { getBookingById } from "../../bookings/service";
 import { writeAudit } from "../../lib/audit";
@@ -9,6 +8,7 @@ import {
   assertModerationStatus,
   type ModerationStatus,
 } from "../../lib/moderationState";
+import { idempotencyKey as buildIdempotencyKey } from "../../lib/notifications";
 import {
   deleteMemberTraces,
   isClosedBookingStatus,

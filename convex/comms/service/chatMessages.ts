@@ -2,7 +2,6 @@
 // and message moderation state/actions.
 import type { PaginationOptions } from "convex/server";
 import { ConvexError } from "convex/values";
-import { idempotencyKey as buildIdempotencyKey } from "../../../shared/notifications";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx } from "../../_generated/server";
 import { env } from "../../_generated/server";
@@ -32,6 +31,7 @@ import {
   isModerationVisible,
   type ModerationStatus,
 } from "../../lib/moderationState";
+import { idempotencyKey as buildIdempotencyKey } from "../../lib/notifications";
 import { getSafeProfilePicUrl } from "../../lib/profileHelpers";
 import {
   type ActorReadStorageCtx,

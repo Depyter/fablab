@@ -1,5 +1,4 @@
 import { ConvexError } from "convex/values";
-import { slugifyGeneric } from "../../../shared/platformConfig";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { writeAudit } from "../../lib/audit";
@@ -10,6 +9,7 @@ import {
   normalizeOptionalDescription,
   resolveScanLimit,
 } from "../../lib/invariants";
+import { slugifyGeneric } from "../../lib/text";
 
 const MAX_ORG_DESCRIPTION_LENGTH = 2000;
 const MAX_ORG_WEBSITE_URL_LENGTH = 500;

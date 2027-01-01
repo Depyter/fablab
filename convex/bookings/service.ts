@@ -9,3 +9,4 @@ export * from "./service/paymentMath";
 export * from "./service/payments";
 export * from "./service/queries";
 export * from "./service/servicePricing";
+export * from "./service/workflow";

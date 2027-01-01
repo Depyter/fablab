@@ -1,7 +1,6 @@
 // Booking side-effect handlers scheduled transactionally by booking mutations.
 // Each handler is idempotent via deterministic idempotency keys and webhook ids.
 import { v } from "convex/values";
-import { idempotencyKey as buildIdempotencyKey } from "../../shared/notifications";
 import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
@@ -13,6 +12,7 @@ import {
 } from "../events/service";
 import { getOrganizationById, getProfileById } from "../identity/service";
 import type { ModerationStatus } from "../lib/moderationState";
+import { idempotencyKey as buildIdempotencyKey } from "../lib/notifications";
 import {
   cancelPendingNotificationsForAggregate,
   cancelRemindersForAggregate,

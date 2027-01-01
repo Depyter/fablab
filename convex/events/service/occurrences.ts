@@ -1,11 +1,11 @@
 import { ConvexError } from "convex/values";
+import { getManyFrom } from "convex-helpers/server/relationships";
 import {
   canFitQuantity,
   type QuantifiedWindow,
 } from "../../../shared/availability";
-import { deriveStockStatus } from "../../../shared/ledger";
 import { MAX_WINDOW_DURATION_MS, MS_PER_DAY } from "../../../shared/primitives";
-import type { RecurrenceRule } from "../../../shared/schedule";
+import type { RecurrenceRule } from "../../../shared/zonedTime";
 import { expandRecurrenceZoned } from "../../../shared/zonedTime";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -27,6 +27,7 @@ import {
   resolveSortOrder,
   sliceLookaheadPage,
 } from "../../lib/invariants";
+import { deriveStockStatus } from "../../lib/ledger";
 import { isModerationVisible } from "../../lib/moderationState";
 import {
   cancelNotificationsForAggregate,
@@ -91,10 +92,13 @@ function sameIdSet(a: ReadonlyArray<string>, b: ReadonlyArray<string>) {
 }
 async function joinedResourceIds(ctx: DbCtx, eventTypeId: Id<"eventTypes">) {
   const joins = assertBoundedRows(
-    await ctx.db
-      .query("eventTypeResources")
-      .withIndex("by_type", (q) => q.eq("eventTypeId", eventTypeId))
-      .take(MAX_EVENT_TYPE_JOIN_SCAN + 1),
+    await getManyFrom(
+      ctx.db,
+      "eventTypeResources",
+      "by_type",
+      eventTypeId,
+      "eventTypeId",
+    ),
     MAX_EVENT_TYPE_JOIN_SCAN,
     "Event type resource links",
   );
@@ -102,10 +106,13 @@ async function joinedResourceIds(ctx: DbCtx, eventTypeId: Id<"eventTypes">) {
 }
 async function joinedMaterialIds(ctx: DbCtx, eventTypeId: Id<"eventTypes">) {
   const joins = assertBoundedRows(
-    await ctx.db
-      .query("eventTypeMaterials")
-      .withIndex("by_type", (q) => q.eq("eventTypeId", eventTypeId))
-      .take(MAX_EVENT_TYPE_JOIN_SCAN + 1),
+    await getManyFrom(
+      ctx.db,
+      "eventTypeMaterials",
+      "by_type",
+      eventTypeId,
+      "eventTypeId",
+    ),
     MAX_EVENT_TYPE_JOIN_SCAN,
     "Event type material links",
   );

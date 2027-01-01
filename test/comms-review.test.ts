@@ -1,8 +1,11 @@
 import { describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id, TableNames } from "../convex/_generated/dataModel";
+import {
+  idempotencyKey,
+  retryBackoffSeconds,
+} from "../convex/lib/notifications";
 import { setWebhookDeliveryFetchForTests } from "../convex/webhooks/service/delivery";
-import { idempotencyKey, retryBackoffSeconds } from "../shared/notifications";
 import {
   addMember,
   auditActions,

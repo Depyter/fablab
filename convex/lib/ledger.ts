@@ -1,6 +1,6 @@
-// Pure ledger primitives: stock movements over integer milli-units and
-// derived stock status.
-import { assertNonNegativeSafeInt } from "./primitives";
+// Stock movement and status helpers.
+import { assertNonNegativeSafeInt } from "../../shared/primitives";
+
 export type StockStatus = "IN_STOCK" | "LOW_STOCK" | "OUT_OF_STOCK";
 /** Apply a stock movement; throws if below `minimum` unless allowNegative. */
 export function applyStockMovement(args: {

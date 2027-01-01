@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { checkInCodeFor } from "../shared/checkin";
+import { checkInCodeFor } from "../convex/events/service/registrations";
 import {
   addMember,
   createEventType,

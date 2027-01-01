@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { applyStockMovement, deriveStockStatus } from "./ledger";
+import { applyStockMovement, deriveStockStatus } from "../convex/lib/ledger";
 
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 describe("shared/ledger stock primitives", () => {

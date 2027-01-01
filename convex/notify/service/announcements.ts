@@ -1,6 +1,5 @@
 // Notify occurrence announcements service: commsAnnouncements ownership.
 import { ConvexError } from "convex/values";
-import { idempotencyKey as buildIdempotencyKey } from "../../../shared/notifications";
 import type { Id } from "../../_generated/dataModel";
 import type { MutationCtx } from "../../_generated/server";
 import {
@@ -15,6 +14,7 @@ import {
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
 import { assertNoControlChars } from "../../lib/invariants";
+import { idempotencyKey as buildIdempotencyKey } from "../../lib/notifications";
 import { getPreferencesFor } from "./preferences";
 import {
   enqueueNotification,
