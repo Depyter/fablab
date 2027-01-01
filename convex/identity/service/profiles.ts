@@ -1,4 +1,5 @@
 import { ConvexError } from "convex/values";
+import { stream } from "convex-helpers/server/stream";
 import type { OrgRole } from "../../../shared/policy";
 import { isRecord } from "../../../shared/primitives";
 import { components, internal } from "../../_generated/api";
@@ -23,12 +24,12 @@ import {
   assertNoControlChars,
   MAX_DATE_MS,
 } from "../../lib/invariants";
-import { timeIdTieBreakFilter } from "../../lib/pagination";
 import {
   getSafeProfilePicUrl,
   isSuspendedProfile,
 } from "../../lib/profileHelpers";
 import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
+import schema from "../../schema";
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 async function audit(
@@ -647,22 +648,18 @@ export async function getMyProfile(
 ): Promise<MyProfileDto> {
   const { actor } = args;
   const withOrgNames: MyProfileMembershipSummary[] = [];
-  let cursor: { creationTime: number; id: Id<"memberships"> } | null = null;
+  let cursor: string | null = null;
   let scanned = 0;
   for (;;) {
-    const rows = await ctx.db
+    const page = await stream(ctx.db, schema)
       .query("memberships")
-      .withIndex("by_user", (q) => {
-        const base = q.eq("userProfileId", actor.profile._id);
-        return cursor !== null
-          ? base.gte("_creationTime", cursor.creationTime)
-          : base;
-      })
+      .withIndex("by_user", (q) => q.eq("userProfileId", actor.profile._id))
       .order("asc")
-      // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) => (cursor === null ? true : timeIdTieBreakFilter(q, cursor)))
-      .take(PROFILE_MEMBERSHIP_BATCH_SIZE);
-    for (const m of rows) {
+      .paginate({
+        numItems: PROFILE_MEMBERSHIP_BATCH_SIZE,
+        cursor,
+      });
+    for (const m of page.page) {
       scanned += 1;
       if (scanned > MAX_PROFILE_MEMBERSHIP_SCAN) {
         throw new ConvexError(
@@ -684,10 +681,8 @@ export async function getMyProfile(
         );
       }
     }
-    if (rows.length < PROFILE_MEMBERSHIP_BATCH_SIZE) break;
-    const last = rows[rows.length - 1];
-    if (last === undefined) break;
-    cursor = { creationTime: last._creationTime, id: last._id };
+    if (page.isDone) break;
+    cursor = page.continueCursor;
   }
   const defaultOrg = actor.organization;
   const { profilePic: _profilePic, ...profileWithoutRawPic } = actor.profile;

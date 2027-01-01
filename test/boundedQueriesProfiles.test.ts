@@ -80,6 +80,18 @@ function createFakeDb(initial: Partial<Record<string, FakeRow[]>>) {
           conds.push((r) => cmp(r[f], v) >= 0);
           return indexQ;
         },
+        gt: (f: string, v: unknown) => {
+          conds.push((r) => cmp(r[f], v) > 0);
+          return indexQ;
+        },
+        lt: (f: string, v: unknown) => {
+          conds.push((r) => cmp(r[f], v) < 0);
+          return indexQ;
+        },
+        lte: (f: string, v: unknown) => {
+          conds.push((r) => cmp(r[f], v) <= 0);
+          return indexQ;
+        },
       };
       const builder = {
         withIndex: (_: string, cb: (q: typeof indexQ) => unknown) => {
@@ -192,10 +204,9 @@ describe("identity profiles bounded query discipline", () => {
       "utf8",
     );
     expect(source).not.toMatch(/\.collect\s*\(/);
-    expect(source).not.toContain(".paginate(");
     for (const needle of [
       ".take(MAX_PLATFORM_ADMIN_ROWS + 1)",
-      ".take(PROFILE_MEMBERSHIP_BATCH_SIZE)",
+      ".paginate({",
       "assertBoundedRows(",
       "autoJoinProfileOrganizations",
       "by_autoJoinRole_status",

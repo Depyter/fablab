@@ -1,4 +1,5 @@
 import { ConvexError } from "convex/values";
+import { stream } from "convex-helpers/server/stream";
 import { slugifyGeneric } from "../../../shared/platformConfig";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
@@ -10,14 +11,7 @@ import {
   normalizeOptionalDescription,
   resolveScanLimit,
 } from "../../lib/invariants";
-import {
-  collectFilteredKeysetPage,
-  createScopedTimeIdCursorCodec,
-  normalizeCursorId,
-  type TimeIdCursor,
-  timeIdTieBreakFilter,
-  toLookaheadRowsPage,
-} from "../../lib/pagination";
+import schema from "../../schema";
 
 const MAX_ORG_DESCRIPTION_LENGTH = 2000;
 const MAX_ORG_WEBSITE_URL_LENGTH = 500;
@@ -63,54 +57,25 @@ export async function getActiveOrganizationBySlug(
   const organization = await getOrganizationBySlug(ctx, slug);
   return isOrganizationActive(organization) ? organization : null;
 }
-export type ListActiveOrganizationsArgs = { limit: number; cursor?: string };
+export type ListActiveOrganizationsArgs = { limit: number };
 export interface ListActiveOrganizationsResult {
   organizations: Array<Doc<"organizations">>;
   truncated: boolean;
-  nextCursor?: string;
 }
-const organizationCursorCodec = createScopedTimeIdCursorCodec<"organizations">(
-  "organization page cursor",
-);
 export async function listActiveOrganizations(
   ctx: DbCtx,
   args: ListActiveOrganizationsArgs,
 ): Promise<ListActiveOrganizationsResult> {
   const limit = resolveScanLimit(args.limit, MAX_ACTIVE_ORGANIZATIONS_LIST);
-  const cursor =
-    args.cursor !== undefined
-      ? organizationCursorCodec.decode(args.cursor, {
-          normalizeId: (id) =>
-            normalizeCursorId(
-              id,
-              "Invalid organization page cursor",
-              typeof ctx.db.normalizeId === "function"
-                ? (value) => ctx.db.normalizeId("organizations", value)
-                : undefined,
-            ),
-        })
-      : null;
   const raw = await ctx.db
     .query("organizations")
-    .withIndex("by_status", (q) => {
-      const base = q.eq("status", "active");
-      return cursor !== null
-        ? base.gte("_creationTime", cursor.creationTime)
-        : base;
-    })
+    .withIndex("by_status", (q) => q.eq("status", "active"))
     .order("asc")
-    // eslint-disable-next-line @convex-dev/no-filter-in-query
-    .filter((q) => (cursor === null ? true : timeIdTieBreakFilter(q, cursor)))
     .take(limit + 1);
-  const page = toLookaheadRowsPage(
-    [...raw].sort(compareByCreationAsc),
-    limit,
-    (organization) => organizationCursorCodec.encode(organization),
-  );
+  const truncated = raw.length > limit;
   return {
-    organizations: page.rows,
-    truncated: page.truncated,
-    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
+    organizations: truncated ? raw.slice(0, limit) : raw,
+    truncated,
   };
 }
 export async function getOldestActiveOrganization(
@@ -232,66 +197,14 @@ export async function createOrganization(
   });
   return { organizationId, slug };
 }
-const myOrganizationsCursorCodec = createScopedTimeIdCursorCodec<"memberships">(
-  "my-organizations page cursor",
-);
 function resolveMyOrganizationsLimit(limit: number | undefined): number {
   return resolveScanLimit(limit, MAX_LIST_SCAN);
 }
-export interface ListMyOrganizationsPageArgs {
-  userProfileId: Id<"userProfile">;
-  limit?: number;
-  cursor?: string;
-}
-export interface ListMyOrganizationsPageResult {
-  items: MyOrganizationSummary[];
-  truncated: boolean;
-  hasMore: boolean;
-  nextCursor?: string;
-}
-const MY_ORGANIZATIONS_LOOKAHEAD_BATCH = 64;
-const MY_ORGANIZATIONS_PROBE_LIMIT = 32;
-async function queryUserMembershipBatch(
+export async function listMyOrganizations(
   ctx: Pick<QueryCtx, "db">,
-  userProfileId: Id<"userProfile">,
-  cursor: TimeIdCursor<Id<"memberships">> | null,
-  batchSize: number,
-): Promise<Array<Doc<"memberships">>> {
-  return await ctx.db
-    .query("memberships")
-    .withIndex("by_user", (q) => {
-      const base = q.eq("userProfileId", userProfileId);
-      return cursor !== null
-        ? base.gte("_creationTime", cursor.creationTime)
-        : base;
-    })
-    .order("asc")
-    // eslint-disable-next-line @convex-dev/no-filter-in-query
-    .filter((q) => (cursor === null ? true : timeIdTieBreakFilter(q, cursor)))
-    .take(batchSize);
-}
-export async function listMyOrganizationsPage(
-  ctx: Pick<QueryCtx, "db">,
-  args: ListMyOrganizationsPageArgs,
-): Promise<ListMyOrganizationsPageResult> {
+  args: { userProfileId: Id<"userProfile">; limit?: number },
+): Promise<MyOrganizationSummary[]> {
   const limit = resolveMyOrganizationsLimit(args.limit);
-  const initialCursor =
-    args.cursor !== undefined
-      ? myOrganizationsCursorCodec.decodeScoped(
-          args.cursor,
-          "myOrganizations",
-          {
-            normalizeId: (id) =>
-              normalizeCursorId(
-                id,
-                "Invalid my-organizations page cursor",
-                typeof ctx.db.normalizeId === "function"
-                  ? (value) => ctx.db.normalizeId("memberships", value)
-                  : undefined,
-              ),
-          },
-        )
-      : null;
   const orgCache = new Map<Id<"organizations">, Doc<"organizations"> | null>();
   const loadOrg = async (
     organizationId: Id<"organizations">,
@@ -304,17 +217,25 @@ export async function listMyOrganizationsPage(
     }
     return orgCache.get(organizationId) ?? null;
   };
-  return await collectFilteredKeysetPage({
-    initialCursor,
-    limit,
-    maxScan: MAX_LIST_SCAN,
-    batchSize: MY_ORGANIZATIONS_LOOKAHEAD_BATCH,
-    probeLimit: MY_ORGANIZATIONS_PROBE_LIMIT,
-    fetchBatch: (cursor, take) =>
-      queryUserMembershipBatch(ctx, args.userProfileId, cursor, take),
-    predicate: async (membership) =>
-      (await loadOrg(membership.organizationId)) !== null,
-    map: async (membership): Promise<MyOrganizationSummary> => {
+  const page = await stream(ctx.db, schema)
+    .query("memberships")
+    .withIndex("by_user", (q) => q.eq("userProfileId", args.userProfileId))
+    .order("asc")
+    .filterWith(
+      async (membership) => (await loadOrg(membership.organizationId)) !== null,
+    )
+    .paginate({
+      numItems: limit,
+      cursor: null,
+      maximumRowsRead: MAX_LIST_SCAN,
+    });
+  if (!page.isDone && page.page.length < limit) {
+    throw new ConvexError(
+      `Too many memberships for this profile (max ${MAX_LIST_SCAN})`,
+    );
+  }
+  return await Promise.all(
+    page.page.map(async (membership): Promise<MyOrganizationSummary> => {
       const org = await loadOrg(membership.organizationId);
       if (!org) {
         throw new Error("Unreachable: filtered membership has no organization");
@@ -331,23 +252,8 @@ export async function listMyOrganizationsPage(
         role: membership.role,
         membershipStatus: membership.status,
       };
-    },
-    encodeCursor: (membership) =>
-      myOrganizationsCursorCodec.encode(membership, "myOrganizations"),
-  });
-}
-export async function listMyOrganizations(
-  ctx: Pick<QueryCtx, "db">,
-  args: { userProfileId: Id<"userProfile">; limit?: number },
-): Promise<MyOrganizationSummary[]> {
-  const limit = resolveMyOrganizationsLimit(args.limit);
-  const page = await listMyOrganizationsPage(ctx, { ...args, limit });
-  if (page.truncated && page.items.length < limit) {
-    throw new ConvexError(
-      `Too many memberships for this profile (max ${MAX_LIST_SCAN}); use listMyOrganizationsPage`,
-    );
-  }
-  return page.items;
+    }),
+  );
 }
 export interface UpdateOrganizationArgs {
   organizationId: Id<"organizations">;

@@ -1,4 +1,5 @@
 import { ConvexError } from "convex/values";
+import { stream } from "convex-helpers/server/stream";
 import { isRecord } from "../../../shared/primitives";
 import { components } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -11,16 +12,8 @@ import {
   resolveRequiredScanLimit,
   resolveScanLimit,
 } from "../../lib/invariants";
-import {
-  collectFilteredKeysetPage,
-  decodeCursorTimeFields,
-  decodeJsonCursorObject,
-  encodeCursorTimeFields,
-  normalizeCursorIdWithFakeFallback,
-  timeIdTieBreakFilter,
-  toLookaheadItemsPage,
-} from "../../lib/pagination";
 import { getSafeProfilePicUrl } from "../../lib/profileHelpers";
+import schema from "../../schema";
 import {
   getOrganizationById,
   isOrganizationActive,
@@ -127,133 +120,20 @@ export const getMembership = getMembershipForOrgUser;
 export const isActiveOrgMembership = (
   membership: Doc<"memberships"> | null | undefined,
 ): boolean => membership?.status === "active";
-interface OrgMembershipPageCursor {
-  userProfileId: Id<"userProfile">;
-  creationTime: number;
-  id: Id<"memberships">;
-}
-const ORG_MEMBERSHIP_PAGE_CURSOR_KEYS: ReadonlySet<string> = new Set([
-  "userProfileId",
-  "creationTime",
-  "creationTimeFraction",
-  "id",
-]);
-const ORG_MEMBER_PROFILE_IDS_CURSOR_KEYS: ReadonlySet<string> = new Set([
-  ...ORG_MEMBERSHIP_PAGE_CURSOR_KEYS,
-  "lastEmittedProfileId",
-]);
-async function decodeCursorId<TableName extends "userProfile" | "memberships">(
-  ctx: DbCtx,
-  table: TableName,
-  value: unknown,
-  message: string,
-): Promise<Id<TableName>> {
-  if (typeof value !== "string" || value.length === 0) {
-    throw new ConvexError(message);
-  }
-  return await normalizeCursorIdWithFakeFallback<Id<TableName>>(
-    value,
-    message,
-    {
-      ...(typeof ctx.db.normalizeId === "function"
-        ? { normalizeId: (id: string) => ctx.db.normalizeId(table, id) }
-        : {}),
-      ...(typeof ctx.db.get === "function"
-        ? {
-            lookup: (id: Id<TableName>) =>
-              table === "userProfile"
-                ? ctx.db.get("userProfile", id as Id<"userProfile">)
-                : ctx.db.get("memberships", id as Id<"memberships">),
-          }
-        : {}),
-    },
-  );
-}
-async function decodeOrgMembershipCursorFields(
-  ctx: DbCtx,
-  obj: Record<string, unknown>,
-  message: string,
-): Promise<OrgMembershipPageCursor> {
-  const userProfileId = await decodeCursorId(
-    ctx,
-    "userProfile",
-    obj.userProfileId,
-    message,
-  );
-  const id = await decodeCursorId(ctx, "memberships", obj.id, message);
-  const creationTime = decodeCursorTimeFields(obj, message);
-  return { userProfileId, creationTime, id };
-}
-async function decodeOrgMembershipPageCursor(
-  ctx: DbCtx,
-  raw: string,
-): Promise<OrgMembershipPageCursor> {
-  const message = "Invalid organization membership page cursor";
-  const obj = decodeJsonCursorObject(raw, message);
-  const keys = Object.keys(obj);
-  if (
-    keys.length < 3 ||
-    keys.length > 4 ||
-    keys.some((key) => !ORG_MEMBERSHIP_PAGE_CURSOR_KEYS.has(key))
-  ) {
-    throw new ConvexError(message);
-  }
-  return await decodeOrgMembershipCursorFields(ctx, obj, message);
-}
-function encodeOrgMembershipPageCursor(membership: Doc<"memberships">): string {
-  return JSON.stringify({
-    userProfileId: membership.userProfileId,
-    ...encodeCursorTimeFields(membership._creationTime),
-    id: membership._id,
-  });
-}
 function resolveOrgMembershipListLimit(limit: number | undefined): number {
   return resolveScanLimit(limit, MAX_ORG_MEMBERSHIP_LIST_LIMIT);
-}
-export interface ListOrgMembershipsPageArgs {
-  organizationId: Id<"organizations">;
-  limit?: number;
-  cursor?: string;
-}
-export interface ListOrgMembershipsPageResult {
-  items: Array<Doc<"memberships">>;
-  rows: Array<Doc<"memberships">>;
-  truncated: boolean;
-  hasMore: boolean;
-  nextCursor?: string;
-}
-export async function listOrgMembershipsPage(
-  ctx: DbCtx,
-  args: ListOrgMembershipsPageArgs,
-): Promise<ListOrgMembershipsPageResult> {
-  const limit = resolveOrgMembershipListLimit(args.limit);
-  const cursor =
-    args.cursor !== undefined
-      ? await decodeOrgMembershipPageCursor(ctx, args.cursor)
-      : null;
-  const raw = await queryOrgMembershipBatch(
-    ctx,
-    args.organizationId,
-    cursor,
-    limit + 1,
-  );
-  const page = toLookaheadItemsPage(raw, limit, encodeOrgMembershipPageCursor);
-  return {
-    items: page.items,
-    rows: page.items,
-    truncated: page.truncated,
-    hasMore: page.hasMore,
-    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
-  };
 }
 export async function listOrgMemberships(
   ctx: DbCtx,
   organizationId: Id<"organizations">,
   options?: { limit?: number },
 ): Promise<Array<Doc<"memberships">>> {
-  return (
-    await listOrgMembershipsPage(ctx, { organizationId, limit: options?.limit })
-  ).items;
+  const limit = resolveOrgMembershipListLimit(options?.limit);
+  return await ctx.db
+    .query("memberships")
+    .withIndex("by_org_user", (q) => q.eq("organizationId", organizationId))
+    .order("asc")
+    .take(limit);
 }
 export async function listOrgMembershipsByRole(
   ctx: DbCtx,
@@ -280,22 +160,18 @@ export async function resolveDefaultOrganizationMembershipForProfile(
   membership: Doc<"memberships">;
   organization: Doc<"organizations">;
 } | null> {
-  let cursor: { creationTime: number; id: Id<"memberships"> } | null = null;
+  let cursor: string | null = null;
   let scanned = 0;
   for (;;) {
-    const rows = await ctx.db
+    const page = await stream(ctx.db, schema)
       .query("memberships")
-      .withIndex("by_user", (q) => {
-        const base = q.eq("userProfileId", userProfileId);
-        return cursor !== null
-          ? base.gte("_creationTime", cursor.creationTime)
-          : base;
-      })
+      .withIndex("by_user", (q) => q.eq("userProfileId", userProfileId))
       .order("asc")
-      // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) => (cursor === null ? true : timeIdTieBreakFilter(q, cursor)))
-      .take(DEFAULT_ORG_MEMBERSHIP_PAGE_SIZE);
-    for (const membership of rows) {
+      .paginate({
+        numItems: DEFAULT_ORG_MEMBERSHIP_PAGE_SIZE,
+        cursor,
+      });
+    for (const membership of page.page) {
       scanned++;
       if (scanned > MAX_DEFAULT_ORG_MEMBERSHIP_SCAN) {
         throw new ConvexError(
@@ -311,10 +187,8 @@ export async function resolveDefaultOrganizationMembershipForProfile(
         return { membership, organization };
       }
     }
-    if (rows.length < DEFAULT_ORG_MEMBERSHIP_PAGE_SIZE) return null;
-    const last = rows[rows.length - 1];
-    if (last === undefined) return null;
-    cursor = { creationTime: last._creationTime, id: last._id };
+    if (page.isDone) return null;
+    cursor = page.continueCursor;
   }
 }
 export const resolveDefaultOrganizationMembership =
@@ -399,157 +273,29 @@ export async function isActiveProfileAndMember(
     (await getActiveOrgMember(ctx, organizationId, userProfileId, now)) !== null
   );
 }
-const ORG_MEMBER_PROFILE_IDS_LOOKAHEAD_BATCH = 64;
-const ORG_MEMBER_PROFILE_IDS_PROBE_LIMIT = 32;
-interface OrgMemberProfileIdsCursor extends OrgMembershipPageCursor {
-  lastEmittedProfileId: Id<"userProfile"> | null;
-}
-async function decodeOrgMemberProfileIdsCursor(
-  ctx: DbCtx,
-  raw: string,
-): Promise<OrgMemberProfileIdsCursor> {
-  const message = "Invalid organization member profile ids cursor";
-  const obj = decodeJsonCursorObject(raw, message);
-  const keys = Object.keys(obj);
-  if (
-    keys.length < 4 ||
-    keys.length > 5 ||
-    keys.some((key) => !ORG_MEMBER_PROFILE_IDS_CURSOR_KEYS.has(key))
-  ) {
-    throw new ConvexError(message);
-  }
-  const base = await decodeOrgMembershipCursorFields(ctx, obj, message);
-  const lastEmittedProfileId =
-    obj.lastEmittedProfileId === null
-      ? null
-      : await decodeCursorId(
-          ctx,
-          "userProfile",
-          obj.lastEmittedProfileId,
-          message,
-        );
-  return { ...base, lastEmittedProfileId };
-}
-function encodeOrgMemberProfileIdsCursor(
-  membership: Doc<"memberships">,
-  lastEmittedProfileId: Id<"userProfile"> | null,
-): string {
-  return JSON.stringify({
-    userProfileId: membership.userProfileId,
-    ...encodeCursorTimeFields(membership._creationTime),
-    id: membership._id,
-    lastEmittedProfileId,
-  });
-}
-async function queryOrgMembershipBatch(
-  ctx: DbCtx,
-  organizationId: Id<"organizations">,
-  cursor: OrgMembershipPageCursor | null,
-  batchSize: number,
-): Promise<Array<Doc<"memberships">>> {
-  if (cursor === null) {
-    return await ctx.db
-      .query("memberships")
-      .withIndex("by_org_user", (q) => q.eq("organizationId", organizationId))
-      .order("asc")
-      .take(batchSize);
-  }
-  const sameProfile = await ctx.db
-    .query("memberships")
-    .withIndex("by_org_user", (q) =>
-      q
-        .eq("organizationId", organizationId)
-        .eq("userProfileId", cursor.userProfileId)
-        .gte("_creationTime", cursor.creationTime),
-    )
-    .order("asc")
-    // eslint-disable-next-line @convex-dev/no-filter-in-query
-    .filter((q) => timeIdTieBreakFilter(q, cursor))
-    .take(batchSize);
-  if (sameProfile.length >= batchSize) return sameProfile;
-  const remaining = batchSize - sameProfile.length;
-  const laterProfiles = await ctx.db
-    .query("memberships")
-    .withIndex("by_org_user", (q) =>
-      q
-        .eq("organizationId", organizationId)
-        .gt("userProfileId", cursor.userProfileId),
-    )
-    .order("asc")
-    .take(remaining);
-  return [...sameProfile, ...laterProfiles];
-}
-export interface ListOrgMemberProfileIdsPageArgs {
-  organizationId: Id<"organizations">;
-  limit?: number;
-  cursor?: string;
-}
-export interface ListOrgMemberProfileIdsPageResult {
-  items: Array<Id<"userProfile">>;
-  truncated: boolean;
-  hasMore: boolean;
-  nextCursor?: string;
-}
-export async function listOrgMemberProfileIdsPage(
-  ctx: DbCtx,
-  args: ListOrgMemberProfileIdsPageArgs,
-): Promise<ListOrgMemberProfileIdsPageResult> {
-  const limit = resolveOrgMembershipListLimit(args.limit);
-  const decoded =
-    args.cursor !== undefined
-      ? await decodeOrgMemberProfileIdsCursor(ctx, args.cursor)
-      : null;
-  let lastEmittedProfileId: Id<"userProfile"> | null =
-    decoded?.lastEmittedProfileId ?? null;
-  const seen = new Set<Id<"userProfile">>();
-  if (lastEmittedProfileId !== null) {
-    seen.add(lastEmittedProfileId);
-  }
-  return await collectFilteredKeysetPage<
-    Doc<"memberships">,
-    Id<"userProfile">,
-    OrgMembershipPageCursor
-  >({
-    initialCursor: decoded
-      ? {
-          userProfileId: decoded.userProfileId,
-          creationTime: decoded.creationTime,
-          id: decoded.id,
-        }
-      : null,
-    limit,
-    maxScan: MAX_ORG_MEMBERSHIP_LIST_LIMIT,
-    batchSize: ORG_MEMBER_PROFILE_IDS_LOOKAHEAD_BATCH,
-    probeLimit: ORG_MEMBER_PROFILE_IDS_PROBE_LIMIT,
-    fetchBatch: (cursor, take) =>
-      queryOrgMembershipBatch(ctx, args.organizationId, cursor, take),
-    predicate: (row) =>
-      isActiveOrgMembership(row) && !seen.has(row.userProfileId),
-    map: (row) => {
-      seen.add(row.userProfileId);
-      lastEmittedProfileId = row.userProfileId;
-      return row.userProfileId;
-    },
-    toCursor: (row) => ({
-      userProfileId: row.userProfileId,
-      creationTime: row._creationTime,
-      id: row._id,
-    }),
-    encodeCursor: (row) =>
-      encodeOrgMemberProfileIdsCursor(row, lastEmittedProfileId),
-  });
-}
 export async function listOrgMemberProfileIds(
   ctx: DbCtx,
   organizationId: Id<"organizations">,
 ): Promise<Array<Id<"userProfile">>> {
-  const page = await listOrgMemberProfileIdsPage(ctx, { organizationId });
-  if (page.truncated) {
+  const rows = await ctx.db
+    .query("memberships")
+    .withIndex("by_org_user", (q) => q.eq("organizationId", organizationId))
+    .order("asc")
+    .take(MAX_ORG_MEMBERSHIP_LIST_LIMIT + 1);
+  if (rows.length > MAX_ORG_MEMBERSHIP_LIST_LIMIT) {
     throw new ConvexError(
-      `Organization has more than ${MAX_ORG_MEMBERSHIP_LIST_LIMIT} memberships for listOrgMemberProfileIds; use listOrgMemberProfileIdsPage`,
+      `Organization has more than ${MAX_ORG_MEMBERSHIP_LIST_LIMIT} memberships`,
     );
   }
-  return page.items;
+  const seen = new Set<Id<"userProfile">>();
+  const ids: Array<Id<"userProfile">> = [];
+  for (const row of rows) {
+    if (!isActiveOrgMembership(row)) continue;
+    if (seen.has(row.userProfileId)) continue;
+    seen.add(row.userProfileId);
+    ids.push(row.userProfileId);
+  }
+  return ids;
 }
 export async function inviteMember(
   ctx: Pick<MutationCtx, "db">,
@@ -720,27 +466,24 @@ export async function revokeInvitation(
     details: invitation.email,
   });
 }
-export interface ListMembersPageArgs extends ListMembersArgs {
-  limit?: number;
-  cursor?: string;
-}
-export interface ListMembersPageResult {
-  items: OrgMemberListEntry[];
-  truncated: boolean;
-  hasMore: boolean;
-  nextCursor?: string;
-}
-export async function listMembersPage(
+export async function listMembers(
   ctx: Pick<QueryCtx, "db" | "storage">,
-  args: ListMembersPageArgs,
-): Promise<ListMembersPageResult> {
-  const page = await listOrgMembershipsPage(ctx, {
-    organizationId: args.organizationId,
-    limit: args.limit,
-    cursor: args.cursor,
-  });
+  args: ListMembersArgs,
+): Promise<OrgMemberListEntry[]> {
+  const rows = await ctx.db
+    .query("memberships")
+    .withIndex("by_org_user", (q) =>
+      q.eq("organizationId", args.organizationId),
+    )
+    .order("asc")
+    .take(MAX_LIST_SCAN + 1);
+  if (rows.length > MAX_LIST_SCAN) {
+    throw new ConvexError(
+      `Too many memberships for this organization (max ${MAX_LIST_SCAN})`,
+    );
+  }
   const items: OrgMemberListEntry[] = [];
-  for (const m of page.items) {
+  for (const m of rows) {
     const profile = await getProfileById(ctx, m.userProfileId);
     if (!profile) continue;
     items.push({
@@ -753,24 +496,7 @@ export async function listMembersPage(
       profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
     });
   }
-  return {
-    items,
-    truncated: page.truncated,
-    hasMore: page.hasMore,
-    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
-  };
-}
-export async function listMembers(
-  ctx: Pick<QueryCtx, "db" | "storage">,
-  args: ListMembersArgs,
-): Promise<OrgMemberListEntry[]> {
-  const page = await listMembersPage(ctx, args);
-  if (page.truncated) {
-    throw new ConvexError(
-      `Too many memberships for this organization (max ${MAX_LIST_SCAN}); use listMembersPage`,
-    );
-  }
-  return page.items;
+  return items;
 }
 export async function listAssignableStaff(
   ctx: Pick<QueryCtx, "db" | "storage">,

@@ -696,6 +696,23 @@ function analyzeFile(file: string, sf: ts.SourceFile): FileFacts {
     );
   };
 
+  const isStreamHelperExpr = (
+    rawExpr: ts.Expression,
+    scope: Scope,
+  ): boolean => {
+    const expr = unwrapTsExpr(rawExpr);
+    if (!ts.isCallExpression(expr)) return false;
+    const helper = unwrapTsExpr(expr.expression);
+    if (
+      !ts.isIdentifier(helper) ||
+      (helper.text !== "stream" && helper.text !== "paginator")
+    ) {
+      return false;
+    }
+    const source = expr.arguments[0];
+    return source !== undefined && isDbExpr(source, scope);
+  };
+
   const decomposeQueryChain = (
     root: ts.CallExpression,
     scope: Scope,
@@ -723,7 +740,11 @@ function analyzeFile(file: string, sf: ts.SourceFile): FileFacts {
       ) {
         return null;
       }
-      if (method === "query" && isDbExpr(callee.expression, scope)) {
+      if (
+        method === "query" &&
+        (isDbExpr(callee.expression, scope) ||
+          isStreamHelperExpr(callee.expression, scope))
+      ) {
         steps.reverse();
         return { kind: "direct", queryCall: current, steps };
       }

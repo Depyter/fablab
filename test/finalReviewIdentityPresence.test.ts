@@ -10,19 +10,10 @@ import {
   liftExpiredBan,
   listAssignableStaff,
   listMembers,
-  listMembersPage,
   listMyOrganizations,
-  listMyOrganizationsPage,
-  listOrgMemberProfileIdsPage,
-  listOrgMembershipsPage,
   MAX_BAN_EXPIRES_IN_SECONDS,
   requestBanUser as requestBanUserService,
 } from "../convex/identity/service";
-import { MAX_DATE_MS } from "../convex/lib/invariants";
-import {
-  decodeTimeIdCursor,
-  encodeTimeIdCursor,
-} from "../convex/lib/pagination";
 import {
   addMember,
   createOrg,
@@ -143,10 +134,10 @@ const profDoc = (ctx: TestSetup, id: Id<"userProfile">) =>
   ctx.t.run((c) => c.db.get("userProfile", id));
 
 describe("final review identity & presence regressions", () => {
-  test("listMembers fails closed when 1000 missing-profile memberships hide a later live member, while the page helper advances to it", async () => {
+  test("listMembers fails closed when 1000 missing-profile memberships hide a later live member", async () => {
     const ctx = await setupUsers();
     const orgId = await insertOrg(ctx, "Stale Members Org");
-    const liveProfileId = await ctx.t.run(async (c) => {
+    await ctx.t.run(async (c) => {
       const staleId = await prof(
         c.db,
         "stale-member-profile",
@@ -162,7 +153,6 @@ describe("final review identity & presence regressions", () => {
       await memRows(c.db, orgId, staleId, 1000);
       await memRows(c.db, orgId, liveId, 1, "owner");
       await c.db.delete("userProfile", staleId);
-      return liveId;
     });
 
     await fail(
@@ -171,30 +161,11 @@ describe("final review identity & presence regressions", () => {
       ),
       /Too many memberships for this organization/,
     );
-
-    const first = await ctx.t.run((c) =>
-      listMembersPage(c, { organizationId: orgId, includeEmails: false }),
-    );
-    expect(first).toMatchObject({ items: [], truncated: true, hasMore: true });
-    expect(first.nextCursor).toBeTypeOf("string");
-    const cursor = first.nextCursor;
-    if (cursor === undefined) throw new Error("expected next cursor");
-
-    const second = await ctx.t.run((c) =>
-      listMembersPage(c, {
-        organizationId: orgId,
-        includeEmails: false,
-        cursor,
-      }),
-    );
-    expect(second).toMatchObject({ truncated: false, hasMore: false });
-    expect(second.nextCursor).toBeUndefined();
-    expect(second.items.map((e) => e.userProfileId)).toEqual([liveProfileId]);
   }, 30_000);
 
-  test("listMyOrganizations fails closed on 1000 dangling memberships hiding a later live org, while the page helper reaches it", async () => {
+  test("listMyOrganizations fails closed on 1000 dangling memberships hiding a later live org", async () => {
     const ctx = await setupUsers();
-    const { userProfileId, liveOrgId } = await ctx.t.run(async (c) => {
+    const { userProfileId } = await ctx.t.run(async (c) => {
       const deletedOrgId = await orgRow(
         c.db,
         "Deleted Dangling Org",
@@ -210,27 +181,13 @@ describe("final review identity & presence regressions", () => {
       await memRows(c.db, deletedOrgId, profileId, 1000);
       const liveId = await orgRow(c.db, "Live Later Org", "live-later-org");
       await memRows(c.db, liveId, profileId, 1);
-      return { userProfileId: profileId, liveOrgId: liveId };
+      return { userProfileId: profileId };
     });
 
     await fail(
       ctx.t.run((c) => listMyOrganizations(c, { userProfileId })),
       /Too many memberships for this profile/,
     );
-
-    const first = await ctx.t.run((c) =>
-      listMyOrganizationsPage(c, { userProfileId }),
-    );
-    expect(first).toMatchObject({ items: [], truncated: true });
-    expect(first.nextCursor).toBeTypeOf("string");
-    const cursor = first.nextCursor;
-    if (cursor === undefined) throw new Error("expected next cursor");
-
-    const second = await ctx.t.run((c) =>
-      listMyOrganizationsPage(c, { userProfileId, cursor }),
-    );
-    expect(second.truncated).toBe(false);
-    expect(second.items.map((org) => org._id)).toEqual([liveOrgId]);
   }, 30_000);
 
   test("listAssignableStaff budgets the shared staff-role cap across buckets and ignores non-staff crowds", async () => {
@@ -634,96 +591,5 @@ describe("final review identity & presence regressions", () => {
     expect(bounded?.banExpiresAt ?? 0).toBeGreaterThan(Date.now());
     expect(schedSpy.runAt).toHaveLength(1);
     expect(schedSpy.runAt[0]?.ts).toBe(bounded?.banExpiresAt);
-  });
-
-  test("decodeTimeIdCursor and identity page cursors reject malformed/fractional creation times", async () => {
-    const ctx = await setupUsers();
-    const orgId = await createOrg(ctx, "Cursor Time Org");
-    const membership = await ctx.t.run((c) =>
-      c.db
-        .query("memberships")
-        .withIndex("by_org_user", (q) =>
-          q.eq("organizationId", orgId).eq("userProfileId", ctx.makerId),
-        )
-        .first(),
-    );
-    if (!membership) throw new Error("expected membership");
-    const id = membership._id;
-
-    const badTimes: unknown[] = [
-      1.5,
-      -1,
-      MAX_DATE_MS + 1,
-      Number.MAX_SAFE_INTEGER + 1,
-      Number.NaN,
-      Number.POSITIVE_INFINITY,
-      Number.NEGATIVE_INFINITY,
-      "100",
-    ];
-    const badCursor = (value: string) =>
-      expect(() => decodeTimeIdCursor(value)).toThrow(/Invalid cursor/);
-    for (const creationTime of badTimes) {
-      badCursor(JSON.stringify({ creationTime, id }));
-    }
-    for (const payload of [
-      { creationTime: 1, id, extra: true },
-      { creationTime: 1, creationTimeFraction: 0, id },
-      { creationTime: 1, creationTimeFraction: 1, id },
-      { creationTime: 1, creationTimeFraction: "0.5", id },
-    ]) {
-      badCursor(JSON.stringify(payload));
-    }
-    expect(() =>
-      decodeTimeIdCursor(
-        JSON.stringify({ scope: "wrong", creationTime: 1, id }),
-        { scope: "myOrganizations" },
-      ),
-    ).toThrow(/Invalid cursor/);
-    expect(
-      decodeTimeIdCursor(JSON.stringify({ creationTime: 100, id: "abc" })),
-    ).toEqual({ creationTime: 100, id: "abc" });
-
-    const encoded = encodeTimeIdCursor(
-      { _creationTime: 1234.5, _id: id },
-      "myOrganizations",
-    );
-    const encodedObj = JSON.parse(encoded) as Record<string, unknown>;
-    expect(encodedObj.creationTime).toBe(1234);
-    expect(Number.isSafeInteger(encodedObj.creationTime)).toBe(true);
-    expect(decodeTimeIdCursor(encoded, { scope: "myOrganizations" })).toEqual({
-      creationTime: 1234.5,
-      id,
-    });
-
-    await ctx.t.run(async (c) => {
-      for (const creationTime of badTimes) {
-        const base = { userProfileId: ctx.makerId, creationTime, id };
-        await fail(
-          listOrgMembershipsPage(c, {
-            organizationId: orgId,
-            cursor: JSON.stringify(base),
-          }),
-          /Invalid organization membership page cursor/,
-        );
-        await fail(
-          listOrgMemberProfileIdsPage(c, {
-            organizationId: orgId,
-            cursor: JSON.stringify({ ...base, lastEmittedProfileId: null }),
-          }),
-          /Invalid organization member profile ids cursor/,
-        );
-        await fail(
-          listMyOrganizationsPage(c, {
-            userProfileId: ctx.makerId,
-            cursor: JSON.stringify({
-              scope: "myOrganizations",
-              creationTime,
-              id,
-            }),
-          }),
-          /Invalid my-organizations page cursor/,
-        );
-      }
-    });
   });
 });
