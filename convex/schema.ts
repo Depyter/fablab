@@ -384,12 +384,8 @@ export default defineSchema({
   })
     .index("by_storage", ["storageId"])
     .index("by_status", ["status"])
-    // Needed for org-wide creation-time ordering (all-status listings);
-    // by_org_status serves status-filtered moderation reads.
-    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
-    .index("by_org", ["organizationId"])
-    .index("by_org_status", ["organizationId", "status"])
-    .index("by_claimed_entity", ["claimedByType", "claimedById"]),
+    // Needed for org-wide creation-time ordering (all-status listings).
+    .index("by_org", ["organizationId"]),
 
   // Two-phase upload intents: phase 1 of trackUpload (an action) records the
   // untracked storage blob here in its own committed mutation, so phase 2 can

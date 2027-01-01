@@ -1,7 +1,7 @@
 // Regression coverage for review fixes:
 // - admin inbox truncation flags account for capped recent arrays
-// - storage-id file claims create fileClaims rows; entity release handles legacy
-//   claimed fileRecords rows that predate fileClaims rows
+// - storage-id file claims create fileClaims rows; entity release uses claim rows
+//   and respects organization scoping
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
@@ -188,59 +188,57 @@ describe("review fixes: file claims gateway routing and legacy release", () => {
     expect(bookingClaims.map((row) => row.fileId)).toEqual([internalFile]);
   });
 
-  test("releaseFileClaimsForEntity releases legacy claimed fileRecords without claim rows and respects organizationId", async () => {
+  test("releaseFileClaimsForEntity releases claim rows and respects organizationId", async () => {
     const ctx = await setupUsers();
-    const orgA = await createOrg(ctx, "Review Legacy Release A");
-    const orgB = await createOrg(ctx, "Review Legacy Release B");
-    const legacyOrgA = await insertFile(ctx, {
-      storageId: await storeBlob(ctx),
-      uploadedBy: ctx.makerId,
-      organizationId: orgA,
-      status: "claimed",
-      claimedByType: "booking",
-      claimedById: "legacy-b1",
-    });
-    const legacyOrgB = await insertFile(ctx, {
-      storageId: await storeBlob(ctx),
-      uploadedBy: ctx.makerId,
-      organizationId: orgB,
-      status: "claimed",
-      claimedByType: "booking",
-      claimedById: "legacy-b1",
-    });
-    const legacyOther = await insertFile(ctx, {
-      storageId: await storeBlob(ctx),
-      uploadedBy: ctx.makerId,
-      organizationId: orgA,
-      status: "claimed",
-      claimedByType: "booking",
-      claimedById: "legacy-other",
-    });
+    const orgA = await createOrg(ctx, "Review Entity Release A");
+    const orgB = await createOrg(ctx, "Review Entity Release B");
+    const makeClaimedFile = async (
+      organizationId: Id<"organizations">,
+      claimedById: string,
+    ) => {
+      const storageId = await storeBlob(ctx);
+      const fileId = await insertFile(ctx, {
+        storageId,
+        uploadedBy: ctx.makerId,
+        organizationId,
+      });
+      await ctx.t.run((c) =>
+        claimGatewayFiles(c, {
+          storageIds: [storageId],
+          claimedByType: "booking",
+          claimedById,
+          actorProfileId: ctx.makerId,
+          organizationId,
+        }),
+      );
+      return fileId;
+    };
+    const fileOrgA = await makeClaimedFile(orgA, "b1");
+    const fileOrgB = await makeClaimedFile(orgB, "b1");
+    const fileOther = await makeClaimedFile(orgA, "other");
     const release = (organizationId?: Id<"organizations">) =>
       ctx.t.run((c) =>
         releaseFileClaimsForEntity(c, {
           claimedByType: "booking",
-          claimedById: "legacy-b1",
+          claimedById: "b1",
           ...(organizationId !== undefined ? { organizationId } : {}),
         }),
       );
 
     expect(await release(orgA)).toBe(1);
-    const releasedLegacyA = await getFile(ctx, legacyOrgA);
-    expect(releasedLegacyA).toMatchObject({ status: "pending" });
-    expect(releasedLegacyA?.claimedByType).toBeUndefined();
-    expect(releasedLegacyA?.claimedById).toBeUndefined();
-    expect(await getFile(ctx, legacyOrgB)).toMatchObject({
+    expect(await getFile(ctx, fileOrgA)).toMatchObject({ status: "pending" });
+    expect(await getFile(ctx, fileOrgB)).toMatchObject({
       status: "claimed",
-      claimedById: "legacy-b1",
+      claimedByType: "booking",
+      claimedById: "b1",
     });
-    expect(await getFile(ctx, legacyOther)).toMatchObject({
+    expect(await getFile(ctx, fileOther)).toMatchObject({
       status: "claimed",
-      claimedById: "legacy-other",
+      claimedById: "other",
     });
 
     expect(await release()).toBe(1);
-    expect(await getFile(ctx, legacyOrgB)).toMatchObject({ status: "pending" });
+    expect(await getFile(ctx, fileOrgB)).toMatchObject({ status: "pending" });
     expect(await release()).toBe(0);
   });
 });

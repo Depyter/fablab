@@ -4,7 +4,6 @@ import { api } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import {
   claimGatewayFileIds,
-  releaseFileClaimsForEntity,
   resolveFileRef,
   resolveFileRefForStorageId,
 } from "../convex/filesGateway/claims";
@@ -698,65 +697,6 @@ describe("final review: getFileStatuses input bounds", () => {
     );
     expect(deduped).toHaveLength(500);
     expect(deduped.map((row) => row.fileId)).toEqual(fiveHundred);
-  });
-});
-
-describe("final review: releaseFileClaimsForEntity legacy scan", () => {
-  test("more than 1000 stale flagged legacy rows do not block releasing a claimed record", async () => {
-    const ctx = await setupUsers();
-    const org = await insertOrg(ctx, "Legacy Release Lab", "legacy-release");
-    const sharedStorage = await storeBlob(ctx, "legacy-release-blob");
-    const released = await ctx.t.run(async (c) => {
-      for (let i = 0; i < 1_001; i += 1) {
-        await c.db.insert("fileRecords", {
-          organizationId: org,
-          storageId: sharedStorage,
-          originalName: `stale-flagged-${i}.png`,
-          mimeType: "image/png",
-          status: "flagged",
-          moderationStatus: "flagged",
-          uploadedBy: ctx.makerId,
-          claimedByType: "booking",
-          claimedById: "legacy-entity",
-        });
-      }
-      return await c.db.insert("fileRecords", {
-        organizationId: org,
-        storageId: sharedStorage,
-        originalName: "legacy-claimed.png",
-        mimeType: "image/png",
-        status: "claimed",
-        moderationStatus: "clean",
-        uploadedBy: ctx.harleyId,
-        claimedByType: "booking",
-        claimedById: "legacy-entity",
-      });
-    });
-
-    expect(
-      await ctx.t.run((c) =>
-        releaseFileClaimsForEntity(c, {
-          claimedByType: "booking",
-          claimedById: "legacy-entity",
-          organizationId: org,
-        }),
-      ),
-    ).toBe(1);
-    const releasedRecord = await getFile(ctx, released);
-    expect(releasedRecord).toMatchObject({ status: "pending" });
-    expect(releasedRecord?.claimedByType).toBeUndefined();
-    expect(releasedRecord?.claimedById).toBeUndefined();
-
-    const remaining = await ctx.t.run((c) =>
-      c.db
-        .query("fileRecords")
-        .withIndex("by_claimed_entity", (q) =>
-          q.eq("claimedByType", "booking").eq("claimedById", "legacy-entity"),
-        )
-        .take(1_100),
-    );
-    expect(remaining.filter((row) => row.status === "claimed")).toEqual([]);
-    expect(remaining.length).toBeGreaterThan(1_000);
   });
 });
 

@@ -848,6 +848,20 @@ describe("files gateway claim release helpers", () => {
       claimedByType: "chatMessage",
       claimedById: "message-2",
     });
+    await ctx.t.run(async (c) => {
+      await c.db.insert("fileClaims", {
+        fileId: fileA,
+        claimedByType: "chatMessage",
+        claimedById: "message-1",
+        createdAt: 1,
+      });
+      await c.db.insert("fileClaims", {
+        fileId: fileB,
+        claimedByType: "chatMessage",
+        claimedById: "message-2",
+        createdAt: 2,
+      });
+    });
     const releaseByStorage = (ids: Id<"_storage">[], claimedById: string) =>
       ctx.t.run((c) =>
         releaseGatewayFileClaimsByStorageIds(c, {

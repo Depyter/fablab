@@ -1,7 +1,6 @@
 // Adversarial moderation-integrity regressions: direct target adapters reject
 // wrong/omitted org context without mutation, retry ignores corrupt preferred
-// task pointers, reconcile repairs stale pending claim projections in bounded
-// idempotent pages, and dummy-data wipe removes skipped/starved tasks + claims
+// task pointers, and dummy-data wipe removes skipped/starved tasks + claims
 // without touching other orgs.
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
@@ -13,7 +12,6 @@ import {
   MODERATION_TARGET_TYPES,
   type ModerationTargetType,
 } from "../convex/content/service/moderationTargets";
-import { reconcileFileClaims } from "../convex/filesGateway/claims";
 import {
   createOrg,
   type InsertModerationTaskArgs,
@@ -345,20 +343,6 @@ async function insertFileRecord(
       : {}),
   });
 }
-const pendingFile = (
-  ctx: Ctx,
-  org: OrgId,
-  claimedByType?: string,
-  claimedById?: string,
-) =>
-  insertFileRecord(
-    ctx,
-    org,
-    "pending",
-    claimedByType !== undefined && claimedById !== undefined
-      ? { claimedByType, claimedById }
-      : {},
-  );
 const claimedFile = (ctx: Ctx, org: OrgId, id: string) =>
   insertFileRecord(ctx, org, "claimed", {
     claimedByType: "booking",
@@ -372,70 +356,6 @@ async function claimRowsFor(ctx: Ctx, fileId: Id<"fileRecords">) {
       .collect(),
   );
 }
-describe("adversarial: reconcile repairs pending stale claim projections", () => {
-  test("pending + stale owner fields + no claim rows are cleared in bounded pages, idempotently", async () => {
-    const ctx = await setupUsers();
-    const orgA = await createOrg(ctx, "Reconcile Pending Org A");
-    const orgB = await createOrg(ctx, "Reconcile Pending Org B");
-    const staleA1 = await pendingFile(ctx, orgA, "booking", "stale-a1");
-    const staleA2 = await pendingFile(ctx, orgA, "catalogResource", "stale-a2");
-    const staleA3 = await pendingFile(ctx, orgA, "booking", "stale-a3");
-    const cleanPending = await pendingFile(ctx, orgA);
-    const flaggedPending = await insertFileRecord(ctx, orgA, "pending", {
-      moderationStatus: "flagged",
-      claimedByType: "booking",
-      claimedById: "stale-flagged",
-    });
-    const staleB = await pendingFile(ctx, orgB, "booking", "stale-b1");
-    const reconciled = await ctx.t.run((c) =>
-      reconcileFileClaims(c, {
-        organizationId: orgA,
-        limit: 1,
-      }),
-    );
-    expect(reconciled.recordsUpdated).toBe(3);
-    expect(reconciled.adopted).toBe(0);
-    for (const fileId of [staleA1, staleA2, staleA3]) {
-      const record = await fileRecordRow(ctx, fileId);
-      expect(record).toMatchObject({ status: "pending" });
-      expect(record?.claimedByType).toBeUndefined();
-      expect(record?.claimedById).toBeUndefined();
-      expect(await claimRowsFor(ctx, fileId)).toHaveLength(0);
-    }
-    expect(await fileRecordRow(ctx, cleanPending)).toMatchObject({
-      status: "pending",
-    });
-    expect(await fileRecordRow(ctx, flaggedPending)).toMatchObject({
-      status: "pending",
-      moderationStatus: "flagged",
-      claimedByType: "booking",
-      claimedById: "stale-flagged",
-    });
-    expect(await fileRecordRow(ctx, staleB)).toMatchObject({
-      status: "pending",
-      claimedByType: "booking",
-      claimedById: "stale-b1",
-    });
-    const again = await ctx.t.run((c) =>
-      reconcileFileClaims(c, { organizationId: orgA }),
-    );
-    expect(again).toMatchObject({
-      adopted: 0,
-      removedOrphaned: 0,
-      removedDeadEntities: 0,
-      removedInvalid: 0,
-      deduped: 0,
-      recordsUpdated: 0,
-    });
-    const unscoped = await ctx.t.run((c) => reconcileFileClaims(c, {}));
-    expect(unscoped.recordsUpdated).toBe(1);
-    const staleBAfter = await fileRecordRow(ctx, staleB);
-    expect(staleBAfter).toMatchObject({ status: "pending" });
-    expect(staleBAfter?.claimedById).toBeUndefined();
-    const unscopedAgain = await ctx.t.run((c) => reconcileFileClaims(c, {}));
-    expect(unscopedAgain).toMatchObject({ adopted: 0, recordsUpdated: 0 });
-  });
-});
 describe("adversarial: dummy-data wipe completeness", () => {
   test("skipped tasks, starved org tasks, and fileClaims are wiped; other org untouched", async () => {
     await withEnv(

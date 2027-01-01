@@ -1,12 +1,9 @@
-// Ref-counted fileClaims lifecycle, legacy projection, release, and reconciliation.
-import type { PaginationResult } from "convex/server";
+// Ref-counted fileClaims lifecycle and release (fileClaims is the source of truth).
 import { ConvexError } from "convex/values";
-import { stream } from "convex-helpers/server/stream";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { assertBoundedRows } from "../../lib/boundedRows";
-import { compareStrings, resolveScanLimit } from "../../lib/invariants";
-import schema from "../../schema";
+import { compareStrings } from "../../lib/invariants";
 import { isFileEligible, moderationBypassEnabled } from "../moderationPolicy";
 import {
   classifyStorageSiblings,
@@ -19,11 +16,7 @@ import {
 const MAX_FILE_CLAIMS_PER_FILE = 500;
 const MAX_MATCHING_FILE_CLAIMS = 500;
 const MAX_FILE_CLAIMS_PER_ENTITY = 1000;
-const MAX_ENTITY_CLAIM_SCAN = 1000;
 const MAX_FILE_CLAIMS_PER_ORGANIZATION = 5000;
-export const DEFAULT_FILE_CLAIMS_RECONCILE_LIMIT = 500;
-export const MAX_FILE_CLAIMS_RECONCILE_LIMIT = 500;
-const ENTITY_CLAIM_RECORDS_LABEL = "File records for entity claim release";
 // Opaque error so callers cannot probe existence/ownership.
 const CLAIM_FILE_UNAVAILABLE_MESSAGE =
   "Unauthorized: file not found, belongs to a different organization, or you did not upload this file (you do not own this file).";
@@ -89,12 +82,6 @@ async function loadFileClaims(
     "File claims for file",
   );
   return [...rows].sort(compareClaims);
-}
-function isFileClaimsOverflowError(error: unknown): boolean {
-  return (
-    error instanceof ConvexError &&
-    error.message.includes("File claims for file exceeds")
-  );
 }
 async function loadMatchingClaims(
   ctx: DbCtx,
@@ -290,22 +277,17 @@ export async function claimGatewayFileIds(
       args.claimedByType,
       args.claimedById,
     );
-    const legacySameClaim =
-      record.status === "claimed" &&
-      record.claimedByType === args.claimedByType &&
-      record.claimedById === args.claimedById;
     if (
       !actorIsAuthorizedUploader &&
       !args.actorIsPlatformAdmin &&
-      matchingClaims.length === 0 &&
-      !legacySameClaim
+      matchingClaims.length === 0
     )
       throw new ConvexError(CLAIM_FILE_UNAVAILABLE_MESSAGE);
     assertClaimModerationEligible(record, bypass);
     const existingClaims = await loadFileClaims(ctx, record._id);
     const effectiveOrganizationId =
       record.organizationId ?? args.organizationId;
-    if (matchingClaims.length > 0 || legacySameClaim) {
+    if (matchingClaims.length > 0) {
       let updatedRecord = record;
       if (record.organizationId === undefined && args.organizationId) {
         await ctx.db.patch("fileRecords", record._id, {
@@ -327,14 +309,6 @@ export async function claimGatewayFileIds(
             organizationId: effectiveOrganizationId,
           });
         }
-      } else {
-        await ctx.db.insert("fileClaims", {
-          fileId: record._id,
-          organizationId: effectiveOrganizationId,
-          claimedByType: args.claimedByType,
-          claimedById: args.claimedById,
-          createdAt: Date.now(),
-        });
       }
       const currentClaims = await loadFileClaims(ctx, record._id);
       await syncRecordToClaims(ctx, updatedRecord, currentClaims);
@@ -475,31 +449,8 @@ async function releaseMatchedClaim(
     claimedByType,
     claimedById,
   );
-  const legacyMatch =
-    record.status === "claimed" &&
-    record.claimedByType === claimedByType &&
-    record.claimedById === claimedById;
-  const legacyProjectionPresent =
-    record.claimedByType !== undefined || record.claimedById !== undefined;
-  const projectionMatchesRequest =
-    record.claimedByType === claimedByType &&
-    record.claimedById === claimedById;
-  if (matchingClaims.length === 0) {
-    if (!legacyMatch) return false;
-    const remaining = await loadFileClaims(ctx, record._id);
-    await syncRecordToClaims(ctx, record, remaining);
-    return true;
-  }
+  if (matchingClaims.length === 0) return false;
   const liveClaims = await loadFileClaims(ctx, record._id);
-  // Refuse tampered projections matching no live claim.
-  if (legacyProjectionPresent && !projectionMatchesRequest) {
-    const projectionMatchesLiveClaim = liveClaims.some(
-      (claim) =>
-        claim.claimedByType === record.claimedByType &&
-        claim.claimedById === record.claimedById,
-    );
-    if (!projectionMatchesLiveClaim) return false;
-  }
   const matchingIds = new Set(matchingClaims.map((claim) => claim._id));
   const remaining = liveClaims.filter((claim) => !matchingIds.has(claim._id));
   for (const claim of matchingClaims) {
@@ -596,36 +547,6 @@ export async function releaseFileClaimsForEntity(
       continue;
     fileIds.add(row.fileId);
   }
-  const legacyRecords = assertBoundedRows(
-    await ctx.db
-      .query("fileRecords")
-      .withIndex("by_claimed_entity", (q) =>
-        q
-          .eq("claimedByType", args.claimedByType)
-          .eq("claimedById", args.claimedById),
-      )
-      // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) => q.eq(q.field("status"), "claimed"))
-      .take(MAX_ENTITY_CLAIM_SCAN + 1),
-    MAX_ENTITY_CLAIM_SCAN,
-    ENTITY_CLAIM_RECORDS_LABEL,
-  );
-  for (const record of legacyRecords) {
-    if (
-      args.organizationId !== undefined &&
-      record.organizationId !== args.organizationId
-    )
-      continue;
-    if (fileIds.has(record._id)) continue;
-    const matchingClaims = await loadMatchingClaims(
-      ctx,
-      record._id,
-      args.claimedByType,
-      args.claimedById,
-    );
-    if (matchingClaims.length > 0) continue;
-    fileIds.add(record._id);
-  }
   const records: Array<Doc<"fileRecords"> | null> = [];
   for (const fileId of [...fileIds].sort(compareStrings)) {
     records.push(await ctx.db.get("fileRecords", fileId));
@@ -649,447 +570,4 @@ export async function resolveFileRefsForStorageIds(
     ),
   );
   return refs.filter((ref): ref is ResolvedFileRef => ref !== null);
-}
-export type FileClaimLivenessTarget = Pick<
-  Doc<"fileClaims">,
-  "fileId" | "organizationId" | "claimedByType" | "claimedById"
-> & {
-  _id: Id<"fileClaims"> | Id<"fileRecords">;
-};
-export type FileClaimEntityLiveness = (
-  claim: FileClaimLivenessTarget,
-) => boolean | Promise<boolean>;
-export interface FileClaimsDetectedDrift {
-  orphaned: number;
-  deadEntities: number;
-  invalid: number;
-  duplicates: number;
-  adoptable: number;
-  recordsUpdated: number;
-}
-export interface ReconcileFileClaimsArgs {
-  isEntityAlive?: FileClaimEntityLiveness;
-  organizationId?: Id<"organizations">;
-  limit?: number;
-  fix?: boolean;
-  includeStats?: boolean;
-  includeOrgBreakdown?: boolean;
-}
-export interface FileClaimsOrganizationChanges {
-  organizationId?: Id<"organizations">;
-  adopted: number;
-  removedOrphaned: number;
-  removedDeadEntities: number;
-  removedInvalid: number;
-  deduped: number;
-  recordsUpdated: number;
-}
-export interface ReconcileFileClaimsResult {
-  adopted: number;
-  removedOrphaned: number;
-  removedDeadEntities: number;
-  removedInvalid: number;
-  deduped: number;
-  recordsUpdated: number;
-  scannedClaims?: number;
-  detected?: FileClaimsDetectedDrift;
-  changesByOrg?: Array<FileClaimsOrganizationChanges>;
-}
-interface ClaimsReconcileAccumulator {
-  fix: boolean;
-  scopeOrganizationId?: Id<"organizations">;
-  isEntityAlive?: FileClaimEntityLiveness;
-  actionAdopted: number;
-  actionRemovedOrphaned: number;
-  actionRemovedDeadEntities: number;
-  actionRemovedInvalid: number;
-  actionDeduped: number;
-  actionRecordsUpdated: number;
-  scannedClaims: number;
-  detected: FileClaimsDetectedDrift;
-  changesByOrg: Map<string, FileClaimsOrganizationChanges>;
-}
-type FileClaimsOrgChangeField =
-  | "adopted"
-  | "removedOrphaned"
-  | "removedDeadEntities"
-  | "removedInvalid"
-  | "deduped"
-  | "recordsUpdated";
-const UNSCOPED_ORG_KEY = "\u0000unscoped";
-function recordOrgChange(
-  acc: ClaimsReconcileAccumulator,
-  organizationId: Id<"organizations"> | undefined,
-  field: FileClaimsOrgChangeField,
-  count = 1,
-): void {
-  if (count <= 0) return;
-  const key = organizationId ?? UNSCOPED_ORG_KEY;
-  let bucket = acc.changesByOrg.get(key);
-  if (bucket === undefined) {
-    bucket = {
-      ...(organizationId !== undefined ? { organizationId } : {}),
-      adopted: 0,
-      removedOrphaned: 0,
-      removedDeadEntities: 0,
-      removedInvalid: 0,
-      deduped: 0,
-      recordsUpdated: 0,
-    };
-    acc.changesByOrg.set(key, bucket);
-  }
-  bucket[field] += count;
-}
-function claimEntityKey(claim: {
-  claimedByType: string;
-  claimedById: string;
-}): string {
-  return `${claim.claimedByType}\u0000${claim.claimedById}`;
-}
-function recordNeedsClaimProjection(
-  record: Doc<"fileRecords">,
-  claims: ReadonlyArray<Doc<"fileClaims">>,
-): boolean {
-  return computeRecordClaimPatch(record, claims) !== null;
-}
-async function tryLoadFileClaims(
-  ctx: Pick<MutationCtx, "db">,
-  fileId: Id<"fileRecords">,
-): Promise<Array<Doc<"fileClaims">> | null> {
-  try {
-    return await loadFileClaims(ctx, fileId);
-  } catch (error) {
-    if (isFileClaimsOverflowError(error)) return null;
-    throw error;
-  }
-}
-const CLAIM_DRIFT_REMOVAL = {
-  duplicates: { action: "actionDeduped", change: "deduped" },
-  orphaned: { action: "actionRemovedOrphaned", change: "removedOrphaned" },
-  invalid: { action: "actionRemovedInvalid", change: "removedInvalid" },
-  deadEntities: {
-    action: "actionRemovedDeadEntities",
-    change: "removedDeadEntities",
-  },
-} as const;
-type ClaimDriftRemoval = keyof typeof CLAIM_DRIFT_REMOVAL;
-async function removeClaimForDrift(
-  ctx: Pick<MutationCtx, "db">,
-  acc: ClaimsReconcileAccumulator,
-  claim: Doc<"fileClaims">,
-  drift: ClaimDriftRemoval,
-  organizationId: Id<"organizations"> | undefined,
-  deletedIds: Set<Id<"fileClaims">>,
-): Promise<void> {
-  acc.detected[drift] += 1;
-  if (acc.fix) {
-    await ctx.db.delete("fileClaims", claim._id);
-    const counters = CLAIM_DRIFT_REMOVAL[drift];
-    acc[counters.action] += 1;
-    recordOrgChange(acc, organizationId, counters.change);
-  }
-  deletedIds.add(claim._id);
-}
-async function processClaimGroup(
-  ctx: Pick<MutationCtx, "db">,
-  acc: ClaimsReconcileAccumulator,
-  fileId: Id<"fileRecords">,
-  filePageRows: ReadonlyArray<Doc<"fileClaims">>,
-): Promise<void> {
-  const scopeOrg = acc.scopeOrganizationId;
-  const allClaims = await tryLoadFileClaims(ctx, fileId);
-  if (allClaims === null) return;
-  const record = await ctx.db.get("fileRecords", fileId);
-  const scopedClaims =
-    scopeOrg !== undefined
-      ? allClaims.filter((claim) => claim.organizationId === scopeOrg)
-      : allClaims;
-  const primaryByKey = new Map<string, Id<"fileClaims">>();
-  for (const claim of scopedClaims) {
-    const key = claimEntityKey(claim);
-    if (!primaryByKey.has(key)) primaryByKey.set(key, claim._id);
-  }
-  const deletedClaimIds = new Set<Id<"fileClaims">>();
-  const drop = async (
-    claim: Doc<"fileClaims">,
-    drift: ClaimDriftRemoval,
-    organizationId: Id<"organizations"> | undefined,
-  ) => {
-    await removeClaimForDrift(
-      ctx,
-      acc,
-      claim,
-      drift,
-      organizationId,
-      deletedClaimIds,
-    );
-  };
-  for (const claim of filePageRows) {
-    const primaryId = primaryByKey.get(claimEntityKey(claim));
-    if (primaryId !== undefined && primaryId !== claim._id) {
-      await drop(
-        claim,
-        "duplicates",
-        claim.organizationId ?? record?.organizationId,
-      );
-    }
-  }
-  const livePageRows = filePageRows.filter(
-    (claim) => !deletedClaimIds.has(claim._id),
-  );
-  if (!record) {
-    for (const claim of livePageRows) {
-      await drop(claim, "orphaned", claim.organizationId);
-    }
-    return;
-  }
-  if (isFlaggedFileRecord(record)) {
-    for (const claim of livePageRows) {
-      await drop(
-        claim,
-        "invalid",
-        claim.organizationId ?? record.organizationId,
-      );
-    }
-    return;
-  }
-  for (const claim of livePageRows) {
-    const alive = acc.isEntityAlive ? await acc.isEntityAlive(claim) : true;
-    if (!alive) {
-      await drop(
-        claim,
-        "deadEntities",
-        claim.organizationId ?? record.organizationId,
-      );
-    }
-  }
-  if (scopeOrg !== undefined && record.organizationId !== scopeOrg) return;
-  const survivingClaims = allClaims.filter(
-    (claim) => !deletedClaimIds.has(claim._id),
-  );
-  if (!recordNeedsClaimProjection(record, survivingClaims)) return;
-  acc.detected.recordsUpdated += 1;
-  if (acc.fix) {
-    const patched = await syncRecordToClaims(ctx, record, survivingClaims);
-    if (patched) {
-      acc.actionRecordsUpdated += 1;
-      recordOrgChange(
-        acc,
-        record.organizationId ??
-          pickPrimaryClaim(survivingClaims)?.organizationId,
-        "recordsUpdated",
-      );
-    }
-  }
-}
-async function reconcileAllClaims(
-  ctx: Pick<MutationCtx, "db">,
-  acc: ClaimsReconcileAccumulator,
-  batchSize: number,
-): Promise<void> {
-  const scopeOrg = acc.scopeOrganizationId;
-  let cursor: string | null = null;
-  for (;;) {
-    const page: PaginationResult<Doc<"fileClaims">> =
-      scopeOrg !== undefined
-        ? await stream(ctx.db, schema)
-            .query("fileClaims")
-            .withIndex("by_org", (q) => q.eq("organizationId", scopeOrg))
-            .order("asc")
-            .paginate({ numItems: batchSize, cursor })
-        : await stream(ctx.db, schema)
-            .query("fileClaims")
-            .withIndex("by_file")
-            .order("asc")
-            .paginate({ numItems: batchSize, cursor });
-    acc.scannedClaims += page.page.length;
-    const rowsByFile = new Map<Id<"fileRecords">, Array<Doc<"fileClaims">>>();
-    for (const claim of page.page) {
-      const group = rowsByFile.get(claim.fileId);
-      if (group) group.push(claim);
-      else rowsByFile.set(claim.fileId, [claim]);
-    }
-    for (const [fileId, filePageRows] of rowsByFile) {
-      await processClaimGroup(ctx, acc, fileId, filePageRows);
-    }
-    if (page.isDone) return;
-    cursor = page.continueCursor;
-  }
-}
-async function adoptLegacyClaim(
-  ctx: Pick<MutationCtx, "db">,
-  acc: ClaimsReconcileAccumulator,
-  record: Doc<"fileRecords">,
-  ownerType: string,
-  ownerId: string,
-): Promise<boolean> {
-  if (!acc.fix) {
-    const candidate: FileClaimLivenessTarget = {
-      _id: record._id,
-      fileId: record._id,
-      ...(record.organizationId !== undefined
-        ? { organizationId: record.organizationId }
-        : {}),
-      claimedByType: ownerType,
-      claimedById: ownerId,
-    };
-    const alive = acc.isEntityAlive ? await acc.isEntityAlive(candidate) : true;
-    if (alive) acc.detected.adoptable += 1;
-    else {
-      acc.detected.deadEntities += 1;
-      acc.detected.recordsUpdated += 1;
-    }
-    return true;
-  }
-  const insertedId = await ctx.db.insert("fileClaims", {
-    fileId: record._id,
-    ...(record.organizationId !== undefined
-      ? { organizationId: record.organizationId }
-      : {}),
-    claimedByType: ownerType,
-    claimedById: ownerId,
-    createdAt: Date.now(),
-  });
-  const inserted = await ctx.db.get("fileClaims", insertedId);
-  if (!inserted) throw new ConvexError("Failed to adopt legacy file claim");
-  const alive = acc.isEntityAlive ? await acc.isEntityAlive(inserted) : true;
-  if (!alive) {
-    await ctx.db.delete("fileClaims", insertedId);
-    acc.detected.deadEntities += 1;
-    acc.actionRemovedDeadEntities += 1;
-    recordOrgChange(acc, record.organizationId, "removedDeadEntities");
-    return false;
-  }
-  acc.detected.adoptable += 1;
-  acc.actionAdopted += 1;
-  recordOrgChange(acc, record.organizationId, "adopted");
-  if (await syncRecordToClaims(ctx, record, [inserted])) {
-    acc.detected.recordsUpdated += 1;
-    acc.actionRecordsUpdated += 1;
-    recordOrgChange(acc, record.organizationId, "recordsUpdated");
-  }
-  return true;
-}
-async function repairRecordProjection(
-  ctx: Pick<MutationCtx, "db">,
-  acc: ClaimsReconcileAccumulator,
-  record: Doc<"fileRecords">,
-): Promise<void> {
-  const existingClaims = await tryLoadFileClaims(ctx, record._id);
-  if (existingClaims === null || existingClaims.length > 0) return;
-  const ownerType = record.claimedByType;
-  const ownerId = record.claimedById;
-  if (
-    record.status === "claimed" &&
-    ownerType !== undefined &&
-    ownerId !== undefined
-  ) {
-    acc.scannedClaims += 1;
-    if (await adoptLegacyClaim(ctx, acc, record, ownerType, ownerId)) return;
-  }
-  if (record.status === "claimed") {
-    acc.detected.recordsUpdated += 1;
-    if (acc.fix) {
-      await ctx.db.patch("fileRecords", record._id, {
-        status: "pending",
-        claimedByType: undefined,
-        claimedById: undefined,
-      });
-      acc.actionRecordsUpdated += 1;
-      recordOrgChange(acc, record.organizationId, "recordsUpdated");
-    }
-  }
-  if (record.status === "pending" && recordNeedsClaimProjection(record, [])) {
-    acc.detected.recordsUpdated += 1;
-    if (acc.fix && (await syncRecordToClaims(ctx, record, []))) {
-      acc.actionRecordsUpdated += 1;
-      recordOrgChange(acc, record.organizationId, "recordsUpdated");
-    }
-  }
-}
-async function reconcileAllRecords(
-  ctx: Pick<MutationCtx, "db">,
-  acc: ClaimsReconcileAccumulator,
-  batchSize: number,
-): Promise<void> {
-  const scopeOrg = acc.scopeOrganizationId;
-  for (const recordStatus of ["claimed", "pending"] as const) {
-    let cursor: string | null = null;
-    for (;;) {
-      const page: PaginationResult<Doc<"fileRecords">> =
-        scopeOrg !== undefined
-          ? await stream(ctx.db, schema)
-              .query("fileRecords")
-              .withIndex("by_org_status", (q) =>
-                q.eq("organizationId", scopeOrg).eq("status", recordStatus),
-              )
-              .order("asc")
-              .paginate({ numItems: batchSize, cursor })
-          : await stream(ctx.db, schema)
-              .query("fileRecords")
-              .withIndex("by_status", (q) => q.eq("status", recordStatus))
-              .order("asc")
-              .paginate({ numItems: batchSize, cursor });
-      for (const record of page.page) {
-        await repairRecordProjection(ctx, acc, record);
-      }
-      if (page.isDone) break;
-      cursor = page.continueCursor;
-    }
-  }
-}
-
-export async function reconcileFileClaims(
-  ctx: Pick<MutationCtx, "db">,
-  args: ReconcileFileClaimsArgs = {},
-): Promise<ReconcileFileClaimsResult> {
-  const fix = args.fix ?? true;
-  const limit = resolveScanLimit(args.limit, MAX_FILE_CLAIMS_RECONCILE_LIMIT, {
-    defaultLimit: DEFAULT_FILE_CLAIMS_RECONCILE_LIMIT,
-  });
-  const acc: ClaimsReconcileAccumulator = {
-    fix,
-    ...(args.organizationId !== undefined
-      ? { scopeOrganizationId: args.organizationId }
-      : {}),
-    ...(args.isEntityAlive !== undefined
-      ? { isEntityAlive: args.isEntityAlive }
-      : {}),
-    actionAdopted: 0,
-    actionRemovedOrphaned: 0,
-    actionRemovedDeadEntities: 0,
-    actionRemovedInvalid: 0,
-    actionDeduped: 0,
-    actionRecordsUpdated: 0,
-    scannedClaims: 0,
-    detected: {
-      orphaned: 0,
-      deadEntities: 0,
-      invalid: 0,
-      duplicates: 0,
-      adoptable: 0,
-      recordsUpdated: 0,
-    },
-    changesByOrg: new Map(),
-  };
-  await reconcileAllClaims(ctx, acc, limit);
-  await reconcileAllRecords(ctx, acc, limit);
-  const result: ReconcileFileClaimsResult = {
-    adopted: acc.actionAdopted,
-    removedOrphaned: acc.actionRemovedOrphaned,
-    removedDeadEntities: acc.actionRemovedDeadEntities,
-    removedInvalid: acc.actionRemovedInvalid,
-    deduped: acc.actionDeduped,
-    recordsUpdated: acc.actionRecordsUpdated,
-  };
-  if (args.includeStats || !fix) {
-    result.scannedClaims = acc.scannedClaims;
-    result.detected = { ...acc.detected };
-  }
-  if (args.includeOrgBreakdown) {
-    result.changesByOrg = [...acc.changesByOrg.entries()]
-      .sort(([a], [b]) => compareStrings(a, b))
-      .map(([, bucket]) => ({ ...bucket }));
-  }
-  return result;
 }

@@ -7,7 +7,6 @@ import {
   listFileClaimsForEntity,
   listFileClaimsForFile,
   listFileClaimsForOrganization,
-  reconcileFileClaims,
   releaseFileClaimsForEntity,
   releaseGatewayFileClaims,
   releaseGatewayFileClaimsByStorageIds,
@@ -101,7 +100,7 @@ async function expectPending(ctx: Ctx, fileId: Id<"fileRecords">) {
 }
 
 describe("filesGateway ref-counted fileClaims lifecycle", () => {
-  test("claimGatewayFileIds creates one claim row, is idempotent, rejects another entity, and adopts legacy claims", async () => {
+  test("claimGatewayFileIds creates one claim row, is idempotent, and rejects another entity", async () => {
     const ctx = await setupUsers();
     const owner = ctx.makerId;
     const org = await insertOrg(ctx.t, "Claims Org A");
@@ -147,41 +146,6 @@ describe("filesGateway ref-counted fileClaims lifecycle", () => {
       0,
     );
     expect(await getClaims(ctx, fileId)).toHaveLength(1);
-
-    const legacyId = await insertFile(ctx, {
-      storageId: await storeBlob(ctx.t),
-      uploadedBy: owner,
-      status: "claimed",
-      claimedByType: "legacyEntity",
-      claimedById: "legacy-1",
-    });
-    await expect(
-      claimFiles(
-        ctx,
-        [legacyId],
-        "legacyEntity",
-        "legacy-1",
-        org,
-        ctx.harleyId,
-      ),
-    ).rejects.toThrow(/Unauthorized/);
-    await claimFiles(ctx, [legacyId], "legacyEntity", "legacy-1", org);
-    expect(await getFile(ctx.t, legacyId)).toMatchObject({
-      status: "claimed",
-      claimedByType: "legacyEntity",
-      claimedById: "legacy-1",
-      organizationId: org,
-    });
-    const adopted = await getClaims(ctx, legacyId);
-    expect(adopted).toHaveLength(1);
-    expect(adopted[0]).toMatchObject({
-      fileId: legacyId,
-      organizationId: org,
-      claimedByType: "legacyEntity",
-      claimedById: "legacy-1",
-    });
-    await claimFiles(ctx, [legacyId], "legacyEntity", "legacy-1", org);
-    expect(await getClaims(ctx, legacyId)).toHaveLength(1);
   });
 
   test("releaseGatewayFileClaims deletes only the matching row and keeps claimed until refcount reaches zero", async () => {
@@ -225,7 +189,7 @@ describe("filesGateway ref-counted fileClaims lifecycle", () => {
     expect(await blobExists(ctx.t, storageId)).toBe(true);
   });
 
-  test("releaseGatewayFileClaims releases secondary holders first, keeps primary projection, and refuses tampered projections", async () => {
+  test("releaseGatewayFileClaims releases secondary holders first and uses claim rows as source of truth", async () => {
     const ctx = await setupUsers();
     const fileId = await insertFile(ctx, {
       storageId: await storeBlob(ctx.t),
@@ -267,33 +231,13 @@ describe("filesGateway ref-counted fileClaims lifecycle", () => {
     await insertClaim(ctx, tamperedId, "catalogResource", "tampered-id", 100);
     expect(
       await releaseFiles(ctx, [tamperedId], "catalogResource", "tampered-id"),
-    ).toBe(0);
-    expect(await getClaims(ctx, tamperedId)).toHaveLength(1);
-    expect(await getFile(ctx.t, tamperedId)).toMatchObject({
-      status: "claimed",
-      claimedByType: "catalogMaterial",
-      claimedById: "tampered-id",
-    });
+    ).toBe(1);
+    expect(await getClaims(ctx, tamperedId)).toHaveLength(0);
+    await expectPending(ctx, tamperedId);
   });
 
-  test("releaseGatewayFileClaims releases legacy claimed rows without claim rows and storage variants handle refcounted rows", async () => {
+  test("releaseGatewayFileClaimsByStorageIds releases refcounted claim rows", async () => {
     const ctx = await setupUsers();
-    const legacyStorage = await storeBlob(ctx.t);
-    const legacyId = await insertFile(ctx, {
-      storageId: legacyStorage,
-      uploadedBy: ctx.makerId,
-      status: "claimed",
-      claimedByType: "chatMessage",
-      claimedById: "m1",
-    });
-    expect(await releaseFiles(ctx, [legacyId], "chatMessage", "other")).toBe(0);
-    expect(
-      await releaseFiles(ctx, [legacyId, legacyId], "chatMessage", "m1"),
-    ).toBe(1);
-    await expectPending(ctx, legacyId);
-    expect(await getClaims(ctx, legacyId)).toHaveLength(0);
-    expect(await blobExists(ctx.t, legacyStorage)).toBe(true);
-
     const shared = await storeBlob(ctx.t);
     const fileA = await insertFile(ctx, {
       storageId: shared,
@@ -310,6 +254,7 @@ describe("filesGateway ref-counted fileClaims lifecycle", () => {
       claimedById: "b2",
     });
     await insertClaim(ctx, fileA, "booking", "b1");
+    await insertClaim(ctx, fileB, "booking", "b2");
     const releaseStorage = (
       storageIds: Id<"_storage">[],
       claimedById: string,
@@ -371,134 +316,6 @@ describe("filesGateway ref-counted fileClaims lifecycle", () => {
       claimedById: "e2",
     });
     expect(await releaseEntity()).toBe(0);
-  });
-
-  test("reconcileFileClaims adopts legacy claims, prunes orphan/dead/invalid/duplicate rows, and repairs projections idempotently", async () => {
-    const ctx = await setupUsers();
-    const mkFile = async (opts: {
-      status?: Doc<"fileRecords">["status"];
-      moderationStatus?: Doc<"fileRecords">["moderationStatus"];
-      claimedByType?: string;
-      claimedById?: string;
-      claims?: Array<[string, string, number?]>;
-    }) => {
-      const { claims, ...fileOpts } = opts;
-      const fileId = await insertFile(ctx, {
-        storageId: await storeBlob(ctx.t),
-        uploadedBy: ctx.makerId,
-        ...fileOpts,
-      });
-      for (const [type, id, createdAt] of claims ?? []) {
-        await insertClaim(ctx, fileId, type, id, createdAt);
-      }
-      return fileId;
-    };
-
-    const legacyFile = await mkFile({
-      status: "claimed",
-      claimedByType: "legacy",
-      claimedById: "l1",
-    });
-    const dupFile = await mkFile({
-      status: "claimed",
-      claimedByType: "entity",
-      claimedById: "a",
-      claims: [
-        ["entity", "a", 100],
-        ["entity", "a", 200],
-      ],
-    });
-    const deadFile = await mkFile({
-      status: "claimed",
-      claimedByType: "entity",
-      claimedById: "dead",
-      claims: [["entity", "dead"]],
-    });
-    const orphanFile = await mkFile({ claims: [["entity", "orphan"]] });
-    await ctx.t.run((c) => c.db.delete("fileRecords", orphanFile));
-    const flaggedFile = await mkFile({
-      status: "flagged",
-      moderationStatus: "flagged",
-      claimedByType: "entity",
-      claimedById: "flagged",
-      claims: [["entity", "flagged"]],
-    });
-    const pendingFile = await mkFile({
-      status: "pending",
-      claims: [["entity", "live-pending"]],
-    });
-
-    const runReconcile = () =>
-      ctx.t.run((c) =>
-        reconcileFileClaims(c, {
-          isEntityAlive: (claim) => claim.claimedById !== "dead",
-        }),
-      );
-    expect(await runReconcile()).toEqual({
-      adopted: 1,
-      removedOrphaned: 1,
-      removedDeadEntities: 1,
-      removedInvalid: 1,
-      deduped: 1,
-      recordsUpdated: 2,
-    });
-    expect(await getClaims(ctx, legacyFile)).toHaveLength(1);
-    expect((await getClaims(ctx, legacyFile))[0]).toMatchObject({
-      claimedByType: "legacy",
-      claimedById: "l1",
-    });
-    expect(await getFile(ctx.t, legacyFile)).toMatchObject({
-      status: "claimed",
-      claimedByType: "legacy",
-      claimedById: "l1",
-    });
-    const deduped = await getClaims(ctx, dupFile);
-    expect(deduped).toHaveLength(1);
-    expect(deduped[0]?.createdAt).toBe(100);
-    expect(await getClaims(ctx, deadFile)).toHaveLength(0);
-    await expectPending(ctx, deadFile);
-    expect(await getClaims(ctx, orphanFile)).toHaveLength(0);
-    expect(await getClaims(ctx, flaggedFile)).toHaveLength(0);
-    expect(await getFile(ctx.t, flaggedFile)).toMatchObject({
-      status: "flagged",
-    });
-    expect(await getClaims(ctx, pendingFile)).toHaveLength(1);
-    expect(await getFile(ctx.t, pendingFile)).toMatchObject({
-      status: "claimed",
-      claimedByType: "entity",
-      claimedById: "live-pending",
-    });
-    expect(await runReconcile()).toEqual({
-      adopted: 0,
-      removedOrphaned: 0,
-      removedDeadEntities: 0,
-      removedInvalid: 0,
-      deduped: 0,
-      recordsUpdated: 0,
-    });
-  });
-
-  test("reconcileFileClaims removes a dead legacy claim instead of leaving an adopted row", async () => {
-    const ctx = await setupUsers();
-    const fileId = await insertFile(ctx, {
-      storageId: await storeBlob(ctx.t),
-      uploadedBy: ctx.makerId,
-      status: "claimed",
-      claimedByType: "legacy",
-      claimedById: "dead-legacy",
-    });
-    const result = await ctx.t.run((c) =>
-      reconcileFileClaims(c, {
-        isEntityAlive: (claim) => claim.claimedById !== "dead-legacy",
-      }),
-    );
-    expect(result).toMatchObject({
-      adopted: 0,
-      removedDeadEntities: 1,
-      recordsUpdated: 1,
-    });
-    expect(await getClaims(ctx, fileId)).toHaveLength(0);
-    expect(await getFile(ctx.t, fileId)).toMatchObject({ status: "pending" });
   });
 
   test("list helpers and resolveFileRef expose indexed claims and lifecycle status", async () => {
