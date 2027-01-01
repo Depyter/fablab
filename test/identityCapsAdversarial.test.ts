@@ -104,60 +104,6 @@ describe("identity caps adversarial: profile creation and own-profile summary", 
     expect(await membershipsFor(ctx.t, profileId)).toHaveLength(1);
   });
 
-  test("continueAutoJoinProfile resumes strictly after its cursor and is idempotent", async () => {
-    const ctx = await setupUsers();
-    const [firstOrgId, secondOrgId, thirdOrgId] = await seedOrgs(
-      ctx,
-      3,
-      "caps-cont",
-    );
-    if (!firstOrgId || !secondOrgId || !thirdOrgId)
-      throw new Error("seed orgs missing");
-    await ctx.t.run(async (c) => {
-      for (const id of [firstOrgId, secondOrgId, thirdOrgId])
-        await c.db.patch("organizations", id, { autoJoinRole: "member" });
-    });
-    const profileId = await ctx.t.run((c) =>
-      c.db.insert("userProfile", {
-        userId: "caps-continuation-subject",
-        name: "Continuation User",
-        email: "caps-continuation@example.test",
-        privileges: [],
-        platformAdmin: false,
-        accountStatus: "active",
-      }),
-    );
-    const secondOrg = await ctx.t.run((c) =>
-      c.db.get("organizations", secondOrgId),
-    );
-    if (!secondOrg) throw new Error("second org missing");
-
-    const continueArgs = {
-      profileId,
-      cursorCreationTime: secondOrg._creationTime,
-      cursorId: secondOrgId,
-    };
-    expect(
-      await ctx.t.mutation(
-        internal.identity.profiles.continueAutoJoinProfile,
-        continueArgs,
-      ),
-    ).toMatchObject({ isDone: true, scanned: 1, joined: 1 });
-    const memberships = await membershipsFor(ctx.t, profileId);
-    expect(memberships).toHaveLength(1);
-    expect(memberships[0]?.organizationId).toBe(thirdOrgId);
-
-    expect(
-      (
-        await ctx.t.mutation(
-          internal.identity.profiles.continueAutoJoinProfile,
-          continueArgs,
-        )
-      ).joined,
-    ).toBe(0);
-    expect(await membershipsFor(ctx.t, profileId)).toHaveLength(1);
-  });
-
   test("getMyProfile succeeds with 1000 archived-org memberships before one active summary", async () => {
     const ctx = await setupUsers();
     const { harleyId } = ctx;

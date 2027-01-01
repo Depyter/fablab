@@ -203,31 +203,6 @@ async function listPaymentsByOrgModeReference(
     overflowMessage,
   );
 }
-export interface RepairBookingTotalPaidCentsArgs {
-  organizationId: Id<"organizations">;
-  bookingId: Id<"bookings">;
-  expectedTotalPaidCents: number;
-}
-export async function repairBookingTotalPaidCents(
-  ctx: Pick<MutationCtx, "db">,
-  args: RepairBookingTotalPaidCentsArgs,
-): Promise<{ expected: number; actual: number; repaired: boolean }> {
-  if (
-    !Number.isSafeInteger(args.expectedTotalPaidCents) ||
-    args.expectedTotalPaidCents < 0
-  ) {
-    fail("expectedTotalPaidCents must be a non-negative safe integer");
-  }
-  const booking = await loadBooking(ctx, args.bookingId, args.organizationId);
-  const actual = booking.totalPaidCents;
-  if (actual === args.expectedTotalPaidCents) {
-    return { expected: args.expectedTotalPaidCents, actual, repaired: false };
-  }
-  await ctx.db.patch("bookings", booking._id, {
-    totalPaidCents: args.expectedTotalPaidCents,
-  });
-  return { expected: args.expectedTotalPaidCents, actual, repaired: true };
-}
 async function assertOccurrenceNotCancelled(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,

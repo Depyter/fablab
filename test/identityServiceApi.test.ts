@@ -1,7 +1,6 @@
 import { describe, expect, test } from "vitest";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import {
-  continueAutoJoinProfile,
   countEffectiveMembersWithRole,
   countMembersWithRole,
   getActiveOrganizationBySlug,
@@ -755,7 +754,7 @@ describe("collectFilteredKeysetPage bounded scan and tail probe", () => {
 describe("identity cursor decoders fail closed without normalizeId (T02-03)", () => {
   const missingNormalizeCtx = { db: {} };
 
-  test("listActiveOrganizations, listMyOrganizationsPage, and continueAutoJoinProfile reject cursors with ConvexError, never TypeError", async () => {
+  test("listActiveOrganizations and listMyOrganizationsPage reject cursors with ConvexError, never TypeError", async () => {
     const orgCursor = JSON.stringify({ creationTime: 1, id: "org_forged" });
     await expect(
       listActiveOrganizations(
@@ -783,19 +782,6 @@ describe("identity cursor decoders fail closed without normalizeId (T02-03)", ()
         },
       ),
     ).rejects.toThrow(/Invalid my-organizations page cursor/);
-
-    await expect(
-      continueAutoJoinProfile(
-        missingNormalizeCtx as unknown as Parameters<
-          typeof continueAutoJoinProfile
-        >[0],
-        {
-          profileId: "user_forged" as Id<"userProfile">,
-          cursorCreationTime: 1,
-          cursorId: "org_forged" as Id<"organizations">,
-        },
-      ),
-    ).rejects.toThrow(/Invalid cursorId/);
 
     await expect(
       listOrgMembershipsPage(

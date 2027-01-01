@@ -1,3 +1,4 @@
+import migrationsComponent from "@convex-dev/migrations/test";
 import presenceComponent from "@convex-dev/presence/test";
 import rateLimiterComponent from "@convex-dev/rate-limiter/test";
 import resendComponent from "@convex-dev/resend/test";
@@ -90,6 +91,7 @@ export async function setupUsers() {
   });
   presenceComponent.register(t);
   rateLimiterComponent.register(t);
+  migrationsComponent.register(t);
   resendComponent.register(t);
   workpoolComponent.register(t, "moderationWorkpool");
   workpoolComponent.register(t, "webhookWorkpool");

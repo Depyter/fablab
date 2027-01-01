@@ -1,3 +1,4 @@
+import migrationsComponent from "@convex-dev/migrations/test";
 import { convexTest } from "convex-test";
 import { describe, expect, test, vi } from "vitest";
 import { api, components, internal } from "../convex/_generated/api";
@@ -40,6 +41,7 @@ const SECRET = "test-secret-value-0123456789";
 
 function freshBaTest() {
   const t = convexTest(schema, convexModules);
+  migrationsComponent.register(t);
   t.registerComponent("betterAuth", betterAuthSchema, baModules);
   return t;
 }
@@ -1139,7 +1141,7 @@ describe("Phase 1 review regressions", () => {
     );
   });
 
-  test("backfillProfilePlatformAdminFlags heals legacy admins, is idempotent, and unblocks last-admin guard", async () => {
+  test("backfillProfilePlatformAdminFlags migration heals legacy admins, is idempotent, and unblocks last-admin guard", async () => {
     const tFresh = freshBaTest();
     const leg1 = await insertRawUser(
       tFresh,
@@ -1196,12 +1198,12 @@ describe("Phase 1 review regressions", () => {
 
     const backfill = () =>
       tFresh.mutation(
-        internal.identity.profiles.backfillProfilePlatformAdminFlags,
+        internal.migrations.backfillProfilePlatformAdminFlags,
         {},
       );
     const first = await backfill();
-    expect(first.scanned).toBeGreaterThanOrEqual(5);
-    expect(first).toMatchObject({ updated: 5, truncated: false, isDone: true });
+    expect(first.processed).toBeGreaterThanOrEqual(6);
+    expect(String(first.Status)).toMatch(/finished/);
 
     for (const row of await tFresh.run((c) =>
       c.db.query("userProfile").collect(),
@@ -1215,15 +1217,14 @@ describe("Phase 1 review regressions", () => {
     }
     expect((await getUser(tFresh, correctAdmin))?.platformAdmin).toBe(true);
 
-    const backfillAudits = await auditsOf(
-      tFresh,
-      "profile.backfillPlatformAdminFlags",
-    );
-    expect(backfillAudits).toHaveLength(1);
-    expect(backfillAudits[0]?.details).toContain(`updated=${first.updated}`);
-    expect(backfillAudits[0]?.details).toContain(`scanned=${first.scanned}`);
-
-    expect(await backfill()).toMatchObject({ updated: 0, truncated: false });
+    await backfill();
+    for (const row of await tFresh.run((c) =>
+      c.db.query("userProfile").collect(),
+    )) {
+      expect(row.platformAdmin).toBe(
+        (row.privileges ?? []).includes("platform.admin"),
+      );
+    }
 
     await ban(tAdmin1, leg2, { reason: "backfill guard check" });
     expect((await getUser(tFresh, leg2))?.accountStatus).toBe("suspended");

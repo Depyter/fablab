@@ -1,18 +1,15 @@
 import { describe, expect, test } from "vitest";
-import { api, internal } from "../convex/_generated/api";
+import { api } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
-import { listPaymentDocsPageByBooking } from "../convex/bookings/service/bookingsManage";
 import {
   confirmPayment,
   markBookingPaid,
   refundPayment,
   voidPayment,
 } from "../convex/bookings/service/payments";
-import type { ReconciliationCursor } from "../convex/reconciliation/service";
 import { addMember, insertBooking, insertOrg } from "./fixtures";
 import { setupUsers, type TestSetup } from "./helper";
 
-type MutCtx = Parameters<typeof confirmPayment>[0];
 type OrgId = Id<"organizations">;
 type BId = Id<"bookings">;
 
@@ -47,25 +44,6 @@ const pay = (
 
 const getPaid = async (ctx: TestSetup, bookingId: BId) =>
   (await ctx.t.run((c) => c.db.get("bookings", bookingId)))?.totalPaidCents;
-
-async function batchInsert<T>(
-  ctx: TestSetup,
-  total: number,
-  batchSize: number,
-  insertOne: (c: MutCtx, index: number) => Promise<T>,
-) {
-  const out: T[] = [];
-  for (let start = 0; start < total; start += batchSize) {
-    const end = Math.min(total, start + batchSize);
-    const batch = await ctx.t.run(async (c) => {
-      const ids: T[] = [];
-      for (let i = start; i < end; i++) ids.push(await insertOne(c, i));
-      return ids;
-    });
-    out.push(...batch);
-  }
-  return out;
-}
 
 describe("final review reconciliation regressions", () => {
   test("cross-org payment rows under the same bookingId cannot corrupt confirm/void/refund/paid recompute totals", async () => {
@@ -215,175 +193,31 @@ describe("final review reconciliation regressions", () => {
     ).resolves.toMatchObject({ status: "requiresAction" });
   });
 
-  test("near-maximum booking text rows stop at a resumable byte budget instead of exceeding the transaction read limit", async () => {
-    const ctx = await setupUsers();
-    const org = await insertOrg(ctx, "Large Text Booking Budget");
-    const description = "x".repeat(900_000);
-    const bookingIds = await batchInsert(ctx, 19, 4, (c, i) =>
-      c.db.insert("bookings", {
-        organizationId: org,
-        kind: "service_job",
-        participantProfileId: ctx.harleyId,
-        title: `Large text booking ${i}`,
-        description,
-        notes: "",
-        status: "pending",
-        totalCents: 1_000,
-        totalPaidCents: 0,
-        stockAllocated: false,
-      }),
+  test("remaining daily crons avoid minute 0 and wire expected internal targets", async () => {
+    const { default: crons } = await import("../convex/crons");
+    expect(crons.isCrons).toBe(true);
+    const jobs = crons.crons;
+    expect(Object.keys(jobs).sort()).toEqual(
+      ["gateway purge orphaned files", "purge expired moderation tasks"].sort(),
     );
-    const now = Date.now();
-    const run = (fix: boolean, cursor?: ReconciliationCursor) =>
-      ctx.t.mutation(internal.reconciliation.runReconciliation, {
-        organizationId: org,
-        fix,
-        limit: 500,
-        now,
-        cursor,
-      });
-
-    const first = await run(true);
-    expect(first).toMatchObject({ hasMore: true, truncated: true });
-    expect(first.truncatedScans).toContain("workBudget");
-    expect(first.bookingsChecked).toBeLessThan(bookingIds.length);
-    expect(first.nextCursor).toBeDefined();
-
-    let cursor = first.nextCursor;
-    let totalChecked = first.bookingsChecked;
-    let steps = 1;
-    while (cursor && steps < 12) {
-      const next = await run(false, cursor);
-      totalChecked += next.bookingsChecked;
-      cursor = next.nextCursor;
-      steps += 1;
+    for (const [name, job] of Object.entries(jobs)) {
+      expect(job.schedule.type, name).toBe("daily");
+      if (job.schedule.type === "daily") {
+        expect(job.schedule.minuteUTC, name).toBeTypeOf("number");
+        expect(job.schedule.minuteUTC, name).toBeGreaterThan(0);
+        expect(job.schedule.minuteUTC, name).toBeLessThanOrEqual(59);
+        expect(job.schedule.hourUTC, name).toBeGreaterThanOrEqual(0);
+        expect(job.schedule.hourUTC, name).toBeLessThanOrEqual(23);
+      }
     }
-    expect(steps).toBeLessThan(12);
-    expect(totalChecked).toBe(bookingIds.length);
-  }, 60_000);
-
-  test("large payment-history re-verification is budgeted, resumable, and never patches partial totals", async () => {
-    const ctx = await setupUsers();
-    const org = await insertOrg(ctx, "Budgeted Payment Reverify");
-    const bookingId = await insertBooking(ctx, {
-      organizationId: org,
-      participantProfileId: ctx.harleyId,
-      title: "Budgeted payment reverify",
-      description: "fixture",
-      totalCents: 1_800,
-      totalPaidCents: 0,
-      status: "approved",
+    expect(jobs["gateway purge orphaned files"]).toMatchObject({
+      name: "filesGateway/files:purgeOrphanedFiles",
+      schedule: { type: "daily", hourUTC: 3, minuteUTC: 5 },
     });
-    const proofNote = "p".repeat(950_000);
-    await batchInsert(ctx, 18, 3, (c, i) =>
-      c.db.insert("payments", {
-        organizationId: org,
-        bookingId,
-        kind: "payment",
-        amountCents: 100,
-        mode: "cash",
-        reference: `reverify-large-${i}`,
-        status: "recorded",
-        proofFileIds: [],
-        recordedBy: ctx.harleyId,
-        proofNote,
-      }),
-    );
-    const firstRowCursor = await ctx.t.run(async (c) => {
-      const page = await listPaymentDocsPageByBooking(c, {
-        organizationId: org,
-        bookingId,
-        limit: 1,
-      });
-      if (!page.nextCursor) throw new Error("expected first-row cursor");
-      return page.nextCursor;
+    expect(jobs["purge expired moderation tasks"]).toMatchObject({
+      name: "content/moderationQueue:purgeModerationTasks",
+      args: [{ maxAgeMs: 30 * 24 * 60 * 60 * 1000, limit: 200 }],
+      schedule: { type: "daily", hourUTC: 4, minuteUTC: 15 },
     });
-    const now = Date.now();
-    const step = (cursor: ReconciliationCursor | undefined) =>
-      ctx.t.mutation(internal.reconciliation.runReconciliation, {
-        organizationId: org,
-        fix: true,
-        limit: 50,
-        now,
-        cursor,
-      });
-
-    const first = await step({
-      phase: "organizations",
-      organizationId: org,
-      stages: ["bookings"],
-      paymentBookingId: bookingId,
-      paymentCursor: firstRowCursor,
-      paymentSum: 0,
-      paymentSnapshotTotalPaid: 0,
-    });
-    expect(first.hasMore).toBe(true);
-    expect(first.truncatedScans).toContain("workBudget");
-    expect(first.paidRepaired).toBe(0);
-    expect(first.bookingsChecked).toBe(0);
-    expect(await getPaid(ctx, bookingId)).toBe(0);
-
-    const second = await step(first.nextCursor);
-    expect(second.hasMore).toBe(true);
-    expect(second.truncatedScans).toContain("workBudget");
-    expect(second.paidRepaired).toBe(0);
-    expect(await getPaid(ctx, bookingId)).toBe(0);
-
-    const third = await step(second.nextCursor);
-    expect(third.paidDrift).toBeGreaterThanOrEqual(1);
-    expect(third.paidRepaired).toBe(1);
-    expect(third.bookingsChecked).toBeGreaterThanOrEqual(1);
-    expect(await getPaid(ctx, bookingId)).toBe(1_800);
-  }, 60_000);
-
-  test("large foreign-organization payment rows consume raw scan budget and resume without aborting", async () => {
-    const ctx = await setupUsers();
-    const orgA = await insertOrg(ctx, "Raw Payment Rows A");
-    const orgB = await insertOrg(ctx, "Raw Payment Rows B");
-    const bookingId = await insertBooking(ctx, {
-      organizationId: orgA,
-      participantProfileId: ctx.harleyId,
-      title: "Foreign raw rows booking",
-      description: "fixture",
-      totalCents: 1_000,
-      totalPaidCents: 0,
-      status: "approved",
-    });
-    const proofNote = "f".repeat(500_000);
-    await batchInsert(ctx, 20, 4, (c, i) =>
-      c.db.insert("payments", {
-        organizationId: orgB,
-        bookingId,
-        kind: "payment",
-        amountCents: 999,
-        mode: "cash",
-        reference: `foreign-raw-${i}`,
-        status: "recorded",
-        proofFileIds: [],
-        recordedBy: ctx.harleyId,
-        proofNote,
-      }),
-    );
-    const now = Date.now();
-    const run = (cursor?: ReconciliationCursor) =>
-      ctx.t.mutation(internal.reconciliation.runReconciliation, {
-        organizationId: orgA,
-        fix: false,
-        limit: 1,
-        now,
-        cursor,
-      });
-
-    const first = await run();
-    expect(first.hasMore).toBe(true);
-    expect(first.truncatedScans).toContain("workBudget");
-    expect(first.nextCursor?.paymentBookingId).toBe(bookingId);
-    expect(first.nextCursor?.paymentCursor).toBeDefined();
-    expect(first.bookingsChecked).toBe(0);
-    expect(await getPaid(ctx, bookingId)).toBe(0);
-
-    const second = await run(first.nextCursor);
-    expect(second.bookingsChecked).toBeGreaterThanOrEqual(1);
-    expect(await getPaid(ctx, bookingId)).toBe(0);
-  }, 60_000);
+  });
 });

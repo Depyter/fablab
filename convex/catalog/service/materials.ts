@@ -669,30 +669,6 @@ export async function listStockMovementDocsByMaterial(
     ? rows
     : rows.filter((row) => row.organizationId === args.organizationId);
 }
-export type StockMovementSumResult = { total: number; scanned: number };
-export async function sumStockMovementsForMaterialWithStats(
-  ctx: ReadCtx,
-  args: {
-    materialId: Id<"catalogMaterials">;
-    organizationId?: Id<"organizations">;
-    onScanned?: (scanned: number) => void;
-  },
-): Promise<StockMovementSumResult> {
-  const movements = await loadBoundedStockMovements(ctx, {
-    materialId: args.materialId,
-    overflowMessage: `Too many stock movements to sum for material (max ${MAX_STOCK_MOVEMENT_SCAN})`,
-    ...(args.onScanned !== undefined ? { onScanned: args.onScanned } : {}),
-  });
-  const total = sumStockMovementDeltas(movements, {
-    materialId: args.materialId,
-    ...(args.organizationId !== undefined
-      ? { organizationId: args.organizationId }
-      : {}),
-    organizationMismatchMessage: "Stock movement organization mismatch",
-    overflowMessage: "Stock movement total exceeds the safe integer range",
-  });
-  return { total, scanned: movements.length };
-}
 export interface AdjustStockArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
@@ -928,36 +904,6 @@ export async function listStockMovements(
     .filter((m) => m.organizationId === args.organizationId)
     .sort(compareByCreationDesc)
     .slice(0, MAX_STOCK_MOVEMENT_LIST_RESULT);
-}
-export interface RepairMaterialStockCacheArgs {
-  organizationId: Id<"organizations">;
-  materialId: Id<"catalogMaterials">;
-  expectedStockMilli: number;
-}
-export async function repairMaterialStockCache(
-  ctx: WriteCtx,
-  args: RepairMaterialStockCacheArgs,
-): Promise<{ expected: number; actual: number; repaired: boolean }> {
-  if (
-    !Number.isSafeInteger(args.expectedStockMilli) ||
-    args.expectedStockMilli < 0
-  ) {
-    throw new ConvexError(
-      "expectedStockMilli must be a non-negative safe integer",
-    );
-  }
-  const material = await requireMaterialInOrganization(ctx, {
-    organizationId: args.organizationId,
-    materialId: args.materialId,
-  });
-  const actual = material.currentStockMilli;
-  if (actual === args.expectedStockMilli) {
-    return { expected: args.expectedStockMilli, actual, repaired: false };
-  }
-  await ctx.db.patch("catalogMaterials", material._id, {
-    currentStockMilli: args.expectedStockMilli,
-  });
-  return { expected: args.expectedStockMilli, actual, repaired: true };
 }
 export interface ReconcileMaterialStockArgs {
   materialId: Id<"catalogMaterials">;

@@ -40,7 +40,6 @@ import {
   timeIdTieBreakFilter,
   toLookaheadRowsPage,
 } from "../../lib/pagination";
-import { estimateRowsReadBytes } from "../../lib/readBudget";
 import { writeBookingAudit } from "./bookingAudit";
 import {
   type BookingActorKind,
@@ -156,11 +155,6 @@ export interface ListBookingDocsByOrgResult {
   truncated: boolean;
   nextCursor?: string;
 }
-export interface ListBookingDocsByOrgWithStatsResult
-  extends ListBookingDocsByOrgResult {
-  rawScanned: number;
-  rawBytes: number;
-}
 function normalizeCursorIdForTable<TableName extends "bookings" | "payments">(
   ctx: DbCtx,
   table: TableName,
@@ -234,17 +228,6 @@ export async function listBookingDocsByOrg(
   ctx: DbCtx,
   args: ListBookingDocsByOrgArgs,
 ): Promise<ListBookingDocsByOrgResult> {
-  const page = await listBookingDocsByOrgWithStats(ctx, args);
-  return {
-    rows: page.rows,
-    truncated: page.truncated,
-    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
-  };
-}
-export async function listBookingDocsByOrgWithStats(
-  ctx: DbCtx,
-  args: ListBookingDocsByOrgArgs,
-): Promise<ListBookingDocsByOrgWithStatsResult> {
   const limit = resolveScanLimit(args.limit, MAX_BOOKING_SCAN);
   const order = resolveSortOrder(args.order);
   const asc = order === "asc";
@@ -254,8 +237,6 @@ export async function listBookingDocsByOrgWithStats(
       ? decodeBookingPageCursor(ctx, args.cursor, args.status)
       : null;
   let raw: Array<Doc<"bookings">>;
-  let rawScanned = 0;
-  let rawBytes = 0;
   if (status !== undefined || cursor === null) {
     raw = await ctx.db
       .query("bookings")
@@ -286,8 +267,6 @@ export async function listBookingDocsByOrgWithStats(
         );
       })
       .take(limit + 1);
-    rawScanned = raw.length;
-    rawBytes = estimateRowsReadBytes(raw);
   } else {
     // Unfiltered status order walks status buckets lexically: seek the cursor
     // bucket separately so earlier rows are never rescanned, then remaining
@@ -306,8 +285,6 @@ export async function listBookingDocsByOrgWithStats(
       // eslint-disable-next-line @convex-dev/no-filter-in-query
       .filter((q) => timeIdTieBreakFilter(q, cursor, order))
       .take(limit + 1);
-    rawScanned = sameStatus.length;
-    rawBytes = estimateRowsReadBytes(sameStatus);
     if (sameStatus.length > limit) {
       raw = sameStatus;
     } else {
@@ -322,16 +299,10 @@ export async function listBookingDocsByOrgWithStats(
         })
         .order(order)
         .take(remaining + 1);
-      rawScanned += laterStatuses.length;
-      rawBytes += estimateRowsReadBytes(laterStatuses);
       raw = [...sameStatus, ...laterStatuses];
     }
   }
-  return {
-    ...toLookaheadRowsPage(raw, limit, encodeBookingPageCursor),
-    rawScanned,
-    rawBytes,
-  };
+  return toLookaheadRowsPage(raw, limit, encodeBookingPageCursor);
 }
 export interface ListBookingDocsByOccurrenceArgs {
   occurrenceId: Id<"occurrences">;
@@ -370,11 +341,6 @@ export interface ListPaymentDocsPageByBookingResult {
   rows: Array<Doc<"payments">>;
   truncated: boolean;
   nextCursor?: string;
-}
-export interface ListPaymentDocsPageByBookingWithStatsResult
-  extends ListPaymentDocsPageByBookingResult {
-  rawScanned: number;
-  rawBytes: number;
 }
 async function normalizePaymentCursorId(
   ctx: DbCtx,
@@ -461,17 +427,6 @@ export async function listPaymentDocsPageByBooking(
   ctx: DbCtx,
   args: ListPaymentDocsPageByBookingArgs,
 ): Promise<ListPaymentDocsPageByBookingResult> {
-  const page = await listPaymentDocsPageByBookingWithStats(ctx, args);
-  return {
-    rows: page.rows,
-    truncated: page.truncated,
-    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
-  };
-}
-export async function listPaymentDocsPageByBookingWithStats(
-  ctx: DbCtx,
-  args: ListPaymentDocsPageByBookingArgs,
-): Promise<ListPaymentDocsPageByBookingWithStatsResult> {
   const limit = resolveScanLimit(args.limit, MAX_BOOKING_SCAN);
   const order = resolveSortOrder(args.order);
   const asc = order === "asc";
@@ -500,8 +455,6 @@ export async function listPaymentDocsPageByBookingWithStats(
   return {
     ...page,
     rows: page.rows.filter((p) => p.organizationId === args.organizationId),
-    rawScanned: raw.length,
-    rawBytes: estimateRowsReadBytes(raw),
   };
 }
 export interface ApplyBookingModerationStateArgs {

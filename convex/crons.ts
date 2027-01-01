@@ -1,4 +1,4 @@
-// Daily purge and reconciliation jobs (each avoids minute 0).
+// Daily retention purges.
 import { cronJobs } from "convex/server";
 import { internal } from "./_generated/api";
 
@@ -18,13 +18,6 @@ crons.daily(
   { hourUTC: 4, minuteUTC: 15 },
   internal.content.moderationQueue.purgeModerationTasks,
   { maxAgeMs: MODERATION_RETENTION_MS, limit: 200 },
-);
-
-crons.daily(
-  "reconcile ledger and caches",
-  { hourUTC: 4, minuteUTC: 45 },
-  internal.reconciliation.runReconciliation,
-  { fix: true },
 );
 
 export default crons;

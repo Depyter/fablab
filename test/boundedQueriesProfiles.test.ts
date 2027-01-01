@@ -4,7 +4,6 @@ import { ConvexError } from "convex/values";
 import { describe, expect, test } from "vitest";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import {
-  AUTO_JOIN_ORGANIZATION_BATCH_SIZE,
   getMyProfile,
   MAX_AUTO_JOIN_ORGANIZATION_SCAN,
   MAX_PLATFORM_ADMIN_ROWS,
@@ -94,6 +93,9 @@ function createFakeDb(initial: Partial<Record<string, FakeRow[]>>) {
         },
         take: async (limit: number) => run().slice(0, limit),
         first: async () => run()[0] ?? null,
+        async *[Symbol.asyncIterator]() {
+          for (const row of run()) yield row;
+        },
         collect: async () => {
           throw new Error(`Unexpected unbounded collect on ${table}`);
         },
@@ -189,13 +191,13 @@ describe("identity profiles bounded query discipline", () => {
       "utf8",
     );
     expect(source).not.toMatch(/\.collect\s*\(/);
+    expect(source).not.toContain(".paginate(");
     for (const needle of [
       ".take(MAX_PLATFORM_ADMIN_ROWS + 1)",
-      ".take(AUTO_JOIN_ORGANIZATION_BATCH_SIZE)",
       ".take(PROFILE_MEMBERSHIP_BATCH_SIZE)",
       "assertBoundedRows(",
-      "ctx.scheduler.runAfter",
-      "continueAutoJoinProfile",
+      "autoJoinProfileOrganizations",
+      "by_autoJoinRole_status",
     ]) {
       expect(source).toContain(needle);
     }
@@ -203,12 +205,11 @@ describe("identity profiles bounded query discipline", () => {
   test("profile query bounds are explicit and assertBoundedRows fails closed above them", () => {
     expect([
       MAX_PLATFORM_ADMIN_ROWS,
-      AUTO_JOIN_ORGANIZATION_BATCH_SIZE,
       MAX_AUTO_JOIN_ORGANIZATION_SCAN,
       PROFILE_MEMBERSHIP_BATCH_SIZE,
       MAX_PROFILE_MEMBERSHIP_SCAN,
       MAX_PROFILE_MEMBERSHIP_SUMMARIES,
-    ]).toEqual([1000, 200, 10000, 200, 10000, 10000]);
+    ]).toEqual([1000, 10000, 200, 10000, 10000]);
     const atCap = [0, 1, 2];
     expect(assertBoundedRows(atCap, 3, "Fixture rows")).toBe(atCap);
     expect(() => assertBoundedRows([...atCap, 3], 3, "Fixture rows")).toThrow(
@@ -239,7 +240,7 @@ describe("identity profiles bounded query discipline", () => {
       /Memberships for own-profile summary exceeds the maximum of 10000 rows/,
     );
   });
-  test("upsertProfileFromAuthUser defers past the per-invocation scan bound via scheduler instead of throwing", async () => {
+  test("upsertProfileFromAuthUser bounds auto-join scanning at MAX_AUTO_JOIN_ORGANIZATION_SCAN without scheduling continuation", async () => {
     const orgs: FakeRow[] = Array.from(
       { length: MAX_AUTO_JOIN_ORGANIZATION_SCAN + 1 },
       (_, i) =>
@@ -269,11 +270,27 @@ describe("identity profiles bounded query discipline", () => {
     expect(db.rowsOf("userProfile")).toHaveLength(1);
     expect(db.rowsOf("userProfile")[0]?._id).toBe(profileId);
     expect(db.rowsOf("memberships")).toHaveLength(0);
-    expect(scheduled).toHaveLength(1);
-    expect(scheduled[0]?.args).toEqual({
-      profileId,
-      cursorCreationTime: MAX_AUTO_JOIN_ORGANIZATION_SCAN - 1,
-      cursorId: paddedId("organizations", MAX_AUTO_JOIN_ORGANIZATION_SCAN - 1),
+    expect(scheduled).toEqual([]);
+  });
+  test("upsertProfileFromAuthUser auto-joins more than 200 active auto-join organizations", async () => {
+    const orgs: FakeRow[] = Array.from({ length: 250 }, (_, i) => ({
+      ...orgRow(
+        paddedId("organizations", i),
+        i,
+        `Auto Org ${i}`,
+        `auto-org-${i}`,
+        "active",
+      ),
+      autoJoinRole: "member",
+    }));
+    const db = createFakeDb({ organizations: orgs, memberships: [] });
+    const ctx = { db } as never;
+    await upsertProfileFromAuthUser(ctx, {
+      authUserId: "auto-join-many-subject",
+      name: "Auto Join Many",
+      email: "auto-join-many@example.test",
     });
+    expect(db.rowsOf("organizations")).toHaveLength(250);
+    expect(db.rowsOf("memberships")).toHaveLength(250);
   });
 });

@@ -11,7 +11,6 @@ import {
   getResourceById,
   listPriceBookDocsByOrg,
   listStockMovementDocsByMaterial,
-  sumStockMovementsForMaterialWithStats,
 } from "../convex/catalog/service";
 import {
   createOrg,
@@ -309,20 +308,6 @@ describe("catalog service API", () => {
           /limit must be an integer in \[1, 2000\]/,
         );
       }
-      const sum = (
-        materialId: Id<"catalogMaterials">,
-        organizationId?: OrgId,
-      ) =>
-        sumStockMovementsForMaterialWithStats(c, {
-          materialId,
-          ...(organizationId !== undefined ? { organizationId } : {}),
-        });
-      await expect(sum(materialA)).resolves.toMatchObject({ total: 80 });
-      await expect(sum(materialA, orgA)).resolves.toMatchObject({ total: 80 });
-      await expect(sum(materialA, orgB)).rejects.toThrow(
-        /organization mismatch/,
-      );
-      await expect(sum(materialB)).resolves.toMatchObject({ total: 50 });
       expect(otherMove).toBeDefined();
     });
     await ctx.t.run(async (c) => {
@@ -343,11 +328,6 @@ describe("catalog service API", () => {
           limit: 2,
         }),
       ).toHaveLength(2);
-      await expect(
-        sumStockMovementsForMaterialWithStats(c, {
-          materialId: cappedMaterial,
-        }),
-      ).rejects.toThrow(/Too many stock movements to sum/);
     });
   });
   test("listStockMovements preserves org-scoped ledger access after deleteMaterial while denying other orgs", async () => {

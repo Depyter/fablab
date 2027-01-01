@@ -22,7 +22,6 @@ import {
   assertEpochMs,
   assertNoControlChars,
   MAX_DATE_MS,
-  resolveScanLimit,
 } from "../../lib/invariants";
 import { timeIdTieBreakFilter } from "../../lib/pagination";
 import {
@@ -57,13 +56,10 @@ export const MAX_BAN_EXPIRES_IN_SECONDS = 10 * 365 * 24 * 60 * 60;
 export const BAN_LIFT_RETRY_DELAY_MS = 60_000;
 export const MAX_BAN_LIFT_ATTEMPTS = 5;
 export const MAX_PLATFORM_ADMIN_ROWS = 1000;
-export const AUTO_JOIN_ORGANIZATION_BATCH_SIZE = 200;
 export const MAX_AUTO_JOIN_ORGANIZATION_SCAN = 10000;
 export const PROFILE_MEMBERSHIP_BATCH_SIZE = 200;
 export const MAX_PROFILE_MEMBERSHIP_SCAN = 10000;
 export const MAX_PROFILE_MEMBERSHIP_SUMMARIES = 10000;
-export const BACKFILL_PROFILE_BATCH_SIZE = 100;
-export const MAX_BACKFILL_PROFILE_SCAN = 1000;
 export interface ProfileViewer {
   profile: Doc<"userProfile">;
   organization: Doc<"organizations"> | null;
@@ -99,30 +95,6 @@ export interface UpsertProfileFromAuthUserArgs {
   name: string;
   email: string;
   emailVerified?: boolean;
-}
-export interface ContinueAutoJoinProfileArgs {
-  profileId: Id<"userProfile">;
-  cursorCreationTime?: number;
-  cursorId?: Id<"organizations">;
-}
-export interface ContinueAutoJoinProfileResult {
-  scanned: number;
-  joined: number;
-  isDone: boolean;
-  continueCursorCreationTime: number | null;
-  continueCursorId: Id<"organizations"> | null;
-}
-export interface BackfillProfilePlatformAdminFlagsArgs {
-  cursor?: string | null;
-  batchSize?: number;
-  maxScan?: number;
-}
-export interface BackfillProfilePlatformAdminFlagsResult {
-  scanned: number;
-  updated: number;
-  truncated: boolean;
-  isDone: boolean;
-  continueCursor: string | null;
 }
 export interface SyncProfileFromAuthUpdateArgs {
   authUserId: string;
@@ -371,153 +343,41 @@ async function scheduleBanExpiryLift(
   );
   return true;
 }
-type AutoJoinCursor = {
-  creationTime: number;
-  id: Id<"organizations">;
-};
-type AutoJoinMutationCtx = Pick<MutationCtx, "db"> &
-  Partial<Pick<MutationCtx, "scheduler">>;
-async function runAutoJoinScan(
-  ctx: Pick<MutationCtx, "db">,
-  profileId: Id<"userProfile">,
-  initialCursor: AutoJoinCursor | null,
-): Promise<{
-  scanned: number;
-  joined: number;
-  isDone: boolean;
-  nextCursor: AutoJoinCursor | null;
-}> {
-  let cursor: AutoJoinCursor | null = initialCursor;
-  let scanned = 0;
-  let joined = 0;
-  for (;;) {
-    const rows = await ctx.db
-      .query("organizations")
-      .withIndex("by_status", (q) => {
-        const base = q.eq("status", "active");
-        return cursor !== null
-          ? base.gte("_creationTime", cursor.creationTime)
-          : base;
-      })
-      .order("asc")
-      // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) => (cursor === null ? true : timeIdTieBreakFilter(q, cursor)))
-      .take(AUTO_JOIN_ORGANIZATION_BATCH_SIZE);
-    if (rows.length === 0) {
-      return { scanned, joined, isDone: true, nextCursor: null };
-    }
-    for (const org of rows) {
-      scanned += 1;
-      cursor = { creationTime: org._creationTime, id: org._id };
-      if (org.autoJoinRole !== "member") continue;
-      const existingMembership = await ctx.db
-        .query("memberships")
-        .withIndex("by_org_user", (q) =>
-          q.eq("organizationId", org._id).eq("userProfileId", profileId),
-        )
-        .first();
-      if (existingMembership) continue;
-      const membershipId = await ctx.db.insert("memberships", {
-        organizationId: org._id,
-        userProfileId: profileId,
-        role: "member",
-        status: "active",
-      });
-      joined += 1;
-      await audit(ctx, "member.autoJoined", "membership", membershipId, {
-        organizationId: org._id,
-        actorProfileId: profileId,
-        details: `profile=${profileId}; role=member`,
-      });
-    }
-    if (rows.length < AUTO_JOIN_ORGANIZATION_BATCH_SIZE) {
-      return { scanned, joined, isDone: true, nextCursor: null };
-    }
-    if (scanned >= MAX_AUTO_JOIN_ORGANIZATION_SCAN) {
-      return { scanned, joined, isDone: false, nextCursor: cursor };
-    }
-  }
-}
-async function driveAutoJoinScan(
+type AutoJoinMutationCtx = Pick<MutationCtx, "db">;
+async function autoJoinProfileOrganizations(
   ctx: AutoJoinMutationCtx,
   profileId: Id<"userProfile">,
-  initialCursor: AutoJoinCursor | null,
-): Promise<ContinueAutoJoinProfileResult> {
-  let cursor: AutoJoinCursor | null = initialCursor;
+): Promise<void> {
   let scanned = 0;
-  let joined = 0;
-  for (;;) {
-    const chunk = await runAutoJoinScan(ctx, profileId, cursor);
-    scanned += chunk.scanned;
-    joined += chunk.joined;
-    if (chunk.isDone || chunk.nextCursor === null) {
-      return {
-        scanned,
-        joined,
-        isDone: true,
-        continueCursorCreationTime: null,
-        continueCursorId: null,
-      };
-    }
-    if (ctx.scheduler) {
-      await ctx.scheduler.runAfter(
-        0,
-        internal.identity.profiles.continueAutoJoinProfile,
-        {
-          profileId,
-          cursorCreationTime: chunk.nextCursor.creationTime,
-          cursorId: chunk.nextCursor.id,
-        },
-      );
-      return {
-        scanned,
-        joined,
-        isDone: false,
-        continueCursorCreationTime: chunk.nextCursor.creationTime,
-        continueCursorId: chunk.nextCursor.id,
-      };
-    }
-    cursor = chunk.nextCursor;
+  for await (const org of ctx.db
+    .query("organizations")
+    .withIndex("by_autoJoinRole_status", (q) =>
+      q.eq("autoJoinRole", "member").eq("status", "active"),
+    )
+    .order("asc")) {
+    scanned += 1;
+    if (scanned > MAX_AUTO_JOIN_ORGANIZATION_SCAN) break;
+    const existingMembership = await ctx.db
+      .query("memberships")
+      .withIndex("by_org_user", (q) =>
+        q.eq("organizationId", org._id).eq("userProfileId", profileId),
+      )
+      .first();
+    if (existingMembership) continue;
+    const membershipId = await ctx.db.insert("memberships", {
+      organizationId: org._id,
+      userProfileId: profileId,
+      role: "member",
+      status: "active",
+    });
+    await audit(ctx, "member.autoJoined", "membership", membershipId, {
+      organizationId: org._id,
+      actorProfileId: profileId,
+      details: `profile=${profileId}; role=member`,
+    });
   }
 }
-export async function continueAutoJoinProfile(
-  ctx: AutoJoinMutationCtx,
-  args: ContinueAutoJoinProfileArgs,
-): Promise<ContinueAutoJoinProfileResult> {
-  const hasCreationTime = args.cursorCreationTime !== undefined;
-  const hasCursorId = args.cursorId !== undefined;
-  if (hasCreationTime !== hasCursorId) {
-    throw new ConvexError(
-      "cursorCreationTime and cursorId must be provided together",
-    );
-  }
-  let cursor: AutoJoinCursor | null = null;
-  if (args.cursorCreationTime !== undefined && args.cursorId !== undefined) {
-    const creationTime = args.cursorCreationTime;
-    if (!Number.isFinite(creationTime) || creationTime < 0) {
-      throw new ConvexError("cursorCreationTime must be a finite number >= 0");
-    }
-    if (typeof ctx.db.normalizeId !== "function") {
-      throw new ConvexError("Invalid cursorId");
-    }
-    const cursorId = ctx.db.normalizeId("organizations", args.cursorId);
-    if (cursorId === null) {
-      throw new ConvexError("Invalid cursorId");
-    }
-    cursor = { creationTime, id: cursorId };
-  }
-  const profile = await getProfileById(ctx, args.profileId);
-  if (!profile) {
-    return {
-      scanned: 0,
-      joined: 0,
-      isDone: true,
-      continueCursorCreationTime: null,
-      continueCursorId: null,
-    };
-  }
-  return await driveAutoJoinScan(ctx, args.profileId, cursor);
-}
+
 async function auditBootstrapAdmin(
   ctx: Pick<MutationCtx, "db">,
   targetId: Id<"userProfile">,
@@ -580,79 +440,8 @@ export async function upsertProfileFromAuthUser(
   if (bootstrapAdmin) {
     await auditBootstrapAdmin(ctx, profileId, args.email);
   }
-  await driveAutoJoinScan(ctx, profileId, null);
+  await autoJoinProfileOrganizations(ctx, profileId);
   return profileId;
-}
-export async function backfillProfilePlatformAdminFlags(
-  ctx: Pick<MutationCtx, "db">,
-  args: BackfillProfilePlatformAdminFlagsArgs = {},
-): Promise<BackfillProfilePlatformAdminFlagsResult> {
-  const batchSize = resolveScanLimit(
-    args.batchSize,
-    BACKFILL_PROFILE_BATCH_SIZE * 5,
-    {
-      defaultLimit: BACKFILL_PROFILE_BATCH_SIZE,
-      field: "batchSize",
-    },
-  );
-  const maxScan = resolveScanLimit(
-    args.maxScan,
-    MAX_BACKFILL_PROFILE_SCAN * 10,
-    {
-      defaultLimit: MAX_BACKFILL_PROFILE_SCAN,
-      field: "maxScan",
-    },
-  );
-  let cursor: string | null = args.cursor ?? null;
-  let scanned = 0;
-  let updated = 0;
-  let truncated = false;
-  let continueCursor: string | null = null;
-  for (;;) {
-    const page = await ctx.db
-      .query("userProfile")
-      .withIndex("by_userId", (q) => q.gte("userId", ""))
-      .paginate({ numItems: batchSize, cursor });
-    for (const profile of page.page) {
-      scanned += 1;
-      const nextPlatformAdmin = (profile.privileges ?? []).includes(
-        "platform.admin",
-      );
-      if (profile.platformAdmin !== nextPlatformAdmin) {
-        await ctx.db.patch("userProfile", profile._id, {
-          platformAdmin: nextPlatformAdmin,
-        });
-        updated += 1;
-      }
-    }
-    if (page.isDone) {
-      truncated = false;
-      continueCursor = null;
-      break;
-    }
-    continueCursor = page.continueCursor;
-    if (scanned >= maxScan) {
-      truncated = true;
-      break;
-    }
-    cursor = page.continueCursor;
-  }
-  await audit(
-    ctx,
-    "profile.backfillPlatformAdminFlags",
-    "userProfile",
-    "platformAdminBackfill",
-    {
-      details: `scanned=${scanned};updated=${updated};truncated=${truncated}`,
-    },
-  );
-  return {
-    scanned,
-    updated,
-    truncated,
-    isDone: !truncated,
-    continueCursor: truncated ? continueCursor : null,
-  };
 }
 export async function syncProfileFromAuthUpdate(
   ctx: Pick<MutationCtx, "db"> & BanSchedulerCtx,

@@ -968,33 +968,6 @@ export async function loadOccurrenceInOrg(
     fail("Occurrence not found in this organization");
   return occurrence;
 }
-export type RepairOccurrenceRegisteredCountArgs = {
-  organizationId: Id<"organizations">;
-  occurrenceId: Id<"occurrences">;
-  expectedRegisteredCount: number;
-};
-export async function repairOccurrenceRegisteredCount(
-  ctx: DbCtx,
-  args: RepairOccurrenceRegisteredCountArgs,
-) {
-  if (
-    !Number.isSafeInteger(args.expectedRegisteredCount) ||
-    args.expectedRegisteredCount < 0
-  )
-    fail("expectedRegisteredCount must be a non-negative safe integer");
-  const occurrence = await loadOccurrenceInOrg(
-    ctx,
-    args.occurrenceId,
-    args.organizationId,
-  );
-  const actual = occurrence.registeredCount;
-  if (actual === args.expectedRegisteredCount)
-    return { expected: args.expectedRegisteredCount, actual, repaired: false };
-  await ctx.db.patch("occurrences", occurrence._id, {
-    registeredCount: args.expectedRegisteredCount,
-  });
-  return { expected: args.expectedRegisteredCount, actual, repaired: true };
-}
 export async function createOccurrence(
   ctx: DbCtx,
   args: {

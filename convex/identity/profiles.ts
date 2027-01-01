@@ -3,8 +3,6 @@ import { internalMutation, internalQuery } from "../_generated/server";
 import { actorIsPlatformAdmin, authzMutation, authzQuery } from "../lib/authz";
 import {
   applyProfileBanState as applyProfileBanStateService,
-  backfillProfilePlatformAdminFlags as backfillProfilePlatformAdminFlagsService,
-  continueAutoJoinProfile as continueAutoJoinProfileService,
   getMyProfile as getMyProfileService,
   getMyRole as getMyRoleService,
   getProfileByUserId,
@@ -34,23 +32,6 @@ export const upsertProfileFromAuthUser = internalMutation({
   },
   handler: async (ctx, args) =>
     await upsertProfileFromAuthUserService(ctx, args),
-});
-export const continueAutoJoinProfile = internalMutation({
-  args: {
-    profileId: v.id("userProfile"),
-    cursorCreationTime: v.optional(v.number()),
-    cursorId: v.optional(v.id("organizations")),
-  },
-  handler: async (ctx, args) => await continueAutoJoinProfileService(ctx, args),
-});
-export const backfillProfilePlatformAdminFlags = internalMutation({
-  args: {
-    cursor: v.optional(v.union(v.string(), v.null())),
-    batchSize: v.optional(v.number()),
-    maxScan: v.optional(v.number()),
-  },
-  handler: async (ctx, args) =>
-    await backfillProfilePlatformAdminFlagsService(ctx, args),
 });
 export const syncProfileFromAuthUpdate = internalMutation({
   args: {

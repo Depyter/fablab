@@ -98,19 +98,11 @@ function encodeRegistrationCursor(
     ? registrationCursor.encode(registration)
     : registrationCursor.encode(registration, scope);
 }
-export interface SeatHoldingCountResult {
-  total: number;
-  /** Number of registration rows read across seat-holding status buckets. */
-  scanned: number;
-}
-
-export async function countSeatHoldingWithStats(
+export async function countSeatHolding(
   ctx: DbCtx,
   occurrenceId: Id<"occurrences">,
-  onScanned?: (scanned: number) => void,
-): Promise<SeatHoldingCountResult> {
+): Promise<number> {
   let total = 0;
-  let scanned = 0;
   for (const status of SEAT_HOLDING) {
     const rows = await ctx.db
       .query("registrations")
@@ -118,22 +110,13 @@ export async function countSeatHoldingWithStats(
         q.eq("occurrenceId", occurrenceId).eq("status", status),
       )
       .take(MAX_REGISTRATION_SCAN + 1);
-    scanned += rows.length;
-    onScanned?.(rows.length);
     if (rows.length > MAX_REGISTRATION_SCAN)
       fail(
         `Too many registrations to count seats (max ${MAX_REGISTRATION_SCAN} per status)`,
       );
     total += rows.length;
   }
-  return { total, scanned };
-}
-
-export async function countSeatHolding(
-  ctx: DbCtx,
-  occurrenceId: Id<"occurrences">,
-): Promise<number> {
-  return (await countSeatHoldingWithStats(ctx, occurrenceId)).total;
+  return total;
 }
 export interface ListRegistrationDocsByOrgStatusArgs {
   organizationId: Id<"organizations">;

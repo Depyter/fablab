@@ -29,7 +29,8 @@ export default defineSchema({
     autoJoinRole: v.optional(v.literal("member")),
   })
     .index("by_slug", ["slug"])
-    .index("by_status", ["status"]),
+    .index("by_status", ["status"])
+    .index("by_autoJoinRole_status", ["autoJoinRole", "status"]),
 
   memberships: defineTable({
     organizationId: v.id("organizations"),
@@ -384,7 +385,7 @@ export default defineSchema({
     .index("by_storage", ["storageId"])
     .index("by_status", ["status"])
     // Needed for org-wide creation-time ordering (all-status listings);
-    // by_org_status serves status-filtered moderation/reconciliation reads.
+    // by_org_status serves status-filtered moderation reads.
     // eslint-disable-next-line @convex-dev/no-duplicate-indexes
     .index("by_org", ["organizationId"])
     .index("by_org_status", ["organizationId", "status"])
