@@ -1,5 +1,4 @@
 import { ConvexError } from "convex/values";
-import { stream } from "convex-helpers/server/stream";
 import {
   maxConcurrentUsage,
   type QuantifiedWindow,
@@ -27,7 +26,6 @@ import {
   isModerationVisible,
   type ModerationStatus,
 } from "../../lib/moderationState";
-import schema from "../../schema";
 import {
   assertNoBlockingOccurrence,
   assertNoEventTypeReferences,
@@ -149,7 +147,7 @@ async function scanResourceDocs(
   truncated: boolean;
 }> {
   const raw = args.visibleOnly
-    ? await stream(ctx.db, schema)
+    ? await ctx.db
         .query("catalogResources")
         .withIndex("by_org_moderation_status", (q) =>
           q
@@ -157,9 +155,6 @@ async function scanResourceDocs(
             .eq("moderationStatus", "clean"),
         )
         .order("asc")
-        .filterWith((row) =>
-          Promise.resolve(isModerationVisible(row.moderationStatus)),
-        )
         .take(args.limit + 1)
     : await ctx.db
         .query("catalogResources")

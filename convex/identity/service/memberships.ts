@@ -1,5 +1,4 @@
 import { ConvexError } from "convex/values";
-import { stream } from "convex-helpers/server/stream";
 import { isRecord } from "../../../shared/primitives";
 import { components } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -13,7 +12,6 @@ import {
   resolveScanLimit,
 } from "../../lib/invariants";
 import { getSafeProfilePicUrl } from "../../lib/profileHelpers";
-import schema from "../../schema";
 import {
   getOrganizationById,
   isOrganizationActive,
@@ -30,7 +28,6 @@ const INVITE_TTL_MS = 7 * 24 * 3600_000;
 export const MAX_ORG_MEMBERSHIP_LIST_LIMIT = MAX_LIST_SCAN;
 const MAX_ROLE_MEMBERSHIP_SCAN = 1000;
 const MAX_DEFAULT_ORG_MEMBERSHIP_SCAN = 10000;
-const DEFAULT_ORG_MEMBERSHIP_PAGE_SIZE = 100;
 const MAX_ORG_EMAIL_INVITATION_SCAN = 1000;
 const INVITE_PROFILE_SEARCH_WINDOW = 101;
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
@@ -160,36 +157,27 @@ export async function resolveDefaultOrganizationMembershipForProfile(
   membership: Doc<"memberships">;
   organization: Doc<"organizations">;
 } | null> {
-  let cursor: string | null = null;
   let scanned = 0;
-  for (;;) {
-    const page = await stream(ctx.db, schema)
-      .query("memberships")
-      .withIndex("by_user", (q) => q.eq("userProfileId", userProfileId))
-      .order("asc")
-      .paginate({
-        numItems: DEFAULT_ORG_MEMBERSHIP_PAGE_SIZE,
-        cursor,
-      });
-    for (const membership of page.page) {
-      scanned++;
-      if (scanned > MAX_DEFAULT_ORG_MEMBERSHIP_SCAN) {
-        throw new ConvexError(
-          `Memberships for default organization resolution exceeds the maximum of ${MAX_DEFAULT_ORG_MEMBERSHIP_SCAN} rows; archive old memberships`,
-        );
-      }
-      if (membership.status !== "active") continue;
-      const organization = await getOrganizationById(
-        ctx,
-        membership.organizationId,
+  for await (const membership of ctx.db
+    .query("memberships")
+    .withIndex("by_user", (q) => q.eq("userProfileId", userProfileId))
+    .order("asc")) {
+    scanned++;
+    if (scanned > MAX_DEFAULT_ORG_MEMBERSHIP_SCAN) {
+      throw new ConvexError(
+        `Memberships for default organization resolution exceeds the maximum of ${MAX_DEFAULT_ORG_MEMBERSHIP_SCAN} rows; archive old memberships`,
       );
-      if (organization && isOrganizationActive(organization)) {
-        return { membership, organization };
-      }
     }
-    if (page.isDone) return null;
-    cursor = page.continueCursor;
+    if (membership.status !== "active") continue;
+    const organization = await getOrganizationById(
+      ctx,
+      membership.organizationId,
+    );
+    if (organization && isOrganizationActive(organization)) {
+      return { membership, organization };
+    }
   }
+  return null;
 }
 export const resolveDefaultOrganizationMembership =
   resolveDefaultOrganizationMembershipForProfile;

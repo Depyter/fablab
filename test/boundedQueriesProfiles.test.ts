@@ -10,7 +10,6 @@ import {
   MAX_PLATFORM_ADMIN_ROWS,
   MAX_PROFILE_MEMBERSHIP_SCAN,
   MAX_PROFILE_MEMBERSHIP_SUMMARIES,
-  PROFILE_MEMBERSHIP_BATCH_SIZE,
   upsertProfileFromAuthUser,
 } from "../convex/identity/service/profiles";
 import { assertBoundedRows } from "../convex/lib/boundedRows";
@@ -204,12 +203,13 @@ describe("identity profiles bounded query discipline", () => {
       "utf8",
     );
     expect(source).not.toMatch(/\.collect\s*\(/);
+    expect(source).not.toContain(".paginate(");
     for (const needle of [
       ".take(MAX_PLATFORM_ADMIN_ROWS + 1)",
-      ".paginate({",
       "assertBoundedRows(",
       "autoJoinProfileOrganizations",
       "by_autoJoinRole_status",
+      "for await",
     ]) {
       expect(source).toContain(needle);
     }
@@ -218,10 +218,9 @@ describe("identity profiles bounded query discipline", () => {
     expect([
       MAX_PLATFORM_ADMIN_ROWS,
       AUTO_JOIN_ORGANIZATION_BATCH_SIZE,
-      PROFILE_MEMBERSHIP_BATCH_SIZE,
       MAX_PROFILE_MEMBERSHIP_SCAN,
       MAX_PROFILE_MEMBERSHIP_SUMMARIES,
-    ]).toEqual([1000, 500, 200, 10000, 10000]);
+    ]).toEqual([1000, 500, 10000, 10000]);
     const atCap = [0, 1, 2];
     expect(assertBoundedRows(atCap, 3, "Fixture rows")).toBe(atCap);
     expect(() => assertBoundedRows([...atCap, 3], 3, "Fixture rows")).toThrow(

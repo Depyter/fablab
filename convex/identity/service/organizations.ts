@@ -1,5 +1,4 @@
 import { ConvexError } from "convex/values";
-import { stream } from "convex-helpers/server/stream";
 import { slugifyGeneric } from "../../../shared/platformConfig";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
@@ -11,7 +10,6 @@ import {
   normalizeOptionalDescription,
   resolveScanLimit,
 } from "../../lib/invariants";
-import schema from "../../schema";
 
 const MAX_ORG_DESCRIPTION_LENGTH = 2000;
 const MAX_ORG_WEBSITE_URL_LENGTH = 500;
@@ -217,43 +215,35 @@ export async function listMyOrganizations(
     }
     return orgCache.get(organizationId) ?? null;
   };
-  const page = await stream(ctx.db, schema)
+  const items: MyOrganizationSummary[] = [];
+  let scanned = 0;
+  for await (const membership of ctx.db
     .query("memberships")
     .withIndex("by_user", (q) => q.eq("userProfileId", args.userProfileId))
-    .order("asc")
-    .filterWith(
-      async (membership) => (await loadOrg(membership.organizationId)) !== null,
-    )
-    .paginate({
-      numItems: limit,
-      cursor: null,
-      maximumRowsRead: MAX_LIST_SCAN,
+    .order("asc")) {
+    scanned += 1;
+    if (scanned > MAX_LIST_SCAN) {
+      throw new ConvexError(
+        `Too many memberships for this profile (max ${MAX_LIST_SCAN})`,
+      );
+    }
+    const org = await loadOrg(membership.organizationId);
+    if (!org) continue;
+    items.push({
+      _id: org._id,
+      name: org.name,
+      slug: org.slug,
+      description: org.description ?? null,
+      websiteUrl: org.websiteUrl ?? null,
+      timeZone: org.timeZone,
+      currency: org.currency,
+      status: org.status,
+      role: membership.role,
+      membershipStatus: membership.status,
     });
-  if (!page.isDone && page.page.length < limit) {
-    throw new ConvexError(
-      `Too many memberships for this profile (max ${MAX_LIST_SCAN})`,
-    );
+    if (items.length >= limit) break;
   }
-  return await Promise.all(
-    page.page.map(async (membership): Promise<MyOrganizationSummary> => {
-      const org = await loadOrg(membership.organizationId);
-      if (!org) {
-        throw new Error("Unreachable: filtered membership has no organization");
-      }
-      return {
-        _id: org._id,
-        name: org.name,
-        slug: org.slug,
-        description: org.description ?? null,
-        websiteUrl: org.websiteUrl ?? null,
-        timeZone: org.timeZone,
-        currency: org.currency,
-        status: org.status,
-        role: membership.role,
-        membershipStatus: membership.status,
-      };
-    }),
-  );
+  return items;
 }
 export interface UpdateOrganizationArgs {
   organizationId: Id<"organizations">;

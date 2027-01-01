@@ -13,7 +13,6 @@ import {
 } from "../convex/bookings/service/paymentIntents";
 import {
   MAX_PAYMENT_SCAN_LIMIT,
-  PAYMENT_STREAM_BATCH_SIZE,
   resolvePaymentScanLimit,
   scanBookingPaymentLedger,
   streamPaymentIntentsByBooking,
@@ -154,7 +153,6 @@ async function seedPoisonIntents(
 describe("payment scan limit caps", () => {
   test("resolvePaymentScanLimit enforces an explicit maximum", () => {
     expect(MAX_PAYMENT_SCAN_LIMIT).toBe(10_000);
-    expect(PAYMENT_STREAM_BATCH_SIZE).toBe(500);
     expect(resolvePaymentScanLimit(undefined)).toBe(200);
     expect(resolvePaymentScanLimit(1)).toBe(1);
     expect(resolvePaymentScanLimit(MAX_PAYMENT_SCAN_LIMIT)).toBe(

@@ -1,5 +1,4 @@
 import { ConvexError } from "convex/values";
-import { stream } from "convex-helpers/server/stream";
 import { applyStockMovement, deriveStockStatus } from "../../../shared/ledger";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
@@ -28,7 +27,6 @@ import {
   isModerationVisible,
   type ModerationStatus,
 } from "../../lib/moderationState";
-import schema from "../../schema";
 import {
   assertNoBlockingOccurrence,
   assertNoEventTypeReferences,
@@ -643,7 +641,7 @@ export async function listMaterialsForViewer(
         )
         .order("asc")
         .take(limit)
-    : await stream(ctx.db, schema)
+    : await ctx.db
         .query("catalogMaterials")
         .withIndex("by_org_moderation_category", (q) =>
           q
@@ -651,9 +649,6 @@ export async function listMaterialsForViewer(
             .eq("moderationStatus", "clean"),
         )
         .order("asc")
-        .filterWith((row) =>
-          Promise.resolve(isModerationVisible(row.moderationStatus)),
-        )
         .take(limit);
   const items: MaterialDto[] = [];
   for (const row of rows) {

@@ -1,12 +1,10 @@
 // Shared bookings payment helpers: pure ledger/refund sums, streaming booking
 
 import { ConvexError } from "convex/values";
-import { stream } from "convex-helpers/server/stream";
 import { providerExternalRef } from "../../../shared/paymentProvider";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { assertEpochMs } from "../../lib/invariants";
-import schema from "../../schema";
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 type PaymentLedgerRow = Pick<
@@ -20,7 +18,6 @@ type PaymentIntentReservationRow = Pick<
 export const PAYMENT_INTENT_PROVIDER_PREFIXES = ["manual", "stub"] as const;
 export const DEFAULT_PAYMENT_SCAN_LIMIT = 200;
 export const MAX_PAYMENT_SCAN_LIMIT = 10_000;
-export const PAYMENT_STREAM_BATCH_SIZE = 500;
 export function resolvePaymentScanLimit(limit: number | undefined): number {
   const resolved = limit ?? DEFAULT_PAYMENT_SCAN_LIMIT;
   if (!Number.isSafeInteger(resolved) || resolved < 1) {
@@ -107,24 +104,17 @@ export async function streamPaymentsByBooking(
   args: StreamPaymentsByBookingArgs,
   visit: (row: Doc<"payments">) => boolean | undefined,
 ): Promise<void> {
-  let cursor: string | null = null;
-  for (;;) {
-    const page = await stream(ctx.db, schema)
-      .query("payments")
-      .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
-      .order("asc")
-      .paginate({ numItems: PAYMENT_STREAM_BATCH_SIZE, cursor });
-    for (const row of page.page) {
-      if (
-        args.organizationId !== undefined &&
-        row.organizationId !== args.organizationId
-      ) {
-        continue;
-      }
-      if (visit(row) === false) return;
+  for await (const row of ctx.db
+    .query("payments")
+    .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
+    .order("asc")) {
+    if (
+      args.organizationId !== undefined &&
+      row.organizationId !== args.organizationId
+    ) {
+      continue;
     }
-    if (page.isDone) return;
-    cursor = page.continueCursor;
+    if (visit(row) === false) return;
   }
 }
 export async function streamPaymentIntentsByBooking(
@@ -132,24 +122,17 @@ export async function streamPaymentIntentsByBooking(
   args: StreamPaymentIntentsByBookingArgs,
   visit: (row: Doc<"paymentIntents">) => boolean | undefined,
 ): Promise<void> {
-  let cursor: string | null = null;
-  for (;;) {
-    const page = await stream(ctx.db, schema)
-      .query("paymentIntents")
-      .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
-      .order("asc")
-      .paginate({ numItems: PAYMENT_STREAM_BATCH_SIZE, cursor });
-    for (const row of page.page) {
-      if (
-        args.organizationId !== undefined &&
-        row.organizationId !== args.organizationId
-      ) {
-        continue;
-      }
-      if (visit(row) === false) return;
+  for await (const row of ctx.db
+    .query("paymentIntents")
+    .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
+    .order("asc")) {
+    if (
+      args.organizationId !== undefined &&
+      row.organizationId !== args.organizationId
+    ) {
+      continue;
     }
-    if (page.isDone) return;
-    cursor = page.continueCursor;
+    if (visit(row) === false) return;
   }
 }
 async function sumBookingLedger(

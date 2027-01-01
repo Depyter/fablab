@@ -1,5 +1,4 @@
 import { ConvexError } from "convex/values";
-import { stream } from "convex-helpers/server/stream";
 import type { OrgRole } from "../../../shared/policy";
 import { isRecord } from "../../../shared/primitives";
 import { components, internal } from "../../_generated/api";
@@ -29,7 +28,6 @@ import {
   isSuspendedProfile,
 } from "../../lib/profileHelpers";
 import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
-import schema from "../../schema";
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 async function audit(
@@ -58,7 +56,6 @@ export const BAN_LIFT_RETRY_DELAY_MS = 60_000;
 export const MAX_BAN_LIFT_ATTEMPTS = 5;
 export const MAX_PLATFORM_ADMIN_ROWS = 1000;
 export const AUTO_JOIN_ORGANIZATION_BATCH_SIZE = 500;
-export const PROFILE_MEMBERSHIP_BATCH_SIZE = 200;
 export const MAX_PROFILE_MEMBERSHIP_SCAN = 10000;
 export const MAX_PROFILE_MEMBERSHIP_SUMMARIES = 10000;
 export interface ProfileViewer {
@@ -648,41 +645,31 @@ export async function getMyProfile(
 ): Promise<MyProfileDto> {
   const { actor } = args;
   const withOrgNames: MyProfileMembershipSummary[] = [];
-  let cursor: string | null = null;
   let scanned = 0;
-  for (;;) {
-    const page = await stream(ctx.db, schema)
-      .query("memberships")
-      .withIndex("by_user", (q) => q.eq("userProfileId", actor.profile._id))
-      .order("asc")
-      .paginate({
-        numItems: PROFILE_MEMBERSHIP_BATCH_SIZE,
-        cursor,
-      });
-    for (const m of page.page) {
-      scanned += 1;
-      if (scanned > MAX_PROFILE_MEMBERSHIP_SCAN) {
-        throw new ConvexError(
-          `Memberships for own-profile summary exceeds the maximum of ${MAX_PROFILE_MEMBERSHIP_SCAN} rows`,
-        );
-      }
-      const org = await ctx.db.get("organizations", m.organizationId);
-      if (org?.status !== "active") continue;
-      withOrgNames.push({
-        organizationId: m.organizationId,
-        organizationName: org.name,
-        organizationSlug: org.slug,
-        role: m.role,
-        status: m.status,
-      });
-      if (withOrgNames.length > MAX_PROFILE_MEMBERSHIP_SUMMARIES) {
-        throw new ConvexError(
-          `Active membership summaries for own-profile summary exceeds the maximum of ${MAX_PROFILE_MEMBERSHIP_SUMMARIES} rows`,
-        );
-      }
+  for await (const m of ctx.db
+    .query("memberships")
+    .withIndex("by_user", (q) => q.eq("userProfileId", actor.profile._id))
+    .order("asc")) {
+    scanned += 1;
+    if (scanned > MAX_PROFILE_MEMBERSHIP_SCAN) {
+      throw new ConvexError(
+        `Memberships for own-profile summary exceeds the maximum of ${MAX_PROFILE_MEMBERSHIP_SCAN} rows`,
+      );
     }
-    if (page.isDone) break;
-    cursor = page.continueCursor;
+    const org = await ctx.db.get("organizations", m.organizationId);
+    if (org?.status !== "active") continue;
+    withOrgNames.push({
+      organizationId: m.organizationId,
+      organizationName: org.name,
+      organizationSlug: org.slug,
+      role: m.role,
+      status: m.status,
+    });
+    if (withOrgNames.length > MAX_PROFILE_MEMBERSHIP_SUMMARIES) {
+      throw new ConvexError(
+        `Active membership summaries for own-profile summary exceeds the maximum of ${MAX_PROFILE_MEMBERSHIP_SUMMARIES} rows`,
+      );
+    }
   }
   const defaultOrg = actor.organization;
   const { profilePic: _profilePic, ...profileWithoutRawPic } = actor.profile;

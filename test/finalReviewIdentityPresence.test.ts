@@ -163,27 +163,39 @@ describe("final review identity & presence regressions", () => {
     );
   }, 30_000);
 
-  test("listMyOrganizations fails closed on 1000 dangling memberships hiding a later live org", async () => {
+  test("listMyOrganizations succeeds at the exact cap and fails closed past it", async () => {
     const ctx = await setupUsers();
-    const { userProfileId } = await ctx.t.run(async (c) => {
-      const deletedOrgId = await orgRow(
-        c.db,
-        "Deleted Dangling Org",
-        "deleted-dangling-org",
-      );
-      await c.db.delete("organizations", deletedOrgId);
-      const profileId = await prof(
-        c.db,
-        "dangling-my-orgs-profile",
-        "Dangling Orgs User",
-        "dangling-orgs@example.test",
-      );
-      await memRows(c.db, deletedOrgId, profileId, 1000);
-      const liveId = await orgRow(c.db, "Live Later Org", "live-later-org");
-      await memRows(c.db, liveId, profileId, 1);
-      return { userProfileId: profileId };
-    });
+    const { userProfileId, deletedOrgId, liveId } = await ctx.t.run(
+      async (c) => {
+        const deleted = await orgRow(
+          c.db,
+          "Deleted Dangling Org",
+          "deleted-dangling-org",
+        );
+        await c.db.delete("organizations", deleted);
+        const profileId = await prof(
+          c.db,
+          "dangling-my-orgs-profile",
+          "Dangling Orgs User",
+          "dangling-orgs@example.test",
+        );
+        await memRows(c.db, deleted, profileId, 999);
+        const live = await orgRow(c.db, "Live Later Org", "live-later-org");
+        await memRows(c.db, live, profileId, 1);
+        return {
+          userProfileId: profileId,
+          deletedOrgId: deleted,
+          liveId: live,
+        };
+      },
+    );
 
+    const exact = await ctx.t.run((c) =>
+      listMyOrganizations(c, { userProfileId }),
+    );
+    expect(exact.map((org) => org._id)).toEqual([liveId]);
+
+    await ctx.t.run((c) => memRows(c.db, deletedOrgId, userProfileId, 1));
     await fail(
       ctx.t.run((c) => listMyOrganizations(c, { userProfileId })),
       /Too many memberships for this profile/,

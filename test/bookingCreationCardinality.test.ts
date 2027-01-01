@@ -553,4 +553,41 @@ describe("booking creation cardinality, line timestamps, participant list scan",
       paidId,
     ]);
   });
+
+  test("non-staff listBookings status filter succeeds at the exact scan cap and rejects one past", async () => {
+    const ctx = await setupUsers();
+    const shop = await setupFabShop(ctx, "Participant Cap Lab");
+    const base = {
+      organizationId: shop.organizationId,
+      kind: "event" as const,
+      participantProfileId: shop.harleyId,
+      description: "x",
+      totalCents: 0,
+      notes: "",
+      totalPaidCents: 0,
+      stockAllocated: false,
+      moderationStatus: "clean" as const,
+      createdAt: Date.now(),
+      title: "Cap booking",
+      status: "pending" as const,
+    };
+    for (let start = 0; start < MAX_PARTICIPANT_BOOKING_SCAN; start += 500) {
+      await ctx.t.run(async (c) => {
+        const end = Math.min(start + 500, MAX_PARTICIPANT_BOOKING_SCAN);
+        for (let i = start; i < end; i += 1) {
+          await c.db.insert("bookings", base);
+        }
+      });
+    }
+    const listClaimed = () =>
+      ctx.tHarley.query(api.bookings.bookings.listBookings, {
+        organizationId: shop.organizationId,
+        status: "claimed",
+      });
+    expect(await listClaimed()).toEqual([]);
+    await ctx.t.run((c) => c.db.insert("bookings", base));
+    await expect(listClaimed()).rejects.toThrow(
+      /Too many participant bookings to filter by status/,
+    );
+  }, 60_000);
 });

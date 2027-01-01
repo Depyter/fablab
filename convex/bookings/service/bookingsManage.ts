@@ -1,7 +1,6 @@
 // Bookings management domain service: booking detail/list read models, staff
 
 import { ConvexError } from "convex/values";
-import { stream } from "convex-helpers/server/stream";
 import { validateForm } from "../../../shared/forms";
 import { evaluatePolicy, hasPlatformPrivilege } from "../../../shared/policy";
 import { isRecord } from "../../../shared/primitives";
@@ -34,7 +33,6 @@ import {
   sliceLookaheadPage,
 } from "../../lib/invariants";
 import type { ModerationStatus } from "../../lib/moderationState";
-import schema from "../../schema";
 import { writeBookingAudit } from "./bookingAudit";
 import {
   type BookingActorKind,
@@ -515,24 +513,25 @@ export async function listBookings(
       .map((booking) => buildBookingSummaryDto(booking, false));
   }
   const status = args.status;
-  const page = await stream(ctx.db, schema)
+  const items: Array<Doc<"bookings">> = [];
+  let scanned = 0;
+  for await (const booking of ctx.db
     .query("bookings")
     .withIndex("by_org_participant", (q) =>
       q
         .eq("organizationId", args.organizationId)
         .eq("participantProfileId", args.viewerProfileId),
     )
-    .order("desc")
-    .filterWith((booking) => Promise.resolve(booking.status === status))
-    .paginate({
-      numItems: MAX_BOOKING_LIST_PAGE_SIZE,
-      cursor: null,
-      maximumRowsRead: MAX_PARTICIPANT_BOOKING_SCAN,
-    });
-  if (!page.isDone && page.page.length < MAX_BOOKING_LIST_PAGE_SIZE) {
-    fail("Too many participant bookings to filter by status");
+    .order("desc")) {
+    scanned += 1;
+    if (scanned > MAX_PARTICIPANT_BOOKING_SCAN) {
+      fail("Too many participant bookings to filter by status");
+    }
+    if (booking.status !== status) continue;
+    items.push(booking);
+    if (items.length >= MAX_BOOKING_LIST_PAGE_SIZE) break;
   }
-  return [...page.page]
+  return items
     .sort(compareByCreationDesc)
     .map((booking) => buildBookingSummaryDto(booking, false));
 }

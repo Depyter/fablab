@@ -1656,6 +1656,52 @@ describe("Phase 5 feedback surveys", () => {
       (await auditNames(ctx, orgId)).filter((a) => a === "feedback.submitted"),
     ).toHaveLength(2);
 
+    const pagedEvent = await createEvent(ctx, orgId, {
+      slug: "feedback-paged-summary",
+      name: "Feedback Paged Summary",
+      capacity: 5,
+    });
+    const pageReg = await register(
+      ctx.tMaker,
+      orgId,
+      pagedEvent.occurrence._id,
+    );
+    await ctx.t.run(async (c) => {
+      for (const [index, rating] of [5, 5, 5, 1, 1].entries()) {
+        await c.db.insert("eventFeedback", {
+          organizationId: orgId,
+          occurrenceId: pagedEvent.occurrence._id,
+          registrationId: pageReg.registrationId,
+          participantProfileId: ctx.makerId,
+          rating,
+          comment: `rating-${index}`,
+        });
+      }
+    });
+    const firstPage = await ctx.tMaker.query(api.events.feedback.listFeedback, {
+      organizationId: orgId,
+      occurrenceId: pagedEvent.occurrence._id,
+      paginationOpts: { numItems: 3, cursor: null },
+    });
+    expect(firstPage.isDone).toBe(false);
+    const secondPage = await ctx.tMaker.query(
+      api.events.feedback.listFeedback,
+      {
+        organizationId: orgId,
+        occurrenceId: pagedEvent.occurrence._id,
+        paginationOpts: {
+          numItems: 3,
+          cursor: firstPage.continueCursor,
+        },
+        includeSummary: true,
+      },
+    );
+    expect(secondPage).toMatchObject({
+      isDone: true,
+      summary: { count: 5, averageRating: 3.4, truncated: false },
+    });
+    expect(secondPage.page).toHaveLength(2);
+
     await rejects(listFb(ctx.tAera, orgId, occurrence._id), /Not a member/);
     await rejects(myFb(ctx.tAera, orgId, occurrence._id), /Not a member/);
     const otherOrg = await createOrg(ctx, "Other Feedback Org");
