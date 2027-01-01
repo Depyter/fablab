@@ -1,3 +1,4 @@
+import type { PaginationOptions } from "convex/server";
 import { ConvexError } from "convex/values";
 import { validateFeedback } from "../../../shared/feedback";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -5,15 +6,7 @@ import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { getProfileDisplayName } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
-import { resolveScanLimit } from "../../lib/invariants";
-import {
-  createScopedTimeIdCursorCodec,
-  decodeJsonCursorObject,
-  decodeLegacyCursorTimeFields,
-  normalizeCursorIdWithFakeFallback,
-  timeIdTieBreakFilter,
-  toLookaheadRowsPage,
-} from "../../lib/pagination";
+import { resolveScanLimit, sliceLookaheadPage } from "../../lib/invariants";
 import { loadOccurrenceInOrg } from "./occurrences";
 import {
   MAX_LIST_SCAN,
@@ -27,9 +20,6 @@ type ReadCtx = Pick<QueryCtx, "db">;
 type WriteCtx = Pick<MutationCtx, "db">;
 export const MAX_FEEDBACK_SUMMARY_SCAN = 2000;
 export const MAX_FEEDBACK_SCAN = MAX_FEEDBACK_SUMMARY_SCAN;
-const feedbackCursor = createScopedTimeIdCursorCodec<"eventFeedback">(
-  "feedback page cursor",
-);
 export interface FeedbackListRow {
   _id: Id<"eventFeedback">;
   participantName: string;
@@ -115,52 +105,11 @@ export async function submitFeedback(
   });
   return { feedbackId };
 }
-const FEEDBACK_CURSOR_KEYS: ReadonlySet<string> = new Set([
-  "scope",
-  "creationTime",
-  "creationTimeFraction",
-  "id",
-]);
-async function decodeFeedbackPageCursor(ctx: ReadCtx, raw: string) {
-  const message = "Invalid feedback page cursor";
-  const obj = decodeJsonCursorObject(raw, "feedback page cursor");
-  const keys = Object.keys(obj);
-  if (
-    keys.length < 3 ||
-    keys.length > 4 ||
-    keys.some((key) => !FEEDBACK_CURSOR_KEYS.has(key)) ||
-    obj.scope !== "occurrenceFeedback"
-  ) {
-    fail(message);
-  }
-  const creationTime = decodeLegacyCursorTimeFields(obj, message);
-  const rawId = obj.id;
-  if (typeof rawId !== "string" || rawId.length === 0) fail(message);
-  const id = await normalizeCursorIdWithFakeFallback<Id<"eventFeedback">>(
-    rawId,
-    message,
-    {
-      ...(typeof ctx.db.normalizeId === "function"
-        ? {
-            normalizeId: (value: string) =>
-              ctx.db.normalizeId("eventFeedback", value),
-          }
-        : {}),
-      ...(typeof ctx.db.get === "function"
-        ? {
-            lookup: (value: Id<"eventFeedback">) =>
-              ctx.db.get("eventFeedback", value),
-          }
-        : {}),
-    },
-  );
-  return { scope: "occurrenceFeedback" as const, creationTime, id };
-}
 function summarizeFeedbackRows(
   rows: ReadonlyArray<Pick<Doc<"eventFeedback">, "rating">>,
   maxRows: number,
 ) {
-  const page = toLookaheadRowsPage(rows, maxRows);
+  const page = sliceLookaheadPage(rows, maxRows);
   let totalRating = 0;
   for (const row of page.rows) totalRating += row.rating;
   return {
@@ -180,48 +129,36 @@ async function computeOccurrenceFeedbackSummary(
     .take(MAX_FEEDBACK_SUMMARY_SCAN + 1);
   return summarizeFeedbackRows(raw, MAX_FEEDBACK_SUMMARY_SCAN);
 }
-export interface ListFeedbackForOccurrencePageArgs {
+export interface ListFeedbackForOccurrenceArgs {
   organizationId: Id<"organizations">;
   occurrenceId: Id<"occurrences">;
-  limit?: number;
-  cursor?: string;
+  paginationOpts: PaginationOptions;
   includeSummary?: boolean;
 }
 
-export async function listFeedbackForOccurrencePage(
+export async function listFeedbackForOccurrence(
   ctx: ReadCtx,
-  args: ListFeedbackForOccurrencePageArgs,
+  args: ListFeedbackForOccurrenceArgs,
 ) {
-  const limit = resolveScanLimit(args.limit, MAX_LIST_SCAN);
-  const cursor =
-    args.cursor !== undefined
-      ? await decodeFeedbackPageCursor(ctx, args.cursor)
-      : null;
+  const paginationOpts: PaginationOptions = {
+    ...args.paginationOpts,
+    numItems: resolveScanLimit(args.paginationOpts.numItems, MAX_LIST_SCAN, {
+      field: "paginationOpts.numItems",
+    }),
+  };
   const occurrence = await loadOccurrenceInOrg(
     ctx,
     args.occurrenceId,
     args.organizationId,
   );
-  const raw = await ctx.db
+  const result = await ctx.db
     .query("eventFeedback")
-    .withIndex("by_occurrence", (q) => {
-      const base = q.eq("occurrenceId", occurrence._id);
-      return cursor !== null
-        ? base.lte("_creationTime", cursor.creationTime)
-        : base;
-    })
+    .withIndex("by_occurrence", (q) => q.eq("occurrenceId", occurrence._id))
     .order("desc")
-    // eslint-disable-next-line @convex-dev/no-filter-in-query
-    .filter((q) =>
-      cursor === null ? true : timeIdTieBreakFilter(q, cursor, "desc"),
-    )
-    .take(limit + 1);
-  const page = toLookaheadRowsPage(raw, limit, (row) =>
-    feedbackCursor.encode(row, "occurrenceFeedback"),
-  );
+    .paginate(paginationOpts);
   const profileNameCache = new Map<Id<"userProfile">, string>();
   const out: FeedbackListRow[] = [];
-  for (const row of page.rows) {
+  for (const row of result.page) {
     let participantName = profileNameCache.get(row.participantProfileId);
     if (participantName === undefined) {
       participantName = await getProfileDisplayName(
@@ -238,32 +175,17 @@ export async function listFeedbackForOccurrencePage(
       createdAt: row._creationTime,
     });
   }
-  const shouldIncludeSummary = args.includeSummary ?? cursor === null;
+  const shouldIncludeSummary =
+    args.includeSummary ?? paginationOpts.cursor === null;
   const summary: FeedbackSummary | null = !shouldIncludeSummary
     ? null
-    : cursor === null && !page.truncated
-      ? summarizeFeedbackRows(page.rows, page.rows.length)
+    : result.isDone
+      ? summarizeFeedbackRows(result.page, result.page.length)
       : await computeOccurrenceFeedbackSummary(ctx, occurrence._id);
   return {
-    items: out,
-    rows: out,
+    ...result,
+    page: out,
     summary,
-    truncated: page.truncated,
-    hasMore: page.truncated,
-    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
-  };
-}
-export async function listFeedbackForOccurrence(
-  ctx: ReadCtx,
-  args: ListFeedbackForOccurrencePageArgs,
-) {
-  const page = await listFeedbackForOccurrencePage(ctx, args);
-  return {
-    rows: page.rows,
-    summary: page.summary,
-    truncated: page.truncated,
-    hasMore: page.hasMore,
-    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
   };
 }
 export async function getFeedbackForParticipant(

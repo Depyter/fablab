@@ -4,10 +4,7 @@ import {
   listPriceBookRows,
   listPriceBookRowsPage,
 } from "../convex/catalog/service";
-import {
-  listEventTypeDocsByOrgStatusVisibility,
-  listEventTypeDocsByOrgStatusVisibilityPage,
-} from "../convex/events/service";
+import { listEventTypeDocsByOrgStatusVisibility } from "../convex/events/service";
 import { insertEventType, insertOrg, insertPriceBook } from "./fixtures";
 import { setupUsers } from "./helper";
 
@@ -127,18 +124,6 @@ describe("discovery provider fidelity", () => {
     expect(strict.truncated).toBe(true);
     expect(strict.rows).toHaveLength(500);
     expect(strict.rows.some((row) => row._id === visibleId)).toBe(false);
-
-    const page = await ctx.t.run((c) =>
-      listEventTypeDocsByOrgStatusVisibilityPage(c, {
-        organizationId: org,
-        status: "active",
-        visibility: "public",
-        limit: 500,
-      }),
-    );
-    expect(page.truncated).toBe(true);
-    expect(page.rows).toHaveLength(501);
-    expect(page.rows[500]?._id).toBe(visibleId);
 
     const listed = await ctx.t.query(
       api.publishing.discovery.listPublicEventTypes,

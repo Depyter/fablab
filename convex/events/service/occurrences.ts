@@ -25,16 +25,9 @@ import {
   MAX_DATE_MS,
   resolveScanLimit,
   resolveSortOrder,
+  sliceLookaheadPage,
 } from "../../lib/invariants";
 import { isModerationVisible } from "../../lib/moderationState";
-import {
-  decodeJsonCursorObject,
-  decodeLegacyCursorTimeFields,
-  encodeCursorTimeFields,
-  normalizeCursorIdWithFakeFallback,
-  timeIdTieBreakFilter,
-  toLookaheadRowsPage,
-} from "../../lib/pagination";
 import {
   cancelNotificationsForAggregate,
   cancelRemindersForAggregate,
@@ -208,7 +201,7 @@ async function queryOverlappingOccurrenceRows(
         .lt("startsAt", args.rangeEnd),
     )
     .take(MAX_CAPACITY_SCAN + 1);
-  return toLookaheadRowsPage(raw, MAX_CAPACITY_SCAN);
+  return sliceLookaheadPage(raw, MAX_CAPACITY_SCAN);
 }
 async function loadOverlappingScheduledOccurrences(
   ctx: DbCtx,
@@ -719,101 +712,8 @@ export type OccurrenceDocWindowArgs = OccurrenceRangeWindow & {
 export type ListOccurrenceDocsByOrgWindowArgs = OccurrenceDocWindowArgs & {
   organizationId: Id<"organizations">;
   status?: Doc<"occurrences">["status"];
-  cursor?: string;
 };
 
-const OCCURRENCE_CURSOR_KEYS: ReadonlySet<string> = new Set([
-  "startsAt",
-  "creationTime",
-  "creationTimeFraction",
-  "id",
-]);
-type OccurrencePageCursor = {
-  startsAt: number;
-  creationTime: number;
-  id: string;
-};
-async function decodeOccurrencePageCursor(ctx: ReadCtx, raw: string) {
-  const message = "Invalid occurrence page cursor";
-  const obj = decodeJsonCursorObject(raw, "occurrence page cursor");
-  const keys = Object.keys(obj);
-  const startsAt = obj.startsAt;
-  if (
-    keys.length < 3 ||
-    keys.length > 4 ||
-    keys.some((key) => !OCCURRENCE_CURSOR_KEYS.has(key)) ||
-    typeof startsAt !== "number" ||
-    !Number.isSafeInteger(startsAt) ||
-    Math.abs(startsAt) > MAX_DATE_MS
-  )
-    fail(message);
-  const creationTime = decodeLegacyCursorTimeFields(obj, message);
-  const rawId = obj.id;
-  if (typeof rawId !== "string" || rawId.length === 0) fail(message);
-  const id = await normalizeCursorIdWithFakeFallback<Id<"occurrences">>(
-    rawId,
-    message,
-    {
-      ...(typeof ctx.db.normalizeId === "function"
-        ? {
-            normalizeId: (value: string) =>
-              ctx.db.normalizeId("occurrences", value),
-          }
-        : {}),
-      ...(typeof ctx.db.get === "function"
-        ? {
-            lookup: (value: Id<"occurrences">) =>
-              ctx.db.get("occurrences", value),
-          }
-        : {}),
-    },
-  );
-  return { startsAt, creationTime, id };
-}
-function encodeOccurrencePageCursor(occurrence: Doc<"occurrences">) {
-  return JSON.stringify({
-    startsAt: occurrence.startsAt,
-    ...encodeCursorTimeFields(occurrence._creationTime),
-    id: occurrence._id,
-  });
-}
-function applyOccurrenceWindowRange<R>(
-  base: {
-    gte(
-      field: "startsAt",
-      value: number,
-    ): {
-      lt(field: "startsAt", value: number): R;
-      lte(field: "startsAt", value: number): R;
-    };
-  },
-  opts: {
-    asc: boolean;
-    cursor: OccurrencePageCursor | null;
-    lowerBound: number;
-    rangeEndExclusive: number | undefined;
-  },
-) {
-  if (opts.asc)
-    return base
-      .gte("startsAt", opts.lowerBound)
-      .lt("startsAt", opts.rangeEndExclusive ?? MAX_DATE_MS + 1);
-  if (opts.cursor !== null) {
-    if (
-      opts.rangeEndExclusive !== undefined &&
-      opts.rangeEndExclusive <= opts.cursor.startsAt
-    )
-      return base
-        .gte("startsAt", opts.lowerBound)
-        .lt("startsAt", opts.rangeEndExclusive);
-    return base
-      .gte("startsAt", opts.lowerBound)
-      .lte("startsAt", opts.cursor.startsAt);
-  }
-  return base
-    .gte("startsAt", opts.lowerBound)
-    .lt("startsAt", opts.rangeEndExclusive ?? MAX_DATE_MS + 1);
-}
 export async function listOccurrenceDocsByOrgWindow(
   ctx: ReadCtx,
   args: ListOccurrenceDocsByOrgWindowArgs,
@@ -821,56 +721,30 @@ export async function listOccurrenceDocsByOrgWindow(
   const limit = resolveScanLimit(args.limit, MAX_OCCURRENCE_SCAN);
   const order = resolveSortOrder(args.order);
   validateOccurrenceRange(args.rangeStart, args.rangeEndExclusive);
-  const rangeStart = args.rangeStart;
-  const rangeEndExclusive = args.rangeEndExclusive;
+  const lowerBound = args.rangeStart ?? -MAX_DATE_MS - 1;
+  const upperBound = args.rangeEndExclusive ?? MAX_DATE_MS + 1;
   const status = args.status;
-  const cursor =
-    args.cursor !== undefined
-      ? await decodeOccurrencePageCursor(ctx, args.cursor)
-      : null;
-  const asc = order === "asc";
-  const ascLower =
-    asc && cursor !== null
-      ? rangeStart === undefined
-        ? cursor.startsAt
-        : Math.max(rangeStart, cursor.startsAt)
-      : rangeStart;
-  const lowerBound = ascLower ?? -MAX_DATE_MS - 1;
-  const rangeOpts = { asc, cursor, lowerBound, rangeEndExclusive };
   const indexed =
     status !== undefined
       ? ctx.db
           .query("occurrences")
           .withIndex("by_org_status_start", (q) =>
-            applyOccurrenceWindowRange(
-              q.eq("organizationId", args.organizationId).eq("status", status),
-              rangeOpts,
-            ),
+            q
+              .eq("organizationId", args.organizationId)
+              .eq("status", status)
+              .gte("startsAt", lowerBound)
+              .lt("startsAt", upperBound),
           )
       : ctx.db
           .query("occurrences")
           .withIndex("by_org_start", (q) =>
-            applyOccurrenceWindowRange(
-              q.eq("organizationId", args.organizationId),
-              rangeOpts,
-            ),
+            q
+              .eq("organizationId", args.organizationId)
+              .gte("startsAt", lowerBound)
+              .lt("startsAt", upperBound),
           );
-  const raw = await indexed
-    .order(order)
-    // eslint-disable-next-line @convex-dev/no-filter-in-query
-    .filter((q) => {
-      if (cursor === null) return true;
-      const tie = timeIdTieBreakFilter(q, cursor, asc ? "asc" : "desc");
-      const afterStart = asc
-        ? q.gt(q.field("startsAt"), cursor.startsAt)
-        : q.lt(q.field("startsAt"), cursor.startsAt);
-      return q.or(
-        afterStart,
-        q.and(q.eq(q.field("startsAt"), cursor.startsAt), tie),
-      );
-    })
-    .take(limit + 1);
-  return toLookaheadRowsPage(raw, limit, encodeOccurrencePageCursor);
+  const raw = await indexed.order(order).take(limit + 1);
+  return sliceLookaheadPage(raw, limit);
 }
 export type ListOccurrenceDocsByTypeWindowArgs = OccurrenceDocWindowArgs & {
   eventTypeId: Id<"eventTypes">;
@@ -929,7 +803,7 @@ export async function listOccurrenceDocsByTypeWindow(
             ),
           );
   const raw = await indexed.order(order).take(limit + 1);
-  const page = toLookaheadRowsPage(raw, limit);
+  const page = sliceLookaheadPage(raw, limit);
   const rows =
     args.organizationId !== undefined
       ? page.rows.filter((o) => o.organizationId === args.organizationId)
@@ -955,7 +829,7 @@ export async function countScheduledFutureOccurrencesForOrg(
         .gt("startsAt", args.now),
     )
     .take(limit + 1);
-  const page = toLookaheadRowsPage(raw, limit);
+  const page = sliceLookaheadPage(raw, limit);
   return { count: page.rows.length, truncated: page.truncated };
 }
 export async function loadOccurrenceInOrg(
@@ -1466,27 +1340,20 @@ export async function listUpcomingOccurrences(
     visible.push(dto);
     if (visible.length > limit) break;
   }
-  const page = toLookaheadRowsPage(visible, limit);
+  const page = sliceLookaheadPage(visible, limit);
   const truncated = scan.truncated || page.truncated;
   return page.rows.map((entry) => ({ ...entry, truncated }));
 }
-export type ListOccurrencesBySeriesPageArgs = {
-  organizationId: Id<"organizations">;
-  viewerIsStaff: boolean;
-  seriesId: Id<"eventSeries">;
-  limit?: number;
-  cursor?: string;
-};
-
-export async function listOccurrencesBySeriesPage(
+export async function listOccurrencesBySeries(
   ctx: ReadCtx,
-  args: ListOccurrencesBySeriesPageArgs,
+  args: {
+    organizationId: Id<"organizations">;
+    viewerIsStaff: boolean;
+    seriesId: Id<"eventSeries">;
+    limit?: number;
+  },
 ) {
   const limit = resolveScanLimit(args.limit, MAX_LIST_SCAN);
-  const cursor =
-    args.cursor !== undefined
-      ? await decodeOccurrencePageCursor(ctx, args.cursor)
-      : null;
   const series = await ctx.db.get("eventSeries", args.seriesId);
   if (!series || series.organizationId !== args.organizationId)
     fail("Series not found in this organization");
@@ -1498,44 +1365,12 @@ export async function listOccurrencesBySeriesPage(
       !isModerationVisible(eventType.moderationStatus))
   )
     fail("Forbidden: this event is not visible to you");
-  const raw = await ctx.db
+  const rows = await ctx.db
     .query("occurrences")
-    .withIndex("by_series_start", (q) => {
-      const base = q.eq("eventSeriesId", series._id);
-      return cursor !== null ? base.gte("startsAt", cursor.startsAt) : base;
-    })
+    .withIndex("by_series_start", (q) => q.eq("eventSeriesId", series._id))
     .order("asc")
-    // eslint-disable-next-line @convex-dev/no-filter-in-query
-    .filter((q) => {
-      if (cursor === null) return true;
-      return q.or(
-        q.gt(q.field("startsAt"), cursor.startsAt),
-        q.and(
-          q.eq(q.field("startsAt"), cursor.startsAt),
-          timeIdTieBreakFilter(q, cursor, "asc"),
-        ),
-      );
-    })
-    .take(limit + 1);
-  const page = toLookaheadRowsPage(raw, limit, encodeOccurrencePageCursor);
-  return {
-    items: page.rows.map((o) => occurrenceListEntry(o, eventType)),
-    truncated: page.truncated,
-    hasMore: page.truncated,
-    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
-  };
-}
-export async function listOccurrencesBySeries(
-  ctx: ReadCtx,
-  args: {
-    organizationId: Id<"organizations">;
-    viewerIsStaff: boolean;
-    seriesId: Id<"eventSeries">;
-    limit?: number;
-  },
-) {
-  const page = await listOccurrencesBySeriesPage(ctx, args);
-  return page.items;
+    .take(limit);
+  return rows.map((o) => occurrenceListEntry(o, eventType));
 }
 export async function cancelOccurrenceRecord(
   ctx: SchedulerCtx,

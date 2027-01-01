@@ -1,4 +1,5 @@
 import { ConvexError } from "convex/values";
+import { stream } from "convex-helpers/server/stream";
 import { checkInCodeFor } from "../../../shared/checkin";
 import { toCsv } from "../../../shared/csv";
 import { validateForm } from "../../../shared/forms";
@@ -22,19 +23,10 @@ import {
   compareByCreationDesc,
   resolveScanLimit,
   resolveSortOrder,
+  sliceLookaheadPage,
 } from "../../lib/invariants";
 import { isModerationVisible } from "../../lib/moderationState";
-import {
-  collectFilteredKeysetPage,
-  createScopedTimeIdCursorCodec,
-  decodeJsonCursorObject,
-  decodeLegacyCursorTimeFields,
-  encodeCursorTimeFields,
-  normalizeCursorId,
-  type TimeIdCursor,
-  timeIdTieBreakFilter,
-  toLookaheadRowsPage,
-} from "../../lib/pagination";
+import schema from "../../schema";
 import { loadOccurrenceInOrg } from "./occurrences";
 
 function fail(message: string): never {
@@ -61,42 +53,6 @@ export const SEAT_HOLDING = [
 const SEAT_HOLDING_SET: ReadonlySet<string> = new Set(SEAT_HOLDING);
 export function isSeatHoldingStatus(status: string) {
   return SEAT_HOLDING_SET.has(status);
-}
-const registrationCursor = createScopedTimeIdCursorCodec<"registrations">(
-  "registration page cursor",
-);
-const participantRegistrationCursor =
-  createScopedTimeIdCursorCodec<"registrations">(
-    "participant registration page cursor",
-  );
-function registrationNormalizer(ctx: ReadCtx) {
-  if (typeof ctx.db.normalizeId !== "function") {
-    return (): Id<"registrations"> | null => null;
-  }
-  return (id: string): Id<"registrations"> | null =>
-    ctx.db.normalizeId("registrations", id);
-}
-function decodeRegistrationCursor(
-  ctx: ReadCtx,
-  raw: string,
-  scope?: "participant",
-  allowLegacyRawTime = false,
-) {
-  const options = {
-    normalizeId: registrationNormalizer(ctx),
-    ...(allowLegacyRawTime ? { allowLegacyRawTime: true } : {}),
-  };
-  return scope === undefined
-    ? registrationCursor.decode(raw, options)
-    : registrationCursor.decodeScoped(raw, scope, options);
-}
-function encodeRegistrationCursor(
-  registration: Doc<"registrations">,
-  scope?: "participant",
-) {
-  return scope === undefined
-    ? registrationCursor.encode(registration)
-    : registrationCursor.encode(registration, scope);
 }
 export async function countSeatHolding(
   ctx: DbCtx,
@@ -144,7 +100,7 @@ export async function listRegistrationDocsByOrgStatus(
             q.eq("organizationId", args.organizationId),
           );
   const raw = await indexed.order(order).take(limit + 1);
-  return toLookaheadRowsPage(raw, limit);
+  return sliceLookaheadPage(raw, limit);
 }
 export interface ListRegistrationDocsByOccurrenceArgs {
   occurrenceId: Id<"occurrences">;
@@ -172,43 +128,7 @@ export async function listRegistrationDocsByOccurrence(
             q.eq("occurrenceId", args.occurrenceId),
           );
   const raw = await indexed.order(order).take(limit + 1);
-  return toLookaheadRowsPage(raw, limit);
-}
-export interface ListRegistrationDocsPageByOccurrenceStatusArgs {
-  occurrenceId: Id<"occurrences">;
-  status: Doc<"registrations">["status"];
-  limit: number;
-  cursor?: string;
-}
-
-export async function listRegistrationDocsPageByOccurrenceStatus(
-  ctx: DbCtx,
-  args: ListRegistrationDocsPageByOccurrenceStatusArgs,
-) {
-  const limit = resolveScanLimit(args.limit, MAX_REGISTRATION_SCAN);
-  const cursor =
-    args.cursor !== undefined
-      ? decodeRegistrationCursor(ctx, args.cursor)
-      : null;
-  const raw = await ctx.db
-    .query("registrations")
-    .withIndex("by_occurrence_status", (q) => {
-      const base = q
-        .eq("occurrenceId", args.occurrenceId)
-        .eq("status", args.status);
-      return cursor !== null
-        ? base.gte("_creationTime", cursor.creationTime)
-        : base;
-    })
-    .order("asc")
-    // eslint-disable-next-line @convex-dev/no-filter-in-query
-    .filter((q) =>
-      cursor === null ? true : timeIdTieBreakFilter(q, cursor, "asc"),
-    )
-    .take(limit + 1);
-  return toLookaheadRowsPage(raw, limit, (row) =>
-    encodeRegistrationCursor(row),
-  );
+  return sliceLookaheadPage(raw, limit);
 }
 async function loadRegistration(
   ctx: ReadCtx,
@@ -1089,180 +1009,41 @@ function buildMyRegistrationDto(
     eventTypeName,
   };
 }
-type OccurrenceRegistrationCursor =
-  | {
-      scope: "staff";
-      status: Doc<"registrations">["status"];
-      creationTime: number;
-      id: string;
-    }
-  | { scope: "participant"; creationTime: number; id: string };
-const REGISTRATION_STATUS_SET = new Set<string>([
-  "registered",
-  "waitlisted",
-  "confirmed",
-  "checkedIn",
-  "attended",
-  "cancelled",
-  "noShow",
-  "pendingApproval",
-]);
-function isRegistrationStatus(
-  value: unknown,
-): value is Doc<"registrations">["status"] {
-  return typeof value === "string" && REGISTRATION_STATUS_SET.has(value);
-}
-const STAFF_CURSOR_KEYS: ReadonlySet<string> = new Set([
-  "scope",
-  "status",
-  "creationTime",
-  "creationTimeFraction",
-  "id",
-]);
-function decodeOccurrenceRegistrationCursor(
+export async function listRegistrationsForOccurrence(
   ctx: ReadCtx,
-  raw: string,
-  expectedScope: "staff" | "participant",
-): OccurrenceRegistrationCursor {
-  if (expectedScope === "participant")
-    return {
-      scope: "participant",
-      ...decodeRegistrationCursor(ctx, raw, "participant", true),
-    };
-  const message = "Invalid registration page cursor";
-  const obj = decodeJsonCursorObject(raw, "registration page cursor");
-  const keys = Object.keys(obj);
-  if (
-    keys.length < 4 ||
-    keys.length > 5 ||
-    keys.some((key) => !STAFF_CURSOR_KEYS.has(key)) ||
-    obj.scope !== "staff" ||
-    !isRegistrationStatus(obj.status)
-  )
-    fail(message);
-  const creationTime = decodeLegacyCursorTimeFields(obj, message);
-  const rawId = obj.id;
-  if (typeof rawId !== "string" || rawId.length === 0) fail(message);
-  const id = normalizeCursorId(
-    rawId,
-    message,
-    typeof ctx.db.normalizeId === "function"
-      ? (value) => ctx.db.normalizeId("registrations", value)
-      : undefined,
-  );
-  return {
-    scope: "staff",
-    status: obj.status,
-    creationTime,
-    id,
-  };
-}
-function encodeOccurrenceRegistrationCursor(
-  registration: Doc<"registrations">,
-  scope: "staff" | "participant",
-) {
-  if (scope === "staff")
-    return JSON.stringify({
-      scope: "staff",
-      status: registration.status,
-      ...encodeCursorTimeFields(registration._creationTime),
-      id: registration._id,
-    });
-  return encodeRegistrationCursor(registration, "participant");
-}
-function decodeParticipantRegistrationCursor(ctx: ReadCtx, raw: string) {
-  return participantRegistrationCursor.decodeScoped(raw, "myRegistrations", {
-    normalizeId: registrationNormalizer(ctx),
-    allowLegacyRawTime: true,
-  });
-}
-export interface ListRegistrationsForOccurrencePageArgs {
-  organizationId: Id<"organizations">;
-  occurrenceId: Id<"occurrences">;
-  viewerProfileId: Id<"userProfile">;
-  viewerIsStaff: boolean;
-  limit?: number;
-  cursor?: string;
-}
-
-export async function listRegistrationsForOccurrencePage(
-  ctx: ReadCtx,
-  args: ListRegistrationsForOccurrencePageArgs,
+  args: {
+    organizationId: Id<"organizations">;
+    occurrenceId: Id<"occurrences">;
+    viewerProfileId: Id<"userProfile">;
+    viewerIsStaff: boolean;
+    limit?: number;
+  },
 ) {
   const limit = resolveScanLimit(args.limit, MAX_LIST_SCAN);
-  const scope = args.viewerIsStaff ? "staff" : "participant";
-  const cursor =
-    args.cursor !== undefined
-      ? decodeOccurrenceRegistrationCursor(ctx, args.cursor, scope)
-      : null;
   const occurrence = await loadOccurrenceInOrg(
     ctx,
     args.occurrenceId,
     args.organizationId,
   );
-  let raw: Array<Doc<"registrations">>;
-  if (!args.viewerIsStaff) {
-    const participantCursor =
-      cursor !== null && cursor.scope === "participant" ? cursor : null;
-    raw = await ctx.db
-      .query("registrations")
-      .withIndex("by_occurrence_participant", (q) => {
-        const base = q
-          .eq("occurrenceId", occurrence._id)
-          .eq("participantProfileId", args.viewerProfileId);
-        return participantCursor !== null
-          ? base.gte("_creationTime", participantCursor.creationTime)
-          : base;
-      })
-      .order("asc")
-      // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) =>
-        participantCursor === null
-          ? true
-          : timeIdTieBreakFilter(q, participantCursor, "asc"),
-      )
-      .take(limit + 1);
-  } else if (cursor === null || cursor.scope !== "staff") {
-    raw = await ctx.db
-      .query("registrations")
-      .withIndex("by_occurrence_status", (q) =>
-        q.eq("occurrenceId", occurrence._id),
-      )
-      .order("asc")
-      .take(limit + 1);
-  } else {
-    const staffCursor = cursor;
-    const sameStatus = await ctx.db
-      .query("registrations")
-      .withIndex("by_occurrence_status", (q) =>
-        q
-          .eq("occurrenceId", occurrence._id)
-          .eq("status", staffCursor.status)
-          .gte("_creationTime", staffCursor.creationTime),
-      )
-      .order("asc")
-      // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) => timeIdTieBreakFilter(q, staffCursor, "asc"))
-      .take(limit + 1);
-    if (sameStatus.length > limit) {
-      raw = sameStatus;
-    } else {
-      const remaining = Math.min(limit - sameStatus.length, MAX_LIST_SCAN);
-      const laterStatuses = await ctx.db
+  const raw = !args.viewerIsStaff
+    ? await ctx.db
         .query("registrations")
-        .withIndex("by_occurrence_status", (q) =>
-          q.eq("occurrenceId", occurrence._id).gt("status", staffCursor.status),
+        .withIndex("by_occurrence_participant", (q) =>
+          q
+            .eq("occurrenceId", occurrence._id)
+            .eq("participantProfileId", args.viewerProfileId),
         )
         .order("asc")
-        .take(remaining + 1);
-      raw = [...sameStatus, ...laterStatuses];
-    }
-  }
-  const page = toLookaheadRowsPage(raw, limit, (row) =>
-    encodeOccurrenceRegistrationCursor(row, scope),
-  );
+        .take(limit)
+    : await ctx.db
+        .query("registrations")
+        .withIndex("by_occurrence_status", (q) =>
+          q.eq("occurrenceId", occurrence._id),
+        )
+        .order("asc")
+        .take(limit);
   const items: Array<OccurrenceRegistrationDto> = [];
-  for (const registration of page.rows) {
+  for (const registration of raw) {
     const participant = await getProfileById(
       ctx,
       registration.participantProfileId,
@@ -1275,118 +1056,7 @@ export async function listRegistrationsForOccurrencePage(
       ),
     );
   }
-  return {
-    items,
-    truncated: page.truncated,
-    hasMore: page.truncated,
-    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
-  };
-}
-export async function listRegistrationsForOccurrence(
-  ctx: ReadCtx,
-  args: {
-    organizationId: Id<"organizations">;
-    occurrenceId: Id<"occurrences">;
-    viewerProfileId: Id<"userProfile">;
-    viewerIsStaff: boolean;
-    limit?: number;
-  },
-) {
-  const page = await listRegistrationsForOccurrencePage(ctx, args);
-  return [...page.items].sort(compareByCreationAsc);
-}
-export interface GetMyRegistrationsPageArgs {
-  organizationId: Id<"organizations">;
-  participantProfileId: Id<"userProfile">;
-  limit?: number;
-  cursor?: string;
-}
-
-const MY_REGISTRATIONS_LOOKAHEAD_BATCH = 64;
-const MY_REGISTRATIONS_PROBE_LIMIT = 32;
-async function queryParticipantRegistrationBatch(
-  ctx: ReadCtx,
-  participantProfileId: Id<"userProfile">,
-  cursor: TimeIdCursor<Id<"registrations">> | null,
-  batchSize: number,
-) {
-  return await ctx.db
-    .query("registrations")
-    .withIndex("by_participant", (q) => {
-      const base = q.eq("participantProfileId", participantProfileId);
-      return cursor !== null
-        ? base.lte("_creationTime", cursor.creationTime)
-        : base;
-    })
-    .order("desc")
-    // eslint-disable-next-line @convex-dev/no-filter-in-query
-    .filter((q) =>
-      cursor === null ? true : timeIdTieBreakFilter(q, cursor, "desc"),
-    )
-    .take(batchSize);
-}
-export async function getMyRegistrationsPage(
-  ctx: ReadCtx,
-  args: GetMyRegistrationsPageArgs,
-) {
-  const limit = resolveScanLimit(args.limit, MAX_LIST_SCAN);
-  const initialCursor =
-    args.cursor !== undefined
-      ? decodeParticipantRegistrationCursor(ctx, args.cursor)
-      : null;
-  const occurrenceByRegistration = new Map<
-    Id<"registrations">,
-    Doc<"occurrences">
-  >();
-  const resolveMatchingOccurrence = async (
-    registration: Doc<"registrations">,
-  ): Promise<Doc<"occurrences"> | null> => {
-    const cached = occurrenceByRegistration.get(registration._id);
-    if (cached !== undefined) return cached;
-    if (registration.organizationId !== args.organizationId) return null;
-    const occurrence = await ctx.db.get(
-      "occurrences",
-      registration.occurrenceId,
-    );
-    if (!occurrence || occurrence.organizationId !== args.organizationId)
-      return null;
-    occurrenceByRegistration.set(registration._id, occurrence);
-    return occurrence;
-  };
-  const page = await collectFilteredKeysetPage<
-    Doc<"registrations">,
-    MyRegistrationDto,
-    TimeIdCursor<Id<"registrations">>
-  >({
-    initialCursor,
-    limit,
-    maxScan: MAX_LIST_SCAN,
-    batchSize: MY_REGISTRATIONS_LOOKAHEAD_BATCH,
-    probeLimit: MY_REGISTRATIONS_PROBE_LIMIT,
-    fetchBatch: (cursor, take) =>
-      queryParticipantRegistrationBatch(
-        ctx,
-        args.participantProfileId,
-        cursor,
-        take,
-      ),
-    predicate: async (registration) =>
-      (await resolveMatchingOccurrence(registration)) !== null,
-    map: async (registration) => {
-      const occurrence = await resolveMatchingOccurrence(registration);
-      if (!occurrence) fail("Occurrence not found in this organization");
-      const eventType = await ctx.db.get("eventTypes", occurrence.eventTypeId);
-      return buildMyRegistrationDto(
-        registration,
-        occurrence,
-        eventType?.name ?? "Unknown event",
-      );
-    },
-    encodeCursor: (registration) =>
-      participantRegistrationCursor.encode(registration, "myRegistrations"),
-  });
-  page.items.sort(compareByCreationDesc);
-  return page;
+  return items.sort(compareByCreationAsc);
 }
 export async function getMyRegistrations(
   ctx: ReadCtx,
@@ -1396,8 +1066,59 @@ export async function getMyRegistrations(
     limit?: number;
   },
 ) {
-  const page = await getMyRegistrationsPage(ctx, args);
-  return page.items;
+  const limit = resolveScanLimit(args.limit, MAX_LIST_SCAN);
+  const occurrenceByRegistration = new Map<
+    Id<"registrations">,
+    Doc<"occurrences"> | null
+  >();
+  const resolveMatchingOccurrence = async (
+    registration: Doc<"registrations">,
+  ): Promise<Doc<"occurrences"> | null> => {
+    if (occurrenceByRegistration.has(registration._id)) {
+      return occurrenceByRegistration.get(registration._id) ?? null;
+    }
+    let matched: Doc<"occurrences"> | null = null;
+    if (registration.organizationId === args.organizationId) {
+      const occurrence = await ctx.db.get(
+        "occurrences",
+        registration.occurrenceId,
+      );
+      if (occurrence && occurrence.organizationId === args.organizationId) {
+        matched = occurrence;
+      }
+    }
+    occurrenceByRegistration.set(registration._id, matched);
+    return matched;
+  };
+  const page = await stream(ctx.db, schema)
+    .query("registrations")
+    .withIndex("by_participant", (q) =>
+      q.eq("participantProfileId", args.participantProfileId),
+    )
+    .order("desc")
+    .filterWith(
+      async (registration) =>
+        (await resolveMatchingOccurrence(registration)) !== null,
+    )
+    .paginate({
+      numItems: limit,
+      cursor: null,
+      maximumRowsRead: MAX_LIST_SCAN,
+    });
+  const items: Array<MyRegistrationDto> = [];
+  for (const registration of page.page) {
+    const occurrence = await resolveMatchingOccurrence(registration);
+    if (!occurrence) fail("Occurrence not found in this organization");
+    const eventType = await ctx.db.get("eventTypes", occurrence.eventTypeId);
+    items.push(
+      buildMyRegistrationDto(
+        registration,
+        occurrence,
+        eventType?.name ?? "Unknown event",
+      ),
+    );
+  }
+  return items.sort(compareByCreationDesc);
 }
 const ATTENDEE_CSV_COLUMNS = [
   "registrationId",

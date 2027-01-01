@@ -208,6 +208,7 @@ const listFb = (
   actor.query(api.events.feedback.listFeedback, {
     organizationId: orgId,
     occurrenceId,
+    paginationOpts: { numItems: 100, cursor: null },
   });
 
 const pubOrg = (ctx: TestSetup, orgSlug: string) =>
@@ -1618,14 +1619,13 @@ describe("Phase 5 feedback surveys", () => {
     const listed = await listFb(ctx.tMaker, orgId, occurrence._id);
     expect(listed).toMatchObject({
       summary: { count: 2, averageRating: 4.5, truncated: false },
-      truncated: false,
-      hasMore: false,
+      isDone: true,
     });
-    expect(listed.rows).toHaveLength(2);
-    const harleyRow = listed.rows.find((r) => r.participantName === "Harley");
+    expect(listed.page).toHaveLength(2);
+    const harleyRow = listed.page.find((r) => r.participantName === "Harley");
     expect(harleyRow).toMatchObject({ rating: 5, comment: "Great workshop" });
     expect(typeof harleyRow?.createdAt).toBe("number");
-    for (const row of listed.rows) {
+    for (const row of listed.page) {
       expect(Object.keys(row).sort()).toEqual(
         ["_id", "participantName", "rating", "comment", "createdAt"].sort(),
       );
@@ -1644,11 +1644,12 @@ describe("Phase 5 feedback surveys", () => {
       name: "No Feedback",
       capacity: 5,
     });
-    expect(await listFb(ctx.tMaker, orgId, emptyEvent.occurrence._id)).toEqual({
-      rows: [],
+    expect(
+      await listFb(ctx.tMaker, orgId, emptyEvent.occurrence._id),
+    ).toMatchObject({
+      page: [],
       summary: { count: 0, averageRating: null, truncated: false },
-      truncated: false,
-      hasMore: false,
+      isDone: true,
     });
 
     expect(

@@ -30,16 +30,12 @@ import {
   compareStrings,
   MAX_DATE_MS,
   resolveScanLimit,
+  sliceLookaheadPage,
 } from "../../lib/invariants";
 import {
   isModerationVisible,
   type ModerationStatus,
 } from "../../lib/moderationState";
-import {
-  createScopedTimeIdCursorCodec,
-  timeIdTieBreakFilter,
-  toLookaheadRowsPage,
-} from "../../lib/pagination";
 import { cancelOccurrenceRecord } from "./occurrences";
 import { countSeatHolding, recountAndPromote } from "./registrations";
 
@@ -67,9 +63,6 @@ export const MAX_EVENT_TYPE_SCAN = 500;
 export const MAX_EVENT_TYPE_LINK_SCAN = 1000;
 export const MAX_EVENT_TYPE_PRICE_BOOK_REF_SCAN = 500;
 const MAX_ARCHIVE_SCAN = 2000;
-const eventTypeCursor = createScopedTimeIdCursorCodec<"eventTypes">(
-  "event type page cursor",
-);
 type RecurrenceFreq = "daily" | "weekly" | "monthly" | "yearly";
 type RegistrationMode = "open" | "approval";
 type Availability = "available" | "unavailable";
@@ -90,9 +83,6 @@ export type EventTypePriceBookDto = PriceBookHead &
   PriceBookMeta & { items: Doc<"priceItems">[] };
 
 export type ListEventTypesForViewerArgs = ViewerScope & { limit?: number };
-export type ListEventTypesForViewerPageArgs = ListEventTypesForViewerArgs & {
-  cursor?: string;
-};
 
 export type GetEventTypeForViewerArgs = ViewerScope & {
   eventTypeId: Id<"eventTypes">;
@@ -540,7 +530,7 @@ async function listLookaheadDocs<T>(
   fetch: (take: number) => Promise<T[]>,
 ) {
   const limit = resolveScanLimit(limitInput, max);
-  return toLookaheadRowsPage(await fetch(limit + 1), limit);
+  return sliceLookaheadPage(await fetch(limit + 1), limit);
 }
 export interface ListEventTypeDocsForOrgByStatusArgs {
   organizationId: Id<"organizations">;
@@ -590,17 +580,7 @@ export async function listEventTypeDocsByOrgStatusVisibility(
     ctx,
     args,
   );
-  return toLookaheadRowsPage(raw, limit);
-}
-export async function listEventTypeDocsByOrgStatusVisibilityPage(
-  ctx: DbCtx,
-  args: ListEventTypeDocsByOrgStatusVisibilityArgs,
-) {
-  const { raw, limit } = await scanEventTypeDocsByOrgStatusVisibility(
-    ctx,
-    args,
-  );
-  return { rows: raw, truncated: raw.length > limit };
+  return sliceLookaheadPage(raw, limit);
 }
 export async function getEventTypeBySlugRaw(
   ctx: DbCtx,
@@ -756,46 +736,34 @@ export async function clearEventTypeModerationTaskReference(
   });
   return true;
 }
-async function listCleanEventTypeVisibilityPage(
+async function loadCleanEventTypeVisibilityRows(
   ctx: DbCtx,
   args: {
     organizationId: Id<"organizations">;
     visibility: "public" | "unlisted";
-    cursor: ReturnType<typeof eventTypeCursor.decode> | null;
     limit: number;
   },
 ) {
-  const limit = resolveScanLimit(args.limit, MAX_EVENT_TYPE_SCAN);
-  const cursor = args.cursor;
-  const base = ctx.db
+  return await ctx.db
     .query("eventTypes")
-    .withIndex("by_org_status_visibility_moderation", (q) => {
-      const indexed = q
+    .withIndex("by_org_status_visibility_moderation", (q) =>
+      q
         .eq("organizationId", args.organizationId)
         .eq("status", "active")
         .eq("visibility", args.visibility)
-        .eq("moderationStatus", "clean");
-      return cursor !== null
-        ? indexed.gte("_creationTime", cursor.creationTime)
-        : indexed;
-    });
-  return await base
-    .order("asc")
-    // eslint-disable-next-line @convex-dev/no-filter-in-query
-    .filter((q) =>
-      cursor === null ? true : timeIdTieBreakFilter(q, cursor, "asc"),
+        .eq("moderationStatus", "clean"),
     )
-    .take(limit + 1);
+    .order("asc")
+    .take(args.limit + 1);
 }
 export async function listCleanActivePublicEventTypeDocs(
   ctx: DbCtx,
   args: { organizationId: Id<"organizations">; limit?: number },
 ) {
   const limit = resolveScanLimit(args.limit, MAX_EVENT_TYPE_SCAN);
-  const raw = await listCleanEventTypeVisibilityPage(ctx, {
+  const raw = await loadCleanEventTypeVisibilityRows(ctx, {
     organizationId: args.organizationId,
     visibility: "public",
-    cursor: null,
     limit,
   });
   return { rows: raw, truncated: raw.length > limit };
@@ -811,50 +779,30 @@ function stripViewerEventType(
   const stripped = stripEventTypeStorageIds(eventType);
   return viewerIsStaff ? stripped : stripModerationMetadata(stripped);
 }
-export async function listEventTypesForViewerPage(
+export async function listEventTypesForViewer(
   ctx: DbCtx,
-  args: ListEventTypesForViewerPageArgs,
+  args: ListEventTypesForViewerArgs,
 ) {
   const limit = resolveScanLimit(args.limit, MAX_EVENT_TYPE_SCAN);
-  const cursor =
-    args.cursor !== undefined ? eventTypeCursor.decode(args.cursor) : null;
   if (args.viewerIsStaff) {
-    const query = ctx.db.query("eventTypes").withIndex("by_org_status", (q) => {
-      const base = q
-        .eq("organizationId", args.organizationId)
-        .eq("status", "active");
-      return cursor !== null
-        ? base.gte("_creationTime", cursor.creationTime)
-        : base;
-    });
-    const raw = await query
-      .order("asc")
-      // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) =>
-        cursor === null ? true : timeIdTieBreakFilter(q, cursor, "asc"),
+    const rows = await ctx.db
+      .query("eventTypes")
+      .withIndex("by_org_status", (q) =>
+        q.eq("organizationId", args.organizationId).eq("status", "active"),
       )
-      .take(limit + 1);
-    const page = toLookaheadRowsPage(raw, limit, (row) =>
-      eventTypeCursor.encode(row),
-    );
-    return {
-      items: page.rows.map((row) => stripEventTypeStorageIds(row)),
-      truncated: page.truncated,
-      hasMore: page.truncated,
-      ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
-    };
+      .order("asc")
+      .take(limit);
+    return rows.map((row) => stripEventTypeStorageIds(row));
   }
   const [publicRows, unlistedRows] = await Promise.all([
-    listCleanEventTypeVisibilityPage(ctx, {
+    loadCleanEventTypeVisibilityRows(ctx, {
       organizationId: args.organizationId,
       visibility: "public",
-      cursor,
       limit,
     }),
-    listCleanEventTypeVisibilityPage(ctx, {
+    loadCleanEventTypeVisibilityRows(ctx, {
       organizationId: args.organizationId,
       visibility: "unlisted",
-      cursor,
       limit,
     }),
   ]);
@@ -862,7 +810,7 @@ export async function listEventTypesForViewerPage(
   let publicIdx = 0;
   let unlistedIdx = 0;
   while (
-    merged.length <= limit &&
+    merged.length < limit &&
     (publicIdx < publicRows.length || unlistedIdx < unlistedRows.length)
   ) {
     const publicRow = publicRows[publicIdx];
@@ -882,22 +830,7 @@ export async function listEventTypesForViewerPage(
     if (chosen !== undefined && isModerationVisible(chosen.moderationStatus))
       merged.push(chosen);
   }
-  const page = toLookaheadRowsPage(merged, limit, (row) =>
-    eventTypeCursor.encode(row),
-  );
-  return {
-    items: page.rows.map((row) => stripViewerEventType(row, false)),
-    truncated: page.truncated,
-    hasMore: page.truncated,
-    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
-  };
-}
-export async function listEventTypesForViewer(
-  ctx: DbCtx,
-  args: ListEventTypesForViewerArgs,
-) {
-  const page = await listEventTypesForViewerPage(ctx, args);
-  return page.items;
+  return merged.map((row) => stripViewerEventType(row, false));
 }
 export async function getEventTypeForViewer(
   ctx: DbCtx,

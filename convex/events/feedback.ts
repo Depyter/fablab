@@ -1,3 +1,4 @@
+import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
 import {
   authzMutation,
@@ -31,8 +32,7 @@ export const submitFeedback = authzMutation({
 export const listFeedback = authzQuery({
   args: {
     occurrenceId: v.id("occurrences"),
-    limit: v.optional(v.number()),
-    cursor: v.optional(v.string()),
+    paginationOpts: paginationOptsValidator,
     includeSummary: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
@@ -41,8 +41,7 @@ export const listFeedback = authzQuery({
     return await listFeedbackForOccurrence(ctx, {
       organizationId: org._id,
       occurrenceId: args.occurrenceId,
-      limit: args.limit,
-      cursor: args.cursor,
+      paginationOpts: args.paginationOpts,
       includeSummary: args.includeSummary,
     });
   },

@@ -3,11 +3,8 @@ import type { Id } from "../convex/_generated/dataModel";
 import type { MutationCtx } from "../convex/_generated/server";
 import { listMaterialsForViewer } from "../convex/catalog/service/materials";
 import { listResources } from "../convex/catalog/service/resources";
-import {
-  listEventTypesForViewer,
-  listEventTypesForViewerPage,
-} from "../convex/events/service/eventTypes";
-import { collectAllPages, insertOrg } from "./fixtures";
+import { listEventTypesForViewer } from "../convex/events/service/eventTypes";
+import { insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 
 describe("visible catalog & event-type list pagination and isolation", () => {
@@ -246,16 +243,6 @@ describe("visible catalog & event-type list pagination and isolation", () => {
       );
       return { visibleOrdered, totalActive: 36 };
     });
-    const page = (viewerIsStaff: boolean, limit: number, cursor?: string) =>
-      ctx.t.run((c) =>
-        listEventTypesForViewerPage(c, {
-          organizationId: org,
-          viewerIsStaff,
-          limit,
-          ...(cursor !== undefined ? { cursor } : {}),
-        }),
-      );
-
     // Non-staff gets exact creation order across public + unlisted buckets.
     const nonStaffAll = await ctx.t.run((c) =>
       listEventTypesForViewer(c, {
@@ -266,46 +253,37 @@ describe("visible catalog & event-type list pagination and isolation", () => {
     expect(nonStaffAll.map((row) => row._id)).toEqual(seeded.visibleOrdered);
     expect(nonStaffAll[0]).not.toHaveProperty("moderationStatus");
 
-    // Exact cap => truncated: false; cap-1 => truncated: true.
-    const nonStaffExact = await page(false, 5);
-    expect(nonStaffExact.items.map((r) => r._id)).toEqual(
-      seeded.visibleOrdered,
+    const nonStaffLimited = await ctx.t.run((c) =>
+      listEventTypesForViewer(c, {
+        organizationId: org,
+        viewerIsStaff: false,
+        limit: 4,
+      }),
     );
-    expect(nonStaffExact.truncated).toBe(false);
-
-    const nonStaffCut = await page(false, 4);
-    expect(nonStaffCut.items.map((r) => r._id)).toEqual(
+    expect(nonStaffLimited.map((r) => r._id)).toEqual(
       seeded.visibleOrdered.slice(0, 4),
     );
-    expect(nonStaffCut.truncated).toBe(true);
-    expect(nonStaffCut.nextCursor).toBeDefined();
 
-    // Multi-page cursor traversal preserves exact public+unlisted merge order.
-    const nonStaffPaged = await collectAllPages((cursor) =>
-      page(false, 2, cursor),
+    // Staff sees private + pending + clean within the limit.
+    const staffAll = await ctx.t.run((c) =>
+      listEventTypesForViewer(c, {
+        organizationId: org,
+        viewerIsStaff: true,
+        limit: seeded.totalActive,
+      }),
     );
-    expect(nonStaffPaged.pageCount).toBe(3);
-    expect(nonStaffPaged.items.map((r) => r._id)).toEqual(
-      seeded.visibleOrdered,
-    );
+    expect(staffAll).toHaveLength(seeded.totalActive);
+    expect(staffAll.some((r) => r.visibility === "private")).toBe(true);
+    expect(staffAll.some((r) => r.moderationStatus === "pending")).toBe(true);
 
-    // Staff sees private + pending + clean with honest truncation and pagination.
-    const staffExact = await page(true, seeded.totalActive);
-    expect(staffExact.items).toHaveLength(seeded.totalActive);
-    expect(staffExact.truncated).toBe(false);
-    expect(staffExact.items.some((r) => r.visibility === "private")).toBe(true);
-    expect(staffExact.items.some((r) => r.moderationStatus === "pending")).toBe(
-      true,
+    const staffLimited = await ctx.t.run((c) =>
+      listEventTypesForViewer(c, {
+        organizationId: org,
+        viewerIsStaff: true,
+        limit: 10,
+      }),
     );
-
-    const staffPaged = await collectAllPages((cursor) =>
-      page(true, 10, cursor),
-    );
-    expect(staffPaged.pageCount).toBe(4);
-    expect(staffPaged.items).toHaveLength(seeded.totalActive);
-    expect(new Set(staffPaged.items.map((r) => r._id)).size).toBe(
-      seeded.totalActive,
-    );
+    expect(staffLimited).toHaveLength(10);
   });
 
   test("default 500-row cap reports truncated=false at 500 and truncated=true at 501 across materials, resources, and event types", async () => {
@@ -377,11 +355,11 @@ describe("visible catalog & event-type list pagination and isolation", () => {
         organizationId: org,
         viewerIsStaff: true,
       }),
-      eventTypesNonStaff: await listEventTypesForViewerPage(c, {
+      eventTypesNonStaff: await listEventTypesForViewer(c, {
         organizationId: org,
         viewerIsStaff: false,
       }),
-      eventTypesStaff: await listEventTypesForViewerPage(c, {
+      eventTypesStaff: await listEventTypesForViewer(c, {
         organizationId: org,
         viewerIsStaff: true,
       }),
@@ -391,52 +369,22 @@ describe("visible catalog & event-type list pagination and isolation", () => {
     expect(at500.materialsStaff).toHaveLength(500);
     expect(at500.resourcesNonStaff).toHaveLength(500);
     expect(at500.resourcesStaff).toHaveLength(500);
-    for (const page of [at500.eventTypesNonStaff, at500.eventTypesStaff]) {
-      expect(page.items).toHaveLength(500);
-      expect(page.truncated).toBe(false);
-      expect(page.hasMore).toBe(false);
-      expect(page.nextCursor).toBeUndefined();
-    }
+    expect(at500.eventTypesNonStaff).toHaveLength(500);
+    expect(at500.eventTypesStaff).toHaveLength(500);
 
     // Insert 501st row for each entity -> default caps stay bounded.
-    const eventTypeId = await ctx.t.run(async (c) => {
+    const at501 = await ctx.t.run(async (c) => {
       await insertMaterial(c, 500);
       await insertResource(c, 500);
-      return await insertEventType(c, 500, "public");
-    });
-    const at501 = await ctx.t.run(async (c) => {
-      const {
-        materialsNonStaff,
-        materialsStaff,
-        resourcesNonStaff,
-        resourcesStaff,
-        eventTypesNonStaff: evt1,
-      } = await listAll(c);
-      return {
-        materialsNonStaff,
-        materialsStaff,
-        resourcesNonStaff,
-        resourcesStaff,
-        evt1,
-        evt2: evt1?.nextCursor
-          ? await listEventTypesForViewerPage(c, {
-              organizationId: org,
-              viewerIsStaff: false,
-              cursor: evt1.nextCursor,
-            })
-          : null,
-      };
+      await insertEventType(c, 500, "public");
+      return await listAll(c);
     });
 
     expect(at501.materialsNonStaff).toHaveLength(500);
     expect(at501.materialsStaff).toHaveLength(500);
     expect(at501.resourcesNonStaff).toHaveLength(500);
     expect(at501.resourcesStaff).toHaveLength(500);
-
-    expect(at501.evt1.items).toHaveLength(500);
-    expect(at501.evt1.truncated).toBe(true);
-    expect(at501.evt1.hasMore).toBe(true);
-    expect(at501.evt2?.items.map((r) => r._id)).toEqual([eventTypeId]);
-    expect(at501.evt2?.truncated).toBe(false);
+    expect(at501.eventTypesNonStaff).toHaveLength(500);
+    expect(at501.eventTypesStaff).toHaveLength(500);
   }, 30_000);
 });

@@ -1,7 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
-import { listOccurrenceDocsByOrgWindow } from "../convex/events/service/occurrences";
 import { checkInCodeFor } from "../shared/checkin";
 import {
   addMember,
@@ -594,59 +593,6 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
     ).toBeNull();
     await flushScheduledFunctions(ctx.t);
   }, 30_000);
-
-  test("descending occurrence cursor is clamped to rangeEndExclusive and out-of-Date-range cursors are rejected", async () => {
-    const ctx = await setupUsers();
-    const organizationId = await createOrg(ctx, "Descending Cursor Lab");
-    const eventTypeId = await createEventType(ctx, organizationId, {
-      name: "Descending Cursor Workshop",
-      slug: "descending-cursor-workshop",
-      capacity: 10,
-    });
-    const base = nextMonday9am();
-    const occurrenceIds: Array<Id<"occurrences">> = [];
-    for (const offset of [0, 1000, 2000, 3000])
-      occurrenceIds.push(
-        await makeOccurrence(ctx, organizationId, eventTypeId, base + offset),
-      );
-    const firstId = occurrenceIds[0];
-    if (!firstId) throw new Error("occurrence missing");
-    const cursor = JSON.stringify({
-      startsAt: base + 4000,
-      creationTime: 0,
-      id: firstId,
-    });
-    for (const status of [undefined, "scheduled"] as const) {
-      const page = await ctx.t.run((c) =>
-        listOccurrenceDocsByOrgWindow(c, {
-          organizationId,
-          ...(status !== undefined ? { status } : {}),
-          rangeStart: base,
-          rangeEndExclusive: base + 3000,
-          order: "desc",
-          cursor,
-        }),
-      );
-      expect(page.rows.map((r) => r.startsAt)).toEqual([
-        base + 2000,
-        base + 1000,
-        base,
-      ]);
-    }
-    await expect(
-      ctx.t.run((c) =>
-        listOccurrenceDocsByOrgWindow(c, {
-          organizationId,
-          order: "desc",
-          cursor: JSON.stringify({
-            startsAt: 8_640_000_000_000_001,
-            creationTime: 0,
-            id: firstId,
-          }),
-        }),
-      ),
-    ).rejects.toThrow(/Invalid occurrence page cursor/);
-  });
 
   test("checkInByCode fails closed on colliding codes and trims valid codes", async () => {
     const ctx = await setupUsers();
