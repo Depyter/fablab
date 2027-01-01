@@ -14,7 +14,6 @@ import {
   ModerationRequestError,
   moderateInputs,
 } from "../../lib/providers/openai";
-import { wakeBookingModerationEffects } from "../../outbox/service";
 import { MODERATION_LIMITS } from "./limits";
 import {
   sanitizeModerationErrorMessage,
@@ -685,7 +684,14 @@ export async function onModerationComplete(
     );
   }
   if (task.targetType === "booking" && status === "clean") {
-    await wakeBookingModerationEffects(ctx, { bookingId: task.targetId });
+    const bookingId = ctx.db.normalizeId("bookings", task.targetId);
+    if (bookingId) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.bookings.effects.onBookingCreated,
+        { bookingId },
+      );
+    }
   }
 }
 

@@ -214,9 +214,6 @@ const orgNotifs = (ctx: TestSetup, org: OrgId) =>
       .collect(),
   );
 
-const processOutbox = (ctx: TestSetup, now: number) =>
-  ctx.t.action(internal.bookings.outbox.processDomainEvents, { now });
-
 const approve = (ctx: TestSetup, org: OrgId, bookingId: Id<"bookings">) =>
   ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
     organizationId: org,
@@ -789,7 +786,7 @@ describe("Phase 6 reporting exports", () => {
       averageFeedbackRating: 4.5,
       notificationsByStatus: {
         pending: 0,
-        sent: 0,
+        sent: 7,
         deadLetter: 0,
         cancelled: 0,
       },
@@ -1108,20 +1105,13 @@ describe("Phase 6 webhooks", () => {
       eventTypeId,
       "Fanout booking",
     );
-    const bookingEvent = await ctx.t.run(async (c) => {
-      const ev = (
-        await c.db
-          .query("domainEvents")
-          .withIndex("by_org", (q) => q.eq("organizationId", org))
-          .collect()
-      ).find((e) => e.eventType === "booking.created" && e.aggregateId === bId);
-      if (!ev) throw new Error("booking.created event missing");
-      return ev;
-    });
-    const eventNow = Date.now() + 60_000;
-    expect(await processOutbox(ctx, eventNow)).toMatchObject({
-      processed: 1,
-      failed: 0,
+    await flushScheduledFunctions(ctx.t);
+    const expectedEventId = `booking-created:${bId}`;
+    const bookingPayload = JSON.stringify({
+      bookingId: bId,
+      kind: "event",
+      totalCents: 10_000,
+      registrationStatus: null,
     });
 
     const afterCreate = await orgDeliveries(ctx, org);
@@ -1132,12 +1122,11 @@ describe("Phase 6 webhooks", () => {
     for (const d of afterCreate) {
       expect(d).toMatchObject({
         organizationId: org,
-        eventId: String(bookingEvent._id),
+        eventId: expectedEventId,
         eventType: "booking.created",
-        payload: bookingEvent.payload,
+        payload: bookingPayload,
         status: "pending",
         attempts: 0,
-        nextAttemptAt: eventNow,
       });
     }
     expect(
@@ -1147,21 +1136,14 @@ describe("Phase 6 webhooks", () => {
     ).toBe(false);
     expect(await orgDeliveries(ctx, otherOrg)).toHaveLength(0);
 
-    await patchDoc(ctx, "domainEvents", bookingEvent._id, {
-      consumedAt: 0,
-      nextAttemptAt: 0,
-    });
-    expect(await processOutbox(ctx, eventNow + 1000)).toMatchObject({
-      processed: 1,
-      failed: 0,
+    // Re-running the effect is idempotent: no duplicate webhook deliveries.
+    await ctx.t.mutation(internal.bookings.effects.onBookingCreated, {
+      bookingId: bId,
     });
     expect(await orgDeliveries(ctx, org)).toHaveLength(2);
 
     await pay(ctx.tMaker, org, bId, 5000, "cash", "wh-pay-1");
-    expect(await processOutbox(ctx, eventNow + 2000)).toMatchObject({
-      processed: 1,
-      failed: 0,
-    });
+    await flushScheduledFunctions(ctx.t);
     const allDelivs = await orgDeliveries(ctx, org);
     expect(allDelivs).toHaveLength(4);
     expect(allDelivs.filter((d) => d.endpointId === allId)).toHaveLength(2);
@@ -1250,8 +1232,8 @@ describe("Phase 6 webhooks", () => {
       };
       expect(envelope).toMatchObject({
         eventType: "booking.created",
-        eventId: String(bookingEvent._id),
-        data: JSON.parse(bookingEvent.payload),
+        eventId: expectedEventId,
+        data: JSON.parse(bookingPayload),
       });
       expect(envelope.deliveryId).toBe(matchBooking._id);
       expect(call.headers.get("x-fablab-event-id")).toBe(envelope.eventId);
@@ -1440,19 +1422,15 @@ describe("Phase 6 provider payments (payment intents)", () => {
       status: "paid",
       totalPaidCents: 10_000,
     });
-    const payEvents = await ctx.t.run(async (c) =>
-      (
-        await c.db
-          .query("domainEvents")
-          .withIndex("by_org", (q) => q.eq("organizationId", org))
-          .collect()
-      ).filter((e) => e.eventType === "payment.recorded"),
+    await flushScheduledFunctions(ctx.t);
+    const payNotifications = await ctx.t.run((c) =>
+      c.db.query("notifications").collect(),
     );
-    expect(payEvents).toHaveLength(2);
-    expect(JSON.parse(payEvents[0]?.payload ?? "{}")).toMatchObject({
-      verified: true,
-      amountCents: 4000,
-    });
+    expect(
+      payNotifications.filter(
+        (n) => n.templateKey === "payment.recorded" && n.aggregateId === b1,
+      ),
+    ).toHaveLength(2);
 
     await throws(mi(ctx.tHarley, b1, 1, "stub"), /cannot receive payments/);
 
@@ -1870,47 +1848,6 @@ describe("Phase 6 review regression fixes", () => {
     await flushScheduledFunctions(ctx.t);
   });
 
-  test("outbox failure backoff uses prior attempt counts (30/60/120/240s)", async () => {
-    const ctx = await setupUsers();
-    const org = await setupOrg(ctx, "Outbox Backoff Lab");
-    const eventId = await ctx.t.run((c) =>
-      c.db.insert("domainEvents", {
-        organizationId: org,
-        aggregateType: "test",
-        aggregateId: "backoff",
-        eventType: "constructor",
-        payload: "{}",
-        consumedAt: 0,
-        attempts: 0,
-        nextAttemptAt: 0,
-      }),
-    );
-    let now = Date.now() + 10 * 60_000;
-    for (const [attempt, delay] of [
-      [1, 30_000],
-      [2, 60_000],
-      [3, 120_000],
-      [4, 240_000],
-    ] as const) {
-      expect(await processOutbox(ctx, now)).toMatchObject({
-        failed: 1,
-        deadLettered: 0,
-      });
-      const row = await getDoc(ctx, "domainEvents", eventId);
-      expect(row?.attempts).toBe(attempt);
-      expect(row?.nextAttemptAt).toBe(now + delay);
-      now = row?.nextAttemptAt ?? now;
-    }
-    expect(await processOutbox(ctx, now)).toMatchObject({
-      failed: 1,
-      deadLettered: 1,
-    });
-    expect(await getDoc(ctx, "domainEvents", eventId)).toMatchObject({
-      attempts: 5,
-      consumedAt: now,
-    });
-  });
-
   test("announcements reject control chars, allow newline/tab, skip suspended members, cap recipients", async () => {
     const ctx = await setupUsers();
     const org = await setupOrg(ctx, "Announcement Bounds Lab");
@@ -1997,7 +1934,7 @@ describe("Phase 6 review regression fixes", () => {
     );
     await bookTicket(ctx.tHarley, org, eventTypeId, "Safety booking");
     const eventNow = Date.now() + 60_000;
-    await processOutbox(ctx, eventNow);
+    await flushScheduledFunctions(ctx.t);
     const dId = (await orgDeliveries(ctx, org))[0]?._id;
     if (!dId) throw new Error("delivery missing");
     const getD = () => getDoc(ctx, "webhookDeliveries", dId);

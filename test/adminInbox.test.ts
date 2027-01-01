@@ -104,34 +104,6 @@ const addIntent = (
     }),
   );
 
-const addDomainEvent = (
-  ctx: TestSetup,
-  organizationId: Id<"organizations">,
-  args: {
-    eventType: string;
-    aggregateId?: string;
-    consumedAt: number;
-    attempts: number;
-    lastError?: string;
-    deadLetteredAt?: number;
-  },
-) =>
-  ctx.t.run((c) =>
-    c.db.insert("domainEvents", {
-      organizationId,
-      aggregateType: "booking",
-      aggregateId: args.aggregateId ?? args.eventType,
-      eventType: args.eventType,
-      payload: "{}",
-      consumedAt: args.consumedAt,
-      attempts: args.attempts,
-      ...(args.lastError !== undefined ? { lastError: args.lastError } : {}),
-      ...(args.deadLetteredAt !== undefined
-        ? { deadLetteredAt: args.deadLetteredAt }
-        : {}),
-    }),
-  );
-
 const addUntagged = (
   ctx: TestSetup,
   uploadedBy: Id<"userProfile">,
@@ -204,14 +176,6 @@ async function seedInboxRows(
     now + 5 * MINUTE_MS,
   );
   await addIntent(ctx, orgId, bookingId, org.eve.id, now + 60 * MINUTE_MS);
-  await addDomainEvent(ctx, orgId, {
-    eventType: "booking.created",
-    aggregateId: String(bookingId),
-    consumedAt: now,
-    attempts: 5,
-    lastError: "boom",
-    deadLetteredAt: now,
-  });
   await ctx.t.run(async (c) => {
     const endpointId = await c.db.insert("webhookEndpoints", {
       organizationId: orgId,
@@ -306,10 +270,6 @@ describe("admin inbox (getStaffInbox)", () => {
       provider: "stub",
     });
 
-    expect(inbox.deliveryFailures.domainEvents.count).toBeGreaterThanOrEqual(1);
-    expect(inbox.deliveryFailures.domainEvents.recent[0]?.eventType).toBe(
-      "booking.created",
-    );
     expect(inbox.deliveryFailures.webhooks.count).toBeGreaterThanOrEqual(1);
     expect(inbox.deliveryFailures.notifications.count).toBe(1);
 
@@ -320,62 +280,6 @@ describe("admin inbox (getStaffInbox)", () => {
     expect(inbox.filesAttention.countsCapped).toBe(false);
     expect(inbox.deliveryFailures.countsCapped).toBe(false);
     expect(typeof inbox.generatedAt).toBe("number");
-  });
-
-  test("dead-lettered domain events use deadLetteredAt and exclude successful/pending events", async () => {
-    const ctx = await setupUsers();
-    const org = await setupInboxOrg(ctx);
-    const now = Date.now();
-    const orgId = org.organizationId;
-
-    const legacyDeadId = await addDomainEvent(ctx, orgId, {
-      eventType: "legacy.dead",
-      consumedAt: now,
-      attempts: 5,
-      lastError: "old dead letter",
-    });
-    const deadId = await addDomainEvent(ctx, orgId, {
-      eventType: "real.dead",
-      consumedAt: now,
-      attempts: 5,
-      lastError: "real dead letter",
-      deadLetteredAt: now,
-    });
-    await addDomainEvent(ctx, orgId, {
-      eventType: "booking.ok",
-      consumedAt: now,
-      attempts: 1,
-    });
-    await addDomainEvent(ctx, orgId, {
-      eventType: "booking.okAfterRetries",
-      consumedAt: now,
-      attempts: 5,
-    });
-    await addDomainEvent(ctx, orgId, {
-      eventType: "booking.retrying",
-      consumedAt: 0,
-      attempts: 4,
-      lastError: "retry later",
-    });
-
-    const inbox = await getInbox(org.dana.t, orgId);
-    expect(inbox.deliveryFailures.domainEvents.count).toBe(2);
-    const recentIds = inbox.deliveryFailures.domainEvents.recent.map(
-      (r) => r.eventId,
-    );
-    expect(recentIds).toContain(deadId);
-    expect(recentIds).toContain(legacyDeadId);
-    const recentTypes = inbox.deliveryFailures.domainEvents.recent.map(
-      (r) => r.eventType,
-    );
-    for (const excluded of [
-      "booking.ok",
-      "booking.okAfterRetries",
-      "booking.retrying",
-    ]) {
-      expect(recentTypes).not.toContain(excluded);
-    }
-    expect(inbox.deliveryFailures.domainEvents.recent[0]?.eventId).toBe(deadId);
   });
 
   test("member and unauthenticated callers are denied", async () => {

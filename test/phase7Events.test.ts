@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { api, internal } from "../convex/_generated/api";
+import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { zonedDayBounds } from "../shared/zonedTime";
 import {
@@ -14,7 +14,6 @@ import {
   profileIdBySubject,
   setupOrg,
   type TestActor,
-  type TestConvex,
   type TestSetup,
 } from "./fixtures";
 import { flushScheduledFunctions, setupUsers } from "./helper";
@@ -228,8 +227,9 @@ const book = (
     ...args,
   });
 
-const processOutbox = (ctx: TestSetup) =>
-  ctx.t.action(internal.bookings.outbox.processDomainEvents, {});
+const processOutbox = async (ctx: TestSetup) => {
+  await flushScheduledFunctions(ctx.t);
+};
 
 const allRows = <
   T extends
@@ -241,25 +241,6 @@ const allRows = <
   ctx: TestSetup,
   table: T,
 ) => ctx.t.run((c) => c.db.query(table).collect());
-
-const eventsFor = (
-  t: TestConvex,
-  orgId: Id<"organizations">,
-  eventType?: string,
-) =>
-  t.run(async (c) =>
-    (
-      await c.db
-        .query("domainEvents")
-        .withIndex("by_org", (q) => q.eq("organizationId", orgId))
-        .collect()
-    )
-      .filter((row) => eventType === undefined || row.eventType === eventType)
-      .map((row) => ({
-        ...row,
-        parsed: JSON.parse(row.payload) as Record<string, unknown>,
-      })),
-  );
 
 describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
   test("createOccurrence single mode: defaults, joins, resource/material validation, archive", async () => {
@@ -547,30 +528,7 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
       ).toBe(true);
     }
 
-    const rescheduleEvents = await eventsFor(
-      ctx.t,
-      orgId,
-      "occurrence.rescheduled",
-    );
-    expect(rescheduleEvents).toHaveLength(2);
-    expect(
-      rescheduleEvents.some(
-        (e) => (e.parsed.changed as string[] | undefined)?.[0] === "capacity",
-      ),
-    ).toBe(true);
-    const windowEvent = rescheduleEvents.find((e) =>
-      (e.parsed.changed as string[] | undefined)?.includes("startsAt"),
-    );
-    expect(windowEvent?.parsed).toMatchObject({
-      occurrenceId,
-      startsAt: newStart,
-      previousStartsAt: start,
-      changed: ["startsAt", "endsAt"],
-    });
-
-    const processed = await processOutbox(ctx);
-    expect(processed.failed).toBe(0);
-    expect(processed.processed).toBeGreaterThanOrEqual(1);
+    await processOutbox(ctx);
     const ownBooking = await ctx.tHarley.query(
       api.bookings.bookings.getBooking,
       { organizationId: orgId, bookingId: booking.bookingId },
@@ -856,28 +814,14 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
       )?.status,
     ).toBe("cancelled");
 
-    const eventsBeforeRepeat = await eventsFor(
-      ctx.t,
-      orgId,
-      "occurrence.cancelled",
-    );
+    const notificationsBeforeRepeat = (await allRows(ctx, "notifications"))
+      .length;
     await cancelOcc(ctx, orgId, target.occurrenceId);
-    expect(await eventsFor(ctx.t, orgId, "occurrence.cancelled")).toHaveLength(
-      eventsBeforeRepeat.length,
+    expect(await allRows(ctx, "notifications")).toHaveLength(
+      notificationsBeforeRepeat,
     );
 
-    const cancelledEvent = eventsBeforeRepeat.find(
-      (e) => e.aggregateId === target.occurrenceId,
-    );
-    if (!cancelledEvent) throw new Error("occurrence.cancelled missing");
-    expect(cancelledEvent.parsed).toMatchObject({
-      occurrenceId: target.occurrenceId,
-      eventTypeId,
-      actorProfileId: ctx.makerId,
-      notifyProfileIds: [dana.id],
-    });
-
-    expect((await processOutbox(ctx)).failed).toBe(0);
+    await processOutbox(ctx);
     const linkedAfter = await ctx.t.run((c) =>
       c.db.get("bookings", linkedBooking.bookingId),
     );
@@ -1593,11 +1537,6 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
     expect(cleanAfter.eventType?.status).toBe("archived");
     expect(cleanAfter.occurrence?.status).toBe("cancelled");
     expect(cleanAfter.reg?.status).toBe("cancelled");
-    expect(
-      (await eventsFor(ctx.t, orgId, "occurrence.cancelled")).some(
-        (e) => e.aggregateId === clean.occurrenceId,
-      ),
-    ).toBe(true);
     expect(
       (await auditActions(ctx.t, orgId)).some(
         (row) => row.action === "occurrence.cancelled",

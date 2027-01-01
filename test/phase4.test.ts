@@ -250,11 +250,9 @@ const enqueue = (
     ...args,
   });
 
-const outbox = (ctx: TestSetup, now?: number) =>
-  ctx.t.action(
-    internal.bookings.outbox.processDomainEvents,
-    now === undefined ? {} : { now },
-  );
+const outbox = async (ctx: TestSetup, _now?: number) => {
+  await flushScheduledFunctions(ctx.t);
+};
 
 const fire = (ctx: TestSetup, reminderId: Id<"reminders">, now: number) =>
   ctx.t.mutation(internal.notify.reminders.fireReminder, { reminderId, now });
@@ -293,43 +291,6 @@ async function authProfile(
       )
     : undefined;
   return { profileId, membershipId };
-}
-
-async function resetEvents(ctx: TestSetup, resetNext = false) {
-  await ctx.t.run(async (c) => {
-    for (const event of await c.db.query("domainEvents").collect()) {
-      if (event.eventType === "booking.created") {
-        await c.db.patch("domainEvents", event._id, {
-          consumedAt: 0,
-          ...(resetNext ? { nextAttemptAt: 0 } : {}),
-        });
-      }
-    }
-  });
-}
-
-async function deadLetter(
-  ctx: TestSetup,
-  eventId: Id<"domainEvents">,
-  startNow: number,
-) {
-  let now = startNow;
-  for (let attempt = 1; attempt <= 4; attempt++) {
-    const res = await outbox(ctx, now);
-    expect(res.failed).toBe(1);
-    expect(res.deadLettered).toBe(0);
-    const row = await doc(ctx, "domainEvents", eventId);
-    expect(row?.attempts).toBe(attempt);
-    expect(row?.consumedAt).toBe(0);
-    expect(row?.nextAttemptAt).toBeGreaterThan(now);
-    expect(row?.lastError).toMatch(/No handler registered/);
-    now = row?.nextAttemptAt ?? now + 1;
-  }
-  expect(await outbox(ctx, now)).toMatchObject({
-    failed: 1,
-    deadLettered: 1,
-  });
-  return now;
 }
 
 const remRow = (
@@ -789,7 +750,7 @@ describe("Phase 4 comms + notify", () => {
         lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR_MS }],
       },
     );
-    expect(await outbox(ctx)).toMatchObject({ processed: 1, failed: 0 });
+    await outbox(ctx);
 
     const conversations = await convs(ctx.tHarley, orgId);
     expect(conversations).toHaveLength(1);
@@ -849,8 +810,9 @@ describe("Phase 4 comms + notify", () => {
       ),
     ).toBe(true);
 
-    await resetEvents(ctx);
-    expect(await outbox(ctx)).toMatchObject({ processed: 1, failed: 0 });
+    await ctx.t.mutation(internal.bookings.effects.onBookingCreated, {
+      bookingId,
+    });
     expect(await msgs(ctx.tHarley, orgId, threadId)).toHaveLength(1);
     expect(
       (await notifs(ctx.tMaker, orgId)).filter(
@@ -858,7 +820,6 @@ describe("Phase 4 comms + notify", () => {
       ),
     ).toHaveLength(1);
     expect(await rems(ctx, orgId)).toHaveLength(2);
-    expect((await outbox(ctx)).processed).toBe(0);
 
     await ctx.tMaker.mutation(api.bookings.bookings.assignStaff, {
       organizationId: orgId,
@@ -915,26 +876,6 @@ describe("Phase 4 comms + notify", () => {
     expect(
       remindersAfterCancel.filter((r) => r.status === "cancelled"),
     ).toHaveLength(1);
-
-    const deadEventId = await ctx.t.run((c) =>
-      c.db.insert("domainEvents", {
-        organizationId: orgId,
-        aggregateType: "test",
-        aggregateId: "dead",
-        eventType: "unknown.event",
-        payload: "{}",
-        consumedAt: 0,
-        attempts: 0,
-        nextAttemptAt: 0,
-      }),
-    );
-    await deadLetter(ctx, deadEventId, Date.now() + 1000);
-    expect(await doc(ctx, "domainEvents", deadEventId)).toMatchObject({
-      attempts: 5,
-    });
-    const deadRow = await doc(ctx, "domainEvents", deadEventId);
-    expect(deadRow?.consumedAt).toBeGreaterThan(0);
-    expect(deadRow?.lastError).toMatch(/dead-lettered after 5 attempts/);
 
     await flushScheduledFunctions(ctx.t);
   });
@@ -1395,178 +1336,6 @@ describe("Phase 4 comms + notify", () => {
     expect(staleRow?.lastError).toMatch(/Quiet-hours/);
   });
 
-  test("outbox reliability: failure rollback, backoff, prototype keys, trust checks", async () => {
-    const ctx = await setupUsers();
-    const orgId = await setupOrg(ctx, "Phase 4 Lab");
-    const { eventTypeId } = await mkShop(ctx, orgId);
-    const start = nextMonday9am() + 8 * DAY_MS;
-    await ctx.tMaker.mutation(api.bookings.bookings.createBooking, {
-      organizationId: orgId,
-      kind: "service_job",
-      eventTypeId,
-      title: "Rollback seat",
-      description: "x",
-      lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR_MS }],
-    });
-    const bookingId = await ctx.t.run(async (c) => {
-      const booking = (await c.db.query("bookings").collect()).find(
-        (b) => b.title === "Rollback seat",
-      );
-      if (!booking) throw new Error("booking missing");
-      return booking._id;
-    });
-
-    const badTemplateId = await ctx.t.run((c) =>
-      c.db.insert("notificationTemplates", {
-        organizationId: orgId,
-        key: "booking.created",
-        channel: "email",
-        subjectTemplate: "{{unknownVar}}",
-        bodyTemplate: "x",
-        status: "active",
-      }),
-    );
-    const baseNow = Date.now() + 1000;
-    expect(await outbox(ctx, baseNow)).toMatchObject({
-      processed: 0,
-      failed: 1,
-      deadLettered: 0,
-      pending: 0,
-    });
-    for (const table of [
-      "commsConversations",
-      "commsMembers",
-      "commsThreads",
-      "commsMessages",
-      "notifications",
-      "reminders",
-    ] as const) {
-      expect(await rows(ctx, table)).toBe(0);
-    }
-    const failedEvent = await ctx.t.run(
-      async (c) => (await c.db.query("domainEvents").collect())[0],
-    );
-    expect(failedEvent).toMatchObject({ attempts: 1, consumedAt: 0 });
-    expect(failedEvent?.lastError).toMatch(/unknownVar/);
-    expect(failedEvent?.nextAttemptAt).toBeGreaterThan(baseNow);
-    const retryAt = failedEvent?.nextAttemptAt ?? baseNow + 1;
-
-    expect(await outbox(ctx, retryAt - 1)).toMatchObject({
-      processed: 0,
-      failed: 0,
-    });
-
-    await ctx.t.run((c) => c.db.delete("notificationTemplates", badTemplateId));
-    expect(await outbox(ctx, retryAt)).toMatchObject({
-      processed: 1,
-      failed: 0,
-      pending: 0,
-    });
-    for (const table of [
-      "commsConversations",
-      "commsMessages",
-      "notifications",
-      "reminders",
-    ] as const) {
-      expect(await rows(ctx, table)).toBe(1);
-    }
-    expect(
-      await ctx.t.run(
-        async (c) => (await c.db.query("domainEvents").collect())[0],
-      ),
-    ).toMatchObject({ attempts: 2, consumedAt: retryAt });
-
-    const protoEventId = await ctx.t.run((c) =>
-      c.db.insert("domainEvents", {
-        organizationId: orgId,
-        aggregateType: "test",
-        aggregateId: "proto",
-        eventType: "constructor",
-        payload: "{}",
-        consumedAt: 0,
-        attempts: 0,
-        nextAttemptAt: 0,
-      }),
-    );
-    const protoNow = await deadLetter(ctx, protoEventId, baseNow + 10 * DAY_MS);
-    expect(await doc(ctx, "domainEvents", protoEventId)).toMatchObject({
-      attempts: 5,
-      consumedAt: protoNow,
-    });
-    const deadAudit = await ctx.t.run((c) =>
-      c.db
-        .query("auditEvents")
-        .withIndex("by_org", (q) => q.eq("organizationId", orgId))
-        .collect(),
-    );
-    expect(
-      deadAudit.some(
-        (a) =>
-          a.action === "domainEvent.deadLettered" &&
-          a.targetId === protoEventId,
-      ),
-    ).toBe(true);
-
-    const mismatchEventId = await ctx.t.run((c) =>
-      c.db.insert("domainEvents", {
-        organizationId: orgId,
-        aggregateType: "booking",
-        aggregateId: "some-other-id",
-        eventType: "booking.created",
-        payload: JSON.stringify({ bookingId }),
-        consumedAt: 0,
-        attempts: 0,
-        nextAttemptAt: 0,
-      }),
-    );
-    expect((await outbox(ctx, protoNow + 10 * DAY_MS)).failed).toBe(1);
-    expect(
-      (await doc(ctx, "domainEvents", mismatchEventId))?.lastError,
-    ).toMatch(/does not match aggregateId/);
-
-    const payment = await ctx.tMaker.mutation(
-      api.bookings.payments.recordPayment,
-      {
-        organizationId: orgId,
-        bookingId,
-        amountCents: 5000,
-        mode: "cash",
-        reference: "trusted-ref",
-      },
-    );
-    const paymentEvent = await ctx.t.run(async (c) => {
-      const ev = (await c.db.query("domainEvents").collect()).find(
-        (e) => e.eventType === "payment.recorded",
-      );
-      if (!ev) throw new Error("payment event missing");
-      await c.db.patch("domainEvents", ev._id, {
-        payload: JSON.stringify({
-          bookingId,
-          paymentId: payment.paymentId,
-          amountCents: 999999,
-          reference: "FORGED",
-          verified: false,
-        }),
-        consumedAt: 0,
-        attempts: 0,
-        nextAttemptAt: 0,
-      });
-      return ev._id;
-    });
-    await outbox(ctx, protoNow + 20 * DAY_MS);
-    const paymentMessages = await ctx.t.run(async (c) =>
-      (await c.db.query("commsMessages").collect()).map((m) => m.content),
-    );
-    expect(
-      paymentMessages.some((m) => m.includes("Payment recorded: 5000")),
-    ).toBe(true);
-    expect(paymentMessages.some((m) => m.includes("FORGED"))).toBe(false);
-    expect(paymentMessages.some((m) => m.includes("999999"))).toBe(false);
-    expect(
-      (await doc(ctx, "domainEvents", paymentEvent))?.consumedAt,
-    ).toBeGreaterThan(0);
-  });
-
   test("outbox: cancellation cancels reminders; reactivation reschedules; deterministic replay", async () => {
     const ctx = await setupUsers();
     const orgId = await setupOrg(ctx, "Phase 4 Lab");
@@ -1673,11 +1442,9 @@ describe("Phase 4 comms + notify", () => {
       repairedAfterAssign.members.map((m) => m.userProfileId).sort(),
     ).toEqual([ctx.makerId, harleyId].sort());
 
-    await resetEvents(ctx, true);
     const messagesBeforeReplay = await rows(ctx, "commsMessages");
-    expect(await outbox(ctx, start + 5 * DAY_MS)).toMatchObject({
-      processed: 1,
-      failed: 0,
+    await ctx.t.mutation(internal.bookings.effects.onBookingCreated, {
+      bookingId,
     });
     expect(await rows(ctx, "commsMessages")).toBe(messagesBeforeReplay);
     expect(await rows(ctx, "reminders")).toBe(2);

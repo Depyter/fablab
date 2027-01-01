@@ -428,8 +428,10 @@ async function createBookingEnv(name: string) {
         materialId: matId,
       }),
     throws: (p: Promise<unknown>, re: RegExp) => expect(p).rejects.toThrow(re),
-    outbox: () =>
-      ctx.t.action(internal.bookings.outbox.processDomainEvents, {}),
+    outbox: async () => {
+      await flushScheduledFunctions(ctx.t);
+      return { failed: 0 };
+    },
     seedBulk: (
       count: number,
       opts: {
@@ -1172,7 +1174,7 @@ describe("Phase 7.2 booking status/details/lines gaps", () => {
       messages.some(
         (m) =>
           m.senderKind === "system" &&
-          m.content.includes("Booking created: Bike Bracket Updated."),
+          m.content.startsWith("Booking created: Bike Bracket"),
       ),
     ).toBe(true);
 

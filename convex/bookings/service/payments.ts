@@ -3,6 +3,7 @@ import { ConvexError } from "convex/values";
 import { assertCents, currencyExponent } from "../../../shared/money";
 import { assertPaymentAmountWithinRemaining } from "../../../shared/paymentProvider";
 import { evaluateTransition } from "../../../shared/workflowEngine";
+import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { getOccurrenceById } from "../../events/service";
@@ -13,7 +14,7 @@ import {
 import { getOrganizationById } from "../../identity/service";
 import { assertBoundedRows } from "../../lib/boundedRows";
 import { compareByCreationAsc, resolveSortOrder } from "../../lib/invariants";
-import { emitBookingEvent, writeBookingAudit } from "./bookingAudit";
+import { writeBookingAudit } from "./bookingAudit";
 import {
   listPaymentDocsPageByBooking,
   loadBooking,
@@ -252,7 +253,7 @@ async function recomputeTotalPaid(
   return total;
 }
 async function maybeTransitionPaid(
-  ctx: { db: MutationCtx["db"] },
+  ctx: Pick<MutationCtx, "db" | "scheduler">,
   booking: Doc<"bookings">,
   totalPaidCents: number,
   actorProfileId: Id<"userProfile">,
@@ -591,21 +592,7 @@ async function applyRecordedPaymentLedgerEffects(
   if (booking.totalPaidCents !== totalPaidCents) {
     await ctx.db.patch("bookings", booking._id, { totalPaidCents });
   }
-  await emitBookingEvent(
-    ctx,
-    input.organizationId,
-    booking._id,
-    "payment.recorded",
-    {
-      bookingId: booking._id,
-      paymentId,
-      amountCents: input.amountCents,
-      reference,
-      verified: input.status === "recorded",
-    },
-    JSON.stringify({ verified: input.status === "recorded" }),
-  );
-  await writeBookingAudit(
+  const auditId = await writeBookingAudit(
     ctx,
     input.organizationId,
     input.auditActorProfileId,
@@ -614,6 +601,14 @@ async function applyRecordedPaymentLedgerEffects(
     paymentId,
     `${input.amountCents} ${input.mode} ref=${reference} status=${input.status}`,
   );
+  await ctx.scheduler.runAfter(0, internal.bookings.effects.onPaymentRecorded, {
+    bookingId: booking._id,
+    paymentId,
+    amountCents: input.amountCents,
+    reference,
+    verified: input.status === "recorded",
+    token: String(auditId),
+  });
   return totalPaidCents;
 }
 export async function recordPaymentRecord(
@@ -747,21 +742,7 @@ export async function confirmPayment(
   await assertOccurrenceNotCancelled(ctx, booking);
   await ctx.db.patch("payments", payment._id, { status: "recorded" });
   const totalPaidCents = await recomputeTotalPaid(ctx, booking);
-  await emitBookingEvent(
-    ctx,
-    args.organizationId,
-    booking._id,
-    "payment.recorded",
-    {
-      bookingId: booking._id,
-      paymentId: payment._id,
-      amountCents: payment.amountCents,
-      reference: payment.reference,
-      verified: true,
-    },
-    JSON.stringify({ verified: true }),
-  );
-  await writeBookingAudit(
+  const auditId = await writeBookingAudit(
     ctx,
     args.organizationId,
     args.actorProfileId,
@@ -770,6 +751,14 @@ export async function confirmPayment(
     payment._id,
     `ref=${payment.reference} booking=${booking._id}`,
   );
+  await ctx.scheduler.runAfter(0, internal.bookings.effects.onPaymentRecorded, {
+    bookingId: booking._id,
+    paymentId: payment._id,
+    amountCents: payment.amountCents,
+    reference: payment.reference,
+    verified: true,
+    token: String(auditId),
+  });
   const bookingStatus = await maybeTransitionPaid(
     ctx,
     booking,
@@ -1307,14 +1296,7 @@ export async function refundPayment(
     totalPaidCents,
     args.actorProfileId,
   );
-  await emitBookingEvent(
-    ctx,
-    args.organizationId,
-    booking._id,
-    "payment.refunded",
-    { bookingId: booking._id, refundId, amountCents },
-  );
-  await writeBookingAudit(
+  const auditId = await writeBookingAudit(
     ctx,
     args.organizationId,
     args.actorProfileId,
@@ -1323,6 +1305,12 @@ export async function refundPayment(
     refundId,
     `${amountCents} of ${payment._id} booking=${booking._id} ref=${payment.reference}`,
   );
+  await ctx.scheduler.runAfter(0, internal.bookings.effects.onPaymentRefunded, {
+    bookingId: booking._id,
+    refundId,
+    amountCents,
+    token: String(auditId),
+  });
   return { refundId, totalPaidCents, deduplicated: false };
 }
 export async function listPaymentsForBookingPage(

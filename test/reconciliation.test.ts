@@ -1,15 +1,10 @@
 import { makeFunctionReference } from "convex/server";
 import { describe, expect, test } from "vitest";
-import { internal } from "../convex/_generated/api";
 import type { Doc, Id, TableNames } from "../convex/_generated/dataModel";
 import {
   encodeCursorTimeFields,
   encodeTimeIdCursor,
 } from "../convex/lib/pagination";
-import {
-  isDeadLetteredDomainEvent,
-  listDomainEventFailureProjectionForOrg,
-} from "../convex/outbox/service/read";
 import type {
   ReconciliationCursor,
   ReconciliationReport,
@@ -1505,13 +1500,12 @@ describe("periodic reconciliation", () => {
     ).toHaveLength(1);
   });
 
-  test("all 4 crons avoid minute 0, use hourly recovery sweep instead of sub-hourly pollers, and wire expected internal targets", async () => {
+  test("all 3 crons avoid minute 0 and wire expected internal targets", async () => {
     const { default: crons } = await import("../convex/crons");
     expect(crons.isCrons).toBe(true);
     const jobs = crons.crons;
     expect(Object.keys(jobs).sort()).toEqual(
       [
-        "recover due async queues",
         "gateway purge orphaned files",
         "purge expired moderation tasks",
         "reconcile ledger and caches",
@@ -1538,13 +1532,6 @@ describe("periodic reconciliation", () => {
     }
     for (const [key, match] of [
       [
-        "recover due async queues",
-        {
-          name: "reconciliation:sweepDueQueues",
-          schedule: { type: "interval", minutes: 60 },
-        },
-      ],
-      [
         "gateway purge orphaned files",
         {
           name: "filesGateway/files:purgeOrphanedFiles",
@@ -1570,195 +1557,6 @@ describe("periodic reconciliation", () => {
     ] as const) {
       expect(jobs[key]).toMatchObject(match);
     }
-  });
-
-  test("sweepDueQueues schedules nothing when idle and only wakes queues with overdue work", async () => {
-    const ctx = await setupUsers();
-    const orgId = await insertOrg(ctx, "Sweep Due Queues Org");
-    const now = Date.now();
-
-    expect(
-      await ctx.t.mutation(internal.reconciliation.sweepDueQueues, { now }),
-    ).toEqual({ outbox: false });
-
-    await ctx.t.run((c) =>
-      c.db.insert("domainEvents", {
-        organizationId: orgId,
-        aggregateType: "booking",
-        aggregateId: "due-agg",
-        eventType: "booking.updated",
-        payload: "{}",
-        consumedAt: 0,
-        attempts: 0,
-        nextAttemptAt: 0,
-        sequence: 1,
-        lane: "effect",
-      }),
-    );
-
-    expect(
-      await ctx.t.mutation(internal.reconciliation.sweepDueQueues, { now }),
-    ).toEqual({ outbox: true });
-  });
-
-  test("recordDomainEventFailure ignores missing/consumed rows and countDueDomainEvents validates now", async () => {
-    const ctx = await setupUsers();
-    const orgId = await insertOrg(ctx, "Outbox Helpers Lab");
-
-    for (const now of [1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
-      await expect(
-        ctx.t.query(internal.bookings.outbox.countDueDomainEvents, { now }),
-      ).rejects.toThrow(/now must be an epoch-ms safe integer/);
-    }
-
-    const { deletedId, consumedId, activeId } = await ctx.t.run(async (c) => {
-      const insertEv = (
-        aggregateId: string,
-        consumedAt: number,
-        attempts: number,
-      ) =>
-        c.db.insert("domainEvents", {
-          organizationId: orgId,
-          aggregateType: "booking",
-          aggregateId,
-          eventType: "booking.updated",
-          payload: "{}",
-          consumedAt,
-          attempts,
-          nextAttemptAt: 0,
-        });
-      const deletedId = await insertEv("deleted-agg", 0, 0);
-      await c.db.delete("domainEvents", deletedId);
-      return {
-        deletedId,
-        consumedId: await insertEv("consumed-agg", Date.now(), 2),
-        activeId: await insertEv("active-agg", 0, 0),
-      };
-    });
-
-    expect(
-      await ctx.t.mutation(internal.bookings.outbox.recordDomainEventFailure, {
-        eventId: deletedId,
-        error: "missing",
-        now: Date.now(),
-      }),
-    ).toEqual({ recorded: false, attempts: 0, deadLettered: false });
-
-    expect(
-      await ctx.t.mutation(internal.bookings.outbox.recordDomainEventFailure, {
-        eventId: consumedId,
-        error: "ignored",
-        now: Date.now(),
-      }),
-    ).toEqual({ recorded: false, attempts: 2, deadLettered: false });
-
-    await expect(
-      ctx.t.mutation(internal.bookings.outbox.recordDomainEventFailure, {
-        eventId: activeId,
-        error: "bad-now",
-        now: 1.5,
-      }),
-    ).rejects.toThrow(/now must be an epoch-ms safe integer/);
-  });
-
-  test("outbox dead-letter projection preserves marker/legacy predicate and bounded scan semantics", async () => {
-    for (const [input, expected] of [
-      [{ deadLetteredAt: 123, consumedAt: 0, attempts: 0 }, false],
-      [{ deadLetteredAt: 123, consumedAt: 100, attempts: 0 }, true],
-      [{ consumedAt: 100, attempts: 5, lastError: "attempts exhausted" }, true],
-      [{ consumedAt: 100, attempts: 5 }, false],
-      [{ consumedAt: 0, attempts: 5, lastError: "still retrying" }, false],
-    ] as const) {
-      expect(isDeadLetteredDomainEvent(input)).toBe(expected);
-    }
-
-    const ctx = await setupUsers();
-    const now = Date.now();
-    const organizationId = await insertOrg(
-      ctx,
-      "Inbox Outbox Projection Org",
-      "inbox-outbox-projection-org",
-    );
-    const { deadId, legacyDeadId } = await ctx.t.run(async (c) => {
-      const insertEvent = (args: {
-        eventType: string;
-        consumedAt: number;
-        attempts: number;
-        lastError?: string;
-        deadLetteredAt?: number;
-      }) =>
-        c.db.insert("domainEvents", {
-          organizationId,
-          aggregateType: "booking",
-          aggregateId: args.eventType,
-          eventType: args.eventType,
-          payload: '{"secret":"must-not-leak"}',
-          consumedAt: args.consumedAt,
-          attempts: args.attempts,
-          ...(args.lastError !== undefined
-            ? { lastError: args.lastError }
-            : {}),
-          ...(args.deadLetteredAt !== undefined
-            ? { deadLetteredAt: args.deadLetteredAt }
-            : {}),
-        });
-      const deadId = await insertEvent({
-        eventType: "booking.created",
-        consumedAt: now,
-        attempts: 0,
-        deadLetteredAt: now,
-      });
-      const legacyDeadId = await insertEvent({
-        eventType: "payment.recorded",
-        consumedAt: now,
-        attempts: 5,
-        lastError: "exhausted",
-      });
-      await insertEvent({
-        eventType: "booking.ok",
-        consumedAt: now,
-        attempts: 1,
-      });
-      await insertEvent({
-        eventType: "booking.retrying",
-        consumedAt: 0,
-        attempts: 4,
-        lastError: "temporary",
-      });
-      return { deadId, legacyDeadId };
-    });
-
-    const projection = await ctx.t.run((c) =>
-      listDomainEventFailureProjectionForOrg(c, {
-        organizationId,
-        scanLimit: 10,
-        recentLimit: 1,
-      }),
-    );
-    expect(projection.count).toBe(2);
-    expect(projection.items.map((row) => row.eventId)).toEqual(
-      expect.arrayContaining([deadId, legacyDeadId]),
-    );
-    expect(projection.recent).toHaveLength(1);
-    expect(projection.recentTruncated).toBe(true);
-    expect(projection.truncated).toBe(true);
-    expect(projection.scanned).toBe(4);
-    expect(projection.countsCapped).toBe(false);
-    for (const row of projection.items) {
-      expect(row).not.toHaveProperty("payload");
-      expect(row).not.toHaveProperty("snapshot");
-    }
-
-    const capped = await ctx.t.run((c) =>
-      listDomainEventFailureProjectionForOrg(c, {
-        organizationId,
-        scanLimit: 2,
-        recentLimit: 10,
-      }),
-    );
-    expect(capped.scanned).toBe(2);
-    expect(capped.countsCapped).toBe(true);
-    expect(capped.truncated).toBe(true);
   });
 
   test("regression P1: 50-entry occurrence stage cursor over 2048 chars continues without Invalid occurrence page cursor", async () => {

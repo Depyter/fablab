@@ -15,7 +15,9 @@ export const Route = createFileRoute("/admin/bookings/$bookingId")({
       prefetchStatic(context, api.bookings.queries.getBookingDetails, {
         bookingId,
       }),
-      prefetchStatic(context, api.bookings.outbox.listDomainEvents, {}),
+      prefetchStatic(context, api.bookings.queries.listBookingAuditEvents, {
+        bookingId,
+      }),
       prefetchStatic(context, api.identity.memberships.listAssignableStaff, {}),
     ]);
   },

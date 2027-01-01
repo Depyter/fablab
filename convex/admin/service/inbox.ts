@@ -21,7 +21,6 @@ import { getStaffInboxFilesAttentionProjection } from "../../filesGateway/servic
 import { getProfileDisplayName } from "../../identity/service";
 import { compareStrings, sliceLookaheadPage } from "../../lib/invariants";
 import { listNotificationFailureProjectionForOrg } from "../../notify/service";
-import { listDomainEventFailureProjectionForOrg } from "../../outbox/service";
 import { getWebhookDeliveryFailureProjection } from "../../webhooks/service";
 
 type ReadCtx = Pick<QueryCtx, "db">;
@@ -38,7 +37,6 @@ const TODAY_LINE_SCAN_LIMIT = 200;
 const TODAY_OCCURRENCE_SCAN_LIMIT = 50;
 const TODAY_OCCURRENCE_BOOKINGS_LIMIT = 25;
 const FLAGGED_RECENT_LIMIT = 10;
-const DOMAIN_EVENT_RECENT_LIMIT = 10;
 const WEBHOOK_RECENT_LIMIT = 10;
 const NOTIFICATION_RECENT_LIMIT = 5;
 
@@ -316,14 +314,6 @@ async function loadDeliveryFailures(
   ctx: ReadCtx,
   organizationId: Id<"organizations">,
 ) {
-  const domainEventFailures = await listDomainEventFailureProjectionForOrg(
-    ctx,
-    {
-      organizationId,
-      scanLimit: SCAN_LIMIT,
-      recentLimit: DOMAIN_EVENT_RECENT_LIMIT,
-    },
-  );
   const webhookFailures = await getWebhookDeliveryFailureProjection(ctx, {
     organizationId,
     scanLimit: SCAN_LIMIT,
@@ -338,11 +328,8 @@ async function loadDeliveryFailures(
     },
   );
   const countsCapped =
-    domainEventFailures.countsCapped ||
-    webhookFailures.truncated ||
-    notificationFailures.truncated;
+    webhookFailures.truncated || notificationFailures.truncated;
   const truncated =
-    domainEventFailures.truncated ||
     webhookFailures.truncated ||
     webhookFailures.recentTruncated ||
     notificationFailures.truncated ||
@@ -350,10 +337,6 @@ async function loadDeliveryFailures(
   return {
     deliveryFailures: {
       countsCapped,
-      domainEvents: {
-        count: domainEventFailures.count,
-        recent: domainEventFailures.recent,
-      },
       webhooks: {
         count: webhookFailures.count,
         recent: webhookFailures.recent,

@@ -3,6 +3,7 @@ import { ConvexError } from "convex/values";
 import { validateForm } from "../../../shared/forms";
 import { evaluatePolicy, hasPlatformPrivilege } from "../../../shared/policy";
 import { isRecord } from "../../../shared/primitives";
+import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { FILE_CATEGORIES } from "../../constants";
@@ -40,7 +41,7 @@ import {
   toLookaheadRowsPage,
 } from "../../lib/pagination";
 import { estimateRowsReadBytes } from "../../lib/readBudget";
-import { emitBookingEvent, writeBookingAudit } from "./bookingAudit";
+import { writeBookingAudit } from "./bookingAudit";
 import {
   type BookingActorKind,
   type BookingStatus,
@@ -949,7 +950,7 @@ export interface UpdateBookingStatusResult {
   registrationStatus: string | null;
 }
 export async function updateBookingStatus(
-  ctx: Pick<MutationCtx, "db">,
+  ctx: Pick<MutationCtx, "db" | "scheduler">,
   args: UpdateBookingStatusArgs,
 ): Promise<UpdateBookingStatusResult> {
   const { booking } = args;
@@ -1173,26 +1174,22 @@ export async function updateBookingDetails(
       texts: bookingModerationTexts(finalBooking),
     });
   }
-  await emitBookingEvent(
-    ctx,
-    args.organizationId,
-    booking._id,
-    "booking.updated",
-    {
-      bookingId: booking._id,
-      changed: Object.keys(patch),
-      actorProfileId: args.actorProfileId,
-    },
-  );
-  await writeBookingAudit(
+  const changed = Object.keys(patch);
+  const auditId = await writeBookingAudit(
     ctx,
     args.organizationId,
     args.actorProfileId,
     "booking.updated",
     "booking",
     booking._id,
-    Object.keys(patch).join(","),
+    changed.join(","),
   );
+  await ctx.scheduler.runAfter(0, internal.bookings.effects.onBookingUpdated, {
+    bookingId: booking._id,
+    changed,
+    actorProfileId: args.actorProfileId,
+    token: String(auditId),
+  });
 }
 export interface TransitionBookingStatusArgs {
   booking: Doc<"bookings">;
@@ -1202,7 +1199,7 @@ export interface TransitionBookingStatusArgs {
   actorIsOrgAdmin: boolean;
 }
 export async function transitionBookingStatus(
-  ctx: Pick<MutationCtx, "db">,
+  ctx: Pick<MutationCtx, "db" | "scheduler">,
   args: TransitionBookingStatusArgs,
 ): Promise<TransitionBookingResult> {
   return await transitionBooking(ctx, {

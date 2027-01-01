@@ -1,18 +1,9 @@
-// Hourly safety-net sweep for event-driven async queues (outbox, notifications,
-// reminders, webhooks, moderation) plus daily purge/reconciliation jobs.
+// Daily purge and reconciliation jobs (each avoids minute 0).
 import { cronJobs } from "convex/server";
 import { internal } from "./_generated/api";
 
 const crons = cronJobs();
 const MODERATION_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-
-// O(1) index peeks per queue; only wakes workers with overdue rows.
-crons.interval(
-  "recover due async queues",
-  { minutes: 60 },
-  internal.reconciliation.sweepDueQueues,
-  {},
-);
 
 // Daily jobs avoid minute 0 to prevent top-of-hour cron spikes.
 crons.daily(

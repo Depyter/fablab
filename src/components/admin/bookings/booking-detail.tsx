@@ -10,7 +10,6 @@ import { BookingActions } from "@/components/admin/bookings/booking-actions";
 import { BookingLinesTable } from "@/components/admin/bookings/booking-lines-table";
 import { BookingMoneyCard } from "@/components/admin/bookings/booking-money-card";
 import { BookingPaymentsList } from "@/components/admin/bookings/booking-payments-list";
-import { getOutboxDeliveryState } from "@/components/admin/bookings/ui-helpers";
 import { FileAttachmentGallery } from "@/components/admin/shared/attachments";
 import {
   BookingStatusPill,
@@ -76,7 +75,9 @@ export function BookingDetail({
     convexQuery(api.bookings.queries.getBookingDetails, { bookingId }),
   );
   const eventsQuery = useQuery({
-    ...convexQuery(api.bookings.outbox.listDomainEvents, {}),
+    ...convexQuery(api.bookings.queries.listBookingAuditEvents, {
+      bookingId,
+    }),
     retry: false,
   });
   if (detailQuery.isPending) {
@@ -114,11 +115,7 @@ export function BookingDetail({
   const canConfirmPayments = !["cancelled", "rejected", "claimed"].includes(
     detail.status,
   );
-  const bookingEvents = (eventsQuery.data ?? []).filter(
-    (event) =>
-      event.aggregateType === "booking" &&
-      event.aggregateId === String(bookingId),
-  );
+  const bookingEvents = eventsQuery.data ?? [];
   const windowText =
     detail.bookingStartTime !== null && detail.bookingEndTime !== null
       ? `${formatDateTime(detail.bookingStartTime)} – ${formatDateTime(detail.bookingEndTime)}`
@@ -245,40 +242,29 @@ export function BookingDetail({
           </p>
         ) : (
           <ul className="divide-y divide-border">
-            {bookingEvents.map((event) => {
-              const deliveryState = getOutboxDeliveryState(event);
-              return (
-                <li
-                  key={event._id}
-                  className="flex flex-wrap items-center gap-x-3 gap-y-1 px-5 py-3"
-                >
-                  <span className="font-mono text-xs font-medium">
-                    {event.eventType}
+            {bookingEvents.map((event) => (
+              <li
+                key={event._id}
+                className="flex flex-wrap items-center gap-x-3 gap-y-1 px-5 py-3"
+              >
+                <span className="font-mono text-xs font-medium">
+                  {event.action}
+                </span>
+                <span className="text-sm text-muted-foreground tabular-nums">
+                  {formatDateTime(event.createdAt)}
+                </span>
+                {event.details ? (
+                  <span className="w-full text-sm wrap-break-word text-muted-foreground">
+                    {event.details}
                   </span>
-                  <span className="text-sm text-muted-foreground tabular-nums">
-                    {formatDateTime(event._creationTime)}
-                  </span>
-                  {event.attempts > 1 ? (
-                    <Badge variant="secondary">{event.attempts} attempts</Badge>
-                  ) : null}
-                  {deliveryState === "dead_letter" ? (
-                    <Badge variant="destructive">Dead-lettered</Badge>
-                  ) : deliveryState === "pending" ? (
-                    <Badge variant="outline">Waiting to run</Badge>
-                  ) : null}
-                  {event.lastError ? (
-                    <span className="w-full text-sm wrap-break-word text-destructive">
-                      {event.lastError}
-                    </span>
-                  ) : null}
-                </li>
-              );
-            })}
+                ) : null}
+              </li>
+            ))}
           </ul>
         )}
         {(eventsQuery.data?.length ?? 0) >= 100 ? (
           <p className="border-t border-border px-5 py-3 text-sm text-muted-foreground">
-            Showing newest 100 organization events — older entries may not
+            Showing newest 100 booking audit events — older entries may not
             appear.
           </p>
         ) : null}

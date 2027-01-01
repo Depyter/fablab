@@ -287,11 +287,7 @@ describe("events review regressions", () => {
       }),
     ).rejects.toThrow(/over capacity/);
 
-    const processed = await ctx.t.action(
-      internal.bookings.outbox.processDomainEvents,
-      {},
-    );
-    expect(processed.failed).toBe(0);
+    await flushScheduledFunctions(ctx.t);
     expect((await bookingLinesFor(ctx, booking.bookingId))[0]).toMatchObject({
       startsAt: newStart,
       endsAt: newStart + HOUR_MS,
@@ -363,7 +359,7 @@ describe("events review regressions", () => {
       start,
       { occurrenceId, title: "Reminder seat" },
     );
-    await ctx.t.action(internal.bookings.outbox.processDomainEvents, {});
+    await flushScheduledFunctions(ctx.t);
     const remindersByBooking = () =>
       ctx.t.run((c) =>
         c.db

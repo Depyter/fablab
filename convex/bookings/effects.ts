@@ -1,0 +1,639 @@
+// Booking side-effect handlers scheduled transactionally by booking mutations.
+// Each handler is idempotent via deterministic idempotency keys and webhook ids.
+import { v } from "convex/values";
+import { idempotencyKey as buildIdempotencyKey } from "../../shared/notifications";
+import { internal } from "../_generated/api";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { MutationCtx } from "../_generated/server";
+import { internalMutation } from "../_generated/server";
+import { ensureEntityConversation, postSystemMessage } from "../comms/service";
+import { getOccurrenceById } from "../events/service";
+import { getOrganizationById, getProfileById } from "../identity/service";
+import type { ModerationStatus } from "../lib/moderationState";
+import {
+  cancelPendingNotificationsForAggregate,
+  cancelRemindersForAggregate,
+  cancelScheduledRemindersForAggregate,
+  enqueueNotification,
+  scheduleReminders,
+} from "../notify/service";
+import { enqueueWebhookDeliveriesForEvent } from "../webhooks/service";
+import {
+  getBookingById,
+  getPaymentById,
+  listBookingLinesByBooking,
+} from "./service";
+
+const ARCHIVAL_DELAY_MS = 24 * 60 * 60 * 1000;
+const MAX_MODERATION_RETRY_ATTEMPTS = 10;
+const MODERATION_RETRY_DELAY_MS = 30_000;
+const STALE_REACTIVATION_TEMPLATES = [
+  "booking.cancelled",
+  "booking.statusChanged",
+] as const;
+
+function effectKey(token: string, ...parts: string[]) {
+  return buildIdempotencyKey(["booking-effect", token, ...parts]);
+}
+
+async function loadBookingContext(ctx: MutationCtx, bookingId: Id<"bookings">) {
+  const booking = await getBookingById(ctx, bookingId);
+  if (!booking) return null;
+  const organization = await getOrganizationById(ctx, booking.organizationId);
+  if (organization?.status !== "active") return null;
+  const participant = await getProfileById(ctx, booking.participantProfileId);
+  return {
+    booking,
+    participantName: participant?.name ?? "Participant",
+  };
+}
+
+function bookingContentModerationStatus(
+  booking: Doc<"bookings">,
+): ModerationStatus | null {
+  return booking.moderationStatus === "clean" ? "clean" : null;
+}
+
+function isPendingModeration(booking: Doc<"bookings">): boolean {
+  return (
+    booking.moderationStatus === "pending" ||
+    booking.moderationStatus === undefined
+  );
+}
+
+async function retryIfModerationPending(
+  booking: Doc<"bookings">,
+  currentAttempt: number | undefined,
+  schedule: (attempt: number) => Promise<unknown>,
+): Promise<boolean> {
+  if (!isPendingModeration(booking)) return false;
+  const nextAttempt = (currentAttempt ?? 0) + 1;
+  if (nextAttempt <= MAX_MODERATION_RETRY_ATTEMPTS) {
+    await schedule(nextAttempt);
+  }
+  return true;
+}
+
+async function enqueueWebhook(
+  ctx: MutationCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    eventId: string;
+    eventType: string;
+    payload: Record<string, unknown>;
+  },
+): Promise<void> {
+  await enqueueWebhookDeliveriesForEvent(ctx, {
+    organizationId: args.organizationId,
+    eventId: args.eventId,
+    eventType: args.eventType,
+    payload: JSON.stringify(args.payload),
+    now: Date.now(),
+  });
+}
+
+async function bookingThread(ctx: MutationCtx, booking: Doc<"bookings">) {
+  const memberProfileIds = [booking.participantProfileId];
+  if (booking.assignedStaffProfileId) {
+    memberProfileIds.push(booking.assignedStaffProfileId);
+  }
+  return await ensureEntityConversation(ctx, {
+    organizationId: booking.organizationId,
+    linkedType: "booking",
+    linkedId: booking._id,
+    title: `Booking: ${booking.title}`,
+    memberProfileIds,
+  });
+}
+
+async function postBookingSystemMessage(
+  ctx: MutationCtx,
+  booking: Doc<"bookings">,
+  message: {
+    content: string;
+    moderationStatus: ModerationStatus;
+    idempotencyKey: string;
+  },
+): Promise<void> {
+  const { conversationId, threadId } = await bookingThread(ctx, booking);
+  await postSystemMessage(ctx, {
+    organizationId: booking.organizationId,
+    conversationId,
+    threadId,
+    content: message.content,
+    moderationStatus: message.moderationStatus,
+    idempotencyKey: message.idempotencyKey,
+  });
+}
+
+async function enqueueBookingEmail(
+  ctx: MutationCtx,
+  booking: Doc<"bookings">,
+  email: {
+    eventType: string;
+    templateKey: string;
+    payload: Record<string, string | number | boolean>;
+    idempotencyKey: string;
+  },
+): Promise<void> {
+  await enqueueNotification(ctx, {
+    organizationId: booking.organizationId,
+    recipientProfileId: booking.participantProfileId,
+    channel: "email",
+    templateKey: email.templateKey,
+    eventType: email.eventType,
+    aggregateType: "booking",
+    aggregateId: booking._id,
+    payload: email.payload,
+    idempotencyKey: email.idempotencyKey,
+  });
+}
+
+async function emitBookingContent(
+  ctx: MutationCtx,
+  booking: Doc<"bookings">,
+  args: {
+    moderationStatus: ModerationStatus;
+    content: string;
+    messageKey: string;
+    email?: {
+      eventType: string;
+      templateKey: string;
+      payload: Record<string, string | number | boolean>;
+      idempotencyKey: string;
+    };
+  },
+): Promise<void> {
+  await postBookingSystemMessage(ctx, booking, {
+    content: args.content,
+    moderationStatus: args.moderationStatus,
+    idempotencyKey: args.messageKey,
+  });
+  if (args.email) {
+    await enqueueBookingEmail(ctx, booking, args.email);
+  }
+}
+
+async function cancelBookingReminders(
+  ctx: MutationCtx,
+  booking: Doc<"bookings">,
+): Promise<void> {
+  await cancelRemindersForAggregate(ctx, {
+    organizationId: booking.organizationId,
+    aggregateType: "booking",
+    aggregateId: booking._id,
+  });
+}
+
+async function bookingReferenceTime(
+  ctx: MutationCtx,
+  booking: Doc<"bookings">,
+): Promise<number | null> {
+  if (booking.occurrenceId) {
+    const occurrence = await getOccurrenceById(ctx, {
+      organizationId: booking.organizationId,
+      occurrenceId: booking.occurrenceId,
+    });
+    if (occurrence) return occurrence.startsAt;
+  }
+  const lines = await listBookingLinesByBooking(ctx, {
+    organizationId: booking.organizationId,
+    bookingId: booking._id,
+  });
+  const starts = lines
+    .map((line) => line.startsAt)
+    .filter((start) => Number.isSafeInteger(start))
+    .sort((a, b) => a - b);
+  return starts[0] ?? null;
+}
+
+async function maybeScheduleBookingReminders(
+  ctx: MutationCtx,
+  booking: Doc<"bookings">,
+  participantName: string,
+): Promise<void> {
+  const referenceTime = await bookingReferenceTime(ctx, booking);
+  if (referenceTime === null) return;
+  await scheduleReminders(ctx, {
+    organizationId: booking.organizationId,
+    recipientProfileId: booking.participantProfileId,
+    aggregateType: "booking",
+    aggregateId: booking._id,
+    reminderKey: "booking.upcoming",
+    referenceTime,
+    context: {
+      bookingTitle: booking.title,
+      participantName,
+      startsAt: new Date(referenceTime).toISOString(),
+    },
+  });
+}
+
+export const onBookingCreated = internalMutation({
+  args: {
+    bookingId: v.id("bookings"),
+    registrationStatus: v.optional(v.union(v.string(), v.null())),
+  },
+  handler: async (ctx, args) => {
+    const loaded = await loadBookingContext(ctx, args.bookingId);
+    if (!loaded) return;
+    const { booking, participantName } = loaded;
+    if (isPendingModeration(booking)) return;
+    const token = `booking-created:${args.bookingId}`;
+    await enqueueWebhook(ctx, {
+      organizationId: booking.organizationId,
+      eventId: token,
+      eventType: "booking.created",
+      payload: {
+        bookingId: booking._id,
+        kind: booking.kind,
+        totalCents: booking.totalCents,
+        registrationStatus: args.registrationStatus ?? null,
+      },
+    });
+    if (booking.status !== "pending" && booking.status !== "approved") return;
+    const moderationStatus = bookingContentModerationStatus(booking);
+    if (moderationStatus === null) return;
+    await emitBookingContent(ctx, booking, {
+      moderationStatus,
+      content: `Booking created: ${booking.title}.`,
+      messageKey: effectKey(token, "system-message"),
+      email: {
+        eventType: "booking.created",
+        templateKey: "booking.created",
+        payload: {
+          bookingTitle: booking.title,
+          participantName,
+          totalCents: booking.totalCents,
+          kind: booking.kind,
+        },
+        idempotencyKey: effectKey(token, "notification:booking.created"),
+      },
+    });
+    await maybeScheduleBookingReminders(ctx, booking, participantName);
+  },
+});
+
+export const onBookingStatusChanged = internalMutation({
+  args: {
+    moderationAttempt: v.optional(v.number()),
+    bookingId: v.id("bookings"),
+    from: v.string(),
+    to: v.string(),
+    kind: v.string(),
+    token: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const loaded = await loadBookingContext(ctx, args.bookingId);
+    if (!loaded) return;
+    const { booking, participantName } = loaded;
+    if (!isPendingModeration(booking)) {
+      await enqueueWebhook(ctx, {
+        organizationId: booking.organizationId,
+        eventId: args.token,
+        eventType: "booking.statusChanged",
+        payload: {
+          bookingId: booking._id,
+          from: args.from,
+          to: args.to,
+          kind: args.kind,
+        },
+      });
+    }
+    if (booking.status !== args.to) return;
+    if (args.to === "rejected") {
+      await cancelBookingReminders(ctx, booking);
+    } else if (
+      args.to === "completed" ||
+      args.to === "paid" ||
+      args.to === "claimed"
+    ) {
+      await cancelScheduledRemindersForAggregate(ctx, {
+        organizationId: booking.organizationId,
+        aggregateType: "booking",
+        aggregateId: booking._id,
+        reason: "Booking status is terminal",
+        limit: 500,
+      });
+    }
+    if (
+      args.to === "pending" &&
+      (args.from === "cancelled" || args.from === "rejected")
+    ) {
+      await cancelPendingNotificationsForAggregate(ctx, {
+        organizationId: booking.organizationId,
+        aggregateType: "booking",
+        aggregateId: booking._id,
+        reason: "Booking reactivated",
+        templateKeys: STALE_REACTIVATION_TEMPLATES,
+        limit: 500,
+      });
+    }
+    if (
+      args.moderationAttempt === undefined &&
+      (args.to === "cancelled" ||
+        args.to === "rejected" ||
+        args.to === "claimed")
+    ) {
+      const deadline = booking.archivalDeadline;
+      const delay =
+        deadline !== undefined
+          ? Math.max(0, deadline - Date.now())
+          : ARCHIVAL_DELAY_MS;
+      await ctx.scheduler.runAfter(
+        delay,
+        internal.comms.chat.archiveConversationForBooking,
+        { bookingId: booking._id },
+      );
+    }
+    if (
+      await retryIfModerationPending(
+        booking,
+        args.moderationAttempt,
+        (attempt) =>
+          ctx.scheduler.runAfter(
+            MODERATION_RETRY_DELAY_MS,
+            internal.bookings.effects.onBookingStatusChanged,
+            { ...args, moderationAttempt: attempt },
+          ),
+      )
+    ) {
+      return;
+    }
+    const moderationStatus = bookingContentModerationStatus(booking);
+    if (moderationStatus === null) return;
+    await emitBookingContent(ctx, booking, {
+      moderationStatus,
+      content: `Booking status changed: ${args.from} -> ${args.to}.`,
+      messageKey: effectKey(args.token, "system-message"),
+      ...(args.to !== "cancelled" && {
+        email: {
+          eventType: "booking.statusChanged",
+          templateKey: "booking.statusChanged",
+          payload: {
+            bookingTitle: booking.title,
+            participantName,
+            from: args.from,
+            to: args.to,
+          },
+          idempotencyKey: effectKey(
+            args.token,
+            "notification:booking.statusChanged",
+          ),
+        },
+      }),
+    });
+    if (args.to === "pending" || args.to === "approved") {
+      await maybeScheduleBookingReminders(ctx, booking, participantName);
+    }
+  },
+});
+
+export const onBookingCancelled = internalMutation({
+  args: {
+    moderationAttempt: v.optional(v.number()),
+    bookingId: v.id("bookings"),
+    from: v.string(),
+    token: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const loaded = await loadBookingContext(ctx, args.bookingId);
+    if (!loaded) return;
+    const { booking, participantName } = loaded;
+    if (!isPendingModeration(booking)) {
+      await enqueueWebhook(ctx, {
+        organizationId: booking.organizationId,
+        eventId: args.token,
+        eventType: "booking.cancelled",
+        payload: { bookingId: booking._id, from: args.from },
+      });
+    }
+    if (booking.status !== "cancelled") return;
+    await cancelBookingReminders(ctx, booking);
+    if (
+      await retryIfModerationPending(
+        booking,
+        args.moderationAttempt,
+        (attempt) =>
+          ctx.scheduler.runAfter(
+            MODERATION_RETRY_DELAY_MS,
+            internal.bookings.effects.onBookingCancelled,
+            { ...args, moderationAttempt: attempt },
+          ),
+      )
+    ) {
+      return;
+    }
+    const moderationStatus = bookingContentModerationStatus(booking);
+    if (moderationStatus === null) return;
+    await emitBookingContent(ctx, booking, {
+      moderationStatus,
+      content: `Booking cancelled: ${booking.title}.`,
+      messageKey: effectKey(args.token, "system-message"),
+      email: {
+        eventType: "booking.cancelled",
+        templateKey: "booking.cancelled",
+        payload: {
+          bookingTitle: booking.title,
+          participantName,
+        },
+        idempotencyKey: effectKey(args.token, "notification:booking.cancelled"),
+      },
+    });
+  },
+});
+
+export const onBookingUpdated = internalMutation({
+  args: {
+    moderationAttempt: v.optional(v.number()),
+    bookingId: v.id("bookings"),
+    changed: v.array(v.string()),
+    actorProfileId: v.id("userProfile"),
+    token: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const loaded = await loadBookingContext(ctx, args.bookingId);
+    if (!loaded) return;
+    const { booking } = loaded;
+    if (
+      await retryIfModerationPending(
+        booking,
+        args.moderationAttempt,
+        (attempt) =>
+          ctx.scheduler.runAfter(
+            MODERATION_RETRY_DELAY_MS,
+            internal.bookings.effects.onBookingUpdated,
+            { ...args, moderationAttempt: attempt },
+          ),
+      )
+    ) {
+      return;
+    }
+    await enqueueWebhook(ctx, {
+      organizationId: booking.organizationId,
+      eventId: args.token,
+      eventType: "booking.updated",
+      payload: {
+        bookingId: booking._id,
+        changed: args.changed,
+        actorProfileId: args.actorProfileId,
+      },
+    });
+    if (
+      booking.status === "cancelled" ||
+      booking.status === "rejected" ||
+      booking.status === "claimed"
+    ) {
+      return;
+    }
+    const moderationStatus = bookingContentModerationStatus(booking);
+    if (moderationStatus === null) return;
+    await emitBookingContent(ctx, booking, {
+      moderationStatus,
+      content: "Booking details updated.",
+      messageKey: effectKey(args.token, "system-message"),
+    });
+  },
+});
+
+export const onPaymentRecorded = internalMutation({
+  args: {
+    moderationAttempt: v.optional(v.number()),
+    bookingId: v.id("bookings"),
+    paymentId: v.id("payments"),
+    amountCents: v.number(),
+    reference: v.string(),
+    verified: v.boolean(),
+    token: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const loaded = await loadBookingContext(ctx, args.bookingId);
+    if (!loaded) return;
+    const { booking, participantName } = loaded;
+    if (!isPendingModeration(booking)) {
+      await enqueueWebhook(ctx, {
+        organizationId: booking.organizationId,
+        eventId: args.token,
+        eventType: "payment.recorded",
+        payload: {
+          bookingId: booking._id,
+          paymentId: args.paymentId,
+          amountCents: args.amountCents,
+          reference: args.reference,
+          verified: args.verified,
+        },
+      });
+    }
+    const payment = await getPaymentById(ctx, {
+      organizationId: booking.organizationId,
+      paymentId: args.paymentId,
+    });
+    if (!payment || payment.bookingId !== booking._id) return;
+    if (payment.kind !== "payment") return;
+    if (payment.status === "void") return;
+    if (args.verified && payment.status !== "recorded") return;
+    if (
+      await retryIfModerationPending(
+        booking,
+        args.moderationAttempt,
+        (attempt) =>
+          ctx.scheduler.runAfter(
+            MODERATION_RETRY_DELAY_MS,
+            internal.bookings.effects.onPaymentRecorded,
+            { ...args, moderationAttempt: attempt },
+          ),
+      )
+    ) {
+      return;
+    }
+    const moderationStatus = bookingContentModerationStatus(booking);
+    if (moderationStatus === null) return;
+    const templateKey = args.verified
+      ? "payment.recorded"
+      : "payment.submitted";
+    const content = args.verified
+      ? `Payment recorded: ${payment.amountCents} minor units (ref ${payment.reference}).`
+      : `Payment submitted for verification: ${payment.amountCents} minor units (ref ${payment.reference}).`;
+    await emitBookingContent(ctx, booking, {
+      moderationStatus,
+      content,
+      messageKey: effectKey(args.token, templateKey),
+      email: {
+        eventType: "payment.recorded",
+        templateKey,
+        payload: {
+          bookingTitle: booking.title,
+          participantName,
+          amountCents: payment.amountCents,
+          reference: payment.reference,
+          verified: args.verified,
+        },
+        idempotencyKey: effectKey(args.token, `notification:${templateKey}`),
+      },
+    });
+  },
+});
+
+export const onPaymentRefunded = internalMutation({
+  args: {
+    moderationAttempt: v.optional(v.number()),
+    bookingId: v.id("bookings"),
+    refundId: v.id("payments"),
+    amountCents: v.number(),
+    token: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const loaded = await loadBookingContext(ctx, args.bookingId);
+    if (!loaded) return;
+    const { booking, participantName } = loaded;
+    if (!isPendingModeration(booking)) {
+      await enqueueWebhook(ctx, {
+        organizationId: booking.organizationId,
+        eventId: args.token,
+        eventType: "payment.refunded",
+        payload: {
+          bookingId: booking._id,
+          refundId: args.refundId,
+          amountCents: args.amountCents,
+        },
+      });
+    }
+    const refund = await getPaymentById(ctx, {
+      organizationId: booking.organizationId,
+      paymentId: args.refundId,
+    });
+    if (!refund || refund.bookingId !== booking._id) return;
+    if (refund.kind !== "refund" || refund.status !== "recorded") return;
+    if (
+      await retryIfModerationPending(
+        booking,
+        args.moderationAttempt,
+        (attempt) =>
+          ctx.scheduler.runAfter(
+            MODERATION_RETRY_DELAY_MS,
+            internal.bookings.effects.onPaymentRefunded,
+            { ...args, moderationAttempt: attempt },
+          ),
+      )
+    ) {
+      return;
+    }
+    const moderationStatus = bookingContentModerationStatus(booking);
+    if (moderationStatus === null) return;
+    await emitBookingContent(ctx, booking, {
+      moderationStatus,
+      content: `Refund issued: ${refund.amountCents} minor units.`,
+      messageKey: effectKey(args.token, "system-message"),
+      email: {
+        eventType: "payment.refunded",
+        templateKey: "payment.refunded",
+        payload: {
+          bookingTitle: booking.title,
+          participantName,
+          amountCents: refund.amountCents,
+        },
+        idempotencyKey: effectKey(args.token, "notification:payment.refunded"),
+      },
+    });
+  },
+});

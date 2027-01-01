@@ -1,11 +1,13 @@
 // Booking read models: full staff/participant detail projection with legacy
 import { v } from "convex/values";
 import type { Id } from "../_generated/dataModel";
+import { listAuditEventsForOrgTarget } from "../lib/audit";
 import {
   actorIsStaffTier,
   authzQuery,
   requireOrganization,
   requirePolicy,
+  requireStaffTier,
 } from "../lib/authz";
 import {
   bookingRelationshipFor,
@@ -64,5 +66,29 @@ export const getBookingConversation = authzQuery({
       organizationId: org._id,
       bookingId: booking._id,
     });
+  },
+});
+export const listBookingAuditEvents = authzQuery({
+  args: { bookingId: v.id("bookings") },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "org.read");
+    requireStaffTier(ctx.actor);
+    const booking = await getBookingForOrganization(ctx, {
+      organizationId: org._id,
+      bookingId: args.bookingId,
+    });
+    const rows = await listAuditEventsForOrgTarget(ctx, {
+      organizationId: org._id,
+      targetType: "booking",
+      targetId: String(booking._id),
+      limit: 100,
+    });
+    return rows.map((row) => ({
+      _id: row._id,
+      createdAt: row._creationTime,
+      action: row.action,
+      details: row.details ?? null,
+    }));
   },
 });

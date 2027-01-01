@@ -1965,7 +1965,7 @@ describe("Phase 7 queued server-side text moderation", () => {
     });
   });
 
-  test("booking clean completion wakes moderation-deferred outbox events", async () => {
+  test("booking clean completion schedules booking.created effect", async () => {
     await withQueueOrg("Wake Booking Lab", async (ctx, org) => {
       const bookingId = await ctx.t.run((c) =>
         c.db.insert("bookings", {
@@ -1982,22 +1982,6 @@ describe("Phase 7 queued server-side text moderation", () => {
           moderationStatus: "pending",
         }),
       );
-      const eventId = await ctx.t.run((c) =>
-        c.db.insert("domainEvents", {
-          organizationId: org,
-          aggregateType: "booking",
-          aggregateId: bookingId,
-          eventType: "booking.created",
-          payload: "{}",
-          consumedAt: 0,
-          attempts: 1,
-          nextAttemptAt: Date.now() + 60_000,
-          lastError:
-            "Booking moderation pending: deferring booking-derived effects until moderation resolves",
-          lane: "effect",
-          sequence: 1,
-        }),
-      );
       const taskId = await insertModerationTask(ctx.t, {
         organizationId: org,
         targetType: "booking",
@@ -2008,19 +1992,11 @@ describe("Phase 7 queued server-side text moderation", () => {
         c.db.patch("bookings", bookingId, { moderationTaskId: taskId }),
       );
       await applyClean(ctx, taskId);
-      const event = await ctx.t.run((c) => c.db.get("domainEvents", eventId));
-      expect(event).toMatchObject({
-        consumedAt: 0,
-        attempts: 0,
-        nextAttemptAt: 0,
-        lane: "effect",
-      });
-      expect(event?.lastError).toBeUndefined();
       const scheduled = await ctx.t.run((c) =>
         c.db.system.query("_scheduled_functions").collect(),
       );
       expect(
-        scheduled.some((j) => String(j.name).includes("processDomainEvents")),
+        scheduled.some((j) => String(j.name).includes("onBookingCreated")),
       ).toBe(true);
     });
   });

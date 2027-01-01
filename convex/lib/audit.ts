@@ -1,5 +1,5 @@
 import type { Id } from "../_generated/dataModel";
-import type { MutationCtx } from "../_generated/server";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { truncateUtf16SafeWithSuffix } from "./text";
 
 const MAX_ACTION = 128;
@@ -22,8 +22,8 @@ export async function writeAudit(
     targetId: string;
     details?: string;
   },
-): Promise<void> {
-  await ctx.db.insert("auditEvents", {
+): Promise<Id<"auditEvents">> {
+  return await ctx.db.insert("auditEvents", {
     ...(record.organizationId !== undefined
       ? { organizationId: record.organizationId }
       : {}),
@@ -37,4 +37,25 @@ export async function writeAudit(
       ? { details: boundAuditField(record.details, MAX_DETAILS) }
       : {}),
   });
+}
+
+export async function listAuditEventsForOrgTarget(
+  ctx: Pick<QueryCtx, "db">,
+  args: {
+    organizationId: Id<"organizations">;
+    targetType: string;
+    targetId: string;
+    limit: number;
+  },
+) {
+  return await ctx.db
+    .query("auditEvents")
+    .withIndex("by_org_target", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .eq("targetType", args.targetType)
+        .eq("targetId", args.targetId),
+    )
+    .order("desc")
+    .take(args.limit);
 }

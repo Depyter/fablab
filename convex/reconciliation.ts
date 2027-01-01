@@ -6,15 +6,12 @@ import { internalMutation } from "./_generated/server";
 import {
   type ReconciliationReport,
   runReconciliation as runReconciliationService,
-  type SweepDueQueuesReport,
-  sweepDueQueues as sweepDueQueuesService,
 } from "./reconciliation/service";
 
 export type {
   ReconciliationCursor,
   ReconciliationReport,
   ReconciliationStage,
-  SweepDueQueuesReport,
 } from "./reconciliation/service";
 
 const reconciliationCursorValidator = v.object({
@@ -51,14 +48,5 @@ export const runReconciliation = internalMutation({
   },
   handler: async (ctx, args): Promise<ReconciliationReport> => {
     return await runReconciliationService(ctx, args);
-  },
-});
-
-export const sweepDueQueues = internalMutation({
-  args: {
-    now: v.optional(v.number()),
-  },
-  handler: async (ctx, args): Promise<SweepDueQueuesReport> => {
-    return await sweepDueQueuesService(ctx, args);
   },
 });

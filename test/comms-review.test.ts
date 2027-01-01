@@ -1180,20 +1180,12 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
           attempts: 0,
         });
       }
-      await c.db.insert("domainEvents", {
-        organizationId: org,
-        aggregateType: "booking",
-        aggregateId: bId,
-        eventType: "booking.cancelled",
-        payload: JSON.stringify({ bookingId: bId }),
-        consumedAt: 0,
-        attempts: 0,
-        nextAttemptAt: 0,
-      });
     });
-    expect(
-      await ctx.t.action(internal.bookings.outbox.processDomainEvents, { now }),
-    ).toMatchObject({ processed: 1, failed: 0 });
+    await ctx.t.mutation(internal.bookings.effects.onBookingCancelled, {
+      bookingId: bId,
+      from: "approved",
+      token: "review-drain-cancel",
+    });
     for (let attempt = 0; attempt < 20; attempt += 1) {
       await flushScheduledFunctions(ctx.t);
       const pendingJobs = await ctx.t.run(async (c) =>

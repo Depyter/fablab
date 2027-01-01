@@ -237,7 +237,6 @@ async function wipeOrganizationData(
   }
   await del("bookings", bookings);
   // Money/platform rows.
-  await wipe("domainEvents", "by_org", "organizationId", org);
   const notifications = await findOrg("notifications", "by_org_created");
   for (const notification of notifications) {
     await wipe(
@@ -1457,18 +1456,6 @@ dead|5|failed|-|-|-|Dummy downstream timeout (503)
       ...(error !== "-" ? { error } : {}),
     });
   }
-  await ctx.db.insert("domainEvents", {
-    organizationId: base.organizationId,
-    aggregateType: "booking",
-    aggregateId: String(bPending),
-    eventType: "booking.created",
-    payload: "{}",
-    consumedAt: base.now,
-    attempts: 5,
-    nextAttemptAt: base.now,
-    lastError: "Dummy downstream timeout (503)",
-    deadLetteredAt: base.now,
-  });
 }
 async function seedWebhooks(ctx: MutationCtx, base: SeedBase): Promise<void> {
   const ordersEndpointId = await ctx.db.insert("webhookEndpoints", {

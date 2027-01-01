@@ -213,8 +213,10 @@ function payEnv(ctx: Ctx, orgId: Id<"organizations">) {
           .withIndex("by_booking", (q) => q.eq("bookingId", bookingId))
           .collect(),
       ),
-    outbox: () =>
-      ctx.t.action(internal.bookings.outbox.processDomainEvents, {}),
+    outbox: async () => {
+      await flushScheduledFunctions(ctx.t);
+      return { failed: 0 };
+    },
     cleanFile: (uploaderId: Id<"userProfile">, name: string) =>
       insertCleanFile(ctx.t, uploaderId, name, { organizationId: orgId }),
   };

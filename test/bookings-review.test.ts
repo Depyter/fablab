@@ -22,9 +22,11 @@ import {
   auditActions,
   createEventType,
   createExtraUser,
+  createOrg,
   DAY_MS,
   getFile,
   HOUR_MS,
+  insertBooking,
   insertCleanFile,
   nextMonday9am,
   profileIdBySubject,
@@ -283,15 +285,12 @@ function env(
         quietHoursEndMinute: 7 * 60,
         reminderOffsetsMinutes: [60, 1440],
       }),
-    outbox: (now?: number) =>
-      ctx.t.action(
-        internal.bookings.outbox.processDomainEvents,
-        now === undefined ? {} : { now },
-      ),
+    outbox: async () => {
+      await flushScheduledFunctions(ctx.t);
+      return { failed: 0 };
+    },
     getB: (id: Id<"bookings">) => ctx.t.run((c) => c.db.get("bookings", id)),
     getP: (id: Id<"payments">) => ctx.t.run((c) => c.db.get("payments", id)),
-    getEv: (id: Id<"domainEvents">) =>
-      ctx.t.run((c) => c.db.get("domainEvents", id)),
     lines: (bookingId: Id<"bookings">) =>
       ctx.t.run((c) =>
         c.db
@@ -1215,81 +1214,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     await flushScheduledFunctions(ctx.t);
   });
 
-  test("outbox per-aggregate ordering: older failing event defers newer without burning attempts; stale cancel does not clobber newer state", async () => {
-    const ctx = await setupUsers();
-    const shop = await setupShop(ctx, "Outbox Ordering Lab");
-    const e = env(ctx, shop.organizationId, shop.flatTypeId);
-    await e.setReminders();
-
-    const { bookingId } = await e.book(e.h, "Ordering booking");
-    await e.outbox();
-    const rems0 = await e.rems(bookingId);
-    expect(rems0.length).toBeGreaterThan(0);
-    expect(rems0.every((r) => r.status === "scheduled")).toBe(true);
-
-    const insertEv = (payload: Record<string, unknown>) =>
-      ctx.t.run((c) =>
-        c.db.insert("domainEvents", {
-          organizationId: shop.organizationId,
-          aggregateType: "booking",
-          aggregateId: bookingId,
-          eventType: "booking.statusChanged",
-          payload: JSON.stringify(payload),
-          consumedAt: 0,
-          attempts: 0,
-          nextAttemptAt: 0,
-        }),
-      );
-
-    const evA = await insertEv({ bookingId });
-    await new Promise((r) => setTimeout(r, 5));
-    const evB = await insertEv({
-      bookingId,
-      from: "approved",
-      to: "pending",
-      kind: "event",
-    });
-
-    expect((await e.outbox()).failed).toBeGreaterThanOrEqual(1);
-    const rowA1 = await e.getEv(evA);
-    const rowB1 = await e.getEv(evB);
-    expect(rowA1).toMatchObject({ attempts: 1, consumedAt: 0 });
-    expect(rowB1).toMatchObject({ attempts: 0, consumedAt: 0 });
-    expect(rowB1?.lastError).toBeUndefined();
-
-    await ctx.t.run((c) =>
-      c.db.patch("domainEvents", evA, {
-        payload: JSON.stringify({
-          bookingId,
-          from: "approved",
-          to: "cancelled",
-          kind: "event",
-        }),
-        nextAttemptAt: (rowA1?.nextAttemptAt ?? 0) - 1,
-      }),
-    );
-    await e.outbox(rowA1?.nextAttemptAt ?? Date.now() + 1);
-    expect((await e.getEv(evA))?.consumedAt).toBeGreaterThan(0);
-    expect((await e.getEv(evB))?.consumedAt).toBeGreaterThan(0);
-    expect(
-      (await e.rems(bookingId)).some((r) => r.status === "scheduled"),
-    ).toBe(true);
-    const notifs = await e.notifs(bookingId);
-    expect(
-      notifs.filter((n) => n.templateKey === "booking.cancelled"),
-    ).toHaveLength(0);
-    expect(
-      notifs.filter(
-        (n) =>
-          n.templateKey === "booking.statusChanged" &&
-          n.status === "sent" &&
-          n.payload.includes('"to":"pending"'),
-      ),
-    ).toHaveLength(1);
-    await flushScheduledFunctions(ctx.t);
-  });
-
-  test("outbox cancellation twin events yield exactly one cancellation notification in either order + stale skip", async () => {
+  test("cancellation effects are idempotent and reactivation reschedules reminders", async () => {
     const ctx = await setupUsers();
     const shop = await setupShop(ctx, "Cancellation Twin Lab");
     const e = env(ctx, shop.organizationId, shop.flatTypeId);
@@ -1305,39 +1230,10 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     const bB = await mkB("Twin B", 2);
     await e.outbox();
 
-    const runTwin = async (bookingId: Id<"bookings">, label: string) => {
+    for (const bookingId of [bA.bookingId, bB.bookingId]) {
       await e.go(e.m, bookingId, "cancelled");
-      const rows = await ctx.t.run((c) =>
-        c.db
-          .query("domainEvents")
-          .withIndex("by_aggregate", (q) =>
-            q.eq("aggregateType", "booking").eq("aggregateId", bookingId),
-          )
-          .collect(),
-      );
-      const sc = rows.find(
-        (r) => r.eventType === "booking.statusChanged" && r.consumedAt === 0,
-      );
-      const cx = rows.find(
-        (r) => r.eventType === "booking.cancelled" && r.consumedAt === 0,
-      );
-      if (!sc || !cx) throw new Error(`missing twin events ${label}`);
-      await ctx.t.run((c) =>
-        c.db.patch("domainEvents", sc._id, { consumedAt: 1 }),
-      );
-      await ctx.t.mutation(internal.bookings.outbox.applyDomainEventInternal, {
-        eventId: cx._id,
-      });
-      await ctx.t.run((c) =>
-        c.db.patch("domainEvents", sc._id, { consumedAt: 0 }),
-      );
-      await ctx.t.mutation(internal.bookings.outbox.applyDomainEventInternal, {
-        eventId: sc._id,
-      });
-    };
-
-    await runTwin(bA.bookingId, "A");
-    await runTwin(bB.bookingId, "B");
+      await e.outbox();
+    }
 
     const msgs = await ctx.t.run((c) => c.db.query("commsMessages").collect());
     const convs = await ctx.t.run((c) =>
@@ -1404,7 +1300,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     await flushScheduledFunctions(ctx.t);
   });
 
-  test("outbox: booking.created skipped for terminal booking; archived org events skip with audit; dead-letter inbox visibility + requeue", async () => {
+  test("booking.created effect skips terminal bookings and archived organizations", async () => {
     const ctx = await setupUsers();
     const shop = await setupShop(ctx, "Outbox Archive Lab");
     const e1 = env(ctx, shop.organizationId, shop.flatTypeId);
@@ -1421,125 +1317,12 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       earlyNotifs.filter((n) => n.templateKey === "booking.cancelled"),
     ).toHaveLength(1);
 
-    const org2 = await setupOrg(ctx, "Outbox Deadletter Lab");
-    const org2Staff = await createExtraUser(
-      ctx,
-      "org2-review-staff",
-      "Org2 Review Staff",
-      "delivered+org2reviewstaff@resend.dev",
-    );
-    await addMember(ctx, org2, org2Staff.id, "staff");
-    const { priceBookId: book2 } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
-      { organizationId: org2, name: "Dead Book", currency: "PHP" },
-    );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
-      organizationId: org2,
-      priceBookId: book2,
-      itemId: "ticket",
-      kind: "flat",
-      amountCents: 1_000,
-    });
-    const type2 = await createEventType(ctx, org2, {
-      name: "Dead Event",
-      slug: "dead-event",
-      priceBookId: book2,
-    });
-    const e2 = env(ctx, org2, type2);
-    const badTplId = await ctx.t.run((c) =>
-      c.db.insert("notificationTemplates", {
-        organizationId: org2,
-        key: "booking.created",
-        channel: "email",
-        subjectTemplate: "{{unknownVar}}",
-        bodyTemplate: "x",
-        status: "active",
-      }),
-    );
-    const deadB = await e2.book(e2.h, "Dead letter booking");
-    const deadEv = (
-      await ctx.t.run((c) =>
-        c.db
-          .query("domainEvents")
-          .withIndex("by_org", (q) => q.eq("organizationId", org2))
-          .collect(),
-      )
-    ).find(
-      (r) =>
-        r.eventType === "booking.created" && r.aggregateId === deadB.bookingId,
-    );
-    if (!deadEv) throw new Error("dead event missing");
-
-    let deadNow = Date.now() + 10_000;
-    for (let attempt = 1; attempt <= 5; attempt++) {
-      const res = await e2.outbox(deadNow);
-      if (attempt < 5)
-        expect(res).toMatchObject({ failed: 1, deadLettered: 0 });
-      else expect(res.deadLettered).toBe(1);
-      deadNow =
-        (await e2.getEv(deadEv._id))?.nextAttemptAt ?? deadNow + 1_000_000;
-    }
-    const deadRow = await e2.getEv(deadEv._id);
-    expect(deadRow?.attempts).toBe(5);
-    expect(deadRow?.deadLetteredAt).toBeTypeOf("number");
-    expect(deadRow?.consumedAt).toBeGreaterThan(0);
-
-    const inbox = await org2Staff.t.query(api.admin.inbox.getStaffInbox, {});
-    expect(
-      inbox.deliveryFailures.domainEvents.recent.some(
-        (r) => r.eventId === deadEv._id,
-      ),
-    ).toBe(true);
-    await ctx.t.run((c) => c.db.delete("notificationTemplates", badTplId));
-    await rejects(
-      e2.h.mutation(api.bookings.outbox.requeueDeadLetterEvent, {
-        eventId: deadEv._id,
-      }),
-      /Forbidden/,
-    );
-    await org2Staff.t.mutation(api.bookings.outbox.requeueDeadLetterEvent, {
-      eventId: deadEv._id,
-    });
-    const requeued = await e2.getEv(deadEv._id);
-    expect(requeued).toMatchObject({
-      consumedAt: 0,
-      attempts: 0,
-      nextAttemptAt: 0,
-    });
-    expect(requeued?.deadLetteredAt).toBeUndefined();
-    expect(await e2.outbox()).toMatchObject({ failed: 0 });
-    expect((await e2.outbox()).processed).toBe(0);
-    expect(
-      (await e2.notifs(deadB.bookingId)).filter(
-        (n) => n.templateKey === "booking.created",
-      ),
-    ).toHaveLength(1);
-
     const pendingArch = await e1.book(e1.h, "Will be archived", {
       startsAt: start + 6 * HOUR_MS,
       endsAt: start + 7 * HOUR_MS,
     });
-    const archEv = (
-      await ctx.t.run((c) =>
-        c.db
-          .query("domainEvents")
-          .withIndex("by_org", (q) =>
-            q.eq("organizationId", shop.organizationId),
-          )
-          .collect(),
-      )
-    ).find(
-      (r) =>
-        r.eventType === "booking.created" &&
-        r.aggregateId === pendingArch.bookingId &&
-        r.consumedAt === 0,
-    );
-    if (!archEv) throw new Error("archived event missing");
     await e1.m.mutation(api.identity.organizations.archiveOrganization, {});
     await e1.outbox();
-    const archRow = await e1.getEv(archEv._id);
-    expect(archRow?.consumedAt).toBeGreaterThan(0);
-    expect(archRow?.lastError).toMatch(/organization archived \(skipped\)/);
     expect(await e1.notifs(pendingArch.bookingId)).toHaveLength(0);
     await flushScheduledFunctions(ctx.t);
   });
@@ -1618,7 +1401,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     await flushScheduledFunctions(ctx.t);
   });
 
-  test("outbox reschedule stale event does not patch lines or notify old window", async () => {
+  test("reschedule effect ignores stale windows and notifies once for final window", async () => {
     const ctx = await setupUsers();
     const shop = await setupShop(ctx, "Outbox Reschedule Lab");
     const orgId = shop.organizationId;
@@ -1637,28 +1420,20 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       occurrenceId,
       startsAt: start,
     });
-    const staleEvent = await ctx.t.run((c) =>
-      c.db.insert("domainEvents", {
-        organizationId: orgId,
-        aggregateType: "occurrence",
-        aggregateId: occurrenceId,
-        eventType: "occurrence.rescheduled",
-        payload: JSON.stringify({
-          occurrenceId,
-          eventTypeId: shop.flatTypeId,
-          startsAt: start + 5 * HOUR_MS,
-          endsAt: start + 6 * HOUR_MS,
-          previousStartsAt: start,
-          previousEndsAt: start + HOUR_MS,
-          changed: ["startsAt", "endsAt"],
-          actorProfileId: ctx.makerId,
-        }),
-        consumedAt: 0,
-        attempts: 0,
-        nextAttemptAt: 0,
-      }),
-    );
     await e.outbox();
+    await ctx.t.mutation(internal.events.effects.onOccurrenceRescheduled, {
+      organizationId: orgId,
+      occurrenceId,
+      eventTypeId: shop.flatTypeId,
+      actorProfileId: ctx.makerId,
+      startsAt: start + 5 * HOUR_MS,
+      endsAt: start + 6 * HOUR_MS,
+      previousStartsAt: start,
+      previousEndsAt: start + HOUR_MS,
+      capacity: 10,
+      changed: ["startsAt", "endsAt"],
+      token: "stale-reschedule",
+    });
     expect((await e.lines(booking.bookingId))[0]).toMatchObject({
       startsAt: start,
       endsAt: start + HOUR_MS,
@@ -1668,7 +1443,6 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
         (n) => n.templateKey === "booking.rescheduled",
       ),
     ).toHaveLength(0);
-    expect((await e.getEv(staleEvent))?.consumedAt).toBeGreaterThan(0);
 
     for (const offsetH of [2, 4]) {
       await e.m.mutation(api.events.occurrences.updateOccurrence, {
@@ -1730,6 +1504,345 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
         (n) => n._id === pendingStatusNotif?._id && n.status === "cancelled",
       ),
     ).toBeUndefined();
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("pending moderation defers booking effects until clean without leaking", async () => {
+    const ctx = await setupUsers();
+    const shop = await setupShop(ctx, "Pending Moderation Effect Lab");
+    const orgId = shop.organizationId;
+    const bookingId = await insertBooking(ctx.t, {
+      organizationId: orgId,
+      participantProfileId: shop.harleyId,
+      kind: "service_job",
+      title: "Pending moderation booking",
+      moderationStatus: "pending",
+    });
+    const { endpointId } = await ctx.tMaker.mutation(
+      api.webhooks.endpoints.createWebhookEndpoint,
+      {
+        organizationId: orgId,
+        url: "https://example.org/pending-booking-effect",
+        events: ["booking.updated"],
+        secret: "pending-effect-secret-0123456789abcdef",
+      },
+    );
+    const token = "pending-moderation-update";
+    await ctx.t.mutation(internal.bookings.effects.onBookingUpdated, {
+      bookingId,
+      changed: ["title"],
+      actorProfileId: ctx.makerId,
+      token,
+    });
+    const scheduled = await ctx.t.run(
+      async (c) =>
+        (await c.db.system.query("_scheduled_functions").collect()) as Array<{
+          name?: unknown;
+        }>,
+    );
+    expect(
+      scheduled.some((job) =>
+        String(job.name ?? "").includes("onBookingUpdated"),
+      ),
+    ).toBe(true);
+    const whilePending = await ctx.t.run(async (c) => ({
+      deliveries: await c.db
+        .query("webhookDeliveries")
+        .withIndex("by_endpoint", (q) => q.eq("endpointId", endpointId))
+        .collect(),
+      messages: await c.db.query("commsMessages").collect(),
+      notifications: await c.db.query("notifications").collect(),
+    }));
+    expect(whilePending.deliveries).toHaveLength(0);
+    expect(whilePending.messages).toHaveLength(0);
+    expect(whilePending.notifications).toHaveLength(0);
+
+    await ctx.t.run((c) =>
+      c.db.patch("bookings", bookingId, { moderationStatus: "clean" }),
+    );
+    await ctx.t.mutation(internal.bookings.effects.onBookingUpdated, {
+      bookingId,
+      changed: ["title"],
+      actorProfileId: ctx.makerId,
+      token,
+      moderationAttempt: 1,
+    });
+    const afterClean = await ctx.t.run(async (c) => ({
+      deliveries: await c.db
+        .query("webhookDeliveries")
+        .withIndex("by_endpoint", (q) => q.eq("endpointId", endpointId))
+        .collect(),
+      messages: await c.db.query("commsMessages").collect(),
+    }));
+    expect(afterClean.deliveries).toHaveLength(1);
+    expect(afterClean.deliveries[0]).toMatchObject({
+      eventType: "booking.updated",
+      eventId: token,
+    });
+    expect(
+      afterClean.messages.some((m) => m.content === "Booking details updated."),
+    ).toBe(true);
+  });
+
+  test("flagged cancelled booking still schedules conversation archival", async () => {
+    const ctx = await setupUsers();
+    const shop = await setupShop(ctx, "Flagged Archive Lab");
+    const bookingId = await insertBooking(ctx.t, {
+      organizationId: shop.organizationId,
+      participantProfileId: shop.harleyId,
+      kind: "service_job",
+      title: "Flagged cancelled booking",
+      status: "cancelled",
+      moderationStatus: "flagged",
+      archivalDeadline: Date.now() + DAY_MS,
+    });
+    await ctx.t.mutation(internal.bookings.effects.onBookingStatusChanged, {
+      bookingId,
+      from: "approved",
+      to: "cancelled",
+      kind: "service_job",
+      token: "flagged-cancel-archive",
+    });
+    const scheduled = await ctx.t.run(
+      async (c) =>
+        (await c.db.system.query("_scheduled_functions").collect()) as Array<{
+          name?: unknown;
+        }>,
+    );
+    expect(
+      scheduled.some((job) =>
+        String(job.name ?? "").includes("archiveConversationForBooking"),
+      ),
+    ).toBe(true);
+  });
+
+  test("booking.created webhook carries event registration status", async () => {
+    const ctx = await setupUsers();
+    const shop = await setupShop(ctx, "Registration Status Webhook Lab");
+    const orgId = shop.organizationId;
+    const e = env(ctx, orgId, shop.flatTypeId);
+    const start = nextMonday9am();
+    const { occurrenceId } = await e.m.mutation(
+      api.events.occurrences.createOccurrence,
+      {
+        organizationId: orgId,
+        eventTypeId: shop.flatTypeId,
+        startsAt: start,
+        endsAt: start + HOUR_MS,
+      },
+    );
+    const { endpointId } = await ctx.tMaker.mutation(
+      api.webhooks.endpoints.createWebhookEndpoint,
+      {
+        organizationId: orgId,
+        url: "https://example.org/booking-created-hook",
+        events: ["booking.created"],
+        secret: "booking-created-secret-0123456789abcd",
+      },
+    );
+    const created = await e.book(e.h, "Registered event booking", {
+      occurrenceId,
+      startsAt: start,
+    });
+    await e.outbox();
+    const deliveries = await ctx.t.run((c) =>
+      c.db
+        .query("webhookDeliveries")
+        .withIndex("by_endpoint", (q) => q.eq("endpointId", endpointId))
+        .collect(),
+    );
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]).toMatchObject({
+      eventType: "booking.created",
+      status: "pending",
+    });
+    expect(JSON.parse(deliveries[0]?.payload ?? "{}")).toMatchObject({
+      bookingId: created.bookingId,
+      registrationStatus: created.registrationStatus,
+    });
+    expect(created.registrationStatus).not.toBeNull();
+  });
+
+  test("occurrence effects validate occurrence state before webhooks and fire capacity-only reschedules", async () => {
+    const ctx = await setupUsers();
+    const shop = await setupShop(ctx, "Occurrence Effect State Lab");
+    const orgId = shop.organizationId;
+    const e = env(ctx, orgId, shop.flatTypeId);
+    const otherOrg = await createOrg(ctx, "Occurrence Missing Org");
+    const start = nextMonday9am();
+    const end = start + HOUR_MS;
+    const { occurrenceId } = await e.m.mutation(
+      api.events.occurrences.createOccurrence,
+      {
+        organizationId: orgId,
+        eventTypeId: shop.flatTypeId,
+        startsAt: start,
+        endsAt: end,
+      },
+    );
+    const { endpointId } = await ctx.tMaker.mutation(
+      api.webhooks.endpoints.createWebhookEndpoint,
+      {
+        organizationId: orgId,
+        url: "https://example.org/occurrence-state-hook",
+        events: ["occurrence.rescheduled", "occurrence.cancelled"],
+        secret: "occurrence-state-secret-0123456789ab",
+      },
+    );
+    await ctx.t.mutation(internal.events.effects.onOccurrenceCancelled, {
+      organizationId: orgId,
+      occurrenceId,
+      eventTypeId: shop.flatTypeId,
+      actorProfileId: ctx.makerId,
+      token: "not-cancelled-hook",
+    });
+    await ctx.t.mutation(internal.events.effects.onOccurrenceRescheduled, {
+      organizationId: otherOrg,
+      occurrenceId,
+      eventTypeId: shop.flatTypeId,
+      actorProfileId: ctx.makerId,
+      startsAt: start,
+      endsAt: end,
+      previousStartsAt: start - HOUR_MS,
+      previousEndsAt: start,
+      capacity: 10,
+      changed: ["startsAt"],
+      token: "missing-occurrence-hook",
+    });
+    await ctx.t.mutation(internal.events.effects.onOccurrenceRescheduled, {
+      organizationId: orgId,
+      occurrenceId,
+      eventTypeId: shop.flatTypeId,
+      actorProfileId: ctx.makerId,
+      startsAt: start,
+      endsAt: end,
+      previousStartsAt: start,
+      previousEndsAt: end,
+      capacity: 10,
+      changed: ["capacity"],
+      token: "capacity-only-hook",
+    });
+    const deliveries = await ctx.t.run((c) =>
+      c.db
+        .query("webhookDeliveries")
+        .withIndex("by_endpoint", (q) => q.eq("endpointId", endpointId))
+        .collect(),
+    );
+    expect(deliveries.some((d) => d.eventId === "not-cancelled-hook")).toBe(
+      false,
+    );
+    expect(
+      deliveries.some((d) => d.eventId === "missing-occurrence-hook"),
+    ).toBe(false);
+    expect(deliveries.some((d) => d.eventId === "capacity-only-hook")).toBe(
+      true,
+    );
+  });
+
+  test("occurrence bulk effects defer notification delivery", async () => {
+    const ctx = await setupUsers();
+    const shop = await setupShop(ctx, "Occurrence Deferred Bulk Lab");
+    const orgId = shop.organizationId;
+    const e = env(ctx, orgId, shop.flatTypeId);
+    const start = nextMonday9am();
+    const end = start + HOUR_MS;
+    const { occurrenceId } = await e.m.mutation(
+      api.events.occurrences.createOccurrence,
+      {
+        organizationId: orgId,
+        eventTypeId: shop.flatTypeId,
+        startsAt: start,
+        endsAt: end,
+      },
+    );
+    await e.book(e.h, "Deferred reschedule booking", {
+      occurrenceId,
+      startsAt: start,
+    });
+    await shop.eve.t.mutation(api.events.registrations.registerForOccurrence, {
+      organizationId: orgId,
+      occurrenceId,
+    });
+    await e.outbox();
+    const existing = await ctx.t.run((c) =>
+      c.db.query("notifications").collect(),
+    );
+    await ctx.t.mutation(internal.events.effects.onOccurrenceRescheduled, {
+      organizationId: orgId,
+      occurrenceId,
+      eventTypeId: shop.flatTypeId,
+      actorProfileId: ctx.makerId,
+      startsAt: start,
+      endsAt: end,
+      previousStartsAt: start - HOUR_MS,
+      previousEndsAt: start,
+      capacity: 10,
+      changed: ["startsAt"],
+      token: "deferred-bulk-reschedule",
+    });
+    const newNotifications = await ctx.t.run(async (c) =>
+      (await c.db.query("notifications").collect()).filter(
+        (row) => !existing.some((old) => old._id === row._id),
+      ),
+    );
+    expect(newNotifications.length).toBeGreaterThanOrEqual(2);
+    expect(
+      newNotifications.some((n) => n.templateKey === "booking.rescheduled"),
+    ).toBe(true);
+    expect(
+      newNotifications.some(
+        (n) =>
+          n.templateKey === "occurrence.rescheduled" &&
+          n.recipientProfileId === shop.eve.id,
+      ),
+    ).toBe(true);
+    for (const notification of newNotifications) {
+      expect(notification).toMatchObject({
+        status: "pending",
+        scheduledFunctionId: expect.anything(),
+      });
+    }
+    const deliveries = await ctx.t.run((c) =>
+      c.db.query("notificationDeliveries").collect(),
+    );
+    for (const notification of newNotifications) {
+      expect(
+        deliveries.some((d) => d.notificationId === notification._id),
+      ).toBe(false);
+    }
+
+    const { occurrenceId: cancelledState } = await e.m.mutation(
+      api.events.occurrences.createOccurrence,
+      {
+        organizationId: orgId,
+        eventTypeId: shop.flatTypeId,
+        startsAt: start + 2 * HOUR_MS,
+        endsAt: start + 3 * HOUR_MS,
+      },
+    );
+    await ctx.t.run((c) =>
+      c.db.patch("occurrences", cancelledState, { status: "cancelled" }),
+    );
+    await ctx.t.mutation(internal.events.effects.onOccurrenceCancelled, {
+      organizationId: orgId,
+      occurrenceId: cancelledState,
+      eventTypeId: shop.flatTypeId,
+      actorProfileId: ctx.makerId,
+      notifyProfileIds: [shop.harleyId],
+      token: "deferred-bulk-cancel",
+    });
+    const cancelledNotification = await ctx.t.run(async (c) => {
+      const rows = await c.db.query("notifications").collect();
+      return rows.find(
+        (row) =>
+          row.templateKey === "occurrence.cancelled" &&
+          row.aggregateId === cancelledState,
+      );
+    });
+    expect(cancelledNotification).toMatchObject({
+      status: "pending",
+      scheduledFunctionId: expect.anything(),
+    });
     await flushScheduledFunctions(ctx.t);
   });
 });

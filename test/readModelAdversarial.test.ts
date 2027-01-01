@@ -2,10 +2,6 @@ import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import {
-  isDeadLetteredDomainEvent,
-  listDomainEventFailureProjectionForOrg,
-} from "../convex/outbox/service/read";
-import {
   addMember,
   DAY_MS,
   HOUR_MS,
@@ -378,15 +374,6 @@ describe("read-model adversarial contracts", () => {
           attempts: 1,
           nextAttemptAt: now,
         });
-        await c.db.insert("domainEvents", {
-          organizationId: org,
-          aggregateType: "booking",
-          aggregateId: `exact-event-${i}`,
-          eventType: "booking.created",
-          payload: "{}",
-          consumedAt: now,
-          attempts: 1,
-        });
       }
       for (let i = 0; i < 100; i += 1) {
         await c.db.insert("notifications", {
@@ -412,92 +399,10 @@ describe("read-model adversarial contracts", () => {
       organizationId: org,
     });
     expect(inbox.deliveryFailures.countsCapped).toBe(false);
-    expect(inbox.deliveryFailures.domainEvents.count).toBe(0);
     expect(inbox.deliveryFailures.webhooks.count).toBe(0);
     expect(inbox.deliveryFailures.notifications.count).toBe(100);
     expect(inbox.deliveryFailures.notifications.recent).toHaveLength(5);
     expect(inbox.truncated.deliveryFailures).toBe(true);
-  }, 60_000);
-
-  test("dead-letter predicate is consistent between read projection and requeue", async () => {
-    const malformed = {
-      deadLetteredAt: 123,
-      consumedAt: 0,
-      attempts: 5,
-      lastError: "looks dead but never consumed",
-    };
-    expect(isDeadLetteredDomainEvent(malformed)).toBe(false);
-    expect(isDeadLetteredDomainEvent({ ...malformed, consumedAt: 100 })).toBe(
-      true,
-    );
-    expect(
-      isDeadLetteredDomainEvent({
-        consumedAt: 100,
-        attempts: 5,
-        lastError: "legacy dead",
-      }),
-    ).toBe(true);
-    expect(
-      isDeadLetteredDomainEvent({
-        consumedAt: 0,
-        attempts: 5,
-        lastError: "still retrying",
-      }),
-    ).toBe(false);
-
-    const ctx = await setupUsers();
-    const org = await labOrg(
-      ctx,
-      "Dead Letter Consistency Lab",
-      "dead-letter-consistency-lab",
-    );
-    const now = Date.now();
-    const insertEvent = (
-      eventType: string,
-      consumedAt: number,
-      lastError: string,
-    ) =>
-      ctx.t.run((c) =>
-        c.db.insert("domainEvents", {
-          organizationId: org,
-          aggregateType: "booking",
-          aggregateId: eventType,
-          eventType,
-          payload: "{}",
-          consumedAt,
-          attempts: 5,
-          deadLetteredAt: now,
-          lastError,
-        }),
-      );
-    const malformedId = await insertEvent(
-      "malformed.dead",
-      0,
-      "looks dead but never consumed",
-    );
-    const genuineId = await insertEvent("genuine.dead", now, "genuinely dead");
-
-    const proj = await ctx.t.run((c) =>
-      listDomainEventFailureProjectionForOrg(c, {
-        organizationId: org,
-        scanLimit: 10,
-        recentLimit: 10,
-      }),
-    );
-    const ids = proj.items.map((r) => r.eventId);
-    expect(ids).toContain(genuineId);
-    expect(ids).not.toContain(malformedId);
-
-    await expect(
-      ctx.tMaker.mutation(api.bookings.outbox.requeueDeadLetterEvent, {
-        eventId: malformedId,
-      }),
-    ).rejects.toThrow(/Domain event is not dead-lettered/);
-    expect(
-      await ctx.tMaker.mutation(api.bookings.outbox.requeueDeadLetterEvent, {
-        eventId: genuineId,
-      }),
-    ).toEqual({ eventId: genuineId, requeued: true });
   }, 60_000);
 
   test("public organization count agrees with list when 500 hidden types precede one visible", async () => {

@@ -6,6 +6,7 @@ import {
   evaluateTransition,
   type WorkflowDefinition,
 } from "../../../shared/workflowEngine";
+import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx } from "../../_generated/server";
 import {
@@ -23,7 +24,7 @@ import {
   actorEffectiveOrgRole,
   orgActorKindForRole,
 } from "../../lib/authz";
-import { emitBookingEvent, writeBookingAudit } from "./bookingAudit";
+import { writeBookingAudit } from "./bookingAudit";
 import { listBookingLineDocsByBooking } from "./lines";
 import { sumRecordedPaymentsByBooking } from "./paymentMath";
 import {
@@ -567,7 +568,7 @@ async function resolveTransitionOccurrenceSeat(
   return seat.status;
 }
 async function commitBookingTransition(
-  ctx: Pick<MutationCtx, "db">,
+  ctx: Pick<MutationCtx, "db" | "scheduler">,
   booking: Doc<"bookings">,
   args: {
     from: BookingStatus;
@@ -592,23 +593,7 @@ async function commitBookingTransition(
         ? { archivalDeadline: undefined }
         : {}),
   });
-  await emitBookingEvent(
-    ctx,
-    booking.organizationId,
-    booking._id,
-    "booking.statusChanged",
-    { bookingId: booking._id, from, to, kind: booking.kind },
-  );
-  if (to === "cancelled") {
-    await emitBookingEvent(
-      ctx,
-      booking.organizationId,
-      booking._id,
-      "booking.cancelled",
-      { bookingId: booking._id, from },
-    );
-  }
-  await writeBookingAudit(
+  const auditId = await writeBookingAudit(
     ctx,
     booking.organizationId,
     args.actorProfileId,
@@ -617,9 +602,32 @@ async function commitBookingTransition(
     booking._id,
     `${from}->${to}`,
   );
+  const token = String(auditId);
+  await ctx.scheduler.runAfter(
+    0,
+    internal.bookings.effects.onBookingStatusChanged,
+    {
+      bookingId: booking._id,
+      from,
+      to,
+      kind: booking.kind,
+      token,
+    },
+  );
+  if (to === "cancelled") {
+    await ctx.scheduler.runAfter(
+      0,
+      internal.bookings.effects.onBookingCancelled,
+      {
+        bookingId: booking._id,
+        from,
+        token: `${token}:cancelled`,
+      },
+    );
+  }
 }
 async function maybeAutoAdvancePrepaid(
-  ctx: Pick<MutationCtx, "db">,
+  ctx: Pick<MutationCtx, "db" | "scheduler">,
   booking: Doc<"bookings">,
   args: {
     def: WorkflowDefinition;
@@ -655,7 +663,7 @@ async function maybeAutoAdvancePrepaid(
   };
 }
 export async function transitionBooking(
-  ctx: Pick<MutationCtx, "db">,
+  ctx: Pick<MutationCtx, "db" | "scheduler">,
   args: TransitionBookingArgs,
 ): Promise<TransitionBookingResult> {
   const { booking, to } = args;

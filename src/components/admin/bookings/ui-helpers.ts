@@ -1,34 +1,6 @@
 // Pure UI/domain helpers for the admin booking detail/actions UI.
 import { isViewerPlatformAdmin } from "@/components/admin/shared/permissions";
 
-export interface OutboxEventLike {
-  consumedAt: number;
-  attempts: number;
-  lastError: string | null;
-  deadLetteredAt?: number | null;
-}
-export type OutboxDeliveryState = "dead_letter" | "pending" | "processed";
-const DEAD_LETTER_ATTEMPTS = 5;
-/**
- * Mirrors backend `isDeadLetteredDomainEvent`: dead only once consumed, via
- * `deadLetteredAt` or legacy exhausted attempts with a recorded error.
- */
-export function isOutboxDeadLettered(event: OutboxEventLike): boolean {
-  if (event.consumedAt === 0) return false;
-  const hasDeadLetterMarker =
-    event.deadLetteredAt !== undefined && event.deadLetteredAt !== null;
-  const hasLegacyExhaustion =
-    event.attempts >= DEAD_LETTER_ATTEMPTS && Boolean(event.lastError);
-  return hasDeadLetterMarker || hasLegacyExhaustion;
-}
-/** Delivery badge state for a domain-event timeline row. */
-export function getOutboxDeliveryState(
-  event: OutboxEventLike,
-): OutboxDeliveryState {
-  if (isOutboxDeadLettered(event)) return "dead_letter";
-  if (event.consumedAt !== 0) return "processed";
-  return "pending";
-}
 export interface BookingViewerProfile {
   _id: string;
   orgRole?: string | null;

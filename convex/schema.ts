@@ -70,7 +70,12 @@ export default defineSchema({
     targetType: v.string(),
     targetId: v.string(),
     details: v.optional(v.string()),
-  }).index("by_org", ["organizationId"]),
+  })
+    // Kept for org-wide creation-time scans; by_org_target serves booking
+    // timelines with a targetType sort order.
+    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
+    .index("by_org", ["organizationId"])
+    .index("by_org_target", ["organizationId", "targetType", "targetId"]),
 
   // --------------------------------------------------------
   // Events, catalog, and files
@@ -555,55 +560,6 @@ export default defineSchema({
     .index("by_org_mode_reference", ["organizationId", "mode", "reference"])
     .index("by_org_status_kind", ["organizationId", "status", "kind"])
     .index("by_payment_intent", ["paymentIntentId"]),
-
-  domainEvents: defineTable({
-    organizationId: v.optional(v.id("organizations")),
-    aggregateType: v.string(),
-    aggregateId: v.string(),
-    eventType: v.string(),
-    payload: v.string(),
-    /** Immutable event-time metadata for trust-sensitive consumers (never user-patchable). */
-    snapshot: v.optional(v.string()),
-    consumedAt: v.number(),
-    attempts: v.number(),
-    /** Per-aggregate delivery ordering sequence (optional for legacy rows). */
-    sequence: v.optional(v.number()),
-    /** Dispatcher lane separating state projection from side-effect dispatch. */
-    lane: v.optional(v.union(v.literal("state"), v.literal("effect"))),
-    /** Earliest time this event may be retried after a failure (0 = now). */
-    nextAttemptAt: v.optional(v.number()),
-    lastError: v.optional(v.string()),
-    /** Set when the event exhausted retries and was permanently dead-lettered. */
-    deadLetteredAt: v.optional(v.number()),
-  })
-    .index("by_due", ["consumedAt", "nextAttemptAt"])
-    .index("by_org", ["organizationId"])
-    // Needed for aggregate-wide scans that do not order by sequence;
-    // by_aggregate_sequence orders events within the aggregate.
-    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
-    .index("by_aggregate", ["aggregateType", "aggregateId"])
-    .index("by_aggregate_sequence", [
-      "aggregateType",
-      "aggregateId",
-      "sequence",
-    ])
-    // Per-aggregate ordering queries pending rows without scanning past
-    // already-consumed history, and dead-lettered state rows directly.
-    .index("by_aggregate_lane_consumed_sequence", [
-      "aggregateType",
-      "aggregateId",
-      "lane",
-      "consumedAt",
-      "sequence",
-    ])
-    .index("by_aggregate_lane_deadletter_sequence", [
-      "aggregateType",
-      "aggregateId",
-      "lane",
-      "deadLetteredAt",
-      "sequence",
-    ])
-    .index("by_lane_due", ["lane", "consumedAt", "nextAttemptAt"]),
 
   userProfile: defineTable({
     userId: v.string(),

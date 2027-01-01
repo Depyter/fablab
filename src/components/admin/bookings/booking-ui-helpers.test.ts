@@ -2,20 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   type BookingViewerProfile,
   canStaffAct,
-  getOutboxDeliveryState,
-  isOutboxDeadLettered,
   isPlatformAdmin,
-  type OutboxEventLike,
   viewerIsOrgAdmin,
 } from "./ui-helpers";
-
-const event = (overrides: Partial<OutboxEventLike>): OutboxEventLike => ({
-  consumedAt: 0,
-  attempts: 0,
-  lastError: null,
-  deadLetteredAt: null,
-  ...overrides,
-});
 
 const profile = (
   overrides: Partial<BookingViewerProfile> = {},
@@ -24,73 +13,6 @@ const profile = (
   orgRole: "staff",
   privileges: [],
   ...overrides,
-});
-
-describe("outbox dead-letter predicate", () => {
-  it("detects real dead-lettered rows (consumedAt > 0 with deadLetteredAt)", () => {
-    const dead = event({
-      consumedAt: 1_000,
-      deadLetteredAt: 1_000,
-      attempts: 5,
-      lastError: "provider exploded",
-    });
-    expect(isOutboxDeadLettered(dead)).toBe(true);
-    expect(getOutboxDeliveryState(dead)).toBe("dead_letter");
-  });
-
-  it("detects legacy exhausted rows even without deadLetteredAt", () => {
-    expect(
-      isOutboxDeadLettered(
-        event({
-          consumedAt: 500,
-          deadLetteredAt: null,
-          attempts: 5,
-          lastError: "boom",
-        }),
-      ),
-    ).toBe(true);
-    expect(
-      isOutboxDeadLettered(
-        event({
-          consumedAt: 500,
-          deadLetteredAt: undefined,
-          attempts: 6,
-          lastError: "boom",
-        }),
-      ),
-    ).toBe(true);
-  });
-
-  it("does not treat malformed marker-only pending rows as dead", () => {
-    const markerOnly = event({
-      consumedAt: 0,
-      deadLetteredAt: 1_000,
-      attempts: 5,
-      lastError: "boom",
-    });
-    expect(isOutboxDeadLettered(markerOnly)).toBe(false);
-    expect(getOutboxDeliveryState(markerOnly)).toBe("pending");
-  });
-
-  it("requires both exhausted attempts and a recorded error for legacy rows", () => {
-    expect(
-      isOutboxDeadLettered(
-        event({ consumedAt: 500, attempts: 4, lastError: "boom" }),
-      ),
-    ).toBe(false);
-    expect(
-      isOutboxDeadLettered(
-        event({ consumedAt: 500, attempts: 5, lastError: null }),
-      ),
-    ).toBe(false);
-  });
-
-  it("classifies pending vs processed rows", () => {
-    expect(getOutboxDeliveryState(event({ consumedAt: 0 }))).toBe("pending");
-    expect(
-      getOutboxDeliveryState(event({ consumedAt: 123, attempts: 1 })),
-    ).toBe("processed");
-  });
 });
 
 describe("booking action privilege helpers", () => {

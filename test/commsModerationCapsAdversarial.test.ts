@@ -29,26 +29,6 @@ const insertBooking = (
     totalCents: 1000,
   });
 
-const insertDomainEvent = (
-  ctx: Ctx,
-  organizationId: Id<"organizations">,
-  bookingId: Id<"bookings">,
-  eventType: string,
-  payload: Record<string, unknown>,
-) =>
-  ctx.t.run((c) =>
-    c.db.insert("domainEvents", {
-      organizationId,
-      aggregateType: "booking",
-      aggregateId: bookingId,
-      eventType,
-      payload: JSON.stringify(payload),
-      consumedAt: 0,
-      attempts: 0,
-      nextAttemptAt: 0,
-    }),
-  );
-
 async function expectNoLeak(ctx: Ctx, secrets: string[]) {
   const rows = await ctx.t.run(async (c) => ({
     messages: await c.db.query("commsMessages").collect(),
@@ -151,18 +131,10 @@ describe("booking-derived moderation gating (outbox effects)", () => {
       [BookingModeration, string]
     >) {
       const bookingId = await insertBooking(ctx, orgId, title, mod);
-      await insertDomainEvent(ctx, orgId, bookingId, "booking.created", {
+      await ctx.t.mutation(internal.bookings.effects.onBookingCreated, {
         bookingId,
       });
     }
-
-    expect(
-      await ctx.t.action(internal.bookings.outbox.processDomainEvents, {}),
-    ).toMatchObject({
-      processed: 2,
-      failed: 0,
-      deadLettered: 0,
-    });
     await expectNoLeak(ctx, [titles.flagged, titles.failed]);
     expect(await countRows(ctx)).toEqual({
       messages: 0,
@@ -176,42 +148,16 @@ describe("booking-derived moderation gating (outbox effects)", () => {
     const orgId = await setupOrg(ctx, "Moderation Caps Pending Lab");
     const title = "PendingTitleABC";
     const bookingId = await insertBooking(ctx, orgId, title, "pending");
-    const eventId = await insertDomainEvent(
-      ctx,
-      orgId,
+    await ctx.t.mutation(internal.bookings.effects.onBookingCreated, {
       bookingId,
-      "booking.created",
-      { bookingId },
-    );
-
-    expect(
-      await ctx.t.action(internal.bookings.outbox.processDomainEvents, {}),
-    ).toMatchObject({
-      processed: 0,
-      failed: 1,
-      deadLettered: 0,
     });
-    const afterFirst = await ctx.t.run((c) =>
-      c.db.get("domainEvents", eventId),
-    );
-    expect(afterFirst).toMatchObject({ attempts: 1, consumedAt: 0 });
-    expect(afterFirst?.deadLetteredAt).toBeUndefined();
-    expect(afterFirst?.lastError).toMatch(/moderation pending/);
     await expectNoLeak(ctx, [title]);
 
     await ctx.t.run((c) =>
       c.db.patch("bookings", bookingId, { moderationStatus: "clean" }),
     );
-    const retryAt = afterFirst?.nextAttemptAt ?? Date.now();
-    expect(retryAt).toBeGreaterThan(0);
-    expect(
-      await ctx.t.action(internal.bookings.outbox.processDomainEvents, {
-        now: retryAt,
-      }),
-    ).toMatchObject({
-      processed: 1,
-      failed: 0,
-      deadLettered: 0,
+    await ctx.t.mutation(internal.bookings.effects.onBookingCreated, {
+      bookingId,
     });
 
     const rows = await ctx.t.run(async (c) => {
@@ -289,17 +235,13 @@ describe("booking-derived moderation gating (outbox effects)", () => {
         recordedBy: ctx.makerId,
       }),
     );
-    await insertDomainEvent(ctx, orgId, bookingId, "payment.recorded", {
+    await ctx.t.mutation(internal.bookings.effects.onPaymentRecorded, {
       bookingId,
       paymentId,
-    });
-
-    expect(
-      await ctx.t.action(internal.bookings.outbox.processDomainEvents, {}),
-    ).toMatchObject({
-      processed: 1,
-      failed: 0,
-      deadLettered: 0,
+      amountCents: 500,
+      reference,
+      verified: true,
+      token: "moderation-payment-test",
     });
     await expectNoLeak(ctx, [title, reference]);
     expect(await countRows(ctx)).toMatchObject({

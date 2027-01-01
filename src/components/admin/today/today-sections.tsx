@@ -58,16 +58,11 @@ export function DeliveryIssuesSection({
   failures: DeliveryFailures;
   now: number;
 }) {
-  const total =
-    failures.domainEvents.count +
-    failures.webhooks.count +
-    failures.notifications.count;
+  const total = failures.webhooks.count + failures.notifications.count;
   // Dismissed until the failure set changes, then resurface.
   const signature = [
-    failures.domainEvents.count,
     failures.webhooks.count,
     failures.notifications.count,
-    ...failures.domainEvents.recent.map((event) => event.eventId),
     ...failures.webhooks.recent.map((delivery) => delivery.deliveryId),
     ...failures.notifications.recent.map((n) => n.notificationId),
   ].join("|");
@@ -78,13 +73,6 @@ export function DeliveryIssuesSection({
   );
   if (total === 0 || dismissedSignature === signature) return null;
   const rows = [
-    ...failures.domainEvents.recent.map((event) => ({
-      key: event.eventId,
-      title: event.eventType,
-      kind: "System event",
-      meta: `${event.attempts} attempts · ${relativeLabel(event.createdAt, now)}`,
-      error: event.lastError,
-    })),
     ...failures.webhooks.recent.map((delivery) => ({
       key: delivery.deliveryId,
       title: delivery.eventType,
@@ -151,12 +139,6 @@ export function DeliveryIssuesSection({
           ))}
         </ul>
         <p className="mt-2.5 border-t border-destructive/20 pt-2.5 text-xs leading-snug text-muted-foreground">
-          {plural(
-            failures.domainEvents.count,
-            "dead-lettered system event",
-            "dead-lettered system events",
-          )}{" "}
-          ·{" "}
           {plural(
             failures.webhooks.count,
             "failing webhook delivery",

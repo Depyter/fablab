@@ -19,19 +19,6 @@ describe("review fixes: admin inbox truncation flags", () => {
     const organizationId = await createOrg(ctx, "Review Inbox Delivery");
     const now = Date.now();
     await ctx.t.run(async (c) => {
-      for (let i = 0; i < 11; i++) {
-        await c.db.insert("domainEvents", {
-          organizationId,
-          aggregateType: "booking",
-          aggregateId: `review-event-${i}`,
-          eventType: "booking.reviewDead",
-          payload: "{}",
-          consumedAt: now + i,
-          attempts: 5,
-          lastError: "dead",
-          deadLetteredAt: now + i,
-        });
-      }
       const endpointId = await c.db.insert("webhookEndpoints", {
         organizationId,
         url: "https://example.test/review-hook",
@@ -77,8 +64,6 @@ describe("review fixes: admin inbox truncation flags", () => {
     });
     expect(inbox.deliveryFailures.countsCapped).toBe(false);
     expect(inbox.truncated.deliveryFailures).toBe(true);
-    expect(inbox.deliveryFailures.domainEvents.count).toBe(11);
-    expect(inbox.deliveryFailures.domainEvents.recent).toHaveLength(10);
     expect(inbox.deliveryFailures.webhooks.count).toBe(11);
     expect(inbox.deliveryFailures.webhooks.recent).toHaveLength(10);
     expect(inbox.deliveryFailures.notifications.count).toBe(11);

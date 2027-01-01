@@ -54,7 +54,7 @@ async function createBookingForChat(
       lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR_MS }],
     },
   );
-  await ctx.t.action(internal.bookings.outbox.processDomainEvents, {});
+  await flushScheduledFunctions(ctx.t);
   return booking.bookingId;
 }
 
@@ -764,10 +764,7 @@ describe("Phase 7.2 comms chat gaps", () => {
       bookingId,
       to: "cancelled",
     });
-    expect(
-      (await ctx.t.action(internal.bookings.outbox.processDomainEvents, {}))
-        .failed,
-    ).toBe(0);
+    await flushScheduledFunctions(ctx.t);
 
     const expectBlocked = async (
       pattern: RegExp,
@@ -876,37 +873,12 @@ describe("Phase 7.2 comms chat gaps", () => {
       ),
     ).toHaveLength(1);
 
-    await ctx.t.run((c) =>
-      c.db.insert("domainEvents", {
-        organizationId,
-        aggregateType: "booking",
-        aggregateId: bookingId,
-        eventType: "booking.statusChanged",
-        payload: JSON.stringify({
-          bookingId,
-          from: "cancelled",
-          to: "cancelled",
-        }),
-        consumedAt: 0,
-        attempts: 0,
-        nextAttemptAt: 0,
-      }),
-    );
-    expect(
-      (await ctx.t.action(internal.bookings.outbox.processDomainEvents, {}))
-        .failed,
-    ).toBe(0);
-    await expectArchivedState(true);
-
     await ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
       organizationId,
       bookingId,
       to: "pending",
     });
-    expect(
-      (await ctx.t.action(internal.bookings.outbox.processDomainEvents, {}))
-        .failed,
-    ).toBe(0);
+    await flushScheduledFunctions(ctx.t);
     await expectArchivedState(false);
 
     await ctx.tHarley.mutation(api.comms.chat.sendMessage, {

@@ -7,6 +7,7 @@ import { deriveStockStatus } from "../../../shared/ledger";
 import { MAX_WINDOW_DURATION_MS, MS_PER_DAY } from "../../../shared/primitives";
 import type { RecurrenceRule } from "../../../shared/schedule";
 import { expandRecurrenceZoned } from "../../../shared/zonedTime";
+import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import {
@@ -38,7 +39,6 @@ import {
   cancelNotificationsForAggregate,
   cancelRemindersForAggregate,
 } from "../../notify/service";
-import { emitDomainEvent } from "../../outbox/service";
 import { loadEventType } from "./eventTypes";
 import {
   countSeatHolding,
@@ -1180,7 +1180,7 @@ async function validateOccurrenceResourceSwap(
   }
 }
 export async function updateOccurrence(
-  ctx: DbCtx,
+  ctx: SchedulerCtx,
   args: {
     organizationId: Id<"organizations">;
     actorProfileId: Id<"userProfile">;
@@ -1295,25 +1295,7 @@ export async function updateOccurrence(
     const fresh = await ctx.db.get("occurrences", occurrence._id);
     if (fresh) await recountAndPromote(ctx, fresh);
   }
-  if (changed.length > 0)
-    await emitDomainEvent(ctx, {
-      organizationId,
-      aggregateType: "occurrence",
-      aggregateId: occurrence._id,
-      eventType: "occurrence.rescheduled",
-      payload: {
-        occurrenceId: occurrence._id,
-        eventTypeId: occurrence.eventTypeId,
-        startsAt: newStartsAt,
-        endsAt: newEndsAt,
-        previousStartsAt: occurrence.startsAt,
-        previousEndsAt: occurrence.endsAt,
-        capacity: newCapacity,
-        changed,
-        actorProfileId: args.actorProfileId,
-      },
-    });
-  await writeAudit(ctx, {
+  const auditId = await writeAudit(ctx, {
     organizationId,
     actorProfileId: args.actorProfileId,
     action: "occurrence.updated",
@@ -1321,6 +1303,25 @@ export async function updateOccurrence(
     targetId: occurrence._id,
     details: auditChanged.join(","),
   });
+  if (changed.length > 0) {
+    await ctx.scheduler.runAfter(
+      0,
+      internal.events.effects.onOccurrenceRescheduled,
+      {
+        organizationId,
+        occurrenceId: occurrence._id,
+        eventTypeId: occurrence.eventTypeId,
+        actorProfileId: args.actorProfileId,
+        startsAt: newStartsAt,
+        endsAt: newEndsAt,
+        previousStartsAt: occurrence.startsAt,
+        previousEndsAt: occurrence.endsAt,
+        capacity: newCapacity,
+        changed,
+        token: String(auditId),
+      },
+    );
+  }
   return { occurrenceId: occurrence._id, changed: true };
 }
 export async function createEventSeries(
@@ -1643,18 +1644,18 @@ export async function cancelOccurrenceRecord(
     aggregateType: "occurrence",
     aggregateId: occurrence._id,
   });
-  await emitDomainEvent(ctx, {
-    organizationId,
-    aggregateType: "occurrence",
-    aggregateId: occurrence._id,
-    eventType: "occurrence.cancelled",
-    payload: {
+  await ctx.scheduler.runAfter(
+    0,
+    internal.events.effects.onOccurrenceCancelled,
+    {
+      organizationId,
       occurrenceId: occurrence._id,
       eventTypeId: occurrence.eventTypeId,
       actorProfileId: args.actorProfileId,
       ...(notifyProfileIds.length > 0 ? { notifyProfileIds } : {}),
+      token: `occurrence-cancelled:${occurrence._id}`,
     },
-  });
+  );
   await writeAudit(ctx, {
     organizationId,
     actorProfileId: args.actorProfileId,

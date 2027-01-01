@@ -448,9 +448,7 @@ const PUBLIC_PRICING_KEYS = sortedKeys(
 const PUBLIC_MATERIAL_KEYS = sortedKeys(
   "_id category color imageUrl name unit unitPriceCents",
 );
-const DOMAIN_EVENT_LIST_KEYS = sortedKeys(
-  "_id _creationTime organizationId aggregateType aggregateId eventType sequence lane attempts consumedAt nextAttemptAt lastError deadLetteredAt",
-);
+const BOOKING_AUDIT_EVENT_KEYS = sortedKeys("_id action createdAt details");
 
 function sortedObjectKeys(value: unknown): string[] {
   if (!value || typeof value !== "object" || Array.isArray(value)) return [];
@@ -620,19 +618,21 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       expect(r).toMatchObject({ lineId: fx.memberBookingLineId }),
   },
   {
-    ref: "api.bookings.outbox.listDomainEvents",
+    ref: "api.bookings.queries.listBookingAuditEvents",
     access: "staff",
-    call: (a, fx) => a.query(api.bookings.outbox.listDomainEvents, orgArg(fx)),
-    assertAllowed: (r, fx) => {
+    call: (a, fx) =>
+      a.query(api.bookings.queries.listBookingAuditEvents, {
+        ...orgArg(fx),
+        bookingId: fx.memberBookingId,
+      }),
+    assertAllowed: (r) => {
       expectArr(r);
       const rows = r as Array<Record<string, unknown>>;
       expect(rows.length).toBeGreaterThan(0);
       expect(rows.length).toBeLessThanOrEqual(100);
       for (const row of rows) {
-        expect(sortedObjectKeys(row)).toEqual(DOMAIN_EVENT_LIST_KEYS);
-        expect(row.organizationId).toBe(fx.organizationId);
-        expect(row).not.toHaveProperty("payload");
-        expect(row).not.toHaveProperty("snapshot");
+        expect(sortedObjectKeys(row)).toEqual(BOOKING_AUDIT_EVENT_KEYS);
+        expect(typeof row.action).toBe("string");
       }
     },
   },

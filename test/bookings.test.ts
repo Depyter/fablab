@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { api, internal } from "../convex/_generated/api";
+import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { createEventType, HOUR_MS, nextMonday9am, setupOrg } from "./fixtures";
 import { flushScheduledFunctions, setupUsers, type TestActor } from "./helper";
@@ -313,7 +313,7 @@ describe("Phase 3 bookings core", () => {
     });
   });
 
-  test("outbox: events emitted in-tx and consumed idempotently", async () => {
+  test("booking effects: scheduled in-tx and applied idempotently", async () => {
     const ctx = await setupUsers();
     const orgId = await setupOrg(ctx, "Booking Lab");
     const { eventTypeId } = await seedShop(ctx, orgId);
@@ -322,28 +322,23 @@ describe("Phase 3 bookings core", () => {
       organizationId: orgId,
       kind: "service_job",
       eventTypeId,
-      title: "Outbox test",
+      title: "Effect test",
       description: "x",
       lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR_MS }],
     });
 
-    const first = await ctx.t.action(
-      internal.bookings.outbox.processDomainEvents,
-      {},
-    );
-    expect(first.processed).toBeGreaterThanOrEqual(1);
-    expect(first.failed).toBe(0);
-    expect(
-      (await ctx.t.action(internal.bookings.outbox.processDomainEvents, {}))
-        .processed,
-    ).toBe(0);
+    await flushScheduledFunctions(ctx.t);
+    const counts = () =>
+      ctx.t.run(async (c) => ({
+        notifications: (await c.db.query("notifications").collect()).length,
+        messages: (await c.db.query("commsMessages").collect()).length,
+      }));
+    const first = await counts();
+    expect(first.notifications).toBeGreaterThanOrEqual(1);
+    expect(first.messages).toBeGreaterThanOrEqual(1);
 
-    const events = await ctx.tMaker.query(
-      api.bookings.outbox.listDomainEvents,
-      { organizationId: orgId },
-    );
-    expect(events.length).toBeGreaterThanOrEqual(1);
-    expect(events.every((e) => e.consumedAt > 0)).toBe(true);
+    await flushScheduledFunctions(ctx.t);
+    expect(await counts()).toEqual(first);
   });
 
   test("validation: maintenance resource and overlapping capacity rejected; refund recorded", async () => {

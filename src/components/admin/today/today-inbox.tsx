@@ -213,7 +213,6 @@ export function TodayInbox() {
     0,
   );
   const deliveryTotal =
-    data.deliveryFailures.domainEvents.count +
     data.deliveryFailures.webhooks.count +
     data.deliveryFailures.notifications.count;
   const hasDelivery = deliveryTotal > 0;

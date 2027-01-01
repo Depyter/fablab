@@ -52,7 +52,6 @@ import {
   estimateRowsReadBytes,
 } from "../lib/readBudget";
 import { truncateUtf16SafeWithSuffix } from "../lib/text";
-import { listDueDomainEventIdsService } from "../outbox/service";
 export const DEFAULT_RECONCILIATION_LIMIT = 500;
 export const MAX_RECONCILIATION_LIMIT = 500;
 export const MAX_RECONCILIATION_PAGES_PER_RUN = 25;
@@ -1791,27 +1790,4 @@ export async function runReconciliation(
     });
   }
   return rep;
-}
-export interface SweepDueQueuesReport {
-  outbox: boolean;
-}
-/** Hourly O(1) safety-net probe per queue; schedules only overdue workers. */
-export async function sweepDueQueues(
-  ctx: Pick<MutationCtx, "db" | "scheduler">,
-  args: { now?: number } = {},
-): Promise<SweepDueQueuesReport> {
-  const now = args.now === undefined ? Date.now() : assertEpochMs(args.now);
-  const outboxDue = await listDueDomainEventIdsService(ctx, {
-    limit: 1,
-    now,
-  });
-  const outbox = outboxDue.length > 0;
-  if (outbox) {
-    await ctx.scheduler.runAfter(
-      0,
-      internal.bookings.outbox.processDomainEvents,
-      {},
-    );
-  }
-  return { outbox };
 }

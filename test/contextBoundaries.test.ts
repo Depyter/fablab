@@ -47,7 +47,6 @@ const CONTEXT_TABLES = {
     "payments",
     "paymentIntents",
   ],
-  outbox: ["domainEvents"],
   comms: [
     "commsConversations",
     "commsMembers",
@@ -97,7 +96,6 @@ const KNOWN_DOMAIN_CONTEXTS = new Set([
   "webhooks",
   "content",
   "bookings",
-  "outbox",
 ]);
 
 const CROSS_CONTEXT_IMPORT_EXEMPTIONS = new Set([
@@ -122,8 +120,6 @@ const SERVICE_AUTHZ_HELPER_ALLOWLIST = new Set([
   "convex/comms/service/chatCore.ts",
   "convex/comms/service/chatMessages.ts",
   "convex/comms/service/presence.ts",
-  "convex/outbox/service/handlers.ts",
-  "convex/outbox/service/outbox.ts",
 ]);
 
 // Strict allowlist of pure, non-DB-reading helpers/types permitted in the

@@ -7,6 +7,7 @@ import {
 import { mulDivRoundHalfUp, safeMulMoney } from "../../../shared/money";
 import { quotePriceBook } from "../../../shared/pricingEngine";
 import { wallPartsAt } from "../../../shared/zonedTime";
+import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx } from "../../_generated/server";
 import {
@@ -38,7 +39,7 @@ import {
 } from "../../identity/service";
 import { MAX_DATE_MS } from "../../lib/invariants";
 import { isModerationVisible } from "../../lib/moderationState";
-import { emitBookingEvent, writeBookingAudit } from "./bookingAudit";
+import { writeBookingAudit } from "./bookingAudit";
 import { MAX_BOOKING_CHILD_ROWS } from "./bookingsManage";
 import { assertLineWindow } from "./lineWindowGuards";
 import {
@@ -725,18 +726,6 @@ async function finalizeBookingCreated(
   ctx: MutationCtx,
   args: FinalizeBookingCreatedArgs,
 ): Promise<CreateBookingResult> {
-  await emitBookingEvent(
-    ctx,
-    args.organizationId,
-    args.bookingId,
-    "booking.created",
-    {
-      bookingId: args.bookingId,
-      kind: args.kind,
-      totalCents: args.totalCents,
-      registrationStatus: args.registrationStatus,
-    },
-  );
   await writeBookingAudit(
     ctx,
     args.organizationId,
@@ -751,6 +740,10 @@ async function finalizeBookingCreated(
     targetType: "booking",
     targetId: args.bookingId,
     texts: bookingModerationTexts(args.moderationTexts),
+  });
+  await ctx.scheduler.runAfter(0, internal.bookings.effects.onBookingCreated, {
+    bookingId: args.bookingId,
+    registrationStatus: args.registrationStatus,
   });
   return {
     bookingId: args.bookingId,
