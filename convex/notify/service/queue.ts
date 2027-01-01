@@ -186,7 +186,7 @@ export function deferPastQuietHours(
   });
 }
 
-async function quietDeferredAt(
+export async function quietDeferredAt(
   ctx: ReadDbCtx,
   organizationId: Id<"organizations">,
   ts: number,

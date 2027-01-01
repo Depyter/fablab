@@ -71,10 +71,11 @@ function hostOf(url: string): string {
   }
 }
 function DeliveryStatusPill({ status }: { status: string }) {
-  const meta = DELIVERY_STATUS[status] ?? {
-    label: status,
-    variant: "secondary",
-  };
+  const fallback: PillMeta = { label: status, variant: "secondary" };
+  const meta =
+    (Object.hasOwn(DELIVERY_STATUS, status)
+      ? DELIVERY_STATUS[status]
+      : undefined) ?? fallback;
   return <Badge variant={meta.variant}>{meta.label}</Badge>;
 }
 type DeliveriesListProps = { id: EndpointId; label: string };
@@ -401,7 +402,7 @@ export function WebhooksSection() {
   const deleteEndpoint = useMutation(ep.deleteWebhookEndpoint);
   const { run } = useAdminAction();
   const [createOpen, setCreateOpen] = useState(false);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
   const [secretState, setSecretState] = useState<string | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<ConfirmTarget | null>(
     null,
@@ -418,18 +419,32 @@ export function WebhooksSection() {
       ? `${hostOf(confirmEndpoint.url)} will stop receiving events immediately, and its delivery history will be removed. This cannot be undone.`
       : `The current secret for ${hostOf(confirmEndpoint.url)} stops working immediately. Update your receiving service with the new secret right after rotating, or deliveries will fail signature checks.`
     : null;
+  const markEndpointBusy = (endpointId: string, busy: boolean) => {
+    setBusyIds((current) => {
+      const next = new Set(current);
+      if (busy) next.add(endpointId);
+      else next.delete(endpointId);
+      return next;
+    });
+  };
   const handleToggleActive = async (endpoint: Endpoint) => {
-    setBusyId(endpoint._id);
-    await run(
+    const pending = run(
       () =>
         updateEndpoint({ endpointId: endpoint._id, active: !endpoint.active }),
       {
+        actionKey: `toggleActive:${endpoint._id}`,
         successMessage: endpoint.active
           ? "Webhook endpoint paused"
           : "Webhook endpoint activated",
       },
     );
-    setBusyId(null);
+    if (!pending) return;
+    markEndpointBusy(endpoint._id, true);
+    try {
+      await pending;
+    } finally {
+      markEndpointBusy(endpoint._id, false);
+    }
   };
   return (
     <div className="grid gap-6">
@@ -477,7 +492,7 @@ export function WebhooksSection() {
                     key={endpoint._id}
                     endpoint={endpoint}
                     selected={isSelected}
-                    busy={busyId === endpoint._id}
+                    busy={busyIds.has(endpoint._id)}
                     onToggle={() =>
                       setSelectedEndpointId(isSelected ? null : endpoint._id)
                     }

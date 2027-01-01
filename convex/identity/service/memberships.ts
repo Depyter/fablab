@@ -630,8 +630,8 @@ export async function acceptInvitation(
   if (invitation.expiresAt <= Date.now()) {
     throw new ConvexError("Invitation has expired");
   }
-  const invitationEmail = normalizeStoredEmail(invitation.email);
-  if (normalizeStoredEmail(actorProfile.email) !== invitationEmail) {
+  const invitationEmail = normalizeEmail(invitation.email);
+  if (normalizeEmail(actorProfile.email) !== invitationEmail) {
     throw new ConvexError("Invitation email does not match your account");
   }
   const authUser: unknown = await ctx.runQuery(
@@ -652,7 +652,7 @@ export async function acceptInvitation(
   }
   const authEmail =
     typeof authRecord.email === "string"
-      ? normalizeStoredEmail(authRecord.email)
+      ? normalizeEmail(authRecord.email)
       : "";
   if (authEmail !== invitationEmail) {
     throw new ConvexError("Invitation email does not match your account");

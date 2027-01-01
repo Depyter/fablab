@@ -26,7 +26,7 @@ const TERMINAL_BOOKING_STATUSES = new Set([
 ]);
 
 export const MAX_CONVERSATION_LOCATOR_BATCH = 500;
-const MAX_ENTITY_SYNC_ROWS = 10_000;
+export const MAX_ENTITY_SYNC_ROWS = 10_000;
 const ENTITY_SYNC_PAGE_SIZE = 200;
 
 async function collectBoundedPages<T>(

@@ -221,6 +221,205 @@ describe("verify-endpoints guard regressions", () => {
     ]);
   });
 
+  test("R3-01: rejects wrapper aliases hidden in identity helpers, objects, arrays, and destructuring", () => {
+    const wrapperCases: Array<{ source: string; errors: RegExp[] }> = [
+      {
+        source: [
+          'import { query } from "./_generated/server";',
+          "const id = <T,>(x: T) => x;",
+          "export const evil = id(query)({ args: {}, handler: async () => null });",
+        ].join("\n"),
+        errors: [
+          /^raw wrapper export convex\/_mutant_probe\.ts:evil = query\(\.\.\.\)$/,
+        ],
+      },
+      {
+        source: [
+          'import { mutation } from "./_generated/server";',
+          "const w = { m: mutation };",
+          "export const evil = w.m({ args: {}, handler: async () => null });",
+        ].join("\n"),
+        errors: [
+          /^raw wrapper export convex\/_mutant_probe\.ts:evil = mutation\(\.\.\.\)$/,
+        ],
+      },
+      {
+        source: [
+          'import { mutation } from "./_generated/server";',
+          "const w = [mutation];",
+          "export const evil = w[0]({ args: {}, handler: async () => null });",
+        ].join("\n"),
+        errors: [
+          /^raw wrapper export convex\/_mutant_probe\.ts:evil = mutation\(\.\.\.\)$/,
+        ],
+      },
+      {
+        source: [
+          'import { mutation } from "./_generated/server";',
+          "const { m } = { m: mutation };",
+          "export const evil = m({ args: {}, handler: async () => null });",
+        ].join("\n"),
+        errors: [
+          /^raw wrapper export convex\/_mutant_probe\.ts:evil = mutation\(\.\.\.\)$/,
+        ],
+      },
+      {
+        source: [
+          'import * as server from "./_generated/server";',
+          "const w = { m: server.mutation };",
+          "export const evil = w.m({ args: {}, handler: async () => null });",
+        ].join("\n"),
+        errors: [
+          /^raw wrapper export convex\/_mutant_probe\.ts:evil = mutation\(\.\.\.\)$/,
+        ],
+      },
+      {
+        source: [
+          "const aliases = { c: clientApi };",
+          "export const evil = aliases.c.somePublicMutation;",
+        ].join("\n"),
+        errors: [
+          /^raw clientApi export convex\/_mutant_probe\.ts:evil \(somePublicMutation\)$/,
+        ],
+      },
+      {
+        source: [
+          "const aliases = [clientApi];",
+          "export const evil = aliases[0].somePublicMutation;",
+        ].join("\n"),
+        errors: [
+          /^raw clientApi export convex\/_mutant_probe\.ts:evil \(somePublicMutation\)$/,
+        ],
+      },
+      {
+        source: [
+          "const alias = (0, clientApi);",
+          "export const evil = alias.somePublicMutation;",
+        ].join("\n"),
+        errors: [
+          /^raw clientApi export convex\/_mutant_probe\.ts:evil \(somePublicMutation\)$/,
+        ],
+      },
+    ];
+    for (const { source, errors } of wrapperCases) {
+      const result = runFixture({ "_mutant_probe.ts": source });
+      expect(result.errors, source).toHaveLength(errors.length);
+      errors.forEach((pattern, index) => {
+        expect(result.errors[index]).toMatch(pattern);
+      });
+    }
+  });
+
+  test("R3-02: rejects Math.random and Date.now through local aliases, destructuring, and global prefixes", () => {
+    const bannedCases: Array<{
+      wrapper: string;
+      body: string;
+      target: "Math.random" | "Date.now";
+    }> = [
+      {
+        wrapper: "authzQuery",
+        body: "const r = Math.random; return r();",
+        target: "Math.random",
+      },
+      {
+        wrapper: "authzQuery",
+        body: "const { random } = Math; return random();",
+        target: "Math.random",
+      },
+      {
+        wrapper: "authzQuery",
+        body: "const M = Math; return M.random();",
+        target: "Math.random",
+      },
+      {
+        wrapper: "authzQuery",
+        body: "return (0, Math.random)();",
+        target: "Math.random",
+      },
+      {
+        wrapper: "authzQuery",
+        body: "return globalThis.globalThis.Math.random();",
+        target: "Math.random",
+      },
+      {
+        wrapper: "authzQuery",
+        body: "return window.window.Math.random();",
+        target: "Math.random",
+      },
+      {
+        wrapper: "authzQuery",
+        body: 'const key = "random"; return Math[key]();',
+        target: "Math.random",
+      },
+      {
+        wrapper: "authzQuery",
+        body: "const o = { r: Math.random }; return o.r();",
+        target: "Math.random",
+      },
+      {
+        wrapper: "authzQuery",
+        body: "const a = [Math.random]; return a[0]();",
+        target: "Math.random",
+      },
+      {
+        wrapper: "authzQuery",
+        body: "const id = <T,>(x: T) => x; return id(Math.random)();",
+        target: "Math.random",
+      },
+      {
+        wrapper: "authzQuery",
+        body: "return Math.random.call(null);",
+        target: "Math.random",
+      },
+      {
+        wrapper: "authzQuery",
+        body: "return Math.random.bind(Math)();",
+        target: "Math.random",
+      },
+      {
+        wrapper: "publicQuery",
+        body: "const { now } = Date; return now();",
+        target: "Date.now",
+      },
+      {
+        wrapper: "publicQuery",
+        body: 'return Date["now"]();',
+        target: "Date.now",
+      },
+    ];
+    for (const { wrapper, body, target } of bannedCases) {
+      const source = [
+        `import { ${wrapper} } from "./lib/authz";`,
+        `export const evil = ${wrapper}({`,
+        "  args: {},",
+        `  handler: async () => { ${body} },`,
+        "});",
+      ].join("\n");
+      const result = runFixture({ "_mutant_probe.ts": source });
+      expect(result.errors, source).toEqual([
+        expect.stringMatching(
+          new RegExp(
+            `handler must not call ${target.replace(".", "\\.")}\\(\\)`,
+          ),
+        ),
+      ]);
+    }
+
+    const allowedSource = [
+      'import { authzMutation, authzQuery } from "./lib/authz";',
+      "export const okQuery = authzQuery({",
+      "  args: {},",
+      "  handler: async () => Math.floor(1.5),",
+      "});",
+      "export const okMutation = authzMutation({",
+      "  args: {},",
+      "  handler: async () => { const now = Date.now; return now(); },",
+      "});",
+    ].join("\n");
+    const allowed = runFixture({ "_mutant_probe.ts": allowedSource });
+    expect(allowed.errors).toEqual([]);
+  });
+
   test("R2-01-03: CLI entrypoint runs the full verification and exits zero", () => {
     const cli = spawnSync(process.execPath, ["scripts/verify-endpoints.mjs"], {
       encoding: "utf8",

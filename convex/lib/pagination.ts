@@ -455,13 +455,11 @@ export async function collectFilteredKeysetPage<
       return { creationTime, id } as TCursor;
     });
 
-  // Reserve a tail probe inside the inclusive maxScan read budget whenever the
-  // limit leaves room. When `limit === maxScan` there is no budget left for a
-  // probe without either dropping below `limit` items or reading past
-  // `maxScan`; in that exact-boundary case a full batch is conservatively
-  // reported as truncated (the caller may observe one trailing empty page at
-  // EOF). A `maxScan` of 1 has the same degenerate zero-probe edge.
-  const mainScanLimit = Math.max(limit, maxScan - probeLimit);
+  // Scan up to `maxScan` raw rows for real matches, then probe up to
+  // `probeLimit` trailing rows beyond that budget so `truncated` reflects
+  // whether any further match exists instead of just whether the scan hit its
+  // row cap.
+  const mainScanLimit = maxScan;
   let scanCursor: TCursor | null = args.initialCursor ?? null;
   const items: TItem[] = [];
   let scanned = 0;
@@ -497,13 +495,7 @@ export async function collectFilteredKeysetPage<
     if (batchLast === undefined || batch.length < take) break;
     scanCursor = toCursor(batchLast);
     if (scanned >= mainScanLimit) {
-      const probeBudget = maxScan - scanned;
-      if (probeBudget <= 0) {
-        truncated = true;
-        break;
-      }
-      const probeTake = Math.min(probeLimit, probeBudget);
-      const probe = await args.fetchBatch(scanCursor, probeTake);
+      const probe = await args.fetchBatch(scanCursor, probeLimit);
       let foundMatch = false;
       for (const row of probe) {
         if (!(await args.predicate(row))) {
@@ -513,7 +505,7 @@ export async function collectFilteredKeysetPage<
         foundMatch = true;
         break;
       }
-      if (foundMatch || probe.length >= probeTake) {
+      if (foundMatch || probe.length >= probeLimit) {
         truncated = true;
       }
       break;

@@ -134,6 +134,7 @@ export function TodayInbox() {
     {
       key: "bookings" as const,
       singular: "booking to review",
+      plural: "bookings to review",
       chip: "Bookings",
       zeroCopy: "No bookings are waiting for a decision.",
       rows: data.decisions.map((row) => (
@@ -148,6 +149,7 @@ export function TodayInbox() {
     {
       key: "payments" as const,
       singular: "payment to confirm",
+      plural: "payments to confirm",
       chip: "Payments",
       zeroCopy: "No payments are waiting to be confirmed.",
       rows: data.moneyToVerify.map((row) => (
@@ -170,6 +172,7 @@ export function TodayInbox() {
     {
       key: "approvals" as const,
       singular: "registration to approve",
+      plural: "registrations to approve",
       chip: "Approvals",
       zeroCopy: "No registrations are waiting for approval.",
       rows: data.pendingApprovals.map((row) => (
@@ -192,6 +195,7 @@ export function TodayInbox() {
     {
       key: "holds" as const,
       singular: "hold expiring soon",
+      plural: "holds expiring soon",
       chip: "Holds",
       zeroCopy: "No payment holds are expiring soon.",
       rows: data.expiringIntents.map((row) => (
@@ -224,8 +228,8 @@ export function TodayInbox() {
         : null
       : (groups.find((group) => group.key === filter) ?? null);
   const queueTitle = activeGroup
-    ? plural(activeGroup.rows.length, activeGroup.singular)
-    : `${plural(waitingCount, "item")} waiting`;
+    ? plural(activeGroup.rows.length, activeGroup.singular, activeGroup.plural)
+    : `${plural(waitingCount, "item", "items")} waiting`;
   const queueBody =
     waitingCount === 0 ? null : (
       <div id="queue-body" aria-live="polite">
@@ -240,7 +244,11 @@ export function TodayInbox() {
           ) : (
             <section
               key={group.key}
-              aria-label={plural(group.rows.length, group.singular)}
+              aria-label={plural(
+                group.rows.length,
+                group.singular,
+                group.plural,
+              )}
               className="border-t border-border first:border-t-0"
             >
               <div className="divide-y divide-border">{group.rows}</div>

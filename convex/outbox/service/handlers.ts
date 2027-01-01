@@ -873,7 +873,7 @@ async function handleBookingUpdated(args: HandlerArgs): Promise<void> {
   });
 }
 
-const EFFECT_HANDLERS: Record<string, DomainEventHandler> = {
+export const EFFECT_HANDLERS: Record<string, DomainEventHandler> = {
   "booking.created": handleBookingCreated,
   "booking.statusChanged": handleBookingStatusChanged,
   "booking.cancelled": handleBookingCancelled,
@@ -884,7 +884,7 @@ const EFFECT_HANDLERS: Record<string, DomainEventHandler> = {
   "booking.updated": handleBookingUpdated,
 };
 
-const STATE_HANDLERS: Record<string, DomainEventHandler> = {
+export const STATE_HANDLERS: Record<string, DomainEventHandler> = {
   "occurrence.cancelled": handleOccurrenceCancelledState,
 };
 

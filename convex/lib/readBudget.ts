@@ -1,7 +1,7 @@
 // Conservative byte-estimation helpers for transaction read budgets.
 export const DOCUMENT_READ_OVERHEAD_BYTES = 1024;
 
-function utf8ByteLength(value: string): number {
+export function utf8ByteLength(value: string): number {
   let bytes = 0;
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
@@ -19,7 +19,7 @@ function utf8ByteLength(value: string): number {
   return bytes;
 }
 
-function estimateConvexValueBytes(value: unknown): number {
+export function estimateConvexValueBytes(value: unknown): number {
   if (value === undefined) return 0;
   if (value === null) return 1;
   if (typeof value === "boolean") return 1;

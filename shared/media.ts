@@ -246,7 +246,14 @@ function detectTextMime(bytes: Uint8Array): string | null {
   if (looksLikeJsonStart(trimmed)) return "application/json";
   if (trimmed.startsWith("ISO-10303-21")) {
     const next = trimmed.charAt("ISO-10303-21".length);
-    if (next === "" || next === ";" || /\s/.test(next)) {
+    if (
+      next === "" ||
+      next === ";" ||
+      next === " " ||
+      next === "\t" ||
+      next === "\n" ||
+      next === "\r"
+    ) {
       return "application/step";
     }
   }

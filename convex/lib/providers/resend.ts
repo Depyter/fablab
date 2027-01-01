@@ -13,9 +13,9 @@ import {
 } from "./errors";
 import { resolveProviderTimeoutMs, withAbortableTimeout } from "./timeout";
 
-const DEFAULT_RESEND_TIMEOUT_MS = 10_000;
+export const DEFAULT_RESEND_TIMEOUT_MS = 10_000;
 
-const RESEND_EMAIL_STATUSES = [
+export const RESEND_EMAIL_STATUSES = [
   "waiting",
   "queued",
   "cancelled",
@@ -25,7 +25,7 @@ const RESEND_EMAIL_STATUSES = [
   "bounced",
   "failed",
 ] as const;
-type ResendEmailStatus = (typeof RESEND_EMAIL_STATUSES)[number];
+export type ResendEmailStatus = (typeof RESEND_EMAIL_STATUSES)[number];
 
 const RESEND_EMAIL_STATUS_SET: ReadonlySet<string> = new Set(
   RESEND_EMAIL_STATUSES,
@@ -42,7 +42,7 @@ export type NormalizedProviderEmailStatus = ResendEmailStatus | "complained";
  * `cancelled` ranks highest so it can be recorded from a non-terminal status.
  * Unknown statuses are unranked and fail closed.
  */
-const RESEND_PROVIDER_STATUS_RANK: Readonly<
+export const RESEND_PROVIDER_STATUS_RANK: Readonly<
   Record<NormalizedProviderEmailStatus, number>
 > = {
   waiting: 0,
@@ -154,7 +154,7 @@ interface ResendAdapterOptions {
   signal?: AbortSignal;
 }
 
-const RESEND_PERMANENT_MESSAGE_PATTERNS = [
+export const RESEND_PERMANENT_MESSAGE_PATTERNS = [
   /api key is not set/i,
   /test mode is enabled/i,
   /must be provided/i,
@@ -172,7 +172,7 @@ const RESEND_PERMANENT_MESSAGE_PATTERNS = [
   /(?:template|email|domain) .*(?:invalid|does not exist)/i,
 ];
 
-function classifyResendError(error: unknown): ProviderError {
+export function classifyResendError(error: unknown): ProviderError {
   if (error instanceof ProviderError) return error;
   const status = statusCodeFromUnknown(error);
   const message = safeErrorMessage(error);
@@ -248,7 +248,7 @@ export function normalizeResendEmailId(result: unknown): string {
   });
 }
 
-function assertResendSender(sender: ResendSender): void {
+export function assertResendSender(sender: ResendSender): void {
   const rawSender: unknown = sender;
   if (!isRecord(rawSender) || typeof rawSender.sendEmail !== "function") {
     throw new PermanentProviderError("Resend sender is not configured", {

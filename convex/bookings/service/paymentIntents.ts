@@ -163,12 +163,14 @@ async function decodePaymentIntentPageCursor(
     const keys = Object.keys(record);
     const recordOrder = record.order;
     if (
-      keys.length !== 4 ||
+      keys.length < 4 ||
+      keys.length > 5 ||
       keys.some(
         (key) =>
           key !== "order" &&
           key !== "status" &&
           key !== "creationTime" &&
+          key !== "creationTimeFraction" &&
           key !== "id",
       ) ||
       (recordOrder !== "asc" && recordOrder !== "desc") ||

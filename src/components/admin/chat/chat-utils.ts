@@ -48,7 +48,7 @@ const THREAD_STATUS_LABELS: Record<string, string> = {
 };
 
 export function kindLabel(kind: string): string {
-  return KIND_LABELS[kind] ?? kind;
+  return Object.hasOwn(KIND_LABELS, kind) ? (KIND_LABELS[kind] ?? kind) : kind;
 }
 
 export function visibilityLabel(visibility: string): string {
@@ -60,7 +60,9 @@ export function formatOrgRole(role: string): string {
 }
 
 export function formatLegacyRole(role: string | null): string {
-  return role === null ? "Member" : (LEGACY_ROLE_LABELS[role] ?? "Member");
+  return role !== null && Object.hasOwn(LEGACY_ROLE_LABELS, role)
+    ? (LEGACY_ROLE_LABELS[role] ?? "Member")
+    : "Member";
 }
 
 export function roleBadgeVariant(
@@ -78,10 +80,10 @@ export function legacyRoleBadgeVariant(
 }
 
 export function threadStatusLabel(status: string): string {
-  return (
-    THREAD_STATUS_LABELS[status] ??
-    status.charAt(0).toUpperCase() + status.slice(1)
-  );
+  return Object.hasOwn(THREAD_STATUS_LABELS, status)
+    ? (THREAD_STATUS_LABELS[status] ??
+        status.charAt(0).toUpperCase() + status.slice(1))
+    : status.charAt(0).toUpperCase() + status.slice(1);
 }
 
 export function formatFileSize(bytes: number): string {
@@ -116,8 +118,9 @@ const EXT_MIME: Record<string, string> = Object.fromEntries(
 );
 
 export function resolveUploadType(file: File): string {
+  const extension = fileExtension(file.name);
   return (
-    EXT_MIME[fileExtension(file.name)] ??
+    (Object.hasOwn(EXT_MIME, extension) ? EXT_MIME[extension] : undefined) ??
     (file.type || "application/octet-stream")
   );
 }

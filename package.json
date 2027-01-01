@@ -23,6 +23,7 @@
     "format:check": "biome format .",
     "check": "biome check --error-on-warnings . && bun run lint:eslint",
     "check:fix": "biome check --write .",
+    "check:scope": "bun scripts/check-diff-scope.mjs",
     "audit": "bun audit --audit-level=high",
     "test": "vitest",
     "test:once": "vitest run",

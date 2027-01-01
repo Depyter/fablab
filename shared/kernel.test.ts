@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { isWeekdayAllowed, overlaps, unitToMinutes } from "./index";
+import {
+  assertEpochMs,
+  isWeekdayAllowed,
+  overlaps,
+  unitToMinutes,
+} from "./index";
 import {
   addLabDays,
   derivePricing,
@@ -391,5 +396,12 @@ describe("availability", () => {
     expect(isWeekdayAllowed(6, [])).toBe(true);
     expect(isWeekdayAllowed(6, [6])).toBe(true);
     expect(isWeekdayAllowed(0, [6])).toBe(false);
+  });
+});
+describe("primitives", () => {
+  it("assertEpochMs keeps the finite safe-integer error contract", () => {
+    expect(() => assertEpochMs(Number.NaN)).toThrow(
+      "timestamp must be a finite safe-integer epoch-ms timestamp within Date range",
+    );
   });
 });

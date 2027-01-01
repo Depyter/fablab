@@ -1269,7 +1269,7 @@ async function createServiceBooking(
     totalCents,
     totalPaidCents: 0,
     stockAllocated: false,
-    ...(flat ? {} : { stockConsumed: false }),
+    stockConsumed: false,
     fulfillmentMode: context.fulfillmentMode,
     materialMode: context.material,
     pricingVariant: context.pricingVariant,

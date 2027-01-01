@@ -208,6 +208,17 @@ export async function requireConversationForActor(
   return conversation;
 }
 
+export async function loadActiveOrgMember(
+  ctx: ReadCtx,
+  organizationId: Id<"organizations">,
+  profileId: Id<"userProfile">,
+): Promise<{
+  profile: Doc<"userProfile">;
+  membership: Doc<"memberships">;
+} | null> {
+  return await getActiveOrgMember(ctx, organizationId, profileId);
+}
+
 export async function isActiveOrgMemberProfile(
   ctx: ReadCtx,
   organizationId: Id<"organizations">,

@@ -189,9 +189,14 @@ function decodeBookingPageCursor(
     const keys = Object.keys(record);
     const status = record.status;
     if (
-      keys.length !== 3 ||
+      keys.length < 3 ||
+      keys.length > 4 ||
       keys.some(
-        (key) => key !== "status" && key !== "creationTime" && key !== "id",
+        (key) =>
+          key !== "status" &&
+          key !== "creationTime" &&
+          key !== "creationTimeFraction" &&
+          key !== "id",
       ) ||
       !isBookingStatus(status) ||
       (expectedStatus !== undefined && status !== expectedStatus)
@@ -418,9 +423,14 @@ async function decodePaymentPageCursor(
     const keys = Object.keys(record);
     const recordOrder = record.order;
     if (
-      keys.length !== 3 ||
+      keys.length < 3 ||
+      keys.length > 4 ||
       keys.some(
-        (key) => key !== "order" && key !== "creationTime" && key !== "id",
+        (key) =>
+          key !== "order" &&
+          key !== "creationTime" &&
+          key !== "creationTimeFraction" &&
+          key !== "id",
       ) ||
       (recordOrder !== "asc" && recordOrder !== "desc") ||
       recordOrder !== order

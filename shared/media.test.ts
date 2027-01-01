@@ -283,6 +283,11 @@ describe("shared/media sniffMimeType", () => {
     expect(sniffMimeType(bytesOf("ISO-10303-21;\nHEADER;\nENDSEC;\n"))).toBe(
       "application/step",
     );
+    for (const suffix of ["\u00a0", "\u2028", "\ufeff"]) {
+      expect(sniffMimeType(bytesOf(`ISO-10303-21${suffix}`))).toBe(
+        "text/plain",
+      );
+    }
   });
   test("keeps existing binary magic-byte detection", () => {
     expect(

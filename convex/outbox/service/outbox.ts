@@ -43,7 +43,7 @@ const DEAD_LETTER_DEFER_MS = 60 * 60 * 1000;
 const MAX_UNPARK_BATCH = 200;
 const ORDER_DEFERRAL_LAST_ERROR =
   "deferred: waiting for earlier aggregate event";
-const LIST_DOMAIN_EVENTS_MAX = 100;
+export const LIST_DOMAIN_EVENTS_MAX = 100;
 
 function assertNow(now: number): void {
   if (!Number.isSafeInteger(now)) {

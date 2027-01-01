@@ -1977,6 +1977,37 @@ describe("WS-I2 stored-email normalization regressions (T02-01)", () => {
     );
   });
 
+  test("control whitespace around a verified allowlisted email never bootstraps platform admin", async () => {
+    const t = freshBaTest();
+    await withEnv(
+      { PLATFORM_ADMIN_EMAILS: "whitespace-bootstrap@example.test" },
+      async () => {
+        for (const [index, email] of [
+          "whitespace-bootstrap@example.test\n",
+          "whitespace-bootstrap@example.test\r",
+          "whitespace-bootstrap@example.test\t",
+          "\twhitespace-bootstrap@example.test",
+        ].entries()) {
+          const profileId = await upsert(
+            t,
+            `whitespace-bootstrap-auth-${index}`,
+            `Whitespace Bootstrap ${index}`,
+            email,
+            true,
+          );
+          expect(await getUser(t, profileId)).toMatchObject({
+            email,
+            privileges: [],
+            platformAdmin: false,
+          });
+          expect(
+            await auditsOf(t, "profile.bootstrapAdmin", profileId),
+          ).toHaveLength(0);
+        }
+      },
+    );
+  });
+
   test("strict invite argument validation still rejects controls, overlong emails, and bad formats", async () => {
     const ctx = await setupUsers();
     const { tMaker } = ctx;

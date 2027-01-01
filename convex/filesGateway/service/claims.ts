@@ -28,7 +28,8 @@ const MAX_MATCHING_FILE_CLAIMS = 500;
 const MAX_FILE_CLAIMS_PER_ENTITY = 1000;
 const MAX_ENTITY_CLAIM_SCAN = 1000;
 const MAX_FILE_CLAIMS_PER_ORGANIZATION = 5000;
-const MAX_FILE_CLAIMS_RECONCILE_LIMIT = 500;
+export const DEFAULT_FILE_CLAIMS_RECONCILE_LIMIT = 500;
+export const MAX_FILE_CLAIMS_RECONCILE_LIMIT = 500;
 const ENTITY_CLAIM_RECORDS_LABEL = "File records for entity claim release";
 const FILE_CLAIMS_RECONCILE_CURSOR_KIND = "fileClaimsReconcile";
 const CLAIMS_PAGE_CURSOR_KEYS = new Set([
@@ -1276,7 +1277,7 @@ export async function reconcileFileClaims(
 ): Promise<ReconcileFileClaimsResult> {
   const fix = args.fix ?? true;
   const limit = resolveScanLimit(args.limit, MAX_FILE_CLAIMS_RECONCILE_LIMIT, {
-    defaultLimit: MAX_FILE_CLAIMS_RECONCILE_LIMIT,
+    defaultLimit: DEFAULT_FILE_CLAIMS_RECONCILE_LIMIT,
   });
   const cursorState = decodeFileClaimsCursor(args.cursor);
   const acc: ClaimsReconcileAccumulator = {

@@ -137,7 +137,12 @@ export function BookingDetail({
     ],
     ["Assignee", detail.assignedMaker?.name ?? "Unassigned"],
     ["Event type", detail.eventType?.name ?? detail.service?.name ?? "—"],
-    ["Kind", KIND_LABELS[detail.kind] ?? "Resource booking"],
+    [
+      "Kind",
+      Object.hasOwn(KIND_LABELS, detail.kind)
+        ? (KIND_LABELS[detail.kind] ?? "Resource booking")
+        : "Resource booking",
+    ],
     ["Window", windowText, "sm:col-span-2"],
     ["Created", formatDateTime(detail.createdAt)],
   ];

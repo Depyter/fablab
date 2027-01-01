@@ -41,7 +41,9 @@ function collectMessageCandidates(
     return;
   }
   if (value instanceof Error) {
-    if (value.message.trim().length > 0) out.push(value.message);
+    if (typeof value.message === "string" && value.message.trim().length > 0) {
+      out.push(value.message);
+    }
     // ConvexError carries user-facing payloads in `data`.
     if (isRecord(value) && "data" in value && value.data !== undefined) {
       collectMessageCandidates(value.data, depth + 1, out);

@@ -764,6 +764,179 @@ describe("legacy cursor wire-format compatibility (T03-01)", () => {
       ),
     ).rejects.toThrow(/Invalid payment intent page cursor/);
   });
+  test("legacy split-fraction cursors resume page 2 for bookings, payments, and payment intents", async () => {
+    const docs = [
+      makeBookingDoc("bookings_split_a", "pending", 1000.5),
+      makeBookingDoc("bookings_split_b", "pending", 1000.75),
+      makeBookingDoc("bookings_split_c", "approved", 1001.25),
+    ];
+    const bookingIds = expectedIds(docs, {
+      organizationId: ORG_A,
+      status: "pending",
+      order: "asc",
+    });
+    const bookingFirst = docs.find(
+      (doc) => doc._id === bookingIds[0] && doc.status === "pending",
+    );
+    const bookingSecondId = bookingIds[1];
+    if (!bookingFirst || !bookingSecondId) {
+      throw new Error("missing split booking fixture");
+    }
+    const bookingPage2 = await listBookingDocsByOrg(fakeCtx(docs, []), {
+      organizationId: ORG_A,
+      status: "pending",
+      order: "asc",
+      limit: 1,
+      cursor: JSON.stringify({
+        status: bookingFirst.status,
+        creationTime: 1000,
+        creationTimeFraction: 0.5,
+        id: bookingFirst._id,
+      }),
+    });
+    expect(bookingPage2.rows.map((row) => row._id)).toEqual([bookingSecondId]);
+
+    const ctx = await setupUsers();
+    const organizationId = await insertOrg(
+      ctx.t,
+      "Split Legacy Cursor Org",
+      "split-legacy-cursor-org",
+    );
+    const bookingId = await insertBooking(ctx.t, {
+      organizationId,
+      participantProfileId: ctx.harleyId,
+      title: "Split Legacy Cursor Booking",
+      status: "pending",
+    });
+    const seeded = await ctx.t.run(async (c) => {
+      const insertPayment = (amountCents: number) =>
+        c.db.insert("payments", {
+          organizationId,
+          bookingId,
+          kind: "payment",
+          amountCents,
+          mode: "cash",
+          reference: `split-payment-${amountCents}`,
+          status: "recorded",
+          proofFileIds: [],
+          recordedBy: ctx.harleyId,
+        });
+      const insertIntent = (amountCents: number) =>
+        c.db.insert("paymentIntents", {
+          organizationId,
+          bookingId,
+          provider: "manual",
+          amountCents,
+          status: "requiresAction",
+          createdBy: ctx.harleyId,
+          expiresAt: Date.now() + 3_600_000,
+        });
+      const p1 = await insertPayment(100);
+      const p2 = await insertPayment(200);
+      const i1 = await insertIntent(100);
+      const i2 = await insertIntent(200);
+      const [paymentOne, paymentTwo, intentOne, intentTwo] = await Promise.all([
+        c.db.get("payments", p1),
+        c.db.get("payments", p2),
+        c.db.get("paymentIntents", i1),
+        c.db.get("paymentIntents", i2),
+      ]);
+      if (!paymentOne || !paymentTwo || !intentOne || !intentTwo) {
+        throw new Error("missing split legacy cursor docs");
+      }
+      return { paymentOne, paymentTwo, intentOne, intentTwo };
+    });
+    const splitBetween = (before: number, after: number) => {
+      for (const ratio of [0.5, 0.25, 0.75, 0.125, 0.375]) {
+        const candidate = before + (after - before) * ratio;
+        if (candidate > before && candidate < after) {
+          const base = Math.floor(candidate);
+          const fraction = candidate - base;
+          if (fraction > 0 && fraction < 1) {
+            return { creationTime: base, creationTimeFraction: fraction };
+          }
+        }
+      }
+      throw new Error("could not split cursor time between adjacent rows");
+    };
+    const paymentTime = splitBetween(
+      seeded.paymentOne._creationTime,
+      seeded.paymentTwo._creationTime,
+    );
+    const intentTime = splitBetween(
+      seeded.intentOne._creationTime,
+      seeded.intentTwo._creationTime,
+    );
+    const paymentCursor = {
+      order: "asc",
+      ...paymentTime,
+      id: seeded.paymentOne._id,
+    };
+    const paymentPage2 = await ctx.t.run((c) =>
+      listPaymentDocsPageByBooking(c, {
+        organizationId,
+        bookingId,
+        order: "asc",
+        limit: 1,
+        cursor: JSON.stringify(paymentCursor),
+      }),
+    );
+    expect(paymentPage2.rows.map((row) => row._id)).toEqual([
+      seeded.paymentTwo._id,
+    ]);
+    const paymentDescPage2 = await ctx.t.run((c) =>
+      listPaymentDocsPageByBooking(c, {
+        organizationId,
+        bookingId,
+        order: "desc",
+        limit: 1,
+        cursor: JSON.stringify({
+          order: "desc",
+          ...paymentTime,
+          id: seeded.paymentTwo._id,
+        }),
+      }),
+    );
+    expect(paymentDescPage2.rows.map((row) => row._id)).toEqual([
+      seeded.paymentOne._id,
+    ]);
+    const intentCursor = {
+      order: "asc",
+      status: null,
+      ...intentTime,
+      id: seeded.intentOne._id,
+    };
+    const intentPage2 = await ctx.t.run((c) =>
+      listPaymentIntentDocsPageByBooking(c, {
+        organizationId,
+        bookingId,
+        order: "asc",
+        limit: 1,
+        cursor: JSON.stringify(intentCursor),
+      }),
+    );
+    expect(intentPage2.rows.map((row) => row._id)).toEqual([
+      seeded.intentTwo._id,
+    ]);
+    const intentDescPage2 = await ctx.t.run((c) =>
+      listPaymentIntentDocsPageByBooking(c, {
+        organizationId,
+        bookingId,
+        order: "desc",
+        status: "requiresAction",
+        limit: 1,
+        cursor: JSON.stringify({
+          order: "desc",
+          status: "requiresAction",
+          ...intentTime,
+          id: seeded.intentTwo._id,
+        }),
+      }),
+    );
+    expect(intentDescPage2.rows.map((row) => row._id)).toEqual([
+      seeded.intentOne._id,
+    ]);
+  });
 });
 
 describe("booking and payment cursor decoders fail closed without normalizeId (R2-02-02)", () => {

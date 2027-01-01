@@ -697,6 +697,16 @@ export async function hasEventTypesReferencingPriceBook(
   }
   return false;
 }
+export type EventTypeModerationTextSource = Parameters<
+  typeof eventTypeModerationTexts
+>[0];
+
+export function getEventTypeModerationTexts(
+  eventType: EventTypeModerationTextSource,
+): string[] {
+  return eventTypeModerationTexts(eventType);
+}
+
 export async function getEventTypeModerationTextsById(
   ctx: DbCtx,
   args: {
@@ -705,7 +715,7 @@ export async function getEventTypeModerationTextsById(
   },
 ) {
   const eventType = await getEventTypeById(ctx, args);
-  return eventType ? eventTypeModerationTexts(eventType) : null;
+  return eventType ? getEventTypeModerationTexts(eventType) : null;
 }
 export async function applyEventTypeModerationState(
   ctx: WriteCtx,

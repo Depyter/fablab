@@ -139,7 +139,7 @@ export function isFailedWebhookDelivery<
   return delivery.status === "failed" || delivery.status === "deadLetter";
 }
 
-function webhookEndpointRevision(
+export function webhookEndpointRevision(
   endpoint: Pick<Doc<"webhookEndpoints">, "revision">,
 ): number {
   return endpoint.revision ?? 0;
@@ -151,11 +151,18 @@ export function webhookDeliveryRevision(
   return delivery.revision ?? 0;
 }
 
+export async function getWebhookEndpointById(
+  ctx: DbCtx,
+  endpointId: Id<"webhookEndpoints">,
+): Promise<Doc<"webhookEndpoints"> | null> {
+  return await ctx.db.get("webhookEndpoints", endpointId);
+}
+
 export async function getWebhookEndpointForDelivery(
   ctx: DbCtx,
   endpointId: Id<"webhookEndpoints">,
 ) {
-  const endpoint = await ctx.db.get("webhookEndpoints", endpointId);
+  const endpoint = await getWebhookEndpointById(ctx, endpointId);
   if (!endpoint) return null;
   return {
     _id: endpoint._id,

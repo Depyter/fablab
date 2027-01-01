@@ -693,14 +693,14 @@ describe("bounded cursor-paginated client-facing lists", () => {
     expect(paged.items).toEqual(expected);
     expect(new Set(paged.items).size).toBe(expected.length);
 
-    // Past cap (>1000 memberships): listOrgMemberProfileIds fails closed instead of silently dropping.
+    // Exactly at the cap (1000 memberships): the unpaged helper succeeds.
     const bigOrgId = await t.run(async (ctx) => {
       const id = await insertActiveOrg(
         ctx,
         "Big Member Ids Org",
         "big-member-ids-org",
       );
-      for (let i = 0; i < MAX_ORG_MEMBERSHIP_LIST_LIMIT + 2; i += 1) {
+      for (let i = 0; i < MAX_ORG_MEMBERSHIP_LIST_LIMIT; i += 1) {
         const pid = await insertUser(
           ctx,
           `big-member-${i}`,
@@ -710,6 +710,25 @@ describe("bounded cursor-paginated client-facing lists", () => {
         await insertMem(ctx, id, pid);
       }
       return id;
+    });
+    const atCap = await t.run((ctx) => listOrgMemberProfileIds(ctx, bigOrgId));
+    expect(atCap).toHaveLength(MAX_ORG_MEMBERSHIP_LIST_LIMIT);
+
+    // Past cap (>1000 memberships): listOrgMemberProfileIds fails closed instead of silently dropping.
+    await t.run(async (ctx) => {
+      for (
+        let i = MAX_ORG_MEMBERSHIP_LIST_LIMIT;
+        i < MAX_ORG_MEMBERSHIP_LIST_LIMIT + 2;
+        i += 1
+      ) {
+        const pid = await insertUser(
+          ctx,
+          `big-member-${i}`,
+          `Big ${i}`,
+          `big-${i}@example.test`,
+        );
+        await insertMem(ctx, bigOrgId, pid);
+      }
     });
     await expect(
       t.run((ctx) => listOrgMemberProfileIds(ctx, bigOrgId)),

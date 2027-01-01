@@ -219,6 +219,7 @@ const SAFE_CLASS = { kind: "safe" };
 const UNVERIFIED_CLASS = { kind: "unverified" };
 const MAX_EXPR_DEPTH = 12;
 const MAX_HANDLER_DEPTH = 16;
+const GLOBAL_PATH_ROOTS = new Set(["Math", "Date", "globalThis", "window"]);
 const isComponentName = (name) =>
   name === "clientApi" || name === "triggersApi";
 const FUNCTION_LIKE_NODES = [
@@ -237,12 +238,13 @@ const hasExportModifier = (node) =>
 
 function unwrapExpr(rawExpr) {
   let expr = rawExpr;
-  while (anyKind(expr, UNWRAP)) expr = expr.expression;
+  while (expr && anyKind(expr, UNWRAP)) expr = expr.expression;
   return expr;
 }
 
 function propertyNameOfExpr(rawExpr) {
   const expr = unwrapExpr(rawExpr);
+  if (!expr) return null;
   if (ts.isPropertyAccessExpression(expr)) return expr.name.text;
   const arg = ts.isElementAccessExpression(expr)
     ? expr.argumentExpression
@@ -267,46 +269,446 @@ function wrapperClass(name) {
   return isComponentName(name) ? { kind: "component-fn", name } : null;
 }
 
+function pathClass(path) {
+  return { kind: "path", path };
+}
+
+function isWrapperClass(cls) {
+  return (
+    cls.kind === "raw-fn" ||
+    cls.kind === "client-fn" ||
+    cls.kind === "component-fn"
+  );
+}
+
+function classKey(cls) {
+  switch (cls.kind) {
+    case "raw-fn":
+    case "client-fn":
+    case "component-fn":
+      return `${cls.kind}:${cls.name}`;
+    case "component":
+      return `component:${cls.component}:${cls.member ?? ""}`;
+    case "raw":
+      return `raw:${cls.callee}`;
+    case "client":
+      return `client:${cls.wrapper}`;
+    case "path":
+      return `path:${cls.path}`;
+    default:
+      return cls.kind;
+  }
+}
+
+function joinClasses(classes) {
+  const flat = [];
+  for (const cls of classes) {
+    if (!cls) continue;
+    if (cls.kind === "union") flat.push(...cls.options);
+    else flat.push(cls);
+  }
+  const nonSafe = flat.filter((cls) => cls.kind !== "safe");
+  if (nonSafe.length === 0) return SAFE_CLASS;
+  if (nonSafe.length === 1) return nonSafe[0];
+  if (nonSafe.some((cls) => cls.kind === "unverified")) {
+    return UNVERIFIED_CLASS;
+  }
+  const endpointish = nonSafe.filter(
+    (cls) => ENDPOINT_KINDS.has(cls.kind) || isWrapperClass(cls),
+  );
+  if (endpointish.length > 0) {
+    const first = classKey(endpointish[0]);
+    return endpointish.every((cls) => classKey(cls) === first)
+      ? endpointish[0]
+      : UNVERIFIED_CLASS;
+  }
+  return { kind: "union", options: nonSafe };
+}
+
+function memberClass(base, prop) {
+  if (isComponentName(prop)) return { kind: "component-fn", name: prop };
+  switch (base.kind) {
+    case "component":
+      return { ...base, member: prop };
+    case "component-fn":
+      return { kind: "component", component: base.name, member: prop };
+    case "raw-fn":
+    case "client-fn":
+      return base;
+    case "record":
+      return base.props.get(prop) ?? SAFE_CLASS;
+    case "array": {
+      if (/^(?:0|[1-9]\d*)$/.test(prop)) {
+        const index = Number(prop);
+        if (index < base.elements.length) return base.elements[index];
+        if (base.spread) return base.spread;
+      }
+      return SAFE_CLASS;
+    }
+    case "path":
+      return pathClass(`${base.path}.${prop}`);
+    case "namespace":
+      return wrapperClass(prop) ?? SAFE_CLASS;
+    case "union":
+      return joinClasses(
+        base.options.map((option) => memberClass(option, prop)),
+      );
+    case "unverified":
+      return UNVERIFIED_CLASS;
+    default:
+      return SAFE_CLASS;
+  }
+}
+
+function dynamicMemberClass(base) {
+  switch (base.kind) {
+    case "raw-fn":
+    case "client-fn":
+      return base;
+    case "component":
+    case "component-fn":
+    case "namespace":
+      return UNVERIFIED_CLASS;
+    case "path":
+      return pathClass(`${base.path}.<dynamic>`);
+    case "record":
+      return joinClasses([...base.props.values()]);
+    case "array":
+      return joinClasses([
+        ...base.elements,
+        ...(base.spread ? [base.spread] : []),
+      ]);
+    case "union":
+      return joinClasses(base.options.map(dynamicMemberClass));
+    case "unverified":
+      return UNVERIFIED_CLASS;
+    default:
+      return SAFE_CLASS;
+  }
+}
+
+function bindPatternFromClass(pattern, cls, target) {
+  if (!pattern) return;
+  if (ts.isIdentifier(pattern)) {
+    target.set(pattern.text, cls);
+    return;
+  }
+  if (ts.isObjectBindingPattern(pattern)) {
+    for (const element of pattern.elements) {
+      if (element.dotDotDotToken) {
+        if (ts.isIdentifier(element.name)) target.set(element.name.text, cls);
+        continue;
+      }
+      const member = element.propertyName
+        ? keyName(element.propertyName)
+        : ts.isIdentifier(element.name)
+          ? element.name.text
+          : null;
+      const memberCls =
+        member === null ? dynamicMemberClass(cls) : memberClass(cls, member);
+      bindPatternFromClass(element.name, memberCls, target);
+    }
+    return;
+  }
+  if (ts.isArrayBindingPattern(pattern)) {
+    let index = 0;
+    for (const element of pattern.elements) {
+      if (ts.isOmittedExpression(element)) {
+        index += 1;
+        continue;
+      }
+      if (ts.isSpreadElement(element)) {
+        if (ts.isIdentifier(element.expression)) {
+          target.set(element.expression.text, cls);
+        }
+        continue;
+      }
+      bindPatternFromClass(
+        element.name,
+        memberClass(cls, String(index)),
+        target,
+      );
+      index += 1;
+    }
+  }
+}
+
+function localFunctionClass(node) {
+  return {
+    kind: "local-fn",
+    params: node.parameters ?? [],
+    body: node.body,
+    node,
+  };
+}
+
+function collectBlockBindings(node, env) {
+  if (!node) return;
+  if (ts.isFunctionDeclaration(node)) {
+    if (node.name) env.set(node.name.text, localFunctionClass(node));
+    return;
+  }
+  if (anyKind(node, FUNCTION_LIKE_NODES)) return;
+  if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) return;
+  if (ts.isVariableDeclarationList(node)) {
+    for (const decl of node.declarations) {
+      const cls = decl.initializer
+        ? classifyExpr(decl.initializer, env, 0)
+        : SAFE_CLASS;
+      bindPatternFromClass(decl.name, cls, env);
+    }
+    return;
+  }
+  if (ts.isVariableStatement(node)) {
+    for (const decl of node.declarationList.declarations) {
+      const cls = decl.initializer
+        ? classifyExpr(decl.initializer, env, 0)
+        : SAFE_CLASS;
+      bindPatternFromClass(decl.name, cls, env);
+    }
+    return;
+  }
+  if (ts.isExpressionStatement(node)) {
+    const expr = unwrapExpr(node.expression);
+    if (
+      expr &&
+      ts.isBinaryExpression(expr) &&
+      expr.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isIdentifier(expr.left)
+    ) {
+      env.set(expr.left.text, classifyExpr(expr.right, env, 0));
+    }
+    return;
+  }
+  ts.forEachChild(node, (child) => collectBlockBindings(child, env));
+}
+
+function collectReturnExpressions(node, out) {
+  if (!node) return;
+  if (anyKind(node, FUNCTION_LIKE_NODES)) return;
+  if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) return;
+  if (ts.isReturnStatement(node)) {
+    if (node.expression) out.push(node.expression);
+    return;
+  }
+  ts.forEachChild(node, (child) => collectReturnExpressions(child, out));
+}
+
+function classifyObjectLiteral(expr, bindings, depth) {
+  const props = new Map();
+  for (const prop of expr.properties) {
+    if (ts.isPropertyAssignment(prop)) {
+      const name = keyName(prop.name);
+      const value = classifyExpr(prop.initializer, bindings, depth + 1);
+      if (name === null) {
+        if (value.kind !== "safe") return UNVERIFIED_CLASS;
+      } else {
+        props.set(name, value);
+      }
+    } else if (ts.isShorthandPropertyAssignment(prop)) {
+      props.set(prop.name.text, classifyExpr(prop.name, bindings, depth + 1));
+    } else if (ts.isSpreadAssignment(prop)) {
+      const spread = classifyExpr(prop.expression, bindings, depth + 1);
+      if (spread.kind === "record") {
+        for (const [key, value] of spread.props) props.set(key, value);
+      } else if (spread.kind !== "safe") {
+        return UNVERIFIED_CLASS;
+      }
+    } else if (
+      ts.isMethodDeclaration(prop) ||
+      ts.isGetAccessorDeclaration(prop) ||
+      ts.isSetAccessorDeclaration(prop)
+    ) {
+      const name = keyName(prop.name);
+      if (name !== null) props.set(name, SAFE_CLASS);
+    }
+  }
+  return { kind: "record", props };
+}
+
+function classifyArrayLiteral(expr, bindings, depth) {
+  const elements = [];
+  let spread = null;
+  for (const element of expr.elements) {
+    if (ts.isSpreadElement(element)) {
+      const item = classifyExpr(element.expression, bindings, depth + 1);
+      if (item.kind === "array") {
+        elements.push(...item.elements);
+        if (item.spread)
+          spread = spread ? joinClasses([spread, item.spread]) : item.spread;
+      } else if (item.kind !== "safe") {
+        spread = spread ? joinClasses([spread, item]) : item;
+      }
+    } else if (!ts.isOmittedExpression(element)) {
+      elements.push(classifyExpr(element, bindings, depth + 1));
+    }
+  }
+  return { kind: "array", elements, spread };
+}
+
+function evaluateLocalCall(fnCls, argNodes, bindings, depth) {
+  if (depth > MAX_EXPR_DEPTH) {
+    fail(`expression nesting exceeded max depth (${MAX_EXPR_DEPTH})`);
+    return UNVERIFIED_CLASS;
+  }
+  const local = new Map(bindings);
+  const params = fnCls.params ?? [];
+  for (let index = 0; index < params.length; index += 1) {
+    const param = params[index];
+    let argCls;
+    if (param.dotDotDotToken) {
+      const rest = argNodes
+        .slice(index)
+        .map((arg) => classifyExpr(arg, bindings, depth + 1));
+      argCls = { kind: "array", elements: rest, spread: null };
+    } else if (argNodes[index]) {
+      argCls = classifyExpr(argNodes[index], bindings, depth + 1);
+    } else if (param.initializer) {
+      argCls = classifyExpr(param.initializer, local, depth + 1);
+    } else {
+      argCls = SAFE_CLASS;
+    }
+    bindPatternFromClass(param.name, argCls, local);
+  }
+  const body = fnCls.body;
+  if (!body) return SAFE_CLASS;
+  if (ts.isBlock(body)) {
+    const bodyEnv = new Map(local);
+    collectBlockBindings(body, bodyEnv);
+    const returns = [];
+    collectReturnExpressions(body, returns);
+    if (returns.length === 0) return SAFE_CLASS;
+    return joinClasses(
+      returns.map((ret) => classifyExpr(ret, bodyEnv, depth + 1)),
+    );
+  }
+  return classifyExpr(body, local, depth + 1);
+}
+
+function classifyCallPathResult(cls) {
+  if (cls.path.endsWith(".bind")) {
+    return pathClass(cls.path.slice(0, -".bind".length));
+  }
+  return SAFE_CLASS;
+}
+
+function classifyCallOnClass(cls, expr, bindings, depth) {
+  if (cls.kind === "raw-fn") return { kind: "raw", callee: cls.name };
+  if (cls.kind === "client-fn") {
+    return { kind: "client", wrapper: cls.name, callNode: expr };
+  }
+  if (cls.kind === "component-fn") {
+    return { kind: "component", component: cls.name };
+  }
+  if (cls.kind === "component" || cls.kind === "unverified") return cls;
+  if (cls.kind === "local-fn") {
+    return evaluateLocalCall(cls, expr.arguments, bindings, depth + 1);
+  }
+  if (cls.kind === "union") {
+    return joinClasses(
+      cls.options.map((option) =>
+        classifyCallOnClass(option, expr, bindings, depth + 1),
+      ),
+    );
+  }
+  if (cls.kind === "path") return classifyCallPathResult(cls);
+  return SAFE_CLASS;
+}
+
 function classifyExpr(rawExpr, bindings, depth = 0) {
   if (depth > MAX_EXPR_DEPTH) {
     fail(`expression nesting exceeded max depth (${MAX_EXPR_DEPTH})`);
     return UNVERIFIED_CLASS;
   }
   const expr = unwrapExpr(rawExpr);
+  if (!expr) return SAFE_CLASS;
+  if (
+    ts.isBinaryExpression(expr) &&
+    expr.operatorToken.kind === ts.SyntaxKind.CommaToken
+  ) {
+    return classifyExpr(expr.right, bindings, depth + 1);
+  }
+  if (
+    typeof ts.isCommaListExpression === "function" &&
+    ts.isCommaListExpression(expr)
+  ) {
+    const last = expr.expressions[expr.expressions.length - 1];
+    return last ? classifyExpr(last, bindings, depth + 1) : SAFE_CLASS;
+  }
   if (ts.isIdentifier(expr)) {
-    if (isComponentName(expr.text))
+    if (isComponentName(expr.text)) {
       return { kind: "component-fn", name: expr.text };
-    return bindings.get(expr.text) ?? wrapperClass(expr.text) ?? SAFE_CLASS;
+    }
+    if (bindings.has(expr.text)) return bindings.get(expr.text);
+    if (GLOBAL_PATH_ROOTS.has(expr.text)) return pathClass(expr.text);
+    return wrapperClass(expr.text) ?? SAFE_CLASS;
   }
   if (
     ts.isPropertyAccessExpression(expr) ||
     ts.isElementAccessExpression(expr)
   ) {
     const prop = propertyNameOfExpr(expr);
-    if (prop === null) return SAFE_CLASS;
-    if (isComponentName(prop)) return { kind: "component-fn", name: prop };
+    if (prop === null) {
+      return dynamicMemberClass(
+        classifyExpr(expr.expression, bindings, depth + 1),
+      );
+    }
+    if (isComponentName(prop)) {
+      return { kind: "component-fn", name: prop };
+    }
     const base = classifyExpr(expr.expression, bindings, depth + 1);
-    if (base.kind === "component") return { ...base, member: prop };
-    if (base.kind === "component-fn")
-      return { kind: "component", component: base.name, member: prop };
-    if (base.kind === "raw-fn" || base.kind === "client-fn") return base;
-    return base.kind === "unverified" ? UNVERIFIED_CLASS : SAFE_CLASS;
+    return memberClass(base, prop);
   }
+  if (ts.isObjectLiteralExpression(expr)) {
+    return classifyObjectLiteral(expr, bindings, depth);
+  }
+  if (ts.isArrayLiteralExpression(expr)) {
+    return classifyArrayLiteral(expr, bindings, depth);
+  }
+  if (ts.isConditionalExpression(expr)) {
+    return joinClasses([
+      classifyExpr(expr.whenTrue, bindings, depth + 1),
+      classifyExpr(expr.whenFalse, bindings, depth + 1),
+    ]);
+  }
+  if (ts.isBinaryExpression(expr)) {
+    const operator = expr.operatorToken.kind;
+    if (
+      operator === ts.SyntaxKind.AmpersandAmpersandToken ||
+      operator === ts.SyntaxKind.BarBarToken ||
+      operator === ts.SyntaxKind.QuestionQuestionToken
+    ) {
+      return joinClasses([
+        classifyExpr(expr.left, bindings, depth + 1),
+        classifyExpr(expr.right, bindings, depth + 1),
+      ]);
+    }
+    return SAFE_CLASS;
+  }
+  if (anyKind(expr, FUNCTION_LIKE_NODES)) return localFunctionClass(expr);
+  if (ts.isNewExpression(expr)) return SAFE_CLASS;
   if (!ts.isCallExpression(expr)) return SAFE_CLASS;
   const cls = classifyExpr(expr.expression, bindings, depth + 1);
-  if (cls.kind === "raw-fn") return { kind: "raw", callee: cls.name };
-  if (cls.kind === "client-fn")
-    return { kind: "client", wrapper: cls.name, callNode: expr };
-  if (cls.kind === "component-fn")
-    return { kind: "component", component: cls.name };
-  if (cls.kind === "component" || cls.kind === "unverified") return cls;
+  if (
+    cls.kind === "raw-fn" ||
+    cls.kind === "client-fn" ||
+    cls.kind === "component-fn" ||
+    cls.kind === "component" ||
+    cls.kind === "unverified" ||
+    cls.kind === "local-fn" ||
+    cls.kind === "union" ||
+    cls.kind === "path"
+  ) {
+    return classifyCallOnClass(cls, expr, bindings, depth);
+  }
   const callee = unwrapExpr(expr.expression);
   const name = ts.isIdentifier(callee)
     ? callee.text
     : propertyNameOfExpr(callee);
   if (name === null) return SAFE_CLASS;
-  if (CLIENT_WRAPPERS.has(name))
+  if (CLIENT_WRAPPERS.has(name)) {
     return { kind: "client", wrapper: name, callNode: expr };
+  }
   if (RAW_WRAPPERS.has(name)) return { kind: "raw", callee: name };
   if (isComponentName(name)) return { kind: "component", component: name };
   return SAFE_CLASS;
@@ -317,24 +719,137 @@ function visitAst(node, visitor) {
   ts.forEachChild(node, (child) => visitAst(child, visitor));
 }
 
-function callTargetName(rawCallee) {
-  const parts = [];
-  let node = unwrapExpr(rawCallee);
-  while (true) {
-    if (ts.isPropertyAccessExpression(node)) {
-      parts.unshift(node.name.text);
-      node = unwrapExpr(node.expression);
-    } else if (ts.isElementAccessExpression(node)) {
-      const arg = unwrapExpr(node.argumentExpression);
-      if (!arg || !ts.isStringLiteralLike(arg)) return null;
-      parts.unshift(arg.text);
-      node = unwrapExpr(node.expression);
-    } else if (ts.isIdentifier(node)) {
-      return [node.text, ...parts].join(".");
-    } else {
-      return null;
-    }
+function canonicalGlobalPath(path) {
+  let canonical = path;
+  for (;;) {
+    const next = canonical.replace(/^(?:globalThis|window)\./, "");
+    if (next === canonical) return canonical;
+    canonical = next;
   }
+}
+
+function bannedHandlerTarget(canonical, wrapper) {
+  if (
+    canonical === "Math.random" ||
+    canonical === "Math.<dynamic>" ||
+    canonical.startsWith("Math.<dynamic>.") ||
+    /^Math\.random\.(?:call|apply|bind)$/.test(canonical)
+  ) {
+    return "Math.random";
+  }
+  if (wrapper !== "publicQuery") return null;
+  if (
+    canonical === "Date.now" ||
+    canonical === "Date.<dynamic>" ||
+    canonical.startsWith("Date.<dynamic>.") ||
+    /^Date\.now\.(?:call|apply|bind)$/.test(canonical)
+  ) {
+    return "Date.now";
+  }
+  return null;
+}
+
+function extractPaths(cls) {
+  if (cls.kind === "path") return [cls.path];
+  if (cls.kind === "union") return cls.options.flatMap(extractPaths);
+  return [];
+}
+
+function analyzeHandlerCalls(resolvedHandler, moduleBindings, wrapper, at) {
+  const reported = new Set();
+  const visitCall = (node, scope) => {
+    const cls = classifyExpr(node.expression, scope);
+    for (const path of extractPaths(cls)) {
+      const canonical = canonicalGlobalPath(path);
+      const banned = bannedHandlerTarget(canonical, wrapper);
+      if (!banned) continue;
+      const message = `${at(node)} handler must not call ${banned}()`;
+      if (!reported.has(message)) {
+        reported.add(message);
+        fail(message);
+      }
+    }
+  };
+  const walkFunction = (node, parentScope) => {
+    const scope = new Map(parentScope);
+    if (
+      node.name &&
+      ts.isIdentifier(node.name) &&
+      !ts.isFunctionDeclaration(node)
+    ) {
+      scope.set(node.name.text, localFunctionClass(node));
+    }
+    for (const param of node.parameters ?? []) {
+      if (param.initializer) {
+        walk(param.initializer, scope);
+        bindPatternFromClass(
+          param.name,
+          classifyExpr(param.initializer, scope),
+          scope,
+        );
+      } else {
+        bindPatternFromClass(param.name, SAFE_CLASS, scope);
+      }
+    }
+    if (node.body) walk(node.body, scope);
+  };
+  const walkVariableDeclarations = (list, scope) => {
+    for (const decl of list.declarations) {
+      if (decl.initializer) {
+        walk(decl.initializer, scope);
+        bindPatternFromClass(
+          decl.name,
+          classifyExpr(decl.initializer, scope),
+          scope,
+        );
+      } else {
+        bindPatternFromClass(decl.name, SAFE_CLASS, scope);
+      }
+    }
+  };
+  const walk = (node, scope) => {
+    if (!node) return;
+    if (ts.isFunctionDeclaration(node)) {
+      if (node.name) scope.set(node.name.text, localFunctionClass(node));
+      walkFunction(node, scope);
+      return;
+    }
+    if (anyKind(node, FUNCTION_LIKE_NODES)) {
+      walkFunction(node, scope);
+      return;
+    }
+    if (ts.isBlock(node)) {
+      const child = new Map(scope);
+      for (const stmt of node.statements) walk(stmt, child);
+      return;
+    }
+    if (ts.isVariableStatement(node)) {
+      walkVariableDeclarations(node.declarationList, scope);
+      return;
+    }
+    if (ts.isVariableDeclarationList(node)) {
+      walkVariableDeclarations(node, scope);
+      return;
+    }
+    if (ts.isCallExpression(node)) {
+      visitCall(node, scope);
+      walk(node.expression, scope);
+      for (const arg of node.arguments) walk(arg, scope);
+      return;
+    }
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isIdentifier(node.left)
+    ) {
+      const cls = classifyExpr(node.right, scope);
+      walk(node.right, scope);
+      scope.set(node.left.text, cls);
+      return;
+    }
+    ts.forEachChild(node, (child) => walk(child, scope));
+  };
+  walkFunction(resolvedHandler, new Map(moduleBindings ?? []));
 }
 
 function resolveHandlerNode(handler, sf, visited = new Set(), depth = 0) {
@@ -360,7 +875,14 @@ function resolveHandlerNode(handler, sf, visited = new Set(), depth = 0) {
   return null;
 }
 
-function validateClientEndpointCall(ref, wrapper, callNode, file, sf) {
+function validateClientEndpointCall(
+  ref,
+  wrapper,
+  callNode,
+  file,
+  sf,
+  moduleBindings,
+) {
   const at = (node) => `${ref} (${file}:${lineOf(sf, node)}): ${wrapper}`;
   if (!callNode || !ts.isCallExpression(callNode)) {
     return fail(`${ref} (${file}): ${wrapper} must be a direct call`);
@@ -385,19 +907,12 @@ function validateClientEndpointCall(ref, wrapper, callNode, file, sf) {
       `${at(handler)} handler must be an inline function or a locally declared reference`,
     );
   }
-  visitAst(resolvedHandler, (node) => {
-    if (!ts.isCallExpression(node)) return;
-    const call = callTargetName(node.expression);
-    if (call === null) return;
-    const canonical = call.replace(/^(?:globalThis|window)\./, "");
-    const banned =
-      canonical === "Math.random" ||
-      (wrapper === "publicQuery" && canonical === "Date.now");
-    if (banned) fail(`${at(node)} handler must not call ${canonical}()`);
-  });
+  analyzeHandlerCalls(resolvedHandler, moduleBindings, wrapper, at);
 }
 
 function collectBindings(sf, b) {
+  // Pre-register imports, hoisted functions, and type declarations so
+  // references resolve regardless of their source order.
   for (const stmt of sf.statements) {
     if (
       ts.isImportDeclaration(stmt) &&
@@ -414,32 +929,26 @@ function collectBindings(sf, b) {
           b.set(el.name.text, wrapperClass(imported) ?? SAFE_CLASS);
         }
       } else if (named && ts.isNamespaceImport(named)) {
-        b.set(named.name.text, SAFE_CLASS);
+        b.set(named.name.text, { kind: "namespace" });
       }
-    } else if (ts.isVariableStatement(stmt)) {
+    } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      b.set(stmt.name.text, localFunctionClass(stmt));
+    } else if (anyKind(stmt, DECLS) && stmt.name) {
+      b.set(stmt.name.text, SAFE_CLASS);
+    }
+  }
+  for (const stmt of sf.statements) {
+    if (ts.isVariableStatement(stmt)) {
       for (const decl of stmt.declarationList.declarations) {
         const cls = decl.initializer
           ? classifyExpr(decl.initializer, b)
           : SAFE_CLASS;
-        if (ts.isIdentifier(decl.name)) b.set(decl.name.text, cls);
-        else if (ts.isObjectBindingPattern(decl.name)) {
-          for (const el of decl.name.elements) {
-            if (!ts.isIdentifier(el.name)) continue;
-            const member = keyName(el.propertyName) ?? el.name.text;
-            const value = isComponentName(member)
-              ? { kind: "component-fn", name: member }
-              : cls.kind === "component"
-                ? { kind: "component", component: cls.component, member }
-                : SAFE_CLASS;
-            b.set(el.name.text, value);
-          }
-        }
+        bindPatternFromClass(decl.name, cls, b);
       }
-    } else if (anyKind(stmt, DECLS) && stmt.name) {
-      b.set(stmt.name.text, SAFE_CLASS);
     } else if (ts.isExpressionStatement(stmt)) {
       const expr = unwrapExpr(stmt.expression);
       if (
+        expr &&
         ts.isBinaryExpression(expr) &&
         expr.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
         ts.isIdentifier(expr.left)
@@ -520,6 +1029,7 @@ function scanConvexSourceExports(convexDir = path.join(ROOT, "convex")) {
       name,
       file: `convex/${rel}`,
       sf,
+      bindings: b,
       directExports,
       reexports,
     });
@@ -584,7 +1094,14 @@ function scanConvexSourceExports(convexDir = path.join(ROOT, "convex")) {
       if (cls.kind === "client") {
         const ref = `api.${info.name}.${exportName}`;
         const { wrapper, callNode } = cls;
-        validateClientEndpointCall(ref, wrapper, callNode, info.file, info.sf);
+        validateClientEndpointCall(
+          ref,
+          wrapper,
+          callNode,
+          info.file,
+          info.sf,
+          info.bindings,
+        );
         endpoints.push({
           ref,
           module: info.name,

@@ -60,6 +60,13 @@ describe("cleanErrorMessage", () => {
       "First line",
     );
   });
+  it("falls back when an Error has a non-string message", () => {
+    for (const message of [null, 123, { text: "nested" }]) {
+      const malformed = new Error("placeholder");
+      (malformed as unknown as { message: unknown }).message = message;
+      expectClean(malformed, FALLBACK);
+    }
+  });
   it("handles nested error-like objects and ConvexError data", () => {
     expectClean({ message: "Top level message" }, "Top level message");
     expectClean({ error: { message: "Inner detail" } }, "Inner detail");

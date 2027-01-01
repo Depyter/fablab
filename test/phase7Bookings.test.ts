@@ -542,6 +542,8 @@ describe("Phase 7.2 booking creation + service pricing", () => {
       title: "Alpha Pottery",
       status: "pending",
       totalCents: 8_000,
+      stockAllocated: false,
+      stockConsumed: false,
       fulfillmentMode: "self-service",
       materialMode: "buy-from-lab",
       pricingVariant: "Student",

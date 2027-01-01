@@ -57,35 +57,42 @@ type ExpiringHoldRowProps = {
   onOpen: (bookingId: Id<"bookings">) => void;
 };
 function QueueRow({ title, badge, meta, note, action, link }: RowProps) {
+  const content = (
+    <>
+      <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <span
+          className={cn(
+            "text-[15px] leading-snug font-medium tracking-[-0.005em] text-foreground [overflow-wrap:anywhere]",
+            link &&
+              "group-hover/row:underline group-hover/row:underline-offset-3",
+          )}
+        >
+          {title}
+        </span>
+        {badge}
+      </span>
+      <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[13px] leading-snug text-muted-foreground">
+        {meta.map(([key, content], index) => (
+          <span key={key} className="contents">
+            {index > 0 ? (
+              <span aria-hidden="true" className="text-muted-foreground">
+                ·
+              </span>
+            ) : null}
+            <span>{content}</span>
+          </span>
+        ))}
+      </span>
+      {note}
+    </>
+  );
   const body = (
     <>
-      <span className="min-w-0 flex-1">
-        <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <span
-            className={cn(
-              "text-[15px] leading-snug font-medium tracking-[-0.005em] text-foreground [overflow-wrap:anywhere]",
-              link &&
-                "group-hover/row:underline group-hover/row:underline-offset-3",
-            )}
-          >
-            {title}
-          </span>
-          {badge}
-        </span>
-        <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[13px] leading-snug text-muted-foreground">
-          {meta.map(([key, content], index) => (
-            <span key={key} className="contents">
-              {index > 0 ? (
-                <span aria-hidden="true" className="text-muted-foreground">
-                  ·
-                </span>
-              ) : null}
-              <span>{content}</span>
-            </span>
-          ))}
-        </span>
-        {note}
-      </span>
+      {link ? (
+        <span className="min-w-0 flex-1">{content}</span>
+      ) : (
+        <div className="min-w-0 flex-1">{content}</div>
+      )}
       {link ? (
         <>
           <span className="hidden h-9 shrink-0 items-center justify-center gap-1.5 rounded-full border border-input bg-card px-3.5 text-[13px] font-medium whitespace-nowrap sm:inline-flex">

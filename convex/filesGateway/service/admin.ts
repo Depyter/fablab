@@ -19,6 +19,8 @@ import { isModerationLeaseActive } from "../../lib/moderationState";
 import { toLookaheadRowsPage } from "../../lib/pagination";
 import { getFileRecordById } from "./files";
 
+export { getFileRecordById };
+
 const MAX_LIST_LIMIT = 100;
 const CANDIDATE_SCAN_LIMIT = 300;
 const MAX_INBOX_FILES_SCAN_LIMIT = 200;

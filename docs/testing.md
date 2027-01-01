@@ -11,6 +11,7 @@ bun run test:once         # full Vitest suite (shared/ + src/ + test/)
 bun run test              # Vitest watch mode
 bun run test:coverage     # @vitest/coverage-v8 text report
 bun run verify:endpoints  # TS TypeChecker check: api.d.ts vs authMatrixContract.ts
+bun run check:scope       # diff blast-radius & test-churn guard (files, net LOC, contexts)
 bun run typecheck         # cf-typegen + tsc --noEmit (app + convex + shared)
 bun run check             # Biome + ESLint
 bun run ci:checks         # typecheck + verify:endpoints + check + test:once

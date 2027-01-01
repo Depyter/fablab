@@ -62,8 +62,8 @@ export const MAX_AUTO_JOIN_ORGANIZATION_SCAN = 10000;
 export const PROFILE_MEMBERSHIP_BATCH_SIZE = 200;
 export const MAX_PROFILE_MEMBERSHIP_SCAN = 10000;
 export const MAX_PROFILE_MEMBERSHIP_SUMMARIES = 10000;
-const BACKFILL_PROFILE_BATCH_SIZE = 100;
-const MAX_BACKFILL_PROFILE_SCAN = 1000;
+export const BACKFILL_PROFILE_BATCH_SIZE = 100;
+export const MAX_BACKFILL_PROFILE_SCAN = 1000;
 export interface ProfileViewer {
   profile: Doc<"userProfile">;
   organization: Doc<"organizations"> | null;
@@ -230,6 +230,9 @@ export function normalizeStoredEmail(email: string): string {
 }
 /** Verified-email PLATFORM_ADMIN_EMAILS allowlist; unset/empty fails closed. */
 function isAllowlistedPlatformAdminEmail(email: string): boolean {
+  // Auth input is not a stored value: control whitespace (e.g. a trailing
+  // newline) must never be trimmed into an allowlist match.
+  if (/[\p{Cc}]/u.test(email)) return false;
   const normalizedEmail = normalizeStoredEmail(email);
   if (!normalizedEmail) return false;
   return getPlatformAdminEmails().includes(normalizedEmail);

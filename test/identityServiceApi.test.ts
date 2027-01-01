@@ -419,11 +419,11 @@ describe("identity service API", () => {
   });
 });
 
-describe("collectFilteredKeysetPage inclusive scan budget", () => {
+describe("collectFilteredKeysetPage bounded scan and tail probe", () => {
   type Row = { _creationTime: number; _id: string };
   type Cursor = { creationTime: number; id: string };
 
-  test("total raw rows fetched per page (main scan + probe) never exceed maxScan and traversal is exact", async () => {
+  test("main scan stays within maxScan plus a bounded tail probe and traversal is exact", async () => {
     const patterns: Array<(index: number) => boolean> = [
       () => true,
       () => false,
@@ -483,7 +483,9 @@ describe("collectFilteredKeysetPage inclusive scan budget", () => {
               map: (row) => Number(row._id.slice(4)),
               encodeCursor: (row) => encodeTimeIdCursor(row),
             });
-            expect(fetched).toBeLessThanOrEqual(config.maxScan);
+            expect(fetched).toBeLessThanOrEqual(
+              config.maxScan + config.probeLimit,
+            );
             collected.push(...page.items);
             if (!page.hasMore) {
               expect(page.truncated).toBe(false);
@@ -534,7 +536,7 @@ describe("collectFilteredKeysetPage inclusive scan budget", () => {
         map: (row) => Number(row._id.slice(5)),
         encodeCursor: (row) => encodeTimeIdCursor(row),
       });
-      expect(fetched).toBeLessThanOrEqual(6);
+      expect(fetched).toBeLessThanOrEqual(8);
       collected.push(...page.items);
       if (!page.hasMore) break;
       if (page.nextCursor === undefined) throw new Error("missing cursor");
@@ -543,59 +545,73 @@ describe("collectFilteredKeysetPage inclusive scan budget", () => {
     expect(collected).toEqual([7]);
   });
 
-  test("limit === maxScan documents the conservative truncated:true at the exact scan-budget edge", async () => {
+  test("limit === maxScan finds matches at the maxScan boundary and reports EOF without a trailing empty page", async () => {
     const rows: Array<Row> = Array.from({ length: 5 }, (_, index) => ({
       _creationTime: 1_000 + index,
       _id: `row_${String(index).padStart(3, "0")}`,
     }));
-    let cursor: Cursor | null = null;
-    const collected: number[] = [];
-    const pages: Array<Array<number>> = [];
-    for (;;) {
-      let fetched = 0;
-      const page = await collectFilteredKeysetPage<Row, number, Cursor>({
-        initialCursor: cursor,
-        limit: 5,
-        maxScan: 5,
-        batchSize: 2,
-        probeLimit: 2,
-        fetchBatch: async (after, take) => {
-          const remaining =
-            after === null
-              ? rows
-              : rows.filter(
-                  (row) =>
-                    row._creationTime > after.creationTime ||
-                    (row._creationTime === after.creationTime &&
-                      row._id > after.id),
-                );
-          const batch = remaining.slice(0, take);
-          fetched += batch.length;
-          return batch;
-        },
-        predicate: () => true,
-        map: (row) => Number(row._id.slice(4)),
-        encodeCursor: (row) => encodeTimeIdCursor(row),
-      });
-      expect(fetched).toBeLessThanOrEqual(5);
-      collected.push(...page.items);
-      pages.push(page.items);
-      if (!page.hasMore) {
-        expect(page.truncated).toBe(false);
-        expect(page.nextCursor).toBeUndefined();
-        break;
-      }
-      if (page.nextCursor === undefined) throw new Error("missing cursor");
-      cursor = JSON.parse(page.nextCursor) as Cursor;
-    }
-    expect(collected).toEqual([0, 1, 2, 3, 4]);
-    // With limit === maxScan there is no budget left to probe a sixth row; a
-    // full batch is conservatively truncated and the client learns EOF from a
-    // trailing short (empty) page, preserving the inclusive maxScan budget.
-    expect(pages).toEqual([[0, 1, 2, 3, 4], []]);
+    let fetched = 0;
+    const page = await collectFilteredKeysetPage<Row, number, Cursor>({
+      initialCursor: null,
+      limit: 5,
+      maxScan: 5,
+      batchSize: 2,
+      probeLimit: 2,
+      fetchBatch: async (after, take) => {
+        const remaining =
+          after === null
+            ? rows
+            : rows.filter(
+                (row) =>
+                  row._creationTime > after.creationTime ||
+                  (row._creationTime === after.creationTime &&
+                    row._id > after.id),
+              );
+        const batch = remaining.slice(0, take);
+        fetched += batch.length;
+        return batch;
+      },
+      predicate: () => true,
+      map: (row) => Number(row._id.slice(4)),
+      encodeCursor: (row) => encodeTimeIdCursor(row),
+    });
+    expect(fetched).toBeLessThanOrEqual(7);
+    expect(page.items).toEqual([0, 1, 2, 3, 4]);
+    expect(page.truncated).toBe(false);
+    expect(page.hasMore).toBe(false);
+    expect(page.nextCursor).toBeUndefined();
   });
 
-  test("limit < maxScan reserves the probe budget and avoids a trailing empty page at EOF", async () => {
+  test("matches inside the maxScan budget are returned even when they sit at the scan edge", async () => {
+    const rows: Array<Row> = Array.from({ length: 1000 }, (_, index) => ({
+      _creationTime: 1_000 + index,
+      _id: `row_${String(index).padStart(4, "0")}`,
+    }));
+    const page = await collectFilteredKeysetPage<Row, number, Cursor>({
+      initialCursor: null,
+      limit: 3,
+      maxScan: 1000,
+      batchSize: 64,
+      probeLimit: 32,
+      fetchBatch: async (after, take) =>
+        rows
+          .filter(
+            (row) =>
+              after === null ||
+              row._creationTime > after.creationTime ||
+              (row._creationTime === after.creationTime && row._id > after.id),
+          )
+          .slice(0, take),
+      predicate: (row) => Number(row._id.slice(4)) === 991,
+      map: (row) => Number(row._id.slice(4)),
+      encodeCursor: (row) => encodeTimeIdCursor(row),
+    });
+    expect(page.items).toEqual([991]);
+    expect(page.truncated).toBe(false);
+    expect(page.hasMore).toBe(false);
+  });
+
+  test("limit < maxScan probes beyond the budget and avoids a trailing empty page at EOF", async () => {
     const rows: Array<Row> = Array.from({ length: 5 }, (_, index) => ({
       _creationTime: 1_000 + index,
       _id: `row_${String(index).padStart(3, "0")}`,
@@ -701,49 +717,38 @@ describe("collectFilteredKeysetPage inclusive scan budget", () => {
     expect(page.nextCursor).toBeUndefined();
   });
 
-  test("maxScan === 1 has no probe budget and marks a full batch conservatively truncated", async () => {
+  test("maxScan === 1 probes a single trailing row and reports EOF accurately", async () => {
     const rows: Array<Row> = [{ _creationTime: 1_000, _id: "row_000" }];
-    const pages: Array<Array<number>> = [];
-    let cursor: Cursor | null = null;
-    for (let index = 0; index < 2; index += 1) {
-      let fetched = 0;
-      const page = await collectFilteredKeysetPage<Row, number, Cursor>({
-        initialCursor: cursor,
-        limit: 1,
-        maxScan: 1,
-        batchSize: 1,
-        probeLimit: 1,
-        fetchBatch: async (after, take) => {
-          const remaining =
-            after === null
-              ? rows
-              : rows.filter(
-                  (row) =>
-                    row._creationTime > after.creationTime ||
-                    (row._creationTime === after.creationTime &&
-                      row._id > after.id),
-                );
-          const batch = remaining.slice(0, take);
-          fetched += batch.length;
-          return batch;
-        },
-        predicate: () => true,
-        map: (row) => Number(row._id.slice(4)),
-        encodeCursor: (row) => encodeTimeIdCursor(row),
-      });
-      expect(fetched).toBeLessThanOrEqual(1);
-      pages.push(page.items);
-      if (index === 0) {
-        expect(page.truncated).toBe(true);
-        expect(page.nextCursor).toBeDefined();
-        cursor = JSON.parse(page.nextCursor ?? "null") as Cursor;
-      } else {
-        expect(page.items).toEqual([]);
-        expect(page.truncated).toBe(false);
-        expect(page.nextCursor).toBeUndefined();
-      }
-    }
-    expect(pages).toEqual([[0], []]);
+    let fetched = 0;
+    const page = await collectFilteredKeysetPage<Row, number, Cursor>({
+      initialCursor: null,
+      limit: 1,
+      maxScan: 1,
+      batchSize: 1,
+      probeLimit: 1,
+      fetchBatch: async (after, take) => {
+        const remaining =
+          after === null
+            ? rows
+            : rows.filter(
+                (row) =>
+                  row._creationTime > after.creationTime ||
+                  (row._creationTime === after.creationTime &&
+                    row._id > after.id),
+              );
+        const batch = remaining.slice(0, take);
+        fetched += batch.length;
+        return batch;
+      },
+      predicate: () => true,
+      map: (row) => Number(row._id.slice(4)),
+      encodeCursor: (row) => encodeTimeIdCursor(row),
+    });
+    expect(fetched).toBeLessThanOrEqual(2);
+    expect(page.items).toEqual([0]);
+    expect(page.truncated).toBe(false);
+    expect(page.hasMore).toBe(false);
+    expect(page.nextCursor).toBeUndefined();
   });
 });
 

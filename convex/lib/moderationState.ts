@@ -42,7 +42,7 @@ export function assertModerationStatus(
   }
 }
 
-function assertFileModerationStatus(
+export function assertFileModerationStatus(
   value: unknown,
 ): asserts value is FileModerationStatus {
   if (!isFileModerationStatus(value)) {

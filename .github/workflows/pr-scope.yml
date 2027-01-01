@@ -1,0 +1,57 @@
+name: PR Scope
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
+      - unlabeled
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-scope-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  scope:
+    if: github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout PR merge commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check diff scope budget
+        shell: bash
+        env:
+          HAS_SCOPE_OVERRIDE: ${{ contains(github.event.pull_request.labels.*.name, 'scope-override') }}
+        run: |
+          set -euo pipefail
+          args=(scripts/check-diff-scope.mjs --base HEAD^1 --head HEAD --strict)
+          if [ "$HAS_SCOPE_OVERRIDE" = "true" ]; then
+            args+=(--override "pr label: scope-override")
+          fi
+          set +e
+          output="$(node "${args[@]}" 2>&1)"
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          {
+            echo "## PR Scope Check"
+            echo ""
+            echo '```text'
+            printf '%s\n' "$output"
+            echo '```'
+            if [ "$status" -ne 0 ]; then
+              echo ""
+              echo "Split into smaller single-context slices, or add the \`scope-override\` label with rationale in the PR description."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

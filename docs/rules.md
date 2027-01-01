@@ -7,26 +7,34 @@
 
 ---
 
-## 1. Architecture rules (generic-first)
+## 1. Architecture rules (concrete-first, clean boundaries)
 
-1. **Generic kernel, swappable presets.** Everything reusable lives in
-   `shared/` (pure) or generic Convex modules (`convex/lib`, `convex/identity`,
-   `convex/events`, `convex/catalog`, …). FabLab-specific concepts live ONLY in
-   `shared/presets/fablab/` (and preset-named Convex equivalents). A new
-   deployment = new preset pack + different config data, never kernel forks.
-2. **Kernel purity.** `shared/` functions: plain data in/out, no `ctx.db`, no
+1. **Concrete-first (Rule of Three); keep existing boundaries clean.** Keep
+   pure reusable math in `shared/` and FabLab-specific presets in
+   `shared/presets/fablab/`, and keep backend domains inside their existing
+   bounded contexts (`convex/identity`, `convex/events`, `convex/catalog`, …).
+   For new work, write boring, concrete code first — do **not** invent new
+   generic engines, custom codecs, or speculative preset layers until **three
+   real call sites** or a second real deployment prove the exact shape.
+2. **Platform primitives over hand-rolled code.** Prefer Convex built-ins
+   (`.paginate()`, indexes, validators), Web Crypto (`crypto.subtle`), stock
+   `shadcn/ui` primitives, `Map`, and maintained dependencies over custom
+   re-implementations. Every line of bespoke infrastructure is a permanent bug
+   and maintenance surface.
+3. **Kernel purity.** `shared/` functions: plain data in/out, no `ctx.db`, no
    clocks (`Date.now()` must be a parameter), no env, no network, no React.
    Environment-dependent helpers (Intl tzdata) are isolated in `zonedTime.ts`
    and flagged as runtime-dependent.
-3. **Thin handlers.** Convex endpoints are wrappers: authz → validate →
+4. **Thin handlers.** Convex endpoints are wrappers: authz → validate →
    owning context service call → allowlisted DTO. Business rules, transactional
    reads/writes, bounds, and audits live in the owning context's
    `convex/<ctx>/service/*.ts` modules (exported through
    `convex/<ctx>/service.ts`), not in handler shims.
-4. **Definitions are data.** Workflows, prices, recurrence, form fields,
-   notification rules, and policies are stored/parameterized as data wherever
-   feasible, so other deployments configure rather than code.
-5. **Context boundaries & no table peeking.** Every schema table has exactly
+5. **Simple data over speculative frameworks.** Keep existing data-driven
+   configs (prices, recurrence, forms, policies) working cleanly, but do not
+   add new mini-languages, registries, or abstraction layers when a direct
+   typed function is clearer and shorter.
+6. **Context boundaries & no table peeking.** Every schema table has exactly
    one owning context (`docs/contexts.md` is canonical); only that context's
    `service.ts` barrel and `service/**` implementation may access it (plus
    `lib/audit.ts` for `auditEvents` and the dev-only `admin/dummyData.ts`
@@ -36,14 +44,14 @@
    or table. Cross-domain asynchronous effects go through the domain-event
    outbox / scheduler (sole pinned transport exemption: root `http.ts →
    notify/resend`). Enforced statically by `test/contextBoundaries.test.ts`.
-6. **Schema changes are forward migrations.** Additive first (new tables,
+7. **Schema changes are forward migrations.** Additive first (new tables,
    optional fields), backfill on the deployment, then drop. Verify index usage
    before dropping/adding indexes; every index must have a querying call site or
    be removed.
-7. **Explicit table ids.** New Convex code uses explicit table ids
+8. **Explicit table ids.** New Convex code uses explicit table ids
    (`db.get("table", id)`, `db.patch("table", id, …)`) and the `authz*`
    wrappers.
-8. **Storage only through the files gateway.** Claims are ref-counted in
+9. **Storage only through the files gateway.** Claims are ref-counted in
    `fileClaims` (keyed by file + claiming entity), check ownership +
    moderation-clean in the same transaction, and feature modules resolve user
    uploads through `filesGateway/service` helpers rather than direct
@@ -56,10 +64,10 @@
    (`trackUpload` is an action: intent commit → validate/delete rejected blob →
    insert), so rejected-blob cleanup is durable instead of rolled back with a
    throwing mutation.
-9. **Money is integer minor units** (centavos for PHP). No float money
-   anywhere. Rounding is round-half-up via `mulDivRoundHalfUp` (BigInt); any
-   new rounding site needs a stated policy + test.
-10. **Time:** store epoch ms. Day/week boundaries use the kernel
+10. **Money is integer minor units** (centavos for PHP). No float money
+    anywhere. Rounding is round-half-up via `mulDivRoundHalfUp` (BigInt); any
+    new rounding site needs a stated policy + test.
+11. **Time:** store epoch ms. Day/week boundaries use the kernel
     (`schedule.ts` fixed-offset or `zonedTime.ts` IANA — pick one per concern
     and never mix within a computation; see `docs/contexts.md` for the
     intentional eventType vs organization zone split). No ad-hoc `Date`
@@ -140,9 +148,11 @@
 
 ## 4. Testing requirements
 
-Tests exist to catch subtle logic bugs and prevent regressions — never to
-enshrine faulty behavior or pin volatile doc counts. See `docs/testing.md` for
-the full harness layout.
+Tests exist to verify user-visible behavior, security boundaries, and subtle
+math — never to enshrine accidental internal shapes, unused exports, or faulty
+behavior. Prefer fewer, high-signal behavioral tests at the public API/UI
+boundary over brittle tests coupled to internal helpers. See `docs/testing.md`
+for the full harness layout.
 
 1. **Pure kernel tests** (`shared/*.test.ts`): unit tests for each new/changed
    pure function (happy path + boundary + invalid inputs throw), `fast-check`
@@ -198,39 +208,46 @@ the full harness layout.
    responsive code audit (`min-w-0` flex children, overflow wrappers,
    sheet/dialog widths) and state that explicitly.
 
-## 5. Review rules
+## 5. Review & anti-slop rules
 
-1. **Two sub-agent reviews per major change** (parallel): logic/correctness and
-   security/policy. Findings are fixed, or explicitly accepted with rationale.
-   The implementing agent does not grade its own work alone.
-2. **Self-review the diff** before committing: `git diff --cached --stat` +
-   skim every hunk; check for stray debug code, TODOs, generated-file noise,
-   and scope creep.
-3. **Runtime probes** for any behaviour the team is unsure about (see §3);
+1. **Small, human-readable slices over bulk sweeps.** Keep PRs and commits
+   within one bounded context and the scope budget (`bun run check:scope`:
+   ≤15 non-generated files, ≤500 net added production LOC; pure deletions are
+   always uncapped). Never run repo-wide "unslop / parity-shrink" sweeps or
+   unsupervised cheap-model review→fix→review loops.
+2. **Triage before patching.** When facing multiple review findings or test
+   failures, classify each item as **Fix**, **Delete**, **Simplify**, or
+   **Reject** (see `.opencode/skills/triage/SKILL.md`) before editing code.
+   Never blindly patch every item in a finding dump.
+3. **Self-review the diff** before committing: run `bun run check:scope`,
+   `git diff --cached --stat`, and skim every hunk; check for stray debug code,
+   unrequested abstractions, weakened test assertions, and scope creep.
+4. **Runtime probes** for any behaviour the team is unsure about (see §3);
    unverified API assumptions are treated as bugs waiting to happen.
-4. Reviewers check: org isolation on every query/mutation, DTO privacy
-   (no secret/internal fields leak to members/public), guard completeness,
-   bounded pagination/truncation behavior, audit writes on mutations, and
-   whether invariants can be violated by any interleaving the handlers allow.
-5. **Pessimistic, harsh posture (standing convention).** Default assumption:
-   the work is flawed until proven otherwise. Reviewers try to construct
-   counterexamples and failure views first (screenshots judged critically,
-   empty/loaded/error states, mobile viewport, overflow/alignment artifacts)
-   and list defects before merits. Never call output "good/clean/right"
-   without tying the verdict to specific evidence (measurement, screenshot
-   inspection, test result) against criteria stated upfront; "looks fine"
-   from a glance or a green test suite is not a verdict. Check redundancy
-   (the same fact stated repeatedly), hierarchy (does the loudest element
-   deserve it?), and density (empty queues/states given hero prominence).
-   If a reviewer finds no defects, they must state what they attempted to
-   break and why it held — silence is not approval. The agent presenting
-   work must present its weakest points proactively, not only its wins.
+5. **Split review posture (see `.opencode/skills/review/SKILL.md`).**
+   - **Security & data integrity (pessimistic / adversarial):** org/tenant
+     isolation, authz gates, DTO privacy (no secret/internal fields leak to
+     members/public), guard completeness, bounded queries, money/stock/seat/
+     ledger invariants, OCC races, SSRF, file claims, and audit writes. Assume
+     flawed until proven; every finding needs a concrete failure/exploit path.
+   - **Everything else (simplicity / deletion-seeking):** actively hunt for
+     unnecessary abstractions (<3 callers), dead internal exports, hand-rolled
+     equivalents of platform primitives, self-justifying edge-case comments,
+     and defensive meta-slop. Do not file findings for imaginary obfuscation
+     inside trusted repo code or unreachable hypotheticals; prefer fixes that
+     delete code over fixes that add branches.
+   - For UI work, inspect rendered desktop and mobile states critically
+     (empty/loaded/error states, overflow, hierarchy) and tie verdicts to
+     specific evidence rather than "looks fine".
 
-## 6. Commit rules
+## 6. Commit & PR rules
 
-- One logical commit per completed task/fix. Message: `feat(<area>): …` /
-  `fix(<area>): …` / `docs(<area>): …` with a concise body explaining why and
-  what was verified.
+- One logical commit/PR per completed slice (never bundle refactors with
+  features, and never mix unrelated bounded contexts). Message:
+  `feat(<area>): …` / `fix(<area>): …` / `docs(<area>): …` with a concise body
+  explaining why, what was reused/deleted, and what was verified.
+- Authors own every line they submit (typed or agent-generated) and must be
+  able to explain every new abstraction and any modified existing test.
 - Don't commit scratch or unrequested edits; `git status` and `git diff` must
   be clean of stray files before handoff.
 

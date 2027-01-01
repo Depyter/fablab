@@ -32,7 +32,7 @@ export function assertNonNegativeSafeInt(value: number, field: string): number {
 export function assertEpochMs(
   value: number,
   field = "timestamp",
-  message = `${field} must be a safe-integer epoch-ms timestamp within Date range`,
+  message = `${field} must be a finite safe-integer epoch-ms timestamp within Date range`,
 ): number {
   if (!Number.isSafeInteger(value) || Math.abs(value) > MAX_DATE_MS) {
     throw new Error(message);

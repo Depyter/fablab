@@ -19,18 +19,19 @@ import {
 } from "./errors";
 import { resolveProviderTimeoutMs, withAbortableTimeout } from "./timeout";
 
-const OPENAI_MODERATION_MODEL = "omni-moderation-latest";
-const OPENAI_MODERATION_ENDPOINT = "https://api.openai.com/v1/moderations";
-const DEFAULT_TIMEOUT_MS = 10_000;
-const DEFAULT_MAX_ATTEMPTS = 3;
-const DEFAULT_RETRY_BASE_MS = 500;
-const DEFAULT_RETRY_MAX_MS = 5_000;
+export const OPENAI_MODERATION_MODEL = "omni-moderation-latest";
+export const OPENAI_MODERATION_ENDPOINT =
+  "https://api.openai.com/v1/moderations";
+export const DEFAULT_OPENAI_MODERATION_TIMEOUT_MS = 10_000;
+export const DEFAULT_OPENAI_MODERATION_MAX_ATTEMPTS = 3;
+export const DEFAULT_OPENAI_MODERATION_RETRY_BASE_MS = 500;
+export const DEFAULT_OPENAI_MODERATION_RETRY_MAX_MS = 5_000;
 
 export type ModerationInput =
   | { type: "text"; text: string }
   | { type: "image_url"; image_url: { url: string } };
 
-interface ModerationVerdict {
+export interface ModerationVerdict {
   flagged: boolean;
   categories: string[];
 }
@@ -57,7 +58,10 @@ export function getOpenAiClient(apiKey: string, timeoutMs?: number): OpenAI {
   const resolvedTimeoutMs =
     timeoutMs === undefined
       ? undefined
-      : resolveProviderTimeoutMs(timeoutMs, DEFAULT_TIMEOUT_MS);
+      : resolveProviderTimeoutMs(
+          timeoutMs,
+          DEFAULT_OPENAI_MODERATION_TIMEOUT_MS,
+        );
   if (
     cachedOpenAiClient === null ||
     cachedOpenAiClientKey !== apiKey ||
@@ -154,7 +158,8 @@ function nonNegativeNumberOption(
 function resolveOptions(
   options: OpenAiModerationOptions,
 ): ResolvedOpenAiModerationConfig {
-  const maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
+  const maxAttempts =
+    options.maxAttempts ?? DEFAULT_OPENAI_MODERATION_MAX_ATTEMPTS;
   if (
     typeof maxAttempts !== "number" ||
     !Number.isSafeInteger(maxAttempts) ||
@@ -186,16 +191,19 @@ function resolveOptions(
         : undefined,
     model,
     endpoint,
-    timeoutMs: resolveProviderTimeoutMs(options.timeoutMs, DEFAULT_TIMEOUT_MS),
+    timeoutMs: resolveProviderTimeoutMs(
+      options.timeoutMs,
+      DEFAULT_OPENAI_MODERATION_TIMEOUT_MS,
+    ),
     maxAttempts,
     retryBaseDelayMs: nonNegativeNumberOption(
       options.retryBaseDelayMs,
-      DEFAULT_RETRY_BASE_MS,
+      DEFAULT_OPENAI_MODERATION_RETRY_BASE_MS,
       "retryBaseDelayMs",
     ),
     retryMaxDelayMs: nonNegativeNumberOption(
       options.retryMaxDelayMs,
-      DEFAULT_RETRY_MAX_MS,
+      DEFAULT_OPENAI_MODERATION_RETRY_MAX_MS,
       "retryMaxDelayMs",
     ),
     sleep: options.sleep ?? defaultSleep,
